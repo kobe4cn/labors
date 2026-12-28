@@ -171,6 +171,7 @@ describe("warrantyDisputeEvidenceView：裁决状态", () => {
       status: "awaitingConfirmation",
       kind: "refund",
       amountCents: 1000,
+      submittedAt: new Date("2026-12-12T01:00:00Z"),
       submittedBy: "operator-1",
     });
   });
@@ -191,9 +192,52 @@ describe("warrantyDisputeEvidenceView：裁决状态", () => {
     expect(view.verdict).toEqual({
       status: "awaitingConfirmation",
       kind: "reject",
+      submittedAt: new Date("2026-12-12T01:00:00Z"),
       submittedBy: "operator-1",
     });
     expect(view.verdict.amountCents).toBeUndefined();
+  });
+
+  it("待确认与已结案都下发提交时刻原值 submittedAt（路由据此回传防 ABA，#3185 2/2）", () => {
+    const submittedAt = new Date("2026-12-12T01:00:00Z");
+    const awaiting = warrantyDisputeEvidenceView(
+      claim,
+      {
+        ...DISPUTE,
+        id: "dispute-1",
+        verdictKind: "reject",
+        submittedAt,
+        submittedBy: "operator-1",
+      },
+      "Alice",
+      "en",
+    );
+    expect(awaiting.verdict.status).toBe("awaitingConfirmation");
+    expect(awaiting.verdict.submittedAt).toEqual(submittedAt);
+    const resolved = warrantyDisputeEvidenceView(
+      claim,
+      {
+        ...DISPUTE,
+        id: "dispute-1",
+        verdictKind: "reject",
+        submittedAt,
+        submittedBy: "operator-1",
+        confirmedBy: "finance-2",
+        resolvedAt: new Date("2026-12-12T02:00:00Z"),
+      },
+      "Alice",
+      "en",
+    );
+    expect(resolved.verdict.status).toBe("resolved");
+    expect(resolved.verdict.submittedAt).toEqual(submittedAt);
+    const pending = warrantyDisputeEvidenceView(
+      claim,
+      { ...DISPUTE, id: "dispute-1" },
+      "Alice",
+      "en",
+    );
+    expect(pending.verdict.status).toBe("pending");
+    expect(pending.verdict.submittedAt).toBeUndefined();
   });
 
   it("财务已确认：resolved，带种类、金额、提交人与确认人", () => {
@@ -216,6 +260,7 @@ describe("warrantyDisputeEvidenceView：裁决状态", () => {
       status: "resolved",
       kind: "refund",
       amountCents: 2500,
+      submittedAt: new Date("2026-12-12T01:00:00Z"),
       submittedBy: "operator-1",
       confirmedBy: "finance-2",
     });

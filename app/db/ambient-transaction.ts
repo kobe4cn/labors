@@ -40,6 +40,14 @@ export type AfterCommitCallback = () => Promise<void> | void;
 interface AmbientStore {
   tx: Db;
   callbacks: AfterCommitCallback[];
+  /**
+   * 本事务已登记的 exclusive 锁 key（#3267）：exclusive 在环境事务里改取
+   * 事务级 advisory lock，一个事务只登记一把——同 key 再拿直接执行
+   * （pg_advisory_xact_lock 事务内可重入，不必再发锁语句），换 key 抛错
+   * （两把事务级锁交叉等待会互相卡死）。事务结束 store 随 ALS 丢弃，
+   * 不需要显式释放。
+   */
+  exclusiveKey?: "payout" | "advance";
 }
 
 const storage = new AsyncLocalStorage<AmbientStore>();
@@ -58,6 +66,33 @@ export async function runInAmbientTransaction<T>(
 /** 当前环境事务的执行器；不在事务里时返回 undefined。 */
 export function currentAmbientTx(): Db | undefined {
   return storage.getStore()?.tx;
+}
+
+/**
+ * 在环境事务里登记 exclusive 的锁 key（#3267，只给 PostgresRepository 的
+ * exclusive 用，且必须在 currentAmbientTx() 非 undefined 时调用）：
+ * 首次登记返回 "fresh"，调用方在事务连接上取 pg_advisory_xact_lock；
+ * 同 key 再次登记返回 "reentrant"，调用方直接跑 fn、不再发锁语句；
+ * 换了 key 抛错，文案固定（用例逐字比对），错误冒出调用方、整个环境
+ * 事务回滚。
+ */
+export function claimAmbientExclusive(
+  key: "payout" | "advance",
+): "fresh" | "reentrant" {
+  const store = storage.getStore();
+  if (store === undefined) {
+    throw new Error("claimAmbientExclusive 只能在环境事务里调用");
+  }
+  if (store.exclusiveKey === undefined) {
+    store.exclusiveKey = key;
+    return "fresh";
+  }
+  if (store.exclusiveKey === key) {
+    return "reentrant";
+  }
+  throw new Error(
+    `同一环境事务只能拿一把 exclusive 锁：已持有 ${store.exclusiveKey}，又请求 ${key}`,
+  );
 }
 
 /**

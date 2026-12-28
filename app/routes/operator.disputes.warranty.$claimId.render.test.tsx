@@ -97,6 +97,7 @@ const AWAITING: LoaderData = {
     kind: "refund",
     amount: "NZ$10.00",
   },
+  submittedAtIso: "2026-12-08T08:00:00.000Z",
   canConfirm: true,
   selfSubmitted: false,
   confirmBlockedReason: null,

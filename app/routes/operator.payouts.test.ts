@@ -27,6 +27,7 @@ import {
   dirtyOperatorPermission,
   DIRTY_PERMISSIONS,
   PAYOUT_ROUTE_NOW as NOW,
+  payoutRouteAuditLogModule,
   payoutRouteMarketplaceModule,
   payoutRouteRepositoryModule,
   payoutRouteState as state,
@@ -47,6 +48,7 @@ import {
 
 vi.mock("../db/repository.server", () => payoutRouteRepositoryModule());
 vi.mock("../core/marketplace.server", () => payoutRouteMarketplaceModule());
+vi.mock("../core/audit-log.server", () => payoutRouteAuditLogModule());
 
 async function loadRoutes() {
   vi.resetModules();
@@ -1874,5 +1876,292 @@ describe("/operator/payouts action：发放 Additional Bonus（#1223）", () => 
       );
       expect((caught as { init?: ResponseInit }).init?.status).toBe(403);
     });
+  });
+});
+
+/** 审计记录的 id 形状（写法同 operator.workers.test.ts）。 */
+const AUDIT_ID_RE =
+  /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
+
+describe("/operator/payouts action：执行打款补写审计（#3268，ADR 0027）", () => {
+  /** 共享 InMemoryAuditLog 里的全部记录（审计断言直读，不算查库）。 */
+  function auditRows() {
+    return state.auditLog!.list({}, { page: 1, pageSize: 50 });
+  }
+
+  /** finance Operator + 两个有银行账户的 Worker：w1 接两个 Job（两笔
+   *  应付，验证按人去重）、w2 接一个。 */
+  async function setupTwoWorkers() {
+    const { operatorPayouts, getServerMarketplace } = await loadRoutes();
+    const cookie = await createOperator(
+      "operator-1",
+      "+64210000004",
+      "finance",
+    );
+    await bankedWorker("w1", "+64210000012");
+    await bankedWorker("w2", "+64210000013");
+    await acceptedJob(getServerMarketplace(), "w1", 10_000);
+    await acceptedJob(getServerMarketplace(), "w1", 6_000);
+    await acceptedJob(getServerMarketplace(), "w2", 5_500);
+    return { operatorPayouts, cookie };
+  }
+
+  it("批次里每个不同 Worker 各写一条 payout.run：w1 两笔应付仍只 1 条，操作人、主体、对象逐字段核对，只放 ID 不放金额", async () => {
+    const { operatorPayouts, cookie } = await setupTwoWorkers();
+
+    const result = (await operatorPayouts.action(
+      actionArgs({ Cookie: cookie }, { body: payoutIntentBody() }),
+    )) as { data: unknown; init?: ResponseInit };
+
+    expect(result.init?.status ?? 200).toBe(200);
+    expect(result.data).toBeNull();
+    const payouts = await state.repo!.listPayouts();
+    expect(payouts).toHaveLength(1);
+
+    const { rows, total } = await auditRows();
+    expect(total).toBe(2);
+    // 按人去重：w1 有两笔应付，批次行按 Worker 汇总，审计一人一条。
+    expect(rows.map((row) => row.subject!.id).sort()).toEqual(["w1", "w2"]);
+    for (const row of rows) {
+      const { id, ...rest } = row;
+      expect(id).toMatch(AUDIT_ID_RE);
+      // 整条记录逐字段断言：多写 / 少写字段、金额或账号混进来都会变红。
+      expect(rest).toEqual({
+        actor: { kind: "user", userId: "operator-1" },
+        action: "payout.run",
+        subject: { type: "user", id: row.subject!.id },
+        object: { type: "payout", id: payouts[0]!.id },
+        scopeOrganizationId: null,
+        reason: null,
+        occurredAt: new Date(NOW.getTime()),
+      });
+      expect(JSON.stringify(row)).not.toContain("10000");
+      expect(JSON.stringify(row)).not.toContain("account");
+    }
+  });
+
+  it("同一批次里一个 Worker 有多行：按人去重仍一人一条，别的批次的行不算进来", async () => {
+    const { operatorPayouts, cookie } = await setupTwoWorkers();
+    // 真实批次行按 Worker 汇总（一人一行），造不出「一人多行」：包一层
+    // listPayoutLines，把 w1 的行复制一份，再混进一条别的批次的 w3 行。
+    const repo = state.repo!;
+    const realList = repo.listPayoutLines.bind(repo);
+    const listSpy = vi
+      .spyOn(repo, "listPayoutLines")
+      .mockImplementation(async () => {
+        const lines = await realList();
+        // runPayout 生成批次前自己也会调一次（那时还没有行），原样返回。
+        const w1 = lines.find((line) => line.workerId === "w1");
+        if (!w1) return lines;
+        return [
+          ...lines,
+          { ...w1 },
+          { ...w1, payoutId: "other-payout", workerId: "w3" },
+        ];
+      });
+
+    try {
+      const result = (await operatorPayouts.action(
+        actionArgs({ Cookie: cookie }, { body: payoutIntentBody() }),
+      )) as { data: unknown; init?: ResponseInit };
+      expect(result.init?.status ?? 200).toBe(200);
+      expect(listSpy).toHaveBeenCalled();
+    } finally {
+      listSpy.mockRestore();
+    }
+
+    const payouts = await repo.listPayouts();
+    const { rows, total } = await auditRows();
+    expect(total).toBe(2);
+    expect(rows.map((row) => row.subject!.id).sort()).toEqual(["w1", "w2"]);
+    for (const row of rows) {
+      expect(row.object).toEqual({ type: "payout", id: payouts[0]!.id });
+    }
+  });
+
+  it("没有生成批次（没有应付，409 nothingToPay）：不写审计", async () => {
+    const { operatorPayouts } = await loadRoutes();
+    const cookie = await createOperator(
+      "operator-1",
+      "+64210000004",
+      "finance",
+    );
+
+    const result = (await operatorPayouts.action(
+      actionArgs({ Cookie: cookie }, { body: payoutIntentBody() }),
+    )) as { data: { error: string }; init: ResponseInit };
+
+    expect(result.init.status).toBe(409);
+    expect(result.data.error).toBe("nothingToPay");
+    expect((await auditRows()).total).toBe(0);
+  });
+
+  it("打款中途失败（502 payoutFailed，批次不落）：不写审计", async () => {
+    const { operatorPayouts, getServerMarketplace } = await loadRoutes();
+    const cookie = await createOperator(
+      "operator-1",
+      "+64210000004",
+      "finance",
+    );
+    await acceptedJob(getServerMarketplace());
+    await bankedWorker("w1", "+64210000012");
+    // 让下一条账本写入抛错：整批回滚、不落批次（写法同上面的 502 用例）。
+    state.repo!.failNextLedgerAppend();
+    const errorSpy = vi.spyOn(console, "error").mockImplementation(() => {});
+
+    try {
+      const result = (await operatorPayouts.action(
+        actionArgs({ Cookie: cookie }, { body: payoutIntentBody() }),
+      )) as { data: { error: string }; init: ResponseInit };
+      expect(result.init.status).toBe(502);
+    } finally {
+      errorSpy.mockRestore();
+    }
+    expect(await state.repo!.listPayouts()).toEqual([]);
+    expect((await auditRows()).total).toBe(0);
+  });
+
+  it("审计 record 抛错：只打一条固定文案的错误日志，页面仍按打款成功返回，批次已落", async () => {
+    const { operatorPayouts, cookie } = await setupTwoWorkers();
+    const errorSpy = vi.spyOn(console, "error").mockImplementation(() => {});
+    const recordSpy = vi
+      .spyOn(state.auditLog!, "record")
+      .mockRejectedValue(new Error("audit store down"));
+
+    try {
+      const result = (await operatorPayouts.action(
+        actionArgs({ Cookie: cookie }, { body: payoutIntentBody() }),
+      )) as { data: unknown; init?: ResponseInit };
+      // 打款结果不受审计失败影响：200、无错误码。
+      expect(result.init?.status ?? 200).toBe(200);
+      expect(result.data).toBeNull();
+      expect(await state.repo!.listPayouts()).toHaveLength(1);
+      // 固定文案、恰好一条：不带金额、账号与错误细节（隐私红线）。
+      expect(errorSpy).toHaveBeenCalledTimes(1);
+      expect(errorSpy).toHaveBeenCalledWith(
+        "[operator.payouts] payout.run audit write failed",
+      );
+      expect((await auditRows()).total).toBe(0);
+    } finally {
+      errorSpy.mockRestore();
+      recordSpy.mockRestore();
+    }
+  });
+});
+
+describe("/operator/payouts action：发放 Additional Bonus 补写审计（#3268，ADR 0027）", () => {
+  function auditRows() {
+    return state.auditLog!.list({}, { page: 1, pageSize: 50 });
+  }
+
+  /** finance Operator + 发放目标 worker-1（写法同上面 #1223 的 describe）。 */
+  async function setupBonus() {
+    const { operatorPayouts } = await loadRoutes();
+    const cookie = await createOperator("operator-1", "+64210000004", "finance");
+    await state.repo!.createUser({
+      id: "worker-1",
+      phone: "+64210000002",
+      role: "worker",
+    });
+    return { operatorPayouts, cookie };
+  }
+
+  it("发放成功：恰好 1 条审计，操作人、主体（workerId）、对象（additionalBonus / 新建 bonus id）、理由 = 表单理由，逐字段核对", async () => {
+    const { operatorPayouts, cookie } = await setupBonus();
+
+    const result = (await operatorPayouts.action(
+      actionArgs({ Cookie: cookie }, { body: bonusBody() }),
+    )) as { data: { intent: string; granted: boolean }; init?: ResponseInit };
+
+    expect(result.init?.status ?? 200).toBe(200);
+    expect(result.data).toEqual({ intent: "grantBonus", granted: true });
+
+    const [bonus] = await state.repo!.listAdditionalBonuses();
+    expect(bonus).toBeDefined();
+    const { rows, total } = await auditRows();
+    expect(total).toBe(1);
+    const { id, ...rest } = rows[0]!;
+    expect(id).toMatch(AUDIT_ID_RE);
+    expect(rest).toEqual({
+      actor: { kind: "user", userId: "operator-1" },
+      action: "additionalBonus.grant",
+      subject: { type: "user", id: "worker-1" },
+      object: { type: "additionalBonus", id: bonus!.id },
+      scopeOrganizationId: null,
+      reason: "Weekend overtime",
+      occurredAt: new Date(NOW.getTime()),
+    });
+    // 审计只放 ID 与理由：金额不进审计（#3268 Watch out）。
+    expect(JSON.stringify(rows[0])).not.toContain("2500");
+  });
+
+  it("表单校验失败（缺 workerId，400）：不写审计", async () => {
+    const { operatorPayouts, cookie } = await setupBonus();
+
+    const result = (await operatorPayouts.action(
+      actionArgs(
+        { Cookie: cookie },
+        { body: bonusBody({ workerId: undefined }) },
+      ),
+    )) as { data: { error: string }; init: ResponseInit };
+
+    expect(result.init.status).toBe(400);
+    expect(result.data.error).toBe("workerNotFound");
+    expect((await auditRows()).total).toBe(0);
+    expect(await state.repo!.listAdditionalBonuses()).toEqual([]);
+  });
+
+  it("命令拒绝（同一幂等键重复发放，409 duplicate）：不写审计", async () => {
+    const { operatorPayouts, cookie } = await setupBonus();
+    const body = bonusBody();
+
+    const first = (await operatorPayouts.action(
+      actionArgs({ Cookie: cookie }, { body }),
+    )) as { init?: ResponseInit };
+    expect(first.init?.status ?? 200).toBe(200);
+
+    const second = (await operatorPayouts.action(
+      actionArgs({ Cookie: cookie }, { body }),
+    )) as { data: { error: string }; init: ResponseInit };
+    expect(second.init.status).toBe(409);
+    expect(second.data.error).toBe("duplicate");
+
+    // 第二笔整笔拒绝：Bonus 与审计都只有第一笔那一条。
+    expect(await state.repo!.listAdditionalBonuses()).toHaveLength(1);
+    expect((await auditRows()).total).toBe(1);
+  });
+});
+
+describe("/operator/payouts action：general 运营的资金命令 403 且审计为空（#3268）", () => {
+  it.each([
+    ["runPayout", () => payoutIntentBody()],
+    ["grantBonus", () => bonusBody()],
+  ])("general Operator 直接 POST intent=%s：403，审计为空", async (_label, body) => {
+    const { operatorPayouts, getServerMarketplace } = await loadRoutes();
+    // 有可入批的应付、有可发放的目标：回归成「先写审计后拒权限」能抓住。
+    await acceptedJob(getServerMarketplace());
+    await bankedWorker("w1", "+64210000012");
+    await state.repo!.createUser({
+      id: "worker-1",
+      phone: "+64210000002",
+      role: "worker",
+    });
+    const cookie = await createOperator(
+      "operator-2",
+      "+64210000005",
+      "general",
+    );
+
+    await withoutWrite(async () => {
+      const caught = await catchThrown(() =>
+        operatorPayouts.action(
+          actionArgs({ Cookie: cookie }, { body: body() }),
+        ),
+      );
+      expect((caught as { init?: ResponseInit }).init?.status).toBe(403);
+    });
+    expect(
+      (await state.auditLog!.list({}, { page: 1, pageSize: 50 })).total,
+    ).toBe(0);
   });
 });
