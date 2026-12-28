@@ -1508,15 +1508,49 @@ describePg("PostgresRepository 契约", () => {
     });
 
     it("runAudited 里调 exclusive（#3267）：fn 执行，业务写与审计一起提交且同事务", async () => {
-      await log.runAudited(
-        (workerId) => [auditEntry({ subject: { type: "user", id: workerId } })],
-        async () => {
-          await repo.exclusive("payout", async () => {
-            await writeBusinessRow("n-exclusive-committed");
-          });
-          return "worker-1";
-        },
-      );
+      // 另开一条连接试拿同一把锁（会话级 try）：拿到的要在 finally 里放掉。
+      // 锁若被拿在池上自动提交的连接里（而不是环境事务的 Db 上），语句一结束
+      // 就释放，fn 返回后这里会拿到锁，断言变红。
+      const probe = await pool.connect();
+      let probeHeld = 0;
+      const tryLock = async () => {
+        const r = await probe.query<{ ok: boolean }>(
+          "SELECT pg_try_advisory_lock($1, hashtext($2)) AS ok",
+          [EXCLUSIVE_LOCK_NAMESPACE, "labors:payout"],
+        );
+        const ok = r.rows[0]!.ok;
+        if (ok) probeHeld += 1;
+        return ok;
+      };
+      try {
+        await log.runAudited(
+          (workerId) => [
+            auditEntry({ subject: { type: "user", id: workerId } }),
+          ],
+          async () => {
+            await repo.exclusive("payout", async () => {
+              await writeBusinessRow("n-exclusive-committed");
+              // fn 里：环境事务拿着锁
+              expect(await tryLock()).toBe(false);
+            });
+            // fn 返回后、runAudited 提交前：锁仍由环境事务持有
+            expect(await tryLock()).toBe(false);
+            return "worker-1";
+          },
+        );
+        // 提交后锁随事务释放
+        expect(await tryLock()).toBe(true);
+      } finally {
+        for (; probeHeld > 0; probeHeld -= 1) {
+          await probe
+            .query("SELECT pg_advisory_unlock($1, hashtext($2))", [
+              EXCLUSIVE_LOCK_NAMESPACE,
+              "labors:payout",
+            ])
+            .catch(() => {});
+        }
+        probe.release();
+      }
       expect(await notificationCount("n-exclusive-committed")).toBe(1);
       expect(await auditCount("identity.approve")).toBe(1);
       // 同一事务：锁内的业务写与审计行 xmin 相同，锁语句没把写劈去别的连接
