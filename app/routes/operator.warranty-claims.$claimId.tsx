@@ -27,7 +27,9 @@
 //  （退回哪个由 core 按 closedAt 推导）。表单带回页面看到的那张返修单 id，
 //   与当前最新一张不一致就 409：不取消操作者没见过的返修单（防页面过期）。
 // 普通运营看不到表单，直接 POST 也是 403（requireOperator(request,
-// "finance") 在读表单之前判断）。
+// "finance") 在读表单之前判断）。另派与取消成功后各补写一条审计
+//（#3239，动作码 warrantyRepair.assign / warrantyRepair.cancel，数据
+// 主体是被指派 Worker / 返修 Worker），finance 门禁挡下的不写。
 import { useState } from "react";
 import {
   data,
@@ -43,6 +45,7 @@ import type { Route } from "./+types/operator.warranty-claims.$claimId";
 
 import { commandsFor } from "../auth/commands";
 import { requireOperator } from "../auth/session.server";
+import { getServerAuditLog } from "../core/audit-log.server";
 import {
   getServerMarketplace,
   getServerWarrantyClaimStore,
@@ -354,11 +357,27 @@ export async function action({ request, params }: Route.ActionArgs) {
     }
     // 返修费拿不到（缺字段、重复键、File）时传 null：和不是数字一样由
     // core 的 parseGuaranteeAmount 拒成金额错误，路由不再抄一份金额校验。
+    // 补写审计（#3239，ADR 0027）：try/catch 在 runAudited 外面，命令
+    // 被拒时 fn 抛错、一条审计都不落。数据主体用表单里的被指派 Worker
+    // ——命令返回的 WarrantyClaim.workerId 是原 Worker，不能当数据主体。
     try {
-      await commands.assignWarrantyRepair(
-        params.claimId,
-        workerId,
-        singleString(form, "fee"),
+      await getServerAuditLog().runAudited(
+        [
+          {
+            actor: { kind: "user", userId: user.id },
+            action: "warrantyRepair.assign",
+            subject: { type: "user", id: workerId },
+            object: { type: "warrantyClaim", id: params.claimId },
+            scopeOrganizationId: null,
+            reason: null,
+          },
+        ],
+        () =>
+          commands.assignWarrantyRepair(
+            params.claimId,
+            workerId,
+            singleString(form, "fee"),
+          ),
       );
     } catch (error) {
       const mapped = commandErrorOf(error);
@@ -383,7 +402,21 @@ export async function action({ request, params }: Route.ActionArgs) {
       return failure("conflict");
     }
     try {
-      await commands.cancelWarrantyRepair(params.claimId);
+      // 补写审计（#3239）：数据主体是返修 Worker，用回调拿命令返回的
+      // WarrantyRepair.workerId（Claim 的 workerId 是原 Worker），被拒不写。
+      await getServerAuditLog().runAudited(
+        (cancelled) => [
+          {
+            actor: { kind: "user", userId: user.id },
+            action: "warrantyRepair.cancel",
+            subject: { type: "user", id: cancelled.workerId },
+            object: { type: "warrantyClaim", id: params.claimId },
+            scopeOrganizationId: null,
+            reason: null,
+          },
+        ],
+        () => commands.cancelWarrantyRepair(params.claimId),
+      );
     } catch (error) {
       return failure(commandErrorOf(error));
     }
