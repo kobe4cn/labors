@@ -4,7 +4,14 @@
 // 的检查删掉（白名单、key 集合、引用检查、注释剥离），断言会随之变红。
 import { describe, expect, it, vi } from "vitest";
 
-import { decideTier, extractStringLiterals, parseDictKeys, stripComment } from "./change-tier.mjs";
+import {
+  decideTier,
+  extractStringLiterals,
+  isAllowedDictLine,
+  parseDictKeys,
+  referenceNeedles,
+  stripComment,
+} from "./change-tier.mjs";
 
 const notReferenced = () => null;
 
@@ -239,7 +246,7 @@ describe("decideTier 字典解析", () => {
     );
   });
 
-  it("import 行的路径字符串不当文案", () => {
+  it("字典文件改了 import 行：full（不是「key: 字面量」形状）", () => {
     const isReferenced = vi.fn(notReferenced);
     const result = decideTier({
       files: ["app/i18n/zh-CN/chat.ts"],
@@ -253,7 +260,10 @@ describe("decideTier 字典解析", () => {
       ),
       isReferenced,
     });
-    expect(result).toEqual({ tier: "A", reasons: [] });
+    expect(result.tier).toBe("full");
+    expect(result.reasons.join("\n")).toContain(
+      'app/i18n/zh-CN/chat.ts 的改动行不是「key: 字面量」形式：import enChat from "../en/chat-v2";',
+    );
     expect(isReferenced).not.toHaveBeenCalled();
   });
 
@@ -266,6 +276,282 @@ describe("decideTier 字典解析", () => {
     });
     expect(result).toEqual({ tier: "A", reasons: [] });
     expect(isReferenced).not.toHaveBeenCalled();
+  });
+});
+
+/** 单个文件的统一 diff 块：headerLines 是 diff --git 之后、@@ 之前的行。 */
+function blockOf(path, headerLines, ...lines) {
+  return diffOf(`diff --git a/${path} b/${path}`, ...headerLines, ...lines);
+}
+const modifiedHeader = (path) => [`--- a/${path}`, `+++ b/${path}`];
+
+describe("decideTier 收紧（审核 f/g/i/j 等）", () => {
+  it("f：字典文件顶部加一行 import：full", () => {
+    const path = "app/i18n/en/legal.ts";
+    const result = decideTier({
+      files: [path],
+      diff: blockOf(path, modifiedHeader(path), "@@ -0,0 +1,1 @@", '+import "../../core/ledger";'),
+      isReferenced: notReferenced,
+    });
+    expect(result.tier).toBe("full");
+    expect(result.reasons).toEqual([
+      'app/i18n/en/legal.ts 的改动行不是「key: 字面量」形式：import "../../core/ledger";',
+    ]);
+  });
+
+  it("g：字典值改成函数调用表达式：full", () => {
+    const path = "app/i18n/en/auth.ts";
+    const result = decideTier({
+      files: [path],
+      diff: blockOf(
+        path,
+        modifiedHeader(path),
+        "@@ -5,1 +5,1 @@",
+        '-  "auth.login.title": "Log in",',
+        '+  "auth.login.title": (() => { throw new Error("x"); })() as string,',
+      ),
+      isReferenced: notReferenced,
+    });
+    expect(result.tier).toBe("full");
+    expect(result.reasons.join("\n")).toContain("的改动行不是「key: 字面量」形式");
+  });
+
+  it("i：新增的二进制字典文件：full", () => {
+    const path = "app/i18n/en/zz.ts";
+    const result = decideTier({
+      files: [path],
+      diff: blockOf(
+        path,
+        ["new file mode 100644", "index 0000000..e69de29"],
+        `Binary files /dev/null and b/${path} differ`,
+      ),
+      isReferenced: notReferenced,
+    });
+    expect(result).toEqual({ tier: "full", reasons: ["app/i18n/en/zz.ts 是二进制改动，按全量处理"] });
+  });
+
+  it("已有字典文件改成二进制：full", () => {
+    const path = "app/i18n/en/auth.ts";
+    const result = decideTier({
+      files: [path],
+      diff: blockOf(path, ["index 1111111..2222222 100644"], `Binary files a/${path} and b/${path} differ`),
+      isReferenced: notReferenced,
+    });
+    expect(result).toEqual({ tier: "full", reasons: ["app/i18n/en/auth.ts 是二进制改动，按全量处理"] });
+  });
+
+  it("j：新增字典文件（内容 export const x = 1;）：full", () => {
+    const path = "app/i18n/en/zz.ts";
+    const result = decideTier({
+      files: [path],
+      diff: blockOf(
+        path,
+        ["new file mode 100644", "--- /dev/null", `+++ b/${path}`],
+        "@@ -0,0 +1,1 @@",
+        "+export const x = 1;",
+      ),
+      isReferenced: notReferenced,
+    });
+    expect(result).toEqual({ tier: "full", reasons: ["app/i18n/en/zz.ts 是新增文件，按全量处理"] });
+  });
+
+  it("新增文件即使只有 key: 字面量也按全量", () => {
+    const path = "app/i18n/en/zz.ts";
+    const result = decideTier({
+      files: [path],
+      diff: blockOf(path, ["--- /dev/null", `+++ b/${path}`], "@@ -0,0 +1,1 @@", '+  "zz.title": "Hello",'),
+      isReferenced: notReferenced,
+    });
+    expect(result.tier).toBe("full");
+  });
+
+  it("删除字典文件：full", () => {
+    const path = "app/i18n/en/rating.ts";
+    const result = decideTier({
+      files: [path],
+      diff: blockOf(
+        path,
+        ["deleted file mode 100644", `--- a/${path}`, "+++ /dev/null"],
+        "@@ -1,1 +0,0 @@",
+        '-  "rating.title": "Rate",',
+      ),
+      isReferenced: notReferenced,
+    });
+    expect(result).toEqual({ tier: "full", reasons: ["app/i18n/en/rating.ts 是删除的文件，按全量处理"] });
+  });
+
+  it("只改权限（没有 diff 内容）：full", () => {
+    const path = "app/i18n/en/auth.ts";
+    const result = decideTier({
+      files: [path],
+      diff: blockOf(path, ["old mode 100644", "new mode 100755"]),
+      isReferenced: notReferenced,
+    });
+    expect(result).toEqual({ tier: "full", reasons: ["app/i18n/en/auth.ts 改了文件权限，按全量处理"] });
+  });
+
+  it("重命名：full", () => {
+    const result = decideTier({
+      files: ["app/i18n/en/auth.ts", "app/i18n/en/auth2.ts"],
+      diff: diffOf(
+        "diff --git a/app/i18n/en/auth.ts b/app/i18n/en/auth2.ts",
+        "similarity index 100%",
+        "rename from app/i18n/en/auth.ts",
+        "rename to app/i18n/en/auth2.ts",
+      ),
+      isReferenced: notReferenced,
+    });
+    expect(result.tier).toBe("full");
+  });
+
+  it("改动列表里的字典文件在 diff 里没有块：full", () => {
+    const result = decideTier({
+      files: ["app/i18n/en/auth.ts", "app/i18n/en/chat.ts"],
+      diff: authTitleDiff("Log in", "Sign in"),
+      isReferenced: notReferenced,
+    });
+    expect(result).toEqual({
+      tier: "full",
+      reasons: ["app/i18n/en/chat.ts 拿不到 diff 内容，按全量处理"],
+    });
+  });
+
+  it("diff 为空：full", () => {
+    const result = decideTier({ files: ["app/i18n/en/auth.ts"], diff: "", isReferenced: notReferenced });
+    expect(result.tier).toBe("full");
+  });
+
+  it("diff 头路径带八进制转义（未加 quotePath=false）：full", () => {
+    const result = decideTier({
+      files: ["app/i18n/en/认证.ts"],
+      diff: diffOf(
+        'diff --git "a/app/i18n/en/\\350\\256\\244\\350\\257\\201.ts" "b/app/i18n/en/\\350\\256\\244\\350\\257\\201.ts"',
+        '--- "a/app/i18n/en/\\350\\256\\244\\350\\257\\201.ts"',
+        '+++ "b/app/i18n/en/\\350\\256\\244\\350\\257\\201.ts"',
+        "@@ -1,1 +1,1 @@",
+        '-  "a.b": "Hello there",',
+        '+  "a.b": "Hello here",',
+      ),
+      isReferenced: notReferenced,
+    });
+    expect(result.tier).toBe("full");
+    expect(result.reasons.join("\n")).toContain("diff 头路径解析失败");
+  });
+
+  it("块内以 -- 开头的删除行不会被当成文件头", () => {
+    const path = "app/i18n/en/auth.ts";
+    const result = decideTier({
+      files: [path],
+      diff: blockOf(path, modifiedHeader(path), "@@ -5,1 +5,1 @@", "--- b/app/i18n/en/auth.ts", "+x"),
+      isReferenced: notReferenced,
+    });
+    expect(result.tier).toBe("full");
+  });
+
+  it("gate 模式下的未跟踪文件：full", () => {
+    const result = decideTier({
+      files: ["app/i18n/en/auth.ts", "app/i18n/en/new.ts"],
+      diff: authTitleDiff("Log in", "Sign in"),
+      isReferenced: notReferenced,
+      untracked: ["app/i18n/en/new.ts"],
+    });
+    expect(result).toEqual({
+      tier: "full",
+      reasons: ["未跟踪文件 app/i18n/en/new.ts 没有 diff 内容，按全量处理"],
+    });
+  });
+
+  it("export / 展开 / 结尾括号的改动：full", () => {
+    for (const line of ["+export default zhCN;", "+  ...enAuth,", "+} as const;", '+  "a.b": t("x"),']) {
+      const path = "app/i18n/zh-CN/auth.ts";
+      const result = decideTier({
+        files: [path],
+        diff: blockOf(path, modifiedHeader(path), "@@ -30,0 +30,1 @@", line),
+        isReferenced: notReferenced,
+      });
+      expect(result.tier, line).toBe("full");
+    }
+  });
+
+  it("带 {占位符} 的旧文案：任一 ≥ 6 字符的静态片段被测试引用即 full", () => {
+    const path = "app/i18n/en/notifications.ts";
+    const result = decideTier({
+      files: [path],
+      diff: blockOf(
+        path,
+        modifiedHeader(path),
+        "@@ -10,1 +10,1 @@",
+        '-  "n.paid": "Payment of {amount} received from {name}",',
+        '+  "n.paid": "We received {amount} from {name}",',
+      ),
+      isReferenced: (text) => (text === "Payment of" ? "e2e/notify.spec.ts" : null),
+    });
+    expect(result.tier).toBe("full");
+    expect(result.reasons).toEqual([
+      'app/i18n/en/notifications.ts 的旧字符串 "Payment of {amount} received from {name}" 的片段 "Payment of" 被 e2e/notify.spec.ts 引用',
+    ]);
+  });
+
+  it("较长的旧文案按句读切开查片段", () => {
+    const result = decideTier({
+      files: ["app/i18n/en/auth.ts"],
+      diff: authTitleDiff("That code has expired. Request a new one.", "Code expired."),
+      isReferenced: (text) => (text === "Request a new one" ? "app/routes/login.test.tsx" : null),
+    });
+    expect(result.tier).toBe("full");
+  });
+});
+
+describe("referenceNeedles", () => {
+  it("短且无占位：只查整串", () => {
+    expect(referenceNeedles("Log in")).toEqual(["Log in"]);
+  });
+  it("按占位拆片段，丢掉短于 6 字符的", () => {
+    expect(referenceNeedles("Hi {name}, your job {title} is done")).toEqual([
+      "Hi {name}, your job {title} is done",
+      ", your job",
+      "is done",
+      "your job",
+    ]);
+  });
+});
+
+describe("isAllowedDictLine", () => {
+  it("允许的形状", () => {
+    for (const line of [
+      "",
+      "  // 注释",
+      "  /* 注释 */",
+      '  "a.b": "x",',
+      "  'a.b': 'x',",
+      '  a: "x"',
+      "  \"a.b\": `模板 {name}`,",
+      '  "a.b":',
+      "  a:",
+      '    "值在下一行",',
+      "    '单引号值'",
+      '    "续行" +',
+      '  "a.b": "x", // 行尾注释',
+    ]) {
+      expect(isAllowedDictLine(line), line).toBe(true);
+    }
+  });
+  it("其他形状一律不允许", () => {
+    for (const line of [
+      'import "../../core/ledger";',
+      "export default {",
+      "};",
+      "  ...enAuth,",
+      '  "a.b": t("x"),',
+      '  "a.b": "x" + y,',
+      "  \"a.b\": `${x}`,",
+      '  "a.b": "x" as string,',
+      "  a: b,",
+      "  /* 未闭合注释",
+      '  "a": "x", "b": foo(),',
+    ]) {
+      expect(isAllowedDictLine(line), line).toBe(false);
+    }
   });
 });
 

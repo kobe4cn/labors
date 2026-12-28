@@ -1,7 +1,9 @@
 // PR 分级测试（#3326）：判定一次改动是不是 A 级（纯文案）——改动文件全部
 // 落在白名单里（docs/**、仓库根目录 *.md、app/i18n/en|zh-CN 下的非测试
-// 字典），且字典旧文案没有被 e2e / 测试按文字引用、字典 key 集合没有增删
-// （只改值不算）。A 级时 CI 与流水线门槛只跑 typecheck、字典测试和 build；
+// 字典），字典文件的增删行只是「key: 字面量」这类形状、旧文案（整串或
+// 按占位符切开的片段）没有被 e2e / 测试按文字引用、字典 key 集合没有增删
+// （只改值不算）。新增 / 删除 / 重命名 / 二进制 / 改权限 / 拿不到 diff 的
+// 字典文件和 gate 模式下的未跟踪文件都按全量。A 级时 CI 与流水线门槛只跑 typecheck、字典测试和 build；
 // 其余照旧全量。判定不出或任何一步出错都保守回落 full（宁多跑、不漏跑）。
 //
 // 判定拆成纯函数 decideTier 供单测（scripts/change-tier.test.mjs），CLI
@@ -33,12 +35,21 @@ function isWhitelisted(file) {
 
 /**
  * 判定 A 级还是全量。files 是改动路径数组，diff 是统一 diff 文本，
- * isReferenced(str) 返回旧文案被哪个 e2e / 测试文件引用（没被引用返回 null）。
+ * isReferenced(str) 返回旧文案被哪个 e2e / 测试文件引用（没被引用返回 null），
+ * untracked 是 gate 模式下未跟踪的文件（没有 diff 内容，一律全量）。
  * 返回 { tier: "A" | "full", reasons }，full 时 reasons 写明命中的文件与字符串。
+ * 原则：宁可误判成全量，绝不能把逻辑改动判成 A——凡是拿不到 diff 内容、
+ * 认不出行的形状，都按全量。
  */
-export function decideTier({ files, diff, isReferenced }) {
+export function decideTier({ files, diff, isReferenced, untracked = [] }) {
   if (!Array.isArray(files) || files.length === 0) {
     return { tier: "full", reasons: ["改动为空"] };
+  }
+  if (untracked.length > 0) {
+    return {
+      tier: "full",
+      reasons: untracked.map((file) => `未跟踪文件 ${file} 没有 diff 内容，按全量处理`),
+    };
   }
   const outside = files.filter((file) => !isWhitelisted(file));
   if (outside.length > 0) {
@@ -50,14 +61,35 @@ export function decideTier({ files, diff, isReferenced }) {
       ),
     };
   }
+  const dictFiles = [...new Set(files.filter(isDictFile))];
+  if (dictFiles.length === 0) return { tier: "A", reasons: [] };
+
+  const parsed = parseDiff(diff);
+  if (parsed.errors.length > 0) return { tier: "full", reasons: parsed.errors };
   const reasons = [];
-  const linesByFile = splitDiffByFile(diff);
-  for (const file of new Set(files.filter(isDictFile))) {
-    const diffLines = linesByFile.get(file);
-    // gate 模式下未跟踪的新文件没有 diff 块，只能按白名单判。
-    if (!diffLines) continue;
-    const removed = diffLines.filter((line) => line.startsWith("-")).map((line) => line.slice(1));
-    const added = diffLines.filter((line) => line.startsWith("+")).map((line) => line.slice(1));
+  for (const path of parsed.blocks.keys()) {
+    if (!files.includes(path)) reasons.push(`diff 里的文件 ${path} 不在改动列表中，按全量处理`);
+  }
+  for (const file of dictFiles) {
+    const block = parsed.blocks.get(file);
+    if (!block) {
+      reasons.push(`${file} 拿不到 diff 内容，按全量处理`);
+      continue;
+    }
+    const blockReason = describeBlockProblem(block);
+    if (blockReason) {
+      reasons.push(`${file} ${blockReason}，按全量处理`);
+      continue;
+    }
+    const removed = block.lines.filter((line) => line.startsWith("-")).map((line) => line.slice(1));
+    const added = block.lines.filter((line) => line.startsWith("+")).map((line) => line.slice(1));
+    const badLines = [...removed, ...added].filter((line) => !isAllowedDictLine(line));
+    if (badLines.length > 0) {
+      for (const line of badLines) {
+        reasons.push(`${file} 的改动行不是「key: 字面量」形式：${line.trim()}`);
+      }
+      continue;
+    }
     const oldKeys = new Set(parseDictKeys(removed));
     const newKeys = new Set(parseDictKeys(added));
     const removedKeys = [...oldKeys].filter((key) => !newKeys.has(key));
@@ -74,19 +106,74 @@ export function decideTier({ files, diff, isReferenced }) {
     // 字面量，但它是标识符不是文案，要跳过。
     for (const line of removed) {
       const code = stripComment(line);
-      if (/^\s*import\b/.test(code)) continue;
       const key = parseDictKeys([code])[0];
       for (const literal of extractStringLiterals(code)) {
         if (literal === key) continue;
-        if (literal.length < MIN_OLD_STRING_LENGTH) continue;
-        const referencedIn = isReferenced(literal);
-        if (referencedIn) {
-          reasons.push(`${file} 的旧字符串 "${literal}" 被 ${referencedIn} 引用`);
+        for (const needle of referenceNeedles(literal)) {
+          const referencedIn = isReferenced(needle);
+          if (referencedIn) {
+            const what = needle === literal ? `"${literal}"` : `"${literal}" 的片段 "${needle}"`;
+            reasons.push(`${file} 的旧字符串 ${what} 被 ${referencedIn} 引用`);
+            break;
+          }
         }
       }
     }
   }
   return reasons.length > 0 ? { tier: "full", reasons } : { tier: "A", reasons: [] };
+}
+
+function describeBlockProblem(block) {
+  if (block.binary) return "是二进制改动";
+  if (block.newFile) return "是新增文件";
+  if (block.deleted) return "是删除的文件";
+  if (block.renamed) return "是重命名";
+  if (block.modeChanged) return "改了文件权限";
+  if (block.lines.length === 0) return "拿不到 diff 内容";
+  return null;
+}
+
+// 字典文件增删行只允许这几种形状（先去掉行尾 // 注释）：空行、
+// `key: 字面量,`、单独的 `key:`、单独的 `字面量,`（key 在上一行时的值行）、
+// 以 `+` 结尾的字面量续行，以及整行的 /* … */ 注释。字面量是单双引号字符串
+// 或不含 `${` 的单行模板字符串；跨行模板字符串、import、export、函数调用、
+// 表达式、展开等一律不认。
+const STRING_LITERAL = String.raw`(?:"(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*'|\`(?:[^\`\\$]|\\.|\$(?!\{))*\`)`;
+const DICT_KEY = String.raw`(?:"(?:[^"\\]|\\.)+"|'(?:[^'\\]|\\.)+'|[A-Za-z_$][\w$]*)`;
+const ALLOWED_DICT_LINE = new RegExp(
+  String.raw`^\s*(?:` +
+    String.raw`${DICT_KEY}\s*:\s*${STRING_LITERAL}\s*,?` +
+    String.raw`|${DICT_KEY}\s*:` +
+    String.raw`|${STRING_LITERAL}\s*[,+]?` +
+    String.raw`|)\s*$`,
+);
+const BLOCK_COMMENT_LINE = /^\s*\/\*(?:[^*]|\*(?!\/))*\*\/\s*$/;
+
+export function isAllowedDictLine(line) {
+  if (BLOCK_COMMENT_LINE.test(line)) return true;
+  return ALLOWED_DICT_LINE.test(stripComment(line));
+}
+
+// 旧文案的引用检查：整串之外，带 {占位符} 或较长的文案再按占位符与句读
+// 切成静态片段分别查——e2e 常只取文案的一部分来定位。
+const MIN_FRAGMENT_LENGTH = 6;
+const LONG_STRING_LENGTH = 24;
+
+export function referenceNeedles(literal) {
+  const needles = [];
+  if (literal.length >= MIN_OLD_STRING_LENGTH) needles.push(literal);
+  const hasPlaceholder = /\{[^{}]*\}/.test(literal);
+  if (!hasPlaceholder && literal.length < LONG_STRING_LENGTH) return needles;
+  const parts = hasPlaceholder ? literal.split(/\{[^{}]*\}/) : [literal];
+  const pieces =
+    literal.length >= LONG_STRING_LENGTH
+      ? [...parts, ...parts.flatMap((part) => part.split(/[。！？；：，]|[.!?;:,](?=\s|$)/))]
+      : parts;
+  const fragments = pieces.map((part) => part.trim()).filter((part) => part.length >= MIN_FRAGMENT_LENGTH);
+  for (const fragment of fragments) {
+    if (!needles.includes(fragment)) needles.push(fragment);
+  }
+  return needles;
 }
 
 const QUOTED_KEY = /^\s*"((?:[^"\\]|\\.)+)"\s*:/;
@@ -107,7 +194,7 @@ export function parseDictKeys(lines) {
   return keys;
 }
 
-/** 去掉行尾 // 注释：引号里的 // 不是注释（链接、例句里会出现）。 */
+/** 去掉行尾 // 注释：引号（含模板字符串）里的 // 不是注释（链接、例句里会出现）。 */
 export function stripComment(line) {
   let quote = null;
   for (let i = 0; i < line.length; i++) {
@@ -117,19 +204,19 @@ export function stripComment(line) {
       else if (ch === quote) quote = null;
       continue;
     }
-    if (ch === '"' || ch === "'") quote = ch;
+    if (ch === '"' || ch === "'" || ch === "`") quote = ch;
     else if (ch === "/" && line[i + 1] === "/") return line.slice(0, i);
   }
   return line;
 }
 
-/** 抽出代码行里的字符串字面量（单双引号，支持 \" / \' 等转义），未闭合的不算。 */
+/** 抽出代码行里的字符串字面量（单双引号与模板字符串，支持 \" / \' 等转义），未闭合的不算。 */
 export function extractStringLiterals(code) {
   const literals = [];
   let i = 0;
   while (i < code.length) {
     const ch = code[i];
-    if (ch !== '"' && ch !== "'") {
+    if (ch !== '"' && ch !== "'" && ch !== "`") {
       i++;
       continue;
     }
@@ -169,41 +256,108 @@ function unescapeString(text) {
   return text.replace(/\\(.)/g, (_, ch) => unescapeChar(ch));
 }
 
-/** 把统一 diff 按 `+++ b/<路径>` 切块；被删除的文件归到 `--- a/<路径>` 名下。 */
-function splitDiffByFile(diff) {
-  const linesByFile = new Map();
-  if (!diff) return linesByFile;
-  let oldPath = null;
-  let current = null;
+/**
+ * 解析统一 diff：按 `diff --git` 切块，记下每个文件的改动行与新增 / 删除 /
+ * 重命名 / 二进制 / 权限变化。块头里的 ---/+++ 只在 @@ 之前认，块内以
+ * `--`/`++` 开头的改动行不会被当成文件头。路径解析不出时记进 errors。
+ */
+export function parseDiff(diff) {
+  const blocks = new Map();
+  const errors = [];
+  if (!diff) return { blocks, errors };
+  let block = null;
+  let inHunk = false;
+  const finish = () => {
+    if (!block) return;
+    const path = block.newPath ?? block.oldPath ?? block.headerPath;
+    if (!path) errors.push(`diff 头路径解析失败：${block.header}，按全量处理`);
+    else if (blocks.has(path)) errors.push(`diff 里 ${path} 出现了不止一次，按全量处理`);
+    else blocks.set(path, block);
+  };
   for (const rawLine of diff.split("\n")) {
     if (rawLine.startsWith("diff --git ")) {
-      oldPath = null;
-      current = null;
+      finish();
+      block = {
+        header: rawLine,
+        headerPath: gitHeaderPath(rawLine.slice("diff --git ".length)),
+        oldPath: null,
+        newPath: null,
+        lines: [],
+        binary: false,
+        newFile: false,
+        deleted: false,
+        renamed: false,
+        modeChanged: false,
+      };
+      inHunk = false;
+      continue;
+    }
+    if (!block) {
+      if (rawLine.trim() !== "") errors.push(`diff 开头不是 diff --git：${rawLine}，按全量处理`);
+      continue;
+    }
+    if (rawLine.startsWith("@@")) {
+      inHunk = true;
+      continue;
+    }
+    if (inHunk) {
+      if (/^[ +-]/.test(rawLine)) block.lines.push(rawLine);
       continue;
     }
     if (rawLine.startsWith("--- ")) {
-      oldPath = diffHeaderPath(rawLine.slice(4));
-      continue;
-    }
-    if (rawLine.startsWith("+++ ")) {
-      const newPath = diffHeaderPath(rawLine.slice(4));
-      current = newPath === "/dev/null" ? oldPath : newPath;
-      if (current && !linesByFile.has(current)) linesByFile.set(current, []);
-      continue;
-    }
-    // hunk 头（@@ …）、\ No newline、二进制块行都不是改动内容。
-    if (current && /^[ +-]/.test(rawLine)) linesByFile.get(current).push(rawLine);
+      const path = diffHeaderPath(rawLine.slice(4));
+      if (path === undefined) errors.push(`diff 头路径解析失败：${rawLine}，按全量处理`);
+      else if (path === "/dev/null") block.newFile = true;
+      else block.oldPath = path;
+    } else if (rawLine.startsWith("+++ ")) {
+      const path = diffHeaderPath(rawLine.slice(4));
+      if (path === undefined) errors.push(`diff 头路径解析失败：${rawLine}，按全量处理`);
+      else if (path === "/dev/null") block.deleted = true;
+      else block.newPath = path;
+    } else if (rawLine.startsWith("new file mode")) block.newFile = true;
+    else if (rawLine.startsWith("deleted file mode")) block.deleted = true;
+    else if (/^(?:rename|copy) (?:from|to) |^similarity index /.test(rawLine)) block.renamed = true;
+    else if (/^(?:old|new) mode /.test(rawLine)) block.modeChanged = true;
+    else if (/^Binary files |^GIT binary patch/.test(rawLine)) block.binary = true;
   }
-  return linesByFile;
+  finish();
+  return { blocks, errors };
 }
 
+/** `--- a/<路径>` / `+++ b/<路径>` 的路径；带引号且含转义（解不出原路径）时返回 undefined。 */
 function diffHeaderPath(header) {
-  // git 在路径含引号、空格等特殊字符时会加引号，结尾可能带一个制表符
-  // 占位；常见路径两样都没有。
-  return header
-    .replace(/\t$/, "")
-    .replace(/^"(.*)"$/, "$1")
-    .replace(/^[ab]\//, "");
+  const text = header.replace(/\t$/, "");
+  if (text === "/dev/null") return text;
+  const unquoted = unquotePath(text);
+  if (unquoted === undefined) return undefined;
+  const match = /^[ab]\/(.+)$/.exec(unquoted);
+  return match ? match[1] : undefined;
+}
+
+/** `diff --git a/<路径> b/<路径>` 两半相同时取路径（二进制块没有 ---/+++ 行时用）。 */
+function gitHeaderPath(rest) {
+  const quoted = /^("(?:[^"\\]|\\.)*") ("(?:[^"\\]|\\.)*")$/.exec(rest);
+  const halves = quoted ? [quoted[1], quoted[2]] : splitUnquotedHalves(rest);
+  if (!halves) return null;
+  const [a, b] = halves.map(unquotePath);
+  if (a === undefined || b === undefined) return null;
+  if (!a.startsWith("a/") || !b.startsWith("b/") || a.slice(2) !== b.slice(2)) return null;
+  return a.slice(2);
+}
+
+function splitUnquotedHalves(rest) {
+  if (rest.length % 2 === 0) return null;
+  const half = (rest.length - 1) / 2;
+  if (rest[half] !== " ") return null;
+  return [rest.slice(0, half), rest.slice(half + 1)];
+}
+
+function unquotePath(text) {
+  if (!text.startsWith('"')) return text;
+  const match = /^"(.*)"$/.exec(text);
+  // 带反斜杠转义（八进制、\" 等）的路径不去猜，交给调用方判全量。
+  if (!match || match[1].includes("\\")) return undefined;
+  return match[1];
 }
 
 function main() {
@@ -228,22 +382,24 @@ function runCli(args) {
     // 的 runner 上也一样能跑。
     return decideTier({
       files: splitLines(git(["-c", "core.quotePath=false", "diff", "--no-renames", "--name-only", base, "HEAD"])),
-      diff: git(["diff", "--no-renames", "-U0", base, "HEAD"]),
+      diff: git(["-c", "core.quotePath=false", "diff", "--no-renames", "-U0", base, "HEAD"]),
       isReferenced,
     });
   }
   if (args[0] === "--gate") {
     // 门槛跑在沙箱里、拿不到 forge：base 用本地 git 取，origin/main 不在
     // 本地就退回 main。比的是工作区（不带 HEAD），并把未跟踪文件并进改
-    // 动列表——还没提交的新文件不能被漏掉。
+    // 动列表——还没提交的新文件没有 diff 内容，decideTier 一律判全量。
     const base = mergeBase();
+    const untracked = splitLines(git(["-c", "core.quotePath=false", "ls-files", "--others", "--exclude-standard"]));
     return decideTier({
       files: [
         ...splitLines(git(["-c", "core.quotePath=false", "diff", "--no-renames", "--name-only", base])),
-        ...splitLines(git(["ls-files", "--others", "--exclude-standard"])),
+        ...untracked,
       ],
-      diff: git(["diff", "--no-renames", "-U0", base]),
+      diff: git(["-c", "core.quotePath=false", "diff", "--no-renames", "-U0", base]),
       isReferenced,
+      untracked,
     });
   }
   throw new Error("用法：node scripts/change-tier.mjs --base <ref> | --gate");
@@ -272,7 +428,7 @@ function git(args) {
 function isReferenced(text) {
   const result = spawnSync(
     "git",
-    ["grep", "-F", "-l", "-e", text, "--", "e2e/**", "*.test.ts", "*.test.tsx", "*.spec.ts"],
+    ["grep", "-F", "-l", "-e", text, "--", "e2e/**", "*.test.ts", "*.test.tsx", "*.test.mjs", "*.spec.ts", "*.spec.tsx"],
     { encoding: "utf8", maxBuffer: 64 * 1024 * 1024 },
   );
   if (result.status === 1) return null;
