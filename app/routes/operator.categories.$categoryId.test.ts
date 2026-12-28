@@ -1592,6 +1592,17 @@ describe("/operator/categories/:categoryId 费率修改记录（#3054）", () =>
     expect(await changesOf()).toHaveLength(0);
   });
 
+  it("财务保存校验失败（自定义但缺输入框）：400 且零行", async () => {
+    const { route, commitLogin } = await loadRoute();
+    const cookie = await loginOperator(commitLogin, "finance");
+    const form = editForm({ feeMode: "global", paymentFeeMode: "custom" });
+    const result = (await route.action(
+      actionArgs("plumbing", form, { Cookie: cookie }),
+    )) as { init: ResponseInit };
+    expect(result.init.status).toBe(400);
+    expect(await changesOf()).toHaveLength(0);
+  });
+
   it("普通运营：不带费率键成功保存零行，带费率键 403 同样零行", async () => {
     const { route, commitLogin } = await loadRoute();
     const generalCookie = await loginOperator(commitLogin, "general");
