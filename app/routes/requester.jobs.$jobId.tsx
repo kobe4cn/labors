@@ -1573,6 +1573,10 @@ export async function loader({ request, params }: Route.LoaderArgs) {
     // 阶段已变（如打开页面后 Worker 才 Check-in）就 409 重读，不按旧
     // 金额确认新结算。No-show 时 row.status 是 withdrawn，原样带回。
     cancelPhase: cancelGrabbed || row.status === "open" ? row.status : null,
+    // 同上（#3200）：确认时带回的价格，action 发现价格已变（先后执行的
+    // 降价）就 409 重读。Grab 后价格不能改（Variation 改托管净额），带
+    // 出去不会误伤。
+    cancelPrice: job.price,
     cancelCallOutFeeCents,
     cancelRefundCents,
     // No-show 全退确认块的两行金额之一（#2602）：Service Fee 按账本
@@ -2158,6 +2162,14 @@ export async function action({ request, params }: Route.ActionArgs) {
     //（非页面调用方）时按当前状态结算，Core 自己判断能否取消。
     const expectedPhase = form.get("cancelPhase");
     if (expectedPhase !== null && expectedPhase !== row.status) {
+      return cancelStaleData();
+    }
+    // 页面还带回确认时的价格：先后执行的「降价 + 取消」两个请求都能
+    // 成功，取消会按新价退款，确认框按旧价显示的金额与实际不符
+    //（#3200）。与 cancelPhase 同口径：带了但不一致就 409 重读；不带
+    //（非页面调用方）不强制，Core 自己按当前价结算。
+    const expectedPrice = form.get("cancelPrice");
+    if (expectedPrice !== null && expectedPrice !== String(job.price)) {
       return cancelStaleData();
     }
     try {
@@ -3048,6 +3060,7 @@ export default function RequesterJobDetailPage() {
     reopen,
     cancelCheckedIn,
     cancelPhase,
+    cancelPrice,
     cancelCallOutFeeCents,
     cancelRefundCents,
     cancelFeeNetCents,
@@ -4319,6 +4332,9 @@ export default function RequesterJobDetailPage() {
                 if (cancelPhase !== null) {
                   formData.set("cancelPhase", cancelPhase);
                 }
+                // 确认时的价格（#3200）：先后执行的「降价 + 取消」会让
+                // 确认金额与实际退款不符，action 比对不一致就 409 重读。
+                formData.set("cancelPrice", String(cancelPrice));
                 submit(formData, { method: "post", action: "." });
               }}
             >
