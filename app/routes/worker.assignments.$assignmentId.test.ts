@@ -6550,6 +6550,15 @@ describe("/worker/assignments/:assignmentId 页面：照片证据被拒的字段
       "capturedOutOfWindow",
       "The photos were taken outside the allowed time",
     ],
+    // #3254：魔数认不出（伪装 image/png 的文本）→ notImage，文案与
+    // Credential 的 photoNotImage 一致（zh 抽签到表单，en 抽完工表单）。
+    ["grabbed", "zh-CN", "notImage", "文件必须是 JPG、PNG、WebP 或 HEIC 图片。"],
+    [
+      "checkedIn",
+      "en",
+      "notImage",
+      "The file must be a JPG, PNG, WebP or HEIC image.",
+    ],
   ] as const)(
     "状态 %s、语言 %s、错误码 %s：照片字段下显示对应文案",
     async (status, lang, photoCode, message) => {

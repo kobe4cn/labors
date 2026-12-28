@@ -312,14 +312,14 @@ describe("parseCheckInForm：照片按魔数校验（ACC-015）", () => {
     { label: "占位字节", bytes: new Uint8Array([1, 2, 3, 4]) },
     { label: "PNG 签名缺最后 1 字节", bytes: PNG_BYTES.subarray(0, 7) },
   ])(
-    "$label + 伪装成 image/png → 400 photo invalid，不进 Core 命令",
+    "$label + 伪装成 image/png → 400 photo notImage，不进 Core 命令",
     async ({ bytes }) => {
       const fd = new FormData();
       fd.append("photo", new File([bytes], "x.png", { type: "image/png" }));
 
       const result = await parseCheckInForm(fd, NOW);
 
-      expect(result).toEqual({ ok: false, fieldErrors: { photo: "invalid" } });
+      expect(result).toEqual({ ok: false, fieldErrors: { photo: "notImage" } });
     },
   );
 
@@ -356,16 +356,28 @@ describe("parseEvidenceForm：照片按魔数校验（ACC-015）", () => {
     { label: "GIF（白名单外的图片）", bytes: GIF_BYTES },
     { label: "占位字节", bytes: new Uint8Array([1, 2, 3, 4]) },
   ])(
-    "$label + 伪装成 image/png → 400 photo invalid，不进 Core 命令",
+    "$label + 伪装成 image/png → 400 photo notImage，不进 Core 命令",
     async ({ bytes }) => {
       const fd = evidenceForm();
       fd.set("photos", new File([bytes], "x.png", { type: "image/png" }));
 
       const result = await parseEvidenceForm(fd, "en", NOW);
 
-      expect(result).toEqual({ ok: false, fieldErrors: { photo: "invalid" } });
+      expect(result).toEqual({ ok: false, fieldErrors: { photo: "notImage" } });
     },
   );
+
+  it("PNG 签名缺最后 1 字节 → photo notImage（与签到同一判定）", async () => {
+    const fd = evidenceForm();
+    fd.set(
+      "photos",
+      new File([PNG_BYTES.subarray(0, 7)], "x.png", { type: "image/png" }),
+    );
+
+    const result = await parseEvidenceForm(fd, "en", NOW);
+
+    expect(result).toEqual({ ok: false, fieldErrors: { photo: "notImage" } });
+  });
 
   it.each([
     { label: "JPEG", bytes: JPEG_BYTES, expected: "image/jpeg" },
@@ -394,7 +406,7 @@ describe("parseEvidenceForm：照片按魔数校验（ACC-015）", () => {
     },
   );
 
-  it("两张里只有一张认不出 → 整单 400 photo invalid", async () => {
+  it("两张里只有一张认不出 → 整单 400 photo notImage", async () => {
     const fd = evidenceForm();
     fd.set("photos", new File([JPEG_BYTES], "ok.jpg", { type: "image/jpeg" }));
     fd.append(
@@ -404,7 +416,7 @@ describe("parseEvidenceForm：照片按魔数校验（ACC-015）", () => {
 
     const result = await parseEvidenceForm(fd, "en", NOW);
 
-    expect(result).toEqual({ ok: false, fieldErrors: { photo: "invalid" } });
+    expect(result).toEqual({ ok: false, fieldErrors: { photo: "notImage" } });
   });
 });
 

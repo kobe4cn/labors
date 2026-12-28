@@ -292,6 +292,7 @@ const zhCN: Record<keyof typeof enWorker, string> = {
   "worker.assignment.error.note.tooLong": "说明最多 2000 字。",
   "worker.assignment.error.photo.required": "请至少选择一张照片。",
   "worker.assignment.error.photo.invalid": "照片字段无效。",
+  "worker.assignment.error.photo.notImage": "文件必须是 JPG、PNG、WebP 或 HEIC 图片。",
   "worker.assignment.error.photo.tooMany": "最多 10 张照片。",
   "worker.assignment.error.photo.tooLarge": "每张照片不超过 10 MB。",
   // Core 拒绝照片证据（#404）：不拼提交值。tooFew 的文案带本类别最少
@@ -345,6 +346,7 @@ const zhCN: Record<keyof typeof enWorker, string> = {
   // .tooMany 写的是 10 张（完工凭证的档），不能复用。
   "worker.assignment.warranty.repair.error.photo.required": "请至少选择一张返修照片。",
   "worker.assignment.warranty.repair.error.photo.invalid": "照片字段无效。",
+  "worker.assignment.warranty.repair.error.photo.notImage": "文件必须是 JPG、PNG、WebP 或 HEIC 图片。",
   "worker.assignment.warranty.repair.error.photo.tooMany": "最多 5 张照片。",
   "worker.assignment.warranty.repair.error.photo.tooLarge": "每张照片不超过 10 MB。",
   // 说明与打回理由同一套规则（≤500 字符，MAX_CLAIM_DESCRIPTION_LENGTH）。
@@ -433,6 +435,8 @@ const zhCN: Record<keyof typeof enWorker, string> = {
     "有照片太大，无法上传。",
   "worker.assignment.dispute.raise.error.photo.invalid":
     "照片读取失败，请重新选择图片文件。",
+  "worker.assignment.dispute.raise.error.photo.notImage":
+    "文件必须是 JPG、PNG、WebP 或 HEIC 图片。",
   // Worker 视角的 Dispute 裁决状态卡（#1214）：译名按统一译名表
   //（运营 / 发单方 / 返工，Dispute 保留英文）。拆分金额用前后缀键拼。
   "worker.assignment.dispute.status.title.awaiting": "等待运营裁决",

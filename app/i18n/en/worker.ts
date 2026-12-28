@@ -327,6 +327,8 @@ export default {
   "worker.assignment.error.note.tooLong": "The note must be 2000 characters or fewer.",
   "worker.assignment.error.photo.required": "Please choose at least one photo.",
   "worker.assignment.error.photo.invalid": "The photo field is invalid.",
+  "worker.assignment.error.photo.notImage":
+    "The file must be a JPG, PNG, WebP or HEIC image.",
   "worker.assignment.error.photo.tooMany": "At most 10 photos.",
   "worker.assignment.error.photo.tooLarge": "Each photo must be 10 MB or smaller.",
   // Core 拒绝照片证据（#404）：不拼提交值。tooFew 的文案带本类别最少
@@ -390,6 +392,8 @@ export default {
     "Please choose at least one repair photo.",
   "worker.assignment.warranty.repair.error.photo.invalid":
     "The photo field is invalid.",
+  "worker.assignment.warranty.repair.error.photo.notImage":
+    "The file must be a JPG, PNG, WebP or HEIC image.",
   "worker.assignment.warranty.repair.error.photo.tooMany": "At most 5 photos.",
   "worker.assignment.warranty.repair.error.photo.tooLarge":
     "Each photo must be 10 MB or smaller.",
@@ -495,6 +499,8 @@ export default {
     "One of the photos is too large.",
   "worker.assignment.dispute.raise.error.photo.invalid":
     "The photos couldn't be read. Please choose image files again.",
+  "worker.assignment.dispute.raise.error.photo.notImage":
+    "The file must be a JPG, PNG, WebP or HEIC image.",
   // Worker 视角的 Dispute 裁决状态卡（#1214）：等待 / 返工 / 三种已确认
   // 结果。带金额的一条用前后缀键拼（t 不支持插值，写法同 requester 侧）；
   // 已确认的三条都注明裁决为终局（GLOSSARY「Dispute」）。
