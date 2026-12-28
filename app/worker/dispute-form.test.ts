@@ -267,18 +267,18 @@ describe("parseDisputeForm：照片按魔数校验（ACC-015）", () => {
     { label: "GIF（白名单外的图片）", bytes: GIF_BYTES },
     { label: "占位字节", bytes: new Uint8Array([1, 2, 3]) },
   ])(
-    "$label + 伪装成 image/png → 400 disputePhoto invalid，不进 Core 命令",
+    "$label + 伪装成 image/png → 400 disputePhoto notImage，不进 Core 命令",
     async ({ bytes }) => {
       const fd = disputeForm("Not done.", 0);
       fd.append("photos", new File([bytes], "x.png", { type: "image/png" }));
 
       const fieldErrors = await parseErrors(fd);
 
-      expect(fieldErrors).toEqual({ disputePhoto: "invalid" });
+      expect(fieldErrors).toEqual({ disputePhoto: "notImage" });
     },
   );
 
-  it("两张里只有一张认不出 → 整单 400 disputePhoto invalid", async () => {
+  it("两张里只有一张认不出 → 整单 400 disputePhoto notImage", async () => {
     const fd = disputeForm("Not done.", 0);
     fd.append("photos", jpeg());
     fd.append(
@@ -288,7 +288,7 @@ describe("parseDisputeForm：照片按魔数校验（ACC-015）", () => {
 
     const fieldErrors = await parseErrors(fd);
 
-    expect(fieldErrors).toEqual({ disputePhoto: "invalid" });
+    expect(fieldErrors).toEqual({ disputePhoto: "notImage" });
   });
 
   it.each([
