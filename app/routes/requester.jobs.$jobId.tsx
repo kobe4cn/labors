@@ -152,7 +152,10 @@ import {
   type RefundCardLine,
 } from "../requester/cancel-settlement";
 import { requesterDisputeView } from "../requester/dispute-status";
-import { offsetExternalRefunds } from "../requester/external-refund-offset";
+import {
+  offsetExternalRefunds,
+  type RefundLineWithIntent,
+} from "../requester/external-refund-offset";
 import { originalAmountsFor } from "../requester/original-amounts";
 import { parseRejectForm } from "../requester/reject-form";
 // 延长超上限的最晚时刻（#2816 X11）：maxReopenEnd 与 Core 校验同一来源，
@@ -739,13 +742,17 @@ export async function loader({ request, params }: Route.LoaderArgs) {
   // 网关外退款抵扣差额（#3127，REF-036，方案 A）：取消前有人在 Stripe
   // 后台对该单的 PaymentIntent 做了退款（origin=external，不挂在退款分
   // 录上），取消后派发按可退余额封顶、只退了剩余部分，其余写成差额
-  // 记录——这部分发单方实际已拿回，按退款卡行序（Job price → Service
-  // Fee → Payment Fee）把各行差额抵扣成「已退」，抵扣后仍剩的才显示
-  // 「不会自动退回」，与 Stripe 实际到账、运营 Totals 一致。只在退款卡
-  // 有差额记录时才查（没有差额就没有要抵扣的，现有查库次数不变），
-  // 一次查询、只按本 Job 差额分录的 PI（次数不随全表增长，#1101）。
+  // 记录——这部分发单方实际已拿回，按行序把各行差额抵扣成「已退」，
+  // 抵扣后仍剩的才显示「不会自动退回」，与 Stripe 实际到账、运营 Totals
+  // 一致（#3187：Grab 后取消卡与开工后放弃提示同样抵扣）。只在退款卡、
+  // Grab 后取消卡或放弃提示有差额记录时才查（没有差额就没有要抵扣的，
+  // 现有查库次数不变），一次查询、只按本 Job 差额分录的 PI（次数不随
+  // 全表增长，#1101）。
   const externalByIntent = new Map<string, Cents>();
-  if (refundCard !== null && outcomes.shortfalls.length > 0) {
+  if (
+    (refundCard !== null || postGrabCancelBase !== null || abandoned) &&
+    outcomes.shortfalls.length > 0
+  ) {
     // 财务已登记的网关外退款（registerExternalRefund，#2093/#2274）会
     // 写 gateway_refunds / gateway_refund_parts，reference 就是退款号，
     // 金额已经算进该行「已退」，不能重复计算。webhook 可能被伪造或金
@@ -767,6 +774,12 @@ export async function loader({ request, params }: Route.LoaderArgs) {
       );
     }
   }
+  // 一条分录 → 抵扣行（#3127/#3187）：三格网关结果 + 该行配对的差额分录
+  // PI，写法在退款卡、Grab 后取消卡、放弃提示三处相同。
+  const offsetLine = (line: RefundCardLine): RefundLineWithIntent => ({
+    display: refundLineOf(line, outcomes),
+    paymentIntentId: shortfallIntentOf(line, outcomes),
+  });
   const refund =
     refundCard === null
       ? null
@@ -777,27 +790,9 @@ export async function loader({ request, params }: Route.LoaderArgs) {
           // 三行原样返回，与既有行为一致。
           const [jobPrice, serviceFee, paymentFee] = offsetExternalRefunds(
             [
-              {
-                display: refundLineOf(refundCard.jobPrice, outcomes),
-                paymentIntentId: shortfallIntentOf(
-                  refundCard.jobPrice,
-                  outcomes,
-                ),
-              },
-              {
-                display: refundLineOf(refundCard.serviceFee, outcomes),
-                paymentIntentId: shortfallIntentOf(
-                  refundCard.serviceFee,
-                  outcomes,
-                ),
-              },
-              {
-                display: refundLineOf(refundCard.paymentFee, outcomes),
-                paymentIntentId: shortfallIntentOf(
-                  refundCard.paymentFee,
-                  outcomes,
-                ),
-              },
+              offsetLine(refundCard.jobPrice),
+              offsetLine(refundCard.serviceFee),
+              offsetLine(refundCard.paymentFee),
             ],
             externalByIntent,
           );
@@ -850,15 +845,19 @@ export async function loader({ request, params }: Route.LoaderArgs) {
         .map((entry) => ({ amountCents: entry.amount })),
     );
   // Grab 后取消卡的退回行按网关结果拆两格加总（#1876）：金额口径仍是
-  // 账本分录的合计，多笔分录逐行配对后相加。只下发金额数字（loader
-  // 数据要过 JSON 序列化）。
+  // 账本分录的合计，多笔分录逐行配对后相加。有网关外退款时按行序抵扣
+  //（#3187，同上面的退款卡）——全部行一次传给 offsetExternalRefunds：
+  // 同一 PI 的额度要在行间递减，逐行单独调用会重复抵。只下发金额数字
+  //（loader 数据要过 JSON 序列化）。
   const postGrabCancel = (() => {
     if (postGrabCancelBase === null) return null;
     let refundedCents = 0;
     let processingCents = 0;
     let notAutoRefundedCents = 0;
-    for (const line of postGrabCancelBase.refundLines) {
-      const display = refundLineOf(line, outcomes);
+    for (const display of offsetExternalRefunds(
+      postGrabCancelBase.refundLines.map(offsetLine),
+      externalByIntent,
+    )) {
       refundedCents += display.refundedCents;
       processingCents += display.processingCents;
       notAutoRefundedCents += display.notAutoRefundedCents;
@@ -893,7 +892,11 @@ export async function loader({ request, params }: Route.LoaderArgs) {
         notAutoRefundedCents: 0,
       };
     }
-    const display = refundLineOf(line, outcomes);
+    // 有网关外退款时同样抵扣（#3187，方案与口径同上面的退款卡）
+    const [display] = offsetExternalRefunds(
+      [offsetLine(line)],
+      externalByIntent,
+    );
     let status: "refunded" | "processing" | "partial";
     if (display.processingCents > 0) {
       status = "processing";
