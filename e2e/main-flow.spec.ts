@@ -6236,6 +6236,111 @@ test.describe.serial("主链路", () => {
     }
   });
 
+  // 改价并发落败按页面确认的旧价拒绝（#3201，#784「动钱操作的确认金额以
+  // 页面加载时为准」）：两个标签页都在 NZ$120 时打开详情页，A 先降到 80
+  // 生效；B 还停在 120 的页面再提交「降到 100」——以前服务端按重读到的 80
+  // 当成加价 80→100、留下 pending 的 price_change Top-up；现在改价表单带
+  // 隐藏的 expectedPrice（页面加载时的价格，分），与库里价格不同回 409，
+  // 显示「状态已变、请刷新」提示，价格仍是 80，没有 Top-up。刷新后按新的
+  // 确认价照常降价；expectedPrice 不合法回 400、不动数据。自带 Requester
+  // 与登录，不弄脏 requester-1。
+  test("改价并发落败：旧页面的降价按确认价 409、不留 Top-up，刷新后照常降价，expectedPrice 不合法 400（#3201）", async ({
+    browser,
+  }) => {
+    const requester = await repo.createUser({
+      phone: "+64210032010",
+      role: "requester",
+    });
+    const context = await browser.newContext({
+      baseURL: process.env.E2E_BASE_URL,
+    });
+    try {
+      const job = await publishE2eJob(requester.id, "E2E 3201 stale reprice");
+      const path = `/requester/jobs/${job.id}`;
+      const stale = await context.newPage();
+      await login(stale, "+64210032010", path);
+      const fresh = await context.newPage();
+      await fresh.goto(path);
+      const priceRow = (page: typeof stale) =>
+        page.getByText("Job price", { exact: true }).first().locator("..");
+      for (const page of [stale, fresh]) {
+        await expect(page.getByLabel("New job price")).toHaveValue("120.00");
+        await expect(page.locator('input[name="expectedPrice"]')).toHaveValue(
+          "12000",
+        );
+      }
+
+      // A：降到 80，生效。
+      await fresh.getByLabel("New job price").fill("80");
+      await fresh.getByRole("button", { name: "Update price" }).click();
+      await expect(priceRow(fresh)).toContainText("NZ$80.00");
+      await expect(fresh.locator('input[name="expectedPrice"]')).toHaveValue(
+        "8000",
+      );
+
+      // B：旧页面（确认价仍是 12000）提交降到 100 → 409 与冲突提示。
+      await expect(stale.locator('input[name="expectedPrice"]')).toHaveValue(
+        "12000",
+      );
+      await stale.getByLabel("New job price").fill("100");
+      const conflict = stale.waitForResponse(
+        (response) => response.request().method() === "POST",
+      );
+      await stale.getByRole("button", { name: "Update price" }).click();
+      expect((await conflict).status()).toBe(409);
+      await expect(
+        stale.getByText("This job's status has changed", { exact: false }),
+      ).toBeVisible();
+      await expect(stale.getByText("Something went wrong")).toHaveCount(0);
+      expect((await repo.getJob(job.id))?.price).toBe(8000);
+      expect(
+        (await repo.getTopUpsByJobIds([job.id])).get(job.id) ?? [],
+      ).toEqual([]);
+
+      // 刷新后按新的确认价（8000）照常降到 60。
+      await stale.reload();
+      await expect(stale.locator('input[name="expectedPrice"]')).toHaveValue(
+        "8000",
+      );
+      await stale.getByLabel("New job price").fill("60");
+      await stale.getByRole("button", { name: "Update price" }).click();
+      await expect(priceRow(stale)).toContainText("NZ$60.00");
+      expect((await repo.getJob(job.id))?.price).toBe(6000);
+
+      // expectedPrice 是不可信输入：不合法（全角数字、前导零、File）400，
+      // 价格与 Top-up 不变。
+      const statuses = await stale.evaluate(async (target) => {
+        const out: number[] = [];
+        const bad: (string | File)[] = [
+          "６０００",
+          "06000",
+          "60\n00",
+          new File(["6000"], "x.txt"),
+        ];
+        for (const value of bad) {
+          const body = new FormData();
+          body.set("intent", "changePrice");
+          body.set("price", "50.00");
+          body.set("expectedPrice", value);
+          const response = await fetch(target, {
+            method: "POST",
+            body,
+            redirect: "manual",
+          });
+          out.push(response.status);
+        }
+        return out;
+      }, path);
+      expect(statuses).toEqual([400, 400, 400, 400]);
+      expect((await repo.getJob(job.id))?.price).toBe(6000);
+      expect(
+        (await repo.getTopUpsByJobIds([job.id])).get(job.id) ?? [],
+      ).toEqual([]);
+    } finally {
+      await context.close();
+    }
+  });
+
   // No-show 后重新放出（#2660，票面 Browser check；ADR 0022）：已判
   // No-show、Time Window 剩余 ≥ 宽限 + 60 分钟时，No-show 卡片里有
   // 「Re-release to other workers」次要按钮，标题旁状态签是 No-show 专用
