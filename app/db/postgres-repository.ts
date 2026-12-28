@@ -131,7 +131,11 @@ import {
 } from "../worker/bank-account-crypto.server";
 import { maskNzBankAccount } from "../worker/bank-account";
 import { JOB_OPENED_CHANNEL, notifyJobListChanged } from "./job-events";
-import { currentAmbientTx, type Db } from "./ambient-transaction";
+import {
+  claimAmbientExclusive,
+  currentAmbientTx,
+  type Db,
+} from "./ambient-transaction";
 import * as schema from "./schema";
 
 /**
@@ -150,7 +154,8 @@ import * as schema from "./schema";
  * 单 bigint 锁本来就处在不同键空间，这里再取不同值加以区分
  * （"EXCL" 四个字母的 ASCII 字节拼成，须在 int4 范围内）。
  */
-const EXCLUSIVE_LOCK_NAMESPACE = 0x4558_434c;
+// 导出给测试：阻塞用例要另开连接占住同一把锁（#3267）。
+export const EXCLUSIVE_LOCK_NAMESPACE = 0x4558_434c;
 
 /**
  * claimJobPush 每日上限计数用的双 int 形式 advisory lock 的命名空间
@@ -6210,24 +6215,13 @@ export class PostgresRepository implements Repository {
     key: "payout" | "advance",
     fn: () => Promise<T>,
   ): Promise<T> {
-    // exclusive 有意不进环境事务（见 withExclusiveLock）：锁连接是另借
-    // 的，fn 里的业务写留在池上各自自动提交——Payout 中途失败时已转账
-    // 的账目必须留下，不能被外层回滚。在 runAudited 里调用会把「锁」
-    // 与「写」劈在两个事务里，入口直接拒绝（放在这里，连 exclusiveTurns
-    // 的进程内排队都不进）；Payout.run 的审计由资金票在命令返回后用
-    // record() 单独写。
-    if (currentAmbientTx() !== undefined) {
-      return Promise.reject(
-        new Error(
-          "exclusive 不能在 runAudited 里调用：锁事务有意不与环境事务共用连接",
-        ),
-      );
-    }
-    // 必须先过这层进程内串行再拿锁：锁要占一条连接，fn 里的业务写入
-    // 还要再向同一个池借连接，若同池的多个调用都挂着等锁，池会被
-    // 借空而死锁。
+    // 必须先过这层进程内串行再拿锁，两条分支都要：锁要占一条连接
+    // （环境事务分支占的是事务自己的连接），fn 里的业务写入还要再向
+    // 同一个池借连接，若同池的多个调用都挂着等锁，池会被借空而死锁——
+    // Web 池默认 max 10，被借满时 runPayout（老分支）持锁写账要等
+    // 5 秒建连超时才失败。
     const run = (this.exclusiveTurns.get(key) ?? Promise.resolve()).then(() =>
-      this.withExclusiveLock(key, fn),
+      this.inExclusiveTurn(key, fn),
     );
     // 无论成败都放行下一次排队；调用方拿到的是原始结果 / 原始异常
     this.exclusiveTurns.set(
@@ -6240,11 +6234,38 @@ export class PostgresRepository implements Repository {
     return run;
   }
 
+  /** exclusiveTurns 排到后的执行：按是否在环境事务里分两条分支（#3267）。 */
+  private async inExclusiveTurn<T>(
+    key: "payout" | "advance",
+    fn: () => Promise<T>,
+  ): Promise<T> {
+    const ambient = currentAmbientTx();
+    if (ambient === undefined) {
+      return this.withExclusiveLock(key, fn);
+    }
+    // 环境事务分支：锁与 fn 的业务写、审计行同在一个事务连接上，一起
+    // 提交或回滚，锁随事务结束释放。同 key 重入（runAudited 里先后两次
+    // 拿同一 key）事务已持锁，直接执行、不再发锁语句；换 key 由
+    // claimAmbientExclusive 抛错——一个事务只拿一把锁，两把事务级锁
+    // 交叉等待会互相卡死。
+    if (claimAmbientExclusive(key) === "reentrant") {
+      return fn();
+    }
+    // 锁键与 withExclusiveLock 逐字一致：两种分支、多个进程互斥同一把锁。
+    await ambient.execute(
+      sql`select pg_advisory_xact_lock(${EXCLUSIVE_LOCK_NAMESPACE}, hashtext(${"labors:" + key}))`,
+    );
+    return fn();
+  }
+
   /**
-   * 拿 advisory xact lock 后执行 fn：同一 key 的锁全库同时只有一把，
-   * 多个进程（各自独立的连接池）也因此串行。锁事务本身不写数据：
-   * fn 里的业务写入照常走 this.db（连接池、各自自动提交），不放进这个
-   * 事务——Payout 中途失败时已转账的账目必须留下，不能被一起回滚。
+   * 环境事务外的分支（runPayout、advanceToNow 等）：另借一条连接拿
+   * advisory xact lock 后执行 fn。同一 key 的锁全库同时只有一把，多个
+   * 进程（各自独立的连接池）也因此串行。锁事务本身不写数据：fn 里的
+   * 业务写入照常走 this.db（连接池、各自自动提交），不放进这个事务——
+   * runPayout 有意留在环境事务外调用：中途失败时已转账的账目必须留下，
+   * 不能被一起回滚，审计由资金票在命令返回后用 record() 单独写。
+   * 在环境事务里调用不走这条分支（见 inExclusiveTurn）。
    */
   private async withExclusiveLock<T>(
     key: "payout" | "advance",
