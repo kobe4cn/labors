@@ -2395,6 +2395,49 @@ describe("/operator/categories/:categoryId action：审计（#3103）", () => {
     expect(rows[0].reason).toBeNull();
   });
 
+  it("财务改费率保存：费率修改记录照常追加，审计仍恰好一条 category.update", async () => {
+    const { route, commitLogin } = await loadRoute();
+    const cookie = await loginOperator(commitLogin, "finance");
+
+    const response = (await route.action(
+      actionArgs(
+        "plumbing",
+        editForm({
+          feeMode: "global",
+          paymentFeeMode: "custom",
+          paymentFeePercent: "3",
+          paymentFeeFixed: "0.50",
+        }),
+        { Cookie: cookie },
+      ),
+    )) as Response;
+
+    expect(response.status).toBe(302);
+    expect(await state.repo!.listCategoryFeeChanges("plumbing")).toHaveLength(1);
+    const rows = await auditRows();
+    expect(rows.map((r) => r.action)).toEqual(["category.update"]);
+    expect(rows[0].object).toEqual({ type: "category", id: "plumbing" });
+    expect(rows[0].reason).toBeNull();
+  });
+
+  it("普通运营带费率字段保存：403，审计 0 条", async () => {
+    const { route, commitLogin } = await loadRoute();
+    const cookie = await loginOperator(commitLogin, "general");
+
+    const caught = await catchThrown(() =>
+      route.action(
+        actionArgs(
+          "plumbing",
+          editForm({ feeMode: "custom", feePercent: "5", feeFixed: "0" }),
+          { Cookie: cookie },
+        ),
+      ),
+    );
+
+    expect((caught as { init?: ResponseInit }).init?.status).toBe(403);
+    expect(await auditRows()).toHaveLength(0);
+  });
+
   it("参数校验失败（400）：审计 0 条", async () => {
     const { route, commitLogin } = await loadRoute();
     const cookie = await loginOperator(commitLogin, "general");
