@@ -15,6 +15,18 @@ import {
   protocolAndAt,
   slashBackslash,
 } from "../test/malicious-inputs";
+import {
+  GIF_BYTES,
+  HEIC_BRANDS,
+  HEIF_BRANDS,
+  HTML_BYTES,
+  isobmffBytes,
+  JPEG_BYTES,
+  PNG_BYTES,
+  SVG_BYTES,
+  utf8,
+  WEBP_BYTES,
+} from "../test/photo-bytes";
 import { MAX_PHOTO_BYTES } from "./evidence-form";
 import { parseCredentialForm } from "./credential-form";
 
@@ -27,7 +39,7 @@ function applyForm(
   fd.append("licenceNumber", overrides.licenceNumber ?? "EW 123456");
   fd.append(
     "photo",
-    new File([new Uint8Array([1, 2, 3])], "licence.jpg", { type: "image/jpeg" }),
+    new File([JPEG_BYTES], "licence.jpg", { type: "image/jpeg" }),
   );
   return fd;
 }
@@ -42,7 +54,7 @@ async function rejectedWith(
 }
 
 describe("parseCredentialForm：合法输入", () => {
-  it("ok：执照号 trim 后、照片字节与白名单 contentType 直通，typeId 原样", async () => {
+  it("ok：执照号 trim 后、照片字节与魔数识别的 contentType，typeId 原样", async () => {
     const result = await parseCredentialForm(applyForm({ licenceNumber: "  EW 12-34  " }));
 
     expect(result).toEqual({
@@ -50,7 +62,7 @@ describe("parseCredentialForm：合法输入", () => {
       value: {
         typeId: "electrician",
         licenceNumber: "EW 12-34",
-        photo: { data: new Uint8Array([1, 2, 3]), contentType: "image/jpeg" },
+        photo: { data: JPEG_BYTES, contentType: "image/jpeg" },
       },
     });
   });
@@ -135,26 +147,75 @@ describe("parseCredentialForm 照片", () => {
     await rejectedWith(fd, { photo: "photoTooLarge" });
   });
 
-  // content-type 白名单（safePhotoContentType，#319）：text/html 是同源
-  // 存储型 XSS 的载荷，SVG 可携带脚本，空串是部分浏览器对 HEIC 的上报
-  // 值（按票面预期拒绝）。去掉这一步检查照片就会先被存进照片库。
-  // （大小写变体经 File 构造会被规范成小写，到不了这里；由
-  // photo-content-type.test.ts 直接测函数覆盖。）
-  it.each(["text/plain", "text/html", "image/svg+xml", ""])(
-    "content-type %s：photoNotImage",
-    async (type) => {
-      const fd = applyForm();
-      fd.set("photo", new File([new Uint8Array([1])], "licence", { type }));
-      await rejectedWith(fd, { photo: "photoNotImage" });
-    },
-  );
-
   it("执照号与照片同时非法：两个错误都在，一次提交全部指出", async () => {
     const fd = applyForm({ licenceNumber: "EW/123" });
-    fd.set("photo", new File([new Uint8Array([1])], "note.txt", { type: "text/plain" }));
+    fd.set(
+      "photo",
+      new File([utf8("not an image")], "licence.jpg", { type: "image/jpeg" }),
+    );
     await rejectedWith(fd, {
       licenceNumber: "licenceInvalid",
       photo: "photoNotImage",
     });
   });
+});
+
+// 照片按魔数校验（ACC-015，#3211 之 1/3）：判定只看字节，客户端声明的
+// Content-Type 不再参与。text/html 存进照片库是同源存储型 XSS 的载荷
+// （#319），SVG 可携带脚本；去掉这一步检查，照片就会先被存进照片库
+// （Core 对「不是图片」照存）。0 字节文件仍走 photoMissing（缺失预检在
+// 读字节之前，浏览器没选文件的空控件就是这种），不进本组。
+describe("parseCredentialForm：照片按魔数校验（ACC-015）", () => {
+  it.each([
+    { label: "纯文本", bytes: utf8("hello world, definitely not an image") },
+    { label: "HTML", bytes: HTML_BYTES },
+    { label: "SVG", bytes: SVG_BYTES },
+    { label: "GIF（白名单外的图片）", bytes: GIF_BYTES },
+    { label: "占位字节", bytes: new Uint8Array([1, 2, 3, 4]) },
+    { label: "PNG 签名缺最后 1 字节", bytes: PNG_BYTES.subarray(0, 7) },
+  ])(
+    "$label 伪装成 image/jpeg → photoNotImage，不回字节",
+    async ({ bytes }) => {
+      const fd = applyForm();
+      fd.set("photo", new File([bytes], "licence.jpg", { type: "image/jpeg" }));
+
+      await rejectedWith(fd, { photo: "photoNotImage" });
+    },
+  );
+
+  it.each([
+    { label: "JPEG", bytes: JPEG_BYTES, expected: "image/jpeg" },
+    { label: "PNG", bytes: PNG_BYTES, expected: "image/png" },
+    { label: "WebP", bytes: WEBP_BYTES, expected: "image/webp" },
+    ...HEIC_BRANDS.map((brand) => ({
+      label: `HEIC（brand ${brand}）`,
+      bytes: isobmffBytes(brand),
+      expected: "image/heic",
+    })),
+    ...HEIF_BRANDS.map((brand) => ({
+      label: `HEIF（brand ${brand}）`,
+      bytes: isobmffBytes(brand),
+      expected: "image/heif",
+    })),
+  ])(
+    "合法的 $label 照片照常通过，contentType 是魔数识别出的类型（不听客户端报的）",
+    async ({ bytes, expected }) => {
+      const fd = applyForm();
+      fd.set(
+        "photo",
+        new File([bytes], "licence.bin", { type: "application/octet-stream" }),
+      );
+
+      const result = await parseCredentialForm(fd);
+
+      expect(result).toEqual({
+        ok: true,
+        value: {
+          typeId: "electrician",
+          licenceNumber: "EW 123456",
+          photo: { data: bytes, contentType: expected },
+        },
+      });
+    },
+  );
 });

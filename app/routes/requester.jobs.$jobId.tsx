@@ -3126,10 +3126,13 @@ export default function RequesterJobDetailPage() {
         )
       : null;
   // 发布时金额卡显不显示合计行（#3020）：Job 价格、
-  // Service Fee、支付手续费三项的退款金额（已退 + 处理中 + 差额，即
-  // 这次退款的分录金额，与网关进度无关）逐项等于发布时金额才显示——没改
+  // Service Fee、支付手续费三项的退款金额（已退 + 处理中，即发单方
+  // 实际拿到手的钱，与网关进度无关）逐项等于发布时金额才显示——没改
   // 过价的单两张卡合计一致；改过价的单退款按新价退，逐项不等，卡上
   // 不显示合计行（人工决定），免得同一页出现两个金额不同的合计。
+  // 有差额（notAutoRefundedCents > 0，#3221）时也不显示：差额不自动
+  // 退回，合计口径只有已退 + 处理中，逐项小于发布时金额，合计行会把
+  // 差额当成已退金额。
   const refundLineCents = (
     line:
       | {
@@ -3139,9 +3142,7 @@ export default function RequesterJobDetailPage() {
         }
       | undefined,
   ) =>
-    line === undefined
-      ? 0
-      : line.refundedCents + line.processingCents + line.notAutoRefundedCents;
+    line === undefined ? 0 : line.refundedCents + line.processingCents;
   const originalAmountsAreRefund =
     originalAmounts !== null &&
     refund !== null &&
@@ -4393,7 +4394,9 @@ export default function RequesterJobDetailPage() {
                 PriceBreakdown 的合计行；不用「Total due」——已取消的单
                 不出现「合计应付」（#783）。改过价的单不显示合计行（#3020
                 人工决定）：发布时三项之和不含 Top-up，既不是实付也不是
-                退款合计，实际金额合计以 Refunded 卡的退款合计为准。 */}
+                退款合计，实际金额合计以 Refunded 卡的退款合计为准。
+                有差额（#3221）时也不显示：差额不自动退回，合计不等于
+                实际退回金额。 */}
             {originalAmountsAreRefund && (
               <div className="mt-1.5 flex items-baseline justify-between gap-4 border-t-2 border-foreground pt-1.5 font-semibold">
                 <span>{t(lang, "requester.jobDetail.refundTotal")}</span>

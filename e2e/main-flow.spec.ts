@@ -4239,6 +4239,14 @@ test.describe.serial("主链路", () => {
       await expect(zhRefunded).toHaveCount(1);
       await expect(zhRefunded.locator("..")).toContainText("NZ$6.00");
       await expect(zhRefunded.locator("..")).not.toContainText("工单价格");
+      // 有差额时「发布时金额」卡只列三项分项，不出「退款合计」（#3221）：
+      // 差额不自动退回，合计会把它当成已退金额。
+      const zhOriginal = page
+        .getByRole("heading", { name: "发布时金额", exact: true })
+        .locator("..");
+      await expect(zhOriginal).toContainText("工单价格NZ$120.00");
+      await expect(zhOriginal).toContainText("平台服务费NZ$6.00");
+      await expect(zhOriginal).not.toContainText("退款合计");
 
       await switchLang(page, "en", detailPath);
       const enHeading = page.getByRole("heading", {
@@ -4261,6 +4269,12 @@ test.describe.serial("主链路", () => {
       await expect(enRefunded).toHaveCount(1);
       await expect(enRefunded.locator("..")).toContainText("Service Fee");
       await expect(enRefunded.locator("..")).not.toContainText("Job price");
+      const enOriginal = page
+        .getByRole("heading", { name: "Amount at publish", exact: true })
+        .locator("..");
+      await expect(enOriginal).toContainText("Job priceNZ$120.00");
+      await expect(enOriginal).toContainText("Service FeeNZ$6.00");
+      await expect(enOriginal).not.toContainText("Refund total");
     } finally {
       await switchLang(page, "en", detailPath);
     }
@@ -4369,6 +4383,9 @@ test.describe.serial("主链路", () => {
       name: "Refund shortfall",
       exact: true,
     });
+    const originalCard = page
+      .getByRole("heading", { name: "Amount at publish", exact: true })
+      .locator("..");
 
     // 1. 额度覆盖全部差额：三行都已退，合计 NZ$129.70，没有差额卡
     const coveredPath = await seedCancelledWithExternal(
@@ -4386,6 +4403,8 @@ test.describe.serial("主链路", () => {
     await expect(refundedCard).toContainText("Payment FeeNZ$3.70");
     await expect(refundedCard).toContainText("Refund totalNZ$129.70");
     await expect(shortfallHeading).toHaveCount(0);
+    // 全退（差额都被抵扣）时「Amount at publish」卡照常显示退款合计（#3221）
+    await expect(originalCard).toContainText("Refund totalNZ$129.70");
     const main = page.getByRole("main");
     await expect(main).not.toContainText("will not be refunded");
     await expect(main).not.toContainText("re_e2e_3127_external_full");
@@ -4407,6 +4426,9 @@ test.describe.serial("主链路", () => {
     await expect(partialCard).toContainText(
       "Refunded NZ$1.00; NZ$5.00 will not be refunded automatically.",
     );
+    // 有差额：「Amount at publish」卡只列分项，不显示退款合计（#3221）
+    await expect(originalCard).toContainText("Service FeeNZ$6.00");
+    await expect(originalCard).not.toContainText("Refund total");
 
     // 3. 只有 pending / failed 的网关外退款：与改前一致（#2975 方案 A）
     const pendingPath = await seedCancelledWithExternal(
@@ -31261,6 +31283,126 @@ test.describe.serial("主链路", () => {
       await financeContext.close();
       await generalContext.close();
     }
+  });
+
+  // #3058（票面 Browser check）：Guarantee 赔付的网关原路径退款 failed，
+  // 财务登记线下转账后，运营资金流水该行显示「Refunded by offline
+  // transfer」、Totals「Refunded to requester」计入登记金额、不出现退款
+  // 失败合计；同样失败但未登记的 Job 仍是「Refund failed」、金额只进失败
+  // 合计（#2975 方案 A）。登记 CLI / 页面在 #3057 还没做，分录、网关退款
+  // 与 failed 事件、登记都由测试进程直写库。中英文各断言一遍，看完切回 en。
+  test("运营资金流水：已登记线下转账的 Guarantee 赔付显示已线下转账退回并计入已退，未登记仍是退款失败（#3058）", async () => {
+    const amount = assertCents(5000);
+    // Guarantee 账户要配平：每笔赔付配一笔同额 Recovery 入 Guarantee（照
+    // #3059 用例），否则对账页 Guarantee 余额变负，后面的走通检查读到
+    // -NZ$100.00。
+    const recoveryWorker = await repo.createUser({
+      phone: "+64210030580",
+      role: "worker",
+    });
+    const seedFailedGuarantee = async (
+      title: string,
+      register: boolean,
+    ): Promise<string> => {
+      const job = await publishE2eJob("requester-1", title);
+      const now = new Date();
+      const claimId = crypto.randomUUID();
+      const entry = await repo.appendLedgerEntry({
+        at: now,
+        from: "GUARANTEE",
+        to: "REQUESTER:requester-1",
+        amount,
+        jobId: job.id,
+        memo: `${GUARANTEE_PAYOUT_MEMO_PREFIX}${claimId}`,
+      });
+      await repo.appendLedgerEntry({
+        at: now,
+        from: `RECOVERY:${recoveryWorker.id}`,
+        to: "GUARANTEE",
+        amount,
+        jobId: job.id,
+        memo: `Recovery for warranty claim ${claimId}`,
+      });
+      const reference = `re_e2e3058_${register ? "reg" : "unreg"}_${Date.now()}`;
+      await repo.recordGatewayRefund({
+        ledgerEntryId: entry.id,
+        jobId: job.id,
+        paymentIntentId: "pi_e2e3058",
+        amount,
+        reference,
+        createdAt: now,
+      });
+      await repo.recordGatewayRefundEvent({
+        refundId: reference,
+        paymentIntentId: "pi_e2e3058",
+        amount,
+        origin: "platform",
+        status: "failed",
+        at: now,
+      });
+      if (register) {
+        expect(
+          await repo.recordGuaranteeOfflineTransfer({
+            ledgerEntryId: entry.id,
+            jobId: job.id,
+            amount,
+            transferDate: "2026-12-27",
+            bankReference: "BK-E2E-3058",
+            note: "e2e 3058",
+            operatorId: "operator-1",
+            at: now,
+          }),
+        ).toBe("recorded");
+      }
+      return job.id;
+    };
+    const registeredJobId = await seedFailedGuarantee(
+      "E2E guarantee offline transfer job",
+      true,
+    );
+    const unregisteredJobId = await seedFailedGuarantee(
+      "E2E guarantee refund failed job",
+      false,
+    );
+
+    const finance = await ledgerFinance();
+    const guaranteeRow = (type: string) =>
+      finance.getByRole("row").filter({
+        has: finance.getByRole("cell", { name: type, exact: true }),
+      });
+    const statusOf = (type: string) =>
+      guaranteeRow(type).getByRole("cell").nth(4);
+
+    // 1. 已登记：状态「Refunded by offline transfer」、金额 NZ$50.00；
+    //    Totals 退款合计 NZ$50.00，没有「Refund failed」合计行。
+    const registeredUrl = `/operator/jobs/${registeredJobId}/ledger`;
+    await finance.goto(registeredUrl);
+    await expect(statusOf("Guarantee payout")).toHaveText(
+      "Refunded by offline transfer NZ$50.00",
+    );
+    await expect(
+      guaranteeRow("Guarantee payout").getByRole("cell").nth(2),
+    ).toHaveText("NZ$50.00");
+    const totals = ledgerTotalsCard(finance);
+    expect(await ledgerTotalsRowCents(totals, "Refunded to requester")).toBe(
+      5000,
+    );
+    await expect(totals.getByText("Refund failed", { exact: true })).toHaveCount(0);
+    await switchLang(finance, "zh-CN", registeredUrl);
+    await expect(statusOf("Guarantee 赔付")).toHaveText("已线下转账退回 NZ$50.00");
+    expect(await ledgerTotalsRowCents(totals, "退款合计")).toBe(5000);
+    await expect(totals.getByText("退款失败合计", { exact: true })).toHaveCount(0);
+
+    // 2. 未登记：状态「退款失败 / Refund failed」，退款合计不含、失败合计含。
+    const unregisteredUrl = `/operator/jobs/${unregisteredJobId}/ledger`;
+    await finance.goto(unregisteredUrl);
+    await expect(statusOf("Guarantee 赔付")).toHaveText("退款失败");
+    expect(await ledgerTotalsRowCents(totals, "退款合计")).toBe(0);
+    expect(await ledgerTotalsRowCents(totals, "退款失败合计")).toBe(5000);
+    await switchLang(finance, "en", unregisteredUrl);
+    await expect(statusOf("Guarantee payout")).toHaveText("Refund failed");
+    expect(await ledgerTotalsRowCents(totals, "Refunded to requester")).toBe(0);
+    expect(await ledgerTotalsRowCents(totals, "Refund failed")).toBe(5000);
   });
 
   // #3104：Credential Types 新建 / 停用 / 启用、Open Phases 两种保存、

@@ -114,6 +114,98 @@ export const FINANCE_AUDIT_ACTIONS: readonly AuditAction[] = [
   "payoutFile.export",
 ];
 
+/**
+ * 非资金类动作（#3229）：与 FINANCE_AUDIT_ACTIONS 合起来必须恰好覆盖
+ * AUDIT_ACTIONS——每个动作码都要显式归入两者之一，不留「忘了判断就默认
+ * 对 general 可见」的空档。新增动作码时先归入其中一份清单，再写其余代码；
+ * 归类错了 findUnclassifiedAuditActions 的单测会变红。内容按 AUDIT_ACTIONS
+ * 的分节列出，即资金类之外的其余全部码。
+ */
+export const NON_FINANCE_AUDIT_ACTIONS: readonly AuditAction[] = [
+  // 身份
+  "identity.approve",
+  "identity.reject",
+  "credential.approve",
+  "credential.reject",
+  "retentionHold.set",
+  "retentionHold.clear",
+  // Ban / Dispute / Warranty
+  "worker.ban",
+  "worker.unban",
+  "badFaithFlag.revoke",
+  "noShowAppeal.resolve",
+  "dispute.submitVerdict",
+  "dispute.confirmVerdict",
+  "dispute.rejectVerdict",
+  "dispute.orderRework",
+  "warrantyDispute.submitVerdict",
+  "warrantyDispute.confirmVerdict",
+  "warrantyRepair.assign",
+  "warrantyRepair.cancel",
+  // 配置（feeRate.schedule、feeRate.revoke 在资金类）
+  "category.create",
+  "category.update",
+  "category.activate",
+  "category.deactivate",
+  "credentialType.create",
+  "credentialType.update",
+  "openPhase.update",
+  "autoGrab.update",
+  "tierRules.update",
+  // 组织
+  "organizationMember.add",
+  "organizationMember.remove",
+  "organizationMember.setLimit",
+  "organizationMember.revokeLimit",
+  "assignment.reject",
+  "worker.rate",
+  "noShow.reopen",
+  "dispute.escalate",
+  "warrantyClaim.raise",
+  "warrantyDispute.raise",
+  // 敏感读（bankAccount.view、payoutFile.export 在资金类）
+  "identityPhoto.view",
+  "credentialPhoto.view",
+];
+
+/**
+ * 分类核对（#3229）：检查两组归类清单是否恰好把 all 划分完。unclassified
+ * 是 all 里两边都没归的码，overlap 是同时归入两边的码，unknown 是清单里
+ * 出现但不在 all 里的码；三项都为空才算归完。正式常量的单测用它锁住
+ * FINANCE 与 NON_FINANCE 两个集合，新增动作码忘了归类时用例变红。
+ */
+export function findUnclassifiedAuditActions(
+  all: readonly string[],
+  finance: readonly string[],
+  nonFinance: readonly string[],
+): { unclassified: string[]; overlap: string[]; unknown: string[] } {
+  const allSet = new Set(all);
+  const financeSet = new Set(finance);
+  const nonFinanceSet = new Set(nonFinance);
+  const unclassified: string[] = [];
+  for (const action of all) {
+    if (!financeSet.has(action) && !nonFinanceSet.has(action)) {
+      unclassified.push(action);
+    }
+  }
+  const overlap: string[] = [];
+  const unknown: string[] = [];
+  for (const action of finance) {
+    if (nonFinanceSet.has(action)) {
+      overlap.push(action);
+    }
+    if (!allSet.has(action)) {
+      unknown.push(action);
+    }
+  }
+  for (const action of nonFinance) {
+    if (!financeSet.has(action) && !allSet.has(action)) {
+      unknown.push(action);
+    }
+  }
+  return { unclassified, overlap, unknown };
+}
+
 /** 操作人：一个 User，或者「系统」。 */
 export type AuditActor =
   | { kind: "user"; userId: string }

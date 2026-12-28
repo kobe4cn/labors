@@ -2974,6 +2974,39 @@ describe("/requester/jobs/:jobId 渲染：改价 / 取消（#394，en）", () =>
     expect(priceRows(processingCards[0]!)).toContainEqual(["Refund total", "NZ$97.24"]);
   });
 
+  it("Grab 前取消、平台服务费有差额（#3221）：「Amount at publish」卡只显示三项分项，没有合计行", () => {
+    // 平台服务费 6.30 只退 3.00、差额 3.00 不自动退（退款分录仍是
+    // 6.30）：合计口径是「已退 + 处理中」，Service Fee 逐项不等，
+    // 这张卡不显示「Refund total」，免得发单方把差额当成已退金额。
+    const html = renderDetail({
+      ...CANCELLED_AT_PUBLISH,
+      refund: {
+        jobPrice: { refundedCents: 12000, processingCents: 0, notAutoRefundedCents: 0 },
+        serviceFee: { refundedCents: 330, processingCents: 0, notAutoRefundedCents: 300 },
+        paymentFee: { refundedCents: 370, processingCents: 0, notAutoRefundedCents: 0 },
+      },
+      originalAmounts: {
+        jobPriceCents: 12000,
+        serviceFeeCents: 630,
+        paymentFeeCents: 370,
+      },
+    });
+
+    const cards = cardContents(html).filter((card) =>
+      textsOf(card, "h2").includes("Amount at publish"),
+    );
+    expect(cards).toHaveLength(1);
+    expect(priceRows(cards[0]!)).toEqual([
+      ["Job price", "NZ$120.00"],
+      ["Service Fee", "NZ$6.30"],
+      ["Payment Fee", "NZ$3.70"],
+    ]);
+    expect(cards[0]!).not.toContain("Refund total");
+    // 差额不进任何合计：全页没有「Refund total」行（Refunded 卡因
+    // Service Fee 缺席也不出合计）。
+    expect(html).not.toContain("Refund total");
+  });
+
   it("Grab 后取消：金额卡三行分开显示，没有 Total due 也没有退款区（#893，ADR 0004）", () => {
     const html = renderDetail({
       ...DETAIL,
