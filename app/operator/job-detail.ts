@@ -95,6 +95,9 @@ export interface OperatorJobWorker {
   displayName?: string;
   tier: Tier;
   assignmentStatus: AssignmentStatus;
+  /** Dispute 已结案（resolvedAt 有值，#22 决定 2A）；徽章口径见
+   * disputeBadgeStatus。非 disputed 恒为 false。 */
+  disputeResolved: boolean;
 }
 
 /** Job 上被判 No-show 的 Assignment（#2735）：时间线的两个时刻。 */
@@ -251,6 +254,11 @@ export async function loadOperatorJobDetail(
             : { displayName: workerUser.displayName }),
           tier: (await tierForWorker(repo, assignment.workerId, now)).tier,
           assignmentStatus: assignment.status,
+          // 结案只看 Dispute 记录的 resolvedAt（#22 决定 2A）；orderRework
+          // 退回后记录仍在，必须带 status === "disputed" 条件。
+          disputeResolved:
+            assignment.status === "disputed" &&
+            disputeRecordById.get(assignment.id)?.resolvedAt !== undefined,
         };
   // 事件记录（#2821）：定位核对视图在这里算（async、可能懒加载 suburb
   // 数据）；原始坐标只在本函数内流转，返回值里只有距离档（ADR 0017）。

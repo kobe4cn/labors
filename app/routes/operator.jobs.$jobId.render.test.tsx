@@ -43,11 +43,13 @@ const BASE = {
     phone: "+64210000002",
     tierKey: "operator.tiers.tier.newcomer",
     assignmentStatus: "grabbed",
+    disputeResolved: false,
   } as null | {
     name: string;
     phone: string;
     tierKey: string;
     assignmentStatus: string;
+    disputeResolved: boolean;
   },
   noShow: null as NoShowView | null,
   events: [] as EventRowView[],
@@ -684,5 +686,98 @@ describe("/operator/jobs/:jobId 渲染：Dispute 与返修事件（#3024）", ()
       expect(section).toContain(`>${row.label}</td>`);
       expect(section).toContain(`>${row.person}</td>`);
     }
+  });
+});
+
+// #3128：Worker 卡的 Assignment 状态徽章接共用口径 disputeBadgeStatus——
+// disputed 且 Dispute 已结案时换成 Resolved（与发单方 / 工人页同一文案），
+// 待确认期间仍 In dispute，其他 Assignment 状态的徽章不变。断言先圈进
+// Worker 卡的区块（Job 状态徽章在别的卡里，同词不干扰；否定断言前先确认
+// 区块存在且唯一，#1101），徽章文案按 span 元素断言（照 No-show 区块）。
+function workerSectionHtml(
+  html: string,
+  lang: Lang,
+): string | undefined {
+  return sectionHtmlByTitle(html, lang === "zh-CN" ? "当前接单工人" : "Current worker");
+}
+
+describe("/operator/jobs/:jobId 渲染：Assignment 徽章结案口径（#3128）", () => {
+  it("disputed 且已结案（en）：Worker 卡徽章是 Resolved，Job 状态徽章不受影响", () => {
+    const html = render({
+      worker: {
+        ...BASE.worker!,
+        assignmentStatus: "disputed",
+        disputeResolved: true,
+      },
+    });
+    const section = workerSectionHtml(html, "en");
+    expect(section).toBeDefined();
+    expect(section!.match(/rounded-full/g)?.length).toBe(1);
+    expect(section).toContain(">Resolved</span>");
+    expect(section).not.toContain(">In dispute</span>");
+    // Job 状态徽章（另一张卡）不接这个口径，仍是原状态 Grabbed。
+    expect(html).toContain(">Grabbed</span>");
+  });
+
+  it("disputed 且已结案（zh-CN）：Worker 卡徽章是「已结案」", () => {
+    const html = render({
+      lang: "zh-CN",
+      worker: {
+        ...BASE.worker!,
+        assignmentStatus: "disputed",
+        disputeResolved: true,
+      },
+    });
+    const section = workerSectionHtml(html, "zh-CN");
+    expect(section).toBeDefined();
+    expect(section!.match(/rounded-full/g)?.length).toBe(1);
+    expect(section).toContain(">已结案</span>");
+    expect(section).not.toContain(">Dispute 中</span>");
+  });
+
+  it("disputed 待确认：Worker 卡徽章仍是 In dispute（en）/「Dispute 中」（zh-CN）", () => {
+    const en = workerSectionHtml(
+      render({
+        worker: {
+          ...BASE.worker!,
+          assignmentStatus: "disputed",
+          disputeResolved: false,
+        },
+      }),
+      "en",
+    );
+    expect(en).toBeDefined();
+    expect(en!.match(/rounded-full/g)?.length).toBe(1);
+    expect(en).toContain(">In dispute</span>");
+    expect(en).not.toContain(">Resolved</span>");
+
+    const zh = workerSectionHtml(
+      render({
+        lang: "zh-CN",
+        worker: {
+          ...BASE.worker!,
+          assignmentStatus: "disputed",
+          disputeResolved: false,
+        },
+      }),
+      "zh-CN",
+    );
+    expect(zh).toBeDefined();
+    expect(zh!.match(/rounded-full/g)?.length).toBe(1);
+    expect(zh).toContain(">Dispute 中</span>");
+    expect(zh).not.toContain(">已结案</span>");
+  });
+
+  it("其他 Assignment 状态（grabbed）：徽章文案不变，disputeResolved 置 true 也不换（en）", () => {
+    const section = workerSectionHtml(
+      render({
+        worker: { ...BASE.worker!, disputeResolved: true },
+      }),
+      "en",
+    );
+    expect(section).toBeDefined();
+    expect(section!.match(/rounded-full/g)?.length).toBe(1);
+    expect(section).toContain(">Grabbed</span>");
+    expect(section).not.toContain(">Resolved</span>");
   });
 });

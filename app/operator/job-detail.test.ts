@@ -236,6 +236,7 @@ describe("loadOperatorJobDetail", () => {
       // 没有任何完成记录与评分的 Worker 是 newcomer（newcomer 恒满足）。
       tier: "newcomer",
       assignmentStatus: "grabbed",
+      disputeResolved: false,
     });
   });
 
@@ -807,6 +808,9 @@ describe("loadOperatorJobDetail 的事件记录：Dispute（#3024）", () => {
     // 单查到，事件行不丢。
     const detail = await loadOperatorJobDetail(repo, job.id, T_REWORK, disputes);
 
+    // 记录虽在，Assignment 已不是 disputed（#3128）：结案徽章不亮。
+    expect(detail?.worker?.disputeResolved).toBe(false);
+
     expect(summarize(detail?.events ?? [])).toEqual([
       {
         kind: "grab",
@@ -893,6 +897,62 @@ describe("loadOperatorJobDetail 的事件记录：Dispute（#3024）", () => {
         system: undefined,
       },
     ]);
+  });
+
+  // #3128：结案只看 Dispute 记录的 resolvedAt（#22 决定 2A），Assignment
+  // 按设计停在 disputed；徽章口径 disputeBadgeStatus 据此换 Resolved。
+  it("资金类裁决经财务确认结案：worker.disputeResolved 为 true（#3128）", async () => {
+    const repo = new InMemoryRepository();
+    const job = await seedJob(repo);
+    const stored = await seedDisputed(repo, job.id);
+    const clock = new FakeClock(T_RAISE);
+    const disputes = disputesAt(repo, clock);
+    await disputes.recordRaise("worker-1", stored.id, {
+      statement: { text: "Wrongly rejected.", lang: "en" },
+      photos: [],
+    });
+    clock.set(T_SUBMIT);
+    await disputes.submitMoneyVerdict("op-1", stored.id, {
+      kind: "refundRequester",
+    });
+    clock.set(T_CONFIRM);
+    await disputes.confirmVerdict("fin-1", stored.id);
+
+    const detail = await loadOperatorJobDetail(
+      repo,
+      job.id,
+      T_CONFIRM,
+      disputes,
+    );
+
+    expect(detail?.worker?.assignmentStatus).toBe("disputed");
+    expect(detail?.worker?.disputeResolved).toBe(true);
+  });
+
+  it("资金裁决待财务确认（未 confirmVerdict）：worker.disputeResolved 为 false（#3128）", async () => {
+    const repo = new InMemoryRepository();
+    const job = await seedJob(repo);
+    const stored = await seedDisputed(repo, job.id);
+    const clock = new FakeClock(T_RAISE);
+    const disputes = disputesAt(repo, clock);
+    await disputes.recordRaise("worker-1", stored.id, {
+      statement: { text: "Wrongly rejected.", lang: "en" },
+      photos: [],
+    });
+    clock.set(T_SUBMIT);
+    await disputes.submitMoneyVerdict("op-1", stored.id, {
+      kind: "refundRequester",
+    });
+
+    const detail = await loadOperatorJobDetail(
+      repo,
+      job.id,
+      T_SUBMIT,
+      disputes,
+    );
+
+    expect(detail?.worker?.assignmentStatus).toBe("disputed");
+    expect(detail?.worker?.disputeResolved).toBe(false);
   });
 
   it("No-show 申诉（kind = noShow）裁定后不生成 Dispute 事件行：事件只有 grab、noShow 与 noShowOverturned", async () => {
