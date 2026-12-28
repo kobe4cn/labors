@@ -4,7 +4,6 @@ import {
   desc,
   eq,
   inArray,
-  isNotNull,
   isNull,
   like,
   ne,
@@ -1112,7 +1111,7 @@ export class PostgresWarrantyClaimStore implements WarrantyClaimStore {
   // GuaranteeAmountError；插 Guarantee 两条账；落 Recovery 事件。
   async confirmDispute(
     disputeId: string,
-    confirm: { confirmedBy: string; resolvedAt: Date },
+    confirm: { confirmedBy: string; expectedSubmittedAt: Date; resolvedAt: Date },
     refund?: ConfirmDisputeRefund,
   ): Promise<WarrantyDispute | undefined> {
     if (!isPlausibleId(disputeId)) return undefined;
@@ -1160,7 +1159,11 @@ export class PostgresWarrantyClaimStore implements WarrantyClaimStore {
         .where(
           and(
             eq(schema.warrantyDisputes.id, disputeId),
-            isNotNull(schema.warrantyDisputes.submittedAt),
+            // submitted_at = expected（#3185 1/2，防 ABA，写法同
+            // rejectDisputeVerdict）：相等隐含 IS NOT NULL；core 读到
+            // 之后被驳回并重新提交的旧确认请求拿 0 行、走 undefined
+            // 路径，事务回滚、账本不写。
+            eq(schema.warrantyDisputes.submittedAt, confirm.expectedSubmittedAt),
             isNull(schema.warrantyDisputes.resolvedAt),
             ne(schema.warrantyDisputes.submittedBy, confirm.confirmedBy),
             eq(

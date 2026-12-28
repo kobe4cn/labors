@@ -11287,6 +11287,7 @@ describePg("PostgresWarrantyClaimStore（#355）", () => {
     const submitted = await claims.submitDisputeVerdict("op-1", raised.id, {
       kind: "reject",
     });
+    assert(submitted.submittedAt !== undefined);
     const ledgerBefore = (await repo.listLedgerEntries()).length;
 
     const poolB = new Pool({ connectionString: pgTestUrl() });
@@ -11294,10 +11295,12 @@ describePg("PostgresWarrantyClaimStore（#355）", () => {
       const [first, second] = await Promise.all([
         store.confirmDispute(submitted.id, {
           confirmedBy: "op-finance-1",
+          expectedSubmittedAt: submitted.submittedAt,
           resolvedAt: clock.now(),
         }),
         new PostgresWarrantyClaimStore(poolB).confirmDispute(submitted.id, {
           confirmedBy: "op-finance-2",
+          expectedSubmittedAt: submitted.submittedAt,
           resolvedAt: clock.now(),
         }),
       ]);
@@ -11374,6 +11377,7 @@ describePg("PostgresWarrantyClaimStore（#355）", () => {
         outcome = storeB
           .confirmDispute(dispute.id, {
             confirmedBy: "op-finance",
+            expectedSubmittedAt: CLAIM_NOW,
             resolvedAt: CLAIM_NOW,
           })
           .then(
