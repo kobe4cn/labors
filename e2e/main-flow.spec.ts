@@ -28,6 +28,7 @@ import { t, type Lang } from "../app/i18n";
 import { fillTemplate } from "../app/i18n/template";
 import { CATEGORY_GROUPS } from "../app/worker/category-group";
 import { assertCents } from "../app/core/money";
+import type { LedgerEntry } from "../app/core/ledger";
 import { preconditionOf } from "../app/core/marketplace/shared";
 import { EQUIPMENT_IDS } from "../app/core/equipment";
 import { DEFAULT_NO_SHOW_GRACE_MINUTES } from "../app/core/no-show";
@@ -314,6 +315,19 @@ const LEDGER_REFUND_FAILED_REQUESTER = {
   id: "requester-3123",
   phone: "+642100031231",
   role: "requester",
+} as const;
+// #3057 Guarantee 线下转账登记：Guarantee 赔付失败的取消单挂在这个专用
+// Requester 名下；赔付配对的 Recovery 记回记在专用 Worker 名下（没有应付，
+// 后面的 Payout 扣不到它，不影响 worker-1 的 Recovery 断言）。
+const OFFLINE_TRANSFER_REQUESTER = {
+  id: "requester-3057",
+  phone: "+642100030571",
+  role: "requester",
+} as const;
+const OFFLINE_TRANSFER_WORKER = {
+  id: "worker-3057",
+  phone: "+642100030572",
+  role: "worker",
 } as const;
 // #1610：从没发过码的临时号（不在 seed / 夹具里，也没有用例给它发码）。
 // 登录页验证码步骤的用例拿它提交错误验证码，action 回 no_challenge：不写
@@ -18966,6 +18980,144 @@ test.describe.serial("主链路", () => {
       [oldRefundId],
     );
     expect(voids.rows.map((row) => row.operator_id)).toEqual(["operator-1"]);
+  });
+
+  // #3057（票面 Browser check）：Guarantee 赔付原路退款失败后，财务在
+  // 登记页「Failed refunds」里登记已线下转账。专用 Requester 发一张单、
+  // Grab 前取消（Service Fee 等退款分录），再照 Guarantee 赔付的真实记账
+  // 记两对账（GUARANTEE → REQUESTER 与 RECOVERY:<w> → GUARANTEE，#334
+  // 同款，GUARANTEE 净额恒为 0）；两条 Guarantee 分录与 Service Fee 分录
+  // 各直写一笔 1 小时前发出、failed 的平台退款（写法同 #2371）。
+  // operator-1（finance）：Guarantee 两行有登记表单、Service Fee 行没有；
+  // 第一行填过去的日期、GT-0001、备注提交 → 成功提示，「Offline transfer
+  // records」一行显示金额、日期、参考号、备注、登记人名字，该行离开
+  // Failed refunds；第二行填明天 → 日期不合法提示，登记区块仍一行。
+  test("Guarantee 线下转账登记：Guarantee 失败行有登记表单、Service Fee 行没有，登记后进新区块，未来日期被拒（#3057）", async () => {
+    const page = operatorPage!;
+    const requester = await repo.createUser(OFFLINE_TRANSFER_REQUESTER);
+    const worker = await repo.createUser(OFFLINE_TRANSFER_WORKER);
+    const job = await publishE2eJob(
+      requester.id,
+      "E2E 3057 guarantee offline transfer job",
+    );
+    await cancelE2eJob(requester.id, job.id);
+    const guaranteeEntries: LedgerEntry[] = [];
+    for (const amount of [4_500, 2_300]) {
+      guaranteeEntries.push(
+        await repo.appendLedgerEntry({
+          at: new Date(),
+          from: "GUARANTEE",
+          to: `REQUESTER:${requester.id}`,
+          amount: assertCents(amount),
+          memo: "Guarantee payout for offline transfer (e2e fixture)",
+          jobId: job.id,
+        }),
+      );
+      await repo.appendLedgerEntry({
+        at: new Date(),
+        from: `RECOVERY:${worker.id}`,
+        to: "GUARANTEE",
+        amount: assertCents(amount),
+        memo: "Recovery for offline transfer (e2e fixture)",
+      });
+    }
+    const feeEntry = (await repo.listLedgerEntries()).find(
+      (entry) => entry.jobId === job.id && entry.memo === "Refund Service Fee",
+    );
+    if (feeEntry === undefined) {
+      throw new Error("夹具缺少 Service Fee 退款分录");
+    }
+    const at = new Date(Date.now() - 60 * 60 * 1000);
+    const stamp = Date.now();
+    const refundIds: string[] = [];
+    for (const [index, entry] of [...guaranteeEntries, feeEntry].entries()) {
+      const refundId = `re_e2e3057_${index}_${stamp}`;
+      await repo.recordGatewayRefund({
+        ledgerEntryId: entry.id,
+        jobId: job.id,
+        paymentIntentId: "pi_e2e3057",
+        amount: assertCents(entry.amount),
+        reference: refundId,
+        createdAt: at,
+      });
+      await repo.recordGatewayRefundEvent({
+        refundId,
+        paymentIntentId: "pi_e2e3057",
+        amount: assertCents(entry.amount),
+        origin: "platform",
+        status: "failed",
+        at,
+      });
+      refundIds.push(refundId);
+    }
+    const [firstId, secondId, feeId] = refundIds;
+
+    await page.goto(`/operator/jobs/${job.id}/refunds`);
+    const failedCard = page
+      .getByRole("heading", { level: 2, name: "Failed refunds" })
+      .locator("..");
+    const failedRows = failedCard.locator("tbody tr");
+    await expect(failedRows).toHaveCount(3);
+    const firstRow = failedRows.filter({ hasText: firstId });
+    const secondRow = failedRows.filter({ hasText: secondId });
+    const feeRow = failedRows.filter({ hasText: feeId });
+    const recordName = "Record offline transfer";
+    // Guarantee 两行各有登记表单（不受 24 小时作废窗口影响）。
+    await expect(firstRow).toContainText("NZ$45.00");
+    await expect(firstRow.getByRole("button", { name: recordName })).toBeEnabled();
+    await expect(secondRow.getByRole("button", { name: recordName })).toBeEnabled();
+    // Service Fee 行只有作废，没有登记表单（先断言行存在且唯一）。
+    await expect(feeRow).toHaveCount(1);
+    await expect(feeRow).toContainText("NZ$6.00");
+    await expect(feeRow.getByRole("button", { name: recordName })).toHaveCount(0);
+    await expect(feeRow.getByLabel("Transfer date")).toHaveCount(0);
+
+    const transfersCard = page
+      .getByRole("heading", { level: 2, name: "Offline transfer records" })
+      .locator("..");
+    await expect(transfersCard).toContainText("No offline transfer records");
+
+    // 第一行：过去的日期、GT-0001、备注 → 成功提示、新区块一行。
+    await firstRow.getByLabel("Transfer date").fill("2026-12-01");
+    await firstRow.getByLabel("Bank reference").fill("GT-0001");
+    await firstRow.getByLabel("Note").fill("Paid by bank transfer");
+    await firstRow.getByRole("button", { name: recordName }).click();
+    await expect(page).toHaveURL(/\?saved=offlineTransfer$/);
+    await expect(
+      transfersCard.getByText(
+        "Offline transfer recorded. The refund is treated as settled.",
+      ),
+    ).toBeVisible();
+    const transferRows = transfersCard.locator("tbody tr");
+    await expect(transferRows).toHaveCount(1);
+    const cells = transferRows.first().getByRole("cell");
+    await expect(cells.nth(0)).toHaveText("NZ$45.00");
+    await expect(cells.nth(1)).toHaveText("2026-12-01");
+    await expect(cells.nth(2)).toHaveText("GT-0001");
+    await expect(cells.nth(3)).toHaveText("Paid by bank transfer");
+    await expect(cells.nth(4)).toHaveText("Operator 1");
+    // 已登记的行离开 Failed refunds，另两行还在。
+    await expect(failedRows).toHaveCount(2);
+    await expect(firstRow).toHaveCount(0);
+
+    // 第二行：日期填 Auckland 明天 → 日期不合法提示，登记区块仍一行。
+    const tomorrow = new Intl.DateTimeFormat("en-CA", {
+      timeZone: "Pacific/Auckland",
+    }).format(new Date(Date.now() + 24 * 60 * 60 * 1000));
+    await secondRow.getByLabel("Transfer date").fill(tomorrow);
+    await secondRow.getByLabel("Bank reference").fill("GT-0002");
+    await secondRow.getByRole("button", { name: recordName }).click();
+    await expect(
+      secondRow.getByText(
+        "The transfer date must be an existing date not in the future.",
+      ),
+    ).toBeVisible();
+    await expect(transferRows).toHaveCount(1);
+    await expect(failedRows).toHaveCount(2);
+    const recorded = await repo.listGuaranteeOfflineTransfers([job.id]);
+    expect(recorded.map((row) => [row.ledgerEntryId, row.amount, row.operatorId])).toEqual([
+      [guaranteeEntries[0]!.id, 4_500, "operator-1"],
+    ]);
   });
 
   // #3123（票面 Browser check，G4 LEDG-005）：资金流水 Totals 的

@@ -119,6 +119,42 @@ const zhCN: Record<keyof typeof enOperatorRefundRegistration, string> = {
   "operator.refundRegistration.voidError.tooEarly":
     "退款发出还不到 24 小时，满 24 小时后才能作废。",
   "operator.refundRegistration.voidError.alreadyVoided": "这笔退款已经作废过了。",
+  // 「线下转账登记」区块与行内登记表单（#3057）：Guarantee 赔付的原路
+  // 退款失败后，财务登记已通过银行线下转账退款。错误文案不回显用户输入
+  //（参考号、备注不进错误文案）。
+  "operator.refundRegistration.offlineTransfer.title": "线下转账登记",
+  "operator.refundRegistration.offlineTransfer.success":
+    "已登记线下转账，该笔赔付视为已退。",
+  "operator.refundRegistration.offlineTransfer.empty": "没有线下转账登记",
+  "operator.refundRegistration.offlineTransfer.action": "登记已线下转账",
+  "operator.refundRegistration.offlineTransfer.transferDate": "转账日期",
+  "operator.refundRegistration.offlineTransfer.bankReference": "银行流水号",
+  "operator.refundRegistration.offlineTransfer.note": "备注",
+  "operator.refundRegistration.offlineTransfer.noteHelp": "选填",
+  "operator.refundRegistration.offlineTransfer.column.amount": "金额",
+  "operator.refundRegistration.offlineTransfer.column.transferDate": "转账日期",
+  "operator.refundRegistration.offlineTransfer.column.bankReference":
+    "银行流水号",
+  "operator.refundRegistration.offlineTransfer.column.note": "备注",
+  "operator.refundRegistration.offlineTransfer.column.operator": "登记人",
+  "operator.refundRegistration.offlineTransfer.column.at": "登记时间",
+  // 错误文案按线下转账错误码取固定话术，invalidInput 按字段分文案。
+  "operator.refundRegistration.offlineTransfer.error.transferDate":
+    "转账日期必须是存在的日期，且不能晚于今天。",
+  "operator.refundRegistration.offlineTransfer.error.bankReference":
+    "请填写银行流水号。",
+  "operator.refundRegistration.offlineTransfer.error.note":
+    "备注包含不允许的字符或太长了。",
+  "operator.refundRegistration.offlineTransfer.error.invalidInput":
+    "请求不合法。请刷新后重试。",
+  "operator.refundRegistration.offlineTransfer.error.notGuarantee":
+    "这条分录不是本工单的 Guarantee 赔付分录。请刷新列表。",
+  "operator.refundRegistration.offlineTransfer.error.notFailed":
+    "这条分录没有可登记的失败退款。请刷新列表。",
+  "operator.refundRegistration.offlineTransfer.error.pending":
+    "这条分录还有退款没出结果，等它完成后再登记线下转账。",
+  "operator.refundRegistration.offlineTransfer.error.alreadyRecorded":
+    "这条分录已经登记过线下转账。",
 };
 
 export default zhCN;

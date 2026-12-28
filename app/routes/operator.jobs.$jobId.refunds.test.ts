@@ -26,6 +26,7 @@ import type {
   GatewayRefundPartRecord,
   GatewayRefundStatus,
   GatewayRefundVoidInput,
+  GuaranteeOfflineTransfer,
 } from "../core/ports";
 import type { Cents } from "../core/money";
 import { formatDateTime } from "../i18n/datetime";
@@ -52,6 +53,11 @@ class TestRepository extends InMemoryRepository {
   /** 未作废的退款拆分 gateway_refund_parts 的测试出口。 */
   partList(): readonly GatewayRefundPartRecord[] {
     return [...this.gatewayRefundParts.values()];
+  }
+
+  /** 线下转账登记 guarantee_offline_transfers 的测试出口（#3057）。 */
+  offlineTransferList(): readonly GuaranteeOfflineTransfer[] {
+    return [...this.guaranteeOfflineTransfers.values()];
   }
 }
 
@@ -174,14 +180,16 @@ async function catchThrown(fn: () => Promise<unknown>) {
 }
 
 /** 拒绝路径的写库回归网：跑完一次调用，账本、gateway_refunds、审计登记、
- *  作废记录与退款拆分五处都没写（防回归成先写库后判权限 / 先记账后拒绝；
- *  #2371 起加上 gateway_refund_voids 与 gateway_refund_parts）。 */
+ *  作废记录、退款拆分与线下转账登记六处都没写（防回归成先写库后判权限 /
+ *  先记账后拒绝；#2371 起加上 gateway_refund_voids 与 gateway_refund_parts，
+ *  #3057 起加上 guarantee_offline_transfers）。 */
 async function withoutWrite(fn: () => Promise<unknown>) {
   const ledger = await state.repo!.listLedgerEntries();
   const refunds = await state.repo!.listGatewayRefunds();
   const registrations = [...state.repo!.externalRefundRegistrationList()];
   const voids = [...state.repo!.voidList()];
   const parts = [...state.repo!.partList()];
+  const offlineTransfers = [...state.repo!.offlineTransferList()];
   await fn();
   expect(await state.repo!.listLedgerEntries()).toEqual(ledger);
   expect(await state.repo!.listGatewayRefunds()).toEqual(refunds);
@@ -190,6 +198,7 @@ async function withoutWrite(fn: () => Promise<unknown>) {
   );
   expect([...state.repo!.voidList()]).toEqual(voids);
   expect([...state.repo!.partList()]).toEqual(parts);
+  expect([...state.repo!.offlineTransferList()]).toEqual(offlineTransfers);
 }
 
 /** 建一个非 Operator 账号并登录，返回 Cookie。 */
@@ -1701,6 +1710,7 @@ describe("/operator/jobs/:jobId/refunds loader：失败的退款区块（#2371�
         status: "failed",
         voidable: true,
         voidableAt: new Date(failedOld.createdAt.getTime() + 24 * 60 * 60 * 1000).toISOString(),
+        guarantee: false,
       },
       {
         ledgerEntryId: canceledNew.entryId,
@@ -1710,6 +1720,7 @@ describe("/operator/jobs/:jobId/refunds loader：失败的退款区块（#2371�
         status: "canceled",
         voidable: false,
         voidableAt: new Date(canceledNew.createdAt.getTime() + 24 * 60 * 60 * 1000).toISOString(),
+        guarantee: false,
       },
     ]);
   });
@@ -2443,5 +2454,639 @@ describe("/operator/jobs/:jobId/refunds action：作废成功（#2371）", () =>
 
     expect(result.data).toBeNull();
     expect(state.repo!.voidList()).toHaveLength(1);
+  });
+});
+
+/** 一份线下转账登记表单（intent=offlineTransfer，默认全合法）：转账日期
+ *  用过去的固定日——命令按 clock 的 Auckland 今天判断「不晚于今天」，
+ *  seedVoidableRefund 会把时钟拨到真实当前时间，固定过去日两种时钟下都合法。 */
+function offlineTransferForm(
+  fields: {
+    ledgerEntryId?: string;
+    transferDate?: string;
+    bankReference?: string;
+    note?: string;
+  } = {},
+): FormData {
+  const form = new FormData();
+  form.set("intent", "offlineTransfer");
+  form.set("ledgerEntryId", fields.ledgerEntryId ?? "entry-x");
+  form.set("transferDate", fields.transferDate ?? "2026-12-01");
+  form.set("bankReference", fields.bankReference ?? "GT-0001");
+  form.set("note", fields.note ?? "");
+  return form;
+}
+
+/** Guarantee 赔付分录 + 挂在它上面的失败退款（#3057）：登记表单与命令
+ *  只认 GUARANTEE → REQUESTER:% 的分录，默认的 appendRefundEntry 是
+ *  SECURED 分录，必须显式换来源并复用同一条分录。 */
+async function seedFailedGuaranteeRefund(
+  jobId: string,
+  status: GatewayRefundStatus | null = "failed",
+) {
+  const entry = await appendRefundEntry(jobId, {
+    from: "GUARANTEE",
+    to: "REQUESTER:requester-1",
+    memo: "Guarantee payout",
+  });
+  const { entryId, refundId } = await seedVoidableRefund(
+    jobId,
+    status,
+    25,
+    entry.id,
+  );
+  return { entryId, refundId };
+}
+
+describe("/operator/jobs/:jobId/refunds loader：失败的退款行带 Guarantee 来源、线下转账登记列表（#3057）", () => {
+  it("Guarantee 赔付的失败行 guarantee=true，SECURED 退款行 guarantee=false", async () => {
+    const { route } = await loadRoutes();
+    const { jobId } = await setupPaidJob();
+    const guarantee = await seedFailedGuaranteeRefund(jobId);
+    // 别的 Job 的 Guarantee 分录不串进来：SECURED 行必须还是 false。
+    const secured = await seedVoidableRefund(jobId, "failed", 25);
+    const cookie = await financeCookie();
+
+    const data = await route.loader(loaderArgs(jobId, { Cookie: cookie }));
+
+    const guaranteeRow = data.failedRefunds.find(
+      (row) => row.refundId === guarantee.refundId,
+    );
+    const securedRow = data.failedRefunds.find(
+      (row) => row.refundId === secured.refundId,
+    );
+    expect(guaranteeRow).toBeDefined();
+    expect(securedRow).toBeDefined();
+    expect(guaranteeRow!.guarantee).toBe(true);
+    expect(securedRow!.guarantee).toBe(false);
+  });
+
+  it("没有线下转账登记时 offlineTransfers 为空数组、savedOfflineTransfer 为 false", async () => {
+    const { route } = await loadRoutes();
+    const { jobId } = await setupPaidJob();
+    const cookie = await financeCookie();
+
+    const data = await route.loader(loaderArgs(jobId, { Cookie: cookie }));
+
+    expect(data.offlineTransfers).toEqual([]);
+    expect(data.savedOfflineTransfer).toBe(false);
+  });
+
+  it("offlineTransfers 列出登记：金额、转账日期、参考号、备注、登记人名字、登记时间，不下发 operatorId", async () => {
+    const { route } = await loadRoutes();
+    const { jobId } = await setupPaidJob();
+    const { entryId } = await seedFailedGuaranteeRefund(jobId);
+    const cookie = await financeCookie();
+    const registeredAt = new Date();
+    await state.repo!.recordGuaranteeOfflineTransfer({
+      ledgerEntryId: entryId,
+      jobId,
+      amount: 5_000,
+      transferDate: "2026-12-01",
+      bankReference: "GT-0001",
+      note: "Paid via bank branch",
+      operatorId: "operator-1",
+      at: registeredAt,
+    });
+
+    const data = await route.loader(loaderArgs(jobId, { Cookie: cookie }));
+
+    expect(data.offlineTransfers).toEqual([
+      {
+        ledgerEntryId: entryId,
+        amount: 5_000,
+        transferDate: "2026-12-01",
+        bankReference: "GT-0001",
+        note: "Paid via bank branch",
+        // 登记人是名字（种子账号的预置名），不是运营 id。
+        operatorName: "Operator 1",
+        at: formatDateTime(registeredAt, "en"),
+      },
+    ]);
+  });
+
+  it("别的 Job 的登记不出现；带 ?saved=offlineTransfer 时 savedOfflineTransfer 为 true", async () => {
+    const { route } = await loadRoutes();
+    const { jobId } = await setupPaidJob();
+    const other = await setupPaidJob("requester-1");
+    const { entryId: otherEntryId } = await seedFailedGuaranteeRefund(
+      other.jobId,
+    );
+    const cookie = await financeCookie();
+    await state.repo!.recordGuaranteeOfflineTransfer({
+      ledgerEntryId: otherEntryId,
+      jobId: other.jobId,
+      amount: 5_000,
+      transferDate: "2026-12-01",
+      bankReference: "GT-OTHER",
+      note: "",
+      operatorId: "operator-1",
+      at: new Date(),
+    });
+
+    const data = await route.loader(
+      loaderArgs(jobId, { Cookie: cookie }, `${pageUrl(jobId)}?saved=offlineTransfer`),
+    );
+
+    expect(data.offlineTransfers).toEqual([]);
+    expect(data.savedOfflineTransfer).toBe(true);
+  });
+});
+
+describe("/operator/jobs/:jobId/refunds action：线下转账登记的门禁（#3057）", () => {
+  // 拒绝路径都先落一条可登记的 Guarantee 失败退款：任何「先写库后拒绝」
+  // 的回归都会被 withoutWrite 抓住（含 guarantee_offline_transfers 表）。
+  it("未登录：302 到登录页，不写库", async () => {
+    const { route } = await loadRoutes();
+    const { jobId } = await setupPaidJob();
+    const target = await seedFailedGuaranteeRefund(jobId);
+
+    await withoutWrite(async () => {
+      const caught = await catchThrown(() =>
+        route.action(
+          actionArgs(
+            jobId,
+            offlineTransferForm({ ledgerEntryId: target.entryId }),
+          ),
+        ),
+      );
+      expect(caught).toBeInstanceOf(Response);
+      const response = caught as Response;
+      expect(response.status).toBe(302);
+      expect(response.headers.get("Location")).toMatch(/^\/login\?redirectTo=/);
+    });
+  });
+
+  it("未登录用 .data 请求线下转账 POST：302 到登录页，不写库", async () => {
+    const { route } = await loadRoutes();
+    const { jobId } = await setupPaidJob();
+    const target = await seedFailedGuaranteeRefund(jobId);
+
+    await withoutWrite(async () => {
+      const caught = await catchThrown(() =>
+        route.action(
+          actionArgs(
+            jobId,
+            offlineTransferForm({ ledgerEntryId: target.entryId }),
+            {},
+            { url: dataUrl(jobId) },
+          ),
+        ),
+      );
+      expect(caught).toBeInstanceOf(Response);
+      const response = caught as Response;
+      expect(response.status).toBe(302);
+      expect(response.headers.get("Location")).toMatch(/^\/login\?redirectTo=/);
+    });
+  });
+
+  it.each([
+    ["Worker", () => createUserAndLogin("worker-1", "+64210000002", "worker")],
+    [
+      "Requester",
+      () => createUserAndLogin("requester-1", "+64210000001", "requester"),
+    ],
+    ["general Operator", () => generalCookie()],
+    [
+      "未设权限的 Operator",
+      () => createOperator("operator-none", "+64219941099"),
+    ],
+  ])("%s 的线下转账 POST：403，不写库", async (_label, login) => {
+    const { route } = await loadRoutes();
+    const { jobId } = await setupPaidJob();
+    const target = await seedFailedGuaranteeRefund(jobId);
+    const cookie = await login();
+
+    await withoutWrite(async () => {
+      const caught = await catchThrown(() =>
+        route.action(
+          actionArgs(
+            jobId,
+            offlineTransferForm({ ledgerEntryId: target.entryId }),
+            { Cookie: cookie },
+          ),
+        ),
+      );
+      expect((caught as { init?: ResponseInit }).init?.status).toBe(403);
+    });
+  });
+
+  it.each([
+    ["Worker", () => createUserAndLogin("worker-1", "+64210000002", "worker")],
+    [
+      "Requester",
+      () => createUserAndLogin("requester-1", "+64210000001", "requester"),
+    ],
+    ["general Operator", () => generalCookie()],
+  ])("%s 用 .data 请求线下转账 POST：同样 403，不写库", async (_label, login) => {
+    const { route } = await loadRoutes();
+    const { jobId } = await setupPaidJob();
+    const target = await seedFailedGuaranteeRefund(jobId);
+    const cookie = await login();
+
+    await withoutWrite(async () => {
+      const caught = await catchThrown(() =>
+        route.action(
+          actionArgs(
+            jobId,
+            offlineTransferForm({ ledgerEntryId: target.entryId }),
+            { Cookie: cookie },
+            { url: dataUrl(jobId) },
+          ),
+        ),
+      );
+      expect((caught as { init?: ResponseInit }).init?.status).toBe(403);
+    });
+  });
+
+  // 权限列脏值：requireOperator 必须严格比较 "finance"，页面与 .data 都挡。
+  it.each(
+    [
+      ['"Finance"（大小写不对）', "Finance"],
+      ['" finance "（带空白）', " finance "],
+      ['"admin"（非法值）', "admin"],
+      ["null（空值）", null],
+    ].flatMap(([label, permission]) =>
+      [pageUrl("job-x"), dataUrl("job-x")].map(
+        (url) => [label, url, permission] as const,
+      ),
+    ),
+  )(
+    "权限列为 %s 的 Operator 线下转账 POST %s：403，不写库",
+    async (_label, url, permission) => {
+      const { route } = await loadRoutes();
+      const { jobId } = await setupPaidJob();
+      const target = await seedFailedGuaranteeRefund(jobId);
+      const cookie = await createOperator("operator-dirty", "+64219941098");
+      const repo = state.repo!;
+      const getUser = repo.getUser.bind(repo);
+      vi.spyOn(repo, "getUser").mockImplementation(async (id) => {
+        const user = await getUser(id);
+        return user === undefined
+          ? user
+          : { ...user, operatorPermission: permission as never };
+      });
+
+      await withoutWrite(async () => {
+        const caught = await catchThrown(() =>
+          route.action(
+            actionArgs(
+              jobId,
+              offlineTransferForm({ ledgerEntryId: target.entryId }),
+              { Cookie: cookie },
+              { url },
+            ),
+          ),
+        );
+        expect((caught as { init?: ResponseInit }).init?.status).toBe(403);
+      });
+    },
+  );
+
+  it("跨站 POST（外站 Origin）线下转账：抛出 403，不写库", async () => {
+    const { route } = await loadRoutes();
+    const { jobId } = await setupPaidJob();
+    const target = await seedFailedGuaranteeRefund(jobId);
+    const cookie = await financeCookie();
+
+    await withoutWrite(async () => {
+      const caught = await catchThrown(() =>
+        route.action(
+          actionArgs(
+            jobId,
+            offlineTransferForm({ ledgerEntryId: target.entryId }),
+            { Cookie: cookie, Origin: "http://evil" },
+          ),
+        ),
+      );
+      expect((caught as Response).status).toBe(403);
+    });
+  });
+
+  it("只带外站 Referer（无 Origin）的线下转账 POST：同样抛出 403，不写库", async () => {
+    const { route } = await loadRoutes();
+    const { jobId } = await setupPaidJob();
+    const target = await seedFailedGuaranteeRefund(jobId);
+    const cookie = await financeCookie();
+
+    await withoutWrite(async () => {
+      const caught = await catchThrown(() =>
+        route.action(
+          actionArgs(
+            jobId,
+            offlineTransferForm({ ledgerEntryId: target.entryId }),
+            { Cookie: cookie, Referer: "http://evil" },
+            { noOrigin: true },
+          ),
+        ),
+      );
+      expect((caught as Response).status).toBe(403);
+    });
+  });
+
+  it("未登录 + 外站 Origin 的线下转账 POST：403 而不是 302（跨站检查在权限之前）", async () => {
+    const { route } = await loadRoutes();
+    const { jobId } = await setupPaidJob();
+    const target = await seedFailedGuaranteeRefund(jobId);
+
+    await withoutWrite(async () => {
+      const caught = await catchThrown(() =>
+        route.action(
+          actionArgs(
+            jobId,
+            offlineTransferForm({ ledgerEntryId: target.entryId }),
+            { Origin: "http://evil" },
+          ),
+        ),
+      );
+      expect((caught as Response).status).toBe(403);
+    });
+  });
+
+  it("不带任何来源头的线下转账 POST：403，不写库", async () => {
+    const { route } = await loadRoutes();
+    const { jobId } = await setupPaidJob();
+    const target = await seedFailedGuaranteeRefund(jobId);
+    const cookie = await financeCookie();
+
+    await withoutWrite(async () => {
+      const caught = await catchThrown(() =>
+        route.action(
+          actionArgs(
+            jobId,
+            offlineTransferForm({ ledgerEntryId: target.entryId }),
+            { Cookie: cookie },
+            { noOrigin: true },
+          ),
+        ),
+      );
+      expect((caught as Response).status).toBe(403);
+    });
+  });
+
+  // 门禁放行的证据：finance 提交一张坏表单（转账日期明天）拿到的是 core
+  // 的 400 invalidInput 而不是 403——权限判断在 core 之前已过。
+  it("finance Operator 提交坏表单：不被门禁挡（走到 core 的校验，400 invalidInput）", async () => {
+    const { route } = await loadRoutes();
+    const { jobId } = await setupPaidJob();
+    const target = await seedFailedGuaranteeRefund(jobId);
+    const cookie = await financeCookie();
+
+    await withoutWrite(async () => {
+      const result = (await route.action(
+        actionArgs(
+          jobId,
+          offlineTransferForm({
+            ledgerEntryId: target.entryId,
+            transferDate: "2099-01-01",
+          }),
+          { Cookie: cookie },
+        ),
+      )) as ActionData;
+      expect(result.data).toEqual({
+        intent: "offlineTransfer",
+        error: "invalidInput",
+        ledgerEntryId: target.entryId,
+        values: { transferDate: "2099-01-01", bankReference: "GT-0001", note: "" },
+        field: "transferDate",
+      });
+      expect(result.init?.status).toBe(400);
+    });
+  });
+});
+
+describe("/operator/jobs/:jobId/refunds action：线下转账登记的成功与错误码（#3057）", () => {
+  it("登记成功：302 回本页带 saved=offlineTransfer；再调 loader，offlineTransfers 一行金额等于失败记录合计、登记人是名字，failedRefunds 不再有该分录", async () => {
+    const { route } = await loadRoutes();
+    const { jobId } = await setupPaidJob();
+    // 拆退分段：主退款（gateway_refunds）+ 拆到另一笔付款的一条 part
+    //（gateway_refund_parts），两条都是 failed——登记金额按失败记录
+    // 合计（10_000），不等于分录金额（12_000）。
+    const entry = await appendRefundEntry(jobId, {
+      from: "GUARANTEE",
+      to: "REQUESTER:requester-1",
+      amount: 12_000,
+      memo: "Guarantee payout",
+    });
+    await seedVoidableRefund(jobId, "failed", 25, entry.id);
+    const partRefundId = refundIdLike();
+    const partAt = new Date(Date.now() - 26 * 60 * 60 * 1000);
+    await state.repo!.recordGatewayRefundPart({
+      ledgerEntryId: entry.id,
+      jobId,
+      paymentIntentId: "pi_part",
+      amount: 5_000,
+      reference: partRefundId,
+      createdAt: partAt,
+    });
+    await state.repo!.recordGatewayRefundEvent({
+      refundId: partRefundId,
+      paymentIntentId: "pi_part",
+      amount: 5_000,
+      origin: "platform",
+      status: "failed",
+      at: partAt,
+    });
+    const cookie = await financeCookie();
+
+    // redirect() 返回 Response 而不是抛出（不同于门禁的 throw）。
+    const response = (await route.action(
+      actionArgs(
+        jobId,
+        offlineTransferForm({
+          ledgerEntryId: entry.id,
+          bankReference: "GT-0001",
+          note: "Paid via bank branch",
+        }),
+        { Cookie: cookie },
+      ),
+    )) as Response;
+    expect(response.status).toBe(302);
+    expect(response.headers.get("Location")).toBe(
+      `/operator/jobs/${jobId}/refunds?saved=offlineTransfer`,
+    );
+
+    const data = await route.loader(
+      loaderArgs(jobId, { Cookie: cookie }, `${pageUrl(jobId)}?saved=offlineTransfer`),
+    );
+    expect(data.savedOfflineTransfer).toBe(true);
+    expect(data.offlineTransfers).toEqual([
+      {
+        ledgerEntryId: entry.id,
+        amount: 10_000,
+        transferDate: "2026-12-01",
+        bankReference: "GT-0001",
+        note: "Paid via bank branch",
+        operatorName: "Operator 1",
+        at: expect.any(String),
+      },
+    ]);
+    // 失败的退款不再有这条分录（主退款与 part 都消失：可作废列表按分录
+    // 排除，loader 的失败行也从同一出口来）。
+    expect(
+      data.failedRefunds.filter((row) => row.ledgerEntryId === entry.id),
+    ).toEqual([]);
+  });
+
+  it("SECURED 分录（非 Guarantee 来源）：409 notGuarantee，不写库", async () => {
+    const { route } = await loadRoutes();
+    const { jobId } = await setupPaidJob();
+    const target = await seedVoidableRefund(jobId, "failed", 25);
+    const cookie = await financeCookie();
+
+    await withoutWrite(async () => {
+      const result = (await route.action(
+        actionArgs(
+          jobId,
+          offlineTransferForm({ ledgerEntryId: target.entryId }),
+          { Cookie: cookie },
+        ),
+      )) as ActionData;
+      expect(result.data).toEqual({
+        intent: "offlineTransfer",
+        error: "notGuarantee",
+        ledgerEntryId: target.entryId,
+        values: { transferDate: "2026-12-01", bankReference: "GT-0001", note: "" },
+      });
+      expect(result.init?.status).toBe(409);
+    });
+  });
+
+  it("分录没有失败的退款（全部 succeeded）：409 notFailed，不写库", async () => {
+    const { route } = await loadRoutes();
+    const { jobId } = await setupPaidJob();
+    const target = await seedFailedGuaranteeRefund(jobId, "succeeded");
+    const cookie = await financeCookie();
+
+    await withoutWrite(async () => {
+      const result = (await route.action(
+        actionArgs(
+          jobId,
+          offlineTransferForm({ ledgerEntryId: target.entryId }),
+          { Cookie: cookie },
+        ),
+      )) as ActionData;
+      expect(result.data).toEqual({
+        intent: "offlineTransfer",
+        error: "notFailed",
+        ledgerEntryId: target.entryId,
+        values: { transferDate: "2026-12-01", bankReference: "GT-0001", note: "" },
+      });
+      expect(result.init?.status).toBe(409);
+    });
+  });
+
+  it("有退款还没出结果（没有事件）：409 pending，不写库", async () => {
+    const { route } = await loadRoutes();
+    const { jobId } = await setupPaidJob();
+    const target = await seedFailedGuaranteeRefund(jobId, null);
+    const cookie = await financeCookie();
+
+    await withoutWrite(async () => {
+      const result = (await route.action(
+        actionArgs(
+          jobId,
+          offlineTransferForm({ ledgerEntryId: target.entryId }),
+          { Cookie: cookie },
+        ),
+      )) as ActionData;
+      expect(result.data).toEqual({
+        intent: "offlineTransfer",
+        error: "pending",
+        ledgerEntryId: target.entryId,
+        values: { transferDate: "2026-12-01", bankReference: "GT-0001", note: "" },
+      });
+      expect(result.init?.status).toBe(409);
+    });
+  });
+
+  it("已登记过（同一分录登记一次后再提交）：409 alreadyRecorded，登记表仍只有一笔", async () => {
+    const { route } = await loadRoutes();
+    const { jobId } = await setupPaidJob();
+    const target = await seedFailedGuaranteeRefund(jobId);
+    const cookie = await financeCookie();
+    // 第一次登记成功。
+    await route.action(
+      actionArgs(
+        jobId,
+        offlineTransferForm({ ledgerEntryId: target.entryId }),
+        { Cookie: cookie },
+      ),
+    );
+    expect(state.repo!.offlineTransferList()).toHaveLength(1);
+
+    await withoutWrite(async () => {
+      const result = (await route.action(
+        actionArgs(
+          jobId,
+          offlineTransferForm({ ledgerEntryId: target.entryId }),
+          { Cookie: cookie },
+        ),
+      )) as ActionData;
+      expect(result.data).toEqual({
+        intent: "offlineTransfer",
+        error: "alreadyRecorded",
+        ledgerEntryId: target.entryId,
+        values: { transferDate: "2026-12-01", bankReference: "GT-0001", note: "" },
+      });
+      expect(result.init?.status).toBe(409);
+    });
+    expect(state.repo!.offlineTransferList()).toHaveLength(1);
+  });
+
+  it("缺银行流水号：400 invalidInput 挂在 bankReference 字段下，不写库", async () => {
+    const { route } = await loadRoutes();
+    const { jobId } = await setupPaidJob();
+    const target = await seedFailedGuaranteeRefund(jobId);
+    const cookie = await financeCookie();
+
+    await withoutWrite(async () => {
+      const result = (await route.action(
+        actionArgs(
+          jobId,
+          offlineTransferForm({
+            ledgerEntryId: target.entryId,
+            bankReference: "  ",
+          }),
+          { Cookie: cookie },
+        ),
+      )) as ActionData;
+      expect(result.data).toEqual({
+        intent: "offlineTransfer",
+        error: "invalidInput",
+        ledgerEntryId: target.entryId,
+        values: { transferDate: "2026-12-01", bankReference: "  ", note: "" },
+        field: "bankReference",
+      });
+      expect(result.init?.status).toBe(400);
+    });
+  });
+
+  it("备注含控制字符：400 invalidInput 挂在 note 字段下，不写库", async () => {
+    const { route } = await loadRoutes();
+    const { jobId } = await setupPaidJob();
+    const target = await seedFailedGuaranteeRefund(jobId);
+    const cookie = await financeCookie();
+
+    await withoutWrite(async () => {
+      const result = (await route.action(
+        actionArgs(
+          jobId,
+          offlineTransferForm({
+            ledgerEntryId: target.entryId,
+            note: "paid\tvia\tbranch",
+          }),
+          { Cookie: cookie },
+        ),
+      )) as ActionData;
+      expect(result.data).toEqual({
+        intent: "offlineTransfer",
+        error: "invalidInput",
+        ledgerEntryId: target.entryId,
+        values: { transferDate: "2026-12-01", bankReference: "GT-0001", note: "paid\tvia\tbranch" },
+        field: "note",
+      });
+      expect(result.init?.status).toBe(400);
+    });
   });
 });

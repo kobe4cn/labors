@@ -71,7 +71,8 @@
 //   markRecoveryCollecting（#1025，Recovery 处理，ADR 0012）/
 //   listRegistrableRefundEntries / registerExternalRefund（#2134，
 //   网关外退款登记，ADR 0018）/ voidGatewayRefund（#2345，作废
-//   failed / canceled 的网关退款）——这些资金命令只有
+//   failed / canceled 的网关退款）/
+//   recordGuaranteeOfflineTransfer（#3057，Guarantee 线下转账登记）——这些资金命令只有
 //   财务权限能调，普通运营（含未设权限）和其他角色一律 403，
 //   advanceToNow 两种 Operator 权限都能调（ADR 0006，
 //   operator_permission 列见 #216）；getJob / listOpenJobs /
@@ -1011,6 +1012,21 @@ export interface Commands {
     ledgerEntryId: unknown,
     refundId: unknown,
     reason: unknown,
+  ): Promise<void>;
+  /**
+   * Guarantee 线下转账登记（#3057，GLOSSARY「线下转账登记」，ADR 0006）：
+   * 只有财务 Operator 能调（denyIfNotFinance），操作者取会话用户、不从
+   * 参数拿。core 校验分录是本 Job 的 Guarantee 赔付、该分录有失败的
+   * 网关退款且没有还没出结果的（pending 等），登记金额由 core 按失败
+   * 记录合计算、不由调用方传；抛的 GuaranteeOfflineTransferError 原样
+   * 抛给调用方，拒绝时不写库。
+   */
+  recordGuaranteeOfflineTransfer(
+    jobId: unknown,
+    ledgerEntryId: unknown,
+    transferDate: unknown,
+    bankReference: unknown,
+    note: unknown,
   ): Promise<void>;
   /**
    * Ban 处理（#1938，GLOSSARY「Ban」，ADR 0006）：普通运营与财务都能调。
@@ -2605,6 +2621,27 @@ export function commandsFor(
         ledgerEntryId,
         refundId,
         reason,
+        operatorId: user.id,
+      });
+    },
+    async recordGuaranteeOfflineTransfer(
+      jobId,
+      ledgerEntryId,
+      transferDate,
+      bankReference,
+      note,
+    ) {
+      // 财务专属（#3057，ADR 0006）：登记线下转账把失败的 Guarantee 退款
+      // 视为已退，是资金操作；先挡角色 / 权限再进 core（403 不 return，
+      // 恶意输入到不了 core），操作者取会话用户。登记金额由 core 按失败
+      // 记录合计算，表单与调用方都不传。
+      denyIfNotFinance();
+      return marketplace.recordGuaranteeOfflineTransfer({
+        jobId,
+        ledgerEntryId,
+        transferDate,
+        bankReference,
+        note,
         operatorId: user.id,
       });
     },
