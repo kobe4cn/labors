@@ -16,7 +16,7 @@ const COORDINATE_DECIMALS = 4;
  * 精度上限（米，#240）：浏览器正常给不出更大的值；更大的 accuracyM
  * 之后落库到 integer 列会溢出，所以入口整单拒绝。
  */
-const MAX_ACCURACY_M = 100_000;
+const MAX_ACCURACY_M = 100 * 1_000;
 
 /** 采集时间允许超前服务端时钟的容差（#240）：设备时钟略快照收。 */
 const CAPTURED_AT_FUTURE_TOLERANCE_MS = 24 * 60 * 60 * 1000;
