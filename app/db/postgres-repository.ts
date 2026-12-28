@@ -6220,8 +6220,20 @@ export class PostgresRepository implements Repository {
     // 同一个池借连接，若同池的多个调用都挂着等锁，池会被借空而死锁——
     // Web 池默认 max 10，被借满时 runPayout（老分支）持锁写账要等
     // 5 秒建连超时才失败。
+    // 例外：环境事务已持有同 key 的锁时（同 key 重入）不进排队直接跑
+    // fn——否则排在它前面、正等这把锁的另一个事务要等本事务提交，而本
+    // 事务又在排队里等那个事务，进程内互相卡死（PG 检测不到）。换 key
+    // 由 claimAmbientExclusive 抛错，也在排队前。
+    const ambient = currentAmbientTx();
+    if (ambient !== undefined) {
+      try {
+        if (claimAmbientExclusive(key) === "reentrant") return fn();
+      } catch (error) {
+        return Promise.reject(error);
+      }
+    }
     const run = (this.exclusiveTurns.get(key) ?? Promise.resolve()).then(() =>
-      this.inExclusiveTurn(key, fn),
+      this.inExclusiveTurn(key, fn, ambient),
     );
     // 无论成败都放行下一次排队；调用方拿到的是原始结果 / 原始异常
     this.exclusiveTurns.set(
@@ -6238,19 +6250,14 @@ export class PostgresRepository implements Repository {
   private async inExclusiveTurn<T>(
     key: "payout" | "advance",
     fn: () => Promise<T>,
+    ambient: Db | undefined,
   ): Promise<T> {
-    const ambient = currentAmbientTx();
     if (ambient === undefined) {
       return this.withExclusiveLock(key, fn);
     }
-    // 环境事务分支：锁与 fn 的业务写、审计行同在一个事务连接上，一起
-    // 提交或回滚，锁随事务结束释放。同 key 重入（runAudited 里先后两次
-    // 拿同一 key）事务已持锁，直接执行、不再发锁语句；换 key 由
-    // claimAmbientExclusive 抛错——一个事务只拿一把锁，两把事务级锁
-    // 交叉等待会互相卡死。
-    if (claimAmbientExclusive(key) === "reentrant") {
-      return fn();
-    }
+    // 环境事务分支（本事务首次拿锁，exclusive 已登记）：锁与 fn 的业务
+    // 写、审计行同在一个事务连接上，一起提交或回滚，锁随事务结束释放。
+    // 一个事务只拿一把锁，两把事务级锁交叉等待会互相卡死。
     // 锁键与 withExclusiveLock 逐字一致：两种分支、多个进程互斥同一把锁。
     await ambient.execute(
       sql`select pg_advisory_xact_lock(${EXCLUSIVE_LOCK_NAMESPACE}, hashtext(${"labors:" + key}))`,

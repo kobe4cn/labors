@@ -1655,6 +1655,94 @@ describePg("PostgresRepository 契约", () => {
       ).resolves.toBe("reacquired");
     });
 
+    it("环境事务内外同 key 互斥（#3267）：另一池在事务外持 exclusive(advance) 时事务内阻塞，事务内持锁未提交时事务外阻塞", async () => {
+      const pool2 = new Pool({ connectionString: pgTestUrl() });
+      const repo2 = new PostgresRepository(pool2);
+      try {
+        // 方向一：repo2 事务外持锁
+        let releaseOuter!: () => void;
+        const outerGate = new Promise<void>((r) => (releaseOuter = r));
+        let outerEntered!: () => void;
+        const entered = new Promise<void>((r) => (outerEntered = r));
+        const outer = repo2.exclusive("advance", async () => {
+          outerEntered();
+          await outerGate;
+        });
+        await entered;
+        let settled = false;
+        const inner = log
+          .runAudited([auditEntry()], async () =>
+            repo.exclusive("advance", async () => "in"),
+          )
+          .finally(() => (settled = true));
+        await new Promise((r) => setTimeout(r, 400));
+        expect(settled).toBe(false);
+        releaseOuter();
+        await outer;
+        await expect(inner).resolves.toBe("in");
+        // 方向二：repo 事务内持锁（fn 返回后，提交前仍持有）
+        let releaseTx!: () => void;
+        const txGate = new Promise<void>((r) => (releaseTx = r));
+        let txEntered!: () => void;
+        const txIn = new Promise<void>((r) => (txEntered = r));
+        const tx = log.runAudited([auditEntry()], async () => {
+          await repo.exclusive("advance", async () => undefined);
+          txEntered();
+          await txGate;
+          return "tx";
+        });
+        await txIn;
+        let settled2 = false;
+        const out2 = repo2
+          .exclusive("advance", async () => "out")
+          .finally(() => (settled2 = true));
+        await new Promise((r) => setTimeout(r, 400));
+        expect(settled2).toBe(false);
+        releaseTx();
+        await tx;
+        await expect(out2).resolves.toBe("out");
+      } finally {
+        await pool2.end();
+      }
+    });
+
+    it("同进程两个环境事务（#3267）：A 先后两次拿同 key、其间 B 排队等锁，A 的重入不进排队、不互相卡死", async () => {
+      let gateA!: () => void;
+      const gate = new Promise<void>((r) => (gateA = r));
+      let aFirstDone!: () => void;
+      const aFirst = new Promise<void>((r) => (aFirstDone = r));
+      const a = log.runAudited([auditEntry()], async () => {
+        await repo.exclusive("payout", async () => undefined);
+        aFirstDone();
+        await gate;
+        await repo.exclusive("payout", async () => undefined);
+        return "a";
+      });
+      await aFirst;
+      const b = log.runAudited([auditEntry()], async () =>
+        repo.exclusive("payout", async () => "b"),
+      );
+      await new Promise((r) => setTimeout(r, 300));
+      gateA();
+      const r = await Promise.race([
+        Promise.all([a, b]).then(() => "ok"),
+        new Promise((res) => setTimeout(() => res("hang"), 3000)),
+      ]);
+      expect(r).toBe("ok");
+    }, 10000);
+
+    it("环境事务里 exclusive 的 fn 内再拿同 key（#3267）：直接执行，不挂死", async () => {
+      const r = await Promise.race([
+        log.runAudited([auditEntry()], async () =>
+          repo.exclusive("payout", async () =>
+            repo.exclusive("payout", async () => "nested"),
+          ),
+        ),
+        new Promise((res) => setTimeout(() => res("hang"), 3000)),
+      ]);
+      expect(r).toBe("nested");
+    }, 10000);
+
     it("环境事务里的 exclusive 在另一条连接占住同一把锁时一直阻塞，锁释放后完成（#3267）", async () => {
       // 确定性占锁（写法照 claimJob 的 #479 用例）：另开一条连接拿
       // EXCLUSIVE_LOCK_NAMESPACE + hashtext("labors:payout") 的双 int
