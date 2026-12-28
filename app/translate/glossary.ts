@@ -107,12 +107,21 @@ function escapeHtml(text: string): string {
     .replaceAll("'", "&#39;");
 }
 
+function fromCodePointSafe(match: string, codePoint: number): string {
+  return codePoint <= 0x10ffff ? String.fromCodePoint(codePoint) : match;
+}
+
 function unescapeHtml(html: string): string {
   return html
     .replaceAll("&lt;", "<")
     .replaceAll("&gt;", ">")
     .replaceAll("&quot;", '"')
     .replaceAll("&#39;", "'")
+    // 数字实体：Google 在 html 格式下可能把撇号等字符返回成 &#NNN; / &#xHH;。
+    .replace(/&#(\d+);/g, (match, dec: string) => fromCodePointSafe(match, Number(dec)))
+    .replace(/&#x([0-9a-f]+);/gi, (match, hex: string) =>
+      fromCodePointSafe(match, Number.parseInt(hex, 16)),
+    )
     // &amp; 最后还原，避免二次解码出别的实体。
     .replaceAll("&amp;", "&");
 }
@@ -215,6 +224,10 @@ export function protectTerms(
     protectedCount += 1;
   }
   html += escapeHtml(text.slice(cursor));
+  // html 格式下 Google 把 \n 当普通空白，常合并成空格或直接去掉——多行
+  // 描述会糊成一段。换行转成 <br> 送翻，unprotect 再还原。span 内的固定
+  // 译法没有换行，不受影响；没命中术语的路径走 text 格式，换行原样保留。
+  html = html.replace(/\r?\n/g, "<br>");
   return { html, protectedCount };
 }
 
@@ -224,7 +237,10 @@ export function protectTerms(
  * （发出前已被转义）不受影响——先去 span、后反转义。
  */
 export function unprotect(html: string): string {
-  const withoutSpans = html.replace(
+  // 先把 protectTerms 转出的 <br>（及 Google 可能改写的 <br/>、<br />）
+  // 还原成换行；原文里的字面 "<br>" 发出前已转义成 &lt;br&gt;，不受影响。
+  const withNewlines = html.replace(/<br\s*\/?>/gi, "\n");
+  const withoutSpans = withNewlines.replace(
     /<span\s+translate=(?:"no"|'no')\s*>([\s\S]*?)<\/span>/gi,
     (_match, inner: string) => inner,
   );

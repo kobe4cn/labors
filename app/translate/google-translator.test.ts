@@ -114,6 +114,28 @@ describe("GoogleTranslator", () => {
     expect(translated).toBe("NZ$50, mow");
   });
 
+  it("html 格式返回的 <br> 还原成换行（review：HTML 格式下 Google 不保留 \\n）", async () => {
+    const fetchMock = vi.fn(
+      async (_url: string, _init: RequestInit): Promise<Response> =>
+        okResponse(
+          '<span translate="no">割草</span><br><span translate="no">修剪</span>',
+        ),
+    );
+    vi.stubGlobal("fetch", fetchMock);
+    const translator = new GoogleTranslator({ apiKey: API_KEY });
+
+    const translated = await translator.translate("mow\ntrim", "zh-CN");
+
+    const [, init] = fetchMock.mock.calls[0] as [string, RequestInit];
+    const body = JSON.parse(String(init.body)) as {
+      q: string;
+      format: string;
+    };
+    expect(body.format).toBe("html");
+    expect(body.q).toContain("<br>");
+    expect(translated).toBe("割草\n修剪");
+  });
+
   // #1359（#1302 的 E2）：上游地址可配，e2e / smoke 把它指向本机的桩。
   // 不传 apiBase 时发到官方地址由上面第一例断言。
   it("传 apiBase 时请求发到「apiBase + 原来的路径」，Key 仍只在请求头里", async () => {

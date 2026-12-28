@@ -147,6 +147,29 @@ describe("protectTerms / unprotect：HTML 转义往返", () => {
     expect(unprotect(html)).toBe(`抢单 <lawn> & 修剪`);
   });
 
+  // review：HTML 格式下 Google 把 \n 当普通空白，会合并或去掉；有 span
+  // 时换行转成 <br> 送翻，unprotect 再还原成 \n。
+  it("多行原文命中术语时：换行转成 <br>，unprotect 往返后换行还在", () => {
+    const source = "mow the lawn\ntrim the hedge";
+    const { html, protectedCount } = protectTerms(source, "zh-CN");
+
+    expect(protectedCount).toBe(2);
+    expect(html).toContain("<br>");
+    expect(html).not.toContain("\n");
+    expect(unprotect(html)).toBe("割草 the lawn\n修剪 the hedge");
+  });
+
+  it("\\r\\n 也转成 <br>；unprotect 认 <br/>、<BR />", () => {
+    const { html } = protectTerms("mow\r\ntrim", "zh-CN");
+
+    expect(html).toBe(`${SPAN_OF("割草")}<br>${SPAN_OF("修剪")}`);
+    expect(unprotect("a<br/>b<BR />c")).toBe("a\nb\nc");
+  });
+
+  it("unescape 支持数字实体（Google html 格式可能返回 &#39; 以外的写法）", () => {
+    expect(unprotect(`it&#x27;s &#65;&amp;B`)).toBe("it's A&B");
+  });
+
   it("unprotect 对单引号写法的 span 也生效（上游改写属性引号时兜底）", () => {
     expect(unprotect(`<span translate='no'>抢单</span>这份工`)).toBe(
       "抢单这份工",
