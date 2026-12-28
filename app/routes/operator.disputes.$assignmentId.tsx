@@ -621,6 +621,17 @@ export async function action({ request, params }: Route.ActionArgs) {
     undefined,
     getServerDisputes(),
   );
+  // 确认与驳回只归财务（PERM-015，#3304）：财务门禁提前到路由层，排在
+  // noShow 409、submittedAt 400 与读库之前——无权限一律 403，不能靠缺
+  // 字段把 403 换成 400（先前的顺序里字段校验先于命令层的
+  // denyIfNotFinance）。判定写法同 denyIfNotFinance：operatorPermission
+  // 不是 "finance"（含没设、脏值）都按普通运营对待。命令层的门禁保留。
+  if (
+    (kind === "confirm" || kind === "rejectVerdict") &&
+    user.operatorPermission !== "finance"
+  ) {
+    throw data(null, { status: 403 });
+  }
   // No-show 误判裁定（#2694，GLOSSARY「No-show」）：两个裁定 intent 一律
   // 走 resolveNoShowAppeal——记录不存在、kind 不是 noShow、已裁定都由
   // core 抛 DisputeStateError → 409，非法 verdict 由 core 抛
@@ -628,7 +639,8 @@ export async function action({ request, params }: Route.ActionArgs) {
   // 拒绝路径都不写库。读一次记录是为了挡反方向：noShow 申诉收到普通
   // 裁定 intent（资金类、rework、confirm、rejectVerdict）时在这里 409，
   // 不进 core、不写库——confirm 的 submittedAt 校验也在这个 409 之后，
-  // 不能让缺键先落成 400。revokeBadFaith 不在拒绝清单里（Bad-faith
+  // 不能让缺键先落成 400（#3304 后 confirm / rejectVerdict 由 general
+  // 提交时先走上面的财务门禁）。revokeBadFaith 不在拒绝清单里（Bad-faith
   // 卡片对 noShow 单照常出现），落回下面的分支。
   if (kind === "noShowOverturned" || kind === "noShowUpheld") {
     // 审计（#3238）：数据主体是该单 Worker（DisputeRecord 不带

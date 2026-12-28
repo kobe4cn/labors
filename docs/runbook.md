@@ -735,6 +735,7 @@ OIDC 部署角色（`infra/github-oidc.tf`）；task 角色的 `ssmmessages` 通
 | `…-ops-alert-scheduler-health-error` | 健康检查命令自己抛错（多半连不上库） | [小节](#告警-ops-alert-scheduler-health-error)：先查数据库连通性与迁移 | `infra/monitoring.tf` |
 | `…-ops-alert-scheduler-unhealthy` | 调度进程没在推进（连续 2 次不健康） | [小节](#告警-ops-alert-scheduler-unhealthy)：看 scheduler 任务数与 `system_state.last_advanced_at` | `infra/monitoring.tf` |
 | `…-ops-alert-stripe-collection-disabled` | 收款开关因配置错误被关掉 | [小节](#告警-ops-alert-stripe-collection-disabled)：按 `reason=` 换上正确的 live 密钥并重启 | `infra/monitoring.tf` |
+| `…-ops-alert-stripe-webhook-malformed` | webhook 签名合法但事件体结构错误，已回 400 让 Stripe 停止重投 | [小节](#告警-ops-alert-stripe-webhook-malformed)：零星几行不用处理，持续出现查 Stripe 侧事件格式变更 | `infra/monitoring.tf` |
 | `…-ops-alert-stripe-webhook-signature-invalid` | webhook 签名验证失败（阈值 10，零星几行多半是扫描器） | [小节](#告警-ops-alert-stripe-webhook-signature-invalid)：持续出现时核对 `STRIPE_WEBHOOK_SECRET` | `infra/monitoring.tf` |
 | `…-ops-alert-topup-intent-mismatch` | 带 `topUpId` 的到账在库里查不到 Top-up 或 PI 为空 / 对不上，钱没自动退 | [小节](#告警-ops-alert-topup-intent-mismatch)：按 `topUpId` / `intentId` 对照 Stripe 后台与 `top_ups` 表，人工决定是否退款 | `infra/monitoring.tf` |
 | `…-ops-alert-topup-refund-error` | Top-up 到账不能生效时的自动全额退款抛错 | [小节](#告警-ops-alert-topup-refund-error)：按 `error=` 看原因，Stripe 侧查请求日志 | `infra/monitoring.tf` |
@@ -808,6 +809,16 @@ Stripe 发的、或被篡改（webhook 路由对它回 400）。这个端点公�
 所以阈值是 10：零星几行多半是扫描器，不用处理。第一步处理：持续出现时
 核对回调端点用的 `STRIPE_WEBHOOK_SECRET` 与 Stripe 控制台该 webhook
 endpoint 的签名密钥是否一致，回调地址有没有被人盯着打。
+
+### 告警 `[ops-alert] stripe-webhook-malformed`
+
+webhook 请求签名验证通过、但事件体解析不出可处理的事件：体不是 JSON、
+事件壳不被 SDK 认识、或 `event.data` 缺失 / 不是对象。与验签失败一样回
+400——不是本服务或数据库的问题，Stripe 收到 400 后不再重投，也就不会
+触发重试风暴；没有副作用（不写库、不推进任何 Job）。这个告警只有持有
+签名密钥的一方才触发得出来（扫描器不行），阈值默认 1。第一步处理：
+零星几行不用处理；持续出现时到 Stripe 后台核对该 webhook endpoint 的
+事件版本或格式有没有变更。
 
 ### 告警 `[ops-alert] payment-intent-mismatch`
 

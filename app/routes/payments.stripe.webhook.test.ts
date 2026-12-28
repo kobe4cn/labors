@@ -1985,3 +1985,60 @@ describe("POST /payments/stripe/webhook：退款事件（#2130）", () => {
     expect(alert).not.toHaveBeenCalled();
   });
 });
+
+// 签名合法但结构错误（#3304 RFD-002）：不是本服务的问题，回 400 让
+// Stripe 停止重投，不冒成 500 触发重试风暴。与验签失败同级打一行
+// ops-alert（key：stripe-webhook-malformed，runbook 有对应小节）；告警
+// 行同样不许带事件体内容（体里可能有账单地址、邮箱，#860 Watch out）。
+describe("POST /payments/stripe/webhook：签名合法但结构错误（#3304 RFD-002）", () => {
+  /** 同 expectSignatureAlert，key 换成 stripe-webhook-malformed。 */
+  function expectMalformedAlert(alert: Mock, leaked: readonly string[]): void {
+    expect(alert).toHaveBeenCalledTimes(1);
+    const line = alert.mock.calls[0].join(" ");
+    expect(line).toBe("[ops-alert] stripe-webhook-malformed");
+    expect(line).not.toContain("\n");
+    for (const piece of leaked) {
+      expect(line).not.toContain(piece);
+    }
+  }
+
+  /** 给任意原始字符串造合法签名（体是坏的不影响签名本身）。 */
+  function signRaw(body: string): string {
+    return Stripe.webhooks.generateTestHeaderString({
+      payload: body,
+      secret: WEBHOOK_SECRET,
+      timestamp: Math.floor(Date.now() / 1000),
+    });
+  }
+
+  it.each([
+    {
+      label: "体不是 JSON",
+      body: "not-json{{",
+      leaked: ["not-json"],
+    },
+    {
+      label: "合法 JSON 但事件壳没有 data",
+      body: JSON.stringify({
+        id: "evt_860",
+        type: "payment_intent.succeeded",
+        object: "event",
+      }),
+      leaked: ["evt_860", "payment_intent"],
+    },
+  ])(
+    "$label：400（不是 500），Job 仍 pendingPayment、账本空，打一行 [ops-alert] 且不带体内容",
+    async ({ body, leaked }) => {
+      const route = await loadRoute();
+      const jobId = await seedAwaitingPaymentJob();
+      const alert = vi.spyOn(console, "error").mockImplementation(() => {});
+
+      const response = await callAction(route, body, signRaw(body));
+
+      expect(response.status).toBe(400);
+      expect((await state.repo!.getJob(jobId))?.status).toBe("pendingPayment");
+      expect(await state.repo!.listLedgerEntries()).toEqual([]);
+      expectMalformedAlert(alert, [...leaked, jobId, "pi_860"]);
+    },
+  );
+});
