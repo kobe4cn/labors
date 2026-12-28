@@ -20,6 +20,7 @@ import { createRoutesStub } from "react-router";
 
 import { reviewWorkerCredential } from "../core/credential";
 import { parseExpiryDate } from "../operator/credential-review-form";
+import { JPEG_BYTES, PNG_BYTES, utf8 } from "../test/photo-bytes";
 import { MAX_PHOTO_BYTES } from "../worker/evidence-form";
 import { InMemoryPhotoStore } from "../core/fakes/photo-store";
 import type { Route } from "./+types/worker.credentials";
@@ -109,7 +110,7 @@ function applyForm(overrides: { typeId?: string; licenceNumber?: string } = {}):
   fd.append("licenceNumber", overrides.licenceNumber ?? "EW 123456");
   fd.append(
     "photo",
-    new File([new Uint8Array([1, 2, 3])], "licence.jpg", { type: "image/jpeg" }),
+    new File([JPEG_BYTES], "licence.jpg", { type: "image/jpeg" }),
   );
   return fd;
 }
@@ -476,6 +477,8 @@ describe("/worker/credentials action：提交申请", () => {
       status: "pending",
     });
     expect(photoState.store!.puts).toHaveLength(1);
+    // 入库的 contentType 是魔数识别结果（ACC-015）。
+    expect(photoState.store!.puts[0]?.contentType).toBe("image/jpeg");
   });
 
   it("没有照片（缺字段与字符串条目）：400 photoMissing，不写记录、不存照片", async () => {
@@ -539,6 +542,45 @@ describe("/worker/credentials action：提交申请", () => {
     expect(result.data).toEqual({ errors: { photo: "photoNotImage" } });
     expect(await workerRouteState.repo!.listWorkerCredentials("worker-1")).toEqual([]);
     expect(photoState.store!.puts).toHaveLength(0);
+  });
+
+  it("照片伪装成 image/jpeg 的文本：400 photoNotImage，不写记录、不存照片", async () => {
+    const { action, commitLogin } = await loadPage();
+    const cookie = await workerCookie(commitLogin);
+    const fd = applyForm();
+    // 字节是纯文本、声明是 image/jpeg：按魔数判定认不出（ACC-015，
+    // #3211 之 1/3），只看声明类型的旧实现会放行并入库。
+    fd.set(
+      "photo",
+      new File([utf8("hello world, definitely not an image")], "licence.jpg", {
+        type: "image/jpeg",
+      }),
+    );
+
+    const result = (await action(actionArgs(fd, { Cookie: cookie }))) as {
+      data: unknown;
+      init: ResponseInit;
+    };
+
+    expect(result.init.status).toBe(400);
+    expect(result.data).toEqual({ errors: { photo: "photoNotImage" } });
+    expect(await workerRouteState.repo!.listWorkerCredentials("worker-1")).toEqual([]);
+    expect(photoState.store!.puts).toHaveLength(0);
+  });
+
+  it("PNG 字节声明成 image/jpeg：照常 302，入库 contentType 是魔数识别的 image/png", async () => {
+    const { action, commitLogin } = await loadPage();
+    const cookie = await workerCookie(commitLogin);
+    const fd = applyForm();
+    fd.set("photo", new File([PNG_BYTES], "licence.jpg", { type: "image/jpeg" }));
+
+    const result = await action(actionArgs(fd, { Cookie: cookie }));
+
+    expect(result).toBeInstanceOf(Response);
+    expect((result as Response).status).toBe(302);
+    expect(await workerRouteState.repo!.listWorkerCredentials("worker-1")).toHaveLength(1);
+    expect(photoState.store!.puts).toHaveLength(1);
+    expect(photoState.store!.puts[0]?.contentType).toBe("image/png");
   });
 
   // 夹在合法前后缀里（EW…123）：长度仍 ≤ 64，被拒只可能是字符本身非法。
