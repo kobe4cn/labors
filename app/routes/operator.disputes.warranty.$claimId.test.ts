@@ -417,6 +417,7 @@ describe("/operator/disputes/warranty/:claimId loader：权限门禁", () => {
     expect(Object.keys(data).sort()).toEqual(
       [
         "canConfirm",
+        "canReject",
         "claimId",
         "confirmBlockedReason",
         "description",
@@ -600,6 +601,7 @@ const VIEW = {
   },
   submittedAtIso: null as string | null,
   canConfirm: false,
+  canReject: false,
   selfSubmitted: false,
   confirmBlockedReason: null as "claimNotRefundable" | null,
 };
@@ -1564,16 +1566,20 @@ describe("/operator/disputes/warranty/:claimId action：提交裁决", () => {
 
     const asFinance = await route.loader(loaderArgs(claimId, { Cookie: finance }));
     expect(asFinance.canConfirm).toBe(true);
+    // 驳回与确认同一四眼规则（#3186）
+    expect(asFinance.canReject).toBe(true);
     expect(asFinance.selfSubmitted).toBe(false);
     // 待确认时下发页面读到的那次提交时刻（确认表单带回，#3185 2/2）
     expect(asFinance.submittedAtIso).toBe(NOW.toISOString());
 
     const asGeneral = await route.loader(loaderArgs(claimId, { Cookie: general }));
     expect(asGeneral.canConfirm).toBe(false);
+    expect(asGeneral.canReject).toBe(false);
     expect(asGeneral.selfSubmitted).toBe(false);
 
     const asSubmitter = await route.loader(loaderArgs(claimId, { Cookie: submitter }));
     expect(asSubmitter.canConfirm).toBe(false);
+    expect(asSubmitter.canReject).toBe(false);
     expect(asSubmitter.selfSubmitted).toBe(true);
     // 提交人 id 不进页面数据（只在服务端比较）。
     expect(JSON.stringify(asSubmitter)).not.toContain("operator-1");
@@ -1582,6 +1588,7 @@ describe("/operator/disputes/warranty/:claimId action：提交裁决", () => {
     for (const cookie of [finance, submitter]) {
       const resolved = await route.loader(loaderArgs(claimId, { Cookie: cookie }));
       expect(resolved.canConfirm).toBe(false);
+      expect(resolved.canReject).toBe(false);
       expect(resolved.selfSubmitted).toBe(false);
       // 已结案不再回传提交时刻（确认表单已收起）
       expect(resolved.submittedAtIso).toBe(null);
@@ -1623,6 +1630,8 @@ describe("/operator/disputes/warranty/:claimId action：提交裁决", () => {
 
     const loaded = await route.loader(loaderArgs(claimId, { Cookie: cookie }));
     expect(loaded.canConfirm).toBe(false);
+    // 驳回同口径（#3186）：脏值权限按最小权限，不出驳回按钮
+    expect(loaded.canReject).toBe(false);
     const caught = await catchThrown(() =>
       route.action(actionArgs(claimId, confirmForm(), { Cookie: cookie })),
     );
@@ -1795,6 +1804,7 @@ describe("/operator/disputes/warranty/:claimId action：提交裁决", () => {
     const data = await route.loader(loaderArgs(claimId, { Cookie: cookie }));
 
     expect(data.canConfirm).toBe(false);
+    expect(data.canReject).toBe(false);
     expect(data.selfSubmitted).toBe(false);
     expect(data.confirmBlockedReason).toBeNull();
     // 提交人 id 不进页面数据（本来就在服务端比较）。
@@ -1835,6 +1845,9 @@ describe("/operator/disputes/warranty/:claimId action：提交裁决", () => {
     const data = await route.loader(loaderArgs(claimId, { Cookie: cookie }));
 
     expect(data.canConfirm).toBe(false);
+    // 驳回不受 claimNotRefundable 影响（#3186）：Claim 不可赔付时驳回
+    // 退回重填是唯一出路。
+    expect(data.canReject).toBe(true);
     expect(data.selfSubmitted).toBe(false);
     expect(data.confirmBlockedReason).toBe("claimNotRefundable");
     // 原始 Claim 状态值不进页面数据（状态文案的 label 除外，那是给
@@ -1959,7 +1972,7 @@ describe("/operator/disputes/warranty/:claimId action：提交裁决", () => {
       },
     ],
   ] as const)(
-    "确认退款时%s：409 冲突，账本与 Dispute 记录不变",
+    "确认退款时%s：409，账本与 Dispute 记录不变（额度不足是 overCap，mock 的错误没带剩余额度就不带金额）",
     async (_label, arrange) => {
       const { route } = await loadRoute();
       const { claimId } = await seedSubmittedVerdict({
@@ -1980,7 +1993,14 @@ describe("/operator/disputes/warranty/:claimId action：提交裁决", () => {
       );
 
       expect((result as { init?: ResponseInit }).init?.status).toBe(409);
-      expect(result).toMatchObject({ data: { error: "conflict" } });
+      // 额度不足（GuaranteeAmountError）映射成 overCap（#3186）；mock
+      // 的错误没带 remainingCents，data 里就没有金额键。
+      expect(result).toMatchObject({
+        data:
+          _label === "累计上限在原子写入里被越过"
+            ? { error: "overCap", remainingCents: undefined }
+            : { error: "conflict" },
+      });
       expect(await state.repo!.listLedgerEntries()).toEqual(ledgerBefore);
       expect(await disputeOf(claimId)).toEqual(before);
     },
@@ -2390,6 +2410,80 @@ describe("/operator/disputes/warranty/:claimId action：提交裁决", () => {
     expect(await state.repo!.listLedgerEntries()).toEqual(ledgerBefore);
     expect(await disputeOf(claimId)).toEqual(before);
   });
+
+  // ---- 确认因累计 Guarantee 额度不足被拒（#3186）：409 + overCap +
+  // 剩余额度，与「已被裁决或已结案」的 conflict 分开提示。core 被拒不
+  // 结案、不写账；审计一条不落（#3239：runAudited 的 fn 抛错不落）。
+
+  it("提交与确认之间同一 Job 又出资使额度不足：确认 409 { error: overCap, remainingCents }，Dispute 不结案、审计不落（验收标准 2）", async () => {
+    const { route } = await loadRoute();
+    const { claimId } = await seedSubmittedVerdict({ kind: "refund", amount: "10.00" });
+    const claim = await claimStore().get(claimId);
+    if (claim === undefined) throw new Error("setup: claim missing");
+    const cookie = await createOperator("finance-2", "+64210000006", "finance");
+    const repo = state.repo!;
+    // 提交后同 Job 又出资 115.00（并发下另一张 Claim 落的账；直接落同
+    // 形状的出资分录——Claim 有未结案 Dispute 时 assignRepair 不放行）：
+    // 上限 120.00 − 已占用 115.00 = 剩余 5.00 < 裁决的 10.00，确认被拒。
+    await repo.appendLedgerEntries([
+      {
+        at: NOW,
+        from: "GUARANTEE",
+        to: "PAYABLE:worker-1",
+        amount: 11_500,
+        jobId: claim.jobId,
+        memo: "Concurrent platform-funded repair",
+      },
+    ]);
+    const ledgerBefore = await repo.listLedgerEntries();
+    const before = await disputeOf(claimId);
+    const auditBefore = await auditRows();
+
+    const result = await route.action(
+      actionArgs(claimId, confirmForm(), { Cookie: cookie }),
+    );
+
+    expect((result as { init?: ResponseInit }).init?.status).toBe(409);
+    expect(result).toMatchObject({
+      data: { error: "overCap", remainingCents: 500 },
+    });
+    // Dispute 不结案、账本不再新增、审计一条不落（被拒不写）
+    expect(await disputeOf(claimId)).toEqual(before);
+    expect(await repo.listLedgerEntries()).toEqual(ledgerBefore);
+    expect(await auditRows()).toEqual(auditBefore);
+    // loader 重跑：裁决仍是待确认（提示不跟着结案消失）
+    const loaded = await route.loader(loaderArgs(claimId, { Cookie: cookie }));
+    expect(loaded.verdict.status).toBe("awaitingConfirmation");
+    expect(loaded.canReject).toBe(true);
+  });
+
+  it("额度不足但金额恰好等于剩余：照常确认结案（remainingCents 只在被拒时才有意义）", async () => {
+    const { route } = await loadRoute();
+    const { claimId } = await seedSubmittedVerdict({ kind: "refund", amount: "5.00" });
+    const claim = await claimStore().get(claimId);
+    if (claim === undefined) throw new Error("setup: claim missing");
+    const cookie = await createOperator("finance-2", "+64210000006", "finance");
+    const repo = state.repo!;
+    await repo.appendLedgerEntries([
+      {
+        at: NOW,
+        from: "GUARANTEE",
+        to: "PAYABLE:worker-1",
+        amount: 11_500,
+        jobId: claim.jobId,
+        memo: "Concurrent platform-funded repair",
+      },
+    ]);
+
+    const response = await route.action(
+      actionArgs(claimId, confirmForm(), { Cookie: cookie }),
+    );
+
+    expect(response).toBeInstanceOf(Response);
+    expect((response as Response).status).toBe(302);
+    expect((await disputeOf(claimId))?.resolvedAt).toEqual(NOW);
+    expect((await claimStore().get(claimId))?.status).toBe("guaranteed");
+  });
 });
 
 // ---- 裁决表单的渲染（#2107）：静态渲染按元素断言表单的存在与收起。
@@ -2677,5 +2771,158 @@ describe("/operator/disputes/warranty/:claimId 裁决表单渲染", () => {
     }
     const none = renderPage({ verdict: AWAITING });
     expect(text(none)).not.toContain("already been ruled on");
+  });
+
+  // ---- 驳回按钮（#3186）：同一四眼规则（finance 非提交人），但不受
+  // claimNotRefundable 影响；纯 POST 表单、不开 JS 可用，写法照确认按钮。
+
+  /** 驳回表单：数出现次数，否定断言前先确认裁决区块唯一。 */
+  function rejectForms(html: string): string[] {
+    return [
+      ...html.matchAll(
+        /<form[^>]*data-testid="warranty-verdict-reject"[^>]*>([\s\S]*?)<\/form>/g,
+      ),
+    ].map((match) => match[1]);
+  }
+
+  it("canReject：出纯 POST 表单——隐藏 intent=rejectVerdict、页面读到的 submittedAt 与「Reject and return for resubmission」按钮，与确认按钮并排", () => {
+    const iso = "2026-12-11T12:30:00.456Z";
+    const html = renderPage({
+      verdict: AWAITING,
+      canConfirm: true,
+      canReject: true,
+      submittedAtIso: iso,
+    });
+    verdictBlock(html);
+    const forms = rejectForms(html);
+    expect(forms).toHaveLength(1);
+    const formTag = html.match(
+      /<form[^>]*data-testid="warranty-verdict-reject"[^>]*>/,
+    );
+    expect(formTag?.[0]).toContain('method="post"');
+    expect(forms[0]).toContain(
+      '<input type="hidden" name="intent" value="rejectVerdict"/>',
+    );
+    const values = [
+      ...forms[0].matchAll(
+        /<input type="hidden" name="submittedAt" value="([^"]*)"/g,
+      ),
+    ].map((match) => match[1]);
+    expect(values).toEqual([iso]);
+    expect(forms[0]).toMatch(
+      /<button[^>]*type="submit"[^>]*>Reject and return for resubmission<\/button>/,
+    );
+    // 财务非提交人：确认与驳回两个按钮都在（待确认裁决旁）
+    expect(confirmForms(html)).toHaveLength(1);
+  });
+
+  it("canReject=false（general / 提交人本人 / 已结案）：没有驳回按钮，也没有 rejectVerdict 隐藏域", () => {
+    for (const overrides of [
+      { verdict: AWAITING, canReject: false },
+      {
+        verdict: {
+          status: "resolved" as const,
+          kind: "refund" as const,
+          amount: "NZ$10.00",
+        },
+        canReject: false,
+      },
+    ]) {
+      const html = renderPage(overrides);
+      verdictBlock(html);
+      expect(rejectForms(html)).toHaveLength(0);
+      expect(html).not.toContain("rejectVerdict");
+      expect(html).not.toContain("Reject and return for resubmission");
+    }
+  });
+
+  it("claimNotRefundable（canConfirm=false、canReject=true）：只有驳回按钮，说明与驳回并存（Claim 不可赔付时驳回是唯一出路）", () => {
+    const html = renderPage({
+      verdict: AWAITING,
+      canReject: true,
+      confirmBlockedReason: "claimNotRefundable",
+    });
+    verdictBlock(html);
+    expect(rejectForms(html)).toHaveLength(1);
+    expect(confirmForms(html)).toHaveLength(0);
+    expect(text(html)).toContain(
+      "This refund verdict can&#x27;t be confirmed: the claim is no longer refused or timed out (e.g. already guaranteed or reassigned).",
+    );
+  });
+
+  it("zh-CN：驳回按钮用中文", () => {
+    const html = renderPage({
+      lang: "zh-CN",
+      verdict: AWAITING,
+      canReject: true,
+    });
+    expect(rejectForms(html)[0]).toMatch(/<button[^>]*>驳回，退回重填<\/button>/);
+  });
+
+  // ---- 确认失败的 409 提示（#3186）：额度不足单独一条（含剩余额度），
+  // 不再显示「已被裁决或已结案」。
+
+  /** destructive Alert：数出现次数并取内部文本。 */
+  function destructiveAlerts(html: string): string[] {
+    return [...html.matchAll(/<div[^>]*role="alert"[^>]*>([\s\S]*?)<\/div>/g)].map(
+      (match) => text(match[1]),
+    );
+  }
+
+  it("overCap：额度不足提示含剩余额度 NZ$5.00，不出现「已被裁决或已结案」（验收标准 2）", () => {
+    const html = renderPage(
+      { verdict: AWAITING, canConfirm: true, canReject: true },
+      { error: "overCap", remainingCents: 500 },
+    );
+    verdictBlock(html);
+    const alerts = destructiveAlerts(html);
+    expect(alerts).toHaveLength(1);
+    expect(alerts[0]).toBe(
+      "Amount exceeds the Job&#x27;s remaining Guarantee of NZ$5.00. Reject it and resubmit.",
+    );
+    // 完整文案断言已排除 conflict 文案；测试钩子唯一
+    expect(html.match(/data-testid="warranty-verdict-overcap"/g)).toHaveLength(1);
+  });
+
+  it("overCap：remainingCents 形状不对（负数 / 非整数 / 字符串 / 缺键）不带金额，仍是 overCap 提示", () => {
+    for (const remainingCents of [-1, 1.5, "500"]) {
+      const html = renderPage(
+        { verdict: AWAITING, canConfirm: true },
+        { error: "overCap", remainingCents },
+      );
+      const alerts = destructiveAlerts(html);
+      expect(alerts).toHaveLength(1);
+      expect(alerts[0]).toBe(
+        "Amount exceeds the Job&#x27;s remaining Guarantee of . Reject it and resubmit.",
+      );
+    }
+    const missing = renderPage(
+      { verdict: AWAITING, canConfirm: true },
+      { error: "overCap" },
+    );
+    expect(destructiveAlerts(missing)[0]).toBe(
+      "Amount exceeds the Job&#x27;s remaining Guarantee of . Reject it and resubmit.",
+    );
+  });
+
+  it("zh-CN：额度不足提示用中文并含金额", () => {
+    const html = renderPage(
+      { lang: "zh-CN", verdict: AWAITING, canConfirm: true },
+      { error: "overCap", remainingCents: 7000 },
+    );
+    expect(destructiveAlerts(html)).toEqual([
+      "金额超过本单剩余 Guarantee 额度 NZ$70.00，请退回重填",
+    ]);
+  });
+
+  it("conflict（非额度不足）：仍是「已被裁决或已结案」提示，不出 overCap 钩子", () => {
+    const html = renderPage(
+      { verdict: AWAITING, canConfirm: true },
+      { error: "conflict" },
+    );
+    const alerts = destructiveAlerts(html);
+    expect(alerts).toHaveLength(1);
+    expect(alerts[0]).toContain("already been ruled on");
+    expect(html).not.toContain('data-testid="warranty-verdict-overcap"');
   });
 });

@@ -301,6 +301,7 @@ describe("confirmabilityOf", () => {
   it("非提交人的 finance、Claim 仍在可赔付状态：canConfirm true，无说明", () => {
     expect(confirmabilityOf(input())).toEqual({
       canConfirm: true,
+      canReject: true,
       selfSubmitted: false,
       blockedReason: null,
     });
@@ -312,6 +313,7 @@ describe("confirmabilityOf", () => {
     (claimStatus) => {
       expect(confirmabilityOf(input({ claimStatus }))).toEqual({
         canConfirm: true,
+        canReject: true,
         selfSubmitted: false,
         blockedReason: null,
       });
@@ -323,6 +325,9 @@ describe("confirmabilityOf", () => {
     (claimStatus) => {
       expect(confirmabilityOf(input({ claimStatus }))).toEqual({
         canConfirm: false,
+        // 驳回不受 claimNotRefundable 影响（#3186）：Claim 不可赔付时
+        // 驳回退回重填是唯一出路。
+        canReject: true,
         selfSubmitted: false,
         blockedReason: "claimNotRefundable",
       });
@@ -341,6 +346,7 @@ describe("confirmabilityOf", () => {
       confirmabilityOf(input({ verdict: reject, claimStatus: "guaranteed" })),
     ).toEqual({
       canConfirm: true,
+      canReject: true,
       selfSubmitted: false,
       blockedReason: null,
     });
@@ -355,6 +361,7 @@ describe("confirmabilityOf", () => {
       ),
     ).toEqual({
       canConfirm: false,
+      canReject: false,
       selfSubmitted: false,
       blockedReason: null,
     });
@@ -363,6 +370,7 @@ describe("confirmabilityOf", () => {
   it("提交人本人：不可确认，selfSubmitted true", () => {
     expect(confirmabilityOf(input({ viewerId: "operator-1" }))).toEqual({
       canConfirm: false,
+      canReject: false,
       selfSubmitted: true,
       blockedReason: null,
     });
@@ -374,6 +382,7 @@ describe("confirmabilityOf", () => {
     (viewerPermission) => {
       expect(confirmabilityOf(input({ viewerPermission }))).toEqual({
         canConfirm: false,
+        canReject: false,
         selfSubmitted: false,
         blockedReason: null,
       });
@@ -384,6 +393,7 @@ describe("confirmabilityOf", () => {
     const pending = { status: "pending" as const };
     expect(confirmabilityOf(input({ verdict: pending }))).toEqual({
       canConfirm: false,
+      canReject: false,
       selfSubmitted: false,
       blockedReason: null,
     });
@@ -396,6 +406,7 @@ describe("confirmabilityOf", () => {
     };
     expect(confirmabilityOf(input({ verdict: resolved }))).toEqual({
       canConfirm: false,
+      canReject: false,
       selfSubmitted: false,
       blockedReason: null,
     });
