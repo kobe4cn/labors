@@ -777,6 +777,8 @@ test.describe.serial("质保期 Dispute 走通检查（#2027）", () => {
     const added = entries
       .filter((e) => e.memo.includes(claim.id))
       .map((e) => ({ from: e.from, to: e.to, amount: e.amount }));
+    // 一次且仅一次：本 Claim 恰好两条（旧页面的 409 没有写任何一条）。
+    expect(added).toHaveLength(2);
     expect(added).toEqual(
       expect.arrayContaining([
         { from: "GUARANTEE", to: "REQUESTER:requester-1", amount: 6000 },
