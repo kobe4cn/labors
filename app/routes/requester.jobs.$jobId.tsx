@@ -1573,6 +1573,10 @@ export async function loader({ request, params }: Route.LoaderArgs) {
     // 阶段已变（如打开页面后 Worker 才 Check-in）就 409 重读，不按旧
     // 金额确认新结算。No-show 时 row.status 是 withdrawn，原样带回。
     cancelPhase: cancelGrabbed || row.status === "open" ? row.status : null,
+    // 同上（#3200）：确认时带回的价格，action 发现价格已变（先后执行的
+    // 降价）就 409 重读。Grab 后价格不能改（Variation 改托管净额），带
+    // 出去不会误伤。
+    cancelPrice: job.price,
     cancelCallOutFeeCents,
     cancelRefundCents,
     // No-show 全退确认块的两行金额之一（#2602）：Service Fee 按账本
@@ -2158,6 +2162,14 @@ export async function action({ request, params }: Route.ActionArgs) {
     //（非页面调用方）时按当前状态结算，Core 自己判断能否取消。
     const expectedPhase = form.get("cancelPhase");
     if (expectedPhase !== null && expectedPhase !== row.status) {
+      return cancelStaleData();
+    }
+    // 页面还带回确认时的价格：先后执行的「降价 + 取消」两个请求都能
+    // 成功，取消会按新价退款，确认框按旧价显示的金额与实际不符
+    //（#3200）。与 cancelPhase 同口径：带了但不一致就 409 重读；不带
+    //（非页面调用方）不强制，Core 自己按当前价结算。
+    const expectedPrice = form.get("cancelPrice");
+    if (expectedPrice !== null && expectedPrice !== String(job.price)) {
       return cancelStaleData();
     }
     try {
@@ -3048,6 +3060,7 @@ export default function RequesterJobDetailPage() {
     reopen,
     cancelCheckedIn,
     cancelPhase,
+    cancelPrice,
     cancelCallOutFeeCents,
     cancelRefundCents,
     cancelFeeNetCents,
@@ -3108,6 +3121,15 @@ export default function RequesterJobDetailPage() {
   // 改价的客户端判定（#394）与发布页共用 parsePrice（同一判定、同一
   // 上限），提交前后提示的错误码一致；输入 trim 后为空时不判定。
   const [price, setPrice] = useState((jobPriceCents / 100).toFixed(2));
+  // 重读后价格变了（本页改价成功、别的标签页改价后 409 重读，#3200 验收）
+  // 输入框跟着同步到新价，不停在旧值或之前手输的值上。渲染期按上一次
+  // 的价格比对后调整 state（React 文档「props 变化时调整 state」写法），
+  // 价格没变的重读不碰正在输入的值。
+  const [priceSyncedCents, setPriceSyncedCents] = useState(jobPriceCents);
+  if (priceSyncedCents !== jobPriceCents) {
+    setPriceSyncedCents(jobPriceCents);
+    setPrice((jobPriceCents / 100).toFixed(2));
+  }
   const parsedPrice = price.trim() === "" ? undefined : parsePrice(price);
   const clientPriceError =
     parsedPrice !== undefined && "error" in parsedPrice
@@ -4319,6 +4341,9 @@ export default function RequesterJobDetailPage() {
                 if (cancelPhase !== null) {
                   formData.set("cancelPhase", cancelPhase);
                 }
+                // 确认时的价格（#3200）：先后执行的「降价 + 取消」会让
+                // 确认金额与实际退款不符，action 比对不一致就 409 重读。
+                formData.set("cancelPrice", String(cancelPrice));
                 submit(formData, { method: "post", action: "." });
               }}
             >

@@ -10595,6 +10595,154 @@ describe("/requester/jobs/:jobId：取消确认块的阶段核对（#784 审查�
       }
     },
   );
+
+  async function cancelPriceOf(
+    requesterJobDetail: Awaited<
+      ReturnType<typeof loadRoutes>
+    >["requesterJobDetail"],
+    jobId: string,
+    cookie: string,
+  ) {
+    const data = (await requesterJobDetail.loader(
+      getDetailLoaderArgs(jobId, { Cookie: cookie }),
+    )) as { cancelPrice: number };
+    return data.cancelPrice;
+  }
+
+  it("loader 下发 cancelPrice：页面加载时的 job.price（分）", async () => {
+    const { requesterJobDetail, commitLogin, marketplace } = await loadRoutes();
+    const job = await publishMyJob(marketplace);
+    const cookie = await commitLogin(new Request("http://x/"), "requester-1");
+    expect(await cancelPriceOf(requesterJobDetail, job.id, cookie)).toBe(12000);
+  });
+
+  it("打开页面后先降价（12000→8000）、后到的取消带旧价 12000：409 cancelStale，Job 仍 open/8000、账本不动", async () => {
+    const { requesterJobDetail, commitLogin, marketplace } = await loadRoutes();
+    const job = await publishMyJob(marketplace);
+    const cookie = await commitLogin(new Request("http://x/"), "requester-1");
+    expect(await cancelPriceOf(requesterJobDetail, job.id, cookie)).toBe(12000);
+    await marketplace.changeJobPrice("requester-1", job.id, 8000);
+    const ledgerBefore = (await jobLedger(job.id)).length;
+
+    const stale = (await requesterJobDetail.action(
+      formActionArgs(
+        job.id,
+        { intent: "cancel", cancelPrice: "12000" },
+        { Cookie: cookie },
+      ),
+    )) as { data: { conflict: boolean; intent?: string }; init: ResponseInit };
+    expect(stale.init.status).toBe(409);
+    expect(stale.data.intent).toBe("cancelStale");
+    expect(await workerRouteState.repo!.getJob(job.id)).toMatchObject({
+      status: "open",
+      price: 8000,
+    });
+    expect(await jobLedger(job.id)).toHaveLength(ledgerBefore);
+  });
+
+  it("两段式：409 后重读拿到新价 8000，按 8000 确认才取消成功、按 8000 退款", async () => {
+    const { requesterJobDetail, commitLogin, marketplace } = await loadRoutes();
+    const job = await publishMyJob(marketplace);
+    const cookie = await commitLogin(new Request("http://x/"), "requester-1");
+    await marketplace.changeJobPrice("requester-1", job.id, 8000);
+
+    const first = (await requesterJobDetail.action(
+      formActionArgs(
+        job.id,
+        { intent: "cancel", cancelPrice: "12000" },
+        { Cookie: cookie },
+      ),
+    )) as { init: ResponseInit };
+    expect(first.init.status).toBe(409);
+
+    expect(await cancelPriceOf(requesterJobDetail, job.id, cookie)).toBe(8000);
+    const done = (await requesterJobDetail.action(
+      formActionArgs(
+        job.id,
+        { intent: "cancel", cancelPrice: "8000" },
+        { Cookie: cookie },
+      ),
+    )) as Response;
+    expect(done.status).toBe(302);
+    expect((await workerRouteState.repo!.getJob(job.id))!.status).toBe(
+      "cancelled",
+    );
+    const data = (await requesterJobDetail.loader(
+      getDetailLoaderArgs(job.id, { Cookie: cookie }),
+    )) as { refund: RefundCardData | null };
+    expect(data.refund?.jobPrice.processingCents).toBe(8000);
+  });
+
+  it("价格未变时带 cancelPrice=12000 取消照常成功、按 12000 退款", async () => {
+    const { requesterJobDetail, commitLogin, marketplace } = await loadRoutes();
+    const job = await publishMyJob(marketplace);
+    const cookie = await commitLogin(new Request("http://x/"), "requester-1");
+    const done = (await requesterJobDetail.action(
+      formActionArgs(
+        job.id,
+        { intent: "cancel", cancelPrice: "12000" },
+        { Cookie: cookie },
+      ),
+    )) as Response;
+    expect(done.status).toBe(302);
+    expect((await workerRouteState.repo!.getJob(job.id))!.status).toBe(
+      "cancelled",
+    );
+    const data = (await requesterJobDetail.loader(
+      getDetailLoaderArgs(job.id, { Cookie: cookie }),
+    )) as { refund: RefundCardData | null };
+    expect(data.refund?.jobPrice.processingCents).toBe(12000);
+  });
+
+  // 比较是精确字符串相等：控制字符、全角近形、超长串等其余恶意输入
+  // 全部落到不相等 → 409，各挑代表锁住（#3200 验收列的五类之外补的）。
+  it.each([
+    "abc",
+    "-1",
+    "120.5",
+    "12000.0",
+    "",
+    "12000\n",
+    "\u0000",
+    "１２０００",
+    "12000 ".padEnd(300, "0"),
+  ])(
+    "cancelPrice 非法值 %s：409 cancelStale、Job 仍 open、不动数据",
+    async (bad) => {
+      const { requesterJobDetail, commitLogin, marketplace } =
+        await loadRoutes();
+      const job = await publishMyJob(marketplace);
+      const cookie = await commitLogin(new Request("http://x/"), "requester-1");
+      const ledgerBefore = (await jobLedger(job.id)).length;
+
+      const stale = (await requesterJobDetail.action(
+        formActionArgs(
+          job.id,
+          { intent: "cancel", cancelPrice: bad },
+          { Cookie: cookie },
+        ),
+      )) as { data: { intent?: string }; init: ResponseInit };
+      expect(stale.init.status).toBe(409);
+      expect(stale.data.intent).toBe("cancelStale");
+      expect((await workerRouteState.repo!.getJob(job.id))!.status).toBe(
+        "open",
+      );
+      expect(await jobLedger(job.id)).toHaveLength(ledgerBefore);
+    },
+  );
+
+  it("不带 cancelPrice（非页面调用方）照常取消，行为不变", async () => {
+    const { requesterJobDetail, commitLogin, marketplace } = await loadRoutes();
+    const job = await publishMyJob(marketplace);
+    const cookie = await commitLogin(new Request("http://x/"), "requester-1");
+    const done = (await requesterJobDetail.action(
+      formActionArgs(job.id, { intent: "cancel" }, { Cookie: cookie }),
+    )) as Response;
+    expect(done.status).toBe(302);
+    expect((await workerRouteState.repo!.getJob(job.id))!.status).toBe(
+      "cancelled",
+    );
+  });
 });
 
 describe("/requester/jobs/:jobId action：取消在并发中落败（CAN-024、PCH-018）", () => {

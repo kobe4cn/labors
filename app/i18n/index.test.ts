@@ -225,7 +225,7 @@ describe("i18n 字典", () => {
       ],
       [
         "requester.jobDetail.cancelJob.stale",
-        "打开页面后工人的状态有变化，取消的金额可能不同。请查看更新后的金额再确认。",
+        "打开页面后工单的状态或价格有变化，取消的金额可能不同。请查看更新后的金额再确认。",
       ],
       ["requester.jobDetail.dispute.resolved.payWorker", "全额付给工人。"],
       [

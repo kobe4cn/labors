@@ -4197,6 +4197,97 @@ test.describe.serial("主链路", () => {
     await expect(listRow.getByRole("cell").nth(4)).toContainText("NZ$5.50");
   });
 
+  // 改价输入框随重读同步到新价（#3200 浏览器验收 ⚠️）：标签页 A 自己
+  // 改过价（输入框里是手输的值），标签页 B 再降价后，A 取消拿到 409
+  // 重读，输入框跟着价格卡显示 80.00，不再停在 A 早先手输的 100。
+  test("详情页：标签页 A 改过价后被别处降价，409 重读后改价输入框显示新价（#3200）", async () => {
+    const page = requesterPage!;
+    const job = await publishE2eJob("requester-1", "E2E price input resync job");
+    await login(page, REQUESTER_PHONE, `/requester/jobs/${job.id}`);
+    const priceCard = page
+      .getByText("Job price", { exact: true })
+      .first()
+      .locator("..");
+    // 标签页 A 先自己降到 100（输入框里留的是手输的「100」）。
+    await page.getByLabel("New job price").fill("100");
+    await page.getByRole("button", { name: "Update price" }).click();
+    await expect(priceCard).toContainText("NZ$100.00");
+    await page.getByRole("button", { name: "Cancel job" }).click();
+    const dialog = page.getByRole("dialog");
+    await expect(dialog).toContainText("NZ$100.00");
+
+    // 标签页 B 降到 80。
+    const pageB = await page.context().newPage();
+    await pageB.goto(`/requester/jobs/${job.id}`);
+    await pageB.getByLabel("New job price").fill("80");
+    await pageB.getByRole("button", { name: "Update price" }).click();
+    await expect(
+      pageB.getByText("Job price", { exact: true }).first().locator(".."),
+    ).toContainText("NZ$80.00");
+    await pageB.close();
+
+    // A 按旧价确认 → 409 重读：价格卡与改价输入框都是 80.00。
+    await dialog.getByRole("button", { name: "Cancel job" }).click();
+    await expect(page.getByText("status or price has changed")).toBeVisible();
+    await expect(priceCard).toContainText("NZ$80.00");
+    await expect(page.getByLabel("New job price")).toHaveValue("80.00");
+  });
+
+  // 先降价、后到的取消按确认价判 stale（#3200）：确认框按页面加载时的
+  // 120.00 显示退款金额，另一个标签页把价格降到 80.00 后再确认，action
+  // 比对 cancelPrice 与当前价不一致 → 409 重读，提示泛指「状态或价格
+  // 有变化」；重读后按 80.00 确认才取消成功、按 80.00 退款。
+  test("详情页：降价与取消先后执行，取消按新价重读（#3200）", async () => {
+    const page = requesterPage!;
+    const job = await publishE2eJob("requester-1", "E2E stale cancel job");
+    // 单跑这条时 requesterPage 还没有会话（登录在链首的用例里），自己
+    // 登一次（写法同上面 #2195 的中途重登）。
+    await login(page, REQUESTER_PHONE, `/requester/jobs/${job.id}`);
+    // 标签页 A：打开取消确认框（按 120.00 算的退款金额）。
+    await page.getByRole("button", { name: "Cancel job" }).click();
+    const dialog = page.getByRole("dialog");
+    await expect(dialog).toBeVisible();
+    await expect(dialog).toContainText("NZ$120.00");
+
+    // 标签页 B（同一会话）：把价格降到 80.00。
+    const pageB = await page.context().newPage();
+    await pageB.goto(`/requester/jobs/${job.id}`);
+    await pageB.getByLabel("New job price").fill("80");
+    await pageB.getByRole("button", { name: "Update price" }).click();
+    await expect(
+      pageB.getByText("Job price", { exact: true }).first().locator(".."),
+    ).toContainText("NZ$80.00");
+
+    // 标签页 A 按旧价 120.00 确认：409 重读，Job 仍 open、价格 80.00，
+    // 页面出现泛指「状态或价格有变化」的重读提示。
+    await dialog.getByRole("button", { name: "Cancel job" }).click();
+    await expect(
+      page.getByText("status or price has changed"),
+    ).toBeVisible();
+    // Requester 视角 open 的徽章文案（#159），不是 common.status.open。
+    await expectJobStatus(page, job.id, "Waiting for a worker");
+    await expect(
+      page.getByText("Job price", { exact: true }).first().locator(".."),
+    ).toContainText("NZ$80.00");
+    await expect(page.getByLabel("New job price")).toHaveValue("80.00");
+    await pageB.close();
+
+    // 重读后重新确认：确认框按 80.00 算退款金额，确认后取消成功。
+    await page.getByRole("button", { name: "Cancel job" }).click();
+    const freshDialog = page.getByRole("dialog");
+    await expect(freshDialog).toBeVisible();
+    await expect(freshDialog).toContainText("NZ$80.00");
+    await freshDialog.getByRole("button", { name: "Cancel job" }).click();
+    await expect(
+      page.getByText("Refund processing", { exact: true }),
+    ).toBeVisible();
+    await expectJobStatus(page, job.id, "Cancelled");
+    const refundCard = page
+      .getByText("Refund processing", { exact: true })
+      .locator("..");
+    await expect(refundCard).toContainText("NZ$80.00");
+  });
+
   // 退款差额按终态显示（#2335 Browser check）：差额记录是终止状态，不会
   // 自动补退，Requester 详情页单独成「Refund shortfall」卡，写已退与差额
   // 两个金额，不再算进「Refund processing」。夹具发一张单、Grab 前取消
