@@ -186,6 +186,9 @@ export class InMemoryJobStore extends InMemoryCategoryStore implements JobReposi
   // 的反查（对应 PG 的 ref 唯一索引）。
   private readonly jobPhotoRefs = new Map<string, readonly string[]>();
   private readonly jobIdByPhotoRef = new Map<string, string>();
+  // jobRefunded 通知的占位（#3298）：对应 PG 的 job_refunded_notices
+  // 主键 (job_id, last_entry_id)，键 `${jobId}:${lastEntryId}`。
+  private readonly claimedRefundedNoticeKeys = new Set<string>();
 
   async saveJob(job: NewJob): Promise<Job> {
     // 与 PG 的外键 jobs_category_id_categories_id_fk 对齐：categoryId
@@ -369,6 +372,26 @@ export class InMemoryJobStore extends InMemoryCategoryStore implements JobReposi
       pending.push({ ...entry, jobId });
     }
     return pending;
+  }
+
+  async claimJobRefundedNotice(
+    jobId: string,
+    lastEntryId: string,
+  ): Promise<boolean> {
+    // 「还有待派发分录」与 PG 同一份口径：复用 listPendingRefundEntries
+    // 的条件（MAX_SAFE_INTEGER 不限量），只筛这个 Job
+    const pending = (
+      await this.listPendingRefundEntries(Number.MAX_SAFE_INTEGER)
+    ).filter((entry) => entry.jobId === jobId);
+    if (pending.length > 0) {
+      return false;
+    }
+    const key = `${jobId}:${lastEntryId}`;
+    if (this.claimedRefundedNoticeKeys.has(key)) {
+      return false;
+    }
+    this.claimedRefundedNoticeKeys.add(key);
+    return true;
   }
 
   async listRegistrableRefundEntries(

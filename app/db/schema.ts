@@ -1384,6 +1384,26 @@ export const gatewayRefundParts = pgTable("gateway_refund_parts", {
 ]);
 
 /**
+ * jobRefunded 站内通知的去重占位（#3298）：多个调度进程并发、或同一
+ * Job 的退款分录被 REFUND_DISPATCH_BATCH_LIMIT 切到多轮派发时，同一批
+ * 分录只发一条通知。主键 (job_id, last_entry_id)：last_entry_id 是
+ * claim 那一轮该 Job 最后一条退款分录的 id，同批分录无论被几个进程、
+ * 切成几轮处理都相同，只能占到一次；Job 后来又产生新的退款（先降价退
+ * 一部分、再取消退剩余）会有新分录、新键，能再发一条。还有待派发分录
+ * 时不写这张表（claim 里一并判断），跨批的第一轮自然不发。job_id /
+ * last_entry_id 不加外键，与 gateway_refunds 同口径；只写不删，重复
+ * claim 的 ON CONFLICT DO NOTHING 不改已有行。
+ */
+export const jobRefundedNotices = pgTable("job_refunded_notices", {
+  jobId: text("job_id").notNull(),
+  /** claim 那一轮该 Job 最后一条退款分录的 id。 */
+  lastEntryId: text("last_entry_id").notNull(),
+  createdAt: at("created_at"),
+}, (table) => [
+  primaryKey({ columns: [table.jobId, table.lastEntryId] }),
+]);
+
+/**
  * 网关外退款登记（#1995 退款对账，ADR 0018）：钱已经在 Stripe 后台手工
  * 退了、平台没有记录时，Operator 把那笔退款号登记到一条退款分录上。
  * 只追加：UPDATE / DELETE 由迁移 0080 的触发器拒绝（写法同

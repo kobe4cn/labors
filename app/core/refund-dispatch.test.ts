@@ -6672,6 +6672,58 @@ describe("refundDispatchRule 的 jobRefunded 通知（#2886）", () => {
     expect(notifier.items).toHaveLength(1);
   });
 
+  // #3298：分录被 REFUND_DISPATCH_BATCH_LIMIT 切到后一轮时，旧逻辑两轮
+  // 各发一条（现象：STR-008 的 260 条里多出 10 条重复）。跨批的第一轮
+  // 不发（还有待派发分录），只在最后一轮发一条；去重键含本轮最后一条
+  // 分录 id，多进程处理同批分录时也只能占到一次
+  it("limit=1 时取消的两条分录分两轮派发：第一轮不发，第二轮恰好一条；再推一轮不重发", async () => {
+    const { clock, marketplace, payments, notifier } = await setup({
+      limit: 1,
+    });
+    const { job } = await publishPaid(marketplace, payments, "r1");
+    await marketplace.cancelJob("r1", job.id);
+
+    // 第一轮只派 Secured Amount 那条，Job 还有待派发的 Service Fee 分录
+    clock.advance(3_600_000);
+    await marketplace.advanceToNow();
+    expect(notifier.items).toHaveLength(0);
+
+    // 第二轮派完最后一条分录：恰好一条
+    clock.advance(3_600_000);
+    await marketplace.advanceToNow();
+    expect(notificationsOf(notifier)).toEqual([
+      { userId: "r1", event: { kind: "jobRefunded", jobId: job.id } },
+    ]);
+
+    // 分录都已派发完，再推一轮不重发
+    clock.advance(3_600_000);
+    await marketplace.advanceToNow();
+    expect(notifier.items).toHaveLength(1);
+  });
+
+  // 去重键是 (jobId, 本轮最后一条分录 id) 不是单一 jobId：同一 Job 后来
+  // 又产生新的退款（先降价退一部分、之后取消退剩余）要有新分录就能再发
+  // 一条，不能去重过头
+  it("先降价退款发出一条，之后取消退款再发出一条：共 2 条", async () => {
+    const { clock, marketplace, payments, notifier } = await setup();
+    const { job } = await publishPaid(marketplace, payments, "r1");
+    // 降价 2_000 立即生效退差价：第一轮发出第一条
+    await marketplace.changeJobPrice("r1", job.id, 8_000);
+
+    clock.advance(3_600_000);
+    await marketplace.advanceToNow();
+    expect(notifier.items).toHaveLength(1);
+
+    // 之后取消：两条新分录退剩余，再发一条
+    await marketplace.cancelJob("r1", job.id);
+    clock.advance(3_600_000);
+    await marketplace.advanceToNow();
+    expect(notificationsOf(notifier)).toEqual([
+      { userId: "r1", event: { kind: "jobRefunded", jobId: job.id } },
+      { userId: "r1", event: { kind: "jobRefunded", jobId: job.id } },
+    ]);
+  });
+
   it("新格式 Guarantee 赔付分录退满并落库后 Requester 恰好收到一条 jobRefunded；再推一轮不重发（#3037）", async () => {
     const { clock, repo, marketplace, payments, notifier } = await setup();
     const { job } = await publishPaid(marketplace, payments, "r1");

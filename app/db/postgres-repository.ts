@@ -222,6 +222,39 @@ function plausibleIds(ids: readonly string[]): string[] {
   return [...new Set(ids.filter(isPlausibleId))];
 }
 
+/**
+ * 待派发退款分录的 where 条件（#1014）：listPendingRefundEntries 与
+ * claimJobRefundedNotice 的「还有待派发分录」判断必须共用这一份（#3298），
+ * 否则口径分叉后作废重派（#2342 / #2343）的 Job 两边判断会对不上。
+ * 返回值可为 undefined（drizzle 的 and / or 惯例），.where 与 and 都收。
+ */
+function pendingRefundEntryConditions(): SQL | undefined {
+  const entries = schema.ledgerEntries;
+  return and(
+    isNotNull(entries.jobId),
+    sql`${entries.toAccount} like 'REQUESTER:%'`,
+    or(
+      sql`${entries.fromAccount} like 'SECURED:%'`,
+      eq(entries.fromAccount, "FEE"),
+      eq(entries.fromAccount, PAYMENT_FEE_ACCOUNT),
+      // 新格式 Guarantee 赔付（#3037）：平台余额出资，照普通退款分录
+      // 派发。前缀正向匹配 + 排除 by operator（#3035 存量截止），不用
+      // 只写 notLike——否则默认 memo 的 GUARANTEE 行会被误挑
+      and(
+        eq(entries.fromAccount, "GUARANTEE"),
+        like(entries.memo, `${GUARANTEE_PAYOUT_MEMO_PREFIX}%`),
+        notLike(entries.memo, "% by operator %"),
+      ),
+    ),
+    // 作废的行不算已处理（#2342）：分录回到待派发
+    sql`not exists (select 1 from ${schema.gatewayRefunds} where ${schema.gatewayRefunds.ledgerEntryId} = ${entries.id} and ${schema.gatewayRefunds.voidedAt} is null)`,
+    sql`not exists (select 1 from ${schema.gatewayRefundShortfalls} where ${schema.gatewayRefundShortfalls.ledgerEntryId} = ${entries.id})`,
+    // 作废的 part 不算已退（#2343）：作废后合计不满额，分录回到待派发
+    sql`coalesce((select sum(${schema.gatewayRefundParts.amount}) from ${schema.gatewayRefundParts} where ${schema.gatewayRefundParts.ledgerEntryId} = ${entries.id} and ${schema.gatewayRefundParts.voidedAt} is null), 0) < ${entries.amount}`,
+    sql`exists (select 1 from ${schema.jobPayments} where ${schema.jobPayments.jobId} = ${entries.jobId} and ${schema.jobPayments.paymentIntentId} is not null)`,
+  );
+}
+
 function jobFromRow(row: JobRow): Job {
   const job: Job = {
     id: row.id,
@@ -3470,41 +3503,14 @@ export class PostgresRepository implements Repository {
       return [];
     }
     // 一条 SQL（#1014）：按条件查待派发的退款分录，不再全表读账本和
-    // gateway_refunds。形状条件照 listRegistrableRefundEntries；三张记录
-    // 表按主键 / 前缀列排除，parts 那路用合计 < 分录金额（与
-    // listGatewayRefundEntryIds 的「满额即已处理」互补，不满额的仍算
-    // 待派发）；job_payments 用 EXISTS 替代原来规则里逐条 getJobPayment
-    // 的「没有 PI 就跳过」，没有 PI 的分录不占限量的名额。seq 有唯一
-    // 索引，按它排序取前 limit 条
+    // gateway_refunds。条件集中在 pendingRefundEntryConditions（#3298
+    // 起 claimJobRefundedNotice 共用同一份），seq 有唯一索引，按它排序
+    // 取前 limit 条
     const entries = schema.ledgerEntries;
     const rows = await this.db
       .select()
       .from(entries)
-      .where(
-        and(
-          isNotNull(entries.jobId),
-          sql`${entries.toAccount} like 'REQUESTER:%'`,
-          or(
-            sql`${entries.fromAccount} like 'SECURED:%'`,
-            eq(entries.fromAccount, "FEE"),
-            eq(entries.fromAccount, PAYMENT_FEE_ACCOUNT),
-            // 新格式 Guarantee 赔付（#3037）：平台余额出资，照普通退款
-            // 分录派发。前缀正向匹配 + 排除 by operator（#3035 存量截止），
-            // 不用只写 notLike——否则默认 memo 的 GUARANTEE 行会被误挑
-            and(
-              eq(entries.fromAccount, "GUARANTEE"),
-              like(entries.memo, `${GUARANTEE_PAYOUT_MEMO_PREFIX}%`),
-              notLike(entries.memo, "% by operator %"),
-            ),
-          ),
-          // 作废的行不算已处理（#2342）：分录回到待派发
-          sql`not exists (select 1 from ${schema.gatewayRefunds} where ${schema.gatewayRefunds.ledgerEntryId} = ${entries.id} and ${schema.gatewayRefunds.voidedAt} is null)`,
-          sql`not exists (select 1 from ${schema.gatewayRefundShortfalls} where ${schema.gatewayRefundShortfalls.ledgerEntryId} = ${entries.id})`,
-          // 作废的 part 不算已退（#2343）：作废后合计不满额，分录回到待派发
-          sql`coalesce((select sum(${schema.gatewayRefundParts.amount}) from ${schema.gatewayRefundParts} where ${schema.gatewayRefundParts.ledgerEntryId} = ${entries.id} and ${schema.gatewayRefundParts.voidedAt} is null), 0) < ${entries.amount}`,
-          sql`exists (select 1 from ${schema.jobPayments} where ${schema.jobPayments.jobId} = ${entries.jobId} and ${schema.jobPayments.paymentIntentId} is not null)`,
-        ),
-      )
+      .where(pendingRefundEntryConditions())
       .orderBy(entries.seq)
       .limit(limit);
     return rows.flatMap((row) =>
@@ -3513,6 +3519,36 @@ export class PostgresRepository implements Repository {
         ? []
         : [{ ...ledgerEntryFromRow(row), jobId: row.jobId }],
     );
+  }
+
+  async claimJobRefundedNotice(
+    jobId: string,
+    lastEntryId: string,
+  ): Promise<boolean> {
+    // 「还有待派发分录」的判断与占位写在同一个事务里（#3298）：占位靠
+    // 主键 (job_id, last_entry_id) 原子去重，同键并发只有一方插入成功
+    return this.db.transaction(async (tx) => {
+      const pending = await tx
+        .select({ one: sql<number>`1` })
+        .from(schema.ledgerEntries)
+        .where(
+          and(
+            pendingRefundEntryConditions(),
+            eq(schema.ledgerEntries.jobId, jobId),
+          ),
+        )
+        .limit(1);
+      // 还有待派发分录就不占位：跨批的第一轮不发，只在最后一轮发
+      if (pending.length > 0) {
+        return false;
+      }
+      const inserted = await tx
+        .insert(schema.jobRefundedNotices)
+        .values({ jobId, lastEntryId, createdAt: new Date() })
+        .onConflictDoNothing()
+        .returning({ jobId: schema.jobRefundedNotices.jobId });
+      return inserted.length > 0;
+    });
   }
 
   async listGatewayRefunds(): Promise<GatewayRefundRecord[]> {

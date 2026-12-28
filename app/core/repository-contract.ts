@@ -9953,6 +9953,82 @@ export function repositoryContract(
       });
     });
 
+    // #3298：jobRefunded 通知的占位。「还有待派发分录」的判断与占位都在
+    // claim 里（同一事务）：多调度进程并发、或同一 Job 的分录被限量切到
+    // 多轮派发时，同一批分录只发一条通知；Job 后来又有新退款（新分录、
+    // 新键）能再发一条。
+    describe("jobRefunded 通知占位（claimJobRefundedNotice）", () => {
+      /**
+       * 付款已结算带 PI 的 Job：listPendingRefundEntries 的条件③只要求
+       * 付款记录带 PI，getJobFundingSources 还要求 status 是 succeeded。
+       */
+      async function paidJob(n: number, paymentIntentId: string) {
+        const job = await repo.saveJobAwaitingPayment(newJob(n), {
+          price: 10_000,
+          fee: 530,
+        });
+        await repo.setJobPaymentIntent(job.id, paymentIntentId);
+        expect(await repo.settleJobPayment(job.id, "succeeded", [])).toBe(true);
+        return job.id;
+      }
+
+      /** 退款形状的分录（不经业务命令直接种），金额可覆盖。 */
+      async function refundEntry(jobId: string, amount: Cents = 12_345) {
+        return repo.appendLedgerEntry({
+          at: PUBLISHED_AT,
+          from: `SECURED:${jobId}`,
+          to: "REQUESTER:requester-1",
+          amount,
+          jobId,
+          memo: "Refund Secured Amount",
+        } satisfies NewLedgerEntry);
+      }
+
+      /** 把分录退款落库，让它离开待派发（占位判断的输入变干净）。 */
+      async function recordRefunded(
+        jobId: string,
+        entryId: string,
+        paymentIntentId: string,
+        reference: string,
+      ) {
+        await repo.recordGatewayRefund({
+          ledgerEntryId: entryId,
+          jobId,
+          paymentIntentId,
+          amount: 12_345,
+          reference,
+          createdAt: PUBLISHED_AT,
+        });
+      }
+
+      it("还有待派发分录时返回 false 且不占位：分录退满后同键首次占位仍是 true", async () => {
+        const jobId = await paidJob(1, "pi_claim_pending");
+        const entry = await refundEntry(jobId);
+
+        // 分录还没退满：跨批的第一轮不发，也不写占位
+        expect(await repo.claimJobRefundedNotice(jobId, entry.id)).toBe(false);
+
+        // 占位确实没写：分录退满后同键的第一次 claim 仍返回 true
+        await recordRefunded(jobId, entry.id, "pi_claim_pending", "re_claim_1");
+        expect(await repo.claimJobRefundedNotice(jobId, entry.id)).toBe(true);
+      });
+
+      it("没有待派发分录时：同键首次 true、再次 false、换 lastEntryId 为 true", async () => {
+        const jobId = await paidJob(2, "pi_claim_once");
+        const first = await refundEntry(jobId);
+        const second = await refundEntry(jobId, 1_000);
+        await recordRefunded(jobId, first.id, "pi_claim_once", "re_claim_2");
+        await recordRefunded(jobId, second.id, "pi_claim_once", "re_claim_3");
+
+        expect(await repo.claimJobRefundedNotice(jobId, first.id)).toBe(true);
+        // 同键再占（另一进程处理同一批分录）：去重，false
+        expect(await repo.claimJobRefundedNotice(jobId, first.id)).toBe(false);
+        // 键带最后一条分录 id：同一 Job 后来又产生新退款（新分录收尾）
+        // 能再占、再发一条，不去重过头
+        expect(await repo.claimJobRefundedNotice(jobId, second.id)).toBe(true);
+      });
+    });
+
     // #2343：Top-up 拆分路径（gateway_refund_parts）的作废与可作废退款
     // 列表。口径与上面 gateway_refunds 的作废一致：部分唯一索引只约束
     // 未作废行，作废后同一分录、同一笔付款能写进新 part，所有读 parts

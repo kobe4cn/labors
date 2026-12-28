@@ -143,6 +143,13 @@ export function refundDispatchRule(deps: {
     // 的合计与退过的 PI 决定拆分从哪接着退。缓存都是这一轮的闭包局部
     // 变量（多实例约束，不能放模块级）
     const jobIds = [...new Set(due.map((entry) => entry.jobId))];
+    // 各 Job 本轮最后一条分录的 id（#3298）：due 按 seq 升序，后写覆盖
+    // 前写。jobRefunded 的去重键是 (jobId, 它)——同批分录无论被几个调度
+    // 进程处理、被上限切成几轮，最后一条分录 id 相同，只能占到一次
+    const lastEntryIdByJob = new Map<string, string>();
+    for (const entry of due) {
+      lastEntryIdByJob.set(entry.jobId, entry.id);
+    }
     // 本轮各 Job 的派发结果（#2886）：每条分录处理完把它的 Job 归入其一
     // ——该 Job 的分录全部退满并落库的进 refunded，有一条被挡（deferred、
     // 网关失败、作废重放、落记录失败、差额 shortfall 等）的进 blocked。
@@ -1000,14 +1007,18 @@ export function refundDispatchRule(deps: {
     // 退满的 Job 给 Requester 一侧发一条 jobRefunded 站内通知（#2886，
     // kind 与跳转由 #2885 定义）：只发给「本轮 due 里它的每条分录都退满
     // 并落库、没有一条被挡」的 Job，一轮一 Job 至多一条；分录被上限切到
-    // 后一轮的 Job 下一轮再收一条，本轮被挡的下一轮补退成功时再发。放在
-    // 整轮循环之后：查收件人或 publish 抛错只记一条日志，不能被当成派发
-    // 失败，也不能影响 advanced 与 stalled 判定。查收件人（含 getJob）与
-    // 每个 publish 各自兜住；日志只带 kind 与 jobId，不打 userId、金额与
-    // 错误 message。不注入 notifier 的调用方（seed-demo）跳过
+    // 后一轮的 Job（#3298）与多调度进程并发都不重复发——发之前按
+    // (jobId, 本轮最后一条分录 id) 占位，还有待派发分录时占不了位（跨批
+    // 第一轮不发），只在最后一轮发一条；本轮被挡的下一轮补退成功时再发。
+    // 放在整轮循环之后：查收件人或 publish 抛错只记一条日志，不能被当成
+    // 派发失败，也不能影响 advanced 与 stalled 判定。查收件人（含
+    // getJob）与每个 publish 各自兜住；日志只带 kind 与 jobId，不打
+    // userId、金额与错误 message。不注入 notifier 的调用方（seed-demo）跳过
     const notifier = deps.notifier;
     if (notifier !== undefined) {
-      for (const jobId of jobIds) {
+      // 迭代的键集合与上面 jobIds 相同（都来自本轮 due），带着各 Job 的
+      // 最后一条分录 id 一起取
+      for (const [jobId, lastEntryId] of lastEntryIdByJob) {
         // pending（#2945）的 Job 不发：退款被网关受理了但还没到账，
         // 通知由 webhook 确认 succeeded 后的入口补发（#2947）；failed /
         // canceled（#2974）的 Job 也不发：钱没退出去，报「已退回」是
@@ -1018,6 +1029,25 @@ export function refundDispatchRule(deps: {
           pendingJobs.has(jobId) ||
           failedJobs.has(jobId)
         ) {
+          continue;
+        }
+        // 发之前先占位（#3298）：键 (jobId, 本轮最后一条分录 id)，多进程
+        // 并发或跨批派发都只发一条；该 Job 还有待派发分录时占不了位——
+        // 跨批的第一轮不发，只在最后一轮发。占位成功而 publish 失败会丢
+        // 这条通知（只记日志），不会重复：站内通知是附带效果，取不重复。
+        // 抛错照 publish 的写法只记日志跳过，不影响派发结果与 stalled 判定
+        try {
+          const claimed = await deps.repo.claimJobRefundedNotice(
+            jobId,
+            lastEntryId,
+          );
+          if (!claimed) {
+            continue;
+          }
+        } catch (error) {
+          console.error(
+            `notification jobRefunded ${jobId}: ${errorNameOf(error)}`,
+          );
           continue;
         }
         let recipients: string[];
