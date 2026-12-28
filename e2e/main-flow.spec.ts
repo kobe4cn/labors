@@ -17764,6 +17764,10 @@ test.describe.serial("主链路", () => {
         exact: true,
       }),
     ).toBeVisible();
+    // #3254：旧的含糊文案不再出现。
+    await expect(
+      page.getByText("The photo field is invalid.", { exact: true }),
+    ).toHaveCount(0);
     await expect(rejectButton).toBeVisible();
     const afterFake = await pool.query<{
       status: string;
