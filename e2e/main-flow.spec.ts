@@ -14541,6 +14541,9 @@ test.describe.serial("主链路", () => {
         "+64210000085",
         `/worker/assignments/${assignment.id}`,
       );
+      // networkidle 等 JS 加载完、hydration 结束再点（写法同 #3082）：登录跳转
+      // 后立刻点，onClick 还没挂上，确认框不弹（#3278 分片后稳定复现）。
+      await workerTab.waitForLoadState("networkidle");
       await workerTab
         .getByRole("button", { name: "Abandon this assignment" })
         .click();
