@@ -130,6 +130,36 @@ async function openWorkerAssignment(
   );
 }
 
+/** Operator Job 详情 Worker 卡「Assignment status」那一行里的徽章（#3128）：
+ * 按 DetailRow 的标签 span 定位，取右侧值 span 里的 rounded-full 徽章，
+ * 不整页搜字（Job 状态徽章、事件表里也可能有同样文案）。 */
+const jobDetailAssignmentBadge = (page: Page) =>
+  page
+    .locator("span.text-muted-foreground")
+    .filter({ hasText: /^Assignment status$/ })
+    .locator("xpath=following-sibling::span[1]")
+    .locator("span.rounded-full");
+
+async function expectJobDetailAssignmentBadge(
+  page: Page,
+  label: string,
+): Promise<void> {
+  const badge = jobDetailAssignmentBadge(page);
+  await expect(badge).toHaveCount(1);
+  await expect(badge).toHaveText(label);
+}
+
+/** Operator：导航「Jobs」→ 列表点 Job 标题进 Job 详情（#3128）。 */
+async function openOperatorJob(page: Page, job: Job): Promise<void> {
+  await clickNav(page, /^Operator main navigation$/, /^Jobs$/);
+  await expect(page).toHaveURL(/\/operator\/jobs$/);
+  const link = page.getByRole("link", { name: job.title, exact: true });
+  await expect(link).toHaveCount(1);
+  await expect(link).toHaveAttribute("href", `/operator/jobs/${job.id}`);
+  await link.click();
+  await expect(page).toHaveURL(new RegExp(`/operator/jobs/${job.id}$`));
+}
+
 /** Operator：导航「Dispute」→ 列表点 Job 标题进证据页（写法同
  * location-mismatch #1904）。 */
 async function openOperatorDispute(
@@ -223,6 +253,19 @@ test("拆分结案后三方页面徽章与文案：结案单 Resolved，待确�
     );
     await expectEvidenceBadge(operatorPage, pendingAssignment.id, "In dispute");
 
+    // Operator Job 详情（#3128）：Worker 卡「Assignment status」徽章与证据页
+    // 同口径——结案单 Resolved，待确认单仍是 In dispute。看完回证据页，
+    // 后面确认后在证据页上刷新。
+    await openOperatorJob(operatorPage, splitJob);
+    await expectJobDetailAssignmentBadge(operatorPage, "Resolved");
+    await openOperatorJob(operatorPage, pendingJob);
+    await expectJobDetailAssignmentBadge(operatorPage, "In dispute");
+    await openOperatorDispute(
+      operatorPage,
+      PENDING_JOB_TITLE,
+      pendingAssignment.id,
+    );
+
     // Requester：拆分结案单徽章 Resolved，裁决卡整句写明拆分金额与
     // Service Fee 不退；待确认单仍是 In dispute。
     const requesterContext = await browser.newContext();
@@ -277,6 +320,10 @@ test("拆分结案后三方页面徽章与文案：结案单 Resolved，待确�
         operatorPage.getByRole("link", { name: title, exact: true }),
       ).toHaveCount(0);
     }
+
+    // 待确认单结案后，Operator Job 详情徽章也换成 Resolved（#3128）。
+    await openOperatorJob(operatorPage, pendingJob);
+    await expectJobDetailAssignmentBadge(operatorPage, "Resolved");
   } finally {
     for (const context of contexts) {
       await context.close();
