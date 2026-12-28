@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 
 import { auditLogContract } from "./audit-log-contract";
-import type { AuditAction } from "./audit-log";
+import type { AuditAction, AuditEntry } from "./audit-log";
 import {
   AUDIT_ACTIONS,
   FINANCE_AUDIT_ACTIONS,
@@ -10,6 +10,7 @@ import {
   NON_FINANCE_AUDIT_ACTIONS,
 } from "./audit-log";
 import { FakeClock } from "./fakes/clock";
+import { InMemoryRepository } from "./fakes/repository/in-memory-repository";
 
 // InMemoryAuditLog 的合约（PG 侧在 app/db/postgres-repository.test.ts，
 // 那边有守卫测试规定连 PG 的用例只能放那个文件）。
@@ -17,6 +18,69 @@ auditLogContract("InMemoryAuditLog", async () => {
   // make 每次新建实例：beforeEach 拿到的就是空存储，reset 无事可做
   const clock = new FakeClock(new Date("2026-01-01T00:00:00.000Z"));
   return { log: new InMemoryAuditLog(clock), reset: async () => {} };
+});
+
+// exclusive 在 runAudited 里改取事务级锁（#3267）后，内存实现要与 PG 的
+// 新行为一致：runAudited 里调 exclusive 照常执行、审计照常追加，不再
+// 有「环境事务里拒绝调用」的分支。内存实现没有环境事务（runAudited 只
+// 保留顺序语义），PG 的「同一环境事务只拿一把锁」（换 key 抛错）无从
+// 模拟，也不模拟——锁的串行由每个 key 的 promise 链保证。
+describe("InMemoryAuditLog.runAudited 里调 exclusive（#3267）", () => {
+  const entries = (): AuditEntry[] => [
+    {
+      actor: { kind: "user", userId: "operator-1" },
+      action: "payoutLine.recordResult",
+      subject: { type: "user", id: "worker-1" },
+      object: null,
+      scopeOrganizationId: null,
+      reason: null,
+    },
+  ];
+
+  it("runAudited 里调 exclusive：fn 执行、审计追加（与 PG 行为一致）", async () => {
+    const clock = new FakeClock(new Date("2026-03-01T09:00:00.000Z"));
+    const log = new InMemoryAuditLog(clock);
+    const repo = new InMemoryRepository();
+    const result = await log.runAudited(entries, async () =>
+      repo.exclusive("payout", async () => "registered"),
+    );
+    expect(result).toBe("registered");
+    const { rows, total } = await log.list({}, { page: 1, pageSize: 10 });
+    expect(total).toBe(1);
+    expect(rows[0]!.action).toBe("payoutLine.recordResult");
+  });
+
+  it("同 key 先后两次再拿、换 key 先后各一次：都照常执行，审计只随成功的 runAudited 追加", async () => {
+    const clock = new FakeClock(new Date("2026-03-01T09:00:00.000Z"));
+    const log = new InMemoryAuditLog(clock);
+    const repo = new InMemoryRepository();
+    const ran: string[] = [];
+    await log.runAudited(entries, async () => {
+      await repo.exclusive("payout", async () => {
+        ran.push("payout-1");
+      });
+      await repo.exclusive("payout", async () => {
+        ran.push("payout-2");
+      });
+      await repo.exclusive("advance", async () => {
+        ran.push("advance");
+      });
+      return "done";
+    });
+    expect(ran).toEqual(["payout-1", "payout-2", "advance"]);
+    expect((await log.list({}, { page: 1, pageSize: 10 })).total).toBe(1);
+    // fn 抛错不追加：内存实现的顺序语义与 PG 的回滚对应
+    await expect(
+      log.runAudited(entries, async () => {
+        await repo.exclusive("payout", async () => {
+          ran.push("boom");
+        });
+        throw new Error("exclusive 的 fn 失败");
+      }),
+    ).rejects.toThrow("exclusive 的 fn 失败");
+    expect(ran).toEqual(["payout-1", "payout-2", "advance", "boom"]);
+    expect((await log.list({}, { page: 1, pageSize: 10 })).total).toBe(1);
+  });
 });
 
 // 时钟注入是内存实现特有的（PG 用 now()），在合约之外单独锁
