@@ -87,6 +87,19 @@ const zhCN: Record<keyof typeof enOperator, string> = {
   "operator.categoryEdit.requiredCredential.none": "不要求",
   "operator.categoryEdit.requiredCredential.inactiveSuffix": "（已停用）",
   "operator.categoryEdit.error.requiredCredential": "请从列表中选择 Credential 类型。",
+  // 费率修改记录（#3054，ADR 0033）：编辑页底部的只读历史，只财务可见
+  // （loader 只在 finance 时下发 feeChanges）。值写法与 paymentFeeReadonly
+  // 现有译名一致，但另建 feeHistory 键——旧值也可能是平台服务费，不复用
+  // 只读文案的键。
+  "operator.categoryEdit.feeHistory.title": "费率修改记录",
+  "operator.categoryEdit.feeHistory.empty": "暂无修改记录",
+  "operator.categoryEdit.feeHistory.column.at": "时间",
+  "operator.categoryEdit.feeHistory.column.field": "项目",
+  "operator.categoryEdit.feeHistory.column.change": "旧值 → 新值",
+  "operator.categoryEdit.feeHistory.column.operator": "操作人",
+  "operator.categoryEdit.feeHistory.value.global": "跟随全局",
+  "operator.categoryEdit.feeHistory.value.customPrefix": "自定义：",
+  "operator.categoryEdit.feeHistory.value.off": "不收（平台承担）",
   // Category 新增页（#364）。参数字段的标签和错误码复用
   // operator.categoryEdit.*；Category 按术语表保留英文。
   "operator.categoryNew.metaTitle": "新增 Category · Worko",

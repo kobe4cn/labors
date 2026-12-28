@@ -29,6 +29,7 @@ import {
   PublishJobRejectedError,
 } from "../core/marketplace";
 import { serializeLangCookie } from "../i18n/lang.server";
+import { countingProxy } from "../test/counting-proxy";
 import {
   controlChars,
   emptyAndLong,
@@ -1463,6 +1464,320 @@ describe("/operator/categories/:categoryId action：支付手续费（#3045）",
       expect(afterGlobal?.paymentFeeRate).toEqual(before?.paymentFeeRate);
     },
   );
+});
+
+// 费率修改记录（#3054，ADR 0033）：财务保存时经 diffCategoryFees 比对
+// 保存前后，经 saveCategoryWithFeeChanges 同一事务追加；只财务可见——
+// loader 只在 isFinance 时下发格式化好的 feeChanges，普通运营连键都没有。
+describe("/operator/categories/:categoryId 费率修改记录（#3054）", () => {
+  /** 读 plumbing 当前的修改记录（存储按 seq 升序返回）。 */
+  const changesOf = () => state.repo!.listCategoryFeeChanges("plumbing");
+
+  it("财务只改支付手续费为自定义 3% + $0.50：追加一行 payment_fee（跟随全局 → 自定义），feeMode 照页面一起提交但平台服务费不变不出行", async () => {
+    const { route, commitLogin } = await loadRoute();
+    const cookie = await loginOperator(commitLogin, "finance");
+
+    const response = (await route.action(
+      actionArgs(
+        "plumbing",
+        editForm({
+          feeMode: "global",
+          paymentFeeMode: "custom",
+          paymentFeePercent: "3",
+          paymentFeeFixed: "0.50",
+        }),
+        { Cookie: cookie },
+      ),
+    )) as Response;
+
+    expect(response.status).toBe(302);
+    const changes = await changesOf();
+    expect(changes).toHaveLength(1);
+    expect(changes[0]!.field).toBe("payment_fee");
+    expect(changes[0]!.categoryId).toBe("plumbing");
+    expect(changes[0]!.operatorId).toBe("operator-test");
+    expect(changes[0]!.at).toBeInstanceOf(Date);
+    // global 不带 bps / fixed 键（存储口径，读回比较按 toEqual）。
+    expect(changes[0]!.oldValue).toEqual({ mode: "global" });
+    expect(changes[0]!.newValue).toEqual({
+      mode: "custom",
+      bps: 300,
+      fixed: 50,
+    });
+  });
+
+  it("财务两项同时改：两行，平台服务费在前（diff 的固定顺序）", async () => {
+    const { route, commitLogin } = await loadRoute();
+    const cookie = await loginOperator(commitLogin, "finance");
+
+    await route.action(
+      actionArgs(
+        "plumbing",
+        editForm({
+          feeMode: "custom",
+          feePercent: "6",
+          feeFixed: "0",
+          paymentFeeMode: "custom",
+          paymentFeePercent: "3",
+          paymentFeeFixed: "0.50",
+        }),
+        { Cookie: cookie },
+      ),
+    );
+
+    const changes = await changesOf();
+    expect(changes.map((change) => change.field)).toEqual([
+      "service_fee",
+      "payment_fee",
+    ]);
+    expect(changes[0]!.oldValue).toEqual({ mode: "global" });
+    expect(changes[0]!.newValue).toEqual({
+      mode: "custom",
+      bps: 600,
+      fixed: 0,
+    });
+    expect(changes[1]!.oldValue).toEqual({ mode: "global" });
+    expect(changes[1]!.newValue).toEqual({
+      mode: "custom",
+      bps: 300,
+      fixed: 50,
+    });
+  });
+
+  it("保存无费率变化（只改参数，两组单选照页面预置提交）：零行", async () => {
+    const { route, commitLogin } = await loadRoute();
+    const cookie = await loginOperator(commitLogin, "finance");
+
+    const response = (await route.action(
+      actionArgs(
+        "plumbing",
+        editForm({ feeMode: "global", paymentFeeMode: "global" }),
+        { Cookie: cookie },
+      ),
+    )) as Response;
+
+    expect(response.status).toBe(302);
+    // 参数确实保存了（callOutFee 80 → 90），但没有费率变化就不写记录。
+    expect((await state.repo!.getCategory("plumbing"))!.callOutFee).toBe(9000);
+    expect(await changesOf()).toHaveLength(0);
+  });
+
+  it("停用（intent 表单）：302 且零行", async () => {
+    const { route, commitLogin } = await loadRoute();
+    const cookie = await loginOperator(commitLogin, "finance");
+    const form = new FormData();
+    form.set("intent", "deactivate");
+
+    const response = (await route.action(
+      actionArgs("plumbing", form, { Cookie: cookie }),
+    )) as Response;
+
+    expect(response.status).toBe(302);
+    expect((await state.repo!.getCategory("plumbing"))?.active).toBe(false);
+    expect(await changesOf()).toHaveLength(0);
+  });
+
+  it("启用（intent 表单）：302 且零行", async () => {
+    const { route, commitLogin } = await loadRoute();
+    const cookie = await loginOperator(commitLogin, "finance");
+    const before = await state.repo!.getCategory("plumbing");
+    await state.repo!.saveCategory({ ...before!, active: false });
+
+    const response = (await route.action(
+      actionArgs("plumbing", intentForm("activate"), { Cookie: cookie }),
+    )) as Response;
+
+    expect(response.status).toBe(302);
+    expect((await state.repo!.getCategory("plumbing"))?.active).toBe(true);
+    expect(await changesOf()).toHaveLength(0);
+  });
+
+  it("财务保存校验失败（自定义但缺输入框）：400 且零行", async () => {
+    const { route, commitLogin } = await loadRoute();
+    const cookie = await loginOperator(commitLogin, "finance");
+    const form = editForm({ feeMode: "global", paymentFeeMode: "custom" });
+    const result = (await route.action(
+      actionArgs("plumbing", form, { Cookie: cookie }),
+    )) as { init: ResponseInit };
+    expect(result.init.status).toBe(400);
+    expect(await changesOf()).toHaveLength(0);
+  });
+
+  it("普通运营：不带费率键成功保存零行，带费率键 403 同样零行", async () => {
+    const { route, commitLogin } = await loadRoute();
+    const generalCookie = await loginOperator(commitLogin, "general");
+
+    const saved = (await route.action(
+      actionArgs("plumbing", editForm(), { Cookie: generalCookie }),
+    )) as Response;
+    expect(saved.status).toBe(302);
+
+    const forbidden = (await catchThrown(() =>
+      route.action(
+        actionArgs(
+          "plumbing",
+          editForm({
+            feeMode: "global",
+            paymentFeeMode: "custom",
+            paymentFeePercent: "3",
+            paymentFeeFixed: "0.50",
+          }),
+          { Cookie: generalCookie },
+        ),
+      ),
+    )) as { init?: ResponseInit };
+    expect(forbidden.init?.status).toBe(403);
+
+    expect(await changesOf()).toHaveLength(0);
+  });
+
+  it("财务 loader：feeChanges 按 seq 倒序（最新在最上），项目、旧值 → 新值、操作人名字都格式化成串下发", async () => {
+    const { route, commitLogin } = await loadRoute();
+    const cookie = await loginOperator(commitLogin, "finance");
+    await state.repo!.updateUserDisplayName("operator-test", "Alice");
+    // 造两条记录：先改自定义 3% + 0.50，再改关闭。
+    await route.action(
+      actionArgs(
+        "plumbing",
+        editForm({
+          feeMode: "global",
+          paymentFeeMode: "custom",
+          paymentFeePercent: "3",
+          paymentFeeFixed: "0.50",
+        }),
+        { Cookie: cookie },
+      ),
+    );
+    await route.action(
+      actionArgs(
+        "plumbing",
+        editForm({ feeMode: "global", paymentFeeMode: "off" }),
+        { Cookie: cookie },
+      ),
+    );
+
+    const data = (await route.loader(
+      loaderArgs("plumbing", { Cookie: cookie }),
+    )) as {
+      feeChanges?: Array<{
+        seq: number;
+        field: string;
+        change: string;
+        operator: string;
+      }>;
+    };
+
+    expect(data.feeChanges).toHaveLength(2);
+    const [latest, earliest] = data.feeChanges!;
+    expect(latest!.seq).toBeGreaterThan(earliest!.seq);
+    expect(latest!.field).toBe("Payment fee");
+    expect(latest!.change).toBe(
+      "Custom: 3% + NZ$0.50 → Not charged (covered by the platform)",
+    );
+    expect(latest!.operator).toBe("Alice");
+    expect(earliest!.change).toBe("Follows global → Custom: 3% + NZ$0.50");
+  });
+
+  it("财务 loader 无记录：feeChanges 是空数组（页面据此显示空态）", async () => {
+    const { route, commitLogin } = await loadRoute();
+    const cookie = await loginOperator(commitLogin, "finance");
+
+    const data = (await route.loader(
+      loaderArgs("plumbing", { Cookie: cookie }),
+    )) as { feeChanges?: unknown[] };
+
+    expect(data.feeChanges).toEqual([]);
+  });
+
+  it("普通运营 loader：有记录也不下发——数据里没有 feeChanges 键", async () => {
+    const { route, commitLogin } = await loadRoute();
+    const financeCookie = await loginOperator(commitLogin, "finance");
+    await route.action(
+      actionArgs(
+        "plumbing",
+        editForm({
+          feeMode: "global",
+          paymentFeeMode: "custom",
+          paymentFeePercent: "3",
+          paymentFeeFixed: "0.50",
+        }),
+        { Cookie: financeCookie },
+      ),
+    );
+    await state.repo!.createUser({
+      id: "operator-general",
+      phone: "+64210000006",
+      role: "operator",
+      operatorPermission: "general",
+    });
+    const generalCookie = await commitLogin(
+      new Request("http://x/"),
+      "operator-general",
+    );
+
+    const data = (await route.loader(
+      loaderArgs("plumbing", { Cookie: generalCookie }),
+    )) as Record<string, unknown>;
+
+    // 先断言 loader 数据本身存在，再断言不含这个键（否定断言先立目标）。
+    expect(data.id).toBe("plumbing");
+    expect("feeChanges" in data).toBe(false);
+  });
+
+  it("查库次数固定：0 条和 3 条记录时财务 loader 的 Repository 调用表相同，名字一次批量查；普通运营不查记录与名字", async () => {
+    const { route, commitLogin } = await loadRoute();
+    const financeCookie = await loginOperator(commitLogin, "finance");
+    await state.repo!.createUser({
+      id: "operator-general",
+      phone: "+64210000006",
+      role: "operator",
+      operatorPermission: "general",
+    });
+    const generalCookie = await commitLogin(
+      new Request("http://x/"),
+      "operator-general",
+    );
+    const counted = countingProxy(state.repo!);
+    state.repo = counted.proxy;
+
+    const countLoader = async (cookie: string) => {
+      // 造数的调用不计入：每次跑 loader 之前清零，跑完断言整份调用表。
+      counted.reset();
+      const data = (await route.loader(
+        loaderArgs("plumbing", { Cookie: cookie }),
+      )) as { feeChanges?: unknown[] };
+      return { calls: { ...counted.calls }, rows: data.feeChanges?.length };
+    };
+
+    const withNone = await countLoader(financeCookie);
+    for (const [mode, percent, fixed] of [
+      ["custom", "3", "0.50"],
+      ["custom", "4", "0.60"],
+      ["off", "", ""],
+    ] as const) {
+      await route.action(
+        actionArgs(
+          "plumbing",
+          editForm({
+            feeMode: "global",
+            paymentFeeMode: mode,
+            paymentFeePercent: percent,
+            paymentFeeFixed: fixed,
+          }),
+          { Cookie: financeCookie },
+        ),
+      );
+    }
+    const withThree = await countLoader(financeCookie);
+
+    expect(withThree.rows).toBe(3);
+    expect(withThree.calls).toEqual(withNone.calls);
+
+    // 普通运营：不查修改记录、也不查名字（数据不下发）。
+    await countLoader(generalCookie);
+    expect(counted.calls.listCategoryFeeChanges ?? 0).toBe(0);
+    expect(counted.calls.getUsersByIds ?? 0).toBe(0);
+  });
 });
 
 /**

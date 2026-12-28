@@ -40,6 +40,7 @@ import { DataTable, type DataTableColumn } from "../ui/data-table";
 import { PageHeader } from "../ui/page-header";
 import { noShowTimelineItems } from "../ui/no-show-timeline";
 import { StatusBadge } from "../ui/status-badge";
+import { disputeBadgeStatus } from "../ui/dispute-badge";
 import { Timeline } from "../ui/timeline";
 
 /** loader 下发给组件的当前 Worker：文案键（Tier）在服务端拼好。 */
@@ -48,6 +49,8 @@ type WorkerView = {
   phone: string;
   tierKey: `operator.tiers.tier.${Tier}`;
   assignmentStatus: AssignmentStatus;
+  /** Dispute 已结案（#3128）；徽章口径见 disputeBadgeStatus。 */
+  disputeResolved: boolean;
 };
 
 /**
@@ -260,6 +263,7 @@ export async function loader({ request, params }: Route.LoaderArgs) {
           phone: detail.worker.phone,
           tierKey: `operator.tiers.tier.${detail.worker.tier}`,
           assignmentStatus: detail.worker.assignmentStatus,
+          disputeResolved: detail.worker.disputeResolved,
         };
   // 事件记录（#2821/#3024/#3023）：相关人的名字一次批量取（getUsersByIds，
   // 查库次数不随事件数增长，#1396）——Worker 事件的相关人、Dispute /
@@ -434,6 +438,15 @@ export default function OperatorJobDetailPage() {
     events,
   } = useLoaderData<typeof loader>();
 
+  // Worker 卡 Assignment 徽章（#3128）：资金裁决经财务确认结案后
+  // Assignment 仍停在 disputed（#22 决定 2A），徽章按共用口径换成
+  // disputeResolved，与发单方 / 工人页同一文案。Job 状态徽章与 No-show
+  // 固定 withdrawn 的徽章不接这个口径。
+  const workerBadgeStatus =
+    worker === null
+      ? undefined
+      : disputeBadgeStatus(worker.assignmentStatus, worker.disputeResolved);
+
   return (
     <div className="flex flex-col gap-6">
       <PageHeader
@@ -513,7 +526,7 @@ export default function OperatorJobDetailPage() {
         </div>
       </Card>
       {/* 没有当前 Worker（含已 withdrawn）时整块不渲染。 */}
-      {worker !== null && (
+      {worker !== null && workerBadgeStatus !== undefined && (
         <Card>
           <CardTitle>{t(lang, "operator.jobDetail.section.worker")}</CardTitle>
           <div className="mt-2">
@@ -530,8 +543,8 @@ export default function OperatorJobDetailPage() {
               label={t(lang, "operator.jobDetail.field.assignmentStatus")}
             >
               <StatusBadge
-                status={worker.assignmentStatus}
-                label={t(lang, `common.status.${worker.assignmentStatus}`)}
+                status={workerBadgeStatus}
+                label={t(lang, `common.status.${workerBadgeStatus}`)}
               />
             </DetailRow>
           </div>

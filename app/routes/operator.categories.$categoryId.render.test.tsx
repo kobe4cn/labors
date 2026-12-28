@@ -29,6 +29,18 @@ const LOADER_DATA = {
   credentialTypes: [
     { id: "electrical", name: "Electrical", active: true },
   ],
+  // 费率修改记录（#3054）：可选——只有财务的 loader 数据带这个键（形状
+  // 同 $categoryId.tsx 的 FeeChangeViewRow，loader 已把值格式化成串）；
+  // 用例要显示记录时经 loaderOverrides 传入。
+  feeChanges: undefined as
+    | Array<{
+        seq: number;
+        at: string;
+        field: string;
+        change: string;
+        operator: string;
+      }>
+    | undefined,
   values: {
     callOutFee: "80.00",
     minPhotos: "2",
@@ -490,5 +502,112 @@ describe("/operator/categories/:categoryId 渲染：支付手续费区块（#304
 
     expect(inputsByName(html, "paymentFeePercent")).toHaveLength(0);
     expect(inputsByName(html, "paymentFeeFixed")).toHaveLength(0);
+  });
+});
+
+// 费率修改记录（#3054，ADR 0033）：编辑页底部的只读历史，只财务可见——
+// loader 只在 finance 时下发 feeChanges，页面按键（值）存在与否渲染这一
+// 节。断言按元素取（h2 标题、表头 th、行单元格 td），不在整段 HTML 里
+// 搜字；记录按 loader 下发的顺序展示（倒序在路由测试锁，这里锁渲染顺序）。
+describe("/operator/categories/:categoryId 渲染：费率修改记录（#3054）", () => {
+  const ROWS = {
+    en: [
+      {
+        seq: 2,
+        at: "Dec 28, 2026, 3:04 PM",
+        field: "Payment fee",
+        change: "Custom: 3% + NZ$0.50 → Not charged (covered by the platform)",
+        operator: "Alice",
+      },
+      {
+        seq: 1,
+        at: "Dec 28, 2026, 3:00 PM",
+        field: "Payment fee",
+        change: "Follows global → Custom: 3% + NZ$0.50",
+        operator: "Alice",
+      },
+    ],
+    "zh-CN": [
+      {
+        seq: 2,
+        at: "2026年12月28日 15:04",
+        field: "支付手续费",
+        change: "自定义：3% + NZ$0.50 → 不收（平台承担）",
+        operator: "Alice",
+      },
+      {
+        seq: 1,
+        at: "2026年12月28日 15:00",
+        field: "支付手续费",
+        change: "跟随全局 → 自定义：3% + NZ$0.50",
+        operator: "Alice",
+      },
+    ],
+  };
+
+  function headingTexts(html: string): string[] {
+    return [
+      ...html
+        .replaceAll("<!-- -->", "")
+        .matchAll(/<h2[^>]*>(Fee change history|费率修改记录)<\/h2>/g),
+    ].map((match) => match[1]!);
+  }
+
+  function thTexts(html: string): string[] {
+    return [
+      ...html
+        .replaceAll("<!-- -->", "")
+        .matchAll(/<th\s[^>]*>(.*?)<\/th>/g),
+    ].map((match) => match[1]!);
+  }
+
+  function tdTexts(html: string): string[] {
+    return [
+      ...html
+        .replaceAll("<!-- -->", "")
+        .matchAll(/<td[^>]*>(.*?)<\/td>/g),
+    ].map((match) => match[1]!);
+  }
+
+  it.each([
+    { lang: "en" as Lang },
+    { lang: "zh-CN" as Lang },
+  ])("$lang：标题、四个列名、两行记录的旧值 → 新值与操作人名字，最新的在最上", ({ lang }) => {
+    const rows = ROWS[lang];
+    const html = renderEditPage(undefined, lang, { feeChanges: rows });
+
+    expect(headingTexts(html)).toHaveLength(1);
+    expect(thTexts(html)).toEqual([
+      t(lang, "operator.categoryEdit.feeHistory.column.at"),
+      t(lang, "operator.categoryEdit.feeHistory.column.field"),
+      t(lang, "operator.categoryEdit.feeHistory.column.change"),
+      t(lang, "operator.categoryEdit.feeHistory.column.operator"),
+    ]);
+    const tds = tdTexts(html);
+    // 两行的「旧值 → 新值」各出现一次，且最新一行在前（倒序）。
+    const latest = tds.indexOf(rows[0]!.change);
+    const earliest = tds.indexOf(rows[1]!.change);
+    expect(latest).toBeGreaterThanOrEqual(0);
+    expect(earliest).toBeGreaterThanOrEqual(0);
+    expect(latest).toBeLessThan(earliest);
+    expect(tds.filter((text) => text === rows[0]!.field)).toHaveLength(2);
+    expect(tds.filter((text) => text === rows[0]!.operator)).toHaveLength(2);
+  });
+
+  it("空数组：整宽空态显示「暂无修改记录」的英文文案，没有数据行", () => {
+    const html = renderEditPage(undefined, "en", { feeChanges: [] });
+
+    expect(headingTexts(html)).toHaveLength(1);
+    const tds = tdTexts(html);
+    expect(tds).toHaveLength(1);
+    expect(tds[0]).toBe(t("en", "operator.categoryEdit.feeHistory.empty"));
+  });
+
+  it("loader 数据不带 feeChanges（普通运营）：这一节不渲染，页面主体仍在", () => {
+    const html = renderEditPage();
+
+    // 否定断言先立目标：主标题（h1）存在且唯一，这一节的 h2 不存在。
+    expect(html.match(/<h1[^>]*>Plumbing<\/h1>/g)).toHaveLength(1);
+    expect(headingTexts(html)).toHaveLength(0);
   });
 });

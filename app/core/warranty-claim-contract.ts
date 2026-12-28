@@ -2811,6 +2811,7 @@ export function warrantyClaimStoreContract(
 
       const confirmed = await store.confirmDispute(dispute.id, {
         confirmedBy: "operator-2",
+        expectedSubmittedAt: DISPUTE_SUBMITTED_AT,
         resolvedAt: DISPUTE_RESOLVED_AT,
       });
 
@@ -2834,6 +2835,7 @@ export function warrantyClaimStoreContract(
       await expect(
         store.confirmDispute(dispute.id, {
           confirmedBy: "operator-2",
+          expectedSubmittedAt: DISPUTE_SUBMITTED_AT,
           resolvedAt: DISPUTE_RESOLVED_AT,
         }),
       ).resolves.toBeUndefined();
@@ -2852,6 +2854,7 @@ export function warrantyClaimStoreContract(
       });
       const first = await store.confirmDispute(dispute.id, {
         confirmedBy: "operator-2",
+        expectedSubmittedAt: DISPUTE_SUBMITTED_AT,
         resolvedAt: DISPUTE_RESOLVED_AT,
       });
       if (first === undefined) {
@@ -2861,6 +2864,7 @@ export function warrantyClaimStoreContract(
       await expect(
         store.confirmDispute(dispute.id, {
           confirmedBy: "operator-3",
+          expectedSubmittedAt: DISPUTE_SUBMITTED_AT,
           resolvedAt: DISPUTE_RAISED_AT_2,
         }),
       ).resolves.toBeUndefined();
@@ -2880,6 +2884,7 @@ export function warrantyClaimStoreContract(
       await expect(
         store.confirmDispute(dispute.id, {
           confirmedBy: "operator-1",
+          expectedSubmittedAt: DISPUTE_SUBMITTED_AT,
           resolvedAt: DISPUTE_RESOLVED_AT,
         }),
       ).resolves.toBeUndefined();
@@ -2904,6 +2909,7 @@ export function warrantyClaimStoreContract(
       await expect(
         store.confirmDispute(dispute.id, {
           confirmedBy: "operator-2",
+          expectedSubmittedAt: DISPUTE_SUBMITTED_AT,
           resolvedAt: DISPUTE_RESOLVED_AT,
         }),
       ).resolves.toBeUndefined();
@@ -2919,15 +2925,41 @@ export function warrantyClaimStoreContract(
       await expect(
         store.confirmDispute("00000000-0000-4000-8000-000000000000", {
           confirmedBy: "operator-2",
+          expectedSubmittedAt: DISPUTE_SUBMITTED_AT,
           resolvedAt: DISPUTE_RESOLVED_AT,
         }),
       ).resolves.toBeUndefined();
       await expect(
         store.confirmDispute("no-such-dispute", {
           confirmedBy: "operator-2",
+          expectedSubmittedAt: DISPUTE_SUBMITTED_AT,
           resolvedAt: DISPUTE_RESOLVED_AT,
         }),
       ).resolves.toBeUndefined();
+    });
+
+    it("confirmDispute：expectedSubmittedAt 与库里的提交时刻不一致（core 读完到确认之间被驳回并重新提交）返回 undefined，裁决保留、Claim 与账本不动（防 ABA，#3185 1/2）", async () => {
+      const claim = await refusedClaim("assignment-1");
+      const dispute = await store.insertDispute(newDispute(claim));
+      await store.submitDisputeVerdict(dispute.id, {
+        kind: "reject",
+        submittedBy: "operator-1",
+        submittedAt: DISPUTE_SUBMITTED_AT,
+      });
+      const before = await store.getDisputeByClaim(claim.id);
+      const ledgerBefore = await handle.ledger();
+
+      await expect(
+        store.confirmDispute(dispute.id, {
+          confirmedBy: "operator-2",
+          expectedSubmittedAt: new Date(DISPUTE_SUBMITTED_AT.getTime() + 1),
+          resolvedAt: DISPUTE_RESOLVED_AT,
+        }),
+      ).resolves.toBeUndefined();
+      // 记录各字段原样：裁决种类、金额、提交人、提交时刻都没被结案动过
+      expect(await store.getDisputeByClaim(claim.id)).toEqual(before);
+      expect((await store.get(claim.id))?.status).toBe("refused");
+      expect(await handle.ledger()).toEqual(ledgerBefore);
     });
 
     // ---- 财务驳回（#3122 1/3）：条件写入，清裁决四列回待提交 ----
@@ -2993,6 +3025,7 @@ export function warrantyClaimStoreContract(
       });
       const first = await store.confirmDispute(dispute.id, {
         confirmedBy: "operator-2",
+        expectedSubmittedAt: DISPUTE_SUBMITTED_AT,
         resolvedAt: DISPUTE_RESOLVED_AT,
       });
       if (first === undefined) {
@@ -3107,7 +3140,7 @@ export function warrantyClaimStoreContract(
 
       const confirmed = await store.confirmDispute(
         dispute.id,
-        { confirmedBy: "operator-2", resolvedAt: DISPUTE_RESOLVED_AT },
+        { confirmedBy: "operator-2", expectedSubmittedAt: DISPUTE_SUBMITTED_AT, resolvedAt: DISPUTE_RESOLVED_AT },
         {
           claimId: claim.id,
           expected: ["refused", "timedOut"],
@@ -3176,7 +3209,7 @@ export function warrantyClaimStoreContract(
       await expect(
         store.confirmDispute(
           dispute.id,
-          { confirmedBy: "operator-2", resolvedAt: DISPUTE_RESOLVED_AT },
+          { confirmedBy: "operator-2", expectedSubmittedAt: DISPUTE_SUBMITTED_AT, resolvedAt: DISPUTE_RESOLVED_AT },
           {
             claimId: claim.id,
             expected: ["timedOut"],
@@ -3255,7 +3288,7 @@ export function warrantyClaimStoreContract(
       await expect(
         store.confirmDispute(
           dispute.id,
-          { confirmedBy: "operator-2", resolvedAt: DISPUTE_RESOLVED_AT },
+          { confirmedBy: "operator-2", expectedSubmittedAt: DISPUTE_SUBMITTED_AT, resolvedAt: DISPUTE_RESOLVED_AT },
           refundWithLimit(10_000),
         ),
       ).rejects.toThrow(GuaranteeAmountError);
@@ -3270,7 +3303,7 @@ export function warrantyClaimStoreContract(
       // 对照：上限 110.00 时 60.00 + 50.00 恰好用满，确认成功
       const confirmed = await store.confirmDispute(
         dispute.id,
-        { confirmedBy: "operator-2", resolvedAt: DISPUTE_RESOLVED_AT },
+        { confirmedBy: "operator-2", expectedSubmittedAt: DISPUTE_SUBMITTED_AT, resolvedAt: DISPUTE_RESOLVED_AT },
         refundWithLimit(11_000),
       );
       expect(confirmed?.confirmedBy).toBe("operator-2");
@@ -3322,7 +3355,7 @@ export function warrantyClaimStoreContract(
       await expect(
         store.confirmDispute(
           dispute.id,
-          { confirmedBy: "operator-2", resolvedAt: DISPUTE_RESOLVED_AT },
+          { confirmedBy: "operator-2", expectedSubmittedAt: DISPUTE_SUBMITTED_AT, resolvedAt: DISPUTE_RESOLVED_AT },
           refundWithLimit(10_000),
         ),
       ).rejects.toThrow(GuaranteeAmountError);
@@ -3336,7 +3369,7 @@ export function warrantyClaimStoreContract(
       // 对照：上限 110.00 时 60.00 占用 + 50.00 恰好用满，确认成功
       const confirmed = await store.confirmDispute(
         dispute.id,
-        { confirmedBy: "operator-2", resolvedAt: DISPUTE_RESOLVED_AT },
+        { confirmedBy: "operator-2", expectedSubmittedAt: DISPUTE_SUBMITTED_AT, resolvedAt: DISPUTE_RESOLVED_AT },
         refundWithLimit(11_000),
       );
       expect(confirmed?.resolvedAt).toEqual(DISPUTE_RESOLVED_AT);
@@ -3363,7 +3396,7 @@ export function warrantyClaimStoreContract(
       await expect(
         store.confirmDispute(
           dispute.id,
-          { confirmedBy: "operator-2", resolvedAt: DISPUTE_RESOLVED_AT },
+          { confirmedBy: "operator-2", expectedSubmittedAt: DISPUTE_SUBMITTED_AT, resolvedAt: DISPUTE_RESOLVED_AT },
           {
             claimId: claim.id,
             expected: ["refused", "timedOut"],
@@ -3393,6 +3426,7 @@ export function warrantyClaimStoreContract(
       await expect(
         store.confirmDispute(dispute.id, {
           confirmedBy: "operator-2",
+          expectedSubmittedAt: DISPUTE_SUBMITTED_AT,
           resolvedAt: DISPUTE_RESOLVED_AT,
         }),
       ).resolves.toBeUndefined();
@@ -3419,7 +3453,7 @@ export function warrantyClaimStoreContract(
       await expect(
         store.confirmDispute(
           dispute.id,
-          { confirmedBy: "operator-2", resolvedAt: DISPUTE_RESOLVED_AT },
+          { confirmedBy: "operator-2", expectedSubmittedAt: DISPUTE_SUBMITTED_AT, resolvedAt: DISPUTE_RESOLVED_AT },
           {
             claimId: other.id,
             expected: ["refused", "timedOut"],
@@ -3451,7 +3485,7 @@ export function warrantyClaimStoreContract(
       await expect(
         store.confirmDispute(
           dispute.id,
-          { confirmedBy: "operator-2", resolvedAt: DISPUTE_RESOLVED_AT },
+          { confirmedBy: "operator-2", expectedSubmittedAt: DISPUTE_SUBMITTED_AT, resolvedAt: DISPUTE_RESOLVED_AT },
           {
             claimId: claim.id,
             expected: ["refused", "timedOut"],
@@ -3482,7 +3516,7 @@ export function warrantyClaimStoreContract(
       await expect(
         store.confirmDispute(
           dispute.id,
-          { confirmedBy: "operator-1", resolvedAt: DISPUTE_RESOLVED_AT },
+          { confirmedBy: "operator-1", expectedSubmittedAt: DISPUTE_SUBMITTED_AT, resolvedAt: DISPUTE_RESOLVED_AT },
           {
             claimId: claim.id,
             expected: ["refused", "timedOut"],
@@ -3517,7 +3551,7 @@ export function warrantyClaimStoreContract(
       await expect(
         store.confirmDispute(
           dispute.id,
-          { confirmedBy: "operator-2", resolvedAt: DISPUTE_RESOLVED_AT },
+          { confirmedBy: "operator-2", expectedSubmittedAt: DISPUTE_SUBMITTED_AT, resolvedAt: DISPUTE_RESOLVED_AT },
           {
             claimId: claim.id,
             expected: ["refused", "timedOut"],
@@ -3533,6 +3567,45 @@ export function warrantyClaimStoreContract(
         ),
       ).resolves.toBeUndefined();
       const stored = await store.getDisputeByClaim(claim.id);
+      expect(stored?.confirmedBy).toBeUndefined();
+      expect(stored?.resolvedAt).toBeUndefined();
+      expect((await store.get(claim.id))?.status).toBe("refused");
+      expect(await handle.ledger()).toEqual(ledgerBefore);
+      expect(await store.recoveryEventsForWorker(claim.workerId)).toEqual([]);
+    });
+
+    it("confirmDispute 带 refund：expectedSubmittedAt 与库里的提交时刻不一致返回 undefined，Dispute、Claim、账本与 Recovery 事件都不动（防 ABA，#3185 1/2）", async () => {
+      const { claim, dispute } = await refundVerdictFor("assignment-2");
+      const ledgerBefore = await handle.ledger();
+
+      await expect(
+        store.confirmDispute(
+          dispute.id,
+          {
+            confirmedBy: "operator-2",
+            expectedSubmittedAt: new Date(DISPUTE_SUBMITTED_AT.getTime() + 1),
+            resolvedAt: DISPUTE_RESOLVED_AT,
+          },
+          {
+            claimId: claim.id,
+            expected: ["refused", "timedOut"],
+            update: { status: "guaranteed" },
+            entries: refundEntriesFor(claim),
+            cap: { jobId: claim.jobId, limit: 10_000 },
+            recoveryEvent: {
+              cause: "refused",
+              source: "guarantee",
+              at: DISPUTE_RESOLVED_AT,
+            },
+          },
+        ),
+      ).resolves.toBeUndefined();
+      // 记录各字段原样：裁决种类、金额、提交人、提交时刻都没被结案动过
+      const stored = await store.getDisputeByClaim(claim.id);
+      expect(stored?.verdictKind).toBe("refund");
+      expect(stored?.amountCents).toBe(5_000);
+      expect(stored?.submittedBy).toBe("operator-1");
+      expect(stored?.submittedAt).toEqual(DISPUTE_SUBMITTED_AT);
       expect(stored?.confirmedBy).toBeUndefined();
       expect(stored?.resolvedAt).toBeUndefined();
       expect((await store.get(claim.id))?.status).toBe("refused");
