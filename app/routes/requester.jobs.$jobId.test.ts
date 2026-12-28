@@ -5350,6 +5350,292 @@ describe("/requester/jobs/:jobId loader：改价 / 取消数据（#394）", () =
     expect(repoCounted.calls.listGatewayRefundEvents ?? 0).toBe(0);
   });
 
+  // Grab 后取消卡的网关外退款抵扣（#3187）：平台派发按可退余额封顶只退
+  // 了一部分、其余写成差额记录时，取消前有人在 Stripe 后台网关外退的款
+  // 要按行序抵扣成「已退」，与 #3127 的退款卡同一口径。
+  interface PostGrabCancelData {
+    refundedCents: number;
+    processingCents: number;
+    notAutoRefundedCents: number;
+  }
+  interface AbandonedAfterStartData {
+    status: "refunded" | "processing" | "partial";
+    refundedCents: number;
+    notAutoRefundedCents: number;
+  }
+  /** 给 Grab 后取消的单造差额记录：派发只退 1300，其余 10700 写成差额。 */
+  async function recordCancelShortfall(jobId: string, refundEntryId: string) {
+    await workerRouteState.repo!.recordGatewayRefundShortfall({
+      ledgerEntryId: refundEntryId,
+      jobId,
+      paymentIntentId: "pi_1",
+      entryAmount: 12000,
+      refundedAmount: 1300,
+      shortfall: 10700,
+    });
+  }
+
+  it("Grab 后取消：网关外 succeeded 退款抵扣差额，全额抵扣时没有 will not be refunded，已退 + 不会自动退回之和不变（#3187）", async () => {
+    const { requesterJobDetail, cookie, jobId, refundEntryId } =
+      await cancelledAfterGrabWithRefundEntryId();
+    await recordCancelShortfall(jobId, refundEntryId);
+    // 取消前有人在 Stripe 后台网关外退了 10700，正好覆盖全部差额。
+    await workerRouteState.repo!.recordGatewayRefundEvent({
+      refundId: "re_external_cancel_full",
+      paymentIntentId: "pi_1",
+      amount: 10700,
+      origin: "external",
+      status: "succeeded",
+      at: new Date("2026-12-18T00:00:00Z"),
+    });
+
+    const data = (await requesterJobDetail.loader(
+      getDetailLoaderArgs(jobId, { Cookie: cookie }),
+    )) as { postGrabCancel: PostGrabCancelData | null };
+
+    expect(data.postGrabCancel).not.toBeNull();
+    // 差额全部抵成已退：1300 + 10700；两格之和不变
+    expect(data.postGrabCancel!.refundedCents).toBe(12000);
+    expect(data.postGrabCancel!.processingCents).toBe(0);
+    expect(data.postGrabCancel!.notAutoRefundedCents).toBe(0);
+    expect(
+      data.postGrabCancel!.refundedCents +
+        data.postGrabCancel!.notAutoRefundedCents,
+    ).toBe(12000);
+  });
+
+  it("Grab 后取消：网关外退款不够抵全部差额，封顶到该行差额，其余仍是不会自动退回（#3187）", async () => {
+    const { requesterJobDetail, cookie, jobId, refundEntryId } =
+      await cancelledAfterGrabWithRefundEntryId();
+    await recordCancelShortfall(jobId, refundEntryId);
+    await workerRouteState.repo!.recordGatewayRefundEvent({
+      refundId: "re_external_cancel_partial",
+      paymentIntentId: "pi_1",
+      amount: 5000,
+      origin: "external",
+      status: "succeeded",
+      at: new Date("2026-12-18T00:00:00Z"),
+    });
+
+    const data = (await requesterJobDetail.loader(
+      getDetailLoaderArgs(jobId, { Cookie: cookie }),
+    )) as { postGrabCancel: PostGrabCancelData | null };
+
+    expect(data.postGrabCancel).not.toBeNull();
+    // 已退 = 平台派发 1300 + 网关外 5000，剩余差额 5700；两格之和不变
+    expect(data.postGrabCancel!.refundedCents).toBe(6300);
+    expect(data.postGrabCancel!.notAutoRefundedCents).toBe(5700);
+    expect(
+      data.postGrabCancel!.refundedCents +
+        data.postGrabCancel!.notAutoRefundedCents,
+    ).toBe(12000);
+  });
+
+  it.each(["pending", "requires_action", "failed", "canceled"] as const)(
+    "Grab 后取消：网关外退款最新状态是 %s，差额显示与没有网关外退款时一致（#3187）",
+    async (status) => {
+      const { requesterJobDetail, cookie, jobId, refundEntryId } =
+        await cancelledAfterGrabWithRefundEntryId();
+      await recordCancelShortfall(jobId, refundEntryId);
+      await workerRouteState.repo!.recordGatewayRefundEvent({
+        refundId: "re_external_cancel_unsettled",
+        paymentIntentId: "pi_1",
+        amount: 10700,
+        origin: "external",
+        status,
+        at: new Date("2026-12-18T00:00:00Z"),
+      });
+
+      const data = (await requesterJobDetail.loader(
+        getDetailLoaderArgs(jobId, { Cookie: cookie }),
+      )) as { postGrabCancel: PostGrabCancelData | null };
+
+      expect(data.postGrabCancel).not.toBeNull();
+      // 还没退到账：不抵扣，已退只有平台派发的 1300
+      expect(data.postGrabCancel!.refundedCents).toBe(1300);
+      expect(data.postGrabCancel!.processingCents).toBe(0);
+      expect(data.postGrabCancel!.notAutoRefundedCents).toBe(10700);
+    },
+  );
+
+  it("Grab 后取消有差额记录时查库次数：listExternalGatewayRefundEvents 恰好 1 次、listGatewayRefundEvents 0 次（#3187）", async () => {
+    // 造数（含差额与网关外事件）之后才换计数代理，计数只算 loader 的查询
+    const { requesterJobDetail, cookie, jobId, refundEntryId } =
+      await cancelledAfterGrabWithRefundEntryId();
+    await recordCancelShortfall(jobId, refundEntryId);
+    await workerRouteState.repo!.recordGatewayRefundEvent({
+      refundId: "re_external_cancel_counted",
+      paymentIntentId: "pi_1",
+      amount: 10700,
+      origin: "external",
+      status: "succeeded",
+      at: new Date("2026-12-18T00:00:00Z"),
+    });
+
+    const repoCounted = countingProxy(workerRouteState.repo!);
+    workerRouteState.repo = repoCounted.proxy;
+
+    await requesterJobDetail.loader(
+      getDetailLoaderArgs(jobId, { Cookie: cookie }),
+    );
+
+    // 与退款卡共用一次按 PI 的查询（#3127），不新增查库
+    expect(repoCounted.calls.listExternalGatewayRefundEvents).toBe(1);
+    // countingProxy 只记调用过的方法：断言 0 时取 ?? 0。
+    expect(repoCounted.calls.listGatewayRefundEvents ?? 0).toBe(0);
+  });
+
+  // 开工后放弃提示的网关外退款抵扣（#3187）：抵扣后差额为 0 时提示恢复
+  // 「已退回」，仍有剩余差额才保持 partial。
+  /** 开工后放弃一张单并返回放弃退款分录，供按 ledgerEntryId 造网关记录。 */
+  async function abandonedWithRefundEntry() {
+    const { requesterJobDetail, commitLogin, marketplace } = await loadRoutes();
+    const repo = workerRouteState.repo!;
+    const job = await publishMyJob(marketplace);
+    const grabbed = await marketplace.grab("worker-1", job.id);
+    const clock = workerRouteState.clock!;
+    clock.advance(
+      job.timeWindow.start.getTime() - clock.now().getTime() + 60_000,
+    );
+    await marketplace.abandon("worker-1", grabbed.id);
+    const entry = (await repo.listLedgerEntries())
+      .filter(
+        (candidate) =>
+          candidate.jobId === job.id &&
+          candidate.memo === "Refund Secured Amount (Abandonment)",
+      )
+      .at(-1)!;
+    const cookie = await commitLogin(new Request("http://x/"), "requester-1");
+    return { requesterJobDetail, cookie, jobId: job.id, entry };
+  }
+
+  /** 给开工后放弃的单造差额记录：派发只退 1000，其余写成差额。 */
+  async function recordAbandonShortfall(jobId: string, entryAmount: number) {
+    const entry = (
+      await workerRouteState.repo!.listLedgerEntries()
+    )
+      .filter(
+        (candidate) =>
+          candidate.jobId === jobId &&
+          candidate.memo === "Refund Secured Amount (Abandonment)",
+      )
+      .at(-1)!;
+    await workerRouteState.repo!.recordGatewayRefundShortfall({
+      ledgerEntryId: entry.id,
+      jobId,
+      paymentIntentId: "pi_1",
+      entryAmount,
+      refundedAmount: 1000,
+      shortfall: entryAmount - 1000,
+    });
+  }
+
+  it("开工后放弃：网关外 succeeded 退款抵扣后差额为 0，提示恢复已退回而不是 partial（#3187）", async () => {
+    const { requesterJobDetail, cookie, jobId, entry } =
+      await abandonedWithRefundEntry();
+    await recordAbandonShortfall(jobId, entry.amount);
+    // 平台派发只退了 1000，网关外退的正好覆盖其余差额。
+    await workerRouteState.repo!.recordGatewayRefundEvent({
+      refundId: "re_external_abandon_full",
+      paymentIntentId: "pi_1",
+      amount: entry.amount - 1000,
+      origin: "external",
+      status: "succeeded",
+      at: new Date("2026-12-18T00:00:00Z"),
+    });
+
+    const data = (await requesterJobDetail.loader(
+      getDetailLoaderArgs(jobId, { Cookie: cookie }),
+    )) as { abandonedAfterStart: AbandonedAfterStartData | null };
+
+    expect(data.abandonedAfterStart).not.toBeNull();
+    expect(data.abandonedAfterStart!.status).toBe("refunded");
+    expect(data.abandonedAfterStart!.refundedCents).toBe(entry.amount);
+    expect(data.abandonedAfterStart!.notAutoRefundedCents).toBe(0);
+  });
+
+  it("开工后放弃：网关外退款不够抵全部差额，抵扣后仍有剩余，提示保持 partial（#3187）", async () => {
+    const { requesterJobDetail, cookie, jobId, entry } =
+      await abandonedWithRefundEntry();
+    await recordAbandonShortfall(jobId, entry.amount);
+    await workerRouteState.repo!.recordGatewayRefundEvent({
+      refundId: "re_external_abandon_partial",
+      paymentIntentId: "pi_1",
+      amount: 3000,
+      origin: "external",
+      status: "succeeded",
+      at: new Date("2026-12-18T00:00:00Z"),
+    });
+
+    const data = (await requesterJobDetail.loader(
+      getDetailLoaderArgs(jobId, { Cookie: cookie }),
+    )) as { abandonedAfterStart: AbandonedAfterStartData | null };
+
+    expect(data.abandonedAfterStart).not.toBeNull();
+    // 已退 = 平台派发 1000 + 网关外 3000，剩余差额保持 partial
+    expect(data.abandonedAfterStart!.status).toBe("partial");
+    expect(data.abandonedAfterStart!.refundedCents).toBe(4000);
+    expect(data.abandonedAfterStart!.notAutoRefundedCents).toBe(
+      entry.amount - 4000,
+    );
+  });
+
+  it.each(["pending", "requires_action", "failed", "canceled"] as const)(
+    "开工后放弃：网关外退款最新状态是 %s，提示与没有网关外退款时一致（#3187）",
+    async (status) => {
+      const { requesterJobDetail, cookie, jobId, entry } =
+        await abandonedWithRefundEntry();
+      await recordAbandonShortfall(jobId, entry.amount);
+      await workerRouteState.repo!.recordGatewayRefundEvent({
+        refundId: "re_external_abandon_unsettled",
+        paymentIntentId: "pi_1",
+        amount: entry.amount - 1000,
+        origin: "external",
+        status,
+        at: new Date("2026-12-18T00:00:00Z"),
+      });
+
+      const data = (await requesterJobDetail.loader(
+        getDetailLoaderArgs(jobId, { Cookie: cookie }),
+      )) as { abandonedAfterStart: AbandonedAfterStartData | null };
+
+      expect(data.abandonedAfterStart).not.toBeNull();
+      // 还没退到账：不抵扣，与现在一致——partial、已退只有平台派发的 1000
+      expect(data.abandonedAfterStart!.status).toBe("partial");
+      expect(data.abandonedAfterStart!.refundedCents).toBe(1000);
+      expect(data.abandonedAfterStart!.notAutoRefundedCents).toBe(
+        entry.amount - 1000,
+      );
+    },
+  );
+
+  it("开工后放弃有差额记录时查库次数：listExternalGatewayRefundEvents 恰好 1 次、listGatewayRefundEvents 0 次（#3187）", async () => {
+    // 造数（含差额与网关外事件）之后才换计数代理，计数只算 loader 的查询
+    const { requesterJobDetail, cookie, jobId, entry } =
+      await abandonedWithRefundEntry();
+    await recordAbandonShortfall(jobId, entry.amount);
+    await workerRouteState.repo!.recordGatewayRefundEvent({
+      refundId: "re_external_abandon_counted",
+      paymentIntentId: "pi_1",
+      amount: entry.amount - 1000,
+      origin: "external",
+      status: "succeeded",
+      at: new Date("2026-12-18T00:00:00Z"),
+    });
+
+    const repoCounted = countingProxy(workerRouteState.repo!);
+    workerRouteState.repo = repoCounted.proxy;
+
+    await requesterJobDetail.loader(
+      getDetailLoaderArgs(jobId, { Cookie: cookie }),
+    );
+
+    // 与退款卡共用一次按 PI 的查询（#3127），不新增查库
+    expect(repoCounted.calls.listExternalGatewayRefundEvents).toBe(1);
+    // countingProxy 只记调用过的方法：断言 0 时取 ?? 0。
+    expect(repoCounted.calls.listGatewayRefundEvents ?? 0).toBe(0);
+  });
+
   /** Grab 后取消一张单并返回退款分录（memo "Refund"）的 id，供按
    *  ledgerEntryId 造网关退款 / 差额记录（#1876）。没 Check-in 就取消：
    *  托管净额 12000 一笔退回（Call-out Fee 为 0 不写分录）。 */
