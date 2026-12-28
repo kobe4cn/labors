@@ -7,7 +7,7 @@
 export default {
   "legal.privacy.metaTitle": "Privacy Policy · Worko",
   "legal.privacy.metaDescription":
-    "How Worko collects, uses and protects your personal information.",
+    "How Worko collects, uses and protects your personal information!",
   "legal.terms.metaTitle": "Terms of Service · Worko",
   "legal.terms.metaDescription":
     "The terms that apply when you use Worko to post or grab jobs.",
