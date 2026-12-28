@@ -188,6 +188,8 @@ describe.each(ENTRANCES)("$name：财务门禁", (entrance) => {
     for (const caught of await rejected(await login())) {
       expect(statusOf(caught)).toBe(403);
     }
+    // 门禁在写敏感读审计之前（#3106）：被拒的打开一条不落。
+    expect((await auditRows()).total).toBe(0);
   });
 
   it.each(DIRTY_PERMISSIONS)("权限列是 %s：按最小权限处理，403", async (_label, permission) => {
@@ -220,6 +222,8 @@ describe.each(ENTRANCES)("$name：财务门禁", (entrance) => {
         expect(statusOf(caught)).toBe(403);
       }
     }
+    // 批次存在、403 拒绝：同样一条敏感读审计都不写（#3106）。
+    expect((await auditRows()).total).toBe(0);
   });
 });
 
@@ -2032,5 +2036,152 @@ describe("/operator/payouts/:payoutId 登记：补写审计（#3281，ADR 0027�
     );
     expect(missing).toEqual({ status: 404, data: undefined });
     expect((await auditRows()).total).toBe(1);
+  });
+});
+
+// ---- 敏感读审计（#3106，ADR 0027）：财务打开明细页（页面 / .data）与
+// 下载付款文件，按批次里的 Worker 各记一条；general 被拒、审计写失败时
+// 都不下发账号或文件。 ----
+describe("/operator/payouts/:payoutId 敏感读审计（#3106，ADR 0027）", () => {
+  /** 按 Worker 对号取那一行（同刻写入的行按随机 id 倒序，顺序不稳定）。 */
+  function rowByWorker(
+    rows: Awaited<ReturnType<typeof auditRows>>["rows"],
+    workerId: string,
+  ) {
+    const hit = rows.filter((row) => row.subject?.id === workerId);
+    expect(hit).toHaveLength(1);
+    return hit[0]!;
+  }
+
+  it("财务打开明细页：按批次里的 Worker 各写一条 bankAccount.view，逐字段核对", async () => {
+    const { cookie, batchPage, payout } = await seedTwoLineBatch();
+
+    await batchPage.loader(pageArgs(payout.id, cookie));
+
+    const { rows, total } = await auditRows();
+    expect(total).toBe(2);
+    for (const workerId of ["worker-1", "worker-2"]) {
+      const { id, ...rest } = rowByWorker(rows, workerId);
+      expect(id).toMatch(AUDIT_ID_RE);
+      expect(rest).toEqual({
+        actor: { kind: "user", userId: "operator-1" },
+        action: "bankAccount.view",
+        subject: { type: "user", id: workerId },
+        object: { type: "payout", id: payout.id },
+        scopeOrganizationId: null,
+        reason: null,
+        occurredAt: new Date(PAYOUT_ROUTE_NOW.getTime()),
+      });
+    }
+    // 审计只放 ID（#27 红线）：完整账号不出现。
+    expect(JSON.stringify(rows)).not.toContain("12-3456-0000001-000");
+    expect(JSON.stringify(rows)).not.toContain("12-3456-0000002-000");
+  });
+
+  it(".data 请求打开明细页：同样各写一条（门禁不能只挡页面请求）", async () => {
+    const { cookie, batchPage, payout } = await seedTwoLineBatch();
+
+    await batchPage.loader(pageArgs(payout.id, cookie, true));
+
+    const { rows, total } = await auditRows();
+    expect(total).toBe(2);
+    for (const row of rows) {
+      const { id, subject, ...rest } = row;
+      expect(id).toMatch(AUDIT_ID_RE);
+      expect(rest).toEqual({
+        actor: { kind: "user", userId: "operator-1" },
+        action: "bankAccount.view",
+        object: { type: "payout", id: payout.id },
+        scopeOrganizationId: null,
+        reason: null,
+        occurredAt: new Date(PAYOUT_ROUTE_NOW.getTime()),
+      });
+      expect(subject).toEqual({
+        type: "user",
+        id: expect.stringMatching(/^(worker-1|worker-2)$/),
+      });
+    }
+  });
+
+  it("同一 Worker 多行只写一条 bankAccount.view（按 Worker 去重，写法照整批登记的用例）", async () => {
+    const { cookie, batchPage, payout } = await seedTwoLineBatch();
+    const payoutId = payout.id;
+    // 真实批次一人一行（planPayout 按 PAYABLE 余额汇总，#1307），造不出
+    // 「同一 Worker 两行」：包一层 getPayoutBatch，把 worker-1 的行复制
+    // 一份、行 id 借用 worker-2 的，loader 读到的就是同一 Worker 的两行
+    // ——去重漏了会写出三条。
+    const repo = state.repo!;
+    const realBatch = repo.getPayoutBatch.bind(repo);
+    const batchSpy = vi
+      .spyOn(repo, "getPayoutBatch")
+      .mockImplementation(async (id) => {
+        const loaded = await realBatch(id);
+        if (loaded === undefined || loaded.lines.length !== 2) return loaded;
+        const [w1, w2] = loaded.lines;
+        return { ...loaded, lines: [w1, { ...w1, id: w2.id }, w2] };
+      });
+
+    await batchPage.loader(pageArgs(payoutId, cookie));
+    batchSpy.mockRestore();
+
+    const { rows, total } = await auditRows();
+    expect(total).toBe(2);
+    // worker-1 两行只写一条，worker-2 一行一条，没有第三条。
+    expect(rows.filter((row) => row.subject?.id === "worker-1")).toHaveLength(
+      1,
+    );
+    expect(rows.filter((row) => row.subject?.id === "worker-2")).toHaveLength(
+      1,
+    );
+  });
+
+  it("财务下载付款文件 CSV：按批次里的 Worker 各写一条 payoutFile.export", async () => {
+    const { cookie, payoutCsv, payout } = await seedTwoLineBatch();
+
+    const response = await payoutCsv.loader(csvArgs(payout.id, cookie));
+    expect(response.status).toBe(200);
+
+    const { rows, total } = await auditRows();
+    expect(total).toBe(2);
+    for (const workerId of ["worker-1", "worker-2"]) {
+      const { id, ...rest } = rowByWorker(rows, workerId);
+      expect(id).toMatch(AUDIT_ID_RE);
+      expect(rest).toEqual({
+        actor: { kind: "user", userId: "operator-1" },
+        action: "payoutFile.export",
+        subject: { type: "user", id: workerId },
+        object: { type: "payout", id: payout.id },
+        scopeOrganizationId: null,
+        reason: null,
+        occurredAt: new Date(PAYOUT_ROUTE_NOW.getTime()),
+      });
+    }
+    // 审计只放 ID（#27 红线）：完整账号不出现。
+    expect(JSON.stringify(rows)).not.toContain("12-3456-0000001-000");
+    expect(JSON.stringify(rows)).not.toContain("12-3456-0000002-000");
+  });
+
+  it("明细页审计 record 抛错：错误冒出（框架按 500 返回），页面数据不下发", async () => {
+    const { cookie, batchPage, payout } = await seedTwoLineBatch();
+    const recordSpy = vi
+      .spyOn(state.auditLog!, "record")
+      .mockRejectedValue(new Error("audit store down"));
+
+    await expect(
+      batchPage.loader(pageArgs(payout.id, cookie)),
+    ).rejects.toThrow("audit store down");
+    recordSpy.mockRestore();
+  });
+
+  it("CSV 审计 record 抛错：错误冒出（资源路由按 500 返回），文件不下发", async () => {
+    const { cookie, payoutCsv, payout } = await seedTwoLineBatch();
+    const recordSpy = vi
+      .spyOn(state.auditLog!, "record")
+      .mockRejectedValue(new Error("audit store down"));
+
+    await expect(
+      payoutCsv.loader(csvArgs(payout.id, cookie)),
+    ).rejects.toThrow("audit store down");
+    recordSpy.mockRestore();
   });
 });

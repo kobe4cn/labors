@@ -35,6 +35,8 @@ import { data } from "react-router";
 import type { Route } from "./+types/photos";
 
 import { requireUser } from "../auth/session.server";
+import type { AuditEntry } from "../core/audit-log";
+import { getServerAuditLog } from "../core/audit-log.server";
 import { canViewAssignmentNow } from "../core/assignment-view";
 import { beforePhotoRefsOf } from "../core/before-photos";
 import {
@@ -112,6 +114,10 @@ export async function loader({ params, request }: Route.LoaderArgs) {
   //（#2515）：按核验记录的 photo ref 查一条记录（每请求固定 1 次），
   // 证件照只给 Operator、自拍按窗口放行（规则见下面的分支注释），
   // 记录里的两项密文不下发、拒绝时也不带 workerId。
+  // 敏感读审计（#3106，ADR 0027）：只在下面 Credential 与身份核验两个
+  // 分支里给 Operator 准备条目，授权全部通过后、读存储之前统一写入；
+  // 走前面引用 / Dispute / 返修 / Job 分支放行的不是敏感读，不写。
+  let auditEntry: AuditEntry | undefined;
   if (
     referencing === undefined ||
     !(await canViewAssignmentNow(user, referencing, isOrgMember))
@@ -198,63 +204,100 @@ export async function loader({ params, request }: Route.LoaderArgs) {
               if (kind === "id") {
                 // 证件照：只给 Operator（general / finance 两档都放），
                 // Worker 本人也不给（父票 #2510 decided 第 4 条，比
-                // Credential 证件照更严的一种，放开也容易）。
+                // Credential 证件照更严的一种，放开也容易）。放行即
+                // 敏感读（#3106），含同一 kind 的工作权利证明文件。
                 if (user.role !== "operator") {
                   throw data(null, { status: 404 });
                 }
+                auditEntry = {
+                  actor: { kind: "user", userId: user.id },
+                  action: "identityPhoto.view",
+                  subject: { type: "user", id: record.workerId },
+                  object: { type: "identityVerification", id: record.id },
+                  scopeOrganizationId: null,
+                  reason: null,
+                };
+              } else if (user.role === "operator") {
+                // 自拍：Operator 一律放行（含被驳回、待审核、已被替代
+                // 的旧自拍）。Operator 的查看是敏感读（#3106），照记。
+                auditEntry = {
+                  actor: { kind: "user", userId: user.id },
+                  action: "identityPhoto.view",
+                  subject: { type: "user", id: record.workerId },
+                  object: { type: "identityVerification", id: record.id },
+                  scopeOrganizationId: null,
+                  reason: null,
+                };
               } else if (
-                user.role === "operator" ||
-                (user.role === "requester" && user.id !== record.workerId)
+                user.role === "requester" &&
+                user.id !== record.workerId
               ) {
-                // 自拍：Operator 一律放行；Requester（含 Organization
-                // 的 Member）按窗口放行。Worker 本人不行（父票 #2510
-                // decided 第 4 条），其余角色（别的 Worker）也不行。
-                if (user.role === "requester") {
-                  // 只放行当前头像（#2597）：被驳回、待审核、已被替代的
-                  // 旧自拍只给 Operator。按 ref 比、不看 record.status：
-                  // 重新提交可能复用当前头像的 ref，此时 findByPhotoRef
-                  // 返回的是新的 pending 记录，但这张仍是头像。只在
-                  // Requester 分支里查，且先于窗口判断与存储 get。
-                  const avatarRef =
-                    await getServerIdentityVerificationStore().currentAvatarRef(
-                      record.workerId,
-                    );
-                  if (ref !== avatarRef) {
-                    throw data(null, { status: 404 });
+                // 自拍给 Requester（含 Organization 的 Member）：按窗口
+                // 放行。Worker 本人不行（父票 #2510 decided 第 4 条），
+                // 其余角色（别的 Worker）也不行。Requester 的查看不是
+                // Operator 的敏感读，不写审计（#3106）。
+                // 只放行当前头像（#2597）：被驳回、待审核、已被替代的
+                // 旧自拍只给 Operator。按 ref 比、不看 record.status：
+                // 重新提交可能复用当前头像的 ref，此时 findByPhotoRef
+                // 返回的是新的 pending 记录，但这张仍是头像。只在
+                // Requester 分支里查，且先于窗口判断与存储 get。
+                const avatarRef =
+                  await getServerIdentityVerificationStore().currentAvatarRef(
+                    record.workerId,
+                  );
+                if (ref !== avatarRef) {
+                  throw data(null, { status: 404 });
+                }
+                // 复用引用扫描已取的 assignments（不额外查库）：先按
+                // workerId 内存筛，再用窗口纯函数预筛（disputed 的单
+                // 才查 Dispute 取 resolvedAt，每条最多 1 次），最后按
+                // canViewAssignmentNow 判当事人（本单 Requester /
+                // Organization 的现任 Member），命中一条就放行。
+                const now = new Date();
+                let allowed = false;
+                for (const a of assignments) {
+                  if (a.workerId !== record.workerId) continue;
+                  const dispute =
+                    a.status === "disputed"
+                      ? await getServerDisputes().get(a.id)
+                      : undefined;
+                  if (!selfieWindowOpen(a, dispute?.resolvedAt, now)) {
+                    continue;
                   }
-                  // 复用引用扫描已取的 assignments（不额外查库）：先按
-                  // workerId 内存筛，再用窗口纯函数预筛（disputed 的单
-                  // 才查 Dispute 取 resolvedAt，每条最多 1 次），最后按
-                  // canViewAssignmentNow 判当事人（本单 Requester /
-                  // Organization 的现任 Member），命中一条就放行。
-                  const now = new Date();
-                  let allowed = false;
-                  for (const a of assignments) {
-                    if (a.workerId !== record.workerId) continue;
-                    const dispute =
-                      a.status === "disputed"
-                        ? await getServerDisputes().get(a.id)
-                        : undefined;
-                    if (!selfieWindowOpen(a, dispute?.resolvedAt, now)) {
-                      continue;
-                    }
-                    if (await canViewAssignmentNow(user, a, isOrgMember)) {
-                      allowed = true;
-                      break;
-                    }
+                  if (await canViewAssignmentNow(user, a, isOrgMember)) {
+                    allowed = true;
+                    break;
                   }
-                  if (!allowed) {
-                    throw data(null, { status: 404 });
-                  }
+                }
+                if (!allowed) {
+                  throw data(null, { status: 404 });
                 }
               } else {
                 throw data(null, { status: 404 });
               }
+            } else {
+              // Operator 命中 Worker Credential 证件照（#496 授权不变，
+              // general / finance 两档都放）。敏感读审计（#3106）：对象
+              // 是该条 Credential，主体是上传照片的 Worker。
+              auditEntry = {
+                actor: { kind: "user", userId: user.id },
+                action: "credentialPhoto.view",
+                subject: { type: "user", id: credential.workerId },
+                object: { type: "credential", id: credential.id },
+                scopeOrganizationId: null,
+                reason: null,
+              };
             }
           }
         }
       }
     }
+  }
+  // 敏感读审计（#3106）：授权已过、还没碰存储，这里统一写。不
+  // try/catch：写失败让请求 500，照片不下发。授权通过后存储里读不到
+  // 文件的 404 保留这条审计（读未遂也是一次敏感读）。
+  if (auditEntry !== undefined) {
+    await getServerAuditLog().record([auditEntry]);
   }
   const photo = await getServerPhotoStore().get(ref);
   if (photo === undefined) {

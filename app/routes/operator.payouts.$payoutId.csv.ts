@@ -7,13 +7,29 @@
 // 账号：no-store，任何缓存都不存。
 import type { Route } from "./+types/operator.payouts.$payoutId.csv";
 
+import { requireOperator } from "../auth/session.server";
+import { getServerAuditLog } from "../core/audit-log.server";
 import { loadFinancePayoutBatch } from "../operator/payout-batch.server";
 import { buildPayoutCsv } from "../operator/payout-file";
+import { payoutAuditEntriesPerWorker } from "./operator.payouts.$payoutId";
 
 export async function loader({ request, params }: Route.LoaderArgs) {
   const { payout, lines } = await loadFinancePayoutBatch(
     request,
     params.payoutId,
+  );
+  // loadFinancePayoutBatch 不返回会话用户：再取一次（同一个 cookie，财务
+  // 门禁已经过了，写法同明细页 loader）。下载是敏感读（#3106，ADR 0027）：
+  // 文件带完整银行账号，按批次里的 Worker 去重各记一条；写失败让请求
+  // 失败，文件不下发。
+  const user = await requireOperator(request, "finance");
+  await getServerAuditLog().record(
+    payoutAuditEntriesPerWorker(
+      user.id,
+      payout.id,
+      lines,
+      "payoutFile.export",
+    ),
   );
   return new Response(buildPayoutCsv(payout, lines), {
     headers: {

@@ -32559,7 +32559,9 @@ test.describe.serial("主链路", () => {
       const rows = page
         .getByRole("main")
         .getByRole("row")
-        .filter({ hasText: worker.id });
+        .filter({ hasText: worker.id })
+        // 审核页取图会写敏感读审计（#3106），只数本用例的 5 条命令审计。
+        .filter({ hasNotText: /Identity photo viewed|Credential photo viewed/ });
       await expect.poll(() => rows.count()).toBe(5);
       const expected = [
         ["Retention hold cleared", `retentionHold ${worker.id}`, "—"],

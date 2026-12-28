@@ -46,7 +46,6 @@ import {
   isPayoutResultInputError,
   MAX_BANK_REFERENCE_LENGTH,
   type PayoutBatchResultCounts,
-  type RecordedPayoutLine,
 } from "../core/payout-result";
 import { readFormData } from "../form.server";
 import { t, type Lang } from "../i18n";
@@ -114,6 +113,12 @@ export async function loader({ request, params }: Route.LoaderArgs) {
   // loadFinancePayoutBatch 不返回会话用户：再取一次（同一个 cookie，财务
   // 门禁已经过了），登记记录走财务命令。查库次数固定，不逐行查。
   const user = await requireOperator(request, "finance");
+  // 打开明细页是敏感读（#3106，ADR 0027）：页面上有完整银行账号，按批次
+  // 里的 Worker 去重各记一条。门禁过了、查询之前写；写失败让请求失败，
+  // 账号不下发。
+  await getServerAuditLog().record(
+    payoutAuditEntriesPerWorker(user.id, payout.id, lines, "bankAccount.view"),
+  );
   const records = await commandsFor(
     user,
     getServerMarketplace(),
@@ -342,17 +347,21 @@ function payoutLineAuditEntry(
   };
 }
 
-/** 整批的条目按本次实际登记的行的 Worker 去重：一人一条，跳过的行不写；
- *  一行都没登记就返回 []（runAudited 对空数组不写）。 */
-function payoutBatchAuditEntries(
+/** 条目按 Worker 去重：一人一条，跳过的行不写；一行都没有就返回 []
+ *  （runAudited / record 对空数组不写）。整批登记（#3281）传本次实际
+ *  登记的行；敏感读（#3106，明细页 loader 与 CSV 路由共用，故导出）传
+ *  批次全部行，action 分别是 payoutBatch.recordResult / bankAccount.view
+ *  / payoutFile.export。只放 ID，范围平台、理由 null（#3269 decided）。 */
+export function payoutAuditEntriesPerWorker(
   operatorId: string,
   payoutId: string,
-  recordedLines: readonly RecordedPayoutLine[],
+  lines: ReadonlyArray<{ workerId: string }>,
+  action: AuditEntry["action"],
 ): AuditEntry[] {
-  return [...new Set(recordedLines.map((line) => line.workerId))].map(
+  return [...new Set(lines.map((line) => line.workerId))].map(
     (workerId) => ({
       actor: { kind: "user", userId: operatorId },
-      action: "payoutBatch.recordResult",
+      action,
       subject: { type: "user", id: workerId },
       object: { type: "payout", id: payoutId },
       scopeOrganizationId: null,
@@ -385,7 +394,12 @@ async function recordBatch(
   try {
     const { recorded, skipped } = await getServerAuditLog().runAudited(
       (detailed) =>
-        payoutBatchAuditEntries(user.id, payoutId, detailed.recordedLines),
+        payoutAuditEntriesPerWorker(
+          user.id,
+          payoutId,
+          detailed.recordedLines,
+          "payoutBatch.recordResult",
+        ),
       () =>
         commandsFor(user, getServerMarketplace()).recordPayoutBatchResult(
           payoutId,

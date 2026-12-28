@@ -20,10 +20,14 @@ import {
 } from "vitest";
 import type { Route } from "./+types/photos";
 
+import { InMemoryAuditLog } from "../core/audit-log";
 import { InMemoryDisputeStore } from "../core/dispute";
 import { FakeClock, InMemoryRepository } from "../core/fakes";
 import { PRESET_CATEGORIES, snapshotOf } from "../core/category";
-import type { InMemoryIdentityVerificationStore } from "../core/identity-verification";
+import type {
+  IdentityVerificationSubmission,
+  InMemoryIdentityVerificationStore,
+} from "../core/identity-verification";
 import {
   ID_NUMBER_ENC,
   LEGAL_NAME_ENC,
@@ -70,6 +74,9 @@ const state = vi.hoisted(() => ({
   // getServerIdentityVerificationStore 与测试共用同一个——测试用
   // store.submit 造核验记录，照片 ref 由测试先传进 PhotoStore。
   identityStore: undefined as InMemoryIdentityVerificationStore | undefined,
+  // #3106：敏感读审计走共享 InMemoryAuditLog，测试直读断言写入的记录
+  //（写法同 payout 路由测试）。
+  auditLog: undefined as InMemoryAuditLog | undefined,
 }));
 
 vi.mock("../db/repository.server", async () => {
@@ -86,6 +93,17 @@ vi.mock("../db/repository.server", async () => {
 // 挂到 state——vi.mock 工厂的结果跨 resetModules 缓存，不能在工厂体里
 // 建；由 getServerDisputes() 首次调用建，beforeEach 清掉即与 repo 同轮
 // 换新。
+// 敏感读审计（#3106）：photos loader 写审计走共享 InMemoryAuditLog
+//（写法同 operator.workers.test.ts）。不 mock 时 audit-log.server 会去
+// 拿 getServerPool（repository.server 的 mock 没有它），一导入就坏。
+vi.mock("../core/audit-log.server", async () => {
+  const { InMemoryAuditLog } = await import("../core/audit-log");
+  return {
+    getServerAuditLog: () =>
+      (state.auditLog ??= new InMemoryAuditLog({ now: () => NOW })),
+  };
+});
+
 vi.mock("../core/marketplace.server", async () => {
   const { createDisputes } = await import("../core/dispute");
   const { InMemoryDisputeStore } = await import("../core/dispute");
@@ -159,6 +177,8 @@ async function loadRoutes() {
   // 取被 mock 的 marketplace.server（photos loader 的 Dispute 分支用同一
   // 份单例）：seedDisputePhoto 先调它把 Dispute store 物化出来。
   const marketplace = await import("../core/marketplace.server");
+  // 审计单例物化用（record 抛错的用例先取它再 spy）。
+  const auditLog = await import("../core/audit-log.server");
   return {
     loader: photos.loader,
     commitLogin,
@@ -168,6 +188,7 @@ async function loadRoutes() {
     getServerWarrantyClaimStore: marketplace.getServerWarrantyClaimStore,
     getServerIdentityVerificationStore:
       marketplace.getServerIdentityVerificationStore,
+    getServerAuditLog: auditLog.getServerAuditLog,
   };
 }
 
@@ -218,6 +239,15 @@ async function catchStatusFor(
     caught = error;
   }
   return (caught as { init?: ResponseInit } | undefined)?.init?.status;
+}
+
+/** 共享 InMemoryAuditLog 里的全部记录（审计断言直读，不算查库；写法同
+ *  operator.payouts.$payoutId.test.ts 的 auditRows）。不写审计的路径不会
+ *  懒创建单例，这里先物化再读。 */
+async function auditRows() {
+  const { getServerAuditLog } = await import("../core/audit-log.server");
+  getServerAuditLog();
+  return state.auditLog!.list({}, { page: 1, pageSize: 100 });
 }
 
 /**
@@ -337,6 +367,7 @@ beforeEach(async () => {
   state.disputeStore = undefined;
   state.warrantyClaimStore = undefined;
   state.identityStore = undefined;
+  state.auditLog = undefined;
   for (const user of TEST_USERS) {
     await state.repo.createUser(user);
   }
@@ -468,6 +499,9 @@ describe("/photos/:ref loader：当事人授权（决定 B1）", () => {
     const response = await routes.loader(loadPhoto(ref, cookie));
 
     expect(response.status).toBe(200);
+    // Assignment 引用的照片不是敏感读（#3106）：Operator 走引用分支
+    // 放行，不写审计。
+    expect((await auditRows()).total).toBe(0);
   });
 
   it("Operator（beforePhotoRefs 引用，#407 合并读取）：200", async () => {
@@ -970,6 +1004,9 @@ describe("/photos/:ref loader：Organization 的 Member", () => {
       expect(
         (await routes.loader(loadPhoto(ref, cookie, ".data"))).status,
       ).toBe(200);
+      // Dispute 说明照片不是敏感读（#3106）：走 Dispute 分支放行，
+      // 不写审计。
+      expect((await auditRows()).total).toBe(0);
     },
   );
 
@@ -2009,6 +2046,401 @@ describe("/photos/:ref loader：身份核验自拍", () => {
         }
       },
     );
+  });
+});
+
+// 敏感读审计（#3106，ADR 0027）：Operator 经 /photos/:ref 查看身份核验
+// 证件照（含工作权利证明，同一 kind "id"）、自拍与 Worker Credential
+// 证件照时各记一条；Worker 本人与 Requester 的查看不是 Operator 的
+// 敏感读，不记。写入在授权通过之后、读存储之前：审计写失败整个请求
+// 500，照片不下发；授权通过后存储里没有文件的 404 也保留这条审计。
+describe("/photos/:ref loader：敏感读审计（#3106，ADR 0027）", () => {
+  const OPERATORS = [
+    { viewerLabel: "Operator general", userId: "operator-general" },
+    { viewerLabel: "Operator finance", userId: "operator-finance" },
+  ] as const;
+
+  /** 存一张真 PNG 进照片库，返回 ref。 */
+  function putPhoto(): Promise<string> {
+    return routes!.getServerPhotoStore().put(PNG_BYTES, "image/png");
+  }
+
+  /** worker-1 的一条核验记录（缺省 pending，Operator 查看不要求已审核）：
+   *  idPhotoRef / selfieRef 必传，其余字段按用例覆盖。 */
+  async function seedIdentityVerification(
+    overrides: Partial<IdentityVerificationSubmission> & {
+      idPhotoRef: string;
+      selfieRef: string;
+    },
+  ): Promise<string> {
+    const submitted = await routes!
+      .getServerIdentityVerificationStore()
+      .submit({
+        id: "iv-audit-1",
+        workerId: "worker-1",
+        documentType: "nz_driver_licence",
+        expiresOn: "2030-01-01",
+        submittedAt: NOW,
+        ...overrides,
+      });
+    if (!submitted.ok) {
+      throw new Error("seedIdentityVerification: submit failed");
+    }
+    return "iv-audit-1";
+  }
+
+  /** worker-1 的一条 pending Credential（photoRef 用传入的 ref）。 */
+  async function seedCredentialPhoto(photoRef: string): Promise<void> {
+    await state.repo!.createWorkerCredential({
+      id: "wc-audit-1",
+      workerId: "worker-1",
+      typeId: "electrician",
+      licenceNumber: "EW-1234",
+      photoRef,
+      status: "pending",
+      submittedAt: NOW,
+    });
+  }
+
+  /** Requester 只能看当前头像：核验记录 review 成 verified。 */
+  async function reviewVerified(id: string): Promise<void> {
+    const reviewed = await routes!
+      .getServerIdentityVerificationStore()
+      .review(id, {
+        verified: true,
+        reviewerId: "operator-general",
+        at: NOW,
+        legalNameEnc: LEGAL_NAME_ENC,
+        idNumberEnc: ID_NUMBER_ENC,
+      });
+    if (!reviewed.ok) {
+      throw new Error("reviewVerified: review failed");
+    }
+  }
+
+  /** worker-1 × requester-1 的一条 grabbed Assignment（不引用任何照片
+   *  ref，自拍授权走身份核验分支 + selfieWindowOpen）。 */
+  async function seedGrabbedAssignment(): Promise<void> {
+    const repo = state.repo!;
+    const job = await repo.saveJob({
+      requesterId: "requester-1",
+      title: "Fridge move",
+      description: { text: "Move the fridge downstairs", lang: "en" },
+      price: 12000,
+      timeWindow: {
+        start: new Date("2027-01-08T20:00:00Z"),
+        end: new Date("2027-01-08T22:00:00Z"),
+      },
+      status: "open",
+      publishedAt: NOW,
+    });
+    const claimed = await repo.claimJob(job.id, "worker-1", NOW);
+    if (claimed === undefined) {
+      throw new Error("seedGrabbedAssignment: claimJob failed");
+    }
+    const saved = await repo.transitionAssignment(
+      { ...claimed, status: "grabbed" },
+      {
+        status: "grabbed",
+        rejections: 0,
+        variations: 0,
+        variationPending: false,
+        disputed: false,
+      },
+    );
+    if (saved === undefined) {
+      throw new Error("seedGrabbedAssignment: transitionAssignment failed");
+    }
+  }
+
+  function loginAs(userId: string): Promise<string> {
+    return routes!.commitLogin(new Request("http://x/"), userId);
+  }
+
+  it.each(OPERATORS)(
+    "$viewerLabel 读身份核验证件照：写一条 identityPhoto.view，动作、对象、主体、actor 逐字段核对",
+    async ({ userId }) => {
+      stubS3Env();
+      routes = await loadRoutes();
+      const idRef = await putPhoto();
+      const recordId = await seedIdentityVerification({
+        idPhotoRef: idRef,
+        selfieRef: await putPhoto(),
+      });
+      const cookie = await loginAs(userId);
+
+      const response = await routes.loader(loadPhoto(idRef, cookie));
+
+      expect(response.status).toBe(200);
+      const { rows } = await auditRows();
+      expect(rows).toHaveLength(1);
+      expect(rows[0]).toEqual({
+        id: expect.any(String),
+        actor: { kind: "user", userId },
+        action: "identityPhoto.view",
+        subject: { type: "user", id: "worker-1" },
+        object: { type: "identityVerification", id: recordId },
+        scopeOrganizationId: null,
+        reason: null,
+        occurredAt: NOW,
+      });
+    },
+  );
+
+  it.each(OPERATORS)(
+    "$viewerLabel 读工作权利证明文件：同样写一条 identityPhoto.view（kind 同为 id）",
+    async ({ userId }) => {
+      stubS3Env();
+      routes = await loadRoutes();
+      const proofRef = await putPhoto();
+      const recordId = await seedIdentityVerification({
+        idPhotoRef: randomUUID(),
+        selfieRef: randomUUID(),
+        documentType: "passport",
+        workRightsType: "citizen",
+        passportCountry: "nz",
+        workRightsProofRef: proofRef,
+      });
+      const cookie = await loginAs(userId);
+
+      const response = await routes.loader(loadPhoto(proofRef, cookie));
+
+      expect(response.status).toBe(200);
+      const { rows } = await auditRows();
+      expect(rows).toHaveLength(1);
+      expect(rows[0]).toEqual({
+        id: expect.any(String),
+        actor: { kind: "user", userId },
+        action: "identityPhoto.view",
+        subject: { type: "user", id: "worker-1" },
+        object: { type: "identityVerification", id: recordId },
+        scopeOrganizationId: null,
+        reason: null,
+        occurredAt: NOW,
+      });
+    },
+  );
+
+  it.each(OPERATORS)(
+    "$viewerLabel 读自拍：写一条 identityPhoto.view",
+    async ({ userId }) => {
+      stubS3Env();
+      routes = await loadRoutes();
+      const selfieRef = await putPhoto();
+      const recordId = await seedIdentityVerification({
+        idPhotoRef: randomUUID(),
+        selfieRef,
+      });
+      const cookie = await loginAs(userId);
+
+      const response = await routes.loader(loadPhoto(selfieRef, cookie));
+
+      expect(response.status).toBe(200);
+      const { rows } = await auditRows();
+      expect(rows).toHaveLength(1);
+      expect(rows[0]).toEqual({
+        id: expect.any(String),
+        actor: { kind: "user", userId },
+        action: "identityPhoto.view",
+        subject: { type: "user", id: "worker-1" },
+        object: { type: "identityVerification", id: recordId },
+        scopeOrganizationId: null,
+        reason: null,
+        occurredAt: NOW,
+      });
+    },
+  );
+
+  it.each(OPERATORS)(
+    "$viewerLabel 读 Worker Credential 证件照：写一条 credentialPhoto.view，对象是该条 Credential",
+    async ({ userId }) => {
+      stubS3Env();
+      routes = await loadRoutes();
+      const ref = await putPhoto();
+      await seedCredentialPhoto(ref);
+      const cookie = await loginAs(userId);
+
+      const response = await routes.loader(loadPhoto(ref, cookie));
+
+      expect(response.status).toBe(200);
+      const { rows } = await auditRows();
+      expect(rows).toHaveLength(1);
+      expect(rows[0]).toEqual({
+        id: expect.any(String),
+        actor: { kind: "user", userId },
+        action: "credentialPhoto.view",
+        subject: { type: "user", id: "worker-1" },
+        object: { type: "credential", id: "wc-audit-1" },
+        scopeOrganizationId: null,
+        reason: null,
+        occurredAt: NOW,
+      });
+    },
+  );
+
+  it("Operator 用 .data 请求读 Credential 证件照：同样写一条（每次取图都记）", async () => {
+    stubS3Env();
+    routes = await loadRoutes();
+    const ref = await putPhoto();
+    await seedCredentialPhoto(ref);
+    const cookie = await loginAs("operator-general");
+
+    const response = await routes.loader(loadPhoto(ref, cookie, ".data"));
+
+    expect(response.status).toBe(200);
+    const { rows } = await auditRows();
+    expect(rows).toHaveLength(1);
+    expect(rows[0]).toMatchObject({
+      action: "credentialPhoto.view",
+      object: { type: "credential", id: "wc-audit-1" },
+    });
+  });
+
+  it.each([
+    { viewerLabel: "Worker 本人取自拍", userId: "worker-1" },
+    { viewerLabel: "别的 Worker 取证件照", userId: "worker-2" },
+    { viewerLabel: "Requester 取证件照", userId: "requester-1" },
+  ] as const)(
+    "$viewerLabel：404，不写审计（不是 Operator 的敏感读）",
+    async ({ userId }) => {
+      stubS3Env();
+      routes = await loadRoutes();
+      const selfieRef = await putPhoto();
+      await seedIdentityVerification({
+        idPhotoRef: randomUUID(),
+        selfieRef,
+      });
+      const cookie = await loginAs(userId);
+
+      expect(await catchStatus(routes, selfieRef, cookie)).toBe(404);
+      expect(await catchStatus(routes, randomUUID(), cookie)).toBe(404);
+      expect((await auditRows()).total).toBe(0);
+    },
+  );
+
+  it("Requester 取窗口内本单自拍：200，不写审计", async () => {
+    stubS3Env();
+    routes = await loadRoutes();
+    const selfieRef = await putPhoto();
+    const recordId = await seedIdentityVerification({
+      idPhotoRef: randomUUID(),
+      selfieRef,
+    });
+    await reviewVerified(recordId);
+    await seedGrabbedAssignment();
+    const cookie = await loginAs("requester-1");
+
+    const response = await routes.loader(loadPhoto(selfieRef, cookie));
+
+    expect(response.status).toBe(200);
+    expect((await auditRows()).total).toBe(0);
+  });
+
+  it("Operator 取 Assignment 引用、Dispute 说明等其他照片：不写审计（只有 Credential 与身份核验两个分支是敏感读）", async () => {
+    stubS3Env();
+    routes = await loadRoutes();
+    // Assignment 引用的照片（evidence.photoRefs）：Operator 经引用分支
+    // 放行，在 Credential 分支之前，不写审计。
+    const ref = await putPhoto();
+    const repo = state.repo!;
+    const job = await repo.saveJob({
+      requesterId: "requester-1",
+      title: "Fridge move",
+      description: { text: "Move the fridge downstairs", lang: "en" },
+      price: 12000,
+      timeWindow: {
+        start: new Date("2027-01-08T20:00:00Z"),
+        end: new Date("2027-01-08T22:00:00Z"),
+      },
+      status: "open",
+      publishedAt: NOW,
+    });
+    const claimed = await repo.claimJob(job.id, "worker-1", NOW);
+    if (claimed === undefined) {
+      throw new Error("operatorOtherPhotos: claimJob failed");
+    }
+    const saved = await repo.transitionAssignment(
+      {
+        ...claimed,
+        status: "evidenceSubmitted",
+        evidence: {
+          photoRefs: [ref],
+          note: { text: "done", lang: "en" },
+          submittedAt: NOW,
+        },
+      },
+      {
+        status: "grabbed",
+        rejections: 0,
+        variations: 0,
+        variationPending: false,
+        disputed: false,
+      },
+    );
+    if (saved === undefined) {
+      throw new Error("operatorOtherPhotos: transitionAssignment failed");
+    }
+    const cookie = await loginAs("operator-general");
+
+    const response = await routes.loader(loadPhoto(ref, cookie));
+
+    expect(response.status).toBe(200);
+    expect((await auditRows()).total).toBe(0);
+  });
+
+  it("不存在的 ref（Operator）：404，不写审计（授权阶段查不到 ref 不记）", async () => {
+    stubS3Env();
+    routes = await loadRoutes();
+    const cookie = await loginAs("operator-general");
+
+    expect(await catchStatus(routes, randomUUID(), cookie)).toBe(404);
+    expect((await auditRows()).total).toBe(0);
+  });
+
+  it("授权通过后存储里没有文件：404，审计已写且保留", async () => {
+    stubS3Env();
+    routes = await loadRoutes();
+    // idPhotoRef 用合法形状但不入存储的 ref：授权按核验记录放行，
+    // 存储里读不到才 404——审计在读存储之前已落一条。
+    const missingRef = randomUUID();
+    await seedIdentityVerification({
+      idPhotoRef: missingRef,
+      selfieRef: randomUUID(),
+    });
+    const cookie = await loginAs("operator-general");
+
+    expect(await catchStatus(routes, missingRef, cookie)).toBe(404);
+    const { rows } = await auditRows();
+    expect(rows).toHaveLength(1);
+    expect(rows[0]).toMatchObject({
+      action: "identityPhoto.view",
+      object: { type: "identityVerification", id: "iv-audit-1" },
+    });
+  });
+
+  it("审计写失败：错误冒出（资源路由按 500 返回），存储的 get 没被调用，照片不下发", async () => {
+    stubS3Env();
+    routes = await loadRoutes();
+    const idRef = await putPhoto();
+    await seedIdentityVerification({
+      idPhotoRef: idRef,
+      selfieRef: randomUUID(),
+    });
+    const cookie = await loginAs("operator-general");
+    // 先物化审计单例再注入 reject：loader 拿到的是同一个实例。
+    const log = routes.getServerAuditLog();
+    const recordSpy = vi.spyOn(log, "record").mockRejectedValue(
+      new Error("audit down"),
+    );
+    const getSpy = vi.spyOn(routes.getServerPhotoStore(), "get");
+
+    // 不 try/catch 吞错：审计挂了请求就失败（photos 是资源路由，框架把
+    // 冒出的错误按 500 返回），照片字节不下发。
+    await expect(routes.loader(loadPhoto(idRef, cookie))).rejects.toThrow(
+      "audit down",
+    );
+    expect(recordSpy).toHaveBeenCalledTimes(1);
+    expect(getSpy).not.toHaveBeenCalled();
   });
 });
 
