@@ -20,14 +20,17 @@ import type { Route } from "./+types/operator.categories.$categoryId";
 
 import { requireOperator } from "../auth/session.server";
 import { effectivePaymentFeeRateOf } from "../core/category";
+import { diffCategoryFees } from "../core/category-fee-changes";
 import { effectiveFeeRates } from "../core/fee-rates";
 import { noShowGraceMinutesOf } from "../core/no-show";
+import type { CategoryFeeField, CategoryFeeValue } from "../core/ports";
 import { getServerRepository } from "../db/repository.server";
 import { readFormData } from "../form.server";
 import { formResultOf } from "../form-result";
 import { rejectCrossSitePost } from "../http.server";
 import { categoryDisplayName, t } from "../i18n";
 import type { Lang } from "../i18n";
+import { formatDateTime } from "../i18n/datetime";
 import { getLang } from "../i18n/lang.server";
 import { bpsToInput, centsToInput } from "../i18n/money";
 import { formatServiceFeeRate } from "../i18n/service-fee-format";
@@ -40,11 +43,79 @@ import {
   type CategoryField,
   type CategoryPaymentFeeField,
 } from "../operator/category-form";
+import { loadUserNames } from "../operator/user-names";
 import { Button } from "../ui/button";
 import { Card, CardTitle } from "../ui/card";
+import { DataTable } from "../ui/data-table";
 import { Field, Input, Select } from "../ui/field";
 import { MoneyInput } from "../ui/money-input";
 import { PageHeader } from "../ui/page-header";
+
+/**
+ * 费率修改记录的展示行（#3054，ADR 0033）：时间、项目、旧值 → 新值、
+ * 操作人都在 loader 里格式化成串下发（展示值下发，同费率排期表
+ * viewRow 的口径——页面与日志只显示名字与展示值，不透出内部 id）。
+ */
+type FeeChangeViewRow = {
+  seq: number;
+  at: string;
+  field: string;
+  change: string;
+  operator: string;
+};
+
+/** 一个费率值的展示串（#3054）：off 整句、custom 前缀 + 费率、global 跟随。 */
+function feeChangeValueText(lang: Lang, value: CategoryFeeValue): string {
+  switch (value.mode) {
+    case "off":
+      return t(lang, "operator.categoryEdit.feeHistory.value.off");
+    case "custom":
+      return `${t(lang, "operator.categoryEdit.feeHistory.value.customPrefix")}${formatServiceFeeRate(
+        { bps: value.bps ?? 0, fixed: value.fixed ?? 0 },
+        lang,
+      )}`;
+    default:
+      return t(lang, "operator.categoryEdit.feeHistory.value.global");
+  }
+}
+
+/**
+ * 一个 Category 的费率修改记录展示行（#3054）：按 seq 倒序（最新的在
+ * 最上）——存储层按 seq 升序返回，同刻并列时只有 seq 能分先后，不能
+ * 按 at 排。操作人名字一次批量取（0 条也照常调用，调用表不随记录
+ * 条数变，#1396 先例）。
+ */
+async function feeChangeRows(
+  repo: ReturnType<typeof getServerRepository>,
+  categoryId: string,
+  lang: Lang,
+): Promise<FeeChangeViewRow[]> {
+  const changes = await repo.listCategoryFeeChanges(categoryId);
+  const nameOf = await loadUserNames(
+    repo,
+    changes.map((change) => change.operatorId),
+    lang,
+  );
+  const fieldText = (field: CategoryFeeField): string =>
+    t(
+      lang,
+      field === "service_fee"
+        ? "operator.categoryEdit.field.serviceFee"
+        : "operator.categoryEdit.field.paymentFee",
+    );
+  return [...changes]
+    .sort((a, b) => b.seq - a.seq)
+    .map((change) => ({
+      seq: change.seq,
+      at: formatDateTime(change.at, lang),
+      field: fieldText(change.field),
+      change: `${feeChangeValueText(lang, change.oldValue)} → ${feeChangeValueText(
+        lang,
+        change.newValue,
+      )}`,
+      operator: nameOf(change.operatorId),
+    }));
+}
 
 export async function loader({ request, params }: Route.LoaderArgs) {
   // 布局 loader 与页面 loader 并行跑，本页必须自己挡（app/routes.ts 注释）。
@@ -80,6 +151,12 @@ export async function loader({ request, params }: Route.LoaderArgs) {
       name: type.names[lang === "en" ? "en" : "zh-CN"],
       active: type.active,
     }));
+  // 费率修改记录（#3054，ADR 0033）：只财务可见（口径同费率排期表——
+  // 只 finance 可进），普通运营不查也不下发，页面不渲染这一节；不是
+  // 只靠前端隐藏。
+  const feeChanges = isFinance
+    ? await feeChangeRows(repo, category.id, lang)
+    : undefined;
   return {
     lang,
     id: category.id,
@@ -101,6 +178,9 @@ export async function loader({ request, params }: Route.LoaderArgs) {
     // 键，新建页复用（#364），本票不给它加键。
     requiredCredential: category.requiredCredential ?? "",
     credentialTypes,
+    // 费率修改记录（#3054）：只财务的数据带这个键（普通运营不带键，
+    // 页面按键存在与否渲染）。
+    ...(feeChanges === undefined ? {} : { feeChanges }),
     values: {
       callOutFee: centsToInput(category.callOutFee),
       minPhotos: String(category.minPhotos),
@@ -245,7 +325,7 @@ export async function action({ request, params }: Route.ActionArgs) {
   // requiredCredential 值 undefined（「不要求」）时不带键——saveCategory
   // 整体覆盖，正好把存量清掉。feeFollowsGlobal 同理只在 true 时带键
   // （#2935）：不带键 = 单独设置，漏带就会把「跟随全局」保存成单独设置。
-  await repo.saveCategory({
+  const next = {
     ...parsed.params,
     id: existing.id,
     sortOrder: existing.sortOrder,
@@ -264,7 +344,13 @@ export async function action({ request, params }: Route.ActionArgs) {
     ...(parsed.paymentFeeRate === undefined
       ? {}
       : { paymentFeeRate: parsed.paymentFeeRate }),
-  });
+  };
+  // 费率修改记录（#3054，ADR 0033）：保存前后的 Category 在这里比对，
+  // 与保存同一事务落行（changes 为空时等同 saveCategory）；普通运营已被
+  // 上面的 403 挡住（费率字段一律 403），走到这里的保存只有财务可能带
+  // 费率变化。停用 / 启用分支不动——只记费率变更。
+  const feeChanges = diffCategoryFees(existing, next, user.id);
+  await repo.saveCategoryWithFeeChanges(next, feeChanges);
   return redirect("/operator/categories");
 }
 
@@ -280,6 +366,7 @@ function errorText(lang: Lang, code: CategoryErrorCode): string {
 }
 
 export default function OperatorCategoryEditPage() {
+  const loaderData = useLoaderData<typeof loader>();
   const {
     lang,
     name,
@@ -294,7 +381,11 @@ export default function OperatorCategoryEditPage() {
     values,
     requiredCredential,
     credentialTypes,
-  } = useLoaderData<typeof loader>();
+  } = loaderData;
+  // 费率修改记录（#3054）：只有财务的 loader 数据带这个键——普通运营
+  // 连数据都没有，页面按键存在与否渲染这一节。
+  const feeChanges =
+    "feeChanges" in loaderData ? loaderData.feeChanges : undefined;
   const actionData = useActionData<typeof action>();
   const navigation = useNavigation();
   const submitting =
@@ -701,6 +792,55 @@ export default function OperatorCategoryEditPage() {
           </div>
         </Card>
       </Form>
+      {/* 费率修改记录（#3054，ADR 0033）：只财务可见（loader 只在 finance
+          时下发 feeChanges）。只读展示，没有编辑 / 删除入口——记录只追加
+          （迁移触发器拒 DELETE / UPDATE），停用 / 启用与只改名称不产生
+          记录。 */}
+      {feeChanges !== undefined && (
+        <Card>
+          <CardTitle>
+            {t(lang, "operator.categoryEdit.feeHistory.title")}
+          </CardTitle>
+          <div className="mt-4">
+            <DataTable
+              columns={[
+                {
+                  key: "at",
+                  header: t(lang, "operator.categoryEdit.feeHistory.column.at"),
+                  render: (row) => row.at,
+                },
+                {
+                  key: "field",
+                  header: t(
+                    lang,
+                    "operator.categoryEdit.feeHistory.column.field",
+                  ),
+                  render: (row) => row.field,
+                },
+                {
+                  key: "change",
+                  header: t(
+                    lang,
+                    "operator.categoryEdit.feeHistory.column.change",
+                  ),
+                  render: (row) => row.change,
+                },
+                {
+                  key: "operator",
+                  header: t(
+                    lang,
+                    "operator.categoryEdit.feeHistory.column.operator",
+                  ),
+                  render: (row) => row.operator,
+                },
+              ]}
+              rows={feeChanges}
+              getRowKey={(row) => String(row.seq)}
+              empty={t(lang, "operator.categoryEdit.feeHistory.empty")}
+            />
+          </div>
+        </Card>
+      )}
     </div>
   );
 }

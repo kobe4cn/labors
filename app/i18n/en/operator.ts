@@ -94,6 +94,20 @@ export default {
   "operator.categoryEdit.requiredCredential.inactiveSuffix": " (inactive)",
   "operator.categoryEdit.error.requiredCredential":
     "Choose a credential type from the list.",
+  // 费率修改记录（#3054，ADR 0033）：编辑页底部的只读历史，只财务可见
+  // （loader 只在 finance 时下发 feeChanges）。值写法与支付手续费只读
+  // 文案一致，但键另建——旧值也可能是平台服务费，语义是「这一项改前 /
+  // 改后的值」，不复用 readonly 的键。
+  "operator.categoryEdit.feeHistory.title": "Fee change history",
+  "operator.categoryEdit.feeHistory.empty": "No changes yet.",
+  "operator.categoryEdit.feeHistory.column.at": "Time",
+  "operator.categoryEdit.feeHistory.column.field": "Item",
+  "operator.categoryEdit.feeHistory.column.change": "Old → new",
+  "operator.categoryEdit.feeHistory.column.operator": "Changed by",
+  "operator.categoryEdit.feeHistory.value.global": "Follows global",
+  "operator.categoryEdit.feeHistory.value.customPrefix": "Custom: ",
+  "operator.categoryEdit.feeHistory.value.off":
+    "Not charged (covered by the platform)",
   // Category 新增页（#364）。参数字段的标签和错误码复用
   // operator.categoryEdit.*，这里只有标识部分（id / 名称）的键。
   "operator.categoryNew.metaTitle": "New category · Worko",
