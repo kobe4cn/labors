@@ -201,3 +201,61 @@ describe("确认裁决按钮的忙碌态", () => {
     ]);
   });
 });
+
+// 驳回按钮的忙碌态（#3186）：同确认按钮，loading 只跟 intent=rejectVerdict
+// 的提交走——确认表单提交或普通导航转页时，驳回按钮不转圈也不禁用。
+describe("驳回按钮的忙碌态", () => {
+  it("驳回提交中（intent=rejectVerdict）：驳回按钮转圈并禁用，读屏文案 Rejecting…，确认按钮不转圈", () => {
+    const form = new FormData();
+    form.set("intent", "rejectVerdict");
+    navigationState.state = "submitting";
+    navigationState.formData = form;
+
+    const html = renderPage();
+
+    expect(buttons(html)).toEqual([
+      { text: "Confirm ruling", disabled: false, loading: false },
+      {
+        text: "Reject and return for resubmission",
+        disabled: true,
+        loading: true,
+      },
+    ]);
+    expect(html.match(/<span class="sr-only">(.*?)<\/span>/g)).toEqual([
+      '<span class="sr-only">Rejecting…</span>',
+    ]);
+  });
+
+  it("确认提交中（intent=confirmVerdict）：驳回按钮不转圈也不禁用", () => {
+    const form = new FormData();
+    form.set("intent", "confirmVerdict");
+    navigationState.state = "submitting";
+    navigationState.formData = form;
+
+    const html = renderPage();
+
+    expect(buttons(html)[1]).toEqual({
+      text: "Reject and return for resubmission",
+      disabled: false,
+      loading: false,
+    });
+    expect(html).not.toContain("Rejecting…");
+  });
+
+  it("导航 loading（没有表单在提交）：确认、驳回两个按钮都不转圈", () => {
+    navigationState.state = "loading";
+    navigationState.formData = undefined;
+
+    const html = renderPage();
+
+    expect(buttons(html)).toEqual([
+      { text: "Confirm ruling", disabled: false, loading: false },
+      {
+        text: "Reject and return for resubmission",
+        disabled: false,
+        loading: false,
+      },
+    ]);
+    expect(html).not.toContain('class="sr-only"');
+  });
+});
