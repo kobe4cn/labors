@@ -683,11 +683,16 @@ export interface Commands {
    * #2138）：确认即结案。驳回只写 confirmedBy / resolvedAt；退款在同一
    * 原子写入里把 Claim 改成 guaranteed、写两条 Guarantee 账（GUARANTEE →
    * REQUESTER、RECOVERY:<worker> → GUARANTEE）。只有财务能调（ADR
-   * 0006）；四眼原则在 core 门面与存储层自己判断，同一人（含提交人不明
+   * 0006）；四眼原则与防 ABA 的 expectedSubmittedAt（#3185 2/2，页面
+   * 读到的那次提交）在 core 门面与存储层自己判断，同一人（含提交人不明
    * 的记录）确认抛 core 的 DisputeSelfConfirmationError 原样透传，没提交
-   * / 已结案抛 WarrantyDisputeConfirmStateError 原样透传。
+   * / 已结案 / 提交时刻对不上抛 WarrantyDisputeConfirmStateError 原样
+   * 透传。
    */
-  confirmWarrantyDisputeVerdict(claimId: string): Promise<WarrantyDispute>;
+  confirmWarrantyDisputeVerdict(
+    claimId: string,
+    expectedSubmittedAt: Date,
+  ): Promise<WarrantyDispute>;
   /**
    * 财务 Operator 驳回质保期 Dispute 已提交、未结案的裁决（#3122 拆
    * 1/3，#1337 同一条线；入口是证据页）：驳回即清裁决四列，Dispute 回
@@ -2381,15 +2386,20 @@ export function commandsFor(
       }
       return facade.submitDisputeVerdict(user.id, claimId, { kind, amount });
     },
-    async confirmWarrantyDisputeVerdict(claimId) {
+    async confirmWarrantyDisputeVerdict(claimId, expectedSubmittedAt) {
       // 只有财务能确认（确认即结案，归财务，ADR 0006）：先挡角色 / 权限，
       // 再看 warrantyClaims 有没有接，最后进 core。四眼原则（#1512，
-      // #1608：确认人不能是提交人）在 core 的门面和存储层自己判断，这
-      // 层不读记录、不重复检查；DisputeSelfConfirmationError /
+      // #1608：确认人不能是提交人）与防 ABA 的 expectedSubmittedAt
+      //（#3185 2/2，页面读到的那次提交）在 core 的门面和存储层自己判断，
+      // 这层不读记录、不重复检查；DisputeSelfConfirmationError /
       // WarrantyDisputeConfirmStateError 原样抛出（#1338 的路由按
       // error.name 映射 403 / 状态提示）。
       denyIfNotFinance();
-      return denyIfNoWarrantyClaims().confirmDisputeVerdict(user.id, claimId);
+      return denyIfNoWarrantyClaims().confirmDisputeVerdict(
+        user.id,
+        claimId,
+        expectedSubmittedAt,
+      );
     },
     async rejectWarrantyDisputeVerdict(claimId, expectedSubmittedAt) {
       // 只有财务能驳回（#3122 拆 1/3，ADR 0006：驳回与确认同属四眼决定，

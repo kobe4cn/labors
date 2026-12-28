@@ -1341,6 +1341,14 @@ describe("质保期 Dispute 财务确认（驳回 / 退款裁决结案，四眼�
     return ctx;
   }
 
+  /** 已提交裁决的提交时刻（confirm 的 expectedSubmittedAt 参数，#3185 2/2）。 */
+  function verdictSubmittedAt(dispute: WarrantyDispute): Date {
+    if (dispute.submittedAt === undefined) {
+      throw new Error("setup: verdict not submitted");
+    }
+    return dispute.submittedAt;
+  }
+
   it("另一位 Operator 确认驳回裁决：只写 confirmedBy / resolvedAt；Claim 状态、Assignment 状态、账本分录、Recovery 事件都不变（验收标准 1）", async () => {
     const ctx = await rejectedVerdictCtx();
     const claimBefore = await ctx.store.get(ctx.raised.id);
@@ -1351,6 +1359,7 @@ describe("质保期 Dispute 财务确认（驳回 / 退款裁决结案，四眼�
     const confirmed = await ctx.claims.confirmDisputeVerdict(
       "operator-2",
       ctx.raised.id,
+      verdictSubmittedAt(ctx.submitted),
     );
 
     expect(confirmed.submittedBy).toBe("operator-1");
@@ -1377,7 +1386,7 @@ describe("质保期 Dispute 财务确认（驳回 / 退款裁决结案，四眼�
       ctx.claims.assignRepair("operator-1", ctx.raised.id, "w2", "80.00"),
     ).rejects.toThrow(WarrantyClaimStateError);
 
-    await ctx.claims.confirmDisputeVerdict("operator-2", ctx.raised.id);
+    await ctx.claims.confirmDisputeVerdict("operator-2", ctx.raised.id, verdictSubmittedAt(ctx.submitted));
 
     const reassigned = await ctx.claims.assignRepair(
       "operator-1",
@@ -1396,7 +1405,7 @@ describe("质保期 Dispute 财务确认（驳回 / 退款裁决结案，四眼�
     const ledgerBefore = await ctx.repo.listLedgerEntries();
 
     await expect(
-      ctx.claims.confirmDisputeVerdict("operator-2", ctx.raised.id),
+      ctx.claims.confirmDisputeVerdict("operator-2", ctx.raised.id, ctx.clock.now()),
     ).rejects.toThrow(WarrantyDisputeConfirmStateError);
     const dispute = await ctx.store.getDisputeByClaim(ctx.raised.id);
     expect(dispute?.submittedAt).toBeUndefined();
@@ -1409,10 +1418,15 @@ describe("质保期 Dispute 财务确认（驳回 / 退款裁决结案，四眼�
     const confirmed = await ctx.claims.confirmDisputeVerdict(
       "operator-2",
       ctx.raised.id,
+      verdictSubmittedAt(ctx.submitted),
     );
 
     await expect(
-      ctx.claims.confirmDisputeVerdict("operator-3", ctx.raised.id),
+      ctx.claims.confirmDisputeVerdict(
+        "operator-3",
+        ctx.raised.id,
+        verdictSubmittedAt(ctx.submitted),
+      ),
     ).rejects.toThrow(WarrantyDisputeConfirmStateError);
     expect(await ctx.store.getDisputeByClaim(ctx.raised.id)).toEqual(confirmed);
   });
@@ -1470,10 +1484,42 @@ describe("质保期 Dispute 财务确认（驳回 / 退款裁决结案，四眼�
     const confirmed = await ctx.claims.confirmDisputeVerdict(
       "operator-3",
       ctx.raised.id,
+      verdictSubmittedAt(resubmitted),
     );
     expect(confirmed.submittedBy).toBe("operator-1");
     expect(confirmed.confirmedBy).toBe("operator-3");
     expect(confirmed.resolvedAt).toEqual(ctx.clock.now());
+  });
+
+  it("读到的提交已被驳回并重新提交（expectedSubmittedAt 对不上）：旧请求确认被拒，新裁决保留、Claim 状态与账本不变（验收标准 1，防 ABA，#3185 2/2）", async () => {
+    const ctx = await rejectedVerdictCtx();
+    const readAt = ctx.submitted.submittedAt;
+    if (readAt === undefined) throw new Error("setup: verdict not submitted");
+    await ctx.claims.rejectDisputeVerdict("operator-2", ctx.raised.id, readAt);
+    // 重新提交发生在之后：推进时钟，让新裁决的提交时刻与读到的不同
+    ctx.clock.advance(60_000);
+    const resubmitted = await ctx.claims.submitDisputeVerdict(
+      "operator-1",
+      ctx.raised.id,
+      { kind: "refund", amount: "80.00" },
+    );
+    const claimBefore = await ctx.store.get(ctx.raised.id);
+    const ledgerBefore = await ctx.repo.listLedgerEntries();
+
+    // 拿着驳回前那次提交的时刻再来确认：挡下，不结案、不写账
+    await expect(
+      ctx.claims.confirmDisputeVerdict("operator-3", ctx.raised.id, readAt),
+    ).rejects.toThrow(WarrantyDisputeConfirmStateError);
+    // 新裁决保留：仍待确认、金额是重提后的新值
+    expect(await ctx.store.getDisputeByClaim(ctx.raised.id)).toEqual(
+      resubmitted,
+    );
+    // Claim 状态不变（refund 确认会把它结成 guaranteed，这里必须还是
+    // refused，且整条记录逐字段不动）
+    expect((await ctx.store.get(ctx.raised.id))?.status).toBe("refused");
+    expect(await ctx.store.get(ctx.raised.id)).toEqual(claimBefore);
+    // 账本条数不变（refund 结案会写 Guarantee 两条账）
+    expect(await ctx.repo.listLedgerEntries()).toEqual(ledgerBefore);
   });
 
   it("提交人本人驳回被拒（DisputeSelfConfirmationError），裁决四列保留（验收标准 1，#1512 / #1608）", async () => {
@@ -1493,7 +1539,7 @@ describe("质保期 Dispute 财务确认（驳回 / 退款裁决结案，四眼�
     const ctx = await rejectedVerdictCtx();
     const readAt = ctx.submitted.submittedAt;
     if (readAt === undefined) throw new Error("setup: verdict not submitted");
-    await ctx.claims.confirmDisputeVerdict("operator-2", ctx.raised.id);
+    await ctx.claims.confirmDisputeVerdict("operator-2", ctx.raised.id, verdictSubmittedAt(ctx.submitted));
     const resolved = await ctx.store.getDisputeByClaim(ctx.raised.id);
 
     await expect(
@@ -1570,6 +1616,7 @@ describe("质保期 Dispute 财务确认（驳回 / 退款裁决结案，四眼�
     const confirmed = await ctx.claims.confirmDisputeVerdict(
       "operator-2",
       ctx.raised.id,
+      verdictSubmittedAt(ctx.submitted),
     );
 
     expect(confirmed.submittedBy).toBe("operator-1");
@@ -1696,9 +1743,13 @@ describe("质保期 Dispute 财务确认（驳回 / 退款裁决结案，四眼�
     ]);
     const ledgerWithConcurrent = await ctx.repo.listLedgerEntries();
     const disputeBefore = await ctx.store.getDisputeByClaim(second.id);
+    const secondSubmittedAt = disputeBefore?.submittedAt;
+    if (secondSubmittedAt === undefined) {
+      throw new Error("setup: verdict not submitted");
+    }
 
     await expect(
-      ctx.claims.confirmDisputeVerdict("operator-2", second.id),
+      ctx.claims.confirmDisputeVerdict("operator-2", second.id, secondSubmittedAt),
     ).rejects.toThrow(GuaranteeAmountError);
     // Dispute 不结案，账本不再新增
     expect(await ctx.store.getDisputeByClaim(second.id)).toEqual(disputeBefore);
@@ -1714,7 +1765,7 @@ describe("质保期 Dispute 财务确认（驳回 / 退款裁决结案，四眼�
     const disputeBefore = await ctx.store.getDisputeByClaim(ctx.raised.id);
 
     await expect(
-      ctx.claims.confirmDisputeVerdict("operator-2", ctx.raised.id),
+      ctx.claims.confirmDisputeVerdict("operator-2", ctx.raised.id, verdictSubmittedAt(ctx.submitted)),
     ).rejects.toThrow(WarrantyClaimStateError);
     expect(await ctx.store.getDisputeByClaim(ctx.raised.id)).toEqual(
       disputeBefore,
@@ -1732,14 +1783,18 @@ describe("质保期 Dispute 财务确认（驳回 / 退款裁决结案，四眼�
       statement: { text: "No one came.", lang: "en" },
       photos: [],
     });
-    await ctx.claims.submitDisputeVerdict("operator-1", raised.id, {
+    const submitted = await ctx.claims.submitDisputeVerdict("operator-1", raised.id, {
       kind: "refund",
       amount: "80.00",
     });
     ctx.clock.advance(60_000);
     const at = ctx.clock.now();
 
-    await ctx.claims.confirmDisputeVerdict("operator-2", raised.id);
+    await ctx.claims.confirmDisputeVerdict(
+      "operator-2",
+      raised.id,
+      verdictSubmittedAt(submitted),
+    );
 
     const claim = await ctx.store.get(raised.id);
     expect(claim?.status).toBe("guaranteed");
@@ -1767,7 +1822,7 @@ describe("质保期 Dispute 财务确认（驳回 / 退款裁决结案，四眼�
     const ledgerBefore = await ctx.repo.listLedgerEntries();
 
     await expect(
-      ctx.claims.confirmDisputeVerdict("operator-2", ctx.raised.id),
+      ctx.claims.confirmDisputeVerdict("operator-2", ctx.raised.id, NOW),
     ).rejects.toThrow(WarrantyDisputeConfirmStateError);
     expect(
       (await ctx.store.getDisputeByClaim(ctx.raised.id))?.resolvedAt,
@@ -1782,7 +1837,7 @@ describe("质保期 Dispute 财务确认（驳回 / 退款裁决结案，四眼�
     ctx.repo.failNextLedgerAppend();
 
     await expect(
-      ctx.claims.confirmDisputeVerdict("operator-2", ctx.raised.id),
+      ctx.claims.confirmDisputeVerdict("operator-2", ctx.raised.id, verdictSubmittedAt(ctx.submitted)),
     ).rejects.toThrow(/ledger append failed/);
 
     const dispute = await ctx.store.getDisputeByClaim(ctx.raised.id);
@@ -1798,7 +1853,11 @@ describe("质保期 Dispute 财务确认（驳回 / 退款裁决结案，四眼�
     const ledgerBefore = await ctx.repo.listLedgerEntries();
 
     await expect(
-      ctx.claims.confirmDisputeVerdict("operator-1", ctx.raised.id),
+      ctx.claims.confirmDisputeVerdict(
+        "operator-1",
+        ctx.raised.id,
+        verdictSubmittedAt(ctx.submitted),
+      ),
     ).rejects.toBeInstanceOf(DisputeSelfConfirmationError);
     expect(await ctx.repo.listLedgerEntries()).toEqual(ledgerBefore);
     expect(await ctx.store.getDisputeByClaim(ctx.raised.id)).toEqual(
@@ -1809,6 +1868,7 @@ describe("质保期 Dispute 财务确认（驳回 / 退款裁决结案，四眼�
     const confirmed = await ctx.claims.confirmDisputeVerdict(
       "operator-2",
       ctx.raised.id,
+      verdictSubmittedAt(ctx.submitted),
     );
     expect(confirmed.confirmedBy).toBe("operator-2");
   });
@@ -1830,7 +1890,7 @@ describe("质保期 Dispute 财务确认（驳回 / 退款裁决结案，四眼�
     const ledgerBefore = await ctx.repo.listLedgerEntries();
 
     await expect(
-      ctx.claims.confirmDisputeVerdict("operator-2", ctx.raised.id),
+      ctx.claims.confirmDisputeVerdict("operator-2", ctx.raised.id, ctx.clock.now()),
     ).rejects.toBeInstanceOf(DisputeSelfConfirmationError);
     expect(await ctx.repo.listLedgerEntries()).toEqual(ledgerBefore);
     // 被拒后 Dispute 不变：仍有提交时刻、确认留痕没落
@@ -1883,7 +1943,7 @@ describe("质保期 Dispute 财务确认（驳回 / 退款裁决结案，四眼�
     }));
 
     await expect(
-      claims.confirmDisputeVerdict("operator-2", ctx.raised.id),
+      claims.confirmDisputeVerdict("operator-2", ctx.raised.id, verdictSubmittedAt(ctx.submitted)),
     ).rejects.toBeInstanceOf(DisputeSelfConfirmationError);
   });
 
@@ -1896,18 +1956,22 @@ describe("质保期 Dispute 财务确认（驳回 / 退款裁决结案，四眼�
     }));
 
     await expect(
-      claims.confirmDisputeVerdict("operator-2", ctx.raised.id),
+      claims.confirmDisputeVerdict("operator-2", ctx.raised.id, verdictSubmittedAt(ctx.submitted)),
     ).rejects.toBeInstanceOf(WarrantyDisputeConfirmStateError);
   });
 
   it("不存在的 Claim：WarrantyClaimAccessError（不暴露是否存在）", async () => {
     const ctx = await rejectedVerdictCtx();
     await expect(
-      ctx.claims.confirmDisputeVerdict("operator-2", "no-such-claim"),
+      ctx.claims.confirmDisputeVerdict(
+        "operator-2",
+        "no-such-claim",
+        verdictSubmittedAt(ctx.submitted),
+      ),
     ).rejects.toThrow(WarrantyClaimAccessError);
     // 存在的 Claim 上确认照常，互不影响
     await expect(
-      ctx.claims.confirmDisputeVerdict("operator-2", ctx.raised.id),
+      ctx.claims.confirmDisputeVerdict("operator-2", ctx.raised.id, verdictSubmittedAt(ctx.submitted)),
     ).resolves.toMatchObject({ confirmedBy: "operator-2" });
   });
 
@@ -1949,7 +2013,11 @@ describe("质保期 Dispute 财务确认（驳回 / 退款裁决结案，四眼�
     const ledgerBefore = await ctx.repo.listLedgerEntries();
 
     await expect(
-      claims.confirmDisputeVerdict("operator-1", ctx.raised.id),
+      claims.confirmDisputeVerdict(
+        "operator-1",
+        ctx.raised.id,
+        verdictSubmittedAt(ctx.submitted),
+      ),
     ).rejects.toBeInstanceOf(DisputeSelfConfirmationError);
     // 快速检查拦在存储层之前：去掉快速检查这条会红——存储层四眼只拒
     // 绝写入、不拦调用，confirmDispute 会被调一次再靠重读兜底
@@ -1968,7 +2036,11 @@ describe("质保期 Dispute 财务确认（驳回 / 退款裁决结案，四眼�
     const ledgerBefore = await ctx.repo.listLedgerEntries();
 
     await expect(
-      claims.confirmDisputeVerdict("operator-1", ctx.raised.id),
+      claims.confirmDisputeVerdict(
+        "operator-1",
+        ctx.raised.id,
+        verdictSubmittedAt(ctx.submitted),
+      ),
     ).rejects.toBeInstanceOf(DisputeSelfConfirmationError);
     expect(calls()).toBe(0);
     expect(await ctx.repo.listLedgerEntries()).toEqual(ledgerBefore);
