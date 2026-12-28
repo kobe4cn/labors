@@ -62,6 +62,8 @@ export default {
     "Warranty Dispute verdict submitted",
   "operator.auditLog.action.warrantyDispute.confirmVerdict":
     "Warranty Dispute verdict confirmed",
+  "operator.auditLog.action.warrantyDispute.rejectVerdict":
+    "Warranty Dispute verdict rejected",
   "operator.auditLog.action.warrantyRepair.assign": "Warranty repair assigned",
   "operator.auditLog.action.warrantyRepair.cancel": "Warranty repair cancelled",
   // 资金
