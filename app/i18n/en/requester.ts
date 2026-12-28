@@ -717,6 +717,8 @@ export default {
     "One of the photos is too large.",
   "requester.jobDetail.warranty.dispute.error.photo.invalid":
     "The photos couldn't be read. Please choose image files again.",
+  "requester.jobDetail.warranty.dispute.error.photo.notImage":
+    "The file must be a JPG, PNG, WebP or HEIC image.",
   // 发起撞上状态变化的 409：Claim 已不是可争议的状态（被别处处理、
   // 质保期已过或已有 Dispute）。
   "requester.jobDetail.warranty.dispute.conflict":

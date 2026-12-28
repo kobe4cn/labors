@@ -637,6 +637,8 @@ const zhCN: Record<keyof typeof enRequester, string> = {
     "有一张照片太大。",
   "requester.jobDetail.warranty.dispute.error.photo.invalid":
     "照片读取失败，请重新选择图片文件。",
+  "requester.jobDetail.warranty.dispute.error.photo.notImage":
+    "文件必须是 JPG、PNG、WebP 或 HEIC 图片。",
   // 发起撞上状态变化的 409：Claim 已不是可争议的状态（被别处处理、
   // 质保期已过或已有 Dispute）。
   "requester.jobDetail.warranty.dispute.conflict":

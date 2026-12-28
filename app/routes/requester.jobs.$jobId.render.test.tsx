@@ -8289,6 +8289,58 @@ describe("/requester/jobs/:jobId 渲染：质保卡（#1542，en）", () => {
     );
   });
 
+  // #3255：Requester Dispute 的照片魔数校验失败 → notImage（键由本票
+  // 补上），文案与 Credential 的 photoNotImage 一致，不再是含糊的
+  // 「照片读取失败」。
+  it("发起的 400（photo notImage，en）：照片字段下显示 JPG/PNG/WebP/HEIC 文案（#3255）", () => {
+    const html = renderDetail(
+      {
+        ...DETAIL,
+        status: "accepted" as BadgeStatus,
+        warranty: {
+          ...WARRANTY_IN_PERIOD,
+          claims: [claimWithStatus("refused", { canRaiseDispute: true })],
+        },
+      },
+      "en",
+      { fieldErrors: { disputePhoto: "notImage" } },
+    );
+
+    const forms = disputeFormHtmls(html);
+    expect(forms).toHaveLength(1);
+    // 按元素断言（#1101）：错误文案是照片字段旁唯一的 <p>。
+    expect(textsOf(forms[0]!, "p")).toContain(
+      "The file must be a JPG, PNG, WebP or HEIC image.",
+    );
+    // 篡改码 invalid 的旧文案不出现。
+    expect(textsOf(html, "p")).not.toContain(
+      "The photos couldn't be read. Please choose image files again.",
+    );
+    expect(html.match(/aria-invalid="true"/g)).toHaveLength(1);
+  });
+
+  it("发起的 400（photo notImage，zh-CN）：照片字段下显示中文新文案（#3255）", () => {
+    const html = renderDetail(
+      {
+        ...DETAIL,
+        status: "accepted" as BadgeStatus,
+        warranty: {
+          ...WARRANTY_IN_PERIOD,
+          claims: [claimWithStatus("refused", { canRaiseDispute: true })],
+        },
+      },
+      "zh-CN",
+      { fieldErrors: { disputePhoto: "notImage" } },
+    );
+
+    const forms = disputeFormHtmls(html);
+    expect(forms).toHaveLength(1);
+    expect(textsOf(forms[0]!, "p")).toContain(
+      "文件必须是 JPG、PNG、WebP 或 HEIC 图片。",
+    );
+    expect(textsOf(html, "p")).not.toContain("照片读取失败，请重新选择图片文件。");
+  });
+
   it("发起撞上状态变化（409）：页面只有 Dispute 专用的一条提示，不是确认或通用编辑冲突", () => {
     const html = renderDetail(
       { ...DETAIL, status: "accepted" as BadgeStatus, warranty: RAISED_CLAIM },

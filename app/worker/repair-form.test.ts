@@ -184,18 +184,18 @@ describe("parseRepairForm：照片按魔数校验（ACC-015）", () => {
     { label: "GIF（白名单外的图片）", bytes: GIF_BYTES },
     { label: "占位字节", bytes: new Uint8Array([1, 2, 3]) },
   ])(
-    "$label + 伪装成 image/png → 400 repairPhoto invalid，不进 Core 命令",
+    "$label + 伪装成 image/png → 400 repairPhoto notImage，不进 Core 命令",
     async ({ bytes }) => {
       const fd = repairForm("Fixed.", 0);
       fd.append("repairPhotos", new File([bytes], "x.png", { type: "image/png" }));
 
       const fieldErrors = await parseErrors(fd);
 
-      expect(fieldErrors).toEqual({ repairPhoto: "invalid" });
+      expect(fieldErrors).toEqual({ repairPhoto: "notImage" });
     },
   );
 
-  it("两张里只有一张认不出 → 整单 400 repairPhoto invalid", async () => {
+  it("两张里只有一张认不出 → 整单 400 repairPhoto notImage", async () => {
     const fd = repairForm("Fixed.", 0);
     fd.append("repairPhotos", jpeg());
     fd.append(
@@ -205,7 +205,7 @@ describe("parseRepairForm：照片按魔数校验（ACC-015）", () => {
 
     const fieldErrors = await parseErrors(fd);
 
-    expect(fieldErrors).toEqual({ repairPhoto: "invalid" });
+    expect(fieldErrors).toEqual({ repairPhoto: "notImage" });
   });
 
   it.each([

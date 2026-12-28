@@ -21,7 +21,12 @@ import { collectPhotos, loadCheckedPhotos } from "./evidence-form";
  *  note 与打回理由同一套（parseDisputeStatementText）；0 张照片在
  *  collectPhotos 里是 required，与 Dispute 的「0 张合法」不同。 */
 export interface RepairFieldErrors {
-  repairPhoto?: "required" | "invalid" | "tooMany" | "tooLarge";
+  repairPhoto?:
+    | "required"
+    | "invalid"
+    | "notImage"
+    | "tooMany"
+    | "tooLarge";
   repairNote?: "invalidCharacters" | "tooLong";
 }
 
@@ -81,7 +86,9 @@ export async function parseRepairForm(
   // 文本）整单 400，不进 Core 命令。
   const loaded = await loadCheckedPhotos(photoFiles);
   if ("error" in loaded) {
-    fieldErrors.repairPhoto = "invalid";
+    // 错误码从 loadCheckedPhotos 原样透传（notImage，#3255），不在这里
+    // 改写成 invalid：伪装 Content-Type 的文本不是字符串条目篡改。
+    fieldErrors.repairPhoto = loaded.error;
     return { ok: false, fieldErrors };
   }
   return {

@@ -8354,6 +8354,7 @@ describe("/worker/assignments/:assignmentId 页面：发起 Dispute 表单（#12
     // invalid 的整句带撇号（renderToStaticMarkup 转义成 &#x27;），断言
     // 不含撇号的后半句。
     ["invalid", "Please choose image files again."],
+    ["notImage", "The file must be a JPG, PNG, WebP or HEIC image."],
   ] as const)(
     "400 disputePhoto=%s：对应文案出现在照片字段旁",
     async (code, message) => {
@@ -10783,6 +10784,46 @@ describe("/worker/assignments/:assignmentId 页面：返修区块（#1569）", (
     // 没撞 409 时不显示两种冲突提示。
     expect(block).not.toContain("be submitted right now");
     expect(block).not.toContain("has already been answered");
+  });
+
+  it("accepted 且 actionData 带 repairPhoto=notImage：照片字段旁显示伪装图片的专属文案（en）", async () => {
+    const { Page } = await loadAssignment();
+
+    const html = renderPage(Page, {
+      status: "accepted",
+      lang: "en",
+      warrantyClaims: [{ ...OPEN_CLAIM_VIEW, status: "accepted" }],
+      actionData: { fieldErrors: { repairPhoto: "notImage" } },
+    });
+    const block = warrantyBlock(html, "Warranty Claim");
+
+    // 按元素断言（#1101）：错误文案是照片字段旁唯一的 <p>。
+    expect(
+      elementCount(
+        block,
+        "p",
+        "The file must be a JPG, PNG, WebP or HEIC image.",
+      ),
+    ).toBe(1);
+    // 篡改码 invalid 的旧文案不出现。
+    expect(elementCount(block, "p", "The photo field is invalid.")).toBe(0);
+  });
+
+  it("zh-CN 的 accepted 带 repairPhoto=notImage：显示「文件必须是 JPG、PNG、WebP 或 HEIC 图片。」", async () => {
+    const { Page } = await loadAssignment();
+
+    const html = renderPage(Page, {
+      status: "accepted",
+      lang: "zh-CN",
+      warrantyClaims: [{ ...ZH_OPEN_CLAIM_VIEW, status: "accepted" }],
+      actionData: { fieldErrors: { repairPhoto: "notImage" } },
+    });
+    const block = warrantyBlock(html, "返修");
+
+    expect(
+      elementCount(block, "p", "文件必须是 JPG、PNG、WebP 或 HEIC 图片。"),
+    ).toBe(1);
+    expect(elementCount(block, "p", "照片字段无效。")).toBe(0);
   });
 
   it("refused（已拒绝返修）：状态「Warranty Claim refused」，两个按钮消失", async () => {

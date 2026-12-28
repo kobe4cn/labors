@@ -18,7 +18,7 @@ import { collectPhotos, loadCheckedPhotos, type UploadedPhoto } from "./evidence
  *  0 张照片合法，所以 photo 没有 required。 */
 export interface DisputeFieldErrors {
   disputeStatement?: "required" | "invalidCharacters" | "tooLong";
-  disputePhoto?: "invalid" | "tooMany" | "tooLarge";
+  disputePhoto?: "invalid" | "notImage" | "tooMany" | "tooLarge";
 }
 
 /**
@@ -114,7 +114,9 @@ export async function parseDisputeForm(
   // 文本）整单 400，不进 Core 命令。
   const loaded = await loadCheckedPhotos(files);
   if ("error" in loaded) {
-    fieldErrors.disputePhoto = "invalid";
+    // 错误码从 loadCheckedPhotos 原样透传（notImage，#3255），不在这里
+    // 改写成 invalid：伪装 Content-Type 的文本不是字符串条目篡改。
+    fieldErrors.disputePhoto = loaded.error;
     return { ok: false, fieldErrors };
   }
   return {
