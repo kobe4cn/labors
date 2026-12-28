@@ -11909,8 +11909,8 @@ test.describe.serial("主链路", () => {
   // cleaning：只读「Follows global rate: 5% + NZ$0.00」、区块里没有费率
   // 输入框；#3045 起往表单里塞任何一个费率字段提交一律 403、不写库，不带
   // 费率字段正常提交 302 照常保存（服务端拦截，不只靠前端隐藏）。
-  // 财务（现建的专用号）看到单选、默认「跟随全局」且没有输入框；选「单独
-  // 设置」填 31 被挡在字段上不写库，填 6 / 0 保存读回单独设置 600/0；改回
+  // 财务（现建的专用号）看到单选、默认「跟随全局」且没有输入框；选「自
+  // 定义」填 31 被挡在字段上不写库，填 6 / 0 保存读回单独设置 600/0；改回
   // 「跟随全局」保存读回跟随全局。支付手续费（#3045）：跟随全局 → 自定义
   // 3 / 0.50 → 关闭，各自读回，平台服务费不受影响；普通运营看关闭的只读
   // 文案；最后改回跟随全局。开场与 finally 都把 Carpet cleaning
@@ -12007,19 +12007,19 @@ test.describe.serial("主链路", () => {
       const followGlobal = finance.locator(
         'input[name="feeMode"][value="global"]',
       );
-      const setSeparately = finance.getByRole("radio", {
-        name: "Set separately",
-      });
+      const feeCustom = finance.locator(
+        'input[name="feeMode"][value="custom"]',
+      );
       await expect(followGlobal).toBeChecked();
-      await expect(setSeparately).not.toBeChecked();
+      await expect(feeCustom).not.toBeChecked();
       await expect(finance.locator('input[name="feePercent"]')).toHaveCount(0);
       await expect(finance.locator('input[name="feeFixed"]')).toHaveCount(0);
       await expect(
         finance.getByText("Current global rate: 5% + NZ$0.00", { exact: true }),
       ).toBeVisible();
 
-      // 选「单独设置」填 31%：留在编辑页、比例字段报错，不写库。
-      await setSeparately.check();
+      // 选「自定义」填 31%：留在编辑页、比例字段报错，不写库。
+      await feeCustom.check();
       const feePercent = finance.getByLabel("Service Fee (%)");
       const feeFixed = finance.getByLabel("Service Fee (fixed)");
       await feePercent.fill("31");
@@ -12031,7 +12031,7 @@ test.describe.serial("主链路", () => {
         true,
       );
 
-      // 3. 改填 6 / 0 保存：读回单独设置 600/0，重进页面选中「单独设置」、
+      // 3. 改填 6 / 0 保存：读回单独设置 600/0，重进页面选中「自定义」、
       //    比例 6、固定额 0.00。
       await feePercent.fill("6");
       await finance.getByRole("button", { name: "Save changes" }).click();
@@ -12040,7 +12040,7 @@ test.describe.serial("主链路", () => {
       expect(custom?.feeFollowsGlobal).not.toBe(true);
       expect(custom?.serviceFeeRate).toEqual({ bps: 600, fixed: 0 });
       await finance.goto(editUrl);
-      await expect(setSeparately).toBeChecked();
+      await expect(feeCustom).toBeChecked();
       await expect(feePercent).toHaveValue("6");
       await expect(feeFixed).toHaveValue("0.00");
 
@@ -12060,7 +12060,11 @@ test.describe.serial("主链路", () => {
       const paymentFeeGlobal = finance.locator(
         'input[name="paymentFeeMode"][value="global"]',
       );
-      const paymentFeeCustom = finance.getByRole("radio", { name: "Custom" });
+      // #3308 起编辑页两个区块的选项文字都叫「Custom」，按 name / value
+      // 取支付手续费这一组。
+      const paymentFeeCustom = finance.locator(
+        'input[name="paymentFeeMode"][value="custom"]',
+      );
       const paymentFeeOff = finance.getByRole("radio", {
         name: "Don't charge (covered by the platform)",
       });
@@ -15129,13 +15133,13 @@ test.describe.serial("主链路", () => {
 
   // #2937（票面 Browser check 2–3，验收 2，ADR 0033 第 7 条）：新建
   // Category 的 Service Fee 只许财务设。财务（现建的专用号）打开新建页：
-  // 单选「跟随全局 / 单独设置」默认「跟随全局」、没有费率输入框；选「单独
-  // 设置」才出现两个框，填 6 / 0 建类目，读回单独设置 600/0，编辑页选中
-  // 「单独设置」、比例 6、固定额 0.00。再按默认「跟随全局」建一个（不填
+  // 单选「跟随全局 / 自定义」（#3308 起统一叫法）默认「跟随全局」、没有费
+  // 率输入框；选「自定义」才出现两个框，填 6 / 0 建类目，读回单独设置
+  // 600/0，编辑页选中「自定义」、比例 6、固定额 0.00。再按默认「跟随全局」建一个（不填
   // 费率），读回跟随全局、费率用全局当前值 500/0 占位。普通运营的新建
   // 部分（只读、一律跟随全局）在上面 #365 用例里。key 带 Date.now 后缀，
   // finally 停用两个新类目（不留在发布页下拉里，同 #365）。
-  test("Operator 新增 Category 费率：财务可选单独设置 / 跟随全局（#2937）", async ({
+  test("Operator 新增 Category 费率：财务可选自定义 / 跟随全局（#2937）", async ({
     browser,
   }) => {
     const suffix = Date.now().toString(36);
@@ -15164,19 +15168,19 @@ test.describe.serial("主链路", () => {
       const followGlobal = finance.locator(
         'input[name="feeMode"][value="global"]',
       );
-      const setSeparately = finance.getByRole("radio", {
-        name: "Set separately",
-      });
+      const feeCustom = finance.locator(
+        'input[name="feeMode"][value="custom"]',
+      );
       await expect(followGlobal).toBeChecked();
-      await expect(setSeparately).not.toBeChecked();
+      await expect(feeCustom).not.toBeChecked();
       await expect(
         finance.getByText("Current global rate: 5% + NZ$0.00", { exact: true }),
       ).toBeVisible();
       await expect(finance.locator('input[name="feePercent"]')).toHaveCount(0);
       await expect(finance.locator('input[name="feeFixed"]')).toHaveCount(0);
 
-      // 2. 选「单独设置」出现两个框，填 6 / 0 与其余必填字段提交。
-      await setSeparately.check();
+      // 2. 选「自定义」出现两个框，填 6 / 0 与其余必填字段提交。
+      await feeCustom.check();
       const feePercent = finance.getByLabel("Service Fee (%)");
       const feeFixed = finance.getByLabel("Service Fee (fixed)");
       await expect(feePercent).toBeVisible();
@@ -15194,9 +15198,9 @@ test.describe.serial("主链路", () => {
       expect(custom?.feeFollowsGlobal).not.toBe(true);
       expect(custom?.serviceFeeRate).toEqual({ bps: 600, fixed: 0 });
 
-      // 编辑页：选中「单独设置」，比例 6、固定额 0.00。
+      // 编辑页：选中「自定义」，比例 6、固定额 0.00。
       await finance.goto(`/operator/categories/${customId}`);
-      await expect(setSeparately).toBeChecked();
+      await expect(feeCustom).toBeChecked();
       await expect(feePercent).toHaveValue("6");
       await expect(feeFixed).toHaveValue("0.00");
 

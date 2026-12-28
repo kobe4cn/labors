@@ -890,7 +890,7 @@ test.describe.serial("质保期 Dispute 走通检查（#2027）", () => {
       const rows = rowsOf(cardOf(page, "Ruling status"));
       const confirm = page.getByRole("button", { name: "Confirm ruling" });
       const reject = page.getByRole("button", {
-        name: "Reject and return for resubmission",
+        name: "Return for resubmission",
       });
 
       // 财务（非提交人）：确认与驳回两个按钮都在（待确认裁决旁）。
@@ -917,7 +917,7 @@ test.describe.serial("质保期 Dispute 走通检查（#2027）", () => {
           await login(otherPage, phone, evidenceUrl);
           await expect(
             otherPage.getByRole("button", {
-              name: "Reject and return for resubmission",
+              name: "Return for resubmission",
             }),
           ).toHaveCount(0);
           await expect(

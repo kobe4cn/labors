@@ -144,9 +144,10 @@ const zhCN: Record<keyof typeof enOperatorWarranty, string> = {
   // split/join 填充 —— t() 不支持插值。
   "operator.warranty.dispute.verdict.confirm.error.overCap":
     "金额超过本单剩余 Guarantee 额度 {amount}，请退回重填",
-  // 待确认裁决旁的驳回按钮（#3186）：与确认同一四眼规则（财务、非提交人）。
-  "operator.warranty.dispute.verdict.reject.button": "驳回，退回重填",
-  "operator.warranty.dispute.verdict.reject.saving": "驳回中…",
+  // 待确认裁决旁的退回重填按钮（#3186）：与确认同一四眼规则（财务、非
+  // 提交人）。#3308：不再带「驳回」——「驳回」只用于运营裁决选项。
+  "operator.warranty.dispute.verdict.reject.button": "退回重填",
+  "operator.warranty.dispute.verdict.reject.saving": "退回中…",
   "operator.warranty.dispute.verdict.confirm.selfSubmitted":
     "你提交的裁决须由另一位财务确认。",
   // 退款裁决的 Claim 已不在可赔付状态时永远确认不了（core 返回 409），
