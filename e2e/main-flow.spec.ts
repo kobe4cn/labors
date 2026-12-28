@@ -23871,11 +23871,14 @@ test.describe.serial("主链路", () => {
     // 一行「Grab not accepted. See the reason below.」纯文本（#3307 改为
     // 完整句子，不以冒号结尾；不是 alert，alert 仍恰一条），原因文字全页
     // 只出现一次。
-    const submittedLine = page.getByText("Grab not accepted.", {
-      exact: false,
-    });
+    const submittedLine = page.getByText(
+      "Grab not accepted. See the reason below.",
+      { exact: true },
+    );
     await expect(submittedLine).toHaveCount(1);
     await expect(submittedLine).toBeVisible();
+    // #3307 Browser check：页面上没有以冒号结尾的提示行（中英文冒号）。
+    await expect(page.locator("p").filter({ hasText: /[:：]\s*$/ })).toHaveCount(0);
     const lineBox = (await submittedLine.boundingBox())!;
     const alertBox = (await alert.boundingBox())!;
     expect(lineBox.y).toBeLessThan(alertBox.y);
@@ -29985,6 +29988,17 @@ test.describe.serial("主链路", () => {
         "en",
         "Your ID has expired. Submit a valid ID to keep grabbing jobs.",
       );
+      // #3307 Browser check：Jobs 列表横幅是同一句（中英文各一）。
+      for (const [lang, text] of [
+        ["en", "Your ID has expired. Submit a valid ID to keep grabbing jobs."],
+        ["zh-CN", "证件已过期，请提交有效证件以继续抢单。"],
+      ] as const) {
+        await switchLang(page, lang, "/worker/jobs");
+        await expect(page.locator("#identity").getByRole("alert")).toContainText(text);
+        await page.goto(`/worker/jobs/${laterJob.id}`);
+        await expect(page.getByRole("alert")).toContainText(text);
+      }
+      await switchLang(page, "en", `/worker/jobs/${laterJob.id}`);
 
       // 已持有的 Assignment 照常推进：签到 → checkedIn，提交凭证 →
       // evidenceSubmitted，派单页状态徽章随之变化。
