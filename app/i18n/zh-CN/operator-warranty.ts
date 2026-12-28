@@ -143,7 +143,7 @@ const zhCN: Record<keyof typeof enOperatorWarranty, string> = {
   // 确认因累计 Guarantee 额度不足被拒（#3186）：{amount} 由代码用
   // split/join 填充 —— t() 不支持插值。
   "operator.warranty.dispute.verdict.confirm.error.overCap":
-    "金额超过该 Job 剩余 Guarantee 额度 {amount}，请退回重填",
+    "金额超过本单剩余 Guarantee 额度 {amount}，请退回重填",
   // 待确认裁决旁的驳回按钮（#3186）：与确认同一四眼规则（财务、非提交人）。
   "operator.warranty.dispute.verdict.reject.button": "驳回，退回重填",
   "operator.warranty.dispute.verdict.reject.saving": "驳回中…",

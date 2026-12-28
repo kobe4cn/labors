@@ -2911,7 +2911,7 @@ describe("/operator/disputes/warranty/:claimId 裁决表单渲染", () => {
       { error: "overCap", remainingCents: 7000 },
     );
     expect(destructiveAlerts(html)).toEqual([
-      "金额超过该 Job 剩余 Guarantee 额度 NZ$70.00，请退回重填",
+      "金额超过本单剩余 Guarantee 额度 NZ$70.00，请退回重填",
     ]);
   });
 
