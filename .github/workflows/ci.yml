@@ -19,11 +19,14 @@ jobs:
   unit:
     # required check「check」由三个作业组成（见下方聚合作业 check）：unit
     # 跑单测与类型检查，e2e 按 4 个分片并行跑。unit 自己不能用 job if 整个
-    # 跳过——needs 它的聚合作业会拿不到结果而卡合并。纯文档 PR 的快速
-    # 通道在这里判一次 docsOnly（见 scope 步骤），e2e 分片读
-    # needs.unit.outputs.docsOnly 跳过；push 到 main 一律全量跑兜底。
+    # 跳过——needs 它的聚合作业会拿不到结果而卡合并。两条快速通道都在
+    # scope 步骤判：纯文档 PR 判 docsOnly（只跑读 docs/ 的测试），纯文案
+    # PR（A 级）由 scripts/change-tier.mjs 判 i18nOnly（只跑 typecheck、
+    # 字典测试与 build）；e2e 分片读 needs.unit.outputs.docsOnly /
+    # needs.unit.outputs.i18nOnly 跳过；push 到 main 一律全量跑兜底。
     outputs:
       docsOnly: ${{ steps.scope.outputs.docsOnly }}
+      i18nOnly: ${{ steps.scope.outputs.i18nOnly }}
     runs-on: ubuntu-latest
     timeout-minutes: 20
 
@@ -58,7 +61,7 @@ jobs:
       # 判断是否纯文档改动（快速通道）。PR 事件的 HEAD 是合并提交，第一个
       # 父提交就是 base；--no-renames 让改名同时列出旧路径（文档挪走也按
       # 两处算）。
-      - name: 判断是否纯文档改动
+      - name: 判断改动分级（纯文档 / A 级纯文案 / 全量）
         id: scope
         env:
           EVENT_NAME: ${{ github.event_name }}
@@ -66,6 +69,7 @@ jobs:
           # 非 PR 事件（push 到 main）直接全量。
           if [ "$EVENT_NAME" != "pull_request" ]; then
             echo "docsOnly=false" >> "$GITHUB_OUTPUT"
+            echo "i18nOnly=false" >> "$GITHUB_OUTPUT"
             echo "非 PR 事件（$EVENT_NAME），check 全量跑"
             exit 0
           fi
@@ -75,10 +79,23 @@ jobs:
           # 通道；空改动按全量。grep -v 找出任何不命中白名单的文件。
           if [ -n "$changed" ] && ! printf '%s\n' "$changed" | grep -vqE '^(docs/.+|[^/]+\.md)$'; then
             echo "docsOnly=true" >> "$GITHUB_OUTPUT"
+            echo "i18nOnly=false" >> "$GITHUB_OUTPUT"
             echo "纯文档改动，check 走快速通道：只跑读 docs/ 的测试"
           else
             echo "docsOnly=false" >> "$GITHUB_OUTPUT"
-            echo "有非纯文档改动（或改动为空），check 全量跑"
+            # A 级（纯文案）快速通道：scripts/change-tier.mjs 判定 A 时
+            # 只跑 typecheck、字典测试与 build。脚本判定不出（git 出错、
+            # 抛异常）自己会打 full 到 stdout，|| 再兜一层，两处都保守
+            # 回落全量；命中的原因走 stderr，留在本步日志里可查。
+            tier=$(node scripts/change-tier.mjs --base HEAD^1) || tier=full
+            echo "change-tier 判定：$tier"
+            if [ "$tier" = "A" ]; then
+              echo "i18nOnly=true" >> "$GITHUB_OUTPUT"
+              echo "纯文案改动（A 级），check 走快速通道：只跑 typecheck、字典测试与 build"
+            else
+              echo "i18nOnly=false" >> "$GITHUB_OUTPUT"
+              echo "有非纯文案改动（或改动为空），check 全量跑"
+            fi
           fi
 
       - uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5.0.0
@@ -87,25 +104,31 @@ jobs:
           cache: npm
 
       - run: npm ci
-      # 快速通道（纯文档 PR）：跑所有读 docs/ 的测试（文档密钥扫描、
-      # runbook「上线配置」与部署 workflow 的对照），fail-closed——纯文档
-      # PR 改坏这些断言也在 PR 上就变红。以后新增读 docs/ 或根目录 *.md
+      # 快速通道（纯文档或 A 级纯文案 PR）：跑所有读 docs/ 的测试（文档
+      # 密钥扫描、runbook「上线配置」与部署 workflow 的对照），fail-closed
+      # ——改坏这些断言也在 PR 上就变红。以后新增读 docs/ 或根目录 *.md
       # 的测试，要把文件加进这一步。全量时跳过本步——npm test 已包含。
-      - if: steps.scope.outputs.docsOnly == 'true'
+      - if: steps.scope.outputs.docsOnly == 'true' || steps.scope.outputs.i18nOnly == 'true'
         run: npx vitest run app/infra-conventions.test.ts app/env-production-example.test.ts app/deploy-workflow.test.ts
-      # 以下步骤仅在非快速通道（docsOnly=false，含 push 到 main）时跑。
-      # 放在 typecheck 之前早失败。脚本不连库（DATABASE_URL 被盖成占位值），
-      # 只在临时目录副本上跑 drizzle-kit generate（#199 2/2）。
+      # 快速通道（A 级纯文案 PR）：只跑字典测试。文案改坏（键不齐、译文
+      # 缺失、译名不符）在这里就红。全量时跳过本步——npm test 已包含。
+      - if: steps.scope.outputs.i18nOnly == 'true'
+        run: npx vitest run app/i18n
+      # 以下步骤仅在非快速通道（docsOnly 与 i18nOnly 都为 false，含 push
+      # 到 main）时跑。放在 typecheck 之前早失败。脚本不连库（DATABASE_URL
+      # 被盖成占位值），只在临时目录副本上跑 drizzle-kit generate（#199 2/2）。
       - name: schema 与迁移快照一致性
-        if: steps.scope.outputs.docsOnly != 'true'
+        if: steps.scope.outputs.docsOnly != 'true' && steps.scope.outputs.i18nOnly != 'true'
         run: npm run db:check-drift
+      # A 级快速通道也要 typecheck 与 build（文案是代码，编译不过或构建
+      # 失败同样拦下），所以这两步只看 docsOnly。
       - if: steps.scope.outputs.docsOnly != 'true'
         run: npm run typecheck
-      - if: steps.scope.outputs.docsOnly != 'true'
+      - if: steps.scope.outputs.docsOnly != 'true' && steps.scope.outputs.i18nOnly != 'true'
         run: npm test
       - if: steps.scope.outputs.docsOnly != 'true'
         run: npm run build
-      - if: steps.scope.outputs.docsOnly != 'true'
+      - if: steps.scope.outputs.docsOnly != 'true' && steps.scope.outputs.i18nOnly != 'true'
         run: npm run smoke:prod
 
   e2e:
@@ -122,7 +145,7 @@ jobs:
     # 不均衡，拆掉这个单体是 #3280，在那之前看到一个空跑绿的分片属预期。
     name: e2e (${{ matrix.shard }}/4)
     needs: unit
-    if: needs.unit.outputs.docsOnly != 'true'
+    if: needs.unit.outputs.docsOnly != 'true' && needs.unit.outputs.i18nOnly != 'true'
     runs-on: ubuntu-latest
     # e2e 在分片里会再 build 一次（run.ts 自己编排）；单分片只剩约四分之
     # 一的用例，25 分钟足够。
@@ -194,7 +217,7 @@ jobs:
   # 的 required check，合并脚本也按这个名字认结果；分片作业不叫这个名字，
   # 不会出现多个同名 check-run。if: always() 保证 needs 里任一作业失败或
   # 被取消时它照样跑并 exit 1；required check 被 skipped 会让分支保护放行
-  # 或永远 pending，所以除纯文档快速通道外不允许 skipped。
+  # 或永远 pending，所以除纯文档 / A 级纯文案快速通道外不允许 skipped。
   check:
     needs: [unit, e2e]
     if: always()
@@ -207,7 +230,8 @@ jobs:
           unit="${{ needs.unit.result }}"
           e2e="${{ needs.e2e.result }}"
           docsOnly="${{ needs.unit.outputs.docsOnly }}"
-          echo "unit=$unit e2e=$e2e docsOnly=$docsOnly"
+          i18nOnly="${{ needs.unit.outputs.i18nOnly }}"
+          echo "unit=$unit e2e=$e2e docsOnly=$docsOnly i18nOnly=$i18nOnly"
           if [ "$unit" != "success" ]; then
             echo "::error::unit 结果是 $unit，需要 success"
             exit 1
@@ -215,12 +239,12 @@ jobs:
           if [ "$e2e" = "success" ]; then
             exit 0
           fi
-          # e2e 被 skipped 只有纯文档快速通道这一种合法情形。
-          if [ "$e2e" = "skipped" ] && [ "$docsOnly" = "true" ]; then
-            echo "纯文档 PR：e2e 分片按预期跳过，check 通过"
+          # e2e 被 skipped 只有纯文档 / A 级纯文案快速通道这两种合法情形。
+          if [ "$e2e" = "skipped" ] && { [ "$docsOnly" = "true" ] || [ "$i18nOnly" = "true" ]; }; then
+            echo "快速通道 PR（纯文档或 A 级纯文案）：e2e 分片按预期跳过，check 通过"
             exit 0
           fi
-          echo "::error::e2e 结果是 $e2e，需要 success（纯文档 PR 时才是 skipped）"
+          echo "::error::e2e 结果是 $e2e，需要 success（纯文档或 A 级纯文案 PR 时才是 skipped）"
           exit 1
 
   # Stryker 变异测试（只对 app/auth，见 stryker.config.mjs）。app/auth 的
