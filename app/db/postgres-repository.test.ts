@@ -88,7 +88,11 @@ import {
 import { commandsFor, type PublishJobCommand } from "../auth/commands";
 import { createOrganizations } from "../core/organization";
 import { JOB_OPENED_CHANNEL, notifyJobListChanged } from "./job-events";
-import { isUniqueViolationOn, PostgresRepository } from "./postgres-repository";
+import {
+  EXCLUSIVE_LOCK_NAMESPACE,
+  isUniqueViolationOn,
+  PostgresRepository,
+} from "./postgres-repository";
 import { SmsNotifier } from "../core/sms-notifier";
 import { afterCommit, currentAmbientTx } from "./ambient-transaction";
 import * as schema from "./schema";
@@ -1503,22 +1507,299 @@ describePg("PostgresRepository 契约", () => {
       expect(await auditCount("identity.approve")).toBe(0);
     });
 
-    it("runAudited 里调 exclusive：直接抛错，fn 没有执行", async () => {
-      const fn = vi.fn(async () => "payout");
+    it("runAudited 里调 exclusive（#3267）：fn 执行，业务写与审计一起提交且同事务", async () => {
+      // 另开一条连接试拿同一把锁（会话级 try）：拿到的要在 finally 里放掉。
+      // 锁若被拿在池上自动提交的连接里（而不是环境事务的 Db 上），语句一结束
+      // 就释放，fn 返回后这里会拿到锁，断言变红。
+      const probe = await pool.connect();
+      let probeHeld = 0;
+      const tryLock = async () => {
+        const r = await probe.query<{ ok: boolean }>(
+          "SELECT pg_try_advisory_lock($1, hashtext($2)) AS ok",
+          [EXCLUSIVE_LOCK_NAMESPACE, "labors:payout"],
+        );
+        const ok = r.rows[0]!.ok;
+        if (ok) probeHeld += 1;
+        return ok;
+      };
+      try {
+        await log.runAudited(
+          (workerId) => [
+            auditEntry({ subject: { type: "user", id: workerId } }),
+          ],
+          async () => {
+            await repo.exclusive("payout", async () => {
+              await writeBusinessRow("n-exclusive-committed");
+              // fn 里：环境事务拿着锁
+              expect(await tryLock()).toBe(false);
+            });
+            // fn 返回后、runAudited 提交前：锁仍由环境事务持有
+            expect(await tryLock()).toBe(false);
+            return "worker-1";
+          },
+        );
+        // 提交后锁随事务释放
+        expect(await tryLock()).toBe(true);
+      } finally {
+        for (; probeHeld > 0; probeHeld -= 1) {
+          await probe
+            .query("SELECT pg_advisory_unlock($1, hashtext($2))", [
+              EXCLUSIVE_LOCK_NAMESPACE,
+              "labors:payout",
+            ])
+            .catch(() => {});
+        }
+        probe.release();
+      }
+      expect(await notificationCount("n-exclusive-committed")).toBe(1);
+      expect(await auditCount("identity.approve")).toBe(1);
+      // 同一事务：锁内的业务写与审计行 xmin 相同，锁语句没把写劈去别的连接
+      const xmin = await pool.query<{ x: string }>(
+        "SELECT xmin::text AS x FROM notifications WHERE id = 'n-exclusive-committed' UNION ALL SELECT xmin::text FROM audit_log",
+      );
+      expect(xmin.rows).toHaveLength(2);
+      expect(xmin.rows[0]!.x).toBe(xmin.rows[1]!.x);
+    });
+
+    it("runAudited 里 exclusive 的 fn 抛错：业务写与审计一起回滚，锁随事务释放", async () => {
       await expect(
-        log.runAudited(() => [], async () => repo.exclusive("payout", fn)),
-      ).rejects.toThrow("exclusive 不能在 runAudited 里调用");
-      expect(fn).not.toHaveBeenCalled();
-      // 拒绝没有破坏环境事务机器：之后照常开事务、业务写与审计同事务提交
+        log.runAudited(
+          (workerId) => [
+            auditEntry({ subject: { type: "user", id: workerId } }),
+          ],
+          async () => {
+            await repo.exclusive("payout", async () => {
+              await writeBusinessRow("n-exclusive-rolled-back");
+              throw new Error("exclusive 的 fn 失败");
+            });
+            return "worker-1";
+          },
+        ),
+      ).rejects.toThrow("exclusive 的 fn 失败");
+      expect(await notificationCount("n-exclusive-rolled-back")).toBe(0);
+      expect(await auditCount("identity.approve")).toBe(0);
+      // 回滚后锁已释放：同一 key 的下一次调用照常完成（后到者等待、不报错）
       await log.runAudited(
         (workerId) => [auditEntry({ subject: { type: "user", id: workerId } })],
         async () => {
-          await writeBusinessRow("n-after-exclusive-reject");
+          await repo.exclusive("payout", async () => {
+            await writeBusinessRow("n-exclusive-after-rollback");
+          });
           return "worker-1";
         },
       );
-      expect(await notificationCount("n-after-exclusive-reject")).toBe(1);
+      expect(await notificationCount("n-exclusive-after-rollback")).toBe(1);
+    });
+
+    it("runAudited 里调 exclusive、审计条目非法：审计校验失败连锁内的业务写一起回滚", async () => {
+      await expect(
+        log.runAudited(
+          [auditEntry({ action: "not.an.action" as AuditAction })],
+          async () => {
+            await repo.exclusive("payout", async () => {
+              await writeBusinessRow("n-exclusive-audit-invalid");
+            });
+            return "worker-1";
+          },
+        ),
+      ).rejects.toThrow(AuditEntryInvalidError);
+      expect(await notificationCount("n-exclusive-audit-invalid")).toBe(0);
+      expect(await auditCount("identity.approve")).toBe(0);
+    });
+
+    it("runAudited 里同 key 先后两次拿锁：第二次直接执行（事务内重入），都提交", async () => {
+      const ran: string[] = [];
+      await log.runAudited(
+        (workerId) => [auditEntry({ subject: { type: "user", id: workerId } })],
+        async () => {
+          await repo.exclusive("payout", async () => {
+            ran.push("first");
+            await writeBusinessRow("n-reentrant-first");
+          });
+          await repo.exclusive("payout", async () => {
+            ran.push("second");
+            await writeBusinessRow("n-reentrant-second");
+          });
+          return "worker-1";
+        },
+      );
+      expect(ran).toEqual(["first", "second"]);
+      expect(await notificationCount("n-reentrant-first")).toBe(1);
+      expect(await notificationCount("n-reentrant-second")).toBe(1);
       expect(await auditCount("identity.approve")).toBe(1);
+    });
+
+    it("runAudited 里换另一个 key 抛错，文案固定；业务写与审计都不留", async () => {
+      await expect(
+        log.runAudited(
+          (workerId) => [
+            auditEntry({ subject: { type: "user", id: workerId } }),
+          ],
+          async () => {
+            await repo.exclusive("payout", async () => {
+              await writeBusinessRow("n-key-switch");
+            });
+            await repo.exclusive("advance", async () => "never");
+            return "worker-1";
+          },
+        ),
+      ).rejects.toThrow(
+        "同一环境事务只能拿一把 exclusive 锁：已持有 payout，又请求 advance",
+      );
+      expect(await notificationCount("n-key-switch")).toBe(0);
+      expect(await auditCount("identity.approve")).toBe(0);
+      // 抛错后事务回滚、锁随事务释放：环境事务之外照常再拿同一把锁
+      // （老分支、独立锁连接）
+      await expect(
+        repo.exclusive("payout", async () => "reacquired"),
+      ).resolves.toBe("reacquired");
+    });
+
+    it("环境事务内外同 key 互斥（#3267）：另一池在事务外持 exclusive(advance) 时事务内阻塞，事务内持锁未提交时事务外阻塞", async () => {
+      const pool2 = new Pool({ connectionString: pgTestUrl() });
+      const repo2 = new PostgresRepository(pool2);
+      try {
+        // 方向一：repo2 事务外持锁
+        let releaseOuter!: () => void;
+        const outerGate = new Promise<void>((r) => (releaseOuter = r));
+        let outerEntered!: () => void;
+        const entered = new Promise<void>((r) => (outerEntered = r));
+        const outer = repo2.exclusive("advance", async () => {
+          outerEntered();
+          await outerGate;
+        });
+        await entered;
+        let settled = false;
+        const inner = log
+          .runAudited([auditEntry()], async () =>
+            repo.exclusive("advance", async () => "in"),
+          )
+          .finally(() => (settled = true));
+        await new Promise((r) => setTimeout(r, 400));
+        expect(settled).toBe(false);
+        releaseOuter();
+        await outer;
+        await expect(inner).resolves.toBe("in");
+        // 方向二：repo 事务内持锁（fn 返回后，提交前仍持有）
+        let releaseTx!: () => void;
+        const txGate = new Promise<void>((r) => (releaseTx = r));
+        let txEntered!: () => void;
+        const txIn = new Promise<void>((r) => (txEntered = r));
+        const tx = log.runAudited([auditEntry()], async () => {
+          await repo.exclusive("advance", async () => undefined);
+          txEntered();
+          await txGate;
+          return "tx";
+        });
+        await txIn;
+        let settled2 = false;
+        const out2 = repo2
+          .exclusive("advance", async () => "out")
+          .finally(() => (settled2 = true));
+        await new Promise((r) => setTimeout(r, 400));
+        expect(settled2).toBe(false);
+        releaseTx();
+        await tx;
+        await expect(out2).resolves.toBe("out");
+      } finally {
+        await pool2.end();
+      }
+    });
+
+    it("同进程两个环境事务（#3267）：A 先后两次拿同 key、其间 B 排队等锁，A 的重入不进排队、不互相卡死", async () => {
+      let gateA!: () => void;
+      const gate = new Promise<void>((r) => (gateA = r));
+      let aFirstDone!: () => void;
+      const aFirst = new Promise<void>((r) => (aFirstDone = r));
+      const a = log.runAudited([auditEntry()], async () => {
+        await repo.exclusive("payout", async () => undefined);
+        aFirstDone();
+        await gate;
+        await repo.exclusive("payout", async () => undefined);
+        return "a";
+      });
+      await aFirst;
+      const b = log.runAudited([auditEntry()], async () =>
+        repo.exclusive("payout", async () => "b"),
+      );
+      await new Promise((r) => setTimeout(r, 300));
+      gateA();
+      const r = await Promise.race([
+        Promise.all([a, b]).then(() => "ok"),
+        new Promise((res) => setTimeout(() => res("hang"), 3000)),
+      ]);
+      expect(r).toBe("ok");
+    }, 10000);
+
+    it("环境事务里 exclusive 的 fn 内再拿同 key（#3267）：直接执行，不挂死", async () => {
+      const r = await Promise.race([
+        log.runAudited([auditEntry()], async () =>
+          repo.exclusive("payout", async () =>
+            repo.exclusive("payout", async () => "nested"),
+          ),
+        ),
+        new Promise((res) => setTimeout(() => res("hang"), 3000)),
+      ]);
+      expect(r).toBe("nested");
+    }, 10000);
+
+    it("环境事务里的 exclusive 在另一条连接占住同一把锁时一直阻塞，锁释放后完成（#3267）", async () => {
+      // 确定性占锁（写法照 claimJob 的 #479 用例）：另开一条连接拿
+      // EXCLUSIVE_LOCK_NAMESPACE + hashtext("labors:payout") 的双 int
+      // 事务级锁——锁键与实现逐字一致，实现换了键这条就变红。
+      const holder = await pool.connect();
+      let released = false;
+      try {
+        await holder.query("BEGIN");
+        await holder.query("SELECT pg_advisory_xact_lock($1, hashtext($2))", [
+          EXCLUSIVE_LOCK_NAMESPACE,
+          "labors:payout",
+        ]);
+
+        let settled = false;
+        const pending = log
+          .runAudited(
+            (workerId) => [
+              auditEntry({ subject: { type: "user", id: workerId } }),
+            ],
+            async () => {
+              await repo.exclusive("payout", async () => {
+                await writeBusinessRow("n-exclusive-blocked");
+              });
+              return "worker-1";
+            },
+          )
+          .finally(() => {
+            settled = true;
+          });
+        // 不同 key 的锁键不同，不被这把锁挡住：证明挡人的正是这一把锁
+        await log.runAudited(
+          (workerId) => [
+            auditEntry({ subject: { type: "user", id: workerId } }),
+          ],
+          async () => {
+            await repo.exclusive("advance", async () => {
+              await writeBusinessRow("n-advance-not-blocked");
+            });
+            return "worker-2";
+          },
+        );
+        expect(await notificationCount("n-advance-not-blocked")).toBe(1);
+        await new Promise((resolve) => setTimeout(resolve, 300));
+        expect(settled).toBe(false);
+
+        await holder.query("ROLLBACK");
+        released = true;
+        await pending;
+        // 锁释放后完成：业务写与审计一起提交（后到者等待、不报错）
+        expect(await notificationCount("n-exclusive-blocked")).toBe(1);
+        expect(await auditCount("identity.approve")).toBe(2);
+      } finally {
+        if (!released) {
+          await holder.query("ROLLBACK").catch(() => {});
+        }
+        holder.release();
+      }
     });
 
     it("两个 runAudited 交错（A 开事务即让出、B 提交后 A 再写）：A 恢复后写回自己的事务，两组四个 xmin 互不相同", async () => {
@@ -7569,6 +7850,99 @@ describePg("两个进程（独立连接池）的 runPayout / advanceToNow 互斥
     expect(await repoA.listLedgerEntries()).toHaveLength(
       winner === "paid" ? 1 : 2,
     );
+  });
+
+  // #3267：两个 runAudited 环境事务并发对同一 Payout 行登记（独立连接池
+  // + 各自的 PostgresAuditLog，进程内 exclusiveTurns 排队帮不上对方，
+  // 串行只能靠 advisory lock）：仍只成功一条，后到者在锁里读到已登记
+  // 状态抛「已登记」；审计只有先到者一条随事务提交，后到者连业务写
+  // 一起回滚、不留行。
+  it("两个 runAudited 并发登记同一批次行（Promise.allSettled）：只成功一条且审计只有一条（#3267）", async () => {
+    const repoA = new PostgresRepository(poolA);
+    const repoB = new PostgresRepository(poolB);
+    const logA = new PostgresAuditLog(poolA);
+    const logB = new PostgresAuditLog(poolB);
+    const worker = await repoA.createUser({
+      phone: "+64219993061",
+      role: "worker",
+    });
+    const operator = await repoA.createUser({
+      phone: "+64219993062",
+      role: "operator",
+      operatorPermission: "finance",
+    });
+    const { lines } = await repoA.savePayoutWithLines(
+      { at: NOW, operatorId: operator.id },
+      [
+        {
+          workerId: worker.id,
+          amount: 9_000,
+          recovered: 1_000,
+          accountName: "A Ngata",
+          accountNumber: "01-0123-4567890-012",
+          payableEntryIds: ["entry-1"],
+        },
+      ],
+      [],
+    );
+    const lineId = lines[0]!.id;
+    const deps = (repo: Repository) => ({ repo, now: () => NOW });
+    const auditedEntries = (): AuditEntry[] => [
+      {
+        actor: { kind: "user", userId: operator.id },
+        action: "payoutLine.recordResult",
+        subject: { type: "user", id: worker.id },
+        object: null,
+        scopeOrganizationId: null,
+        reason: null,
+      },
+    ];
+
+    const results = await Promise.allSettled([
+      logA.runAudited(auditedEntries, () =>
+        recordPayoutResult(deps(repoA), {
+          lineId,
+          outcome: "paid",
+          bankReference: "TRF-3267-A",
+          operatorId: operator.id,
+        }),
+      ),
+      logB.runAudited(auditedEntries, () =>
+        recordPayoutResult(deps(repoB), {
+          lineId,
+          outcome: "failed",
+          reason: "Account closed",
+          operatorId: operator.id,
+        }),
+      ),
+    ]);
+
+    const fulfilled = results.filter(
+      (
+        r,
+      ): r is PromiseFulfilledResult<
+        Awaited<ReturnType<typeof recordPayoutResult>>
+      > => r.status === "fulfilled",
+    );
+    const rejected = results.filter(
+      (r): r is PromiseRejectedResult => r.status === "rejected",
+    );
+    expect(fulfilled).toHaveLength(1);
+    expect(rejected).toHaveLength(1);
+    expect(rejected[0].reason).toBeInstanceOf(PayoutLineAlreadySettledError);
+    const winner = fulfilled[0].value.outcome;
+    expect((await repoA.listPayoutLines())[0]!.status).toBe(winner);
+    expect(await repoA.listPayoutLineResults()).toHaveLength(1);
+    expect(await repoA.listLedgerEntries()).toHaveLength(
+      winner === "paid" ? 1 : 2,
+    );
+    // 审计只有一条：先到者的 entries 随其环境事务提交；后到者整事务
+    // 回滚，连它 fn 里的写一起不留
+    const auditRows = await poolA.query<{ n: number }>(
+      "SELECT count(*)::int AS n FROM audit_log WHERE action = $1",
+      ["payoutLine.recordResult"],
+    );
+    expect(auditRows.rows[0]!.n).toBe(1);
   });
 
   // #1440：两池同时全批登记同一批次（一路已转账、一路失败）。core 的

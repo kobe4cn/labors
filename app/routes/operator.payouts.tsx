@@ -28,6 +28,7 @@ import {
   parseAdditionalBonusAmount,
   parseAdditionalBonusIdempotencyKey,
 } from "../core/additional-bonus";
+import { getServerAuditLog } from "../core/audit-log.server";
 import type { Cents } from "../core/money";
 import { getServerMarketplace } from "../core/marketplace.server";
 import { isNothingToPayError } from "../core/marketplace";
@@ -239,6 +240,10 @@ function payoutErrorCode(actionData: unknown): PayoutActionError | undefined {
   return actionData.error;
 }
 
+/** runPayout 的审计写失败的固定日志文案（#3268）：不带金额、账号、
+ *  批次明细，也不带错误细节——打款页的日志不出现资金与账户信息。 */
+const PAYOUT_RUN_AUDIT_FAILED = "[operator.payouts] payout.run audit write failed";
+
 export async function action({ request }: Route.ActionArgs) {
   // 检查顺序固定（票面 Watch out）：跨站 → 权限 → intent 分流 →（发放
   // 分支）→ runPayout，任何拒绝（403 / 400）都发生在写库之前。403 要
@@ -257,13 +262,46 @@ export async function action({ request }: Route.ActionArgs) {
   // 打款是资金动作，只认显式意图，不再把「缺 intent」当成打款。
   const intents = form?.getAll("intent") ?? [];
   if (intents.length === 1 && intents[0] === "grantBonus") {
-    return grantBonus(form!, commands);
+    return grantBonus(form!, commands, user.id);
   }
   if (intents.length === 1 && intents[0] === "runPayout") {
     // 生产环境照样能跑（#1309，ADR 0015）：runPayout 只生成「待转账」批次
     // 并记 PAYOUT_PENDING，不调支付网关，不再按网关可用性挡 503。
     try {
-      await commands.runPayout();
+      const payout = await commands.runPayout();
+      // 补写审计（#3268，ADR 0027）：两个财务命令里 runPayout 是唯一不进
+      // 同一事务的——它整段跑在 repo.exclusive("payout") 的独立连接里，
+      // 已转账的账目不能因为审计失败回滚，所以命令成功后用 record() 单独
+      // 补写，不包 runAudited（环境事务里再调会被 exclusive 拒）。批次里
+      // 每个不同 Worker 各一条：返回的批次自 #1307 起不带行（明细在
+      // payout_lines），按批次 id 过滤后按人去重。审计只放 ID，不放金额
+      // 与账号（ADR 0015）。
+      try {
+        const lines = await commands.listPayoutLines();
+        const workerIds = [
+          ...new Set(
+            lines
+              .filter((line) => line.payoutId === payout.id)
+              .map((line) => line.workerId),
+          ),
+        ];
+        if (workerIds.length > 0) {
+          await getServerAuditLog().record(
+            workerIds.map((workerId) => ({
+              actor: { kind: "user", userId: user.id },
+              action: "payout.run",
+              subject: { type: "user", id: workerId },
+              object: { type: "payout", id: payout.id },
+              scopeOrganizationId: null,
+              reason: null,
+            })),
+          );
+        }
+      } catch {
+        // 审计写失败不改变打款结果：只打一条固定文案（不带金额与账号），
+        // 页面照常按打款成功返回（#3268 验收）。
+        console.error(PAYOUT_RUN_AUDIT_FAILED);
+      }
       return data(null);
     } catch (error) {
       // 没有应付（或应付的 Worker 都没有银行账户，#1308）：core 在
@@ -337,8 +375,12 @@ export type BonusActionData =
  * 路由层复制 id 形状规则：core 的 isPlausibleUserId 先挡（404），同一
  * 份校验全仓只有一份。命令层抛的是 data(null, { status })，按 init
  * 状态映射错误码；403 等其余错误原样 throw（#226）。
+ * 审计（#3268，ADR 0027）：Bonus 记录、账本条目与审计行走 runAudited
+ * 的同一环境事务——命令被拒（Worker 不存在、金额 / 原因 / 幂等键不合
+ * 法、键冲突）时 fn 抛错，审计一行不落；表单校验失败在进命令层之前
+ * 就返回，同样不写。理由用表单里那份（与命令同一值）。
  */
-async function grantBonus(form: FormData, commands: Commands) {
+async function grantBonus(form: FormData, commands: Commands, operatorId: string) {
   // 幂等键（#1282）最前面校验：表单隐藏字段带来的不可信输入，形状
   // 不对（缺失、空串、控制字符、斜杠、近形字符、超长、File、重复
   // 字段）一律 400 不写库，不进命令层。键不回落安全值：宁可拒绝，
@@ -389,7 +431,27 @@ async function grantBonus(form: FormData, commands: Commands) {
     );
   }
   try {
-    await commands.grantAdditionalBonus(workerId, amount, reason.text, idempotencyKey);
+    // 条目回调拿到命令返回的新 bonus，用它的 id / workerId 拼对象与主体；
+    // fn 抛错时 runAudited 不追加审计（PG 实现里整事务回滚）。
+    await getServerAuditLog().runAudited(
+      (bonus) => [
+        {
+          actor: { kind: "user", userId: operatorId },
+          action: "additionalBonus.grant",
+          subject: { type: "user", id: bonus.workerId },
+          object: { type: "additionalBonus", id: bonus.id },
+          scopeOrganizationId: null,
+          reason: reason.text,
+        },
+      ],
+      () =>
+        commands.grantAdditionalBonus(
+          workerId,
+          amount,
+          reason.text,
+          idempotencyKey,
+        ),
+    );
     return data({ intent: "grantBonus", granted: true } satisfies BonusActionData);
   } catch (error) {
     const status = bonusErrorStatus(error);

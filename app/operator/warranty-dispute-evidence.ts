@@ -37,12 +37,15 @@ export type WarrantyDisputeVerdictStatus =
 
 /**
  * 只读的裁决视图。经手人下发原始 id（后续票决定是否显示名字）；金额是
- * 分，由路由按语言格式化。pending 时只有 status。
+ * 分，由路由按语言格式化。pending 时只有 status；submittedAt 是提交
+ * 时刻原值（路由只在待确认时下发 ISO 串，给确认表单防 ABA 用，#3185
+ * 2/2）。
  */
 export interface WarrantyDisputeVerdictView {
   status: WarrantyDisputeVerdictStatus;
   kind?: WarrantyDisputeVerdictKind;
   amountCents?: number;
+  submittedAt?: Date;
   submittedBy?: string;
   confirmedBy?: string;
 }
@@ -94,6 +97,9 @@ function verdictOf(dispute: WarrantyDispute): WarrantyDisputeVerdictView {
     ...(dispute.amountCents === undefined
       ? {}
       : { amountCents: dispute.amountCents }),
+    ...(dispute.submittedAt === undefined
+      ? {}
+      : { submittedAt: dispute.submittedAt }),
     ...(dispute.submittedBy === undefined
       ? {}
       : { submittedBy: dispute.submittedBy }),

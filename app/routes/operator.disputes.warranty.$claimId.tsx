@@ -148,6 +148,15 @@ export async function loader({ request, params }: Route.LoaderArgs) {
     photos,
     raisedAt: formatDateTime(evidence.raisedAt, lang),
     verdict,
+    // 确认表单带回的提交时刻（#3185 2/2，防确认一个自己没看到的重新
+    // 提交）：只在裁决待财务确认时下发 ISO 串（保留毫秒，与库里的
+    // Date 相等比较才命中）。reworkOrdered 的 Job Dispute 先例见
+    // operator.disputes.$assignmentId.tsx。
+    submittedAtIso:
+      evidence.verdict.status === "awaitingConfirmation" &&
+      evidence.verdict.submittedAt !== undefined
+        ? evidence.verdict.submittedAt.toISOString()
+        : null,
     canConfirm: confirmability.canConfirm,
     // 提交人本人（不论档位）看到「须由另一位财务确认」的提示。
     selfSubmitted: confirmability.selfSubmitted,
@@ -284,7 +293,13 @@ export async function action({ request, params }: Route.ActionArgs) {
   // 确认分支先于解析裁决种类分流：确认表单没有 kind，不能被当成 400 种类
   // 错误挡掉。
   if (intent === "confirmVerdict") {
-    return confirmVerdict(commands, params.claimId, user.id, claim.workerId);
+    return confirmVerdict(
+      commands,
+      params.claimId,
+      form,
+      user.id,
+      claim.workerId,
+    );
   }
   // 驳回分支同样先于解析裁决种类分流：驳回表单没有 kind / amount，只有
   // intent 和页面读到的 submittedAt（#3122 拆 1/3）。
@@ -382,21 +397,33 @@ export async function action({ request, params }: Route.ActionArgs) {
  * - 已结案、还没提交裁决、Claim 已不在可赔付状态、金额已越过上限：409，
  *   不带 echo（确认表单没有可回填的输入），不写账；
  * - Claim 不可达：与 loader 同一个 404。
- * 确认表单不带回页面加载时的裁决：提交后只能由财务驳回重填（#3122），
- * 页面过期只有「已被别人确认」与「Claim 状态已变」，都由 core 判 409、
- * 不写账。成功后在同一事务里补写一条审计（#3239），被拒不写。
+ * 确认表单带回页面读到的 submittedAt（#3185 2/2，防确认一个自己没看到
+ * 的重新提交）：core 用它做条件写入，读到之后被驳回并重新提交的旧页面
+ * 确认不了（409 conflict、不写账）。提交后只能由财务驳回重填（#3122），
+ * 页面过期还有「已被别人确认」与「Claim 状态已变」，都由 core 判 409、
+ * 不写账。submittedAt 缺失 / 重复 / 不是合法时刻都是 400 字段错误（隐藏
+ * 字段坏了不可能由正常操作触发，写法同 rejectVerdict 的口径），挡在命令
+ * 层之前、不写库。成功后在同一事务里补写一条审计（#3239），被拒不写。
  */
 async function confirmVerdict(
   commands: Commands,
   claimId: string,
+  form: FormData,
   // 审计条目用（#3239）：操作人是当前 Operator，数据主体是原 Worker
   //（Claim 的 workerId，不是 Dispute 上的任何经手人）。
   actorUserId: string,
   subjectWorkerId: string,
 ) {
+  const submittedAt = submittedAtOf(form);
+  if (submittedAt === undefined) {
+    return data({ error: "conflict" } satisfies VerdictFormResult, {
+      status: 400,
+    });
+  }
   try {
     // 补写审计（#3239）：try/catch 在 runAudited 外面，命令被拒（含
-    // 财务门禁 403、四眼 403）时 fn 抛错、一条审计都不落。
+    // 财务门禁 403、四眼 403、submittedAt 对不上 409）时 fn 抛错、一条
+    // 审计都不落。
     await getServerAuditLog().runAudited(
       [
         {
@@ -408,7 +435,7 @@ async function confirmVerdict(
           reason: null,
         },
       ],
-      () => commands.confirmWarrantyDisputeVerdict(claimId),
+      () => commands.confirmWarrantyDisputeVerdict(claimId, submittedAt),
     );
   } catch (error) {
     const errorName = error instanceof Error ? error.name : undefined;
@@ -595,6 +622,7 @@ export default function OperatorWarrantyDisputeEvidencePage() {
     photos,
     raisedAt,
     verdict,
+    submittedAtIso,
     canConfirm,
     selfSubmitted,
     confirmBlockedReason,
@@ -655,7 +683,9 @@ export default function OperatorWarrantyDisputeEvidencePage() {
           {t(lang, "operator.warranty.dispute.verdict.form.error.conflict")}
         </Alert>
       )}
-      {canConfirm && <ConfirmVerdictForm lang={lang} />}
+      {canConfirm && (
+        <ConfirmVerdictForm lang={lang} submittedAtIso={submittedAtIso} />
+      )}
       {/* 确认不了的原因（#2145）：优先于 selfSubmitted 提示——与 core
           的判定顺序一致（Claim 状态 409 先于四眼 403），两个原因同时
           成立时财务看到的是真正挡住确认的那条。所有 Operator 都能看到
@@ -825,12 +855,19 @@ function VerdictForm({
 }
 
 /**
- * 财务确认裁决（#2138）：纯 <Form>，只带隐藏的 intent，点一下直接提交，
- * 不开 JS 也能确认（与 #2137 的裁决表单同一口径；要加二次确认弹窗时
- * 包一层即可）。只在 loader 下发 canConfirm 时渲染；真正的门禁是命令层
- * 的财务检查与 core 的四眼原则，不靠隐藏按钮。
+ * 财务确认裁决（#2138）：纯 <Form>，带隐藏的 intent 与页面读到的
+ * submittedAt（#3185 2/2，防 ABA），点一下直接提交，不开 JS 也能确认
+ *（与 #2137 的裁决表单同一口径；要加二次确认弹窗时包一层即可）。只在
+ * loader 下发 canConfirm 时渲染；真正的门禁是命令层的财务检查与 core
+ * 的四眼原则和提交时刻比对，不靠隐藏按钮。
  */
-function ConfirmVerdictForm({ lang }: { lang: Lang }) {
+function ConfirmVerdictForm({
+  lang,
+  submittedAtIso,
+}: {
+  lang: Lang;
+  submittedAtIso: string | null;
+}) {
   const navigation = useNavigation();
   // loading 只跟本表单的提交走（#2145）：页面其他表单（裁决表单）提交
   // 或普通导航转页时，确认按钮不能跟着转圈。
@@ -838,6 +875,9 @@ function ConfirmVerdictForm({ lang }: { lang: Lang }) {
   return (
     <Form method="post" data-testid="warranty-verdict-confirm">
       <input type="hidden" name="intent" value="confirmVerdict" />
+      {submittedAtIso !== null && (
+        <input type="hidden" name="submittedAt" value={submittedAtIso} />
+      )}
       <Button
         type="submit"
         loading={submitting}

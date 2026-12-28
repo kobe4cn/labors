@@ -5,6 +5,7 @@
 // 文件不各抄一份（写法同 app/test/worker-routes.ts）。
 import { vi } from "vitest";
 
+import { InMemoryAuditLog } from "../core/audit-log";
 import { PRESET_CATEGORIES } from "../core/category";
 import {
   FakeClock,
@@ -15,12 +16,16 @@ import { withInstantPayment } from "../core/fakes/instant-payment";
 import type { Marketplace } from "../core/marketplace";
 import { atCheckInOpen, saveWorkerBankAccountFixture } from "./worker-routes";
 
-/** repository.server / marketplace.server 两个 mock 共享的状态。 */
+/** repository.server / marketplace.server / audit-log.server 三个 mock 共享
+ *  的状态。 */
 export const payoutRouteState = {
   repo: undefined as InMemoryRepository | undefined,
   clock: undefined as FakeClock | undefined,
   // 网关提到共享 state：网关中途失败的用例用 spy 注入 reject。
   gateway: undefined as FakePaymentGateway | undefined,
+  // 审计（#3268）提到共享 state：路由测试直接读它断言写入的记录，
+  // record 抛错的用例用 spy 注入 reject；发生时刻用同一只时钟。
+  auditLog: undefined as InMemoryAuditLog | undefined,
 };
 
 /** loader / action 抛出的重定向与 403 / 404 的捕获，沿用 Worker 路由夹具里那份。 */
@@ -31,11 +36,14 @@ export const PAYOUT_ROUTE_NOW = new Date("2026-12-08T08:00:00.000Z");
 /** 零费率测试 Category（写法同 app/core/marketplace.test.ts 的 setup）。 */
 export const ZERO_FEE_CATEGORY_ID = "test-zero-fee";
 
-/** beforeEach 用：换一套干净的 repo / 时钟 / 网关，并装入零费率 Category。 */
+/** beforeEach 用：换一套干净的 repo / 时钟 / 网关 / 审计，并装入零费率 Category。 */
 export function resetPayoutRouteState(): void {
   payoutRouteState.repo = new InMemoryRepository();
   payoutRouteState.clock = new FakeClock(PAYOUT_ROUTE_NOW);
   payoutRouteState.gateway = new FakePaymentGateway();
+  payoutRouteState.auditLog = new InMemoryAuditLog({
+    now: () => payoutRouteState.clock!.now(),
+  });
   const generalRepair = PRESET_CATEGORIES.find(
     (category) => category.id === "general-repair",
   );
@@ -80,6 +88,17 @@ export async function payoutRouteMarketplaceModule() {
         notifier: new FakeNotifier(),
         photos: new InMemoryPhotoStore(),
         sms: new FakeSmsSender(),
+      })),
+  };
+}
+
+/** audit-log.server 的 mock 工厂（各测试文件的 vi.mock 里包一层）：与
+ *  生产同构的共享 InMemoryAuditLog，测试直读 state.auditLog 断言。 */
+export function payoutRouteAuditLogModule() {
+  return {
+    getServerAuditLog: () =>
+      (payoutRouteState.auditLog ??= new InMemoryAuditLog({
+        now: () => payoutRouteState.clock!.now(),
       })),
   };
 }
