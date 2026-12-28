@@ -474,17 +474,17 @@ const zhCN: Record<keyof typeof enRequester, string> = {
   "requester.jobDetail.republish.hint":
     "工人在开工后放弃了这单，工单价格已退回，平台服务费不退；可以一键重新发布",
   "requester.jobDetail.republish.hintPaymentFee":
-    "工人在开工后放弃了这单，工单价格已退回，平台服务费与支付手续费（{paymentFee}）不退；可以一键重新发布",
+    "工人在开工后放弃了这单，工单价格已退回，平台服务费不退，支付手续费（{paymentFee}）也不退；可以一键重新发布",
   "requester.jobDetail.republish.hintProcessing":
     "工人在开工后放弃了这单，工单价格退款处理中，平台服务费不退；可以一键重新发布",
   "requester.jobDetail.republish.hintProcessingPaymentFee":
-    "工人在开工后放弃了这单，工单价格退款处理中，平台服务费与支付手续费（{paymentFee}）不退；可以一键重新发布",
+    "工人在开工后放弃了这单，工单价格退款处理中，平台服务费不退，支付手续费（{paymentFee}）也不退；可以一键重新发布",
   // 差额是终态（#2335）：partial 变体——已退与差额两个金额由页面用
   // fillTemplate 填充（分开写，不合并成一个总数）。
   "requester.jobDetail.republish.hintShortfall":
     "工人在开工后放弃了这单，工单价格已退 {refunded}，差额 {shortfall} 不会自动退回，平台服务费不退；可以一键重新发布",
   "requester.jobDetail.republish.hintShortfallPaymentFee":
-    "工人在开工后放弃了这单，工单价格已退 {refunded}，差额 {shortfall} 不会自动退回，平台服务费与支付手续费（{paymentFee}）不退；可以一键重新发布",
+    "工人在开工后放弃了这单，工单价格已退 {refunded}，差额 {shortfall} 不会自动退回，平台服务费不退，支付手续费（{paymentFee}）也不退；可以一键重新发布",
   "requester.jobDetail.republish.link": "重新发布",
   // 再发一单（#3095，ADR 0026：复制旧单预填替代草稿）：本人非过期单
   // 详情页的次级链接，打开发布页按旧单预填。
