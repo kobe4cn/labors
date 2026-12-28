@@ -277,6 +277,10 @@ const LEDGER_FINANCE_OPERATOR_PHONE = "+642100030071";
 // operator-1 / operator-2，避开 60 秒发码限频）。
 const AUDIT_LOG_FINANCE_OPERATOR_PHONE = "+642100031771";
 const AUDIT_LOG_GENERAL_OPERATOR_PHONE = "+642100031772";
+// #3105 组织侧补写审计的专用号：Organization 的 Member（现建、以组织身份
+// 打回）与查看审计页的 general Operator（现建，避开 60 秒发码限频）。
+const AUDIT_ORG_MEMBER_PHONE = "+642100031051";
+const AUDIT_ORG_OPERATOR_PHONE = "+642100031052";
 // #3178 审计记录页筛选：专用 general Operator 与两个操作人（现建账号，
 // 不复用种子号，避开 60 秒发码限频；按 id 挑行，不受库里别的记录影响）。
 const AUDIT_FILTER_GENERAL_OPERATOR_PHONE = "+642100031781";
@@ -17801,8 +17805,8 @@ test.describe.serial("主链路", () => {
 
     // #3136（ACC-015，票面 Browser check 1）：内容是纯文本、文件名 x.png、
     // Content-Type 伪装成 image/png 的照片，服务端按魔数认不出 → 400，
-    // 页面停在打回表单、照片字段显示 invalid 提示，Assignment 仍是
-    // evidenceSubmitted、没有打回记录。
+    // 页面停在打回表单、照片字段显示 notImage 提示（#3254），Assignment
+    // 仍是 evidenceSubmitted、没有打回记录。
     await page.locator('input[name="photos"]').setInputFiles([
       {
         name: "x.png",
@@ -17818,8 +17822,14 @@ test.describe.serial("主链路", () => {
     await rejectButton.click();
     expect((await fakeRejected).status()).toBe(400);
     await expect(
-      page.getByText("The photo field is invalid.", { exact: true }),
+      page.getByText("The file must be a JPG, PNG, WebP or HEIC image.", {
+        exact: true,
+      }),
     ).toBeVisible();
+    // #3254：旧的含糊文案不再出现。
+    await expect(
+      page.getByText("The photo field is invalid.", { exact: true }),
+    ).toHaveCount(0);
     await expect(rejectButton).toBeVisible();
     const afterFake = await pool.query<{
       status: string;
@@ -31294,6 +31304,161 @@ test.describe.serial("主链路", () => {
     } finally {
       await financeContext.close();
       await generalContext.close();
+    }
+  });
+
+  // #3105（Audit Log 8/11）：组织侧对别人数据的写操作补写审计，经运营
+  // 「审计记录」页可查。本场自建 Organization（requester-1 管理员 + 专用
+  // Member）。① Member 以组织身份在 Job 详情页打回一张 Organization 单
+  //（理由 + 照片）→ general Operator 打开 /operator/audit-log，最新一行是
+  // 「Assignment rejected」：操作人是 Member、对象是这条 Assignment、范围是
+  // 该 Organization、理由「—」（打回理由不复制进审计）。② 管理员在成员页
+  // 给 Member 设付款上限 → 审计页最新一行是「Payment limit set」，对象是
+  // 该 Organization。audit_log 总数每步恰好 +1（expect.poll）。
+  test("组织侧补写审计：Member 打回 Organization 单、管理员设付款上限，审计记录页最新一行依次是 Assignment rejected、Payment limit set（#3105）", async ({
+    browser,
+  }) => {
+    const orgName = "E2E Org Audit Ltd";
+    const memberName = "E2E Audit Member";
+    await repo.createUser({
+      phone: AUDIT_ORG_MEMBER_PHONE,
+      role: "requester",
+      displayName: memberName,
+    });
+    await repo.createUser({
+      phone: AUDIT_ORG_OPERATOR_PHONE,
+      role: "operator",
+      operatorPermission: "general",
+    });
+    const organization = await seedE2eOrganization(orgName);
+    const member = (await repo.getUserByPhone(AUDIT_ORG_MEMBER_PHONE))!;
+    await repo.addOrganizationMember({
+      orgId: organization.id,
+      userId: member.id,
+      role: "member",
+    });
+
+    // Organization 单推到待验收。整套跑到这里 worker-1 名下进行中的单
+    // 已超过 newcomer 并发上限，Favorite / Priority Window 也可能挡抢单：
+    // 只在造单期间临时放开，造完按快照恢复（写法同 #1614、#2756 用例）。
+    const job = await publishE2eJob(organization.id, "E2E org audit reject job");
+    const tierRulesBefore = await repo.listTierRules();
+    const openPhaseBefore = await repo.getOpenPhaseConfig();
+    await repo.saveTierRules(
+      tierRulesBefore.map((rule) =>
+        rule.tier === "newcomer"
+          ? { ...rule, maxConcurrentAssignments: 100 }
+          : rule,
+      ),
+    );
+    await repo.saveOpenPhaseConfig({
+      ...openPhaseBefore,
+      favoriteMinutes: 0,
+      priorityMinutes: 0,
+    });
+    let assignment: Awaited<ReturnType<typeof grabAndCheckIn>>;
+    try {
+      assignment = await grabAndCheckIn("worker-1", job.id);
+      await submitEvidence("worker-1", assignment.id);
+    } finally {
+      await repo.saveTierRules(tierRulesBefore);
+      await repo.saveOpenPhaseConfig(openPhaseBefore);
+    }
+
+    const auditCount = async () =>
+      Number(
+        (await pool.query<{ n: string }>("select count(*) as n from audit_log"))
+          .rows[0].n,
+      );
+    const latestRow = (page: Page) => page.locator("main tbody tr").first();
+
+    const memberContext = await browser.newContext({
+      baseURL: process.env.E2E_BASE_URL,
+    });
+    const operatorContext = await browser.newContext({
+      baseURL: process.env.E2E_BASE_URL,
+    });
+    try {
+      // ① Member 以组织身份打回。
+      const memberPage = await memberContext.newPage();
+      const detailPath = `/requester/jobs/${job.id}`;
+      await login(memberPage, AUDIT_ORG_MEMBER_PHONE, detailPath);
+      await expect(
+        memberPage
+          .getByRole("heading", { level: 1 })
+          .getByText("Evidence submitted", { exact: true }),
+      ).toBeVisible();
+      const beforeReject = await auditCount();
+      await memberPage
+        .getByLabel("Reason for the rejection")
+        .fill("The tap still leaks (e2e-3105).");
+      const rejectButton = memberPage.getByRole("button", {
+        name: "Reject and request rework",
+      });
+      await expect(rejectButton).toBeVisible();
+      await memberPage
+        .locator('input[name="photos"]')
+        .setInputFiles([PLACEHOLDER_JPEG_PHOTO]);
+      await rejectButton.click();
+      await expect(rejectButton).toHaveCount(0);
+      await expect(
+        memberPage
+          .getByRole("heading", { level: 1 })
+          .getByText("Sent back", { exact: true }),
+      ).toBeVisible();
+      await expect.poll(auditCount).toBe(beforeReject + 1);
+
+      const operator = await operatorContext.newPage();
+      await login(operator, AUDIT_ORG_OPERATOR_PHONE, "/operator/audit-log");
+      await expect(
+        operator.getByRole("heading", { level: 1, name: "Audit log" }),
+      ).toBeVisible();
+      await expect(latestRow(operator).getByRole("cell")).toHaveText([
+        /\S/,
+        memberName,
+        "Assignment rejected",
+        /\S/,
+        `assignment ${assignment.id}`,
+        orgName,
+        "—",
+      ]);
+
+      // ② 管理员在成员页给 Member 设付款上限。
+      const admin = requesterPage!;
+      const membersPath = `/requester/organizations/${organization.id}/members`;
+      await admin.goto(membersPath);
+      if (admin.url().includes("/login")) {
+        await login(admin, "+64210000001", membersPath);
+      }
+      const memberRow = admin
+        .locator("tbody tr")
+        .filter({ hasText: AUDIT_ORG_MEMBER_PHONE });
+      await expect(memberRow).toHaveCount(1);
+      const beforeLimit = await auditCount();
+      await memberRow.getByLabel("Payment limit per job (NZD)").fill("300");
+      await memberRow.getByRole("button", { name: "Set limit" }).click();
+      await expect(
+        admin.getByText("Payment limit updated", { exact: true }),
+      ).toBeVisible();
+      await expect(memberRow.locator("[data-payment-limit]")).toHaveText(
+        "NZ$300.00",
+      );
+      await expect.poll(auditCount).toBe(beforeLimit + 1);
+
+      await operator.reload();
+      await expect(latestRow(operator).getByRole("cell")).toHaveText([
+        /\S/,
+        /\S/,
+        "Payment limit set",
+        // 数据主体列是「名字 (id)」（subjectLabelOf）。
+        `${memberName} (${member.id})`,
+        `organization ${organization.id}`,
+        orgName,
+        "—",
+      ]);
+    } finally {
+      await memberContext.close();
+      await operatorContext.close();
     }
   });
 

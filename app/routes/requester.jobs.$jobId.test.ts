@@ -16,6 +16,7 @@ import { createElement, type ComponentType } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { createRoutesStub } from "react-router";
 
+import { InMemoryAuditLog } from "../core/audit-log";
 import type { Marketplace } from "../core/marketplace";
 import {
   FakeNotifier,
@@ -91,6 +92,28 @@ import { serializeLangCookie } from "../i18n/lang.server";
 
 vi.mock("../db/repository.server", () => workerRouteRepositoryModule());
 vi.mock("../core/marketplace.server", () => workerRouteMarketplaceModule());
+
+// #3105（Audit Log 8/11）：本文件的 repository mock 不导出 getServerPool，
+// 审计断言换内存实现（写法同 operator.audit-log.test.ts 的 vi.hoisted
+// state）。tick 递进让每条记录发生时刻互不相同。
+const auditState = vi.hoisted(() => {
+  const NOW_MS = Date.parse("2026-12-27T05:00:00Z");
+  return {
+    nowMs: NOW_MS,
+    audit: undefined as InstanceType<typeof InMemoryAuditLog> | undefined,
+    tick: 0,
+  };
+});
+
+vi.mock("../core/audit-log.server", async () => {
+  const { InMemoryAuditLog } = await import("../core/audit-log");
+  return {
+    getServerAuditLog: () =>
+      (auditState.audit ??= new InMemoryAuditLog({
+        now: () => new Date(auditState.nowMs + auditState.tick++ * 1000),
+      })),
+  };
+});
 
 /** 详情页退款卡下发的数据（#1875，#2335）：每行按网关结果拆 Refunded /
  *  Refund processing / 终态差额三格，只有金额、没有网关原始记录。
@@ -224,6 +247,12 @@ beforeEach(() => {
   mockTranslation.translator = new RecordingTranslator();
   mockTranslation.cache = new InMemoryTranslationCache();
   mockTranslation.content = undefined;
+  // #3105：每个用例一份全新审计（单例不能等 getServerAuditLog 首次调用
+  // 才创建，mock 里的 ??= 与这里共用同一份）。
+  auditState.tick = 0;
+  auditState.audit = new InMemoryAuditLog({
+    now: () => new Date(auditState.nowMs + auditState.tick++ * 1000),
+  });
 });
 
 /** requester-1 的测试单 + 一条 FEE 账本条目；返回建好的 Job。 */
@@ -3588,7 +3617,7 @@ describe("/requester/jobs/:jobId action：打回（#768）", () => {
         );
         return fd;
       },
-      code: "invalid",
+      code: "notImage",
     },
   ])("照片 $label：400 photo $code，不调 Core（状态不推进、rejections 空）", async ({ build, code }) => {
     const { requesterJobDetail, job, assignment, cookie } =
@@ -16793,5 +16822,427 @@ describe("/requester/jobs/:jobId 页面：failed / canceled 退款显示「退�
     const html = renderDetail(requesterJobDetail.default, RequesterLayout, data);
     expect(html.match(/<h2[^>]*>Refunded<\/h2>/g) ?? []).toHaveLength(1);
     expect(html.match(/<h2[^>]*>Refund processing<\/h2>/g) ?? []).toHaveLength(0);
+  });
+});
+
+/**
+ * Organization 成员管理与 Member 以组织身份对 Worker 的操作补写审计
+ *（#3105，Audit Log 8/11）：6 个影响 Worker 记录的 intent（reopen /
+ * rate / escalate / reject / raiseWarrantyClaim / raiseWarrantyDispute）
+ * 在 Organization 名下的 Job 上成功后各写一条，范围是 orgId；同样的
+ * 操作在个人 Job（onBehalfOf 为空）上不写。被拒 / 409 的 intent 不写。
+ * 审计经 vi.mock 的内存实现断言完整字段：actor 是当前 Member，数据主体
+ * 是 Assignment 的 Worker，对象是这条 Assignment，理由一律留空。
+ */
+describe("/requester/jobs/:jobId action：补写审计（#3105）", () => {
+  const CASES = [
+    { intent: "reopen", label: "重新放出", action: "noShow.reopen" },
+    { intent: "rate", label: "评分", action: "worker.rate" },
+    { intent: "escalate", label: "交终裁", action: "dispute.escalate" },
+    { intent: "reject", label: "打回", action: "assignment.reject" },
+    { intent: "raiseWarrantyClaim", label: "发起质保", action: "warrantyClaim.raise" },
+    { intent: "raiseWarrantyDispute", label: "发起质保 Dispute", action: "warrantyDispute.raise" },
+  ] as const;
+
+  type CaseIntent = (typeof CASES)[number]["intent"];
+
+  const CLAIM_DESCRIPTION = "Tap in the kitchen is still dripping";
+  const CLAIM_FIELDS = {
+    intent: "raiseWarrantyClaim",
+    description: CLAIM_DESCRIPTION,
+  };
+  const STATEMENT = "Still leaking after the repair visit";
+
+  function auditList() {
+    return auditState.audit!.list({}, { page: 1, pageSize: 50 });
+  }
+
+  /** Organization（requester-1 当 admin）+ Member（requester-2）：写法同
+   *  各 describe 里的 seedOrgXxx。 */
+  async function seedOrgWithMember(repo: InMemoryRepository) {
+    await seedWorkerRouteUsers(repo);
+    await repo.createUser({
+      id: "requester-2",
+      phone: "+64210000009",
+      role: "requester",
+    });
+    const org = await seedOrganization(repo);
+    await repo.addOrganizationMember({
+      orgId: org.id,
+      userId: "requester-2",
+      role: "member",
+    });
+    return org;
+  }
+
+  /** 推过 No-show 截止并跑一轮判定，时钟停在 20:30Z：距窗口结束
+   *  22:00Z 90 分钟，恰好满足重新放出门槛（写法同个人版
+   *  noShowJudgedJob）。 */
+  async function judgeNoShow(marketplace: Marketplace, jobId: string) {
+    const grabbed = await marketplace.grab("worker-1", jobId);
+    workerRouteState.clock!.set(new Date("2027-01-11T20:30:00Z"));
+    await noShowRule({
+      repo: workerRouteState.repo!,
+      notifier: new FakeNotifier(),
+    })(workerRouteState.clock!.now());
+    const judged = await workerRouteState.repo!.getAssignment(grabbed.id);
+    expect(judged?.status).toBe("withdrawn");
+    expect(judged?.noShowAt).toBeDefined();
+    return grabbed;
+  }
+
+  /** Org 夹具：org.id 名下的单按 intent 推到对应状态，返回 action 调用
+   *  与期望的审计对象（Assignment id）。Member 的会话在 post 的 Cookie 里。 */
+  async function seedOrgCase(intent: CaseIntent) {
+    const routes = await loadRoutes();
+    const repo = workerRouteState.repo!;
+    if (intent === "reopen") {
+      // reopen 还没有 Org 版夹具：seedOrgOpenJob（走 marketplace 发布，
+      // 扣款与记账齐全）+ No-show 判定。
+      const { org, job } = await seedOrgOpenJob(routes.marketplace);
+      const grabbed = await judgeNoShow(routes.marketplace, job.id);
+      const cookie = await routes.commitLogin(
+        new Request("http://x/"),
+        "requester-2",
+      );
+      return {
+        requesterJobDetail: routes.requesterJobDetail,
+        orgId: org.id,
+        assignmentId: grabbed.id,
+        post: () =>
+          formActionArgs(job.id, { intent: "reopen" }, { Cookie: cookie }),
+      };
+    }
+    const org = await seedOrgWithMember(repo);
+    if (intent === "reject") {
+      const { job, assignment } = await seedEvidenceSubmitted(
+        routes.marketplace,
+        org.id,
+      );
+      const cookie = await routes.commitLogin(
+        new Request("http://x/"),
+        "requester-2",
+      );
+      return {
+        requesterJobDetail: routes.requesterJobDetail,
+        orgId: org.id,
+        assignmentId: assignment.id,
+        post: () =>
+          multipartActionArgs(job.id, rejectForm(), { Cookie: cookie }),
+      };
+    }
+    if (intent === "rate") {
+      const { job, assignment } = await seedAcceptedJob(
+        routes.marketplace,
+        org.id,
+      );
+      const cookie = await routes.commitLogin(
+        new Request("http://x/"),
+        "requester-2",
+      );
+      return {
+        requesterJobDetail: routes.requesterJobDetail,
+        orgId: org.id,
+        assignmentId: assignment.id,
+        post: () =>
+          formActionArgs(job.id, { intent: "rate", score: "5" }, { Cookie: cookie }),
+      };
+    }
+    if (intent === "escalate") {
+      const { job, assignment } = await seedReworkSubmitted(
+        routes.marketplace,
+        routes.disputes,
+        org.id,
+      );
+      const cookie = await routes.commitLogin(
+        new Request("http://x/"),
+        "requester-2",
+      );
+      return {
+        requesterJobDetail: routes.requesterJobDetail,
+        orgId: org.id,
+        assignmentId: assignment.id,
+        post: () =>
+          formActionArgs(job.id, { intent: "escalate" }, { Cookie: cookie }),
+      };
+    }
+    if (intent === "raiseWarrantyClaim") {
+      const { job, assignment } = await seedAcceptedJob(
+        routes.marketplace,
+        org.id,
+      );
+      const cookie = await routes.commitLogin(
+        new Request("http://x/"),
+        "requester-2",
+      );
+      return {
+        requesterJobDetail: routes.requesterJobDetail,
+        orgId: org.id,
+        assignmentId: assignment.id,
+        post: () =>
+          formActionArgs(job.id, { ...CLAIM_FIELDS }, { Cookie: cookie }),
+      };
+    }
+    // raiseWarrantyDispute：已验收 + 一张被 Worker 拒绝（refused）的
+    // Claim（写法同质保 Dispute describe 的 seedOrgRefused）。
+    const { job, assignment } = await seedAcceptedJob(
+      routes.marketplace,
+      org.id,
+    );
+    const claim = await routes.warrantyClaims.raise(org.id, assignment.id, {
+      text: CLAIM_DESCRIPTION,
+      lang: "en",
+    });
+    await routes.warrantyClaims.refuse("worker-1", claim.id);
+    const cookie = await routes.commitLogin(
+      new Request("http://x/"),
+      "requester-2",
+    );
+    return {
+      requesterJobDetail: routes.requesterJobDetail,
+      orgId: org.id,
+      assignmentId: assignment.id,
+      post: () =>
+        formActionArgs(
+          job.id,
+          {
+            intent: "raiseWarrantyDispute",
+            claimId: claim.id,
+            statement: STATEMENT,
+          },
+          { Cookie: cookie },
+        ),
+    };
+  }
+
+  /** 个人单对照夹具：requester-1 自己的单（requesterId 缺省）+ 自己的
+   *  会话，onBehalfOf 为空。 */
+  async function seedPersonalCase(intent: CaseIntent) {
+    const routes = await loadRoutes();
+    if (intent === "reopen") {
+      const job = await publishMyJob(routes.marketplace);
+      const grabbed = await judgeNoShow(routes.marketplace, job.id);
+      const cookie = await routes.commitLogin(
+        new Request("http://x/"),
+        "requester-1",
+      );
+      return {
+        requesterJobDetail: routes.requesterJobDetail,
+        post: () =>
+          formActionArgs(job.id, { intent: "reopen" }, { Cookie: cookie }),
+      };
+    }
+    if (intent === "reject") {
+      const { job } = await seedEvidenceSubmitted(routes.marketplace);
+      const cookie = await routes.commitLogin(
+        new Request("http://x/"),
+        "requester-1",
+      );
+      return {
+        requesterJobDetail: routes.requesterJobDetail,
+        post: () =>
+          multipartActionArgs(job.id, rejectForm(), { Cookie: cookie }),
+      };
+    }
+    if (intent === "rate") {
+      const { job } = await seedAcceptedJob(routes.marketplace);
+      const cookie = await routes.commitLogin(
+        new Request("http://x/"),
+        "requester-1",
+      );
+      return {
+        requesterJobDetail: routes.requesterJobDetail,
+        post: () =>
+          formActionArgs(job.id, { intent: "rate", score: "5" }, { Cookie: cookie }),
+      };
+    }
+    if (intent === "escalate") {
+      const { job } = await seedReworkSubmitted(routes.marketplace, routes.disputes);
+      const cookie = await routes.commitLogin(
+        new Request("http://x/"),
+        "requester-1",
+      );
+      return {
+        requesterJobDetail: routes.requesterJobDetail,
+        post: () =>
+          formActionArgs(job.id, { intent: "escalate" }, { Cookie: cookie }),
+      };
+    }
+    if (intent === "raiseWarrantyClaim") {
+      const { job } = await seedAcceptedJob(routes.marketplace);
+      const cookie = await routes.commitLogin(
+        new Request("http://x/"),
+        "requester-1",
+      );
+      return {
+        requesterJobDetail: routes.requesterJobDetail,
+        post: () =>
+          formActionArgs(job.id, { ...CLAIM_FIELDS }, { Cookie: cookie }),
+      };
+    }
+    const { job, assignment } = await seedAcceptedJob(routes.marketplace);
+    const claim = await routes.warrantyClaims.raise(
+      "requester-1",
+      assignment.id,
+      { text: CLAIM_DESCRIPTION, lang: "en" },
+    );
+    await routes.warrantyClaims.refuse("worker-1", claim.id);
+    const cookie = await routes.commitLogin(
+      new Request("http://x/"),
+      "requester-1",
+    );
+    return {
+      requesterJobDetail: routes.requesterJobDetail,
+      post: () =>
+        formActionArgs(
+          job.id,
+          {
+            intent: "raiseWarrantyDispute",
+            claimId: claim.id,
+            statement: STATEMENT,
+          },
+          { Cookie: cookie },
+        ),
+    };
+  }
+
+  it.each(CASES)(
+    "Organization 的单 $label（$intent）：302，写 1 条动作 $action 的审计（数据主体 Worker、对象 Assignment、范围 orgId）",
+    async ({ intent, action }) => {
+      const seeded = await seedOrgCase(intent);
+
+      const result = await runAction(seeded.requesterJobDetail, seeded.post());
+
+      expect(result.status).toBe(302);
+      const { rows, total } = await auditList();
+      expect(total).toBe(1);
+      expect(rows[0]).toMatchObject({
+        actor: { kind: "user", userId: "requester-2" },
+        action,
+        subject: { type: "user", id: "worker-1" },
+        object: { type: "assignment", id: seeded.assignmentId },
+        scopeOrganizationId: seeded.orgId,
+        reason: null,
+      });
+      expect(rows[0].occurredAt).toBeInstanceOf(Date);
+    },
+  );
+
+  it.each(CASES)(
+    "个人单 $label（$intent）：302，一条审计都不写",
+    async ({ intent }) => {
+      const seeded = await seedPersonalCase(intent);
+
+      const result = await runAction(seeded.requesterJobDetail, seeded.post());
+
+      expect(result.status).toBe(302);
+      const { rows, total } = await auditList();
+      expect(total).toBe(0);
+      expect(rows).toEqual([]);
+    },
+  );
+
+  it.each(CASES)(
+    "被移出该 Organization、只在别的 Organization 里的用户 $label（$intent）：被拒（403/404），状态不变，一条审计都不写",
+    async ({ intent }) => {
+      const seeded = await seedOrgCase(intent);
+      const repo = workerRouteState.repo!;
+      await repo.removeOrganizationMember(seeded.orgId, "requester-2");
+      // 跨企业：requester-2 是另一个 Organization 的管理员
+      await repo.createOrganizationWithAdmin(
+        { name: "Other Org Ltd", nzbn: "9429041234567", createdAt: new Date("2026-01-05T08:00:00Z") },
+        "requester-2",
+      );
+      const before = await repo.getAssignment(seeded.assignmentId);
+
+      const result = await runAction(seeded.requesterJobDetail, seeded.post());
+
+      expect([403, 404]).toContain(result.status);
+      expect(await repo.getAssignment(seeded.assignmentId)).toEqual(before);
+      const { total } = await auditList();
+      expect(total).toBe(0);
+    },
+  );
+
+  it("被拒的 intent 不写审计：escalate 状态不符 409 → 0 条", async () => {
+    const routes = await loadRoutes();
+    const org = await seedOrgWithMember(workerRouteState.repo!);
+    const cookie = await routes.commitLogin(
+      new Request("http://x/"),
+      "requester-2",
+    );
+
+    // escalate 的前置不符（还在待验收，没进过 Rework）：409，不写审计。
+    const { job } = await seedEvidenceSubmitted(routes.marketplace, org.id);
+    const conflict = await runAction(
+      routes.requesterJobDetail,
+      formActionArgs(job.id, { intent: "escalate" }, { Cookie: cookie }),
+    );
+
+    expect(conflict.status).toBe(409);
+    expect(conflict.body).toEqual({ conflict: true, intent: "escalate" });
+    const { rows, total } = await auditList();
+    expect(total).toBe(0);
+    expect(rows).toEqual([]);
+  });
+
+  it("被拒的 intent 不写审计：评分成功后重复评分 409 → 仍只有第 1 条", async () => {
+    const routes = await loadRoutes();
+    const org = await seedOrgWithMember(workerRouteState.repo!);
+    const cookie = await routes.commitLogin(
+      new Request("http://x/"),
+      "requester-2",
+    );
+    const accepted = await seedAcceptedJob(routes.marketplace, org.id);
+
+    const first = await runAction(
+      routes.requesterJobDetail,
+      formActionArgs(
+        accepted.job.id,
+        { intent: "rate", score: "5" },
+        { Cookie: cookie },
+      ),
+    );
+    expect(first.status).toBe(302);
+    const again = await runAction(
+      routes.requesterJobDetail,
+      formActionArgs(
+        accepted.job.id,
+        { intent: "rate", score: "5" },
+        { Cookie: cookie },
+      ),
+    );
+
+    expect(again.status).toBe(409);
+    const { rows, total } = await auditList();
+    expect(total).toBe(1);
+    expect(rows[0]).toMatchObject({
+      action: "worker.rate",
+      subject: { type: "user", id: "worker-1" },
+    });
+  });
+
+  it("Organization 的单 重新放出时快照里找不到原 Assignment：fail-closed，409 conflict，不调命令（单仍 grabbed、reopenedAt 不存在），0 条审计", async () => {
+    const seeded = await seedOrgCase("reopen");
+    const repo = workerRouteState.repo!;
+    const jobId = (await repo.getAssignment(seeded.assignmentId))!.jobId;
+    // 只让 action 的归属门快照（loadRequesterJobAccess 的 listAssignments）
+    // 读不到这条 Assignment；命令层自己的读取仍走真实存储——模拟快照与
+    // 存储不一致时命令本可成功、审计却拿不到对象的情形。
+    const realList = repo.listAssignments.bind(repo);
+    vi.spyOn(repo, "listAssignments").mockImplementationOnce(async () =>
+      (await realList()).filter((a) => a.id !== seeded.assignmentId),
+    );
+
+    const result = await runAction(seeded.requesterJobDetail, seeded.post());
+
+    expect(result.status).toBe(409);
+    expect(result.body).toEqual({ conflict: true, intent: "reopen" });
+    const stuck = (await repo.getJob(jobId))!;
+    expect(stuck.status).toBe("grabbed");
+    expect(stuck.reopenedAt).toBeUndefined();
+    const { rows, total } = await auditList();
+    expect(total).toBe(0);
+    expect(rows).toEqual([]);
   });
 });

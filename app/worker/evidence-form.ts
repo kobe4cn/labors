@@ -37,6 +37,7 @@ export interface EvidenceFieldErrors {
   photo?:
     | "required"
     | "invalid"
+    | "notImage"
     | "tooMany"
     | "tooLarge"
     | "tooFew"
@@ -228,14 +229,16 @@ export function collectPhotos(
 
 /**
  * 逐张读字节并按魔数识别类型（ACC-015）：任一张认不出（非图片、伪装
- * Content-Type 的文本、空字节）→ { error: "invalid" }，调用方整单 400；
- * 全部认得 → 字节与魔数识别出的 contentType。contentType 不再直通客户端
- * File.type：白名单外的类型、与字节不符的类型都到不了 Core。
+ * Content-Type 的文本、空字节）→ { error: "notImage" }（#3254，与字符串
+ * 条目的篡改码 invalid 区分开，文案与 Credential 的 photoNotImage 同一
+ * 条），调用方整单 400；全部认得 → 字节与魔数识别出的 contentType。
+ * contentType 不再直通客户端 File.type：白名单外的类型、与字节不符的
+ * 类型都到不了 Core。
  */
 export async function loadCheckedPhotos(
   files: File[],
 ): Promise<
-  { error: "invalid" } | { photos: { data: Uint8Array; contentType: string }[] }
+  { error: "notImage" } | { photos: { data: Uint8Array; contentType: string }[] }
 > {
   const reads = await Promise.all(files.map((file) => file.arrayBuffer()));
   const photos: { data: Uint8Array; contentType: string }[] = [];
@@ -243,7 +246,7 @@ export async function loadCheckedPhotos(
     const data = new Uint8Array(buffer);
     const contentType = sniffPhotoContentType(data);
     if (contentType === undefined) {
-      return { error: "invalid" };
+      return { error: "notImage" };
     }
     photos.push({ data, contentType });
   }
@@ -252,14 +255,14 @@ export async function loadCheckedPhotos(
 
 /**
  * 非空文件 → Core 的照片输入：字节过魔数校验（loadCheckedPhotos，认不
- * 出整单 invalid），photoCapturedAt 按序挂上（#555）。隐藏字段的个数与
+ * 出整单 notImage），photoCapturedAt 按序挂上（#555）。隐藏字段的个数与
  * 非空文件对不上（客户端没生成 / 篡改）时整组不挂：全部视同未提供，
  * Core 按 capturedAtMissing 整单拒绝（#667），解析层不因此 400。
  */
 async function photoInputs(
   fd: FormData,
   files: File[],
-): Promise<{ error: "invalid" } | { photos: UploadedPhoto[] }> {
+): Promise<{ error: "notImage" } | { photos: UploadedPhoto[] }> {
   const loaded = await loadCheckedPhotos(files);
   if ("error" in loaded) {
     return loaded;
@@ -321,8 +324,11 @@ export async function parseCheckInForm(
   }
   const photos = await photoInputs(fd, photoFiles);
   if ("error" in photos) {
-    // 字节认不出图片类型（ACC-015）：整单 400，不进 Core 命令。
-    fieldErrors.photo = "invalid";
+    // 字节认不出图片类型（ACC-015）：整单 400，不进 Core 命令。错误码
+    // 从 loadCheckedPhotos 原样透传（notImage，#3254），不在这里改写成
+    // 字面量——篡改请求（字符串条目）的 invalid 在 collectPhotos 就拦下，
+    // 文案不变。
+    fieldErrors.photo = photos.error;
     return { ok: false, fieldErrors };
   }
   return {
@@ -372,8 +378,8 @@ export async function parseEvidenceForm(
   }
   const photos = await photoInputs(fd, photoFiles);
   if ("error" in photos) {
-    // 字节认不出图片类型（ACC-015）：整单 400，不进 Core 命令。
-    fieldErrors.photo = "invalid";
+    // 同 parseCheckInForm：错误码从 loadCheckedPhotos 原样透传（#3254）。
+    fieldErrors.photo = photos.error;
     return { ok: false, fieldErrors };
   }
   return {

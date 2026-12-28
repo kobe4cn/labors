@@ -180,7 +180,7 @@ describe("parseRejectForm：照片字段（#768 拆 1）", () => {
     { label: "GIF（白名单外的图片）", bytes: GIF_BYTES },
     { label: "占位字节", bytes: new Uint8Array([7, 7, 7]) },
   ])(
-    "$label + 伪装成 image/png → 400 photo invalid，不进 Core 命令",
+    "$label + 伪装成 image/png → 400 photo notImage，不进 Core 命令",
     async ({ bytes }) => {
       const fd = rejectForm("Redo please", 0);
       fd.append("photos", new File([bytes], "x.png", { type: "image/png" }));
@@ -189,7 +189,7 @@ describe("parseRejectForm：照片字段（#768 拆 1）", () => {
 
       expect(parsed).toEqual({
         ok: false,
-        fieldErrors: { photo: "invalid" },
+        fieldErrors: { photo: "notImage" },
       });
     },
   );
