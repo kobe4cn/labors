@@ -58,3 +58,5 @@
 
 - **手动发放的 Additional Bonus 与 Write-off 不走四眼**：这两项的四眼确认首发不做，仍按现状一步生效、不经过「发起—确认」。理由：这是内部手工流程，线下一定有人确认。资金类 Dispute 裁决的四眼已经上线、不在本次决定范围内，照旧。
 - **Operator Duty 集合首发不做**：Operator 身上仍是单值的权限字段，取值 general / finance 两档，finance 包含 general 的权限——资金操作只有 finance 能做，其余运营操作两种权限都能做，仍按 [ADR 0006](0006-operator-permission-column.md) 的现状，不做迁移。这与本文「## Operator」一节相反（财务只含资金类 Permission、不再包含普通运营，现有财务 Operator 同时拿到两个 Duty），该拆分首发不落地。
+
+首发落地的实际口径（含资金类审计的可见范围）另见 [ADR 0027](0027-consent-audit-log-and-data-retention.md)「首发实现（2026-12）」一节。
