@@ -11,7 +11,7 @@
 // 已登记过的不传（见 requester.jobs.$jobId loader）；这里每行封顶到本
 // 行差额、额度多出的部分丢掉。refund-status.ts 不改：
 // refundLineDisplay 仍按分录自身的网关结果拆，抵扣只发生在下发前的
-// 这一步（Grab 后取消卡、放弃提示的同类抵扣归 #3187）。
+// 这一步（退款卡、Grab 后取消卡、放弃提示三处共用，#3127/#3187）。
 import type { Cents } from "../core/money";
 import type { RefundLineDisplay } from "./refund-status";
 
