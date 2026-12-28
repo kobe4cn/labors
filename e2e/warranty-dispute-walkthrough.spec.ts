@@ -49,6 +49,11 @@ const SCENARIO_FINANCE_PHONE = "+64210000210";
 const BLOCKED_WORKER_PHONE = "+64210000211";
 const BLOCKED_GENERAL_PHONE = "+64210000212";
 const BLOCKED_FINANCE_PHONE = "+64210000213";
+// 第六个用例（#3185 2/2）：页面开着时裁决被驳回并重新提交，旧页面确认
+// 409 冲突。
+const STALE_WORKER_PHONE = "+64210000223";
+const STALE_GENERAL_PHONE = "+64210000224";
+const STALE_FINANCE_PHONE = "+64210000225";
 
 test.describe.serial("质保期 Dispute 走通检查（#2027）", () => {
   let generalPage: Page | undefined;
@@ -666,6 +671,135 @@ test.describe.serial("质保期 Dispute 走通检查（#2027）", () => {
       [claim.id],
     );
     expect(disputeRows).toEqual([{ confirmed_by: null, resolved_at: null }]);
+  });
+
+  // #3185 Scenario（2/2）：财务打开待确认裁决的详情页 → 期间裁决被驳回
+  // 并按不同金额重新提交 → 财务在旧页面点「Confirm ruling」→ 看到冲突
+  // 提示，账本条数不变；刷新后看到新金额，再确认结案。驳回与重提走真实
+  // 命令（驳回按钮由 #3186 接上，这里不走页面）。
+  test("页面开着时裁决被驳回重提：旧页面点「Confirm ruling」出冲突提示、账本不变；刷新见新金额，再确认结案（#3185 2/2）", async ({
+    browser,
+  }) => {
+    const worker = await repo.createUser({
+      phone: STALE_WORKER_PHONE,
+      role: "worker",
+    });
+    const job = await publishE2eJob(
+      "requester-1",
+      "E2E warranty verdict stale page conflict",
+    );
+    const assignment = await grabAndCheckIn(worker.id, job.id);
+    await submitEvidence(worker.id, assignment.id);
+    await acceptAssignment("requester-1", assignment.id);
+    const claim = await raiseWarrantyClaim(
+      "requester-1",
+      assignment.id,
+      "The wardrobe door came off its track",
+    );
+    await refuseWarrantyClaim(worker.id, claim.id);
+    await raiseE2eWarrantyDisputeWithPhoto(
+      "requester-1",
+      claim.id,
+      "Worker refused to reattach the door.",
+    );
+    const general = await repo.createUser({
+      phone: STALE_GENERAL_PHONE,
+      role: "operator",
+      operatorPermission: "general",
+    });
+    const finance = await repo.createUser({
+      phone: STALE_FINANCE_PHONE,
+      role: "operator",
+      operatorPermission: "finance",
+    });
+    // 第一次裁决 10.00：记下页面将读到的那次提交时刻（表单隐藏域的值）。
+    const submitted = await warrantyClaims().submitDisputeVerdict(
+      general.id,
+      claim.id,
+      { kind: "refund", amount: "10.00" },
+    );
+    const firstSubmittedAt = submitted.submittedAt;
+    if (firstSubmittedAt === undefined) {
+      throw new Error("setup: verdict not submitted");
+    }
+    const evidenceUrl = `/operator/disputes/warranty/${claim.id}`;
+    const conflictNote =
+      "This dispute has already been ruled on or resolved. Reload the page to see the current state.";
+
+    const context = await browser.newContext();
+    try {
+      const page = await context.newPage();
+      await login(page, STALE_FINANCE_PHONE, evidenceUrl);
+      const rows = rowsOf(cardOf(page, "Ruling status"));
+      await expect(cell(rows, "Status")).toHaveText(
+        /^Pending finance confirmation$/,
+      );
+      await expect(cell(rows, "Refund amount")).toHaveText(/^NZ\$10\.00$/);
+      const ledgerBefore = (await repo.listLedgerEntries()).length;
+
+      // 页面开着时：财务驳回、原提交人按不同金额重新提交（真实命令）。
+      const facade = warrantyClaims();
+      await facade.rejectDisputeVerdict(finance.id, claim.id, firstSubmittedAt);
+      await facade.submitDisputeVerdict(general.id, claim.id, {
+        kind: "refund",
+        amount: "60.00",
+      });
+
+      // 旧页面点确认：409 冲突提示，账本条数不变。
+      const confirm = page.getByRole("button", { name: "Confirm ruling" });
+      await expect(confirm).toBeVisible();
+      await confirm.click();
+      await expect(page.getByText(conflictNote)).toBeVisible();
+      await expect(cell(rows, "Status")).toHaveText(
+        /^Pending finance confirmation$/,
+      );
+      // action 409 不重跑 loader：旧金额留在页面上，刷新后才看到新值。
+      await expect(cell(rows, "Refund amount")).toHaveText(/^NZ\$10\.00$/);
+      expect((await repo.listLedgerEntries()).length).toBe(ledgerBefore);
+
+      // 刷新后看到新金额；再确认结案。
+      await page.reload();
+      const freshRows = rowsOf(cardOf(page, "Ruling status"));
+      await expect(cell(freshRows, "Refund amount")).toHaveText(
+        /^NZ\$60\.00$/,
+      );
+      await confirm.click();
+      await expect(page).toHaveURL(new RegExp(`${evidenceUrl}$`));
+      await expect(cell(freshRows, "Status")).toHaveText(/^Resolved$/);
+      await expect(confirm).toHaveCount(0);
+    } finally {
+      await context.close();
+    }
+
+    // 结案写了 Guarantee 两条账：金额是重提后的 60.00（6000 分），不是
+    // 旧页面的 10.00。
+    const entries = await repo.listLedgerEntries();
+    const added = entries
+      .filter((e) => e.memo.includes(claim.id))
+      .map((e) => ({ from: e.from, to: e.to, amount: e.amount }));
+    expect(added).toEqual(
+      expect.arrayContaining([
+        { from: "GUARANTEE", to: "REQUESTER:requester-1", amount: 6000 },
+        { from: `RECOVERY:${worker.id}`, to: "GUARANTEE", amount: 6000 },
+      ]),
+    );
+    const { rows: disputeRows } = await pool.query<{
+      confirmed_by: string | null;
+      resolved_at: Date | null;
+      // bigint 经 pg 回来是字符串（写法同 main-flow 的 readVerdict）。
+      amount_cents: string | null;
+      status: string;
+    }>(
+      `select d.confirmed_by, d.resolved_at, d.amount_cents, c.status
+         from warranty_disputes d join warranty_claims c on c.id = d.claim_id
+        where d.claim_id = $1`,
+      [claim.id],
+    );
+    expect(disputeRows).toHaveLength(1);
+    expect(disputeRows[0].confirmed_by).toBe(finance.id);
+    expect(disputeRows[0].resolved_at).not.toBeNull();
+    expect(disputeRows[0].amount_cents).toBe("6000");
+    expect(disputeRows[0].status).toBe("guaranteed");
   });
 });
 
