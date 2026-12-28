@@ -6038,17 +6038,17 @@ describe("/requester/jobs/:jobId 渲染：重新发布（#637，zh-CN）", () =>
     [
       "refunded",
       { status: "refunded" as const, refundedCents: 0, notAutoRefundedCents: 0 },
-      "工人在开工后放弃了这单，工单价格已退回，平台服务费与支付手续费（NZ$4.71）不退；可以一键重新发布",
+      "工人在开工后放弃了这单，工单价格已退回，平台服务费不退，支付手续费（NZ$4.71）也不退；可以一键重新发布",
     ],
     [
       "processing",
       { status: "processing" as const, refundedCents: 0, notAutoRefundedCents: 0 },
-      "工人在开工后放弃了这单，工单价格退款处理中，平台服务费与支付手续费（NZ$4.71）不退；可以一键重新发布",
+      "工人在开工后放弃了这单，工单价格退款处理中，平台服务费不退，支付手续费（NZ$4.71）也不退；可以一键重新发布",
     ],
     [
       "partial",
       { status: "partial" as const, refundedCents: 9000, notAutoRefundedCents: 3000 },
-      "工人在开工后放弃了这单，工单价格已退 NZ$90.00，差额 NZ$30.00 不会自动退回，平台服务费与支付手续费（NZ$4.71）不退；可以一键重新发布",
+      "工人在开工后放弃了这单，工单价格已退 NZ$90.00，差额 NZ$30.00 不会自动退回，平台服务费不退，支付手续费（NZ$4.71）也不退；可以一键重新发布",
     ],
   ])("开工后 Abandonment（#3020，%s）：中文提示写明支付手续费不退及金额", (_status, hint, text) => {
     const html = renderDetail(
