@@ -52,10 +52,20 @@ function normalizeSourceLang(lang: string): string {
   return lang === "zh" ? "zh-CN" : lang;
 }
 
-/** 缓存键里的原文定位：归一化后的 lang 与正文一起求 sha256 hex。 */
+/**
+ * 术语表版本前缀（#3303）：术语表上线会改变译文口径，把它加进哈希
+ * 输入，让上线前缓存的错译（grab →「取货」、「五十元」→ fifty yuan 等）
+ * 自然失效——旧条目不再命中，同段内容只多一次重翻，不删缓存旧行。
+ * 术语表内容再有修订时，把这里的版本号一并升一位。
+ */
+const SOURCE_HASH_GLOSSARY_VERSION = "glossary-v1";
+
+/** 缓存键里的原文定位：版本前缀、归一化后的 lang 与正文一起求 sha256 hex。 */
 export function sourceHashOf(content: LocalizedText): string {
   return createHash("sha256")
-    .update(`${normalizeSourceLang(content.lang)}\n${content.text}`)
+    .update(
+      `${SOURCE_HASH_GLOSSARY_VERSION}\n${normalizeSourceLang(content.lang)}\n${content.text}`,
+    )
     .digest("hex");
 }
 

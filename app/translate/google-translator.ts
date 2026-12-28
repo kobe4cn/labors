@@ -1,4 +1,5 @@
 import type { Translator } from "../core/ports";
+import { protectTerms, unprotect } from "./glossary";
 
 /**
  * Google Cloud Translation API Basic v2 的生产适配器（#805，#28 人的
@@ -58,6 +59,12 @@ export class GoogleTranslator implements Translator {
   }
 
   async translate(text: string, toLang: string): Promise<string> {
+    // 领域术语 / 金额先包成 translate="no" 的 span（#3303）：命中时按
+    // html 格式送翻，Google 原样保留 span 内文、只翻其余部分；返回后
+    // 去掉 span、反转义再返回——缓存与页面拿到的仍是纯文本。没命中时
+    // 请求体与原来一致（q 是原文、format 是 text）。
+    const { html, protectedCount } = protectTerms(text, toLang);
+    const asHtml = protectedCount > 0;
     let response: Response;
     try {
       response = await fetch(this.url, {
@@ -66,7 +73,11 @@ export class GoogleTranslator implements Translator {
           "X-goog-api-key": this.#apiKey,
           "content-type": "application/json",
         },
-        body: JSON.stringify({ q: text, target: toLang, format: "text" }),
+        body: JSON.stringify({
+          q: asHtml ? html : text,
+          target: toLang,
+          format: asHtml ? "html" : "text",
+        }),
         signal: AbortSignal.timeout(this.timeoutMs),
       });
     } catch {
@@ -87,7 +98,7 @@ export class GoogleTranslator implements Translator {
     if (translated === undefined) {
       throw new TranslateError(response.status);
     }
-    return translated;
+    return asHtml ? unprotect(translated) : translated;
   }
 }
 

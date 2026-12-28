@@ -66,6 +66,9 @@ const DETAIL_BASE = {
   pickupAddress: null as string | null,
   dropoffAddress: null as string | null,
   timeWindowText: "9 Jan 2027, 9:00 am – 11:00 am",
+  // Organization 名（#767 拆 2+3）：以 Organization 名义放行时 loader 下发
+  // 企业名，时间窗卡里加一行；本人的单是 null，不显示这一行。
+  organizationName: null as string | null,
   jobPriceCents: 12000,
   serviceFeeCents: 900,
   // #2994 loader 新增：支付手续费（价格区单列一行）；默认 0（旧快照
@@ -1483,6 +1486,39 @@ describe("/requester/jobs/:jobId 渲染：内容翻译（#807，en）", () => {
     expect(html).toContain("修剪草坪并运走");
     expect(html).not.toContain("Machine translated");
     expect(html).not.toContain("Show original");
+  });
+
+  // #3303（JOB-052）：标题经机器翻译时，PageHeader 的 h1 里也要有
+  // Machine translated 标记（与描述等其他机翻字段一致），不能只靠描述区
+  // 的 TranslatedText。
+  it("只有标题有译文、描述没有：h1 标题带 Machine translated 标记，描述回落原文", () => {
+    const html = renderDetail({ ...CHINESE, translatedTitle: "Garden tidy-up" });
+
+    const h1 = /<h1[^>]*>([\s\S]*?)<\/h1>/.exec(html)?.[1];
+    expect(h1).toBeDefined();
+    expect(h1).toContain("Garden tidy-up");
+    expect(h1).toContain("Machine translated");
+    // 描述没有译文：主文字回落原文，原文照旧可查看。
+    expect(html).toContain("修剪草坪并运走");
+    expect(html).toContain("Show original");
+  });
+
+  // #3303（CAN-037）：中文界面下 Organization 名义的单，时间窗卡的标签
+  // 是「企业」，不出现英文「Organization」。
+  it("中文：Organization 名义的单，时间窗卡标签是「企业」，不含英文「Organization」", () => {
+    const html = renderDetail(
+      { ...DETAIL, organizationName: "绿茵园艺有限公司" },
+      "zh-CN",
+    );
+
+    const windowCard = cardContents(html).find((card) =>
+      card.includes("9 Jan 2027, 9:00 am – 11:00 am"),
+    );
+    expect(windowCard).toBeDefined();
+    // 否定断言之前先确认目标存在且唯一（#1101）。
+    expect(windowCard!.match(/>企业</g) ?? []).toHaveLength(1);
+    expect(windowCard).toContain("绿茵园艺有限公司");
+    expect(windowCard).not.toContain("Organization");
   });
 
   it("完工说明有译文：验收区显示译文，「查看原文」里是原说明", () => {
