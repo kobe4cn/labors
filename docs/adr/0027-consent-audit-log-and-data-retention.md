@@ -143,3 +143,25 @@ D4 只定 Audit Log。业务事件仓库留给 M12。现有的业务事件表（
 - 新增 Audit Log、Consent、Data Retention 三个模块。现有功能的行为不变。唯一新增的可见行为，是 Operator 查看敏感资料时会被记录。
 - 证件照、明文身份信息的查看入口，可以在 Audit Log 上线后开放（ADR 0021 里等审计日志的那张票）。
 - 对外分享数据的功能（M4、M7、M8）必须经过 Consent 检查，不能直接读 Worker 数据。
+
+## 首发实现（2026-12）
+
+首发按 #3097 的裁剪落地（子票 #3098–#3107、#3242，场景走通 #3109）。本节补记实现时的实际口径，正文其余部分不变。
+
+**首发范围**：
+
+1. 一张总表 `audit_log`，触发器禁止 UPDATE / DELETE（写法照 `worker_ban_events`）。字段：操作人（user id 或「系统」）、动作、数据主体、对象、范围（平台或某 Organization）、理由（可空）、时间。只存 ID 和动作，不复制数据内容。
+2. 写操作审计：Operator 的全部写命令（动作码 40 个，按身份、Ban / Dispute / Warranty、资金、配置分 4 节，以 `app/core/audit-log.ts` 的 `AUDIT_ACTIONS` 为准），加上组织侧 10 个动作码：Organization 成员管理 4 个（`organizationMember.add`、`organizationMember.remove`、`organizationMember.setLimit`、`organizationMember.revokeLimit`），以及 Member 以组织身份（onBehalfOf）对 Worker 做的 6 种操作（`assignment.reject`、`worker.rate`、`noShow.reopen`、`dispute.escalate`、`warrantyClaim.raise`、`warrantyDispute.raise`，理由留空）；个人单不记。
+3. 敏感读审计：Operator 经 `/photos/:ref` 查看证件照、自拍、工作权利证明、Credential 证件照，以及 Payout 批次明细页和付款文件 CSV 里的明文银行账户。
+4. 运营后台「审计记录」页：可按操作人、数据主体、动作、时间筛选，带分页。
+5. 保存 7 年（见下）。
+
+**不做（不开票）**：Consent、Share Link、Worker 查看「谁看了我的数据」；四眼审计（见 [ADR 0026](0026-permission-model-and-four-eyes.md)「首发范围补记」）；Operator 跨组织支持访问；Operator Duty / Organization Type 变更（代码里还没有这些命令）；业务事件仓库（M12）；历史回填；Data Retention 到期删除任务。另外：业务规则不读 Audit Log，现有事件表照旧保留。
+
+**同事务写入用环境事务（`runAudited`）**：端口在 `app/core/audit-log.ts`（`AuditLog.runAudited`），PG 实现在 `app/db/postgres-audit-log.ts`——业务写与审计行同一事务提交，业务写成功则审计一定在；已处在环境事务里再调直接抛错，嵌套调用由调用方拍平。唯一的例外是 `payout.run`：它整段跑在 `withExclusiveLock`（`app/db/postgres-repository.ts`）的独立连接里，中途失败时已转账的账目必须留下、不能一起回滚，所以命令成功后在 `app/routes/operator.payouts.tsx` 用 `record()` 单独补写；审计补写失败只打一条固定文案，不改打款结果。
+
+**法定姓名和证件号不记录**：首发没有任何页面解密回显这两项（`app/routes/photos.tsx` 读照片时只取 workerId 与 kind，密文不 return、不进 data、不打日志），没有需要审计的读点，所以不发「查看法定姓名 / 证件号」的动作码；以后开放明文回显入口时再补。
+
+**保存 7 年只写在表注释里**（`drizzle/0107_lean_black_cat.sql` 的 `COMMENT ON TABLE audit_log`），到期删除任务不在首发。「到期删除」和「触发器禁止 DELETE」是一对矛盾：留到 Data Retention 实现时，用受控的维护路径（绕过触发器的专用迁移或存储过程，走审计）解决，届时另开 ADR 说明，首发不做。
+
+**查看权限**：审计记录页首发 general 运营即可查看，不新增「查看审计」Permission。资金类动作的可见范围按用户对 #3107 的决定（2026-12-27）只给 finance 档的 Operator：集合是 `FINANCE_AUDIT_ACTIONS`（`app/core/audit-log.ts`，清单「资金」节全部 10 个码：`payout.run`、`additionalBonus.grant`、`payoutLine.recordResult`、`payoutBatch.recordResult`、`recovery.markCollecting`、`recovery.collect`、`recovery.writeOff`、`gatewayRefund.void`、`externalRefund.register`、`guaranteeOfflineTransfer.register`，加 `feeRate.schedule`、`feeRate.revoke`、`bankAccount.view`、`payoutFile.export`，共 14 个），general 运营在审计记录页看不到这组记录。其余码（含 Dispute / 质保 Dispute 的裁决码、`category.*`、`organizationMember.setLimit` / `revokeLimit`、`identityPhoto.view`、`credentialPhoto.view`）归 `NON_FINANCE_AUDIT_ACTIONS`，两档运营都能看。
