@@ -409,6 +409,45 @@ describe("/requester/organizations/:orgId/members：名单内容", () => {
     expect(Page).toBeDefined();
   });
 
+  // 手机号掩码不按界面语言变化（#3307，I18N-007）：同一成员的手机号
+  // 单元格在 en 与 zh-CN 下文字完全相同（企业成员页按设计显示完整
+  // 手机号，人已拍板的显示决定）。若将来按语言做掩码（如 ***7230），
+  // 这个断言会变红，提醒先统一口径。
+  it("en 与 zh-CN 下手机号单元格文字相同（掩码格式不按语言变化，I18N-007）", async () => {
+    // 动态引入：本文件顶部有 vi.mock 工厂，lang.server 的静态 import
+    // 会被提升到 mock 初始化前（写法同 login.test.ts）。
+    const { serializeLangCookie } = await import("../i18n/lang.server");
+    const { loader, commitLogin } = await loadRoute();
+    const org = await seedOrgActors();
+    const cookie = await commitLogin(new Request("http://x/"), "requester-1");
+
+    const enHtml = renderPage(org.id, await loader(loaderArgs(org.id, { Cookie: cookie })));
+    const zhHtml = renderPage(
+      org.id,
+      await loader(
+        loaderArgs(org.id, {
+          Cookie: `${cookie}; ${await serializeLangCookie("zh-CN")}`,
+        }),
+      ),
+    );
+    // 两次渲染确实用了不同界面语言（表头是各语言的整句，#1101：先证
+    // 明对比双方成立）。
+    expect(enHtml).toContain(">Phone</th>");
+    expect(zhHtml).toContain(">手机号</th>");
+
+    // 含手机号的整个单元格（DataTable 的 <td>）连标签一起比对。
+    const phoneCell = (html: string, phone: string): string => {
+      const cell = (html.match(/<td\b[^>]*>[\s\S]*?<\/td>/g) ?? []).find((td) =>
+        td.includes(phone),
+      );
+      expect(cell).toBeDefined();
+      return cell as string;
+    };
+    for (const phone of ["+64210000001", "+64210000011"]) {
+      expect(phoneCell(zhHtml, phone)).toBe(phoneCell(enHtml, phone));
+    }
+  });
+
   it("角色徽章不折行：带 whitespace-nowrap，手机宽度下中文「管理员」「成员」不会一字一行竖排（#3032）", async () => {
     const { loader, commitLogin } = await loadRoute();
     const org = await seedOrgActors();

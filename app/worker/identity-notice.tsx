@@ -11,12 +11,22 @@ import { Alert } from "../ui/alert";
 
 export type WorkerIdentityStatus = IdentityStatusSummary["status"];
 
-const BANNER_KEY = {
-  none: "identity.banner.none",
-  pending: "identity.banner.pending",
-  rejected: "identity.banner.rejected",
-  expired: "identity.banner.expired",
-} as const satisfies Record<Exclude<WorkerIdentityStatus, "verified">, string>;
+/** 横幅与详情共用的文案键（#3307）：同一受限原因在 Jobs 列表横幅与
+ * Job 详情页提示里是同一句话，两边都从这里取键，不再各写一套。 */
+export function identityBannerKey(
+  status: Exclude<WorkerIdentityStatus, "verified">,
+): "identity.banner.none" | "identity.banner.pending" | "identity.banner.rejected" | "identity.banner.expired" {
+  switch (status) {
+    case "none":
+      return "identity.banner.none";
+    case "pending":
+      return "identity.banner.pending";
+    case "rejected":
+      return "identity.banner.rejected";
+    case "expired":
+      return "identity.banner.expired";
+  }
+}
 
 // 待审核时没有要 Worker 做的事，链接只是去看进度（#2681）；其余状态仍是「去核验」。
 const LINK_KEY: Record<
@@ -43,7 +53,7 @@ export function WorkerIdentityNotice({
     <div id="identity">
       <Alert tone="warning">
         <p>
-          {t(lang, BANNER_KEY[status])}{" "}
+          {t(lang, identityBannerKey(status))}{" "}
           <Link
             to="/worker/identity"
             className="text-primary underline whitespace-nowrap"
