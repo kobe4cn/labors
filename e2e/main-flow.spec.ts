@@ -11556,10 +11556,35 @@ test.describe.serial("主链路", () => {
     ).toContainText("E2E main flow job");
 
     // 直接打开已被抢走的工单详情：按钮原位变禁用的「已被抢走」。
-    await page.goto(`/worker/jobs/${jobId}`);
+    // #3330（PERM-029，票面 Browser check）：非本单 Worker 走精简分支，
+    // 页面 200、只剩标题与唯一一个禁用的「已被抢走」，没有描述、价格、
+    // 地址；.data 也只下发 kind / lang / title / status。
+    const response = await page.goto(`/worker/jobs/${jobId}`);
+    expect(response?.status()).toBe(200);
+    await expect(
+      page.getByRole("heading", { level: 2, name: jobTitle }),
+    ).toBeVisible();
     const taken = page.getByRole("button", { name: "Already grabbed" });
     await expect(taken).toBeVisible();
     await expect(taken).toBeDisabled();
+    // 整页只有这一个按钮（语言切换是 select，不算 button）。
+    await expect(page.getByRole("button")).toHaveCount(1);
+    await expect(
+      page.getByText("Job published by the e2e main-flow fixture."),
+    ).toHaveCount(0);
+    await expect(page.getByRole("heading", { name: "Description" })).toHaveCount(0);
+    await expect(page.getByText("NZ$", { exact: false })).toHaveCount(0);
+    await expect(page.getByText("Mount Wellington")).toHaveCount(0);
+    await expect(page.getByText("Requester rating")).toHaveCount(0);
+    const data = await page.evaluate(async (path) => {
+      const res = await fetch(`${path}.data`);
+      return { status: res.status, body: await res.text() };
+    }, `/worker/jobs/${jobId}`);
+    expect(data.status).toBe(200);
+    expect(data.body).toContain('"taken"');
+    expect(data.body).not.toContain("description");
+    expect(data.body).not.toContain("priceCents");
+    expect(data.body).not.toContain("Job published by the e2e main-flow fixture.");
   });
 
   test("worker-2 抢单输给别人：页面开着时单被抢走，点按钮后原位变禁用的 Already grabbed", async () => {
