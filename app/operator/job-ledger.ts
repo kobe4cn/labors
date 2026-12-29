@@ -19,16 +19,14 @@
 //   取最新批次。已知限制：#1307 之前的老批次（明细在 jsonb lines、没有
 //   批次行）看不到批次信息，这类分录显示「待打款」——Guide 的读数清单
 //   不含 listPayouts，这里不为此多查一张表。
-// 合计按资金方向算：收款=发单方实付合计（REQUESTER 进 SECURED/FEE/
-// PAYMENT_FEE，即 Job 价格 + 平台服务费 + 支付手续费三项之和，等于该单
-// 全部成功 PaymentIntent 之和，#3003），退款=SECURED/FEE/PAYMENT_FEE 或
-// 新格式 Guarantee 赔付（#3037）出、进 REQUESTER，且扣除其中失败 / 取消
-// 的网关退款金额（LEDG-005，与行内「金额不计入已退」同口径，单列
-// 「Refund failed」；作废后重新派发成功即回到已退），付 Worker=进
-// PAYABLE，平台服务费=进 FEE，支付手续费=进
-// PAYMENT_FEE（#2995，单列展示；服务费、手续费是收款的分项，已包含在
-// 收款合计里）。方向口径天然与分录加总一致（验收标准 1）；类型只影响
-// 文案，不影响合计。
+// 合计按资金方向算（#3427）：收款=发单方实付合计（REQUESTER 进 SECURED/
+// FEE/PAYMENT_FEE，即 Job 价格 + 平台服务费 + 支付手续费三项之和，等于
+// 该单全部成功 PaymentIntent 之和，#3003），退款只计实际退成功的金额
+// （网关已退 + 已登记线下转账；LEDG-005），退款分录总额的其余部分按
+// 状态单列——待派发、差额（终态）、退款失败，已退 + 待派发 + 差额 +
+// 失败 = 退款分录总额；付 Worker=进 PAYABLE；平台服务费、支付手续费
+// 按净额算（进账减去退回发单方的部分，全额退回后净额为 0）。方向口径
+// 天然与分录加总一致（验收标准 1）；类型只影响文案，不影响合计。
 // 账户只下发种类（ledgerAccountKind），不带 id：页面和 .data 都不能出现
 // REQUESTER:/PAYABLE: 后面的用户 id（验收标准 2）。
 import type { LedgerEntry } from "../core/ledger";
@@ -108,6 +106,11 @@ export type JobLedgerPayoutStatus =
       lineStatus: "pending" | "paid" | "failed";
     };
 
+/** 退款行退的是哪一项（#3427）：按来源账户 secured / fee / paymentFee →
+ *  Job 价格 / 服务费 / 支付手续费；Guarantee 赔付不属于这三项（见
+ *  refundOfKind）。 */
+export type JobLedgerRefundOf = "jobPrice" | "serviceFee" | "paymentFee";
+
 /** 页面一行的全部数据。账户只有种类；refund / payout 不适用为 null。 */
 export interface JobLedgerRow {
   id: string;
@@ -118,22 +121,38 @@ export interface JobLedgerRow {
   amountCents: Cents;
   fromKind: LedgerAccountKind;
   toKind: LedgerAccountKind;
+  /** 退款行退的是哪一项（#3427）：类型列统一显示 Refund，用它标注备注；
+   *  非退款分录、Guarantee 赔付为 null。 */
+  refundOf: JobLedgerRefundOf | null;
   refund: JobLedgerRefundStatus | null;
   payout: JobLedgerPayoutStatus | null;
 }
 
 /** 底部合计（按资金方向）：平台服务费、支付手续费是收款的分项（已包含
- *  在收款合计里，单列展示），其余口径互不重叠；退款失败是退款合计的
- *  分项（已从退款合计里扣除，单列展示，LEDG-005）。 */
+ *  在收款合计里，单列展示，按净额算、为 0 时页面不渲染）；其余口径互
+ *  不重叠。退款合计只计实际退成功（#3427），待派发、差额、退款失败是
+ *  它的分项（已从退款合计里排除，单列展示）：已退 + 待派发 + 差额 +
+ *  失败 = 退款分录总额。 */
 export interface JobLedgerTotals {
   collectedCents: Cents;
+  /** 实际退成功的金额：网关已退 + 已登记线下转账（#3058 登记后计入
+   *  这里，#3427）。 */
   refundedCents: Cents;
-  /** failed / canceled 的网关退款金额（未作废），已从 refundedCents 扣除；
-   *  作废后重新派发成功时回到 refundedCents、这里归 0；登记线下转账后
-   *  （#3058）同样归 0、金额计入 refundedCents。 */
+  /** failed / canceled 的网关退款金额（未作废）；作废后重新派发成功时
+   *  回到 refundedCents、这里归 0；登记线下转账后（#3058）同样归 0、
+   *  金额计入 refundedCents。 */
   refundFailedCents: Cents;
+  /** 未自动退回的差额（终态，#2335）：不会再派发，也不在 refundedCents
+   *  里（#3427 单列）。 */
+  refundShortfallCents: Cents;
+  /** 还没派发到网关的退款（无网关记录或 pending / requires_action）：
+   *  派发成功后回到 refundedCents（#3427 单列，不再计入已退）。 */
+  refundProcessingCents: Cents;
   paidToWorkerCents: Cents;
+  /** 平台服务费净额：进账减去退回发单方的部分（#3427）；全额退回后为
+   *  0，页面不渲染该行。 */
   serviceFeeCents: Cents;
+  /** 支付手续费净额：口径同 serviceFeeCents（#3427）。 */
   paymentFeeCents: Cents;
 }
 
@@ -177,17 +196,12 @@ export function jobLedgerTypeKey(memo: string): JobLedgerTypeKey {
   if (memo === "Service Fee") return "serviceFee";
   if (memo === "Variation") return "variation";
   if (memo === "Variation Service Fee") return "variationServiceFee";
-  // 支付手续费（#2995，PAYMENT_FEE 账户）：收款（Payment Fee /
-  // Variation Payment Fee）与退款（Refund Payment Fee、开始前放弃退
-  // 已付 Variation 的 Refund Variation Payment Fee (Abandonment)，
-  // #3048）都显示为「支付手续费」，退款靠资金方向读出来；必须在下面
-  // 的 Refund 前缀之前判断，否则被普通退款吃掉。
-  if (
-    memo === "Payment Fee" ||
-    memo === "Variation Payment Fee" ||
-    memo === "Refund Payment Fee" ||
-    memo === "Refund Variation Payment Fee (Abandonment)"
-  ) {
+  // 支付手续费（#2995，PAYMENT_FEE 账户）的收款（Payment Fee /
+  // Variation Payment Fee）显示为「支付手续费」。退款（Refund Payment
+  // Fee、开始前放弃退已付 Variation 的 Refund Variation Payment Fee
+  // (Abandonment)，#3048）自 #3427 起归入统一的 Refund 类型（落到下面
+  // 的 Refund 前缀），退的是哪一项由来源账户的 refundOf 标注在备注里。
+  if (memo === "Payment Fee" || memo === "Variation Payment Fee") {
     return "paymentFee";
   }
   if (memo === "Call-out Fee") return "callOutFee";
@@ -227,6 +241,16 @@ function isRefundSourceEntry(
     fromKind === "paymentFee" ||
     (fromKind === "guarantee" && isDispatchableGuaranteePayout(entry))
   );
+}
+
+/** 退款分录退的是哪一项：来源账户 secured / fee / paymentFee → Job 价格
+ *  / 服务费 / 支付手续费（#3427）；Guarantee 赔付不属于这三项，返回
+ *  null（类型列维持 Guarantee payout，不加 Refund 备注）。 */
+function refundOfKind(fromKind: LedgerAccountKind): JobLedgerRefundOf | null {
+  if (fromKind === "secured") return "jobPrice";
+  if (fromKind === "fee") return "serviceFee";
+  if (fromKind === "paymentFee") return "paymentFee";
+  return null;
 }
 
 /** 退款分录的网关状态（非退款分录返回 null）。金额直接用 Requester 退款
@@ -376,6 +400,8 @@ export function jobLedgerRows(
     collectedCents: 0,
     refundedCents: 0,
     refundFailedCents: 0,
+    refundShortfallCents: 0,
+    refundProcessingCents: 0,
     paidToWorkerCents: 0,
     serviceFeeCents: 0,
     paymentFeeCents: 0,
@@ -396,15 +422,22 @@ export function jobLedgerRows(
       ) {
         totals.collectedCents += entry.amount;
       }
-      // 退款合计（LEDG-005）：与行状态同一份 refundStatusFor，失败 /
-      // 取消的网关退款金额从已退里扣除、单列失败合计；已退 / 待派发 /
-      // 差额 / 网关外登记态的 failedCents 同样扣（字段已封顶在待派发格）。
-      // 已登记线下转账的分录（offlineTransfer 态，#3058）failedCents 已
-      // 归 0、金额整段进 refundedCents——计入已退、失败合计不含它。
+      // 退款合计（#3427、LEDG-005）：与行状态同一份 refundStatusFor，
+      // 只计实际退成功（已退 + 已登记线下转账，#3058 登记后金额在这里）；
+      // 待派发、差额（终态）、退款失败各自单列，四段之和 = 退款分录
+      // 总额（字段金额互相说明，见 JobLedgerRefundStatus 的注释）。
       const refund = refundStatusFor(entry, outcomes, externalRefundIds);
+      const refundOf = refund === null ? null : refundOfKind(fromKind);
       if (refund !== null) {
-        totals.refundedCents += entry.amount - refund.failedCents;
+        totals.refundedCents +=
+          refund.refundedCents + refund.offlineTransferCents;
         totals.refundFailedCents += refund.failedCents;
+        totals.refundShortfallCents += refund.notAutoRefundedCents;
+        totals.refundProcessingCents += refund.processingCents;
+        // 服务费 / 手续费按净额（#3427）：退款从 fee / paymentFee 账户
+        // 流回发单方时等额扣减，全额退回后净额为 0。
+        if (refundOf === "serviceFee") totals.serviceFeeCents -= entry.amount;
+        if (refundOf === "paymentFee") totals.paymentFeeCents -= entry.amount;
       }
       if (toKind === "payable") totals.paidToWorkerCents += entry.amount;
       if (toKind === "fee") totals.serviceFeeCents += entry.amount;
@@ -418,6 +451,7 @@ export function jobLedgerRows(
         amountCents: entry.amount,
         fromKind,
         toKind,
+        refundOf,
         refund,
         payout: payoutStatusFor(entry, payoutLines),
       };

@@ -2,11 +2,13 @@
 // 「Funds ledger」入口进 /operator/jobs/:jobId/ledger；已打款单的验收行
 // 带批次序号与 Transferred、没登记银行账户的 Worker 的验收行是
 // Awaiting payout、取消单的退款行先 Awaiting dispatch、测试进程
-// advanceRefunds() 推进后变 Refunded；底部合计与账本分录按方向的加总
-// 一致；普通 Operator 详情页没有入口、直连 403；iPhone 15 / Pixel 8
-// 宽度整页截图不横向溢出，中英文各走一遍。造数（发布、验收、取消）走
-// flow.ts 夹具，建批与登记转账结果直接调 core——打款流程本身在
-// payout-walkthrough 走界面，这里只需要造出「已进批且已转账」的状态。
+// advanceRefunds() 推进后变 Refunded；退款行类型列统一 Refund、备注
+// 区分退的是哪一项（#3427）；底部合计与账本分录一致（#3427 起退款只
+// 计实际退成功，待派发 / 差额单列、服务费 / 手续费按净额）；普通
+// Operator 详情页没有入口、直连 403；iPhone 15 / Pixel 8 宽度整页截图
+// 不横向溢出，中英文各走一遍。造数（发布、验收、取消）走 flow.ts 夹具，
+// 建批与登记转账结果直接调 core——打款流程本身在 payout-walkthrough 走
+// 界面，这里只需要造出「已进批且已转账」的状态。
 //
 // 自成一个文件：用自己的账号（号码段 …501–504，此前没被用过）和 Job，
 // 不依赖别的文件的链。全量跑时 Run payout 是全量扫 PAYABLE，批次里可能
@@ -16,6 +18,7 @@ import {
   expect,
   test,
   type BrowserContext,
+  type Locator,
   type Page,
 } from "@playwright/test";
 
@@ -84,25 +87,45 @@ let variationJobId: string;
 let payoutSeq: number;
 
 /**
- * 一张 Job 的五个合计（与 app/operator/job-ledger.ts 同口径、独立重算）：
+ * 一张 Job 的合计（与 app/operator/job-ledger.ts 同口径、独立重算）：
  * 验收标准 1 的「合计与分录加总一致」拿页面实际数字对这份，页面写错或
  * 纯函数口径改动都会红。收款 = 发单方实付：REQUESTER 进 SECURED / FEE /
  * PAYMENT_FEE（价格 + 服务费 + 手续费，等于成功 PaymentIntent 之和，
- * #3003），退款含 Refund Payment Fee。
+ * #3003）。退款按 #3427 的口径只计实际退成功：网关确认 succeeded 的
+ * 金额 + 已登记线下转账；差额（shortfall 终态）、还没派发的余额、
+ * 失败的金额各自单列——已退 + 待派发 + 差额 + 失败 = 退款分录总额。
+ * 服务费 / 手续费按净额：fee / paymentFee 账户的进账减去退回发单方的
+ * 分录金额（全额退回后净额 0）。退款行金额拆分照
+ * app/requester/refund-status.ts 的 refundLineDisplay（这里不 import
+ * 应用代码，独立重算）。
  */
 async function jobTotals(jobId: string): Promise<{
   collected: number;
   refunded: number;
+  refundShortfall: number;
+  refundProcessing: number;
+  refundFailed: number;
   paidToWorker: number;
   serviceFee: number;
   paymentFee: number;
 }> {
+  const [allEntries, outcomes, parts, transfers] = await Promise.all([
+    repo.listLedgerEntries(),
+    repo.listGatewayRefundOutcomes([jobId]),
+    repo.listGatewayRefundParts([jobId]),
+    repo.listGuaranteeOfflineTransfers([jobId]),
+  ]);
   let collected = 0;
   let refunded = 0;
+  let refundShortfall = 0;
+  let refundProcessing = 0;
+  let refundFailed = 0;
   let paidToWorker = 0;
   let serviceFee = 0;
   let paymentFee = 0;
-  for (const entry of await repo.listLedgerEntries()) {
+  const isFailedStatus = (status: string | undefined) =>
+    status === "failed" || status === "canceled";
+  for (const entry of allEntries) {
     if (entry.jobId !== jobId) {
       continue;
     }
@@ -114,14 +137,6 @@ async function jobTotals(jobId: string): Promise<{
     ) {
       collected += entry.amount;
     }
-    if (
-      entry.to.startsWith("REQUESTER:") &&
-      (entry.from.startsWith("SECURED:") ||
-        entry.from === "FEE" ||
-        entry.from === "PAYMENT_FEE")
-    ) {
-      refunded += entry.amount;
-    }
     if (entry.to.startsWith("PAYABLE:")) {
       paidToWorker += entry.amount;
     }
@@ -131,8 +146,99 @@ async function jobTotals(jobId: string): Promise<{
     if (entry.to === "PAYMENT_FEE") {
       paymentFee += entry.amount;
     }
+    // 退款分录（→ Requester，来源 SECURED / FEE / PAYMENT_FEE）：拆成
+    // 已退 / 待派发 / 差额 / 失败四段（线下转账登记并入已退）。
+    if (
+      entry.to.startsWith("REQUESTER:") &&
+      (entry.from.startsWith("SECURED:") ||
+        entry.from === "FEE" ||
+        entry.from === "PAYMENT_FEE")
+    ) {
+      const refund = outcomes.refunds.find(
+        (r) => r.ledgerEntryId === entry.id,
+      );
+      const shortfall = outcomes.shortfalls.find(
+        (s) => s.ledgerEntryId === entry.id,
+      );
+      const entryParts = parts.filter((p) => p.ledgerEntryId === entry.id);
+      const failedPartsCents = entryParts
+        .filter((p) => isFailedStatus(p.gatewayStatus))
+        .reduce((sum, p) => sum + p.amount, 0);
+      const settledPartsCents =
+        entryParts.length === 0
+          ? undefined
+          : entryParts
+              .filter((p) => !isFailedStatus(p.gatewayStatus))
+              .reduce((sum, p) => sum + p.amount, 0);
+      const failedRefundCents =
+        refund !== undefined && isFailedStatus(refund.gatewayStatus)
+          ? refund.amount
+          : 0;
+      const gatewayUnsettled =
+        refund?.gatewayStatus === "pending" ||
+        refund?.gatewayStatus === "requires_action" ||
+        refund?.gatewayStatus === "failed" ||
+        refund?.gatewayStatus === "canceled";
+      const settledCents = Math.min(
+        shortfall?.refundedAmount ??
+          (gatewayUnsettled ? 0 : refund?.amount ?? settledPartsCents ?? 0),
+        entry.amount,
+      );
+      // 差额是终态：剩下的全部进差额段、待派发归 0；否则剩下进待派发。
+      const shortfallCents =
+        shortfall !== undefined ? Math.max(0, entry.amount - settledCents) : 0;
+      let processingCents =
+        shortfall !== undefined ? 0 : Math.max(0, entry.amount - settledCents);
+      // 失败金额封顶在待派发段内；有线下转账登记时整段挪进已退。
+      const rawFailedCents = Math.min(
+        failedRefundCents + failedPartsCents,
+        processingCents,
+      );
+      const transfer = transfers.some((t) => t.ledgerEntryId === entry.id);
+      if (transfer) {
+        refunded += rawFailedCents;
+      } else {
+        refundFailed += rawFailedCents;
+      }
+      processingCents -= rawFailedCents;
+      refunded += settledCents;
+      refundShortfall += shortfallCents;
+      refundProcessing += processingCents;
+      // 服务费 / 手续费净额（#3427）：按分录全额扣，不看网关进度。
+      if (entry.from === "FEE") {
+        serviceFee -= entry.amount;
+      }
+      if (entry.from === "PAYMENT_FEE") {
+        paymentFee -= entry.amount;
+      }
+    }
   }
-  return { collected, refunded, paidToWorker, serviceFee, paymentFee };
+  return {
+    collected,
+    refunded,
+    refundShortfall,
+    refundProcessing,
+    refundFailed,
+    paidToWorker,
+    serviceFee,
+    paymentFee,
+  };
+}
+
+/** Totals 卡里按 dt 文本取那一行的 NZ$ 金额（写法照 main-flow 的
+ *  ledgerTotalsRowCents：dt 精确匹配、行内取 NZ$ 金额）。 */
+async function totalsRowCents(
+  card: Locator,
+  label: string,
+): Promise<number> {
+  const row = card.getByText(label, { exact: true }).locator("..");
+  await expect(row).toHaveCount(1);
+  const text = await row.innerText();
+  const match = text.match(/NZ\$(\d+\.\d{2})/);
+  if (match === null) {
+    throw new Error(`合计卡「${label}」行里取不到金额：${text}`);
+  }
+  return Math.round(Number(match[1]) * 100);
 }
 
 /** en 界面的金额文本（Money 组件、NZD 两位小数）。 */
@@ -308,6 +414,9 @@ test.describe.serial("工单资金流水页（#2822）", () => {
       expect(totals).toEqual({
         collected: 12_000 + 600 + 370,
         refunded: 0,
+        refundShortfall: 0,
+        refundProcessing: 0,
+        refundFailed: 0,
         paidToWorker: 12_000,
         serviceFee: 600,
         paymentFee: 370,
@@ -323,9 +432,8 @@ test.describe.serial("工单资金流水页（#2822）", () => {
       await expect(awaitingRow).toContainText("Awaiting payout");
 
       // 取消单：三条退款分录都还没派发 → 三行都是 Awaiting dispatch。
-      // 退款行按方向筛（→ Requester）：支付手续费那笔（#2967）的类型
-      // 是「Payment Fee」（#2995），不再带 Refund 字样，但资金方向仍是
-      // Payment Fee → Requester，网关状态与另两笔同口径。
+      // 类型列统一 Refund、备注按来源账户区分退的是哪一项（#3427）；
+      // 支付手续费那笔（#2967）的方向仍是 Payment Fee → Requester。
       await page.goto(`/operator/jobs/${cancelledJobId}/ledger`);
       const refundRows = page
         .getByRole("table")
@@ -336,21 +444,41 @@ test.describe.serial("工单资金流水页（#2822）", () => {
       await expect(refundRows.nth(1)).toContainText("Awaiting dispatch");
       await expect(refundRows.nth(2)).toContainText("Payment Fee → Requester");
       await expect(refundRows.nth(2).locator("td").nth(1)).toHaveText(
-        "Payment Fee",
+        "Refund · Payment Fee",
       );
       await expect(refundRows.nth(2)).toContainText("Awaiting dispatch");
-      // 退款合计 = 三条退款分录之和（价格 + 平台服务费 + 支付手续费）。
+      // Totals（#3427）：Refunded 只计实际退成功——还没派发时退款合计
+      // 0、待派发单列三条分录之和；服务费 / 手续费全额退回后净额 0，
+      // 两行都不显示。
       const cancelledTotals = await jobTotals(cancelledJobId);
+      expect(cancelledTotals.refunded).toBe(0);
+      expect(cancelledTotals.refundProcessing).toBe(12_000 + 600 + 370);
+      expect(
+        cancelledTotals.refunded +
+          cancelledTotals.refundProcessing +
+          cancelledTotals.refundShortfall +
+          cancelledTotals.refundFailed,
+      ).toBe(12_000 + 600 + 370);
+      expect(cancelledTotals.serviceFee).toBe(0);
+      expect(cancelledTotals.paymentFee).toBe(0);
       const cancelledTotalsCard = page
         .locator("main div.rounded-card")
         .filter({
           has: page.getByRole("heading", { name: "Totals", exact: true }),
         });
       await expect(cancelledTotalsCard).toContainText(
-        nzd(cancelledTotals.refunded),
+        nzd(cancelledTotals.refundProcessing),
       );
-      expect(cancelledTotals.refunded).toBe(12_000 + 600 + 370);
-      expect(cancelledTotals.paymentFee).toBe(370);
+      await expect(
+        await totalsRowCents(
+          cancelledTotalsCard,
+          "Refund awaiting dispatch",
+        ),
+      ).toBe(12_000 + 600 + 370);
+      await expect(cancelledTotalsCard).not.toContainText(
+        "Platform service fee",
+      );
+      await expect(cancelledTotalsCard).not.toContainText("Payment Fee");
 
       // Variation 单：首付的 Payment Fee（NZ$3.70）与 Variation Payment
       // Fee（NZ$1.15）两行类型格都是「Payment Fee」，不按 memo 原文显示；
@@ -396,8 +524,9 @@ test.describe.serial("工单资金流水页（#2822）", () => {
       );
 
       // 测试进程推进一次退款派发（refund-flow 的约定），重新进来：三行
-      // 都变成 Refunded（网关退款记录已落库；支付手续费那笔的派发候选
-      // 自 #2966 认 PAYMENT_FEE 出资的分录）。
+      // 状态都变成 Refunded（网关退款记录已落库；支付手续费那笔的派发
+      // 候选自 #2966 认 PAYMENT_FEE 出资的分录），类型列的 Refund 备注
+      // 不变；Totals 的退款合计此时才是三条分录之和、待派发行消失。
       await advanceRefunds();
       await page.goto(`/operator/jobs/${cancelledJobId}/ledger`);
       const refundedRows = page
@@ -408,6 +537,23 @@ test.describe.serial("工单资金流水页（#2822）", () => {
       await expect(refundedRows.nth(0)).toContainText("Refunded");
       await expect(refundedRows.nth(1)).toContainText("Refunded");
       await expect(refundedRows.nth(2)).toContainText("Refunded");
+      await expect(refundedRows.nth(2).locator("td").nth(1)).toHaveText(
+        "Refund · Payment Fee",
+      );
+      const refundedTotals = await jobTotals(cancelledJobId);
+      expect(refundedTotals.refunded).toBe(12_000 + 600 + 370);
+      expect(refundedTotals.refundProcessing).toBe(0);
+      const refundedTotalsCard = page
+        .locator("main div.rounded-card")
+        .filter({
+          has: page.getByRole("heading", { name: "Totals", exact: true }),
+        });
+      await expect(
+        await totalsRowCents(refundedTotalsCard, "Refunded to requester"),
+      ).toBe(12_000 + 600 + 370);
+      await expect(refundedTotalsCard).not.toContainText(
+        "Refund awaiting dispatch",
+      );
 
       // iPhone 15 / Pixel 8 整页截图：表格可横滚（容器内），页面本体
       // 不横向溢出（验收标准 3）。
@@ -493,8 +639,10 @@ test.describe.serial("工单资金流水页（#2822）", () => {
         "test-results/operator-ledger-2822-iphone-15-zh.png",
       );
 
-      // 取消单的 Refund Payment Fee 中文文案（#2995 验收标准 2）：类型格
-      // 「支付手续费」、方向 支付手续费 → 发单方，计入退款合计 NZ$129.70。
+      // 取消单的 Refund Payment Fee 中文文案（#3427 起类型列统一退款、
+      // 备注区分退的是哪一项）：类型格「退款 · 支付手续费」、方向
+      // 支付手续费 → 发单方；退款合计此时已推进到 NZ$129.70（上一条
+      // 用例 advanceRefunds() 之后全部退成功）。
       await page.setViewportSize(DESKTOP);
       await page.goto(`/operator/jobs/${cancelledJobId}/ledger`);
       const refundFeeRow = page
@@ -502,12 +650,165 @@ test.describe.serial("工单资金流水页（#2822）", () => {
         .locator("tbody tr")
         .filter({ hasText: "支付手续费 → 发单方" });
       await expect(refundFeeRow).toHaveCount(1);
-      await expect(refundFeeRow.locator("td").nth(1)).toHaveText("支付手续费");
+      await expect(refundFeeRow.locator("td").nth(1)).toHaveText(
+        "退款 · 支付手续费",
+      );
       await expect(refundFeeRow.locator("td").nth(2)).toHaveText("NZ$3.70");
       const refundedTotal = page
         .locator("main dt", { hasText: "退款合计" })
         .locator("xpath=following-sibling::dd");
       await expect(refundedTotal).toHaveText(nzd(12_000 + 600 + 370));
+    },
+  );
+
+  // #3427 验收标准 3：财务打开一个全额退款且有 shortfall 的 Job
+  // （NZ$120 单，合计 129.70）的流水页：Totals 的 Refunded 不含
+  // shortfall、shortfall 单列、无服务费 / 手续费行，三条退款行 Type 都
+  // 是 Refund 且备注各不相同。造数照 #2335 main-flow 的播种写法：取消
+  // 产生三条退款分录（价格 12000 + 服务费 600 + 手续费 370，#2967），
+  // 手工落网关退款——价格那笔退了 11900、剩 100 没退出去（终态差额
+  // 记录），服务费 / 手续费两笔全额退成功。
+  test(
+    "财务：全额退款 + shortfall 的取消单，Totals 的 Refunded 不含差额、差额单列、无服务费 / 手续费行，三条退款行备注各不相同（#3427 验收标准 3）",
+    async () => {
+      const page = financePage;
+      await page.setViewportSize(DESKTOP);
+
+      const job = await publishE2eJob("requester-1", "E2E ledger shortfall job");
+      await cancelE2eJob("requester-1", job.id);
+      const entries = (await repo.listLedgerEntries()).filter(
+        (e) => e.jobId === job.id,
+      );
+      const byMemo = (memo: string) => {
+        const entry = entries.find((e) => e.memo === memo);
+        if (entry === undefined) {
+          throw new Error(`夹具缺少退款分录 ${memo}：${job.id}`);
+        }
+        return entry;
+      };
+      const priceEntry = byMemo("Refund Secured Amount");
+      const feeEntry = byMemo("Refund Service Fee");
+      const payfeeEntry = byMemo("Refund Payment Fee");
+      const at = new Date();
+      const seedSucceeded = async (
+        entry: { id: string; amount: number },
+        paymentIntentId: string,
+        amount: number,
+      ): Promise<void> => {
+        const reference = `re_3427_${paymentIntentId}_${Date.now()}`;
+        await repo.recordGatewayRefund({
+          ledgerEntryId: entry.id,
+          jobId: job.id,
+          paymentIntentId,
+          amount,
+          reference,
+          createdAt: at,
+        });
+        await repo.recordGatewayRefundEvent({
+          refundId: reference,
+          paymentIntentId,
+          amount,
+          origin: "platform",
+          status: "succeeded",
+          at,
+        });
+      };
+      await seedSucceeded(priceEntry, "pi_3427_price", 11_900);
+      await repo.recordGatewayRefundShortfall({
+        ledgerEntryId: priceEntry.id,
+        jobId: job.id,
+        paymentIntentId: "pi_3427_price",
+        entryAmount: 12_000,
+        refundedAmount: 11_900,
+        shortfall: 100,
+      });
+      await seedSucceeded(feeEntry, "pi_3427_fee", 600);
+      await seedSucceeded(payfeeEntry, "pi_3427_payfee", 370);
+
+      // en：三条退款行 Type 都是 Refund、备注各不相同（价格 / 服务费 /
+      // 手续费），价格那笔状态格带已退与差额两段金额。
+      // 前一个用例把偏好切成了中文，先切回英文（switchLang 自带跳转）。
+      await switchLang(page, "en", `/operator/jobs/${job.id}/ledger`);
+      const refundRows = page
+        .getByRole("table")
+        .locator("tbody tr")
+        .filter({ hasText: "→ Requester" });
+      await expect(refundRows).toHaveCount(3);
+      await expect(refundRows.nth(0).locator("td").nth(1)).toHaveText(
+        "Refund · Job price",
+      );
+      await expect(refundRows.nth(1).locator("td").nth(1)).toHaveText(
+        "Refund · Service fee",
+      );
+      await expect(refundRows.nth(2).locator("td").nth(1)).toHaveText(
+        "Refund · Payment Fee",
+      );
+      await expect(refundRows.nth(0).locator("td").nth(4)).toHaveText(
+        "NZ$119.00 refunded · shortfall NZ$1.00",
+      );
+      // Totals：Refunded = 11900 + 600 + 370（不含差额 100）、差额单列
+      // NZ$1.00、待派发行消失、服务费 / 手续费全额退回净额 0 不显示；
+      // 四段之和 = 退款分录总额 12970（页面数字与库重算对齐）。
+      const totals = await jobTotals(job.id);
+      expect(totals.refunded).toBe(11_900 + 600 + 370);
+      expect(totals.refundShortfall).toBe(100);
+      expect(totals.refundProcessing).toBe(0);
+      expect(totals.refundFailed).toBe(0);
+      expect(totals.serviceFee).toBe(0);
+      expect(totals.paymentFee).toBe(0);
+      expect(
+        totals.refunded +
+          totals.refundProcessing +
+          totals.refundShortfall +
+          totals.refundFailed,
+      ).toBe(12_000 + 600 + 370);
+      const totalsCard = page
+        .locator("main div.rounded-card")
+        .filter({
+          has: page.getByRole("heading", { name: "Totals", exact: true }),
+        });
+      await expect(
+        await totalsRowCents(totalsCard, "Collected"),
+      ).toBe(12_970);
+      await expect(
+        await totalsRowCents(totalsCard, "Refunded to requester"),
+      ).toBe(11_900 + 600 + 370);
+      await expect(
+        await totalsRowCents(totalsCard, "Refund shortfall"),
+      ).toBe(100);
+      await expect(totalsCard).not.toContainText("Refund awaiting dispatch");
+      await expect(totalsCard).not.toContainText("Platform service fee");
+      await expect(totalsCard).not.toContainText("Payment Fee");
+
+      // zh：差额行「未自动退回」、三条备注「退款 · Job 价格 / 服务费 /
+      // 支付手续费」、退款合计 NZ$128.70（断言完切回英文）。
+      await switchLang(page, "zh-CN", `/operator/jobs/${job.id}/ledger`);
+      await expect(
+        page.getByRole("heading", { name: "资金流水", exact: true }),
+      ).toBeVisible();
+      const zhRefundRows = page
+        .getByRole("table")
+        .locator("tbody tr")
+        .filter({ hasText: "→ 发单方" });
+      await expect(zhRefundRows).toHaveCount(3);
+      await expect(zhRefundRows.nth(0).locator("td").nth(1)).toHaveText(
+        "退款 · Job 价格",
+      );
+      await expect(zhRefundRows.nth(1).locator("td").nth(1)).toHaveText(
+        "退款 · 服务费",
+      );
+      await expect(zhRefundRows.nth(2).locator("td").nth(1)).toHaveText(
+        "退款 · 支付手续费",
+      );
+      const zhShortfallTotal = page
+        .locator("main dt", { hasText: "未自动退回" })
+        .locator("xpath=following-sibling::dd");
+      await expect(zhShortfallTotal).toHaveText(nzd(100));
+      const zhRefundedTotal = page
+        .locator("main dt", { hasText: "退款合计" })
+        .locator("xpath=following-sibling::dd");
+      await expect(zhRefundedTotal).toHaveText(nzd(11_900 + 600 + 370));
+      await switchLang(page, "en", `/operator/jobs/${job.id}/ledger`);
     },
   );
 
