@@ -1940,37 +1940,48 @@ describe("/operator/payouts action：执行打款补写审计（#3268，ADR 0027
     }
   });
 
-  it("同一批次里一个 Worker 有多行：按人去重仍一人一条，别的批次的行不算进来", async () => {
+  it("同一批次里一个 Worker 有多行：只按本批次 id 查一次批次行（不取全部批次行），按人去重仍一人一条", async () => {
     const { operatorPayouts, cookie } = await setupTwoWorkers();
     // 真实批次行按 Worker 汇总（一人一行），造不出「一人多行」：包一层
-    // listPayoutLines，把 w1 的行复制一份，再混进一条别的批次的 w3 行。
+    // getPayoutBatchMasked，把 w1 的行复制一份。同时记下它被调时
+    // listPayoutLines 已被调的次数：runPayout 生成批次前自己会调，补写
+    // 审计阶段不能再调（#3315：不再取全部批次行再内存过滤）。
     const repo = state.repo!;
-    const realList = repo.listPayoutLines.bind(repo);
-    const listSpy = vi
-      .spyOn(repo, "listPayoutLines")
-      .mockImplementation(async () => {
-        const lines = await realList();
-        // runPayout 生成批次前自己也会调一次（那时还没有行），原样返回。
-        const w1 = lines.find((line) => line.workerId === "w1");
-        if (!w1) return lines;
-        return [
-          ...lines,
-          { ...w1 },
-          { ...w1, payoutId: "other-payout", workerId: "w3" },
-        ];
+    const realBatch = repo.getPayoutBatchMasked.bind(repo);
+    const listSpy = vi.spyOn(repo, "listPayoutLines");
+    let listCallsBeforeAudit: number | undefined;
+    const batchSpy = vi
+      .spyOn(repo, "getPayoutBatchMasked")
+      .mockImplementation(async (id) => {
+        listCallsBeforeAudit ??= listSpy.mock.calls.length;
+        const batch = await realBatch(id);
+        if (!batch) return batch;
+        const w1 = batch.lines.find((line) => line.workerId === "w1");
+        if (!w1) return batch;
+        return { ...batch, lines: [...batch.lines, { ...w1 }] };
       });
 
+    let batchCalls: unknown[][];
+    let listCallsAfter: number;
     try {
       const result = (await operatorPayouts.action(
         actionArgs({ Cookie: cookie }, { body: payoutIntentBody() }),
       )) as { data: unknown; init?: ResponseInit };
       expect(result.init?.status ?? 200).toBe(200);
-      expect(listSpy).toHaveBeenCalled();
+      batchCalls = [...batchSpy.mock.calls];
+      listCallsAfter = listSpy.mock.calls.length;
     } finally {
+      batchSpy.mockRestore();
       listSpy.mockRestore();
     }
 
     const payouts = await repo.listPayouts();
+    expect(payouts).toHaveLength(1);
+    // 恰好查一次、参数是本批次 id。
+    expect(batchCalls).toEqual([[payouts[0]!.id]]);
+    // 补写审计阶段没有再取全部批次行。
+    expect(listCallsBeforeAudit).toBeDefined();
+    expect(listCallsAfter).toBe(listCallsBeforeAudit);
     const { rows, total } = await auditRows();
     expect(total).toBe(2);
     expect(rows.map((row) => row.subject!.id).sort()).toEqual(["w1", "w2"]);

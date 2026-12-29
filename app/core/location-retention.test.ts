@@ -5,9 +5,10 @@
 
 import { describe, expect, it, vi } from "vitest";
 
+import { PRESET_CATEGORIES, snapshotOf } from "./category";
 import { createDisputes, InMemoryDisputeStore } from "./dispute";
 import { FakeClock, InMemoryPhotoStore, InMemoryRepository } from "./fakes";
-import type { Assignment, NewJob } from "./ports";
+import type { Assignment, GeoFix, NewJob } from "./ports";
 import {
   isLocationExpired,
   LOCATION_RETENTION_MS,
@@ -48,11 +49,20 @@ function job(n: number): NewJob {
   };
 }
 
+/** 真预置的 Category 快照（送货类用例按预置 id 取）。 */
+function snapshotOfPreset(id: string): ReturnType<typeof snapshotOf> {
+  const preset = PRESET_CATEGORIES.find((category) => category.id === id);
+  if (preset === undefined) throw new Error(`missing preset category ${id}`);
+  return snapshotOf(preset);
+}
+
 /**
  * 造一个带两组定位的 Assignment：默认按 acceptedAt 有无走到 accepted 或
  * evidenceSubmitted（status 可传 "disputed" 造 Dispute 结案后停在
- * disputed 的用例），两组定位各带一份。withJobCoordinates 为真时 Job 在
- * 发布时带取货/送达坐标（#1831：坐标只在发布时写入一次）。
+ * disputed 的用例），两组定位各带一份。locations 的值传 GeoFix 可换成
+ * 自定义定位（距离档用例要摆在特定对比点附近）。withJobCoordinates 为
+ * 真时 Job 在发布时带取货/送达坐标（#1831：坐标只在发布时写入一次）；
+ * jobOverrides 再补充 Job 的其他字段（如送货类的 category）。
  */
 const JOB_COORDINATES = {
   addressLat: -36.8485,
@@ -61,52 +71,70 @@ const JOB_COORDINATES = {
   dropoffLng: 174.9135,
 };
 
+/** 默认 Check-in 定位：与工单地址同一坐标（施工类对比地址 → within500m）。 */
+const DEFAULT_CHECK_IN_LOCATION: GeoFix = {
+  lat: -36.8485,
+  lng: 174.7633,
+  accuracyM: 13,
+  capturedAt: new Date("2026-01-05T09:04:30.000Z"),
+};
+
+/** 默认完工定位：在惠灵顿（施工类对比工单地址 → beyond2km）。 */
+const DEFAULT_EVIDENCE_LOCATION: GeoFix = {
+  lat: -41.2865,
+  lng: 174.7762,
+  accuracyM: 0,
+  capturedAt: new Date("2026-01-05T11:39:30.000Z"),
+};
+
+/** true = 默认定位，false = 不带定位，GeoFix = 自定义定位。 */
+function resolveLocation(
+  value: boolean | GeoFix,
+  fallback: GeoFix,
+): GeoFix | undefined {
+  if (value === false) return undefined;
+  return value === true ? fallback : value;
+}
+
 async function assignmentWithLocations(
   repo: InMemoryRepository,
   n: number,
   acceptedAt: Date | undefined,
-  locations: { checkIn: boolean; evidence: boolean },
+  locations: { checkIn: boolean | GeoFix; evidence: boolean | GeoFix },
   status: Assignment["status"] = acceptedAt === undefined
     ? "evidenceSubmitted"
     : "accepted",
   withJobCoordinates = false,
+  jobOverrides: Partial<NewJob> = {},
 ): Promise<Assignment> {
-  const saved = await repo.saveJob(
-    withJobCoordinates ? { ...job(n), ...JOB_COORDINATES } : job(n),
-  );
+  const saved = await repo.saveJob({
+    ...job(n),
+    ...(withJobCoordinates ? JOB_COORDINATES : {}),
+    ...jobOverrides,
+  });
   const claimed = await repo.claimJob(saved.id, `worker-${n}`, GRABBED_AT);
   if (claimed === undefined) {
     throw new Error("前置 claimJob 意外返回 undefined");
   }
+  const checkInLocation = resolveLocation(
+    locations.checkIn,
+    DEFAULT_CHECK_IN_LOCATION,
+  );
+  const evidenceLocation = resolveLocation(
+    locations.evidence,
+    DEFAULT_EVIDENCE_LOCATION,
+  );
   const next: Assignment = {
     ...claimed,
     status,
     checkedInAt: new Date("2026-01-05T09:05:00.000Z"),
     beforePhotoRef: "photo-before-1",
-    ...(locations.checkIn
-      ? {
-          checkInLocation: {
-            lat: -36.8485,
-            lng: 174.7633,
-            accuracyM: 13,
-            capturedAt: new Date("2026-01-05T09:04:30.000Z"),
-          },
-        }
-      : {}),
+    ...(checkInLocation === undefined ? {} : { checkInLocation }),
     evidence: {
       photoRefs: ["photo-1", "photo-2"],
       note: { text: "all done", lang: "en" },
       submittedAt: new Date("2026-01-05T11:40:00.000Z"),
-      ...(locations.evidence
-        ? {
-            location: {
-              lat: -41.2865,
-              lng: 174.7762,
-              accuracyM: 0,
-              capturedAt: new Date("2026-01-05T11:39:30.000Z"),
-            },
-          }
-        : {}),
+      ...(evidenceLocation === undefined ? {} : { location: evidenceLocation }),
     },
     ...(acceptedAt === undefined ? {} : { acceptedAt }),
   };
@@ -183,6 +211,158 @@ describe("purgeExpiredLocations", () => {
     expect(await purgeExpiredLocations({ repo, disputes: new InMemoryDisputeStore() }, NOW)).toBe(0);
     expect(await repo.getAssignment(almost.id)).toEqual(almost);
     expect(await repo.getJob(almost.jobId)).toMatchObject(JOB_COORDINATES);
+  });
+
+  it("清理时写入距离档：施工类 Check-in / 完工都对比工单地址（#3325 第 7 项 2/4）", async () => {
+    const repo = new InMemoryRepository();
+    const expired = await assignmentWithLocations(
+      repo,
+      1,
+      new Date(NOW.getTime() - LOCATION_RETENTION_MS),
+      { checkIn: true, evidence: true },
+      "accepted",
+      true,
+    );
+
+    expect(await purgeExpiredLocations({ repo, disputes: new InMemoryDisputeStore() }, NOW)).toBe(2);
+
+    const read = await repo.getAssignment(expired.id);
+    // Check-in 定位等于地址坐标 → within500m；完工定位在惠灵顿 →
+    // beyond2km。若在清 Job 坐标之后才算档，两相都会记 unavailable。
+    expect(read?.checkInDistanceBand).toBe("within500m");
+    expect(read?.evidenceDistanceBand).toBe("beyond2km");
+    expect(read).not.toHaveProperty("checkInLocation");
+    expect(read?.evidence).not.toHaveProperty("location");
+  });
+
+  it("清理时写入距离档：工单地址以北约 1 公里的 Check-in 记 500mTo2km", async () => {
+    const repo = new InMemoryRepository();
+    const oneKmNorth: GeoFix = {
+      lat: -36.8485 + (1 / 6371) * (180 / Math.PI),
+      lng: 174.7633,
+      accuracyM: 10,
+      capturedAt: new Date("2026-01-05T09:04:30.000Z"),
+    };
+    const expired = await assignmentWithLocations(
+      repo,
+      1,
+      new Date(NOW.getTime() - LOCATION_RETENTION_MS),
+      { checkIn: oneKmNorth, evidence: false },
+      "accepted",
+      true,
+    );
+
+    expect(await purgeExpiredLocations({ repo, disputes: new InMemoryDisputeStore() }, NOW)).toBe(2);
+
+    const read = await repo.getAssignment(expired.id);
+    expect(read?.checkInDistanceBand).toBe("500mTo2km");
+    expect(read).not.toHaveProperty("evidenceDistanceBand");
+  });
+
+  it("清理时写入距离档：送货类 Check-in 对比取货地址、完工对比送达地址", async () => {
+    const repo = new InMemoryRepository();
+    const delivery = await assignmentWithLocations(
+      repo,
+      1,
+      new Date(NOW.getTime() - LOCATION_RETENTION_MS),
+      {
+        checkIn: true, // 定位摆在取货地址坐标上 → 对比取货 = within500m
+        evidence: {
+          lat: -36.8981,
+          lng: 174.9135,
+          accuracyM: 5,
+          capturedAt: new Date("2026-01-05T11:39:30.000Z"),
+        }, // 定位摆在送达地址坐标上 → 对比送达 = within500m
+      },
+      "accepted",
+      true,
+      { category: snapshotOfPreset("delivery") },
+    );
+
+    expect(await purgeExpiredLocations({ repo, disputes: new InMemoryDisputeStore() }, NOW)).toBe(2);
+
+    const read = await repo.getAssignment(delivery.id);
+    expect(read?.checkInDistanceBand).toBe("within500m");
+    // 完工定位离送达地址 0 米、离取货地址约 14 公里：若完工误对比
+    // 取货地址，这里会记 beyond2km，这条就红了。
+    expect(read?.evidenceDistanceBand).toBe("within500m");
+  });
+
+  it("Job 没有精确坐标：两相都记 unavailable（estimate / 无对比点不猜距离）", async () => {
+    const repo = new InMemoryRepository();
+    const expired = await assignmentWithLocations(
+      repo,
+      1,
+      new Date(NOW.getTime() - LOCATION_RETENTION_MS),
+      { checkIn: true, evidence: true },
+    );
+
+    expect(await purgeExpiredLocations({ repo, disputes: new InMemoryDisputeStore() }, NOW)).toBe(1);
+
+    const read = await repo.getAssignment(expired.id);
+    expect(read?.checkInDistanceBand).toBe("unavailable");
+    expect(read?.evidenceDistanceBand).toBe("unavailable");
+  });
+
+  it("只有一相有定位：只写该相的距离档，另一相不写（保持「未提供」口径）", async () => {
+    const repo = new InMemoryRepository();
+    const expired = await assignmentWithLocations(
+      repo,
+      1,
+      new Date(NOW.getTime() - LOCATION_RETENTION_MS),
+      { checkIn: true, evidence: false },
+      "accepted",
+      true,
+    );
+
+    expect(await purgeExpiredLocations({ repo, disputes: new InMemoryDisputeStore() }, NOW)).toBe(2);
+
+    const read = await repo.getAssignment(expired.id);
+    expect(read?.checkInDistanceBand).toBe("within500m");
+    expect(read).not.toHaveProperty("evidenceDistanceBand");
+  });
+
+  it("两相都无定位的到期记录：不写距离档（Job 坐标照清）", async () => {
+    const repo = new InMemoryRepository();
+    const expired = await assignmentWithLocations(
+      repo,
+      1,
+      new Date(NOW.getTime() - LOCATION_RETENTION_MS),
+      { checkIn: false, evidence: false },
+      "accepted",
+      true,
+    );
+
+    expect(await purgeExpiredLocations({ repo, disputes: new InMemoryDisputeStore() }, NOW)).toBe(1);
+
+    const read = await repo.getAssignment(expired.id);
+    expect(read).not.toHaveProperty("checkInDistanceBand");
+    expect(read).not.toHaveProperty("evidenceDistanceBand");
+  });
+
+  it("清 Job 坐标失败后重跑：已写的距离档不被覆盖，Job 坐标补清（可安全重跑）", async () => {
+    const repo = new InMemoryRepository();
+    const expired = await assignmentWithLocations(
+      repo,
+      1,
+      new Date(NOW.getTime() - LOCATION_RETENTION_MS),
+      { checkIn: true, evidence: true },
+      "accepted",
+      true,
+    );
+    const deps = { repo, disputes: new InMemoryDisputeStore() };
+    vi.spyOn(repo, "clearJobCoordinates").mockRejectedValueOnce(
+      new Error("boom"),
+    );
+
+    await expect(purgeExpiredLocations(deps, NOW)).rejects.toThrow("boom");
+    expect(await purgeExpiredLocations(deps, NOW)).toBe(1);
+    expect(await purgeExpiredLocations(deps, NOW)).toBe(0);
+
+    const read = await repo.getAssignment(expired.id);
+    expect(read?.checkInDistanceBand).toBe("within500m");
+    expect(read?.evidenceDistanceBand).toBe("beyond2km");
+    expect(await repo.getJob(expired.jobId)).not.toHaveProperty("addressLat");
   });
 
   it("已 Acceptance 且到期、Assignment 两组定位都没有、但 Job 有坐标：Job 坐标被清，返回 1（#1831）", async () => {
@@ -553,6 +733,48 @@ describe("runLocationPurge", () => {
     const read = await repo.getAssignment(expired.id);
     expect(read).not.toHaveProperty("checkInLocation");
     expect(read?.evidence).not.toHaveProperty("location");
+  });
+
+  it("Job 带坐标、写入距离档时日志口径不变：只一行条数，不含坐标与 id", async () => {
+    const repo = new InMemoryRepository();
+    const expired = await assignmentWithLocations(
+      repo,
+      1,
+      new Date(NOW.getTime() - LOCATION_RETENTION_MS),
+      { checkIn: true, evidence: true },
+      "accepted",
+      true,
+    );
+    const lines: string[] = [];
+
+    const count = await runLocationPurge(
+      { repo, disputes: new InMemoryDisputeStore() },
+      NOW,
+      (line) => lines.push(line),
+    );
+
+    expect(count).toBe(2);
+    expect(lines).toHaveLength(1);
+    // 比对完整固定文案：措辞与条数口径不因距离档（#3325 第 7 项）改变。
+    expect(lines[0]).toBe("已清空 2 条定位（Assignment 定位与 Job 坐标）");
+    for (const secret of [
+      "-36.8485",
+      "174.7633",
+      "-36.8981",
+      "174.9135",
+      "-41.2865",
+      "174.7762",
+      "within500m",
+      "beyond2km",
+      expired.id,
+      expired.jobId,
+    ]) {
+      expect(lines[0]).not.toContain(secret);
+    }
+    // 确实写入了距离档：清理生效且档位按当时的坐标算好。
+    const read = await repo.getAssignment(expired.id);
+    expect(read?.checkInDistanceBand).toBe("within500m");
+    expect(read?.evidenceDistanceBand).toBe("beyond2km");
   });
 
   it("传 console.log 时捕获到的 console 输出与收集的行相同", async () => {

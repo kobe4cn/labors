@@ -156,6 +156,11 @@ export function notificationHref(
       // No-show 自动取消（#2897）只发给 Requester：跳到 Job 详情页看
       // 取消状态与退款进度；Worker 收不到，保底回本页。
       return role === "requester" ? `/requester/jobs/${event.jobId}` : null;
+    case "jobExpiredUnclaimed":
+      // 无人抢单过期（#3313）只发给 Requester：跳发布页按这张单预填
+      // （详情页「重新发布」按钮的同一个地址），文案里的「重新发单」
+      // 入口就是它；Worker 收不到，保底回本页。
+      return role === "requester" ? `/requester/jobs/new?from=${event.jobId}` : null;
     case "jobRefundedOffline":
       // Guarantee 线下转账已退款（#3195）只发给 Requester：跳到 Job
       // 详情页看退款金额与状态；Worker 收不到，保底回本页。
@@ -197,6 +202,13 @@ export function notificationHref(
         ? `/worker/warranty-repairs/${event.claimId}`
         : `/worker/assignments/${event.assignmentId}`;
     }
+    case "warrantyRecoveryRecorded":
+      // Recovery 已记录（WAR-038，#3328）发给被记 Recovery 的原 Worker：
+      // 直达 Assignment 详情（从打款列表看 Recovery 的扣回进度）。
+      // Requester 一侧收不到，保底回本页。
+      return role === "worker"
+        ? `/worker/assignments/${event.assignmentId}`
+        : null;
     case "paymentVerificationRequired":
       // #1449（#1339 的决定 Q1 / Q3）：离线扣卡需要验证的单不自动恢复，
       // 回来完成验证 = 管理员在付款方式页重新绑卡，所以跳该 Organization
@@ -241,6 +253,9 @@ export function notificationTextKey(event: NotificationEvent): MessageKey {
     case "jobNoShowAutoCancelled":
       // No-show 自动取消（#2897）。
       return "notifications.event.jobNoShowAutoCancelled";
+    case "jobExpiredUnclaimed":
+      // 无人抢单过期（#3313）。
+      return "notifications.event.jobExpiredUnclaimed";
     case "jobRefundedOffline":
       // Guarantee 线下转账已退款（#3195）。
       return "notifications.event.jobRefundedOffline";
@@ -326,6 +341,8 @@ export function notificationTextKey(event: NotificationEvent): MessageKey {
       return "notifications.event.warrantyRepairSubmitted";
     case "warrantyClaimClosed":
       return "notifications.event.warrantyClaimClosed";
+    case "warrantyRecoveryRecorded":
+      return "notifications.event.warrantyRecoveryRecorded";
     default: {
       // 只可能是上面没列到的 kind：类型上不可达。
       const exhaustive: never = event;

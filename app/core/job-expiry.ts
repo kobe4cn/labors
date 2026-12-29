@@ -1,8 +1,48 @@
 import { netForJob, refundEntriesForJob } from "./job-refund";
-import type { Job, Repository } from "./ports";
+import { recipientsFor } from "./marketplace/shared";
+import type { Job, Notifier, Repository } from "./ports";
 
 function expiresAt(job: Job): Date {
   return job.reopenedAt === undefined ? job.timeWindow.start : job.timeWindow.end;
+}
+
+function errorNameOf(error: unknown): string {
+  return error instanceof Error ? error.name : typeof error;
+}
+
+/**
+ * 过期成功后给 Requester 一侧发 jobExpiredUnclaimed 站内通知（#3313）。
+ * 收件人照 recipientsFor（ADR 0007：Organization 单发给发布 Member，发布
+ * 人已离开或没记录时发全部管理员）；查收件人或 publish 抛错只记日志
+ * （只带 kind、jobId 和错误名，不带 message——可能含隐私），不影响已
+ * 完成的过期与退款分录，每个收件人单独兜错。规则跑在 advanceToNow 的
+ * exclusive("advance") 锁里，这里只做读与 publish，不调 repo.exclusive。
+ */
+async function notifyExpiredUnclaimed(
+  deps: { repo: Repository; notifier: Notifier },
+  job: Job,
+): Promise<void> {
+  let recipients: string[];
+  try {
+    recipients = await recipientsFor(deps, job.requesterId, job.id);
+  } catch (error) {
+    console.error(
+      `notification jobExpiredUnclaimed ${job.id}: ${errorNameOf(error)}`,
+    );
+    return;
+  }
+  for (const userId of recipients) {
+    try {
+      await deps.notifier.publish(userId, {
+        kind: "jobExpiredUnclaimed",
+        jobId: job.id,
+      });
+    } catch (error) {
+      console.error(
+        `notification jobExpiredUnclaimed ${job.id}: ${errorNameOf(error)}`,
+      );
+    }
+  }
 }
 
 /**
@@ -24,9 +64,15 @@ function expiresAt(job: Job): Date {
  * 私有的 assertSecuredMatchesPrice 同义；不导出它以控制本票的改动
  * 面，见 #391 的 sandcastle:decided）。账本为空（发布时记账失败）
  * 的 Job 同样不满足、跳过，不在不一致的账上退款。
+ *
+ * 过期成功（transitionOpenJobWithEntries 返回非 undefined）后给
+ * Requester 发 jobExpiredUnclaimed 站内通知（#3313）：过期场景不再
+ * 另发普通 jobRefunded（那条由退款派发规则在网关到账时发，说「退款
+ * 已到账」）。被抢先（返回 undefined）不发。
  */
 export function jobExpiryRule(deps: {
   repo: Repository;
+  notifier: Notifier;
 }): (now: Date) => Promise<void> {
   return async (now: Date) => {
     const due = (await deps.repo.listJobs()).filter(
@@ -52,11 +98,16 @@ export function jobExpiryRule(deps: {
         }
         const refund = refundEntriesForJob(job, job.requesterId, ledger, now);
         // 返回 undefined 说明被 Grab / 取消 / 改价抢先，静默跳过
-        await deps.repo.transitionOpenJobWithEntries(
+        const expired = await deps.repo.transitionOpenJobWithEntries(
           { ...job, status: "expired" },
           { status: "open", price: job.price },
           refund,
         );
+        // 通知只在真过期成功后发：notifyExpiredUnclaimed 自己兜错，
+        // 不会走到下面的 catch 把已成功的过期记成失败。
+        if (expired !== undefined) {
+          await notifyExpiredUnclaimed(deps, job);
+        }
       } catch (error) {
         // 只写 job id 与错误类型：message、价格、地址可能含隐私
         const errorName = error instanceof Error ? error.name : typeof error;

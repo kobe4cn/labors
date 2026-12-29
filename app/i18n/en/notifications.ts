@@ -40,6 +40,12 @@ const en = {
   // 明确关联。
   "notifications.event.jobNoShowAutoCancelled":
     'The worker didn\'t show up, so job "{title}" has been cancelled automatically. We\'ll notify you again once the full refund has been sent.',
+  // 无人抢单过期（#3313）：发给 Requester，只插 Job 标题，金额不进
+  // 文案（#27 红线）。过期时不另发普通 jobRefunded；网关退款到账时
+  // 那条 jobRefunded 照旧另发（说「退款已到账」，与本条不重复）。末句
+  // 给「重新发单」入口（通知页跳发布页按这张单预填）。
+  "notifications.event.jobExpiredUnclaimed":
+    'No worker grabbed job "{title}" before it started, so it has expired and a full refund (including the Service Fee) has been started. Open to publish it again.',
   // Guarantee 线下转账已退款（#3195，#3056 拆 2/6 之二）：发给
   // Requester，不带金额与银行流水号，金额与状态在 Job 详情页看（#27
   // 红线）。发出事件的登记命令由 #3196 接上，本票只做文案与跳转。
@@ -162,6 +168,10 @@ const en = {
     'The repair for job "{title}" has been submitted. Please review it.',
   "notifications.event.warrantyClaimClosed":
     'The repair for job "{title}" is confirmed done and the warranty claim is closed.',
+  // Recovery 已记录（WAR-038，#3328）：发给被记 Recovery 的原 Worker。
+  // 金额不出现（#27 的红线），赔付与 Recovery 的明细在 Assignment 详情页看。
+  "notifications.event.warrantyRecoveryRecorded":
+    'The platform paid a warranty refund for job "{title}" and recorded a Recovery against you; it will be deducted from your future payouts.',
   // 72 小时自动验收（R5-02）：发给发单方一侧。带质保期的插质保到期日
   //（{date}，新西兰当地日，服务端按语言格式化）；没有质保期的换不带
   // 日期的文案。金额、验收方式不出现（#27 的红线），状态在 Job 详情页看。

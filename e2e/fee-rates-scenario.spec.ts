@@ -8,12 +8,12 @@
 // 普通运营导航没有「Fee rates」、直连 403；财务把 exterior-washing 改成
 // 自定义 6% + $0 再改回跟随全局，普通运营只见只读段落。
 //
-// 排期只追加且不进 run.ts 开跑前的整表清空（只留 initial），本文件按字母
-// 序排在 main-flow 等依赖全局费率金额的 spec 之前：用例内先排期撤销、再
-// 立即生效改 0%、最后立即生效改回默认（顺序反了到 T 时刻费率会被改回去），
-// afterAll 把本文件追加的行（含撤销生成的行）删掉、exterior-washing 恢复
-// 跟随全局，后面的文件看到的仍是初始费率（main-flow 断言过
-// "No scheduled changes."）。
+// 排期只追加且不进 run.ts 开跑前的整表清空（只留 initial）：用例内先排
+// 期撤销、再立即生效改 0%、最后立即生效改回默认（顺序反了到 T 时刻费率
+// 会被改回去），afterAll 把本文件追加的行（含撤销生成的行）删掉、
+// exterior-washing 恢复跟随全局。无论和别的 spec 谁先谁后，后跑的 spec
+// 看到的都是初始费率（main-flow 断言过 "No scheduled changes."）；片内
+// workers: 1 串行（playwright.config.ts），不存在并行污染。
 //
 // 不真等 1 分钟：到点自动生效由路由测试覆盖（#2936）。撤销与立即生效的
 // 断言都在生效时刻 T（至少 60 秒后）之前完成。helper 不从 main-flow /
@@ -157,8 +157,8 @@ async function submitFeeRates(
   await fill("Effective time (New Zealand time)", fields.time ?? "");
   await fill("Service Fee percent (%)", fields.serviceFeePercent);
   await fill("Service Fee fixed amount (NZ$)", fields.serviceFeeFixed);
-  await fill("Payment fee percent (%)", fields.paymentFeePercent ?? "2.7");
-  await fill("Payment fee fixed amount (NZ$)", fields.paymentFeeFixed ?? "0.30");
+  await fill("Payment Fee percent (%)", fields.paymentFeePercent ?? "2.7");
+  await fill("Payment Fee fixed amount (NZ$)", fields.paymentFeeFixed ?? "0.30");
   await card
     .getByRole("checkbox", { name: "Effective immediately" })
     .setChecked(fields.immediate ?? false);
@@ -167,14 +167,14 @@ async function submitFeeRates(
   await expect(page.getByText(SAVED_BANNER)).toBeVisible();
 }
 
-/** 当前生效卡的两行值（Service Fee / Payment fee 的顺序）。 */
+/** 当前生效卡的两行值（Service Fee / Payment Fee 的顺序）。 */
 async function expectCurrentRates(
   page: Page,
   serviceFee: string,
   paymentFee: string,
 ): Promise<void> {
   const current = cardOf(page, "Currently effective");
-  await expect(current.locator("dt")).toHaveText(["Service Fee", "Payment fee"]);
+  await expect(current.locator("dt")).toHaveText(["Service Fee", "Payment Fee"]);
   await expect(current.locator("dd")).toHaveText([serviceFee, paymentFee]);
 }
 
@@ -464,7 +464,7 @@ test.describe.serial("全局费率排期与 Category 跟随全局（#2938）", (
     const exteriorRow = categoryRow(finance, CATEGORY_NAME_EN);
     await expect(exteriorRow).toHaveCount(1);
     await expect(exteriorRow).toContainText("6% + NZ$0.00");
-    // #3046 起这行的 Payment fee 格也显示「Follows global (currently …)」
+    // #3046 起这行的 Payment Fee 格也显示「Follows global (currently …)」
     //（支付手续费仍跟随全局），否定断言收窄到 Service Fee 那一格。
     const serviceFeeCell = exteriorRow
       .locator("td")
@@ -614,7 +614,7 @@ test.describe.serial("全局费率排期与 Category 跟随全局（#2938）", (
       // 服务费不勾、预填当前生效值 6/0.00。
       await expect(
         card.getByRole("checkbox", {
-          name: "Don't charge payment fee (covered by the platform)",
+          name: "Don't charge Payment Fee (covered by the platform)",
           exact: true,
         }),
       ).toBeChecked();
@@ -625,16 +625,16 @@ test.describe.serial("全局费率排期与 Category 跟随全局（#2938）", (
         }),
       ).not.toBeChecked();
       await expect(
-        card.getByLabel("Payment fee percent (%)", { exact: true }),
+        card.getByLabel("Payment Fee percent (%)", { exact: true }),
       ).toBeDisabled();
       await expect(
-        card.getByLabel("Payment fee fixed amount (NZ$)", { exact: true }),
+        card.getByLabel("Payment Fee fixed amount (NZ$)", { exact: true }),
       ).toBeDisabled();
       await expect(
-        card.getByLabel("Payment fee percent (%)", { exact: true }),
+        card.getByLabel("Payment Fee percent (%)", { exact: true }),
       ).toHaveValue("2.7");
       await expect(
-        card.getByLabel("Payment fee fixed amount (NZ$)", { exact: true }),
+        card.getByLabel("Payment Fee fixed amount (NZ$)", { exact: true }),
       ).toHaveValue("0.30");
       await expect(
         card.getByLabel("Service Fee percent (%)", { exact: true }),

@@ -46,6 +46,16 @@ describe("notificationHref：Requester 的跳转表", () => {
     expect(notificationHref("requester", event)).toBe("/requester/jobs/j-62");
   });
 
+  it("jobExpiredUnclaimed → /requester/jobs/new?from=:jobId（#3313，文案里「重新发单」入口，与详情页「重新发布」同一地址）", () => {
+    const event: NotificationEvent = {
+      kind: "jobExpiredUnclaimed",
+      jobId: "j-66",
+    };
+    expect(notificationHref("requester", event)).toBe(
+      "/requester/jobs/new?from=j-66",
+    );
+  });
+
   it("jobRefundedOffline → /requester/jobs/:jobId（#3195）", () => {
     const event: NotificationEvent = {
       kind: "jobRefundedOffline",
@@ -365,6 +375,16 @@ describe("notificationHref：Requester 的跳转表", () => {
     };
     expect(notificationHref("requester", event)).toBeNull();
   });
+
+  it("warrantyRecoveryRecorded：Requester → null（Recovery 只发给原 Worker，#3328）", () => {
+    const event: NotificationEvent = {
+      kind: "warrantyRecoveryRecorded",
+      jobId: "j-59",
+      assignmentId: "a-59",
+      claimId: "claim-59",
+    };
+    expect(notificationHref("requester", event)).toBeNull();
+  });
 });
 
 describe("notificationHref：Worker 的跳转表", () => {
@@ -410,6 +430,14 @@ describe("notificationHref：Worker 的跳转表", () => {
     const event: NotificationEvent = {
       kind: "jobNoShowAutoCancelled",
       jobId: "j-63",
+    };
+    expect(notificationHref("worker", event)).toBeNull();
+  });
+
+  it("jobExpiredUnclaimed：Worker → null（无人抢单过期只发给 Requester，#3313）", () => {
+    const event: NotificationEvent = {
+      kind: "jobExpiredUnclaimed",
+      jobId: "j-67",
     };
     expect(notificationHref("worker", event)).toBeNull();
   });
@@ -719,6 +747,18 @@ describe("notificationHref：Worker 的跳转表", () => {
     };
     expect(notificationHref("worker", event)).toBeNull();
   });
+
+  it("warrantyRecoveryRecorded → /worker/assignments/:assignmentId（原 Worker 看工单，#3328）", () => {
+    const event: NotificationEvent = {
+      kind: "warrantyRecoveryRecorded",
+      jobId: "j-60",
+      assignmentId: "a-60",
+      claimId: "claim-60",
+    };
+    expect(notificationHref("worker", event)).toBe(
+      "/worker/assignments/a-60",
+    );
+  });
 });
 
 describe("notificationTextKey：每种 kind 一个文案键", () => {
@@ -756,6 +796,12 @@ describe("notificationTextKey：每种 kind 一个文案键", () => {
     expect(
       notificationTextKey({ kind: "jobNoShowAutoCancelled", jobId: "j" }),
     ).toBe("notifications.event.jobNoShowAutoCancelled");
+  });
+
+  it("jobExpiredUnclaimed（#3313）", () => {
+    expect(
+      notificationTextKey({ kind: "jobExpiredUnclaimed", jobId: "j" }),
+    ).toBe("notifications.event.jobExpiredUnclaimed");
   });
 
   it("jobRefundedOffline（#3195）", () => {
@@ -1144,5 +1190,16 @@ describe("notificationTextKey：每种 kind 一个文案键", () => {
         assignedRepair: false,
       }),
     ).toBe("notifications.event.warrantyClaimClosed");
+  });
+
+  it("warrantyRecoveryRecorded（#3328）", () => {
+    expect(
+      notificationTextKey({
+        kind: "warrantyRecoveryRecorded",
+        jobId: "j",
+        assignmentId: "a",
+        claimId: "claim",
+      }),
+    ).toBe("notifications.event.warrantyRecoveryRecorded");
   });
 });

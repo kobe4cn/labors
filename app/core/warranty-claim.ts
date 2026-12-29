@@ -135,12 +135,15 @@ export const RAISE_BLOCKING_CLAIM_STATUSES: readonly WarrantyClaimStatus[] = [
 
 /**
  * 运营后台 Claim 队列里的状态（#1544）：等运营处理的 refused /
- * timedOut，以及已另派返修的 reassigned。页面只为这三种状态备了文案。
+ * timedOut、已另派返修的 reassigned，以及 Recovery 追偿升级、不能放着
+ * 不管还要继续处理的 recoveryEscalated（WAR-035，#3328：默认视图不含
+ * escalated 时容易被漏处理）。页面为这四种状态备了文案。
  */
 export const OPERATOR_QUEUE_CLAIM_STATUSES = [
   "refused",
   "timedOut",
   "reassigned",
+  "recoveryEscalated",
 ] as const satisfies readonly WarrantyClaimStatus[];
 export type OperatorQueueClaimStatus =
   (typeof OPERATOR_QUEUE_CLAIM_STATUSES)[number];
@@ -2123,8 +2126,9 @@ export interface WarrantyClaims {
   /** refused / timedOut 的 Claim，留给 #331 / #332 的 Operator 处理。 */
   listPending(): Promise<WarrantyClaim[]>;
   /**
-   * 运营后台的 Claim 队列（#1544）：refused / timedOut / reassigned 三种
-   * 状态（OPERATOR_QUEUE_CLAIM_STATUSES）。只读，不做权限判断——两档
+   * 运营后台的 Claim 队列（#1544）：OPERATOR_QUEUE_CLAIM_STATUSES 里的
+   * 四种状态（refused / timedOut / reassigned / recoveryEscalated）。
+   * 只读，不做权限判断——两档
    * Operator 都能看（ADR 0006），门禁在路由的 requireOperator。
    */
   listOperatorQueue(): Promise<WarrantyClaim[]>;
@@ -2642,6 +2646,17 @@ export function createWarrantyClaims(deps: WarrantyClaimsDeps): WarrantyClaims {
           "verdict is not pending confirmation (concurrently submitted or resolved)",
         );
       }
+      // 退款裁决确认（WAR-038，#3328）：同一个原子写入记了 Recovery，与
+      // guarantee 一样在写入成功后通知原 Worker；驳回结案（refund 为
+      // undefined，没有 Recovery）不发。失败只记日志，不影响确认结果。
+      if (refund !== undefined) {
+        await notifyClaimRecipients(notifier, claim.id, {
+          kind: "warrantyRecoveryRecorded",
+          jobId: claim.jobId,
+          assignmentId: claim.assignmentId,
+          claimId: claim.id,
+        }, [claim.workerId]);
+      }
       return confirmed;
     },
 
@@ -2906,6 +2921,16 @@ export function createWarrantyClaims(deps: WarrantyClaimsDeps): WarrantyClaims {
           "no longer in refused / timedOut (concurrently guaranteed)",
         );
       }
+      // Recovery 已记入原 Worker 名下（WAR-038，#3328）：原子写入成功后
+      // 才通知，失败只记日志（notifyClaimRecipients 内部兜住），不能让
+      // 通知失败把赔付变成命令失败。claim.workerId 是原 Worker，不是
+      // 另派返修的 Worker。
+      await notifyClaimRecipients(notifier, claim.id, {
+        kind: "warrantyRecoveryRecorded",
+        jobId: claim.jobId,
+        assignmentId: claim.assignmentId,
+        claimId: claim.id,
+      }, [claim.workerId]);
       return next;
     },
 

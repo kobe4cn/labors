@@ -550,6 +550,14 @@ export interface JobCommands {
     count: number;
   }>;
   /**
+   * 批量版（#3299）：直接透传 repo.ratingSummariesFor，一条 GROUP BY
+   * 查询；每个传入 id 都有一项，无评分为 { average: null, count: 0 }。
+   * 可见性与角色收口同 ratingSummaryFor，在命令层做，Core 不做四舍五入。
+   */
+  ratingSummariesFor(
+    rateeIds: readonly string[],
+  ): Promise<Map<string, { average: number | null; count: number }>>;
+  /**
    * Worker 资料（#378）：可见性过滤的输入（#387 在命令层用，
    * isJobVisibleToWorker）。没存过时返回 undefined（= 对所有 Job 不可见）。
    */
@@ -1746,6 +1754,10 @@ export function createJobCommands(ctx: MarketplaceContext): JobCommands {
 
     ratingSummaryFor(rateeId) {
       return repo.ratingSummaryFor(rateeId);
+    },
+
+    ratingSummariesFor(rateeIds) {
+      return repo.ratingSummariesFor(rateeIds);
     },
 
     getWorkerProfile(workerId) {

@@ -109,6 +109,14 @@ function eventFromRow(row: NotificationRow): RowParse {
         ? { ok: true, event: { kind: row.kind, jobId } }
         : { ok: false, reason: "badParams" };
     }
+    case "jobExpiredUnclaimed": {
+      // 无人抢单过期（#3313）：读回校验与写入侧（pickNotificationEvent
+      // 的 requireString）对称，params 里缺 jobId 或不是字符串按坏行跳过。
+      const jobId = row.params.jobId;
+      return typeof jobId === "string"
+        ? { ok: true, event: { kind: row.kind, jobId } }
+        : { ok: false, reason: "badParams" };
+    }
     case "jobRefundedOffline": {
       // Guarantee 线下转账已退款（#3195）：读回校验与写入侧
       // （pickNotificationEvent 的 requireString）对称，params 里缺
@@ -371,6 +379,19 @@ function eventFromRow(row: NotificationRow): RowParse {
             ok: true,
             event: { kind: row.kind, jobId, assignmentId, claimId, assignedRepair },
           }
+        : { ok: false, reason: "badParams" };
+    }
+    // Recovery 已记录（WAR-038，#3328）：读回校验与写入侧
+    // （pickNotificationEvent 的 requireString）对称——三个 id 缺了或不是
+    // 字符串就没有可信的跳转目标，按坏行跳过。
+    case "warrantyRecoveryRecorded": {
+      const { jobId, assignmentId, claimId } = row.params;
+      const valid =
+        typeof jobId === "string" &&
+        typeof assignmentId === "string" &&
+        typeof claimId === "string";
+      return valid
+        ? { ok: true, event: { kind: row.kind, jobId, assignmentId, claimId } }
         : { ok: false, reason: "badParams" };
     }
     // 72 小时自动验收（R5-02）：读回校验与写入侧（pickNotificationEvent）

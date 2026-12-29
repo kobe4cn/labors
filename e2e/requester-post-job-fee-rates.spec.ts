@@ -21,8 +21,9 @@
 //
 // 测试 Category：saveCategory 覆盖式 upsert（id 固定 test-fee-rates-2940），
 // 从预置 house-cleaning spread、只改费率与「跟随全局」——不与 main-flow
-// 改过的 Category 冲突。不给全局费率加排期：排期表只追加，同一次运行的
-// 并行 spec 都按全局生效费率算，追加会改变别人（main-flow 等）的金额。
+// 改过的 Category 冲突。不给全局费率加排期：排期表只追加，追加会改变同
+// 一片里后跑的 spec（main-flow 等）按全局生效费率算的金额（片内
+// workers: 1 串行，见 playwright.config.ts，没有并行 spec）。
 import { expect, test, type BrowserContext, type Page } from "@playwright/test";
 
 import { PRESET_CATEGORIES } from "../app/core/category";
@@ -146,7 +147,16 @@ async function fillPostJobForm(
   categoryId: string,
   title: string,
 ): Promise<void> {
-  await page.locator('select[name="categoryId"]').selectOption(categoryId);
+  // networkidle 等 JS 加载完、水合结束（写法同 #3082）：水合前选的
+  // Category 会被受控 select 重置成空——load 事件只等资源加载完，水合
+  // 渲染在慢机上可能更晚完成（#3391 的 CI 偶发根因），合计卡 Service
+  // Fee 就按 0 算。
+  await page.waitForLoadState("networkidle");
+  const categorySelect = page.locator('select[name="categoryId"]');
+  await categorySelect.selectOption(categoryId);
+  // 水合完成的兜底证据：React 接管受控 select 后若仍把值重置，这里当场
+  // 红，而不是等合计卡金额断言才暴露成 NZ$0.00。
+  await expect(categorySelect).toHaveValue(categoryId);
   await page.locator('input[name="title"]').fill(title);
   await page
     .locator('textarea[name="description"]')
@@ -156,6 +166,9 @@ async function fillPostJobForm(
   await page.locator('input[name="addressCity"]').fill("Auckland");
   await page.locator('input[name="addressPostcode"]').fill("1062");
   await page.locator('input[name="price"]').fill(PRICE_INPUT);
+  // 填完价格再断言一次：水合发生在 select 之后、填表中途把值重置的情
+  // 况，这里也能抓到。
+  await expect(categorySelect).toHaveValue(categoryId);
 }
 
 test.beforeAll(async ({ browser }) => {
@@ -445,10 +458,13 @@ test("两机型截图发单页合计卡（2 张，#2940）", async ({ browser })
       const devicePage = await deviceContext.newPage();
       await devicePage.goto("/requester/jobs/new");
       // 合计卡只取决于 Category 与价格：选跟随全局的预置、填 120，
-      // 断言四行金额都在卡上再截（合计卡在图里）。
-      await devicePage
-        .locator('select[name="categoryId"]')
-        .selectOption("house-cleaning");
+      // 断言四行金额都在卡上再截（合计卡在图里）。networkidle 等 JS 加载
+      // 完、水合结束（写法同 #3082）：水合前选的 Category 会被受控
+      // select 重置成空（#3391），金额就成了 NZ$0.00。
+      await devicePage.waitForLoadState("networkidle");
+      const categorySelect = devicePage.locator('select[name="categoryId"]');
+      await categorySelect.selectOption("house-cleaning");
+      await expect(categorySelect).toHaveValue("house-cleaning");
       await devicePage.locator('input[name="price"]').fill(PRICE_INPUT);
       await expectTotalCard(devicePage, GLOBAL_FEE_TEXT, GLOBAL_PAYMENT_FEE_TEXT, GLOBAL_TOTAL_TEXT);
       const file = `test-results/fee-rates-2940-post-job-total-card-${device.key}.png`;

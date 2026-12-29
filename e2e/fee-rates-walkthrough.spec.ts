@@ -27,12 +27,11 @@
 // 超时 Playwright 会重启 worker、对同一个共享库重跑，直接插会撞 users
 // 手机号唯一约束）。
 //
-// 排期只追加且不进 run.ts 开跑前的整表清空（只留 initial）：本文件按字母
-// 序排在 fee-rates-scenario 之后、main-flow 与
-// requester-post-job-fee-rates 之前（main-flow 断言过
-// "No scheduled changes."），afterAll 的 finally 里把本票追加的排期行删掉
-//（只留迁移的 initial）、发布的三张 Job 补到账确认转 open 再取消，不
-// 污染后面依赖全局费率的 spec。helper 不从别的 spec import：导入
+// 排期只追加且不进 run.ts 开跑前的整表清空（只留 initial）：afterAll 的
+// finally 里把本票追加的排期行删掉（只留迁移的 initial）、发布的三张 Job
+// 补到账确认转 open 再取消，所以无论和别的 spec 谁先谁后，后跑的 spec
+// 看到的都是初始费率（main-flow 断言过 "No scheduled changes."）；片内
+// workers: 1 串行（playwright.config.ts）。helper 不从别的 spec import：导入
 // .spec.ts 会把那边的用例一起注册（见 fee-rates-scenario 文件头），下面
 // 的 helper 都是从那里抄来的。
 import { expect, test, type BrowserContext, type Locator, type Page } from "@playwright/test";
@@ -201,8 +200,8 @@ async function submitFeeRates(
   await fill("Effective time (New Zealand time)", fields.time ?? "");
   await fill("Service Fee percent (%)", fields.serviceFeePercent);
   await fill("Service Fee fixed amount (NZ$)", fields.serviceFeeFixed);
-  await fill("Payment fee percent (%)", fields.paymentFeePercent ?? "2.7");
-  await fill("Payment fee fixed amount (NZ$)", fields.paymentFeeFixed ?? "0.30");
+  await fill("Payment Fee percent (%)", fields.paymentFeePercent ?? "2.7");
+  await fill("Payment Fee fixed amount (NZ$)", fields.paymentFeeFixed ?? "0.30");
   await card
     .getByRole("checkbox", { name: "Effective immediately" })
     .setChecked(fields.immediate ?? false);
@@ -211,14 +210,14 @@ async function submitFeeRates(
   await expect(page.getByText(SAVED_BANNER)).toBeVisible();
 }
 
-/** 当前生效卡的两行值（Service Fee / Payment fee 的顺序）。 */
+/** 当前生效卡的两行值（Service Fee / Payment Fee 的顺序）。 */
 async function expectCurrentRates(
   page: Page,
   serviceFee: string,
   paymentFee: string,
 ): Promise<void> {
   const current = cardOf(page, "Currently effective");
-  await expect(current.locator("dt")).toHaveText(["Service Fee", "Payment fee"]);
+  await expect(current.locator("dt")).toHaveText(["Service Fee", "Payment Fee"]);
   await expect(current.locator("dd")).toHaveText([serviceFee, paymentFee]);
 }
 
@@ -705,8 +704,8 @@ test.describe.serial("费率走通：排期到点生效前后各页金额（#299
     await expectTotalCard(requester, JOB_A.fee, JOB_A.paymentFee, JOB_A.total);
 
     // ---- 财务：从 Operator Job 详情「Funds ledger」进 Job B 资金流水：
-    // 分录类型「Payment fee」一行 NZ$3.90，Totals 五行——Collected 是
-    // 实收三项合计 NZ$123.90，Platform service fee NZ$0.00、Payment fee
+    // 分录类型「Payment Fee」一行 NZ$3.90，Totals 五行——Collected 是
+    // 实收三项合计 NZ$123.90，Platform service fee NZ$0.00、Payment Fee
     // NZ$3.90。----
     await openOperatorJobDetail(finance, jobBId);
     await expect(
@@ -732,7 +731,7 @@ test.describe.serial("费率走通：排期到点生效前后各页金额（#299
       nzd(PRICE_CENTS),
     );
     await expect(ledgerRows.nth(1).locator("td").nth(1)).toHaveText(
-      "Payment fee",
+      "Payment Fee",
     );
     await expect(ledgerRows.nth(1).locator("td").nth(2)).toHaveText(
       nzd(JOB_B_CENTS.paymentFee),
@@ -747,7 +746,7 @@ test.describe.serial("费率走通：排期到点生效前后各页金额（#299
       "Refunded to requester",
       "Paid to workers",
       "Platform service fee",
-      "Payment fee",
+      "Payment Fee",
     ]);
     await expect(totalsCard.locator("dd")).toHaveText([
       nzd(JOB_B_CENTS.total),

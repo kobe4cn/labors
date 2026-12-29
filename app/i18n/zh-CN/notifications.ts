@@ -44,6 +44,13 @@ const zhCN: Record<keyof typeof enNotifications, string> = {
   // 明确关联。
   "notifications.event.jobNoShowAutoCancelled":
     "工人未到场，工单「{title}」已自动取消，全额退款到账后会再通知你。",
+  // 无人抢单过期（#3313）：发给发单方，只插工单标题，金额不进文案
+  //（#27 红线）。过期时不另发普通 jobRefunded；网关退款到账时那条
+  // jobRefunded 照旧另发（说「退款已到账」，与本条不重复）。末句给
+  //「重新发单」入口（通知页跳发布页按这张单预填）。Worker 照译名表
+  // 写「工人」。
+  "notifications.event.jobExpiredUnclaimed":
+    "工单「{title}」到开始时间仍无人抢单，已自动过期，款项（含平台服务费）已发起原路退回。点开可按这张单重新发单。",
   // Guarantee 线下转账已退款（#3195，#3056 拆 2/6 之二）：发给发单方，
   // 不带金额与银行流水号，金额与状态在工单详情页看（#27 红线）。Job
   // 照译名表写「工单」，Guarantee 保留英文。发出事件的登记命令由
@@ -146,6 +153,9 @@ const zhCN: Record<keyof typeof enNotifications, string> = {
   "notifications.event.warrantyClaimRefused": "工人已拒绝工单「{title}」的返修申请，将由运营处理。",
   "notifications.event.warrantyRepairSubmitted": "工单「{title}」的返修已提交，请确认。",
   "notifications.event.warrantyClaimClosed": "工单「{title}」的返修已确认完成，返修申请已关闭。",
+  // Recovery 已记录（WAR-038，#3328）：发给被记 Recovery 的原 Worker。
+  // 金额不出现（#27 的红线），赔付与 Recovery 的明细在 Assignment 详情页看。
+  "notifications.event.warrantyRecoveryRecorded": "工单「{title}」的质保赔付已由平台先行支付，并为你记了一笔 Recovery，之后会从你的打款中扣回。",
   // 72 小时自动验收（R5-02）：发给发单方一侧。术语照译名表 Job → 工单。
   // 带质保期的插质保到期日（{date}，新西兰当地日，服务端按语言格式化，
   // 写法同 workRightsExpired）；没有质保期的换不带日期的文案。金额、

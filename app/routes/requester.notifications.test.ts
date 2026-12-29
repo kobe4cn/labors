@@ -1168,6 +1168,60 @@ describe("jobNoShowAutoCancelled 通知（#2897）：Requester 一侧的双语�
   });
 });
 
+describe("jobExpiredUnclaimed 通知（#3313）：Requester 一侧的双语文案", () => {
+  /**
+   * 共用 loader 直测（写法照上面 jobNoShowAutoCancelled describe 的
+   * textsOf）：造一张默认种子的 Job（标题 "Garden tidy-up"），发
+   * jobExpiredUnclaimed 两条——一条 jobId 真实（插标题）、一条 jobId
+   * 不存在（回落编号）。文案末句给「重新发单」入口，金额不进文案
+   *（#27 红线）。
+   */
+  async function textsOf(lang: "en" | "zh-CN") {
+    vi.resetModules();
+    const { loadNotificationsPage } = await import(
+      "../notifications/notifications-page.server"
+    );
+    const { getServerNotifier } = await import("../core/marketplace.server");
+    const notifier = getServerNotifier() as FakeNotifier;
+    const job = await seedOpenJob(workerRouteState.repo!);
+    await publish(notifier, "requester-1", {
+      kind: "jobExpiredUnclaimed",
+      jobId: job.id,
+    });
+    await publish(notifier, "requester-1", {
+      kind: "jobExpiredUnclaimed",
+      jobId: "job-gone",
+    });
+    const user: User = {
+      id: "requester-1",
+      phone: "+64210000001",
+      role: "requester",
+      sessionVersion: 0,
+      createdAt: new Date(),
+    };
+    const data = await loadNotificationsPage(
+      user,
+      lang,
+      new URL("http://x/requester/notifications"),
+    );
+    return data.rows.map((row) => row.text).reverse();
+  }
+
+  it("en：完整文案带 Job 标题，标题取不到时回落 Job 编号", async () => {
+    expect(await textsOf("en")).toEqual([
+      'No worker grabbed job "Garden tidy-up" before it started, so it has expired and a full refund (including the Service Fee) has been started. Open to publish it again.',
+      'No worker grabbed job "job-gone" before it started, so it has expired and a full refund (including the Service Fee) has been started. Open to publish it again.',
+    ]);
+  });
+
+  it("zh-CN：完整文案带 Job 标题（Worker 照译名表写「工人」、Job 写「工单」）", async () => {
+    expect(await textsOf("zh-CN")).toEqual([
+      "工单「Garden tidy-up」到开始时间仍无人抢单，已自动过期，款项（含平台服务费）已发起原路退回。点开可按这张单重新发单。",
+      "工单「job-gone」到开始时间仍无人抢单，已自动过期，款项（含平台服务费）已发起原路退回。点开可按这张单重新发单。",
+    ]);
+  });
+});
+
 describe("jobRefundedOffline 通知（#3195）：Requester 一侧的双语文案", () => {
   /**
    * 共用 loader 直测（写法照上面 jobNoShowAutoCancelled describe 的

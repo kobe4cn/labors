@@ -3,8 +3,9 @@
 // 详情页。两种权限的 Operator 都放行（ADR 0006：非资金功能不区分档位），
 // 权限列空值 / 脏值也放行；未登录 302 到登录页、Worker / Requester 403
 //（页面与 .data 请求都挡，队列和详情各测一遍）。行拼装在
-// app/operator/warranty-claims.test.ts，这里只测路由接线：三种队列状态的
-// 行、详情的说明与返修单、Claim 不存在的 404。mock 写法照
+// app/operator/warranty-claims.test.ts，这里只测路由接线：四种队列状态的
+// 行（#3328 起 recoveryEscalated 也在默认队列）、详情的说明与返修单、
+// Claim 不存在的 404。mock 写法照
 // app/routes/operator.disputes.test.ts。
 import { createElement, type ComponentType } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
@@ -478,7 +479,7 @@ describe.each(GATE_TARGETS)("$name loader：权限门禁", (target) => {
 });
 
 describe("/operator/warranty-claims loader：行接线", () => {
-  /** 三种队列状态各一张，外加两张队列外的（open、closed）。 */
+  /** 四种队列状态各一张，外加两张队列外的（open、closed）。 */
   async function seedQueue() {
     await seedJob();
     const refused = await seedClaim();
@@ -492,17 +493,21 @@ describe("/operator/warranty-claims loader：行接线", () => {
       raisedAt: new Date("2026-12-09T08:00:00.000Z"),
     });
     await seedRepair(reassigned.id);
+    const escalated = await seedClaim({
+      status: "recoveryEscalated",
+      raisedAt: new Date("2026-12-11T08:00:00.000Z"),
+    });
     const open = await seedClaim({ status: "open", respondedAt: undefined });
     const closed = await seedClaim({
       status: "closed",
       respondedAt: undefined,
       closedAt: new Date("2026-12-12T08:00:00.000Z"),
     });
-    return { refused, timedOut, reassigned, open, closed };
+    return { refused, timedOut, reassigned, escalated, open, closed };
   }
 
-  it("general Operator：refused、timedOut、reassigned 三种 Claim 各一行，按提出时间倒序", async () => {
-    const { refused, timedOut, reassigned } = await seedQueue();
+  it("general Operator：refused、timedOut、reassigned、recoveryEscalated 四种 Claim 各一行，按提出时间倒序（WAR-035，#3328）", async () => {
+    const { refused, timedOut, reassigned, escalated } = await seedQueue();
     const routes = await loadRoutes();
     const cookie = await createOperator(
       "operator-2",
@@ -513,6 +518,14 @@ describe("/operator/warranty-claims loader：行接线", () => {
     const data = await routes.list.loader(listArgs({ Cookie: cookie }));
 
     expect(data.rows).toEqual([
+      {
+        claimId: escalated.id,
+        title: "Fix kitchen tap",
+        requesterName: "Requester 1",
+        workerName: "Worker 1",
+        statusLabel: "Recovery of the refund escalated",
+        raisedAt: "11 Dec 2026, 9:00 pm",
+      },
       {
         claimId: timedOut.id,
         title: "Fix kitchen tap",
@@ -540,8 +553,8 @@ describe("/operator/warranty-claims loader：行接线", () => {
     ]);
   });
 
-  it("finance Operator：看到同样的三种行", async () => {
-    const { refused, timedOut, reassigned } = await seedQueue();
+  it("finance Operator：看到同样的四种行", async () => {
+    const { refused, timedOut, reassigned, escalated } = await seedQueue();
     const routes = await loadRoutes();
     const cookie = await createOperator(
       "operator-1",
@@ -552,11 +565,13 @@ describe("/operator/warranty-claims loader：行接线", () => {
     const data = await routes.list.loader(listArgs({ Cookie: cookie }));
 
     expect(data.rows.map((row) => row.claimId)).toEqual([
+      escalated.id,
       timedOut.id,
       reassigned.id,
       refused.id,
     ]);
     expect(data.rows.map((row) => row.statusLabel)).toEqual([
+      "Recovery of the refund escalated",
       "Timed out",
       "Reassigned",
       "Refused",
@@ -581,7 +596,7 @@ describe("/operator/warranty-claims loader：行接线", () => {
     const data = await routes.list.loader(listArgs({ Cookie: cookie }));
 
     expect(data.view).toBe("queue");
-    expect(data.rows).toHaveLength(3);
+    expect(data.rows).toHaveLength(4);
     const ids = data.rows.map((row) => row.claimId);
     expect(ids).not.toContain(open.id);
     expect(ids).not.toContain(closed.id);
@@ -589,8 +604,9 @@ describe("/operator/warranty-claims loader：行接线", () => {
 
   // 全部视图（#2950，方案 B）：队列外的 Claim 也出行、带状态文案，能点进
   // 详情；默认队列的含义不变（上面的用例守住）。
-  it("?view=all：五张 Claim 都出行、队列外状态带文案，按提出时间倒序", async () => {
-    const { refused, timedOut, reassigned, open, closed } = await seedQueue();
+  it("?view=all：六张 Claim 都出行、队列外状态带文案，按提出时间倒序", async () => {
+    const { refused, timedOut, reassigned, escalated, open, closed } =
+      await seedQueue();
     // 先断言两张队列外的确实在 store 里，「都出行」才有定位（#1101）。
     expect(await claimStore().get(open.id)).toMatchObject({ status: "open" });
     expect(await claimStore().get(closed.id)).toMatchObject({
@@ -609,6 +625,7 @@ describe("/operator/warranty-claims loader：行接线", () => {
 
     expect(data.view).toBe("all");
     expect(data.rows.map((row) => [row.claimId, row.statusLabel])).toEqual([
+      [escalated.id, "Recovery of the refund escalated"],
       [timedOut.id, "Timed out"],
       [reassigned.id, "Reassigned"],
       [refused.id, "Refused"],
@@ -639,7 +656,7 @@ describe("/operator/warranty-claims loader：行接线", () => {
     );
 
     expect(data.view).toBe("queue");
-    expect(data.rows).toHaveLength(3);
+    expect(data.rows).toHaveLength(4);
     expect(data.rows.map((row) => row.claimId)).not.toContain(closed.id);
   });
 
@@ -672,16 +689,17 @@ describe("/operator/warranty-claims loader：行接线", () => {
     const data = await routes.list.loader(listArgs({ Cookie: cookie }));
 
     expect(data.lang).toBe("zh-CN");
-    expect(data.rows).toHaveLength(3);
+    expect(data.rows).toHaveLength(4);
     expect(data.rows[0]).toEqual({
       claimId: data.rows[0].claimId,
       title: "Fix kitchen tap",
       requesterName: "发单方 1",
       workerName: "工人 1",
-      statusLabel: "超时",
-      raisedAt: "2026年12月10日 21:00",
+      statusLabel: "Recovery 追偿已升级",
+      raisedAt: "2026年12月11日 21:00",
     });
     expect(data.rows.map((row) => row.statusLabel)).toEqual([
+      "Recovery 追偿已升级",
       "超时",
       "已另派",
       "已拒绝",

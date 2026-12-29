@@ -30,6 +30,11 @@ export type NotificationEvent =
   // 事件的 No-show 自动取消规则由 #2828 的下一片接上，本票只做存储、
   // 文案与跳转。
   | { kind: "jobNoShowAutoCancelled"; jobId: string }
+  // 工单无人抢单过期（#3313）：发给 Requester，只带 jobId，金额不进
+  // 事件（#27 的红线，金额与状态在 Job 详情页看）。发出事件的 Job 过期
+  // 规则在本票接上；网关退款到账时另发 jobRefunded（说「退款已到账」，
+  // 与本条内容不重复）。
+  | { kind: "jobExpiredUnclaimed"; jobId: string }
   // Guarantee 线下转账已退款（#3195，#3056 拆 2/6 之二）：发给
   // Requester，只带 jobId，退款金额与银行流水号不进事件（#27 的红线，
   // 金额与状态在 Job 详情页看）。发出事件的登记命令由 #3196 接上，
@@ -155,6 +160,15 @@ export type NotificationEvent =
       assignmentId: string;
       claimId: string;
       assignedRepair: boolean;
+    }
+  // 质保 Recovery 已记录（WAR-038，#3328）：Guarantee 赔付并为原 Worker
+  // 记 Recovery 后发给原 Worker。只带三个 id（#27 的红线），金额一概
+  // 不进事件——通知不写赔付金额；详情在工单页看。
+  | {
+      kind: "warrantyRecoveryRecorded";
+      jobId: string;
+      assignmentId: string;
+      claimId: string;
     }
   // 72 小时自动验收（R5-02）：发给发单方一侧（recipientsFor），Worker
   // 的 jobAccepted 不变；手动验收不发这条。只带 jobId、assignmentId 与
@@ -286,6 +300,14 @@ export function pickNotificationEvent(
       // 新 kind（#2897）：与 jobRefunded 同形（只带 jobId），走
       // requireString 做写入侧校验；assignmentId 等多余字段丢弃、不落库
       // （#27 的红线）。
+      return {
+        kind: event.kind,
+        jobId: requireString(event.kind, "jobId", event.jobId),
+      };
+    case "jobExpiredUnclaimed":
+      // 新 kind（#3313）：与 jobRefunded 同形（只带 jobId），走
+      // requireString 做写入侧校验；金额等多余字段丢弃、不落库（#27
+      // 的红线）。
       return {
         kind: event.kind,
         jobId: requireString(event.kind, "jobId", event.jobId),
@@ -531,6 +553,19 @@ export function pickNotificationEvent(
           "assignedRepair",
           event.assignedRepair,
         ),
+      };
+    case "warrantyRecoveryRecorded":
+      // Recovery 已记录（WAR-038，#3328）：只留三个 id，金额等多余字段
+      // 丢弃、不落库（#27 的红线）。
+      return {
+        kind: event.kind,
+        jobId: requireString(event.kind, "jobId", event.jobId),
+        assignmentId: requireString(
+          event.kind,
+          "assignmentId",
+          event.assignmentId,
+        ),
+        claimId: requireString(event.kind, "claimId", event.claimId),
       };
     case "jobAutoAcceptedRequester":
       // 自动验收（R5-02）：warrantyEndsOn 是 NZ 本地日 dayKey 或 null

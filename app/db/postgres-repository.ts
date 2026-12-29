@@ -3405,6 +3405,40 @@ export class PostgresRepository implements Repository {
     };
   }
 
+  async ratingSummariesFor(
+    rateeIds: readonly string[],
+  ): Promise<Map<string, { average: number | null; count: number }>> {
+    // 每个传入 id 都有一项：先全按无评分填满（重复 id 合并成一项；形状
+    // 非法的 id 不进 SQL，同 ratingSummaryFor），有评分的用下面的结果覆盖。
+    const out = new Map<string, { average: number | null; count: number }>();
+    for (const rateeId of rateeIds) {
+      out.set(rateeId, { average: null, count: 0 });
+    }
+    const plausible = plausibleIds(rateeIds);
+    if (plausible.length === 0) {
+      return out;
+    }
+    // 一条 GROUP BY 查询（#3299：抢单列表本页的 Requester 评分不再逐个
+    // 查）。avg 返回 numeric 字符串、count 返回 bigint 字符串，都要转成
+    // number 才能和内存 fake 一致（契约用例比对，写法同 ratingSummaryFor）。
+    const rows = await this.db
+      .select({
+        rateeId: schema.ratings.rateeId,
+        average: sql<string | null>`avg(${schema.ratings.score})`,
+        count: sql<string>`count(*)`,
+      })
+      .from(schema.ratings)
+      .where(inArray(schema.ratings.rateeId, plausible))
+      .groupBy(schema.ratings.rateeId);
+    for (const row of rows) {
+      out.set(row.rateeId, {
+        average: row.average === null ? null : Number(row.average),
+        count: Number(row.count),
+      });
+    }
+    return out;
+  }
+
   async getRating(
     assignmentId: string,
     raterSide: RatingSide,
