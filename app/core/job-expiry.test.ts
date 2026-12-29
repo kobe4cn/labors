@@ -205,6 +205,23 @@ describe("jobExpiryRule（advanceToNow 注入 dueRules）", () => {
     expect(expiredUnclaimedNotifications(notifier)).toEqual([]);
   });
 
+  it("读出后被抢先（条件更新返回 undefined）：不发 jobExpiredUnclaimed、Job 仍 open、账本不追加（#3313）", async () => {
+    const { clock, repo, marketplace, notifier } = await setup();
+    const job = await marketplace.publishJob(publishInput("r1"));
+    // 模拟 Job 在 due 读出之后、条件更新之前被 Grab / 取消 / 改价抢先：
+    // transitionOpenJobWithEntries 的条件写不命中，返回 undefined。
+    vi.spyOn(repo, "transitionOpenJobWithEntries").mockResolvedValueOnce(
+      undefined,
+    );
+
+    clock.set(START);
+    await marketplace.advanceToNow();
+
+    expect(expiredUnclaimedNotifications(notifier)).toEqual([]);
+    expect((await marketplace.getJob(job.id))?.status).toBe("open");
+    expect(await marketplace.getLedger()).toHaveLength(2);
+  });
+
   it("#777 决定 A：开始前 Abandonment 回到 open 的 Job 到点过期：Service Fee 随 Job 价格照退、Worker 与平台都不留钱", async () => {
     const { clock, repo, marketplace } = await setup();
     // publishInput 发到 plumbing：预置要求 plumber（#717），先给 w1 造一张有效的
