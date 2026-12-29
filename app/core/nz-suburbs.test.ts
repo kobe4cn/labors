@@ -453,6 +453,14 @@ describe("lookupSuburb 查表记忆（#3359）", () => {
     expect(second).not.toBe(first);
   });
 
+  it("调用方修改返回值不污染记忆：之后的查表结果仍是表里的值", () => {
+    const first = lookupSuburb("Mount Eden", "Auckland")!;
+    const expected = { ...first };
+    first.lat = 0;
+    first.lng = 0;
+    expect(lookupSuburb("Mount Eden", "Auckland")).toEqual(expected);
+  });
+
   it("查不到的输入（含非字符串）重复调用仍返回 undefined，不抛错", () => {
     expect(lookupSuburb("Atlantis", "Auckland")).toBeUndefined();
     expect(lookupSuburb("Atlantis", "Auckland")).toBeUndefined();

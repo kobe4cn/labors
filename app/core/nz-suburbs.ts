@@ -254,7 +254,8 @@ const LOOKUP_MEMO_MAX = 50_000;
 // 下记忆都不会把不同的 (suburb, city) 混成同一个键。
 const LOOKUP_KEY_SEPARATOR = "\u0000";
 // 超长输入不记忆：条数上限只限条数，不限单条大小——上限 100（表里最长
-// 名称 33 字符，余量 3 倍）把整块记忆的内存控制在几 MB 以内。
+// 名称 33 字符，余量 3 倍）把整块记忆的内存控制在典型几 MB、
+// 最坏（5 万条都是 100 字符非 Latin1 串）约二三十 MB。
 const LOOKUP_KEY_MAX_LENGTH = 100;
 
 /**

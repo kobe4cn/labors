@@ -35,7 +35,9 @@ function cachedFormatter(
   timeZone: string,
   options: Intl.DateTimeFormatOptions,
 ): Intl.DateTimeFormat {
-  const key = `${kind}|${locale}|${timeZone}`;
+  // 选项也进键：选项现在由 kind + locale 唯一决定，但日后新增语言或改选项时
+  // 不能靠这个隐含约定（键漏选项会让不同格式串用同一个实例）。
+  const key = `${kind}|${locale}|${timeZone}|${JSON.stringify(options)}`;
   const hit = FORMATTERS.get(key);
   if (hit !== undefined) return hit;
   // timeZone 放在最后：实例用的时区必须与键里的一致。
