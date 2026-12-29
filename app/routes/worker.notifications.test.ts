@@ -1067,14 +1067,14 @@ describe("Ban 通知带期限与理由（#3314）：Worker 一侧的双语文案
   it("en：有到期日时文案含到期日与理由（#3314）", async () => {
     // 到期日按用户语言格式化（formatDateTime，奥克兰本地时区），期望值
     // 用同一个函数拼出，测试钉住 {date} 占位符插的是 Ban 的到期时刻。
-    const expiresAt = new Date("2027-02-01T22:00:00Z");
+    const expiresAt = new Date("2099-02-01T22:00:00Z");
     expect(await textsOf("en", expiresAt)).toEqual([
       `The platform has paused you from grabbing new jobs until ${formatDateTime(expiresAt, "en")}. Reason: Repeated no-shows. You can grab again automatically after that date; see Me for details.`,
     ]);
   });
 
   it("zh-CN：有到期日时文案含到期日与理由（#3314）", async () => {
-    const expiresAt = new Date("2027-02-01T22:00:00Z");
+    const expiresAt = new Date("2099-02-01T22:00:00Z");
     expect(await textsOf("zh-CN", expiresAt)).toEqual([
       `平台已暂停你抢新单，到 ${formatDateTime(expiresAt, "zh-CN")} 为止。理由：Repeated no-shows。到期后会自动恢复，详情见「我的」页。`,
     ]);
@@ -1112,7 +1112,7 @@ describe("Ban 通知带期限与理由（#3314）：Worker 一侧的双语文案
       workerId: "worker-1",
       operatorId: "operator-1",
       reason: "Repeated no-shows",
-      expiresAt: new Date("2027-02-01T22:00:00Z"),
+      expiresAt: new Date("2099-02-01T22:00:00Z"),
       at: new Date("2026-12-29T00:00:00Z"),
     });
     await workerRouteState.repo!.unbanWorker({
@@ -1189,7 +1189,7 @@ describe("Ban 通知带期限与理由（#3314）：Worker 一侧的双语文案
       workerId: "worker-1",
       operatorId: "operator-1",
       reason: "Repeated no-shows",
-      expiresAt: new Date("2027-02-01T22:00:00Z"),
+      expiresAt: new Date("2099-02-01T22:00:00Z"),
       at: new Date("2026-12-29T00:00:00Z"),
     });
     await publish(notifier, "worker-1", { kind: "workerBanned" });
