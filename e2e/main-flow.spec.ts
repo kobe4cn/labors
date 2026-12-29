@@ -24702,6 +24702,16 @@ test.describe.serial("主链路", () => {
     expect(await lineOf(failedLineId)).toMatchObject({ status: "pending" });
     expect(await payoutFailedNotices()).toBe(noticesBefore);
 
+    // #3317（CON-003 浏览器验收）：另一个标签页（模拟另一位运营）在逐行
+    // 登记之前就打开了这一批，看到的还是「待转账」。下面逐行登记「转账
+    // 失败」之后，再回这个过期的标签页点「全批已转账」断言并发落败。
+    const stalePage = await page.context().newPage();
+    await stalePage.goto(failedBatchPath);
+    const staleRow = stalePage.getByRole("table").locator("tbody tr");
+    await expect(staleRow.getByRole("cell").nth(7)).toHaveText(
+      "Pending transfer",
+    );
+
     await failedRow.getByLabel("Failure reason").fill("Account closed");
     const failedPost = recordPost(failedBatchPath);
     await failedRow
@@ -24727,6 +24737,38 @@ test.describe.serial("主链路", () => {
     ]);
     // 转账失败不进 PAIDOUT：这个 Worker 没有已打款分录。
     expect(await paidOutAmountsOf(financeConfirmedWorkerId)).toEqual([]);
+
+    // #3317：过期标签页还显示「待转账」，点「全批已转账」——这一批唯一
+    // 的一行已被刚才的逐行登记占了，一行都没登记：409 + 表格上方「整批
+    // 已被登记」的 alert，没有「登记 0 行」的 status；409 后页面重读，
+    // 这一行直接显示最新的「转账失败」与原因，不再停在「待转账」。行、
+    // 登记记录与账本都不动。
+    await expect(staleRow.getByRole("cell").nth(7)).toHaveText(
+      "Pending transfer",
+    );
+    const stalePost = stalePage.waitForResponse(
+      (response) =>
+        response.request().method() === "POST" &&
+        new URL(response.request().url()).pathname ===
+          `${failedBatchPath}.data`,
+    );
+    await stalePage
+      .getByRole("button", { name: "Mark all as transferred" })
+      .click();
+    expect((await stalePost).status()).toBe(409);
+    await expect(stalePage.getByRole("alert")).toHaveText(
+      "Every line in this batch already has a transfer result (someone else may have just recorded it), so nothing was recorded. Check each line's current status.",
+    );
+    await expect(stalePage.getByRole("status")).toHaveCount(0);
+    await expect(staleRow.getByRole("cell").nth(7)).toHaveText("Failed");
+    await expect(staleRow.getByRole("cell").nth(8).locator("dd")).toContainText(
+      ["Operator 1", /\d{4}/, "Account closed"],
+    );
+    await expect(staleRow.locator("form")).toHaveCount(0);
+    expect(await lineOf(failedLineId)).toMatchObject({ status: "failed" });
+    expect(await resultsOn(failedLineId)).toHaveLength(1);
+    expect(await paidOutAmountsOf(financeConfirmedWorkerId)).toEqual([]);
+    await stalePage.close();
 
     // zh-CN：行状态「转账失败」与登记按钮的措辞对齐（#1441 顺带改的
     // 文案），登记信息三项的标签是中文。看完切回 en，不把语言偏好漏给
