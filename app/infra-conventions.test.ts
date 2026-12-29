@@ -463,7 +463,10 @@ describe("findHardcodedSecrets 坏样例（去掉对应检查就要变红）", (
     expect(isScannedInfraEntry(".terraform.lock.hcl")).toBe(false);
     expect(isScannedInfraEntry("sub/.terraform.lock.hcl")).toBe(false);
     expect(isScannedInfraEntry(".terraform/providers/x")).toBe(false);
-    // 其余文件照扫，路径分隔符两种写法都认。
+    // 路径分隔符两种写法都认（Windows 下 readdirSync 返回反斜杠）。
+    expect(isScannedInfraEntry("sub\\.terraform.lock.hcl")).toBe(false);
+    expect(isScannedInfraEntry(".terraform\\providers\\x")).toBe(false);
+    // 其余文件照扫。
     expect(isScannedInfraEntry("alb.tf")).toBe(true);
     expect(isScannedInfraEntry("task-def/app.json")).toBe(true);
     // lock 文件的 h1:<base64 44 位>= 哈希命中「银行密钥」的值形状，
