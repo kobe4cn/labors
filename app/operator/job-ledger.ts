@@ -318,8 +318,8 @@ export function refundStatusFor(
   // 线下转账登记（#3058）：登记挂在分录上、每条分录最多一笔，登记金额
   // = 登记时该分录 failed / canceled 合计（命令层保证），即这里的失败
   // 金额。有登记时整段挪进 offlineTransferCents（行内显示登记金额，失败
-  // 上下文靠它保留），failedCents 归 0——合计沿用
-  // refundedCents += entry.amount - refund.failedCents，登记那笔自然从
+  // 上下文靠它保留），failedCents 归 0——合计的已退按
+  // refundedCents + offlineTransferCents 计（#3427），登记那笔自然从
   // 失败合计移到退款合计、不两边算（#3189 的 Totals 统一判定）。登记
   // 命令要求该分录全部网关退款已结清（无 pending）才放行，所以本状态
   // 不剩待派发余额。别条分录的登记不串（按 ledgerEntryId 匹配）。
