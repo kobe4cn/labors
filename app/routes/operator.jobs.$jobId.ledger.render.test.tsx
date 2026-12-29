@@ -9,11 +9,13 @@ import { createRoutesStub } from "react-router";
 import { describe, expect, it } from "vitest";
 
 import OperatorJobLedgerPage from "./operator.jobs.$jobId.ledger";
+import type { LedgerEntry } from "../core/ledger";
 import type { Lang } from "../i18n";
-import type {
-  JobLedgerRefundStatus,
-  JobLedgerRow,
-  JobLedgerTotals,
+import {
+  jobLedgerRows,
+  type JobLedgerRefundStatus,
+  type JobLedgerRow,
+  type JobLedgerTotals,
 } from "../operator/job-ledger";
 
 const ROUTE_ID = "routes/operator.jobs.$jobId.ledger";
@@ -645,5 +647,66 @@ describe("/operator/jobs/:jobId/ledger 渲染：Totals 与分录一致、退款�
     const dl = dlOf(html);
     expect(dl).toMatch(/平台服务费合计[\s\S]*?NZ\$2\.40/);
     expect(dl).not.toContain("支付手续费合计");
+  });
+});
+
+describe("/operator/jobs/:jobId/ledger 渲染：Dispute 退 Requester 的行仍显示 Dispute（#3427 review）", () => {
+  // 行数据直接取 jobLedgerRows 的输出（不手写 refundOf），这样 refundOf
+  // 的计算口径回退时这里也会变红。
+  function disputeRefundRows(): RowData[] {
+    const entries: LedgerEntry[] = [
+      {
+        id: "d-refund",
+        at: new Date("2027-01-03T10:00:00Z"),
+        from: "SECURED:job-1",
+        to: "REQUESTER:r-1",
+        amount: 4000,
+        jobId: "job-1",
+        memo: "Dispute: Refund Requester",
+      },
+      {
+        id: "d-split-requester",
+        at: new Date("2027-01-03T10:01:00Z"),
+        from: "SECURED:job-1",
+        to: "REQUESTER:r-1",
+        amount: 6000,
+        jobId: "job-1",
+        memo: "Dispute: Split Requester Share",
+      },
+    ];
+    const { rows } = jobLedgerRows(
+      "job-1",
+      entries,
+      { refunds: [], shortfalls: [], parts: [], offlineTransfers: [] },
+      [],
+      new Set(),
+    );
+    return rows.map(({ at: _at, ...row }, i) => ({
+      ...row,
+      atText: `2027-01-03 10:0${i}`,
+    }));
+  }
+
+  function typeCellsOf(html: string): string[] {
+    return ["2027-01-03 10:00", "2027-01-03 10:01"].map((atText) => {
+      const tr = html.split("<tr").find((chunk) => chunk.includes(atText));
+      expect(tr).toBeDefined();
+      const tds = [...tr!.matchAll(/<td[^>]*>([\s\S]*?)<\/td>/g)].map((m) => m[1]);
+      return tds[1] ?? "";
+    });
+  }
+
+  it("zh-CN：两行类型列都是 Dispute 裁决，不是 退款 · Job 价格", () => {
+    const html = renderPage("zh-CN", { rows: disputeRefundRows(), totals: ZERO_TOTALS });
+
+    expect(typeCellsOf(html)).toEqual(["Dispute 裁决", "Dispute 裁决"]);
+    expect(html).not.toMatch(/<td[^>]*>退款 · Job 价格<\/td>/);
+  });
+
+  it("en：两行类型列都是 Dispute，不是 Refund · Job price", () => {
+    const html = renderPage("en", { rows: disputeRefundRows(), totals: ZERO_TOTALS });
+
+    expect(typeCellsOf(html)).toEqual(["Dispute", "Dispute"]);
+    expect(html).not.toMatch(/<td[^>]*>Refund · Job price<\/td>/);
   });
 });

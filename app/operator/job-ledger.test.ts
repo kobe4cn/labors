@@ -1886,6 +1886,13 @@ describe("jobLedgerRows：Dispute 与未知 memo", () => {
     );
 
     expect(rows.every((row) => row.typeKey === "dispute")).toBe(true);
+    // 退 Requester 的 Dispute 行不是退款行：refundOf 为 null，类型列仍显示
+    // Dispute（#3427 只统一三种 Refund 前缀的退款行）。
+    for (const id of ["d-refund", "d-split-requester"]) {
+      const row = rows.find((r) => r.id === id)!;
+      expect(row.typeKey).toBe("dispute");
+      expect(row.refundOf).toBeNull();
+    }
     // 退 Requester 的 Dispute 分录也是退款分录，带网关状态（派发规则纳入）。
     expect(rows.find((row) => row.id === "d-refund")!.refund).toMatchObject({
       state: "awaitingDispatch",

@@ -122,7 +122,8 @@ export interface JobLedgerRow {
   fromKind: LedgerAccountKind;
   toKind: LedgerAccountKind;
   /** 退款行退的是哪一项（#3427）：类型列统一显示 Refund，用它标注备注；
-   *  非退款分录、Guarantee 赔付为 null。 */
+   *  只给 typeKey 为 refund 的行；Dispute 等其他类型（即使退 Requester）、
+   *  Guarantee 赔付为 null。 */
   refundOf: JobLedgerRefundOf | null;
   refund: JobLedgerRefundStatus | null;
   payout: JobLedgerPayoutStatus | null;
@@ -427,7 +428,12 @@ export function jobLedgerRows(
       // 待派发、差额（终态）、退款失败各自单列，四段之和 = 退款分录
       // 总额（字段金额互相说明，见 JobLedgerRefundStatus 的注释）。
       const refund = refundStatusFor(entry, outcomes, externalRefundIds);
-      const refundOf = refund === null ? null : refundOfKind(fromKind);
+      const typeKey = jobLedgerTypeKey(entry.memo);
+      // 退的是哪一项按来源账户算；净额扣减照旧看来源，但类型列备注
+      // refundOf 只给 Refund 前缀的退款行（#3427 review）：Dispute 裁决
+      // 退 Requester 的分录类型列仍显示 Dispute，不改成 Refund · …。
+      const refundSource = refund === null ? null : refundOfKind(fromKind);
+      const refundOf = typeKey === "refund" ? refundSource : null;
       if (refund !== null) {
         totals.refundedCents +=
           refund.refundedCents + refund.offlineTransferCents;
@@ -436,13 +442,16 @@ export function jobLedgerRows(
         totals.refundProcessingCents += refund.processingCents;
         // 服务费 / 手续费按净额（#3427）：退款从 fee / paymentFee 账户
         // 流回发单方时等额扣减，全额退回后净额为 0。
-        if (refundOf === "serviceFee") totals.serviceFeeCents -= entry.amount;
-        if (refundOf === "paymentFee") totals.paymentFeeCents -= entry.amount;
+        if (refundSource === "serviceFee") {
+          totals.serviceFeeCents -= entry.amount;
+        }
+        if (refundSource === "paymentFee") {
+          totals.paymentFeeCents -= entry.amount;
+        }
       }
       if (toKind === "payable") totals.paidToWorkerCents += entry.amount;
       if (toKind === "fee") totals.serviceFeeCents += entry.amount;
       if (toKind === "paymentFee") totals.paymentFeeCents += entry.amount;
-      const typeKey = jobLedgerTypeKey(entry.memo);
       return {
         id: entry.id,
         at: entry.at,
