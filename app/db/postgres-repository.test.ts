@@ -2179,9 +2179,10 @@ describePg("PostgresRepository 契约", () => {
     await truncateAll(pool);
   });
 
-  // audit_log 只追加（触发器在迁移 0107 手写，不进 snapshot，只能靠用例
-  // 锁住）：UPDATE 与 DELETE 都被拒，报错文本 audit_log is append-only。
-  it("audit_log 只允许插入：改写与移除都被拒绝，报错文本 audit_log is append-only", async () => {
+  // audit_log 只追加（触发器在迁移 0107 / 0117 手写，不进 snapshot，只能
+  // 靠用例锁住）：UPDATE 与 DELETE 被行级触发器拒（AUD-014 后全表清空
+  // 由 0117 的语句级触发器拒），报错文本都是 audit_log is append-only。
+  it("audit_log 只允许插入：改写、移除与全表清空都被拒绝，报错文本 audit_log is append-only", async () => {
     await truncateAll(pool);
     const log = new PostgresAuditLog(pool);
     await log.record([
@@ -2200,6 +2201,10 @@ describePg("PostgresRepository 契约", () => {
     await expect(
       pool.query("DELETE FROM audit_log"),
     ).rejects.toThrow(/audit_log is append-only/);
+    // 行级触发器不拦全表清空（AUD-014），由 0117 的语句级触发器挡住
+    await expect(pool.query("TRUNCATE audit_log")).rejects.toThrow(
+      /audit_log is append-only/,
+    );
     // 触发器拒的是整条语句，记录原样保留
     const after = await pool.query(
       "SELECT actor_kind, actor_user_id, action, subject_type, subject_id FROM audit_log",

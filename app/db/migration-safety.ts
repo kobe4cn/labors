@@ -89,6 +89,10 @@ const FORBIDDEN: ReadonlyArray<[string, RegExp]> = [
  *   Job 补推一次。只写本迁移新加的列（原值全是 NULL，不改写已有数据），
  *   只写边界 ≤ now() 的行；边界未到的保持 NULL、跨过时照常推。两句逐条
  *   精确放行、只在 0113_ 文件里生效。
+ * - 0117（#3315，AUD-014，人在票评论决定「A」）：audit_log 加挡全表清空
+ *   （TRUNCATE）的语句级触发器。触发器的事件语法 BEFORE TRUNCATE ON
+ *   本身含有 TRUNCATE 这个词，会被上面第二条规则扫出；语句只新建触发器、
+ *   不碰任何数据，精确放行这一句、只在 0117_ 文件里生效。
  */
 const WHITELIST: ReadonlyArray<{ filePrefix: string; statement: string }> = [
   {
@@ -171,6 +175,11 @@ const WHITELIST: ReadonlyArray<{ filePrefix: string; statement: string }> = [
     filePrefix: "0113_",
     statement:
       'UPDATE "job_open_phases" SET "priority_pushed_at" = "priority_until" WHERE "priority_until" <= now()',
+  },
+  {
+    filePrefix: "0117_",
+    statement:
+      "CREATE TRIGGER audit_log_no_truncate_trigger BEFORE TRUNCATE ON audit_log FOR EACH STATEMENT EXECUTE FUNCTION audit_log_no_truncate()",
   },
 ];
 

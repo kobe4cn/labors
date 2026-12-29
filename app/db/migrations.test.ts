@@ -862,3 +862,65 @@ describe("requester_worker_marks worker_id 索引迁移：一句 CREATE INDEX（
     ]);
   });
 });
+
+describe("audit_log 迁移：挡全表清空的语句级触发器（#3315，AUD-014）", () => {
+  const files = migrationFiles().filter((name) => name.startsWith("0117_"));
+
+  it("drizzle 下有且只有一个 0117 迁移", () => {
+    expect(files, "drizzle/ 下应有且只有一个 0117_ 迁移").toHaveLength(1);
+  });
+
+  it("报错文本与语句级触发器结构都在迁移里（触发器在迁移手写，不进快照，只能这样锁住）", () => {
+    const sql = readFileSync(`drizzle/${files[0]}`, "utf8");
+    // 报错文本与 0107 的行级触发器共用同一句（PG 用例另行断言改写、移除
+    // 与全表清空都被拒）
+    expect(sql).toContain("audit_log is append-only");
+    expect(sql).toContain("CREATE FUNCTION audit_log_no_truncate()");
+    // 行级触发器（0107）不拦全表清空，所以这里必须是语句级
+    expect(sql).toMatch(
+      /CREATE TRIGGER audit_log_no_truncate_trigger\s+BEFORE TRUNCATE ON audit_log\s+FOR EACH STATEMENT/,
+    );
+  });
+});
+
+describe("迁移白名单只放行 0117 的挡全表清空触发器（#3315，AUD-014）", () => {
+  const triggerStatement =
+    "CREATE TRIGGER audit_log_no_truncate_trigger BEFORE TRUNCATE ON audit_log FOR EACH STATEMENT EXECUTE FUNCTION audit_log_no_truncate();";
+
+  it("这句在 0117_ 文件里放行", () => {
+    expect(forbiddenIn("0117_anything.sql", triggerStatement)).toEqual([]);
+  });
+
+  it("同一句换一个文件名就失败", () => {
+    const violations = forbiddenIn("0118_next_one.sql", triggerStatement);
+    expect(violations.length).toBeGreaterThan(0);
+    expect(violations.join("；")).toContain("TRUNCATE");
+  });
+
+  it("换触发器名、换函数名、换表名或改挂载方式都失败", () => {
+    for (const sql of [
+      triggerStatement.replace(
+        "audit_log_no_truncate_trigger",
+        "audit_log_other_trigger",
+      ),
+      triggerStatement.replace(
+        "EXECUTE FUNCTION audit_log_no_truncate()",
+        "EXECUTE FUNCTION audit_log_append_only()",
+      ),
+      triggerStatement.replace("ON audit_log", "ON ledger_entries"),
+      triggerStatement.replace("FOR EACH STATEMENT", "FOR EACH ROW"),
+    ]) {
+      expect(forbiddenIn("0117_anything.sql", sql).length).toBeGreaterThan(0);
+    }
+  });
+
+  it("真实的 0117 迁移确实依赖白名单：触发器语句被放行、换文件就被扫出", () => {
+    const files = migrationFiles().filter((name) => name.startsWith("0117_"));
+    expect(files, "drizzle/ 下应有且只有一个 0117_ 迁移").toHaveLength(1);
+    const sql = readFileSync(`drizzle/${files[0]}`, "utf8");
+    expect(forbiddenIn(files[0], sql)).toEqual([]);
+    expect(forbiddenIn("0099_not_whitelisted.sql", sql).length).toBeGreaterThan(
+      0,
+    );
+  });
+});
