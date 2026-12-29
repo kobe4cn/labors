@@ -2752,7 +2752,7 @@ export function repositoryContract(
     });
 
     // 混合合法与非法的 id：非法的忽略，合法的照常查出（#3299）。
-    it("listAssignmentsForJobs 对混合合法与非法的 jobIds 忽略非法、查出租到的 Job", async () => {
+    it("listAssignmentsForJobs 对混合合法与非法的 jobIds 忽略非法、查出合法 id 的 Job", async () => {
       const grabbedJob = await repo.saveJob(newJobWithWindow(1, 9, 10));
       const grabbed = await claimOrFail(repo, grabbedJob.id, "worker-1");
       expect(
