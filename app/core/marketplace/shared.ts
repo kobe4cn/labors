@@ -126,7 +126,14 @@ export async function completeAcceptance(
   // Secured Amount 全额转入 Worker 应付，不扣 Retention（ADR 0004）；
   // 不调 payments.payout：转账由 Operator 触发 runPayout 汇总完成。
   const next = await repo.transitionAssignmentWithEntries(
-    { ...current, status: "accepted", acceptedAt: now },
+    // 验收方式落库（#3318）：手动 / 自动推进共用此处，边界期不再靠
+    // 72h 窗口推断。
+    {
+      ...current,
+      status: "accepted",
+      acceptedAt: now,
+      acceptanceMethod: auto ? "auto" : "manual",
+    },
     preconditionOf("evidenceSubmitted", current),
     [
       {
