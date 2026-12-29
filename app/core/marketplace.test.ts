@@ -2926,6 +2926,89 @@ describe("开放阶段访问判定 openPhaseAccessFor / requesterMarkFor（#742�
     }
   });
 
+  // #3299：批量版改走 listActiveOpenJobPhases（只读仍生效的阶段），
+  // 不再把全部可见单的 id 放进 IN 列表（listJobOpenPhases）；过期的
+  // 阶段不在返回值里，判定上等价于没有记录（判 open）。
+  it("批量版走 listActiveOpenJobPhases：整批 1 次、listJobOpenPhases 不再调，判定结果不变", async () => {
+    const { repo, marketplace } = await setup();
+    const exclusive = await jobWithPhase(repo, marketplace); // 专属期内
+    const window = await jobWithPhase(repo, marketplace);
+    // 覆盖写阶段记录：专属期已过、Priority Window 还在。
+    await repo.saveJobOpenPhase(window.id, {
+      favoriteUntil: new Date(NOW.getTime() - 10 * 60_000),
+      priorityUntil: new Date(NOW.getTime() + 10 * 60_000),
+    });
+    // 阶段已完全过期的 Job（加价重开前的旧口径）：判 open。
+    const expired = await jobWithPhase(repo, marketplace);
+    await repo.saveJobOpenPhase(expired.id, {
+      favoriteUntil: new Date(NOW.getTime() - 60 * 60_000),
+      priorityUntil: new Date(NOW.getTime() - 50 * 60_000),
+    });
+    // 无阶段记录的 Job（旧 Job 口径）：判 open。
+    const legacy = await repo.saveJob({
+      requesterId: "r1",
+      title: "Move a fridge",
+      description: { text: "Fridge move", lang: "en" },
+      price: 10_000,
+      timeWindow: validTimeWindow(),
+      status: "open",
+      publishedAt: NOW,
+    });
+    const listActive = vi.spyOn(repo, "listActiveOpenJobPhases");
+    const listAll = vi.spyOn(repo, "listJobOpenPhases");
+
+    const batch = await marketplace.openPhaseAccessForJobs(
+      [exclusive, window, expired, legacy],
+      "w-other",
+      new Map([["r1", undefined]]),
+    );
+    // 新端口整批 1 次；旧的按 id IN 查询在列表路径上不再出现。
+    expect(listActive).toHaveBeenCalledTimes(1);
+    expect(listAll).not.toHaveBeenCalled();
+    listAll.mockRestore();
+
+    // 判定结果与旧实现一致：hidden / waiting / open / open。
+    expect(batch.get(exclusive.id)).toEqual({ kind: "hidden" });
+    expect(batch.get(window.id)).toEqual({
+      kind: "waiting",
+      opensAt: new Date(NOW.getTime() + 10 * 60_000),
+    });
+    expect(batch.get(expired.id)).toEqual({ kind: "open" });
+    expect(batch.get(legacy.id)).toEqual({ kind: "open" });
+  });
+
+  // #3299：Tier 是 Worker 级资格，整批至多算一次——不传 tierMemo 也
+  // 只算一次（此前逐张 accessFromPhase 不传 memo 时每张单各算各的）。
+  it("批量版：多张 Priority Window 单时 Tier 只算一次（不传 tierMemo 也一样）", async () => {
+    const { repo, marketplace } = await setup();
+    const jobs: Job[] = [];
+    for (let i = 0; i < 3; i++) {
+      const job = await jobWithPhase(repo, marketplace);
+      await repo.saveJobOpenPhase(job.id, {
+        favoriteUntil: new Date(NOW.getTime() - 10 * 60_000),
+        priorityUntil: new Date(NOW.getTime() + 10 * 60_000),
+      });
+      jobs.push(job);
+    }
+    const tierReads = [
+      vi.spyOn(repo, "listTierRules"),
+      vi.spyOn(repo, "workerTierStats"),
+      vi.spyOn(repo, "listWorkerCredentials"),
+    ];
+
+    const batch = await marketplace.openPhaseAccessForJobs(
+      jobs,
+      "w-other",
+      new Map([["r1", undefined]]),
+    );
+    expect(batch.size).toBe(3);
+    // 每种读取恰好 1 次：不随 Priority Window 单数增长。
+    for (const read of tierReads) {
+      expect(read).toHaveBeenCalledTimes(1);
+      read.mockRestore();
+    }
+  });
+
   it("Priority Window 内：senior / certified 是 open、newcomer / skilled 是 waiting（opensAt = priorityUntil）、Favorite 不读 Tier 也是 open", async () => {
     const { repo, clock, marketplace } = await setup();
     const job = await jobWithPhase(repo, marketplace);

@@ -115,6 +115,13 @@ export interface OpenPhaseRepository {
    */
   listJobOpenPhases(jobIds: readonly string[]): Promise<Map<string, JobOpenPhase>>;
   /**
+   * 仍生效的开放阶段（#3299）：只含 status='open' 且 now < favoriteUntil
+   * 或 now < priorityUntil 的 Job；jobId → 阶段（副本）。一条查询，行数
+   * 只随「正在阶段中」的单数增长。已过两个 until 的阶段（判定上等价于
+   * 没有记录）与非 open 的 Job 不返回。
+   */
+  listActiveOpenJobPhases(now: Date): Promise<Map<string, JobOpenPhase>>;
+  /**
    * 把「边界推完了」写进对应列（#3151）：openPhasePushRule 一批推完后
    * 调，boundaries 里给出要标记的边界值。只有库里的边界值等于传入值时
    * 才写对应列、写 pushedAt——加价重开（saveJobOpenPhase 覆盖出新边界）

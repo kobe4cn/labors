@@ -108,6 +108,24 @@ export class InMemoryOpenPhaseStore
     return phases;
   }
 
+  async listActiveOpenJobPhases(
+    now: Date,
+  ): Promise<Map<string, JobOpenPhase>> {
+    // 只留仍生效的（#3299）：Job 不是 open（含记录已不在 jobs 里）或
+    // 专属期与 Priority Window 都已过的阶段不进结果——判定上等价于
+    // 没有阶段记录（openPhaseAccess 对 undefined 判 open）。含端点口径
+    // 与 openPhaseAccess 一致：now === favoriteUntil 仍算在阶段中，
+    // now === priorityUntil 不算。值是副本（同 listJobOpenPhases）。
+    const phases = new Map<string, JobOpenPhase>();
+    for (const [jobId, stored] of this.jobOpenPhases) {
+      if (this.jobs.get(jobId)?.status !== "open") continue;
+      if (now < stored.favoriteUntil || now < stored.priorityUntil) {
+        phases.set(jobId, copyJobOpenPhase(stored));
+      }
+    }
+    return phases;
+  }
+
   async markJobOpenPhasePushed(
     jobId: string,
     boundaries: { favoriteUntil?: Date; priorityUntil?: Date },
