@@ -24,7 +24,7 @@ import {
 import { isValidDayKey } from "../ports/messaging";
 import { CONTROL_CHARS, parseStrictText } from "../text-fields";
 import type { MarketplaceContext } from "./context";
-import { recipientsFor } from "./shared";
+import { paymentRecipientsFor } from "./shared";
 
 export type GuaranteeOfflineTransferErrorCode =
   /** 字段不是字符串、格式非法、超长或缺填：错误带 field（字段名）。 */
@@ -215,8 +215,9 @@ export interface GuaranteeOfflineTransferCommands {
 
 /**
  * 登记成功（出 exclusive 锁、写库已提交）后给发单方一侧发
- * jobRefundedOffline（#3196，口径同 publishAutoAcceptedToRequester）：
- * 收件人由 recipientsFor 现查；getJob / recipientsFor 抛错只记一条日志
+ * jobRefundedOffline（#3196；#3429 起收件人由 paymentRecipientsFor 现查，
+ * 企业单的 Org Admin 也收，不再与 publishAutoAcceptedToRequester 同
+ * 口径）；getJob / paymentRecipientsFor 抛错只记一条日志
  * 后返回——登记已经落库，通知失败不回滚登记也不往外抛。每个收件人
  * 单独 try/catch（#536），一个失败不挡后面的收件人。日志只带 jobId 与
  * 错误名：金额、银行流水号、备注、userId 不进日志（#3194 红线）。
@@ -232,7 +233,7 @@ async function publishRefundedOfflineToRequester(
       console.error(`notification jobRefundedOffline ${jobId}: JobNotFound`);
       return;
     }
-    recipients = await recipientsFor(ctx, job.requesterId, jobId);
+    recipients = await paymentRecipientsFor(ctx, job.requesterId, jobId);
   } catch (error) {
     const errorName = error instanceof Error ? error.name : typeof error;
     console.error(`notification jobRefundedOffline ${jobId}: ${errorName}`);

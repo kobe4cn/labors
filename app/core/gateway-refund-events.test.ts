@@ -395,16 +395,18 @@ describe("recordGatewayRefundEvent：pending 退款确认成功后补发 jobRefu
     expect(notified(setup)).toEqual([]);
   });
 
-  it("Organization 名下 Job：只发 recipientsFor 给出的发布 Member", async () => {
+  it("Organization 名下 Job：发单成员照收，企业全部 Org Admin 也各收一条（同 kind、同 jobId），orgId 不收（#3429）", async () => {
     const repo = new InMemoryRepository();
     const notifier = new FakeNotifier();
     await repo.createUser({ id: "creator", phone: "+64210000001", role: "requester" });
     await repo.createUser({ id: "m1", phone: "+64210000002", role: "requester" });
+    await repo.createUser({ id: "a2", phone: "+64210000003", role: "requester" });
     const org = await repo.createOrganizationWithAdmin(
       { name: "Acme Ltd", nzbn: "1234567890123", createdAt: T1 },
       "creator",
     );
     await repo.addOrganizationMember({ orgId: org.id, userId: "m1", role: "member" });
+    await repo.addOrganizationMember({ orgId: org.id, userId: "a2", role: "admin" });
     const jobId = (await repo.saveJob(newJob(org.id, { publishedBy: "m1" }))).id;
     await repo.recordGatewayRefund({
       ledgerEntryId: "le-1",
@@ -415,8 +417,42 @@ describe("recordGatewayRefundEvent：pending 退款确认成功后补发 jobRefu
     });
     const orgSetup = { repo, notifier, jobId };
     await confirmRefund(orgSetup, ["pending"]);
+    // 整表比对：每人恰好 1 条、事件与发布 Member 的 kind/jobId 一致且只有
+    // {kind, jobId}（不带金额字段）；发布 Member 在前、管理员按加入顺序，
+    // orgId 本身一条不收
     expect(notified(orgSetup)).toEqual([
       { userId: "m1", event: { kind: "jobRefunded", jobId } },
+      { userId: "creator", event: { kind: "jobRefunded", jobId } },
+      { userId: "a2", event: { kind: "jobRefunded", jobId } },
+    ]);
+    expect(errorSpy).not.toHaveBeenCalled();
+  });
+
+  it("企业单发单人本人是管理员：只收一条 jobRefunded，不重复（#3429）", async () => {
+    const repo = new InMemoryRepository();
+    const notifier = new FakeNotifier();
+    await repo.createUser({ id: "creator", phone: "+64210000001", role: "requester" });
+    await repo.createUser({ id: "a2", phone: "+64210000003", role: "requester" });
+    const org = await repo.createOrganizationWithAdmin(
+      { name: "Acme Ltd", nzbn: "1234567890123", createdAt: T1 },
+      "creator",
+    );
+    await repo.addOrganizationMember({ orgId: org.id, userId: "a2", role: "admin" });
+    const jobId = (await repo.saveJob(newJob(org.id, { publishedBy: "creator" }))).id;
+    await repo.recordGatewayRefund({
+      ledgerEntryId: "le-1",
+      jobId,
+      paymentIntentId: "pi_1",
+      amount: 2_000,
+      reference: "re_1",
+    });
+    const orgSetup = { repo, notifier, jobId };
+    await confirmRefund(orgSetup, ["pending"]);
+    // creator 既是发布人又是管理员：收件人完整序列 [发布人, 其他管理员]，
+    // creator 恰好 1 条
+    expect(notified(orgSetup)).toEqual([
+      { userId: "creator", event: { kind: "jobRefunded", jobId } },
+      { userId: "a2", event: { kind: "jobRefunded", jobId } },
     ]);
     expect(errorSpy).not.toHaveBeenCalled();
   });
