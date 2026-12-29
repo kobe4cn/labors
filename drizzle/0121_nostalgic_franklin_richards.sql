@@ -1,0 +1,4 @@
+ALTER TABLE "assignments" ADD COLUMN "check_in_distance_band" text;--> statement-breakpoint
+ALTER TABLE "assignments" ADD COLUMN "evidence_distance_band" text;--> statement-breakpoint
+ALTER TABLE "assignments" ADD CONSTRAINT "assignments_check_in_distance_band_check" CHECK ("assignments"."check_in_distance_band" is null or "assignments"."check_in_distance_band" in ('within500m', '500mTo2km', 'beyond2km', 'unavailable'));--> statement-breakpoint
+ALTER TABLE "assignments" ADD CONSTRAINT "assignments_evidence_distance_band_check" CHECK ("assignments"."evidence_distance_band" is null or "assignments"."evidence_distance_band" in ('within500m', '500mTo2km', 'beyond2km', 'unavailable'));

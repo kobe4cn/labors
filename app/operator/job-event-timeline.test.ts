@@ -1541,7 +1541,7 @@ describe("jobEventTimeline 的 Dispute 与返修事件（#3024）", () => {
     expect(closed[0]).not.toHaveProperty("actorId");
   });
 
-  it("资金类裁决：财务确认与裁决生效同刻时确认排前；裁决生效的相关人是裁决提交人", () => {
+  it("资金类裁决：财务确认与裁决生效同刻时确认排前；裁决生效的相关人是确认裁决的 finance 运营（R5-19，#3366）", () => {
     const events = disputeTimeline(
       dispute({
         raisedBy: "worker-1",
@@ -1577,9 +1577,29 @@ describe("jobEventTimeline 的 Dispute 与返修事件（#3024）", () => {
       {
         kind: "disputeResolved",
         at: T_CONFIRM,
-        actorId: "op-1",
+        actorId: "fin-1",
         system: undefined,
       },
+    ]);
+  });
+
+  it("裁决生效的相关人回落：confirmedBy 缺失（脏数据）时显示提交人，不空行（#3366）", () => {
+    const events = disputeTimeline(
+      dispute({
+        raisedBy: "worker-1",
+        verdictKind: "refundRequester",
+        submittedBy: "op-1",
+        submittedAt: T_SUBMIT,
+        // confirmedAt / resolvedAt 有值但 confirmedBy 缺失：正常流程两笔
+        // 同写，缺失只会是旧数据或脏数据。
+        confirmedAt: T_CONFIRM,
+        resolvedAt: T_CONFIRM,
+      }),
+    );
+
+    const resolved = events.filter((e) => e.kind === "disputeResolved");
+    expect(resolved).toEqual([
+      { at: T_CONFIRM, kind: "disputeResolved", actorId: "op-1" },
     ]);
   });
 

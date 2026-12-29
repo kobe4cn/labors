@@ -113,6 +113,14 @@ test("已判 No-show 的 Job：详情页 No-show 卡片 → 取消并全额退�
   await expect(
     noShowCard.getByText("Service Fee", { exact: true }).locator(".."),
   ).toContainText(nzd(600));
+  // #3366：卡片与取消退款卡同一口径，Payment Fee 行（净额 370）与合计行
+  // 也在——合计 = Job price + Service Fee + Payment Fee。
+  await expect(
+    noShowCard.getByText("Payment Fee", { exact: true }).locator(".."),
+  ).toContainText(nzd(370));
+  const totalRow = noShowCard.getByText("Refund total", { exact: true });
+  await expect(totalRow).toBeVisible();
+  await expect(totalRow.locator("..")).toContainText(nzd(12000 + 600 + 370));
 
   // 2. 点卡片上的「Cancel and refund in full」→ #2602 的全退确认框
   //    （Job 价格与 Service Fee 两行退回金额），确认按钮是通用「Cancel job」。

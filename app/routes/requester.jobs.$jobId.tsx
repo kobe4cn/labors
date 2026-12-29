@@ -1004,6 +1004,10 @@ export async function loader({ request, params }: Route.LoaderArgs) {
           autoCancelAtText: formatDateTime(noShowAutoCancelAt(noShowAt, job), lang),
           refundCents: cancelRefundCents ?? 0,
           serviceFeeCents: cancelFeeNetCents ?? 0,
+          // 支付手续费净额（netForJob，不新算）：No-show 全退（ADR 0033
+          // §6），卡片与取消退款卡一样列出这一行；为 0（旧快照平台承担）
+          // 时页面不渲染该行。
+          paymentFeeCents: cancelPaymentFeeNetCents ?? 0,
         };
   // No-show 取消后的说明（#2684）：Job 已取消（手动取消与 #2553 的自动
   // 取消落库后都是 cancelled，ADR 0022：价格与 Service Fee 全额退款）
@@ -4249,6 +4253,31 @@ export default function RequesterJobDetailPage() {
                   </dt>
                   <dd>
                     <Money cents={noShow.serviceFeeCents} lang={lang} />
+                  </dd>
+                </div>
+                {/* 支付手续费净额为 0（旧快照平台承担）时不渲染该行，同
+                    确认框的写法；合计行加总显示的分项，金额不新算。 */}
+                {noShow.paymentFeeCents > 0 && (
+                  <div className="flex items-baseline justify-between gap-4 py-1.5">
+                    <dt className="text-muted-foreground">
+                      {priceLabels.paymentFee}
+                    </dt>
+                    <dd>
+                      <Money cents={noShow.paymentFeeCents} lang={lang} />
+                    </dd>
+                  </div>
+                )}
+                <div className="mt-1.5 flex items-baseline justify-between gap-4 border-t-2 border-foreground pt-1.5 font-semibold">
+                  <dt>{t(lang, "requester.jobDetail.refundTotal")}</dt>
+                  <dd>
+                    <Money
+                      cents={
+                        noShow.refundCents +
+                        noShow.serviceFeeCents +
+                        noShow.paymentFeeCents
+                      }
+                      lang={lang}
+                    />
                   </dd>
                 </div>
               </>
