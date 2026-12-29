@@ -537,43 +537,14 @@ export async function action({ request }: Route.ActionArgs) {
       // 其余错误（网关抛错等，core 对离线扣款已先把 Job 结成
       // paymentFailed）统一按扣款失败回 402：不跳转、不 500。日志固定
       // 文案只带 jobId 与错误名，不带 error.message / declineCode。
-      const errorName = error instanceof Error ? error.name : typeof error;
-      const token = parsed.input.submissionToken;
-      // 反推用的查库自己抛错时看不出 Job 的真实状态（#2006）：不 500、
-      // 也不回 402（回 402 会换新令牌，用户重试可能再扣一次），跳 Job
-      // 列表让用户看真实状态，与下面「不是 paymentFailed 就去详情页」
-      // 同一处理方向。日志固定文案只带两个错误名，不带 message。
-      let failedJob: Job | undefined;
-      if (token !== undefined) {
-        try {
-          failedJob = await getServerRepository().findJobBySubmissionToken(
-            token,
-          );
-        } catch (lookupError) {
-          const lookupErrorName =
-            lookupError instanceof Error
-              ? lookupError.name
-              : typeof lookupError;
-          console.error(
-            `org publish lookup failed: ${errorName} / ${lookupErrorName}`,
-          );
-          return redirect("/requester/jobs");
-        }
-      }
-      // 没落库就没走到扣款（建单在建意图之前）：不是扣款失败，照常往外
-      // 抛，不伪装成「扣款失败」。
-      if (failedJob === undefined) {
-        throw error;
-      }
-      console.error(`org publish failed ${failedJob.id}: ${errorName}`);
-      // 网关抛错后 core 结单失败（failJobPayment 被吞）时 Job 停在
-      // pendingPayment，意图可能其实已扣成、之后由 webhook 推成 open。
-      // 这时不能说「没有发布」并换新令牌——用户重试会再建一张单、再扣
-      // 一次。只有确实是 paymentFailed 才回 402，其余去详情页看真实状态。
-      if (failedJob.status !== "paymentFailed") {
-        return redirect(`/requester/jobs/${failedJob.id}`);
-      }
-      return orgFailureData(form, { orgPaymentFailed: true }, 402);
+      return failedPublishResponse({
+        error,
+        token: parsed.input.submissionToken,
+        logPrefix: "org",
+        form,
+        payload: { orgPaymentFailed: true },
+        status: 402,
+      });
     }
     // 个人名义遇网关限流（#3415，#3341 第 2 部分）：#3414 的重试全部
     // 失败后，core 已把 Job 结成 paymentFailed（原因 rate_limited）并
@@ -586,39 +557,16 @@ export async function action({ request }: Route.ActionArgs) {
       parsed.input.onBehalfOf === undefined &&
       isGatewayRateLimitedError(error)
     ) {
-      const errorName = error instanceof Error ? error.name : typeof error;
-      const token = parsed.input.submissionToken;
-      // 反推用的查库自己抛错时看不出 Job 的真实状态（口径同上面 org 的
-      // 402 分支，#2006）：不 500、不回 503（回 503 会换新令牌，用户
-      // 重试可能再建一张单），跳 Job 列表。
-      let failedJob: Job | undefined;
-      if (token !== undefined) {
-        try {
-          failedJob = await getServerRepository().findJobBySubmissionToken(
-            token,
-          );
-        } catch (lookupError) {
-          const lookupErrorName =
-            lookupError instanceof Error
-              ? lookupError.name
-              : typeof lookupError;
-          console.error(
-            `personal publish lookup failed: ${errorName} / ${lookupErrorName}`,
-          );
-          return redirect("/requester/jobs");
-        }
-      }
-      // 没查到（令牌对不上、表单没带令牌）：不知道 Job 的真实状态，
-      // 照旧往外抛，不伪装成「可重试」。
-      if (failedJob === undefined) {
-        throw error;
-      }
-      // 日志固定文案只带 jobId 与错误名，不带网关的 message。
-      console.error(`personal publish failed ${failedJob.id}: ${errorName}`);
-      if (failedJob.status !== "paymentFailed") {
-        return redirect(`/requester/jobs/${failedJob.id}`);
-      }
-      return orgFailureData(form, { paymentBusy: true }, 503);
+      // 查回 Job 的口径同上面 org 的 402 分支（见 failedPublishResponse）：
+      // 回 503 会换新令牌，所以只有确实是 paymentFailed 才回。
+      return failedPublishResponse({
+        error,
+        token: parsed.input.submissionToken,
+        logPrefix: "personal",
+        form,
+        payload: { paymentBusy: true },
+        status: 503,
+      });
     }
     // Core 因时间窗口不合规（#225）、Category 不可用（#305：不存在 /
     // 已停用 / 格式非法）、requiredEquipment 非法（#381）、送货字段
@@ -692,6 +640,57 @@ function coreFieldToFormField(
 /** Organization 发布失败（#1435）的错误码：页面据此取固定文案；细节
  * （哪个付款方式、网关说了什么）不进响应，只有这一个枚举出门。 */
 type OrgPublishErrorCode = "forbidden" | "overLimit" | "noPaymentMethod";
+
+/** 网关抛错后按提交令牌查回 Job，决定怎么回发单页（org 的 402 分支
+ *  #1435 / #2006 与个人名义限流分支 #3415 共用）。
+ *  - 反推用的查库自己抛错：看不出 Job 的真实状态，不 500、也不回失败
+ *    提示（会换新令牌，用户重试可能再建单 / 再扣一次），跳 Job 列表。
+ *    日志固定文案只带两个错误名，不带 message。
+ *  - 没落库（令牌对不上、表单没带令牌）：没走到扣款（建单在建意图之前），
+ *    照常抛出原错误，不伪装成「扣款失败 / 可重试」。
+ *  - 不是 paymentFailed（core 结单失败、停在 pendingPayment，意图可能其实
+ *    已扣成、之后由 webhook 推成 open）：跳详情页看真实状态，避免换令牌
+ *    后用户重试再建一张单、再扣一次。
+ *  - 确实是 paymentFailed：回 orgFailureData（payload 与状态码由调用方给）。
+ *  日志固定文案只带 jobId 与错误名，不带 error.message / declineCode。 */
+async function failedPublishResponse({
+  error,
+  token,
+  logPrefix,
+  form,
+  payload,
+  status,
+}: {
+  error: unknown;
+  token: string | undefined;
+  logPrefix: "org" | "personal";
+  form: FormData;
+  payload: Parameters<typeof orgFailureData>[1];
+  status: number;
+}) {
+  const errorName = error instanceof Error ? error.name : typeof error;
+  let failedJob: Job | undefined;
+  if (token !== undefined) {
+    try {
+      failedJob = await getServerRepository().findJobBySubmissionToken(token);
+    } catch (lookupError) {
+      const lookupErrorName =
+        lookupError instanceof Error ? lookupError.name : typeof lookupError;
+      console.error(
+        `${logPrefix} publish lookup failed: ${errorName} / ${lookupErrorName}`,
+      );
+      return redirect("/requester/jobs");
+    }
+  }
+  if (failedJob === undefined) {
+    throw error;
+  }
+  console.error(`${logPrefix} publish failed ${failedJob.id}: ${errorName}`);
+  if (failedJob.status !== "paymentFailed") {
+    return redirect(`/requester/jobs/${failedJob.id}`);
+  }
+  return orgFailureData(form, payload, status);
+}
 
 /**
  * 发布失败（#1435，#3415 起含个人名义的限流）统一回主表单的 data 形状：
