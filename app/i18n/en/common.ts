@@ -181,6 +181,17 @@ export default {
   "common.devUi.shells.requesterMobileNavLabel": "Requester mobile navigation",
   "common.devUi.shells.operatorNavLabel": "Operator main navigation",
   "common.watermark.noLocation": "Location not provided",
+  // Distance bands kept after the location purge (#3325 item 7, 2/4):
+  // exact coordinates are deleted after the retention period but the
+  // coarse band survives; keys mirror DistanceBand in core ports, and
+  // "unavailable" shares the plain purged wording (no band to show).
+  "common.location.band.within500m":
+    "Within 500 m (location purged per retention policy)",
+  "common.location.band.500mTo2km":
+    "500 m–2 km (location purged per retention policy)",
+  "common.location.band.beyond2km":
+    "Over 2 km (location purged per retention policy)",
+  "common.location.purged": "Location purged per retention policy",
   // Network interruption on form submit (#3082, R6 IDV-012): shown by the
   // Worker identity / credentials pages when the request fails to send;
   // shared key — the two pages use identical wording.
