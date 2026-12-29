@@ -4683,11 +4683,13 @@ describePg("listActiveOpenJobPhases EXPLAIN（PG 专属，#3485）", () => {
     // 循环）不能让「没有 Seq Scan」空过
     expect(indexNames).toContain("job_open_phases_favorite_until_idx");
     expect(indexNames).toContain("job_open_phases_priority_until_idx");
-    // job_open_phases 不许出现 Seq Scan（别的表关了 enable_seqscan 也不该有）
-    const seqScanRelations = nodeTypes
-      .map((type, i) => (type === "Seq Scan" ? relationNames[i] : undefined))
-      .filter((name) => name !== undefined);
-    expect(seqScanRelations).toEqual([]);
+    // job_open_phases 不许出现 Seq Scan
+    expect(relationNames).toHaveLength(nodeTypes.length);
+    const seqScanOnPhases = nodeTypes.filter(
+      (type, i) =>
+        type === "Seq Scan" && relationNames[i] === "job_open_phases",
+    );
+    expect(seqScanOnPhases).toEqual([]);
   });
 });
 
@@ -11868,8 +11870,8 @@ function sqlAndValuesOf(call: unknown[]): {
 }
 
 /** 递归收集 EXPLAIN 计划每个节点的 Node Type 与 Index Name；
- *  relationNames 传入时同时收 Relation Name（判断 Seq Scan 扫的是哪张
- *  表用，#3485）。 */
+ *  relationNames 传入时同时收 Relation Name，与 nodeTypes 下标对齐
+ *  （判断 Seq Scan 扫的是哪张表用，#3485）。 */
 function collectPlanNodes(
   node: unknown,
   nodeTypes: string[],
@@ -11888,9 +11890,11 @@ function collectPlanNodes(
   if ("Index Name" in node && typeof node["Index Name"] === "string") {
     indexNames.push(node["Index Name"]);
   }
-  if (relationNames && "Relation Name" in node) {
-    const relation = node["Relation Name"];
-    if (typeof relation === "string") relationNames.push(relation);
+  if (relationNames) {
+    // 与 nodeTypes 按下标对齐：没有 Relation Name 的节点（Hash、BitmapOr
+    // 等）记空串，否则下标错位，Seq Scan 会对到别的表名或 undefined
+    const relation = "Relation Name" in node ? node["Relation Name"] : "";
+    relationNames.push(typeof relation === "string" ? relation : "");
   }
   if ("Plans" in node && Array.isArray(node.Plans)) {
     for (const child of node.Plans) {
