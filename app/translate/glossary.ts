@@ -250,5 +250,9 @@ export function unprotect(html: string): string {
     /<span\s+translate=(?:"no"|'no')\s*>([\s\S]*?)<\/span>/gi,
     (_match, inner: string) => inner,
   );
-  return unescapeHtml(withoutSpans);
+  // 兜底：上游改写了 span（加属性、拆成别的标签）时上面的正则认不出，
+  // 残留标签不能漏给用户。原文的 < 发出前都已转义，这里剩下的标签只可能
+  // 来自上游，一律去掉只留文字。
+  const withoutTags = withoutSpans.replace(/<\/?[a-z][^>]*>/gi, "");
+  return unescapeHtml(withoutTags);
 }

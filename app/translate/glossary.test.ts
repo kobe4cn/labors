@@ -210,6 +210,13 @@ describe("protectTerms / unprotect：HTML 转义往返", () => {
     );
   });
 
+  it("上游改写了 span（加属性、换标签）时残留标签被去掉，不漏给用户", () => {
+    expect(
+      unprotect('<span class="notranslate" translate="no">割草</span>和<font>修剪</font>'),
+    ).toBe("割草和修剪");
+    expect(unprotect("a &lt;b&gt; <SPAN>mow</SPAN>")).toBe("a <b> mow");
+  });
+
   it("原文里长得很像 span 的文字被转义，unprotect 不会误删", () => {
     const source = `<span translate="no">fake</span>`;
     const { html } = protectTerms(source, "zh-CN");
