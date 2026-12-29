@@ -1465,21 +1465,18 @@ export async function loader({ request, params }: Route.LoaderArgs) {
   const guaranteeRemaining =
     workerPayableOnAcceptance(job.price, acceptedAssignment?.variations ?? []) -
     guaranteePaidForJob(ledger, job.id);
+  // 额度用尽只在质保期内才算原因：质保期已过时仍显示「质保期已结束」。
+  const inWarranty =
+    acceptedAt !== undefined &&
+    isWithinWarranty(acceptedAt, job.category?.warrantyDays, new Date());
   const warranty =
     acceptedAssignment === undefined || warrantyDayKey === null
       ? null
       : {
           endsOnText: formatDayKey(warrantyDayKey, lang),
           canRaise:
-            acceptedAt !== undefined &&
-            openClaim === undefined &&
-            isWithinWarranty(
-              acceptedAt,
-              job.category?.warrantyDays,
-              new Date(),
-            ) &&
-            guaranteeRemaining > 0,
-          guaranteeExhausted: guaranteeRemaining <= 0,
+            inWarranty && openClaim === undefined && guaranteeRemaining > 0,
+          guaranteeExhausted: inWarranty && guaranteeRemaining <= 0,
           claims: claimViews,
         };
   // 待补付（#2124，ADR 0018）：open 的单才有——补付期间 Job 仍按旧价

@@ -1240,6 +1240,7 @@ describe("/operator/disputes/warranty/:claimId action：提交裁决", () => {
       data: { error: "amount", remainingCents: 12_000 },
     });
     expect((await disputeOf(claimId))?.submittedAt).toBeUndefined();
+    expect(await auditRows()).toHaveLength(0);
   });
 
   it("金额恰为上限 120.00：成功，amountCents=12000", async () => {

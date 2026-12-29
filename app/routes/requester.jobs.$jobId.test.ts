@@ -14892,6 +14892,20 @@ describe("/requester/jobs/:jobId action：发起 Warranty Claim（#1542）", () 
       canRaise: true,
       guaranteeExhausted: false,
     });
+
+    // 质保期已过（30 天质保，推 31 天后重新登录）：赔满的单也不标额度
+    // 用尽，页面仍显示「质保期已结束」。
+    vi.useFakeTimers({ toFake: ["Date"] });
+    try {
+      workerRouteState.clock!.advance(31 * 24 * 3600_000);
+      vi.setSystemTime(workerRouteState.clock!.now());
+      const later = await commitLogin(new Request("http://x/"), "requester-1");
+      expect(
+        await loadWarranty(requesterJobDetail, full.job.id, later),
+      ).toMatchObject({ canRaise: false, guaranteeExhausted: false });
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it("loader：另派返修确认完成（closed）后 canRaise true（#1699）", async () => {
