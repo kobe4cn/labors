@@ -47,8 +47,8 @@ const zhCN: Record<keyof typeof enNotifications, string> = {
   // 无人抢单过期（#3313）：发给发单方，只插工单标题，金额不进文案
   //（#27 红线）。过期时不另发普通 jobRefunded；网关退款到账时那条
   // jobRefunded 照旧另发（说「退款已到账」，与本条不重复）。末句给
-  //「重新发单」入口（通知页跳发布页按这张单预填）。Worker 照译名表
-  // 写「工人」。
+  //「重新发单」入口（通知页跳发布页按这张单预填）。Service Fee 照
+  // common.term.serviceFee 写「平台服务费」。
   "notifications.event.jobExpiredUnclaimed":
     "工单「{title}」到开始时间仍无人抢单，已自动过期，款项（含平台服务费）已发起原路退回。点开可按这张单重新发单。",
   // Guarantee 线下转账已退款（#3195，#3056 拆 2/6 之二）：发给发单方，

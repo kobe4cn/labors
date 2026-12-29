@@ -68,8 +68,11 @@ function statusRank(status: GuaranteeRefundView["status"]): number {
   return status === "refunded" ? 1 : 0;
 }
 
-/** 一条分录的退款状态（存量分录是 null）。 */
-function payoutStatusOf(
+/** 一条分录的退款状态（存量分录是 null）。除详情页的
+ *  guaranteeRefundsOf 外，Operator 对账页也按它分列（#3403，core 的
+ *  reconcile 不 import requester，由路由批量查好 outcomes / transfers
+ *  后在这里绑定），两处口径必须同源，不要在对账页另写一套。 */
+export function guaranteePayoutStatusOf(
   entry: LedgerEntry,
   outcomes: GuaranteeRefundOutcomes,
   transfers: readonly Pick<GuaranteeOfflineTransfer, "ledgerEntryId">[],
@@ -152,7 +155,7 @@ export function guaranteeRefundsOf(
         continue;
       }
       const existing = result.get(claim.id);
-      const status = payoutStatusOf(entry, outcomes, transfers);
+      const status = guaranteePayoutStatusOf(entry, outcomes, transfers);
       result.set(claim.id, {
         amountCents: (existing?.amountCents ?? 0) + entry.amount,
         status:

@@ -17,7 +17,15 @@
 // - GUARANTEE：净额恒为 0（赔付、另派返修都配一条等额的 Recovery 记回）；
 //   另附 paidToRequesters = Σ GUARANTEE → `REQUESTER:*`（#3039，已赔付给
 //   发单方合计）：赔付和 Recovery 等额配对、余额恒为 0，财务从这一合计读
-//   平台垫付退回了多少，和 Recovery 组的已扣回并排看。
+//   平台垫付退回了多少，和 Recovery 组的已扣回并排看。合计之内再按单条
+//   赔付分录的退款状态分两列（#3403）：refundedToRequesters 已退成功
+//   （网关 succeeded、财务已登记线下转账、#3035 之前的存量分录——存量
+//   分录没有退款状态，对账上按已退读）、pendingToRequesters 处理中 /
+//   失败（pending / requires_action / failed / canceled 待重派、派发器
+//   还没跑、有差额记录——整条分录金额计入，不按差额拆）。两列之和恒等
+//   于 paidToRequesters。状态口径复用发单方详情页的单条判断
+//   （app/requester/guarantee-refund.ts），core 不 import requester，由
+//   调用方把状态回调绑定进来。
 // - Recovery：Guarantee 产生的 Recovery 总额 = 已扣回（扣回减去失败反记）
 //   + Write-off + External receipt + 未结（ADR 0012）。未结是各 Worker 的
 //   合计，守恒式之外还要逐个 Worker 看：`RECOVERY:<w>` 余额为正（未结
@@ -49,6 +57,19 @@ export interface ReconWorkerRow extends ReconRow {
   workerId: string;
 }
 
+/**
+ * 一条 Guarantee 赔付分录的退款状态（#3403）：口径与发单方详情页的
+ * GuaranteeRefundView["status"] 相同（refunded 网关已退成功；
+ * offlineTransferred 财务已登记线下转账；processing 处理中 / 失败；
+ * null 是 #3035 之前的存量分录，没有退款状态）。core 不 import
+ * requester，这里按结构重复声明，两边漂移时由对账测试抓住。
+ */
+export type GuaranteePayoutStatus =
+  | "refunded"
+  | "offlineTransferred"
+  | "processing"
+  | null;
+
 /** 四组对账结果，外加一份缺银行账户的待付清单；页面只读它，不再自己查库算（#1446）。 */
 export interface Reconciliation {
   payoutPending: {
@@ -73,6 +94,21 @@ export interface Reconciliation {
      * 存量分录；另派返修走 GUARANTEE → `PAYABLE:<w>`，不计。
      */
     paidToRequesters: Cents;
+    /**
+     * 已退成功合计（#3403）：上面合计之内按单条赔付分录的退款状态分出的
+     * 一列——网关退款 succeeded、财务已登记线下转账，以及 #3035 之前的
+     * 存量分录（回调返回 null，存量分录没有退款状态，对账上按已退读）。
+     * 与 pendingToRequesters 之和恒等于 paidToRequesters。
+     */
+    refundedToRequesters: Cents;
+    /**
+     * 处理中 / 失败合计（#3403）：pending / requires_action / failed /
+     * canceled 待重派、派发器还没跑（新格式分录没有网关记录）、有差额
+     * 记录（整条分录金额计入，不按差额拆）的赔付。有差额时整条金额进
+     * 这一列、不把已退出去的部分拆到 refundedToRequesters——两列读的是
+     * 分录条数上的状态，不是金额进度。
+     */
+    pendingToRequesters: Cents;
   };
   /** ledger 是 Guarantee 产生的 Recovery 总额；expected 是四项之和。 */
   recovery: ReconRow & {
@@ -212,12 +248,15 @@ function reconcilePaidOut(
 function reconcileGuaranteeAndRecovery(
   snapshot: Map<string, Cents>,
   entries: readonly LedgerEntry[],
+  guaranteePayoutStatus: (entry: LedgerEntry) => GuaranteePayoutStatus,
 ): Pick<Reconciliation, "guarantee" | "recovery"> {
   let produced: Cents = 0;
   let recovered: Cents = 0;
   let writeOff: Cents = 0;
   let externalReceipt: Cents = 0;
   let paidToRequesters: Cents = 0;
+  let refundedToRequesters: Cents = 0;
+  let pendingToRequesters: Cents = 0;
   for (const entry of entries) {
     const fromRecovery = entry.from.startsWith(RECOVERY_PREFIX);
     const toRecovery = entry.to.startsWith(RECOVERY_PREFIX);
@@ -227,6 +266,15 @@ function reconcileGuaranteeAndRecovery(
     // 已赔付给发单方（#3039）：只看账户方向，赔付给发单方的分录按方向识别
     if (entry.from === GUARANTEE_ACCOUNT && entry.to.startsWith(REQUESTER_PREFIX)) {
       paidToRequesters += entry.amount;
+      // 按单条分录的退款状态分两列（#3403）：只有 processing 进「处理中 /
+      // 失败」，其余（refunded / offlineTransferred / 存量分录的 null）都
+      // 进「已退成功」。回调是全函数，每条分录必落一边，两列之和恒等于
+      // paidToRequesters。
+      if (guaranteePayoutStatus(entry) === "processing") {
+        pendingToRequesters += entry.amount;
+      } else {
+        refundedToRequesters += entry.amount;
+      }
     }
     if (entry.from.startsWith(PAYABLE_PREFIX) && toRecovery) {
       recovered += entry.amount;
@@ -263,6 +311,8 @@ function reconcileGuaranteeAndRecovery(
     guarantee: {
       ...reconRow(snapshot.get(GUARANTEE_ACCOUNT) ?? 0, 0),
       paidToRequesters,
+      refundedToRequesters,
+      pendingToRequesters,
     },
     recovery: {
       ...reconRow(produced, recovered + writeOff + externalReceipt + outstanding),
@@ -308,18 +358,23 @@ function reconcileMissingBankAccount(
  * 对账（纯函数）：空账本、无批次行、无批次时四组都是 0。
  * `missingBankAccount` 是缺银行账户的 Worker id（调用方查好，通常取
  * previewPayout().missingBankAccount）；不传时这一组是空组。
+ * `guaranteePayoutStatus` 给出一条 Guarantee 赔付分录的退款状态（#3403，
+ * 调用方批量查好网关结果与线下转账后绑定 requester 侧的单条判断；core
+ * 不 import requester）。全函数：每条分录都要有结论，null（存量分录）
+ * 归「已退成功」，两列之和才恒等于 paidToRequesters。
  */
 export function reconcile(
   entries: readonly LedgerEntry[],
   lines: readonly PayoutBatchLine[],
   legacyPayouts: readonly Payout[],
   missingBankAccount: readonly string[] = [],
+  guaranteePayoutStatus: (entry: LedgerEntry) => GuaranteePayoutStatus,
 ): Reconciliation {
   const snapshot = balances(entries);
   return {
     payoutPending: reconcilePayoutPending(snapshot, lines),
     paidOut: reconcilePaidOut(snapshot, lines, legacyPayouts),
-    ...reconcileGuaranteeAndRecovery(snapshot, entries),
+    ...reconcileGuaranteeAndRecovery(snapshot, entries, guaranteePayoutStatus),
     missingBankAccount: reconcileMissingBankAccount(snapshot, missingBankAccount),
   };
 }

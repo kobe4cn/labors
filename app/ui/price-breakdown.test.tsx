@@ -96,10 +96,7 @@ describe("PriceBreakdown requester 版支付手续费行（#2993）", () => {
     );
     // 合计 = Job 价格 + Service Fee + 支付手续费（#2958 的三项合计）。
     expect(html).toContain(
-      formatNzd(
-        JOB_PRICE_CENTS + SERVICE_FEE_CENTS + PAYMENT_FEE_CENTS,
-        "en",
-      ),
+      formatNzd(JOB_PRICE_CENTS + SERVICE_FEE_CENTS + PAYMENT_FEE_CENTS, "en"),
     );
   });
 
@@ -154,6 +151,77 @@ describe("PriceBreakdown requester 版支付手续费行（#2993）", () => {
     expect(html).not.toContain("Payment Fee");
     expect(html).not.toContain(formatNzd(PAYMENT_FEE_CENTS, "en"));
     expect(html).not.toContain(LABELS.total);
+  });
+});
+
+// 未选 Category（PAY-013）：传 serviceFeePending 时 Service Fee 与合计行
+// 显示待计算文案、不显示金额、没有 Payment Fee 行——合计待计算是议题
+// #3405 验收标准写明的；不传时与现状一致（金额照旧）。
+describe("PriceBreakdown requester 版未选 Category（#3405）", () => {
+  const PENDING_TEXT = "Calculated after choosing a Category";
+  const LABELS_WITH_FEE = { ...LABELS, paymentFee: "Payment Fee" };
+
+  it("传 serviceFeePending（paymentFeeCents > 0）：Service Fee 行与合计行都显示待计算文案，没有 Payment Fee 行与金额", () => {
+    const html = renderToStaticMarkup(
+      <PriceBreakdown
+        audience="requester"
+        jobPriceCents={JOB_PRICE_CENTS}
+        serviceFeeCents={SERVICE_FEE_CENTS}
+        paymentFeeCents={PAYMENT_FEE_CENTS}
+        serviceFeePending={PENDING_TEXT}
+        labels={LABELS_WITH_FEE}
+        lang="en"
+      />,
+    );
+
+    // Job 价格行照旧是金额。
+    expect(html).toContain(formatNzd(JOB_PRICE_CENTS, "en"));
+    // 待计算文案在 Service Fee 行与合计行各出现一次。
+    expect(html.split(PENDING_TEXT)).toHaveLength(3);
+    // 文案不走 Money 的 tabular-nums 结构（text-muted-foreground 纯文字）。
+    expect(
+      html.match(
+        new RegExp(
+          `<span class="text-right text-muted-foreground">${PENDING_TEXT}</span>`,
+          "g",
+        ),
+      ) ?? [],
+    ).toHaveLength(2);
+    // 没有金额：Service Fee、支付手续费、三项合计都不出现。
+    expect(html).not.toContain(formatNzd(SERVICE_FEE_CENTS, "en"));
+    expect(html).not.toContain(formatNzd(PAYMENT_FEE_CENTS, "en"));
+    expect(html).not.toContain(
+      formatNzd(JOB_PRICE_CENTS + SERVICE_FEE_CENTS + PAYMENT_FEE_CENTS, "en"),
+    );
+    // 文案较长：两个标签不折行（shrink-0），手机宽度下只让文案换行。
+    expect(html).toContain(
+      `<span class="shrink-0 text-muted-foreground">${LABELS.serviceFee}</span>`,
+    );
+    expect(html).toContain(`<span class="shrink-0">${LABELS.total}</span>`);
+    // Payment Fee 行（label）不渲染。
+    expect(html).not.toContain("Payment Fee");
+  });
+
+  it("不传 serviceFeePending：照旧显示 Service Fee、Payment Fee 与合计金额", () => {
+    const html = renderToStaticMarkup(
+      <PriceBreakdown
+        audience="requester"
+        jobPriceCents={JOB_PRICE_CENTS}
+        serviceFeeCents={SERVICE_FEE_CENTS}
+        paymentFeeCents={PAYMENT_FEE_CENTS}
+        labels={LABELS_WITH_FEE}
+        lang="en"
+      />,
+    );
+
+    expect(html).not.toContain(PENDING_TEXT);
+    // 合计标签不带 shrink-0 等 pending 专用 class，输出与改动前一致。
+    expect(html).toContain(`<span>${LABELS.total}</span>`);
+    expect(html).toContain(formatNzd(SERVICE_FEE_CENTS, "en"));
+    expect(html).toContain(formatNzd(PAYMENT_FEE_CENTS, "en"));
+    expect(html).toContain(
+      formatNzd(JOB_PRICE_CENTS + SERVICE_FEE_CENTS + PAYMENT_FEE_CENTS, "en"),
+    );
   });
 });
 
