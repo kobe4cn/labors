@@ -3982,7 +3982,47 @@ describePg("claimJobRefundedNotice 与两进程并发派发（PG，#3298）", ()
     return { jobId: job.id, entryId: entry.id, intentId: intent.id };
   }
 
-  it("两池并发 claim 同一键（Promise.all）恰好一个 true，占位只落一行", async () => {
+  /**
+   * 一张付款已结算的 Job 加两条待派发的退款分录（#3432 错开窗口用）：
+   * A 限量一条一条派、B 一轮全派，两个进程取到的待派发窗口不同——旧
+   * 算法各自按「本轮最后一条分录」算键会对同一 Job 占位两次；新算法
+   * claim 时在库内取该 Job 最后一条退款分录，键相同。
+   */
+  async function seedTwoEntries(payments: FakePaymentGateway) {
+    const intent = await payments.createPaymentIntent({
+      jobId: "job-holder-staggered",
+      amount: 10_500,
+    });
+    await payments.succeed(intent.id);
+    const job = await repoA.saveJobAwaitingPayment(openJob("错开窗口"), {
+      price: 10_000,
+      fee: 500,
+    });
+    await repoA.setJobPaymentIntent(job.id, intent.id);
+    const first = await repoA.appendLedgerEntry({
+      at: AT,
+      from: `SECURED:${job.id}`,
+      to: "REQUESTER:requester-1",
+      amount: 8_000,
+      jobId: job.id,
+      memo: "Refund Secured Amount",
+    });
+    const second = await repoA.appendLedgerEntry({
+      at: AT,
+      from: `SECURED:${job.id}`,
+      to: "REQUESTER:requester-1",
+      amount: 2_000,
+      jobId: job.id,
+      memo: "Refund Secured Amount",
+    });
+    return {
+      jobId: job.id,
+      entryIds: [first.id, second.id],
+      intentId: intent.id,
+    };
+  }
+
+  it("两池并发 claim 同一 Job（Promise.all）恰好一个拿到键，占位只落一行", async () => {
     const payments = new FakePaymentGateway();
     const { jobId, entryId, intentId } = await seedPending(1, payments);
     // 分录先退满（落退款记录），claim 的「还有待派发分录」放行，才走到占位
@@ -3995,14 +4035,15 @@ describePg("claimJobRefundedNotice 与两进程并发派发（PG，#3298）", ()
       createdAt: AT,
     });
 
-    // 不依赖谁先到：恰好一个占到
+    // 不依赖谁先到：键由仓库在 claim 时从库内取（该 Job 最后一条分录
+    // id），两池算出的键相同，恰好一个拿到非 null
     const [a, b] = await Promise.all([
-      repoA.claimJobRefundedNotice(jobId, entryId),
-      repoB.claimJobRefundedNotice(jobId, entryId),
+      repoA.claimJobRefundedNotice(jobId),
+      repoB.claimJobRefundedNotice(jobId),
     ]);
-    expect([a, b].filter(Boolean)).toHaveLength(1);
-    // 落败的一方之后同键再 claim 也是 false；占位恰好一行
-    expect(await repoB.claimJobRefundedNotice(jobId, entryId)).toBe(false);
+    expect([a, b].filter((key) => key !== null)).toEqual([entryId]);
+    // 落败的一方之后再 claim 也是 null；占位恰好一行
+    expect(await repoB.claimJobRefundedNotice(jobId)).toBeNull();
     const rows = await poolA.query(
       "select job_id, last_entry_id from job_refunded_notices",
     );
@@ -4060,6 +4101,121 @@ describePg("claimJobRefundedNotice 与两进程并发派发（PG，#3298）", ()
     );
     const rows = await poolA.query("select job_id from job_refunded_notices");
     expect(rows.rows).toHaveLength(2);
+  });
+
+  it("错开窗口（A 取完 limit=1 窗口、发网关前 B 整轮跑完，A 再接着处理）同一 Job：恰好一条 jobRefunded，每条分录退款只落一笔、网关各调用一次", async () => {
+    // 顺序确定、不靠时序：A 取到只含第一条分录的窗口、读完本轮状态后，
+    // B 整轮退完两条分录并占位，A 再接着处理、claim。旧算法（调用方传本轮
+    // 最后一条分录作键）下 A 的键是第一条、B 的是第二条，必定两条通知；
+    // 新算法两边的键都是库里第二条分录，恰好一条
+    const payments = new FakePaymentGateway();
+    const seeded = await seedTwoEntries(payments);
+    const notifierA = new FakeNotifier();
+    const notifierB = new FakeNotifier();
+    const ruleB = refundDispatchRule({
+      repo: repoB,
+      payments,
+      notifier: notifierB,
+    });
+    // 卡点放在 A 的网关调用前，而不是 listPendingRefundEntries 返回前：
+    // A 在取窗口之后还会读本轮的资金来源、已拆退记录，若 B 在这之前跑完，
+    // A 按「PaymentIntent 剩余可退额」算出的金额和 B 用同一幂等键发的
+    // 那笔不同，网关拒绝重放、A 整条被挡、根本不 claim，测不到去重键。
+    // 卡在网关调用前：A 已按 B 跑之前的库状态备齐本轮数据，重放与 B 那笔
+    // 一致，落记录被 ON CONFLICT 吞掉，A 走完轮次、一定走到 claim
+    let bRan = false;
+    const paymentsA: FakePaymentGateway = Object.assign(
+      Object.create(payments) as FakePaymentGateway,
+      {
+        refund: async (...args: Parameters<FakePaymentGateway["refund"]>) => {
+          if (!bRan) {
+            bRan = true;
+            await ruleB(AT);
+          }
+          return payments.refund(...args);
+        },
+      },
+    );
+    const ruleA = refundDispatchRule({
+      repo: repoA,
+      payments: paymentsA,
+      notifier: notifierA,
+      limit: 1,
+    });
+
+    await ruleA(AT);
+    expect(bRan).toBe(true);
+
+    // 恰好一条 jobRefunded，收件人是 Requester 本人
+    const notices = [...notifierA.items, ...notifierB.items];
+    const refunds = notices
+      .filter((item) => item.event.kind === "jobRefunded")
+      .map(({ userId, event }) => ({ userId, event }));
+    expect(refunds).toEqual([
+      {
+        userId: "requester-1",
+        event: { kind: "jobRefunded", jobId: seeded.jobId },
+      },
+    ]);
+    // 退款只落一笔：每条分录恰好一行未作废的 gateway_refunds
+    const rows = await poolA.query(
+      "select ledger_entry_id from gateway_refunds where voided_at is null",
+    );
+    expect(rows.rows.map((row) => row.ledger_entry_id).sort()).toEqual(
+      [...seeded.entryIds].sort(),
+    );
+    // 每条分录的网关退款调用各 1 次：替身按幂等键重放，重放不记调用
+    expect(payments.refunds.map((call) => call.ledgerEntryId).sort()).toEqual(
+      [...seeded.entryIds].sort(),
+    );
+  });
+
+  it("A limit=1、B 默认两轮 Promise.all 并发派发同一 Job：恰好一条 jobRefunded，每条分录退款只落一笔、网关各调用一次", async () => {
+    // 两个进程共用同一网关替身：重放按幂等键拿到同一笔退款。旧算法下
+    // A 的键是本轮（第一条）分录、B 的是第二条，两边都能占位，同一 Job
+    // 收到两条通知；新算法两边的键都是库里第二条分录，恰好一条
+    const payments = new FakePaymentGateway();
+    const seeded = await seedTwoEntries(payments);
+    const notifierA = new FakeNotifier();
+    const notifierB = new FakeNotifier();
+    const ruleA = refundDispatchRule({
+      repo: repoA,
+      payments,
+      notifier: notifierA,
+      limit: 1,
+    });
+    const ruleB = refundDispatchRule({
+      repo: repoB,
+      payments,
+      notifier: notifierB,
+    });
+
+    // A 的 limit=1 要两轮才派完两条分录；两轮都让两个进程同时跑
+    await Promise.all([ruleA(AT), ruleB(AT)]);
+    await Promise.all([ruleA(AT), ruleB(AT)]);
+
+    // 恰好一条 jobRefunded，收件人是 Requester 本人
+    const notices = [...notifierA.items, ...notifierB.items];
+    const refunds = notices
+      .filter((item) => item.event.kind === "jobRefunded")
+      .map(({ userId, event }) => ({ userId, event }));
+    expect(refunds).toEqual([
+      {
+        userId: "requester-1",
+        event: { kind: "jobRefunded", jobId: seeded.jobId },
+      },
+    ]);
+    // 退款只落一笔：每条分录恰好一行未作废的 gateway_refunds
+    const rows = await poolA.query(
+      "select ledger_entry_id from gateway_refunds where voided_at is null",
+    );
+    expect(rows.rows.map((row) => row.ledger_entry_id).sort()).toEqual(
+      [...seeded.entryIds].sort(),
+    );
+    // 每条分录的网关退款调用各 1 次：替身按幂等键重放，重放不记调用
+    expect(payments.refunds.map((call) => call.ledgerEntryId).sort()).toEqual(
+      [...seeded.entryIds].sort(),
+    );
   });
 });
 
