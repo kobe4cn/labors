@@ -651,6 +651,59 @@ describe("loadOperatorJobDetail 的事件记录（#2821）", () => {
     expect(JSON.stringify(detail)).not.toContain('"lat"');
     expect(JSON.stringify(detail)).not.toContain('"checkInLocation"');
   });
+
+  // #3325 第 7 项（3/4）：清理只删坐标、保留距离档（1/4 落库）。坐标
+  // 没了、档位还在的事件视图是新 kind——有档位 purgedBand、unavailable
+  // purged；checkedInAt / evidence 清理时不清，事件行照旧生成。
+  it("Check-in 与完工定位已清理但保留了距离档：事件视图是 purgedBand / purged，坐标与米数不进返回值", async () => {
+    const repo = new InMemoryRepository();
+    const job = await seedJob(repo, {
+      addressLat: -36.8485,
+      addressLng: 174.7633,
+    });
+    await grabJob(repo, job.id);
+    const [stored] = (await repo.listAssignments()).filter(
+      (a) => a.jobId === job.id,
+    );
+    // 清理后的形状：checkedInAt / evidence 还在，两处坐标都没了，档位
+    //（checkIn 有真实档位、evidence unavailable）由 1/4 清理时写入。
+    await repo.transitionAssignment(
+      {
+        ...stored,
+        status: "evidenceSubmitted",
+        checkedInAt: new Date("2027-01-08T20:05:00Z"),
+        checkInDistanceBand: "within500m",
+        evidence: {
+          photoRefs: ["done-1"],
+          note: { text: "All done.", lang: "en" },
+          submittedAt: new Date("2027-01-08T21:45:00Z"),
+        },
+        evidenceDistanceBand: "unavailable",
+      },
+      preconditionOf("grabbed", stored!),
+    );
+
+    const detail = await loadDetail(repo, job.id);
+
+    const checkInEvent = detail?.events.find(
+      (event): event is Extract<OperatorJobEvent, { kind: "checkIn" }> =>
+        event.kind === "checkIn",
+    );
+    const evidenceEvent = detail?.events.find(
+      (event): event is Extract<OperatorJobEvent, { kind: "evidence" }> =>
+        event.kind === "evidence",
+    );
+    expect(checkInEvent?.location).toEqual({
+      kind: "purgedBand",
+      band: "within500m",
+    });
+    expect(evidenceEvent?.location).toEqual({ kind: "purged" });
+    // 档位视图不带坐标，也没有按旧坐标算出的米数。
+    expect(JSON.stringify(detail)).not.toContain('"lat"');
+    expect(JSON.stringify(detail)).not.toContain('"lng"');
+    expect(JSON.stringify(detail)).not.toContain('"meters"');
+    expect(JSON.stringify(detail)).not.toContain('"checkInLocation"');
+  });
 });
 
 // #2824：取消事件走真实命令层（不用存储直写造数）——发布（plumbing）→

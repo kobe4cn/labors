@@ -979,6 +979,96 @@ describe("/operator/disputes/:assignmentId 渲染（en）", () => {
     expect(section.match(/>Location not provided</g)).toHaveLength(1);
   });
 
+  // #3325 第 7 项（3/4）：定位已按保留期清理的两种口径——有距离档显示
+  // 档位组合文案、unavailable 显示「定位已按保留期清理」；档位键没有
+  //（Worker 从未提供，或未清理）仍是「未提供定位」。断言按行切（<dt>
+  // 到行尾）：「定位已按保留期清理」是档位文案的子串，整页搜词分不出
+  // 两种口径；">文案<" 要求文本节点以文案开头，正好排除子串误配。
+  it("定位（#3337）：已清理显示距离档或「定位已按保留期清理」，从未提供仍是「未提供定位」（zh-CN）", () => {
+    const html = renderPage({
+      ...emptyData("zh-CN"),
+      locationCheck: {
+        checkIn: { kind: "purgedBand", band: "within500m" },
+        completion: { kind: "purged" },
+      },
+    });
+    expect(html.split(">定位</h2>").length - 1).toBe(1);
+    const section = sectionOf(html, "定位");
+    const rows = section.split("<dt").slice(1);
+    expect(rows).toHaveLength(2);
+    // 有距离档：到场签到行显示档位组合文案，不是「未提供定位」。
+    expect(rows[0]).toContain(">到场签到</dt>");
+    expect(rows[0]).toContain(">500 米内（定位已按保留期清理）<");
+    expect(rows[0]).not.toContain(">未提供定位<");
+    // unavailable：完工行只显示「定位已按保留期清理」，不带档位。
+    expect(rows[1]).toContain(">完工</dt>");
+    expect(rows[1]).toContain(">定位已按保留期清理<");
+    expect(rows[1]).not.toContain(">未提供定位<");
+    expect(rows[1]).not.toContain("500 米内");
+    // 没有坐标文本，也没有地图链接。
+    expect(section).not.toContain("<a ");
+    expect(section).not.toContain(", 174.");
+
+    // 档位键没有（completion 从未提供定位）：那一行回落「未提供定位」，
+    // 不误显示成「已按保留期清理」。
+    const never = renderPage({
+      ...emptyData("zh-CN"),
+      locationCheck: {
+        checkIn: { kind: "purgedBand", band: "beyond2km" },
+        completion: { kind: "noLocation" },
+      },
+    });
+    const neverSection = sectionOf(never, "定位");
+    const neverRows = neverSection.split("<dt").slice(1);
+    expect(neverRows).toHaveLength(2);
+    expect(neverRows[0]).toContain(">2 公里以上（定位已按保留期清理）<");
+    expect(neverRows[1]).toContain(">未提供定位<");
+    expect(neverRows[1]).not.toContain(">定位已按保留期清理<");
+  });
+
+  it("定位（#3337）：已清理显示距离档或「Location purged per retention policy」，从未提供仍是「Location not provided」（en）", () => {
+    const html = renderPage({
+      ...emptyData("en"),
+      locationCheck: {
+        checkIn: { kind: "purgedBand", band: "500mTo2km" },
+        completion: { kind: "purged" },
+      },
+    });
+    expect(html.split(">Location</h2>").length - 1).toBe(1);
+    const section = sectionOf(html, "Location");
+    const rows = section.split("<dt").slice(1);
+    expect(rows).toHaveLength(2);
+    expect(rows[0]).toContain(">Check-in</dt>");
+    expect(rows[0]).toContain(
+      ">500 m–2 km (location purged per retention policy)<",
+    );
+    expect(rows[0]).not.toContain(">Location not provided<");
+    expect(rows[1]).toContain(">Completion</dt>");
+    expect(rows[1]).toContain(">Location purged per retention policy<");
+    expect(rows[1]).not.toContain(">Location not provided<");
+    expect(rows[1]).not.toContain("500 m–2 km");
+    expect(section).not.toContain("<a ");
+    expect(section).not.toContain(", 174.");
+
+    const never = renderPage({
+      ...emptyData("en"),
+      locationCheck: {
+        checkIn: { kind: "purged" },
+        completion: { kind: "noLocation" },
+      },
+    });
+    const neverSection = sectionOf(never, "Location");
+    const neverRows = neverSection.split("<dt").slice(1);
+    expect(neverRows).toHaveLength(2);
+    expect(neverRows[0]).toContain(
+      ">Location purged per retention policy<",
+    );
+    expect(neverRows[1]).toContain(">Location not provided<");
+    expect(neverRows[1]).not.toContain(
+      ">Location purged per retention policy<",
+    );
+  });
+
   // 定位核对（#1902，ADR 0017）：两行各显示 loader 下发的距离与标记，
   // 判定本身在 app/core/location-check.test.ts 与
   // app/operator/dispute-evidence.test.ts，这里只断言渲染。
