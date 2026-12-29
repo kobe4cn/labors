@@ -24,6 +24,7 @@ import type {
   TopUpStatus,
 } from "../../ports";
 import { isDispatchableGuaranteePayout } from "../../guarantee-refund";
+import { JobPriceChangedError } from "../../marketplace/job-price-changed";
 import { refundEntrySource } from "../../ports";
 import type { SavedPaymentMethod } from "../../ports/payments";
 import { PAYMENT_FEE_ACCOUNT } from "../../payment-fee";
@@ -515,6 +516,27 @@ export class InMemoryJobStore extends InMemoryCategoryStore implements JobReposi
   }
 
   async savePendingTopUp(topUp: NewTopUp): Promise<TopUp> {
+    // 并发改价比价（#3316，对齐 PG 的事务 + 行锁）：带 expectedJobPrice
+    // 时当前价与它不同，抛 JobPriceChangedError——不新建也不沿用。只比
+    // 价格不比状态：加价与 Grab 并发时价格没变、差额不会错，照旧留下
+    // pending（#482，#2041），到账时 confirmTopUp 再按 Job 状态退回
+    //（#2040）。检查与写入之间不能 await（同下方注释），比价通过后到
+    // 写入之间价格不会再变。
+    if (
+      topUp.kind === "price_change" &&
+      topUp.expectedJobPrice !== undefined
+    ) {
+      const job = this.jobs.get(topUp.jobId);
+      if (job === undefined || job.price !== topUp.expectedJobPrice) {
+        // Job 取不到时没有可报告的当前价，按 0 记（同调用方拿到的
+        // recordedPrice 只用于展示）。
+        throw new JobPriceChangedError(
+          topUp.jobId,
+          topUp.expectedJobPrice,
+          job?.price ?? 0,
+        );
+      }
+    }
     // 检查与写入之间不能 await（同 saveJobAwaitingPayment）：并发的第二
     // 次新建会看到已登记的槽位而沿用，不会建出第二笔 pending（对齐 PG
     // 撞部分唯一索引后读回先落库那笔）。

@@ -580,8 +580,20 @@ export interface JobCommands {
    * 已取消 / 不存在 / 别人的 Job、已提交凭证（evidenceSubmitted）及
    * 之后的 Assignment 状态抛错；与 Grab、完工提交等并发时只有一方
    * 成功。
+   *
+   * expectedPrice（#3316，同 changeJobPrice 的口径）是调用方确认取消时
+   * 看到的旧价格：重读到的 job.price 与它不同说明确认之后价格已被并发
+   * 请求改过（#3296：路由比较 cancelPrice 通过后、这里读价前被降价，
+   * 取消按新价退款会让确认框按旧价显示的金额与实际不符），按并发修改
+   * 抛 JobPriceChangedError——不读账本、不退款、状态不变。放在归属检查
+   * 之后、grabbed / open 分派之前：Grab 后、No-show 后取消同样受它
+   * 约束。不传时行为不变。
    */
-  cancelJob(requesterId: string, jobId: string): Promise<Job>;
+  cancelJob(
+    requesterId: string,
+    jobId: string,
+    expectedPrice?: Cents,
+  ): Promise<Job>;
   /**
    * 该 Job 的 Requester 把已判 No-show 的单重新放出（#2658，ADR 0022）：
    * Job 回 open 并写 reopenedAt = now，价格不变、Service Fee 不退、账本
@@ -941,6 +953,11 @@ export function createJobCommands(ctx: MarketplaceContext): JobCommands {
       amount,
       fee,
       paymentFee,
+      // 并发改价条件（#3316）：changeJobPrice 的 expectedPrice 比较通过
+      // 后、写 Top-up 前价格仍可能被并发改掉，Repository 按写入时的
+      // 价格再比一次，不符抛 JobPriceChangedError、不落 Top-up（不留
+      // 旧差额的 pending 补付）。
+      expectedJobPrice: job.price,
     });
     // savePendingTopUp 已有 pending 时原样返回那一笔：价格或差额对不上
     // 就不能沿用（差额过期的那笔到账也会被退回），拒绝而不是另开付款。
@@ -1745,7 +1762,7 @@ export function createJobCommands(ctx: MarketplaceContext): JobCommands {
       return repo.listOpenJobs();
     },
 
-    async cancelJob(requesterId, jobId) {
+    async cancelJob(requesterId, jobId, expectedPrice) {
       const job = await repo.getJob(jobId);
       if (job === undefined) {
         throw new Error(`job ${jobId} not found`);
@@ -1754,6 +1771,13 @@ export function createJobCommands(ctx: MarketplaceContext): JobCommands {
         throw new Error(
           `job ${jobId} in status ${job.status} cannot be cancelled by requester ${requesterId}`,
         );
+      }
+      // 并发落败（#3316，同 changeJobPrice）：调用方确认取消时的旧价与
+      // 重读到的价格不同时按并发修改拒绝——取消按新价退款会让确认框按
+      // 旧价显示的金额与实际不符（#3296）。放在分派之前：Grab 后、
+      // No-show 后取消同样受约束；不读账本、不退款、状态不变。
+      if (expectedPrice !== undefined && job.price !== expectedPrice) {
+        throw new JobPriceChangedError(jobId, expectedPrice, job.price);
       }
       if (job.status === "grabbed") {
         // Grab 后取消（#19）：Assignment 转 withdrawn、不写 abandonedAt

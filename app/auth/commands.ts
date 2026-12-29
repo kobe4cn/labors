@@ -402,9 +402,15 @@ export interface Commands {
   abandonTopUp(jobId: string, opts?: OnBehalfOfOpts): Promise<void>;
   /**
    * Requester 在 Grab 前取消自己的 Job（#389）：整单退款记账；
-   * onBehalfOf 时以 Organization 名义（同上）。
+   * onBehalfOf 时以 Organization 名义（同上）。expectedPrice（#3316，
+   * 同 changeJobPrice 的透传）是页面确认取消时的旧价，原样透传给 Core
+   * 第 3 参，并发落败时 Core 抛 JobPriceChangedError（原样上抛，路由
+   * 映射 409）。
    */
-  cancelJob(jobId: string, opts?: OnBehalfOfOpts): Promise<Job>;
+  cancelJob(
+    jobId: string,
+    opts?: OnBehalfOfOpts & { expectedPrice?: Cents },
+  ): Promise<Job>;
   /**
    * Requester 把已判 No-show、还停在 grabbed 的 Job 重新放出（#2660，
    * ADR 0022）：Job 回 open 并写 reopenedAt，No-show 行与账本都原样
@@ -2003,7 +2009,13 @@ export function commandsFor(
     },
     async cancelJob(jobId, opts) {
       denyIfNot("requester");
-      return marketplace.cancelJob(await requesterIdFor(opts), jobId);
+      // 页面确认时的旧价（#3316）：原样透传给 Core 第 3 参，并发落败时
+      // Core 抛 JobPriceChangedError（原样上抛，路由映射 409）。
+      return marketplace.cancelJob(
+        await requesterIdFor(opts),
+        jobId,
+        opts?.expectedPrice,
+      );
     },
     async reopenAfterNoShow(jobId, opts, newEnd) {
       denyIfNot("requester");

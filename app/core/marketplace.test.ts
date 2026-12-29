@@ -5233,6 +5233,62 @@ describe("cancelJob：Grab 前取消并整单退款（#389）", () => {
     expect(after.get("REQUESTER:r1")).toBe(0);
   });
 
+  // #3316：路由比较 cancelPrice 通过后、Core 读价前被并发降价，取消按
+  // 新价退款会让确认框按旧价显示的金额与实际不符（#3296）。expectedPrice
+  // 与重读到的 job.price 不同就按并发修改拒绝，去掉比较这个用例变红。
+  it("expectedPrice 与当前价不符（读价前被并发降价）：抛 JobPriceChangedError，不退款、账本与状态不变（#3316）", async () => {
+    const { marketplace, repo } = await setup();
+    const job = await marketplace.publishJob({
+      ...publishInput("r1"),
+      categoryId: "plumbing",
+    });
+    // 并发方先赢：100 → 60（零费率，账本只多退款分录）。
+    await marketplace.changeJobPrice("r1", job.id, 6_000);
+    const ledgerBefore = (await repo.listLedgerEntries()).length;
+
+    const rejection = await marketplace
+      .cancelJob("r1", job.id, 10_000)
+      .then(
+        () => {
+          throw new Error("expected the stale-price cancel to be rejected");
+        },
+        (error: unknown) => error,
+      );
+    expect(isJobPriceChangedError(rejection)).toBe(true);
+    if (isJobPriceChangedError(rejection)) {
+      expect(rejection.jobId).toBe(job.id);
+      expect(rejection.expectedPrice).toBe(10_000);
+      expect(rejection.recordedPrice).toBe(6_000);
+    }
+    // 拒绝路径什么都不写：价格留在并发方写的 60，状态仍 open，账本只有
+    // 并发降价自己的分录，没有取消的退款分录。
+    expect(await marketplace.getJob(job.id)).toMatchObject({
+      status: "open",
+      price: 6_000,
+    });
+    expect(await repo.listLedgerEntries()).toHaveLength(ledgerBefore);
+  });
+
+  it("expectedPrice 与当前价一致：照常取消并整单退款（#3316）", async () => {
+    const { marketplace, clock } = await setup();
+    const job = await marketplace.publishJob({
+      ...publishInput("r1"),
+      categoryId: "plumbing",
+    });
+
+    clock.advance(60_000);
+    const cancelled = await marketplace.cancelJob("r1", job.id, 10_000);
+
+    expect(cancelled.status).toBe("cancelled");
+    const entries = await marketplace.getLedger();
+    expect(
+      entries.filter((e) => e.memo === "Refund Secured Amount"),
+    ).toHaveLength(1);
+    expect(
+      entries.filter((e) => e.memo === "Refund Service Fee"),
+    ).toHaveLength(1);
+  });
+
   it("零费率的 Job：Service Fee 净额为 0，只追加 Secured Amount 一笔退款", async () => {
     const { marketplace } = await setup();
     const job = await marketplace.publishJob(publishInput("r1"));
@@ -10545,6 +10601,59 @@ describe("changeJobPrice：Grab 前改价（#390）", () => {
     expect(result.kind).toBe("topUpPending");
     expect(await topUpsOf(repo, awaiting.id)).toHaveLength(1);
     expect((await marketplace.getJob(awaiting.id))?.price).toBe(12_000);
+  });
+
+  // #3316：加价通过 expectedPrice 比较后、savePendingTopUp 写补付前价格
+  // 仍可能被并发改掉，Repository 按 expectedJobPrice 再比一次——去掉
+  // 传递（或去掉 Repository 的比价）这个用例变红，会留下旧差额的
+  // pending 补付（到账后按 #2066 全额退回，无资金错误，但多一轮退款）。
+  it("加价通过 expectedPrice 比较后、savePendingTopUp 写补付前被并发降价：抛 JobPriceChangedError，不留 pending Top-up、未建 PaymentIntent（#3316）", async () => {
+    const { marketplace, repo, payments } = await setup({
+      instantPayment: false,
+    });
+    const awaiting = await marketplace.publishJob({
+      ...publishInput("r1"),
+      price: 12_000,
+    });
+    await marketplace.confirmJobPayment(awaiting.id);
+    const ledgerBefore = (await repo.listLedgerEntries()).length;
+    const original = repo.savePendingTopUp.bind(repo);
+    // 注入点在 repo.savePendingTopUp（Core 的 expectedPrice 比较已通过）：
+    // 先还原，让并发降价（60）先赢，再调原方法——带 expectedJobPrice
+    // 写入时价格已变，Repository 拒绝。不还原会把并发降价也弄成递归。
+    repo.savePendingTopUp = async (...args: Parameters<typeof original>) => {
+      repo.savePendingTopUp = original;
+      await marketplace.changeJobPrice("r1", awaiting.id, 6_000);
+      return original(...args);
+    };
+    try {
+      const rejection = await marketplace
+        .changeJobPrice("r1", awaiting.id, 13_000, undefined, 12_000)
+        .then(
+          () => {
+            throw new Error("expected the stale-price top-up to be rejected");
+          },
+          (error: unknown) => error,
+        );
+      expect(isJobPriceChangedError(rejection)).toBe(true);
+      if (isJobPriceChangedError(rejection)) {
+        expect(rejection.jobId).toBe(awaiting.id);
+        expect(rejection.expectedPrice).toBe(12_000);
+        expect(rejection.recordedPrice).toBe(6_000);
+      }
+    } finally {
+      repo.savePendingTopUp = original;
+    }
+    // 落败方不动数据：价格是并发方写的 60，没有 pending 的 price_change
+    // Top-up、网关没建 PaymentIntent，账本只多并发降价自己的退款分录。
+    expect((await marketplace.getJob(awaiting.id))?.price).toBe(6_000);
+    expect(await topUpsOf(repo, awaiting.id)).toEqual([]);
+    expect(topUpIntents(payments)).toEqual([]);
+    const added = (await repo.listLedgerEntries()).slice(ledgerBefore);
+    expect(added.length).toBeGreaterThan(0);
+    expect(
+      added.every((entry) => entry.memo.startsWith("Refund")),
+    ).toBe(true);
   });
 
   it("带 expectedPrice 的正常降价（与当前价一致）：照旧立即生效（#3201）", async () => {
