@@ -1208,20 +1208,38 @@ describe("/operator/disputes/warranty/:claimId action：提交裁决", () => {
     expect((await disputeOf(claimId))?.submittedAt).toBeUndefined();
   });
 
-  it("金额 0、-1、120.01（种子 Job 价格 12000，上限 120.00）：400 金额字段错误，不落库", async () => {
+  it("金额 0、-1、120.01（种子 Job 价格 12000，上限 120.00）：400 金额字段错误，不落库；超上限的报错带剩余额度（#3320）", async () => {
     const { route } = await loadRoute();
     const { claimId } = await seedWarrantyDispute();
     const cookie = await createOperator("operator-2", "+64210000005", "general");
 
-    for (const amount of ["0", "-1", "120.01"]) {
+    // 0 与负数在格式校验（> 0）就被挡：不带剩余额度
+    for (const amount of ["0", "-1"]) {
       const response = await route.action(
         actionArgs(claimId, verdictForm({ amount }), { Cookie: cookie }),
       );
       expect((response as { init?: ResponseInit }).init?.status).toBe(400);
       expect(response).toMatchObject({ data: { error: "amount" } });
+      expect(
+        (response as { data?: { remainingCents?: unknown } }).data
+          ?.remainingCents,
+      ).toBeUndefined();
     }
     expect((await disputeOf(claimId))?.submittedAt).toBeUndefined();
     expect(await auditRows()).toHaveLength(0);
+
+    // 120.01 超上限：累计检查挡下，同一个 400 金额错误但带剩余额度
+    // 120.00（#3320，与格式错误同一个字段错误、不同文案）
+    const overCap = await route.action(
+      actionArgs(claimId, verdictForm({ amount: "120.01" }), {
+        Cookie: cookie,
+      }),
+    );
+    expect((overCap as { init?: ResponseInit }).init?.status).toBe(400);
+    expect(overCap).toMatchObject({
+      data: { error: "amount", remainingCents: 12_000 },
+    });
+    expect((await disputeOf(claimId))?.submittedAt).toBeUndefined();
   });
 
   it("金额恰为上限 120.00：成功，amountCents=12000", async () => {
@@ -1248,7 +1266,10 @@ describe("/operator/disputes/warranty/:claimId action：提交裁决", () => {
     );
 
     expect((response as { init?: ResponseInit }).init?.status).toBe(400);
-    expect(response).toMatchObject({ data: { error: "amount" } });
+    // 报错带剩余额度（#3320）：120.00 − 已出资返修费 30.00 = 90.00
+    expect(response).toMatchObject({
+      data: { error: "amount", remainingCents: 9_000 },
+    });
     // 裁决未落库：Dispute 还没有提交人、种类与金额
     const record = await disputeOf(claimId);
     expect(record?.submittedAt).toBeUndefined();

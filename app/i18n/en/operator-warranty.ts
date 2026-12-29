@@ -145,6 +145,8 @@ export default {
   "operator.warranty.dispute.verdict.form.saving": "Submitting",
   "operator.warranty.dispute.verdict.form.error.amount":
     "Enter a refund amount above NZ$0 and no more than the remaining Guarantee allowance for this job (refunds already paid and repair fees are deducted).",
+  "operator.warranty.dispute.verdict.form.error.amountOverCap":
+    "The refund amount exceeds the remaining Guarantee allowance of {amount} for this job. Enter a smaller amount and submit again.",
   "operator.warranty.dispute.verdict.form.error.kind":
     "Choose one of the ruling options.",
   "operator.warranty.dispute.verdict.form.error.conflict":

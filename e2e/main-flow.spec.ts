@@ -28774,8 +28774,9 @@ test.describe.serial("主链路", () => {
           [claim.id],
         )
       ).rows;
+    // 超额报错文案带剩余额度金额（#3320）：剩余 100 − 30 = 70。
     const remainingError =
-      "Enter a refund amount above NZ$0 and no more than the remaining Guarantee allowance for this job (refunds already paid and repair fees are deducted).";
+      "The refund amount exceeds the remaining Guarantee allowance of NZ$70.00 for this job. Enter a smaller amount and submit again.";
 
     const generalPhone = "+64210000222";
     const generalOperator = await repo.createUser({
@@ -28799,7 +28800,8 @@ test.describe.serial("主链路", () => {
       await expect(cell(verdictRows, "Status")).toHaveText(/^Not ruled$/);
 
       // 1. 退款 70.01（剩余额度 100 − 30 = 70）：POST 回 400，金额字段出
-      //    剩余额度文案、aria-invalid，裁决区仍 Not ruled，库里未落裁决。
+      //    带剩余额度金额的超额文案、aria-invalid，裁决区仍 Not ruled，
+      //    库里未落裁决。
       const form = general.getByTestId("warranty-verdict-form");
       await form.getByRole("radio", { name: "Refund" }).check();
       const amount = form.getByRole("textbox", { name: "Refund amount (NZD)" });
@@ -28818,8 +28820,8 @@ test.describe.serial("主链路", () => {
         { verdict_kind: null, resolved_at: null },
       ]);
 
-      // zh-CN：同样 70.01，错误文案说「本单剩余 Guarantee 额度」，说明
-      // 行含「剩余的 Guarantee 额度」。看完切回 en。
+      // zh-CN：同样 70.01，超额错误文案含剩余额度 NZ$70.00；说明行仍含
+      // 「剩余的 Guarantee 额度」。看完切回 en。
       await switchLang(general, "zh-CN", evidenceUrl);
       const zhForm = general.getByTestId("warranty-verdict-form");
       await zhForm.getByRole("radio", { name: "退款" }).check();
@@ -28827,7 +28829,7 @@ test.describe.serial("主链路", () => {
       await zhForm.getByRole("button", { name: "提交裁决" }).click();
       await expect(
         zhForm.getByText(
-          "退款金额请填大于 NZ$0、且不超过本单剩余 Guarantee 额度（已扣除已赔付与返修费）的数字。",
+          "退款金额超过本单剩余 Guarantee 额度 NZ$70.00，请改小后重新提交。",
           { exact: true },
         ),
       ).toBeVisible();
