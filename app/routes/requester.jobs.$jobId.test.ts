@@ -13935,6 +13935,99 @@ describe("/requester/jobs/:jobId action：Organization 的单（Member 以 onBeh
     return commitLogin(new Request("http://x/"), "requester-2");
   }
 
+  // #3421：详情页下发加价权限标志 canIncreasePrice，与服务端命令层的
+  // paymentLimitFor 同一条规则（canPublishOnBehalf：判 paymentLimitCents
+  // 键在不在，额度为 0 也是已授权）。个人单 access.member 为 undefined，
+  // 一律 true。页面与 .data 请求走同一 loader，同一标志都要测。删掉
+  // loader 里的字段或把键判断改成真值判断，这里的用例会红。
+  // 「额度为 0 也算已授权」的行造不进存储（setter 与 PG 的 CHECK 都拒
+  // 非正数），由 canPublishOnBehalf 的单测锁住（organization.test.ts）。
+  it("admin 打开本企业 open 单：canIncreasePrice true（页面与 .data 请求）", async () => {
+    for (const suffix of ["", ".data"] as const) {
+      resetWorkerRouteState();
+      const { requesterJobDetail, marketplace, commitLogin } =
+        await loadRoutes();
+      const { job } = await seedOrgOpenJob(marketplace);
+      const cookie = await commitLogin(new Request("http://x/"), "requester-1");
+
+      const data = (await requesterJobDetail.loader(
+        getDetailLoaderArgs(
+          job.id,
+          { Cookie: cookie },
+          `http://x/requester/jobs/${job.id}${suffix}`,
+        ),
+      )) as { status: string; canIncreasePrice: boolean };
+
+      expect(data.status, suffix).toBe("open");
+      expect(data.canIncreasePrice, suffix).toBe(true);
+    }
+  });
+
+  it("无额度 Member（无 paymentLimitCents 键）打开本企业 open 单：canIncreasePrice false（页面与 .data 请求）", async () => {
+    for (const suffix of ["", ".data"] as const) {
+      resetWorkerRouteState();
+      const { requesterJobDetail, marketplace, commitLogin } =
+        await loadRoutes();
+      const { job } = await seedOrgOpenJob(marketplace);
+      const cookie = await memberCookie(commitLogin);
+
+      const data = (await requesterJobDetail.loader(
+        getDetailLoaderArgs(
+          job.id,
+          { Cookie: cookie },
+          `http://x/requester/jobs/${job.id}${suffix}`,
+        ),
+      )) as { status: string; canIncreasePrice: boolean };
+
+      expect(data.status, suffix).toBe("open");
+      expect(data.canIncreasePrice, suffix).toBe(false);
+    }
+  });
+
+  it("有额度的 Member 打开本企业 open 单：canIncreasePrice true（页面与 .data 请求）", async () => {
+    for (const suffix of ["", ".data"] as const) {
+      resetWorkerRouteState();
+      const { requesterJobDetail, marketplace, commitLogin } =
+        await loadRoutes();
+      const { org, job } = await seedOrgOpenJob(marketplace);
+      await workerRouteState
+        .repo!.setOrganizationMemberPaymentLimit(org.id, "requester-2", 20000);
+      const cookie = await memberCookie(commitLogin);
+
+      const data = (await requesterJobDetail.loader(
+        getDetailLoaderArgs(
+          job.id,
+          { Cookie: cookie },
+          `http://x/requester/jobs/${job.id}${suffix}`,
+        ),
+      )) as { status: string; canIncreasePrice: boolean };
+
+      expect(data.status, suffix).toBe("open");
+      expect(data.canIncreasePrice, suffix).toBe(true);
+    }
+  });
+
+  it("个人单（requester-1 自己的 open 单）：canIncreasePrice true（不误伤个人 Requester，页面与 .data 请求）", async () => {
+    for (const suffix of ["", ".data"] as const) {
+      resetWorkerRouteState();
+      const { requesterJobDetail, commitLogin } = await loadRoutes();
+      await seedWorkerRouteUsers(workerRouteState.repo!);
+      const job = await seedOpenJob(workerRouteState.repo!);
+      const cookie = await commitLogin(new Request("http://x/"), "requester-1");
+
+      const data = (await requesterJobDetail.loader(
+        getDetailLoaderArgs(
+          job.id,
+          { Cookie: cookie },
+          `http://x/requester/jobs/${job.id}${suffix}`,
+        ),
+      )) as { status: string; canIncreasePrice: boolean };
+
+      expect(data.status, suffix).toBe("open");
+      expect(data.canIncreasePrice, suffix).toBe(true);
+    }
+  });
+
   it("Member 改价：302 回本页，价格更新、账本记两笔退款差额（onBehalfOf）", async () => {
     const { requesterJobDetail, marketplace, commitLogin } = await loadRoutes();
     const { job } = await seedOrgOpenJob(marketplace);
