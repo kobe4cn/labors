@@ -1093,6 +1093,7 @@ export class PostgresWarrantyClaimStore implements WarrantyClaimStore {
       if (occupied + (verdict.amountCents ?? 0) > cap.limit) {
         throw new GuaranteeAmountError(
           `job ${cap.jobId} already paid ${occupied} cents; this payout would exceed the per-job cap ${cap.limit}`,
+          Math.max(0, cap.limit - occupied),
         );
       }
       const rows = await write(tx);

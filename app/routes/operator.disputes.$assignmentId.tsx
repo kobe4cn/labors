@@ -1589,12 +1589,12 @@ function PhotoList({ photos, alt }: { photos: PhotoView[]; alt: string }) {
  * 一行定位的核对结果（#1902，ADR 0017）：有精确坐标显示精确距离，超过
  * 500 米（500 米整不算）加 Location Mismatch 标记（徽章样式照 Requester
  * 验收区，#1901）；没有精确坐标显示按 suburb 中心点的估算、不判定。
- * 没有定位时本行的「未提供定位」已由上面的空位显示、连中心点都查不到
- *（unknown）时无可展示的距离——两者都不渲染这一行，不重复显示。精确
- * 距离文字与 Worker 弹窗、Requester 验收页共用 formatExactDistance
- *（米数满 1 km 换算成一位小数的公里，loader 已把米取整，#2847）。写法
- * 同 Requester 验收页的 AcceptanceDistanceRow（#1901），距离行不提对比
- * 点是什么。
+ * 坐标没了时上面那一行已经按口径显示了文字（「未提供定位」或已清理的
+ * 档位文案，#3325 第 7 项），本行不渲染；连中心点都查不到（unknown）
+ * 时没有可展示的距离，也不渲染。精确距离文字与 Worker 弹窗、Requester
+ * 验收页共用 formatExactDistance（米数满 1 km 换算成一位小数的公里，
+ * loader 已把米取整，#2847）。写法同 Requester 验收页的
+ * AcceptanceDistanceRow（#1901），距离行不提对比点是什么。
  */
 function CheckDistanceLine({
   lang,
@@ -1632,12 +1632,14 @@ function CheckDistanceLine({
 }
 
 /**
- * 定位区块的一行 <dt>/<dd>（#1523；#1902 加核对结果）：有定位显示坐标
- *（4 位小数，与照片水印同格式）、核对距离与「在地图中打开」链接；没有
- * 定位显示「未提供定位」。链接是普通 <a>、新标签页、noopener
- * noreferrer：目的地是站外的 Google Maps，不能用 <Link>（会被当成站内
- * 导航）。拼不出链接时只显示坐标。点击区按 MASTER.md 做 44px 高，下边
- * 的负外边距抵掉多出来的高度（写法同 Worker 详情页的地图链接）。
+ * 定位区块的一行 <dt>/<dd>（#1523；#1902 加核对结果；#3325 第 7 项加
+ * 已清理口径）：有定位显示坐标（4 位小数，与照片水印同格式）、核对距离
+ * 与「在地图中打开」链接；定位已按保留期清理时显示距离档文案或
+ * 「定位已按保留期清理」；Worker 从未提供定位才显示「未提供定位」。
+ * 链接是普通 <a>、新标签页、noopener noreferrer：目的地是站外的
+ * Google Maps，不能用 <Link>（会被当成站内导航）。拼不出链接时只显示
+ * 坐标。点击区按 MASTER.md 做 44px 高，下边的负外边距抵掉多出来的高度
+ *（写法同 Worker 详情页的地图链接）。
  */
 function LocationRow({
   label,
@@ -1652,12 +1654,23 @@ function LocationRow({
   check: LocationCheckView;
   lang: Lang;
 }) {
+  // 坐标没了时的文案（#3325 第 7 项）：清理过的按距离档分开——有档位
+  // 显示档位、unavailable 显示「定位已按保留期清理」；档位都没有
+  //（未清理或这相本来就没定位）才是「未提供定位」。
+  let purgedText: string | null = null;
+  if (point === null) {
+    if (check.kind === "purgedBand") {
+      purgedText = t(lang, `common.location.band.${check.band}`);
+    } else if (check.kind === "purged") {
+      purgedText = t(lang, "common.location.purged");
+    }
+  }
   return (
     <div className="flex flex-col">
       <dt className="text-muted-foreground">{label}</dt>
       <dd>
         {point === null ? (
-          <p>{none}</p>
+          <p>{purgedText ?? none}</p>
         ) : (
           <>
             <p className="tabular-nums">
@@ -2000,11 +2013,12 @@ export default function OperatorDisputeEvidencePage() {
         )}
       </Card>
 
-      {/* 定位区块（#1523，#40 决定 2；#1902 加核对结果）：Check-in 与
-          完工时的设备定位。有定位显示坐标、核对距离与「在地图中打开」
-          链接；没有定位（含已过保留期被清空，#462）显示「未提供定位」。
-          两行同在 <dl> 里，链接的可访问名相同，读屏软件靠同一组的标签
-          区分。 */}
+      {/* 定位区块（#1523，#40 决定 2；#1902 加核对结果；#3325 第 7 项
+          加已清理口径）：Check-in 与完工时的设备定位。有定位显示坐标、
+          核对距离与「在地图中打开」链接；已按保留期清理的显示距离档或
+          「定位已按保留期清理」，Worker 从未提供定位的显示「未提供
+          定位」。两行同在 <dl> 里，链接的可访问名相同，读屏软件靠同一
+          组的标签区分。 */}
       <Card>
         <CardTitle>
           {t(lang, "operator.disputeEvidence.section.location")}

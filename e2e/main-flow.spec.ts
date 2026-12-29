@@ -109,6 +109,10 @@ import { switchLang } from "./support/lang";
 import { login } from "./support/login";
 import { submitNativeForm } from "./support/native-form";
 import { clickNav } from "./support/navigation";
+import {
+  guaranteeColumnCents,
+  guaranteeReconCard,
+} from "./support/reconciliation";
 import { fullPageScreenshot } from "./support/screenshot";
 import { postStripeWebhookEvent } from "./support/stripe-webhook";
 import {
@@ -16402,6 +16406,9 @@ test.describe.serial("主链路", () => {
     await expect(
       page.getByText("Location not provided", { exact: true }),
     ).toHaveCount(0);
+    // 定位没清理过（#3325 第 7 项，4/4）：水印仍是「未提供定位」（上面
+    // 已逐字断言），验收卡上不出现距离档或「定位已按保留期清理」。
+    await expect(page.getByText(/purged per retention policy/)).toHaveCount(0);
 
     // 验收区布局（#407）：sm（≥640）以上前后两栏并排——左栏开工前、
     // 右栏完工后，上边缘对齐；窄屏（390）时完工后一栏排到开工前下方。
@@ -16482,6 +16489,16 @@ test.describe.serial("主链路", () => {
     await expect(
       page.getByText(/ m away| km away|estimated by suburb/),
     ).toHaveCount(0);
+    // 只读块的照片水印与验收卡同一口径（#3325 第 7 项，4/4）：没清理过
+    // 的单仍是「拍摄时间 · Location not provided」，不出现距离档或「定位
+    // 已按保留期清理」。
+    const readonlyWatermarks = page.locator('main img[src^="/photos/"] + p');
+    await expect(readonlyWatermarks).toHaveCount(3);
+    await expect(readonlyWatermarks).toHaveText([
+      ...checkInTimes,
+      ...evidenceTimes,
+    ].map((at) => `${formatDateTime(at, "en")} · Location not provided`));
+    await expect(page.getByText(/purged per retention policy/)).toHaveCount(0);
     await expect(
       page.getByRole("button", { name: "Confirm acceptance" }),
     ).toHaveCount(0);
@@ -17894,6 +17911,114 @@ test.describe.serial("主链路", () => {
     await switchLang(page, "en", `/operator/disputes/${disputeAssignmentId}`);
   });
 
+  // #3337（#3325 第 7 项 3/4，票面 Browser check）：定位按保留期清理后，
+  // Operator 的 Dispute 证据页「定位」一节和工单详情的事件记录按距离档
+  // 显示。同一张 disputed 单先把两相坐标与距离档都置空（Worker 从未提供
+  // 定位）：两页都是「未提供定位」；再写 check_in_distance_band =
+  // within500m、evidence_distance_band = unavailable（清理后的样子）：
+  // Check-in 显示「500 米内（定位已按保留期清理）」、完工显示「定位已按
+  // 保留期清理」，不再出现「未提供定位」，.data 里不出 lat / lng（ADR
+  // 0017）。改库前记下原值，finally 里还原，并切回 en，不漏给后面的用例。
+  test("定位已按保留期清理：Dispute 证据页与工单详情显示距离档或「定位已按保留期清理」，从未提供仍是「未提供定位」（#3337）", async () => {
+    const page = operatorPage!;
+    const cols =
+      "check_in_lat, check_in_lng, check_in_accuracy_m, check_in_located_at, evidence_lat, evidence_lng, evidence_accuracy_m, evidence_located_at, check_in_distance_band, evidence_distance_band";
+    const { rows: saved } = await pool.query<Record<string, unknown>>(
+      `select ${cols} from assignments where id = $1`,
+      [disputeAssignmentId],
+    );
+    expect(saved).toHaveLength(1);
+    const setBands = (checkIn: string | null, evidence: string | null) =>
+      pool.query(
+        `update assignments set check_in_lat = null, check_in_lng = null,
+           check_in_accuracy_m = null, check_in_located_at = null,
+           evidence_lat = null, evidence_lng = null,
+           evidence_accuracy_m = null, evidence_located_at = null,
+           check_in_distance_band = $2, evidence_distance_band = $3
+         where id = $1`,
+        [disputeAssignmentId, checkIn, evidence],
+      );
+    const evidencePath = `/operator/disputes/${disputeAssignmentId}`;
+    const jobPath = `/operator/jobs/${disputeJobId}`;
+    const locationRows = () => rowsOf(cardOf(page, "定位"));
+    const eventsCard = () => cardOf(page, "事件记录");
+    const checkInRow = () =>
+      eventsCard().getByRole("row").filter({ hasText: "到场签到" });
+
+    try {
+      // 1. 从未提供定位（坐标与距离档都为空）：两页都是「未提供定位」。
+      await setBands(null, null);
+      await switchLang(page, "zh-CN", evidencePath);
+      await expect(cell(locationRows(), "到场签到")).toHaveText("未提供定位");
+      await expect(cell(locationRows(), "完工")).toHaveText("未提供定位");
+
+      await page.goto(jobPath);
+      await expect(checkInRow()).toHaveCount(1);
+      await expect(checkInRow().getByRole("cell").last()).toHaveText(
+        "未提供定位",
+      );
+      await expect(
+        eventsCard().getByRole("cell", { name: "定位已按保留期清理" }),
+      ).toHaveCount(0);
+
+      // 2. 清理后保留距离档：within500m / unavailable。
+      await setBands("within500m", "unavailable");
+      await page.goto(evidencePath);
+      await expect(cell(locationRows(), "到场签到")).toHaveText(
+        "500 米内（定位已按保留期清理）",
+      );
+      await expect(cell(locationRows(), "完工")).toHaveText(
+        "定位已按保留期清理",
+      );
+      await expect(
+        cardOf(page, "定位").getByText("未提供定位"),
+      ).toHaveCount(0);
+
+      await page.goto(jobPath);
+      await expect(checkInRow().getByRole("cell").last()).toHaveText(
+        "500 米内（定位已按保留期清理）",
+      );
+      await expect(
+        eventsCard().getByRole("cell", {
+          name: "定位已按保留期清理",
+          exact: true,
+        }),
+      ).toHaveCount(1);
+      await expect(eventsCard().getByText("未提供定位")).toHaveCount(0);
+
+      // ADR 0017：两页的 .data 里没有坐标字段。
+      for (const path of [evidencePath, jobPath]) {
+        const res = await page.request.get(`${path}.data`);
+        expect(res.status()).toBe(200);
+        expect(await res.text()).not.toMatch(/"(lat|lng)"/);
+      }
+    } finally {
+      const s = saved[0]!;
+      await pool.query(
+        `update assignments set check_in_lat = $2, check_in_lng = $3,
+           check_in_accuracy_m = $4, check_in_located_at = $5,
+           evidence_lat = $6, evidence_lng = $7, evidence_accuracy_m = $8,
+           evidence_located_at = $9, check_in_distance_band = $10,
+           evidence_distance_band = $11
+         where id = $1`,
+        [
+          disputeAssignmentId,
+          s.check_in_lat,
+          s.check_in_lng,
+          s.check_in_accuracy_m,
+          s.check_in_located_at,
+          s.evidence_lat,
+          s.evidence_lng,
+          s.evidence_accuracy_m,
+          s.evidence_located_at,
+          s.check_in_distance_band,
+          s.evidence_distance_band,
+        ],
+      );
+      await switchLang(page, "en", evidencePath);
+    }
+  });
+
   // #824（票面 Browser check 1）：两次打回自动进入的 Dispute 没有 Dispute
   // 记录，Requester 详情页显示「等待 Operator 裁决」；等待裁决期间页面
   // 上没有「确认」也没有「交 Operator 终裁」（h2 的 accessible 名用
@@ -19285,12 +19410,14 @@ test.describe.serial("主链路", () => {
     }
     await expect(page.getByText("Difference found")).toHaveCount(0);
 
-    // #3039（票面 Browser check）：Guarantee 组在差异表下面多一行「Paid to
-    // requesters」，金额等于库里 GUARANTEE → REQUESTER:* 分录合计（#334
-    // 的夹具记过一条；e2e 共用一个库，前面的 spec 也可能记过，按库里实际
-    // 分录算，不写死）。这一行只是展示：组内差异仍是 0、卡片不标红（上面
-    // 的循环已断言没有「Difference found」，这里再断言卡片没有红边框）。
-    // 切到中文后同一行显示「已赔付给发单方」。
+    // #3335 之二（票面 Browser check）：Guarantee 组在差异表下面有两列
+    // 「Refunded / Processing or failed」（#3039 的已赔付合计按退款状态
+    // 拆开），两列之和等于库里 GUARANTEE → REQUESTER:* 分录合计（e2e 共用
+    // 一个库，前面的 spec 也可能记过，按库里实际分录算，不写死；#334 的
+    // 存量夹具与后面 #3058 的未登记 failed 都在里面，两列各自的绝对值
+    // 不写死）。这两行只是展示：组内差异仍是 0、卡片不标红（上面的循环
+    // 已断言没有「Difference found」，这里再断言卡片没有红边框）。切到
+    // 中文后同两行显示「已退成功 / 处理中 / 失败」。
     const paidToRequesters = (await repo.listLedgerEntries())
       .filter(
         (entry) =>
@@ -19303,25 +19430,20 @@ test.describe.serial("主链路", () => {
     await expect(
       guaranteeCard.getByRole("table").locator("tbody tr td").last(),
     ).toHaveText(formatNzd(0, "en"));
-    const paidRow = guaranteeCard.locator("dl:not(ul.md\\:hidden dl)");
-    await expect(paidRow).toHaveCount(1);
-    await expect(paidRow.locator("dt")).toHaveText("Paid to requesters");
-    await expect(paidRow.locator("dd")).toHaveText(
-      formatNzd(paidToRequesters, "en"),
-    );
+    const guaranteeEn = await guaranteeColumnCents(guaranteeCard, "en");
+    expect(guaranteeEn.refunded + guaranteeEn.pending).toBe(paidToRequesters);
+    // 原单行「Paid to requesters」不再出现（上面已断言卡唯一，#3335 之二）。
+    await expect(guaranteeCard.getByText("Paid to requesters")).toHaveCount(0);
     await switchLang(page, "zh-CN", "/operator/reconciliation");
-    const guaranteeCardZh = page.locator("main div.rounded-card").filter({
-      has: page.getByRole("heading", {
-        level: 2,
-        name: "Guarantee",
-        exact: true,
-      }),
-    });
-    await expect(guaranteeCardZh.locator("dl:not(ul.md\\:hidden dl) dt")).toHaveText("已赔付给发单方");
-    await expect(guaranteeCardZh.locator("dl:not(ul.md\\:hidden dl) dd")).toHaveText(
-      formatNzd(paidToRequesters, "zh-CN"),
-    );
+    const guaranteeCardZh = guaranteeReconCard(page);
+    await expect(guaranteeCardZh).toHaveCount(1);
     await expect(guaranteeCardZh).not.toHaveClass(/border-destructive/);
+    await expect(guaranteeCardZh.getByText("已赔付给发单方")).toHaveCount(0);
+    const guaranteeZh = await guaranteeColumnCents(guaranteeCardZh, "zh-CN");
+    expect(guaranteeZh.refunded + guaranteeZh.pending).toBe(paidToRequesters);
+    // 同一笔库，两种语言读到的两列一致。
+    expect(guaranteeZh.refunded).toBe(guaranteeEn.refunded);
+    expect(guaranteeZh.pending).toBe(guaranteeEn.pending);
     await switchLang(page, "en", "/operator/reconciliation");
     await expect(
       page.getByRole("heading", { level: 1, name: "Reconciliation" }),
@@ -28754,7 +28876,7 @@ test.describe.serial("主链路", () => {
   // Dispute。普通运营从 Dispute 列表进证据页：退款 70.01 → 400 金额错误
   //（中英文文案都说剩余额度）、裁决未落库；70.00 → 待财务确认；财务确认
   // 后结案、Claim guaranteed。
-  test("质保期 Dispute 退款裁决按剩余 Guarantee 额度校验：同 Job 已付返修费 30（Job NZ$100），普通运营提交 70.01 报金额错误、记录不变，70.00 进待财务确认，财务确认后结案、Claim guaranteed（#3121）", async ({
+  test("质保期 Dispute 退款裁决按剩余 Guarantee 额度校验：同 Job 已付返修费 30（Job NZ$100），普通运营提交 70.01 报金额错误、记录不变，70.00 进待财务确认，财务确认后结案、Claim guaranteed（#3121），发单方详情页额度用尽不出返修表单（#3320）", async ({
     browser,
   }) => {
     const claimWorker = await repo.createUser({
@@ -28799,8 +28921,9 @@ test.describe.serial("主链路", () => {
           [claim.id],
         )
       ).rows;
+    // 超额报错文案带剩余额度金额（#3320）：剩余 100 − 30 = 70。
     const remainingError =
-      "Enter a refund amount above NZ$0 and no more than the remaining Guarantee allowance for this job (refunds already paid and repair fees are deducted).";
+      "The refund amount exceeds the remaining Guarantee allowance of NZ$70.00 for this job. Enter a smaller amount and submit again.";
 
     const generalPhone = "+64210000222";
     const generalOperator = await repo.createUser({
@@ -28824,7 +28947,8 @@ test.describe.serial("主链路", () => {
       await expect(cell(verdictRows, "Status")).toHaveText(/^Not ruled$/);
 
       // 1. 退款 70.01（剩余额度 100 − 30 = 70）：POST 回 400，金额字段出
-      //    剩余额度文案、aria-invalid，裁决区仍 Not ruled，库里未落裁决。
+      //    带剩余额度金额的超额文案、aria-invalid，裁决区仍 Not ruled，
+      //    库里未落裁决。
       const form = general.getByTestId("warranty-verdict-form");
       await form.getByRole("radio", { name: "Refund" }).check();
       const amount = form.getByRole("textbox", { name: "Refund amount (NZD)" });
@@ -28843,8 +28967,8 @@ test.describe.serial("主链路", () => {
         { verdict_kind: null, resolved_at: null },
       ]);
 
-      // zh-CN：同样 70.01，错误文案说「本单剩余 Guarantee 额度」，说明
-      // 行含「剩余的 Guarantee 额度」。看完切回 en。
+      // zh-CN：同样 70.01，超额错误文案含剩余额度 NZ$70.00；说明行仍含
+      // 「剩余的 Guarantee 额度」。看完切回 en。
       await switchLang(general, "zh-CN", evidenceUrl);
       const zhForm = general.getByTestId("warranty-verdict-form");
       await zhForm.getByRole("radio", { name: "退款" }).check();
@@ -28852,7 +28976,7 @@ test.describe.serial("主链路", () => {
       await zhForm.getByRole("button", { name: "提交裁决" }).click();
       await expect(
         zhForm.getByText(
-          "退款金额请填大于 NZ$0、且不超过本单剩余 Guarantee 额度（已扣除已赔付与返修费）的数字。",
+          "退款金额超过本单剩余 Guarantee 额度 NZ$70.00，请改小后重新提交。",
           { exact: true },
         ),
       ).toBeVisible();
@@ -28926,6 +29050,37 @@ test.describe.serial("主链路", () => {
     await expect
       .poll(async () => (await facade.getForOperator(claim.id))?.claim.status)
       .toBe("guaranteed");
+
+    // 3b. #3320（票面 Browser check 1）：返修费 30 + 退款 70 = Job 价
+    //     NZ$100，本单 Guarantee 已赔满、仍在质保期内。requester-1 打开
+    //     详情页：质保卡唯一，没有「Request a Warranty Claim」按钮，出现
+    //     额度用尽说明，不出现「质保期已结束」文案。
+    const requester = requesterPage!;
+    const requesterJobUrl = `/requester/jobs/${job.id}`;
+    await requester.goto(requesterJobUrl);
+    if (requester.url().includes("/login")) {
+      await login(requester, REQUESTER_PHONE, requesterJobUrl);
+    }
+    await expect(requester).toHaveURL(requesterJobUrl);
+    const requesterWarrantyCard = requester
+      .getByRole("heading", { level: 2, name: "Warranty", exact: true })
+      .locator("..");
+    await expect(requesterWarrantyCard).toHaveCount(1);
+    await expect(
+      requesterWarrantyCard.getByTestId("requester-warranty-guarantee-exhausted"),
+    ).toHaveText(
+      "This job's Guarantee allowance is used up, so no new Warranty Claim can be requested.",
+    );
+    await expect(
+      requesterWarrantyCard.getByRole("button", {
+        name: "Request a Warranty Claim",
+      }),
+    ).toHaveCount(0);
+    await expect(
+      requesterWarrantyCard.getByText("The warranty period has ended.", {
+        exact: true,
+      }),
+    ).toHaveCount(0);
 
     // 4. #3239：财务从导航进「Audit log」页，这张 Claim 有提交、确认各一行：
     //    操作人分别是 general 运营与 operator-1（没显示名的账号显缩短 id，
@@ -33599,12 +33754,14 @@ test.describe.serial("主链路", () => {
     expect(await ledgerTotalsRowCents(totals, "Refunded to requester")).toBe(0);
     expect(await ledgerTotalsRowCents(totals, "Refund failed")).toBe(5000);
 
-    // 3. #3403（请求级检查）：对账页 loader 按赔付分录的 jobId 批量查网关
-    //    退款结果与线下转账，把状态回调传给 reconcile 分出两列；本票页面
-    //    仍只显示原合计（两列由 #3404 接上）。库里此刻有新格式、退款
-    //    failed（一笔已登记线下转账、一笔未登记）的赔付分录，页面照常
-    //    200、Guarantee 组不标红、「Paid to requesters」仍等于库里
-    //    GUARANTEE → REQUESTER:* 合计（e2e 共用一个库，按库里实际分录算）。
+    // 3. #3403 / #3404（请求级检查）：对账页 loader 按赔付分录的 jobId 批量
+    //    查网关退款结果与线下转账，把状态回调传给 reconcile 分出两列；页面
+    //    按 dt 显示「Refunded / Processing or failed」。库里此刻有新格式、
+    //    退款 failed（一笔已登记线下转账、一笔未登记）的赔付分录，页面照常
+    //    200、Guarantee 组不标红，两列之和仍等于库里 GUARANTEE →
+    //    REQUESTER:* 合计（e2e 共用一个库，按库里实际分录算；已登记的那笔
+    //    进 Refunded、未登记 failed 的进 Processing or failed，两列各自的
+    //    绝对值不写死——别的 spec 的存量分录也在里面）。
     const reconResponse = await finance.goto("/operator/reconciliation");
     expect(reconResponse?.status()).toBe(200);
     await expect(
@@ -33616,21 +33773,11 @@ test.describe.serial("主链路", () => {
           entry.from === "GUARANTEE" && entry.to.startsWith("REQUESTER:"),
       )
       .reduce((sum, entry) => sum + entry.amount, 0);
-    const guaranteeCard = finance.locator("main div.rounded-card").filter({
-      has: finance.getByRole("heading", {
-        level: 2,
-        name: "Guarantee",
-        exact: true,
-      }),
-    });
+    const guaranteeCard = guaranteeReconCard(finance);
     await expect(guaranteeCard).toHaveCount(1);
     await expect(guaranteeCard).not.toHaveClass(/border-destructive/);
-    const paidRow = guaranteeCard.locator("dl:not(ul.md\\:hidden dl)");
-    await expect(paidRow).toHaveCount(1);
-    await expect(paidRow.locator("dt")).toHaveText("Paid to requesters");
-    await expect(paidRow.locator("dd")).toHaveText(
-      formatNzd(paidToRequesters, "en"),
-    );
+    const columns = await guaranteeColumnCents(guaranteeCard, "en");
+    expect(columns.refunded + columns.pending).toBe(paidToRequesters);
   });
 
   // #3104：Credential Types 新建 / 停用 / 启用、Open Phases 两种保存、

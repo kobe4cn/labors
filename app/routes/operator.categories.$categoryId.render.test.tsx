@@ -273,7 +273,10 @@ describe("/operator/categories/:categoryId 渲染：Service Fee 区块（#2935�
     { lang: "en" as Lang, label: "Custom: " },
     { lang: "zh-CN" as Lang, label: "自定义：" },
   ])("$lang：普通运营 + 自定义——只读文案显示类目自己的费率", ({ lang, label }) => {
-    const html = renderEditPage(undefined, lang, { feeFollowsGlobal: false });
+    const html = renderEditPage(undefined, lang, {
+      feeFollowsGlobal: false,
+      values: { ...LOADER_DATA.values, feeMode: "custom" },
+    });
 
     expect(inputsByName(html, "feeMode")).toHaveLength(0);
     const readonly = paragraphContaining(html, "5% + NZ$0.30");
@@ -281,19 +284,47 @@ describe("/operator/categories/:categoryId 渲染：Service Fee 区块（#2935�
     expect(readonly).not.toContain("NZ$0.00");
   });
 
+  // 「不收」（#3426）：只读文字只有「Not charged / 不收」，不带生效值
+  // 「0% + NZ$0.00」（照支付手续费 off 的只读写法）。
+  it.each([
+    { lang: "en" as Lang, label: "Not charged" },
+    { lang: "zh-CN" as Lang, label: "不收" },
+  ])("$lang：普通运营 + 不收——只读文案只有「$label」，不带费率", ({ lang, label }) => {
+    const html = renderEditPage(undefined, lang, {
+      feeFollowsGlobal: false,
+      categoryServiceFee: { bps: 0, fixed: 0 },
+      values: {
+        ...LOADER_DATA.values,
+        feeMode: "off",
+        feePercent: "0",
+        feeFixed: "0.00",
+      },
+    });
+
+    expect(inputsByName(html, "feeMode")).toHaveLength(0);
+    expect(inputsByName(html, "feePercent")).toHaveLength(0);
+    expect(inputsByName(html, "feeFixed")).toHaveLength(0);
+
+    const readonly = paragraphContaining(html, label);
+    expect(readonly.replace(/<[^>]+>/g, "")).toBe(label);
+  });
+
   // 验收标准 1 的展示面：财务进入跟随全局的 Category——global 单选选中、
-  // 不渲染两个输入框、提示当前全局费率。
+  // 不渲染两个输入框、提示当前全局费率（#3426 起共三个单选）。
   it("财务 + 跟随全局：global 单选选中，无输入框，显示当前全局费率", () => {
     const html = renderEditPage(undefined, "en", { isFinance: true });
 
     const radios = inputsByName(html, "feeMode");
-    expect(radios).toHaveLength(2);
+    expect(radios).toHaveLength(3);
     const global = radios.find((radio) => radio.includes('value="global"'));
     const custom = radios.find((radio) => radio.includes('value="custom"'));
+    const off = radios.find((radio) => radio.includes('value="off"'));
     expect(global).toBeDefined();
     expect(custom).toBeDefined();
+    expect(off).toBeDefined();
     expect(global).toContain("checked");
     expect(custom).not.toContain("checked");
+    expect(off).not.toContain("checked");
 
     expect(inputsByName(html, "feePercent")).toHaveLength(0);
     expect(inputsByName(html, "feeFixed")).toHaveLength(0);
@@ -315,7 +346,7 @@ describe("/operator/categories/:categoryId 渲染：Service Fee 区块（#2935�
     });
 
     const radios = inputsByName(html, "feeMode");
-    expect(radios).toHaveLength(2);
+    expect(radios).toHaveLength(3);
     const global = radios.find((radio) => radio.includes('value="global"'));
     const custom = radios.find((radio) => radio.includes('value="custom"'));
     expect(global).not.toContain("checked");
@@ -331,6 +362,41 @@ describe("/operator/categories/:categoryId 渲染：Service Fee 区块（#2935�
       .map((match) => match[0]!)
       .filter((p) => p.includes("Current global rate:"));
     expect(hintParagraphs.some((p) => p.includes("5% + NZ$0.00"))).toBe(false);
+  });
+
+  // 「不收」（#3426）：off 单选选中、无输入框、无全局提示（off 不跟随
+  // 全局，照支付手续费 off 的展示面）。支付手续费覆写成 custom——fixture
+  // 默认的 global 会渲染它自己的全局提示，「Current global rate:」整页
+  // 不出现的断言才有意义。
+  it("财务 + 不收：off 单选选中，无输入框", () => {
+    const html = renderEditPage(undefined, "en", {
+      isFinance: true,
+      feeFollowsGlobal: false,
+      paymentFeeMode: "custom",
+      effectivePaymentFee: { bps: 300, fixed: 50 },
+      values: {
+        ...LOADER_DATA.values,
+        feeMode: "off",
+        feePercent: "0",
+        feeFixed: "0.00",
+        paymentFeeMode: "custom",
+        paymentFeePercent: "3",
+        paymentFeeFixed: "0.50",
+      },
+    });
+
+    const radios = inputsByName(html, "feeMode");
+    expect(radios).toHaveLength(3);
+    const global = radios.find((radio) => radio.includes('value="global"'));
+    const custom = radios.find((radio) => radio.includes('value="custom"'));
+    const off = radios.find((radio) => radio.includes('value="off"'));
+    expect(global).not.toContain("checked");
+    expect(custom).not.toContain("checked");
+    expect(off).toContain("checked");
+
+    expect(inputsByName(html, "feePercent")).toHaveLength(0);
+    expect(inputsByName(html, "feeFixed")).toHaveLength(0);
+    expect(html).not.toContain("Current global rate:");
   });
 
   // 两个费用的自定义叫法统一（#3308）：Service Fee 的 custom 单选文字

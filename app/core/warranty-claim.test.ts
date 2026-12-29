@@ -1704,13 +1704,19 @@ describe("质保期 Dispute 财务确认（驳回 / 退款裁决结案，四眼�
     const ledgerAfterRepair = await ctx.repo.listLedgerEntries();
     const disputeBefore = await ctx.store.getDisputeByClaim(second.id);
 
-    // 30.00 已出资 + 70.01 > 100.00：提交时就抛错（不再等财务确认才 409）
-    await expect(
-      ctx.claims.submitDisputeVerdict("operator-1", second.id, {
+    // 30.00 已出资 + 70.01 > 100.00：提交时就抛错（不再等财务确认才 409），
+    // 剩余额度随错误带出（#3320）：100.00 − 已出资 30.00 = 70.00
+    const caught = await ctx.claims
+      .submitDisputeVerdict("operator-1", second.id, {
         kind: "refund",
         amount: "70.01",
-      }),
-    ).rejects.toThrow(GuaranteeAmountError);
+      })
+      .then(
+        () => undefined,
+        (error: unknown) => error,
+      );
+    expect(caught).toBeInstanceOf(GuaranteeAmountError);
+    expect((caught as GuaranteeAmountError).remainingCents).toBe(7_000);
     // 提交被挡下：Dispute 没有裁决留下，账本只有出资那两条
     expect(await ctx.store.getDisputeByClaim(second.id)).toEqual(disputeBefore);
     expect(await ctx.repo.listLedgerEntries()).toEqual(ledgerAfterRepair);

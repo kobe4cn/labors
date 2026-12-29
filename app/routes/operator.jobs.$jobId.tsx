@@ -66,10 +66,12 @@ type EventRow = {
 };
 
 /**
- * 定位档的详情文字（#2821）：只显示取整后的距离或「未提供定位」，
- * 坐标不进页面也不进 .data（ADR 0017）。unknown（无可对比的点）没有
- * 可展示的距离，不渲染这一格（写法同 Dispute 证据页的核对结果行）。
- * 距离文字由 formatExactDistance 填（#2847）；导出供单测。
+ * 定位档的详情文字（#2821）：只显示取整后的距离、「未提供定位」或已
+ * 清理的档位文案（#3325 第 7 项：有距离档显示档位、unavailable 显示
+ * 「定位已按保留期清理」），坐标不进页面也不进 .data（ADR 0017）。
+ * unknown（无可对比的点）没有可展示的距离，不渲染这一格（写法同
+ * Dispute 证据页的核对结果行）。距离文字由 formatExactDistance 填
+ *（#2847）；导出供单测。
  */
 export function locationDetailText(
   lang: Lang,
@@ -98,6 +100,12 @@ export function locationDetailText(
         .join(String(location.km));
     case "noLocation":
       return t(lang, "operator.jobDetail.events.loc.none");
+    case "purgedBand":
+      // 定位已按保留期清理、距离档还在（#3325 第 7 项）：档位 key 与
+      // core ports 的 DistanceBand 一一对应，2/4 已加好文案。
+      return t(lang, `common.location.band.${location.band}`);
+    case "purged":
+      return t(lang, "common.location.purged");
     case "unknown":
       return null;
   }
