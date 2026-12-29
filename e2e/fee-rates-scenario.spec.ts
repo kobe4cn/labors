@@ -157,8 +157,8 @@ async function submitFeeRates(
   await fill("Effective time (New Zealand time)", fields.time ?? "");
   await fill("Service Fee percent (%)", fields.serviceFeePercent);
   await fill("Service Fee fixed amount (NZ$)", fields.serviceFeeFixed);
-  await fill("Payment fee percent (%)", fields.paymentFeePercent ?? "2.7");
-  await fill("Payment fee fixed amount (NZ$)", fields.paymentFeeFixed ?? "0.30");
+  await fill("Payment Fee percent (%)", fields.paymentFeePercent ?? "2.7");
+  await fill("Payment Fee fixed amount (NZ$)", fields.paymentFeeFixed ?? "0.30");
   await card
     .getByRole("checkbox", { name: "Effective immediately" })
     .setChecked(fields.immediate ?? false);
@@ -167,14 +167,14 @@ async function submitFeeRates(
   await expect(page.getByText(SAVED_BANNER)).toBeVisible();
 }
 
-/** 当前生效卡的两行值（Service Fee / Payment fee 的顺序）。 */
+/** 当前生效卡的两行值（Service Fee / Payment Fee 的顺序）。 */
 async function expectCurrentRates(
   page: Page,
   serviceFee: string,
   paymentFee: string,
 ): Promise<void> {
   const current = cardOf(page, "Currently effective");
-  await expect(current.locator("dt")).toHaveText(["Service Fee", "Payment fee"]);
+  await expect(current.locator("dt")).toHaveText(["Service Fee", "Payment Fee"]);
   await expect(current.locator("dd")).toHaveText([serviceFee, paymentFee]);
 }
 
@@ -464,7 +464,7 @@ test.describe.serial("全局费率排期与 Category 跟随全局（#2938）", (
     const exteriorRow = categoryRow(finance, CATEGORY_NAME_EN);
     await expect(exteriorRow).toHaveCount(1);
     await expect(exteriorRow).toContainText("6% + NZ$0.00");
-    // #3046 起这行的 Payment fee 格也显示「Follows global (currently …)」
+    // #3046 起这行的 Payment Fee 格也显示「Follows global (currently …)」
     //（支付手续费仍跟随全局），否定断言收窄到 Service Fee 那一格。
     const serviceFeeCell = exteriorRow
       .locator("td")
@@ -614,7 +614,7 @@ test.describe.serial("全局费率排期与 Category 跟随全局（#2938）", (
       // 服务费不勾、预填当前生效值 6/0.00。
       await expect(
         card.getByRole("checkbox", {
-          name: "Don't charge payment fee (covered by the platform)",
+          name: "Don't charge Payment Fee (covered by the platform)",
           exact: true,
         }),
       ).toBeChecked();
@@ -625,16 +625,16 @@ test.describe.serial("全局费率排期与 Category 跟随全局（#2938）", (
         }),
       ).not.toBeChecked();
       await expect(
-        card.getByLabel("Payment fee percent (%)", { exact: true }),
+        card.getByLabel("Payment Fee percent (%)", { exact: true }),
       ).toBeDisabled();
       await expect(
-        card.getByLabel("Payment fee fixed amount (NZ$)", { exact: true }),
+        card.getByLabel("Payment Fee fixed amount (NZ$)", { exact: true }),
       ).toBeDisabled();
       await expect(
-        card.getByLabel("Payment fee percent (%)", { exact: true }),
+        card.getByLabel("Payment Fee percent (%)", { exact: true }),
       ).toHaveValue("2.7");
       await expect(
-        card.getByLabel("Payment fee fixed amount (NZ$)", { exact: true }),
+        card.getByLabel("Payment Fee fixed amount (NZ$)", { exact: true }),
       ).toHaveValue("0.30");
       await expect(
         card.getByLabel("Service Fee percent (%)", { exact: true }),

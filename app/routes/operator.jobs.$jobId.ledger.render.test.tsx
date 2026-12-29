@@ -309,15 +309,15 @@ describe("/operator/jobs/:jobId/ledger 渲染：支付手续费（#2995）", () 
     expect(dl).toMatch(/退款合计[\s\S]*?NZ\$4\.40/);
   });
 
-  it("en：类型列显示 Payment fee，合计区有 Payment fee 与金额", () => {
+  it("en：类型列显示 Payment Fee，合计区有 Payment Fee 与金额", () => {
     const html = renderPage("en", { rows, totals });
 
-    const typeCells = html.match(/<td[^>]*>Payment fee<\/td>/g) ?? [];
+    const typeCells = html.match(/<td[^>]*>Payment Fee<\/td>/g) ?? [];
     expect(typeCells).toHaveLength(3);
-    expect(html).toContain("Payment fee → Requester");
-    expect(html).toMatch(/<dt[^>]*>Payment fee<\/dt>/);
+    expect(html).toContain("Payment Fee → Requester");
+    expect(html).toMatch(/<dt[^>]*>Payment Fee<\/dt>/);
     const dl = html.match(/<dl[\s\S]*?<\/dl>/)?.[0] ?? "";
-    expect(dl).toMatch(/Payment fee[\s\S]*?NZ\$4\.40/);
+    expect(dl).toMatch(/Payment Fee[\s\S]*?NZ\$4\.40/);
     expect(dl).toMatch(/Collected[\s\S]*?NZ\$150\.40/);
     expect(dl).toMatch(/Refunded to requester[\s\S]*?NZ\$4\.40/);
   });

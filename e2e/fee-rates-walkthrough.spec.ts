@@ -200,8 +200,8 @@ async function submitFeeRates(
   await fill("Effective time (New Zealand time)", fields.time ?? "");
   await fill("Service Fee percent (%)", fields.serviceFeePercent);
   await fill("Service Fee fixed amount (NZ$)", fields.serviceFeeFixed);
-  await fill("Payment fee percent (%)", fields.paymentFeePercent ?? "2.7");
-  await fill("Payment fee fixed amount (NZ$)", fields.paymentFeeFixed ?? "0.30");
+  await fill("Payment Fee percent (%)", fields.paymentFeePercent ?? "2.7");
+  await fill("Payment Fee fixed amount (NZ$)", fields.paymentFeeFixed ?? "0.30");
   await card
     .getByRole("checkbox", { name: "Effective immediately" })
     .setChecked(fields.immediate ?? false);
@@ -210,14 +210,14 @@ async function submitFeeRates(
   await expect(page.getByText(SAVED_BANNER)).toBeVisible();
 }
 
-/** 当前生效卡的两行值（Service Fee / Payment fee 的顺序）。 */
+/** 当前生效卡的两行值（Service Fee / Payment Fee 的顺序）。 */
 async function expectCurrentRates(
   page: Page,
   serviceFee: string,
   paymentFee: string,
 ): Promise<void> {
   const current = cardOf(page, "Currently effective");
-  await expect(current.locator("dt")).toHaveText(["Service Fee", "Payment fee"]);
+  await expect(current.locator("dt")).toHaveText(["Service Fee", "Payment Fee"]);
   await expect(current.locator("dd")).toHaveText([serviceFee, paymentFee]);
 }
 
@@ -704,8 +704,8 @@ test.describe.serial("费率走通：排期到点生效前后各页金额（#299
     await expectTotalCard(requester, JOB_A.fee, JOB_A.paymentFee, JOB_A.total);
 
     // ---- 财务：从 Operator Job 详情「Funds ledger」进 Job B 资金流水：
-    // 分录类型「Payment fee」一行 NZ$3.90，Totals 五行——Collected 是
-    // 实收三项合计 NZ$123.90，Platform service fee NZ$0.00、Payment fee
+    // 分录类型「Payment Fee」一行 NZ$3.90，Totals 五行——Collected 是
+    // 实收三项合计 NZ$123.90，Platform service fee NZ$0.00、Payment Fee
     // NZ$3.90。----
     await openOperatorJobDetail(finance, jobBId);
     await expect(
@@ -731,7 +731,7 @@ test.describe.serial("费率走通：排期到点生效前后各页金额（#299
       nzd(PRICE_CENTS),
     );
     await expect(ledgerRows.nth(1).locator("td").nth(1)).toHaveText(
-      "Payment fee",
+      "Payment Fee",
     );
     await expect(ledgerRows.nth(1).locator("td").nth(2)).toHaveText(
       nzd(JOB_B_CENTS.paymentFee),
@@ -746,7 +746,7 @@ test.describe.serial("费率走通：排期到点生效前后各页金额（#299
       "Refunded to requester",
       "Paid to workers",
       "Platform service fee",
-      "Payment fee",
+      "Payment Fee",
     ]);
     await expect(totalsCard.locator("dd")).toHaveText([
       nzd(JOB_B_CENTS.total),

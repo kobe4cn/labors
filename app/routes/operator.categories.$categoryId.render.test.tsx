@@ -565,14 +565,14 @@ describe("/operator/categories/:categoryId 渲染：费率修改记录（#3054�
       {
         seq: 2,
         at: "Dec 28, 2026, 3:04 PM",
-        field: "Payment fee",
+        field: "Payment Fee",
         change: "Custom: 3% + NZ$0.50 → Not charged (covered by the platform)",
         operator: "Alice",
       },
       {
         seq: 1,
         at: "Dec 28, 2026, 3:00 PM",
-        field: "Payment fee",
+        field: "Payment Fee",
         change: "Follows global → Custom: 3% + NZ$0.50",
         operator: "Alice",
       },
@@ -651,7 +651,7 @@ describe("/operator/categories/:categoryId 渲染：费率修改记录（#3054�
         {
           seq: 1,
           at: "Dec 28, 2026, 3:00 PM",
-          field: "Payment fee",
+          field: "Payment Fee",
           change: "Follows global → Custom: 3% + NZ$0.50",
           operator: "0f1e2d3c…",
         },

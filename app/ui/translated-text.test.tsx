@@ -2,10 +2,17 @@
 // 原文收进 <details>（summary「查看原文」，用户内容始终可以查看原文）；
 // 没有译文（同语言 / 没配翻译服务 / 翻译失败）只显示原文，不出现标记和
 // details。标记与 summary 的文案走字典，en / zh-CN 两套都要有。
+// TranslatedTitleOriginal（#3373）：标题字段单独的「Show original」展开区
+// ——标题有译文才有，没有译文不渲染；机翻标记按字段判断，描述未翻译
+// 时不再挂标题的标记。
 import { renderToStaticMarkup } from "react-dom/server";
 import { describe, expect, it } from "vitest";
 
-import { MachineTranslatedMark, TranslatedText } from "./translated-text";
+import {
+  MachineTranslatedMark,
+  TranslatedText,
+  TranslatedTitleOriginal,
+} from "./translated-text";
 
 describe("MachineTranslatedMark", () => {
   it("单独输出标记：样式与文案和 TranslatedText 里一致，en / zh-CN 走各自字典", () => {
@@ -54,38 +61,36 @@ describe("TranslatedText", () => {
     expect(html).not.toContain("Machine translated");
   });
 
-  it("只有 originalTitle（标题有译文、描述没有）：主文字是描述原文，details 里粗体原标题在前", () => {
+  // #3373：标记只属于本字段。标题有译文、描述没有的组合里，描述区
+  // 不能再挂标题的「Machine translated」。
+  it("没有译文的字段不挂别的字段的标记：无译文时只有原文，不带「Machine translated」和 details", () => {
     const html = renderToStaticMarkup(
-      <TranslatedText lang="en" original="Mow the lawn" originalTitle="花园整理" />,
+      <TranslatedText lang="en" original="Mow the lawn" />,
     );
 
-    // 描述翻译失败但标题成功：主文字回落描述原文，标记照旧（标题是译文）。
     expect(html).toContain("Mow the lawn");
-    expect(html).toContain("Machine translated");
-    expect(html).toContain("Show original");
-    // 原标题粗体在前、原描述在后。
-    expect(html).toContain("花园整理");
-    expect(html).toContain('font-bold">花园整理');
-    expect(html.indexOf("花园整理")).toBeLessThan(html.lastIndexOf("Mow the lawn"));
+    expect(html).not.toContain("Machine translated");
+    expect(html).not.toContain("<details");
+    expect(html).not.toContain("Show original");
   });
 
-  it("translated 和 originalTitle 都有：主文字是译文，details 里粗体原标题加原描述", () => {
+  it("有译文：主文字是译文，details 展开区只有原文", () => {
     const html = renderToStaticMarkup(
       <TranslatedText
         lang="en"
         original="割草并运走"
         translated="Mow the lawn and take it away"
-        originalTitle="花园整理"
       />,
     );
 
     expect(html).toContain("Mow the lawn and take it away");
     expect(html).toContain("Machine translated");
     expect(html).toContain("Show original");
-    expect(html).toContain("花园整理");
     expect(html).toContain("割草并运走");
-    // 原标题在原描述前面（都在 details 展开区）。
-    expect(html.indexOf("花园整理")).toBeLessThan(html.indexOf("割草并运走"));
+    // 原文在展开区（summary 之后）。
+    expect(html.indexOf("Show original")).toBeLessThan(
+      html.indexOf("割草并运走"),
+    );
   });
 
   // 多行（#1375）：承载正文的 <p> 原样带 \n 且有 whitespace-pre-line，
@@ -129,5 +134,40 @@ describe("TranslatedText", () => {
     // 文案来自对应语言的字典，不是两套混着渲染。
     expect(html).not.toContain("Machine translated");
     expect(html).not.toContain("Show original");
+  });
+});
+
+describe("TranslatedTitleOriginal", () => {
+  it("标题有译文：渲染「Show original」展开区，内容是原标题，不带机翻标记", () => {
+    const html = renderToStaticMarkup(
+      <TranslatedTitleOriginal
+        lang="en"
+        translatedTitle="Garden tidy-up"
+        original="花园整理"
+      />,
+    );
+
+    expect(html).toContain("<details");
+    expect(html).toContain("Show original");
+    expect(html).toContain("花园整理");
+    // 原标题在展开区（summary 之后）。
+    expect(html.indexOf("Show original")).toBeLessThan(
+      html.indexOf("花园整理"),
+    );
+    // 机翻标记在 heading 里（MachineTranslatedMark），展开区不重复挂。
+    expect(html).not.toContain("Machine translated");
+  });
+
+  it("标题没有译文或译文是空串：不渲染任何东西", () => {
+    expect(
+      renderToStaticMarkup(
+        <TranslatedTitleOriginal lang="en" original="花园整理" />,
+      ),
+    ).toBe("");
+    expect(
+      renderToStaticMarkup(
+        <TranslatedTitleOriginal lang="en" translatedTitle="" original="花园整理" />,
+      ),
+    ).toBe("");
   });
 });

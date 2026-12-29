@@ -27,10 +27,12 @@ import { pngSize } from "./support/job-map";
 import { loginSoon } from "./support/login";
 
 // 发码 60 秒限频：本账号整场只登录一次，桌面与两台手机复用 storageState。
-// 号段 +64210000243 起，不与别的 spec 共用；#3340 的失败退款用例用
-// 另一个号（下一场还各自 storageState，避免同一账号并发登录会话互踢）。
+// 号段 +64210000243 起，不与别的 spec 共用；#3340 的失败退款用例与 #3345
+// 的线下转账用例各用一个号（下一场还各自 storageState，避免同一账号并发
+// 登录会话互踢）。
 const FINANCE_OPERATOR_PHONE = "+64210000243";
 const REFUND_FAILED_OPERATOR_PHONE = "+64210000244";
+const OFFLINE_TRANSFER_OPERATOR_PHONE = "+64210000246";
 
 // 标题整套 e2e 唯一。
 const JOB_TITLE = "E2E refund registration mobile layout job";
@@ -333,6 +335,107 @@ test("退款登记页：失败退款的手机卡片金额与作废按钮完整�
           device.viewport,
           device.dpr,
           voidButton,
+        );
+      }
+    } finally {
+      await context.close();
+    }
+  }
+});
+
+test("退款登记页：线下转账登记的手机卡片金额完整可见、页面不横滚（#3345）", async ({
+  page,
+  browser,
+}, testInfo) => {
+  // 标题整套 e2e 唯一（与上面两个用例分开，线下转账登记挂在自己的 Job 上）。
+  const job = await publishE2eJob(
+    "requester-1",
+    "E2E refund registration mobile offline transfer job",
+  );
+  await cancelE2eJob("requester-1", job.id);
+  await repo.createUser({
+    id: "operator-3345-offline-finance",
+    phone: OFFLINE_TRANSFER_OPERATOR_PHONE,
+    role: "operator",
+    operatorPermission: "finance",
+  });
+
+  // 线下转账登记记录（#3055）：仓库层不校验分录形状（校验在命令层），
+  // 直接挂到本 Job 的一条分录上，区块按 jobId 查出展示；不用挂了失败
+  // 退款的那条分录——登记会让失败退款不再可作废，与上面的用例互不影响。
+  const entry = (await repo.listLedgerEntries()).find(
+    (candidate) => candidate.jobId === job.id,
+  );
+  expect(entry, "取消流产生了分录").toBeDefined();
+  const bankReference = `GT-E2E-3345-${randomUUID()}`;
+  await repo.recordGuaranteeOfflineTransfer({
+    ledgerEntryId: entry!.id,
+    jobId: job.id,
+    amount: assertCents(entry!.amount),
+    // 转账日期取一个与登记时间（当天）不相同的值：卡片断言按它定位，
+    // 不会撞上登记时间串。
+    transferDate: "2026-11-08",
+    bankReference,
+    note: "Paid via bank branch (e2e)",
+    operatorId: "operator-3345-offline-finance",
+    at: new Date(),
+  });
+
+  const refundsUrl = `/operator/jobs/${job.id}/refunds`;
+  await loginSoon(page, OFFLINE_TRANSFER_OPERATOR_PHONE, refundsUrl);
+  const storageState = await page.context().storageState();
+
+  for (const device of [
+    { key: "desktop", viewport: { width: 1280, height: 800 }, dpr: 1 },
+    ...DEVICES,
+  ]) {
+    const context = await browser.newContext({
+      viewport: device.viewport,
+      deviceScaleFactor: device.dpr,
+      storageState,
+    });
+    try {
+      const page = await context.newPage();
+      await page.goto(refundsUrl);
+
+      if (device.key === "desktop") {
+        // 桌面：登记记录还是表格，那一行在（双布局的桌面基线）。
+        const row = page.getByRole("row").filter({ hasText: bankReference });
+        await expect(row).toHaveCount(1);
+        await expect(row).toContainText("NZ$");
+      } else {
+        // 手机：线下转账登记卡片按流水号定位，恰好一张；金额 dd 与转账
+        // 日期整串可见（ratio 1），不再随表头横滚被裁。
+        const card = page
+          .locator('ul[class~="md:hidden"] > li')
+          .filter({ hasText: bankReference });
+        await expect(card).toHaveCount(1);
+        const amount = card.locator("dd").filter({ hasText: "NZ$" });
+        await expect(amount).toHaveCount(1);
+        await amount.scrollIntoViewIfNeeded();
+        await expect(amount).toBeInViewport({ ratio: 1 });
+        const transferDate = card
+          .locator("span")
+          .filter({ hasText: "2026-11-08" });
+        await expect(transferDate).toHaveCount(1);
+        await expect(transferDate).toBeInViewport({ ratio: 1 });
+
+        // 页面本身不横滚（main 与外壳层两层，同 #3305 的分层断言）。
+        await expect
+          .poll(() => overflowOf(page.locator("main")))
+          .toBeLessThanOrEqual(0);
+        await expect
+          .poll(() => overflowOf(page.locator("body > div.flex.min-h-0")))
+          .toBeLessThanOrEqual(0);
+
+        // 两台机型各截一张（附图），focus 用金额 dd。
+        await takeShot(
+          testInfo,
+          `refund-registration-3345-offline-${device.key}.png`,
+          page,
+          device.viewport,
+          device.dpr,
+          amount,
         );
       }
     } finally {
