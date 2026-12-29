@@ -3,11 +3,15 @@
 //  (a) 专用 general Operator 从侧栏「Identity verification」进审核队列，
 //      等专用 Worker 那一行的证件照与自拍都从 /photos/ 拿到 200、图片真的
 //      解码出来（naturalWidth > 0）；再从侧栏「Audit log」进审计页，点该
-//      Worker 的数据主体链接按主体筛选：「Identity photo viewed」恰好两行
-//      （证件照 + 自拍），对象格都是 identityVerification <核验 id>。
+//      Worker 的数据主体链接按主体筛选：「Identity photo viewed」1–2 行
+//      （证件照、自拍同动作同对象，#3333 起 10 分钟窗口内只记一条；两张图
+//      并发请求时各查不到旧记录、各写一条是议题接受的少去重），对象格都是
+//      identityVerification <核验 id>。再从侧栏回审核队列（/photos 响应
+//      no-store，两张图真的重新请求），审计页行数不变（#3333）。
 //  (b) 专用财务 Operator 从侧栏「Payouts & reconciliation」点批次链接进
-//      明细页（页面显示明文账号），再进「Audit log」按主体筛选：该 Worker
-//      恰好一行「Bank account viewed」，对象 payout <批次 id>。
+//      明细页（页面显示明文账号），离开再从侧栏进一次明细页，再进「Audit
+//      log」按主体筛选：该 Worker 仍恰好一行「Bank account viewed」（10 分钟
+//      窗口去重，#3333），对象 payout <批次 id>。
 //  (c) bankAccount.view 属资金类（FINANCE_AUDIT_ACTIONS）：general 回到审计
 //      页按同一主体筛选，先断言表格与 (a) 的两行在（锚定），再断言没有
 //      「Bank account viewed」行。
@@ -227,7 +231,8 @@ test("Operator 看证件照 / 自拍、财务看批次明细明文账号 → 审
     }
     await fullPageScreenshot(general, "test-results/3106-identity-queue.png");
 
-    // 审计页按主体筛选：两行 Identity photo viewed，对象是这条核验记录。
+    // 审计页按主体筛选：1–2 行 Identity photo viewed（见文件头），对象是
+    // 这条核验记录。
     let generalRows = await openAuditForWorker(general);
     // 按本次核验 id 限定：重复运行时旧记录挂在旧核验 id 下，不干扰计数。
     // #3306 起对象列显缩短 id（UUID 前 8 位 + 「…」），各轮核验 id 的
@@ -236,8 +241,10 @@ test("Operator 看证件照 / 自拍、财务看批次明细明文账号 → 审
     const photoRows = generalRows
       .filter({ hasText: "Identity photo viewed" })
       .filter({ hasText: verificationObjectText });
-    await expect(photoRows).toHaveCount(2);
-    for (const index of [0, 1]) {
+    await expect(photoRows.first()).toBeVisible();
+    const photoRowCount = await photoRows.count();
+    expect(photoRowCount).toBeLessThanOrEqual(2);
+    for (let index = 0; index < photoRowCount; index++) {
       await expect(photoRows.nth(index).getByRole("cell")).toHaveText([
         /\S/,
         "Audit General 3106",
@@ -250,6 +257,19 @@ test("Operator 看证件照 / 自拍、财务看批次明细明文账号 → 审
     }
     await fullPageScreenshot(general, "test-results/3106-audit-identity.png");
 
+    // #3333：10 分钟内再开审核队列，两张图重新取到 200，审计不新增。
+    const idPhotoAgain = photoOk(idPhotoRef);
+    const selfieAgain = photoOk(selfieRef);
+    await openNav(general, /^Identity verification$/);
+    await expect(general).toHaveURL(/\/operator\/identity$/);
+    await Promise.all([idPhotoAgain, selfieAgain]);
+    generalRows = await openAuditForWorker(general);
+    await expect(
+      generalRows
+        .filter({ hasText: "Identity photo viewed" })
+        .filter({ hasText: verificationObjectText }),
+    ).toHaveCount(photoRowCount);
+
     // (b) 财务：侧栏「Payouts & reconciliation」→ 批次链接进明细页。
     const finance = await financeContext.newPage();
     await login(finance, FINANCE_PHONE, "/operator/jobs");
@@ -257,20 +277,29 @@ test("Operator 看证件照 / 自拍、财务看批次明细明文账号 → 审
     await openNav(finance, /^Payouts & reconciliation$/);
     await expect(finance).toHaveURL(/\/operator\/payouts$/);
     const batchLink = finance.locator(`a[href="/operator/payouts/${payout.id}"]`);
-    await expect(batchLink).toHaveCount(1);
-    await Promise.all([
-      finance.waitForURL(new RegExp(`/operator/payouts/${payout.id}$`)),
-      batchLink.click(),
-    ]);
-    await expect(finance.locator("h1")).toHaveText(
-      `Payout batch P${payout.seq}`,
-    );
-    const batchRow = finance
-      .getByRole("table")
-      .locator("tbody tr")
-      .filter({ hasText: ACCOUNT_NAME });
-    await expect(batchRow).toHaveCount(1);
-    await expect(batchRow.getByRole("cell").nth(2)).toHaveText(ACCOUNT_NUMBER);
+    // #3333：进两次明细页（中间回列表页），审计仍只有一条。
+    for (const visit of [1, 2]) {
+      if (visit === 2) {
+        await openNav(finance, /^Payouts & reconciliation$/);
+        await expect(finance).toHaveURL(/\/operator\/payouts$/);
+      }
+      await expect(batchLink).toHaveCount(1);
+      await Promise.all([
+        finance.waitForURL(new RegExp(`/operator/payouts/${payout.id}$`)),
+        batchLink.click(),
+      ]);
+      await expect(finance.locator("h1")).toHaveText(
+        `Payout batch P${payout.seq}`,
+      );
+      const batchRow = finance
+        .getByRole("table")
+        .locator("tbody tr")
+        .filter({ hasText: ACCOUNT_NAME });
+      await expect(batchRow).toHaveCount(1);
+      await expect(batchRow.getByRole("cell").nth(2)).toHaveText(
+        ACCOUNT_NUMBER,
+      );
+    }
 
     const financeRows = await openAuditForWorker(finance);
     const payoutObjectText = `payout ${payout.id.slice(0, 8)}…`;
@@ -296,7 +325,7 @@ test("Operator 看证件照 / 自拍、财务看批次明细明文账号 → 审
       generalRows
         .filter({ hasText: "Identity photo viewed" })
         .filter({ hasText: verificationObjectText }),
-    ).toHaveCount(2);
+    ).toHaveCount(photoRowCount);
     await expect(
       generalRows.filter({ hasText: "Bank account viewed" }),
     ).toHaveCount(0);
