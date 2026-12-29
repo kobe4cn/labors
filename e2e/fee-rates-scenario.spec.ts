@@ -1,12 +1,12 @@
 // 场景验收（#2938，#2877 拆 2e/6）：财务排期全局费率与 Category 费率
-// 「跟随全局 / 单独设置」的走通检查，外加两机型截图与「当前不收」的
+// 「跟随全局 / 自定义」（#3308 起统一叫法）的走通检查，外加两机型截图与「当前不收」的
 // 桌面截图（#3079，中英各一张）。财务从侧栏进
 // 「Fee rates」：当前生效是迁移写入的初始费率（Service Fee 5% + NZ$0.00、
 // 支付手续费 2.7% + NZ$0.30）；排一条 1 分钟后生效的排期出现在「待生效」，
 // 撤销后原条标「已被替代」、同刻追加一条撤销前的值；勾「立即生效」改
 // Service Fee 0% + $0 当前生效显示「Not charged」，再立即生效改回初始值。
 // 普通运营导航没有「Fee rates」、直连 403；财务把 exterior-washing 改成
-// 单独设置 6% + $0 再改回跟随全局，普通运营只见只读段落。
+// 自定义 6% + $0 再改回跟随全局，普通运营只见只读段落。
 //
 // 排期只追加且不进 run.ts 开跑前的整表清空（只留 initial），本文件按字母
 // 序排在 main-flow 等依赖全局费率金额的 spec 之前：用例内先排期撤销、再
@@ -437,7 +437,7 @@ test.describe.serial("全局费率排期与 Category 跟随全局（#2938）", (
     ).toBeVisible();
   });
 
-  test("财务：Category 单独设置 6% + $0 再改回跟随全局；普通运营只见只读费率", async () => {
+  test("财务：Category 自定义 6% + $0 再改回跟随全局；普通运营只见只读费率", async () => {
     // 财务进编辑页：初始跟随全局，选中「Follow global rate」，显示当前
     // 全局费率，没有单独费率输入框。#3045 起支付手续费区块也有一个
     // 「Follow global rate」单选，Service Fee 这一组按 name / value 取。
@@ -450,16 +450,17 @@ test.describe.serial("全局费率排期与 Category 跟随全局（#2938）", (
     ).toBeVisible();
     await expect(finance.getByLabel("Service Fee (%)")).toHaveCount(0);
 
-    // 改「Set separately」6% + $0 保存 → 跳回列表；重开编辑页，模式与
-    // 数值都保留（固定额回显两位小数）。
+    // 改「Custom」6% + $0 保存 → 跳回列表；重开编辑页，模式与
+    // 数值都保留（固定额回显两位小数）。#3308 起两个区块的选项文字都叫
+    // 「Custom」，按 name / value 取 Service Fee 这一组。
     await finance
-      .getByRole("radio", { name: "Set separately" })
+      .locator('input[name="feeMode"][value="custom"]')
       .check();
     await finance.getByLabel("Service Fee (%)").fill("6");
     await finance.getByLabel("Service Fee (fixed)").fill("0");
     await finance.getByRole("button", { name: "Save changes" }).click();
     await expect(finance).toHaveURL(new RegExp(`${CATEGORIES}$`));
-    // 列表页按行断言（#3028）：单独设置的行显示自己的费率，不带跟随标签。
+    // 列表页按行断言（#3028）：自定义费率的行显示自己的费率，不带跟随标签。
     const exteriorRow = categoryRow(finance, CATEGORY_NAME_EN);
     await expect(exteriorRow).toHaveCount(1);
     await expect(exteriorRow).toContainText("6% + NZ$0.00");
@@ -472,7 +473,7 @@ test.describe.serial("全局费率排期与 Category 跟随全局（#2938）", (
     await expect(serviceFeeCell).not.toContainText("Follows global");
     await openCategoryEdit(finance);
     await expect(
-      finance.getByRole("radio", { name: "Set separately" }),
+      finance.locator('input[name="feeMode"][value="custom"]'),
     ).toBeChecked();
     await expect(finance.getByLabel("Service Fee (%)")).toHaveValue("6");
     await expect(finance.getByLabel("Service Fee (fixed)")).toHaveValue("0.00");
@@ -511,7 +512,7 @@ test.describe.serial("全局费率排期与 Category 跟随全局（#2938）", (
     await expect(readonly).toHaveCount(1);
     await expect(readonly).toBeVisible();
     await expect(general.getByRole("radio", { name: "Follow global rate" })).toHaveCount(0);
-    await expect(general.getByRole("radio", { name: "Set separately" })).toHaveCount(0);
+    await expect(general.getByRole("radio", { name: "Custom" })).toHaveCount(0);
     await expect(general.getByLabel("Service Fee (%)")).toHaveCount(0);
     await expect(general.getByLabel("Service Fee (fixed)")).toHaveCount(0);
   });

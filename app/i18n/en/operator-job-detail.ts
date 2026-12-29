@@ -91,7 +91,7 @@ export default {
   // (ADR 0004). {amount} filled by code with split/join — t() has no
   // interpolation.
   "operator.jobDetail.events.abandon.variationAmount":
-    "Variation refund {amount}",
+    "Variation amount refund {amount}",
   "operator.jobDetail.events.abandon.variationServiceFee":
     "Variation Service Fee refund {amount}",
   "operator.jobDetail.events.abandon.variationPaymentFee":

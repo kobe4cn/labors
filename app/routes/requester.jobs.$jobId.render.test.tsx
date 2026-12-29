@@ -4982,13 +4982,13 @@ describe("/requester/jobs/:jobId 渲染：Variation 退款卡（#3049，en）", 
 
     expect(rowTexts(variationRefundCardOf(html))).toEqual([
       "1 Jan 2027, 9:00 am",
-      "Additional amount",
+      "Variation amount",
       "Refund processing",
       "NZ$30.00",
-      "Additional Service Fee",
+      "Variation Service Fee",
       "Refund processing",
       "NZ$1.50",
-      "Additional payment fee",
+      "Variation payment fee",
       "Refund processing",
       "NZ$1.15",
       "Refund total",
@@ -5035,13 +5035,13 @@ describe("/requester/jobs/:jobId 渲染：Variation 退款卡（#3049，en）", 
     });
 
     const card = variationRefundCardOf(html);
-    expect(card).not.toContain("Additional payment fee");
+    expect(card).not.toContain("Variation payment fee");
     expect(rowTexts(card)).toEqual([
       "1 Jan 2027, 9:00 am",
-      "Additional amount",
+      "Variation amount",
       "Refund processing",
       "NZ$25.00",
-      "Additional Service Fee",
+      "Variation Service Fee",
       "Refund processing",
       "NZ$1.25",
       "Refund total",
@@ -5082,13 +5082,13 @@ describe("/requester/jobs/:jobId 渲染：Variation 退款卡（#3049，en）", 
 
     expect(rowTexts(variationRefundCardOf(html))).toEqual([
       "1 Jan 2027, 9:00 am",
-      "Additional amount",
+      "Variation amount",
       "Refunded",
       "NZ$30.00",
-      "Additional Service Fee",
+      "Variation Service Fee",
       "Refunded",
       "NZ$1.50",
-      "Additional payment fee",
+      "Variation payment fee",
       "Refunded",
       "NZ$1.15",
       "Refund total",
@@ -5125,12 +5125,12 @@ describe("/requester/jobs/:jobId 渲染：Variation 退款卡（#3049，en）", 
 
     expect(rowTexts(variationRefundCardOf(html))).toEqual([
       "1 Jan 2027, 9:00 am",
-      "Additional amount",
+      "Variation amount",
       "Refunded",
       "NZ$12.00",
       "Will not be refunded automatically",
       "NZ$18.00",
-      "Additional Service Fee",
+      "Variation Service Fee",
       "Refunded",
       "NZ$1.50",
       "Refund total",
@@ -5268,10 +5268,10 @@ describe("/requester/jobs/:jobId 渲染：Variation 退款卡（#3049，zh-CN）
     expect(cards, "Variation 退款卡没渲染").toHaveLength(1);
     expect(rowTexts(cards[0]!)).toEqual([
       "2027年1月1日 09:00",
-      "追加金额",
+      "Variation 金额",
       "已退",
       "NZ$30.00",
-      "追加的平台服务费",
+      "Variation 平台服务费",
       "退款处理中",
       "NZ$1.50",
       "退款合计",

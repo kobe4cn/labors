@@ -1567,7 +1567,7 @@ describe("/operator/jobs/:jobId loader：放弃事件的 Variation 退款（#305
     expect(abandons).toHaveLength(3);
     // worker-1：三项都有，detail 整串（金额 1_000/50/10 分，合计 1_060 分）。
     expect(abandons[0]!.detail).toBe(
-      "24+ hours before the time window · Variation refund NZ$10.00" +
+      "24+ hours before the time window · Variation amount refund NZ$10.00" +
         " · Variation Service Fee refund NZ$0.50" +
         " · Variation payment fee refund NZ$0.10 · Total refund NZ$10.60",
     );
@@ -1575,7 +1575,7 @@ describe("/operator/jobs/:jobId loader：放弃事件的 Variation 退款（#305
     //（金额 2_000/100 分，合计只算两项 2_100 分）。
     expect(abandons[1]!.detail).toBe(
       "Less than 24 hours before the time window" +
-        " · Variation refund NZ$20.00 · Variation Service Fee refund NZ$1.00" +
+        " · Variation amount refund NZ$20.00 · Variation Service Fee refund NZ$1.00" +
         " · Total refund NZ$21.00",
     );
     // worker-3：开工后放弃、没有退款，只有分档文案、不出现金额。

@@ -2895,7 +2895,7 @@ describe("/operator/disputes/warranty/:claimId 裁决表单渲染", () => {
     ].map((match) => match[1]);
   }
 
-  it("canReject：出纯 POST 表单——隐藏 intent=rejectVerdict、页面读到的 submittedAt 与「Reject and return for resubmission」按钮，与确认按钮并排", () => {
+  it("canReject：出纯 POST 表单——隐藏 intent=rejectVerdict、页面读到的 submittedAt 与「Return for resubmission」按钮，与确认按钮并排", () => {
     const iso = "2026-12-11T12:30:00.456Z";
     const html = renderPage({
       verdict: AWAITING,
@@ -2920,7 +2920,7 @@ describe("/operator/disputes/warranty/:claimId 裁决表单渲染", () => {
     ].map((match) => match[1]);
     expect(values).toEqual([iso]);
     expect(forms[0]).toMatch(
-      /<button[^>]*type="submit"[^>]*>Reject and return for resubmission<\/button>/,
+      /<button[^>]*type="submit"[^>]*>Return for resubmission<\/button>/,
     );
     // 财务非提交人：确认与驳回两个按钮都在（待确认裁决旁）
     expect(confirmForms(html)).toHaveLength(1);
@@ -2942,7 +2942,7 @@ describe("/operator/disputes/warranty/:claimId 裁决表单渲染", () => {
       verdictBlock(html);
       expect(rejectForms(html)).toHaveLength(0);
       expect(html).not.toContain("rejectVerdict");
-      expect(html).not.toContain("Reject and return for resubmission");
+      expect(html).not.toContain("Return for resubmission");
     }
   });
 
@@ -2966,7 +2966,7 @@ describe("/operator/disputes/warranty/:claimId 裁决表单渲染", () => {
       verdict: AWAITING,
       canReject: true,
     });
-    expect(rejectForms(html)[0]).toMatch(/<button[^>]*>驳回，退回重填<\/button>/);
+    expect(rejectForms(html)[0]).toMatch(/<button[^>]*>退回重填<\/button>/);
   });
 
   // ---- 确认失败的 409 提示（#3186）：额度不足单独一条（含剩余额度），
@@ -2988,7 +2988,7 @@ describe("/operator/disputes/warranty/:claimId 裁决表单渲染", () => {
     const alerts = destructiveAlerts(html);
     expect(alerts).toHaveLength(1);
     expect(alerts[0]).toBe(
-      "Amount exceeds the Job&#x27;s remaining Guarantee of NZ$5.00. Reject it and resubmit.",
+      "Amount exceeds the Job&#x27;s remaining Guarantee of NZ$5.00. Return it for resubmission.",
     );
     // 完整文案断言已排除 conflict 文案；测试钩子唯一
     expect(html.match(/data-testid="warranty-verdict-overcap"/g)).toHaveLength(1);
@@ -3003,7 +3003,7 @@ describe("/operator/disputes/warranty/:claimId 裁决表单渲染", () => {
       const alerts = destructiveAlerts(html);
       expect(alerts).toHaveLength(1);
       expect(alerts[0]).toBe(
-        "Amount exceeds the Job&#x27;s remaining Guarantee of . Reject it and resubmit.",
+        "Amount exceeds the Job&#x27;s remaining Guarantee of . Return it for resubmission.",
       );
     }
     const missing = renderPage(
@@ -3011,7 +3011,7 @@ describe("/operator/disputes/warranty/:claimId 裁决表单渲染", () => {
       { error: "overCap" },
     );
     expect(destructiveAlerts(missing)[0]).toBe(
-      "Amount exceeds the Job&#x27;s remaining Guarantee of . Reject it and resubmit.",
+      "Amount exceeds the Job&#x27;s remaining Guarantee of . Return it for resubmission.",
     );
   });
 

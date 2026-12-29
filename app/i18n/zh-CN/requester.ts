@@ -444,9 +444,11 @@ const zhCN: Record<keyof typeof enRequester, string> = {
   // 费」按 GLOSSARY 译名；每行按网关结果显示已退 / 处理中，差额终态另
   // 标不自动退。合计行复用上面的 refundTotal。
   "requester.jobDetail.variationRefund.title": "Variation 退款",
-  "requester.jobDetail.variationRefund.amountLabel": "追加金额",
-  "requester.jobDetail.variationRefund.serviceFeeLabel": "追加的平台服务费",
-  "requester.jobDetail.variationRefund.paymentFeeLabel": "追加支付手续费",
+  // #3308：行名与运营端放弃行对齐（「Variation 金额退款」等），不再带
+  // 「追加」；待批准 Variation 区的「追加金额」是另一组键，不在本票范围。
+  "requester.jobDetail.variationRefund.amountLabel": "Variation 金额",
+  "requester.jobDetail.variationRefund.serviceFeeLabel": "Variation 平台服务费",
+  "requester.jobDetail.variationRefund.paymentFeeLabel": "Variation 支付手续费",
   "requester.jobDetail.variationRefund.refundedLabel": "已退",
   "requester.jobDetail.variationRefund.processingLabel": "退款处理中",
   "requester.jobDetail.variationRefund.notAutoRefundedLabel": "不会自动退回",

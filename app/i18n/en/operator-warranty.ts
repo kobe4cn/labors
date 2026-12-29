@@ -158,12 +158,14 @@ export default {
   // Guarantee allowance (#3186): {amount} is filled by code with
   // split/join — t() has no interpolation.
   "operator.warranty.dispute.verdict.confirm.error.overCap":
-    "Amount exceeds the Job's remaining Guarantee of {amount}. Reject it and resubmit.",
-  // Reject button beside the awaiting verdict (#3186): same four-eyes rule
-  // as confirm (finance, not the submitter).
+    "Amount exceeds the Job's remaining Guarantee of {amount}. Return it for resubmission.",
+  // Return-for-resubmission button beside the awaiting verdict (#3186):
+  // same four-eyes rule as confirm (finance, not the submitter). #3308:
+  // "reject" is reserved for the Operator's verdict option, so the button
+  // no longer says "Reject".
   "operator.warranty.dispute.verdict.reject.button":
-    "Reject and return for resubmission",
-  "operator.warranty.dispute.verdict.reject.saving": "Rejecting…",
+    "Return for resubmission",
+  "operator.warranty.dispute.verdict.reject.saving": "Returning…",
   "operator.warranty.dispute.verdict.confirm.selfSubmitted":
     "A ruling you submitted must be confirmed by another finance operator.",
   // Refund verdict whose claim has moved past refused/timedOut can never

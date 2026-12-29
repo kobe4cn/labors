@@ -487,7 +487,7 @@ test("Dispute 详情页 6 个运营命令各写一条审计、被拒不写，审
       "Dispute verdict submitted",
     );
     await expect(rowsOfObject(b).getByRole("cell").nth(2)).toHaveText(
-      "Dispute verdict ordering rework",
+      "Dispute verdict: rework ordered",
     );
     const revokeRowC = rowsOfObject(c).nth(0);
     await expect(revokeRowC.getByRole("cell")).toHaveText([
