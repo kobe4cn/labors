@@ -24004,7 +24004,7 @@ test.describe.serial("主链路", () => {
     // 扣回在打款批次里扣。
     await expect(
       fundsSection.getByText(
-        "The amount on each row is what you will receive for that assignment; the items under it add up to it. Recovery deductions (taken in the payout batch) and Additional Bonuses are not listed per assignment and are counted only in the totals above.",
+        "The amount on each row is what you will receive for that assignment; the items under it add up to it. Repair fee is what the platform Guarantee pays a reassigned worker for a warranty repair. Dispute ruling is what an operator awarded you when settling a dispute. Recovery deductions (taken in the payout batch) and Additional Bonuses are not listed per assignment and are counted only in the totals above.",
         { exact: true },
       ),
     ).toBeVisible();
@@ -24038,7 +24038,7 @@ test.describe.serial("主链路", () => {
     });
     await expect(
       zhFundsSection.getByText(
-        "每行金额是这一单进账的金额，下方分项相加等于行金额；Recovery 扣回（在打款批次里扣）和 Additional Bonus 不在按单列表里，只计入上方汇总。",
+        "每行金额是这一单进账的金额，下方分项相加等于行金额。返修费是质保返修改派给其他工人时由平台 Guarantee 出资支付的费用；Dispute 裁决是运营就 Dispute 作出裁决后判给你的金额。Recovery 扣回（在打款批次里扣）和 Additional Bonus 不在按单列表里，只计入上方汇总。",
         { exact: true },
       ),
     ).toBeVisible();
