@@ -152,8 +152,8 @@ test.describe.serial("Category 费率修改记录（#3054）", () => {
     // （paymentFeeMode 是支付手续费组独有；页面上 Service Fee 也有一个
     // 「Custom」radio，按名字选会命中两个）。
     await finance.locator('input[name="paymentFeeMode"][value="custom"]').check();
-    await finance.getByLabel("Payment fee (%)").fill("3");
-    await finance.getByLabel("Payment fee (fixed)").fill("0.50");
+    await finance.getByLabel("Payment Fee (%)", { exact: true }).fill("3");
+    await finance.getByLabel("Payment Fee (fixed)", { exact: true }).fill("0.50");
     await finance.getByRole("button", { name: "Save changes" }).click();
     await expect(finance).toHaveURL(new RegExp(`${CATEGORIES}$`));
 
@@ -164,7 +164,7 @@ test.describe.serial("Category 费率修改记录（#3054）", () => {
     await expect(rows).toHaveCount(before + 1);
     const firstCells = rows.nth(0).locator("td");
     await expect(firstCells.nth(0)).not.toHaveText("");
-    await expect(firstCells.nth(1)).toHaveText("Payment fee");
+    await expect(firstCells.nth(1)).toHaveText("Payment Fee");
     await expect(firstCells.nth(2)).toHaveText(
       "Follows global → Custom: 3% + NZ$0.50",
     );
