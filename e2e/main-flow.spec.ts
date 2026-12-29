@@ -11557,6 +11557,9 @@ test.describe.serial("主链路", () => {
   test("requester-1 详情页拉黑接单的 Worker：显示已拉黑与取消，worker 可抢列表按 Block 过滤（#739）", async () => {
     const page = requesterPage!;
     await page.goto(`/requester/jobs/${jobId}`);
+    // goto 后立刻点击撞上 hydrate 进行中会在水合窗口里抖动（#3489）：
+    // 先等水合接管再点（networkidle 不行，SSE 长连接等不到）。
+    await waitForHydration(page);
 
     const favorite = page.getByRole("button", { name: "Favorite this worker" });
     const block = page.getByRole("button", { name: "Block this worker" });
@@ -11583,6 +11586,8 @@ test.describe.serial("主链路", () => {
     ).toContainText("E2E main flow job");
 
     // 点 Remove：两个标记按钮回来、Blocked 状态消失，可抢列表恢复。
+    // 拉黑的 POST 302 后整页重载，同样先等水合接管再点（#3489）。
+    await waitForHydration(page);
     await page.getByRole("button", { name: "Remove" }).click();
     await expect(favorite).toBeVisible();
     await expect(block).toBeVisible();
@@ -15407,6 +15412,10 @@ test.describe.serial("主链路", () => {
         page.getByRole("heading", { name: "Variation awaiting approval" }),
       ).toBeVisible();
 
+      // 弹窗按钮是纯 React onClick（hydrate 前点击直接丢，#3489）：login()
+      // 等到 URL 就返回，标题是 SSR 出来的、可见不代表已 hydrate，先等水合
+      // 接管再点（#3410 同因）。
+      await waitForHydration(page);
       await page.getByRole("button", { name: "Abandon this assignment" }).click();
       const dialog = page.getByRole("dialog");
       await expect(dialog).toBeVisible();
@@ -21822,9 +21831,13 @@ test.describe.serial("主链路", () => {
     });
     await expect(photo).toBeVisible();
     await expect(photo).toHaveAttribute("src", /^\/photos\/[0-9a-f-]{36}$/);
-    expect(
-      await photo.evaluate((img) => (img as HTMLImageElement).naturalWidth),
-    ).toBeGreaterThan(0);
+    // <img> 有 CSS 尺寸，解码前就「可见」；evaluate 不重试，慢机上撞在
+    // 解码前就假失败（#3489）。照上面 expectPhotosLoaded 的写法轮询。
+    await expect
+      .poll(() =>
+        photo.evaluate((el) => (el as HTMLImageElement).naturalWidth),
+      )
+      .toBeGreaterThan(0);
 
     // 到期日填 NZ 今天：行内报错、申请仍在队列（记录不变）。
     const todayNz = localDayKey(new Date());
