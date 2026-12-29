@@ -4410,6 +4410,34 @@ test.describe.serial("主链路", () => {
     await expect(refundCard).toContainText("NZ$80.00");
   });
 
+  // Core cancelJob 带 expected price（#3316）：页面确认框带回 cancelPrice
+  // 且与当前价一致时，路由把确认价透传给 Core；价格没变照常取消。并发
+  // 窗口（路由比价通过后、Core 读价前被降价 → 409 cancelStale）浏览器
+  // 里造不出来，由路由测试「Core cancelJob 读价前被降价」覆盖。
+  test("详情页：取消请求带确认价透传 Core，价格未变照常取消（#3316）", async () => {
+    const page = requesterPage!;
+    const job = await publishE2eJob("requester-1", "E2E expected price cancel job");
+    await login(page, REQUESTER_PHONE, `/requester/jobs/${job.id}`);
+    await page.getByRole("button", { name: "Cancel job" }).click();
+    const dialog = page.getByRole("dialog");
+    await expect(dialog).toBeVisible();
+    await expect(dialog).toContainText("NZ$120.00");
+    const cancelResponse = page.waitForResponse(
+      (response) =>
+        response.request().method() === "POST" &&
+        response.url().includes(`/requester/jobs/${job.id}`),
+    );
+    await dialog.getByRole("button", { name: "Cancel job" }).click();
+    const response = await cancelResponse;
+    expect(response.request().postData()).toContain("cancelPrice=12000");
+    expect(response.status()).not.toBe(409);
+    await expect(
+      page.getByText("Refund processing", { exact: true }),
+    ).toBeVisible();
+    await expectJobStatus(page, job.id, "Cancelled");
+    await expect(page.getByText(PRICE_STALE_EN)).toHaveCount(0);
+  });
+
   // 退款差额按终态显示（#2335 Browser check）：差额记录是终止状态，不会
   // 自动补退，Requester 详情页单独成「Refund shortfall」卡，写已退与差额
   // 两个金额，不再算进「Refund processing」。夹具发一张单、Grab 前取消
