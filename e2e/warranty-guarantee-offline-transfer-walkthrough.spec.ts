@@ -315,6 +315,10 @@ test(
     // ---- 财务：裁决确认前先读对账页两列基线（#3335 之二：赔付分录从
     //      入账起就算「处理中 / 失败」，基线必须在确认前读，否则看不到
     //      这笔的增量）。----
+    // 读基线前先推进一次退款派发：共享库里前面用例（如 main-flow）留下的
+    // 未派发赔付分录会在本单派发时一起发出、把差值带偏，这里先清掉，基线
+    // 之后两列只因本单变动（#3335 之二）。
+    await advanceRefunds();
     await openReconciliation(finance);
     const reconBaseline = await guaranteeColumnCents(
       guaranteeReconCard(finance),

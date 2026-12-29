@@ -40,7 +40,7 @@ import type { Job } from "../app/core/ports";
 import { outstandingRecovery } from "../app/core/recovery";
 import { formatNzd } from "../app/i18n/money";
 import { cardOf, cell, rowsOf } from "./support/detail-rows";
-import { advanceRefundsWithInbox, repo } from "./support/db";
+import { advanceRefunds, advanceRefundsWithInbox, repo } from "./support/db";
 import {
   acceptAssignment,
   grabAndCheckIn,
@@ -395,6 +395,10 @@ test(
     // 裁决前的全库两列之和（= 已赔付合计，对账页差值的对照值）与对账页
     // 两列各自的基线（#3335 之二：赔付分录从入账起就算「处理中 / 失败」，
     // 基线必须在裁决确认前读，否则看不到这笔的增量）。
+    // 读基线前先推进一次退款派发：共享库里前面用例（如 main-flow）留下的
+    // 未派发赔付分录会在本单派发时一起发出、把差值带偏，这里先清掉，基线
+    // 之后两列只因本单变动（#3335 之二）。
+    await advanceRefunds();
     const paidBefore = paidToRequestersCents(await repo.listLedgerEntries());
     await openReconciliation(finance);
     const reconBaseline = await guaranteeColumnCents(
