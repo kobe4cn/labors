@@ -884,6 +884,7 @@ describe("parseStripeEvent：签名合法但结构错误（#3304 RFD-002）", ()
     { label: "体为 JSON null", raw: "null" },
     { label: "体为数组", raw: "[]" },
     { label: "体为数字", raw: "42" },
+    { label: "体为字符串", raw: '"evt_x"' },
   ])(
     "$label → 抛 StripeWebhookMalformedError，不是验签错",
     ({ raw }) => {
