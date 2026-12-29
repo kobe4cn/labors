@@ -15,7 +15,11 @@
 // requireOperator(request, "finance")，普通运营 403，账号必须 finance，
 // 直开登记页 URL。整场 e2e 共用一个库：operator 的 id 与手机号、Job
 // 标题都用本场独有的值。
+import { randomUUID } from "node:crypto";
+
 import { expect, test, type Locator, type Page, type TestInfo } from "@playwright/test";
+
+import { assertCents } from "../app/core/money";
 
 import { repo } from "./support/db";
 import { cancelE2eJob, publishE2eJob } from "./support/flow";
@@ -23,8 +27,10 @@ import { pngSize } from "./support/job-map";
 import { loginSoon } from "./support/login";
 
 // 发码 60 秒限频：本账号整场只登录一次，桌面与两台手机复用 storageState。
-// 号段 +64210000243 起，不与别的 spec 共用。
+// 号段 +64210000243 起，不与别的 spec 共用；#3340 的失败退款用例用
+// 另一个号（下一场还各自 storageState，避免同一账号并发登录会话互踢）。
 const FINANCE_OPERATOR_PHONE = "+64210000243";
+const REFUND_FAILED_OPERATOR_PHONE = "+64210000244";
 
 // 标题整套 e2e 唯一。
 const JOB_TITLE = "E2E refund registration mobile layout job";
@@ -197,6 +203,136 @@ test("退款登记页：手机卡片金额与按钮完整可见、页面不横�
           device.viewport,
           device.dpr,
           focus,
+        );
+      }
+    } finally {
+      await context.close();
+    }
+  }
+});
+
+// #3340：失败退款区块的手机卡片。给 Job price 分录（SECURED 出账）造一条
+// 25 小时前的 failed 网关退款（写法同 guarantee-offline-transfer-notification
+// 的 recordGatewayRefund + recordGatewayRefundEvent，createdAt/at 倒回 25
+// 小时）：该分录已有未作废网关退款 → 离开待登记列表（登记卡片 3→2）；退款
+// 进失败退款列表且满 24 小时 → 卡片里的「作废并重新派发」按钮可直接点到
+// （验收标准 2 的 e2e 断言）。
+test("退款登记页：失败退款的手机卡片金额与作废按钮完整可见、满 24 小时可直接点（#3340）", async ({
+  page,
+  browser,
+}, testInfo) => {
+  // 标题整套 e2e 唯一（与上面的 #3305 用例分开，失败退款挂在自己的 Job 上）。
+  const job = await publishE2eJob(
+    "requester-1",
+    "E2E refund registration mobile failed refund job",
+  );
+  await cancelE2eJob("requester-1", job.id);
+  await repo.createUser({
+    id: "operator-3340-refund-finance",
+    phone: REFUND_FAILED_OPERATOR_PHONE,
+    role: "operator",
+    operatorPermission: "finance",
+  });
+
+  // Job price 分录：取消流的退款分录里 SECURED 出账那条（工单价格）。
+  const entry = (await repo.listLedgerEntries()).find(
+    (candidate) =>
+      candidate.jobId === job.id && candidate.from.startsWith("SECURED:"),
+  );
+  expect(entry, "取消流产生了 Job price 分录").toBeDefined();
+
+  // 25 小时前的 failed 网关退款：满 24 小时可作废（服务端按 createdAt 算
+  // voidable 下发，页面只管渲染）。
+  const createdAt = new Date(Date.now() - 25 * 60 * 60 * 1000);
+  const reference = `re_e2e_3340_${randomUUID()}`;
+  const paymentIntentId =
+    (await repo.getJobPayment(job.id))?.paymentIntentId ??
+    `pi_e2e_3340_${job.id}`;
+  await repo.recordGatewayRefund({
+    ledgerEntryId: entry!.id,
+    jobId: job.id,
+    paymentIntentId,
+    amount: assertCents(entry!.amount),
+    reference,
+    createdAt,
+  });
+  await repo.recordGatewayRefundEvent({
+    refundId: reference,
+    paymentIntentId,
+    amount: assertCents(entry!.amount),
+    origin: "platform",
+    status: "failed",
+    at: createdAt,
+  });
+
+  const refundsUrl = `/operator/jobs/${job.id}/refunds`;
+  await loginSoon(page, REFUND_FAILED_OPERATOR_PHONE, refundsUrl);
+  const storageState = await page.context().storageState();
+
+  for (const device of [
+    { key: "desktop", viewport: { width: 1280, height: 800 }, dpr: 1 },
+    ...DEVICES,
+  ]) {
+    const context = await browser.newContext({
+      viewport: device.viewport,
+      deviceScaleFactor: device.dpr,
+      storageState,
+    });
+    try {
+      const page = await context.newPage();
+      await page.goto(refundsUrl);
+
+      if (device.key === "desktop") {
+        // 桌面：失败退款表的那一行在、按钮可用（双布局的桌面基线）。
+        const failedRow = page
+          .getByRole("row")
+          .filter({ hasText: reference });
+        await expect(failedRow).toHaveCount(1);
+        await expect(
+          failedRow.getByRole("button", { name: "Void and re-dispatch" }),
+        ).toBeEnabled();
+      } else {
+        // 待登记卡片 3→2：Job price 分录已有网关退款，离开待登记列表。
+        const registrationCards = page
+          .locator('ul[class~="md:hidden"] > li')
+          .filter({ hasText: "Register refund" });
+        await expect(registrationCards).toHaveCount(2);
+
+        // 失败退款卡片：按退款号定位，恰好一张；金额 dd 与作废按钮整串
+        // 可见（ratio 1），满 24 小时按钮可直接点（enabled、无时刻提示）。
+        const failedCard = page
+          .locator('ul[class~="md:hidden"] > li')
+          .filter({ hasText: reference });
+        await expect(failedCard).toHaveCount(1);
+        const amount = failedCard.locator("dd").filter({ hasText: "NZ$" });
+        await expect(amount).toHaveCount(1);
+        await amount.scrollIntoViewIfNeeded();
+        await expect(amount).toBeInViewport({ ratio: 1 });
+        const voidButton = failedCard.getByRole("button", {
+          name: "Void and re-dispatch",
+        });
+        await expect(voidButton).toHaveCount(1);
+        await expect(voidButton).toBeEnabled();
+        await voidButton.scrollIntoViewIfNeeded();
+        await expect(voidButton).toBeInViewport({ ratio: 1 });
+        await expect(failedCard).not.toContainText("less than 24 hours ago");
+
+        // 页面本身不横滚（main 与外壳层两层，同 #3305 的分层断言）。
+        await expect
+          .poll(() => overflowOf(page.locator("main")))
+          .toBeLessThanOrEqual(0);
+        await expect
+          .poll(() => overflowOf(page.locator("body > div.flex.min-h-0")))
+          .toBeLessThanOrEqual(0);
+
+        // 两台机型各截一张（附图），focus 用作废按钮。
+        await takeShot(
+          testInfo,
+          `refund-registration-3340-failed-${device.key}.png`,
+          page,
+          device.viewport,
+          device.dpr,
+          voidButton,
         );
       }
     } finally {
