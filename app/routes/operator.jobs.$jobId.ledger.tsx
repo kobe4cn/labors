@@ -1,11 +1,14 @@
 // /operator/jobs/:jobId/ledger（#2822，UAT R4 E-8b）：财务 Operator 的
 // 工单资金流水页（只读）。列出该工单的全部账本分录（时间正序）：类型
-// （按 memo 映射）、金额、资金方向（账户只显示种类不显示 id）；退款分录
+// （按 memo 映射；退款行统一显示 Refund，备注区分退的是哪一项，#3427）、
+// 金额、资金方向（账户只显示种类不显示 id）；退款分录
 // 附网关退款状态（已退 / 待派发 / 差额 / 网关外登记），付工人的分录附
 // Payout 信息（批次序号、待转账 / 已转账 / 失败，还没进批次的显示
-// 「待打款」）；底部合计：收款合计（发单方实付：Job 价格 + 平台服务费
-// + 支付手续费，#3003）、退款合计、付工人合计、平台服务费合计、支付
-// 手续费合计（#2995）。口径与排序在 app/operator/job-ledger.ts（纯函数），这里只查数、
+// 「待打款」）；底部合计（#3427）：收款合计（发单方实付：Job 价格 +
+// 平台服务费 + 支付手续费，#3003）、退款合计（只计实际退成功，待派发 /
+// 差额 / 退款失败单列）、付工人合计、平台服务费合计、支付手续费合计
+// （#2995，按净额，为 0 不显示）。口径与排序在
+// app/operator/job-ledger.ts（纯函数），这里只查数、
 // 算一次、渲染，Web 进程不存跨请求状态。
 // 财务门禁（ADR 0006）：布局 loader 只挡非 Operator，这里 loader 自己
 // requireOperator(request, "finance")（两个 loader 并行执行，见
@@ -25,6 +28,7 @@ import { fillTemplate } from "../i18n/template";
 import { loadOperatorJobDetail } from "../operator/job-detail";
 import {
   jobLedgerRows,
+  type JobLedgerRefundOf,
   type JobLedgerRefundStatus,
   type JobLedgerRow,
   type JobLedgerTypeKey,
@@ -111,6 +115,7 @@ export async function loader({ request, params }: Route.LoaderArgs) {
       amountCents: row.amountCents,
       fromKind: row.fromKind,
       toKind: row.toKind,
+      refundOf: row.refundOf,
       refund: row.refund,
       payout: row.payout,
       atText: formatDateTime(row.at, lang),
@@ -173,6 +178,14 @@ const REFUND_STATE_KEY: Record<JobLedgerRefundStatus["state"], MessageKey> = {
   external: "operator.jobLedger.refund.external",
   offlineTransfer: "operator.jobLedger.refund.offlineTransfer",
   failed: "operator.jobLedger.refund.failed",
+};
+
+/** 退款备注键：refundOf → 退的是哪一项（#3427，配合
+ *  operator.jobLedger.type.refundOf 模板显示「Refund · …」）。 */
+const REFUND_OF_KEY: Record<JobLedgerRefundOf, MessageKey> = {
+  jobPrice: "operator.jobLedger.refundOf.jobPrice",
+  serviceFee: "operator.jobLedger.refundOf.serviceFee",
+  paymentFee: "operator.jobLedger.refundOf.paymentFee",
 };
 
 /** 批次行状态复用打款页的文案（待转账 / 已转账 / 失败）。 */
@@ -272,13 +285,20 @@ export default function OperatorJobLedgerPage() {
     {
       key: "type",
       header: t(lang, "operator.jobLedger.column.type"),
-      render: (row) =>
-        row.typeKey === "other" && row.rawMemo !== null
+      render: (row) => {
+        // 退款行统一显示 Refund，备注区分退的是哪一项（#3427）。
+        if (row.refundOf !== null) {
+          return fillTemplate(t(lang, "operator.jobLedger.type.refundOf"), {
+            item: t(lang, REFUND_OF_KEY[row.refundOf]),
+          });
+        }
+        return row.typeKey === "other" && row.rawMemo !== null
           ? // 未知类型原样带出 memo（只在「其他」里下发），财务对得上账。
             fillTemplate(t(lang, "operator.jobLedger.type.otherWithMemo"), {
               memo: row.rawMemo,
             })
-          : t(lang, TYPE_KEY[row.typeKey]),
+          : t(lang, TYPE_KEY[row.typeKey]);
+      },
     },
     {
       key: "amount",
@@ -365,6 +385,28 @@ export default function OperatorJobLedgerPage() {
                   </dd>
                 </div>
               ) : null}
+              {/* 差额与待派发同是退款合计的分项（已排除，单列展示，
+                  #3427）：为 0 不渲染。 */}
+              {totals.refundShortfallCents > 0 ? (
+                <div className="flex items-baseline justify-between gap-4">
+                  <dt className="text-sm text-muted-foreground">
+                    {t(lang, "operator.jobLedger.totals.refundShortfall")}
+                  </dt>
+                  <dd>
+                    <Money cents={totals.refundShortfallCents} lang={lang} />
+                  </dd>
+                </div>
+              ) : null}
+              {totals.refundProcessingCents > 0 ? (
+                <div className="flex items-baseline justify-between gap-4">
+                  <dt className="text-sm text-muted-foreground">
+                    {t(lang, "operator.jobLedger.totals.refundProcessing")}
+                  </dt>
+                  <dd>
+                    <Money cents={totals.refundProcessingCents} lang={lang} />
+                  </dd>
+                </div>
+              ) : null}
               <div className="flex items-baseline justify-between gap-4">
                 <dt className="text-sm text-muted-foreground">
                   {t(lang, "operator.jobLedger.totals.paidToWorker")}
@@ -373,22 +415,28 @@ export default function OperatorJobLedgerPage() {
                   <Money cents={totals.paidToWorkerCents} lang={lang} />
                 </dd>
               </div>
-              <div className="flex items-baseline justify-between gap-4">
-                <dt className="text-sm text-muted-foreground">
-                  {t(lang, "operator.jobLedger.totals.serviceFee")}
-                </dt>
-                <dd>
-                  <Money cents={totals.serviceFeeCents} lang={lang} />
-                </dd>
-              </div>
-              <div className="flex items-baseline justify-between gap-4">
-                <dt className="text-sm text-muted-foreground">
-                  {t(lang, "operator.jobLedger.totals.paymentFee")}
-                </dt>
-                <dd>
-                  <Money cents={totals.paymentFeeCents} lang={lang} />
-                </dd>
-              </div>
+              {/* 服务费 / 手续费按净额（#3427）：全额退回后净额为 0，
+                  不渲染该行。 */}
+              {totals.serviceFeeCents !== 0 ? (
+                <div className="flex items-baseline justify-between gap-4">
+                  <dt className="text-sm text-muted-foreground">
+                    {t(lang, "operator.jobLedger.totals.serviceFee")}
+                  </dt>
+                  <dd>
+                    <Money cents={totals.serviceFeeCents} lang={lang} />
+                  </dd>
+                </div>
+              ) : null}
+              {totals.paymentFeeCents !== 0 ? (
+                <div className="flex items-baseline justify-between gap-4">
+                  <dt className="text-sm text-muted-foreground">
+                    {t(lang, "operator.jobLedger.totals.paymentFee")}
+                  </dt>
+                  <dd>
+                    <Money cents={totals.paymentFeeCents} lang={lang} />
+                  </dd>
+                </div>
+              ) : null}
             </dl>
           </Card>
         </>
