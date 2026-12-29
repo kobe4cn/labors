@@ -8508,6 +8508,51 @@ export function repositoryContract(
       },
     );
 
+    // #3357（#3299）：抢单列表本页的 Requester 评分改走批量端口。契约锁
+    // 三件事：每个传入 id 都有一项（无评分的键 { average: null, count: 0 }）；
+    // 非法形状与重复 id 不抛错；数值口径与逐个 ratingSummaryFor 完全一致
+    //（对每个传入 id 直接对比两者，防止批量实现与单查分叉）。
+    it("ratingSummariesFor 每个传入 id 都有一项，非法与重复 id 不抛错，数值与逐个 ratingSummaryFor 一致", async () => {
+      const first = await acceptedAssignment(repo, 1);
+      const second = await acceptedAssignment(repo, 2);
+      await repo.saveRating({
+        assignmentId: first.id,
+        raterSide: "worker",
+        raterId: "worker-1",
+        rateeId: "requester-1",
+        score: 4,
+        createdAt: PUBLISHED_AT,
+      });
+      await repo.saveRating({
+        assignmentId: second.id,
+        raterSide: "worker",
+        raterId: "worker-2",
+        rateeId: "requester-2",
+        score: 5,
+        createdAt: PUBLISHED_AT,
+      });
+      const ids = [
+        "requester-1",
+        "requester-2",
+        "missing",
+        "requester-1", // 重复 id 合并成一项，不抛错
+        ...controlChars.map((entry) => entry.value), // 非法形状按无评分
+      ];
+      const summaries = await repo.ratingSummariesFor(ids);
+      // 去重后的每个传入 id 都有一项，键不多不少
+      expect([...summaries.keys()].sort()).toEqual([...new Set(ids)].sort());
+      // 数值口径与逐个调用一致（对每个传入 id 都比对，含重复与非法 id）
+      for (const id of ids) {
+        const summary = await repo.ratingSummaryFor(id);
+        expect(Object.keys(summary).sort()).toEqual(["average", "count"]);
+        expect(summaries.get(id)).toEqual(summary);
+      }
+      // 具体值：有评分的平均分、无评分的零值形状
+      expect(summaries.get("requester-1")).toEqual({ average: 4, count: 1 });
+      expect(summaries.get("requester-2")).toEqual({ average: 5, count: 1 });
+      expect(summaries.get("missing")).toEqual({ average: null, count: 0 });
+    });
+
     it("saveRating 分配 id；ratingSummaryFor 跨 Assignment 聚合同一被评方的平均分", async () => {
       const first = await acceptedAssignment(repo, 1);
       const second = await acceptedAssignment(repo, 2);

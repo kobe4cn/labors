@@ -1,6 +1,7 @@
 // /operator/warranty-claims（#1544，质保 4a/6；「全部」视图在 #2950）：
 // 运营后台的只读 Warranty Claim 列表。默认是待处理队列，列出等运营处理
-// 的三种 Claim（refused、timedOut、reassigned）；?view=all 切到全部视图，
+// 的四种 Claim（refused、timedOut、reassigned、recoveryEscalated，#3328）；
+// ?view=all 切到全部视图，
 // 所有状态的 Claim 都列出、也能点进详情（只读浏览入口，队列的含义不变，
 // 方案 B 见本票的 sandcastle:decided 评论）。筛选只靠 URL（不认识的 view
 // 值回落默认队列），Web 进程里不存状态。页头说明跟随视图（#2983）；

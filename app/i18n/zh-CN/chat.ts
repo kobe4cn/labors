@@ -23,6 +23,8 @@ const zhCN: Record<keyof typeof enChat, string> = {
   "chat.readOnly.noShowOverturned": "工人已不在这张单上，聊天只读。",
   "chat.readOnly.jobCancelled": "这张工单已取消，聊天只读。",
   "chat.error.body": "请输入 1–2000 个字符的消息。",
+  // 正文含非法字符（孤立代理项 / U+FFFD，#3398）：与长度提示分开的专门提示。
+  "chat.error.invalidCharacters": "消息里有无法识别的字符，请删掉后再发送。",
 };
 
 export default zhCN;

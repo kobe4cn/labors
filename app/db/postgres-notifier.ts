@@ -373,6 +373,19 @@ function eventFromRow(row: NotificationRow): RowParse {
           }
         : { ok: false, reason: "badParams" };
     }
+    // Recovery 已记录（WAR-038，#3328）：读回校验与写入侧
+    // （pickNotificationEvent 的 requireString）对称——三个 id 缺了或不是
+    // 字符串就没有可信的跳转目标，按坏行跳过。
+    case "warrantyRecoveryRecorded": {
+      const { jobId, assignmentId, claimId } = row.params;
+      const valid =
+        typeof jobId === "string" &&
+        typeof assignmentId === "string" &&
+        typeof claimId === "string";
+      return valid
+        ? { ok: true, event: { kind: row.kind, jobId, assignmentId, claimId } }
+        : { ok: false, reason: "badParams" };
+    }
     // 72 小时自动验收（R5-02）：读回校验与写入侧（pickNotificationEvent）
     // 对称——warrantyEndsOn 是合法 dayKey 或 null（无质保期），jobId /
     // assignmentId 不是字符串、日期不合法的行按坏行跳过，不编造半截

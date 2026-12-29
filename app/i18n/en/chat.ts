@@ -36,6 +36,9 @@ const en = {
   // 发送正文校验失败（空 / 只有空白 / 超过 2000 字符 / 非文本）。
   "chat.error.body":
     "Enter a message of 1 to 2000 characters.",
+  // 正文含非法字符（孤立代理项 / U+FFFD，#3398）：与长度提示分开的专门提示。
+  "chat.error.invalidCharacters":
+    "Your message contains characters we can't recognise. Delete them and send again.",
 };
 
 export default en;

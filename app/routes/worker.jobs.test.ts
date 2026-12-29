@@ -500,7 +500,11 @@ describe("/worker/jobs loader：可抢列表", () => {
       score: 4,
       createdAt: new Date(),
     });
-    const summary = vi.spyOn(workerRouteState.repo!, "ratingSummaryFor");
+    const summarySingle = vi.spyOn(workerRouteState.repo!, "ratingSummaryFor");
+    const summaryBatch = vi.spyOn(
+      workerRouteState.repo!,
+      "ratingSummariesFor",
+    );
     const cookie = await commitLogin(new Request("http://x/"), "worker-1");
 
     for (const url of ["http://x/worker/jobs", "http://x/worker/jobs.data"]) {
@@ -526,12 +530,88 @@ describe("/worker/jobs loader：可抢列表", () => {
       expect(text).not.toContain("worker-2");
       expect(text).not.toContain("requester-1");
     }
-    // 两张卡同一个 Requester：评分聚合只查一次（两次 loader 请求各一次，
-    // 第二次请求前清零）。
-    summary.mockClear();
+    // 两张卡同一个 Requester：本页评分聚合批量查一次（#3357，两次 loader
+    // 请求各一次，第二次请求前清零），不再逐个 ratingSummaryFor。
+    summarySingle.mockClear();
+    summaryBatch.mockClear();
     await loader(jobsLoaderArgs({ Cookie: cookie }));
-    expect(summary).toHaveBeenCalledTimes(1);
-    expect(summary).toHaveBeenCalledWith("requester-1");
+    expect(summaryBatch).toHaveBeenCalledTimes(1);
+    expect(summaryBatch).toHaveBeenCalledWith(["requester-1"]);
+    expect(summarySingle).toHaveBeenCalledTimes(0);
+  });
+
+  // #3357（#3299）：本页 Requester 评分一条批量查询，不再 N+1——本页
+  // 5 个不同 Requester 时 ratingSummariesFor 只调 1 次（入参是去重后的
+  // 5 个 id），逐个的 ratingSummaryFor 调 0 次；批量结果按 id 回填各行。
+  it("本页 5 个不同 Requester：ratingSummariesFor 调 1 次、ratingSummaryFor 调 0 次，各行带回各自的评分聚合（#3357）", async () => {
+    const { loader, commitLogin } = await loadJobs();
+    const repo = workerRouteState.repo!;
+    await seedWorkerRouteUsers(repo);
+    // 夹具只建了 requester-1 / requester-2，3–5 补建（形状照夹具）。
+    for (const [n, phone] of [
+      [3, "+64210000011"],
+      [4, "+64210000012"],
+      [5, "+64210000013"],
+    ] as const) {
+      await repo.createUser({
+        id: `requester-${n}`,
+        phone,
+        role: "requester",
+      });
+    }
+    const jobs: Job[] = [];
+    for (let slot = 0; slot < 5; slot++) {
+      jobs.push(
+        await seedOpenJob(repo, undefined, {
+          requesterId: `requester-${slot + 1}`,
+          slot,
+        }),
+      );
+    }
+    // requester-1 名下一条真实评分（#975：挂在 Assignment 上，worker-2
+    // 抢走 slot 5 的单，grabbed 不进下面的列表断言）：证明批量结果按 id
+    // 回填，而不是整页同一个值。
+    const assignment = await seedClaimedAssignment(repo, 5);
+    await repo.saveRating({
+      assignmentId: assignment.id,
+      raterSide: "worker",
+      raterId: "worker-2",
+      rateeId: "requester-1",
+      score: 4,
+      createdAt: new Date(),
+    });
+    const summarySingle = vi.spyOn(repo, "ratingSummaryFor");
+    const summaryBatch = vi.spyOn(repo, "ratingSummariesFor");
+    const cookie = await commitLogin(new Request("http://x/"), "worker-1");
+
+    const result = (await loader(jobsLoaderArgs({ Cookie: cookie }))) as {
+      rows: Array<{ id: string; requesterRating: Record<string, unknown> }>;
+    };
+    // 先断言列表内容：5 张单都在，评分才有比对对象。
+    expect(result.rows.map((row) => row.id).sort()).toEqual(
+      jobs.map((job) => job.id).sort(),
+    );
+    const byId = new Map(result.rows.map((row) => [row.id, row]));
+    expect(byId.get(jobs[0]!.id)!.requesterRating).toEqual({
+      average: 4,
+      count: 1,
+    });
+    for (const job of jobs.slice(1)) {
+      expect(byId.get(job.id)!.requesterRating).toEqual({
+        average: null,
+        count: 0,
+      });
+    }
+    // 计数：批量 1 次、入参是去重后的 5 个 id；逐个 0 次。
+    expect(summaryBatch).toHaveBeenCalledTimes(1);
+    expect([...summaryBatch.mock.calls[0]![0]].sort()).toEqual([
+      "requester-1",
+      "requester-2",
+      "requester-3",
+      "requester-4",
+      "requester-5",
+    ]);
+    expect(summarySingle).toHaveBeenCalledTimes(0);
   });
 
   // #748（#15 验收标准）：Organization 名义发布的 Job 对 Worker 显示

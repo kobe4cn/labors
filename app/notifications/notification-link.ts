@@ -197,6 +197,13 @@ export function notificationHref(
         ? `/worker/warranty-repairs/${event.claimId}`
         : `/worker/assignments/${event.assignmentId}`;
     }
+    case "warrantyRecoveryRecorded":
+      // Recovery 已记录（WAR-038，#3328）发给被记 Recovery 的原 Worker：
+      // 直达 Assignment 详情（从打款列表看 Recovery 的扣回进度）。
+      // Requester 一侧收不到，保底回本页。
+      return role === "worker"
+        ? `/worker/assignments/${event.assignmentId}`
+        : null;
     case "paymentVerificationRequired":
       // #1449（#1339 的决定 Q1 / Q3）：离线扣卡需要验证的单不自动恢复，
       // 回来完成验证 = 管理员在付款方式页重新绑卡，所以跳该 Organization
@@ -326,6 +333,8 @@ export function notificationTextKey(event: NotificationEvent): MessageKey {
       return "notifications.event.warrantyRepairSubmitted";
     case "warrantyClaimClosed":
       return "notifications.event.warrantyClaimClosed";
+    case "warrantyRecoveryRecorded":
+      return "notifications.event.warrantyRecoveryRecorded";
     default: {
       // 只可能是上面没列到的 kind：类型上不可达。
       const exhaustive: never = event;

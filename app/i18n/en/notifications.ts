@@ -162,6 +162,10 @@ const en = {
     'The repair for job "{title}" has been submitted. Please review it.',
   "notifications.event.warrantyClaimClosed":
     'The repair for job "{title}" is confirmed done and the warranty claim is closed.',
+  // Recovery 已记录（WAR-038，#3328）：发给被记 Recovery 的原 Worker。
+  // 金额不出现（#27 的红线），赔付与 Recovery 的明细在 Assignment 详情页看。
+  "notifications.event.warrantyRecoveryRecorded":
+    'The platform paid a warranty refund for job "{title}" and recorded a Recovery against you; it will be deducted from your future payouts.',
   // 72 小时自动验收（R5-02）：发给发单方一侧。带质保期的插质保到期日
   //（{date}，新西兰当地日，服务端按语言格式化）；没有质保期的换不带
   // 日期的文案。金额、验收方式不出现（#27 的红线），状态在 Job 详情页看。

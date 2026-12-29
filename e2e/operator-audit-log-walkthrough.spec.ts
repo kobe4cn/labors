@@ -326,7 +326,10 @@ test.describe.serial("Audit Log 走通（#3109）", () => {
       }
 
       // 导航「审计记录」→ 点该 Worker 的数据主体链接按主体筛选：本次
-      // 核验恰好两行 Identity photo viewed（证件照 + 自拍），逐格断言。
+      // 核验有 1～2 行 Identity photo viewed，逐格断言。证件照与自拍是同一
+      // 核验对象，#3333 起查看类审计按 10 分钟窗口去重：两张图先后到达时
+      // 只记一条，并发到达时各写一条（议题接受的少去重），写法同
+      // operator-sensitive-read-audit-scenario。
       const main = await openAuditLog(general!);
       const subjectLink = main
         .getByRole("link", { name: WORKER_NAME, exact: true })
@@ -343,8 +346,10 @@ test.describe.serial("Audit Log 走通（#3109）", () => {
         .getByRole("row")
         .filter({ hasText: "Identity photo viewed" })
         .filter({ hasText: verificationObjectText });
-      await expect(photoRows).toHaveCount(2);
-      for (const index of [0, 1]) {
+      await expect(photoRows.first()).toBeVisible();
+      const photoRowCount = await photoRows.count();
+      expect(photoRowCount).toBeLessThanOrEqual(2);
+      for (let index = 0; index < photoRowCount; index++) {
         await expect(photoRows.nth(index).getByRole("cell")).toHaveText([
           /\S/,
           GENERAL_NAME,

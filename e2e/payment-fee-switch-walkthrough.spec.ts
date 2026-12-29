@@ -73,7 +73,7 @@ const NOT_CHARGED = "Not charged (covered by the platform)";
 const SAVED_BANNER =
   "Saved. The schedule takes effect automatically at its effective time.";
 const PAYMENT_FEE_OFF_CHECKBOX =
-  "Don't charge payment fee (covered by the platform)";
+  "Don't charge Payment Fee (covered by the platform)";
 
 /** 本文件专用账号（号段 +64210030470 起）。 */
 const FINANCE = {
@@ -212,9 +212,9 @@ async function submitFeeRates(
     .getByRole("checkbox", { name: PAYMENT_FEE_OFF_CHECKBOX, exact: true })
     .setChecked(paymentFeeOff);
   if (!paymentFeeOff) {
-    await fill("Payment fee percent (%)", fields.paymentFeePercent ?? "2.7");
+    await fill("Payment Fee percent (%)", fields.paymentFeePercent ?? "2.7");
     await fill(
-      "Payment fee fixed amount (NZ$)",
+      "Payment Fee fixed amount (NZ$)",
       fields.paymentFeeFixed ?? "0.30",
     );
   }
@@ -226,14 +226,14 @@ async function submitFeeRates(
   await expect(page.getByText(SAVED_BANNER)).toBeVisible();
 }
 
-/** 当前生效卡的两行值（Service Fee / Payment fee 的顺序）。 */
+/** 当前生效卡的两行值（Service Fee / Payment Fee 的顺序）。 */
 async function expectCurrentRates(
   page: Page,
   serviceFee: string,
   paymentFee: string,
 ): Promise<void> {
   const current = cardOf(page, "Currently effective");
-  await expect(current.locator("dt")).toHaveText(["Service Fee", "Payment fee"]);
+  await expect(current.locator("dt")).toHaveText(["Service Fee", "Payment Fee"]);
   await expect(current.locator("dd")).toHaveText([serviceFee, paymentFee]);
 }
 
@@ -641,10 +641,10 @@ test.describe.serial("支付手续费开关走通（#3047）", () => {
       }),
     ).toBeChecked();
     await expect(
-      card.getByLabel("Payment fee percent (%)", { exact: true }),
+      card.getByLabel("Payment Fee percent (%)", { exact: true }),
     ).toHaveValue("2.7");
     await expect(
-      card.getByLabel("Payment fee fixed amount (NZ$)", { exact: true }),
+      card.getByLabel("Payment Fee fixed amount (NZ$)", { exact: true }),
     ).toHaveValue("0.30");
 
     // 取消勾选、立即生效保存：当前生效回到 2.7% + NZ$0.30。
@@ -667,14 +667,14 @@ test.describe.serial("支付手续费开关走通（#3047）", () => {
     await expect(
       finance.locator('input[name="paymentFeeMode"][value="global"]'),
     ).toBeChecked();
-    await expect(finance.getByLabel("Payment fee (%)")).toHaveCount(0);
+    await expect(finance.getByLabel("Payment Fee (%)", { exact: true })).toHaveCount(0);
     await finance.locator('input[name="paymentFeeMode"][value="custom"]').check();
-    await finance.getByLabel("Payment fee (%)").fill("3");
-    await finance.getByLabel("Payment fee (fixed)").fill("0.50");
+    await finance.getByLabel("Payment Fee (%)", { exact: true }).fill("3");
+    await finance.getByLabel("Payment Fee (fixed)", { exact: true }).fill("0.50");
     await finance.getByRole("button", { name: "Save changes" }).click();
     await expect(finance).toHaveURL(new RegExp(`${CATEGORIES}$`));
 
-    // 列表行：Payment fee 显示自己的 3% + NZ$0.50，Service Fee 仍跟随全局。
+    // 列表行：Payment Fee 显示自己的 3% + NZ$0.50，Service Fee 仍跟随全局。
     const exteriorRow = categoryRow(finance, CATEGORY_NAME_EN);
     await expect(exteriorRow).toHaveCount(1);
     await expect(exteriorRow).toContainText("3% + NZ$0.50");
@@ -687,8 +687,8 @@ test.describe.serial("支付手续费开关走通（#3047）", () => {
     await expect(
       finance.locator('input[name="paymentFeeMode"][value="custom"]'),
     ).toBeChecked();
-    await expect(finance.getByLabel("Payment fee (%)")).toHaveValue("3");
-    await expect(finance.getByLabel("Payment fee (fixed)")).toHaveValue("0.50");
+    await expect(finance.getByLabel("Payment Fee (%)", { exact: true })).toHaveValue("3");
+    await expect(finance.getByLabel("Payment Fee (fixed)", { exact: true })).toHaveValue("0.50");
   });
 
   test("Requester 在自定义 Category 发 Job B：Payment Fee NZ$4.28；UI 加价 NZ$140 的 Top-up 沿用快照 NZ$1.13；Job A 金额不变", async () => {
@@ -769,7 +769,7 @@ test.describe.serial("支付手续费开关走通（#3047）", () => {
     await openCategoryEdit(finance, CATEGORY_NAME_EN, CATEGORY_ID);
     await finance.locator('input[name="paymentFeeMode"][value="off"]').check();
     // 选「关闭」后两个输入框消失。
-    await expect(finance.getByLabel("Payment fee (%)")).toHaveCount(0);
+    await expect(finance.getByLabel("Payment Fee (%)", { exact: true })).toHaveCount(0);
     await finance.getByRole("button", { name: "Save changes" }).click();
     await expect(finance).toHaveURL(new RegExp(`${CATEGORIES}$`));
     // 列表行显示「Not charged (covered by the platform)」。
@@ -820,7 +820,7 @@ test.describe.serial("支付手续费开关走通（#3047）", () => {
     // 普通保存，不是被拦的请求。
     await general.goto("/operator/jobs");
     await openCategoryEdit(general, CATEGORY_NAME_EN, CATEGORY_ID);
-    await expect(general.getByText("Payment fee", { exact: true })).toHaveCount(
+    await expect(general.getByText("Payment Fee", { exact: true })).toHaveCount(
       1,
     );
     await expect(general.getByText(NOT_CHARGED, { exact: true })).toBeVisible();
