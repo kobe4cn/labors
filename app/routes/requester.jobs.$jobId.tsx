@@ -187,7 +187,7 @@ import {
 } from "../requester/payment-return";
 import { usePaymentReturnPolling } from "../requester/payment-return-poller";
 import { getServerContentTranslator } from "../translate/translator.server";
-import { TranslatedText } from "../ui/translated-text";
+import { MachineTranslatedMark, TranslatedText } from "../ui/translated-text";
 import { Alert } from "../ui/alert";
 import { Button } from "../ui/button";
 import { Card } from "../ui/card";
@@ -3607,6 +3607,10 @@ export default function RequesterJobDetailPage() {
             {/* 标题只放译文纯文本：TranslatedText 是块级元素进不了
                 PageHeader 的 h1，原文收进描述区的 <details>（#807）。 */}
             {translatedTitle ?? title}
+            {/* 标题是机翻内容时同样加标记（#3303，JOB-052）：写法同
+                Worker 详情页标题下方的标记，全站样式一致；译文为空串按
+                无译文处理（同 TranslatedText 的口径）。 */}
+            {translatedTitle ? <MachineTranslatedMark lang={lang} /> : null}
             {/* 已判 No-show 且 Job 仍是 grabbed（#2660 #2651 验收遗留）：
                 状态签用 No-show 专用文案，不再显示「工人已退出」——
                 Worker 并没有主动退出，是被规则判定的。误判成立（#2734）

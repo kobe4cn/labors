@@ -5,6 +5,8 @@
 // 没配 Key 不在这里处理（#1361 起组装时抛错，没有「不可用」的 translator）。
 // 缓存用 InMemoryTranslationCache，Translator 用 RecordingTranslator
 //（core 层不连真实服务）。
+import { createHash } from "node:crypto";
+
 import { describe, expect, it, vi } from "vitest";
 
 import {
@@ -520,6 +522,18 @@ describe("sourceHashOf", () => {
 
     expect(sourceHashOf({ text: "修剪树篱吧", lang: "zh-CN" })).not.toBe(base);
     expect(sourceHashOf({ text: "修剪树篱", lang: "en" })).not.toBe(base);
+  });
+
+  // #3303：哈希输入带术语表版本前缀——术语表上线会改变译文口径，
+  // 上线前缓存的错译（grab →「取货」等）要因前缀不同而自然失效。这里
+  // 锁死输入格式：去掉前缀或改格式（含升版本号）都会让这条变红，逼着
+  // 有意识地同步更新。
+  it("哈希输入带术语表版本前缀（glossary-v1）", () => {
+    expect(sourceHashOf({ text: "修剪树篱", lang: "zh-CN" })).toBe(
+      createHash("sha256")
+        .update("glossary-v1\nzh-CN\n修剪树篱")
+        .digest("hex"),
+    );
   });
 });
 
