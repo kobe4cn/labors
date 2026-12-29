@@ -34833,11 +34833,13 @@ test.describe.serial("主链路", () => {
   //（专用管理员 + 不设 paymentLimitCents 的专用 Member），以组织名义
   // 发一张 open 单。管理员的改价卡里没有「需由有权限
   // 的成员操作」提示；Member 打开同一张单，改价输入框下方有且只有一条
-  // 提示。e2e 跑生产构建、收款开关关着，加价先被「加价未开放」拦（拦截
-  // 顺序同 action：收款开关先于权限），所以这里只断言 Member 加价时提交
-  // 禁用；无权限错误文案（paymentNotAuthorized）的回显由渲染测试与开发
-  // 服务下的 Browser check 截图覆盖。降价与取消照常：降到 NZ$110 后价格
-  // 区按新价更新，取消确认后徽章变 Cancelled。
+  // 提示。两人都打收款实例（E2E_PAYMENT_BASE_URL，写法同
+  // price-change-cancel-refund / top-up-walkthrough）：主服务收款开关关着，
+  // 加价会先被「加价未开放」拦（拦截顺序同 action：收款开关先于权限），
+  // 走不到无权限这条客户端分支。收款实例上 Member 填 150 时要看到无权限
+  // 错误文案（paymentNotAuthorized）、提交禁用；管理员填 150 时提交可用、
+  // 没有这条错误。降价与取消照常：降到 NZ$110 后价格区按新价更新，取消
+  // 确认后徽章变 Cancelled。
   test("详情页：无额度的 Organization Member 看到「需由有权限的成员操作」，加价禁提交，降价与取消照常；管理员无提示（#3421）", async ({
     browser,
   }) => {
@@ -34872,10 +34874,19 @@ test.describe.serial("主链路", () => {
     const detailPath = `/requester/jobs/${job.id}`;
     const hintText =
       "Raising the price needs to be done by a member with permission to pay";
+    const notAuthorizedText =
+      "You don't have permission to use the Organization's payment method to raise the price.";
+    const paymentBaseUrl = process.env.E2E_PAYMENT_BASE_URL;
+    if (paymentBaseUrl === undefined) {
+      throw new Error(
+        "e2e 缺少 E2E_PAYMENT_BASE_URL：应由 npm run e2e（e2e/run.ts）注入收款实例地址",
+      );
+    }
 
-    // 管理员：改价卡和价格输入框都在且唯一，没有提示。
+    // 管理员：改价卡和价格输入框都在且唯一，没有提示；加价到 NZ$150
+    // 时提交可用、没有无权限错误（只填不提交）。
     const adminContext = await browser.newContext({
-      baseURL: process.env.E2E_BASE_URL,
+      baseURL: paymentBaseUrl,
     });
     try {
       const adminPage = await adminContext.newPage();
@@ -34887,12 +34898,20 @@ test.describe.serial("主链路", () => {
       await expect(
         adminPage.getByText(hintText, { exact: true }),
       ).toHaveCount(0);
+      const adminUpdateButton = adminPage.getByRole("button", {
+        name: "Update price",
+      });
+      await adminPage.getByLabel("New job price").fill("150");
+      await expect(adminUpdateButton).toBeEnabled();
+      await expect(
+        adminPage.getByText(notAuthorizedText, { exact: true }),
+      ).toHaveCount(0);
     } finally {
       await adminContext.close();
     }
 
     const memberContext = await browser.newContext({
-      baseURL: process.env.E2E_BASE_URL,
+      baseURL: paymentBaseUrl,
     });
     try {
       const page = await memberContext.newPage();
@@ -34904,9 +34923,13 @@ test.describe.serial("主链路", () => {
       await expect(page.getByText(hintText, { exact: true })).toHaveCount(1);
       await expect(page.getByText(hintText, { exact: true })).toBeVisible();
 
-      // 加价（高于原价 NZ$120）：提交禁用。
+      // 加价（高于原价 NZ$120）：收款开着，拦下它的只有无权限这条客户端
+      // 分支——显示无权限错误、提交禁用。
       const updateButton = page.getByRole("button", { name: "Update price" });
       await page.getByLabel("New job price").fill("150");
+      await expect(
+        page.getByText(notAuthorizedText, { exact: true }),
+      ).toBeVisible();
       await expect(updateButton).toBeDisabled();
 
       // 降价到 NZ$110：提交后价格明细按新价更新（取消确认框里也有
