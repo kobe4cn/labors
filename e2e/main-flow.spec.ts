@@ -4282,6 +4282,11 @@ test.describe.serial("主链路", () => {
   // 改价输入框随重读同步到新价（#3200 浏览器验收 ⚠️）：标签页 A 自己
   // 改过价（输入框里是手输的值），标签页 B 再降价后，A 取消拿到 409
   // 重读，输入框跟着价格卡显示 80.00，不再停在 A 早先手输的 100。
+  // 价格变化导致取消落败的专用提示（#3324），中英文各一条。
+  const PRICE_STALE_EN =
+    "The price has changed, so the cancellation amounts may be different. Check the updated amounts and confirm again.";
+  const PRICE_STALE_ZH =
+    "价格已变化，取消的金额可能不同。请查看更新后的金额再确认。";
   test("详情页：标签页 A 改过价后被别处降价，409 重读后改价输入框显示新价（#3200）", async () => {
     const page = requesterPage!;
     const job = await publishE2eJob("requester-1", "E2E price input resync job");
@@ -4308,17 +4313,49 @@ test.describe.serial("主链路", () => {
     ).toContainText("NZ$80.00");
     await pageB.close();
 
-    // A 按旧价确认 → 409 重读：价格卡与改价输入框都是 80.00。
+    // A 按旧价确认 → 409 重读：价格卡与改价输入框都是 80.00。阶段没变、
+    // 只有价格变了，提示用价格专用文案（#3324），不是泛指的 stale。
     await dialog.getByRole("button", { name: "Cancel job" }).click();
-    await expect(page.getByText("status or price has changed")).toBeVisible();
+    await expect(page.getByRole("alert")).toHaveText(PRICE_STALE_EN);
     await expect(priceCard).toContainText("NZ$80.00");
     await expect(page.getByLabel("New job price")).toHaveValue("80.00");
+
+    // 中文界面重复一遍（#3324 Browser check）：A 打开取消确认框（按
+    // 80.00），B 降到 60，A 按旧价确认 → 中文价格专用文案。用完切回 en。
+    const detailUrl = `/requester/jobs/${job.id}`;
+    try {
+      await switchLang(page, "zh-CN", detailUrl);
+      await expect(
+        page.getByRole("button", { name: "取消工单", exact: true }),
+      ).toBeVisible({ timeout: 60_000 });
+      await page.getByRole("button", { name: "取消工单", exact: true }).click();
+      const zhDialog = page.getByRole("dialog");
+      await expect(zhDialog).toContainText("NZ$80.00");
+      const zhPageB = await page.context().newPage();
+      await zhPageB.goto(detailUrl);
+      await zhPageB.getByLabel("新的工单价格").fill("60");
+      await zhPageB.getByRole("button", { name: "更新价格" }).click();
+      await expect(
+        zhPageB.getByText("工单价格", { exact: true }).first().locator(".."),
+      ).toContainText("NZ$60.00");
+      await zhPageB.close();
+      await zhDialog.getByRole("button", { name: "取消工单" }).click();
+      await expect(page.getByRole("alert")).toHaveText(PRICE_STALE_ZH);
+      await expect(
+        page.getByText("工单价格", { exact: true }).first().locator(".."),
+      ).toContainText("NZ$60.00");
+    } finally {
+      await switchLang(page, "en", detailUrl);
+      await expect(
+        page.getByRole("button", { name: "Cancel job", exact: true }),
+      ).toBeVisible({ timeout: 60_000 });
+    }
   });
 
   // 先降价、后到的取消按确认价判 stale（#3200）：确认框按页面加载时的
   // 120.00 显示退款金额，另一个标签页把价格降到 80.00 后再确认，action
-  // 比对 cancelPrice 与当前价不一致 → 409 重读，提示泛指「状态或价格
-  // 有变化」；重读后按 80.00 确认才取消成功、按 80.00 退款。
+  // 比对 cancelPrice 与当前价不一致 → 409 重读，提示用价格专用文案
+  //（#3324）；重读后按 80.00 确认才取消成功、按 80.00 退款。
   test("详情页：降价与取消先后执行，取消按新价重读（#3200）", async () => {
     const page = requesterPage!;
     const job = await publishE2eJob("requester-1", "E2E stale cancel job");
@@ -4341,11 +4378,9 @@ test.describe.serial("主链路", () => {
     ).toContainText("NZ$80.00");
 
     // 标签页 A 按旧价 120.00 确认：409 重读，Job 仍 open、价格 80.00，
-    // 页面出现泛指「状态或价格有变化」的重读提示。
+    // 页面出现价格专用的重读提示（#3324：阶段没变、只有价格变了）。
     await dialog.getByRole("button", { name: "Cancel job" }).click();
-    await expect(
-      page.getByText("status or price has changed"),
-    ).toBeVisible();
+    await expect(page.getByRole("alert")).toHaveText(PRICE_STALE_EN);
     // Requester 视角 open 的徽章文案（#159），不是 common.status.open。
     await expectJobStatus(page, job.id, "Waiting for a worker");
     await expect(
@@ -29324,7 +29359,7 @@ test.describe.serial("主链路", () => {
     }
   });
 
-  test("送货单：取货定位不偏离直接提交；完工偏离先弹确认框，中文文案确认后提交成功（#1903）", async () => {
+  test("送货单：取货定位不偏离直接提交；完工偏离先弹确认框，正文写明送达地址（中英文），确认后提交成功（#1903、#3324）", async () => {
     // 取货坐标（Mount Wellington 附近）与送达坐标（Ponsonby 附近）：
     // 取货伪造定位离取货点约 55 米（< 500 米，不弹框），完工伪造定位
     // 离送达点 13 公里以上（弹框）。期望米数按同一口径现算。
@@ -29408,17 +29443,51 @@ test.describe.serial("主链路", () => {
       await expect(dialog).toBeVisible();
       await expect(dialog.getByText("定位偏离", { exact: true })).toBeVisible();
       await expect(
-        // #2845：13 公里以上，弹框显示公里（toFixed(1)）。
-        dialog.getByText(`你的定位离工单地址约 ${(expectedMeters / 1000).toFixed(1)} 公里，确认在现场吗？`, {
+        // #2845：13 公里以上，弹框显示公里（toFixed(1)）。送货单完工的
+        // 对比点是送达地址，正文写明「送达地址」（#3324）。
+        dialog.getByText(`你的定位离送达地址约 ${(expectedMeters / 1000).toFixed(1)} 公里，确认在现场吗？`, {
           exact: true,
         }),
       ).toBeVisible();
-      await dialog.getByRole("button", { name: "确认在现场" }).click();
-
+      // 先取消，切回 en 再提交一次，断言英文正文写「drop-off address」
+      //（#3324 Browser check）。切语言整页跳转后 stub 的采集计数从头数，
+      // 第 1 次是 nearPickupFix——离送达点同样 13 公里以上，期望公里数
+      // 按这个定位现算（同口径：haversine 取整米再 toFixed(1)）。
+      await dialog.getByRole("button", { name: "取消" }).click();
+      await expect(page.getByRole("dialog")).toHaveCount(0);
+      const detailUrl = `/worker/assignments/${assignment.id}`;
+      await switchLang(page, "en", detailUrl);
+      const enSubmit = page.getByRole("button", {
+        name: "Submit evidence",
+        exact: true,
+      });
+      await expect(enSubmit).toBeVisible({ timeout: 60_000 });
+      await expect(page.getByText("Take photo", { exact: true })).toBeVisible();
+      await page
+        .locator('input[name="photos"]')
+        .setInputFiles([PLACEHOLDER_PHOTO, PLACEHOLDER_PHOTO]);
+      await page.locator('textarea[name="note"]').fill("Delivered straight from pickup.");
+      await enSubmit.click();
+      const nearPickupKm = (
+        Math.round(
+          haversineKm(dropoffCoords, {
+            lat: nearPickupFix.latitude,
+            lng: nearPickupFix.longitude,
+          }) * 1000,
+        ) / 1000
+      ).toFixed(1);
+      const enDialog = page.getByRole("dialog");
+      await expect(enDialog).toBeVisible();
       await expect(
-        page.getByRole("button", { name: "提交完工凭证", exact: true }),
-      ).toHaveCount(0);
-      await statusBadge(page, "已提交完工凭证");
+        enDialog.getByText(
+          `Your location is about ${nearPickupKm} km from the drop-off address. Are you on site?`,
+          { exact: true },
+        ),
+      ).toBeVisible();
+      await enDialog.getByRole("button", { name: "Yes, I'm on site" }).click();
+
+      await expect(enSubmit).toHaveCount(0);
+      await statusBadge(page, "Evidence submitted");
       // 收尾走正常验收（evidenceSubmitted → accepted）：在途口径
       // （grab-limits 的 IN_PROGRESS_STATUSES）里 accepted 不算进行中，
       // worker-1 的在途单数回到原值，#1403 用例按「恰好顶满」抬高并发

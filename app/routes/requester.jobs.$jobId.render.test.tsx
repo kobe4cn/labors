@@ -434,6 +434,9 @@ type DetailActionData =
       conflict: true;
       intent: "changePrice" | "cancel" | "hide" | "rate" | "escalate";
     }
+  // 取消确认时阶段 / 价格已变的 409（#784 审查、#3200）：reason 区分
+  // 落败原因，价格变化用专用文案（#3324）。
+  | { conflict: true; intent: "cancelStale"; reason: "phase" | "price" }
   | {
       conflict: true;
       intent: "approveVariation" | "rejectVariation";
@@ -3512,6 +3515,53 @@ describe("/requester/jobs/:jobId 渲染：改价 / 取消（#394，en）", () =>
     expect(html).toContain("status has changed, so it can&#x27;t be changed or cancelled here");
     expect(html).not.toContain("can no longer be accepted here");
   });
+
+  // 取消落败的 409（#3324）：reason=price 用价格专用文案，reason=phase
+  // 仍是原 stale 文案；en / zh 各一。按 role="alert" 元素断言（#1101）。
+  it.each([
+    {
+      label: "en",
+      reason: "price" as const,
+      lang: "en" as Lang,
+      text: "The price has changed, so the cancellation amounts may be different. Check the updated amounts and confirm again.",
+      other: "The job's status or price has changed since you opened this page",
+    },
+    {
+      label: "zh-CN",
+      reason: "price" as const,
+      lang: "zh-CN" as Lang,
+      text: "价格已变化，取消的金额可能不同。请查看更新后的金额再确认。",
+      other: "打开页面后工单的状态或价格有变化",
+    },
+    {
+      label: "en",
+      reason: "phase" as const,
+      lang: "en" as Lang,
+      text: "The job's status or price has changed since you opened this page, so the amounts may be different. Check the updated amounts and confirm again.",
+      other: "The price has changed, so the cancellation amounts",
+    },
+    {
+      label: "zh-CN",
+      reason: "phase" as const,
+      lang: "zh-CN" as Lang,
+      text: "打开页面后工单的状态或价格有变化，取消的金额可能不同。请查看更新后的金额再确认。",
+      other: "价格已变化",
+    },
+  ])(
+    "取消落败 reason=$reason（$label）：alert 用价格专用 / 原 stale 文案",
+    ({ reason, lang, text, other }) => {
+      const html = renderDetail(DETAIL, lang, {
+        conflict: true,
+        intent: "cancelStale",
+        reason,
+      });
+
+      // 页面先有 alert（目标存在且恰好一条），再断言它不含另一条文案。
+      expect(alertTexts(html)).toContain(text);
+      expect(alertTexts(html)).toHaveLength(1);
+      expect(alertTexts(html)[0]).not.toContain(other);
+    },
+  );
 
   it("改价的 400（priceUnchanged，输入未变）：字段错误回显", () => {
     const html = renderDetail(DETAIL, "en", {
