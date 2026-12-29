@@ -26,6 +26,10 @@
 // 或没有阶段记录的照旧推所有匹配 Worker；进入下一阶段后给新获得资格
 // 的人补推在 #1230。
 //
+// #3322：待推单数超过额度时（额度不够分到每张单），每轮都从最早发布
+// 的单起分会让排在后面的单一直分不到。游标记上一轮最后一张实际分到
+// 额度的单，下一轮从它之后开始轮换——后发的单也能进入本轮。
+//
 // 本文件静态引入 new-job-push（连带 worker-visibility 的 nz-suburbs 约
 // 234KB 数据表）：只能被测试与调度接线（#826 的 marketplace.server.ts）
 // 引用，不能从 app/core/marketplace/*、app/core/marketplace.ts 或路由
@@ -53,21 +57,48 @@ export function newJobPushRule(deps: {
   /** 单轮发送上限（SYS-016），省略时用 NEW_JOB_PUSH_MAX_PUBLISHES_PER_ROUND。 */
   maxPublishesPerRound?: number;
 }): (now: Date) => Promise<void> {
+  // 轮换游标（#3322）：只存在规则闭包里（进程内存），不落库——调度
+  // 进程重启后从最早发布的单重新开始，最坏多等一轮，可接受。
+  // lastServedPublishedAt 用于游标单已不在 due（推完 / 被 Grab）时，
+  // 按发布时间定位下一轮的起点。
+  let lastServedJobId: string | undefined;
+  let lastServedPublishedAt = 0;
   return async (now: Date) => {
     // 额度对象每轮新建：跨轮共享会把上一轮的用量带到下一轮。
     const budget = {
       remaining:
         deps.maxPublishesPerRound ?? NEW_JOB_PUSH_MAX_PUBLISHES_PER_ROUND,
     };
-    const due = (await deps.repo.listJobs())
+    let due = (await deps.repo.listJobs())
       .filter((job) => job.status === "open" && job.newJobPushedAt === undefined)
       // 按发布时间从早到晚轮转（#3150）；同刻发布的保持 listJobs 的
       // 插入顺序（两个仓库实现都按插入序返回，sort 稳定）。
       .sort((a, b) => a.publishedAt.getTime() - b.publishedAt.getTime());
+    // 轮换起点（#3322）：游标单还在 due 时，把它之后的单转到队首（游
+    // 标及之前的单垫后）；游标单已不在（推完 / 被 Grab）时，从发布时
+    // 间晚于它的第一张开始；没有游标（首轮）或游标之后没有更晚的单
+    // 时保持原顺序（从最早发布的开始）。轮换只改顺序：份额均分公式
+    // 与「份额恰好用完不写 newJobPushedAt」的判定都不受影响。
+    if (lastServedJobId !== undefined) {
+      const served = due.findIndex((job) => job.id === lastServedJobId);
+      if (served >= 0) {
+        due = [...due.slice(served + 1), ...due.slice(0, served + 1)];
+      } else {
+        const next = due.findIndex(
+          (job) => job.publishedAt.getTime() > lastServedPublishedAt,
+        );
+        if (next > 0) due = [...due.slice(next), ...due.slice(0, next)];
+      }
+    }
     for (const [index, job] of due.entries()) {
       // 总额度用完（SYS-016）：本轮到此为止，剩下的 Job 与 Worker
       // 留给下一轮续推。
       if (budget.remaining <= 0) break;
+      // 这张单分到了份额、即将进入推送：更新游标，下一轮从它之后
+      // 开始（#3322）。进推送就更新、不等推送结果——推送抛错的单
+      // 每轮仍会随轮换被重试，且不会因它卡住后面单的起点。
+      lastServedJobId = job.id;
+      lastServedPublishedAt = job.publishedAt.getTime();
       // 每轮额度在待推 Job 之间均分（#3150）：本轮份额 = 剩余额度 ÷
       // 剩余待推单数（向上取整，至少 1），某张单没用完的份额留给后面
       // 的单——后发的单不再排在整轮额度之后长时间等前一张推完。额度

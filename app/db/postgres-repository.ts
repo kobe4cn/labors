@@ -636,6 +636,11 @@ function rejectionsFromJson(value: Rejection[]): Rejection[] {
   return value.map((rejection) => ({
     ...rejection,
     rejectedAt: new Date(rejection.rejectedAt),
+    // 打回时快照的那一版提交时刻（#3327）：jsonb 里同样序列化成字符串；
+    // 旧数据没有这个键时也不放键
+    ...(rejection.evidenceSubmittedAt === undefined
+      ? {}
+      : { evidenceSubmittedAt: new Date(rejection.evidenceSubmittedAt) }),
   }));
 }
 

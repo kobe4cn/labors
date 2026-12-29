@@ -732,6 +732,7 @@ describe("loadOperatorJobDetail 的事件记录：取消（#2824）", () => {
         event.kind === "cancel",
     );
     // plumbing 预置 Call-out Fee $80：退款 = 价格 − Call-out（不是全额退款）。
+    // 退款状态（#3327）：网关退款尚未派发、没有回执，整笔按处理中。
     expect(cancel).toEqual({
       at: cancelledAt,
       kind: "cancel",
@@ -739,6 +740,10 @@ describe("loadOperatorJobDetail 的事件记录：取消（#2824）", () => {
       refundCents: 2_000,
       callOutCents: 8_000,
       fullRefund: false,
+      refundState: "processing",
+      refundedCents: 0,
+      failedCents: 0,
+      processingCents: 2_000,
     });
     expect(detail?.events.map((event) => event.kind)).toEqual([
       "grab",

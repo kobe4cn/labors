@@ -116,6 +116,17 @@ export default {
   "operator.jobDetail.events.cancel.refund": "Refund {amount}",
   "operator.jobDetail.events.cancel.callOut": "Call-out {amount}",
   "operator.jobDetail.events.cancel.fullRefund": "Full refund",
+  // Gateway refund status (#3327, LEDG-005): the cancel row shows the
+  // actual refund state, same source as the ledger page; non-refunded
+  // states no longer append "Full refund". Partial failure lists refunded
+  // and failed separately, plus a processing segment when any.
+  "operator.jobDetail.events.cancel.refundFailed": "Refund failed {amount}",
+  "operator.jobDetail.events.cancel.refundProcessing":
+    "Refund processing {amount}",
+  "operator.jobDetail.events.cancel.refundPartial":
+    "{refunded} refunded · {failed} refund failed",
+  "operator.jobDetail.events.cancel.refundPartialProcessing":
+    "{processing} processing",
   "operator.jobDetail.events.cancel.timeUnknown":
     "Cancelled (time not recorded)",
 };

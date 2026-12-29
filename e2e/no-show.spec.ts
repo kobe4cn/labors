@@ -10,7 +10,7 @@
 // 「延长结束时间 → 重新放出 → 另一个 Worker 在抢单列表看到并 Grab」在
 // e2e/main-flow.spec.ts 的「No-show 后延长重新放出：Worker 抢单列表、Job
 // 详情、任务详情都按新结束时间显示（#2707）」，「Worker 申诉 → Operator
-// 裁定误判成立 → 明细不再有这次 No-show」在 e2e/no-show-appeal.spec.ts 的
+// 裁定误判成立 → 明细里这次 No-show 标为已撤销」在 e2e/no-show-appeal.spec.ts 的
 // 误判裁定场景（#2695），两者都有可失败的断言、CI 全量跑。
 //
 // 没有种子数据：窗口开始挪到 2 小时前（同 no-show-cancel-scenario 的造数，
