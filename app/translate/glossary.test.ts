@@ -122,6 +122,29 @@ describe("protectTerms：金额保护（#3303 VAR-005，只做 en 方向）", ()
   it("目标不是 en 时金额不保护", () => {
     expect(protectTerms("50元", "zh-CN").protectedCount).toBe(0);
   });
+
+  it.each(["清理两块草坪", "一块地", "搬三块木板"])(
+    "「块」后紧跟汉字是量词，不当金额：%s 不保护、往返不变",
+    (source) => {
+      const { html, protectedCount } = protectTerms(source, "en");
+
+      expect(protectedCount).toBe(0);
+      expect(html).not.toContain("NZ$");
+      expect(unprotect(html)).toBe(source);
+    },
+  );
+
+  it.each([
+    ["三百块", SPAN_OF("NZ$300")],
+    ["三百块，给现金", `${SPAN_OF("NZ$300")}，给现金`],
+    ["300块。", `${SPAN_OF("NZ$300")}。`],
+    ["五块钱", SPAN_OF("NZ$5")],
+  ])("「块」后不是汉字或是「块钱」仍算金额：%s", (source, expected) => {
+    const { html, protectedCount } = protectTerms(source, "en");
+
+    expect(protectedCount).toBe(1);
+    expect(html).toBe(expected);
+  });
 });
 
 describe("protectTerms / unprotect：HTML 转义往返", () => {
