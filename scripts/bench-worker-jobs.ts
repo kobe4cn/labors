@@ -569,7 +569,8 @@ function positiveIntFlag(flag: string, raw: string): number {
 /**
  * 解析命令行参数（#3353）：数字参数必须是正整数，加 --scenario /
  * --servers / --dump / --compare。不认识的参数直接抛错（拼错的场景名
- * 不该被静默忽略、跑成默认场景）。pgPoolMaxRaw 是 PG_POOL_MAX 环境变量
+ * 不该被静默忽略、跑成默认场景）；--dump / --compare 只用于 realistic，
+ * 且 workers 不能少于 DUMP_WORKER_COUNT。pgPoolMaxRaw 是 PG_POOL_MAX 环境变量
  * 的原始值（--pool-max 没给时用）。
  */
 export function parseArgs(
@@ -626,6 +627,18 @@ export function parseArgs(
         break;
       default:
         throw new Error(`不认识的参数 ${flag}`);
+    }
+  }
+  // dump / compare 只在 realistic 分支执行：default 场景照收会静默跳过
+  // 比对还以退出码 0 报成功（fail-open），这里直接拒绝。
+  if (dumpDir !== undefined || compareDir !== undefined) {
+    if (scenario !== "realistic") {
+      throw new Error("--dump / --compare 只用于 --scenario realistic");
+    }
+    if (workers < DUMP_WORKER_COUNT) {
+      throw new Error(
+        `--dump / --compare 需要前 ${DUMP_WORKER_COUNT} 名工人：--workers 不能少于 ${DUMP_WORKER_COUNT}，收到 ${workers}`,
+      );
     }
   }
   return {

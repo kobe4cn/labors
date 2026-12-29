@@ -165,13 +165,39 @@ describe("parseArgs（#3353）", () => {
 
   it("--dump / --compare 记录目录；不给时键不存在", () => {
     const withDirs = parseArgs(
-      ["--dump", "/tmp/bench-dump", "--compare", "/tmp/bench-base"],
+      [
+        "--scenario",
+        "realistic",
+        "--dump",
+        "/tmp/bench-dump",
+        "--compare",
+        "/tmp/bench-base",
+      ],
       undefined,
     );
     expect(withDirs.dumpDir).toBe("/tmp/bench-dump");
     expect(withDirs.compareDir).toBe("/tmp/bench-base");
     expect(parseArgs([], undefined)).not.toHaveProperty("dumpDir");
     expect(parseArgs([], undefined)).not.toHaveProperty("compareDir");
+  });
+
+  it("--dump / --compare 只用于 realistic：default 场景给了直接抛错（不静默跳过比对）", () => {
+    expect(() => parseArgs(["--compare", "d"], undefined)).toThrow(
+      /--dump \/ --compare 只用于 --scenario realistic/,
+    );
+    expect(() => parseArgs(["--dump", "d"], undefined)).toThrow(
+      /--dump \/ --compare 只用于 --scenario realistic/,
+    );
+  });
+
+  it("--dump / --compare 要求 workers 不少于 3（dump 取前 3 名工人）", () => {
+    expect(() =>
+      parseArgs(["--scenario", "realistic", "--workers", "2", "--dump", "d"], undefined),
+    ).toThrow(/--workers 不能少于 3/);
+    expect(
+      parseArgs(["--scenario", "realistic", "--workers", "3", "--dump", "d"], undefined)
+        .dumpDir,
+    ).toBe("d");
   });
 
   it.each(["fast", "REALISTIC", ""])("--scenario 只认 default / realistic：%s 抛错", (value) => {
