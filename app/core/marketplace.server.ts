@@ -300,7 +300,10 @@ export function getServerMarketplace(): Marketplace {
         // withInstantPayment，而 webhook / 调度推进走组装结果本身。
         settle: () => assembled,
       }),
-      jobExpiryRule({ repo: getServerRepository() }),
+      // #3313：过期成功后给 Requester 一侧发 jobExpiredUnclaimed 站内
+      // 通知。notifier 用 getServerNotifier()——只写站内、不挂短信出口
+      //（写法同上面的 noShowAutoCancelRule），不用上面的 SmsNotifier。
+      jobExpiryRule({ repo: getServerRepository(), notifier: getServerNotifier() }),
       // #2328 拆 3 / #2296 拆 4：Job 状态已与其来源不匹配的 pending
       // Top-up（Price Change 的 Job 不再 open、Variation 的 Job 不再
       // grabbed）由调度规则「取消 PI 再作废」，排在 Job 过期规则之后

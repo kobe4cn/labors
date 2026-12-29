@@ -39,18 +39,19 @@ async function setup() {
   const repo = new InMemoryRepository();
   await useZeroPaymentFee(repo);
   const payments = new FakePaymentGateway();
+  const notifier = new FakeNotifier();
   const marketplace = createMarketplace({
     clock,
     repo,
     payments,
-    notifier: new FakeNotifier(),
+    notifier,
     photos: new InMemoryPhotoStore(),
     sms: new FakeSmsSender(),
     // settle 懒取 marketplace：规则只在 advanceToNow 时执行，那时变量
     // 已赋值（生产接线 marketplace.server.ts 同款写法）
     dueRules: [
       paymentReconcileRule({ repo, payments, settle: () => marketplace }),
-      jobExpiryRule({ repo }),
+      jobExpiryRule({ repo, notifier }),
     ],
   });
   return { clock, repo, payments, marketplace };

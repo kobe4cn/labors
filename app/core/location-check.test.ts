@@ -13,6 +13,7 @@ import { lookupSuburb } from "./nz-suburbs";
 import type { Job } from "./ports";
 import {
   LOCATION_MISMATCH_THRESHOLD_M,
+  distanceBandOf,
   locationCheck,
   locationCheckTarget,
 } from "./location-check";
@@ -105,6 +106,30 @@ function exactly500mPair(): { target: LatLng; fix: LatLng } {
     target: { lat: lat + k * (Math.abs(lat) * 2 ** -52), lng: 0 },
     fix,
   };
+}
+
+/**
+ * 正北方向的点对：fix 落在落库网格上（规范化不动它），target 按逆公式
+ * 从 meters 反推。exact 为真时在 target 上按 ulp 微调，直到 haversine
+ * 算回的距离精确等于 meters——档位整边界（2000 米）用，`<=` 改 `<`
+ * 这类实现改动会让边界用例变红。
+ */
+function northPair(
+  meters: number,
+  exact = false,
+): { target: LatLng; fix: LatLng } {
+  const fix = snapLatLng({ lat: 45 * 0.0001, lng: 0 });
+  const raw = fix.lat - ((meters / 1000 / 6371) * 180) / Math.PI;
+  if (!exact) {
+    return { target: { lat: raw, lng: 0 }, fix };
+  }
+  for (let k = -16384; k <= 16384; k += 1) {
+    const target = { lat: raw + k * (Math.abs(raw) * 2 ** -52), lng: 0 };
+    if (haversineKm(target, fix) * 1000 === meters) {
+      return { target, fix };
+    }
+  }
+  throw new Error(`构造恰好 ${meters} 米的点对失败`);
 }
 
 describe("locationCheckTarget", () => {
@@ -305,5 +330,69 @@ describe("locationCheckTarget + locationCheck（送货类两个对比点）", ()
       kind: "estimate",
       km: haversineKm(center!, snapLatLng(fix)),
     });
+  });
+});
+
+describe("distanceBandOf", () => {
+  it("判定值恰好等于 500 米：within500m（复用 locationCheck 的 500 米点对，与 Mismatch 口径一致）", () => {
+    const { target, fix } = exactly500mPair();
+
+    expect(distanceBandOf(target, fix)).toBe("within500m");
+  });
+
+  it("500.1 米：500mTo2km（超过 500 米即出第一档）", () => {
+    const { target, fix } = northPair(500.1);
+
+    expect(distanceBandOf(target, fix)).toBe("500mTo2km");
+  });
+
+  it("判定值恰好等于 2000 米：500mTo2km（2000 米整还在第二档，<= 改 < 会红）", () => {
+    const { target, fix } = northPair(2000, true);
+
+    expect(distanceBandOf(target, fix)).toBe("500mTo2km");
+  });
+
+  it("2000.1 米：beyond2km", () => {
+    const { target, fix } = northPair(2000.1);
+
+    expect(distanceBandOf(target, fix)).toBe("beyond2km");
+  });
+
+  it("target 不做落库规范化（snap target 会把 2000 米边界点翻到上一档）", () => {
+    const fix = snapLatLng({ lat: 45 * 0.0001, lng: 0 });
+    // fix 正北 0.018 度再往回 0.00004 度：原始距离约 1997 米（500mTo2km），
+    // 若把 target 规范到 4 位小数网格（0.0225）就变成约 2001 米（beyond2km）。
+    const target = { lat: fix.lat + 0.018 - 0.00004, lng: 0 };
+    expect(haversineKm(target, fix) * 1000).toBeLessThanOrEqual(2000);
+    expect(haversineKm(snapLatLng(target), fix) * 1000).toBeGreaterThan(2000);
+
+    expect(distanceBandOf(target, fix)).toBe("500mTo2km");
+  });
+
+  it("与 locationCheck 的 Mismatch 判定同一口径（#3441）：不判偏离 ⟺ within500m", () => {
+    const target: LatLng = { lat: -36.9471, lng: 174.876 };
+    const pairs = [
+      exactly500mPair(),
+      northPair(500.1),
+      northPair(2000, true),
+      northPair(2000.1),
+      { target, fix: fixNorthOf(target, 300) },
+      { target, fix: fixNorthOf(target, 1500) },
+      { target, fix: fixNorthOf(target, 100_000) },
+    ];
+
+    for (const { target, fix } of pairs) {
+      const check = locationCheck(target, undefined, fix);
+      if (check.kind !== "exact") throw new Error("应是 exact");
+      if (check.mismatch) {
+        expect(distanceBandOf(target, fix)).not.toBe("within500m");
+      } else {
+        expect(distanceBandOf(target, fix)).toBe("within500m");
+      }
+    }
+    // 远距离的点对要落进最外档，锁住档位不是只有前两档
+    expect(distanceBandOf(target, fixNorthOf(target, 100_000))).toBe(
+      "beyond2km",
+    );
   });
 });
