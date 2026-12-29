@@ -791,3 +791,23 @@ describe("warranty_dispute_verdict_rejections 迁移：只插入触发器（#324
     );
   });
 });
+
+describe("assignments 验收方式与重新放出时刻迁移：两句 ADD COLUMN，可空不加 CHECK（#3318）", () => {
+  const files = migrationFiles().filter((name) => name.startsWith("0117_"));
+
+  it("drizzle 下有且只有一个 0117 迁移", () => {
+    expect(files, "drizzle/ 下应有且只有一个 0117_ 迁移").toHaveLength(1);
+  });
+
+  it("恰好两句 ADD COLUMN（acceptance_method text、reopened_at timestamptz），都是可空、没有 CHECK", () => {
+    const sql = readFileSync(`drizzle/${files[0]}`, "utf8");
+    const statements = sql.split("--> statement-breakpoint").map((s) => s.trim());
+    expect(statements).toEqual([
+      'ALTER TABLE "assignments" ADD COLUMN "acceptance_method" text;',
+      'ALTER TABLE "assignments" ADD COLUMN "reopened_at" timestamp with time zone;',
+    ]);
+    expect(sql).not.toContain("CHECK");
+    expect(sql).not.toContain("NOT NULL");
+    expect(sql).not.toContain("UPDATE");
+  });
+});
