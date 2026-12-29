@@ -164,11 +164,17 @@ async function jobTotals(jobId: string): Promise<{
       const failedPartsCents = entryParts
         .filter((p) => isFailedStatus(p.gatewayStatus))
         .reduce((sum, p) => sum + p.amount, 0);
+      // 已退只算已结分笔（succeeded / 无事件行，#3498 与 app 侧
+      // isSettledRefundPart 同一口径）；pending / requires_action 进待派发。
       const settledPartsCents =
         entryParts.length === 0
           ? undefined
           : entryParts
-              .filter((p) => !isFailedStatus(p.gatewayStatus))
+              .filter(
+                (p) =>
+                  p.gatewayStatus === undefined ||
+                  p.gatewayStatus === "succeeded",
+              )
               .reduce((sum, p) => sum + p.amount, 0);
       const failedRefundCents =
         refund !== undefined && isFailedStatus(refund.gatewayStatus)
