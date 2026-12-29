@@ -69,8 +69,10 @@ export function PriceBreakdown({
         <>
           {pending ? (
             <div className="flex items-baseline justify-between gap-4 py-1.5">
-              <span className="text-muted-foreground">{labels.serviceFee}</span>
-              <span className="text-muted-foreground">
+              <span className="shrink-0 text-muted-foreground">
+                {labels.serviceFee}
+              </span>
+              <span className="text-right text-muted-foreground">
                 {serviceFeePending}
               </span>
             </div>
@@ -89,9 +91,15 @@ export function PriceBreakdown({
             />
           )}
           <div className="mt-1.5 flex items-baseline justify-between gap-4 border-t-2 border-foreground pt-1.5 font-semibold">
-            <span>{labels.total}</span>
+            {/* 待计算文案较长：标签不折行、文案右对齐（手机宽度，#3405）；
+                不传 serviceFeePending 时不带 class，输出不变。 */}
+            <span className={pending ? "shrink-0" : undefined}>
+              {labels.total}
+            </span>
             {pending ? (
-              <span className="text-muted-foreground">{serviceFeePending}</span>
+              <span className="text-right text-muted-foreground">
+                {serviceFeePending}
+              </span>
             ) : (
               <Money
                 cents={paymentTotal({

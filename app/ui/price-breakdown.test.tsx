@@ -96,10 +96,7 @@ describe("PriceBreakdown requester 版支付手续费行（#2993）", () => {
     );
     // 合计 = Job 价格 + Service Fee + 支付手续费（#2958 的三项合计）。
     expect(html).toContain(
-      formatNzd(
-        JOB_PRICE_CENTS + SERVICE_FEE_CENTS + PAYMENT_FEE_CENTS,
-        "en",
-      ),
+      formatNzd(JOB_PRICE_CENTS + SERVICE_FEE_CENTS + PAYMENT_FEE_CENTS, "en"),
     );
   });
 
@@ -185,7 +182,7 @@ describe("PriceBreakdown requester 版未选 Category（#3405）", () => {
     expect(
       html.match(
         new RegExp(
-          `<span class="text-muted-foreground">${PENDING_TEXT}</span>`,
+          `<span class="text-right text-muted-foreground">${PENDING_TEXT}</span>`,
           "g",
         ),
       ) ?? [],
@@ -194,11 +191,13 @@ describe("PriceBreakdown requester 版未选 Category（#3405）", () => {
     expect(html).not.toContain(formatNzd(SERVICE_FEE_CENTS, "en"));
     expect(html).not.toContain(formatNzd(PAYMENT_FEE_CENTS, "en"));
     expect(html).not.toContain(
-      formatNzd(
-        JOB_PRICE_CENTS + SERVICE_FEE_CENTS + PAYMENT_FEE_CENTS,
-        "en",
-      ),
+      formatNzd(JOB_PRICE_CENTS + SERVICE_FEE_CENTS + PAYMENT_FEE_CENTS, "en"),
     );
+    // 文案较长：两个标签不折行（shrink-0），手机宽度下只让文案换行。
+    expect(html).toContain(
+      `<span class="shrink-0 text-muted-foreground">${LABELS.serviceFee}</span>`,
+    );
+    expect(html).toContain(`<span class="shrink-0">${LABELS.total}</span>`);
     // Payment Fee 行（label）不渲染。
     expect(html).not.toContain("Payment Fee");
   });
@@ -216,13 +215,12 @@ describe("PriceBreakdown requester 版未选 Category（#3405）", () => {
     );
 
     expect(html).not.toContain(PENDING_TEXT);
+    // 合计标签不带 shrink-0 等 pending 专用 class，输出与改动前一致。
+    expect(html).toContain(`<span>${LABELS.total}</span>`);
     expect(html).toContain(formatNzd(SERVICE_FEE_CENTS, "en"));
     expect(html).toContain(formatNzd(PAYMENT_FEE_CENTS, "en"));
     expect(html).toContain(
-      formatNzd(
-        JOB_PRICE_CENTS + SERVICE_FEE_CENTS + PAYMENT_FEE_CENTS,
-        "en",
-      ),
+      formatNzd(JOB_PRICE_CENTS + SERVICE_FEE_CENTS + PAYMENT_FEE_CENTS, "en"),
     );
   });
 });
