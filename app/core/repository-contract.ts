@@ -2692,7 +2692,7 @@ export function repositoryContract(
         "worker-1",
       );
 
-      // 同一 Job 上四种状态各一单：grabbed 在用、rejected 打回、放弃
+      // 四个 Job 各一种状态：grabbed 在用、rejected 打回、放弃
       //（withdrawn + abandonedAt，Job 回 open）、No-show（withdrawn +
       // noShowAt）。
       expect(
@@ -2715,6 +2715,9 @@ export function repositoryContract(
           preWithoutVariations("grabbed", 0),
         ),
       ).toBeDefined();
+      // 放弃后 Job 回 open，别人再抢：同一 Job 上旧行在前、新行在后，
+      // getAssignmentForJob 取最后一条依赖这个顺序（#3063）。
+      const regrabbed = await claimOrFail(repo, abandonedJob.id, "worker-3");
 
       // 前置：这些行都在库里、别的 Job 上也有行（过滤不是因为不存在）。
       const stored = await repo.listAssignments();
@@ -2731,6 +2734,7 @@ export function repositoryContract(
         claimedAbandoned.id,
         claimedNoShow.id,
         claimedRejected.id,
+        regrabbed.id,
       ]);
 
       // 只返回这些 Job 的行、按 seq 升序；对象是拷贝（同 listAssignments
@@ -2740,6 +2744,9 @@ export function repositoryContract(
       expect(await repo.listAssignmentsForJobs([noShowJob.id])).toEqual(
         expected.filter((a) => a.jobId === noShowJob.id),
       );
+      expect(
+        (await repo.listAssignmentsForJobs([abandonedJob.id])).map((a) => a.id),
+      ).toEqual([claimedAbandoned.id, regrabbed.id]);
     });
 
     // 空数组不查库、返回 []；形状非法的 id（控制字符、斜杠、全角斜杠、
