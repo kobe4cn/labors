@@ -156,6 +156,9 @@ const zhCN: Record<keyof typeof enRequester, string> = {
     "这张工单没有发布成功",
   "requester.postJob.orgError.paymentFailed.body":
     "你可以直接重试，或改用个人名义发布。",
+  // 503 提示（#3415）：限流时请求没被网关受理，可以断言「未扣款」。
+  "requester.postJob.paymentBusy.title": "支付服务繁忙",
+  "requester.postJob.paymentBusy.body": "请稍后重试，本次未扣款。",
   "requester.postJob.error.required": "请填写这一项。",
   "requester.postJob.error.invalidPrice": "请输入有效金额，如 150 或 150.50。",
   // 表单长度上限与价格 0 的字段错误（#170）；不回显用户输入。

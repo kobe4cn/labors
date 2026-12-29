@@ -9726,6 +9726,148 @@ describe("/requester/jobs/:jobId action：放弃补付（#2294）", () => {
     expect(await jobLedger(job.id)).toEqual(ledgerBefore);
   });
 
+  it("补付已被 webhook 推进成 applied 后再放弃（带 topUpId）：409 topUpError=abandonFailed，不静默跳回、价格与账本不动（#3407）", async () => {
+    const routes = await loadRoutes();
+    const { requesterJobDetail, marketplace } = routes;
+    const { job, cookie, pending } = await seedPendingTopUp(routes);
+    // webhook 抢先到账（与 webhook 同一命令 confirmTopUp）：价格推进成
+    // 新价、写了账本分录。Core 那时再放弃会抛「没有 pending」。
+    await marketplace.confirmTopUp(pending.id, pending.paymentIntentId!);
+    expect((await workerRouteState.repo!.getJob(job.id))!.price).toBe(13000);
+    const ledgerAfterWebhook = await jobLedger(job.id);
+
+    const result = await requesterJobDetail.action(
+      formActionArgs(
+        job.id,
+        { intent: "abandonTopUp", topUpId: pending.id },
+        { Cookie: cookie },
+      ),
+    );
+
+    // 不是 302：页面不跳，409 带机器码让详情页显示「无法放弃」。
+    expect(result).not.toBeInstanceOf(Response);
+    const data = result as {
+      data: { topUpError: string };
+      init: ResponseInit;
+    };
+    expect(data.init.status).toBe(409);
+    expect(data.data.topUpError).toBe("abandonFailed");
+    // 价格与账本都是 webhook 留下的样子，放弃请求一个字都不动。
+    expect(await workerRouteState.repo!.getTopUp(pending.id)).toMatchObject({
+      status: "applied",
+    });
+    expect((await workerRouteState.repo!.getJob(job.id))!.price).toBe(13000);
+    expect(await jobLedger(job.id)).toEqual(ledgerAfterWebhook);
+    // 详情页不再下发待补付（applied 不下发），提示靠 409 数据渲染。
+    const detail = (await requesterJobDetail.loader(
+      getDetailLoaderArgs(job.id, { Cookie: cookie }),
+    )) as { pendingTopUp: unknown };
+    expect(detail.pendingTopUp).toBeNull();
+  });
+
+  it("topUpId 指向别的 Job 的 applied 补付：仍 302 回本页，不泄露别人补付的状态（#3407）", async () => {
+    const routes = await loadRoutes();
+    const { requesterJobDetail, marketplace } = routes;
+    const { job, cookie, pending } = await seedPendingTopUp(routes);
+    // 本单这笔也先被 webhook 推进成 applied（Core 抛「没有 pending」），
+    // 提交时却带别的 Job 的 applied 补付 id：别人的单，409 与否都不能
+    // 借这里泄露。
+    await marketplace.confirmTopUp(pending.id, pending.paymentIntentId!);
+    const other = await publishMyJob(marketplace);
+    const raised = (await requesterJobDetail.action(
+      formActionArgs(
+        other.id,
+        { intent: "changePrice", price: "140.00" },
+        { Cookie: cookie },
+      ),
+    )) as Response;
+    expect(raised.status).toBe(302);
+    const otherPending = await pendingPriceChangeTopUp(other.id);
+    expect(otherPending).toBeDefined();
+    await marketplace.confirmTopUp(
+      otherPending!.id,
+      otherPending!.paymentIntentId!,
+    );
+
+    const result = (await requesterJobDetail.action(
+      formActionArgs(
+        job.id,
+        { intent: "abandonTopUp", topUpId: otherPending!.id },
+        { Cookie: cookie },
+      ),
+    )) as Response;
+
+    expect(result.status).toBe(302);
+    expect(result.headers.get("Location")).toBe(`/requester/jobs/${job.id}`);
+    // 本单这笔照旧是 applied，别的单的补付也没被动过。
+    expect(await workerRouteState.repo!.getTopUp(pending.id)).toMatchObject({
+      status: "applied",
+    });
+    expect(
+      await workerRouteState.repo!.getTopUp(otherPending!.id),
+    ).toMatchObject({ status: "applied" });
+  });
+
+  it("topUpId 为空串或查不到：忽略，照旧按幂等回退 302 回本页（#3407）", async () => {
+    const routes = await loadRoutes();
+    const { requesterJobDetail } = routes;
+    const { job, cookie, pending } = await seedPendingTopUp(routes);
+    // 先成功放弃（这笔已 void），再带垃圾 topUpId 重复提交。
+    const first = (await requesterJobDetail.action(
+      formActionArgs(job.id, { intent: "abandonTopUp" }, { Cookie: cookie }),
+    )) as Response;
+    expect(first.status).toBe(302);
+
+    for (const topUpId of ["", "no-such-top-up"]) {
+      const result = (await requesterJobDetail.action(
+        formActionArgs(
+          job.id,
+          { intent: "abandonTopUp", topUpId },
+          { Cookie: cookie },
+        ),
+      )) as Response;
+      expect(result.status).toBe(302);
+      expect(result.headers.get("Location")).toBe(`/requester/jobs/${job.id}`);
+    }
+    expect(await workerRouteState.repo!.getTopUp(pending.id)).toMatchObject({
+      status: "void",
+    });
+  });
+
+  it("带的 topUpId 已 applied、但本单又有新的 pending 且网关取消抛错：照常抛出，不映射成「已付款」（#3407 审核补充）", async () => {
+    const routes = await loadRoutes();
+    const { requesterJobDetail, marketplace } = routes;
+    const { job, cookie, pending } = await seedPendingTopUp(routes);
+    await marketplace.confirmTopUp(pending.id, pending.paymentIntentId!);
+    const raisedAgain = (await requesterJobDetail.action(
+      formActionArgs(
+        job.id,
+        { intent: "changePrice", price: "150.00" },
+        { Cookie: cookie },
+      ),
+    )) as Response;
+    expect(raisedAgain.status).toBe(302);
+    const second = await pendingPriceChangeTopUp(job.id);
+    expect(second).toBeDefined();
+    vi.spyOn(
+      workerRouteState.gateway!,
+      "cancelPaymentIntent",
+    ).mockRejectedValueOnce(new Error("gateway down"));
+
+    await expect(
+      requesterJobDetail.action(
+        formActionArgs(
+          job.id,
+          { intent: "abandonTopUp", topUpId: pending.id },
+          { Cookie: cookie },
+        ),
+      ),
+    ).rejects.toThrow("gateway down");
+    expect(await workerRouteState.repo!.getTopUp(second!.id)).toMatchObject({
+      status: "pending",
+    });
+  });
+
   it("网关取消抛未知错误、这笔仍是 pending：照常抛出，不当成功跳回（#2350 代理验收补充）", async () => {
     const routes = await loadRoutes();
     const { requesterJobDetail } = routes;
