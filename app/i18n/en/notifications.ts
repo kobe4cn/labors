@@ -96,6 +96,9 @@ const en = {
     'Your No-show appeal for job "{title}" was rejected; the No-show stands.',
   "notifications.event.noShowOverturnedRequester":
     'The Worker\'s No-show for job "{title}" has been overturned; the refund is not affected.',
+  // #3312（CAN-031）：申诉维持时发给发单方的结果通知，写法与上一条对齐。
+  "notifications.event.noShowUpheldRequester":
+    'The Worker\'s No-show appeal was not upheld; the No-show stands (job "{title}").',
   // 自动抢单的两个事件（#1951，#1114 拆 3/9）：autoGrabbed 插 Job 标题；
   // autoGrabPaused 不带业务数据，不写具体的 Reliability 分数（与设置页
   // 「已暂停」的说法一致：Reliability 回到门槛后自动恢复生效）。

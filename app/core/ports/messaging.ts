@@ -95,6 +95,11 @@ export type NotificationEvent =
       overturned: boolean;
     }
   | { kind: "noShowOverturnedRequester"; jobId: string; assignmentId: string }
+  // No-show 申诉维持（#3312，CAN-031）：申诉不成立时发给 Requester，
+  // 与 noShowOverturnedRequester 同形（只带 jobId、assignmentId，#27 的
+  // 红线），文案与跳转不同（结果相反，不复用 Worker 的
+  // noShowAppealResolved：那是第二人称、跳 Worker 页）。
+  | { kind: "noShowUpheldRequester"; jobId: string; assignmentId: string }
   // 自动抢单的两个站内事件（#1951，#1114 拆 3/9，ADR 0014）：autoGrabbed
   // 是系统替 Worker 抢到 Job（直接成交，不需要确认），带 jobId 与
   // assignmentId；autoGrabPaused 是规则因 Reliability 掉到门槛以下被自动
@@ -422,7 +427,10 @@ export function pickNotificationEvent(
         ),
         overturned: requireBoolean(event.kind, "overturned", event.overturned),
       };
+    // 两个 Requester 一侧的裁定通知同形同校验（#3312 把 noShowUpheldRequester
+    // 并进来，与 noShowOverturnedRequester 合并 case）。
     case "noShowOverturnedRequester":
+    case "noShowUpheldRequester":
       return {
         kind: event.kind,
         jobId: requireString(event.kind, "jobId", event.jobId),

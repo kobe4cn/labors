@@ -96,9 +96,11 @@ function jobIdForTitle(event: NotificationEvent): string | undefined {
     case "assignmentNoShowWorker":
     case "assignmentNoShow":
     // No-show 申诉裁定（#2732）的文案插 Job 标题（loadNotificationsPage
-    // 把整页的 jobId 合并后只查一次 getJobTitles）。
+    // 把整页的 jobId 合并后只查一次 getJobTitles）。#3312 把申诉维持
+    // 的 noShowUpheldRequester 并进同一组。
     case "noShowAppealResolved":
     case "noShowOverturnedRequester":
+    case "noShowUpheldRequester":
     // Warranty Claim 的四个 kind（#2850）的文案都插 Job 标题：claimId /
     // assignmentId 不进文案（详情页自己展示）。
     case "warrantyClaimRaised":
@@ -199,6 +201,7 @@ function textFor(
     case "assignmentNoShow":
     case "noShowAppealResolved":
     case "noShowOverturnedRequester":
+    case "noShowUpheldRequester":
     case "autoGrabbed":
     // Warranty Claim 的四个 kind（#2850）：文案只插 Job 标题，accepted /
     // assignedRepair 已在文案键的选择里用掉，claimId 不进文案。
@@ -347,7 +350,11 @@ export async function loadNotificationsPage(
   // nextCursor 非 null 是「整页坏行」（见上），照旧翻页，不回落。
   let page = firstPage;
   let effectiveBefore = before;
-  if (before !== undefined && page.items.length === 0 && page.nextCursor === null) {
+  if (
+    before !== undefined &&
+    page.items.length === 0 &&
+    page.nextCursor === null
+  ) {
     page = await notifier.listPageFor(user.id, {
       limit: NOTIFICATION_PAGE_SIZE,
       before: undefined,

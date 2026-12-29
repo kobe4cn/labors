@@ -85,6 +85,9 @@ const zhCN: Record<keyof typeof enNotifications, string> = {
   "notifications.event.noShowAppealResolved.overturned": "你的 No-show 申诉成立，扣掉的 Reliability 已恢复（工单「{title}」）。",
   "notifications.event.noShowAppealResolved.upheld": "你的 No-show 申诉未成立，No-show 维持（工单「{title}」）。",
   "notifications.event.noShowOverturnedRequester": "该工人的 No-show 已撤销，退款不受影响（工单「{title}」）。",
+  // #3312（CAN-031）：申诉维持时发给发单方的结果通知，写法与上一条
+  // 对齐（工单标题放句末括号里）。
+  "notifications.event.noShowUpheldRequester": "该工人的 No-show 申诉未成立，No-show 维持（工单「{title}」）。",
   // 自动抢单的两个事件（#1951，#1114 拆 3/9）。术语照译名表：Auto-Grab
   // Rule、Reliability 保留英文，Grab → 抢单。autoGrabbed 插 Job 标题；
   // autoGrabPaused 不带业务数据、不写具体的 Reliability 分数（最后一句

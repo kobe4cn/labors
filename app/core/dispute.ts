@@ -1397,9 +1397,9 @@ export interface Disputes {
    * 裁定只写 verdict 与审计（verdict、submittedBy/submittedAt、resolvedAt
    * 同一步落库），不产生账本分录：Requester 已拿到的退款不追回
    *（ADR 0022）。成功后通知 Worker 一条 noShowAppealResolved（overturned
-   * = 误判是否成立，#2733）；只有误判成立时 Requester 一侧再各收一条
-   * noShowOverturnedRequester——不成立时 Requester 没有要补偿的损失，
-   * 成立时也没有账要动。查收件人或 publish 失败只记日志，裁定照常生效。
+   * = 误判是否成立，#2733）；Requester 一侧两种结果都各收一条（#3312，
+   * CAN-031）：成立收 noShowOverturnedRequester，不成立收
+   * noShowUpheldRequester。查收件人或 publish 失败只记日志，裁定照常生效。
    */
   resolveNoShowAppeal(
     operatorId: string,
@@ -1703,14 +1703,15 @@ export function createDisputes(deps: DisputesDeps): Disputes {
           "dispute is not an unresolved no-show appeal",
         );
       }
-      // 通知（#2733，ADR 0022）改发 #2732 定义的专用 kind：Worker 收
-      // noShowAppealResolved（带 overturned）；只有误判成立时 Requester
-      // 一侧再收 noShowOverturnedRequester——不成立时 Requester 没有要
-      // 补偿的损失，成立时退款也不追回，Requester 只需知道 No-show 已
-      // 撤销。不复用 publishDisputeToEach / notifyDisputeEvent：它们的
-      // kind 只收 disputeOpened | disputeResolved，带不了 overturned。
-      // 查收件人或 publish 失败都只记日志，不影响已写完的裁定
-      //（写法对齐 notifyNoShow）。
+      // 通知（#2733，ADR 0022）发专用 kind：Worker 收 noShowAppealResolved
+      //（带 overturned）；Requester 一侧两种结果都收（#3312，CAN-031）：
+      // 成立收 noShowOverturnedRequester，不成立收 noShowUpheldRequester
+      // ——发单方要知道申诉的最终结果（No-show 是否维持、退款是否与
+      // 自己有关），不能只在对 Worker 有利的结果下才知道。不复用 Worker
+      // 的 noShowAppealResolved（文案是第二人称、跳 Worker 页），也不复用
+      // publishDisputeToEach / notifyDisputeEvent：它们的 kind 只收
+      // disputeOpened | disputeResolved，带不了 overturned。查收件人或
+      // publish 失败都只记日志，不影响已写完的裁定（写法对齐 notifyNoShow）。
       if (deps.notifier !== undefined) {
         const event = { jobId: assignment.jobId, assignmentId: assignment.id };
         try {
@@ -1724,31 +1725,33 @@ export function createDisputes(deps: DisputesDeps): Disputes {
             `notification noShowAppealResolved ${assignment.id}: ${errorNameOf(error)}`,
           );
         }
-        if (verdict === "noShowOverturned") {
-          let requesters: string[];
+        const requesterKind =
+          verdict === "noShowOverturned"
+            ? ("noShowOverturnedRequester" as const)
+            : ("noShowUpheldRequester" as const);
+        let requesters: string[];
+        try {
+          requesters = await recipientsFor(
+            deps,
+            assignment.requesterId,
+            assignment.jobId,
+          );
+        } catch (error) {
+          console.error(
+            `notification ${requesterKind} ${assignment.id}: ${errorNameOf(error)}`,
+          );
+          return record;
+        }
+        for (const userId of requesters) {
           try {
-            requesters = await recipientsFor(
-              deps,
-              assignment.requesterId,
-              assignment.jobId,
-            );
+            await deps.notifier.publish(userId, {
+              kind: requesterKind,
+              ...event,
+            });
           } catch (error) {
             console.error(
-              `notification noShowOverturnedRequester ${assignment.id}: ${errorNameOf(error)}`,
+              `notification ${requesterKind} ${assignment.id}: ${errorNameOf(error)}`,
             );
-            return record;
-          }
-          for (const userId of requesters) {
-            try {
-              await deps.notifier.publish(userId, {
-                kind: "noShowOverturnedRequester",
-                ...event,
-              });
-            } catch (error) {
-              console.error(
-                `notification noShowOverturnedRequester ${assignment.id}: ${errorNameOf(error)}`,
-              );
-            }
           }
         }
       }
