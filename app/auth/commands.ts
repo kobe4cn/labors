@@ -1774,7 +1774,7 @@ export function commandsFor(
 
   /**
    * 给（排序 / 切页后的）可见单行带上 Requester 评分（#490）：全量版与
-   * 分页版（#3088）共用，评分只对传入行去重后的 requesterId 各查一次——
+   * 分页版（#3088）共用，评分对本页传入行去重后的 requesterId 一次批量查询（ratingSummariesFor）——
    * 分页版传本页的行，评分汇总就不随全表增长（STR-017）。
    */
   async function withRequesterRatings(
