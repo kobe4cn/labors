@@ -792,6 +792,25 @@ describe("warranty_dispute_verdict_rejections 迁移：只插入触发器（#324
   });
 });
 
+describe("warranty_claims 超时时刻迁移：一句 ADD COLUMN，可空不加 CHECK（#3319）", () => {
+  const files = migrationFiles().filter((name) => name.startsWith("0118_"));
+
+  it("drizzle 下有且只有一个 0118 迁移", () => {
+    expect(files, "drizzle/ 下应有且只有一个 0118_ 迁移").toHaveLength(1);
+  });
+
+  it("恰好一句 ADD COLUMN timed_out_at timestamptz，可空、没有 CHECK / NOT NULL / 回填", () => {
+    const sql = readFileSync(`drizzle/${files[0]}`, "utf8");
+    const statements = sql.split("--> statement-breakpoint").map((s) => s.trim());
+    expect(statements).toEqual([
+      'ALTER TABLE "warranty_claims" ADD COLUMN "timed_out_at" timestamp with time zone;',
+    ]);
+    expect(sql).not.toContain("CHECK");
+    expect(sql).not.toContain("NOT NULL");
+    expect(sql).not.toContain("UPDATE");
+  });
+});
+
 describe("assignments 验收方式与重新放出时刻迁移：两句 ADD COLUMN，可空不加 CHECK（#3318）", () => {
   const files = migrationFiles().filter((name) => name.startsWith("0117_"));
 

@@ -2293,6 +2293,26 @@ type AcceptanceData = {
 };
 
 describe("/requester/jobs/:jobId loader：待验收数据（#239）", () => {
+  it("打回过的单：loader 照常返回，序列化后没有运营事件记录的 events 键（#3319）", async () => {
+    const { requesterJobDetail, commitLogin, marketplace } = await loadRoutes();
+    const { job, assignment } = await seedEvidenceSubmitted(marketplace);
+    await marketplace.reject("requester-1", assignment.id, {
+      reason: { text: "Not clean.", lang: "en" },
+      photos: [new Uint8Array([7, 7])],
+    });
+    const cookie = await commitLogin(new Request("http://x/"), "requester-1");
+
+    const data = (await requesterJobDetail.loader(
+      getDetailLoaderArgs(job.id, { Cookie: cookie }),
+    )) as Record<string, unknown>;
+
+    // 先断言 loader 返回成功（打回不影响发单方页面的正常下发），再锁
+    // 「不显示打回理由」：运营事件记录（含打回理由）根本不下发给发单方，
+    // 序列化后没有 events 键。
+    expect(typeof data.status).toBe("string");
+    expect(JSON.parse(JSON.stringify(data))).not.toHaveProperty("events");
+  });
+
   it("evidenceSubmitted：下发照片 src、定位（ISO 字符串）、完工说明与 Worker 应付", async () => {
     const { requesterJobDetail, commitLogin, marketplace } = await loadRoutes();
     const { job, assignment } = await seedEvidenceSubmitted(marketplace);

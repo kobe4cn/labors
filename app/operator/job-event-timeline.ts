@@ -95,7 +95,13 @@ export type OperatorJobEvent =
   | { at: Date; kind: "grab"; workerId: string; autoGrab?: boolean }
   | { at: Date; kind: "checkIn"; workerId: string; location?: LocationCheckView }
   | { at: Date; kind: "evidence"; workerId: string; location?: LocationCheckView }
-  | { at: Date; kind: "rejected"; workerId: string }
+  | {
+      at: Date;
+      kind: "rejected";
+      workerId: string;
+      /** 打回理由原文（#3319，用户内容不翻译），详情列只对 Operator 下发。 */
+      reason: string;
+    }
   | { at: Date; kind: "accepted"; auto: boolean }
   | {
       at: Date;
@@ -381,6 +387,9 @@ function disputeEvents(
  * 超时后赔付的 guaranteed、另派返修的 reassigned / recoveryEscalated）
  * 保留的是超时规则写的时刻，相关人是系统。refused 的结束时刻就是
  * respondedAt（不重复记 closedAt），所以被拒的申请没有关闭行。
+ * 先超时、后确认的申请（#3319）两行都保留：closedAt 已被确认时刻覆盖，
+ * 超时时刻在 timedOutAt（超时规则写入、之后不再被覆盖）——多推一行
+ * 超时关闭的系统行；旧数据没有 timedOutAt，只显示确认一行。
  */
 function warrantyEvents(claim: WarrantyClaim): OperatorActorEvent[] {
   const events: OperatorActorEvent[] = [
@@ -397,6 +406,9 @@ function warrantyEvents(claim: WarrantyClaim): OperatorActorEvent[] {
         claim.workerId,
       ),
     );
+  }
+  if (claim.status === "closed" && claim.timedOutAt !== undefined) {
+    events.push(actorEvent(claim.timedOutAt, "warrantyClosed", undefined));
   }
   if (claim.closedAt !== undefined) {
     events.push(
@@ -450,12 +462,14 @@ export function jobEventTimeline(
       });
     }
     // 打回（R5-03）：每次打回各一行，时刻取 rejectedAt；相关人是该
-    // Assignment 的 Worker，名字由路由批量取。
+    // Assignment 的 Worker，名字由路由批量取。理由原文随行下发（#3319，
+    // 只进运营详情，发单方 / 工人页面不读本模块）。
     for (const rejection of a.rejections) {
       events.push({
         at: rejection.rejectedAt,
         kind: "rejected",
         workerId: a.workerId,
+        reason: rejection.reason.text,
       });
     }
     if (a.acceptedAt !== undefined) {

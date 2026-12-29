@@ -641,6 +641,12 @@ export const warrantyClaims = pgTable(
     /** Requester 确认关闭或超时的时刻；refused 时为 NULL（结束即 respondedAt）。 */
     closedAt: timestamp("closed_at", { withTimezone: true, mode: "date" }),
     /**
+     * 超时规则标 timedOut 的时刻（#3319）：只由超时规则写入、之后不被
+     * 覆盖（closed_at 在确认 / 赔付时改写成确认时刻）；可空，列加入前
+     * 超时的存量不回填。
+     */
+    timedOutAt: timestamp("timed_out_at", { withTimezone: true, mode: "date" }),
+    /**
      * Recovery 已结清的时刻（#1023）：该 Worker 的 RECOVERY 余额 ≥ 0 时由
      * 滞留规则写上，之后不再进入扫描范围（只新增列，不回填）；未结清
      * 为 NULL。

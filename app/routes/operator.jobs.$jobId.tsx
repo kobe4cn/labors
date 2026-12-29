@@ -179,8 +179,9 @@ function abandonDetailText(
   return parts.join(" · ");
 }
 
-/** 一行事件的详情列：自动 Grab 与自动验收标注、放弃分档与 Variation
- * 退款、定位距离档、取消的资金结果。 */
+/** 一行事件的详情列：自动 Grab 与自动验收标注、打回理由原文（#3319，
+ * 用户内容不翻译、React 转义后输出）、放弃分档与 Variation 退款、定位
+ * 距离档、取消的资金结果。 */
 function eventDetailText(lang: Lang, event: OperatorJobEvent): string | null {
   switch (event.kind) {
     case "grab":
@@ -190,6 +191,8 @@ function eventDetailText(lang: Lang, event: OperatorJobEvent): string | null {
     case "checkIn":
     case "evidence":
       return locationDetailText(lang, event.location);
+    case "rejected":
+      return event.reason;
     case "accepted":
       return event.auto
         ? t(lang, "operator.jobDetail.events.acceptedAuto")
