@@ -19,6 +19,9 @@ const zhCN: Record<keyof typeof enRequesterWorkers, string> = {
   "requester.workers.empty": "你还没有标记过工人。",
   "requester.workers.column.actions": "操作",
   "requester.workers.unmark": "撤销",
+  // 收藏行的拉黑操作（#3311）：用词同工单详情页的标记按钮（Block 译
+  // 「拉黑」，见文件头注释）。
+  "requester.workers.block": "拉黑",
   "requester.workers.unmarkConflict":
     "名单在你打开页面后有变化，请查看刷新后的名单再操作。",
 };

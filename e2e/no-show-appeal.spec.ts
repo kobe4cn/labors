@@ -493,7 +493,7 @@ function nzd(cents: number): string {
   return `NZ$${(cents / 100).toFixed(2)}`;
 }
 
-test("误判裁定场景：Operator 裁定误判成立后 Worker 的 Reliability 分数恢复、明细不再有这次 No-show，Requester 退款金额与账本不变（#2695）", async ({
+test("误判裁定场景：Operator 裁定误判成立后 Worker 的 Reliability 分数恢复、明细里这次 No-show 标为已撤销，Requester 退款金额与账本不变（#2695）", async ({
   browser,
 }) => {
   const worker = await repo.createUser({
@@ -642,15 +642,18 @@ test("误判裁定场景：Operator 裁定误判成立后 Worker 的 Reliability
     await expect(operatorPage).toHaveURL(`/operator/disputes/${assignment.id}`);
     await expect(operatorPage.getByRole("radio")).toHaveCount(0);
 
-    // 6. 裁定后同一 Worker page 重新打开「我的」页：分数恢复 100，含
-    //    「No-show」的明细 0 条，出现「No deductions yet.」（否定断言的
-    //    前置存在性已在第 4 步断言：卡片唯一、裁定前恰好 1 条）。
+    // 6. 裁定后同一 Worker page 重新打开「我的」页：分数恢复 100；这次
+    //    No-show 仍是恰好 1 条明细，但标为已撤销、已还 40 分，不再显示
+    //    −40（#3311 起工人可见已撤销扣分，取代 #2695 的「明细 0 条」），
+    //    所以也没有「No deductions yet.」。
     await workerPage.goto("/worker/me");
     await expect(score).toHaveText("100");
-    await expect(noShowRows).toHaveCount(0);
+    await expect(noShowRows).toHaveCount(1);
+    await expect(noShowRows).toContainText("Overturned, 40 points refunded");
+    await expect(noShowRows).not.toContainText("−40");
     await expect(
       reliabilityCard.getByText("No deductions yet.", { exact: true }),
-    ).toBeVisible();
+    ).toHaveCount(0);
 
     // 7. 裁定后 Requester 详情页刷新：两行金额不变，本单全部账本分录
     //    与裁定前逐条相同（条数相同）——误判裁定不动钱、不追回退款。

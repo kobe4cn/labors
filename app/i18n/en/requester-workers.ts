@@ -17,6 +17,9 @@ export default {
   "requester.workers.empty": "You have not marked any workers yet.",
   "requester.workers.column.actions": "Actions",
   "requester.workers.unmark": "Remove",
+  // #3311: block action on favorite rows, same wording as the mark button
+  // on the job detail page.
+  "requester.workers.block": "Block",
   "requester.workers.unmarkConflict":
     "This list has changed since you opened it. Check the refreshed list and try again.",
 };
