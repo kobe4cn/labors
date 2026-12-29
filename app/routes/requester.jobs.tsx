@@ -61,11 +61,6 @@ export async function loader({ request }: Route.LoaderArgs) {
   // Requester 隐藏过的支付失败单不再列出（#1413，#695 决定 Q2=A）：
   // 过滤在最前面，后面的付款查询与拼行都不为已隐藏的单花查库和计算。
   const visibleJobs = jobs.filter((job) => !hiddenFromRequesterList(job));
-  // Assignment 只按本页可见的 Job 一次查回（#3299），不整表扫；个人
-  // 分支与各 Organization 分支（下面两处 requesterJobRows）共用这一份。
-  const assignments = await repo.listAssignmentsForJobs(
-    visibleJobs.map((job) => job.id),
-  );
   // Organization 名下的 Job（#985，ADR 0007）：requesterId 是 orgId 的单，
   // 用户是其 Member 时也列进来。成员关系每次请求实时查库，不缓存（多实例
   // 部署，Web 进程不保存跨请求状态），且一次 listOrganizationsForUser 查出
@@ -73,6 +68,19 @@ export async function loader({ request }: Route.LoaderArgs) {
   // 不是成员的 Organization 静默不显示（不走 commands.listOrganizationJobs，
   // 它对非成员抛 403）。仍然内存过滤、不加 SQL 查询（#48 的决定评论）。
   const memberOrganizations = await repo.listOrganizationsForUser(user.id);
+  // Assignment 只按本页相关的 Job 一次查回（#3299/#3364），不整表扫：
+  // visibleJobs 来自 listJobs 整表、含全平台别的 Requester 的单，所以先
+  // 筛出本人和所属 Organization 名下的单，jobIds 只随这些单增长（也不会
+  // 因 Job 总数撑爆 inArray 的绑定参数上限）。下面两处 requesterJobRows
+  // 本来就只取这些 requesterId 的单，个人分支与各 Organization 分支共用
+  // 这一份，页面输出不变。
+  const memberOrgIds = new Set(memberOrganizations.map((org) => org.id));
+  const relevantJobs = visibleJobs.filter(
+    (job) => job.requesterId === user.id || memberOrgIds.has(job.requesterId),
+  );
+  const assignments = await repo.listAssignmentsForJobs(
+    relevantJobs.map((job) => job.id),
+  );
   // 待付款 / 支付失败的单还没记账（#695 决定 Q1=A）：这两格取付款记录。
   // 候选只含本人和所属 Organization 名下的这两种单，一次批量取回。
   const payments = await paymentsForJobRows(repo, visibleJobs, [
