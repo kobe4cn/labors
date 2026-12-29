@@ -952,8 +952,13 @@ export function createAssignmentCommands(ctx: MarketplaceContext): AssignmentCom
       // preconditionOf，不要手写 expected）+ Job 离开 grabbed + 记账在
       // 同一个事务（#629 的方法）：与完工提交、Variation 批准 / 拒绝
       // 并发时只有一方成功。开始前 Job 回 open、开始后转 expired。
+      // 待批准的 Variation 随放弃一并改为 rejected（#3321，同免责退出），
+      // 不留一条再也批不了的 pending；前置条件仍按读到的 current 算。
+      const responded = hasPendingVariation(current)
+        ? respondToLatestVariation(current, "rejected", now)
+        : current;
       const next = await repo.transitionAssignmentAndJobWithEntries(
-        { ...current, status: "withdrawn", abandonedAt: now },
+        { ...responded, status: "withdrawn", abandonedAt: now },
         preconditionOf(current.status, current),
         beforeStart ? "open" : "expired",
         entries,

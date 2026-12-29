@@ -36,7 +36,8 @@ import { expect, test, type BrowserContext, type Page } from "@playwright/test";
 
 import { PRESET_CATEGORIES } from "../app/core/category";
 import { EQUIPMENT_IDS } from "../app/core/equipment";
-import { localDayKey } from "../app/i18n/datetime";
+import { formatDayKey, localDayKey } from "../app/i18n/datetime";
+import { parseExpiryDate } from "../app/operator/credential-review-form";
 import { repo } from "./support/db";
 import {
   PLACEHOLDER_PHOTO,
@@ -80,10 +81,9 @@ const BAN_REASON = "Ban 4a walkthrough #2071";
 const BAN_REASON_2 = "Ban 4b walkthrough #2072";
 const UNBAN_REASON = "Unban walkthrough #2071";
 
-// 通知与 Ban 区块文案（app/i18n/en/notifications.ts、worker.ts，
-// #2011 / #2012 定稿，不改）。
-const BANNED_NOTICE =
-  "The platform has paused you from grabbing new jobs. Open to see the reason and end date.";
+// 通知与 Ban 区块文案（app/i18n/en/notifications.ts、worker.ts）。
+// 解除通知与 Ban 区块仍是 #2011 / #2012 定稿不改；Ban 通知 #3314 起带
+// 到期日与理由（渲染时读当前 Ban 状态拼出，见 bannedNoticeWithReason）。
 const UNBANNED_NOTICE =
   "You can grab new jobs again. The platform has lifted the pause.";
 const BAN_BLOCK_TITLE = "Paused from grabbing new jobs";
@@ -156,6 +156,21 @@ test.afterAll(async () => {
 function banExpiryNzIso(): string {
   const [y, m, d] = localDayKey(new Date()).split("-").map(Number);
   return new Date(Date.UTC(y!, m! - 1, d! + 2)).toISOString().slice(0, 10);
+}
+
+/** Ban 通知文案（#3314，NOTI-029）：带到期日与理由。到期日与 Operator
+ *  表单提交的同源——服务端用 parseExpiryDate 把所填 NZ 日期换成次日
+ *  00:00（NZ 时间）的 Date，通知写最后生效日（即所填那天，含当天）；
+ *  通知页渲染时读当前 Ban 状态，下着 Ban 看就是这条。 */
+function bannedNoticeWithReason(
+  reason: string,
+  expiresOnNzIso: string,
+): string {
+  const expiresAt = parseExpiryDate(expiresOnNzIso, new Date());
+  if (expiresAt === null) {
+    throw new Error(`ban 到期日 ${expiresOnNzIso} 已不是未来的日期`);
+  }
+  return `The platform has paused you from grabbing new jobs until ${formatDayKey(localDayKey(new Date(expiresAt.getTime() - 1)), "en")} (inclusive). Reason: ${reason}. You can grab again automatically after that date; see Me for details.`;
 }
 
 /** 跑 dev 专用 CLI 让指定手机号 Worker 的 Ban 到期（#2073）：流程 2 全程
@@ -409,8 +424,10 @@ test.describe.serial("Ban 走通检查", () => {
     // 结算断言的基线：发布已记 Secured Amount + Service Fee 两笔。
     const ledgerBefore = await ledgerBaseline(inProgressJob.id);
     // Operator 表单填 NZ 的「后天」；Workers 行的到期日显示的就是这一天
-    // （expiresLabelOf 取 localDayKey(expiresAt - 1ms)）。
+    // （expiresLabelOf 取 localDayKey(expiresAt - 1ms)）。Ban 通知文案
+    // 带到期日与理由（#3314），到期日从所填日期按服务端同一套解析算出。
     const banExpiry = banExpiryNzIso();
+    const bannedNoticeCopy = bannedNoticeWithReason(BAN_REASON, banExpiry);
 
     const flow = "flow1";
     const step = (step: Step) => walkthrough(flow, DESKTOP, step);
@@ -454,19 +471,21 @@ test.describe.serial("Ban 走通检查", () => {
       },
     });
 
-    // 2–3. Worker：通知铃列出 Ban 通知；点开 → /worker/me#ban 显示标题、
-    //      到期日和 Operator 写的理由。
+    // 2–3. Worker：通知铃列出 Ban 通知（#3314：文案带到期日与理由）；点开
+    //      → /worker/me#ban 显示标题、到期日和 Operator 写的理由。
     await step({
       shot: "02-worker-notice-banned",
       page: worker,
       enter: () => openWorkerNotifications(worker),
       verify: async () => {
         await expect(
-          worker.getByRole("button", { name: BANNED_NOTICE }),
+          worker.getByRole("button", { name: bannedNoticeCopy }),
         ).toHaveCount(1);
       },
       act: async () => {
-        const bannedNotice = worker.getByRole("button", { name: BANNED_NOTICE });
+        const bannedNotice = worker.getByRole("button", {
+          name: bannedNoticeCopy,
+        });
         await expect(bannedNotice).toHaveCount(1);
         await bannedNotice.click();
         await expect(worker).toHaveURL(/\/worker\/me#ban$/);
@@ -475,7 +494,8 @@ test.describe.serial("Ban 走通检查", () => {
     await step({
       shot: "03-worker-me-ban",
       page: worker,
-      enter: () => openWorkerNotice(worker, BANNED_NOTICE, /\/worker\/me#ban$/),
+      enter: () =>
+        openWorkerNotice(worker, bannedNoticeCopy, /\/worker\/me#ban$/),
       verify: async () => {
         const banBlock = worker.locator("#ban");
         await expect(banBlock).toHaveCount(1);

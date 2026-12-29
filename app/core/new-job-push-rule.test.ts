@@ -688,6 +688,99 @@ describe("newJobPushRule（advanceToNow 注入 dueRules）", () => {
       expect((await marketplace.getJob(id))?.newJobPushedAt).toBeDefined();
     }
   });
+
+  it("待推单数超过额度时轮换起点（#3322）：150 张单各 2 个合格 Worker、额度 100——第一轮前 100 张各推 1 条，第二轮先推没推过的第 101–150 张、再回头推第 1–50 张，两轮合计 150 张单都有推送", async () => {
+    const { clock, repo, marketplace, pushNotifier, sms } = await setup({
+      maxPublishesPerRound: 100,
+    });
+    // 两张单共用这两个合格 Worker：每张单要推 2 条，份额恰好用完的单
+    // 不写标记（留到下一轮），这正是「后发的单长期等不到额度」的场景
+    for (const phone of ["+642100000002", "+642100000003"]) {
+      await workerWithProfile(repo, phone);
+    }
+    // 发布时间从早到晚错开：jobs[i] 的 publishedAt 严格递增
+    const jobs: string[] = [];
+    for (let i = 0; i < 150; i += 1) {
+      jobs.push(
+        (await marketplace.publishJob(publishInput(["r1", "r2", "r3"][i % 3])))
+          .id,
+      );
+      clock.advance(60_000);
+    }
+
+    // 第一轮：份额 = ceil(100/150) = 1，前 100 张各推 1 条就用满额度，
+    // 第 101–150 张分不到
+    clock.advance(60_000);
+    await marketplace.advanceToNow();
+    const counts1 = newJobCounts(pushNotifier, jobs);
+    expect(counts1.slice(0, 100)).toEqual(Array<number>(100).fill(1));
+    expect(counts1.slice(100)).toEqual(Array<number>(50).fill(0));
+    expect(
+      pushNotifier.items
+        .slice(0, 100)
+        .map((n) =>
+          n.event.kind === "newJobAvailable" ? n.event.jobId : "other",
+        ),
+    ).toEqual(jobs.slice(0, 100));
+    expect(sms.sent).toHaveLength(100);
+
+    // 第二轮：从上一轮最后分到额度的第 100 张之后开始——先推没推过的
+    // 第 101–150 张，再回头推第 1–50 张的第二批
+    clock.advance(60_000);
+    await marketplace.advanceToNow();
+    expect(
+      pushNotifier.items
+        .slice(100)
+        .map((n) =>
+          n.event.kind === "newJobAvailable" ? n.event.jobId : "other",
+        ),
+    ).toEqual([...jobs.slice(100), ...jobs.slice(0, 50)]);
+    // 两轮合计：150 张单逐张至少 1 条 newJobAvailable
+    const counts = newJobCounts(pushNotifier, jobs);
+    expect(counts.filter((count) => count >= 1)).toHaveLength(150);
+    expect(sms.sent).toHaveLength(200);
+    // 每张单两轮都恰好用完份额（各剩 1 个 Worker），都不写标记——
+    // 轮换只改顺序，不改「份额恰好用完不写 newJobPushedAt」的判定
+    for (const id of jobs) {
+      expect((await marketplace.getJob(id))?.newJobPushedAt).toBeUndefined();
+    }
+  });
+
+  it("游标单在两轮之间被 Grab（不再 open）时，第二轮从发布时间晚于它的下一张开始，不报错（#3322）", async () => {
+    const { clock, repo, marketplace, pushNotifier } = await setup({
+      maxPublishesPerRound: 2,
+    });
+    // 两个合格 Worker：第一轮游标前的单各推了 1 个 Worker、还有剩，
+    // 第二轮不轮换的话会先回头推它，轮换了就先推游标之后的单
+    const workers = [];
+    for (const phone of ["+642100000002", "+642100000003"]) {
+      workers.push(await workerWithProfile(repo, phone));
+    }
+    // 4 张单错开发布：额度 2 够前两张各 1 条，游标落在第 2 张
+    const jobs: string[] = [];
+    for (const requesterId of ["r1", "r2", "r3", "r4"]) {
+      jobs.push((await marketplace.publishJob(publishInput(requesterId))).id);
+      clock.advance(60_000);
+    }
+
+    clock.advance(60_000);
+    await marketplace.advanceToNow();
+    expect(newJobCounts(pushNotifier, jobs)).toEqual([1, 1, 0, 0]);
+
+    // 游标单（第 2 张）被另一个还没收到推送的 Worker Grab：第二轮 due
+    // 里没有它，按发布时间找晚于它的第一张（第 3 张）做起点——第 3、
+    // 4 张先推，第 1 张轮到最后
+    await marketplace.grab(workers[1].id, jobs[1]);
+    clock.advance(60_000);
+    await marketplace.advanceToNow();
+    expect(
+      pushNotifier.items
+        .slice(2)
+        .map((n) =>
+          n.event.kind === "newJobAvailable" ? n.event.jobId : "other",
+        ),
+    ).toEqual([jobs[2], jobs[3]]);
+  });
 });
 
 /** 按发布顺序统计每张 Job 收到的 newJobAvailable 条数（#3150 均分用例用）。 */

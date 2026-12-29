@@ -10,13 +10,21 @@ const en = {
   "notifications.event.jobGrabbed": 'Your job "{title}" has been grabbed.',
   "notifications.event.newJobAvailable":
     'New job "{title}" is available to grab.',
+  // #3314（NOTI-006）：新单类通知带城区（{suburb}，Worker 浏览开放 Job
+  // 时可见的字段，ADR 0019）；查不到城区（未填地址、Job 已删除、查询
+  // 失败）时回落上面不带城区的文案。
+  "notifications.event.newJobAvailableWithSuburb":
+    'New job "{title}" in {suburb} is available to grab.',
   "notifications.event.evidenceSubmitted":
     'Completion evidence has been submitted for job "{title}".',
   "notifications.event.evidenceRejected":
     'Completion evidence for job "{title}" was rejected. Please rework the job.',
   "notifications.event.evidenceRejectedDisputed":
     'Completion evidence for job "{title}" was rejected and opened as a Dispute; an Operator will decide.',
-  "notifications.event.jobPaymentFailed": 'Payment for job "{title}" failed.',
+  // #3314（NOTI-029）：带下一步提示（与详情页「publish a new job to
+  // continue」同口径）；金额不进通知（#27 红线）。
+  "notifications.event.jobPaymentFailed":
+    'Payment for job "{title}" failed. This job can\'t continue — publish a new job to try again.',
   "notifications.event.jobPaymentSucceeded":
     'Payment for job "{title}" succeeded.',
   // 退款已原路退回（#2885，#2826 拆 1/3）：不带金额，金额与状态在
@@ -104,6 +112,9 @@ const en = {
   // 「已暂停」的说法一致：Reliability 回到门槛后自动恢复生效）。
   "notifications.event.autoGrabbed":
     'Your Auto-Grab Rule grabbed job "{title}" for you.',
+  // #3314（NOTI-006）：同上，带城区；查不到城区时回落上面不带城区的文案。
+  "notifications.event.autoGrabbedWithSuburb":
+    'Your Auto-Grab Rule grabbed job "{title}" in {suburb} for you.',
   "notifications.event.autoGrabPaused":
     "Your Auto-Grab Rule has been paused because your Reliability fell below the threshold. It takes effect again automatically once your Reliability recovers.",
   // Ban 的两个事件（#2011，#1504 拆 4/5）：不带理由、到期日等业务数据
@@ -111,6 +122,14 @@ const en = {
   // 提示区块消失，文案要能单独看懂。
   "notifications.event.workerBanned":
     "The platform has paused you from grabbing new jobs. Open to see the reason and end date.",
+  // #3314：Ban 通知带到期日与理由（渲染时读取，不进事件——#27 的红线；
+  // {date} 服务端按语言格式化）。理由末尾标点由服务端去掉，不与模板的
+  // 句号重复。查不到生效中的 Ban（已解除 / 已到期 / 查询失败）时回落
+  // 上面不带理由的原文案。
+  "notifications.event.workerBannedWithReason":
+    "The platform has paused you from grabbing new jobs until {date} (inclusive). Reason: {reason}. You can grab again automatically after that date; see Me for details.",
+  "notifications.event.workerBannedIndefiniteWithReason":
+    "The platform has paused you from grabbing new jobs until it lifts the pause. Reason: {reason}.",
   "notifications.event.workerUnbanned":
     "You can grab new jobs again. The platform has lifted the pause.",
   // 工作权利到期（#2752，ADR 0023）：{date} 是签证到期日（新西兰当地
@@ -119,9 +138,11 @@ const en = {
     "Your work rights expired on {date}. Please resubmit your visa details to keep grabbing jobs.",
   // 收入已转账（#2829 1/2，ADR 0015）：不带批次行 id、金额、银行账号、
   // 流水号（#27 的红线），收入页已有这些信息。译法照收入页状态
-  // Transferred → transferred（不写 withdrawal / settlement）。
+  // Transferred → transferred（不写 withdrawal / settlement）。到账
+  // 时间：usually within 1–2 days，用 days 不写 business days
+  // （2026-12-29 用户确认，#2948）。
   "notifications.event.payoutTransferred":
-    "One of your earnings has been transferred to your bank account.",
+    "One of your earnings has been transferred to your bank account and usually arrives within 1–2 days.",
   // 打款失败（#2919，#2831 拆 1/2，ADR 0015）：金额插进句中（例外，
   // 票面明确要求）；payout line id、bank account number、reason
   // 一概不出现。

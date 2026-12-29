@@ -11,6 +11,10 @@ export default {
     "Assignments waiting for an Operator decision, those with rework still open, and open warranty-period disputes.",
   "operator.disputes.column.phase": "Stage",
   "operator.disputes.phase.acceptance": "Acceptance",
+  // No-show 申诉行专属阶段名（#3319）：它挂在验收阶段（phase 值仍是
+  // acceptance），但 Stage 列不再显示 Acceptance；"No-show" 按词汇表
+  // 不翻译（同 origin.noShow）。
+  "operator.disputes.phase.noShow": "No-show",
   "operator.disputes.phase.warranty": "Warranty",
   "operator.disputes.column.job": "Job",
   "operator.disputes.column.status": "Status",

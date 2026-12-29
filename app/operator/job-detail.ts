@@ -119,7 +119,13 @@ export interface OperatorJobDetail {
   dropoff?: string;
   timeWindow: TimeWindow;
   price: Cents;
-  status: JobStatus;
+  /**
+   * Job 状态（#3319）：已验收的单显示 accepted——JobStatus 枚举没有
+   * accepted（Job 停在 grabbed），验收落在当前 Assignment 上；当前
+   * Assignment 是 accepted 时以它为准，其余状态照 Job。文案复用
+   * common.status.accepted（Assignment 状态同一键）。
+   */
+  status: JobStatus | "accepted";
   placedBy: OperatorJobPlacedBy;
   worker?: OperatorJobWorker;
   /** 本 Job 带 noShowAt 的 Assignment 里判定时刻最新的一条；没有
@@ -325,7 +331,7 @@ export async function loadOperatorJobDetail(
     ...(dropoff === undefined ? {} : { dropoff }),
     timeWindow: job.timeWindow,
     price: job.price,
-    status: job.status,
+    status: assignment?.status === "accepted" ? "accepted" : job.status,
     placedBy: {
       userId: placedById,
       phone: placedByUser?.phone ?? "",

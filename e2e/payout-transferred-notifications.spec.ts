@@ -43,9 +43,9 @@ const BELL_NAME = /^Notifications( \(\d+ unread\))?$/;
 const EMPTY_TITLE = "No notifications";
 
 /** 通知文案（#2900 定稿）：中文与英文各一份，都要完整出现。 */
-const ZH_TEXT = "你的一笔收入已转账到银行账户。";
+const ZH_TEXT = "你的一笔收入已转账到银行账户，通常 1～2 天到账。";
 const EN_TEXT =
-  "One of your earnings has been transferred to your bank account.";
+  "One of your earnings has been transferred to your bank account and usually arrives within 1–2 days.";
 
 /**
  * 本文件独有的账号（号码段 …2930–2931）：发码有 60 秒 / 号码的限频，

@@ -590,6 +590,13 @@ export const assignments = pgTable(
     // （job_id = ? 的最后一行 abandoned_at 为空的行）都走本索引；
     // assignments_job_id_live_unique 是部分索引，这两处用不上。
     index("assignments_job_id_seq_idx").on(table.jobId, table.seq),
+    // 抢单并发检查（按档位的在岗单数上限）与进行中时间窗
+    // 查询（#3168）都按 worker_id + status 过滤 assignments：组合索引
+    // 避免按 Worker 查时全表扫。
+    index("assignments_worker_id_status_idx").on(
+      table.workerId,
+      table.status,
+    ),
   ],
 );
 
@@ -640,6 +647,12 @@ export const warrantyClaims = pgTable(
       .default([]),
     /** Requester 确认关闭或超时的时刻；refused 时为 NULL（结束即 respondedAt）。 */
     closedAt: timestamp("closed_at", { withTimezone: true, mode: "date" }),
+    /**
+     * 超时规则标 timedOut 的时刻（#3319）：只由超时规则写入、之后不被
+     * 覆盖（closed_at 在确认 / 赔付时改写成确认时刻）；可空，列加入前
+     * 超时的存量不回填。
+     */
+    timedOutAt: timestamp("timed_out_at", { withTimezone: true, mode: "date" }),
     /**
      * Recovery 已结清的时刻（#1023）：该 Worker 的 RECOVERY 余额 ≥ 0 时由
      * 滞留规则写上，之后不再进入扫描范围（只新增列，不回填）；未结清

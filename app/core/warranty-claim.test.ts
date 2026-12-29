@@ -690,6 +690,8 @@ describe("5 个工作日超时（advanceToNow 注入 dueRules）", () => {
     const timedOut = await store.get(raised.id);
     expect(timedOut?.status).toBe("timedOut");
     expect(timedOut?.closedAt).toEqual(TIMEOUT_DUE);
+    // 超时时刻单独落（#3319）：closedAt 之后被覆盖时它保留超时时刻。
+    expect(timedOut?.timedOutAt).toEqual(TIMEOUT_DUE);
     expect(await claims.listPending()).toEqual([timedOut]);
     await expect(claims.accept("w1", raised.id)).rejects.toThrow(
       WarrantyClaimStateError,
@@ -3168,6 +3170,9 @@ describe("另派返修的提交与确认（#459）", () => {
     const at = clock.now();
     const closed = await claims.confirm("r1", raised.id);
     expect(closed.closedAt).toEqual(clock.now());
+    // 确认覆盖 closedAt，但 timedOutAt 保留超时时刻（#3319）：事件记录
+    // 两行（超时关闭 + 确认关闭）的数据来源。
+    expect(closed.timedOutAt).toEqual(TIMEOUT_DUE);
 
     expect(await store.recoveryEventsForWorker("w1")).toEqual([
       {

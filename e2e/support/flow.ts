@@ -474,6 +474,10 @@ export function refuseWarrantyClaim(
   return warrantyClaims().refuse(workerId, claimId);
 }
 
+/** rejectOnce 的打回理由原文：运营事件记录的打回行详情列显示它（#3319）。 */
+export const REJECT_ONCE_REASON =
+  "Part of the job is not finished as described, please redo it.";
+
 /**
  * Requester 打回一次：evidenceSubmitted → rejected；已有一次打回时再打回
  * 直接 → disputed（nextAfterRejection）。理由与照片走真实校验路径
@@ -486,7 +490,7 @@ export function rejectOnce(
   assignmentId: string,
 ): Promise<Assignment> {
   return marketplace().reject(requesterId, assignmentId, {
-    reason: en("Part of the job is not finished as described, please redo it."),
+    reason: en(REJECT_ONCE_REASON),
     photos: [PLACEHOLDER_PNG],
   });
 }

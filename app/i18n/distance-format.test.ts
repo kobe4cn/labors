@@ -56,4 +56,33 @@ describe("formatExactDistance（Worker 弹窗实际字典，中英文）", () =>
   ] as const)("%i m（%s）", (m, lang, expected) => {
     expect(formatExactDistance(m, dict(lang))).toBe(expected);
   });
+
+  // 送货单完工凭证的偏离弹框（#3324）：对比点写明「送达地址」，两档
+  // 模板与原 body / bodyKm 同结构。
+  const dropoffDict = (lang: "en" | "zh-CN") => ({
+    meters: t(lang, "worker.assignment.location.mismatch.bodyDropoff"),
+    km: t(lang, "worker.assignment.location.mismatch.bodyDropoffKm"),
+  });
+  it.each([
+    [
+      999,
+      "en",
+      "Your location is about 999 m from the drop-off address. Are you on site?",
+    ],
+    [
+      1000,
+      "en",
+      "Your location is about 1.0 km from the drop-off address. Are you on site?",
+    ],
+    [
+      1500,
+      "en",
+      "Your location is about 1.5 km from the drop-off address. Are you on site?",
+    ],
+    [999, "zh-CN", "你的定位离送达地址约 999 米，确认在现场吗？"],
+    [1000, "zh-CN", "你的定位离送达地址约 1.0 公里，确认在现场吗？"],
+    [1500, "zh-CN", "你的定位离送达地址约 1.5 公里，确认在现场吗？"],
+  ] as const)("送达地址 %i m（%s）", (m, lang, expected) => {
+    expect(formatExactDistance(m, dropoffDict(lang))).toBe(expected);
+  });
 });

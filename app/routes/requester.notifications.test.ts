@@ -708,7 +708,7 @@ describe("loadNotificationsPage：带 jobId 的通知显示 Job 标题（#1052�
     }
   });
 
-  it("标题之外的地址字段不进通知文案（#27 / #1056）", async () => {
+  it("标题与城区之外的地址字段不进通知文案（#27 / #1056）", async () => {
     const { textsOf } = await setup();
     // 一张同时带 address 与 dropoff 的 Job（dropoff 取值照 #689 的用例，
     // 覆盖 street / suburb / postcode / pickupReference），对它把 6 种带
@@ -757,11 +757,20 @@ describe("loadNotificationsPage：带 jobId 的通知显示 Job 标题（#1052�
         // 容易在别处误命中）；Job 上没有电话，电话只在 users 表。
         expect(text).not.toContain("+64");
         expect(text).not.toContain("Main Street");
-        expect(text).not.toContain("Mt Wellington");
         expect(text).not.toContain("1060");
         expect(text).not.toContain("Ponsonby");
         expect(text).not.toContain("PM-48213");
         expect(text).not.toContain(chatBody);
+      }
+      // #3314（NOTI-006）：newJobAvailable（texts[1]）的文案带 address
+      // 的城区（Worker 浏览开放 Job 时可见的字段，ADR 0019；生产里这条
+      // 通知只发给 Worker，这里沿用该事件测渲染）。先钉住存在，其余六
+      // 行仍不出现城区。
+      expect(texts[1]).toContain("Mt Wellington");
+      for (const [index, text] of texts.entries()) {
+        if (index !== 1) {
+          expect(text).not.toContain("Mt Wellington");
+        }
       }
       // chatMessage 那一行：含标题，不含 Assignment UUID 形态的编号。
       const chatRow = texts[6];
@@ -1465,7 +1474,9 @@ describe("/requester/notifications action：标记已读并跳转", () => {
       rows: Array<{ id: string; text: string }>;
     };
     expect(data.rows).toHaveLength(1);
-    expect(data.rows[0].text).toBe("Payment for job \"job-pf\" failed.");
+    expect(data.rows[0].text).toBe(
+      'Payment for job "job-pf" failed. This job can\'t continue — publish a new job to try again.',
+    );
 
     const result = await action(actionArgs(idForm(mine), { Cookie: cookie }));
     expect(result.headers.get("Location")).toBe("/requester/jobs/job-pf");

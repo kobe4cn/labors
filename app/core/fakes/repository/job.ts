@@ -873,6 +873,19 @@ export class InMemoryJobStore extends InMemoryCategoryStore implements JobReposi
     return titles;
   }
 
+  async getJobSuburbs(ids: readonly string[]): Promise<Map<string, string>> {
+    // 契约（#3314）：查不到的 id（含形状非法的）与 suburb 为空的（未填
+    // 地址）不在结果里、不抛错，调用方回落不带城区的文案。
+    const suburbs = new Map<string, string>();
+    for (const id of ids) {
+      const job = this.jobs.get(id);
+      if (job !== undefined && job.addressSuburb !== undefined && job.addressSuburb !== "") {
+        suburbs.set(id, job.addressSuburb);
+      }
+    }
+    return suburbs;
+  }
+
   async listJobs(): Promise<Job[]> {
     return [...this.jobs.values()].map(copyJob);
   }
