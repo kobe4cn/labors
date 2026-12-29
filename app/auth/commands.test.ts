@@ -2906,7 +2906,7 @@ describe("命令门面的角色收口", () => {
     );
     // 基准：财务查得到预览（入批行 + 缺银行账户）。
     expect(await financeOperator.previewPayout()).toEqual({
-      lines: [{ workerId: "worker-1", payable: 10_000, recovered: 0, amount: 10_000 }],
+      lines: [{ workerId: "worker-1", payable: 10_000, recovered: 0, amount: 10_000, entryCount: 1 }],
       missingBankAccount: ["worker-2"],
     });
     const payout = await financeOperator.runPayout();
@@ -3395,7 +3395,7 @@ describe("命令门面的角色收口", () => {
 
     // 打款前的预览（#1309）：worker-1 有银行账户，这一单会入批。
     expect(await financeOperator.previewPayout()).toEqual({
-      lines: [{ workerId: "worker-1", payable: 10_000, recovered: 0, amount: 10_000 }],
+      lines: [{ workerId: "worker-1", payable: 10_000, recovered: 0, amount: 10_000, entryCount: 1 }],
       missingBankAccount: [],
     });
 

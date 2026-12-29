@@ -515,6 +515,18 @@ export class InMemoryAssignmentStore extends InMemoryJobStore implements Assignm
       .map(copyAssignment);
   }
 
+  async listAssignmentsForJobs(jobIds: readonly string[]): Promise<Assignment[]> {
+    // 语义与 listAssignments 同口径、按 jobId 过滤（#3299）：任何状态
+    //（含 abandonedAt 有值的放弃行与 No-show 行）都在；this.assignments
+    // 本就按写入顺序（即 PG 的 seq）排列。空集合不遍历；形状非法的 id
+    // 忽略、Set 顺带去重（同 plausibleIds 的口径）。
+    const wanted = new Set(jobIds.filter(isPlausibleId));
+    if (wanted.size === 0) return [];
+    return this.assignments
+      .filter((a) => wanted.has(a.jobId))
+      .map(copyAssignment);
+  }
+
   async listOperatorJobsPage(opts: {
     filter: OperatorJobsFilter;
     limit: number;
