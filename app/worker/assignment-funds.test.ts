@@ -1,10 +1,10 @@
-// workerAssignmentFunds（#1706、#2811）：Worker 收入页按单列表的资金
-// 状态与金额口径——本人每个 Assignment 一行，已锁定 / 待打款 / 转账中 /
-// 已打款（没有 Retention 状态，ADR 0004），金额是这一单本人实际进账，
-// breakdown 分项（Job 价格 / Variation / Call-out Fee / 其他调整）之和
-// 等于该行金额。数据手写（写法照 app/worker/earnings.test.ts），不走
-// Repository：这里测纯函数对账本条目、批次行与 Payout 批次的归属规则，
-// 不测存取。
+// workerAssignmentFunds（#1706、#2811、#3446）：Worker 收入页按单列表的
+// 资金状态与金额口径——本人每个 Assignment 一行，已锁定 / 待打款 / 转账
+// 中 / 已打款（没有 Retention 状态，ADR 0004），金额是这一单本人实际
+// 进账，breakdown 分项（Job 价格 / Variation / Call-out Fee / 返修费 /
+// Dispute 裁决 / 其他调整）之和等于该行金额。数据手写（写法照
+// app/worker/earnings.test.ts），不走 Repository：这里测纯函数对账本
+// 条目、批次行与 Payout 批次的归属规则，不测存取。
 // 覆盖（验收 1）：每种状态各一条；失败行里的条目回到待打款；老批次规则
 // 优先——老批次之前的条目即使同时出现在 pending 批次行里也按已打款；
 // 一单多条条目取进度最落后的；别的 Worker 的同 jobId Assignment 不出现；
@@ -12,14 +12,17 @@
 // 不出现（Dispute 全额退给 Requester）。
 // 覆盖（#2811）：锁定行金额 = Job 价格 + 已批准 Variation；已 Acceptance
 // 的行金额 = 本人 PAYABLE 这一单条目之和，分项 Job 价格 + Variation；
-// withdrawn 拿到 Call-out Fee 的出一行（验收 2）；Dispute 部分裁决的
-// 差额落到「其他调整」；没有 Recovery 扣回时待打款各行之和 = 汇总卡
-//（验收 3，Variation 与 Call-out 两个夹具）。
+// withdrawn 拿到 Call-out Fee 的出一行（验收 2）；没有 Recovery 扣回时
+// 待打款各行之和 = 汇总卡（验收 3，Variation / Call-out / 返修费 /
+// Dispute 拆分四个夹具）。
+// 覆盖（#3446）：Dispute 裁决（拆分、全额）单独拆成「Dispute 裁决」
+// 分项；返修费在本人 Assignment 的行里单独拆出，原单上没有本人
+// Assignment（或只有不拿 Call-out Fee 的 withdrawn 记录）时按 jobId 补
+// 一行返修费，不再整笔漏掉。
 // 归属边界（#1707）：返修费（GUARANTEE → PAYABLE:<新 Worker>，带原单
-// jobId）只算给收款的新 Worker，原 Worker 的单不受影响；新 Worker 在
-// 原单上只有 withdrawn 记录时不出列表、只计入汇总；Additional Bonus
-//（BONUS → PAYABLE，不带 jobId）不进按单列表、只计入汇总的待打款；
-// 同一 Job 换人各自只看自己的条目。
+// jobId）只算给收款的新 Worker，原 Worker 的单不受影响；Additional
+// Bonus（BONUS → PAYABLE，不带 jobId）不进按单列表、只计入汇总的待
+// 打款；同一 Job 换人各自只看自己的条目。
 import { describe, expect, it } from "vitest";
 
 import type { LedgerEntry } from "../core/ledger";
@@ -151,7 +154,7 @@ describe("workerAssignmentFunds：四种资金状态", () => {
         jobId,
         status: "locked",
         amount: 12_000,
-        breakdown: { jobPrice: 12_000, variation: 0, callOutFee: 0, other: 0 },
+        breakdown: { jobPrice: 12_000, variation: 0, callOutFee: 0, repairFee: 0, dispute: 0, other: 0 },
       },
     ]);
   });
@@ -171,7 +174,7 @@ describe("workerAssignmentFunds：四种资金状态", () => {
         jobId,
         status: "payable",
         amount: 12_000,
-        breakdown: { jobPrice: 12_000, variation: 0, callOutFee: 0, other: 0 },
+        breakdown: { jobPrice: 12_000, variation: 0, callOutFee: 0, repairFee: 0, dispute: 0, other: 0 },
       },
     ]);
   });
@@ -193,7 +196,7 @@ describe("workerAssignmentFunds：四种资金状态", () => {
         jobId,
         status: "inTransfer",
         amount: 12_000,
-        breakdown: { jobPrice: 12_000, variation: 0, callOutFee: 0, other: 0 },
+        breakdown: { jobPrice: 12_000, variation: 0, callOutFee: 0, repairFee: 0, dispute: 0, other: 0 },
       },
     ]);
   });
@@ -215,7 +218,7 @@ describe("workerAssignmentFunds：四种资金状态", () => {
         jobId,
         status: "paid",
         amount: 12_000,
-        breakdown: { jobPrice: 12_000, variation: 0, callOutFee: 0, other: 0 },
+        breakdown: { jobPrice: 12_000, variation: 0, callOutFee: 0, repairFee: 0, dispute: 0, other: 0 },
       },
     ]);
   });
@@ -238,7 +241,7 @@ describe("workerAssignmentFunds：四种资金状态", () => {
         jobId,
         status: "paid",
         amount: 12_000,
-        breakdown: { jobPrice: 12_000, variation: 0, callOutFee: 0, other: 0 },
+        breakdown: { jobPrice: 12_000, variation: 0, callOutFee: 0, repairFee: 0, dispute: 0, other: 0 },
       },
     ]);
   });
@@ -260,7 +263,7 @@ describe("workerAssignmentFunds：四种资金状态", () => {
         jobId,
         status: "payable",
         amount: 12_000,
-        breakdown: { jobPrice: 12_000, variation: 0, callOutFee: 0, other: 0 },
+        breakdown: { jobPrice: 12_000, variation: 0, callOutFee: 0, repairFee: 0, dispute: 0, other: 0 },
       },
     ]);
   });
@@ -292,7 +295,7 @@ describe("workerAssignmentFunds：归属与优先级", () => {
         jobId,
         status: "paid",
         amount: 12_000,
-        breakdown: { jobPrice: 12_000, variation: 0, callOutFee: 0, other: 0 },
+        breakdown: { jobPrice: 12_000, variation: 0, callOutFee: 0, repairFee: 0, dispute: 0, other: 0 },
       },
     ]);
   });
@@ -316,7 +319,7 @@ describe("workerAssignmentFunds：归属与优先级", () => {
         jobId,
         status: "inTransfer",
         amount: 12_000,
-        breakdown: { jobPrice: 12_000, variation: 0, callOutFee: 0, other: 0 },
+        breakdown: { jobPrice: 12_000, variation: 0, callOutFee: 0, repairFee: 0, dispute: 0, other: 0 },
       },
     ]);
   });
@@ -351,7 +354,7 @@ describe("workerAssignmentFunds：归属与优先级", () => {
         jobId,
         status: "payable",
         amount: 14_000,
-        breakdown: { jobPrice: 12_000, variation: 0, callOutFee: 0, other: 2_000 },
+        breakdown: { jobPrice: 12_000, variation: 0, callOutFee: 0, repairFee: 0, dispute: 0, other: 2_000 },
       },
     ]);
   });
@@ -380,7 +383,7 @@ describe("workerAssignmentFunds：归属与优先级", () => {
         jobId,
         status: "payable",
         amount: 12_000,
-        breakdown: { jobPrice: 12_000, variation: 0, callOutFee: 0, other: 0 },
+        breakdown: { jobPrice: 12_000, variation: 0, callOutFee: 0, repairFee: 0, dispute: 0, other: 0 },
       },
     ]);
     expect(minePayable).toBeDefined();
@@ -401,7 +404,7 @@ describe("workerAssignmentFunds：归属与优先级", () => {
         jobId,
         status: "paid",
         amount: 12_000,
-        breakdown: { jobPrice: 12_000, variation: 0, callOutFee: 0, other: 0 },
+        breakdown: { jobPrice: 12_000, variation: 0, callOutFee: 0, repairFee: 0, dispute: 0, other: 0 },
       },
     ]);
   });
@@ -474,7 +477,7 @@ describe("workerAssignmentFunds：归属与优先级", () => {
         jobId,
         status: "locked",
         amount: 12_000,
-        breakdown: { jobPrice: 12_000, variation: 0, callOutFee: 0, other: 0 },
+        breakdown: { jobPrice: 12_000, variation: 0, callOutFee: 0, repairFee: 0, dispute: 0, other: 0 },
       },
     ]);
   });
@@ -502,7 +505,7 @@ describe("workerAssignmentFunds：归属与优先级", () => {
         jobId,
         status: "paid",
         amount: 12_000,
-        breakdown: { jobPrice: 12_000, variation: 0, callOutFee: 0, other: 0 },
+        breakdown: { jobPrice: 12_000, variation: 0, callOutFee: 0, repairFee: 0, dispute: 0, other: 0 },
       },
     ]);
   });
@@ -527,7 +530,7 @@ describe("workerAssignmentFunds：归属与优先级", () => {
         jobId,
         status: "payable",
         amount: 12_000,
-        breakdown: { jobPrice: 12_000, variation: 0, callOutFee: 0, other: 0 },
+        breakdown: { jobPrice: 12_000, variation: 0, callOutFee: 0, repairFee: 0, dispute: 0, other: 0 },
       },
     ]);
   });
@@ -572,12 +575,12 @@ describe("workerAssignmentFunds：归属与优先级", () => {
         jobId,
         status: "paid",
         amount: 12_000,
-        breakdown: { jobPrice: 12_000, variation: 0, callOutFee: 0, other: 0 },
+        breakdown: { jobPrice: 12_000, variation: 0, callOutFee: 0, repairFee: 0, dispute: 0, other: 0 },
       },
     ]);
-    // 新 Worker：返修费带原单 jobId、进本人 PAYABLE，归到那一行（分项
-    // 「其他调整」）；主款已打款但返修费还没进批次，一单多条取最落后
-    // → 待打款。
+    // 新 Worker：返修费带原单 jobId、进本人 PAYABLE，归到那一行，单独
+    // 拆成「返修费」分项（#3446，不再落「其他调整」）；主款已打款但
+    // 返修费还没进批次，一单多条取最落后 → 待打款。
     expect(
       workerAssignmentFunds(
         "worker-2",
@@ -592,12 +595,12 @@ describe("workerAssignmentFunds：归属与优先级", () => {
         jobId,
         status: "payable",
         amount: 16_000,
-        breakdown: { jobPrice: 12_000, variation: 0, callOutFee: 0, other: 4_000 },
+        breakdown: { jobPrice: 12_000, variation: 0, callOutFee: 0, repairFee: 4_000, dispute: 0, other: 0 },
       },
     ]);
   });
 
-  it("返修费收给的新 Worker 在原单上只有 withdrawn 记录：不出列表，只计入汇总的待打款", () => {
+  it("返修费收给的新 Worker 在原单上只有 withdrawn 记录：补一行返修费（#3446），金额等于返修费", () => {
     const jobId = "job-1";
     const repairFee = 4_000;
     const original = acceptedJob(jobId, "worker-1");
@@ -609,11 +612,14 @@ describe("workerAssignmentFunds：归属与优先级", () => {
     const assignments = [
       assignment("worker-1", jobId, "accepted"),
       // 新 Worker 在原单上只有放弃 / 免责退出的记录：不是 Call-out Fee，
-      // 没有可展示的行。
+      // 不走 withdrawn 的 Call-out 行，但返修费按 jobId 补一行（#3446：
+      // 另派工人原单无 Assignment 时不再整笔漏掉）。
       assignment("worker-2", jobId, "withdrawn"),
     ];
     const batchLines = [batchLine("line-1", "paid", [original[1]!.id], "worker-1")];
 
+    // 补出的行：金额与分项只有返修费；标题取 jobs（Job 在传入列表里才出，
+    // 同锁定行口径）。
     expect(
       workerAssignmentFunds(
         "worker-2",
@@ -623,11 +629,57 @@ describe("workerAssignmentFunds：归属与优先级", () => {
         [],
         [job(jobId)],
       ),
-    ).toEqual([]);
-    // 只计入汇总：PAYABLE 余额含这笔返修费。
+    ).toEqual([
+      {
+        jobId,
+        status: "payable",
+        amount: repairFee,
+        breakdown: { jobPrice: 0, variation: 0, callOutFee: 0, repairFee: 4_000, dispute: 0, other: 0 },
+      },
+    ]);
+    // 汇总的待打款也含这笔返修费：行金额与汇总一致。
     expect(
       workerEarnings("worker-2", assignments, entries, [], []).payable,
     ).toBe(repairFee);
+  });
+
+  it("返修费行：Job 不在传入列表里不出（loader 同样按 Job 兜一层，同锁定行口径）", () => {
+    const jobId = "job-1";
+    const entries = [entry("GUARANTEE", "PAYABLE:worker-2", 4_000, jobId)];
+    expect(
+      workerAssignmentFunds(
+        "worker-2",
+        [assignment("worker-2", jobId, "withdrawn")],
+        entries,
+        [],
+        [],
+        [],
+      ),
+    ).toEqual([]);
+  });
+
+  it("返修费行：条目在 pending 批次行里按转账中显示（状态用 entryFundStatus）", () => {
+    const jobId = "job-1";
+    const repairEntries = [
+      entry("GUARANTEE", "PAYABLE:worker-2", 2_000, jobId, NOW, "Repair fee payout for warranty claim wc-1 to worker worker-2"),
+      entry("GUARANTEE", "PAYABLE:worker-2", 2_000, jobId, NOW, "Repair fee payout for warranty claim wc-2 to worker worker-2"),
+    ];
+    const rows = workerAssignmentFunds(
+      "worker-2",
+      [],
+      repairEntries,
+      [batchLine("line-1", "pending", repairEntries.map((e) => e.id), "worker-2")],
+      [],
+      [job(jobId)],
+    );
+    expect(rows).toEqual([
+      {
+        jobId,
+        status: "inTransfer",
+        amount: 4_000,
+        breakdown: { jobPrice: 0, variation: 0, callOutFee: 0, repairFee: 4_000, dispute: 0, other: 0 },
+      },
+    ]);
   });
 
   it("Additional Bonus（BONUS → PAYABLE，不带 jobId）不进按单列表，只计入汇总的待打款", () => {
@@ -653,7 +705,7 @@ describe("workerAssignmentFunds：归属与优先级", () => {
         jobId,
         status: "paid",
         amount: 12_000,
-        breakdown: { jobPrice: 12_000, variation: 0, callOutFee: 0, other: 0 },
+        breakdown: { jobPrice: 12_000, variation: 0, callOutFee: 0, repairFee: 0, dispute: 0, other: 0 },
       },
     ]);
     // 汇总：workerEarnings 的 payable 含 Bonus（主款 12_000 + Bonus 2_000）。
@@ -689,7 +741,7 @@ describe("workerAssignmentFunds：归属与优先级", () => {
         jobId,
         status: "payable",
         amount: 2_000,
-        breakdown: { jobPrice: 0, variation: 0, callOutFee: 2_000, other: 0 },
+        breakdown: { jobPrice: 0, variation: 0, callOutFee: 2_000, repairFee: 0, dispute: 0, other: 0 },
       },
     ]);
     // 后 Worker：只按自己的条目判定——前一个人没进批次的条目不会把
@@ -701,7 +753,7 @@ describe("workerAssignmentFunds：归属与优先级", () => {
         jobId,
         status: "paid",
         amount: 12_000,
-        breakdown: { jobPrice: 12_000, variation: 0, callOutFee: 0, other: 0 },
+        breakdown: { jobPrice: 12_000, variation: 0, callOutFee: 0, repairFee: 0, dispute: 0, other: 0 },
       },
     ]);
   });
@@ -728,7 +780,7 @@ describe("workerAssignmentFunds：金额与分项（#2811）", () => {
         jobId,
         status: "locked",
         amount: 14_000,
-        breakdown: { jobPrice: 12_000, variation: 2_000, callOutFee: 0, other: 0 },
+        breakdown: { jobPrice: 12_000, variation: 2_000, callOutFee: 0, repairFee: 0, dispute: 0, other: 0 },
       },
     ]);
   });
@@ -755,7 +807,7 @@ describe("workerAssignmentFunds：金额与分项（#2811）", () => {
         jobId,
         status: "payable",
         amount: 14_000,
-        breakdown: { jobPrice: 12_000, variation: 2_000, callOutFee: 0, other: 0 },
+        breakdown: { jobPrice: 12_000, variation: 2_000, callOutFee: 0, repairFee: 0, dispute: 0, other: 0 },
       },
     ]);
   });
@@ -780,7 +832,7 @@ describe("workerAssignmentFunds：金额与分项（#2811）", () => {
         jobId,
         status: "payable",
         amount: 2_000,
-        breakdown: { jobPrice: 0, variation: 0, callOutFee: 2_000, other: 0 },
+        breakdown: { jobPrice: 0, variation: 0, callOutFee: 2_000, repairFee: 0, dispute: 0, other: 0 },
       },
     ]);
   });
@@ -806,7 +858,7 @@ describe("workerAssignmentFunds：金额与分项（#2811）", () => {
         jobId,
         status: "inTransfer",
         amount: 2_000,
-        breakdown: { jobPrice: 0, variation: 0, callOutFee: 2_000, other: 0 },
+        breakdown: { jobPrice: 0, variation: 0, callOutFee: 2_000, repairFee: 0, dispute: 0, other: 0 },
       },
     ]);
 
@@ -825,12 +877,12 @@ describe("workerAssignmentFunds：金额与分项（#2811）", () => {
         jobId,
         status: "paid",
         amount: 2_000,
-        breakdown: { jobPrice: 0, variation: 0, callOutFee: 2_000, other: 0 },
+        breakdown: { jobPrice: 0, variation: 0, callOutFee: 2_000, repairFee: 0, dispute: 0, other: 0 },
       },
     ]);
   });
 
-  it("Dispute 部分裁决：份额没有 Acceptance 条目，整笔落到「其他调整」（验收标准 1）", () => {
+  it("Dispute 部分裁决：份额单独拆成「Dispute 裁决」分项（#3446，验收标准 2）", () => {
     const jobId = "job-1";
     const rows = workerAssignmentFunds(
       "worker-1",
@@ -858,7 +910,39 @@ describe("workerAssignmentFunds：金额与分项（#2811）", () => {
         jobId,
         status: "payable",
         amount: 8_000,
-        breakdown: { jobPrice: 0, variation: 0, callOutFee: 0, other: 8_000 },
+        breakdown: { jobPrice: 0, variation: 0, callOutFee: 0, repairFee: 0, dispute: 8_000, other: 0 },
+      },
+    ]);
+  });
+
+  it("Dispute 全额给工人：金额单独拆成「Dispute 裁决」分项（#3446，验收标准 2）", () => {
+    const jobId = "job-1";
+    const rows = workerAssignmentFunds(
+      "worker-1",
+      [assignment("worker-1", jobId, "disputed")],
+      [
+        entry("REQUESTER:requester-1", `SECURED:${jobId}`, 12_000, jobId),
+        // payWorker 裁决（app/core/dispute.ts disputeSettlementEntries）：
+        // 全额 SECURED → PAYABLE，memo "Dispute: Pay Worker"。
+        entry(
+          `SECURED:${jobId}`,
+          "PAYABLE:worker-1",
+          12_000,
+          jobId,
+          NOW,
+          "Dispute: Pay Worker",
+        ),
+      ],
+      [],
+      [],
+      [job(jobId)],
+    );
+    expect(rows).toEqual([
+      {
+        jobId,
+        status: "payable",
+        amount: 12_000,
+        breakdown: { jobPrice: 0, variation: 0, callOutFee: 0, repairFee: 0, dispute: 12_000, other: 0 },
       },
     ]);
   });
@@ -938,6 +1022,80 @@ describe("workerAssignmentFunds：金额与分项（#2811）", () => {
     expect(rows.map((row) => [row.status, row.amount])).toEqual([
       ["payable", 2_000],
       ["payable", 14_000],
+    ]);
+    expect(
+      rows
+        .filter((row) => row.status === "payable")
+        .reduce((sum, row) => sum + row.amount, 0),
+    ).toBe(workerEarnings("worker-1", assignments, ledgerEntries, [], []).payable);
+  });
+
+  it("没有 Recovery 扣回：待打款各行金额之和等于汇总卡的待打款（返修费夹具，#3446 验收标准 1）", () => {
+    const repairJobId = "job-1";
+    const acceptedJobId = "job-2";
+    // 返修费收给的新 Worker 在原单上没有自己的 Assignment（#3446 补行
+    // 的场景）；另有一张本人的已验收单。
+    const assignments = [assignment("worker-1", acceptedJobId, "accepted")];
+    const ledgerEntries = [
+      // 原单是别人验收的（worker-2），返修改派给 worker-1：Guarantee 出资
+      // 付返修费（app/core/warranty-claim.ts confirmAssignedRepair）。
+      ...acceptedJob(repairJobId, "worker-2"),
+      entry("GUARANTEE", "PAYABLE:worker-1", 4_000, repairJobId, NOW, "Repair fee payout for warranty claim wc-1 to worker worker-1"),
+      ...acceptedJob(acceptedJobId),
+    ];
+    const jobs = [job(repairJobId), job(acceptedJobId)];
+
+    const rows = workerAssignmentFunds(
+      "worker-1",
+      assignments,
+      ledgerEntries,
+      [],
+      [],
+      jobs,
+    );
+    // 本人已验收单一行 + 补出的返修费一行（补行排在 Assignment 行之后），
+    // 按金额与分项断言，不依赖行序。
+    expect(rows.map((row) => [row.amount, row.breakdown.repairFee])).toEqual(
+      expect.arrayContaining([
+        [4_000, 4_000],
+        [12_000, 0],
+      ]),
+    );
+    expect(rows).toHaveLength(2);
+    expect(
+      rows
+        .filter((row) => row.status === "payable")
+        .reduce((sum, row) => sum + row.amount, 0),
+    ).toBe(workerEarnings("worker-1", assignments, ledgerEntries, [], []).payable);
+  });
+
+  it("没有 Recovery 扣回：待打款各行金额之和等于汇总卡的待打款（Dispute 拆分夹具，#3446 验收标准 1）", () => {
+    const disputeJobId = "job-1";
+    const acceptedJobId = "job-2";
+    const assignments = [
+      assignment("worker-1", disputeJobId, "disputed"),
+      assignment("worker-1", acceptedJobId, "accepted"),
+    ];
+    const ledgerEntries = [
+      entry("REQUESTER:requester-1", `SECURED:${disputeJobId}`, 12_000, disputeJobId),
+      // split 裁决：Worker 份额 8_000 进 PAYABLE，其余退 Requester。
+      entry(`SECURED:${disputeJobId}`, "PAYABLE:worker-1", 8_000, disputeJobId, NOW, "Dispute: Split Worker Share"),
+      entry(`SECURED:${disputeJobId}`, "REQUESTER:requester-1", 4_000, disputeJobId, NOW, "Dispute: Split Requester Share"),
+      ...acceptedJob(acceptedJobId),
+    ];
+    const jobs = [job(disputeJobId), job(acceptedJobId)];
+
+    const rows = workerAssignmentFunds(
+      "worker-1",
+      assignments,
+      ledgerEntries,
+      [],
+      [],
+      jobs,
+    );
+    expect(rows.map((row) => [row.status, row.amount])).toEqual([
+      ["payable", 8_000],
+      ["payable", 12_000],
     ]);
     expect(
       rows

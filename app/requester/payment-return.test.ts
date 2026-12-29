@@ -73,7 +73,7 @@ describe("shouldKeepPolling", () => {
 
 // 超时后恢复现有显示（#1874 验收标准 1）：loader 的
 // awaitingPaymentConfirmation 在付款记录一直 pending 时每次重取都还是
-// true，「正在确认付款」提示和 Pay now 的显隐不能只看它，还要看浏览器端
+// true，「付款确认中」提示和 Pay now 的显隐不能只看它，还要看浏览器端
 // 已经取了几次——计满上限就恢复 Pay now。
 describe("isConfirmingPayment", () => {
   it("等待中、还没取满上限：显示确认提示（不显示 Pay now）", () => {

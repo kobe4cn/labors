@@ -108,7 +108,7 @@ import {
 import { switchLang } from "./support/lang";
 import { login } from "./support/login";
 import { submitNativeForm } from "./support/native-form";
-import { clickNav } from "./support/navigation";
+import { clickNav, waitForHydration } from "./support/navigation";
 import {
   guaranteeColumnCents,
   guaranteeReconCard,
@@ -4094,6 +4094,97 @@ test.describe.serial("主链路", () => {
     await cancelE2eJob(demoOrg.id, orgJob.id);
   });
 
+  // #3406（票面 Browser check）：个人待付款单付款成功回跳（?paid=1）、
+  // webhook 还没到时，标题旁状态签与提示条都是「Confirming payment」，
+  // 没有 Pay now；不刷新页面，webhook 到账后轮询把状态签换成「Waiting
+  // for a worker」、提示消失。不带 ?paid=1 打开同一张待付款单仍是
+  // 「Awaiting payment」和 Pay now。e2e 没有支付网关：单由
+  // saveJobAwaitingPayment 直接落成 pendingPayment，webhook 用测试进程直调
+  // confirmJobPayment 代替（同上面 #2809 的写法）。
+  test("详情页：付款回跳后状态签与提示显示「Confirming payment」，到账后免刷新变「Waiting for a worker」（#3406）", async () => {
+    const page = requesterPage!;
+    const preset = PRESET_CATEGORIES.find((c) => c.id === "general-repair");
+    if (!preset) {
+      throw new Error("PRESET_CATEGORIES 里没有 general-repair");
+    }
+    const start = new Date(Date.now() + 24 * 60 * 60 * 1000);
+    const title = "E2E payment return confirming job";
+    const job = await repo.saveJobAwaitingPayment(
+      {
+        requesterId: "requester-1",
+        title,
+        description: { text: "Awaiting payment.", lang: "en" },
+        price: assertCents(12_000),
+        timeWindow: {
+          start,
+          end: new Date(start.getTime() + 2 * 60 * 60 * 1000),
+        },
+        status: "open",
+        publishedAt: new Date(),
+        category: snapshotOf(preset),
+      },
+      { price: assertCents(12_000), fee: assertCents(600) },
+    );
+    const intentId = `pi_e2e_3406_${job.id}`;
+    await repo.setJobPaymentIntent(job.id, intentId);
+    const heading = page.getByRole("heading", { level: 1 });
+
+    // 不带 ?paid=1：状态签「Awaiting payment」，有 Pay now，没有确认中提示。
+    await page.goto(`/requester/jobs/${job.id}`);
+    await expect(heading).toContainText(title);
+    const awaitingBadge = heading.getByText("Awaiting payment", {
+      exact: true,
+    });
+    await expect(awaitingBadge).toHaveCount(1);
+    await expect(awaitingBadge).toBeVisible();
+    await expect(page.getByRole("link", { name: "Pay now" })).toHaveAttribute(
+      "href",
+      `/requester/jobs/${job.id}/pay`,
+    );
+    await expect(
+      page.getByRole("status").filter({ hasText: "Confirming payment" }),
+    ).toHaveCount(0);
+
+    // 付款回跳先到（付款记录 pending）：状态签与提示条都是「Confirming
+    // payment」，Pay now 收起。
+    await page.goto(`/requester/jobs/${job.id}?paid=1`);
+    const confirmingBadge = heading.getByText("Confirming payment", {
+      exact: true,
+    });
+    await expect(confirmingBadge).toHaveCount(1);
+    await expect(confirmingBadge).toBeVisible();
+    const confirmingNotice = page
+      .getByRole("status")
+      .filter({ hasText: "Confirming payment" });
+    await expect(confirmingNotice).toHaveCount(1);
+    await expect(confirmingNotice).toBeVisible();
+    await expect(page.getByRole("link", { name: "Pay now" })).toHaveCount(0);
+    await expect(awaitingBadge).toHaveCount(0);
+
+    // 不刷新：页面里留个标记，状态推进后标记还在就说明没有整页重载。
+    await page.evaluate(() => {
+      (window as unknown as { __e2e3406?: boolean }).__e2e3406 = true;
+    });
+    await marketplace().confirmJobPayment(job.id, intentId);
+    const waitingBadge = heading.getByText("Waiting for a worker", {
+      exact: true,
+    });
+    await expect(waitingBadge).toHaveCount(1);
+    await expect(waitingBadge).toBeVisible();
+    // 新状态签在且唯一之后再否定：确认中的状态签与提示都消失。
+    await expect(confirmingBadge).toHaveCount(0);
+    await expect(confirmingNotice).toHaveCount(0);
+    await expect(page.getByRole("link", { name: "Pay now" })).toHaveCount(0);
+    expect(
+      await page.evaluate(
+        () => (window as unknown as { __e2e3406?: boolean }).__e2e3406,
+      ),
+    ).toBe(true);
+
+    // 收尾：单已转 open，取消掉，不留在 Worker 的可抢列表里。
+    await cancelE2eJob("requester-1", job.id);
+  });
+
   // #506：zh-CN 的金额与时间窗口按新西兰格式显示——年月日、24 小时制
   // 补零、紧凑范围符，金额 NZ$ 前缀两位小数。夹具的时间窗口是相对时间，
   // 断言格式而非具体值。断言完切回英文，不把语言偏好漏给后面的步骤
@@ -4208,9 +4299,11 @@ test.describe.serial("主链路", () => {
 
     // #3007 交叉核对：运营 Job 资金流水（finance）的收款合计是这张单
     // 所有成功付款的实付（120.00 + 6.00 + 3.70 = NZ$129.70，降价退款
-    // 不动收款），详情页合计等于收款合计 − 退款合计（净实付 129.70 −
-    // 10.50 = NZ$119.20）。必须在下面取消之前比对：已退款的单详情页
-    // 不再渲染 PriceBreakdown。
+    // 不动收款），详情页合计等于收款合计 − 退款合计 − 待派发（净实付
+    // 129.70 − 0 − 10.50 = NZ$119.20）。#3427 起 Refunded 只计实际退
+    // 成功：降价退款还没派发到网关，退款合计是 0、差额进「Refund
+    // awaiting dispatch」单列。必须在下面取消之前比对：已退款的单详情
+    // 页不再渲染 PriceBreakdown。
     const finance = await ledgerFinance();
     await finance.goto(`/operator/jobs/${job.id}/ledger`);
     const decreaseTotals = ledgerTotalsCard(finance);
@@ -4220,9 +4313,14 @@ test.describe.serial("主链路", () => {
       decreaseTotals,
       "Refunded to requester",
     );
+    const awaiting = await ledgerTotalsRowCents(
+      decreaseTotals,
+      "Refund awaiting dispatch",
+    );
     expect(collected).toBe(12_970);
-    expect(refunded).toBe(1_050);
-    expect(collected - refunded).toBe(11_920);
+    expect(refunded).toBe(0);
+    expect(awaiting).toBe(1_050);
+    expect(collected - refunded - awaiting).toBe(11_920);
 
     // 中英文都要覆盖（口径见 prep 的 sandcastle:decided 评论）：中文再
     // 断言价格区两行与合计卡的收款 / 退款，断言完切回英文（两个账号
@@ -4237,7 +4335,9 @@ test.describe.serial("主链路", () => {
     await switchLang(finance, "zh-CN", `/operator/jobs/${job.id}/ledger`);
     const zhTotals = ledgerTotalsCard(finance);
     expect(await ledgerTotalsRowCents(zhTotals, "收款合计")).toBe(12_970);
-    expect(await ledgerTotalsRowCents(zhTotals, "退款合计")).toBe(1_050);
+    // #3427：退款还没派发时退款合计 0、差额进「待派发」单列。
+    expect(await ledgerTotalsRowCents(zhTotals, "退款合计")).toBe(0);
+    expect(await ledgerTotalsRowCents(zhTotals, "待派发")).toBe(1_050);
     await switchLang(finance, "en", `/operator/jobs/${job.id}/ledger`);
     await switchLang(page, "en", `/requester/jobs/${job.id}`);
 
@@ -20425,8 +20525,9 @@ test.describe.serial("主链路", () => {
   });
 
   // #3123（票面 Browser check，G4 LEDG-005）：资金流水 Totals 的
-  // 「Refunded to requester」扣除失败 / 取消的网关退款，单列「Refund
-  // failed」。专用 Requester 发一张单、Grab 前取消（三条退款分录：价格
+  // 「Refunded to requester」只计实际退成功（#3427），失败 / 取消的
+  // 网关退款不在其中、单列「Refund failed」。专用 Requester 发一张单、
+  // Grab 前取消（三条退款分录：价格
   // 12000 + 平台服务费 600 + 支付手续费 370），三条各直写一笔 25 小时前
   // 发出、最新状态 failed 的平台退款（写法同 #2371）：合计卡退款 NZ$0.00、
   // 退款失败 NZ$129.70，中英文各看一遍。再到登记页把三笔逐一作废（UI），
@@ -24018,7 +24119,7 @@ test.describe.serial("主链路", () => {
     // 扣回在打款批次里扣。
     await expect(
       fundsSection.getByText(
-        "The amount on each row is what you will receive for that assignment; the items under it add up to it. Recovery deductions (taken in the payout batch) and Additional Bonuses are not listed per assignment and are counted only in the totals above.",
+        "The amount on each row is what you will receive for that assignment; the items under it add up to it. Repair fee is what the platform Guarantee pays a reassigned worker for a warranty repair. Dispute ruling is what an operator awarded you when settling a dispute. Recovery deductions (taken in the payout batch) and Additional Bonuses are not listed per assignment and are counted only in the totals above.",
         { exact: true },
       ),
     ).toBeVisible();
@@ -24052,7 +24153,7 @@ test.describe.serial("主链路", () => {
     });
     await expect(
       zhFundsSection.getByText(
-        "每行金额是这一单进账的金额，下方分项相加等于行金额；Recovery 扣回（在打款批次里扣）和 Additional Bonus 不在按单列表里，只计入上方汇总。",
+        "每行金额是这一单进账的金额，下方分项相加等于行金额。返修费是质保返修改派给其他工人时由平台 Guarantee 出资支付的费用；Dispute 裁决是运营就 Dispute 作出裁决后判给你的金额。Recovery 扣回（在打款批次里扣）和 Additional Bonus 不在按单列表里，只计入上方汇总。",
         { exact: true },
       ),
     ).toBeVisible();
@@ -28373,6 +28474,69 @@ test.describe.serial("主链路", () => {
     expect(claimsAfterClose).toHaveLength(2);
     expect(claimsAfterClose[0]).toEqual([claimId, "closed"]);
     expect(claimsAfterClose[1]?.[1]).toBe("open");
+
+    // 10. #3446 返修费行：worker-2 在原单上没有 Assignment，确认后从 Worker
+    //     导航点进 Earnings，「Funds by assignment」里这张单恰好一行，分项
+    //     「Repair fee NZ$50.00」，行金额等于汇总「Ready for payout」。
+    //     worker-2 前面可能还有别的收入行，只按 Job 标题认这一行。切 zh-CN
+    //     后分项是「返修费 NZ$50.00」（看完切回 en）。
+    await clickNav(worker2, /^Worker main navigation$/, /^Earnings$/);
+    await expect(worker2).toHaveURL(/\/worker\/earnings$/);
+    await waitForHydration(worker2);
+    const earningsFunds = worker2.locator("section", {
+      has: worker2.getByRole("heading", { name: "Funds by assignment" }),
+    });
+    const repairRow = earningsFunds
+      .locator("tbody tr")
+      .filter({
+        has: worker2.getByRole("cell", { name: jobTitle, exact: true }),
+      });
+    await expect(repairRow).toHaveCount(1);
+    await expect(repairRow).toBeVisible();
+    const repairAmountCell = repairRow.getByRole("cell").nth(1);
+    await expect(
+      repairAmountCell.getByText("Repair fee", { exact: true }),
+    ).toBeVisible();
+    await expect(
+      repairAmountCell.locator("div > div").filter({ hasText: "Repair fee" }),
+    ).toHaveText("Repair fee NZ$50.00");
+    const repairRowAmount = repairAmountCell.locator("span.tabular-nums").first();
+    await expect(repairRowAmount).toHaveText("NZ$50.00");
+    const payableCardValue = worker2
+      .locator("div.grid > div")
+      .filter({
+        has: worker2.getByText("Ready for payout", { exact: true }),
+      })
+      .locator("p")
+      .nth(1);
+    await expect(payableCardValue).toBeVisible();
+    await expect(payableCardValue).toHaveText(/^NZ\$/);
+    await expect(repairRowAmount).toHaveText(
+      (await payableCardValue.textContent()) ?? "",
+    );
+    try {
+      await switchLang(worker2, "zh-CN", "/worker/earnings");
+      await waitForHydration(worker2);
+      const zhFunds = worker2.locator("section", {
+        has: worker2.getByRole("heading", { name: "按单资金状态", exact: true }),
+      });
+      const zhRepairRow = zhFunds.locator("tbody tr").filter({
+        has: worker2.getByRole("cell", { name: jobTitle, exact: true }),
+      });
+      await expect(zhRepairRow).toHaveCount(1);
+      await expect(
+        zhRepairRow
+          .getByRole("cell")
+          .nth(1)
+          .locator("div > div")
+          .filter({ hasText: "返修费" }),
+      ).toHaveText("返修费 NZ$50.00");
+      await expect(
+        zhRepairRow.getByText("返修费", { exact: true }),
+      ).toBeVisible();
+    } finally {
+      await switchLang(worker2, "en", "/worker/earnings");
+    }
   });
 
   // 质保期 Dispute 1/5（#1334，#432 拆 1/5）：发起入口的页面由后续子票

@@ -13,11 +13,18 @@
 // 文件名按字母序排在 main-flow、payout-walkthrough 之后（workers: 1）：
 // 拆分结案会给 Worker 记一笔 PAYABLE，worker-2164 没绑银行账户，排在
 // main-flow 前面会改坏 #374「Payables waiting on a bank account」写死的
-// 行数。只有 Requester 登录页面（号码 +64212164001，整场登录一次），
-// Worker / Operator 只走命令层、不占发码限频。
+// 行数。Requester 登录页面（号码 +64212164001，整场登录一次）；Operator
+// 只走命令层。
+//
+// #3446（质保显示补漏 2/3）：拆分收款的 Worker（+64212164002，另开 context
+// 登录一次，号码与 Requester 不同，不撞发码限频）从 Worker 导航进
+// Earnings，「Funds by assignment」里这张单恰好一行，分项「Dispute ruling
+// NZ$72.00」等于裁决份额，这一行没有「Other adjustments」；切 zh-CN 分项
+// 是「Dispute 裁决」。
 import { expect, test, type Page } from "@playwright/test";
 
 import type { Job } from "../app/core/ports";
+import { formatNzd } from "../app/i18n/money";
 import { repo } from "./support/db";
 import {
   confirmMoneyVerdict,
@@ -30,7 +37,11 @@ import {
 } from "./support/flow";
 import { switchLang } from "./support/lang";
 import { login } from "./support/login";
-import { clickNav, forbidDirectNavigation } from "./support/navigation";
+import {
+  clickNav,
+  forbidDirectNavigation,
+  waitForHydration,
+} from "./support/navigation";
 import { fullPageScreenshot } from "./support/screenshot";
 
 const ACCOUNTS = {
@@ -62,8 +73,9 @@ async function openRequesterJob(page: Page, job: Job): Promise<void> {
   await expect(page).toHaveURL(new RegExp(`/requester/jobs/${job.id}$`));
 }
 
-test("拆分结案：Requester 裁决卡写明退给自己的金额且 Service Fee 不退（en / zh-CN，#2164）", async ({
+test("拆分结案：Requester 裁决卡写明退给自己的金额且 Service Fee 不退（en / zh-CN，#2164）；Worker Earnings 该单分项为 Dispute ruling、没有 Other adjustments（#3446）", async ({
   page,
+  browser,
 }) => {
   for (const account of Object.values(ACCOUNTS)) {
     await repo.createUser(account);
@@ -112,5 +124,77 @@ test("拆分结案：Requester 裁决卡写明退给自己的金额且 Service F
   } finally {
     await switchLang(page, "en", detailUrl);
     await expect(verdictCard(page, "Dispute")).toHaveCount(1);
+  }
+
+  // #3446：Worker 份额取账本里那笔拆分裁决（memo 以「Dispute: 」开头），
+  // 并核对等于价格 × 60%。
+  const shareEntries = (await repo.listLedgerEntries()).filter(
+    (entry) =>
+      entry.jobId === job.id &&
+      entry.to === `PAYABLE:${ACCOUNTS.worker.id}` &&
+      entry.memo.startsWith("Dispute: "),
+  );
+  expect(shareEntries).toHaveLength(1);
+  const workerShare = shareEntries[0]!.amount;
+  expect(workerShare).toBe((job.price * 6000) / 10000);
+  const shareText = formatNzd(workerShare, "en");
+
+  const workerContext = await browser.newContext({
+    baseURL: process.env.E2E_BASE_URL,
+  });
+  try {
+    const worker = await workerContext.newPage();
+    await login(worker, ACCOUNTS.worker.phone, "/");
+    forbidDirectNavigation(worker);
+    await clickNav(worker, /^Worker main navigation$/, /^Earnings$/);
+    await expect(worker).toHaveURL(/\/worker\/earnings$/);
+    await waitForHydration(worker);
+
+    const fundsRow = (heading: string) =>
+      worker
+        .locator("section", {
+          has: worker.getByRole("heading", { name: heading, exact: true }),
+        })
+        .locator("tbody tr")
+        .filter({
+          has: worker.getByRole("cell", { name: JOB_TITLE, exact: true }),
+        });
+    const row = fundsRow("Funds by assignment");
+    await expect(row).toHaveCount(1);
+    await expect(row).toBeVisible();
+    const amountCell = row.getByRole("cell").nth(1);
+    await expect(amountCell.locator("span.tabular-nums").first()).toHaveText(
+      shareText,
+    );
+    const disputeItem = amountCell
+      .locator("div > div")
+      .filter({ hasText: "Dispute ruling" });
+    await expect(disputeItem).toBeVisible();
+    await expect(disputeItem).toHaveText(`Dispute ruling ${shareText}`);
+    // 先断言行存在且唯一（上面），再做否定断言。
+    await expect(row.getByText("Other adjustments")).toHaveCount(0);
+    await fullPageScreenshot(worker, `${SHOTS}/03-worker-earnings-en.png`);
+
+    try {
+      await switchLang(worker, "zh-CN", "/worker/earnings");
+      await waitForHydration(worker);
+      const zhRow = fundsRow("按单资金状态");
+      await expect(zhRow).toHaveCount(1);
+      const zhItem = zhRow
+        .getByRole("cell")
+        .nth(1)
+        .locator("div > div")
+        .filter({ hasText: "Dispute 裁决" });
+      await expect(zhItem).toBeVisible();
+      await expect(zhItem).toHaveText(
+        `Dispute 裁决 ${formatNzd(workerShare, "zh-CN")}`,
+      );
+      await expect(zhRow.getByText("其他调整")).toHaveCount(0);
+      await fullPageScreenshot(worker, `${SHOTS}/04-worker-earnings-zh-CN.png`);
+    } finally {
+      await switchLang(worker, "en", "/worker/earnings");
+    }
+  } finally {
+    await workerContext.close();
   }
 });
