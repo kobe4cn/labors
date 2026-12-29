@@ -7515,6 +7515,102 @@ test.describe.serial("主链路", () => {
     await expect(page.getByLabel("End time")).toHaveValue("11:00");
   });
 
+  // #3334：企业名义的单开放「再发一单」。requester-1 是 seed 的 Demo
+  // Organization Ltd 管理员，夹具以该企业名义发一张 open 单，从详情页点
+  // 「Post a similar job」：内容与地址按源单预填，发布身份预选该企业；
+  // 确认步骤显示组织名义、提交请求体带 onBehalfOf=orgId。生产构建没有
+  // 支付网关，publish 在进命令层之前 503（同 #1434 用例），提交后新单
+  // 归属企业的完整落库由 app/routes/requester.jobs.new.test.ts 的用例
+  //（沙箱 dev 有网关）覆盖。
+  test("详情页再发一单：企业单预填、发布身份预选该企业（#3334）", async () => {
+    const page = requesterPage!;
+    const org = await demoOrganization();
+    const job = await publishE2eJob(org.id, "E2E org copy source job");
+
+    // 自己登录（写法同上面 #3095 的用例：单独 grep 跑这条用例时前面的
+    // 登录没跑，不能靠夹具的现成会话）。
+    await login(page, REQUESTER_PHONE, "/requester/jobs");
+    await page.goto(`/requester/jobs/${job.id}`);
+    const copyLink = page.getByRole("link", { name: "Post a similar job" });
+    await expect(copyLink).toBeVisible();
+    // 等浏览器真正完成跳转再查预填（e2e 假通过排除）。
+    const navigation = page.waitForURL(`/requester/jobs/new?from=${job.id}`);
+    await copyLink.click();
+    await navigation;
+
+    const title = page.getByLabel("Job title");
+    await expect(title).toBeVisible();
+    await expect(title).toHaveValue("E2E org copy source job");
+    await expect(page.getByLabel("Description")).toHaveValue(
+      "Job published by the e2e main-flow fixture.",
+    );
+    await expect(page.getByLabel("Job price")).toHaveValue("120.00");
+    await expect(page.getByLabel("Street address")).toHaveValue(
+      "1 Smoke Test Lane",
+    );
+    await expect(page.getByLabel("Suburb")).toHaveValue("Mount Wellington");
+    await expect(page.getByLabel("City")).toHaveValue("Auckland");
+    await expect(page.getByLabel("Postcode")).toHaveValue("1060");
+    // 发布身份预选该企业（?from= 的 prefill 带 onBehalfOf），不落回
+    // 「以个人名义」；日期 / 时段不预填，仍是 defaults。
+    const publishAs = page.getByRole("combobox", { name: "Publish as" });
+    await expect(publishAs).toHaveCount(1);
+    await expect(publishAs).toHaveValue(org.id);
+    const tomorrowNz = (() => {
+      const [y, m, d] = localDayKey(new Date()).split("-").map(Number);
+      return new Date(Date.UTC(y, m - 1, d + 1)).toISOString().slice(0, 10);
+    })();
+    await expect(page.getByLabel("Date", { exact: true })).toHaveValue(
+      tomorrowNz,
+    );
+
+    // 走到确认步骤：显示「Publish as Demo Organization Ltd」，hidden
+    // onBehalfOf 带该企业 id（写法同 #1434 用例）。
+    const reviewed = page.waitForResponse(
+      (response) =>
+        response.request().method() === "POST" &&
+        new URL(response.url()).pathname.startsWith("/requester/jobs/new"),
+    );
+    await page
+      .locator('form:has(input[name="price"])')
+      .evaluate((form) => (form as HTMLFormElement).requestSubmit());
+    expect((await reviewed).status()).toBe(200);
+    await expect(
+      page.getByText("Review your job", { exact: true }),
+    ).toBeVisible();
+    await expect(
+      page.getByText("Publish as Demo Organization Ltd", { exact: true }),
+    ).toBeVisible();
+    const hidden = page.locator('input[type="hidden"][name="onBehalfOf"]');
+    await expect(hidden).toHaveCount(1);
+    await expect(hidden).toHaveValue(org.id);
+
+    // 提交 publish：请求体带 onBehalfOf；生产构建没有支付网关，action
+    // 在进命令层前 503（归属企业的落库断言在路由测试里）。
+    const published = page.waitForResponse(
+      (response) =>
+        response.request().method() === "POST" &&
+        new URL(response.url()).pathname.startsWith("/requester/jobs/new"),
+    );
+    const body = await hidden.evaluate((input) => {
+      const form = (input as HTMLInputElement).form!;
+      const intent = document.createElement("input");
+      intent.type = "hidden";
+      intent.name = "intent";
+      intent.value = "publish";
+      form.appendChild(intent);
+      const fields = new FormData(form);
+      form.requestSubmit();
+      return {
+        intent: fields.get("intent"),
+        onBehalfOf: fields.get("onBehalfOf"),
+      };
+    });
+    expect((await published).status()).toBe(503);
+    expect(body.intent).toBe("publish");
+    expect(body.onBehalfOf).toBe(org.id);
+  });
+
   // Organization 名义的 Job（#767 拆 2+3，票面 Browser check）：admin
   // Member（requester-1）打开详情页能看到单子与 Organization 名，改价、
   // 取消都以 onBehalfOf 生效；非成员打开同一个 URL 与不存在的 id 一样

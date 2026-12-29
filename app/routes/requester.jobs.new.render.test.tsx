@@ -1669,6 +1669,32 @@ describe("/requester/jobs/new 渲染：发布名义（#1434）", () => {
     expect(body).not.toMatch(/<option value=""[^>]*selected/);
   });
 
+  // #3334：?from=企业单的预填带 onBehalfOf（values 没有时 fieldValue 取
+  // prefill），下拉预选该企业，不落回「以个人名义」。
+  it("prefill 带 onBehalfOf（?from=企业单）：下拉选中该 Organization", () => {
+    const html = renderNewJob(true, "en", undefined, {
+      organizations: ORGS,
+      prefill: {
+        title: "Garden tidy-up",
+        description: "Mow the lawn",
+        categoryId: "plumbing",
+        price: "120.00",
+        onBehalfOf: ORG_ID_2,
+      },
+    });
+
+    const selects = html.match(/<select[^>]*name="onBehalfOf"[^>]*>/g) ?? [];
+    expect(selects).toHaveLength(1);
+    const start = html.indexOf(selects[0]!);
+    const body = html.slice(start, html.indexOf("</select>", start));
+    expect(body).toMatch(
+      new RegExp(
+        `<option value="${ORG_ID_2}"[^>]*selected[^>]*>Demo Organization Ltd</option>`,
+      ),
+    );
+    expect(body).not.toMatch(/<option value=""[^>]*selected/);
+  });
+
   // #2007：带回的名义已不在可发布列表里时给提示、保留并选中不可用选项。
   const STALE_ORG_ID = "9c1d2e3f-4a5b-4c6d-8e7f-a0b1c2d3e4f5";
   const onBehalfOfOptions = (html: string): string[] => {

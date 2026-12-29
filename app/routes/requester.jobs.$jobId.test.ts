@@ -1845,10 +1845,11 @@ describe("/requester/jobs/:jobId loader：重新发布（#637）", () => {
     });
   });
 
-  // #3095：Member 代看的非过期单也不给「再发一单」——发布页 ?from= 只按
-  // requesterId === user.id 预填，Organization 名义的单（requesterId 是
-  // org.id）Member 点了只会看到空表单。
-  it("Organization Member 代看 open 单：canCopy false（#3095）", async () => {
+  // #3095 起 Member 代看的非过期单不给「再发一单」；#3334 放宽为本企业
+  // 有发单权限的成员（admin、带 paymentLimitCents 键的 Member）可以，
+  // 普通 Member（无 paymentLimitCents 键）仍不给——发布页 ?from= 对他
+  // 不预填，点了只会看到空表单。
+  it("无发单权限的 Member（无 paymentLimitCents 键）代看本企业 open 单：canCopy false（#3334）", async () => {
     const { requesterJobDetail, commitLogin, marketplace } = await loadRoutes();
     const repo = workerRouteState.repo!;
     await seedWorkerRouteUsers(repo);
@@ -1890,6 +1891,210 @@ describe("/requester/jobs/:jobId loader：重新发布（#637）", () => {
     expect(data.status).toBe("open");
     expect(data.canRepublish).toBe(false);
     expect(data.canCopy).toBe(false);
+  });
+
+  // #3334：本企业有发单权限的成员看到「再发一单」。canPublishOnBehalf
+  // 看成员行的角色或 paymentLimitCents 键（归属门刚查到的 access.member，
+  // 不另查库）；权限门测试要「去掉检查就变红」：去掉 canCopy 里的
+  // canPublishOnBehalf 条件这两条会变 true 失败。
+  it("管理员代看本企业 open 单：canCopy true（#3334）", async () => {
+    const { requesterJobDetail, commitLogin, marketplace } = await loadRoutes();
+    const repo = workerRouteState.repo!;
+    await seedWorkerRouteUsers(repo);
+    const org = await seedOrganization(repo);
+    const job = await marketplace.publishJob({
+      requesterId: org.id,
+      publishedBy: "requester-1",
+      title: "Garden tidy-up",
+      description: { text: "Mow the lawn", lang: "en" },
+      price: 12000,
+      categoryId: "general-repair",
+      timeWindow: {
+        start: new Date("2027-01-11T20:00:00Z"),
+        end: new Date("2027-01-11T22:00:00Z"),
+      },
+      address: {
+        street: "12 Main Street",
+        suburb: "Mt Wellington",
+        city: "Auckland",
+        postcode: "1060",
+      },
+    });
+    const cookie = await commitLogin(new Request("http://x/"), "requester-1");
+
+    const data = (await requesterJobDetail.loader(
+      getDetailLoaderArgs(job.id, { Cookie: cookie }),
+    )) as { status: string; canRepublish: boolean; canCopy: boolean };
+
+    expect(data.status).toBe("open");
+    expect(data.canRepublish).toBe(false);
+    expect(data.canCopy).toBe(true);
+  });
+
+  it("已授权的 Member（paymentLimitCents 键在）代看本企业 open 单：canCopy true（#3334）", async () => {
+    const { requesterJobDetail, commitLogin, marketplace } = await loadRoutes();
+    const repo = workerRouteState.repo!;
+    await seedWorkerRouteUsers(repo);
+    await repo.createUser({
+      id: "requester-2",
+      phone: "+64210000009",
+      role: "requester",
+    });
+    const org = await seedOrganization(repo);
+    await repo.addOrganizationMember({
+      orgId: org.id,
+      userId: "requester-2",
+      role: "member",
+    });
+    // 授权只有 setOrganizationMemberPaymentLimit 一个入口（fake 与 PG
+    // 同一口径：addOrganizationMember 不带授权）。
+    expect(
+      await repo.setOrganizationMemberPaymentLimit(
+        org.id,
+        "requester-2",
+        500_000,
+      ),
+    ).toBe(true);
+    const job = await marketplace.publishJob({
+      requesterId: org.id,
+      publishedBy: "requester-1",
+      title: "Garden tidy-up",
+      description: { text: "Mow the lawn", lang: "en" },
+      price: 12000,
+      categoryId: "general-repair",
+      timeWindow: {
+        start: new Date("2027-01-11T20:00:00Z"),
+        end: new Date("2027-01-11T22:00:00Z"),
+      },
+      address: {
+        street: "12 Main Street",
+        suburb: "Mt Wellington",
+        city: "Auckland",
+        postcode: "1060",
+      },
+    });
+    const cookie = await commitLogin(new Request("http://x/"), "requester-2");
+
+    const data = (await requesterJobDetail.loader(
+      getDetailLoaderArgs(job.id, { Cookie: cookie }),
+    )) as { status: string; canRepublish: boolean; canCopy: boolean };
+
+    expect(data.status).toBe("open");
+    expect(data.canCopy).toBe(true);
+  });
+
+  // 排除规则（#3095）对有发单权限的成员同样生效：expired 已有「重新发布」
+  // 链接、paymentFailed 只读卡已有不带 ?from= 的新单链接，同一页不出现
+  // 两条去发布页的链接。
+  it("管理员代看本企业 expired 单：canCopy false（#3334）", async () => {
+    const { requesterJobDetail, commitLogin, marketplace } = await loadRoutes();
+    const repo = workerRouteState.repo!;
+    await seedWorkerRouteUsers(repo);
+    const org = await seedOrganization(repo);
+    const job = await marketplace.publishJob({
+      requesterId: org.id,
+      publishedBy: "requester-1",
+      title: "Garden tidy-up",
+      description: { text: "Mow the lawn", lang: "en" },
+      price: 12000,
+      categoryId: "general-repair",
+      timeWindow: {
+        start: new Date("2027-01-11T20:00:00Z"),
+        end: new Date("2027-01-11T22:00:00Z"),
+      },
+      address: {
+        street: "12 Main Street",
+        suburb: "Mt Wellington",
+        city: "Auckland",
+        postcode: "1060",
+      },
+    });
+    const grabbed = await marketplace.grab("worker-1", job.id);
+    workerRouteState.clock!.advance(36 * 3_600_000 + 60_000);
+    await marketplace.abandon("worker-1", grabbed.id);
+    const cookie = await commitLogin(new Request("http://x/"), "requester-1");
+
+    const data = (await requesterJobDetail.loader(
+      getDetailLoaderArgs(job.id, { Cookie: cookie }),
+    )) as { status: string; canRepublish: boolean; canCopy: boolean };
+
+    expect(data.status).toBe("expired");
+    expect(data.canRepublish).toBe(false);
+    expect(data.canCopy).toBe(false);
+  });
+
+  it("管理员代看本企业 paymentFailed 单：canCopy false（#3334）", async () => {
+    const { requesterJobDetail, commitLogin } = await loadRoutes();
+    const repo = workerRouteState.repo!;
+    await seedWorkerRouteUsers(repo);
+    const org = await seedOrganization(repo);
+    const job = await repo.saveJobAwaitingPayment(
+      {
+        requesterId: org.id,
+        title: "Fence painting",
+        description: { text: "Pay first", lang: "en" },
+        price: 50_000,
+        timeWindow: {
+          start: new Date("2027-01-08T20:00:00Z"),
+          end: new Date("2027-01-08T22:00:00Z"),
+        },
+        status: "open",
+        publishedAt: new Date("2027-01-04T00:00:00Z"),
+      },
+      { price: 50_000, fee: 2_500 },
+    );
+    await repo.settleJobPayment(job.id, "failed", []);
+    const cookie = await commitLogin(new Request("http://x/"), "requester-1");
+
+    const data = (await requesterJobDetail.loader(
+      getDetailLoaderArgs(job.id, { Cookie: cookie }),
+    )) as { status: string; canPay: boolean; canCopy: boolean };
+
+    expect(data.status).toBe("paymentFailed");
+    expect(data.canCopy).toBe(false);
+  });
+
+  // #3334：企业单 loader 不查可发单名单——权限按归属门已带出的
+  // access.member 判（canPublishOnBehalf），listOrganizationMemberships
+  // ForUser 不因详情页多查（该查询只在发布页 loader 用，#1101）。
+  it("企业单 loader 不调 listOrganizationMembershipsForUser（#3334）", async () => {
+    const { requesterJobDetail, commitLogin, marketplace } = await loadRoutes();
+    const repo = workerRouteState.repo!;
+    await seedWorkerRouteUsers(repo);
+    const org = await seedOrganization(repo);
+    const job = await marketplace.publishJob({
+      requesterId: org.id,
+      publishedBy: "requester-1",
+      title: "Garden tidy-up",
+      description: { text: "Mow the lawn", lang: "en" },
+      price: 12000,
+      categoryId: "general-repair",
+      timeWindow: {
+        start: new Date("2027-01-11T20:00:00Z"),
+        end: new Date("2027-01-11T22:00:00Z"),
+      },
+      address: {
+        street: "12 Main Street",
+        suburb: "Mt Wellington",
+        city: "Auckland",
+        postcode: "1060",
+      },
+    });
+    let membershipCalls = 0;
+    const original = repo.listOrganizationMembershipsForUser.bind(repo);
+    repo.listOrganizationMembershipsForUser = async (userId) => {
+      membershipCalls += 1;
+      return original(userId);
+    };
+    const cookie = await commitLogin(new Request("http://x/"), "requester-1");
+
+    const data = (await requesterJobDetail.loader(
+      getDetailLoaderArgs(job.id, { Cookie: cookie }),
+    )) as { canCopy: boolean };
+
+    // 先确认确实放行了（断言非空过），再数查库次数。
+    expect(data.canCopy).toBe(true);
+    expect(membershipCalls).toBe(0);
   });
 
   // #3095：支付失败的单不给「再发一单」——那张只读卡已有一条不带 ?from=

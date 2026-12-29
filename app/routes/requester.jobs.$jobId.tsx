@@ -64,6 +64,7 @@ import {
   isTopUpAlreadyPendingError,
 } from "../core/marketplace";
 import { parseExpectedPriceCents } from "../core/expected-price";
+import { canPublishOnBehalf } from "../core/organization";
 import { currentAssignmentForRow } from "../core/marketplace/current-assignment-for-row";
 import type {
   Assignment,
@@ -487,12 +488,16 @@ export async function loader({ request, params }: Route.LoaderArgs) {
   // 状态，预填照常生效）。expired 排除——那张单已有「重新发布」链接
   //（同一个 ?from= href），不重复；paymentFailed 排除——只读卡已有
   // 一条不带 ?from= 的新单链接（#1414），同一页不出现两条去发布页的
-  // 链接；onBehalfOf 排除——Organization 名义的单发布页不会为 Member
-  // 预填，显示了就是空表单死链。纯布尔计算，不另查库。
+  // 链接。Organization 名义的单（#3334）本企业有发单权限的成员也给
+  // 入口——发布页按 ?from= 预填并预选该企业；权限按 access.member
+  //（归属门刚现查到的成员行）判 canPublishOnBehalf，与发布页
+  // listPublishableOrganizations 名单同一条规则，不另查库；无发单权限
+  // 的成员不显示，显示了就是空表单死链。纯布尔计算，不另查库。
   const canCopy =
     job.status !== "expired" &&
     job.status !== "paymentFailed" &&
-    access.onBehalfOf === undefined;
+    (access.onBehalfOf === undefined ||
+      (access.member !== undefined && canPublishOnBehalf(access.member)));
   // 去付款（#1482）：只有本人的单且待付款才给按钮——付款页对 Organization
   // 名义的单一律 404（ADR 0007），Member 代看的单显示了就是死链；
   // paymentFailed 的单付款页不放行（302 回详情），同样不给。这里不再查
@@ -4911,8 +4916,8 @@ export default function RequesterJobDetailPage() {
           预填（?from=，#637 的机制；日期 / 时段不预填）。expired（已有
           「重新发布」）与 paymentFailed（#1414 只读卡已有不带 ?from= 的新
           单链接）不显示，避免同一页两条去发布页的链接；Organization
-          Member 代看的单不显示（loader 的 canCopy 已挡，发布页不会为
-          Member 预填）。 */}
+          名义的单对无发单权限的 Member 不显示（loader 的 canCopy 已挡），
+          有发单权限的成员照常预填并预选该企业（#3334）。 */}
       {canCopy && (
         <Card>
           <Button
