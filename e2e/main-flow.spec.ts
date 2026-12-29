@@ -28729,7 +28729,7 @@ test.describe.serial("主链路", () => {
   // Dispute。普通运营从 Dispute 列表进证据页：退款 70.01 → 400 金额错误
   //（中英文文案都说剩余额度）、裁决未落库；70.00 → 待财务确认；财务确认
   // 后结案、Claim guaranteed。
-  test("质保期 Dispute 退款裁决按剩余 Guarantee 额度校验：同 Job 已付返修费 30（Job NZ$100），普通运营提交 70.01 报金额错误、记录不变，70.00 进待财务确认，财务确认后结案、Claim guaranteed（#3121）", async ({
+  test("质保期 Dispute 退款裁决按剩余 Guarantee 额度校验：同 Job 已付返修费 30（Job NZ$100），普通运营提交 70.01 报金额错误、记录不变，70.00 进待财务确认，财务确认后结案、Claim guaranteed（#3121），发单方详情页额度用尽不出返修表单（#3320）", async ({
     browser,
   }) => {
     const claimWorker = await repo.createUser({
@@ -28903,6 +28903,37 @@ test.describe.serial("主链路", () => {
     await expect
       .poll(async () => (await facade.getForOperator(claim.id))?.claim.status)
       .toBe("guaranteed");
+
+    // 3b. #3320（票面 Browser check 1）：返修费 30 + 退款 70 = Job 价
+    //     NZ$100，本单 Guarantee 已赔满、仍在质保期内。requester-1 打开
+    //     详情页：质保卡唯一，没有「Request a Warranty Claim」按钮，出现
+    //     额度用尽说明，不出现「质保期已结束」文案。
+    const requester = requesterPage!;
+    const requesterJobUrl = `/requester/jobs/${job.id}`;
+    await requester.goto(requesterJobUrl);
+    if (requester.url().includes("/login")) {
+      await login(requester, REQUESTER_PHONE, requesterJobUrl);
+    }
+    await expect(requester).toHaveURL(requesterJobUrl);
+    const requesterWarrantyCard = requester
+      .getByRole("heading", { level: 2, name: "Warranty", exact: true })
+      .locator("..");
+    await expect(requesterWarrantyCard).toHaveCount(1);
+    await expect(
+      requesterWarrantyCard.getByTestId("requester-warranty-guarantee-exhausted"),
+    ).toHaveText(
+      "This job's Guarantee allowance is used up, so no new Warranty Claim can be requested.",
+    );
+    await expect(
+      requesterWarrantyCard.getByRole("button", {
+        name: "Request a Warranty Claim",
+      }),
+    ).toHaveCount(0);
+    await expect(
+      requesterWarrantyCard.getByText("The warranty period has ended.", {
+        exact: true,
+      }),
+    ).toHaveCount(0);
 
     // 4. #3239：财务从导航进「Audit log」页，这张 Claim 有提交、确认各一行：
     //    操作人分别是 general 运营与 operator-1（没显示名的账号显缩短 id，
