@@ -3246,6 +3246,86 @@ test.describe.serial("主链路", () => {
     }
   });
 
+  // #3300：organizations_nzbn_unique 唯一约束。…3300 号的 Requester 先用
+  // 仓库建一家 NZBN 9429033000017 的组织，再进注册页用同一 NZBN 注册：留在
+  // 注册页、NZBN 字段报「该 NZBN 已被注册」/「This NZBN is already
+  // registered」并回显输入，组织数不变；再在页面里同时 POST 两次同一个新
+  // NZBN（9429033000025）：一次 302 回列表、一次 409，不冒 500，库里该用户
+  // 只多一家组织、列表里只有一行。
+  test("注册 Organization：NZBN 已被注册时回注册页报字段错误，并发两次同一 NZBN 只成功一次（#3300）", async ({
+    browser,
+  }) => {
+    const registrant = await repo.createUser({
+      phone: "+64210003300",
+      role: "requester",
+    });
+    await repo.createOrganizationWithAdmin(
+      { name: "NZBN Holder 3300 Ltd", nzbn: "9429033000017", createdAt: new Date() },
+      registrant.id,
+    );
+    const context = await browser.newContext({
+      baseURL: process.env.E2E_BASE_URL,
+    });
+    const page = await context.newPage();
+    try {
+      await login(page, "+64210003300", "/requester/organizations/new");
+      await switchLang(page, "zh-CN", "/requester/organizations/new");
+      await page.getByLabel("企业名称").fill("Duplicate 3300 Ltd");
+      await page.getByLabel("NZBN").fill("9429033000017");
+      const [taken] = await Promise.all([
+        page.waitForResponse(
+          (res) =>
+            res.request().method() === "POST" &&
+            new URL(res.url()).pathname.startsWith("/requester/organizations/new"),
+        ),
+        page.getByRole("button", { name: "注册", exact: true }).click(),
+      ]);
+      expect(taken.status()).toBe(409);
+      const nzbn = page.getByLabel("NZBN");
+      await expect(nzbn).toHaveAttribute("aria-invalid", "true");
+      await expect(nzbn).toHaveAccessibleDescription(/该 NZBN 已被注册/);
+      await expect(nzbn).toHaveValue("9429033000017");
+      await expect(page.getByLabel("企业名称")).toHaveValue("Duplicate 3300 Ltd");
+      await expect(page).toHaveURL(/\/requester\/organizations\/new$/);
+      expect(await repo.listOrganizationsForUser(registrant.id)).toHaveLength(1);
+
+      await switchLang(page, "en", "/requester/organizations/new");
+      await page.getByLabel("Organization name").fill("Duplicate 3300 Ltd");
+      await page.getByLabel("NZBN").fill("9429033000017");
+      await page.getByRole("button", { name: "Register", exact: true }).click();
+      await expect(page.getByLabel("NZBN")).toHaveAccessibleDescription(
+        /This NZBN is already registered/,
+      );
+      await expect(page).toHaveURL(/\/requester\/organizations\/new$/);
+
+      const statuses = await page.evaluate(async () => {
+        const send = () => {
+          const body = new FormData();
+          body.set("name", "Concurrent 3300 Ltd");
+          body.set("nzbn", "9429033000025");
+          return fetch("/requester/organizations/new", {
+            method: "POST",
+            body,
+            redirect: "manual",
+          }).then((res) => (res.type === "opaqueredirect" ? "redirect" : String(res.status)));
+        };
+        return Promise.all([send(), send()]);
+      });
+      expect([...statuses].sort()).toEqual(["409", "redirect"]);
+      const after = await repo.listOrganizationsForUser(registrant.id);
+      expect(after.map((org) => org.name).sort()).toEqual([
+        "Concurrent 3300 Ltd",
+        "NZBN Holder 3300 Ltd",
+      ]);
+      await page.goto("/requester/organizations");
+      await expect(
+        page.locator("[data-organization-row]").filter({ hasText: "Concurrent 3300 Ltd" }),
+      ).toHaveCount(1);
+    } finally {
+      await context.close();
+    }
+  });
+
   // #2179（票面 Browser check）：Organization 成员页。新建一个 Organization
   //（requester-1 管理员）并加一个有显示名的 Member（…2179 整场唯一），再
   // 注册一个还不是成员的 Requester（…12179）。requester-1 从「我的
