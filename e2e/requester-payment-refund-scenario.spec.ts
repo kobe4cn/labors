@@ -174,14 +174,20 @@ test("付款到退款全流程：My jobs 进待付款单 → 回跳自动等付�
   await expect(page).toHaveURL(new RegExp(`/requester/jobs/${job.id}$`));
   await expect(page.getByRole("heading", { name: job.title })).toBeVisible();
 
-  // Scenario 2：付款成功回跳（?paid=1 …）先到，付款还没确认——「正在确认
-  // 付款」提示在（info 色调，role="status"），Pay now 收起。
+  // Scenario 2：付款成功回跳（?paid=1 …）先到，付款还没确认——「付款确认
+  // 中」提示在（info 色调，role="status"），状态签同是「Confirming
+  // payment」（#3406），Pay now 收起。
   await page.goto(
     `/requester/jobs/${job.id}?paid=1&redirect_status=succeeded&payment_intent=${paymentIntent}`,
   );
   const confirming = page.getByRole("status").filter({
-    hasText: "Confirming your payment",
+    hasText: "Confirming payment",
   });
+  const confirmingBadge = page
+    .getByRole("heading", { level: 1 })
+    .getByText("Confirming payment", { exact: true });
+  await expect(confirmingBadge).toHaveCount(1);
+  await expect(confirmingBadge).toBeVisible();
   await expect(confirming).toHaveCount(1);
   await expect(page.getByRole("link", { name: "Pay now" })).toHaveCount(0);
   await fullPageScreenshot(

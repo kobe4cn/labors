@@ -1242,8 +1242,10 @@ describe("/requester/jobs/:jobId loader：付款回跳的自动等待（#1874）
     );
   }
 
-  /** 乱序用例（#1011 审查）的测试口：只改付款记录状态、不动 Job。写法
-   *  同 app/routes/requester.jobs.$jobId.pay.test.ts 的 PayRouteRepository。 */
+  /** 乱序用例（#1011 审查、#3406）的测试口：只改付款记录状态、不动
+   *  Job；deleteJobPayment 造「待付款但还没补 Payment Intent」的异常单。
+   *  写法同 app/routes/requester.jobs.$jobId.pay.test.ts 的
+   *  PayRouteRepository。 */
   class PaymentAheadRepository extends InMemoryRepository {
     async setJobPaymentStatus(
       jobId: string,
@@ -1253,6 +1255,10 @@ describe("/requester/jobs/:jobId loader：付款回跳的自动等待（#1874）
       if (payment !== undefined) {
         this.jobPayments.set(jobId, { ...payment, status });
       }
+    }
+
+    deleteJobPayment(jobId: string): void {
+      this.jobPayments.delete(jobId);
     }
   }
 
@@ -1317,7 +1323,7 @@ describe("/requester/jobs/:jobId loader：付款回跳的自动等待（#1874）
     expect(data.awaitingPaymentConfirmation).toBe(false);
   });
 
-  it("带 paid=1 但付款记录已 succeeded（乱序，#1011 审查）：false", async () => {
+  it("带 paid=1 但付款记录已 succeeded（webhook 未到的乱序，#3406）：true，进入确认中", async () => {
     const { requesterJobDetail, commitLogin } = await loadRoutes();
     const repo = new PaymentAheadRepository();
     workerRouteState.repo = repo;
@@ -1333,7 +1339,49 @@ describe("/requester/jobs/:jobId loader：付款回跳的自动等待（#1874）
       ),
     )) as { canPay: boolean; awaitingPaymentConfirmation: boolean };
 
-    // Job 还停在 pendingPayment（canPay true），但付款记录已推进：不等待。
+    // Job 还停在 pendingPayment（canPay true），付款记录已推进成
+    // succeeded：webhook 马上就到（#3406 推翻 #1011 审查的旧口径），
+    // 进入确认中让页面继续自动刷新，不露出 Pay now。
+    expect(data.canPay).toBe(true);
+    expect(data.awaitingPaymentConfirmation).toBe(true);
+  });
+
+  it("带 paid=1 但付款记录已 failed：false（Job 即将转 paymentFailed）", async () => {
+    const { requesterJobDetail, commitLogin } = await loadRoutes();
+    const repo = new PaymentAheadRepository();
+    workerRouteState.repo = repo;
+    const job = await seedAwaitingPayment();
+    await repo.setJobPaymentStatus(job.id, "failed");
+    const cookie = await commitLogin(new Request("http://x/"), "requester-1");
+
+    const data = (await requesterJobDetail.loader(
+      getDetailLoaderArgs(
+        job.id,
+        { Cookie: cookie },
+        `http://x/requester/jobs/${job.id}?paid=1`,
+      ),
+    )) as { canPay: boolean; awaitingPaymentConfirmation: boolean };
+
+    expect(data.canPay).toBe(true);
+    expect(data.awaitingPaymentConfirmation).toBe(false);
+  });
+
+  it("带 paid=1 但没有付款记录（待付款但还没补 Payment Intent 的异常单）：false", async () => {
+    const { requesterJobDetail, commitLogin } = await loadRoutes();
+    const repo = new PaymentAheadRepository();
+    workerRouteState.repo = repo;
+    const job = await seedAwaitingPayment();
+    repo.deleteJobPayment(job.id);
+    const cookie = await commitLogin(new Request("http://x/"), "requester-1");
+
+    const data = (await requesterJobDetail.loader(
+      getDetailLoaderArgs(
+        job.id,
+        { Cookie: cookie },
+        `http://x/requester/jobs/${job.id}?paid=1`,
+      ),
+    )) as { canPay: boolean; awaitingPaymentConfirmation: boolean };
+
     expect(data.canPay).toBe(true);
     expect(data.awaitingPaymentConfirmation).toBe(false);
   });
