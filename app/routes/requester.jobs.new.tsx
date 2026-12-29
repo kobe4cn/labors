@@ -52,6 +52,7 @@ import {
   getServerOrganizations,
   paymentCollectionStatus,
 } from "../core/marketplace.server";
+import { isGatewayRateLimitedError } from "../core/ports";
 import type { Job, ServiceFeeRate } from "../core/ports";
 import type { OpenPhaseConfig } from "../core/ports/open-phase";
 import { getServerRepository } from "../db/repository.server";
@@ -536,43 +537,36 @@ export async function action({ request }: Route.ActionArgs) {
       // 其余错误（网关抛错等，core 对离线扣款已先把 Job 结成
       // paymentFailed）统一按扣款失败回 402：不跳转、不 500。日志固定
       // 文案只带 jobId 与错误名，不带 error.message / declineCode。
-      const errorName = error instanceof Error ? error.name : typeof error;
-      const token = parsed.input.submissionToken;
-      // 反推用的查库自己抛错时看不出 Job 的真实状态（#2006）：不 500、
-      // 也不回 402（回 402 会换新令牌，用户重试可能再扣一次），跳 Job
-      // 列表让用户看真实状态，与下面「不是 paymentFailed 就去详情页」
-      // 同一处理方向。日志固定文案只带两个错误名，不带 message。
-      let failedJob: Job | undefined;
-      if (token !== undefined) {
-        try {
-          failedJob = await getServerRepository().findJobBySubmissionToken(
-            token,
-          );
-        } catch (lookupError) {
-          const lookupErrorName =
-            lookupError instanceof Error
-              ? lookupError.name
-              : typeof lookupError;
-          console.error(
-            `org publish lookup failed: ${errorName} / ${lookupErrorName}`,
-          );
-          return redirect("/requester/jobs");
-        }
-      }
-      // 没落库就没走到扣款（建单在建意图之前）：不是扣款失败，照常往外
-      // 抛，不伪装成「扣款失败」。
-      if (failedJob === undefined) {
-        throw error;
-      }
-      console.error(`org publish failed ${failedJob.id}: ${errorName}`);
-      // 网关抛错后 core 结单失败（failJobPayment 被吞）时 Job 停在
-      // pendingPayment，意图可能其实已扣成、之后由 webhook 推成 open。
-      // 这时不能说「没有发布」并换新令牌——用户重试会再建一张单、再扣
-      // 一次。只有确实是 paymentFailed 才回 402，其余去详情页看真实状态。
-      if (failedJob.status !== "paymentFailed") {
-        return redirect(`/requester/jobs/${failedJob.id}`);
-      }
-      return orgFailureData(form, { orgPaymentFailed: true }, 402);
+      return failedPublishResponse({
+        error,
+        token: parsed.input.submissionToken,
+        logPrefix: "org",
+        form,
+        payload: { orgPaymentFailed: true },
+        status: 402,
+      });
+    }
+    // 个人名义遇网关限流（#3415，#3341 第 2 部分）：#3414 的重试全部
+    // 失败后，core 已把 Job 结成 paymentFailed（原因 rate_limited）并
+    // 把原错误抛出。这里不再往外抛（外抛会跳 500 页），照 org 路径的
+    // 做法按提交令牌查回 Job：确实是 paymentFailed 才回 503 与
+    // paymentBusy，显示「支付服务繁忙」；其他状态（core 结单失败停在
+    // pendingPayment 等）跳详情页看真实状态，避免换令牌后重复建单。
+    // 其他网关错误（非限流）照旧抛出，个人路径行为不变（#1435）。
+    if (
+      parsed.input.onBehalfOf === undefined &&
+      isGatewayRateLimitedError(error)
+    ) {
+      // 查回 Job 的口径同上面 org 的 402 分支（见 failedPublishResponse）：
+      // 回 503 会换新令牌，所以只有确实是 paymentFailed 才回。
+      return failedPublishResponse({
+        error,
+        token: parsed.input.submissionToken,
+        logPrefix: "personal",
+        form,
+        payload: { paymentBusy: true },
+        status: 503,
+      });
     }
     // Core 因时间窗口不合规（#225）、Category 不可用（#305：不存在 /
     // 已停用 / 格式非法）、requiredEquipment 非法（#381）、送货字段
@@ -647,16 +641,70 @@ function coreFieldToFormField(
  * （哪个付款方式、网关说了什么）不进响应，只有这一个枚举出门。 */
 type OrgPublishErrorCode = "forbidden" | "overLimit" | "noPaymentMethod";
 
+/** 网关抛错后按提交令牌查回 Job，决定怎么回发单页（org 的 402 分支
+ *  #1435 / #2006 与个人名义限流分支 #3415 共用）。
+ *  - 反推用的查库自己抛错：看不出 Job 的真实状态，不 500、也不回失败
+ *    提示（会换新令牌，用户重试可能再建单 / 再扣一次），跳 Job 列表。
+ *    日志固定文案只带两个错误名，不带 message。
+ *  - 没落库（令牌对不上、表单没带令牌）：没走到扣款（建单在建意图之前），
+ *    照常抛出原错误，不伪装成「扣款失败 / 可重试」。
+ *  - 不是 paymentFailed（core 结单失败、停在 pendingPayment，意图可能其实
+ *    已扣成、之后由 webhook 推成 open）：跳详情页看真实状态，避免换令牌
+ *    后用户重试再建一张单、再扣一次。
+ *  - 确实是 paymentFailed：回 orgFailureData（payload 与状态码由调用方给）。
+ *  日志固定文案只带 jobId 与错误名，不带 error.message / declineCode。 */
+async function failedPublishResponse({
+  error,
+  token,
+  logPrefix,
+  form,
+  payload,
+  status,
+}: {
+  error: unknown;
+  token: string | undefined;
+  logPrefix: "org" | "personal";
+  form: FormData;
+  payload: Parameters<typeof orgFailureData>[1];
+  status: number;
+}) {
+  const errorName = error instanceof Error ? error.name : typeof error;
+  let failedJob: Job | undefined;
+  if (token !== undefined) {
+    try {
+      failedJob = await getServerRepository().findJobBySubmissionToken(token);
+    } catch (lookupError) {
+      const lookupErrorName =
+        lookupError instanceof Error ? lookupError.name : typeof lookupError;
+      console.error(
+        `${logPrefix} publish lookup failed: ${errorName} / ${lookupErrorName}`,
+      );
+      return redirect("/requester/jobs");
+    }
+  }
+  if (failedJob === undefined) {
+    throw error;
+  }
+  console.error(`${logPrefix} publish failed ${failedJob.id}: ${errorName}`);
+  if (failedJob.status !== "paymentFailed") {
+    return redirect(`/requester/jobs/${failedJob.id}`);
+  }
+  return orgFailureData(form, payload, status);
+}
+
 /**
- * Organization 发布失败（#1435）统一回主表单的 data 形状：错误码 / 扣款
- * 失败标志用独立键（不与 {errors, values} 混——键相同会被 TS 归约吸收，
- * 组件里的 in 收窄失效，#395 踩过）；init 显式传状态码。响应体只有错误
- * 码 / 布尔标志与用户自己填的回填值：Job 状态细节、付款方式 id、
- * Customer id、网关的 declineCode 与 message 都不出门（本票验收 2）。
+ * 发布失败（#1435，#3415 起含个人名义的限流）统一回主表单的 data 形状：
+ * 错误码 / 失败标志用独立键（不与 {errors, values} 混——键相同会被 TS
+ * 归约吸收，组件里的 in 收窄失效，#395 踩过）；init 显式传状态码。响应
+ * 体只有错误码 / 布尔标志与用户自己填的回填值：Job 状态细节、付款方式
+ * id、Customer id、网关的 declineCode 与 message 都不出门（本票验收 2）。
  */
 function orgFailureData(
   form: FormData,
-  payload: { orgError: OrgPublishErrorCode } | { orgPaymentFailed: true },
+  payload:
+    | { orgError: OrgPublishErrorCode }
+    | { orgPaymentFailed: true }
+    | { paymentBusy: true },
   status: number,
 ) {
   return data(
@@ -755,11 +803,15 @@ export function shouldRevalidate({
   // Organization 发布失败（#1435，验收 3）：4xx / 402 的 action 结果默认
   // 不重跑 loader，主表单会沿用失败那次的提交令牌——结果里带 orgError /
   // orgPaymentFailed 时强制重跑，换成 loader 新生成的令牌，重试才不会被
-  // 令牌去重挡下。普通 400（表单字段错误）维持默认。
+  // 令牌去重挡下。普通 400（表单字段错误）维持默认。个人名义的限流
+  // （#3415，503）同理：503 默认不重跑 loader，重试要换新令牌才能过
+  // 令牌去重（失败的单已结成 paymentFailed，按令牌查回的会是它）。
   if (
     typeof actionResult === "object" &&
     actionResult !== null &&
-    ("orgError" in actionResult || "orgPaymentFailed" in actionResult)
+    ("orgError" in actionResult ||
+      "orgPaymentFailed" in actionResult ||
+      "paymentBusy" in actionResult)
   ) {
     return true;
   }
@@ -816,9 +868,11 @@ export default function RequesterNewJobPage() {
   // 回包里本来就没有网关细节（declineCode、error message、付款方式 id）。
   // 未知错误码 / 非 true 的标志按没有处理（脏 actionData 防线，#226 口径）。
   // #3309 起 noPaymentMethod 按提交人的角色分两套文案：管理员看到
-  // 「去设置付款方式」入口，成员看到「联系管理员」。orgAlert 还可能带
-  // 一个设置入口链接（只有管理员那套有）。
-  let orgAlert:
+  // 「去设置付款方式」入口，成员看到「联系管理员」。#3415 起
+  // publishAlert（原 orgAlert）也装个人名义的限流提示；还可能带一个
+  // 设置入口链接（只有管理员那套有）。paymentBusy 只会单独出现（action
+  // 回包一次只有一个标志），挂在同一条链上复用同一个渲染块。
+  let publishAlert:
     | { title: string; body: string; link?: { href: string; label: string } }
     | undefined;
   if (
@@ -826,14 +880,25 @@ export default function RequesterNewJobPage() {
     "orgPaymentFailed" in formResult &&
     formResult.orgPaymentFailed === true
   ) {
-    orgAlert = {
+    publishAlert = {
       title: t(lang, "requester.postJob.orgError.paymentFailed.title"),
       body: t(lang, "requester.postJob.orgError.paymentFailed.body"),
+    };
+  } else if (
+    formResult !== undefined &&
+    "paymentBusy" in formResult &&
+    formResult.paymentBusy === true
+  ) {
+    // 个人名义遇网关限流（#3415）：限流时请求没被受理、必然没扣款，
+    // 文案据此写「未扣款」；细节（重试次数、网关 message）不出门。
+    publishAlert = {
+      title: t(lang, "requester.postJob.paymentBusy.title"),
+      body: t(lang, "requester.postJob.paymentBusy.body"),
     };
   } else if (formResult !== undefined && "orgError" in formResult) {
     const code = formResult.orgError;
     if (code === "forbidden" || code === "overLimit") {
-      orgAlert = {
+      publishAlert = {
         title: t(lang, `requester.postJob.orgError.${code}.title`),
         body: t(lang, `requester.postJob.orgError.${code}.body`),
       };
@@ -847,7 +912,7 @@ export default function RequesterNewJobPage() {
           ? organizations.find((organization) => organization.id === submittedOrgId)
           : undefined;
       if (submittedOrg?.isAdmin === true) {
-        orgAlert = {
+        publishAlert = {
           title: t(
             lang,
             "requester.postJob.orgError.noPaymentMethodAdmin.title",
@@ -862,7 +927,7 @@ export default function RequesterNewJobPage() {
           },
         };
       } else {
-        orgAlert = {
+        publishAlert = {
           title: t(lang, "requester.postJob.orgError.noPaymentMethod.title"),
           body: t(lang, "requester.postJob.orgError.noPaymentMethod.body"),
         };
@@ -1007,15 +1072,15 @@ export default function RequesterNewJobPage() {
   const noPaymentMethodSelected = selectedOrg?.hasPaymentMethod === false;
   // 发布报错（#1435）不被顶栏遮挡（#3309）：提示出现时滚到它，容器上的
   // scroll-mt-20 预留顶栏高度（h-14 md:h-16）。依赖「是否出现 + 哪一条」
-  // 而不是对象本身——orgAlert 每次渲染重建，按对象依赖会在每次击键触发
+  // 而不是对象本身——publishAlert 每次渲染重建，按对象依赖会在每次击键触发
   // 的重渲染里反复滚动。
-  const orgAlertRef = useRef<HTMLDivElement>(null);
-  const orgAlertKey = orgAlert === undefined ? "" : orgAlert.title;
+  const publishAlertRef = useRef<HTMLDivElement>(null);
+  const publishAlertKey = publishAlert === undefined ? "" : publishAlert.title;
   useEffect(() => {
-    if (orgAlertKey !== "") {
-      orgAlertRef.current?.scrollIntoView({ block: "start" });
+    if (publishAlertKey !== "") {
+      publishAlertRef.current?.scrollIntoView({ block: "start" });
     }
-  }, [orgAlertKey]);
+  }, [publishAlertKey]);
   // Time Window 的 date / start（#736）：受控才能让右栏的预计公开时间随
   // 输入实时变（非受控读不到当前值）；初值仍走 fieldValue，400 回填与
   // edit 返回修改的回填不变。
@@ -1154,30 +1219,30 @@ export default function RequesterNewJobPage() {
         title={t(lang, "requester.postJob.title")}
         description={t(lang, "requester.postJob.description")}
       />
-      {/* Organization 发布失败（#1435）：打断性提示在页头之下、主表单
-          之上，role="alert" 由 Alert 的 destructive 色调给出。确认步骤
-          不渲染它——org 失败只从 intent=publish 回来，回包里没有
-          review，走不到这个分支。#3309：包一层带 scroll-mt-20 的容器，
-          出现时滚进视口，顶部不被顶栏遮住；管理员那套 noPaymentMethod
-          文案带「去设置付款方式」入口。 */}
-      {orgAlert !== undefined && (
-        <div ref={orgAlertRef} className="scroll-mt-20">
-          <Alert tone="destructive" title={orgAlert.title}>
-            {orgAlert.body}
-            {orgAlert.link !== undefined && (
+      {/* 发布失败提示（#1435，#3415 起含个人名义的限流）：打断性提示在
+          页头之下、主表单之上，role="alert" 由 Alert 的 destructive 色调
+          给出。确认步骤不渲染它——失败只从 intent=publish 回来，回包里
+          没有 review，走不到这个分支。#3309：包一层带 scroll-mt-20 的
+          容器，出现时滚进视口，顶部不被顶栏遮住；管理员那套
+          noPaymentMethod 文案带「去设置付款方式」入口。 */}
+      {publishAlert !== undefined && (
+        <div ref={publishAlertRef} className="scroll-mt-20">
+          <Alert tone="destructive" title={publishAlert.title}>
+            {publishAlert.body}
+            {publishAlert.link !== undefined && (
               <Button
                 as="link"
-                to={orgAlert.link.href}
+                to={publishAlert.link.href}
                 variant="secondary"
                 className="mt-2"
               >
-                {orgAlert.link.label}
+                {publishAlert.link.label}
               </Button>
             )}
           </Alert>
         </div>
       )}
-      {/* 名义已不可用（#2007）：与 403 的 orgAlert 同时出现时两条都保留。 */}
+      {/* 名义已不可用（#2007）：与 403 的 publishAlert 同时出现时两条都保留。 */}
       {unavailableOrgId !== undefined && (
         <Alert
           tone="warning"
