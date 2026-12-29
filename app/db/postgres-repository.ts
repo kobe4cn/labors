@@ -43,6 +43,7 @@ import type {
   CreateCategoryResult,
   CreateCredentialTypeResult,
   CredentialType,
+  DistanceBand,
   ExternalRefundRegistration,
   ExternalRefundRegistrationResult,
   FeeRateSchedule,
@@ -563,6 +564,14 @@ function assignmentFromRow(row: AssignmentRow): Assignment {
       accuracyM: row.evidenceAccuracyM,
       capturedAt: row.evidenceLocatedAt,
     };
+  }
+  // 定位清理保留的距离档（#3325 第 7 项，1/4）：NULL 不放键，
+  // 与替身的「无此键」形状一致。
+  if (row.checkInDistanceBand !== null) {
+    assignment.checkInDistanceBand = row.checkInDistanceBand;
+  }
+  if (row.evidenceDistanceBand !== null) {
+    assignment.evidenceDistanceBand = row.evidenceDistanceBand;
   }
   if (row.disputedAt !== null) assignment.disputedAt = row.disputedAt;
   if (row.reminderSentAt !== null) assignment.reminderSentAt = row.reminderSentAt;
@@ -2892,6 +2901,11 @@ export class PostgresRepository implements Repository {
         evidenceLng: next.evidence?.location?.lng ?? null,
         evidenceAccuracyM: next.evidence?.location?.accuracyM ?? null,
         evidenceLocatedAt: next.evidence?.location?.capturedAt ?? null,
+        // 距离档（#3325 第 7 项，1/4）：整体覆盖语义同上——调用方的
+        // next 都从存储读出、带着这两列，清理后原样写回；没有命令
+        // 单独清它。
+        checkInDistanceBand: next.checkInDistanceBand ?? null,
+        evidenceDistanceBand: next.evidenceDistanceBand ?? null,
         evidence:
           next.evidence === undefined ? null : evidenceToJson(next.evidence),
         variations: next.variations,
@@ -3266,10 +3280,36 @@ export class PostgresRepository implements Repository {
     return result;
   }
 
-  async clearAssignmentLocations(ids: readonly string[]): Promise<number> {
+  async clearAssignmentLocations(
+    ids: readonly string[],
+    bands?: ReadonlyMap<string, { checkIn?: DistanceBand; evidence?: DistanceBand }>,
+  ): Promise<number> {
     // 空 ids 不发 SQL：inArray 空数组生成不了合法的 IN 列表
     if (ids.length === 0) {
       return 0;
+    }
+    // 距离档（#3325 第 7 项，1/4）：bands 有条目时按 id 生成
+    // CASE WHEN ... ELSE 原值 END，和置 NULL 的 8 列在同一条 UPDATE
+    // 里写入。WHERE 只命中「8 列任一非 NULL」的行，所以已清过的行
+    // 不会被覆盖；某相一个条目都没有时不往 set 里加该列，避免生成
+    // 无 WHEN 的 CASE。CASE 里的 id 与 ids 一样先去重。
+    const checkInWhens: SQL[] = [];
+    const evidenceWhens: SQL[] = [];
+    for (const id of new Set(ids)) {
+      const band = bands?.get(id);
+      if (band === undefined) {
+        continue;
+      }
+      if (band.checkIn !== undefined) {
+        checkInWhens.push(
+          sql`when ${schema.assignments.id} = ${id} then ${band.checkIn}`,
+        );
+      }
+      if (band.evidence !== undefined) {
+        evidenceWhens.push(
+          sql`when ${schema.assignments.id} = ${id} then ${band.evidence}`,
+        );
+      }
     }
     // 一条 UPDATE 把两组定位的 8 列全置 NULL（#462 定位保存期限）：
     // 条件带上「8 列任一非 NULL」，只统计原来确实有定位的行，
@@ -3285,6 +3325,16 @@ export class PostgresRepository implements Repository {
         evidenceLng: null,
         evidenceAccuracyM: null,
         evidenceLocatedAt: null,
+        ...(checkInWhens.length > 0
+          ? {
+              checkInDistanceBand: sql`case ${sql.join(checkInWhens, sql` `)} else ${schema.assignments.checkInDistanceBand} end`,
+            }
+          : {}),
+        ...(evidenceWhens.length > 0
+          ? {
+              evidenceDistanceBand: sql`case ${sql.join(evidenceWhens, sql` `)} else ${schema.assignments.evidenceDistanceBand} end`,
+            }
+          : {}),
       })
       .where(
         and(

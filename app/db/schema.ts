@@ -53,6 +53,7 @@ import type {
   CategoryEvidenceType,
   CategorySnapshot,
   CompletionEvidence,
+  DistanceBand,
   JobPaymentStatus,
   JobStatus,
   LocalizedText,
@@ -535,6 +536,14 @@ export const assignments = pgTable(
       withTimezone: true,
       mode: "date",
     }),
+    /**
+     * 定位清理时保留的距离档（#3325 第 7 项，1/4）：清理坐标那一刻
+     * 按当时还存着的两边坐标算好落库（ADR 0017：suburb 估算与无对比
+     * 点记 unavailable，库里不判距离）。未清理（或清理时该相本来
+     * 就没有定位）保持 NULL，读回不放键。
+     */
+    checkInDistanceBand: text("check_in_distance_band").$type<DistanceBand>(),
+    evidenceDistanceBand: text("evidence_distance_band").$type<DistanceBand>(),
     acceptedAt: timestamp("accepted_at", { withTimezone: true, mode: "date" }),
     /**
      * 验收方式（#3318）：acceptance 写入，manual（发单方手动）或 auto
@@ -596,6 +605,16 @@ export const assignments = pgTable(
     index("assignments_worker_id_status_idx").on(
       table.workerId,
       table.status,
+    ),
+    // 距离档取值白名单（#3325 第 7 项，1/4），写法照
+    // categories_evidence_type_check。
+    check(
+      "assignments_check_in_distance_band_check",
+      sql`${table.checkInDistanceBand} is null or ${table.checkInDistanceBand} in ('within500m', '500mTo2km', 'beyond2km', 'unavailable')`,
+    ),
+    check(
+      "assignments_evidence_distance_band_check",
+      sql`${table.evidenceDistanceBand} is null or ${table.evidenceDistanceBand} in ('within500m', '500mTo2km', 'beyond2km', 'unavailable')`,
     ),
   ],
 );
