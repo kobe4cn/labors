@@ -48,10 +48,11 @@ const DEVICES = [
 const JOB_TITLE = "E2E no-show auto-cancel notice job";
 
 // 完整通知文案（#2897 落地的 key notifications.event.jobNoShowAutoCancelled，
-// 标题由通知页填进模板）。en 文案含撇号和双引号，模板字符串拼。
+// 标题由通知页填进模板；#3312 改了末句——自动取消与退款是两条通知，
+// 文案明说退款到账后会再通知）。en 文案含撇号和双引号，模板字符串拼。
 const noticeText = {
-  en: `The worker didn't show up, so job "${JOB_TITLE}" has been cancelled automatically. The full amount will be refunded to your original payment method.`,
-  "zh-CN": `工人未到场，工单「${JOB_TITLE}」已自动取消，款项将全额原路退回。`,
+  en: `The worker didn't show up, so job "${JOB_TITLE}" has been cancelled automatically. We'll notify you again once the full refund has been sent.`,
+  "zh-CN": `工人未到场，工单「${JOB_TITLE}」已自动取消，全额退款到账后会再通知你。`,
 } as const;
 
 /**

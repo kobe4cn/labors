@@ -10835,18 +10835,20 @@ test.describe.serial("主链路", () => {
     }
   });
 
-  // No-show 申诉裁定的两个专用通知（#2732，浏览器验收沉淀）：Worker 的
+  // No-show 申诉裁定的专用通知（#2732、#3312，浏览器验收沉淀）：Worker 的
   // noShowAppealResolved 按 overturned 分「申诉成立」「No-show 维持」两条
   // 文案，点开 302 到 Assignment 详情；Requester 的
-  // noShowOverturnedRequester 一条文案，点开到 Job 详情。en / zh-CN 都
-  // 按整段文案断言，不复用 disputeResolved。真正发出在 #2733，这里直插
-  // 未读行，用例结束删掉，不影响后面步骤的通知条数。
-  test("No-show 申诉裁定通知：Worker 成立 / 维持与 Requester 撤销的 en / zh-CN 文案，点开跳 Assignment / Job 详情（#2732）", async () => {
+  // noShowOverturnedRequester（撤销）与 noShowUpheldRequester（维持，#3312）
+  // 各一条文案，点开都到 Job 详情。en / zh-CN 都按整段文案断言，不复用
+  // disputeResolved。真正发出在 #2733，这里直插未读行，用例结束删掉，
+  // 不影响后面步骤的通知条数。
+  test("No-show 申诉裁定通知：Worker 成立 / 维持与 Requester 撤销 / 维持的 en / zh-CN 文案，点开跳 Assignment / Job 详情（#2732、#3312）", async () => {
     const worker = workerPage!;
     const requester = requesterPage!;
     const overturnedId = crypto.randomUUID();
     const upheldId = crypto.randomUUID();
     const requesterNoticeId = crypto.randomUUID();
+    const requesterUpheldId = crypto.randomUUID();
     const overturned = {
       en: `Your No-show appeal for job "${jobTitle}" was accepted; the deducted Reliability has been restored.`,
       zh: `你的 No-show 申诉成立，扣掉的 Reliability 已恢复（工单「${jobTitle}」）。`,
@@ -10859,18 +10861,25 @@ test.describe.serial("主链路", () => {
       en: `The Worker's No-show for job "${jobTitle}" has been overturned; the refund is not affected.`,
       zh: `该工人的 No-show 已撤销，退款不受影响（工单「${jobTitle}」）。`,
     };
+    const requesterUpheldText = {
+      en: `The Worker's No-show appeal was not upheld; the No-show stands (job "${jobTitle}").`,
+      zh: `该工人的 No-show 申诉未成立，No-show 维持（工单「${jobTitle}」）。`,
+    };
     try {
       await pool.query(
         `insert into notifications (id, user_id, kind, params, created_at)
          values ($1, 'worker-1', 'noShowAppealResolved', $2::jsonb, now()),
                 ($3, 'worker-1', 'noShowAppealResolved', $4::jsonb, now()),
-                ($5, 'requester-1', 'noShowOverturnedRequester', $6::jsonb, now())`,
+                ($5, 'requester-1', 'noShowOverturnedRequester', $6::jsonb, now()),
+                ($7, 'requester-1', 'noShowUpheldRequester', $8::jsonb, now())`,
         [
           overturnedId,
           JSON.stringify({ jobId, assignmentId, overturned: true }),
           upheldId,
           JSON.stringify({ jobId, assignmentId, overturned: false }),
           requesterNoticeId,
+          JSON.stringify({ jobId, assignmentId }),
+          requesterUpheldId,
           JSON.stringify({ jobId, assignmentId }),
         ],
       );
@@ -10895,31 +10904,40 @@ test.describe.serial("主链路", () => {
         await expect(worker).toHaveURL(`/worker/assignments/${assignmentId}`);
       }
 
-      // Requester：一条撤销文案，点开到 Job 详情。
+      // Requester：撤销 / 维持两条文案，点开都到 Job 详情。
       await requester.goto("/requester/notifications");
       await expect(
         requester.getByText(requesterText.en, { exact: true }),
+      ).toHaveCount(1);
+      await expect(
+        requester.getByText(requesterUpheldText.en, { exact: true }),
       ).toHaveCount(1);
       await switchLang(requester, "zh-CN", "/requester/notifications");
       await expect(
         requester.getByText(requesterText.zh, { exact: true }),
       ).toHaveCount(1);
+      await expect(
+        requester.getByText(requesterUpheldText.zh, { exact: true }),
+      ).toHaveCount(1);
       await switchLang(requester, "en", "/requester/notifications");
-      await requester
-        .locator("main li")
-        .filter({ hasText: requesterText.en })
-        .getByRole("button")
-        .click();
-      await expect(requester).toHaveURL(`/requester/jobs/${jobId}`);
+      for (const text of [requesterText.en, requesterUpheldText.en]) {
+        await requester.goto("/requester/notifications");
+        await requester
+          .locator("main li")
+          .filter({ hasText: text })
+          .getByRole("button")
+          .click();
+        await expect(requester).toHaveURL(`/requester/jobs/${jobId}`);
+      }
 
       const read = await pool.query<{ id: string }>(
         `select id from notifications where id = any($1) and read_at is not null`,
-        [[overturnedId, upheldId, requesterNoticeId]],
+        [[overturnedId, upheldId, requesterNoticeId, requesterUpheldId]],
       );
-      expect(read.rows).toHaveLength(3);
+      expect(read.rows).toHaveLength(4);
     } finally {
       await pool.query(`delete from notifications where id = any($1)`, [
-        [overturnedId, upheldId, requesterNoticeId],
+        [overturnedId, upheldId, requesterNoticeId, requesterUpheldId],
       ]);
     }
   });

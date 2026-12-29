@@ -299,6 +299,19 @@ export function notifierContract(
         },
         expected: { kind: "noShowOverturnedRequester", jobId: "job-ns4", assignmentId: "a-ns4" },
       },
+      // No-show 申诉维持（#3312，CAN-031）：发给 Requester，只带
+      // jobId 与 assignmentId（#27 的红线），多余字段丢弃不落库。
+      {
+        kind: "noShowUpheldRequester",
+        event: {
+          kind: "noShowUpheldRequester",
+          jobId: "job-ns5",
+          assignmentId: "a-ns5",
+          refundAmount: 120,
+          phone: "0210000002",
+        },
+        expected: { kind: "noShowUpheldRequester", jobId: "job-ns5", assignmentId: "a-ns5" },
+      },
       // 工作权利到期（#2752，ADR 0023）：只留签证到期日；签证号码、
       // 证件号码一概不落库（#27 的红线）。
       {
@@ -719,6 +732,11 @@ export function notifierContract(
         kind: "noShowOverturnedRequester",
         label: "缺 jobId",
         event: { kind: "noShowOverturnedRequester", assignmentId: "a-ns4" },
+      },
+      {
+        kind: "noShowUpheldRequester",
+        label: "缺 assignmentId",
+        event: { kind: "noShowUpheldRequester", jobId: "job-ns5" },
       },
       {
         kind: "autoGrabbed",

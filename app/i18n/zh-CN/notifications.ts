@@ -31,8 +31,11 @@ const zhCN: Record<keyof typeof enNotifications, string> = {
   // No-show 自动取消（#2897，#2828 拆 1/3）：不带扣分与取消原因，状态与
   // 退款进度在工单详情页看（#27 红线）。发出事件的 No-show 自动取消规则
   // 由 #2828 的下一片接上，本票只做文案与跳转。Worker 照译名表写「工人」。
+  // #3312（CAN-020）：自动取消和退款是两条通知（Job 上没有取消原因字段，
+  // 退款派发规则分不清自动取消），末句明说退款到账后会再通知，两条有
+  // 明确关联。
   "notifications.event.jobNoShowAutoCancelled":
-    "工人未到场，工单「{title}」已自动取消，款项将全额原路退回。",
+    "工人未到场，工单「{title}」已自动取消，全额退款到账后会再通知你。",
   // Guarantee 线下转账已退款（#3195，#3056 拆 2/6 之二）：发给发单方，
   // 不带金额与银行流水号，金额与状态在工单详情页看（#27 红线）。Job
   // 照译名表写「工单」，Guarantee 保留英文。发出事件的登记命令由
@@ -82,6 +85,9 @@ const zhCN: Record<keyof typeof enNotifications, string> = {
   "notifications.event.noShowAppealResolved.overturned": "你的 No-show 申诉成立，扣掉的 Reliability 已恢复（工单「{title}」）。",
   "notifications.event.noShowAppealResolved.upheld": "你的 No-show 申诉未成立，No-show 维持（工单「{title}」）。",
   "notifications.event.noShowOverturnedRequester": "该工人的 No-show 已撤销，退款不受影响（工单「{title}」）。",
+  // #3312（CAN-031）：申诉维持时发给发单方的结果通知，写法与上一条
+  // 对齐（工单标题放句末括号里）。
+  "notifications.event.noShowUpheldRequester": "该工人的 No-show 申诉未成立，No-show 维持（工单「{title}」）。",
   // 自动抢单的两个事件（#1951，#1114 拆 3/9）。术语照译名表：Auto-Grab
   // Rule、Reliability 保留英文，Grab → 抢单。autoGrabbed 插 Job 标题；
   // autoGrabPaused 不带业务数据、不写具体的 Reliability 分数（最后一句

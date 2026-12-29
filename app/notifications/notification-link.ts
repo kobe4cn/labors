@@ -112,6 +112,10 @@ export function notificationHref(
       // No-show 撤销（#2732）发给 Requester：回 Job 详情看状态；Worker
       // 一侧收不到，保底回本页。
       return role === "requester" ? `/requester/jobs/${event.jobId}` : null;
+    case "noShowUpheldRequester":
+      // No-show 维持（#3312，CAN-031）发给 Requester：回 Job 详情看
+      // 状态（与撤销同一目的地）；Worker 一侧收不到，保底回本页。
+      return role === "requester" ? `/requester/jobs/${event.jobId}` : null;
     case "autoGrabbed":
       // 自动抢到（#1951）只发给本单 Worker：直达 Assignment 详情。
       // Requester 一侧收不到，保底回本页。
@@ -292,6 +296,8 @@ export function notificationTextKey(event: NotificationEvent): MessageKey {
         : "notifications.event.noShowAppealResolved.upheld";
     case "noShowOverturnedRequester":
       return "notifications.event.noShowOverturnedRequester";
+    case "noShowUpheldRequester":
+      return "notifications.event.noShowUpheldRequester";
     case "autoGrabbed":
       return "notifications.event.autoGrabbed";
     case "autoGrabPaused":
