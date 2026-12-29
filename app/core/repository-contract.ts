@@ -16011,7 +16011,7 @@ export function repositoryContract(
       });
     });
 
-    describe("开放阶段（getOpenPhaseConfig / saveOpenPhaseConfig / saveJobOpenPhase / getJobOpenPhase / listJobOpenPhases / setRequesterMark / getRequesterMark / listRequesterMarks / removeRequesterMark）", () => {
+    describe("开放阶段（getOpenPhaseConfig / saveOpenPhaseConfig / saveJobOpenPhase / getJobOpenPhase / listJobOpenPhases / setRequesterMark / getRequesterMark / listRequesterMarksForWorker / listRequesterMarks / removeRequesterMark）", () => {
       it("getOpenPhaseConfig 空库（迁移后）返回默认配置，等于 DEFAULT_OPEN_PHASE_CONFIG", async () => {
         expect(await repo.getOpenPhaseConfig()).toEqual({
           ...DEFAULT_OPEN_PHASE_CONFIG,
@@ -16385,6 +16385,56 @@ export function repositoryContract(
           ),
         ).toBe(false);
       });
+
+      // 可抢列表整批取标记（#3355，#3299）：一条查询返回该 Worker 被各
+      // owner 标的全部标记，查库次数不随 Requester 数增长。
+      it("listRequesterMarksForWorker 返回该 Worker 收到的全部标记（ownerId→kind）；别的 Worker 的标记不出现；改标后取到新 kind", async () => {
+        const owner1 = "requester-1";
+        const owner2 = "requester-2";
+        // requester_worker_marks.worker_id 有外键：先建 Worker 用户。
+        const worker = await repo.createUser({
+          phone: "+64211234570",
+          role: "worker",
+        });
+        const otherWorker = await repo.createUser({
+          phone: "+64211234571",
+          role: "worker",
+        });
+
+        // 没有任何标记：空 Map。
+        expect(await repo.listRequesterMarksForWorker(worker.id)).toEqual(
+          new Map(),
+        );
+
+        await repo.setRequesterMark(owner1, worker.id, "favorite");
+        await repo.setRequesterMark(owner2, worker.id, "block");
+        // 另一个 Worker 的标记不混进来（按 workerId 过滤）。
+        await repo.setRequesterMark(owner1, otherWorker.id, "block");
+
+        expect(await repo.listRequesterMarksForWorker(worker.id)).toEqual(
+          new Map([
+            [owner1, "favorite"],
+            [owner2, "block"],
+          ]),
+        );
+
+        // 后写覆盖：改标后取到新 kind。
+        await repo.setRequesterMark(owner1, worker.id, "block");
+        expect(
+          (await repo.listRequesterMarksForWorker(worker.id)).get(owner1),
+        ).toBe("block");
+      });
+
+      // workerId 由路由 / 命令直接带进来（#325 同一口径）：形状非法的
+      // id 按「没有标记」返回空 Map，不抛错。
+      it.each(controlChars)(
+        "非法形状的 workerId（$label）：listRequesterMarksForWorker 返回空 Map，不抛错",
+        async ({ value }) => {
+          await expect(
+            repo.listRequesterMarksForWorker(value),
+          ).resolves.toEqual(new Map());
+        },
+      );
     });
 
     describe("费率排期（listFeeRateSchedules / appendFeeRateSchedule）", () => {

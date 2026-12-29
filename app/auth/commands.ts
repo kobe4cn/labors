@@ -1713,22 +1713,17 @@ export function commandsFor(
         (job) => missingCredentials(job.requiredCredentials, valid).length === 0,
       );
     // Block 过滤（#874，ADR 0009：被 Block 的 Requester 的 Job 按不存在
-    // 处理）：按 job.requesterId 查标记（与标记的 owner 同口径，ADR
-    // 0007——Organization 的标记写进来就自动对 Member 发布的 Job 生效）。
-    // #742 起同一次查询还要喂开放阶段判定（favorite / block / 无标记），
-    // 所以缓存的是标记本身。#2474 起先整批取齐：visible 里去重后的
-    // requesterId 并发一次查（同一 Requester 的多张 Job 只查一次标记），
-    // 放进局部 Map；不跨请求缓存（多实例约定，取消 Block 要立即生效）。
+    // 处理）：与标记的 owner 同口径（ADR 0007——Organization 的标记写
+    // 进来就自动对 Member 发布的 Job 生效）。#742 起同一次查询还要喂
+    // 开放阶段判定（favorite / block / 无标记），所以缓存的是标记本身。
+    // #3355 起一次查出该 Worker 被各 owner 标的全部标记
+    //（listRequesterMarksForWorker，#3299：查库次数不随 Requester 数
+    // 增长），放进局部 Map；不跨请求缓存（多实例约定，取消 Block 要
+    // 立即生效）。
     const requesterIds = [...new Set(visible.map((job) => job.requesterId))];
-    const markValues = await Promise.all(
-      requesterIds.map((requesterId) =>
-        marketplace.requesterMarkFor(requesterId, user.id),
-      ),
-    );
+    const allMarks = await marketplace.requesterMarksForWorker(user.id);
     const marks = new Map<string, RequesterMarkKind | undefined>();
-    requesterIds.forEach((requesterId, index) => {
-      marks.set(requesterId, markValues[index]);
-    });
+    for (const id of requesterIds) marks.set(id, allMarks.get(id));
     // 先 Block 再阶段（#742）：block 直接滤掉（#874，ADR 0009），不进
     // 批量阶段查询——被 Block 的单不查阶段记录。
     const unblocked = visible.filter(

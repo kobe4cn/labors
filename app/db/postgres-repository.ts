@@ -6019,6 +6019,21 @@ export class PostgresRepository implements Repository {
     return rows.length === 0 ? undefined : rows[0].kind;
   }
 
+  async listRequesterMarksForWorker(
+    workerId: string,
+  ): Promise<Map<string, RequesterMarkKind>> {
+    // 形状不合法的 id 不用查库（写法同 getRequesterMark #325）。
+    if (!isPlausibleUserId(workerId)) return new Map();
+    const rows = await this.db
+      .select({
+        ownerId: schema.requesterWorkerMarks.ownerId,
+        kind: schema.requesterWorkerMarks.kind,
+      })
+      .from(schema.requesterWorkerMarks)
+      .where(eq(schema.requesterWorkerMarks.workerId, workerId));
+    return new Map(rows.map((r) => [r.ownerId, r.kind]));
+  }
+
   async listRequesterMarks(ownerId: string): Promise<RequesterMark[]> {
     if (!isPlausibleId(ownerId)) return [];
     const rows = await this.db
