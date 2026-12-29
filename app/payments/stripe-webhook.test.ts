@@ -879,4 +879,22 @@ describe("parseStripeEvent：签名合法但结构错误（#3304 RFD-002）", ()
     expect((thrown as Error).name).toBe("StripeWebhookMalformedError");
     expect(isStripeSignatureError(thrown)).toBe(false);
   });
+
+  it.each([
+    { label: "体为 JSON null", raw: "null" },
+    { label: "体为数组", raw: "[]" },
+    { label: "体为数字", raw: "42" },
+    { label: "体为字符串", raw: '"evt_x"' },
+  ])(
+    "$label → 抛 StripeWebhookMalformedError，不是验签错",
+    ({ raw }) => {
+      const { body, signature } = signedRaw(raw);
+
+      const thrown = thrownBy(() => parseStripeEvent(body, signature, SECRET));
+
+      expect(isStripeWebhookMalformed(thrown)).toBe(true);
+      expect((thrown as Error).name).toBe("StripeWebhookMalformedError");
+      expect(isStripeSignatureError(thrown)).toBe(false);
+    },
+  );
 });
