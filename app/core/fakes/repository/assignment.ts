@@ -15,6 +15,7 @@ import type {
   Assignment,
   AssignmentPrecondition,
   AssignmentRepository,
+  DistanceBand,
   GeoFix,
   Job,
   NewRating,
@@ -741,7 +742,10 @@ export class InMemoryAssignmentStore extends InMemoryJobStore implements Assignm
     return latest;
   }
 
-  async clearAssignmentLocations(ids: readonly string[]): Promise<number> {
+  async clearAssignmentLocations(
+    ids: readonly string[],
+    bands?: ReadonlyMap<string, { checkIn?: DistanceBand; evidence?: DistanceBand }>,
+  ): Promise<number> {
     // 同步段内完成去键（同 claimJob 的约定，避免与 transition 交错）。
     // 用 delete 而不是赋 undefined：约定是「未提供时无此键」，
     // copyAssignment 和契约的 toEqual 都依赖这一点。
@@ -754,6 +758,18 @@ export class InMemoryAssignmentStore extends InMemoryJobStore implements Assignm
       const hadLocations =
         assignment.checkInLocation !== undefined ||
         assignment.evidence?.location !== undefined;
+      // 距离档（#3325 第 7 项，1/4）：与 PG 同口径——只写这次确实
+      // 清掉定位的行；某相没给值就不赋（不写 undefined，保持「无
+      // 此键」），本来就无定位的行连距离档也不写。
+      const band = bands?.get(id);
+      if (hadLocations && band !== undefined) {
+        if (band.checkIn !== undefined) {
+          assignment.checkInDistanceBand = band.checkIn;
+        }
+        if (band.evidence !== undefined) {
+          assignment.evidenceDistanceBand = band.evidence;
+        }
+      }
       delete assignment.checkInLocation;
       if (assignment.evidence !== undefined) {
         delete assignment.evidence.location;
