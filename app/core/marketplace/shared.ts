@@ -295,7 +295,8 @@ export async function adminsOf(
  * （Set 保序：先发布人、后管理员，管理员按加入顺序），发布人本人是
  * 管理员时只发一条，发布人已被移除时 recipientsFor 本身就返回全部
  * 管理员、不重复。成员关系每次实时查、不缓存（口径同 recipientsFor）。
- * 聊天、Dispute、验收、No-show 等通知不用它，仍走 recipientsFor；
+ * 聊天、Dispute、验收等通知不用它，仍走 recipientsFor；No-show 自动
+ * 取消通知 jobNoShowAutoCancelled 也走它（#3493：取消意味着退款）；
  * requires_action 分支也不走它（管理员收 paymentVerificationRequired、
  * 经办 Member 收 jobPaymentFailed，见 failJobPayment）。
  */
