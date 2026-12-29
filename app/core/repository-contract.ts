@@ -6197,7 +6197,7 @@ export function repositoryContract(
     });
 
     // 并发改价条件（#3316）：带 expectedJobPrice 时 Repository 写入前按
-    // 它比价，价格已变（或 Job 不是 open）抛 JobPriceChangedError——
+    // 它比价（只比价格不比状态），价格已变抛 JobPriceChangedError——
     // 不新建也不沿用；一致照常新建 / 沿用。去掉比价这两个用例变红。
     it("savePendingTopUp 带 expectedJobPrice 且 Job 价格已变：抛 JobPriceChangedError，不落 Top-up（#3316）", async () => {
       const job = await repo.saveJob(newJob(1));
