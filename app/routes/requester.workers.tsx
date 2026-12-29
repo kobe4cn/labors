@@ -1,7 +1,7 @@
-// Requester 的 Favorite / Block 名单页（#2260，#1479 拆 2/4）：只读查看。
-// 每个标记一行：类型、标记时间、这位 Worker 给本人做过的最近一张 Job 的
-// 标题（链到详情页）。最近一张按个人 Job（requesterId 是本人）与本人发布
-// 的 Organization Job（requesterId 是本人所属的 Organization 且
+// Requester 的 Favorite / Block 名单页（#2260，#1479 拆 2/4）：查看与
+// 操作。每个标记一行：类型、标记时间、这位 Worker 给本人做过的最近一张
+// Job 的标题（链到详情页）。最近一张按个人 Job（requesterId 是本人）与
+// 本人发布的 Organization Job（requesterId 是本人所属的 Organization 且
 // publishedBy 是本人，#2263）合起来取最新；成员关系每次现查（ADR 0007），
 // 被移出后这类 Job 随之不算。不显示 Worker 的姓名、电话（ADR 0013），
 // loader 数据里也不下发 workerId（#739）——行只按它最近那张 Job 来认。
@@ -13,10 +13,16 @@
 // workerId（#739），夹带的也忽略；不是本人的 Job（别人的个人单、其他
 // Member 发布的 Org Job、已被移出 Organization）按 404；接单的人没被
 // 本人标记、或他的最近 Job 已不是这张时按页面过期 409，不撤到页面上
-// 没看到的 Worker 头上（#1479 的 decided 评论）。查库次数固定：标记
-// 一次、所属 Organization 一次、最近 Job 一次，不随标记数与全表数据量
-// 增长；每次请求现查，不缓存（多实例）。布局 loader 与本页 loader 并行
-// 执行，.data 请求直达本页 loader，所以角色门禁在本模块里自己做。
+// 没看到的 Worker 头上（#1479 的 decided 评论）。
+// 拉黑（#3311）：收藏行再加一个 intent=block 的表单（同样只带 jobId，
+// 不带 workerId），复用撤销的 jobId → Assignment → Worker 解析与 409
+// 判定，另加「当前标记是 favorite」否则 409；通过后 markWorker 覆盖
+// 原标记（同一 owner/worker 后写覆盖，收藏随之消失）。intent 缺省才算
+// 撤销，出现但不是 "block" 按 400 拒绝——按撤销处理会误删标记。
+// 查库次数固定：标记一次、所属 Organization 一次、最近 Job 一次，不随
+// 标记数与全表数据量增长；每次请求现查，不缓存（多实例）。布局 loader
+// 与本页 loader 并行执行，.data 请求直达本页 loader，所以角色门禁在本
+// 模块里自己做。
 import {
   Form,
   Link,
@@ -113,6 +119,15 @@ export async function action({ request }: Route.ActionArgs) {
     request.headers.get("content-type") === null
       ? new FormData()
       : await readFormData(request);
+  // intent 缺省走撤销（#2307）；恰好一个 "block" 走拉黑（#3311）；出现
+  // 但不是 "block"（含重复字段、File、大小写不同）一律 400——按撤销
+  // 处理会误删标记。请求形状的错误先于 jobId 判定，也不做任何查库。
+  const intents = form.getAll("intent");
+  const block =
+    intents.length === 1 && intents[0] === "block" ? true : false;
+  if (intents.length > 0 && !block) {
+    throw data(null, { status: 400 });
+  }
   const jobIds = form.getAll("jobId");
   const jobId = jobIds.length === 1 ? jobIds[0] : undefined;
   if (typeof jobId !== "string" || jobId === "") {
@@ -151,7 +166,17 @@ export async function action({ request }: Route.ActionArgs) {
   ) {
     return data({ conflict: true }, { status: 409 });
   }
-  await commands.unmarkWorker(workerId);
+  if (block) {
+    // 拉黑只给收藏行（拉黑行本来就是拉黑）：当前标记是 favorite 才覆盖
+    // 成 block，否则按页面过期 409。后写覆盖（#874），收藏随之消失。
+    const mark = marks.find((m) => m.workerId === workerId);
+    if (mark?.kind !== "favorite") {
+      return data({ conflict: true }, { status: 409 });
+    }
+    await commands.markWorker(workerId, "block");
+  } else {
+    await commands.unmarkWorker(workerId);
+  }
   return redirect("/requester/workers");
 }
 
@@ -225,6 +250,29 @@ function UnmarkForm({
   );
 }
 
+/** 拉黑表单（#3311）：只提交 jobId + intent=block，不带 workerId（#739），
+ * 按钮样式与详情页的标记按钮一致（variant=secondary）。只给收藏行渲染
+ * （拉黑行本来就是拉黑），表格「Actions」列与手机卡片共用。 */
+function BlockForm({
+  jobId,
+  lang,
+  className,
+}: {
+  jobId: string;
+  lang: Lang;
+  className?: string;
+}) {
+  return (
+    <Form method="post" className={className}>
+      <input type="hidden" name="jobId" value={jobId} />
+      <input type="hidden" name="intent" value="block" />
+      <Button type="submit" variant="secondary">
+        {t(lang, "requester.workers.block")}
+      </Button>
+    </Form>
+  );
+}
+
 export default function RequesterWorkersPage() {
   const { lang, rows } = useLoaderData<typeof loader>();
   const actionData = useActionData<typeof action>();
@@ -251,7 +299,13 @@ export default function RequesterWorkersPage() {
       align: "right",
       render: (row) =>
         row.jobId === undefined ? null : (
-          <UnmarkForm jobId={row.jobId} lang={lang} />
+          <div className="flex justify-end gap-2">
+            <UnmarkForm jobId={row.jobId} lang={lang} />
+            {/* 拉黑只给收藏行（#3311）；拉黑行本来就是拉黑，不重复给。 */}
+            {row.kind === "favorite" && (
+              <BlockForm jobId={row.jobId} lang={lang} />
+            )}
+          </div>
         ),
     },
   ];
@@ -279,10 +333,11 @@ export default function RequesterWorkersPage() {
               empty={null}
             />
           </div>
-          {/* 手机卡片：类型 + 标记时间一行，最近 Job 一行，撤销按钮
+          {/* 手机卡片：类型 + 标记时间一行，最近 Job 一行，操作按钮
               收尾；字段与表格四列一一对应（查不到 Job 的卡片显示固定文案、没有
-              撤销按钮，同表格该行 Actions 空着）。key 复用
-              workerMarkRowKey（不能用 workerId 当 key，#739）。 */}
+              操作按钮，同表格该行 Actions 空着；拉黑按钮同样只给收藏行，
+              #3311）。key 复用 workerMarkRowKey（不能用 workerId 当 key，
+              #739）。 */}
           <ul className="flex flex-col gap-3 md:hidden">
             {rows.map((row, index) => (
               <li key={workerMarkRowKey(row, index)}>
@@ -299,7 +354,12 @@ export default function RequesterWorkersPage() {
                     <MarkJobCell row={row} lang={lang} />
                   </div>
                   {row.jobId !== undefined && (
-                    <UnmarkForm jobId={row.jobId} lang={lang} className="mt-2" />
+                    <div className="mt-2 flex gap-2">
+                      <UnmarkForm jobId={row.jobId} lang={lang} />
+                      {row.kind === "favorite" && (
+                        <BlockForm jobId={row.jobId} lang={lang} />
+                      )}
+                    </div>
                   )}
                 </Card>
               </li>

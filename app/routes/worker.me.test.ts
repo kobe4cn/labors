@@ -660,6 +660,43 @@ describe("/worker/me loader：Reliability 卡片（#635）", () => {
     return grabbed.id;
   }
 
+  /** 把一条已判定的 No-show 撤销（#3311）：Worker 发起申诉、Operator
+   * 裁定误判成立（写法同 requester.jobs.$jobId.test.ts #2734 的
+   * judgedWithVerdict，裁定走 raw store、显式 at）。 */
+  async function overturnOneNoShow(assignmentId: string): Promise<void> {
+    const { getServerDisputes } = await import("../core/marketplace.server");
+    await getServerDisputes().openNoShowAppeal("worker-1", assignmentId, {
+      text: "I was there, check-in kept failing.",
+      lang: "en",
+    });
+    await workerRouteState.disputeStore!.resolveNoShowAppeal(assignmentId, {
+      verdict: "noShowOverturned",
+      operatorId: "operator-1",
+      at: T0,
+    });
+  }
+
+  /** 直接在仓库层造一条已判定的 No-show（#3311 合并排序用）：不走
+   * Grab——三次放弃后 Worker 已进入暂停期，Grab 会被 Reliability 门禁
+   * 拒掉；repo.claimJob 不做门禁。判定时刻仍是 T0（比三条放弃都新，
+   * 撤销行排第一行）。 */
+  async function seedOneNoShowByClaim(): Promise<string> {
+    const repo = workerRouteState.repo!;
+    const job = await seedOpenJob(repo, undefined, { slot: 3 });
+    const claimed = await repo.claimJob(job.id, "worker-1", T0);
+    if (claimed === undefined) {
+      throw new Error("前置 claimJob 意外返回 undefined");
+    }
+    const updated = await repo.transitionAssignment(
+      { ...claimed, status: "withdrawn", noShowAt: T0 },
+      preconditionOf("grabbed", claimed),
+    );
+    if (updated === undefined) {
+      throw new Error("前置条件不满足：assignment 不在 grabbed");
+    }
+    return claimed.id;
+  }
+
   it("种子 worker-1：100 分、阈值 60、空列表显示空状态文案，无暂停 / 过低提示", async () => {
     const { loader, commitLogin, Page } = await loadMe();
     await seedWorkerRouteUsers(workerRouteState.repo!);
@@ -953,10 +990,11 @@ describe("/worker/me loader：Reliability 卡片（#635）", () => {
     expect(result.reliability.score).toBe(60);
     expect(result.reliability.grabBlock).toBeNull();
     expect(result.reliability.suspendedUntil).toBeNull();
-    // 整条比对（验收标准 1）：序列化后只有 kind / at / deduction，
-    // 同时证明 assignmentId 没带出去。
+    // 整条比对（验收标准 1）：序列化后只有 kind / overturned / at /
+    // deduction，同时证明 assignmentId 没带出去。这条 No-show 没申诉
+    // （#3311），overturned 是 false，分值文案仍是 −40。
     expect(result.reliability.factors).toEqual([
-      { kind: "noShow", at: T0_DAY, deduction: 40 },
+      { kind: "noShow", overturned: false, at: T0_DAY, deduction: 40 },
     ]);
     expect(JSON.stringify(result)).not.toContain(assignmentId);
 
@@ -982,7 +1020,7 @@ describe("/worker/me loader：Reliability 卡片（#635）", () => {
     };
     const zhDay = formatDayKey(localDayKey(T0), "zh-CN");
     expect(result.reliability.factors).toEqual([
-      { kind: "noShow", at: zhDay, deduction: 40 },
+      { kind: "noShow", overturned: false, at: zhDay, deduction: 40 },
     ]);
 
     // 按 <li> 元素断言（验收标准 3，中文）：文案仍是「No-show」（GLOSSARY
@@ -995,6 +1033,120 @@ describe("/worker/me loader：Reliability 卡片（#635）", () => {
     );
     expect(noShowRows).toHaveLength(1);
     expect(visibleText(noShowRows[0])).toContain(`No-show · ${zhDay} · −40`);
+  });
+
+  // #3311（验收标准 2）：误判成立后，工人的扣分记录里能看到这条
+  // No-show 与「已撤销」状态——assessment 不重算（读取层已跳过撤销行），
+  // 撤销行由 reliabilityDetailFor 单独带出，页面显示「已撤销，已还 40 分」。
+  it("已撤销的 No-show：分数回到 100，明细一条「No-show · 日期 · Overturned, 40 points refunded」，assignmentId 不下发", async () => {
+    const { loader, commitLogin, Page } = await loadMe();
+    await seedWorkerRouteUsers(workerRouteState.repo!);
+    const assignmentId = await seedOneNoShow();
+    await overturnOneNoShow(assignmentId);
+    const cookie = await commitLogin(new Request("http://x/"), "worker-1");
+
+    const result = (await loader(meLoaderArgs({ Cookie: cookie }))) as {
+      reliability: LoaderReliability;
+    };
+
+    // 撤销行不在 assessment.factors 里（#2692 读取层跳过）：分数回到
+    // 100，不因撤销重算。
+    expect(result.reliability.score).toBe(100);
+    expect(result.reliability.grabBlock).toBeNull();
+    // 撤销行单独带出并合并进明细：整条比对（序列化后只有 kind /
+    // overturned / at / deduction），同时证明 assignmentId 没带出去。
+    expect(result.reliability.factors).toEqual([
+      { kind: "noShow", overturned: true, at: T0_DAY, deduction: 40 },
+    ]);
+    expect(JSON.stringify(result)).not.toContain(assignmentId);
+
+    // 按 <li> 元素断言：恰好一条含「No-show」的行，显示撤销文案而不是
+    // −40，也不是空状态。
+    const html = renderMe(Page, result);
+    expect(html).not.toContain("No deductions yet.");
+    expect(html).not.toContain("−40");
+    const noShowRows = (html.match(/<li\b[\s\S]*?<\/li>/g) ?? []).filter(
+      (li) => visibleText(li).includes("No-show"),
+    );
+    expect(noShowRows).toHaveLength(1);
+    expect(visibleText(noShowRows[0])).toContain(
+      `No-show · ${T0_DAY} · Overturned, 40 points refunded`,
+    );
+  });
+
+  it("中文界面：已撤销的 No-show 显示「已撤销，已还 40 分」（#3311）", async () => {
+    const { loader, commitLogin, Page } = await loadMe();
+    await seedWorkerRouteUsers(workerRouteState.repo!);
+    const assignmentId = await seedOneNoShow();
+    await overturnOneNoShow(assignmentId);
+    await workerRouteState.repo!.updateUserLang("worker-1", "zh-CN");
+    const cookie = await commitLogin(new Request("http://x/"), "worker-1");
+
+    const result = (await loader(meLoaderArgs({ Cookie: cookie }))) as {
+      reliability: LoaderReliability;
+    };
+    const zhDay = formatDayKey(localDayKey(T0), "zh-CN");
+    expect(result.reliability.factors).toEqual([
+      { kind: "noShow", overturned: true, at: zhDay, deduction: 40 },
+    ]);
+
+    const html = renderMe(Page, result);
+    expect(html).not.toContain("暂无扣分记录");
+    const noShowRows = (html.match(/<li\b[\s\S]*?<\/li>/g) ?? []).filter(
+      (li) => visibleText(li).includes("No-show"),
+    );
+    expect(noShowRows).toHaveLength(1);
+    expect(visibleText(noShowRows[0])).toContain(
+      `No-show · ${zhDay} · 已撤销，已还 40 分`,
+    );
+  });
+
+  it("已撤销的 No-show 与放弃扣分合并：先按原始时间戳倒序再格式化，撤销行按判定时刻排在最新（#3311）", async () => {
+    const { loader, commitLogin, Page } = await loadMe();
+    await seedWorkerRouteUsers(workerRouteState.repo!);
+    // 三条不同日期的轻度放弃（T0 前 1/2/3 天）+ 一条 T0 判定、后撤销的
+    // No-show：撤销行按判定时刻排第一行（#2693 同口径：排序用原始
+    // 时间戳，格式化后的串只有日期、同日先后会丢）。No-show 用仓库层
+    // 直造（暂停期 Grab 被拒，见 seedOneNoShowByClaim）。
+    const assignmentIds = await seedAbandonmentsOnThreeDays();
+    const assignmentId = await seedOneNoShowByClaim();
+    await overturnOneNoShow(assignmentId);
+    expect(assignmentIds).toHaveLength(3);
+    const cookie = await commitLogin(new Request("http://x/"), "worker-1");
+
+    const result = (await loader(meLoaderArgs({ Cookie: cookie }))) as {
+      reliability: LoaderReliability;
+    };
+
+    // 分数只数 assessment：三条轻度放弃共 −15，撤销的 No-show 不扣。
+    expect(result.reliability.score).toBe(85);
+    const dayKeys = [1, 2, 3].map((days) =>
+      formatDayKey(localDayKey(new Date(T0.getTime() - days * DAY_MS)), "en"),
+    );
+    expect(result.reliability.factors).toEqual([
+      { kind: "noShow", overturned: true, at: T0_DAY, deduction: 40 },
+      { kind: "abandonment", severity: "light", at: dayKeys[0], deduction: 5 },
+      { kind: "abandonment", severity: "light", at: dayKeys[1], deduction: 5 },
+      { kind: "abandonment", severity: "light", at: dayKeys[2], deduction: 5 },
+    ]);
+    expect(JSON.stringify(result)).not.toContain(assignmentId);
+
+    // 按元素断言页面顺序：撤销行第一行，三条放弃依最新 → 最早。
+    const html = renderMe(Page, result);
+    const rows = (html.match(/<li\b[\s\S]*?<\/li>/g) ?? []).filter(
+      (li) =>
+        visibleText(li).includes("No-show") ||
+        visibleText(li).includes("Light abandonment"),
+    );
+    expect(rows).toHaveLength(4);
+    expect(visibleText(rows[0])).toContain(
+      `No-show · ${T0_DAY} · Overturned, 40 points refunded`,
+    );
+    for (const [index, key] of dayKeys.entries()) {
+      expect(visibleText(rows[index + 1])).toContain(
+        `Light abandonment · ${key} · −5`,
+      );
+    }
   });
 
   it("中文界面：卡片与提示文案走字典，日期按 zh-CN 格式化", async () => {
