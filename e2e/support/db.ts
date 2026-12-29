@@ -209,7 +209,9 @@ export async function advanceRefunds(): Promise<void> {
     // 条名额，用例一多，「推进一次两笔都发出」的断言就会把后面的分录挤到
     // 下一轮。生产上推进过的分录下一轮让出名额、只会晚一轮，不受影响
     dueRules: [
-      jobExpiryRule({ repo }),
+      // 过期通知（#3313）单独给一个实例：e2e 不断言它，也不混进上面
+      // marketplace 渠道的通知里。
+      jobExpiryRule({ repo, notifier: new FakeNotifier() }),
       refundDispatchRule({ repo, payments, limit: 5000 }),
     ],
   }).advanceToNow();
@@ -253,7 +255,8 @@ export async function advanceRefundsWithInbox(jobId: string): Promise<void> {
     // 「没有候选」空转，行为一致，这里显式写出来与它对齐。
     disputes: new PostgresDisputeStore(pool),
     dueRules: [
-      jobExpiryRule({ repo }),
+      // 过期通知（#3313）单独给一个实例，不写进过滤后的 inbox 渠道。
+      jobExpiryRule({ repo, notifier: new FakeNotifier() }),
       refundDispatchRule({ repo, payments, limit: 5000, notifier }),
     ],
   }).advanceToNow();

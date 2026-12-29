@@ -178,6 +178,13 @@ const zhCN: Record<keyof typeof enCommon, string> = {
   "common.devUi.shells.requesterMobileNavLabel": "发单方手机导航",
   "common.devUi.shells.operatorNavLabel": "运营主导航",
   "common.watermark.noLocation": "未提供定位",
+  // 定位按保留期清理后保留的距离档（#3325 第 7 项，2/4）：精确坐标
+  // 删除、粗档保留；key 与 core ports 的 DistanceBand 一一对应，
+  // unavailable 没有档位可显示，共用「定位已按保留期清理」。
+  "common.location.band.within500m": "500 米内（定位已按保留期清理）",
+  "common.location.band.500mTo2km": "500 米–2 公里（定位已按保留期清理）",
+  "common.location.band.beyond2km": "2 公里以上（定位已按保留期清理）",
+  "common.location.purged": "定位已按保留期清理",
   // 表单提交的网络中断提示（#3082，R6 IDV-012）：Worker 身份核验 /
   // Credential 两页共用一个 key，文案完全一样。
   "common.error.network": "网络连接中断，请检查网络后重试",

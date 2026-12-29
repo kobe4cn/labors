@@ -159,15 +159,16 @@ export async function loader({ request }: Route.LoaderArgs) {
   // 已通过的签证记录到期才算 expired，没提交过（none）不算。
   const workRights = workRightsStatusFrom(latest, latestVerified, today);
   const profileIncomplete = !isWorkerProfileComplete(profile);
+  // 本页组织名一条批量查询（#3299）：不再逐个 getOrganization（N+1）。
+  // 个人 Requester 的 id 不在返回的 Map 里，取出来落 null（展示不变）。
+  const names = await repository.getOrganizationNames([
+    ...new Set(result.rows.map((entry) => entry.job.requesterId)),
+  ]);
   const organizationNames = new Map(
-    await Promise.all(
-      [...new Set(result.rows.map((entry) => entry.job.requesterId))].map(
-        async (requesterId) => {
-          const organization = await repository.getOrganization(requesterId);
-          return [requesterId, organization?.name ?? null] as const;
-        },
-      ),
-    ),
+    result.rows.map((entry) => [
+      entry.job.requesterId,
+      names.get(entry.job.requesterId) ?? null,
+    ] as const),
   );
   // suburb 中心点大表（#2453）带全量 LINZ 数据，只能动态 import，路由
   // 文件不能静态引入（不进客户端 bundle，写法同 requester.jobs.$jobId

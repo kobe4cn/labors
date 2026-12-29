@@ -256,6 +256,43 @@ describe("/requester/jobs/new 渲染：startInPast 文案（#983）", () => {
   });
 });
 
+// #3405：未选 Category 时 Service Fee 与合计行显示的待计算文案（PAY-013）。
+const SERVICE_FEE_PENDING_EN = "Calculated after choosing a Category";
+const SERVICE_FEE_PENDING_ZH = "选择 Category 后计算";
+
+/** 费用卡（PriceBreakdown 所在的 Card）：按 Job 价格行筛（写法照
+ *  requester.jobs.$jobId.render.test.tsx 的 priceCard），恰好一张时返回它
+ *  （#1101：否定断言之前先确认目标存在且唯一）。Card 的分段到下一个
+ *  Card 为止，后面跟着的行（如预计公开时间）不属于费用卡，截到合计行
+ *  （border-t-2）为止。 */
+function feeCard(html: string, jobPriceLabel: string): string {
+  const cards = html
+    .split(/<div class="bg-card /)
+    .slice(1)
+    .filter((card) =>
+      card.includes(
+        `<span class="text-muted-foreground">${jobPriceLabel}</span><span class="tabular-nums">`,
+      ),
+    );
+  expect(cards).toHaveLength(1);
+  const card = cards[0]!;
+  const totalRowStart = card.indexOf("border-t-2");
+  const rowEnd = card.indexOf("</div>", totalRowStart);
+  return card.slice(0, rowEnd + "</div>".length);
+}
+
+/** 费用卡里 PriceBreakdown 的行（写法照 requester.jobs.$jobId.render.test.tsx
+ *  的 priceRows，放宽到标签 span 后跟任意 span）：每行是标签 <span> 紧跟值
+ *  <span>，成对返回。金额行的值走 tabular-nums，待计算文案（#3405）的值
+ *  是 text-muted-foreground 纯文字。 */
+function feeRows(card: string): string[][] {
+  return [
+    ...card.matchAll(
+      /<span(?: class="[^"]*")?>([^<]*)<\/span><span(?: class="[^"]*")?>([^<]*)<\/span>/g,
+    ),
+  ].map((match) => [match[1]!, match[2]!]);
+}
+
 // #305：Category 选择器（loader 下发的启用项 + 空 placeholder）与按所选
 // 费率算的合计卡。静态渲染经 actionData 的 values 预选（useState 初值取
 // values.categoryId），选项改动后的联动由浏览器验收覆盖。
@@ -292,23 +329,39 @@ describe("/requester/jobs/new 渲染：Category 选择器与合计卡（#305）"
     expect(html).toContain("Payment Fee");
     expect(html).toContain("NZ$4.56");
     expect(html).toContain("NZ$162.36");
+    // 选了 Category：待计算文案不出现（#3405 的对照分支）。
+    expect(html).not.toContain(SERVICE_FEE_PENDING_EN);
   });
 
-  it("没选 Category 时价格 150：Service Fee 与合计都回落 NZ$0.00 / 按原价，没有支付手续费行", () => {
+  it("没选 Category 时价格 150：Service Fee 与合计行都显示待计算文案，没有 NZ$0.00、合计不是 NZ$150.00、没有支付手续费行（#3405）", () => {
     const html = renderNewJob(true, "en", {
       errors: {},
       values: { price: "150" },
     });
 
-    expect(html).toContain("NZ$0.00");
-    // 没选 Category：支付手续费没有费率可算，合计卡不显示支付手续费行
-    //（合计 = 原价）。按 PriceBreakdown 的行标签 span 断言——价格 help
-    // 提示里也出现 Payment Fee 一词（R5-12，#3021），整页 not.toContain
-    // 会误伤。
-    expect(
-      html.match(/<span class="text-muted-foreground">Payment Fee<\/span>/g) ??
-        [],
-    ).toHaveLength(0);
+    const card = feeCard(html, "Job price");
+    // 恰好三行：Job 价格照旧是金额；Service Fee 与合计显示待计算文案——
+    // 不显示 NZ$0.00（免得被误解为不收服务费，PAY-013），合计也不是只含
+    // Job 价格的 NZ$150.00；支付手续费没有费率可算，整行不渲染。
+    expect(feeRows(card)).toEqual([
+      ["Job price", "NZ$150.00"],
+      ["Service Fee", SERVICE_FEE_PENDING_EN],
+      ["Total due", SERVICE_FEE_PENDING_EN],
+    ]);
+    expect(card).not.toContain("NZ$0.00");
+  });
+
+  it("zh-CN 没选 Category 时价格 150：待计算文案是「选择 Category 后计算」（#3405）", () => {
+    const html = renderNewJob(true, "zh-CN", {
+      errors: {},
+      values: { price: "150" },
+    });
+
+    expect(feeRows(feeCard(html, "工单价格"))).toEqual([
+      ["工单价格", "NZ$150.00"],
+      ["平台服务费", SERVICE_FEE_PENDING_ZH],
+      ["合计应付", SERVICE_FEE_PENDING_ZH],
+    ]);
   });
 
   it("errors.categoryId = required：Category 字段下显示 category.error.required 文案", () => {
@@ -460,6 +513,20 @@ describe("/requester/jobs/new 渲染：确认步骤（#395）", () => {
     // 只以 hidden 字段保留，见下一个用例）。
     expect(html).not.toContain("Confirm and pay");
     expect(html).not.toContain(">Job title<");
+  });
+
+  it("review.categoryId 不在下拉里（篡改或已停用）：Service Fee 与合计行显示待计算文案（#3405）", () => {
+    const html = renderNewJob(true, "en", {
+      review: { ...review, categoryId: "cleaning" },
+    });
+
+    // 与表单页一致（#3405）：categoryId 不在下拉里就没有费率可算，
+    // 不落回 NZ$0.00；Job 价格行照旧是金额。
+    expect(feeRows(feeCard(html, "Job price"))).toEqual([
+      ["Job price", "NZ$30.00"],
+      ["Service Fee", SERVICE_FEE_PENDING_EN],
+      ["Total due", SERVICE_FEE_PENDING_EN],
+    ]);
   });
 
   it("表单值原样放进 hidden 字段", () => {

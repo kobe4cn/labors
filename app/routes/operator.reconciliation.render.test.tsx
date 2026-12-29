@@ -38,8 +38,9 @@ const CLEAN: Reconciliation = {
     byWorker: [{ workerId: "worker-1", ledger: 10_000, expected: 10_000, diff: 0 }],
   },
   paidOut: { ledger: 6_000, expected: 6_000, diff: 0 },
-  // 已赔付给发单方给非零金额：这一行在表格下面单独渲染（#3039）
-  guarantee: { ...ZERO, paidToRequesters: 12_000 },
+  // 已赔付给发单方给非零金额：这一行在表格下面单独渲染（#3039）。两列
+  // 口径（#3403）页面本票还不显示，夹具按全已退成功给出。
+  guarantee: { ...ZERO, paidToRequesters: 12_000, refundedToRequesters: 12_000, pendingToRequesters: 0 },
   recovery: {
     ...ZERO,
     ledger: 500,
@@ -483,7 +484,7 @@ describe("对账页：有差异的组标红", () => {
   it("Guarantee 组自己的差异不为 0：这一组标红，差异金额标红，其余三组不标红", () => {
     const guaranteeOff: Reconciliation = {
       ...CLEAN,
-      guarantee: { ledger: 2_500, expected: 5_000, diff: -2_500, paidToRequesters: 0 },
+      guarantee: { ledger: 2_500, expected: 5_000, diff: -2_500, paidToRequesters: 0, refundedToRequesters: 0, pendingToRequesters: 0 },
     };
 
     const html = render(guaranteeOff);

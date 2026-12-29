@@ -855,6 +855,13 @@
       "when": 1798535821112,
       "tag": "0121_nostalgic_franklin_richards",
       "breakpoints": true
+    },
+    {
+      "idx": 122,
+      "version": "7",
+      "when": 1798541650085,
+      "tag": "0122_audit_log_no_truncate",
+      "breakpoints": true
     }
   ]
 }

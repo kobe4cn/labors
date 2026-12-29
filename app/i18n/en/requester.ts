@@ -231,6 +231,9 @@ export default {
   "requester.postJob.priceGuide.belowPrefix": "This price is ",
   "requester.postJob.priceGuide.belowSuffix":
     "% below the suggested minimum — you can still post at this price.",
+  // 费用预览未选 Category（#3405，PAY-013）：Service Fee 与合计行显示
+  // 待计算文案，不显示 NZ$0.00 免得被误解为不收服务费。
+  "requester.postJob.serviceFeePending": "Calculated after choosing a Category",
   // 发布确认步骤（#395）：汇总金额，价格偏低时二选一。
   "requester.postJob.review.title": "Review your job",
   "requester.postJob.review.belowTitle": "Price below the suggested range",

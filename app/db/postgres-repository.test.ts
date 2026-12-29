@@ -33,7 +33,7 @@ import { createMarketplaceContext } from "../core/marketplace/context";
 import { preconditionOf } from "../core/marketplace/shared";
 import { respondToLatestVariation } from "../core/variation";
 import { createRecoveryActionCommands } from "../core/marketplace/recovery-actions";
-import { RecoveryActionError } from "../core/recovery-actions";
+import { RecoveryActionError, type RecoveryAction } from "../core/recovery-actions";
 import {
   PayoutLineAlreadySettledError,
   recordPayoutBatchResult,
@@ -1618,6 +1618,144 @@ describePg("PostgresRepository 契约", () => {
       expect(await auditCount("identity.approve")).toBe(0);
     });
 
+    // ---- runAudited × processRecovery（#3315，路由写法见 #3282 /
+    // app/routes/operator.recoveries.tsx）：processRecovery 在环境事务里
+    // 取 exclusive("payout") 的事务级锁，处理记录、账本分录与审计行同事务
+    // 提交 / 回滚。----
+
+    const RECOVERY_NOW = new Date("2026-12-08T08:00:00.000Z");
+    const recoveryCommandsOf = (target: PostgresRepository) =>
+      createRecoveryActionCommands(
+        createMarketplaceContext({
+          clock: new FakeClock(RECOVERY_NOW),
+          repo: target,
+          payments: new FakePaymentGateway(),
+          notifier: new FakeNotifier(),
+          photos: new InMemoryPhotoStore(),
+          sms: new FakeSmsSender(),
+        }),
+      );
+    /** 种一笔 Guarantee 赔付欠款（RECOVERY:<w> → GUARANTEE），返回 Worker 与 Operator id。 */
+    const seedRecovery = async (suffix: string, amount: number) => {
+      const worker = await repo.createUser({ phone: `+6421120${suffix}1`, role: "worker" });
+      const operator = await repo.createUser({
+        phone: `+6421120${suffix}2`,
+        role: "operator",
+        operatorPermission: "finance",
+      });
+      await repo.appendLedgerEntry({
+        at: new Date(RECOVERY_NOW.getTime() - 24 * 60 * 60_000),
+        from: `RECOVERY:${worker.id}`,
+        to: "GUARANTEE",
+        amount,
+        memo: "Guarantee refund recovery",
+      });
+      return { workerId: worker.id, operatorId: operator.id };
+    };
+    const writeOffEntries = (r: RecoveryAction): AuditEntry[] => [
+      auditEntry({
+        action: "recovery.writeOff",
+        subject: { type: "user", id: r.workerId },
+        object: { type: "recovery", id: r.id },
+        reason: "Worker left NZ; debt uncollectable",
+      }),
+    ];
+    const recoveryActionRows = async (workerId: string) =>
+      (
+        await pool.query<{ id: string; kind: string; amount: number }>(
+          "SELECT id, kind, amount::int AS amount FROM recovery_actions WHERE worker_id = $1",
+          [workerId],
+        )
+      ).rows;
+    const ledgerCount = async (): Promise<number> =>
+      Number(
+        (await pool.query<{ n: number }>("SELECT count(*)::int AS n FROM ledger_entries"))
+          .rows[0]!.n,
+      );
+
+    it("runAudited 包 processRecovery（核销）：成功时处理记录、账本分录、recovery.writeOff 审计各一条，审计指向这条处理记录", async () => {
+      const { workerId, operatorId } = await seedRecovery("01", 10_000);
+      const ledgerBefore = await ledgerCount();
+
+      const action = await log.runAudited(writeOffEntries, () =>
+        recoveryCommandsOf(repo).processRecovery({
+          workerId,
+          kind: "write_off",
+          amount: "40",
+          reason: "Worker left NZ; debt uncollectable",
+          operatorId,
+        }),
+      );
+
+      expect(await recoveryActionRows(workerId)).toEqual([
+        { id: action.id, kind: "write_off", amount: 4_000 },
+      ]);
+      expect(await ledgerCount()).toBe(ledgerBefore + 1);
+      expect(await auditCount("recovery.writeOff")).toBe(1);
+      const { rows } = await pool.query<{ subject_id: string; object_id: string }>(
+        "SELECT subject_id, object_id FROM audit_log WHERE action = 'recovery.writeOff'",
+      );
+      expect(rows).toEqual([{ subject_id: workerId, object_id: action.id }]);
+    });
+
+    it("runAudited 包 processRecovery：金额超过欠款（core 拒绝）时整体回滚，无处理记录、账本不变、无审计记录", async () => {
+      const { workerId, operatorId } = await seedRecovery("02", 10_000);
+      const ledgerBefore = await ledgerCount();
+
+      await expect(
+        log.runAudited(writeOffEntries, () =>
+          recoveryCommandsOf(repo).processRecovery({
+            workerId,
+            kind: "write_off",
+            amount: "100.01",
+            reason: "Worker left NZ; debt uncollectable",
+            operatorId,
+          }),
+        ),
+      ).rejects.toMatchObject({ code: "exceeds_outstanding" });
+
+      expect(await recoveryActionRows(workerId)).toEqual([]);
+      expect(await ledgerCount()).toBe(ledgerBefore);
+      expect(await auditCount("recovery.writeOff")).toBe(0);
+    });
+
+    it("runAudited 包 processRecovery：处理已写入后审计插入失败（非法动作码），处理记录与账本分录一起回滚、无审计记录", async () => {
+      const { workerId, operatorId } = await seedRecovery("03", 10_000);
+      const ledgerBefore = await ledgerCount();
+      let processed = false;
+
+      await expect(
+        log.runAudited(
+          (r: RecoveryAction) => [
+            auditEntry({
+              action: "not.an.action" as AuditAction,
+              subject: { type: "user", id: r.workerId },
+            }),
+          ],
+          async () => {
+            const action = await recoveryCommandsOf(repo).processRecovery({
+              workerId,
+              kind: "write_off",
+              amount: "40",
+              reason: "Worker left NZ; debt uncollectable",
+              operatorId,
+            });
+            processed = true;
+            return action;
+          },
+        ),
+      ).rejects.toThrow(AuditEntryInvalidError);
+
+      // fn 已成功写入（不是 core 拒绝），之后才被审计失败回滚带走
+      expect(processed).toBe(true);
+      expect(await recoveryActionRows(workerId)).toEqual([]);
+      expect(await ledgerCount()).toBe(ledgerBefore);
+      const { rows } = await pool.query<{ n: number }>(
+        "SELECT count(*)::int AS n FROM audit_log",
+      );
+      expect(rows[0]!.n).toBe(0);
+    });
+
     it("runAudited 里调 exclusive（#3267）：fn 执行，业务写与审计一起提交且同事务", async () => {
       // 另开一条连接试拿同一把锁（会话级 try）：拿到的要在 finally 里放掉。
       // 锁若被拿在池上自动提交的连接里（而不是环境事务的 Db 上），语句一结束
@@ -2126,9 +2264,10 @@ describePg("PostgresRepository 契约", () => {
     await truncateAll(pool);
   });
 
-  // audit_log 只追加（触发器在迁移 0107 手写，不进 snapshot，只能靠用例
-  // 锁住）：UPDATE 与 DELETE 都被拒，报错文本 audit_log is append-only。
-  it("audit_log 只允许插入：改写与移除都被拒绝，报错文本 audit_log is append-only", async () => {
+  // audit_log 只追加（触发器在迁移 0107 / 0122 手写，不进 snapshot，只能
+  // 靠用例锁住）：UPDATE 与 DELETE 被行级触发器拒（AUD-014 后全表清空
+  // 由 0122 的语句级触发器拒），报错文本都是 audit_log is append-only。
+  it("audit_log 只允许插入：改写、移除与全表清空都被拒绝，报错文本 audit_log is append-only", async () => {
     await truncateAll(pool);
     const log = new PostgresAuditLog(pool);
     await log.record([
@@ -2147,6 +2286,10 @@ describePg("PostgresRepository 契约", () => {
     await expect(
       pool.query("DELETE FROM audit_log"),
     ).rejects.toThrow(/audit_log is append-only/);
+    // 行级触发器不拦全表清空（AUD-014），由 0122 的语句级触发器挡住
+    await expect(pool.query("TRUNCATE audit_log")).rejects.toThrow(
+      /audit_log is append-only/,
+    );
     // 触发器拒的是整条语句，记录原样保留
     const after = await pool.query(
       "SELECT actor_kind, actor_user_id, action, subject_type, subject_id FROM audit_log",
@@ -5910,6 +6053,46 @@ describePg("getRating 非法 id / side 不发查询（PG 专属）", () => {
       await expect(
         repo.getRating("missing", "Worker" as RatingSide),
       ).resolves.toBeUndefined();
+      expect(query).not.toHaveBeenCalled();
+    } finally {
+      query.mockRestore();
+    }
+  });
+});
+
+// #3299：getOrganizationNames 的空数组（与整理后全为脏 id 的数组）不发
+// 查询——契约两侧同语义，但「不发查询」只能对 PG 断言（写法同上面的
+// getRating）。
+describePg("getOrganizationNames 不发查询的入参（PG 专属）", () => {
+  let pool: Pool;
+  let repo: PostgresRepository;
+
+  beforeAll(async () => {
+    pool = new Pool({ connectionString: pgTestUrl() });
+    await runMigrations(pool);
+    repo = new PostgresRepository(pool);
+  });
+
+  afterAll(async () => {
+    await pool.end();
+  });
+
+  it("空数组：返回空 Map，pool.query 一次都没调", async () => {
+    const query = vi.spyOn(pool, "query");
+    try {
+      await expect(repo.getOrganizationNames([])).resolves.toEqual(new Map());
+      expect(query).not.toHaveBeenCalled();
+    } finally {
+      query.mockRestore();
+    }
+  });
+
+  it("整理后全为形状非法的 id：返回空 Map，pool.query 一次都没调", async () => {
+    const query = vi.spyOn(pool, "query");
+    try {
+      await expect(
+        repo.getOrganizationNames(["a\u0000b", "", "org／1", "  "]),
+      ).resolves.toEqual(new Map());
       expect(query).not.toHaveBeenCalled();
     } finally {
       query.mockRestore();
@@ -13733,6 +13916,36 @@ describePg("PostgresNotifier（#538）", () => {
         [
           "notification row n-ro-miss: badParams",
           "notification row n-ro-num: badParams",
+        ].sort(),
+      );
+    } finally {
+      error.mockRestore();
+    }
+  });
+
+  // #3313 的无人抢单过期 kind：读回侧与写入侧对称校验，坏行跳过并记
+  // badParams 日志，同批好行照常返回。
+  it("jobExpiredUnclaimed 的坏参数（缺 jobId、jobId 是数字）：跳过坏行并记 badParams 日志，好行照常返回（#3313）", async () => {
+    const notifier = new PostgresNotifier(pool);
+    await notifier.publish("u1", {
+      kind: "jobExpiredUnclaimed",
+      jobId: "job-eu-ok",
+    });
+    await pool.query(
+      `INSERT INTO notifications (id, user_id, kind, params, created_at) VALUES
+        ('n-eu-miss', 'u1', 'jobExpiredUnclaimed', '{}'::jsonb, now()),
+        ('n-eu-num', 'u1', 'jobExpiredUnclaimed', '{"jobId":42}'::jsonb, now())`,
+    );
+
+    const error = vi.spyOn(console, "error").mockImplementation(() => {});
+    try {
+      expect(
+        (await notifier.listFor("u1", { limit: 50 })).map((n) => n.event),
+      ).toEqual([{ kind: "jobExpiredUnclaimed", jobId: "job-eu-ok" }]);
+      expect(error.mock.calls.map((call) => call[0]).sort()).toEqual(
+        [
+          "notification row n-eu-miss: badParams",
+          "notification row n-eu-num: badParams",
         ].sort(),
       );
     } finally {
