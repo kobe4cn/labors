@@ -146,6 +146,9 @@ const zhCN: Record<keyof typeof enNotifications, string> = {
   "notifications.event.warrantyClaimRefused": "工人已拒绝工单「{title}」的返修申请，将由运营处理。",
   "notifications.event.warrantyRepairSubmitted": "工单「{title}」的返修已提交，请确认。",
   "notifications.event.warrantyClaimClosed": "工单「{title}」的返修已确认完成，返修申请已关闭。",
+  // Recovery 已记录（WAR-038，#3328）：发给被记 Recovery 的原 Worker。
+  // 金额不出现（#27 的红线），赔付与 Recovery 的明细在 Assignment 详情页看。
+  "notifications.event.warrantyRecoveryRecorded": "工单「{title}」的质保赔付已由平台先行支付，并为你记了一笔 Recovery，之后会从你的打款中扣回。",
   // 72 小时自动验收（R5-02）：发给发单方一侧。术语照译名表 Job → 工单。
   // 带质保期的插质保到期日（{date}，新西兰当地日，服务端按语言格式化，
   // 写法同 workRightsExpired）；没有质保期的换不带日期的文案。金额、

@@ -16,7 +16,7 @@ const zhCN: Record<keyof typeof enOperatorWarranty, string> = {
   "operator.warranty.metaTitle": "返修申请 · Worko",
   "operator.warranty.title": "返修申请",
   "operator.warranty.description":
-    "等待运营处理的返修申请：原工人拒绝、超时未响应，或已另派工人返修。",
+    "等待运营处理的返修申请：原工人拒绝、超时未响应、已另派工人返修，或 Recovery 追偿已升级。",
   "operator.warranty.column.job": "工单",
   "operator.warranty.column.requester": "发单方",
   "operator.warranty.column.worker": "原工人",
