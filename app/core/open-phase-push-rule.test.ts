@@ -72,8 +72,9 @@ async function setup(options: {
     sms: new FakeSmsSender(),
     dueRules: [
       // 过期规则排最前（与 marketplace.server.ts 的接线一致）：同一轮里
-      // 到期的单先过期，推送规则看到的是最新状态。
-      jobExpiryRule({ repo }),
+      // 到期的单先过期，推送规则看到的是最新状态。过期通知（#3313）本
+      // 文件不断言，单独给一个实例，不混进推送渠道的断言里。
+      jobExpiryRule({ repo, notifier: new FakeNotifier() }),
       // smsAllows、verifiedWorkers 两条规则都透传（与 marketplace.server.ts
       // 的接线一致）：首轮推送归 newJobPushRule，补推归 openPhasePushRule。
       newJobPushRule({
