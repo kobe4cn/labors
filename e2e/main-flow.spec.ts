@@ -12655,16 +12655,21 @@ test.describe.serial("主链路", () => {
     );
     const row = page.locator("tbody tr").filter({ hasText: "Locksmith" });
     await expect(row).toHaveCount(1);
-    await expect(row).toContainText(
-      "Follows global (currently 2.7% + NZ$0.30)",
-    );
+    // #3383 起单元格里只显示短文案「Global · …」，完整整句在 title。
+    await expect(row).toContainText("Global · 2.7% + NZ$0.30");
+    await expect(
+      row.getByTitle("Follows global (currently 2.7% + NZ$0.30)"),
+    ).toHaveCount(1);
     await switchLang(page, "zh-CN", "/operator/categories");
     await expect(
       page.locator("thead th").filter({ hasText: "支付手续费" }),
     ).toHaveCount(1);
     const zhRow = page.locator("tbody tr").filter({ hasText: "开锁 / 换锁" });
     await expect(zhRow).toHaveCount(1);
-    await expect(zhRow).toContainText("跟随全局（当前 2.7% + NZ$0.30）");
+    await expect(zhRow).toContainText("全局 · 2.7% + NZ$0.30");
+    await expect(
+      zhRow.getByTitle("跟随全局（当前 2.7% + NZ$0.30）"),
+    ).toHaveCount(1);
     await switchLang(page, "en", "/operator/categories");
     await expect(page.locator("thead th").filter({ hasText: "Payment Fee" })).toHaveCount(1);
   });
