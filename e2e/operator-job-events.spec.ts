@@ -44,7 +44,9 @@
 // no-show-overturned-display 的号段隔离）。
 import { expect, test, type Browser, type BrowserContext, type Page, type TestInfo } from "@playwright/test";
 
+import { REWORK_WINDOW_MS } from "../app/core/acceptance";
 import { FakeNotifier } from "../app/core/fakes";
+import { assertCents } from "../app/core/money";
 import {
   ABANDONMENT_VARIATION_MEMO,
   ABANDONMENT_VARIATION_PAYMENT_FEE_MEMO,
@@ -898,6 +900,66 @@ test.describe.serial("运营 Job 详情页事件记录：取消（#2824）", () 
     );
   });
 
+  test("general Operator：Grab 前取消、网关退款全部 failed，取消行显示「退款失败」、不写全额退款（中英，#3327）", async ({
+    browser,
+  }) => {
+    // LEDG-005 浏览器验收沉淀：网关 failed 事件只有真实 Stripe webhook
+    // 才会来，写法照 operator-job-ledger 的 #2999——给整单退款的三条分录
+    //（SECURED / FEE / PAYMENT_FEE）各落一笔网关退款与一条 failed 事件。
+    // 都有网关记录，别的文件的 advanceRefunds() 不会再派发它们。
+    const failedJob = await publishE2eJob(
+      REQUESTER_2824_ID,
+      "E2E operator job refund failed cancel job",
+    );
+    await cancelE2eJob(REQUESTER_2824_ID, failedJob.id);
+    const memos = [
+      "Refund Secured Amount",
+      "Refund Service Fee",
+      "Refund Payment Fee",
+    ];
+    const entries = (await repo.listLedgerEntries()).filter(
+      (entry) => entry.jobId === failedJob.id && memos.includes(entry.memo),
+    );
+    expect(entries.map((entry) => entry.amount)).toEqual([12_000, 600, 370]);
+    const paymentIntentId = `pi_e2e3327_${RUN_KEY}`;
+    for (const [index, entry] of entries.entries()) {
+      const refundId = `re_e2e3327_failed_${RUN_KEY}_${index}`;
+      const at = new Date();
+      await repo.recordGatewayRefund({
+        ledgerEntryId: entry.id,
+        jobId: failedJob.id,
+        paymentIntentId,
+        amount: assertCents(entry.amount),
+        reference: refundId,
+        createdAt: at,
+      });
+      await repo.recordGatewayRefundEvent({
+        refundId,
+        paymentIntentId,
+        amount: assertCents(entry.amount),
+        origin: "platform",
+        status: "failed",
+        at,
+      });
+    }
+    await withContext(
+      browser,
+      { viewport: DESKTOP, storageState: operatorState2824 },
+      async (page) => {
+        await expectEventRowsTableBothLangs(page, `/operator/jobs/${failedJob.id}`, {
+          labels: { en: ["Cancelled"], "zh-CN": ["取消"] },
+          persons: { en: ["E2E Requester"], "zh-CN": ["E2E Requester"] },
+          details: {
+            en: ["Refund failed NZ$129.70"],
+            "zh-CN": ["退款失败 NZ$129.70"],
+          },
+        });
+        // 当前是 zh-CN：取消行唯一，不带「全额退款」。
+        await expect(page.getByText("全额退款", { exact: false })).toHaveCount(0);
+      },
+    );
+  });
+
   test("两机型中英截图：两张取消单的事件记录存档，页面不横向溢出", async (
     { browser },
     testInfo,
@@ -1033,6 +1095,9 @@ const WORKER_3024_PHONE = `+64210033${(parseInt(RUN_KEY, 36) % 1_000_000)
   .toString()
   .padStart(6, "0")}`;
 const REWORK_JOB_TITLE_3024 = "E2E operator job dispute rework job";
+/** 一次打回后 48 小时自动转入 Dispute 的单（#3327）：每轮带 RUN_KEY，
+ *  共用库重跑时列表里按标题能唯一找到本轮这一行。 */
+const AUTO_DISPUTE_JOB_TITLE_3327 = `E2E operator job auto dispute ${RUN_KEY}`;
 const VERDICT_JOB_TITLE_3024 = "E2E operator job money verdict job";
 
 /** 场景 ① 的事件表期望：六行（含 #3023 的打回行，相关人是发单方，#3327），
@@ -1258,6 +1323,51 @@ test.describe.serial("运营 Job 详情页事件记录：Dispute 与返修申请
           `/operator/jobs/${reworkJob3024!.id}`,
           REWORK_EVENTS_3024,
         );
+      },
+    );
+  });
+
+  test("general Operator：一次打回后 48 小时自动转入的 Dispute，列表来源列是系统自动，Worker 发起的仍是其他（中英，#3327）", async ({
+    browser,
+  }) => {
+    // 造数：打回一次后把打回时刻挪到 48 小时窗口外，推进一次（不派发
+    // 退款的 marketplace().advanceToNow()，只跑内置到期规则），
+    // autoDisputeDue 把它转成 disputed、raisedBy 为空。
+    const autoJob = await publishE2eJob(REQUESTER_3024_ID, AUTO_DISPUTE_JOB_TITLE_3327);
+    const assignment = await grabAndCheckIn(WORKER_3024_ID, autoJob.id);
+    await submitEvidence(WORKER_3024_ID, assignment.id);
+    await rejectOnce(REQUESTER_3024_ID, assignment.id);
+    const backdated = await pool.query(
+      "update assignments set rejections = jsonb_set(rejections, '{0,rejectedAt}', to_jsonb($2::text)) where id = $1",
+      [assignment.id, new Date(Date.now() - REWORK_WINDOW_MS - 60_000).toISOString()],
+    );
+    expect(backdated.rowCount).toBe(1);
+    await marketplace().advanceToNow();
+    expect((await repo.getAssignment(assignment.id))?.status).toBe("disputed");
+
+    await withContext(
+      browser,
+      { viewport: DESKTOP, storageState: operatorState3024 },
+      async (page) => {
+        const originOf = (title: string) =>
+          page
+            .getByRole("table")
+            .locator("tbody tr")
+            .filter({ hasText: title })
+            .locator("td:nth-child(4)");
+        await page.goto("/operator/disputes");
+        await switchLang(page, "en", "/operator/disputes");
+        await expect(originOf(AUTO_DISPUTE_JOB_TITLE_3327)).toHaveText(
+          "System (auto after 48h)",
+        );
+        // 场景 ① 是 Worker 发起后下了 Rework 的单：来源仍是 Other。
+        await expect(originOf(REWORK_JOB_TITLE_3024)).toHaveText("Other");
+        await switchLang(page, "zh-CN", "/operator/disputes");
+        await page.goto("/operator/disputes");
+        await expect(originOf(AUTO_DISPUTE_JOB_TITLE_3327)).toHaveText(
+          "系统自动（打回 48 小时后）",
+        );
+        await expect(originOf(REWORK_JOB_TITLE_3024)).toHaveText("其他");
       },
     );
   });
