@@ -22,26 +22,56 @@ export function isChinese(lang: Lang): boolean {
   return lang !== "en";
 }
 
+// Intl.DateTimeFormat 实例记忆（#3299 / #3359）：构造实例是每请求可观的
+// 同步 CPU 开销，实例本身无状态、可跨请求安全复用。locale 与选项都随代码
+// 固定、不随请求变化，不是业务数据缓存——多实例约定不受影响（#3359 已
+// 确认）。键必须包含全部影响输出的参数（用途、locale、时区），否则中英文
+// 或 UTC / 奥克兰会串；组合有限（locale × 时区 × 用途），不需要上限。
+const FORMATTERS = new Map<string, Intl.DateTimeFormat>();
+
+function cachedFormatter(
+  kind: string,
+  locale: string,
+  timeZone: string,
+  options: Intl.DateTimeFormatOptions,
+): Intl.DateTimeFormat {
+  // 选项也进键：选项现在由 kind + locale 唯一决定，但日后新增语言或改选项时
+  // 不能靠这个隐含约定（键漏选项会让不同格式串用同一个实例）。
+  const key = `${kind}|${locale}|${timeZone}|${JSON.stringify(options)}`;
+  const hit = FORMATTERS.get(key);
+  if (hit !== undefined) return hit;
+  // timeZone 放在最后：实例用的时区必须与键里的一致。
+  const formatter = new Intl.DateTimeFormat(locale, { ...options, timeZone });
+  FORMATTERS.set(key, formatter);
+  return formatter;
+}
+
+// localDayKey 的 locale 与时区固定，常量实例即可（不走上面的 Map）。
+const DAY_KEY_FORMATTER = new Intl.DateTimeFormat("en-CA", {
+  timeZone: TIME_ZONE,
+  year: "numeric",
+  month: "2-digit",
+  day: "2-digit",
+});
+
 /** 奥克兰本地的年月日（YYYY-MM-DD），用于判断窗口是否同一天。 */
 export function localDayKey(date: Date): string {
-  return new Intl.DateTimeFormat("en-CA", {
-    timeZone: TIME_ZONE,
-    year: "numeric",
-    month: "2-digit",
-    day: "2-digit",
-  }).format(date);
+  return DAY_KEY_FORMATTER.format(date);
 }
 
 /** 时刻的本地时间部分（时间窗口同一天的终点只写这一段）。 */
 function timeFormatOf(lang: Lang): Intl.DateTimeFormat {
-  return new Intl.DateTimeFormat(localeOf(lang), {
-    timeZone: TIME_ZONE,
-    // 中文界面用 24 小时制且补零（09:00）；en-NZ 保持本地习惯的 9:00 am。
-    // 中文显式 hourCycle: "h23"，不依赖 Intl 的默认小时制。
-    hour: isChinese(lang) ? "2-digit" : "numeric",
-    minute: "2-digit",
-    ...(isChinese(lang) ? { hourCycle: "h23" as const } : {}),
-  });
+  const locale = localeOf(lang);
+  // 中文界面用 24 小时制且补零（09:00）；en-NZ 保持本地习惯的 9:00 am。
+  // 中文显式 hourCycle: "h23"，不依赖 Intl 的默认小时制。
+  return cachedFormatter(
+    "time",
+    locale,
+    TIME_ZONE,
+    isChinese(lang)
+      ? { hour: "2-digit", minute: "2-digit", hourCycle: "h23" }
+      : { hour: "numeric", minute: "2-digit" },
+  );
 }
 
 /**
@@ -66,8 +96,7 @@ export function formatTimeWindow(
 /** 年月日的 Intl 选项：formatDateTime 的日期部分与 formatDayKey 共用，
  * 日期样式（「12 Mar 2027」/「2027年3月12日」）两种展示保持一致。 */
 function dayFormatOf(lang: Lang, timeZone: string): Intl.DateTimeFormat {
-  return new Intl.DateTimeFormat(localeOf(lang), {
-    timeZone,
+  return cachedFormatter("day", localeOf(lang), timeZone, {
     year: "numeric",
     month: "short",
     day: "numeric",

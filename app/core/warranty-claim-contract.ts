@@ -129,6 +129,35 @@ export function warrantyClaimStoreContract(
       expect(await store.get("00000000-0000-4000-8000-000000000000")).toBeUndefined();
     });
 
+    it("超时规则的写入（timedOut + closedAt + timedOutAt，#3319）：timedOutAt 读回一致，后续流转不覆盖它", async () => {
+      const claim = await store.insert(newClaim("assignment-1"));
+      // 与 warrantyClaimTimeoutRule 的 patch 同形：状态、closedAt、timedOutAt
+      // 同笔写入。
+      const timedOut = await store.transition(claim.id, ["open"], {
+        status: "timedOut",
+        closedAt: ASSIGNED_AT,
+        timedOutAt: ASSIGNED_AT,
+      });
+      expect(timedOut?.timedOutAt).toEqual(ASSIGNED_AT);
+      expect(await store.get(claim.id)).toMatchObject({
+        status: "timedOut",
+        closedAt: ASSIGNED_AT,
+        timedOutAt: ASSIGNED_AT,
+      });
+      // 之后的流转（另派返修）不带 timedOutAt：已有值不清掉、不被覆盖。
+      await store.assignRepair(
+        claim.id,
+        ["refused", "timedOut"],
+        { status: "reassigned" },
+        newRepair(claim.id, "job-assignment-1", 5_000),
+        { jobId: "job-assignment-1", limit: 10_000 },
+      );
+      expect(await store.get(claim.id)).toMatchObject({
+        status: "reassigned",
+        timedOutAt: ASSIGNED_AT,
+      });
+    });
+
     it("非法形状的 id（含 NUL、斜杠、超长串）返回 undefined，不抛错", async () => {
       expect(await store.get("a\0b")).toBeUndefined();
       expect(await store.get("../x")).toBeUndefined();

@@ -1823,10 +1823,12 @@ function topUpErrorAlertText(
 
 /** 取消确认块的金额是按页面加载时的阶段算的（#784 审查）：提交时阶段
  * 已变（open → grabbed、grabbed → checkedIn 等），金额可能已不同，409
- * 让页面重读（shouldRevalidate），Requester 看到新金额后再确认。 */
-function cancelStaleData() {
+ * 让页面重读（shouldRevalidate），Requester 看到新金额后再确认。
+ * reason 告诉组件落败原因：只有确定是价格变化（阶段没变、价格变了）
+ * 才传 "price" 用价格专用文案，阶段和价格都变时按阶段文案。 */
+function cancelStaleData(reason: "phase" | "price") {
   return data(
-    { conflict: true, intent: "cancelStale" as const },
+    { conflict: true, intent: "cancelStale" as const, reason },
     { status: 409 },
   );
 }
@@ -2196,7 +2198,7 @@ export async function action({ request, params }: Route.ActionArgs) {
     //（非页面调用方）时按当前状态结算，Core 自己判断能否取消。
     const expectedPhase = form.get("cancelPhase");
     if (expectedPhase !== null && expectedPhase !== row.status) {
-      return cancelStaleData();
+      return cancelStaleData("phase");
     }
     // 页面还带回确认时的价格：先后执行的「降价 + 取消」两个请求都能
     // 成功，取消会按新价退款，确认框按旧价显示的金额与实际不符
@@ -2204,7 +2206,7 @@ export async function action({ request, params }: Route.ActionArgs) {
     //（非页面调用方）不强制，Core 自己按当前价结算。
     const expectedPrice = form.get("cancelPrice");
     if (expectedPrice !== null && expectedPrice !== String(job.price)) {
-      return cancelStaleData();
+      return cancelStaleData("price");
     }
     try {
       // 整单退款只在 Core 里记账（#11 人的决定；网关退款留给 #24）。
@@ -2245,7 +2247,12 @@ export async function action({ request, params }: Route.ActionArgs) {
         (latestJob.status !== job.status ||
           latestJob.price !== job.price)
       ) {
-        return cancelStaleData();
+        // 阶段没变、只有价格变时是价格落败（#3324），其余按阶段文案。
+        return cancelStaleData(
+          latestJob.status === job.status && latestJob.price !== job.price
+            ? "price"
+            : "phase",
+        );
       }
       throw error;
     }
@@ -3517,7 +3524,15 @@ export default function RequesterJobDetailPage() {
     } else if (actionData.intent === "rate") {
       conflictText = t(lang, "requester.jobDetail.rating.conflict");
     } else if (actionData.intent === "cancelStale") {
-      conflictText = t(lang, "requester.jobDetail.cancelJob.stale");
+      // 价格变化导致的落败（#3203、#3324）用专用文案：提示金额可能已变，
+      // 别和阶段变化的「工人的状态有变化」混在一起。reason 按键运行时
+      // 读（useActionData 的合并类型排不出 reason，同 claimConflictReason）。
+      const staleReason: unknown =
+        "reason" in actionData ? actionData.reason : undefined;
+      conflictText =
+        staleReason === "price"
+          ? t(lang, "requester.jobDetail.cancelJob.priceStale")
+          : t(lang, "requester.jobDetail.cancelJob.stale");
     } else if (actionData.intent === "escalate") {
       conflictText = t(lang, "requester.jobDetail.dispute.escalateConflict");
     } else if (actionData.intent === "reject") {

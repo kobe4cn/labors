@@ -1,4 +1,4 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 
 import {
   NZ_SUBURB_CENTROIDS,
@@ -439,5 +439,127 @@ describe("listSuburbsForCity × 恶意输入用例集（city 参数）", () => {
 
   it.each(nonStrings)("$label：一律返回空列表，不抛错", ({ value }) => {
     expect(listSuburbsForCity(value)).toEqual([]);
+  });
+});
+
+// #3359：lookupSuburb 的查表记忆。记忆与不记忆按设计结果完全一致，这些
+// 用例锁住的是改坏时的行为回归：返回共享对象、键不唯一、跨过上限后出错。
+describe("lookupSuburb 查表记忆（#3359）", () => {
+  it("同一入参调用两次：结果相等但不是同一个对象，每次都是新副本", () => {
+    const first = lookupSuburb("Ōtāhuhu", "Auckland");
+    const second = lookupSuburb("Ōtāhuhu", "Auckland");
+    expect(first).toEqual({ lat: OTAHUHU.lat, lng: OTAHUHU.lng });
+    expect(second).toEqual(first);
+    expect(second).not.toBe(first);
+  });
+
+  it("调用方修改返回值不污染记忆：之后的查表结果仍是表里的值", () => {
+    const first = lookupSuburb("Mount Eden", "Auckland")!;
+    const expected = { ...first };
+    first.lat = 0;
+    first.lng = 0;
+    expect(lookupSuburb("Mount Eden", "Auckland")).toEqual(expected);
+  });
+
+  it("查不到的输入（含非字符串）重复调用仍返回 undefined，不抛错", () => {
+    expect(lookupSuburb("Atlantis", "Auckland")).toBeUndefined();
+    expect(lookupSuburb("Atlantis", "Auckland")).toBeUndefined();
+    expect(lookupSuburb(42, "Auckland")).toBeUndefined();
+    expect(lookupSuburb(undefined, null)).toBeUndefined();
+  });
+});
+
+// 记忆后与不记忆的模块实例（vi.resetModules 后重载，记忆为空）逐条对比：
+// 样例覆盖全表、归一化变体、查不到与恶意输入（含带 NUL 的键——带 NUL 的
+// 输入不进记忆、照常现算）。
+describe("lookupSuburb 记忆后结果与不记忆一致（#3359）", () => {
+  it("全部样例逐一对比，含 undefined 与带 NUL 的输入", async () => {
+    const oban = NZ_SUBURB_CENTROIDS.find((entry) =>
+      entry.suburb.includes("Oban"),
+    )!;
+    const variants: ReadonlyArray<readonly [unknown, unknown]> = [
+      ["Otahuhu", "Auckland"],
+      ["  ōtāhuhu ", " auckland "],
+      ["MOUNT EDEN", "AUCKLAND"],
+      ["Mt Eden", "Auckland"],
+      ["Mt. Eden", "Auckland"],
+      ["Mt Wellington", "Auckland"],
+      ["Mt Maunganui", "Tauranga"],
+      ["Mount Maunganui", "Tauranga"],
+      ["Petone", "Wellington"],
+      ["Petone", "Wellington Region"],
+      ["Rolleston", "Christchurch"],
+      ["Rolleston", "Canterbury"],
+      ["Rolleston", "Auckland"],
+      ["Takanini", "Christchurch"],
+      ["Ōtāhuhu", "Wellington"],
+      ["Frankton", "Wellington"],
+      ["Frankton", "Hamilton"],
+      ["Frankton", "Queenstown"],
+      ["St Heliers", "Auckland"],
+      ["St Clair", "Dunedin"],
+      ["Saint Johns", "Auckland"],
+      ["St Arnaud", "Tasman"],
+      ["Havelock North", "Hawkes Bay"],
+      ["Havelock North", "Hawke’s Bay"],
+      ["Oban", oban.city],
+      ["Atlantis", "Auckland"],
+      ["Ōtāhuhu East", "Auckland"],
+      ["Hamilton Central", "Hamilton"],
+      ["Te Uri", "Dannevirke"],
+      ["", ""],
+      ["", "Auckland"],
+      ["Ōtāhuhu", ""],
+      ["   ", "Auckland"],
+      [undefined, "Auckland"],
+      ["Ōtāhuhu", null],
+      [42, "Auckland"],
+      [{}, "Auckland"],
+      ["\u0000", "Auckland"],
+      ["Ōtāhuhu\u0000", "Auckland"],
+      ["X\u0000Y", "C"],
+      ["X", "Y\u0000C"],
+      // 超过 100 字符的输入不进记忆（照常现算）：句点会被归一化去掉，
+      // 超长串仍能命中表里的规范名，结果必须与不记忆一致。
+      ["Ōtāhuhu" + ".".repeat(200), "Auckland"],
+      ["Ōtāhuhu", "Auckland" + ".".repeat(200)],
+    ];
+    const samples: ReadonlyArray<readonly [unknown, unknown]> = [
+      ...NZ_SUBURB_CENTROIDS.map(
+        (entry) => [entry.suburb, entry.city] as const,
+      ),
+      ...variants,
+    ];
+    // 先把主实例的记忆填上，再与刚重载、记忆为空的新实例逐条对比。
+    const memoized = samples.map(([suburb, city]) =>
+      lookupSuburb(suburb, city),
+    );
+    vi.resetModules();
+    const { lookupSuburb: fresh } = await import("./nz-suburbs");
+    for (const [index, [suburb, city]] of samples.entries()) {
+      expect(
+        fresh(suburb, city),
+        `${String(suburb)} × ${String(city)}（第 ${index} 条）`,
+      ).toEqual(memoized[index]);
+    }
+  });
+});
+
+// 上限 5 万（#3359）：到上限后不再新增条目、照常现算。上限本身从外部
+// 不可观测（记忆与不记忆按设计结果一致），这里锁住的是跨过上限的写入
+// 路径不抛错、之后的查表结果仍与表一致。
+describe("lookupSuburb 记忆上限（#3359）", () => {
+  it("填满 5 万条后继续查表：不抛错，结果仍与表一致", () => {
+    for (let index = 0; index <= 50_000; index++) {
+      expect(
+        lookupSuburb(`__cap-probe-${index}__`, "__none__"),
+      ).toBeUndefined();
+    }
+    // 到上限后新输入不再记忆（现算）：结果必须仍与表一致。
+    const probe = NZ_SUBURB_CENTROIDS[0]!;
+    expect(lookupSuburb(`${probe.suburb}  `, probe.city)).toEqual({
+      lat: probe.lat,
+      lng: probe.lng,
+    });
   });
 });

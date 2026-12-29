@@ -167,6 +167,12 @@ test("No-show 申诉：Worker 详情页提交 → 「申诉处理中」→ Opera
   await expect(
     row.getByRole("cell", { name: "No-show appeal", exact: true }),
   ).toBeVisible();
+  // Stage 列（#3319）：表头第一列是 Stage，这一行的 Stage 单元格是
+  // 「No-show」，不再是验收阶段的「Acceptance」。
+  await expect(page.getByRole("columnheader").first()).toHaveText("Stage");
+  const stageCell = row.getByRole("cell").first();
+  await expect(stageCell).toHaveText("No-show");
+  await expect(stageCell).not.toHaveText("Acceptance");
   await expect(row.getByRole("link", { name: JOB_TITLE })).toHaveAttribute(
     "href",
     `/operator/disputes/${assignment.id}`,

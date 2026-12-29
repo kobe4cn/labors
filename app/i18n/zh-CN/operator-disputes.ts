@@ -12,6 +12,9 @@ const zhCN: Record<keyof typeof enOperatorDisputes, string> = {
     "等待运营裁决的工单、返工还没走完的工单，以及未结案的质保期 Dispute。",
   "operator.disputes.column.phase": "阶段",
   "operator.disputes.phase.acceptance": "验收",
+  // No-show 申诉行专属阶段名（#3319）：挂在验收阶段但 Stage 列不再显示
+  // 「验收」；No-show 按 GLOSSARY 保留英文（同 origin.noShow）。
+  "operator.disputes.phase.noShow": "No-show",
   "operator.disputes.phase.warranty": "质保期",
   "operator.disputes.column.job": "工单",
   "operator.disputes.column.status": "状态",

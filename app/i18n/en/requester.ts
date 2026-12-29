@@ -556,6 +556,10 @@ export default {
   // 取消确认时阶段或价格已变（#784 审查、#3200）：页面已重读，按新金额再确认。
   "requester.jobDetail.cancelJob.stale":
     "The job's status or price has changed since you opened this page, so the amounts may be different. Check the updated amounts and confirm again.",
+  // Price-change losing (cancellation racing a price change, #3203, #3324):
+  // its own copy, distinct from stale.
+  "requester.jobDetail.cancelJob.priceStale":
+    "The price has changed, so the cancellation amounts may be different. Check the updated amounts and confirm again.",
   "requester.jobDetail.editConflict":
     "This job's status has changed, so it can't be changed or cancelled here. Refresh to see the latest status.",
   // 待批准 / 已回应的 Variation 区（#602）：追加金额与追加 Service Fee

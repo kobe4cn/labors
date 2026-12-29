@@ -570,6 +570,11 @@ function assignmentFromRow(row: AssignmentRow): Assignment {
     assignment.acceptanceReminderAttempts = row.acceptanceReminderAttempts;
   }
   if (row.acceptedAt !== null) assignment.acceptedAt = row.acceptedAt;
+  // 验收方式与重新放出时刻（#3318）：旧数据 NULL 不放键
+  if (row.acceptanceMethod !== null) {
+    assignment.acceptanceMethod = row.acceptanceMethod;
+  }
+  if (row.reopenedAt !== null) assignment.reopenedAt = row.reopenedAt;
   // Abandonment（#629）的时刻：旧数据 NULL 不放键
   if (row.abandonedAt !== null) assignment.abandonedAt = row.abandonedAt;
   if (row.noShowAt !== null) assignment.noShowAt = row.noShowAt;
@@ -2809,6 +2814,10 @@ export class PostgresRepository implements Repository {
         // 验收提醒轮数（#1533）：不带时写 0（整体覆盖语义，同上）
         acceptanceReminderAttempts: next.acceptanceReminderAttempts ?? 0,
         acceptedAt: next.acceptedAt ?? null,
+        // 验收方式与重新放出时刻（#3318）：不带时写 NULL（整体覆盖
+        // 语义，同上；acceptance 写方式，重新放出写时刻）
+        acceptanceMethod: next.acceptanceMethod ?? null,
+        reopenedAt: next.reopenedAt ?? null,
         // Abandonment（#629）：不带时写 NULL（整体覆盖语义，同上）
         abandonedAt: next.abandonedAt ?? null,
         // No-show（#2546）：不带时写 NULL（整体覆盖语义，同上）
@@ -6017,6 +6026,21 @@ export class PostgresRepository implements Repository {
         ),
       );
     return rows.length === 0 ? undefined : rows[0].kind;
+  }
+
+  async listRequesterMarksForWorker(
+    workerId: string,
+  ): Promise<Map<string, RequesterMarkKind>> {
+    // 形状不合法的 id 不用查库（写法同 getRequesterMark #325）。
+    if (!isPlausibleUserId(workerId)) return new Map();
+    const rows = await this.db
+      .select({
+        ownerId: schema.requesterWorkerMarks.ownerId,
+        kind: schema.requesterWorkerMarks.kind,
+      })
+      .from(schema.requesterWorkerMarks)
+      .where(eq(schema.requesterWorkerMarks.workerId, workerId));
+    return new Map(rows.map((r) => [r.ownerId, r.kind]));
   }
 
   async listRequesterMarks(ownerId: string): Promise<RequesterMark[]> {

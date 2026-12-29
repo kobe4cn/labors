@@ -137,6 +137,10 @@ export interface OpenPhaseRepository {
     ownerId: string,
     workerId: string,
   ): Promise<RequesterMarkKind | undefined>;
+  /** 该 Worker 被各 owner 标的全部标记（#3299）：ownerId → kind，一条查询；没有标记的 owner 不在 Map 里。workerId 形状不合法返回空 Map。 */
+  listRequesterMarksForWorker(
+    workerId: string,
+  ): Promise<Map<string, RequesterMarkKind>>;
   /** ownerId 名下的全部标记，按 workerId 升序。 */
   listRequesterMarks(ownerId: string): Promise<RequesterMark[]>;
   /** 删掉一条标记（没有标记时是 no-op）。 */
