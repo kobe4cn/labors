@@ -269,6 +269,10 @@ test("Operator 看证件照 / 自拍、财务看批次明细明文账号 → 审
         .filter({ hasText: "Identity photo viewed" })
         .filter({ hasText: verificationObjectText }),
     ).toHaveCount(photoRowCount);
+    await fullPageScreenshot(
+      general,
+      "test-results/3333-audit-identity-after-reopen.png",
+    );
 
     // (b) 财务：侧栏「Payouts & reconciliation」→ 批次链接进明细页。
     const finance = await financeContext.newPage();
