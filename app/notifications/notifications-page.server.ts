@@ -110,6 +110,9 @@ function jobIdForTitle(event: NotificationEvent): string | undefined {
     case "warrantyClaimResponded":
     case "warrantyRepairSubmitted":
     case "warrantyClaimClosed":
+    // Recovery 已记录（WAR-038，#3328）：文案只插 Job 标题，赔付金额
+    // 不进通知（#27）。
+    case "warrantyRecoveryRecorded":
       return event.jobId;
     case "autoGrabbed":
       // 自动抢到（#1951）的文案插 Job 标题（loadNotificationsPage 已把
@@ -224,6 +227,8 @@ function textFor(
     case "warrantyClaimResponded":
     case "warrantyRepairSubmitted":
     case "warrantyClaimClosed":
+    // Recovery 已记录（WAR-038，#3328）：同样只插 Job 标题。
+    case "warrantyRecoveryRecorded":
       return template
         .split("{title}")
         .join(titles.get(event.jobId) ?? event.jobId);

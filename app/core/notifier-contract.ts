@@ -517,6 +517,25 @@ export function notifierContract(
           assignedRepair: true,
         },
       },
+      // Recovery 已记录（WAR-038，#3328）：只留三个 id，金额一概不落库
+      //（#27 的红线，通知不写赔付金额）。
+      {
+        kind: "warrantyRecoveryRecorded",
+        event: {
+          kind: "warrantyRecoveryRecorded",
+          jobId: "job-wc11",
+          assignmentId: "a-wc11",
+          claimId: "claim-wc11",
+          amount: "80.00",
+          phone: "0210000002",
+        },
+        expected: {
+          kind: "warrantyRecoveryRecorded",
+          jobId: "job-wc11",
+          assignmentId: "a-wc11",
+          claimId: "claim-wc11",
+        },
+      },
       // 退款已原路退回（#2885，#2826 拆 1/3）：只带 jobId，退款金额
       // 不进通知（详情页已有金额与状态，#27 的红线）。发出事件的退款
       // 派发规则由 #2826 的下一片接上，本票只做存取、文案与跳转。
@@ -817,6 +836,28 @@ export function notifierContract(
           claimId: "claim-wc10",
           assignedRepair: 1,
         },
+      },
+      // Recovery 已记录（WAR-038，#3328）：缺任一 id、id 不是字符串
+      // 都被拒、不落库（读回侧对应坏行跳过）。
+      {
+        kind: "warrantyRecoveryRecorded",
+        label: "缺 jobId",
+        event: { kind: "warrantyRecoveryRecorded", assignmentId: "a-wc12", claimId: "claim-wc12" },
+      },
+      {
+        kind: "warrantyRecoveryRecorded",
+        label: "缺 assignmentId",
+        event: { kind: "warrantyRecoveryRecorded", jobId: "job-wc12", claimId: "claim-wc12" },
+      },
+      {
+        kind: "warrantyRecoveryRecorded",
+        label: "缺 claimId",
+        event: { kind: "warrantyRecoveryRecorded", jobId: "job-wc12", assignmentId: "a-wc12" },
+      },
+      {
+        kind: "warrantyRecoveryRecorded",
+        label: "claimId 是数字",
+        event: { kind: "warrantyRecoveryRecorded", jobId: "job-wc12", assignmentId: "a-wc12", claimId: 7 },
       },
       // 退款已原路退回（#2885，#2826 拆 1/3）：缺 jobId、jobId 不是
       // 字符串都被拒、不落库（读回侧对应坏行跳过）。

@@ -156,6 +156,15 @@ export type NotificationEvent =
       claimId: string;
       assignedRepair: boolean;
     }
+  // 质保 Recovery 已记录（WAR-038，#3328）：Guarantee 赔付并为原 Worker
+  // 记 Recovery 后发给原 Worker。只带三个 id（#27 的红线），金额一概
+  // 不进事件——通知不写赔付金额；详情在工单页看。
+  | {
+      kind: "warrantyRecoveryRecorded";
+      jobId: string;
+      assignmentId: string;
+      claimId: string;
+    }
   // 72 小时自动验收（R5-02）：发给发单方一侧（recipientsFor），Worker
   // 的 jobAccepted 不变；手动验收不发这条。只带 jobId、assignmentId 与
   // 质保到期日（warrantyEndsOn，NZ 本地日 dayKey，与 workRightsExpired
@@ -531,6 +540,19 @@ export function pickNotificationEvent(
           "assignedRepair",
           event.assignedRepair,
         ),
+      };
+    case "warrantyRecoveryRecorded":
+      // Recovery 已记录（WAR-038，#3328）：只留三个 id，金额等多余字段
+      // 丢弃、不落库（#27 的红线）。
+      return {
+        kind: event.kind,
+        jobId: requireString(event.kind, "jobId", event.jobId),
+        assignmentId: requireString(
+          event.kind,
+          "assignmentId",
+          event.assignmentId,
+        ),
+        claimId: requireString(event.kind, "claimId", event.claimId),
       };
     case "jobAutoAcceptedRequester":
       // 自动验收（R5-02）：warrantyEndsOn 是 NZ 本地日 dayKey 或 null

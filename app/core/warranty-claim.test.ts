@@ -4242,4 +4242,128 @@ describe("Warranty Claim 四步的站内通知（#2823 拆 2/3）", () => {
     expect(closed.status).toBe("closed");
     expect(await claims.listPending()).toEqual([]);
   });
+
+  it("直接 guarantee（WAR-038，#3328）：原 Worker 收恰好一条 warrantyRecoveryRecorded，事件不带金额", async () => {
+    const ctx = await refusedClaim();
+    const { claims, notifier, raised, clock } = ctx;
+    // 前置的 raise / refuse 两条照旧，guarantee 之前没有别的通知
+    const afterRefuse = sent(notifier);
+    expect(afterRefuse).toHaveLength(2);
+
+    clock.advance(60_000);
+    await claims.guarantee("operator-1", raised.id, "80.00");
+
+    expect(sent(notifier)).toEqual([
+      ...afterRefuse,
+      {
+        userId: "w1",
+        event: {
+          kind: "warrantyRecoveryRecorded",
+          jobId: raised.jobId,
+          assignmentId: raised.assignmentId,
+          claimId: raised.id,
+        },
+      },
+    ]);
+    // 金额不进事件（#27 的红线）：整组 toEqual 已锁形状，这里显式再断一次
+    const recovery = sent(notifier).at(-1);
+    assert(recovery !== undefined);
+    expect("amount" in recovery.event).toBe(false);
+  });
+
+  it("财务确认 refund 裁决（WAR-038，#3328）：原 Worker 收恰好一条 warrantyRecoveryRecorded；发起 Dispute、提交裁决都不发", async () => {
+    const ctx = await refusedClaim();
+    const { claims, notifier, raised, clock } = ctx;
+    await claims.raiseDispute("r1", raised.id, {
+      statement: { text: "Refused but the tap still leaks.", lang: "en" },
+      photos: [],
+    });
+    const submitted = await claims.submitDisputeVerdict(
+      "operator-1",
+      raised.id,
+      { kind: "refund", amount: "80.00" },
+    );
+    // Recovery 还没记：Dispute 两步不发通知
+    expect(sent(notifier)).toHaveLength(2);
+    const submittedAt = submitted.submittedAt;
+    if (submittedAt === undefined) {
+      throw new Error("setup: verdict not submitted");
+    }
+
+    clock.advance(60_000);
+    await claims.confirmDisputeVerdict("operator-2", raised.id, submittedAt);
+
+    expect(sent(notifier)).toEqual([
+      {
+        userId: "w1",
+        event: {
+          kind: "warrantyClaimRaised",
+          jobId: raised.jobId,
+          assignmentId: raised.assignmentId,
+          claimId: raised.id,
+        },
+      },
+      {
+        userId: "r1",
+        event: {
+          kind: "warrantyClaimResponded",
+          jobId: raised.jobId,
+          claimId: raised.id,
+          accepted: false,
+        },
+      },
+      {
+        userId: "w1",
+        event: {
+          kind: "warrantyRecoveryRecorded",
+          jobId: raised.jobId,
+          assignmentId: raised.assignmentId,
+          claimId: raised.id,
+        },
+      },
+    ]);
+  });
+
+  it("财务确认驳回裁决（驳回结案，没有 Recovery）：不发 warrantyRecoveryRecorded（WAR-038，#3328）", async () => {
+    const ctx = await refusedClaim();
+    const { claims, notifier, raised, clock } = ctx;
+    await claims.raiseDispute("r1", raised.id, {
+      statement: { text: "Refused but the tap still leaks.", lang: "en" },
+      photos: [],
+    });
+    const submitted = await claims.submitDisputeVerdict(
+      "operator-1",
+      raised.id,
+      { kind: "reject" },
+    );
+    const submittedAt = submitted.submittedAt;
+    if (submittedAt === undefined) {
+      throw new Error("setup: verdict not submitted");
+    }
+
+    clock.advance(60_000);
+    await claims.confirmDisputeVerdict("operator-2", raised.id, submittedAt);
+
+    // 确认驳回只留痕：通知停在 raise / refuse 的两条，没有 Recovery 一条
+    expect(sent(notifier)).toEqual([
+      {
+        userId: "w1",
+        event: {
+          kind: "warrantyClaimRaised",
+          jobId: raised.jobId,
+          assignmentId: raised.assignmentId,
+          claimId: raised.id,
+        },
+      },
+      {
+        userId: "r1",
+        event: {
+          kind: "warrantyClaimResponded",
+          jobId: raised.jobId,
+          claimId: raised.id,
+          accepted: false,
+        },
+      },
+    ]);
+  });
 });

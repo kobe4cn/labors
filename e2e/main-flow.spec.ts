@@ -26596,6 +26596,48 @@ test.describe.serial("主链路", () => {
     ).toBeVisible();
   });
 
+  // WAR-035（#3328，票面 Browser check 3）：recoveryEscalated 的 Claim 进
+  // 运营质保队列的默认「Pending」视图，状态列「Recovery of the refund
+  // escalated」。现建一个 Worker，直插一张 recoveryEscalated 的 Claim
+  //（写法照下面 #1690 的用例，Claim id 不撞）；不写账本，不影响后面 Payout
+  // 的金额断言。复用 operatorPage，单跑时落在 /login 才补登录。
+  test("运营质保队列默认 Pending 视图包含 recoveryEscalated 的 Claim，状态列「Recovery of the refund escalated」（#3328）", async () => {
+    const worker = await repo.createUser({
+      phone: "+64210033281",
+      role: "worker",
+    });
+    const jobTitle = "E2E recovery escalated claim job";
+    const job = await publishE2eJob("requester-1", jobTitle);
+    const assignment = await grabAndCheckIn(worker.id, job.id);
+    await pool.query(
+      `insert into warranty_claims
+         (id, assignment_id, job_id, requester_id, worker_id, description,
+          status, raised_at)
+       values
+         ('e2e-wc-escalated-3328', $1, $2, 'requester-1', $3,
+          '{"text":"Recovery escalated","lang":"en"}'::jsonb,
+          'recoveryEscalated', now())`,
+      [assignment.id, job.id, worker.id],
+    );
+
+    const page = operatorPage!;
+    await page.goto("/operator/warranty-claims");
+    if (new URL(page.url()).pathname === "/login") {
+      await login(page, "+64210000004", "/operator/warranty-claims");
+    }
+    await expect(page).toHaveURL(/\/operator\/warranty-claims$/);
+    // 默认视图是 Pending（没有 ?view=all）。
+    await expect(
+      page.getByRole("link", { name: "Pending", exact: true }),
+    ).toHaveAttribute("aria-current", "page");
+
+    const row = page.locator("table tbody tr").filter({ hasText: jobTitle });
+    await expect(row).toHaveCount(1);
+    await expect(row.locator("td").nth(3)).toHaveText(
+      "Recovery of the refund escalated",
+    );
+  });
+
   // #1690（#1536 2/3，票面 Browser check 的沉淀）：质保队列与 Claim 详情
   // 页的名字改用共用 helper，按 displayName → 种子预置名 → 用户 id 取，不再
   // 显示「Unknown user」。现建一个非种子 Requester（没有显示名，id 是
@@ -28786,6 +28828,45 @@ test.describe.serial("主链路", () => {
       "Platform",
       "—",
     ]);
+
+    // 5. WAR-038（#3328，票面 Browser check 1、2）：财务确认退款裁决记了
+    //    Recovery 之后，原 Worker 的通知页恰好一条 Recovery 通知（服务端
+    //    真实 notifier 写库），不带 NZ$ 金额（#27）；zh-CN 文案齐全；点它
+    //    进入这张 Assignment 的详情页。
+    const recoveryNotice = `The platform paid a warranty refund for job "${jobTitle}" and recorded a Recovery against you; it will be deducted from your future payouts.`;
+    const workerContext = await browser.newContext({
+      baseURL: process.env.E2E_BASE_URL,
+    });
+    try {
+      const worker = await workerContext.newPage();
+      await login(worker, "+64210000221", "/worker/notifications");
+      await expect(worker).toHaveURL(/\/worker\/notifications$/);
+      const noticeRows = worker
+        .locator("ul li")
+        .filter({ hasText: "recorded a Recovery against you" });
+      await expect(noticeRows).toHaveCount(1);
+      await expect(noticeRows).toContainText(recoveryNotice);
+      await expect(noticeRows).not.toContainText("NZ$");
+
+      await switchLang(worker, "zh-CN", "/worker/notifications");
+      const zhRow = worker.locator("ul li").filter({
+        hasText: `工单「${jobTitle}」的质保赔付已由平台先行支付，并为你记了一笔 Recovery，之后会从你的打款中扣回。`,
+      });
+      await expect(zhRow).toHaveCount(1);
+      await expect(zhRow).not.toContainText("NZ$");
+      await switchLang(worker, "en", "/worker/notifications");
+      await expect(noticeRows).toHaveCount(1);
+
+      await noticeRows.getByRole("button").click();
+      await expect(worker).toHaveURL(
+        new RegExp(`/worker/assignments/${assignment.id}$`),
+      );
+      await expect(
+        worker.getByRole("heading", { level: 1 }).filter({ hasText: jobTitle }),
+      ).toBeVisible();
+    } finally {
+      await workerContext.close();
+    }
   });
 
   // 质保期 Dispute 3b（#2026，#1336 拆 2/3，票面 Browser check 的沉淀）：
