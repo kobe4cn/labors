@@ -188,7 +188,11 @@ import {
 } from "../requester/payment-return";
 import { usePaymentReturnPolling } from "../requester/payment-return-poller";
 import { getServerContentTranslator } from "../translate/translator.server";
-import { MachineTranslatedMark, TranslatedText } from "../ui/translated-text";
+import {
+  MachineTranslatedMark,
+  TranslatedText,
+  TranslatedTitleOriginal,
+} from "../ui/translated-text";
 import { Alert } from "../ui/alert";
 import { Button } from "../ui/button";
 import { Card } from "../ui/card";
@@ -3645,7 +3649,8 @@ export default function RequesterJobDetailPage() {
         title={
           <span className="flex flex-wrap items-center gap-3">
             {/* 标题只放译文纯文本：TranslatedText 是块级元素进不了
-                PageHeader 的 h1，原文收进描述区的 <details>（#807）。 */}
+                PageHeader 的 h1，原标题收进标题下方的「Show original」
+                展开区（#807、#3373）。 */}
             {translatedTitle ?? title}
             {/* 标题是机翻内容时同样加标记（#3303，JOB-052）：写法同
                 Worker 详情页标题下方的标记，全站样式一致；译文为空串按
@@ -3684,6 +3689,14 @@ export default function RequesterJobDetailPage() {
             </Button>
           </div>
         }
+      />
+      {/* 标题的原文（#3373）：机翻标记只属于标题字段，原标题由标题
+          下方自己的「Show original」展开；描述字段的标记与展开区由
+          TranslatedText 按描述自身判断，两者互不影响。 */}
+      <TranslatedTitleOriginal
+        lang={lang}
+        translatedTitle={translatedTitle}
+        original={title}
       />
       {/* 时间窗口单独成块（#159）：不再挂在「工单描述」标题下面，
           免得被当成描述的一部分；写法同 Worker 详情页的时间窗口 Card。
@@ -3735,15 +3748,15 @@ export default function RequesterJobDetailPage() {
         <h2 className="text-base font-semibold">
           {t(lang, "requester.jobDetail.descriptionTitle")}
         </h2>
-        {/* 描述与标题的原文收进 <details>（#807）：用户内容保存原文，
-            界面上始终可以查看原文（#5）。originalTitle 只在标题有译文时
-            才传（translatedTitle 为 undefined 时不显示空的原标题行）。 */}
+        {/* 描述的原文收进 <details>（#807）：用户内容保存原文，界面上
+            始终可以查看原文（#5）。标记与展开按描述字段自身判断（#3373）：
+            描述没有译文时只显示原文，不挂标题的标记；原标题在标题下方
+            的 TranslatedTitleOriginal 里。 */}
         <div className="mt-3 text-sm">
           <TranslatedText
             lang={lang}
             original={description.text}
             translated={translatedDescription}
-            originalTitle={translatedTitle ? title : undefined}
           />
         </div>
       </Card>
