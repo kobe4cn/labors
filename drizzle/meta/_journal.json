@@ -841,6 +841,13 @@
       "when": 1798525003625,
       "tag": "0119_hot_blizzard",
       "breakpoints": true
+    },
+    {
+      "idx": 120,
+      "version": "7",
+      "when": 1798528441647,
+      "tag": "0120_cold_jazinda",
+      "breakpoints": true
     }
   ]
 }
