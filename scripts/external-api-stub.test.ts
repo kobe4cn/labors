@@ -529,6 +529,102 @@ describe("外部服务桩：routeStripePaymentIntents 注册的 PaymentIntent �
   });
 });
 
+describe("外部服务桩：登记创建 PaymentIntent 持续限流的金额（#3510）", () => {
+  /** 控制路由 POST /__stub/stripe-rate-limited-amounts 的原始请求体。 */
+  function registerRateLimitedAmount(body: string): Promise<Response> {
+    return request("POST", "/__stub/stripe-rate-limited-amounts", body);
+  }
+
+  /** 创建请求体：351.07 → 35107 分（e2e 用的不常见价格）。 */
+  const limitedForm =
+    "amount=35107&currency=nzd&transfer_group=job-rl&metadata[jobId]=job-rl";
+
+  it("登记金额后 POST /v1/payment_intents 一律回 429 rate_limit_error、不带 Stripe-Should-Retry、不建意图；重复登记无副作用、登记后一直有效", async () => {
+    routeStripePaymentIntents(stub);
+    // 重复登记（e2e 中英文两轮会各登记一次）：Set，无副作用。
+    await registerRateLimitedAmount(JSON.stringify({ amount: 35107 }));
+    const registered = await registerRateLimitedAmount(
+      JSON.stringify({ amount: 35107 }),
+    );
+    expect(registered.status).toBe(200);
+    expect(await registered.json()).toEqual({ amount: 35107 });
+
+    // #3414 的重试装饰器共试 3 次，每次尝试都要被拦。
+    for (let attempt = 0; attempt < 3; attempt += 1) {
+      const limited = await request("POST", "/v1/payment_intents", limitedForm);
+      expect(limited.status).toBe(429);
+      // 不带 Stripe-Should-Retry：带上 SDK 每次尝试内部还会再重试。
+      expect(limited.headers.get("stripe-should-retry")).toBeNull();
+      expect(await limited.json()).toEqual({
+        error: {
+          type: "rate_limit_error",
+          message: "Too many requests hit the external-api stub.",
+        },
+      });
+    }
+    // 被拦的请求没建出意图。
+    expect(stub.stripePaymentIntents.size).toBe(0);
+    // 被拦的创建请求仍进记录（e2e 的 stubPaymentIntentAmounts 读的就是它）。
+    const bodies = (await readRequestBodies()) as {
+      method: string;
+      pathname: string;
+    }[];
+    expect(
+      bodies.filter(
+        (item) =>
+          item.method === "POST" && item.pathname === "/v1/payment_intents",
+      ),
+    ).toHaveLength(3);
+  });
+
+  it("没登记的金额照旧回 200 建意图（默认行为不变），登记是按金额命中、与别的字段无关", async () => {
+    routeStripePaymentIntents(stub);
+    await registerRateLimitedAmount(JSON.stringify({ amount: 35107 }));
+    const ok = await request(
+      "POST",
+      "/v1/payment_intents",
+      "amount=3150&currency=nzd&transfer_group=job-1&metadata[jobId]=job-1",
+    );
+    expect(ok.status).toBe(200);
+    expect(await ok.json()).toMatchObject({ id: "pi_e2e_1", amount: 3150 });
+    expect(stub.stripePaymentIntents.size).toBe(1);
+  });
+
+  it("控制路由请求体非 JSON / 缺字段 / 类型不对 / 非正整数回 400，不登记：该金额之后仍回 200", async () => {
+    routeStripePaymentIntents(stub);
+    for (const body of [
+      "not json",
+      JSON.stringify({}),
+      JSON.stringify({ amount: "35107" }),
+      JSON.stringify({ amount: 351.07 }),
+      JSON.stringify({ amount: 0 }),
+      JSON.stringify({ amount: -1 }),
+    ]) {
+      expect((await registerRateLimitedAmount(body)).status).toBe(400);
+    }
+    // 一条都没登记上：创建请求照旧 200。
+    const created = await request("POST", "/v1/payment_intents", limitedForm);
+    expect(created.status).toBe(200);
+  });
+
+  it("限流登记按桩实例隔离：别的桩登记过的金额，新桩照旧建意图", async () => {
+    routeStripePaymentIntents(stub);
+    await registerRateLimitedAmount(JSON.stringify({ amount: 35107 }));
+    // 同进程先后起的多个桩（beforeEach 每个用例一个）：新桩的 Set 是空的。
+    const fresh = await startExternalApiStub();
+    try {
+      routeStripePaymentIntents(fresh);
+      const created = await fetch(fresh.baseUrl + "/v1/payment_intents", {
+        method: "POST",
+        body: limitedForm,
+      });
+      expect(created.status).toBe(200);
+    } finally {
+      await fresh.close();
+    }
+  });
+});
+
 describe("外部服务桩：生命周期", () => {
   it("baseUrl 是 127.0.0.1 上的 http 地址", () => {
     const url = new URL(stub.baseUrl);

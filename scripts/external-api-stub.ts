@@ -11,7 +11,8 @@
 // POST /__stub/stripe-refunds 登记后应答（#2197）；Stripe 的 PaymentIntent
 // 创建与按号查（#1994）用 routeStripePaymentIntents(stub)；按 PaymentIntent
 // 登记「退款回 pending」用控制路由 POST /__stub/stripe-refund-pending-intents
-//（#2977）；AddressFinder 的
+//（#2977）；按金额登记「创建 PaymentIntent 持续回 429」用控制路由
+// POST /__stub/stripe-rate-limited-amounts（#3510）；AddressFinder 的
 // 地址详情用 routeAddressFinderMetadata（scripts/address-finder-stub.ts，#1832）。
 //
 // 记录（跨进程经控制路由读，见 startExternalApiStub）：每条上游请求的
@@ -85,6 +86,13 @@ export interface ExternalApiStub {
    * 按桩实例一份（同退款登记的 Map）：同进程先后起的多个桩互不可见。
    */
   readonly stripeRefundPendingIntents: Set<string>;
+  /**
+   * 控制路由登记过「创建持续限流」的金额，单位分（#3510）：POST
+   * /v1/payment_intents 的 amount 命中它时回 429 rate_limit_error、不建
+   * 意图，没命中照旧。按桩实例一份（同退款登记的 Map）：同进程先后起的
+   * 多个桩互不可见。
+   */
+  readonly rateLimitedAmounts: Set<number>;
   close(): Promise<void>;
 }
 
@@ -136,6 +144,9 @@ const STRIPE_REFUNDS_CONTROL_PATH = "/__stub/stripe-refunds";
 /** 控制路由：e2e 用它登记「退款回 pending」的 PaymentIntent（#2977），不计入记录。 */
 const STRIPE_REFUND_PENDING_INTENTS_CONTROL_PATH =
   "/__stub/stripe-refund-pending-intents";
+/** 控制路由：e2e 用它按金额登记「创建 PaymentIntent 持续回 429」（#3510），不计入记录。 */
+const STRIPE_RATE_LIMITED_AMOUNTS_CONTROL_PATH =
+  "/__stub/stripe-rate-limited-amounts";
 
 /** Stripe PaymentIntent 号在路径上的前缀：GET /v1/payment_intents/<id> 按号查（#1994）。 */
 const STRIPE_PAYMENT_INTENT_PATH_PREFIX = "/v1/payment_intents/";
@@ -219,6 +230,29 @@ function parseStubbedPendingRefundIntent(body: string): string | undefined {
 }
 
 /**
+ * 控制路由 POST /__stub/stripe-rate-limited-amounts 的请求体（#3510）：
+ * JSON，`amount` 是正整数（分，与创建请求体的 amount 同字段名同单位）——
+ * 登记的只是这个数，形状不对宁可拒绝，不让 429 分支对着 0、小数或
+ * NaN 乱命中。回这个金额；不合法回 undefined。
+ */
+function parseStubbedRateLimitedAmount(body: string): number | undefined {
+  let payload: unknown;
+  try {
+    payload = JSON.parse(body);
+  } catch {
+    return undefined;
+  }
+  if (typeof payload !== "object" || payload === null) {
+    return undefined;
+  }
+  const { amount } = payload as Record<string, unknown>;
+  if (typeof amount !== "number" || !Number.isInteger(amount) || amount <= 0) {
+    return undefined;
+  }
+  return amount;
+}
+
+/**
  * 让桩应答 Stripe 的退款接口（#1573）：之后 POST /v1/refunds 回一笔 Stripe
  * 形状的退款——amount、payment_intent 取自请求体，id 是每个桩自增的
  * re_e2e_<n>；payment_intent 命中控制路由（#2977）登记的 PaymentIntent 时
@@ -264,13 +298,33 @@ export function routeStripeRefunds(stub: ExternalApiStub): void {
  * 按号查这笔（前缀分支在 handle 里）。e2e 的收款实例用它们走通 Top-up：
  * 加价 action 建 intent（createTopUpPaymentIntent），付款页 loader 查
  * intent（getPaymentIntent）下发 client secret；到账仍由测试进程调
- * confirmTopUp 模拟 webhook，不在浏览器里确认。没注册本函数时 POST 照旧
- * 503——主服务收款关着走不到这条路径，现有「上游 503」类用例不受影响。
+ * confirmTopUp 模拟 webhook，不在浏览器里确认。请求体 amount 命中控制
+ * 路由（#3510）登记的金额时，创建请求一律回 429 rate_limit_error、不建
+ * 意图（Set：重复登记无副作用，登记后一直有效，重试的每次尝试都拦）。
+ * 没注册本函数时 POST 照旧 503——主服务收款关着走不到这条路径，现有
+ * 「上游 503」类用例不受影响。
  */
 export function routeStripePaymentIntents(stub: ExternalApiStub): void {
   let nextId = 0;
   stub.route("/v1/payment_intents", ({ body }) => {
     const form = new URLSearchParams(body.toString("utf8"));
+    // 限流金额（#3510）先于建意图判断：被拦的请求不能留下意图。不带
+    // Stripe-Should-Retry——带上 SDK 会在每次尝试内部再重试（最多 2
+    // 次），#3414 重试装饰器的 3 次就变成 9 次请求。应答体照 Stripe 的
+    // rate_limit_error 形状，网关侧 isRateLimited 按它归一成
+    // GatewayRateLimitedError。
+    if (stub.rateLimitedAmounts.has(Number(form.get("amount")))) {
+      return {
+        status: 429,
+        contentType: "application/json",
+        body: JSON.stringify({
+          error: {
+            type: "rate_limit_error",
+            message: "Too many requests hit the external-api stub.",
+          },
+        }),
+      };
+    }
     const metadata: Record<string, string> = {};
     for (const [key, value] of form) {
       const match = STRIPE_METADATA_FORM_KEY.exec(key);
@@ -316,6 +370,9 @@ export function startExternalApiStub(): Promise<ExternalApiStub> {
   // 控制路由登记的「退款回 pending」PaymentIntent（#2977）：同一份给
   // pending 控制分支（经 handle）和退款应答分支（经 stub 对象）。
   const stripeRefundPendingIntents = new Set<string>();
+  // 控制路由登记的限流金额（#3510）：同一份给限流控制分支（经 handle）
+  // 和创建路由的 429 分支（经 stub 对象闭包读）。
+  const rateLimitedAmounts = new Set<number>();
   const server = createServer((req, res) => {
     void handle(
       req,
@@ -326,6 +383,7 @@ export function startExternalApiStub(): Promise<ExternalApiStub> {
       stripeRefunds,
       stripePaymentIntents,
       stripeRefundPendingIntents,
+      rateLimitedAmounts,
     );
   });
   let closing: Promise<void> | undefined;
@@ -353,6 +411,7 @@ export function startExternalApiStub(): Promise<ExternalApiStub> {
         },
         stripePaymentIntents,
         stripeRefundPendingIntents,
+        rateLimitedAmounts,
         // 可以重复调：第二次直接返回第一次的 Promise，不会再碰已经关掉的 server。
         close: () => (closing ??= closeServer(server)),
       });
@@ -372,6 +431,8 @@ async function handle(
   stripePaymentIntents: Map<string, StubbedStripePaymentIntent>,
   // pending 控制路由要往里登记，同样不能收窄成 ReadonlySet。
   stripeRefundPendingIntents: Set<string>,
+  // 限流金额控制路由要往里登记（创建路由经 stub 对象闭包读同一份）。
+  rateLimitedAmounts: Set<number>,
 ): Promise<void> {
   const url = parseUrl(req.url, baseUrl);
   // 控制路由：给另一个进程（Playwright）读请求记录、登记退款用，不计入
@@ -430,6 +491,30 @@ async function handle(
       }
       stripeRefundPendingIntents.add(intentId);
       respondJson(res, { paymentIntentId: intentId });
+      return;
+    }
+    // 按金额登记「创建 PaymentIntent 持续回 429」（#3510）：之后创建请求
+    // 体 amount 命中它就回 429、不建意图。Set 可重复登记、无副作用；登记
+    // 后一直有效（#3414 重试的每次尝试都要拦）。形状不对回 400，不登记。
+    if (
+      req.method === "POST" &&
+      url.pathname === STRIPE_RATE_LIMITED_AMOUNTS_CONTROL_PATH
+    ) {
+      let body: Buffer;
+      try {
+        body = await readBody(req);
+      } catch {
+        // 请求体没传完连接就断了：这条连接已经不可用，响应发不出去，直接销毁。
+        req.destroy();
+        return;
+      }
+      const amount = parseStubbedRateLimitedAmount(body.toString("utf8"));
+      if (amount === undefined) {
+        respondJson(res, { error: "invalid amount payload" }, 400);
+        return;
+      }
+      rateLimitedAmounts.add(amount);
+      respondJson(res, { amount });
       return;
     }
     res.writeHead(404).end();

@@ -169,3 +169,27 @@ export async function registerStubPendingRefundIntent(
     );
   }
 }
+
+/**
+ * 往桩里登记一个「创建 PaymentIntent 持续限流」的金额，单位分（控制路由
+ * POST /__stub/stripe-rate-limited-amounts，#3510）：之后 POST
+ * /v1/payment_intents 请求体的 amount 命中它时，桩一律回 429
+ * rate_limit_error（#3414 重试装饰器的 3 次尝试全拦），别的金额照旧建
+ * 意图。登记请求本身不计入桩的请求记录，重复登记无副作用。要在点
+ * Post at this price（publish）之前调——发布发出的就是创建请求。
+ */
+export async function registerStubRateLimitedAmount(
+  amountCents: number,
+): Promise<void> {
+  const response = await fetch(
+    `${stubUrl}/__stub/stripe-rate-limited-amounts`,
+    {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ amount: amountCents }),
+    },
+  );
+  if (response.status !== 200) {
+    throw new Error(`外部服务桩登记限流金额失败：HTTP ${response.status}`);
+  }
+}
