@@ -39,6 +39,7 @@ import type {
   JobPayment,
   LocalizedText,
   NotificationEvent,
+  OpenJobCandidate,
   OrganizationMember,
   PaymentIntentInfo,
   Repository,
@@ -47,6 +48,7 @@ import type {
   TopUp,
   WorkerProfile,
 } from "../ports";
+import type { JobOpenPhase } from "../ports/open-phase";
 import {
   hasPendingVariation,
   isVariationExpired,
@@ -571,6 +573,18 @@ export interface JobCommands {
   validCredentialTypeIdsFor(workerId: string): Promise<Set<string>>;
   /** Worker 看到的公开 Grab 列表：所有仍为 open 的 Job，不按时间过滤。 */
   listOpenJobs(): Promise<Job[]>;
+  /**
+   * 抢单列表专用（#3299）：透传 repo.browseOpenJobs——只读快照事务里
+   * 取窄列候选与本页完整行，同步 pick 的约束见 ports/job.ts。
+   */
+  browseOpenJobs<R>(
+    categoryIds: readonly string[],
+    now: Date,
+    pick: (input: {
+      candidates: OpenJobCandidate[];
+      activePhases: ReadonlyMap<string, JobOpenPhase>;
+    }) => { pageIds: readonly string[]; result: R },
+  ): Promise<{ result: R; pageJobs: Job[] }>;
   /**
    * 该 Job 的 Requester 取消（#389 Grab 前、#19 Grab 后）：Job 变为
    * cancelled。Grab 前（#389）已托管的 Job 价格与 Service Fee 按账本
@@ -1772,6 +1786,10 @@ export function createJobCommands(ctx: MarketplaceContext): JobCommands {
     async listOpenJobs() {
       // 只查 open 单（#2473）：不再把整张 jobs 表读进内存再过滤。
       return repo.listOpenJobs();
+    },
+
+    browseOpenJobs(categoryIds, now, pick) {
+      return repo.browseOpenJobs(categoryIds, now, pick);
     },
 
     async cancelJob(requesterId, jobId, expectedPrice) {

@@ -4,7 +4,7 @@ import { drizzle } from "drizzle-orm/node-postgres";
 import type { Pool } from "pg";
 
 import type { Lang } from "../i18n";
-import { isEquipmentId } from "../core/equipment";
+import { isEquipmentId, type EquipmentId } from "../core/equipment";
 import { IN_PROGRESS_STATUSES } from "../core/grab-limits";
 import { TIERS, validateTierRules } from "../core/tier";
 import { GrabRejectedError } from "../core/marketplace/assignments";
@@ -60,6 +60,7 @@ import type {
   JobFundingSource,
   JobPayment,
   NewJob,
+  OpenJobCandidate,
   NewPayoutBatchLine,
   NewPayoutLineResult,
   NewRating,
@@ -330,6 +331,51 @@ function jobFromRow(row: JobRow): Job {
     job.originalTimeWindowEnd = row.originalTimeWindowEnd;
   }
   return job;
+}
+
+/** browseOpenJobs 的窄列查询行（#3360，#3299）：映射成 OpenJobCandidate。 */
+type OpenJobCandidateRow = {
+  id: string;
+  requesterId: string;
+  start: Date;
+  end: Date;
+  addressSuburb: string | null;
+  addressCity: string | null;
+  dropoffSuburb: string | null;
+  dropoffCity: string | null;
+  categoryId: string | null;
+  requiredEquipment: EquipmentId[] | null;
+  requiredCredentials: string[] | null;
+};
+
+/**
+ * browseOpenJobs 的窄列行映射（#3360）：口径与 jobFromRow 一致——可选
+ * 字段缺失（NULL）时不放键，键值是 undefined 不是 null；requiredEquipment
+ * 照 jobFromRow 过白名单、requiredCredentials 只滤非字符串，filter 同时
+ * 返回新数组。category 只留工种 id（快照的其余参数不在候选列里）。
+ */
+function candidateFromRow(row: OpenJobCandidateRow): OpenJobCandidate {
+  const candidate: OpenJobCandidate = {
+    id: row.id,
+    requesterId: row.requesterId,
+    timeWindow: { start: row.start, end: row.end },
+  };
+  if (row.addressSuburb !== null) candidate.addressSuburb = row.addressSuburb;
+  if (row.addressCity !== null) candidate.addressCity = row.addressCity;
+  if (row.dropoffSuburb !== null) candidate.dropoffSuburb = row.dropoffSuburb;
+  if (row.dropoffCity !== null) candidate.dropoffCity = row.dropoffCity;
+  if (row.categoryId !== null) {
+    candidate.category = { categoryId: row.categoryId };
+  }
+  if (row.requiredEquipment !== null) {
+    candidate.requiredEquipment = row.requiredEquipment.filter(isEquipmentId);
+  }
+  if (row.requiredCredentials !== null) {
+    candidate.requiredCredentials = row.requiredCredentials.filter(
+      (x): x is string => typeof x === "string",
+    );
+  }
+  return candidate;
 }
 
 /** job_payments 行到 JobPayment 的映射：可空列是 NULL 就不放键（同 jobFromRow）。 */
@@ -1405,6 +1451,96 @@ export class PostgresRepository implements Repository {
       .where(eq(schema.jobs.status, "open"))
       .orderBy(schema.jobs.seq);
     return rows.map(jobFromRow);
+  }
+
+  async browseOpenJobs<R>(
+    categoryIds: readonly string[],
+    now: Date,
+    pick: (input: {
+      candidates: OpenJobCandidate[];
+      activePhases: ReadonlyMap<string, JobOpenPhase>;
+    }) => { pageIds: readonly string[]; result: R },
+  ): Promise<{ result: R; pageJobs: Job[] }> {
+    // categoryIds 为空时一张候选都不会有：不查库，同步走 pick（#3360）。
+    if (categoryIds.length === 0) {
+      const { result } = pick({ candidates: [], activePhases: new Map() });
+      return { result, pageJobs: [] };
+    }
+    // 只读快照事务（#3299 / #3360）：候选、仍生效阶段、本页完整行三次
+    // 读全在同一个 REPEATABLE READ 快照里——候选与本页完整行一定对得上，
+    // 不丢单，也不需要补取。事务占着一条连接直到 pick 结束，pick 必须
+    // 是同步纯计算（见 ports/job.ts）。
+    return this.db.transaction(
+      async (tx) => {
+        // 窄列候选（#3360）：只取可见性 / Credential / Block / 排序 /
+        // 距离 / 有空过滤要读的列。工种走 category_snapshot->>'categoryId'，
+        // 与 jobFromRow 里 category 的来源一致；where 先滤掉非 open 再按
+        // seq 排（口径同 listOpenJobs）。
+        const rows = await tx
+          .select({
+            id: schema.jobs.id,
+            requesterId: schema.jobs.requesterId,
+            start: schema.jobs.timeWindowStart,
+            end: schema.jobs.timeWindowEnd,
+            addressSuburb: schema.jobs.addressSuburb,
+            addressCity: schema.jobs.addressCity,
+            dropoffSuburb: schema.jobs.dropoffSuburb,
+            dropoffCity: schema.jobs.dropoffCity,
+            categoryId:
+              sql<string | null>`${schema.jobs.categorySnapshot}->>'categoryId'`,
+            requiredEquipment: schema.jobs.requiredEquipment,
+            requiredCredentials: schema.jobs.requiredCredentials,
+          })
+          .from(schema.jobs)
+          .where(
+            and(
+              eq(schema.jobs.status, "open"),
+              inArray(
+                sql`${schema.jobs.categorySnapshot}->>'categoryId'`,
+                [...categoryIds],
+              ),
+            ),
+          )
+          .orderBy(schema.jobs.seq);
+        // 仍生效的开放阶段：口径同 #3361 的 listActiveOpenJobPhases
+        //（#3361 未合，这里内联同一套查询）——open 单且 now < favoriteUntil
+        // 或 now < priorityUntil；两个边界可能相等，条件必须两边都看。
+        const phaseRows = await tx
+          .select({ p: schema.jobOpenPhases })
+          .from(schema.jobOpenPhases)
+          .innerJoin(
+            schema.jobs,
+            eq(schema.jobs.id, schema.jobOpenPhases.jobId),
+          )
+          .where(
+            and(
+              eq(schema.jobs.status, "open"),
+              or(
+                gt(schema.jobOpenPhases.priorityUntil, now),
+                gt(schema.jobOpenPhases.favoriteUntil, now),
+              ),
+            ),
+          );
+        const { pageIds, result } = pick({
+          candidates: rows.map(candidateFromRow),
+          activePhases: new Map(
+            phaseRows.map((row) => [row.p.jobId, jobOpenPhaseFromRow(row.p)]),
+          ),
+        });
+        // 同一快照里取完整行：pick 之后别的连接改了状态也读的是快照
+        // 版本；快照里没有的 id（不会发生）照旧跳过。
+        const full =
+          pageIds.length === 0
+            ? []
+            : await tx
+                .select()
+                .from(schema.jobs)
+                .where(inArray(schema.jobs.id, [...pageIds]));
+        const byId = new Map(full.map((row) => [row.id, jobFromRow(row)]));
+        return { result, pageJobs: pageIds.flatMap((id) => byId.get(id) ?? []) };
+      },
+      { isolationLevel: "repeatable read", accessMode: "read only" },
+    );
   }
 
   async getLatestPublishedJobForRequester(

@@ -5,6 +5,7 @@ import type { NewLedgerEntry } from "../ledger";
 import type { Cents } from "../money";
 import type { CategorySnapshot } from "./category";
 import type { LocalizedText, TimeWindow } from "./common";
+import type { JobOpenPhase } from "./open-phase";
 import type { SavedPaymentMethod } from "./payments";
 
 /**
@@ -351,6 +352,25 @@ export class TopUpPaymentIntentConflictError extends Error {
   }
 }
 
+/**
+ * 浏览候选（#3299）：可见性 / Credential / Block / 排序 / 距离 /
+ * 有空过滤要读的字段。窄列是刻意收口：street / postcode 等
+ * restricted 字段（app/core/job-view.ts）不在候选里，后续判定也
+ * 拿不到；完整行仍要走 pageJobs。
+ */
+export type OpenJobCandidate = Pick<
+  Job,
+  | "id"
+  | "requesterId"
+  | "timeWindow"
+  | "addressSuburb"
+  | "addressCity"
+  | "dropoffSuburb"
+  | "dropoffCity"
+  | "requiredEquipment"
+  | "requiredCredentials"
+> & { category?: { categoryId: string } };
+
 /** Job 的持久化（#466 从 Repository 拆出）。 */
 export interface JobRepository {
   /** job.category 有值且其 categoryId 不存在时抛 CategoryNotFoundError。 */
@@ -380,6 +400,24 @@ export interface JobRepository {
    * open 的单滤掉，不把全表读进内存再过滤。
    */
   listOpenJobs(): Promise<Job[]>;
+  /**
+   * 抢单列表专用（#3299）：一个只读 REPEATABLE READ 事务内，先按工种
+   * 粗筛取 open 单窄列候选（seq 升序）与仍生效的开放阶段（口径同
+   * listActiveOpenJobPhases，#3361），交给同步的 pick 选出本页 id，
+   * 再在同一快照里取回这些 id 的完整 Job（按 pick 给的顺序）。两次
+   * 读取在同一快照里，候选与本页完整行一定对得上：不丢单，也不需要
+   * 补取。categoryIds 为空时不查库：pick 拿到空候选与空阶段，pageJobs
+   * 为空数组。pick 必须是同步纯计算：事务占着一个连接，pick 里再去
+   * 拿连接会在高并发下把池子锁死。
+   */
+  browseOpenJobs<R>(
+    categoryIds: readonly string[],
+    now: Date,
+    pick: (input: {
+      candidates: OpenJobCandidate[];
+      activePhases: ReadonlyMap<string, JobOpenPhase>;
+    }) => { pageIds: readonly string[]; result: R },
+  ): Promise<{ result: R; pageJobs: Job[] }>;
   /**
    * 返回该 Requester 最近一张已发布的 Job（地址补全推算偏好大区用，
    * #2830）：publishedAt 最新的那张，同值按 id 稳定排序。「已发布」指
