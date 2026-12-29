@@ -4,7 +4,28 @@
 // 合并后的数字，与父票 #2462 记录的改前数字对比：
 //   中文 p50 818ms、有新标题待翻译时 p50 1.3s、锁等待峰值 9。
 //
-// 两个场景：
+// --scenario realistic 的真实分布场景（#3353）：复测 #3299、#3365 走通票
+// 的验收工具。4000 张开放单（约 1 万张 Job）分属 300 个 Requester、
+// 10 个 suburb（其中 3 个在 50km 外）、若干工种，约 10% 的开放单处在
+// Priority Window；2 万条 Assignment（每个压测工人约 3 次放弃）、
+// 8000 条 Block/Favorite 标记、200 名工人（中英文各半）。造数照 #3299
+// 排查时跑通的 SQL：先正常发布一张模板 Job，再按 information_schema
+// 的列清单 INSERT … SELECT 复制，比逐条走 publishJob 快几个数量级。
+// --servers N 起 N 个服务端进程模拟多实例（realistic 默认 2），请求按
+// 序号轮流发；PG_POOL_MAX 保持默认值。依次跑：串行 20 次、50 并发、
+// 200 并发，各打第 1 页、page=10、available=1 三种视图的 p50 / p95 /
+// 错误数 / 状态码计数——错误请求单独计数，p95 只统计 200 响应
+// （#3299 排查时曾把 500 误当作「很快」）。
+//
+// --dump DIR / --compare DIR：把 3 名工人 × 4 种视图（第 1 页、page=10、
+// sort=distance&page=3、available=1）的 .data 响应写进 DIR，或与之前
+// dump 的结果逐字节比对，做修复前后的一致性校验。比对前把响应里的
+// 随机 uuid、ISO 时间戳、毫秒级 epoch 归一成占位符（id 随机、开放阶段
+// 的 opensAt 是 now() 相对值，两次运行必然不同，但不该影响一致性
+// 判定）；realistic 的造数全部用固定时刻与固定编号，其余内容两次运行
+// 逐字节一致。--compare 有差异时退出码 1。结果文件不提交，本脚本不进 CI。
+//
+// default 场景（#2477 原样，行为与输出不变）的两个场景：
 //   ① 200 个中文 Worker 同时刷新，标题译文都已缓存（先预热一轮写缓存，
 //      并断言 .data 里出现了译文）；
 //   ② 新发一张标题未翻译的单，200 人同时刷新：Google 桩登记延迟 200ms
@@ -27,10 +48,12 @@
 // 本进程 process.env 再调 commitLogin 签 cookie，两边签名才对得上；本
 // 进程的会话单例池结束时 closeServerRepository() 关掉。
 //
-// 用法：npm run bench:worker-jobs [-- --workers 200 --jobs 20 --pool-max 10]
+// 用法：npm run bench:worker-jobs [-- --scenario realistic --servers 2
+//   --workers 200 --jobs 20 --pool-max 10 --dump DIR --compare DIR]
 // 数字只打印，不提交结果文件；压测脚本本身不跑进 CI。
 import { spawn, type ChildProcess } from "node:child_process";
 import { randomBytes } from "node:crypto";
+import { mkdir, readFile, writeFile } from "node:fs/promises";
 import { Agent, createServer, request as httpRequest } from "node:http";
 import { join } from "node:path";
 import type { AddressInfo } from "node:net";
@@ -39,8 +62,16 @@ import os from "node:os";
 import { Client, Pool } from "pg";
 
 import { commitLogin } from "../app/auth/session.server";
+import {
+  FakeNotifier,
+  FakePaymentGateway,
+  FakeSmsSender,
+  InMemoryPhotoStore,
+} from "../app/core/fakes";
+import { withInstantPayment } from "../app/core/fakes/instant-payment";
 import { PRESET_CATEGORIES, snapshotOf } from "../app/core/category";
 import { EQUIPMENT_IDS } from "../app/core/equipment";
+import { createMarketplace, type Marketplace } from "../app/core/marketplace";
 import { runMigrations } from "../app/db/migrate";
 import { PostgresRepository } from "../app/db/postgres-repository";
 import { closeServerRepository } from "../app/db/repository.server";
@@ -72,6 +103,66 @@ const TRANSLATE_DELAY_MS = 200;
 const REQUEST_TIMEOUT_MS = 30_000;
 /** 采样间隔（毫秒）：压测期间的 pg_stat_activity 采样。 */
 const SAMPLE_INTERVAL_MS = 50;
+
+/**
+ * 真实分布场景（#3353）的固定基准时刻：造数里所有业务时刻都从它推
+ * （不用 Date.now()）——.data 里的 timeWindowText 是按窗口时刻格式化的
+ * 绝对串，基准时刻固定才能让 --dump / --compare 两次运行逐字节一致。
+ * 取一个离压测当天足够远的过去时刻即可；列表与可见性判定不按窗口
+ * 时刻过滤，过去的窗口不影响任何读路径。
+ */
+const REALISTIC_BASE = new Date("2026-06-01T00:00:00.000Z");
+/** 复制的 Job 行数：g % 5 分布出 4000 open / 2000 expired / 2000
+ * cancelled / 2000 completed，加模板行约 1 万张。 */
+const REALISTIC_COPY_COUNT = 10_000;
+/** 真实分布场景的 Requester 数（#3353 票面）。 */
+const REALISTIC_REQUESTER_COUNT = 300;
+/** 真实分布场景的 suburb 数（suburb / city 成对）；后 3 个在 50km 外。 */
+const REALISTIC_SUBURBS: readonly (readonly [suburb: string, city: string])[] = [
+  ["Mount Wellington", "Auckland"],
+  ["Albany", "Auckland"],
+  ["Henderson", "Auckland"],
+  ["Manurewa", "Auckland"],
+  ["Ponsonby", "Auckland"],
+  ["Takapuna", "Auckland"],
+  // Papakura 在中心点表里的 city 是 "Papakura"（lookupSuburb 按
+  // suburb + city 成对查），照表里的写法填。
+  ["Papakura", "Papakura"],
+  ["Te Aro", "Wellington"],
+  ["Riccarton", "Christchurch"],
+  ["Hamilton Central", "Hamilton"],
+];
+/** 每个压测工人的放弃条数（#3353 票面「约 3 次放弃」）。 */
+const REALISTIC_ABANDON_PER_WORKER = 3;
+/** dump / compare 的工人数量（#3353 票面「3 名工人 × 4 种视图」）。 */
+const DUMP_WORKER_COUNT = 3;
+
+/**
+ * dump / compare 覆盖的 4 种视图：slug 进文件名，path 是 .data 请求的
+ * 查询串。page=10 覆盖深分页，sort=distance&page=3 覆盖距离排序，
+ * available=1 覆盖「只看我有空」的日程过滤。
+ */
+const DUMP_VIEWS = [
+  { slug: "page1", label: "第 1 页", path: JOBS_DATA_PATH },
+  { slug: "page10", label: "page=10", path: `${JOBS_DATA_PATH}?page=10` },
+  {
+    slug: "distance-page3",
+    label: "sort=distance&page=3",
+    path: `${JOBS_DATA_PATH}?sort=distance&page=3`,
+  },
+  {
+    slug: "available",
+    label: "available=1",
+    path: `${JOBS_DATA_PATH}?available=1`,
+  },
+] as const;
+
+/** 真实分布场景压测的三种视图（串行 / 50 / 200 各跑一遍）。 */
+const REALISTIC_VIEWS = [
+  { label: "第 1 页", path: JOBS_DATA_PATH },
+  { label: "page=10", path: `${JOBS_DATA_PATH}?page=10` },
+  { label: "available=1", path: `${JOBS_DATA_PATH}?available=1` },
+] as const;
 
 /** 桩返回的译文：加前缀让 .data 里的译文和原文区分得开。 */
 export function translatedOf(text: string): string {
@@ -315,22 +406,32 @@ function startSampler(pool: Pool, datname: string): Sampler {
   };
 }
 
-/** 单个请求的结果：延迟、失败原因（ok 为 false 时 problem 说明原因）、响应体字节数。 */
+/**
+ * 单个请求的结果：延迟、失败原因（ok 为 false 时 problem 说明原因）、
+ * 响应体字节数、HTTP 状态码（网络层失败计 0，#3353 起按状态码单独
+ * 计数，不混进耗时样本）。
+ */
 interface RequestResult {
   latencyMs: number;
   ok: boolean;
   problem: string;
   bytes: number;
+  status: number;
+  /** 响应体原文（失败时是空串）：--dump 要拿它做一致性比对。 */
+  body: string;
 }
 
 /**
- * GET /worker/jobs.data 一次：带会话 cookie，算首字节到响应结束的耗时，
+ * GET 一个 .data 视图一次：带会话 cookie，算首字节到响应结束的耗时，
  * 状态非 200 或响应体里没有期望文本（标题或译文）算错误。
  * #3089 起顺带记录成功响应的字节数（验收要求单次响应 ≤ 300KB）。
+ * #3353 起 path 由调用方给（default 场景仍是 JOBS_DATA_PATH，
+ * realistic 的 page=10 / available=1 等视图带查询串）。
  */
 function getJobsData(
   agent: Agent,
   port: number,
+  path: string,
   cookie: string,
   expectedTexts: readonly string[],
 ): Promise<RequestResult> {
@@ -340,7 +441,7 @@ function getJobsData(
       {
         host: "127.0.0.1",
         port,
-        path: JOBS_DATA_PATH,
+        path,
         method: "GET",
         agent,
         headers: { Cookie: cookie },
@@ -364,7 +465,14 @@ function getJobsData(
           } else {
             problem = `HTTP ${status}`;
           }
-          resolve({ latencyMs, ok, problem, bytes: ok ? bodyBuffer.length : 0 });
+          resolve({
+            latencyMs,
+            ok,
+            problem,
+            bytes: ok ? bodyBuffer.length : 0,
+            status,
+            body: ok ? body : "",
+          });
         });
       },
     );
@@ -377,14 +485,25 @@ function getJobsData(
         ok: false,
         problem: error.message,
         bytes: 0,
+        status: 0,
+        body: "",
       });
     });
     req.end();
   });
 }
 
-/** 打印一轮的汇总（延迟、响应体字节数）与采样峰值。 */
-function printSummary(label: string, summary: RoundSummary, sampler: Sampler): void {
+/**
+ * 打印一轮的汇总（延迟、响应体字节数）与采样峰值。statusCounts 给出时
+ * 打印各状态码计数（#3353 的 realistic 轮次必给；default 场景不给，
+ * 保持 #2477 起的输出不变）。
+ */
+function printSummary(
+  label: string,
+  summary: RoundSummary,
+  sampler: Sampler,
+  statusCounts?: ReadonlyMap<number, number>,
+): void {
   const ms = (value: number | undefined) =>
     value === undefined ? "-" : `${value.toFixed(0)} ms`;
   const kb = (value: number | undefined) =>
@@ -397,27 +516,15 @@ function printSummary(label: string, summary: RoundSummary, sampler: Sampler): v
   console.log(
     `  响应体字节数  p95 ${kb(summary.bytesP95)}  max ${kb(summary.bytesMax)}`,
   );
+  if (statusCounts !== undefined) {
+    console.log(`  状态码：${formatStatusCounts(statusCounts)}`);
+  }
   console.log(
     `  锁等待峰值 ${sampler.peaks.lockWaits}  池占用峰值（本库 active）${sampler.peaks.active}`,
   );
   if (summary.errors > 0) {
     console.log(`  （有错误：结果数字不代表正常路径）`);
   }
-}
-
-/** 命令行参数 --name value，缺省用 fallback。 */
-function numberArg(names: readonly string[], fallback: number): number {
-  const argv = process.argv.slice(2);
-  for (let i = 0; i < argv.length - 1; i++) {
-    if (names.includes(argv[i])) {
-      const value = Number(argv[i + 1]);
-      if (Number.isSafeInteger(value) && value > 0) {
-        return value;
-      }
-      throw new Error(`参数 ${argv[i]} 的值必须是正整数，收到 ${argv[i + 1]}`);
-    }
-  }
-  return fallback;
 }
 
 /**
@@ -435,19 +542,603 @@ export function poolMaxFromEnv(raw: string | undefined): number {
   throw new Error(`环境变量 PG_POOL_MAX 不合法：必须是正整数，收到 ${raw}`);
 }
 
-async function main(): Promise<number> {
-  const workerCount = numberArg(["--workers", "-w"], 200);
-  const jobCount = numberArg(["--jobs", "-j"], 20);
-  const poolMax = numberArg(
-    ["--pool-max"],
-    poolMaxFromEnv(process.env.PG_POOL_MAX),
+/** 压测场景：default 照 #2477 原样；realistic 是 #3353 的真实分布场景。 */
+export type BenchScenario = "default" | "realistic";
+
+/** 命令行参数解析结果（#3353）：main 与单测共用。 */
+export interface BenchArgs {
+  workers: number;
+  jobs: number;
+  poolMax: number;
+  scenario: BenchScenario;
+  servers: number;
+  /** --dump DIR：把 3 名工人 × 4 种视图的 .data 响应写进这个目录。 */
+  dumpDir?: string;
+  /** --compare DIR：与该目录里之前 dump 的结果逐字节比对。 */
+  compareDir?: string;
+}
+
+function positiveIntFlag(flag: string, raw: string): number {
+  const value = Number(raw);
+  if (!Number.isSafeInteger(value) || value <= 0) {
+    throw new Error(`参数 ${flag} 的值必须是正整数，收到 ${raw}`);
+  }
+  return value;
+}
+
+/**
+ * 解析命令行参数（#3353）：数字参数必须是正整数，加 --scenario /
+ * --servers / --dump / --compare。不认识的参数直接抛错（拼错的场景名
+ * 不该被静默忽略、跑成默认场景）。pgPoolMaxRaw 是 PG_POOL_MAX 环境变量
+ * 的原始值（--pool-max 没给时用）。
+ */
+export function parseArgs(
+  argv: readonly string[],
+  pgPoolMaxRaw: string | undefined,
+): BenchArgs {
+  let workers = 200;
+  let jobs = 20;
+  let poolMax: number | undefined;
+  let scenario: BenchScenario = "default";
+  let servers: number | undefined;
+  let dumpDir: string | undefined;
+  let compareDir: string | undefined;
+  for (let index = 0; index < argv.length; index++) {
+    const flag = argv[index];
+    const raw = argv[index + 1];
+    const take = () => {
+      if (raw === undefined || raw.startsWith("--")) {
+        throw new Error(`参数 ${flag} 缺少值`);
+      }
+      index++;
+      return raw;
+    };
+    switch (flag) {
+      case "--workers":
+      case "-w":
+        workers = positiveIntFlag(flag, take());
+        break;
+      case "--jobs":
+      case "-j":
+        jobs = positiveIntFlag(flag, take());
+        break;
+      case "--pool-max":
+        poolMax = positiveIntFlag(flag, take());
+        break;
+      case "--servers":
+        servers = positiveIntFlag(flag, take());
+        break;
+      case "--scenario": {
+        const value = take();
+        if (value !== "default" && value !== "realistic") {
+          throw new Error(
+            `参数 --scenario 只认 default 或 realistic，收到 ${value}`,
+          );
+        }
+        scenario = value;
+        break;
+      }
+      case "--dump":
+        dumpDir = take();
+        break;
+      case "--compare":
+        compareDir = take();
+        break;
+      default:
+        throw new Error(`不认识的参数 ${flag}`);
+    }
+  }
+  return {
+    workers,
+    jobs,
+    poolMax: poolMax ?? poolMaxFromEnv(pgPoolMaxRaw),
+    scenario,
+    servers: servers ?? (scenario === "realistic" ? 2 : 1),
+    ...(dumpDir === undefined ? {} : { dumpDir }),
+    ...(compareDir === undefined ? {} : { compareDir }),
+  };
+}
+
+/** 响应里的随机 uuid（Job id、会话 id）：两次运行必然不同，归一成占位符。 */
+const UUID_PATTERN =
+  /[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/g;
+/** ISO 时间戳（opensAt 等 now() 相对值）：归一成占位符。 */
+const ISO_TIMESTAMP_PATTERN =
+  /\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2})/g;
+/** 毫秒级 epoch（turbo-stream 对 Date 的另一种编码）：归一成占位符。 */
+const EPOCH_MS_PATTERN = /\b\d{13}\b/g;
+
+/**
+ * 把 .data 响应里两次运行必然不同的值归一成占位符（#3353）：随机
+ * uuid、ISO 时间戳、毫秒级 epoch。只动这三类——排序、标题、价格、
+ * 距离、页码等业务内容原样保留，修复前后的一致性比对才有效。
+ */
+export function normalizeDump(body: string): string {
+  return body
+    .replace(ISO_TIMESTAMP_PATTERN, "<ts>")
+    .replace(UUID_PATTERN, "<uuid>")
+    .replace(EPOCH_MS_PATTERN, "<ms>");
+}
+
+/** 两份 dump 内容的比对差异（逐字符；空数组 = 完全一致）。 */
+export function compareDumps(a: string, b: string): string[] {
+  if (a === b) {
+    return [];
+  }
+  const diffs: string[] = [];
+  if (a.length !== b.length) {
+    diffs.push(`长度不同：a ${a.length} 字符、b ${b.length} 字符`);
+  }
+  let offset = 0;
+  const shared = Math.min(a.length, b.length);
+  while (offset < shared && a[offset] === b[offset]) {
+    offset++;
+  }
+  const around = (text: string) =>
+    text.slice(Math.max(0, offset - 24), offset + 24);
+  diffs.push(
+    `第 ${offset} 字符起不同：a「${around(a)}」b「${around(b)}」`,
   );
+  return diffs;
+}
+
+/** 状态码计数的一行文案：非 200 与网络失败（计为 0）都会单独列出。 */
+export function formatStatusCounts(counts: ReadonlyMap<number, number>): string {
+  return [...counts.entries()]
+    .sort(([a], [b]) => a - b)
+    .map(([status, count]) =>
+      status === 0 ? `网络错误×${count}` : `HTTP ${status}×${count}`,
+    )
+    .join("、");
+}
+
+/** 一轮压测的汇总：成功样本、失败原因、各状态码计数（网络失败计 0）。 */
+interface RoundResult {
+  samples: number[];
+  errors: number;
+  bytes: number[];
+  problems: string[];
+  statusCounts: Map<number, number>;
+}
+
+/**
+ * 把一轮请求归并成 RoundResult（#3353 验收标准 3）：延迟样本只收 200
+ * 且内容正确的响应（p95 不被 5xx 拉低），错误全部按状态码单独计数，
+ * 失败原因原样保留供打印示例。
+ */
+export function collectResults(results: readonly RequestResult[]): RoundResult {
+  const samples: number[] = [];
+  const bytes: number[] = [];
+  const problems: string[] = [];
+  const statusCounts = new Map<number, number>();
+  for (const result of results) {
+    statusCounts.set(result.status, (statusCounts.get(result.status) ?? 0) + 1);
+    if (result.ok) {
+      samples.push(result.latencyMs);
+      bytes.push(result.bytes);
+    } else {
+      problems.push(result.problem);
+    }
+  }
+  return {
+    samples,
+    errors: results.length - samples.length,
+    bytes,
+    problems,
+    statusCounts,
+  };
+}
+
+/** N 个请求同时发：cookie 按序号轮流发给各服务进程（--servers 多实例）。 */
+async function fireRound(
+  agent: Agent,
+  ports: readonly number[],
+  path: string,
+  cookies: readonly string[],
+  expectedTexts: readonly string[],
+): Promise<RoundResult> {
+  const pending = cookies.map((cookie, index) =>
+    getJobsData(agent, ports[index % ports.length], path, cookie, expectedTexts),
+  );
+  return collectResults(await Promise.all(pending));
+}
+
+/** 请求逐个串行发（realistic 的「串行 20 次」基线）。 */
+async function fireSerialRound(
+  agent: Agent,
+  ports: readonly number[],
+  path: string,
+  cookies: readonly string[],
+  expectedTexts: readonly string[],
+): Promise<RoundResult> {
+  const results: RequestResult[] = [];
+  for (const [index, cookie] of cookies.entries()) {
+    results.push(
+      await getJobsData(
+        agent,
+        ports[index % ports.length],
+        path,
+        cookie,
+        expectedTexts,
+      ),
+    );
+  }
+  return collectResults(results);
+}
+
+/** realistic 轮次的三种负载：串行基线、中等并发、峰值并发。 */
+const REALISTIC_LOADS = [
+  { label: "串行 20 次", serial: true, count: 20 },
+  { label: "50 并发", serial: false, count: 50 },
+  { label: "200 并发", serial: false, count: 200 },
+] as const;
+
+/** dump 文件名：worker-<工人序号>-<视图名>.txt（工人序号从 1 起）。 */
+function dumpFileName(workerIndex: number, slug: string): string {
+  return `worker-${workerIndex + 1}-${slug}.txt`;
+}
+
+/**
+ * --dump（#3353 验收标准 2 的前半）：DUMP_WORKER_COUNT 名工人 ×
+ * DUMP_VIEWS 四种视图，逐个请求（不并发，保证互不干扰），响应经
+ * normalizeDump 归一后写进 dir。返回是否全部成功。
+ */
+async function dumpViews(
+  agent: Agent,
+  ports: readonly number[],
+  cookies: readonly string[],
+  dir: string,
+): Promise<boolean> {
+  await mkdir(dir, { recursive: true });
+  let failed = false;
+  for (let workerIndex = 0; workerIndex < DUMP_WORKER_COUNT; workerIndex++) {
+    for (const view of DUMP_VIEWS) {
+      const result = await getJobsData(
+        agent,
+        ports[workerIndex % ports.length],
+        view.path,
+        cookies[workerIndex],
+        [],
+      );
+      if (!result.ok) {
+        console.error(
+          `--dump ${dumpFileName(workerIndex, view.slug)} 失败：${result.problem}`,
+        );
+        failed = true;
+        continue;
+      }
+      await writeFile(
+        join(dir, dumpFileName(workerIndex, view.slug)),
+        normalizeDump(result.body),
+        "utf8",
+      );
+    }
+  }
+  console.log(
+    `--dump：${DUMP_WORKER_COUNT} 名工人 × ${DUMP_VIEWS.length} 种视图已写入 ${dir}（uuid / 时间戳已归一，逐字节可比）`,
+  );
+  return !failed;
+}
+
+/**
+ * --compare（#3353 验收标准 2 的后半）：重新请求同样的视图，与 dir 里
+ * 上一次 dump 的内容逐字节比对。文件缺失或本次请求失败按不一致算。
+ * 返回是否全部一致。
+ */
+async function compareViews(
+  agent: Agent,
+  ports: readonly number[],
+  cookies: readonly string[],
+  dir: string,
+): Promise<boolean> {
+  const failures: string[] = [];
+  let sameCount = 0;
+  for (let workerIndex = 0; workerIndex < DUMP_WORKER_COUNT; workerIndex++) {
+    for (const view of DUMP_VIEWS) {
+      const name = dumpFileName(workerIndex, view.slug);
+      const previous = await readFile(
+        join(dir, name),
+        "utf8",
+      ).catch(() => undefined);
+      if (previous === undefined) {
+        failures.push(`${name}：${dir} 里没有上一次的 dump（先跑 --dump ${dir}）`);
+        continue;
+      }
+      const result = await getJobsData(
+        agent,
+        ports[workerIndex % ports.length],
+        view.path,
+        cookies[workerIndex],
+        [],
+      );
+      if (!result.ok) {
+        failures.push(`${name}：本次请求失败（${result.problem}）`);
+        continue;
+      }
+      const diffs = compareDumps(previous, normalizeDump(result.body));
+      if (diffs.length === 0) {
+        sameCount++;
+        continue;
+      }
+      failures.push(`${name}：${diffs.join("；")}`);
+    }
+  }
+  if (failures.length === 0) {
+    console.log(`--compare：${sameCount} 份 dump 与 ${dir} 里的基线全部一致`);
+    return true;
+  }
+  console.error(
+    `--compare：${failures.length} / ${DUMP_WORKER_COUNT * DUMP_VIEWS.length} 份不一致或失败：`,
+  );
+  for (const line of failures) {
+    console.error(`  ${line}`);
+  }
+  return false;
+}
+
+/**
+ * 真实分布场景的造数（#3353）。先走正常发布路径种一张模板 Job（
+ * withInstantPayment 立即确认支付，落库形状与生产发布完全一致），再按
+ * information_schema 里「非 generated、非 identity、非 nextval 默认值」
+ * 的列清单 INSERT … SELECT 复制 REALISTIC_COPY_COUNT 行——1 万行逐条走
+ * publishJob 要几分钟，一条 SQL 秒级。
+ *
+ * 复制行的 id 固定为 'bench-<g>'（不用随机 uuid）：suburb、工种、
+ * requester、开放阶段都按 hashtext(id) 散列分配，id 固定两次运行才分到
+ * 同一批，--dump / --compare 的响应才逐字节一致。模板行不改 id——
+ * withInstantPayment 确认支付后 job_payments 已引用它，改主键会撞外键；
+ * 它的散列分配字段（requester、开放阶段）单独显式指定（suburb、工种
+ * 保持发布时的 gardening / Ōtāhuhu），时刻对齐到固定基准。
+ */
+async function seedRealistic(opts: {
+  pool: Pool;
+  marketplace: Marketplace;
+  requesterIds: readonly string[];
+  workerIds: readonly string[];
+  workerCount: number;
+}): Promise<void> {
+  const { pool, marketplace, requesterIds, workerIds, workerCount } = opts;
+  const now = Date.now();
+  const template = await marketplace.publishJob({
+    requesterId: requesterIds[0],
+    title: "Bench realistic job 00000",
+    description: { text: "Garden tidy up, weeds and lawn edges.", lang: "en" },
+    price: 12_000,
+    categoryId: "gardening",
+    timeWindow: {
+      start: new Date(now + 60 * 60 * 1000),
+      end: new Date(now + 25 * 60 * 60 * 1000),
+    },
+    address: {
+      street: "12 Bench Lane",
+      suburb: "Ōtāhuhu",
+      city: "Auckland",
+      postcode: "1062",
+    },
+  });
+
+  // ---- ① 列清单：跳过 generated / identity / nextval 默认值的列 -------
+  const { rows: columnRows } = await pool.query<{
+    column_name: string;
+  }>(
+    `SELECT column_name FROM information_schema.columns
+     WHERE table_schema = 'public' AND table_name = 'jobs'
+       AND is_generated = 'NEVER' AND is_identity = 'NO'
+       AND (column_default IS NULL OR column_default NOT LIKE 'nextval%')
+     ORDER BY ordinal_position`,
+  );
+  const names = columnRows.map((row) => row.column_name);
+  if (names.length === 0) {
+    throw new Error("information_schema 里查不到 jobs 的列，造数中止");
+  }
+  // 复制行的覆盖值（其余列原样照抄模板行）：
+  // - status 按 g % 5 分布，40% open（票面「约 4000 张 open」）；
+  // - published_at 随 g 递减、time_window 随 g 逐分钟错开（#3089 的教训：
+  //   全部同刻开始时分页切页不定，错开让每一页的内容确定）。
+  const selectOf: Record<string, string> = {
+    id: `'bench-' || lpad(g::text, 5, '0')`,
+    title: `title || ' #' || g`,
+    status: `CASE WHEN g % 5 IN (0, 3) THEN 'open'
+                   WHEN g % 5 = 1 THEN 'expired'
+                   WHEN g % 5 = 2 THEN 'cancelled'
+                   ELSE 'completed' END`,
+    published_at: `$2::timestamptz - g * interval '1 minute'`,
+    time_window_start: `$2::timestamptz + g * interval '1 minute'`,
+    time_window_end: `$2::timestamptz + g * interval '1 minute' + interval '24 hours'`,
+  };
+  if (names.includes("submission_token")) {
+    // 提交令牌带部分唯一索引（WHERE submission_token IS NOT NULL）：
+    // 复制行不需要令牌，显式置空免得撞唯一。
+    selectOf.submission_token = "NULL";
+  }
+  await pool.query(
+    `INSERT INTO jobs (${names.map((name) => `"${name}"`).join(", ")})
+     SELECT ${names.map((name) => selectOf[name] ?? name).join(", ")}
+     FROM jobs, generate_series(1, ${REALISTIC_COPY_COUNT}) AS g
+     WHERE jobs.id = $1`,
+    [template.id, REALISTIC_BASE],
+  );
+  // 模板行只对齐固定时刻与状态（id 不能改：job_payments 已引用它）。
+  await pool.query(
+    `UPDATE jobs
+     SET status = 'open',
+         published_at = $1::timestamptz,
+         time_window_start = $1::timestamptz,
+         time_window_end = $1::timestamptz + interval '24 hours'
+     WHERE id = $2`,
+    [REALISTIC_BASE, template.id],
+  );
+
+  // ---- ② Requester 分配：300 个 Requester 轮流拥有一批单 --------------
+  // #3299 的查询风暴是「每个 requester 单独查一次 mark / 评分」：只有
+  // 1 个 requester 时触发不了，摊给 300 个才复现。
+  await pool.query(
+    `UPDATE jobs
+     SET requester_id = ($1::text[])[1 + abs(hashtext(id)::bigint) % $2]
+     WHERE requester_id = $3 AND id <> $4`,
+    [requesterIds, REALISTIC_REQUESTER_COUNT, requesterIds[0], template.id],
+  );
+  // 模板行的 id 是随机 uuid，散列两次运行不同：显式归第 1 个 Requester。
+  await pool.query(`UPDATE jobs SET requester_id = $1 WHERE id = $2`, [
+    requesterIds[0],
+    template.id,
+  ]);
+
+  // ---- ③ Suburb 分布：10 个 suburb（3 个超出 50km，看不见）-------------
+  // 模板行不参与散列，保持发布时的 Ōtāhuhu（距离排序页它在最前面，
+  // 内容两次运行一致）。
+  const suburbNames = REALISTIC_SUBURBS.map(([suburb]) => suburb);
+  const suburbCities = REALISTIC_SUBURBS.map(([, city]) => city);
+  await pool.query(
+    `UPDATE jobs
+     SET address_suburb = ($1::text[])[1 + abs(hashtext(id || 's')::bigint) % $3],
+         address_city = ($2::text[])[1 + abs(hashtext(id || 's')::bigint) % $3]
+     WHERE id LIKE 'bench-%' AND id <> $4`,
+    [suburbNames, suburbCities, REALISTIC_SUBURBS.length, template.id],
+  );
+
+  // ---- ④ 工种分布：不带准入证书的预置类目轮流用 ------------------------
+  // 模板行同样不参与散列，保持发布时的 gardening（快照已含该 id）。
+  const plainCategories = PRESET_CATEGORIES.filter(
+    (category) => category.requiredCredential === undefined,
+  ).map((category) => category.id);
+  await pool.query(
+    `UPDATE jobs
+     SET category_id = chosen.category,
+         category_snapshot = jsonb_set(jobs.category_snapshot, '{categoryId}', to_jsonb(chosen.category))
+     FROM (
+       SELECT id,
+              ($1::text[])[1 + abs(hashtext(id || 'c')::bigint) % $2] AS category
+       FROM jobs WHERE id LIKE 'bench-%'
+     ) AS chosen
+     WHERE jobs.id = chosen.id AND jobs.id <> $3`,
+    [plainCategories, plainCategories.length, template.id],
+  );
+
+  // ---- ⑤ 开放阶段：约 10% 的 open Job 在 Priority Window ---------------
+  // favorite_until / starts_at 已过、priority_until 未到 = Priority Window；
+  // 时间必须相对真实 now()：可见性判定拿真实时钟比较，固定时刻会失效。
+  await pool.query(
+    `INSERT INTO job_open_phases (job_id, favorite_until, priority_until, starts_at)
+     SELECT id, now() - interval '1 hour', now() + interval '1 day', now() - interval '2 hours'
+     FROM jobs
+     WHERE status = 'open'
+       AND id <> $1
+       AND abs(hashtext(id || 'p')::bigint) % 10 = 0`,
+    [template.id],
+  );
+  // 模板行固定给一个 Priority Window（同样的相对时刻），不靠散列抽取。
+  // 支付确认时 reopenPhasesOnPaymentConfirm 已写过一条（favorite_until 是
+  // now() 相对值，两次运行不同），所以用 upsert 覆盖成固定相对窗口。
+  await pool.query(
+    `INSERT INTO job_open_phases (job_id, favorite_until, priority_until, starts_at)
+     VALUES ($1, now() - interval '1 hour', now() + interval '1 day', now() - interval '2 hours')
+     ON CONFLICT (job_id) DO UPDATE
+     SET favorite_until = EXCLUDED.favorite_until,
+         priority_until = EXCLUDED.priority_until,
+         starts_at = EXCLUDED.starts_at,
+         favorite_pushed_at = NULL,
+         priority_pushed_at = NULL`,
+    [template.id],
+  );
+
+  // ---- ⑥ Assignment：2 万条（2000 completed + 18000 withdrawn 放弃）----
+  // worker_id 用 md5 随机值：表上没有外键，不会算到任何压测工人头上。
+  await pool.query(
+    `INSERT INTO assignments (id, job_id, worker_id, requester_id, status, grabbed_at, accepted_at, checked_in_at)
+     SELECT md5('a:' || j.id), j.id, md5('w:' || j.id), j.requester_id,
+            'completed',
+            $1::timestamptz - interval '21 days',
+            $1::timestamptz - interval '21 days',
+            $1::timestamptz - interval '20 days'
+     FROM jobs j
+     WHERE j.status = 'completed' AND j.id LIKE 'bench-%'`,
+    [REALISTIC_BASE],
+  );
+  // 18000 条放弃（票面「被抢单但大量放弃」）：withdrawn 行不受在岗唯一
+  // 索引约束（WHERE abandoned_at IS NULL AND no_show_at IS NULL），
+  // 同一张单可以叠 9 条。
+  await pool.query(
+    `INSERT INTO assignments (id, job_id, worker_id, requester_id, status, grabbed_at, abandoned_at)
+     SELECT md5('b:' || j.id || ':' || gs), j.id, md5('w2:' || j.id || ':' || gs), j.requester_id,
+            'withdrawn',
+            $1::timestamptz - interval '21 days',
+            $1::timestamptz - interval '20 days'
+     FROM (
+       SELECT id, requester_id FROM jobs
+       WHERE status IN ('expired', 'cancelled') AND id LIKE 'bench-%'
+       ORDER BY id LIMIT 2000
+     ) j,
+     generate_series(1, 9) AS gs`,
+    [REALISTIC_BASE],
+  );
+  // 每个压测工人保留约 3 条放弃记录（固定 id 顺序取前 3 × 工人数条，
+  // 槽位轮流分给工人），其余行的 md5 worker_id 不属于任何压测工人。
+  await pool.query(
+    `WITH picked AS (
+       SELECT id, (row_number() OVER (ORDER BY id) - 1) % $2 AS slot
+       FROM assignments
+       WHERE status = 'withdrawn' AND abandoned_at IS NOT NULL
+       LIMIT $3
+     )
+     UPDATE assignments a
+     SET worker_id = ($1::text[])[1 + picked.slot]
+     FROM picked
+     WHERE a.id = picked.id`,
+    [workerIds, workerCount, workerCount * REALISTIC_ABANDON_PER_WORKER],
+  );
+
+  // ---- ⑦ Block / Favorite：8000 条 ------------------------------------
+  // id 是随机 uuid，按 id 取「前 20 个」两次运行会取到不同的人，必须按
+  // 固定的 phone 排序圈人（+6422 / +6423 前缀是种数时定下的）。
+  await pool.query(
+    `INSERT INTO requester_worker_marks (owner_id, worker_id, kind, created_at)
+     SELECT r.id, w.id, 'block', $1::timestamptz
+     FROM (SELECT id FROM users WHERE phone LIKE '+6422%' ORDER BY phone LIMIT 20) r
+     CROSS JOIN (SELECT id FROM users WHERE phone LIKE '+6423%' ORDER BY phone) w`,
+    [REALISTIC_BASE],
+  );
+  await pool.query(
+    `INSERT INTO requester_worker_marks (owner_id, worker_id, kind, created_at)
+     SELECT r.id, w.id, 'favorite', $1::timestamptz
+     FROM (SELECT id FROM users WHERE phone LIKE '+6422%' ORDER BY phone OFFSET 20 LIMIT 20) r
+     CROSS JOIN (SELECT id FROM users WHERE phone LIKE '+6423%' ORDER BY phone) w`,
+    [REALISTIC_BASE],
+  );
+
+  // ---- ⑧ 刷新统计信息：让计划器看到 1 万张 Job 的真实分布 --------------
+  await pool.query("ANALYZE jobs");
+  await pool.query("ANALYZE assignments");
+  await pool.query("ANALYZE requester_worker_marks");
+  await pool.query("ANALYZE users");
+}
+
+async function main(): Promise<number> {
+  const args = parseArgs(process.argv.slice(2), process.env.PG_POOL_MAX);
+  const {
+    workers: workerCount,
+    jobs: jobCount,
+    poolMax,
+    scenario,
+    servers: serverCount,
+  } = args;
+  const realistic = scenario === "realistic";
 
   console.log(
     [
-      `抢单列表压测（#2477）：${workerCount} 个中文 Worker 同时 GET ${JOBS_DATA_PATH}`,
+      realistic
+        ? `抢单列表压测（#3353 真实分布）：${workerCount} 个 Worker（中英文各半）× ${REALISTIC_VIEWS.length} 种视图 × ${REALISTIC_LOADS.length} 种负载`
+        : `抢单列表压测（#2477）：${workerCount} 个中文 Worker 同时 GET ${JOBS_DATA_PATH}`,
       `机器：${os.platform()} ${os.arch()}（${os.cpus().length} 核）、Node ${process.version}`,
-      `种子：${workerCount} 个 Worker、${jobCount} 张 open Job；服务单进程、PG_POOL_MAX=${poolMax}`,
+      `种子：${
+        realistic
+          ? `${REALISTIC_REQUESTER_COUNT} 个 Requester、${workerCount} 个 Worker、约 1 万张 Job（4000 张 open、约 10% 在 Priority Window）、2 万条 Assignment、8000 条 Block/Favorite`
+          : `${workerCount} 个 Worker、${jobCount} 张 open Job`
+      }；服务 ${serverCount === 1 ? "单进程" : `${serverCount} 进程`}、PG_POOL_MAX=${poolMax}`,
+      ...(args.dumpDir === undefined ? [] : [`--dump：写 3 名工人 × 4 种视图到 ${args.dumpDir}`]),
+      ...(args.compareDir === undefined
+        ? []
+        : [`--compare：与 ${args.compareDir} 里的基线比对（有差异退出码 1）`]),
     ].join("\n"),
   );
 
@@ -489,9 +1180,15 @@ async function main(): Promise<number> {
   let pool: Pool | undefined;
   let s3Stub: S3Stub | undefined;
   let apiStub: ExternalApiStub | undefined;
-  let server: ProdServer | undefined;
+  const servers: ProdServer[] = [];
   const cleanup = once(async () => {
-    await server?.stop();
+    await Promise.all(
+      servers.map((server) =>
+        server.stop().catch((error: unknown) => {
+          console.error(`停服务进程失败：${String(error)}`);
+        }),
+      ),
+    );
     // 复用库时把压测种的数据清掉：这是共享的测试库，留下的 200 个
     // Worker / Job 会混进后面的测试。临时库直接 DROP，不用清。
     if (createdDb === undefined && pool !== undefined) {
@@ -559,34 +1256,15 @@ async function main(): Promise<number> {
     }
     const phoneOf = (index: number) =>
       `+6421${String(2_000_000 + index).padStart(7, "0")}`;
+    // default 场景的唯一 Requester（realistic 不用它，见下面 +6422 前缀）。
     const requester = await repo.createUser({
       phone: phoneOf(0),
       role: "requester",
     });
     const cookies: string[] = [];
+    const workerIds: string[] = [];
+    const requesterIds: string[] = [];
     const now = Date.now();
-    for (let index = 1; index <= workerCount; index++) {
-      const worker = await repo.createUser({
-        phone: phoneOf(index),
-        role: "worker",
-        lang: "zh-CN",
-      });
-      // 资料照 smoke-prod 的口径：常驻 Ōtāhuhu（Job 的 suburb）、半径 50km、
-      // 全部 Category 与 Equipment，200 人都看得到全部种子 Job。
-      await repo.saveWorkerProfile({
-        userId: worker.id,
-        homeSuburb: "Ōtāhuhu",
-        homeCity: "Auckland",
-        radiusKm: 50,
-        categoryIds: PRESET_CATEGORIES.map((category) => category.id),
-        equipment: [...EQUIPMENT_IDS],
-      });
-      cookies.push(
-        (await commitLogin(new Request("http://localhost/"), worker.id)).split(
-          ";",
-        )[0],
-      );
-    }
     const newJob = async (title: string, start: Date) =>
       repo.saveJob({
         requesterId: requester.id,
@@ -603,22 +1281,112 @@ async function main(): Promise<number> {
         addressCity: "Auckland",
         category: snapshotOf(gardening),
       });
-    // 错开每张单的开始时间（#3089）：分页按开始时间升序切页，全部同刻开始时
-    // 「第 1 页是哪些单」不确定，期望文本没法写。index 0 最早——jobTitleOf(0)
-    // 是第 1 页第 1 张，firstPageTitles 的期望才成立。
-    for (let index = 0; index < jobCount; index++) {
-      await newJob(
-        jobTitleOf(index),
-        new Date(now + 60 * 60 * 1000 + index * 60_000),
+    if (realistic) {
+      const seededAt = Date.now();
+      // 手机号按前缀圈人：种完的用户 id 是随机 uuid，造数 SQL 只能按
+      // phone 前缀圈出压测用户（Requester +6422、Worker +6423）。
+      for (let index = 0; index < REALISTIC_REQUESTER_COUNT; index++) {
+        requesterIds.push(
+          (
+            await repo.createUser({
+              phone: `+6422${String(3_000_000 + index).padStart(7, "0")}`,
+              role: "requester",
+            })
+          ).id,
+        );
+      }
+      for (let index = 1; index <= workerCount; index++) {
+        const worker = await repo.createUser({
+          phone: `+6423${String(4_000_000 + index).padStart(7, "0")}`,
+          role: "worker",
+          // 中英文各半：奇数 zh-CN、偶数 en，两条 i18n 路径都压到。
+          lang: index % 2 === 1 ? "zh-CN" : "en",
+        });
+        // 资料照 smoke-prod 的口径：常驻 Ōtāhuhu、半径 50km、全部
+        // Category 与 Equipment；suburb 在 50km 外的单看不到（真实分布）。
+        await repo.saveWorkerProfile({
+          userId: worker.id,
+          homeSuburb: "Ōtāhuhu",
+          homeCity: "Auckland",
+          radiusKm: 50,
+          categoryIds: PRESET_CATEGORIES.map((category) => category.id),
+          equipment: [...EQUIPMENT_IDS],
+        });
+        workerIds.push(worker.id);
+        cookies.push(
+          (await commitLogin(new Request("http://localhost/"), worker.id)).split(
+            ";",
+          )[0],
+        );
+      }
+      // 模板 Job 走正常发布路径（withInstantPayment 立即确认支付），其余
+      // 约 1 万张用 INSERT … SELECT 复制（见 seedRealistic）。
+      const marketplace = withInstantPayment(
+        createMarketplace({
+          clock: { now: () => new Date() },
+          repo,
+          payments: new FakePaymentGateway(),
+          notifier: new FakeNotifier(),
+          photos: new InMemoryPhotoStore(),
+          sms: new FakeSmsSender(),
+        }),
+      );
+      await seedRealistic({
+        pool,
+        marketplace,
+        requesterIds,
+        workerIds,
+        workerCount,
+      });
+      console.log(
+        `种子完成（${((Date.now() - seededAt) / 1000).toFixed(1)} 秒）：${REALISTIC_REQUESTER_COUNT} 个 Requester、${workerCount} 个 Worker、约 1 万张 Job（4000 张 open、约 10% 在 Priority Window）、2 万条 Assignment、8000 条 Block/Favorite`,
+      );
+    } else {
+      for (let index = 1; index <= workerCount; index++) {
+        const worker = await repo.createUser({
+          phone: phoneOf(index),
+          role: "worker",
+          lang: "zh-CN",
+        });
+        // 资料照 smoke-prod 的口径：常驻 Ōtāhuhu（Job 的 suburb）、半径 50km、
+        // 全部 Category 与 Equipment，200 人都看得到全部种子 Job。
+        await repo.saveWorkerProfile({
+          userId: worker.id,
+          homeSuburb: "Ōtāhuhu",
+          homeCity: "Auckland",
+          radiusKm: 50,
+          categoryIds: PRESET_CATEGORIES.map((category) => category.id),
+          equipment: [...EQUIPMENT_IDS],
+        });
+        cookies.push(
+          (await commitLogin(new Request("http://localhost/"), worker.id)).split(
+            ";",
+          )[0],
+        );
+      }
+      // 错开每张单的开始时间（#3089）：分页按开始时间升序切页，全部同刻开始时
+      // 「第 1 页是哪些单」不确定，期望文本没法写。index 0 最早——jobTitleOf(0)
+      // 是第 1 页第 1 张，firstPageTitles 的期望才成立。
+      for (let index = 0; index < jobCount; index++) {
+        await newJob(
+          jobTitleOf(index),
+          new Date(now + 60 * 60 * 1000 + index * 60_000),
+        );
+      }
+      console.log(
+        `种子完成：1 个 Requester、${workerCount} 个 Worker、${jobCount} 张 open Job`,
       );
     }
-    console.log(
-      `种子完成：1 个 Requester、${workerCount} 个 Worker、${jobCount} 张 open Job`,
-    );
 
     // ---- 构建并起生产服务 ---------------------------------------------
-    const port = await freePort();
-    const appOrigin = `http://127.0.0.1:${port}`;
+    // --servers N 起 N 个进程（realistic 默认 2，模拟 #3365 验收时的
+    // 双实例部署）；请求按序号轮流发。每个进程自己一个 PG 连接池
+    // （各 PG_POOL_MAX 条），总连接数 = 进程数 × PG_POOL_MAX。
+    const ports: number[] = [];
+    for (let index = 0; index < serverCount; index++) {
+      ports.push(await freePort());
+    }
+    const appOrigin = `http://127.0.0.1:${ports[0]}`;
     console.log(`npm run build（APP_ORIGIN=${appOrigin}）……`);
     const build = await run("npm", ["run", "build"], {
       ...process.env,
@@ -628,40 +1396,46 @@ async function main(): Promise<number> {
       console.error(build.output);
       throw new Error("npm run build 失败");
     }
-    console.log("生产构建完成，正在起服务……");
-    server = await ProdServer.start(port, {
-      ...process.env,
-      NODE_ENV: "production",
-      HOST: "127.0.0.1",
-      PORT: String(port),
-      APP_ORIGIN: appOrigin,
-      SESSION_SECRET: sessionSecret,
-      DATABASE_URL: databaseUrl,
-      // AWS_SMS_* 假凭据：生产组装要求配齐必填项，不会真发短信。
-      AWS_SMS_REGION: "ap-southeast-2",
-      AWS_SMS_ACCESS_KEY_ID: "bench-fake",
-      AWS_SMS_SECRET_ACCESS_KEY: "bench-fake-secret",
-      AWS_SMS_ORIGINATION_IDENTITY: "bench-fake-pool",
-      // 地址补全与翻译都开启，上游指向本进程的桩（假凭据打到桩，
-      // 不连外网，也不读宿主机 .env）。
-      ...addressFinderEnv(apiStub),
-      ...googleTranslateEnv(apiStub),
-      // Stripe 必填项给测试假值（#1452 起缺了拒绝启动）；本压测只发 GET，
-      // 走不到收款路径。
-      STRIPE_SECRET_KEY: "sk_test_bench_fake",
-      STRIPE_PUBLISHABLE_KEY: "pk_test_bench_fake",
-      STRIPE_ALLOW_TEST_KEYS: "true",
-      STRIPE_WEBHOOK_SECRET: "whsec_bench_fake",
-      // PAYMENT_GATEWAY 是只给 Vitest 的替身开关，生产设非空值拒绝启动，
-      // 显式置空不受 shell 影响。
-      PAYMENT_GATEWAY: "",
-      // 银行账号加密密钥生产必填（#1380）。
-      BANK_ACCOUNT_ENCRYPTION_KEYS: PRODUCTION_BANK_ACCOUNT_KEYS,
-      // 照片走真实 S3PhotoStore，指向本进程的桩。
-      ...s3Env(s3Stub),
-      PG_POOL_MAX: String(poolMax),
-    });
-    console.log(`生产服务就绪：${appOrigin}`);
+    console.log(`生产构建完成，正在起 ${serverCount} 个服务进程……`);
+    for (const port of ports) {
+      servers.push(
+        await ProdServer.start(port, {
+          ...process.env,
+          NODE_ENV: "production",
+          HOST: "127.0.0.1",
+          PORT: String(port),
+          APP_ORIGIN: appOrigin,
+          SESSION_SECRET: sessionSecret,
+          DATABASE_URL: databaseUrl,
+          // AWS_SMS_* 假凭据：生产组装要求配齐必填项，不会真发短信。
+          AWS_SMS_REGION: "ap-southeast-2",
+          AWS_SMS_ACCESS_KEY_ID: "bench-fake",
+          AWS_SMS_SECRET_ACCESS_KEY: "bench-fake-secret",
+          AWS_SMS_ORIGINATION_IDENTITY: "bench-fake-pool",
+          // 地址补全与翻译都开启，上游指向本进程的桩（假凭据打到桩，
+          // 不连外网，也不读宿主机 .env）。
+          ...addressFinderEnv(apiStub),
+          ...googleTranslateEnv(apiStub),
+          // Stripe 必填项给测试假值（#1452 起缺了拒绝启动）；本压测只发 GET，
+          // 走不到收款路径。
+          STRIPE_SECRET_KEY: "sk_test_bench_fake",
+          STRIPE_PUBLISHABLE_KEY: "pk_test_bench_fake",
+          STRIPE_ALLOW_TEST_KEYS: "true",
+          STRIPE_WEBHOOK_SECRET: "whsec_bench_fake",
+          // PAYMENT_GATEWAY 是只给 Vitest 的替身开关，生产设非空值拒绝启动，
+          // 显式置空不受 shell 影响。
+          PAYMENT_GATEWAY: "",
+          // 银行账号加密密钥生产必填（#1380）。
+          BANK_ACCOUNT_ENCRYPTION_KEYS: PRODUCTION_BANK_ACCOUNT_KEYS,
+          // 照片走真实 S3PhotoStore，指向本进程的桩。
+          ...s3Env(s3Stub),
+          PG_POOL_MAX: String(poolMax),
+        }),
+      );
+    }
+    console.log(
+      `生产服务就绪：${ports.map((port) => `http://127.0.0.1:${port}`).join("、")}`,
+    );
 
     // keep-alive、socket 上限等于并发数：预热后 200 条连接全部复用，
     // 计时不含建连。map 同步建好全部请求再 Promise.all，才是真同时发。
@@ -671,36 +1445,55 @@ async function main(): Promise<number> {
       maxFreeSockets: workerCount,
     });
 
-    const fireRound = async (
-      expectedTexts: readonly string[],
-    ): Promise<{
-      samples: number[];
-      errors: number;
-      bytes: number[];
-      problems: string[];
-    }> => {
-      const pending = cookies.map((cookie) =>
-        getJobsData(agent, port, cookie, expectedTexts),
-      );
-      const results = await Promise.all(pending);
-      const samples: number[] = [];
-      const bytes: number[] = [];
-      const problems: string[] = [];
-      for (const result of results) {
-        if (result.ok) {
-          samples.push(result.latencyMs);
-          bytes.push(result.bytes);
-        } else {
-          problems.push(result.problem);
+    if (realistic) {
+      // dump / compare 先跑（GET 不改数据，跟压测轮次的先后不影响结果；
+      // 放在前面是让一致性校验不受压测轮次里任何意外的影响）。
+      if (args.dumpDir !== undefined) {
+        const dumped = await dumpViews(agent, ports, cookies, args.dumpDir);
+        if (!dumped) {
+          void agent.destroy();
+          return 1;
         }
       }
-      return {
-        samples,
-        errors: results.length - samples.length,
-        bytes,
-        problems,
-      };
-    };
+      let compareOk = true;
+      if (args.compareDir !== undefined) {
+        compareOk = await compareViews(
+          agent,
+          ports,
+          cookies,
+          args.compareDir,
+        );
+      }
+      // 三种视图 × 三种负载：串行 20 次是基线，50 / 200 并发看池占用。
+      // expectedTexts 留空：realistic 的内容按 hashtext 散列分布，固定
+      // 期望文本写不出来；失败判定靠状态码计数（非 200 单独列出）。
+      for (const view of REALISTIC_VIEWS) {
+        for (const load of REALISTIC_LOADS) {
+          const loadCookies = cookies.slice(
+            0,
+            Math.min(load.count, cookies.length),
+          );
+          const sampler = startSampler(pool, datname);
+          const round = load.serial
+            ? await fireSerialRound(agent, ports, view.path, loadCookies, [])
+            : await fireRound(agent, ports, view.path, loadCookies, []);
+          await sampler.stop();
+          printSummary(
+            `realistic ${view.label} · ${load.label}`,
+            summarize(round.samples, round.errors, round.bytes),
+            sampler,
+            round.statusCounts,
+          );
+          if (round.errors > 0) {
+            console.log(
+              `  错误示例：${[...new Set(round.problems)].slice(0, 3).join("；")}`,
+            );
+          }
+        }
+      }
+      void agent.destroy();
+      return compareOk ? 0 : 1;
+    }
 
     // ---- 场景①：译文已缓存 -------------------------------------------
     // 分页后 .data 只含第 1 页（#3089，STR-017）：期望文本只取第 1 页
@@ -709,14 +1502,26 @@ async function main(): Promise<number> {
     console.log(
       `\n预热一轮（把第 1 页 ${warmupTitles.length} 个标题的译文写进缓存）……`,
     );
-    const warmup = await fireRound(warmupTitles);
+    const warmup = await fireRound(
+      agent,
+      ports,
+      JOBS_DATA_PATH,
+      cookies,
+      warmupTitles,
+    );
     if (warmup.errors > 0) {
       console.warn(
         `预热有 ${warmup.errors} 个失败（如：${warmup.problems[0] ?? "?"}），场景①的缓存前提可能不成立`,
       );
     }
     const sampler1 = startSampler(pool, datname);
-    const round1 = await fireRound(warmupTitles);
+    const round1 = await fireRound(
+      agent,
+      ports,
+      JOBS_DATA_PATH,
+      cookies,
+      warmupTitles,
+    );
     await sampler1.stop();
     printSummary(
       `场景① ${workerCount} 人同时刷新（标题译文已缓存）`,
@@ -735,7 +1540,13 @@ async function main(): Promise<number> {
     const sampler2 = startSampler(pool, datname);
     // 只认译文：翻译失败的响应回落显示原文标题（仍含 coldTitle），
     // 不能算成功，否则场景②的数字会把失败路径当正常路径。
-    const round2 = await fireRound([translatedOf(coldTitle)]);
+    const round2 = await fireRound(
+      agent,
+      ports,
+      JOBS_DATA_PATH,
+      cookies,
+      [translatedOf(coldTitle)],
+    );
     await sampler2.stop();
     const translateRequests =
       apiStub.requests.filter((path) => path === TRANSLATE_PATH).length -

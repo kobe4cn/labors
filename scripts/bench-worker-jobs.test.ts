@@ -1,10 +1,16 @@
-// bench-worker-jobs 的纯函数单测（#2477）：压测脚本本身不跑进 CI，
-// 只测百分位与汇总的计算。最近秩口径：第 ceil(p/100·n) 个（升序）。
+// bench-worker-jobs 的纯函数单测（#2477、#3353）：压测脚本本身不跑进
+// CI，只测纯计算：百分位与汇总、命令行参数解析、dump 归一与比对、
+// 状态码计数、错误与耗时样本的分离。最近秩口径：第 ceil(p/100·n) 个（升序）。
 import { describe, expect, it } from "vitest";
 
 import {
+  collectResults,
+  compareDumps,
   firstPageTitles,
+  formatStatusCounts,
   jobTitleOf,
+  normalizeDump,
+  parseArgs,
   percentile,
   poolMaxFromEnv,
   summarize,
@@ -122,5 +128,178 @@ describe("poolMaxFromEnv", () => {
 
   it.each(["abc", "0", "-3", "1.5"])("值为 %s 时抛出说明 PG_POOL_MAX 不合法的错误", (raw) => {
     expect(() => poolMaxFromEnv(raw)).toThrow(/PG_POOL_MAX/);
+  });
+});
+
+describe("parseArgs（#3353）", () => {
+  it("无参数：200 workers、20 jobs、default 场景、单进程、PG_POOL_MAX 兜底", () => {
+    expect(parseArgs([], undefined)).toEqual({
+      workers: 200,
+      jobs: 20,
+      poolMax: 10,
+      scenario: "default",
+      servers: 1,
+    });
+    expect(parseArgs([], "25")).toMatchObject({ poolMax: 25 });
+  });
+
+  it("realistic 场景默认起 2 个服务进程（多实例）", () => {
+    expect(parseArgs(["--scenario", "realistic"], undefined)).toMatchObject({
+      scenario: "realistic",
+      servers: 2,
+    });
+    expect(parseArgs(["--scenario", "default"], undefined).servers).toBe(1);
+  });
+
+  it("显式 --servers 覆盖场景默认值", () => {
+    expect(
+      parseArgs(["--scenario", "realistic", "--servers", "3"], undefined).servers,
+    ).toBe(3);
+    expect(parseArgs(["--servers", "4"], undefined).servers).toBe(4);
+  });
+
+  it("-w / -j / --pool-max 设数量与池上限", () => {
+    const args = parseArgs(["-w", "50", "-j", "5", "--pool-max", "4"], "9");
+    expect(args).toMatchObject({ workers: 50, jobs: 5, poolMax: 4 });
+  });
+
+  it("--dump / --compare 记录目录；不给时键不存在", () => {
+    const withDirs = parseArgs(
+      ["--dump", "/tmp/bench-dump", "--compare", "/tmp/bench-base"],
+      undefined,
+    );
+    expect(withDirs.dumpDir).toBe("/tmp/bench-dump");
+    expect(withDirs.compareDir).toBe("/tmp/bench-base");
+    expect(parseArgs([], undefined)).not.toHaveProperty("dumpDir");
+    expect(parseArgs([], undefined)).not.toHaveProperty("compareDir");
+  });
+
+  it.each(["fast", "REALISTIC", ""])("--scenario 只认 default / realistic：%s 抛错", (value) => {
+    expect(() => parseArgs(["--scenario", value], undefined)).toThrow(
+      /--scenario 只认 default 或 realistic/,
+    );
+  });
+
+  it("不认识的参数抛错（拼错静默忽略会跑错场景）", () => {
+    expect(() => parseArgs(["--worker", "5"], undefined)).toThrow(/不认识的参数/);
+  });
+
+  it("缺值的参数抛错，值是下一个 flag 也算缺值", () => {
+    expect(() => parseArgs(["--workers"], undefined)).toThrow(/缺少值/);
+    expect(() => parseArgs(["--workers", "--jobs", "5"], undefined)).toThrow(/缺少值/);
+    expect(() => parseArgs(["--dump"], undefined)).toThrow(/缺少值/);
+  });
+
+  it("数量类参数必须是正整数", () => {
+    expect(() => parseArgs(["--workers", "0"], undefined)).toThrow(/正整数/);
+    expect(() => parseArgs(["-j", "abc"], undefined)).toThrow(/正整数/);
+    expect(() => parseArgs(["--pool-max", "1.5"], undefined)).toThrow(/正整数/);
+  });
+});
+
+describe("normalizeDump（#3353）", () => {
+  it("uuid 归一成 <uuid>", () => {
+    expect(normalizeDump('{"id":"0d0e6b1a-2c3d-4e5f-6a7b-8c9d0e1f2a3b"}')).toBe(
+      '{"id":"<uuid>"}',
+    );
+  });
+
+  it("ISO 时间戳归一成 <ts>（带与不带毫秒都算）", () => {
+    expect(normalizeDump('"opensAt":"2026-06-01T12:00:00.000Z"')).toBe(
+      '"opensAt":"<ts>"',
+    );
+    expect(normalizeDump('"opensAt":"2026-06-01T12:00:00Z"')).toBe(
+      '"opensAt":"<ts>"',
+    );
+  });
+
+  it("13 位毫秒 epoch 归一成 <ms>，其他位数不动", () => {
+    expect(normalizeDump('"at":1750000000000')).toBe('"at":<ms>');
+    expect(normalizeDump('"at":175000000000')).toBe('"at":175000000000');
+  });
+
+  it("业务内容原样保留（标题、价格、排序）", () => {
+    const body = '{"title":"Bench job 001","price":12000,"sort":"distance"}';
+    expect(normalizeDump(body)).toBe(body);
+  });
+});
+
+describe("compareDumps（#3353）", () => {
+  it("完全一致返回空数组", () => {
+    expect(compareDumps("同一份内容", "同一份内容")).toEqual([]);
+  });
+
+  it("长度不同：报长度差异 + 首个不同位置", () => {
+    const diffs = compareDumps("page-1", "page-12");
+    expect(diffs).toHaveLength(2);
+    expect(diffs[0]).toContain("长度不同");
+    // 前 6 个字符一致，a 在第 6 字符（0 起）处已到头。
+    expect(diffs[1]).toContain("第 6 字符");
+  });
+
+  it("同长度：报首个不同字符及前后上下文", () => {
+    const diffs = compareDumps("sort=distance&page=3", "sort=dtstance&page=3");
+    expect(diffs).toHaveLength(1);
+    expect(diffs[0]).toContain("第 6 字符");
+    expect(diffs[0]).toContain("di");
+    expect(diffs[0]).toContain("dt");
+  });
+});
+
+describe("formatStatusCounts（#3353）", () => {
+  it("按状态码升序，非 200 单独列出", () => {
+    const counts = new Map<number, number>([
+      [500, 3],
+      [200, 197],
+      [503, 1],
+    ]);
+    expect(formatStatusCounts(counts)).toBe("HTTP 200×197、HTTP 500×3、HTTP 503×1");
+  });
+
+  it("网络失败计为状态码 0，写成「网络错误×N」", () => {
+    expect(formatStatusCounts(new Map([[0, 2]]))).toBe("网络错误×2");
+  });
+});
+
+describe("collectResults（#3353 验收标准 3：错误单独计数，不混进耗时样本）", () => {
+  const result = (overrides: Partial<{
+    ok: boolean;
+    latencyMs: number;
+    status: number;
+    bytes: number;
+    problem: string;
+  }>) => ({
+    latencyMs: 0,
+    ok: true,
+    problem: "",
+    bytes: 0,
+    status: 200,
+    body: "",
+    ...overrides,
+  });
+
+  it("200 且内容正确 → 进耗时样本；错误只进状态码计数", () => {
+    const round = collectResults([
+      result({ latencyMs: 100, bytes: 10 }),
+      result({ ok: false, problem: "HTTP 500", status: 500 }),
+      result({ latencyMs: 300, bytes: 30 }),
+      result({ ok: false, problem: "连接被拒", status: 0 }),
+    ]);
+    expect(round.samples).toEqual([100, 300]);
+    expect(round.bytes).toEqual([10, 30]);
+    expect(round.errors).toBe(2);
+    expect(round.statusCounts.get(200)).toBe(2);
+    expect(round.statusCounts.get(500)).toBe(1);
+    expect(round.statusCounts.get(0)).toBe(1);
+    expect(round.problems).toEqual(["HTTP 500", "连接被拒"]);
+  });
+
+  it("200 但缺期望文本算错误，计进 HTTP 200 那一档", () => {
+    const round = collectResults([
+      result({ ok: false, problem: "响应体里没有期望文本", status: 200 }),
+    ]);
+    expect(round.samples).toEqual([]);
+    expect(round.errors).toBe(1);
+    expect(round.statusCounts.get(200)).toBe(1);
   });
 });
