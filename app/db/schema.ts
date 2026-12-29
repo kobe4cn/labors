@@ -537,7 +537,7 @@ export const assignments = pgTable(
     }),
     acceptedAt: timestamp("accepted_at", { withTimezone: true, mode: "date" }),
     /**
-     * 验收方式（#3318）：acceptance 写入，manual（运营手动）或 auto
+     * 验收方式（#3318）：acceptance 写入，manual（发单方手动）或 auto
      *（72h 窗口自动）。旧行为 NULL，事件记录按 72h 窗口推断显示。
      */
     acceptanceMethod: text("acceptance_method").$type<"manual" | "auto">(),

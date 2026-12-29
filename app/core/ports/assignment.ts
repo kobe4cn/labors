@@ -134,7 +134,7 @@ export interface Assignment {
   acceptanceReminderAttempts?: number;
   acceptedAt?: Date;
   /**
-   * 验收方式（#3318）：acceptance 写入，manual（运营手动验收）或
+   * 验收方式（#3318）：acceptance 写入，manual（发单方手动验收）或
    * auto（72h 窗口自动验收）。旧数据没有这个键，读回不带，事件
    * 记录按 72h 窗口推断显示。
    */
