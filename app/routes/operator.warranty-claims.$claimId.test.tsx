@@ -877,6 +877,38 @@ describe("action：另派的字段错误（400，Claim 不变、没有返修单�
     await expectRefusedUntouched(claimId);
   });
 
+  it("目标 Worker 被 Ban：400 workerBanned（专用错误键，#3329），Claim 与返修单不变", async () => {
+    await seedUsers();
+    // 被 Ban 的第三名 Worker（seed 方式照 core 的 ban 用例：先落账号再 ban，
+    // banWorker 对不存在的用户抛错）。
+    await createUser("worker-banned", "+64210000008", "worker");
+    await state.repo!.banWorker({
+      workerId: "worker-banned",
+      operatorId: FINANCE_ID,
+      reason: "serious violation",
+      expiresAt: null,
+      at: RAISED_AT,
+    });
+    const claimId = await seedClaim();
+    const route = await loadRoute();
+    const cookie = await financeCookie();
+
+    expect(
+      await failureOf(() =>
+        route.action(
+          actionArgs(
+            claimId,
+            assignForm({ workerId: "worker-banned", fee: "50" }),
+            sameOrigin(cookie),
+          ),
+        ),
+      ),
+    ).toEqual({ status: 400, data: { error: "workerBanned" } });
+    await expectRefusedUntouched(claimId);
+    // 命令被拒：一条审计都不落
+    expect(await auditCount()).toBe(0);
+  });
+
   it.each(NON_STRING_FORMS)("Worker%s：400 workerId", async (_label, mutate) => {
     const claimId = await seedRefused();
     const route = await loadRoute();
@@ -1768,6 +1800,26 @@ describe("/operator/warranty-claims/:claimId 渲染：处理表单只对财务�
       "This Worker cannot be assigned. Enter the account id of another Worker; it cannot be the original Worker.",
     ]);
     expect(describedTexts(workerWrong, "fee")).toEqual([
+      "Paid by the platform when the Requester confirms the repair. More than NZ$0 and no more than what is still available for this Job.",
+    ]);
+  });
+
+  it("被 Ban 的专用错误键 workerBanned：workerId 控件挂 Ban 专用文案，不出现通用提示（#3329）", () => {
+    const html = renderDetail(
+      { isFinance: true, canAssign: true },
+      { error: "workerBanned" },
+    );
+
+    // 帮助文字 + 新文案，顺序与通用提示时一致（aria-describedby 念出来）
+    expect(describedTexts(html, "workerId")).toEqual([
+      "The account id of another Worker, e.g. worker-2. It cannot be the original Worker.",
+      "This Worker is currently banned and cannot be assigned.",
+    ]);
+    // 通用提示不再出现：两种原因各有各的话（否定断言靠上面的正面断言不空过）
+    expect(html).not.toContain("This Worker cannot be assigned.");
+    expect(invalidInputNames(html)).toEqual(["workerId"]);
+    // 返修费控件不跟着标错
+    expect(describedTexts(html, "fee")).toEqual([
       "Paid by the platform when the Requester confirms the repair. More than NZ$0 and no more than what is still available for this Job.",
     ]);
   });

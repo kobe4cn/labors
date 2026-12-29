@@ -2550,7 +2550,7 @@ describe("返修指派（财务 Operator 另派 Worker，#458）", () => {
     expect(await ctx.repo.listLedgerEntries()).toEqual(ledgerBefore);
   });
 
-  it("被 Ban 的 Worker 不能被指派：WarrantyRepairWorkerError，Claim 状态、返修单与账本不变", async () => {
+  it("被 Ban 的 Worker 不能被指派：专用子类 WarrantyRepairWorkerBannedError（#3329），Claim 状态、返修单与账本不变", async () => {
     const ctx = await refusedClaim();
     // setup 不建用户（w1、w2 都不是 users 行），banWorker 对不存在的
     // 用户抛错，先落被 Ban 的第三名 Worker。
@@ -2572,6 +2572,10 @@ describe("返修指派（财务 Operator 另派 Worker，#458）", () => {
     const error = await p.catch((e: unknown) => e);
     expect(error).toBeInstanceOf(Error);
     expect((error as Error).message).not.toContain("serious violation");
+    // 专用的子类（#3329）：路由按 name 映射成「被禁用」的字段提示，与
+    // 其他原因（原 Worker、账号不存在、角色不对）的通用提示分开。仍是
+    // WarrantyRepairWorkerError（上面的 toThrow 与既有判断都不变）。
+    expect((error as Error).name).toBe("WarrantyRepairWorkerBannedError");
 
     expect((await ctx.store.get(ctx.raised.id))?.status).toBe("refused");
     expect(await ctx.store.getRepairByClaim(ctx.raised.id)).toBeUndefined();

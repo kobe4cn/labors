@@ -295,11 +295,13 @@ describe("/operator/jobs/:jobId/ledger loader：权限门禁", () => {
     ]);
     // 合计与分录加总一致（验收标准 1）；收款合计 = Secured Amount 14400
     // + Service Fee 2400（发单方实付三项之和）。夹具没有支付手续费分录，
-    // 为 0。
+    // 为 0。#3427：退款 5400 还没派发（无网关记录），已退 0、进待派发。
     expect(data.totals).toEqual({
       collectedCents: 16800,
-      refundedCents: 5400,
+      refundedCents: 0,
       refundFailedCents: 0,
+      refundShortfallCents: 0,
+      refundProcessingCents: 5400,
       paidToWorkerCents: 9000,
       serviceFeeCents: 2400,
       paymentFeeCents: 0,
@@ -702,10 +704,11 @@ describe("/operator/jobs/:jobId/ledger loader：线下转账登记（#3058）", 
       failedCents: 0,
       offlineTransferCents: 2000,
     });
-    // 合计（LEDG-005）：Refund 5400（无网关记录，待派发口径）+ Guarantee
-    // 2000（已登记）进退款合计；登记那笔不再进失败合计，别的 Job 的
-    // 1000 也不混入。
-    expect(data.totals.refundedCents).toBe(7400);
+    // 合计（LEDG-005、#3427）：Guarantee 2000（已登记）进退款合计；
+    // Refund 5400 无网关记录，进待派发、不计入已退；登记那笔不再进失败
+    // 合计，别的 Job 的 1000 也不混入。
+    expect(data.totals.refundedCents).toBe(2000);
+    expect(data.totals.refundProcessingCents).toBe(5400);
     expect(data.totals.refundFailedCents).toBe(0);
     // 登记的参考号、备注、登记人 id 不下发。
     const serialized = JSON.stringify(data);
@@ -739,7 +742,9 @@ describe("/operator/jobs/:jobId/ledger loader：线下转账登记（#3058）", 
       failedCents: 2000,
       offlineTransferCents: 0,
     });
-    expect(data.totals.refundedCents).toBe(5400);
+    // #3427：Refund 5400 无网关记录进待派发，已退 0。
+    expect(data.totals.refundedCents).toBe(0);
+    expect(data.totals.refundProcessingCents).toBe(5400);
     expect(data.totals.refundFailedCents).toBe(2000);
   });
 });

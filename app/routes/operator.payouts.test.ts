@@ -487,6 +487,57 @@ describe("/operator/payouts loader：统计卡与历史表格", () => {
     expect(after.missingBankAccount).toEqual([]);
   });
 
+  it("确认弹窗的明细 previewLines：每人笔数与随后 action 写出的批次行 payableEntryIds 同口径，金额合计等于实付总额（#3329）", async () => {
+    const { operatorPayouts, getServerMarketplace } = await loadRoutes();
+    const cookie = await createOperator(
+      "operator-1",
+      "+64210000004",
+      "finance",
+    );
+    await acceptedJob(getServerMarketplace());
+    await acceptedJob(getServerMarketplace(), "w2", 5_500);
+    await bankedWorker("w1", "+64210000012");
+    await bankedWorker("w2", "+64210000013");
+    // w1 另有一笔 Bonus 入账：笔数按「本批将覆盖的 PAYABLE 入账条目」算，
+    // 不是 Job 数——w1 有 2 个 Job 才 1 笔的是反例。
+    await state.repo!.appendLedgerEntry({
+      at: NOW,
+      from: "BONUS",
+      to: "PAYABLE:w1",
+      amount: 2_550,
+      memo: "Bonus (test fixture)",
+    });
+
+    const before = await operatorPayouts.loader(
+      payoutsLoaderArgs({ Cookie: cookie }),
+    );
+    // 每人一行：显示名（非种子又没有姓名回落 id 本身）、笔数、实付金额
+    expect(before.previewLines).toEqual([
+      { workerId: "w1", workerName: "w1", entryCount: 2, amount: 12_550 },
+      { workerId: "w2", workerName: "w2", entryCount: 1, amount: 5_500 },
+    ]);
+    // 明细表底部的合计：金额合计 = 实付总额（与确认按钮同源），笔数合计 = 各行之和
+    expect(
+      before.previewLines.reduce((sum, line) => sum + line.amount, 0),
+    ).toBe(before.payoutTotal);
+    expect(
+      before.previewLines.reduce((sum, line) => sum + line.entryCount, 0),
+    ).toBe(3);
+
+    await operatorPayouts.action(
+      actionArgs({ Cookie: cookie }, { body: payoutIntentBody() }),
+    );
+
+    // 同口径落在批次行上：弹窗的笔数 = 建批行 payableEntryIds 的长度
+    const lines = await state.repo!.listPayoutLines();
+    expect(
+      lines.map((line) => [line.workerId, line.amount, line.payableEntryIds.length]),
+    ).toEqual([
+      ["w1", 12_550, 2],
+      ["w2", 5_500, 1],
+    ]);
+  });
+
   it("zh-CN：上次打款占位随语言（仍为「—」）", async () => {
     const { operatorPayouts } = await loadRoutes();
     const cookie = await createOperator(

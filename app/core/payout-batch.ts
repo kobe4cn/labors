@@ -70,14 +70,50 @@ export function coveredPayableEntryIds(
 }
 
 /**
+ * 按 Worker 列出「本批将覆盖的 PAYABLE 入账条目 id」（#3329）：该 Worker
+ * 所有 `to === "PAYABLE:<w>"` 的条目，去掉已在 pending / paid 行里的
+ * （账本顺序）。draftPayoutBatch 建批行与 previewPayout 的每人「笔数」
+ * 共用这一个函数，确认弹窗的笔数与批次行的 payableEntryIds.length
+ * 必然同口径。workerIds 里的每个人都有一条目（可能为空数组）；名单外
+ * 的 Worker 的条目不收。常数次遍历，不对每个 Worker 各扫一遍账本。
+ */
+export function uncoveredPayableEntryIds(
+  workerIds: readonly string[],
+  ledgerEntries: readonly LedgerEntry[],
+  existingLines: readonly PayoutBatchLine[],
+): Map<string, string[]> {
+  const covered = coveredPayableEntryIds(existingLines);
+  const idsByWorker = new Map<string, string[]>();
+  for (const workerId of workerIds) {
+    idsByWorker.set(workerId, []);
+  }
+  for (const entry of ledgerEntries) {
+    if (!entry.to.startsWith(PAYABLE_PREFIX) || covered.has(entry.id)) {
+      continue;
+    }
+    const ids = idsByWorker.get(entry.to.slice(PAYABLE_PREFIX.length));
+    if (ids !== undefined) {
+      ids.push(entry.id);
+    }
+  }
+  return idsByWorker;
+}
+
+/** 打款预览的一行（#3329）：计划行另带「笔数」，给确认弹窗的工人明细表。 */
+export type PayoutPreviewLine = PayoutPlanLine & {
+  /** 本批将覆盖的 PAYABLE 入账条数（含 Bonus、返修费等所有入账条目）。 */
+  entryCount: number;
+};
+
+/**
  * 按可入批的计划行生成批次行（NewPayoutBatchLine，状态、行号由
  * Repository 分配）与账本条目，全部用建批时刻 at。金额仍按余额
  * （计划行），不从条目求和：payableEntryIds 只是「这一行覆盖了哪些
- * PAYABLE 入账条目」——该 Worker 所有 `to === "PAYABLE:<w>"` 的条目，
- * 去掉已在 pending / paid 行里的（账本顺序）。户名与账号取自银行
- * 账户，是建批那一刻的快照，不随后续改绑变化（#24）。账号是解密后的
- * 完整账号：accounts 只能来自 listWorkerBankAccountsForPayout（ADR 0015，
- * 唯一解密入口）；普通读取（get / list）的结果是给页面用的，不要传进来。
+ * PAYABLE 入账条目」（uncoveredPayableEntryIds，账本顺序）。户名与账号
+ * 取自银行账户，是建批那一刻的快照，不随后续改绑变化（#24）。账号是
+ * 解密后的完整账号：accounts 只能来自 listWorkerBankAccountsForPayout
+ *（ADR 0015，唯一解密入口）；普通读取（get / list）的结果是给页面用的，
+ * 不要传进来。
  */
 export function draftPayoutBatch(input: {
   at: Date;
@@ -93,21 +129,11 @@ export function draftPayoutBatch(input: {
   const accountOf = new Map(
     input.accounts.map((account) => [account.userId, account]),
   );
-  const covered = coveredPayableEntryIds(input.existingLines);
-  // 只收要入批的 Worker 的入账条目（常数次遍历，不对每个 Worker 各扫一遍账本）。
-  const payableEntryIds = new Map<string, string[]>();
-  for (const planLine of input.planLines) {
-    payableEntryIds.set(planLine.workerId, []);
-  }
-  for (const entry of input.ledgerEntries) {
-    if (!entry.to.startsWith(PAYABLE_PREFIX) || covered.has(entry.id)) {
-      continue;
-    }
-    const ids = payableEntryIds.get(entry.to.slice(PAYABLE_PREFIX.length));
-    if (ids !== undefined) {
-      ids.push(entry.id);
-    }
-  }
+  const payableEntryIds = uncoveredPayableEntryIds(
+    input.planLines.map((planLine) => planLine.workerId),
+    input.ledgerEntries,
+    input.existingLines,
+  );
 
   const lines: NewPayoutBatchLine[] = [];
   const entries: NewLedgerEntry[] = [];

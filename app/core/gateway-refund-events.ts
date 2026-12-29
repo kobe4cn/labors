@@ -23,7 +23,7 @@
 // requires_action）或有差额时不发——等最后一笔确认（或差额落库）的那次
 // 事件再发，一条 Job 只发一条。
 
-import { recipientsFor } from "./marketplace/shared";
+import { paymentRecipientsFor } from "./marketplace/shared";
 import { opsAlert } from "./ops-alert";
 import type { Cents } from "./money";
 import type {
@@ -115,6 +115,8 @@ export async function recordGatewayRefundEvent(
  * try/catch：通知只是附带效果，任何一步失败都不让 webhook 回 5xx（重投
  * 的旧事件被状态守卫挡住，不会再走到这里，重试也补不回来）；失败只打
  * 一行日志（写法同 refund-dispatch，不带金额、userId、错误 message）。
+ * 收件人由 paymentRecipientsFor 现查：个人 Requester 只发本人，企业单
+ * 发给发布 Member + 全部 Org Admin（去重，#3429）。
  */
 async function notifyRequesterOfGatewayRefund(
   deps: GatewayRefundNotifyDeps,
@@ -148,7 +150,7 @@ async function notifyRequesterOfGatewayRefund(
     if (job === undefined) {
       return;
     }
-    const recipients = await recipientsFor(deps, job.requesterId, jobId);
+    const recipients = await paymentRecipientsFor(deps, job.requesterId, jobId);
     for (const userId of recipients) {
       try {
         await deps.notifier.publish(userId, { kind: "jobRefunded", jobId });

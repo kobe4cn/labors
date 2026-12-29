@@ -11,12 +11,20 @@
 //   有别的 Worker 的 Assignment，一律按 jobId + workerId 归属。
 // - 每行的 amount 是这一单本人实际进账（#2811）：有本人 PAYABLE 条目时
 //   是条目之和；已锁定时是 Job 价格 + 已批准 Variation。breakdown 分项
-//   （Job 价格、Variation、Call-out Fee、其他调整）之和恒等于 amount：
-//   Job 价格与 Variation 只认 memo "Acceptance" 的条目（ADR 0018：
-//   job.price 是改价后的现价），Call-out Fee 只认 memo "Call-out Fee"
-//  （app/core/call-out-settlement.ts），Dispute 裁决、返修费等差额落到
-//   「其他调整」。Recovery 扣回在打款批次层面扣（planPayout），不进按单
-//   分项。
+//   （Job 价格、Variation、Call-out Fee、返修费、Dispute 裁决、其他
+//   调整）之和恒等于 amount：Job 价格与 Variation 只认 memo "Acceptance"
+//   的条目（ADR 0018：job.price 是改价后的现价），Call-out Fee 只认
+//   memo "Call-out Fee"（app/core/call-out-settlement.ts），返修费只认
+//   from GUARANTEE 的条目（#3446，质保返修改派，app/core/
+//   warranty-claim.ts confirmAssignedRepair），Dispute 裁决只认 memo 以
+//   "Dispute: " 开头的条目（app/core/dispute.ts），差额落到「其他调整」。
+//   memo 只在服务端分类用（含 claimId 与 Worker id），不随行下发。
+//   Recovery 扣回在打款批次层面扣（planPayout），不进按单分项。
+// - 返修费收给的新 Worker 在原单上没有本人的 Assignment（或只有不拿
+//   Call-out Fee 的 withdrawn 记录）时（#3446）：遍历完本人 Assignment
+//   后按 jobId 补一行返修费，金额与分项只有这笔费——否则整笔漏掉、
+//   各行之和就对不上汇总卡的待打款。同一 jobId 只出一行（页面按 jobId
+//   作行键）。
 // - 没有本单条目：`SECURED:<jobId>` 余额 > 0 → 已锁定；为 0（例如
 //   Dispute 全额退给 Requester）→ 这一单不出列表。
 // - 每条条目依次判断：先看老批次（#1307 之前调网关建的批次，明细在
@@ -36,7 +44,7 @@ import type { Assignment, Job, Payout, WorkerPayoutLine } from "../core/ports";
 
 export type AssignmentFundStatus = "locked" | "payable" | "inTransfer" | "paid";
 
-/** 该行金额的分项（#2811）：之和恒等于同一行的 amount。 */
+/** 该行金额的分项（#2811、#3446）：之和恒等于同一行的 amount。 */
 export interface AssignmentFundBreakdown {
   /** Job 价格：有 Acceptance 条目时等于 Job 现价（ADR 0018）。 */
   jobPrice: Cents;
@@ -44,7 +52,13 @@ export interface AssignmentFundBreakdown {
   variation: Cents;
   /** memo "Call-out Fee" 的条目之和。 */
   callOutFee: Cents;
-  /** 其他调整（Dispute 裁决、返修费等）：amount − 前三项。 */
+  /** 返修费（#3446）：质保返修改派后 Guarantee 出资付给新 Worker 的
+   *  条目（from GUARANTEE，memo 含 claimId，只用于分类、不下发）。 */
+  repairFee: Cents;
+  /** Dispute 裁决（#3446）：memo 以 "Dispute: " 开头的条目之和（拆分
+   *  份额与全额给 Worker）。 */
+  dispute: Cents;
+  /** 其他调整：amount − 前五项。 */
   other: Cents;
 }
 
@@ -157,6 +171,32 @@ export function workerAssignmentFunds(
   const payableAccount = `PAYABLE:${workerId}`;
   const seenJobIds = new Set<string>();
   const rows: AssignmentFundRow[] = [];
+  // 返修费条目（#3446）：from GUARANTEE 的本人 PAYABLE 入账、jobId 是
+  // 原单（质保返修改派，app/core/warranty-claim.ts confirmAssignedRepair）。
+  // 本人 Assignment 的行里先按条目拆出；遍历完后仍未归行的 jobId 补一行。
+  const repairFeeEntriesByJob = new Map<string, LedgerEntry[]>();
+  for (const entry of ledgerEntries) {
+    if (
+      entry.to === payableAccount &&
+      entry.from === "GUARANTEE" &&
+      entry.jobId !== undefined
+    ) {
+      const existing = repairFeeEntriesByJob.get(entry.jobId);
+      if (existing === undefined) {
+        repairFeeEntriesByJob.set(entry.jobId, [entry]);
+      } else {
+        existing.push(entry);
+      }
+    }
+  }
+  const repairFeeAndDisputeOf = (
+    entries: readonly LedgerEntry[],
+  ): { repairFee: Cents; dispute: Cents } => ({
+    repairFee: sumEntries(entries.filter((entry) => entry.from === "GUARANTEE")),
+    dispute: sumEntries(
+      entries.filter((entry) => entry.memo.startsWith("Dispute: ")),
+    ),
+  });
   for (const assignment of assignments) {
     if (assignment.workerId !== workerId) {
       continue;
@@ -166,10 +206,11 @@ export function workerAssignmentFunds(
       (e) => e.to === payableAccount && e.jobId === jobId,
     );
     // withdrawn（放弃、免责退出）只有拿到 Call-out Fee 才出一行（#2811）：
-    // 金额就是这笔费。检查必须挡在「没条目即锁定」分支之前——开工前
-    // 放弃的单没有条目、Job 没关托管还在，不能借锁定分支出行。没有
-    // Call-out Fee 的 withdrawn 不出行、也不占同一 Job 的去重位（换人
-    // 后接手人的 Assignment 照常出行）。
+    // 金额以条目为准（Call-out Fee 之外还有返修费、Dispute 裁决时按
+    // #3446 拆出对应分项）。检查必须挡在「没条目即锁定」分支之前——
+    // 开工前放弃的单没有条目、Job 没关托管还在，不能借锁定分支出行。
+    // 没有 Call-out Fee 的 withdrawn 不出行、也不占同一 Job 的去重位
+    // （换人后接手人的 Assignment 照常出行；返修费由补行逻辑兜住）。
     if (assignment.status === "withdrawn") {
       const callOutFee = workerCallOutFeeOnJob(workerId, jobId, ledgerEntries);
       if (callOutFee === 0) {
@@ -183,6 +224,7 @@ export function workerAssignmentFunds(
           ADVANCEMENT[next] < ADVANCEMENT[worst] ? next : worst,
         );
       const amount = sumEntries(entries);
+      const { repairFee, dispute } = repairFeeAndDisputeOf(entries);
       rows.push({
         jobId,
         status,
@@ -191,9 +233,12 @@ export function workerAssignmentFunds(
           jobPrice: 0,
           variation: 0,
           callOutFee,
-          other: amount - callOutFee,
+          repairFee,
+          dispute,
+          other: amount - callOutFee - repairFee - dispute,
         },
       });
+      seenJobIds.add(jobId);
       continue;
     }
     // 同一 Worker 不会重复接同一 Job（Grab 校验挡下），兜一层去重。
@@ -219,6 +264,8 @@ export function workerAssignmentFunds(
             jobPrice: job.price,
             variation: amount - job.price,
             callOutFee: 0,
+            repairFee: 0,
+            dispute: 0,
             other: 0,
           },
         });
@@ -236,6 +283,7 @@ export function workerAssignmentFunds(
       );
     const amount = sumEntries(entries);
     const callOutFee = workerCallOutFeeOnJob(workerId, jobId, ledgerEntries);
+    const { repairFee, dispute } = repairFeeAndDisputeOf(entries);
     // Job 价格与 Variation 只认 Acceptance 条目：acceptance 后 SECURED
     // 全额转 PAYABLE（app/core/marketplace/shared.ts completeAcceptance）。
     const hasAcceptance = entries.some((entry) => entry.memo === "Acceptance");
@@ -255,7 +303,45 @@ export function workerAssignmentFunds(
         jobPrice,
         variation,
         callOutFee,
-        other: amount - jobPrice - variation - callOutFee,
+        repairFee,
+        dispute,
+        other: amount - jobPrice - variation - callOutFee - repairFee - dispute,
+      },
+    });
+  }
+  // 遍历完本人 Assignment（#3446）：本人 PAYABLE 上仍未归行的返修费
+  //（原单上没有本人的 Assignment，或只有不拿 Call-out Fee 的 withdrawn
+  // 记录）按 jobId 补一行，金额与分项只有返修费；状态按这些条目走的
+  // 批次行取最落后。Job 不在传入列表里时不出（loader 同样按 Job 兜
+  // 一层，同锁定行口径）；已出的行不重复出（页面按 jobId 作行键）。
+  for (const [jobId, entries] of repairFeeEntriesByJob) {
+    if (seenJobIds.has(jobId)) {
+      continue;
+    }
+    const job = jobById.get(jobId);
+    if (job === undefined) {
+      continue;
+    }
+    seenJobIds.add(jobId);
+    const repairFee = sumEntries(entries);
+    const status = entries
+      .map((entry) =>
+        entryFundStatus(entry, workerId, covered, legacyPayoutAt),
+      )
+      .reduce((worst, next) =>
+        ADVANCEMENT[next] < ADVANCEMENT[worst] ? next : worst,
+      );
+    rows.push({
+      jobId,
+      status,
+      amount: repairFee,
+      breakdown: {
+        jobPrice: 0,
+        variation: 0,
+        callOutFee: 0,
+        repairFee,
+        dispute: 0,
+        other: 0,
       },
     });
   }
