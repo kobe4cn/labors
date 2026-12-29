@@ -7,6 +7,7 @@ import { describe, expect, it, vi } from "vitest";
 import {
   decideTier,
   extractStringLiterals,
+  hasMultilineTemplate,
   isAllowedDictLine,
   parseDictKeys,
   referenceNeedles,
@@ -502,6 +503,115 @@ describe("decideTier 收紧（审核 f/g/i/j 等）", () => {
   });
 });
 
+describe("decideTier 多行模板字符串收紧（#3371）", () => {
+  // 多行模板字符串里插一行 `"${fn()}",`，单行看是合法的「字符串值行」，
+  // 旧的行形状检查会放行——这些用例锁住两条新规则。
+  const templateFile = [
+    "export default {",
+    '  "zz.hello": `Hello',
+    "world`,",
+    '  "zz.ok": "OK",',
+    "};",
+  ].join("\n");
+
+  it("多行模板字符串内新增 \"${fn()}\",：full", () => {
+    const path = "app/i18n/en/zz.ts";
+    const result = decideTier({
+      files: [path],
+      diff: blockOf(path, modifiedHeader(path), "@@ -2,0 +3,1 @@", '+  "${fn()}",'),
+      isReferenced: notReferenced,
+      readFile: () => templateFile,
+    });
+    expect(result.tier).toBe("full");
+    expect(result.reasons).toEqual([`${path} 的改动行含反引号或 \${，按全量处理："\${fn()}",`]);
+  });
+
+  it("删除行含反引号或 ${ 也判 full", () => {
+    const path = "app/i18n/en/zz.ts";
+    const result = decideTier({
+      files: [path],
+      diff: blockOf(path, modifiedHeader(path), "@@ -4,1 +4,1 @@", '-  "zz.ok": `OK ${x}`,', '+  "zz.ok": "Okay",'),
+      isReferenced: notReferenced,
+      readFile: () => templateFile,
+    });
+    expect(result.tier).toBe("full");
+  });
+
+  it("文件含跨行反引号模板字符串、只改普通值行：full", () => {
+    const path = "app/i18n/en/zz.ts";
+    const result = decideTier({
+      files: [path],
+      diff: blockOf(
+        path,
+        modifiedHeader(path),
+        "@@ -4,1 +4,1 @@", '-  "zz.ok": "OK",', '+  "zz.ok": "Okay",'
+      ),
+      isReferenced: notReferenced,
+      readFile: () => templateFile,
+    });
+    expect(result).toEqual({ tier: "full", reasons: [`${path} 含跨行反引号模板字符串，按全量处理`] });
+  });
+
+  it("只有行注释里有成对反引号（像 en/error.ts 第 1 行）、改普通值行：仍是 A", () => {
+    const path = "app/i18n/en/error.ts";
+    const result = decideTier({
+      files: [path],
+      diff: blockOf(
+        path,
+        modifiedHeader(path),
+        "@@ -3,1 +3,1 @@",
+        '-  "error.403.title": "No access",',
+        '+  "error.403.title": "Not allowed",',
+      ),
+      isReferenced: notReferenced,
+      readFile: () =>
+        [
+          "// English dictionary, error pages under `error.*`（#154：403 / 404 / 500）.",
+          "export default {",
+          '  "error.403.title": "No access",',
+          "};",
+        ].join("\n"),
+    });
+    expect(result).toEqual({ tier: "A", reasons: [] });
+  });
+
+  it("readFile 返回 null：full", () => {
+    const path = "app/i18n/en/zz.ts";
+    const result = decideTier({
+      files: [path],
+      diff: blockOf(
+        path,
+        modifiedHeader(path),
+        "@@ -4,1 +4,1 @@",
+        '-  "zz.ok": "OK",',
+        '+  "zz.ok": "Okay",',
+      ),
+      isReferenced: notReferenced,
+      readFile: () => null,
+    });
+    expect(result).toEqual({ tier: "full", reasons: [`${path} 读不到全文，按全量处理`] });
+  });
+
+  it("readFile 抛异常：full，原因带上错误信息", () => {
+    const path = "app/i18n/en/zz.ts";
+    const result = decideTier({
+      files: [path],
+      diff: blockOf(
+        path,
+        modifiedHeader(path),
+        "@@ -4,1 +4,1 @@",
+        '-  "zz.ok": "OK",',
+        '+  "zz.ok": "Okay",',
+      ),
+      isReferenced: notReferenced,
+      readFile: () => {
+        throw new Error("git show 失败");
+      },
+    });
+    expect(result).toEqual({ tier: "full", reasons: [`${path} 读不到全文（git show 失败），按全量处理`] });
+  });
+});
+
 describe("referenceNeedles", () => {
   it("短且无占位：只查整串", () => {
     expect(referenceNeedles("Log in")).toEqual(["Log in"]);
@@ -596,5 +706,31 @@ describe("stripComment", () => {
   });
   it("没有注释时原样返回", () => {
     expect(stripComment('  "auth.login.title": "Log in",')).toBe('  "auth.login.title": "Log in",');
+  });
+});
+
+describe("hasMultilineTemplate", () => {
+  it("反引号开了、行内没闭合：true", () => {
+    for (const text of [
+      'export default {\n  "a": `Hello\nworld`,\n};',
+      "const x = `",
+      '  "a": "b",\n  `c\n d`,\n};',
+      "`a\\`b", // 转义的反引号不算闭合
+    ]) {
+      expect(hasMultilineTemplate(text), text).toBe(true);
+    }
+  });
+
+  it("单行模板、单双引号、注释里的反引号：false", () => {
+    for (const text of [
+      '  "a.b": `模板 {name}`,',
+      '  "a.b": `x ${`y`} z`,', // 行内成对开合
+      "// English dictionary, error pages under `error.*`.",
+      '  "a": "x", // 行尾注释里的 `反引号',
+      '  "a": "backtick ` inside double quotes",',
+      "export default {\n};",
+    ]) {
+      expect(hasMultilineTemplate(text), text).toBe(false);
+    }
   });
 });

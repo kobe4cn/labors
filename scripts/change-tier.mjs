@@ -3,8 +3,12 @@
 // 字典），字典文件的增删行只是「key: 字面量」这类形状、旧文案（整串或
 // 按占位符切开的片段）没有被 e2e / 测试按文字引用、字典 key 集合没有增删
 // （只改值不算）。新增 / 删除 / 重命名 / 二进制 / 改权限 / 拿不到 diff 的
-// 字典文件和 gate 模式下的未跟踪文件都按全量。A 级时 CI 与流水线门槛只跑 typecheck、字典测试和 build；
-// 其余照旧全量。判定不出或任何一步出错都保守回落 full（宁多跑、不漏跑）。
+// 字典文件和 gate 模式下的未跟踪文件都按全量。多行模板字符串会破坏「按行
+// 看形状」的前提——跨行反引号内部插一行 `"${fn()}",` 单行看是合法的字符串
+// 值行——所以任一增删行含反引号或 `${`、或字典文件全文含跨行反引号模板
+// 字符串，都按全量（#3371，宁可全量）。A 级时 CI 与流水线门槛只跑
+// typecheck、字典测试和 build；其余照旧全量。判定不出或任何一步出错都保守
+// 回落 full（宁多跑、不漏跑）。
 //
 // 判定拆成纯函数 decideTier 供单测（scripts/change-tier.test.mjs），CLI
 // 只负责取 diff、打印与退出码（同 scripts/check-legal-final.ts 的写法）。
@@ -13,7 +17,7 @@
 // 变量名当成必须登记的项。stdout 只打一行 A / full（给 shell 的命令替换
 // 用），原因一律走 stderr。
 import { spawnSync } from "node:child_process";
-import { realpathSync } from "node:fs";
+import { readFileSync, realpathSync } from "node:fs";
 import { resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
@@ -36,12 +40,14 @@ function isWhitelisted(file) {
 /**
  * 判定 A 级还是全量。files 是改动路径数组，diff 是统一 diff 文本，
  * isReferenced(str) 返回旧文案被哪个 e2e / 测试文件引用（没被引用返回 null），
- * untracked 是 gate 模式下未跟踪的文件（没有 diff 内容，一律全量）。
+ * untracked 是 gate 模式下未跟踪的文件（没有 diff 内容，一律全量），
+ * readFile(path) 返回字典文件全文——不传就跳过全文检查（单测用），传了但
+ * 返回 null 或抛异常也按全量。
  * 返回 { tier: "A" | "full", reasons }，full 时 reasons 写明命中的文件与字符串。
  * 原则：宁可误判成全量，绝不能把逻辑改动判成 A——凡是拿不到 diff 内容、
  * 认不出行的形状，都按全量。
  */
-export function decideTier({ files, diff, isReferenced, untracked = [] }) {
+export function decideTier({ files, diff, isReferenced, untracked = [], readFile }) {
   if (!Array.isArray(files) || files.length === 0) {
     return { tier: "full", reasons: ["改动为空"] };
   }
@@ -83,6 +89,37 @@ export function decideTier({ files, diff, isReferenced, untracked = [] }) {
     }
     const removed = block.lines.filter((line) => line.startsWith("-")).map((line) => line.slice(1));
     const added = block.lines.filter((line) => line.startsWith("+")).map((line) => line.slice(1));
+    // 行形状检查的前提是「每行自成一个整体」。增删行里出现反引号或 `${`，
+    // 多半是模板字符串——单行看是合法的「字符串值行」、实际却开在别的行
+    // （或行内插值调了函数），一律按全量（#3371）。
+    const templateLines = [...removed, ...added].filter(
+      (line) => line.includes("`") || line.includes("${"),
+    );
+    if (templateLines.length > 0) {
+      for (const line of templateLines) {
+        reasons.push(`${file} 的改动行含反引号或 \${，按全量处理：${line.trim()}`);
+      }
+      continue;
+    }
+    // 再看字典文件全文：跨行反引号模板字符串让「按行看形状」失效，一律按
+    // 全量。读不到全文（CLI 拿不到旧版内容、文件被删）保守按全量。
+    if (readFile) {
+      let content;
+      try {
+        content = readFile(file);
+      } catch (error) {
+        reasons.push(`${file} 读不到全文（${errorMessage(error)}），按全量处理`);
+        continue;
+      }
+      if (content === null || content === undefined) {
+        reasons.push(`${file} 读不到全文，按全量处理`);
+        continue;
+      }
+      if (hasMultilineTemplate(content)) {
+        reasons.push(`${file} 含跨行反引号模板字符串，按全量处理`);
+        continue;
+      }
+    }
     const badLines = [...removed, ...added].filter((line) => !isAllowedDictLine(line));
     if (badLines.length > 0) {
       for (const line of badLines) {
@@ -208,6 +245,31 @@ export function stripComment(line) {
     else if (ch === "/" && line[i + 1] === "/") return line.slice(0, i);
   }
   return line;
+}
+
+/**
+ * 全文里有没有跨行的反引号模板字符串（#3371）：逐行先剥掉行尾 // 注释
+ * （en/error.ts、en/common.ts 的头注释里有成对反引号，剥掉才不会误判），
+ * 再用和 stripComment 一样的引号状态机找「反引号开了、行内没闭合」的行。
+ * 跨行模板必然有一行只开不闭，找到一行就返回 true，不必跨行接续状态；
+ * 块注释 /* *\/ 里的反引号不剥，误判成 full 可以接受（宁可全量）。
+ */
+export function hasMultilineTemplate(text) {
+  for (const line of text.split("\n")) {
+    const code = stripComment(line);
+    let quote = null;
+    for (let i = 0; i < code.length; i++) {
+      const ch = code[i];
+      if (quote) {
+        if (ch === "\\") i++;
+        else if (ch === quote) quote = null;
+        continue;
+      }
+      if (ch === '"' || ch === "'" || ch === "`") quote = ch;
+    }
+    if (quote === "`") return true;
+  }
+  return false;
 }
 
 /** 抽出代码行里的字符串字面量（单双引号与模板字符串，支持 \" / \' 等转义），未闭合的不算。 */
@@ -384,6 +446,9 @@ function runCli(args) {
       files: splitLines(git(["-c", "core.quotePath=false", "diff", "--no-renames", "--name-only", base, "HEAD"])),
       diff: git(["-c", "core.quotePath=false", "diff", "--no-renames", "-U0", base, "HEAD"]),
       isReferenced,
+      // 全文检查读 HEAD 里的字典文件（PR 事件里 HEAD 是合并提交）；
+      // ref 上拿不到该文件时 git show 抛异常，保守按全量。
+      readFile: (path) => git(["show", `HEAD:${path}`]),
     });
   }
   if (args[0] === "--gate") {
@@ -400,6 +465,9 @@ function runCli(args) {
       diff: git(["-c", "core.quotePath=false", "diff", "--no-renames", "-U0", base]),
       isReferenced,
       untracked,
+      // gate 比的是工作区，全文检查也读工作区文件；读不到（刚被删）抛异常，
+      // 保守按全量。
+      readFile: (path) => readFileSync(path, "utf8"),
     });
   }
   throw new Error("用法：node scripts/change-tier.mjs --base <ref> | --gate");
