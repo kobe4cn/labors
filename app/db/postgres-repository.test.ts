@@ -294,6 +294,24 @@ describePg("迁移", () => {
     );
   });
 
+  // #3354（#3299）：按 Worker 的查询走 worker_id 开头的索引——
+  // assignments 的是 0119 的 (worker_id, status)（#3322，前导列覆盖本票
+  // 需求，不再另建索引），requester_worker_marks 的是本票新加的单列
+  // 索引（#3355 的 listRequesterMarksForWorker 按它一次取全部标记）。
+  it("迁移给 assignments 与 requester_worker_marks 建了 worker_id 开头的索引（#3354）", async () => {
+    const { rows } = await pool.query<{ indexdef: string }>(
+      `SELECT indexdef FROM pg_indexes
+        WHERE indexname IN
+          ('assignments_worker_id_status_idx',
+           'requester_worker_marks_worker_id_idx')
+        ORDER BY indexname`,
+    );
+    expect(rows.map((row) => row.indexdef)).toEqual([
+      "CREATE INDEX assignments_worker_id_status_idx ON public.assignments USING btree (worker_id, status)",
+      "CREATE INDEX requester_worker_marks_worker_id_idx ON public.requester_worker_marks USING btree (worker_id)",
+    ]);
+  });
+
   // #3110：迁移给存量行补的默认值是 custom——实际查库验证（迁移跑过
   // 之后 information_schema 里的列默认值）。
   it("auto_grab_rules.slot_mode 迁移默认值是 custom（#3110）", async () => {
