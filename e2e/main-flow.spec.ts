@@ -4299,9 +4299,11 @@ test.describe.serial("主链路", () => {
 
     // #3007 交叉核对：运营 Job 资金流水（finance）的收款合计是这张单
     // 所有成功付款的实付（120.00 + 6.00 + 3.70 = NZ$129.70，降价退款
-    // 不动收款），详情页合计等于收款合计 − 退款合计（净实付 129.70 −
-    // 10.50 = NZ$119.20）。必须在下面取消之前比对：已退款的单详情页
-    // 不再渲染 PriceBreakdown。
+    // 不动收款），详情页合计等于收款合计 − 退款合计 − 待派发（净实付
+    // 129.70 − 0 − 10.50 = NZ$119.20）。#3427 起 Refunded 只计实际退
+    // 成功：降价退款还没派发到网关，退款合计是 0、差额进「Refund
+    // awaiting dispatch」单列。必须在下面取消之前比对：已退款的单详情
+    // 页不再渲染 PriceBreakdown。
     const finance = await ledgerFinance();
     await finance.goto(`/operator/jobs/${job.id}/ledger`);
     const decreaseTotals = ledgerTotalsCard(finance);
@@ -4311,9 +4313,14 @@ test.describe.serial("主链路", () => {
       decreaseTotals,
       "Refunded to requester",
     );
+    const awaiting = await ledgerTotalsRowCents(
+      decreaseTotals,
+      "Refund awaiting dispatch",
+    );
     expect(collected).toBe(12_970);
-    expect(refunded).toBe(1_050);
-    expect(collected - refunded).toBe(11_920);
+    expect(refunded).toBe(0);
+    expect(awaiting).toBe(1_050);
+    expect(collected - refunded - awaiting).toBe(11_920);
 
     // 中英文都要覆盖（口径见 prep 的 sandcastle:decided 评论）：中文再
     // 断言价格区两行与合计卡的收款 / 退款，断言完切回英文（两个账号
@@ -4328,7 +4335,9 @@ test.describe.serial("主链路", () => {
     await switchLang(finance, "zh-CN", `/operator/jobs/${job.id}/ledger`);
     const zhTotals = ledgerTotalsCard(finance);
     expect(await ledgerTotalsRowCents(zhTotals, "收款合计")).toBe(12_970);
-    expect(await ledgerTotalsRowCents(zhTotals, "退款合计")).toBe(1_050);
+    // #3427：退款还没派发时退款合计 0、差额进「待派发」单列。
+    expect(await ledgerTotalsRowCents(zhTotals, "退款合计")).toBe(0);
+    expect(await ledgerTotalsRowCents(zhTotals, "待派发")).toBe(1_050);
     await switchLang(finance, "en", `/operator/jobs/${job.id}/ledger`);
     await switchLang(page, "en", `/requester/jobs/${job.id}`);
 
@@ -20516,8 +20525,9 @@ test.describe.serial("主链路", () => {
   });
 
   // #3123（票面 Browser check，G4 LEDG-005）：资金流水 Totals 的
-  // 「Refunded to requester」扣除失败 / 取消的网关退款，单列「Refund
-  // failed」。专用 Requester 发一张单、Grab 前取消（三条退款分录：价格
+  // 「Refunded to requester」只计实际退成功（#3427），失败 / 取消的
+  // 网关退款不在其中、单列「Refund failed」。专用 Requester 发一张单、
+  // Grab 前取消（三条退款分录：价格
   // 12000 + 平台服务费 600 + 支付手续费 370），三条各直写一笔 25 小时前
   // 发出、最新状态 failed 的平台退款（写法同 #2371）：合计卡退款 NZ$0.00、
   // 退款失败 NZ$129.70，中英文各看一遍。再到登记页把三笔逐一作废（UI），
@@ -20616,9 +20626,15 @@ test.describe.serial("主链路", () => {
         await expect(failedRows).toHaveCount(remaining);
       }
     }
-    // 三笔都作废后区块只剩空状态一行（空状态也渲染成 tbody tr）。
-    await expect(failedRows).toHaveCount(1);
-    await expect(failedRows).toHaveText("No failed refunds");
+    // 三笔都作废后区块不渲染表格（#3451：空态不再是 tbody 的一行），
+    // 只显示空态文案；先按元素确认区块标题唯一，再断言空表与空态。
+    await expect(failedHeading).toHaveCount(1);
+    await expect(failedRows).toHaveCount(0);
+    await expect(
+      failedHeading
+        .locator("..")
+        .getByText("No failed refunds", { exact: true }),
+    ).toBeVisible();
 
     // 重派成功（直写）：退款回到合计，「Refund failed」行不渲染。
     await seedRefunds("succeeded", new Date());

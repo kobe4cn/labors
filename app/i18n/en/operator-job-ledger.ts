@@ -29,6 +29,13 @@ export default {
   "operator.jobLedger.type.other": "Other",
   // Unknown memo shown verbatim next to "Other" ({memo} = raw memo).
   "operator.jobLedger.type.otherWithMemo": "Other ({memo})",
+  // Refund rows all show "Refund" with a remark for what was refunded
+  // (#3427); {item} = one of operator.jobLedger.refundOf.* below, keyed by
+  // the refund's source account.
+  "operator.jobLedger.type.refundOf": "Refund · {item}",
+  "operator.jobLedger.refundOf.jobPrice": "Job price",
+  "operator.jobLedger.refundOf.serviceFee": "Service fee",
+  "operator.jobLedger.refundOf.paymentFee": "Payment Fee",
   // Account kinds (no ids: only the kind is shown, #2822 AC 2).
   "operator.jobLedger.account.external": "External (gateway)",
   "operator.jobLedger.account.requester": "Requester",
@@ -81,7 +88,15 @@ export default {
   // Failed / canceled gateway refunds, already deducted from the refunded
   // total above (LEDG-005); hidden when zero.
   "operator.jobLedger.totals.refundFailed": "Refund failed",
+  // Shortfall (terminal, not auto-refunded) and refunds not yet dispatched
+  // to the gateway — both excluded from the refunded total above, subitems
+  // of it (#3427); hidden when zero.
+  "operator.jobLedger.totals.refundShortfall": "Refund shortfall",
+  "operator.jobLedger.totals.refundProcessing": "Refund awaiting dispatch",
   "operator.jobLedger.totals.paidToWorker": "Paid to workers",
+  // Net of what flowed in and out of the fee / payment-fee accounts
+  // (#3427): hidden when the balance is fully refunded back to the
+  // requester (zero).
   "operator.jobLedger.totals.serviceFee": "Platform service fee",
   "operator.jobLedger.totals.paymentFee": "Payment Fee",
   "operator.jobLedger.empty": "No ledger entries for this job.",
