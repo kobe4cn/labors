@@ -1380,6 +1380,14 @@ test.describe.serial("主链路", () => {
     await expect(
       page.getByText("Online payments are not available yet"),
     ).toBeVisible();
+    // #3415：「支付服务繁忙」只在个人发布遇持续 429 的 503 回包里出现；
+    // 生产构建没有网关、e2e 复现不了 429（见 #3341 的 decided 评论，
+    // 由路由 / 渲染测试覆盖），这里只断言正常打开时不出现这条提示。
+    await expect(
+      page.getByRole("alert").filter({
+        hasText: t("en", "requester.postJob.paymentBusy.title"),
+      }),
+    ).toHaveCount(0);
     // #396（#736 起按开放阶段算）：表单右栏汇总卡下的预计公开时间。
     // 默认 Time Window（明天 09:00 NZ）距当刻至少 9 小时，30 / 10 分钟
     // 两段不压缩，显示「打开页面时刻 + 40 分钟」的具体时刻（en-NZ 的
