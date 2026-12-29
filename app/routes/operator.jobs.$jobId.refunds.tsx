@@ -2157,7 +2157,9 @@ function FailedRefundsSection({
 
 /**
  * 「线下转账登记」区块（#3057）：已登记的记录表 + 保存成功提示（
- * ?saved=offlineTransfer，整页 302 回来时带上）。
+ * ?saved=offlineTransfer，整页 302 回来时带上）。#3345 起双布局：桌面
+ * 的 DataTable 原样包进 hidden md:block，同一批行在 md:hidden 的手机
+ * 卡片里再渲染一份（六列在 393 / 412 宽下要横滚，金额列被裁）。
  */
 export function OfflineTransfersSection({
   rows,
@@ -2250,11 +2252,78 @@ export function OfflineTransfersSection({
             title={t(lang, "operator.refundRegistration.offlineTransfer.empty")}
           />
         ) : (
-          <DataTable
-            columns={columns}
-            rows={rows}
-            getRowKey={(row) => row.ledgerEntryId}
-          />
+          <>
+            <div className="hidden md:block">
+              <DataTable
+                columns={columns}
+                rows={rows}
+                getRowKey={(row) => row.ledgerEntryId}
+              />
+            </div>
+            {/* 手机卡片（#3345）：每条登记一张卡，字段与表格六列一一对应，
+                金额沿用表格的 nowrap + 右对齐，不再随表头横滚。写法同
+                RegistrationTable 的 #3305。 */}
+            <ul className="flex flex-col gap-3 md:hidden">
+              {rows.map((row) => (
+                <li key={row.ledgerEntryId}>
+                  <Card>
+                    <div className="flex items-start justify-between gap-3">
+                      {/* 银行流水号是自由文本，无断点长串用 break-all 在
+                          卡片宽度内折行，不溢出（同失败退款卡的退款号）。 */}
+                      <span className="min-w-0 break-all font-semibold">
+                        {row.bankReference}
+                      </span>
+                      <span className="shrink-0 text-sm tabular-nums text-muted-foreground">
+                        {row.transferDate}
+                      </span>
+                    </div>
+                    <dl className="mt-2 flex flex-col gap-1.5">
+                      <div className="flex items-baseline justify-between gap-3">
+                        <dt className="min-w-0 text-sm text-muted-foreground">
+                          {t(
+                            lang,
+                            "operator.refundRegistration.offlineTransfer.column.amount",
+                          )}
+                        </dt>
+                        <dd className="shrink-0 whitespace-nowrap font-semibold tabular-nums">
+                          <Money cents={row.amount} lang={lang} />
+                        </dd>
+                      </div>
+                      <div className="flex items-baseline justify-between gap-3">
+                        <dt className="min-w-0 text-sm text-muted-foreground">
+                          {t(
+                            lang,
+                            "operator.refundRegistration.offlineTransfer.column.note",
+                          )}
+                        </dt>
+                        <dd className="min-w-0">{row.note}</dd>
+                      </div>
+                      <div className="flex items-baseline justify-between gap-3">
+                        <dt className="min-w-0 text-sm text-muted-foreground">
+                          {t(
+                            lang,
+                            "operator.refundRegistration.offlineTransfer.column.operator",
+                          )}
+                        </dt>
+                        <dd className="min-w-0">{row.operatorName}</dd>
+                      </div>
+                      <div className="flex items-baseline justify-between gap-3">
+                        <dt className="min-w-0 text-sm text-muted-foreground">
+                          {t(
+                            lang,
+                            "operator.refundRegistration.offlineTransfer.column.at",
+                          )}
+                        </dt>
+                        <dd className="shrink-0 whitespace-nowrap tabular-nums">
+                          {row.at}
+                        </dd>
+                      </div>
+                    </dl>
+                  </Card>
+                </li>
+              ))}
+            </ul>
+          </>
         )}
       </div>
     </Card>

@@ -1366,7 +1366,7 @@ describe("/operator/jobs/:jobId/refunds 渲染：线下转账登记区块（#305
     expect(plain).not.toContain("这条分录已经登记过线下转账。");
   });
 
-  it("en：区块标题、六个表头逐个按元素齐，行显示金额、转账日期、参考号、备注、登记人、登记时间", () => {
+  it("en：区块标题、六个表头逐个按元素齐，桌面行显示金额、转账日期、参考号、备注、登记人、登记时间（#3345 起双布局，按容器定位）", () => {
     const html = renderToStaticMarkup(
       <OfflineTransfersSection
         rows={[OFFLINE_TRANSFER_ROW]}
@@ -1375,27 +1375,30 @@ describe("/operator/jobs/:jobId/refunds 渲染：线下转账登记区块（#305
       />,
     );
     expect(html).toContain("Offline transfer records");
-    expect(html.match(/<th[^>]*>Amount<\/th>/g)).toHaveLength(1);
-    expect(html.match(/<th[^>]*>Transfer date<\/th>/g)).toHaveLength(1);
-    expect(html.match(/<th[^>]*>Bank reference<\/th>/g)).toHaveLength(1);
-    expect(html.match(/<th[^>]*>Note<\/th>/g)).toHaveLength(1);
-    expect(html.match(/<th[^>]*>Recorded by<\/th>/g)).toHaveLength(1);
-    expect(html.match(/<th[^>]*>Recorded at<\/th>/g)).toHaveLength(1);
+    // #3345 起双布局：桌面表格包进 hidden md:block，同一行在手机卡片里
+    // 再渲染一份；表头与 <td> 单元格只在桌面表格里。
+    const desktop = tablePartOf(html);
+    expect(desktop.match(/<th[^>]*>Amount<\/th>/g)).toHaveLength(1);
+    expect(desktop.match(/<th[^>]*>Transfer date<\/th>/g)).toHaveLength(1);
+    expect(desktop.match(/<th[^>]*>Bank reference<\/th>/g)).toHaveLength(1);
+    expect(desktop.match(/<th[^>]*>Note<\/th>/g)).toHaveLength(1);
+    expect(desktop.match(/<th[^>]*>Recorded by<\/th>/g)).toHaveLength(1);
+    expect(desktop.match(/<th[^>]*>Recorded at<\/th>/g)).toHaveLength(1);
     // 金额 / 转账日期 / 登记时间外面套了不折行的 span：按 >text< 出现
     // 次数断言（既是唯一性也是存在性）；纯文字单元格用 cellTags。
-    expect(html.match(/>NZ\$120\.00</g)).toHaveLength(1);
-    expect(html.match(/>2026-12-01</g)).toHaveLength(1);
+    expect(desktop.match(/>NZ\$120\.00</g)).toHaveLength(1);
+    expect(desktop.match(/>2026-12-01</g)).toHaveLength(1);
     expect(
-      html.match(
+      desktop.match(
         new RegExp(
           `>${formatDateTime(new Date("2026-12-08T08:00:00.000Z"), "en")}<`,
           "g",
         ),
       ),
     ).toHaveLength(1);
-    expect(cellTags(html, "GT-0001")).toHaveLength(1);
-    expect(cellTags(html, "Paid via bank branch")).toHaveLength(1);
-    expect(cellTags(html, "Operator 1")).toHaveLength(1);
+    expect(cellTags(desktop, "GT-0001")).toHaveLength(1);
+    expect(cellTags(desktop, "Paid via bank branch")).toHaveLength(1);
+    expect(cellTags(desktop, "Operator 1")).toHaveLength(1);
     // 没保存就不显示成功提示。
     expect(html).not.toContain(
       "Offline transfer recorded. The refund is treated as settled.",
@@ -1411,21 +1414,83 @@ describe("/operator/jobs/:jobId/refunds 渲染：线下转账登记区块（#305
       <OfflineTransfersSection rows={[row]} lang="zh-CN" saved={false} />,
     );
     expect(html).toContain("线下转账登记");
-    expect(html.match(/<th[^>]*>金额<\/th>/g)).toHaveLength(1);
-    expect(html.match(/<th[^>]*>转账日期<\/th>/g)).toHaveLength(1);
-    expect(html.match(/<th[^>]*>银行流水号<\/th>/g)).toHaveLength(1);
-    expect(html.match(/<th[^>]*>备注<\/th>/g)).toHaveLength(1);
-    expect(html.match(/<th[^>]*>登记人<\/th>/g)).toHaveLength(1);
-    expect(html.match(/<th[^>]*>登记时间<\/th>/g)).toHaveLength(1);
-    expect(cellTags(html, "GT-0001")).toHaveLength(1);
+    // #3345 起双布局：表头与 <td> 单元格只在桌面表格里。
+    const desktop = tablePartOf(html);
+    expect(desktop.match(/<th[^>]*>金额<\/th>/g)).toHaveLength(1);
+    expect(desktop.match(/<th[^>]*>转账日期<\/th>/g)).toHaveLength(1);
+    expect(desktop.match(/<th[^>]*>银行流水号<\/th>/g)).toHaveLength(1);
+    expect(desktop.match(/<th[^>]*>备注<\/th>/g)).toHaveLength(1);
+    expect(desktop.match(/<th[^>]*>登记人<\/th>/g)).toHaveLength(1);
+    expect(desktop.match(/<th[^>]*>登记时间<\/th>/g)).toHaveLength(1);
+    expect(cellTags(desktop, "GT-0001")).toHaveLength(1);
     expect(
-      html.match(
+      desktop.match(
         new RegExp(
           `>${formatDateTime(new Date("2026-12-08T08:00:00.000Z"), "zh-CN")}<`,
           "g",
         ),
       ),
     ).toHaveLength(1);
+  });
+
+  it("手机卡片（#3345）：每条登记一张卡，参考号做标题、转账日期同排，金额 dd 不折行加粗，备注 / 登记人 / 登记时间按 dt/dd 配对", () => {
+    const rows: OfflineTransferRow[] = [
+      OFFLINE_TRANSFER_ROW,
+      {
+        ...OFFLINE_TRANSFER_ROW,
+        ledgerEntryId: "entry-g2",
+        bankReference: "GT-0002",
+      },
+    ];
+    const html = renderToStaticMarkup(
+      <OfflineTransfersSection rows={rows} lang="en" saved={false} />,
+    );
+    // 每条登记一张卡片。
+    const list = cardListOf(html);
+    expect(list.match(/<li>/g)).toHaveLength(2);
+    // 卡片标题是参考号（两行各自的），转账日期同排右对齐。
+    expect(list).toContain("GT-0001");
+    expect(list).toContain("GT-0002");
+    expect(list.match(/>2026-12-01</g)).toHaveLength(2);
+    // 金额 dd：不折行、加粗（同失败退款卡金额的写法），两行各一份。
+    const dds = [
+      ...list.matchAll(
+        /<dd class="([^"]*)"><span class="tabular-nums">NZ\$120\.00<\/span><\/dd>/g,
+      ),
+    ];
+    expect(dds).toHaveLength(2);
+    const amountClasses = dds[0]![1]!.split(/\s+/);
+    expect(amountClasses).toContain("whitespace-nowrap");
+    expect(amountClasses).toContain("font-semibold");
+    // 备注 / 登记人 / 登记时间按 dt/dd 配对（桌面表格是 <td>，卡片是 dl）。
+    expect(dtCount(list, "Note")).toBe(2);
+    expect(dtCount(list, "Recorded by")).toBe(2);
+    expect(dtCount(list, "Recorded at")).toBe(2);
+    expect(list).toContain("Paid via bank branch");
+    expect(list).toContain("Operator 1");
+    expect(list).toContain(
+      formatDateTime(new Date("2026-12-08T08:00:00.000Z"), "en"),
+    );
+  });
+
+  it("手机卡片（#3345）：银行流水号是无断点长串，span 带 break-all 可折行，不压住右侧转账日期", () => {
+    const longReference = "GT-REF-1234567890ABCDEF1234567890ABCDEF";
+    const html = renderToStaticMarkup(
+      <OfflineTransfersSection
+        rows={[{ ...OFFLINE_TRANSFER_ROW, bankReference: longReference }]}
+        lang="en"
+        saved={false}
+      />,
+    );
+    const span = cardListOf(html).match(
+      new RegExp(`<span class="([^"]*)">${longReference}</span>`),
+    );
+    expect(span).not.toBeNull();
+    const classes = span![1]!.split(/\s+/);
+    expect(classes).toContain("min-w-0");
+    expect(classes).toContain("break-all");
+    // 不截断：流水号要整串可读。
+    expect(classes).not.toContain("truncate");
   });
 
   it("空状态：没有线下转账登记（en / zh-CN），也没有成功提示", () => {
