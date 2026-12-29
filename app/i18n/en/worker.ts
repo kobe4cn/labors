@@ -305,7 +305,7 @@ export default {
   // number of kept photos); the placeholder appears twice and every
   // occurrence is replaced (i18n/template).
   "worker.assignment.photo.truncated":
-    "Up to {n} photos kept; extra photos were not added.",
+    "Up to {n} photos; kept the first {n}.",
   // 已提交内容的展示区
   "worker.assignment.beforePhoto.title": "Photo before starting",
   "worker.assignment.submittedEvidence.title": "Submitted evidence",

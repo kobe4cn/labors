@@ -123,8 +123,7 @@ export async function action({ request }: Route.ActionArgs) {
   // 但不是 "block"（含重复字段、File、大小写不同）一律 400——按撤销
   // 处理会误删标记。请求形状的错误先于 jobId 判定，也不做任何查库。
   const intents = form.getAll("intent");
-  const block =
-    intents.length === 1 && intents[0] === "block" ? true : false;
+  const block = intents.length === 1 && intents[0] === "block";
   if (intents.length > 0 && !block) {
     throw data(null, { status: 400 });
   }
