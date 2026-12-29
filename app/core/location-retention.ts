@@ -117,14 +117,18 @@ export async function purgeExpiredLocations(
       bands.set(assignment.id, band);
     }
   }
-  // Job 坐标按 jobId 一次清完（不随全表 Job 数量增长）；同一张 Job 的
-  // 多条到期 Assignment 只清一次。
-  const jobIds = [...new Set(expired.map((assignment) => assignment.jobId))];
-  const clearedJobs = await deps.repo.clearJobCoordinates(jobIds);
+  // 先清 Assignment 定位（距离档同一条 UPDATE 写入），再清 Job 坐标：
+  // 两步不在一个事务里，若反过来、中途失败，重跑时 Job 坐标已空，
+  // 距离档只能记 unavailable；按这个顺序中途失败，重跑只剩 Job 坐标
+  // 要清，已写的距离档不受影响。
   const clearedAssignments = await deps.repo.clearAssignmentLocations(
     clearable.map((assignment) => assignment.id),
     bands,
   );
+  // Job 坐标按 jobId 一次清完（不随全表 Job 数量增长）；同一张 Job 的
+  // 多条到期 Assignment 只清一次。
+  const jobIds = [...new Set(expired.map((assignment) => assignment.jobId))];
+  const clearedJobs = await deps.repo.clearJobCoordinates(jobIds);
   return clearedAssignments + clearedJobs;
 }
 

@@ -340,6 +340,31 @@ describe("purgeExpiredLocations", () => {
     expect(read).not.toHaveProperty("evidenceDistanceBand");
   });
 
+  it("清 Job 坐标失败后重跑：已写的距离档不被覆盖，Job 坐标补清（可安全重跑）", async () => {
+    const repo = new InMemoryRepository();
+    const expired = await assignmentWithLocations(
+      repo,
+      1,
+      new Date(NOW.getTime() - LOCATION_RETENTION_MS),
+      { checkIn: true, evidence: true },
+      "accepted",
+      true,
+    );
+    const deps = { repo, disputes: new InMemoryDisputeStore() };
+    vi.spyOn(repo, "clearJobCoordinates").mockRejectedValueOnce(
+      new Error("boom"),
+    );
+
+    await expect(purgeExpiredLocations(deps, NOW)).rejects.toThrow("boom");
+    expect(await purgeExpiredLocations(deps, NOW)).toBe(1);
+    expect(await purgeExpiredLocations(deps, NOW)).toBe(0);
+
+    const read = await repo.getAssignment(expired.id);
+    expect(read?.checkInDistanceBand).toBe("within500m");
+    expect(read?.evidenceDistanceBand).toBe("beyond2km");
+    expect(await repo.getJob(expired.jobId)).not.toHaveProperty("addressLat");
+  });
+
   it("已 Acceptance 且到期、Assignment 两组定位都没有、但 Job 有坐标：Job 坐标被清，返回 1（#1831）", async () => {
     const repo = new InMemoryRepository();
     const expired = await assignmentWithLocations(
