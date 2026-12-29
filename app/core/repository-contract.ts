@@ -20,6 +20,7 @@ import type { NewLedgerEntry } from "./ledger";
 import { PAYMENT_FEE_ACCOUNT } from "./payment-fee";
 import { maskNzBankAccount } from "../worker/bank-account";
 import { isGrabRejectedError } from "./marketplace/assignments";
+import { isJobPriceChangedError } from "./marketplace/job-price-changed";
 import { preconditionOf } from "./marketplace/shared";
 import {
   recoveryActionLedgerEntry,
@@ -2559,6 +2560,110 @@ export function repositoryContract(
       );
     });
 
+    // #3299：getReliability 改走的按人读取，一条查询、不随全表增长。
+    // 只含本人的全部行（任何状态，含放弃与 No-show 行），按写入顺序
+    // （seq）升序；workerId 形状不合法不查库、返回 []。
+    it("listAssignmentsForWorker 只返回该工人的 Assignment：任何状态（含 withdrawn、放弃、No-show 行）都在，别的工人不串、按 seq 升序（#3299）", async () => {
+      const at = new Date("2026-01-05T09:30:00.000Z");
+      // 两个工人的单交错写入，锁「按 seq 排」而不是「按工人分块」；
+      // 时间窗错开，避开重叠拦截（#479）。
+      const grabbedJob = await repo.saveJob(newJobWithWindow(1, 9, 10));
+      const otherJob = await repo.saveJob(newJobWithWindow(2, 20, 21));
+      const abandonedJob = await repo.saveJob(newJobWithWindow(3, 11, 12));
+      const otherAbandonedJob = await repo.saveJob(newJobWithWindow(4, 22, 23));
+      const noShowJob = await repo.saveJob(newJobWithWindow(5, 13, 14));
+      const rejectedJob = await repo.saveJob(newJobWithWindow(6, 15, 16));
+
+      const grabbed = await claimOrFail(repo, grabbedJob.id, "worker-1");
+      const otherClaim = await claimOrFail(repo, otherJob.id, "worker-2");
+      const claimedAbandoned = await claimOrFail(
+        repo,
+        abandonedJob.id,
+        "worker-1",
+      );
+      const claimedOtherAbandoned = await claimOrFail(
+        repo,
+        otherAbandonedJob.id,
+        "worker-2",
+      );
+      const claimedNoShow = await claimOrFail(repo, noShowJob.id, "worker-1");
+      const claimedRejected = await claimOrFail(
+        repo,
+        rejectedJob.id,
+        "worker-1",
+      );
+
+      // 四种状态各一单：grabbed 在用、rejected 打回、放弃（withdrawn +
+      // abandonedAt，Job 回 open）、No-show（withdrawn + noShowAt）。
+      expect(
+        await repo.transitionAssignment(
+          { ...claimedRejected, status: "rejected" },
+          preWithoutVariations("grabbed", 0),
+        ),
+      ).toBeDefined();
+      expect(
+        await repo.transitionAssignmentAndJobWithEntries(
+          { ...claimedAbandoned, status: "withdrawn", abandonedAt: at },
+          preWithoutVariations("grabbed", 0),
+          "open",
+          [],
+        ),
+      ).toBeDefined();
+      expect(
+        await repo.transitionAssignmentAndJobWithEntries(
+          { ...claimedOtherAbandoned, status: "withdrawn", abandonedAt: at },
+          preWithoutVariations("grabbed", 0),
+          "open",
+          [],
+        ),
+      ).toBeDefined();
+      expect(
+        await repo.transitionAssignment(
+          { ...claimedNoShow, status: "withdrawn", noShowAt: at },
+          preWithoutVariations("grabbed", 0),
+        ),
+      ).toBeDefined();
+
+      // 前置：这些行都在库里、worker-2 也有自己的行（过滤不是因为不
+      // 存在）；worker-1 的四种状态按写入顺序各一单，前一条 withdrawn
+      // 带 abandonedAt、后一条带 noShowAt（放弃与 No-show 都算）。
+      const stored = await repo.listAssignments();
+      expect(stored.some((a) => a.id === otherClaim.id)).toBe(true);
+      const worker1Rows = stored.filter((a) => a.workerId === "worker-1");
+      expect(worker1Rows[0]).toEqual(grabbed);
+      expect(worker1Rows.map((a) => a.status)).toEqual([
+        "grabbed",
+        "withdrawn",
+        "withdrawn",
+        "rejected",
+      ]);
+      expect(worker1Rows[1].abandonedAt).toEqual(at);
+      expect(worker1Rows[1].noShowAt).toBeUndefined();
+      expect(worker1Rows[2].noShowAt).toEqual(at);
+      expect(worker1Rows[2].abandonedAt).toBeUndefined();
+
+      // 与 listAssignments 的本人行同口径、同顺序（seq 升序）；对象是
+      // 拷贝（同 listAssignments 的 copy 写法，内部态不漏出去）。
+      expect(await repo.listAssignmentsForWorker("worker-1")).toEqual(
+        worker1Rows,
+      );
+      // 别的工人的单不串进来；worker-2 查自己的也是全量。
+      expect(await repo.listAssignmentsForWorker("worker-2")).toEqual(
+        stored.filter((a) => a.workerId === "worker-2"),
+      );
+      // 没有行的工人返回空数组。
+      expect(await repo.listAssignmentsForWorker("worker-3")).toEqual([]);
+    });
+
+    // 形状非法的 workerId（控制字符、斜杠、全角斜杠、空串、超长串）
+    // 按查无处理，返回 []、不查库（#3299）。
+    it.each(["\u0000worker", "worker/1", "worker／1", "", "x".repeat(129)])(
+      "listAssignmentsForWorker 对非法形状的 workerId %j 返回 []",
+      async (workerId) => {
+        expect(await repo.listAssignmentsForWorker(workerId)).toEqual([]);
+      },
+    );
+
     // #1999：放弃过（abandonedAt 有值）的 Worker 一次查出，自动分配
     // 拿它排除。只认 abandonedAt——免责退出 / Grab 后取消（withdrawn
     // 无 abandonedAt）不算放弃，不能一并排除。
@@ -4054,8 +4159,9 @@ export function repositoryContract(
             reason: { text: "Not clean enough", lang: "en" },
             photoRefs: ["photo-r1", "photo-r2"],
             rejectedAt: new Date("2026-01-05T12:05:00.000Z"),
-            // 打回时快照的完工照片 ref（#321）
+            // 打回时快照的完工照片 ref（#321）与那一版的提交时刻（#3327）
             evidencePhotoRefs: ["photo-1"],
+            evidenceSubmittedAt: new Date("2026-01-05T11:40:00.000Z"),
           },
           {
             reason: { text: "抽屉还卡着", lang: "zh" },
@@ -4075,6 +4181,8 @@ export function repositoryContract(
       // jsonb / 内存副本里的时间读回必须是 Date，不能是序列化后的字符串
       expect(read?.rejections[0]?.rejectedAt).toBeInstanceOf(Date);
       expect(read?.rejections[1]?.rejectedAt).toBeInstanceOf(Date);
+      // 打回时快照的那一版提交时刻（#3327）同样要转回 Date
+      expect(read?.rejections[0]?.evidenceSubmittedAt).toBeInstanceOf(Date);
       expect(read?.disputedAt).toBeInstanceOf(Date);
       expect(read?.reminderSentAt).toBeInstanceOf(Date);
 
@@ -4096,6 +4204,7 @@ export function repositoryContract(
             photoRefs: ["photo-r1", "photo-r2"],
             rejectedAt: new Date("2026-01-05T12:05:00.000Z"),
             evidencePhotoRefs: ["photo-1"],
+            evidenceSubmittedAt: new Date("2026-01-05T11:40:00.000Z"),
           },
           {
             reason: { text: "抽屉还卡着", lang: "zh" },
@@ -6193,6 +6302,81 @@ export function repositoryContract(
         updatedAt: expect.any(Date),
       });
       expect(await repo.getTopUp(variationTopUp.id)).toEqual(variationTopUp);
+    });
+
+    // 并发改价条件（#3316）：带 expectedJobPrice 时 Repository 写入前按
+    // 它比价（只比价格不比状态），价格已变抛 JobPriceChangedError——
+    // 不新建也不沿用；一致照常新建 / 沿用。去掉比价这两个用例变红。
+    it("savePendingTopUp 带 expectedJobPrice 且 Job 价格已变：抛 JobPriceChangedError，不落 Top-up（#3316）", async () => {
+      const job = await repo.saveJob(newJob(1));
+      // 价格已变＝当前价与 expectedJobPrice 不同：调用方按算差额时的旧价
+      // 写入，被拒（recordedPrice 是重读到的当前价）。
+      const rejection = await repo
+        .savePendingTopUp({
+          jobId: job.id,
+          kind: "price_change",
+          newPrice: job.price + 2_000,
+          amount: 2_000,
+          fee: 106,
+          expectedJobPrice: job.price + 1,
+        })
+        .then(
+          () => {
+            throw new Error("expected the stale-price top-up to be rejected");
+          },
+          (error: unknown) => error,
+        );
+      expect(isJobPriceChangedError(rejection)).toBe(true);
+      if (isJobPriceChangedError(rejection)) {
+        expect(rejection.jobId).toBe(job.id);
+        expect(rejection.expectedPrice).toBe(job.price + 1);
+        expect(rejection.recordedPrice).toBe(job.price);
+      }
+      // 拒绝路径什么都不写：槽位上没有 pending。
+      expect(
+        (await repo.getTopUpsByJobIds([job.id])).get(job.id),
+      ).toBeUndefined();
+    });
+
+    it("savePendingTopUp 带 expectedJobPrice 且价格一致：照常新建；Job 已 Grab（价格没变）也照常新建 / 沿用（#3316，#482）", async () => {
+      const job = await repo.saveJob(newJob(2));
+      const topUp = await repo.savePendingTopUp({
+        jobId: job.id,
+        kind: "price_change",
+        newPrice: job.price + 2_000,
+        amount: 2_000,
+        fee: 106,
+        expectedJobPrice: job.price,
+      });
+      expect(topUp.status).toBe("pending");
+      expect(await repo.getTopUp(topUp.id)).toEqual(topUp);
+
+      // 已有 pending：价格一致时照旧沿用，金额与新价不被改写。
+      const again = await repo.savePendingTopUp({
+        jobId: job.id,
+        kind: "price_change",
+        newPrice: job.price + 9_999,
+        amount: 9_999,
+        fee: 1,
+        expectedJobPrice: job.price,
+      });
+      expect(again).toEqual(topUp);
+      expect(await repo.getTopUp(topUp.id)).toEqual(topUp);
+
+      // 只比价格不比状态：Job 已 Grab（价格没变，#482 的并发时序）时
+      // 槽位腾空后再提交照常新建，不因状态不是 open 被拒。
+      await claimOrFail(repo, job.id, "worker-2");
+      expect(await repo.voidTopUp(topUp.id)).toBe(true);
+      const afterGrab = await repo.savePendingTopUp({
+        jobId: job.id,
+        kind: "price_change",
+        newPrice: job.price + 2_000,
+        amount: 2_000,
+        fee: 106,
+        expectedJobPrice: job.price,
+      });
+      expect(afterGrab.status).toBe("pending");
+      expect(afterGrab.id).not.toBe(topUp.id);
     });
 
     it("savePendingTopUp 传 paymentFee 时读回一致；saveJobAwaitingPayment 传 paymentFee 时付款记录读回一致（费率 4a/6）", async () => {

@@ -2217,9 +2217,23 @@ export async function action({ request, params }: Route.ActionArgs) {
       // 整单退款只在 Core 里记账（#11 人的决定；网关退款留给 #24）。
       // Grab 前后都能取消（#784）：入口见 loader 的 canCancel，Core 的
       // cancelJob 自己按 Job / Assignment 状态分派。onBehalfOf 同上。
-      await commands.cancelJob(job.id, { onBehalfOf });
+      // 页面带了 cancelPrice 时把确认时的旧价透传给 Core（#3316）：Core
+      // 重读价已变时抛 JobPriceChangedError；没带（非页面调用方）不传，
+      // 行为不变。
+      await commands.cancelJob(
+        job.id,
+        expectedPrice !== null
+          ? { onBehalfOf, expectedPrice: job.price }
+          : { onBehalfOf },
+      );
       return redirect(`/requester/jobs/${params.jobId}`);
     } catch (error) {
+      // 并发改价落败（#3316）：路由比较 cancelPrice 通过后、Core 读价前
+      // 被并发改价时抛 JobPriceChangedError——此时重读价格必然已变，
+      // 直接按价格落败 409（放在重读判断之前，不用再查库）。
+      if (isJobPriceChangedError(error)) {
+        return cancelStaleData("price");
+      }
       // Core 抛的都是普通 Error（状态不可取消、并发落败一样），不能匹配
       // message：重读 Job 和未放弃的 Assignment，按与 canCancel 相同的
       // 口径判断已经不能取消才 409（evidenceSubmitted 时 Job 仍是

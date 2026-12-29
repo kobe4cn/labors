@@ -11210,6 +11210,59 @@ describe("/requester/jobs/:jobId action：取消在并发中落败（CAN-024、P
     return latest!;
   }
 
+  it("Core cancelJob 读价前被降价（页面按 120 确认、Core 重读到 60）：409 cancelStale（price）、网关 refund 未调用（#3316）", async () => {
+    const { requesterJobDetail, commitLogin, marketplace } = await loadRoutes();
+    const job = await publishMyJob(marketplace);
+    const cookie = await commitLogin(new Request("http://x/"), "requester-1");
+    const ledgerBefore = (await jobLedger(job.id)).length;
+    const refundSpy = vi
+      .spyOn(workerRouteState.gateway!, "refund")
+      .mockResolvedValue({
+        reference: "re_not_called",
+        status: "succeeded",
+        createdAt: new Date("2027-01-11T21:00:00Z"),
+      });
+    const repo = workerRouteState.repo!;
+    // 注入点在 repo.getJob（Core cancelJob 自己会重读）：第一次是 action
+    // 归属门的读（价格还是 120，与 cancelPrice 一致），原样放行；第二次
+    // 是 Core 的读价——先还原，让并发降价（60）先赢，再把新价读出去。
+    // 不还原会把并发调用也注入成递归。
+    const original = repo.getJob.bind(repo);
+    let actionRead = false;
+    repo.getJob = async (...args: Parameters<typeof original>) => {
+      if (!actionRead) {
+        actionRead = true;
+        return original(...args);
+      }
+      repo.getJob = original;
+      await marketplace.changeJobPrice("requester-1", job.id, 6000);
+      return original(...args);
+    };
+    try {
+      const latest = await expectCancelStale(
+        () =>
+          requesterJobDetail.action(
+            formActionArgs(
+              job.id,
+              { intent: "cancel", cancelPrice: "12000" },
+              { Cookie: cookie },
+            ),
+          ),
+        job.id,
+        ledgerBefore + 2,
+        refundSpy,
+        // 阶段没变、只有价格变：价格落败用专用文案（#3324）。
+        "price",
+      );
+      // Job 是并发降价写的 open / 60.00；新增的两条分录是并发降价自己的
+      // 退款，没有取消退款。
+      expect(latest.status).toBe("open");
+      expect(latest.price).toBe(6000);
+    } finally {
+      repo.getJob = original;
+    }
+  });
+
   it("No-show 后取消与重新放出并发：取消落败时重读状态已变 → 409 cancelStale，Job 变 open、账本与网关不动（CAN-024）", async () => {
     const { requesterJobDetail, marketplace, job, cookie } =
       await noShowJudgedJob();

@@ -2154,11 +2154,12 @@ describe("/worker/jobs loader：暂停接单受限横幅（#2815 X9）", () => {
     expect(result.suspension).toBeNull();
   });
 
-  // getReliability 读一次全量 listAssignments（查库次数固定），再按本
-  // Worker 的每次放弃各查一次 getJob——只随放弃数变化，不随 Job 数
-  // 增长。照上面「查库次数不随开放单数增长」（#1101）的写法：换上
-  // countingProxy 后每次跑 loader 之前清零，比较 1 张和 5 张开放单时
-  // 整份 repo 的调用表；两次之间的放弃数必须一样（不加新的放弃）。
+  // getReliability 只读本人 Assignment（listAssignmentsForWorker 一次，
+  // #3299，不再整表 listAssignments），再按本人的每次放弃各查一次
+  // getJob——只随放弃数变化，不随 Job 数增长。照上面「查库次数不随
+  // 开放单数增长」（#1101）的写法：换上 countingProxy 后每次跑 loader
+  // 之前清零，比较 1 张和 5 张开放单时整份 repo 的调用表；两次之间的
+  // 放弃数必须一样（不加新的放弃）。
   it("只暂停：查库次数不随开放单数增长——1 张和 5 张开放单时整份 repo 调用相同", async () => {
     const { loader, commitLogin } = await loadJobs();
     await seedWorkerRouteUsers(workerRouteState.repo!);
@@ -2191,6 +2192,12 @@ describe("/worker/jobs loader：暂停接单受限横幅（#2815 X9）", () => {
     const five = { ...repoCounted.calls };
 
     expect(five).toEqual(one);
+    // #3299：Reliability 只读本人——整表 listAssignments 一次也不出现，
+    // 换成 listAssignmentsForWorker 恰好 1 次；逐条 getJob 只随本人放
+    // 弃数（seedSuspension 的 3 次）变化，不随开放单数增长。
+    expect(five.listAssignments).toBeUndefined();
+    expect(five.listAssignmentsForWorker).toBe(1);
+    expect(five.getJob).toBe(3);
   });
 
   it("暂停 + Ban：查库次数同样不随开放单数增长（suspension 为 null 但仍要判定）", async () => {

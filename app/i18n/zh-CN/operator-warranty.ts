@@ -39,7 +39,7 @@ const zhCN: Record<keyof typeof enOperatorWarranty, string> = {
   "operator.warranty.claimStatus.closed": "已关闭",
   "operator.warranty.claimStatus.refused": "已拒绝",
   "operator.warranty.claimStatus.timedOut": "超时",
-  "operator.warranty.claimStatus.guaranteed": "已由平台兜底赔付",
+  "operator.warranty.claimStatus.guaranteed": "已由 Guarantee 赔付",
   "operator.warranty.claimStatus.recoveryEscalated": "Recovery 追偿已升级",
   "operator.warranty.claimStatus.reassigned": "已另派",
   "operator.warranty.detail.metaTitle": "返修申请 · Worko",
@@ -103,7 +103,7 @@ const zhCN: Record<keyof typeof enOperatorWarranty, string> = {
   "operator.warranty.dispute.status": "返修申请状态",
   // 退款裁决经财务确认后 Claim 变成 guaranteed（#2109），措辞同
   // requester.jobDetail.warranty.status.guaranteed。
-  "operator.warranty.dispute.claimStatus.guaranteed": "已由平台兜底赔付",
+  "operator.warranty.dispute.claimStatus.guaranteed": "已由 Guarantee 赔付",
   // #2950 起 claimStatusLabelKey 九种状态都有键，证据页的 statusLabel 实际
   // 不会再是 null；这段兜底留着（null 时不空着），不在本票范围删。
   "operator.warranty.dispute.statusFallback": "其他状态",
@@ -153,7 +153,7 @@ const zhCN: Record<keyof typeof enOperatorWarranty, string> = {
   // 退款裁决的 Claim 已不在可赔付状态时永远确认不了（core 返回 409），
   // 给出原因而不是没有出路的按钮（#2145）。
   "operator.warranty.dispute.verdict.confirm.claimNotRefundable":
-    "这张退款裁决无法确认：返修申请已不在拒绝或超时状态（例如已由平台兜底赔付或已另派）。",
+    "这张退款裁决无法确认：返修申请已不在拒绝或超时状态（例如已由 Guarantee 赔付或已另派）。",
   // Claim 详情页通向证据页的链接（#2026）。
   "operator.warranty.detail.viewDispute": "查看 Dispute",
 };
