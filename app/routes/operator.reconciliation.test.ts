@@ -12,6 +12,10 @@ import type { Route } from "./+types/operator.reconciliation";
 // 初始化（写法同打款页测试）。
 import { countingProxy } from "../test/counting-proxy";
 import {
+  GUARANTEE_PAYOUT_MEMO_PREFIX,
+  LEGACY_OPERATOR_MARKER,
+} from "../core/guarantee-refund";
+import {
   bankedWorker,
   catchThrown,
   createOperator,
@@ -89,11 +93,15 @@ function pendingLine(workerId: string, amount: number) {
 const NEW_PAYOUT = { at: NOW, operatorId: "operator-1" };
 
 /** 跑一次 loader 会调到的 Repository 方法（整份调用表的键）：会话取用户
- *  一次，对账自己查账本、批次行、批次，previewPayout 再查一次账本和
- *  银行账户。没有别的——查库次数不随 Worker 数增长。 */
+ *  一次，对账自己查账本、批次行、批次，Guarantee 两列口径再按 jobId 批量
+ *  查一次网关退款结果、一次线下转账登记（#3403，没有赔付分录时也照常
+ *  以空数组调用），previewPayout 再查一次账本和银行账户。没有别的——
+ *  查库次数不随 Worker 数、赔付工单数增长。 */
 const REPO_METHODS = [
   "getUser",
   "getUsersByIds",
+  "listGatewayRefundOutcomes",
+  "listGuaranteeOfflineTransfers",
   "listLedgerEntries",
   "listPayoutLines",
   "listPayouts",
@@ -500,6 +508,68 @@ describe("/operator/reconciliation loader：四组对账数据", () => {
     expect(withThree.calls.listPayoutLines).toBe(1);
     expect(withThree.calls.listPayouts).toBe(1);
     expect(withThree.calls.listWorkerBankAccounts).toBe(1);
+    expect(Object.keys(withThree.calls).sort()).toEqual(REPO_METHODS);
+  });
+
+  it("Guarantee 两列口径（#3403）：1 笔和 3 笔赔付工单时调用表相同，网关结果与线下转账登记各批量查一次，不逐单查", async () => {
+    const { operatorReconciliation } = await loadRoute();
+    const cookie = await loginFinance();
+    // 新格式的 Guarantee 赔付分录 + 一条 #3035 之前的存量分录：两列都有
+    // 值，loader 绑定的状态判断才两头都被验到（状态 null 归已退成功，
+    // 派发器还没跑的新格式分录归处理中 / 失败）。
+    const payoutEntry = (jobId: string, memo: string) => ({
+      at: NOW,
+      from: "GUARANTEE",
+      to: "REQUESTER:r1",
+      amount: 10_000,
+      jobId,
+      memo,
+    });
+    await state.repo!.appendLedgerEntry(
+      payoutEntry(
+        "job-legacy",
+        `${GUARANTEE_PAYOUT_MEMO_PREFIX}claim-old${LEGACY_OPERATOR_MARKER}operator-1`,
+      ),
+    );
+    await state.repo!.appendLedgerEntry(
+      payoutEntry("job-1", `${GUARANTEE_PAYOUT_MEMO_PREFIX}claim-1`),
+    );
+    const counted = countingProxy(state.repo!);
+    state.repo = counted.proxy;
+
+    // 造数的调用不计入：每次跑 loader 之前清零，跑完断言整份调用表。
+    const countLoader = async () => {
+      counted.reset();
+      const data = await operatorReconciliation.loader(
+        loaderArgs({ Cookie: cookie }),
+      );
+      return {
+        calls: { ...counted.calls },
+        guarantee: data.reconciliation.guarantee,
+      };
+    };
+    const withOne = await countLoader();
+    await state.repo!.appendLedgerEntry(
+      payoutEntry("job-2", `${GUARANTEE_PAYOUT_MEMO_PREFIX}claim-2`),
+    );
+    await state.repo!.appendLedgerEntry(
+      payoutEntry("job-3", `${GUARANTEE_PAYOUT_MEMO_PREFIX}claim-3`),
+    );
+    const withThree = await countLoader();
+
+    // 先确认两列口径确实经 loader 生效、两轮数据量确实不同（否则下面
+    // 的计数断言空过）：存量归已退成功，赔付工单每多一笔处理中 +10_000。
+    expect(withOne.guarantee.paidToRequesters).toBe(20_000);
+    expect(withOne.guarantee.refundedToRequesters).toBe(10_000);
+    expect(withOne.guarantee.pendingToRequesters).toBe(10_000);
+    expect(withThree.guarantee.paidToRequesters).toBe(40_000);
+    expect(withThree.guarantee.refundedToRequesters).toBe(10_000);
+    expect(withThree.guarantee.pendingToRequesters).toBe(30_000);
+    expect(withOne.calls).toEqual(withThree.calls);
+    expect(withThree.calls.listGatewayRefundOutcomes).toBe(1);
+    expect(withThree.calls.listGuaranteeOfflineTransfers).toBe(1);
+    // 没有别的查询：整份调用表和上面待转账用例相同（jobIds 为空时两个
+    // 方法也照常调用，各请求的查询次数一致）。
     expect(Object.keys(withThree.calls).sort()).toEqual(REPO_METHODS);
   });
 
