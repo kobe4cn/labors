@@ -19084,7 +19084,7 @@ test.describe.serial("主链路", () => {
     await expect(
       guaranteeCard.getByRole("table").locator("tbody tr td").last(),
     ).toHaveText(formatNzd(0, "en"));
-    const paidRow = guaranteeCard.locator("dl");
+    const paidRow = guaranteeCard.locator("dl:not(ul.md\\:hidden dl)");
     await expect(paidRow).toHaveCount(1);
     await expect(paidRow.locator("dt")).toHaveText("Paid to requesters");
     await expect(paidRow.locator("dd")).toHaveText(
@@ -19098,8 +19098,8 @@ test.describe.serial("主链路", () => {
         exact: true,
       }),
     });
-    await expect(guaranteeCardZh.locator("dl dt")).toHaveText("已赔付给发单方");
-    await expect(guaranteeCardZh.locator("dl dd")).toHaveText(
+    await expect(guaranteeCardZh.locator("dl:not(ul.md\\:hidden dl) dt")).toHaveText("已赔付给发单方");
+    await expect(guaranteeCardZh.locator("dl:not(ul.md\\:hidden dl) dd")).toHaveText(
       formatNzd(paidToRequesters, "zh-CN"),
     );
     await expect(guaranteeCardZh).not.toHaveClass(/border-destructive/);
@@ -32464,7 +32464,7 @@ test.describe.serial("主链路", () => {
     await switchLang(page, "zh-CN", `/requester/jobs/${pendingJobId}`);
     const zhCard = warrantyCardOf("质保");
     await expect(
-      zhCard.getByText("已由平台兜底赔付 NZ$10.00", { exact: true }),
+      zhCard.getByText("已由 Guarantee 赔付 NZ$10.00", { exact: true }),
     ).toBeVisible();
     await expect(zhCard.getByText("退款处理中", { exact: true })).toBeVisible();
     await page.goto(refundedUrl);
@@ -32483,6 +32483,38 @@ test.describe.serial("主链路", () => {
       .click();
     await expect(page).toHaveURL(refundedUrl);
     await expect(card.getByText(refundedText, { exact: true })).toBeVisible();
+
+    // 5. #3331：运营质保队列（全部）与 Claim 详情页 zh-CN 下 guaranteed 状态
+    //    显示「已由 Guarantee 赔付」，不出现旧文案「平台兜底」（看完切回 en）。
+    const opPage = operatorPage!;
+    await opPage.goto("/operator/warranty-claims?view=all");
+    if (new URL(opPage.url()).pathname === "/login") {
+      await login(opPage, "+64210000004", "/operator/warranty-claims?view=all");
+    }
+    await switchLang(opPage, "zh-CN", "/operator/warranty-claims?view=all");
+    const opRow = opPage
+      .locator("table tbody tr")
+      .filter({ hasText: pendingTitle });
+    await expect(opRow).toHaveCount(1);
+    await expect(opRow.locator("td").nth(3)).toHaveText("已由 Guarantee 赔付");
+    await expect(opPage.getByText(/平台兜底/)).toHaveCount(0);
+    await opRow
+      .locator("td")
+      .nth(0)
+      .getByRole("link", { name: pendingTitle, exact: true })
+      .click();
+    await expect(opPage).toHaveURL(
+      /\/operator\/warranty-claims\/e2e-wc-3038-pending\?from=all$/,
+    );
+    await expect(
+      opPage.locator("dt", { hasText: /^状态$/ }).locator("..").locator("dd"),
+    ).toHaveText("已由 Guarantee 赔付");
+    await expect(opPage.getByText(/平台兜底/)).toHaveCount(0);
+    await switchLang(
+      opPage,
+      "en",
+      "/operator/warranty-claims/e2e-wc-3038-pending",
+    );
   });
 
   // #3059（票面 Browser check 的沉淀）：Guarantee 赔付原路退款 failed、
@@ -32628,7 +32660,7 @@ test.describe.serial("主链路", () => {
     await switchLang(page, "zh-CN", transferredUrl);
     const zhCard = warrantyCardOf("质保");
     await expect(
-      zhCard.getByText("已由平台兜底赔付 NZ$10.00", { exact: true }),
+      zhCard.getByText("已由 Guarantee 赔付 NZ$10.00", { exact: true }),
     ).toBeVisible();
     await expect(
       zhCard.getByText("已通过线下转账退回", { exact: true }),

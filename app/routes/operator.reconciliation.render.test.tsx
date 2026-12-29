@@ -148,12 +148,38 @@ function tables(html: string) {
   }));
 }
 
-/** 每张卡片的原始 HTML（按文档顺序）：从卡片的开标签起，到下一张卡片
- *  之前（最后一张到页面末尾）。卡片之间不嵌套，所以按开标签切得开。 */
+/** 每张组卡片的原始 HTML（按文档顺序）：从组卡片的开标签起，到下一张
+ *  组卡片之前（最后一张到页面末尾）。#3340 起组卡片里还嵌着手机卡片
+ *  （md:hidden 的 ul > li > Card，没有标题行），按「开标签后紧跟
+ *  CardHeader」区分组卡片，切分不会切进手机卡片。 */
 function cards(html: string): string[] {
   return html
-    .split(/(?=<div class="bg-card border border-border rounded-card p-4)/)
+    .split(
+      /(?=<div class="bg-card border border-border rounded-card p-4[^"]*"><div class="flex items-start justify-between gap-4 ?")/,
+    )
     .slice(1);
+}
+
+/** 全部 md:hidden 手机卡片列表的内容（按文档顺序）；一份布局一个列表，
+ *  #3340 起页面有多个。列表不存在时为空数组。 */
+function cardListsOf(html: string): string[] {
+  return [
+    ...html.matchAll(/<ul class="flex flex-col gap-3 md:hidden">([\s\S]*?)<\/ul>/g),
+  ].map((match) => match[1]!);
+}
+
+/** 剥掉全部 md:hidden 手机卡片列表：桌面侧（表格、组内说明、组卡片里的
+ *  dl 等）的计数断言用——同一内容两个布局各一份，按容器分别定位（#3340）。 */
+function desktopPartOf(html: string): string {
+  return html.replace(
+    /<ul class="flex flex-col gap-3 md:hidden">[\s\S]*?<\/ul>/g,
+    "",
+  );
+}
+
+/** 手机卡片列表里文字等于 name 的 <dt> 个数。 */
+function dtCountIn(list: string, name: string): number {
+  return list.match(new RegExp(`<dt[^>]*>${name}</dt>`, "g"))?.length ?? 0;
 }
 
 /** 每张表格的原始 HTML（按文档顺序），用来看单元格里的加粗等样式。 */
@@ -311,7 +337,9 @@ describe("对账页：四组三列", () => {
 
     // 先确认第三张卡是 Guarantee 组，后面按下标取卡才不会空过。
     expect(groupTitles(html)[2].title).toBe("Guarantee");
-    const guaranteeCard = cards(html)[2];
+    // #3340 双布局：组卡片里嵌着手机卡片（里面也有 dt/dd），剥掉卡片
+    // 列表再数这一行的 dt/dd。
+    const guaranteeCard = desktopPartOf(cards(html)[2]);
     // 这一行是表格下面的 <dl>（<dt> 标签 + <dd> 金额），恰好一对
     expect(guaranteeCard.match(/<dt\b/g) ?? []).toHaveLength(1);
     expect(guaranteeCard.match(/<dd\b/g) ?? []).toHaveLength(1);
@@ -359,7 +387,11 @@ describe("对账页：有差异的组标红", () => {
       ["Total", "NZ$100.00", "NZ$200.00", "-NZ$100.00"],
     ]);
     // 标红的差异单元格恰好两个：worker-2 那行和总计行；其余三组的差异都是 0，不标红。
-    expect(redAmounts(html)).toEqual(["-NZ$100.00", "-NZ$100.00"]);
+    // #3340 双布局：手机卡片里还有一份，按容器只数表格里的。
+    expect(redAmounts(tableHtmls(html).join(""))).toEqual([
+      "-NZ$100.00",
+      "-NZ$100.00",
+    ]);
     // worker-1 那行的差异是 0：上面标红金额的清单里没有第三项，说明它不标红。
   });
 
@@ -441,7 +473,11 @@ describe("对账页：有差异的组标红", () => {
       { title: "Paid out", red: true },
     ]);
     expect(tables(html)[1].rows).toEqual([["NZ$60.00", "NZ$0.00", "NZ$60.00"]]);
-    expect(redAmounts(html)).toEqual(["NZ$60.00"]);
+    // #3340 双布局：标红金额表格、卡片各一份，按容器只数表格里的。
+    expect(redAmounts(tableHtmls(html).join(""))).toEqual(["NZ$60.00"]);
+    const paidOutCards = cardListsOf(html);
+    expect(paidOutCards).toHaveLength(4); // 四组各一份列表，paidOut 是第 2 份
+    expect(paidOutCards[1]).toContain("font-semibold text-destructive");
   });
 
   it("Guarantee 组自己的差异不为 0：这一组标红，差异金额标红，其余三组不标红", () => {
@@ -459,7 +495,120 @@ describe("对账页：有差异的组标红", () => {
     expect(tables(html)[2].rows).toEqual([
       ["NZ$25.00", "NZ$50.00", "-NZ$25.00"],
     ]);
-    expect(redAmounts(html)).toEqual(["-NZ$25.00"]);
+    // #3340 双布局：标红金额表格、卡片各一份，按容器只数表格里的。
+    expect(redAmounts(tableHtmls(html).join(""))).toEqual(["-NZ$25.00"]);
+  });
+});
+
+describe("对账页：手机卡片（#3340）", () => {
+  it("每组一份卡片列表：三列组卡片里是 账本 / 对照 / 差异 三个标签，金额都带 NZ$（按元素）", () => {
+    const html = render(CLEAN);
+
+    const lists = cardListsOf(html);
+    // 四份列表：待转账（Worker + 总计各一张卡）、已打款、Guarantee、
+    // Recovery；缺银行账户的待付是空组，没有卡片列表（空态文案单独
+    // 补，见下面用例）。
+    expect(lists).toHaveLength(4);
+    for (const list of lists.slice(1)) {
+      expect(dtCountIn(list, "Ledger")).toBe(1);
+      expect(dtCountIn(list, "Expected")).toBe(1);
+      expect(dtCountIn(list, "Difference")).toBe(1);
+      expect(list).toContain("NZ$");
+    }
+    // 待转账列表每位 Worker 与总计各一张卡，字段同名。
+    expect(dtCountIn(lists[0]!, "Ledger")).toBe(2);
+    expect(dtCountIn(lists[0]!, "Expected")).toBe(2);
+    expect(dtCountIn(lists[0]!, "Difference")).toBe(2);
+  });
+
+  it("差异非 0 时卡片里的差异金额也标红（Worker 行与总计行），差异为 0 的卡不标红", () => {
+    const html = render(PENDING_BROKEN);
+
+    const pendingList = cardListsOf(html)[0]!;
+    // 三张卡：Worker 1（差异 0）、Worker 2（-NZ$100.00）、总计（-NZ$100.00）。
+    const items = pendingList.split(/(?=<li>)/);
+    expect(items).toHaveLength(3);
+    // 标红的差异串在卡片里恰好两处，都是 -NZ$100.00；Worker 1 那张没有。
+    expect(redAmounts(pendingList)).toEqual(["-NZ$100.00", "-NZ$100.00"]);
+    const worker1Card = items.find((item) => item.includes(">Worker 1<"));
+    expect(worker1Card).toBeDefined();
+    expect(worker1Card!).not.toContain("font-semibold");
+  });
+
+  it("总计卡的标题与金额都加粗，Worker 卡不加粗（与桌面表格的 totalBold 同一口径）", () => {
+    const html = render(PENDING_BROKEN);
+
+    const items = cardListsOf(html)[0]!.split(/(?=<li>)/);
+    const totalCard = items.find((item) => item.includes(">Total<"));
+    expect(totalCard).toBeDefined();
+    // 加粗：标题、账本、对照各一层；差异是 totalBold 再包一层
+    // font-semibold、里面才是标红串，所以明面上的 font-semibold 是 4 层。
+    expect(totalCard!.match(/<span class="font-semibold">/g)).toHaveLength(4);
+    expect(
+      totalCard!.match(/<span class="font-semibold text-destructive">/g),
+    ).toHaveLength(1);
+    // 对照：Worker 卡一张都没有加粗。
+    const worker2Card = items.find((item) => item.includes(">Worker 2<"));
+    expect(worker2Card).toBeDefined();
+    expect(worker2Card!.match(/font-semibold/g)).toHaveLength(1); // 只标红的差异
+  });
+
+  it("缺银行账户的待付卡片：每位 Worker 一张（名字标题 + 金额行），合计行标题与金额都加粗", () => {
+    const html = render(MISSING_ACCOUNT);
+
+    const lists = cardListsOf(html);
+    expect(lists).toHaveLength(5); // 四组 + 缺银行账户的待付
+    const items = lists[4]!.split(/(?=<li>)/);
+    expect(items).toHaveLength(3);
+    expect(items[0]).toContain(">Worker 1<");
+    expect(items[0]).toContain("NZ$120.00");
+    expect(items[1]).toContain(">Worker 2<");
+    expect(items[1]).toContain("NZ$55.00");
+    expect(dtCountIn(lists[4]!, "Amount")).toBe(3);
+    // 合计卡标题与金额各一层加粗；Worker 卡没有加粗、也不标红。
+    expect(items[2]).toContain(">Total<");
+    expect(items[2]!.match(/<span class="font-semibold">/g)).toHaveLength(2);
+    expect(items[0]).not.toContain("font-semibold");
+    expect(lists[4]).not.toContain("text-destructive");
+  });
+
+  it("「未结 < 0」的 Worker 也有手机卡片（名字标题 + 金额），在 Recovery 组里", () => {
+    const html = render(OVER_RECOVERED);
+
+    const lists = cardListsOf(html);
+    expect(lists).toHaveLength(5); // 四组 + 未结 < 0
+    expect(dtCountIn(lists[4]!, "Amount")).toBe(1);
+    expect(lists[4]).toContain(">Worker 2<");
+    expect(lists[4]).toContain("NZ$8.00");
+    // 说明文字（h3 与弱化说明）不进卡片：组里只有一份。
+    expect(lists[4]).not.toContain("<h3");
+  });
+
+  it("缺银行账户的待付是空组：手机段只补一份空态文案、没有卡片列表；桌面表格的空态行照旧", () => {
+    const html = render(CLEAN);
+
+    expect(cardListsOf(html)).toHaveLength(4);
+    expect(
+      html.match(
+        /<p class="text-sm text-muted-foreground md:hidden">No pay is waiting on a bank account\.<\/p>/g,
+      ),
+    ).toHaveLength(1);
+    // 桌面表格的空态行仍在（hidden md:block 的容器里，md 以上可见）。
+    expect(tables(html)[4].rows).toEqual([
+      ["No pay is waiting on a bank account."],
+    ]);
+  });
+
+  it("zh-CN：卡片标签与表格列头同 key（账本 / 对照 / 差异、金额）", () => {
+    const html = render(MISSING_ACCOUNT, "zh-CN");
+
+    const lists = cardListsOf(html);
+    expect(dtCountIn(lists[0]!, "账本")).toBe(2);
+    expect(dtCountIn(lists[0]!, "对照")).toBe(2);
+    expect(dtCountIn(lists[0]!, "差异")).toBe(2);
+    expect(dtCountIn(lists[1]!, "差异")).toBe(1);
+    expect(dtCountIn(lists[4]!, "金额")).toBe(3);
+    expect(lists[0]).toContain("总计");
   });
 });
 
@@ -642,7 +791,8 @@ describe("对账页：zh-CN", () => {
     const html = render(CLEAN, "zh-CN");
 
     expect(groupTitles(html)[2].title).toBe("Guarantee");
-    const guaranteeCard = cards(html)[2];
+    // #3340 双布局：同上，剥掉组卡片里嵌的手机卡片列表再数 dt/dd。
+    const guaranteeCard = desktopPartOf(cards(html)[2]);
     expect(guaranteeCard.match(/<dt\b/g) ?? []).toHaveLength(1);
     expect(guaranteeCard.match(/<dd\b/g) ?? []).toHaveLength(1);
     expect(
