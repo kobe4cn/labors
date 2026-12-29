@@ -830,3 +830,19 @@ describe("assignments 验收方式与重新放出时刻迁移：两句 ADD COLUM
     expect(sql).not.toContain("UPDATE");
   });
 });
+
+describe("assignments worker_id + status 组合索引迁移：一句 CREATE INDEX（#3322）", () => {
+  const files = migrationFiles().filter((name) => name.startsWith("0119_"));
+
+  it("drizzle 下有且只有一个 0119 迁移", () => {
+    expect(files, "drizzle/ 下应有且只有一个 0119_ 迁移").toHaveLength(1);
+  });
+
+  it("恰好一句 CREATE INDEX assignments_worker_id_status_idx，列为 (worker_id, status)", () => {
+    const sql = readFileSync(`drizzle/${files[0]}`, "utf8");
+    const statements = sql.split("--> statement-breakpoint").map((s) => s.trim());
+    expect(statements).toEqual([
+      'CREATE INDEX "assignments_worker_id_status_idx" ON "assignments" USING btree ("worker_id","status");',
+    ]);
+  });
+});
