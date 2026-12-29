@@ -274,16 +274,15 @@ export async function action({ request }: Route.ActionArgs) {
       // 已转账的账目不能因为审计失败回滚，所以命令成功后用 record() 单独
       // 补写，不包 runAudited（环境事务里再调会被 exclusive 拒）。批次里
       // 每个不同 Worker 各一条：返回的批次自 #1307 起不带行（明细在
-      // payout_lines），按批次 id 过滤后按人去重。审计只放 ID，不放金额
-      // 与账号（ADR 0015）。
+      // payout_lines），只按本批次 id 查行（#3315，不取全部批次行再内存
+      // 过滤；掩码读法固定两条查询），按人去重。审计只放 ID，不放金额
+      // 与账号（ADR 0015）。这一步已过 runPayout 的财务门禁。
       try {
-        const lines = await commands.listPayoutLines();
+        const batch = await getServerRepository().getPayoutBatchMasked(
+          payout.id,
+        );
         const workerIds = [
-          ...new Set(
-            lines
-              .filter((line) => line.payoutId === payout.id)
-              .map((line) => line.workerId),
-          ),
+          ...new Set((batch?.lines ?? []).map((line) => line.workerId)),
         ];
         if (workerIds.length > 0) {
           await getServerAuditLog().record(
