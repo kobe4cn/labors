@@ -2878,7 +2878,7 @@ describe("/operator/disputes/warranty/:claimId 裁决表单渲染", () => {
     const alerts = destructiveAlerts(html);
     expect(alerts).toHaveLength(1);
     expect(alerts[0]).toBe(
-      "Amount exceeds the Job&#x27;s remaining Guarantee of NZ$5.00. Reject it and resubmit.",
+      "Amount exceeds the Job&#x27;s remaining Guarantee of NZ$5.00. Return it for resubmission.",
     );
     // 完整文案断言已排除 conflict 文案；测试钩子唯一
     expect(html.match(/data-testid="warranty-verdict-overcap"/g)).toHaveLength(1);
@@ -2893,7 +2893,7 @@ describe("/operator/disputes/warranty/:claimId 裁决表单渲染", () => {
       const alerts = destructiveAlerts(html);
       expect(alerts).toHaveLength(1);
       expect(alerts[0]).toBe(
-        "Amount exceeds the Job&#x27;s remaining Guarantee of . Reject it and resubmit.",
+        "Amount exceeds the Job&#x27;s remaining Guarantee of . Return it for resubmission.",
       );
     }
     const missing = renderPage(
@@ -2901,7 +2901,7 @@ describe("/operator/disputes/warranty/:claimId 裁决表单渲染", () => {
       { error: "overCap" },
     );
     expect(destructiveAlerts(missing)[0]).toBe(
-      "Amount exceeds the Job&#x27;s remaining Guarantee of . Reject it and resubmit.",
+      "Amount exceeds the Job&#x27;s remaining Guarantee of . Return it for resubmission.",
     );
   });
 

@@ -879,7 +879,7 @@ test.describe.serial("质保期 Dispute 走通检查（#2027）", () => {
     });
     const evidenceUrl = `/operator/disputes/warranty/${claim.id}`;
     const overCapNote =
-      "Amount exceeds the Job's remaining Guarantee of NZ$70.00. Reject it and resubmit.";
+      "Amount exceeds the Job's remaining Guarantee of NZ$70.00. Return it for resubmission.";
     const conflictNote =
       "This dispute has already been ruled on or resolved. Reload the page to see the current state.";
 
