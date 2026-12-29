@@ -585,7 +585,7 @@ describe("/operator/workers/:id loader：历史内容", () => {
 });
 
 describe("/operator/workers/:id loader：查库次数固定", () => {
-  it("getUser 3 次、listWorkerBanEvents 1 次、listAssignments 1 次、getUsersByIds 1 次，事件从 1 条加到 5 条次数不变", async () => {
+  it("getUser 3 次、listWorkerBanEvents 1 次、listAssignmentsForWorker 1 次（#3299，不整表读取）、getUsersByIds 1 次，事件从 1 条加到 5 条次数不变", async () => {
     const { route, commitLogin } = await loadRoute();
     await seedWorkers(state.repo!);
     await seedOperators(state.repo!);
@@ -612,8 +612,10 @@ describe("/operator/workers/:id loader：查库次数固定", () => {
     // 不再读。
     expect(counted.calls.getUser).toBe(3);
     expect(counted.calls.listWorkerBanEvents).toBe(1);
-    // #2820：Reliability 明细整表读一次 Assignment，次数不随条数增长。
-    expect(counted.calls.listAssignments).toBe(1);
+    // #2820 起 Reliability 明细一次读全表 Assignment，#3299 起改读本人
+    // （listAssignmentsForWorker 一次），次数都不随条数增长。
+    expect(counted.calls.listAssignmentsForWorker).toBe(1);
+    expect(counted.calls.listAssignments).toBeUndefined();
     expect(counted.calls.getUsersByIds).toBe(1);
 
     // 再补四条历史（解除、Ban、解除、Ban），条数变了调用次数不变。
@@ -651,7 +653,8 @@ describe("/operator/workers/:id loader：查库次数固定", () => {
     expect(second.rows).toHaveLength(5);
     expect(counted.calls.getUser).toBe(3);
     expect(counted.calls.listWorkerBanEvents).toBe(1);
-    expect(counted.calls.listAssignments).toBe(1);
+    expect(counted.calls.listAssignmentsForWorker).toBe(1);
+    expect(counted.calls.listAssignments).toBeUndefined();
     expect(counted.calls.getUsersByIds).toBe(1);
   });
 });

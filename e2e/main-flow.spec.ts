@@ -15170,6 +15170,75 @@ test.describe.serial("主链路", () => {
     }
   });
 
+  // Reliability 只读本人的 Assignment（#3356 浏览器验收沉淀，#3299）：
+  // getReliability 改走 listAssignmentsForWorker 后，别人的扣分行不能
+  // 算到自己头上、自己的也不能漏。两个现建 Worker（不动 worker-1 /
+  // worker-2）各夹具抢一单，只给 B 记 No-show（写法同 #2548 用例）。
+  // A 的「我的」页 Reliability 100、没有扣分行，抢单列表照常 200 能打开；
+  // B 的 60、恰好一行 No-show −40。
+  test("Reliability 只算本人 Assignment：别的 Worker 的 No-show 不计入，抢单列表照常打开（#3356）", async ({
+    browser,
+  }) => {
+    const workerA = await repo.createUser({
+      phone: "+64210033561",
+      role: "worker",
+    });
+    const workerB = await repo.createUser({
+      phone: "+64210033562",
+      role: "worker",
+    });
+    const jobA = await publishE2eJob("requester-1", "E2E 3356 reliability job A");
+    const jobB = await publishE2eJob("requester-1", "E2E 3356 reliability job B");
+    await grab(workerA.id, jobA.id);
+    const assignmentB = await grab(workerB.id, jobB.id);
+    await repo.transitionAssignment(
+      { ...assignmentB, status: "withdrawn", noShowAt: new Date() },
+      preconditionOf("grabbed", assignmentB),
+    );
+
+    const reliabilityCard = (page: Page) =>
+      page
+        .getByRole("heading", { level: 2, name: "Reliability", exact: true })
+        .locator("..");
+    const score = (page: Page) =>
+      reliabilityCard(page).locator(
+        'div:has(> dt:text-is("Reliability score")) > dd',
+      );
+
+    const contextA = await browser.newContext({
+      baseURL: process.env.E2E_BASE_URL,
+    });
+    const pageA = await contextA.newPage();
+    try {
+      await login(pageA, "+64210033561", "/worker/me");
+      await expect(score(pageA)).toHaveText("100");
+      await expect(reliabilityCard(pageA).locator("li")).toHaveCount(0);
+      const jobsResponse = await pageA.goto("/worker/jobs");
+      expect(jobsResponse?.status()).toBe(200);
+      await expect(
+        pageA.getByRole("heading", { level: 1, name: "Jobs", exact: true }),
+      ).toBeVisible();
+    } finally {
+      await contextA.close();
+    }
+
+    const contextB = await browser.newContext({
+      baseURL: process.env.E2E_BASE_URL,
+    });
+    const pageB = await contextB.newPage();
+    try {
+      await login(pageB, "+64210033562", "/worker/me");
+      await expect(score(pageB)).toHaveText("60");
+      const rows = reliabilityCard(pageB).locator("li");
+      await expect(rows).toHaveCount(1);
+      await expect(rows.first()).toHaveText(
+        `No-show · ${formatDayKey(localDayKey(new Date()), "en")} · −40`,
+      );
+    } finally {
+      await contextB.close();
+    }
+  });
+
   // 已撤销的 No-show 显示在工人扣分记录里（#3311 票面 Browser check）：
   // 现建 Worker（不动共享账号的分数），判 No-show 后由 Worker 申诉、
   // 裁定误判成立（命令层，写法同 no-show-appeal 的「裁定维持」用例）。

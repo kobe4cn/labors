@@ -138,9 +138,10 @@ export async function loader({ request }: Route.LoaderArgs) {
   // 状态（#3030）同样并行：latestFor + latestVerifiedFor +
   // verifiedWorkerIds 各 1 次（#3030 比原来多 1 次 latestVerifiedFor，
   // 不随 Job 数增长），与「我的」页同口径（worker.me.tsx）。Reliability
-  // （#2815 X9）也并行：getReliability 读一次全量 listAssignments（查库
-  // 次数固定），再按本 Worker 的每次放弃各查一次 getJob——只随本人放
-  // 弃数变化，不随 Job 数增长；每次请求现算，不缓存（多实例约束）。
+  // （#2815 X9）也并行：getReliability 只读本人 Assignment
+  // （listAssignmentsForWorker 一次，#3299，不再整表读取），再按本人
+  // 的每次放弃各查一次 getJob——只随本人放弃数变化，不随 Job 数增长；
+  // 每次请求现算，不缓存（多实例约束）。
   // today 用本地日（expiresOn / visaExpiresOn < today 才算过期）。
   const today = localDayKey(new Date());
   const identityStore = getServerIdentityVerificationStore();
