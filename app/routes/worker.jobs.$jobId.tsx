@@ -70,7 +70,11 @@ import { getLang } from "../i18n/lang.server";
 import { useRevalidateOnFocus } from "../worker/use-revalidate-on-focus";
 import { fillTemplate } from "../i18n/template";
 import { getServerContentTranslator } from "../translate/translator.server";
-import { TranslatedText } from "../ui/translated-text";
+import {
+  MachineTranslatedMark,
+  TranslatedText,
+  TranslatedTitleOriginal,
+} from "../ui/translated-text";
 import { Alert } from "../ui/alert";
 import { Button } from "../ui/button";
 import { Card } from "../ui/card";
@@ -678,8 +682,21 @@ export default function WorkerJobDetailPage() {
         />
       </div>
       {/* 标题只放译文纯文本：TranslatedText 是块级元素进不了 h2，
-          原文收进描述区的 <details>（#807）。 */}
-      <h2 className="text-lg font-semibold">{translatedTitle ?? title}</h2>
+          原标题收进标题下方的「Show original」展开区（#807、#3373）。 */}
+      <h2 className="text-lg font-semibold">
+        <span className="flex flex-wrap items-center gap-3">
+          {translatedTitle ?? title}
+          {/* 标题是机翻内容时加标记（#3373）：写法同 Requester 详情页
+              h1，全站样式一致；译文为空串按无译文处理（同 TranslatedText
+              的口径）。 */}
+          {translatedTitle ? <MachineTranslatedMark lang={lang} /> : null}
+        </span>
+      </h2>
+      <TranslatedTitleOriginal
+        lang={lang}
+        translatedTitle={translatedTitle}
+        original={title}
+      />
       <Card>
         <p className="text-sm text-muted-foreground">
           {t(lang, "common.term.timeWindow")}
@@ -781,15 +798,15 @@ export default function WorkerJobDetailPage() {
         <h3 className="text-base font-semibold">
           {t(lang, "worker.jobDetail.descriptionTitle")}
         </h3>
-        {/* 描述与标题的原文收进 <details>（#807）：用户内容保存原文，
-            界面上始终可以查看原文（#5）。originalTitle 只在标题有译文时
-            才传（translatedTitle 为 undefined 时不显示空的原标题行）。 */}
+        {/* 描述的原文收进 <details>（#807）：用户内容保存原文，界面上
+            始终可以查看原文（#5）。标记与展开按描述字段自身判断（#3373）：
+            描述没有译文时只显示原文，不挂标题的标记；原标题在标题下方
+            的 TranslatedTitleOriginal 里。 */}
         <div className="mt-1 text-sm">
           <TranslatedText
             lang={lang}
             original={description.text}
             translated={translatedDescription}
-            originalTitle={translatedTitle ? title : undefined}
           />
         </div>
       </section>
