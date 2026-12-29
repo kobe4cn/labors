@@ -8,6 +8,7 @@ import { isEquipmentId } from "../core/equipment";
 import { IN_PROGRESS_STATUSES } from "../core/grab-limits";
 import { TIERS, validateTierRules } from "../core/tier";
 import { GrabRejectedError } from "../core/marketplace/assignments";
+import { JobPriceChangedError } from "../core/marketplace/job-price-changed";
 import { isPlausibleId, isPlausibleUserId, isValidOrgId } from "../core/ids";
 import {
   activeBanFromEvents,
@@ -2077,8 +2078,15 @@ export class PostgresRepository implements Repository {
 
   // Top-up 补付（#1985，ADR 0018 先记待补付、到账再生效）。
 
-  /** 这个槽位（price_change 按 Job、variation 按 Assignment + 下标）上 pending 的那一行。 */
-  private async pendingTopUpRow(input: NewTopUp): Promise<TopUpRow | undefined> {
+  /**
+   * 这个槽位（price_change 按 Job、variation 按 Assignment + 下标）上
+   * pending 的那一行。db 缺省用当前执行器；savePendingTopUp 的事务路径
+   * 传入 tx，把读回限定在同一事务里。
+   */
+  private async pendingTopUpRow(
+    input: NewTopUp,
+    db: Db = this.db,
+  ): Promise<TopUpRow | undefined> {
     const conditions =
       input.kind === "price_change"
         ? [
@@ -2092,7 +2100,7 @@ export class PostgresRepository implements Repository {
             eq(schema.topUps.assignmentId, input.assignmentId),
             eq(schema.topUps.variationIndex, input.variationIndex),
           ];
-    const rows = await this.db
+    const rows = await db
       .select()
       .from(schema.topUps)
       .where(and(...conditions))
@@ -2121,6 +2129,56 @@ export class PostgresRepository implements Repository {
             variationIndex: topUp.variationIndex,
           }),
     };
+    // 并发改价比价（#3316）：带 expectedJobPrice 时一个事务里先 FOR
+    // UPDATE 锁 Job 行再比价，不符抛 JobPriceChangedError 回滚；锁住后
+    // 到插入之间价格不会再被并发改掉（改价走
+    // transitionOpenJobWithEntries，要等这里的锁）。只比价格不比状态：
+    // 加价与 Grab 并发时价格没变、差额不会错，照旧留下 pending（#482，
+    // #2041）。插入撞「一次只有一笔」的部分唯一索引（ADR 0018）用
+    // onConflictDoNothing 原地吞掉、同事务读回先落库那笔——不能沿用
+    // 下面「catch 唯一冲突后再查」的写法：事务里撞约束后整个事务已中止
+    //（25P02），再查会报错。不带 expectedJobPrice（variation、旧调用方）
+    // 走原路径不变。
+    if (
+      topUp.kind === "price_change" &&
+      topUp.expectedJobPrice !== undefined
+    ) {
+      // 收窄进局部常量：事务回调里联合类型的属性收窄会失效。
+      const expectedJobPrice = topUp.expectedJobPrice;
+      return this.db.transaction(async (tx) => {
+        const jobs = await tx
+          .select({ price: schema.jobs.price })
+          .from(schema.jobs)
+          .where(eq(schema.jobs.id, topUp.jobId))
+          .for("update");
+        const job = jobs[0];
+        if (job === undefined || job.price !== expectedJobPrice) {
+          // Job 取不到时没有可报告的当前价，按 0 记（同 InMemory）。
+          throw new JobPriceChangedError(
+            topUp.jobId,
+            expectedJobPrice,
+            job?.price ?? 0,
+          );
+        }
+        const inserted = await tx
+          .insert(schema.topUps)
+          .values(values)
+          .onConflictDoNothing()
+          .returning();
+        if (inserted.length > 0) {
+          return topUpFromRow(inserted[0]);
+        }
+        // 槽位已有 pending：读回先落库那笔（沿用）。tx 按 Db 用（两种
+        // 执行器的既有约定，见 ambient-transaction.ts）。
+        const existing = await this.pendingTopUpRow(topUp, tx as Db);
+        if (existing === undefined) {
+          throw new Error(
+            `savePendingTopUp: pending top-up for job ${topUp.jobId} vanished after conflict`,
+          );
+        }
+        return topUpFromRow(existing);
+      });
+    }
     let inserted: TopUpRow[];
     try {
       inserted = await this.db

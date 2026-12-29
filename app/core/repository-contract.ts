@@ -20,6 +20,7 @@ import type { NewLedgerEntry } from "./ledger";
 import { PAYMENT_FEE_ACCOUNT } from "./payment-fee";
 import { maskNzBankAccount } from "../worker/bank-account";
 import { isGrabRejectedError } from "./marketplace/assignments";
+import { isJobPriceChangedError } from "./marketplace/job-price-changed";
 import { preconditionOf } from "./marketplace/shared";
 import {
   recoveryActionLedgerEntry,
@@ -6470,6 +6471,81 @@ export function repositoryContract(
         updatedAt: expect.any(Date),
       });
       expect(await repo.getTopUp(variationTopUp.id)).toEqual(variationTopUp);
+    });
+
+    // 并发改价条件（#3316）：带 expectedJobPrice 时 Repository 写入前按
+    // 它比价（只比价格不比状态），价格已变抛 JobPriceChangedError——
+    // 不新建也不沿用；一致照常新建 / 沿用。去掉比价这两个用例变红。
+    it("savePendingTopUp 带 expectedJobPrice 且 Job 价格已变：抛 JobPriceChangedError，不落 Top-up（#3316）", async () => {
+      const job = await repo.saveJob(newJob(1));
+      // 价格已变＝当前价与 expectedJobPrice 不同：调用方按算差额时的旧价
+      // 写入，被拒（recordedPrice 是重读到的当前价）。
+      const rejection = await repo
+        .savePendingTopUp({
+          jobId: job.id,
+          kind: "price_change",
+          newPrice: job.price + 2_000,
+          amount: 2_000,
+          fee: 106,
+          expectedJobPrice: job.price + 1,
+        })
+        .then(
+          () => {
+            throw new Error("expected the stale-price top-up to be rejected");
+          },
+          (error: unknown) => error,
+        );
+      expect(isJobPriceChangedError(rejection)).toBe(true);
+      if (isJobPriceChangedError(rejection)) {
+        expect(rejection.jobId).toBe(job.id);
+        expect(rejection.expectedPrice).toBe(job.price + 1);
+        expect(rejection.recordedPrice).toBe(job.price);
+      }
+      // 拒绝路径什么都不写：槽位上没有 pending。
+      expect(
+        (await repo.getTopUpsByJobIds([job.id])).get(job.id),
+      ).toBeUndefined();
+    });
+
+    it("savePendingTopUp 带 expectedJobPrice 且价格一致：照常新建；Job 已 Grab（价格没变）也照常新建 / 沿用（#3316，#482）", async () => {
+      const job = await repo.saveJob(newJob(2));
+      const topUp = await repo.savePendingTopUp({
+        jobId: job.id,
+        kind: "price_change",
+        newPrice: job.price + 2_000,
+        amount: 2_000,
+        fee: 106,
+        expectedJobPrice: job.price,
+      });
+      expect(topUp.status).toBe("pending");
+      expect(await repo.getTopUp(topUp.id)).toEqual(topUp);
+
+      // 已有 pending：价格一致时照旧沿用，金额与新价不被改写。
+      const again = await repo.savePendingTopUp({
+        jobId: job.id,
+        kind: "price_change",
+        newPrice: job.price + 9_999,
+        amount: 9_999,
+        fee: 1,
+        expectedJobPrice: job.price,
+      });
+      expect(again).toEqual(topUp);
+      expect(await repo.getTopUp(topUp.id)).toEqual(topUp);
+
+      // 只比价格不比状态：Job 已 Grab（价格没变，#482 的并发时序）时
+      // 槽位腾空后再提交照常新建，不因状态不是 open 被拒。
+      await claimOrFail(repo, job.id, "worker-2");
+      expect(await repo.voidTopUp(topUp.id)).toBe(true);
+      const afterGrab = await repo.savePendingTopUp({
+        jobId: job.id,
+        kind: "price_change",
+        newPrice: job.price + 2_000,
+        amount: 2_000,
+        fee: 106,
+        expectedJobPrice: job.price,
+      });
+      expect(afterGrab.status).toBe("pending");
+      expect(afterGrab.id).not.toBe(topUp.id);
     });
 
     it("savePendingTopUp 传 paymentFee 时读回一致；saveJobAwaitingPayment 传 paymentFee 时付款记录读回一致（费率 4a/6）", async () => {

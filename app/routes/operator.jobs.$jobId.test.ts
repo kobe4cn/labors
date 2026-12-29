@@ -967,6 +967,74 @@ describe("/operator/jobs/:jobId loader：事件记录下发（#2821）", () => {
     expect(accepted?.detail).toBeNull();
   });
 
+  it("打回行的相关人：Organization 单显示 Organization 名，不猜具体 Member（#3327）", async () => {
+    const { route } = await loadRoute();
+    const repo = state.repo!;
+    // 种子写法同上面「重新放出行的相关人」的 Organization 用例。
+    await repo.createUser({
+      id: "member-3",
+      phone: "+64219999997",
+      role: "requester",
+    });
+    await repo.updateUserDisplayName("member-3", "Mia Member");
+    await repo.createUser({ id: "worker-r", phone: "+64219999996", role: "worker" });
+    const org = await repo.createOrganizationWithAdmin(
+      {
+        name: "Borealis Ltd",
+        nzbn: "1234567890124",
+        createdAt: new Date("2027-01-01T00:00:00Z"),
+      },
+      "member-3",
+    );
+    const job = await repo.saveJob({
+      requesterId: org.id,
+      publishedBy: "member-3",
+      title: "Trim hedge",
+      description: { text: "Trim the hedge", lang: "en" },
+      price: 9000,
+      timeWindow: {
+        start: new Date("2027-01-08T20:00:00Z"),
+        end: new Date("2027-01-08T22:00:00Z"),
+      },
+      status: "open",
+      publishedAt: new Date("2027-01-01T00:00:00Z"),
+    });
+    await repo.claimJob(job.id, "worker-r", new Date("2027-01-02T00:00:00Z"));
+    const [grabbed] = (await repo.listAssignments()).filter(
+      (a) => a.jobId === job.id,
+    );
+    await repo.transitionAssignment(
+      {
+        ...grabbed!,
+        status: "rejected",
+        evidence: {
+          photoRefs: ["photo-1"],
+          note: { text: "Done", lang: "en" },
+          submittedAt: new Date("2027-01-09T00:00:00Z"),
+        },
+        rejections: [
+          {
+            reason: { text: "Uneven hedge", lang: "en" },
+            photoRefs: ["rejection-1"],
+            rejectedAt: new Date("2027-01-09T06:00:00Z"),
+          },
+        ],
+      },
+      preconditionOf("grabbed", grabbed!),
+    );
+    const cookie = await createOperator("operator-2", "+64210000005", "general");
+
+    const data = await route.loader(loaderArgs(job.id, { Cookie: cookie }));
+
+    // 打回行的相关人是发单方（#3327）：Organization 名下的单任一 Member
+    // 都能打回、没有留痕是谁，显示 Organization 名（口径同 accepted 行），
+    // 不把发布 Member 当成打回人；理由照常下发。
+    const rejected = data.events.find((row) => row.label === "Rework requested");
+    expect(rejected?.person).toBe("Borealis Ltd");
+    expect(rejected?.person).not.toBe("Mia Member");
+    expect(rejected?.detail).toBe("Uneven hedge");
+  });
+
   it("打回快照了提交时刻：返工前那次完工凭证也出行（#3327）", async () => {
     const { route } = await loadRoute();
     const job = await seedRejectedAndAccepted(
@@ -1481,7 +1549,7 @@ describe("/operator/jobs/:jobId loader：Dispute 事件下发（#3024）", () =>
     expect(data.events[1]!.time).toBe("22 Dec 2026, 3:00 pm");
   });
 
-  it("资金类裁决经财务确认（zh）：裁决提交、财务确认、裁决生效三行，相关人分别是提交人、确认财务、提交人", async () => {
+  it("资金类裁决经财务确认（zh）：裁决提交、财务确认、裁决生效三行，相关人分别是提交人、确认财务、确认财务（#3366）", async () => {
     const { route } = await loadRoute();
     const { job, assignment } = await seedDisputedJob();
     await seedOperators();
@@ -1507,7 +1575,8 @@ describe("/operator/jobs/:jobId loader：Dispute 事件下发（#3024）", () =>
       ["Dispute 提交", "工人 1"],
       ["裁决提交", "Operator One"],
       ["财务确认", "Finance One"],
-      ["裁决生效", "Operator One"],
+      // 裁决生效的相关人是确认裁决的 finance 运营（R5-19，#3366）。
+      ["裁决生效", "Finance One"],
     ]);
     expect(data.events[1]!.time).toBe("2026年12月22日 15:00");
   });

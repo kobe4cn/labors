@@ -170,7 +170,7 @@ export interface WarrantyVerdictConfirmability {
  * 一致——退款裁决先看 Claim 是否仍在 refused / timedOut（409），再看
  * 四眼原则（403，提交人不明的旧记录 fail-closed 同拒）——所以财务看到
  * 的原因就是真正挡住确认的那一条。可赔付状态只有 refused / timedOut：
- * guaranteed（已兜底赔付）与 reassigned（已另派）都说明这张退款裁决
+ * guaranteed（已由 Guarantee 赔付）与 reassigned（已另派）都说明这张退款裁决
  * 永远确认不了，出 claimNotRefundable 说明而不是没有出路的按钮；
  * claimNotRefundable 不要求提交人身份（普通运营也能看到裁决停着的
  * 原因，#2145 决定 2），但 canConfirm 的其余条件不变。
