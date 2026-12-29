@@ -140,6 +140,14 @@ const zhCN: Record<keyof typeof enRequester, string> = {
     "这个企业还没有绑定付款方式，请联系管理员",
   "requester.postJob.orgError.noPaymentMethod.body":
     "管理员绑定付款方式后，就能以这个企业的名义发布。",
+  // #3309：管理员与成员分开提示——管理员自己就能去设置，不再让他也
+  // 「联系管理员」。
+  "requester.postJob.orgError.noPaymentMethodAdmin.title":
+    "这个企业还没有绑定付款方式",
+  "requester.postJob.orgError.noPaymentMethodAdmin.body":
+    "绑定付款方式后，就能以这个企业的名义发布。",
+  "requester.postJob.orgError.noPaymentMethodAdmin.link":
+    "去设置付款方式",
   // 402 提示不断言扣款结果（#2005）：有没有扣到钱以详情页真实状态为准。
   "requester.postJob.orgError.paymentFailed.title":
     "这张工单没有发布成功",

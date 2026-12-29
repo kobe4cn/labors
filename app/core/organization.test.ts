@@ -1738,14 +1738,19 @@ describe("listJobRows（#186）", () => {
 // paymentLimitFor（#1125）同一条：管理员可以，Member 要有
 // paymentLimitCents 键；付款方式绑定与否不参与筛选（那是发布时的 409）。
 describe("listPublishableOrganizations（#1431）", () => {
-  it("管理员：看到自己管理的 Organization，返回值只有 id 和 name", async () => {
+  it("管理员：看到自己管理的 Organization，isAdmin=true；没绑付款方式 hasPaymentMethod=false（#3309）", async () => {
     const { owner, organization } = await ownerWithOrg();
     expect(await orgs.listPublishableOrganizations(owner.id)).toEqual([
-      { id: organization.id, name: organization.name },
+      {
+        id: organization.id,
+        name: organization.name,
+        hasPaymentMethod: false,
+        isAdmin: true,
+      },
     ]);
   });
 
-  it("已授权 Member（paymentLimitCents 键存在）：列表里有该 Organization", async () => {
+  it("已授权 Member（paymentLimitCents 键存在）：列表里有该 Organization，isAdmin=false（#3309）", async () => {
     const { owner, organization } = await ownerWithOrg();
     await requester(2);
     const member = await orgs.addMember(owner, organization.id, "+64210000002");
@@ -1756,7 +1761,43 @@ describe("listPublishableOrganizations（#1431）", () => {
       "50000",
     );
     expect(await orgs.listPublishableOrganizations(member.userId)).toEqual([
-      { id: organization.id, name: organization.name },
+      {
+        id: organization.id,
+        name: organization.name,
+        hasPaymentMethod: false,
+        isAdmin: false,
+      },
+    ]);
+  });
+
+  it("绑了付款方式后 hasPaymentMethod=true，解绑后回到 false（#3309）", async () => {
+    const { owner, organization } = await ownerWithOrg();
+    // 付款方式挂在 Customer 上（#1120）：先建 Customer 再绑定。
+    expect(
+      await repo.setOrganizationStripeCustomer(organization.id, "cus_3309"),
+    ).toBe(true);
+    expect(
+      await repo.setOrganizationPaymentMethod(organization.id, "pm_3309", null),
+    ).toBe(true);
+    expect(await orgs.listPublishableOrganizations(owner.id)).toEqual([
+      {
+        id: organization.id,
+        name: organization.name,
+        hasPaymentMethod: true,
+        isAdmin: true,
+      },
+    ]);
+    // 解绑：只清付款方式，Customer 原样保留。
+    expect(
+      await repo.setOrganizationPaymentMethod(organization.id, null, "pm_3309"),
+    ).toBe(true);
+    expect(await orgs.listPublishableOrganizations(owner.id)).toEqual([
+      {
+        id: organization.id,
+        name: organization.name,
+        hasPaymentMethod: false,
+        isAdmin: true,
+      },
     ]);
   });
 
@@ -1782,7 +1823,12 @@ describe("listPublishableOrganizations（#1431）", () => {
     expect(await orgs.listPublishableOrganizations(member.userId)).toEqual([]);
     // 管理员不受影响，照常看到该 Organization。
     expect(await orgs.listPublishableOrganizations(owner.id)).toEqual([
-      { id: organization.id, name: organization.name },
+      {
+        id: organization.id,
+        name: organization.name,
+        hasPaymentMethod: false,
+        isAdmin: true,
+      },
     ]);
   });
 
@@ -1801,14 +1847,30 @@ describe("listPublishableOrganizations（#1431）", () => {
     // user 在 orgB 只是未授权 Member：列表里只有自己管理的 orgA。
     await orgs.addMember(otherOwner, orgB.id, "+64210000001");
     expect(await orgs.listPublishableOrganizations(user.id)).toEqual([
-      { id: orgA.id, name: orgA.name },
+      {
+        id: orgA.id,
+        name: orgA.name,
+        hasPaymentMethod: false,
+        isAdmin: true,
+      },
     ]);
 
-    // 授权后 orgB 也出现，按加入顺序排在 orgA 之后。
+    // 授权后 orgB 也出现，按加入顺序排在 orgA 之后；user 在 orgB 不是
+    // 管理员，isAdmin=false（#3309）。
     await orgs.setMemberPaymentLimit(otherOwner, orgB.id, user.id, "50000");
     expect(await orgs.listPublishableOrganizations(user.id)).toEqual([
-      { id: orgA.id, name: orgA.name },
-      { id: orgB.id, name: orgB.name },
+      {
+        id: orgA.id,
+        name: orgA.name,
+        hasPaymentMethod: false,
+        isAdmin: true,
+      },
+      {
+        id: orgB.id,
+        name: orgB.name,
+        hasPaymentMethod: false,
+        isAdmin: false,
+      },
     ]);
   });
 

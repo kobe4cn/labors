@@ -13,7 +13,7 @@
 // 所需 Credential（#500）：启用中的类型多选（loader 从 credential_types
 // 读，名称按界面语言，ADR 0008），表单层只判字符串与判重，类型存在 /
 // 启用由 Core 扣款前查库拒绝；确认步骤同样带 hidden 字段。
-import { useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import {
   Form,
   data,
@@ -656,6 +656,69 @@ function orgFailureData(
   );
 }
 
+/** 发布名义选择器的条目（#1431 + #3309）：付款方式与角色只出两个布尔
+ *  值，付款方式 id、类型、掩码等仍不出门面。 */
+type PublishableOrg = {
+  id: string;
+  name: string;
+  hasPaymentMethod: boolean;
+  isAdmin: boolean;
+};
+
+/**
+ * 所选 Organization 没绑付款方式的提前提示（#3309，warning）：管理员
+ * 自己就能设置，给「去设置付款方式」入口；成员看到「联系管理员」。
+ * org 不是 undefined 且 hasPaymentMethod 恰为 false 才出——缺键或脏值
+ * （旧 actionData / 静态渲染）按已绑定处理，不误拦；名单里找不到的名义
+ * 也由服务端 403 / 409 把关。
+ */
+function NoPaymentMethodWarning({
+  org,
+  lang,
+}: {
+  org: PublishableOrg | undefined;
+  lang: Lang;
+}) {
+  if (org?.hasPaymentMethod !== false) {
+    return null;
+  }
+  if (org.isAdmin === true) {
+    return (
+      <div className="mt-4">
+        <Alert
+          tone="warning"
+          title={t(
+            lang,
+            "requester.postJob.orgError.noPaymentMethodAdmin.title",
+          )}
+        >
+          <p>{t(lang, "requester.postJob.orgError.noPaymentMethodAdmin.body")}</p>
+          {/* className 走 Alert 的 rest 展开会改变属性顺序（测试的标记
+              断言按 role 开标签定位），间距包在外层 div 上。 */}
+          <Button
+            as="link"
+            to={`/requester/organizations/${org.id}/payment-method`}
+            variant="secondary"
+            className="mt-2"
+          >
+            {t(lang, "requester.postJob.orgError.noPaymentMethodAdmin.link")}
+          </Button>
+        </Alert>
+      </div>
+    );
+  }
+  return (
+    <div className="mt-4">
+      <Alert
+        tone="warning"
+        title={t(lang, "requester.postJob.orgError.noPaymentMethod.title")}
+      >
+        <p>{t(lang, "requester.postJob.orgError.noPaymentMethod.body")}</p>
+      </Alert>
+    </div>
+  );
+}
+
 // 地址补全的 fetcher（#830）每次 POST 到 /requester/address-lookup 返回后，
 // React Router 默认会重跑本页 loader（categories、credentialTypes、开放阶段
 // 配置都要查库），防抖后每输入一轮就多一轮读库。候选查询不改本页数据，
@@ -738,7 +801,12 @@ export default function RequesterNewJobPage() {
   // orgPaymentFailed 各对应一条固定文案——页面里没有可拼的材料，action
   // 回包里本来就没有网关细节（declineCode、error message、付款方式 id）。
   // 未知错误码 / 非 true 的标志按没有处理（脏 actionData 防线，#226 口径）。
-  let orgAlert: { title: string; body: string } | undefined;
+  // #3309 起 noPaymentMethod 按提交人的角色分两套文案：管理员看到
+  // 「去设置付款方式」入口，成员看到「联系管理员」。orgAlert 还可能带
+  // 一个设置入口链接（只有管理员那套有）。
+  let orgAlert:
+    | { title: string; body: string; link?: { href: string; label: string } }
+    | undefined;
   if (
     formResult !== undefined &&
     "orgPaymentFailed" in formResult &&
@@ -750,15 +818,41 @@ export default function RequesterNewJobPage() {
     };
   } else if (formResult !== undefined && "orgError" in formResult) {
     const code = formResult.orgError;
-    if (
-      code === "forbidden" ||
-      code === "overLimit" ||
-      code === "noPaymentMethod"
-    ) {
+    if (code === "forbidden" || code === "overLimit") {
       orgAlert = {
         title: t(lang, `requester.postJob.orgError.${code}.title`),
         body: t(lang, `requester.postJob.orgError.${code}.body`),
       };
+    } else if (code === "noPaymentMethod") {
+      // 提交的名义按回填的 onBehalfOf 从 loader 列表找（409 后
+      // shouldRevalidate 强制重跑 loader，列表是新的）；找不到（名义已
+      // 不在可发布列表、旧 actionData 缺键）按成员文案，不给入口。
+      const submittedOrgId = values?.onBehalfOf;
+      const submittedOrg =
+        typeof submittedOrgId === "string" && submittedOrgId !== ""
+          ? organizations.find((organization) => organization.id === submittedOrgId)
+          : undefined;
+      if (submittedOrg?.isAdmin === true) {
+        orgAlert = {
+          title: t(
+            lang,
+            "requester.postJob.orgError.noPaymentMethodAdmin.title",
+          ),
+          body: t(lang, "requester.postJob.orgError.noPaymentMethodAdmin.body"),
+          link: {
+            href: `/requester/organizations/${submittedOrg.id}/payment-method`,
+            label: t(
+              lang,
+              "requester.postJob.orgError.noPaymentMethodAdmin.link",
+            ),
+          },
+        };
+      } else {
+        orgAlert = {
+          title: t(lang, "requester.postJob.orgError.noPaymentMethod.title"),
+          body: t(lang, "requester.postJob.orgError.noPaymentMethod.body"),
+        };
+      }
     }
   }
   // 确认步骤（#395）：review 存在时渲染确认视图替代表单。outOfArea（#382）
@@ -889,6 +983,25 @@ export default function RequesterNewJobPage() {
     !organizations.some((organization) => organization.id === echoedOrgId)
       ? echoedOrgId
       : undefined;
+  // #3309：当前选中的发布名义（空串 = 个人名义）没绑付款方式时，页面
+  // 一进入（含默认与 400 / edit 回填）就提示并阻止提交；只认恰为 false
+  // ——缺键或脏值按已绑定处理，不误拦。发布时的服务端 409 仍是兜底。
+  const selectedOrg =
+    publishAs === ""
+      ? undefined
+      : organizations.find((organization) => organization.id === publishAs);
+  const noPaymentMethodSelected = selectedOrg?.hasPaymentMethod === false;
+  // 发布报错（#1435）不被顶栏遮挡（#3309）：提示出现时滚到它，容器上的
+  // scroll-mt-20 预留顶栏高度（h-14 md:h-16）。依赖「是否出现 + 哪一条」
+  // 而不是对象本身——orgAlert 每次渲染重建，按对象依赖会在每次击键触发
+  // 的重渲染里反复滚动。
+  const orgAlertRef = useRef<HTMLDivElement>(null);
+  const orgAlertKey = orgAlert === undefined ? "" : orgAlert.title;
+  useEffect(() => {
+    if (orgAlertKey !== "") {
+      orgAlertRef.current?.scrollIntoView({ block: "start" });
+    }
+  }, [orgAlertKey]);
   // Time Window 的 date / start（#736）：受控才能让右栏的预计公开时间随
   // 输入实时变（非受控读不到当前值）；初值仍走 fieldValue，400 回填与
   // edit 返回修改的回填不变。
@@ -1030,11 +1143,25 @@ export default function RequesterNewJobPage() {
       {/* Organization 发布失败（#1435）：打断性提示在页头之下、主表单
           之上，role="alert" 由 Alert 的 destructive 色调给出。确认步骤
           不渲染它——org 失败只从 intent=publish 回来，回包里没有
-          review，走不到这个分支。 */}
+          review，走不到这个分支。#3309：包一层带 scroll-mt-20 的容器，
+          出现时滚进视口，顶部不被顶栏遮住；管理员那套 noPaymentMethod
+          文案带「去设置付款方式」入口。 */}
       {orgAlert !== undefined && (
-        <Alert tone="destructive" title={orgAlert.title}>
-          {orgAlert.body}
-        </Alert>
+        <div ref={orgAlertRef} className="scroll-mt-20">
+          <Alert tone="destructive" title={orgAlert.title}>
+            {orgAlert.body}
+            {orgAlert.link !== undefined && (
+              <Button
+                as="link"
+                to={orgAlert.link.href}
+                variant="secondary"
+                className="mt-2"
+              >
+                {orgAlert.link.label}
+              </Button>
+            )}
+          </Alert>
+        </div>
       )}
       {/* 名义已不可用（#2007）：与 403 的 orgAlert 同时出现时两条都保留。 */}
       {unavailableOrgId !== undefined && (
@@ -1596,6 +1723,10 @@ export default function RequesterNewJobPage() {
                   </Select>
                 )}
               </Field>
+              {/* #3309：所选企业没绑付款方式时提前提示（页面一进入的默认
+                  或回填名义同样生效）；管理员给设置入口，成员提示联系
+                  管理员。不适用时返回 null，不占位。 */}
+              <NoPaymentMethodWarning org={selectedOrg} lang={lang} />
             </Card>
           )}
           <Card>
@@ -1695,6 +1826,7 @@ export default function RequesterNewJobPage() {
               type="submit"
               name="intent"
               value="review"
+              disabled={noPaymentMethodSelected}
               loading={submitting}
               loadingLabel={t(lang, "common.ui.loading")}
             >
@@ -1841,8 +1973,9 @@ function ReviewStep({
     paymentFeeRate: ServiceFeeRate;
     priceGuide?: PriceGuideRange;
   }[];
-  /** 发布名义回显用（#1434）：与 loader 下发的同一份（只含 id 和 name）。 */
-  organizations: { id: string; name: string }[];
+  /** 发布名义回显用（#1434）：与 loader 下发的同一份（#3309 起带两个
+   * 布尔值，用于没绑付款方式时禁用发布按钮并给出提示）。 */
+  organizations: PublishableOrg[];
   submitting: boolean;
   priceLabels: {
     jobPrice: string;
@@ -1885,6 +2018,9 @@ function ReviewStep({
     review.onBehalfOf === ""
       ? undefined
       : organizations.find((organization) => organization.id === review.onBehalfOf);
+  // #3309：名义企业没绑付款方式时禁用发布按钮并提示（填单后付款方式被
+  // 删除、或旧 actionData 带回 review 的情形）；服务端 409 仍是兜底。
+  const publishBlocked = publishAsOrg?.hasPaymentMethod === false;
 
   return (
     // 与表单左栏同宽（640px）的单列：汇总卡 → 偏低警告 → 付款区 → 按钮。
@@ -1972,6 +2108,9 @@ function ReviewStep({
                   () => publishAsOrg.name,
                 )}
               />
+              {/* #3309：该企业没绑付款方式时确认步骤同样提示（发布按钮
+                  已禁用，这里说明原因）。 */}
+              <NoPaymentMethodWarning org={publishAsOrg} lang={lang} />
             </div>
           )}
           {/* 送货信息（#598）：确认付款前核对 Pickup reference、送达地址、
@@ -2087,6 +2226,7 @@ function ReviewStep({
               type="submit"
               name="intent"
               value="publish"
+              disabled={publishBlocked}
               loading={submitting}
               loadingLabel={t(lang, "common.ui.loading")}
             >

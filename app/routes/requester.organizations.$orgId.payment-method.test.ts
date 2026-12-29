@@ -1262,7 +1262,7 @@ describe("/requester/organizations/:orgId/payment-method action：绑定流程",
     },
   );
 
-  it("未知 intent、缺 setupIntentId、setupIntentId 不是字符串、请求体不是表单：400，不碰网关", async () => {
+  it("未知 intent、请求体不是表单：400，不碰网关", async () => {
     const { action } = await loadRoute();
     const org = await seedOrgActors();
     const gateway = workerRouteState.gateway!;
@@ -1270,9 +1270,6 @@ describe("/requester/organizations/:orgId/payment-method action：绑定流程",
     const createCustomer = vi.spyOn(gateway, "createCustomer");
     const getSetupIntent = vi.spyOn(gateway, "getSetupIntent");
 
-    const withFile = new FormData();
-    withFile.set("intent", "confirm");
-    withFile.set("setupIntentId", new File(["x"], "pm.txt", { type: "text/plain" }));
     const notForm = new Request(
       "http://x/requester/organizations/" +
         encodeURIComponent(org.id) +
@@ -1289,8 +1286,6 @@ describe("/requester/organizations/:orgId/payment-method action：绑定流程",
       new URLSearchParams(),
       new URLSearchParams({ intent: "" }),
       new URLSearchParams({ intent: "Start" }),
-      new URLSearchParams({ intent: "confirm" }),
-      withFile,
       { request: notForm },
     ];
     let index = 0;
@@ -1307,6 +1302,45 @@ describe("/requester/organizations/:orgId/payment-method action：绑定流程",
     expect(getSetupIntent).not.toHaveBeenCalled();
     expect(gateway.setupIntents.size).toBe(0);
   });
+
+  // #3309：缺 setupIntentId 或值不是字符串（格式错误）不再抛 400——
+  // fetcher 抛错落进错误边界，页面上没有本页提示；改按 400 返回
+  // { bindFailed: true }，页面留在原地提示「绑定失败」。
+  it.each([
+    { label: "缺 setupIntentId", body: new URLSearchParams({ intent: "confirm" }) },
+    {
+      label: "setupIntentId 不是字符串",
+      body: (() => {
+        const withFile = new FormData();
+        withFile.set("intent", "confirm");
+        withFile.set(
+          "setupIntentId",
+          new File(["x"], "pm.txt", { type: "text/plain" }),
+        );
+        return withFile;
+      })(),
+    },
+  ])(
+    "confirm $label：400 { bindFailed: true }，留在本页提示，不碰网关",
+    async ({ body }) => {
+      const { action } = await loadRoute();
+      const org = await seedOrgActors();
+      const gateway = workerRouteState.gateway!;
+      const { cookie } = await loginAdmin();
+      const createCustomer = vi.spyOn(gateway, "createCustomer");
+      const getSetupIntent = vi.spyOn(gateway, "getSetupIntent");
+
+      const result = dataOf(
+        await action(actionArgs(org.id, body, { cookie })),
+      );
+
+      expect(result.init?.status).toBe(400);
+      expect(result.data).toEqual({ bindFailed: true });
+      expect(createCustomer).not.toHaveBeenCalled();
+      expect(getSetupIntent).not.toHaveBeenCalled();
+      expect(gateway.setupIntents.size).toBe(0);
+    },
+  );
 });
 
 describe("/requester/organizations/:orgId/payment-method action：网关故障只记错误名", () => {

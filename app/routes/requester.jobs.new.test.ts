@@ -3994,14 +3994,19 @@ describe("/requester/jobs/new 发布名义（#1434）", () => {
   }
 
   describe("loader：organizations 下发（#1431 的数据源）", () => {
-    it("管理员看到自己的 Organization，只带 id 和 name", async () => {
+    it("管理员看到自己的 Organization，带 id、name 和两个布尔值（isAdmin=true、没绑付款方式 hasPaymentMethod=false，#3309）", async () => {
       const { route, cookie } = await loginAs("requester-1", "+64210000001");
       const org = await createOrg("Kiwi Plumbing Ltd", "requester-1");
 
       const data = await route.loader(loaderArgs({ Cookie: cookie }));
 
       expect(data.organizations).toEqual([
-        { id: org.id, name: "Kiwi Plumbing Ltd" },
+        {
+          id: org.id,
+          name: "Kiwi Plumbing Ltd",
+          hasPaymentMethod: false,
+          isAdmin: true,
+        },
       ]);
     });
 
@@ -4049,7 +4054,12 @@ describe("/requester/jobs/new 发布名义（#1434）", () => {
         loaderArgs({ Cookie: cookie2 }),
       );
       expect(authorized.organizations).toEqual([
-        { id: org.id, name: "Kiwi Plumbing Ltd" },
+        {
+          id: org.id,
+          name: "Kiwi Plumbing Ltd",
+          hasPaymentMethod: false,
+          isAdmin: false,
+        },
       ]);
 
       const unauthorized = await route.loader(
