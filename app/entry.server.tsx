@@ -11,6 +11,8 @@ import { assertExternalServices } from "./config/external-services";
 import { startupEnv } from "./config/startup-env.server";
 import { formatErrorForLog } from "./db/db-error-log";
 import { isProduction } from "./env.server";
+import type { Lang } from "./i18n";
+import { getLang } from "./i18n/lang.server";
 
 // #1352、#901：生产环境启动时就做配置校验，不通过直接拒绝启动——
 // react-router-serve 加载 build 时这里抛错、进程以退出码 1 退出，而不是等
@@ -30,6 +32,11 @@ if (isProduction()) {
 
 export const streamTimeout = 5_000;
 
+// #3304：langForFrameworkError 补写 lang 后抛回给框架重渲染的 405 的标记。
+// 框架接住它后立刻二次渲染（见下），不是需要留痕的服务端错误，handleError
+// 对它不打日志。不可枚举：混进 hydration 数据序列化时会漏掉非枚举属性。
+const LOCALIZED_FRAMEWORK_405 = "localizedFramework405";
+
 // #257：框架捕获的服务端错误默认整只 console.error，DrizzleQueryError 的
 // message / stack 自带查询参数（手机号等个人信息），先经 formatErrorForLog
 // 脱敏再打。行为对齐默认实现：请求被中断不打；路由错误响应先解出内部错误
@@ -41,6 +48,12 @@ export function handleError(
   if (request.signal.aborted) {
     return;
   }
+  if (
+    (error as Record<string, unknown> | null)?.[LOCALIZED_FRAMEWORK_405] ===
+    true
+  ) {
+    return;
+  }
   let toLog: unknown = error;
   if (isRouteErrorResponse(error) && "error" in error && error.error) {
     toLog = error.error;
@@ -48,7 +61,51 @@ export function handleError(
   console.error(formatErrorForLog(toLog));
 }
 
-export default function handleRequest(
+// 框架对「已有路由没有 action」的写请求自己生成 405 ErrorResponse（不走
+// not-found 的 action，#3304 / PERM-055）：它的 data 是内部 Error 转成的
+// 字符串，不带 lang，错误页语言只能回落英文。这里在渲染前给这类错误补上
+// data.lang——root 的 Layout / ErrorBoundary 会读它（issue 220），中文用户
+// 看到中文 405 页。只补 405 且 data.lang 缺失的错误，不动别的状态码、不改
+// 写错误内容；getLang 连库读用户偏好（会话 → users.lang，否则 lang cookie），
+// 失败（数据库不可用等）回落英文——错误页不能因为取不到语言就变成 5xx。
+//
+// 补写完必须把错误抛回给框架，不能只改完就渲染（#3304）：hydration 用的
+// 数据在框架调 handleRequest 之前就已按 errors 的当时内容定稿（turbo-stream
+// 的 ReadableStream 在构造时同步编码整个 state），这里改 data 只救得了
+// SSR——服务端渲染出中文页，客户端 hydration 按补写前的错误数据重渲染，
+// 整页翻转回英文。抛出后框架走 handleDocumentRequest 的重渲染路径：重建
+// entryContext 并按补写后的 errors 重新编码 state，SSR 与客户端拿到一致的
+// lang；getStaticContextFromError 保住 statusCode（仍 405）并把错误放回
+// root 边界，页面与状态码都不变。二次调用里 data.lang 已在，直接渲染，
+// 不会循环。not-found 的 action 抛的 405 自带 lang，不走这条路径。
+export async function langForFrameworkError(
+  request: Request,
+  routerContext: EntryContext,
+): Promise<void> {
+  const errors = routerContext.staticHandlerContext.errors;
+  const missing = Object.values(errors ?? {}).filter(
+    (error) =>
+      isRouteErrorResponse(error) &&
+      error.status === 405 &&
+      (error.data as { lang?: unknown } | undefined)?.lang === undefined,
+  );
+  if (missing.length === 0) {
+    return;
+  }
+  let lang: Lang = "en";
+  try {
+    lang = await getLang(request);
+  } catch {
+    lang = "en";
+  }
+  for (const error of missing) {
+    error.data = { lang };
+  }
+  Object.defineProperty(missing[0], LOCALIZED_FRAMEWORK_405, { value: true });
+  throw missing[0];
+}
+
+export default async function handleRequest(
   request: Request,
   responseStatusCode: number,
   responseHeaders: Headers,
@@ -62,6 +119,9 @@ export default function handleRequest(
       headers: responseHeaders,
     });
   }
+
+  // 可能抛出补写完 lang 的 405，让框架重建 hydration 数据后二次渲染（#3304）。
+  await langForFrameworkError(request, routerContext);
 
   return new Promise((resolve, reject) => {
     let shellRendered = false;

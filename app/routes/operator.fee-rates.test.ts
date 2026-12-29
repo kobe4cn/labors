@@ -443,6 +443,11 @@ describe("/operator/fee-rates loader：只读展示数据", () => {
       createdAt: new Date("2025-12-01T00:00:00.000Z"),
       createdBy: "user-gone",
     });
+    await appendSchedule({
+      effectiveFrom: new Date("2026-04-01T00:00:00.000Z"),
+      createdAt: new Date("2025-12-01T00:00:00.000Z"),
+      createdBy: "0f1e2d3c-4b5a-4987-8c9d-0e1f2a3b4c5d",
+    });
 
     const data = await operatorFeeRates.loader(
       loaderArgs({ Cookie: cookie }),
@@ -454,8 +459,10 @@ describe("/operator/fee-rates loader：只读展示数据", () => {
     expect(enteredBy(formatDateTime(new Date("2026-02-01T00:00:00.000Z"), "en"))).toBe(
       t("en", userNameKey("worker-1")),
     );
-    // 仓库查不到的 id（不存在或形状非法）回落到 id 本身，不下发空值。
+    // 仓库查不到的短 id（不存在或形状非法）回落到 id 本身，不下发空值。
     expect(enteredBy(formatDateTime(new Date("2026-03-01T00:00:00.000Z"), "en"))).toBe("user-gone");
+    // 长 id 回落时显缩短 id，完整 UUID 不进展示串（#3306）。
+    expect(enteredBy(formatDateTime(new Date("2026-04-01T00:00:00.000Z"), "en"))).toBe("0f1e2d3c…");
   });
 
   it("查库次数固定：0 条和 3 条追加排期（不同录入人）时 Repository 的调用表相同，录入人名字一次批量查", async () => {

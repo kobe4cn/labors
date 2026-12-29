@@ -1,16 +1,30 @@
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { DrizzleQueryError } from "drizzle-orm";
+import type { EntryContext } from "react-router";
 
 import { ADDRESS_LOOKUP_ENV_VARS } from "./address/address-lookup.server";
 import { DEV_SESSION_SECRET } from "./auth/dev-session-secret";
 import { PRODUCTION_BANK_ACCOUNT_KEYS } from "./test/bank-account-keys";
-import { handleError } from "./entry.server";
+import { handleError, langForFrameworkError } from "./entry.server";
+import { serializeLangCookie } from "./i18n/lang.server";
 import {
   S3_REQUIRED_ENV_VARS,
   TRANSLATE_REQUIRED_ENV_VAR,
 } from "./config/external-services";
 import { SMS_ENV_VARS, SMS_REQUIRED_ENV_VARS } from "./sms/sms-sender.server";
 import { DEV_BANK_ACCOUNT_ENCRYPTION_KEYS } from "./worker/bank-account-crypto.server";
+
+// #3304 用例用：langForFrameworkError 经 getLang 读会话拿语言。mock 掉
+// getCurrentUser（默认未登录），语言全部由请求里的 lang cookie 驱动，不碰库；
+// 「getLang 抛错」的用例用 mockRejectedValueOnce 注入数据库故障。
+const { getCurrentUserMock } = vi.hoisted(() => ({
+  getCurrentUserMock: vi.fn<() => Promise<unknown>>(),
+}));
+
+vi.mock("./auth/session.server", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("./auth/session.server")>()),
+  getCurrentUser: getCurrentUserMock,
+}));
 
 // #257：框架捕获的服务端错误默认整只 console.error，DrizzleQueryError
 // 的 message/stack 自带查询参数（手机号）。handleError 要先脱敏再打。
@@ -88,6 +102,132 @@ describe("handleError", () => {
     } finally {
       errorSpy.mockRestore();
     }
+  });
+});
+
+// #3304：框架对「路由存在但没有 action」的写请求自己生成 405（data 是内部
+// Error 转成的字符串，没有 lang）。langForFrameworkError 补写 lang 后把错误
+// 抛回给框架重渲染——hydration 数据在 handleRequest 之前就已按 errors 当时
+// 的内容编码定稿，只改 data 救不了客户端（SSR 渲染出中文页，hydration 按补
+// 写前的数据整页翻回英文）；抛回后框架重建 hydration 数据，两端一致。
+describe("langForFrameworkError：框架 405 补 lang 后抛回重渲染（#3304）", () => {
+  beforeEach(() => {
+    getCurrentUserMock.mockReset();
+    getCurrentUserMock.mockResolvedValue(undefined);
+  });
+
+  // lang cookie 的值要经 JSON+base64 编码（react-router 的 createCookie），
+  // 用 serializeLangCookie 按 /lang action 的写入方式构造，不能写裸值。
+  const zhRequest = async () =>
+    new Request("http://x/worker/earnings", {
+      method: "POST",
+      headers: { Cookie: await serializeLangCookie("zh-CN") },
+    });
+
+  /** 跑一遍并接住抛回的错误（没抛则让用例失败）。 */
+  async function catchThrown(run: () => Promise<void>): Promise<unknown> {
+    try {
+      await run();
+    } catch (error) {
+      return error;
+    }
+    throw new Error("期望 langForFrameworkError 抛出补写完 lang 的错误");
+  }
+
+  /**
+   * 框架生成的错误响应的等形。ErrorResponseImpl 不在公开 API 里，按
+   * isRouteErrorResponse 的鸭子判定造（status 数字 + statusText 字符串 +
+   * internal + data 字段）；框架 405 的 data 是内部 Error 转成的字符串。
+   */
+  function frameworkError(status: number, data: unknown) {
+    return {
+      status,
+      statusText: status === 405 ? "Method Not Allowed" : "Bad Request",
+      data,
+      internal: true,
+    };
+  }
+
+  /** 只装 errors 的 EntryContext（langForFrameworkError 只读这一处）。 */
+  function contextWith(errors: Record<string, unknown>): EntryContext {
+    return { staticHandlerContext: { errors } } as unknown as EntryContext;
+  }
+
+  it("data 是内部 Error 的框架 405：补上 cookie 的 lang，把同一个错误抛回", async () => {
+    const error = frameworkError(405, new Error("You made a POST request"));
+
+    const caught = await catchThrown(async () =>
+      langForFrameworkError(await zhRequest(), contextWith({ root: error })),
+    );
+
+    expect(caught).toBe(error);
+    expect((error.data as { lang?: string }).lang).toBe("zh-CN");
+    // 标记不可枚举：hydration 数据按可枚举属性序列化，标记不能进 payload。
+    expect(Object.keys(error)).not.toContain("localizedFramework405");
+  });
+
+  it("handleError 对抛回的 405 不打日志（框架立刻二次渲染，非留痕错误）", async () => {
+    const error = frameworkError(405, new Error("You made a POST request"));
+    await catchThrown(async () =>
+      langForFrameworkError(await zhRequest(), contextWith({ root: error })),
+    );
+
+    const errorSpy = vi.spyOn(console, "error").mockImplementation(() => {});
+    try {
+      handleError(error, { request: await zhRequest() });
+      handleError(new Error("real failure"), { request: await zhRequest() });
+
+      expect(errorSpy).toHaveBeenCalledTimes(1);
+      expect(errorSpy.mock.calls[0].map(String).join(" ")).toContain(
+        "real failure",
+      );
+    } finally {
+      errorSpy.mockRestore();
+    }
+  });
+
+  it("自带 lang 的 405（not-found 的 action 抛的）：不抛、不改写 data", async () => {
+    const error = frameworkError(405, { lang: "zh-CN" });
+
+    await expect(
+      langForFrameworkError(await zhRequest(), contextWith({ root: error })),
+    ).resolves.toBeUndefined();
+
+    expect(error.data).toEqual({ lang: "zh-CN" });
+  });
+
+  it("非 405（跨站 POST 的 400）：不抛、不改写 data", async () => {
+    const error = frameworkError(400, "Cross-Site Post Forbidden");
+
+    await expect(
+      langForFrameworkError(await zhRequest(), contextWith({ root: error })),
+    ).resolves.toBeUndefined();
+
+    expect(error.data).toBe("Cross-Site Post Forbidden");
+  });
+
+  it("没有 cookie、未登录：回落 en", async () => {
+    const error = frameworkError(405, new Error("You made a POST request"));
+    const request = new Request("http://x/worker/earnings", { method: "POST" });
+
+    const caught = await catchThrown(() =>
+      langForFrameworkError(request, contextWith({ root: error })),
+    );
+
+    expect(caught).toBe(error);
+    expect(error.data).toEqual({ lang: "en" });
+  });
+
+  it("getLang 抛错（数据库不可用等）：回落 en，错误页不变成 5xx", async () => {
+    getCurrentUserMock.mockRejectedValueOnce(new Error("db down"));
+    const error = frameworkError(405, new Error("You made a POST request"));
+
+    const caught = await catchThrown(async () =>
+      langForFrameworkError(await zhRequest(), contextWith({ root: error })),
+    );
+
+    expect(caught).toBe(error);
+    expect(error.data).toEqual({ lang: "en" });
   });
 });
 

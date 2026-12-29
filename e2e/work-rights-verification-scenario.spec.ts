@@ -173,7 +173,8 @@ test.describe.serial("工作权利核验场景", () => {
       const alert = page.getByRole("alert");
       await expect(alert).toHaveCount(1);
       await expect(alert).toContainText(
-        "Verify your identity before you grab jobs.",
+        // #3307：详情提示与 Jobs 横幅同一条文案（未提交是 banner.none）。
+        "Verify your identity to start grabbing jobs.",
       );
       const link = alert.getByRole("link", {
         name: "Go to identity verification",

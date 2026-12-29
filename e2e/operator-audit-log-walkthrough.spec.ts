@@ -240,12 +240,13 @@ test.describe.serial("Audit Log 走通（#3109）", () => {
     const main = await openAuditLog(general);
     const banRows = main.getByRole("row").filter({ hasText: BAN_REASON });
     await expect(banRows).toHaveCount(1);
+    // #3306 起主体 / 对象列显名字与缩短 id（UUID 前 8 位 + 「…」）。
     await expect(banRows.nth(0).getByRole("cell")).toHaveText([
       /\S/,
       GENERAL_NAME,
       "Worker banned",
-      `${WORKER_NAME} (${workerId})`,
-      `worker ${workerId}`,
+      WORKER_NAME,
+      `worker ${workerId.slice(0, 8)}…`,
       "Platform",
       BAN_REASON,
     ]);
@@ -256,7 +257,7 @@ test.describe.serial("Audit Log 走通（#3109）", () => {
       .getByRole("row")
       .filter({ has: general!.getByRole("cell") });
     await expect(
-      dataRows.filter({ hasText: `${DECOY_NAME} (${decoy.id})` }),
+      dataRows.filter({ hasText: DECOY_NAME }),
     ).not.toHaveCount(0);
 
     // 4. 点这一行数据主体的名字：URL 带 subject=，只剩这个 Worker 的记录。
@@ -264,7 +265,7 @@ test.describe.serial("Audit Log 走通（#3109）", () => {
       general!.waitForURL(new RegExp(`[?&]subject=${workerId}(?:&|$)`)),
       banRows
         .nth(0)
-        .getByRole("link", { name: `${WORKER_NAME} (${workerId})` })
+        .getByRole("link", { name: WORKER_NAME, exact: true })
         .click(),
     ]);
     // 不按主体文字 filter：取审计表里所有数据行（含 cell，排除表头），
@@ -272,7 +273,7 @@ test.describe.serial("Audit Log 走通（#3109）", () => {
     await expect(dataRows).toHaveCount(1);
     await expect(
       dataRows.nth(0).getByRole("cell").nth(3),
-    ).toHaveText(`${WORKER_NAME} (${workerId})`);
+    ).toHaveText(WORKER_NAME);
     await takeShot(testInfo, "3109-audit-log-ban-filter-en.png", general!);
   });
 
@@ -328,25 +329,28 @@ test.describe.serial("Audit Log 走通（#3109）", () => {
       // 核验恰好两行 Identity photo viewed（证件照 + 自拍），逐格断言。
       const main = await openAuditLog(general!);
       const subjectLink = main
-        .getByRole("link", { name: `${WORKER_NAME} (${workerId})`, exact: true })
+        .getByRole("link", { name: WORKER_NAME, exact: true })
         .first();
       await expect(subjectLink).toBeVisible();
       await Promise.all([
         general!.waitForURL(new RegExp(`[?&]subject=${workerId}(?:&|$)`)),
         subjectLink.click(),
       ]);
+      // 对象列显缩短 id（UUID 前 8 位 + 「…」，#3306），各轮核验 id 的
+      // 前 8 位不同，仍能区分轮次。
+      const verificationObjectText = `identityVerification ${verificationId.slice(0, 8)}…`;
       const photoRows = main
         .getByRole("row")
         .filter({ hasText: "Identity photo viewed" })
-        .filter({ hasText: `identityVerification ${verificationId}` });
+        .filter({ hasText: verificationObjectText });
       await expect(photoRows).toHaveCount(2);
       for (const index of [0, 1]) {
         await expect(photoRows.nth(index).getByRole("cell")).toHaveText([
           /\S/,
           GENERAL_NAME,
           "Identity photo viewed",
-          `${WORKER_NAME} (${workerId})`,
-          `identityVerification ${verificationId}`,
+          WORKER_NAME,
+          verificationObjectText,
           "Platform",
           "—",
         ]);
@@ -403,7 +407,7 @@ test.describe.serial("Audit Log 走通（#3109）", () => {
       finance.waitForURL(new RegExp(`[?&]subject=${workerId}(?:&|$)`)),
       grantRows
         .nth(0)
-        .getByRole("link", { name: `${WORKER_NAME} (${workerId})` })
+        .getByRole("link", { name: WORKER_NAME, exact: true })
         .click(),
     ]);
     const ownGrantRows = main
@@ -414,8 +418,8 @@ test.describe.serial("Audit Log 走通（#3109）", () => {
       /\S/,
       FINANCE_NAME,
       "Additional Bonus granted",
-      `${WORKER_NAME} (${workerId})`,
-      `additionalBonus ${bonusId}`,
+      WORKER_NAME,
+      `additionalBonus ${bonusId.slice(0, 8)}…`,
       "Platform",
       BONUS_REASON,
     ]);
@@ -480,25 +484,26 @@ test.describe.serial("Audit Log 走通（#3109）", () => {
     const main = await openAuditLog(general!);
     const memberRows = main
       .getByRole("row")
-      .filter({ hasText: `${MEMBER_NAME} (${member.id})` });
+      .filter({ hasText: MEMBER_NAME });
     await expect(memberRows).toHaveCount(1);
     await Promise.all([
       general!.waitForURL(new RegExp(`[?&]subject=${member.id}(?:&|$)`)),
       memberRows
         .nth(0)
-        .getByRole("link", { name: `${MEMBER_NAME} (${member.id})` })
+        .getByRole("link", { name: MEMBER_NAME, exact: true })
         .click(),
     ]);
     const ownMemberRows = main
       .getByRole("row")
-      .filter({ hasText: `${MEMBER_NAME} (${member.id})` });
+      .filter({ hasText: MEMBER_NAME });
     await expect(ownMemberRows).toHaveCount(1);
+    // 对象列显缩短 id（#3306）。
     await expect(ownMemberRows.nth(0).getByRole("cell")).toHaveText([
       /\S/,
       ADMIN_NAME,
       "Organization member added",
-      `${MEMBER_NAME} (${member.id})`,
-      `organization ${orgId}`,
+      MEMBER_NAME,
+      `organization ${orgId.slice(0, 8)}…`,
       ORG_NAME,
       "—",
     ]);

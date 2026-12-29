@@ -57,7 +57,7 @@ export default {
   "operator.auditLog.action.dispute.confirmVerdict": "Dispute verdict confirmed",
   "operator.auditLog.action.dispute.rejectVerdict": "Dispute verdict rejected",
   "operator.auditLog.action.dispute.orderRework":
-    "Dispute verdict ordering rework",
+    "Dispute verdict: rework ordered",
   "operator.auditLog.action.warrantyDispute.submitVerdict":
     "Warranty Dispute verdict submitted",
   "operator.auditLog.action.warrantyDispute.confirmVerdict":

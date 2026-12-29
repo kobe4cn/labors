@@ -38,6 +38,7 @@ locals {
     "scheduler-health-error",
     "scheduler-unhealthy",
     "stripe-collection-disabled",
+    "stripe-webhook-malformed",
     "stripe-webhook-signature-invalid",
     "topup-intent-mismatch",
     "topup-refund-error",

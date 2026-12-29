@@ -315,7 +315,7 @@ describe("parseAutoGrabRuleForm：dailyCap 每天上限", () => {
     }
   });
 
-  it.each(["1.5", "1e2", " 3", "-1", "１", "99999999999999999999999999"])(
+  it.each(["1.5", "1e2", " 3", "１", "99999999999999999999999999"])(
     "非整数形态 %s：invalid（超长串不转成不精确的数）",
     (value) => {
       const form = validForm();
@@ -326,6 +326,17 @@ describe("parseAutoGrabRuleForm：dailyCap 每天上限", () => {
       }
     },
   );
+
+  it("-1：outOfRange（负整数与 0 同码，页面按「1 到平台上限」提示，#3310）", () => {
+    const form = validForm();
+    form.set("dailyCap", "-1");
+    const result = expectErrorOn(form, "dailyCap");
+    if (!result.ok) {
+      expect(result.errors.dailyCap).toBe("outOfRange");
+      // 400 回填用户输入。
+      expect(result.values.dailyCap).toBe("-1");
+    }
+  });
 });
 
 describe("parseAutoGrabRuleForm：minIntervalMinutes 两单最小间隔", () => {

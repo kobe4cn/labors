@@ -191,8 +191,10 @@ export default {
   "worker.jobDetail.grabRejected.reliabilityLow":
     "Your Reliability score is too low to grab jobs right now.",
   // 被 Ban（#1960）：通用说明，不带理由与到期日（t 不支持插值）。
+  // #3307：en 与 Ban 横幅标题（worker.ban.title）同一套 paused 口径，
+  // 不再写 banned。
   "worker.jobDetail.grabRejected.banned":
-    "Your account has been banned from grabbing new jobs.",
+    "You've been paused from grabbing new jobs.",
   // Grab 时 Job 价格已变（#853）：不带具体价格（t 不支持插值），
   // 引导 Worker 看清新价格再抢。
   "worker.jobDetail.grabRejected.priceChanged":
@@ -202,7 +204,10 @@ export default {
     "You were marked a No-show on this job and can't grab it again.",
   // 绕过禁用按钮提交被拒、原因与事先评估相同（#3061，#3031 部分 1）：
   // 原受限提示上方的一行纯文本（不是 alert），原因由下面那条提示说明。
-  "worker.jobDetail.grabRejected.submitted": "Grab not accepted:",
+  // #3307：不以冒号结尾（冒号后没有内容是 #3154 的遗留问题），写成
+  // 指向下方原因的完整句子。
+  "worker.jobDetail.grabRejected.submitted":
+    "Grab not accepted. See the reason below.",
   "worker.jobDetail.applyCredentials": "Apply for credentials",
   // 只缺 Equipment 时的说明卡（#2808，UAT4 X4）：这张单对 Worker 仍不可
   // 见（可抢列表不出现、Grab 404），说明卡只列缺的 Equipment 与补充

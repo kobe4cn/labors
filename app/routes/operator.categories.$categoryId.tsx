@@ -50,6 +50,7 @@ import {
   type CategoryPaymentFeeField,
 } from "../operator/category-form";
 import { loadUserNames } from "../operator/user-names";
+import { labelOrShortId } from "../operator/short-id";
 import { Button } from "../ui/button";
 import { Card, CardTitle } from "../ui/card";
 import { DataTable } from "../ui/data-table";
@@ -119,7 +120,8 @@ async function feeChangeRows(
         lang,
         change.newValue,
       )}`,
-      operator: nameOf(change.operatorId),
+      // 没设 displayName 的操作人（名字回落成 id 本身）显缩短 id（#3306）。
+      operator: labelOrShortId(nameOf(change.operatorId), change.operatorId),
     }));
 }
 
@@ -512,9 +514,10 @@ export default function OperatorCategoryEditPage() {
               )}
             </Field>
             {/* Service Fee 区块（#2935，ADR 0033 第 7 条）：跨两列。费率
-                只有财务能改——单选「跟随全局 / 单独设置」，选单独设置才
-                显示比例和固定额输入框；普通运营只读当前费率（跟随全局时
-                显示当前生效的全局 Service Fee），区块里没有输入框。 */}
+                只有财务能改——单选「跟随全局 / 自定义」（#3308 起与支付
+                手续费区块统一叫法），选自定义才显示比例和固定额输入框；
+                普通运营只读当前费率（跟随全局时显示当前生效的全局
+                Service Fee），区块里没有输入框。 */}
             <div className="min-w-0 sm:col-span-2">
               <p className="mb-1.5 block text-sm font-medium">
                 {t(lang, "operator.categoryEdit.field.serviceFee")}

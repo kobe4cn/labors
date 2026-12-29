@@ -1577,7 +1577,7 @@ const VARIATION_AMOUNT_CENTS = 4000;
 /** A 那次放弃行的详情：分档 · 三项 · 合计（费率按发布时的全局费率：
  *  追加平台服务费 5% = NZ$2.00，追加支付手续费 NZ$1.43）。 */
 const ABANDON_WITH_REFUND_EN =
-  "Less than 24 hours before the time window · Variation refund NZ$40.00 · Variation Service Fee refund NZ$2.00 · Variation payment fee refund NZ$1.43 · Total refund NZ$43.43";
+  "Less than 24 hours before the time window · Variation amount refund NZ$40.00 · Variation Service Fee refund NZ$2.00 · Variation payment fee refund NZ$1.43 · Total refund NZ$43.43";
 
 test.describe.serial("运营 Job 详情页事件记录：放弃带 Variation 退款（#3050）", () => {
   let operatorState3050: StorageState;

@@ -55,6 +55,87 @@ describe("GoogleTranslator", () => {
     expect(init.signal?.aborted).toBe(false);
   });
 
+  // #3303（G2 I18N-017 / G3 VAR-005）：原文命中术语表时按 html 格式送翻，
+  // 术语先包成 translate="no" 的 span（带固定译法）；返回后去掉 span 再
+  // 返回——缓存与页面拿到的是纯文本。
+  it("原文含领域术语（en→zh）：html 格式发送、术语包成 span，返回值是去掉 span 的纯文本", async () => {
+    const fetchMock = vi.fn(
+      async (_url: string, _init: RequestInit): Promise<Response> =>
+        // Google 原样保留 span、只翻其余部分——桩回一段带 span 的译文。
+        okResponse(
+          '<span translate="no">抢单</span>这份工作要去' +
+            '<span translate="no">割草</span>和<span translate="no">修剪</span>' +
+            "草坪，周日上午<span translate=\"no\">开放看房</span>",
+        ),
+    );
+    vi.stubGlobal("fetch", fetchMock);
+    const translator = new GoogleTranslator({ apiKey: API_KEY });
+
+    const translated = await translator.translate(
+      "Grab this job to mow and trim the lawn, open home on Sunday",
+      "zh-CN",
+    );
+
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    const [, init] = fetchMock.mock.calls[0] as [string, RequestInit];
+    const body = JSON.parse(String(init.body)) as {
+      q: string;
+      format: string;
+    };
+    expect(body.format).toBe("html");
+    expect(body.q).toContain('<span translate="no">抢单</span>');
+    expect(body.q).toContain('<span translate="no">割草</span>');
+    expect(body.q).toContain('<span translate="no">修剪</span>');
+    expect(body.q).toContain('<span translate="no">开放看房</span>');
+    // 返回结果按术语表处理：span 已去掉（缓存里不能留 HTML）。
+    expect(translated).toBe("抢单这份工作要去割草和修剪草坪，周日上午开放看房");
+    expect(translated).not.toContain("<span");
+    expect(translated).not.toContain("&");
+  });
+
+  it("原文含金额与术语（zh→en，VAR-005）：五十元保护成 NZ$50、割草带固定译法 mow", async () => {
+    const fetchMock = vi.fn(
+      async (_url: string, _init: RequestInit): Promise<Response> =>
+        okResponse('<span translate="no">NZ$50</span>, <span translate="no">mow</span>'),
+    );
+    vi.stubGlobal("fetch", fetchMock);
+    const translator = new GoogleTranslator({ apiKey: API_KEY });
+
+    const translated = await translator.translate("五十元，割草", "en");
+
+    const [, init] = fetchMock.mock.calls[0] as [string, RequestInit];
+    const body = JSON.parse(String(init.body)) as {
+      q: string;
+      format: string;
+    };
+    expect(body.format).toBe("html");
+    expect(body.q).toContain('<span translate="no">NZ$50</span>');
+    expect(body.q).toContain('<span translate="no">mow</span>');
+    expect(translated).toBe("NZ$50, mow");
+  });
+
+  it("html 格式返回的 <br> 还原成换行（review：HTML 格式下 Google 不保留 \\n）", async () => {
+    const fetchMock = vi.fn(
+      async (_url: string, _init: RequestInit): Promise<Response> =>
+        okResponse(
+          '<span translate="no">割草</span><br><span translate="no">修剪</span>',
+        ),
+    );
+    vi.stubGlobal("fetch", fetchMock);
+    const translator = new GoogleTranslator({ apiKey: API_KEY });
+
+    const translated = await translator.translate("mow\ntrim", "zh-CN");
+
+    const [, init] = fetchMock.mock.calls[0] as [string, RequestInit];
+    const body = JSON.parse(String(init.body)) as {
+      q: string;
+      format: string;
+    };
+    expect(body.format).toBe("html");
+    expect(body.q).toContain("<br>");
+    expect(translated).toBe("割草\n修剪");
+  });
+
   // #1359（#1302 的 E2）：上游地址可配，e2e / smoke 把它指向本机的桩。
   // 不传 apiBase 时发到官方地址由上面第一例断言。
   it("传 apiBase 时请求发到「apiBase + 原来的路径」，Key 仍只在请求头里", async () => {

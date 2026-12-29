@@ -7,7 +7,8 @@
 // Worker 的 Data subject 链接按主体筛选：恰好 3 行，动作分别是
 // "Additional Bonus granted"、"Payout run"、"Payout line result
 // recorded"，七个单元格逐一对上——操作人 = 该 Operator 的 displayName、
-// 数据主体 = Worker 名（id）。第二个用例以 general 运营打开同一页：先
+// 数据主体 = Worker 名（#3306 起不拼 id，对象列显缩短 id）。第二个用例以
+// general 运营打开同一页：先
 // 断言列表本身在，再断言这三条资金类动作（FINANCE_AUDIT_ACTIONS）被
 // 服务端排除；同一 Worker 先补一条非资金类记录做正向对照，恰好只看到
 // 这一条——证明看不到资金类是按动作过滤，不是列表空。照
@@ -185,7 +186,7 @@ test.describe.serial("Audit Log 5e/11 财务打款场景（#3271）", () => {
     const grantRow = main.getByRole("row").filter({ hasText: BONUS_REASON });
     await expect(grantRow).toHaveCount(1);
     await grantRow
-      .getByRole("link", { name: `${WORKER_NAME} (${workerId})` })
+      .getByRole("link", { name: WORKER_NAME, exact: true })
       .click();
     await expect(page).toHaveURL(new RegExp(`[?&]subject=${workerId}`));
 
@@ -193,21 +194,27 @@ test.describe.serial("Audit Log 5e/11 财务打款场景（#3271）", () => {
     //    按元素断言；时间列只断言非空时间戳）。新的在前：登记结果、
     //    打款、发放。
     // 打开批次明细页会写敏感读审计 Bank account viewed（#3106），不计入。
+    // 行内不再显示完整 id（#3306 缩短显示），主体定位用 Worker 名，
+    // 对象列是缩短 id（UUID 前 8 位 + 「…」）。
     const ownRows = main
       .getByRole("row")
-      .filter({ hasText: workerId })
+      .filter({ hasText: WORKER_NAME })
       .filter({ hasNotText: "Bank account viewed" });
     await expect(ownRows).toHaveCount(3);
     const expected = [
       {
         label: "Payout line result recorded",
-        object: `payoutLine ${line!.id}`,
+        object: `payoutLine ${line!.id.slice(0, 8)}…`,
         reason: "—",
       },
-      { label: "Payout run", object: `payout ${payout.id}`, reason: "—" },
+      {
+        label: "Payout run",
+        object: `payout ${payout.id.slice(0, 8)}…`,
+        reason: "—",
+      },
       {
         label: "Additional Bonus granted",
-        object: `additionalBonus ${bonusId}`,
+        object: `additionalBonus ${bonusId.slice(0, 8)}…`,
         reason: BONUS_REASON,
       },
     ];
@@ -218,7 +225,7 @@ test.describe.serial("Audit Log 5e/11 财务打款场景（#3271）", () => {
         /\S/,
         FINANCE_NAME,
         label,
-        `${WORKER_NAME} (${workerId})`,
+        WORKER_NAME,
         object,
         "Platform",
         reason,
@@ -254,16 +261,17 @@ test.describe.serial("Audit Log 5e/11 财务打款场景（#3271）", () => {
     await expect(main.getByRole("table")).toHaveCount(1);
     await expect(main.getByRole("columnheader")).toHaveCount(7);
 
-    // 该 Worker 恰好 1 行：非资金对照。三条资金类被服务端排除
-    // （excludeActions 不读 URL，主体筛选也救不回）。
-    const ownRows = main.getByRole("row").filter({ hasText: workerId });
+    // 该 Worker 恰好 1 行：非资金对照（行内不再显示完整 id，#3306，
+    // 按本票独有的 Worker 名定位，资金类若漏出也会落进这里）。三条资金类
+    // 被服务端排除（excludeActions 不读 URL，主体筛选也救不回）。
+    const ownRows = main.getByRole("row").filter({ hasText: WORKER_NAME });
     await expect(ownRows).toHaveCount(1);
     await expect(ownRows.getByRole("cell")).toHaveText([
       /\S/,
       "System",
       "Worker banned",
-      `${WORKER_NAME} (${workerId})`,
-      `user ${workerId}`,
+      WORKER_NAME,
+      `user ${workerId.slice(0, 8)}…`,
       "Platform",
       CONTROL_REASON,
     ]);

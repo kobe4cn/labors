@@ -169,26 +169,64 @@ function isNonEmptyString(value: unknown): value is string {
 }
 
 /**
+ * 签名合法但事件体不是本平台能处理的 Stripe 事件：体不是 JSON、事件壳
+ * 不被 SDK 认识、event.data 不是对象。这不是验签失败，也不是本服务或
+ * 数据库的问题——路由转成 400 并打 ops-alert，让 Stripe 停止重投，
+ * 不再冒成 500 触发重试风暴（#3304，RFD-002）。
+ */
+export class StripeWebhookMalformedError extends Error {
+  constructor(cause: unknown) {
+    super("Stripe webhook payload is not a processable event");
+    this.name = "StripeWebhookMalformedError";
+    this.cause = cause;
+  }
+}
+
+export function isStripeWebhookMalformed(error: unknown): boolean {
+  return error instanceof StripeWebhookMalformedError;
+}
+
+/**
  * 验签并把事件映射成路由要推进的动作。rawBody 必须是原始请求体（签名
  * 覆盖字节，先验签再解析，不能先 JSON.parse）；signature 是
  * stripe-signature 头的值，缺失传 null——SDK 对空串与缺头同样抛验签错
  * （parseEventDetails 里 encodedHeader == null || ''），路由不需要区分。
- * 只抛 StripeSignatureVerificationError（isStripeSignatureError 可判）。
+ * 抛 StripeSignatureVerificationError（isStripeSignatureError 可判）或
+ * StripeWebhookMalformedError（isStripeWebhookMalformed 可判），不抛别的。
  */
 export function parseStripeEvent(
   rawBody: string,
   signature: string | null,
   secret: string,
 ): StripeWebhookEvent {
-  const event = Stripe.webhooks.constructEvent(
-    rawBody,
-    signature ?? "",
-    secret,
-  );
+  let event: Stripe.Event;
+  try {
+    event = Stripe.webhooks.constructEvent(
+      rawBody,
+      signature ?? "",
+      secret,
+    );
+  } catch (error) {
+    // 验签失败原样抛（路由按它回 400）；其余都是「签名合法但解析不出
+    // 事件」——JSON 解析失败的 SyntaxError、事件壳不被 SDK 认识的
+    // Error（constructEventWithoutVerification 只认 Stripe / EventBridge /
+    // Event Grid 三种壳），包成结构错误。
+    if (isStripeSignatureError(error)) {
+      throw error;
+    }
+    throw new StripeWebhookMalformedError(error);
+  }
+  // event.data 按类型是 { object }，但体是不可信输入（验签只保证没被
+  // 篡改、不保证结构）：不是对象时下面的 .object 会 TypeError 冒成 500，
+  // 先判型，不是对象抛结构错误。
+  const eventData: unknown = event.data;
+  if (!isRecord(eventData)) {
+    throw new StripeWebhookMalformedError(eventData);
+  }
   if (REFUND_EVENT_TYPES.has(event.type)) {
     // 同下：data.object 与 created 都是不可信输入，收窄成 unknown 判型
     const created: unknown = event.created;
-    return parseRefundEvent(event.data.object, created);
+    return parseRefundEvent(eventData.object, created);
   }
   const kind = KIND_BY_EVENT_TYPE.get(event.type);
   if (kind === undefined) {
@@ -196,7 +234,7 @@ export function parseStripeEvent(
   }
   // data.object 的形状随事件类型变化（联合类型），且事件体是不可信输入：
   // 收窄成 unknown 逐字段判型，不做类型断言。
-  const object: unknown = event.data.object;
+  const object: unknown = eventData.object;
   if (!isRecord(object)) {
     return { kind: "ignored" };
   }

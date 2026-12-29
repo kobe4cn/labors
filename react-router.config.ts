@@ -6,6 +6,10 @@ import type { Config } from "@react-router/dev/config";
 // request.url 是 http://<Host>，浏览器发来的 Origin 是 https://<Host>。
 // React Router 对 UI 路由 action 的 CSRF 检查（先于 action 执行，只比 host）
 // 会因此以 400 拒绝 POST /login，所以要把公网 host 列进 allowedActionOrigins。
+// 没列进来的跨站 POST 被框架先以 400 拒绝属预期行为（PERM-040/061，
+// #3304）：拒绝本身有效、无副作用，不要求改成 403——同源但拿不到来源
+// 头的 POST 才由 app/http.server.ts 的 rejectCrossSitePost 回 403。记录
+// 在此，避免再被当成问题报上来。
 // 这个值在构建时写进 server bundle，取构建时的 APP_ORIGIN（与运行时
 // app/http.server.ts 读的是同一个变量）；镜像构建用
 // `docker build --build-arg APP_ORIGIN=https://host`（见 Dockerfile）。

@@ -54,7 +54,7 @@ const zhCN: Record<keyof typeof enOperatorAuditLog, string> = {
   "operator.auditLog.action.dispute.submitVerdict": "提交 Dispute 裁决",
   "operator.auditLog.action.dispute.confirmVerdict": "确认 Dispute 裁决",
   "operator.auditLog.action.dispute.rejectVerdict": "驳回 Dispute 裁决",
-  "operator.auditLog.action.dispute.orderRework": "Dispute 裁定返工",
+  "operator.auditLog.action.dispute.orderRework": "Dispute 裁定：要求返工",
   "operator.auditLog.action.warrantyDispute.submitVerdict":
     "提交质保期 Dispute 裁决",
   "operator.auditLog.action.warrantyDispute.confirmVerdict":

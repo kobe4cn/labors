@@ -1640,6 +1640,67 @@ describe("/operator/disputes/warranty/:claimId action：提交裁决", () => {
     expect(await disputeOf(claimId)).toEqual(before);
   });
 
+  // PERM-015（#3304）：门禁在 confirmVerdict 函数开头、submittedAt 的
+  // 400 之前——无权限提交缺字段的确认一律 403，不能靠缺字段把 403 换
+  // 成 400（把函数开头的门禁删掉，这组回到 400，用例变红）。拒绝无副
+  // 作用：账本与 Dispute 记录逐字段不变。
+  it.each(
+    (["page", "data"] as const).map((via) => [via] as const),
+  )("general POST 确认（缺 submittedAt，%s 请求）：403 不是 400，账本与 Dispute 记录不变", async (via) => {
+    const { route } = await loadRoute();
+    const { claimId } = await seedSubmittedVerdict({ kind: "refund", amount: "10.00" });
+    const cookie = await createOperator("operator-2", "+64210000005", "general");
+    const ledgerBefore = await state.repo!.listLedgerEntries();
+    const before = await disputeOf(claimId);
+
+    const caught = await catchThrown(() =>
+      route.action(
+        actionArgs(claimId, confirmForm(null), { Cookie: cookie }, {
+          url:
+            via === "data"
+              ? `http://x/operator/disputes/warranty/${claimId}.data`
+              : undefined,
+        }),
+      ),
+    );
+
+    expect(thrownStatus(caught)).toBe(403);
+    expect(await state.repo!.listLedgerEntries()).toEqual(ledgerBefore);
+    expect(await disputeOf(claimId)).toEqual(before);
+    expect(before?.confirmedBy).toBeUndefined();
+  });
+
+  it.each([
+    ["null（空值）", null],
+    ['"Finance"（大小写不对）', "Finance"],
+    ['" finance "（带空白）', " finance "],
+    ['"admin"（未知值）', "admin"],
+  ] as const)("权限列为 %s 的 Operator POST 确认（缺 submittedAt）：403 不是 400，账本与 Dispute 记录不变", async (_label, permission) => {
+    const { route } = await loadRoute();
+    const { claimId } = await seedSubmittedVerdict({ kind: "refund", amount: "10.00" });
+    const cookie = await createOperator("operator-dirty", "+64210000009");
+    // 写法同上面的合法表单用例：InMemoryRepository 走类型约束，脏值经
+    // getUser 的 spy 注入。
+    const repo = state.repo!;
+    const getUser = repo.getUser.bind(repo);
+    vi.spyOn(repo, "getUser").mockImplementation(async (id) => {
+      const user = await getUser(id);
+      return user === undefined
+        ? user
+        : { ...user, operatorPermission: permission as never };
+    });
+    const ledgerBefore = await repo.listLedgerEntries();
+    const before = await disputeOf(claimId);
+
+    const caught = await catchThrown(() =>
+      route.action(actionArgs(claimId, confirmForm(null), { Cookie: cookie })),
+    );
+
+    expect(thrownStatus(caught)).toBe(403);
+    expect(await repo.listLedgerEntries()).toEqual(ledgerBefore);
+    expect(await disputeOf(claimId)).toEqual(before);
+  });
+
   it("finance 确认退款 10.00：302 回本页，记下 confirmedBy / resolvedAt，账本多两条 Guarantee 分录，Claim 变 guaranteed，loader 变已结案", async () => {
     const { route } = await loadRoute();
     const { claimId } = await seedSubmittedVerdict({ kind: "refund", amount: "10.00" });
@@ -2172,6 +2233,55 @@ describe("/operator/disputes/warranty/:claimId action：提交裁决", () => {
 
     const caught = await catchThrown(() =>
       route.action(actionArgs(claimId, rejectForm(), { Cookie: cookie })),
+    );
+
+    expect(thrownStatus(caught)).toBe(403);
+    expect(await repo.listLedgerEntries()).toEqual(ledgerBefore);
+    expect(await disputeOf(claimId)).toEqual(before);
+  });
+
+  // PERM-015（#3304）：驳回同口径——缺 submittedAt 的 400 排在门禁之后，
+  // 无权限一律 403；账本与 Dispute 记录逐字段不变。
+  it("general POST 驳回（缺 submittedAt）：403 不是 400，账本与 Dispute 记录不变", async () => {
+    const { route } = await loadRoute();
+    const { claimId } = await seedSubmittedVerdict({ kind: "reject" });
+    const cookie = await createOperator("operator-2", "+64210000005", "general");
+    const ledgerBefore = await state.repo!.listLedgerEntries();
+    const before = await disputeOf(claimId);
+
+    const caught = await catchThrown(() =>
+      route.action(actionArgs(claimId, rejectForm(null), { Cookie: cookie })),
+    );
+
+    expect(thrownStatus(caught)).toBe(403);
+    expect(await state.repo!.listLedgerEntries()).toEqual(ledgerBefore);
+    expect(await disputeOf(claimId)).toEqual(before);
+  });
+
+  it.each([
+    ["null（空值）", null],
+    ['"Finance"（大小写不对）', "Finance"],
+    ['" finance "（带空白）', " finance "],
+    ['"admin"（未知值）', "admin"],
+  ] as const)("权限列为 %s 的 Operator POST 驳回（缺 submittedAt）：403 不是 400，账本与 Dispute 记录不变", async (_label, permission) => {
+    const { route } = await loadRoute();
+    const { claimId } = await seedSubmittedVerdict({ kind: "reject" });
+    const cookie = await createOperator("operator-dirty", "+64210000009");
+    // 写法同上面的合法表单用例：InMemoryRepository 走类型约束，脏值经
+    // getUser 的 spy 注入。
+    const repo = state.repo!;
+    const getUser = repo.getUser.bind(repo);
+    vi.spyOn(repo, "getUser").mockImplementation(async (id) => {
+      const user = await getUser(id);
+      return user === undefined
+        ? user
+        : { ...user, operatorPermission: permission as never };
+    });
+    const ledgerBefore = await repo.listLedgerEntries();
+    const before = await disputeOf(claimId);
+
+    const caught = await catchThrown(() =>
+      route.action(actionArgs(claimId, rejectForm(null), { Cookie: cookie })),
     );
 
     expect(thrownStatus(caught)).toBe(403);
@@ -2785,7 +2895,7 @@ describe("/operator/disputes/warranty/:claimId 裁决表单渲染", () => {
     ].map((match) => match[1]);
   }
 
-  it("canReject：出纯 POST 表单——隐藏 intent=rejectVerdict、页面读到的 submittedAt 与「Reject and return for resubmission」按钮，与确认按钮并排", () => {
+  it("canReject：出纯 POST 表单——隐藏 intent=rejectVerdict、页面读到的 submittedAt 与「Return for resubmission」按钮，与确认按钮并排", () => {
     const iso = "2026-12-11T12:30:00.456Z";
     const html = renderPage({
       verdict: AWAITING,
@@ -2810,7 +2920,7 @@ describe("/operator/disputes/warranty/:claimId 裁决表单渲染", () => {
     ].map((match) => match[1]);
     expect(values).toEqual([iso]);
     expect(forms[0]).toMatch(
-      /<button[^>]*type="submit"[^>]*>Reject and return for resubmission<\/button>/,
+      /<button[^>]*type="submit"[^>]*>Return for resubmission<\/button>/,
     );
     // 财务非提交人：确认与驳回两个按钮都在（待确认裁决旁）
     expect(confirmForms(html)).toHaveLength(1);
@@ -2832,7 +2942,7 @@ describe("/operator/disputes/warranty/:claimId 裁决表单渲染", () => {
       verdictBlock(html);
       expect(rejectForms(html)).toHaveLength(0);
       expect(html).not.toContain("rejectVerdict");
-      expect(html).not.toContain("Reject and return for resubmission");
+      expect(html).not.toContain("Return for resubmission");
     }
   });
 
@@ -2856,7 +2966,7 @@ describe("/operator/disputes/warranty/:claimId 裁决表单渲染", () => {
       verdict: AWAITING,
       canReject: true,
     });
-    expect(rejectForms(html)[0]).toMatch(/<button[^>]*>驳回，退回重填<\/button>/);
+    expect(rejectForms(html)[0]).toMatch(/<button[^>]*>退回重填<\/button>/);
   });
 
   // ---- 确认失败的 409 提示（#3186）：额度不足单独一条（含剩余额度），
@@ -2878,7 +2988,7 @@ describe("/operator/disputes/warranty/:claimId 裁决表单渲染", () => {
     const alerts = destructiveAlerts(html);
     expect(alerts).toHaveLength(1);
     expect(alerts[0]).toBe(
-      "Amount exceeds the Job&#x27;s remaining Guarantee of NZ$5.00. Reject it and resubmit.",
+      "Amount exceeds the Job&#x27;s remaining Guarantee of NZ$5.00. Return it for resubmission.",
     );
     // 完整文案断言已排除 conflict 文案；测试钩子唯一
     expect(html.match(/data-testid="warranty-verdict-overcap"/g)).toHaveLength(1);
@@ -2893,7 +3003,7 @@ describe("/operator/disputes/warranty/:claimId 裁决表单渲染", () => {
       const alerts = destructiveAlerts(html);
       expect(alerts).toHaveLength(1);
       expect(alerts[0]).toBe(
-        "Amount exceeds the Job&#x27;s remaining Guarantee of . Reject it and resubmit.",
+        "Amount exceeds the Job&#x27;s remaining Guarantee of . Return it for resubmission.",
       );
     }
     const missing = renderPage(
@@ -2901,7 +3011,7 @@ describe("/operator/disputes/warranty/:claimId 裁决表单渲染", () => {
       { error: "overCap" },
     );
     expect(destructiveAlerts(missing)[0]).toBe(
-      "Amount exceeds the Job&#x27;s remaining Guarantee of . Reject it and resubmit.",
+      "Amount exceeds the Job&#x27;s remaining Guarantee of . Return it for resubmission.",
     );
   });
 

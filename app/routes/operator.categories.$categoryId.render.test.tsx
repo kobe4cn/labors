@@ -215,11 +215,25 @@ describe("/operator/categories/:categoryId 渲染：No-show 宽限分钟数（#2
 });
 
 // Service Fee 区块（#2935，ADR 0033 第 7 条）：财务单选「跟随全局 /
-// 单独设置」，选单独设置才显示两个输入框；普通运营只有一段只读文案。
+// 自定义」（#3308 起与支付手续费区块统一叫法，不再叫「单独设置」），
+// 选自定义才显示两个输入框；普通运营只有一段只读文案。
 // 断言按元素取（radio / 输入框 / 段落），不在整段 HTML 里搜字。
 describe("/operator/categories/:categoryId 渲染：Service Fee 区块（#2935）", () => {
   function inputsByName(html: string, name: string): string[] {
     return html.match(new RegExp(`<input[^>]*name="${name}"[^>]*>`, "g")) ?? [];
+  }
+
+  /** 包住指定单选的 label 元素（选项文字在 label 里）。 */
+  function labelOfRadio(html: string, name: string, value: string): string {
+    const labels = [...html.matchAll(/<label[^>]*>([\s\S]*?)<\/label>/g)]
+      .map((match) => match[0]!)
+      .filter(
+        (label) =>
+          label.includes(`name="${name}"`) &&
+          label.includes(`value="${value}"`),
+      );
+    expect(labels, `name=${name} value=${value} 的单选 label`).toHaveLength(1);
+    return labels[0]!;
   }
 
   /** 含指定文字的段落：先去掉 React SSR 相邻文本节点间的 <!-- --> 分隔注释。 */
@@ -253,6 +267,20 @@ describe("/operator/categories/:categoryId 渲染：Service Fee 区块（#2935�
     expect(readonly).not.toContain("NZ$0.30");
   });
 
+  // 普通运营 + 自定义费率的 Category（#3308）：只读文案前缀与支付手续费
+  // 区块一致（Custom: / 自定义：），显示类目自己的费率而非全局值。
+  it.each([
+    { lang: "en" as Lang, label: "Custom: " },
+    { lang: "zh-CN" as Lang, label: "自定义：" },
+  ])("$lang：普通运营 + 自定义——只读文案显示类目自己的费率", ({ lang, label }) => {
+    const html = renderEditPage(undefined, lang, { feeFollowsGlobal: false });
+
+    expect(inputsByName(html, "feeMode")).toHaveLength(0);
+    const readonly = paragraphContaining(html, "5% + NZ$0.30");
+    expect(readonly).toContain(label);
+    expect(readonly).not.toContain("NZ$0.00");
+  });
+
   // 验收标准 1 的展示面：财务进入跟随全局的 Category——global 单选选中、
   // 不渲染两个输入框、提示当前全局费率。
   it("财务 + 跟随全局：global 单选选中，无输入框，显示当前全局费率", () => {
@@ -276,10 +304,10 @@ describe("/operator/categories/:categoryId 渲染：Service Fee 区块（#2935�
     );
   });
 
-  // 验收标准 1 的展示面：财务进入单独设置的 Category——custom 单选选中、
-  // 两个输入框回填库里那份费率（{500, 30} → 5 / 0.30）、本区块无全局费率
-  // 提示（#3045 起支付手续费区块的全局提示另算，按费率区分）。
-  it("财务 + 单独设置：custom 单选选中，输入框回填当前费率", () => {
+  // 验收标准 1 的展示面：财务进入自定义费率的 Category——custom 单选
+  // 选中、两个输入框回填库里那份费率（{500, 30} → 5 / 0.30）、本区块无
+  // 全局费率提示（#3045 起支付手续费区块的全局提示另算，按费率区分）。
+  it("财务 + 自定义：custom 单选选中，输入框回填当前费率", () => {
     const html = renderEditPage(undefined, "en", {
       isFinance: true,
       feeFollowsGlobal: false,
@@ -304,6 +332,28 @@ describe("/operator/categories/:categoryId 渲染：Service Fee 区块（#2935�
       .filter((p) => p.includes("Current global rate:"));
     expect(hintParagraphs.some((p) => p.includes("5% + NZ$0.00"))).toBe(false);
   });
+
+  // 两个费用的自定义叫法统一（#3308）：Service Fee 的 custom 单选文字
+  // 与支付手续费区块一致（Custom / 自定义），不再叫 Set separately /
+  // 单独设置。global 单选的文字不变，作对照。
+  it.each([
+    { lang: "en" as Lang, customLabel: "Custom" },
+    { lang: "zh-CN" as Lang, customLabel: "自定义" },
+  ])(
+    "$lang：财务 + 自定义——custom 单选文字与支付手续费一致",
+    ({ lang, customLabel }) => {
+      const html = renderEditPage(undefined, lang, {
+        isFinance: true,
+        feeFollowsGlobal: false,
+        values: { ...LOADER_DATA.values, feeMode: "custom" },
+      });
+
+      expect(labelOfRadio(html, "feeMode", "custom")).toContain(customLabel);
+      expect(labelOfRadio(html, "feeMode", "global")).not.toContain(
+        customLabel,
+      );
+    },
+  );
 });
 
 // 支付手续费区块（#3045，照 Service Fee #2935 的展示面）：财务三选一
@@ -592,6 +642,26 @@ describe("/operator/categories/:categoryId 渲染：费率修改记录（#3054�
     expect(latest).toBeLessThan(earliest);
     expect(tds.filter((text) => text === rows[0]!.field)).toHaveLength(2);
     expect(tds.filter((text) => text === rows[0]!.operator)).toHaveLength(2);
+  });
+
+  it("操作人是没设 displayName 的 UUID：单元格里只有缩短 id，页面不出现完整 UUID（#3306）", () => {
+    const uuid = "0f1e2d3c-4b5a-4987-8c9d-0e1f2a3b4c5d";
+    const html = renderEditPage(undefined, "en", {
+      feeChanges: [
+        {
+          seq: 1,
+          at: "Dec 28, 2026, 3:00 PM",
+          field: "Payment fee",
+          change: "Follows global → Custom: 3% + NZ$0.50",
+          operator: "0f1e2d3c…",
+        },
+      ],
+    });
+
+    const tds = tdTexts(html);
+    // 先断言操作人单元格存在且唯一，再做否定断言（不空过）。
+    expect(tds.filter((text) => text === "0f1e2d3c…")).toHaveLength(1);
+    expect(html).not.toContain(uuid);
   });
 
   it("空数组：整宽空态显示「暂无修改记录」的英文文案，没有数据行", () => {
