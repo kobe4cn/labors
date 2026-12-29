@@ -421,7 +421,16 @@ async function fillPostJobForm(
   categoryId: string,
   title: string,
 ): Promise<void> {
-  await page.locator('select[name="categoryId"]').selectOption(categoryId);
+  // networkidle 等 JS 加载完、水合结束（写法同 #3460）：水合前选的
+  // Category 会被受控 select 重置成空（#3391 的 CI 偶发根因），合计卡
+  // Service Fee 就按 0 算。进页面靠 clickNav（整页跳转，只等 load），
+  // 必须等水合。
+  await page.waitForLoadState("networkidle");
+  const categorySelect = page.locator('select[name="categoryId"]');
+  await categorySelect.selectOption(categoryId);
+  // 水合完成的兜底证据：若水合仍把值重置，这里当场红，而不是等合计卡
+  // 金额断言才暴露成 NZ$0.00。
+  await expect(categorySelect).toHaveValue(categoryId);
   await page.locator('input[name="title"]').fill(title);
   await page
     .locator('textarea[name="description"]')
@@ -431,6 +440,9 @@ async function fillPostJobForm(
   await page.locator('input[name="addressCity"]').fill("Auckland");
   await page.locator('input[name="addressPostcode"]').fill("1062");
   await page.locator('input[name="price"]').fill("120");
+  // 填完价格再断言一次：水合发生在 select 之后、填表中途把值重置的情
+  // 况，这里也能抓到。
+  await expect(categorySelect).toHaveValue(categoryId);
 }
 
 /**
@@ -962,11 +974,15 @@ test.describe.serial("支付手续费开关走通（#3047）", () => {
         await page.route("https://js.stripe.com/**", (route) => route.abort());
 
         // 发单页合计卡：选关闭态的 Category，三行合计 NZ$126.00。
+        // networkidle 等水合（#3391）：goto 只等 load，水合前选的值会被
+        // 受控 select 重置成空，合计卡按 0 算。
         await page.goto("/requester/jobs/new");
-        await page
-          .locator('select[name="categoryId"]')
-          .selectOption(CATEGORY_ID);
+        await page.waitForLoadState("networkidle");
+        const categorySelect = page.locator('select[name="categoryId"]');
+        await categorySelect.selectOption(CATEGORY_ID);
+        await expect(categorySelect).toHaveValue(CATEGORY_ID);
         await page.locator('input[name="price"]').fill("120");
+        await expect(categorySelect).toHaveValue(CATEGORY_ID);
         await expectTotalCard(page, JOB_C.fee, JOB_C.paymentFee, JOB_C.total);
         await expectTotalCardAligned(
           page,

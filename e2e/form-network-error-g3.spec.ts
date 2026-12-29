@@ -80,7 +80,11 @@ type JobListMessageWindow = { __jobListMessages?: number };
  * 用例的触发点（3 字以上、防抖后 POST /requester/address-lookup）。
  */
 async function fillPostJobForm(page: Page, title: string): Promise<void> {
-  await page.locator('select[name="categoryId"]').selectOption("house-cleaning");
+  // 调用点都已先等 networkidle（水合结束，#3391）；这里只补选后断言
+  // （#3461）：水合若把受控 select 重置成空，当场红。
+  const categorySelect = page.locator('select[name="categoryId"]');
+  await categorySelect.selectOption("house-cleaning");
+  await expect(categorySelect).toHaveValue("house-cleaning");
   await page.locator('input[name="title"]').fill(title);
   await page
     .locator('textarea[name="description"]')
@@ -90,6 +94,8 @@ async function fillPostJobForm(page: Page, title: string): Promise<void> {
   await page.locator('input[name="addressCity"]').fill("Auckland");
   await page.locator('input[name="addressPostcode"]').fill("1062");
   await page.locator('input[name="price"]').fill(PRICE_INPUT);
+  // 填完价格再断言一次：填表中途完成的水合把值重置的情况也能抓到。
+  await expect(categorySelect).toHaveValue("house-cleaning");
 }
 
 /** 只拦本路由 .data 的 POST（GET 照常放行），写法同 #3082 的 abortPost。 */
