@@ -1819,7 +1819,7 @@ describe("/operator/payouts/:payoutId 全批登记：财务登记成功", () => 
     expect(await lineStatusesOf(payoutId)).toEqual(["failed", "failed", "failed"]);
   });
 
-  it("全部登记过再全批一次：登记 0 行、跳过 3 行，不报错，批次行、账本分录、登记记录都不变", async () => {
+  it("全部登记过再全批一次：登记 0 行、跳过 3 行 → 409 batchAlreadyRecorded，批次行、账本分录、登记记录都不变", async () => {
     const { cookie, payoutId, batchPage } = await seedThreeLineBatch();
     const submit = (intent: BatchIntent) =>
       recordArgs(payoutId, { Cookie: cookie }, { body: batchForm(intent) });
@@ -1832,14 +1832,52 @@ describe("/operator/payouts/:payoutId 全批登记：财务登记成功", () => 
 
     const call = await callRecord(submit("batch-paid"));
 
+    // 一行都没登记、全部跳过：并发落败（整批已被他人登记），不再回
+    // 200 + batchResult，让页面显示「已被他人登记」的固定提示（#3317）。
     expect(call).toEqual({
-      status: 200,
-      data: { batchResult: { recorded: 0, skipped: 3 } },
+      status: 409,
+      data: { error: "batchAlreadyRecorded" },
     });
     expect(await payoutSnapshot()).toBe(settled);
     expect(await lineStatusesOf(payoutId)).toEqual(["paid", "paid", "paid"]);
     // 全部跳过：本次没有实际登记的行，一条审计都不补。
     expect((await auditRows()).total).toBe(3);
+  });
+});
+
+// 409（整批已被他人登记 batchAlreadyRecorded、这一行已登记 alreadyRecorded）
+// 说明数据已被别人改过：React Router 对 4xx 默认不重跑 loader，表格会停在
+// 「待转账」。409 强制重读，让运营直接看到各行最新状态（#3317）。
+describe("/operator/payouts/:payoutId shouldRevalidate：409 重读（#3317）", () => {
+  const base = {
+    defaultShouldRevalidate: false,
+  } as Parameters<
+    typeof import("./operator.payouts.$payoutId").shouldRevalidate
+  >[0];
+
+  it("409（整批已被登记）重读", async () => {
+    const { shouldRevalidate } = await import("./operator.payouts.$payoutId");
+
+    expect(
+      shouldRevalidate({
+        ...base,
+        actionResult: { error: "batchAlreadyRecorded" },
+        actionStatus: 409,
+      }),
+    ).toBe(true);
+  });
+
+  it("其余情况照默认（400 不重读、表单留在原地）", async () => {
+    const { shouldRevalidate } = await import("./operator.payouts.$payoutId");
+
+    expect(shouldRevalidate({ ...base, actionStatus: 400 })).toBe(false);
+    expect(
+      shouldRevalidate({
+        ...base,
+        actionStatus: 200,
+        defaultShouldRevalidate: true,
+      }),
+    ).toBe(true);
   });
 });
 

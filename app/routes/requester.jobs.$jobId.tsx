@@ -2241,11 +2241,17 @@ export async function action({ request, params }: Route.ActionArgs) {
       // 重新放出与取消，重新放出赢；PCH-018：与降价并发）→ 409 让页面
       // 重读新金额再确认；重读后状态与价格都没变的才是真正的下游故障，
       // 原样抛出。状态按 job.status 比对——row.status 是 No-show 行
-      // Assignment 的 "withdrawn"，不是 Job 状态。
+      // Assignment 的 "withdrawn"，不是 Job 状态。当前 Assignment 换人
+      // 也算 stale（#3317：重新放出后被别的 Worker 再 Grab，Job 又是
+      // grabbed、价格不变，只比状态与价格区分不出，会把落败当下游故障
+      // 抛 500）；提交时的一份必须用 action 开头读到的 assignments——
+      // 这里再读一遍就总是和 latestAssignments 相同，比不出换人。
       if (
         latestJob !== undefined &&
         (latestJob.status !== job.status ||
-          latestJob.price !== job.price)
+          latestJob.price !== job.price ||
+          currentAssignmentForJob(assignments, job.id)?.id !==
+            latestActive?.id)
       ) {
         // 阶段没变、只有价格变时是价格落败（#3324），其余按阶段文案。
         return cancelStaleData(
