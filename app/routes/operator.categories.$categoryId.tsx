@@ -141,6 +141,18 @@ export async function loader({ request, params }: Route.LoaderArgs) {
   // 支付手续费两个区块都要用当前全局值。
   const isFinance = user.operatorPermission === "finance";
   const feeFollowsGlobal = category.feeFollowsGlobal === true;
+  // 服务费模式三态（#3426）：off 按 decided 口径从值判出——单独设置且
+  // bps / fixed 都是 0 判为「不收」（不加迁移，存储不变；计费口径不变，
+  // 代价是手填「自定义 0% + 0c」也回显成「不收」，两者收费完全相同）。
+  let serviceFeeMode: "global" | "custom" | "off" = "custom";
+  if (feeFollowsGlobal) {
+    serviceFeeMode = "global";
+  } else if (
+    category.serviceFeeRate.bps === 0 &&
+    category.serviceFeeRate.fixed === 0
+  ) {
+    serviceFeeMode = "off";
+  }
   const rates = effectiveFeeRates(await repo.listFeeRateSchedules(), new Date());
   // 支付手续费（#3045）：没键 = 跟随全局（与 feeFollowsGlobal 方向相反），
   // 生效值按覆盖模式读取时解析（off 0/0、custom 用自己的费率）。
@@ -201,10 +213,11 @@ export async function loader({ request, params }: Route.LoaderArgs) {
           ? ""
           : centsToInput(category.priceGuide.max),
       warrantyDays: String(category.warrantyDays),
-      // feeMode 回填当前模式（#2935）；feePercent / feeFixed 是库里的
-      // 单独费率——财务切到「单独设置」时输入框回填它（保存即可固化为
-      // 单独设置），跟随全局时展示用的是 globalServiceFee，不是这两个值。
-      feeMode: feeFollowsGlobal ? "global" : "custom",
+      // feeMode 回填当前模式（#2935，#3426 起三态：global / custom / off）；
+      // feePercent / feeFixed 是库里的单独费率——财务切到「自定义」时输入
+      // 框回填它（保存即可固化为自定义），跟随全局时展示用的是
+      // globalServiceFee，不是这两个值。
+      feeMode: serviceFeeMode,
       feePercent: bpsToInput(category.serviceFeeRate.bps),
       feeFixed: centsToInput(category.serviceFeeRate.fixed),
       // 支付手续费（#3045）照同一规则：单选回填当前模式；两个输入框回填
@@ -315,7 +328,9 @@ export async function action({ request, params }: Route.ActionArgs) {
     );
   }
   // 费率区块（#2935 / #3045）：财务按 feeMode / paymentFeeMode 单选解析
-  // （global 保留库里费率并带跟随标记、custom 用新费率、off 只带模式键）；
+  // （服务费：global 保留库里费率并带跟随标记、custom 用新费率、off 写
+  // 0/0 不带跟随标记；支付手续费：global 不带模式键、custom 费率与模式
+  // 成对、off 只带模式键）；
   // 普通运营已被上面的 403 挡住（带任何费率字段），走到这里的普通运营
   // 表单不带费率键，按库里现值写回，其余字段照常保存。
   const parsed = parseCategoryForm(form, {
@@ -335,7 +350,8 @@ export async function action({ request, params }: Route.ActionArgs) {
   });
   if (!parsed.ok || !parsedCredential.ok) {
     // parsed.ok 时回填表单原文，但没被读、没被校验的费率字段（财务选
-    // 「跟随全局」时的两组输入框）不回显原文。
+    // 「跟随全局」或「不收」（#3426，off 同样不渲染输入框）时的两组
+    // 输入框）不回显原文。
     const echoed = parsed.ok ? categoryFormValues(form) : parsed.values;
     if (parsed.ok && (!isFinance || echoed.feeMode !== "custom")) {
       echoed.feePercent = "";
@@ -443,8 +459,10 @@ export default function OperatorCategoryEditPage() {
 
   // Service Fee 单选（#2935）：初始为库里当前模式。400 后组件不重挂，
   // 状态保留——用户选中的模式与输入框内容都不丢，不用从 actionData 回填。
-  const [feeMode, setFeeMode] = useState<"global" | "custom">(
-    values.feeMode === "custom" ? "custom" : "global",
+  const [feeMode, setFeeMode] = useState<"global" | "custom" | "off">(
+    values.feeMode === "custom" || values.feeMode === "off"
+      ? values.feeMode
+      : "global",
   );
   // 支付手续费单选（#3045）：三态，初始为当前模式（loader 已把没键归一
   // 成 "global"）。400 后同样靠组件状态保留选中项。
@@ -491,6 +509,27 @@ export default function OperatorCategoryEditPage() {
     return t(lang, "operator.categoryEdit.paymentFeeReadonly.followsGlobal");
   };
 
+  // 服务费只读文案（#3426 三态）：跟随全局 / 自定义后接实际费率（当前
+  // 全局值 / 类目自己的费率）；「不收」只显示整句，不拼 0% + NZ$0.00
+  // （照支付手续费 off 的只读写法）。模式读 values.feeMode——loader 按
+  // 库里值算出的三态，不随 400 回填变（非财务 400 回显把 feeMode 清成
+  // 空串，页面只读文案不能跟着丢）。
+  const feeReadonlyText = (): string => {
+    if (values.feeMode === "off") {
+      return t(lang, "operator.categoryEdit.feeReadonly.off");
+    }
+    if (values.feeMode === "custom") {
+      return (
+        t(lang, "operator.categoryEdit.feeReadonly.custom") +
+        formatServiceFeeRate(categoryServiceFee, lang)
+      );
+    }
+    return (
+      t(lang, "operator.categoryEdit.feeReadonly.followsGlobal") +
+      formatServiceFeeRate(globalServiceFee, lang)
+    );
+  };
+
   return (
     <div className="flex flex-col gap-6">
       <PageHeader
@@ -514,9 +553,10 @@ export default function OperatorCategoryEditPage() {
               )}
             </Field>
             {/* Service Fee 区块（#2935，ADR 0033 第 7 条）：跨两列。费率
-                只有财务能改——单选「跟随全局 / 自定义」（#3308 起与支付
-                手续费区块统一叫法），选自定义才显示比例和固定额输入框；
-                普通运营只读当前费率（跟随全局时显示当前生效的全局
+                只有财务能改——单选「跟随全局 / 自定义 / 不收」（#3308 起
+                与支付手续费区块统一叫法；#3426 补「不收」档，存储沿用
+                单独设置 0/0），选自定义才显示比例和固定额输入框；普通
+                运营只读当前模式文案（跟随全局时费率是当前生效的全局
                 Service Fee），区块里没有输入框。 */}
             <div className="min-w-0 sm:col-span-2">
               <p className="mb-1.5 block text-sm font-medium">
@@ -546,12 +586,27 @@ export default function OperatorCategoryEditPage() {
                     />
                     {t(lang, "operator.categoryEdit.feeMode.custom")}
                   </label>
-                  {feeMode === "global" ? (
+                  <label className="flex min-h-11 items-center gap-2 text-sm">
+                    <input
+                      type="radio"
+                      name="feeMode"
+                      value="off"
+                      checked={feeMode === "off"}
+                      onChange={() => setFeeMode("off")}
+                      className="size-4 accent-primary"
+                    />
+                    {t(lang, "operator.categoryEdit.feeMode.off")}
+                  </label>
+                  {feeMode === "global" && (
                     <p className="text-[13px] text-muted-foreground">
                       {t(lang, "operator.categoryEdit.feeMode.globalRatePrefix")}
                       {formatServiceFeeRate(globalServiceFee, lang)}
                     </p>
-                  ) : (
+                  )}
+                  {/* off（#3426 不收）没有输入框也没有全局提示——照支付
+                      手续费 off；费率输入框只在自定义模式出现，服务端对
+                      off 也不读它们。 */}
+                  {feeMode === "custom" && (
                     <div className="grid gap-4 sm:grid-cols-2">
                       <Field
                         label={t(lang, "operator.categoryEdit.field.feePercent")}
@@ -587,15 +642,7 @@ export default function OperatorCategoryEditPage() {
                   )}
                 </div>
               ) : (
-                <p className="min-h-11 text-sm">
-                  {feeFollowsGlobal
-                    ? t(lang, "operator.categoryEdit.feeReadonly.followsGlobal")
-                    : t(lang, "operator.categoryEdit.feeReadonly.custom")}
-                  {formatServiceFeeRate(
-                    feeFollowsGlobal ? globalServiceFee : categoryServiceFee,
-                    lang,
-                  )}
-                </p>
+                <p className="min-h-11 text-sm">{feeReadonlyText()}</p>
               )}
             </div>
             {/* 支付手续费区块（#3045，照 Service Fee #2935 收紧）：跨两列。
