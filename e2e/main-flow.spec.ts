@@ -25295,6 +25295,17 @@ test.describe.serial("主链路", () => {
       (payout) => !payoutsBefore.some((before) => before.id === payout.id),
     );
     expect(created).toHaveLength(1);
+    // #3315：库里已有第一批（worker-1 的行），第二批执行后补写的 payout.run
+    // 只按本批次的行去重——恰好一条、主体是本批唯一的 Worker，不混入
+    // 前一批的 worker-1。
+    const { rows: secondRunAudit } = await pool.query(
+      `select actor_user_id, subject_id from audit_log
+        where action = 'payout.run' and object_id = $1`,
+      [created[0]!.id],
+    );
+    expect(secondRunAudit).toEqual([
+      { actor_user_id: "operator-1", subject_id: financeConfirmedWorkerId },
+    ]);
     const failedBatchPath = `/operator/payouts/${created[0]!.id}`;
     const failedLines = (await repo.listPayoutLines()).filter(
       (batchLine) => batchLine.payoutId === created[0]!.id,
