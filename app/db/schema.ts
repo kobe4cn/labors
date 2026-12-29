@@ -372,7 +372,7 @@ export const jobPayments = pgTable(
     customerId: text("customer_id"),
     paymentMethodId: text("payment_method_id"),
     // 结算失败的原因码（#1121）：只在 failed 结算生效时写，可空；
-    // 恢复成 succeeded 后保留作历史。只放机器码不放网关原始消息。
+    // 恢复成 succeeded 时清空（#3342）。只放机器码不放网关原始消息。
     failureReason: text("failure_reason"),
     createdAt: at("created_at"),
   },
