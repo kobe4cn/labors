@@ -165,6 +165,10 @@ export default {
     "This Job wasn't posted",
   "requester.postJob.orgError.paymentFailed.body":
     "You can try again, or post under your own name.",
+  // 503 提示（#3415）：限流时请求没被网关受理，可以断言「未扣款」。
+  "requester.postJob.paymentBusy.title": "Payment service is busy",
+  "requester.postJob.paymentBusy.body":
+    "Please try again in a moment. You have not been charged.",
   "requester.postJob.error.required": "This field is required.",
   "requester.postJob.error.invalidPrice": "Enter a valid amount, e.g. 150 or 150.50.",
   // 表单长度上限与价格 0 的字段错误（#170）；不回显用户输入。

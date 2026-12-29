@@ -21,7 +21,7 @@ import {
   type ChangeJobPriceResult,
 } from "./marketplace/jobs";
 import { cancelAndVoidTopUp } from "./marketplace/top-up-void";
-import type { SavedPaymentMethod } from "./ports";
+import { GatewayRateLimitedError, type SavedPaymentMethod } from "./ports";
 import {
   DEFAULT_SERVICE_FEE_RATE,
   PRESET_CATEGORIES,
@@ -598,6 +598,58 @@ describe("publishJob", () => {
 
   // 提交令牌（#1433）：形状合法的小写 UUID（表单层只认这个形状）。
   const submissionToken = "01234567-89ab-cdef-0123-456789abcdef";
+
+  // #3415：假网关不包限流退避装饰器（marketplace.server.ts 只包真实
+  // Stripe 分支），注入 1 次限流错误就等于「重试仍失败」。
+  it("个人发布网关限流（重试仍失败）：Job 转 paymentFailed、原因 rate_limited，原错误照样抛出（#3415）", async () => {
+    const { repo, payments, notifier, marketplace } = await setup({
+      instantPayment: false,
+    });
+
+    payments.failNextPaymentIntents(1, new GatewayRateLimitedError());
+    await expect(
+      marketplace.publishJob({
+        ...publishInput("r1"),
+        categoryId: "plumbing",
+      }),
+    ).rejects.toThrow(GatewayRateLimitedError);
+
+    const [job] = await repo.listJobs();
+    assert(job !== undefined);
+    expect(job.status).toBe("paymentFailed");
+    const failedPayment = await repo.getJobPayment(job.id);
+    assert(failedPayment !== undefined);
+    expect(failedPayment.failureReason).toBe("rate_limited");
+    // 限流时请求没被受理，网关不留意图记录
+    expect(payments.paymentIntents).toEqual([]);
+    // 只发一条 jobPaymentFailed（failJobPayment 发，这里不重复发）
+    expect(
+      notifier.items.map((n) => ({ userId: n.userId, event: n.event })),
+    ).toEqual([
+      { userId: "r1", event: { kind: "jobPaymentFailed", jobId: job.id } },
+    ]);
+  });
+
+  it("离线扣款网关限流：原因仍写 gateway_error，不写 rate_limited（#3415 只改个人路径）", async () => {
+    const { repo, payments, marketplace } = await setup({
+      instantPayment: false,
+    });
+    payments.failNextPaymentIntents(1, new GatewayRateLimitedError());
+
+    await expect(
+      marketplace.publishJob({
+        ...publishInput("r1"),
+        customer: savedMethod,
+      }),
+    ).rejects.toThrow(GatewayRateLimitedError);
+
+    const [job] = await repo.listJobs();
+    assert(job !== undefined);
+    expect(job.status).toBe("paymentFailed");
+    const payment = await repo.getJobPayment(job.id);
+    assert(payment !== undefined);
+    expect(payment.failureReason).toBe("gateway_error");
+  });
 
   it("同一提交令牌发布两次：只落一张 Job、建一个 PaymentIntent，两次返回同一张（#1433）", async () => {
     const { repo, payments, marketplace } = await setup({
