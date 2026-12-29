@@ -1,0 +1,113 @@
+// 慢水合保留水合前的输入 e2e（#3507）：发单页 SSR 出来后、JS 水合接管
+// 前，用户已经能操作原生表单控件——此前受控控件的初始 state 是空值，水合
+// 提交时 React 会把 DOM 改回 prop，慢网 / 慢机上用户先选好的 Category、
+// 填好的价格被悄悄清空（合计卡服务费跟着变回「Calculated after choosing
+// a Category」）。这里用 page.route 把 /assets/*.js 延迟约 2 秒（只拦 JS，
+// 不拦 HTML 和 .data），在延迟窗口里选 Category「delivery」、填价格 120，
+// 等水合标记（waitForHydration）出现后断言两个值还在、服务费按所选
+// Category 显示非 0 金额。
+//
+// 期望金额不写死：全局费率排期可能被同片里先跑的 spec 改过（单 worker
+// 串行，见 playwright.config.ts），先用不延迟 JS 的正常页面对同样的输入
+// 读出 Service Fee 作期望值，慢水合页断言同一个值。
+//
+// 账号：共用种子 requester-1（+64210000001），整场只登录一次；只操作表单
+// 控件不提交，不发单、不写库。
+import { expect, test, type BrowserContext, type Page } from "@playwright/test";
+
+import { loginSoon } from "./support/login";
+import { waitForHydration } from "./support/navigation";
+import { switchLang } from "./support/lang";
+
+const REQUESTER_PHONE = "+64210000001";
+const NEW_JOB_PATH = "/requester/jobs/new";
+const CATEGORY_ID = "delivery";
+const PRICE_INPUT = "120";
+const DESKTOP = { width: 1280, height: 720 };
+/** JS 延迟：足够在水合前完成下面两次输入操作。 */
+const JS_DELAY_MS = 2_000;
+// 「待计算」文案（app/i18n/en/requester.ts，#3405）：服务费没算出来时
+// Service Fee 行显示它，不该在选了 Category 之后出现。
+const SERVICE_FEE_PENDING_EN = "Calculated after choosing a Category";
+
+let context: BrowserContext;
+let page: Page;
+
+test.beforeAll(async ({ browser }) => {
+  context = await browser.newContext({ viewport: DESKTOP });
+  page = await context.newPage();
+  // 字母序紧挨在前面的 requester-post-job-fee-rates 等也登录这个号，撞上
+  // 60 秒发码限频时等满窗口重试一次（login 在发码阶段就抛错，还没碰浏览器）。
+  await loginSoon(page, REQUESTER_PHONE, NEW_JOB_PATH);
+  // 界面语言固定 en（前面的 spec 可能改过这个号的 users.lang），金额与
+  // 「待计算」文案断言才稳定。
+  await switchLang(page, "en", NEW_JOB_PATH);
+});
+
+test.afterAll(async () => {
+  await context.close();
+});
+
+/**
+ * 合计卡 = main 里含「Service Fee」标签的那张 bg-card，金额读 Service Fee
+ * 行里的 Money（span.tabular-nums，写法同 fee-rates spec 的 expectTotalCard：
+ * 价格输入卡的 Field label 也叫 Job price，不能用 Job price 定位卡）。
+ */
+async function serviceFeeText(target: Page): Promise<string> {
+  const card = target
+    .locator("main .bg-card")
+    .filter({ has: target.getByText("Service Fee", { exact: true }) });
+  await expect(card).toHaveCount(1);
+  const money = card
+    .getByText("Service Fee", { exact: true })
+    .locator("..")
+    .locator("span.tabular-nums");
+  await expect(money).toHaveCount(1);
+  return (await money.innerText()).trim();
+}
+
+test("慢水合：水合前选的 Category 和价格保留，服务费按所选 Category 实时算（#3507）", async () => {
+  // 参照页（不延迟 JS）：同样的输入读出期望 Service Fee。登录后整页跳转
+  // 落到发单页，先等水合再操作。
+  await waitForHydration(page);
+  await page.locator('select[name="categoryId"]').selectOption(CATEGORY_ID);
+  await page.locator('input[name="price"]').fill(PRICE_INPUT);
+  const expectedFee = await serviceFeeText(page);
+  // 期望值本身要是非 0 金额：待计算文案或 NZ$0.00 说明参照页就错了。
+  expect(expectedFee).toMatch(/^NZ\$\d+\.\d{2}$/);
+  expect(expectedFee).not.toBe("NZ$0.00");
+
+  // 慢水合页：只延迟 JS 资源，HTML 与 .data 照常。
+  const slow = await context.newPage();
+  await slow.route("**/assets/**/*.js", async (route) => {
+    await new Promise((resolve) => setTimeout(resolve, JS_DELAY_MS));
+    await route.continue();
+  });
+  // domcontentloaded 会被延迟的模块脚本拖到水合之后（defer 语义），要赶
+  // 在水合前操作只能等 commit。
+  await slow.goto(NEW_JOB_PATH, { waitUntil: "commit" });
+  // 水合标记不在 = React 还没接管；下面的输入发生在水合前。延迟没生效时
+  // 这里会红，不会静默变成「水合后的输入」。
+  await expect(slow.locator('html[data-hydrated="true"]')).toHaveCount(0);
+  await slow.locator('select[name="categoryId"]').selectOption(CATEGORY_ID);
+  await slow.locator('input[name="price"]').fill(PRICE_INPUT);
+  // 输入先落在 DOM（原生控件不依赖 JS）：先断言存在，水合后再比对不被清。
+  await expect(slow.locator('select[name="categoryId"]')).toHaveValue(
+    CATEGORY_ID,
+  );
+  await expect(slow.locator('input[name="price"]')).toHaveValue(PRICE_INPUT);
+
+  // 水合接管后：两个值都还在（此前这里当场红——React 把 DOM 改回空 prop），
+  // 服务费与参照页一致（非 0、不是待计算文案）。
+  await waitForHydration(slow);
+  await expect(slow.locator('select[name="categoryId"]')).toHaveValue(
+    CATEGORY_ID,
+  );
+  await expect(slow.locator('input[name="price"]')).toHaveValue(PRICE_INPUT);
+  const slowFee = await serviceFeeText(slow);
+  expect(slowFee).toBe(expectedFee);
+  await expect(
+    slow.getByText(SERVICE_FEE_PENDING_EN, { exact: true }),
+  ).toHaveCount(0);
+  await slow.close();
+});

@@ -483,3 +483,15 @@ describe("语言切换条：账号页入口（#1030）", () => {
     expect(html).not.toContain('href="/account"');
   });
 });
+
+// 水合标记（#3507）：data-hydrated 只在客户端 effect 里打（root.tsx 的
+// Layout），SSR 输出里不能有——标记在服务端就有，e2e 的 waitForHydration
+// 等它就失去意义。先断言 <html> 标签渲染了，否定断言才不因渲染失败空过。
+describe("水合标记：SSR 输出里没有 data-hydrated（#3507）", () => {
+  it("正常页面：<html> 不带 data-hydrated", () => {
+    const html = renderApp({ lang: "en", homePath: "/", loggedIn: true });
+
+    expect(html).toContain('<html lang="en">');
+    expect(html).not.toContain("data-hydrated");
+  });
+});

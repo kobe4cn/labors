@@ -102,6 +102,7 @@ import { Alert } from "../ui/alert";
 import { Button } from "../ui/button";
 import { Card, CardTitle } from "../ui/card";
 import { Field, Input, Select, Textarea } from "../ui/field";
+import { preHydrationValue } from "../ui/hydration";
 import { MoneyInput } from "../ui/money-input";
 import { PageHeader } from "../ui/page-header";
 import { PriceBreakdown } from "../ui/price-breakdown";
@@ -1043,11 +1044,26 @@ export default function RequesterNewJobPage() {
   // 汇总卡只是预览：客户端按所选 Category 的费率实时算（不从表单收 fee，
   // #305），服务端发布时按同一快照费率计费。Category 选中值也存 state：
   // 400 回填后保持用户选的那项。
-  const [price, setPrice] = useState(fieldValue("price"));
+  //
+  // 慢水合保留用户已选的值（#3507）：受控初值若直接用 fieldValue，慢网 /
+  // 慢机上用户在水合前选好的 Category、填的价格会在水合提交时被 React 改
+  // 回 prop（state 的空值）而悄悄清空。惰性初始化在 effect 之前跑，只有
+  // 这时 DOM 还是用户操作后的样子，preHydrationValue 从本页表单读回；服务
+  // 端渲染、客户端导航进来（其他页面也有 name="price"）等情况它自己回落
+  // fieldValue。date / start 等其他受控字段有同样的问题，不在本票范围。
+  const postJobForm = (): HTMLFormElement | null =>
+    typeof document === "undefined"
+      ? null
+      : document.querySelector('form[data-form="post-job"]');
+  const [price, setPrice] = useState(() =>
+    preHydrationValue(postJobForm(), "price", fieldValue("price")),
+  );
   // #982：invalidPrice / priceNotPositive 失焦后才提示，priceTouched 记录
   // 价格框是否失焦过（初值 / 400 回填都算未失焦，中间态不闪错）。
   const [priceTouched, setPriceTouched] = useState(false);
-  const [categoryId, setCategoryId] = useState(fieldValue("categoryId"));
+  const [categoryId, setCategoryId] = useState(() =>
+    preHydrationValue(postJobForm(), "categoryId", fieldValue("categoryId")),
+  );
   // 发布名义（#1434）：同 Category 一样存 state，400 回填后保持用户选的
   // 那项；初值走 fieldValue（edit 返回修改带回原选择）。loader 每次进页
   // 都下发完整列表，不记上次的选择（#1128 的代拍板）。
@@ -1255,6 +1271,10 @@ export default function RequesterNewJobPage() {
           汇总卡与提交按钮自然落在表单底部（pages/requester.md 第 2 节）。 */}
       <Form
         method="post"
+        // 本页专用标识（#3507）：preHydrationValue 惰性初始化时只在主表单
+        // 里按 name 找控件，不去确认步骤的表单（没有这些控件）或别的页面
+        // 翻同名控件。
+        data-form="post-job"
         className="grid items-start gap-6 lg:grid-cols-[minmax(0,640px)_20rem] lg:gap-8"
       >
         {/* 提交令牌（#1433）：只用 loader 本次的新令牌，不用 400 回填的
