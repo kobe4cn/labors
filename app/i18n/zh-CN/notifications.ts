@@ -88,7 +88,9 @@ const zhCN: Record<keyof typeof enNotifications, string> = {
   "notifications.event.credentialReviewedRejectedWithReason":
     "你的 Credential 已被驳回，理由：{reason}。请更新后重新提交。",
   "notifications.event.assignmentAbandoned": "工人已放弃承接的工单「{title}」，工单重新开放抢单。",
-  "notifications.event.assignmentAbandonedExpired": "工人在时间窗口开始后放弃了工单「{title}」，工单已过期，不会重新开放抢单。",
+  // 退款去向一句按 #3348 补充：不写金额（#27），Job 价格退、平台服务费不退（ADR 0004）。
+  "notifications.event.assignmentAbandonedExpired":
+    "工人在时间窗口开始后放弃了工单「{title}」，工单已过期，不会重新开放抢单。工单价格将原路退回，平台服务费不退。",
   // No-show 的两条通知（#2611）。No-show、Reliability 照 GLOSSARY 保留英文，
   // Worker 照译名表写「工人」；{points} 由渲染时替换。
   "notifications.event.assignmentNoShowWorker": "你在工单「{title}」上被判定 No-show，Reliability 扣 {points} 分。",
