@@ -6,6 +6,10 @@
  * 地址；送货类 Check-in（即取货）对比取货地址，完工对比送达地址。
  *
  * 判定（locationCheck）：
+ * - 定位先规范化到落库精度（4 位小数，#40 决定 2-A）再判定：工人端
+ *   提交前用浏览器原始坐标、服务端重算用落库坐标，精度不同会得出
+ *   相反结论（#3347，500 米边界「500 m away + Location Mismatch」），
+ *   统一以落库精度为准，对已落库坐标幂等；
  * - Job 存了精确坐标：haversine 精确距离，超过 500 米（500 米整不算）
  *   判 Location Mismatch；
  * - 没有精确坐标、suburb 查得到中心点：只给按中心点估算的距离，
@@ -18,10 +22,16 @@
  * 不回传坐标——坐标是隐私数据，不进日志和错误信息（ADR 0017）。
  */
 import { haversineKm, type LatLng } from "./geo";
+import { snapLatLng } from "./geo-fix";
 
 /** Location Mismatch 阈值（ADR 0017 / GLOSSARY）：超过才算，500 米整不算。 */
 export const LOCATION_MISMATCH_THRESHOLD_M = 500;
 
+/**
+ * exact 分支的 meters 是显示用整数米：落库精度坐标下算出的距离四舍
+ * 五入到米（#3347）。判 Mismatch 时至少是阈值 + 1——带标签时显示的
+ * 距离一定超过 500 米，不会出现「500 m away + Location Mismatch」。
+ */
 export type LocationCheck =
   | { kind: "exact"; meters: number; mismatch: boolean }
   | { kind: "estimate"; km: number }
@@ -83,6 +93,8 @@ export function locationCheckTarget(
 /**
  * 定位核对判定：有定位才谈距离（noLocation 优先）；有精确坐标给精确
  * 距离与 Mismatch 判定，否则退到中心点估算，两者都没有是 unknown。
+ * 距离与判定都用规范化到落库精度的定位（#3347）；meters 是显示整数
+ * 米，带 Mismatch 标签时至少 501。
  */
 export function locationCheck(
   target: LatLng | undefined,
@@ -90,16 +102,20 @@ export function locationCheck(
   fix: LatLng | undefined,
 ): LocationCheck {
   if (fix === undefined) return { kind: "noLocation" };
+  const snapped = snapLatLng(fix);
   if (target !== undefined) {
-    const meters = haversineKm(target, fix) * 1000;
+    const m = haversineKm(target, snapped) * 1000;
+    const mismatch = m > LOCATION_MISMATCH_THRESHOLD_M;
     return {
       kind: "exact",
-      meters,
-      mismatch: meters > LOCATION_MISMATCH_THRESHOLD_M,
+      meters: mismatch
+        ? Math.max(LOCATION_MISMATCH_THRESHOLD_M + 1, Math.round(m))
+        : Math.round(m),
+      mismatch,
     };
   }
   if (suburbCenter !== undefined) {
-    return { kind: "estimate", km: haversineKm(suburbCenter, fix) };
+    return { kind: "estimate", km: haversineKm(suburbCenter, snapped) };
   }
   return { kind: "unknown" };
 }
