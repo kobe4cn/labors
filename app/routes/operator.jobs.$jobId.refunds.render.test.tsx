@@ -1473,6 +1473,23 @@ describe("/operator/jobs/:jobId/refunds 渲染：线下转账登记区块（#305
     );
   });
 
+  it("手机卡片（#3345）：zh-CN 标签按中文显示（金额 / 备注 / 登记人 / 登记时间）", () => {
+    const html = renderToStaticMarkup(
+      <OfflineTransfersSection
+        rows={[OFFLINE_TRANSFER_ROW]}
+        lang="zh-CN"
+        saved={false}
+      />,
+    );
+    const list = cardListOf(html);
+    expect(dtCount(list, "金额")).toBe(1);
+    expect(dtCount(list, "备注")).toBe(1);
+    expect(dtCount(list, "登记人")).toBe(1);
+    expect(dtCount(list, "登记时间")).toBe(1);
+    // 转账日期做卡片标题右侧（不进 dt/dd）。
+    expect(list.match(/>2026-12-01</g)).toHaveLength(1);
+  });
+
   it("手机卡片（#3345）：银行流水号是无断点长串，span 带 break-all 可折行，不压住右侧转账日期", () => {
     const longReference = "GT-REF-1234567890ABCDEF1234567890ABCDEF";
     const html = renderToStaticMarkup(
