@@ -19,7 +19,7 @@ import {
 } from "../core/category";
 import { requireOperator } from "../auth/session.server";
 import { getServerRepository } from "../db/repository.server";
-import { categoryDisplayName, t, type Lang } from "../i18n";
+import { categoryDisplayName, t, type Lang, type MessageKey } from "../i18n";
 import { getLang } from "../i18n/lang.server";
 import { formatNzd } from "../i18n/money";
 import { formatServiceFeeRate } from "../i18n/service-fee-format";
@@ -45,6 +45,9 @@ type CategoryRow = {
    * 全局，与 feeFollowsGlobal 方向相反）。 */
   paymentFeeMode: "global" | "custom" | "off";
   evidenceType: string;
+  /** Completion evidence 的短标签（#3383）：完整标签在 evidenceType，
+   * 放单元格 title。 */
+  evidenceShort: string;
   priceGuide: string;
   status: string;
 };
@@ -75,6 +78,10 @@ export async function loader({ request }: Route.LoaderArgs) {
     ),
     paymentFeeMode: category.paymentFeeMode ?? "global",
     evidenceType: t(lang, `operator.evidence.${category.evidenceType}`),
+    evidenceShort: t(
+      lang,
+      `operator.categories.evidenceShort.${category.evidenceType}`,
+    ),
     priceGuide:
       category.priceGuide === undefined
         ? "—"
@@ -91,18 +98,43 @@ export function meta({ loaderData }: Route.MetaArgs) {
   return [{ title: t(loaderData.lang, "operator.categories.metaTitle") }];
 }
 
-/** 支付手续费单元格文本（#3046）：global 套「跟随全局（当前 …）」（同
- * Service Fee 列的写法），off 显示 notCharged，custom 显示自己的费率。 */
-function paymentFeeText(row: CategoryRow, lang: Lang): string {
-  if (row.paymentFeeMode === "global") {
-    return t(lang, "operator.categories.paymentFee.followsGlobal")
+/** 跟随全局的费率单元格（#3383 缩短显示）：只显示「Global · {rate}」让
+ * 1440 宽下不用横向滚动，title 放原来的整句「Follows global (currently
+ * {rate})」，完整说明不丢。t() 没有插值，{rate} 由 split/join 填（同
+ * operator.jobs.$jobId 的 {amount}）；fullKey 用各自列的 followsGlobal 键
+ * （中英文案当前相同，但键分开）。 */
+function followsGlobalFeeCell(
+  rate: string,
+  fullKey: MessageKey,
+  lang: Lang,
+): { text: string; title: string } {
+  return {
+    text: t(lang, "operator.categories.feeFollowsGlobalShort")
       .split("{rate}")
-      .join(row.paymentFee);
+      .join(rate),
+    title: t(lang, fullKey).split("{rate}").join(rate),
+  };
+}
+
+/** 支付手续费单元格（#3046）：global 套跟随全局（缩短显示，同 Service
+ * Fee 列），off 显示 notCharged，custom 显示自己的费率；后两种够短，
+ * 不需要 title。 */
+function paymentFeeCell(
+  row: CategoryRow,
+  lang: Lang,
+): { text: string; title: string | undefined } {
+  if (row.paymentFeeMode === "global") {
+    const { text, title } = followsGlobalFeeCell(
+      row.paymentFee,
+      "operator.categories.paymentFee.followsGlobal",
+      lang,
+    );
+    return { text, title };
   }
   if (row.paymentFeeMode === "off") {
-    return t(lang, "operator.feeRates.notCharged");
+    return { text: t(lang, "operator.feeRates.notCharged"), title: undefined };
   }
-  return row.paymentFee;
+  return { text: row.paymentFee, title: undefined };
 }
 
 export default function OperatorCategoriesPage() {
@@ -112,7 +144,14 @@ export default function OperatorCategoriesPage() {
     {
       key: "name",
       header: t(lang, "operator.categories.column.name"),
-      render: (row) => <span className="font-medium">{row.name}</span>,
+      // 分类名最多 2 行（#3383）：其余列都 nowrap，自动布局下名称列是
+      // 唯一能折行的列，1440 宽被压成 3～5 行；clamp 到 2 行守住上限，
+      // 完整名称放 title，编辑页仍可见全文。
+      render: (row) => (
+        <span className="font-medium line-clamp-2" title={row.name}>
+          {row.name}
+        </span>
+      ),
     },
     {
       key: "callOutFee",
@@ -136,35 +175,51 @@ export default function OperatorCategoriesPage() {
       key: "serviceFee",
       header: t(lang, "operator.categories.column.serviceFee"),
       align: "right",
-      render: (row) =>
-        // 跟随全局的显示「跟随全局（当前 …）」：全局当前生效值由 loader
-        // 下发，库里残留的列值不透出（#3028）。t() 没有插值，{rate} 由
-        // split/join 填（同 operator.jobs.$jobId 的 {amount}）。
-        row.feeFollowsGlobal ? (
-          <span className="whitespace-nowrap">
-            {t(lang, "operator.categories.serviceFee.followsGlobal")
-              .split("{rate}")
-              .join(row.serviceFee)}
+      render: (row) => {
+        // 跟随全局的显示短文案「Global · …」（#3383），整句放 title：
+        // 全局当前生效值由 loader 下发，库里残留的列值不透出（#3028）。
+        if (!row.feeFollowsGlobal) {
+          return <span className="whitespace-nowrap">{row.serviceFee}</span>;
+        }
+        const { text, title } = followsGlobalFeeCell(
+          row.serviceFee,
+          "operator.categories.serviceFee.followsGlobal",
+          lang,
+        );
+        return (
+          <span className="whitespace-nowrap" title={title}>
+            {text}
           </span>
-        ) : (
-          <span className="whitespace-nowrap">{row.serviceFee}</span>
-        ),
+        );
+      },
     },
     {
       key: "paymentFee",
       header: t(lang, "operator.categories.column.paymentFee"),
       align: "right",
-      render: (row) => (
+      render: (row) => {
         // 实际生效的支付手续费（#3046）：按模式显示（议题 sandcastle:decided
         // 评论）——只有 off 显示 notCharged，custom 设成 0/0 或全局本身 0/0
         // 时照常显示 0% + NZ$0.00；{rate} 由 split/join 填（t 没有插值）。
-        <span className="whitespace-nowrap">{paymentFeeText(row, lang)}</span>
-      ),
+        // global 的缩短显示与整句 title 同 Service Fee 列（#3383）。
+        const { text, title } = paymentFeeCell(row, lang);
+        return (
+          <span className="whitespace-nowrap" title={title}>
+            {text}
+          </span>
+        );
+      },
     },
     {
       key: "evidenceType",
       header: t(lang, "operator.categories.column.evidenceType"),
-      render: (row) => row.evidenceType,
+      // 短标签 + title 完整标签（#3383）：「Pickup + delivery photos」
+      // 这类完整标签在 1440 宽下折行。
+      render: (row) => (
+        <span className="whitespace-nowrap" title={row.evidenceType}>
+          {row.evidenceShort}
+        </span>
+      ),
     },
     {
       key: "priceGuide",

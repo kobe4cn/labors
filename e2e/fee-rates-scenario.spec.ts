@@ -487,13 +487,22 @@ test.describe.serial("全局费率排期与 Category 跟随全局（#2938）", (
     await expect(finance).toHaveURL(new RegExp(`${CATEGORIES}$`));
     await openCategories(finance);
     await expect(exteriorRow).toHaveCount(1);
+    // #3383 起单元格里只显示短文案「Global · …」，完整整句在 title。
     await expect(exteriorRow).toContainText(
+      `Global · ${INITIAL_SERVICE_FEE}`,
+    );
+    const exteriorFeeCell = exteriorRow
+      .locator("td")
+      .filter({ hasText: `Global · ${INITIAL_SERVICE_FEE}` });
+    await expect(exteriorFeeCell).toHaveCount(1);
+    await expect(exteriorFeeCell.locator("span")).toHaveAttribute(
+      "title",
       `Follows global (currently ${INITIAL_SERVICE_FEE})`,
     );
     const untouchedRow = categoryRow(finance, UNTOUCHED_NAME_EN);
     await expect(untouchedRow).toHaveCount(1);
     await expect(untouchedRow).toContainText(
-      `Follows global (currently ${INITIAL_SERVICE_FEE})`,
+      `Global · ${INITIAL_SERVICE_FEE}`,
     );
     await openCategoryEdit(finance);
     await expect(
@@ -561,11 +570,12 @@ test.describe.serial("全局费率排期与 Category 跟随全局（#2938）", (
         await fullPageScreenshot(page, categoryFile);
         await expectPngSize(categoryFile, device);
 
-        // Category 列表页（#3028）：跟随全局的行显示「Follows global
-        // (currently …)」，表格只在 DataTable 容器内横滚，页面不溢出。
+        // Category 列表页（#3028）：跟随全局的行显示短文案「Global · …」
+        //（#3383 起整句在 title），表格只在 DataTable 容器内横滚，页面
+        // 不溢出。
         await page.goto(CATEGORIES);
         await expect(categoryRow(page, UNTOUCHED_NAME_EN)).toContainText(
-          `Follows global (currently ${INITIAL_SERVICE_FEE})`,
+          `Global · ${INITIAL_SERVICE_FEE}`,
         );
         await expectNoHorizontalOverflow(page, device);
         const listFile = `test-results/category-list-3028-${device.key}.png`;
