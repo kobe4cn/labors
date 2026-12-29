@@ -386,6 +386,87 @@ describe("语言切换条：下拉手机宽度 16px（#2423）", () => {
   });
 });
 
+// 顶栏语言与正文同源（#3410）：客户端导航时 root loader 不重跑（没有
+// params 变化的 GET 导航），本标签页之外切换语言后，正文（外壳 / 叶子
+// loader 每次导航都重跑）已是新语言、顶栏不能停在旧值。Layout 改取
+// useMatches() 里最深一个带合法 lang 的路由数据，root?.lang 只作回落。
+// 子路由经 createRoutesStub 挂在 root 下，loaderData 两层各给一份。
+function renderWithChildRoute(
+  rootData: { lang: Lang; loggedIn: boolean },
+  childData: Record<string, unknown> | undefined,
+): string {
+  const Page = () => (
+    <Layout>
+      <App />
+    </Layout>
+  );
+  const Child = () => <main>worker</main>;
+  const Stub = createRoutesStub([
+    {
+      id: "root",
+      path: "/",
+      Component: Page,
+      children: [
+        { id: "worker", path: "worker/jobs/:jobId", Component: Child },
+      ],
+    },
+  ]);
+  return renderToStaticMarkup(
+    <Stub
+      initialEntries={["/worker/jobs/job-1"]}
+      hydrationData={{
+        loaderData: {
+          root: rootData,
+          ...(childData === undefined ? {} : { worker: childData }),
+        },
+      }}
+    />,
+  );
+}
+
+describe("顶栏语言与正文同源（#3410）", () => {
+  it("root 是 en、子路由数据带 lang=zh-CN 时：html lang、下拉选中项、账号入口都是 zh-CN", () => {
+    const html = renderWithChildRoute(
+      { lang: "en", loggedIn: true },
+      { lang: "zh-CN" },
+    );
+
+    expect(html).toContain('<html lang="zh-CN">');
+    // 下拉的两个选项逐个断言，只有 zh-CN 带 selected。
+    expect(langOptions(html)).toEqual([
+      { value: "en", selected: false, label: "English" },
+      { value: "zh-CN", selected: true, label: "中文" },
+    ]);
+    // 账号入口文字随语言（#1030）。
+    expect(html).toContain(">账号</a>");
+    expect(html).not.toContain(">Account</a>");
+  });
+
+  it("子路由数据不带 lang 时回落 root 的 lang（en）", () => {
+    const html = renderWithChildRoute(
+      { lang: "en", loggedIn: true },
+      { unreadCount: 3 },
+    );
+
+    expect(html).toContain('<html lang="en">');
+    expect(langOptions(html)).toEqual([
+      { value: "en", selected: true, label: "English" },
+      { value: "zh-CN", selected: false, label: "中文" },
+    ]);
+    expect(html).toContain(">Account</a>");
+  });
+
+  it("子路由数据的 lang 是白名单外的脏值（zh-TW）时不采用，回落 root 的 en", () => {
+    const html = renderWithChildRoute(
+      { lang: "en", loggedIn: true },
+      { lang: "zh-TW" },
+    );
+
+    expect(html).toContain('<html lang="en">');
+    expect(html).toContain(">Account</a>");
+  });
+});
+
 describe("语言切换条：账号页入口（#1030）", () => {
   it("已登录：出现指向 /account 的链接（每条文案只出现一次）", () => {
     const html = renderApp({ lang: "en", homePath: "/", loggedIn: true });

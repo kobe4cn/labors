@@ -1400,8 +1400,8 @@ test.describe.serial("主链路", () => {
     await expect(page.getByText("NZ$1,000,000.01")).toHaveCount(0);
 
     // 改成恰好等于上限：提示消失，汇总卡照常显示。没选 Category 时
-    // Service Fee 是 0（#305），Job 价格行与合计行金额相同，用 .first()
-    // 避免 strict mode 歧义。
+    // 合计行显示待计算文案（#3405），金额只在 Job 价格行；保留 .first()
+    // 防 strict mode 歧义。
     await price.fill("1000000");
     await expect(
       page.getByText("Enter a job price of NZ$1,000,000 or less."),
@@ -1479,6 +1479,15 @@ test.describe.serial("主链路", () => {
     await expect(category).toHaveValue("");
     await expect(options.nth(1)).toHaveText("Delivery / pickup");
 
+    // #3405（PAY-013，票面 Browser check）：价格 150、不选 Category：
+    // Service Fee 行与合计行都显示待计算文案，不出现 NZ$0.00 或只含 Job
+    // 价格的合计 NZ$150.00（Job 价格行本身仍是 NZ$150.00，只出现一次）。
+    const pending = "Calculated after choosing a Category";
+    await page.getByLabel("Job price").fill("150");
+    await expect(page.getByText(pending)).toHaveCount(2);
+    await expect(page.getByText("NZ$0.00")).toHaveCount(0);
+    await expect(page.getByText("NZ$150.00")).toHaveCount(1);
+
     // 选 Plumbing、价格 150：合计卡按生效的全局费率 5% + $0 实时算
     //（15000 × 5% = 750）；支付手续费按全局 2.7% + $0.30、基数价格 +
     // Service Fee（15750 × 2.7% = 425 + 30 = 455），合计 16205（#2993）。
@@ -1487,10 +1496,14 @@ test.describe.serial("主链路", () => {
     await expect(page.getByText("NZ$7.50")).toBeVisible();
     await expect(page.getByText("NZ$4.55")).toBeVisible();
     await expect(page.getByText("NZ$162.05")).toBeVisible();
+    await expect(page.getByText(pending)).toHaveCount(0);
 
-    // 切回 placeholder：没选 Category 时 fee 回落 0。
+    // 切回 placeholder：金额消失，回到待计算文案（#3405，不再回落 0）。
     await category.selectOption("");
     await expect(page.getByText("NZ$7.50")).toHaveCount(0);
+    await expect(page.getByText("NZ$162.05")).toHaveCount(0);
+    await expect(page.getByText(pending)).toHaveCount(2);
+    await expect(page.getByText("NZ$0.00")).toHaveCount(0);
   });
 
   // #362（票面 Browser check）：Category 取名换成集中回退
@@ -10054,6 +10067,27 @@ test.describe.serial("主链路", () => {
     expect(await page.content()).not.toContain(REQUESTER_PHONE);
   });
 
+  // #3358（#3299 拆分，抢单列表组织名改一条批量查询）：列表里同时有多个
+  // 不同 Organization 的单和个人单时，每张卡的名称对得上自己的 Organization
+  //（批量查回的 Map 不串号），个人单仍没有名称行。另造一个 Organization，
+  // 名字不是 #748 那个的子串，断言互不误中；单没人抢，一直留在列表里。
+  test("worker-1 可抢列表：多个 Organization 的单各显示自己的名称，个人单没有名称行（#3358）", async () => {
+    const second = await seedE2eOrganization("E2E Second Org Ltd");
+    const secondJob = await publishE2eJob(second.id, "E2E second org job");
+    const firstOrgName = "E2E Organization Ltd";
+
+    const page = workerPage!;
+    const secondCard = await gotoOpenJobCard(page, secondJob.id);
+    await expect(secondCard).toContainText("E2E second org job");
+    await expect(secondCard).toContainText("E2E Second Org Ltd");
+    await expect(secondCard).not.toContainText(firstOrgName);
+
+    const personalCard = await gotoOpenJobCard(page, jobId);
+    await expect(personalCard).toContainText("E2E main flow job");
+    await expect(personalCard).not.toContainText(firstOrgName);
+    await expect(personalCard).not.toContainText("E2E Second Org Ltd");
+  });
+
   // #985（#767 拆 1/3，票面 Browser check）：requester-1 是 Organization 的
   // admin Member，「我的工单」列表里也出现 Organization 名下的 Job，同一行
   // 标出 Organization 名；个人单那一行不标。夹具另造一个 Organization
@@ -10460,13 +10494,13 @@ test.describe.serial("主链路", () => {
           href: `/requester/jobs/${missingJobId}`,
         },
         {
-          en: `The Worker abandoned job "${jobTitle}" after the Time Window started. The job has expired and will not reopen for grabbing.`,
-          zh: `工人在时间窗口开始后放弃了工单「${jobTitle}」，工单已过期，不会重新开放抢单。`,
+          en: `The Worker abandoned job "${jobTitle}" after the Time Window started. The job has expired and will not reopen for grabbing. The Job price will be refunded to your original payment method; the Service Fee is not refunded.`,
+          zh: `工人在时间窗口开始后放弃了工单「${jobTitle}」，工单已过期，不会重新开放抢单。工单价格将原路退回，平台服务费不退。`,
           href: `/requester/jobs/${jobId}`,
         },
         {
-          en: `The Worker abandoned job "${missingJobId}" after the Time Window started. The job has expired and will not reopen for grabbing.`,
-          zh: `工人在时间窗口开始后放弃了工单「${missingJobId}」，工单已过期，不会重新开放抢单。`,
+          en: `The Worker abandoned job "${missingJobId}" after the Time Window started. The job has expired and will not reopen for grabbing. The Job price will be refunded to your original payment method; the Service Fee is not refunded.`,
+          zh: `工人在时间窗口开始后放弃了工单「${missingJobId}」，工单已过期，不会重新开放抢单。工单价格将原路退回，平台服务费不退。`,
           href: `/requester/jobs/${missingJobId}`,
         },
       ];
@@ -12621,16 +12655,21 @@ test.describe.serial("主链路", () => {
     );
     const row = page.locator("tbody tr").filter({ hasText: "Locksmith" });
     await expect(row).toHaveCount(1);
-    await expect(row).toContainText(
-      "Follows global (currently 2.7% + NZ$0.30)",
-    );
+    // #3383 起单元格里只显示短文案「Global · …」，完整整句在 title。
+    await expect(row).toContainText("Global · 2.7% + NZ$0.30");
+    await expect(
+      row.getByTitle("Follows global (currently 2.7% + NZ$0.30)"),
+    ).toHaveCount(1);
     await switchLang(page, "zh-CN", "/operator/categories");
     await expect(
       page.locator("thead th").filter({ hasText: "支付手续费" }),
     ).toHaveCount(1);
     const zhRow = page.locator("tbody tr").filter({ hasText: "开锁 / 换锁" });
     await expect(zhRow).toHaveCount(1);
-    await expect(zhRow).toContainText("跟随全局（当前 2.7% + NZ$0.30）");
+    await expect(zhRow).toContainText("全局 · 2.7% + NZ$0.30");
+    await expect(
+      zhRow.getByTitle("跟随全局（当前 2.7% + NZ$0.30）"),
+    ).toHaveCount(1);
     await switchLang(page, "en", "/operator/categories");
     await expect(page.locator("thead th").filter({ hasText: "Payment Fee" })).toHaveCount(1);
   });
@@ -15542,8 +15581,8 @@ test.describe.serial("主链路", () => {
     );
     expect(rows.map((r) => r.kind)).toEqual(["assignmentAbandonedExpired"]);
 
-    const en = `The Worker abandoned job "${title}" after the Time Window started. The job has expired and will not reopen for grabbing.`;
-    const zh = `工人在时间窗口开始后放弃了工单「${title}」，工单已过期，不会重新开放抢单。`;
+    const en = `The Worker abandoned job "${title}" after the Time Window started. The job has expired and will not reopen for grabbing. The Job price will be refunded to your original payment method; the Service Fee is not refunded.`;
+    const zh = `工人在时间窗口开始后放弃了工单「${title}」，工单已过期，不会重新开放抢单。工单价格将原路退回，平台服务费不退。`;
     const page = requesterPage!;
     try {
       await page.goto("/requester/notifications");
@@ -15582,6 +15621,16 @@ test.describe.serial("主链路", () => {
         has: page.getByRole("link", { name: title, exact: true }),
       });
       await expect(row.getByText("Expired", { exact: true })).toBeVisible();
+
+      // #3348 浏览器验收沉淀：点开后回到通知页，这一条已变为已读
+      //（按钮不再带 data-unread）。
+      await page.goto("/requester/notifications");
+      const notice = page
+        .locator("main li")
+        .filter({ hasText: en })
+        .getByRole("button");
+      await expect(notice).toBeVisible();
+      await expect(notice).not.toHaveAttribute("data-unread", "true");
     } finally {
       await pool.query(
         `update notifications set read_at = now() where id = any($1) and read_at is null`,
@@ -33539,6 +33588,39 @@ test.describe.serial("主链路", () => {
     await expect(statusOf("Guarantee payout")).toHaveText("Refund failed");
     expect(await ledgerTotalsRowCents(totals, "Refunded to requester")).toBe(0);
     expect(await ledgerTotalsRowCents(totals, "Refund failed")).toBe(5000);
+
+    // 3. #3403（请求级检查）：对账页 loader 按赔付分录的 jobId 批量查网关
+    //    退款结果与线下转账，把状态回调传给 reconcile 分出两列；本票页面
+    //    仍只显示原合计（两列由 #3404 接上）。库里此刻有新格式、退款
+    //    failed（一笔已登记线下转账、一笔未登记）的赔付分录，页面照常
+    //    200、Guarantee 组不标红、「Paid to requesters」仍等于库里
+    //    GUARANTEE → REQUESTER:* 合计（e2e 共用一个库，按库里实际分录算）。
+    const reconResponse = await finance.goto("/operator/reconciliation");
+    expect(reconResponse?.status()).toBe(200);
+    await expect(
+      finance.getByRole("heading", { level: 1, name: "Reconciliation" }),
+    ).toBeVisible();
+    const paidToRequesters = (await repo.listLedgerEntries())
+      .filter(
+        (entry) =>
+          entry.from === "GUARANTEE" && entry.to.startsWith("REQUESTER:"),
+      )
+      .reduce((sum, entry) => sum + entry.amount, 0);
+    const guaranteeCard = finance.locator("main div.rounded-card").filter({
+      has: finance.getByRole("heading", {
+        level: 2,
+        name: "Guarantee",
+        exact: true,
+      }),
+    });
+    await expect(guaranteeCard).toHaveCount(1);
+    await expect(guaranteeCard).not.toHaveClass(/border-destructive/);
+    const paidRow = guaranteeCard.locator("dl:not(ul.md\\:hidden dl)");
+    await expect(paidRow).toHaveCount(1);
+    await expect(paidRow.locator("dt")).toHaveText("Paid to requesters");
+    await expect(paidRow.locator("dd")).toHaveText(
+      formatNzd(paidToRequesters, "en"),
+    );
   });
 
   // #3104：Credential Types 新建 / 停用 / 启用、Open Phases 两种保存、

@@ -7,7 +7,10 @@
 // 反记、老批次、Guarantee 赔付、另派返修、核销、平台外收款都走一遍）
 // 四组差异都是 0；每组各一例不一致数据——只有本组有差异，其他组仍为 0；
 // Guarantee 组另附已赔付给发单方合计 paidToRequesters（Σ GUARANTEE →
-// `REQUESTER:*`，#3039）：有赔付、无赔付两种情况都断言；
+// `REQUESTER:*`，#3039）：有赔付、无赔付两种情况都断言；合计之内按单条
+// 赔付分录的退款状态分两列（refundedToRequesters / pendingToRequesters，
+// #3403）：已退成功（succeeded、线下转账已登记、存量分录）与处理中 /
+// 失败（failed、还没派发、差额记录）各有用例，两列之和恒等于合计；
 // 按 Worker 比较取账本和批次行两边 workerId 的并集，按 workerId 的码点
 // 顺序排、和 locale 无关（#1497）；Recovery 组逐个 Worker 标出
 // `RECOVERY:<w>` 余额为正的（overRecovered，#1497）——一个人的多扣抵掉
@@ -17,6 +20,12 @@
 import { describe, expect, it } from "vitest";
 
 import { balances, type LedgerEntry } from "./ledger";
+import { GUARANTEE_PAYOUT_MEMO_PREFIX, LEGACY_OPERATOR_MARKER } from "./guarantee-refund";
+import type {
+  GatewayRefundRecord,
+  GatewayRefundShortfallRecord,
+  GuaranteeOfflineTransfer,
+} from "./ports/ledger";
 import type {
   Payout,
   PayoutBatchLine,
@@ -24,7 +33,9 @@ import type {
   PayoutLineStatus,
 } from "./ports/payout";
 import { reconcile } from "./reconciliation";
-import type { Reconciliation, ReconRow } from "./reconciliation";
+import type { GuaranteeRefundOutcomes } from "../requester/guarantee-refund";
+import { guaranteePayoutStatusOf } from "../requester/guarantee-refund";
+import type { GuaranteePayoutStatus, Reconciliation, ReconRow } from "./reconciliation";
 import { EXTERNAL_RECEIPT_ACCOUNT, WRITEOFF_ACCOUNT } from "./recovery-actions";
 
 const NOW = new Date("2026-12-08T08:00:00.000Z");
@@ -66,7 +77,19 @@ function payout(id: string, lines: PayoutLine[]): Payout {
 const ZERO: ReconRow = { ledger: 0, expected: 0, diff: 0 };
 
 /** 对得上的 Guarantee 组（#3039）：余额对 0，没有已赔付给发单方的分录。 */
-const GUARANTEE_ZERO = { ...ZERO, paidToRequesters: 0 };
+const GUARANTEE_ZERO = {
+  ...ZERO,
+  paidToRequesters: 0,
+  refundedToRequesters: 0,
+  pendingToRequesters: 0,
+};
+
+/**
+ * 现有用例的退款状态回调（#3403 之前的口径）：一律返回 null——这些用例
+ * 的分录 memo 不是新格式（存量），状态本来就是 null，全部归「已退成功」。
+ * 按状态分列的用例各自绑定真实判断，见下面的 describe。
+ */
+const statusAllLegacy = (): GuaranteePayoutStatus => null;
 
 /** 对得上的 Recovery 组（多出四个分项；没有余额为正的 `RECOVERY:<w>`）。 */
 const RECOVERY_ZERO = {
@@ -95,7 +118,7 @@ const ALL_CLEAR: Reconciliation = {
 
 describe("reconcile（#1445：账本对 Payout 批次行）", () => {
   it("空输入（空账本、无批次行、无批次）：四组都是 0，不抛错", () => {
-    expect(reconcile([], [], [])).toEqual(ALL_CLEAR);
+    expect(reconcile([], [], [], [], statusAllLegacy)).toEqual(ALL_CLEAR);
   });
 
   it("PAYOUT_PENDING：按 Worker 逐个比，取账本和批次行两边 workerId 的并集、按 workerId 排序；只在一边出现的 Worker 也列出来", () => {
@@ -114,7 +137,7 @@ describe("reconcile（#1445：账本对 Payout 批次行）", () => {
       batchLine("w4", 1_000, "pending"),
     ];
 
-    const result = reconcile(entries, lines, []);
+    const result = reconcile(entries, lines, [], [], statusAllLegacy);
 
     expect(result.payoutPending).toEqual({
       total: { ledger: 12_000, expected: 11_000, diff: 1_000 },
@@ -152,7 +175,7 @@ describe("reconcile（#1445：账本对 Payout 批次行）", () => {
       batchLine("bob", 3_000, "pending"),
     ];
 
-    const result = reconcile(entries, lines, []);
+    const result = reconcile(entries, lines, [], [], statusAllLegacy);
 
     expect(result.payoutPending).toEqual({
       total: { ledger: 21_000, expected: 21_000, diff: 0 },
@@ -181,7 +204,7 @@ describe("reconcile（#1445：账本对 Payout 批次行）", () => {
       batchLine("w2", 4_000, "failed"),
     ];
 
-    const result = reconcile(entries, lines, []);
+    const result = reconcile(entries, lines, [], [], statusAllLegacy);
 
     expect(result.payoutPending).toEqual({ total: ZERO, byWorker: [] });
     expect(result.paidOut).toEqual({ ledger: 10_000, expected: 10_000, diff: 0 });
@@ -193,7 +216,7 @@ describe("reconcile（#1445：账本对 Payout 批次行）", () => {
     // 钱还停在 PAYABLE，没有记 PAYABLE → PAYOUT_PENDING
     const entries = [entry("SECURED:job-1", "PAYABLE:w1", 10_000)];
 
-    const result = reconcile(entries, [batchLine("w1", 10_000, "pending")], []);
+    const result = reconcile(entries, [batchLine("w1", 10_000, "pending")], [], [], statusAllLegacy);
 
     expect(result.payoutPending).toEqual({
       total: { ledger: 0, expected: 10_000, diff: -10_000 },
@@ -222,12 +245,12 @@ describe("reconcile（#1445：账本对 Payout 批次行）", () => {
       ]),
     ];
 
-    const result = reconcile(entries, lines, payouts);
+    const result = reconcile(entries, lines, payouts, [], statusAllLegacy);
 
     expect(result.paidOut).toEqual({ ledger: 16_000, expected: 16_000, diff: 0 });
     expect(result.payoutPending).toEqual({ total: ZERO, byWorker: [] });
     // 老批次数据里那笔 GUARANTEE → REQUESTER:r1 的 4_000 计进已赔付给发单方
-    expect(result.guarantee).toEqual({ ledger: 0, expected: 0, diff: 0, paidToRequesters: 4_000 });
+    expect(result.guarantee).toEqual({ ledger: 0, expected: 0, diff: 0, paidToRequesters: 4_000, refundedToRequesters: 4_000, pendingToRequesters: 0 });
     expect(result.recovery).toEqual({
       ledger: 4_000,
       expected: 4_000,
@@ -255,7 +278,7 @@ describe("reconcile（#1445：账本对 Payout 批次行）", () => {
       ]),
     ];
 
-    const result = reconcile(entries, lines, payouts);
+    const result = reconcile(entries, lines, payouts, [], statusAllLegacy);
 
     expect(result.paidOut).toEqual({ ledger: 17_000, expected: 17_000, diff: 0 });
     expect(result.payoutPending).toEqual({ total: ZERO, byWorker: [] });
@@ -266,7 +289,7 @@ describe("reconcile（#1445：账本对 Payout 批次行）", () => {
   it("不一致（PAIDOUT）：行登记了已转账、账本里却没记 PAIDOUT——本组有差异，其他组仍为 0", () => {
     const entries = [entry("SECURED:job-1", "PAYABLE:w1", 10_000)];
 
-    const result = reconcile(entries, [batchLine("w1", 10_000, "paid")], []);
+    const result = reconcile(entries, [batchLine("w1", 10_000, "paid")], [], [], statusAllLegacy);
 
     expect(result.paidOut).toEqual({ ledger: 0, expected: 10_000, diff: -10_000 });
     expect(result.payoutPending).toEqual({ total: ZERO, byWorker: [] });
@@ -280,7 +303,7 @@ describe("reconcile（#1445：账本对 Payout 批次行）", () => {
       payout("po-legacy", [{ workerId: "w1", amount: 6_000, reference: "ref-1" }]),
     ];
 
-    const result = reconcile(entries, [], payouts);
+    const result = reconcile(entries, [], payouts, [], statusAllLegacy);
 
     expect(result.paidOut).toEqual({ ledger: 7_000, expected: 6_000, diff: 1_000 });
     expect(result.payoutPending).toEqual({ total: ZERO, byWorker: [] });
@@ -303,13 +326,13 @@ describe("reconcile（#1445：账本对 Payout 批次行）", () => {
     ];
     const lines = [batchLine("w1", 7_000, "failed", 3_000)];
 
-    const result = reconcile(entries, lines, []);
+    const result = reconcile(entries, lines, [], [], statusAllLegacy);
 
     expect(result).toEqual({
       payoutPending: { total: ZERO, byWorker: [] },
       paidOut: ZERO,
       // 赔付给 r1 的 3_000 还没扣回：守恒式照旧对得上，合计里读得到这笔垫付
-      guarantee: { ledger: 0, expected: 0, diff: 0, paidToRequesters: 3_000 },
+      guarantee: { ledger: 0, expected: 0, diff: 0, paidToRequesters: 3_000, refundedToRequesters: 3_000, pendingToRequesters: 0 },
       recovery: {
         ledger: 3_000,
         expected: 3_000,
@@ -378,7 +401,7 @@ describe("reconcile（#1445：账本对 Payout 批次行）", () => {
       ]),
     ];
 
-    expect(reconcile(entries, lines, payouts)).toEqual({
+    expect(reconcile(entries, lines, payouts, [], statusAllLegacy)).toEqual({
       // 不传名单：空组
       missingBankAccount: MISSING_ZERO,
       // 只剩 w4 一行待转账；登记过结果的 Worker 余额为 0，不列
@@ -389,7 +412,7 @@ describe("reconcile（#1445：账本对 Payout 批次行）", () => {
       // paid 行 20_000 + 30_000 + 9_000，加老批次 7_000
       paidOut: { ledger: 66_000, expected: 66_000, diff: 0 },
       // 赔付给 r1、r2 的合计 42_000；另派返修走 GUARANTEE → PAYABLE:w5，不计
-      guarantee: { ledger: 0, expected: 0, diff: 0, paidToRequesters: 42_000 },
+      guarantee: { ledger: 0, expected: 0, diff: 0, paidToRequesters: 42_000, refundedToRequesters: 42_000, pendingToRequesters: 0 },
       // Guarantee 产生的 Recovery：w1 30_000 + w2 9_000 + w4 12_000
       recovery: {
         ledger: 51_000,
@@ -410,7 +433,7 @@ describe("reconcile（#1445：账本对 Payout 批次行）", () => {
   it("不一致（Guarantee）：赔付只记了 GUARANTEE 出账、没记配对的 Recovery——本组有差异，其他组仍为 0", () => {
     const entries = [entry("GUARANTEE", "REQUESTER:r1", 8_000)];
 
-    const result = reconcile(entries, [], []);
+    const result = reconcile(entries, [], [], [], statusAllLegacy);
 
     expect(result.guarantee).toEqual({
       ledger: -8_000,
@@ -418,6 +441,8 @@ describe("reconcile（#1445：账本对 Payout 批次行）", () => {
       diff: -8_000,
       // 赔付出账了就算：有差异也不影响这一合计
       paidToRequesters: 8_000,
+      refundedToRequesters: 8_000,
+      pendingToRequesters: 0,
     });
     expect(result.payoutPending).toEqual({ total: ZERO, byWorker: [] });
     expect(result.paidOut).toEqual(ZERO);
@@ -433,15 +458,15 @@ describe("reconcile（#1445：账本对 Payout 批次行）", () => {
       entry("RECOVERY:w1", "GUARANTEE", 3_000),
     ];
 
-    expect(reconcile(entries, [], []).guarantee).toEqual({ ...GUARANTEE_ZERO, paidToRequesters: 3_000 });
+    expect(reconcile(entries, [], [], [], statusAllLegacy).guarantee).toEqual({ ...GUARANTEE_ZERO, paidToRequesters: 3_000, refundedToRequesters: 3_000 });
   });
 
   it("不一致（Guarantee）：只记了 Recovery 记回 GUARANTEE、没有出账——本组有差异，其他组仍为 0", () => {
     const entries = [entry("RECOVERY:w1", "GUARANTEE", 8_000)];
 
-    const result = reconcile(entries, [], []);
+    const result = reconcile(entries, [], [], [], statusAllLegacy);
 
-    expect(result.guarantee).toEqual({ ledger: 8_000, expected: 0, diff: 8_000, paidToRequesters: 0 });
+    expect(result.guarantee).toEqual({ ledger: 8_000, expected: 0, diff: 8_000, paidToRequesters: 0, refundedToRequesters: 0, pendingToRequesters: 0 });
     expect(result.payoutPending).toEqual({ total: ZERO, byWorker: [] });
     expect(result.paidOut).toEqual(ZERO);
     // Recovery 组自己对得上：产生的 8_000 都还没扣回
@@ -465,7 +490,7 @@ describe("reconcile（#1445：账本对 Payout 批次行）", () => {
       entry("RECOVERY:w1", "FEE", 500),
     ];
 
-    const result = reconcile(entries, [], []);
+    const result = reconcile(entries, [], [], [], statusAllLegacy);
 
     expect(result.recovery).toEqual({
       ledger: 8_000,
@@ -479,14 +504,14 @@ describe("reconcile（#1445：账本对 Payout 批次行）", () => {
     });
     expect(result.payoutPending).toEqual({ total: ZERO, byWorker: [] });
     expect(result.paidOut).toEqual(ZERO);
-    expect(result.guarantee).toEqual({ ledger: 0, expected: 0, diff: 0, paidToRequesters: 8_000 });
+    expect(result.guarantee).toEqual({ ledger: 0, expected: 0, diff: 0, paidToRequesters: 8_000, refundedToRequesters: 8_000, pendingToRequesters: 0 });
   });
 
   it("不一致（Recovery）：核销的钱没有记进 Recovery 账户——本组有差异，其他组仍为 0", () => {
     // 核销专户出了 500，RECOVERY:<w> 却没有收到：未结没有相应减少
     const entries = [entry(WRITEOFF_ACCOUNT, "FEE", 500)];
 
-    const result = reconcile(entries, [], []);
+    const result = reconcile(entries, [], [], [], statusAllLegacy);
 
     expect(result.recovery).toEqual({
       ledger: 0,
@@ -512,7 +537,7 @@ describe("reconcile（#1445：账本对 Payout 批次行）", () => {
       entry("PAYABLE:w2", "RECOVERY:w2", 5_000),
     ];
 
-    const result = reconcile(entries, [], []);
+    const result = reconcile(entries, [], [], [], statusAllLegacy);
 
     expect(result.recovery).toEqual({
       ledger: 5_000,
@@ -527,7 +552,7 @@ describe("reconcile（#1445：账本对 Payout 批次行）", () => {
     });
     expect(result.payoutPending).toEqual({ total: ZERO, byWorker: [] });
     expect(result.paidOut).toEqual(ZERO);
-    expect(result.guarantee).toEqual({ ledger: 0, expected: 0, diff: 0, paidToRequesters: 5_000 });
+    expect(result.guarantee).toEqual({ ledger: 0, expected: 0, diff: 0, paidToRequesters: 5_000, refundedToRequesters: 5_000, pendingToRequesters: 0 });
   });
 
   it("Recovery：overRecovered 按同一种码点顺序排（和 locale 无关）；余额为负（还欠着）和余额为 0 的 Worker 不列", () => {
@@ -545,7 +570,7 @@ describe("reconcile（#1445：账本对 Payout 批次行）", () => {
       entry("RECOVERY:Alpha", "PAYABLE:Alpha", 2_000),
     ];
 
-    const result = reconcile(entries, [], []);
+    const result = reconcile(entries, [], [], [], statusAllLegacy);
 
     expect(result.recovery).toEqual({
       ledger: 8_000,
@@ -564,7 +589,209 @@ describe("reconcile（#1445：账本对 Payout 批次行）", () => {
     });
     expect(result.payoutPending).toEqual({ total: ZERO, byWorker: [] });
     expect(result.paidOut).toEqual(ZERO);
-    expect(result.guarantee).toEqual({ ledger: 0, expected: 0, diff: 0, paidToRequesters: 8_000 });
+    expect(result.guarantee).toEqual({ ledger: 0, expected: 0, diff: 0, paidToRequesters: 8_000, refundedToRequesters: 8_000, pendingToRequesters: 0 });
+  });
+});
+
+describe("reconcile：Guarantee 赔付按退款状态分两列（#3403）", () => {
+  // 空的网关结果与线下转账：派发器还没跑时的默认状态。
+  const EMPTY_OUTCOMES: GuaranteeRefundOutcomes = { refunds: [], shortfalls: [] };
+
+  // 新格式的 Guarantee 赔付分录（warranty-claim.ts 的写入口径）：状态按
+  // entry.id 对回网关记录；每条赔付配一条等额的 Recovery 记回，GUARANTEE
+  // 净额与 Recovery 守恒式照旧成立，别的组不受影响。
+  const payoutEntry = (id: string, amount = 10_000): LedgerEntry => ({
+    id,
+    at: NOW,
+    from: "GUARANTEE",
+    to: "REQUESTER:r1",
+    amount,
+    jobId: "job-1",
+    memo: GUARANTEE_PAYOUT_MEMO_PREFIX + "claim-1",
+  });
+  const paired = (payouts: LedgerEntry[]): LedgerEntry[] => [
+    ...payouts,
+    ...payouts.map((payout) => entry("RECOVERY:w1", "GUARANTEE", payout.amount)),
+  ];
+
+  // 与对账页同源的绑定：路由里就是
+  // (e) => guaranteePayoutStatusOf(e, outcomes, transfers)，这里也用真实
+  // 函数——另写一份回调，测试和实现就各说各话了。
+  const statusOf =
+    (
+      outcomes: GuaranteeRefundOutcomes = EMPTY_OUTCOMES,
+      transfers: readonly Pick<GuaranteeOfflineTransfer, "ledgerEntryId">[] = [],
+    ) =>
+    (e: LedgerEntry): GuaranteePayoutStatus =>
+      guaranteePayoutStatusOf(e, outcomes, transfers);
+
+  const refund = (
+    ledgerEntryId: string,
+    overrides?: Partial<Omit<GatewayRefundRecord, "ledgerEntryId">>,
+  ): GatewayRefundRecord => ({
+    ledgerEntryId,
+    jobId: "job-1",
+    paymentIntentId: "pi_1",
+    amount: 10_000,
+    reference: "re_1",
+    ...overrides,
+  });
+  const shortfall = (
+    ledgerEntryId: string,
+    overrides?: Partial<Omit<GatewayRefundShortfallRecord, "ledgerEntryId">>,
+  ): GatewayRefundShortfallRecord => ({
+    ledgerEntryId,
+    jobId: "job-1",
+    paymentIntentId: "pi_1",
+    entryAmount: 10_000,
+    refundedAmount: 0,
+    shortfall: 10_000,
+    ...overrides,
+  });
+
+  /** 逐用例断言两列之和恒等于 paidToRequesters（每条分录必落一边）。 */
+  const expectSumPaid = (guarantee: Reconciliation["guarantee"]) => {
+    expect(guarantee.refundedToRequesters + guarantee.pendingToRequesters).toBe(
+      guarantee.paidToRequesters,
+    );
+  };
+
+  it("网关退款 succeeded：已退成功", () => {
+    const result = reconcile(
+      paired([payoutEntry("e1")]),
+      [],
+      [],
+      [],
+      statusOf({ refunds: [refund("e1", { gatewayStatus: "succeeded" })], shortfalls: [] }),
+    );
+
+    expect(result.guarantee).toEqual({
+      ledger: 0,
+      expected: 0,
+      diff: 0,
+      paidToRequesters: 10_000,
+      refundedToRequesters: 10_000,
+      pendingToRequesters: 0,
+    });
+    expectSumPaid(result.guarantee);
+  });
+
+  it("网关退款 failed：处理中 / 失败；同一分录登记线下转账后移到已退成功，paidToRequesters 不变", () => {
+    const failed = {
+      refunds: [refund("e1", { gatewayStatus: "failed" })],
+      shortfalls: [],
+    };
+
+    const before = reconcile(paired([payoutEntry("e1")]), [], [], [], statusOf(failed));
+
+    expect(before.guarantee.pendingToRequesters).toBe(10_000);
+    expect(before.guarantee.refundedToRequesters).toBe(0);
+    expectSumPaid(before.guarantee);
+
+    // 登记后 listGatewayRefundOutcomes 仍会返回原 failed 记录（#3059）：
+    // 线下转账优先，整条移到已退成功，合计不动。
+    const after = reconcile(
+      paired([payoutEntry("e1")]),
+      [],
+      [],
+      [],
+      statusOf(failed, [{ ledgerEntryId: "e1" }]),
+    );
+
+    expect(after.guarantee.pendingToRequesters).toBe(0);
+    expect(after.guarantee.refundedToRequesters).toBe(10_000);
+    expect(after.guarantee.paidToRequesters).toBe(before.guarantee.paidToRequesters);
+    expectSumPaid(after.guarantee);
+  });
+
+  it("存量分录（memo 带「 by operator 」，#3035 之前）没有退款状态：归已退成功", () => {
+    const legacy: LedgerEntry = {
+      id: "legacy-1",
+      at: NOW,
+      from: "GUARANTEE",
+      to: "REQUESTER:r1",
+      amount: 7_000,
+      jobId: "job-1",
+      memo: GUARANTEE_PAYOUT_MEMO_PREFIX + "claim-old" + LEGACY_OPERATOR_MARKER + "operator-1",
+    };
+
+    const result = reconcile(
+      [legacy, entry("RECOVERY:w1", "GUARANTEE", 7_000)],
+      [],
+      [],
+      [],
+      statusOf(),
+    );
+
+    expect(result.guarantee).toEqual({
+      ledger: 0,
+      expected: 0,
+      diff: 0,
+      paidToRequesters: 7_000,
+      refundedToRequesters: 7_000,
+      pendingToRequesters: 0,
+    });
+    expectSumPaid(result.guarantee);
+  });
+
+  it("差额记录（shortfall）：整条分录金额计入处理中 / 失败，不按差额拆", () => {
+    const result = reconcile(
+      paired([payoutEntry("e1")]),
+      [],
+      [],
+      [],
+      statusOf({
+        refunds: [],
+        // 退出去 4_000、差额 6_000：这里按整条 10_000 计，已退成功不拆 4_000
+        shortfalls: [
+          shortfall("e1", { entryAmount: 10_000, refundedAmount: 4_000, shortfall: 6_000 }),
+        ],
+      }),
+    );
+
+    expect(result.guarantee.pendingToRequesters).toBe(10_000);
+    expect(result.guarantee.refundedToRequesters).toBe(0);
+    expectSumPaid(result.guarantee);
+  });
+
+  it("派发器还没跑（新格式分录没有网关记录）：处理中 / 失败", () => {
+    const result = reconcile(paired([payoutEntry("e1")]), [], [], [], statusOf());
+
+    expect(result.guarantee.pendingToRequesters).toBe(10_000);
+    expect(result.guarantee.refundedToRequesters).toBe(0);
+    expectSumPaid(result.guarantee);
+  });
+
+  it("多条分录两列并存：合计是各行之和，两列之和等于合计", () => {
+    const entries = [
+      payoutEntry("e1"), // succeeded → 已退成功
+      payoutEntry("e2", 2_500), // failed → 处理中 / 失败
+      payoutEntry("e3", 4_000), // 派发器还没跑 → 处理中 / 失败
+    ];
+
+    const result = reconcile(
+      paired(entries),
+      [],
+      [],
+      [],
+      statusOf({
+        refunds: [
+          refund("e1", { gatewayStatus: "succeeded" }),
+          refund("e2", { amount: 2_500, gatewayStatus: "failed" }),
+        ],
+        shortfalls: [],
+      }),
+    );
+
+    expect(result.guarantee).toEqual({
+      ledger: 0,
+      expected: 0,
+      diff: 0,
+      paidToRequesters: 16_500,
+      refundedToRequesters: 10_000,
+      pendingToRequesters: 6_500,
+    });
+    expectSumPaid(result.guarantee);
   });
 });
 
@@ -576,7 +803,7 @@ describe("reconcile：缺银行账户的待付（#1448）", () => {
   it("名单里、PAYABLE 余额 > 0 的 Worker 各一行：金额是 PAYABLE 余额，合计是各行之和；四组对账结果不受名单影响", () => {
     const entries = [payable("w1", 12_000), payable("w2", 7_500)];
 
-    const result = reconcile(entries, [], [], ["w2", "w1"]);
+    const result = reconcile(entries, [], [], ["w2", "w1"], statusAllLegacy);
 
     expect(result.missingBankAccount).toEqual({
       byWorker: [
@@ -598,7 +825,7 @@ describe("reconcile：缺银行账户的待付（#1448）", () => {
       entry("RECOVERY:w1", "GUARANTEE", 2_000),
     ];
 
-    const result = reconcile(entries, [], [], ["w1"]);
+    const result = reconcile(entries, [], [], ["w1"], statusAllLegacy);
 
     expect(result.missingBankAccount).toEqual({
       byWorker: [{ workerId: "w1", amount: 12_000 }],
@@ -615,7 +842,7 @@ describe("reconcile：缺银行账户的待付（#1448）", () => {
       payable("w1", 1_000),
     ];
 
-    const result = reconcile(entries, [], [], ["zero", "neg", "w1"]);
+    const result = reconcile(entries, [], [], ["zero", "neg", "w1"], statusAllLegacy);
 
     // 先确认过滤的对象确实有 PAYABLE 账户（否则「不列」空过）。
     expect(balances(entries).get("PAYABLE:zero")).toBe(0);
@@ -629,7 +856,7 @@ describe("reconcile：缺银行账户的待付（#1448）", () => {
   it("不在名单里的 Worker（有银行账户）不列，合计也不含他的应付", () => {
     const entries = [payable("w1", 12_000), payable("w2", 5_500)];
 
-    const result = reconcile(entries, [], [], ["w2"]);
+    const result = reconcile(entries, [], [], ["w2"], statusAllLegacy);
 
     expect(result.missingBankAccount).toEqual({
       byWorker: [{ workerId: "w2", amount: 5_500 }],
@@ -655,6 +882,7 @@ describe("reconcile：缺银行账户的待付（#1448）", () => {
       [],
       [],
       ["bob", "zoe", "ANDRÉ", "zoe", "élise", "Alpha", "Émile"],
+      statusAllLegacy,
     );
 
     expect(result.missingBankAccount).toEqual({
@@ -671,9 +899,10 @@ describe("reconcile：缺银行账户的待付（#1448）", () => {
   });
 
   it("不传名单：空组——有应付的 Worker 也不列，没有行、合计是 0", () => {
-    expect(reconcile([], [], []).missingBankAccount).toEqual(MISSING_ZERO);
+    expect(reconcile([], [], [], [], statusAllLegacy).missingBankAccount).toEqual(MISSING_ZERO);
     expect(
-      reconcile([payable("w1", 12_000)], [], []).missingBankAccount,
+      reconcile([payable("w1", 12_000)], [], [], [], statusAllLegacy)
+        .missingBankAccount,
     ).toEqual(MISSING_ZERO);
   });
 });

@@ -211,6 +211,9 @@ const zhCN: Record<keyof typeof enRequester, string> = {
   "requester.postJob.priceGuide.rangePrefix": "建议价格区间：",
   "requester.postJob.priceGuide.belowPrefix": "这一价格比建议区间下限低 ",
   "requester.postJob.priceGuide.belowSuffix": "%，仍可按此价格发布。",
+  // 费用预览未选 Category（#3405，PAY-013）：Service Fee 与合计行显示
+  // 待计算文案；Category 是保留英文词（terms.ts 的 ZH_CN_KEPT_ENGLISH）。
+  "requester.postJob.serviceFeePending": "选择 Category 后计算",
   // 发布确认步骤（#395）：汇总金额，价格偏低时二选一。
   "requester.postJob.review.title": "确认发布",
   "requester.postJob.review.belowTitle": "价格低于建议区间",
