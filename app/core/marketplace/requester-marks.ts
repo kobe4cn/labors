@@ -111,12 +111,32 @@ export interface RequesterMarkCommands {
     tierMemo?: TierMemo,
   ): Promise<OpenPhaseAccess>;
   /**
-   * 批量版（#2474）：一次取出这批 Job 的阶段记录（repo.listJobOpenPhases，
-   * #2077：查库次数是常数，不随开放单数增长），再逐张套用与
-   * openPhaseAccessFor 相同的判定（同一个 now、同一个 tierMemo，结果
+   * 列表批量判定的准备步骤（#3299）：读 listActiveOpenJobPhases(now)
+   * （仍生效的 open Job 阶段，一条查询），只在确实存在「now 处于
+   * Priority Window」的阶段时算一次 Tier（tierForWorkerOnce，共用
+   * tierMemo）。返回的三项交给逐张的 openPhaseAccess
+   *（../open-phase-access，纯函数）同步判定：没有阶段记录的单直接判
+   * open。与 accessFromPhase 等价——Tier 资格是 Worker 级的，整批共用
+   * 一次；openPhaseAccess 只在 Priority Window 分支读 tierAllowsPriority，
+   * 读法是 isFavorite || tierAllowsPriority。#3365 在只读快照事务里做
+   * 同步判定，依赖的就是这一步与纯函数的拆分。
+   */
+  prepareOpenPhaseAccess(
+    workerId: string,
+    tierMemo?: TierMemo,
+  ): Promise<{
+    now: Date;
+    phases: ReadonlyMap<string, JobOpenPhase>;
+    tierAllowsPriority: boolean;
+  }>;
+  /**
+   * 批量版（#2474，#3299 起走 prepareOpenPhaseAccess + 同步判定）：
+   * 阶段整批读一次（repo.listActiveOpenJobPhases，只取仍生效的，
+   * 查库次数是常数、不随开放单数增长；#2077 / #1101），Tier 整批至多
+   * 算一次，之后逐张用纯函数 openPhaseAccess 判定（同一个 now，结果
    * 与逐张调单张版一致）。marks 按 requesterId → 标记（调用方批量查好
-   * 传入；被 Block 的单在调用方就滤掉，不进 jobs、不查阶段）。没有阶段
-   * 记录的 Job 判 open，同样进返回的 Map（jobId → 结果）。
+   * 传入；被 Block 的单在调用方就滤掉，不进 jobs）。没有阶段记录的
+   * Job（含阶段已过期的）判 open，同样进返回的 Map（jobId → 结果）。
    */
   openPhaseAccessForJobs(
     jobs: readonly Job[],
@@ -159,6 +179,34 @@ export function createRequesterMarkCommands(
     });
   }
 
+  // 列表批量判定的准备步骤（#3299）：阶段 + Tier 一次配好，之后逐张
+  // 用 openPhaseAccess 同步判定。#3365 的只读快照事务复用这一步。
+  async function prepareOpenPhaseAccess(
+    workerId: string,
+    tierMemo?: TierMemo,
+  ): Promise<{
+    now: Date;
+    phases: ReadonlyMap<string, JobOpenPhase>;
+    tierAllowsPriority: boolean;
+  }> {
+    // 仍生效的阶段一条查出（#3299）：行数只随「正在阶段中」的单数
+    // 增长，不再把全部可见单的 id 放进 IN 列表。已过期的阶段不在
+    // 结果里，逐张判定时等价于没有记录（判 open）。
+    const now = ctx.clock.now();
+    const phases = await repo.listActiveOpenJobPhases(now);
+    // Tier 只在确实存在 Priority Window 中的阶段时算一次（整批共用，
+    // 省查口径同 accessFromPhase；tierMemo 照传，#1050）。
+    let tierAllowsPriority = false;
+    for (const phase of phases.values()) {
+      if (now >= phase.favoriteUntil && now < phase.priorityUntil) {
+        const { tier } = await tierForWorkerOnce(repo, workerId, now, tierMemo);
+        tierAllowsPriority = tier === "senior" || tier === "certified";
+        break;
+      }
+    }
+    return { now, phases, tierAllowsPriority };
+  }
+
   return {
     async markWorker(ownerId, workerId, kind) {
       await requireWorkerAccount(repo, workerId);
@@ -181,22 +229,22 @@ export function createRequesterMarkCommands(
       const phase = await repo.getJobOpenPhase(job.id);
       return accessFromPhase(phase, ctx.clock.now(), workerId, mark, tierMemo);
     },
+    prepareOpenPhaseAccess,
     async openPhaseAccessForJobs(jobs, workerId, marks, tierMemo) {
-      // 一次批量读阶段（#2077 端口、#1101：查库次数是常数，不随开放
-      // 单数增长），逐张套用同一个判定。
-      const phases = await repo.listJobOpenPhases(jobs.map((job) => job.id));
-      const now = ctx.clock.now();
+      // 准备一次（阶段 + Tier），逐张同步判定（#3299）：批量路径里不再
+      // 每张单一个 await，15–17ms 的逐张开销没有了。判定本体
+      // openPhaseAccess 是纯函数，与 accessFromPhase 等价（见
+      // prepareOpenPhaseAccess 的注释）。
+      const { now, phases, tierAllowsPriority } =
+        await prepareOpenPhaseAccess(workerId, tierMemo);
       const accesses = new Map<string, OpenPhaseAccess>();
       for (const job of jobs) {
         accesses.set(
           job.id,
-          await accessFromPhase(
-            phases.get(job.id),
-            now,
-            workerId,
-            marks.get(job.requesterId),
-            tierMemo,
-          ),
+          openPhaseAccess(phases.get(job.id), now, {
+            isFavorite: marks.get(job.requesterId) === "favorite",
+            tierAllowsPriority,
+          }),
         );
       }
       return accesses;

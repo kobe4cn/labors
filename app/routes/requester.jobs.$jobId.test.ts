@@ -65,6 +65,7 @@ import {
 } from "../core/warranty-claim";
 import { MAX_PHOTO_BYTES } from "../worker/evidence-form";
 import type { Route } from "./+types/requester.jobs.$jobId";
+import type { DistanceBand } from "../core/ports";
 import {
   controlChars,
   emptyAndLong,
@@ -1242,8 +1243,10 @@ describe("/requester/jobs/:jobId loader：付款回跳的自动等待（#1874）
     );
   }
 
-  /** 乱序用例（#1011 审查）的测试口：只改付款记录状态、不动 Job。写法
-   *  同 app/routes/requester.jobs.$jobId.pay.test.ts 的 PayRouteRepository。 */
+  /** 乱序用例（#1011 审查、#3406）的测试口：只改付款记录状态、不动
+   *  Job；deleteJobPayment 造「待付款但还没补 Payment Intent」的异常单。
+   *  写法同 app/routes/requester.jobs.$jobId.pay.test.ts 的
+   *  PayRouteRepository。 */
   class PaymentAheadRepository extends InMemoryRepository {
     async setJobPaymentStatus(
       jobId: string,
@@ -1253,6 +1256,10 @@ describe("/requester/jobs/:jobId loader：付款回跳的自动等待（#1874）
       if (payment !== undefined) {
         this.jobPayments.set(jobId, { ...payment, status });
       }
+    }
+
+    deleteJobPayment(jobId: string): void {
+      this.jobPayments.delete(jobId);
     }
   }
 
@@ -1317,7 +1324,7 @@ describe("/requester/jobs/:jobId loader：付款回跳的自动等待（#1874）
     expect(data.awaitingPaymentConfirmation).toBe(false);
   });
 
-  it("带 paid=1 但付款记录已 succeeded（乱序，#1011 审查）：false", async () => {
+  it("带 paid=1 但付款记录已 succeeded（webhook 未到的乱序，#3406）：true，进入确认中", async () => {
     const { requesterJobDetail, commitLogin } = await loadRoutes();
     const repo = new PaymentAheadRepository();
     workerRouteState.repo = repo;
@@ -1333,7 +1340,49 @@ describe("/requester/jobs/:jobId loader：付款回跳的自动等待（#1874）
       ),
     )) as { canPay: boolean; awaitingPaymentConfirmation: boolean };
 
-    // Job 还停在 pendingPayment（canPay true），但付款记录已推进：不等待。
+    // Job 还停在 pendingPayment（canPay true），付款记录已推进成
+    // succeeded：webhook 马上就到（#3406 推翻 #1011 审查的旧口径），
+    // 进入确认中让页面继续自动刷新，不露出 Pay now。
+    expect(data.canPay).toBe(true);
+    expect(data.awaitingPaymentConfirmation).toBe(true);
+  });
+
+  it("带 paid=1 但付款记录已 failed：false（Job 即将转 paymentFailed）", async () => {
+    const { requesterJobDetail, commitLogin } = await loadRoutes();
+    const repo = new PaymentAheadRepository();
+    workerRouteState.repo = repo;
+    const job = await seedAwaitingPayment();
+    await repo.setJobPaymentStatus(job.id, "failed");
+    const cookie = await commitLogin(new Request("http://x/"), "requester-1");
+
+    const data = (await requesterJobDetail.loader(
+      getDetailLoaderArgs(
+        job.id,
+        { Cookie: cookie },
+        `http://x/requester/jobs/${job.id}?paid=1`,
+      ),
+    )) as { canPay: boolean; awaitingPaymentConfirmation: boolean };
+
+    expect(data.canPay).toBe(true);
+    expect(data.awaitingPaymentConfirmation).toBe(false);
+  });
+
+  it("带 paid=1 但没有付款记录（待付款但还没补 Payment Intent 的异常单）：false", async () => {
+    const { requesterJobDetail, commitLogin } = await loadRoutes();
+    const repo = new PaymentAheadRepository();
+    workerRouteState.repo = repo;
+    const job = await seedAwaitingPayment();
+    repo.deleteJobPayment(job.id);
+    const cookie = await commitLogin(new Request("http://x/"), "requester-1");
+
+    const data = (await requesterJobDetail.loader(
+      getDetailLoaderArgs(
+        job.id,
+        { Cookie: cookie },
+        `http://x/requester/jobs/${job.id}?paid=1`,
+      ),
+    )) as { canPay: boolean; awaitingPaymentConfirmation: boolean };
+
     expect(data.canPay).toBe(true);
     expect(data.awaitingPaymentConfirmation).toBe(false);
   });
@@ -2475,12 +2524,16 @@ type AcceptanceData = {
   checkInLocation:
     | { lat: number; lng: number; accuracyM: number; capturedAt: string }
     | null;
-  // 定位核对行（#1901）：只有状态与取整后的数字。
+  // 定位核对行（#1901）：只有状态与取整后的数字。purged（#3325 第 7
+  // 项，4/4）是定位已清理、只剩距离档。
   checkInDistance:
     | { kind: "exact"; meters: number; mismatch: boolean }
     | { kind: "estimate"; km: number | "<1" }
     | { kind: "noLocation" }
-    | { kind: "unknown" };
+    | { kind: "unknown" }
+    | { kind: "purged"; band: DistanceBand };
+  /** 距离档（#3325 第 7 项，4/4）：定位已清理时水印用；没有值时无键。 */
+  checkInLocationBand?: DistanceBand;
   evidencePhotoSrcs: string[];
   /** 每张照片自己的拍摄时间（#412）：键是照片 src、值是 ISO 字符串；
    * 没有拍摄时间的照片（旧数据）没有键。 */
@@ -2493,7 +2546,9 @@ type AcceptanceData = {
     | { kind: "exact"; meters: number; mismatch: boolean }
     | { kind: "estimate"; km: number | "<1" }
     | { kind: "noLocation" }
-    | { kind: "unknown" };
+    | { kind: "unknown" }
+    | { kind: "purged"; band: DistanceBand };
+  evidenceLocationBand?: DistanceBand;
   payableCents: number;
 };
 
@@ -2798,12 +2853,14 @@ describe("/requester/jobs/:jobId loader：待验收数据（#239）", () => {
 
 /** loader 下发的已验收只读完工凭证（#2437）：照片 src 与定位的形状同
  * acceptance（GeoFix 已串行化、capturedAt 是 ISO 字符串）；没有验收卡
- * 的距离行、金额与表单字段。 */
+ * 的距离行、金额与表单字段。距离档（#3325 第 7 项，4/4）可选：定位已
+ * 清理时水印用。 */
 type CompletionEvidenceData = {
   beforePhotoSrcs: string[];
   checkInLocation:
     | { lat: number; lng: number; accuracyM: number; capturedAt: string }
     | null;
+  checkInLocationBand?: DistanceBand;
   evidencePhotoSrcs: string[];
   photoCapturedAt: Record<string, string>;
   noteText: string;
@@ -2811,6 +2868,7 @@ type CompletionEvidenceData = {
   evidenceLocation:
     | { lat: number; lng: number; accuracyM: number; capturedAt: string }
     | null;
+  evidenceLocationBand?: DistanceBand;
 };
 
 describe("/requester/jobs/:jobId loader：已验收的只读完工凭证（#2437）", () => {
@@ -2867,6 +2925,96 @@ describe("/requester/jobs/:jobId loader：已验收的只读完工凭证（#2437
     expect(json).not.toContain("Distance");
     expect(json).not.toContain("payableCents");
     expect(json).not.toContain("canReject");
+  });
+
+  // 定位按保留期清理（#3325 第 7 项，4/4）：坐标删了、距离档还在。
+  // 写入口径同 app/core/location-retention.ts（测试直接调 fake repo 的
+  // clearAssignmentLocations，1/4 的接口）。
+  it("accepted、定位已清理：completionEvidence 带距离档给水印用，仍不下发距离行数据（序列化不含 Distance）", async () => {
+    const { requesterJobDetail, commitLogin, marketplace } = await loadRoutes();
+    const { job, assignment } = await seedAcceptedJob(marketplace);
+    const cleared = await workerRouteState.repo!.clearAssignmentLocations(
+      [assignment.id],
+      new Map([
+        [assignment.id, { checkIn: "within500m", evidence: "beyond2km" }],
+      ]),
+    );
+    // 两组定位都确实清掉了（各记一档）。
+    expect(cleared).toBe(1);
+    const cookie = await commitLogin(new Request("http://x/"), "requester-1");
+
+    const result = (await requesterJobDetail.loader(
+      getDetailLoaderArgs(job.id, { Cookie: cookie }),
+    )) as {
+      acceptance: AcceptanceData | null;
+      completionEvidence: CompletionEvidenceData | null;
+    };
+
+    expect(result.acceptance).toBeNull();
+    const evidence = result.completionEvidence!;
+    // 距离档原样下发（枚举字符串，不含坐标）。
+    expect(evidence.checkInLocationBand).toBe("within500m");
+    expect(evidence.evidenceLocationBand).toBe("beyond2km");
+    // 坐标确实清了：定位串行化后没有值。
+    expect(evidence.checkInLocation).toBeUndefined();
+    expect(evidence.evidenceLocation).toBeUndefined();
+    // 只读块不下发距离行（ADR 0017）。键名是 LocationBand 不是
+    // DistanceBand——有意避开既有的「不含 Distance」红线断言（档位
+    // 是枚举、不是距离行数据）。
+    const json = JSON.stringify(result.completionEvidence);
+    expect(json).not.toContain("Distance");
+    expect(json).toContain("checkInLocationBand");
+    expect(json).toContain("evidenceLocationBand");
+  });
+
+  it("待验收、定位已清理：acceptance 两栏距离行是 purged（距离档）、带同源距离档；completionEvidence 为 null", async () => {
+    const { requesterJobDetail, commitLogin, marketplace } = await loadRoutes();
+    const { job, assignment } = await seedEvidenceSubmitted(marketplace);
+    await workerRouteState.repo!.clearAssignmentLocations(
+      [assignment.id],
+      new Map([
+        [assignment.id, { checkIn: "500mTo2km", evidence: "unavailable" }],
+      ]),
+    );
+    const cookie = await commitLogin(new Request("http://x/"), "requester-1");
+
+    const result = (await requesterJobDetail.loader(
+      getDetailLoaderArgs(job.id, { Cookie: cookie }),
+    )) as {
+      acceptance: AcceptanceData | null;
+      completionEvidence: CompletionEvidenceData | null;
+    };
+
+    expect(result.completionEvidence).toBeNull();
+    const acceptance = result.acceptance!;
+    // 两栏距离行都是 purged：只有距离档，没有距离数字与 Mismatch。
+    expect(acceptance.checkInDistance).toEqual({
+      kind: "purged",
+      band: "500mTo2km",
+    });
+    expect(acceptance.evidenceDistance).toEqual({
+      kind: "purged",
+      band: "unavailable",
+    });
+    // 距离档与距离行同源（水印显示同一段文案）。
+    expect(acceptance.checkInLocationBand).toBe("500mTo2km");
+    expect(acceptance.evidenceLocationBand).toBe("unavailable");
+    // 清理后 loader 里没有坐标可下发。
+    expect(acceptance.checkInLocation).toBeUndefined();
+    expect(acceptance.evidenceLocation).toBeUndefined();
+  });
+
+  it("accepted、未清理（对照）：completionEvidence 不带距离档键——没有值时不放键", async () => {
+    const { requesterJobDetail, commitLogin, marketplace } = await loadRoutes();
+    const { job } = await seedAcceptedJob(marketplace);
+    const cookie = await commitLogin(new Request("http://x/"), "requester-1");
+
+    const result = (await requesterJobDetail.loader(
+      getDetailLoaderArgs(job.id, { Cookie: cookie }),
+    )) as { completionEvidence: CompletionEvidenceData | null };
+
+    const json = JSON.stringify(result.completionEvidence);
+    expect(json).not.toContain("LocationBand");
   });
 
   it("evidenceSubmitted：completionEvidence 为 null，acceptance 照旧下发", async () => {

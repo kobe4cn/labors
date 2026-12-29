@@ -109,6 +109,10 @@ import { switchLang } from "./support/lang";
 import { login } from "./support/login";
 import { submitNativeForm } from "./support/native-form";
 import { clickNav } from "./support/navigation";
+import {
+  guaranteeColumnCents,
+  guaranteeReconCard,
+} from "./support/reconciliation";
 import { fullPageScreenshot } from "./support/screenshot";
 import { postStripeWebhookEvent } from "./support/stripe-webhook";
 import {
@@ -4088,6 +4092,97 @@ test.describe.serial("主链路", () => {
 
     // 收尾：Org 单已转 open，取消掉，不留在 Worker 的可抢列表里。
     await cancelE2eJob(demoOrg.id, orgJob.id);
+  });
+
+  // #3406（票面 Browser check）：个人待付款单付款成功回跳（?paid=1）、
+  // webhook 还没到时，标题旁状态签与提示条都是「Confirming payment」，
+  // 没有 Pay now；不刷新页面，webhook 到账后轮询把状态签换成「Waiting
+  // for a worker」、提示消失。不带 ?paid=1 打开同一张待付款单仍是
+  // 「Awaiting payment」和 Pay now。e2e 没有支付网关：单由
+  // saveJobAwaitingPayment 直接落成 pendingPayment，webhook 用测试进程直调
+  // confirmJobPayment 代替（同上面 #2809 的写法）。
+  test("详情页：付款回跳后状态签与提示显示「Confirming payment」，到账后免刷新变「Waiting for a worker」（#3406）", async () => {
+    const page = requesterPage!;
+    const preset = PRESET_CATEGORIES.find((c) => c.id === "general-repair");
+    if (!preset) {
+      throw new Error("PRESET_CATEGORIES 里没有 general-repair");
+    }
+    const start = new Date(Date.now() + 24 * 60 * 60 * 1000);
+    const title = "E2E payment return confirming job";
+    const job = await repo.saveJobAwaitingPayment(
+      {
+        requesterId: "requester-1",
+        title,
+        description: { text: "Awaiting payment.", lang: "en" },
+        price: assertCents(12_000),
+        timeWindow: {
+          start,
+          end: new Date(start.getTime() + 2 * 60 * 60 * 1000),
+        },
+        status: "open",
+        publishedAt: new Date(),
+        category: snapshotOf(preset),
+      },
+      { price: assertCents(12_000), fee: assertCents(600) },
+    );
+    const intentId = `pi_e2e_3406_${job.id}`;
+    await repo.setJobPaymentIntent(job.id, intentId);
+    const heading = page.getByRole("heading", { level: 1 });
+
+    // 不带 ?paid=1：状态签「Awaiting payment」，有 Pay now，没有确认中提示。
+    await page.goto(`/requester/jobs/${job.id}`);
+    await expect(heading).toContainText(title);
+    const awaitingBadge = heading.getByText("Awaiting payment", {
+      exact: true,
+    });
+    await expect(awaitingBadge).toHaveCount(1);
+    await expect(awaitingBadge).toBeVisible();
+    await expect(page.getByRole("link", { name: "Pay now" })).toHaveAttribute(
+      "href",
+      `/requester/jobs/${job.id}/pay`,
+    );
+    await expect(
+      page.getByRole("status").filter({ hasText: "Confirming payment" }),
+    ).toHaveCount(0);
+
+    // 付款回跳先到（付款记录 pending）：状态签与提示条都是「Confirming
+    // payment」，Pay now 收起。
+    await page.goto(`/requester/jobs/${job.id}?paid=1`);
+    const confirmingBadge = heading.getByText("Confirming payment", {
+      exact: true,
+    });
+    await expect(confirmingBadge).toHaveCount(1);
+    await expect(confirmingBadge).toBeVisible();
+    const confirmingNotice = page
+      .getByRole("status")
+      .filter({ hasText: "Confirming payment" });
+    await expect(confirmingNotice).toHaveCount(1);
+    await expect(confirmingNotice).toBeVisible();
+    await expect(page.getByRole("link", { name: "Pay now" })).toHaveCount(0);
+    await expect(awaitingBadge).toHaveCount(0);
+
+    // 不刷新：页面里留个标记，状态推进后标记还在就说明没有整页重载。
+    await page.evaluate(() => {
+      (window as unknown as { __e2e3406?: boolean }).__e2e3406 = true;
+    });
+    await marketplace().confirmJobPayment(job.id, intentId);
+    const waitingBadge = heading.getByText("Waiting for a worker", {
+      exact: true,
+    });
+    await expect(waitingBadge).toHaveCount(1);
+    await expect(waitingBadge).toBeVisible();
+    // 新状态签在且唯一之后再否定：确认中的状态签与提示都消失。
+    await expect(confirmingBadge).toHaveCount(0);
+    await expect(confirmingNotice).toHaveCount(0);
+    await expect(page.getByRole("link", { name: "Pay now" })).toHaveCount(0);
+    expect(
+      await page.evaluate(
+        () => (window as unknown as { __e2e3406?: boolean }).__e2e3406,
+      ),
+    ).toBe(true);
+
+    // 收尾：单已转 open，取消掉，不留在 Worker 的可抢列表里。
+    await cancelE2eJob("requester-1", job.id);
   });
 
   // #506：zh-CN 的金额与时间窗口按新西兰格式显示——年月日、24 小时制
@@ -16393,6 +16488,9 @@ test.describe.serial("主链路", () => {
     await expect(
       page.getByText("Location not provided", { exact: true }),
     ).toHaveCount(0);
+    // 定位没清理过（#3325 第 7 项，4/4）：水印仍是「未提供定位」（上面
+    // 已逐字断言），验收卡上不出现距离档或「定位已按保留期清理」。
+    await expect(page.getByText(/purged per retention policy/)).toHaveCount(0);
 
     // 验收区布局（#407）：sm（≥640）以上前后两栏并排——左栏开工前、
     // 右栏完工后，上边缘对齐；窄屏（390）时完工后一栏排到开工前下方。
@@ -16473,6 +16571,16 @@ test.describe.serial("主链路", () => {
     await expect(
       page.getByText(/ m away| km away|estimated by suburb/),
     ).toHaveCount(0);
+    // 只读块的照片水印与验收卡同一口径（#3325 第 7 项，4/4）：没清理过
+    // 的单仍是「拍摄时间 · Location not provided」，不出现距离档或「定位
+    // 已按保留期清理」。
+    const readonlyWatermarks = page.locator('main img[src^="/photos/"] + p');
+    await expect(readonlyWatermarks).toHaveCount(3);
+    await expect(readonlyWatermarks).toHaveText([
+      ...checkInTimes,
+      ...evidenceTimes,
+    ].map((at) => `${formatDateTime(at, "en")} · Location not provided`));
+    await expect(page.getByText(/purged per retention policy/)).toHaveCount(0);
     await expect(
       page.getByRole("button", { name: "Confirm acceptance" }),
     ).toHaveCount(0);
@@ -19384,12 +19492,14 @@ test.describe.serial("主链路", () => {
     }
     await expect(page.getByText("Difference found")).toHaveCount(0);
 
-    // #3039（票面 Browser check）：Guarantee 组在差异表下面多一行「Paid to
-    // requesters」，金额等于库里 GUARANTEE → REQUESTER:* 分录合计（#334
-    // 的夹具记过一条；e2e 共用一个库，前面的 spec 也可能记过，按库里实际
-    // 分录算，不写死）。这一行只是展示：组内差异仍是 0、卡片不标红（上面
-    // 的循环已断言没有「Difference found」，这里再断言卡片没有红边框）。
-    // 切到中文后同一行显示「已赔付给发单方」。
+    // #3335 之二（票面 Browser check）：Guarantee 组在差异表下面有两列
+    // 「Refunded / Processing or failed」（#3039 的已赔付合计按退款状态
+    // 拆开），两列之和等于库里 GUARANTEE → REQUESTER:* 分录合计（e2e 共用
+    // 一个库，前面的 spec 也可能记过，按库里实际分录算，不写死；#334 的
+    // 存量夹具与后面 #3058 的未登记 failed 都在里面，两列各自的绝对值
+    // 不写死）。这两行只是展示：组内差异仍是 0、卡片不标红（上面的循环
+    // 已断言没有「Difference found」，这里再断言卡片没有红边框）。切到
+    // 中文后同两行显示「已退成功 / 处理中 / 失败」。
     const paidToRequesters = (await repo.listLedgerEntries())
       .filter(
         (entry) =>
@@ -19402,25 +19512,20 @@ test.describe.serial("主链路", () => {
     await expect(
       guaranteeCard.getByRole("table").locator("tbody tr td").last(),
     ).toHaveText(formatNzd(0, "en"));
-    const paidRow = guaranteeCard.locator("dl:not(ul.md\\:hidden dl)");
-    await expect(paidRow).toHaveCount(1);
-    await expect(paidRow.locator("dt")).toHaveText("Paid to requesters");
-    await expect(paidRow.locator("dd")).toHaveText(
-      formatNzd(paidToRequesters, "en"),
-    );
+    const guaranteeEn = await guaranteeColumnCents(guaranteeCard, "en");
+    expect(guaranteeEn.refunded + guaranteeEn.pending).toBe(paidToRequesters);
+    // 原单行「Paid to requesters」不再出现（上面已断言卡唯一，#3335 之二）。
+    await expect(guaranteeCard.getByText("Paid to requesters")).toHaveCount(0);
     await switchLang(page, "zh-CN", "/operator/reconciliation");
-    const guaranteeCardZh = page.locator("main div.rounded-card").filter({
-      has: page.getByRole("heading", {
-        level: 2,
-        name: "Guarantee",
-        exact: true,
-      }),
-    });
-    await expect(guaranteeCardZh.locator("dl:not(ul.md\\:hidden dl) dt")).toHaveText("已赔付给发单方");
-    await expect(guaranteeCardZh.locator("dl:not(ul.md\\:hidden dl) dd")).toHaveText(
-      formatNzd(paidToRequesters, "zh-CN"),
-    );
+    const guaranteeCardZh = guaranteeReconCard(page);
+    await expect(guaranteeCardZh).toHaveCount(1);
     await expect(guaranteeCardZh).not.toHaveClass(/border-destructive/);
+    await expect(guaranteeCardZh.getByText("已赔付给发单方")).toHaveCount(0);
+    const guaranteeZh = await guaranteeColumnCents(guaranteeCardZh, "zh-CN");
+    expect(guaranteeZh.refunded + guaranteeZh.pending).toBe(paidToRequesters);
+    // 同一笔库，两种语言读到的两列一致。
+    expect(guaranteeZh.refunded).toBe(guaranteeEn.refunded);
+    expect(guaranteeZh.pending).toBe(guaranteeEn.pending);
     await switchLang(page, "en", "/operator/reconciliation");
     await expect(
       page.getByRole("heading", { level: 1, name: "Reconciliation" }),
@@ -33768,12 +33873,14 @@ test.describe.serial("主链路", () => {
     expect(await ledgerTotalsRowCents(totals, "Refunded to requester")).toBe(0);
     expect(await ledgerTotalsRowCents(totals, "Refund failed")).toBe(5000);
 
-    // 3. #3403（请求级检查）：对账页 loader 按赔付分录的 jobId 批量查网关
-    //    退款结果与线下转账，把状态回调传给 reconcile 分出两列；本票页面
-    //    仍只显示原合计（两列由 #3404 接上）。库里此刻有新格式、退款
-    //    failed（一笔已登记线下转账、一笔未登记）的赔付分录，页面照常
-    //    200、Guarantee 组不标红、「Paid to requesters」仍等于库里
-    //    GUARANTEE → REQUESTER:* 合计（e2e 共用一个库，按库里实际分录算）。
+    // 3. #3403 / #3404（请求级检查）：对账页 loader 按赔付分录的 jobId 批量
+    //    查网关退款结果与线下转账，把状态回调传给 reconcile 分出两列；页面
+    //    按 dt 显示「Refunded / Processing or failed」。库里此刻有新格式、
+    //    退款 failed（一笔已登记线下转账、一笔未登记）的赔付分录，页面照常
+    //    200、Guarantee 组不标红，两列之和仍等于库里 GUARANTEE →
+    //    REQUESTER:* 合计（e2e 共用一个库，按库里实际分录算；已登记的那笔
+    //    进 Refunded、未登记 failed 的进 Processing or failed，两列各自的
+    //    绝对值不写死——别的 spec 的存量分录也在里面）。
     const reconResponse = await finance.goto("/operator/reconciliation");
     expect(reconResponse?.status()).toBe(200);
     await expect(
@@ -33785,21 +33892,11 @@ test.describe.serial("主链路", () => {
           entry.from === "GUARANTEE" && entry.to.startsWith("REQUESTER:"),
       )
       .reduce((sum, entry) => sum + entry.amount, 0);
-    const guaranteeCard = finance.locator("main div.rounded-card").filter({
-      has: finance.getByRole("heading", {
-        level: 2,
-        name: "Guarantee",
-        exact: true,
-      }),
-    });
+    const guaranteeCard = guaranteeReconCard(finance);
     await expect(guaranteeCard).toHaveCount(1);
     await expect(guaranteeCard).not.toHaveClass(/border-destructive/);
-    const paidRow = guaranteeCard.locator("dl:not(ul.md\\:hidden dl)");
-    await expect(paidRow).toHaveCount(1);
-    await expect(paidRow.locator("dt")).toHaveText("Paid to requesters");
-    await expect(paidRow.locator("dd")).toHaveText(
-      formatNzd(paidToRequesters, "en"),
-    );
+    const columns = await guaranteeColumnCents(guaranteeCard, "en");
+    expect(columns.refunded + columns.pending).toBe(paidToRequesters);
   });
 
   // #3104：Credential Types 新建 / 停用 / 启用、Open Phases 两种保存、

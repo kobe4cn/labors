@@ -12,7 +12,8 @@
 //「Refunded NZ$100.00 under the Guarantee」和「Refunded to original
 // payment method」、通知列表恰好一条退款通知、点开落回详情；财务在该
 // Job 的 Funds ledger 看到「Guarantee payout」行 Refunded、Totals 计入
-// Refunded to requester，对账页「Paid to requesters」恰好多 NZ$100.00。
+// Refunded to requester，对账页 Guarantee 组「已退成功」（#3335 之二）
+// 恰好多 NZ$100.00。
 // 第二单验收后再跑一批：弹窗「Recovery deducted -NZ$60.00」（每次最多扣
 // 应付 50% 的上限），抽屉「Payout detail」本工人一行 Paid / Recovered 各
 // NZ$60.00，库里剩 NZ$40.00 未扣，对账页 Recovery 组差异 0。最后
@@ -20,8 +21,8 @@
 // 发单方详情页、通知列表、资金流水页，断言金额行不出视口宽度（写法同
 // refund-notification 的 DEVICES + takeShot）。
 //
-// 共享库不写死全库合计：对账页「Paid to requesters」按裁决前账本合计 +
-// NZ$100.00 断言；打款弹窗的 Workers / Payable / Recovery / 实付按
+// 共享库不写死全库合计：对账页按裁决前两列基线断言差值（这笔退款派发
+// 成功，落在「已退成功」，两列之和也按基线 + NZ$100.00 断言）；打款弹窗的 Workers / Payable / Recovery / 实付按
 // planPayout + splitPayoutPlan 对当前账本现算（弹窗与统计卡就是同一份算法），本工人一行
 // 再按已知金额断言（共享库里别人的应付与 Recovery 遗留只进合计，不影响
 // 本工人一行与对账差值）。
@@ -39,7 +40,7 @@ import type { Job } from "../app/core/ports";
 import { outstandingRecovery } from "../app/core/recovery";
 import { formatNzd } from "../app/i18n/money";
 import { cardOf, cell, rowsOf } from "./support/detail-rows";
-import { advanceRefundsWithInbox, repo } from "./support/db";
+import { advanceRefunds, advanceRefundsWithInbox, repo } from "./support/db";
 import {
   acceptAssignment,
   grabAndCheckIn,
@@ -52,6 +53,10 @@ import {
 import { pngSize } from "./support/job-map";
 import { login } from "./support/login";
 import { clickNav, forbidDirectNavigation } from "./support/navigation";
+import {
+  guaranteeColumnCents,
+  guaranteeReconCard,
+} from "./support/reconciliation";
 
 const DESKTOP = { width: 1280, height: 800 } as const;
 
@@ -247,8 +252,9 @@ function ledgerRowOfType(page: Page, type: string): Locator {
     .filter({ has: page.getByRole("cell", { name: type, exact: true }) });
 }
 
-/** GUARANTEE → REQUESTER:* 的全库合计（对账页「Paid to requesters」的
- *  口径，app/core/reconciliation.ts 按账户方向识别）。 */
+/** GUARANTEE → REQUESTER:* 的全库合计（对账页 Guarantee 两列之和的口径
+ *  ——已退成功 + 处理中 / 失败恒等于它（#3335 之二），
+ *  app/core/reconciliation.ts 按账户方向识别）。 */
 function paidToRequestersCents(entries: readonly LedgerEntry[]): number {
   return entries
     .filter(
@@ -322,7 +328,7 @@ async function expectConfirmDialog(
 }
 
 test(
-  "照 #3040 Scenario 从各角色导航入口走完 Guarantee 原路退回：普通运营提交 Refund NZ$100.00、财务确认、派发后发单方详情与通知、资金流水 Refunded、对账页已赔付合计多 NZ$100.00、第二单打款扣回 NZ$60.00、两机型截图金额行不出视口",
+  "照 #3040 Scenario 从各角色导航入口走完 Guarantee 原路退回：普通运营提交 Refund NZ$100.00、财务确认、派发后发单方详情与通知、资金流水 Refunded、对账页已退成功多 NZ$100.00（#3335 之二）、第二单打款扣回 NZ$60.00、两机型截图金额行不出视口",
   async ({ browser }, testInfo) => {
     test.setTimeout(600_000);
 
@@ -386,8 +392,19 @@ test(
       claim.id,
       DISPUTE_STATEMENT,
     );
-    // 裁决前的全库「Paid to requesters」合计（对账页差值的对照值）。
+    // 裁决前的全库两列之和（= 已赔付合计，对账页差值的对照值）与对账页
+    // 两列各自的基线（#3335 之二：赔付分录从入账起就算「处理中 / 失败」，
+    // 基线必须在裁决确认前读，否则看不到这笔的增量）。
+    // 读基线前先推进一次退款派发：共享库里前面用例（如 main-flow）留下的
+    // 未派发赔付分录会在本单派发时一起发出、把差值带偏，这里先清掉，基线
+    // 之后两列只因本单变动（#3335 之二）。
+    await advanceRefunds();
     const paidBefore = paidToRequestersCents(await repo.listLedgerEntries());
+    await openReconciliation(finance);
+    const reconBaseline = await guaranteeColumnCents(
+      guaranteeReconCard(finance),
+      "en",
+    );
     const evidenceUrl = `/operator/disputes/warranty/${claim.id}`;
 
     // ---- 普通运营：Dispute 列表 → 证据页提交 Refund NZ$100.00 →
@@ -517,20 +534,18 @@ test(
     await expect(refundedTotalRow).toHaveCount(1);
     await expect(refundedTotalRow.locator("dd")).toHaveText("NZ$100.00");
 
-    // ---- 财务：对账页 Guarantee 组「Paid to requesters」比裁决前恰好
-    //      多 NZ$100.00（全库合计不写死，按差值断言）。----
+    // ---- 财务：对账页 Guarantee 组（#3335 之二）：这笔退款派发成功，
+    //      「已退成功」比裁决前基线恰好多 NZ$100.00、「处理中 / 失败」
+    //      不变，两列之和 = 裁决前合计 + NZ$100.00（全库合计不写死，
+    //      按差值断言）。----
     await openReconciliation(finance);
-    const guaranteeCard = finance
-      .locator("main div.rounded-card")
-      .filter({
-        has: finance.getByRole("heading", { name: "Guarantee", exact: true }),
-      });
+    const guaranteeCard = guaranteeReconCard(finance);
     await expect(guaranteeCard).toHaveCount(1);
-    const paidRow = guaranteeCard.locator("dl:not(ul.md\\:hidden dl)");
-    await expect(paidRow).toHaveCount(1);
-    await expect(paidRow.locator("dt")).toHaveText("Paid to requesters");
-    await expect(paidRow.locator("dd")).toHaveText(
-      formatNzd(paidBefore + REFUND_CENTS, "en"),
+    const afterDispatch = await guaranteeColumnCents(guaranteeCard, "en");
+    expect(afterDispatch.refunded).toBe(reconBaseline.refunded + REFUND_CENTS);
+    expect(afterDispatch.pending).toBe(reconBaseline.pending);
+    expect(afterDispatch.refunded + afterDispatch.pending).toBe(
+      paidBefore + REFUND_CENTS,
     );
 
     // ---- 造数：第二单 NZ$120 走到验收（应付 +12000，未结 Recovery
@@ -620,10 +635,11 @@ test(
     await expect(
       recoveryCard.getByRole("table").locator("tbody tr td").last(),
     ).toHaveText(formatNzd(0, "en"));
-    // Guarantee 组的已赔付合计维持 +NZ$100.00。
-    await expect(
-      guaranteeCard.locator("dl:not(ul.md\\:hidden dl)").locator("dd"),
-    ).toHaveText(formatNzd(paidBefore + REFUND_CENTS, "en"));
+    // Guarantee 组两列（#3335 之二）维持派发后的读数：第二单打款只动
+    // PAYABLE / RECOVERY，不碰赔付分录。
+    const afterSecondPayout = await guaranteeColumnCents(guaranteeCard, "en");
+    expect(afterSecondPayout.refunded).toBe(afterDispatch.refunded);
+    expect(afterSecondPayout.pending).toBe(afterDispatch.pending);
 
     // ---- 两机型截图：发单方详情页、通知列表（发单方登录态）与资金
     //      流水页（财务登录态），金额行不出视口宽度。----

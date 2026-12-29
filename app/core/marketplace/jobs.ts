@@ -65,6 +65,7 @@ import {
   adminsOf,
   currentAssignmentForJob,
   noShowGraceFor,
+  paymentRecipientsFor,
   preconditionOf,
   recipientsFor,
 } from "./shared";
@@ -735,7 +736,8 @@ export interface JobCommands {
    * （pendingPayment → open）；settle 没够着（webhook 乱序，failed
    * 先到、Job 已是 paymentFailed）时把它转回 open、付款记录转
    * succeeded 并补记同样的三笔账（recoverFailedJobPayment），成功后
-   * 给 Requester 补发一条 jobPaymentSucceeded 通知（#858）。
+   * 给 Requester 补发一条 jobPaymentSucceeded 通知（#858）；企业单
+   * 该组织的全部管理员也各补发一条（paymentRecipientsFor，#3428）。
    *
    * charged（#1126，#523 决定 1 (c)）：webhook 事件带回的金额与币种，
    * 只在「传了 intent、付款记录存在、记录还没有 intent」时用——上面
@@ -833,8 +835,9 @@ export interface JobCommands {
    * orgId 是 Organization 的 id），不再收 jobPaymentFailed；不是管理员
    * 的经办 Member 仍收 jobPaymentFailed（他进不了付款方式页），经办人
    * 本人是管理员时只收 paymentVerificationRequired 一条。个人 Requester
-   * 没有管理员，仍只发本人一条 jobPaymentFailed。其他 reason 的收件人
-   * 与 kind 都不变。
+   * 没有管理员，仍只发本人一条 jobPaymentFailed。其他 reason（被拒、
+   * 网关出错）与不传 reason 时 kind 不变，收件人按 paymentRecipientsFor
+   *（#3428）：经办 Member 照收，企业单该组织的全部管理员也各收一条。
    *
    * charged（#1126）：webhook 事件带回的金额、币种与 Stripe Customer
    * （#1400），用法与口径同 confirmJobPayment——付款记录还没有 intent
@@ -2385,10 +2388,14 @@ export function createJobCommands(ctx: MarketplaceContext): JobCommands {
         return;
       }
       // 恢复成功：给 Requester 补发「支付已成功」（#858 的通知类型，
-      // 本方法是第一个发送点）。写法同 failJobPayment 的
-      // jobPaymentFailed：通知在结算落地之后发，每个收件人单独兜
-      // 住，日志只写 jobId 与错误名，不写个人数据。
-      for (const userId of await recipientsFor(ctx, job.requesterId, jobId)) {
+      // 本方法是第一个发送点）；企业单也发该组织全部管理员
+      //（paymentRecipientsFor，#3428）。通知在结算落地之后发，每个
+      // 收件人单独兜住，日志只写 jobId 与错误名，不写个人数据。
+      for (const userId of await paymentRecipientsFor(
+        ctx,
+        job.requesterId,
+        jobId,
+      )) {
         try {
           await notifier.publish(userId, {
             kind: "jobPaymentSucceeded",
@@ -2603,8 +2610,14 @@ export function createJobCommands(ctx: MarketplaceContext): JobCommands {
         return;
       }
       // 其他原因（被拒、网关出错）和不带 reason 的 webhook / 对账路径：
-      // 收件人与 kind 都不变。
-      for (const userId of recipients) {
+      // kind 不变，收件人按 paymentRecipientsFor——经办 Member 照收，
+      // 企业单该组织的全部管理员也各收一条（#3428）；requires_action
+      // 分支不在这里，管理员收的是 paymentVerificationRequired。
+      for (const userId of await paymentRecipientsFor(
+        ctx,
+        job.requesterId,
+        jobId,
+      )) {
         await publishNotification(userId, {
           kind: "jobPaymentFailed",
           jobId,
