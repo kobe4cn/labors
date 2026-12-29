@@ -144,6 +144,10 @@ function copyAssignment(assignment: Assignment): Assignment {
       ...(r.evidencePhotoRefs === undefined
         ? {}
         : { evidencePhotoRefs: [...r.evidencePhotoRefs] }),
+      // 打回时快照的那一版提交时刻（#3327）：旧数据没有时也不放键
+      ...(r.evidenceSubmittedAt === undefined
+        ? {}
+        : { evidenceSubmittedAt: new Date(r.evidenceSubmittedAt) }),
     })),
     disputedAt:
       assignment.disputedAt === undefined

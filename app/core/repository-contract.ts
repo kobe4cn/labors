@@ -4158,8 +4158,9 @@ export function repositoryContract(
             reason: { text: "Not clean enough", lang: "en" },
             photoRefs: ["photo-r1", "photo-r2"],
             rejectedAt: new Date("2026-01-05T12:05:00.000Z"),
-            // 打回时快照的完工照片 ref（#321）
+            // 打回时快照的完工照片 ref（#321）与那一版的提交时刻（#3327）
             evidencePhotoRefs: ["photo-1"],
+            evidenceSubmittedAt: new Date("2026-01-05T11:40:00.000Z"),
           },
           {
             reason: { text: "抽屉还卡着", lang: "zh" },
@@ -4179,6 +4180,8 @@ export function repositoryContract(
       // jsonb / 内存副本里的时间读回必须是 Date，不能是序列化后的字符串
       expect(read?.rejections[0]?.rejectedAt).toBeInstanceOf(Date);
       expect(read?.rejections[1]?.rejectedAt).toBeInstanceOf(Date);
+      // 打回时快照的那一版提交时刻（#3327）同样要转回 Date
+      expect(read?.rejections[0]?.evidenceSubmittedAt).toBeInstanceOf(Date);
       expect(read?.disputedAt).toBeInstanceOf(Date);
       expect(read?.reminderSentAt).toBeInstanceOf(Date);
 
@@ -4200,6 +4203,7 @@ export function repositoryContract(
             photoRefs: ["photo-r1", "photo-r2"],
             rejectedAt: new Date("2026-01-05T12:05:00.000Z"),
             evidencePhotoRefs: ["photo-1"],
+            evidenceSubmittedAt: new Date("2026-01-05T11:40:00.000Z"),
           },
           {
             reason: { text: "抽屉还卡着", lang: "zh" },
