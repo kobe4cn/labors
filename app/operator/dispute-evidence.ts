@@ -26,6 +26,7 @@ import type { Cents } from "../core/money";
 import type {
   Assignment,
   AssignmentStatus,
+  DistanceBand,
   GeoFix,
   LocalizedText,
   Repository,
@@ -234,7 +235,16 @@ export type LocationCheckView =
   | { kind: "exact"; meters: number; mismatch: boolean }
   | { kind: "estimate"; km: RoundedDistanceKm }
   | { kind: "noLocation" }
-  | { kind: "unknown" };
+  | { kind: "unknown" }
+  /**
+   * 定位已按保留期清理（#3325 第 7 项，3/4）：清理时保留了距离档
+   *（1/4，GLOSSARY：Data Retention）。有真实档位出 purgedBand（band
+   * 只放档位字符串，不放坐标、米数或对比点，ADR 0017）；清理时算不出
+   * 档位（suburb 估算或无对比点）unavailable 出 purged。坐标为 null 且
+   * 没有档位是 Worker 从未提供定位（noLocation），两者分开。
+   */
+  | { kind: "purgedBand"; band: Exclude<DistanceBand, "unavailable"> }
+  | { kind: "purged" };
 
 /**
  * 一个 phase 的定位核对（#1902）：fix 已过 mapPointOf（null 当没有定位，
@@ -250,7 +260,17 @@ export async function locationCheckView(
   job: LocationCheckJob,
   phase: LocationCheckPhase,
   fix: MapPoint | null,
+  band?: DistanceBand,
 ): Promise<LocationCheckView> {
+  // 清理过的定位（#3325 第 7 项）：坐标没了、距离档还在。没有 purgedAt
+  // 字段，fix 为 null 且带档位就算已清理；档位 undefined 是未清理或
+  // 这相本来就没定位，走下面 locationCheck 的 noLocation。fix 还在时
+  // 忽略档位（exact / estimate 照旧，清理只发生在 fix 为 null 之后）。
+  if (fix === null && band !== undefined) {
+    return band === "unavailable"
+      ? { kind: "purged" }
+      : { kind: "purgedBand", band };
+  }
   const { target, suburb, city } = locationCheckTarget(job, phase);
   let suburbCenter: LatLng | undefined;
   if (fix !== null && target === undefined) {
@@ -298,14 +318,17 @@ export interface DisputeEvidence {
   chat: ChatMessageView[];
   /**
    * Check-in 与完工时的设备定位（#1523）。没有定位、或定位已过保留期被
-   * 清空（#462）时为 null——页面显示「未提供定位」，不区分这两种。
+   * 清空（#462）时为 null——这两种在下面的核对结果里分开：清理过的带
+   * 距离档（#3325 第 7 项），Worker 从未提供的显示「未提供定位」。
    */
   checkInLocation: MapPoint | null;
   evidenceLocation: MapPoint | null;
   /**
    * Check-in 与完工的定位核对（#1902，ADR 0017）：与上面两个坐标点同源
    * （fix 取 mapPointOf 的值），对比点送货类完工是送达地址、其余是 Job
-   * 地址；只提示、不拦截。结果里没有坐标与原始浮点距离。
+   * 地址；只提示、不拦截。结果里没有坐标与原始浮点距离；已清理的相出
+   * purgedBand / purged（距离档在 1/4 落库，清理时算不出档位的是
+   * purged），fix 还在时仍是 exact / estimate。
    */
   checkInCheck: LocationCheckView;
   evidenceCheck: LocationCheckView;
@@ -440,12 +463,19 @@ export async function loadDisputeEvidence(
     // Check-in 定位独立于完工证据；完工定位是当前这一版完工证据带的。
     checkInLocation: checkInPoint,
     evidenceLocation: evidencePoint,
-    // 定位核对（#1902）复用上面 getJob 的结果，不新增查库。
-    checkInCheck: await locationCheckView(job ?? {}, "checkIn", checkInPoint),
+    // 定位核对（#1902）复用上面 getJob 的结果，不新增查库；距离档
+    //（#3325 第 7 项，1/4 清理时落库）让已清理的相出 purgedBand / purged。
+    checkInCheck: await locationCheckView(
+      job ?? {},
+      "checkIn",
+      checkInPoint,
+      assignment.checkInDistanceBand,
+    ),
     evidenceCheck: await locationCheckView(
       job ?? {},
       "evidence",
       evidencePoint,
+      assignment.evidenceDistanceBand,
     ),
   };
 }

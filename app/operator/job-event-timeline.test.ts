@@ -507,6 +507,76 @@ describe("jobEventTimeline 的验收与打回（R5-03，#3023）", () => {
     ]);
   });
 
+  // 多次提交标序号（#3422）：同一 Assignment 的提交（当前 evidence +
+  // 打回快照补出的历史提交）按提交时刻升序编 submissionNo 1..n，方便
+  // 运营看出是第几次；只提交一次不加序号，序号按 Assignment 编而不是
+  // 整张 Job 编。
+  it("同一 Assignment 两次提交按提交时刻编 submissionNo 1、2（#3422）", () => {
+    const T_SUBMIT_1 = new Date("2027-01-09T00:00:00Z");
+    const T_SUBMIT_2 = new Date("2027-01-10T00:00:00Z");
+    const T_REJECT = new Date("2027-01-09T06:00:00Z");
+    const events = timeline({}, [
+      assignment({
+        id: "a-1",
+        status: "evidenceSubmitted",
+        evidence: evidence(T_SUBMIT_2),
+        rejections: [
+          {
+            reason: { text: "Hedge uneven", lang: "en" },
+            photoRefs: ["rejection-1"],
+            rejectedAt: T_REJECT,
+            evidenceSubmittedAt: T_SUBMIT_1,
+          },
+        ],
+      }),
+    ]);
+    // 历史行（快照）是第 1 次、当前提交是第 2 次：toEqual 全字段比对，
+    // submissionNo 缺失或编错都会红。
+    expect(events.filter((event) => event.kind === "evidence")).toEqual([
+      { at: T_SUBMIT_1, kind: "evidence", workerId: "worker-1", submissionNo: 1 },
+      { at: T_SUBMIT_2, kind: "evidence", workerId: "worker-1", submissionNo: 2 },
+    ]);
+  });
+
+  it("单次提交的 Assignment 不带 submissionNo（#3422）", () => {
+    const T_SUBMIT = new Date("2027-01-09T00:00:00Z");
+    const events = timeline({}, [
+      assignment({
+        id: "a-1",
+        status: "evidenceSubmitted",
+        evidence: evidence(T_SUBMIT),
+      }),
+    ]);
+    expect(events.filter((event) => event.kind === "evidence")).toEqual([
+      { at: T_SUBMIT, kind: "evidence", workerId: "worker-1" },
+    ]);
+  });
+
+  it("两个 Assignment 各提交一次：各编各的，都不带 submissionNo（#3422）", () => {
+    const T_SUBMIT_1 = new Date("2027-01-09T00:00:00Z");
+    const T_SUBMIT_2 = new Date("2027-01-11T00:00:00Z");
+    const events = timeline({ reopenedAt: T_REOPEN }, [
+      assignment({
+        id: "a-1",
+        status: "withdrawn",
+        abandonedAt: T_ABANDON,
+        evidence: evidence(T_SUBMIT_1),
+      }),
+      assignment({
+        id: "a-2",
+        workerId: "worker-2",
+        grabbedAt: T_GRAB_2,
+        status: "evidenceSubmitted",
+        evidence: evidence(T_SUBMIT_2),
+      }),
+    ]);
+    // 第二个 Worker 的第一次提交仍是第 1 次：序号不跨 Assignment 累计。
+    expect(events.filter((event) => event.kind === "evidence")).toEqual([
+      { at: T_SUBMIT_1, kind: "evidence", workerId: "worker-1" },
+      { at: T_SUBMIT_2, kind: "evidence", workerId: "worker-2" },
+    ]);
+  });
+
   it("重新放出：操作人取发布人（publishedBy 优先，普通单回落 requesterId）", () => {
     const org = timeline({ reopenedAt: T_REOPEN, publishedBy: "member-9" }, []);
     expect(org).toEqual([

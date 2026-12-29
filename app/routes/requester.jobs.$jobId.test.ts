@@ -14316,6 +14316,9 @@ type LoaderClaim = {
 type LoaderWarranty = {
   endsOnText: string;
   canRaise: boolean;
+  /** Guarantee 已赔满（#3320）：canRaise false 时按它区分「额度用尽」
+   *  与「质保期已结束」两种文案。 */
+  guaranteeExhausted: boolean;
   claims: LoaderClaim[];
 };
 
@@ -14509,6 +14512,8 @@ describe("/requester/jobs/:jobId action：发起 Warranty Claim（#1542）", () 
       "canRaise",
       "claims",
       "endsOnText",
+      // #3320：额度用尽标记，canRaise false 时区分两种文案。
+      "guaranteeExhausted",
     ]);
     // #1978 起每张 Claim 还带 dispute（这条没有 Dispute，null）和
     // canRaiseDispute（open 不在可争议的状态，false）。
@@ -14848,6 +14853,59 @@ describe("/requester/jobs/:jobId action：发起 Warranty Claim（#1542）", () 
     const afterCancel = await loadWarranty(requesterJobDetail, job.id, cookie);
     expect(afterCancel).toMatchObject({ canRaise: true });
     expect(afterCancel!.claims.map((c) => c.status)).toEqual(["refused"]);
+  });
+
+  // Guarantee 额度（#3320）：该 Job 已赔合计 = Worker 到手价时额度用尽，
+  // canRaise false、guaranteeExhausted true；只赔一部分时表单照旧。
+  it("loader：Guarantee 已赔满时 canRaise false、guaranteeExhausted true；赔一部分时仍是 true（#3320）", async () => {
+    const { requesterJobDetail, marketplace, warrantyClaims, commitLogin } =
+      await loadRoutes();
+    // 赔满：refused 的 Claim 平台 Guarantee 按上限全额赔付（Job 价格
+    // 120.00，种子没有 Variation，Worker 到手价 = 120.00）。
+    const full = await seedAcceptedJob(marketplace);
+    const fullClaim = await warrantyClaims.raise("requester-1", full.assignment.id, {
+      text: DESCRIPTION,
+      lang: "en",
+    });
+    await warrantyClaims.refuse("worker-1", fullClaim.id);
+    await warrantyClaims.guarantee("operator-1", fullClaim.id, "120.00");
+    const cookie = await commitLogin(new Request("http://x/"), "requester-1");
+
+    const exhausted = await loadWarranty(requesterJobDetail, full.job.id, cookie);
+    expect(exhausted).toMatchObject({
+      canRaise: false,
+      guaranteeExhausted: true,
+    });
+
+    // 只赔一部分（50.00）：额度还有剩，canRaise 仍是 true。
+    const partial = await seedAcceptedJob(marketplace);
+    const partialClaim = await warrantyClaims.raise(
+      "requester-1",
+      partial.assignment.id,
+      { text: DESCRIPTION, lang: "en" },
+    );
+    await warrantyClaims.refuse("worker-1", partialClaim.id);
+    await warrantyClaims.guarantee("operator-1", partialClaim.id, "50.00");
+
+    const remaining = await loadWarranty(requesterJobDetail, partial.job.id, cookie);
+    expect(remaining).toMatchObject({
+      canRaise: true,
+      guaranteeExhausted: false,
+    });
+
+    // 质保期已过（30 天质保，推 31 天后重新登录）：赔满的单也不标额度
+    // 用尽，页面仍显示「质保期已结束」。
+    vi.useFakeTimers({ toFake: ["Date"] });
+    try {
+      workerRouteState.clock!.advance(31 * 24 * 3600_000);
+      vi.setSystemTime(workerRouteState.clock!.now());
+      const later = await commitLogin(new Request("http://x/"), "requester-1");
+      expect(
+        await loadWarranty(requesterJobDetail, full.job.id, later),
+      ).toMatchObject({ canRaise: false, guaranteeExhausted: false });
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it("loader：另派返修确认完成（closed）后 canRaise true（#1699）", async () => {

@@ -113,7 +113,16 @@ type VariationRefundMoney = {
 export type OperatorJobEvent =
   | { at: Date; kind: "grab"; workerId: string; autoGrab?: boolean }
   | { at: Date; kind: "checkIn"; workerId: string; location?: LocationCheckView }
-  | { at: Date; kind: "evidence"; workerId: string; location?: LocationCheckView }
+  | {
+      at: Date;
+      kind: "evidence";
+      workerId: string;
+      location?: LocationCheckView;
+      /** 同一 Assignment 的第几次提交（#3422）：提交多于一次时按提交
+       * 时刻带 1..n；单次提交（含旧数据打回没有快照、只剩当前一行）
+       * 不带这个字段。序号按 Assignment 编，不跨 Assignment 累计。 */
+      submissionNo?: number;
+    }
   | {
       at: Date;
       kind: "rejected";
@@ -281,10 +290,12 @@ function cancelRefundEntries(
  * 取消行的网关退款状态（#3327，LEDG-005）：对取消涉及的退款分录逐条调
  * refundStatusFor（资金流水同一函数、同一口径），已退 / 失败 / 处理中
  * 三项分别求和后归并——有失败也有已退是部分失败；只有失败是全部失败；
- * 没有失败还有处理中是处理中；其余按已退。线下转账登记（#3058）把失败
- * 金额挪进已退、failedCents 归 0，这里自然算成已退，与资金流水的
- * 「退款失败合计」不含它同口径。没传读数（旧调用 / 不查网关的测试）
- * 三项全 0、按已退。
+ * 没有失败还有处理中是处理中；其余按已退。线下转账登记（#3058）的金额
+ * 单独记在 refundStatusFor 的 offlineTransferCents，不进 refundedCents /
+ * failedCents / processingCents 任一项（登记那笔分录三项全 0），于是三
+ * 项都不计时按「已退」归、取消行显示的金额来自 refundCents（分录合计）
+ * ——与资金流水把登记视作已退同口径。没传读数（旧调用 / 不查网关的
+ * 测试）三项全 0、按已退。
  */
 function cancelRefundState(
   jobId: string,
@@ -581,8 +592,13 @@ export function jobEventTimeline(
         ...(views?.checkIn !== undefined ? { location: views.checkIn } : {}),
       });
     }
+    // 完工凭证行（#3422）：当前提交与打回快照补出的历史提交先收进局部
+    // 数组，多于一行时按提交时刻升序编 submissionNo 1..n 再推进 events
+    //（打回返工后运营能看出是第几次提交）；只有一行不加序号。序号按
+    // Assignment 编——第二个 Worker 的第一次提交仍是第 1 次。
+    const evidenceRows: Extract<OperatorJobEvent, { kind: "evidence" }>[] = [];
     if (a.evidence !== undefined) {
-      events.push({
+      evidenceRows.push({
         at: a.evidence.submittedAt,
         kind: "evidence",
         workerId: a.workerId,
@@ -592,8 +608,8 @@ export function jobEventTimeline(
     // 历史提交（#3327）：重交会整个覆盖 evidence，被覆盖的那几版提交
     // 时刻在打回快照里（evidenceSubmittedAt）。每条带快照的打回补一行
     // 完工凭证（不带定位——快照里只有时刻），与最后一次提交同刻的
-    // 不重复出行；旧数据没有快照（已被覆盖的时刻补不回），只出当前
-    // 一行。
+    // 不重复出行；旧数据没有快照（已被覆盖的时刻补不回），只剩当前
+    // 一行、不加序号。
     for (const rejection of a.rejections) {
       if (
         rejection.evidenceSubmittedAt === undefined ||
@@ -602,11 +618,20 @@ export function jobEventTimeline(
       ) {
         continue;
       }
-      events.push({
+      evidenceRows.push({
         at: rejection.evidenceSubmittedAt,
         kind: "evidence",
         workerId: a.workerId,
       });
+    }
+    if (evidenceRows.length > 1) {
+      // 同刻的脏数据靠 Array.prototype.sort 的稳定性保持原有先后。
+      evidenceRows.sort((x, y) => x.at.getTime() - y.at.getTime());
+      for (const [index, row] of evidenceRows.entries()) {
+        events.push({ ...row, submissionNo: index + 1 });
+      }
+    } else {
+      events.push(...evidenceRows);
     }
     // 打回（R5-03）：每次打回各一行，时刻取 rejectedAt；相关人是发单方
     //（#3327：打回是发单方的动作，不是 Worker——与验收行同口径，

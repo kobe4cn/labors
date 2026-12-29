@@ -313,6 +313,9 @@ type RejectionView = {
 type WarrantyView = {
   endsOnText: string;
   canRaise: boolean;
+  /** Guarantee 已赔满（#3320）：canRaise false 时按它区分「额度用尽」
+   *  与「质保期已结束」两种文案。 */
+  guaranteeExhausted: boolean;
   claims: {
     id: string;
     descriptionText: string;
@@ -4077,7 +4080,7 @@ describe("/requester/jobs/:jobId 渲染：待补付（#2124，en）", () => {
     );
   });
 
-  it("409 提示在待补付区块之外：这笔已转 applied（pendingTopUp null）时提示仍可见（#2353）", () => {
+  it("409 提示在价格卡内、待补付区块下方：这笔已转 applied（pendingTopUp null）时提示仍可见（#2353）", () => {
     const html = renderDetail(
       { ...DETAIL, jobPriceCents: 13000 },
       "en",
@@ -4090,13 +4093,17 @@ describe("/requester/jobs/:jobId 渲染：待补付（#2124，en）", () => {
       priceRows(card).filter(([label]) => label === "Top-up pending"),
     ).toHaveLength(0);
     expect(textsOf(html, "button")).not.toContain("Abandon top-up");
-    // 提示仍然可见。
+    // 提示仍然可见：整页只有这一条，且在价格卡片段里（价格卡内、
+    // 待补付区块下方——区块不渲染时提示仍在卡内，#3320 对齐规格描述）。
     expect(alertTexts(html)).toEqual([
+      "This top-up has already been paid, so it can no longer be abandoned",
+    ]);
+    expect(alertTexts(card)).toEqual([
       "This top-up has already been paid, so it can no longer be abandoned",
     ]);
   });
 
-  it("409 abandonFirst 提示在待补付区块之外：pendingTopUp null 时提示仍可见（#2353）", () => {
+  it("409 abandonFirst 提示在价格卡内、待补付区块下方：pendingTopUp null 时提示仍可见（#2353）", () => {
     const html = renderDetail(
       { ...DETAIL, jobPriceCents: 13000 },
       "en",
@@ -4109,8 +4116,12 @@ describe("/requester/jobs/:jobId 渲染：待补付（#2124，en）", () => {
       priceRows(card).filter(([label]) => label === "Top-up pending"),
     ).toHaveLength(0);
     expect(textsOf(html, "button")).not.toContain("Abandon top-up");
-    // 提示仍然可见。
+    // 提示仍然可见：整页只有这一条，且在价格卡片段里（价格卡内、
+    // 待补付区块下方——区块不渲染时提示仍在卡内，#3320 对齐规格描述）。
     expect(alertTexts(html)).toEqual([
+      "There is a stale top-up pending; abandon it before changing the price again",
+    ]);
+    expect(alertTexts(card)).toEqual([
       "There is a stale top-up pending; abandon it before changing the price again",
     ]);
   });
@@ -7577,6 +7588,7 @@ const WARRANTY_ENDS_ON = "9 Feb 2027";
 const WARRANTY_IN_PERIOD: WarrantyView = {
   endsOnText: WARRANTY_ENDS_ON,
   canRaise: true,
+  guaranteeExhausted: false,
   claims: [],
 };
 const RAISED_AT = "10 Jan 2027, 8:00 am";
@@ -7584,6 +7596,7 @@ const CLAIM_TEXT = "Tap in the kitchen is still dripping";
 const RAISED_CLAIM: WarrantyView = {
   endsOnText: WARRANTY_ENDS_ON,
   canRaise: false,
+  guaranteeExhausted: false,
   claims: [
     {
       id: "claim-1",
@@ -7616,6 +7629,7 @@ const CLOSED_CLAIM: WarrantyView["claims"][number] = {
 const CLAIM_HISTORY: WarrantyView = {
   endsOnText: WARRANTY_ENDS_ON,
   canRaise: false,
+  guaranteeExhausted: false,
   claims: [RAISED_CLAIM.claims[0]!, CLOSED_CLAIM],
 };
 
@@ -8180,6 +8194,67 @@ describe("/requester/jobs/:jobId 渲染：质保卡（#1542，en）", () => {
     expect(paragraphsStartingWith(cards[0]!, "Requested on ")).toHaveLength(1);
     expect(textsOf(cards[0]!, "p")).not.toContain(
       "The warranty period has ended.",
+    );
+  });
+
+  // Guarantee 额度用尽（#3320）：仍在质保期内但额度已赔满，发起表单
+  // 换成说明原因的文案（testid 只标这一种），「已结束」不出现。
+  it("guaranteeExhausted true 且 canRaise false（#3320）：没有发起表单，出现额度用尽文案与 testid，不出「已结束」", () => {
+    const html = renderDetail({
+      ...DETAIL,
+      status: "accepted" as BadgeStatus,
+      warranty: {
+        ...WARRANTY_IN_PERIOD,
+        canRaise: false,
+        guaranteeExhausted: true,
+        claims: [],
+      },
+    });
+
+    // 卡唯一（否定断言的前提），表单不出现。
+    const cards = warrantyCards(html, "Warranty");
+    expect(cards).toHaveLength(1);
+    expect(hasClaimForm(html)).toBe(false);
+    // 额度用尽的文案按 testid 定位、整句相等（#1101：按元素断言；撇号
+    // 在 HTML 里被转义，还原后再比，写法同 alertTexts）。
+    expect(
+      (html.match(/data-testid="requester-warranty-guarantee-exhausted"/g) ?? [])
+        .length,
+    ).toBe(1);
+    const notes = textsOf(cards[0]!, "p").map((text) =>
+      text.replaceAll("&#x27;", "'"),
+    );
+    expect(notes).toContain(
+      "This job's Guarantee allowance is used up, so no new Warranty Claim can be requested.",
+    );
+    expect(notes).not.toContain("The warranty period has ended.");
+  });
+
+  // 对照（#3320）：canRaise false 但额度没用完（质保期已过）仍是原文案，
+  // testid 不出现——锁住 testid 只标额度用尽这一种。
+  it("canRaise false 且 guaranteeExhausted false：仍是「已结束」文案，额度用尽 testid 不出现", () => {
+    const html = renderDetail({
+      ...DETAIL,
+      status: "accepted" as BadgeStatus,
+      warranty: {
+        ...WARRANTY_IN_PERIOD,
+        canRaise: false,
+        guaranteeExhausted: false,
+        claims: [],
+      },
+    });
+
+    const cards = warrantyCards(html, "Warranty");
+    expect(cards).toHaveLength(1);
+    expect(hasClaimForm(html)).toBe(false);
+    expect(textsOf(cards[0]!, "p")).toContain(
+      "The warranty period has ended.",
+    );
+    expect(
+      html.match(/data-testid="requester-warranty-guarantee-exhausted"/g),
+    ).toBeNull();
+    expect(textsOf(cards[0]!, "p")).not.toContain(
+      "Guarantee allowance is used up",
     );
   });
 
