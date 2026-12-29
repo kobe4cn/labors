@@ -1433,11 +1433,16 @@ test.describe.serial("主链路", () => {
   test("发布页：改价后服务端旧价格错误消失（#984）", async () => {
     const page = requesterPage!;
     await page.goto("/requester/jobs/new");
+    // networkidle 等 JS 加载完、水合结束（#3391）：goto 只等 load，水合
+    // 前选的值会被受控 select 重置成空。
+    await page.waitForLoadState("networkidle");
     // 填齐价格外的必填字段（时间窗用 loader 的默认值），价格填 0。选
     // plumbing（非送货类）避免送货字段组的 label 干扰。
     await page.getByLabel("Job title").fill("Price error e2e");
     await page.getByLabel("Description").fill("Fill everything except price.");
     await page.getByLabel("Category").selectOption("plumbing");
+    // 选完断言值（#3461）：水合把值重置成空时当场红。
+    await expect(page.getByLabel("Category")).toHaveValue("plumbing");
     await page.getByLabel("Street address").fill("1 Main St");
     await page.getByLabel("Suburb").fill("Ōtāhuhu");
     await page.getByLabel("City").fill("Auckland");
@@ -1475,6 +1480,9 @@ test.describe.serial("主链路", () => {
   test("发布页：Category 下拉与按所选费率的合计卡预览（#305）", async () => {
     const page = requesterPage!;
     await page.goto("/requester/jobs/new");
+    // networkidle 等 JS 加载完、水合结束（#3391）：goto 只等 load，水合
+    // 前选的值会被受控 select 重置成空。
+    await page.waitForLoadState("networkidle");
 
     // 下拉：空值 placeholder + 15 个预置项，第一项 Delivery / pickup
     //（option 不是 input，首项空值改看 select 自身的值）。
@@ -1497,6 +1505,8 @@ test.describe.serial("主链路", () => {
     //（15000 × 5% = 750）；支付手续费按全局 2.7% + $0.30、基数价格 +
     // Service Fee（15750 × 2.7% = 425 + 30 = 455），合计 16205（#2993）。
     await category.selectOption("plumbing");
+    // 选完断言值（#3461）：水合把值重置成空时当场红，不等合计卡金额。
+    await expect(category).toHaveValue("plumbing");
     await page.getByLabel("Job price").fill("150");
     await expect(page.getByText("NZ$7.50")).toBeVisible();
     await expect(page.getByText("NZ$4.55")).toBeVisible();
@@ -1505,6 +1515,7 @@ test.describe.serial("主链路", () => {
 
     // 切回 placeholder：金额消失，回到待计算文案（#3405，不再回落 0）。
     await category.selectOption("");
+    await expect(category).toHaveValue("");
     await expect(page.getByText("NZ$7.50")).toHaveCount(0);
     await expect(page.getByText("NZ$162.05")).toHaveCount(0);
     await expect(page.getByText(pending)).toHaveCount(2);
@@ -1632,9 +1643,13 @@ test.describe.serial("主链路", () => {
   test("发布页：选 Delivery 出现送货字段与地址小标题，改选 Plumbing 消失（#598）", async () => {
     const page = requesterPage!;
     await page.goto("/requester/jobs/new");
+    // networkidle 等 JS 加载完、水合结束（#3391）：goto 只等 load，水合
+    // 前选的值会被受控 select 重置成空；选完各断言一次值（#3461）兜底。
+    await page.waitForLoadState("networkidle");
 
     const category = page.getByLabel("Category");
     await category.selectOption("delivery");
+    await expect(category).toHaveValue("delivery");
     await expect(page.getByText("Pickup address", { exact: true })).toBeVisible();
     await expect(page.getByText("Drop-off address")).toBeVisible();
     for (const label of [
@@ -1651,6 +1666,7 @@ test.describe.serial("主链路", () => {
 
     // 改选 Plumbing：字段组与两个小标题都消失，取货地址四字段照常。
     await category.selectOption("plumbing");
+    await expect(category).toHaveValue("plumbing");
     await expect(page.getByText("Pickup address", { exact: true })).toHaveCount(0);
     await expect(page.getByText("Drop-off address")).toHaveCount(0);
     for (const name of [
@@ -1681,7 +1697,11 @@ test.describe.serial("主链路", () => {
 
     // zh-CN：小标题与送货字段是中文（下拉 label 也换了，改按 name 选）。
     await switchLang(page, "zh-CN", "/requester/jobs/new");
+    await page.waitForLoadState("networkidle");
     await page.locator('select[name="categoryId"]').selectOption("delivery");
+    await expect(page.locator('select[name="categoryId"]')).toHaveValue(
+      "delivery",
+    );
     await expect(page.getByText("取货地址")).toBeVisible();
     await expect(page.getByText("送达地址")).toBeVisible();
     await expect(page.getByLabel("提货单号")).toBeVisible();
@@ -1721,6 +1741,9 @@ test.describe.serial("主链路", () => {
       } else {
         await switchLang(page, "zh-CN", "/requester/jobs/new");
         await expect(page.getByText("时间与地点")).toBeVisible();
+        // en 分支的 goto 已带 networkidle；zh-CN 走 switchLang（只等
+        // load），这里补等水合（#3391）。
+        await page.waitForLoadState("networkidle");
       }
       const pickup = page.getByRole("combobox", {
         name: c.pickup,
@@ -1729,6 +1752,10 @@ test.describe.serial("主链路", () => {
       await expect(pickup).toHaveAccessibleDescription(c.help);
 
       await page.locator('select[name="categoryId"]').selectOption("delivery");
+      // 选完断言值（#3461）：水合把值重置成空时当场红。
+      await expect(page.locator('select[name="categoryId"]')).toHaveValue(
+        "delivery",
+      );
       const dropoff = page.getByRole("combobox", {
         name: c.dropoff,
         exact: true,
@@ -1805,6 +1832,8 @@ test.describe.serial("主链路", () => {
       .getByLabel("Description")
       .fill("Autocomplete is on, the upstream stub answers 503.");
     await page.getByLabel("Category").selectOption("plumbing");
+    // 选完断言值（#3461）：水合把受控 select 重置成空时当场红。
+    await expect(page.getByLabel("Category")).toHaveValue("plumbing");
     await page.getByLabel("Job price").fill("150");
 
     // 生产构建没有支付网关：页面不渲染提交按钮（#396 起确认步骤的付款
@@ -1852,6 +1881,10 @@ test.describe.serial("主链路", () => {
       await page.goto("/requester/jobs/new", { waitUntil: "networkidle" });
       // 字段按 name 定位：zh-CN 下标签是中文，同一个函数两种语言都能用。
       await page.locator('select[name="categoryId"]').selectOption("plumbing");
+      // 选完断言值（#3461）：goto 已等 networkidle，这里补兜底断言。
+      await expect(page.locator('select[name="categoryId"]')).toHaveValue(
+        "plumbing",
+      );
       await page.locator('input[name="title"]').fill("Job photos e2e");
       await page
         .locator('textarea[name="description"]')
@@ -1984,6 +2017,8 @@ test.describe.serial("主链路", () => {
     await page.getByLabel("Job title").fill("Lookup id e2e");
     await page.getByLabel("Description").fill("Candidate selected, id carried.");
     await page.getByLabel("Category").selectOption("plumbing");
+    // 选完断言值（#3461）：水合把受控 select 重置成空时当场红。
+    await expect(page.getByLabel("Category")).toHaveValue("plumbing");
     await page.getByLabel("Job price").fill("150");
     const submitted = page.waitForResponse(
       (response) =>
@@ -2012,6 +2047,8 @@ test.describe.serial("主链路", () => {
     const page = requesterPage!;
     await page.goto("/requester/jobs/new", { waitUntil: "networkidle" });
     await page.getByLabel("Category").selectOption("delivery");
+    // 选完断言值（#3461）：goto 已等 networkidle，这里补兜底断言。
+    await expect(page.getByLabel("Category")).toHaveValue("delivery");
 
     const pickupStreet = page.getByRole("combobox", {
       name: "Street address",
@@ -2145,6 +2182,8 @@ test.describe.serial("主链路", () => {
     const page = requesterPage!;
     await page.goto("/requester/jobs/new", { waitUntil: "networkidle" });
     await page.getByLabel("Category").selectOption("delivery");
+    // 选完断言值（#3461）：goto 已等 networkidle，这里补兜底断言。
+    await expect(page.getByLabel("Category")).toHaveValue("delivery");
 
     const dropoffStreet = page.getByRole("combobox", {
       name: "Drop-off street address",
@@ -2536,6 +2575,8 @@ test.describe.serial("主链路", () => {
 
     // 送达组：delivery 类目下多一个 p[role=status]，取货在前、送达在后。
     await page.getByLabel("Category").selectOption("delivery");
+    // 选完断言值（#3461）：水合把受控 select 重置成空时当场红。
+    await expect(page.getByLabel("Category")).toHaveValue("delivery");
     await expect(status).toHaveCount(2);
     const dropoffStatus = status.nth(1);
     await expect(dropoffStatus).toHaveText("");
@@ -2625,6 +2666,10 @@ test.describe.serial("主链路", () => {
         .fill("No favorites, no senior workers yet.");
       // select 的 label 也随语言变，改按 name 定位（同上面送货字段用例）。
       await page.locator('select[name="categoryId"]').selectOption("plumbing");
+      // 选完断言值（#3461）：水合把受控 select 重置成空时当场红。
+      await expect(page.locator('select[name="categoryId"]')).toHaveValue(
+        "plumbing",
+      );
       await page.getByLabel(labels.street).fill("1 Main St");
       await page.getByLabel(labels.suburb, { exact: true }).fill("Ōtāhuhu");
       await page.getByLabel(labels.city, { exact: true }).fill("Auckland");
@@ -2716,6 +2761,10 @@ test.describe.serial("主链路", () => {
       .getByLabel("Description")
       .fill("Expected public time follows the candidates.");
     await page.locator('select[name="categoryId"]').selectOption(categoryId);
+    // 选完断言值（#3461）：goto 已等 networkidle，这里补兜底断言。
+    await expect(page.locator('select[name="categoryId"]')).toHaveValue(
+      categoryId,
+    );
     await page.getByLabel("Street address").fill("1 Main St");
     await page.getByLabel("Suburb", { exact: true }).fill("Ōtāhuhu");
     await page.getByLabel("City", { exact: true }).fill("Auckland");
@@ -2892,6 +2941,10 @@ test.describe.serial("主链路", () => {
     await page.getByLabel("工单标题").fill("Publish as org e2e");
     await page.getByLabel("工单描述").fill("Tidy up the office garden.");
     await page.locator('select[name="categoryId"]').selectOption("plumbing");
+    // 选完断言值（#3461）：水合把受控 select 重置成空时当场红。
+    await expect(page.locator('select[name="categoryId"]')).toHaveValue(
+      "plumbing",
+    );
     await page.getByLabel("街道地址").fill("1 Main St");
     await page.getByLabel("城区", { exact: true }).fill("Ōtāhuhu");
     await page.getByLabel("城市", { exact: true }).fill("Auckland");
@@ -2974,6 +3027,10 @@ test.describe.serial("主链路", () => {
       await page.getByLabel("工单标题").fill("Revoked org e2e");
       await page.getByLabel("工单描述").fill("Tidy up the office garden.");
       await page.locator('select[name="categoryId"]').selectOption("plumbing");
+      // 选完断言值（#3461）：水合把受控 select 重置成空时当场红。
+      await expect(page.locator('select[name="categoryId"]')).toHaveValue(
+        "plumbing",
+      );
       await page.getByLabel("街道地址").fill("1 Main St");
       await page.getByLabel("城区", { exact: true }).fill("Ōtāhuhu");
       await page.getByLabel("城市", { exact: true }).fill("Auckland");
@@ -15949,6 +16006,9 @@ test.describe.serial("主链路", () => {
       const category = requester.getByLabel("Category");
       const option = category.locator(`option[value="${categoryId}"]`);
       await requester.goto("/requester/jobs/new");
+      // networkidle 等水合（#3391）：goto 只等 load，水合前选的值会被
+      // 受控 select 重置成空。
+      await requester.waitForLoadState("networkidle");
       await expect(option).toHaveText(nameEn);
       await category.selectOption(categoryId);
       await expect(category).toHaveValue(categoryId);
@@ -16236,8 +16296,13 @@ test.describe.serial("主链路", () => {
     });
     try {
       await requester.goto("/requester/jobs/new");
+      // networkidle 等 JS 加载完、水合结束（#3391）：goto 只等 load，
+      // 水合前选的值会被受控 select 重置成空，区间提示就按空 Category
+      // 算；选完各断言一次值（#3461）兜底。
+      await requester.waitForLoadState("networkidle");
       const category = requester.getByLabel("Category");
       await category.selectOption("painting");
+      await expect(category).toHaveValue("painting");
       const price = requester.getByLabel("Job price");
 
       // 价格 30 对下限 50：区间 + 偏低 40%（(50-30)/50 四舍五入）。
@@ -16260,6 +16325,7 @@ test.describe.serial("主链路", () => {
 
       // 换到没配区间的 Plumbing（预置 NULL）：区间也不显示。
       await category.selectOption("plumbing");
+      await expect(category).toHaveValue("plumbing");
       await expect(
         requester.getByText(/Suggested price range:/),
       ).toHaveCount(0);
