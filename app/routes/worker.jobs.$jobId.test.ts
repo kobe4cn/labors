@@ -2565,8 +2565,8 @@ describe("/worker/jobs/:jobId loader：Job 发布照片（#2268）", () => {
   });
 
   // AC3 回归（#3424）：Requester 取消已抢的单，本单 Worker 打开照旧走
-  // 完整 detail（含照片引用），不是精简视图。
-  it("Requester 取消已抢的单：本单 Worker 打开照旧走 detail，photoSrcs 下发", async () => {
+  // 完整 detail，不是精简视图（照片按 #2267 终局口径不下发）。
+  it("Requester 取消已抢的单：本单 Worker 打开照旧走 detail（照片按终局口径为空）", async () => {
     const { detail, commitLogin } = await loadRoutes();
     const repo = workerRouteState.repo!;
     await seedWorkerRouteUsers(repo);

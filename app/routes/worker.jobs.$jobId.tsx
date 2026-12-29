@@ -172,10 +172,8 @@ export async function loader({ request, params }: Route.LoaderArgs) {
     }
     throw data(null, { status: 404 });
   }
-  // Requester 的评分聚合（#593）：无评分时 { average: null, count: 0 }；
-  // undefined 与 Job 不可见同义，沿用上面的 404，不另造分支。
-  //（#3424：这两段查询挪到下面精简分支之后——不能抢又与本人无关的
-  // 单不查评分与开放时刻，不先算再丢。）
+  //（#3424：Requester 评分与开放时刻两段查询挪到下面精简分支之后——
+  // 不能抢又与本人无关的单不查评分与开放时刻，不先算再丢。）
   // 本单 Worker 的入口（#578）：抢到这张单的就是当前 Worker 时，下发本单
   // Assignment 的 id，页面显示去「我的工单」的入口而不是「已被抢走」。只
   // 下发 id 这个字符串，不展开 Assignment、不调 getJobContact（详情页自己
