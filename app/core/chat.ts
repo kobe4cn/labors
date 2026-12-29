@@ -95,6 +95,25 @@ export class ChatReadOnlyError extends Error {
 }
 
 /**
+ * 聊天正文校验失败（#3398）：code 区分「非法字符」与「长度」两类拒绝，
+ * 路由按码选字段提示文案——孤立代理项 / U+FFFD 是 invalidCharacters
+ * （专门提示「消息里有无法识别的字符」），其余（非字符串、空 / 只有
+ * 空白、超长、控制字符）是 length（仍用长度提示，#3398 decided）。
+ * message 面向测试与日志，保持既有文案不变。
+ */
+export type ChatBodyErrorCode = "length" | "invalidCharacters";
+
+export class ChatBodyError extends Error {
+  code: ChatBodyErrorCode;
+
+  constructor(message: string, code: ChatBodyErrorCode) {
+    super(message);
+    this.name = "ChatBodyError";
+    this.code = code;
+  }
+}
+
+/**
  * 聊天只读判断（#2685）：发送（send）与页面入口（两个详情页的 loader、
  * 聊天页的只读提示）共用这一份，避免两边漂移。顺序 accepted → No-show →
  * Job 已取消：No-show 单被重新放出（Job 不再 cancelled）或整单取消
@@ -121,41 +140,52 @@ export function chatReadOnlyReason(
 
 /**
  * 校验聊天正文（外部输入），返回规范化后的文本（CRLF → LF）。
- * 校验失败抛 Error，不会碰存储或通知。
+ * 校验失败抛 ChatBodyError（code 见上），不会碰存储或通知。
  */
 export function validateChatBody(input: unknown): string {
   if (typeof input !== "string") {
-    throw new Error("chat body must be a string");
+    throw new ChatBodyError("chat body must be a string", "length");
   }
   // CRLF 先规范成 LF 再校验（Windows 客户端常见换行）。
   const text = input.replace(/\r\n/g, "\n");
   if (text.length === 0 || text.trim().length === 0) {
-    throw new Error("chat body must not be empty or blank");
+    throw new ChatBodyError("chat body must not be empty or blank", "length");
   }
   if (text.length > MAX_CHAT_BODY_LENGTH) {
-    throw new Error(
+    throw new ChatBodyError(
       `chat body must not exceed ${MAX_CHAT_BODY_LENGTH} characters`,
+      "length",
     );
   }
   // C0 控制字符（NUL、TAB、单独的 CR 等）与 DEL。LF（\u000a）已放行。
   // NUL 必须在这里挡掉：PostgreSQL 的 text 和 jsonb 都不接受 NUL，
-  // 漏挡会直接 500（#27 的 Watch out）。
+  // 漏挡会直接 500（#27 的 Watch out）。控制字符仍归长度提示
+  // （#3398 decided：新提示只覆盖议题点名的孤立代理项和 U+FFFD）。
   if (/[\u0000-\u0009\u000b-\u001f\u007f]/.test(text)) {
-    throw new Error("chat body must not contain control characters");
+    throw new ChatBodyError(
+      "chat body must not contain control characters",
+      "length",
+    );
   }
   // 孤立代理项不是合法字符：JSON 序列化会产出非法 UTF-8，pg 会拒。
   // for...of 按码点迭代，配对的代理项得到完整码点，不会误伤 emoji。
   for (const ch of text) {
     const code = ch.codePointAt(0);
     if (code !== undefined && code >= 0xd800 && code <= 0xdfff) {
-      throw new Error("chat body must not contain lone surrogates");
+      throw new ChatBodyError(
+        "chat body must not contain lone surrogates",
+        "invalidCharacters",
+      );
     }
   }
   // 走 HTTP 表单时上面那条看不到原字符：浏览器 / undici 的 FormData 编码时
   // 已把孤立代理项换成 U+FFFD，服务端解码非法 UTF-8 也得到 U+FFFD，照常落库
   // 就是乱码（#3321）。服务端分不出用户主动输入的 U+FFFD，一并拒绝。
   if (text.includes("�")) {
-    throw new Error("chat body must not contain replacement characters");
+    throw new ChatBodyError(
+      "chat body must not contain replacement characters",
+      "invalidCharacters",
+    );
   }
   return text;
 }
