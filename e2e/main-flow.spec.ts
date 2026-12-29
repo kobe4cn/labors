@@ -21439,6 +21439,18 @@ test.describe.serial("主链路", () => {
     await page.reload();
     await expect(quietStart).toHaveValue("22:00");
 
+    // #3310：每日上限填 -1 保存：字段下出现越界提示（不再是通用格式错误），
+    // 输入框标 aria-invalid 并经 aria-describedby 关联错误；不写库——刷新后
+    // 仍是 5。
+    await dailyLimit.fill("-1");
+    await smsSave.click();
+    await expect(dailyLimit).toHaveAttribute("aria-invalid", "true");
+    await expect(dailyLimit).toHaveAccessibleDescription(
+      "The daily limit must be a whole number from 0 to 50.",
+    );
+    await page.reload();
+    await expect(dailyLimit).toHaveValue("5");
+
     // 在资料卡片里改半径并保存：短信偏好不受影响（两张表单互不覆盖）。
     const radius = page.getByLabel("Service radius (km)");
     await radius.fill("30");
@@ -21579,6 +21591,35 @@ test.describe.serial("主链路", () => {
     // 不写库：重新打开仍是平台默认的每天上限。
     await page.goto("/worker/me/auto-grab");
     await expect(dailyCap).toHaveValue(String(config.dailyCap));
+
+    // 4.（#3310）每天上限填 -1：字段下报「1 到平台上限」的越界提示。
+    await dailyCap.fill("-1");
+    await save.click();
+    await expect(dailyCap).toHaveAttribute("aria-invalid", "true");
+    await expect(dailyCap).toHaveAccessibleDescription(
+      new RegExp(
+        `Daily limit must be a whole number from 1 to ${config.dailyCap}\\.`,
+      ),
+    );
+
+    // 5.（#3310）库里规则的上限等于平台上限时，平台上限调低 1（Operator
+    // 改配置页由 operator-auto-grab-config.spec.ts 覆盖，这里直接写库）：
+    // 输入框显示实际生效值，帮助文字标注原设置。auto_grab_config 不进
+    // truncateAll，finally 写回。
+    expect((await repo.getAutoGrabRule("worker-1"))?.dailyCap).toBe(
+      config.dailyCap,
+    );
+    const lowered = config.dailyCap - 1;
+    try {
+      await repo.saveAutoGrabConfig({ ...config, dailyCap: lowered });
+      await page.goto("/worker/me/auto-grab");
+      await expect(dailyCap).toHaveValue(String(lowered));
+      await expect(dailyCap).toHaveAccessibleDescription(
+        `The platform limit is now ${lowered}; your previous setting of ${config.dailyCap} now applies as ${lowered}.`,
+      );
+    } finally {
+      await repo.saveAutoGrabConfig(config);
+    }
   });
 
   // #1963（票面 Browser check）：被 Ban 期间 Auto-Grab Rule 显示「已暂停」。
@@ -21920,10 +21961,9 @@ test.describe.serial("主链路", () => {
     await expect(accountNumber).toHaveValue("");
     expect(await page.content()).not.toContain("7654367");
 
-    // 位数不对：字段下出现格式错误，掩码不变，不写库。刷新后户名框是空
-    // 的（已存的户名只显示在上方的「已保存」里，不回填），要先重新填。
-    await expect(accountName).toHaveValue("");
-    await accountName.fill("Test Worker");
+    // 位数不对：字段下出现格式错误，掩码不变，不写库。刷新后户名框预填
+    // 已存的户名（#3310：改账号不用重填户名），账号框仍为空。
+    await expect(accountName).toHaveValue("Test Worker");
     await accountNumber.fill("12-3456-765");
     await bankSave.click();
     await expect(
@@ -21939,8 +21979,8 @@ test.describe.serial("主链路", () => {
     await page.reload();
     await expect(mask).toHaveCount(1);
 
-    // 换一个账号保存：覆盖旧的（2 位后缀规范成 3 位）。
-    await accountName.fill("Test Worker");
+    // 换一个账号保存：户名沿用预填值，覆盖旧的（2 位后缀规范成 3 位）。
+    await expect(accountName).toHaveValue("Test Worker");
     await accountNumber.fill("06-0901-1234567-02");
     await bankSave.click();
     await expect(
