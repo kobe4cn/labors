@@ -13,6 +13,11 @@ import enNotifications from "../en/notifications";
 const zhCN: Record<keyof typeof enNotifications, string> = {
   "notifications.event.jobGrabbed": "你的工单「{title}」已被抢单。",
   "notifications.event.newJobAvailable": "新工单「{title}」可以抢单。",
+  // #3314（NOTI-006）：新单类通知带城区（{suburb}，Worker 浏览开放 Job
+  // 时可见的字段，ADR 0019）；查不到城区（未填地址、Job 已删除、查询
+  // 失败）时回落上面不带城区的文案。
+  "notifications.event.newJobAvailableWithSuburb":
+    "{suburb} 的新工单「{title}」可以抢单。",
   "notifications.event.evidenceSubmitted": "工单「{title}」已提交完工凭证。",
   // 打回（#1117）：Rework 译「返工」，Dispute 保留英文、Operator 译
   // 「运营」（#990、#1115 译名表）。
@@ -20,7 +25,10 @@ const zhCN: Record<keyof typeof enNotifications, string> = {
     "工单「{title}」的完工凭证已打回，请返工后再提交。",
   "notifications.event.evidenceRejectedDisputed":
     "工单「{title}」的完工凭证已打回并转为 Dispute，由运营裁决。",
-  "notifications.event.jobPaymentFailed": "工单「{title}」支付失败。",
+  // #3314（NOTI-029）：带下一步提示（与详情页「publish a new job to
+  // continue」同口径）；金额不进通知（#27 红线）。
+  "notifications.event.jobPaymentFailed":
+    "工单「{title}」支付失败，该工单不能继续，请重新发单。",
   "notifications.event.jobPaymentSucceeded": "工单「{title}」支付已成功。",
   // 退款已原路退回（#2885，#2826 拆 1/3）：不带金额，金额与状态在
   // 工单详情页看（#27 红线）。发出事件的退款派发规则由 #2826 的下一片
@@ -93,12 +101,23 @@ const zhCN: Record<keyof typeof enNotifications, string> = {
   // autoGrabPaused 不带业务数据、不写具体的 Reliability 分数（最后一句
   // 与设置页「已暂停」的说法一致：回到门槛后自动恢复生效）。
   "notifications.event.autoGrabbed": "你的 Auto-Grab Rule 已为你抢到工单「{title}」。",
+  // #3314（NOTI-006）：同上，带城区；查不到城区时回落上面不带城区的文案。
+  "notifications.event.autoGrabbedWithSuburb":
+    "你的 Auto-Grab Rule 已为你抢到 {suburb} 的工单「{title}」。",
   "notifications.event.autoGrabPaused":
     "你的 Auto-Grab Rule 已暂停：Reliability 低于门槛。Reliability 回到门槛后会自动恢复生效。",
   // Ban 的两个事件（#2011，#1504 拆 4/5）。Grab → 抢单（译名表）。不带
   // 理由、到期日等业务数据（#27 的红线，那两样在「我的」页的暂停提示
   // 区块显示）；解除后提示区块消失，文案要能单独看懂。
   "notifications.event.workerBanned": "平台已暂停你抢新单，点开查看理由和到期时间。",
+  // #3314：Ban 通知带到期日与理由（渲染时读取，不进事件——#27 的红线；
+  // {date} 服务端按语言格式化）。理由末尾标点由服务端去掉，不与模板的
+  // 句号重复。查不到生效中的 Ban（已解除 / 已到期 / 查询失败）时回落
+  // 上面不带理由的原文案。
+  "notifications.event.workerBannedWithReason":
+    "平台已暂停你抢新单，到 {date}（含当天）为止。理由：{reason}。到期后会自动恢复，详情见「我的」页。",
+  "notifications.event.workerBannedIndefiniteWithReason":
+    "平台已暂停你抢新单，直到平台解除。理由：{reason}。",
   "notifications.event.workerUnbanned": "平台已解除暂停，你可以重新抢单。",
   // 工作权利到期（#2752，ADR 0023）。术语照 GLOSSARY：Work Rights
   // Verification → 工作权利核验，不写「工签认证」；{date} 是签证到期日

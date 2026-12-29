@@ -206,7 +206,9 @@ test(
       await expect(page).toHaveURL("/worker/notifications");
       await expect(page.getByRole("link", { name: "Notifications (1 unread)" }))
         .toHaveCount(1);
-      const noticeText = `Your Auto-Grab Rule grabbed job "${JOB_TITLE}" for you.`;
+      // #3314（NOTI-006）：autoGrabbed 的文案带城区（publishE2eJobInWindow
+      // 默认地址的 suburb）。
+      const noticeText = `Your Auto-Grab Rule grabbed job "${JOB_TITLE}" in Mount Wellington for you.`;
       const noticeRow = page.locator("ul li").filter({ hasText: noticeText });
       await expect(noticeRow).toHaveCount(1);
       // 整条通知是提交按钮（accessible name 含相对时间，按文案子串匹配），

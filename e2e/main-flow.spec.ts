@@ -10575,7 +10575,9 @@ test.describe.serial("主链路", () => {
     // 1280 宽（默认视口）截一张。
     // （Worker 外壳的内容区是 div 不是 main，列表用 ul li 锚定。）
     const newJobRow = page.locator("ul li").filter({
-      hasText: `New job "${jobTitle}" is available to grab.`,
+      // #3314（NOTI-006）：newJobAvailable 的文案带城区（这张单走
+      // publishE2eJob 的默认地址，suburb 是 Mount Wellington）。
+      hasText: `New job "${jobTitle}" in Mount Wellington is available to grab.`,
     });
     await expect(newJobRow).toBeVisible();
     const newJobRowText = (await newJobRow.textContent()) ?? "";
@@ -10623,7 +10625,7 @@ test.describe.serial("主链路", () => {
       // 再截一张；switchLang 只提交表单不等跳转，用中文文案断言等页面
       // 稳定（写法同 #362 / #383 的用例）。
       const zhNewJobRow = page.locator("ul li").filter({
-        hasText: `新工单「${jobTitle}」可以抢单。`,
+        hasText: `Mount Wellington 的新工单「${jobTitle}」可以抢单。`,
       });
       await switchLang(page, "zh-CN", "/worker/notifications");
       await expect(zhNewJobRow).toBeVisible();
@@ -10719,8 +10721,10 @@ test.describe.serial("主链路", () => {
           href: "/worker/credentials#cred-cred-e2e-1778-b",
         },
         {
-          en: `New job "${jobTitle}" is available to grab.`,
-          zh: `新工单「${jobTitle}」可以抢单。`,
+          // #3314（NOTI-006）：newJobAvailable 的文案带城区（publishE2eJob
+          // 默认地址的 suburb）。
+          en: `New job "${jobTitle}" in Mount Wellington is available to grab.`,
+          zh: `Mount Wellington 的新工单「${jobTitle}」可以抢单。`,
           href: `/worker/jobs/${jobId}`,
         },
       ];
@@ -10750,16 +10754,19 @@ test.describe.serial("主链路", () => {
   });
 
   // 自动抢单的两个站内通知事件（#1951，#1114 拆 3/9；浏览器验收沉淀）：
-  // autoGrabbed 带 Job 标题、不出现地址和价格，点开 302 到 Assignment
-  // 详情并标记已读；autoGrabPaused 不带业务数据，点开到 Auto-Grab Rule
-  // 设置页。直插未读行（发事件的是 #1114 的其他子票），用例结束删掉。
+  // autoGrabbed 带 Job 标题与城区（#3314）、不出现街道和价格，点开 302
+  // 到 Assignment 详情并标记已读；autoGrabPaused 不带业务数据，点开到
+  // Auto-Grab Rule 设置页。直插未读行（发事件的是 #1114 的其他子票），
+  // 用例结束删掉。
   test("worker-1 自动抢单通知：autoGrabbed / autoGrabPaused 的 en / zh-CN 文案，点开跳 Assignment 详情与设置页并标记已读（#1951）", async () => {
     const page = workerPage!;
     const grabbedId = crypto.randomUUID();
     const pausedId = crypto.randomUUID();
+    // #3314（NOTI-006）：autoGrabbed 的文案带城区（jobId 那张单走
+    // publishE2eJob 的默认地址，suburb 是 Mount Wellington）。
     const grabbed = {
-      en: `Your Auto-Grab Rule grabbed job "${jobTitle}" for you.`,
-      zh: `你的 Auto-Grab Rule 已为你抢到工单「${jobTitle}」。`,
+      en: `Your Auto-Grab Rule grabbed job "${jobTitle}" in Mount Wellington for you.`,
+      zh: `你的 Auto-Grab Rule 已为你抢到 Mount Wellington 的工单「${jobTitle}」。`,
     };
     const paused = {
       en: "Your Auto-Grab Rule has been paused because your Reliability fell below the threshold. It takes effect again automatically once your Reliability recovers.",
@@ -10787,10 +10794,11 @@ test.describe.serial("主链路", () => {
       const grabbedZh = page.locator("ul li").filter({ hasText: grabbed.zh });
       await expect(grabbedZh).toHaveCount(1);
       await expect(page.locator("ul li").filter({ hasText: paused.zh })).toHaveCount(1);
-      // 不含业务数据：先断言唯一，再否定地址与价格（价格显示带 NZ$ / $）。
+      // 不含街道、价格这类业务数据：先断言唯一，再否定（价格显示带
+      // NZ$ / $）。城区（#3314）在文案里：断言恰含查库读回的 suburb。
       const zhText = await grabbedZh.innerText();
+      expect(zhText).toContain(job.address_suburb);
       expect(zhText).not.toContain(job.address_street);
-      expect(zhText).not.toContain(job.address_suburb);
       expect(zhText).not.toContain("$");
       await switchLang(page, "en", "/worker/notifications");
 
