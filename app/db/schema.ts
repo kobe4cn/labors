@@ -537,6 +537,20 @@ export const assignments = pgTable(
     }),
     acceptedAt: timestamp("accepted_at", { withTimezone: true, mode: "date" }),
     /**
+     * 验收方式（#3318）：acceptance 写入，manual（运营手动）或 auto
+     *（72h 窗口自动）。旧行为 NULL，事件记录按 72h 窗口推断显示。
+     */
+    acceptanceMethod: text("acceptance_method").$type<"manual" | "auto">(),
+    /**
+     * 重新放出时刻（#3318）：No-show 后该 Assignment 被重新放出
+     *（reopenAfterNoShow）的时刻，一条 Assignment 至多被放出一次。
+     * 旧行为 NULL，事件记录只显示 job.reopenedAt 那一条。
+     */
+    reopenedAt: timestamp("reopened_at", {
+      withTimezone: true,
+      mode: "date",
+    }),
+    /**
      * Abandonment（#19、#629）的时刻：仅 Abandonment 写入，有值即这条
      * Assignment 是因 Abandonment 进入 withdrawn 的。有值就不占 Job 的
      * 唯一索引位（Job 可再被 Grab）；旧数据全为 NULL，读回不带键。

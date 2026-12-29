@@ -134,6 +134,18 @@ export interface Assignment {
   acceptanceReminderAttempts?: number;
   acceptedAt?: Date;
   /**
+   * 验收方式（#3318）：acceptance 写入，manual（运营手动验收）或
+   * auto（72h 窗口自动验收）。旧数据没有这个键，读回不带，事件
+   * 记录按 72h 窗口推断显示。
+   */
+  acceptanceMethod?: "manual" | "auto";
+  /**
+   * 重新放出时刻（#3318）：No-show 后这条 Assignment 被重新放出
+   *（reopenAfterNoShow）的时刻，一条 Assignment 至多被放出一次。
+   * 旧数据没有这个键，读回不带，事件记录只显示 job.reopenedAt 那条。
+   */
+  reopenedAt?: Date;
+  /**
    * Abandonment（#19、#629）的时刻：仅 Abandonment 写入；有值即这条
    * Assignment 进入 withdrawn 的原因是 Abandonment。旧数据没有这个
    * 值，读回不带这个键（有值时不占 Job 的唯一索引位，Job 可再被

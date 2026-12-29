@@ -820,6 +820,13 @@
       "when": 1798503501892,
       "tag": "0116_purple_arachne",
       "breakpoints": true
+    },
+    {
+      "idx": 117,
+      "version": "7",
+      "when": 1798515530425,
+      "tag": "0117_curious_franklin_storm",
+      "breakpoints": true
     }
   ]
 }
