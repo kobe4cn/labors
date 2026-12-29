@@ -841,7 +841,7 @@ describe("loadOperatorJobDetail 的事件记录：Dispute（#3024）", () => {
     ]);
   });
 
-  it("资金类裁决经财务确认：裁决提交、财务确认、裁决生效三行——相关人分别是提交运营、确认财务、提交运营", async () => {
+  it("资金类裁决经财务确认：裁决提交、财务确认、裁决生效三行——相关人分别是提交运营、确认财务、确认财务（R5-19，#3366）", async () => {
     const repo = new InMemoryRepository();
     const job = await seedJob(repo);
     const stored = await seedDisputed(repo, job.id);
@@ -898,7 +898,7 @@ describe("loadOperatorJobDetail 的事件记录：Dispute（#3024）", () => {
         kind: "disputeResolved",
         at: T_CONFIRM,
         workerId: undefined,
-        actorId: "op-1",
+        actorId: "fin-1",
         system: undefined,
       },
     ]);

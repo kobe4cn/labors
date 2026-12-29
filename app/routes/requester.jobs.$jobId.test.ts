@@ -7108,7 +7108,7 @@ describe("/requester/jobs/:jobId：No-show 后取消（#2602）", () => {
     });
   });
 
-  it("已判 No-show 的 grabbed 单：loader 下发 noShow 卡数据（判定时间、自动取消时限、两行退款金额）（#2603）", async () => {
+  it("已判 No-show 的 grabbed 单：loader 下发 noShow 卡数据（判定时间、自动取消时限、三行退款金额）（#2603、#3366）", async () => {
     const { requesterJobDetail, job, cookie, grabbed } = await noShowJudgedJob();
 
     const data = (await requesterJobDetail.loader(
@@ -7119,17 +7119,21 @@ describe("/requester/jobs/:jobId：No-show 后取消（#2602）", () => {
         autoCancelAtText: string;
         refundCents: number;
         serviceFeeCents: number;
+        paymentFeeCents: number;
       } | null;
     };
 
     // 判定时间来自 noShowAt（noShowRule 跑的时钟时刻），自动取消时限是
     // min(noShowAt + 2h, timeWindow.end)。判定在 2027-01-11T20:30Z，窗口
-    // 结束在 22:00Z：+2h 的 22:30Z 晚于窗口结束，取 22:00Z。
+    // 结束在 22:00Z：+2h 的 22:30Z 晚于窗口结束，取 22:00Z。支付手续费
+    // 净额（#3366：卡片列出 Payment Fee 行）与退款区同口径（netForJob，
+    // 上面取消后的 refund 区也是 370）。
     expect(data.noShow).toEqual({
       noShowAtText: expect.any(String),
       autoCancelAtText: expect.any(String),
       refundCents: 12000,
       serviceFeeCents: 600,
+      paymentFeeCents: 370,
     });
     const judged = await workerRouteState.repo!.getAssignment(grabbed.id);
     const expectedAutoCancelAt = noShowAutoCancelAt(

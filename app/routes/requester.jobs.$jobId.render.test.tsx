@@ -110,6 +110,9 @@ const DETAIL_BASE = {
     autoCancelAtText: string;
     refundCents: number;
     serviceFeeCents: number;
+    // #3366 loader 新增：支付手续费净额（netForJob 的 paymentFeeNet，
+    // No-show 全退，ADR 0033 §6）；为 0 时页面不出 Payment Fee 行。
+    paymentFeeCents: number;
   } | null,
   // #2684 loader 新增：Job 已取消且当前 Assignment 是已判 No-show 的
   // withdrawn 记录时下发判定时间（只下发展示文字，不带工人身份），
@@ -6325,6 +6328,7 @@ describe("/requester/jobs/:jobId 渲染：No-show 卡片（#2603）", () => {
       autoCancelAtText: "11 Jan 2027, 10:30 am",
       refundCents: 12000,
       serviceFeeCents: 630,
+      paymentFeeCents: 370,
     },
   };
 
@@ -6349,18 +6353,21 @@ describe("/requester/jobs/:jobId 渲染：No-show 卡片（#2603）", () => {
     ]);
   }
 
-  it("en：标题、判定时间、自动取消时限、退款两行与「Cancel and refund in full」按钮按元素断言", () => {
+  it("en：标题、判定时间、自动取消时限、退款三行加合计与「Cancel and refund in full」按钮按元素断言（#3366）", () => {
     const html = renderDetail(NO_SHOW);
 
     // 页面主体先存在（#1101：否定断言之前目标要先存在）。
     expect(html).toContain("Garden tidy-up");
-    // 卡片标题恰好一处；四行 dl 各就各位，金额在 dd 里。
+    // 卡片标题恰好一处；六行 dl 各就各位，金额在 dd 里，合计 = 三行之和
+    //（与取消退款卡同一口径：Job price / Service Fee / Payment Fee / 合计）。
     const card = noShowCard(html, "Worker marked as No-show");
     expect(dlRows(card)).toEqual([
       ["Marked at", "11 Jan 2027, 8:30 am"],
       ["Auto-cancel deadline", "11 Jan 2027, 10:30 am"],
       ["Job price", "NZ$120.00"],
       ["Service Fee", "NZ$6.30"],
+      ["Payment Fee", "NZ$3.70"],
+      ["Refund total", "NZ$130.00"],
     ]);
     // 全退说明与按钮：按钮恰好一个（确认框由交互测试覆盖，静态渲染不出）。
     expect(textsOf(card, "p")).toContain(
@@ -6369,7 +6376,7 @@ describe("/requester/jobs/:jobId 渲染：No-show 卡片（#2603）", () => {
     expect(buttonTagsByName(html, "Cancel and refund in full")).toHaveLength(1);
   });
 
-  it("zh-CN：标题「工人已被判定 No-show（未到场）」（#2651 验收遗留）、判定时间、自动取消时限与「取消并全额退款」按钮", () => {
+  it("zh-CN：标题「工人已被判定 No-show（未到场）」（#2651 验收遗留）、判定时间、自动取消时限、退款三行加合计与「取消并全额退款」按钮", () => {
     const html = renderDetail(NO_SHOW, "zh-CN");
 
     expect(html).toContain("Garden tidy-up");
@@ -6379,11 +6386,27 @@ describe("/requester/jobs/:jobId 渲染：No-show 卡片（#2603）", () => {
       ["自动取消时限", "11 Jan 2027, 10:30 am"],
       ["工单价格", "NZ$120.00"],
       ["平台服务费", "NZ$6.30"],
+      ["支付手续费", "NZ$3.70"],
+      ["退款合计", "NZ$130.00"],
     ]);
     expect(textsOf(card, "p")).toContain(
       "取消后，工单价格与平台服务费将全额退还。",
     );
     expect(buttonTagsByName(html, "取消并全额退款")).toHaveLength(1);
+  });
+
+  it("支付手续费净额为 0（旧快照平台承担）：没有 Payment Fee 行，合计只算 Job price 与 Service Fee 两项（#3366）", () => {
+    const html = renderDetail({ ...NO_SHOW, noShow: { ...NO_SHOW.noShow, paymentFeeCents: 0 } });
+
+    const card = noShowCard(html, "Worker marked as No-show");
+    const rows = dlRows(card);
+    expect(rows).toEqual([
+      ["Marked at", "11 Jan 2027, 8:30 am"],
+      ["Auto-cancel deadline", "11 Jan 2027, 10:30 am"],
+      ["Job price", "NZ$120.00"],
+      ["Service Fee", "NZ$6.30"],
+      ["Refund total", "NZ$126.30"],
+    ]);
   });
 
   it("已取消的 No-show 单（en）：只剩标题、判定时间与「已取消并全额退款」，时限、金额行和两个按钮都不出现", () => {
@@ -6461,6 +6484,7 @@ describe("/requester/jobs/:jobId 渲染：重新放出按钮与 No-show 状态�
       autoCancelAtText: "11 Jan 2027, 10:30 am",
       refundCents: 12000,
       serviceFeeCents: 630,
+      paymentFeeCents: 370,
     },
   };
 
@@ -6865,6 +6889,7 @@ describe("/requester/jobs/:jobId 渲染：No-show 误判成立（#2734）", () =
         autoCancelAtText: "12 Jan 2027, 10:00 am",
         refundCents: 12000,
         serviceFeeCents: 630,
+        paymentFeeCents: 370,
       },
     };
 
@@ -6884,6 +6909,8 @@ describe("/requester/jobs/:jobId 渲染：No-show 误判成立（#2734）", () =
       ["Auto-cancel deadline", "12 Jan 2027, 10:00 am"],
       ["Job price", "NZ$120.00"],
       ["Service Fee", "NZ$6.30"],
+      ["Payment Fee", "NZ$3.70"],
+      ["Refund total", "NZ$130.00"],
     ]);
     expect(textsOf(enCard, "p")).not.toContain("Appeal upheld");
     expect(textsOf(en, "p")).not.toContain(
@@ -6917,6 +6944,7 @@ describe("/requester/jobs/:jobId 渲染：延长重新放出的提示与输入�
       autoCancelAtText: "11 Jan 2027, 10:30 am",
       refundCents: 12000,
       serviceFeeCents: 630,
+      paymentFeeCents: 370,
     },
   };
 
