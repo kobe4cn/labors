@@ -330,7 +330,9 @@ describe("jobLedgerRows：Check-in 后取消（Refund + Call-out）", () => {
     );
 
     // 派发器已纳入：与其它退款分录同口径，显示待派发
-    const guaranteeRefund = rows.find((row) => row.id === "c-guarantee-refund")!;
+    const guaranteeRefund = rows.find(
+      (row) => row.id === "c-guarantee-refund",
+    )!;
     expect(guaranteeRefund.refund).toMatchObject({
       state: "awaitingDispatch",
       processingCents: 2000,
@@ -669,6 +671,41 @@ describe("jobLedgerRows / jobLedgerRowIsTopUp：价格补付行判定（#3499）
     ]);
   });
 
+  it("两次价格 Top-up：各自三行都标补付，首付不标；合计与不传集合时完全相同", () => {
+    const secondAt = new Date("2027-01-03T00:00:00Z");
+    const second = topUpEntries().map((e) => ({
+      ...e,
+      id: `${e.id}-2`,
+      at: secondAt,
+    }));
+    const all = [...firstPaymentEntries(), ...topUpEntries(), ...second];
+    const labelled = jobLedgerRows(
+      JOB,
+      all,
+      NO_OUTCOMES,
+      [],
+      new Set(),
+      new Set([appliedAt.getTime(), secondAt.getTime()]),
+    );
+    const plain = jobLedgerRows(JOB, all, NO_OUTCOMES, [], new Set());
+
+    expect(labelled.rows.map((row) => row.topUp)).toEqual([
+      false,
+      false,
+      false,
+      true,
+      true,
+      true,
+      true,
+      true,
+      true,
+    ]);
+    expect(labelled.totals).toEqual(plain.totals);
+    expect(labelled.rows.map((row) => ({ ...row, topUp: false }))).toEqual(
+      plain.rows,
+    );
+  });
+
   it("时刻集合不含分录 at（时间戳不匹配）：补付分录也是 false", () => {
     const { rows } = jobLedgerRows(
       JOB,
@@ -902,7 +939,12 @@ describe("jobLedgerRows：网关退款状态", () => {
     const { rows } = jobLedgerRows(
       JOB,
       [REFUND_ENTRY],
-      { refunds: [refund], shortfalls: [shortfall], parts: [], offlineTransfers: [] },
+      {
+        refunds: [refund],
+        shortfalls: [shortfall],
+        parts: [],
+        offlineTransfers: [],
+      },
       [],
       new Set(),
     );
@@ -1326,7 +1368,9 @@ describe("jobLedgerRows：网关退款状态", () => {
     const refund = rows[0]!.refund!;
     expect(refund.refundedCents).toBe(requesterDisplay.refundedCents);
     expect(refund.processingCents).toBe(requesterDisplay.processingCents);
-    expect(refund.notAutoRefundedCents).toBe(requesterDisplay.notAutoRefundedCents);
+    expect(refund.notAutoRefundedCents).toBe(
+      requesterDisplay.notAutoRefundedCents,
+    );
   });
 
   it("有差额记录且网关退款 failed：差额终态优先，不另计退款失败", () => {
@@ -1803,8 +1847,7 @@ describe("jobLedgerRows：线下转账登记（#3058）", () => {
     from: "GUARANTEE",
     to: "REQUESTER:r-1",
     amount: 2000,
-    memo:
-      "Guarantee payout for warranty claim 0c9b6c2e-1c1d-4f4a-9f6e-2b7c8d9e0f1a",
+    memo: "Guarantee payout for warranty claim 0c9b6c2e-1c1d-4f4a-9f6e-2b7c8d9e0f1a",
   });
 
   /** 登记记录：金额默认等于分录的 failed / canceled 合计（登记命令
