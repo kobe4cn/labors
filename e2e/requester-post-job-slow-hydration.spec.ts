@@ -111,3 +111,33 @@ test("慢水合：水合前选的 Category 和价格保留，服务费按所选 
   ).toHaveCount(0);
   await slow.close();
 });
+
+// 慢水合连带清空其他已填字段（#3507 浏览器验收发现）：水合前改了 Category
+// 或价格后，惰性初始化读回的 state 与 SSR 输出不一致（汇总卡、Category
+// 说明区渲染不同），React 报 hydration mismatch 并在客户端整棵重建，
+// 水合前在 Job title 等非受控字段里输入的内容随之丢失。修好后去掉 fixme。
+test.fixme("慢水合：水合前改了 Category 和价格，同时填的 Job title 水合后仍在（#3507）", async () => {
+  const slow = await context.newPage();
+  await slow.route("**/assets/**/*.js", async (route) => {
+    await new Promise((resolve) => setTimeout(resolve, JS_DELAY_MS));
+    await route.continue();
+  });
+  await slow.goto(NEW_JOB_PATH, { waitUntil: "commit" });
+  await expect(slow.locator('html[data-hydrated="true"]')).toHaveCount(0);
+  await slow.locator('input[name="title"]').fill("Pre-hydration title");
+  await slow.locator('select[name="categoryId"]').selectOption(CATEGORY_ID);
+  await slow.locator('input[name="price"]').fill(PRICE_INPUT);
+  await expect(slow.locator('input[name="title"]')).toHaveValue(
+    "Pre-hydration title",
+  );
+
+  await waitForHydration(slow);
+  await expect(slow.locator('select[name="categoryId"]')).toHaveValue(
+    CATEGORY_ID,
+  );
+  await expect(slow.locator('input[name="price"]')).toHaveValue(PRICE_INPUT);
+  await expect(slow.locator('input[name="title"]')).toHaveValue(
+    "Pre-hydration title",
+  );
+  await slow.close();
+});
