@@ -46,12 +46,12 @@ function requester(n: number): Promise<User> {
   });
 }
 
-/** 注册一个 Organization，返回 { 创建者, 组织 }。 */
 // NZBN 唯一约束（#3300）后同一用例建多家组织不能共用 NZBN：夹具每次
-// 调用生成不同的 13 位 NZBN（计数器拼前缀）。NZBN 字面量 NZBN 只留给
-// 直接断言格式与「已被注册」路径的用例。
+// 调用生成不同的 13 位 NZBN（计数器拼前缀）。常量 NZBN 只留给直接
+// 断言格式与「已被注册」路径的用例。
 let registerOrgNzbnCounter = 0;
 
+/** 注册一个 Organization，返回 { 创建者, 组织 }。 */
 async function registerOrg(owner: User, name = "Test Property Ltd") {
   const organization = await orgs.register(owner, {
     name,
