@@ -8265,6 +8265,10 @@ describe("getReliability（#897）", () => {
     expect(after.suspendedUntil).toBeUndefined();
     // 暂停解除后只剩低分拦截（20 < 60），不再因暂停拦。
     expect(after.grabBlock).toBe("reliabilityLow");
+    // #3299：按人读取（listAssignmentsForWorker）与整表预取再过滤
+    // （getReliabilities 的 listAssignments 路径）在同一份数据上结果一致，
+    // 含已撤销的 No-show。
+    expect((await marketplace.getReliabilities(["w1"])).get("w1")).toEqual(after);
   });
 
   it("误判不成立（noShowUpheld）：扣分保留，factors 仍含该次（#2692）", async () => {
