@@ -31,6 +31,10 @@ export default {
   // 「Awaiting payment」——那种单要本人去付款页付款，Organization 名义的
   // 单是平台向 Organization 绑定的付款方式扣款（ADR 0010），等 webhook。
   "requester.status.processingPayment": "Processing payment",
+  // 付款回跳后 webhook 还没到、页面自动等待的中间态（#3406）：付款记录
+  // 已成功但 Job 还没推进，状态签先换成这个，计满轮询上限回到
+  // 「Awaiting payment」。
+  "requester.status.confirmingPayment": "Confirming payment",
   // 已判 No-show 的 grabbed 单的详情页状态签（#2660）：Worker 是被
   // 规则判定的，不是主动退出，不再用 withdrawn 的「Worker withdrew」。
   "requester.status.noShow": "No-show",
@@ -283,7 +287,7 @@ export default {
   "requester.jobDetail.totalProcessingPayment": "Total due (processing payment)",
   // 付款回跳后的自动等待（#1874）：webhook 通常晚约 1 秒到，页面在付款
   // 记录推进前每 2 秒重新取数；等待期间这条提示替代 Pay now 按钮。
-  "requester.jobDetail.confirmingPayment.title": "Confirming your payment",
+  "requester.jobDetail.confirmingPayment.title": "Confirming payment",
   "requester.jobDetail.confirmingPayment.body":
     "We are waiting for the payment confirmation. This page updates automatically — it usually takes only a few seconds.",
   // Organization 名义扣款的中间态提示（#2809）：等 webhook 推进期间显示，

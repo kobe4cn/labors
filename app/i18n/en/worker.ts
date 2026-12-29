@@ -704,15 +704,19 @@ export default {
   "worker.earnings.list.empty": "No assignments yet.",
   "worker.earnings.list.emptyDescription":
     "Each assignment will appear here with its funds status.",
-  // 行内分项（#2811）：非 0 的分项逐行列在该行金额下方，之和等于行金额。
+  // 行内分项（#2811、#3446）：非 0 的分项逐行列在该行金额下方，之和等于
+  // 行金额；返修费与 Dispute 裁决从「其他调整」里拆出来单独成项。
   "worker.earnings.list.breakdown.jobPrice": "Job price",
   "worker.earnings.list.breakdown.variation": "Variation",
   "worker.earnings.list.breakdown.callOutFee": "Call-out Fee",
+  "worker.earnings.list.breakdown.repairFee": "Repair fee",
+  "worker.earnings.list.breakdown.dispute": "Dispute ruling",
   "worker.earnings.list.breakdown.other": "Other adjustments",
   // 行金额是这一单进账的金额（#2811）：分项之和等于行金额；Recovery 扣回
-  // 在打款批次里扣，不在按单列表里。
+  // 在打款批次里扣，不在按单列表里。#3446 起说明里写明返修费与 Dispute
+  // 裁决的含义。
   "worker.earnings.list.note":
-    "The amount on each row is what you will receive for that assignment; the items under it add up to it. Recovery deductions (taken in the payout batch) and Additional Bonuses are not listed per assignment and are counted only in the totals above.",
+    "The amount on each row is what you will receive for that assignment; the items under it add up to it. Repair fee is what the platform Guarantee pays a reassigned worker for a warranty repair. Dispute ruling is what an operator awarded you when settling a dispute. Recovery deductions (taken in the payout batch) and Additional Bonuses are not listed per assignment and are counted only in the totals above.",
   "worker.earnings.fundStatus.locked": "Locked",
   "worker.earnings.fundStatus.payable": "Ready for payout",
   "worker.earnings.fundStatus.inTransfer": "In transfer",

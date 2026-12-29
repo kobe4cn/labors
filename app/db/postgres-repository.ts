@@ -6157,6 +6157,32 @@ export class PostgresRepository implements Repository {
     return new Map(rows.map((row) => [row.jobId, jobOpenPhaseFromRow(row)]));
   }
 
+  async listActiveOpenJobPhases(
+    now: Date,
+  ): Promise<Map<string, JobOpenPhase>> {
+    // 仍生效的开放阶段（#3299）：一条 join 查询，行数只随「正在阶段中」
+    // 的单数增长。两个 until 条件都要带上（含端点口径同
+    // openPhaseAccess）：含压缩与跳过的阶段两者可能相等，只看
+    // priorityUntil 会跟端口文档的口径对不上；已公开（两个 until 都
+    // ≤ now）与非 open 的 Job 不返回。
+    const rows = await this.db
+      .select({ p: schema.jobOpenPhases })
+      .from(schema.jobOpenPhases)
+      .innerJoin(schema.jobs, eq(schema.jobs.id, schema.jobOpenPhases.jobId))
+      .where(
+        and(
+          eq(schema.jobs.status, "open"),
+          or(
+            gt(schema.jobOpenPhases.favoriteUntil, now),
+            gt(schema.jobOpenPhases.priorityUntil, now),
+          ),
+        ),
+      );
+    return new Map(
+      rows.map((row) => [row.p.jobId, jobOpenPhaseFromRow(row.p)]),
+    );
+  }
+
   async markJobOpenPhasePushed(
     jobId: string,
     boundaries: { favoriteUntil?: Date; priorityUntil?: Date },
