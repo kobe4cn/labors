@@ -365,6 +365,16 @@ describe("notificationHref：Requester 的跳转表", () => {
     };
     expect(notificationHref("requester", event)).toBeNull();
   });
+
+  it("warrantyRecoveryRecorded：Requester → null（Recovery 只发给原 Worker，#3328）", () => {
+    const event: NotificationEvent = {
+      kind: "warrantyRecoveryRecorded",
+      jobId: "j-59",
+      assignmentId: "a-59",
+      claimId: "claim-59",
+    };
+    expect(notificationHref("requester", event)).toBeNull();
+  });
 });
 
 describe("notificationHref：Worker 的跳转表", () => {
@@ -718,6 +728,18 @@ describe("notificationHref：Worker 的跳转表", () => {
       claimId: "claim-58",
     };
     expect(notificationHref("worker", event)).toBeNull();
+  });
+
+  it("warrantyRecoveryRecorded → /worker/assignments/:assignmentId（原 Worker 看工单，#3328）", () => {
+    const event: NotificationEvent = {
+      kind: "warrantyRecoveryRecorded",
+      jobId: "j-60",
+      assignmentId: "a-60",
+      claimId: "claim-60",
+    };
+    expect(notificationHref("worker", event)).toBe(
+      "/worker/assignments/a-60",
+    );
   });
 });
 
@@ -1144,5 +1166,16 @@ describe("notificationTextKey：每种 kind 一个文案键", () => {
         assignedRepair: false,
       }),
     ).toBe("notifications.event.warrantyClaimClosed");
+  });
+
+  it("warrantyRecoveryRecorded（#3328）", () => {
+    expect(
+      notificationTextKey({
+        kind: "warrantyRecoveryRecorded",
+        jobId: "j",
+        assignmentId: "a",
+        claimId: "claim",
+      }),
+    ).toBe("notifications.event.warrantyRecoveryRecorded");
   });
 });
