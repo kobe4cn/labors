@@ -8091,8 +8091,9 @@ test.describe.serial("主链路", () => {
       true,
     ]);
 
-    // 缺 setupIntentId 是请求体格式错误（#1923 决定 3），仍按 400 抛出，
-    // 不算「绑定失败」：单次抓取的返回体是错误响应，不是 bindFailed 数据。
+    // 缺 setupIntentId（#1923 决定 3 的这一半自 #3309 起改掉）：仍是 400，
+    // 但按返回体回 { bindFailed: true }，页面留在原地提示「绑定失败」，
+    // 不再抛进错误边界。返回体只有这个标记，不带任何 id。
     const confirmMalformed = await requester.request.post(
       `${origin}${path}.data`,
       {
@@ -8102,9 +8103,13 @@ test.describe.serial("主链路", () => {
       },
     );
     expect(confirmMalformed.status()).toBe(400);
-    const malformedText = await confirmMalformed.text();
-    expect(malformedText).toContain("ErrorResponse");
-    expect(malformedText).not.toContain("bindFailed");
+    expect(await confirmMalformed.json()).toEqual([
+      { _1: 2 },
+      "data",
+      { _3: 4 },
+      "bindFailed",
+      true,
+    ]);
   });
 
   // #829：worker-1 已登录时直接 POST 地址查询资源路由，requireRole 挡成 403。
