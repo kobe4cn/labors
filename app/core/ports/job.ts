@@ -306,6 +306,12 @@ export interface NewPriceChangeTopUp {
   fee: Cents;
   /** 支付手续费（ADR 0033 §6）：缺省 0。 */
   paymentFee?: Cents;
+  /**
+   * 并发改价条件（#3316）：调用方算差额时的 Job 价格。带了时写入前按它
+   * 比价（见 savePendingTopUp），不符抛 JobPriceChangedError；缺省不比
+   *（variation 路径与旧调用方行为不变）。
+   */
+  expectedJobPrice?: Cents;
 }
 
 /** 待持久化的 Variation Top-up：Variation 没有 id，用下标定位。 */
@@ -532,6 +538,12 @@ export interface JobRepository {
    * 沿用还是放弃（#1987）。同槽位并发新建只落一笔（PG 侧对应两个部分
    * 唯一索引 top_ups_price_change_pending_unique /
    * top_ups_variation_pending_unique），两边都拿到同一条记录。
+   *
+   * price_change 带 expectedJobPrice 时（#3316）写入前先按它比价：当前
+   * price 与它不同，抛 JobPriceChangedError——不新建也不沿用已有
+   * pending。只比价格不比状态：加价与 Grab 并发时价格没变、差额不会
+   * 错，照旧留下 pending（#482，#2041）。检查与写入在同一事务里（PG
+   * 对 Job 行加锁），比价通过后到写入之间价格不会再被并发改掉。
    */
   savePendingTopUp(topUp: NewTopUp): Promise<TopUp>;
   /**

@@ -2863,7 +2863,7 @@ describe("/operator/disputes/warranty/:claimId 裁决表单渲染", () => {
       confirmBlockedReason: "claimNotRefundable",
     });
     expect(text(html)).toContain(
-      "这张退款裁决无法确认：返修申请已不在拒绝或超时状态（例如已由平台兜底赔付或已另派）。",
+      "这张退款裁决无法确认：返修申请已不在拒绝或超时状态（例如已由 Guarantee 赔付或已另派）。",
     );
     expect(confirmForms(html)).toHaveLength(0);
   });

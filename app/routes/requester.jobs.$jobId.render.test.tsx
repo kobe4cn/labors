@@ -8610,7 +8610,7 @@ describe("/requester/jobs/:jobId 渲染：质保卡（#1542，zh-CN）", () => {
 
   // #3038：guaranteed 且对上了 Guarantee 赔付分录的 Claim，中文的金额
   // 状态行与退款状态行（按元素断言，#1101）。
-  it("#3038 guaranteed 带赔付分录（已退回）：「已由平台兜底赔付 NZ$100.00」，退款状态行「已退回原支付方式」恰好一个", () => {
+  it("#3038 guaranteed 带赔付分录（已退回）：「已由 Guarantee 赔付 NZ$100.00」，退款状态行「已退回原支付方式」恰好一个", () => {
     const html = renderDetail(
       {
         ...DETAIL,
@@ -8633,13 +8633,13 @@ describe("/requester/jobs/:jobId 渲染：质保卡（#1542，zh-CN）", () => {
     expect(cards).toHaveLength(1);
     const items = claimItems(cards[0]!);
     expect(items).toHaveLength(1);
-    expect(claimStatusOf(items[0]!)).toBe("已由平台兜底赔付 NZ$100.00");
+    expect(claimStatusOf(items[0]!)).toBe("已由 Guarantee 赔付 NZ$100.00");
     const spans = textsOf(items[0]!, "span");
     expect(spans.filter((s) => s === "已退回原支付方式")).toHaveLength(1);
     // 处理中文案与英文文案不出现（字典按语言取，不串）。
     expect(spans).not.toContain("退款处理中");
     expect(spans).not.toContain("Refund processing");
-    expect(spans).not.toContain("已由平台兜底赔付");
+    expect(spans).not.toContain("已由 Guarantee 赔付");
   });
 
   it("#3038 guaranteed 带赔付分录（处理中）：退款状态行「退款处理中」，没有已退回", () => {
@@ -8665,7 +8665,7 @@ describe("/requester/jobs/:jobId 渲染：质保卡（#1542，zh-CN）", () => {
     expect(cards).toHaveLength(1);
     const items = claimItems(cards[0]!);
     expect(items).toHaveLength(1);
-    expect(claimStatusOf(items[0]!)).toBe("已由平台兜底赔付 NZ$100.00");
+    expect(claimStatusOf(items[0]!)).toBe("已由 Guarantee 赔付 NZ$100.00");
     const spans = textsOf(items[0]!, "span");
     expect(spans.filter((s) => s === "退款处理中")).toHaveLength(1);
     expect(spans).not.toContain("已退回原支付方式");
@@ -8697,13 +8697,13 @@ describe("/requester/jobs/:jobId 渲染：质保卡（#1542，zh-CN）", () => {
     expect(cards).toHaveLength(1);
     const items = claimItems(cards[0]!);
     expect(items).toHaveLength(1);
-    expect(claimStatusOf(items[0]!)).toBe("已由平台兜底赔付 NZ$100.00");
+    expect(claimStatusOf(items[0]!)).toBe("已由 Guarantee 赔付 NZ$100.00");
     // 状态行恰好一条（先立正断言，否定断言才不空过，#1101）。
     const spans = textsOf(items[0]!, "span");
     expect(spans.filter((s) => s === "已通过线下转账退回")).toHaveLength(1);
     expect(spans).not.toContain("退款处理中");
     expect(spans).not.toContain("已退回原支付方式");
-    expect(spans).not.toContain("已由平台兜底赔付");
+    expect(spans).not.toContain("已由 Guarantee 赔付");
   });
 
   it("#3038 存量分录（status null）：状态行带金额，没有退款状态行", () => {
@@ -8730,7 +8730,7 @@ describe("/requester/jobs/:jobId 渲染：质保卡（#1542，zh-CN）", () => {
     const items = claimItems(cards[0]!);
     expect(items).toHaveLength(1);
     // 金额行存在且恰好一条（先立正断言，否定断言才不空过，#1101）。
-    expect(claimStatusOf(items[0]!)).toBe("已由平台兜底赔付 NZ$70.00");
+    expect(claimStatusOf(items[0]!)).toBe("已由 Guarantee 赔付 NZ$70.00");
     const spans = textsOf(items[0]!, "span");
     expect(
       spans.filter(
