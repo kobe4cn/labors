@@ -347,6 +347,13 @@ export interface AssignmentCommands {
    */
   getAssignmentForJob(jobId: string): Promise<Assignment | undefined>;
   /**
+   * 该 Worker 在这个 Job 上是否有过任何 Assignment（#3424）：含 withdrawn、
+   * abandonedAt 有值的放弃行与 No-show 行——工人本人有过 Assignment 的
+   * 历史单照旧能看完整详情，即使 getAssignmentForJob 已跳过被放弃的行
+   *（myAssignmentId 为 null）。按人一条查询，不随全表增长。
+   */
+  workerHasAssignmentOnJob(workerId: string, jobId: string): Promise<boolean>;
+  /**
    * Worker Abandonment（GLOSSARY「Abandonment」，#631 的 Core 命令）：
    * 该 Assignment 的 Worker 放弃履约。Time Window 开始前放弃：
    * Assignment 转 withdrawn 并写 abandonedAt、Job 回 open（重新开放
@@ -1311,6 +1318,13 @@ export function createAssignmentCommands(ctx: MarketplaceContext): AssignmentCom
       return currentAssignmentForJob(
         await repo.listAssignmentsForJobs([jobId]),
         jobId,
+      );
+    },
+
+    async workerHasAssignmentOnJob(workerId, jobId) {
+      // 含所有状态（接口注释）：放弃行、No-show 行都算「本人有过」。
+      return (await repo.listAssignmentsForWorker(workerId)).some(
+        (assignment) => assignment.jobId === jobId,
       );
     },
   };

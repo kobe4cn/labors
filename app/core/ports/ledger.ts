@@ -297,21 +297,20 @@ export interface LedgerRepository {
     limit: number,
   ): Promise<(LedgerEntry & { jobId: string })[]>;
   /**
-   * 退满的 Job 发 jobRefunded 站内通知前的占位（#3298）：多调度进程并发、
-   * 或同一 Job 的分录被限量切到多轮派发时，同一个 Job 也只发一条。键是
-   * (jobId, lastEntryId)——lastEntryId 取本轮该 Job 最后一条退款分录的
-   * id（listPendingRefundEntries 按 seq 升序，同批分录无论被几个进程、
-   * 切成几轮处理，最后一条分录 id 相同，只能占到一次）；Job 后来又产生
-   * 新的退款（先降价退一部分、再取消退剩余）会有新分录、新键，还能再发
-   * 一条。该 Job 还有待派发的退款分录（与 listPendingRefundEntries 同一
-   * 份口径，只是限定这个 Job、不限量）时返回 false 且不写占位——跨批的
-   * 第一轮自然不发，只在最后一轮发。首次占位返回 true，已占过（同键）
-   * 返回 false。
+   * 退满的 Job 发 jobRefunded 站内通知前的占位（#3298、#3432）：多调度
+   * 进程并发、或同一 Job 的分录被限量切到多轮派发时，同一个 Job 也只发
+   * 一条。键由仓库在 claim 时取——该 Job 当前 seq 最大的那条退款分录
+   * （形状同 listPendingRefundEntries，但不含「已处理」条件）的 id，
+   * 不再由调用方按自己的待派发窗口传入：两个调度进程即使取到的窗口
+   * 不同，对同一 Job 算出的键也相同，只有一个能占位成功。Job 后来又
+   * 产生新的退款（先降价退一部分、再取消退剩余）会有新分录、新键，
+   * 还能再发一条。该 Job 还有待派发的退款分录（与
+   * listPendingRefundEntries 同一份口径，只是限定这个 Job、不限量）、
+   * 已经占过（同键）、或没有任何退款分录，这三种情况都返回 null 且
+   * 不写占位——跨批的第一轮自然不发，只在最后一轮发。成功时返回占到的
+   * 键（lastEntryId）。
    */
-  claimJobRefundedNotice(
-    jobId: string,
-    lastEntryId: string,
-  ): Promise<boolean>;
+  claimJobRefundedNotice(jobId: string): Promise<string | null>;
   /**
    * 按 Job 一次查出网关退款与退款差额记录（#1873）：详情页按每条退款
    * 分录的网关结果显示 Refunded / Refund processing。只返回给定 Job 的
