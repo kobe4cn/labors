@@ -35,6 +35,7 @@ import { DEFAULT_NO_SHOW_GRACE_MINUTES } from "../app/core/no-show";
 import { FakeNotifier } from "../app/core/fakes";
 import { noShowRule } from "../app/core/no-show-rule";
 import type { Assignment, GeoFix } from "../app/core/ports";
+import { PostgresDisputeStore } from "../app/db/postgres-dispute-store";
 import { PostgresIdentityVerificationStore } from "../app/db/postgres-identity-verification-store";
 import { PostgresNotifier } from "../app/db/postgres-notifier";
 import { PostgresAuditLog } from "../app/db/postgres-audit-log";
@@ -70,6 +71,7 @@ import {
 import {
   advanceRefunds,
   backdateReworkOrder,
+  disputes,
   e2ePhotoStore,
   marketplace,
   moveJobStartToSoon,
@@ -14875,6 +14877,65 @@ test.describe.serial("主链路", () => {
     }
   });
 
+  // 已撤销的 No-show 显示在工人扣分记录里（#3311 票面 Browser check）：
+  // 现建 Worker（不动共享账号的分数），判 No-show 后由 Worker 申诉、
+  // 裁定误判成立（命令层，写法同 no-show-appeal 的「裁定维持」用例）。
+  // 「我的」页分数回到 100，明细恰好一行，分值处是「已撤销，已还 40 分」
+  // 而不是 −40，中英文各一。
+  test("「我的」页 Reliability：No-show 误判成立后明细显示已撤销、已还 40 分，分数 100，中英文（#3311）", async ({
+    browser,
+  }) => {
+    const worker = await repo.createUser({
+      phone: "+64210033111",
+      role: "worker",
+    });
+    const job = await publishE2eJob("requester-1", "E2E overturned no-show reliability job");
+    const assignment = await grab(worker.id, job.id);
+    await repo.transitionAssignment(
+      { ...assignment, status: "withdrawn", noShowAt: new Date() },
+      preconditionOf("grabbed", assignment),
+    );
+    await disputes().openNoShowAppeal(worker.id, assignment.id, {
+      text: "I was there on time.",
+      lang: "en",
+    });
+    const resolved = await new PostgresDisputeStore(pool).resolveNoShowAppeal(
+      assignment.id,
+      { verdict: "noShowOverturned", operatorId: "operator-2", at: new Date() },
+    );
+    expect(resolved?.noShowVerdict).toBe("noShowOverturned");
+
+    const context = await browser.newContext({
+      baseURL: process.env.E2E_BASE_URL,
+    });
+    const page = await context.newPage();
+    try {
+      await login(page, "+64210033111", "/worker/me");
+      const card = page
+        .getByRole("heading", { level: 2, name: "Reliability", exact: true })
+        .locator("..");
+      await expect(
+        card.getByRole("definition").first(),
+      ).toHaveText("100");
+      await expect(card.locator("li")).toHaveText([
+        `No-show · ${formatDayKey(localDayKey(new Date()), "en")} · Overturned, 40 points refunded`,
+      ]);
+
+      await switchLang(page, "zh-CN", "/worker/me");
+      await expect(page.locator("html")).toHaveAttribute("lang", "zh-CN");
+      await expect(
+        page
+          .getByRole("heading", { level: 2, name: "Reliability", exact: true })
+          .locator("..")
+          .locator("li"),
+      ).toHaveText([
+        `No-show · ${formatDayKey(localDayKey(new Date()), "zh-CN")} · 已撤销，已还 40 分`,
+      ]);
+    } finally {
+      await context.close();
+    }
+  });
+
   // 开始后放弃通知 Requester（#1825 浏览器验收沉淀，真实触发）：夹具发一张
   // Time Window 3 秒后就开的单，由现建 Worker 抢（理由同免责退出用例：
   // withdrawn Assignment 会进 Worker 的列表、不共用 worker-1，也避开
@@ -24293,6 +24354,53 @@ test.describe.serial("主链路", () => {
     await expect(items.nth(1)).not.toHaveAttribute("aria-current", "step");
     await expect(page.getByAltText("Photo before starting")).toHaveCount(2);
     expect(await recordedCapturedAt(page)).toEqual([mergedLastModified]);
+  });
+
+  // 完工照片一次选超上限（#3311 票面 Browser check）：现建 Worker 抢单并
+  // 签到（夹具），在完工表单的拍照输入上一次选 11 张——mergeFiles 截到
+  // 10 张，页面出现「最多 10 张，已保留前 10 张」，计数显示 10 张，带
+  // name 的隐藏 input 里恰好 10 个文件；选之前没有提示。
+  test("完工照片一次选 11 张：保留前 10 张并提示，计数 10 张，中文（#3311）", async ({
+    browser,
+  }) => {
+    const worker = await repo.createUser({
+      phone: "+64210033112",
+      role: "worker",
+    });
+    const job = await publishE2eJob("requester-1", "E2E completion photo cap job");
+    const assignment = await grabAndCheckIn(worker.id, job.id);
+
+    const context = await browser.newContext({
+      baseURL: process.env.E2E_BASE_URL,
+    });
+    const page = await context.newPage();
+    try {
+      await login(page, "+64210033112", `/worker/assignments/${assignment.id}`);
+      await switchLang(page, "zh-CN", `/worker/assignments/${assignment.id}`);
+      // 等 hydrate 翻面（#2642）后再动文件控件。
+      await expect(page.getByText("拍照", { exact: true })).toBeVisible();
+      const hint = page.getByText("最多 10 张，已保留前 10 张", { exact: true });
+      const photo = (i: number) => ({
+        ...PLACEHOLDER_JPEG_PHOTO,
+        name: `cap-${i}.jpg`,
+      });
+
+      // 选之前没有提示；一次选 11 张：截到 10 张并提示。
+      await expect(hint).toHaveCount(0);
+      await page
+        .getByLabel("完工照片")
+        .setInputFiles(Array.from({ length: 11 }, (_, i) => photo(i)));
+      await expect(page.getByText("已拍 10 张")).toBeVisible();
+      await expect(hint).toBeVisible();
+      await expect(hint).toHaveAttribute("aria-live", "polite");
+      expect(
+        await page
+          .locator('input[name="photos"]')
+          .evaluate((el) => (el as HTMLInputElement).files?.length),
+      ).toBe(10);
+    } finally {
+      await context.close();
+    }
   });
 
   // #1295（票面 Browser check）：证据页财务确认裁决。另建 Worker 与新单
