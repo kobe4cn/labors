@@ -1,10 +1,12 @@
 // #3414（#3341 第 1 部分）：createPaymentIntent 遇网关限流（429）的
-// 有限退避重试。SDK 默认不重试 429（stripe-node 23.3.0 的
-// maxNetworkRetries 默认 0，_shouldRetry 只重试断连、409、5xx），装饰器
-// 是唯一的 429 重试，接在服务端网关上（buildServerPaymentGateway 的真实
+// 有限退避重试。stripe-node 23.3.0 在 Node 下 maxNetworkRetries 默认 2
+// （PlatformFunctions.getDefaultMaxNetworkRetries），但 _shouldRetry 按
+// 状态码只重试断连、409、5xx，不按 429 重试；只有响应带
+// Stripe-Should-Retry: true 时才会连 429 也重试（最多 2 次，每次约
+// 0.5s）。装饰器接在服务端网关上（buildServerPaymentGateway 的真实
 // Stripe 分支）；假网关不包，测试用 failNextPaymentIntents 直接控制。
 // 退避在当前请求里 await 等待：不起后台定时器、不在进程内记状态（多
-// 实例约束），总等待约 600ms。
+// 实例约束），装饰器自身总等待约 600ms。
 
 import type {
   CreatePaymentIntentInput,
