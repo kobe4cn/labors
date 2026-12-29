@@ -1,7 +1,7 @@
 // 英文发单方评分条数按单复数显示（#3495，父票 #3462 的 Scenario）：
 // Worker 英文登录 → 抢单列表卡片看到发单方评分「4.0 (1 rating)」（不再
-// 出现 rating(s)）→ 点进详情页看到同样的文案。中文「（N 条评分）」的
-// 断言在 worker.jobs.render.test.tsx 的渲染测试里，这里不重复。
+// 出现 rating(s)）→ 点进详情页看到同样的文案；再切中文看「4.0（1 条
+// 评分）」，补第 2 条评分后中英文各看一遍多条（4.5，2 条）。
 //
 // 自成一个文件：账号与 Job 都是本文件专用，不碰 main-flow 那条共用种子
 // 账号的链。发单方 R 的 1 条评分来自 Worker A 的真实评分链（Grab →
@@ -31,6 +31,7 @@ import {
   submitEvidence,
 } from "./support/flow";
 import { gotoOpenJobCard } from "./support/job-toolbar";
+import { switchLang } from "./support/lang";
 import { login } from "./support/login";
 import { clickNav } from "./support/navigation";
 
@@ -109,7 +110,7 @@ async function restoreOpenPhase(
   }
 }
 
-test("英文评分条数按单复数显示：1 条评分的 Job 卡片与详情页显示 4.0 (1 rating)，不含 rating(s)（#3495）", async () => {
+test("评分条数按单复数显示：1 条「4.0 (1 rating)」、2 条「4.5 (2 ratings)」，中文「（N 条评分）」不变，卡片与详情页一致（#3495）", async () => {
   // Jobs 可见性按 Worker 资料过滤（#1535），没有资料时列表是空的；不压
   // open phase 时新号 Grab 被禁用。快照要先取：publishE2eJob 的窗口从
   // 发布时起算，后压会漏掉已走过的窗口。
@@ -168,6 +169,45 @@ test("英文评分条数按单复数显示：1 条评分的 Job 卡片与详情�
     // 否定断言才不空过。
     await expect(viewer.getByText("4.0 (1 rating)")).toHaveCount(1);
     await expect(viewer.getByText("rating(s)")).toHaveCount(0);
+
+    // ---- 中文 1 条：文案不变「4.0（1 条评分）」，卡片与详情页 ----
+    const detailUrl = `/worker/jobs/${openJob.id}`;
+    await switchLang(viewer, "zh-CN", detailUrl);
+    await expect(viewer.getByText("4.0（1 条评分）")).toHaveCount(1);
+    const zhCard = await gotoOpenJobCard(viewer, openJob.id);
+    await expect(zhCard).toContainText("4.0（1 条评分）");
+
+    // ---- 多条：A 再完成一张 R 的单并评 5 分，R 聚合成 {4.5, 2} ----
+    const ratedJob2 = await publishE2eJob(
+      ACCOUNTS.requester.id,
+      `${JOB_TITLE} rated 2`,
+    );
+    const assignment2 = await grabAndCheckIn(
+      ACCOUNTS.raterWorker.id,
+      ratedJob2.id,
+    );
+    await submitEvidence(ACCOUNTS.raterWorker.id, assignment2.id);
+    await acceptAssignment(ACCOUNTS.requester.id, assignment2.id);
+    await marketplace().rateAssignment({
+      raterId: ACCOUNTS.raterWorker.id,
+      side: "worker",
+      assignmentId: assignment2.id,
+      score: 5,
+    });
+
+    // 中文多条：「4.5（2 条评分）」。
+    const zhCard2 = await gotoOpenJobCard(viewer, openJob.id);
+    await expect(zhCard2).toContainText("4.5（2 条评分）");
+    await viewer.goto(detailUrl);
+    await expect(viewer.getByText("4.5（2 条评分）")).toHaveCount(1);
+
+    // 英文多条：「4.5 (2 ratings)」，不出现「(2 rating)」这类单数混用。
+    await switchLang(viewer, "en", detailUrl);
+    await expect(viewer.getByText("4.5 (2 ratings)")).toHaveCount(1);
+    await expect(viewer.getByText("(2 rating)")).toHaveCount(0);
+    const enCard2 = await gotoOpenJobCard(viewer, openJob.id);
+    await expect(enCard2).toContainText("4.5 (2 ratings)");
+    await expect(enCard2).not.toContainText("rating(s)");
   } finally {
     await cancelIfStillOpen(ACCOUNTS.requester.id, jobId);
     await restoreOpenPhase(openPhaseSnapshot);
