@@ -457,8 +457,11 @@ function actorEvent(
  * 逐行生成——提交（时刻取 Assignment.disputedAt，由调用方传入；发起人
  * 没有留痕——打回到期规则自动转 disputed——时相关人显示系统）、返工
  * 指令、交终裁、裁决提交、财务确认与裁决生效。裁决生效只在 resolvedAt
- * 有值时生成（Rework 裁决不动钱、不写 resolvedAt）；资金类裁决的
- * confirmedAt 与 resolvedAt 同笔写入，同刻时财务确认排前（KIND_ORDER）。
+ * 有值时生成（Rework 裁决不动钱、不写 resolvedAt），相关人是确认裁决的
+ * finance 运营（R5-19，#3366；confirmedAt 与 resolvedAt 同笔写入，
+ * confirmedBy 缺失只会是脏数据，回落提交人——提交人另有裁决提交行）；
+ * 资金类裁决的 confirmedAt 与 resolvedAt 同笔写入，同刻时财务确认排前
+ * （KIND_ORDER）。
  * kind = noShow 的申诉记录不进这里（调用方跳过）：它的判定与撤销已由
  * noShow / noShowOverturned 事件表达。
  */
@@ -487,7 +490,16 @@ function disputeEvents(
     events.push(actorEvent(record.confirmedAt, "verdictConfirmed", record.confirmedBy));
   }
   if (record.resolvedAt !== undefined) {
-    events.push(actorEvent(record.resolvedAt, "disputeResolved", record.submittedBy));
+    // 相关人是确认裁决的 finance 运营（R5-19，#3366），不是提交裁决的
+    // 普通运营（提交人已有上面的 verdictSubmitted 行）；confirmedBy 缺失
+    // 只会是脏数据，回落提交人。
+    events.push(
+      actorEvent(
+        record.resolvedAt,
+        "disputeResolved",
+        record.confirmedBy ?? record.submittedBy,
+      ),
+    );
   }
   return events;
 }

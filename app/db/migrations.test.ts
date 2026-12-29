@@ -864,10 +864,10 @@ describe("requester_worker_marks worker_id 索引迁移：一句 CREATE INDEX（
 });
 
 describe("audit_log 迁移：挡全表清空的语句级触发器（#3315，AUD-014）", () => {
-  const files = migrationFiles().filter((name) => name.startsWith("0121_"));
+  const files = migrationFiles().filter((name) => name.startsWith("0122_"));
 
-  it("drizzle 下有且只有一个 0121 迁移", () => {
-    expect(files, "drizzle/ 下应有且只有一个 0121_ 迁移").toHaveLength(1);
+  it("drizzle 下有且只有一个 0122 迁移", () => {
+    expect(files, "drizzle/ 下应有且只有一个 0122_ 迁移").toHaveLength(1);
   });
 
   it("报错文本与语句级触发器结构都在迁移里（触发器在迁移手写，不进快照，只能这样锁住）", () => {
@@ -883,16 +883,16 @@ describe("audit_log 迁移：挡全表清空的语句级触发器（#3315，AUD-
   });
 });
 
-describe("迁移白名单只放行 0121 的挡全表清空触发器（#3315，AUD-014）", () => {
+describe("迁移白名单只放行 0122 的挡全表清空触发器（#3315，AUD-014）", () => {
   const triggerStatement =
     "CREATE TRIGGER audit_log_no_truncate_trigger BEFORE TRUNCATE ON audit_log FOR EACH STATEMENT EXECUTE FUNCTION audit_log_no_truncate();";
 
-  it("这句在 0121_ 文件里放行", () => {
-    expect(forbiddenIn("0121_anything.sql", triggerStatement)).toEqual([]);
+  it("这句在 0122_ 文件里放行", () => {
+    expect(forbiddenIn("0122_anything.sql", triggerStatement)).toEqual([]);
   });
 
   it("同一句换一个文件名就失败", () => {
-    const violations = forbiddenIn("0122_next_one.sql", triggerStatement);
+    const violations = forbiddenIn("0123_next_one.sql", triggerStatement);
     expect(violations.length).toBeGreaterThan(0);
     expect(violations.join("；")).toContain("TRUNCATE");
   });
@@ -910,13 +910,13 @@ describe("迁移白名单只放行 0121 的挡全表清空触发器（#3315，AU
       triggerStatement.replace("ON audit_log", "ON ledger_entries"),
       triggerStatement.replace("FOR EACH STATEMENT", "FOR EACH ROW"),
     ]) {
-      expect(forbiddenIn("0121_anything.sql", sql).length).toBeGreaterThan(0);
+      expect(forbiddenIn("0122_anything.sql", sql).length).toBeGreaterThan(0);
     }
   });
 
-  it("真实的 0121 迁移确实依赖白名单：触发器语句被放行、换文件就被扫出", () => {
-    const files = migrationFiles().filter((name) => name.startsWith("0121_"));
-    expect(files, "drizzle/ 下应有且只有一个 0121_ 迁移").toHaveLength(1);
+  it("真实的 0122 迁移确实依赖白名单：触发器语句被放行、换文件就被扫出", () => {
+    const files = migrationFiles().filter((name) => name.startsWith("0122_"));
+    expect(files, "drizzle/ 下应有且只有一个 0122_ 迁移").toHaveLength(1);
     const sql = readFileSync(`drizzle/${files[0]}`, "utf8");
     expect(forbiddenIn(files[0], sql)).toEqual([]);
     expect(forbiddenIn("0099_not_whitelisted.sql", sql).length).toBeGreaterThan(

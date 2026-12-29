@@ -2179,9 +2179,9 @@ describePg("PostgresRepository 契约", () => {
     await truncateAll(pool);
   });
 
-  // audit_log 只追加（触发器在迁移 0107 / 0121 手写，不进 snapshot，只能
+  // audit_log 只追加（触发器在迁移 0107 / 0122 手写，不进 snapshot，只能
   // 靠用例锁住）：UPDATE 与 DELETE 被行级触发器拒（AUD-014 后全表清空
-  // 由 0121 的语句级触发器拒），报错文本都是 audit_log is append-only。
+  // 由 0122 的语句级触发器拒），报错文本都是 audit_log is append-only。
   it("audit_log 只允许插入：改写、移除与全表清空都被拒绝，报错文本 audit_log is append-only", async () => {
     await truncateAll(pool);
     const log = new PostgresAuditLog(pool);
@@ -2201,7 +2201,7 @@ describePg("PostgresRepository 契约", () => {
     await expect(
       pool.query("DELETE FROM audit_log"),
     ).rejects.toThrow(/audit_log is append-only/);
-    // 行级触发器不拦全表清空（AUD-014），由 0121 的语句级触发器挡住
+    // 行级触发器不拦全表清空（AUD-014），由 0122 的语句级触发器挡住
     await expect(pool.query("TRUNCATE audit_log")).rejects.toThrow(
       /audit_log is append-only/,
     );
@@ -5832,6 +5832,104 @@ describePg("clearAssignmentLocations 8 列置 NULL（PG 专属）", () => {
     for (const column of Object.values(rows[0])) {
       expect(column).toBeNull();
     }
+  });
+
+  it("带 bands 清理后距离档落库：只给一相时另一相列保持 NULL（#3325 第 7 项）", async () => {
+    const makeAccepted = async (title: string, workerId: string) => {
+      const job = await repo.saveJob(openJob(title));
+      const claimed = await repo.claimJob(job.id, workerId, GRAB_AT);
+      if (claimed === undefined) {
+        throw new Error("前置 claimJob 意外返回 undefined");
+      }
+      const accepted: Assignment = {
+        ...claimed,
+        status: "accepted",
+        acceptedAt: new Date("2026-01-05T12:10:00.000Z"),
+        checkInLocation: {
+          lat: -36.8485,
+          lng: 174.7633,
+          accuracyM: 13,
+          capturedAt: new Date("2026-01-05T09:04:30.000Z"),
+        },
+        evidence: {
+          photoRefs: ["photo-1"],
+          note: { text: "all done", lang: "en" },
+          submittedAt: new Date("2026-01-05T11:40:00.000Z"),
+          location: {
+            lat: -41.2865,
+            lng: 174.7762,
+            accuracyM: 0,
+            capturedAt: new Date("2026-01-05T11:39:30.000Z"),
+          },
+        },
+      };
+      const saved = await repo.transitionAssignment(accepted, {
+        status: "grabbed",
+        rejections: 0,
+        variations: 0,
+        variationPending: false,
+        disputed: false,
+      });
+      if (saved === undefined) {
+        throw new Error("前置 transitionAssignment 意外返回 undefined");
+      }
+      return accepted;
+    };
+    const both = await makeAccepted("距离档双相落库", "worker-1");
+    const checkInOnly = await makeAccepted("距离档只给一相", "worker-2");
+
+    expect(
+      await repo.clearAssignmentLocations(
+        [both.id, checkInOnly.id],
+        new Map([
+          [both.id, { checkIn: "within500m", evidence: "beyond2km" }],
+          [checkInOnly.id, { checkIn: "unavailable" }],
+        ]),
+      ),
+    ).toBe(2);
+
+    const { rows } = await pool.query(
+      `SELECT id, check_in_distance_band, evidence_distance_band,
+              check_in_lat, evidence_located_at
+         FROM assignments WHERE id = ANY($1) ORDER BY id`,
+      [[both.id, checkInOnly.id]],
+    );
+    expect(rows).toHaveLength(2);
+    const byId = new Map(rows.map((row) => [row.id as string, row]));
+    expect(byId.get(both.id)?.check_in_distance_band).toBe("within500m");
+    expect(byId.get(both.id)?.evidence_distance_band).toBe("beyond2km");
+    // 该相没给值：距离档列保持 NULL，读回才无此键
+    expect(byId.get(checkInOnly.id)?.check_in_distance_band).toBe("unavailable");
+    expect(byId.get(checkInOnly.id)?.evidence_distance_band).toBeNull();
+    // 8 列定位仍全 NULL
+    expect(byId.get(both.id)?.check_in_lat).toBeNull();
+    expect(byId.get(both.id)?.evidence_located_at).toBeNull();
+  });
+
+  it("距离档列拒绝白名单以外的值：CHECK 约束生效（#3325 第 7 项）", async () => {
+    const job = await repo.saveJob(openJob("距离档 CHECK"));
+    const claimed = await repo.claimJob(job.id, "worker-1", GRAB_AT);
+    if (claimed === undefined) {
+      throw new Error("前置 claimJob 意外返回 undefined");
+    }
+
+    const rejection = pool.query(
+      `UPDATE assignments SET check_in_distance_band = '500m' WHERE id = $1`,
+      [claimed.id],
+    );
+    await expect(rejection).rejects.toMatchObject({ code: "23514" });
+    await expect(rejection).rejects.toThrow(
+      /assignments_check_in_distance_band_check/,
+    );
+
+    const evidenceRejection = pool.query(
+      `UPDATE assignments SET evidence_distance_band = '2km+' WHERE id = $1`,
+      [claimed.id],
+    );
+    await expect(evidenceRejection).rejects.toMatchObject({ code: "23514" });
+    await expect(evidenceRejection).rejects.toThrow(
+      /assignments_evidence_distance_band_check/,
+    );
   });
 });
 

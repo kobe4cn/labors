@@ -39,8 +39,8 @@ const PRESERVED_TABLES = new Set([
 ]);
 
 /**
- * audit_log 挡全表清空的触发器（0121 迁移加，AUD-014）在不在：旧库还没跑
- * 0121 时跳过禁用，不报错。按名字查 pg_class / pg_trigger，不 cast regclass
+ * audit_log 挡全表清空的触发器（0122 迁移加，AUD-014）在不在：旧库还没跑
+ * 0122 时跳过禁用，不报错。按名字查 pg_class / pg_trigger，不 cast regclass
  * ——表还不存在时 cast 会直接抛错。（与 app/db/test-db.ts 各有一份：那边的
  * 模块顶层 import 了 vitest，这边不能反向依赖。）
  */
@@ -62,7 +62,7 @@ export async function truncateAllTables(pool: Pool): Promise<void> {
     return;
   }
   const tables = rows.map((row) => `"${row.tablename}"`).join(", ");
-  // audit_log 被 0121 的语句级触发器挡住清空（AUD-014）：在本事务里先
+  // audit_log 被 0122 的语句级触发器挡住清空（AUD-014）：在本事务里先
   // DISABLE、清完再 ENABLE，出错 ROLLBACK 不会把禁用状态留在库里；TRUNCATE
   // 与两条 ALTER 在同一条连接上执行（DISABLE 持有 audit_log 的排他锁，换
   // 连接会等锁到死锁）。
