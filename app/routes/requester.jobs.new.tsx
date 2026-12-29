@@ -682,6 +682,8 @@ function NoPaymentMethodWarning({
   if (org?.hasPaymentMethod !== false) {
     return null;
   }
+  // 间距包在外层 div 上：className 走 Alert 的 rest 展开会改变属性顺序
+  // （测试的标记断言按 role 开标签定位）。
   if (org.isAdmin === true) {
     return (
       <div className="mt-4">
@@ -693,8 +695,6 @@ function NoPaymentMethodWarning({
           )}
         >
           <p>{t(lang, "requester.postJob.orgError.noPaymentMethodAdmin.body")}</p>
-          {/* className 走 Alert 的 rest 展开会改变属性顺序（测试的标记
-              断言按 role 开标签定位），间距包在外层 div 上。 */}
           <Button
             as="link"
             to={`/requester/organizations/${org.id}/payment-method`}
