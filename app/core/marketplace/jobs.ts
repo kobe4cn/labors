@@ -29,7 +29,11 @@ import {
 } from "../no-show-reopen-extension";
 import { opsAlert } from "../ops-alert";
 import { canPayTopUp, exceedsPaymentLimit } from "../payment-limit";
-import { PaymentIntentConflictError, RefundAlreadyCompletedError } from "../ports";
+import {
+  isGatewayRateLimitedError,
+  PaymentIntentConflictError,
+  RefundAlreadyCompletedError,
+} from "../ports";
 import type {
   Assignment,
   CategorySnapshot,
@@ -179,13 +183,14 @@ export function isReopenEndInvalidError(
 
 /**
  * 支付失败的原因码白名单（#1125，ADR 0010）：failJobPayment 只接受这
- * 三个机器码，网关的原始 error.message 与发卡行的原始 declineCode 不
+ * 四个机器码，网关的原始 error.message 与发卡行的原始 declineCode 不
  * 入库、不进日志。#524 通知管理员要用其中的 requires_action。
  */
 export const PAYMENT_FAILURE_REASONS = [
   "requires_action",
   "card_declined",
   "gateway_error",
+  "rate_limited",
 ] as const;
 
 export type PaymentFailureReason = (typeof PAYMENT_FAILURE_REASONS)[number];
@@ -827,7 +832,9 @@ export interface JobCommands {
    * 传了 reason（#1125）：写入付款记录的 failureReason，只接受
    * PAYMENT_FAILURE_REASONS 白名单里的机器码——网关的原始错误消息与
    * 发卡行的原始 declineCode 不入库。不传时不写（undefined，个人付款
-   * 的行为不变）。
+   * 的行为不变）。个人付款的 rate_limited（#3415）是 #523 决定 4 的
+   * 例外：限流时请求没被受理、必然没扣款，写原因发单页才能显示
+   * 「支付服务繁忙」。
    *
    * reason 是 requires_action 时（#524，ADR 0010：发卡行要求验证，Job
    * 不发布）：Organization 的全部管理员各收一条
@@ -905,8 +912,9 @@ export function createJobCommands(ctx: MarketplaceContext): JobCommands {
    * 都交给 failJobPayment（通知它自己发，这里不重复发）。它自己的报错
    * 兜住，不能盖掉调用方的原错误——原错误由调用方在 await 之后自己抛。
    * reason 只在离线扣款时给 gateway_error（#523 决定 4：个人付款的行为
-   * 不变，不写原因）；网关超时但意图实际已建好的情况由 webhook 兜底
-   * 关联（#1126）接住。
+   * 不变，不写原因），个人付款只在网关明确限流时给 rate_limited
+   * （#3415，该决定唯一例外）；网关超时但意图实际已建好的情况由
+   * webhook 兜底关联（#1126）接住。
    */
   async function failAfterGatewayError(
     jobId: string,
@@ -1669,7 +1677,13 @@ export function createJobCommands(ctx: MarketplaceContext): JobCommands {
           // intent 时付款页 302 回详情页，intent 不会被确认、收不到
           // succeeded。真收到时走 payment-fallback-mismatch 告警、人工
           // 对账（#1342）。
-          await failAfterGatewayError(job.id, undefined);
+          // #3415：网关明确限流（#3414）是 #523 决定 4 的例外——
+          // 限流时请求没被受理、必然没扣款，写 rate_limited 让发单页
+          // 显示「支付服务繁忙」；其他错误照旧不写原因。
+          await failAfterGatewayError(
+            job.id,
+            isGatewayRateLimitedError(err) ? "rate_limited" : undefined,
+          );
           throw err;
         }
         return job;

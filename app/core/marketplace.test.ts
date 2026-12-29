@@ -21,7 +21,7 @@ import {
   type ChangeJobPriceResult,
 } from "./marketplace/jobs";
 import { cancelAndVoidTopUp } from "./marketplace/top-up-void";
-import type { SavedPaymentMethod } from "./ports";
+import { GatewayRateLimitedError, type SavedPaymentMethod } from "./ports";
 import {
   DEFAULT_SERVICE_FEE_RATE,
   PRESET_CATEGORIES,
@@ -598,6 +598,58 @@ describe("publishJob", () => {
 
   // 提交令牌（#1433）：形状合法的小写 UUID（表单层只认这个形状）。
   const submissionToken = "01234567-89ab-cdef-0123-456789abcdef";
+
+  // #3415：假网关不包限流退避装饰器（marketplace.server.ts 只包真实
+  // Stripe 分支），注入 1 次限流错误就等于「重试仍失败」。
+  it("个人发布网关限流（重试仍失败）：Job 转 paymentFailed、原因 rate_limited，原错误照样抛出（#3415）", async () => {
+    const { repo, payments, notifier, marketplace } = await setup({
+      instantPayment: false,
+    });
+
+    payments.failNextPaymentIntents(1, new GatewayRateLimitedError());
+    await expect(
+      marketplace.publishJob({
+        ...publishInput("r1"),
+        categoryId: "plumbing",
+      }),
+    ).rejects.toThrow(GatewayRateLimitedError);
+
+    const [job] = await repo.listJobs();
+    assert(job !== undefined);
+    expect(job.status).toBe("paymentFailed");
+    const failedPayment = await repo.getJobPayment(job.id);
+    assert(failedPayment !== undefined);
+    expect(failedPayment.failureReason).toBe("rate_limited");
+    // 限流时请求没被受理，网关不留意图记录
+    expect(payments.paymentIntents).toEqual([]);
+    // 只发一条 jobPaymentFailed（failJobPayment 发，这里不重复发）
+    expect(
+      notifier.items.map((n) => ({ userId: n.userId, event: n.event })),
+    ).toEqual([
+      { userId: "r1", event: { kind: "jobPaymentFailed", jobId: job.id } },
+    ]);
+  });
+
+  it("离线扣款网关限流：原因仍写 gateway_error，不写 rate_limited（#3415 只改个人路径）", async () => {
+    const { repo, payments, marketplace } = await setup({
+      instantPayment: false,
+    });
+    payments.failNextPaymentIntents(1, new GatewayRateLimitedError());
+
+    await expect(
+      marketplace.publishJob({
+        ...publishInput("r1"),
+        customer: savedMethod,
+      }),
+    ).rejects.toThrow(GatewayRateLimitedError);
+
+    const [job] = await repo.listJobs();
+    assert(job !== undefined);
+    expect(job.status).toBe("paymentFailed");
+    const payment = await repo.getJobPayment(job.id);
+    assert(payment !== undefined);
+    expect(payment.failureReason).toBe("gateway_error");
+  });
 
   it("同一提交令牌发布两次：只落一张 Job、建一个 PaymentIntent，两次返回同一张（#1433）", async () => {
     const { repo, payments, marketplace } = await setup({
@@ -7094,6 +7146,27 @@ describe("Abandonment（#631）", () => {
     await expect(
       ctx2.marketplace.getAssignmentForJob(ctx2.job.id),
     ).resolves.toMatchObject({ id: ctx2.assignment.id, status: "withdrawn" });
+  });
+
+  // #3424：工人详情路由的精简分支用这个方法区分「与本人无关的单」（走
+  // closed 视图）与「本人有过 Assignment 的历史单」（照旧完整详情）。
+  // 判定按行不按状态：放弃行（abandonedAt 有值，getAssignmentForJob 已
+  // 跳过）也算「本人有过」。
+  it("workerHasAssignmentOnJob：本人放弃过的单 true、别人的单 false、没人碰过的单 false（#3424）", async () => {
+    const { marketplace, job, assignment } = await grabbedAssignment();
+    await marketplace.abandon("w1", assignment.id);
+    await expect(
+      marketplace.workerHasAssignmentOnJob("w1", job.id),
+    ).resolves.toBe(true);
+    // 别的 Worker：没碰过这张单。
+    await expect(
+      marketplace.workerHasAssignmentOnJob("w2", job.id),
+    ).resolves.toBe(false);
+    // 完全没人抢过的单也 false。
+    const untouched = await marketplace.publishJob(publishInput("r1"));
+    await expect(
+      marketplace.workerHasAssignmentOnJob("w1", untouched.id),
+    ).resolves.toBe(false);
   });
 
   it("AC2：Time Window 开始后放弃：Job 转 expired，SECURED 净额全额退给 Requester、FEE 不动", async () => {
