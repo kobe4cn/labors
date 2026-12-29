@@ -49,7 +49,16 @@ export default defineProject({
 
   gate: {
     // 合并门槛：退出码 0 算通过。输出约定（GATE_TIER / GATE_FLAKY，可以不用）见 docs/config.zh-CN.md。
-    script: () => "npm run typecheck && npm run test && npm run build && npm run smoke:prod",
+    // GATE_FULL=1（baseline、main 兜底、PR 验收门槛会设）时编排脚本要求全量跑。
+    // A 级（纯文案）快速通道（#3326）：scripts/change-tier.mjs 判定 A 时只跑
+    // typecheck、字典测试与 build，并输出一行 GATE_TIER；脚本判定不出会自己
+    // 回落 full，照旧全量。判定用「本分支相对 main 的工作区改动」。
+    script: () => {
+      const full = "npm run typecheck && npm run test && npm run build && npm run smoke:prod";
+      const i18nOnly =
+        'echo "GATE_TIER: selected i18n-only" && npm run typecheck && npx vitest run app/i18n && npm run build';
+      return `if [ "$GATE_FULL" != "1" ] && [ "$(node scripts/change-tier.mjs --gate)" = "A" ]; then ${i18nOnly}; else ${full}; fi`;
+    },
     testFile: /\S+\.(test|spec)\.[cm]?[jt]sx?/,
     typecheck: "npm run typecheck",
   },
