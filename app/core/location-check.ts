@@ -23,6 +23,7 @@
  */
 import { haversineKm, type LatLng } from "./geo";
 import { snapLatLng } from "./geo-fix";
+import type { DistanceBand } from "./ports";
 
 /** Location Mismatch 阈值（ADR 0017 / GLOSSARY）：超过才算，500 米整不算。 */
 export const LOCATION_MISMATCH_THRESHOLD_M = 500;
@@ -118,4 +119,31 @@ export function locationCheck(
     return { kind: "estimate", km: haversineKm(suburbCenter, snapped) };
   }
   return { kind: "unknown" };
+}
+
+/**
+ * 清理定位前算距离档（#3325 第 7 项，GLOSSARY：Data Retention）：坐标
+ * 清掉之后只剩这个粗档，所以必须在清理那一刻算好。档位与页面「定位
+ * 偏离」同一口径（#3441）：within500m 与其余档的分界直接复用
+ * locationCheck 的 Mismatch 判定（只 snap fix、不 snap target），不另写
+ * 距离比较；其余按精确距离分 500mTo2km / beyond2km（2000 米整还在
+ * 第二档）。调用方只在该相有定位时调用；target 不存在（estimate /
+ * unknown）时不走这里，由调用方记 unavailable。
+ */
+export function distanceBandOf(
+  target: LatLng,
+  fix: LatLng,
+): Exclude<DistanceBand, "unavailable"> {
+  const check = locationCheck(target, undefined, fix);
+  if (check.kind !== "exact") {
+    // 两个入参都非空，locationCheck 必然 exact；走到这里说明调用方
+    // 违背了「该相有定位才调用」的约定。
+    throw new Error("distanceBandOf requires a target and a fix");
+  }
+  if (!check.mismatch) return "within500m";
+  // 不用 exact 分支的 meters：它是显示用整数米（Math.round），2000.1
+  // 会被取整成 2000，档位边界就错了。
+  return haversineKm(target, snapLatLng(fix)) * 1000 <= 2000
+    ? "500mTo2km"
+    : "beyond2km";
 }

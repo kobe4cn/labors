@@ -563,6 +563,18 @@ export function notifierContract(
         },
         expected: { kind: "jobNoShowAutoCancelled", jobId: "job-ns1" },
       },
+      // 无人抢单过期（#3313）：只带 jobId，与 jobRefunded 同形；金额
+      // 等多余字段不进通知（#27 的红线，金额与状态在 Job 详情页看）。
+      {
+        kind: "jobExpiredUnclaimed",
+        event: {
+          kind: "jobExpiredUnclaimed",
+          jobId: "job-eu1",
+          amount: "50.00",
+          phone: "0210000002",
+        },
+        expected: { kind: "jobExpiredUnclaimed", jobId: "job-eu1" },
+      },
       // 发单方取消已被抢的单（#3026，R5-05）：带 jobId / assignmentId /
       // callOutPaid，金额等多余字段不进通知（#27 的红线，金额与状态在
       // Assignment 详情页看，#3027）。
@@ -882,6 +894,18 @@ export function notifierContract(
         kind: "jobNoShowAutoCancelled",
         label: "jobId 是数字",
         event: { kind: "jobNoShowAutoCancelled", jobId: 42 },
+      },
+      // 无人抢单过期（#3313）：缺 jobId、jobId 不是字符串都被拒、
+      // 不落库（读回侧对应坏行跳过）。
+      {
+        kind: "jobExpiredUnclaimed",
+        label: "缺 jobId",
+        event: { kind: "jobExpiredUnclaimed" },
+      },
+      {
+        kind: "jobExpiredUnclaimed",
+        label: "jobId 是数字",
+        event: { kind: "jobExpiredUnclaimed", jobId: 42 },
       },
       // Guarantee 线下转账已退款（#3195）：缺 jobId、jobId 不是字符串
       // 都被拒、不落库（读回侧对应坏行跳过）。

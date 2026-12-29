@@ -4,10 +4,15 @@
 // 分支（#462 Acceptance、#463 Dispute 结案），把到期 Assignment 的
 // 两组定位（Check-in 的 checkInLocation 与 Completion Evidence 的
 // evidence.location，存储里共 8 列）连同对应 Job 的取货/送达坐标
-// （#1831，ADR 0017）清掉。脚本入口与日志在 #464。
+// （#1831，ADR 0017）清掉；清理时按当时还存着的坐标把距离档算好
+// 落库（#3325 第 7 项，distanceBandOf），让「清理过」和「从未提供」
+// 分得开。脚本入口与日志在 #464。
 
 import type { DisputeStore } from "./dispute";
-import type { Repository } from "./ports";
+import type { LatLng } from "./geo";
+import { distanceBandOf, locationCheckTarget } from "./location-check";
+import type { LocationCheckPhase } from "./location-check";
+import type { DistanceBand, Job, Repository } from "./ports";
 
 /** 期限起点（Acceptance 或 Dispute 结案）之后定位再保留多久：满 90 天
  * 清空（按毫秒，不按日历天）。 */
@@ -22,13 +27,33 @@ export function isLocationExpired(since: Date, now: Date): boolean {
 }
 
 /**
+ * 一相的距离档（#3325 第 7 项）：有精确坐标（locationCheckTarget 的
+ * target）就按当时还存着的两边坐标算真实档位；没有（suburb 中心点
+ * 估算 / unknown、Job 找不到、Job 坐标已在先前清理中被清）按 ADR 0017
+ * 不做判定，记 unavailable。fix 是清理前的定位（DistanceBand 落库后
+ * 坐标即被清掉，不回传给调用方，也不进日志）。
+ */
+function distanceBandForPhase(
+  job: Job | undefined,
+  phase: LocationCheckPhase,
+  fix: LatLng,
+): DistanceBand {
+  if (job === undefined) return "unavailable";
+  const { target } = locationCheckTarget(job, phase);
+  if (target === undefined) return "unavailable";
+  return distanceBandOf(target, fix);
+}
+
+/**
  * 清掉保存期限已到的定位：Acceptance（acceptedAt）已到期、或 Dispute
  * 已结案（resolvedAt）满 90 天的 Assignment，把它们的两组定位交给仓库
  * 清空；对应 Job 的取货/送达坐标（#1831，发布时写入一次）一并清空。
- * 返回清掉的条数——Assignment 条数与 Job 条数之和，原来没有定位 / 坐标
- * 的不算，所以重复执行返回 0。两条分支命中同一个 Assignment 时也只算
- * 一条；同一张 Job 的多条到期 Assignment 去重后只清一次。只动定位与
- * 坐标，照片、状态、金额、acceptedAt 等一概不动。
+ * 清理前先按当时还存着的坐标算好每相的距离档（#3325 第 7 项），随
+ * 清理写入——坐标清掉之后就再也算不出来了。返回清掉的条数——
+ * Assignment 条数与 Job 条数之和，原来没有定位 / 坐标的不算，所以重复
+ * 执行返回 0。两条分支命中同一个 Assignment 时也只算一条；同一张 Job
+ * 的多条到期 Assignment 去重后只清一次。只动定位、坐标与距离档，
+ * 照片、状态、金额、acceptedAt 等一概不动。
  */
 export async function purgeExpiredLocations(
   deps: { repo: Repository; disputes: DisputeStore },
@@ -54,20 +79,56 @@ export async function purgeExpiredLocations(
       acceptanceExpired || disputeResolvedExpiredIds.has(assignment.id)
     );
   });
+  // Assignment 的两组定位仍只清「到期且有定位」的；距离档只给确实
+  // 有定位的相（Worker 从没给定位的相保持「未提供」）。
+  const clearable = expired.filter(
+    (assignment) =>
+      assignment.checkInLocation !== undefined ||
+      assignment.evidence?.location !== undefined,
+  );
+  // 距离档必须在清 Job 坐标（clearJobCoordinates）之前算：对比点就
+  // 是 Job 上还存着的坐标。只在确实有带定位的到期记录时读一次全表
+  // Job 建 Map（查询次数固定，不逐条 getJob）。
+  const bands = new Map<
+    string,
+    { checkIn?: DistanceBand; evidence?: DistanceBand }
+  >();
+  if (clearable.length > 0) {
+    const jobs = new Map(
+      (await deps.repo.listJobs()).map((job) => [job.id, job]),
+    );
+    for (const assignment of clearable) {
+      const job = jobs.get(assignment.jobId);
+      const band: { checkIn?: DistanceBand; evidence?: DistanceBand } = {};
+      if (assignment.checkInLocation !== undefined) {
+        band.checkIn = distanceBandForPhase(
+          job,
+          "checkIn",
+          assignment.checkInLocation,
+        );
+      }
+      if (assignment.evidence?.location !== undefined) {
+        band.evidence = distanceBandForPhase(
+          job,
+          "evidence",
+          assignment.evidence.location,
+        );
+      }
+      bands.set(assignment.id, band);
+    }
+  }
+  // 先清 Assignment 定位（距离档同一条 UPDATE 写入），再清 Job 坐标：
+  // 两步不在一个事务里，若反过来、中途失败，重跑时 Job 坐标已空，
+  // 距离档只能记 unavailable；按这个顺序中途失败，重跑只剩 Job 坐标
+  // 要清，已写的距离档不受影响。
+  const clearedAssignments = await deps.repo.clearAssignmentLocations(
+    clearable.map((assignment) => assignment.id),
+    bands,
+  );
   // Job 坐标按 jobId 一次清完（不随全表 Job 数量增长）；同一张 Job 的
   // 多条到期 Assignment 只清一次。
   const jobIds = [...new Set(expired.map((assignment) => assignment.jobId))];
   const clearedJobs = await deps.repo.clearJobCoordinates(jobIds);
-  // Assignment 的两组定位仍只清「到期且有定位」的。
-  const clearedAssignments = await deps.repo.clearAssignmentLocations(
-    expired
-      .filter(
-        (assignment) =>
-          assignment.checkInLocation !== undefined ||
-          assignment.evidence?.location !== undefined,
-      )
-      .map((assignment) => assignment.id),
-  );
   return clearedAssignments + clearedJobs;
 }
 
