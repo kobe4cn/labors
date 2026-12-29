@@ -700,15 +700,22 @@ export function warrantyClaimStoreContract(
         status: "timedOut",
         closedAt: RAISED_AT,
       });
-      await expect(
-        store.assignRepair(
+      // 超额抛错时剩余额度随错误带出（#3444）：已赔 40.00、无进行中
+      // 返修占用，剩余 100.00 − 40.00 = 60.00
+      const overCap = await store
+        .assignRepair(
           second.id,
           ["refused", "timedOut"],
           { status: "reassigned" },
           newRepair(second.id, cap.jobId, 7_000),
           cap,
-        ),
-      ).rejects.toThrow(GuaranteeAmountError);
+        )
+        .then(
+          () => undefined,
+          (error: unknown) => error,
+        );
+      expect(overCap).toBeInstanceOf(GuaranteeAmountError);
+      expect((overCap as GuaranteeAmountError).remainingCents).toBe(6_000);
       expect((await store.get(second.id))?.status).toBe("timedOut");
       expect(await store.getRepairByClaim(second.id)).toBeUndefined();
 
@@ -740,15 +747,24 @@ export function warrantyClaimStoreContract(
         status: "refused",
         respondedAt: RAISED_AT,
       });
-      await expect(
-        store.assignRepair(
+      // 已赔 40.00 + 进行中返修占用 30.00：剩余 100.00 − 70.00 = 30.00
+      //（#3444：占用算上进行中返修费，不算本次要派的 40.00）
+      const fourthOverCap = await store
+        .assignRepair(
           fourth.id,
           ["refused", "timedOut"],
           { status: "reassigned" },
           newRepair(fourth.id, cap.jobId, 4_000),
           cap,
-        ),
-      ).rejects.toThrow(GuaranteeAmountError);
+        )
+        .then(
+          () => undefined,
+          (error: unknown) => error,
+        );
+      expect(fourthOverCap).toBeInstanceOf(GuaranteeAmountError);
+      expect((fourthOverCap as GuaranteeAmountError).remainingCents).toBe(
+        3_000,
+      );
       expect(
         (
           await store.assignRepair(

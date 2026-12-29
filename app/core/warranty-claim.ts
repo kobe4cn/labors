@@ -932,6 +932,12 @@ export class InMemoryWarrantyClaimStore implements WarrantyClaimStore {
     ) {
       throw new GuaranteeAmountError(
         `job ${cap.jobId} already paid ${paidSoFar} cents; this repair would exceed the per-job cap ${cap.limit}`,
+        // 剩余额度随错误带出（#3444），口径同 submitDisputeVerdict /
+        // confirmDispute：不含本次返修费。
+        guaranteeRemaining(
+          cap.limit,
+          paidSoFar + activeRepairFeesForJob(this.repairs, cap.jobId),
+        ),
       );
     }
     // 纯内存写入不会失败，applyUpdate 后没有再 await，不需要回滚路径。
@@ -1397,10 +1403,9 @@ export class InMemoryWarrantyClaimStore implements WarrantyClaimStore {
     ) {
       throw new GuaranteeAmountError(
         `job ${cap.jobId} already paid ${paidSoFar} cents; this payout would exceed the per-job cap ${cap.limit}`,
-        Math.max(
-          0,
-          cap.limit -
-            (paidSoFar + activeRepairFeesForJob(this.repairs, cap.jobId)),
+        guaranteeRemaining(
+          cap.limit,
+          paidSoFar + activeRepairFeesForJob(this.repairs, cap.jobId),
         ),
       );
     }
@@ -1491,10 +1496,9 @@ export class InMemoryWarrantyClaimStore implements WarrantyClaimStore {
     ) {
       throw new GuaranteeAmountError(
         `job ${refund.cap.jobId} already paid ${paidSoFar} cents; this payout would exceed the per-job cap ${refund.cap.limit}`,
-        Math.max(
-          0,
-          refund.cap.limit -
-            (paidSoFar + activeRepairFeesForJob(this.repairs, refund.cap.jobId)),
+        guaranteeRemaining(
+          refund.cap.limit,
+          paidSoFar + activeRepairFeesForJob(this.repairs, refund.cap.jobId),
         ),
       );
     }
@@ -1784,6 +1788,15 @@ export class GuaranteeAmountError extends Error {
     this.name = "GuaranteeAmountError";
     this.remainingCents = remainingCents;
   }
+}
+
+/**
+ * 超累计上限时随 GuaranteeAmountError 带出的剩余 Guarantee 额度
+ *（#3444）：上限 − 已占用，占用超过上限时回 0（不为负）。内存与 PG
+ * 两个实现共用这一个纯函数，页面显示的数和服务端校验用的是同一份。
+ */
+export function guaranteeRemaining(limit: Cents, occupied: Cents): Cents {
+  return Math.max(0, limit - occupied);
 }
 
 /**
