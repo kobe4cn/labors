@@ -513,8 +513,9 @@ test(
         "Offline transfer recorded. The refund is treated as settled.",
       ),
     ).toBeVisible();
-    // 空态本身渲染成 tbody 里的一个 tr（EmptyState），所以不按行数清零、
-    // 而按内容断言：原失败行（含 gateway reference）不再出现，只剩余空态文案。
+    // 空态不渲染表格（#3451：不再是 tbody 里的一个 tr），所以不按行数
+    // 清零、而按内容断言：原失败行（含 gateway reference）不再出现，
+    // 只剩余空态文案。
     await expect(
       failedRows.filter({ hasText: dispatched.reference }),
     ).toHaveCount(0);
