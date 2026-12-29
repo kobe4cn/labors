@@ -325,7 +325,14 @@ test.describe.serial("Category 费率修改记录（#3054）", () => {
     const row = finance
       .getByRole("table")
       .locator("tbody tr")
-      .filter({ hasText: NEW_CATEGORY_NAME_EN });
+      // 名称单元格精确匹配：hasText 是子串匹配，名称含 "No fee 3480" 的
+      // 其他类目（复用库里人工验收留下的）会被一起选中。
+      .filter({
+        has: finance.getByRole("cell", {
+          name: NEW_CATEGORY_NAME_EN,
+          exact: true,
+        }),
+      });
     await expect(row).toHaveCount(1);
     const cells = row.locator("td");
     await expect(cells.nth(4)).toHaveText("Not charged");
