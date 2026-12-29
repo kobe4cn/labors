@@ -7017,7 +7017,7 @@ describe("Abandonment（#631）", () => {
   });
 
   it("Check-in 后、窗口开始后放弃：Job 同样转 expired；待批准 Variation 不挡（#632 同款），退款按托管净额算、待批准的追加不退", async () => {
-    const { marketplace, clock, job, assignment } =
+    const { marketplace, clock, repo, job, assignment } =
       await grabbedPlumbingAssignment();
     // 签到时间规则（#1541，#1615 调夹具）：拨到开放时刻再签到
     clock.set(checkInOpensAt(job.timeWindow));
@@ -7047,6 +7047,44 @@ describe("Abandonment（#631）", () => {
       }),
     ]);
     expect(balances(entries).get("FEE")).toBe(500);
+    // 放弃时待批准的 Variation 一并改为 rejected（#3321，同免责退出）
+    const stored = await repo.getAssignment(assignment.id);
+    expect(stored?.variations).toHaveLength(1);
+    expect(stored?.variations[0]).toMatchObject({
+      status: "rejected",
+      respondedAt: clock.now(),
+    });
+  });
+
+  it("Check-in 后、开始前带待批准 Variation 放弃：Variation 改为 rejected、写 respondedAt，Job 回 open（#3321）", async () => {
+    const { marketplace, clock, repo, job, assignment } =
+      await grabbedPlumbingAssignment();
+    clock.set(checkInOpensAt(job.timeWindow));
+    await marketplace.checkIn("w1", assignment.id, {
+      beforePhotos: [withCapture("before-photo-bytes")],
+    });
+    await marketplace.proposeVariation("w1", assignment.id, {
+      amount: 2_500,
+      note: { text: "Stairs involved", lang: "en" },
+    });
+    expect(
+      (await repo.getAssignment(assignment.id))?.variations[0]?.status,
+    ).toBe("pending");
+    clock.advance(60_000);
+    const abandonedAt = clock.now();
+
+    const abandoned = await marketplace.abandon("w1", assignment.id);
+
+    expect(abandoned).toMatchObject({ status: "withdrawn", abandonedAt });
+    expect((await marketplace.getJob(job.id))?.status).toBe("open");
+    const stored = await repo.getAssignment(assignment.id);
+    expect(stored).toMatchObject({ status: "withdrawn", abandonedAt });
+    expect(stored?.variations).toHaveLength(1);
+    expect(stored?.variations[0]).toMatchObject({
+      status: "rejected",
+      respondedAt: abandonedAt,
+      amount: 2_500,
+    });
   });
 
   it("Check-in 后、开始前放弃：Job 同样回 open、不记账", async () => {

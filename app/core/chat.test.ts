@@ -474,6 +474,11 @@ describe("validateChatBody（验收标准逐行）", () => {
     expect(validateChatBody("好的😀")).toBe("好的😀");
   });
 
+  it("含 U+FFFD 替换字符被拒（表单编码 / 解码已把孤立代理项、非法 UTF-8 换成它）", () => {
+    expect(() => validateChatBody("hi\ufffd")).toThrow(/replacement/);
+    expect(() => validateChatBody("\ufffd")).toThrow(/replacement/);
+  });
+
   it("LF 接受", () => {
     expect(validateChatBody("第一行\n第二行")).toBe("第一行\n第二行");
   });

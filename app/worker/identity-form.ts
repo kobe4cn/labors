@@ -5,14 +5,14 @@
 // 是隐私数据：失败结果只带固定错误码（key 是 identity.form.error.<code>，
 // #2541 预埋），绝不回显提交值；调用方同样不得把表单内容打进日志。单张
 // 照片的校验写法同 app/worker/credential-form.ts（缺失 / 超限 / 非图片
-// 三种，先拒再读字节）。
+// 三种，先按大小拒再读字节；类型按字节魔数判定，#3321）。
 import type {
   IdentityDocumentType,
   PassportCountry,
   WorkRightsType,
 } from "../core/identity-verification";
 import { WORK_RIGHTS_TYPES } from "../core/identity-verification";
-import { safePhotoContentType } from "../core/photo-content-type";
+import { sniffPhotoContentType } from "../core/photo-content-type";
 import { parseExpiryDate } from "../operator/credential-review-form";
 import { MAX_PHOTO_BYTES } from "./evidence-form";
 
@@ -97,19 +97,21 @@ type PhotoCheck =
   | { ok: false; error: "missing" | "photoTooLarge" | "notImage" };
 
 async function parsePhoto(entry: FormDataEntryValue | null): Promise<PhotoCheck> {
-  // 缺字段、字符串条目、空文件都算没有照片；content-type 过
-  // safePhotoContentType 白名单（#319），通过后才读字节。
+  // 缺字段、字符串条目、空文件都算没有照片；先按大小拒，再读字节。
+  // 类型只看字节魔数（#3321，同 loadCheckedPhotos）：客户端声明的 MIME
+  // 可以伪造，不作判定依据；存储用嗅探出的类型。
   if (!(entry instanceof File) || entry.size === 0) {
     return { ok: false, error: "missing" };
   }
   if (entry.size > MAX_PHOTO_BYTES) {
     return { ok: false, error: "photoTooLarge" };
   }
-  const contentType = safePhotoContentType(entry.type);
+  const data = new Uint8Array(await entry.arrayBuffer());
+  const contentType = sniffPhotoContentType(data);
   if (contentType === undefined) {
     return { ok: false, error: "notImage" };
   }
-  return { ok: true, photo: { data: new Uint8Array(await entry.arrayBuffer()), contentType } };
+  return { ok: true, photo: { data, contentType } };
 }
 
 /** 解析提交表单：各字段的错误一起收集，一次提交指出全部问题。 */
