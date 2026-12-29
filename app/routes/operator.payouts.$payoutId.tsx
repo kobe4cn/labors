@@ -28,6 +28,7 @@ import {
   useActionData,
   useLoaderData,
   useNavigation,
+  type ShouldRevalidateFunctionArgs,
 } from "react-router";
 import type { Route } from "./+types/operator.payouts.$payoutId";
 
@@ -507,6 +508,20 @@ export async function action({ request, params }: Route.ActionArgs) {
     return rejectedData(recordRejection(error, false, reason));
   }
   return data(null);
+}
+
+// action 返回 409（整批已被他人登记、这一行已登记过）时 React Router 默认
+// 不重跑 loader：表格还停在「待转账」，和提示「请查看各行最新状态」对不上。
+// 409 时强制重读（写法同 worker.assignments.$assignmentId.tsx），actionData
+// 保留、提示照常显示；400 不重读——表单留在原地显示字段错误（#3317）。
+export function shouldRevalidate({
+  actionStatus,
+  defaultShouldRevalidate,
+}: ShouldRevalidateFunctionArgs) {
+  if (actionStatus === 409) {
+    return true;
+  }
+  return defaultShouldRevalidate;
 }
 
 export function meta({ loaderData }: Route.MetaArgs) {

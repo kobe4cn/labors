@@ -1845,6 +1845,42 @@ describe("/operator/payouts/:payoutId 全批登记：财务登记成功", () => 
   });
 });
 
+// 409（整批已被他人登记 batchAlreadyRecorded、这一行已登记 alreadyRecorded）
+// 说明数据已被别人改过：React Router 对 4xx 默认不重跑 loader，表格会停在
+// 「待转账」。409 强制重读，让运营直接看到各行最新状态（#3317）。
+describe("/operator/payouts/:payoutId shouldRevalidate：409 重读（#3317）", () => {
+  const base = {
+    defaultShouldRevalidate: false,
+  } as Parameters<
+    typeof import("./operator.payouts.$payoutId").shouldRevalidate
+  >[0];
+
+  it("409（整批已被登记）重读", async () => {
+    const { shouldRevalidate } = await import("./operator.payouts.$payoutId");
+
+    expect(
+      shouldRevalidate({
+        ...base,
+        actionResult: { error: "batchAlreadyRecorded" },
+        actionStatus: 409,
+      }),
+    ).toBe(true);
+  });
+
+  it("其余情况照默认（400 不重读、表单留在原地）", async () => {
+    const { shouldRevalidate } = await import("./operator.payouts.$payoutId");
+
+    expect(shouldRevalidate({ ...base, actionStatus: 400 })).toBe(false);
+    expect(
+      shouldRevalidate({
+        ...base,
+        actionStatus: 200,
+        defaultShouldRevalidate: true,
+      }),
+    ).toBe(true);
+  });
+});
+
 describe("/operator/payouts/:payoutId 全批登记：批次不存在或 id 不合法", () => {
   /** 门禁之后的 id 检查对全批 intent 同样生效：形状非法是 404（不是 400），
    *  形状合法但不存在的批次也是 404。 */
