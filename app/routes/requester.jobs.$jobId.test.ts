@@ -9834,6 +9834,40 @@ describe("/requester/jobs/:jobId action：放弃补付（#2294）", () => {
     });
   });
 
+  it("带的 topUpId 已 applied、但本单又有新的 pending 且网关取消抛错：照常抛出，不映射成「已付款」（#3407 审核补充）", async () => {
+    const routes = await loadRoutes();
+    const { requesterJobDetail, marketplace } = routes;
+    const { job, cookie, pending } = await seedPendingTopUp(routes);
+    await marketplace.confirmTopUp(pending.id, pending.paymentIntentId!);
+    const raisedAgain = (await requesterJobDetail.action(
+      formActionArgs(
+        job.id,
+        { intent: "changePrice", price: "150.00" },
+        { Cookie: cookie },
+      ),
+    )) as Response;
+    expect(raisedAgain.status).toBe(302);
+    const second = await pendingPriceChangeTopUp(job.id);
+    expect(second).toBeDefined();
+    vi.spyOn(
+      workerRouteState.gateway!,
+      "cancelPaymentIntent",
+    ).mockRejectedValueOnce(new Error("gateway down"));
+
+    await expect(
+      requesterJobDetail.action(
+        formActionArgs(
+          job.id,
+          { intent: "abandonTopUp", topUpId: pending.id },
+          { Cookie: cookie },
+        ),
+      ),
+    ).rejects.toThrow("gateway down");
+    expect(await workerRouteState.repo!.getTopUp(second!.id)).toMatchObject({
+      status: "pending",
+    });
+  });
+
   it("网关取消抛未知错误、这笔仍是 pending：照常抛出，不当成功跳回（#2350 代理验收补充）", async () => {
     const routes = await loadRoutes();
     const { requesterJobDetail } = routes;
