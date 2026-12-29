@@ -8,18 +8,30 @@
 // canPublishOnBehalf 要求 paymentLimitCents 键存在），账号整场唯一（发码
 // 有 60 秒 / 号码限频），组织名整场唯一（e2e 串行共用一个库）。
 //
-// 生产构建收款开关关着（walkthrough 同款）：发单页没有「Confirm and pay」
-// 按钮（渲染的是「Online payments are not available yet」）、发布走不到
-// 409 noPaymentMethod，付款方式页 action 也是 503——按钮禁用与发布 409
-// 兜底、付款方式页 400 bindFailed 的断言在路由 / 渲染测试
-// （requester.jobs.new.test.ts、requester.jobs.new.render.test.tsx、
-// requester.organizations.$orgId.payment-method.test.ts）里，这里只断言
-// 提示与入口。
+// 成员一段打收款实例（E2E_PAYMENT_BASE_URL，STRIPE_ALLOW_TEST_KEYS=
+// "true"）：主服务收款开关关着，发单页没有「Confirm and pay」按钮、发布
+// 也走不到 409 noPaymentMethod。收款实例上断言：选该组织后提交按钮
+// disabled；手机视口下以个人名义进确认步骤、把名义改成该组织再发布
+// （模拟「填单中付款方式被删」/ 直接 POST），服务端 409 的报错框顶部在
+// 视口内、不被顶栏遮住。组织名义的检查在建 PaymentIntent 之前，409 不
+// 碰网关、不建 Job。管理员一段仍打主服务（只断言提示与入口）。付款方式
+// 页 400 bindFailed 的提示在 requester.organizations.$orgId.payment-method
+// .test.ts 里（Stripe.js 要从外网加载，e2e 走不到确认绑定）。
 import { expect, test } from "@playwright/test";
 
 import { repo } from "./support/db";
 import { login } from "./support/login";
 import { clickNav } from "./support/navigation";
+
+const PAYMENT_BASE_URL = process.env.E2E_PAYMENT_BASE_URL;
+if (PAYMENT_BASE_URL === undefined) {
+  throw new Error(
+    "e2e 缺少 E2E_PAYMENT_BASE_URL：应由 npm run e2e（e2e/run.ts）注入收款实例地址",
+  );
+}
+
+/** 手机视口（发布 409 报错框位置）。 */
+const MOBILE = { width: 390, height: 844 };
 
 const ADMIN_PHONE = "+64210003309";
 const MEMBER_PHONE = "+64210013309";
@@ -61,9 +73,9 @@ test("组织没绑付款方式：成员见「联系管理员」提示，管理�
     500_000,
   );
 
-  // —— 成员：从导航进发单页，选组织名义 ——
+  // —— 成员：从导航进发单页，选组织名义（收款实例，见文件头） ——
   const memberContext = await browser.newContext({
-    baseURL: process.env.E2E_BASE_URL,
+    baseURL: PAYMENT_BASE_URL,
   });
   const memberPage = await memberContext.newPage();
   try {
@@ -73,20 +85,89 @@ test("组织没绑付款方式：成员见「联系管理员」提示，管理�
 
     const publishAs = memberPage.getByRole("combobox", { name: "Publish as" });
     await expect(publishAs).toHaveCount(1);
-    // 默认个人名义：没有提示（个人发布不受影响）。
+    const reviewButton = memberPage.getByRole("button", {
+      name: "Confirm and pay",
+    });
+    // 默认个人名义：没有提示、提交按钮可用（个人发布不受影响）。
     await expect(publishAs).toHaveValue("");
     await expect(
       memberPage.getByText(MEMBER_ALERT, { exact: true }),
     ).toHaveCount(0);
+    await expect(reviewButton).toBeEnabled();
 
-    // 选该组织：立即出现「联系管理员」提示；成员没有设置入口。
+    // 选该组织：立即出现「联系管理员」提示、提交按钮 disabled；成员没有
+    // 设置入口。
     await publishAs.selectOption(organization.id);
     await expect(
       memberPage.getByText(MEMBER_ALERT, { exact: true }),
     ).toBeVisible();
+    await expect(reviewButton).toBeDisabled();
     await expect(
       memberPage.getByRole("link", { name: "Set up payment method" }),
     ).toHaveCount(0);
+
+    // 切回个人名义：提示消失、按钮恢复可用。
+    await publishAs.selectOption("");
+    await expect(
+      memberPage.getByText(MEMBER_ALERT, { exact: true }),
+    ).toHaveCount(0);
+    await expect(reviewButton).toBeEnabled();
+
+    // 手机视口下的发布 409：以个人名义填单进确认步骤，再把名义改成该
+    // 组织发布（模拟填单中付款方式被删 / 直接 POST），服务端 409 兜底。
+    await memberPage.setViewportSize(MOBILE);
+    await memberPage
+      .locator('select[name="categoryId"]')
+      .selectOption("house-cleaning");
+    await memberPage.locator('input[name="title"]').fill("E2E no payment method 3309");
+    await memberPage
+      .locator('textarea[name="description"]')
+      .fill("Published to check the 409 alert position.");
+    await memberPage.locator('input[name="addressStreet"]').fill("1 Main St");
+    await memberPage.locator('input[name="addressSuburb"]').fill("Ōtāhuhu");
+    await memberPage.locator('input[name="addressCity"]').fill("Auckland");
+    await memberPage.locator('input[name="addressPostcode"]').fill("1062");
+    await memberPage.locator('input[name="price"]').fill("120");
+    await reviewButton.click();
+    const publishButton = memberPage.locator(
+      'button[name="intent"][value="publish"]',
+    );
+    await expect(publishButton).toBeEnabled();
+    await publishButton.evaluate((button, orgId) => {
+      const form = (button as HTMLButtonElement).form;
+      if (form === null) {
+        throw new Error("发布按钮不在表单里");
+      }
+      const input = document.createElement("input");
+      input.type = "hidden";
+      input.name = "onBehalfOf";
+      input.value = orgId;
+      form.appendChild(input);
+    }, organization.id);
+    const [publishResponse] = await Promise.all([
+      memberPage.waitForResponse(
+        (response) =>
+          response.request().method() === "POST" &&
+          new URL(response.url()).pathname.startsWith("/requester/jobs/new"),
+      ),
+      publishButton.click(),
+    ]);
+    expect(publishResponse.status()).toBe(409);
+    // 页头之下的 orgAlert（destructive）是第一条含该文案的 alert；名义
+    // 选择器下的 warning 也会出现（回填的名义仍是该组织）。
+    const orgAlert = memberPage
+      .getByRole("alert")
+      .filter({ hasText: MEMBER_ALERT })
+      .first();
+    await expect(orgAlert).toBeVisible();
+    await expect(orgAlert).toBeInViewport();
+    const headerBox = await memberPage.locator("header").first().boundingBox();
+    const alertBox = await orgAlert.boundingBox();
+    expect(headerBox).not.toBeNull();
+    expect(alertBox).not.toBeNull();
+    // 顶部在顶栏之下、在视口之内：没被顶栏遮住。
+    expect(alertBox!.y).toBeGreaterThanOrEqual(headerBox!.y + headerBox!.height);
+    expect(alertBox!.y).toBeLessThan(MOBILE.height);
   } finally {
     await memberContext.close();
   }
