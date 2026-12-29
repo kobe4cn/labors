@@ -170,9 +170,10 @@ function isNonEmptyString(value: unknown): value is string {
 
 /**
  * 签名合法但事件体不是本平台能处理的 Stripe 事件：体不是 JSON、事件壳
- * 不被 SDK 认识、event.data 不是对象。这不是验签失败，也不是本服务或
- * 数据库的问题——路由转成 400 并打 ops-alert，让 Stripe 停止重投，
- * 不再冒成 500 触发重试风暴（#3304，RFD-002）。
+ * 不被 SDK 认识、event 本身不是对象（null、数组、数字等）、event.data
+ * 不是对象。这不是验签失败，也不是本服务或数据库的问题——路由转成
+ * 400 并打 ops-alert，让 Stripe 停止重投，不再冒成 500 触发重试风暴
+ * （#3304，RFD-002）。
  */
 export class StripeWebhookMalformedError extends Error {
   constructor(cause: unknown) {
@@ -216,9 +217,16 @@ export function parseStripeEvent(
     }
     throw new StripeWebhookMalformedError(error);
   }
-  // event.data 按类型是 { object }，但体是不可信输入（验签只保证没被
-  // 篡改、不保证结构）：不是对象时下面的 .object 会 TypeError 冒成 500，
-  // 先判型，不是对象抛结构错误。
+  // event 按类型是 Stripe.Event，但体是不可信输入（验签只保证没被篡改、
+  // 不保证结构）：JSON null 过 SDK 构造后原样返回，下面的 event.data 会
+  // TypeError 冒成 500；数组、数字靠 .data 恰好是 undefined 碰巧不炸，
+  // 不该靠巧合。先收窄成 unknown 判型，非对象一律抛结构错误（#3375）。
+  const raw: unknown = event;
+  if (!isRecord(raw) || Array.isArray(raw)) {
+    throw new StripeWebhookMalformedError(raw);
+  }
+  // event.data 按类型是 { object }，同样不可信：不是对象时下面的 .object
+  // 会 TypeError 冒成 500，先判型，不是对象抛结构错误。
   const eventData: unknown = event.data;
   if (!isRecord(eventData)) {
     throw new StripeWebhookMalformedError(eventData);
