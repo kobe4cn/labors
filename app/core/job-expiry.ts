@@ -1,5 +1,5 @@
 import { netForJob, refundEntriesForJob } from "./job-refund";
-import { recipientsFor } from "./marketplace/shared";
+import { paymentRecipientsFor } from "./marketplace/shared";
 import type { Job, Notifier, Repository } from "./ports";
 
 function expiresAt(job: Job): Date {
@@ -12,8 +12,8 @@ function errorNameOf(error: unknown): string {
 
 /**
  * 过期成功后给 Requester 一侧发 jobExpiredUnclaimed 站内通知（#3313）。
- * 收件人照 recipientsFor（ADR 0007：Organization 单发给发布 Member，发布
- * 人已离开或没记录时发全部管理员）；查收件人或 publish 抛错只记日志
+ * 收件人照 paymentRecipientsFor（#3346 / #3428：企业单发布 Member +
+ * 全部 Org Admin，去重）；查收件人或 publish 抛错只记日志
  * （只带 kind、jobId 和错误名，不带 message——可能含隐私），不影响已
  * 完成的过期与退款分录，每个收件人单独兜错。规则跑在 advanceToNow 的
  * exclusive("advance") 锁里，这里只做读与 publish，不调 repo.exclusive。
@@ -24,7 +24,7 @@ async function notifyExpiredUnclaimed(
 ): Promise<void> {
   let recipients: string[];
   try {
-    recipients = await recipientsFor(deps, job.requesterId, job.id);
+    recipients = await paymentRecipientsFor(deps, job.requesterId, job.id);
   } catch (error) {
     console.error(
       `notification jobExpiredUnclaimed ${job.id}: ${errorNameOf(error)}`,
