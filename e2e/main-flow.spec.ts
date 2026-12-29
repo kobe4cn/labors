@@ -12017,6 +12017,19 @@ test.describe.serial("主链路", () => {
       await expect(
         finance.getByText("Current global rate: 5% + NZ$0.00", { exact: true }),
       ).toBeVisible();
+      // #3308 票面 Browser check：平台服务费与支付手续费两组的自定义选项
+      // 同叫「Custom」，页面上没有「Set separately」。
+      const customRadios = finance.getByRole("radio", {
+        name: "Custom",
+        exact: true,
+      });
+      await expect(customRadios).toHaveCount(2);
+      await expect(customRadios.nth(0)).toHaveAttribute("name", "feeMode");
+      await expect(customRadios.nth(1)).toHaveAttribute(
+        "name",
+        "paymentFeeMode",
+      );
+      await expect(finance.getByText("Set separately")).toHaveCount(0);
 
       // 选「自定义」填 31%：留在编辑页、比例字段报错，不写库。
       await feeCustom.check();

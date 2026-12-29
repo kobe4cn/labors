@@ -956,6 +956,15 @@ test.describe.serial("质保期 Dispute 走通检查（#2027）", () => {
       await expect(page.getByTestId("warranty-verdict-form")).toBeVisible();
       await expect(confirm).toHaveCount(0);
       await expect(reject).toHaveCount(0);
+      // #3308 票面 Browser check：「Reject」只留给运营裁决选项（拒绝发单
+      // 方申请），财务按钮不再带它。
+      const verdictForm = page.getByTestId("warranty-verdict-form");
+      await expect(
+        verdictForm.getByRole("radio", { name: "Reject", exact: true }),
+      ).toBeVisible();
+      await expect(
+        page.getByRole("button", { name: /Reject/ }),
+      ).toHaveCount(0);
 
       // 原提交人（general 运营）按剩余额度重新提交（真实命令，写法照
       // #3185 2/2 的造数口径）。
