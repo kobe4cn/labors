@@ -153,7 +153,7 @@ describe("operator.fee-rates 渲染（#3041、#3079）", () => {
   it("en：「当前生效」卡按项显示「Not charged」与另一项的费率串；两个勾选框名称可区分；0/0 的一项默认勾上、数字框禁用但预填默认费率，另一项不勾、可填", () => {
     const html = renderPage(EN_DATA);
 
-    expect(currentRow(html, "Payment fee")).toBe(
+    expect(currentRow(html, "Payment Fee")).toBe(
       "Not charged (covered by the platform)",
     );
     expect(currentRow(html, "Service Fee")).toBe("6% + NZ$0.00");
@@ -162,7 +162,7 @@ describe("operator.fee-rates 渲染（#3041、#3079）", () => {
       "Don't charge Service Fee (covered by the platform)",
     );
     expect(checkboxLabel(html, "paymentFeeOff")).toBe(
-      "Don't charge payment fee (covered by the platform)",
+      "Don't charge Payment Fee (covered by the platform)",
     );
     // 「不收」的项（#3079）：勾选框默认勾上、两个数字框禁用；数字框仍
     // 预填默认费率，取消勾选后直接得到默认值。
