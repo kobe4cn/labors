@@ -196,15 +196,6 @@ type VerdictFormEcho = {
 /** 没有可回显的提交：两个 radio 都不选、金额为空。 */
 const NO_ECHO: VerdictFormEcho = { kind: null, amount: "" };
 
-/**
- * useActionData 的值过了序列化，防御性读取（写法同
- * operator.warranty-claims.$claimId #226）：error 键外值回落到无提示；
- * echo 只用于回显——kind 不在白名单就是 null（不选中）、amount 不是
- * 字符串就是空串，字符串原样交给 React 转义。回显值不参与校验：恶意
- * 金额再提交时照 5b 的规则变成 400 金额字段错误、不落库。overCap 的
- * remainingCents 只在非负整数时下发（序列化后仍可能是任意脏值，脏值
- * 不带金额，仍出 overCap 提示，只是没有金额数字）。
- */
 /** 只信非负整数的剩余额度（#3186 / #3320）：core 给什么形状都兜住。 */
 function nonNegativeIntCents(value: unknown): number | undefined {
   return typeof value === "number" && Number.isInteger(value) && value >= 0
@@ -219,6 +210,15 @@ function remainingCentsOf(error: unknown): number | undefined {
   );
 }
 
+/**
+ * useActionData 的值过了序列化，防御性读取（写法同
+ * operator.warranty-claims.$claimId #226）：error 键外值回落到无提示；
+ * echo 只用于回显——kind 不在白名单就是 null（不选中）、amount 不是
+ * 字符串就是空串，字符串原样交给 React 转义。回显值不参与校验：恶意
+ * 金额再提交时照 5b 的规则变成 400 金额字段错误、不落库。overCap 的
+ * remainingCents 只在非负整数时下发（序列化后仍可能是任意脏值，脏值
+ * 不带金额，仍出 overCap 提示，只是没有金额数字）。
+ */
 function formStateOf(raw: unknown): {
   error: VerdictFormError | undefined;
   echo: VerdictFormEcho;
