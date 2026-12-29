@@ -11092,6 +11092,7 @@ describe("/requester/jobs/:jobId action：取消在并发中落败（CAN-024、P
         job.id,
         ledgerBefore,
         refundSpy,
+        "phase",
       );
       // Job 是并发方「再抢单」写回的 grabbed、价格不变。
       expect(latest.status).toBe("grabbed");
