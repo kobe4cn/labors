@@ -212,9 +212,11 @@ function openCheckInClock(job: { timeWindow: TimeWindow }): void {
 }
 
 /**
- * 数 listAssignments() 调用次数的仓库（#3299）：Grab 热路径改按工人 /
- * 按 Job 读之后，grabBlockersFor、grab、getAssignmentForJob 对整表读
- * 的调用必须是 0 次——回归成整表读时这条计数会变红。
+ * 数 listAssignments() 调用次数的仓库（#3299）：Grab 热路径、取消与
+ * No-show 重开改按工人 / 按 Job 读之后，grabBlockersFor、grab、
+ * getAssignmentForJob、cancelJob、reopenAfterNoShow、
+ * canReopenAfterNoShow、reopenOptionsAfterNoShow 对整表读的调用必须
+ * 是 0 次——回归成整表读时这条计数会变红。
  */
 class ListAssignmentsCountingRepo extends InMemoryRepository {
   listAssignmentsCalls = 0;
@@ -6299,6 +6301,64 @@ describe("cancelJob：No-show 后取消并全额退款（#2602，ADR 0022）", (
   });
 });
 
+// #3299：取消与 No-show 重开不再整表读取。换成计数仓库后，四个入口对
+// listAssignments 的调用都必须是 0 次——回归成整表读时计数变红。
+describe("取消与 No-show 重开不再整表读取（#3299）", () => {
+  it("cancelJob、reopenAfterNoShow、canReopenAfterNoShow、reopenOptionsAfterNoShow 都不调 listAssignments，且同一 Job 有 No-show 行和新 Grab 行时取消取最新一条（#2602）", async () => {
+    const repo = new ListAssignmentsCountingRepo();
+    const { marketplace, clock } = await setup({ repo });
+    await grantPlumberCredential(repo);
+    const job = await marketplace.publishJob({
+      ...publishInput("r1"),
+      categoryId: "plumbing",
+    });
+    const assignment = await marketplace.grab("w1", job.id);
+    // 拨过 No-show 截止并跑一轮 noShowRule 判定（窗口 12-09 08:00–
+    // 12:00Z，默认宽限 30，09:00 判定）。
+    clock.set(new Date("2026-12-09T09:00:00.000Z"));
+    await noShowRule({ repo, notifier: new FakeNotifier() })(clock.now());
+    const judged = await marketplace.getAssignment(assignment.id);
+    expect(judged?.status).toBe("withdrawn");
+    expect(judged?.noShowAt).toBeDefined();
+
+    // 重开的三个入口（canReopen / reopenOptions 在发单方详情页加载时
+    // 就会被调）：只按 Job 读。时钟拨到门槛刚好满足的时刻（end 12:00
+    // − 宽限 30 − 路程 60）。
+    clock.set(new Date("2026-12-09T10:30:00.000Z"));
+    repo.listAssignmentsCalls = 0;
+    expect(await marketplace.canReopenAfterNoShow("r1", job.id)).toBe(true);
+    expect(repo.listAssignmentsCalls).toBe(0);
+    const options = await marketplace.reopenOptionsAfterNoShow("r1", job.id);
+    expect(options?.currentEnd.getTime()).toBe(
+      new Date("2026-12-09T12:00:00.000Z").getTime(),
+    );
+    expect(repo.listAssignmentsCalls).toBe(0);
+    const reopened = await marketplace.reopenAfterNoShow("r1", job.id);
+    expect(reopened.status).toBe("open");
+    expect(repo.listAssignmentsCalls).toBe(0);
+
+    // 重开后再被 Grab（#2598 放宽唯一索引）：同一 Job 同时有 No-show
+    // 行和新 Grab 行（#2602），cancelJob 必须取最新一条走 Grab 后取消，
+    // 仍然只按 Job 读。
+    await grantPlumberCredential(repo, "w2");
+    const regrabbed = await marketplace.grab("w2", job.id);
+    clock.advance(60_000);
+    repo.listAssignmentsCalls = 0;
+    const cancelled = await marketplace.cancelJob("r1", job.id);
+    expect(cancelled.status).toBe("cancelled");
+    // 动的是新 Grab 行：转 withdrawn、noShowAt 不写；No-show 行原样。
+    const after = await marketplace.getAssignment(regrabbed.id);
+    expect(after).toMatchObject({ status: "withdrawn" });
+    expect(after?.noShowAt).toBeUndefined();
+    expect(repo.listAssignmentsCalls).toBe(0);
+    // Grab 后取消不退 FEE（ADR 0004）：只有普通「Refund」一笔。取错成
+    // No-show 行会走全额退款（多退 FEE），这里一并挡住。
+    const entries = await marketplace.getLedger();
+    expect(entries.filter((e) => e.memo === "Refund")).toHaveLength(1);
+    expect(entries.filter((e) => e.memo === "Refund Service Fee")).toEqual([]);
+  });
+});
+
 describe("reopenAfterNoShow：No-show 后重新放出（#2658）", () => {
   /**
    * 发布（plumbing：默认宽限 30 分钟）→ Grab → 拨过 No-show 截止并跑
@@ -6607,9 +6667,11 @@ describe("reopenAfterNoShow：No-show 后重新放出（#2658）", () => {
 
     // 命令手里的 Assignment 快照还是再 Grab 之前的：只有 A1 一行
     //（存储里已有 A2；模拟读快照发生在再 Grab 之前的并发窗口）。
-    const realListAssignments = repo.listAssignments.bind(repo);
-    vi.spyOn(repo, "listAssignments").mockImplementationOnce(async () =>
-      (await realListAssignments()).filter((a) => a.id !== second.id),
+    // #3299 后命令按 Job 读，桩跟着换成 listAssignmentsForJobs。
+    const realListAssignments = repo.listAssignmentsForJobs.bind(repo);
+    vi.spyOn(repo, "listAssignmentsForJobs").mockImplementationOnce(
+      async (jobIds) =>
+        (await realListAssignments(jobIds)).filter((a) => a.id !== second.id),
     );
 
     await expect(marketplace.reopenAfterNoShow("r1", job.id)).rejects.toThrow(
