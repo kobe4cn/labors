@@ -19410,9 +19410,13 @@ test.describe.serial("主链路", () => {
     ).toHaveText(formatNzd(0, "en"));
     const guaranteeEn = await guaranteeColumnCents(guaranteeCard, "en");
     expect(guaranteeEn.refunded + guaranteeEn.pending).toBe(paidToRequesters);
+    // 原单行「Paid to requesters」不再出现（上面已断言卡唯一，#3335 之二）。
+    await expect(guaranteeCard.getByText("Paid to requesters")).toHaveCount(0);
     await switchLang(page, "zh-CN", "/operator/reconciliation");
     const guaranteeCardZh = guaranteeReconCard(page);
+    await expect(guaranteeCardZh).toHaveCount(1);
     await expect(guaranteeCardZh).not.toHaveClass(/border-destructive/);
+    await expect(guaranteeCardZh.getByText("已赔付给发单方")).toHaveCount(0);
     const guaranteeZh = await guaranteeColumnCents(guaranteeCardZh, "zh-CN");
     expect(guaranteeZh.refunded + guaranteeZh.pending).toBe(paidToRequesters);
     // 同一笔库，两种语言读到的两列一致。
