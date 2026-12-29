@@ -4,7 +4,8 @@
 //   一条（loader 事先评估，#3062），页面没有可提交的 Grab 表单；
 // - 工人 B 先开着这张重新放出的单的详情页，工人 C 把单抢走后，B 不点
 //   按钮、重新获得焦点（visibilitychange + focus）时页面自己重读
-//   loader，按钮原位变禁用的 Already grabbed（#3061）；
+//   loader，页面变成已被抢走的 closed 视图（#3061；#3424 前是原位
+//   禁用的 Already grabbed 按钮）；
 // - 抢到的新工人 C 打开 Assignment 详情：签到提示是
 //   「Check in before HH:MM」，不含 late（#3063）。
 // 三段各在 iPhone 15（393×852@DPR3）与 Pixel 8（412×915@DPR2.625）截图，
@@ -67,7 +68,8 @@ const NEXT_WORKER_F_PHONE = "+642100030707";
 
 /** 工人侧详情页按钮与原因提示的双语文案（本文件只断言英文）。 */
 const GRAB_BUTTON = "Grab this job";
-const ALREADY_GRABBED = "Already grabbed";
+// closed 视图（#3424）的 taken 说明文案。
+const TAKEN_NOTICE = "This job has been grabbed by someone else";
 const NO_SHOW_ALERT =
   "You were marked a No-show on this job and can't grab it again.";
 
@@ -315,11 +317,12 @@ test.describe.serial("No-show 重新放出单的工人抢单与签到提示", ()
 
   // 部分 2b（#3061）：工人 B 先开着重新放出的单的详情页，工人 C 抢走后，
   // B 不点按钮、重新获得焦点（visibilitychange 变 visible 与 window focus
-  // 先后到达）时页面自己重读 loader，按钮原位变禁用的 Already grabbed。
+  // 先后到达）时页面自己重读 loader，页面变成已被抢走的 closed 视图
+  //（#3424：标题、Grabbed 徽标、一句说明与返回入口，没有按钮）。
   // 标签页切换在无头浏览器里由页面内派发事件模拟：两个事件用 setTimeout
   // 隔开，和真实浏览器一样是两个独立的任务。每个机型造一张新的重新放出
   // 单，保证每次都真的经过「页面开着时被抢 → 聚焦刷新」。
-  test("旧详情页切回时显示已被抢：不点按钮、聚焦刷新，两机型截图（#3031 部分 2）", async ({
+  test("旧详情页切回时显示已被抢的 closed 视图：不点按钮、聚焦刷新，两机型截图（#3031 部分 2）", async ({
     browser,
   }, testInfo) => {
     test.setTimeout(300_000);
@@ -365,10 +368,20 @@ test.describe.serial("No-show 重新放出单的工人抢单与签到提示", ()
           });
           expect((await reloaded).status()).toBe(200);
 
-          const taken = page.getByRole("button", { name: ALREADY_GRABBED });
-          await expect(taken).toHaveCount(1);
-          await expect(taken).toBeDisabled();
+          // 重读后 loader 返回 closed kind（#3424）：closed 视图——标题、
+          // 「Grabbed」徽标、一句说明与「Back to jobs」入口，页面上没有
+          // 任何按钮。
+          await expect(
+            page.getByRole("heading", { level: 2, name: job.title }),
+          ).toBeVisible();
+          await expect(
+            page.getByText("Grabbed", { exact: true }),
+          ).toBeVisible();
+          await expect(page.getByText(TAKEN_NOTICE)).toBeVisible();
+          const back = page.getByRole("link", { name: "Back to jobs" });
+          await expect(back).toBeVisible();
           await expect(grabButton).toHaveCount(0);
+          await expect(page.getByRole("button")).toHaveCount(0);
           // 两个焦点事件只重读一次。
           await expect.poll(() => loaderRequests.length).toBe(1);
 
@@ -378,7 +391,8 @@ test.describe.serial("No-show 重新放出单的工人抢单与签到提示", ()
             page,
             device.viewport,
             device.dpr,
-            { focus: taken },
+            // closed 视图整页入镜：返回入口与说明都要能看清。
+            { focus: back },
           );
         } finally {
           page.off("request", onRequest);

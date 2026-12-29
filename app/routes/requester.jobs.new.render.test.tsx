@@ -2166,6 +2166,12 @@ describe("/requester/jobs/new 渲染：Organization 发布失败提示（#1435�
       "This Job wasn't posted",
       "You can try again, or post under your own name.",
     ],
+    [
+      "paymentBusy（503）",
+      { paymentBusy: true },
+      "Payment service is busy",
+      "Please try again in a moment. You have not been charged.",
+    ],
   ];
 
   it.each(CASES)("%s：表单上方恰好一条 Alert，标题与正文取固定字典键", (_label, payload, title, body) => {
@@ -2214,6 +2220,13 @@ describe("/requester/jobs/new 渲染：Organization 发布失败提示（#1435�
         "你可以直接重试，或改用个人名义发布。",
       ],
     ],
+    [
+      "paymentBusy（503）",
+      [
+        "支付服务繁忙",
+        "请稍后重试，本次未扣款。",
+      ],
+    ],
   ]);
 
   it("回填：values 进主表单、名义下拉仍选中、hidden 令牌是 loader 新令牌", () => {
@@ -2245,6 +2258,36 @@ describe("/requester/jobs/new 渲染：Organization 发布失败提示（#1435�
 
   it("orgPaymentFailed 不是 true：不渲染 Alert，页面照常", () => {
     const html = renderWith({ orgPaymentFailed: "yes" });
+
+    expect(alertTexts(html)).toEqual([]);
+    expect(html).toContain('name="title"');
+  });
+
+  // #3415：限流（503）提示与 org 失败共用一个渲染块，回填与令牌口径
+  // 相同——主表单照常回填，hidden 令牌是 loader 本次的新令牌（
+  // shouldRevalidate 强制重跑换来的），提交上来的原令牌不回显。
+  it("paymentBusy：表单上方恰好一条 Alert，回填与 hidden 令牌同 org 失败口径", () => {
+    const html = renderWith({ paymentBusy: true });
+
+    const alerts = alertTexts(html);
+    expect(alerts).toEqual([
+      {
+        title: "Payment service is busy",
+        body: "Please try again in a moment. You have not been charged.",
+      },
+    ]);
+    expect(html.indexOf('role="alert"')).toBeLessThan(html.indexOf("<form"));
+    const title = html.match(/<input[^>]*name="title"[^>]*>/);
+    expect(title).not.toBeNull();
+    expect(title![0]).toContain(`value="${SUBMITTED.title}"`);
+    const tags = html.match(/<input[^>]*name="submissionToken"[^>]*>/g) ?? [];
+    expect(tags).toHaveLength(1);
+    expect(tags[0]).toContain(`value="${LOADER_DATA.submissionToken}"`);
+    expect(html).not.toContain(SUBMITTED.submissionToken);
+  });
+
+  it("paymentBusy 不是 true：不渲染 Alert，页面照常", () => {
+    const html = renderWith({ paymentBusy: "yes" });
 
     expect(alertTexts(html)).toEqual([]);
     expect(html).toContain('name="title"');

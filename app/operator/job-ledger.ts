@@ -8,7 +8,10 @@
 //   本模块只判断状态；差额是终态，不再自动派发。failed / canceled 的网关
 //   退款（原路径或拆分 part，未作废）运营侧单独显示「退款失败」（#2999，
 //   不沿用发单方的「处理中」口径），金额不计入已退 / 待派发，作废后回到
-//   待派发。网关外登记：退款号出现在 origin=external 的网关事件里（外部
+//   待派发。拆分路径（有 Top-up 的单，#2042）已退只算已结分笔
+//   （isSettledRefundPart，与发单方详情页同一口径，#3498），pending /
+//   requires_action 的分笔金额进待派发。网关外登记：退款号出现在
+//   origin=external 的网关事件里（外部
 //   回调），覆盖已退状态。已线下转账退回：分录上有 Guarantee 线下转账
 //   登记（guarantee_offline_transfers，#3058）时，失败金额视为已退——
 //   整段挪进 offlineTransferCents（行内显示登记金额，失败上下文靠它
@@ -40,7 +43,10 @@ import type {
 import type { WorkerPayoutLine } from "../core/ports/payout";
 import type { GatewayRefundStatus } from "../core/ports/payments";
 import { isDispatchableGuaranteePayout } from "../core/guarantee-refund";
-import { refundLineDisplay } from "../requester/refund-status";
+import {
+  isSettledRefundPart,
+  refundLineDisplay,
+} from "../requester/refund-status";
 
 /** 账户种类：只看前缀，id 不下发；未知前缀归 other。 */
 export type LedgerAccountKind =
@@ -261,8 +267,11 @@ function refundOfKind(fromKind: LedgerAccountKind): JobLedgerRefundOf | null {
  *  记录 → 差额（终态）；分录上有线下转账登记 → 已线下转账退回（#3058，
  *  登记金额从 failedCents 挪进 offlineTransferCents、failedCents 归 0，
  *  原失败记录不删、金额上下文仍可见）；有未作废的 failed / canceled
- *  网关退款 → 退款失败（#2999：运营侧单独成态，不沿用发单方的
- *  「处理中」口径——运营要看到「作废后重新派发」的动作信号）；没有
+ *  网关退款（原路径或拆分 part）→ 退款失败（#2999：运营侧单独成态，
+ *  不沿用发单方的「处理中」口径——运营要看到「作废后重新派发」的动作
+ *  信号）；拆分路径（有 Top-up 的单，#2042）的已退只算已结分笔
+ *  （isSettledRefundPart，与发单方详情页同一口径，#3498），pending /
+ *  requires_action 的分笔金额进待派发；没有
  *  待派发 → 已退；否则待派发。优先级：网关外登记 > 差额 > 已线下转账
  *  退回 > 退款失败 > 待派发 > 已退（前两者已是终态说明，盖过失败）。
  *  导出给事件记录复用（#3327）：取消行的退款状态与资金流水同一函数、
@@ -285,8 +294,10 @@ export function refundStatusFor(
     (s) => s.ledgerEntryId === entry.id,
   );
   const parts = outcomes.parts.filter((p) => p.ledgerEntryId === entry.id);
-  // failed / canceled 的 part 金额单独求和；pending / requires_action /
-  // succeeded 的 part 照旧计入 partsCents（pending 的显示不在本票范围）。
+  // 拆分路径（#2042）的已退口径与发单方详情页一致（#3498，共用
+  // isSettledRefundPart）：已退只算已结分笔（succeeded / 无事件行），
+  // pending / requires_action 还没退到账，金额由 refundLineDisplay 落到
+  // 待派发；failed / canceled 的 part 金额单独求和，按 #2999 单列失败。
   const isFailedStatus = (status: GatewayRefundStatus | undefined) =>
     status === "failed" || status === "canceled";
   const failedPartsCents = parts
@@ -296,7 +307,7 @@ export function refundStatusFor(
     parts.length === 0
       ? undefined
       : parts
-          .filter((p) => !isFailedStatus(p.gatewayStatus))
+          .filter((p) => isSettledRefundPart(p.gatewayStatus))
           .reduce((sum, p) => sum + p.amount, 0);
   // 原路径 failed / canceled 时按「没有网关记录」算三格（refund 传
   // undefined），再把这笔退款自己的金额挪进 failedCents——与拆分路径用

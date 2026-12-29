@@ -171,7 +171,11 @@ import {
   parseReopenEnd,
   toDateTimeLocalValue,
 } from "../requester/reopen-end-form";
-import { refundLineDisplay, type RefundLineDisplay } from "../requester/refund-status";
+import {
+  refundLineDisplay,
+  settledPartsCentsByEntry,
+  type RefundLineDisplay,
+} from "../requester/refund-status";
 import { loadRequesterJobAccess } from "../requester/job-access";
 import { parseClaimDescription } from "../requester/warranty-claim-form";
 import { parseWarrantyDisputeForm } from "../requester/warranty-dispute-form";
@@ -758,25 +762,10 @@ export async function loader({ request, params }: Route.LoaderArgs) {
             repo.listGatewayRefundOutcomes([job.id]),
             repo.listGatewayRefundParts([job.id]),
           ]);
-          const partsCentsByEntry = new Map<string, Cents>();
-          for (const part of parts) {
-            // Stripe 还没退到账的 part（#2946、#2975：pending /
-            // requires_action 还在处理，failed / canceled 没退成，等运营
-            // 作废后重新派发）不进已退合计，该笔金额由 refundLineDisplay
-            // 落到处理中
-            if (
-              part.gatewayStatus === "pending" ||
-              part.gatewayStatus === "requires_action" ||
-              part.gatewayStatus === "failed" ||
-              part.gatewayStatus === "canceled"
-            ) {
-              continue;
-            }
-            partsCentsByEntry.set(
-              part.ledgerEntryId,
-              (partsCentsByEntry.get(part.ledgerEntryId) ?? 0) + part.amount,
-            );
-          }
+          // 还没退到账的 part（#2946、#2975，#3498 起与运营流水共用
+          // isSettledRefundPart）不进已退合计，该笔金额由
+          // refundLineDisplay 落到处理中
+          const partsCentsByEntry = settledPartsCentsByEntry(parts);
           return { refunds, shortfalls, partsCentsByEntry, parts };
         })()
       : { refunds: [], shortfalls: [], partsCentsByEntry: new Map(), parts: [] };
