@@ -960,6 +960,68 @@ test.describe.serial("运营 Job 详情页事件记录：取消（#2824）", () 
     );
   });
 
+  test("general Operator：Grab 前取消、已退 + 处理中并存，取消行两段金额都显示（中英，#3422）", async ({
+    browser,
+  }) => {
+    // 已退 + 处理中只能用 Grab 前取消（三条分录）造出来；Grab 后取消
+    // 只有一条 Refund 分录，造不出。SECURED 那条的网关退款已到账
+    //（succeeded），Service Fee 与支付手续费两条还挂着 pending——三笔
+    // 都有网关记录，别的文件的 advanceRefunds() 不会再派发它们。
+    const mixedJob = await publishE2eJob(
+      REQUESTER_2824_ID,
+      "E2E operator job refund mixed cancel job",
+    );
+    await cancelE2eJob(REQUESTER_2824_ID, mixedJob.id);
+    const memos = [
+      "Refund Secured Amount",
+      "Refund Service Fee",
+      "Refund Payment Fee",
+    ];
+    const entries = (await repo.listLedgerEntries()).filter(
+      (entry) => entry.jobId === mixedJob.id && memos.includes(entry.memo),
+    );
+    expect(entries.map((entry) => entry.amount)).toEqual([12_000, 600, 370]);
+    const paymentIntentId = `pi_e2e3422_${RUN_KEY}`;
+    for (const [index, entry] of entries.entries()) {
+      const refundId = `re_e2e3422_mixed_${RUN_KEY}_${index}`;
+      const at = new Date();
+      await repo.recordGatewayRefund({
+        ledgerEntryId: entry.id,
+        jobId: mixedJob.id,
+        paymentIntentId,
+        amount: assertCents(entry.amount),
+        reference: refundId,
+        createdAt: at,
+      });
+      // 第一条（SECURED）已到账，其余两条处理中：三项合计 12970 里
+      // 已退 12000、处理中 970。
+      await repo.recordGatewayRefundEvent({
+        refundId,
+        paymentIntentId,
+        amount: assertCents(entry.amount),
+        origin: "platform",
+        status: index === 0 ? "succeeded" : "pending",
+        at,
+      });
+    }
+    await withContext(
+      browser,
+      { viewport: DESKTOP, storageState: operatorState2824 },
+      async (page) => {
+        await expectEventRowsTableBothLangs(page, `/operator/jobs/${mixedJob.id}`, {
+          labels: { en: ["Cancelled"], "zh-CN": ["取消"] },
+          persons: { en: ["E2E Requester"], "zh-CN": ["E2E Requester"] },
+          details: {
+            en: ["NZ$120.00 refunded · NZ$9.70 processing"],
+            "zh-CN": ["已退 NZ$120.00 · 处理中 NZ$9.70"],
+          },
+        });
+        // 状态不是已退（有处理中）：不写「全额退款」。
+        await expect(page.getByText("全额退款", { exact: false })).toHaveCount(0);
+      },
+    );
+  });
+
   test("两机型中英截图：两张取消单的事件记录存档，页面不横向溢出", async (
     { browser },
     testInfo,
@@ -1455,7 +1517,8 @@ const ACCEPTANCE_JOB_TITLE = "E2E operator job acceptance job";
 
 /** 行序：grab D → No-show D → 重新放出 → grab E → Check-in E →
  *  提交凭证（打回快照补出的历史行，#3327）→ 打回（相关人是发单方，
- *  #3327）→ 重交 → 验收。 */
+ *  #3327）→ 重交 → 验收。同一 Assignment 提交两次各带序号（#3422，
+ *  按 Assignment 编：第 1 次是打回快照补出的历史行）。 */
 const ACCEPTANCE_LABELS = {
   en: [
     "Grab",
@@ -1463,9 +1526,9 @@ const ACCEPTANCE_LABELS = {
     "Reopened for grabbing",
     "Grab",
     "Checked in",
-    "Completion evidence submitted",
+    "Completion evidence submitted (#1)",
     "Rework requested",
-    "Completion evidence submitted",
+    "Completion evidence submitted (#2)",
     "Accepted",
   ],
   "zh-CN": [
@@ -1474,9 +1537,9 @@ const ACCEPTANCE_LABELS = {
     "重新放出",
     "抢单",
     "到场签到",
-    "提交完工凭证",
+    "提交完工凭证（第 1 次）",
     "打回",
-    "提交完工凭证",
+    "提交完工凭证（第 2 次）",
     "验收",
   ],
 } as const;

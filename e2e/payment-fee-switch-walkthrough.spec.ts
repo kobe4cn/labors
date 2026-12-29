@@ -674,11 +674,20 @@ test.describe.serial("支付手续费开关走通（#3047）", () => {
     await finance.getByRole("button", { name: "Save changes" }).click();
     await expect(finance).toHaveURL(new RegExp(`${CATEGORIES}$`));
 
-    // 列表行：Payment Fee 显示自己的 3% + NZ$0.50，Service Fee 仍跟随全局。
+    // 列表行：Payment Fee 显示自己的 3% + NZ$0.50，Service Fee 仍跟随全局
+    //（#3383 起单元格里是短文案「Global · …」，整句在 title）。
     const exteriorRow = categoryRow(finance, CATEGORY_NAME_EN);
     await expect(exteriorRow).toHaveCount(1);
     await expect(exteriorRow).toContainText("3% + NZ$0.50");
     await expect(exteriorRow).toContainText(
+      `Global · ${INITIAL_SERVICE_FEE_TEXT}`,
+    );
+    const serviceFeeCell = exteriorRow
+      .locator("td")
+      .filter({ hasText: `Global · ${INITIAL_SERVICE_FEE_TEXT}` });
+    await expect(serviceFeeCell).toHaveCount(1);
+    await expect(serviceFeeCell.locator("span[title]")).toHaveAttribute(
+      "title",
       `Follows global (currently ${INITIAL_SERVICE_FEE_TEXT})`,
     );
 

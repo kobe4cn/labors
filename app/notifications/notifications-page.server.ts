@@ -11,6 +11,9 @@
 // 或查询失败时回落原文案。#3314：新单类通知（newJobAvailable /
 // autoGrabbed）的文案带城区、Ban 通知带到期日与理由，都是渲染时批量
 // 读取（不进事件——#27 的红线），查不到或查询失败时回落原文案。
+// #3396：Ban 通知的到期日与理由按这条通知自己对应的那次 Ban 取（按
+// createdAt 对 Ban 事件），不是当前生效中的那次——历史 Ban 通知不随
+// 后来的 Ban 变文案。
 // #994：翻页游标 before 的解析（parseBefore）供 loader（查询串）与
 // action（表单字段）共用；点通知落回本页时保留游标，翻页位置不丢。
 import { data, redirect } from "react-router";
@@ -19,7 +22,11 @@ import { isPlausibleId } from "../core/ids";
 import { getServerNotifier } from "../core/marketplace.server";
 import type { NotificationEvent, User } from "../core/ports";
 import { RELIABILITY_CONFIG } from "../core/reliability";
-import type { ActiveBan } from "../core/worker-ban-state";
+import {
+  banForNotification,
+  type NotificationBan,
+  type WorkerBanEvent,
+} from "../core/worker-ban-state";
 import { getServerRepository } from "../db/repository.server";
 import { t, type Lang } from "../i18n";
 import { formatDateTime, formatDayKey, localDayKey } from "../i18n/datetime";
@@ -179,8 +186,9 @@ function stripTrailingPunctuation(reason: string): string {
  * credentialReviewed 插驳回理由（rejectReasons 里取不到时回落到不带
  * 理由的原文案，#3034 1/2）。#3314：newJobAvailable / autoGrabbed 查到
  * 城区时换带城区的文案（suburbs 里取不到时回落不带城区的原文案）；
- * workerBanned 查到生效中的 Ban 时换带到期日与理由的文案（ban 为 null
- * 时回落原文案）。穷尽 switch。
+ * workerBanned 对上这条通知对应的那次 Ban 时换带到期日与理由的文案
+ *（ban 是「这条通知当次」的 Ban，#3396，不是当前生效中的那次；为
+ * null 时回落原文案）。穷尽 switch。
  */
 function textFor(
   event: NotificationEvent,
@@ -188,7 +196,7 @@ function textFor(
   titles: ReadonlyMap<string, string>,
   rejectReasons: ReadonlyMap<string, string>,
   suburbs: ReadonlyMap<string, string>,
-  ban: ActiveBan | null,
+  ban: NotificationBan | null,
 ): string {
   // 字典文案不支持下划线插值：占位符在服务端替换（split/join，值里的
   // $ 等字符不会被当作替换模式，写法同 worker.credentials）。
@@ -319,13 +327,14 @@ function textFor(
       return template;
     }
     case "workerBanned": {
-      // Ban 通知带到期日与理由（#3314）：当前生效中的 Ban 渲染时读取
-      //（loadNotificationsPage 按登录用户自己的 id 一次查回），不进事件
-      //（#27 的红线）。有到期日插 {date}（最后生效日，按用户语言
-      // 格式化，写法同 workRightsExpired 的日期）；不设到期（持续到平台
-      // 解除）换不带日期的键。理由末尾标点先去掉，不与模板的句号重复。
-      // 查不到生效中的 Ban（未 Ban / 已解除 / 已到期 / 查询失败）回落
-      // 原文案，文案要能单独看懂（解除后提示区块消失，#2011）。
+      // Ban 通知带到期日与理由（#3314、#3396）：这条通知对应的那次 Ban
+      // 渲染时算出（loadNotificationsPage 按登录用户自己的 id 一次查回
+      // 事件历史，再按通知的 createdAt 对出当次），不进事件（#27 的红
+      // 线）。有到期日插 {date}（最后生效日，按用户语言格式化，写法同
+      // workRightsExpired 的日期）；不设到期（持续到平台解除）换不带日
+      // 期的键。理由末尾标点先去掉，不与模板的句号重复。对不上那次 Ban
+      //（通知早于第一次 Ban 发出 / 它之前已解除 / 查询失败）回落原文
+      // 案，文案要能单独看懂（解除后提示区块消失，#2011）。
       if (ban !== null) {
         const reason = stripTrailingPunctuation(ban.reason);
         if (ban.expiresAt === null) {
@@ -514,20 +523,33 @@ export async function loadNotificationsPage(
       );
     }
   }
-  // #3314：本页有 Ban 通知时按登录用户自己的 id 查一次当前生效中的
-  // Ban（理由与到期日渲染时才读，不进事件——#27 的红线）。未 Ban /
-  // 已解除 / 已到期时返回 null；查询失败也当 null，文案回落原文案，
-  // 不 500；日志只写一条固定文案，不带理由与 userId（理由是用户内容，
+  // #3314、#3396：本页有 Ban 通知时按登录用户自己的 id 查一次 Ban 事件
+  // 历史（理由与到期日渲染时才读，不进事件——#27 的红线），再按每条
+  // 通知的 createdAt 对出它对应的那次 Ban（#3396：历史通知显示当次的
+  // 理由与到期日，不按当前生效中的那次）。对不上（早于第一次 Ban 发的
+  // / 那次已解除）为 null，文案回落原文案；查询失败整页当没对上，不
+  // 500；日志只写一条固定文案，不带理由与 userId（理由是用户内容，
   // 不进日志）。
-  let ban: ActiveBan | null = null;
+  let banEvents: WorkerBanEvent[] = [];
   const hasBanNotice = rows.some(
     (notification) => notification.event.kind === "workerBanned",
   );
   if (hasBanNotice) {
     try {
-      ban = await getServerRepository().activeBanFor(user.id, new Date());
+      banEvents = await getServerRepository().listWorkerBanEvents(user.id);
     } catch {
       console.warn("[notifications] 取 Ban 期限与理由失败，本页文案回落原文案");
+    }
+  }
+  // 每条 Ban 通知各自的那次 Ban；其他 kind 不进 Map（textFor 只在
+  // workerBanned 分支读）。
+  const banByNotice = new Map<string, NotificationBan | null>();
+  for (const notification of rows) {
+    if (notification.event.kind === "workerBanned") {
+      banByNotice.set(
+        notification.id,
+        banForNotification(banEvents, notification.createdAt),
+      );
     }
   }
   return {
@@ -542,7 +564,7 @@ export async function loadNotificationsPage(
         titles,
         rejectReasons,
         suburbs,
-        ban,
+        banByNotice.get(notification.id) ?? null,
       ),
       read: notification.readAt !== null,
       createdAt: formatDateTime(notification.createdAt, lang),
