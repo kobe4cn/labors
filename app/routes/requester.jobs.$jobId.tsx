@@ -68,6 +68,7 @@ import { canPublishOnBehalf } from "../core/organization";
 import { currentAssignmentForRow } from "../core/marketplace/current-assignment-for-row";
 import type {
   Assignment,
+  DistanceBand,
   GeoFix,
   Job,
   TopUp,
@@ -288,17 +289,27 @@ type AcceptanceDistanceData =
   | { kind: "exact"; meters: number; mismatch: boolean }
   | { kind: "estimate"; km: ReturnType<typeof roundDistanceKm> }
   | { kind: "noLocation" }
-  | { kind: "unknown" };
+  | { kind: "unknown" }
+  // 定位已按保留期清理（#3325 第 7 项，4/4）：坐标删了、距离档还在。
+  | { kind: "purged"; band: DistanceBand };
 
 /** 一栏的距离行数据（#1901）：locationCheckTarget 选对比点后判定；
  * 没有精确坐标才查 suburb 中心点（nz-suburbs 大表只在服务端动态
  * import，不进客户端 bundle，写法同 app/auth/commands.ts）。导出供
- * 测试与运营证据页（locationCheckView）对口径（#3347）。 */
+ * 测试与运营证据页（locationCheckView）对口径（#3347）。
+ * band（#3325 第 7 项，4/4）可选：清理时落库的距离档。fix 已清理
+ * （undefined）而 band 还在时下发 purged，不再查对比点；band 未给
+ * （从未提供定位，或清理时该相本来就没有定位）时照旧。不传 band
+ * 时行为与之前逐字相同（运营证据页对口径依赖这一点）。 */
 export async function acceptanceDistanceRow(
   job: Job,
   phase: LocationCheckPhase,
   fix: GeoFix | undefined,
+  band?: DistanceBand,
 ): Promise<AcceptanceDistanceData> {
+  if (fix === undefined && band !== undefined) {
+    return { kind: "purged", band };
+  }
   const { target, suburb, city } = locationCheckTarget(job, phase);
   let suburbCenter: LatLng | undefined;
   if (target === undefined) {
@@ -518,15 +529,20 @@ export async function loader({ request, params }: Route.LoaderArgs) {
   const canHide = job.status === "paymentFailed" && job.hiddenAt === undefined;
   // 付款回跳的自动等待（#1874）：URL 带 ?paid=1（付款页 return_url 拼的，
   // Stripe 会再追加自己的参数）且是本人待付款的单时，查一次付款记录，
-  // 仍是 pending 就让浏览器端每 2 秒重新取数、等 webhook 推进（约 1 秒
-  // 后到）。付款记录已不是 pending（#1011 审查的乱序：记录先于 Job 推
-  // 进）或不是回跳打开都不等待，行为不变；Organization 代看的单 canPay
-  // 为 false，不查、不轮询。只读 paid 一个参数，Stripe 的 client secret
+  // pending 或 succeeded（#3406：回跳先到、webhook 后到的乱序，记录已
+  // 成功但 Job 还没推进）都让浏览器端每 2 秒重新取数、等 webhook 推进
+  // （约 1 秒后到），页面显示「付款确认中」。failed 不等待（Job 即将转
+  // paymentFailed）、没有付款记录（还没补 Payment Intent 的异常单）或
+  // 不是回跳打开都不等待，行为不变；Organization 代看的单 canPay 为
+  // false，不查、不轮询。只读 paid 一个参数，Stripe 的 client secret
   // 不读、不下发、不打日志。
-  const awaitingPaymentConfirmation =
+  const returnedPayment =
     canPay && isPaymentReturn(new URL(request.url).searchParams)
-      ? (await repo.getJobPayment(job.id))?.status === "pending"
-      : false;
+      ? await repo.getJobPayment(job.id)
+      : undefined;
+  const awaitingPaymentConfirmation =
+    returnedPayment?.status === "pending" ||
+    returnedPayment?.status === "succeeded";
   // Organization 名义扣款的中间态（#2809）：以 Organization 名义发布
   // （publishedBy 有值，ADR 0007）的单由平台对 Organization 绑定的付款
   // 方式离线扣款（ADR 0010），扣款结果靠 Stripe webhook 推进（约 1 秒），
@@ -570,7 +586,16 @@ export async function loader({ request, params }: Route.LoaderArgs) {
             job,
             "checkIn",
             assignment.checkInLocation,
+            assignment.checkInDistanceBand,
           ),
+          // 距离档（#3325 第 7 项，4/4）：给水印用，与距离行同一段档位
+          // 文案。没有值（未清理、或清理时该相本来就没有定位）时不放键。
+          // 键名不带 Distance：completionEvidence 的序列化断言锁
+          // 「只读块不下发距离行（Distance）」，档位只是枚举、不是距离
+          // 行数据。
+          ...(assignment.checkInDistanceBand !== undefined && {
+            checkInLocationBand: assignment.checkInDistanceBand,
+          }),
           evidencePhotoSrcs: assignment.evidence.photoRefs.map(
             (ref) => `/photos/${ref}`,
           ),
@@ -585,7 +610,11 @@ export async function loader({ request, params }: Route.LoaderArgs) {
             job,
             "evidence",
             assignment.evidence.location,
+            assignment.evidenceDistanceBand,
           ),
+          ...(assignment.evidenceDistanceBand !== undefined && {
+            evidenceLocationBand: assignment.evidenceDistanceBand,
+          }),
           // 照片自己的拍摄时间（#412）：没有定位时水印显示在「未提供
           // 定位」前面；有定位时仍以定位里的采集时间为准。
           photoCapturedAt: photoCapturedAtData(assignment),
@@ -622,6 +651,14 @@ export async function loader({ request, params }: Route.LoaderArgs) {
             (ref) => `/photos/${ref}`,
           ),
           checkInLocation: geoFixData(assignment.checkInLocation),
+          // 距离档（#3325 第 7 项，4/4）：只读块的水印用（距离行不下发，
+          // ADR 0017）。没有值时不放键；键名同验收卡不带 Distance。
+          ...(assignment.checkInDistanceBand !== undefined && {
+            checkInLocationBand: assignment.checkInDistanceBand,
+          }),
+          ...(assignment.evidenceDistanceBand !== undefined && {
+            evidenceLocationBand: assignment.evidenceDistanceBand,
+          }),
           evidencePhotoSrcs: assignment.evidence.photoRefs.map(
             (ref) => `/photos/${ref}`,
           ),
@@ -1659,7 +1696,8 @@ export async function loader({ request, params }: Route.LoaderArgs) {
     //（app/core/job-view.ts 把它列为 restricted）。
     canHide,
     // 付款回跳的自动等待（#1874）：true 时组件轮询等付款结果，期间隐藏
-    // Pay now、显示「正在确认付款」；付款推进后 loader 重跑自然变 false。
+    // Pay now、状态签与提示显示「付款确认中」（#3406）；付款推进后
+    // loader 重跑自然变 false。
     awaitingPaymentConfirmation,
     // Organization 名义扣款的中间态（#2809）：true 时状态签换成「付款
     // 处理中」、显示扣款提示并轮询等 webhook；状态推进成 open 后 loader
@@ -2954,7 +2992,8 @@ export function shouldRevalidate({
  * 距离、超过 500 米（500 米整不算）加 Location Mismatch 标记；没有精确
  * 坐标显示按 suburb 中心点的估算、不判定。没有定位时照片水印已显示
  * 「未提供定位」、连中心点都查不到时无可展示的距离——两者都不渲染，
- * 不重复显示。精确距离文字与 Worker 弹窗、Operator 证据页共用
+ * 不重复显示；定位已清理（#3325 第 7 项，4/4）时显示距离档或「定位已
+ * 按保留期清理」。精确距离文字与 Worker 弹窗、Operator 证据页共用
  * formatExactDistance（米数满 1 km 换算成一位小数的公里，#2847）。 */
 function AcceptanceDistanceRow({
   lang,
@@ -2991,22 +3030,40 @@ function AcceptanceDistanceRow({
       </p>
     );
   }
+  // 定位已按保留期清理（#3325 第 7 项，4/4）：有距离档显示档位文案
+  //（与照片水印同一段字典文案），unavailable 没有档位、共用
+  // 「定位已按保留期清理」。noLocation / unknown 照旧不渲染。
+  if (check.kind === "purged") {
+    return (
+      <p className="text-sm text-muted-foreground">
+        {t(
+          lang,
+          check.band === "unavailable"
+            ? "common.location.purged"
+            : `common.location.band.${check.band}`,
+        )}
+      </p>
+    );
+  }
   return null;
 }
 
 /** 验收卡与已验收只读凭证块（#2437）共用的照片两栏 + 完工说明：照片
  * src、定位、拍摄时间与说明的口径完全一致。定位核对行（#1901）只在
  * 验收卡有——只读块不下发距离（ADR 0017），不传两个 distance 就不渲染。
- * 照片两栏并排（#407）：sm 以上左 Before、右 After，窄屏上下排；栏内
- * 单列。没有 Check-in 照片时不渲染左栏（进入待验收前都已签到）。 */
+ * 距离档（#3325 第 7 项，4/4）两块都传：定位已清理时照片水印显示档位
+ * 文案。照片两栏并排（#407）：sm 以上左 Before、右 After，窄屏上下排；
+ * 栏内单列。没有 Check-in 照片时不渲染左栏（进入待验收前都已签到）。 */
 function CompletionEvidencePhotos({
   lang,
   beforePhotoSrcs,
   checkInLocation,
   checkInDistance,
+  checkInLocationBand,
   evidencePhotoSrcs,
   evidenceLocation,
   evidenceDistance,
+  evidenceLocationBand,
   photoCapturedAt,
   noteText,
   translatedNoteText,
@@ -3015,9 +3072,13 @@ function CompletionEvidencePhotos({
   beforePhotoSrcs: string[];
   checkInLocation: SerializedGeoFix | undefined;
   checkInDistance?: AcceptanceDistanceData;
+  /** 定位清理时留下的距离档（#3325 第 7 项，4/4）：只给水印，
+   * 没有值（未清理 / 从未提供）时不传。 */
+  checkInLocationBand?: DistanceBand;
   evidencePhotoSrcs: string[];
   evidenceLocation: SerializedGeoFix | undefined;
   evidenceDistance?: AcceptanceDistanceData;
+  evidenceLocationBand?: DistanceBand;
   photoCapturedAt: Record<string, string>;
   noteText: string;
   translatedNoteText: string | undefined;
@@ -3040,9 +3101,11 @@ function CompletionEvidencePhotos({
                   alt={t(lang, "requester.jobDetail.acceptance.before")}
                   location={toGeoFix(checkInLocation)}
                   lang={lang}
-                  // 没有定位时对 Requester 显示「未提供定位」（#49 决定 4）。
+                  // 没有定位时对 Requester 显示「未提供定位」（#49 决定 4）；
+                  // 定位已清理时显示距离档（#3325 第 7 项，4/4）。
                   showNoLocation={true}
                   capturedAt={toCapturedAt(photoCapturedAt, src)}
+                  distanceBand={checkInLocationBand}
                 />
               ))}
             </div>
@@ -3067,6 +3130,7 @@ function CompletionEvidencePhotos({
                 lang={lang}
                 showNoLocation={true}
                 capturedAt={toCapturedAt(photoCapturedAt, src)}
+                distanceBand={evidenceLocationBand}
               />
             ))}
           </div>
@@ -3653,6 +3717,11 @@ export default function RequesterJobDetailPage() {
   } else {
     statusBadgeKey = requesterStatusKey(badgeStatus, isDelivery, {
       orgCharge: orgChargeProcessing,
+      // 付款回跳的确认中（#3406）：用带轮询次数上限的 confirmingPayment，
+      // 不用 loader 的 awaitingPaymentConfirmation——计满 15 次后提示
+      // 换回 Pay now，状态签也要回到「Awaiting payment」，不能卡在
+      // 「Confirming payment」。与 orgCharge 互斥（代看的单不轮询）。
+      confirming: confirmingPayment,
     });
   }
 
@@ -3819,7 +3888,7 @@ export default function RequesterJobDetailPage() {
              只跟 loader 的 canPay 走、不看 status：Organization Member 代看
              的待付款单付款页是 404，不能显示。付款回跳的等待期间（#1874）
              不显示按钮——付款可能已在推进，再点会建新的 PaymentIntent；
-             换成「正在确认付款」提示。usePaymentReturnPolling 在浏览器端每
+             换成「付款确认中」提示（#3406：状态签同换）。usePaymentReturnPolling 在浏览器端每
              2 秒重取一次，计满 15 次（confirmingPayment 变 false）恢复按钮；
              付款推进后 loader 重跑把 awaitingPaymentConfirmation 变 false，
              提示消失、轮询停。 */}
@@ -5057,9 +5126,11 @@ export default function RequesterJobDetailPage() {
               beforePhotoSrcs={acceptance.beforePhotoSrcs}
               checkInLocation={acceptance.checkInLocation}
               checkInDistance={acceptance.checkInDistance}
+              checkInLocationBand={acceptance.checkInLocationBand}
               evidencePhotoSrcs={acceptance.evidencePhotoSrcs}
               evidenceLocation={acceptance.evidenceLocation}
               evidenceDistance={acceptance.evidenceDistance}
+              evidenceLocationBand={acceptance.evidenceLocationBand}
               photoCapturedAt={acceptance.photoCapturedAt}
               noteText={acceptance.noteText}
               translatedNoteText={acceptance.translatedNoteText}
@@ -5201,8 +5272,10 @@ export default function RequesterJobDetailPage() {
               lang={lang}
               beforePhotoSrcs={completionEvidence.beforePhotoSrcs}
               checkInLocation={completionEvidence.checkInLocation}
+              checkInLocationBand={completionEvidence.checkInLocationBand}
               evidencePhotoSrcs={completionEvidence.evidencePhotoSrcs}
               evidenceLocation={completionEvidence.evidenceLocation}
+              evidenceLocationBand={completionEvidence.evidenceLocationBand}
               photoCapturedAt={completionEvidence.photoCapturedAt}
               noteText={completionEvidence.noteText}
               translatedNoteText={completionEvidence.translatedNoteText}

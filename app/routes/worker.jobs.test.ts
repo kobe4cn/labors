@@ -1715,11 +1715,12 @@ describe("/worker/jobs loader：开放阶段（#744）", () => {
   });
 
   // #2474（#1101）：loader 查库次数不随开放单数增长——开放阶段判定整批
-  // 一次（listJobOpenPhases 1 次），不再逐张 getJobOpenPhase。两种情况
-  // 各带非 open 的干扰单（不进 listOpenJobs，5 张的情况再多一张），
-  // 证明计数与开放单数、历史单数都无关。单必须同属 requester-1：
+  // 一次（#3299 起走 listActiveOpenJobPhases 1 次，只读仍生效的阶段，
+  // 不再把全部可见单的 id 放进 IN 列表），不再逐张 getJobOpenPhase。
+  // 两种情况各带非 open 的干扰单（不进 listOpenJobs，5 张的情况再多
+  // 一张），证明计数与开放单数、历史单数都无关。单必须同属 requester-1：
   // mark / rating 等按 Requester 各查一次，Requester 一多计数就涨。
-  it("查库次数不随开放单数增长：1 张和 5 张 Priority Window 单时整份 repo 调用相同，listJobOpenPhases 1 次、getJobOpenPhase 0 次", async () => {
+  it("查库次数不随开放单数增长：1 张和 5 张 Priority Window 单时整份 repo 调用相同，listActiveOpenJobPhases 1 次、listJobOpenPhases 0 次", async () => {
     const { loader, commitLogin } = await loadJobs();
     await seedWorkerRouteUsers(workerRouteState.repo!);
     await seedPriorityWindowJob(0);
@@ -1770,12 +1771,13 @@ describe("/worker/jobs loader：开放阶段（#744）", () => {
     expect(withOne).toEqual(withFive);
     // 明确锁定关键三项（open 单数、批量阶段查询、逐张查询）。
     expect(withFive.listOpenJobs).toBe(1);
-    expect(withFive.listJobOpenPhases).toBe(1);
+    expect(withFive.listActiveOpenJobPhases).toBe(1);
+    expect(Object.hasOwn(withFive, "listJobOpenPhases")).toBe(false);
     expect(Object.hasOwn(withFive, "getJobOpenPhase")).toBe(false);
     expect(more).toHaveLength(4);
   });
 
-  it("被 Block 的单不查阶段：部分被 Block 时 listJobOpenPhases 入参不含被 Block 的单，全被 Block 时不发阶段查询（#2474 保持先 Block 再阶段）", async () => {
+  it("被 Block 的单不查阶段：部分被 Block 时仍只发一次仍生效阶段查询、listJobOpenPhases 不再调，全被 Block 时不发阶段查询（#2474 保持先 Block 再阶段，#3299 起走 listActiveOpenJobPhases）", async () => {
     const { loader, commitLogin } = await loadJobs();
     await seedWorkerRouteUsers(workerRouteState.repo!);
     // requester-1 的两张（会被 Block）+ requester-2 的一张（不被 Block，
@@ -1794,15 +1796,21 @@ describe("/worker/jobs loader：开放阶段（#744）", () => {
     const cookie = await commitLogin(new Request("http://x/"), "worker-1");
 
     // 部分被 Block：requester-1 的单按不存在滤掉（#874），requester-2
-    // 的仍在；阶段查询整批一次、入参只含未 Block 的单（先 Block 再
-    // 阶段的口径，#742：被 Block 的 Worker 不读阶段记录）。
+    // 的仍在；#3299 起阶段整批读一次仍生效的阶段（不带 id 入参，按
+    // Requester 过滤在调用方的 marks 里完成——被 Block 的单不进 jobs、
+    // 不参与判定）。
+    const listActive = vi.spyOn(
+      workerRouteState.repo!,
+      "listActiveOpenJobPhases",
+    );
     const listPhases = vi.spyOn(workerRouteState.repo!, "listJobOpenPhases");
     const result = (await loader(
       jobsLoaderArgs({ Cookie: cookie }),
     )) as { rows: Array<Record<string, unknown>> };
     expect(result.rows.map((row) => row.id)).toEqual([open.id]);
-    expect(listPhases).toHaveBeenCalledTimes(1);
-    expect(listPhases.mock.calls[0][0]).toEqual([open.id]);
+    expect(listActive).toHaveBeenCalledTimes(1);
+    expect(listPhases).not.toHaveBeenCalled();
+    listActive.mockRestore();
     listPhases.mockRestore();
 
     // 全被 Block：一张不剩，阶段查询整个不发。
@@ -1818,7 +1826,7 @@ describe("/worker/jobs loader：开放阶段（#744）", () => {
       jobsLoaderArgs({ Cookie: cookie }),
     )) as { rows: Array<Record<string, unknown>> };
     expect(empty.rows).toHaveLength(0);
-    expect(repoCounted.calls.listJobOpenPhases).toBeUndefined();
+    expect(repoCounted.calls.listActiveOpenJobPhases).toBeUndefined();
     // 标记一次查出（#3355）：全被 Block 也只查 1 次，不再按 Requester 逐查。
     expect(repoCounted.calls.listRequesterMarksForWorker).toBe(1);
     expect(repoCounted.calls.listOpenJobs).toBe(1);
@@ -1901,10 +1909,10 @@ describe("/worker/jobs loader：开放阶段（#744）", () => {
     // 整份调用表相同：不随 Requester 数（1 → 5，可见单 1 张不变）增长。
     expect(withFive).toEqual(withOne);
     // 明确锁定关键三项（整批标记查询、逐 Requester 逐查绝迹、开放单批量
-    // 阶段查询）。
+    // 阶段查询——#3299 起走仍生效阶段端口）。
     expect(withFive.listRequesterMarksForWorker).toBe(1);
     expect(Object.hasOwn(withFive, "getRequesterMark")).toBe(false);
-    expect(withFive.listJobOpenPhases).toBe(1);
+    expect(withFive.listActiveOpenJobPhases).toBe(1);
   });
 });
 
