@@ -30,6 +30,7 @@ import {
   redirect,
   useActionData,
   useLoaderData,
+  useNavigation,
   type ShouldRevalidateFunctionArgs,
 } from "react-router";
 
@@ -233,16 +234,18 @@ function MarkJobCell({ row, lang }: { row: WorkerMarkRow; lang: Lang }) {
 function UnmarkForm({
   jobId,
   lang,
+  busy,
   className,
 }: {
   jobId: string;
   lang: Lang;
+  busy: boolean;
   className?: string;
 }) {
   return (
     <Form method="post" className={className}>
       <input type="hidden" name="jobId" value={jobId} />
-      <Button type="submit" variant="secondary">
+      <Button type="submit" variant="secondary" disabled={busy}>
         {t(lang, "requester.workers.unmark")}
       </Button>
     </Form>
@@ -255,17 +258,19 @@ function UnmarkForm({
 function BlockForm({
   jobId,
   lang,
+  busy,
   className,
 }: {
   jobId: string;
   lang: Lang;
+  busy: boolean;
   className?: string;
 }) {
   return (
     <Form method="post" className={className}>
       <input type="hidden" name="jobId" value={jobId} />
       <input type="hidden" name="intent" value="block" />
-      <Button type="submit" variant="secondary">
+      <Button type="submit" variant="secondary" disabled={busy}>
         {t(lang, "requester.workers.block")}
       </Button>
     </Form>
@@ -275,6 +280,8 @@ function BlockForm({
 export default function RequesterWorkersPage() {
   const { lang, rows } = useLoaderData<typeof loader>();
   const actionData = useActionData<typeof action>();
+  // 提交中禁用撤销 / 拉黑按钮（同详情页标记按钮的 busy），防连点重复提交。
+  const busy = useNavigation().state !== "idle";
 
   const columns: DataTableColumn<WorkerMarkRow>[] = [
     {
@@ -299,10 +306,10 @@ export default function RequesterWorkersPage() {
       render: (row) =>
         row.jobId === undefined ? null : (
           <div className="flex justify-end gap-2">
-            <UnmarkForm jobId={row.jobId} lang={lang} />
+            <UnmarkForm jobId={row.jobId} lang={lang} busy={busy} />
             {/* 拉黑只给收藏行（#3311）；拉黑行本来就是拉黑，不重复给。 */}
             {row.kind === "favorite" && (
-              <BlockForm jobId={row.jobId} lang={lang} />
+              <BlockForm jobId={row.jobId} lang={lang} busy={busy} />
             )}
           </div>
         ),
@@ -354,9 +361,9 @@ export default function RequesterWorkersPage() {
                   </div>
                   {row.jobId !== undefined && (
                     <div className="mt-2 flex gap-2">
-                      <UnmarkForm jobId={row.jobId} lang={lang} />
+                      <UnmarkForm jobId={row.jobId} lang={lang} busy={busy} />
                       {row.kind === "favorite" && (
-                        <BlockForm jobId={row.jobId} lang={lang} />
+                        <BlockForm jobId={row.jobId} lang={lang} busy={busy} />
                       )}
                     </div>
                   )}

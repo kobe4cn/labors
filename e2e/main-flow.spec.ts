@@ -24385,8 +24385,12 @@ test.describe.serial("主链路", () => {
         name: `cap-${i}.jpg`,
       });
 
-      // 选之前没有提示；一次选 11 张：截到 10 张并提示。
+      // 选之前没有提示；一次选 11 张：截到 10 张并提示。提示的 live 区域
+      // 先就常驻（空段）、截断时只换内容——随内容一起插入的不一定播报。
       await expect(hint).toHaveCount(0);
+      await expect(
+        page.locator('p[aria-live="polite"].text-destructive'),
+      ).toHaveText("");
       await page
         .getByLabel("完工照片")
         .setInputFiles(Array.from({ length: 11 }, (_, i) => photo(i)));

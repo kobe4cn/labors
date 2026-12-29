@@ -193,15 +193,15 @@ export function CameraPhotoInput({
         )}
       </p>
       {/* 截断提示（#3311）：mergeFiles 已把保留的文件截到 max，这里只补
-          说明。独立的 aria-live=polite 段：出现时播报，没超上限的选择会
-          让它消失；{n} 填上限（= 保留的张数），同一占位符出现两次全替换。 */}
-      {truncated && (
-        <p aria-live="polite" className="mt-1 text-[13px] text-destructive">
-          {fillTemplate(t(lang, "worker.assignment.photo.truncated"), {
+          说明。aria-live=polite 段常驻、只换内容（随内容一起插入的
+          live 区域读屏常不播报）；没超上限的选择清空它；{n} 填上限
+          （= 保留的张数），同一占位符出现两次全替换。 */}
+      <p aria-live="polite" className="mt-1 text-[13px] text-destructive">
+        {truncated &&
+          fillTemplate(t(lang, "worker.assignment.photo.truncated"), {
             n: String(maxCount),
           })}
-        </p>
-      )}
+      </p>
     </div>
   );
 }
