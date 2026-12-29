@@ -1092,6 +1092,7 @@ async function seedRealistic(opts: {
        SELECT id, (row_number() OVER (ORDER BY id) - 1) % $2 AS slot
        FROM assignments
        WHERE status = 'withdrawn' AND abandoned_at IS NOT NULL
+       ORDER BY id
        LIMIT $3
      )
      UPDATE assignments a
