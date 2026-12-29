@@ -263,6 +263,38 @@ export function repositoryContract(
       },
     );
 
+    // 通知文案带城区（#3314，NOTI-006）：一页通知只查一次
+    // getJobSuburbs。口径同 getJobTitles——不存在的、形状非法的 id 不进
+    // 结果也不抛错；suburb 为空（未填地址，newJob 的偶数号不带地址）的
+    // Job 同样不进结果，调用方回落不带城区的文案。
+    it("getJobSuburbs：结果只含有城区的 Job 的 id→suburb；不存在的、形状非法的、重复的 id 与无城区的 Job 不在结果里也不抛错", async () => {
+      const withSuburb = await repo.saveJob(newJob(11));
+      const withoutSuburb = await repo.saveJob(newJob(12));
+      const suburbs = await repo.getJobSuburbs([
+        withSuburb.id,
+        withoutSuburb.id,
+        "missing-job",
+        "\u0000bad id",
+        withSuburb.id,
+      ]);
+      expect(suburbs).toEqual(new Map([[withSuburb.id, "Ōtāhuhu"]]));
+    });
+
+    it("getJobSuburbs：空数组返回空 Map", async () => {
+      const suburbs = await repo.getJobSuburbs([]);
+      expect(suburbs.size).toBe(0);
+    });
+
+    // 同 getJobTitles 的口径（#325）：形状非法的 id 按「不存在」处理，
+    // 不能让通知页 500。
+    it.each(controlChars)(
+      "非法形状的 id（$label）：getJobSuburbs 返回空 Map，不抛错",
+      async ({ value }) => {
+        const suburbs = await repo.getJobSuburbs([value]);
+        expect(suburbs.size).toBe(0);
+      },
+    );
+
     // 批量取付款记录（#1409，#695 拆 4d-1/7）：Requester 列表一次取一页
     // 的付款记录，免得逐张调 getJobPayment。口径同 getJobTitles——不存在
     // 的（含形状非法的）与重复的 id 按不存在处理，不能让列表页 500。

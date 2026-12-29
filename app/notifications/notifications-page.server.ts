@@ -8,7 +8,9 @@
 // 一次 getJobTitles（不在进程里缓存——多实例部署），取不到时回落编号。
 // #3034（1/2）：被驳回的 Credential 通知在文案里插运营填写的驳回理由
 //（渲染时批量读取，理由不进事件也不进下发的行——#27 的红线），查不到
-// 或查询失败时回落原文案。
+// 或查询失败时回落原文案。#3314：新单类通知（newJobAvailable /
+// autoGrabbed）的文案带城区、Ban 通知带到期日与理由，都是渲染时批量
+// 读取（不进事件——#27 的红线），查不到或查询失败时回落原文案。
 // #994：翻页游标 before 的解析（parseBefore）供 loader（查询串）与
 // action（表单字段）共用；点通知落回本页时保留游标，翻页位置不丢。
 import { data, redirect } from "react-router";
@@ -17,9 +19,10 @@ import { isPlausibleId } from "../core/ids";
 import { getServerNotifier } from "../core/marketplace.server";
 import type { NotificationEvent, User } from "../core/ports";
 import { RELIABILITY_CONFIG } from "../core/reliability";
+import type { ActiveBan } from "../core/worker-ban-state";
 import { getServerRepository } from "../db/repository.server";
 import { t, type Lang } from "../i18n";
-import { formatDateTime, formatDayKey } from "../i18n/datetime";
+import { formatDateTime, formatDayKey, localDayKey } from "../i18n/datetime";
 import { formatNzd } from "../i18n/money";
 import {
   notificationHref,
@@ -155,25 +158,38 @@ function truncateCredentialRejectReason(reason: string): string {
 }
 
 /**
+ * 拼接前去掉理由末尾的空白与句末标点（#3314）：字典模板自带「。」或
+ * “.”，理由末尾自带标点时直接拼接会出现「。。」「..」。半角与全角的
+ * 句号 / 叹号 / 问号、连续多个都算；理由中间的标点不动。
+ */
+function stripTrailingPunctuation(reason: string): string {
+  return reason.replace(/[\s。．.！!？?]+$/, "");
+}
+
+/**
  * 一条通知的文案：带 jobId 的事件插 Job 标题（titles 里取不到时回落
  * 编号——Job 已删除等脏数据、取标题的查询失败都不能让整页 500）；
  * chatMessage 带 jobId 且查到标题时也插标题（#1785），旧行（没有
  * jobId）与取不到标题的行回落到插 Assignment 编号的旧文案。被驳回的
  * credentialReviewed 插驳回理由（rejectReasons 里取不到时回落到不带
- * 理由的原文案，#3034 1/2）。穷尽 switch。
+ * 理由的原文案，#3034 1/2）。#3314：newJobAvailable / autoGrabbed 查到
+ * 城区时换带城区的文案（suburbs 里取不到时回落不带城区的原文案）；
+ * workerBanned 查到生效中的 Ban 时换带到期日与理由的文案（ban 为 null
+ * 时回落原文案）。穷尽 switch。
  */
 function textFor(
   event: NotificationEvent,
   lang: Lang,
   titles: ReadonlyMap<string, string>,
   rejectReasons: ReadonlyMap<string, string>,
+  suburbs: ReadonlyMap<string, string>,
+  ban: ActiveBan | null,
 ): string {
   // 字典文案不支持下划线插值：占位符在服务端替换（split/join，值里的
   // $ 等字符不会被当作替换模式，写法同 worker.credentials）。
   const template = t(lang, notificationTextKey(event));
   switch (event.kind) {
     case "jobGrabbed":
-    case "newJobAvailable":
     case "evidenceSubmitted":
     case "jobAccepted":
     case "jobPaymentFailed":
@@ -202,7 +218,6 @@ function textFor(
     case "noShowAppealResolved":
     case "noShowOverturnedRequester":
     case "noShowUpheldRequester":
-    case "autoGrabbed":
     // Warranty Claim 的四个 kind（#2850）：文案只插 Job 标题，accepted /
     // assignedRepair 已在文案键的选择里用掉，claimId 不进文案。
     case "warrantyClaimRaised":
@@ -212,6 +227,29 @@ function textFor(
       return template
         .split("{title}")
         .join(titles.get(event.jobId) ?? event.jobId);
+    case "newJobAvailable":
+    case "autoGrabbed": {
+      // 新单类通知带城区（#3314，NOTI-006）：城区是 Worker 浏览开放 Job
+      // 时可见的字段（ADR 0019），渲染时从 suburbs 取（loadNotificationsPage
+      // 已把整页的 jobId 合并后只查一次 getJobSuburbs）。查到城区时换带
+      // {suburb} 的文案；查不到（Job 未填地址、已删除等脏数据、查询失败）
+      // 回落不带城区的原文案。标题的回落写法与上面共用分支一致。
+      const suburb = suburbs.get(event.jobId);
+      const title = titles.get(event.jobId) ?? event.jobId;
+      if (suburb !== undefined) {
+        return t(
+          lang,
+          event.kind === "newJobAvailable"
+            ? "notifications.event.newJobAvailableWithSuburb"
+            : "notifications.event.autoGrabbedWithSuburb",
+        )
+          .split("{title}")
+          .join(title)
+          .split("{suburb}")
+          .join(suburb);
+      }
+      return template.split("{title}").join(title);
+    }
     case "jobAutoAcceptedRequester": {
       // 自动验收（R5-02）：文案插 Job 标题；有质保期时再插质保到期日
       //（按用户语言格式化，写法同 workRightsExpired）。无质保期的文案
@@ -261,19 +299,52 @@ function textFor(
             "notifications.event.credentialReviewedRejectedWithReason",
           )
             .split("{reason}")
-            .join(truncateCredentialRejectReason(reason));
+            // 理由末尾自带句号时先去掉（#3314），不与模板的「。」/「.」
+            // 重复；截断上限照旧（超长的理由完整内容仍在资质审核记录里）。
+            .join(
+              truncateCredentialRejectReason(stripTrailingPunctuation(reason)),
+            );
         }
+      }
+      return template;
+    }
+    case "workerBanned": {
+      // Ban 通知带到期日与理由（#3314）：当前生效中的 Ban 渲染时读取
+      //（loadNotificationsPage 按登录用户自己的 id 一次查回），不进事件
+      //（#27 的红线）。有到期日插 {date}（最后生效日，按用户语言
+      // 格式化，写法同 workRightsExpired 的日期）；不设到期（持续到平台
+      // 解除）换不带日期的键。理由末尾标点先去掉，不与模板的句号重复。
+      // 查不到生效中的 Ban（未 Ban / 已解除 / 已到期 / 查询失败）回落
+      // 原文案，文案要能单独看懂（解除后提示区块消失，#2011）。
+      if (ban !== null) {
+        const reason = stripTrailingPunctuation(ban.reason);
+        if (ban.expiresAt === null) {
+          return t(lang, "notifications.event.workerBannedIndefiniteWithReason")
+            .split("{reason}")
+            .join(reason);
+        }
+        return t(lang, "notifications.event.workerBannedWithReason")
+          .split("{date}")
+          // 与「我的」页 Ban 区块同口径（ban-notice.tsx）：写最后生效的 NZ
+          // 本地日（expiresAt 前 1ms 所在日，含当天），不写次日 00:00。
+          .join(
+            formatDayKey(
+              localDayKey(new Date(ban.expiresAt.getTime() - 1)),
+              lang,
+            ),
+          )
+          .split("{reason}")
+          .join(reason);
       }
       return template;
     }
     // autoGrabPaused 没有占位符（不带 Reliability 分数等业务数据，
     // #1951）。identityVerificationReviewed 同样没有占位符（不带驳回
-    // 理由，#2516）。workerBanned / workerUnbanned 同样不带业务数据
-    //（理由与到期日在「我的」页显示，#2011）。credentialReviewed 上面
-    // 单独处理（#3034 1/2）。
+    // 理由，#2516）。workerUnbanned 同样不带业务数据（解除通知没有
+    // 期限与理由可写，#2011）。workerBanned 上面单独处理（#3314）；
+    // credentialReviewed 也单独处理（#3034 1/2）。
     case "autoGrabPaused":
     case "identityVerificationReviewed":
-    case "workerBanned":
     case "workerUnbanned":
     // 收入已转账（#2829 1/2）没有占位符：批次行 id 不进文案
     // （#27 的红线，ADR 0015）。
@@ -381,6 +452,24 @@ export async function loadNotificationsPage(
       console.warn("[notifications] 取 Job 标题失败，本页文案回落编号");
     }
   }
+  // #3314（NOTI-006）：本页有新单类通知（newJobAvailable / autoGrabbed）
+  // 时一次批量查城区（jobId 集合与 getJobTitles 共用上面的去重结果）。
+  // 城区渲染时才读，不进事件（#27 的红线）。getJobSuburbs 抛错（查库
+  // 失败）时整页回落不带城区的文案，不 500；日志只写一条固定文案（整页
+  // 一次，不是每条通知一条），不带 id 和错误文本。
+  let suburbs: ReadonlyMap<string, string> = new Map();
+  const hasNewJobNotice = rows.some(
+    (notification) =>
+      notification.event.kind === "newJobAvailable" ||
+      notification.event.kind === "autoGrabbed",
+  );
+  if (hasNewJobNotice && jobIds.length > 0) {
+    try {
+      suburbs = await getServerRepository().getJobSuburbs(jobIds);
+    } catch {
+      console.warn("[notifications] 取 Job 城区失败，本页文案回落不带城区");
+    }
+  }
   // #3034 1/2：本页有被驳回的 Credential 通知时，按登录用户自己的 id
   // 一次批量查（listWorkerCredentials 一条 SQL 天然限定本人），把
   // status === "rejected" 且有理由的行做成 Map。理由不进通知事件
@@ -415,13 +504,36 @@ export async function loadNotificationsPage(
       );
     }
   }
+  // #3314：本页有 Ban 通知时按登录用户自己的 id 查一次当前生效中的
+  // Ban（理由与到期日渲染时才读，不进事件——#27 的红线）。未 Ban /
+  // 已解除 / 已到期时返回 null；查询失败也当 null，文案回落原文案，
+  // 不 500；日志只写一条固定文案，不带理由与 userId（理由是用户内容，
+  // 不进日志）。
+  let ban: ActiveBan | null = null;
+  const hasBanNotice = rows.some(
+    (notification) => notification.event.kind === "workerBanned",
+  );
+  if (hasBanNotice) {
+    try {
+      ban = await getServerRepository().activeBanFor(user.id, new Date());
+    } catch {
+      console.warn("[notifications] 取 Ban 期限与理由失败，本页文案回落原文案");
+    }
+  }
   return {
     lang,
     unread,
     before: effectiveBefore ?? null,
     rows: rows.map((notification) => ({
       id: notification.id,
-      text: textFor(notification.event, lang, titles, rejectReasons),
+      text: textFor(
+        notification.event,
+        lang,
+        titles,
+        rejectReasons,
+        suburbs,
+        ban,
+      ),
       read: notification.readAt !== null,
       createdAt: formatDateTime(notification.createdAt, lang),
     })),
