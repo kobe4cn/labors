@@ -29,6 +29,7 @@ import type { Cents } from "../core/money";
 import type { DisputeRecord } from "../core/dispute";
 import type { WarrantyClaim } from "../core/warranty-claim";
 import type { LocationCheckView } from "./dispute-evidence";
+import { refundStatusFor, type JobLedgerOutcomes } from "./job-ledger";
 
 /**
  * Dispute 与 Warranty Claim（返修）事件的种类（#3024）：一行一个动作，
@@ -67,6 +68,22 @@ type CancelMoney = {
   callOutCents: Cents;
   /** Grab 前取消 / No-show 取消：Job 价格与 Service Fee 全退（ADR 0022）。 */
   fullRefund: boolean;
+  /** 网关退款状态（#3327，LEDG-005）：取消行文案按它取，与资金流水
+   * 同一函数（refundStatusFor）同一口径——全部失败 / 部分失败 / 处理
+   * 中时不再写「全额退款」。调用方没传网关读数（旧调用 / 部分测试）
+   * 按已退。 */
+  refundState: "refunded" | "processing" | "failed" | "partialFailed";
+  refundedCents: Cents;
+  failedCents: Cents;
+  processingCents: Cents;
+};
+
+/** 取消行的网关退款读数（#3327）：与资金流水页同一路查询——网关退款
+ * 记录 / 拆分 / 线下转账登记按 Job 一次查出，网关外事件一次全表。
+ * job-detail.ts 在 Job 已取消时才查。 */
+export type CancelRefundOutcomes = {
+  outcomes: JobLedgerOutcomes;
+  externalRefundIds: ReadonlySet<string>;
 };
 
 /** 开始前放弃事件的 Variation 退款（#3050，从账本推导）：退给发单方的
@@ -80,14 +97,16 @@ type VariationRefundMoney = {
 
 /**
  * 事件记录的一行（服务端视图）：按种类区分字段，坐标与名字都不进
- * 这里。打回（R5-03）与 No-show 一样带该 Assignment 的 workerId；
- * 验收（R5-03）的相关人是发单方或系统，不带 workerId、带 auto 标注
- *（手动还是自动没有落库，见 jobEventTimeline 里的推断注释）；
- * 重新放出是 Job 级事件，带发单方 byUserId（只有发单方能放出）；
- * Check-in 与完工凭证带该相的定位核对视图（没有时无此键，页面显示
- * 占位）。取消事件（#2824）的时刻从账本推导，一条匹配分录都没有
- *（脏数据）时 at 为 null，页面显示「时间未记录」；按 by 区分是否带
- * workerId（只有免责退出带）。
+ * 这里。打回（R5-03）的相关人是发单方（#3327：打回是发单方的动作，
+ * 不是 Worker），与重新放出一样带 byUserId；No-show 等其余 Worker
+ * 事件带该 Assignment 的 workerId；验收（R5-03）的相关人是发单方或
+ * 系统，不带 workerId、带 auto 标注（手动还是自动没有落库，见
+ * jobEventTimeline 里的推断注释）；重新放出是 Job 级事件，带发单方
+ * byUserId（只有发单方能放出）；Check-in 带该相的定位核对视图、
+ * 完工凭证只在最后一次提交（evidence）带（#3327：打回快照补出的
+ * 历史提交没有定位，快照里只有时刻）。取消事件（#2824）的时刻从
+ * 账本推导，一条匹配分录都没有（脏数据）时 at 为 null，页面显示
+ * 「时间未记录」；按 by 区分是否带 workerId（只有免责退出带）。
  * Dispute 与返修事件（#3024）是 OperatorActorEvent：相关人只有一个，
  * 带 actorId；没有操作人的系统行用 system 标注。
  */
@@ -98,7 +117,9 @@ export type OperatorJobEvent =
   | {
       at: Date;
       kind: "rejected";
-      workerId: string;
+      /** 打回的相关人是发单方（#3327）：发布人（Organization 单是下单
+       * Member，路由按 Organization 名显示）或个人单的 Requester。 */
+      byUserId: string;
       /** 打回理由原文（#3319，用户内容不翻译），详情列只对 Operator 下发。 */
       reason: string;
     }
@@ -230,6 +251,87 @@ function cancelBy(
   return { by: "requester" };
 }
 
+/** 取消行涉及的退款分录（#3327）：与金额口径一一对应——Grab 后路径是
+ *  本 Job memo 精确等于 "Refund" 的分录（postGrabCancelAmounts 的取数
+ *  范围），整单路径是 FULL_REFUND_MEMOS 三种 memo 各自的最后一条
+ * （expiredRefundAmounts 的口径，降价写的同 memo 分录不会混进来）。 */
+function cancelRefundEntries(
+  jobId: string,
+  ledger: readonly LedgerEntry[],
+  postGrab: boolean,
+): LedgerEntry[] {
+  if (postGrab) {
+    return ledger.filter(
+      (entry) => entry.jobId === jobId && entry.memo === "Refund",
+    );
+  }
+  const entries: LedgerEntry[] = [];
+  for (const memo of FULL_REFUND_MEMOS) {
+    const last = ledger
+      .filter((entry) => entry.jobId === jobId && entry.memo === memo)
+      .at(-1);
+    if (last !== undefined) {
+      entries.push(last);
+    }
+  }
+  return entries;
+}
+
+/**
+ * 取消行的网关退款状态（#3327，LEDG-005）：对取消涉及的退款分录逐条调
+ * refundStatusFor（资金流水同一函数、同一口径），已退 / 失败 / 处理中
+ * 三项分别求和后归并——有失败也有已退是部分失败；只有失败是全部失败；
+ * 没有失败还有处理中是处理中；其余按已退。线下转账登记（#3058）把失败
+ * 金额挪进已退、failedCents 归 0，这里自然算成已退，与资金流水的
+ * 「退款失败合计」不含它同口径。没传读数（旧调用 / 不查网关的测试）
+ * 三项全 0、按已退。
+ */
+function cancelRefundState(
+  jobId: string,
+  ledger: readonly LedgerEntry[],
+  postGrab: boolean,
+  refundOutcomes: CancelRefundOutcomes | undefined,
+): Pick<
+  CancelMoney,
+  "refundState" | "refundedCents" | "failedCents" | "processingCents"
+> {
+  if (refundOutcomes === undefined) {
+    return {
+      refundState: "refunded",
+      refundedCents: 0,
+      failedCents: 0,
+      processingCents: 0,
+    };
+  }
+  let refundedCents: Cents = 0;
+  let failedCents: Cents = 0;
+  let processingCents: Cents = 0;
+  for (const entry of cancelRefundEntries(jobId, ledger, postGrab)) {
+    const status = refundStatusFor(
+      entry,
+      refundOutcomes.outcomes,
+      refundOutcomes.externalRefundIds,
+    );
+    if (status === null) {
+      continue;
+    }
+    refundedCents += status.refundedCents;
+    failedCents += status.failedCents;
+    processingCents += status.processingCents;
+  }
+  let refundState: CancelMoney["refundState"];
+  if (failedCents > 0 && refundedCents === 0) {
+    refundState = "failed";
+  } else if (failedCents > 0) {
+    refundState = "partialFailed";
+  } else if (processingCents > 0) {
+    refundState = "processing";
+  } else {
+    refundState = "refunded";
+  }
+  return { refundState, refundedCents, failedCents, processingCents };
+}
+
 /**
  * 已取消 Job 的「取消」事件（#2824，UAT R4 G2-b 2/2）：谁取消、何时、
  * 资金结果，全部从账本与 Assignment 推导（不加字段、不加迁移）。资金
@@ -241,25 +343,37 @@ function cancelBy(
  *   expiredRefundAmounts 取数——它取各种 memo 各自的最后一条，降价写
  *   的同 memo 分录不会混进来；价格与 Service Fee 全退（ADR 0022），
  *   支付手续费也退（ADR 0033），退款金额按三项合计（#2996）。
+ * 退款分录的网关状态按 refundOutcomes 算（#3327，见 cancelRefundState）。
  * 一条匹配分录都没有的已取消单（脏数据兜底）：at 为 null、金额为 0。
  */
 function cancelEvent(
   job: Pick<Job, "id" | "timeWindow">,
   assignments: readonly Assignment[],
   ledger: readonly LedgerEntry[],
+  refundOutcomes?: CancelRefundOutcomes,
 ): Extract<OperatorJobEvent, { kind: "cancel" }> {
   const postGrab = postGrabCancelAmounts(job.id, ledger);
   const hasPostGrab =
     postGrab.refundCents > 0 || postGrab.callOutFeeCents > 0;
   const expired = expiredRefundAmounts(job.id, ledger);
   let at: Date | null = null;
-  let money: CancelMoney = { refundCents: 0, callOutCents: 0, fullRefund: false };
+  let money: CancelMoney = {
+    refundCents: 0,
+    callOutCents: 0,
+    fullRefund: false,
+    // 一条匹配分录都没有（脏数据）：按已退显示金额 0。
+    refundState: "refunded",
+    refundedCents: 0,
+    failedCents: 0,
+    processingCents: 0,
+  };
   if (hasPostGrab) {
     at = lastEntryAt(job.id, ledger, POST_GRAB_CANCEL_MEMOS) ?? null;
     money = {
       refundCents: postGrab.refundCents,
       callOutCents: postGrab.callOutFeeCents,
       fullRefund: false,
+      ...cancelRefundState(job.id, ledger, true, refundOutcomes),
     };
   } else if (expired !== null) {
     at = lastEntryAt(job.id, ledger, FULL_REFUND_MEMOS) ?? null;
@@ -268,6 +382,7 @@ function cancelEvent(
         expired.jobPriceCents + expired.serviceFeeCents + expired.paymentFeeCents,
       callOutCents: 0,
       fullRefund: true,
+      ...cancelRefundState(job.id, ledger, false, refundOutcomes),
     };
   }
   const by = cancelBy(assignments, job, at);
@@ -433,6 +548,7 @@ export function jobEventTimeline(
   locationViews: ReadonlyMap<string, AssignmentLocationViews>,
   disputeById: ReadonlyMap<string, DisputeRecord> = new Map(),
   claimsById: ReadonlyMap<string, readonly WarrantyClaim[]> = new Map(),
+  refundOutcomes?: CancelRefundOutcomes,
 ): OperatorJobEvent[] {
   const events: OperatorJobEvent[] = [];
   for (const a of assignments) {
@@ -461,14 +577,34 @@ export function jobEventTimeline(
         ...(views?.evidence !== undefined ? { location: views.evidence } : {}),
       });
     }
-    // 打回（R5-03）：每次打回各一行，时刻取 rejectedAt；相关人是该
-    // Assignment 的 Worker，名字由路由批量取。理由原文随行下发（#3319，
-    // 只进运营详情，发单方 / 工人页面不读本模块）。
+    // 历史提交（#3327）：重交会整个覆盖 evidence，被覆盖的那几版提交
+    // 时刻在打回快照里（evidenceSubmittedAt）。每条带快照的打回补一行
+    // 完工凭证（不带定位——快照里只有时刻），与最后一次提交同刻的
+    // 不重复出行；旧数据没有快照（已被覆盖的时刻补不回），只出当前
+    // 一行。
+    for (const rejection of a.rejections) {
+      if (
+        rejection.evidenceSubmittedAt === undefined ||
+        rejection.evidenceSubmittedAt.getTime() ===
+          a.evidence?.submittedAt.getTime()
+      ) {
+        continue;
+      }
+      events.push({
+        at: rejection.evidenceSubmittedAt,
+        kind: "evidence",
+        workerId: a.workerId,
+      });
+    }
+    // 打回（R5-03）：每次打回各一行，时刻取 rejectedAt；相关人是发单方
+    //（#3327：打回是发单方的动作，不是 Worker——与验收行同口径，
+    // Organization 单由路由按 Organization 名显示）。理由原文随行下发
+    //（#3319，只进运营详情，发单方 / 工人页面不读本模块）。
     for (const rejection of a.rejections) {
       events.push({
         at: rejection.rejectedAt,
         kind: "rejected",
-        workerId: a.workerId,
+        byUserId: job.publishedBy ?? job.requesterId,
         reason: rejection.reason.text,
       });
     }
@@ -560,7 +696,7 @@ export function jobEventTimeline(
     }
   }
   if (job.status === "cancelled") {
-    events.push(cancelEvent(job, assignments, ledger));
+    events.push(cancelEvent(job, assignments, ledger, refundOutcomes));
   }
   return events.sort((a, b) => {
     // at 未知的取消（脏数据）不参与时刻排序，固定排最后：取消本来就是

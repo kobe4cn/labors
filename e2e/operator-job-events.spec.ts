@@ -16,8 +16,11 @@
 // 取消行显示 Requester 名与退款 + Call-out 金额；Call-out 要 checkedInAt
 // 落在窗口内，callOutFeeFor 才计费，取消前用 SQL 把窗口挪回覆盖签到
 // 时刻）；② No-show 后到点自动取消（规则推进到时限之后，取消行显示
-// 「系统自动取消（No-show）」与全额退款）。同样断言 general 与 finance、
-// 中英逐格文案，两机型 × 中英给两张单各截事件记录区块。
+// 「系统自动取消（No-show）」）。取消行的退款段按网关退款的实际状态
+// 显示（#3327，LEDG-005，与资金流水同一口径）——场景组不推进退款派发，
+// 网关上还没有退款记录，取消行按「退款处理中」显示、不写「全额退款」。
+// 同样断言 general 与 finance、中英逐格文案，两机型 × 中英给两张单各截
+// 事件记录区块。
 //
 // No-show 撤销一行不在这张单上：申诉裁定要走 Operator UI（#2736 的
 // no-show-overturned-display.spec 已覆盖裁定流程与 No-show 卡片），行的
@@ -27,8 +30,9 @@
 // 第三个场景组（R5-03，#3023）：已验收、带打回的单——No-show → Requester
 // 重新放出 → Worker B 再抢、Check-in（不带定位）→ 提交完工凭证 → 打回
 //（rejectOnce）→ Rework 重交 → 手动验收（提交后立刻 accept，在 72 小时
-// 窗口内）。逐行断言打回、验收（相关人是发单方）与重新放出（相关人是
-// 发布人，不再是空）三类事件；自动验收的推断由
+// 窗口内）。逐行断言打回、验收（相关人都是发单方，#3327）与重新放出
+//（相关人是发布人，不再是空）；打回快照了那一版的提交时刻，返工前的
+// 凭证行也在（#3327）；自动验收的推断由
 // app/operator/job-event-timeline.test.ts 覆盖。
 //
 // 造数走真实 Marketplace 命令（同 no-show-reopen-detail）：放弃与
@@ -601,7 +605,8 @@ type EventTableExpectation = {
 };
 
 /** 场景 ① 的金额来自真实拆分：价格 12000、general-repair 的 Call-out
- *  Fee 4000 → 退款 8000、Call-out 4000（Service Fee 不动，ADR 0004）。 */
+ *  Fee 4000 → 退款 8000、Call-out 4000（Service Fee 不动，ADR 0004）。
+ *  退款没派发到网关：取消行按「退款处理中」显示（#3327，LEDG-005）。 */
 const CHECKED_IN_CANCEL: EventTableExpectation = {
   labels: {
     en: ["Grab", "Checked in", "Cancelled"],
@@ -612,18 +617,23 @@ const CHECKED_IN_CANCEL: EventTableExpectation = {
     "zh-CN": ["E2E Worker B", "E2E Worker B", "E2E Requester"],
   },
   details: {
-    en: ["—", CHECK_IN_DISTANCE.en, "Refund NZ$80.00 · Call-out NZ$40.00"],
+    en: [
+      "—",
+      CHECK_IN_DISTANCE.en,
+      "Refund processing NZ$80.00 · Call-out NZ$40.00",
+    ],
     "zh-CN": [
       "—",
       CHECK_IN_DISTANCE["zh-CN"],
-      "退款 NZ$80.00 · Call-out NZ$40.00",
+      "退款处理中 NZ$80.00 · Call-out NZ$40.00",
     ],
   },
 };
 
-/** 场景 ② 的全额退款 = 价格 12000 + Service Fee 600 + 支付手续费 370
+/** 场景 ② 的整单退款 = 价格 12000 + Service Fee 600 + 支付手续费 370
  *  （SECURED、FEE 与 PAYMENT_FEE 三项都退，ADR 0022 / 0033，#2996）；
- *  相关人是系统文案，不显示 Worker 或 Requester 名。 */
+ *  相关人是系统文案，不显示 Worker 或 Requester 名。退款没派发到网关：
+ *  按「退款处理中」显示、不写「全额退款」（#3327，LEDG-005）。 */
 const AUTO_CANCEL: EventTableExpectation = {
   labels: {
     en: ["Grab", "No-show", "Cancelled"],
@@ -634,19 +644,20 @@ const AUTO_CANCEL: EventTableExpectation = {
     "zh-CN": ["E2E Worker C", "E2E Worker C", "系统自动取消（No-show）"],
   },
   details: {
-    en: ["—", "—", "Refund NZ$129.70 · Full refund"],
-    "zh-CN": ["—", "—", "退款 NZ$129.70 · 全额退款"],
+    en: ["—", "—", "Refund processing NZ$129.70"],
+    "zh-CN": ["—", "—", "退款处理中 NZ$129.70"],
   },
 };
 
 /** Grab 前取消：没有 Assignment，只有取消一行；退款 = 价格 12000 +
- *  Service Fee 600 + 支付手续费 370（ADR 0033，#2996），不含 Call-out。 */
+ *  Service Fee 600 + 支付手续费 370（ADR 0033，#2996），不含 Call-out。
+ *  退款没派发到网关：按「退款处理中」显示（#3327，LEDG-005）。 */
 const PRE_GRAB_CANCEL: EventTableExpectation = {
   labels: { en: ["Cancelled"], "zh-CN": ["取消"] },
   persons: { en: ["E2E Requester"], "zh-CN": ["E2E Requester"] },
   details: {
-    en: ["Refund NZ$129.70 · Full refund"],
-    "zh-CN": ["退款 NZ$129.70 · 全额退款"],
+    en: ["Refund processing NZ$129.70"],
+    "zh-CN": ["退款处理中 NZ$129.70"],
   },
 };
 
@@ -787,9 +798,9 @@ test.describe.serial("运营 Job 详情页事件记录：取消（#2824）", () 
     await noShowAutoCancelRule({ repo })(new Date(Date.now() + 125 * 60_000));
     const autoCancelled = await repo.getJob(autoCancelJob2824.id);
     expect(autoCancelled?.status).toBe("cancelled");
-    // 全额退款的账本形状先钉住（ADR 0022：SECURED 与 FEE 都退；#2967：
+    // 整单退款的账本形状先钉住（ADR 0022：SECURED 与 FEE 都退；#2967：
     // PAYMENT_FEE 随 Service Fee 一起退）：12000 + 600 + 370，正是取消行
-    // 「全额退款」的金额。
+    // 退款段「退款处理中」的金额（未派发到网关，#3327）。
     const refundEntries = (await repo.listLedgerEntries()).filter(
       (entry) =>
         entry.jobId === autoCancelJob2824!.id &&
@@ -845,7 +856,7 @@ test.describe.serial("运营 Job 详情页事件记录：取消（#2824）", () 
     );
   });
 
-  test("general Operator：No-show 到点自动取消显示「系统自动取消（No-show）」与全额退款（中英）", async ({
+  test("general Operator：No-show 到点自动取消显示「系统自动取消（No-show）」、退款未派发按处理中显示（中英，#3327）", async ({
     browser,
   }) => {
     await withContext(
@@ -1024,7 +1035,9 @@ const WORKER_3024_PHONE = `+64210033${(parseInt(RUN_KEY, 36) % 1_000_000)
 const REWORK_JOB_TITLE_3024 = "E2E operator job dispute rework job";
 const VERDICT_JOB_TITLE_3024 = "E2E operator job money verdict job";
 
-/** 场景 ① 的事件表期望：六行（含 #3023 的打回行），Check-in 与凭证都没带定位。 */
+/** 场景 ① 的事件表期望：六行（含 #3023 的打回行，相关人是发单方，#3327），
+ *  Check-in 与凭证都没带定位。打回后没重交（走 Dispute），凭证快照与当前
+ *  提交同刻，不补历史行。 */
 const REWORK_EVENTS_3024: EventTableExpectation = {
   labels: {
     en: [
@@ -1042,7 +1055,8 @@ const REWORK_EVENTS_3024: EventTableExpectation = {
       "E2E Worker B",
       "E2E Worker B",
       "E2E Worker B",
-      "E2E Worker B",
+      // 打回的相关人是发单方（#3327）。
+      "E2E Requester",
       "E2E Worker B",
       "E2E Operator 3024",
     ],
@@ -1050,7 +1064,8 @@ const REWORK_EVENTS_3024: EventTableExpectation = {
       "E2E Worker B",
       "E2E Worker B",
       "E2E Worker B",
-      "E2E Worker B",
+      // 打回的相关人是发单方（#3327）。
+      "E2E Requester",
       "E2E Worker B",
       "E2E Operator 3024",
     ],
@@ -1075,7 +1090,9 @@ const REWORK_EVENTS_3024: EventTableExpectation = {
   },
 };
 
-/** 场景 ② 的事件表期望：八行（含 #3023 的打回行），末三行是裁决链（提交 → 确认 → 生效）。 */
+/** 场景 ② 的事件表期望：八行（含 #3023 的打回行，相关人是发单方，#3327），
+ *  末三行是裁决链（提交 → 确认 → 生效）。打回后没重交（走 Dispute），
+ *  凭证快照与当前提交同刻，不补历史行。 */
 const VERDICT_EVENTS_3024: EventTableExpectation = {
   labels: {
     en: [
@@ -1104,7 +1121,8 @@ const VERDICT_EVENTS_3024: EventTableExpectation = {
       "E2E Worker 3024",
       "E2E Worker 3024",
       "E2E Worker 3024",
-      "E2E Worker 3024",
+      // 打回的相关人是发单方（#3327）。
+      "E2E Requester",
       "E2E Worker 3024",
       "E2E Operator 3024",
       "E2E Finance 3024",
@@ -1114,7 +1132,8 @@ const VERDICT_EVENTS_3024: EventTableExpectation = {
       "E2E Worker 3024",
       "E2E Worker 3024",
       "E2E Worker 3024",
-      "E2E Worker 3024",
+      // 打回的相关人是发单方（#3327）。
+      "E2E Requester",
       "E2E Worker 3024",
       "E2E Operator 3024",
       "E2E Finance 3024",
@@ -1156,6 +1175,9 @@ test.describe.serial("运营 Job 详情页事件记录：Dispute 与返修申请
       id: REQUESTER_3024_ID,
       phone: REQUESTER_3024_PHONE,
       role: "requester",
+      // 打回行的相关人是发单方（#3327）：不带姓名的账号按 #1396 口径
+      // 显示 id 本身，断言就没法核对「显示的是发单方」了。
+      displayName: "E2E Requester",
     });
     await ensureUser({
       id: WORKER_B_ID,
@@ -1277,8 +1299,9 @@ const WORKER_E_PHONE = `+64210032${(parseInt(RUN_KEY, 36) % 1_000_000)
   .padStart(6, "0")}`;
 const ACCEPTANCE_JOB_TITLE = "E2E operator job acceptance job";
 
-/** 行序：grab D → No-show D → 重新放出 → grab E → Check-in E → 打回 →
- *  重交（evidence 被最后一次覆盖，凭证行按重交时刻排在打回后）→ 验收。 */
+/** 行序：grab D → No-show D → 重新放出 → grab E → Check-in E →
+ *  提交凭证（打回快照补出的历史行，#3327）→ 打回（相关人是发单方，
+ *  #3327）→ 重交 → 验收。 */
 const ACCEPTANCE_LABELS = {
   en: [
     "Grab",
@@ -1286,6 +1309,7 @@ const ACCEPTANCE_LABELS = {
     "Reopened for grabbing",
     "Grab",
     "Checked in",
+    "Completion evidence submitted",
     "Rework requested",
     "Completion evidence submitted",
     "Accepted",
@@ -1296,6 +1320,7 @@ const ACCEPTANCE_LABELS = {
     "重新放出",
     "抢单",
     "到场签到",
+    "提交完工凭证",
     "打回",
     "提交完工凭证",
     "验收",
@@ -1308,7 +1333,10 @@ const ACCEPTANCE_PERSONS = [
   "E2E Requester",
   "E2E Worker E",
   "E2E Worker E",
+  // 历史凭证行是打回前的那次提交（#3327）。
   "E2E Worker E",
+  // 打回的相关人是发单方（#3327）。
+  "E2E Requester",
   "E2E Worker E",
   // 手动验收的相关人是发单方。
   "E2E Requester",
@@ -1320,6 +1348,9 @@ const ACCEPTANCE_DETAILS = {
     "—",
     "—",
     EVIDENCE_NO_LOCATION.en,
+    // 历史凭证行不带定位（#3327：打回快照里只有时刻），定位列显示
+    // 占位「—」；重交行（当前提交）才带「未提供定位」。
+    "—",
     // 打回行详情列是打回理由原文（#3319，仅运营可见）。
     REJECT_ONCE_REASON,
     EVIDENCE_NO_LOCATION.en,
@@ -1331,6 +1362,7 @@ const ACCEPTANCE_DETAILS = {
     "—",
     "—",
     EVIDENCE_NO_LOCATION["zh-CN"],
+    "—",
     // 理由是用户内容，zh-CN 界面也显示原文、不翻译。
     REJECT_ONCE_REASON,
     EVIDENCE_NO_LOCATION["zh-CN"],

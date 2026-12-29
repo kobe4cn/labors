@@ -35,6 +35,13 @@ export type OperatorJobDetailRepo = Pick<
   // 取消事件（#2824）从账本推导：整表读一次，与同一 loader 里的
   // listAssignments 同口径，查库次数不随数据量增长（#1101）。
   | "listLedgerEntries"
+  // 取消行的退款状态（#3327）：网关退款记录 / 拆分 / 线下转账登记按
+  // Job 各一次，网关外事件一次全表——与资金流水页同一套查询，只在
+  // Job 已取消时查。
+  | "listGatewayRefundOutcomes"
+  | "listGatewayRefundParts"
+  | "listGatewayRefundEvents"
+  | "listGuaranteeOfflineTransfers"
 >;
 
 /**
@@ -174,14 +181,26 @@ export async function loadOperatorJobDetail(
   // Organization 名下的 Job 的 requesterId 是 orgId（ADR 0007），下单
   // Member 存在 publishedBy：先看它（写法同 getJobContactPhone）。
   const placedById = job.publishedBy ?? job.requesterId;
-  const [placedByUser, assignments, organization, ledger] = await Promise.all([
-    repo.getUser(placedById),
-    repo.listAssignments(),
-    job.publishedBy === undefined
-      ? undefined
-      : repo.getOrganization(job.requesterId),
-    repo.listLedgerEntries(),
-  ]);
+  // 取消行的退款状态（#3327）：只在已取消的单查这四路（未取消的单取消
+  // 行不渲染，不多查）；查询与口径照资金流水页
+  //（app/routes/operator.jobs.$jobId.ledger.tsx）。
+  const [placedByUser, assignments, organization, ledger, refundReads] =
+    await Promise.all([
+      repo.getUser(placedById),
+      repo.listAssignments(),
+      job.publishedBy === undefined
+        ? undefined
+        : repo.getOrganization(job.requesterId),
+      repo.listLedgerEntries(),
+      job.status === "cancelled"
+        ? Promise.all([
+            repo.listGatewayRefundOutcomes([jobId]),
+            repo.listGatewayRefundParts([jobId]),
+            repo.listGatewayRefundEvents(),
+            repo.listGuaranteeOfflineTransfers([jobId]),
+          ])
+        : undefined,
+    ]);
   const assignment = currentAssignment(jobId, assignments);
   // No-show（#2735）：重新放出的 Job 可能有多条带 noShowAt 的
   // Assignment，区块只取判定时刻最新的一条；事件记录（#2821）要每条的
@@ -303,6 +322,26 @@ export async function loadOperatorJobDetail(
             ),
           ),
         );
+  // 取消行的网关退款读数（#3327）：合并成 JobLedgerOutcomes、网关外退款
+  // 号集合的口径照资金流水页（origin="external" 的事件是网关外退款的
+  // 唯一信号）；取消行的状态由 jobEventTimeline 用同一函数
+  //（refundStatusFor）从这份读数算，金额不得与资金流水的
+  // 「退款失败合计」口径不一致。
+  const refundOutcomes =
+    refundReads === undefined
+      ? undefined
+      : {
+          outcomes: {
+            ...refundReads[0],
+            parts: refundReads[1],
+            offlineTransfers: refundReads[3],
+          },
+          externalRefundIds: new Set(
+            refundReads[2]
+              .filter((event) => event.origin === "external")
+              .map((event) => event.refundId),
+          ),
+        };
   const events = jobEventTimeline(
     job,
     jobAssignments,
@@ -311,6 +350,7 @@ export async function loadOperatorJobDetail(
     locationViews,
     disputeById,
     claimsById,
+    refundOutcomes,
   );
   const address = joinedAddress({
     street: job.addressStreet,

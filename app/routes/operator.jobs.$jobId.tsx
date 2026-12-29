@@ -104,10 +104,14 @@ export function locationDetailText(
 }
 
 /**
- * 取消事件的详情列（#2824）：「退款 NZ$x」，有 Call-out 时接
- * 「· Call-out NZ$y」，全额退款时再接「· 全额退款」；免责退出以
- * 「Worker 退出」（zh：工人退出——术语表定译，zh 文案不含英文
- * Worker）开头。取消分录缺失（at 未知）时整格显示
+ * 取消事件的详情列（#2824）：退款段按网关退款状态出文案（#3327，
+ * LEDG-005，状态由 job-event-timeline 用资金流水同一函数算出）——已退
+ * 「退款 NZ$x」（全额退款时接「· 全额退款」）；全部失败
+ * 「退款失败 NZ$x」；处理中「退款处理中 NZ$x」；部分失败
+ * 「已退 NZ$a · 退款失败 NZ$b」（还有处理中的再接「· 处理中 NZ$c」），
+ * 非「已退」不再写「全额退款」。有 Call-out 时接「· Call-out NZ$y」；
+ * 免责退出以「Worker 退出」（zh：工人退出——术语表定译，zh 文案不含
+ * 英文 Worker）开头。取消分录缺失（at 未知）时整格显示
  * 「已取消（时间未记录）」。{amount} 由 split/join 填——t() 没有插值。
  */
 function cancelDetailText(
@@ -121,11 +125,45 @@ function cancelDetailText(
   if (event.by === "worker") {
     parts.push(t(lang, "operator.jobDetail.events.cancel.byWorker"));
   }
-  parts.push(
-    t(lang, "operator.jobDetail.events.cancel.refund")
-      .split("{amount}")
-      .join(formatNzd(event.refundCents, lang)),
-  );
+  switch (event.refundState) {
+    case "refunded":
+      parts.push(
+        t(lang, "operator.jobDetail.events.cancel.refund")
+          .split("{amount}")
+          .join(formatNzd(event.refundCents, lang)),
+      );
+      break;
+    case "failed":
+      parts.push(
+        t(lang, "operator.jobDetail.events.cancel.refundFailed")
+          .split("{amount}")
+          .join(formatNzd(event.failedCents, lang)),
+      );
+      break;
+    case "processing":
+      parts.push(
+        t(lang, "operator.jobDetail.events.cancel.refundProcessing")
+          .split("{amount}")
+          .join(formatNzd(event.processingCents, lang)),
+      );
+      break;
+    case "partialFailed":
+      parts.push(
+        t(lang, "operator.jobDetail.events.cancel.refundPartial")
+          .split("{refunded}")
+          .join(formatNzd(event.refundedCents, lang))
+          .split("{failed}")
+          .join(formatNzd(event.failedCents, lang)),
+      );
+      if (event.processingCents > 0) {
+        parts.push(
+          t(lang, "operator.jobDetail.events.cancel.refundPartialProcessing")
+            .split("{processing}")
+            .join(formatNzd(event.processingCents, lang)),
+        );
+      }
+      break;
+  }
   if (event.callOutCents > 0) {
     parts.push(
       t(lang, "operator.jobDetail.events.cancel.callOut")
@@ -133,7 +171,7 @@ function cancelDetailText(
         .join(formatNzd(event.callOutCents, lang)),
     );
   }
-  if (event.fullRefund) {
+  if (event.refundState === "refunded" && event.fullRefund) {
     parts.push(t(lang, "operator.jobDetail.events.cancel.fullRefund"));
   }
   return parts.join(" · ");
@@ -270,8 +308,9 @@ export async function loader({ request, params }: Route.LoaderArgs) {
         };
   // 事件记录（#2821/#3024/#3023）：相关人的名字一次批量取（getUsersByIds，
   // 查库次数不随事件数增长，#1396）——Worker 事件的相关人、Dispute /
-  // 返修事件的操作人（#3024）与重新放出的发单方（R5-03），时间在服务端
-  // 格式化成串。
+  // 返修事件的操作人（#3024）与重新放出的发单方（R5-03；打回行的相关人
+  // 也是发单方，#3327，但它就是下方 placedBy 那一路，不重复收集），
+  // 时间在服务端格式化成串。
   const userName = await loadUserNames(
     repo,
     detail.events.flatMap((event) => {
@@ -330,10 +369,21 @@ export async function loader({ request, params }: Route.LoaderArgs) {
         detail: detailText,
       };
     }
-    // 相关人（#2821/#3024/#3023）：Worker 事件（含打回）显示该 Worker；
-    // Dispute 与返修事件取记录上的操作人（actorPerson，系统行显示
-    // 「系统」）；重新放出显示发单方——Organization 名下的单显示
-    // Organization 名（没有 reopenedBy 字段，不猜具体成员）。
+    if (event.kind === "rejected") {
+      // 打回的相关人是发单方（#3327）：打回是发单方的动作；Organization
+      // 名下的单显示 Organization 名（byUserId 是下单 Member，口径同
+      // accepted 行），个人单显示下单人。
+      return {
+        label,
+        time: formatDateTime(event.at, lang),
+        person: organizationName ?? placedByName,
+        detail: detailText,
+      };
+    }
+    // 相关人（#2821/#3024/#3023）：Worker 事件显示该 Worker；Dispute 与
+    // 返修事件取记录上的操作人（actorPerson，系统行显示「系统」）；重新
+    // 放出显示发单方——Organization 名下的单显示 Organization 名（没有
+    // reopenedBy 字段，不猜具体成员）。
     let person: string | null;
     if ("workerId" in event) {
       person = userName(event.workerId);
