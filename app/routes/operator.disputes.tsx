@@ -74,8 +74,8 @@ export default function OperatorDisputesPage() {
       key: "phase",
       header: t(lang, "operator.disputes.column.phase"),
       // No-show 申诉行（#3319）：phase 值仍是 acceptance（挂在验收阶段），
-      // 但它不是验收争议而是 No-show 判定的误判申诉，Stage 列按来源
-      // 显示专属阶段名，不再显示 Acceptance。
+      // 但它不是验收阶段的 Dispute，而是 No-show 判定的误判申诉，
+      // Stage 列按来源显示专属阶段名，不再显示 Acceptance。
       render: (row) =>
         row.phase === "acceptance" && row.origin === "noShow"
           ? t(lang, "operator.disputes.phase.noShow")
