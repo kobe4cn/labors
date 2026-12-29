@@ -2320,7 +2320,8 @@ describe("命令门面的角色收口", () => {
     await saveWorkerProfileFixture(repo, "worker-1");
     const worker = commandsFor(USERS.worker, marketplace);
     const job = await openJob(marketplace, true);
-    const summary = vi.spyOn(repo, "ratingSummaryFor");
+    const summarySingle = vi.spyOn(repo, "ratingSummaryFor");
+    const summaryBatch = vi.spyOn(repo, "ratingSummariesFor");
 
     // 无评分：{ average: null, count: 0 }，键只有 average / count。
     const empty = await worker.listOpenJobsWithRequesterRating();
@@ -2361,9 +2362,9 @@ describe("命令门面的角色收口", () => {
     const rated = await worker.listOpenJobsWithRequesterRating();
     expect(rated[0].requesterRating).toEqual({ average: 4.5, count: 2 });
 
-    // 同一 Requester 名下再发一张（时间窗错开）：两张卡都有评分，
-    // ratingSummaryFor 对 requester-1 只查一次（去重在每次命令调用内，
-    // 前两次调用的计数先清掉）。
+    // 同一 Requester 名下再发一张（时间窗错开）：两张卡都有评分，本页
+    // 评分聚合批量查一次（#3357：去重在每次命令调用内，前两次调用的
+    // 计数先清掉），不再逐个 ratingSummaryFor。
     await marketplace.publishJob({
       requesterId: "requester-1",
       ...publishInput(),
@@ -2373,15 +2374,17 @@ describe("命令门面的角色收口", () => {
         end: new Date("2026-12-10T12:00:00.000Z"),
       },
     });
-    summary.mockClear();
+    summarySingle.mockClear();
+    summaryBatch.mockClear();
     const two = await worker.listOpenJobsWithRequesterRating();
     expect(two).toHaveLength(2);
     expect(two.map((row) => row.requesterRating)).toEqual([
       { average: 4.5, count: 2 },
       { average: 4.5, count: 2 },
     ]);
-    expect(summary).toHaveBeenCalledTimes(1);
-    expect(summary).toHaveBeenCalledWith("requester-1");
+    expect(summaryBatch).toHaveBeenCalledTimes(1);
+    expect(summaryBatch).toHaveBeenCalledWith(["requester-1"]);
+    expect(summarySingle).toHaveBeenCalledTimes(0);
   });
 
   it("listOpenJobsWithRequesterRating：Organization 名下的 Job 返回该 Organization 的聚合评分（#490）", async () => {
@@ -2506,7 +2509,8 @@ describe("命令门面的角色收口", () => {
     });
     expect(await repo.getJob(blocked.id)).toMatchObject({ status: "open" });
 
-    const summary = vi.spyOn(repo, "ratingSummaryFor");
+    const summarySingle = vi.spyOn(repo, "ratingSummaryFor");
+    const summaryBatch = vi.spyOn(repo, "ratingSummariesFor");
     const pageSize = 3;
     // 基准序列：全量版（旧方法，行为不变）结果调同一份 sortOpenJobs
     // （sortOpenJobs 不改入参，同一份全量结果排两次）。
@@ -2527,7 +2531,8 @@ describe("命令门面的角色收口", () => {
       let page = 0;
       while (collected.length < 7) {
         page += 1;
-        summary.mockClear();
+        summarySingle.mockClear();
+        summaryBatch.mockClear();
         const result = await worker.listOpenJobsPageWithRequesterRating({
           sort,
           page,
@@ -2547,15 +2552,16 @@ describe("命令门面的角色收口", () => {
         expect(result.rows.map((row) => row.job.id)).not.toContain(
           blocked.id,
         );
-        // 评分汇总只查本页涉及的 Requester（去重后各一次）：调用参数
-        // 恰好是本页行的 requesterId 集合，次数等于集合大小。
+        // 评分汇总只查本页涉及的 Requester（#3357：去重后一条批量查询，
+        // 不再逐个）：调用参数恰好是本页行的 requesterId 去重集合。
         const pageRequesters = [
           ...new Set(result.rows.map((row) => row.job.requesterId)),
         ];
-        expect(summary).toHaveBeenCalledTimes(pageRequesters.length);
-        for (const requesterId of pageRequesters) {
-          expect(summary).toHaveBeenCalledWith(requesterId);
-        }
+        expect(summaryBatch).toHaveBeenCalledTimes(1);
+        expect([...summaryBatch.mock.calls[0]![0]].sort()).toEqual(
+          [...pageRequesters].sort(),
+        );
+        expect(summarySingle).toHaveBeenCalledTimes(0);
         collected.push(...result.rows.map((row) => row.job.id));
       }
       // 各页拼起来与全量排序一致（先排序再切页，不是切页再排序）。
@@ -2644,13 +2650,15 @@ describe("命令门面的角色收口", () => {
     expect(full).toHaveLength(7);
     expect(expectedIds).toHaveLength(4);
 
-    const summary = vi.spyOn(repo, "ratingSummaryFor");
+    const summarySingle = vi.spyOn(repo, "ratingSummaryFor");
+    const summaryBatch = vi.spyOn(repo, "ratingSummariesFor");
     const pageSize = 3;
     const collected: string[] = [];
     let page = 0;
     while (collected.length < 4) {
       page += 1;
-      summary.mockClear();
+      summarySingle.mockClear();
+      summaryBatch.mockClear();
       const result = await worker.listOpenJobsPageWithRequesterRating({
         sort: "start",
         page,
@@ -2670,17 +2678,24 @@ describe("命令门面的角色收口", () => {
       for (const row of result.rows) {
         expect(row.job.requesterId).toBe("requester-1");
       }
-      // 评分只查过滤后本页涉及的 Requester：requester-2 从不被查。
-      expect(summary).toHaveBeenCalledTimes(1);
-      expect(summary).toHaveBeenCalledWith("requester-1");
+      // 评分只查过滤后本页涉及的 Requester（#3357 批量一次）：requester-2
+      // 从不被查，逐个的 ratingSummaryFor 也不被调。
+      expect(summaryBatch).toHaveBeenCalledTimes(1);
+      expect(summaryBatch).toHaveBeenCalledWith(["requester-1"]);
+      expect(summarySingle).toHaveBeenCalledTimes(0);
       collected.push(...result.rows.map((row) => row.job.id));
     }
     // 恰好两页：3、1。两页拼起来等于对 filter 后全量 sortOpenJobs 的顺序。
     expect(page).toBe(2);
     expect(collected).toEqual(expectedIds);
-    // 全程没查过 requester-2 的评分。
+    // 全程没查过 requester-2 的评分（逐个与批量都不查）。
     expect(
-      summary.mock.calls.some((call) => call[0] === "requester-2"),
+      summarySingle.mock.calls.some((call) => call[0] === "requester-2"),
+    ).toBe(false);
+    expect(
+      summaryBatch.mock.calls.some(
+        (call) => call[0].includes("requester-2"),
+      ),
     ).toBe(false);
   });
 

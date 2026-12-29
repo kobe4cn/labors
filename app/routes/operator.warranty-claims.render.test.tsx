@@ -324,7 +324,7 @@ describe("/operator/warranty-claims 渲染（en）", () => {
     const html = renderList(ROWS);
 
     expect(headerDescription(html)).toBe(
-      "Warranty claims waiting for an Operator: refused by the original Worker, timed out, or reassigned to another Worker.",
+      "Warranty claims waiting for an Operator: refused by the original Worker, timed out, reassigned to another Worker, or with the Recovery of the refund escalated.",
     );
   });
 
@@ -423,7 +423,7 @@ describe("/operator/warranty-claims 渲染（zh-CN）", () => {
   // 页头说明跟随视图（#2983）：默认队列与 ?view=all 各一句。
   it("页头说明：默认视图用队列说明", () => {
     expect(headerDescription(renderList(ROWS, "zh-CN"))).toBe(
-      "等待运营处理的返修申请：原工人拒绝、超时未响应，或已另派工人返修。",
+      "等待运营处理的返修申请：原工人拒绝、超时未响应、已另派工人返修，或 Recovery 追偿已升级。",
     );
   });
 

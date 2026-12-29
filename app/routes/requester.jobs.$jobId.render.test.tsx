@@ -1471,23 +1471,50 @@ describe("/requester/jobs/:jobId 渲染：内容翻译（#807，en）", () => {
     description: { text: "修剪草坪并运走", lang: "zh-CN" },
   };
 
-  it("有译文：标题位显示标题译文，描述显示译文，原标题与原描述在「查看原文」里", () => {
+  /** 描述卡（唯一含「Description」<h2> 的 Card）的 HTML 段：标记与
+   *  「Show original」按字段断言（#3373）时限定在这段里，不被标题下方
+   *  的展开区、验收区干扰；先证明存在且唯一再做否定断言（#1101）。 */
+  function descriptionCard(html: string): string {
+    const cards = cardContents(html).filter((card) =>
+      card.includes(">Description</h2>"),
+    );
+    expect(cards).toHaveLength(1);
+    return cards[0]!;
+  }
+
+  /** PageHeader 的 h1 内容（页面上唯一的 <h1>）。 */
+  function h1Of(html: string): string {
+    const h1 = /<h1[^>]*>([\s\S]*?)<\/h1>/.exec(html)?.[1];
+    expect(h1).toBeDefined();
+    return h1!;
+  }
+
+  it("两者都有译文：标题与描述各自带标记，原标题与原描述分别在各自的「查看原文」里", () => {
     const html = renderDetail({
       ...CHINESE,
       translatedTitle: "Garden tidy-up",
       translatedDescription: "Mow the lawn and take it away",
     });
 
-    // 标题位只放译文纯文本（PageHeader 的 h1 里放不了块级元素）。
-    expect(html).toContain("Garden tidy-up");
-    expect(html).toContain("Mow the lawn and take it away");
-    expect(html).toContain("Machine translated");
+    // 标题位只放译文纯文本（PageHeader 的 h1 里放不了块级元素），
+    // 机翻标记在 h1 里；原标题由标题下方自己的「Show original」展开。
+    const h1 = h1Of(html);
+    expect(h1).toContain("Garden tidy-up");
+    expect(h1).toContain("Machine translated");
     expect(html).toContain("Show original");
-    // 原文始终可查看：原标题与原描述都在 details 展开区（在 summary 后）。
     expect(html).toContain("花园整理");
-    expect(html).toContain("修剪草坪并运走");
     expect(html.indexOf("Show original")).toBeLessThan(
       html.indexOf("花园整理"),
+    );
+
+    // 描述字段独立判断：描述卡有自己的标记和「查看原文」，原文在展开区。
+    const card = descriptionCard(html);
+    expect(card).toContain("Mow the lawn and take it away");
+    expect(card).toContain("修剪草坪并运走");
+    expect(card.match(/>Machine translated</g) ?? []).toHaveLength(1);
+    expect(card).toContain("Show original");
+    expect(card.indexOf("Show original")).toBeLessThan(
+      card.indexOf("修剪草坪并运走"),
     );
   });
 
@@ -1503,16 +1530,29 @@ describe("/requester/jobs/:jobId 渲染：内容翻译（#807，en）", () => {
   // #3303（JOB-052）：标题经机器翻译时，PageHeader 的 h1 里也要有
   // Machine translated 标记（与描述等其他机翻字段一致），不能只靠描述区
   // 的 TranslatedText。
-  it("只有标题有译文、描述没有：h1 标题带 Machine translated 标记，描述回落原文", () => {
+  // #3373：标记按字段判断——描述没有译文时只显示原文，不再挂着标题的
+  // 标记和「Show original」被误读成描述是机翻；原标题改收进标题下方
+  // 自己的展开区（在描述卡之外）。
+  it("只有标题有译文：h1 带标记、标题下方展开原标题，描述卡只有原文、无标记无「Show original」", () => {
     const html = renderDetail({ ...CHINESE, translatedTitle: "Garden tidy-up" });
 
-    const h1 = /<h1[^>]*>([\s\S]*?)<\/h1>/.exec(html)?.[1];
-    expect(h1).toBeDefined();
+    const h1 = h1Of(html);
     expect(h1).toContain("Garden tidy-up");
     expect(h1).toContain("Machine translated");
-    // 描述没有译文：主文字回落原文，原文照旧可查看。
-    expect(html).toContain("修剪草坪并运走");
+    // 原标题没有丢：标题的「Show original」仍在，展开区在标题下方。
     expect(html).toContain("Show original");
+    expect(html).toContain("花园整理");
+    expect(html.indexOf("Show original")).toBeLessThan(
+      html.indexOf("花园整理"),
+    );
+
+    // 描述没有译文：描述卡显示原文，不带标题的标记，也没有「Show
+    // original」和展开区（限定在描述卡里断言，标题的展开区不算）。
+    const card = descriptionCard(html);
+    expect(card).toContain("修剪草坪并运走");
+    expect(card).not.toContain("Machine translated");
+    expect(card).not.toContain("Show original");
+    expect(card).not.toContain("<details");
   });
 
   // #3303（CAN-037）：中文界面下 Organization 名义的单，时间窗卡的标签

@@ -49,7 +49,10 @@ async function setup() {
     sms: new FakeSmsSender(),
     // 过期场景与接线同构：先过期、后作废（规则顺序与
     // marketplace.server.ts 注入的一致）
-    dueRules: [jobExpiryRule({ repo }), topUpVoidRule({ repo, payments })],
+    dueRules: [
+      jobExpiryRule({ repo, notifier }),
+      topUpVoidRule({ repo, payments }),
+    ],
   });
   return { clock, repo, payments, marketplace, notifier };
 }

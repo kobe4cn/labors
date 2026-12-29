@@ -56,7 +56,7 @@ async function setup(options: { limit?: number } = {}) {
     photos: new InMemoryPhotoStore(),
     sms: new FakeSmsSender(),
     dueRules: [
-      jobExpiryRule({ repo }),
+      jobExpiryRule({ repo, notifier }),
       refundDispatchRule({
         repo,
         payments,

@@ -84,7 +84,7 @@ import {
 } from "./support/db";
 import { cardOf, cell, rowsOf } from "./support/detail-rows";
 import { resetFeeRateSchedules } from "../scripts/reuse-db";
-import { takeShot, zoomUntil } from "./support/job-map";
+import { pngSize, takeShot, zoomUntil } from "./support/job-map";
 import {
   stubRefundRequests,
   stubRequests,
@@ -10628,11 +10628,12 @@ test.describe.serial("主链路", () => {
     ).toBeVisible();
   });
 
-  // 聊天拒绝非法字符（#3321 浏览器验收沉淀）：浏览器把孤立代理项编码成
-  // U+FFFD 再提交，服务端看到的就是替换字符；两种输入都 400、字段下出现
-  // 现有的 chat.error.body 文案、不落库（这张单的消息数不变）。被拒的
-  // 消息不写库也不发通知，不影响下一用例「未读恰好是 1」的断言。
-  test("worker-1 聊天页：含孤立代理项或 U+FFFD 的消息被拒、不落库（#3321）", async () => {
+  // 聊天拒绝非法字符（#3321 浏览器验收沉淀，#3398 改专门提示）：浏览器把
+  // 孤立代理项编码成 U+FFFD 再提交，服务端看到的就是替换字符；两种输入都
+  // 400、字段下出现 chat.error.invalidCharacters 的专门提示（不再是长度
+  // 提示）、输入保留不清空、不落库（这张单的消息数不变）。被拒的消息
+  // 不写库也不发通知，不影响下一用例「未读恰好是 1」的断言。
+  test("worker-1 聊天页：含孤立代理项或 U+FFFD 的消息被拒并提示非法字符、不落库（#3321、#3398）", async () => {
     const page = workerPage!;
     const countMessages = async () =>
       Number(
@@ -10646,6 +10647,18 @@ test.describe.serial("主链路", () => {
     const before = await countMessages();
     await page.goto(`/assignments/${assignmentId}/chat`);
     const body = page.getByPlaceholder("Type a message");
+    const invalidCharactersHint = page.getByText(
+      "Your message contains characters we can't recognise. Delete them and send again.",
+    );
+    const lengthHint = page.getByText(
+      "Enter a message of 1 to 2000 characters.",
+    );
+    const waitForChatPost = () =>
+      page.waitForResponse(
+        (r) =>
+          r.request().method() === "POST" &&
+          new URL(r.url()).pathname.startsWith(`/assignments/${assignmentId}/chat`),
+      );
 
     for (const text of ["hi \uD800 lone", "price � ok"]) {
       // fill 不接受孤立代理项，直接写 textarea 的 value（React 受控输入要
@@ -10658,18 +10671,25 @@ test.describe.serial("主链路", () => {
         setter.call(element, value);
         element.dispatchEvent(new Event("input", { bubbles: true }));
       }, text);
-      const response = page.waitForResponse(
-        (r) =>
-          r.request().method() === "POST" &&
-          new URL(r.url()).pathname.startsWith(`/assignments/${assignmentId}/chat`),
-      );
+      const response = waitForChatPost();
       await page.getByRole("button", { name: "Send" }).click();
       expect((await response).status()).toBe(400);
-      await expect(
-        page.getByText("Enter a message of 1 to 2000 characters."),
-      ).toBeVisible();
+      await expect(invalidCharactersHint).toBeVisible();
+      await expect(lengthHint).toHaveCount(0);
+      // 输入保留不清空：400 不重读、表单不重挂载（#3398 验收标准）。
+      await expect(body).toHaveValue(text);
       await expect(body).toHaveAttribute("aria-invalid", "true");
     }
+
+    // 反例（#3398 decided：新提示只覆盖非法字符）：只输入空格仍显示长度
+    // 提示。textarea 带 required，空格非空能提交。
+    await body.fill("   ");
+    const blankResponse = waitForChatPost();
+    await page.getByRole("button", { name: "Send" }).click();
+    expect((await blankResponse).status()).toBe(400);
+    await expect(lengthHint).toBeVisible();
+    await expect(invalidCharactersHint).toHaveCount(0);
+    await expect(body).toHaveValue("   ");
     expect(await countMessages()).toBe(before);
   });
 
@@ -10732,6 +10752,51 @@ test.describe.serial("主链路", () => {
     await expect(
       page.getByRole("link", { name: "Chat", exact: true }),
     ).toHaveAttribute("href", `/assignments/${assignmentId}/chat`);
+  });
+
+  // Requester 侧的同一份拒绝行为（#3398 验收标准：发单方与工人的聊天框
+  // 都显示专门提示）。放在 requester 回复之后、铃铛用例之前：被拒的消息
+  // 不写库也不发通知，不影响下一用例「未读恰好是 1」的断言。
+  test("requester-1 聊天页：含 U+FFFD 的消息被拒并提示非法字符、输入保留、不落库（#3398）", async () => {
+    const page = requesterPage!;
+    const countMessages = async () =>
+      Number(
+        (
+          await pool.query<{ n: string }>(
+            "select count(*) as n from chat_messages where assignment_id = $1",
+            [assignmentId],
+          )
+        ).rows[0].n,
+      );
+    const before = await countMessages();
+    await page.goto(`/assignments/${assignmentId}/chat`);
+    const body = page.getByPlaceholder("Type a message");
+
+    // fill 不接受孤立代理项，写含 U+FFFD 的值也要走原生 setter + input
+    // 事件（同 worker 侧用例）。
+    const text = "see you � soon";
+    await body.evaluate((element: HTMLTextAreaElement, value: string) => {
+      const setter = Object.getOwnPropertyDescriptor(
+        HTMLTextAreaElement.prototype,
+        "value",
+      )!.set!;
+      setter.call(element, value);
+      element.dispatchEvent(new Event("input", { bubbles: true }));
+    }, text);
+    const response = page.waitForResponse(
+      (r) =>
+        r.request().method() === "POST" &&
+        new URL(r.url()).pathname.startsWith(`/assignments/${assignmentId}/chat`),
+    );
+    await page.getByRole("button", { name: "Send" }).click();
+    expect((await response).status()).toBe(400);
+    await expect(
+      page.getByText(
+        "Your message contains characters we can't recognise. Delete them and send again.",
+      ),
+    ).toBeVisible();
+    await expect(body).toHaveValue(text);
+    expect(await countMessages()).toBe(before);
   });
 
   // 站内通知 5a（#836，票面 Browser check）：上一用例 requester 回复后
@@ -12466,8 +12531,8 @@ test.describe.serial("主链路", () => {
 
       // 选「自定义」填 3 / 0.50 保存：重进后停在自定义、输入框 3 和 0.50。
       await paymentFeeCustom.check();
-      const paymentFeePercent = finance.getByLabel("Payment fee (%)");
-      const paymentFeeFixed = finance.getByLabel("Payment fee (fixed)");
+      const paymentFeePercent = finance.getByLabel("Payment Fee (%)", { exact: true });
+      const paymentFeeFixed = finance.getByLabel("Payment Fee (fixed)", { exact: true });
       await paymentFeePercent.fill("3");
       await paymentFeeFixed.fill("0.50");
       await finance.getByRole("button", { name: "Save changes" }).click();
@@ -12499,7 +12564,7 @@ test.describe.serial("主链路", () => {
       // 6. 普通运营看关闭：只读文字恰好是「Not charged (covered by the
       //    platform)」，不带费率；没有支付手续费输入框。
       await page.goto(editUrl);
-      const paymentFeeLabel = page.getByText("Payment fee", { exact: true });
+      const paymentFeeLabel = page.getByText("Payment Fee", { exact: true });
       await expect(paymentFeeLabel).toHaveCount(1);
       await expect(
         paymentFeeLabel
@@ -12551,20 +12616,20 @@ test.describe.serial("主链路", () => {
     ).toHaveCount(1);
   });
 
-  // #3046：Category 列表在 Service Fee 后加「Payment fee」列，显示实际生效
+  // #3046：Category 列表在 Service Fee 后加「Payment Fee」列，显示实际生效
   // 的支付手续费。主链路不改任何 Category 的支付手续费覆盖，Locksmith 跟随
   // 全局 2.7% + NZ$0.30；表头顺序与中英文格内文案都断言。单跑时落在
   // /login 才补登录；断言完切回英文，不把语言偏好漏给后面的步骤。
-  test("Category 列表：Payment fee 列显示实际生效的支付手续费，中英文（#3046）", async () => {
+  test("Category 列表：Payment Fee 列显示实际生效的支付手续费，中英文（#3046）", async () => {
     const page = operatorPage!;
     await page.goto("/operator/categories");
     if (page.url().includes("/login")) {
       await login(page, "+64210000005", "/operator/categories");
     }
     const headers = page.locator("thead th");
-    await expect(headers.filter({ hasText: "Payment fee" })).toHaveCount(1);
+    await expect(headers.filter({ hasText: "Payment Fee" })).toHaveCount(1);
     const headerTexts = await headers.allTextContents();
-    expect(headerTexts.indexOf("Payment fee")).toBe(
+    expect(headerTexts.indexOf("Payment Fee")).toBe(
       headerTexts.indexOf("Service Fee") + 1,
     );
     const row = page.locator("tbody tr").filter({ hasText: "Locksmith" });
@@ -12580,7 +12645,7 @@ test.describe.serial("主链路", () => {
     await expect(zhRow).toHaveCount(1);
     await expect(zhRow).toContainText("跟随全局（当前 2.7% + NZ$0.30）");
     await switchLang(page, "en", "/operator/categories");
-    await expect(page.locator("thead th").filter({ hasText: "Payment fee" })).toHaveCount(1);
+    await expect(page.locator("thead th").filter({ hasText: "Payment Fee" })).toHaveCount(1);
   });
 
   // #2949：zh-CN 下 Credential 保留英文（app/i18n/terms.ts），不再译成
@@ -19247,7 +19312,7 @@ test.describe.serial("主链路", () => {
 
     // #2934（票面 Browser check 1、2）：finance 的侧栏有「Fee rates」，紧排
     // 在「Reconciliation」之后；点进去是只读费率页，「Currently effective」
-    // 是迁移写入的初始全局费率：Service Fee 5% + NZ$0.00、Payment fee
+    // 是迁移写入的初始全局费率：Service Fee 5% + NZ$0.00、Payment Fee
     // 2.7% + NZ$0.30（主链路没有追加排期，待生效为空）。
     await expect
       .poll(async () => {
@@ -19278,7 +19343,7 @@ test.describe.serial("主链路", () => {
     });
     await expect(currentRates.locator("dt")).toHaveText([
       "Service Fee",
-      "Payment fee",
+      "Payment Fee",
     ]);
     await expect(currentRates.locator("dd")).toHaveText([
       "5% + NZ$0.00",
@@ -19312,7 +19377,7 @@ test.describe.serial("主链路", () => {
       exact: true,
     });
     const paymentFeeOffBox = scheduleCard.getByRole("checkbox", {
-      name: "Don't charge payment fee (covered by the platform)",
+      name: "Don't charge Payment Fee (covered by the platform)",
       exact: true,
     });
     const submitFeeRates = async (fields: {
@@ -19330,8 +19395,8 @@ test.describe.serial("主链路", () => {
       await fill("Effective time (New Zealand time)", fields.time ?? "");
       await fill("Service Fee percent (%)", fields.serviceFeePercent);
       await fill("Service Fee fixed amount (NZ$)", fields.serviceFeeFixed);
-      await fill("Payment fee percent (%)", fields.paymentFeePercent ?? "2.7");
-      await fill("Payment fee fixed amount (NZ$)", fields.paymentFeeFixed ?? "0.30");
+      await fill("Payment Fee percent (%)", fields.paymentFeePercent ?? "2.7");
+      await fill("Payment Fee fixed amount (NZ$)", fields.paymentFeeFixed ?? "0.30");
       await scheduleCard
         .getByRole("checkbox", { name: "Effective immediately" })
         .setChecked(fields.immediate ?? false);
@@ -19430,20 +19495,20 @@ test.describe.serial("主链路", () => {
     await expect(paymentFeeOffBox).not.toBeChecked();
     await expect(numberBox("Service Fee percent (%)")).toHaveValue("5");
     await expect(numberBox("Service Fee fixed amount (NZ$)")).toHaveValue("0.00");
-    await expect(numberBox("Payment fee percent (%)")).toHaveValue("2.7");
-    await expect(numberBox("Payment fee fixed amount (NZ$)")).toHaveValue("0.30");
+    await expect(numberBox("Payment Fee percent (%)")).toHaveValue("2.7");
+    await expect(numberBox("Payment Fee fixed amount (NZ$)")).toHaveValue("0.30");
 
-    // 勾「支付手续费不收」：Payment fee 两个框禁用，Service Fee 不受影响。
+    // 勾「支付手续费不收」：Payment Fee 两个框禁用，Service Fee 不受影响。
     // 禁用靠水合后的 onChange：先等 JS 加载完、hydration 结束再勾，
     // 否则水合前的勾选不触发 onChange，数字框不会变禁用（偶发失败）。
     await page.waitForLoadState("networkidle");
     await paymentFeeOffBox.check();
-    await expect(numberBox("Payment fee percent (%)")).toBeDisabled();
-    await expect(numberBox("Payment fee fixed amount (NZ$)")).toBeDisabled();
+    await expect(numberBox("Payment Fee percent (%)")).toBeDisabled();
+    await expect(numberBox("Payment Fee fixed amount (NZ$)")).toBeDisabled();
     await expect(numberBox("Service Fee percent (%)")).toBeEnabled();
     await expect(numberBox("Service Fee fixed amount (NZ$)")).toBeEnabled();
 
-    // 平台服务费填 5% + 0、立即生效提交：Payment fee 显示「不收」，
+    // 平台服务费填 5% + 0、立即生效提交：Payment Fee 显示「不收」，
     // Service Fee 5%；历史表新增一行，录入人 Operator 1。
     await numberBox("Service Fee percent (%)").fill("5");
     await numberBox("Service Fee fixed amount (NZ$)").fill("0");
@@ -19477,23 +19542,23 @@ test.describe.serial("主链路", () => {
     // 不留上次的勾选与输入。
     await expect(paymentFeeOffBox).not.toBeChecked();
     await expect(serviceFeeOffBox).not.toBeChecked();
-    await expect(numberBox("Payment fee percent (%)")).toBeEnabled();
-    await expect(numberBox("Payment fee percent (%)")).toHaveValue("2.7");
-    await expect(numberBox("Payment fee fixed amount (NZ$)")).toHaveValue("0.30");
+    await expect(numberBox("Payment Fee percent (%)")).toBeEnabled();
+    await expect(numberBox("Payment Fee percent (%)")).toHaveValue("2.7");
+    await expect(numberBox("Payment Fee fixed amount (NZ$)")).toHaveValue("0.30");
     await expect(numberBox("Service Fee percent (%)")).toHaveValue("5");
     await expect(
       scheduleCard.getByRole("checkbox", { name: "Effective immediately" }),
     ).not.toBeChecked();
 
-    // 再排一条：从导航重新进入，Payment fee 当前是 0/0，「不收」勾选框
+    // 再排一条：从导航重新进入，Payment Fee 当前是 0/0，「不收」勾选框
     // 仍以待生效撤销行（明天 10:00 恢复 2.7%）为准不勾（#3079 口径 A），
     // 预填默认 2.7 / 0.30（#3041）、两个框可填。
     await Promise.all([page.waitForEvent("load"), feeRatesLink.click()]);
     await expect(page).toHaveURL(/\/operator\/fee-rates$/);
     await expect(paymentFeeOffBox).not.toBeChecked();
-    await expect(numberBox("Payment fee percent (%)")).toBeEnabled();
-    await expect(numberBox("Payment fee percent (%)")).toHaveValue("2.7");
-    await expect(numberBox("Payment fee fixed amount (NZ$)")).toHaveValue("0.30");
+    await expect(numberBox("Payment Fee percent (%)")).toBeEnabled();
+    await expect(numberBox("Payment Fee percent (%)")).toHaveValue("2.7");
+    await expect(numberBox("Payment Fee fixed amount (NZ$)")).toHaveValue("0.30");
 
     // 立即排回默认费率，后续用例的费用计算不受影响。
     await submitFeeRates({
@@ -23261,6 +23326,93 @@ test.describe.serial("主链路", () => {
     ).toBeVisible();
   });
 
+  // 内容翻译（#3373，票面验收标准 2）：机翻标记与「Show original」按
+  // 字段判断。只给标题预置缓存译文（写法同 #2682），描述走回 503 的
+  // 翻译桩（#1359）拿不到译文：Requester 详情页 h1 有标记，标题下方
+  // 的「Show original」展开中文原标题；描述卡只有中文原文——无标记、
+  // 无「Show original」（iPhone 15 截图为证）。Worker 的抢单详情 h2
+  // 同样带标记、描述区同样干净。放最后：新发的单不进前面用例的列表
+  // 与统计断言；结束删掉缓存。
+  test("描述未翻译：只有标题带机翻标记和「Show original」，描述区只显示原文（#3373）", async ({
+    browser,
+  }) => {
+    const title = "E2E 拆装书柜";
+    const text = "把书柜拆成板子再搬进车库组装。";
+    const translated = "[E2E] disassemble and assemble a bookcase";
+    const job = await publishE2eJob(
+      "requester-1",
+      title,
+      "general-repair",
+      undefined,
+      { text, lang: "zh-CN" },
+    );
+    const sourceHash = sourceHashOf({ text: title, lang: "zh-CN" });
+    await pool.query(
+      `insert into content_translations (source_hash, target_lang, translated, created_at)
+       values ($1, 'en', $2, now())
+       on conflict (source_hash, target_lang) do update set translated = excluded.translated`,
+      [sourceHash, translated],
+    );
+    // iPhone 15（393×852、DPR 3）：票面指定的截图视口，写法同
+    // distance-and-ban-display 的 DEVICES。
+    const context = await browser.newContext({
+      baseURL: process.env.E2E_BASE_URL,
+      viewport: { width: 393, height: 852 },
+      deviceScaleFactor: 3,
+    });
+    try {
+      const page = await context.newPage();
+      await login(page, REQUESTER_PHONE, `/requester/jobs/${job.id}`);
+
+      // h1：英文译文 + 机翻标记（标记在 heading 里）。
+      const h1 = page.getByRole("heading", { level: 1 });
+      await expect(h1).toContainText(translated);
+      await expect(
+        h1.getByText("Machine translated", { exact: true }),
+      ).toBeVisible();
+      // 标题自己的「Show original」在页面上恰好一个，收起时中文标题
+      // 不可见，展开后是原标题——证明它属于标题字段，不在描述卡里。
+      const showOriginal = page.getByText("Show original", { exact: true });
+      await expect(showOriginal).toHaveCount(1);
+      await expect(page.getByText(title)).toBeHidden();
+      await showOriginal.click();
+      await expect(page.getByText(title)).toBeVisible();
+
+      // 描述卡：只有中文原文（上游 503 没译文），无标记、无第二个
+      //「Show original」。#3373 之前描述卡挂着标题的标记和展开区，
+      // 被误读成描述是机翻。截这一屏作验收标准 2 的图。
+      await expect(page.getByText(text)).toBeVisible();
+      await expect(page.getByText("Machine translated")).toHaveCount(1);
+      await expect(page.getByText("Show original")).toHaveCount(1);
+      const requesterShot = "test-results/requester-3373-title-only-iphone15.png";
+      await page.screenshot({ path: requesterShot });
+      expect(await pngSize(requesterShot)).toEqual({ width: 393 * 3, height: 852 * 3 });
+
+      // Worker 的抢单详情：h2 带标记；描述区只有中文原文，标记与
+      //「Show original」仍只有标题那一处。
+      const worker = await context.newPage();
+      await login(worker, WORKER2_PHONE, `/worker/jobs/${job.id}`);
+      const h2 = worker.getByRole("heading", { level: 2 });
+      await expect(h2).toHaveCount(1);
+      await expect(h2).toContainText(translated);
+      await expect(
+        h2.getByText("Machine translated", { exact: true }),
+      ).toBeVisible();
+      await expect(worker.getByText(text)).toBeVisible();
+      await expect(worker.getByText("Machine translated")).toHaveCount(1);
+      await expect(worker.getByText("Show original")).toHaveCount(1);
+      const workerShot = "test-results/worker-3373-title-only-iphone15.png";
+      await worker.screenshot({ path: workerShot });
+      expect(await pngSize(workerShot)).toEqual({ width: 393 * 3, height: 852 * 3 });
+    } finally {
+      await pool.query(
+        `delete from content_translations where source_hash = $1 and target_lang = 'en'`,
+        [sourceHash],
+      );
+      await context.close();
+    }
+  });
+
   // UAT4 X1 / X7（#2806，票面 Browser check）：用户内容按文字识别原文语
   // 言。UI 发布要真去 Stripe 建 PaymentIntent，e2e 发不了（发单 action 的
   // 识别由 app/routes/requester.jobs.new.test.ts 覆盖），这里照 action 的
@@ -25308,6 +25460,17 @@ test.describe.serial("主链路", () => {
       (payout) => !payoutsBefore.some((before) => before.id === payout.id),
     );
     expect(created).toHaveLength(1);
+    // #3315：库里已有第一批（worker-1 的行），第二批执行后补写的 payout.run
+    // 只按本批次的行去重——恰好一条、主体是本批唯一的 Worker，不混入
+    // 前一批的 worker-1。
+    const { rows: secondRunAudit } = await pool.query(
+      `select actor_user_id, subject_id from audit_log
+        where action = 'payout.run' and object_id = $1`,
+      [created[0]!.id],
+    );
+    expect(secondRunAudit).toEqual([
+      { actor_user_id: "operator-1", subject_id: financeConfirmedWorkerId },
+    ]);
     const failedBatchPath = `/operator/payouts/${created[0]!.id}`;
     const failedLines = (await repo.listPayoutLines()).filter(
       (batchLine) => batchLine.payoutId === created[0]!.id,
@@ -26520,6 +26683,48 @@ test.describe.serial("主链路", () => {
     await expect(
       page.getByRole("heading", { name: "Page not found" }),
     ).toBeVisible();
+  });
+
+  // WAR-035（#3328，票面 Browser check 3）：recoveryEscalated 的 Claim 进
+  // 运营质保队列的默认「Pending」视图，状态列「Recovery of the refund
+  // escalated」。现建一个 Worker，直插一张 recoveryEscalated 的 Claim
+  //（写法照下面 #1690 的用例，Claim id 不撞）；不写账本，不影响后面 Payout
+  // 的金额断言。复用 operatorPage，单跑时落在 /login 才补登录。
+  test("运营质保队列默认 Pending 视图包含 recoveryEscalated 的 Claim，状态列「Recovery of the refund escalated」（#3328）", async () => {
+    const worker = await repo.createUser({
+      phone: "+64210033281",
+      role: "worker",
+    });
+    const jobTitle = "E2E recovery escalated claim job";
+    const job = await publishE2eJob("requester-1", jobTitle);
+    const assignment = await grabAndCheckIn(worker.id, job.id);
+    await pool.query(
+      `insert into warranty_claims
+         (id, assignment_id, job_id, requester_id, worker_id, description,
+          status, raised_at)
+       values
+         ('e2e-wc-escalated-3328', $1, $2, 'requester-1', $3,
+          '{"text":"Recovery escalated","lang":"en"}'::jsonb,
+          'recoveryEscalated', now())`,
+      [assignment.id, job.id, worker.id],
+    );
+
+    const page = operatorPage!;
+    await page.goto("/operator/warranty-claims");
+    if (new URL(page.url()).pathname === "/login") {
+      await login(page, "+64210000004", "/operator/warranty-claims");
+    }
+    await expect(page).toHaveURL(/\/operator\/warranty-claims$/);
+    // 默认视图是 Pending（没有 ?view=all）。
+    await expect(
+      page.getByRole("link", { name: "Pending", exact: true }),
+    ).toHaveAttribute("aria-current", "page");
+
+    const row = page.locator("table tbody tr").filter({ hasText: jobTitle });
+    await expect(row).toHaveCount(1);
+    await expect(row.locator("td").nth(3)).toHaveText(
+      "Recovery of the refund escalated",
+    );
   });
 
   // #1690（#1536 2/3，票面 Browser check 的沉淀）：质保队列与 Claim 详情
@@ -28712,6 +28917,45 @@ test.describe.serial("主链路", () => {
       "Platform",
       "—",
     ]);
+
+    // 5. WAR-038（#3328，票面 Browser check 1、2）：财务确认退款裁决记了
+    //    Recovery 之后，原 Worker 的通知页恰好一条 Recovery 通知（服务端
+    //    真实 notifier 写库），不带 NZ$ 金额（#27）；zh-CN 文案齐全；点它
+    //    进入这张 Assignment 的详情页。
+    const recoveryNotice = `The platform paid a warranty refund for job "${jobTitle}" and recorded a Recovery against you; it will be deducted from your future payouts.`;
+    const workerContext = await browser.newContext({
+      baseURL: process.env.E2E_BASE_URL,
+    });
+    try {
+      const worker = await workerContext.newPage();
+      await login(worker, "+64210000221", "/worker/notifications");
+      await expect(worker).toHaveURL(/\/worker\/notifications$/);
+      const noticeRows = worker
+        .locator("ul li")
+        .filter({ hasText: "recorded a Recovery against you" });
+      await expect(noticeRows).toHaveCount(1);
+      await expect(noticeRows).toContainText(recoveryNotice);
+      await expect(noticeRows).not.toContainText("NZ$");
+
+      await switchLang(worker, "zh-CN", "/worker/notifications");
+      const zhRow = worker.locator("ul li").filter({
+        hasText: `工单「${jobTitle}」的质保赔付已由平台先行支付，并为你记了一笔 Recovery，之后会从你的打款中扣回。`,
+      });
+      await expect(zhRow).toHaveCount(1);
+      await expect(zhRow).not.toContainText("NZ$");
+      await switchLang(worker, "en", "/worker/notifications");
+      await expect(noticeRows).toHaveCount(1);
+
+      await noticeRows.getByRole("button").click();
+      await expect(worker).toHaveURL(
+        new RegExp(`/worker/assignments/${assignment.id}$`),
+      );
+      await expect(
+        worker.getByRole("heading", { level: 1 }).filter({ hasText: jobTitle }),
+      ).toBeVisible();
+    } finally {
+      await workerContext.close();
+    }
   });
 
   // 质保期 Dispute 3b（#2026，#1336 拆 2/3，票面 Browser check 的沉淀）：

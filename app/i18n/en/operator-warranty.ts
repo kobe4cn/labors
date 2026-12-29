@@ -16,7 +16,7 @@ export default {
   // Queue list page: read-only.
   "operator.warranty.title": "Warranty claims",
   "operator.warranty.description":
-    "Warranty claims waiting for an Operator: refused by the original Worker, timed out, or reassigned to another Worker.",
+    "Warranty claims waiting for an Operator: refused by the original Worker, timed out, reassigned to another Worker, or with the Recovery of the refund escalated.",
   "operator.warranty.column.job": "Job",
   "operator.warranty.column.requester": "Requester",
   "operator.warranty.column.worker": "Original Worker",

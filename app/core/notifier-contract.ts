@@ -517,6 +517,25 @@ export function notifierContract(
           assignedRepair: true,
         },
       },
+      // Recovery 已记录（WAR-038，#3328）：只留三个 id，金额一概不落库
+      //（#27 的红线，通知不写赔付金额）。
+      {
+        kind: "warrantyRecoveryRecorded",
+        event: {
+          kind: "warrantyRecoveryRecorded",
+          jobId: "job-wc11",
+          assignmentId: "a-wc11",
+          claimId: "claim-wc11",
+          amount: "80.00",
+          phone: "0210000002",
+        },
+        expected: {
+          kind: "warrantyRecoveryRecorded",
+          jobId: "job-wc11",
+          assignmentId: "a-wc11",
+          claimId: "claim-wc11",
+        },
+      },
       // 退款已原路退回（#2885，#2826 拆 1/3）：只带 jobId，退款金额
       // 不进通知（详情页已有金额与状态，#27 的红线）。发出事件的退款
       // 派发规则由 #2826 的下一片接上，本票只做存取、文案与跳转。
@@ -543,6 +562,18 @@ export function notifierContract(
           phone: "0210000002",
         },
         expected: { kind: "jobNoShowAutoCancelled", jobId: "job-ns1" },
+      },
+      // 无人抢单过期（#3313）：只带 jobId，与 jobRefunded 同形；金额
+      // 等多余字段不进通知（#27 的红线，金额与状态在 Job 详情页看）。
+      {
+        kind: "jobExpiredUnclaimed",
+        event: {
+          kind: "jobExpiredUnclaimed",
+          jobId: "job-eu1",
+          amount: "50.00",
+          phone: "0210000002",
+        },
+        expected: { kind: "jobExpiredUnclaimed", jobId: "job-eu1" },
       },
       // 发单方取消已被抢的单（#3026，R5-05）：带 jobId / assignmentId /
       // callOutPaid，金额等多余字段不进通知（#27 的红线，金额与状态在
@@ -818,6 +849,28 @@ export function notifierContract(
           assignedRepair: 1,
         },
       },
+      // Recovery 已记录（WAR-038，#3328）：缺任一 id、id 不是字符串
+      // 都被拒、不落库（读回侧对应坏行跳过）。
+      {
+        kind: "warrantyRecoveryRecorded",
+        label: "缺 jobId",
+        event: { kind: "warrantyRecoveryRecorded", assignmentId: "a-wc12", claimId: "claim-wc12" },
+      },
+      {
+        kind: "warrantyRecoveryRecorded",
+        label: "缺 assignmentId",
+        event: { kind: "warrantyRecoveryRecorded", jobId: "job-wc12", claimId: "claim-wc12" },
+      },
+      {
+        kind: "warrantyRecoveryRecorded",
+        label: "缺 claimId",
+        event: { kind: "warrantyRecoveryRecorded", jobId: "job-wc12", assignmentId: "a-wc12" },
+      },
+      {
+        kind: "warrantyRecoveryRecorded",
+        label: "claimId 是数字",
+        event: { kind: "warrantyRecoveryRecorded", jobId: "job-wc12", assignmentId: "a-wc12", claimId: 7 },
+      },
       // 退款已原路退回（#2885，#2826 拆 1/3）：缺 jobId、jobId 不是
       // 字符串都被拒、不落库（读回侧对应坏行跳过）。
       {
@@ -841,6 +894,18 @@ export function notifierContract(
         kind: "jobNoShowAutoCancelled",
         label: "jobId 是数字",
         event: { kind: "jobNoShowAutoCancelled", jobId: 42 },
+      },
+      // 无人抢单过期（#3313）：缺 jobId、jobId 不是字符串都被拒、
+      // 不落库（读回侧对应坏行跳过）。
+      {
+        kind: "jobExpiredUnclaimed",
+        label: "缺 jobId",
+        event: { kind: "jobExpiredUnclaimed" },
+      },
+      {
+        kind: "jobExpiredUnclaimed",
+        label: "jobId 是数字",
+        event: { kind: "jobExpiredUnclaimed", jobId: 42 },
       },
       // Guarantee 线下转账已退款（#3195）：缺 jobId、jobId 不是字符串
       // 都被拒、不落库（读回侧对应坏行跳过）。

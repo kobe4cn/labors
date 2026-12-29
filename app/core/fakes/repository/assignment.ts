@@ -808,14 +808,20 @@ export class InMemoryAssignmentStore extends InMemoryJobStore implements Assignm
     average: number | null;
     count: number;
   }> {
-    const scores = this.ratings
-      .filter((rating) => rating.rateeId === rateeId)
-      .map((rating) => rating.score);
-    if (scores.length === 0) {
-      return { average: null, count: 0 };
+    return ratingSummaryOf(this.ratings, rateeId);
+  }
+
+  // 批量版（#3357）：与 ratingSummaryFor 共用 ratingSummaryOf 的计算，
+  // 不回头调 this.ratingSummaryFor——路由测试按仓库方法计数断言批量
+  // 没有退化成逐个查（同 tierStatsFor 的做法）。
+  async ratingSummariesFor(
+    rateeIds: readonly string[],
+  ): Promise<Map<string, { average: number | null; count: number }>> {
+    const out = new Map<string, { average: number | null; count: number }>();
+    for (const rateeId of rateeIds) {
+      out.set(rateeId, ratingSummaryOf(this.ratings, rateeId));
     }
-    const sum = scores.reduce((total, score) => total + score, 0);
-    return { average: sum / scores.length, count: scores.length };
+    return out;
   }
 
   async getRating(
@@ -863,6 +869,24 @@ export class InMemoryAssignmentStore extends InMemoryJobStore implements Assignm
       stats: tierStatsOf(this.assignments, this.ratings, userId),
     }));
   }
+}
+
+/**
+ * 一个 ratee 的评分聚合（ratingSummaryFor 与批量版 ratingSummariesFor
+ * 共用）：无评分时 average 为 null、计数为 0，口径与 PG 实现一致。
+ */
+function ratingSummaryOf(
+  ratings: readonly Rating[],
+  rateeId: string,
+): { average: number | null; count: number } {
+  const scores = ratings
+    .filter((rating) => rating.rateeId === rateeId)
+    .map((rating) => rating.score);
+  if (scores.length === 0) {
+    return { average: null, count: 0 };
+  }
+  const sum = scores.reduce((total, score) => total + score, 0);
+  return { average: sum / scores.length, count: scores.length };
 }
 
 /**

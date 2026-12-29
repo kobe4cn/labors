@@ -237,7 +237,21 @@ test("场景：加价补付含支付手续费，Grab 前取消，退款含支付
     await expect(
       requesterPage.getByRole("heading", { name: "Change price or cancel" }),
     ).toBeVisible();
+    // networkidle 等 JS 加载完、hydration 结束（写法同 #3082）：改价框是
+    // 受控的 MoneyInput（#3374），水合前 fill 的 150.00 会在 React 接管
+    // 时被重置回当前价 120.00，提交成了「价格未变」，页面停在详情页，
+    // 下面的 toHaveURL 就超时。
+    await requesterPage.waitForLoadState("networkidle");
     await requesterPage.getByLabel("New job price").fill("150.00");
+    // fill 后确认受控值没被重置、按钮可用（水合确实完成）再提交：若水合
+    // 窗口比 networkidle 还晚，这里立刻红，不会以「价格未变」静默提交、
+    // 拖到 toHaveURL 超时。
+    await expect(requesterPage.getByLabel("New job price")).toHaveValue(
+      "150.00",
+    );
+    await expect(
+      requesterPage.getByRole("button", { name: "Update price" }),
+    ).toBeEnabled();
     await requesterPage.getByRole("button", { name: "Update price" }).click();
     // 加价成功跳 ?topUp=<topUpId> 的付款页；topUp id 从 URL 带出来，到账
     // 时要用（写法同 top-up-walkthrough）。
