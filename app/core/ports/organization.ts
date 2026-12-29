@@ -79,6 +79,8 @@ export interface OrganizationRepository {
    */
   createOrganization(org: Omit<Organization, "id">): Promise<Organization>;
   getOrganization(id: string): Promise<Organization | undefined>;
+  /** 批量取组织名（#3299）：id → name，一条查询；不存在 / 形状不合法的 id 不在 Map 里，空数组不查库。 */
+  getOrganizationNames(ids: readonly string[]): Promise<Map<string, string>>;
   /**
    * 单事务建组织并把 adminUserId 加为 admin 成员（#247，ADR 0005）：
    * 组织和成员要么都写入、要么都不写，第二步失败不会留下没有管理员

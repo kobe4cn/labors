@@ -5917,6 +5917,46 @@ describePg("getRating 非法 id / side 不发查询（PG 专属）", () => {
   });
 });
 
+// #3299：getOrganizationNames 的空数组（与整理后全为脏 id 的数组）不发
+// 查询——契约两侧同语义，但「不发查询」只能对 PG 断言（写法同上面的
+// getRating）。
+describePg("getOrganizationNames 不发查询的入参（PG 专属）", () => {
+  let pool: Pool;
+  let repo: PostgresRepository;
+
+  beforeAll(async () => {
+    pool = new Pool({ connectionString: pgTestUrl() });
+    await runMigrations(pool);
+    repo = new PostgresRepository(pool);
+  });
+
+  afterAll(async () => {
+    await pool.end();
+  });
+
+  it("空数组：返回空 Map，pool.query 一次都没调", async () => {
+    const query = vi.spyOn(pool, "query");
+    try {
+      await expect(repo.getOrganizationNames([])).resolves.toEqual(new Map());
+      expect(query).not.toHaveBeenCalled();
+    } finally {
+      query.mockRestore();
+    }
+  });
+
+  it("整理后全为形状非法的 id：返回空 Map，pool.query 一次都没调", async () => {
+    const query = vi.spyOn(pool, "query");
+    try {
+      await expect(
+        repo.getOrganizationNames(["a\u0000b", "", "org／1", "  "]),
+      ).resolves.toEqual(new Map());
+      expect(query).not.toHaveBeenCalled();
+    } finally {
+      query.mockRestore();
+    }
+  });
+});
+
 // 预置 Category 由迁移写入（#173）：只跑迁移后 15 行就在库里，
 // 参数与代码常量 PRESET_CATEGORIES 完全一致。categories 不进
 // truncateAll，契约用例残留的 test- 行用 id 过滤掉。

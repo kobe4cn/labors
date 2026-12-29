@@ -5149,6 +5149,20 @@ export class PostgresRepository implements Repository {
     return rows.length === 0 ? undefined : organizationFromRow(rows[0]);
   }
 
+  async getOrganizationNames(
+    ids: readonly string[],
+  ): Promise<Map<string, string>> {
+    // 抢单列表本页组织名一条 IN 查询（#3299）：形状守卫同 getOrganization
+    // （isValidOrgId），重复 id 合并；空数组（含整理后全为脏 id）不发查询。
+    const valid = [...new Set(ids)].filter(isValidOrgId);
+    if (valid.length === 0) return new Map();
+    const rows = await this.db
+      .select({ id: schema.organizations.id, name: schema.organizations.name })
+      .from(schema.organizations)
+      .where(inArray(schema.organizations.id, valid));
+    return new Map(rows.map((row) => [row.id, row.name]));
+  }
+
   async addOrganizationMember(
     member: OrganizationMember,
   ): Promise<OrganizationMember> {

@@ -11,6 +11,7 @@ import type {
   OrganizationRepository,
 } from "../../ports";
 import type { Cents } from "../../money";
+import { isValidOrgId } from "../../ids";
 import { InMemoryUserStore } from "./user";
 
 function copyOrganization(organization: Organization): Organization {
@@ -110,6 +111,19 @@ export class InMemoryOrganizationStore extends InMemoryUserStore implements Orga
 
   async getOrganization(id: string): Promise<Organization | undefined> {
     return this.readOrganization(id);
+  }
+
+  async getOrganizationNames(ids: readonly string[]): Promise<Map<string, string>> {
+    // 批量取组织名（#3299）：与 PG 同语义——形状非法（isValidOrgId，
+    // 同 getOrganization）与不存在的 id 不进 Map、不抛错，重复 id 合并。
+    // 直接查 Map，不逐个走 this.getOrganization（路由测试按仓库方法计数）。
+    const out = new Map<string, string>();
+    for (const id of new Set(ids)) {
+      if (!isValidOrgId(id)) continue;
+      const organization = this.organizations.get(id);
+      if (organization !== undefined) out.set(id, organization.name);
+    }
+    return out;
   }
 
   async addOrganizationMember(

@@ -654,9 +654,9 @@ describe("/worker/jobs loader：可抢列表", () => {
     }
   });
 
-  // #748：名称查询照评分聚合的去重写法（#490）——按 requesterId 去重，
-  // 同一 Organization 名下多张单只查一次 getOrganization。
-  it("同一 Organization 名下多张单：getOrganization 按 requesterId 去重，只查一次（#748）", async () => {
+  // #748：同一 Organization 名下多张单的组织名只查一次；#3299 起走批量
+  // 端口（入参按 requesterId 去重），不再逐个 getOrganization。
+  it("同一 Organization 名下多张单：getOrganizationNames 按 requesterId 去重只调 1 次，getOrganization 调 0 次（#748、#3299）", async () => {
     const { loader, commitLogin } = await loadJobs();
     await seedWorkerRouteUsers(workerRouteState.repo!);
     const org = await seedOrganization(workerRouteState.repo!);
@@ -669,17 +669,76 @@ describe("/worker/jobs loader：可抢列表", () => {
       publishedBy: "requester-1",
       slot: 1,
     });
-    const summary = vi.spyOn(workerRouteState.repo!, "getOrganization");
+    const single = vi.spyOn(workerRouteState.repo!, "getOrganization");
+    const batch = vi.spyOn(workerRouteState.repo!, "getOrganizationNames");
     const cookie = await commitLogin(new Request("http://x/"), "worker-1");
 
     const result = (await loader(jobsLoaderArgs({ Cookie: cookie }))) as {
       rows: unknown[];
     };
     expect(result.rows).toHaveLength(2);
-    // 两张卡同一个 Organization：只查一次；个人 Requester 不在列表里，
-    // 不会多出别的调用。
-    expect(summary).toHaveBeenCalledTimes(1);
-    expect(summary).toHaveBeenCalledWith(org.id);
+    // 两张卡同一个 Organization：批量只调 1 次、入参是去重后的单个 id；
+    // 个人 Requester 不在列表里，不会多出别的调用。
+    expect(batch).toHaveBeenCalledTimes(1);
+    expect(batch).toHaveBeenCalledWith([org.id]);
+    expect(single).toHaveBeenCalledTimes(0);
+  });
+
+  // #3299：本页组织名一条批量查询，不再 N+1——本页 5 个不同 Requester
+  // 时 getOrganizationNames 只调 1 次（入参是去重后的 5 个 id），逐个的
+  // getOrganization 调 0 次；个人 Requester 没有组织名，各行仍是 null。
+  it("本页 5 个不同 Requester：getOrganizationNames 调 1 次、getOrganization 调 0 次，个人单的 organizationName 仍是 null（#3299）", async () => {
+    const { loader, commitLogin } = await loadJobs();
+    const repo = workerRouteState.repo!;
+    await seedWorkerRouteUsers(repo);
+    // 夹具只建了 requester-1 / requester-2，3–5 补建（形状照评分批量
+    // 用例）。
+    for (const [n, phone] of [
+      [3, "+64210000011"],
+      [4, "+64210000012"],
+      [5, "+64210000013"],
+    ] as const) {
+      await repo.createUser({
+        id: `requester-${n}`,
+        phone,
+        role: "requester",
+      });
+    }
+    const jobs: Job[] = [];
+    for (let slot = 0; slot < 5; slot++) {
+      jobs.push(
+        await seedOpenJob(repo, undefined, {
+          requesterId: `requester-${slot + 1}`,
+          slot,
+        }),
+      );
+    }
+    const single = vi.spyOn(repo, "getOrganization");
+    const batch = vi.spyOn(repo, "getOrganizationNames");
+    const cookie = await commitLogin(new Request("http://x/"), "worker-1");
+
+    const result = (await loader(jobsLoaderArgs({ Cookie: cookie }))) as {
+      rows: Array<{ id: string; organizationName: string | null }>;
+    };
+    // 先断言列表内容：5 张单都在，organizationName 才有比对对象。
+    expect(result.rows.map((row) => row.id).sort()).toEqual(
+      jobs.map((job) => job.id).sort(),
+    );
+    // 5 个都是个人 Requester（没有 Organization）：组织名展示不变，仍
+    // 是 null。
+    for (const row of result.rows) {
+      expect(row.organizationName).toBe(null);
+    }
+    // 计数：批量 1 次、入参是去重后的 5 个 id；逐个 0 次。
+    expect(batch).toHaveBeenCalledTimes(1);
+    expect([...batch.mock.calls[0]![0]].sort()).toEqual([
+      "requester-1",
+      "requester-2",
+      "requester-3",
+      "requester-4",
+      "requester-5",
+    ]);
+    expect(single).toHaveBeenCalledTimes(0);
   });
 
   it("按开始时间升序排列（早开始的排前面）", async () => {

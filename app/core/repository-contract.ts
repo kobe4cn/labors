@@ -14178,6 +14178,44 @@ export function repositoryContract(
       expect(await repo.getOrganization("missing")).toBeUndefined();
     });
 
+    // #3299：抢单列表本页组织名一条批量查询。与 getOrganization 同语义：
+    // 形状非法与不存在的 id 不进 Map、不抛错（脏 id 全类别见
+    // allMaliciousStrings）；重复 id 合并成一项；空数组（与整理后全为
+    // 脏 id 的数组）返回空 Map（PG 那侧守卫不发查询，见
+    // postgres-repository.test.ts）。
+    it("getOrganizationNames 返回 id → name 的 Map；不存在 / 形状非法的 id 不进 Map 也不抛错，空数组返回空 Map（#3299）", async () => {
+      const saved = await repo.createOrganization({
+        name: "Kiwi Plumbing Ltd",
+        nzbn: "9429035681278",
+        gstNumber: "123456789",
+        createdAt: new Date("2026-01-05T08:00:00.000Z"),
+      });
+      const other = await repo.createOrganization({
+        name: "Auckland Electrical Ltd",
+        nzbn: "9429035681279",
+        createdAt: new Date("2026-01-05T08:01:00.000Z"),
+      });
+      const ids = [
+        saved.id,
+        other.id,
+        "missing",
+        saved.id, // 重复 id 合并成一项，不抛错
+        ...allMaliciousStrings.map((entry) => entry.value),
+      ];
+      const names = await repo.getOrganizationNames(ids);
+      // 只有真实存在的两个 id 进 Map，键不多不少
+      expect([...names.keys()].sort()).toEqual([saved.id, other.id].sort());
+      expect(names.get(saved.id)).toBe("Kiwi Plumbing Ltd");
+      expect(names.get(other.id)).toBe("Auckland Electrical Ltd");
+      // 空数组（与整理后全为脏 id 的数组）返回空 Map
+      expect(await repo.getOrganizationNames([])).toEqual(new Map());
+      expect(
+        await repo.getOrganizationNames(
+          allMaliciousStrings.map((entry) => entry.value),
+        ),
+      ).toEqual(new Map());
+    });
+
     it("createOrganizationWithAdmin 建组织并把 adminUserId 加为唯一的管理员成员（#247）", async () => {
       // userId 先建好用户：#248 会给 organization_members 补外键，别造悬挂引用。
       const admin = await repo.createUser({
