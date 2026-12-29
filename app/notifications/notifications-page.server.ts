@@ -333,13 +333,27 @@ export async function loadNotificationsPage(
   // listPageFor 内部自己多取 1 条原始行判断「还有更早的通知」并给出
   // nextCursor（#539）：PG 版会跳过坏行（记日志），一页坏行时 items
   // 不满 limit 甚至为空，但 nextCursor 仍指向更早的原始行，翻页不断。
-  const [page, unread] = await Promise.all([
+  const [firstPage, unread] = await Promise.all([
     notifier.listPageFor(user.id, {
       limit: NOTIFICATION_PAGE_SIZE,
       before,
     }),
     notifier.unreadCount(user.id),
   ]);
+  // #3312（NOTI-040）：before 形状合法但查不到（别人的或不存在的 id）
+  // 时整页为空，页头 Unread 数却照旧，看起来像通知丢了。游标是别人
+  // 的 id 还是本人最早一条的 id 无法不另查一次就区分，两种都回落第一
+  // 页（before 置 null，地址栏的旧游标不再被页面保留）。items 为空但
+  // nextCursor 非 null 是「整页坏行」（见上），照旧翻页，不回落。
+  let page = firstPage;
+  let effectiveBefore = before;
+  if (before !== undefined && page.items.length === 0 && page.nextCursor === null) {
+    page = await notifier.listPageFor(user.id, {
+      limit: NOTIFICATION_PAGE_SIZE,
+      before: undefined,
+    });
+    effectiveBefore = undefined;
+  }
   const rows = page.items;
   // #1052：本页去重后的 jobId 只查一次标题（不是每条一个 getJob 的
   // N+1）。getJobTitles 抛错（查库失败）时整页回落编号，不 500；日志
@@ -397,7 +411,7 @@ export async function loadNotificationsPage(
   return {
     lang,
     unread,
-    before: before ?? null,
+    before: effectiveBefore ?? null,
     rows: rows.map((notification) => ({
       id: notification.id,
       text: textFor(notification.event, lang, titles, rejectReasons),

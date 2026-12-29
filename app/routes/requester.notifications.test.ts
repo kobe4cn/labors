@@ -423,7 +423,7 @@ describe("/requester/notifications loader：翻页（before 游标，#655）", (
     });
   });
 
-  it("before 是别人的通知 id 或不存在的 id：列表为空，不泄露别人的通知", async () => {
+  it("before 是别人的通知 id 或不存在的 id：回落第一页，不泄露别人的通知", async () => {
     const { loader, commitLogin, notifier } = await loadNotifications();
     await seedWorkerRouteUsers(workerRouteState.repo!);
     await seedNotifications(notifier, 25);
@@ -441,12 +441,18 @@ describe("/requester/notifications loader：翻页（before 游标，#655）", (
           `http://x/requester/notifications?before=${before}`,
         ),
       )) as {
-        rows: unknown[];
+        rows: Array<{ id: string }>;
+        before: string | null;
         olderHref: string | null;
       };
 
-      expect(data.rows).toEqual([]);
-      expect(data.olderHref).toBeNull();
+      // #3312（NOTI-040）：游标查不到（别人的或不存在的 id）时回落第一
+      // 页，不再显示空列表（页头 Unread 数与列表对不上）。
+      expect(data.rows.map((row) => row.id)).toEqual(
+        Array.from({ length: 20 }, (_, i) => String(25 - i)),
+      );
+      expect(data.before).toBeNull();
+      expect(data.olderHref).toBe("?before=6");
       expect(JSON.stringify(data)).not.toContain("asg-w");
     }
   });
