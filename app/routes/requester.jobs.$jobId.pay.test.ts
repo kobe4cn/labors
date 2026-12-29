@@ -327,7 +327,7 @@ describe("/requester/jobs/:jobId/pay loader：付款要素（#1012）", () => {
     expect(loaded.publishableKey).toBe("pk_test_1012");
     expect(loaded.clientSecret).toBe(intent.clientSecret);
     // APP_ORIGIN 没配（dev / 测试）：回退到请求的 origin。末尾带 ?paid=1
-    // （#1874）：详情页据此进入「正在确认付款」的自动等待。
+    // （#1874）：详情页据此进入「付款确认中」的自动等待。
     expect(loaded.returnUrl).toBe(`http://x/requester/jobs/${job.id}?paid=1`);
     // Vitest 的 Fake 网关恒是测试模式（#1874）：付款页显示「测试支付」提示。
     expect(loaded.paymentsAvailable).toBe(true);
