@@ -30,9 +30,10 @@ export async function clickNav(
 }
 
 /**
- * 等水合接管（写法同 lang-topbar-consistency.spec.ts）：react-router 把
- * 路由器挂到 window.__reactRouterDataRouter 并 initialize 完才为 true。
- * 整页跳转后等它，再做页面断言，不用固定延时。
+ * 等水合接管：react-router 把路由器挂到 window.__reactRouterDataRouter
+ * 并 initialize 完才为 true。整页跳转后等它，再做页面断言或点链接，不用
+ * 固定延时；networkidle、load 事件都不够——慢机上水合渲染完成得更晚，
+ * 在这之前点链接是原生整页导航（#3391、#3410 踩过）。
  */
 export async function waitForHydration(page: Page): Promise<void> {
   await page.waitForFunction(
