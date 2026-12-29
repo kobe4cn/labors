@@ -5257,9 +5257,10 @@ describe("Requester 对 Worker 的 Favorite / Block 标记（#874）", () => {
     const job = await openJob(marketplace, true);
     await requester.markWorker("worker-1", "block");
 
-    // spy 装在 markWorker 之后（标记写入不读阶段记录）；getRequesterMark
-    // 用来立靶子：请求确实走到了 Block 判定，否定断言不是空过。
-    const markSpy = vi.spyOn(repo, "getRequesterMark");
+    // spy 装在 markWorker 之后（标记写入不读阶段记录）；标记查询
+    //（#3355 起是 listRequesterMarksForWorker 一次查完）用来立靶子：
+    // 请求确实走到了 Block 判定，否定断言不是空过。
+    const markSpy = vi.spyOn(repo, "listRequesterMarksForWorker");
     const phaseSpy = vi.spyOn(repo, "getJobOpenPhase");
 
     // 列表：被 Block 的 Requester 的 Job 按不存在处理（#874），且不查
@@ -5698,7 +5699,7 @@ describe("Requester 对 Worker 的 Favorite / Block 标记（#874）", () => {
     expect((await repo.getJob(job.id))?.status).toBe("open");
   });
 
-  it("同一次可抢列表请求里，每个 requesterId 的 Block 标记只查一次（#874）", async () => {
+  it("同一次可抢列表请求里，标记整批查一次（#3355：listRequesterMarksForWorker 1 次，getRequesterMark 0 次）", async () => {
     const { repo, marketplace } = setup();
     await createWorker(repo, "worker-1", "+64210000002");
     await saveWorkerProfileFixture(repo, "worker-1");
@@ -5716,12 +5717,14 @@ describe("Requester 对 Worker 的 Favorite / Block 标记（#874）", () => {
     });
     await requester.markWorker("worker-1", "block");
 
-    const spy = vi.spyOn(repo, "getRequesterMark");
+    const spy = vi.spyOn(repo, "listRequesterMarksForWorker");
+    const perMarkSpy = vi.spyOn(repo, "getRequesterMark");
     await expect(
       worker.listOpenJobsWithRequesterRating(),
     ).resolves.toEqual([]);
     expect(spy).toHaveBeenCalledTimes(1);
-    expect(spy).toHaveBeenCalledWith("requester-1", "worker-1");
+    expect(spy).toHaveBeenCalledWith("worker-1");
+    expect(perMarkSpy).not.toHaveBeenCalled();
   });
 
   it.each([
