@@ -250,6 +250,13 @@ const zhCN: Record<keyof typeof enOperator, string> = {
   "operator.payouts.confirm.recoveredTotal": "扣回 Recovery：",
   "operator.payouts.confirm.payPrefix": "实付总额：",
   "operator.payouts.confirm.buttonPrefix": "确认打款 ",
+  // 确认弹窗的工人明细表（#3329，POUT-037）：每人显示名、笔数（本批将
+  // 覆盖的 PAYABLE 入账条数）、实付金额；底部合计与上面的汇总、确认按钮
+  // 一致。
+  "operator.payouts.confirm.column.worker": "工人",
+  "operator.payouts.confirm.column.entries": "笔数",
+  "operator.payouts.confirm.column.amount": "实付金额",
+  "operator.payouts.confirm.linesTotal": "合计",
   // 有应付但没有银行账户的 Worker（ADR 0015）：不进本次批次，也不计入
   // 上面的数字；页面只列名字。
   "operator.payouts.missingBankAccount.title": "缺银行账户",

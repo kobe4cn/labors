@@ -85,6 +85,9 @@ const zhCN: Record<keyof typeof enOperatorWarranty, string> = {
   "operator.warranty.cancel.button": "取消另派",
   "operator.warranty.form.error.workerId":
     "这名工人不能被指派。请填写另一名工人的账号 id，不能是原工人。",
+  // 另派对象当前被 Ban（#3329）：单独的键让运营看得出原因，但不透露 Ban 理由。
+  "operator.warranty.form.error.workerBanned":
+    "该工人当前被禁用，不能另派。",
   "operator.warranty.form.error.fee":
     "请输入大于 NZ$0、且不超过本单剩余可用额度的返修费。",
   "operator.warranty.form.error.conflict":

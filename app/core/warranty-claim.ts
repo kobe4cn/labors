@@ -1799,6 +1799,19 @@ export class WarrantyRepairWorkerError extends Error {
 }
 
 /**
+ * 返修单另派的对象当前被 Ban（#3329）：与其它被指派者不合法的情况区分开，
+ * 路由好给 workerId 字段挂「被禁用」的专用提示。Ban 理由仍不进错误信息
+ * （不给 Operator 显示理由）；仍是 WarrantyRepairWorkerError 的子类，按
+ * 类型不区分原因的既有判断照旧成立。
+ */
+export class WarrantyRepairWorkerBannedError extends WarrantyRepairWorkerError {
+  constructor(workerId: unknown) {
+    super(workerId, "is banned");
+    this.name = "WarrantyRepairWorkerBannedError";
+  }
+}
+
+/**
  * 同一 Job 的 Guarantee 累计赔付上限（#421）：jobId 加单 Job 上限
  * （ADR 0004 Consequences「设定赔付上限」，#332 平台出资复用）。#458
  * 起返修费与 Guarantee 退款共用这一个上限（占用 = 已赔 / 已出资 + 进行
@@ -2111,7 +2124,8 @@ export interface WarrantyClaims {
    *（「元」的十进制字符串，复用 parseGuaranteeAmount），上限与 Guarantee
    * 退款同一算法：workerPayableOnAcceptance(job.price,
    * assignment.variations)。被指派者当前被 Ban（#1961，到期时间
-   * ≤ now 算未 Ban）时抛 WarrantyRepairWorkerError，理由不进错误信息。
+   * ≤ now 算未 Ban）时抛 WarrantyRepairWorkerBannedError（#3329，仍是
+   * WarrantyRepairWorkerError 的子类），理由不进错误信息。
    */
   assignRepair(
     operatorId: string,
@@ -2986,10 +3000,11 @@ export function createWarrantyClaims(deps: WarrantyClaimsDeps): WarrantyClaims {
       }
       // 被 Ban 的 Worker 不能接另派返修（#1961，#1493 决定 7）：生效中
       // 的 Ban 就拒（到期时间 ≤ now 算未 Ban，到期或解除后照常可指派）。
-      // Ban 理由不进错误信息（不给 Operator 显示理由），沿用同一个错误
-      // 类型，路由按 workerId 字段错误提示。
+      // Ban 理由不进错误信息（不给 Operator 显示理由）；用专用的子类
+      // （#3329），路由按 workerId 字段挂「被禁用」的专用提示，与其它
+      // 原因的通用提示分开。
       if ((await repo.activeBanFor(workerId, clock.now())) !== null) {
-        throw new WarrantyRepairWorkerError(workerId, "is banned");
+        throw new WarrantyRepairWorkerBannedError(workerId);
       }
       // 校验全部完成后才写库（同 guarantee）：单 Job 上限同一算法、
       // fail-closed；累计上限（已赔 / 已出资 + 进行中占用 + 本次 ≤ 上限）

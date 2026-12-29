@@ -72,6 +72,16 @@ type PayoutRowLine = {
   status?: PayoutLineStatus;
 };
 
+/** 确认弹窗明细表的一行（#3329）：名字在服务端拼好（不下发手机号或
+ *  银行账号），金额仍是 cents，由组件的 Money 加 NZ$ 前缀。笔数是本批
+ *  将覆盖的 PAYABLE 入账条数（previewPayout 的快照，建批时锁内重算）。 */
+type PayoutConfirmLine = {
+  workerId: string;
+  workerName: string;
+  entryCount: number;
+  amount: Cents;
+};
+
 /** loader 下发给组件的历史行：时间与执行人的展示串在服务端拼好，金额仍
  *  下发 cents，由组件的 Money 统一加 NZ$ 前缀（分语言格式化）。Worker 名
  *  与执行人的取法见文件头注释（#1396）。lines 供行点开的抽屉按 Worker
@@ -128,8 +138,9 @@ export async function loader({ request }: Route.LoaderArgs) {
     }
   }
   // 名字要用到的 id 合并去重（批次行、旧批次 jsonb lines、缺账户名单、
-  // 执行人），一次批量取回（#1396）：查库次数不随批次行数与用户数增长。
-  // 仓库按「不存在」口径漏掉的 id，displayNameFor 回落到 id 本身。
+  // 执行人、确认弹窗明细的本批工人 #3329），一次批量取回（#1396）：查库
+  // 次数不随批次行数与用户数增长。仓库按「不存在」口径漏掉的 id，
+  // displayNameFor 回落到 id 本身。
   const userIds = new Set<string>();
   for (const line of batchLines) {
     userIds.add(line.workerId);
@@ -142,6 +153,9 @@ export async function loader({ request }: Route.LoaderArgs) {
   }
   for (const workerId of preview.missingBankAccount) {
     userIds.add(workerId);
+  }
+  for (const line of preview.lines) {
+    userIds.add(line.workerId);
   }
   // 名字的取法见文件头注释（#1396），helper 在 app/operator/user-names.ts
   //（#1689 起 Credential 审核、Recovery、对账页共用）：users 里没查到的
@@ -182,6 +196,15 @@ export async function loader({ request }: Route.LoaderArgs) {
     // 实付总额（确认弹窗与按钮）= 批次各行 amount 合计
     payoutTotal,
     workerCount: preview.lines.length,
+    // 确认弹窗的工人明细（#3329）：本批每位工人的显示名、笔数（本批将
+    // 覆盖的 PAYABLE 入账条数）与实付金额。预览不进 exclusive("payout")
+    // 锁，笔数只是提交那一刻的快照，以建批时锁内重算的为准。
+    previewLines: preview.lines.map((line) => ({
+      workerId: line.workerId,
+      workerName: displayNameFor(line.workerId),
+      entryCount: line.entryCount,
+      amount: line.amount,
+    })),
     // 有应付但没有银行账户的 Worker：不进批次、应付留在 PAYABLE，下一次
     // 批次再纳入（ADR 0015）。只下发 id 与拼好的名字（#1396），不下发
     // 手机号。
@@ -827,6 +850,86 @@ export function PayoutDrawerLines({
   );
 }
 
+/** 确认弹窗里的按 Worker 明细表（#3329）：财务执行打款前能看到这一批
+ *  打给哪些工人——显示名、笔数（本批将覆盖的 PAYABLE 入账条数）、实付
+ *  金额。底部合计与四行汇总、确认按钮同源（同一份 previewPayout）：合计
+ *  金额 = payoutTotal，合计笔数 = 各行之和。表格包在 max-h-80 的滚动容器
+ *  里，人多时不撑破弹窗。导出只为渲染测试（项目没装 jsdom，弹窗要点开
+ *  按钮才渲染，PayoutDrawerLines 同款理由）。 */
+export function PayoutConfirmLines({
+  lines,
+  payoutTotal,
+  lang,
+}: {
+  lines: PayoutConfirmLine[];
+  payoutTotal: Cents;
+  lang: Lang;
+}) {
+  // 列头与单元格同样不折行（PayoutDrawerLines 同款）。
+  const columns: DataTableColumn<PayoutConfirmLine>[] = [
+    {
+      key: "workerName",
+      header: (
+        <span className="whitespace-nowrap">
+          {t(lang, "operator.payouts.confirm.column.worker")}
+        </span>
+      ),
+      render: (line) => (
+        <span className="whitespace-nowrap">{line.workerName}</span>
+      ),
+    },
+    {
+      key: "entryCount",
+      header: (
+        <span className="whitespace-nowrap">
+          {t(lang, "operator.payouts.confirm.column.entries")}
+        </span>
+      ),
+      align: "right",
+      render: (line) => (
+        <span className="whitespace-nowrap">{line.entryCount}</span>
+      ),
+    },
+    {
+      key: "amount",
+      header: (
+        <span className="whitespace-nowrap">
+          {t(lang, "operator.payouts.confirm.column.amount")}
+        </span>
+      ),
+      align: "right",
+      render: (line) => (
+        <span className="whitespace-nowrap">
+          <Money cents={line.amount} lang={lang} />
+        </span>
+      ),
+    },
+  ];
+  const totalEntries = lines.reduce((sum, line) => sum + line.entryCount, 0);
+  return (
+    <div className="flex flex-col gap-3">
+      <div className="max-h-80 overflow-auto">
+        <DataTable
+          columns={columns}
+          rows={lines}
+          getRowKey={(line) => line.workerId}
+          empty={null}
+        />
+      </div>
+      {/* 合计行放滚动容器外：人多要滚动时合计也一直可见。 */}
+      <p className="flex items-center justify-between border-t border-border pt-3 text-sm font-semibold">
+        <span>{t(lang, "operator.payouts.confirm.linesTotal")}</span>
+        <span className="flex items-center gap-4">
+          <span className="tabular-nums">{totalEntries}</span>
+          <span className="tabular-nums">
+            <Money cents={payoutTotal} lang={lang} />
+          </span>
+        </span>
+      </p>
+    </div>
+  );
+}
+
 export default function OperatorPayoutsPage() {
   const {
     lang,
@@ -834,6 +937,7 @@ export default function OperatorPayoutsPage() {
     recoveredTotal,
     payoutTotal,
     workerCount,
+    previewLines,
     missingBankAccount,
     lastPayoutAt,
     rows,
@@ -970,6 +1074,13 @@ export default function OperatorPayoutsPage() {
             {formatNzd(payoutTotal, lang)}
           </span>
         </p>
+        {/* 本批工人明细（#3329，POUT-037）：执行打款前财务能看到打给哪些
+            工人；合计与上面的汇总、确认按钮同源。 */}
+        <PayoutConfirmLines
+          lines={previewLines}
+          payoutTotal={payoutTotal}
+          lang={lang}
+        />
       </ConfirmDialog>
       <div className="grid gap-4 sm:grid-cols-3">
         <StatCard

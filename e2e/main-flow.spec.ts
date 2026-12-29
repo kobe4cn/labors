@@ -109,7 +109,7 @@ import {
 import { switchLang } from "./support/lang";
 import { login } from "./support/login";
 import { submitNativeForm } from "./support/native-form";
-import { clickNav } from "./support/navigation";
+import { clickNav, waitForHydration } from "./support/navigation";
 import {
   guaranteeColumnCents,
   guaranteeReconCard,
@@ -4300,9 +4300,11 @@ test.describe.serial("主链路", () => {
 
     // #3007 交叉核对：运营 Job 资金流水（finance）的收款合计是这张单
     // 所有成功付款的实付（120.00 + 6.00 + 3.70 = NZ$129.70，降价退款
-    // 不动收款），详情页合计等于收款合计 − 退款合计（净实付 129.70 −
-    // 10.50 = NZ$119.20）。必须在下面取消之前比对：已退款的单详情页
-    // 不再渲染 PriceBreakdown。
+    // 不动收款），详情页合计等于收款合计 − 退款合计 − 待派发（净实付
+    // 129.70 − 0 − 10.50 = NZ$119.20）。#3427 起 Refunded 只计实际退
+    // 成功：降价退款还没派发到网关，退款合计是 0、差额进「Refund
+    // awaiting dispatch」单列。必须在下面取消之前比对：已退款的单详情
+    // 页不再渲染 PriceBreakdown。
     const finance = await ledgerFinance();
     await finance.goto(`/operator/jobs/${job.id}/ledger`);
     const decreaseTotals = ledgerTotalsCard(finance);
@@ -4312,9 +4314,14 @@ test.describe.serial("主链路", () => {
       decreaseTotals,
       "Refunded to requester",
     );
+    const awaiting = await ledgerTotalsRowCents(
+      decreaseTotals,
+      "Refund awaiting dispatch",
+    );
     expect(collected).toBe(12_970);
-    expect(refunded).toBe(1_050);
-    expect(collected - refunded).toBe(11_920);
+    expect(refunded).toBe(0);
+    expect(awaiting).toBe(1_050);
+    expect(collected - refunded - awaiting).toBe(11_920);
 
     // 中英文都要覆盖（口径见 prep 的 sandcastle:decided 评论）：中文再
     // 断言价格区两行与合计卡的收款 / 退款，断言完切回英文（两个账号
@@ -4329,7 +4336,9 @@ test.describe.serial("主链路", () => {
     await switchLang(finance, "zh-CN", `/operator/jobs/${job.id}/ledger`);
     const zhTotals = ledgerTotalsCard(finance);
     expect(await ledgerTotalsRowCents(zhTotals, "收款合计")).toBe(12_970);
-    expect(await ledgerTotalsRowCents(zhTotals, "退款合计")).toBe(1_050);
+    // #3427：退款还没派发时退款合计 0、差额进「待派发」单列。
+    expect(await ledgerTotalsRowCents(zhTotals, "退款合计")).toBe(0);
+    expect(await ledgerTotalsRowCents(zhTotals, "待派发")).toBe(1_050);
     await switchLang(finance, "en", `/operator/jobs/${job.id}/ledger`);
     await switchLang(page, "en", `/requester/jobs/${job.id}`);
 
@@ -20598,8 +20607,9 @@ test.describe.serial("主链路", () => {
   });
 
   // #3123（票面 Browser check，G4 LEDG-005）：资金流水 Totals 的
-  // 「Refunded to requester」扣除失败 / 取消的网关退款，单列「Refund
-  // failed」。专用 Requester 发一张单、Grab 前取消（三条退款分录：价格
+  // 「Refunded to requester」只计实际退成功（#3427），失败 / 取消的
+  // 网关退款不在其中、单列「Refund failed」。专用 Requester 发一张单、
+  // Grab 前取消（三条退款分录：价格
   // 12000 + 平台服务费 600 + 支付手续费 370），三条各直写一笔 25 小时前
   // 发出、最新状态 failed 的平台退款（写法同 #2371）：合计卡退款 NZ$0.00、
   // 退款失败 NZ$129.70，中英文各看一遍。再到登记页把三笔逐一作废（UI），
@@ -20698,9 +20708,15 @@ test.describe.serial("主链路", () => {
         await expect(failedRows).toHaveCount(remaining);
       }
     }
-    // 三笔都作废后区块只剩空状态一行（空状态也渲染成 tbody tr）。
-    await expect(failedRows).toHaveCount(1);
-    await expect(failedRows).toHaveText("No failed refunds");
+    // 三笔都作废后区块不渲染表格（#3451：空态不再是 tbody 的一行），
+    // 只显示空态文案；先按元素确认区块标题唯一，再断言空表与空态。
+    await expect(failedHeading).toHaveCount(1);
+    await expect(failedRows).toHaveCount(0);
+    await expect(
+      failedHeading
+        .locator("..")
+        .getByText("No failed refunds", { exact: true }),
+    ).toBeVisible();
 
     // 重派成功（直写）：退款回到合计，「Refund failed」行不渲染。
     await seedRefunds("succeeded", new Date());
@@ -20788,6 +20804,20 @@ test.describe.serial("主链路", () => {
     await expect(dialog.getByText("Payable: NZ$120.00")).toBeVisible();
     await expect(dialog.getByText("Recovery deducted: -NZ$12.34")).toBeVisible();
     await expect(dialog.getByText("Actual payout: NZ$107.66")).toBeVisible();
+    // #3329（POUT-037）：弹窗列出本批工人明细（工人 / 笔数 / 实付金额），
+    // 每位工人一行；合计行金额等于实付总额与确认按钮金额。
+    const confirmTable = dialog.getByRole("table");
+    await expect(confirmTable.getByRole("columnheader")).toHaveText([
+      "Worker",
+      "Entries",
+      "Amount",
+    ]);
+    const confirmRows = confirmTable.locator("tbody tr");
+    await expect(confirmRows).toHaveCount(1);
+    await expect(confirmRows.locator("td").nth(0)).toHaveText("Worker 1");
+    await expect(confirmRows.locator("td").nth(2)).toHaveText("NZ$107.66");
+    const confirmTotal = dialog.locator("p").filter({ hasText: /^Total/ });
+    await expect(confirmTotal).toContainText("NZ$107.66");
     await dialog
       .getByRole("button", { name: "Confirm payout NZ$107.66" })
       .click();
@@ -21445,9 +21475,9 @@ test.describe.serial("主链路", () => {
         .toBeLessThanOrEqual(0);
       const rootWrap = page.locator("body > div.flex.min-h-0");
       await expect.poll(() => overflowOf(rootWrap)).toBeLessThanOrEqual(0);
-      // 历史表格（较宽的金额 / 状态列）在容器内横滚；抽屉没开，页面上
-      // 只有历史这一个 DataTable 表格容器（统计卡不是 DataTable）。
-      const tableWrap = page
+      // 历史表格（较宽的金额 / 状态列）在容器内横滚。限定在历史区块内：
+      // 确认弹窗（#3329 起带工人明细 DataTable）在 DOM 里排在前面。
+      const tableWrap = historySection
         .locator("div.overflow-auto.rounded-control.border.border-border")
         .first();
       await expect.poll(() => overflowOf(tableWrap)).toBeGreaterThan(0);
@@ -24191,7 +24221,7 @@ test.describe.serial("主链路", () => {
     // 扣回在打款批次里扣。
     await expect(
       fundsSection.getByText(
-        "The amount on each row is what you will receive for that assignment; the items under it add up to it. Recovery deductions (taken in the payout batch) and Additional Bonuses are not listed per assignment and are counted only in the totals above.",
+        "The amount on each row is what you will receive for that assignment; the items under it add up to it. Repair fee is what the platform Guarantee pays a reassigned worker for a warranty repair. Dispute ruling is what an operator awarded you when settling a dispute. Recovery deductions (taken in the payout batch) and Additional Bonuses are not listed per assignment and are counted only in the totals above.",
         { exact: true },
       ),
     ).toBeVisible();
@@ -24225,7 +24255,7 @@ test.describe.serial("主链路", () => {
     });
     await expect(
       zhFundsSection.getByText(
-        "每行金额是这一单进账的金额，下方分项相加等于行金额；Recovery 扣回（在打款批次里扣）和 Additional Bonus 不在按单列表里，只计入上方汇总。",
+        "每行金额是这一单进账的金额，下方分项相加等于行金额。返修费是质保返修改派给其他工人时由平台 Guarantee 出资支付的费用；Dispute 裁决是运营就 Dispute 作出裁决后判给你的金额。Recovery 扣回（在打款批次里扣）和 Additional Bonus 不在按单列表里，只计入上方汇总。",
         { exact: true },
       ),
     ).toBeVisible();
@@ -27674,6 +27704,30 @@ test.describe.serial("主链路", () => {
       exact: true,
     });
     await expect(reassign).toHaveCount(1);
+    // #3329：先填一名被 Ban 的 Worker：字段下显示专用提示，不出现通用
+    // 提示，Claim 仍是 Refused。
+    const bannedWorkerId = `e2e-banned-${crypto.randomUUID()}`;
+    await repo.createUser({
+      id: bannedWorkerId,
+      phone: `+6421${String(Date.now()).slice(-7)}`,
+      role: "worker",
+    });
+    await repo.banWorker({
+      workerId: bannedWorkerId,
+      operatorId: "operator-1",
+      reason: "e2e #3329",
+      expiresAt: null,
+      at: new Date(),
+    });
+    await page.getByLabel("Worker id", { exact: true }).fill(bannedWorkerId);
+    await page.getByLabel("Repair fee (NZD)", { exact: true }).fill("50");
+    await reassign.click();
+    await expect(
+      page.getByText("This Worker is currently banned and cannot be assigned."),
+    ).toBeVisible();
+    await expect(page.getByText("This Worker cannot be assigned.")).toHaveCount(0);
+    await expect(cell(claimRows, "Status")).toHaveText(/^Refused$/);
+
     await page.getByLabel("Worker id", { exact: true }).fill("worker-2");
     await page.getByLabel("Repair fee (NZD)", { exact: true }).fill("50");
     await reassign.click();
@@ -28546,6 +28600,69 @@ test.describe.serial("主链路", () => {
     expect(claimsAfterClose).toHaveLength(2);
     expect(claimsAfterClose[0]).toEqual([claimId, "closed"]);
     expect(claimsAfterClose[1]?.[1]).toBe("open");
+
+    // 10. #3446 返修费行：worker-2 在原单上没有 Assignment，确认后从 Worker
+    //     导航点进 Earnings，「Funds by assignment」里这张单恰好一行，分项
+    //     「Repair fee NZ$50.00」，行金额等于汇总「Ready for payout」。
+    //     worker-2 前面可能还有别的收入行，只按 Job 标题认这一行。切 zh-CN
+    //     后分项是「返修费 NZ$50.00」（看完切回 en）。
+    await clickNav(worker2, /^Worker main navigation$/, /^Earnings$/);
+    await expect(worker2).toHaveURL(/\/worker\/earnings$/);
+    await waitForHydration(worker2);
+    const earningsFunds = worker2.locator("section", {
+      has: worker2.getByRole("heading", { name: "Funds by assignment" }),
+    });
+    const repairRow = earningsFunds
+      .locator("tbody tr")
+      .filter({
+        has: worker2.getByRole("cell", { name: jobTitle, exact: true }),
+      });
+    await expect(repairRow).toHaveCount(1);
+    await expect(repairRow).toBeVisible();
+    const repairAmountCell = repairRow.getByRole("cell").nth(1);
+    await expect(
+      repairAmountCell.getByText("Repair fee", { exact: true }),
+    ).toBeVisible();
+    await expect(
+      repairAmountCell.locator("div > div").filter({ hasText: "Repair fee" }),
+    ).toHaveText("Repair fee NZ$50.00");
+    const repairRowAmount = repairAmountCell.locator("span.tabular-nums").first();
+    await expect(repairRowAmount).toHaveText("NZ$50.00");
+    const payableCardValue = worker2
+      .locator("div.grid > div")
+      .filter({
+        has: worker2.getByText("Ready for payout", { exact: true }),
+      })
+      .locator("p")
+      .nth(1);
+    await expect(payableCardValue).toBeVisible();
+    await expect(payableCardValue).toHaveText(/^NZ\$/);
+    await expect(repairRowAmount).toHaveText(
+      (await payableCardValue.textContent()) ?? "",
+    );
+    try {
+      await switchLang(worker2, "zh-CN", "/worker/earnings");
+      await waitForHydration(worker2);
+      const zhFunds = worker2.locator("section", {
+        has: worker2.getByRole("heading", { name: "按单资金状态", exact: true }),
+      });
+      const zhRepairRow = zhFunds.locator("tbody tr").filter({
+        has: worker2.getByRole("cell", { name: jobTitle, exact: true }),
+      });
+      await expect(zhRepairRow).toHaveCount(1);
+      await expect(
+        zhRepairRow
+          .getByRole("cell")
+          .nth(1)
+          .locator("div > div")
+          .filter({ hasText: "返修费" }),
+      ).toHaveText("返修费 NZ$50.00");
+      await expect(
+        zhRepairRow.getByText("返修费", { exact: true }),
+      ).toBeVisible();
+    } finally {
+      await switchLang(worker2, "en", "/worker/earnings");
+    }
   });
 
   // 质保期 Dispute 1/5（#1334，#432 拆 1/5）：发起入口的页面由后续子票

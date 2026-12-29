@@ -24,15 +24,17 @@ import { assertCents } from "../app/core/money";
 import { repo } from "./support/db";
 import { cancelE2eJob, publishE2eJob } from "./support/flow";
 import { pngSize } from "./support/job-map";
+import { switchLang } from "./support/lang";
 import { loginSoon } from "./support/login";
 
 // 发码 60 秒限频：本账号整场只登录一次，桌面与两台手机复用 storageState。
-// 号段 +64210000243 起，不与别的 spec 共用；#3340 的失败退款用例与 #3345
-// 的线下转账用例各用一个号（下一场还各自 storageState，避免同一账号并发
-// 登录会话互踢）。
+// 号段 +64210000243 起，不与别的 spec 共用；#3340 的失败退款用例、#3345
+// 的线下转账用例与 #3451 的空态用例各用一个号（下一场还各自 storageState，
+// 避免同一账号并发登录会话互踢）。
 const FINANCE_OPERATOR_PHONE = "+64210000243";
 const REFUND_FAILED_OPERATOR_PHONE = "+64210000244";
 const OFFLINE_TRANSFER_OPERATOR_PHONE = "+64210000246";
+const EMPTY_FAILED_REFUNDS_OPERATOR_PHONE = "+64210000247";
 
 // 标题整套 e2e 唯一。
 const JOB_TITLE = "E2E refund registration mobile layout job";
@@ -442,4 +444,137 @@ test("退款登记页：线下转账登记的手机卡片金额完整可见、�
       await context.close();
     }
   }
+});
+
+// #3451：没有失败退款时手机上不再渲染空表格。改前空态放进 DataTable 的
+// colSpan 单元格，393 / 412 宽下仍是一张空表：Status 表头被裁、Actions 要
+// 横滑才能看到、空态图标也不居中；改后空表直接显示 EmptyState（写法同
+// OfflineTransfersSection 的 #3340）。能变红的断言是「区块内 table 数量为
+// 0」——改前 main 不横滚的断言就能过（横滚发生在 DataTable 自己的
+// overflow-auto 容器里）。
+test("退款登记页：没有失败退款时手机上不渲染空表格、空态居中、页面不横滚（#3451）", async ({
+  page,
+  browser,
+}, testInfo) => {
+  // 标题整套 e2e 唯一（与上面三个用例分开）。种子里没有网关退款：
+  // publishE2eJob + cancelE2eJob 后失败退款区块为空（分录停在待登记列表）。
+  const job = await publishE2eJob(
+    "requester-1",
+    "E2E refund registration mobile empty failed refunds job",
+  );
+  await cancelE2eJob("requester-1", job.id);
+  await repo.createUser({
+    id: "operator-3451-empty-finance",
+    phone: EMPTY_FAILED_REFUNDS_OPERATOR_PHONE,
+    role: "operator",
+    operatorPermission: "finance",
+  });
+
+  const refundsUrl = `/operator/jobs/${job.id}/refunds`;
+  await loginSoon(page, EMPTY_FAILED_REFUNDS_OPERATOR_PHONE, refundsUrl);
+  const storageState = await page.context().storageState();
+
+  /** 一个手机视口下的空态断言：无表格、空态可见且水平居中、页面不横滚。 */
+  const assertEmptyState = async (
+    page: Page,
+    texts: { heading: string; empty: string },
+  ) => {
+    // 否定断言前先按元素确认区块标题唯一（#1101：定位不到时否定断言空过）。
+    const failedHeading = page
+      .locator("main")
+      .getByRole("heading", { level: 2, name: texts.heading });
+    await expect(failedHeading).toHaveCount(1);
+    const failedSection = failedHeading.locator("..");
+    // 改前空态是 tbody 的一行、整张空表照渲染，这条能变红。
+    await expect(failedSection.locator("table")).toHaveCount(0);
+    const empty = failedSection.getByText(texts.empty, { exact: true });
+    await expect(empty).toHaveCount(1);
+    await empty.scrollIntoViewIfNeeded();
+    await expect(empty).toBeVisible();
+
+    // 空态图标与标题的水平中心和区块卡片中心相差 ≤ 2px（Card 对称内边距）。
+    const cardBox = await failedSection.boundingBox();
+    expect(cardBox, "区块卡片有 boundingBox").not.toBeNull();
+    const cardCenter = cardBox!.x + cardBox!.width / 2;
+    const iconBox = await failedSection.locator("svg").boundingBox();
+    expect(iconBox, "空态图标有 boundingBox").not.toBeNull();
+    expect(
+      Math.abs(iconBox!.x + iconBox!.width / 2 - cardCenter),
+      "空态图标水平居中",
+    ).toBeLessThanOrEqual(2);
+    const titleBox = await empty.boundingBox();
+    expect(titleBox, "空态标题有 boundingBox").not.toBeNull();
+    expect(
+      Math.abs(titleBox!.x + titleBox!.width / 2 - cardCenter),
+      "空态标题水平居中",
+    ).toBeLessThanOrEqual(2);
+
+    // 页面不横滚（main 与外壳层两层，同 #3305 的分层断言）。
+    await expect
+      .poll(() => overflowOf(page.locator("main")))
+      .toBeLessThanOrEqual(0);
+    await expect
+      .poll(() => overflowOf(page.locator("body > div.flex.min-h-0")))
+      .toBeLessThanOrEqual(0);
+
+    return empty;
+  };
+
+  // 393 / 412 两台验收机型共用同一登录态，先都按英文断言，iPhone 15 拍
+  // en 截图。
+  for (const device of DEVICES) {
+    const context = await browser.newContext({
+      viewport: device.viewport,
+      deviceScaleFactor: device.dpr,
+      storageState,
+    });
+    try {
+      const page = await context.newPage();
+      await page.goto(refundsUrl);
+      const empty = await assertEmptyState(page, {
+        heading: "Failed refunds",
+        empty: "No failed refunds",
+      });
+      if (device.key === "iphone15") {
+        await takeShot(
+          testInfo,
+          "refund-registration-3451-iphone-15-en.png",
+          page,
+          device.viewport,
+          device.dpr,
+          empty,
+        );
+      }
+    } finally {
+      await context.close();
+    }
+  }
+
+  // switchLang 写库里的 users.lang，多机型共用账号：中文放最后拍，拍完
+  // 切回英文。
+  await switchLang(page, "zh-CN", refundsUrl);
+  const zhContext = await browser.newContext({
+    viewport: DEVICES[0].viewport,
+    deviceScaleFactor: DEVICES[0].dpr,
+    storageState,
+  });
+  try {
+    const zhPage = await zhContext.newPage();
+    await zhPage.goto(refundsUrl);
+    const empty = await assertEmptyState(zhPage, {
+      heading: "失败的退款",
+      empty: "没有失败的退款",
+    });
+    await takeShot(
+      testInfo,
+      "refund-registration-3451-iphone-15-zh.png",
+      zhPage,
+      DEVICES[0].viewport,
+      DEVICES[0].dpr,
+      empty,
+    );
+  } finally {
+    await zhContext.close();
+  }
+  await switchLang(page, "en", refundsUrl);
 });

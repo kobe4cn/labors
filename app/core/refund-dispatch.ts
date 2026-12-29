@@ -1,6 +1,6 @@
 import { recordGatewayRefundEvent } from "./gateway-refund-events";
 import type { LedgerEntry } from "./ledger";
-import { recipientsFor } from "./marketplace/shared";
+import { paymentRecipientsFor } from "./marketplace/shared";
 import type { Cents } from "./money";
 import { opsAlert } from "./ops-alert";
 import { paymentTotal } from "./payment-fee";
@@ -1013,7 +1013,9 @@ export function refundDispatchRule(deps: {
     // 放在整轮循环之后：查收件人或 publish 抛错只记一条日志，不能被当成
     // 派发失败，也不能影响 advanced 与 stalled 判定。查收件人（含
     // getJob）与每个 publish 各自兜住；日志只带 kind 与 jobId，不打
-    // userId、金额与错误 message。不注入 notifier 的调用方（seed-demo）跳过
+    // userId、金额与错误 message。收件人由 paymentRecipientsFor 现查，
+    // 企业单的 Org Admin 也收（#3429）。不注入 notifier 的调用方
+    // （seed-demo）跳过
     const notifier = deps.notifier;
     if (notifier !== undefined) {
       // 迭代的键集合与上面 jobIds 相同（都来自本轮 due），带着各 Job 的
@@ -1057,7 +1059,7 @@ export function refundDispatchRule(deps: {
           if (job === undefined) {
             continue;
           }
-          recipients = await recipientsFor(deps, job.requesterId, jobId);
+          recipients = await paymentRecipientsFor(deps, job.requesterId, jobId);
         } catch (error) {
           console.error(
             `notification jobRefunded ${jobId}: ${errorNameOf(error)}`,

@@ -92,6 +92,10 @@ export default {
   "operator.warranty.cancel.button": "Cancel reassignment",
   "operator.warranty.form.error.workerId":
     "This Worker cannot be assigned. Enter the account id of another Worker; it cannot be the original Worker.",
+  // The reassigned Worker is currently banned (#3329): its own key so the
+  // operator sees why, without revealing the ban reason.
+  "operator.warranty.form.error.workerBanned":
+    "This Worker is currently banned and cannot be assigned.",
   "operator.warranty.form.error.fee":
     "Enter a repair fee above NZ$0 that is no more than what is still available for this Job.",
   "operator.warranty.form.error.conflict":
