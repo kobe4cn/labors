@@ -92,6 +92,28 @@ export type AuditAction = (typeof AUDIT_ACTIONS)[number];
 const AUDIT_ACTION_SET: ReadonlySet<string> = new Set(AUDIT_ACTIONS);
 
 /**
+ * 查看类动作（#3333）：三个「敏感读」动作经 recordView 写入，按 10 分钟
+ * 窗口去重——同一操作人、同一动作、同一主体、同一对象只记一条（刷新、
+ * 重复请求、Range 请求不再反复记）。payoutFile.export 不在内：下载付款
+ * 文件每次都记（record）。新增查看类动作时加进这份清单，并归入 FINANCE
+ * 或 NON_FINANCE 之一。
+ */
+export const VIEW_AUDIT_ACTIONS: readonly AuditAction[] = [
+  "identityPhoto.view",
+  "credentialPhoto.view",
+  "bankAccount.view",
+];
+
+const VIEW_AUDIT_ACTION_SET: ReadonlySet<string> = new Set(VIEW_AUDIT_ACTIONS);
+
+/**
+ * 查看类去重窗口：距今严格小于 10 分钟算窗口内，恰好 10 分钟的已有记录
+ * 不拦新写入。PG 适配器用同一个值拼窗口条件（见 postgres-audit-log.ts），
+ * 两边口径由合约用例锁。
+ */
+export const VIEW_AUDIT_DEDUP_WINDOW_MS = 10 * 60 * 1000;
+
+/**
  * 资金类动作（#3107「已决定」节，码以 #3098 清单为准）：清单「资金」节
  * 全部 10 个，加上 feeRate.schedule、feeRate.revoke、bankAccount.view、
  * payoutFile.export，共 14 个。审计记录页（#3177）对 general 运营按这组
@@ -286,6 +308,15 @@ export interface AuditLogListResult {
  */
 export interface AuditLog {
   record(entries: readonly AuditEntry[]): Promise<void>;
+  /**
+   * 查看类审计（#3333）专用写入：只接受 VIEW_AUDIT_ACTIONS 里的动作、
+   * 且操作人必须是 User（其余整批拒绝，一条不落——system 没有 userId
+   * 进不了去重键）。对每条条目，去重窗口内已有同一操作人 userId、同一
+   * 动作、同一主体、同一对象（type + id）的记录就跳过不写；同一批内
+   * 同键的也只写一条。并发两请求同时查不到对方的行时各写一条，只少
+   * 去重不丢审计。其余动作仍走 record，逐次记录不变。
+   */
+  recordView(entries: readonly AuditEntry[]): Promise<void>;
   list(
     filter: AuditFilter,
     page: AuditLogPage,
@@ -371,6 +402,70 @@ export function validateAuditEntry(entry: AuditEntry): void {
   }
 }
 
+/**
+ * 查看类条目的写入前校验（#3333）：先过通用校验，再只放行查看类动作、
+ * 且操作人必须是 User。system 没有 userId 进不了去重键，目前也没有
+ * system 的敏感读；要走逐次记录的调用方（非查看类动作、CSV 导出）把
+ * 条目传进 recordView 是拿错了方法——整批拒绝比静默改逐次记录更醒目
+ *（#3333 的 sandcastle:decided：system 操作人选整批拒绝而非跳过或当
+ * null 键）。
+ */
+export function validateViewAuditEntry(entry: AuditEntry): void {
+  validateAuditEntry(entry);
+  if (!VIEW_AUDIT_ACTION_SET.has(entry.action)) {
+    throw new AuditEntryInvalidError(
+      "action",
+      `recordView only accepts view actions, got ${String(entry.action)}`,
+    );
+  }
+  if (entry.actor.kind !== "user") {
+    throw new AuditEntryInvalidError(
+      "actor",
+      "recordView needs a user actor (system has no userId to dedup on)",
+    );
+  }
+}
+
+/**
+ * recordView 的去重键（#3333）：操作人 userId + 动作 + 主体（type + id）
+ * + 对象（type + id），可空字段以 null 参与。键的编码只有这一份——内存
+ * 实现与 PG 适配器（行 → 键）都经它生成，保证两边的比较口径一致。
+ */
+export function viewAuditDedupKey(
+  userId: string | null,
+  action: AuditAction,
+  subjectType: string | null,
+  subjectId: string | null,
+  objectType: string | null,
+  objectId: string | null,
+): string {
+  return JSON.stringify([
+    userId,
+    action,
+    subjectType,
+    subjectId,
+    objectType,
+    objectId,
+  ]);
+}
+
+/** AuditEntry / AuditRecord 侧的去重键；操作人为 system 时 userId 记 null（recordView 的校验拒它，不会走到写入）。 */
+export function viewAuditDedupKeyOf(entry: {
+  actor: AuditActor;
+  action: AuditAction;
+  subject: AuditSubject | null;
+  object: AuditObject | null;
+}): string {
+  return viewAuditDedupKey(
+    entry.actor.kind === "user" ? entry.actor.userId : null,
+    entry.action,
+    entry.subject?.type ?? null,
+    entry.subject?.id ?? null,
+    entry.object?.type ?? null,
+    entry.object?.id ?? null,
+  );
+}
+
 /** 读副本（Date 也复制，写法同 identity-verification.ts）。 */
 function copyOf(record: AuditRecord): AuditRecord {
   return { ...record, occurredAt: new Date(record.occurredAt.getTime()) };
@@ -416,6 +511,34 @@ export class InMemoryAuditLog implements AuditLog {
         occurredAt: new Date(occurredAt.getTime()),
       });
     }
+  }
+
+  /**
+   * 查看类写入（#3333）：整批先校验（一条不合法整批拒绝），再用注入
+   * 时钟算窗口——距今严格小于 10 分钟（occurredAt > now − 窗口）的同键
+   * 记录让同键条目跳过，批内重复同样只留第一条；剩下的走 record（全部
+   * 被去重时是空批，不写）。
+   */
+  async recordView(entries: readonly AuditEntry[]): Promise<void> {
+    for (const entry of entries) validateViewAuditEntry(entry);
+    if (entries.length === 0) return;
+    const windowStart =
+      this.clock.now().getTime() - VIEW_AUDIT_DEDUP_WINDOW_MS;
+    const seen = new Set<string>();
+    for (const record of this.records) {
+      // 严格大于：恰好 10 分钟前的记录已出窗，不拦新写入
+      if (record.occurredAt.getTime() > windowStart) {
+        seen.add(viewAuditDedupKeyOf(record));
+      }
+    }
+    const fresh: AuditEntry[] = [];
+    for (const entry of entries) {
+      const key = viewAuditDedupKeyOf(entry);
+      if (seen.has(key)) continue;
+      seen.add(key);
+      fresh.push(entry);
+    }
+    await this.record(fresh);
   }
 
   async runAudited<T>(

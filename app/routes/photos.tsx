@@ -219,7 +219,8 @@ export async function loader({ params, request }: Route.LoaderArgs) {
                 };
               } else if (user.role === "operator") {
                 // 自拍：Operator 一律放行（含被驳回、待审核、已被替代
-                // 的旧自拍）。Operator 的查看是敏感读（#3106），照记。
+                // 的旧自拍）。Operator 的查看是敏感读（#3106），照记
+                // （recordView，10 分钟窗口内同键只记一条，#3333）。
                 auditEntry = {
                   actor: { kind: "user", userId: user.id },
                   action: "identityPhoto.view",
@@ -293,11 +294,13 @@ export async function loader({ params, request }: Route.LoaderArgs) {
       }
     }
   }
-  // 敏感读审计（#3106）：授权已过、还没碰存储，这里统一写。不
-  // try/catch：写失败让请求 500，照片不下发。授权通过后存储里读不到
-  // 文件的 404 保留这条审计（读未遂也是一次敏感读）。
+  // 敏感读审计（#3106）：授权已过、还没碰存储，这里统一写。查看类动作
+  // 走 recordView（#3333）：同一运营对同一对象同一动作 10 分钟窗口内只
+  // 记一条（反复开同一张照片 / 刷新页面不再刷屏）。不 try/catch：写
+  // 失败让请求 500，照片不下发。授权通过后存储里读不到文件的 404 保留
+  // 这条审计（读未遂也是一次敏感读）。
   if (auditEntry !== undefined) {
-    await getServerAuditLog().record([auditEntry]);
+    await getServerAuditLog().recordView([auditEntry]);
   }
   const photo = await getServerPhotoStore().get(ref);
   if (photo === undefined) {
