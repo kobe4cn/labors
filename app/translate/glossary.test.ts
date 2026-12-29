@@ -110,6 +110,17 @@ describe("protectTerms：金额保护（#3303 VAR-005，只做 en 方向）", ()
     expect(protectTerms("一万块", "en").protectedCount).toBe(0);
   });
 
+  it.each(["一万五千元", "1万5千块", "收费一万五千元"])(
+    "带「万」的金额超出范围整段不保护，不截出后半段：%s",
+    (source) => {
+      const { html, protectedCount } = protectTerms(source, "en");
+
+      expect(protectedCount).toBe(0);
+      expect(html).not.toContain("NZ$");
+      expect(unprotect(html)).toBe(source);
+    },
+  );
+
   it("金额与术语同句各包各的 span", () => {
     const { html, protectedCount } = protectTerms("修剪草坪收费五十元", "en");
 
