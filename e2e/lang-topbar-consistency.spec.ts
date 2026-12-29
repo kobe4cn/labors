@@ -121,7 +121,8 @@ test.afterAll(async () => {
   for (const user of [WORKER_A, WORKER_B, OPERATOR]) {
     await repo.updateUserLang(user.id, "en");
   }
-  await pool.end();
+  // 不在这里 pool.end()：共享连接池由 e2e/run.ts 收尾统一关闭；同一
+  // worker 进程里后跑的 spec 还要用它（CI 分片 1 的 legal-entry 曾因此挂）。
 });
 
 /** 在文档上打标记 / 读标记：标记还在 = 还是同一个文档（客户端接管）。 */
