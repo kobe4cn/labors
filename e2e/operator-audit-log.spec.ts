@@ -495,6 +495,8 @@ test("1440×900：Category 列表免横向滚动、分类名 ≤ 2 行，审计�
       ],
     ] as const) {
       await switchLang(page, lang, "/operator/categories");
+      // 先等水合结束（networkidle）再量尺寸，避免水合前后布局差异。
+      await page.waitForLoadState("networkidle");
       await expect(
         main.getByRole("row").filter({ hasText: names.short }),
       ).toHaveCount(1);
@@ -552,6 +554,7 @@ test("1440×900：Category 列表免横向滚动、分类名 ≤ 2 行，审计�
       // 3) 审计页「动作」列单行（验收标准 2）：完整文案在 title，span
       //    white-space 是 nowrap、高度单行。
       await page.goto(`/operator/audit-log?subject=${subjectId}`);
+      await page.waitForLoadState("networkidle");
       const actionRows = main
         .getByRole("row")
         .filter({ hasText: "e2e-3383 wrap" });
