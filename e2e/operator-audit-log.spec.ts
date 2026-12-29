@@ -63,6 +63,14 @@ const ACTOR_B = {
 /** 票面要求的 1440 宽桌面视口。 */
 const DESKTOP = { width: 1440, height: 900 } as const;
 
+/** 没设 displayName 的 UUID 账号（#3306）：操作人列显缩短 id。
+    固定 id 走 ensureUsers 的查重模式，重试不撞主键。 */
+const UUID_ACTOR = {
+  id: "0f1e2d3c-4b5a-4987-8c9d-0e1f2a3b4c5d",
+  phone: "+642100031796",
+  role: "worker",
+} as const;
+
 const REASON_A = "e2e-3179 reason A";
 const REASON_B = "e2e-3179 reason B";
 const REASON_FINANCE = "e2e-3179 finance reason";
@@ -173,10 +181,13 @@ test("审计记录页筛选：导航进入、表头、倒序、点操作人带 a
       "Reason",
     ]);
 
-    // 按 subject 筛选：本 spec 的两条非资金类记录唯一存在、后写的在上；
-    // 先断言存在，再做「资金类不出现」的否定断言。
+    // 按 subject 筛选：本 spec 的三条记录唯一存在、后写的在上；先断言
+    // 存在，再做「资金类不出现」的否定断言。行内不再显示完整 id
+    //（#3306 缩短显示），行定位改用每条记录独有的 reason 文本。
     await page.goto(`/operator/audit-log?subject=${subjectId}`);
-    const ownRows = main.getByRole("row").filter({ hasText: subjectId });
+    const ownRows = main
+      .getByRole("row")
+      .filter({ hasText: new RegExp(`${REASON_A}|${REASON_B}|${REASON_FINANCE}`) });
     await expect(ownRows).toHaveCount(2);
     await expect(ownRows.nth(0)).toContainText(REASON_B);
     await expect(ownRows.nth(1)).toContainText(REASON_A);
@@ -202,8 +213,10 @@ test("审计记录页筛选：导航进入、表头、倒序、点操作人带 a
     await expect(
       chips.filter({ hasText: `Actor: ${ACTOR_B.displayName}` }),
     ).toHaveCount(1);
+    // 没名字的主体在标签里显缩短 id（前 8 位 + 「…」，#3306），
+    // subject-3179-… 的前 8 位是 subject-。
     await expect(
-      chips.filter({ hasText: `Data subject: ${subjectId}` }),
+      chips.filter({ hasText: "Data subject: subject-…" }),
     ).toHaveCount(1);
 
     // 点 actor 标签上的清除：actor= 消失、仍带 subject=，两条都回来。
@@ -217,7 +230,7 @@ test("审计记录页筛选：导航进入、表头、倒序、点操作人带 a
     await expect(ownRows).toHaveCount(2);
     await expect(chips).toHaveCount(1);
     await expect(
-      chips.filter({ hasText: `Data subject: ${subjectId}` }),
+      chips.filter({ hasText: "Data subject: subject-…" }),
     ).toHaveCount(1);
 
     // 动作下拉框：general 不列资金类动作。
@@ -284,7 +297,10 @@ test("finance 看得到资金类：同一主体下 payout.run 可见且唯一（
     const page = await context.newPage();
     await login(page, FINANCE.phone, `/operator/audit-log?subject=${subjectId}`);
     const main = page.getByRole("main");
-    const ownRows = main.getByRole("row").filter({ hasText: subjectId });
+    // 行定位用 reason 文本（#3306 起行内不再显示完整 id）。
+    const ownRows = main
+      .getByRole("row")
+      .filter({ hasText: new RegExp(`${REASON_A}|${REASON_B}|${REASON_FINANCE}`) });
     await expect(ownRows).toHaveCount(3);
     // 资金类那行可见且唯一，操作人是 System（无 user id，纯文本不可点）。
     const payoutRow = ownRows.filter({ hasText: "Payout run" });
@@ -322,6 +338,105 @@ test("中英文 1440×900 截图（#3179）", async ({ browser }, testInfo) => {
       page.getByRole("heading", { level: 1, name: "审计记录" }),
     ).toBeVisible();
     await takeShot(testInfo, "3179-audit-log-desktop-zh.png", page);
+  } finally {
+    await context.close();
+  }
+});
+
+/** 单行单元格的容差上限：一行文字 + 单元格上下 padding 约 36–44px，
+    折两行会到 56px 以上；照 worker-jobs-toolbar 的写法留余量。 */
+const SINGLE_LINE_MAX_HEIGHT = 50;
+
+test("1440×900：审计记录页与 Category 列表单元格单行、不出现完整 UUID（#3306）", async ({
+  browser,
+}) => {
+  test.setTimeout(120_000);
+  await ensureUsers();
+  // 操作人是没设 displayName 的 UUID 账号：操作人列显缩短 id。
+  if ((await repo.getUser(UUID_ACTOR.id)) === undefined) {
+    await repo.createUser(UUID_ACTOR);
+  }
+  const auditLog = new PostgresAuditLog(pool);
+  // 主体 / 对象用带同一 UUID 前缀的长 id（缩短后都是前 8 位 + 「…」），
+  // 现生成保证重试不撞上一轮的记录。
+  const wrapSubjectId = `0f1e2d3c-${Date.now().toString(36)}-${Math.random()
+    .toString(36)
+    .slice(2, 6)}`;
+  await auditLog.record([
+    {
+      actor: { kind: "user", userId: UUID_ACTOR.id },
+      action: "worker.ban",
+      subject: { type: "user", id: wrapSubjectId },
+      object: { type: "user", id: wrapSubjectId },
+      scopeOrganizationId: null,
+      reason: "e2e-3306 wrap",
+    },
+  ]);
+
+  const context = await browser.newContext({ viewport: DESKTOP });
+  try {
+    const page = await context.newPage();
+    await login(
+      page,
+      GENERAL.phone,
+      `/operator/audit-log?subject=${wrapSubjectId}`,
+    );
+    const main = page.getByRole("main");
+    // 行内只有缩短 id（先断言在场，再否定完整 UUID）。
+    const wrapRows = main.getByRole("row").filter({ hasText: "0f1e2d3c…" });
+    await expect(wrapRows).toHaveCount(1);
+    await expect(main).not.toContainText(UUID_ACTOR.id);
+    await expect(main).not.toContainText(wrapSubjectId);
+
+    // 操作人 / 数据主体 / 对象三列的单元格各单行；缩短 id 悬停有完整 id。
+    const cells = wrapRows.nth(0).getByRole("cell");
+    for (const [name, index] of [
+      ["操作人", 1],
+      ["数据主体", 3],
+      ["对象", 4],
+    ] as const) {
+      const cell = cells.nth(index);
+      const box = await cell.boundingBox();
+      expect(box).not.toBeNull();
+      expect(
+        box!.height,
+        `${name}单元格 1440 宽应单行（≤ ${SINGLE_LINE_MAX_HEIGHT}px）`,
+      ).toBeLessThanOrEqual(SINGLE_LINE_MAX_HEIGHT);
+    }
+    // title 属性在单元格内层元素上（td 本身不带）。
+    await expect(cells.nth(3).locator("[title]")).toHaveAttribute(
+      "title",
+      wrapSubjectId,
+    );
+    await expect(cells.nth(1).locator("[title]")).toHaveAttribute(
+      "title",
+      UUID_ACTOR.id,
+    );
+
+    // Category 列表：状态、操作（编辑）列同样单行（1440 下曾折成两行）。
+    await page.goto("/operator/categories");
+    const categoryRows = main
+      .getByRole("row")
+      .filter({ has: page.getByRole("cell") });
+    await expect(categoryRows.first()).toBeVisible();
+    for (const row of await categoryRows.all()) {
+      const cells = row.getByRole("cell");
+      for (const [name, index] of [
+        ["状态", 8],
+        ["操作", 9],
+      ] as const) {
+        // td 的 boundingBox 是整行高：分类名等票面范围外的列在 1440 下
+        // 折行会把整行撑高（run3 实测 77px）。状态 / 操作列要断言的是
+        // 「这一列内容单行」，量 nowrap 的 span / 链接自身的高度。
+        const content = cells.nth(index).locator("span, a").first();
+        const box = await content.boundingBox();
+        expect(box).not.toBeNull();
+        expect(
+          box!.height,
+          `Category 列表${name}列内容 1440 宽应单行（≤ ${SINGLE_LINE_MAX_HEIGHT}px）`,
+        ).toBeLessThanOrEqual(SINGLE_LINE_MAX_HEIGHT);
+      }
+    }
   } finally {
     await context.close();
   }

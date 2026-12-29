@@ -30,6 +30,7 @@ import {
   type ActiveAuditLogFilter,
 } from "../operator/audit-log-filter";
 import { loadUserNames } from "../operator/user-names";
+import { labelOrShortId, shortId } from "../operator/short-id";
 import { Button } from "../ui/button";
 import { DataTable, type DataTableColumn } from "../ui/data-table";
 import { Field, Input, Select } from "../ui/field";
@@ -50,7 +51,11 @@ type Row = {
   /** 数据主体 id；主体为空为 null（渲染纯文本）。 */
   subjectId: string | null;
   subjectLabel: string;
+  /** 对象 id；对象为空为 null。完整 id 只进单元格 title，不上屏。 */
+  objectId: string | null;
   objectLabel: string;
+  /** 范围 Organization id；平台范围为 null。 */
+  scopeId: string | null;
   scopeLabel: string;
   reasonLabel: string;
 };
@@ -92,7 +97,9 @@ function auditLogHref(
   return query === "" ? "/operator/audit-log" : `/operator/audit-log?${query}`;
 }
 
-/** 数据主体的显示串：名字 + id；user 用账号名口径，organization 用名称。 */
+/** 数据主体的显示串：有名字显示名字；没名字（回落成 id 本身）显缩短
+    id（#3306，完整 id 在单元格 title）。user 用账号名口径，organization
+    用名称。 */
 function subjectLabelOf(
   lang: Lang,
   record: AuditRecord,
@@ -106,8 +113,7 @@ function subjectLabelOf(
     record.subject.type === "user"
       ? userName(record.subject.id)
       : (orgNames.get(record.subject.id) ?? record.subject.id);
-  // 取不到名字时（回落为 id 本身）只显示一次 id，不拼成「id (id)」。
-  return name === record.subject.id ? name : `${name} (${record.subject.id})`;
+  return labelOrShortId(name, record.subject.id);
 }
 
 /**
@@ -261,22 +267,27 @@ async function auditRows(
     actorLabel:
       record.actor.kind === "system"
         ? t(lang, "operator.auditLog.actor.system")
-        : userName(record.actor.userId),
+        : labelOrShortId(userName(record.actor.userId), record.actor.userId),
     actionLabel: t(
       lang,
       `operator.auditLog.action.${record.action}` as MessageKey,
     ),
     subjectId: record.subject?.id ?? null,
     subjectLabel: subjectLabelOf(lang, record, userName, orgNames),
+    objectId: record.object?.id ?? null,
     objectLabel:
       record.object === null
         ? t(lang, "operator.auditLog.none")
-        : `${record.object.type} ${record.object.id}`,
+        : `${record.object.type} ${shortId(record.object.id)}`,
+    scopeId: record.scopeOrganizationId,
     scopeLabel:
       record.scopeOrganizationId === null
         ? t(lang, "operator.auditLog.scope.platform")
-        : (orgNames.get(record.scopeOrganizationId) ??
-          record.scopeOrganizationId),
+        : labelOrShortId(
+            orgNames.get(record.scopeOrganizationId) ??
+              record.scopeOrganizationId,
+            record.scopeOrganizationId,
+          ),
     reasonLabel: record.reason ?? t(lang, "operator.auditLog.none"),
   }));
   return { rows, activeActorName, activeSubjectName };
@@ -306,18 +317,21 @@ export default function OperatorAuditLogPage() {
   if (active.actor !== undefined && activeActorName !== null) {
     chips.push({
       key: "actor",
-      label: `${t(lang, "operator.auditLog.filter.actorPrefix")}${activeActorName}`,
+      // 名字回落成 id 本身时显缩短 id（#3306）；清除链接仍带完整 id。
+      label: `${t(lang, "operator.auditLog.filter.actorPrefix")}${labelOrShortId(
+        activeActorName,
+        active.actor,
+      )}`,
       removeHref: auditLogHref(active, 1, { actor: undefined }),
     });
   }
   if (active.subject !== undefined && activeSubjectName !== null) {
     chips.push({
       key: "subject",
-      label: `${t(lang, "operator.auditLog.filter.subjectPrefix")}${
-        activeSubjectName === active.subject
-          ? active.subject
-          : `${activeSubjectName} (${active.subject})`
-      }`,
+      label: `${t(lang, "operator.auditLog.filter.subjectPrefix")}${labelOrShortId(
+        activeSubjectName,
+        active.subject,
+      )}`,
       removeHref: auditLogHref(active, 1, { subject: undefined }),
     });
   }
@@ -349,8 +363,8 @@ export default function OperatorAuditLogPage() {
   const columns: DataTableColumn<Row>[] = [
     {
       key: "occurredAt",
-      // 时间、操作人、范围三列表头与单元格都不折行（窄屏下曾被挤成每字一行）；
-      // 数据主体、对象两列放长 id，用 break-all 在列内折行。
+      // 各列表头与单元格都不折行（窄屏下曾被挤成每字一行；长 id 逐字
+      // 折行的 break-all 在 #3306 去掉：id 缩短后不再需要）。
       header: (
         <span className="whitespace-nowrap">
           {t(lang, "operator.auditLog.column.occurredAt")}
@@ -368,13 +382,15 @@ export default function OperatorAuditLogPage() {
         </span>
       ),
       // 名字链到「只看这个操作人」：带上该行 id、保留其他已生效筛选、
-      // 回到第 1 页；系统写入没有 id，纯文本不可点。
+      // 回到第 1 页；系统写入没有 id，纯文本不可点。title 放完整 id
+      //（#3306：缩短 id 悬停可看全量），系统写入没有。
       render: (row) =>
         row.actorUserId === null ? (
           <span className="whitespace-nowrap">{row.actorLabel}</span>
         ) : (
           <Link
             to={auditLogHref(active, 1, { actor: row.actorUserId })}
+            title={row.actorUserId}
             className="whitespace-nowrap text-primary hover:underline"
           >
             {row.actorLabel}
@@ -396,7 +412,8 @@ export default function OperatorAuditLogPage() {
         ) : (
           <Link
             to={auditLogHref(active, 1, { subject: row.subjectId })}
-            className="break-all text-primary hover:underline"
+            title={row.subjectId}
+            className="whitespace-nowrap text-primary hover:underline"
           >
             {row.subjectLabel}
           </Link>
@@ -406,7 +423,12 @@ export default function OperatorAuditLogPage() {
       key: "object",
       header: t(lang, "operator.auditLog.column.object"),
       render: (row) => (
-        <span className="break-all tabular-nums">{row.objectLabel}</span>
+        <span
+          className="whitespace-nowrap tabular-nums"
+          title={row.objectId ?? undefined}
+        >
+          {row.objectLabel}
+        </span>
       ),
     },
     {
@@ -418,7 +440,12 @@ export default function OperatorAuditLogPage() {
         </span>
       ),
       render: (row) => (
-        <span className="whitespace-nowrap">{row.scopeLabel}</span>
+        <span
+          className="whitespace-nowrap"
+          title={row.scopeId ?? undefined}
+        >
+          {row.scopeLabel}
+        </span>
       ),
     },
     {

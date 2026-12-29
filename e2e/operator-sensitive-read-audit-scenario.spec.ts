@@ -106,7 +106,7 @@ async function openNav(page: Page, item: RegExp): Promise<void> {
 
 /**
  * 侧栏「Audit log」→ 点本 Worker 那行的数据主体链接（按主体筛选）；返回
- * 筛选后该主体的行。主体链接文案是「Worker 名（id）」。
+ * 筛选后该主体的行。主体链接文案是 Worker 名（#3306 起不拼 id）。
  */
 async function openAuditForWorker(page: Page) {
   await openNav(page, /^Audit log$/);
@@ -116,7 +116,7 @@ async function openAuditForWorker(page: Page) {
   ).toBeVisible();
   const main = page.getByRole("main");
   const subjectLink = main
-    .getByRole("link", { name: `${WORKER_NAME} (${WORKER_ID})`, exact: true })
+    .getByRole("link", { name: WORKER_NAME, exact: true })
     .first();
   await expect(subjectLink).toBeVisible();
   await Promise.all([
@@ -124,9 +124,7 @@ async function openAuditForWorker(page: Page) {
     subjectLink.click(),
   ]);
   await expect(main.getByRole("table")).toHaveCount(1);
-  return main
-    .getByRole("row")
-    .filter({ hasText: `${WORKER_NAME} (${WORKER_ID})` });
+  return main.getByRole("row").filter({ hasText: WORKER_NAME });
 }
 
 test("Operator 看证件照 / 自拍、财务看批次明细明文账号 → 审计页各见对应记录，general 看不到资金类（#3106）", async ({
@@ -232,17 +230,20 @@ test("Operator 看证件照 / 自拍、财务看批次明细明文账号 → 审
     // 审计页按主体筛选：两行 Identity photo viewed，对象是这条核验记录。
     let generalRows = await openAuditForWorker(general);
     // 按本次核验 id 限定：重复运行时旧记录挂在旧核验 id 下，不干扰计数。
+    // #3306 起对象列显缩短 id（UUID 前 8 位 + 「…」），各轮核验 id 的
+    // 前 8 位不同的概率可忽略，仍能区分轮次。
+    const verificationObjectText = `identityVerification ${verificationId.slice(0, 8)}…`;
     const photoRows = generalRows
       .filter({ hasText: "Identity photo viewed" })
-      .filter({ hasText: `identityVerification ${verificationId}` });
+      .filter({ hasText: verificationObjectText });
     await expect(photoRows).toHaveCount(2);
     for (const index of [0, 1]) {
       await expect(photoRows.nth(index).getByRole("cell")).toHaveText([
         /\S/,
         "Audit General 3106",
         "Identity photo viewed",
-        `${WORKER_NAME} (${WORKER_ID})`,
-        `identityVerification ${verificationId}`,
+        WORKER_NAME,
+        verificationObjectText,
         "Platform",
         "—",
       ]);
@@ -272,16 +273,17 @@ test("Operator 看证件照 / 自拍、财务看批次明细明文账号 → 审
     await expect(batchRow.getByRole("cell").nth(2)).toHaveText(ACCOUNT_NUMBER);
 
     const financeRows = await openAuditForWorker(finance);
+    const payoutObjectText = `payout ${payout.id.slice(0, 8)}…`;
     const bankRows = financeRows
       .filter({ hasText: "Bank account viewed" })
-      .filter({ hasText: `payout ${payout.id}` });
+      .filter({ hasText: payoutObjectText });
     await expect(bankRows).toHaveCount(1);
     await expect(bankRows.getByRole("cell")).toHaveText([
       /\S/,
       "Audit Finance 3106",
       "Bank account viewed",
-      `${WORKER_NAME} (${WORKER_ID})`,
-      `payout ${payout.id}`,
+      WORKER_NAME,
+      payoutObjectText,
       "Platform",
       "—",
     ]);
@@ -293,7 +295,7 @@ test("Operator 看证件照 / 自拍、财务看批次明细明文账号 → 审
     await expect(
       generalRows
         .filter({ hasText: "Identity photo viewed" })
-        .filter({ hasText: `identityVerification ${verificationId}` }),
+        .filter({ hasText: verificationObjectText }),
     ).toHaveCount(2);
     await expect(
       generalRows.filter({ hasText: "Bank account viewed" }),

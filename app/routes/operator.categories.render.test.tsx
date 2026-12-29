@@ -93,6 +93,47 @@ function rowHtml(html: string, id: string): string {
   return row!;
 }
 
+describe("Category 列表页：参考价 / 状态 / 编辑三列 1440 宽不折行（#3306）", () => {
+  /** 第 n 列（0 起）的表头内层 HTML。 */
+  function thInner(html: string, index: number): string {
+    const all = [...html.matchAll(/<th\b[^>]*>([\s\S]*?)<\/th>/g)].map(
+      (match) => match[1],
+    );
+    expect(all.length, "表头列数不对").toBe(10);
+    return all[index]!;
+  }
+
+  /** 含指定 Category 编辑链接那一行的第 n 列（0 起）单元格内层 HTML。 */
+  function cellInner(html: string, id: string, index: number): string {
+    const cells = [
+      ...rowHtml(html, id).matchAll(/<td\b[^>]*>([\s\S]*?)<\/td>/g),
+    ].map((match) => match[1]);
+    expect(cells.length, "单元格列数不对").toBe(10);
+    return cells[index]!;
+  }
+
+  it("priceGuide / status / edit 三列的表头包 whitespace-nowrap 的 span（列序 7/8/9）", () => {
+    const html = renderCategories(ROWS);
+
+    expect(thInner(html, 7)).toBe(
+      '<span class="whitespace-nowrap">Price Guide</span>',
+    );
+    expect(thInner(html, 8)).toBe('<span class="whitespace-nowrap">Status</span>');
+    expect(thInner(html, 9)).toBe('<span class="whitespace-nowrap">Actions</span>');
+  });
+
+  it("状态单元格与「编辑」链接不折行，文案不变", () => {
+    const html = renderCategories(ROWS);
+
+    expect(cellInner(html, "plumbing", 8)).toBe(
+      '<span class="whitespace-nowrap">Active</span>',
+    );
+    expect(cellInner(html, "plumbing", 9)).toMatch(
+      /^<a [^>]*class="[^"]*whitespace-nowrap[^"]*"[^>]*>\s*Edit\s*<\/a>$/,
+    );
+  });
+});
+
 describe("Category 列表页：编辑链接（#180）", () => {
   it("每行有「编辑」链接，href 指向 /operator/categories/<id>", () => {
     const html = renderCategories(ROWS);

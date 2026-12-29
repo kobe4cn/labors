@@ -16,7 +16,7 @@ import type { ActiveAuditLogFilter } from "../operator/audit-log-filter";
 import { unescapeEntities } from "../test/markup";
 import OperatorAuditLogPage from "./operator.audit-log";
 
-/** 与 loader 下发一致：行里只有 id / 两个可点 id 和展示串（见路由模块）。 */
+/** 与 loader 下发一致：行里只有 id / 各列完整 id 和缩短后的展示串（见路由模块）。 */
 type Row = {
   id: string;
   occurredAtLabel: string;
@@ -25,7 +25,9 @@ type Row = {
   actionLabel: string;
   subjectId: string | null;
   subjectLabel: string;
+  objectId: string | null;
   objectLabel: string;
+  scopeId: string | null;
   scopeLabel: string;
   reasonLabel: string;
 };
@@ -101,7 +103,9 @@ const SYSTEM_ROW: Row = {
   actionLabel: "Worker banned",
   subjectId: null,
   subjectLabel: "—",
+  objectId: null,
   objectLabel: "—",
+  scopeId: null,
   scopeLabel: "Platform",
   reasonLabel: "—",
 };
@@ -191,7 +195,7 @@ describe("/operator/audit-log 列表页：单元格显示（#3177）", () => {
     expect(cells[5]).toBe("平台");
   });
 
-  it("数据主体有值显示「名字 (id)」，Organization 范围显示名称", () => {
+  it("数据主体有名字只显示名字（不拼 id），Organization 范围显示名称", () => {
     const html = renderPage({
       lang: "en",
       rows: [
@@ -202,8 +206,10 @@ describe("/operator/audit-log 列表页：单元格显示（#3177）", () => {
           actorLabel: "Hank",
           actionLabel: "Organization member added",
           subjectId: "org-1",
-          subjectLabel: "Auckland Builders (org-1)",
+          subjectLabel: "Auckland Builders",
+          objectId: "m-1",
           objectLabel: "membership m-1",
+          scopeId: "org-1",
           scopeLabel: "Auckland Builders",
           reasonLabel: "Onboarded by ops",
         },
@@ -220,11 +226,50 @@ describe("/operator/audit-log 列表页：单元格显示（#3177）", () => {
       "27 Dec 2026, 18:01",
       "Hank",
       "Organization member added",
-      "Auckland Builders (org-1)",
+      "Auckland Builders",
       "membership m-1",
       "Auckland Builders",
       "Onboarded by ops",
     ]);
+    // 有名字也不出现「名字 (id)」拼串（#3306）。
+    expect(html).not.toContain("(org-1)");
+  });
+
+  it("没名字的主体与对象只显示缩短 id，页面文本不含完整 UUID，完整 id 在 title（#3306）", () => {
+    const UUID = "0f1e2d3c-4b5a-4987-8c9d-0e1f2a3b4c5d";
+    const html = renderPage({
+      lang: "en",
+      rows: [
+        {
+          ...SYSTEM_ROW,
+          id: "audit-3",
+          actorUserId: UUID,
+          actorLabel: "0f1e2d3c…",
+          subjectId: UUID,
+          subjectLabel: "0f1e2d3c…",
+          objectId: UUID,
+          objectLabel: `job 0f1e2d3c…`,
+          scopeId: UUID,
+          scopeLabel: "0f1e2d3c…",
+        },
+      ],
+      page: 1,
+      total: 1,
+      pageSize: 50,
+      ...BASE,
+    });
+
+    // 先断言目标单元格存在且唯一，再做否定断言（不空过）。
+    const cells = cellTexts(html);
+    expect(cells).toHaveLength(7);
+    expect(cells.filter((text) => text.includes("0f1e2d3c…"))).toHaveLength(4);
+    // 缩短 id 的格子里不出现完整 UUID 文本；完整 id 只出现在 title
+    //（4 格）与筛选链接 href（actor、subject）里，共 6 处。
+    expect(html.match(new RegExp(UUID, "g"))).toHaveLength(6);
+    expect(html.match(new RegExp(`title="${UUID}"`, "g"))).toHaveLength(4);
+    // 链接仍带完整 id（筛选参数照旧）。
+    expect(html).toContain(`href="/operator/audit-log?actor=${UUID}"`);
+    expect(html).toContain(`href="/operator/audit-log?subject=${UUID}"`);
   });
 });
 
@@ -303,7 +348,7 @@ describe("/operator/audit-log 列表页：名字链接（#3178）", () => {
           ...SYSTEM_ROW,
           id: "audit-3",
           subjectId: "org-1",
-          subjectLabel: "Auckland Builders (org-1)",
+          subjectLabel: "Auckland Builders",
         },
       ],
       page: 1,
@@ -357,7 +402,8 @@ describe("/operator/audit-log 列表页：可清除筛选标签（#3178）", () 
     // 五个标签各一次（先断言存在且唯一，再断言内容）。「>文字<」限定
     // 可见文本节点，不会数到 aria-label 里的同一句。
     expect(html.match(/>Actor: Hank</g)).toHaveLength(1);
-    expect(html.match(/>Data subject: Sue \(worker-subject\)</g)).toHaveLength(1);
+    // 有名字的筛选标签只显示名字、不拼 id（#3306）；清除链接仍带完整 id。
+    expect(html.match(/>Data subject: Sue</g)).toHaveLength(1);
     expect(html.match(/>Action: Worker banned</g)).toHaveLength(1);
     expect(html.match(/>From: 2026-12-01</g)).toHaveLength(1);
     expect(html.match(/>To: 2026-12-07</g)).toHaveLength(1);
@@ -539,8 +585,8 @@ describe("/operator/audit-log 列表页：「范围」列不折行（#3178，#32
   });
 });
 
-describe("/operator/audit-log 列表页：时间 / 操作人 / 范围不折行，长 id 列内折行（#3178 主控追加）", () => {
-  it("时间、操作人、范围三列表头与单元格都带 whitespace-nowrap；数据主体、对象带 break-all", () => {
+describe("/operator/audit-log 列表页：长 id 列不折行、显缩短 id（#3306）", () => {
+  it("时间、操作人、范围三列表头与单元格带 whitespace-nowrap；数据主体、对象显缩短 id 且同样不折行，完整 id 在 title", () => {
     const LONG = "00000000-0000-4000-8000-000000003246";
     const html = renderPage({
       lang: "zh-CN",
@@ -552,8 +598,11 @@ describe("/operator/audit-log 列表页：时间 / 操作人 / 范围不折行�
           actorUserId: "operator-2",
           actorLabel: "运营 2",
           subjectId: LONG,
-          subjectLabel: LONG,
-          objectLabel: `job ${LONG}`,
+          subjectLabel: "00000000…",
+          objectId: LONG,
+          objectLabel: "job 00000000…",
+          scopeId: null,
+          scopeLabel: "平台",
         },
       ],
       page: 1,
@@ -578,12 +627,25 @@ describe("/operator/audit-log 列表页：时间 / 操作人 / 范围不折行�
     expect(rowsHtml[1]![1]).toMatch(/^<a [^>]*class="whitespace-nowrap [^"]*"[^>]*>运营 2<\/a>$/);
     expect(rowsHtml[1]![0]).toContain("whitespace-nowrap");
     expect(rowsHtml[1]![5]).toContain("whitespace-nowrap");
-    // 长 id：数据主体链接与对象都 break-all，且 id 只出现一次。
-    expect(rowsHtml[1]![3]).toMatch(new RegExp(`^<a [^>]*class="break-all [^"]*"[^>]*>${LONG}<\/a>$`));
-    expect(rowsHtml[1]![4]).toBe(`<span class="break-all tabular-nums">job ${LONG}</span>`);
+    // 长 id：数据主体链接与对象显缩短 id、不折行（#3306 起去掉
+    // break-all），完整 id 只在 title 属性里，可见文本不出现。
+    expect(rowsHtml[1]![3]).toMatch(
+      new RegExp(`^<a [^>]*title="${LONG}"[^>]*class="whitespace-nowrap [^"]*"[^>]*>00000000…<\/a>$`),
+    );
+    expect(rowsHtml[1]![4]).toBe(
+      `<span class="whitespace-nowrap tabular-nums" title="${LONG}">job 00000000…</span>`,
+    );
+    // 页面可见文本里没有完整 UUID（td 内层去掉标签再断言，title 与
+    // href 里的完整 id 不算可见文本）。
+    const visibleText = rowsHtml
+      .flat()
+      .map((cell) => unescapeEntities(cell.replace(/<[^>]*>/g, "")))
+      .join("\n");
+    expect(visibleText).not.toContain(LONG);
+    expect(visibleText).toContain("00000000…");
   });
 
-  it("数据主体筛选取不到名字（显示名 === id）时，标签只显示一次 id", () => {
+  it("数据主体筛选取不到名字（显示名 === id）时，标签显缩短 id，页面上没有完整 UUID", () => {
     const LONG = "00000000-0000-4000-8000-000000003246";
     const html = renderPage({
       lang: "zh-CN",
@@ -596,7 +658,10 @@ describe("/operator/audit-log 列表页：时间 / 操作人 / 范围不折行�
       activeSubjectName: LONG,
     });
 
-    expect(html).toContain(`数据主体：${LONG}`);
+    // 标签存在且唯一，再断言内容：缩短 id、不拼「id (id)」。完整 id
+    // 仍出现在表单隐藏字段里（保留筛选），可见文本不再出现。
+    expect(html.match(/>数据主体：00000000…</g)).toHaveLength(1);
+    expect(html).not.toContain(`数据主体：${LONG}`);
     expect(html).not.toContain(`${LONG} (${LONG})`);
   });
 });

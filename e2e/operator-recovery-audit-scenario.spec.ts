@@ -6,8 +6,9 @@
 // 「Mark as collecting」按钮所在的表单限定范围）；再从侧栏「审计记录」
 // 进入：按独有理由筛出的行恰好 1 行，逐格断言——时间是时间戳、操作人 =
 // 该 Operator 的 displayName、动作 "Recovery marked as collecting"、
-// 数据主体 = Worker 名（id）、对象 = recovery + 命令返回的处理记录 id、
-// 范围 "Platform"、理由 = 所填文案。照 operator-ban-audit-scenario 的
+// 数据主体 = Worker 名（#3306 起不拼 id）、对象 = recovery + 命令返回
+// 的处理记录缩短 id、范围 "Platform"、理由 = 所填文案。照
+// operator-ban-audit-scenario 的
 // 写法：登录后不许直接输网址，只走导航和页面点击。发码 60 秒 / 号码
 // 限频，种子 operator-1 / operator-2 别的 spec 已用过，现建专用账号
 //（号段 …3282/3283，不与别的文件共用）。
@@ -108,8 +109,9 @@ test("财务 Operator 从导航「Recovery」标催收中 → 从导航「审计
     /\S/,
     OPERATOR_NAME,
     "Recovery marked as collecting",
-    `${WORKER_NAME} (${worker!.id})`,
-    `recovery ${recorded!.id}`,
+    WORKER_NAME,
+    // 对象列显缩短 id（UUID 前 8 位 + 「…」，#3306）。
+    `recovery ${recorded!.id.slice(0, 8)}…`,
     "Platform",
     REASON,
   ]);
