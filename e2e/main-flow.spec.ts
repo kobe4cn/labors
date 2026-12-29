@@ -84,7 +84,7 @@ import {
 } from "./support/db";
 import { cardOf, cell, rowsOf } from "./support/detail-rows";
 import { resetFeeRateSchedules } from "../scripts/reuse-db";
-import { takeShot, zoomUntil } from "./support/job-map";
+import { pngSize, takeShot, zoomUntil } from "./support/job-map";
 import {
   stubRefundRequests,
   stubRequests,
@@ -23306,9 +23306,9 @@ test.describe.serial("主链路", () => {
       await expect(page.getByText(text)).toBeVisible();
       await expect(page.getByText("Machine translated")).toHaveCount(1);
       await expect(page.getByText("Show original")).toHaveCount(1);
-      await page.screenshot({
-        path: "test-results/requester-3373-title-only-iphone15.png",
-      });
+      const requesterShot = "test-results/requester-3373-title-only-iphone15.png";
+      await page.screenshot({ path: requesterShot });
+      expect(await pngSize(requesterShot)).toEqual({ width: 393 * 3, height: 852 * 3 });
 
       // Worker 的抢单详情：h2 带标记；描述区只有中文原文，标记与
       //「Show original」仍只有标题那一处。
@@ -23323,6 +23323,9 @@ test.describe.serial("主链路", () => {
       await expect(worker.getByText(text)).toBeVisible();
       await expect(worker.getByText("Machine translated")).toHaveCount(1);
       await expect(worker.getByText("Show original")).toHaveCount(1);
+      const workerShot = "test-results/worker-3373-title-only-iphone15.png";
+      await worker.screenshot({ path: workerShot });
+      expect(await pngSize(workerShot)).toEqual({ width: 393 * 3, height: 852 * 3 });
     } finally {
       await pool.query(
         `delete from content_translations where source_hash = $1 and target_lang = 'en'`,
