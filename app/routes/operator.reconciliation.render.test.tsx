@@ -38,9 +38,9 @@ const CLEAN: Reconciliation = {
     byWorker: [{ workerId: "worker-1", ledger: 10_000, expected: 10_000, diff: 0 }],
   },
   paidOut: { ledger: 6_000, expected: 6_000, diff: 0 },
-  // 已赔付给发单方给非零金额：这一行在表格下面单独渲染（#3039）。两列
-  // 口径（#3403）页面本票还不显示，夹具按全已退成功给出。
-  guarantee: { ...ZERO, paidToRequesters: 12_000, refundedToRequesters: 12_000, pendingToRequesters: 0 },
+  // 已赔付给发单方给非零金额：这两行在表格下面单独渲染（#3039 / #3335）。
+  // 两列（#3403）都给非零金额，按顺序断言标签和金额时才不会空过。
+  guarantee: { ...ZERO, paidToRequesters: 12_000, refundedToRequesters: 9_000, pendingToRequesters: 3_000 },
   recovery: {
     ...ZERO,
     ledger: 500,
@@ -333,23 +333,28 @@ describe("对账页：四组三列", () => {
     expect(paidOutNotes[0]).toContain("historical data, not a new problem");
   });
 
-  it("Guarantee 组在表格下面有一行「已赔付给发单方」：标签和金额按元素各出现一次（#3039）", () => {
+  it("Guarantee 组在表格下面有两行「已退成功 / 处理中 / 失败」：标签和金额按元素各出现一次、按顺序成对（#3335 之二）", () => {
     const html = render(CLEAN);
 
     // 先确认第三张卡是 Guarantee 组，后面按下标取卡才不会空过。
     expect(groupTitles(html)[2].title).toBe("Guarantee");
     // #3340 双布局：组卡片里嵌着手机卡片（里面也有 dt/dd），剥掉卡片
-    // 列表再数这一行的 dt/dd。
+    // 列表再数这两行的 dt/dd。
     const guaranteeCard = desktopPartOf(cards(html)[2]);
-    // 这一行是表格下面的 <dl>（<dt> 标签 + <dd> 金额），恰好一对
-    expect(guaranteeCard.match(/<dt\b/g) ?? []).toHaveLength(1);
-    expect(guaranteeCard.match(/<dd\b/g) ?? []).toHaveLength(1);
-    expect(
-      text(/<dt\b[^>]*>([\s\S]*?)<\/dt>/.exec(guaranteeCard)?.[1] ?? ""),
-    ).toBe("Paid to requesters");
-    expect(
-      text(/<dd\b[^>]*>([\s\S]*?)<\/dd>/.exec(guaranteeCard)?.[1] ?? ""),
-    ).toBe("NZ$120.00");
+    // 这两行是表格下面的 <dl>（<dt> 标签 + <dd> 金额），恰好两对
+    const dts = [...guaranteeCard.matchAll(/<dt\b[^>]*>([\s\S]*?)<\/dt>/g)].map(
+      (m) => text(m[1]),
+    );
+    const dds = [...guaranteeCard.matchAll(/<dd\b[^>]*>([\s\S]*?)<\/dd>/g)].map(
+      (m) => text(m[1]),
+    );
+    expect(dts).toHaveLength(2);
+    expect(dds).toHaveLength(2);
+    expect(dts).toEqual(["Refunded", "Processing or failed"]);
+    // 夹具 12_000 = 9_000 + 3_000：金额分别对应两列，顺序不换。
+    expect(dds).toEqual(["NZ$90.00", "NZ$30.00"]);
+    // 原来的单行「已赔付给发单方」不再出现（先确认了卡的位置再否定断言）。
+    expect(html).not.toContain("Paid to requesters");
   });
 
   it("页面标题与说明（meta 和 PageHeader）", () => {
@@ -788,20 +793,24 @@ describe("对账页：zh-CN", () => {
     expect(html).not.toContain("worker-2");
   });
 
-  it("Guarantee 组同一行显示中文标签「已赔付给发单方」，金额照旧（#3039）", () => {
+  it("Guarantee 组同一处显示中文标签「已退成功 / 处理中 / 失败」，金额照旧（#3335 之二）", () => {
     const html = render(CLEAN, "zh-CN");
 
     expect(groupTitles(html)[2].title).toBe("Guarantee");
     // #3340 双布局：同上，剥掉组卡片里嵌的手机卡片列表再数 dt/dd。
     const guaranteeCard = desktopPartOf(cards(html)[2]);
-    expect(guaranteeCard.match(/<dt\b/g) ?? []).toHaveLength(1);
-    expect(guaranteeCard.match(/<dd\b/g) ?? []).toHaveLength(1);
-    expect(
-      text(/<dt\b[^>]*>([\s\S]*?)<\/dt>/.exec(guaranteeCard)?.[1] ?? ""),
-    ).toBe("已赔付给发单方");
-    expect(
-      text(/<dd\b[^>]*>([\s\S]*?)<\/dd>/.exec(guaranteeCard)?.[1] ?? ""),
-    ).toBe("NZ$120.00");
+    const dts = [...guaranteeCard.matchAll(/<dt\b[^>]*>([\s\S]*?)<\/dt>/g)].map(
+      (m) => text(m[1]),
+    );
+    const dds = [...guaranteeCard.matchAll(/<dd\b[^>]*>([\s\S]*?)<\/dd>/g)].map(
+      (m) => text(m[1]),
+    );
+    expect(dts).toHaveLength(2);
+    expect(dds).toHaveLength(2);
+    expect(dts).toEqual(["已退成功", "处理中 / 失败"]);
+    expect(dds).toEqual(["NZ$90.00", "NZ$30.00"]);
+    // 原来的单行「已赔付给发单方」不再出现。
+    expect(html).not.toContain("已赔付给发单方");
   });
 });
 

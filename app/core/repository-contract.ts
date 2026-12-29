@@ -16556,7 +16556,7 @@ export function repositoryContract(
       });
     });
 
-    describe("开放阶段（getOpenPhaseConfig / saveOpenPhaseConfig / saveJobOpenPhase / getJobOpenPhase / listJobOpenPhases / setRequesterMark / getRequesterMark / listRequesterMarksForWorker / listRequesterMarks / removeRequesterMark）", () => {
+    describe("开放阶段（getOpenPhaseConfig / saveOpenPhaseConfig / saveJobOpenPhase / getJobOpenPhase / listJobOpenPhases / listActiveOpenJobPhases / setRequesterMark / getRequesterMark / listRequesterMarksForWorker / listRequesterMarks / removeRequesterMark）", () => {
       it("getOpenPhaseConfig 空库（迁移后）返回默认配置，等于 DEFAULT_OPEN_PHASE_CONFIG", async () => {
         expect(await repo.getOpenPhaseConfig()).toEqual({
           ...DEFAULT_OPEN_PHASE_CONFIG,
@@ -16705,6 +16705,70 @@ export function repositoryContract(
         ]);
         expect(phases).toEqual(new Map([[job.id, phase]]));
         expect((await repo.listJobOpenPhases(["\u0000bad id"])).size).toBe(0);
+      });
+
+      // 仍生效的开放阶段（#3299）：判定口径与 openPhaseAccess 同一套含
+      // 端点约定（app/core/open-phase-access.ts 头注释）——now ===
+      // favoriteUntil 已进 Priority Window（阶段仍生效），now ===
+      // priorityUntil 已公开（阶段不再生效，判定上等价于没有记录）。
+      it("listActiveOpenJobPhases 只返回仍生效的 open Job：专属期与 Priority Window 中返回，已过（含 priorityUntil 边界）与非 open 不返回，值是副本（#3299）", async () => {
+        const now = new Date("2026-12-12T09:00:00.000Z");
+        const exclusive = await repo.saveJob(newJob(5)); // 专属期内
+        const window = await repo.saveJob(newJob(6)); // Priority Window 内
+        const expired = await repo.saveJob(newJob(7)); // 两个 until 都已过
+        // 边界：now 恰好等于 priorityUntil，算已公开。
+        const boundary = await repo.saveJob(newJob(10));
+        // 阶段仍生效但 Job 不是 open：不返回。
+        const notOpen = await repo.saveJob({
+          ...newJob(11),
+          status: "grabbed",
+        });
+        const exclusivePhase = {
+          favoriteUntil: new Date("2026-12-12T09:30:00.000Z"),
+          priorityUntil: new Date("2026-12-12T09:40:00.000Z"),
+        };
+        const windowPhase = {
+          favoriteUntil: new Date("2026-12-12T08:58:00.000Z"),
+          priorityUntil: new Date("2026-12-12T09:05:00.000Z"),
+        };
+        await repo.saveJobOpenPhase(exclusive.id, exclusivePhase);
+        await repo.saveJobOpenPhase(window.id, windowPhase);
+        await repo.saveJobOpenPhase(expired.id, {
+          favoriteUntil: new Date("2026-12-12T08:50:00.000Z"),
+          priorityUntil: new Date("2026-12-12T08:55:00.000Z"),
+        });
+        await repo.saveJobOpenPhase(boundary.id, {
+          favoriteUntil: new Date("2026-12-12T08:55:00.000Z"),
+          priorityUntil: now,
+        });
+        await repo.saveJobOpenPhase(notOpen.id, exclusivePhase);
+
+        const phases = await repo.listActiveOpenJobPhases(now);
+        expect([...phases.keys()].sort()).toEqual(
+          [exclusive.id, window.id].sort(),
+        );
+        expect(phases.get(window.id)).toEqual(windowPhase);
+
+        // 值是副本：改手里的 Date 不影响再读（同 listJobOpenPhases）。
+        phases.get(window.id)!.favoriteUntil.setFullYear(2000);
+        expect(
+          (await repo.listActiveOpenJobPhases(now)).get(window.id)
+            ?.favoriteUntil,
+        ).toEqual(windowPhase.favoriteUntil);
+
+        // 拨到专属期边界：exclusive 已进 Priority Window，仍返回；其余
+        // 三张此刻都已公开，不返回。
+        const atFavoriteUntil = new Date("2026-12-12T09:30:00.000Z");
+        const atBoundary = await repo.listActiveOpenJobPhases(atFavoriteUntil);
+        expect(atBoundary.has(exclusive.id)).toBe(true);
+        expect(atBoundary.has(window.id)).toBe(false);
+        expect(atBoundary.has(expired.id)).toBe(false);
+        expect(atBoundary.has(boundary.id)).toBe(false);
+
+        // 没有任何阶段记录时返回空 Map。
+        expect(
+          (await repo.listActiveOpenJobPhases(new Date("2027-06-01T00:00:00.000Z"))).size,
+        ).toBe(0);
       });
 
       it("saveJobOpenPhase 带 startsAt 保存后读回一致（Job 转 open 时刻，#2063）", async () => {

@@ -1643,9 +1643,9 @@ describe("POST /payments/stripe/webhook：BECS 延迟到账（#524，ADR 0010）
     expect(assignment.status).toBe("grabbed");
   });
 
-  it("扣款失败（带 customer 的 payment_failed）：Job 不发布（paymentFailed、不可抢）、账本不变，经办 Member 收到一条 jobPaymentFailed，管理员收不到", async () => {
+  it("扣款失败（带 customer 的 payment_failed）：Job 不发布（paymentFailed、不可抢）、账本不变，经办 Member 照收一条 jobPaymentFailed，两位管理员也各收一条，orgId 不收（#3428）", async () => {
     const route = await loadRoute();
-    const { marketplace, customer, job, paymentIntentId } =
+    const { marketplace, org, customer, job, paymentIntentId } =
       await publishBecsJobAsOrganization();
     const jobId = job.id;
 
@@ -1666,12 +1666,21 @@ describe("POST /payments/stripe/webhook：BECS 延迟到账（#524，ADR 0010）
     );
     expect(await state.repo!.listAssignments()).toEqual([]);
     expect(await state.repo!.listLedgerEntries()).toEqual([]);
-    // webhook 路径不带 reason：只通知经办 Member，管理员不收（#524）
+    // webhook 路径不带 reason：kind 不变，收件人按 paymentRecipientsFor（#3428）
     expect(
-      notifiedNotifier().items.map((n) => ({ userId: n.userId, event: n.event })),
+      notifiedNotifier()
+        .items.map((n) => ({ userId: n.userId, event: n.event }))
+        .sort((a, b) => a.userId.localeCompare(b.userId)),
     ).toEqual([
+      { userId: "admin2", event: { kind: "jobPaymentFailed", jobId } },
+      { userId: "creator", event: { kind: "jobPaymentFailed", jobId } },
       { userId: "m1", event: { kind: "jobPaymentFailed", jobId } },
     ]);
+    // 不发给 orgId 本身：先确认上面 3 条都发到了，这里的空数组才不是空过
+    expect(notifiedNotifier().items).toHaveLength(3);
+    expect(notifiedNotifier().items.filter((n) => n.userId === org.id)).toEqual(
+      [],
+    );
   });
 });
 

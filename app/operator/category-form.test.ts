@@ -499,6 +499,36 @@ describe("parseCategoryForm：fee=finance（财务费率单选）", () => {
     });
   });
 
+  // #3426「不收」：decided 口径——存储沿用 feeFollowsGlobal=false +
+  // serviceFeeRate {bps:0, fixed:0}，不加迁移；输入框塞脏值也不校验。
+  it("feeMode=off：不读也不校验费率输入框，费率写 0/0、不带 feeFollowsGlobal", () => {
+    const result = parseFinance(
+      financeForm({ feeMode: "off", feePercent: "abc", feeFixed: "-1" }),
+    );
+
+    expect(result).toEqual({
+      ok: true,
+      params: expect.objectContaining({ serviceFeeRate: { bps: 0, fixed: 0 } }),
+    });
+    if (result.ok) {
+      expect("feeFollowsGlobal" in result).toBe(false);
+    }
+  });
+
+  it("feeMode=off 且费率字段整个缺失：同样放行（off 不渲染输入框）", () => {
+    const form = financeForm({ feeMode: "off" });
+    form.delete("feePercent");
+    form.delete("feeFixed");
+
+    const result = parseFinance(form);
+
+    expect(result.ok).toBe(true);
+    if (result.ok) {
+      expect(result.params.serviceFeeRate).toEqual({ bps: 0, fixed: 0 });
+      expect("feeFollowsGlobal" in result).toBe(false);
+    }
+  });
+
   it("feeMode=custom 但费率字段缺失：ok:false，错误落在两个字段（不是 errors 为空的失败）", () => {
     const form = financeForm({ feeMode: "custom" });
     form.delete("feePercent");
@@ -535,6 +565,9 @@ describe("parseCategoryForm：fee=finance（财务费率单选）", () => {
     { label: "缺失", set: false, value: "" },
     { label: "大小写不同 Global", set: true, value: "Global" },
     { label: "大小写不同 CUSTOM", set: true, value: "CUSTOM" },
+    { label: "大小写不同 OFF", set: true, value: "OFF" },
+    { label: "带空格 off（前导）", set: true, value: " off" },
+    { label: "带空格 off（尾随）", set: true, value: "off " },
     { label: "空串", set: true, value: "" },
     { label: "带尾随空白 global ", set: true, value: "global " },
     { label: "其他值 both", set: true, value: "both" },

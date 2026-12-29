@@ -641,6 +641,10 @@ export default {
   "requester.jobDetail.warranty.endsOnPrefix": "Warranty ends on ",
   // 质保期已过、也没有未结束的 Claim：区块只剩到期日和这一句。
   "requester.jobDetail.warranty.ended": "The warranty period has ended.",
+  // Guarantee 赔付已达每单上限（#3320）：仍在本单质保期内，但额度用尽，
+  // 不再给发起返修申请的表单（Core 侧累计检查照旧兜底，不会多赔）。
+  "requester.jobDetail.warranty.guaranteeExhausted":
+    "This job's Guarantee allowance is used up, so no new Warranty Claim can be requested.",
   "requester.jobDetail.warranty.hint":
     "If something is wrong with the finished work, describe it here and the worker will fix it for free under warranty.",
   "requester.jobDetail.warranty.descriptionLabel": "What needs fixing",
