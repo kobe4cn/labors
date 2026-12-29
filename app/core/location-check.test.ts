@@ -1,11 +1,14 @@
 // 定位核对纯函数（#1901，ADR 0017 / GLOSSARY「Location Mismatch」）：
-// 499 / 500 / 501 米的边界直接构造点对——落库坐标只保留 4 位小数
-//（≈10 米），不依赖真实定位数据的四舍五入，fix 用逆公式从距离反推
-// 纬度。500 米整不算 Mismatch（GLOSSARY：超过 500 米）。
+// locationCheck 把定位规范到落库精度（4 位小数）再判定（#3347），边界
+// 用例的定位直接取落库网格上的点——网格点规范化后不动，距离由格点
+// 决定（1 格纬度 ≈ 11.12 米、1 格经度在本纬度 ≈ 8.89 米，500 米附近
+// 没有纯北向的格点，用北东两向的格数组合）。500 米整不算 Mismatch
+//（GLOSSARY：超过 500 米）。
 import { describe, expect, it } from "vitest";
 
 import { PRESET_CATEGORIES, snapshotOf } from "./category";
 import { haversineKm, type LatLng } from "./geo";
+import { snapLatLng } from "./geo-fix";
 import { lookupSuburb } from "./nz-suburbs";
 import type { Job } from "./ports";
 import {
@@ -60,9 +63,10 @@ function deliveryJob(overrides: Partial<Job> = {}): Job {
 }
 
 /**
- * 构造与 target 相距 meters 米（正北方向）的定位点：纬度差按 haversine
- * 的逆公式反推（同一公式算回去就是 meters 米）。构造出的点是全精度坐标，
- * 只用于纯函数边界，不代表落库精度。
+ * 构造与 target 相距 meters 米（正北方向）的全精度定位点：纬度差按
+ * haversine 的逆公式反推（同一公式算回去就是 meters 米）。用于「原始
+ * 坐标」用例（工人端提交前拿到的是浏览器原始坐标，#3347）；locationCheck
+ * 会把它规范到落库精度，取整方向由格点决定，不做边界断言。
  */
 function fixNorthOf(target: LatLng, meters: number): LatLng {
   return {
@@ -72,15 +76,35 @@ function fixNorthOf(target: LatLng, meters: number): LatLng {
 }
 
 /**
- * 判定值恰好等于 500 米的点对（target 在 (0,0)，正北）：逆公式解的纬度
- * 加 1 ulp。不加这一步时 haversine 算回来是 499.99…（差最后一位），
- * `>` 改成 `>=` 也照样全绿，锁不住「500 米整不算」的比较符；加了之后
- * 算回来的值精确等于 500，两个比较符一个 false 一个 true。整条判定
+ * 落库网格上的定位点：从 target 起正北 north 格、正东 east 格（1 格 =
+ * 0.0001 度，即 4 位小数坐标的最后一位）。locationCheck 判定前把定位
+ * 规范到这个网格（#3347），网格点规范化后不动，边界用例直接在网格上
+ * 构造，不依赖全精度坐标的取整方向。
+ */
+function fixOnGrid(target: LatLng, north: number, east: number): LatLng {
+  return snapLatLng({
+    lat: target.lat + north * 0.0001,
+    lng: target.lng + east * 0.0001,
+  });
+}
+
+/**
+ * 判定值恰好等于 500 米的点对（fix 在 (0, 0.0045) 的落库网格上，规范化
+ * 不动它）：target 用逆公式从 fix 反推——不加微调时 haversine 算回来
+ * 是 499.99…（差最后一个 double），按 target 的相对 ulp 负向挪 1727 步
+ * 后算回来的值精确等于 500。微调只能放在 target 上：fix 会被
+ * locationCheck 规范到落库精度（#3347），放上去就被抹掉。`>` 改成
+ * `>=` 时这个点对会红（mismatch 翻 true、显示距离翻成 501）。整条判定
  * 只用 Math 的三角函数，同一引擎下确定（门槛与本会话同一运行环境）。
  */
-function fixAtExactly500m(): LatLng {
-  const lat = ((500 / 1000 / 6371) * 180) / Math.PI;
-  return { lat: lat + Math.abs(lat) * 2 ** -52, lng: 0 };
+function exactly500mPair(): { target: LatLng; fix: LatLng } {
+  const fix = snapLatLng({ lat: 45 * 0.0001, lng: 0 });
+  const lat = fix.lat - ((500 / 1000 / 6371) * 180) / Math.PI;
+  const k = -1727;
+  return {
+    target: { lat: lat + k * (Math.abs(lat) * 2 ** -52), lng: 0 },
+    fix,
+  };
 }
 
 describe("locationCheckTarget", () => {
@@ -142,40 +166,72 @@ describe("locationCheck", () => {
   const TARGET: LatLng = { lat: -36.9471, lng: 174.876 };
   const CENTER = lookupSuburb("Ōtāhuhu", "Auckland")!;
 
-  it("499 米：exact、不判 Mismatch，距离约 499 米", () => {
-    const result = locationCheck(TARGET, CENTER, fixNorthOf(TARGET, 499));
+  it("规范后 499 米的网格点：exact、不判 Mismatch，显示 499 米", () => {
+    // 北 17 格、东 52 格：规范后距 TARGET 499.28 米，四舍五入到 499。
+    const result = locationCheck(TARGET, CENTER, fixOnGrid(TARGET, 17, 52));
 
     expect(result.kind).toBe("exact");
     if (result.kind === "exact") {
-      expect(result.meters).toBeCloseTo(499, 6);
+      expect(result.meters).toBe(499);
       expect(result.mismatch).toBe(false);
     }
   });
 
-  it("500 米整：exact、不算 Mismatch（GLOSSARY：超过 500 米才算）", () => {
-    const result = locationCheck(TARGET, CENTER, fixNorthOf(TARGET, 500));
+  it("规范后 499.83 米的网格点（显示 500 米）：不算 Mismatch，显示不超过 500 米", () => {
+    const result = locationCheck(TARGET, CENTER, fixOnGrid(TARGET, 28, 44));
 
-    expect(result.kind).toBe("exact");
-    if (result.kind === "exact") {
-      expect(result.meters).toBeCloseTo(500, 6);
-      expect(result.mismatch).toBe(false);
-    }
+    expect(result).toEqual({ kind: "exact", meters: 500, mismatch: false });
   });
 
-  it("按浮点运算恰好算出 500 米的点对：不算 Mismatch（锁住严格大于，> 改 >= 会红）", () => {
-    const result = locationCheck({ lat: 0, lng: 0 }, undefined, fixAtExactly500m());
+  it("判定值恰好等于 500 米的点对：不算 Mismatch（锁住严格大于，> 改 >= 会红）", () => {
+    const { target, fix } = exactly500mPair();
+    const result = locationCheck(target, undefined, fix);
 
     // 算回来的值精确等于 500：严格大于不算 Mismatch，改成 >= 就会红。
     expect(result).toEqual({ kind: "exact", meters: 500, mismatch: false });
   });
 
-  it("501 米：exact、判 Location Mismatch", () => {
-    const result = locationCheck(TARGET, CENTER, fixNorthOf(TARGET, 501));
+  it("规范后 500.75 米的网格点：exact、判 Location Mismatch，显示 501 米", () => {
+    const result = locationCheck(TARGET, CENTER, fixOnGrid(TARGET, 5, 56));
 
-    expect(result.kind).toBe("exact");
-    if (result.kind === "exact") {
-      expect(result.meters).toBeCloseTo(501, 6);
-      expect(result.mismatch).toBe(true);
+    expect(result).toEqual({ kind: "exact", meters: 501, mismatch: true });
+  });
+
+  it("原始坐标（未取整、正北 500 米整）与传入规范后坐标：结论一致（工人端与服务端同一口径，#3347）", () => {
+    const raw = fixNorthOf(TARGET, 500); // 规范后落在 0.0045 度格点上，500.38 米
+
+    const fromRaw = locationCheck(TARGET, undefined, raw);
+    const fromStored = locationCheck(TARGET, undefined, snapLatLng(raw));
+
+    expect(fromRaw).toEqual(fromStored);
+    // 原始 500 米整、规范后 500.38 米：统一口径后两端都判偏离并显示
+    // 「501 m」（#3347），工人端不再另做特殊处理。
+    expect(fromRaw).toEqual({ kind: "exact", meters: 501, mismatch: true });
+  });
+
+  it("带 Mismatch 标签时显示距离一定超过 500 米、不带标签时不超过（#3347）", () => {
+    const fixes = [
+      fixOnGrid(TARGET, 17, 52), // 规范后 499.28 米
+      fixOnGrid(TARGET, 28, 44), // 规范后 499.83 米（显示 500）
+      fixNorthOf(TARGET, 500), // 原始 500 米整、规范后 500.38 米
+      fixOnGrid(TARGET, 5, 56), // 规范后 500.75 米
+    ];
+
+    const results = fixes.map((fix) => locationCheck(TARGET, undefined, fix));
+    expect(
+      results.map((result) =>
+        result.kind === "exact" ? result.mismatch : null,
+      ),
+    ).toEqual([false, false, true, true]);
+    for (const result of results) {
+      if (result.kind !== "exact") throw new Error("应是 exact");
+      if (result.mismatch) {
+        expect(result.meters).toBeGreaterThan(LOCATION_MISMATCH_THRESHOLD_M);
+      } else {
+        expect(result.meters).toBeLessThanOrEqual(
+          LOCATION_MISMATCH_THRESHOLD_M,
+        );
+      }
     }
   });
 
@@ -183,13 +239,13 @@ describe("locationCheck", () => {
     expect(LOCATION_MISMATCH_THRESHOLD_M).toBe(500);
   });
 
-  it("没有 Job 坐标、suburb 查得到中心点：estimate，距离是定位到中心点的大圆距离", () => {
+  it("没有 Job 坐标、suburb 查得到中心点：estimate，距离是定位（规范化后）到中心点的大圆距离", () => {
     const fix = fixNorthOf(CENTER, 1500);
     const result = locationCheck(undefined, CENTER, fix);
 
     expect(result).toEqual({
       kind: "estimate",
-      km: haversineKm(CENTER, fix),
+      km: haversineKm(CENTER, snapLatLng(fix)),
     });
   });
 
@@ -199,7 +255,8 @@ describe("locationCheck", () => {
 
     expect(result.kind).toBe("exact");
     if (result.kind === "exact") {
-      expect(result.meters).toBeCloseTo(300, 6);
+      // 原始 300 米、规范后 300.23 米，取整到米显示 300。
+      expect(result.meters).toBe(300);
     }
   });
 
@@ -244,6 +301,9 @@ describe("locationCheckTarget + locationCheck（送货类两个对比点）", ()
     const fix = fixNorthOf(center!, 800);
     const result = locationCheck(target, center, fix);
 
-    expect(result).toEqual({ kind: "estimate", km: haversineKm(center!, fix) });
+    expect(result).toEqual({
+      kind: "estimate",
+      km: haversineKm(center!, snapLatLng(fix)),
+    });
   });
 });

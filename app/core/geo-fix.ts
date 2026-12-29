@@ -7,6 +7,7 @@
  * （#40 的 sandcastle:decided 评论），不静默当成未提供。
  */
 
+import type { LatLng } from "./geo";
 import type { GeoFix } from "./ports";
 
 /** 坐标保留的小数位数（#40 决定 2-A）。 */
@@ -45,6 +46,15 @@ function roundCoordinate(value: number): number {
   const factor = 10 ** COORDINATE_DECIMALS;
   const rounded = Math.round(value * factor) / factor;
   return rounded === 0 ? 0 : rounded;
+}
+
+/**
+ * 坐标按落库精度（4 位小数）规范化（#3347）：偏离判定与距离显示都用
+ * 落库精度坐标，工人端拿浏览器原始坐标判定、服务端按落库坐标重算，
+ * 两边结论才一致。对已落库坐标幂等；负零照 roundCoordinate 归 0。
+ */
+export function snapLatLng(point: LatLng): LatLng {
+  return { lat: roundCoordinate(point.lat), lng: roundCoordinate(point.lng) };
 }
 
 /**
