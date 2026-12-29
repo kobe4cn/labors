@@ -253,6 +253,8 @@ export function stripComment(line) {
  * 再用和 stripComment 一样的引号状态机找「反引号开了、行内没闭合」的行。
  * 跨行模板必然有一行只开不闭，找到一行就返回 true，不必跨行接续状态；
  * 块注释 /* *\/ 里的反引号不剥，误判成 full 可以接受（宁可全量）。
+ * 行尾留着没闭合的单双引号也算（块注释里的 it's 会吞掉同行的开反引号，
+ * 行尾续行的字符串同样破坏按行判断），宁可全量。
  */
 export function hasMultilineTemplate(text) {
   for (const line of text.split("\n")) {
@@ -267,7 +269,7 @@ export function hasMultilineTemplate(text) {
       }
       if (ch === '"' || ch === "'" || ch === "`") quote = ch;
     }
-    if (quote === "`") return true;
+    if (quote) return true;
   }
   return false;
 }

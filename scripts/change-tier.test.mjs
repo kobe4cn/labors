@@ -552,6 +552,29 @@ describe("decideTier 多行模板字符串收紧（#3371）", () => {
     expect(result).toEqual({ tier: "full", reasons: [`${path} 含跨行反引号模板字符串，按全量处理`] });
   });
 
+  it("只在模板内部改一行（不含反引号和 ${）、与开闭行不在同一 hunk：full", () => {
+    const path = "app/i18n/en/zz.ts";
+    const file = ["export default {", '  "zz.hello": `Hello', '  "wide",', "world`,", "};"].join("\n");
+    const result = decideTier({
+      files: [path],
+      diff: blockOf(path, modifiedHeader(path), "@@ -3,1 +3,1 @@", '-  "narrow",', '+  "wide",'),
+      isReferenced: notReferenced,
+      readFile: () => file,
+    });
+    expect(result).toEqual({ tier: "full", reasons: [`${path} 含跨行反引号模板字符串，按全量处理`] });
+  });
+
+  it("普通双引号字符串里含反引号的改动：full（宁可全量）", () => {
+    const path = "app/i18n/en/zz.ts";
+    const result = decideTier({
+      files: [path],
+      diff: blockOf(path, modifiedHeader(path), "@@ -2,1 +2,1 @@", '-  "zz.a": "use x",', '+  "zz.a": "use `x`",'),
+      isReferenced: notReferenced,
+      readFile: () => 'export default {\n  "zz.a": "use `x`",\n};',
+    });
+    expect(result.tier).toBe("full");
+  });
+
   it("只有行注释里有成对反引号（像 en/error.ts 第 1 行）、改普通值行：仍是 A", () => {
     const path = "app/i18n/en/error.ts";
     const result = decideTier({
@@ -716,6 +739,9 @@ describe("hasMultilineTemplate", () => {
       "const x = `",
       '  "a": "b",\n  `c\n d`,\n};',
       "`a\\`b", // 转义的反引号不算闭合
+      // 块注释里的撇号吞掉开反引号、模板内容里的撇号吞掉闭反引号，也要认出来
+      "export default {\n  /* it's */ \"a\": `x\n\"y\",\nit's`,\n};",
+      '  "a": "line \\\n continued",', // 行尾续行的双引号串
     ]) {
       expect(hasMultilineTemplate(text), text).toBe(true);
     }
