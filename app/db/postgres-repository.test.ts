@@ -13883,6 +13883,36 @@ describePg("PostgresNotifier（#538）", () => {
     }
   });
 
+  // #3313 的无人抢单过期 kind：读回侧与写入侧对称校验，坏行跳过并记
+  // badParams 日志，同批好行照常返回。
+  it("jobExpiredUnclaimed 的坏参数（缺 jobId、jobId 是数字）：跳过坏行并记 badParams 日志，好行照常返回（#3313）", async () => {
+    const notifier = new PostgresNotifier(pool);
+    await notifier.publish("u1", {
+      kind: "jobExpiredUnclaimed",
+      jobId: "job-eu-ok",
+    });
+    await pool.query(
+      `INSERT INTO notifications (id, user_id, kind, params, created_at) VALUES
+        ('n-eu-miss', 'u1', 'jobExpiredUnclaimed', '{}'::jsonb, now()),
+        ('n-eu-num', 'u1', 'jobExpiredUnclaimed', '{"jobId":42}'::jsonb, now())`,
+    );
+
+    const error = vi.spyOn(console, "error").mockImplementation(() => {});
+    try {
+      expect(
+        (await notifier.listFor("u1", { limit: 50 })).map((n) => n.event),
+      ).toEqual([{ kind: "jobExpiredUnclaimed", jobId: "job-eu-ok" }]);
+      expect(error.mock.calls.map((call) => call[0]).sort()).toEqual(
+        [
+          "notification row n-eu-miss: badParams",
+          "notification row n-eu-num: badParams",
+        ].sort(),
+      );
+    } finally {
+      error.mockRestore();
+    }
+  });
+
   it("jobRefundedOffline 写进 PG 读回往返，落库的 params 只有 jobId（#3195）", async () => {
     const notifier = new PostgresNotifier(pool, () => NOTIFY_NOW);
     await notifier.publish("u1", {
