@@ -924,7 +924,12 @@ export default function WorkerJobDetailPage() {
             {formatRating(requesterRating.average, lang)}
             {t(lang, "common.punct.openParen")}
             {requesterRating.count}{" "}
-            {t(lang, "worker.jobDetail.ratingCountUnit")}
+            {t(
+              lang,
+              requesterRating.count === 1
+                ? "worker.jobDetail.ratingCountUnitOne"
+                : "worker.jobDetail.ratingCountUnit",
+            )}
             {t(lang, "common.punct.closeParen")}
           </span>
         ) : (

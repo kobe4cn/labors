@@ -222,13 +222,19 @@ describe("/worker/jobs 渲染（en）", () => {
     expect(html).toContain('href="/worker/jobs/job-1"');
   });
 
-  it("卡片第三行显示 Requester 评分：有评分显示一位小数平均分与条数，无评分显示 No ratings yet（#490）", () => {
+  it("卡片第三行显示 Requester 评分：条数按单复数显示，无评分显示 No ratings yet（#490、#3495）", () => {
     const html = renderJobs(ROWS);
 
-    // 有评分（average 4、count 1）：「4.0 (1 rating(s))」——平均分一位
-    // 小数（formatRating），数字与单位分开渲染，括号是 common.punct。
+    // 1 条（average 4、count 1）：「4.0 (1 rating)」——平均分一位小数
+    // （formatRating），数字与单位分开渲染，括号是 common.punct，单数
+    // 不带 (s)。先断言恰好出现一次，否定断言才不空过。
     expect(html).toContain("Requester rating");
-    expect(html).toContain("4.0 (1 rating(s))");
+    expect(html.match(/4\.0 \(1 rating\)/g)).toHaveLength(1);
+    // 多条（average 5、count 2）：「5.0 (2 ratings)」。
+    expect(html.match(/5\.0 \(2 ratings\)/g)).toHaveLength(1);
+    // 不再出现 rating(s) 写法，也不会出现「1 ratings」这类单复数混用。
+    expect(html).not.toContain("rating(s)");
+    expect(html).not.toContain("(1 ratings)");
     // 无评分：整句 No ratings yet（不发 0.0 或 NaN）。
     expect(html).toContain("No ratings yet");
     expect(html).not.toContain("NaN");

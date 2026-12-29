@@ -162,7 +162,9 @@ export default {
   // Requester 评分（#593）：Grab 前展示聚合；数字由组件拼
   //（t 不支持插值，写法同 warrantyDaysUnit）。
   "worker.jobDetail.requesterRating": "Requester rating",
-  "worker.jobDetail.ratingCountUnit": "rating(s)",
+  // 评分条数按单复数显示（#3495）：count=1 用 One 键（同 clusterLabelOne 的做法）
+  "worker.jobDetail.ratingCountUnitOne": "rating",
+  "worker.jobDetail.ratingCountUnit": "ratings",
   "worker.jobDetail.noRating": "No ratings yet",
   "worker.jobDetail.requesterDisputeNotice":
     "This requester has a dispute record. Please confirm the requirements before grabbing.",
