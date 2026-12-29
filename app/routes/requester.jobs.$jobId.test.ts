@@ -5187,6 +5187,58 @@ describe("/requester/jobs/:jobId loader：改价 / 取消数据（#394）", () =
     ).toBe(1300 + 11670);
   });
 
+  it("网关外退款只够抵第一行：按 Job price → Service Fee → Payment Fee 顺序，只抵 Job price（#3323）", async () => {
+    const { requesterJobDetail, cookie, jobId, priceEntryId, feeEntryId, paymentFeeEntryId } =
+      await cancelledWithRefundEntryIds();
+    await recordJ029Shortfalls(jobId, priceEntryId, feeEntryId, paymentFeeEntryId);
+    // 网关外退 10700：只够抵第一行（Job price）的差额，后两行不动。
+    // 行序换掉的话额度会被后两行吃掉，这里变红。
+    await workerRouteState.repo!.recordGatewayRefundEvent({
+      refundId: "re_external_first_line",
+      paymentIntentId: "pi_1",
+      amount: 10700,
+      origin: "external",
+      status: "succeeded",
+      at: new Date("2026-12-18T00:00:00Z"),
+    });
+
+    const data = (await requesterJobDetail.loader(
+      getDetailLoaderArgs(jobId, { Cookie: cookie }),
+    )) as { refund: RefundCardData | null };
+
+    expect(data.refund).toEqual({
+      jobPrice: { refundedCents: 12000, processingCents: 0, notAutoRefundedCents: 0 },
+      serviceFee: { refundedCents: 0, processingCents: 0, notAutoRefundedCents: 600 },
+      paymentFee: { refundedCents: 0, processingCents: 0, notAutoRefundedCents: 370 },
+    });
+  });
+
+  it("同一 PI 的额度在行间递减，不重复抵扣（#3323）", async () => {
+    const { requesterJobDetail, cookie, jobId, priceEntryId, feeEntryId, paymentFeeEntryId } =
+      await cancelledWithRefundEntryIds();
+    await recordJ029Shortfalls(jobId, priceEntryId, feeEntryId, paymentFeeEntryId);
+    // 网关外退 10800：抵完第一行剩 100，只抵 Service Fee 差额的前 100。
+    // 若每行各自用完整额度抵一次，serviceFee 会是 {600, 0, 0}，这里变红。
+    await workerRouteState.repo!.recordGatewayRefundEvent({
+      refundId: "re_external_decrement",
+      paymentIntentId: "pi_1",
+      amount: 10800,
+      origin: "external",
+      status: "succeeded",
+      at: new Date("2026-12-18T00:00:00Z"),
+    });
+
+    const data = (await requesterJobDetail.loader(
+      getDetailLoaderArgs(jobId, { Cookie: cookie }),
+    )) as { refund: RefundCardData | null };
+
+    expect(data.refund).toEqual({
+      jobPrice: { refundedCents: 12000, processingCents: 0, notAutoRefundedCents: 0 },
+      serviceFee: { refundedCents: 100, processingCents: 0, notAutoRefundedCents: 500 },
+      paymentFee: { refundedCents: 0, processingCents: 0, notAutoRefundedCents: 370 },
+    });
+  });
+
   it.each(["pending", "requires_action", "failed", "canceled"] as const)(
     "网关外退款最新状态是 %s：还没退到账，差额显示与没有网关外退款时一致（#3127，#2975 方案 A 不变）",
     async (status) => {

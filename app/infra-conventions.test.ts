@@ -25,10 +25,18 @@ const docsUrl = new URL("../docs/", import.meta.url);
 const docsPath = fileURLToPath(docsUrl);
 
 // 参加约定扫描的文件：infra/ 下全部文件（3b / 3c 的任务定义模板、JSON、
-// 脚本也要扫），只跳过 .terraform/（init 后的插件缓存目录）。
+// 脚本也要扫），只跳过 .terraform/（init 后的插件缓存目录）与
+// .terraform.lock.hcl（init 生成的依赖锁定文件；其 h1:<base64>= 哈希命中
+// 「银行密钥」的值形状，按文件名跳过，不改与 docs/ 共用的正则）。
+function isScannedInfraEntry(entry: string): boolean {
+  const segments = entry.split(/[\\/]/);
+  if (segments.includes(".terraform")) return false;
+  return segments[segments.length - 1] !== ".terraform.lock.hcl";
+}
+
 function listInfraFiles(): string[] {
   return readdirSync(infraUrl, { encoding: "utf8", recursive: true })
-    .filter((entry) => !entry.split(/[\\/]/).includes(".terraform"))
+    .filter(isScannedInfraEntry)
     .filter((entry) => statSync(new URL(entry, infraUrl)).isFile())
     .map((entry) => fileURLToPath(new URL(entry, infraUrl)));
 }
@@ -449,6 +457,18 @@ describe("findHardcodedSecrets 坏样例（去掉对应检查就要变红）", (
     // 真实域名的坏样例仍然要红：豁免只放行上面两类固定名字。
     expect(findHardcodedSecrets('origin = "app.labors.example.co.nz"')).not.toEqual([]);
     expect(findHardcodedSecrets('host = "db.labors.com"')).not.toEqual([]);
+  });
+
+  it("扫描跳过 .terraform/ 与 .terraform.lock.hcl（#3323）", () => {
+    expect(isScannedInfraEntry(".terraform.lock.hcl")).toBe(false);
+    expect(isScannedInfraEntry("sub/.terraform.lock.hcl")).toBe(false);
+    expect(isScannedInfraEntry(".terraform/providers/x")).toBe(false);
+    // 其余文件照扫，路径分隔符两种写法都认。
+    expect(isScannedInfraEntry("alb.tf")).toBe(true);
+    expect(isScannedInfraEntry("task-def/app.json")).toBe(true);
+    // lock 文件的 h1:<base64 44 位>= 哈希命中「银行密钥」的值形状，
+    // 这是按文件名跳过而不改正则的原因。
+    expect(findHardcodedSecrets('"h1:' + "A".repeat(43) + '=",')).not.toEqual([]);
   });
 
   it("抓到 RDS 安全组直接放行 CIDR 的坏样例", () => {
