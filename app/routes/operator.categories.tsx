@@ -102,39 +102,34 @@ export function meta({ loaderData }: Route.MetaArgs) {
  * 1440 宽下不用横向滚动，title 放原来的整句「Follows global (currently
  * {rate})」，完整说明不丢。t() 没有插值，{rate} 由 split/join 填（同
  * operator.jobs.$jobId 的 {amount}）；fullKey 用各自列的 followsGlobal 键
- * （中英文案当前相同，但键分开）。 */
-function followsGlobalFeeCell(
-  rate: string,
-  fullKey: MessageKey,
-  lang: Lang,
-): { text: string; title: string } {
-  return {
-    text: t(lang, "operator.categories.feeFollowsGlobalShort")
-      .split("{rate}")
-      .join(rate),
-    title: t(lang, fullKey).split("{rate}").join(rate),
-  };
-}
-
-/** 支付手续费单元格（#3046）：global 套跟随全局（缩短显示，同 Service
- * Fee 列），off 显示 notCharged，custom 显示自己的费率；后两种够短，
- * 不需要 title。 */
-function paymentFeeCell(
-  row: CategoryRow,
-  lang: Lang,
-): { text: string; title: string | undefined } {
-  if (row.paymentFeeMode === "global") {
-    const { text, title } = followsGlobalFeeCell(
-      row.paymentFee,
-      "operator.categories.paymentFee.followsGlobal",
-      lang,
-    );
-    return { text, title };
-  }
-  if (row.paymentFeeMode === "off") {
-    return { text: t(lang, "operator.feeRates.notCharged"), title: undefined };
-  }
-  return { text: row.paymentFee, title: undefined };
+ * （中英文案当前相同，但键分开）。
+ *
+ * 「Global ·」与费率各自 nowrap，中间留一个可折行的空格：列宽够时一行，
+ * 不够时在两段之间折成两行（不会在费率中间断开）。这样两列费率的最小
+ * 宽度只到费率本身，1440 宽下让出的宽度留给分类名列在两行内放下全名
+ * （#3383 验收复看：名称列只剩约 120px 时长名称被 clamp 截成省略号）。 */
+function FollowsGlobalFee({
+  rate,
+  fullKey,
+  lang,
+}: {
+  rate: string;
+  fullKey: MessageKey;
+  lang: Lang;
+}) {
+  const [prefix = "", suffix = ""] = t(
+    lang,
+    "operator.categories.feeFollowsGlobalShort",
+  ).split("{rate}");
+  return (
+    <span title={t(lang, fullKey).split("{rate}").join(rate)}>
+      <span className="whitespace-nowrap">{prefix.trimEnd()}</span>{" "}
+      <span className="whitespace-nowrap">
+        {rate}
+        {suffix}
+      </span>
+    </span>
+  );
 }
 
 export default function OperatorCategoriesPage() {
@@ -146,9 +141,11 @@ export default function OperatorCategoriesPage() {
       header: t(lang, "operator.categories.column.name"),
       // 分类名最多 2 行（#3383）：其余列都 nowrap，自动布局下名称列是
       // 唯一能折行的列，1440 宽被压成 3～5 行；clamp 到 2 行守住上限，
-      // 完整名称放 title，编辑页仍可见全文。
+      // 完整名称放 title，编辑页仍可见全文。宽屏再给 min-w-48：不然名称
+      // 列只剩约 120px，长名称（如「Exterior / water-blast / window
+      // washing」）两行放不下被截成省略号；窄屏表格本来就横滚，不加。
       render: (row) => (
-        <span className="font-medium line-clamp-2" title={row.name}>
+        <span className="font-medium line-clamp-2 lg:min-w-48" title={row.name}>
           {row.name}
         </span>
       ),
@@ -181,15 +178,12 @@ export default function OperatorCategoriesPage() {
         if (!row.feeFollowsGlobal) {
           return <span className="whitespace-nowrap">{row.serviceFee}</span>;
         }
-        const { text, title } = followsGlobalFeeCell(
-          row.serviceFee,
-          "operator.categories.serviceFee.followsGlobal",
-          lang,
-        );
         return (
-          <span className="whitespace-nowrap" title={title}>
-            {text}
-          </span>
+          <FollowsGlobalFee
+            rate={row.serviceFee}
+            fullKey="operator.categories.serviceFee.followsGlobal"
+            lang={lang}
+          />
         );
       },
     },
@@ -201,11 +195,22 @@ export default function OperatorCategoriesPage() {
         // 实际生效的支付手续费（#3046）：按模式显示（议题 sandcastle:decided
         // 评论）——只有 off 显示 notCharged，custom 设成 0/0 或全局本身 0/0
         // 时照常显示 0% + NZ$0.00；{rate} 由 split/join 填（t 没有插值）。
-        // global 的缩短显示与整句 title 同 Service Fee 列（#3383）。
-        const { text, title } = paymentFeeCell(row, lang);
+        // global 的缩短显示与整句 title 同 Service Fee 列（#3383）；
+        // off / custom 够短，不需要 title。
+        if (row.paymentFeeMode === "global") {
+          return (
+            <FollowsGlobalFee
+              rate={row.paymentFee}
+              fullKey="operator.categories.paymentFee.followsGlobal"
+              lang={lang}
+            />
+          );
+        }
         return (
-          <span className="whitespace-nowrap" title={title}>
-            {text}
+          <span className="whitespace-nowrap">
+            {row.paymentFeeMode === "off"
+              ? t(lang, "operator.feeRates.notCharged")
+              : row.paymentFee}
           </span>
         );
       },

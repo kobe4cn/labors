@@ -686,7 +686,7 @@ test.describe.serial("支付手续费开关走通（#3047）", () => {
       .locator("td")
       .filter({ hasText: `Global · ${INITIAL_SERVICE_FEE_TEXT}` });
     await expect(serviceFeeCell).toHaveCount(1);
-    await expect(serviceFeeCell.locator("span")).toHaveAttribute(
+    await expect(serviceFeeCell.locator("span[title]")).toHaveAttribute(
       "title",
       `Follows global (currently ${INITIAL_SERVICE_FEE_TEXT})`,
     );

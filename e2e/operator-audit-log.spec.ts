@@ -476,9 +476,11 @@ test("1440×900：Category 列表免横向滚动、分类名 ≤ 2 行，审计�
         {
           short: "Locksmith",
           long: [
+            "End-of-tenancy cleaning",
             "Exterior / water-blast / window washing",
             "Gardening / lawn mowing / weeding",
             "Furniture assembly / appliance install",
+            "Painting / wall patching",
           ],
           actionLabel: "Identity verification rejected",
         },
@@ -534,6 +536,16 @@ test("1440×900：Category 列表免横向滚动、分类名 ≤ 2 行，审计�
           box!.height,
           `${lang}：「${long}」分类名最多 2 行（≤ ${twoLineMax}px）`,
         ).toBeLessThanOrEqual(twoLineMax);
+        // 两行内要放得下全名（验收复看）：line-clamp 不应把名称截成
+        // 省略号——被截断时 span 的 scrollHeight 会超过 clientHeight。
+        const clip = await span.evaluate((el) => ({
+          scrollHeight: el.scrollHeight,
+          clientHeight: el.clientHeight,
+        }));
+        expect(
+          clip.scrollHeight,
+          `${lang}：「${long}」两行内应完整显示，不被截成省略号`,
+        ).toBeLessThanOrEqual(clip.clientHeight + 1);
       }
       await takeShot(testInfo, `3383-categories-desktop-${lang}.png`, page);
 

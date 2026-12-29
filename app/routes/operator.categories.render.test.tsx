@@ -122,7 +122,7 @@ describe("Category 列表页：分类名最多 2 行（#3383）", () => {
     // 按单元格元素全等断言：clamp 挡住 1440 宽下被压成 3～5 行，完整
     // 名称只在 title 上。
     expect(cellInner(html, "plumbing", 0)).toBe(
-      '<span class="font-medium line-clamp-2" title="Plumbing">Plumbing</span>',
+      '<span class="font-medium line-clamp-2 lg:min-w-48" title="Plumbing">Plumbing</span>',
     );
   });
 });
@@ -215,7 +215,7 @@ describe("Category 列表页：编辑链接（#180）", () => {
 
       // 按单元格元素断言（#1101）：内容是短文案，完整整句只在 title 上。
       expect(cellInner(html, "plumbing", 4)).toBe(
-        '<span class="whitespace-nowrap" title="Follows global (currently 5% + NZ$0.00)">Global · 5% + NZ$0.00</span>',
+        '<span title="Follows global (currently 5% + NZ$0.00)"><span class="whitespace-nowrap">Global ·</span> <span class="whitespace-nowrap">5% + NZ$0.00</span></span>',
       );
       // 单独设置的行只有费率，没有 title（#1101：先断言 plumbing 行有，
       // 这里再反断言 delivery 行没有）。
@@ -228,7 +228,7 @@ describe("Category 列表页：编辑链接（#180）", () => {
       const html = renderCategories(ROWS, "zh-CN");
 
       expect(cellInner(html, "plumbing", 4)).toBe(
-        '<span class="whitespace-nowrap" title="跟随全局（当前 5% + NZ$0.00）">全局 · 5% + NZ$0.00</span>',
+        '<span title="跟随全局（当前 5% + NZ$0.00）"><span class="whitespace-nowrap">全局 ·</span> <span class="whitespace-nowrap">5% + NZ$0.00</span></span>',
       );
       expect(cellInner(html, "delivery", 4)).toBe(
         '<span class="whitespace-nowrap">6% + NZ$0.00</span>',
@@ -245,7 +245,7 @@ describe("Category 列表页：编辑链接（#180）", () => {
       // 跟随全局：单元格显示短文案，loader 下发的全局当前生效值在
       // 短文案与 title 里。
       expect(cellInner(html, "plumbing", 5)).toBe(
-        '<span class="whitespace-nowrap" title="Follows global (currently 2.7% + NZ$0.30)">Global · 2.7% + NZ$0.30</span>',
+        '<span title="Follows global (currently 2.7% + NZ$0.30)"><span class="whitespace-nowrap">Global ·</span> <span class="whitespace-nowrap">2.7% + NZ$0.30</span></span>',
       );
       // custom：只显示自己的费率，没有 title（#3028 块已断言这行没有
       // 跟随标签）。
@@ -264,7 +264,7 @@ describe("Category 列表页：编辑链接（#180）", () => {
 
       expect(html).toContain(">支付手续费</th>");
       expect(cellInner(html, "plumbing", 5)).toBe(
-        '<span class="whitespace-nowrap" title="跟随全局（当前 2.7% + NZ$0.30）">全局 · 2.7% + NZ$0.30</span>',
+        '<span title="跟随全局（当前 2.7% + NZ$0.30）"><span class="whitespace-nowrap">全局 ·</span> <span class="whitespace-nowrap">2.7% + NZ$0.30</span></span>',
       );
       expect(cellInner(html, "delivery", 5)).toBe(
         '<span class="whitespace-nowrap">3% + NZ$0.50</span>',

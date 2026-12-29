@@ -495,7 +495,7 @@ test.describe.serial("全局费率排期与 Category 跟随全局（#2938）", (
       .locator("td")
       .filter({ hasText: `Global · ${INITIAL_SERVICE_FEE}` });
     await expect(exteriorFeeCell).toHaveCount(1);
-    await expect(exteriorFeeCell.locator("span")).toHaveAttribute(
+    await expect(exteriorFeeCell.locator("span[title]")).toHaveAttribute(
       "title",
       `Follows global (currently ${INITIAL_SERVICE_FEE})`,
     );
