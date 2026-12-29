@@ -1439,6 +1439,15 @@ describe("/operator/jobs/:jobId/refunds 渲染：线下转账登记区块（#305
     expect(zh).toContain("没有线下转账登记");
   });
 
+  it("空状态不放进表格（#3340）：空表时不渲染 <table>，空态文案不随表头一起横滚被裁", () => {
+    const html = renderToStaticMarkup(
+      <OfflineTransfersSection rows={[]} lang="en" saved={false} />,
+    );
+    expect(html.match(/No offline transfer records/g)).toHaveLength(1);
+    expect(html).not.toContain("<table");
+    expect(html).not.toContain("overflow-auto");
+  });
+
   it("saved=true：成功提示出现一次（en / zh-CN 完整文案）", () => {
     const en = renderToStaticMarkup(
       <OfflineTransfersSection

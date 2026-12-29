@@ -2242,20 +2242,20 @@ export function OfflineTransfersSection({
         </div>
       )}
       <div className="mt-3">
-        <DataTable
-          columns={columns}
-          rows={rows}
-          getRowKey={(row) => row.ledgerEntryId}
-          empty={
-            <EmptyState
-              icon={<Banknote size={24} />}
-              title={t(
-                lang,
-                "operator.refundRegistration.offlineTransfer.empty",
-              )}
-            />
-          }
-        />
+        {/* 空表不渲染表格（#3340）：六列表头在 393 / 412 宽下比容器宽，空态
+            放进 colSpan 单元格会随表格横滚、被裁掉一截；直接显示空态。 */}
+        {rows.length === 0 ? (
+          <EmptyState
+            icon={<Banknote size={24} />}
+            title={t(lang, "operator.refundRegistration.offlineTransfer.empty")}
+          />
+        ) : (
+          <DataTable
+            columns={columns}
+            rows={rows}
+            getRowKey={(row) => row.ledgerEntryId}
+          />
+        )}
       </div>
     </Card>
   );
