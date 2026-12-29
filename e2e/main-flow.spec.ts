@@ -6,7 +6,7 @@
 // 无支付入口、列表 / 详情的价格拆分、404 与 403；发布页的 UI 发布是
 // test.fixme（需要在线支付网关，尚未开票），Job 由 support/flow 夹具发布。
 // Worker 侧（#235）：可抢列表 → 详情抢单 → Assignment 详情 → 列表消失 →
-// worker-2 看「Already grabbed」→ requester 打开 worker 区 403。
+// worker-2 看已被抢走的 closed 视图（#3424）→ requester 打开 worker 区 403。
 // #232 起 Worker / Requester 的后续动作由 support/flow 夹具代做（Worker 端
 // Check-in / Evidence 的 UI 已由 #320 落地、有自己的真实用例；#239 起
 // Requester 端的确认验收也走 UI；#1094 起打回（Requester 详情页的打回
@@ -199,8 +199,8 @@ async function claimStatusesOf(
 const ALREADY_OPEN_MESSAGE =
   "This job already has a Warranty Claim. Refresh to see its status.";
 const WORKER_PHONE = "+64210000002";
-// worker-2（#235）：看「已被抢走」的第二个 Worker，自己占一个 context，
-// 整场只登录一次（发码 60 秒限频）。
+// worker-2（#235）：看已被抢走的 closed 视图（#3424）的第二个 Worker，
+// 自己占一个 context，整场只登录一次（发码 60 秒限频）。
 const WORKER2_PHONE = "+64210000003";
 // #1620 的第三个 Worker：跑到整场最后，worker-1 名下未结的单已到 Tier
 // 并发上限（#1177 用例占掉最后一个名额）、worker-2 又被 #898 的三次放弃
@@ -12021,7 +12021,7 @@ test.describe.serial("主链路", () => {
     }
   });
 
-  test("worker-2：列表里没有这张单，详情按钮是禁用的 Already grabbed", async () => {
+  test("worker-2：列表里没有这张单，直链详情走 closed 视图（#3424）", async () => {
     const page = worker2Page!;
     await login(page, WORKER2_PHONE, "/worker/jobs");
 
@@ -12034,20 +12034,24 @@ test.describe.serial("主链路", () => {
       await gotoOpenJobCard(page, otherRequesterJobId),
     ).toContainText("E2E main flow job");
 
-    // 直接打开已被抢走的工单详情：按钮原位变禁用的「已被抢走」。
-    // #3330（PERM-029，票面 Browser check）：非本单 Worker 走精简分支，
-    // 页面 200、只剩标题与唯一一个禁用的「已被抢走」，没有描述、价格、
-    // 地址；.data 也只下发 kind / lang / title / status。
+    // 直接打开已被抢走的工单详情：closed 视图（#3424，PERM-029 精简分支
+    // 的 taken kind）——标题、状态徽标、一句说明与「返回工单大厅」入口；
+    // 没有描述、价格、地址，也没有「已被抢走」按钮。.data 仍只下发
+    // kind / lang / title / status。
     const response = await page.goto(`/worker/jobs/${jobId}`);
     expect(response?.status()).toBe(200);
     await expect(
       page.getByRole("heading", { level: 2, name: jobTitle }),
     ).toBeVisible();
-    const taken = page.getByRole("button", { name: "Already grabbed" });
-    await expect(taken).toBeVisible();
-    await expect(taken).toBeDisabled();
-    // 整页只有这一个按钮（语言切换是 select，不算 button）。
-    await expect(page.getByRole("button")).toHaveCount(1);
+    await expect(page.getByText("Grabbed", { exact: true })).toBeVisible();
+    await expect(
+      page.getByText("This job has been grabbed by someone else"),
+    ).toBeVisible();
+    const back = page.getByRole("link", { name: "Back to jobs" });
+    await expect(back).toBeVisible();
+    await expect(back).toHaveAttribute("href", "/worker/jobs");
+    // 不再渲染任何按钮（语言切换是 select，不算 button）。
+    await expect(page.getByRole("button")).toHaveCount(0);
     await expect(
       page.getByText("Job published by the e2e main-flow fixture."),
     ).toHaveCount(0);
@@ -12066,10 +12070,11 @@ test.describe.serial("主链路", () => {
     expect(data.body).not.toContain("Job published by the e2e main-flow fixture.");
   });
 
-  test("worker-2 抢单输给别人：页面开着时单被抢走，点按钮后原位变禁用的 Already grabbed", async () => {
+  test("worker-2 抢单输给别人：页面开着时单被抢走，点按钮后变已被抢走的 closed 视图（#292、#3424）", async () => {
     // PR #292 评审阻断项：action 409 后框架默认不重读 loader，按钮曾停在
     // 可点的 Grab this job、没有任何提示。先打开详情，再由夹具代 worker-1
-    // 抢走，worker-2 才点按钮。
+    // 抢走，worker-2 才点按钮；#3424 后重读返回 closed kind，页面整体
+    // 切到 closed 视图，不再是 detail 里的禁用按钮。
     const page = worker2Page!;
     const raceJob = await publishE2eJob("requester-1", "E2E race job");
     await page.goto(`/worker/jobs/${raceJob.id}`);
@@ -12079,18 +12084,30 @@ test.describe.serial("主链路", () => {
     await grab("worker-1", raceJob.id);
     await grabButton.click();
 
-    const taken = page.getByRole("button", { name: "Already grabbed" });
-    await expect(taken).toBeVisible();
-    await expect(taken).toBeDisabled();
+    // 409 + shouldRevalidate 强制重读 loader：标题、「Grabbed」徽标、一句
+    // 说明与「Back to jobs」入口，抢的 form 与一切按钮都消失。
+    await expect(
+      page.getByRole("heading", { level: 2, name: "E2E race job" }),
+    ).toBeVisible();
+    await expect(page.getByText("Grabbed", { exact: true })).toBeVisible();
+    await expect(
+      page.getByText("This job has been grabbed by someone else"),
+    ).toBeVisible();
+    const back = page.getByRole("link", { name: "Back to jobs" });
+    await expect(back).toBeVisible();
+    await expect(back).toHaveAttribute("href", "/worker/jobs");
+    await expect(grabButton).toHaveCount(0);
+    await expect(page.getByRole("button")).toHaveCount(0);
     await expect(page).toHaveURL(new RegExp(`/worker/jobs/${raceJob.id}$`));
   });
 
   // #3061（#3031 部分 2b）：详情页重新获得焦点时重新拉取 loader——单在
   // 页面开着时被别人抢走，不点按钮、不刷新，切回标签页（visibilitychange
-  // 变 visible）与窗口 focus 先后到达只重读一次，按钮原位变禁用的
-  // Already grabbed。标签页切换在无头浏览器里由页面内派发事件模拟：两个
-  // 事件用 setTimeout 隔开，和真实浏览器一样是两个独立的任务。
-  test("worker-2 页面开着时单被抢走：重新获得焦点后不点按钮就显示 Already grabbed，两个事件只重读一次（#3061）", async () => {
+  // 变 visible）与窗口 focus 先后到达只重读一次，页面变成已被抢走的
+  // closed 视图（#3424 前是原位禁用的 Already grabbed 按钮）。标签页切换
+  // 在无头浏览器里由页面内派发事件模拟：两个事件用 setTimeout 隔开，和
+  // 真实浏览器一样是两个独立的任务。
+  test("worker-2 页面开着时单被抢走：重新获得焦点后不点按钮就变 closed 视图，两个事件只重读一次（#3061、#3424）", async () => {
     const page = worker2Page!;
     const focusJob = await publishE2eJob("requester-1", "E2E refocus job");
     const detailPath = `/worker/jobs/${focusJob.id}`;
@@ -12134,10 +12151,20 @@ test.describe.serial("主链路", () => {
       });
       expect((await reloaded).status()).toBe(200);
 
-      const taken = page.getByRole("button", { name: "Already grabbed" });
-      await expect(taken).toBeVisible();
-      await expect(taken).toBeDisabled();
+      // 重读后 loader 返回 closed kind（#3424）：closed 视图替换掉抢的
+      // form，页面上不再有任何按钮。
+      await expect(
+        page.getByRole("heading", { level: 2, name: "E2E refocus job" }),
+      ).toBeVisible();
+      await expect(page.getByText("Grabbed", { exact: true })).toBeVisible();
+      await expect(
+        page.getByText("This job has been grabbed by someone else"),
+      ).toBeVisible();
+      await expect(
+        page.getByRole("link", { name: "Back to jobs" }),
+      ).toBeVisible();
       await expect(grabButton).toHaveCount(0);
+      await expect(page.getByRole("button")).toHaveCount(0);
       await expect(page).toHaveURL(new RegExp(`${detailPath}$`));
       await expect.poll(() => loaderRequests.length).toBe(1);
     } finally {
@@ -12145,22 +12172,20 @@ test.describe.serial("主链路", () => {
     }
   });
 
-  // #1415（票面 Browser check 的沉淀）：Job 取消后 Worker 详情页不再显示
-  // 「已被抢走」，而是禁用的「无法抢单」。写法同上面的「抢单输给别人」：
-  // 先打开详情，再由夹具代 requester-1 取消，worker-2 才点按钮——action
-  // 重读后以 409 + unavailable 返回，shouldRevalidate 重读 loader，按钮
-  // 原位变禁用。之后直接打开（只走 loader）与 zh-CN 都是同一个禁用态。
-  test("worker-2 抢单时单已被取消：点按钮后原位变禁用的 No longer available（不是 Already grabbed），zh-CN 是「已无法抢单」（#1415）", async () => {
+  // #1415 的沉淀在 #3424 后收窄：与本工人无关的已取消单走 closed 视图，
+  // 不再是禁用的「No longer available」按钮（那个禁用态只留给本人有过
+  // Assignment 的历史单，由 loader 单测覆盖）。写法同上面的「抢单输给
+  // 别人」：先打开详情，再由夹具代 requester-1 取消，worker-2 才点按钮
+  // —— action 重读后以 409 + unavailable 返回，shouldRevalidate 重读
+  // loader，页面整体变已取消的 closed 视图。之后直接打开（只走 loader）
+  // 与 zh-CN 都是同一个 closed 视图。
+  test("worker-2 抢单时单已被取消：点按钮后变已取消的 closed 视图（不是 No longer available），zh-CN 同步（#1415、#3424）", async () => {
     const page = worker2Page!;
     const cancelledJob = await publishE2eJob(
       "requester-1",
       "E2E cancelled job",
     );
     const detailPath = `/worker/jobs/${cancelledJob.id}`;
-    // 底部固定操作栏：主操作栏里只有一个按钮，否定断言前先断言这一点。
-    const bottomBarButtons = page
-      .locator("div.sticky.bottom-0")
-      .getByRole("button");
     await page.goto(detailPath);
     const grabButton = page.getByRole("button", { name: "Grab this job" });
     await expect(grabButton).toBeVisible();
@@ -12168,34 +12193,41 @@ test.describe.serial("主链路", () => {
     await cancelE2eJob("requester-1", cancelledJob.id);
     await grabButton.click();
 
-    const unavailable = page.getByRole("button", {
-      name: "No longer available",
-    });
-    await expect(unavailable).toBeVisible();
-    await expect(unavailable).toBeDisabled();
-    await expect(bottomBarButtons).toHaveCount(1);
+    // 409 + shouldRevalidate 强制重读 loader：标题、「Cancelled」徽标、
+    // 一句说明与「Back to jobs」入口，抢的 form 与一切按钮都消失。
     await expect(
-      page.getByRole("button", { name: "Already grabbed" }),
+      page.getByRole("heading", { level: 2, name: "E2E cancelled job" }),
+    ).toBeVisible();
+    await expect(page.getByText("Cancelled", { exact: true })).toBeVisible();
+    await expect(
+      page.getByText("This job was cancelled and can no longer be grabbed"),
+    ).toBeVisible();
+    const back = page.getByRole("link", { name: "Back to jobs" });
+    await expect(back).toBeVisible();
+    await expect(grabButton).toHaveCount(0);
+    await expect(page.getByRole("button")).toHaveCount(0);
+    await expect(
+      page.getByRole("button", { name: "No longer available" }),
     ).toHaveCount(0);
     await expect(page).toHaveURL(new RegExp(`${detailPath}$`));
 
-    // 直接打开已取消的单（只走 loader）：同一个禁用态。
+    // 直接打开已取消的单（只走 loader）：同一个 closed 视图。
     await page.goto(detailPath);
-    await expect(bottomBarButtons).toHaveCount(1);
-    await expect(bottomBarButtons).toHaveAccessibleName("No longer available");
-    await expect(bottomBarButtons).toBeDisabled();
-
-    // zh-CN：文案是「已无法抢单」，没有「已被抢走」。断言完切回英文，不把
-    // 语言偏好漏给后面的步骤（写法同 #572 的语言切换）。
-    await switchLang(page, "zh-CN", detailPath);
-    await expect(bottomBarButtons).toHaveCount(1);
-    await expect(bottomBarButtons).toHaveAccessibleName("已无法抢单");
-    await expect(bottomBarButtons).toBeDisabled();
     await expect(
-      page.getByRole("button", { name: "已被抢走" }),
-    ).toHaveCount(0);
+      page.getByRole("heading", { level: 2, name: "E2E cancelled job" }),
+    ).toBeVisible();
+    await expect(page.getByText("Cancelled", { exact: true })).toBeVisible();
+    await expect(page.getByRole("button")).toHaveCount(0);
+
+    // zh-CN：徽标与说明是中文。断言完切回英文，不把语言偏好漏给后面的
+    // 步骤（写法同 #572 的语言切换）。
+    await switchLang(page, "zh-CN", detailPath);
+    await expect(page.getByText("已取消", { exact: true })).toBeVisible();
+    await expect(page.getByText("这个工单已取消，不能再抢")).toBeVisible();
+    await expect(page.getByRole("link", { name: "返回抢单" })).toBeVisible();
+    await expect(page.getByRole("button")).toHaveCount(0);
     await switchLang(page, "en", detailPath);
-    await expect(bottomBarButtons).toHaveAccessibleName("No longer available");
+    await expect(page.getByText("Cancelled", { exact: true })).toBeVisible();
   });
 
   test("worker-2 抢单时价格已变：出现 priceChanged 提示并显示新价，留在详情页、按钮仍可点（#855）", async () => {
@@ -34789,6 +34821,99 @@ test.describe.serial("主链路", () => {
       await expect(actionSelect).toHaveValue("");
     } finally {
       await context.close();
+    }
+  });
+
+  // #3364（#3299）：工人「我的单」、收入页、发单方列表与详情（job-access）
+  // 改为按工人 / 按 Job 读 Assignment，不再整表读取。现建一个 Requester
+  // 与两个 Worker（不弄脏共享账号的单数与金额）：A 抢一张、抢后开工前
+  // 放弃一张（只剩 withdrawn 旧行），B 抢一张。断言每个页面只出现本人 /
+  // 本单的数据，状态与整表读取时一致。
+  test("按工人 / 按 Job 读 Assignment：我的单、收入页只列本人，发单方列表与详情状态不变（#3364）", async ({
+    browser,
+  }) => {
+    const requester = await repo.createUser({
+      phone: "+642100033640",
+      role: "requester",
+    });
+    const workerA = await repo.createUser({
+      phone: "+642100033641",
+      role: "worker",
+    });
+    const workerB = await repo.createUser({
+      phone: "+642100033642",
+      role: "worker",
+    });
+    const jobA = await publishE2eJob(requester.id, "E2E 3364 job of worker A");
+    const jobB = await publishE2eJob(requester.id, "E2E 3364 job of worker B");
+    const jobAbandoned = await publishE2eJob(
+      requester.id,
+      "E2E 3364 job abandoned by A",
+    );
+    await grab(workerA.id, jobA.id);
+    await grab(workerB.id, jobB.id);
+    const abandoned = await grab(workerA.id, jobAbandoned.id);
+    await abandon(workerA.id, abandoned.id);
+
+    const workerContext = await browser.newContext({
+      baseURL: process.env.E2E_BASE_URL,
+    });
+    const requesterContext = await browser.newContext({
+      baseURL: process.env.E2E_BASE_URL,
+    });
+    try {
+      // 1. Worker A「我的单」：进行中只有 jobA，已放弃那张在 Completed
+      //    下显示 Withdrawn；B 的单不出现。
+      const workerPage = await workerContext.newPage();
+      await login(workerPage, "+642100033641", "/worker/assignments");
+      await expect(
+        workerPage.getByRole("heading", { name: "My assignments" }),
+      ).toBeVisible();
+      await expect(workerPage.getByText(jobA.title)).toBeVisible();
+      await expect(workerPage.getByText(jobAbandoned.title)).toBeVisible();
+      await expect(workerPage.getByText("Withdrawn")).toBeVisible();
+      await expect(workerPage.getByText(jobB.title)).toHaveCount(0);
+
+      // 2. Worker A 收入页：按单列表只有 jobA 一行（Locked NZ$120.00），
+      //    锁定合计就是这一张；B 的单与已放弃的单都不出现。
+      await workerPage.goto("/worker/earnings");
+      const rows = workerPage
+        .getByRole("table")
+        .first()
+        .getByRole("row")
+        .filter({ hasText: "E2E 3364" });
+      await expect(rows).toHaveCount(1);
+      await expect(rows.first()).toContainText(jobA.title);
+      await expect(rows.first()).toContainText("Locked");
+      await expect(workerPage.getByText(jobB.title)).toHaveCount(0);
+
+      // 3. Requester 列表：三张单都在，状态按各自 Assignment 推出——
+      //    A、B 的单 Worker assigned，放弃那张回到 Waiting for a worker。
+      const requesterPage = await requesterContext.newPage();
+      await login(requesterPage, "+642100033640", "/requester/jobs");
+      const rowOf = (title: string) =>
+        requesterPage
+          .getByRole("table")
+          .getByRole("row")
+          .filter({ hasText: title });
+      await expect(rowOf(jobA.title)).toContainText("Worker assigned");
+      await expect(rowOf(jobB.title)).toContainText("Worker assigned");
+      await expect(rowOf(jobAbandoned.title)).toContainText(
+        "Waiting for a worker",
+      );
+
+      // 4. 详情页（经 job-access 只读这张单的 Assignment）：jobB 状态签
+      //    Worker assigned，有「This worker」卡片。
+      const response = await requesterPage.goto(`/requester/jobs/${jobB.id}`);
+      expect(response?.status()).toBe(200);
+      await expect(
+        requesterPage.getByRole("heading", { level: 1 }),
+      ).toContainText(jobB.title);
+      await expect(requesterPage.getByText("Worker assigned").first()).toBeVisible();
+      await expect(requesterPage.getByText("This worker", { exact: true })).toBeVisible();
+    } finally {
+      await workerContext.close();
+      await requesterContext.close();
     }
   });
 });

@@ -4,6 +4,7 @@
 // id 一律 undefined（调用方据此抛与「不存在」同一个 404，ADR 0007）。
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { InMemoryRepository } from "../core/fakes";
+import { countingProxy } from "../test/counting-proxy";
 import { loadRequesterJobAccess } from "./job-access";
 
 const TIME_WINDOW = {
@@ -310,5 +311,72 @@ describe("loadRequesterJobAccess", () => {
       ).toBeUndefined();
       expect(paymentSpy).toHaveBeenCalledTimes(0);
     });
+  });
+
+  it("查库次数不随全表 Assignment 数增长：加 100 条别的 Job 的 Assignment 后调用组合不变，本人单的行仍恰好一条；整表 listAssignments 一次都不出现，listAssignmentsForJobs 恰好 1 次（#3364）", async () => {
+    const { mine } = await seedJobs();
+    // 本人单上一条被抢的 Assignment：归属门带出的 assignments 只含它，
+    // 别的 Job 的行不串进来。
+    const claimedMine = await repo.claimJob(
+      mine.id,
+      "worker-1",
+      new Date("2027-01-09T00:00:00Z"),
+    );
+    if (claimedMine === undefined) {
+      throw new Error("claimJob(本人的单) 意外返回 undefined");
+    }
+
+    // 写法照 worker.jobs.test.ts 的查库次数用例（#1101）：换上
+    // countingProxy 后每次调用之前清零，比较 100 条前后的整份 repo
+    // 调用表。
+    const repoCounted = countingProxy(repo);
+    const run = async () => {
+      repoCounted.reset();
+      return loadRequesterJobAccess(
+        repoCounted.proxy,
+        { id: "requester-1" },
+        mine.id,
+      );
+    };
+
+    const withFew = await run();
+    expect(withFew?.assignments.map((a) => a.id)).toEqual([claimedMine.id]);
+    const few = { ...repoCounted.calls };
+
+    // 100 条别的 Job 的 Assignment：别的 Requester 的单逐张被 worker-2
+    // 抢（slot 错开时间窗，#479 的重叠拦截按工人算）。
+    for (const slot of Array.from({ length: 100 }, (_, i) => i + 1)) {
+      const offset = slot * 3 * 3_600_000;
+      const otherJob = await repo.saveJob({
+        requesterId: "requester-2",
+        title: `Someone else's job ${slot}`,
+        description: { text: "Not yours", lang: "en" },
+        price: 9000,
+        timeWindow: {
+          start: new Date(new Date("2027-01-08T20:00:00Z").getTime() + offset),
+          end: new Date(new Date("2027-01-08T22:00:00Z").getTime() + offset),
+        },
+        status: "open",
+        publishedAt: new Date("2027-01-01T00:00:00Z"),
+      });
+      const claimed = await repo.claimJob(
+        otherJob.id,
+        "worker-2",
+        new Date("2027-01-09T00:00:00Z"),
+      );
+      if (claimed === undefined) {
+        throw new Error(`claimJob(第 ${slot} 张) 意外返回 undefined`);
+      }
+    }
+
+    const withMany = await run();
+    expect(withMany?.assignments.map((a) => a.id)).toEqual([claimedMine.id]);
+    const many = { ...repoCounted.calls };
+
+    expect(many).toEqual(few);
+    // #3364：归属门按这张 Job 读取——整表 listAssignments 0 次，
+    // listAssignmentsForJobs 恰好 1 次。
+    expect(few.listAssignments).toBeUndefined();
+    expect(few.listAssignmentsForJobs).toBe(1);
   });
 });

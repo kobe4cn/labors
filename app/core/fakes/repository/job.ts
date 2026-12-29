@@ -31,6 +31,27 @@ import { PAYMENT_FEE_ACCOUNT } from "../../payment-fee";
 import { InMemoryCategoryStore } from "./category";
 import { refundedByIntent } from "../../refund-ledger";
 
+/**
+ * 退款分录的形状（#3432）：与 PG 的 refundEntryShapeConditions 同口径
+ * ——to 进 REQUESTER，from 是 SECURED:% / FEE / PAYMENT_FEE_ACCOUNT，
+ * 或新格式 Guarantee 赔付。jobId 非空由调用方各自判；取「该 Job 最后
+ * 一条退款分录」只用形状，不含「已处理」，否则已退满的分录被排除，
+ * 取不到键。
+ */
+function refundEntryShape(entry: {
+  from: string;
+  to: string;
+  memo: string;
+}): boolean {
+  return (
+    entry.to.startsWith("REQUESTER:") &&
+    (entry.from.startsWith("SECURED:") ||
+      entry.from === "FEE" ||
+      entry.from === PAYMENT_FEE_ACCOUNT ||
+      isDispatchableGuaranteePayout(entry))
+  );
+}
+
 /** 存取都复制，避免调用方拿到 Map 里的原对象后改到内部状态。 */
 export function copyJob(job: Job): Job {
   return {
@@ -188,7 +209,8 @@ export class InMemoryJobStore extends InMemoryCategoryStore implements JobReposi
   private readonly jobPhotoRefs = new Map<string, readonly string[]>();
   private readonly jobIdByPhotoRef = new Map<string, string>();
   // jobRefunded 通知的占位（#3298）：对应 PG 的 job_refunded_notices
-  // 主键 (job_id, last_entry_id)，键 `${jobId}:${lastEntryId}`。
+  // 主键 (job_id, last_entry_id)，键 `${jobId}:${lastEntryId}`——
+  // lastEntryId 是 claim 时仓库内取的该 Job 最后一条退款分录 id（#3432）。
   private readonly claimedRefundedNoticeKeys = new Set<string>();
 
   async saveJob(job: NewJob): Promise<Job> {
@@ -352,17 +374,7 @@ export class InMemoryJobStore extends InMemoryCategoryStore implements JobReposi
     for (const entry of await this.listLedgerEntries()) {
       if (pending.length >= limit) break;
       const { jobId } = entry;
-      if (
-        jobId === undefined ||
-        !entry.to.startsWith("REQUESTER:") ||
-        !(
-          entry.from.startsWith("SECURED:") ||
-          entry.from === "FEE" ||
-          entry.from === PAYMENT_FEE_ACCOUNT ||
-          isDispatchableGuaranteePayout(entry)
-        ) ||
-        refunded.has(entry.id)
-      ) {
+      if (jobId === undefined || !refundEntryShape(entry) || refunded.has(entry.id)) {
         continue;
       }
       // 条件③（#1014）：付款记录还没拿到 PaymentIntent 的分录派发不了，
@@ -375,24 +387,36 @@ export class InMemoryJobStore extends InMemoryCategoryStore implements JobReposi
     return pending;
   }
 
-  async claimJobRefundedNotice(
-    jobId: string,
-    lastEntryId: string,
-  ): Promise<boolean> {
+  async claimJobRefundedNotice(jobId: string): Promise<string | null> {
     // 「还有待派发分录」与 PG 同一份口径：复用 listPendingRefundEntries
     // 的条件（MAX_SAFE_INTEGER 不限量），只筛这个 Job
     const pending = (
       await this.listPendingRefundEntries(Number.MAX_SAFE_INTEGER)
     ).filter((entry) => entry.jobId === jobId);
     if (pending.length > 0) {
-      return false;
+      return null;
+    }
+    // 键由仓库在 claim 时取（#3432）：该 Job 当前最后一条满足形状的
+    // 分录。listLedgerEntries 的顺序就是插入顺序，对应 PG 的 seq，
+    // 倒序找到第一条即 seq 最大
+    const entries = await this.listLedgerEntries();
+    let lastEntryId: string | undefined;
+    for (let i = entries.length - 1; i >= 0; i--) {
+      const entry = entries[i];
+      if (entry.jobId === jobId && refundEntryShape(entry)) {
+        lastEntryId = entry.id;
+        break;
+      }
+    }
+    if (lastEntryId === undefined) {
+      return null;
     }
     const key = `${jobId}:${lastEntryId}`;
     if (this.claimedRefundedNoticeKeys.has(key)) {
-      return false;
+      return null;
     }
     this.claimedRefundedNoticeKeys.add(key);
-    return true;
+    return lastEntryId;
   }
 
   async listRegistrableRefundEntries(
