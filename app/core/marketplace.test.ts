@@ -20141,7 +20141,7 @@ describe("confirmJobPayment / failJobPayment：幂等结算与支付失败通知
     ).toHaveLength(1);
   });
 
-  it("Organization 名下的 Job 支付失败：通知发给经办 Member，不发给 orgId 或其他管理员", async () => {
+  it("Organization 名下的 Job 支付失败（不带 reason）：经办 Member 照收一条，两位管理员也各收一条（同 kind、同 jobId、事件不带金额字段），orgId 不收（#3428）", async () => {
     const { marketplace, repo, notifier, org } = await orgWithMembers();
     const job = await repo.saveJobAwaitingPayment(
       { ...awaitingPaymentJob(org.id), publishedBy: "m1" },
@@ -20150,17 +20150,46 @@ describe("confirmJobPayment / failJobPayment：幂等结算与支付失败通知
 
     await marketplace.failJobPayment(job.id);
 
-    expect(
-      notifier.items.filter((n) => n.userId === "m1").map((n) => n.event),
-    ).toEqual([{ kind: "jobPaymentFailed", jobId: job.id }]);
-    expect(
-      notifier.items.filter(
-        (n) =>
-          n.userId === org.id ||
-          n.userId === "creator" ||
-          n.userId === "admin2",
-      ),
-    ).toEqual([]);
+    // 整表比对：管理员收到的事件与经办 Member 的 kind、jobId 一致，事件
+    // 只有 kind + jobId（不带金额字段，#27）；orgId 本身一条不收
+    expect(sortedNotifications(notifier)).toEqual([
+      { userId: "admin2", event: { kind: "jobPaymentFailed", jobId: job.id } },
+      { userId: "creator", event: { kind: "jobPaymentFailed", jobId: job.id } },
+      { userId: "m1", event: { kind: "jobPaymentFailed", jobId: job.id } },
+    ]);
+  });
+
+  it("企业单支付失败、发单人本人是管理员：只收一条 jobPaymentFailed，不重复（#3428）", async () => {
+    const { marketplace, repo, notifier, org } = await orgWithMembers();
+    const job = await repo.saveJobAwaitingPayment(
+      { ...awaitingPaymentJob(org.id), publishedBy: "admin2" },
+      { price: 10_000, fee: 500 },
+    );
+
+    await marketplace.failJobPayment(job.id);
+
+    // admin2 既是发布人又是管理员：只有一条 jobPaymentFailed
+    expect(sortedNotifications(notifier)).toEqual([
+      { userId: "admin2", event: { kind: "jobPaymentFailed", jobId: job.id } },
+      { userId: "creator", event: { kind: "jobPaymentFailed", jobId: job.id } },
+    ]);
+  });
+
+  it("企业单支付失败、发单人已被移出企业：全部管理员各收一条 jobPaymentFailed，不重复（#3428）", async () => {
+    const { marketplace, repo, notifier, org } = await orgWithMembers();
+    const job = await repo.saveJobAwaitingPayment(
+      { ...awaitingPaymentJob(org.id), publishedBy: "m1" },
+      { price: 10_000, fee: 500 },
+    );
+    expect(await repo.removeOrganizationMember(org.id, "m1")).toBe("removed");
+
+    await marketplace.failJobPayment(job.id);
+
+    // 发布人已移除：只有两位管理员各一条，不发给 orgId、被移除的人不再收
+    expect(sortedNotifications(notifier)).toEqual([
+      { userId: "admin2", event: { kind: "jobPaymentFailed", jobId: job.id } },
+      { userId: "creator", event: { kind: "jobPaymentFailed", jobId: job.id } },
+    ]);
   });
 
   /** 离线扣款用的付款方式：命令层从 Organization 读出来的形状，这里直接给。 */
@@ -20253,7 +20282,7 @@ describe("confirmJobPayment / failJobPayment：幂等结算与支付失败通知
     ]);
   });
 
-  it("离线扣卡被拒（card_declined）：同一个调用点，只通知经办 Member，管理员收不到（#524：只有 requires_action 才通知管理员）", async () => {
+  it("离线扣卡被拒（card_declined）：requires_action 以外的原因，经办 Member 照收一条，两位管理员也各收一条 jobPaymentFailed（#3428；requires_action 仍只走 paymentVerificationRequired）", async () => {
     const { marketplace, repo, notifier, payments, org } = await orgWithMembers({
       instantPayment: false,
     });
@@ -20270,6 +20299,8 @@ describe("confirmJobPayment / failJobPayment：幂等结算与支付失败通知
       "card_declined",
     );
     expect(sortedNotifications(notifier)).toEqual([
+      { userId: "admin2", event: { kind: "jobPaymentFailed", jobId: job.id } },
+      { userId: "creator", event: { kind: "jobPaymentFailed", jobId: job.id } },
       {
         userId: "m1",
         event: { kind: "jobPaymentFailed", jobId: job.id },
@@ -20277,7 +20308,7 @@ describe("confirmJobPayment / failJobPayment：幂等结算与支付失败通知
     ]);
   });
 
-  it("离线扣卡网关抛错（gateway_error）：只通知经办 Member，管理员收不到（#524：只有 requires_action 才通知管理员）", async () => {
+  it("离线扣卡网关抛错（gateway_error）：requires_action 以外的原因，经办 Member 照收一条，两位管理员也各收一条 jobPaymentFailed（#3428）", async () => {
     const { marketplace, repo, notifier, payments, org } = await orgWithMembers({
       instantPayment: false,
     });
@@ -20298,6 +20329,8 @@ describe("confirmJobPayment / failJobPayment：幂等结算与支付失败通知
       "gateway_error",
     );
     expect(sortedNotifications(notifier)).toEqual([
+      { userId: "admin2", event: { kind: "jobPaymentFailed", jobId: job.id } },
+      { userId: "creator", event: { kind: "jobPaymentFailed", jobId: job.id } },
       {
         userId: "m1",
         event: { kind: "jobPaymentFailed", jobId: job.id },
@@ -23762,6 +23795,41 @@ describe("confirm / fail 核对 paymentIntentId，乱序时 paymentFailed 转回
     expect(
       notifier.items.filter((n) => n.event.kind === "jobPaymentSucceeded"),
     ).toHaveLength(1);
+  });
+
+  it("乱序恢复（企业单）：failed 先到、succeeded 后到——经办 Member 与全部管理员各收到 failed、succeeded 一对，orgId 不收（#3428）", async () => {
+    const { marketplace, repo, notifier, org } = await orgWithMembers();
+    const job = await repo.saveJobAwaitingPayment(
+      { ...awaitingPaymentJob(org.id), publishedBy: "m1" },
+      { price: 10_000, fee: 500 },
+    );
+    await repo.setJobPaymentIntent(job.id, "pi_859_org_recover");
+    await marketplace.failJobPayment(job.id, "pi_859_org_recover");
+    expect((await marketplace.getJob(job.id))?.status).toBe("paymentFailed");
+
+    await marketplace.confirmJobPayment(job.id, "pi_859_org_recover");
+
+    expect((await marketplace.getJob(job.id))?.status).toBe("open");
+    // 先到的 failed 与恢复补发的 succeeded 收件人相同（paymentRecipientsFor）：
+    // 每人恰好一对，事件只有 kind + jobId（不带金额），orgId 本身不收
+    expect(
+      notifier.items
+        .map((n) => ({ userId: n.userId, event: n.event }))
+        .sort((a, b) => a.userId.localeCompare(b.userId)),
+    ).toEqual([
+      { userId: "admin2", event: { kind: "jobPaymentFailed", jobId: job.id } },
+      {
+        userId: "admin2",
+        event: { kind: "jobPaymentSucceeded", jobId: job.id },
+      },
+      { userId: "creator", event: { kind: "jobPaymentFailed", jobId: job.id } },
+      {
+        userId: "creator",
+        event: { kind: "jobPaymentSucceeded", jobId: job.id },
+      },
+      { userId: "m1", event: { kind: "jobPaymentFailed", jobId: job.id } },
+      { userId: "m1", event: { kind: "jobPaymentSucceeded", jobId: job.id } },
+    ]);
   });
 
   it("通知发送失败不拖垮恢复：Job 照常转 open、账本照记，只记一条日志（kind、jobId 与错误名）", async () => {
