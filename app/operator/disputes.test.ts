@@ -290,13 +290,13 @@ describe("disputeOrigin：Dispute 来源（#1351）", () => {
     ).toBe("other");
   });
 
-  it("一次打回后 48h 自动进 Dispute（没有记录）：其他", () => {
+  it("一次打回后 48h 无人重交、自动转 Dispute（没有记录）：系统自动转入（#3327）", () => {
     expect(
       disputeOrigin(
         assignment("asg-1", { rejections: ONE_REJECTION }),
         undefined,
       ),
-    ).toBe("other");
+    ).toBe("autoAfterRejection");
   });
 
   it("selectDisputeRows 每行带上 origin，与 disputeOrigin 一致", () => {
@@ -317,8 +317,10 @@ describe("disputeOrigin：Dispute 来源（#1351）", () => {
     expect(rows.map((row) => [row.assignmentId, row.origin])).toEqual([
       ["asg-esc", "escalated"],
       ["asg-two", "twoRejections"],
+      // Worker 自己发起的（raisedBy 有值）不算自动转入：其他。
       ["asg-worker", "other"],
-      ["asg-auto", "other"],
+      // 一次打回、没有记录：48h 到期规则自动转（#3327）。
+      ["asg-auto", "autoAfterRejection"],
     ]);
   });
 });

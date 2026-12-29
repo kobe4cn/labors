@@ -90,6 +90,13 @@ export interface Rejection {
    * 读路径要容忍 undefined。
    */
   evidencePhotoRefs?: string[];
+  /**
+   * 打回时那一版 evidence 的提交时刻（#3327）：重交会覆盖
+   * evidence.submittedAt，「每次提交完工凭证都出行」的历史行靠这里。
+   * 旧数据没有这个键（已被覆盖的提交时刻补不回），读路径要容忍
+   * undefined。
+   */
+  evidenceSubmittedAt?: Date;
 }
 
 /** Job 被某个 Worker Grab 后形成的履约关系（GLOSSARY：Assignment）。 */
