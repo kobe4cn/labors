@@ -615,6 +615,16 @@ export interface AssignmentRepository {
     count: number;
   }>;
   /**
+   * 批量版（#3299）：rateeId → 聚合；每个传入 id 都有一项（无评分为
+   * { average: null, count: 0 }），重复 id 合并成一项，非法形状的 id
+   * 按无评分返回、不抛错（同 ratingSummaryFor）。一条查询，数值口径
+   * 与逐个 ratingSummaryFor 一致。rateeId 的命名空间前提（Requester /
+   * Organization id 与 Worker id 互斥）同 ratingSummaryFor。
+   */
+  ratingSummariesFor(
+    rateeIds: readonly string[],
+  ): Promise<Map<string, { average: number | null; count: number }>>;
+  /**
    * 读某一方对某张 Assignment 的评分（#588，页面显示「已评分」用）：
    * 已评分返回该条 Rating（含 raterId / rateeId，给页面只下发 score），
    * 未评分、Assignment 不存在、另一方评过而这方没评都返回 undefined。

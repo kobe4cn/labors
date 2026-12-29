@@ -1780,22 +1780,13 @@ export function commandsFor(
   async function withRequesterRatings(
     rows: VisibleOpenJobRow[],
   ): Promise<OpenJobWithRequesterRating[]> {
-    // 同一 Requester 名下的多张单只查一次评分：请求内的局部 Map 回填
-    // （多实例部署，Web 进程不存跨请求状态，不做模块级缓存）。
-    const summaries = new Map<
-      string,
-      { average: number | null; count: number }
-    >();
-    await Promise.all(
-      [...new Set(rows.map((row) => row.job.requesterId))].map(
-        async (requesterId) => {
-          summaries.set(
-            requesterId,
-            await marketplace.ratingSummaryFor(requesterId),
-          );
-        },
-      ),
-    );
+    // 本页 Requester 的评分一条批量查询（#3357，#3299）：传入行去重后
+    // 的 requesterId 一次 ratingSummariesFor，不再逐个 ratingSummaryFor
+    //（N+1，一页最多 30 条）。同一 Requester 名下的多张单共享一项；
+    // 多实例部署下仍不做跨请求缓存，每请求现查。
+    const summaries = await marketplace.ratingSummariesFor([
+      ...new Set(rows.map((row) => row.job.requesterId)),
+    ]);
     return rows.map((row) => {
       const { job, access } = row;
       // Map 按 jobs 的 requesterId 集合填满，必命中；回退值只是让类型
