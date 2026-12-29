@@ -106,7 +106,7 @@ test("详情页价格卡下有「Pay now」按钮：点进付款页（#1482）",
 
   const payButton = page.getByRole("link", { name: "Pay now" });
   await expect(payButton).toHaveCount(1);
-  // 非回跳打开（URL 不带 paid=1）：没有「正在确认付款」提示（#1874）。
+  // 非回跳打开（URL 不带 paid=1）：没有「付款确认中」提示（#1874）。
   await expect(page.getByRole("status")).toHaveCount(0);
   await expect(payButton).toHaveAttribute(
     "href",
@@ -171,10 +171,10 @@ test("open 的 Job：302 回详情页，看到可抢状态", async ({ page }) =>
 });
 
 // #1874：付款回跳（?paid=1）先到、webhook 后到。详情页发现付款还没确认
-// 时显示「正在确认付款」并收起 Pay now，浏览器端每 2 秒重取一次（最多
-// 15 次）；确认到账后不刷新页面直接看到新状态。webhook 用测试进程调真实
-// 的 confirmJobPayment 模拟（与 Stripe webhook 同一命令：pendingPayment +
-// 记录 pending → settleJobPayment 转 open）。
+// 时显示「付款确认中」（提示与状态签，#3406）并收起 Pay now，浏览器端
+// 每 2 秒重取一次（最多 15 次）；确认到账后不刷新页面直接看到新状态。
+// webhook 用测试进程调真实的 confirmJobPayment 模拟（与 Stripe webhook
+// 同一命令：pendingPayment + 记录 pending → settleJobPayment 转 open）。
 test("付款回跳先到、webhook 后到：详情页自动等结果，确认后免刷新看到新状态（#1874）", async ({ page }) => {
   const job = await seedAwaitingPaymentJob();
   await login(page, REQUESTER_PHONE, "/");
@@ -184,12 +184,18 @@ test("付款回跳先到、webhook 后到：详情页自动等结果，确认后
     `/requester/jobs/${job.id}?paid=1&redirect_status=succeeded&payment_intent=pi_e2e_pay_${job.id}`,
   );
 
-  // 回跳先到：付款还没确认——「正在确认付款」提示在（info 色调，
-  // role="status"），Pay now 收起。
+  // 回跳先到：付款还没确认——「付款确认中」提示在（info 色调，
+  // role="status"），标题旁状态签同换「Confirming payment」（#3406，
+  // 不再是「Awaiting payment」），Pay now 收起。
   const confirming = page.getByRole("status").filter({
-    hasText: "Confirming your payment",
+    hasText: "Confirming payment",
   });
   await expect(confirming).toHaveCount(1);
+  const confirmingBadge = page
+    .getByRole("heading", { level: 1 })
+    .getByText("Confirming payment", { exact: true });
+  await expect(confirmingBadge).toHaveCount(1);
+  await expect(confirmingBadge).toBeVisible();
   await expect(page.getByRole("link", { name: "Pay now" })).toHaveCount(0);
 
   // 两种宽度各截一张（1280 / 390，en）：这张提示是本票新增的页面变化。
@@ -209,11 +215,13 @@ test("付款回跳先到、webhook 后到：详情页自动等结果，确认后
 
   // 不刷新、不导航：轮询的 revalidate 自己把新状态带出来（Job 转 open，
   // 提示消失，Playwright 的自动重试覆盖 2 秒的轮询间隔）。
-  await expect(
-    page
-      .getByRole("heading", { level: 1 })
-      .getByText("Waiting for a worker", { exact: true }),
-  ).toBeVisible();
+  const waitingBadge = page
+    .getByRole("heading", { level: 1 })
+    .getByText("Waiting for a worker", { exact: true });
+  await expect(waitingBadge).toHaveCount(1);
+  await expect(waitingBadge).toBeVisible();
+  // 新状态签在且唯一之后再否定：确认中的状态签与提示都消失。
+  await expect(confirmingBadge).toHaveCount(0);
   await expect(confirming).toHaveCount(0);
   // 确认后也不该再有付款入口：open 单没有 Pay now。
   await expect(page.getByRole("link", { name: "Pay now" })).toHaveCount(0);

@@ -208,7 +208,7 @@ const DETAIL_BASE = {
   // app/core/job-view.ts 把它列为 restricted）。
   canHide: false,
   // #1874 loader 新增：付款回跳（URL 带 ?paid=1）且付款记录仍是 pending
-  // 时 true——轮询等 webhook 期间隐藏按钮、显示「正在确认付款」提示。
+  // 时 true——轮询等 webhook 期间隐藏按钮、显示「付款确认中」提示。
   awaitingPaymentConfirmation: false,
   // #2809 loader 新增：以 Organization 名义发布（publishedBy 有值）且
   // 状态 pendingPayment 时 true——平台对 Organization 绑定的付款方式
@@ -1170,31 +1170,41 @@ describe("/requester/jobs/:jobId 渲染：待付款 / 支付失败的单金额�
 
   // #1874：付款回跳的等待期间（awaitingPaymentConfirmation）不显示
   // Pay now——付款可能已在推进，再点会建新的 PaymentIntent；换成
-  // 「正在确认付款」提示（info，role="status"，整页只有这一个）。
-  it("en 待付款、付款回跳等待中：「Confirming your payment」提示存在且唯一，没有 Pay now 按钮", () => {
+  // 「付款确认中」提示（info，role="status"，整页只有这一个）。
+  // #3406：状态签同换「Confirming payment」，不再停在「Awaiting payment」。
+  it("en 待付款、付款回跳等待中：状态签与提示都是「Confirming payment」，没有 Pay now 按钮", () => {
     const html = renderDetail({
       ...PENDING,
       canPay: true,
       awaitingPaymentConfirmation: true,
     });
 
-    // 提示存在且唯一（#1101）：先断言 role="status" 的提示恰好一个、
-    // 标题正文各出现一次，再做按钮的否定断言。
+    // 状态签存在且唯一（#1101），按元素断言文字：不再是「Awaiting
+    // payment」（合计行仍是「Total due (awaiting payment)」，整页的
+    // 否定断言会空过，只按状态签元素断）。
+    const badge = badges(html);
+    expect(badge).toHaveLength(1);
+    expect(badgeText(badge[0]!)).toBe("Confirming payment");
+    // 提示存在且唯一：状态签与提示标题同文案，正好各一次（共 2），
+    // 再做按钮的否定断言。
     expect(html.match(/role="status"/g) ?? []).toHaveLength(1);
-    expect((html.match(/Confirming your payment/g) ?? []).length).toBe(1);
+    expect((html.match(/Confirming payment/g) ?? []).length).toBe(2);
     expect(html).toContain("updates automatically");
     expect(payLinks(html)).toHaveLength(0);
     expect(textsOf(html, "a")).not.toContain("Pay now");
   });
 
-  it("zh-CN 待付款、付款回跳等待中：提示是「正在确认付款」，没有「去付款」按钮", () => {
+  it("zh-CN 待付款、付款回跳等待中：状态签与提示都是「付款确认中」，没有「去付款」按钮", () => {
     const html = renderDetail(
       { ...PENDING, canPay: true, awaitingPaymentConfirmation: true },
       "zh-CN",
     );
 
+    const badge = badges(html);
+    expect(badge).toHaveLength(1);
+    expect(badgeText(badge[0]!)).toBe("付款确认中");
     expect(html.match(/role="status"/g) ?? []).toHaveLength(1);
-    expect((html.match(/正在确认付款/g) ?? []).length).toBe(1);
+    expect((html.match(/付款确认中/g) ?? []).length).toBe(2);
     expect(html).toContain("无需手动刷新");
     expect(payLinks(html)).toHaveLength(0);
     expect(textsOf(html, "a")).not.toContain("去付款");
@@ -1273,7 +1283,7 @@ describe("/requester/jobs/:jobId 渲染：待付款 / 支付失败的单金额�
     const html = renderDetail({ ...PENDING, canPay: true });
 
     expect(html.match(/role="status"/g) ?? []).toHaveLength(0);
-    expect(html).not.toContain("Confirming your payment");
+    expect(html).not.toContain("Confirming payment");
     expect(payLinks(html)).toHaveLength(1);
   });
 

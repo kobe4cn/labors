@@ -4094,6 +4094,97 @@ test.describe.serial("主链路", () => {
     await cancelE2eJob(demoOrg.id, orgJob.id);
   });
 
+  // #3406（票面 Browser check）：个人待付款单付款成功回跳（?paid=1）、
+  // webhook 还没到时，标题旁状态签与提示条都是「Confirming payment」，
+  // 没有 Pay now；不刷新页面，webhook 到账后轮询把状态签换成「Waiting
+  // for a worker」、提示消失。不带 ?paid=1 打开同一张待付款单仍是
+  // 「Awaiting payment」和 Pay now。e2e 没有支付网关：单由
+  // saveJobAwaitingPayment 直接落成 pendingPayment，webhook 用测试进程直调
+  // confirmJobPayment 代替（同上面 #2809 的写法）。
+  test("详情页：付款回跳后状态签与提示显示「Confirming payment」，到账后免刷新变「Waiting for a worker」（#3406）", async () => {
+    const page = requesterPage!;
+    const preset = PRESET_CATEGORIES.find((c) => c.id === "general-repair");
+    if (!preset) {
+      throw new Error("PRESET_CATEGORIES 里没有 general-repair");
+    }
+    const start = new Date(Date.now() + 24 * 60 * 60 * 1000);
+    const title = "E2E payment return confirming job";
+    const job = await repo.saveJobAwaitingPayment(
+      {
+        requesterId: "requester-1",
+        title,
+        description: { text: "Awaiting payment.", lang: "en" },
+        price: assertCents(12_000),
+        timeWindow: {
+          start,
+          end: new Date(start.getTime() + 2 * 60 * 60 * 1000),
+        },
+        status: "open",
+        publishedAt: new Date(),
+        category: snapshotOf(preset),
+      },
+      { price: assertCents(12_000), fee: assertCents(600) },
+    );
+    const intentId = `pi_e2e_3406_${job.id}`;
+    await repo.setJobPaymentIntent(job.id, intentId);
+    const heading = page.getByRole("heading", { level: 1 });
+
+    // 不带 ?paid=1：状态签「Awaiting payment」，有 Pay now，没有确认中提示。
+    await page.goto(`/requester/jobs/${job.id}`);
+    await expect(heading).toContainText(title);
+    const awaitingBadge = heading.getByText("Awaiting payment", {
+      exact: true,
+    });
+    await expect(awaitingBadge).toHaveCount(1);
+    await expect(awaitingBadge).toBeVisible();
+    await expect(page.getByRole("link", { name: "Pay now" })).toHaveAttribute(
+      "href",
+      `/requester/jobs/${job.id}/pay`,
+    );
+    await expect(
+      page.getByRole("status").filter({ hasText: "Confirming payment" }),
+    ).toHaveCount(0);
+
+    // 付款回跳先到（付款记录 pending）：状态签与提示条都是「Confirming
+    // payment」，Pay now 收起。
+    await page.goto(`/requester/jobs/${job.id}?paid=1`);
+    const confirmingBadge = heading.getByText("Confirming payment", {
+      exact: true,
+    });
+    await expect(confirmingBadge).toHaveCount(1);
+    await expect(confirmingBadge).toBeVisible();
+    const confirmingNotice = page
+      .getByRole("status")
+      .filter({ hasText: "Confirming payment" });
+    await expect(confirmingNotice).toHaveCount(1);
+    await expect(confirmingNotice).toBeVisible();
+    await expect(page.getByRole("link", { name: "Pay now" })).toHaveCount(0);
+    await expect(awaitingBadge).toHaveCount(0);
+
+    // 不刷新：页面里留个标记，状态推进后标记还在就说明没有整页重载。
+    await page.evaluate(() => {
+      (window as unknown as { __e2e3406?: boolean }).__e2e3406 = true;
+    });
+    await marketplace().confirmJobPayment(job.id, intentId);
+    const waitingBadge = heading.getByText("Waiting for a worker", {
+      exact: true,
+    });
+    await expect(waitingBadge).toHaveCount(1);
+    await expect(waitingBadge).toBeVisible();
+    // 新状态签在且唯一之后再否定：确认中的状态签与提示都消失。
+    await expect(confirmingBadge).toHaveCount(0);
+    await expect(confirmingNotice).toHaveCount(0);
+    await expect(page.getByRole("link", { name: "Pay now" })).toHaveCount(0);
+    expect(
+      await page.evaluate(
+        () => (window as unknown as { __e2e3406?: boolean }).__e2e3406,
+      ),
+    ).toBe(true);
+
+    // 收尾：单已转 open，取消掉，不留在 Worker 的可抢列表里。
+    await cancelE2eJob("requester-1", job.id);
+  });
+
   // #506：zh-CN 的金额与时间窗口按新西兰格式显示——年月日、24 小时制
   // 补零、紧凑范围符，金额 NZ$ 前缀两位小数。夹具的时间窗口是相对时间，
   // 断言格式而非具体值。断言完切回英文，不把语言偏好漏给后面的步骤
