@@ -10961,6 +10961,55 @@ describe("/requester/jobs/:jobId action：取消在并发中落败（CAN-024、P
     }
   });
 
+  it("重新放出后又被他人再抢单时取消：取消落败时重读当前 Assignment 已换人 → 409 cancelStale，Job 仍 grabbed、价格不变、账本与网关不动（#3317）", async () => {
+    const { requesterJobDetail, marketplace, job, cookie } =
+      await noShowJudgedJob();
+    const ledgerBefore = (await jobLedger(job.id)).length;
+    const refundSpy = vi
+      .spyOn(workerRouteState.gateway!, "refund")
+      .mockResolvedValue({
+        reference: "re_not_called",
+        status: "succeeded",
+        createdAt: new Date("2027-01-11T21:00:00Z"),
+      });
+    const repo = workerRouteState.repo!;
+    // 并发注入在 Core 的写库方法里：先还原原方法，再让并发「重新放出 +
+    // worker-2 再抢单」先赢（Job grabbed → open → grabbed、价格不变、
+    // 当前 Assignment 换人），最后用旧前置条件（Job 还是 grabbed）调原
+    // 方法 → #2657 的仓储条件（同一 Job 上有更新的未放弃 Assignment）拒
+    // 写 → Core 抛 concurrent state change。重读时 Job 状态与价格都和
+    // 提交时相同，只比这两样区分不出，会把落败当真正的下游故障抛 500。
+    const original = repo.transitionAssignmentAndJobWithEntries.bind(repo);
+    repo.transitionAssignmentAndJobWithEntries = async (
+      ...args: Parameters<typeof original>
+    ) => {
+      repo.transitionAssignmentAndJobWithEntries = original;
+      await marketplace.reopenAfterNoShow("requester-1", job.id);
+      await marketplace.grab("worker-2", job.id);
+      return original(...args);
+    };
+    try {
+      const latest = await expectCancelStale(
+        () =>
+          requesterJobDetail.action(
+            formActionArgs(
+              job.id,
+              { intent: "cancel", cancelPhase: "withdrawn" },
+              { Cookie: cookie },
+            ),
+          ),
+        job.id,
+        ledgerBefore,
+        refundSpy,
+      );
+      // Job 是并发方「再抢单」写回的 grabbed、价格不变。
+      expect(latest.status).toBe("grabbed");
+      expect(latest.price).toBe(job.price);
+    } finally {
+      repo.transitionAssignmentAndJobWithEntries = original;
+    }
+  });
+
   it("open 单取消与降价并发：取消落败时重读价格已变 → 409 cancelStale，价格变 100.00、账本与网关不动（PCH-018）", async () => {
     const { requesterJobDetail, commitLogin, marketplace } = await loadRoutes();
     const job = await publishMyJob(marketplace);

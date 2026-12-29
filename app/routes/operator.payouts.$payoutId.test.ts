@@ -1819,7 +1819,7 @@ describe("/operator/payouts/:payoutId 全批登记：财务登记成功", () => 
     expect(await lineStatusesOf(payoutId)).toEqual(["failed", "failed", "failed"]);
   });
 
-  it("全部登记过再全批一次：登记 0 行、跳过 3 行，不报错，批次行、账本分录、登记记录都不变", async () => {
+  it("全部登记过再全批一次：登记 0 行、跳过 3 行 → 409 batchAlreadyRecorded，批次行、账本分录、登记记录都不变", async () => {
     const { cookie, payoutId, batchPage } = await seedThreeLineBatch();
     const submit = (intent: BatchIntent) =>
       recordArgs(payoutId, { Cookie: cookie }, { body: batchForm(intent) });
@@ -1832,9 +1832,11 @@ describe("/operator/payouts/:payoutId 全批登记：财务登记成功", () => 
 
     const call = await callRecord(submit("batch-paid"));
 
+    // 一行都没登记、全部跳过：并发落败（整批已被他人登记），不再回
+    // 200 + batchResult，让页面显示「已被他人登记」的固定提示（#3317）。
     expect(call).toEqual({
-      status: 200,
-      data: { batchResult: { recorded: 0, skipped: 3 } },
+      status: 409,
+      data: { error: "batchAlreadyRecorded" },
     });
     expect(await payoutSnapshot()).toBe(settled);
     expect(await lineStatusesOf(payoutId)).toEqual(["paid", "paid", "paid"]);

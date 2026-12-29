@@ -432,7 +432,13 @@ type DetailActionData =
   | { conflict: true }
   | {
       conflict: true;
-      intent: "changePrice" | "cancel" | "hide" | "rate" | "escalate";
+      intent:
+        | "changePrice"
+        | "cancel"
+        | "cancelStale"
+        | "hide"
+        | "rate"
+        | "escalate";
     }
   | {
       conflict: true;
@@ -5463,6 +5469,35 @@ describe("/requester/jobs/:jobId 渲染：裁决状态卡（#824，en）", () =>
     );
     expect(html).not.toContain("can&#x27;t be changed or cancelled here");
   });
+
+  it.each([
+    {
+      label: "en",
+      lang: "en" as Lang,
+      text: "The job's status or price has changed since you opened this page, so the amounts may be different. Check the updated amounts and confirm again.",
+    },
+    {
+      label: "zh-CN",
+      lang: "zh-CN" as Lang,
+      text: "打开页面后工单的状态或价格有变化，取消的金额可能不同。请查看更新后的金额再确认。",
+    },
+  ])(
+    "$label 取消撞上页面过期（409 conflict + intent=cancelStale）：alert 是 cancelJob.stale 的文案（#3317 重新放出后再抢单同用这条提示）",
+    ({ lang, text }) => {
+      const html = renderDetail(
+        { ...DETAIL, status: "grabbed", canCancel: true },
+        lang,
+        { conflict: true, intent: "cancelStale" },
+      );
+
+      // 页面先有 alert（目标存在且唯一），再断言恰好是 cancelJob.stale
+      // 那条（不落到通用的 editConflict）。
+      expect(alertTexts(html)).toContain(text);
+      expect(alertTexts(html)).not.toContain(
+        "This job's status has changed, so it can't be changed or cancelled here. Refresh to see the latest status.",
+      );
+    },
+  );
 });
 
 describe("/requester/jobs/:jobId 渲染：裁决状态卡（#824，zh-CN）", () => {
