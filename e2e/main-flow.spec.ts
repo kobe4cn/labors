@@ -15582,6 +15582,16 @@ test.describe.serial("主链路", () => {
         has: page.getByRole("link", { name: title, exact: true }),
       });
       await expect(row.getByText("Expired", { exact: true })).toBeVisible();
+
+      // #3348 浏览器验收沉淀：点开后回到通知页，这一条已变为已读
+      //（按钮不再带 data-unread）。
+      await page.goto("/requester/notifications");
+      const notice = page
+        .locator("main li")
+        .filter({ hasText: en })
+        .getByRole("button");
+      await expect(notice).toBeVisible();
+      await expect(notice).not.toHaveAttribute("data-unread", "true");
     } finally {
       await pool.query(
         `update notifications set read_at = now() where id = any($1) and read_at is null`,
