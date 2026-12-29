@@ -33295,6 +33295,39 @@ test.describe.serial("主链路", () => {
     await expect(statusOf("Guarantee payout")).toHaveText("Refund failed");
     expect(await ledgerTotalsRowCents(totals, "Refunded to requester")).toBe(0);
     expect(await ledgerTotalsRowCents(totals, "Refund failed")).toBe(5000);
+
+    // 3. #3403（请求级检查）：对账页 loader 按赔付分录的 jobId 批量查网关
+    //    退款结果与线下转账，把状态回调传给 reconcile 分出两列；本票页面
+    //    仍只显示原合计（两列由 #3404 接上）。库里此刻有新格式、退款
+    //    failed（一笔已登记线下转账、一笔未登记）的赔付分录，页面照常
+    //    200、Guarantee 组不标红、「Paid to requesters」仍等于库里
+    //    GUARANTEE → REQUESTER:* 合计（e2e 共用一个库，按库里实际分录算）。
+    const reconResponse = await finance.goto("/operator/reconciliation");
+    expect(reconResponse?.status()).toBe(200);
+    await expect(
+      finance.getByRole("heading", { level: 1, name: "Reconciliation" }),
+    ).toBeVisible();
+    const paidToRequesters = (await repo.listLedgerEntries())
+      .filter(
+        (entry) =>
+          entry.from === "GUARANTEE" && entry.to.startsWith("REQUESTER:"),
+      )
+      .reduce((sum, entry) => sum + entry.amount, 0);
+    const guaranteeCard = finance.locator("main div.rounded-card").filter({
+      has: finance.getByRole("heading", {
+        level: 2,
+        name: "Guarantee",
+        exact: true,
+      }),
+    });
+    await expect(guaranteeCard).toHaveCount(1);
+    await expect(guaranteeCard).not.toHaveClass(/border-destructive/);
+    const paidRow = guaranteeCard.locator("dl:not(ul.md\\:hidden dl)");
+    await expect(paidRow).toHaveCount(1);
+    await expect(paidRow.locator("dt")).toHaveText("Paid to requesters");
+    await expect(paidRow.locator("dd")).toHaveText(
+      formatNzd(paidToRequesters, "en"),
+    );
   });
 
   // #3104：Credential Types 新建 / 停用 / 启用、Open Phases 两种保存、
