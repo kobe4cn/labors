@@ -20157,6 +20157,10 @@ describe("confirmJobPayment / failJobPayment：幂等结算与支付失败通知
       { userId: "creator", event: { kind: "jobPaymentFailed", jobId: job.id } },
       { userId: "m1", event: { kind: "jobPaymentFailed", jobId: job.id } },
     ]);
+
+    // 重放（webhook 重投 / 对账再跑）：状态没再转移，三人都不重复收
+    await marketplace.failJobPayment(job.id);
+    expect(notifier.items).toHaveLength(3);
   });
 
   it("企业单支付失败、发单人本人是管理员：只收一条 jobPaymentFailed，不重复（#3428）", async () => {
@@ -23830,6 +23834,10 @@ describe("confirm / fail 核对 paymentIntentId，乱序时 paymentFailed 转回
       { userId: "m1", event: { kind: "jobPaymentFailed", jobId: job.id } },
       { userId: "m1", event: { kind: "jobPaymentSucceeded", jobId: job.id } },
     ]);
+
+    // succeeded 重放：已是 open，recover 不再生效，不重复补发
+    await marketplace.confirmJobPayment(job.id, "pi_859_org_recover");
+    expect(notifier.items).toHaveLength(6);
   });
 
   it("通知发送失败不拖垮恢复：Job 照常转 open、账本照记，只记一条日志（kind、jobId 与错误名）", async () => {
