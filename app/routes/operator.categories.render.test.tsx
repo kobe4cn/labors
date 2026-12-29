@@ -2,7 +2,8 @@
 // /operator/categories/<id>；#3028：跟随全局的 Service Fee 显示
 // 「跟随全局（当前 …）」；#3046：Payment Fee 列按三种覆盖模式显示；
 // #3383：跟随全局在单元格里只显示短文案「Global · …」，整句放 title，
-// Completion evidence 用短标签）。写法照 app/routes/requester.jobs.render.test.tsx
+// Completion evidence 用短标签；#3480：服务费「不收」单独设置 0/0 显示
+// 「不收」）。写法照 app/routes/requester.jobs.render.test.tsx
 //（createRoutesStub + hydrationData）；repository.server 顶层不建连接池，
 // 组件渲染不碰库，无需 mock。
 import { renderToStaticMarkup } from "react-dom/server";
@@ -15,7 +16,10 @@ import type { Lang } from "../i18n";
 // 与 operator.categories.tsx loader 下发的行结构一致（展示串已拼好）。
 // 支付手续费列（#3046）三种模式各一行：plumbing 跟随全局、delivery 自定义
 //（paymentFeeMode custom，Service Fee 仍单独设置——#3028 块对这行做的
-// 整行否定断言才能继续成立）、gasfitting 关闭。
+// 整行否定断言才能继续成立）、gasfitting 关闭。服务费列（#3480）另加
+// painting：单独设置 0/0、无跟随标记（serviceFeeOff true），其余三行都是
+// serviceFeeOff false——「按值渲染」的旧写法会把 painting 显示成
+// 0% + NZ$0.00，在这里变红。
 const ROWS = [
   {
     id: "plumbing",
@@ -26,6 +30,7 @@ const ROWS = [
     warrantyDays: 90,
     serviceFee: "5% + NZ$0.00",
     feeFollowsGlobal: true,
+    serviceFeeOff: false,
     paymentFee: "2.7% + NZ$0.30",
     paymentFeeMode: "global",
     evidenceType: "Before / after photos",
@@ -42,6 +47,7 @@ const ROWS = [
     warrantyDays: 0,
     serviceFee: "6% + NZ$0.00",
     feeFollowsGlobal: false,
+    serviceFeeOff: false,
     paymentFee: "3% + NZ$0.50",
     paymentFeeMode: "custom",
     evidenceType: "Pickup + delivery photos",
@@ -58,8 +64,26 @@ const ROWS = [
     warrantyDays: 90,
     serviceFee: "5% + NZ$0.00",
     feeFollowsGlobal: true,
+    serviceFeeOff: false,
     paymentFee: "0% + NZ$0.00",
     paymentFeeMode: "off",
+    evidenceType: "Before / after photos",
+    evidenceShort: "Before / after",
+    priceGuide: "—",
+    status: "Active",
+  },
+  {
+    id: "painting",
+    sortOrder: 9,
+    name: "Painting",
+    callOutFee: "NZ$50.00",
+    minPhotos: 2,
+    warrantyDays: 90,
+    serviceFee: "0% + NZ$0.00",
+    feeFollowsGlobal: false,
+    serviceFeeOff: true,
+    paymentFee: "2.7% + NZ$0.30",
+    paymentFeeMode: "global",
     evidenceType: "Before / after photos",
     evidenceShort: "Before / after",
     priceGuide: "—",
@@ -232,6 +256,26 @@ describe("Category 列表页：编辑链接（#180）", () => {
       );
       expect(cellInner(html, "delivery", 4)).toBe(
         '<span class="whitespace-nowrap">6% + NZ$0.00</span>',
+      );
+    });
+
+    // 「不收」（#3480）：单独设置 0/0（serviceFeeOff）显示「不收」，不是
+    // 0% + NZ$0.00，也没有跟随标签；文案用 feeMode.off（中英一致是
+    // 「Not charged」/「不收」），不是支付手续费列的
+    // notCharged（「不收（平台承担）」）。
+    it("en：「不收」的行显示 Not charged，不显示 0% + NZ$0.00（#3480）", () => {
+      const html = renderCategories(ROWS);
+
+      expect(cellInner(html, "painting", 4)).toBe(
+        '<span class="whitespace-nowrap">Not charged</span>',
+      );
+    });
+
+    it("zh-CN：「不收」的行显示「不收」（#3480），与支付手续费列的「不收（平台承担）」不同文案", () => {
+      const html = renderCategories(ROWS, "zh-CN");
+
+      expect(cellInner(html, "painting", 4)).toBe(
+        '<span class="whitespace-nowrap">不收</span>',
       );
     });
   });

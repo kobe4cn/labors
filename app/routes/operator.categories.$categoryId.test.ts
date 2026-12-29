@@ -1767,6 +1767,74 @@ describe("/operator/categories/:categoryId 费率修改记录（#3054）", () =>
     expect(earliest!.change).toBe("Follows global → Custom: 3% + NZ$0.50");
   });
 
+  // 「不收」在记录里的显示（#3480）：服务费 custom 0/0 是 #3426 方案 A
+  // 的存储形态，展示端判出「不收」——不能显示成「自定义 0% + NZ$0.00」；
+  // 表只追加，#3478 之后已有的 custom 0/0 旧行同样按值判出。
+  it("财务把服务费改成「不收」：记录显示 Follows global → Not charged，不是 Custom: 0% + NZ$0.00", async () => {
+    const { route, commitLogin } = await loadRoute();
+    const cookie = await loginOperator(commitLogin, "finance");
+
+    const response = (await route.action(
+      actionArgs("plumbing", editForm({ feeMode: "off" }), { Cookie: cookie }),
+    )) as Response;
+    expect(response.status).toBe(302);
+
+    const data = (await route.loader(
+      loaderArgs("plumbing", { Cookie: cookie }),
+    )) as {
+      feeChanges: Array<{ field: string; change: string }>;
+    };
+    expect(data.feeChanges).toHaveLength(1);
+    expect(data.feeChanges[0]!.field).toBe("Service Fee");
+    expect(data.feeChanges[0]!.change).toBe("Follows global → Not charged");
+  });
+
+  it("zh-CN 界面：服务费改成「不收」的记录显示「跟随全局 → 不收」", async () => {
+    const { route, commitLogin } = await loadRoute();
+    const cookie = await loginOperator(commitLogin, "finance");
+
+    const response = (await route.action(
+      actionArgs("plumbing", editForm({ feeMode: "off" }), { Cookie: cookie }),
+    )) as Response;
+    expect(response.status).toBe(302);
+
+    const data = (await route.loader(
+      loaderArgs("plumbing", {
+        Cookie: `${cookie}; ${await serializeLangCookie("zh-CN")}`,
+      }),
+    )) as { feeChanges: Array<{ field: string; change: string }> };
+    expect(data.feeChanges[0]!.field).toBe("平台服务费");
+    expect(data.feeChanges[0]!.change).toBe("跟随全局 → 不收");
+  });
+
+  it("支付手续费 custom 0/0 的记录不受影响：仍显示 Custom: 0% + NZ$0.00（off 文案只归平台承担）", async () => {
+    const { route, commitLogin } = await loadRoute();
+    const cookie = await loginOperator(commitLogin, "finance");
+
+    const response = (await route.action(
+      actionArgs(
+        "plumbing",
+        editForm({
+          feeMode: "global",
+          paymentFeeMode: "custom",
+          paymentFeePercent: "0",
+          paymentFeeFixed: "0",
+        }),
+        { Cookie: cookie },
+      ),
+    )) as Response;
+    expect(response.status).toBe(302);
+
+    const data = (await route.loader(
+      loaderArgs("plumbing", { Cookie: cookie }),
+    )) as { feeChanges: Array<{ field: string; change: string }> };
+    expect(data.feeChanges).toHaveLength(1);
+    expect(data.feeChanges[0]!.field).toBe("Payment Fee");
+    expect(data.feeChanges[0]!.change).toBe(
+      "Follows global → Custom: 0% + NZ$0.00",
+    );
+  });
+
   it("财务 loader 无记录：feeChanges 是空数组（页面据此显示空态）", async () => {
     const { route, commitLogin } = await loadRoute();
     const cookie = await loginOperator(commitLogin, "finance");

@@ -94,10 +94,11 @@ describe("/operator/categories/new 渲染：actionData 防御（#226）", () => 
   });
 });
 
-// Service Fee 区块（#2937，ADR 0033 第 7 条）：财务单选「跟随全局 /
-// 单独设置」，新建默认跟随全局，选单独设置才显示两个输入框；普通运营
-// 只有只读文案（新建的一律跟随全局），区块里没有输入框。断言按元素取。
-describe("/operator/categories/new 渲染：Service Fee 区块（#2937）", () => {
+// Service Fee 区块（#2937，ADR 0033 第 7 条；#3480 起 #3426 三档）：财务
+// 单选「跟随全局 / 自定义 / 不收」，新建默认跟随全局，选自定义才显示两个
+// 输入框（off 没有输入框也没有全局提示）；普通运营只有只读文案（新建的
+// 一律跟随全局），区块里没有输入框。断言按元素取。
+describe("/operator/categories/new 渲染：Service Fee 区块（#2937 / #3480）", () => {
   function inputsByName(html: string, name: string): string[] {
     return html.match(new RegExp(`<input[^>]*name="${name}"[^>]*>`, "g")) ?? [];
   }
@@ -126,19 +127,23 @@ describe("/operator/categories/new 渲染：Service Fee 区块（#2937）", () =
     expect(inputsByName(html, "feeFixed")).toHaveLength(0);
   });
 
-  // 财务：global 单选默认选中（新建一律默认跟随全局）、不渲染输入框、
-  // 提示当前全局费率；custom 单选在（选它才出现输入框，交互由 e2e 走）。
-  it("财务：单选默认「跟随全局」，无费率输入框，提示当前全局费率", () => {
+  // 财务：三个单选在，global 默认选中（新建一律默认跟随全局）、不渲染
+  // 输入框、提示当前全局费率；custom / off 未选中（选 custom 才出现输入
+  // 框，交互由 e2e 走）。
+  it("财务：三个单选（global / custom / off），默认「跟随全局」，无费率输入框，提示当前全局费率", () => {
     const html = renderNewPageAsFinance();
 
     const radios = inputsByName(html, "feeMode");
-    expect(radios).toHaveLength(2);
+    expect(radios).toHaveLength(3);
     const global = radios.find((radio) => radio.includes('value="global"'));
     const custom = radios.find((radio) => radio.includes('value="custom"'));
+    const off = radios.find((radio) => radio.includes('value="off"'));
     expect(global).toBeDefined();
     expect(custom).toBeDefined();
+    expect(off).toBeDefined();
     expect(global).toContain("checked");
     expect(custom).not.toContain("checked");
+    expect(off).not.toContain("checked");
 
     expect(inputsByName(html, "feePercent")).toHaveLength(0);
     expect(inputsByName(html, "feeFixed")).toHaveLength(0);
