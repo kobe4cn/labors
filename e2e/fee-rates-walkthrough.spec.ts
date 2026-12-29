@@ -27,12 +27,11 @@
 // 超时 Playwright 会重启 worker、对同一个共享库重跑，直接插会撞 users
 // 手机号唯一约束）。
 //
-// 排期只追加且不进 run.ts 开跑前的整表清空（只留 initial）：本文件按字母
-// 序排在 fee-rates-scenario 之后、main-flow 与
-// requester-post-job-fee-rates 之前（main-flow 断言过
-// "No scheduled changes."），afterAll 的 finally 里把本票追加的排期行删掉
-//（只留迁移的 initial）、发布的三张 Job 补到账确认转 open 再取消，不
-// 污染后面依赖全局费率的 spec。helper 不从别的 spec import：导入
+// 排期只追加且不进 run.ts 开跑前的整表清空（只留 initial）：afterAll 的
+// finally 里把本票追加的排期行删掉（只留迁移的 initial）、发布的三张 Job
+// 补到账确认转 open 再取消，所以无论和别的 spec 谁先谁后，后跑的 spec
+// 看到的都是初始费率（main-flow 断言过 "No scheduled changes."）；片内
+// workers: 1 串行（playwright.config.ts）。helper 不从别的 spec import：导入
 // .spec.ts 会把那边的用例一起注册（见 fee-rates-scenario 文件头），下面
 // 的 helper 都是从那里抄来的。
 import { expect, test, type BrowserContext, type Locator, type Page } from "@playwright/test";
