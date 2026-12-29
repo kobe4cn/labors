@@ -44,6 +44,11 @@ export default {
   "operator.jobDetail.events.event.grab": "Grab",
   "operator.jobDetail.events.event.checkIn": "Checked in",
   "operator.jobDetail.events.event.evidence": "Completion evidence submitted",
+  // Same Assignment submitted more than once (resubmission after rework,
+  // #3422): the nth submission is numbered; a single submission uses the
+  // unnumbered key above. Numbered per Assignment, not per Job.
+  "operator.jobDetail.events.event.evidenceNumbered":
+    "Completion evidence submitted (#{n})",
   // Rejection and acceptance events (#3023, UAT R5-03): GLOSSARY uses
   // "Rework" for 打回; the manual/auto split is a detail on the Accepted
   // row, not a separate kind.
@@ -123,6 +128,10 @@ export default {
   "operator.jobDetail.events.cancel.refundFailed": "Refund failed {amount}",
   "operator.jobDetail.events.cancel.refundProcessing":
     "Refund processing {amount}",
+  // Refunded segment for mixed states (#3422): "Refunded X · processing Y"
+  // etc. — every non-zero amount stays visible, same word order as
+  // refundPartial below.
+  "operator.jobDetail.events.cancel.refundRefunded": "{amount} refunded",
   "operator.jobDetail.events.cancel.refundPartial":
     "{refunded} refunded · {failed} refund failed",
   "operator.jobDetail.events.cancel.refundPartialProcessing":
