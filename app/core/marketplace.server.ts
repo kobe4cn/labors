@@ -62,6 +62,7 @@ import { getServerSmsSender } from "../sms/sms-sender.server";
 import type { Notifier, PaymentGateway } from "./ports";
 import { FakePaymentGateway } from "./fakes";
 import { withInstantPayment } from "./fakes/instant-payment";
+import { withCreateIntentRetry } from "./payment-retry";
 import { createDisputes, type Disputes, type DisputeStore } from "./dispute";
 import type { IdentityVerificationStore } from "./identity-verification";
 import { identityPhotoPurgeRule } from "./identity-photo-purge";
@@ -158,12 +159,17 @@ function buildServerPaymentGateway(): PaymentGateway {
   // #1451：读法和启动判定一致——先去首尾空白、空串当没配，所以启动放行
   // 的值在这里不会抛错。不合规的值照样抛错、不建网关：带密钥的请求不能
   // 发到没校验过的地址。
-  return createStripeGateway(secretKey, {
-    apiBase: parseApiBaseUrl(
-      "STRIPE_API_BASE",
-      readStripeEnv("STRIPE_API_BASE"),
-    ),
-  });
+  // #3414：SDK 不按 429 状态码重试，真实网关包上限流退避（同一幂等键）。
+  // payment-intent-replay 等规则走的也是这个单例，顺带受益。假网关分支
+  // 不包：dev / e2e 复现不了 429，测试用 failNextPaymentIntents 直接控制。
+  return withCreateIntentRetry(
+    createStripeGateway(secretKey, {
+      apiBase: parseApiBaseUrl(
+        "STRIPE_API_BASE",
+        readStripeEnv("STRIPE_API_BASE"),
+      ),
+    }),
+  );
 }
 
 /** marketplace 与 warrantyClaims 共用同一份时钟（读系统时间）。 */

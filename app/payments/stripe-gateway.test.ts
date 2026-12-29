@@ -436,6 +436,33 @@ describe("createStripeGateway（不需要密钥的行为）", () => {
       await expect(chargeOffline(gateway)).rejects.toThrow(/network error/);
     });
 
+    it("限流 StripeRateLimitError 归一成端口的 GatewayRateLimitedError（#3414）", async () => {
+      stubCreate(
+        new Stripe.errors.StripeRateLimitError({
+          message: "Too many requests.",
+        }),
+      );
+      const gateway = createStripeGateway("sk_test_构造不调用 API");
+
+      await expect(chargeOffline(gateway)).rejects.toMatchObject({
+        name: "GatewayRateLimitedError",
+      });
+    });
+
+    it("rawType 是 rate_limit_error 但不是 StripeRateLimitError 子类：同样归一（#3414）", async () => {
+      stubCreate(
+        new Stripe.errors.StripeAPIError({
+          message: "Too many requests.",
+          type: "rate_limit_error",
+        }),
+      );
+      const gateway = createStripeGateway("sk_test_构造不调用 API");
+
+      await expect(chargeOffline(gateway)).rejects.toMatchObject({
+        name: "GatewayRateLimitedError",
+      });
+    });
+
     it("非卡错误即使带 PaymentIntent 也照旧抛（如 StripeInvalidRequestError）", async () => {
       const error = new Stripe.errors.StripeInvalidRequestError({
         message: "Invalid request.",

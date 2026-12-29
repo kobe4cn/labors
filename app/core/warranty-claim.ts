@@ -22,7 +22,7 @@ import { DisputeSelfConfirmationError } from "./dispute";
 import { validateDisputeStatement } from "./dispute";
 import type { LedgerEntry, NewLedgerEntry } from "./ledger";
 import { isPlausibleId } from "./ids";
-import type { Cents } from "./money";
+import { assertCents, type Cents } from "./money";
 import { isNzPublicHoliday } from "./nz-public-holidays";
 import { putPhoto, type PhotoUpload } from "./marketplace/context";
 import { recipientsFor } from "./marketplace/shared";
@@ -1397,6 +1397,11 @@ export class InMemoryWarrantyClaimStore implements WarrantyClaimStore {
     ) {
       throw new GuaranteeAmountError(
         `job ${cap.jobId} already paid ${paidSoFar} cents; this payout would exceed the per-job cap ${cap.limit}`,
+        Math.max(
+          0,
+          cap.limit -
+            (paidSoFar + activeRepairFeesForJob(this.repairs, cap.jobId)),
+        ),
       );
     }
     dispute.verdictKind = verdict.kind;
@@ -2475,18 +2480,22 @@ export function createWarrantyClaims(deps: WarrantyClaimsDeps): WarrantyClaims {
         throw new WarrantyDisputeVerdictStateError(claimId, "already submitted");
       }
       // 校验全部完成后才写库（金额非法 / 超上限不留任何裁决）：refund
-      // 的金额上限与 Guarantee 退款同一算法（jobCapFor）；reject 不许带
-      // 金额——amount_cents 只在 refund 时有值，带了的输入直接拒。
-      // 单次上限在这里判（parseGuaranteeAmount），累计上限随 cap 交给
-      // store 的原子写入判（WAR-015：提交时按当前占用预判，超出抛
-      // GuaranteeAmountError，路由回 400 金额错误，不再等财务确认才
-      // 409；确认时的累计检查保留——提交与确认之间仍可能有返修费被
-      // 指派，ADR 0005）。
+      // 的金额只在这里做格式与 > 0 的快速校验（parseGuaranteeAmount，
+      // 上限放开到最大安全整数——#3320：单次超上限与累计超额都走 store
+      // 带剩余额度的同一个错误，路由才能把具体剩余金额显示在报错里）；
+      // reject 不许带金额——amount_cents 只在 refund 时有值，带了的输入
+      // 直接拒。累计上限随 cap 交给 store 的原子写入判（WAR-015：提交
+      // 时按当前占用预判，超出抛带 remainingCents 的 GuaranteeAmountError，
+      // 路由回 400 金额错误，不再等财务确认才 409；确认时的累计检查
+      // 保留——提交与确认之间仍可能有返修费被指派，ADR 0005）。
       let amountCents: Cents | undefined;
       let cap: GuaranteeCap | undefined;
       if (input.kind === "refund") {
         const limit = await jobCapFor(claim);
-        amountCents = parseGuaranteeAmount(input.amount, limit);
+        amountCents = parseGuaranteeAmount(
+          input.amount,
+          assertCents(Number.MAX_SAFE_INTEGER),
+        );
         cap = { jobId: claim.jobId, limit };
       } else if (input.amount !== undefined) {
         throw new GuaranteeAmountError(

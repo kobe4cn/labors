@@ -46,6 +46,9 @@ const zhCN: Record<keyof typeof enOperatorJobDetail, string> = {
   "operator.jobDetail.events.event.grab": "抢单",
   "operator.jobDetail.events.event.checkIn": "到场签到",
   "operator.jobDetail.events.event.evidence": "提交完工凭证",
+  // 同一 Assignment 多次提交（打回后重交，#3422）：第 n 次带序号，只提交
+  // 一次用上面不带序号的键。序号按 Assignment 编，不按整张工单编。
+  "operator.jobDetail.events.event.evidenceNumbered": "提交完工凭证（第 {n} 次）",
   // 打回与验收事件（R5-03，#3023）：打回按术语表译「打回」（Rework 指返工
   // 那一轮施工）；手动 / 自动是验收行的详情标注，不另立一种事件。
   "operator.jobDetail.events.event.rejected": "打回",
@@ -111,6 +114,9 @@ const zhCN: Record<keyof typeof enOperatorJobDetail, string> = {
   // 写，还有处理中的再接处理中一段。
   "operator.jobDetail.events.cancel.refundFailed": "退款失败 {amount}",
   "operator.jobDetail.events.cancel.refundProcessing": "退款处理中 {amount}",
+  // 混合状态里的已退段（#3422）：「已退 X · 处理中 Y」等组合把所有非零
+  // 金额都列出来，语序同下面的 refundPartial。
+  "operator.jobDetail.events.cancel.refundRefunded": "已退 {amount}",
   "operator.jobDetail.events.cancel.refundPartial":
     "已退 {refunded} · 退款失败 {failed}",
   "operator.jobDetail.events.cancel.refundPartialProcessing":

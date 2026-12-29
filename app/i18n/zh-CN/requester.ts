@@ -580,6 +580,10 @@ const zhCN: Record<keyof typeof enRequester, string> = {
   "requester.jobDetail.warranty.endsOnPrefix": "质保到期日：",
   // 质保期已过、也没有未结束的 Claim：区块只剩到期日和这一句。
   "requester.jobDetail.warranty.ended": "质保期已结束。",
+  // Guarantee 赔付已达每单上限（#3320）：仍在本单质保期内，但额度用尽，
+  // 不再给发起返修申请的表单（Core 侧累计检查照旧兜底，不会多赔）。
+  "requester.jobDetail.warranty.guaranteeExhausted":
+    "本单的 Guarantee 额度已用完，不能再发起返修申请。",
   "requester.jobDetail.warranty.hint":
     "已完工的部分有问题？写明需要返修的地方，工人会在质保期内免费返修。",
   "requester.jobDetail.warranty.descriptionLabel": "需要返修的问题",

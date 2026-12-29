@@ -819,6 +819,18 @@ describe("/operator/jobs/:jobId loader：事件记录下发（#2821）", () => {
 
     expect(data.events.length).toBeGreaterThan(0);
     expect(data.events.map((row) => row.label)).toContain("Reopened for grabbing");
+
+    // 事件记录不按权限档位裁剪（#3422 补断言）：general 与 finance 拿到
+    // 的 events 逐行完全相等，不是只比行数或标签。
+    const generalCookie = await createOperator(
+      "operator-2",
+      "+64210000005",
+      "general",
+    );
+    const general = await route.loader(
+      loaderArgs(job.id, { Cookie: generalCookie }),
+    );
+    expect(general.events).toEqual(data.events);
   });
 
   // R5-03（#3023）：重新放出行的相关人是发单方——只有发单方能放出
@@ -1047,16 +1059,17 @@ describe("/operator/jobs/:jobId loader：事件记录下发（#2821）", () => {
     const data = await route.loader(loaderArgs(job.id, { Cookie: cookie }));
 
     // 两次提交都在：第一次（打回快照）→ 打回 → 第二次（当前 evidence）。
+    // 同一 Assignment 提交两次各带序号（#3422）。
     expect(data.events.map((row) => row.label)).toEqual([
       "Grab",
-      "Completion evidence submitted",
+      "Completion evidence submitted (#1)",
       "Rework requested",
-      "Completion evidence submitted",
+      "Completion evidence submitted (#2)",
       "Accepted",
     ]);
     // 历史行的相关人还是提交的 Worker。
-    const [historical, current] = data.events.filter(
-      (row) => row.label === "Completion evidence submitted",
+    const [historical, current] = data.events.filter((row) =>
+      row.label.startsWith("Completion evidence submitted (#"),
     );
     expect(historical?.person).toBe("Worker 1");
     expect(historical?.time).toBe("9 Jan 2027, 1:00 pm");

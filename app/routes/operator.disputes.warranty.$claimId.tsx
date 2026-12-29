@@ -196,6 +196,20 @@ type VerdictFormEcho = {
 /** 没有可回显的提交：两个 radio 都不选、金额为空。 */
 const NO_ECHO: VerdictFormEcho = { kind: null, amount: "" };
 
+/** 只信非负整数的剩余额度（#3186 / #3320）：core 给什么形状都兜住。 */
+function nonNegativeIntCents(value: unknown): number | undefined {
+  return typeof value === "number" && Number.isInteger(value) && value >= 0
+    ? value
+    : undefined;
+}
+
+/** GuaranteeAmountError 上的剩余额度：形状不对（含没有）返回 undefined。 */
+function remainingCentsOf(error: unknown): number | undefined {
+  return nonNegativeIntCents(
+    (error as { remainingCents?: unknown }).remainingCents,
+  );
+}
+
 /**
  * useActionData 的值过了序列化，防御性读取（写法同
  * operator.warranty-claims.$claimId #226）：error 键外值回落到无提示；
@@ -219,12 +233,7 @@ function formStateOf(raw: unknown): {
     (FORM_ERRORS as readonly string[]).includes(record.error)
       ? (record.error as VerdictFormError)
       : undefined;
-  const remainingCents =
-    typeof record.remainingCents === "number" &&
-    Number.isInteger(record.remainingCents) &&
-    record.remainingCents >= 0
-      ? record.remainingCents
-      : undefined;
+  const remainingCents = nonNegativeIntCents(record.remainingCents);
   if (typeof record.echo !== "object" || record.echo === null) {
     return { error, echo: NO_ECHO, remainingCents };
   }
@@ -395,8 +404,15 @@ export async function action({ request, params }: Route.ActionArgs) {
       throw data(null, { status: 404 });
     }
     // 400 / 409 带回显（#2137）：提交失败后表单回到所选种类与已填金额。
+    // 金额超额（#3320）：GuaranteeAmountError 带剩余额度时透传（只信
+    // 非负整数，读法与下面确认失败的 #3186 一致），表单在金额字段下
+    // 显示带具体金额的超额报错；格式 / 0 / 负数被拒时不带，仍用通用文案。
     return data(
-      { error: mapped.field ?? "conflict", echo } satisfies VerdictFormResult,
+      {
+        error: mapped.field ?? "conflict",
+        echo,
+        remainingCents: remainingCentsOf(error),
+      } satisfies VerdictFormResult,
       { status: mapped.status },
     );
   }
@@ -478,19 +494,12 @@ async function confirmVerdict(
         // 提示，带剩余额度让财务知道该按多少重新提交。core 被拒不写
         // 审计、不写账（runAudited 的 fn 抛错），这里只是翻译错误形状。
         // 不用 instanceof：switch 按 error.name 分流，剩余额度按形状读
-        //（只信非负整数，其他都不带金额），与 formStateOf 的防御口径
-        // 一致。
-        const remainingCents = (error as { remainingCents?: unknown })
-          .remainingCents;
+        //（只信非负整数，其他都不带金额，remainingCentsOf 与提交超额
+        // 的 #3320 共用），与 formStateOf 的防御口径一致。
         return data(
           {
             error: "overCap",
-            remainingCents:
-              typeof remainingCents === "number" &&
-              Number.isInteger(remainingCents) &&
-              remainingCents >= 0
-                ? remainingCents
-                : undefined,
+            remainingCents: remainingCentsOf(error),
           } satisfies VerdictFormResult,
           { status: 409 },
         );
@@ -728,7 +737,12 @@ export default function OperatorWarrantyDisputeEvidencePage() {
       {/* 待裁才出表单（提交后由 loader 的裁决状态收起）；真正的门禁在
           action 与命令层，不靠隐藏表单。 */}
       {verdict.status === "pending" && (
-        <VerdictForm lang={lang} error={formError} echo={echo} />
+        <VerdictForm
+          lang={lang}
+          error={formError}
+          echo={echo}
+          remainingCents={remainingCents}
+        />
       )}
       {/* 确认失败的 409 提示（#2138）：待裁时提示在裁决表单里；不开 JS
           时 POST 后 loader 重跑，裁决可能已结案、确认按钮已收起，提示
@@ -841,6 +855,26 @@ const VERDICT_FORM_KIND_KEY = {
 } as const;
 
 /**
+ * 金额字段的错误文案（#3320）：提交超过剩余 Guarantee 额度且 action 带
+ * 出剩余额度时，用带具体金额的 amountOverCap 文案（{amount} 由
+ * split/join 填，写法同 confirmErrorAlert）；格式 / 0 / 负数或 core 没
+ * 带剩余额度时仍用通用 amount 文案。其余错误不出金额字段错误。
+ */
+function amountErrorText(
+  lang: Lang,
+  error: VerdictFormError | undefined,
+  remainingCents: number | undefined,
+): string | undefined {
+  if (error !== "amount") return undefined;
+  if (remainingCents === undefined) {
+    return t(lang, "operator.warranty.dispute.verdict.form.error.amount");
+  }
+  return t(lang, "operator.warranty.dispute.verdict.form.error.amountOverCap")
+    .split("{amount}")
+    .join(formatNzd(remainingCents, lang));
+}
+
+/**
  * 裁决表单（#2107，#2137 改为不开 JS 可用）：只在待裁时渲染（组件外判
  * verdict.status）。单选「退款 / 驳回」；金额框常驻、不带 required——
  * 不开 JS 时选「驳回」也能提交，驳回的金额在 action 里不读（core 拒带
@@ -855,10 +889,12 @@ function VerdictForm({
   lang,
   error,
   echo,
+  remainingCents,
 }: {
   lang: Lang;
   error: VerdictFormError | undefined;
   echo: VerdictFormEcho;
+  remainingCents: number | undefined;
 }) {
   const navigation = useNavigation();
   const submitting = navigation.state !== "idle";
@@ -907,14 +943,7 @@ function VerdictForm({
               lang,
               "operator.warranty.dispute.verdict.form.amountHelp",
             )}
-            error={
-              error === "amount"
-                ? t(
-                    lang,
-                    "operator.warranty.dispute.verdict.form.error.amount",
-                  )
-                : undefined
-            }
+            error={amountErrorText(lang, error, remainingCents)}
             disabled={submitting}
           >
             {(control) => (

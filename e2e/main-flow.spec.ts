@@ -17885,6 +17885,114 @@ test.describe.serial("主链路", () => {
     await switchLang(page, "en", `/operator/disputes/${disputeAssignmentId}`);
   });
 
+  // #3337（#3325 第 7 项 3/4，票面 Browser check）：定位按保留期清理后，
+  // Operator 的 Dispute 证据页「定位」一节和工单详情的事件记录按距离档
+  // 显示。同一张 disputed 单先把两相坐标与距离档都置空（Worker 从未提供
+  // 定位）：两页都是「未提供定位」；再写 check_in_distance_band =
+  // within500m、evidence_distance_band = unavailable（清理后的样子）：
+  // Check-in 显示「500 米内（定位已按保留期清理）」、完工显示「定位已按
+  // 保留期清理」，不再出现「未提供定位」，.data 里不出 lat / lng（ADR
+  // 0017）。改库前记下原值，finally 里还原，并切回 en，不漏给后面的用例。
+  test("定位已按保留期清理：Dispute 证据页与工单详情显示距离档或「定位已按保留期清理」，从未提供仍是「未提供定位」（#3337）", async () => {
+    const page = operatorPage!;
+    const cols =
+      "check_in_lat, check_in_lng, check_in_accuracy_m, check_in_located_at, evidence_lat, evidence_lng, evidence_accuracy_m, evidence_located_at, check_in_distance_band, evidence_distance_band";
+    const { rows: saved } = await pool.query<Record<string, unknown>>(
+      `select ${cols} from assignments where id = $1`,
+      [disputeAssignmentId],
+    );
+    expect(saved).toHaveLength(1);
+    const setBands = (checkIn: string | null, evidence: string | null) =>
+      pool.query(
+        `update assignments set check_in_lat = null, check_in_lng = null,
+           check_in_accuracy_m = null, check_in_located_at = null,
+           evidence_lat = null, evidence_lng = null,
+           evidence_accuracy_m = null, evidence_located_at = null,
+           check_in_distance_band = $2, evidence_distance_band = $3
+         where id = $1`,
+        [disputeAssignmentId, checkIn, evidence],
+      );
+    const evidencePath = `/operator/disputes/${disputeAssignmentId}`;
+    const jobPath = `/operator/jobs/${disputeJobId}`;
+    const locationRows = () => rowsOf(cardOf(page, "定位"));
+    const eventsCard = () => cardOf(page, "事件记录");
+    const checkInRow = () =>
+      eventsCard().getByRole("row").filter({ hasText: "到场签到" });
+
+    try {
+      // 1. 从未提供定位（坐标与距离档都为空）：两页都是「未提供定位」。
+      await setBands(null, null);
+      await switchLang(page, "zh-CN", evidencePath);
+      await expect(cell(locationRows(), "到场签到")).toHaveText("未提供定位");
+      await expect(cell(locationRows(), "完工")).toHaveText("未提供定位");
+
+      await page.goto(jobPath);
+      await expect(checkInRow()).toHaveCount(1);
+      await expect(checkInRow().getByRole("cell").last()).toHaveText(
+        "未提供定位",
+      );
+      await expect(
+        eventsCard().getByRole("cell", { name: "定位已按保留期清理" }),
+      ).toHaveCount(0);
+
+      // 2. 清理后保留距离档：within500m / unavailable。
+      await setBands("within500m", "unavailable");
+      await page.goto(evidencePath);
+      await expect(cell(locationRows(), "到场签到")).toHaveText(
+        "500 米内（定位已按保留期清理）",
+      );
+      await expect(cell(locationRows(), "完工")).toHaveText(
+        "定位已按保留期清理",
+      );
+      await expect(
+        cardOf(page, "定位").getByText("未提供定位"),
+      ).toHaveCount(0);
+
+      await page.goto(jobPath);
+      await expect(checkInRow().getByRole("cell").last()).toHaveText(
+        "500 米内（定位已按保留期清理）",
+      );
+      await expect(
+        eventsCard().getByRole("cell", {
+          name: "定位已按保留期清理",
+          exact: true,
+        }),
+      ).toHaveCount(1);
+      await expect(eventsCard().getByText("未提供定位")).toHaveCount(0);
+
+      // ADR 0017：两页的 .data 里没有坐标字段。
+      for (const path of [evidencePath, jobPath]) {
+        const res = await page.request.get(`${path}.data`);
+        expect(res.status()).toBe(200);
+        expect(await res.text()).not.toMatch(/"(lat|lng)"/);
+      }
+    } finally {
+      const s = saved[0]!;
+      await pool.query(
+        `update assignments set check_in_lat = $2, check_in_lng = $3,
+           check_in_accuracy_m = $4, check_in_located_at = $5,
+           evidence_lat = $6, evidence_lng = $7, evidence_accuracy_m = $8,
+           evidence_located_at = $9, check_in_distance_band = $10,
+           evidence_distance_band = $11
+         where id = $1`,
+        [
+          disputeAssignmentId,
+          s.check_in_lat,
+          s.check_in_lng,
+          s.check_in_accuracy_m,
+          s.check_in_located_at,
+          s.evidence_lat,
+          s.evidence_lng,
+          s.evidence_accuracy_m,
+          s.evidence_located_at,
+          s.check_in_distance_band,
+          s.evidence_distance_band,
+        ],
+      );
+      await switchLang(page, "en", evidencePath);
+    }
+  });
+
   // #824（票面 Browser check 1）：两次打回自动进入的 Dispute 没有 Dispute
   // 记录，Requester 详情页显示「等待 Operator 裁决」；等待裁决期间页面
   // 上没有「确认」也没有「交 Operator 终裁」（h2 的 accessible 名用
@@ -28744,7 +28852,7 @@ test.describe.serial("主链路", () => {
   // Dispute。普通运营从 Dispute 列表进证据页：退款 70.01 → 400 金额错误
   //（中英文文案都说剩余额度）、裁决未落库；70.00 → 待财务确认；财务确认
   // 后结案、Claim guaranteed。
-  test("质保期 Dispute 退款裁决按剩余 Guarantee 额度校验：同 Job 已付返修费 30（Job NZ$100），普通运营提交 70.01 报金额错误、记录不变，70.00 进待财务确认，财务确认后结案、Claim guaranteed（#3121）", async ({
+  test("质保期 Dispute 退款裁决按剩余 Guarantee 额度校验：同 Job 已付返修费 30（Job NZ$100），普通运营提交 70.01 报金额错误、记录不变，70.00 进待财务确认，财务确认后结案、Claim guaranteed（#3121），发单方详情页额度用尽不出返修表单（#3320）", async ({
     browser,
   }) => {
     const claimWorker = await repo.createUser({
@@ -28789,8 +28897,9 @@ test.describe.serial("主链路", () => {
           [claim.id],
         )
       ).rows;
+    // 超额报错文案带剩余额度金额（#3320）：剩余 100 − 30 = 70。
     const remainingError =
-      "Enter a refund amount above NZ$0 and no more than the remaining Guarantee allowance for this job (refunds already paid and repair fees are deducted).";
+      "The refund amount exceeds the remaining Guarantee allowance of NZ$70.00 for this job. Enter a smaller amount and submit again.";
 
     const generalPhone = "+64210000222";
     const generalOperator = await repo.createUser({
@@ -28814,7 +28923,8 @@ test.describe.serial("主链路", () => {
       await expect(cell(verdictRows, "Status")).toHaveText(/^Not ruled$/);
 
       // 1. 退款 70.01（剩余额度 100 − 30 = 70）：POST 回 400，金额字段出
-      //    剩余额度文案、aria-invalid，裁决区仍 Not ruled，库里未落裁决。
+      //    带剩余额度金额的超额文案、aria-invalid，裁决区仍 Not ruled，
+      //    库里未落裁决。
       const form = general.getByTestId("warranty-verdict-form");
       await form.getByRole("radio", { name: "Refund" }).check();
       const amount = form.getByRole("textbox", { name: "Refund amount (NZD)" });
@@ -28833,8 +28943,8 @@ test.describe.serial("主链路", () => {
         { verdict_kind: null, resolved_at: null },
       ]);
 
-      // zh-CN：同样 70.01，错误文案说「本单剩余 Guarantee 额度」，说明
-      // 行含「剩余的 Guarantee 额度」。看完切回 en。
+      // zh-CN：同样 70.01，超额错误文案含剩余额度 NZ$70.00；说明行仍含
+      // 「剩余的 Guarantee 额度」。看完切回 en。
       await switchLang(general, "zh-CN", evidenceUrl);
       const zhForm = general.getByTestId("warranty-verdict-form");
       await zhForm.getByRole("radio", { name: "退款" }).check();
@@ -28842,7 +28952,7 @@ test.describe.serial("主链路", () => {
       await zhForm.getByRole("button", { name: "提交裁决" }).click();
       await expect(
         zhForm.getByText(
-          "退款金额请填大于 NZ$0、且不超过本单剩余 Guarantee 额度（已扣除已赔付与返修费）的数字。",
+          "退款金额超过本单剩余 Guarantee 额度 NZ$70.00，请改小后重新提交。",
           { exact: true },
         ),
       ).toBeVisible();
@@ -28916,6 +29026,37 @@ test.describe.serial("主链路", () => {
     await expect
       .poll(async () => (await facade.getForOperator(claim.id))?.claim.status)
       .toBe("guaranteed");
+
+    // 3b. #3320（票面 Browser check 1）：返修费 30 + 退款 70 = Job 价
+    //     NZ$100，本单 Guarantee 已赔满、仍在质保期内。requester-1 打开
+    //     详情页：质保卡唯一，没有「Request a Warranty Claim」按钮，出现
+    //     额度用尽说明，不出现「质保期已结束」文案。
+    const requester = requesterPage!;
+    const requesterJobUrl = `/requester/jobs/${job.id}`;
+    await requester.goto(requesterJobUrl);
+    if (requester.url().includes("/login")) {
+      await login(requester, REQUESTER_PHONE, requesterJobUrl);
+    }
+    await expect(requester).toHaveURL(requesterJobUrl);
+    const requesterWarrantyCard = requester
+      .getByRole("heading", { level: 2, name: "Warranty", exact: true })
+      .locator("..");
+    await expect(requesterWarrantyCard).toHaveCount(1);
+    await expect(
+      requesterWarrantyCard.getByTestId("requester-warranty-guarantee-exhausted"),
+    ).toHaveText(
+      "This job's Guarantee allowance is used up, so no new Warranty Claim can be requested.",
+    );
+    await expect(
+      requesterWarrantyCard.getByRole("button", {
+        name: "Request a Warranty Claim",
+      }),
+    ).toHaveCount(0);
+    await expect(
+      requesterWarrantyCard.getByText("The warranty period has ended.", {
+        exact: true,
+      }),
+    ).toHaveCount(0);
 
     // 4. #3239：财务从导航进「Audit log」页，这张 Claim 有提交、确认各一行：
     //    操作人分别是 general 运营与 operator-1（没显示名的账号显缩短 id，

@@ -6,7 +6,7 @@ import {
 } from "../test/bank-account-keys";
 import { AdditionalBonusDuplicateError } from "./additional-bonus";
 import type { NewLedgerEntry } from "./ledger";
-import type { NotificationEvent } from "./ports";
+import { GatewayRateLimitedError, type NotificationEvent } from "./ports";
 import { FakeNotifier } from "./fakes/messaging";
 import { FakePaymentGateway } from "./fakes/payments";
 import { InMemoryPhotoStore, InMemoryRepository } from "./fakes";
@@ -201,6 +201,26 @@ describe("FakePaymentGateway（契约之外的 fake 行为）", () => {
       gateway.createPaymentIntent({ jobId: "job-1", amount: 1_000 }),
     ).rejects.toThrow(/createPaymentIntent failed/);
     expect(gateway.paymentIntents).toEqual([]);
+  });
+
+  it("failNextPaymentIntents 让前 n 次 createPaymentIntent 抛给定错误（#3414），之后恢复且失败次数不留意图", async () => {
+    const gateway = new FakePaymentGateway();
+    gateway.failNextPaymentIntents(2, new GatewayRateLimitedError());
+
+    await expect(
+      gateway.createPaymentIntent({ jobId: "job-3414", amount: 1_000 }),
+    ).rejects.toMatchObject({ name: "GatewayRateLimitedError" });
+    await expect(
+      gateway.createPaymentIntent({ jobId: "job-3414", amount: 1_000 }),
+    ).rejects.toMatchObject({ name: "GatewayRateLimitedError" });
+
+    // 第 3 次恢复正常；前两次失败没留下意图，幂等键仍按首次创建算
+    const intent = await gateway.createPaymentIntent({
+      jobId: "job-3414",
+      amount: 1_000,
+    });
+    expect(intent.jobId).toBe("job-3414");
+    expect(gateway.paymentIntents).toHaveLength(1);
   });
 
   it("同一 jobId 但金额不同：幂等重放抛错（与 Stripe 幂等键参数一致性一致）", async () => {

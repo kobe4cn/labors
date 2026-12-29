@@ -296,6 +296,7 @@ export async function loadOperatorJobDetail(
         job,
         "checkIn",
         mapPointOf(a.checkInLocation),
+        a.checkInDistanceBand,
       );
     }
     if (a.evidence !== undefined) {
@@ -303,6 +304,7 @@ export async function loadOperatorJobDetail(
         job,
         "evidence",
         mapPointOf(a.evidence.location),
+        a.evidenceDistanceBand,
       );
     }
     if (views.checkIn !== undefined || views.evidence !== undefined) {
