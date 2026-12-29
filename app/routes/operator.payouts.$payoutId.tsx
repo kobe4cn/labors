@@ -28,6 +28,7 @@ import {
   useActionData,
   useLoaderData,
   useNavigation,
+  type ShouldRevalidateFunctionArgs,
 } from "react-router";
 import type { Route } from "./+types/operator.payouts.$payoutId";
 
@@ -186,12 +187,14 @@ const RECORD_ERRORS = [
   "batchReasonRequired",
   "invalidInput",
   "alreadyRecorded",
+  "batchAlreadyRecorded",
 ] as const;
 
 type RecordError = (typeof RECORD_ERRORS)[number];
 
 /** action 的返回：登记被拒（error），或全批登记成功（batchResult：登记数与
- *  跳过数，#1442）。逐行登记成功返回 data(null)。 */
+ *  跳过数，#1442）。逐行登记成功返回 data(null)。全批一行都没登记、全部
+ *  跳过也走 error（409 batchAlreadyRecorded，#3317）：并发落败不算成功。 */
 type RecordActionResult =
   | { error: RecordError }
   | { batchResult: PayoutBatchResultCounts };
@@ -228,6 +231,8 @@ function recordErrorMessage(lang: Lang, error: RecordError): string {
       return t(lang, "operator.payoutBatch.error.invalidInput");
     case "alreadyRecorded":
       return t(lang, "operator.payoutBatch.error.alreadyRecorded");
+    case "batchAlreadyRecorded":
+      return t(lang, "operator.payoutBatch.error.batchAlreadyRecorded");
   }
 }
 
@@ -410,6 +415,17 @@ async function recordBatch(
           },
         ),
     );
+    // 一行都没登记、全部跳过：整批已被他人登记（并发落败，CON-003）。
+    // 回 200 + batchResult 会让运营以为登记成功，改 409 + 固定错误码
+    // 让页面提示「已被他人登记」；没有实际登记的行，审计本来就一条
+    // 不写（recordedLines 为空）。部分登记（recorded > 0）仍是 200 +
+    // 计数，跳过的行按现状显示。
+    if (recorded === 0 && skipped > 0) {
+      return data(
+        { error: "batchAlreadyRecorded" } satisfies RecordActionResult,
+        { status: 409 },
+      );
+    }
     return data(
       { batchResult: { recorded, skipped } } satisfies RecordActionResult,
     );
@@ -492,6 +508,20 @@ export async function action({ request, params }: Route.ActionArgs) {
     return rejectedData(recordRejection(error, false, reason));
   }
   return data(null);
+}
+
+// action 返回 409（整批已被他人登记、这一行已登记过）时 React Router 默认
+// 不重跑 loader：表格还停在「待转账」，和提示「请查看各行最新状态」对不上。
+// 409 时强制重读（写法同 worker.assignments.$assignmentId.tsx），actionData
+// 保留、提示照常显示；400 不重读——表单留在原地显示字段错误（#3317）。
+export function shouldRevalidate({
+  actionStatus,
+  defaultShouldRevalidate,
+}: ShouldRevalidateFunctionArgs) {
+  if (actionStatus === 409) {
+    return true;
+  }
+  return defaultShouldRevalidate;
 }
 
 export function meta({ loaderData }: Route.MetaArgs) {

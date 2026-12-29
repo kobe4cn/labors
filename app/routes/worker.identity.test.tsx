@@ -655,8 +655,20 @@ function actionArgs(fd: FormData, headers: Record<string, string> = {}): Route.A
   } as Route.ActionArgs;
 }
 
+/**
+ * 照片按字节魔数判定（#3321）：声明为 PNG / JPEG 时字节开头放对应魔数，
+ * 后面补 `bytes` 个零字节；其他声明类型给纯零字节（不是图片）。
+ */
 function image(bytes = 3, type = "image/jpeg", name = "a.jpg"): File {
-  return new File([new Uint8Array(bytes)], name, { type });
+  let magic: number[] = [];
+  if (type === "image/png") {
+    magic = [0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a];
+  } else if (type === "image/jpeg") {
+    magic = [0xff, 0xd8, 0xff, 0xe0];
+  }
+  const data = new Uint8Array(magic.length + bytes);
+  data.set(magic);
+  return new File([data], name, { type });
 }
 
 /** 合法提交的 FormData；值为 null 的字段不放。 */
@@ -806,6 +818,11 @@ describe("/worker/identity action：提交", () => {
     ["缺自拍", { selfie: null }, { selfie: "selfieMissing" }],
     ["证件照过大", { idPhoto: image(MAX_PHOTO_BYTES + 1) }, { idPhoto: "photoTooLarge" }],
     ["自拍不是图片", { selfie: image(3, "text/html", "x.html") }, { selfie: "notImage" }],
+    [
+      "证件照伪造 MIME（声明 image/jpeg、内容是 HTML，#3321）",
+      { idPhoto: new File([new TextEncoder().encode("<html></html>")], "x.jpg", { type: "image/jpeg" }) },
+      { idPhoto: "notImage" },
+    ],
     ["证件类型不在白名单", { documentType: "national_id" }, { documentType: "documentTypeInvalid" }],
     ["有效期格式不合法", { expiresOn: "31/12/2099" }, { expiresOn: "expiresOnInvalid" }],
     ["有效期是过去", { expiresOn: EXPIRED_ON }, { expiresOn: "expiresOnInvalid" }],

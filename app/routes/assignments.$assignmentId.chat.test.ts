@@ -1399,6 +1399,50 @@ describe("/assignments/:assignmentId/chat action：门禁与输入校验", () =>
     expect(await messageCount(assignment.id)).toBe(0);
   });
 
+  it.each([
+    ["FormData 里的孤立代理项（编码时被换成 U+FFFD）", "hi\uD800"],
+    ["直接含 U+FFFD 的正文", "hi\ufffd"],
+  ])("%s：400、bodyError 且不写库", async (_label, body) => {
+    const { action, commitLogin } = await loadChat();
+    await seedWorkerRouteUsers(workerRouteState.repo!);
+    const { assignment } = await seedGrabbedAssignment();
+    const cookie = await commitLogin(new Request("http://x/"), "worker-1");
+
+    const fd = new FormData();
+    fd.append("body", body);
+    const result = await action(
+      chatActionArgs(assignment.id, fd, { Cookie: cookie }),
+    );
+
+    expect((result as { init: ResponseInit }).init.status).toBe(400);
+    expect((result as { data: unknown }).data).toEqual({ bodyError: true });
+    expect(await messageCount(assignment.id)).toBe(0);
+  });
+
+  it("urlencoded 正文含非法 UTF-8 字节（%ED%A0%80）：400 且不写库", async () => {
+    const { action, commitLogin } = await loadChat();
+    await seedWorkerRouteUsers(workerRouteState.repo!);
+    const { assignment } = await seedGrabbedAssignment();
+    const cookie = await commitLogin(new Request("http://x/"), "worker-1");
+
+    const result = await action({
+      request: new Request(`http://x/assignments/${assignment.id}/chat`, {
+        method: "post",
+        headers: {
+          Origin: "http://x",
+          Cookie: cookie,
+          "Content-Type": "application/x-www-form-urlencoded",
+        },
+        body: "body=hi%ED%A0%80%FF",
+      }),
+      params: { assignmentId: assignment.id },
+      context: {},
+    } as Route.ActionArgs);
+
+    expect((result as { init: ResponseInit }).init.status).toBe(400);
+    expect(await messageCount(assignment.id)).toBe(0);
+  });
+
   it("缺 body 字段：400 且不写库", async () => {
     const { action, commitLogin } = await loadChat();
     await seedWorkerRouteUsers(workerRouteState.repo!);

@@ -3,13 +3,14 @@
 // 同一天只写一次日期。formatDateTime（#301）：单个时刻的展示，选项与
 // formatTimeWindow 一致，各测一例，含跨 UTC 日界。formatDayKey（#730）：
 // dayKey（无时刻）的展示，按 UTC 构造、UTC 格式化，不换算本地时区。
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 
 import {
   formatCheckInOpensAt,
   formatDateTime,
   formatDayKey,
   formatTimeWindow,
+  localDayKey,
 } from "./datetime";
 
 describe("formatTimeWindow（en）", () => {
@@ -185,5 +186,44 @@ describe("formatDayKey（zh-CN）", () => {
 
   it("闰年 2 月 29 日不差一天", () => {
     expect(formatDayKey("2028-02-29", "zh-CN")).toBe("2028年2月29日");
+  });
+});
+
+// 格式化器记忆（#3359）后语言与时区不得串：现有用例里 en 都在 zh 之前，
+// 能抓「键漏 locale」；这里把顺序反过来（zh 先）、并让 UTC（formatDayKey）
+// 先于奥克兰时区（formatDateTime），抓「键漏 timeZone」。用 vi.resetModules
+// 重载模块，保证两次调用之间的实例缓存是空的、先后顺序可控。
+describe("格式化器记忆后语言与时区不串（#3359）", () => {
+  it("zh 先格式化之后，en 的窗口仍是英文样式（键不能漏 locale）", async () => {
+    vi.resetModules();
+    const { formatTimeWindow } = await import("./datetime");
+    const window = {
+      start: new Date("2027-01-08T20:00:00Z"),
+      end: new Date("2027-01-08T22:00:00Z"),
+    };
+    expect(formatTimeWindow(window, "zh-CN")).toBe("2027年1月9日 09:00–11:00");
+    expect(formatTimeWindow(window, "en")).toBe(
+      "9 Jan 2027, 9:00 am – 11:00 am",
+    );
+    // 再回到 zh：复用已记忆的 zh 实例，输出不变。
+    expect(formatTimeWindow(window, "zh-CN")).toBe("2027年1月9日 09:00–11:00");
+  });
+
+  it("formatDayKey（UTC）先格式化之后，formatDateTime 仍按奥克兰换算（键不能漏 timeZone）", async () => {
+    vi.resetModules();
+    const { formatDayKey, formatDateTime } = await import("./datetime");
+    expect(formatDayKey("2027-01-08", "en")).toBe("8 Jan 2027");
+    // 同一 locale、不同时区：20:00Z 在奥克兰已是 9 日 09:00，不是 UTC 的 8 日。
+    expect(formatDateTime(new Date("2027-01-08T20:00:00Z"), "en")).toBe(
+      "9 Jan 2027, 9:00 am",
+    );
+    // 再回到 formatDayKey：复用已记忆的 UTC 实例，输出不变。
+    expect(formatDayKey("2027-01-08", "en")).toBe("8 Jan 2027");
+  });
+
+  it("localDayKey 反复调用输出一致（常量实例）", () => {
+    const date = new Date("2027-07-08T21:00:00Z");
+    expect(localDayKey(date)).toBe("2027-07-09");
+    expect(localDayKey(date)).toBe("2027-07-09");
   });
 });

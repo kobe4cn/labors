@@ -1712,6 +1712,38 @@ describe("/operator/categories/:categoryId 费率修改记录（#3054）", () =>
     expect(data.feeChanges).toEqual([]);
   });
 
+  it("操作人没设 displayName（id 是 UUID）：操作人列显缩短 id（#3306）", async () => {
+    const { route, commitLogin } = await loadRoute();
+    const uuid = "0f1e2d3c-4b5a-4987-8c9d-0e1f2a3b4c5d";
+    await state.repo!.createUser({
+      id: uuid,
+      phone: "+64210000007",
+      role: "operator",
+      operatorPermission: "finance",
+    });
+    const uuidCookie = await commitLogin(new Request("http://x/"), uuid);
+
+    await route.action(
+      actionArgs(
+        "plumbing",
+        editForm({
+          feeMode: "global",
+          paymentFeeMode: "custom",
+          paymentFeePercent: "3",
+          paymentFeeFixed: "0.50",
+        }),
+        { Cookie: uuidCookie },
+      ),
+    );
+
+    const data = (await route.loader(
+      loaderArgs("plumbing", { Cookie: uuidCookie }),
+    )) as { feeChanges?: Array<{ operator: string }> };
+
+    expect(data.feeChanges).toHaveLength(1);
+    expect(data.feeChanges![0]!.operator).toBe("0f1e2d3c…");
+  });
+
   it("普通运营 loader：有记录也不下发——数据里没有 feeChanges 键", async () => {
     const { route, commitLogin } = await loadRoute();
     const financeCookie = await loginOperator(commitLogin, "finance");

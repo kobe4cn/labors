@@ -16,6 +16,9 @@
 //    发布、已被移出，#2263）404，没有在用的 Assignment 409，页面过期
 //    （接单的人没被标记或最近 Job 已不是这张）409，均不改标记；跨站
 //    POST 与非 Requester 角色 403。
+// 5. 拉黑 action（#3311）：表单带 intent=block（同样只带 jobId）时把这位
+//    Worker 的标记覆盖为 block；当前标记不是 favorite（已是拉黑）409；
+//    intent 出现但不是 "block" 400（缺省才算撤销，不误删标记）。
 import { createElement, type ComponentType } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { createRoutesStub } from "react-router";
@@ -35,7 +38,11 @@ import type { Route } from "./+types/requester.workers";
 
 import { commitLogin } from "../auth/session.server";
 import { getServerMarketplace } from "../core/marketplace.server";
-import { emptyAndLong, nonStrings } from "../test/malicious-inputs";
+import {
+  allMaliciousStrings,
+  emptyAndLong,
+  nonStrings,
+} from "../test/malicious-inputs";
 import * as route from "./requester.workers";
 
 vi.mock("../db/repository.server", () => workerRouteRepositoryModule());
@@ -230,12 +237,13 @@ describe("/requester/workers：名单", () => {
       "",
     ]);
     expect(rows[0][2].links).toEqual([]);
-    // 第二行：Favorite，标题链到 /requester/jobs/<jobId>。
+    // 第二行：Favorite，标题链到 /requester/jobs/<jobId>；操作格有
+    // Remove + Block 两个按钮（#3311 收藏行可拉黑）。
     expect(rows[1].map((cell) => cell.text)).toEqual([
       "Favorite",
       data.rows[1].markedAt,
       "Fence repair",
-      "Remove",
+      "RemoveBlock",
     ]);
     expect(rows[1][2].links).toEqual([
       { href: `/requester/jobs/${jobId}`, text: "Fence repair" },
@@ -272,7 +280,8 @@ describe("/requester/workers：名单", () => {
     expect(rows[0][2].links).toEqual([
       { href: `/requester/jobs/${orgJob.id}`, text: "Garden tidy-up" },
     ]);
-    expect(rows[0][3].text).toBe("Remove");
+    // 收藏行的操作格：Remove + Block（#3311）。
+    expect(rows[0][3].text).toBe("RemoveBlock");
   });
 
   it("Organization 名下但其他 Member 发布的 Job：显示「没有可显示的 Job」、没有撤销按钮（#2263）", async () => {
@@ -1026,9 +1035,10 @@ describe("/requester/workers action：按 jobId 撤销标记", () => {
     expect(renderPage(data)).not.toContain('role="alert"');
   });
 
-  it("页面上的撤销按钮：只给有 jobId 的行渲染，表单只带 jobId 一个隐藏字段", async () => {
+  it("页面上的操作按钮：撤销只给有 jobId 的行，拉黑只给收藏行，表单都不带 workerId（#3311）", async () => {
     await seedActors();
-    const jobId = await seedJobDoneBy("worker-1", 0, "Fence repair");
+    const favoriteJob = await seedJobDoneBy("worker-1", 0, "Fence repair");
+    const blockJob = await seedJobDoneBy("worker-2", 1, "Gutter clean");
     await markAt("worker-1", "favorite", "2027-01-12T01:00:00Z");
     await markAt("worker-2", "block", "2027-01-13T01:00:00Z");
     const cookie = await requesterCookie();
@@ -1036,32 +1046,69 @@ describe("/requester/workers action：按 jobId 撤销标记", () => {
 
     const html = renderPage(data);
     // #3033：同一份名单在表格（md: 以上）与手机卡片（md:hidden）各渲染
-    // 一次，撤销表单恰好两个、内容一致：只带 jobId 一个隐藏字段、按钮
-    // 是 Remove，不带 workerId（#739）。
+    // 一次。#3311：收藏行有 Remove + Block 两个表单，拉黑行只有 Remove；
+    // 每个表单都只提交 jobId（#739），Block 表单多带一个 intent=block。
+    // 表格与卡片共 6 个表单，DOM 顺序：表格三行操作（拉黑行 Remove →
+    // 收藏行 Remove → 收藏行 Block）后接卡片同款三份。
     const forms = [...html.matchAll(/<form\b[^>]*>([\s\S]*?)<\/form>/g)];
-    expect(forms).toHaveLength(2);
-    for (const [, body] of forms) {
+    expect(forms).toHaveLength(6);
+    const formInfos = forms.map(([, body]) => {
       const inputs = [...body.matchAll(/<input\b([^>]*)>/g)].map((m) => m[1]);
-      expect(inputs).toHaveLength(1);
-      expect(inputs[0]).toMatch(/type="hidden"/);
-      expect(inputs[0]).toMatch(/name="jobId"/);
-      expect(inputs[0]).toContain(`value="${jobId}"`);
+      for (const input of inputs) {
+        expect(input).toMatch(/type="hidden"/);
+      }
       const buttons = [...body.matchAll(/<button\b[^>]*>([\s\S]*?)<\/button>/g)];
-      expect(buttons.map((b) => textOf(b[1]))).toEqual(["Remove"]);
-    }
-    // 第一行（worker-2，查不到 Job）没有表单：表格行与卡片各只有
-    // worker-1 的两个表单、worker-2 的两张卡片都没有按钮。
-    const rows = bodyRows(html);
-    expect(rows).toHaveLength(2);
-    expect(rows[0][3].text).toBe("");
-    expect(rows[1][3].text).toBe("Remove");
+      return {
+        jobIds: inputs
+          .map((input) => /name="jobId" value="([^"]*)"/.exec(input)?.[1])
+          .filter((v) => v !== undefined),
+        intents: inputs
+          .map((input) => /name="intent" value="([^"]*)"/.exec(input)?.[1])
+          .filter((v) => v !== undefined),
+        button: buttons.map((b) => textOf(b[1])).join(""),
+      };
+    });
+    expect(formInfos).toEqual([
+      { jobIds: [blockJob], intents: [], button: "Remove" },
+      { jobIds: [favoriteJob], intents: [], button: "Remove" },
+      { jobIds: [favoriteJob], intents: ["block"], button: "Block" },
+      { jobIds: [blockJob], intents: [], button: "Remove" },
+      { jobIds: [favoriteJob], intents: [], button: "Remove" },
+      { jobIds: [favoriteJob], intents: ["block"], button: "Block" },
+    ]);
+    // 表格里任何地方都不出现 workerId（#739）。
+    expect(html).not.toContain('name="workerId"');
+    // 卡片列表同款：两个 Remove、一个 Block（只在收藏卡片）。
     const ul = /<ul class="flex flex-col gap-3 md:hidden">([\s\S]*?)<\/ul>/.exec(
       html,
     );
     expect(ul, "md:hidden 卡片列表存在").not.toBeNull();
-    expect(ul![1].split(">Remove</button>").length - 1).toBe(1);
-    // 卡片里的撤销表单同样只提交 jobId。
-    expect(ul![1]).toContain(`value="${jobId}"`);
+    expect(ul![1].split(">Remove</button>").length - 1).toBe(2);
+    expect(ul![1].split(">Block</button>").length - 1).toBe(1);
+  });
+
+  it("中文界面：拉黑按钮按元素出现且只给收藏行（#3311）", async () => {
+    await seedActors();
+    await seedJobDoneBy("worker-1", 0, "Fence repair");
+    await seedJobDoneBy("worker-2", 1, "Gutter clean");
+    await markAt("worker-1", "favorite", "2027-01-12T01:00:00Z");
+    await markAt("worker-2", "block", "2027-01-13T01:00:00Z");
+    const cookie = await requesterCookie();
+    const data = await route.loader(
+      loaderArgs({ Cookie: cookie }),
+    );
+    const html = renderPage({ ...data, lang: "zh-CN" });
+
+    const blockButtons = [
+      ...html.matchAll(/<button\b[^>]*>([\s\S]*?)<\/button>/g),
+    ].filter((b) => textOf(b[1]) === "拉黑");
+    // 恰好一个「拉黑」按钮（收藏行表格 + 卡片各一个 → 共两个）。
+    expect(blockButtons).toHaveLength(2);
+    // 「撤销」按钮：收藏行、拉黑行的表格与卡片各一个 → 共四个。
+    const unmarkButtons = [
+      ...html.matchAll(/<button\b[^>]*>([\s\S]*?)<\/button>/g),
+    ].filter((b) => textOf(b[1]) === "撤销");
+    expect(unmarkButtons).toHaveLength(4);
   });
 
   describe("门禁：标记不变", () => {
@@ -1114,6 +1161,183 @@ describe("/requester/workers action：按 jobId 撤销标记", () => {
         ).toBe(403);
       }
       expect(await marksSnapshot()).toEqual({ "worker-1": "block" });
+    });
+  });
+});
+
+describe("/requester/workers action：intent=block 拉黑（#3311）", () => {
+  it("收藏行提交 intent=block：标记覆盖为 block（不新增一行），302 回名单，行类型变拉黑", async () => {
+    await seedActors();
+    const jobId = await seedJobDoneBy("worker-1", 0, "Fence repair");
+    await markAt("worker-1", "favorite", "2027-01-12T01:00:00Z");
+    const cookie = await requesterCookie();
+
+    const result = await route.action(
+      actionArgs(new URLSearchParams({ jobId, intent: "block" }), {
+        Cookie: cookie,
+      }),
+    );
+
+    expect(result).toBeInstanceOf(Response);
+    expect((result as Response).status).toBe(302);
+    expect((result as Response).headers.get("Location")).toBe(
+      "/requester/workers",
+    );
+    // 同一 owner/worker 后写覆盖：仍只有一条标记，kind 从 favorite 变 block。
+    expect(await marksSnapshot()).toEqual({ "worker-1": "block" });
+    const data = await route.loader(loaderArgs({ Cookie: cookie }));
+    expect(data.rows).toEqual([
+      {
+        kind: "block",
+        markedAt: expect.any(String),
+        jobId,
+        title: "Fence repair",
+      },
+    ]);
+  });
+
+  it("拉黑行提交 intent=block：409，标记不变", async () => {
+    await seedActors();
+    const jobId = await seedJobDoneBy("worker-1", 0, "Fence repair");
+    await markAt("worker-1", "block", "2027-01-12T01:00:00Z");
+    const cookie = await requesterCookie();
+
+    const result = await route.action(
+      actionArgs(new URLSearchParams({ jobId, intent: "block" }), {
+        Cookie: cookie,
+      }),
+    );
+
+    expect(statusOf(result)).toBe(409);
+    expect((result as { data?: unknown }).data).toEqual({ conflict: true });
+    expect(await marksSnapshot()).toEqual({ "worker-1": "block" });
+  });
+
+  it("本人发布的 Organization 名下的 Job：intent=block 同样放行，标记覆盖为 block（#2263 复用同一分支）", async () => {
+    await seedActors();
+    const repo = workerRouteState.repo!;
+    const org = await seedOrganization(repo);
+    const orgJob = await seedOpenJob(repo, undefined, {
+      requesterId: org.id,
+      publishedBy: "requester-1",
+    });
+    await repo.claimJob(orgJob.id, "worker-1", new Date("2027-01-10T09:00:00Z"));
+    await markAt("worker-1", "favorite", "2027-01-12T01:00:00Z");
+    const cookie = await requesterCookie();
+
+    const result = await route.action(
+      actionArgs(
+        new URLSearchParams({ jobId: orgJob.id, intent: "block" }),
+        { Cookie: cookie },
+      ),
+    );
+
+    expect(statusOf(result)).toBe(302);
+    expect(await marksSnapshot()).toEqual({ "worker-1": "block" });
+  });
+
+  it("跨站 POST 带 intent=block：403，标记不变（拉黑分支同过同源检查）", async () => {
+    await seedActors();
+    const jobId = await seedJobDoneBy("worker-1", 0, "Fence repair");
+    await markAt("worker-1", "favorite", "2027-01-12T01:00:00Z");
+    const cookie = await requesterCookie();
+
+    const caught = await catchThrown(() =>
+      route.action(
+        actionArgs(new URLSearchParams({ jobId, intent: "block" }), {
+          Cookie: cookie,
+          Origin: "https://evil.example",
+        }),
+      ),
+    );
+
+    expect(statusOf(caught)).toBe(403);
+    expect(await marksSnapshot()).toEqual({ "worker-1": "favorite" });
+  });
+
+  describe("intent 出现但不是 \"block\"：400，标记不变（缺省才算撤销）", () => {
+    /** 固定前置：收藏标记 + cookie，断言 400 且标记不变。 */
+    async function expect400(body: URLSearchParams | FormData) {
+      await seedActors();
+      await seedJobDoneBy("worker-1", 0, "Fence repair");
+      await markAt("worker-1", "favorite", "2027-01-12T01:00:00Z");
+      const cookie = await requesterCookie();
+      const before = await marksSnapshot();
+
+      const caught = await catchThrown(() =>
+        route.action(actionArgs(body, { Cookie: cookie })),
+      );
+
+      expect(statusOf(caught)).toBe(400);
+      expect(await marksSnapshot()).toEqual(before);
+    }
+
+    it.each([
+      { label: "大写 BLOCK", value: "BLOCK" },
+      { label: "尾随空格的 block", value: "block " },
+      { label: "尾随 CRLF 的 block", value: "block\r\n" },
+      { label: "夹 NUL 的 block", value: "block\u0000" },
+    ])(`近形值：$label`, async ({ value }) => {
+      await expect400(new URLSearchParams({ intent: value }));
+    });
+
+    it.each(allMaliciousStrings)(
+      "恶意字符串：$label",
+      async ({ value }) => {
+        await expect400(new URLSearchParams({ intent: value }));
+      },
+    );
+
+    it.each(nonStrings)("非字符串：$label", async ({ value }) => {
+      // 表单字段只能是字符串或 File：数组按多个同名字段提交（本来就是
+      // 400），null / undefined 按缺字段（走撤销分支，这里只收非空形态），
+      // 其余按浏览器的字符串化提交。
+      const form = new FormData();
+      if (Array.isArray(value)) {
+        for (const item of value) {
+          form.append("intent", String(item));
+        }
+        await expect400(form);
+      } else if (value !== null && value !== undefined) {
+        await expect400(
+          new URLSearchParams({ intent: String(value) }),
+        );
+      }
+    });
+
+    it("intent 以文件形式提交（File）", async () => {
+      await seedActors();
+      const jobId = await seedJobDoneBy("worker-1", 0, "Fence repair");
+      await markAt("worker-1", "favorite", "2027-01-12T01:00:00Z");
+      const cookie = await requesterCookie();
+      const form = new FormData();
+      form.append("jobId", jobId);
+      form.append("intent", new File(["block"], "intent"));
+
+      const caught = await catchThrown(() =>
+        route.action(actionArgs(form, { Cookie: cookie })),
+      );
+
+      expect(statusOf(caught)).toBe(400);
+      expect(await marksSnapshot()).toEqual({ "worker-1": "favorite" });
+    });
+
+    it("重复的 intent 字段（两个都是 \"block\"）", async () => {
+      await seedActors();
+      const jobId = await seedJobDoneBy("worker-1", 0, "Fence repair");
+      await markAt("worker-1", "favorite", "2027-01-12T01:00:00Z");
+      const cookie = await requesterCookie();
+      const body = new URLSearchParams();
+      body.append("jobId", jobId);
+      body.append("intent", "block");
+      body.append("intent", "block");
+
+      const caught = await catchThrown(() =>
+        route.action(actionArgs(body, { Cookie: cookie })),
+      );
+
+      expect(statusOf(caught)).toBe(400);
+      expect(await marksSnapshot()).toEqual({ "worker-1": "favorite" });
     });
   });
 });

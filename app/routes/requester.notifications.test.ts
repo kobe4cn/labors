@@ -423,7 +423,7 @@ describe("/requester/notifications loader：翻页（before 游标，#655）", (
     });
   });
 
-  it("before 是别人的通知 id 或不存在的 id：列表为空，不泄露别人的通知", async () => {
+  it("before 是别人的通知 id 或不存在的 id：回落第一页，不泄露别人的通知", async () => {
     const { loader, commitLogin, notifier } = await loadNotifications();
     await seedWorkerRouteUsers(workerRouteState.repo!);
     await seedNotifications(notifier, 25);
@@ -441,12 +441,18 @@ describe("/requester/notifications loader：翻页（before 游标，#655）", (
           `http://x/requester/notifications?before=${before}`,
         ),
       )) as {
-        rows: unknown[];
+        rows: Array<{ id: string }>;
+        before: string | null;
         olderHref: string | null;
       };
 
-      expect(data.rows).toEqual([]);
-      expect(data.olderHref).toBeNull();
+      // #3312（NOTI-040）：游标查不到（别人的或不存在的 id）时回落第一
+      // 页，不再显示空列表（页头 Unread 数与列表对不上）。
+      expect(data.rows.map((row) => row.id)).toEqual(
+        Array.from({ length: 20 }, (_, i) => String(25 - i)),
+      );
+      expect(data.before).toBeNull();
+      expect(data.olderHref).toBe("?before=6");
       expect(JSON.stringify(data)).not.toContain("asg-w");
     }
   });
@@ -702,7 +708,7 @@ describe("loadNotificationsPage：带 jobId 的通知显示 Job 标题（#1052�
     }
   });
 
-  it("标题之外的地址字段不进通知文案（#27 / #1056）", async () => {
+  it("标题与城区之外的地址字段不进通知文案（#27 / #1056）", async () => {
     const { textsOf } = await setup();
     // 一张同时带 address 与 dropoff 的 Job（dropoff 取值照 #689 的用例，
     // 覆盖 street / suburb / postcode / pickupReference），对它把 6 种带
@@ -751,11 +757,20 @@ describe("loadNotificationsPage：带 jobId 的通知显示 Job 标题（#1052�
         // 容易在别处误命中）；Job 上没有电话，电话只在 users 表。
         expect(text).not.toContain("+64");
         expect(text).not.toContain("Main Street");
-        expect(text).not.toContain("Mt Wellington");
         expect(text).not.toContain("1060");
         expect(text).not.toContain("Ponsonby");
         expect(text).not.toContain("PM-48213");
         expect(text).not.toContain(chatBody);
+      }
+      // #3314（NOTI-006）：newJobAvailable（texts[1]）的文案带 address
+      // 的城区（Worker 浏览开放 Job 时可见的字段，ADR 0019；生产里这条
+      // 通知只发给 Worker，这里沿用该事件测渲染）。先钉住存在，其余六
+      // 行仍不出现城区。
+      expect(texts[1]).toContain("Mt Wellington");
+      for (const [index, text] of texts.entries()) {
+        if (index !== 1) {
+          expect(text).not.toContain("Mt Wellington");
+        }
       }
       // chatMessage 那一行：含标题，不含 Assignment UUID 形态的编号。
       const chatRow = texts[6];
@@ -1104,7 +1119,8 @@ describe("jobNoShowAutoCancelled 通知（#2897）：Requester 一侧的双语�
    * 共用 loader 直测（写法照上面 jobRefunded describe 的 textsOf）：
    * 造一张默认种子的 Job（标题 "Garden tidy-up"），发
    * jobNoShowAutoCancelled 两条——一条 jobId 真实（插标题）、一条
-   * jobId 不存在（回落编号）。
+   * jobId 不存在（回落编号）。#3312（CAN-020）：自动取消与退款是两条
+   * 通知，文案明说「退款到账后会再通知你」，两条有明确关联。
    */
   async function textsOf(lang: "en" | "zh-CN") {
     vi.resetModules();
@@ -1139,15 +1155,15 @@ describe("jobNoShowAutoCancelled 通知（#2897）：Requester 一侧的双语�
 
   it("en：完整文案带 Job 标题，标题取不到时回落 Job 编号", async () => {
     expect(await textsOf("en")).toEqual([
-      'The worker didn\'t show up, so job "Garden tidy-up" has been cancelled automatically. The full amount will be refunded to your original payment method.',
-      'The worker didn\'t show up, so job "job-gone" has been cancelled automatically. The full amount will be refunded to your original payment method.',
+      'The worker didn\'t show up, so job "Garden tidy-up" has been cancelled automatically. We\'ll notify you again once the full refund has been sent.',
+      'The worker didn\'t show up, so job "job-gone" has been cancelled automatically. We\'ll notify you again once the full refund has been sent.',
     ]);
   });
 
   it("zh-CN：完整文案带 Job 标题（Worker 照译名表写「工人」、Job 写「工单」）", async () => {
     expect(await textsOf("zh-CN")).toEqual([
-      "工人未到场，工单「Garden tidy-up」已自动取消，款项将全额原路退回。",
-      "工人未到场，工单「job-gone」已自动取消，款项将全额原路退回。",
+      "工人未到场，工单「Garden tidy-up」已自动取消，全额退款到账后会再通知你。",
+      "工人未到场，工单「job-gone」已自动取消，全额退款到账后会再通知你。",
     ]);
   });
 });
@@ -1458,7 +1474,9 @@ describe("/requester/notifications action：标记已读并跳转", () => {
       rows: Array<{ id: string; text: string }>;
     };
     expect(data.rows).toHaveLength(1);
-    expect(data.rows[0].text).toBe("Payment for job \"job-pf\" failed.");
+    expect(data.rows[0].text).toBe(
+      'Payment for job "job-pf" failed. This job can\'t continue — publish a new job to try again.',
+    );
 
     const result = await action(actionArgs(idForm(mine), { Cookie: cookie }));
     expect(result.headers.get("Location")).toBe("/requester/jobs/job-pf");

@@ -523,14 +523,14 @@ describe("/operator/jobs/:jobId 渲染：取消事件（#2824）", () => {
 // 表格把三类新行（打回 / 验收 / 带发布人的重新放出）按元素渲染出来；
 // 事件种类到文案键的映射由路由 loader 的单测与 e2e 覆盖。
 describe("/operator/jobs/:jobId 渲染：验收与打回事件（R5-03，#3023）", () => {
-  it("en：打回、验收行与自动验收标注、重新放出的发布人按元素渲染", () => {
+  it("en：打回、验收行与自动验收标注、重新放出的发布人按元素渲染；打回行详情列是理由原文（#3319）", () => {
     const html = render({
       events: [
         {
           label: "Rework requested",
           time: "9 Jan 2027, 7:00 pm",
           person: "Worker 2",
-          detail: null,
+          detail: "Hedge uneven",
         },
         {
           label: "Accepted",
@@ -555,6 +555,9 @@ describe("/operator/jobs/:jobId 渲染：验收与打回事件（R5-03，#3023�
     const section = sectionHtmlByTitle(html, "Events");
     expect(section).toBeDefined();
     expect(section).toContain(">Rework requested</td>");
+    // 打回理由（#3319）在详情列按元素渲染：原文经 React 转义输出，
+    // 不是整段 HTML 搜词。
+    expect(section).toContain(">Hedge uneven</td>");
     expect(section).toContain(">Accepted</td>");
     expect(section).toContain(">System</td>");
     expect(section).toContain(">Auto-accepted</td>");
@@ -563,7 +566,7 @@ describe("/operator/jobs/:jobId 渲染：验收与打回事件（R5-03，#3023�
     expect(section).toContain(">—</span>");
   });
 
-  it("zh：验收 / 自动验收 / 打回按元素渲染", () => {
+  it("zh：验收 / 自动验收 / 打回按元素渲染；打回行详情列是理由原文（#3319）", () => {
     const html = render({
       lang: "zh-CN",
       events: [
@@ -571,7 +574,7 @@ describe("/operator/jobs/:jobId 渲染：验收与打回事件（R5-03，#3023�
           label: "打回",
           time: "2027年1月9日 19:00",
           person: "李四",
-          detail: null,
+          detail: "Hedge uneven",
         },
         {
           label: "验收",
@@ -590,11 +593,39 @@ describe("/operator/jobs/:jobId 渲染：验收与打回事件（R5-03，#3023�
     const section = sectionHtmlByTitle(html, "事件记录");
     expect(section).toBeDefined();
     expect(section).toContain(">打回</td>");
+    // 打回理由原文不翻译（用户内容），详情列按元素渲染（#3319）。
+    expect(section).toContain(">Hedge uneven</td>");
     expect(section).toContain(">验收</td>");
     expect(section).toContain(">系统</td>");
     expect(section).toContain(">自动验收</td>");
     expect(section).toContain(">重新放出</td>");
     expect(section).toContain(">张三</td>");
+  });
+});
+
+// #3319：已验收单的 Status 徽章。JobStatus 枚举没有 accepted（Job 停在
+// grabbed），详情下发的 status 在当前 Assignment 已验收时是 accepted，
+// 徽章文案复用 common.status.accepted（Assignment 状态同一键）。
+describe("/operator/jobs/:jobId 渲染：已验收单的 Status 徽章（#3319）", () => {
+  it("en：Status 显示 Accepted，不再显示 Grabbed", () => {
+    // worker 置空：页面上唯一的徽章就是 Job 状态那枚，断言有定位。
+    const html = render({ status: "accepted", worker: null });
+    const section = sectionHtmlByTitle(html, "Job");
+    expect(section).toBeDefined();
+    expect(section).toContain("Accepted</span>");
+    expect(section).not.toContain(">Grabbed<");
+  });
+
+  it("zh：Status 显示 已验收，不再显示 已抢单", () => {
+    const html = render({
+      lang: "zh-CN",
+      status: "accepted",
+      worker: null,
+    });
+    const section = sectionHtmlByTitle(html, "工单信息");
+    expect(section).toBeDefined();
+    expect(section).toContain("已验收</span>");
+    expect(section).not.toContain(">已抢单<");
   });
 });
 

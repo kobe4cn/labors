@@ -813,6 +813,34 @@
       "when": 1798498416895,
       "tag": "0115_green_menace",
       "breakpoints": true
+    },
+    {
+      "idx": 116,
+      "version": "7",
+      "when": 1798503501892,
+      "tag": "0116_purple_arachne",
+      "breakpoints": true
+    },
+    {
+      "idx": 117,
+      "version": "7",
+      "when": 1798515530425,
+      "tag": "0117_curious_franklin_storm",
+      "breakpoints": true
+    },
+    {
+      "idx": 118,
+      "version": "7",
+      "when": 1798519231372,
+      "tag": "0118_lean_azazel",
+      "breakpoints": true
+    },
+    {
+      "idx": 119,
+      "version": "7",
+      "when": 1798525003625,
+      "tag": "0119_hot_blizzard",
+      "breakpoints": true
     }
   ]
 }

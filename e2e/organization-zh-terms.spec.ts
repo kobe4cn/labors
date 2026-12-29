@@ -72,7 +72,7 @@ test("中文界面：底部导航「企业」进列表页，页标题、注册�
     await expect(nameLabel).toHaveCount(1);
     await expect(page.getByText("Organization")).toHaveCount(0);
     await nameLabel.fill(ORG_NAME);
-    await page.getByLabel("NZBN").fill("9429041234567");
+    await page.getByLabel("NZBN").fill("9429041234568");
     await page.getByRole("button", { name: "注册", exact: true }).click();
     await expect(page).toHaveURL(/\/requester\/organizations$/);
 

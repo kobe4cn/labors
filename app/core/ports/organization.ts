@@ -56,19 +56,35 @@ export class OrganizationMemberExistsError extends Error {
   }
 }
 
+/**
+ * createOrganization / createOrganizationWithAdmin 时该 NZBN 已被另一个
+ * Organization 注册（含并发下撞 organizations_nzbn_unique 唯一约束，
+ * #3300——UAT 里并发提交同一 NZBN 建出了两个企业）。调用方用
+ * instanceof 判断。错误信息里不带 NZBN 原值。
+ */
+export class OrganizationNzbnTakenError extends Error {
+  constructor() {
+    super("createOrganization: nzbn is already registered");
+    this.name = "OrganizationNzbnTakenError";
+  }
+}
+
 /** Organization 与 Member 的持久化（#466 从 Repository 拆出）。 */
 export interface OrganizationRepository {
   /**
    * 注册 Organization（#184）：id 由仓库分配；name / nzbn / gstNumber
    * 已由 core 层校验（app/core/organization.ts），仓库不再校验。
-   * createdAt 用调用方（经 Clock）给的值。
+   * createdAt 用调用方（经 Clock）给的值。NZBN 已被注册（含并发撞
+   * organizations_nzbn_unique，#3300）时抛 OrganizationNzbnTakenError。
    */
   createOrganization(org: Omit<Organization, "id">): Promise<Organization>;
   getOrganization(id: string): Promise<Organization | undefined>;
   /**
    * 单事务建组织并把 adminUserId 加为 admin 成员（#247，ADR 0005）：
    * 组织和成员要么都写入、要么都不写，第二步失败不会留下没有管理员
-   * 的孤儿组织。注册（register）只走这一条路。
+   * 的孤儿组织。注册（register）只走这一条路。NZBN 已被注册（含并发撞
+   * organizations_nzbn_unique，#3300）时抛 OrganizationNzbnTakenError，
+   * 事务回滚后不留下成员行。
    */
   createOrganizationWithAdmin(
     org: Omit<Organization, "id">,

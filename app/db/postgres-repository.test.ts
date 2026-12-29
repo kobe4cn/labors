@@ -80,7 +80,10 @@ import type {
   Translator,
   User,
 } from "../core/ports";
-import { JobPhotosAlreadySavedError } from "../core/ports";
+import {
+  JobPhotosAlreadySavedError,
+  OrganizationNzbnTakenError,
+} from "../core/ports";
 import { repositoryContract } from "../core/repository-contract";
 import { createChat } from "../core/chat";
 import {
@@ -3814,6 +3817,74 @@ describePg("claimJobRefundedNotice 与两进程并发派发（PG，#3298）", ()
   });
 });
 
+// 并发注册同一 NZBN（#3300，UAT ORG-004）：应用层的「已存在」检查和
+// 插入不在同一个原子操作里会漏，organizations_nzbn_unique 是唯一判定
+// 点。InMemory 单线程没有真并发，只在 PG 跑（用例名单独列出）。
+describePg("并发注册同一 NZBN（PG 专属，#3300）", () => {
+  let poolA: Pool;
+  let poolB: Pool;
+
+  beforeAll(async () => {
+    poolA = new Pool({ connectionString: pgTestUrl() });
+    poolB = new Pool({ connectionString: pgTestUrl() });
+    await runMigrations(poolA);
+  });
+
+  beforeEach(async () => {
+    await truncateAll(poolA);
+    // 预热两个池的连接（理由同 #375 的两池用例）：poolB 的第一条查询
+    // 要先建连接，落在另一方提交之后，竞态会被连接延迟掩盖。
+    await Promise.all([poolA.query("SELECT 1"), poolB.query("SELECT 1")]);
+  });
+
+  afterAll(async () => {
+    await poolA.end();
+    await poolB.end();
+  });
+
+  it("两池并发 createOrganizationWithAdmin 同一 NZBN（Promise.allSettled）：恰好一次成功，落败方抛 OrganizationNzbnTakenError，组织与成员行各只有一行", async () => {
+    const repoA = new PostgresRepository(poolA);
+    const repoB = new PostgresRepository(poolB);
+    // organization_members 的外键到 users：admin 先建好（同 #247 用例）。
+    const admin = await repoA.createUser({
+      phone: "+64219993050",
+      role: "requester",
+    });
+    const input = {
+      name: "UAT Race Ltd",
+      nzbn: "9429039990001",
+      createdAt: new Date("2026-12-08T08:00:00.000Z"),
+    };
+
+    const results = await Promise.allSettled([
+      repoA.createOrganizationWithAdmin(input, admin.id),
+      repoB.createOrganizationWithAdmin(input, admin.id),
+    ]);
+
+    // 不依赖哪次先落锁：一次成功、一次以业务错误落败（不是 500）。
+    const fulfilled = results.filter((r) => r.status === "fulfilled");
+    const rejected = results.filter((r) => r.status === "rejected");
+    expect(fulfilled).toHaveLength(1);
+    expect(rejected).toHaveLength(1);
+    expect((rejected[0] as PromiseRejectedResult).reason).toBeInstanceOf(
+      OrganizationNzbnTakenError,
+    );
+
+    // 表里该 NZBN 只有 1 行，成员表也只有 1 行（事务回滚到行级）。
+    const orgRows = await poolA.query<{ n: number }>(
+      "SELECT count(*)::int AS n FROM organizations WHERE nzbn = $1",
+      [input.nzbn],
+    );
+    expect(orgRows.rows[0].n).toBe(1);
+    const memberRows = await poolA.query<{ n: number }>(
+      "SELECT count(*)::int AS n FROM organization_members",
+    );
+    expect(memberRows.rows[0].n).toBe(1);
+    // admin 名下可见的还是成功那一家。
+    expect(await repoA.listOrganizationsForUser(admin.id)).toHaveLength(1);
+  });
+});
+
 // gateway_refund_events（#2128）的 PG 专属部分：同一退款号的事件并发
 // 到达时只落一行（InMemory 单线程没有真并发，只在 PG 跑）。
 describePg("gateway_refund_events 并发写（PG 专属，#2128）", () => {
@@ -5392,10 +5463,11 @@ describePg("listOrganizationsForUser SQL 形状与次数（PG 专属）", () => 
       phone: "+64211234589",
       role: "requester",
     });
-    for (const name of ["形状查询甲", "形状查询乙"]) {
+    for (const [i, name] of ["形状查询甲", "形状查询乙"].entries()) {
       const org = await repo.createOrganization({
         name,
-        nzbn: "9429035681281",
+        // 同一 NZBN 只能建一家（#3300）：两家夹具各用一个 NZBN。
+        nzbn: `942903568128${i}`,
         createdAt: new Date("2026-01-08T08:00:00.000Z"),
       });
       await repo.addOrganizationMember({
@@ -5487,18 +5559,19 @@ describePg(
         role: "requester",
       });
       // 与本人无关的 Organization 先造一批：次数不随 Organization 总数增长。
-      for (const name of ["无关组织甲", "无关组织乙", "无关组织丙"]) {
+      // 同一 NZBN 只能建一家（#3300）：夹具里每家各用一个 NZBN。
+      for (const [i, name] of ["无关组织甲", "无关组织乙", "无关组织丙"].entries()) {
         await repo.createOrganization({
           name,
-          nzbn: "9429035681285",
+          nzbn: `942903568128${i}`,
           createdAt: new Date("2026-01-09T08:00:00.000Z"),
         });
       }
       const ownOrgNames = ["本人组织甲", "本人组织乙"];
-      for (const name of ownOrgNames) {
+      for (const [i, name] of ownOrgNames.entries()) {
         const org = await repo.createOrganization({
           name,
-          nzbn: "9429035681286",
+          nzbn: `942903568129${i}`,
           createdAt: new Date("2026-01-09T09:00:00.000Z"),
         });
         await repo.addOrganizationMember({
@@ -6561,7 +6634,8 @@ describePg("PostgresRepository 并发（ADR 0005 条件 UPDATE）", () => {
     for (let round = 0; round < 10; round++) {
       const org = await repo.createOrganization({
         name: `并发移除管理员 ${round}`,
-        nzbn: "9429035681278",
+        // 每轮一家：NZBN 唯一约束（#3300）下夹具不能复用同一 NZBN。
+        nzbn: `9429035681${String(300 + round).padStart(3, "0")}`,
         createdAt: OTP_NOW,
       });
       // userId 先建好真实用户：#248 会给 organization_members 补外键。

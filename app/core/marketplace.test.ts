@@ -6177,6 +6177,8 @@ describe("reopenAfterNoShow：No-show 后重新放出（#2658）", () => {
     expect(judged).toMatchObject({ status: "withdrawn" });
     expect(judged?.noShowAt?.getTime()).toBe(judgedAt.getTime());
     expect(judged?.abandonedAt).toBeUndefined();
+    // 放出时刻落在被放出的这条 Assignment 上（#3318），与 Job 的一致。
+    expect(judged?.reopenedAt?.getTime()).toBe(clock.now().getTime());
   });
 
   it("getAssignmentForJob：判定后、重新放出后仍返回 No-show 行；新 Worker 重新 Grab 后返回新的那条（#3063）", async () => {
@@ -6374,6 +6376,13 @@ describe("reopenAfterNoShow：No-show 后重新放出（#2658）", () => {
       noShowAt: secondJudgedAt,
     });
     expect(secondAfter?.abandonedAt).toBeUndefined();
+    // 每轮放出的时刻落在被放出的那条 Assignment 上（#3318）：A1 带
+    // 第一次放出的时刻（10:00）、A2 带第二次的（12:00），多次放出
+    // 逐条可查。
+    expect(firstAfter?.reopenedAt?.getTime()).toBe(
+      new Date("2026-12-09T10:00:00.000Z").getTime(),
+    );
+    expect(secondAfter?.reopenedAt?.getTime()).toBe(clock.now().getTime());
   });
 
   // #2678 的提示：重新放出 + 被别人再 Grab 之后，命令手里的 A1 快照
@@ -7017,7 +7026,7 @@ describe("Abandonment（#631）", () => {
   });
 
   it("Check-in 后、窗口开始后放弃：Job 同样转 expired；待批准 Variation 不挡（#632 同款），退款按托管净额算、待批准的追加不退", async () => {
-    const { marketplace, clock, job, assignment } =
+    const { marketplace, clock, repo, job, assignment } =
       await grabbedPlumbingAssignment();
     // 签到时间规则（#1541，#1615 调夹具）：拨到开放时刻再签到
     clock.set(checkInOpensAt(job.timeWindow));
@@ -7047,6 +7056,78 @@ describe("Abandonment（#631）", () => {
       }),
     ]);
     expect(balances(entries).get("FEE")).toBe(500);
+    // 放弃时待批准的 Variation 一并改为 rejected（#3321，同免责退出）
+    const stored = await repo.getAssignment(assignment.id);
+    expect(stored?.variations).toHaveLength(1);
+    expect(stored?.variations[0]).toMatchObject({
+      status: "rejected",
+      respondedAt: clock.now(),
+    });
+  });
+
+  it("Check-in 后、开始前带待批准 Variation 放弃：Variation 改为 rejected、写 respondedAt，Job 回 open（#3321）", async () => {
+    const { marketplace, clock, repo, job, assignment } =
+      await grabbedPlumbingAssignment();
+    clock.set(checkInOpensAt(job.timeWindow));
+    await marketplace.checkIn("w1", assignment.id, {
+      beforePhotos: [withCapture("before-photo-bytes")],
+    });
+    await marketplace.proposeVariation("w1", assignment.id, {
+      amount: 2_500,
+      note: { text: "Stairs involved", lang: "en" },
+    });
+    expect(
+      (await repo.getAssignment(assignment.id))?.variations[0]?.status,
+    ).toBe("pending");
+    clock.advance(60_000);
+    const abandonedAt = clock.now();
+
+    const ledgerBefore = await marketplace.getLedger();
+    const abandoned = await marketplace.abandon("w1", assignment.id);
+
+    expect(abandoned).toMatchObject({ status: "withdrawn", abandonedAt });
+    expect((await marketplace.getJob(job.id))?.status).toBe("open");
+    const stored = await repo.getAssignment(assignment.id);
+    expect(stored).toMatchObject({ status: "withdrawn", abandonedAt });
+    expect(stored?.variations).toHaveLength(1);
+    expect(stored?.variations[0]).toMatchObject({
+      status: "rejected",
+      respondedAt: abandonedAt,
+      amount: 2_500,
+    });
+    // 未付款的 pending 改 rejected 不产生任何分录（开始前放弃本身也不记账）
+    expect(await marketplace.getLedger()).toEqual(ledgerBefore);
+  });
+
+  it("放弃读到待批准 Variation 后、落库前发单方抢先批准：放弃被拒，Variation 保持 approved、Assignment 仍 checkedIn（#3321）", async () => {
+    const { marketplace, clock, repo, job, assignment } =
+      await grabbedPlumbingAssignment();
+    clock.set(checkInOpensAt(job.timeWindow));
+    await marketplace.checkIn("w1", assignment.id, {
+      beforePhotos: [withCapture("before-photo-bytes")],
+    });
+    await marketplace.proposeVariation("w1", assignment.id, {
+      amount: 2_500,
+      note: { text: "Stairs involved", lang: "en" },
+    });
+    // 放弃读完 Assignment 快照后第一次 getJob 时插入批准，模拟并发里批准先落库
+    const getJob = repo.getJob.bind(repo);
+    let approving: Promise<unknown> | undefined;
+    repo.getJob = async (id) => {
+      if (approving === undefined) {
+        approving = marketplace.approveVariation("r1", assignment.id);
+        await approving;
+      }
+      return getJob(id);
+    };
+
+    await expect(marketplace.abandon("w1", assignment.id)).rejects.toThrow(
+      /no longer abandonable/,
+    );
+    const stored = await repo.getAssignment(assignment.id);
+    expect(stored?.status).toBe("checkedIn");
+    expect(stored?.abandonedAt).toBeUndefined();
+    expect(stored?.variations.at(-1)?.status).toBe("approved");
   });
 
   it("Check-in 后、开始前放弃：Job 同样回 open、不记账", async () => {
@@ -16813,6 +16894,8 @@ describe("72 小时自动 Acceptance（advanceToNow）", () => {
     const current = await marketplace.getAssignment(assignment.id);
     expect(current?.status).toBe("accepted");
     expect(current?.acceptedAt).toEqual(clock.now());
+    // 验收方式落库（#3318）：自动推进记 auto。
+    expect(current?.acceptanceMethod).toBe("auto");
 
     const entries = await marketplace.getLedger();
     const acceptance = entries.filter((e) => e.memo === "Acceptance");
@@ -16909,6 +16992,11 @@ describe("72 小时自动 Acceptance（advanceToNow）", () => {
       await submittedAssignment();
 
     await marketplace.accept("r1", assignment.id);
+    // 验收方式落库（#3318）：手动验收记 manual，超窗的手动单不再被
+    // 推断成自动。
+    expect((await marketplace.getAssignment(assignment.id))?.acceptanceMethod).toBe(
+      "manual",
+    );
     clock.advance(ACCEPTANCE_WINDOW_MS + 24 * 3600_000);
     await marketplace.advanceToNow();
 

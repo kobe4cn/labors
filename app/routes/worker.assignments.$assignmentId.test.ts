@@ -2954,6 +2954,23 @@ describe("/worker/assignments/:assignmentId loader：最近一次打回（#1173�
     // 404 是 data(null, ...)：打回原因（用户内容）不该出现在响应里。
     expect(JSON.stringify(caught)).not.toContain("Not clean.");
   });
+
+  it("打回理由不下发给 Worker：loader 照常返回，序列化后没有运营事件记录的 events 键（#3319）", async () => {
+    const { loader, commitLogin, marketplace } = await loadAssignment();
+    await seedWorkerRouteUsers(workerRouteState.repo!);
+    const rejected = await seedRejectedAssignment(marketplace);
+    const cookie = await commitLogin(new Request("http://x/"), "worker-1");
+
+    // 先断言 loader 返回成功（打回不影响 Worker 页面的正常下发——上面
+    // 的 lastRejection 测试已覆盖理由只经 lastRejection 下发），再锁
+    // 「不显示打回理由」：运营事件记录（含打回理由）根本不下发给
+    // Worker，序列化后没有 events 键。
+    const result = (await loader(
+      assignmentLoaderArgs(rejected.id, { Cookie: cookie }),
+    )) as { lastRejection: { reason: string } | null };
+    expect(result.lastRejection!.reason).toBe("Not clean.");
+    expect(JSON.parse(JSON.stringify(result))).not.toHaveProperty("events");
+  });
 });
 
 describe("/worker/assignments/:assignmentId 页面：打回原因卡片（#1173）", () => {

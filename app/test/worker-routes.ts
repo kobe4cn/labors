@@ -407,14 +407,20 @@ export async function seedWorkerRouteUsers(
  * #247）。Organization 名义发布的 Job：requesterId 是 orgId（ADR 0007），
  * publishedBy 是 Member 的 user id（restricted，#203 的 JOB_FIELD_ACCESS）。
  */
+// organizations_nzbn_unique（#3300）后同一 NZBN 不能建两家：夹具每次
+// 调用生成不同的 13 位 NZBN（计数器拼前缀，9429035681 起步避开 UI
+// 注册用的 9429041… 段）。
+let seedOrganizationNzbnCounter = 0;
+
 export async function seedOrganization(
   repo: InMemoryRepository,
   name = "Kiwi Plumbing Ltd",
 ): Promise<Organization> {
+  const nzbn = `9429035681${String(200 + (seedOrganizationNzbnCounter++ % 800)).padStart(3, "0")}`;
   return repo.createOrganizationWithAdmin(
     {
       name,
-      nzbn: "9429035681278",
+      nzbn,
       createdAt: new Date("2026-01-05T08:00:00Z"),
     },
     "requester-1",

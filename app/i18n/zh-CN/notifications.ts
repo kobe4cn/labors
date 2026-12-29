@@ -13,6 +13,11 @@ import enNotifications from "../en/notifications";
 const zhCN: Record<keyof typeof enNotifications, string> = {
   "notifications.event.jobGrabbed": "你的工单「{title}」已被抢单。",
   "notifications.event.newJobAvailable": "新工单「{title}」可以抢单。",
+  // #3314（NOTI-006）：新单类通知带城区（{suburb}，Worker 浏览开放 Job
+  // 时可见的字段，ADR 0019）；查不到城区（未填地址、Job 已删除、查询
+  // 失败）时回落上面不带城区的文案。
+  "notifications.event.newJobAvailableWithSuburb":
+    "{suburb} 的新工单「{title}」可以抢单。",
   "notifications.event.evidenceSubmitted": "工单「{title}」已提交完工凭证。",
   // 打回（#1117）：Rework 译「返工」，Dispute 保留英文、Operator 译
   // 「运营」（#990、#1115 译名表）。
@@ -20,7 +25,10 @@ const zhCN: Record<keyof typeof enNotifications, string> = {
     "工单「{title}」的完工凭证已打回，请返工后再提交。",
   "notifications.event.evidenceRejectedDisputed":
     "工单「{title}」的完工凭证已打回并转为 Dispute，由运营裁决。",
-  "notifications.event.jobPaymentFailed": "工单「{title}」支付失败。",
+  // #3314（NOTI-029）：带下一步提示（与详情页「publish a new job to
+  // continue」同口径）；金额不进通知（#27 红线）。
+  "notifications.event.jobPaymentFailed":
+    "工单「{title}」支付失败，该工单不能继续，请重新发单。",
   "notifications.event.jobPaymentSucceeded": "工单「{title}」支付已成功。",
   // 退款已原路退回（#2885，#2826 拆 1/3）：不带金额，金额与状态在
   // 工单详情页看（#27 红线）。发出事件的退款派发规则由 #2826 的下一片
@@ -31,8 +39,11 @@ const zhCN: Record<keyof typeof enNotifications, string> = {
   // No-show 自动取消（#2897，#2828 拆 1/3）：不带扣分与取消原因，状态与
   // 退款进度在工单详情页看（#27 红线）。发出事件的 No-show 自动取消规则
   // 由 #2828 的下一片接上，本票只做文案与跳转。Worker 照译名表写「工人」。
+  // #3312（CAN-020）：自动取消和退款是两条通知（Job 上没有取消原因字段，
+  // 退款派发规则分不清自动取消），末句明说退款到账后会再通知，两条有
+  // 明确关联。
   "notifications.event.jobNoShowAutoCancelled":
-    "工人未到场，工单「{title}」已自动取消，款项将全额原路退回。",
+    "工人未到场，工单「{title}」已自动取消，全额退款到账后会再通知你。",
   // Guarantee 线下转账已退款（#3195，#3056 拆 2/6 之二）：发给发单方，
   // 不带金额与银行流水号，金额与状态在工单详情页看（#27 红线）。Job
   // 照译名表写「工单」，Guarantee 保留英文。发出事件的登记命令由
@@ -82,17 +93,31 @@ const zhCN: Record<keyof typeof enNotifications, string> = {
   "notifications.event.noShowAppealResolved.overturned": "你的 No-show 申诉成立，扣掉的 Reliability 已恢复（工单「{title}」）。",
   "notifications.event.noShowAppealResolved.upheld": "你的 No-show 申诉未成立，No-show 维持（工单「{title}」）。",
   "notifications.event.noShowOverturnedRequester": "该工人的 No-show 已撤销，退款不受影响（工单「{title}」）。",
+  // #3312（CAN-031）：申诉维持时发给发单方的结果通知，写法与上一条
+  // 对齐（工单标题放句末括号里）。
+  "notifications.event.noShowUpheldRequester": "该工人的 No-show 申诉未成立，No-show 维持（工单「{title}」）。",
   // 自动抢单的两个事件（#1951，#1114 拆 3/9）。术语照译名表：Auto-Grab
   // Rule、Reliability 保留英文，Grab → 抢单。autoGrabbed 插 Job 标题；
   // autoGrabPaused 不带业务数据、不写具体的 Reliability 分数（最后一句
   // 与设置页「已暂停」的说法一致：回到门槛后自动恢复生效）。
   "notifications.event.autoGrabbed": "你的 Auto-Grab Rule 已为你抢到工单「{title}」。",
+  // #3314（NOTI-006）：同上，带城区；查不到城区时回落上面不带城区的文案。
+  "notifications.event.autoGrabbedWithSuburb":
+    "你的 Auto-Grab Rule 已为你抢到 {suburb} 的工单「{title}」。",
   "notifications.event.autoGrabPaused":
     "你的 Auto-Grab Rule 已暂停：Reliability 低于门槛。Reliability 回到门槛后会自动恢复生效。",
   // Ban 的两个事件（#2011，#1504 拆 4/5）。Grab → 抢单（译名表）。不带
   // 理由、到期日等业务数据（#27 的红线，那两样在「我的」页的暂停提示
   // 区块显示）；解除后提示区块消失，文案要能单独看懂。
   "notifications.event.workerBanned": "平台已暂停你抢新单，点开查看理由和到期时间。",
+  // #3314：Ban 通知带到期日与理由（渲染时读取，不进事件——#27 的红线；
+  // {date} 服务端按语言格式化）。理由末尾标点由服务端去掉，不与模板的
+  // 句号重复。查不到生效中的 Ban（已解除 / 已到期 / 查询失败）时回落
+  // 上面不带理由的原文案。
+  "notifications.event.workerBannedWithReason":
+    "平台已暂停你抢新单，到 {date}（含当天）为止。理由：{reason}。到期后会自动恢复，详情见「我的」页。",
+  "notifications.event.workerBannedIndefiniteWithReason":
+    "平台已暂停你抢新单，直到平台解除。理由：{reason}。",
   "notifications.event.workerUnbanned": "平台已解除暂停，你可以重新抢单。",
   // 工作权利到期（#2752，ADR 0023）。术语照 GLOSSARY：Work Rights
   // Verification → 工作权利核验，不写「工签认证」；{date} 是签证到期日
@@ -102,8 +127,10 @@ const zhCN: Record<keyof typeof enNotifications, string> = {
     "你的工作权利已于 {date} 到期，请重新提交签证信息后再抢单。",
   // 收入已转账（#2829 1/2，ADR 0015）：不带批次行 id、金额、银行账号、
   // 流水号（#27 的红线），收入页已有这些信息。术语照 GLOSSARY Payout，
-  // 译法照收入页状态「已转账」，不写「提现」「结算」。
-  "notifications.event.payoutTransferred": "你的一笔收入已转账到银行账户。",
+  // 译法照收入页状态「已转账」，不写「提现」「结算」。到账时间：通常
+  // 1～2 天，用「天」不写「工作日」（2026-12-29 用户确认，#2948）。
+  "notifications.event.payoutTransferred":
+    "你的一笔收入已转账到银行账户，通常 1～2 天到账。",
   // 打款失败（#2919，#2831 拆 1/2，ADR 0015）：金额插进句中（例外，
   // 票面明确要求）；批次行 id、银行账号、户名、失败原因一概不出现。
   // 「收款设置」指「我的」页的银行账户区块，术语照 GLOSSARY。

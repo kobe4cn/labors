@@ -644,6 +644,26 @@ describe("/operator/categories/:categoryId 渲染：费率修改记录（#3054�
     expect(tds.filter((text) => text === rows[0]!.operator)).toHaveLength(2);
   });
 
+  it("操作人是没设 displayName 的 UUID：单元格里只有缩短 id，页面不出现完整 UUID（#3306）", () => {
+    const uuid = "0f1e2d3c-4b5a-4987-8c9d-0e1f2a3b4c5d";
+    const html = renderEditPage(undefined, "en", {
+      feeChanges: [
+        {
+          seq: 1,
+          at: "Dec 28, 2026, 3:00 PM",
+          field: "Payment fee",
+          change: "Follows global → Custom: 3% + NZ$0.50",
+          operator: "0f1e2d3c…",
+        },
+      ],
+    });
+
+    const tds = tdTexts(html);
+    // 先断言操作人单元格存在且唯一，再做否定断言（不空过）。
+    expect(tds.filter((text) => text === "0f1e2d3c…")).toHaveLength(1);
+    expect(html).not.toContain(uuid);
+  });
+
   it("空数组：整宽空态显示「暂无修改记录」的英文文案，没有数据行", () => {
     const html = renderEditPage(undefined, "en", { feeChanges: [] });
 

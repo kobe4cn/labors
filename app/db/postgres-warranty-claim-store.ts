@@ -93,6 +93,7 @@ function claimFromRow(row: WarrantyClaimRow): WarrantyClaim {
     claim.repairSubmittedAt = row.repairSubmittedAt;
   }
   if (row.closedAt !== null) claim.closedAt = row.closedAt;
+  if (row.timedOutAt !== null) claim.timedOutAt = row.timedOutAt;
   if (row.recoverySettledAt !== null) {
     claim.recoverySettledAt = row.recoverySettledAt;
   }
@@ -113,6 +114,9 @@ function columnsOf(update: WarrantyClaimUpdate) {
   }
   if (update.closedAt !== undefined) {
     columns.closedAt = update.closedAt;
+  }
+  if (update.timedOutAt !== undefined) {
+    columns.timedOutAt = update.timedOutAt;
   }
   if (update.repairPhotoRefs !== undefined) {
     columns.repairPhotoRefs = update.repairPhotoRefs;

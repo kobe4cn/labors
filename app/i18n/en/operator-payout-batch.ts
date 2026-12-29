@@ -57,4 +57,6 @@ export default {
     "Some of the information you entered is not valid. Check the bank reference and failure reason, then try again.",
   "operator.payoutBatch.error.alreadyRecorded":
     "This line already has a transfer result. Check the line's current status before trying again.",
+  "operator.payoutBatch.error.batchAlreadyRecorded":
+    "Every line in this batch already has a transfer result (someone else may have just recorded it), so nothing was recorded. Check each line's current status.",
 };

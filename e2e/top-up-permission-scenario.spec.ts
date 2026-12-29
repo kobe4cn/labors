@@ -93,7 +93,7 @@ test("场景：admin 从「我的 Job」进待补付详情可付可放弃，无�
   const organization = await repo.createOrganizationWithAdmin(
     {
       name: "E2E Top-up Scenario Org Ltd",
-      nzbn: "9429035681278",
+      nzbn: "9429039990011",
       createdAt: new Date(),
     },
     admin.id,

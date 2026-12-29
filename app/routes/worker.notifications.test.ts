@@ -225,9 +225,13 @@ describe("/worker/notifications loader：只看到自己的通知", () => {
       rows: Array<{ text: string }>;
     };
 
-    // 新的在前；worker-1 没设语言偏好：默认英文文案。
+    // 新的在前；worker-1 没设语言偏好：默认英文文案。newJobAvailable
+    // 带城区（#3314，NOTI-006：城区是 Worker 浏览开放 Job 时可见的
+    // 字段，ADR 0019）。
     expect(data.rows[0].text).toBe("Job \"Garden tidy-up\" has been accepted.");
-    expect(data.rows[1].text).toBe("New job \"Garden tidy-up\" is available to grab.");
+    expect(data.rows[1].text).toBe(
+      "New job \"Garden tidy-up\" in Mt Wellington is available to grab.",
+    );
     expect(JSON.stringify(data)).not.toContain(job.id);
   });
 
@@ -257,10 +261,141 @@ describe("/worker/notifications loader：只看到自己的通知", () => {
       rows: Array<{ text: string }>;
     };
 
-    // 新的在前；worker-zh 的语言偏好是 zh-CN。
+    // 新的在前；worker-zh 的语言偏好是 zh-CN。newJobAvailable 带城区
+    //（#3314，NOTI-006）。
     expect(data.rows[0].text).toBe("工单「Garden tidy-up」已验收。");
-    expect(data.rows[1].text).toBe("新工单「Garden tidy-up」可以抢单。");
+    expect(data.rows[1].text).toBe(
+      "Mt Wellington 的新工单「Garden tidy-up」可以抢单。",
+    );
     expect(JSON.stringify(data)).not.toContain(job.id);
+  });
+
+  // #3314（NOTI-006）：Job 没填地址（suburb 为空）时回落不带城区的
+  // 原文案，不出现空的「in 」「的」。
+  it("newJobAvailable：Job 没有城区时回落不带城区的文案（#3314）", async () => {
+    const { loader, commitLogin, notifier } = await loadNotifications();
+    await seedWorkerRouteUsers(workerRouteState.repo!);
+    const job = await workerRouteState.repo!.saveJob({
+      requesterId: "requester-1",
+      title: "No suburb job",
+      description: { text: "Mow the lawn", lang: "en" },
+      price: 12000,
+      timeWindow: {
+        start: new Date("2027-01-11T20:00:00Z"),
+        end: new Date("2027-01-11T22:00:00Z"),
+      },
+      status: "open",
+      publishedAt: new Date("2027-01-10T08:00:00Z"),
+      category: snapshotOfPreset("general-repair"),
+    });
+    await publish(notifier, "worker-1", {
+      kind: "newJobAvailable",
+      jobId: job.id,
+    });
+    const cookie = await commitLogin(new Request("http://x/"), "worker-1");
+
+    const data = (await loader(loaderArgs({ Cookie: cookie }))) as {
+      rows: Array<{ text: string }>;
+    };
+
+    // 先钉住文案存在，再断言没有城区片段（否定断言不空过，#1101）。
+    expect(data.rows).toHaveLength(1);
+    expect(data.rows[0].text).toBe(
+      'New job "No suburb job" is available to grab.',
+    );
+    expect(data.rows[0].text).not.toContain("in  ");
+  });
+
+  // #3314（NOTI-006）：getJobSuburbs 抛错（查库失败）时整页回落不带
+  // 城区的文案，loader 照常返回，整页只 warn 一条固定文案。
+  it("newJobAvailable：getJobSuburbs 抛错时回落不带城区的文案，整页只 warn 一条固定文案（#3314）", async () => {
+    const { loader, commitLogin, notifier } = await loadNotifications();
+    await seedWorkerRouteUsers(workerRouteState.repo!);
+    const job = await seedOpenJob(workerRouteState.repo!);
+    await publish(notifier, "worker-1", {
+      kind: "newJobAvailable",
+      jobId: job.id,
+    });
+    const cookie = await commitLogin(new Request("http://x/"), "worker-1");
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    const spy = vi
+      .spyOn(workerRouteState.repo!, "getJobSuburbs")
+      .mockRejectedValue(new Error("db down"));
+    try {
+      const data = (await loader(loaderArgs({ Cookie: cookie }))) as {
+        rows: Array<{ text: string }>;
+      };
+      expect(data.rows[0].text).toBe(
+        "New job \"Garden tidy-up\" is available to grab.",
+      );
+      expect(warn).toHaveBeenCalledTimes(1);
+      expect(warn.mock.calls[0]?.[0]).toBe(
+        "[notifications] 取 Job 城区失败，本页文案回落不带城区",
+      );
+    } finally {
+      warn.mockRestore();
+      spy.mockRestore();
+    }
+  });
+
+  // #3314（NOTI-006）：本页多条新单类通知只调一次 getJobSuburbs（jobId
+  // 与 getJobTitles 共用去重结果，不是 N+1）。
+  it("本页多条 newJobAvailable / autoGrabbed 只调一次 getJobSuburbs（不是 N+1）（#3314）", async () => {
+    const { loader, commitLogin, notifier } = await loadNotifications();
+    await seedWorkerRouteUsers(workerRouteState.repo!);
+    const first = await seedOpenJob(workerRouteState.repo!);
+    const second = await seedOpenJob(workerRouteState.repo!, undefined, {
+      slot: 1,
+    });
+    await publish(notifier, "worker-1", {
+      kind: "newJobAvailable",
+      jobId: first.id,
+    });
+    await publish(notifier, "worker-1", {
+      kind: "newJobAvailable",
+      jobId: second.id,
+    });
+    await publish(notifier, "worker-1", {
+      kind: "autoGrabbed",
+      jobId: first.id,
+      assignmentId: "asg-ag",
+    });
+    const cookie = await commitLogin(new Request("http://x/"), "worker-1");
+    const spy = vi.spyOn(workerRouteState.repo!, "getJobSuburbs");
+    try {
+      const data = (await loader(loaderArgs({ Cookie: cookie }))) as {
+        rows: Array<{ text: string }>;
+      };
+      expect(data.rows).toHaveLength(3);
+      expect(spy).toHaveBeenCalledTimes(1);
+      expect(spy.mock.calls[0][0]).toEqual(
+        expect.arrayContaining([first.id, second.id]),
+      );
+      expect(spy.mock.calls[0][0]).toHaveLength(2);
+    } finally {
+      spy.mockRestore();
+    }
+  });
+
+  // #3314：本页没有新单类通知时不查 getJobSuburbs。
+  it("本页没有 newJobAvailable / autoGrabbed 时不查 getJobSuburbs（#3314）", async () => {
+    const { loader, commitLogin, notifier } = await loadNotifications();
+    await seedWorkerRouteUsers(workerRouteState.repo!);
+    const job = await seedOpenJob(workerRouteState.repo!);
+    await publish(notifier, "worker-1", {
+      kind: "jobAccepted",
+      jobId: job.id,
+      assignmentId: "asg-a",
+      auto: false,
+    });
+    const cookie = await commitLogin(new Request("http://x/"), "worker-1");
+    const spy = vi.spyOn(workerRouteState.repo!, "getJobSuburbs");
+    try {
+      await loader(loaderArgs({ Cookie: cookie }));
+      expect(spy).not.toHaveBeenCalled();
+    } finally {
+      spy.mockRestore();
+    }
   });
 });
 
@@ -610,6 +745,33 @@ describe("Credential 驳回通知文案带驳回理由（#3034 1/2）：Worker �
     ]);
   });
 
+  // #3314：理由末尾自带句末标点时拼接前去掉，不与文案模板自带的
+  // 「。」/「.」重复（三种末尾标点，中英各断言完整文本）。
+  it("理由以「。」/「.」/「。。」结尾时，中英文案都不出现重复标点（#3314）", async () => {
+    vi.resetModules();
+    const { getServerNotifier } = await import("../core/marketplace.server");
+    const notifier = getServerNotifier() as FakeNotifier;
+    await seedRejectedCredential(
+      "cred-rej-period",
+      "执照照片模糊，请重拍后重新上传。",
+    );
+    await seedRejectedCredential("cred-rej-dot", "照片模糊.");
+    await seedRejectedCredential("cred-rej-double", "照片模糊。。");
+    await publishRejection(notifier, "cred-rej-period");
+    await publishRejection(notifier, "cred-rej-dot");
+    await publishRejection(notifier, "cred-rej-double");
+    expect(await textsOf("en")).toEqual([
+      "Your Credential was rejected: 执照照片模糊，请重拍后重新上传. Please update it and resubmit.",
+      "Your Credential was rejected: 照片模糊. Please update it and resubmit.",
+      "Your Credential was rejected: 照片模糊. Please update it and resubmit.",
+    ]);
+    expect(await textsOf("zh-CN")).toEqual([
+      "你的 Credential 已被驳回，理由：执照照片模糊，请重拍后重新上传。请更新后重新提交。",
+      "你的 Credential 已被驳回，理由：照片模糊。请更新后重新提交。",
+      "你的 Credential 已被驳回，理由：照片模糊。请更新后重新提交。",
+    ]);
+  });
+
   it("理由超过 140 个码点：按码点截断加 …，不切坏代理对", async () => {
     vi.resetModules();
     const { getServerNotifier } = await import("../core/marketplace.server");
@@ -760,34 +922,34 @@ describe("自动抢单通知（#1951）：Worker 一侧的双语文案", () => {
     return { texts: data.rows.map((row) => row.text).reverse(), jobId: job.id };
   }
 
-  it("en：逐条完整文案，autoGrabbed 带 Job 标题", async () => {
+  it("en：逐条完整文案，autoGrabbed 带 Job 标题与城区（#3314）", async () => {
     const { texts } = await textsOf("en");
     expect(texts).toEqual([
-      'Your Auto-Grab Rule grabbed job "Garden tidy-up" for you.',
+      'Your Auto-Grab Rule grabbed job "Garden tidy-up" in Mt Wellington for you.',
       "Your Auto-Grab Rule has been paused because your Reliability fell below the threshold. It takes effect again automatically once your Reliability recovers.",
     ]);
   });
 
-  it("zh-CN：逐条完整文案（Auto-Grab Rule / Reliability 保留英文），autoGrabbed 带 Job 标题", async () => {
+  it("zh-CN：逐条完整文案（Auto-Grab Rule / Reliability 保留英文），autoGrabbed 带 Job 标题与城区（#3314）", async () => {
     const { texts } = await textsOf("zh-CN");
     expect(texts).toEqual([
-      "你的 Auto-Grab Rule 已为你抢到工单「Garden tidy-up」。",
+      "你的 Auto-Grab Rule 已为你抢到 Mt Wellington 的工单「Garden tidy-up」。",
       "你的 Auto-Grab Rule 已暂停：Reliability 低于门槛。Reliability 回到门槛后会自动恢复生效。",
     ]);
   });
 
-  it("两种文案都不含地址、价格、电话这类业务数据（#27 红线）", async () => {
+  it("autoGrabPaused 与其余文案不含地址、价格、电话这类业务数据（#27 红线）", async () => {
     const { texts, jobId } = await textsOf("en");
     // 空列表会让不含断言白白通过：先钉住两条都在、autoGrabbed 显示标题。
     expect(texts).toHaveLength(2);
     expect(texts[0]).toContain("Garden tidy-up");
-    // autoGrabPaused 不带业务数据：连 Job 标题也不出现。
+    // autoGrabPaused 不带业务数据：连 Job 标题与城区也不出现。
     expect(texts[1]).not.toContain("Garden tidy-up");
+    expect(texts[1]).not.toContain("Mt Wellington");
     for (const text of texts) {
       expect(text).not.toContain(jobId);
       expect(text).not.toContain("+64");
       expect(text).not.toContain("Main Street");
-      expect(text).not.toContain("Mt Wellington");
       expect(text).not.toContain("1060");
       expect(text).not.toContain("$");
     }
@@ -826,6 +988,8 @@ describe("Ban 通知（#2011）：Worker 一侧的双语文案", () => {
 
   it("en：逐条完整文案", async () => {
     const { texts } = await textsOf("en");
+    // workerBanned 渲染时库里没有生效中的 Ban（只发了事件、没下 Ban），
+    // 按设计回落 #2011 的旧文案；#3314 的带理由文案见下面专用的 describe。
     expect(texts).toEqual([
       "The platform has paused you from grabbing new jobs. Open to see the reason and end date.",
       "You can grab new jobs again. The platform has lifted the pause.",
@@ -851,6 +1015,231 @@ describe("Ban 通知（#2011）：Worker 一侧的双语文案", () => {
       expect(text).not.toContain("Repeated no-shows");
       expect(text).not.toContain("2026");
       expect(text).not.toContain("$");
+    }
+  });
+});
+
+describe("Ban 通知带期限与理由（#3314）：Worker 一侧的双语文案", () => {
+  /**
+   * 共用 loader 直测（写法照上面 #2011 describe 的 textsOf）：先用
+   * repo.banWorker 给 worker-1 造一个真实的 Ban（理由与到期日来自
+   * Ban 事件，渲染时 activeBanFor 读回），再发一条 workerBanned 通知，
+   * 返回文案（新的在前 → reverse 后按 publish 顺序）。expiresAt 传
+   * null 表示不设到期（持续到平台解除）。
+   */
+  async function textsOf(
+    lang: "en" | "zh-CN",
+    expiresAt: Date | null,
+    reason = "Repeated no-shows",
+  ) {
+    vi.resetModules();
+    const { loadNotificationsPage } = await import(
+      "../notifications/notifications-page.server"
+    );
+    const { getServerNotifier } = await import("../core/marketplace.server");
+    const notifier = getServerNotifier() as FakeNotifier;
+    // banWorker 要库里真有这个 Worker（还有下 Ban 的 operator-1）。
+    await seedWorkerRouteUsers(workerRouteState.repo!);
+    await workerRouteState.repo!.banWorker({
+      workerId: "worker-1",
+      operatorId: "operator-1",
+      reason,
+      expiresAt,
+      at: new Date("2026-12-29T00:00:00Z"),
+    });
+    await publish(notifier, "worker-1", { kind: "workerBanned" });
+    const user: User = {
+      id: "worker-1",
+      phone: "+64210000002",
+      role: "worker",
+      sessionVersion: 0,
+      createdAt: new Date(),
+    };
+    const data = await loadNotificationsPage(
+      user,
+      lang,
+      new URL("http://x/worker/notifications"),
+    );
+    return data.rows.map((row) => row.text).reverse();
+  }
+
+  it("en：有到期日时文案含到期日与理由（#3314）", async () => {
+    // 到期日写最后生效的奥克兰本地日（22:00Z 即 NZ 2 月 2 日 11:00，含当天，
+    // 与「我的」页 Ban 区块同口径），期望值
+    // 用同一个函数拼出，测试钉住 {date} 占位符插的是 Ban 的到期时刻。
+    const expiresAt = new Date("2099-02-01T22:00:00Z");
+    expect(await textsOf("en", expiresAt)).toEqual([
+      `The platform has paused you from grabbing new jobs until 2 Feb 2099 (inclusive). Reason: Repeated no-shows. You can grab again automatically after that date; see Me for details.`,
+    ]);
+  });
+
+  it("zh-CN：有到期日时文案含到期日与理由（#3314）", async () => {
+    const expiresAt = new Date("2099-02-01T22:00:00Z");
+    expect(await textsOf("zh-CN", expiresAt)).toEqual([
+      `平台已暂停你抢新单，到 2099年2月2日（含当天）为止。理由：Repeated no-shows。到期后会自动恢复，详情见「我的」页。`,
+    ]);
+  });
+
+  it("en：不设到期时文案写明持续到平台解除（#3314）", async () => {
+    expect(await textsOf("en", null)).toEqual([
+      "The platform has paused you from grabbing new jobs until it lifts the pause. Reason: Repeated no-shows.",
+    ]);
+  });
+
+  it("zh-CN：不设到期时文案写明持续到平台解除（#3314）", async () => {
+    expect(await textsOf("zh-CN", null)).toEqual([
+      "平台已暂停你抢新单，直到平台解除。理由：Repeated no-shows。",
+    ]);
+  });
+
+  it("理由末尾自带句号时去掉，不与模板的句号重复（#3314）", async () => {
+    expect(await textsOf("en", null, "Repeated no-shows.")).toEqual([
+      "The platform has paused you from grabbing new jobs until it lifts the pause. Reason: Repeated no-shows.",
+    ]);
+  });
+
+  // 查不到生效中的 Ban（已解除 / 已到期 / 未 Ban / 查询失败）回落
+  // 原文案（#2011 的旧文案要能单独看懂），理由与日期都不出现。
+  it("已解除后回落原文案，不出现理由（#3314）", async () => {
+    vi.resetModules();
+    const { loadNotificationsPage } = await import(
+      "../notifications/notifications-page.server"
+    );
+    const { getServerNotifier } = await import("../core/marketplace.server");
+    const notifier = getServerNotifier() as FakeNotifier;
+    await seedWorkerRouteUsers(workerRouteState.repo!);
+    await workerRouteState.repo!.banWorker({
+      workerId: "worker-1",
+      operatorId: "operator-1",
+      reason: "Repeated no-shows",
+      expiresAt: new Date("2099-02-01T22:00:00Z"),
+      at: new Date("2026-12-29T00:00:00Z"),
+    });
+    await workerRouteState.repo!.unbanWorker({
+      workerId: "worker-1",
+      operatorId: "operator-1",
+      reason: "Resolved",
+      at: new Date("2026-12-29T01:00:00Z"),
+    });
+    await publish(notifier, "worker-1", { kind: "workerBanned" });
+    const user: User = {
+      id: "worker-1",
+      phone: "+64210000002",
+      role: "worker",
+      sessionVersion: 0,
+      createdAt: new Date(),
+    };
+    const data = await loadNotificationsPage(
+      user,
+      "en",
+      new URL("http://x/worker/notifications"),
+    );
+    expect(data.rows.map((row) => row.text)).toEqual([
+      "The platform has paused you from grabbing new jobs. Open to see the reason and end date.",
+    ]);
+  });
+
+  it("activeBanFor 抛错（查询失败）时回落原文案，整页只 warn 一条固定文案（#3314）", async () => {
+    vi.resetModules();
+    const { loadNotificationsPage } = await import(
+      "../notifications/notifications-page.server"
+    );
+    const { getServerNotifier } = await import("../core/marketplace.server");
+    const notifier = getServerNotifier() as FakeNotifier;
+    await publish(notifier, "worker-1", { kind: "workerBanned" });
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    const spy = vi
+      .spyOn(workerRouteState.repo!, "activeBanFor")
+      .mockRejectedValue(new Error("db down"));
+    try {
+      const user: User = {
+        id: "worker-1",
+        phone: "+64210000002",
+        role: "worker",
+        sessionVersion: 0,
+        createdAt: new Date(),
+      };
+      const data = await loadNotificationsPage(
+        user,
+        "en",
+        new URL("http://x/worker/notifications"),
+      );
+      expect(data.rows.map((row) => row.text)).toEqual([
+        "The platform has paused you from grabbing new jobs. Open to see the reason and end date.",
+      ]);
+      expect(warn).toHaveBeenCalledTimes(1);
+      expect(warn.mock.calls[0]?.[0]).toBe(
+        "[notifications] 取 Ban 期限与理由失败，本页文案回落原文案",
+      );
+    } finally {
+      warn.mockRestore();
+      spy.mockRestore();
+    }
+  });
+
+  it("本页多条 workerBanned 只调一次 activeBanFor（不是 N+1）（#3314）", async () => {
+    vi.resetModules();
+    const { loadNotificationsPage } = await import(
+      "../notifications/notifications-page.server"
+    );
+    const { getServerNotifier } = await import("../core/marketplace.server");
+    const notifier = getServerNotifier() as FakeNotifier;
+    await seedWorkerRouteUsers(workerRouteState.repo!);
+    await workerRouteState.repo!.banWorker({
+      workerId: "worker-1",
+      operatorId: "operator-1",
+      reason: "Repeated no-shows",
+      expiresAt: new Date("2099-02-01T22:00:00Z"),
+      at: new Date("2026-12-29T00:00:00Z"),
+    });
+    await publish(notifier, "worker-1", { kind: "workerBanned" });
+    await publish(notifier, "worker-1", { kind: "workerBanned" });
+    const spy = vi.spyOn(workerRouteState.repo!, "activeBanFor");
+    try {
+      const user: User = {
+        id: "worker-1",
+        phone: "+64210000002",
+        role: "worker",
+        sessionVersion: 0,
+        createdAt: new Date(),
+      };
+      const data = await loadNotificationsPage(
+        user,
+        "en",
+        new URL("http://x/worker/notifications"),
+      );
+      expect(data.rows).toHaveLength(2);
+      expect(spy).toHaveBeenCalledTimes(1);
+    } finally {
+      spy.mockRestore();
+    }
+  });
+
+  it("本页没有 workerBanned 时不查 activeBanFor（#3314）", async () => {
+    vi.resetModules();
+    const { loadNotificationsPage } = await import(
+      "../notifications/notifications-page.server"
+    );
+    const { getServerNotifier } = await import("../core/marketplace.server");
+    const notifier = getServerNotifier() as FakeNotifier;
+    await publish(notifier, "worker-1", { kind: "workerUnbanned" });
+    const spy = vi.spyOn(workerRouteState.repo!, "activeBanFor");
+    try {
+      const user: User = {
+        id: "worker-1",
+        phone: "+64210000002",
+        role: "worker",
+        sessionVersion: 0,
+        createdAt: new Date(),
+      };
+      await loadNotificationsPage(
+        user,
+        "en",
+        new URL("http://x/worker/notifications"),
+      );
+      expect(spy).not.toHaveBeenCalled();
+    } finally {
+      spy.mockRestore();
     }
   });
 });
@@ -995,6 +1384,9 @@ describe("工作权利到期通知（#2752）：Worker 一侧的双语文案", (
     expect(texts).toEqual([
       "Your work rights expired on 12 Mar 2027. Please resubmit your visa details to keep grabbing jobs.",
     ]);
+    // 有到期日的通知不含金额（#3314，AC2）。
+    expect(texts[0]).not.toContain("NZ$");
+    expect(texts[0]).not.toContain("$");
   });
 
   it("zh-CN：整句文案含按语言格式化的到期日与重新提交提示", async () => {
@@ -1002,6 +1394,9 @@ describe("工作权利到期通知（#2752）：Worker 一侧的双语文案", (
     expect(texts).toEqual([
       "你的工作权利已于 2027年3月12日 到期，请重新提交签证信息后再抢单。",
     ]);
+    // 有到期日的通知不含金额（#3314，AC2）。
+    expect(texts[0]).not.toContain("NZ$");
+    expect(texts[0]).not.toContain("$");
   });
 
   it("页面组件：文案按元素渲染恰好一次（#1101、#2752）", async () => {
@@ -1067,13 +1462,13 @@ describe("收入已转账通知（#2900）：Worker 一侧的双语文案", () =
   it("en：整句文案含到账提示", async () => {
     const { texts } = await textsOf("en");
     expect(texts).toEqual([
-      "One of your earnings has been transferred to your bank account.",
+      "One of your earnings has been transferred to your bank account and usually arrives within 1–2 days.",
     ]);
   });
 
   it("zh-CN：整句文案含到账提示", async () => {
     const { texts } = await textsOf("zh-CN");
-    expect(texts).toEqual(["你的一笔收入已转账到银行账户。"]);
+    expect(texts).toEqual(["你的一笔收入已转账到银行账户，通常 1～2 天到账。"]);
   });
 
   it("页面组件：文案按元素渲染恰好一次，文案与地址都不含 payoutLineId（#1101、#2900）", async () => {
@@ -1083,7 +1478,7 @@ describe("收入已转账通知（#2900）：Worker 一侧的双语文案", () =
       rows: [
         {
           id: "1",
-          text: "你的一笔收入已转账到银行账户。",
+          text: "你的一笔收入已转账到银行账户，通常 1～2 天到账。",
           read: false,
           createdAt: "2027/1/12 09:00",
         },
@@ -1097,7 +1492,7 @@ describe("收入已转账通知（#2900）：Worker 一侧的双语文案", () =
     // 漏渲染或重复渲染都会变红。
     const texts = notificationTexts(html);
     expect(texts).toHaveLength(1);
-    expect(texts).toEqual(["你的一笔收入已转账到银行账户。"]);
+    expect(texts).toEqual(["你的一笔收入已转账到银行账户，通常 1～2 天到账。"]);
     // 整页 HTML 里也不出现批次行 id（#27 红线）。
     expect(html).not.toContain("payout-line-1");
   });
@@ -1549,7 +1944,7 @@ describe("/worker/notifications loader：翻页（before 游标，#655）", () =
     });
   });
 
-  it("before 是别人的通知 id 或不存在的 id：列表为空，不泄露别人的通知", async () => {
+  it("before 是别人的通知 id 或不存在的 id：回落第一页，不泄露别人的通知", async () => {
     const { loader, commitLogin, notifier } = await loadNotifications();
     await seedWorkerRouteUsers(workerRouteState.repo!);
     await seedNotifications(notifier, 25);
@@ -1567,12 +1962,18 @@ describe("/worker/notifications loader：翻页（before 游标，#655）", () =
           `http://x/worker/notifications?before=${before}`,
         ),
       )) as {
-        rows: unknown[];
+        rows: Array<{ id: string }>;
+        before: string | null;
         olderHref: string | null;
       };
 
-      expect(data.rows).toEqual([]);
-      expect(data.olderHref).toBeNull();
+      // #3312（NOTI-040）：游标查不到（别人的或不存在的 id）时回落第一
+      // 页，不再显示空列表（页头 Unread 数与列表对不上）。
+      expect(data.rows.map((row) => row.id)).toEqual(
+        Array.from({ length: 20 }, (_, i) => String(25 - i)),
+      );
+      expect(data.before).toBeNull();
+      expect(data.olderHref).toBe("?before=6");
       expect(JSON.stringify(data)).not.toContain("job-r");
     }
   });

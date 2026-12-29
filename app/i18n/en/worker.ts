@@ -301,6 +301,11 @@ export default {
   "worker.assignment.photo.takenCountPrefix": "Photos taken: ",
   "worker.assignment.photo.takenCountSuffixSingular": " photo",
   "worker.assignment.photo.takenCountSuffix": " photos",
+  // Hint when one selection exceeds the cap (#3311): {n} is the cap (= the
+  // number of kept photos); the placeholder appears twice and every
+  // occurrence is replaced (i18n/template).
+  "worker.assignment.photo.truncated":
+    "Up to {n} photos; kept the first {n}.",
   // 已提交内容的展示区
   "worker.assignment.beforePhoto.title": "Photo before starting",
   "worker.assignment.submittedEvidence.title": "Submitted evidence",
@@ -321,6 +326,12 @@ export default {
   // {km} 由 formatExactDistance 填（≥1000 m 时换用这条，一位小数）
   "worker.assignment.location.mismatch.bodyKm":
     "Your location is about {km} km from the Job address. Are you on site?",
+  // Delivery Assignment completion evidence off-site copy (#3324): names
+  // the drop-off address; check-in still uses body / bodyKm above.
+  "worker.assignment.location.mismatch.bodyDropoff":
+    "Your location is about {m} m from the drop-off address. Are you on site?",
+  "worker.assignment.location.mismatch.bodyDropoffKm":
+    "Your location is about {km} km from the drop-off address. Are you on site?",
   "worker.assignment.location.mismatch.confirm": "Yes, I'm on site",
   "worker.assignment.location.mismatch.cancel": "Cancel",
   // 字段错误与 409：文案不带任何提交值（定位是隐私数据）
@@ -651,6 +662,10 @@ export default {
   "worker.me.reliability.recoveryTimedOut": "Warranty repair timed out",
   // No-show（#2548）：中文正文也直接用 No-show（GLOSSARY），分数不写进文案。
   "worker.me.reliability.noShow": "No-show",
+  // Overturned no-show row (#3311): the deduction is refunded in full; {n}
+  // is the refunded amount (fillTemplate; same wording as
+  // operator.workers.detail.reliability.overturned).
+  "worker.me.reliability.overturned": "Overturned, {n} points refunded",
   "worker.me.reliability.suspendedBefore": "You can't grab new jobs until",
   "worker.me.reliability.low":
     "Your Reliability score is too low to grab jobs.",

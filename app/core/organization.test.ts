@@ -46,11 +46,16 @@ function requester(n: number): Promise<User> {
   });
 }
 
+// NZBN 唯一约束（#3300）后同一用例建多家组织不能共用 NZBN：夹具每次
+// 调用生成不同的 13 位 NZBN（计数器拼前缀）。常量 NZBN 只留给直接
+// 断言格式与「已被注册」路径的用例。
+let registerOrgNzbnCounter = 0;
+
 /** 注册一个 Organization，返回 { 创建者, 组织 }。 */
 async function registerOrg(owner: User, name = "Test Property Ltd") {
   const organization = await orgs.register(owner, {
     name,
-    nzbn: NZBN,
+    nzbn: `12345678${String(90001 + (registerOrgNzbnCounter++ % 9999)).slice(0, 5)}`,
   });
   return { owner, organization };
 }
@@ -218,8 +223,13 @@ describe("register", () => {
   it("name 是正常非 ASCII（毛利语长音、中文、成对代理的 emoji）时注册成功并原样读回", async () => {
     const owner = await requester(1);
     const names = ["Māori Builders Ltd", "新西兰建筑有限公司", "Kiwi 🥝 Builders"];
+    let nonAsciiNzbn = 0;
     for (const name of names) {
-      const organization = await orgs.register(owner, { name, nzbn: NZBN });
+      // 同一 NZBN 已被注册（#3300）：一次注册一家，NZBN 各不同。
+      const organization = await orgs.register(owner, {
+        name,
+        nzbn: `12345678${String(80001 + nonAsciiNzbn++).slice(0, 5)}`,
+      });
       expect(organization.name).toBe(name);
       expect(await repo.getOrganization(organization.id)).toEqual(organization);
     }

@@ -84,6 +84,15 @@ export interface RequesterMarkCommands {
     workerId: string,
   ): Promise<RequesterMarkKind | undefined>;
   /**
+   * 该 Worker 被各 owner 标的全部标记（#3355，#3299）：ownerId → kind，
+   * 一条查询；没有标记的 owner 不在 Map 里。命令层据此一次配好一批
+   * Job 的 marks（可抢列表的查库次数不随 Requester 数增长），单张单的
+   * 判定仍走 requesterMarkFor。workerId 形状不合法返回空 Map。
+   */
+  requesterMarksForWorker(
+    workerId: string,
+  ): Promise<Map<string, RequesterMarkKind>>;
+  /**
    * worker 在这张 Job 的开放阶段里处于什么位置（#742）：读
    * job_open_phases（没有记录按直接公开处理，#742 的约定），按当前
    * 时刻折算成 hidden / waiting / open（openPhaseAccess）。mark 是
@@ -164,6 +173,9 @@ export function createRequesterMarkCommands(
     },
     requesterMarkFor(ownerId, workerId) {
       return repo.getRequesterMark(ownerId, workerId);
+    },
+    requesterMarksForWorker(workerId) {
+      return repo.listRequesterMarksForWorker(workerId);
     },
     async openPhaseAccessFor(job, workerId, mark, tierMemo) {
       const phase = await repo.getJobOpenPhase(job.id);

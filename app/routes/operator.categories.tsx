@@ -168,22 +168,37 @@ export default function OperatorCategoriesPage() {
     },
     {
       key: "priceGuide",
-      header: t(lang, "operator.categories.column.priceGuide"),
+      // 1440 宽下这三列曾被挤到折行（#3306）：表头与内容都单行。
+      header: (
+        <span className="whitespace-nowrap">
+          {t(lang, "operator.categories.column.priceGuide")}
+        </span>
+      ),
       align: "right",
       render: (row) => <span className="whitespace-nowrap">{row.priceGuide}</span>,
     },
     {
       key: "status",
-      header: t(lang, "operator.categories.column.status"),
-      render: (row) => row.status,
+      header: (
+        <span className="whitespace-nowrap">
+          {t(lang, "operator.categories.column.status")}
+        </span>
+      ),
+      render: (row) => (
+        <span className="whitespace-nowrap">{row.status}</span>
+      ),
     },
     {
       key: "edit",
-      header: t(lang, "operator.categories.column.edit"),
+      header: (
+        <span className="whitespace-nowrap">
+          {t(lang, "operator.categories.column.edit")}
+        </span>
+      ),
       render: (row) => (
         <Link
           to={`/operator/categories/${row.id}`}
-          className="inline-flex min-h-11 items-center font-medium text-primary hover:underline"
+          className="inline-flex min-h-11 whitespace-nowrap items-center font-medium text-primary hover:underline"
         >
           {t(lang, "operator.categories.edit")}
         </Link>

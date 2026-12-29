@@ -88,6 +88,7 @@ export default {
   "organizations.new.field.gstNumberHelp": "8 or 9 digits, if registered for GST",
   "organizations.new.error.name": "Enter a valid organization name",
   "organizations.new.error.nzbn": "NZBN must be 13 digits",
+  "organizations.new.error.nzbnTaken": "This NZBN is already registered",
   "organizations.new.error.gstNumber": "GST number must be 8 or 9 digits",
   "organizations.new.submit": "Register",
   "organizations.new.submitting": "Registering…",
