@@ -86,6 +86,7 @@ const zhCN: Record<keyof typeof enOrganizations, string> = {
   "organizations.new.field.gstNumberHelp": "8 或 9 位数字，已注册 GST 时填写",
   "organizations.new.error.name": "请输入合法的企业名称",
   "organizations.new.error.nzbn": "NZBN 必须是 13 位数字",
+  "organizations.new.error.nzbnTaken": "该 NZBN 已被注册",
   "organizations.new.error.gstNumber": "GST 号必须是 8 或 9 位数字",
   "organizations.new.submit": "注册",
   "organizations.new.submitting": "注册中…",

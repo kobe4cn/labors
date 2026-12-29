@@ -439,6 +439,72 @@ describe("/requester/organizations/new action：合法提交", () => {
   });
 });
 
+describe("/requester/organizations/new action：NZBN 已被注册（#3300）", () => {
+  it("另一家已用同一 NZBN 注册：409，errors.nzbn === \"taken\"，回显输入，不建第二个组织", async () => {
+    await seedActors();
+    const repo = workerRouteState.repo!;
+    const cookie = await cookieFor("requester-1");
+    // 先到者：另一个 Requester 已用这个 NZBN 建了组织（并发下先提交的
+    // 那家；约束是唯一判定点，这里直接造「已存在」的状态）。
+    const first = await repo.createUser({
+      id: "requester-2",
+      phone: "+64210000021",
+      role: "requester",
+    });
+    const existing = await repo.createOrganizationWithAdmin(
+      {
+        name: "First Mover Ltd",
+        nzbn: LEGAL_NZBN,
+        createdAt: new Date("2026-01-05T08:00:00Z"),
+      },
+      first.id,
+    );
+
+    const result = (await route.action(
+      actionArgs(
+        registerForm({
+          name: "Second Mover Ltd",
+          nzbn: LEGAL_NZBN,
+          gstNumber: "12345678",
+        }),
+        { cookie },
+      ),
+    )) as {
+      init?: ResponseInit;
+      data?: {
+        errors?: Record<string, string | undefined>;
+        values?: Record<string, string>;
+      };
+    };
+    // 409 + 字段错误，留在注册页改一改再提交，不是 500。
+    expect(result.init?.status).toBe(409);
+    expect(result.data?.errors?.nzbn).toBe("taken");
+    expect(result.data?.errors?.name).toBeUndefined();
+    expect(result.data?.errors?.gstNumber).toBeUndefined();
+    // 原输入回显（含 GST 号），不丢用户填的内容。
+    expect(result.data?.values).toEqual({
+      name: "Second Mover Ltd",
+      nzbn: LEGAL_NZBN,
+      gstNumber: "12345678",
+    });
+
+    // 不建第二个组织：库还是先到的那一家，requester-1 没有成员行、
+    // 先到者的组织与成员行原样不动。
+    expect(await repo.getOrganization(existing.id)).toEqual({
+      id: existing.id,
+      name: "First Mover Ltd",
+      nzbn: LEGAL_NZBN,
+      createdAt: new Date("2026-01-05T08:00:00Z"),
+    });
+    expect(await repo.listOrganizationMembershipsForUser("requester-1")).toEqual(
+      [],
+    );
+    const firstSide = await repo.listOrganizationsForUser("requester-2");
+    expect(firstSide).toHaveLength(1);
+    expect(firstSide[0].id).toBe(existing.id);
+  });
+});
+
 describe("/requester/organizations/new action：name 非法输入", () => {
   // 名称是展示型自由文本：core 的校验拒控制字符 / 空白 / 不可见字符
   //（malicious-inputs.test.ts 的 isValidOrganizationName 同口径）；斜杠、
@@ -692,6 +758,30 @@ describe("/requester/organizations/new 页面渲染", () => {
     expect(errorParagraphs[0]).toContain("GST number must be 8 or 9 digits");
     expect(html.match(/aria-invalid="true"/g)).toHaveLength(1);
   });
+
+  it.each([
+    { lang: "zh-CN" as const, taken: "该 NZBN 已被注册" },
+    { lang: "en" as const, taken: "This NZBN is already registered" },
+  ])(
+    "$lang：nzbn taken 的错误按元素显示「NZBN 已被注册」，不是格式提示",
+    ({ lang, taken }) => {
+      const html = renderPage(
+        { lang },
+        {
+          errors: { nzbn: "taken" },
+          values: { name: "Second Mover Ltd", nzbn: LEGAL_NZBN, gstNumber: "" },
+        },
+      );
+      // 恰好一条错误段落，且是「已被注册」的文案（段落唯一 + 文案精确
+      // 匹配，格式提示「13 位数字」不可能同时在显示）。
+      const errorParagraphs =
+        html.match(/<p[^>]*aria-live="polite"[^>]*>.*?<\/p>/g) ?? [];
+      expect(errorParagraphs).toHaveLength(1);
+      expect(errorParagraphs[0]).toContain(taken);
+      // 原输入回显在 nzbn 控件上。
+      expect(html).toContain(`value="${LEGAL_NZBN}"`);
+    },
+  );
 });
 
 describe("/requester/organizations/new meta", () => {

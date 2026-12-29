@@ -1824,7 +1824,11 @@ export const organizations = pgTable("organizations", {
 },
 // 存储层兜底（#248）：格式与 core 的 isValidNzbn / isValidGstNumber 一致。
 // PG 正则用 [0-9] 不用 \d（PG 的 \d 可能按 locale 匹配非 ASCII 数字）。
+// 同一 NZBN 只能有一个企业（#3300）：唯一约束是唯一判定点——并发的
+// 「已存在」检查和插入不在同一个原子操作里会漏（UAT ORG-004 建出两个），
+// 应用层不再写先查后插。
 (table) => [
+  unique("organizations_nzbn_unique").on(table.nzbn),
   check("organizations_nzbn_format", sql`${table.nzbn} ~ '^[0-9]{13}$'`),
   check(
     "organizations_gst_number_format",

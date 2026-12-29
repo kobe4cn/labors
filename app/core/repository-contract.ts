@@ -32,6 +32,7 @@ import {
   JobSubmissionDuplicateError,
   OperatorPermissionNotAllowedError,
   OrganizationMemberExistsError,
+  OrganizationNzbnTakenError,
   PaymentIntentConflictError,
   PhoneAlreadyRegisteredError,
   RatingAlreadyExistsError,
@@ -13692,6 +13693,52 @@ export function repositoryContract(
         createdAt: new Date("2026-01-05T08:00:00.000Z"),
       });
       expect(await repo.getOrganization(saved.id)).toEqual(saved);
+      expect(await repo.listOrganizationMembers(saved.id)).toEqual([
+        { orgId: saved.id, userId: admin.id, role: "admin" },
+      ]);
+    });
+
+    it("同一 NZBN 第二次创建抛 OrganizationNzbnTakenError，组织数与成员数不变（#3300）", async () => {
+      // userId 先建好用户：organization_members 有外键，别造悬挂引用。
+      const admin = await repo.createUser({
+        phone: "+64211234575",
+        role: "requester",
+      });
+      const saved = await repo.createOrganizationWithAdmin(
+        {
+          name: "Kiwi Plumbing Ltd",
+          nzbn: "9429035681278",
+          createdAt: new Date("2026-01-05T08:00:00.000Z"),
+        },
+        admin.id,
+      );
+
+      // 注册入口（createOrganizationWithAdmin）撞同一 NZBN：业务错误，
+      // 不是 500；先到者原样保留。
+      await expect(
+        repo.createOrganizationWithAdmin(
+          {
+            name: "Another Plumbing Ltd",
+            nzbn: "9429035681278",
+            createdAt: new Date("2026-01-05T08:01:00.000Z"),
+          },
+          admin.id,
+        ),
+      ).rejects.toBeInstanceOf(OrganizationNzbnTakenError);
+      // createOrganization 是注册之外的第二个入口，同样挡。
+      await expect(
+        repo.createOrganization({
+          name: "Yet Another Ltd",
+          nzbn: "9429035681278",
+          createdAt: new Date("2026-01-05T08:02:00.000Z"),
+        }),
+      ).rejects.toBeInstanceOf(OrganizationNzbnTakenError);
+
+      // 组织数与成员数都不变：admin 名下还是先到的那 1 家，成员表还是
+      // admin 一行（createOrganizationWithAdmin 的成员行随事务回滚）。
+      const mine = await repo.listOrganizationsForUser(admin.id);
+      expect(mine).toHaveLength(1);
+      expect(mine[0].id).toBe(saved.id);
       expect(await repo.listOrganizationMembers(saved.id)).toEqual([
         { orgId: saved.id, userId: admin.id, role: "admin" },
       ]);

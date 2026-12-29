@@ -451,7 +451,7 @@ test.describe.serial("Audit Log 走通（#3109）", () => {
     await admin.getByRole("link", { name: "Register an Organization" }).click();
     await expect(admin).toHaveURL(/\/requester\/organizations\/new$/);
     await admin.getByLabel("Organization name").fill(ORG_NAME);
-    await admin.getByLabel("NZBN").fill("9429041234567");
+    await admin.getByLabel("NZBN").fill("9429041234570");
     await admin.getByRole("button", { name: "Register", exact: true }).click();
     await expect(admin).toHaveURL(/\/requester\/organizations$/);
     const orgRow = admin

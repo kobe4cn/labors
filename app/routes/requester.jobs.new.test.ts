@@ -3960,12 +3960,14 @@ describe("/requester/jobs/new 发布名义（#1434）", () => {
     return { route, cookie };
   }
 
-  /** 建 Organization（adminId 任管理员）。 */
+  /** 建 Organization（adminId 任管理员）。同一用例建多家时 NZBN 各不同
+   *（#3300 唯一约束）：计数器拼前缀。 */
+  let createOrgNzbnCounter = 0;
   function createOrg(name: string, adminId: string) {
     return state.repo!.createOrganizationWithAdmin(
       {
         name,
-        nzbn: "9429035681278",
+        nzbn: `9429035681${String(400 + (createOrgNzbnCounter++ % 500)).padStart(3, "0")}`,
         createdAt: new Date("2026-01-05T08:00:00Z"),
       },
       adminId,

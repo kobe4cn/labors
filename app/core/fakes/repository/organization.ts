@@ -1,6 +1,9 @@
 // 内存 Repository 的 Organization 部分（#466 从 fakes.ts 拆出）。
 
-import { OrganizationMemberExistsError } from "../../ports";
+import {
+  OrganizationMemberExistsError,
+  OrganizationNzbnTakenError,
+} from "../../ports";
 import type {
   Organization,
   OrganizationMember,
@@ -56,9 +59,23 @@ export class InMemoryOrganizationStore extends InMemoryUserStore implements Orga
     return copy;
   }
 
+  /**
+   * organizations_nzbn_unique 的内存模拟（#3300）：写入前遍历查同
+   * nzbn，有就抛 OrganizationNzbnTakenError——对齐 PG 的「唯一约束
+   * 是唯一判定点」：不先查再插，判定发生在任何 set 之前。
+   */
+  private assertNzbnFree(nzbn: string): void {
+    for (const organization of this.organizations.values()) {
+      if (organization.nzbn === nzbn) {
+        throw new OrganizationNzbnTakenError();
+      }
+    }
+  }
+
   async createOrganization(
     org: Omit<Organization, "id">,
   ): Promise<Organization> {
+    this.assertNzbnFree(org.nzbn);
     // 新建的组织不可能有 stripe 两格（本方法只写 organizations 这一个
     // Map），直接拷贝返回，与 PG 的 createOrganization 返回形状一致。
     const saved: Organization = { ...org, id: crypto.randomUUID() };
@@ -71,7 +88,9 @@ export class InMemoryOrganizationStore extends InMemoryUserStore implements Orga
     adminUserId: string,
   ): Promise<Organization> {
     // 单事务语义（#247）：组织和成员都准备好、检查通过后一起写，
-    // 不能先写组织再在写成员时失败、留下孤儿组织。
+    // 不能先写组织再在写成员时失败、留下孤儿组织。NZBN 检查也在
+    // 写入前（#3300），失败时组织与成员都不落。
+    this.assertNzbnFree(org.nzbn);
     const saved: Organization = { ...org, id: crypto.randomUUID() };
     const member: OrganizationMember = {
       orgId: saved.id,
