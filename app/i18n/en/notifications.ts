@@ -131,8 +131,9 @@ const en = {
     "The platform has paused you from grabbing new jobs. Open to see the reason and end date.",
   // #3314：Ban 通知带到期日与理由（渲染时读取，不进事件——#27 的红线；
   // {date} 服务端按语言格式化）。理由末尾标点由服务端去掉，不与模板的
-  // 句号重复。查不到生效中的 Ban（已解除 / 已到期 / 查询失败）时回落
-  // 上面不带理由的原文案。
+  // 句号重复。#3396：按这条通知对应的那次 Ban 取（已解除、已到期那次
+  // 的通知照样显示当时的理由与到期日）；对不上 Ban 记录或查询失败时
+  // 回落上面不带理由的原文案。
   "notifications.event.workerBannedWithReason":
     "The platform has paused you from grabbing new jobs until {date} (inclusive). Reason: {reason}. You can grab again automatically after that date; see Me for details.",
   "notifications.event.workerBannedIndefiniteWithReason":
