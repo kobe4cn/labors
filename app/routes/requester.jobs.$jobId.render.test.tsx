@@ -3890,11 +3890,11 @@ describe("/requester/jobs/:jobId 渲染：改价 / 取消（#394，zh-CN）", ()
 
   // #3421：无付款权限的 Member（canIncreasePrice false）的中文提示，
   // 按元素断言且只出现一次（#1101）。
-  it("无付款权限的 Member（canIncreasePrice false）：权限提示「需由有权限的成员操作」只出现一次", () => {
+  it("无付款权限的 Member（canIncreasePrice false）：权限提示「加价需要由有付款权限的成员操作」只出现一次", () => {
     const html = renderDetail({ ...DETAIL, canIncreasePrice: false }, "zh-CN");
 
     expect(
-      textsOf(html, "p").filter((text) => text === "需由有权限的成员操作"),
+      textsOf(html, "p").filter((text) => text === "加价需要由有付款权限的成员操作"),
     ).toHaveLength(1);
   });
 

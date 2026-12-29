@@ -47,7 +47,9 @@ export async function loadRequesterJobAccess(
 ): Promise<RequesterJobAccess | undefined> {
   const [job, assignments, ledger] = await Promise.all([
     repo.getJob(jobId),
-    repo.listAssignments(),
+    // 只按这张 Job 读 Assignment（#3299），不整表扫；形状非法的 jobId
+    // 由 repo 按空集合处理。
+    repo.listAssignmentsForJobs([jobId]),
     repo.listLedgerEntries(),
   ]);
   if (job === undefined) {

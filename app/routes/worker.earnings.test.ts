@@ -18,11 +18,13 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
 import type { Route } from "./+types/worker.earnings";
+import { countingProxy } from "../test/counting-proxy";
 import {
   atCheckInOpen,
   catchThrown,
   resetWorkerRouteState,
   saveWorkerBankAccountFixture,
+  seedClaimedAssignment,
   seedOpenJob,
   seedWorkerRouteUsers,
   workerRouteRepositoryModule,
@@ -583,11 +585,12 @@ describe("/worker/earnings loader：本人的汇总与 Payout 记录", () => {
     const cookie = await commitLogin(new Request("http://x/"), "worker-1");
 
     // 查库次数不变（AC 3，#1101 口径）：补行复用 loader 已查出的五份数据，
-    // 五个取数方法各仍只调 1 次。
+    // 五个取数方法各仍只调 1 次（#3364 起 Assignment 走按工人的
+    // listAssignmentsForWorker，不再整表）。
     const repo = workerRouteState.repo!;
     const spies = (
       [
-        "listAssignments",
+        "listAssignmentsForWorker",
         "listLedgerEntries",
         "listPayouts",
         "listPayoutLinesForWorker",
@@ -632,5 +635,47 @@ describe("/worker/earnings loader：本人的汇总与 Payout 记录", () => {
     expect(serialized).not.toContain("Repair fee payout");
     expect(serialized).not.toContain(claimId);
     expect(serialized).not.toContain("worker-2");
+  });
+
+  it("查库次数不随全表 Assignment 数增长：加 100 条别的工人的 Assignment 后整份 repo 调用相同；整表 listAssignments 一次都不出现，listAssignmentsForWorker 恰好 1 次（#3364）", async () => {
+    const { loader, commitLogin, marketplace } = await loadEarnings();
+    await seedWorkerRouteUsers(workerRouteState.repo!);
+    // 本人一张进行中的单（有托管账，「锁定中」有数）：两次 loader 之间
+    // 本人的数据不变，只加别人的行。
+    const open = await seedFundedJob(0);
+    await marketplace.grab("worker-1", open);
+    const cookie = await commitLogin(new Request("http://x/"), "worker-1");
+
+    // 写法照 worker.jobs.test.ts 的查库次数用例（#1101）：换上
+    // countingProxy 后每次跑 loader 之前清零，比较 100 条前后的整份
+    // repo 调用表。
+    const repoCounted = countingProxy(workerRouteState.repo!);
+    workerRouteState.repo = repoCounted.proxy;
+    const runLoader = async () => {
+      repoCounted.reset();
+      return (await loader(loaderArgs({ Cookie: cookie }))) as unknown as {
+        locked: number;
+      };
+    };
+
+    const withFew = await runLoader();
+    expect(withFew.locked).toBe(12_000);
+    const few = { ...repoCounted.calls };
+
+    // 100 条别的工人的 Assignment（worker-2 直接走仓库层 Grab，slot
+    // 错开时间窗）：页面数据与查库次数都不变。
+    for (const slot of Array.from({ length: 100 }, (_, i) => i + 1)) {
+      await seedClaimedAssignment(workerRouteState.repo!, slot);
+    }
+
+    const withMany = await runLoader();
+    expect(withMany.locked).toBe(12_000);
+    const many = { ...repoCounted.calls };
+
+    expect(many).toEqual(few);
+    // #3364：本页按工人读取——整表 listAssignments 0 次，
+    // listAssignmentsForWorker 恰好 1 次。
+    expect(few.listAssignments).toBeUndefined();
+    expect(few.listAssignmentsForWorker).toBe(1);
   });
 });

@@ -18658,12 +18658,15 @@ describe("/requester/jobs/:jobId action：补写审计（#3105）", () => {
     const seeded = await seedOrgCase("reopen");
     const repo = workerRouteState.repo!;
     const jobId = (await repo.getAssignment(seeded.assignmentId))!.jobId;
-    // 只让 action 的归属门快照（loadRequesterJobAccess 的 listAssignments）
-    // 读不到这条 Assignment；命令层自己的读取仍走真实存储——模拟快照与
-    // 存储不一致时命令本可成功、审计却拿不到对象的情形。
-    const realList = repo.listAssignments.bind(repo);
-    vi.spyOn(repo, "listAssignments").mockImplementationOnce(async () =>
-      (await realList()).filter((a) => a.id !== seeded.assignmentId),
+    // 只让 action 的归属门快照（loadRequesterJobAccess 按 Job 的
+    // listAssignmentsForJobs，#3364 起不再走整表 listAssignments）读不到
+    // 这条 Assignment；action 先过归属门再调命令，Once 桩被门的这一次
+    // 读取消费，命令层自己的读取仍走真实存储——模拟快照与存储不一致时
+    // 命令本可成功、审计却拿不到对象的情形。
+    const realList = repo.listAssignmentsForJobs.bind(repo);
+    vi.spyOn(repo, "listAssignmentsForJobs").mockImplementationOnce(
+      async (jobIds) =>
+        (await realList(jobIds)).filter((a) => a.id !== seeded.assignmentId),
     );
 
     const result = await runAction(seeded.requesterJobDetail, seeded.post());
