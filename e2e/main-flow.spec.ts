@@ -20601,6 +20601,20 @@ test.describe.serial("主链路", () => {
     await expect(dialog.getByText("Payable: NZ$120.00")).toBeVisible();
     await expect(dialog.getByText("Recovery deducted: -NZ$12.34")).toBeVisible();
     await expect(dialog.getByText("Actual payout: NZ$107.66")).toBeVisible();
+    // #3329（POUT-037）：弹窗列出本批工人明细（工人 / 笔数 / 实付金额），
+    // 每位工人一行；合计行金额等于实付总额与确认按钮金额。
+    const confirmTable = dialog.getByRole("table");
+    await expect(confirmTable.getByRole("columnheader")).toHaveText([
+      "Worker",
+      "Entries",
+      "Amount",
+    ]);
+    const confirmRows = confirmTable.locator("tbody tr");
+    await expect(confirmRows).toHaveCount(1);
+    await expect(confirmRows.locator("td").nth(0)).toHaveText("Worker 1");
+    await expect(confirmRows.locator("td").nth(2)).toHaveText("NZ$107.66");
+    const confirmTotal = dialog.locator("p").filter({ hasText: /^Total/ });
+    await expect(confirmTotal).toContainText("NZ$107.66");
     await dialog
       .getByRole("button", { name: "Confirm payout NZ$107.66" })
       .click();
@@ -27487,6 +27501,30 @@ test.describe.serial("主链路", () => {
       exact: true,
     });
     await expect(reassign).toHaveCount(1);
+    // #3329：先填一名被 Ban 的 Worker：字段下显示专用提示，不出现通用
+    // 提示，Claim 仍是 Refused。
+    const bannedWorkerId = `e2e-banned-${crypto.randomUUID()}`;
+    await repo.createUser({
+      id: bannedWorkerId,
+      phone: `+6421${String(Date.now()).slice(-7)}`,
+      role: "worker",
+    });
+    await repo.banWorker({
+      workerId: bannedWorkerId,
+      operatorId: "operator-1",
+      reason: "e2e #3329",
+      expiresAt: null,
+      at: new Date(),
+    });
+    await page.getByLabel("Worker id", { exact: true }).fill(bannedWorkerId);
+    await page.getByLabel("Repair fee (NZD)", { exact: true }).fill("50");
+    await reassign.click();
+    await expect(
+      page.getByText("This Worker is currently banned and cannot be assigned."),
+    ).toBeVisible();
+    await expect(page.getByText("This Worker cannot be assigned.")).toHaveCount(0);
+    await expect(cell(claimRows, "Status")).toHaveText(/^Refused$/);
+
     await page.getByLabel("Worker id", { exact: true }).fill("worker-2");
     await page.getByLabel("Repair fee (NZD)", { exact: true }).fill("50");
     await reassign.click();
