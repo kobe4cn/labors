@@ -378,6 +378,121 @@ describe("jobExpiryRule（advanceToNow 注入 dueRules）", () => {
     error.mockRestore();
   });
 
+  it("企业单过期：发布 Member 与企业全部 Org Admin 各收一条 jobExpiredUnclaimed，orgId 不收（#3470）", async () => {
+    const { clock, repo, marketplace, notifier } = await setup();
+    const org = await repo.createOrganizationWithAdmin(
+      { name: "Acme Ltd", nzbn: "1234567890123", createdAt: NOW },
+      "org-admin",
+    );
+    await repo.addOrganizationMember({
+      orgId: org.id,
+      userId: "org-publisher",
+      role: "member",
+    });
+    await repo.addOrganizationMember({
+      orgId: org.id,
+      userId: "org-admin2",
+      role: "admin",
+    });
+    const job = await marketplace.publishJob({
+      ...publishInput(org.id),
+      publishedBy: "org-publisher",
+    });
+
+    clock.set(START);
+    await marketplace.advanceToNow();
+
+    expect((await marketplace.getJob(job.id))?.status).toBe("expired");
+    // 整表比对：发布 Member 在前、管理员按加入顺序；事件与发布 Member
+    // 的 kind/jobId 一致且只有 {kind, jobId}（#27 红线，不带金额），
+    // orgId 本身一条不收
+    expect(expiredUnclaimedNotifications(notifier)).toEqual([
+      {
+        userId: "org-publisher",
+        event: { kind: "jobExpiredUnclaimed", jobId: job.id },
+      },
+      {
+        userId: "org-admin",
+        event: { kind: "jobExpiredUnclaimed", jobId: job.id },
+      },
+      {
+        userId: "org-admin2",
+        event: { kind: "jobExpiredUnclaimed", jobId: job.id },
+      },
+    ]);
+  });
+
+  it("企业单发布人本人是 Org Admin 时只收一条，不重复（#3470）", async () => {
+    const { clock, repo, marketplace, notifier } = await setup();
+    const org = await repo.createOrganizationWithAdmin(
+      { name: "Acme Ltd", nzbn: "1234567890123", createdAt: NOW },
+      "org-admin",
+    );
+    await repo.addOrganizationMember({
+      orgId: org.id,
+      userId: "org-admin2",
+      role: "admin",
+    });
+    const job = await marketplace.publishJob({
+      ...publishInput(org.id),
+      publishedBy: "org-admin",
+    });
+
+    clock.set(START);
+    await marketplace.advanceToNow();
+
+    expect((await marketplace.getJob(job.id))?.status).toBe("expired");
+    // 发布人就是管理员：Set 去重后恰好一人一条
+    expect(expiredUnclaimedNotifications(notifier)).toEqual([
+      {
+        userId: "org-admin",
+        event: { kind: "jobExpiredUnclaimed", jobId: job.id },
+      },
+      {
+        userId: "org-admin2",
+        event: { kind: "jobExpiredUnclaimed", jobId: job.id },
+      },
+    ]);
+  });
+
+  it("企业单查收件人失败不影响已完成的过期与退款，通知为空、日志只写 kind、jobId 与错误名（#3470）", async () => {
+    const { clock, repo, marketplace, notifier } = await setup();
+    const org = await repo.createOrganizationWithAdmin(
+      { name: "Acme Ltd", nzbn: "1234567890123", createdAt: NOW },
+      "org-admin",
+    );
+    await repo.addOrganizationMember({
+      orgId: org.id,
+      userId: "org-publisher",
+      role: "member",
+    });
+    const job = await marketplace.publishJob({
+      ...publishInput(org.id),
+      publishedBy: "org-publisher",
+    });
+
+    const error = vi.spyOn(console, "error").mockImplementation(() => {});
+    vi.spyOn(repo, "listOrganizationMembers").mockRejectedValue(
+      new TypeError("boom"),
+    );
+
+    clock.set(START);
+    await marketplace.advanceToNow();
+
+    // 过期与账本退款分录照常落地（分录数与个人单 publish 抛错用例相同），
+    // 查收件人失败只记日志、一条通知都不发
+    expect((await marketplace.getJob(job.id))?.status).toBe("expired");
+    expect(
+      (await marketplace.getLedger()).filter((entry) => entry.jobId === job.id),
+    ).toHaveLength(4);
+    expect(expiredUnclaimedNotifications(notifier)).toEqual([]);
+    expect(error).toHaveBeenCalledWith(
+      `notification jobExpiredUnclaimed ${job.id}: TypeError`,
+    );
+    expect(error.mock.calls.flat().join(" ")).not.toContain("boom");
+    error.mockRestore();
+  });
+
   it("过期的 Job 不再出现在 listOpenJobs", async () => {
     const { clock, marketplace } = await setup();
     const job = await marketplace.publishJob(publishInput("r1"));
