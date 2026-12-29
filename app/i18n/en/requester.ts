@@ -373,6 +373,11 @@ export default {
     "You don't have permission to use the Organization's payment method to raise the price.",
   "requester.jobDetail.changePrice.error.paymentLimitExceeded":
     "Raising the price would exceed your per-job payment limit for the Organization.",
+  // 无付款权限的 Member 的加价提示（#3421，ADR 0010）：改价表单保留
+  // 降价，提示常驻输入框下方；加价被拒的错误文案用上面的
+  // paymentNotAuthorized。写法同 topUp.noPermission。
+  "requester.jobDetail.changePrice.noIncreasePermission":
+    "Raising the price needs to be done by a member with permission to pay",
   // 待补付（#2124，ADR 0018）：价格明细旁的徽章、到账后生效的新价格与
   // 去付款页的入口；金额行在下面的链接上方。
   "requester.jobDetail.topUp.pendingBadge": "Top-up pending",

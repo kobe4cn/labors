@@ -82,6 +82,10 @@ const DETAIL_BASE = {
   // checkedIn 时显示；预估金额（Call-out Fee / 退回）只在 grabbed /
   // checkedIn 下发，open 时确认块照旧用价格明细两行。
   canCancel: true,
+  // #3421 loader 新增：加价权限（个人单 / admin / 有 paymentLimitCents
+  // 键的 Member 是 true）。默认 true——现有改价用例都按有权限的人渲染；
+  // false 时改价表单保留，输入框下方多一行提示（用例自己覆盖）。
+  canIncreasePrice: true,
   // #2602 loader 新增：已判 No-show 的 grabbed 单走全额退款确认块
   //（Job 价格与 Service Fee 两行退回金额）；false 时确认块按 #784 的
   // Grab 后 / open 文案。
@@ -2766,6 +2770,57 @@ describe("/requester/jobs/:jobId 渲染：改价 / 取消（#394，en）", () =>
     expect(expectedPriceInput?.[0]).toContain('value="12000"');
   });
 
+  // #3421：无付款权限的企业 Member（canIncreasePrice false）改价表单
+  // 保留（降价照常），输入框下方常驻一行权限提示。提示按 <p> 元素
+  // 断言且只出现一次（#1101）。
+  it("无付款权限的 Member（canIncreasePrice false）：改价表单仍在，权限提示只出现一次", () => {
+    const html = renderDetail({ ...DETAIL, canIncreasePrice: false });
+
+    // 前提：改价卡与价格输入框存在且唯一（表单没被藏掉），取消入口
+    // 也照常在（#3421：降价与取消不受影响）。
+    expect(html).toContain("Change price or cancel");
+    expect(html.match(/name="price" value="120.00"/g)).toHaveLength(1);
+    expect(textsOf(html, "button")).toContain("Cancel job");
+    expect(textsOf(html, "p")).toContain(
+      "Raising the price needs to be done by a member with permission to pay",
+    );
+    expect(
+      textsOf(html, "p").filter(
+        (text) =>
+          text ===
+          "Raising the price needs to be done by a member with permission to pay",
+      ),
+    ).toHaveLength(1);
+  });
+
+  it("有付款权限（canIncreasePrice true）：没有权限提示", () => {
+    const html = renderDetail(DETAIL);
+
+    // 前提：改价卡与价格输入框存在且唯一，再断言没有提示。
+    expect(html).toContain("Change price or cancel");
+    expect(html.match(/name="price" value="120.00"/g)).toHaveLength(1);
+    expect(textsOf(html, "p")).not.toContain(
+      "Raising the price needs to be done by a member with permission to pay",
+    );
+  });
+
+  it("无付款权限的 Member 加价被拒（paymentNotAuthorized 回显，输入未变）：错误回显，提交按钮禁用", () => {
+    const html = renderDetail(
+      { ...DETAIL, canIncreasePrice: false },
+      "en",
+      { fieldErrors: { price: "paymentNotAuthorized" }, priceValue: "120.00" },
+    );
+
+    expect(html).toContain(
+      "permission to use the Organization&#x27;s payment method to raise the price.",
+    );
+    // 加价被拒时提交按钮禁用（#3421 验收标准）；降价改掉输入后回显与
+    // 禁用一起消失，表单本身照常可用。
+    const submit = html.match(/<button[^>]*>Update price<\/button>/);
+    expect(submit).not.toBeNull();
+    expect(submit?.[0]).toContain("disabled");
+  });
+
   it("grabbed：只有取消入口、没有改价表单；确认块是 Check-in 前文案（退还 + Service Fee 不退，#784）", () => {
     const html = renderDetail({
       ...DETAIL,
@@ -3831,6 +3886,16 @@ describe("/requester/jobs/:jobId 渲染：改价 / 取消（#394，zh-CN）", ()
     expect(html).toContain("新的工单价格");
     expect(html).toContain("更新价格");
     expect(html).toContain("取消工单");
+  });
+
+  // #3421：无付款权限的 Member（canIncreasePrice false）的中文提示，
+  // 按元素断言且只出现一次（#1101）。
+  it("无付款权限的 Member（canIncreasePrice false）：权限提示「加价需要由有付款权限的成员操作」只出现一次", () => {
+    const html = renderDetail({ ...DETAIL, canIncreasePrice: false }, "zh-CN");
+
+    expect(
+      textsOf(html, "p").filter((text) => text === "加价需要由有付款权限的成员操作"),
+    ).toHaveLength(1);
   });
 
   it("checkedIn：只有取消入口；确认块三行金额的中文文案（#784）", () => {

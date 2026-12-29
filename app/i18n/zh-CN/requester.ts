@@ -343,6 +343,10 @@ const zhCN: Record<keyof typeof enRequester, string> = {
     "你没有使用企业付款方式加价的权限。",
   "requester.jobDetail.changePrice.error.paymentLimitExceeded":
     "加价后的总额超过你对企业单张付款的上限。",
+  // 无付款权限的 Member 的加价提示（#3421，ADR 0010）：改价表单保留
+  // 降价，提示常驻输入框下方；加价被拒的错误文案用上面的
+  // paymentNotAuthorized。写法同 topUp.noPermission。
+  "requester.jobDetail.changePrice.noIncreasePermission": "加价需要由有付款权限的成员操作",
   // 待补付（#2124，ADR 0018）：价格明细旁的徽章、到账后生效的新价格与
   // 去付款页的入口；金额行在下面的链接上方。Top-up 按术语表译「补付」
   //（#2123 的付款页同一口径）。
