@@ -10569,10 +10569,12 @@ export function repositoryContract(
       });
     });
 
-    // #3298：jobRefunded 通知的占位。「还有待派发分录」的判断与占位都在
-    // claim 里（同一事务）：多调度进程并发、或同一 Job 的分录被限量切到
-    // 多轮派发时，同一批分录只发一条通知；Job 后来又有新退款（新分录、
-    // 新键）能再发一条。
+    // #3298、#3432：jobRefunded 通知的占位。键由仓库在 claim 时取——
+    // 该 Job 当前 seq 最大的那条退款分录（只有形状条件，不含「已处理」）
+    // 的 id，「还有待派发分录」的判断与占位都在 claim 里：多调度进程
+    // 并发、或同一 Job 的分录被限量切到多轮派发时，两个进程取到的待派发
+    // 窗口不同也算出的键相同，同一批分录只发一条通知；Job 后来又有新
+    // 退款（新分录、新键）能再发一条。
     describe("jobRefunded 通知占位（claimJobRefundedNotice）", () => {
       /**
        * 付款已结算带 PI 的 Job：listPendingRefundEntries 的条件③只要求
@@ -10617,31 +10619,46 @@ export function repositoryContract(
         });
       }
 
-      it("还有待派发分录时返回 false 且不占位：分录退满后同键首次占位仍是 true", async () => {
+      it("还有待派发分录时返回 null 且不占位：分录退满后 claim 占到最后一条分录的 id", async () => {
         const jobId = await paidJob(1, "pi_claim_pending");
         const entry = await refundEntry(jobId);
 
         // 分录还没退满：跨批的第一轮不发，也不写占位
-        expect(await repo.claimJobRefundedNotice(jobId, entry.id)).toBe(false);
+        expect(await repo.claimJobRefundedNotice(jobId)).toBeNull();
 
-        // 占位确实没写：分录退满后同键的第一次 claim 仍返回 true
+        // 占位确实没写：分录退满后的第一次 claim 仍能占到。若上一条
+        // claim 返回 null 时写了占位（键就是这条分录 id），这里会拿到
+        // null，去掉「还有待派发就不占位」的检查这条就会红
         await recordRefunded(jobId, entry.id, "pi_claim_pending", "re_claim_1");
-        expect(await repo.claimJobRefundedNotice(jobId, entry.id)).toBe(true);
+        expect(await repo.claimJobRefundedNotice(jobId)).toBe(entry.id);
       });
 
-      it("没有待派发分录时：同键首次 true、再次 false、换 lastEntryId 为 true", async () => {
+      it("没有待派发分录时：键取该 Job 最后一条退款分录的 id，同一批只能占位一次", async () => {
         const jobId = await paidJob(2, "pi_claim_once");
         const first = await refundEntry(jobId);
         const second = await refundEntry(jobId, 1_000);
         await recordRefunded(jobId, first.id, "pi_claim_once", "re_claim_2");
         await recordRefunded(jobId, second.id, "pi_claim_once", "re_claim_3");
 
-        expect(await repo.claimJobRefundedNotice(jobId, first.id)).toBe(true);
-        // 同键再占（另一进程处理同一批分录）：去重，false
-        expect(await repo.claimJobRefundedNotice(jobId, first.id)).toBe(false);
-        // 键带最后一条分录 id：同一 Job 后来又产生新退款（新分录收尾）
-        // 能再占、再发一条，不去重过头
-        expect(await repo.claimJobRefundedNotice(jobId, second.id)).toBe(true);
+        // 键是当前 seq 最大的分录，不是先退满的那条
+        expect(await repo.claimJobRefundedNotice(jobId)).toBe(second.id);
+        // 再占（另一进程处理同一批分录）：同键去重，null
+        expect(await repo.claimJobRefundedNotice(jobId)).toBeNull();
+      });
+
+      it("Job 之后又产生新的退款分录：新键能再占位一次", async () => {
+        const jobId = await paidJob(3, "pi_claim_again");
+        const first = await refundEntry(jobId);
+        await recordRefunded(jobId, first.id, "pi_claim_again", "re_claim_4");
+        expect(await repo.claimJobRefundedNotice(jobId)).toBe(first.id);
+
+        // 先降价退一部分、之后取消退剩余：新分录是新键，能再占、再发
+        // 一条，不去重过头
+        const second = await refundEntry(jobId);
+        await recordRefunded(jobId, second.id, "pi_claim_again", "re_claim_5");
+        expect(await repo.claimJobRefundedNotice(jobId)).toBe(second.id);
+        // 同键再占：去重
+        expect(await repo.claimJobRefundedNotice(jobId)).toBeNull();
       });
     });
 
