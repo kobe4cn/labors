@@ -4,9 +4,17 @@
 import { describe, expect, it } from "vitest";
 
 import { InMemoryRepository } from "../core/fakes";
-import type { GatewayRefundRecord, GatewayRefundShortfallRecord } from "../core/ports/ledger";
+import type {
+  GatewayRefundPartRecord,
+  GatewayRefundRecord,
+  GatewayRefundShortfallRecord,
+} from "../core/ports/ledger";
 
-import { refundLineDisplay } from "./refund-status";
+import {
+  isSettledRefundPart,
+  refundLineDisplay,
+  settledPartsCentsByEntry,
+} from "./refund-status";
 
 describe("refundLineDisplay（#1875）", () => {
   const refund = (overrides?: Partial<GatewayRefundRecord>): GatewayRefundRecord => ({
@@ -166,6 +174,84 @@ describe("refundLineDisplay（#1875）", () => {
         processingCents: 0,
         notAutoRefundedCents: 0,
       });
+    });
+  });
+
+  // #3498：分笔是否已结（退到账）的口径收进一个共用函数，运营 Job
+  // 流水与发单方详情页都从这里取：succeeded 或没有事件行（不带
+  // gatewayStatus）算已结；pending / requires_action 还没退到账、
+  // failed / canceled 没退成，都算未结。
+  describe("isSettledRefundPart / settledPartsCentsByEntry（#3498）", () => {
+    const part = (
+      overrides?: Partial<GatewayRefundPartRecord>,
+    ): GatewayRefundPartRecord => ({
+      ledgerEntryId: "refund-price",
+      jobId: "job-1",
+      paymentIntentId: "pi_1",
+      amount: 5000,
+      reference: "re_part_1",
+      createdAt: new Date("2026-12-29T00:00:00.000Z"),
+      ...overrides,
+    });
+
+    it.each([
+      ["succeeded", true],
+      ["pending", false],
+      ["failed", false],
+      ["canceled", false],
+      ["requires_action", false],
+      [undefined, true],
+    ] as const)(
+      "gatewayStatus %s：已结 = %s",
+      (gatewayStatus, settled) => {
+        expect(isSettledRefundPart(gatewayStatus)).toBe(settled);
+      },
+    );
+
+    it("settledPartsCentsByEntry：只累加已结分笔，按 ledgerEntryId 分组", () => {
+      const parts = [
+        part({ paymentIntentId: "pi_1", amount: 7000 }),
+        part({
+          paymentIntentId: "pi_2",
+          amount: 5000,
+          reference: "re_part_2",
+          gatewayStatus: "pending",
+        }),
+        part({
+          paymentIntentId: "pi_3",
+          amount: 3000,
+          reference: "re_part_3",
+          gatewayStatus: "requires_action",
+        }),
+        part({
+          ledgerEntryId: "other-entry",
+          paymentIntentId: "pi_4",
+          amount: 100,
+          reference: "re_part_4",
+          gatewayStatus: "succeeded",
+        }),
+      ];
+      expect(settledPartsCentsByEntry(parts)).toEqual(
+        new Map([
+          ["refund-price", 7000],
+          ["other-entry", 100],
+        ]),
+      );
+    });
+
+    it("settledPartsCentsByEntry：同一分录多笔已结分笔累加", () => {
+      const parts = [
+        part({ paymentIntentId: "pi_1", amount: 7000, gatewayStatus: "succeeded" }),
+        part({
+          paymentIntentId: "pi_2",
+          amount: 2000,
+          reference: "re_part_2",
+          gatewayStatus: "succeeded",
+        }),
+      ];
+      expect(settledPartsCentsByEntry(parts)).toEqual(
+        new Map([["refund-price", 9000]]),
+      );
     });
   });
 
