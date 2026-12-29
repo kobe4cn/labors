@@ -12,9 +12,11 @@ const zhCN: Record<keyof typeof enOperatorReconciliation, string> = {
   "operator.reconciliation.group.payoutPending": "待转账的打款",
   "operator.reconciliation.group.paidOut": "已打款",
   "operator.reconciliation.group.guarantee": "Guarantee",
-  // Guarantee 组的「已赔付给发单方」合计（#3039）：「发单方」与
-  // common.role.requester 一致。
-  "operator.reconciliation.guarantee.paidToRequesters": "已赔付给发单方",
+  // Guarantee 组的「已退成功 / 处理中 / 失败」两列（#3335 之二）：处理中含
+  // 尚未派发、processing、failed / canceled 待重派；已退成功含网关退款成功、
+  // 已登记线下转账，以及无退款状态的存量分录。两列之和恒等于已赔付合计。
+  "operator.reconciliation.guarantee.refundedToRequesters": "已退成功",
+  "operator.reconciliation.guarantee.pendingToRequesters": "处理中 / 失败",
   "operator.reconciliation.group.recovery": "Recovery",
   "operator.reconciliation.column.worker": "工人",
   "operator.reconciliation.column.ledger": "账本",

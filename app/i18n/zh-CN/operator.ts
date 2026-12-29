@@ -49,14 +49,19 @@ const zhCN: Record<keyof typeof enOperator, string> = {
   "operator.categoryEdit.field.feePercent": "平台服务费（百分比）",
   "operator.categoryEdit.field.feeFixed": "平台服务费（固定额）",
   // Service Fee 区块（#2935，ADR 0033 第 7 条）：财务单选「跟随全局 /
-  // 自定义」，选自定义才显示两个输入框；普通运营只读当前费率。
+  // 自定义 / 不收」（#3426 补不收档），选自定义才显示两个输入框；普通
+  // 运营只读当前费率。
   // #3308：选项叫法与支付手续费区块统一（「自定义」，不再叫「单独设置」）。
   "operator.categoryEdit.field.serviceFee": "平台服务费",
   "operator.categoryEdit.feeMode.global": "跟随全局",
   "operator.categoryEdit.feeMode.custom": "自定义",
+  // #3426「不收」档：与支付手续费 off 不同，服务费不收没有「平台承担」
+  // 的对方——平台只是不收，措辞用短的。
+  "operator.categoryEdit.feeMode.off": "不收",
   "operator.categoryEdit.feeMode.globalRatePrefix": "当前全局费率：",
   "operator.categoryEdit.feeReadonly.followsGlobal": "跟随全局：",
   "operator.categoryEdit.feeReadonly.custom": "自定义：",
+  "operator.categoryEdit.feeReadonly.off": "不收",
   // 支付手续费区块（#3045）：财务单选「跟随全局 / 自定义 / 关闭」，
   // 选自定义才显示两个输入框；普通运营只读实际生效值。
   "operator.categoryEdit.field.paymentFee": "支付手续费",

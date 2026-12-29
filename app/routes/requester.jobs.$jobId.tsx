@@ -93,6 +93,7 @@ import {
 import {
   MAX_CLAIM_DESCRIPTION_LENGTH,
   RAISE_BLOCKING_CLAIM_STATUSES,
+  guaranteePaidForJob,
   type WarrantyClaimStatus,
 } from "../core/warranty-claim";
 import {
@@ -1456,19 +1457,26 @@ export async function loader({ request, params }: Route.LoaderArgs) {
         : {}),
     });
   }
+  // 本单剩余 Guarantee 额度（#3320）：Worker 到手价 − 该 Job 已赔合计
+  // （GUARANTEE → REQUESTER / PAYABLE:* 分录，含平台出资返修）。进行中
+  // 返修费不算：有进行中返修单时 Claim 是 reassigned，已被 openClaim 挡
+  // 住（canRaise false），表单本来就不出现。额度用尽只隐藏表单并说明
+  // 原因——提交时仍由 Core 的累计检查兜底，不会多赔。
+  const guaranteeRemaining =
+    workerPayableOnAcceptance(job.price, acceptedAssignment?.variations ?? []) -
+    guaranteePaidForJob(ledger, job.id);
+  // 额度用尽只在质保期内才算原因：质保期已过时仍显示「质保期已结束」。
+  const inWarranty =
+    acceptedAt !== undefined &&
+    isWithinWarranty(acceptedAt, job.category?.warrantyDays, new Date());
   const warranty =
     acceptedAssignment === undefined || warrantyDayKey === null
       ? null
       : {
           endsOnText: formatDayKey(warrantyDayKey, lang),
           canRaise:
-            acceptedAt !== undefined &&
-            openClaim === undefined &&
-            isWithinWarranty(
-              acceptedAt,
-              job.category?.warrantyDays,
-              new Date(),
-            ),
+            inWarranty && openClaim === undefined && guaranteeRemaining > 0,
+          guaranteeExhausted: inWarranty && guaranteeRemaining <= 0,
           claims: claimViews,
         };
   // 待补付（#2124，ADR 0018）：open 的单才有——补付期间 Job 仍按旧价
@@ -3945,10 +3953,10 @@ export default function RequesterJobDetailPage() {
               )}
             </div>
           )}
-          {/* 409 的提示（放弃失败 / 先放弃再改价，#2353）：放在待补付区块
-              之外——409 后页面重读，这笔可能已被 webhook 转为 applied
-              （pendingTopUp 变 null、上面的区块不再渲染），提示不能跟着
-              一起消失。 */}
+          {/* 409 的提示（放弃失败 / 先放弃再改价，#2353）：价格卡内、
+              待补付区块下方（区块不渲染时提示仍在价格卡内）——409 后
+              页面重读，这笔可能已被 webhook 转为 applied（pendingTopUp
+              变 null、上面的区块不再渲染），提示不能跟着一起消失。 */}
           {topUpError !== undefined && (
             <p role="alert" className="mt-3 text-destructive">
               {topUpErrorAlertText(lang, topUpError, pendingNewPrice)}
@@ -5558,8 +5566,20 @@ export default function RequesterJobDetailPage() {
             </Form>
           )}
           {!hasBlockingClaim && !warranty.canRaise && (
-            <p className="mt-3 text-sm text-muted-foreground">
-              {t(lang, "requester.jobDetail.warranty.ended")}
+            // 额度用尽（#3320）与质保期结束共用一个段落位置：文案按原因
+            // 分开，testid 只标额度用尽这一种（给 e2e / 组件测试定位）。
+            <p
+              className="mt-3 text-sm text-muted-foreground"
+              {...(warranty.guaranteeExhausted
+                ? { "data-testid": "requester-warranty-guarantee-exhausted" }
+                : {})}
+            >
+              {t(
+                lang,
+                warranty.guaranteeExhausted
+                  ? "requester.jobDetail.warranty.guaranteeExhausted"
+                  : "requester.jobDetail.warranty.ended",
+              )}
             </p>
           )}
         </Card>
