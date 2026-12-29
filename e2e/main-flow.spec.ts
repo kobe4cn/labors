@@ -18982,7 +18982,7 @@ test.describe.serial("主链路", () => {
     await expect(
       guaranteeCard.getByRole("table").locator("tbody tr td").last(),
     ).toHaveText(formatNzd(0, "en"));
-    const paidRow = guaranteeCard.locator("dl");
+    const paidRow = guaranteeCard.locator("dl:not(ul.md\\:hidden dl)");
     await expect(paidRow).toHaveCount(1);
     await expect(paidRow.locator("dt")).toHaveText("Paid to requesters");
     await expect(paidRow.locator("dd")).toHaveText(
@@ -18996,8 +18996,8 @@ test.describe.serial("主链路", () => {
         exact: true,
       }),
     });
-    await expect(guaranteeCardZh.locator("dl dt")).toHaveText("已赔付给发单方");
-    await expect(guaranteeCardZh.locator("dl dd")).toHaveText(
+    await expect(guaranteeCardZh.locator("dl:not(ul.md\\:hidden dl) dt")).toHaveText("已赔付给发单方");
+    await expect(guaranteeCardZh.locator("dl:not(ul.md\\:hidden dl) dd")).toHaveText(
       formatNzd(paidToRequesters, "zh-CN"),
     );
     await expect(guaranteeCardZh).not.toHaveClass(/border-destructive/);

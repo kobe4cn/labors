@@ -526,7 +526,7 @@ test(
         has: finance.getByRole("heading", { name: "Guarantee", exact: true }),
       });
     await expect(guaranteeCard).toHaveCount(1);
-    const paidRow = guaranteeCard.locator("dl");
+    const paidRow = guaranteeCard.locator("dl:not(ul.md\\:hidden dl)");
     await expect(paidRow).toHaveCount(1);
     await expect(paidRow.locator("dt")).toHaveText("Paid to requesters");
     await expect(paidRow.locator("dd")).toHaveText(
@@ -622,7 +622,7 @@ test(
     ).toHaveText(formatNzd(0, "en"));
     // Guarantee 组的已赔付合计维持 +NZ$100.00。
     await expect(
-      guaranteeCard.locator("dl").locator("dd"),
+      guaranteeCard.locator("dl:not(ul.md\\:hidden dl)").locator("dd"),
     ).toHaveText(formatNzd(paidBefore + REFUND_CENTS, "en"));
 
     // ---- 两机型截图：发单方详情页、通知列表（发单方登录态）与资金
