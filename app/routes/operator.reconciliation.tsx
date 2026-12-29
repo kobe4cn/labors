@@ -428,8 +428,7 @@ export default function OperatorReconciliationPage() {
         </ReconCardList>
         {/* 已赔付给发单方合计（#3039）：赔付和 Recovery 等额配对记账，上面
             的差异恒为 0，财务从这两行读平台垫付退回了多少、其中多少还悬着
-            （#3335）：赔付和 Recovery 等额配对记账，只是展示，不进 hasDiff、
-            不标红。 */}
+            （#3335）；只是展示，不进 hasDiff、不标红。 */}
         <dl className="flex flex-col gap-2">
           <div className="flex items-baseline justify-between gap-4">
             <dt className="text-sm text-muted-foreground">
