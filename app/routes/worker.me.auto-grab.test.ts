@@ -1635,7 +1635,8 @@ describe("/worker/me/auto-grab 组件渲染", () => {
     {
       lang: "en" as const,
       title: "Paused",
-      body: "Your account has been banned from grabbing new jobs.",
+      // #3307：与 Job 详情页 grabRejected.banned 同一套 paused 口径。
+      body: "You&#x27;ve been paused from grabbing new jobs.",
       newcomer: "your tier is Newcomer",
     },
     {
@@ -1684,7 +1685,7 @@ describe("/worker/me/auto-grab 组件渲染", () => {
     expect(pausedSection(html)).toBe("");
     expect(
       html.match(
-        /<p class="mt-1\.5 text-\[13px\] text-muted-foreground">Your account has been banned from grabbing new jobs\.<\/p>/g,
+        /<p class="mt-1\.5 text-\[13px\] text-muted-foreground">You&#x27;ve been paused from grabbing new jobs\.<\/p>/g,
       ),
     ).toHaveLength(1);
     expect(html).not.toContain("Newcomers cannot enable Auto-Grab yet");

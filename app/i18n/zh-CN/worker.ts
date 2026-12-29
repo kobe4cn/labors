@@ -173,7 +173,9 @@ const zhCN: Record<keyof typeof enWorker, string> = {
     "你在这张工单上已被判定 No-show（未到场），不能再抢这单。",
   // 绕过禁用按钮提交被拒、原因与事先评估相同（#3061，#3031 部分 1）：
   // 原受限提示上方的一行纯文本（不是 alert），原因由下面那条提示说明。
-  "worker.jobDetail.grabRejected.submitted": "抢单未成功：",
+  // #3307：不以冒号结尾（冒号后没有内容是 #3154 的遗留问题），写成
+  // 指向下方原因的完整句子。
+  "worker.jobDetail.grabRejected.submitted": "抢单未成功，原因见下方提示。",
   "worker.jobDetail.applyCredentials": "去申请 Credential",
   // 只缺 Equipment 时的说明卡（#2808，UAT4 X4）：这张单对 Worker 仍不可
   // 见（可抢列表不出现、Grab 404），说明卡只列缺的 Equipment 与补充

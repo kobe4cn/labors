@@ -1336,6 +1336,9 @@ describe("/worker/jobs/:jobId loader：不能 Grab 的原因事先评估（#746�
       // 只显示一个原因：suspended 同时成立，但不下发（AC1 的优先级
       // credentialMissing > suspended）。
       expect(JSON.stringify(result)).not.toContain("suspended");
+      // #3307：identityStatus 只在 identityUnverified 时查；其余原因
+      // 下发 null（查库次数口径）。
+      expect(result.identityStatus).toBe(null);
     }
 
     // 直接 POST（AC3）：同一个 Worker 点 Grab 也被拒，码与页面显示的
@@ -1540,6 +1543,11 @@ describe("/worker/jobs/:jobId loader：不能 Grab 的原因事先评估（#746�
         } as Route.LoaderArgs)) as Record<string, unknown>;
         expect(result.grabBlocker).toBe("identityUnverified");
         expect(result.missing).toBe(null);
+        // #3307：identityUnverified 时多查一次核验状态并下发——未提交是
+        // none、已过期是 expired（详情提示用它取 Jobs 横幅同一条文案）。
+        expect(result.identityStatus).toBe(
+          expiresOn === undefined ? "none" : "expired",
+        );
       }
 
       for (const args of [
@@ -1565,6 +1573,8 @@ describe("/worker/jobs/:jobId loader：不能 Grab 的原因事先评估（#746�
         detailLoaderArgs(target.id, { Cookie: cookie2 }),
       )) as Record<string, unknown>;
       expect(loaded.grabBlocker).toBe(null);
+      // 核验通过后不再查：identityStatus 是 null（#3307，查库次数口径）。
+      expect(loaded.identityStatus).toBe(null);
       await detail
         .action(actionArgs(target.id, { Cookie: cookie2 }, { form: GRAB_FORM }))
         .catch((thrown: unknown) => thrown);

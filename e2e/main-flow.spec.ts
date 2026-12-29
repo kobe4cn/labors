@@ -21653,7 +21653,7 @@ test.describe.serial("主链路", () => {
       await expect(paused.getByText("Paused", { exact: true })).toBeVisible();
       await expect(
         paused.getByText(
-          "Your account has been banned from grabbing new jobs.",
+          "You've been paused from grabbing new jobs.",
           { exact: true },
         ),
       ).toBeVisible();
@@ -23622,6 +23622,14 @@ test.describe.serial("主链路", () => {
       if (page.url().includes("/login")) {
         await login(page, WORKER2_PHONE, "/worker/jobs");
       }
+      // #3307 Browser check：Jobs 横幅标题用 paused 口径，横幅里不出现
+      // banned（本用例 Job 标题自带 banned 字样，只断言横幅区块）。
+      await expect(
+        page.locator("#ban").getByText("Paused from grabbing new jobs", {
+          exact: true,
+        }),
+      ).toBeVisible();
+      await expect(page.locator("#ban")).not.toContainText(/banned/i);
       // 抢单页分页后（#3089）共用库里的单可能超过一页：逐页找到本单所在页。
       const card = await gotoOpenJobCard(page, job.id);
       await expect(card).toHaveCount(1);
@@ -23632,9 +23640,11 @@ test.describe.serial("主链路", () => {
       // 没有可提交的表单，缺 Credential 的文案不出现（只显示一个原因）。
       // Grab 表单以 expectedPrice 隐藏域为标记（页头还有 /lang、/logout
       // 的表单，不能按 form 总数断言）。
-      const enText = "Your account has been banned from grabbing new jobs.";
+      const enText = "You've been paused from grabbing new jobs.";
       await expect(page.getByRole("alert")).toHaveCount(1);
       await expect(page.getByRole("alert")).toHaveText(enText);
+      // #3307：详情提示与横幅同一套 paused 口径，不出现 banned。
+      await expect(page.getByRole("alert")).not.toContainText(/banned/i);
       const grabButton = page.getByRole("button", { name: "Grab this job" });
       await expect(grabButton).toBeDisabled();
       await expect(
@@ -23888,11 +23898,17 @@ test.describe.serial("主链路", () => {
     await expect(page.getByText(oldSuspendedText)).toHaveCount(0);
     await expect(grabButton).toBeDisabled();
     // #3061（#3031 部分 1）：409 的原因与事先评估相同——原受限提示上方多
-    // 一行「Grab not accepted:」纯文本（不是 alert，alert 仍恰一条），原因
-    // 文字全页只出现一次。
-    const submittedLine = page.getByText("Grab not accepted:", { exact: true });
+    // 一行「Grab not accepted. See the reason below.」纯文本（#3307 改为
+    // 完整句子，不以冒号结尾；不是 alert，alert 仍恰一条），原因文字全页
+    // 只出现一次。
+    const submittedLine = page.getByText(
+      "Grab not accepted. See the reason below.",
+      { exact: true },
+    );
     await expect(submittedLine).toHaveCount(1);
     await expect(submittedLine).toBeVisible();
+    // #3307 Browser check：页面上没有以冒号结尾的提示行（中英文冒号）。
+    await expect(page.locator("p").filter({ hasText: /[:：]\s*$/ })).toHaveCount(0);
     const lineBox = (await submittedLine.boundingBox())!;
     const alertBox = (await alert.boundingBox())!;
     expect(lineBox.y).toBeLessThan(alertBox.y);
@@ -29839,9 +29855,10 @@ test.describe.serial("主链路", () => {
   });
 
   // #2519（身份核验 7/14）：手动 Grab 的身份核验门槛。现建的 Worker（rawRepo，
-  // 不带 #2518 的自动核验）依次处于未提交、待审核、已驳回：详情页都显示
-  // 「抢单前请先完成身份核验」与指向 /worker/identity 的链接，按钮禁用，
-  // 直接 POST 得 409 identityUnverified，Job 仍 open、没有 Assignment。
+  // 不带 #2518 的自动核验）依次处于未提交、待审核、已驳回：详情页按当前
+  // 状态显示与 Jobs 横幅同一条文案（#3307 统一口径）与指向 /worker/identity
+  // 的链接，按钮禁用，直接 POST 得 409 identityUnverified，Job 仍 open、
+  // 没有 Assignment。
   // 核验通过后同一个 Worker 在页面上点 Grab 进派单页；再写一条更新的、
   // 已过期的通过记录，新的 Grab 又被拦，但已持有的 Assignment 照常签到、
   // 提交凭证，派单页状态随之变化。拒绝码与四种状态的单测见
@@ -29920,16 +29937,18 @@ test.describe.serial("主链路", () => {
     });
     try {
       const page = await context.newPage();
-      const expectBlocked = async (jobId: string, lang: "en" | "zh-CN" = "en") => {
+      // 拦截文案按当前核验状态与 Jobs 横幅同一条（#3307）：调用方按
+      // 状态传期望的整句（各状态文案键 identity.banner.*）。
+      const expectBlocked = async (
+        jobId: string,
+        lang: "en" | "zh-CN" = "en",
+        alertText: string,
+      ) => {
         const response = await page.goto(`/worker/jobs/${jobId}`);
         expect(response?.status()).toBe(200);
         const alert = page.getByRole("alert");
         await expect(alert).toHaveCount(1);
-        await expect(alert).toContainText(
-          lang === "en"
-            ? "Verify your identity before you grab jobs."
-            : "抢单前请先完成身份核验。",
-        );
+        await expect(alert).toContainText(alertText);
         const link = alert.getByRole("link", {
           name: lang === "en" ? "Go to identity verification" : "去身份核验",
         });
@@ -29958,17 +29977,29 @@ test.describe.serial("主链路", () => {
 
       // 未提交（en 与 zh-CN）。
       await login(page, IV_GRAB_WORKER_PHONE, `/worker/jobs/${job.id}`);
-      await expectBlocked(job.id);
+      await expectBlocked(
+        job.id,
+        "en",
+        "Verify your identity to start grabbing jobs.",
+      );
       await switchLang(page, "zh-CN", `/worker/jobs/${job.id}`);
-      await expectBlocked(job.id, "zh-CN");
+      await expectBlocked(job.id, "zh-CN", "完成身份核验后即可抢单。");
       await switchLang(page, "en", `/worker/jobs/${job.id}`);
 
       // 待审核。
       const pendingId = await submitIdentity("2099-12-31");
-      await expectBlocked(job.id);
+      await expectBlocked(
+        job.id,
+        "en",
+        "Your identity verification is under review. You can grab jobs once it's approved.",
+      );
       // 已驳回。
       await reviewIdentity(pendingId, false);
-      await expectBlocked(job.id);
+      await expectBlocked(
+        job.id,
+        "en",
+        "Your identity verification was rejected. Submit again to grab jobs.",
+      );
 
       // 核验通过：同一个 Worker 点 Grab 进派单页。
       await reviewIdentity(await submitIdentity("2099-12-31"), true);
@@ -29979,9 +30010,25 @@ test.describe.serial("主链路", () => {
       const assignmentId = page.url().split("/").pop() as string;
       expect((await repo.getAssignment(assignmentId))?.status).toBe("grabbed");
 
-      // 证件过期（更新的一条通过记录，有效期早于今天）：新的 Grab 被拦。
+      // 证件过期（更新的一条通过记录，有效期早于今天）：新的 Grab 被拦，
+      // 文案与 Jobs 横幅同一条（#3307）。
       await reviewIdentity(await submitIdentity("2000-01-01"), true);
-      await expectBlocked(laterJob.id);
+      await expectBlocked(
+        laterJob.id,
+        "en",
+        "Your ID has expired. Submit a valid ID to keep grabbing jobs.",
+      );
+      // #3307 Browser check：Jobs 列表横幅是同一句（中英文各一）。
+      for (const [lang, text] of [
+        ["en", "Your ID has expired. Submit a valid ID to keep grabbing jobs."],
+        ["zh-CN", "证件已过期，请提交有效证件以继续抢单。"],
+      ] as const) {
+        await switchLang(page, lang, "/worker/jobs");
+        await expect(page.locator("#identity").getByRole("alert")).toContainText(text);
+        await page.goto(`/worker/jobs/${laterJob.id}`);
+        await expect(page.getByRole("alert")).toContainText(text);
+      }
+      await switchLang(page, "en", `/worker/jobs/${laterJob.id}`);
 
       // 已持有的 Assignment 照常推进：签到 → checkedIn，提交凭证 →
       // evidenceSubmitted，派单页状态徽章随之变化。

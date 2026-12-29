@@ -14,6 +14,7 @@ import WorkerJobDetailPage from "./worker.jobs.$jobId";
 import type { RoundedDistanceKm } from "../core/distance-rounding";
 import { alertTexts, headingTagsByName } from "../test/markup";
 import type { GrabRejectedCode } from "../core/marketplace";
+import type { WorkerIdentityStatus } from "../worker/identity-notice";
 import type { Lang } from "../i18n";
 import type { BadgeStatus } from "../ui/status-badge";
 
@@ -72,6 +73,10 @@ const DETAIL = {
     cause: "abandonment" | "noShow" | "mixed";
     untilText: string;
   } | null,
+  // 当前核验状态（#3307）：primary 是 identityUnverified 时 loader 多查
+  // 一次下发，详情提示复用 Jobs 横幅同一条文案；其余原因和无原因都是
+  // null（不多查）。
+  identityStatus: null as WorkerIdentityStatus | null,
   // 与本单时间重叠的进行中单（#3118）：loader 只下发标题与格式化好的
   // 时间窗口；无重叠 / 条件不成立是空数组（夹具默认值，已有的
   // 「role=alert 只有 1 个」类用例不受影响）。
@@ -824,8 +829,9 @@ describe("/worker/jobs/:jobId 渲染：Grab 被平台限制拦下（action 409 g
 
   // #1960：被 Ban 的 Worker 点抢单，action 409 grabRejected(banned)。
   // 文案只写通用的「已被平台暂停接单」，不带理由与到期日（t 不支持
-  // 插值）；提示按元素断言——先确认 alert 恰一条，再切出 alert 区块
-  // 比对文案（写法同下面 grabBlocker 的 credentialMissing 用例）。
+  // 插值）；#3307 起 en 也统一用横幅的 paused 口径，不再写 banned。
+  // 提示按元素断言——先确认 alert 恰一条，再切出 alert 区块比对文案
+  //（写法同下面 grabBlocker 的 credentialMissing 用例）。
   it("banned（en）：409 提示 Ban 文案，按钮仍可点（不是 Already grabbed）", () => {
     const html = renderDetail(DETAIL, "en", { grabRejected: "banned" });
 
@@ -835,8 +841,10 @@ describe("/worker/jobs/:jobId 渲染：Grab 被平台限制拦下（action 409 g
       html.indexOf("<button"),
     );
     expect(alert).toContain(
-      "Your account has been banned from grabbing new jobs.",
+      "You&#x27;ve been paused from grabbing new jobs.",
     );
+    // 与横幅同口径（#3307）：不再出现 banned 说法。
+    expect(alert).not.toContain("banned");
     // 只显示一个原因：Reliability 暂停与缺 Credential 的文案都不在。
     expect(alert).not.toContain("abandoned jobs too many times");
     expect(alert).not.toContain("You don&#x27;t have the credentials");
@@ -921,8 +929,10 @@ describe("/worker/jobs/:jobId 渲染：不能 Grab 的原因事先评估（#746�
       html.indexOf("<button"),
     );
     expect(alert).toContain(
-      "Your account has been banned from grabbing new jobs.",
+      "You&#x27;ve been paused from grabbing new jobs.",
     );
+    // 与横幅同口径（#3307）：不再出现 banned 说法。
+    expect(alert).not.toContain("banned");
     expect(html.match(/<button[^>]*disabled/g)).toHaveLength(1);
     expect(html).not.toContain("<form");
     // 只显示一个原因：缺 Credential 的引导语与去申请链接都不在。
@@ -1061,8 +1071,8 @@ describe("/worker/jobs/:jobId 渲染：不能 Grab 的原因事先评估（#746�
     );
     // 原因不同（#3061）只加原因 Alert，不加「抢单未成功」纯文本行
     //（该行在同因用例里已断言存在且唯一）。
-    expect(html).not.toContain("Grab not accepted:");
-    expect(html).not.toContain("抢单未成功：");
+    expect(html).not.toContain("Grab not accepted. See the reason below.");
+    expect(html).not.toContain("抢单未成功，原因见下方提示。");
     expect(html.match(/<button[^>]*disabled/g)).toHaveLength(1);
     expect(html).not.toContain("<form");
   });
@@ -1070,6 +1080,8 @@ describe("/worker/jobs/:jobId 渲染：不能 Grab 的原因事先评估（#746�
   // #3061（#3031 部分 1）：绕过禁用按钮提交被拒、原因与事先评估相同——
   // 原受限提示上方加一行「抢单未成功」纯文本（不是 alert，原提示的
   // alert 计数保持 1），原因仍由那条提示说明、不重复；中英文都有这行。
+  // #3307：文案不以冒号结尾（冒号后没有内容的空提示行是 #3154 的
+  // 遗留问题），改为完整的句子。
   const SAME_REASON_CASES: {
     lang: Lang;
     submitted: string;
@@ -1077,13 +1089,13 @@ describe("/worker/jobs/:jobId 渲染：不能 Grab 的原因事先评估（#746�
   }[] = [
     {
       lang: "en",
-      submitted: "Grab not accepted:",
+      submitted: "Grab not accepted. See the reason below.",
       reason:
         "You&#x27;ve abandoned jobs too many times recently, so you can&#x27;t grab new jobs until 17 Jan 2027, 9:00 pm.",
     },
     {
       lang: "zh-CN",
-      submitted: "抢单未成功：",
+      submitted: "抢单未成功，原因见下方提示。",
       reason: "你近期多次放弃工单，到 17 Jan 2027, 9:00 pm 恢复接单。",
     },
   ];
@@ -1117,6 +1129,15 @@ describe("/worker/jobs/:jobId 渲染：不能 Grab 的原因事先评估（#746�
       // 提示不带原因）。
       expect(alertBlock(html)).toContain(reason);
       expect(html.split(reason).length - 1).toBe(1);
+
+      // #3307：页面不出现以冒号结尾的提示行（冒号后无内容的空行是
+      // #3154 的遗留问题，同因提示改为完整句子）。逐个 <p> 断言结尾。
+      const paragraphs = html.match(/<p\b[^>]*>[\s\S]*?<\/p>/g) ?? [];
+      expect(paragraphs.length).toBeGreaterThan(0);
+      for (const paragraph of paragraphs) {
+        const text = paragraph.replace(/<\/p>$/, "");
+        expect(text.endsWith(":") || text.endsWith("：")).toBe(false);
+      }
 
       expect(disabledButtons(html)).toHaveLength(1);
       expect(html).not.toContain("<form");
@@ -1385,6 +1406,83 @@ describe("/worker/jobs/:jobId 渲染：身份核验未通过（identityUnverifie
       expect(links).toHaveLength(1);
       expect(links[0]).toContain(`>${linkText}</a>`);
       expect(alert).not.toContain(otherReason);
+      expect(disabledButtons(html)).toHaveLength(1);
+      expect(html).not.toContain("<form");
+    },
+  );
+});
+
+// #3307：同一受限原因在 Jobs 横幅与详情页用同一套文案——身份过期时
+// 详情提示直接复用横幅的 identity.banner.expired，不再用核验通用文案
+//（identity.grab.rejected）。事先评估与 action 409 两条路都断言。
+describe("/worker/jobs/:jobId 渲染：身份过期详情文案与横幅一致（#3307）", () => {
+  const EXPIRED_CASES: {
+    lang: Lang;
+    banner: string;
+    fallback: string;
+  }[] = [
+    {
+      lang: "en",
+      banner: "Your ID has expired. Submit a valid ID to keep grabbing jobs.",
+      fallback: "Verify your identity before you grab jobs.",
+    },
+    {
+      lang: "zh-CN",
+      banner: "证件已过期，请提交有效证件以继续抢单。",
+      fallback: "抢单前请先完成身份核验。",
+    },
+  ];
+
+  it.each(EXPIRED_CASES)(
+    "$lang：loader 事先评估（identityStatus=expired）→ 详情提示等于横幅 identity.banner.expired",
+    ({ lang, banner, fallback }) => {
+      const html = renderDetail(
+        {
+          ...DETAIL,
+          grabBlocker: "identityUnverified",
+          identityStatus: "expired",
+        },
+        lang,
+      );
+
+      const alert = alertBlock(html);
+      expect(alert.match(/<p\b[^>]*>([^<]*)<\/p>/)?.[1]).toBe(banner);
+      // 通用核验文案（回落键）不再出现：文案与横幅不一致就变红。
+      expect(alert).not.toContain(fallback);
+      // 链接仍去 /worker/identity。
+      expect(identityLinks(alert)).toHaveLength(1);
+      expect(disabledButtons(html)).toHaveLength(1);
+      expect(html).not.toContain("<form");
+    },
+  );
+
+  it.each(EXPIRED_CASES)(
+    "$lang：action 409（identityStatus=expired）→ 详情提示同样等于横幅文案",
+    ({ lang, banner, fallback }) => {
+      const html = renderDetail(
+        {
+          ...DETAIL,
+          grabBlocker: "identityUnverified",
+          identityStatus: "expired",
+        },
+        lang,
+        { grabRejected: "identityUnverified" },
+      );
+
+      const alert = alertBlock(html);
+      expect(alert.match(/<p\b[^>]*>([^<]*)<\/p>/)?.[1]).toBe(banner);
+      expect(alert).not.toContain(fallback);
+      // 同因 409（#3061）只多一行「抢单未成功」提示，按钮保持禁用
+      //（事先评估分支不渲染 form）。
+      const submittedLine =
+        lang === "en"
+          ? "Grab not accepted. See the reason below."
+          : "抢单未成功，原因见下方提示。";
+      expect(
+        (html.match(/<p\b[^>]*>[\s\S]*?<\/p>/g) ?? []).filter((p) =>
+          p.includes(submittedLine),
+        ),
+      ).toHaveLength(1);
       expect(disabledButtons(html)).toHaveLength(1);
       expect(html).not.toContain("<form");
     },
