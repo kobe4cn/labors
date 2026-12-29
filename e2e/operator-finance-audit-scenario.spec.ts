@@ -262,9 +262,9 @@ test.describe.serial("Audit Log 5e/11 财务打款场景（#3271）", () => {
     await expect(main.getByRole("columnheader")).toHaveCount(7);
 
     // 该 Worker 恰好 1 行：非资金对照（行内不再显示完整 id，#3306，
-    // 按本票独有的对照理由定位）。三条资金类被服务端排除
-    // （excludeActions 不读 URL，主体筛选也救不回）。
-    const ownRows = main.getByRole("row").filter({ hasText: CONTROL_REASON });
+    // 按本票独有的 Worker 名定位，资金类若漏出也会落进这里）。三条资金类
+    // 被服务端排除（excludeActions 不读 URL，主体筛选也救不回）。
+    const ownRows = main.getByRole("row").filter({ hasText: WORKER_NAME });
     await expect(ownRows).toHaveCount(1);
     await expect(ownRows.getByRole("cell")).toHaveText([
       /\S/,
