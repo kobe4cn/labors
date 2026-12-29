@@ -85,7 +85,9 @@ export async function loader({ request }: Route.LoaderArgs) {
   const repo = getServerRepository();
   const [assignments, ledgerEntries, payouts, batchLines, jobs] =
     await Promise.all([
-      repo.listAssignments(),
+      // 汇总与资金视图都只算本人的 Assignment：按人一条查询（#3299），
+      // 不整表扫。
+      repo.listAssignmentsForWorker(user.id),
       repo.listLedgerEntries(),
       repo.listPayouts(),
       repo.listPayoutLinesForWorker(user.id),

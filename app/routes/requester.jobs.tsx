@@ -54,14 +54,18 @@ export async function loader({ request }: Route.LoaderArgs) {
   // requireRole 已取到 user：传给 getLang 省一次读库（写法同 Worker 列表）。
   const lang = await getLang(request, { user });
   const repo = getServerRepository();
-  const [jobs, assignments, ledger] = await Promise.all([
+  const [jobs, ledger] = await Promise.all([
     repo.listJobs(),
-    repo.listAssignments(),
     repo.listLedgerEntries(),
   ]);
   // Requester 隐藏过的支付失败单不再列出（#1413，#695 决定 Q2=A）：
   // 过滤在最前面，后面的付款查询与拼行都不为已隐藏的单花查库和计算。
   const visibleJobs = jobs.filter((job) => !hiddenFromRequesterList(job));
+  // Assignment 只按本页可见的 Job 一次查回（#3299），不整表扫；个人
+  // 分支与各 Organization 分支（下面两处 requesterJobRows）共用这一份。
+  const assignments = await repo.listAssignmentsForJobs(
+    visibleJobs.map((job) => job.id),
+  );
   // Organization 名下的 Job（#985，ADR 0007）：requesterId 是 orgId 的单，
   // 用户是其 Member 时也列进来。成员关系每次请求实时查库，不缓存（多实例
   // 部署，Web 进程不保存跨请求状态），且一次 listOrganizationsForUser 查出

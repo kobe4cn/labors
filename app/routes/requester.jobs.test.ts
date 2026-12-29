@@ -12,6 +12,7 @@ import {
   RecordingTranslator,
 } from "../core/fakes/translation";
 import type { Translator } from "../core/ports";
+import { countingProxy } from "../test/counting-proxy";
 import {
   sourceHashOf,
   type TranslateContent,
@@ -875,5 +876,65 @@ describe("/requester/jobs loader：标题译文（#2682）", () => {
     // 增长，且不再逐条调 Translator（#2476 口径）。
     expect(cache.getManyCalls).toBe(1);
     expect(translator.calls).toHaveLength(0);
+  });
+});
+
+describe("/requester/jobs loader：按 Job 读取 Assignment（#3364）", () => {
+  it("查库次数不随全表 Assignment 数增长：加 100 条别的 Job 的 Assignment 后整份 repo 调用相同；整表 listAssignments 一次都不出现，listAssignmentsForJobs 恰好 1 次", async () => {
+    const { requesterJobs, cookie, mine } = await loginWithPersonalJob();
+
+    // 写法照 worker.jobs.test.ts 的查库次数用例（#1101）：换上
+    // countingProxy 后每次跑 loader 之前清零，比较 100 条前后的整份
+    // repo 调用表。
+    const repoCounted = countingProxy(state.repo!);
+    state.repo = repoCounted.proxy;
+    const runLoader = async () => {
+      repoCounted.reset();
+      return (await requesterJobs.loader(
+        getJobsLoaderArgs({ Cookie: cookie }),
+      )) as unknown as { rows: Array<Record<string, unknown>> };
+    };
+
+    const withFew = await runLoader();
+    expect(withFew.rows).toHaveLength(1);
+    expect(withFew.rows[0]!.id).toBe(mine.id);
+    const few = { ...repoCounted.calls };
+
+    // 100 条别的 Job 的 Assignment：别的 Requester 的单（不在本页的
+    // visibleJobs 里）逐张被 worker-2 直接走仓库层 Grab，slot 错开
+    // 时间窗（#479 的重叠拦截按工人算，同一工人也要错开）。
+    for (const slot of Array.from({ length: 100 }, (_, i) => i + 1)) {
+      const offset = slot * 3 * 3_600_000;
+      const otherJob = await state.repo!.saveJob({
+        requesterId: "requester-2",
+        title: `Someone else's job ${slot}`,
+        description: { text: "Not yours", lang: "en" },
+        price: 9000,
+        timeWindow: {
+          start: new Date(new Date("2027-01-08T20:00:00Z").getTime() + offset),
+          end: new Date(new Date("2027-01-08T22:00:00Z").getTime() + offset),
+        },
+        status: "open",
+        publishedAt: new Date("2027-01-01T00:00:00Z"),
+      });
+      const claimed = await state.repo!.claimJob(
+        otherJob.id,
+        "worker-2",
+        new Date("2027-01-09T00:00:00Z"),
+      );
+      if (claimed === undefined) {
+        throw new Error(`claimJob(第 ${slot} 张) 意外返回 undefined`);
+      }
+    }
+
+    const withMany = await runLoader();
+    expect(withMany.rows).toHaveLength(1);
+    const many = { ...repoCounted.calls };
+
+    expect(many).toEqual(few);
+    // #3364：本页按可见的 Job 读取——整表 listAssignments 0 次，
+    // listAssignmentsForJobs 恰好 1 次。
+    expect(few.listAssignments).toBeUndefined();
+    expect(few.listAssignmentsForJobs).toBe(1);
   });
 });
