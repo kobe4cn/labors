@@ -3214,7 +3214,7 @@ test.describe.serial("主链路", () => {
       ).toBeVisible();
 
       await page.getByLabel("企业名称").fill("Test Org Ltd");
-      await page.getByLabel("NZBN").fill("9429041234567");
+      await page.getByLabel("NZBN").fill("9429041234569");
       await page.getByRole("button", { name: "注册", exact: true }).click();
       await expect(page).toHaveURL(/\/requester\/organizations$/);
       const row = page
@@ -17607,7 +17607,7 @@ test.describe.serial("主链路", () => {
     const org = await repo.createOrganizationWithAdmin(
       {
         name: "E2E Identity Verification Org Ltd",
-        nzbn: "9429035681278",
+        nzbn: "9429039990012",
         createdAt: new Date(),
       },
       orgAdmin.id,

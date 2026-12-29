@@ -107,7 +107,7 @@ test("375 宽视口：四个页面无横向溢出，成员页 Set limit 可点�
     role: "requester",
   });
   const org = await repo.createOrganizationWithAdmin(
-    { name: ORG_NAME, nzbn: "9429035681278", createdAt: new Date() },
+    { name: ORG_NAME, nzbn: "9429039990013", createdAt: new Date() },
     "requester-3305-admin",
   );
   await repo.addOrganizationMember({

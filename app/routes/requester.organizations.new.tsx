@@ -27,6 +27,7 @@ import {
   isValidNzbn,
   isValidOrganizationName,
 } from "../core/organization";
+import { OrganizationNzbnTakenError } from "../core/ports";
 import {
   getServerMarketplace,
   getServerOrganizations,
@@ -34,7 +35,7 @@ import {
 import { readFormData } from "../form.server";
 import { formResultOf } from "../form-result";
 import { rejectCrossSitePost } from "../http.server";
-import { t } from "../i18n";
+import { t, type Lang } from "../i18n";
 import { getLang } from "../i18n/lang.server";
 import { Button } from "../ui/button";
 import { Card } from "../ui/card";
@@ -43,8 +44,11 @@ import { PageHeader } from "../ui/page-header";
 
 type RegisterField = "name" | "nzbn" | "gstNumber";
 
-/** 字段错误只有一种：格式不合法（缺失、重复键、File、校验不过同码）。 */
-export type RegisterFieldError = "invalid";
+/**
+ * 字段错误：invalid 是格式不合法（缺失、重复键、File、校验不过同码）；
+ * taken 只用于 nzbn——唯一约束判定已被别的组织注册（#3300）。
+ */
+export type RegisterFieldError = "invalid" | "taken";
 
 /** 400 回显的原输入：取不到字符串的字段回显空串。 */
 export type RegisterFormValues = Record<RegisterField, string>;
@@ -55,6 +59,14 @@ export type RegisterActionData = {
 };
 
 const EMPTY_VALUES: RegisterFormValues = { name: "", nzbn: "", gstNumber: "" };
+
+/** nzbn 的字段文案：invalid 是格式提示，taken 是已被注册（#3300）。 */
+function nzbnErrorMessage(lang: Lang, error: RegisterFieldError): string {
+  if (error === "taken") {
+    return t(lang, "organizations.new.error.nzbnTaken");
+  }
+  return t(lang, "organizations.new.error.nzbn");
+}
 
 /**
  * 表单字段的原始形态：键没出现（gstNumber 可空的合法形态）、恰好一个
@@ -151,15 +163,38 @@ export async function action({ request }: Route.ActionArgs) {
       { status: 400 },
     );
   }
-  await commandsFor(
-    user,
-    getServerMarketplace(),
-    getServerOrganizations(),
-  ).registerOrganization({
-    name: parsed.name,
-    nzbn: parsed.nzbn,
-    ...(parsed.gstNumber === undefined ? {} : { gstNumber: parsed.gstNumber }),
-  });
+  // 先挡来源、校验完输入，才动库（唯一可能失败的库操作就是 NZBN 撞
+  // 唯一约束，#3300）：落败方拿 409 + errors.nzbn "taken" 回注册页
+  // 改一改再提交，不冒成 500。错误按 instanceof 判断——命令层的
+  // organizationErrorResponse 对未知错误原样 rethrow，这里收到的是
+  // 仓库抛出的原对象；不经过 commands.ts 兜一层，避免改受保护的 auth/。
+  try {
+    await commandsFor(
+      user,
+      getServerMarketplace(),
+      getServerOrganizations(),
+    ).registerOrganization({
+      name: parsed.name,
+      nzbn: parsed.nzbn,
+      ...(parsed.gstNumber === undefined ? {} : { gstNumber: parsed.gstNumber }),
+    });
+  } catch (error) {
+    if (error instanceof OrganizationNzbnTakenError) {
+      const errors: RegisterActionData["errors"] = { nzbn: "taken" };
+      return data(
+        {
+          errors,
+          values: {
+            name: parsed.name,
+            nzbn: parsed.nzbn,
+            gstNumber: parsed.gstNumber ?? "",
+          },
+        } satisfies RegisterActionData,
+        { status: 409 },
+      );
+    }
+    throw error;
+  }
   return redirect("/requester/organizations");
 }
 
@@ -205,7 +240,7 @@ export default function RequesterOrganizationNew() {
             <Field
               label={t(lang, "organizations.new.field.nzbn")}
               help={t(lang, "organizations.new.field.nzbnHelp")}
-              error={errors.nzbn === undefined ? undefined : t(lang, "organizations.new.error.nzbn")}
+              error={errors.nzbn === undefined ? undefined : nzbnErrorMessage(lang, errors.nzbn)}
             >
               {(control) => (
                 <Input

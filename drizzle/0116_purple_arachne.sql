@@ -1,0 +1,1 @@
+ALTER TABLE "organizations" ADD CONSTRAINT "organizations_nzbn_unique" UNIQUE("nzbn");

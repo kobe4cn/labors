@@ -315,13 +315,20 @@ function publishMainFlowJob(
  * orgId（ADR 0007），publishJob 不校验 requester 是不是用户、jobs 表也无
  * 该外键（app/auth/commands.test.ts 的 #490 用例同款写法）。
  */
+// organizations_nzbn_unique（#3300）后同一 NZBN 不能建两家：整个 e2e
+// 跑共享一个库（只在开跑时 TRUNCATE 一次），夹具每次调用生成不同的
+// 13 位 NZBN（计数器拼前缀，9429035681 起步避开 UI 注册用的
+// 9429041… 段与 spec 里写死的 9429039… 段）。
+let seedE2eOrganizationNzbnCounter = 0;
+
 export function seedE2eOrganization(
   name = "E2E Organization Ltd",
 ): Promise<Organization> {
+  const nzbn = `9429035681${String(200 + (seedE2eOrganizationNzbnCounter++ % 800)).padStart(3, "0")}`;
   return repo.createOrganizationWithAdmin(
     {
       name,
-      nzbn: "9429035681278",
+      nzbn,
       createdAt: new Date(),
     },
     "requester-1",
