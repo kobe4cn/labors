@@ -38,6 +38,7 @@ import type { Assignment, GeoFix } from "../app/core/ports";
 import { PostgresIdentityVerificationStore } from "../app/db/postgres-identity-verification-store";
 import { PostgresNotifier } from "../app/db/postgres-notifier";
 import { PostgresAuditLog } from "../app/db/postgres-audit-log";
+import { shortId } from "../app/operator/short-id";
 import { GUARANTEE_PAYOUT_MEMO_PREFIX } from "../app/core/guarantee-refund";
 import {
   formatCheckInOpensAt,
@@ -707,14 +708,15 @@ async function openAuditLogFromNav(page: Page): Promise<void> {
 }
 
 /** 审计记录页上对象为某张 Warranty Claim、动作为给定文案的行（#3239）。
- *  七列依次是 时间 / 操作人 / 动作 / 数据主体 / 对象 / 范围 / 理由。 */
+ *  七列依次是 时间 / 操作人 / 动作 / 数据主体 / 对象 / 范围 / 理由。对象
+ *  列显缩短 id（#3306），这里用 app 同一个 shortId 折算。 */
 function warrantyAuditRow(page: Page, claimId: string, actionLabel: string) {
   return page
     .getByRole("main")
     .getByRole("row")
     .filter({
       has: page.getByRole("cell", {
-        name: `warrantyClaim ${claimId}`,
+        name: `warrantyClaim ${shortId(claimId)}`,
         exact: true,
       }),
     })
@@ -19602,11 +19604,13 @@ test.describe.serial("主链路", () => {
       await expect.poll(auditLogCount).toBe(before + 1);
 
       await openAuditLogFromNav(page);
+      // 对象列显缩短 id（UUID 前 8 位 + 「…」，#3306）。
+      const objectText = `job ${job.id.slice(0, 8)}…`;
       const auditRow = page
         .getByRole("main")
         .getByRole("row")
         .filter({
-          has: page.getByRole("cell", { name: `job ${job.id}`, exact: true }),
+          has: page.getByRole("cell", { name: objectText, exact: true }),
         })
         .filter({
           has: page.getByRole("cell", {
@@ -19621,7 +19625,7 @@ test.describe.serial("主链路", () => {
         "Operator 1",
         "Gateway refund voided",
         expectedSubject,
-        `job ${job.id}`,
+        objectText,
         "Platform",
         reason,
       ]);
@@ -19634,7 +19638,7 @@ test.describe.serial("主链路", () => {
     await cancelE2eJob("requester-1", personalJob.id);
     await voidAndCheckAudit(
       personalJob,
-      "Requester 1 (requester-1)",
+      "Requester 1",
       "Card closed, redispatch (e2e-3270 personal)",
     );
 
@@ -19651,7 +19655,7 @@ test.describe.serial("主链路", () => {
     await cancelE2eJob(organization.id, orgJob.id);
     await voidAndCheckAudit(
       orgJob,
-      `${orgName} (${organization.id})`,
+      orgName,
       "Card closed, redispatch (e2e-3270 organization)",
     );
   });
@@ -26674,17 +26678,19 @@ test.describe.serial("主链路", () => {
     ]) {
       const auditRow = warrantyAuditRow(page, claimId, actionLabel);
       await expect(auditRow).toBeVisible();
+      // 数据主体只显名字、对象列显缩短 id（#3306）；原 Worker（无显示名）
+      // 的缩短 id 不出现在行里。
       await expect(auditRow.getByRole("cell")).toHaveText([
         /\S/,
         "Operator 1",
         actionLabel,
-        "Worker 2 (worker-2)",
-        `warrantyClaim ${claimId}`,
+        "Worker 2",
+        `warrantyClaim ${shortId(claimId)}`,
         "Platform",
         "—",
       ]);
       await expect(
-        auditRow.getByRole("cell", { name: new RegExp(claimWorker.id) }),
+        auditRow.getByRole("cell", { name: new RegExp(shortId(claimWorker.id)) }),
       ).toHaveCount(0);
     }
   });
@@ -28033,11 +28039,11 @@ test.describe.serial("主链路", () => {
       .toBe("guaranteed");
 
     // 4. #3239：财务从导航进「Audit log」页，这张 Claim 有提交、确认各一行：
-    //    操作人分别是 general 运营与 operator-1，数据主体是原 Worker
-    //   （claim.workerId，没有显示名时显示 id），对象 warrantyClaim <claimId>，
-    //    范围 Platform，理由 —。
+    //    操作人分别是 general 运营与 operator-1（没显示名的账号显缩短 id，
+    //    #3306），数据主体是原 Worker（没有显示名时显缩短 id），对象
+    //    warrantyClaim <缩短 id>，范围 Platform，理由 —。
     await openAuditLogFromNav(operator);
-    const originalWorker = claimWorker.id; // 没有显示名时只显示 id（#3246 起名字等于 id 不重复括注）
+    const originalWorker = shortId(claimWorker.id); // 没有显示名时显缩短 id（#3306）
     const submittedRow = warrantyAuditRow(
       operator,
       claim.id,
@@ -28046,10 +28052,10 @@ test.describe.serial("主链路", () => {
     await expect(submittedRow).toBeVisible();
     await expect(submittedRow.getByRole("cell")).toHaveText([
       /\S/,
-      generalOperator.id,
+      shortId(generalOperator.id),
       "Warranty Dispute verdict submitted",
       originalWorker,
-      `warrantyClaim ${claim.id}`,
+      `warrantyClaim ${shortId(claim.id)}`,
       "Platform",
       "—",
     ]);
@@ -28064,7 +28070,7 @@ test.describe.serial("主链路", () => {
       "Operator 1",
       "Warranty Dispute verdict confirmed",
       originalWorker,
-      `warrantyClaim ${claim.id}`,
+      `warrantyClaim ${shortId(claim.id)}`,
       "Platform",
       "—",
     ]);
@@ -28400,7 +28406,8 @@ test.describe.serial("主链路", () => {
       await expect.poll(auditLogCount).toBe(auditCountResolved);
 
       // #3240：从导航进「Audit log」页，这张 Claim 恰好一行驳回记录：操作人
-      // 是驳回的财务（没有显示名时显示 id），数据主体是原 Worker。
+      // 是驳回的财务（没显示名的账号显缩短 id，#3306），数据主体是原
+      // Worker（同样显缩短 id）。
       await openAuditLogFromNav(page);
       const rejectedRow = warrantyAuditRow(
         page,
@@ -28410,10 +28417,10 @@ test.describe.serial("主链路", () => {
       await expect(rejectedRow).toHaveCount(1);
       await expect(rejectedRow.getByRole("cell")).toHaveText([
         /\S/,
-        finance.id,
+        shortId(finance.id),
         "Warranty Dispute verdict rejected",
-        claimWorker.id,
-        `warrantyClaim ${claim.id}`,
+        shortId(claimWorker.id),
+        `warrantyClaim ${shortId(claim.id)}`,
         "Platform",
         "—",
       ]);
@@ -32067,12 +32074,14 @@ test.describe.serial("主链路", () => {
       await expect(finance.locator("main th")).toHaveText(headersEn);
       const rows = ownRows(finance);
       await expect(rows).toHaveCount(2);
+      // 对象列显缩短 id（#3306：长度 > 12 → 前 8 位 + 「…」）；
+      // user-e2e-3177 / batch-e2e-3177 都超过 12 位。
       await expect(rows.nth(0).getByRole("cell")).toHaveText([
         /\S/,
         "System",
         "Worker banned",
         "—",
-        "user user-e2e-3177",
+        "user user-e2e…",
         "Platform",
         generalReason,
       ]);
@@ -32081,7 +32090,8 @@ test.describe.serial("主链路", () => {
         "System",
         "Payout run",
         "—",
-        "payout_batch batch-e2e-3177",
+        // batch-e2e-3177 前 8 位是 batch-e2（#3306）。
+        "payout_batch batch-e2…",
         "Platform",
         financeReason,
       ]);
@@ -32222,12 +32232,13 @@ test.describe.serial("主链路", () => {
       await expect(
         operator.getByRole("heading", { level: 1, name: "Audit log" }),
       ).toBeVisible();
+      // 对象列显缩短 id（UUID 前 8 位 + 「…」，#3306）。
       await expect(latestRow(operator).getByRole("cell")).toHaveText([
         /\S/,
         memberName,
         "Assignment rejected",
         /\S/,
-        `assignment ${assignment.id}`,
+        `assignment ${assignment.id.slice(0, 8)}…`,
         orgName,
         "—",
       ]);
@@ -32259,9 +32270,9 @@ test.describe.serial("主链路", () => {
         /\S/,
         /\S/,
         "Payment limit set",
-        // 数据主体列是「名字 (id)」（subjectLabelOf）。
-        `${memberName} (${member.id})`,
-        `organization ${organization.id}`,
+        // 数据主体列只显名字（#3306 起不拼 id）。
+        memberName,
+        `organization ${organization.id.slice(0, 8)}…`,
         orgName,
         "—",
       ]);
@@ -32529,11 +32540,13 @@ test.describe.serial("主链路", () => {
       ]);
 
       // 8. 审计记录页：本用例的 Credential Type 三行，范围 Platform、主体 —。
-      await page.goto("/operator/audit-log");
+      // 对象列显缩短 id（#3306）：actor= 仍收完整 id，先限定本操作人，
+      // 再按缩短后的对象前缀挑行（#3103 的 Category id 同前缀，别混）。
+      await page.goto(`/operator/audit-log?actor=${operatorUser.id}`);
       const auditRows = page
         .getByRole("main")
         .getByRole("row")
-        .filter({ hasText: typeId });
+        .filter({ hasText: shortId(typeId) });
       await expect(auditRows).toHaveCount(3);
       await expect(auditRows.nth(0).getByRole("cell").nth(2)).toHaveText(
         "Credential type updated",
@@ -32695,9 +32708,13 @@ test.describe.serial("主链路", () => {
       expect(revokeRowId).not.toBe(scheduledId);
 
       // 8. 审计记录页（finance）：Category 四行、排期两行，范围 Platform。
-      await page.goto("/operator/audit-log");
+      // 对象列显缩短 id（#3306）：actor= 仍收完整 id，先限定本财务
+      //（#3110 的 Credential Type id 也是同一前缀，别混），再挑行。
+      await page.goto(`/operator/audit-log?actor=${finance.id}`);
       const main = page.getByRole("main");
-      const categoryRows = main.getByRole("row").filter({ hasText: categoryId });
+      const categoryRows = main
+        .getByRole("row")
+        .filter({ hasText: shortId(categoryId) });
       await expect(categoryRows).toHaveCount(4);
       await expect(categoryRows.nth(0).getByRole("cell").nth(2)).toHaveText(
         "Category activated",
@@ -32709,7 +32726,9 @@ test.describe.serial("主链路", () => {
       await expect(categoryRows.nth(3).getByRole("cell").nth(5)).toHaveText(
         "Platform",
       );
-      const feeRows = main.getByRole("row").filter({ hasText: scheduledId });
+      const feeRows = main
+        .getByRole("row")
+        .filter({ hasText: shortId(scheduledId) });
       await expect(feeRows).toHaveCount(2);
       await expect(feeRows.nth(0).getByRole("cell").nth(2)).toHaveText(
         "Fee rate schedule revoked",
@@ -32871,24 +32890,26 @@ test.describe.serial("主链路", () => {
       await expect(page.getByTestId("operator-worker-identity-hold")).toHaveCount(0);
       await expect(markButton).toBeVisible();
 
-      // 4. 审计记录页：按 Worker id 挑出本用例的 5 条，倒序核对。
+      // 4. 审计记录页：按 Worker 缩短 id（前 8 位 + 「…」，#3306）挑出
+      //    本用例的 5 条，倒序核对。
       await page.goto("/operator/audit-log");
       await expect(
         page.getByRole("heading", { level: 1, name: "Audit log" }),
       ).toBeVisible();
+      const workerShortId = `${worker.id.slice(0, 8)}…`;
       const rows = page
         .getByRole("main")
         .getByRole("row")
-        .filter({ hasText: worker.id })
+        .filter({ hasText: workerShortId })
         // 审核页取图会写敏感读审计（#3106），只数本用例的 5 条命令审计。
         .filter({ hasNotText: /Identity photo viewed|Credential photo viewed/ });
       await expect.poll(() => rows.count()).toBe(5);
       const expected = [
-        ["Retention hold cleared", `retentionHold ${worker.id}`, "—"],
-        ["Retention hold set (under investigation)", `retentionHold ${worker.id}`, holdReason],
-        ["Credential approved", `credential ${approvedCredential.id}`, "—"],
-        ["Credential rejected", `credential ${rejectedCredential.id}`, credentialReason],
-        ["Identity verification rejected", `identityVerification ${verificationId}`, identityReason],
+        ["Retention hold cleared", `retentionHold ${workerShortId}`, "—"],
+        ["Retention hold set (under investigation)", `retentionHold ${workerShortId}`, holdReason],
+        ["Credential approved", `credential ${approvedCredential.id.slice(0, 8)}…`, "—"],
+        ["Credential rejected", `credential ${rejectedCredential.id.slice(0, 8)}…`, credentialReason],
+        ["Identity verification rejected", `identityVerification ${verificationId.slice(0, 8)}…`, identityReason],
       ];
       for (const [index, [action, object, reason]] of expected.entries()) {
         const cells = rows.nth(index).getByRole("cell");
@@ -32896,8 +32917,8 @@ test.describe.serial("主链路", () => {
           /\S/,
           "Operator 2",
           action,
-          // 专用 Worker 没有姓名：取不到名字时只显示一次 id（#3178）。
-          worker.id,
+          // 专用 Worker 没有姓名：取不到名字时显示缩短 id（#3178、#3306）。
+          workerShortId,
           object,
           "Platform",
           reason,

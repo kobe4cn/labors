@@ -50,6 +50,7 @@ import {
   type CategoryPaymentFeeField,
 } from "../operator/category-form";
 import { loadUserNames } from "../operator/user-names";
+import { labelOrShortId } from "../operator/short-id";
 import { Button } from "../ui/button";
 import { Card, CardTitle } from "../ui/card";
 import { DataTable } from "../ui/data-table";
@@ -119,7 +120,8 @@ async function feeChangeRows(
         lang,
         change.newValue,
       )}`,
-      operator: nameOf(change.operatorId),
+      // 没设 displayName 的操作人（名字回落成 id 本身）显缩短 id（#3306）。
+      operator: labelOrShortId(nameOf(change.operatorId), change.operatorId),
     }));
 }
 
