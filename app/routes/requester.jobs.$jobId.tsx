@@ -287,8 +287,9 @@ type AcceptanceDistanceData =
 
 /** 一栏的距离行数据（#1901）：locationCheckTarget 选对比点后判定；
  * 没有精确坐标才查 suburb 中心点（nz-suburbs 大表只在服务端动态
- * import，不进客户端 bundle，写法同 app/auth/commands.ts）。 */
-async function acceptanceDistanceRow(
+ * import，不进客户端 bundle，写法同 app/auth/commands.ts）。导出供
+ * 测试与运营证据页（locationCheckView）对口径（#3347）。 */
+export async function acceptanceDistanceRow(
   job: Job,
   phase: LocationCheckPhase,
   fix: GeoFix | undefined,

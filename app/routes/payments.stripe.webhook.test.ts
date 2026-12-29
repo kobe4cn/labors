@@ -2026,6 +2026,26 @@ describe("POST /payments/stripe/webhook：签名合法但结构错误（#3304 RF
       }),
       leaked: ["evt_860", "payment_intent"],
     },
+    {
+      label: "体为 JSON null",
+      body: "null",
+      leaked: [],
+    },
+    {
+      label: "体为数组",
+      body: "[]",
+      leaked: [],
+    },
+    {
+      label: "体为数字",
+      body: "42",
+      leaked: [],
+    },
+    {
+      label: "体为字符串",
+      body: '"evt_x"',
+      leaked: ["evt_x"],
+    },
   ])(
     "$label：400（不是 500），Job 仍 pendingPayment、账本空，打一行 [ops-alert] 且不带体内容",
     async ({ body, leaked }) => {

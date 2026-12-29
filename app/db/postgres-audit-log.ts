@@ -4,6 +4,7 @@ import {
   eq,
   getTableColumns,
   gte,
+  inArray,
   lt,
   notInArray,
   sql,
@@ -20,6 +21,11 @@ import {
   type AuditLogPage,
   type AuditRecord,
   validateAuditEntry,
+  validateViewAuditEntry,
+  VIEW_AUDIT_ACTIONS,
+  VIEW_AUDIT_DEDUP_WINDOW_MS,
+  viewAuditDedupKey,
+  viewAuditDedupKeyOf,
 } from "../core/audit-log";
 import {
   currentAmbientTx,
@@ -43,6 +49,10 @@ import * as schema from "./schema";
  * currentAmbientTx() 的写和审计行在同一个 tx 里提交 / 回滚（ADR 0027
  * 「存储」）；条目校验在 fn 返回之后、同一个 tx 里做，校验或插入失败
  * 连业务写一起回滚。
+ *
+ * recordView（#3333）：查看类审计按 10 分钟窗口去重，口径与内存实现
+ * 一致（合约用例锁）；窗口时间用数据库 now()，与写入同源。并发两请求
+ * 同时查不到对方的行时各写一条，可接受（少去重，不丢审计），不加锁。
  */
 
 type Row = typeof schema.auditLog.$inferSelect;
@@ -99,6 +109,70 @@ export class PostgresAuditLog implements AuditLog {
 
   async record(entries: readonly AuditEntry[]): Promise<void> {
     await this.insertValidated(entries, this.db);
+  }
+
+  /**
+   * 查看类写入（#3333）：与内存实现同一口径——整批校验后，一次查询取
+   * 去重窗口内的候选行（条件按操作人 + 动作，走索引
+   * audit_log_actor_user_id_occurred_at_idx，查库次数不随条目数增长），
+   * 主体 / 对象在 JS 里按 viewAuditDedupKey 精确匹配并做批内去重，
+   * 剩下的走 insertValidated；全部被去重时不发 INSERT。窗口条件以数据
+   * 库 now() 为准（与写入同源）：距今严格小于 10 分钟才在窗口内，恰好
+   * 10 分钟的记录不拦新写入。并发两请求同时查不到对方的行时各写一条，
+   * 可接受（只是少去重，不丢审计），不加锁。
+   */
+  async recordView(entries: readonly AuditEntry[]): Promise<void> {
+    // 先校验后查库：混进一条非法条目时整批抛错，不查库也不写
+    for (const entry of entries) validateViewAuditEntry(entry);
+    if (entries.length === 0) return;
+    // 校验已保证操作人是 User（system 被 validateViewAuditEntry 拒绝）
+    const userIds = [
+      ...new Set(
+        entries.map((entry) =>
+          entry.actor.kind === "user" ? entry.actor.userId : "",
+        ),
+      ),
+    ];
+    const rows = await this.db
+      .select({
+        actorUserId: schema.auditLog.actorUserId,
+        action: schema.auditLog.action,
+        subjectType: schema.auditLog.subjectType,
+        subjectId: schema.auditLog.subjectId,
+        objectType: schema.auditLog.objectType,
+        objectId: schema.auditLog.objectId,
+      })
+      .from(schema.auditLog)
+      .where(
+        and(
+          inArray(schema.auditLog.actorUserId, userIds),
+          inArray(schema.auditLog.action, [...VIEW_AUDIT_ACTIONS]),
+          // 数字经 sql 模板绑定成参数：now() - ($1 * interval ...)
+          sql`${schema.auditLog.occurredAt} > now() - (${VIEW_AUDIT_DEDUP_WINDOW_MS} * interval '1 millisecond')`,
+        ),
+      );
+    const seen = new Set<string>();
+    for (const row of rows) {
+      seen.add(
+        viewAuditDedupKey(
+          row.actorUserId,
+          row.action,
+          row.subjectType,
+          row.subjectId,
+          row.objectType,
+          row.objectId,
+        ),
+      );
+    }
+    const fresh: AuditEntry[] = [];
+    for (const entry of entries) {
+      const key = viewAuditDedupKeyOf(entry);
+      // 窗口内已有同键记录，或本批前面已留了同键条目：跳过
+      if (seen.has(key)) continue;
+      seen.add(key);
+      fresh.push(entry);
+    }
+    await this.insertValidated(fresh, this.db);
   }
 
   async runAudited<T>(
