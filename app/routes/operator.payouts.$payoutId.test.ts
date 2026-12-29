@@ -2079,7 +2079,8 @@ describe("/operator/payouts/:payoutId 登记：补写审计（#3281，ADR 0027�
 
 // ---- 敏感读审计（#3106，ADR 0027）：财务打开明细页（页面 / .data）与
 // 下载付款文件，按批次里的 Worker 各记一条；general 被拒、审计写失败时
-// 都不下发账号或文件。 ----
+// 都不下发账号或文件。#3333 起明细页走 recordView（10 分钟窗口内同一
+// 运营对同一 Worker 只记一条），CSV 导出保持 record 逐次记录。 ----
 describe("/operator/payouts/:payoutId 敏感读审计（#3106，ADR 0027）", () => {
   /** 按 Worker 对号取那一行（同刻写入的行按随机 id 倒序，顺序不稳定）。 */
   function rowByWorker(
@@ -2199,19 +2200,48 @@ describe("/operator/payouts/:payoutId 敏感读审计（#3106，ADR 0027）", ()
     expect(JSON.stringify(rows)).not.toContain("12-3456-0000002-000");
   });
 
-  it("明细页审计 record 抛错：错误冒出（框架按 500 返回），页面数据不下发", async () => {
+  it("明细页审计 recordView 抛错：错误冒出（框架按 500 返回），页面数据不下发", async () => {
     const { cookie, batchPage, payout } = await seedTwoLineBatch();
-    const recordSpy = vi
-      .spyOn(state.auditLog!, "record")
+    const recordViewSpy = vi
+      .spyOn(state.auditLog!, "recordView")
       .mockRejectedValue(new Error("audit store down"));
 
     await expect(
       batchPage.loader(pageArgs(payout.id, cookie)),
     ).rejects.toThrow("audit store down");
-    recordSpy.mockRestore();
+    recordViewSpy.mockRestore();
   });
 
-  it("CSV 审计 record 抛错：错误冒出（资源路由按 500 返回），文件不下发", async () => {
+  it("反复刷新明细页：10 分钟窗口内仍每个 Worker 一条；恰好满 10 分钟后再打开，各新记一条（#3333）", async () => {
+    const { cookie, batchPage, payout } = await seedTwoLineBatch();
+
+    // 页面 + .data 连开三次，同键（同运营、同动作、同 Worker 同批次）
+    // 窗口内只留第一轮的两条
+    await batchPage.loader(pageArgs(payout.id, cookie));
+    await batchPage.loader(pageArgs(payout.id, cookie, true));
+    const first = await auditRows();
+    expect(first.total).toBe(2);
+    for (const workerId of ["worker-1", "worker-2"]) {
+      expect(first.rows.filter((row) => row.subject?.id === workerId)).toHaveLength(1);
+    }
+
+    // 恰好推满 10 分钟：距今「严格小于 10 分钟」才在窗口内，恰好 10
+    // 分钟的旧记录不拦新写入
+    state.clock!.advance(10 * 60 * 1000);
+    await batchPage.loader(pageArgs(payout.id, cookie));
+    const second = await auditRows();
+    expect(second.total).toBe(4);
+    for (const workerId of ["worker-1", "worker-2"]) {
+      const rows = second.rows.filter((row) => row.subject?.id === workerId);
+      expect(rows).toHaveLength(2);
+      expect(rows.map((row) => row.occurredAt.getTime())).toEqual([
+        PAYOUT_ROUTE_NOW.getTime() + 10 * 60 * 1000,
+        PAYOUT_ROUTE_NOW.getTime(),
+      ]);
+    }
+  });
+
+  it("CSV 审计 record 抛错：错误冒出（资源路由按 500 返回），文件不下发（导出保持逐次记录，不走 #3333 的 recordView）", async () => {
     const { cookie, payoutCsv, payout } = await seedTwoLineBatch();
     const recordSpy = vi
       .spyOn(state.auditLog!, "record")
