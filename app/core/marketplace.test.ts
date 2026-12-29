@@ -177,6 +177,8 @@ interface SetupOptions {
    * 算支付手续费的用例传 false 退出。
    */
   zeroPaymentFee?: boolean;
+  /** 覆盖仓库（#3299：换计数桩断言 Grab 热路径不整表读）；断言用调用方自建的实例。 */
+  repo?: InMemoryRepository;
 }
 
 /**
@@ -209,10 +211,23 @@ function openCheckInClock(job: { timeWindow: TimeWindow }): void {
   }
 }
 
+/**
+ * 数 listAssignments() 调用次数的仓库（#3299）：Grab 热路径改按工人 /
+ * 按 Job 读之后，grabBlockersFor、grab、getAssignmentForJob 对整表读
+ * 的调用必须是 0 次——回归成整表读时这条计数会变红。
+ */
+class ListAssignmentsCountingRepo extends InMemoryRepository {
+  listAssignmentsCalls = 0;
+  override async listAssignments(): Promise<Assignment[]> {
+    this.listAssignmentsCalls += 1;
+    return super.listAssignments();
+  }
+}
+
 async function setup(options?: SetupOptions) {
   const clock = new FakeClock(NOW);
   activeClock = clock;
-  const repo = new InMemoryRepository();
+  const repo = options?.repo ?? new InMemoryRepository();
   // 首次付款收支付手续费（#2959）：默认追加「支付手续费 0/0、Service
   // Fee 500/0」的全局排期，price + fee 的旧断言保持原金额；断言初始
   // 270/30 快照或按初始费率算支付手续费的用例传 zeroPaymentFee: false。
@@ -9193,6 +9208,39 @@ describe("grabBlockersFor：事先评估不能 Grab 的原因（#746）", () => 
     }
     return { marketplace, repo, job, assignment };
   }
+
+  // #3299：Grab 热路径不再整表读取。换成计数仓库后，三个入口对
+  // listAssignments 的调用都必须是 0 次——回归成整表读时计数变红。
+  it("Grab 热路径不再整表读取：grab、grabBlockersFor、getAssignmentForJob 都不调 listAssignments（#3299）", async () => {
+    const repo = new ListAssignmentsCountingRepo();
+    const { marketplace } = await setup({ repo });
+    const job1 = await marketplace.publishJob(publishInput("r1"));
+    repo.listAssignmentsCalls = 0;
+
+    // grab 的 No-show / Reliability 前置检查：按工人读，不整表。
+    await marketplace.grab("w1", job1.id);
+    expect(repo.listAssignmentsCalls).toBe(0);
+
+    // grabBlockersOf：w1 已有一条进行中，评估 job2 的 blockers 仍只
+    // 按工人读。
+    const job2 = await marketplace.publishJob(publishInput("r1"));
+    repo.listAssignmentsCalls = 0;
+    await marketplace.grabBlockersFor("w1", job2.id);
+    expect(repo.listAssignmentsCalls).toBe(0);
+
+    // grab 的前置检查在有历史行的 Job 上同样按工人读：w2 没有任何行，
+    // 抢 job2 成功，检查路径不整表读。
+    repo.listAssignmentsCalls = 0;
+    await marketplace.grab("w2", job2.id);
+    expect(repo.listAssignmentsCalls).toBe(0);
+
+    // getAssignmentForJob：按 Job 读，不整表；行为仍是取在用的那条。
+    repo.listAssignmentsCalls = 0;
+    await expect(marketplace.getAssignmentForJob(job1.id)).resolves.toMatchObject({
+      workerId: "w1",
+    });
+    expect(repo.listAssignmentsCalls).toBe(0);
+  });
 
   it("缺 Credential：codes 含 credentialMissing，missing 带缺的类型 id（顺序与 Job 一致）", async () => {
     const { marketplace, repo } = await setup();
