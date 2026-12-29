@@ -240,7 +240,9 @@ describe("/operator/disputes 渲染（zh-CN）", () => {
 
 // No-show 申诉（#2620）：判定 No-show 后 Assignment 是 withdrawn，来源列按
 // <td> 断言「No-show appeal / No-show 申诉」（No-show 按 GLOSSARY 不译）。
-describe("/operator/disputes 来源列：No-show 申诉（#2620）", () => {
+// Stage 列（#3319）：申诉行不再是 Acceptance，显示专属阶段名 No-show
+//（同样不译）；验收阶段的其他来源行不受影响。
+describe("/operator/disputes 来源列：No-show 申诉（#2620，#3319 Stage 列）", () => {
   const NO_SHOW_ROWS: Row[] = [
     {
       phase: "acceptance",
@@ -251,22 +253,22 @@ describe("/operator/disputes 来源列：No-show 申诉（#2620）", () => {
     },
   ];
 
-  it("en：来源单元格「No-show appeal」，链接到证据页", () => {
+  it("en：Stage 单元格「No-show」（不是 Acceptance），来源单元格「No-show appeal」，链接到证据页", () => {
     const html = renderDisputes(NO_SHOW_ROWS);
 
     expect(rowCells(html, "No-show job")).toEqual([
-      ["Acceptance", "No-show job", "Withdrawn", "No-show appeal"],
+      ["No-show", "No-show job", "Withdrawn", "No-show appeal"],
     ]);
     expect(linkHrefsByName(html, "No-show job")).toEqual([
       "/operator/disputes/asg-ns",
     ]);
   });
 
-  it("zh-CN：来源单元格「No-show 申诉」", () => {
+  it("zh-CN：Stage 单元格不译（「No-show」，不是「验收」），来源单元格「No-show 申诉」", () => {
     const html = renderDisputes(NO_SHOW_ROWS, "zh-CN");
 
     expect(rowCells(html, "No-show job")).toEqual([
-      ["验收", "No-show job", "已退出", "No-show 申诉"],
+      ["No-show", "No-show job", "已退出", "No-show 申诉"],
     ]);
   });
 });

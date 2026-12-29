@@ -176,6 +176,13 @@ export interface WarrantyClaim {
    */
   closedAt?: Date;
   /**
+   * 超时规则把 Claim 标成 timedOut 的时刻（#3319）：只由超时规则写入、
+   * 之后不再被覆盖——closedAt 在超时后的确认 / 赔付里会被改写成确认
+   * 时刻，事后读表推不出原来的超时时刻（#335），事件记录两行都要显示
+   * 就得在写入那一刻落。旧数据（列加入前超时的）没有该键。
+   */
+  timedOutAt?: Date;
+  /**
    * Recovery 已结清的时刻（#1023）：该 Worker 的 RECOVERY 余额 ≥ 0 时由
    * 滞留规则写上，之后不再进入扫描范围；未结清为空。
    */
@@ -265,6 +272,8 @@ export interface WarrantyClaimUpdate {
   respondedAt?: Date;
   repairSubmittedAt?: Date;
   closedAt?: Date;
+  /** 超时规则写（#3319）；确认 / 赔付等其余流转不带（写了也不清已有值）。 */
+  timedOutAt?: Date;
   /**
    * Worker 提交返修凭证（#2802）写入的两列：只在 submitRepair 里
    * 提供，其余流转不带（写了也不会清掉已有值）。
@@ -769,6 +778,9 @@ export class InMemoryWarrantyClaimStore implements WarrantyClaimStore {
     if (update.closedAt !== undefined) {
       found.closedAt = new Date(update.closedAt);
     }
+    if (update.timedOutAt !== undefined) {
+      found.timedOutAt = new Date(update.timedOutAt);
+    }
     if (update.repairPhotoRefs !== undefined) {
       found.repairPhotoRefs = [...update.repairPhotoRefs];
     }
@@ -840,6 +852,7 @@ export class InMemoryWarrantyClaimStore implements WarrantyClaimStore {
       respondedAt: found.respondedAt,
       repairSubmittedAt: found.repairSubmittedAt,
       closedAt: found.closedAt,
+      timedOutAt: found.timedOutAt,
     };
     this.applyUpdate(found, update);
     try {
@@ -849,6 +862,7 @@ export class InMemoryWarrantyClaimStore implements WarrantyClaimStore {
       found.respondedAt = previous.respondedAt;
       found.repairSubmittedAt = previous.repairSubmittedAt;
       found.closedAt = previous.closedAt;
+      found.timedOutAt = previous.timedOutAt;
       throw error;
     }
     // 事件只在账本写成功之后落（同一事务）：上面的失败路径不经过这里
@@ -982,6 +996,7 @@ export class InMemoryWarrantyClaimStore implements WarrantyClaimStore {
       respondedAt: found.respondedAt,
       repairSubmittedAt: found.repairSubmittedAt,
       closedAt: found.closedAt,
+      timedOutAt: found.timedOutAt,
     };
     const previousRepair = {
       status: repair.status,
@@ -997,6 +1012,7 @@ export class InMemoryWarrantyClaimStore implements WarrantyClaimStore {
       found.respondedAt = previousClaim.respondedAt;
       found.repairSubmittedAt = previousClaim.repairSubmittedAt;
       found.closedAt = previousClaim.closedAt;
+      found.timedOutAt = previousClaim.timedOutAt;
       repair.status = previousRepair.status;
       repair.completedAt = previousRepair.completedAt;
       throw error;
@@ -1486,6 +1502,7 @@ export class InMemoryWarrantyClaimStore implements WarrantyClaimStore {
       respondedAt: claim.respondedAt,
       repairSubmittedAt: claim.repairSubmittedAt,
       closedAt: claim.closedAt,
+      timedOutAt: claim.timedOutAt,
     };
     dispute.confirmedBy = confirm.confirmedBy;
     dispute.resolvedAt = new Date(confirm.resolvedAt);
@@ -1499,6 +1516,7 @@ export class InMemoryWarrantyClaimStore implements WarrantyClaimStore {
       claim.respondedAt = previousClaim.respondedAt;
       claim.repairSubmittedAt = previousClaim.repairSubmittedAt;
       claim.closedAt = previousClaim.closedAt;
+      claim.timedOutAt = previousClaim.timedOutAt;
       throw error;
     }
     // Recovery 事件只在账本写成功之后落（同一事务）：上面的失败路径
@@ -1591,6 +1609,9 @@ function copyClaim(claim: WarrantyClaim): WarrantyClaim {
       ? {}
       : { repairSubmittedAt: new Date(claim.repairSubmittedAt) }),
     ...(claim.closedAt === undefined ? {} : { closedAt: new Date(claim.closedAt) }),
+    ...(claim.timedOutAt === undefined
+      ? {}
+      : { timedOutAt: new Date(claim.timedOutAt) }),
     ...(claim.recoverySettledAt === undefined
       ? {}
       : { recoverySettledAt: new Date(claim.recoverySettledAt) }),
@@ -3097,10 +3118,13 @@ export function warrantyClaimTimeoutRule(deps: {
       try {
         const dueAt = addWorkingDays(claim.raisedAt, WARRANTY_CLAIM_WORKING_DAYS);
         if (now.getTime() >= dueAt.getTime()) {
-          // 前置状态条件（仍是 open / accepted 才改）防并发推进
+          // 前置状态条件（仍是 open / accepted 才改）防并发推进。
+          // timedOutAt（#3319）与 closedAt 同笔写入：closedAt 会在之后的
+          // 确认 / 赔付里被覆盖，超时时刻靠它保留。
           await deps.store.transition(claim.id, ["open", "accepted"], {
             status: "timedOut",
             closedAt: now,
+            timedOutAt: now,
           });
         }
       } catch (error) {

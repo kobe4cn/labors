@@ -385,6 +385,37 @@ describe("/operator/jobs/:jobId loader：详情逐字段下发", () => {
       disputeResolved: false,
     });
   });
+  it("已验收的单：Status 下发 accepted（JobStatus 枚举没有 accepted，取当前 Assignment 的状态，#3319）", async () => {
+    const { route } = await loadRoute();
+    // 验收落在当前 Assignment 上（status = accepted），Job 本身停在
+    // grabbed：造数走 repo 的转移（事件记录 describe 里的
+    // seedRejectedAndAccepted 是局部 helper，这里内联一份最小版）。
+    const repo = state.repo!;
+    await repo.createUser({
+      id: "worker-1",
+      phone: "+64210000002",
+      role: "worker",
+    });
+    const job = await seedJob();
+    await repo.claimJob(job.id, "worker-1", new Date("2027-01-02T00:00:00Z"));
+    const [grabbed] = (await repo.listAssignments()).filter(
+      (a) => a.jobId === job.id,
+    );
+    await repo.transitionAssignment(
+      {
+        ...grabbed!,
+        status: "accepted",
+        acceptedAt: new Date("2027-01-10T01:00:00Z"),
+      },
+      preconditionOf("grabbed", grabbed!),
+    );
+    const cookie = await loginGeneral();
+
+    const data = await route.loader(loaderArgs(job.id, { Cookie: cookie }));
+
+    expect(data.status).toBe("accepted");
+    expect(data.worker?.assignmentStatus).toBe("accepted");
+  });
   it("Organization 名下的 Job：下单 Member 的电话与 Organization 名称下发（#706 验收补测）", async () => {
     const { route } = await loadRoute();
     const repo = state.repo!;
@@ -925,6 +956,9 @@ describe("/operator/jobs/:jobId loader：事件记录下发（#2821）", () => {
     const rejected = data.events.find((row) => row.label === "Rework requested");
     expect(rejected?.person).toBe("Worker 1");
     expect(rejected?.time).toBe("9 Jan 2027, 7:00 pm");
+    // 打回理由（#3319）：详情列下发原文（seedRejectedAndAccepted 里的
+    // reason.text），只有运营详情页有这一列。
+    expect(rejected?.detail).toBe("Hedge uneven");
     const accepted = data.events.find((row) => row.label === "Accepted");
     expect(accepted?.person).toBe("Requester 1");
     expect(accepted?.detail).toBeNull();

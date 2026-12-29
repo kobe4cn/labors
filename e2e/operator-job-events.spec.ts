@@ -65,6 +65,7 @@ import {
   proposeVariation,
   publishE2eJob,
   raiseE2eDisputeWithPhoto,
+  REJECT_ONCE_REASON,
   rejectOnce,
   submitEvidence,
   submitMoneyVerdict,
@@ -1059,7 +1060,7 @@ const REWORK_EVENTS_3024: EventTableExpectation = {
       "—",
       EVIDENCE_NO_LOCATION.en,
       EVIDENCE_NO_LOCATION.en,
-      "—",
+      REJECT_ONCE_REASON,
       "—",
       "—",
     ],
@@ -1067,7 +1068,7 @@ const REWORK_EVENTS_3024: EventTableExpectation = {
       "—",
       EVIDENCE_NO_LOCATION["zh-CN"],
       EVIDENCE_NO_LOCATION["zh-CN"],
-      "—",
+      REJECT_ONCE_REASON,
       "—",
       "—",
     ],
@@ -1125,7 +1126,7 @@ const VERDICT_EVENTS_3024: EventTableExpectation = {
       "—",
       EVIDENCE_NO_LOCATION.en,
       EVIDENCE_NO_LOCATION.en,
-      "—",
+      REJECT_ONCE_REASON,
       "—",
       "—",
       "—",
@@ -1135,7 +1136,7 @@ const VERDICT_EVENTS_3024: EventTableExpectation = {
       "—",
       EVIDENCE_NO_LOCATION["zh-CN"],
       EVIDENCE_NO_LOCATION["zh-CN"],
-      "—",
+      REJECT_ONCE_REASON,
       "—",
       "—",
       "—",
@@ -1319,7 +1320,8 @@ const ACCEPTANCE_DETAILS = {
     "—",
     "—",
     EVIDENCE_NO_LOCATION.en,
-    "—",
+    // 打回行详情列是打回理由原文（#3319，仅运营可见）。
+    REJECT_ONCE_REASON,
     EVIDENCE_NO_LOCATION.en,
     "—",
   ],
@@ -1329,11 +1331,36 @@ const ACCEPTANCE_DETAILS = {
     "—",
     "—",
     EVIDENCE_NO_LOCATION["zh-CN"],
-    "—",
+    // 理由是用户内容，zh-CN 界面也显示原文、不翻译。
+    REJECT_ONCE_REASON,
     EVIDENCE_NO_LOCATION["zh-CN"],
     "—",
   ],
 } as const;
+
+/** Job 卡片 Status 行（#3319）：已验收单显示「已验收」，不是 Job 状态 Grabbed。 */
+const JOB_CARD = {
+  heading: { en: "Job", "zh-CN": "工单信息" },
+  status: { en: "Status", "zh-CN": "状态" },
+  accepted: { en: "Accepted", "zh-CN": "已验收" },
+  grabbed: { en: "Grabbed", "zh-CN": "已抢单" },
+} as const;
+
+/** Job 卡片里 Status 这一行的值：标题圈定卡片，标签单元格的相邻值单元格。 */
+async function expectJobCardStatus(
+  page: Page,
+  lang: (typeof LANGS)[number],
+): Promise<void> {
+  const card = page
+    .getByRole("heading", { level: 2, name: JOB_CARD.heading[lang], exact: true })
+    .locator("..");
+  await expect(card).toHaveCount(1);
+  const label = card.getByText(JOB_CARD.status[lang], { exact: true });
+  await expect(label).toHaveCount(1);
+  const value = label.locator("xpath=following-sibling::span");
+  await expect(value).toHaveText(JOB_CARD.accepted[lang]);
+  await expect(value).not.toHaveText(JOB_CARD.grabbed[lang]);
+}
 
 function acceptanceExpected(lang: (typeof LANGS)[number]): EventExpectation {
   return {
@@ -1430,7 +1457,7 @@ test.describe.serial("运营 Job 详情页事件记录：验收与打回（R5-03
     );
   });
 
-  test("general Operator：打回、验收、重新放出按行断言（中英）", async ({
+  test("general Operator：打回（带理由）、验收、重新放出按行断言，Status 是已验收（中英）", async ({
     browser,
   }) => {
     await withContext(
@@ -1441,9 +1468,11 @@ test.describe.serial("运营 Job 详情页事件记录：验收与打回（R5-03
         await page.goto(jobPath);
         await switchLang(page, "en", jobPath);
         await expectEventTable(page, "en", acceptanceExpected("en"));
+        await expectJobCardStatus(page, "en");
         await switchLang(page, "zh-CN", jobPath);
         await page.goto(jobPath);
         await expectEventTable(page, "zh-CN", acceptanceExpected("zh-CN"));
+        await expectJobCardStatus(page, "zh-CN");
       },
     );
   });
