@@ -407,7 +407,7 @@ describe("recordGuaranteeOfflineTransfer：登记成功后发 jobRefundedOffline
     expect(notifier.publishesInLock).toBe(0);
   });
 
-  it("Organization 名下 Job 发给发布 Member（recipientsFor 口径）：恰好一条，管理员不发", async () => {
+  it("Organization 名下 Job 发给发布 Member，企业全部 Org Admin 也各收一条（同 kind、同 jobId），orgId 不收（#3429）", async () => {
     const { repo, marketplace, notifier } = setup();
     const org = await repo.createOrganizationWithAdmin(
       { name: "Acme Ltd", nzbn: "1234567890123", createdAt: NOW },
@@ -417,6 +417,11 @@ describe("recordGuaranteeOfflineTransfer：登记成功后发 jobRefundedOffline
       orgId: org.id,
       userId: "org-publisher",
       role: "member",
+    });
+    await repo.addOrganizationMember({
+      orgId: org.id,
+      userId: "org-admin2",
+      role: "admin",
     });
     const job = await repo.saveJob({
       requesterId: org.id,
@@ -435,9 +440,63 @@ describe("recordGuaranteeOfflineTransfer：登记成功后发 jobRefundedOffline
       transferInput({ jobId: job.id, ledgerEntryId: entryId }),
     );
 
+    // 整表比对：每人恰好 1 条、事件与发布 Member 的 kind/jobId 一致且只有
+    // {kind, jobId}（不带金额字段）；发布 Member 在前、管理员按加入顺序，
+    // orgId 本身一条不收
     expect(noticesOf(notifier)).toEqual([
       {
         userId: "org-publisher",
+        event: { kind: "jobRefundedOffline", jobId: job.id },
+      },
+      {
+        userId: "org-admin",
+        event: { kind: "jobRefundedOffline", jobId: job.id },
+      },
+      {
+        userId: "org-admin2",
+        event: { kind: "jobRefundedOffline", jobId: job.id },
+      },
+    ]);
+    expect(notifier.publishesInLock).toBe(0);
+  });
+
+  it("企业单发单人本人是管理员：只收一条 jobRefundedOffline，不重复（#3429）", async () => {
+    const { repo, marketplace, notifier } = setup();
+    const org = await repo.createOrganizationWithAdmin(
+      { name: "Acme Ltd", nzbn: "1234567890123", createdAt: NOW },
+      "org-admin",
+    );
+    await repo.addOrganizationMember({
+      orgId: org.id,
+      userId: "org-admin2",
+      role: "admin",
+    });
+    const job = await repo.saveJob({
+      requesterId: org.id,
+      title: "Move a fridge",
+      description: { text: "Fridge move", lang: "en" },
+      price: 12_345,
+      timeWindow: { start: NOW, end: NOW },
+      status: "open",
+      publishedAt: NOW,
+      publishedBy: "org-admin",
+    });
+    const entryId = await seedGuaranteeEntry(repo, job.id);
+    await seedRefund(repo, entryId, job.id, "failed");
+
+    await marketplace.recordGuaranteeOfflineTransfer(
+      transferInput({ jobId: job.id, ledgerEntryId: entryId }),
+    );
+
+    // org-admin 既是发布人又是管理员：收件人完整序列 [发布人, 其他管理员]，
+    // org-admin 恰好 1 条
+    expect(noticesOf(notifier)).toEqual([
+      {
+        userId: "org-admin",
+        event: { kind: "jobRefundedOffline", jobId: job.id },
+      },
+      {
+        userId: "org-admin2",
         event: { kind: "jobRefundedOffline", jobId: job.id },
       },
     ]);

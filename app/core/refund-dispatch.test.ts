@@ -7088,15 +7088,17 @@ describe("refundDispatchRule 的 jobRefunded 通知（#2886）", () => {
     ]);
   });
 
-  it("Organization 名下 Job：jobRefunded 只发给发布 Member，orgId 与管理员不收（ADR 0007）", async () => {
+  it("Organization 名下 Job：jobRefunded 发给发布 Member，企业全部 Org Admin 也各收一条（同 kind、同 jobId），orgId 不收（ADR 0007、#3429）", async () => {
     const { clock, repo, marketplace, payments, notifier } = await setup();
     await repo.createUser({ id: "creator", phone: "+64210000010", role: "requester" });
     await repo.createUser({ id: "m1", phone: "+64210000012", role: "requester" });
+    await repo.createUser({ id: "a2", phone: "+64210000013", role: "requester" });
     const org = await repo.createOrganizationWithAdmin(
       { name: "Acme Ltd", nzbn: "1234567890123", createdAt: NOW },
       "creator",
     );
     await repo.addOrganizationMember({ orgId: org.id, userId: "m1", role: "member" });
+    await repo.addOrganizationMember({ orgId: org.id, userId: "a2", role: "admin" });
     const job = await marketplace.publishJob({
       ...publishInput(org.id),
       publishedBy: "m1",
@@ -7114,8 +7116,46 @@ describe("refundDispatchRule 的 jobRefunded 通知（#2886）", () => {
     await marketplace.advanceToNow();
 
     expect((await repo.listGatewayRefundEntryIds()).size).toBe(1);
+    // 整表比对：每人恰好 1 条、事件与发布 Member 的 kind/jobId 一致且只有
+    // {kind, jobId}（不带金额字段）；发布 Member 在前、管理员按加入顺序
+    // （creator 建企业即管理员、a2 后加），orgId 本身一条不收
     expect(notificationsOf(notifier)).toEqual([
       { userId: "m1", event: { kind: "jobRefunded", jobId: job.id } },
+      { userId: "creator", event: { kind: "jobRefunded", jobId: job.id } },
+      { userId: "a2", event: { kind: "jobRefunded", jobId: job.id } },
+    ]);
+  });
+
+  it("企业单发单人本人是管理员：只收一条 jobRefunded，不重复（#3429）", async () => {
+    const { clock, repo, marketplace, payments, notifier } = await setup();
+    await repo.createUser({ id: "creator", phone: "+64210000010", role: "requester" });
+    await repo.createUser({ id: "a2", phone: "+64210000013", role: "requester" });
+    const org = await repo.createOrganizationWithAdmin(
+      { name: "Acme Ltd", nzbn: "1234567890123", createdAt: NOW },
+      "creator",
+    );
+    await repo.addOrganizationMember({ orgId: org.id, userId: "a2", role: "admin" });
+    const job = await marketplace.publishJob({
+      ...publishInput(org.id),
+      publishedBy: "creator",
+    });
+    const intent = payments.paymentIntents.find(
+      (item) => item.jobId === job.id,
+    );
+    if (intent === undefined) {
+      throw new Error(`payment intent for job ${job.id} not found`);
+    }
+    await payments.succeed(intent.id);
+    await appendRefundEntry(repo, job.id, org.id, 10_000);
+
+    clock.advance(3_600_000);
+    await marketplace.advanceToNow();
+
+    // creator 既是发布人又是管理员：收件人完整序列 [发布人, 其他管理员]，
+    // creator 恰好 1 条
+    expect(notificationsOf(notifier)).toEqual([
+      { userId: "creator", event: { kind: "jobRefunded", jobId: job.id } },
+      { userId: "a2", event: { kind: "jobRefunded", jobId: job.id } },
     ]);
   });
 
