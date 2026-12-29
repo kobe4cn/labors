@@ -22,6 +22,9 @@ export default {
   "operator.disputes.column.origin": "Origin",
   "operator.disputes.origin.escalated": "Escalated after rework",
   "operator.disputes.origin.twoRejections": "Rejected twice",
+  // One rejection, no resubmission within 48h — auto-transferred to a
+  // Dispute by the expiry rule (#3327).
+  "operator.disputes.origin.autoAfterRejection": "System (auto after 48h)",
   // No-show appeal (#2620): a Worker's misjudgment appeal against a
   // No-show ruling; "No-show" stays untranslated per the glossary.
   "operator.disputes.origin.noShow": "No-show appeal",

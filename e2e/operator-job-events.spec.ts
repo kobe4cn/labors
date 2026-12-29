@@ -16,8 +16,11 @@
 // 取消行显示 Requester 名与退款 + Call-out 金额；Call-out 要 checkedInAt
 // 落在窗口内，callOutFeeFor 才计费，取消前用 SQL 把窗口挪回覆盖签到
 // 时刻）；② No-show 后到点自动取消（规则推进到时限之后，取消行显示
-// 「系统自动取消（No-show）」与全额退款）。同样断言 general 与 finance、
-// 中英逐格文案，两机型 × 中英给两张单各截事件记录区块。
+// 「系统自动取消（No-show）」）。取消行的退款段按网关退款的实际状态
+// 显示（#3327，LEDG-005，与资金流水同一口径）——场景组不推进退款派发，
+// 网关上还没有退款记录，取消行按「退款处理中」显示、不写「全额退款」。
+// 同样断言 general 与 finance、中英逐格文案，两机型 × 中英给两张单各截
+// 事件记录区块。
 //
 // No-show 撤销一行不在这张单上：申诉裁定要走 Operator UI（#2736 的
 // no-show-overturned-display.spec 已覆盖裁定流程与 No-show 卡片），行的
@@ -27,8 +30,9 @@
 // 第三个场景组（R5-03，#3023）：已验收、带打回的单——No-show → Requester
 // 重新放出 → Worker B 再抢、Check-in（不带定位）→ 提交完工凭证 → 打回
 //（rejectOnce）→ Rework 重交 → 手动验收（提交后立刻 accept，在 72 小时
-// 窗口内）。逐行断言打回、验收（相关人是发单方）与重新放出（相关人是
-// 发布人，不再是空）三类事件；自动验收的推断由
+// 窗口内）。逐行断言打回、验收（相关人都是发单方，#3327）与重新放出
+//（相关人是发布人，不再是空）；打回快照了那一版的提交时刻，返工前的
+// 凭证行也在（#3327）；自动验收的推断由
 // app/operator/job-event-timeline.test.ts 覆盖。
 //
 // 造数走真实 Marketplace 命令（同 no-show-reopen-detail）：放弃与
@@ -40,7 +44,9 @@
 // no-show-overturned-display 的号段隔离）。
 import { expect, test, type Browser, type BrowserContext, type Page, type TestInfo } from "@playwright/test";
 
+import { REWORK_WINDOW_MS } from "../app/core/acceptance";
 import { FakeNotifier } from "../app/core/fakes";
+import { assertCents } from "../app/core/money";
 import {
   ABANDONMENT_VARIATION_MEMO,
   ABANDONMENT_VARIATION_PAYMENT_FEE_MEMO,
@@ -601,7 +607,8 @@ type EventTableExpectation = {
 };
 
 /** 场景 ① 的金额来自真实拆分：价格 12000、general-repair 的 Call-out
- *  Fee 4000 → 退款 8000、Call-out 4000（Service Fee 不动，ADR 0004）。 */
+ *  Fee 4000 → 退款 8000、Call-out 4000（Service Fee 不动，ADR 0004）。
+ *  退款没派发到网关：取消行按「退款处理中」显示（#3327，LEDG-005）。 */
 const CHECKED_IN_CANCEL: EventTableExpectation = {
   labels: {
     en: ["Grab", "Checked in", "Cancelled"],
@@ -612,18 +619,23 @@ const CHECKED_IN_CANCEL: EventTableExpectation = {
     "zh-CN": ["E2E Worker B", "E2E Worker B", "E2E Requester"],
   },
   details: {
-    en: ["—", CHECK_IN_DISTANCE.en, "Refund NZ$80.00 · Call-out NZ$40.00"],
+    en: [
+      "—",
+      CHECK_IN_DISTANCE.en,
+      "Refund processing NZ$80.00 · Call-out NZ$40.00",
+    ],
     "zh-CN": [
       "—",
       CHECK_IN_DISTANCE["zh-CN"],
-      "退款 NZ$80.00 · Call-out NZ$40.00",
+      "退款处理中 NZ$80.00 · Call-out NZ$40.00",
     ],
   },
 };
 
-/** 场景 ② 的全额退款 = 价格 12000 + Service Fee 600 + 支付手续费 370
+/** 场景 ② 的整单退款 = 价格 12000 + Service Fee 600 + 支付手续费 370
  *  （SECURED、FEE 与 PAYMENT_FEE 三项都退，ADR 0022 / 0033，#2996）；
- *  相关人是系统文案，不显示 Worker 或 Requester 名。 */
+ *  相关人是系统文案，不显示 Worker 或 Requester 名。退款没派发到网关：
+ *  按「退款处理中」显示、不写「全额退款」（#3327，LEDG-005）。 */
 const AUTO_CANCEL: EventTableExpectation = {
   labels: {
     en: ["Grab", "No-show", "Cancelled"],
@@ -634,19 +646,20 @@ const AUTO_CANCEL: EventTableExpectation = {
     "zh-CN": ["E2E Worker C", "E2E Worker C", "系统自动取消（No-show）"],
   },
   details: {
-    en: ["—", "—", "Refund NZ$129.70 · Full refund"],
-    "zh-CN": ["—", "—", "退款 NZ$129.70 · 全额退款"],
+    en: ["—", "—", "Refund processing NZ$129.70"],
+    "zh-CN": ["—", "—", "退款处理中 NZ$129.70"],
   },
 };
 
 /** Grab 前取消：没有 Assignment，只有取消一行；退款 = 价格 12000 +
- *  Service Fee 600 + 支付手续费 370（ADR 0033，#2996），不含 Call-out。 */
+ *  Service Fee 600 + 支付手续费 370（ADR 0033，#2996），不含 Call-out。
+ *  退款没派发到网关：按「退款处理中」显示（#3327，LEDG-005）。 */
 const PRE_GRAB_CANCEL: EventTableExpectation = {
   labels: { en: ["Cancelled"], "zh-CN": ["取消"] },
   persons: { en: ["E2E Requester"], "zh-CN": ["E2E Requester"] },
   details: {
-    en: ["Refund NZ$129.70 · Full refund"],
-    "zh-CN": ["退款 NZ$129.70 · 全额退款"],
+    en: ["Refund processing NZ$129.70"],
+    "zh-CN": ["退款处理中 NZ$129.70"],
   },
 };
 
@@ -787,9 +800,9 @@ test.describe.serial("运营 Job 详情页事件记录：取消（#2824）", () 
     await noShowAutoCancelRule({ repo })(new Date(Date.now() + 125 * 60_000));
     const autoCancelled = await repo.getJob(autoCancelJob2824.id);
     expect(autoCancelled?.status).toBe("cancelled");
-    // 全额退款的账本形状先钉住（ADR 0022：SECURED 与 FEE 都退；#2967：
+    // 整单退款的账本形状先钉住（ADR 0022：SECURED 与 FEE 都退；#2967：
     // PAYMENT_FEE 随 Service Fee 一起退）：12000 + 600 + 370，正是取消行
-    // 「全额退款」的金额。
+    // 退款段「退款处理中」的金额（未派发到网关，#3327）。
     const refundEntries = (await repo.listLedgerEntries()).filter(
       (entry) =>
         entry.jobId === autoCancelJob2824!.id &&
@@ -845,7 +858,7 @@ test.describe.serial("运营 Job 详情页事件记录：取消（#2824）", () 
     );
   });
 
-  test("general Operator：No-show 到点自动取消显示「系统自动取消（No-show）」与全额退款（中英）", async ({
+  test("general Operator：No-show 到点自动取消显示「系统自动取消（No-show）」、退款未派发按处理中显示（中英，#3327）", async ({
     browser,
   }) => {
     await withContext(
@@ -883,6 +896,66 @@ test.describe.serial("运营 Job 详情页事件记录：取消（#2824）", () 
           PRE_GRAB_CANCEL,
         );
         await expect(page.getByText("Call-out", { exact: false })).toHaveCount(0);
+      },
+    );
+  });
+
+  test("general Operator：Grab 前取消、网关退款全部 failed，取消行显示「退款失败」、不写全额退款（中英，#3327）", async ({
+    browser,
+  }) => {
+    // LEDG-005 浏览器验收沉淀：网关 failed 事件只有真实 Stripe webhook
+    // 才会来，写法照 operator-job-ledger 的 #2999——给整单退款的三条分录
+    //（SECURED / FEE / PAYMENT_FEE）各落一笔网关退款与一条 failed 事件。
+    // 都有网关记录，别的文件的 advanceRefunds() 不会再派发它们。
+    const failedJob = await publishE2eJob(
+      REQUESTER_2824_ID,
+      "E2E operator job refund failed cancel job",
+    );
+    await cancelE2eJob(REQUESTER_2824_ID, failedJob.id);
+    const memos = [
+      "Refund Secured Amount",
+      "Refund Service Fee",
+      "Refund Payment Fee",
+    ];
+    const entries = (await repo.listLedgerEntries()).filter(
+      (entry) => entry.jobId === failedJob.id && memos.includes(entry.memo),
+    );
+    expect(entries.map((entry) => entry.amount)).toEqual([12_000, 600, 370]);
+    const paymentIntentId = `pi_e2e3327_${RUN_KEY}`;
+    for (const [index, entry] of entries.entries()) {
+      const refundId = `re_e2e3327_failed_${RUN_KEY}_${index}`;
+      const at = new Date();
+      await repo.recordGatewayRefund({
+        ledgerEntryId: entry.id,
+        jobId: failedJob.id,
+        paymentIntentId,
+        amount: assertCents(entry.amount),
+        reference: refundId,
+        createdAt: at,
+      });
+      await repo.recordGatewayRefundEvent({
+        refundId,
+        paymentIntentId,
+        amount: assertCents(entry.amount),
+        origin: "platform",
+        status: "failed",
+        at,
+      });
+    }
+    await withContext(
+      browser,
+      { viewport: DESKTOP, storageState: operatorState2824 },
+      async (page) => {
+        await expectEventRowsTableBothLangs(page, `/operator/jobs/${failedJob.id}`, {
+          labels: { en: ["Cancelled"], "zh-CN": ["取消"] },
+          persons: { en: ["E2E Requester"], "zh-CN": ["E2E Requester"] },
+          details: {
+            en: ["Refund failed NZ$129.70"],
+            "zh-CN": ["退款失败 NZ$129.70"],
+          },
+        });
+        // 当前是 zh-CN：取消行唯一，不带「全额退款」。
+        await expect(page.getByText("全额退款", { exact: false })).toHaveCount(0);
       },
     );
   });
@@ -1022,9 +1095,14 @@ const WORKER_3024_PHONE = `+64210033${(parseInt(RUN_KEY, 36) % 1_000_000)
   .toString()
   .padStart(6, "0")}`;
 const REWORK_JOB_TITLE_3024 = "E2E operator job dispute rework job";
+/** 一次打回后 48 小时自动转入 Dispute 的单（#3327）：每轮带 RUN_KEY，
+ *  共用库重跑时列表里按标题能唯一找到本轮这一行。 */
+const AUTO_DISPUTE_JOB_TITLE_3327 = `E2E operator job auto dispute ${RUN_KEY}`;
 const VERDICT_JOB_TITLE_3024 = "E2E operator job money verdict job";
 
-/** 场景 ① 的事件表期望：六行（含 #3023 的打回行），Check-in 与凭证都没带定位。 */
+/** 场景 ① 的事件表期望：六行（含 #3023 的打回行，相关人是发单方，#3327），
+ *  Check-in 与凭证都没带定位。打回后没重交（走 Dispute），凭证快照与当前
+ *  提交同刻，不补历史行。 */
 const REWORK_EVENTS_3024: EventTableExpectation = {
   labels: {
     en: [
@@ -1042,7 +1120,8 @@ const REWORK_EVENTS_3024: EventTableExpectation = {
       "E2E Worker B",
       "E2E Worker B",
       "E2E Worker B",
-      "E2E Worker B",
+      // 打回的相关人是发单方（#3327）。
+      "E2E Requester",
       "E2E Worker B",
       "E2E Operator 3024",
     ],
@@ -1050,7 +1129,8 @@ const REWORK_EVENTS_3024: EventTableExpectation = {
       "E2E Worker B",
       "E2E Worker B",
       "E2E Worker B",
-      "E2E Worker B",
+      // 打回的相关人是发单方（#3327）。
+      "E2E Requester",
       "E2E Worker B",
       "E2E Operator 3024",
     ],
@@ -1075,7 +1155,9 @@ const REWORK_EVENTS_3024: EventTableExpectation = {
   },
 };
 
-/** 场景 ② 的事件表期望：八行（含 #3023 的打回行），末三行是裁决链（提交 → 确认 → 生效）。 */
+/** 场景 ② 的事件表期望：八行（含 #3023 的打回行，相关人是发单方，#3327），
+ *  末三行是裁决链（提交 → 确认 → 生效）。打回后没重交（走 Dispute），
+ *  凭证快照与当前提交同刻，不补历史行。 */
 const VERDICT_EVENTS_3024: EventTableExpectation = {
   labels: {
     en: [
@@ -1104,21 +1186,25 @@ const VERDICT_EVENTS_3024: EventTableExpectation = {
       "E2E Worker 3024",
       "E2E Worker 3024",
       "E2E Worker 3024",
-      "E2E Worker 3024",
+      // 打回的相关人是发单方（#3327）。
+      "E2E Requester",
       "E2E Worker 3024",
       "E2E Operator 3024",
       "E2E Finance 3024",
-      "E2E Operator 3024",
+      // Dispute resolved 的相关人是确认裁决的 finance 运营（R5-19，#3366）。
+      "E2E Finance 3024",
     ],
     "zh-CN": [
       "E2E Worker 3024",
       "E2E Worker 3024",
       "E2E Worker 3024",
-      "E2E Worker 3024",
+      // 打回的相关人是发单方（#3327）。
+      "E2E Requester",
       "E2E Worker 3024",
       "E2E Operator 3024",
       "E2E Finance 3024",
-      "E2E Operator 3024",
+      // Dispute resolved 的相关人是确认裁决的 finance 运营（R5-19，#3366）。
+      "E2E Finance 3024",
     ],
   },
   details: {
@@ -1156,6 +1242,9 @@ test.describe.serial("运营 Job 详情页事件记录：Dispute 与返修申请
       id: REQUESTER_3024_ID,
       phone: REQUESTER_3024_PHONE,
       role: "requester",
+      // 打回行的相关人是发单方（#3327）：不带姓名的账号按 #1396 口径
+      // 显示 id 本身，断言就没法核对「显示的是发单方」了。
+      displayName: "E2E Requester",
     });
     await ensureUser({
       id: WORKER_B_ID,
@@ -1240,6 +1329,51 @@ test.describe.serial("运营 Job 详情页事件记录：Dispute 与返修申请
     );
   });
 
+  test("general Operator：一次打回后 48 小时自动转入的 Dispute，列表来源列是系统自动，Worker 发起的仍是其他（中英，#3327）", async ({
+    browser,
+  }) => {
+    // 造数：打回一次后把打回时刻挪到 48 小时窗口外，推进一次（不派发
+    // 退款的 marketplace().advanceToNow()，只跑内置到期规则），
+    // autoDisputeDue 把它转成 disputed、raisedBy 为空。
+    const autoJob = await publishE2eJob(REQUESTER_3024_ID, AUTO_DISPUTE_JOB_TITLE_3327);
+    const assignment = await grabAndCheckIn(WORKER_3024_ID, autoJob.id);
+    await submitEvidence(WORKER_3024_ID, assignment.id);
+    await rejectOnce(REQUESTER_3024_ID, assignment.id);
+    const backdated = await pool.query(
+      "update assignments set rejections = jsonb_set(rejections, '{0,rejectedAt}', to_jsonb($2::text)) where id = $1",
+      [assignment.id, new Date(Date.now() - REWORK_WINDOW_MS - 60_000).toISOString()],
+    );
+    expect(backdated.rowCount).toBe(1);
+    await marketplace().advanceToNow();
+    expect((await repo.getAssignment(assignment.id))?.status).toBe("disputed");
+
+    await withContext(
+      browser,
+      { viewport: DESKTOP, storageState: operatorState3024 },
+      async (page) => {
+        const originOf = (title: string) =>
+          page
+            .getByRole("table")
+            .locator("tbody tr")
+            .filter({ hasText: title })
+            .locator("td:nth-child(4)");
+        await page.goto("/operator/disputes");
+        await switchLang(page, "en", "/operator/disputes");
+        await expect(originOf(AUTO_DISPUTE_JOB_TITLE_3327)).toHaveText(
+          "System (auto after 48h)",
+        );
+        // 场景 ① 是 Worker 发起后下了 Rework 的单：来源仍是 Other。
+        await expect(originOf(REWORK_JOB_TITLE_3024)).toHaveText("Other");
+        await switchLang(page, "zh-CN", "/operator/disputes");
+        await page.goto("/operator/disputes");
+        await expect(originOf(AUTO_DISPUTE_JOB_TITLE_3327)).toHaveText(
+          "系统自动（打回 48 小时后）",
+        );
+        await expect(originOf(REWORK_JOB_TITLE_3024)).toHaveText("其他");
+      },
+    );
+  });
+
   test("general Operator：资金裁决经财务确认后依次显示裁决提交、财务确认、裁决生效（中英）", async ({
     browser,
   }) => {
@@ -1254,6 +1388,48 @@ test.describe.serial("运营 Job 详情页事件记录：Dispute 与返修申请
         );
       },
     );
+  });
+
+  // #3366 验收标准 3：运营后台 1440×900 截图（裁决单同时带打回行与裁决
+  // 链，一张图同时证明打回相关人与裁决生效相关人两处修正）。手机档的
+  // 存档沿用各 describe 的「两机型中英截图」用例。
+  test("1440×900 中英文截图：打回与裁决链相关人（#3366）", async (
+    { browser },
+    testInfo,
+  ) => {
+    test.setTimeout(300_000);
+    const viewport = { width: 1440, height: 900 };
+    for (const lang of LANGS) {
+      await withContext(
+        browser,
+        { viewport, storageState: operatorState3024 },
+        async (page) => {
+          const jobPath = `/operator/jobs/${verdictJob3024!.id}`;
+          await page.goto(jobPath);
+          await switchLang(page, lang, jobPath);
+          await expectEventRowsTable(page, lang, VERDICT_EVENTS_3024);
+          const section = page
+            .getByRole("heading", { level: 2, name: HEADING[lang], exact: true })
+            .locator("..");
+          await section
+            .getByRole("table")
+            .locator("tbody tr")
+            .first()
+            .scrollIntoViewIfNeeded();
+          const file = testInfo.outputPath(
+            `3366-verdict-1440-${lang}-operator-job.png`,
+          );
+          await page.screenshot({ path: file });
+          const size = await pngSize(file);
+          expect(size.width, file).toBe(viewport.width);
+          expect(size.height, file).toBe(viewport.height);
+          await testInfo.attach(`3366-verdict-1440-${lang}`, {
+            path: file,
+            contentType: "image/png",
+          });
+        },
+      );
+    }
   });
 });
 
@@ -1277,8 +1453,9 @@ const WORKER_E_PHONE = `+64210032${(parseInt(RUN_KEY, 36) % 1_000_000)
   .padStart(6, "0")}`;
 const ACCEPTANCE_JOB_TITLE = "E2E operator job acceptance job";
 
-/** 行序：grab D → No-show D → 重新放出 → grab E → Check-in E → 打回 →
- *  重交（evidence 被最后一次覆盖，凭证行按重交时刻排在打回后）→ 验收。 */
+/** 行序：grab D → No-show D → 重新放出 → grab E → Check-in E →
+ *  提交凭证（打回快照补出的历史行，#3327）→ 打回（相关人是发单方，
+ *  #3327）→ 重交 → 验收。 */
 const ACCEPTANCE_LABELS = {
   en: [
     "Grab",
@@ -1286,6 +1463,7 @@ const ACCEPTANCE_LABELS = {
     "Reopened for grabbing",
     "Grab",
     "Checked in",
+    "Completion evidence submitted",
     "Rework requested",
     "Completion evidence submitted",
     "Accepted",
@@ -1296,6 +1474,7 @@ const ACCEPTANCE_LABELS = {
     "重新放出",
     "抢单",
     "到场签到",
+    "提交完工凭证",
     "打回",
     "提交完工凭证",
     "验收",
@@ -1308,7 +1487,10 @@ const ACCEPTANCE_PERSONS = [
   "E2E Requester",
   "E2E Worker E",
   "E2E Worker E",
+  // 历史凭证行是打回前的那次提交（#3327）。
   "E2E Worker E",
+  // 打回的相关人是发单方（#3327）。
+  "E2E Requester",
   "E2E Worker E",
   // 手动验收的相关人是发单方。
   "E2E Requester",
@@ -1320,6 +1502,9 @@ const ACCEPTANCE_DETAILS = {
     "—",
     "—",
     EVIDENCE_NO_LOCATION.en,
+    // 历史凭证行不带定位（#3327：打回快照里只有时刻），定位列显示
+    // 占位「—」；重交行（当前提交）才带「未提供定位」。
+    "—",
     // 打回行详情列是打回理由原文（#3319，仅运营可见）。
     REJECT_ONCE_REASON,
     EVIDENCE_NO_LOCATION.en,
@@ -1331,6 +1516,7 @@ const ACCEPTANCE_DETAILS = {
     "—",
     "—",
     EVIDENCE_NO_LOCATION["zh-CN"],
+    "—",
     // 理由是用户内容，zh-CN 界面也显示原文、不翻译。
     REJECT_ONCE_REASON,
     EVIDENCE_NO_LOCATION["zh-CN"],

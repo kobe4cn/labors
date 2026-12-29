@@ -330,7 +330,7 @@ const zhCN: Record<keyof typeof enWorker, string> = {
   "worker.assignment.warranty.status.closed": "返修申请已关闭",
   "worker.assignment.warranty.status.refused": "已拒绝返修",
   "worker.assignment.warranty.status.timedOut": "返修申请超时",
-  "worker.assignment.warranty.status.guaranteed": "已由平台兜底赔付",
+  "worker.assignment.warranty.status.guaranteed": "已由 Guarantee 赔付",
   "worker.assignment.warranty.status.recoveryEscalated": "Recovery 追偿已升级",
   "worker.assignment.warranty.status.reassigned": "已改派其他工人返修",
   "worker.assignment.warranty.accept": "接受返修",

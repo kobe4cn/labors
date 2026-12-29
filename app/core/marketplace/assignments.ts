@@ -464,8 +464,9 @@ export function createAssignmentCommands(ctx: MarketplaceContext): AssignmentCom
    * overturnedNoShows 是误判成立的 No-show 行（id 与判定时刻）——它们
    * 不进 events（扣分与「7 天 3 次」计数一起撤销，#2692，过滤在读取层、
    * reliabilityFor 纯函数不改），由详情出口单独带出去展示。
-   * prefetchedAssignments 传入调用方已取的全量列表（#746：与并发上限 /
-   * 时间窗评估共用一次 listAssignments，不重复全量读）。
+   * Assignment 走 listAssignmentsForWorker 只读本人（#3299，一条查询、
+   * 不随全表增长）；prefetchedAssignments 传入调用方已取的列表时原样
+   * 透传（#746：assessment 批量路径与全表列表共用一次读取，不重复读）。
    */
   async function reliabilityEventsOf(
     workerId: string,
@@ -474,7 +475,8 @@ export function createAssignmentCommands(ctx: MarketplaceContext): AssignmentCom
     events: ReliabilityEvent[];
     overturnedNoShows: Array<{ assignmentId: string; noShowAt: Date }>;
   }> {
-    const assignments = prefetchedAssignments ?? (await repo.listAssignments());
+    const assignments =
+      prefetchedAssignments ?? (await repo.listAssignmentsForWorker(workerId));
     // 该 Worker 的 No-show 行（#2548 的形状，withdrawn + noShowAt）：
     // 撤销查询按 id 列表一次查（审计表没有 worker_id，不按 Worker 扫），
     // 查库次数按 Worker 固定一次、不随行数增长；没有 No-show 行时不查。

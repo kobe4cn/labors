@@ -320,6 +320,19 @@ async function expectGroupDiffZero(page: Page, title: string): Promise<void> {
   });
   await expect(group).toHaveCount(1);
   const table = group.getByRole("table").first();
+  if ((await table.count()) === 0) {
+    // 390 宽下表格在 hidden md:block 里（#3340），改查手机卡片的 Difference 行。
+    const diffs = group
+      .locator("ul.md\\:hidden > li dl > div")
+      .filter({ has: page.locator("dt", { hasText: /^Difference$/ }) })
+      .locator("dd");
+    const diffCount = await diffs.count();
+    expect(diffCount, `对账组「${title}」手机卡片没有 Difference 行`).toBeGreaterThan(0);
+    for (let index = 0; index < diffCount; index++) {
+      await expect(diffs.nth(index)).toHaveText("NZ$0.00");
+    }
+    return;
+  }
   const headers = await table.locator("thead th").allTextContents();
   const diffIndex = headers.findIndex((text) => text.trim() === "Difference");
   expect(

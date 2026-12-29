@@ -16,6 +16,7 @@ import type { WarrantyClaim } from "../core/warranty-claim";
 import {
   jobEventTimeline,
   type AssignmentLocationViews,
+  type CancelRefundOutcomes,
   type OperatorJobEvent,
 } from "./job-event-timeline";
 
@@ -60,6 +61,7 @@ function timeline(
   locationViews: ReadonlyMap<string, AssignmentLocationViews> = new Map(),
   disputeById: ReadonlyMap<string, DisputeRecord> = new Map(),
   claimsById: ReadonlyMap<string, readonly WarrantyClaim[]> = new Map(),
+  refundOutcomes?: CancelRefundOutcomes,
 ): OperatorJobEvent[] {
   return jobEventTimeline(
     {
@@ -79,15 +81,18 @@ function timeline(
     locationViews,
     disputeById,
     claimsById,
+    refundOutcomes,
   );
 }
 
-/** 只要种类、时刻、Worker 的精简视图，逐条断言用。 */
+/** 只要种类、时刻、Worker 的精简视图，逐条断言用。打回 / 重新放出的
+ * 相关人是发单方（byUserId），toEqual 忽略 undefined 键，两类共用。 */
 function summarize(events: OperatorJobEvent[]) {
   return events.map((event) => ({
     kind: event.kind,
     at: event.at,
     workerId: "workerId" in event ? event.workerId : undefined,
+    byUserId: "byUserId" in event ? event.byUserId : undefined,
   }));
 }
 
@@ -119,7 +124,7 @@ describe("jobEventTimeline", () => {
     expect(summarize(events)).toEqual([
       { kind: "grab", at: T_GRAB_1, workerId: "worker-1" },
       { kind: "abandon", at: T_ABANDON, workerId: "worker-1" },
-      { kind: "reopened", at: T_REOPEN, workerId: undefined },
+      { kind: "reopened", at: T_REOPEN, workerId: undefined, byUserId: "requester-1" },
       { kind: "grab", at: T_GRAB_2, workerId: "worker-2" },
     ]);
     // 放弃分档：距 Time Window 开始 5 天，≥24 小时是 light。
@@ -346,7 +351,7 @@ describe("jobEventTimeline 的验收与打回（R5-03，#3023）", () => {
     ]);
   });
 
-  it("两次打回：每条 rejection 一行，时间取 rejectedAt、按时间正序；相关人是该 Assignment 的 Worker", () => {
+  it("两次打回：每条 rejection 一行，时间取 rejectedAt、按时间正序；相关人是发单方", () => {
     const T_REJECT_1 = new Date("2027-01-09T06:00:00Z");
     const T_REJECT_2 = new Date("2027-01-09T12:00:00Z");
     // 真实流程：提交 → 打回 → 重交（evidence 整个被最后一次覆盖）→
@@ -371,10 +376,12 @@ describe("jobEventTimeline 的验收与打回（R5-03，#3023）", () => {
         ],
       }),
     ]);
+    // 打回是发单方的动作（#3327）：相关人是发单方，不是 Worker——
+    // 与验收行同口径；fixture 没设 publishedBy，回落 requesterId。
     expect(summarize(events)).toEqual([
       { kind: "grab", at: T_GRAB_1, workerId: "worker-1" },
-      { kind: "rejected", at: T_REJECT_1, workerId: "worker-1" },
-      { kind: "rejected", at: T_REJECT_2, workerId: "worker-1" },
+      { kind: "rejected", at: T_REJECT_1, byUserId: "requester-1" },
+      { kind: "rejected", at: T_REJECT_2, byUserId: "requester-1" },
       // 只记录最后一次重交，完工凭证行在打回之后。
       { kind: "evidence", at: new Date("2027-01-10T00:00:00Z"), workerId: "worker-1" },
     ]);
@@ -384,15 +391,119 @@ describe("jobEventTimeline 的验收与打回（R5-03，#3023）", () => {
       {
         at: T_REJECT_1,
         kind: "rejected",
-        workerId: "worker-1",
+        byUserId: "requester-1",
         reason: "Hedge uneven",
       },
       {
         at: T_REJECT_2,
         kind: "rejected",
-        workerId: "worker-1",
+        byUserId: "requester-1",
         reason: "Back yard not touched",
       },
+    ]);
+  });
+
+  it("返工后每次提交完工凭证都出行：打回快照补上历史行、按时间正序；历史行不带定位（#3327）", () => {
+    const T_SUBMIT_1 = new Date("2027-01-09T00:00:00Z");
+    const T_SUBMIT_2 = new Date("2027-01-10T00:00:00Z");
+    const T_REJECT = new Date("2027-01-09T06:00:00Z");
+    const events = timeline(
+      {},
+      [
+        assignment({
+          id: "a-1",
+          status: "evidenceSubmitted",
+          // 重交覆盖：当前 evidence 已是第二次提交。
+          evidence: evidence(T_SUBMIT_2),
+          rejections: [
+            {
+              reason: { text: "Hedge uneven", lang: "en" },
+              photoRefs: ["rejection-1"],
+              rejectedAt: T_REJECT,
+              // 打回时快照的那一版提交时刻：第一次提交在 00:00。
+              evidenceSubmittedAt: T_SUBMIT_1,
+            },
+          ],
+        }),
+      ],
+      [],
+      new Map(),
+      new Map<string, AssignmentLocationViews>([
+        [
+          "a-1",
+          { evidence: { kind: "estimate", km: "<1" } as const },
+        ],
+      ]),
+    );
+    // 第一次提交（打回快照）→ 打回 → 第二次提交（当前 evidence），
+    // 按时间正序：两次提交都在时间线上。
+    expect(summarize(events)).toEqual([
+      { kind: "grab", at: T_GRAB_1, workerId: "worker-1" },
+      { kind: "evidence", at: T_SUBMIT_1, workerId: "worker-1" },
+      { kind: "rejected", at: T_REJECT, byUserId: "requester-1" },
+      { kind: "evidence", at: T_SUBMIT_2, workerId: "worker-1" },
+    ]);
+    // 历史行没有定位可核（evidence 已被覆盖，打回快照只有提交时刻）：
+    // 即使调用方传了视图也不带 location；当前提交那行照常带。
+    expect(
+      events.filter((event) => event.kind === "evidence").map(
+        (event) => ({ location: event.location }),
+      ),
+    ).toEqual([{ location: undefined }, { location: { kind: "estimate", km: "<1" } }]);
+  });
+
+  it("快照时刻等于当前提交（打回后未重交的脏数据）：只出一行，不重复", () => {
+    const T_SUBMIT = new Date("2027-01-09T00:00:00Z");
+    const T_REJECT = new Date("2027-01-09T06:00:00Z");
+    const events = timeline({}, [
+      assignment({
+        id: "a-1",
+        // 打回后还没重交：evidence 还是被打回的那一版，快照时刻与它相同。
+        status: "rejected",
+        evidence: evidence(T_SUBMIT),
+        rejections: [
+          {
+            reason: { text: "Hedge uneven", lang: "en" },
+            photoRefs: ["rejection-1"],
+            rejectedAt: T_REJECT,
+            evidenceSubmittedAt: T_SUBMIT,
+          },
+        ],
+      }),
+    ]);
+    // 完工凭证行只有一行（当前 evidence），不会和快照行重复。
+    expect(events.filter((event) => event.kind === "evidence")).toEqual([
+      { at: T_SUBMIT, kind: "evidence", workerId: "worker-1" },
+    ]);
+    expect(summarize(events)).toEqual([
+      { kind: "grab", at: T_GRAB_1, workerId: "worker-1" },
+      { kind: "evidence", at: T_SUBMIT, workerId: "worker-1" },
+      { kind: "rejected", at: T_REJECT, byUserId: "requester-1" },
+    ]);
+  });
+
+  it("旧数据打回没有快照时刻（evidenceSubmittedAt 缺失）：只有当前提交一行（#3327）", () => {
+    const T_SUBMIT_2 = new Date("2027-01-10T00:00:00Z");
+    const T_REJECT = new Date("2027-01-09T06:00:00Z");
+    const events = timeline({}, [
+      assignment({
+        id: "a-1",
+        status: "evidenceSubmitted",
+        evidence: evidence(T_SUBMIT_2),
+        rejections: [
+          {
+            reason: { text: "Hedge uneven", lang: "en" },
+            photoRefs: ["rejection-1"],
+            rejectedAt: T_REJECT,
+            // 旧数据没有这个键，被覆盖的提交时刻补不回。
+          },
+        ],
+      }),
+    ]);
+    expect(summarize(events)).toEqual([
+      { kind: "grab", at: T_GRAB_1, workerId: "worker-1" },
+      { kind: "rejected", at: T_REJECT, byUserId: "requester-1" },
+      { kind: "evidence", at: T_SUBMIT_2, workerId: "worker-1" },
     ]);
   });
 
@@ -569,6 +680,11 @@ describe("jobEventTimeline 的取消事件（#2824）", () => {
       refundCents: 12_970,
       callOutCents: 0,
       fullRefund: true,
+      // 没传网关退款结果时维持旧行为：按已退显示（#3327）。
+      refundState: "refunded",
+      refundedCents: 0,
+      failedCents: 0,
+      processingCents: 0,
     });
   });
 
@@ -617,6 +733,10 @@ describe("jobEventTimeline 的取消事件（#2824）", () => {
       refundCents: 9_000,
       callOutCents: 3_000,
       fullRefund: false,
+      refundState: "refunded",
+      refundedCents: 0,
+      failedCents: 0,
+      processingCents: 0,
     });
   });
 
@@ -656,6 +776,10 @@ describe("jobEventTimeline 的取消事件（#2824）", () => {
       refundCents: 12_970,
       callOutCents: 0,
       fullRefund: true,
+      refundState: "refunded",
+      refundedCents: 0,
+      failedCents: 0,
+      processingCents: 0,
     });
 
     // 截止前 Requester 手动取消（同一资金路径，同为全额退款，ADR 0022）。
@@ -669,6 +793,10 @@ describe("jobEventTimeline 的取消事件（#2824）", () => {
       refundCents: 12_970,
       callOutCents: 0,
       fullRefund: true,
+      refundState: "refunded",
+      refundedCents: 0,
+      failedCents: 0,
+      processingCents: 0,
     });
   });
 
@@ -710,6 +838,10 @@ describe("jobEventTimeline 的取消事件（#2824）", () => {
       refundCents: 9_000,
       callOutCents: 3_000,
       fullRefund: false,
+      refundState: "refunded",
+      refundedCents: 0,
+      failedCents: 0,
+      processingCents: 0,
     });
   });
 
@@ -746,6 +878,10 @@ describe("jobEventTimeline 的取消事件（#2824）", () => {
       refundCents: 12_600,
       callOutCents: 0,
       fullRefund: true,
+      refundState: "refunded",
+      refundedCents: 0,
+      failedCents: 0,
+      processingCents: 0,
     });
   });
 
@@ -769,6 +905,10 @@ describe("jobEventTimeline 的取消事件（#2824）", () => {
       refundCents: 0,
       callOutCents: 0,
       fullRefund: false,
+      refundState: "refunded",
+      refundedCents: 0,
+      failedCents: 0,
+      processingCents: 0,
     });
     // at 未知的取消不参与时刻排序，固定排在最后。
     expect(events.map((event) => event.kind)).toEqual([
@@ -790,6 +930,195 @@ describe("jobEventTimeline 的取消事件（#2824）", () => {
       refundCents: 0,
       callOutCents: 0,
       fullRefund: false,
+      refundState: "refunded",
+      refundedCents: 0,
+      failedCents: 0,
+      processingCents: 0,
+    });
+  });
+
+  // LEDG-005（#3327）：取消行按网关退款的实际状态显示，与资金流水同一
+  // 函数（refundStatusFor）、同一口径。三种情况：全部失败、部分失败、
+  // 处理中（pending 待派发）。调用方没传结果时维持「已退」显示（上面
+  // 各用例已锁）。
+  describe("取消行的网关退款状态（#3327，LEDG-005）", () => {
+    const T_REFUND = T_PRE_GRAB_CANCEL;
+
+    /** 整单退款的三笔分录（12000 + 600 + 370 = 12970，全额退款）。 */
+    function fullRefundEntries(): LedgerEntry[] {
+      return [
+        entry({
+          id: "l-1",
+          memo: "Refund Secured Amount",
+          at: T_REFUND,
+        }),
+        entry({
+          id: "l-2",
+          memo: "Refund Service Fee",
+          amount: 600,
+          from: "FEE",
+          at: T_REFUND,
+        }),
+        entry({
+          id: "l-3",
+          memo: "Refund Payment Fee",
+          amount: 370,
+          from: "PAYMENT_FEE",
+          at: T_REFUND,
+        }),
+      ];
+    }
+
+    /** 给指定分录各挂一条网关退款记录（形状同 job-ledger.test.ts）。 */
+    function outcomesFor(
+      statuses: ReadonlyArray<{
+        ledgerEntryId: string;
+        amount: number;
+        gatewayStatus: "succeeded" | "failed" | "pending";
+      }>,
+    ): CancelRefundOutcomes {
+      return {
+        outcomes: {
+          refunds: statuses.map((s) => ({
+            ledgerEntryId: s.ledgerEntryId,
+            jobId: "job-1",
+            paymentIntentId: "pi_1",
+            amount: s.amount,
+            reference: `re_${s.ledgerEntryId}`,
+            gatewayStatus: s.gatewayStatus,
+          })),
+          shortfalls: [],
+          parts: [],
+          offlineTransfers: [],
+        },
+        externalRefundIds: new Set(),
+      };
+    }
+
+    it("退款全部失败：取消行按「退款失败」显示合计，不接全额退款", () => {
+      const events = timeline(
+        { status: "cancelled" },
+        [],
+        fullRefundEntries(),
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        outcomesFor([
+          { ledgerEntryId: "l-1", amount: 12_000, gatewayStatus: "failed" },
+          { ledgerEntryId: "l-2", amount: 600, gatewayStatus: "failed" },
+          { ledgerEntryId: "l-3", amount: 370, gatewayStatus: "failed" },
+        ]),
+      );
+
+      expect(cancelOf(events)).toEqual({
+        at: T_REFUND,
+        kind: "cancel",
+        by: "requester",
+        refundCents: 12_970,
+        callOutCents: 0,
+        fullRefund: true,
+        refundState: "failed",
+        refundedCents: 0,
+        failedCents: 12_970,
+        processingCents: 0,
+      });
+    });
+
+    it("部分失败：已退与失败分开算，还有处理中的再进处理中", () => {
+      const events = timeline(
+        { status: "cancelled" },
+        [],
+        fullRefundEntries(),
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        outcomesFor([
+          { ledgerEntryId: "l-1", amount: 12_000, gatewayStatus: "succeeded" },
+          { ledgerEntryId: "l-2", amount: 600, gatewayStatus: "failed" },
+          { ledgerEntryId: "l-3", amount: 370, gatewayStatus: "pending" },
+        ]),
+      );
+
+      expect(cancelOf(events)).toEqual({
+        at: T_REFUND,
+        kind: "cancel",
+        by: "requester",
+        refundCents: 12_970,
+        callOutCents: 0,
+        fullRefund: true,
+        refundState: "partialFailed",
+        refundedCents: 12_000,
+        failedCents: 600,
+        processingCents: 370,
+      });
+    });
+
+    it("全部待派发（pending）：取消行按「退款处理中」显示", () => {
+      const events = timeline(
+        { status: "cancelled" },
+        [],
+        fullRefundEntries(),
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        outcomesFor([
+          { ledgerEntryId: "l-1", amount: 12_000, gatewayStatus: "pending" },
+          { ledgerEntryId: "l-2", amount: 600, gatewayStatus: "pending" },
+          { ledgerEntryId: "l-3", amount: 370, gatewayStatus: "pending" },
+        ]),
+      );
+
+      expect(cancelOf(events)).toEqual({
+        at: T_REFUND,
+        kind: "cancel",
+        by: "requester",
+        refundCents: 12_970,
+        callOutCents: 0,
+        fullRefund: true,
+        refundState: "processing",
+        refundedCents: 0,
+        failedCents: 0,
+        processingCents: 12_970,
+      });
+    });
+
+    it("Grab 后取消的 Refund 分录也按网关状态显示：失败时退款失败、Call-out 照旧", () => {
+      const events = timeline(
+        { status: "cancelled" },
+        [assignment({ id: "a-1", status: "withdrawn" })],
+        [
+          entry({
+            id: "l-1",
+            memo: "Call-out Fee",
+            amount: 3_000,
+            to: "PAYABLE:worker-1",
+          }),
+          entry({ id: "l-2", memo: "Refund", amount: 9_000 }),
+        ],
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        outcomesFor([
+          { ledgerEntryId: "l-2", amount: 9_000, gatewayStatus: "failed" },
+        ]),
+      );
+
+      expect(cancelOf(events)).toEqual({
+        at: T_CANCEL,
+        kind: "cancel",
+        by: "requester",
+        refundCents: 9_000,
+        callOutCents: 3_000,
+        fullRefund: false,
+        refundState: "failed",
+        refundedCents: 0,
+        failedCents: 9_000,
+        processingCents: 0,
+      });
     });
   });
 
@@ -1212,7 +1541,7 @@ describe("jobEventTimeline 的 Dispute 与返修事件（#3024）", () => {
     expect(closed[0]).not.toHaveProperty("actorId");
   });
 
-  it("资金类裁决：财务确认与裁决生效同刻时确认排前；裁决生效的相关人是裁决提交人", () => {
+  it("资金类裁决：财务确认与裁决生效同刻时确认排前；裁决生效的相关人是确认裁决的 finance 运营（R5-19，#3366）", () => {
     const events = disputeTimeline(
       dispute({
         raisedBy: "worker-1",
@@ -1248,9 +1577,29 @@ describe("jobEventTimeline 的 Dispute 与返修事件（#3024）", () => {
       {
         kind: "disputeResolved",
         at: T_CONFIRM,
-        actorId: "op-1",
+        actorId: "fin-1",
         system: undefined,
       },
+    ]);
+  });
+
+  it("裁决生效的相关人回落：confirmedBy 缺失（脏数据）时显示提交人，不空行（#3366）", () => {
+    const events = disputeTimeline(
+      dispute({
+        raisedBy: "worker-1",
+        verdictKind: "refundRequester",
+        submittedBy: "op-1",
+        submittedAt: T_SUBMIT,
+        // confirmedAt / resolvedAt 有值但 confirmedBy 缺失：正常流程两笔
+        // 同写，缺失只会是旧数据或脏数据。
+        confirmedAt: T_CONFIRM,
+        resolvedAt: T_CONFIRM,
+      }),
+    );
+
+    const resolved = events.filter((e) => e.kind === "disputeResolved");
+    expect(resolved).toEqual([
+      { at: T_CONFIRM, kind: "disputeResolved", actorId: "op-1" },
     ]);
   });
 

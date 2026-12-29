@@ -74,6 +74,7 @@ import {
 import { clearFieldErrors } from "../requester/field-error-clearing";
 import { priceGuideHint, type PriceGuideRange } from "../requester/price-guide";
 import {
+  loadRepublishSource,
   parseRepublishFrom,
   type RequesterJobPrefill,
 } from "../requester/republish-from";
@@ -147,26 +148,39 @@ export async function loader({ request }: Route.LoaderArgs) {
       id: type.id,
       name: type.names[lang === "en" ? "en" : "zh-CN"],
     }));
+  // 发布名义选择器（#1128 验收 1，#1434）：本人有权以其名义发布的
+  // Organization（管理员、已授权的 Member），只带 id 和 name——付款
+  // 方式、额度等不出门面（#1431）。列表为空时组件整块不渲染（不属于
+  // 任何可发布 Organization 的用户看不到这个选择）。实时查库
+  //（ADR 0007），不缓存。#3334 起预填的归属判断也要用这份名单，所以在
+  // 预填区块之前查，下面的 return 复用同一个变量：一次 loader 只查一次
+  // 成员关系（#1101）。
+  const organizations =
+    await getServerOrganizations().listPublishableOrganizations(user.id);
   // 重新发布预填（#637）：详情页「重新发布」链接带 ?from=<jobId>。from
   // 是不可信输入（parseRepublishFrom 只认恰好一个、形状合法的 id）；读出
-  // Job 后还要比对归属，只有本人的单才预填——地址是 Requester 自己的
-  // 受限数据，别人的单、不存在的 id 一律静默不预填，页面照常 200，不
-  // 泄露 Job 是否存在。只下发 prefill 里的字符串、不整个下发 Job
-  //（JOB_IN_BRACES）；日期 / 时段不预填，仍用下面的 defaults。
+  // Job 后还要比对归属，本人的单、以及 requesterId 是自己可发单企业的
+  // 单（#3334）才预填——地址是 Requester 自己的受限数据，别人的单、
+  // 不存在的 id、不在可发单名单里的企业单一律静默不预填，页面照常
+  // 200，不泄露 Job 是否存在。只下发 prefill 里的字符串、不整个下发
+  // Job（JOB_IN_BRACES）；日期 / 时段不预填，仍用下面的 defaults。
   const from = parseRepublishFrom(
     new URL(request.url).searchParams.getAll("from"),
   );
   let prefill: RequesterJobPrefill | undefined = undefined;
   if (from !== undefined) {
-    // 走门面读（conventions 的 DIRECT_JOB_READ 检查）：Requester 本人
-    // 视角 jobViewFor 原样返回完整 Job（含地址四字段），别人的单裁剪后
-    // requesterId 仍是 public、归属比对照常生效。
-    const source = await commandsFor(
+    // 整单读取带归属门（loadRepublishSource，#3334）：不走 commandsFor
+    // (...).getJob——门面 jobViewFor 对企业单按「非本人」裁掉街道 /
+    // 邮编，预填会缺地址；授权依据就是上面刚实时查出的可发单名单，与
+    // 详情页 loadRequesterJobAccess 的 Member 视角同一数据面。
+    const source = await loadRepublishSource(
+      getServerRepository(),
       user,
-      getServerMarketplace(),
-      getServerOrganizations(),
-    ).getJob(from);
-    if (source !== undefined && source.requesterId === user.id) {
+      from,
+      organizations.map((organization) => organization.id),
+    );
+    if (source !== undefined) {
+      const orgJob = source.requesterId !== user.id;
       prefill = {
         title: source.title,
         description: source.description.text,
@@ -186,6 +200,11 @@ export async function loader({ request }: Route.LoaderArgs) {
         ...(source.addressPostcode === undefined
           ? {}
           : { addressPostcode: source.addressPostcode }),
+        // 企业名义的单：发布身份预选为该企业（onBehalfOf 在
+        // PUBLISH_FIELDS 里，fieldValue / publishAs 初值自动拿到）；
+        // 提交仍走现有 onBehalfOf 校验与企业付款方式。个人单不带，
+        // 预选保持「以个人名义」不变。
+        ...(orgJob ? { onBehalfOf: source.requesterId } : {}),
       };
     }
   }
@@ -218,14 +237,9 @@ export async function loader({ request }: Route.LoaderArgs) {
     submissionToken: crypto.randomUUID(),
     categories,
     credentialTypes,
-    // 发布名义选择器（#1128 验收 1，#1434）：本人有权以其名义发布的
-    // Organization（管理员、已授权的 Member），只带 id 和 name——付款
-    // 方式、额度等不出门面（#1431）。列表为空时组件整块不渲染（不属于
-    // 任何可发布 Organization 的用户看不到这个选择）。实时查库
-    //（ADR 0007），不缓存。
-    organizations: await getServerOrganizations().listPublishableOrganizations(
-      user.id,
-    ),
+    // 发布名义选择器（#1128 验收 1，#1434；数据在上面预填之前已查，
+    // #3334 起预填归属判断共用这一次查询）。
+    organizations,
   };
 }
 

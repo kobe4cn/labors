@@ -1550,12 +1550,128 @@ function failedStatusLabel(
 }
 
 /**
+ * 一条失败退款在操作列的整段内容：作废按钮（没满 24 小时的行禁用，
+ * busy 时全部禁用）、按钮下的可作废时刻提示（{time} 占位在页面替换），
+ * Guarantee 赔付的行（#3057）再挂「登记已线下转账」表单，错误由
+ * offlineTransfer 下发给对应行。表格操作列与手机卡片（#3340）共用，
+ * wide 时按钮整行宽——卡片里按钮在金额下面，通栏才好点。
+ */
+function FailedRefundActions({
+  row,
+  lang,
+  busy,
+  onVoid,
+  jobId,
+  offlineTransfer,
+  wide = false,
+}: {
+  row: FailedRefundRow;
+  lang: "en" | "zh-CN";
+  busy: boolean;
+  onVoid: (row: FailedRefundRow) => void;
+  jobId: string;
+  offlineTransfer: OfflineTransferFormResult | undefined;
+  wide?: boolean;
+}) {
+  return (
+    <div className="flex flex-col items-start gap-1">
+      <Button
+        type="button"
+        variant="secondary"
+        disabled={busy || !row.voidable}
+        onClick={() => onVoid(row)}
+        className={wide ? "mt-3 w-full" : undefined}
+      >
+        {t(lang, "operator.refundRegistration.failed.action")}
+      </Button>
+      {!row.voidable ? (
+        <p className="text-xs text-muted-foreground">
+          {fillTemplate(
+            t(lang, "operator.refundRegistration.failed.voidableFrom"),
+            { time: formatDateTime(new Date(row.voidableAt), lang) },
+          )}
+        </p>
+      ) : null}
+      {row.guarantee ? (
+        <OfflineTransferForm
+          row={row}
+          lang={lang}
+          jobId={jobId}
+          result={offlineTransfer}
+        />
+      ) : null}
+    </div>
+  );
+}
+
+/**
+ * 一条失败退款的手机卡片（#3340）：表格五列的字段都在——退款号与记账
+ * 时间一行，金额、状态按 标签 / 值 两行，操作整段收尾（按钮通栏）。
+ * 写法同 RegistrationTable 的卡片（#3305）。抽成独立组件：静态渲染测试
+ * 没有 jsdom，禁用态靠 busy 与行数据直接渲染断言，不靠浏览器事件。
+ */
+export function FailedRefundCard({
+  row,
+  lang,
+  busy,
+  onVoid,
+  jobId,
+  offlineTransfer,
+}: {
+  row: FailedRefundRow;
+  lang: "en" | "zh-CN";
+  busy: boolean;
+  onVoid: (row: FailedRefundRow) => void;
+  jobId: string;
+  offlineTransfer: OfflineTransferFormResult | undefined;
+}) {
+  return (
+    <Card>
+      <div className="flex items-start justify-between gap-3">
+        {/* Stripe 退款号是无断点长串（re_ 加二十多位字母数字），窄屏放不下
+            一行；break-all 让它在 min-w-0 宽度内折行，不溢出压住右侧时间，
+            也不截断。 */}
+        <span className="min-w-0 break-all font-semibold tabular-nums">
+          {row.refundId}
+        </span>
+        <span className="shrink-0 text-sm tabular-nums text-muted-foreground">
+          {row.at}
+        </span>
+      </div>
+      <dl className="mt-2 flex flex-col gap-1.5">
+        <div className="flex items-baseline justify-between gap-3">
+          <dt className="min-w-0 text-sm text-muted-foreground">
+            {t(lang, "operator.refundRegistration.column.amount")}
+          </dt>
+          <dd className="shrink-0 whitespace-nowrap font-semibold tabular-nums">
+            <Money cents={row.amount} lang={lang} />
+          </dd>
+        </div>
+        <div className="flex items-baseline justify-between gap-3">
+          <dt className="min-w-0 text-sm text-muted-foreground">
+            {t(lang, "operator.refundRegistration.failed.column.status")}
+          </dt>
+          <dd className="min-w-0">{failedStatusLabel(row.status, lang)}</dd>
+        </div>
+      </dl>
+      <FailedRefundActions
+        row={row}
+        lang={lang}
+        busy={busy}
+        onVoid={onVoid}
+        jobId={jobId}
+        offlineTransfer={offlineTransfer}
+        wide
+      />
+    </Card>
+  );
+}
+
+/**
  * 失败的退款表：分录时间、退款号、金额、网关状态与每行的「作废并重新
- * 派发」按钮。没满 24 小时的行按钮禁用，按钮下写明可作废时刻（文案里的
- * {time} 占位在页面替换）；busy（作废提交进行中）时行按钮全部禁用。
- * Guarantee 赔付的行（#3057）操作列再挂「登记已线下转账」表单，错误由
- * offlineTransfer 下发给对应行。抽成导出的展示组件：静态渲染测试没有
- * jsdom，禁用态靠 busy 与行数据直接渲染断言，不靠浏览器事件。
+ * 派发」按钮。#3340 起双布局：桌面的 DataTable 原样包进 hidden md:block，
+ * 同一批行在 md:hidden 的手机卡片列表里再渲染一份（按钮、可作废时刻与
+ * 线下转账表单原先都在最后一列，窄屏要横滚才看得到）。
  */
 export function FailedRefundsTable({
   rows,
@@ -1606,49 +1722,64 @@ export function FailedRefundsTable({
     {
       key: "actions",
       header: t(lang, "operator.refundRegistration.column.actions"),
+      // 操作列整段内容（按钮 + 可作废时刻 + Guarantee 的线下转账表单）
+      // 抽成 FailedRefundActions，与手机卡片共用。
       render: (row) => (
-        <div className="flex flex-col items-start gap-1">
-          <Button
-            type="button"
-            variant="secondary"
-            disabled={busy || !row.voidable}
-            onClick={() => onVoid(row)}
-          >
-            {t(lang, "operator.refundRegistration.failed.action")}
-          </Button>
-          {!row.voidable ? (
-            <p className="text-xs text-muted-foreground">
-              {fillTemplate(
-                t(lang, "operator.refundRegistration.failed.voidableFrom"),
-                { time: formatDateTime(new Date(row.voidableAt), lang) },
-              )}
-            </p>
-          ) : null}
-          {row.guarantee ? (
-            <OfflineTransferForm
-              row={row}
-              lang={lang}
-              jobId={jobId}
-              result={offlineTransfer}
-            />
-          ) : null}
-        </div>
+        <FailedRefundActions
+          row={row}
+          lang={lang}
+          busy={busy}
+          onVoid={onVoid}
+          jobId={jobId}
+          offlineTransfer={offlineTransfer}
+        />
       ),
     },
   ];
 
+  // 空态只渲染一份（任一视口只看得见一份）。有行时双布局：桌面 DataTable
+  // 原样包进 hidden md:block，同一批行在 md:hidden 的手机卡片列表里再渲染
+  // 一份（#3340，写法同 RegistrationTable 的 #3305）。
+  if (rows.length === 0) {
+    return (
+      <DataTable
+        columns={columns}
+        rows={rows}
+        getRowKey={(row) => row.refundId}
+        empty={
+          <EmptyState
+            icon={<Banknote size={24} />}
+            title={t(lang, "operator.refundRegistration.failed.empty")}
+          />
+        }
+      />
+    );
+  }
   return (
-    <DataTable
-      columns={columns}
-      rows={rows}
-      getRowKey={(row) => row.refundId}
-      empty={
-        <EmptyState
-          icon={<Banknote size={24} />}
-          title={t(lang, "operator.refundRegistration.failed.empty")}
+    <>
+      <div className="hidden md:block">
+        <DataTable
+          columns={columns}
+          rows={rows}
+          getRowKey={(row) => row.refundId}
+          empty={null}
         />
-      }
-    />
+      </div>
+      <ul className="flex flex-col gap-3 md:hidden">
+        {rows.map((row) => (
+          <li key={row.refundId}>
+            <FailedRefundCard
+              row={row}
+              lang={lang}
+              busy={busy}
+              onVoid={onVoid}
+              jobId={jobId}
+              offlineTransfer={offlineTransfer}
+            />
+          </li>
+        ))}
+      </ul>
+    </>
   );
 }
 
@@ -2026,7 +2157,9 @@ function FailedRefundsSection({
 
 /**
  * 「线下转账登记」区块（#3057）：已登记的记录表 + 保存成功提示（
- * ?saved=offlineTransfer，整页 302 回来时带上）。
+ * ?saved=offlineTransfer，整页 302 回来时带上）。#3345 起双布局：桌面
+ * 的 DataTable 原样包进 hidden md:block，同一批行在 md:hidden 的手机
+ * 卡片里再渲染一份（六列在 393 / 412 宽下要横滚，金额列被裁）。
  */
 export function OfflineTransfersSection({
   rows,
@@ -2111,20 +2244,89 @@ export function OfflineTransfersSection({
         </div>
       )}
       <div className="mt-3">
-        <DataTable
-          columns={columns}
-          rows={rows}
-          getRowKey={(row) => row.ledgerEntryId}
-          empty={
-            <EmptyState
-              icon={<Banknote size={24} />}
-              title={t(
-                lang,
-                "operator.refundRegistration.offlineTransfer.empty",
-              )}
-            />
-          }
-        />
+        {/* 空表不渲染表格（#3340）：六列表头在 393 / 412 宽下比容器宽，空态
+            放进 colSpan 单元格会随表格横滚、被裁掉一截；直接显示空态。 */}
+        {rows.length === 0 ? (
+          <EmptyState
+            icon={<Banknote size={24} />}
+            title={t(lang, "operator.refundRegistration.offlineTransfer.empty")}
+          />
+        ) : (
+          <>
+            <div className="hidden md:block">
+              <DataTable
+                columns={columns}
+                rows={rows}
+                getRowKey={(row) => row.ledgerEntryId}
+              />
+            </div>
+            {/* 手机卡片（#3345）：每条登记一张卡，字段与表格六列一一对应，
+                金额沿用表格的 nowrap + 右对齐，不再随表头横滚。写法同
+                RegistrationTable 的 #3305。 */}
+            <ul className="flex flex-col gap-3 md:hidden">
+              {rows.map((row) => (
+                <li key={row.ledgerEntryId}>
+                  <Card>
+                    <div className="flex items-start justify-between gap-3">
+                      {/* 银行流水号是自由文本，无断点长串用 break-all 在
+                          卡片宽度内折行，不溢出（同失败退款卡的退款号）。 */}
+                      <span className="min-w-0 break-all font-semibold">
+                        {row.bankReference}
+                      </span>
+                      <span className="shrink-0 text-sm tabular-nums text-muted-foreground">
+                        {row.transferDate}
+                      </span>
+                    </div>
+                    <dl className="mt-2 flex flex-col gap-1.5">
+                      <div className="flex items-baseline justify-between gap-3">
+                        <dt className="min-w-0 text-sm text-muted-foreground">
+                          {t(
+                            lang,
+                            "operator.refundRegistration.offlineTransfer.column.amount",
+                          )}
+                        </dt>
+                        <dd className="shrink-0 whitespace-nowrap font-semibold tabular-nums">
+                          <Money cents={row.amount} lang={lang} />
+                        </dd>
+                      </div>
+                      <div className="flex items-baseline justify-between gap-3">
+                        <dt className="min-w-0 text-sm text-muted-foreground">
+                          {t(
+                            lang,
+                            "operator.refundRegistration.offlineTransfer.column.note",
+                          )}
+                        </dt>
+                        {/* 备注是选填自由文本（最长 500 字，可无空格），
+                            wrap-anywhere 在卡片宽度内折行，不撑出横滚。 */}
+                        <dd className="min-w-0 wrap-anywhere">{row.note}</dd>
+                      </div>
+                      <div className="flex items-baseline justify-between gap-3">
+                        <dt className="min-w-0 text-sm text-muted-foreground">
+                          {t(
+                            lang,
+                            "operator.refundRegistration.offlineTransfer.column.operator",
+                          )}
+                        </dt>
+                        <dd className="min-w-0">{row.operatorName}</dd>
+                      </div>
+                      <div className="flex items-baseline justify-between gap-3">
+                        <dt className="min-w-0 text-sm text-muted-foreground">
+                          {t(
+                            lang,
+                            "operator.refundRegistration.offlineTransfer.column.at",
+                          )}
+                        </dt>
+                        <dd className="shrink-0 whitespace-nowrap tabular-nums">
+                          {row.at}
+                        </dd>
+                      </div>
+                    </dl>
+                  </Card>
+                </li>
+              ))}
+            </ul>
+          </>
+        )}
       </div>
     </Card>
   );

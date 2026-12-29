@@ -106,6 +106,15 @@ const zhCN: Record<keyof typeof enOperatorJobDetail, string> = {
   "operator.jobDetail.events.cancel.refund": "退款 {amount}",
   "operator.jobDetail.events.cancel.callOut": "Call-out {amount}",
   "operator.jobDetail.events.cancel.fullRefund": "全额退款",
+  // 退款网关状态（#3327，LEDG-005）：取消行按实际状态显示，与资金流水
+  // 同一口径；非「已退」不再接「全额退款」。部分失败时已退与失败分开
+  // 写，还有处理中的再接处理中一段。
+  "operator.jobDetail.events.cancel.refundFailed": "退款失败 {amount}",
+  "operator.jobDetail.events.cancel.refundProcessing": "退款处理中 {amount}",
+  "operator.jobDetail.events.cancel.refundPartial":
+    "已退 {refunded} · 退款失败 {failed}",
+  "operator.jobDetail.events.cancel.refundPartialProcessing":
+    "处理中 {processing}",
   "operator.jobDetail.events.cancel.timeUnknown": "已取消（时间未记录）",
 };
 

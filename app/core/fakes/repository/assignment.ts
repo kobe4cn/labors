@@ -5,7 +5,7 @@ import type { Cents } from "../../money";
 import { IN_PROGRESS_STATUSES, windowsOverlap } from "../../grab-limits";
 import { GrabRejectedError } from "../../marketplace/assignments";
 import { currentAssignmentForJob } from "../../marketplace/shared";
-import { isPlausibleId } from "../../ids";
+import { isPlausibleId, isPlausibleUserId } from "../../ids";
 import { isRatingSide } from "../../rating";
 import {
   assertOperatorJobsPageQuery,
@@ -15,6 +15,7 @@ import type {
   Assignment,
   AssignmentPrecondition,
   AssignmentRepository,
+  DistanceBand,
   GeoFix,
   Job,
   NewRating,
@@ -144,6 +145,10 @@ function copyAssignment(assignment: Assignment): Assignment {
       ...(r.evidencePhotoRefs === undefined
         ? {}
         : { evidencePhotoRefs: [...r.evidencePhotoRefs] }),
+      // 打回时快照的那一版提交时刻（#3327）：旧数据没有时也不放键
+      ...(r.evidenceSubmittedAt === undefined
+        ? {}
+        : { evidenceSubmittedAt: new Date(r.evidenceSubmittedAt) }),
     })),
     disputedAt:
       assignment.disputedAt === undefined
@@ -499,6 +504,17 @@ export class InMemoryAssignmentStore extends InMemoryJobStore implements Assignm
     return this.assignments.map(copyAssignment);
   }
 
+  async listAssignmentsForWorker(workerId: string): Promise<Assignment[]> {
+    // 语义与 listAssignments 同口径、只按 workerId 过滤（#3299）：任何
+    // 状态（含 withdrawn / No-show 行）都在；this.assignments 本就按
+    // 写入顺序（即 PG 的 seq）排列。形状非法的 userId 不遍历（同
+    // listInProgressAssignmentWindows 的守卫）。
+    if (!isPlausibleUserId(workerId)) return [];
+    return this.assignments
+      .filter((a) => a.workerId === workerId)
+      .map(copyAssignment);
+  }
+
   async listOperatorJobsPage(opts: {
     filter: OperatorJobsFilter;
     limit: number;
@@ -726,7 +742,10 @@ export class InMemoryAssignmentStore extends InMemoryJobStore implements Assignm
     return latest;
   }
 
-  async clearAssignmentLocations(ids: readonly string[]): Promise<number> {
+  async clearAssignmentLocations(
+    ids: readonly string[],
+    bands?: ReadonlyMap<string, { checkIn?: DistanceBand; evidence?: DistanceBand }>,
+  ): Promise<number> {
     // 同步段内完成去键（同 claimJob 的约定，避免与 transition 交错）。
     // 用 delete 而不是赋 undefined：约定是「未提供时无此键」，
     // copyAssignment 和契约的 toEqual 都依赖这一点。
@@ -739,6 +758,18 @@ export class InMemoryAssignmentStore extends InMemoryJobStore implements Assignm
       const hadLocations =
         assignment.checkInLocation !== undefined ||
         assignment.evidence?.location !== undefined;
+      // 距离档（#3325 第 7 项，1/4）：与 PG 同口径——只写这次确实
+      // 清掉定位的行；某相没给值就不赋（不写 undefined，保持「无
+      // 此键」），本来就无定位的行连距离档也不写。
+      const band = bands?.get(id);
+      if (hadLocations && band !== undefined) {
+        if (band.checkIn !== undefined) {
+          assignment.checkInDistanceBand = band.checkIn;
+        }
+        if (band.evidence !== undefined) {
+          assignment.evidenceDistanceBand = band.evidence;
+        }
+      }
       delete assignment.checkInLocation;
       if (assignment.evidence !== undefined) {
         delete assignment.evidence.location;

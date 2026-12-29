@@ -98,7 +98,7 @@ describe("warrantyDisputeEvidenceView：字段组装", () => {
     ).toBe("Refunded under the Guarantee");
     expect(
       warrantyDisputeEvidenceView(claim, dispute, "Alice", "zh-CN").statusLabel,
-    ).toBe("已由平台兜底赔付");
+    ).toBe("已由 Guarantee 赔付");
     expect(t("en", "operator.warranty.dispute.claimStatus.guaranteed")).toBe(
       t("en", "requester.jobDetail.warranty.status.guaranteed"),
     );

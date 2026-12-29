@@ -152,6 +152,16 @@ function noShowSectionHtml(html: string): string | undefined {
   return sectionHtmlByTitle(html, "No-show");
 }
 
+/** 取区块并收窄为字符串：后续要做 match / 切行等字符串运算的用例用
+ * 它（expect().toBeDefined() 不收窄类型）。区块缺失时直接让用例失败。 */
+function requireSection(html: string, title: string): string {
+  const section = sectionHtmlByTitle(html, title);
+  if (section === undefined) {
+    throw new Error(`fixture：应渲染 ${title} 区块`);
+  }
+  return section;
+}
+
 function timelineNodes(html: string): Array<{ label: string; time?: string }> {
   const ol = /<ol\b[^>]*>([\s\S]*?)<\/ol>/.exec(html)?.[1] ?? "";
   return [...ol.matchAll(/<li\b[^>]*>([\s\S]*?)<\/li>/g)].map((li) => {
@@ -499,6 +509,46 @@ describe("/operator/jobs/:jobId 渲染：取消事件（#2824）", () => {
     expect(section).toContain(">—</span>");
   });
 
+  // #3327（LEDG-005）：网关退款状态的三种详情文案按单元格渲染——
+  // 全部失败 / 处理中 / 部分失败（含处理中一段）。失败行存在且唯一
+  //（#1101：否定断言不空过）之后，才断言它不接「Full refund」。
+  it("en：退款失败、处理中、部分失败的取消行按元素渲染；失败行不接 Full refund", () => {
+    const html = render({
+      events: [
+        {
+          label: "Cancelled",
+          time: "8 Jan 2027, 9:00 am",
+          person: "Requester 1",
+          detail: "Refund failed NZ$90.00 · Call-out NZ$30.00",
+        },
+        {
+          label: "Cancelled",
+          time: "8 Jan 2027, 9:00 am",
+          person: "Requester 1",
+          detail: "Refund processing NZ$129.70",
+        },
+        {
+          label: "Cancelled",
+          time: "8 Jan 2027, 9:00 am",
+          person: "Requester 1",
+          detail:
+            "NZ$120.00 refunded · NZ$6.00 refund failed · NZ$3.70 processing",
+        },
+      ],
+    });
+    const section = requireSection(html, "Events");
+    expect(section).toContain(">Cancelled</td>");
+    expect(section).toContain(">Refund processing NZ$129.70</td>");
+    expect(section).toContain(
+      ">NZ$120.00 refunded · NZ$6.00 refund failed · NZ$3.70 processing</td>",
+    );
+    const failedCells = section.match(
+      />Refund failed NZ\$90\.00 · Call-out NZ\$30\.00<\/td>/g,
+    );
+    expect(failedCells).toHaveLength(1);
+    expect(section).not.toContain("Full refund");
+  });
+
   it("zh：系统自动取消与全额退款的取消行按元素渲染", () => {
     const html = render({
       lang: "zh-CN",
@@ -517,19 +567,69 @@ describe("/operator/jobs/:jobId 渲染：取消事件（#2824）", () => {
     expect(section).toContain(">系统自动取消（No-show）</td>");
     expect(section).toContain(">退款 NZ$126.00 · 全额退款</td>");
   });
+
+  // #3327（LEDG-005）：zh 同一套状态文案按单元格渲染；失败行唯一之后
+  // 才断言不接「全额退款」。
+  it("zh：退款失败、处理中、部分失败的取消行按元素渲染；失败行不接全额退款", () => {
+    const html = render({
+      lang: "zh-CN",
+      events: [
+        {
+          label: "取消",
+          time: "2027年1月8日 21:00",
+          person: "张三",
+          detail: "退款失败 NZ$90.00 · Call-out NZ$30.00",
+        },
+        {
+          label: "取消",
+          time: "2027年1月8日 22:00",
+          person: "系统自动取消（No-show）",
+          detail: "退款处理中 NZ$129.70",
+        },
+        {
+          label: "取消",
+          time: "2027年1月8日 20:00",
+          person: "张三",
+          detail: "已退 NZ$120.00 · 退款失败 NZ$6.00 · 处理中 NZ$3.70",
+        },
+      ],
+    });
+    const section = requireSection(html, "事件记录");
+    expect(section).toContain(">取消</td>");
+    expect(section).toContain(">退款处理中 NZ$129.70</td>");
+    expect(section).toContain(
+      ">已退 NZ$120.00 · 退款失败 NZ$6.00 · 处理中 NZ$3.70</td>",
+    );
+    const failedCells = section.match(
+      />退款失败 NZ\$90\.00 · Call-out NZ\$30\.00<\/td>/g,
+    );
+    expect(failedCells).toHaveLength(1);
+    expect(section).not.toContain("全额退款");
+  });
 });
 
 // R5-03（#3023）：验收与打回行的渲染。行内容仍在服务端拼好，这里断言
 // 表格把三类新行（打回 / 验收 / 带发布人的重新放出）按元素渲染出来；
 // 事件种类到文案键的映射由路由 loader 的单测与 e2e 覆盖。
 describe("/operator/jobs/:jobId 渲染：验收与打回事件（R5-03，#3023）", () => {
-  it("en：打回、验收行与自动验收标注、重新放出的发布人按元素渲染；打回行详情列是理由原文（#3319）", () => {
+  /** 取含指定事件名的那一行（宽屏表格的 <tr> 片段），断言行内相关人用。 */
+  function rowOf(section: string, label: string): string {
+    const chunk = section
+      .split("<tr")
+      .find((candidate) => candidate.includes(`>${label}</td>`));
+    if (chunk === undefined) {
+      throw new Error(`fixture：表格里应有 ${label} 行`);
+    }
+    return chunk;
+  }
+
+  it("en：打回、验收行与自动验收标注、重新放出的发布人按元素渲染；打回行详情列是理由原文、相关人是发单方（#3319，#3327）", () => {
     const html = render({
       events: [
         {
           label: "Rework requested",
           time: "9 Jan 2027, 7:00 pm",
-          person: "Worker 2",
+          person: "Requester 1",
           detail: "Hedge uneven",
         },
         {
@@ -552,12 +652,14 @@ describe("/operator/jobs/:jobId 渲染：验收与打回事件（R5-03，#3023�
         },
       ],
     });
-    const section = sectionHtmlByTitle(html, "Events");
-    expect(section).toBeDefined();
+    const section = requireSection(html, "Events");
     expect(section).toContain(">Rework requested</td>");
     // 打回理由（#3319）在详情列按元素渲染：原文经 React 转义输出，
-    // 不是整段 HTML 搜词。
-    expect(section).toContain(">Hedge uneven</td>");
+    // 不是整段 HTML 搜词。相关人是发单方（#3327），不是 Worker。
+    const rejectedRow = rowOf(section, "Rework requested");
+    expect(rejectedRow).toContain(">Hedge uneven</td>");
+    expect(rejectedRow).toContain(">Requester 1</td>");
+    expect(rejectedRow).not.toContain(">Worker 1</td>");
     expect(section).toContain(">Accepted</td>");
     expect(section).toContain(">System</td>");
     expect(section).toContain(">Auto-accepted</td>");
@@ -566,14 +668,14 @@ describe("/operator/jobs/:jobId 渲染：验收与打回事件（R5-03，#3023�
     expect(section).toContain(">—</span>");
   });
 
-  it("zh：验收 / 自动验收 / 打回按元素渲染；打回行详情列是理由原文（#3319）", () => {
+  it("zh：验收 / 自动验收 / 打回按元素渲染；打回行详情列是理由原文、相关人是发单方（#3319，#3327）", () => {
     const html = render({
       lang: "zh-CN",
       events: [
         {
           label: "打回",
           time: "2027年1月9日 19:00",
-          person: "李四",
+          person: "张三",
           detail: "Hedge uneven",
         },
         {
@@ -585,21 +687,24 @@ describe("/operator/jobs/:jobId 渲染：验收与打回事件（R5-03，#3023�
         {
           label: "重新放出",
           time: "2027年1月10日 18:00",
-          person: "张三",
+          person: "李四",
           detail: null,
         },
       ],
     });
-    const section = sectionHtmlByTitle(html, "事件记录");
-    expect(section).toBeDefined();
+    const section = requireSection(html, "事件记录");
     expect(section).toContain(">打回</td>");
     // 打回理由原文不翻译（用户内容），详情列按元素渲染（#3319）。
-    expect(section).toContain(">Hedge uneven</td>");
+    // 相关人是发单方（#3327）：打回行内是发单方名字，不是 Worker。
+    const rejectedRow = rowOf(section, "打回");
+    expect(rejectedRow).toContain(">Hedge uneven</td>");
+    expect(rejectedRow).toContain(">张三</td>");
+    expect(rejectedRow).not.toContain(">李四</td>");
     expect(section).toContain(">验收</td>");
     expect(section).toContain(">系统</td>");
     expect(section).toContain(">自动验收</td>");
     expect(section).toContain(">重新放出</td>");
-    expect(section).toContain(">张三</td>");
+    expect(section).toContain(">李四</td>");
   });
 });
 

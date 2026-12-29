@@ -5775,6 +5775,104 @@ describePg("clearAssignmentLocations 8 列置 NULL（PG 专属）", () => {
       expect(column).toBeNull();
     }
   });
+
+  it("带 bands 清理后距离档落库：只给一相时另一相列保持 NULL（#3325 第 7 项）", async () => {
+    const makeAccepted = async (title: string, workerId: string) => {
+      const job = await repo.saveJob(openJob(title));
+      const claimed = await repo.claimJob(job.id, workerId, GRAB_AT);
+      if (claimed === undefined) {
+        throw new Error("前置 claimJob 意外返回 undefined");
+      }
+      const accepted: Assignment = {
+        ...claimed,
+        status: "accepted",
+        acceptedAt: new Date("2026-01-05T12:10:00.000Z"),
+        checkInLocation: {
+          lat: -36.8485,
+          lng: 174.7633,
+          accuracyM: 13,
+          capturedAt: new Date("2026-01-05T09:04:30.000Z"),
+        },
+        evidence: {
+          photoRefs: ["photo-1"],
+          note: { text: "all done", lang: "en" },
+          submittedAt: new Date("2026-01-05T11:40:00.000Z"),
+          location: {
+            lat: -41.2865,
+            lng: 174.7762,
+            accuracyM: 0,
+            capturedAt: new Date("2026-01-05T11:39:30.000Z"),
+          },
+        },
+      };
+      const saved = await repo.transitionAssignment(accepted, {
+        status: "grabbed",
+        rejections: 0,
+        variations: 0,
+        variationPending: false,
+        disputed: false,
+      });
+      if (saved === undefined) {
+        throw new Error("前置 transitionAssignment 意外返回 undefined");
+      }
+      return accepted;
+    };
+    const both = await makeAccepted("距离档双相落库", "worker-1");
+    const checkInOnly = await makeAccepted("距离档只给一相", "worker-2");
+
+    expect(
+      await repo.clearAssignmentLocations(
+        [both.id, checkInOnly.id],
+        new Map([
+          [both.id, { checkIn: "within500m", evidence: "beyond2km" }],
+          [checkInOnly.id, { checkIn: "unavailable" }],
+        ]),
+      ),
+    ).toBe(2);
+
+    const { rows } = await pool.query(
+      `SELECT id, check_in_distance_band, evidence_distance_band,
+              check_in_lat, evidence_located_at
+         FROM assignments WHERE id = ANY($1) ORDER BY id`,
+      [[both.id, checkInOnly.id]],
+    );
+    expect(rows).toHaveLength(2);
+    const byId = new Map(rows.map((row) => [row.id as string, row]));
+    expect(byId.get(both.id)?.check_in_distance_band).toBe("within500m");
+    expect(byId.get(both.id)?.evidence_distance_band).toBe("beyond2km");
+    // 该相没给值：距离档列保持 NULL，读回才无此键
+    expect(byId.get(checkInOnly.id)?.check_in_distance_band).toBe("unavailable");
+    expect(byId.get(checkInOnly.id)?.evidence_distance_band).toBeNull();
+    // 8 列定位仍全 NULL
+    expect(byId.get(both.id)?.check_in_lat).toBeNull();
+    expect(byId.get(both.id)?.evidence_located_at).toBeNull();
+  });
+
+  it("距离档列拒绝白名单以外的值：CHECK 约束生效（#3325 第 7 项）", async () => {
+    const job = await repo.saveJob(openJob("距离档 CHECK"));
+    const claimed = await repo.claimJob(job.id, "worker-1", GRAB_AT);
+    if (claimed === undefined) {
+      throw new Error("前置 claimJob 意外返回 undefined");
+    }
+
+    const rejection = pool.query(
+      `UPDATE assignments SET check_in_distance_band = '500m' WHERE id = $1`,
+      [claimed.id],
+    );
+    await expect(rejection).rejects.toMatchObject({ code: "23514" });
+    await expect(rejection).rejects.toThrow(
+      /assignments_check_in_distance_band_check/,
+    );
+
+    const evidenceRejection = pool.query(
+      `UPDATE assignments SET evidence_distance_band = '2km+' WHERE id = $1`,
+      [claimed.id],
+    );
+    await expect(evidenceRejection).rejects.toMatchObject({ code: "23514" });
+    await expect(evidenceRejection).rejects.toThrow(
+      /assignments_evidence_distance_band_check/,
+    );
+  });
 });
 
 // getRating 的形状守卫（#588）：id 不过 isPlausibleId、side 不过
