@@ -32367,7 +32367,7 @@ test.describe.serial("主链路", () => {
     await switchLang(page, "zh-CN", `/requester/jobs/${pendingJobId}`);
     const zhCard = warrantyCardOf("质保");
     await expect(
-      zhCard.getByText("已由平台兜底赔付 NZ$10.00", { exact: true }),
+      zhCard.getByText("已由 Guarantee 赔付 NZ$10.00", { exact: true }),
     ).toBeVisible();
     await expect(zhCard.getByText("退款处理中", { exact: true })).toBeVisible();
     await page.goto(refundedUrl);
@@ -32531,7 +32531,7 @@ test.describe.serial("主链路", () => {
     await switchLang(page, "zh-CN", transferredUrl);
     const zhCard = warrantyCardOf("质保");
     await expect(
-      zhCard.getByText("已由平台兜底赔付 NZ$10.00", { exact: true }),
+      zhCard.getByText("已由 Guarantee 赔付 NZ$10.00", { exact: true }),
     ).toBeVisible();
     await expect(
       zhCard.getByText("已通过线下转账退回", { exact: true }),
