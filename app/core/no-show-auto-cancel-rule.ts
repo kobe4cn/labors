@@ -8,7 +8,7 @@
 // jobNoShowAutoCancelled 站内通知（#2828）。
 
 import { cancelNoShowJob } from "./marketplace/jobs";
-import { currentAssignmentForJob, recipientsFor } from "./marketplace/shared";
+import { currentAssignmentForJob, paymentRecipientsFor } from "./marketplace/shared";
 import { noShowAutoCancelAt } from "./no-show-auto-cancel";
 import { opsAlert } from "./ops-alert";
 import type { Assignment, Job, Notifier, Repository } from "./ports";
@@ -16,8 +16,10 @@ import type { Assignment, Job, Notifier, Repository } from "./ports";
 /**
  * 每轮一次 listUnresolvedNoShows（已排除已取消、已重新放出、被别人再
  * Grab 的，#1101：查库次数是常数）、一次 listAssignments，逐条核对后
- * 取消。通知的收件人只在真取消后查（recipientsFor）：每取消一单多查
- * 1–3 次，上限是本轮到期单数，不随全表增长。时刻只用传入的 now；候选
+ * 取消。通知的收件人只在真取消后查（paymentRecipientsFor）：每取消一
+ * 单多查 2–5 次（recipientsFor 的 1–3 次之外，企业单还要查
+ * getOrganization / listOrganizationMembers），仍是常数，上限是本轮到
+ * 期单数，不随全表增长。时刻只用传入的 now；候选
  * 按 noShowAutoCancelAt 过滤，早 1 毫秒
  * 都不动。规则跑在 advanceToNow 的 exclusive("advance") 锁里，内部不
  * 能再调 repo.exclusive。
@@ -109,10 +111,12 @@ function isConcurrentStateChange(error: unknown): boolean {
 
 /**
  * 取消成功后给 Requester 一侧发 jobNoShowAutoCancelled 站内通知（#2828）。
- * 收件人照 recipientsFor（ADR 0007：Organization 单发给发布 Member，发布
- * 人已离开或没记录时发全部管理员）；查收件人或 publish 抛错只记日志（只
- * 带 kind、jobId 和错误名，不带 message——可能含隐私），不影响已完成的
- * 取消、不打 no-show-auto-cancel-failed 告警；每个收件人单独兜错。
+ * 收件人照 paymentRecipientsFor（#3346 / #3428：取消意味着退款，个人单发
+ * 本人，Organization 单发给发布 Member 和全部 Org Admin——发布人是管理
+ * 员时去重，发布人已离开或没记录时发全部管理员）；查收件人或 publish
+ * 抛错只记日志（只带 kind、jobId 和错误名，不带 message——可能含隐私），
+ * 不影响已完成的取消、不打 no-show-auto-cancel-failed 告警；每个收件人
+ * 单独兜错。
  */
 async function notifyAutoCancelled(
   deps: { repo: Repository; notifier: Notifier },
@@ -120,7 +124,7 @@ async function notifyAutoCancelled(
 ): Promise<void> {
   let recipients: string[];
   try {
-    recipients = await recipientsFor(deps, job.requesterId, job.id);
+    recipients = await paymentRecipientsFor(deps, job.requesterId, job.id);
   } catch (error) {
     console.error(
       `notification jobNoShowAutoCancelled ${job.id}: ${errorNameOf(error)}`,
