@@ -240,6 +240,25 @@ export function buildCentroidIndex(
 const INDEX = buildCentroidIndex(NZ_SUBURB_ROWS);
 
 /**
+ * 静态表查表记忆（#3299 / #3359）：入参是原始串，数据随构建固定（就是
+ * 上面 resolveSuburb 走的同一张 LINZ 表），不随数据库变化——不是业务数据
+ * 缓存，多实例约定不受影响（#3359 已确认）。抢单列表对每张单各查一次
+ * （可见性判定与距离计算各一），4001 张单上归一化与索引查找合计
+ * 10–15ms，记忆后重复输入直接命中。上限防止异常输入（每个不同的原始串
+ * 一个键）把内存撑大：到上限后不再新增条目，照常现算。
+ */
+const LOOKUP_MEMO = new Map<string, { lat: number; lng: number } | undefined>();
+const LOOKUP_MEMO_MAX = 50_000;
+// 键分隔符用 NUL：库里的 suburb / city 是 PostgreSQL text，存不了 NUL，
+// 正常输入拼不出撞键；输入本身带 NUL 的不记忆、照常现算，保证任何输入
+// 下记忆都不会把不同的 (suburb, city) 混成同一个键。
+const LOOKUP_KEY_SEPARATOR = "\u0000";
+// 超长输入不记忆：条数上限只限条数，不限单条大小——上限 100（表里最长
+// 名称 33 字符，余量 3 倍）把整块记忆的内存控制在典型几 MB、
+// 最坏（5 万条都是 100 字符非 Latin1 串）约二三十 MB。
+const LOOKUP_KEY_MAX_LENGTH = 100;
+
+/**
  * 按 suburb 与 city 查中心点（ADR 0009），两边都先归一化，按顺序：
  * 1. suburb + 所属城镇精确匹配；
  * 2. suburb + 地方政府名匹配（Mount Maunganui + Tauranga）；
@@ -253,8 +272,27 @@ export function lookupSuburb(
   suburb: unknown,
   city: unknown,
 ): { lat: number; lng: number } | undefined {
+  const memoKey =
+    typeof suburb === "string" &&
+    typeof city === "string" &&
+    suburb.length <= LOOKUP_KEY_MAX_LENGTH &&
+    city.length <= LOOKUP_KEY_MAX_LENGTH &&
+    !suburb.includes(LOOKUP_KEY_SEPARATOR) &&
+    !city.includes(LOOKUP_KEY_SEPARATOR)
+      ? suburb + LOOKUP_KEY_SEPARATOR + city
+      : undefined;
+  if (memoKey !== undefined && LOOKUP_MEMO.has(memoKey)) {
+    const hit = LOOKUP_MEMO.get(memoKey);
+    // 每次返回新对象：调用方改返回值不能污染记忆。
+    return hit === undefined ? undefined : { lat: hit.lat, lng: hit.lng };
+  }
   const entry = resolveSuburb(suburb, city);
-  return entry === undefined ? undefined : { lat: entry.lat, lng: entry.lng };
+  const value =
+    entry === undefined ? undefined : { lat: entry.lat, lng: entry.lng };
+  if (memoKey !== undefined && LOOKUP_MEMO.size < LOOKUP_MEMO_MAX) {
+    LOOKUP_MEMO.set(memoKey, value);
+  }
+  return value === undefined ? undefined : { lat: value.lat, lng: value.lng };
 }
 
 /**

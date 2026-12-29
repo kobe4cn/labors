@@ -5207,6 +5207,58 @@ describe("/requester/jobs/:jobId loader：改价 / 取消数据（#394）", () =
     ).toBe(1300 + 11670);
   });
 
+  it("网关外退款只够抵第一行：按 Job price → Service Fee → Payment Fee 顺序，只抵 Job price（#3323）", async () => {
+    const { requesterJobDetail, cookie, jobId, priceEntryId, feeEntryId, paymentFeeEntryId } =
+      await cancelledWithRefundEntryIds();
+    await recordJ029Shortfalls(jobId, priceEntryId, feeEntryId, paymentFeeEntryId);
+    // 网关外退 10700：只够抵第一行（Job price）的差额，后两行不动。
+    // 行序换掉的话额度会被后两行吃掉，这里变红。
+    await workerRouteState.repo!.recordGatewayRefundEvent({
+      refundId: "re_external_first_line",
+      paymentIntentId: "pi_1",
+      amount: 10700,
+      origin: "external",
+      status: "succeeded",
+      at: new Date("2026-12-18T00:00:00Z"),
+    });
+
+    const data = (await requesterJobDetail.loader(
+      getDetailLoaderArgs(jobId, { Cookie: cookie }),
+    )) as { refund: RefundCardData | null };
+
+    expect(data.refund).toEqual({
+      jobPrice: { refundedCents: 12000, processingCents: 0, notAutoRefundedCents: 0 },
+      serviceFee: { refundedCents: 0, processingCents: 0, notAutoRefundedCents: 600 },
+      paymentFee: { refundedCents: 0, processingCents: 0, notAutoRefundedCents: 370 },
+    });
+  });
+
+  it("同一 PI 的额度在行间递减，不重复抵扣（#3323）", async () => {
+    const { requesterJobDetail, cookie, jobId, priceEntryId, feeEntryId, paymentFeeEntryId } =
+      await cancelledWithRefundEntryIds();
+    await recordJ029Shortfalls(jobId, priceEntryId, feeEntryId, paymentFeeEntryId);
+    // 网关外退 10800：抵完第一行剩 100，只抵 Service Fee 差额的前 100。
+    // 若每行各自用完整额度抵一次，serviceFee 会是 {600, 0, 0}，这里变红。
+    await workerRouteState.repo!.recordGatewayRefundEvent({
+      refundId: "re_external_decrement",
+      paymentIntentId: "pi_1",
+      amount: 10800,
+      origin: "external",
+      status: "succeeded",
+      at: new Date("2026-12-18T00:00:00Z"),
+    });
+
+    const data = (await requesterJobDetail.loader(
+      getDetailLoaderArgs(jobId, { Cookie: cookie }),
+    )) as { refund: RefundCardData | null };
+
+    expect(data.refund).toEqual({
+      jobPrice: { refundedCents: 12000, processingCents: 0, notAutoRefundedCents: 0 },
+      serviceFee: { refundedCents: 100, processingCents: 0, notAutoRefundedCents: 500 },
+      paymentFee: { refundedCents: 0, processingCents: 0, notAutoRefundedCents: 370 },
+    });
+  });
+
   it.each(["pending", "requires_action", "failed", "canceled"] as const)(
     "网关外退款最新状态是 %s：还没退到账，差额显示与没有网关外退款时一致（#3127，#2975 方案 A 不变）",
     async (status) => {
@@ -6917,7 +6969,11 @@ describe("/requester/jobs/:jobId：No-show 后取消（#2602）", () => {
     )) as { init: ResponseInit; data: { conflict: boolean; intent?: string } };
 
     expect(stale.init.status).toBe(409);
-    expect(stale.data).toEqual({ conflict: true, intent: "cancelStale" });
+    expect(stale.data).toEqual({
+      conflict: true,
+      intent: "cancelStale",
+      reason: "phase",
+    });
     expect(await jobLedger(job.id)).toHaveLength(ledgerCountBefore);
   });
 });
@@ -10513,7 +10569,11 @@ describe("/requester/jobs/:jobId：取消确认块的阶段核对（#784 审查�
       ),
     )) as { data: { conflict: boolean; intent?: string }; init: ResponseInit };
     expect(stale.init.status).toBe(409);
-    expect(stale.data).toEqual({ conflict: true, intent: "cancelStale" });
+    expect(stale.data).toEqual({
+      conflict: true,
+      intent: "cancelStale",
+      reason: "phase",
+    });
     expect((await workerRouteState.repo!.getJob(job.id))!.status).toBe(
       "grabbed",
     );
@@ -10796,9 +10856,13 @@ describe("/requester/jobs/:jobId：取消确认块的阶段核对（#784 审查�
         { intent: "cancel", cancelPrice: "12000" },
         { Cookie: cookie },
       ),
-    )) as { data: { conflict: boolean; intent?: string }; init: ResponseInit };
+    )) as {
+      data: { conflict: boolean; intent?: string; reason?: string };
+      init: ResponseInit;
+    };
     expect(stale.init.status).toBe(409);
     expect(stale.data.intent).toBe("cancelStale");
+    expect(stale.data.reason).toBe("price");
     expect(await workerRouteState.repo!.getJob(job.id)).toMatchObject({
       status: "open",
       price: 8000,
@@ -10887,9 +10951,11 @@ describe("/requester/jobs/:jobId：取消确认块的阶段核对（#784 审查�
           { intent: "cancel", cancelPrice: bad },
           { Cookie: cookie },
         ),
-      )) as { data: { intent?: string }; init: ResponseInit };
+      )) as { data: { intent?: string; reason?: string }; init: ResponseInit };
       expect(stale.init.status).toBe(409);
       expect(stale.data.intent).toBe("cancelStale");
+      // 带的是 cancelPrice：落败原因是价格变化（#3324）。
+      expect(stale.data.reason).toBe("price");
       expect((await workerRouteState.repo!.getJob(job.id))!.status).toBe(
         "open",
       );
@@ -10912,22 +10978,25 @@ describe("/requester/jobs/:jobId：取消确认块的阶段核对（#784 审查�
 });
 
 describe("/requester/jobs/:jobId action：取消在并发中落败（CAN-024、PCH-018）", () => {
-  // 两个用例共用的断言组：落败方拿到 409 cancelStale，Job 是并发方写入
-  // 的值，账本条数只多并发方自己的分录（expectedLedgerAfter），网关
-  // 退款没被落败的取消调过（Core 抛错时账本未写、网关未调用）。
+  // 两个用例共用的断言组：落败方拿到 409 cancelStale（reason 标落败原因，
+  // #3324：只有价格变化才是 "price"），Job 是并发方写入的值，账本条数
+  // 只多并发方自己的分录（expectedLedgerAfter），网关退款没被落败的
+  // 取消调过（Core 抛错时账本未写、网关未调用）。
   async function expectCancelStale(
     action: () => Promise<unknown>,
     jobId: string,
     expectedLedgerAfter: number,
     refundSpy: ReturnType<typeof vi.spyOn>,
+    expectedReason: "phase" | "price",
   ) {
     const result = (await action()) as {
-      data: { conflict: boolean; intent?: string };
+      data: { conflict: boolean; intent?: string; reason?: string };
       init: ResponseInit;
     };
     expect(result.init.status).toBe(409);
     expect(result.data.conflict).toBe(true);
     expect(result.data.intent).toBe("cancelStale");
+    expect(result.data.reason).toBe(expectedReason);
     expect(JSON.stringify(result)).not.toContain("concurrent");
     const latest = await workerRouteState.repo!.getJob(jobId)!;
     expect(latest).toBeDefined();
@@ -10972,6 +11041,8 @@ describe("/requester/jobs/:jobId action：取消在并发中落败（CAN-024、P
         job.id,
         ledgerBefore,
         refundSpy,
+        // 重新放出先赢：阶段变了，按阶段文案（#3324）。
+        "phase",
       );
       // Job 是并发方「重新放出」写的 open、价格不变。
       expect(latest.status).toBe("open");
@@ -11015,6 +11086,8 @@ describe("/requester/jobs/:jobId action：取消在并发中落败（CAN-024、P
         job.id,
         ledgerBefore + 2,
         refundSpy,
+        // 阶段没变、只有价格变：价格落败用专用文案（#3203、#3324）。
+        "price",
       );
       // 价格是并发降价写的 100.00；新增的两条分录是并发降价自己的
       // 退款（Secured Amount 20.00 + Service Fee 差额），没有取消退款。
