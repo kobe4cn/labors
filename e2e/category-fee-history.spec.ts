@@ -238,6 +238,16 @@ test.describe.serial("Category 费率修改记录（#3054）", () => {
     await expect(finance.locator('input[name="feePercent"]')).toHaveCount(0);
     await expect(finance.locator('input[name="feeFixed"]')).toHaveCount(0);
 
+    // 普通运营打开同一页：服务费只读区显示「Not charged」整句（不拼
+    // 0% + NZ$0.00），没有服务费单选。exact 匹配，避开支付手续费只读区
+    // 的「Not charged (covered by the platform)」。
+    await general.goto("/operator/jobs");
+    await openCategoryEdit(general);
+    await expect(
+      general.getByText("Not charged", { exact: true }),
+    ).toBeVisible();
+    await expect(general.locator('input[name="feeMode"]')).toHaveCount(0);
+
     // 切回「跟随全局」保存 → 重开回显「跟随全局」（此时费率输入框也不
     // 在，跟随全局同样不渲染输入框）。
     await finance.locator('input[name="feeMode"][value="global"]').check();
