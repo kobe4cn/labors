@@ -9,7 +9,8 @@
 // scenario 自建（seed 的 Demo Organization 只有 admin，没有普通成员）。
 // 标题整套 e2e 唯一（带 3430）：通知文案里带标题，按完整文案计数才只
 // 命中本单。member 不登录，两人各收到一条用查库断言（写法同 main-flow
-// 的 notifications 查询）。
+// 的 notifications 查询）。另建一名不经办的普通成员（OTHER），断言
+// 收不到（收件人不是全员）。号段 +6421000430x（取自票号）本文件独占。
 import { expect, test, type Page } from "@playwright/test";
 
 import { PRESET_CATEGORIES, snapshotOf } from "../app/core/category";
@@ -26,6 +27,7 @@ import { login, loginSoon } from "./support/login";
 
 const ADMIN_PHONE = "+64210004301";
 const MEMBER_PHONE = "+64210004302";
+const OTHER_PHONE = "+64210004303";
 
 const FAILED_TITLE = "E2E 3430 org payment failed job";
 const REFUND_TITLE = "E2E 3430 org refund job";
@@ -38,6 +40,7 @@ const refundNoticeText = `Refund for job "${REFUND_TITLE}" has been issued to yo
 
 let admin: User;
 let member: User;
+let other: User;
 let orgId: string;
 
 test.beforeAll(async () => {
@@ -58,7 +61,15 @@ test.beforeAll(async () => {
       displayName: "E2E 3430 Org Member",
     });
   }
+  if ((await repo.getUserByPhone(OTHER_PHONE)) === undefined) {
+    await repo.createUser({
+      phone: OTHER_PHONE,
+      role: "requester",
+      displayName: "E2E 3430 Org Other Member",
+    });
+  }
   admin = (await repo.getUserByPhone(ADMIN_PHONE))!;
+  other = (await repo.getUserByPhone(OTHER_PHONE))!;
   member = (await repo.getUserByPhone(MEMBER_PHONE))!;
   const NZBN = "9429039993430";
   const existing = await pool.query<{ id: string }>(
@@ -77,29 +88,26 @@ test.beforeAll(async () => {
         admin.id,
       )
     ).id;
-  if (
-    (await repo.getOrganizationMember(orgId, member.id)) === undefined
-  ) {
-    await repo.addOrganizationMember({
-      orgId,
-      userId: member.id,
-      role: "member",
-    });
+  for (const u of [member, other]) {
+    if ((await repo.getOrganizationMember(orgId, u.id)) === undefined) {
+      await repo.addOrganizationMember({ orgId, userId: u.id, role: "member" });
+    }
   }
 });
 
-/** user_id + kind + jobId 恰好一条站内通知（#3430 验收第 3 条）。 */
+/** user_id + kind + jobId 的站内通知恰好 expected 条（#3430 验收第 3 条）。 */
 async function expectSingleNotice(
   userId: string,
   kind: string,
   jobId: string,
+  expected = 1,
 ): Promise<void> {
   const { rows } = await pool.query<{ n: number }>(
     `select count(*)::int as n from notifications
        where user_id = $1 and kind = $2 and params->>'jobId' = $3`,
     [userId, kind, jobId],
   );
-  expect(rows[0]?.n, `${kind} notice for user ${userId}`).toBe(1);
+  expect(rows[0]?.n, `${kind} notice for user ${userId}`).toBe(expected);
 }
 
 /** Org Admin 登录，点顶栏铃铛进通知页（名字带未读数，用前缀正则定位）。 */
@@ -151,11 +159,13 @@ test("企业成员的单付款失败：Org Admin 从铃铛进通知页看到恰�
   // 两人各恰好一条（先查库，点开前收件已落地）。
   await expectSingleNotice(member.id, "jobPaymentFailed", job.id);
   await expectSingleNotice(admin.id, "jobPaymentFailed", job.id);
+  await expectSingleNotice(other.id, "jobPaymentFailed", job.id, 0);
 
   // Admin：铃铛 → 通知页，恰好一条完整「付款失败」文案，点开进详情。
   await openNotificationsViaBell(page);
   const notice = page.getByRole("button", { name: failedNoticeText });
   await expect(notice).toHaveCount(1);
+  await expect(notice).not.toContainText("$");
   await notice.click();
   await expect(page).toHaveURL(`/requester/jobs/${job.id}`);
   // h1 里标题和状态签连在一起（PageHeader），accessible name 不止标题
@@ -181,6 +191,7 @@ test("企业成员的单取消退款：Org Admin 的通知页恰好一条「已�
 
   await expectSingleNotice(member.id, "jobRefunded", job.id);
   await expectSingleNotice(admin.id, "jobRefunded", job.id);
+  await expectSingleNotice(other.id, "jobRefunded", job.id, 0);
 
   // Admin 第二次登录：发码 60 秒限频，撞上就等出窗口重试（loginSoon）。
   await loginSoon(page, ADMIN_PHONE, "/");
