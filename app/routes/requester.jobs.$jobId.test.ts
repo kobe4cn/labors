@@ -6126,7 +6126,10 @@ describe("/requester/jobs/:jobId loader：改价 / 取消数据（#394）", () =
   async function expireByRule(job: Job) {
     const current = await workerRouteState.repo!.getJob(job.id);
     expect(current?.status).toBe("open");
-    await jobExpiryRule({ repo: workerRouteState.repo! })(job.timeWindow.start);
+    await jobExpiryRule({
+      repo: workerRouteState.repo!,
+      notifier: new FakeNotifier(),
+    })(job.timeWindow.start);
   }
 
   it("过期（没人抢、到点过期）：refund 下发账本里的 Job 价格与整笔退掉的 Service Fee（#1574）", async () => {
@@ -7407,7 +7410,10 @@ describe("/requester/jobs/:jobId：重新放出后的工人卡片与聊天入口
     // 过期规则只处理 open 的 Job：重新放出的单到（可能延长后的）窗口
     // 结束仍没人 Grab 就过期（#2556）。A1（withdrawn + noShowAt）原样
     // 留着，但它不该再把详情页拉回「工人已退出」。
-    await jobExpiryRule({ repo: workerRouteState.repo! })(
+    await jobExpiryRule({
+      repo: workerRouteState.repo!,
+      notifier: new FakeNotifier(),
+    })(
       (await workerRouteState.repo!.getJob(job.id))!.timeWindow.end,
     );
     expect((await workerRouteState.repo!.getJob(job.id))!.status).toBe(

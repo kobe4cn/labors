@@ -30,6 +30,11 @@ export type NotificationEvent =
   // 事件的 No-show 自动取消规则由 #2828 的下一片接上，本票只做存储、
   // 文案与跳转。
   | { kind: "jobNoShowAutoCancelled"; jobId: string }
+  // 工单无人抢单过期（#3313）：发给 Requester，只带 jobId，金额不进
+  // 事件（#27 的红线，金额与状态在 Job 详情页看）。发出事件的 Job 过期
+  // 规则在本票接上；网关退款到账时另发 jobRefunded（说「退款已到账」，
+  // 与本条内容不重复）。
+  | { kind: "jobExpiredUnclaimed"; jobId: string }
   // Guarantee 线下转账已退款（#3195，#3056 拆 2/6 之二）：发给
   // Requester，只带 jobId，退款金额与银行流水号不进事件（#27 的红线，
   // 金额与状态在 Job 详情页看）。发出事件的登记命令由 #3196 接上，
@@ -286,6 +291,14 @@ export function pickNotificationEvent(
       // 新 kind（#2897）：与 jobRefunded 同形（只带 jobId），走
       // requireString 做写入侧校验；assignmentId 等多余字段丢弃、不落库
       // （#27 的红线）。
+      return {
+        kind: event.kind,
+        jobId: requireString(event.kind, "jobId", event.jobId),
+      };
+    case "jobExpiredUnclaimed":
+      // 新 kind（#3313）：与 jobRefunded 同形（只带 jobId），走
+      // requireString 做写入侧校验；金额等多余字段丢弃、不落库（#27
+      // 的红线）。
       return {
         kind: event.kind,
         jobId: requireString(event.kind, "jobId", event.jobId),

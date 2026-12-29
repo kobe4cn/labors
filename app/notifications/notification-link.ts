@@ -156,6 +156,11 @@ export function notificationHref(
       // No-show 自动取消（#2897）只发给 Requester：跳到 Job 详情页看
       // 取消状态与退款进度；Worker 收不到，保底回本页。
       return role === "requester" ? `/requester/jobs/${event.jobId}` : null;
+    case "jobExpiredUnclaimed":
+      // 无人抢单过期（#3313）只发给 Requester：跳发布页按这张单预填
+      // （详情页「重新发布」按钮的同一个地址），文案里的「重新发单」
+      // 入口就是它；Worker 收不到，保底回本页。
+      return role === "requester" ? `/requester/jobs/new?from=${event.jobId}` : null;
     case "jobRefundedOffline":
       // Guarantee 线下转账已退款（#3195）只发给 Requester：跳到 Job
       // 详情页看退款金额与状态；Worker 收不到，保底回本页。
@@ -241,6 +246,9 @@ export function notificationTextKey(event: NotificationEvent): MessageKey {
     case "jobNoShowAutoCancelled":
       // No-show 自动取消（#2897）。
       return "notifications.event.jobNoShowAutoCancelled";
+    case "jobExpiredUnclaimed":
+      // 无人抢单过期（#3313）。
+      return "notifications.event.jobExpiredUnclaimed";
     case "jobRefundedOffline":
       // Guarantee 线下转账已退款（#3195）。
       return "notifications.event.jobRefundedOffline";

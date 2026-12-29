@@ -90,7 +90,9 @@ async function setup(options: {
     // 过期规则在前：同一轮里到 Time Window 的 Job 先 expired，推送规则
     // 只认 open（真实接线顺序归 #826，这里只验证规则对非 open 不推）。
     dueRules: [
-      jobExpiryRule({ repo }),
+      // 过期通知（#3313）本文件不断言，单独给一个实例，不混进
+      // marketplace 渠道与推送渠道的断言里。
+      jobExpiryRule({ repo, notifier: new FakeNotifier() }),
       newJobPushRule({
         repo,
         notifier: new SmsNotifier({

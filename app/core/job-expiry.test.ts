@@ -34,6 +34,8 @@ function assert(condition: boolean): asserts condition {
 async function setup(options?: { zeroPaymentFee?: boolean }) {
   const clock = new FakeClock(NOW);
   const repo = new InMemoryRepository();
+  // 过期规则与 marketplace 共用同一个通知出口：断言直接看它（#3313）
+  const notifier = new FakeNotifier();
   if (options?.zeroPaymentFee !== false) {
     await useZeroPaymentFee(repo);
   }
@@ -41,12 +43,19 @@ async function setup(options?: { zeroPaymentFee?: boolean }) {
     clock,
     repo,
     payments: new FakePaymentGateway(),
-    notifier: new FakeNotifier(),
+    notifier,
     photos: new InMemoryPhotoStore(),
     sms: new FakeSmsSender(),
-    dueRules: [jobExpiryRule({ repo })],
+    dueRules: [jobExpiryRule({ repo, notifier })],
   }));
-  return { clock, repo, marketplace };
+  return { clock, repo, marketplace, notifier };
+}
+
+/** 过期通知按 kind 过滤（夹具的其他命令也会写通知）。 */
+function expiredUnclaimedNotifications(notifier: FakeNotifier) {
+  return notifier.items
+    .filter((n) => n.event.kind === "jobExpiredUnclaimed")
+    .map((n) => ({ userId: n.userId, event: n.event }));
 }
 
 function publishInput(requesterId: string): PublishJobInput {
@@ -169,7 +178,7 @@ describe("jobExpiryRule（advanceToNow 注入 dueRules）", () => {
   });
 
   it("已 Grab 的 Job 不动", async () => {
-    const { clock, repo, marketplace } = await setup();
+    const { clock, repo, marketplace, notifier } = await setup();
     // publishInput 发到 plumbing：预置要求 plumber（#717），先给 w1 造一张
     // 有效的（费率算式见上面 publishInput 的注释，不换 Category）。
     await repo.createWorkerCredential({
@@ -192,6 +201,8 @@ describe("jobExpiryRule（advanceToNow 注入 dueRules）", () => {
 
     expect((await marketplace.getJob(job.id))?.status).toBe("grabbed");
     expect(await marketplace.getLedger()).toHaveLength(2);
+    // 被 Grab 抢先：没过期就不发 jobExpiredUnclaimed（#3313）
+    expect(expiredUnclaimedNotifications(notifier)).toEqual([]);
   });
 
   it("#777 决定 A：开始前 Abandonment 回到 open 的 Job 到点过期：Service Fee 随 Job 价格照退、Worker 与平台都不留钱", async () => {
@@ -302,6 +313,52 @@ describe("jobExpiryRule（advanceToNow 注入 dueRules）", () => {
 
     expect((await marketplace.getJob(job.id))?.status).toBe("expired");
     expect(await marketplace.getLedger()).toHaveLength(4);
+  });
+
+  it("过期成功后恰好一条 jobExpiredUnclaimed 给 Requester、同一轮没有 jobRefunded；再跑一轮不重发（#3313）", async () => {
+    const { clock, marketplace, notifier } = await setup();
+    const job = await marketplace.publishJob(publishInput("r1"));
+
+    clock.set(START);
+    await marketplace.advanceToNow();
+
+    expect((await marketplace.getJob(job.id))?.status).toBe("expired");
+    // 逐条断言完整事件：收件人是 Requester 本人、只带 jobId（#27 红线，
+    // 金额不进事件）。过期通知是新 kind，普通 jobRefunded 由退款派发
+    // 规则发（网关到账时）——过期规则同一轮内不发 jobRefunded。
+    expect(expiredUnclaimedNotifications(notifier)).toEqual([
+      { userId: "r1", event: { kind: "jobExpiredUnclaimed", jobId: job.id } },
+    ]);
+    expect(
+      notifier.items.filter((n) => n.event.kind === "jobRefunded"),
+    ).toEqual([]);
+
+    // 重复推进：过期只发生一次，通知不重发。
+    clock.advance(3_600_000);
+    await marketplace.advanceToNow();
+    expect(expiredUnclaimedNotifications(notifier)).toHaveLength(1);
+  });
+
+  it("publish 抛错不影响已完成的过期与退款，日志只写 kind、jobId 与错误名（#3313）", async () => {
+    const { clock, repo, marketplace, notifier } = await setup();
+    const job = await marketplace.publishJob(publishInput("r1"));
+
+    const error = vi.spyOn(console, "error").mockImplementation(() => {});
+    vi.spyOn(notifier, "publish").mockRejectedValue(new TypeError("boom"));
+
+    clock.set(START);
+    await marketplace.advanceToNow();
+
+    // 过期与账本退款分录照常落地，通知失败只记日志
+    expect((await marketplace.getJob(job.id))?.status).toBe("expired");
+    expect(
+      (await marketplace.getLedger()).filter((entry) => entry.jobId === job.id),
+    ).toHaveLength(4);
+    expect(error).toHaveBeenCalledWith(
+      `notification jobExpiredUnclaimed ${job.id}: TypeError`,
+    );
+    expect(error.mock.calls.flat().join(" ")).not.toContain("boom");
+    error.mockRestore();
   });
 
   it("过期的 Job 不再出现在 listOpenJobs", async () => {
@@ -435,6 +492,10 @@ describe("jobExpiryRule：重新放出的 Job（#2556）", () => {
     expect(after.get("FEE")).toBe(0);
     expect(after.get("REQUESTER:r1")).toBe(0);
     expect([...after.values()].reduce((sum, amount) => sum + amount, 0)).toBe(0);
+    // 重新放出的单到（延长后的）窗口结束仍没人抢，同样发新通知（#3313）
+    expect(expiredUnclaimedNotifications(ctx.notifier)).toEqual([
+      { userId: "r1", event: { kind: "jobExpiredUnclaimed", jobId: job.id } },
+    ]);
   });
 
   it("连推两次只退一次", async () => {
