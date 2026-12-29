@@ -106,7 +106,10 @@ function ruleToFormValues(
     days: [...rule.days].sort().map(String),
     startTime: rule.startTime,
     endTime: rule.endTime,
-    dailyCap: String(rule.dailyCap),
+    // 实际生效值取规则与平台上限的较小者（与 autoGrabLimitReached 的
+    // Math.min 口径一致，ADR 0014）：Operator 事后调严平台上限时，输入
+    // 框显示的就是生效值，工人改别的字段保存也不会撞 aboveCap（#3310）。
+    dailyCap: String(Math.min(rule.dailyCap, config.dailyCap)),
     minIntervalMinutes: String(rule.minIntervalMinutes),
   };
 }
@@ -191,6 +194,12 @@ export async function loader({ request }: Route.LoaderArgs) {
       name: categoryDisplayName(lang, categoryById.get(id) ?? { id }),
     })),
     values: ruleToFormValues(rule, config),
+    // 库里规则的上限高于平台当前值时，把工人原设置也下发（帮助文字标注
+    // 「原设置现按平台上限生效」用）；没存过或没超出为 null（#3310）。
+    dailyCapClamped:
+      rule !== undefined && rule.dailyCap > config.dailyCap
+        ? rule.dailyCap
+        : null,
     weekly: summarizeWeekly(
       availability?.weekly ?? [],
       (day) => dayLabels.get(day) ?? String(day),
@@ -293,6 +302,7 @@ export default function WorkerAutoGrabPage() {
     saved,
     categories,
     values: loaderValues,
+    dailyCapClamped,
     weekly,
     config,
     serviceArea,
@@ -317,7 +327,18 @@ export default function WorkerAutoGrabPage() {
     actionData?.errors ?? {};
   const errorFor = (field: AutoGrabRuleField): string | undefined => {
     const code = errors[field];
-    return code === undefined ? undefined : t(lang, `worker.autoGrab.error.${code}`);
+    if (code === undefined) {
+      return undefined;
+    }
+    // dailyCap 的 outOfRange（0 与负整数）改用专门文案：直接写「1 到平台
+    // 上限」，比通用 outOfRange 更有指向（#3310）。
+    if (field === "dailyCap" && code === "outOfRange") {
+      return fillTemplate(
+        t(lang, "worker.autoGrab.error.dailyCapOutOfRange"),
+        { cap: String(config.dailyCap) },
+      );
+    }
+    return t(lang, `worker.autoGrab.error.${code}`);
   };
   const submitting =
     navigation.state === "submitting" && navigation.formMethod === "POST";
@@ -670,9 +691,20 @@ export default function WorkerAutoGrabPage() {
           <div className="grid gap-4 sm:grid-cols-2">
             <Field
               label={t(lang, "worker.autoGrab.field.dailyCap")}
-              help={fillTemplate(t(lang, "worker.autoGrab.field.dailyCapHelp"), {
-                cap: String(config.dailyCap),
-              })}
+              help={
+                dailyCapClamped !== null
+                  ? fillTemplate(
+                      t(lang, "worker.autoGrab.field.dailyCapClamped"),
+                      {
+                        cap: String(config.dailyCap),
+                        saved: String(dailyCapClamped),
+                      },
+                    )
+                  : fillTemplate(
+                      t(lang, "worker.autoGrab.field.dailyCapHelp"),
+                      { cap: String(config.dailyCap) },
+                    )
+              }
               error={errorFor("dailyCap")}
             >
               {(control) => (
