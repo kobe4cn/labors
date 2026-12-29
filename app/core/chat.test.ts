@@ -472,6 +472,13 @@ describe("validateChatBody（验收标准逐行）", () => {
     expect(() => validateChatBody("\udfff")).toThrow(/surrogate/);
     // 完整的 emoji 是配对代理项，不是孤立的，应接受
     expect(validateChatBody("好的😀")).toBe("好的😀");
+    // 毛利语长音字母（ā ē ī ō ū）是普通 BMP 字符，照常通过（#3321）
+    expect(validateChatBody("Kia ora, ā ē ī ō ū")).toBe("Kia ora, ā ē ī ō ū");
+  });
+
+  it("含 U+FFFD 替换字符被拒（表单编码 / 解码已把孤立代理项、非法 UTF-8 换成它）", () => {
+    expect(() => validateChatBody("hi\ufffd")).toThrow(/replacement/);
+    expect(() => validateChatBody("\ufffd")).toThrow(/replacement/);
   });
 
   it("LF 接受", () => {

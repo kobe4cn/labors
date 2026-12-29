@@ -220,6 +220,11 @@ const IV_STATUS_WORKER_PHONE = "+642100025410";
 const IV_GRAB_WORKER_PHONE = "+642100025190";
 // #2542 身份核验提交表单的专用号：现建的 Worker，没有任何核验记录。
 const IV_SUBMIT_WORKER_PHONE = "+642100025420";
+// #3321 身份照片按魔数判定的专用号：未提交的 Worker 与读照片的 Operator。
+const IV_MAGIC_WORKER_PHONE = "+642100033210";
+const IV_MAGIC_OPERATOR_PHONE = "+642100033211";
+// #3321 带待批准 Variation 放弃的专用 Worker（放弃扣分，不动 worker-1）。
+const ABANDON_VARIATION_WORKER_PHONE = "+642100033212";
 // #2520 抢单列表未核验横幅的专用号：未核验 Worker（rawRepo 现建，没有核验
 // 记录）与已核验 Worker（repo 现建，自动附 verified 记录，同种子 worker-1
 // 的 ensureSeedVerified；不复用 worker-1，避开它的 60 秒发码限频）。
@@ -10479,6 +10484,51 @@ test.describe.serial("主链路", () => {
     ).toBeVisible();
   });
 
+  // 聊天拒绝非法字符（#3321 浏览器验收沉淀）：浏览器把孤立代理项编码成
+  // U+FFFD 再提交，服务端看到的就是替换字符；两种输入都 400、字段下出现
+  // 现有的 chat.error.body 文案、不落库（这张单的消息数不变）。被拒的
+  // 消息不写库也不发通知，不影响下一用例「未读恰好是 1」的断言。
+  test("worker-1 聊天页：含孤立代理项或 U+FFFD 的消息被拒、不落库（#3321）", async () => {
+    const page = workerPage!;
+    const countMessages = async () =>
+      Number(
+        (
+          await pool.query<{ n: string }>(
+            "select count(*) as n from chat_messages where assignment_id = $1",
+            [assignmentId],
+          )
+        ).rows[0].n,
+      );
+    const before = await countMessages();
+    await page.goto(`/assignments/${assignmentId}/chat`);
+    const body = page.getByPlaceholder("Type a message");
+
+    for (const text of ["hi \uD800 lone", "price � ok"]) {
+      // fill 不接受孤立代理项，直接写 textarea 的 value（React 受控输入要
+      // 走原生 setter + input 事件）。
+      await body.evaluate((element: HTMLTextAreaElement, value: string) => {
+        const setter = Object.getOwnPropertyDescriptor(
+          HTMLTextAreaElement.prototype,
+          "value",
+        )!.set!;
+        setter.call(element, value);
+        element.dispatchEvent(new Event("input", { bubbles: true }));
+      }, text);
+      const response = page.waitForResponse(
+        (r) =>
+          r.request().method() === "POST" &&
+          new URL(r.url()).pathname.startsWith(`/assignments/${assignmentId}/chat`),
+      );
+      await page.getByRole("button", { name: "Send" }).click();
+      expect((await response).status()).toBe(400);
+      await expect(
+        page.getByText("Enter a message of 1 to 2000 characters."),
+      ).toBeVisible();
+      await expect(body).toHaveAttribute("aria-invalid", "true");
+    }
+    expect(await countMessages()).toBe(before);
+  });
+
   // 入口（#1529；#1530 聊天入口 3/3 的全程点击）：Requester 不再直接输
   // 聊天页网址，从 Job 详情页的「Chat」链接点进去（详情页有未放弃的
   // Assignment 时才出现，#1529），回复后照旧点「Back to details」回详情。
@@ -14823,6 +14873,59 @@ test.describe.serial("主链路", () => {
     await expect(
       inProgress.locator(`a[href="/worker/assignments/${withdrawAssignment.id}"]`),
     ).toHaveCount(0);
+  });
+
+  // 放弃时待批准 Variation 改 rejected（#3321 浏览器验收沉淀）：现建 Worker
+  //（放弃会扣 Reliability，不动 worker-1 的分数，下一用例要断言 95）夹具
+  // 抢单签到（签到把窗口挪到 1 小时内，仍在开始前）、提出 Variation；UI 上
+  // 看到待批准卡片后点「放弃这单」确认。放弃后列表卡片 Withdrawn；库里
+  // 最后一条 Variation 是 rejected、带 respondedAt，Job 回 open。
+  test("Worker 带待批准 Variation 放弃：Variation 改为 rejected、Job 回 open（#3321）", async ({
+    browser,
+  }) => {
+    const worker = await repo.createUser({
+      phone: ABANDON_VARIATION_WORKER_PHONE,
+      role: "worker",
+    });
+    const job = await publishE2eJob("requester-1", "E2E abandon pending variation job");
+    const assignment = await grabAndCheckIn(worker.id, job.id);
+    await proposeVariation(worker.id, assignment.id, {
+      amount: 3000,
+      note: "Extra green waste trailer load.",
+    });
+
+    const context = await browser.newContext({
+      baseURL: process.env.E2E_BASE_URL,
+    });
+    const page = await context.newPage();
+    try {
+      await login(page, ABANDON_VARIATION_WORKER_PHONE, `/worker/assignments/${assignment.id}`);
+      await expect(
+        page.getByRole("heading", { name: "Variation awaiting approval" }),
+      ).toBeVisible();
+
+      await page.getByRole("button", { name: "Abandon this assignment" }).click();
+      const dialog = page.getByRole("dialog");
+      await expect(dialog).toBeVisible();
+      await dialog.getByRole("button", { name: "Abandon this assignment" }).click();
+      await expect(page).toHaveURL(/\/worker\/assignments\?abandoned=1$/);
+      await expect(page.getByText("Assignment abandoned.")).toBeVisible();
+
+      // 列表卡片 Withdrawn。不再开旧详情页：现建 Worker 没有 Service Area，
+      // 放弃后 Job 回 open、不再是本单 Worker 例外，getJob 按不可见 404
+      //（与 #3321 无关的既有可见性口径）。
+      const card = page.locator(`a[href="/worker/assignments/${assignment.id}"]`);
+      await expect(card.getByText("Withdrawn", { exact: true })).toBeVisible();
+
+      const stored = await repo.getAssignment(assignment.id);
+      expect(stored?.status).toBe("withdrawn");
+      const last = stored?.variations.at(-1);
+      expect(last?.status).toBe("rejected");
+      expect(last?.respondedAt).toBeInstanceOf(Date);
+      expect((await repo.getJob(job.id))?.status).toBe("open");
+    } finally {
+      await context.close();
+    }
   });
 
   // Worker 放弃这单（#631 6/9，票面 Browser check 的主链路版）：夹具发布
@@ -30658,6 +30761,81 @@ test.describe.serial("主链路", () => {
       await expect(page.getByText("新西兰驾照")).toBeVisible();
       await expect(page.locator("img")).toHaveCount(0);
       await expect(page.locator('a[href*="/photos"]')).toHaveCount(0);
+    } finally {
+      await context.close();
+    }
+  });
+
+  // 身份核验照片按魔数判定（#3321 浏览器验收沉淀）：未提交的 Worker 三张
+  // 照片都传「声明 image/jpeg、内容是 HTML」的文件——400、三个照片字段都报
+  // 「Choose an image file.」、状态仍是未提交、库里没有记录；再传真 PNG
+  // 但声明成 image/jpeg——提交成功变「待审核」，照片按嗅探的 image/png 存
+  //（Operator 读 /photos/:ref 回 image/png）。
+  test("身份核验照片按字节魔数判定：伪造 MIME 的 HTML 被拒，真 PNG 声明成 JPEG 照常提交并存 image/png（#3321）", async ({
+    browser,
+  }) => {
+    // rawRepo：没有任何核验记录的 Worker（repo 会自动附 verified）。
+    const worker = await rawRepo.createUser({
+      phone: IV_MAGIC_WORKER_PHONE,
+      role: "worker",
+    });
+    const context = await browser.newContext({ baseURL: process.env.E2E_BASE_URL });
+    try {
+      const page = await context.newPage();
+      await login(page, IV_MAGIC_WORKER_PHONE, "/worker/identity");
+      await expect(page.getByTestId("identity-status")).toHaveText("Not submitted");
+
+      const fillForm = async (file: { name: string; mimeType: string; buffer: Buffer }) => {
+        await page.getByLabel("Document type").selectOption("nz_driver_licence");
+        await page
+          .getByLabel("ID expiry date")
+          .fill(`${new Date().getFullYear() + 3}-06-30`);
+        await page.getByLabel("Citizen of New Zealand or Australia").check();
+        for (const name of ["workRightsProof", "idPhoto", "selfie"]) {
+          await page
+            .locator(`input[name="${name}"]`)
+            .setInputFiles({ ...file, name: `${name}.jpg` });
+        }
+      };
+
+      await fillForm({
+        name: "fake.jpg",
+        mimeType: "image/jpeg",
+        buffer: Buffer.from("<html><body>not an image</body></html>"),
+      });
+      const rejected = page.waitForResponse(
+        (r) =>
+          r.request().method() === "POST" &&
+          new URL(r.url()).pathname.startsWith("/worker/identity"),
+      );
+      await page.getByRole("button", { name: "Submit for review" }).click();
+      expect((await rejected).status()).toBe(400);
+      await expect(page.getByText("Choose an image file.")).toHaveCount(3);
+      await expect(page.getByTestId("identity-status")).toHaveText("Not submitted");
+      const store = new PostgresIdentityVerificationStore(pool);
+      expect(await store.latestFor(worker.id)).toBeUndefined();
+
+      await fillForm({ ...PLACEHOLDER_PHOTO, mimeType: "image/jpeg" });
+      await page.getByRole("button", { name: "Submit for review" }).click();
+      await expect(page).toHaveURL(/\/worker\/identity\?submitted=1$/);
+      await expect(page.getByTestId("identity-status")).toHaveText("Under review");
+
+      const latest = await store.latestFor(worker.id);
+      expect(latest).toBeDefined();
+      await repo.createUser({
+        phone: IV_MAGIC_OPERATOR_PHONE,
+        role: "operator",
+        operatorPermission: "general",
+      });
+      const operatorContext = await browser.newContext({
+        baseURL: process.env.E2E_BASE_URL,
+      });
+      const operator = await operatorContext.newPage();
+      await login(operator, IV_MAGIC_OPERATOR_PHONE, "/operator/jobs");
+      const photo = await operator.request.get(`/photos/${latest!.idPhotoRef}`);
+      expect(photo.status()).toBe(200);
+      expect(photo.headers()["content-type"]).toBe("image/png");
+      await operatorContext.close();
     } finally {
       await context.close();
     }

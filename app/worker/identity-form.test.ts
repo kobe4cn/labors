@@ -10,7 +10,22 @@ import { parseIdentityForm } from "./identity-form";
 
 const NOW = new Date("2026-12-11T05:00:00Z"); // NZ 2026-12-11
 
-function jpg(bytes: Uint8Array<ArrayBuffer> = new Uint8Array([1, 2, 3]), name = "a.jpg"): File {
+// 带真魔数的字节（#3321：照片按魔数判定，不看声明的 MIME）。
+const JPEG_MAGIC = [0xff, 0xd8, 0xff, 0xe0];
+const PNG_MAGIC = [0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a];
+const ID_BYTES = new Uint8Array([...JPEG_MAGIC, 1, 2, 3]);
+const PROOF_BYTES = new Uint8Array([...JPEG_MAGIC, 6, 7]);
+const SELFIE_BYTES = new Uint8Array([...PNG_MAGIC, 4, 5]);
+const HTML_BYTES = new TextEncoder().encode("<html><script>alert(1)</script></html>");
+
+/** 指定大小、开头是 JPEG 魔数的字节（大小边界用例）。 */
+function jpegOfSize(size: number): Uint8Array<ArrayBuffer> {
+  const bytes = new Uint8Array(size);
+  bytes.set(JPEG_MAGIC);
+  return bytes;
+}
+
+function jpg(bytes: Uint8Array<ArrayBuffer> = ID_BYTES, name = "a.jpg"): File {
   return new File([bytes], name, { type: "image/jpeg" });
 }
 
@@ -19,9 +34,9 @@ function validForm(overrides: Record<string, FormDataEntryValue | null> = {}): F
     documentType: "nz_driver_licence",
     expiresOn: "2030-05-01",
     workRightsType: "citizen",
-    workRightsProof: jpg(new Uint8Array([6, 7]), "proof.jpg"),
-    idPhoto: jpg(new Uint8Array([1, 2, 3])),
-    selfie: new File([new Uint8Array([4, 5])], "me.png", { type: "image/png" }),
+    workRightsProof: jpg(PROOF_BYTES, "proof.jpg"),
+    idPhoto: jpg(ID_BYTES),
+    selfie: new File([SELFIE_BYTES], "me.png", { type: "image/png" }),
     ...overrides,
   };
   const fd = new FormData();
@@ -41,9 +56,9 @@ describe("parseIdentityForm", () => {
         documentType: "nz_driver_licence",
         expiresOn: "2030-05-01",
         workRightsType: "citizen",
-        workRightsProof: { data: new Uint8Array([6, 7]), contentType: "image/jpeg" },
-        idPhoto: { data: new Uint8Array([1, 2, 3]), contentType: "image/jpeg" },
-        selfie: { data: new Uint8Array([4, 5]), contentType: "image/png" },
+        workRightsProof: { data: PROOF_BYTES, contentType: "image/jpeg" },
+        idPhoto: { data: ID_BYTES, contentType: "image/jpeg" },
+        selfie: { data: SELFIE_BYTES, contentType: "image/png" },
       },
     });
   });
@@ -71,14 +86,14 @@ describe("parseIdentityForm", () => {
   });
 
   it("照片过大（> MAX_PHOTO_BYTES）：photoTooLarge；正好上限可以通过", async () => {
-    const big = jpg(new Uint8Array(MAX_PHOTO_BYTES + 1));
+    const big = jpg(jpegOfSize(MAX_PHOTO_BYTES + 1));
     const tooLarge = await parseIdentityForm(validForm({ idPhoto: big, selfie: big }), NOW);
     expect(tooLarge).toEqual({
       ok: false,
       errors: { idPhoto: "photoTooLarge", selfie: "photoTooLarge" },
     });
 
-    const edge = jpg(new Uint8Array(MAX_PHOTO_BYTES));
+    const edge = jpg(jpegOfSize(MAX_PHOTO_BYTES));
     expect((await parseIdentityForm(validForm({ idPhoto: edge }), NOW)).ok).toBe(true);
   });
 
@@ -92,6 +107,56 @@ describe("parseIdentityForm", () => {
     const result = await parseIdentityForm(validForm({ idPhoto: file, selfie: file }), NOW);
 
     expect(result).toEqual({ ok: false, errors: { idPhoto: "notImage", selfie: "notImage" } });
+  });
+
+  it.each([
+    ["image/jpeg", "a.jpg"],
+    ["image/png", "a.png"],
+  ])("伪造 MIME（声明 %s、内容是 HTML 字节）：证件照、自拍、工作权利证明各报 notImage（#3321）", async (type, name) => {
+    const fake = () => new File([HTML_BYTES], name, { type });
+
+    const result = await parseIdentityForm(
+      validForm({ idPhoto: fake(), selfie: fake(), workRightsProof: fake() }),
+      NOW,
+    );
+
+    expect(result).toEqual({
+      ok: false,
+      errors: { idPhoto: "notImage", selfie: "notImage", workRightsProof: "notImage" },
+    });
+  });
+
+  it("声明 image/jpeg 但字节是 GIF（白名单外图片）：notImage", async () => {
+    const gif = new File([new TextEncoder().encode("GIF89a\u0001\u0000")], "a.jpg", { type: "image/jpeg" });
+
+    const result = await parseIdentityForm(validForm({ idPhoto: gif }), NOW);
+
+    expect(result).toEqual({ ok: false, errors: { idPhoto: "notImage" } });
+  });
+
+  it("真 PNG 声明成 image/jpeg：通过，contentType 按字节为 image/png（#3321）", async () => {
+    const result = await parseIdentityForm(
+      validForm({ idPhoto: new File([SELFIE_BYTES], "a.jpg", { type: "image/jpeg" }) }),
+      NOW,
+    );
+
+    expect(result.ok).toBe(true);
+    if (result.ok) {
+      expect(result.value.idPhoto).toEqual({ data: SELFIE_BYTES, contentType: "image/png" });
+    }
+  });
+
+  it("iPhone 的 HEIC（ftyp heic）不论声明什么 MIME 都通过，存 image/heic（#3321）", async () => {
+    const heic = new Uint8Array([0, 0, 0, 0x18, ...new TextEncoder().encode("ftypheic"), 0, 0, 0, 0]);
+    const result = await parseIdentityForm(
+      validForm({ selfie: new File([heic], "IMG_0001.HEIC", { type: "" }) }),
+      NOW,
+    );
+
+    expect(result.ok).toBe(true);
+    if (result.ok) {
+      expect(result.value.selfie).toEqual({ data: heic, contentType: "image/heic" });
+    }
   });
 
   it("证件类型与有效期非法：documentTypeInvalid、expiresOnInvalid", async () => {
@@ -262,7 +327,7 @@ describe("parseIdentityForm", () => {
     expect(result.ok).toBe(true);
     if (result.ok) {
       expect(result.value.workRightsProof).toEqual({
-        data: new Uint8Array([6, 7]),
+        data: PROOF_BYTES,
         contentType: "image/jpeg",
       });
     }
@@ -270,7 +335,7 @@ describe("parseIdentityForm", () => {
 
   it("证明过大 / 非图片：photoTooLarge / notImage（照证件照的校验）", async () => {
     const tooLarge = await parseIdentityForm(
-      validForm({ workRightsProof: jpg(new Uint8Array(MAX_PHOTO_BYTES + 1)) }),
+      validForm({ workRightsProof: jpg(jpegOfSize(MAX_PHOTO_BYTES + 1)) }),
       NOW,
     );
     expect(tooLarge).toEqual({ ok: false, errors: { workRightsProof: "photoTooLarge" } });

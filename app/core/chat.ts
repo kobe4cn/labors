@@ -151,6 +151,12 @@ export function validateChatBody(input: unknown): string {
       throw new Error("chat body must not contain lone surrogates");
     }
   }
+  // 走 HTTP 表单时上面那条看不到原字符：浏览器 / undici 的 FormData 编码时
+  // 已把孤立代理项换成 U+FFFD，服务端解码非法 UTF-8 也得到 U+FFFD，照常落库
+  // 就是乱码（#3321）。服务端分不出用户主动输入的 U+FFFD，一并拒绝。
+  if (text.includes("�")) {
+    throw new Error("chat body must not contain replacement characters");
+  }
   return text;
 }
 
