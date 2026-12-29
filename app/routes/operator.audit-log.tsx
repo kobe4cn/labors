@@ -399,8 +399,21 @@ export default function OperatorAuditLogPage() {
     },
     {
       key: "action",
-      header: t(lang, "operator.auditLog.column.action"),
-      render: (row) => row.actionLabel,
+      // 「动作」列单行（#3383）：过长截断，title 显示完整文案（写法同
+      // 范围列：内层 span nowrap + title 全文）。
+      header: (
+        <span className="whitespace-nowrap">
+          {t(lang, "operator.auditLog.column.action")}
+        </span>
+      ),
+      render: (row) => (
+        <span
+          className="block max-w-[240px] truncate whitespace-nowrap"
+          title={row.actionLabel}
+        >
+          {row.actionLabel}
+        </span>
+      ),
     },
     {
       key: "subject",

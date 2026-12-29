@@ -10494,13 +10494,13 @@ test.describe.serial("主链路", () => {
           href: `/requester/jobs/${missingJobId}`,
         },
         {
-          en: `The Worker abandoned job "${jobTitle}" after the Time Window started. The job has expired and will not reopen for grabbing.`,
-          zh: `工人在时间窗口开始后放弃了工单「${jobTitle}」，工单已过期，不会重新开放抢单。`,
+          en: `The Worker abandoned job "${jobTitle}" after the Time Window started. The job has expired and will not reopen for grabbing. The Job price will be refunded to your original payment method; the Service Fee is not refunded.`,
+          zh: `工人在时间窗口开始后放弃了工单「${jobTitle}」，工单已过期，不会重新开放抢单。工单价格将原路退回，平台服务费不退。`,
           href: `/requester/jobs/${jobId}`,
         },
         {
-          en: `The Worker abandoned job "${missingJobId}" after the Time Window started. The job has expired and will not reopen for grabbing.`,
-          zh: `工人在时间窗口开始后放弃了工单「${missingJobId}」，工单已过期，不会重新开放抢单。`,
+          en: `The Worker abandoned job "${missingJobId}" after the Time Window started. The job has expired and will not reopen for grabbing. The Job price will be refunded to your original payment method; the Service Fee is not refunded.`,
+          zh: `工人在时间窗口开始后放弃了工单「${missingJobId}」，工单已过期，不会重新开放抢单。工单价格将原路退回，平台服务费不退。`,
           href: `/requester/jobs/${missingJobId}`,
         },
       ];
@@ -12655,16 +12655,21 @@ test.describe.serial("主链路", () => {
     );
     const row = page.locator("tbody tr").filter({ hasText: "Locksmith" });
     await expect(row).toHaveCount(1);
-    await expect(row).toContainText(
-      "Follows global (currently 2.7% + NZ$0.30)",
-    );
+    // #3383 起单元格里只显示短文案「Global · …」，完整整句在 title。
+    await expect(row).toContainText("Global · 2.7% + NZ$0.30");
+    await expect(
+      row.getByTitle("Follows global (currently 2.7% + NZ$0.30)"),
+    ).toHaveCount(1);
     await switchLang(page, "zh-CN", "/operator/categories");
     await expect(
       page.locator("thead th").filter({ hasText: "支付手续费" }),
     ).toHaveCount(1);
     const zhRow = page.locator("tbody tr").filter({ hasText: "开锁 / 换锁" });
     await expect(zhRow).toHaveCount(1);
-    await expect(zhRow).toContainText("跟随全局（当前 2.7% + NZ$0.30）");
+    await expect(zhRow).toContainText("全局 · 2.7% + NZ$0.30");
+    await expect(
+      zhRow.getByTitle("跟随全局（当前 2.7% + NZ$0.30）"),
+    ).toHaveCount(1);
     await switchLang(page, "en", "/operator/categories");
     await expect(page.locator("thead th").filter({ hasText: "Payment Fee" })).toHaveCount(1);
   });
@@ -15576,8 +15581,8 @@ test.describe.serial("主链路", () => {
     );
     expect(rows.map((r) => r.kind)).toEqual(["assignmentAbandonedExpired"]);
 
-    const en = `The Worker abandoned job "${title}" after the Time Window started. The job has expired and will not reopen for grabbing.`;
-    const zh = `工人在时间窗口开始后放弃了工单「${title}」，工单已过期，不会重新开放抢单。`;
+    const en = `The Worker abandoned job "${title}" after the Time Window started. The job has expired and will not reopen for grabbing. The Job price will be refunded to your original payment method; the Service Fee is not refunded.`;
+    const zh = `工人在时间窗口开始后放弃了工单「${title}」，工单已过期，不会重新开放抢单。工单价格将原路退回，平台服务费不退。`;
     const page = requesterPage!;
     try {
       await page.goto("/requester/notifications");
@@ -15616,6 +15621,16 @@ test.describe.serial("主链路", () => {
         has: page.getByRole("link", { name: title, exact: true }),
       });
       await expect(row.getByText("Expired", { exact: true })).toBeVisible();
+
+      // #3348 浏览器验收沉淀：点开后回到通知页，这一条已变为已读
+      //（按钮不再带 data-unread）。
+      await page.goto("/requester/notifications");
+      const notice = page
+        .locator("main li")
+        .filter({ hasText: en })
+        .getByRole("button");
+      await expect(notice).toBeVisible();
+      await expect(notice).not.toHaveAttribute("data-unread", "true");
     } finally {
       await pool.query(
         `update notifications set read_at = now() where id = any($1) and read_at is null`,

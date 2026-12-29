@@ -1019,13 +1019,13 @@ describe("Ban 通知（#2011）：Worker 一侧的双语文案", () => {
   });
 });
 
-describe("Ban 通知带期限与理由（#3314）：Worker 一侧的双语文案", () => {
+describe("Ban 通知带期限与理由（#3314、#3396）：Worker 一侧的双语文案", () => {
   /**
    * 共用 loader 直测（写法照上面 #2011 describe 的 textsOf）：先用
    * repo.banWorker 给 worker-1 造一个真实的 Ban（理由与到期日来自
-   * Ban 事件，渲染时 activeBanFor 读回），再发一条 workerBanned 通知，
-   * 返回文案（新的在前 → reverse 后按 publish 顺序）。expiresAt 传
-   * null 表示不设到期（持续到平台解除）。
+   * Ban 事件，渲染时 listWorkerBanEvents 读回），再发一条 workerBanned
+   * 通知，返回文案（新的在前 → reverse 后按 publish 顺序）。expiresAt
+   * 传 null 表示不设到期（持续到平台解除）。
    */
   async function textsOf(
     lang: "en" | "zh-CN",
@@ -1139,7 +1139,147 @@ describe("Ban 通知带期限与理由（#3314）：Worker 一侧的双语文案
     ]);
   });
 
-  it("activeBanFor 抛错（查询失败）时回落原文案，整页只 warn 一条固定文案（#3314）", async () => {
+  /**
+   * 依次下若干次 Ban，每次之后各发一条 workerBanned 通知（#3396）：
+   * 每条通知的 createdAt 改成对应那次 Ban 的 at + 1 分钟（FakeNotifier
+   * 的 publish 用真实墙钟，不这样改两条通知都会对到时间最近的一次）。
+   * beforeBan 在第 index 次 Ban 之前调用（造中间的解除等事件用）。
+   * 返回文案（新的在前 → reverse 后按 publish 顺序）。
+   */
+  async function textsOfBans(
+    lang: "en" | "zh-CN",
+    bans: Array<{ reason: string; expiresAt: Date | null; at: Date }>,
+    beforeBan?: (index: number) => Promise<void>,
+  ): Promise<string[]> {
+    vi.resetModules();
+    const { loadNotificationsPage } = await import(
+      "../notifications/notifications-page.server"
+    );
+    const { getServerNotifier } = await import("../core/marketplace.server");
+    const notifier = getServerNotifier() as FakeNotifier;
+    await seedWorkerRouteUsers(workerRouteState.repo!);
+    for (const [index, ban] of bans.entries()) {
+      await beforeBan?.(index);
+      await workerRouteState.repo!.banWorker({
+        workerId: "worker-1",
+        operatorId: "operator-1",
+        reason: ban.reason,
+        expiresAt: ban.expiresAt,
+        at: ban.at,
+      });
+      await publish(notifier, "worker-1", { kind: "workerBanned" });
+      notifier.items[notifier.items.length - 1].createdAt = new Date(
+        ban.at.getTime() + 60_000,
+      );
+    }
+    const user: User = {
+      id: "worker-1",
+      phone: "+64210000002",
+      role: "worker",
+      sessionVersion: 0,
+      createdAt: new Date(),
+    };
+    const data = await loadNotificationsPage(
+      user,
+      lang,
+      new URL("http://x/worker/notifications"),
+    );
+    return data.rows.map((row) => row.text).reverse();
+  }
+
+  // #3396：同一工人的两次 Ban，理由与到期日各不相同。第一次 Ban 带到期
+  // 日且早于第二次（banWorker 拒绝对生效中的工人再 Ban，两次 Ban 必须
+  // 先后不重叠）。
+  const BAN_1 = {
+    reason: "Repeated no-shows",
+    expiresAt: new Date("2026-12-29T01:00:00Z"),
+    at: new Date("2026-12-29T00:00:00Z"),
+  };
+  const BAN_2 = {
+    reason: "Third strike",
+    expiresAt: null,
+    at: new Date("2026-12-29T02:00:00Z"),
+  };
+
+  it("先后两次 Ban（en）：两条通知各显示对应那次的理由与到期日（#3396）", async () => {
+    expect(await textsOfBans("en", [BAN_1, BAN_2])).toEqual([
+      "The platform has paused you from grabbing new jobs until 29 Dec 2026 (inclusive). Reason: Repeated no-shows. You can grab again automatically after that date; see Me for details.",
+      "The platform has paused you from grabbing new jobs until it lifts the pause. Reason: Third strike.",
+    ]);
+  });
+
+  it("先后两次 Ban（zh-CN）：两条通知各显示对应那次的理由与到期日（#3396）", async () => {
+    // 第一次 Ban 已到期：它的历史通知仍显示当时的到期日与理由（不
+    // 回落原文案、也不显示第二次的理由）。
+    expect(await textsOfBans("zh-CN", [BAN_1, BAN_2])).toEqual([
+      "平台已暂停你抢新单，到 2026年12月29日（含当天）为止。理由：Repeated no-shows。到期后会自动恢复，详情见「我的」页。",
+      "平台已暂停你抢新单，直到平台解除。理由：Third strike。",
+    ]);
+  });
+
+  it("第一次 Ban 解除后再 Ban：第一条通知仍显示当时那次（en）（#3396）", async () => {
+    // 解除时第一次 Ban 还没到期：unban 之后旧通知要照样显示当时那次。
+    const BAN_1_UNTIL_LIFT = {
+      ...BAN_1,
+      expiresAt: new Date("2099-02-01T22:00:00Z"),
+    };
+    expect(
+      await textsOfBans("en", [BAN_1_UNTIL_LIFT, BAN_2], async (index) => {
+        if (index === 1) {
+          await workerRouteState.repo!.unbanWorker({
+            workerId: "worker-1",
+            operatorId: "operator-1",
+            reason: "Resolved",
+            at: new Date("2026-12-29T01:00:00Z"),
+          });
+        }
+      }),
+    ).toEqual([
+      "The platform has paused you from grabbing new jobs until 2 Feb 2099 (inclusive). Reason: Repeated no-shows. You can grab again automatically after that date; see Me for details.",
+      "The platform has paused you from grabbing new jobs until it lifts the pause. Reason: Third strike.",
+    ]);
+  });
+
+  it("对不上 Ban 记录的通知（Ban 事件的 at 晚于通知）回落原文案（#3396）", async () => {
+    vi.resetModules();
+    const { loadNotificationsPage } = await import(
+      "../notifications/notifications-page.server"
+    );
+    const { getServerNotifier } = await import("../core/marketplace.server");
+    const notifier = getServerNotifier() as FakeNotifier;
+    await seedWorkerRouteUsers(workerRouteState.repo!);
+    // 通知先发（createdAt 固定在 Ban 之前）：即便这次 Ban 当前生效中
+    //（#3314 的旧行为按当前 Ban 补全，会把理由插进这条更早的通知），
+    // 按时间对不上就是对不上，回落原文案。
+    await publish(notifier, "worker-1", { kind: "workerBanned" });
+    notifier.items[notifier.items.length - 1].createdAt = new Date(
+      "2026-12-29T01:00:00Z",
+    );
+    await workerRouteState.repo!.banWorker({
+      workerId: "worker-1",
+      operatorId: "operator-1",
+      reason: "Repeated no-shows",
+      expiresAt: new Date("2099-02-01T22:00:00Z"),
+      at: new Date("2099-01-01T00:00:00Z"),
+    });
+    const user: User = {
+      id: "worker-1",
+      phone: "+64210000002",
+      role: "worker",
+      sessionVersion: 0,
+      createdAt: new Date(),
+    };
+    const data = await loadNotificationsPage(
+      user,
+      "en",
+      new URL("http://x/worker/notifications"),
+    );
+    expect(data.rows.map((row) => row.text)).toEqual([
+      "The platform has paused you from grabbing new jobs. Open to see the reason and end date.",
+    ]);
+  });
+
+  it("listWorkerBanEvents 抛错（查询失败）时回落原文案，整页只 warn 一条固定文案（#3314、#3396）", async () => {
     vi.resetModules();
     const { loadNotificationsPage } = await import(
       "../notifications/notifications-page.server"
@@ -1149,8 +1289,9 @@ describe("Ban 通知带期限与理由（#3314）：Worker 一侧的双语文案
     await publish(notifier, "worker-1", { kind: "workerBanned" });
     const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
     const spy = vi
-      .spyOn(workerRouteState.repo!, "activeBanFor")
+      .spyOn(workerRouteState.repo!, "listWorkerBanEvents")
       .mockRejectedValue(new Error("db down"));
+    const activeBanSpy = vi.spyOn(workerRouteState.repo!, "activeBanFor");
     try {
       const user: User = {
         id: "worker-1",
@@ -1171,13 +1312,17 @@ describe("Ban 通知带期限与理由（#3314）：Worker 一侧的双语文案
       expect(warn.mock.calls[0]?.[0]).toBe(
         "[notifications] 取 Ban 期限与理由失败，本页文案回落原文案",
       );
+      expect(spy).toHaveBeenCalledTimes(1);
+      // #3396 后不再按当前生效中的 Ban 补全：activeBanFor 不应再被调用。
+      expect(activeBanSpy).not.toHaveBeenCalled();
     } finally {
       warn.mockRestore();
       spy.mockRestore();
+      activeBanSpy.mockRestore();
     }
   });
 
-  it("本页多条 workerBanned 只调一次 activeBanFor（不是 N+1）（#3314）", async () => {
+  it("本页多条 workerBanned 只调一次 listWorkerBanEvents（不是 N+1），且只查本人（#3314、#3396）", async () => {
     vi.resetModules();
     const { loadNotificationsPage } = await import(
       "../notifications/notifications-page.server"
@@ -1194,7 +1339,8 @@ describe("Ban 通知带期限与理由（#3314）：Worker 一侧的双语文案
     });
     await publish(notifier, "worker-1", { kind: "workerBanned" });
     await publish(notifier, "worker-1", { kind: "workerBanned" });
-    const spy = vi.spyOn(workerRouteState.repo!, "activeBanFor");
+    const spy = vi.spyOn(workerRouteState.repo!, "listWorkerBanEvents");
+    const activeBanSpy = vi.spyOn(workerRouteState.repo!, "activeBanFor");
     try {
       const user: User = {
         id: "worker-1",
@@ -1210,12 +1356,15 @@ describe("Ban 通知带期限与理由（#3314）：Worker 一侧的双语文案
       );
       expect(data.rows).toHaveLength(2);
       expect(spy).toHaveBeenCalledTimes(1);
+      expect(spy).toHaveBeenCalledWith("worker-1");
+      expect(activeBanSpy).not.toHaveBeenCalled();
     } finally {
       spy.mockRestore();
+      activeBanSpy.mockRestore();
     }
   });
 
-  it("本页没有 workerBanned 时不查 activeBanFor（#3314）", async () => {
+  it("本页没有 workerBanned 时不查 listWorkerBanEvents（#3314、#3396）", async () => {
     vi.resetModules();
     const { loadNotificationsPage } = await import(
       "../notifications/notifications-page.server"
@@ -1223,7 +1372,8 @@ describe("Ban 通知带期限与理由（#3314）：Worker 一侧的双语文案
     const { getServerNotifier } = await import("../core/marketplace.server");
     const notifier = getServerNotifier() as FakeNotifier;
     await publish(notifier, "worker-1", { kind: "workerUnbanned" });
-    const spy = vi.spyOn(workerRouteState.repo!, "activeBanFor");
+    const spy = vi.spyOn(workerRouteState.repo!, "listWorkerBanEvents");
+    const activeBanSpy = vi.spyOn(workerRouteState.repo!, "activeBanFor");
     try {
       const user: User = {
         id: "worker-1",
@@ -1238,8 +1388,10 @@ describe("Ban 通知带期限与理由（#3314）：Worker 一侧的双语文案
         new URL("http://x/worker/notifications"),
       );
       expect(spy).not.toHaveBeenCalled();
+      expect(activeBanSpy).not.toHaveBeenCalled();
     } finally {
       spy.mockRestore();
+      activeBanSpy.mockRestore();
     }
   });
 });

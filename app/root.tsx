@@ -8,6 +8,7 @@ import {
   Scripts,
   ScrollRestoration,
   useLocation,
+  useMatches,
   useRouteError,
   useRouteLoaderData,
 } from "react-router";
@@ -140,12 +141,48 @@ function errorLang(error: unknown): Lang {
   return isRouteErrorResponse(error) ? resolveLang(error.data?.lang) : "en";
 }
 
+// 顶栏语言与正文同源（#3410）：正文语言出自外壳与叶子 loader，它们每次
+// 导航都重跑 getLang，始终是 users.lang 的当前值；顶栏若只读 root?.lang，
+// 就要求 root 的数据在任何情况下都跟正文一样新。这一点其实没有契约：RR8
+// 的 single fetch 在普通 GET 导航会连同 root 的数据一起重取（#3410 复现
+// 阶段 e2e 实测 root.lang 能跟上），但 action 返回 4xx 时整轮跳过重验证、
+// #3133 的网络中断又靠 root 自己的 shouldRevalidate 返回 false 跳过——
+// 这些路径下 root?.lang 会停在旧值，而本标签页之外发生的切换（另一个
+// 标签页、另一台设备改了 users.lang）已让正文是新语言，顶栏就会出现
+// 「正文中文、下拉 English」。语言改为取 useMatches() 里最深一个
+// loaderData 带合法 lang 的路由：loader 下发的 lang 都出自 getLang（输出
+// 恒在白名单内），这里仍逐个过滤，白名单外的脏值不算、继续往上找。
+// matches 里都没有（错误页拿不到 loader 数据等）再回落 root?.lang，最后
+// errorLang。不选「root 在导航时强制重校验」：每次导航都要多读一次会话
+// 与库，还影响 #3133 的中断不重读（议题 decided 评论：方案 A）。
+function matchLoaderDataLang(loaderData: unknown): Lang | undefined {
+  if (typeof loaderData !== "object" || loaderData === null || !("lang" in loaderData)) {
+    return undefined;
+  }
+  // find 的比较是同一性比较，命中白名单时返回的就是那个 Lang。
+  return SUPPORTED_LANGS.find((supported) => supported === loaderData.lang);
+}
+
+function deepestMatchLang(
+  matches: ReturnType<typeof useMatches>,
+): Lang | undefined {
+  for (let index = matches.length - 1; index >= 0; index--) {
+    const lang = matchLoaderDataLang(matches[index].loaderData);
+    if (lang !== undefined) {
+      return lang;
+    }
+  }
+  return undefined;
+}
+
 export function Layout({ children }: { children: React.ReactNode }) {
-  // 出错页拿不到 root loader 数据时，从错误数据里读语言（正常渲染时
-  // useRouteError() 为 undefined，也回落英文）。
+  // 语言取最深一个带合法 lang 的路由数据（见 deepestMatchLang 的注释，
+  // #3410）；出错页拿不到任何 loader 数据时，从错误数据里读语言（正常
+  // 渲染时 useRouteError() 为 undefined，也回落英文）。
   const root = useRouteLoaderData<typeof loader>("root");
   const routeError = useRouteError();
-  const lang = root?.lang ?? errorLang(routeError);
+  const lang =
+    deepestMatchLang(useMatches()) ?? root?.lang ?? errorLang(routeError);
 
   return (
     <html lang={lang}>

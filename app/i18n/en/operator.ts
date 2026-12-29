@@ -23,6 +23,8 @@ export default {
   // Service Fee 列，跟随全局的 Category（#3028）：显示当前生效的全局费率，
   // 库里残留的列值不透出（供以后切回单独设置时回填）。
   "operator.categories.serviceFee.followsGlobal": "Follows global (currently {rate})",
+  // 列表单元格的缩短写法（#3383）：整句放单元格 title，完整说明不丢。
+  "operator.categories.feeFollowsGlobalShort": "Global · {rate}",
   // Payment Fee 列（#3046）：实际生效的支付手续费，写法同上面的 Service
   // Fee 列；列名与费率页 operator.feeRates.column.paymentFee 一致；off
   // 显示 operator.feeRates.notCharged（字典全局，直接复用不另抄）。
@@ -200,6 +202,10 @@ export default {
   // Completion evidence types per category (#8 decision)
   "operator.evidence.pickup-delivery": "Pickup + delivery photos",
   "operator.evidence.before-after": "Before / after photos",
+  // 列表单元格的短标签（#3383）：完整标签放单元格 title，编辑 / 新增页
+  // 仍用上面的 operator.evidence.*。
+  "operator.categories.evidenceShort.pickup-delivery": "Pickup + delivery",
+  "operator.categories.evidenceShort.before-after": "Before / after",
   // Tier rules page (#603, Rating/Tier 6a/11): the form parses in
   // app/operator/tier-form.ts; the page and route land with the next
   // sub-ticket, so only the copy is added here. navLink is for #485

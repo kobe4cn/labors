@@ -23,6 +23,8 @@ const zhCN: Record<keyof typeof enOperator, string> = {
   // Service Fee 列，跟随全局的 Category（#3028）：显示当前生效的全局费率，
   // 库里残留的列值不透出（供以后切回单独设置时回填）。
   "operator.categories.serviceFee.followsGlobal": "跟随全局（当前 {rate}）",
+  // 列表单元格的缩短写法（#3383）：整句放单元格 title，完整说明不丢。
+  "operator.categories.feeFollowsGlobalShort": "全局 · {rate}",
   // Payment Fee 列（#3046）：列名与费率页 operator.feeRates.column.paymentFee
   // 的中文一致（「支付手续费」）。
   "operator.categories.column.paymentFee": "支付手续费",
@@ -185,6 +187,10 @@ const zhCN: Record<keyof typeof enOperator, string> = {
   "operator.credentials.error.notFound": "这条申请已经不存在。",
   "operator.evidence.pickup-delivery": "取货 + 送达照片",
   "operator.evidence.before-after": "前后对比照片",
+  // 列表单元格的短标签（#3383）：完整标签放单元格 title，编辑 / 新增页
+  // 仍用上面的 operator.evidence.*。
+  "operator.categories.evidenceShort.pickup-delivery": "取送照片",
+  "operator.categories.evidenceShort.before-after": "前后对比",
   // Tier 规则页（#603，Rating、Tier 与 Grab 限制 6a/11）：表单解析在
   // app/operator/tier-form.ts，页面与路由在后一张子票，这里只加文案；
   // navLink 给 #485（Operator 外壳导航）用。
