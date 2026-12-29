@@ -1577,6 +1577,25 @@ function writeCapturedAtFields(form: HTMLFormElement) {
  * 放行时 onSubmit 里已经复位过，这里再复位是幂等的；不复位的话标记
  * 停在 true，下一次提交会绕过采集、带着旧坐标或空坐标直接提交。
  */
+
+/** 定位偏离弹框的两档正文（#3324）：送货单（isDelivery）的完工凭证
+ *  对比点是送达地址，写明「送达地址」；签到与施工单的对比点是取货 /
+ *  工单地址，沿用原文案。导出供测试锁选键——改回固定原文案时测试变红。 */
+export function locationMismatchTemplates(
+  lang: Lang,
+  targetIsDropoff: boolean,
+): { meters: string; km: string } {
+  return targetIsDropoff
+    ? {
+        meters: t(lang, "worker.assignment.location.mismatch.bodyDropoff"),
+        km: t(lang, "worker.assignment.location.mismatch.bodyDropoffKm"),
+      }
+    : {
+        meters: t(lang, "worker.assignment.location.mismatch.body"),
+        km: t(lang, "worker.assignment.location.mismatch.bodyKm"),
+      };
+}
+
 function GeoLocatingForm({
   intent,
   submitLabel,
@@ -1586,6 +1605,7 @@ function GeoLocatingForm({
   lang,
   target = null,
   networkError = false,
+  targetIsDropoff = false,
 }: {
   intent: "checkIn" | "evidence";
   submitLabel: string;
@@ -1604,6 +1624,10 @@ function GeoLocatingForm({
   /** 这次提交网络中断（#3217，clientAction 按 intent 判定）：提交按钮
    *  上方显示可重试提示。签到与完工凭证共用本组件。 */
   networkError?: boolean;
+  /** 对比点是送达地址时（送货单的完工凭证，#3324）偏离弹框正文用
+   *  bodyDropoff / bodyDropoffKm，写明「送达地址」；签到与工单的
+   *  对比点是取货或工单地址，用原文案。 */
+  targetIsDropoff?: boolean;
 }) {
   const [locating, setLocating] = useState(false);
   // 确认框的偏离米数（取整后）：null = 不弹框。距离只在浏览器里算，
@@ -1765,10 +1789,10 @@ function GeoLocatingForm({
         }}
       >
         <p>
-          {formatExactDistance(mismatchMeters ?? 0, {
-            meters: t(lang, "worker.assignment.location.mismatch.body"),
-            km: t(lang, "worker.assignment.location.mismatch.bodyKm"),
-          })}
+          {formatExactDistance(
+            mismatchMeters ?? 0,
+            locationMismatchTemplates(lang, targetIsDropoff),
+          )}
         </p>
       </ConfirmDialog>
     </>
@@ -2892,8 +2916,10 @@ export default function WorkerAssignmentPage() {
               // 说明保留，再点提交即可重试。
               networkError={networkErrorFor("evidence")}
               // 提交前定位核对（#1903）：施工单完工对比 Job 地址，送货单
-              // 完工对比送达地址。
+              // 完工对比送达地址。偏离弹框正文按单型选（#3324）：送货单
+              // 写明「送达地址」，施工单沿用「工单地址」。
               target={evidenceTarget}
+              targetIsDropoff={isDelivery}
             >
               <Field
                 label={t(lang, "worker.assignment.evidence.photoLabel")}

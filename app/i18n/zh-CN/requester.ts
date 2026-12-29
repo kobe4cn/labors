@@ -504,6 +504,9 @@ const zhCN: Record<keyof typeof enRequester, string> = {
   // 取消确认时阶段或价格已变（#784 审查、#3200）：页面已重读，按新金额再确认。
   "requester.jobDetail.cancelJob.stale":
     "打开页面后工单的状态或价格有变化，取消的金额可能不同。请查看更新后的金额再确认。",
+  // 价格变化导致的取消落败（#3203、#3324）：与 stale 区分开，点明是价格变了。
+  "requester.jobDetail.cancelJob.priceStale":
+    "价格已变化，取消的金额可能不同。请查看更新后的金额再确认。",
   "requester.jobDetail.editConflict":
     "这一单的状态已变化，无法在这里改价或取消，刷新后查看最新状态。",
   // 待批准 / 已回应的 Variation 区（#602）：追加金额与追加的平台服务费
