@@ -22,36 +22,57 @@ export function TranslatedText({
   lang,
   original,
   translated,
-  originalTitle,
 }: {
   lang: Lang;
   original: string;
   /** 译文；loader 序列化后没有译文的字段会消失，按可选处理（空串同）。 */
   translated?: string;
-  /** 原标题（#807）：标题位只放译文纯文本（本组件根节点是块级元素，
-   *  进不了 h1/h2），原标题收进这里的 <details>；调用方只在标题有
-   *  译文时才传。 */
-  originalTitle?: string;
 }) {
-  // 空串按没有译文处理：不显示只有标记没有正文的「译文」。标题有译文
-  //（传了 originalTitle）时同样进这一分支——主文字回落描述原文（描述
-  // 翻译失败、标题成功的组合），标记照旧显示（标题是机器翻译）。
-  if (!translated && !originalTitle) {
+  // 空串按没有译文处理：不显示只有标记没有正文的「译文」。标记与展开区
+  // 只属于本字段（#3373）：这个字段没有译文就只显示原文，不挂别的字段
+  //（如标题）的标记——那会让人误以为显示的是机翻结果。
+  if (!translated) {
     return <p className="whitespace-pre-line">{original}</p>;
   }
   return (
     <div className="flex flex-col gap-1">
-      <p className="whitespace-pre-line">{translated ?? original}</p>
+      <p className="whitespace-pre-line">{translated}</p>
       <MachineTranslatedMark lang={lang} />
       <details>
         <summary className="cursor-pointer text-xs text-muted-foreground underline">
           {t(lang, "common.translation.showOriginal")}
         </summary>
-        {originalTitle !== undefined && (
-          <p className="mt-1 whitespace-pre-line font-bold">{originalTitle}</p>
-        )}
         <p className="mt-1 whitespace-pre-line">{original}</p>
       </details>
     </div>
+  );
+}
+
+/** 标题自己的「Show original」展开区（#3373）：标题位只放译文纯文本
+ *  （TranslatedText 根节点是块级元素，进不了 h1/h2），原标题不再收进
+ *  描述区的 <details>——描述未翻译时那里会只剩标题的标记和展开区，
+ *  被误读成描述是机翻。标题有译文时在标题下方单独展开，机翻标记由
+ *  调用方放在 heading 里（MachineTranslatedMark）；没有译文（含空串）
+ *  返回 null。 */
+export function TranslatedTitleOriginal({
+  lang,
+  translatedTitle,
+  original,
+}: {
+  lang: Lang;
+  /** 标题译文；loader 序列化后没有译文的字段会消失，按可选处理（空串同）。 */
+  translatedTitle?: string;
+  original: string;
+}) {
+  if (!translatedTitle) {
+    return null;
+  }
+  return (
+    <details>
+      <summary className="cursor-pointer text-xs text-muted-foreground underline">
+        {t(lang, "common.translation.showOriginal")}
+      </summary>
+      <p className="mt-1 whitespace-pre-line text-sm">{original}</p>
+    </details>
   );
 }

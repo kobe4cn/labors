@@ -23,10 +23,10 @@ export default {
   // Service Fee 列，跟随全局的 Category（#3028）：显示当前生效的全局费率，
   // 库里残留的列值不透出（供以后切回单独设置时回填）。
   "operator.categories.serviceFee.followsGlobal": "Follows global (currently {rate})",
-  // Payment fee 列（#3046）：实际生效的支付手续费，写法同上面的 Service
+  // Payment Fee 列（#3046）：实际生效的支付手续费，写法同上面的 Service
   // Fee 列；列名与费率页 operator.feeRates.column.paymentFee 一致；off
   // 显示 operator.feeRates.notCharged（字典全局，直接复用不另抄）。
-  "operator.categories.column.paymentFee": "Payment fee",
+  "operator.categories.column.paymentFee": "Payment Fee",
   "operator.categories.paymentFee.followsGlobal": "Follows global (currently {rate})",
   // Category edit page (#180)
   "operator.categoryEdit.metaTitle": "Edit category · Worko",
@@ -58,9 +58,9 @@ export default {
   "operator.categoryEdit.feeReadonly.custom": "Custom: ",
   // 支付手续费区块（#3045）：财务单选「跟随全局 / 自定义 / 关闭」，
   // 选自定义才显示两个输入框；普通运营只读实际生效值。
-  "operator.categoryEdit.field.paymentFee": "Payment fee",
-  "operator.categoryEdit.field.paymentFeePercent": "Payment fee (%)",
-  "operator.categoryEdit.field.paymentFeeFixed": "Payment fee (fixed)",
+  "operator.categoryEdit.field.paymentFee": "Payment Fee",
+  "operator.categoryEdit.field.paymentFeePercent": "Payment Fee (%)",
+  "operator.categoryEdit.field.paymentFeeFixed": "Payment Fee (fixed)",
   "operator.categoryEdit.paymentFeeMode.global": "Follow global rate",
   "operator.categoryEdit.paymentFeeMode.custom": "Custom",
   // 与费率页 paymentFee off 的措辞一致（不收，平台承担）。

@@ -1693,7 +1693,7 @@ describe("/operator/categories/:categoryId 费率修改记录（#3054）", () =>
     expect(data.feeChanges).toHaveLength(2);
     const [latest, earliest] = data.feeChanges!;
     expect(latest!.seq).toBeGreaterThan(earliest!.seq);
-    expect(latest!.field).toBe("Payment fee");
+    expect(latest!.field).toBe("Payment Fee");
     expect(latest!.change).toBe(
       "Custom: 3% + NZ$0.50 → Not charged (covered by the platform)",
     );
