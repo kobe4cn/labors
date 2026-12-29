@@ -83,13 +83,20 @@ const FORM_INTENTS = ["assign", "cancel"] as const;
 type FormIntent = (typeof FORM_INTENTS)[number];
 
 /**
- * action 失败时下发给页面的错误键：workerId / fee 是另派表单的字段错误；
- * conflict 是页面过期（Claim 已不在可处理的状态）；blocked 是同一
- * Assignment 上另一张进行中的 Claim 挡住了另派（#1698，与 conflict 一样是
- * 409，但提示是「处理完才能另派」）；invalid_intent 是拼不出合法表单的
- * 请求。成功是 302。
+ * action 失败时下发给页面的错误键：workerId / fee 是另派表单的字段错误
+ * （workerBanned 也是 workerId 字段的错，只是文案专用——被 Ban 的 Worker
+ * 不能另派，#3329）；conflict 是页面过期（Claim 已不在可处理的状态）；
+ * blocked 是同一 Assignment 上另一张进行中的 Claim 挡住了另派（#1698，与
+ * conflict 一样是 409，但提示是「处理完才能另派」）；invalid_intent 是拼
+ * 不出合法表单的请求。成功是 302。
  */
-type FormError = "workerId" | "fee" | "conflict" | "blocked" | "invalid_intent";
+type FormError =
+  | "workerId"
+  | "workerBanned"
+  | "fee"
+  | "conflict"
+  | "blocked"
+  | "invalid_intent";
 type FormResult = { error: FormError };
 
 /** loader 下发给组件的返修单：人名、金额、状态、时间已在服务端按语言拼好。 */
@@ -253,7 +260,14 @@ function formErrorOf(raw: unknown): FormError | undefined {
     return undefined;
   }
   return (
-    ["workerId", "fee", "conflict", "blocked", "invalid_intent"] as const
+    [
+      "workerId",
+      "workerBanned",
+      "fee",
+      "conflict",
+      "blocked",
+      "invalid_intent",
+    ] as const
   ).find((key) => key === raw.error);
 }
 
@@ -306,16 +320,18 @@ async function assignConflictOf(claimId: string): Promise<FormError> {
 
 /**
  * 命令层抛的错 → 错误键。核心错误按 error.name 映射（不用 instanceof：
- * 路由测试 resetModules 后会是另一个类）：金额、被指派者两类是字段错误，
- * 状态已变是冲突（blocked 与否由 assignConflictOf 再查一次 store 区分，
- * #1698）。Claim 不存在与 loader 同一个 404；其余（含命令层的 403）原样
- * 抛出。
+ * 路由测试 resetModules 后会是另一个类）：金额、被指派者两类是字段错误
+ * （被 Ban 的 Worker 是专用键 workerBanned，#3329），状态已变是冲突
+ * （blocked 与否由 assignConflictOf 再查一次 store 区分，#1698）。Claim
+ * 不存在与 loader 同一个 404；其余（含命令层的 403）原样抛出。
  */
 function commandErrorOf(error: unknown): FormError {
   const name = error instanceof Error ? error.name : undefined;
   switch (name) {
     case "GuaranteeAmountError":
       return "fee";
+    case "WarrantyRepairWorkerBannedError":
+      return "workerBanned";
     case "WarrantyRepairWorkerError":
       return "workerId";
     case "WarrantyClaimStateError":
@@ -451,6 +467,24 @@ function DetailRow({
   );
 }
 
+/**
+ * workerId 字段的错误文案（#3329）：被 Ban 的 Worker 用专用键，其它原因
+ * （原 Worker、账号不存在、角色不对）沿用通用键；其余错误键不落在这一格。
+ */
+function workerIdErrorOf(
+  error: FormError | undefined,
+  lang: "en" | "zh-CN",
+): string | undefined {
+  switch (error) {
+    case "workerId":
+      return t(lang, "operator.warranty.form.error.workerId");
+    case "workerBanned":
+      return t(lang, "operator.warranty.form.error.workerBanned");
+    default:
+      return undefined;
+  }
+}
+
 /** 另派返修表单（财务专属）：Worker 用账号 id 文本框选，不弹确认框（照 Payouts 页的 Bonus 表单）。 */
 function AssignRepairForm({
   lang,
@@ -472,11 +506,7 @@ function AssignRepairForm({
         <Field
           label={t(lang, "operator.warranty.assign.workerId")}
           help={t(lang, "operator.warranty.assign.workerIdHelp")}
-          error={
-            error === "workerId"
-              ? t(lang, "operator.warranty.form.error.workerId")
-              : undefined
-          }
+          error={workerIdErrorOf(error, lang)}
           disabled={submitting}
         >
           {(control) => (

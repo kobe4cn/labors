@@ -19639,7 +19639,7 @@ describe("advanceToNow / runPayout", () => {
     const preview = await marketplace.previewPayout();
 
     expect(preview).toEqual({
-      lines: [{ workerId: "w1", payable: 10_000, recovered: 5_000, amount: 5_000 }],
+      lines: [{ workerId: "w1", payable: 10_000, recovered: 5_000, amount: 5_000, entryCount: 1 }],
       missingBankAccount: ["w2"],
     });
     // 只读：账本、批次都不变
@@ -19673,7 +19673,7 @@ describe("advanceToNow / runPayout", () => {
 
     // 预览确实读到了账户并分好了行（防空过）：有账户的 w1 入批，没有的 w2 进 missingBankAccount
     expect(preview).toEqual({
-      lines: [{ workerId: "w1", payable: 10_000, recovered: 0, amount: 10_000 }],
+      lines: [{ workerId: "w1", payable: 10_000, recovered: 0, amount: 10_000, entryCount: 1 }],
       missingBankAccount: ["w2"],
     });
     // 预览只看有没有账户、不读账号，按最小权限不解密（ADR 0015）
