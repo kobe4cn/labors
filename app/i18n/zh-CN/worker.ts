@@ -115,6 +115,11 @@ const zhCN: Record<keyof typeof enWorker, string> = {
   // 本单 Worker 打开已 Grab 的 Job 详情（#578）：入口替代「已被抢走」
   "worker.jobDetail.viewMyAssignment": "查看我的工单",
   "worker.jobDetail.backToList": "返回抢单",
+  // closed 视图（#3424）的一句说明：工人直链打开与自己无关、已不能抢的
+  // 工单时，按精简 kind 取（taken / cancelled / expired）。
+  "worker.jobDetail.closed.taken": "这个工单已被别人抢走",
+  "worker.jobDetail.closed.cancelled": "这个工单已取消，不能再抢",
+  "worker.jobDetail.closed.expired": "这个工单已过期，不能再抢",
   // 质保期（#329）：抢单前显示 Category 快照的天数
   "worker.jobDetail.warranty": "质保",
   "worker.jobDetail.warrantyDaysUnit": "天",
