@@ -865,6 +865,32 @@ describe("/operator/jobs/:jobId/refunds 渲染：失败的退款区块（#2371�
     );
   });
 
+  it("手机卡片（#3340）：退款号是无断点长串，span 带 break-all 可折行，不压住右侧时间", () => {
+    // 真实 Stripe 退款号（re_ 加一长串字母数字、无连字符）在 393 宽放不下
+    // 一行：没有断行点又不折行时会溢出压住 shrink-0 的时间。
+    const longId = "re_3QxYzAbCdEfGhIjK1LmNoPqR";
+    const html = renderToStaticMarkup(
+      <FailedRefundsTable
+        rows={[{ ...VOID_ROWS[0]!, refundId: longId }]}
+        lang="en"
+        busy={false}
+        onVoid={() => {}}
+        jobId="job-1"
+        offlineTransfer={undefined}
+      />,
+    );
+    const card = cardListOf(html);
+    const span = card.match(
+      new RegExp(`<span class="([^"]*)">${longId}</span>`),
+    );
+    expect(span).not.toBeNull();
+    const classes = span![1]!.split(/\s+/);
+    expect(classes).toContain("min-w-0");
+    expect(classes).toContain("break-all");
+    // 不截断：退款号要整串可读。
+    expect(classes).not.toContain("truncate");
+  });
+
   it("手机卡片（#3340）：zh-CN 标签与状态、可作废时刻按中文显示", () => {
     const html = renderToStaticMarkup(
       <FailedRefundsTable

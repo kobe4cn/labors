@@ -1628,7 +1628,10 @@ export function FailedRefundCard({
   return (
     <Card>
       <div className="flex items-start justify-between gap-3">
-        <span className="min-w-0 font-semibold tabular-nums">
+        {/* Stripe 退款号是无断点长串（re_ 加二十多位字母数字），窄屏放不下
+            一行；break-all 让它在 min-w-0 宽度内折行，不溢出压住右侧时间，
+            也不截断。 */}
+        <span className="min-w-0 break-all font-semibold tabular-nums">
           {row.refundId}
         </span>
         <span className="shrink-0 text-sm tabular-nums text-muted-foreground">
