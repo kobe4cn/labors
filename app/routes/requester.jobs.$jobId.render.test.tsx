@@ -8,6 +8,7 @@ import { describe, expect, it } from "vitest";
 
 import RequesterLayout from "./requester";
 import RequesterJobDetailPage from "./requester.jobs.$jobId";
+import type { DistanceBand } from "../core/ports";
 import type { Lang } from "../i18n";
 import type { BadgeStatus } from "../ui/status-badge";
 import type { TimelineItem } from "../ui/timeline";
@@ -361,12 +362,14 @@ type SerializedGeoFixData = {
 };
 
 /** 定位核对行（#1901）过了 loader 序列化后的形状：只有状态与取整后的
- * 数字（同 loader 的 AcceptanceDistanceData，km 是「<1」或整公里）。 */
+ * 数字（同 loader 的 AcceptanceDistanceData，km 是「<1」或整公里）。
+ * purged（#3325 第 7 项，4/4）：定位已按保留期清理，只剩距离档。 */
 type DistanceRowData =
   | { kind: "exact"; meters: number; mismatch: boolean }
   | { kind: "estimate"; km: "<1" | number }
   | { kind: "noLocation" }
-  | { kind: "unknown" };
+  | { kind: "unknown" }
+  | { kind: "purged"; band: DistanceBand };
 
 /** 待验收（evidenceSubmitted）的验收数据：照片不带定位（#407 合并后的
  * Check-in 照片 2 张 + 完工照片 2 张）。#768 的 canReject 默认 true
@@ -378,6 +381,9 @@ const ACCEPTANCE = {
   // 定位核对行（#1901）：默认没有定位（照片水印显示「未提供定位」，
   // 距离行自己不渲染）；别的状态由用例覆写。
   checkInDistance: { kind: "noLocation" } as DistanceRowData,
+  // 距离档（#3325 第 7 项，4/4）：定位已清理时水印用；默认没有值
+  //（loader 没值时不放键，夹具 undefined 同效）。
+  checkInLocationBand: undefined as DistanceBand | undefined,
   evidencePhotoSrcs: ["/photos/evidence-1", "/photos/evidence-2"],
   // 照片自己的拍摄时间（#412）：键是照片 src、值是 ISO 字符串（同 loader
   // 的下发）。一部分照片有、一部分是旧数据没有（不放键）。
@@ -390,6 +396,7 @@ const ACCEPTANCE = {
   translatedNoteText: undefined as string | undefined,
   evidenceLocation: undefined as SerializedGeoFixData | undefined,
   evidenceDistance: { kind: "noLocation" } as DistanceRowData,
+  evidenceLocationBand: undefined as DistanceBand | undefined,
   payableCents: 12000,
   canReject: true,
   // #990：第几轮与页面加载时的打回条数（第一轮：first / 0；已经打回过
@@ -400,15 +407,18 @@ const ACCEPTANCE = {
 
 /** #2437 loader 下发的已验收只读完工凭证：照片两栏与完工说明的口径同
  * ACCEPTANCE（GeoFix 已串行化、拍摄时间键是照片 src），没有验收卡的
- * 距离行、Worker 应付与表单字段（ADR 0017：距离行不进只读块）。 */
+ * 距离行、Worker 应付与表单字段（ADR 0017：距离行不进只读块）。
+ * 距离档（#3325 第 7 项，4/4）可选：定位已清理时水印用。 */
 type CompletionEvidenceData = {
   beforePhotoSrcs: string[];
   checkInLocation: SerializedGeoFixData | undefined;
+  checkInLocationBand?: DistanceBand;
   evidencePhotoSrcs: string[];
   photoCapturedAt: Record<string, string>;
   noteText: string;
   translatedNoteText?: string;
   evidenceLocation: SerializedGeoFixData | undefined;
+  evidenceLocationBand?: DistanceBand;
 };
 
 /** 已验收（accepted）的只读凭证夹具：开工前 1 张（旧数据没有拍摄
@@ -591,6 +601,18 @@ function afterColumnOf(card: string, afterTitle: string): string {
   const start = card.indexOf(`>${afterTitle}</h3>`);
   expect(start, "完工栏没渲染").toBeGreaterThanOrEqual(0);
   return card.slice(start, card.indexOf("</section>", start));
+}
+
+/** 定位核对行（#1901）各自的完整文字：距离行是 text-sm
+ * text-muted-foreground 的 <p>，exact 的 Mismatch 徽章是嵌套 span
+ *（正则不跨子元素，带徽章的行不在结果里，需要时按整行子串断言）。
+ * 照片水印文字层的 class 是 absolute …，不会混进来。 */
+function distanceRowTexts(scope: string): string[] {
+  return [
+    ...scope.matchAll(
+      /<p class="text-sm text-muted-foreground">([^<]*)<\/p>/g,
+    ),
+  ].map((m) => m[1]!);
 }
 
 /** 价格卡（PriceBreakdown 所在的 Card）：按 Job 价格标签的那一行筛
@@ -1761,9 +1783,70 @@ describe("/requester/jobs/:jobId 渲染：验收区（#239，en）", () => {
     expect(watermarkTexts(html)["/photos/before-1"]).toBe(
       "Location not provided",
     );
+    // 从未提供定位的距离行按元素断言：一条都没有（#1101）。
+    expect(distanceRowTexts(card)).toEqual([]);
     expect(card).not.toMatch(/ k?m away</);
     expect(card).not.toContain("(estimated by suburb)");
     expect(card).not.toContain("Location Mismatch");
+  });
+
+  // 定位已按保留期清理（#3325 第 7 项，4/4）：坐标删了、距离档还在。
+  // 水印与距离行显示同一段档位文案；unavailable 没有档位、共用纯清理
+  // 文案；从未提供定位的栏不受影响。
+  it("定位已清理且有距离档（#3325）：两栏的水印与距离行各显示同一档位文案", () => {
+    const html = renderDetail({
+      ...PENDING,
+      acceptance: {
+        ...ACCEPTANCE,
+        checkInDistance: { kind: "purged", band: "within500m" },
+        checkInLocationBand: "within500m",
+        evidenceDistance: { kind: "purged", band: "beyond2km" },
+        evidenceLocationBand: "beyond2km",
+      },
+    });
+    const card = acceptanceCardOf(html, "Review and accept");
+
+    // 水印：before-1 是旧数据没有拍摄时间，只显示档位文案；evidence-1
+    // 带拍摄时间，前缀「拍摄时间 · 」。
+    const texts = watermarkTexts(html);
+    expect(texts["/photos/before-1"]).toBe(
+      "Within 500 m (location purged per retention policy)",
+    );
+    expect(texts["/photos/evidence-1"]).toBe(
+      "9 Dec 2026, 9:45 pm · Over 2 km (location purged per retention policy)",
+    );
+    // 距离行恰好两条，文案与各自水印同一段档位文案。
+    expect(distanceRowTexts(card)).toEqual([
+      "Within 500 m (location purged per retention policy)",
+      "Over 2 km (location purged per retention policy)",
+    ]);
+  });
+
+  it("定位已清理、档位 unavailable（#3325）：水印与距离行显示「Location purged per retention policy」，从未提供的栏仍是「未提供定位」且不渲染距离行", () => {
+    const html = renderDetail({
+      ...PENDING,
+      acceptance: {
+        ...ACCEPTANCE,
+        checkInDistance: { kind: "purged", band: "unavailable" },
+        checkInLocationBand: "unavailable",
+        evidenceDistance: { kind: "noLocation" },
+        evidenceLocationBand: undefined,
+      },
+    });
+    const card = acceptanceCardOf(html, "Review and accept");
+
+    // 签到栏（已清理、unavailable）：水印与距离行都是纯清理文案。
+    expect(watermarkTexts(html)["/photos/before-1"]).toBe(
+      "Location purged per retention policy",
+    );
+    expect(distanceRowTexts(card)).toEqual([
+      "Location purged per retention policy",
+    ]);
+    // 完工栏（从未提供定位）：水印仍是「未提供定位」（evidence-1 带拍摄
+    // 时间），距离行不渲染（上面 toEqual 已锁整卡只有一条）。
+    expect(watermarkTexts(html)["/photos/evidence-1"]).toBe(
+      "9 Dec 2026, 9:45 pm · Location not provided",
+    );
   });
 
   it("已验收（acceptance: null）：验收区与「确认验收」按钮都不渲染", () => {
@@ -2000,6 +2083,47 @@ describe("/requester/jobs/:jobId 渲染：已验收的只读完工凭证（#2437
     expect(acceptanceCards).toHaveLength(1);
     expect(completionEvidenceCardsOf(html, "Completion evidence")).toEqual([]);
   });
+
+  // 定位已按保留期清理（#3325 第 7 项，4/4）：只读块的照片水印显示
+  // 距离档，块里仍然没有距离行（ADR 0017：距离行不进只读块）。
+  it("已验收、定位已清理：水印显示距离档，块里没有距离行（#3325）", () => {
+    const html = renderDetail({
+      ...ACCEPTED,
+      completionEvidence: {
+        ...COMPLETION_EVIDENCE,
+        checkInLocationBand: "within500m",
+        evidenceLocationBand: "500mTo2km",
+      },
+    });
+    const blocks = completionEvidenceCardsOf(html, "Completion evidence");
+    expect(blocks).toHaveLength(1);
+
+    // 水印：before-1 旧数据没有拍摄时间，只显示档位文案；evidence-1 带
+    // 拍摄时间，前缀「拍摄时间 · 」。完工照片是 500 米–2 公里档。
+    const texts = watermarkTexts(html);
+    expect(texts["/photos/before-1"]).toBe(
+      "Within 500 m (location purged per retention policy)",
+    );
+    expect(texts["/photos/evidence-1"]).toBe(
+      "9 Dec 2026, 9:45 pm · 500 m–2 km (location purged per retention policy)",
+    );
+    // 只读块不下发距离行：块内一条 text-sm text-muted-foreground 的
+    // 距离行都没有（ADR 0017，按元素断言）。
+    expect(distanceRowTexts(blocks[0]!)).toEqual([]);
+  });
+
+  it("已验收、从未提供定位：水印仍是「未提供定位」，没有距离行也没有清理文案（#3325）", () => {
+    const html = renderDetail(ACCEPTED);
+
+    expect(completionEvidenceCardsOf(html, "Completion evidence")).toHaveLength(
+      1,
+    );
+    expect(watermarkTexts(html)["/photos/before-1"]).toBe(
+      "Location not provided",
+    );
+    expect(html).not.toContain("Location purged per retention policy");
+    expect(html).not.toContain("location purged per retention policy");
+  });
 });
 
 describe("/requester/jobs/:jobId 渲染：已验收的只读完工凭证（#2437，zh-CN）", () => {
@@ -2182,6 +2306,37 @@ describe("/requester/jobs/:jobId 渲染：验收区（#239，zh-CN）", () => {
       "/photos/evidence-1": "2026年12月9日 21:45 · 未提供定位",
       "/photos/evidence-2": "2026年12月9日 21:45 · 未提供定位",
     });
+  });
+
+  // 定位已按保留期清理（#3325 第 7 项，4/4）：中文档位文案与水印、
+  // 距离行同源。
+  it("定位已清理且有距离档（#3325）：水印与距离行显示「500 米内（定位已按保留期清理）」这类中文文案", () => {
+    const html = renderDetail(
+      {
+        ...PENDING_ZH,
+        acceptance: {
+          ...ACCEPTANCE,
+          checkInDistance: { kind: "purged", band: "within500m" },
+          checkInLocationBand: "within500m",
+          evidenceDistance: { kind: "purged", band: "unavailable" },
+          evidenceLocationBand: "unavailable",
+        },
+      },
+      "zh-CN",
+    );
+    const card = acceptanceCardOf(html, "对比照片并验收");
+
+    // 水印：before-1 无拍摄时间只显示档位文案，evidence-1 带拍摄时间。
+    const texts = watermarkTexts(html);
+    expect(texts["/photos/before-1"]).toBe("500 米内（定位已按保留期清理）");
+    expect(texts["/photos/evidence-1"]).toBe(
+      "2026年12月9日 21:45 · 定位已按保留期清理",
+    );
+    // 距离行恰好两条，档位与纯清理文案各一条。
+    expect(distanceRowTexts(card)).toEqual([
+      "500 米内（定位已按保留期清理）",
+      "定位已按保留期清理",
+    ]);
   });
 
   // 定位核对行（#1901）：中文文案与「定位偏离」标记（译名表 terms.ts）。
