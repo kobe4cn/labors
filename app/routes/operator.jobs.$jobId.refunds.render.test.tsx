@@ -1510,6 +1510,24 @@ describe("/operator/jobs/:jobId/refunds 渲染：线下转账登记区块（#305
     expect(classes).not.toContain("truncate");
   });
 
+  it("手机卡片（#3345）：备注是无空格长串时 dd 带 wrap-anywhere 折行，不撑出横滚", () => {
+    const longNote = "N".repeat(500);
+    const html = renderToStaticMarkup(
+      <OfflineTransfersSection
+        rows={[{ ...OFFLINE_TRANSFER_ROW, note: longNote }]}
+        lang="en"
+        saved={false}
+      />,
+    );
+    const dd = cardListOf(html).match(
+      new RegExp(`<dd class="([^"]*)">${longNote}</dd>`),
+    );
+    expect(dd).not.toBeNull();
+    const classes = dd![1]!.split(/\s+/);
+    expect(classes).toContain("min-w-0");
+    expect(classes).toContain("wrap-anywhere");
+  });
+
   it("空状态：没有线下转账登记（en / zh-CN），也没有成功提示", () => {
     const en = renderToStaticMarkup(
       <OfflineTransfersSection rows={[]} lang="en" saved={false} />,

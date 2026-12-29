@@ -2296,7 +2296,9 @@ export function OfflineTransfersSection({
                             "operator.refundRegistration.offlineTransfer.column.note",
                           )}
                         </dt>
-                        <dd className="min-w-0">{row.note}</dd>
+                        {/* 备注是选填自由文本（最长 500 字，可无空格），
+                            wrap-anywhere 在卡片宽度内折行，不撑出横滚。 */}
+                        <dd className="min-w-0 wrap-anywhere">{row.note}</dd>
                       </div>
                       <div className="flex items-baseline justify-between gap-3">
                         <dt className="min-w-0 text-sm text-muted-foreground">
