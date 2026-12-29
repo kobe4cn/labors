@@ -765,6 +765,23 @@ export function warrantyClaimStoreContract(
       expect((fourthOverCap as GuaranteeAmountError).remainingCents).toBe(
         3_000,
       );
+      // 边界：比剩余额度多 1 分（30.01）照样拒，带出的剩余仍是 30.00
+      const oneCentOver = await store
+        .assignRepair(
+          fourth.id,
+          ["refused", "timedOut"],
+          { status: "reassigned" },
+          newRepair(fourth.id, cap.jobId, 3_001),
+          cap,
+        )
+        .then(
+          () => undefined,
+          (error: unknown) => error,
+        );
+      expect(oneCentOver).toBeInstanceOf(GuaranteeAmountError);
+      expect((oneCentOver as GuaranteeAmountError).remainingCents).toBe(3_000);
+      expect(await store.getRepairByClaim(fourth.id)).toBeUndefined();
+      // 恰等于剩余额度（30.00）可指派
       expect(
         (
           await store.assignRepair(
