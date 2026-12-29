@@ -780,7 +780,7 @@ test.describe.serial("工单资金流水页（#2822）", () => {
       await expect(totalsCard).not.toContainText("Platform service fee");
       await expect(totalsCard).not.toContainText("Payment Fee");
 
-      // zh：差额行「未自动退回」、三条备注「退款 · Job 价格 / 服务费 /
+      // zh：差额行「未自动退回」、三条备注「退款 · 工单价格 / 服务费 /
       // 支付手续费」、退款合计 NZ$128.70（断言完切回英文）。
       await switchLang(page, "zh-CN", `/operator/jobs/${job.id}/ledger`);
       await expect(
@@ -792,7 +792,7 @@ test.describe.serial("工单资金流水页（#2822）", () => {
         .filter({ hasText: "→ 发单方" });
       await expect(zhRefundRows).toHaveCount(3);
       await expect(zhRefundRows.nth(0).locator("td").nth(1)).toHaveText(
-        "退款 · Job 价格",
+        "退款 · 工单价格",
       );
       await expect(zhRefundRows.nth(1).locator("td").nth(1)).toHaveText(
         "退款 · 服务费",

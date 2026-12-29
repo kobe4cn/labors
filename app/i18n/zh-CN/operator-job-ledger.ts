@@ -35,7 +35,7 @@ const zhCN: Record<keyof typeof enOperatorJobLedger, string> = {
   // 退款行统一显示「退款」，备注区分退的是哪一项（#3427）；{item} 是
   // 下面 operator.jobLedger.refundOf.* 之一，按退款分录的来源账户取。
   "operator.jobLedger.type.refundOf": "退款 · {item}",
-  "operator.jobLedger.refundOf.jobPrice": "Job 价格",
+  "operator.jobLedger.refundOf.jobPrice": "工单价格",
   "operator.jobLedger.refundOf.serviceFee": "服务费",
   "operator.jobLedger.refundOf.paymentFee": "支付手续费",
   // 账户种类（只显示种类不显示 id，#2822 验收标准 2）。

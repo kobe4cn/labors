@@ -605,7 +605,7 @@ describe("/operator/jobs/:jobId/ledger 渲染：Totals 与分录一致、退款�
     expect(dl).not.toContain("平台服务费合计");
     expect(dl).not.toContain("支付手续费合计");
     // 三条退款行的类型列都是「退款」+ 各自的备注（按元素各出现一次）。
-    expect(html.match(/<td[^>]*>退款 · Job 价格<\/td>/g) ?? []).toHaveLength(1);
+    expect(html.match(/<td[^>]*>退款 · 工单价格<\/td>/g) ?? []).toHaveLength(1);
     expect(html.match(/<td[^>]*>退款 · 服务费<\/td>/g) ?? []).toHaveLength(1);
     expect(html.match(/<td[^>]*>退款 · 支付手续费<\/td>/g) ?? []).toHaveLength(1);
   });
@@ -696,11 +696,11 @@ describe("/operator/jobs/:jobId/ledger 渲染：Dispute 退 Requester 的行仍�
     });
   }
 
-  it("zh-CN：两行类型列都是 Dispute 裁决，不是 退款 · Job 价格", () => {
+  it("zh-CN：两行类型列都是 Dispute 裁决，不是 退款 · 工单价格", () => {
     const html = renderPage("zh-CN", { rows: disputeRefundRows(), totals: ZERO_TOTALS });
 
     expect(typeCellsOf(html)).toEqual(["Dispute 裁决", "Dispute 裁决"]);
-    expect(html).not.toMatch(/<td[^>]*>退款 · Job 价格<\/td>/);
+    expect(html).not.toMatch(/<td[^>]*>退款 · 工单价格<\/td>/);
   });
 
   it("en：两行类型列都是 Dispute，不是 Refund · Job price", () => {
