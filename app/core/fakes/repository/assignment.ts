@@ -5,7 +5,7 @@ import type { Cents } from "../../money";
 import { IN_PROGRESS_STATUSES, windowsOverlap } from "../../grab-limits";
 import { GrabRejectedError } from "../../marketplace/assignments";
 import { currentAssignmentForJob } from "../../marketplace/shared";
-import { isPlausibleId } from "../../ids";
+import { isPlausibleId, isPlausibleUserId } from "../../ids";
 import { isRatingSide } from "../../rating";
 import {
   assertOperatorJobsPageQuery,
@@ -497,6 +497,17 @@ export class InMemoryAssignmentStore extends InMemoryJobStore implements Assignm
 
   async listAssignments(): Promise<Assignment[]> {
     return this.assignments.map(copyAssignment);
+  }
+
+  async listAssignmentsForWorker(workerId: string): Promise<Assignment[]> {
+    // 语义与 listAssignments 同口径、只按 workerId 过滤（#3299）：任何
+    // 状态（含 withdrawn / No-show 行）都在；this.assignments 本就按
+    // 写入顺序（即 PG 的 seq）排列。形状非法的 userId 不遍历（同
+    // listInProgressAssignmentWindows 的守卫）。
+    if (!isPlausibleUserId(workerId)) return [];
+    return this.assignments
+      .filter((a) => a.workerId === workerId)
+      .map(copyAssignment);
   }
 
   async listOperatorJobsPage(opts: {

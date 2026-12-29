@@ -8485,20 +8485,29 @@ describe("reliabilityDetailFor（#2820）", () => {
     expect(detail.assessment).toEqual(await marketplace.getReliability("w1"));
   });
 
-  it("查库次数与 getReliability 相同：都是一次 listAssignments，不随事件条数增长", async () => {
+  it("查库次数与 getReliability 相同：都是一次 listAssignmentsForWorker（#3299，不整表读取），不随事件条数增长", async () => {
     const store = new InMemoryDisputeStore();
     const { marketplace, repo } = await setup({ disputes: store });
     await repo.createUser({ id: "w1", phone: "+64219600101", role: "worker" });
     let listCalls = 0;
+    let fullListCalls = 0;
+    const originalListAssignmentsForWorker =
+      repo.listAssignmentsForWorker.bind(repo);
+    repo.listAssignmentsForWorker = async (workerId) => {
+      listCalls += 1;
+      return originalListAssignmentsForWorker(workerId);
+    };
     const originalListAssignments = repo.listAssignments.bind(repo);
     repo.listAssignments = async () => {
-      listCalls += 1;
+      fullListCalls += 1;
       return originalListAssignments();
     };
 
     await marketplace.reliabilityDetailFor("w1");
 
     expect(listCalls).toBe(1);
+    // #3299：整表 listAssignments 不再出现在这条读路径上。
+    expect(fullListCalls).toBe(0);
   });
 
   it("目标校验照 workerBanHistory：形状非法 / 不存在 / 不是 Worker 都报 invalid_worker", async () => {
