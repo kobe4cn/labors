@@ -14409,9 +14409,9 @@ test.describe.serial("主链路", () => {
     const cardRow = (label: string) =>
       card.getByText(label, { exact: true }).locator("..");
     for (const [label, amount] of [
-      ["Additional amount", "NZ$30.00"],
-      ["Additional Service Fee", "NZ$1.50"],
-      ["Additional payment fee", "NZ$1.15"],
+      ["Variation amount", "NZ$30.00"],
+      ["Variation Service Fee", "NZ$1.50"],
+      ["Variation payment fee", "NZ$1.15"],
     ] as const) {
       await expect(cardRow(label)).toContainText("Refund processing");
       await expect(cardRow(label)).toContainText(amount);
@@ -14422,9 +14422,9 @@ test.describe.serial("主链路", () => {
     await advanceRefunds();
     await requester.reload();
     for (const [label, amount] of [
-      ["Additional amount", "NZ$30.00"],
-      ["Additional Service Fee", "NZ$1.50"],
-      ["Additional payment fee", "NZ$1.15"],
+      ["Variation amount", "NZ$30.00"],
+      ["Variation Service Fee", "NZ$1.50"],
+      ["Variation payment fee", "NZ$1.15"],
     ] as const) {
       await expect(cardRow(label)).toContainText("Refunded");
       await expect(cardRow(label)).not.toContainText("Refund processing");
@@ -14462,7 +14462,7 @@ test.describe.serial("主链路", () => {
       });
       await expect(zhHeading).toHaveCount(1);
       const zhCard = zhHeading.locator("..");
-      for (const label of ["追加金额", "追加的平台服务费", "追加支付手续费"]) {
+      for (const label of ["Variation 金额", "Variation 平台服务费", "Variation 支付手续费"]) {
         await expect(
           zhCard.getByText(label, { exact: true }).locator(".."),
         ).toContainText("已退");
