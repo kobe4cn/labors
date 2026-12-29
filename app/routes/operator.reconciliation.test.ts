@@ -503,9 +503,10 @@ describe("/operator/reconciliation loader：四组对账数据", () => {
     expect(withOne.workerCount).toBe(1);
     expect(withThree.workerCount).toBe(3);
     expect(withOne.calls).toEqual(withThree.calls);
-    // previewPayout 固定两次查询（账本、银行账户），加上对账自己的三次。
+    // previewPayout 固定三次查询（账本、银行账户、批次行，#3329 起预览也
+    // 要读批次行算每人笔数），加上对账自己的三次。
     expect(withThree.calls.listLedgerEntries).toBe(2);
-    expect(withThree.calls.listPayoutLines).toBe(1);
+    expect(withThree.calls.listPayoutLines).toBe(2);
     expect(withThree.calls.listPayouts).toBe(1);
     expect(withThree.calls.listWorkerBankAccounts).toBe(1);
     expect(Object.keys(withThree.calls).sort()).toEqual(REPO_METHODS);
@@ -724,12 +725,13 @@ describe("/operator/reconciliation loader：四组对账数据", () => {
         "worker-3": "worker-3",
       });
       expect(withOne.calls).toEqual(withThree.calls);
-      // previewPayout 固定两次查询（账本、银行账户），加上对账自己的三次。
+      // previewPayout 固定三次查询（账本、银行账户、批次行，#3329 起预览也
+      // 要读批次行算每人笔数），加上对账自己的三次。
       // Worker 名（#1689）合并去重后一次批量取回，不随 Worker 数增长。
       expect(withThree.calls.getUsersByIds).toBe(1);
       expect(withThree.calls.listWorkerBankAccounts).toBe(1);
       expect(withThree.calls.listLedgerEntries).toBe(2);
-      expect(withThree.calls.listPayoutLines).toBe(1);
+      expect(withThree.calls.listPayoutLines).toBe(2);
       expect(withThree.calls.listPayouts).toBe(1);
       // 没有别的查询：整份调用表只有会话取用户（getUser）和上面四个方法，
       // 不会跟着 Worker 数多出别的方法。

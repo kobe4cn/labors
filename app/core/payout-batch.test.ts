@@ -11,7 +11,12 @@ import type {
   WorkerBankAccountForPayout,
 } from "./ports";
 import { planPayout } from "./payout-summary";
-import { coveredPayableEntryIds, draftPayoutBatch, splitPayoutPlan } from "./payout-batch";
+import {
+  coveredPayableEntryIds,
+  draftPayoutBatch,
+  splitPayoutPlan,
+  uncoveredPayableEntryIds,
+} from "./payout-batch";
 
 const NOW = new Date("2026-12-14T08:00:00Z");
 
@@ -119,6 +124,36 @@ describe("coveredPayableEntryIds：pending / paid 行的条目算已覆盖，fai
 
   it("没有批次行时是空集合", () => {
     expect(coveredPayableEntryIds([]).size).toBe(0);
+  });
+});
+
+describe("uncoveredPayableEntryIds：每位 Worker 本批将覆盖的 PAYABLE 入账条目（#3329）", () => {
+  it("failed 行的条目重新计入，pending / paid 行的条目不计，顺序随账本", () => {
+    const ledger = [
+      entry("SECURED:job-1", "PAYABLE:w1", 10_000, "e-w1-job"),
+      entry("BONUS", "PAYABLE:w1", 2_550, "e-w1-bonus"),
+      entry("SECURED:job-2", "PAYABLE:w2", 10_000, "e-w2-job"),
+      entry("SECURED:job-3", "PAYABLE:w2", 3_000, "e-w2-job2"),
+    ];
+
+    const ids = uncoveredPayableEntryIds(["w1", "w2"], ledger, [
+      batchLine("w2", "paid", ["e-w2-job"]),
+      // failed 行的钱已退回 PAYABLE（#1311），它的条目要能再次入批
+      batchLine("w1", "failed", ["e-w1-job"]),
+    ]);
+
+    expect(ids.get("w1")).toEqual(["e-w1-job", "e-w1-bonus"]);
+    expect(ids.get("w2")).toEqual(["e-w2-job2"]);
+  });
+
+  it("名单外的 Worker 的条目不收；名单内没有应付条目的 Worker 是空数组", () => {
+    // w3 在名单里但账本上没有它的 PAYABLE 入账 → 空数组；w2 有入账但不在
+    // 名单里 → 不收，Map 里没有它的键。
+    const ids = uncoveredPayableEntryIds(["w1", "w3"], LEDGER, []);
+
+    expect(ids.get("w1")).toEqual(["e-w1-job"]);
+    expect(ids.get("w3")).toEqual([]);
+    expect(ids.has("w2")).toBe(false);
   });
 });
 

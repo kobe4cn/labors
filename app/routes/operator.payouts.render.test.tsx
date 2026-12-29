@@ -9,6 +9,7 @@ import { createRoutesStub } from "react-router";
 import { describe, expect, it } from "vitest";
 
 import OperatorPayoutsPage, {
+  PayoutConfirmLines,
   PayoutDrawerLines,
   PayoutTotals,
   type loader,
@@ -28,6 +29,7 @@ const EMPTY_DATA: LoaderData = {
   payoutTotal: 0,
   workerCount: 0,
   missingBankAccount: [],
+  previewLines: [],
   lastPayoutAt: "—",
   rows: [],
 };
@@ -130,10 +132,19 @@ function stripTags(markup: string): string {
   return markup.replace(/<[^>]+>/g, "");
 }
 
+/** 页面里 <dialog> 之外的标记：确认弹窗在 SSR 标记里始终渲染，里面还有
+ *  工人明细表（#3329）——取历史表格 / 全页表头时先去掉弹窗，别把弹窗里
+ *  的行列收进来（写法同 operator.warranty-claims.$claimId.test.tsx 的
+ *  h2s）。 */
+function outsideDialogs(html: string): string {
+  return html.replace(/<dialog[^>]*>[\s\S]*?<\/dialog>/g, "");
+}
+
 /** 历史表格的数据行：每格去掉标签后的文字，按页面行序。SSR 只渲染历史
- *  这一张表（抽屉要选中行才渲染），表头行没有 td、自然被滤掉。 */
+ *  这一张表（抽屉要选中行才渲染，确认弹窗里的明细表已去掉），表头行没有
+ *  td、自然被滤掉。 */
 function historyRows(html: string): string[][] {
-  return [...html.matchAll(/<tr[^>]*>(.*?)<\/tr>/gs)]
+  return [...outsideDialogs(html).matchAll(/<tr[^>]*>(.*?)<\/tr>/gs)]
     .map((row) =>
       [...row[1]!.matchAll(/<td\b[^>]*>(.*?)<\/td>/gs)].map((cell) =>
         stripTags(cell[1]!),
@@ -143,8 +154,8 @@ function historyRows(html: string): string[][] {
 }
 
 function headerTexts(html: string): string[] {
-  return [...html.matchAll(/<th\b[^>]*>(.*?)<\/th>/gs)].map((match) =>
-    stripTags(match[1]!),
+  return [...outsideDialogs(html).matchAll(/<th\b[^>]*>(.*?)<\/th>/gs)].map(
+    (match) => stripTags(match[1]!),
   );
 }
 
@@ -249,10 +260,12 @@ describe("打款页：历史表格", () => {
     ]);
     // 数字列（Worker 数 + 三项合计）的 th / td 都带 text-right
     // tabular-nums（DataTable 的 align）：表头 4 个，数据 3 行 × 4 个。
-    expect(html.match(/<th [^>]*class="[^"]*text-right[^"]*"/g)).toHaveLength(
+    // 只数 <dialog> 之外的：确认弹窗的明细表（#3329）也有右对齐的 th。
+    const outside = outsideDialogs(html);
+    expect(outside.match(/<th [^>]*class="[^"]*text-right[^"]*"/g)).toHaveLength(
       4,
     );
-    expect(html.match(/<td [^>]*class="[^"]*text-right[^"]*"/g)).toHaveLength(
+    expect(outside.match(/<td [^>]*class="[^"]*text-right[^"]*"/g)).toHaveLength(
       12,
     );
   });
@@ -898,5 +911,75 @@ describe("打款页：发放 Additional Bonus 表单（#1223）", () => {
     expect(html).toContain(">发放奖励</button>");
     // 成功 / 错误提示只随 fetcher.data 出现（SSR 静态标记里没有），交互
     // 状态由 e2e 覆盖；键与英文一致由 i18n 字典的类型约束保证。
+  });
+});
+
+// #3329：Run payout 确认弹窗里的工人明细表——项目没装 jsdom，弹窗要点
+// 「Run payout」才渲染，直接渲染导出的 PayoutConfirmLines（PayoutDrawerLines
+// 同款理由）。列按 <th>/<td> 断言；底部的合计金额就是弹窗的实付总额。
+describe("打款页：确认弹窗的工人明细表（#3329）", () => {
+  const CONFIRM_LINES: LoaderData["previewLines"] = [
+    {
+      workerId: "worker-1",
+      workerName: "Worker 1",
+      entryCount: 2,
+      amount: 12_050,
+    },
+    {
+      workerId: "worker-3",
+      workerName: "王大锤",
+      entryCount: 1,
+      amount: 6_000,
+    },
+  ];
+
+  const renderConfirmLines = (
+    lines: LoaderData["previewLines"],
+    lang: Lang = "en",
+  ) =>
+    renderToStaticMarkup(
+      <PayoutConfirmLines lines={lines} payoutTotal={18_050} lang={lang} />,
+    );
+
+  /** 明细表的数据行：每格去掉标签后的文字，按行序。合计行不在表里
+   *  （是表格下面的 <p>），不会被收进来。 */
+  function confirmCellTexts(html: string): string[][] {
+    return [...html.matchAll(/<tr[^>]*>(.*?)<\/tr>/gs)]
+      .map((row) =>
+        [...row[1]!.matchAll(/<td\b[^>]*>(.*?)<\/td>/gs)].map((cell) =>
+          stripTags(cell[1]!),
+        ),
+      )
+      .filter((cells) => cells.length > 0);
+  }
+
+  it("三列表头 Worker / Entries / Amount，每位待打款工人一行名字、笔数、金额", () => {
+    const html = renderConfirmLines(CONFIRM_LINES);
+
+    // 表头按 <th> 断言，行按 <td>（防空过：先确认两行都在）
+    const thead = html.match(/<thead>(.*?)<\/thead>/s)![1]!;
+    expect(headerTexts(thead)).toEqual(["Worker", "Entries", "Amount"]);
+    expect(confirmCellTexts(html)).toEqual([
+      ["Worker 1", "2", "NZ$120.50"],
+      ["王大锤", "1", "NZ$60.00"],
+    ]);
+  });
+
+  it("底部合计行：金额 = payoutTotal（与弹窗的实付汇总、确认按钮一致），笔数 = 各行之和", () => {
+    const html = renderConfirmLines(CONFIRM_LINES);
+
+    expect(paragraphTexts(html)).toEqual(["Total3NZ$180.50"]);
+  });
+
+  it("zh-CN：表头与合计是中文（工人 / 笔数 / 实付金额 / 合计），行内容不变", () => {
+    const html = renderConfirmLines(CONFIRM_LINES, "zh-CN");
+
+    const thead = html.match(/<thead>(.*?)<\/thead>/s)![1]!;
+    expect(headerTexts(thead)).toEqual(["工人", "笔数", "实付金额"]);
+    expect(paragraphTexts(html)).toEqual(["合计3NZ$180.50"]);
+    expect(confirmCellTexts(html)).toEqual([
+      ["Worker 1", "2", "NZ$120.50"],
+      ["王大锤", "1", "NZ$60.00"],
+    ]);
   });
 });

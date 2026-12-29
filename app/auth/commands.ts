@@ -189,11 +189,11 @@ import {
 import type { LedgerEntry } from "../core/ledger";
 import type { EquipmentId } from "../core/equipment";
 import type { Cents } from "../core/money";
+import type { PayoutPreviewLine } from "../core/payout-batch";
 import type {
   PayoutBatchResultDetailed,
   PayoutLineResultWithWorker,
 } from "../core/payout-result";
-import type { PayoutPlanLine } from "../core/payout-summary";
 import { jobViewFor, jobViewForOpenJobBrowsing } from "../core/job-view";
 import {
   GrabRejectedError,
@@ -933,12 +933,12 @@ export interface Commands {
   listPayouts(): Promise<Payout[]>;
   /**
    * 财务 Operator 的三个只读查询（#1309，ADR 0015）：打款预览（这次
-   * runPayout 会入批的行 + 有应付但没有银行账户的 Worker）、一个批次和
-   * 它的批次行（批次不存在时 undefined）、全部批次行。预览只是调用
-   * 那一刻的快照，runPayout 在锁内重算，以锁内的为准。
+   * runPayout 会入批的行，每人带「笔数」#3329 + 有应付但没有银行账户的
+   * Worker）、一个批次和它的批次行（批次不存在时 undefined）、全部批次
+   * 行。预览只是调用那一刻的快照，runPayout 在锁内重算，以锁内的为准。
    */
   previewPayout(): Promise<{
-    lines: PayoutPlanLine[];
+    lines: PayoutPreviewLine[];
     missingBankAccount: string[];
   }>;
   /**

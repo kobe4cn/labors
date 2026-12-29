@@ -9,8 +9,13 @@ import {
 } from "../additional-bonus";
 import { isPlausibleId, isPlausibleUserId } from "../ids";
 import type { LedgerEntry } from "../ledger";
-import { draftPayoutBatch, splitPayoutPlan } from "../payout-batch";
-import { planPayout, type PayoutPlanLine } from "../payout-summary";
+import {
+  draftPayoutBatch,
+  splitPayoutPlan,
+  uncoveredPayableEntryIds,
+  type PayoutPreviewLine,
+} from "../payout-batch";
+import { planPayout } from "../payout-summary";
 import {
   recordPayoutBatchResultDetailed,
   recordPayoutResult,
@@ -88,13 +93,13 @@ export interface PayoutCommands {
   runPayout(operatorId: string): Promise<Payout>;
   /**
    * 打款预览（只读，给财务页的确认弹窗用）：这次 runPayout 会入批的
-   * 行（金额、扣回额与随后的批次一致）和有应付但没有银行账户的
-   * Worker。不拿 exclusive("payout") 锁：只是调用那一刻的快照，
-   * runPayout 自己在锁内重算，预览与实际建批之间隔了一次 Payout 时
-   * 以锁内的为准。
+   * 行（金额、扣回额与随后的批次一致，每人另带「笔数」——本批将覆盖
+   * 的 PAYABLE 入账条数，#3329）和有应付但没有银行账户的 Worker。不拿
+   * exclusive("payout") 锁：只是调用那一刻的快照，runPayout 自己在锁内
+   * 重算，预览与实际建批之间隔了一次 Payout 时以锁内的为准（笔数同）。
    */
   previewPayout(): Promise<{
-    lines: PayoutPlanLine[];
+    lines: PayoutPreviewLine[];
     missingBankAccount: string[];
   }>;
   /** 已发生的 Payout 记录（时间、Operator）。新批次的 lines 为空。 */
@@ -255,11 +260,24 @@ export function createPayoutCommands(ctx: MarketplaceContext): PayoutCommands {
       // 的 Worker、金额就是随后建批的（锁内重算，见接口注释）。
       // 银行账户读普通列表、不走解密入口：预览只需知道有没有账户，不读
       // 账号、不依赖密钥，按最小权限不解密（ADR 0015）。
-      const [ledgerEntries, accounts] = await Promise.all([
+      // 每人「笔数」（#3329）与建批行共用 uncoveredPayableEntryIds：多读
+      // 一次已有的批次行（与账本、账户并行的固定三次查询），不逐人查。
+      const [ledgerEntries, accounts, existingLines] = await Promise.all([
         repo.listLedgerEntries(),
         repo.listWorkerBankAccounts(),
+        repo.listPayoutLines(),
       ]);
-      return splitPayoutPlan(planPayout(ledgerEntries), accounts);
+      const split = splitPayoutPlan(planPayout(ledgerEntries), accounts);
+      const entryIds = uncoveredPayableEntryIds(
+        split.lines.map((line) => line.workerId),
+        ledgerEntries,
+        existingLines,
+      );
+      const lines: PayoutPreviewLine[] = split.lines.map((line) => ({
+        ...line,
+        entryCount: entryIds.get(line.workerId)?.length ?? 0,
+      }));
+      return { lines, missingBankAccount: split.missingBankAccount };
     },
 
     listPayouts() {
