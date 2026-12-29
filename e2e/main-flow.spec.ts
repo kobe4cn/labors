@@ -72,6 +72,7 @@ import {
 import {
   advanceRefunds,
   backdateReworkOrder,
+  confirmLateTopUp,
   disputes,
   e2ePhotoStore,
   marketplace,
@@ -5909,6 +5910,87 @@ test.describe.serial("主链路", () => {
 
     await cancelE2eJob("requester-1", job.id);
     await cancelE2eJob("requester-1", staleJob.id);
+  });
+
+  // webhook 抢先付款后再放弃补付（#3407，PAY-040，ADR 0018）：夹具直写库
+  // 造 pending Price Change 补付并写 PI id（confirmTopUp 只认记录上的
+  // intent），打开详情页点「放弃补付」弹出确认框后，后台用
+  // confirmLateTopUp（与 webhook 同一命令）把这笔推进成 applied——价格
+  // 120 → 150、账本多 Secured Amount 与 Service Fee 两笔。再点确认：
+  // action 回 409，页面出现 role="alert" 的「无法放弃」提示，URL 仍是
+  // 本详情页，价格与账本不再变动；中文界面同一流程用第二张单验文案。
+  test("放弃补付时 webhook 已先付款：显示「这笔补付已经付款成功，无法放弃」提示、仍在本页、价格账本不变，中英两套（#3407）", async () => {
+    const page = requesterPage!;
+    const ledgerCount = async (jobId: string) =>
+      (await repo.listLedgerEntries()).filter((e) => e.jobId === jobId)
+        .length;
+    const seedPaidAfterDialog = async (
+      title: string,
+      abandonName: string,
+    ) => {
+      const job = await publishE2eJob("requester-1", title);
+      const topUp = await repo.savePendingTopUp({
+        jobId: job.id,
+        kind: "price_change",
+        newPrice: assertCents(15000),
+        amount: assertCents(3000),
+        fee: assertCents(150),
+      });
+      const intentId = `pi_e2e3407${Date.now()}`;
+      await repo.setTopUpPaymentIntent(topUp.id, intentId);
+      await page.goto(`/requester/jobs/${job.id}`);
+      const abandon = page.getByRole("button", { name: abandonName });
+      await expect(abandon).toHaveCount(1);
+      await abandon.click();
+      const dialog = page.getByRole("dialog");
+      await expect(dialog).toBeVisible();
+      // 确认框开着时 webhook 先到：补付转 applied，价格与账本已变。
+      await confirmLateTopUp(topUp.id, intentId);
+      expect((await repo.getTopUp(topUp.id))?.status).toBe("applied");
+      expect((await repo.getJob(job.id))?.price).toBe(15000);
+      const ledgerAfterWebhook = await ledgerCount(job.id);
+      const response = page.waitForResponse(
+        (r) =>
+          r.request().method() === "POST" &&
+          new URL(r.url()).pathname.startsWith(`/requester/jobs/${job.id}`),
+      );
+      await dialog.getByRole("button", { name: abandonName }).click();
+      expect((await response).status()).toBe(409);
+      return { job, topUp, ledgerAfterWebhook };
+    };
+
+    const en = await seedPaidAfterDialog(
+      "E2E abandon top-up already paid job",
+      "Abandon top-up",
+    );
+    await expect(
+      page.getByRole("alert").filter({
+        hasText:
+          "This top-up has already been paid, so it can no longer be abandoned",
+      }),
+    ).toBeVisible();
+    await expect(page).toHaveURL(new RegExp(`/requester/jobs/${en.job.id}$`));
+    expect((await repo.getTopUp(en.topUp.id))?.status).toBe("applied");
+    expect((await repo.getJob(en.job.id))?.price).toBe(15000);
+    expect(await ledgerCount(en.job.id)).toBe(en.ledgerAfterWebhook);
+
+    await switchLang(page, "zh-CN", "/requester/jobs");
+    const zh = await seedPaidAfterDialog(
+      "E2E abandon top-up already paid zh job",
+      "放弃补付",
+    );
+    await expect(
+      page
+        .getByRole("alert")
+        .filter({ hasText: "这笔补付已经付款成功，无法放弃" }),
+    ).toBeVisible();
+    await expect(page).toHaveURL(new RegExp(`/requester/jobs/${zh.job.id}$`));
+    expect((await repo.getJob(zh.job.id))?.price).toBe(15000);
+    expect(await ledgerCount(zh.job.id)).toBe(zh.ledgerAfterWebhook);
+    await switchLang(page, "en", "/requester/jobs");
+
+    await cancelE2eJob("requester-1", en.job.id);
+    await cancelE2eJob("requester-1", zh.job.id);
   });
 
   // 补付权限（#2353，#2172 拆 3/4，ADR 0010 / 0018）：Organization 单的
