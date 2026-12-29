@@ -20,8 +20,8 @@ if (!pgTestUrl()) {
 export const describePg = describe.skipIf(!pgTestUrl());
 
 /**
- * audit_log 挡全表清空的触发器（0117 迁移加，AUD-014）在不在：旧库还没跑
- * 0117 时跳过禁用，不报错。按名字查 pg_class / pg_trigger，不 cast regclass
+ * audit_log 挡全表清空的触发器（0121 迁移加，AUD-014）在不在：旧库还没跑
+ * 0121 时跳过禁用，不报错。按名字查 pg_class / pg_trigger，不 cast regclass
  * ——表还不存在时 cast 会直接抛错。
  */
 async function auditLogNoTruncateTriggerExists(
@@ -35,7 +35,7 @@ async function auditLogNoTruncateTriggerExists(
 
 /**
  * 清空所有表（迁移先跑过）。对账本用全表清空：它不走按行移除的路径，
- * 不会触发 0001 迁移加的只插入触发器。audit_log 的清空走 0117 加的语句级
+ * 不会触发 0001 迁移加的只插入触发器。audit_log 的清空走 0121 加的语句级
  * 触发器：在本事务里先 DISABLE、清完再 ENABLE，DDL 随事务提交，出错
  * ROLLBACK 不会把禁用状态留在测试库里；TRUNCATE 与两条 ALTER 都在同一条
  * 连接上执行（DISABLE 持有 audit_log 的排他锁，换连接会等锁到死锁）。

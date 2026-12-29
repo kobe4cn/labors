@@ -848,6 +848,13 @@
       "when": 1798528441647,
       "tag": "0120_cold_jazinda",
       "breakpoints": true
+    },
+    {
+      "idx": 121,
+      "version": "7",
+      "when": 1798540114446,
+      "tag": "0121_audit_log_no_truncate",
+      "breakpoints": true
     }
   ]
 }
