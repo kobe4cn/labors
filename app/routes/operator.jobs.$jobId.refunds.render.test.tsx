@@ -202,6 +202,12 @@ function cardListOf(html: string): string {
   return ul![1];
 }
 
+/** 整页里所有 md:hidden 卡片列表（待登记与失败退款各一份）删掉之后的
+ *  剩余部分（#3340 起失败退款表也是双布局，页面级断言只数桌面那份）。 */
+function desktopPartOf(html: string): string {
+  return html.replace(/<ul class="flex flex-col gap-3 md:hidden">[\s\S]*?<\/ul>/g, "");
+}
+
 /** 文字等于 text 的 <dt> 个数。 */
 function dtCount(html: string, text: string): number {
   return html.match(new RegExp(`<dt[^>]*>${text}</dt>`, "g"))?.length ?? 0;
@@ -738,7 +744,9 @@ describe("/operator/jobs/:jobId/refunds 渲染：失败的退款区块（#2371�
     expect(cellTags(html, "Canceled")).toHaveLength(1);
     expect(html).toContain("NZ$50.00");
     // 两条行按钮：可作废的那条可用；未满 24 小时的禁用且带可作废时刻。
-    const buttons = buttonTagsByName(html, "Void and re-dispatch");
+    // #3340 起双布局，按钮在桌面表格与手机卡片各渲染一份，表格侧按容器
+    // 定位（手机卡片侧的断言在下面的用例里）。
+    const buttons = buttonTagsByName(tablePartOf(html), "Void and re-dispatch");
     expect(buttons).toHaveLength(2);
     const readyRows = rowsContaining(html, "re_void_ready1");
     expect(readyRows).toHaveLength(1);
@@ -773,7 +781,7 @@ describe("/operator/jobs/:jobId/refunds 渲染：失败的退款区块（#2371�
     expect(html.match(/<th[^>]*>操作<\/th>/)).toHaveLength(1);
     expect(cellTags(html, "失败")).toHaveLength(1);
     expect(cellTags(html, "已取消")).toHaveLength(1);
-    const buttons = buttonTagsByName(html, "作废并重新派发");
+    const buttons = buttonTagsByName(tablePartOf(html), "作废并重新派发");
     expect(buttons).toHaveLength(2);
     const readyRows = rowsContaining(html, "re_void_ready1");
     expect(readyRows[0]!.match(/<button\b[^>]*disabled/g)).toBeNull();
@@ -796,11 +804,95 @@ describe("/operator/jobs/:jobId/refunds 渲染：失败的退款区块（#2371�
         offlineTransfer={undefined}
       />,
     );
-    const buttons = buttonTagsByName(html, "Void and re-dispatch");
-    expect(buttons).toHaveLength(2);
-    for (const button of buttons) {
-      expect(button).toMatch(/<button\b[^>]*disabled/);
+    // #3340 起双布局：表格与手机卡片各渲染一份，两边各恰好两个、全部禁用。
+    for (const part of [tablePartOf(html), cardListOf(html)]) {
+      const buttons = buttonTagsByName(part, "Void and re-dispatch");
+      expect(buttons).toHaveLength(2);
+      for (const button of buttons) {
+        expect(button).toMatch(/<button\b[^>]*disabled/);
+      }
     }
+  });
+
+  it("手机卡片（#3340）：金额、状态、退款号都在；可作废卡按钮可用不带时刻，未满 24 小时卡禁用并写明可作废时刻", () => {
+    const html = renderToStaticMarkup(
+      <FailedRefundsTable
+        rows={VOID_ROWS}
+        lang="en"
+        busy={false}
+        onVoid={() => {}}
+        jobId="job-1"
+        offlineTransfer={undefined}
+      />,
+    );
+    // 表格五列的字段都进卡片：卡片按 <li> 切开（列表以 <li> 开头，切开
+    // 不会带出空首段），逐张断言。
+    const cards = cardListOf(html)
+      .split(/(?=<li>)/)
+      .filter((card) => card.startsWith("<li>"));
+    expect(cards).toHaveLength(2);
+    const readyCard = cards.find((card) => card.includes("re_void_ready1"));
+    const waitCard = cards.find((card) => card.includes("re_void_wait_1"));
+    expect(readyCard).toBeDefined();
+    expect(waitCard).toBeDefined();
+    for (const card of [readyCard!, waitCard!]) {
+      // 时间与金额都在卡上（金额整串不折行）。
+      expect(card).toContain("19 Dec, 8:00 pm");
+      expect(card).toContain("NZ$50.00");
+      // 标签 / 值 两行：金额、网关状态。
+      expect(dtCount(card, "Amount")).toBe(1);
+      expect(ddAfter(card, "Amount")).toBe("NZ$50.00");
+      expect(dtCount(card, "Status")).toBe(1);
+    }
+    expect(ddAfter(readyCard!, "Status")).toBe("Failed");
+    expect(ddAfter(waitCard!, "Status")).toBe("Canceled");
+    // 可作废卡：按钮可用、卡片按钮整行宽（mt-3 w-full），没有时刻提示。
+    const readyButtons = buttonTagsByName(readyCard!, "Void and re-dispatch");
+    expect(readyButtons).toHaveLength(1);
+    expect(readyButtons[0]!.match(/<button\b[^>]*disabled/g)).toBeNull();
+    // 卡片里的按钮整行宽（mt-3 w-full；Button 把 className 拼在基础类名后）。
+    expect(readyButtons[0]!).toMatch(/class="[^"]*\bmt-3 w-full\b/);
+    expect(readyCard!).not.toContain("less than 24 hours ago");
+    // 未满 24 小时卡：按钮禁用、写明可作废时刻（{time} 已替换）。
+    const waitButtons = buttonTagsByName(waitCard!, "Void and re-dispatch");
+    expect(waitButtons).toHaveLength(1);
+    expect(waitButtons[0]!).toMatch(/<button\b[^>]*disabled/);
+    expect(waitCard!).toContain(
+      "The refund was issued less than 24 hours ago.",
+    );
+    expect(waitCard!).toContain(
+      `It can be voided after ${formatDateTime(new Date(VOID_WAIT.voidableAt), "en")}.`,
+    );
+  });
+
+  it("手机卡片（#3340）：zh-CN 标签与状态、可作废时刻按中文显示", () => {
+    const html = renderToStaticMarkup(
+      <FailedRefundsTable
+        rows={VOID_ROWS}
+        lang="zh-CN"
+        busy={false}
+        onVoid={() => {}}
+        jobId="job-1"
+        offlineTransfer={undefined}
+      />,
+    );
+    const cards = cardListOf(html)
+      .split(/(?=<li>)/)
+      .filter((card) => card.startsWith("<li>"));
+    expect(cards).toHaveLength(2);
+    for (const card of cards) {
+      expect(dtCount(card, "金额")).toBe(1);
+      expect(ddAfter(card, "金额")).toBe("NZ$50.00");
+      expect(dtCount(card, "状态")).toBe(1);
+      expect(buttonTagsByName(card, "作废并重新派发")).toHaveLength(1);
+    }
+    const readyCard = cards.find((card) => card.includes("re_void_ready1"));
+    const waitCard = cards.find((card) => card.includes("re_void_wait_1"));
+    expect(ddAfter(readyCard!, "状态")).toBe("失败");
+    expect(ddAfter(waitCard!, "状态")).toBe("已取消");
+    expect(waitCard!).toContain(
+      `${formatDateTime(new Date(VOID_WAIT.voidableAt), "zh-CN")} 后可作废。`,
+    );
   });
 
   it("en / zh-CN：作废确认框的 dl 显示金额、退款号与网关状态", () => {
@@ -951,10 +1043,12 @@ describe("/operator/jobs/:jobId/refunds 渲染：失败的退款区块（#2371�
   it("页面级 en / zh-CN：带行时区块显示行与按钮，标题按语言显示", () => {
     const en = render({ failedRefunds: VOID_ROWS });
     expect(headingTagsByName(en, 2, "Failed refunds")).toHaveLength(1);
-    expect(buttonTagsByName(en, "Void and re-dispatch")).toHaveLength(2);
+    // #3340 起失败退款表也是双布局，页面级只数桌面那份（手机卡片侧的
+    // 断言在失败退款卡片的用例里）。
+    expect(buttonTagsByName(desktopPartOf(en), "Void and re-dispatch")).toHaveLength(2);
     const zh = render({ lang: "zh-CN", failedRefunds: VOID_ROWS });
     expect(headingTagsByName(zh, 2, "失败的退款")).toHaveLength(1);
-    expect(buttonTagsByName(zh, "作废并重新派发")).toHaveLength(2);
+    expect(buttonTagsByName(desktopPartOf(zh), "作废并重新派发")).toHaveLength(2);
     expect(zh).not.toContain("没有失败的退款");
   });
 
@@ -977,26 +1071,36 @@ describe("/operator/jobs/:jobId/refunds 渲染：登记已线下转账表单（#
         offlineTransfer={undefined}
       />,
     );
-    // 表单挂在 Guarantee 行：提交地址是本页、带 intent 与分录 id。
-    expect(html).toContain('action="/operator/jobs/job-1/refunds"');
-    expect(html).toContain('name="intent" value="offlineTransfer"');
-    expect(
-      html.match(/name="ledgerEntryId" value="entry-g1"/g),
-    ).toHaveLength(1);
-    // 三个字段按元素断言（漏一个要能失败）；转账日期是日期输入。
-    expect(html.match(/<label[^>]*>Transfer date<\/label>/g)).toHaveLength(1);
-    expect(html.match(/<label[^>]*>Bank reference<\/label>/g)).toHaveLength(1);
-    expect(html.match(/<label[^>]*>Note<\/label>/g)).toHaveLength(1);
-    expect(html.match(/name="transferDate"[^>]*type="date"|type="date"[^>]*name="transferDate"/g)).toHaveLength(1);
-    expect(html.match(/name="bankReference"/g)).toHaveLength(1);
-    expect(html.match(/name="note"/g)).toHaveLength(1);
-    expect(html).toContain("Optional");
-    expect(buttonTagsByName(html, "Record offline transfer")).toHaveLength(1);
-    // 否定断言先定位：SECURED 行存在且唯一，它行内没有登记表单。
+    // #3340 起双布局：表单挂在 Guarantee 行，表格与手机卡片各渲染一份，
+    // 两边各恰好一份完整表单（漏一个元素要能失败）。
+    for (const part of [tablePartOf(html), cardListOf(html)]) {
+      expect(part).toContain('action="/operator/jobs/job-1/refunds"');
+      expect(part).toContain('name="intent" value="offlineTransfer"');
+      expect(
+        part.match(/name="ledgerEntryId" value="entry-g1"/g),
+      ).toHaveLength(1);
+      // 三个字段按元素断言（漏一个要能失败）；转账日期是日期输入。
+      expect(part.match(/<label[^>]*>Transfer date<\/label>/g)).toHaveLength(1);
+      expect(part.match(/<label[^>]*>Bank reference<\/label>/g)).toHaveLength(1);
+      expect(part.match(/<label[^>]*>Note<\/label>/g)).toHaveLength(1);
+      expect(part.match(/name="transferDate"[^>]*type="date"|type="date"[^>]*name="transferDate"/g)).toHaveLength(1);
+      expect(part.match(/name="bankReference"/g)).toHaveLength(1);
+      expect(part.match(/name="note"/g)).toHaveLength(1);
+      expect(part).toContain("Optional");
+      expect(buttonTagsByName(part, "Record offline transfer")).toHaveLength(1);
+    }
+    // 否定断言先定位：SECURED 行存在且唯一，它行内没有登记表单（表格侧）。
     const securedRows = rowsContaining(html, "re_void_ready1");
     expect(securedRows).toHaveLength(1);
     expect(securedRows[0]).not.toContain("Record offline transfer");
     expect(securedRows[0]).not.toContain('name="intent"');
+    // 手机卡片侧同样没有：SECURED 行的卡片里既无表单按钮也无 intent。
+    const securedCards = cardListOf(html)
+      .split(/(?=<li>)/)
+      .filter((card) => card.includes("re_void_ready1"));
+    expect(securedCards).toHaveLength(1);
+    expect(securedCards[0]).not.toContain("Record offline transfer");
+    expect(securedCards[0]).not.toContain('name="intent"');
   });
 
   it("zh-CN：表单字段按中文显示（转账日期 / 银行流水号 / 备注 / 选填），按钮是 登记已线下转账", () => {
@@ -1010,11 +1114,13 @@ describe("/operator/jobs/:jobId/refunds 渲染：登记已线下转账表单（#
         offlineTransfer={undefined}
       />,
     );
-    expect(html.match(/<label[^>]*>转账日期<\/label>/g)).toHaveLength(1);
-    expect(html.match(/<label[^>]*>银行流水号<\/label>/g)).toHaveLength(1);
-    expect(html.match(/<label[^>]*>备注<\/label>/g)).toHaveLength(1);
-    expect(html).toContain("选填");
-    expect(buttonTagsByName(html, "登记已线下转账")).toHaveLength(1);
+    for (const part of [tablePartOf(html), cardListOf(html)]) {
+      expect(part.match(/<label[^>]*>转账日期<\/label>/g)).toHaveLength(1);
+      expect(part.match(/<label[^>]*>银行流水号<\/label>/g)).toHaveLength(1);
+      expect(part.match(/<label[^>]*>备注<\/label>/g)).toHaveLength(1);
+      expect(part).toContain("选填");
+      expect(buttonTagsByName(part, "登记已线下转账")).toHaveLength(1);
+    }
   });
 
   it("错误只落在提交那一行：alreadyRecorded 显示在 entry-g1 的表单里，entry-g2 的表单没有", () => {
@@ -1343,7 +1449,8 @@ describe("/operator/jobs/:jobId/refunds 渲染：线下转账登记区块（#305
     );
     expect(cellTags(filled, "GT-0001")).toHaveLength(1);
     expect(cellTags(filled, "Operator 1")).toHaveLength(1);
-    // 失败行同时挂着登记表单（Guarantee 行）。
-    expect(buttonTagsByName(filled, "Record offline transfer")).toHaveLength(1);
+    // 失败行同时挂着登记表单（Guarantee 行）；#3340 起失败退款表双布局，
+    // 页面级只数桌面那份。
+    expect(buttonTagsByName(desktopPartOf(filled), "Record offline transfer")).toHaveLength(1);
   });
 });
