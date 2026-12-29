@@ -1191,7 +1191,8 @@ const VERDICT_EVENTS_3024: EventTableExpectation = {
       "E2E Worker 3024",
       "E2E Operator 3024",
       "E2E Finance 3024",
-      "E2E Operator 3024",
+      // Dispute resolved 的相关人是确认裁决的 finance 运营（R5-19，#3366）。
+      "E2E Finance 3024",
     ],
     "zh-CN": [
       "E2E Worker 3024",
@@ -1202,7 +1203,8 @@ const VERDICT_EVENTS_3024: EventTableExpectation = {
       "E2E Worker 3024",
       "E2E Operator 3024",
       "E2E Finance 3024",
-      "E2E Operator 3024",
+      // Dispute resolved 的相关人是确认裁决的 finance 运营（R5-19，#3366）。
+      "E2E Finance 3024",
     ],
   },
   details: {
@@ -1386,6 +1388,48 @@ test.describe.serial("运营 Job 详情页事件记录：Dispute 与返修申请
         );
       },
     );
+  });
+
+  // #3366 验收标准 3：运营后台 1440×900 截图（裁决单同时带打回行与裁决
+  // 链，一张图同时证明打回相关人与裁决生效相关人两处修正）。手机档的
+  // 存档沿用各 describe 的「两机型中英截图」用例。
+  test("1440×900 中英文截图：打回与裁决链相关人（#3366）", async (
+    { browser },
+    testInfo,
+  ) => {
+    test.setTimeout(300_000);
+    const viewport = { width: 1440, height: 900 };
+    for (const lang of LANGS) {
+      await withContext(
+        browser,
+        { viewport, storageState: operatorState3024 },
+        async (page) => {
+          const jobPath = `/operator/jobs/${verdictJob3024!.id}`;
+          await page.goto(jobPath);
+          await switchLang(page, lang, jobPath);
+          await expectEventRowsTable(page, lang, VERDICT_EVENTS_3024);
+          const section = page
+            .getByRole("heading", { level: 2, name: HEADING[lang], exact: true })
+            .locator("..");
+          await section
+            .getByRole("table")
+            .locator("tbody tr")
+            .first()
+            .scrollIntoViewIfNeeded();
+          const file = testInfo.outputPath(
+            `3366-verdict-1440-${lang}-operator-job.png`,
+          );
+          await page.screenshot({ path: file });
+          const size = await pngSize(file);
+          expect(size.width, file).toBe(viewport.width);
+          expect(size.height, file).toBe(viewport.height);
+          await testInfo.attach(`3366-verdict-1440-${lang}`, {
+            path: file,
+            contentType: "image/png",
+          });
+        },
+      );
+    }
   });
 });
 

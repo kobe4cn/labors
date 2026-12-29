@@ -115,9 +115,10 @@ export async function loader({ request, params }: Route.LoaderArgs) {
   // 门禁已经过了），登记记录走财务命令。查库次数固定，不逐行查。
   const user = await requireOperator(request, "finance");
   // 打开明细页是敏感读（#3106，ADR 0027）：页面上有完整银行账号，按批次
-  // 里的 Worker 去重各记一条。门禁过了、查询之前写；写失败让请求失败，
-  // 账号不下发。
-  await getServerAuditLog().record(
+  // 里的 Worker 去重各记一条。查看类动作走 recordView（#3333）：反复
+  // 刷新页面时同一运营对同一 Worker 10 分钟窗口内只记一条。门禁过了、
+  // 查询之前写；写失败让请求失败，账号不下发。
+  await getServerAuditLog().recordView(
     payoutAuditEntriesPerWorker(user.id, payout.id, lines, "bankAccount.view"),
   );
   const records = await commandsFor(
@@ -353,10 +354,12 @@ function payoutLineAuditEntry(
 }
 
 /** 条目按 Worker 去重：一人一条，跳过的行不写；一行都没有就返回 []
- *  （runAudited / record 对空数组不写）。整批登记（#3281）传本次实际
- *  登记的行；敏感读（#3106，明细页 loader 与 CSV 路由共用，故导出）传
- *  批次全部行，action 分别是 payoutBatch.recordResult / bankAccount.view
- *  / payoutFile.export。只放 ID，范围平台、理由 null（#3269 decided）。 */
+ *  （runAudited / record / recordView 对空数组不写）。整批登记（#3281）
+ *  传本次实际登记的行；敏感读（#3106，明细页 loader 与 CSV 路由共用，
+ *  故导出）传批次全部行，action 分别是 payoutBatch.recordResult /
+ *  bankAccount.view / payoutFile.export（loader 走 recordView 按 10 分钟
+ *  窗口去重，#3333；CSV 导出保持 record 逐次记录）。只放 ID，范围平台、
+ *  理由 null（#3269 decided）。 */
 export function payoutAuditEntriesPerWorker(
   operatorId: string,
   payoutId: string,

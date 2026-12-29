@@ -17,7 +17,18 @@ import { InMemoryRepository } from "./fakes/repository/in-memory-repository";
 auditLogContract("InMemoryAuditLog", async () => {
   // make 每次新建实例：beforeEach 拿到的就是空存储，reset 无事可做
   const clock = new FakeClock(new Date("2026-01-01T00:00:00.000Z"));
-  return { log: new InMemoryAuditLog(clock), reset: async () => {} };
+  const log = new InMemoryAuditLog(clock);
+  return {
+    log,
+    reset: async () => {},
+    // 造历史记录：把时钟拨回 msAgo 毫秒之前写入，再拨回现在（#3333
+    // recordView 窗口去重用例）
+    seedAt: async (entry, msAgo) => {
+      clock.advance(-msAgo);
+      await log.record([entry]);
+      clock.advance(msAgo);
+    },
+  };
 });
 
 // exclusive 在 runAudited 里改取事务级锁（#3267）后，内存实现要与 PG 的

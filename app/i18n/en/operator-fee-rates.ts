@@ -10,13 +10,13 @@ export default {
   "operator.feeRates.metaTitle": "Fee rates · Worko",
   "operator.feeRates.title": "Fee rates",
   "operator.feeRates.description":
-    "The global Service Fee and payment fee, one set for the whole platform. Scheduled changes take effect automatically at their effective time (New Zealand time); a row marked superseded was replaced by a later entry at the same effective time.",
+    "The global Service Fee and Payment Fee, one set for the whole platform. Scheduled changes take effect automatically at their effective time (New Zealand time); a row marked superseded was replaced by a later entry at the same effective time.",
   "operator.feeRates.current.title": "Currently effective",
   "operator.feeRates.pending.title": "Scheduled, not yet effective",
   "operator.feeRates.history.title": "History",
   "operator.feeRates.column.effectiveFrom": "Effective from",
   "operator.feeRates.column.serviceFee": "Service Fee",
-  "operator.feeRates.column.paymentFee": "Payment fee",
+  "operator.feeRates.column.paymentFee": "Payment Fee",
   "operator.feeRates.column.enteredBy": "Entered by",
   "operator.feeRates.column.enteredAt": "Entered at",
   // 两项都是 0 的费率（GLOSSARY「Payment Fee」：设为 0 时由平台承担）。
@@ -36,15 +36,15 @@ export default {
   "operator.feeRates.form.immediate": "Effective immediately",
   "operator.feeRates.form.serviceFeePercent": "Service Fee percent (%)",
   "operator.feeRates.form.serviceFeeFixed": "Service Fee fixed amount (NZ$)",
-  "operator.feeRates.form.paymentFeePercent": "Payment fee percent (%)",
-  "operator.feeRates.form.paymentFeeFixed": "Payment fee fixed amount (NZ$)",
+  "operator.feeRates.form.paymentFeePercent": "Payment Fee percent (%)",
+  "operator.feeRates.form.paymentFeeFixed": "Payment Fee fixed amount (NZ$)",
   // 「不收（平台承担）」勾选框（#3041）：勾上那一项按 0% + NZ$0.00 排期、
   // 输入框禁用；两项各一个、互不影响（ADR 0033 §1）。文案带上费用名，
   // 两个勾选框的可访问名称才能区分（读屏 / 按名称定位）。
   "operator.feeRates.form.serviceFeeOff":
     "Don't charge Service Fee (covered by the platform)",
   "operator.feeRates.form.paymentFeeOff":
-    "Don't charge payment fee (covered by the platform)",
+    "Don't charge Payment Fee (covered by the platform)",
   "operator.feeRates.error.invalidDate":
     "Enter a valid date and time in New Zealand time.",
   "operator.feeRates.error.invalidNumber":

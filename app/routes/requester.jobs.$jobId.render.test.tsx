@@ -110,6 +110,9 @@ const DETAIL_BASE = {
     autoCancelAtText: string;
     refundCents: number;
     serviceFeeCents: number;
+    // #3366 loader 新增：支付手续费净额（netForJob 的 paymentFeeNet，
+    // No-show 全退，ADR 0033 §6）；为 0 时页面不出 Payment Fee 行。
+    paymentFeeCents: number;
   } | null,
   // #2684 loader 新增：Job 已取消且当前 Assignment 是已判 No-show 的
   // withdrawn 记录时下发判定时间（只下发展示文字，不带工人身份），
@@ -1468,23 +1471,50 @@ describe("/requester/jobs/:jobId 渲染：内容翻译（#807，en）", () => {
     description: { text: "修剪草坪并运走", lang: "zh-CN" },
   };
 
-  it("有译文：标题位显示标题译文，描述显示译文，原标题与原描述在「查看原文」里", () => {
+  /** 描述卡（唯一含「Description」<h2> 的 Card）的 HTML 段：标记与
+   *  「Show original」按字段断言（#3373）时限定在这段里，不被标题下方
+   *  的展开区、验收区干扰；先证明存在且唯一再做否定断言（#1101）。 */
+  function descriptionCard(html: string): string {
+    const cards = cardContents(html).filter((card) =>
+      card.includes(">Description</h2>"),
+    );
+    expect(cards).toHaveLength(1);
+    return cards[0]!;
+  }
+
+  /** PageHeader 的 h1 内容（页面上唯一的 <h1>）。 */
+  function h1Of(html: string): string {
+    const h1 = /<h1[^>]*>([\s\S]*?)<\/h1>/.exec(html)?.[1];
+    expect(h1).toBeDefined();
+    return h1!;
+  }
+
+  it("两者都有译文：标题与描述各自带标记，原标题与原描述分别在各自的「查看原文」里", () => {
     const html = renderDetail({
       ...CHINESE,
       translatedTitle: "Garden tidy-up",
       translatedDescription: "Mow the lawn and take it away",
     });
 
-    // 标题位只放译文纯文本（PageHeader 的 h1 里放不了块级元素）。
-    expect(html).toContain("Garden tidy-up");
-    expect(html).toContain("Mow the lawn and take it away");
-    expect(html).toContain("Machine translated");
+    // 标题位只放译文纯文本（PageHeader 的 h1 里放不了块级元素），
+    // 机翻标记在 h1 里；原标题由标题下方自己的「Show original」展开。
+    const h1 = h1Of(html);
+    expect(h1).toContain("Garden tidy-up");
+    expect(h1).toContain("Machine translated");
     expect(html).toContain("Show original");
-    // 原文始终可查看：原标题与原描述都在 details 展开区（在 summary 后）。
     expect(html).toContain("花园整理");
-    expect(html).toContain("修剪草坪并运走");
     expect(html.indexOf("Show original")).toBeLessThan(
       html.indexOf("花园整理"),
+    );
+
+    // 描述字段独立判断：描述卡有自己的标记和「查看原文」，原文在展开区。
+    const card = descriptionCard(html);
+    expect(card).toContain("Mow the lawn and take it away");
+    expect(card).toContain("修剪草坪并运走");
+    expect(card.match(/>Machine translated</g) ?? []).toHaveLength(1);
+    expect(card).toContain("Show original");
+    expect(card.indexOf("Show original")).toBeLessThan(
+      card.indexOf("修剪草坪并运走"),
     );
   });
 
@@ -1500,16 +1530,29 @@ describe("/requester/jobs/:jobId 渲染：内容翻译（#807，en）", () => {
   // #3303（JOB-052）：标题经机器翻译时，PageHeader 的 h1 里也要有
   // Machine translated 标记（与描述等其他机翻字段一致），不能只靠描述区
   // 的 TranslatedText。
-  it("只有标题有译文、描述没有：h1 标题带 Machine translated 标记，描述回落原文", () => {
+  // #3373：标记按字段判断——描述没有译文时只显示原文，不再挂着标题的
+  // 标记和「Show original」被误读成描述是机翻；原标题改收进标题下方
+  // 自己的展开区（在描述卡之外）。
+  it("只有标题有译文：h1 带标记、标题下方展开原标题，描述卡只有原文、无标记无「Show original」", () => {
     const html = renderDetail({ ...CHINESE, translatedTitle: "Garden tidy-up" });
 
-    const h1 = /<h1[^>]*>([\s\S]*?)<\/h1>/.exec(html)?.[1];
-    expect(h1).toBeDefined();
+    const h1 = h1Of(html);
     expect(h1).toContain("Garden tidy-up");
     expect(h1).toContain("Machine translated");
-    // 描述没有译文：主文字回落原文，原文照旧可查看。
-    expect(html).toContain("修剪草坪并运走");
+    // 原标题没有丢：标题的「Show original」仍在，展开区在标题下方。
     expect(html).toContain("Show original");
+    expect(html).toContain("花园整理");
+    expect(html.indexOf("Show original")).toBeLessThan(
+      html.indexOf("花园整理"),
+    );
+
+    // 描述没有译文：描述卡显示原文，不带标题的标记，也没有「Show
+    // original」和展开区（限定在描述卡里断言，标题的展开区不算）。
+    const card = descriptionCard(html);
+    expect(card).toContain("修剪草坪并运走");
+    expect(card).not.toContain("Machine translated");
+    expect(card).not.toContain("Show original");
+    expect(card).not.toContain("<details");
   });
 
   // #3303（CAN-037）：中文界面下 Organization 名义的单，时间窗卡的标签
@@ -6325,6 +6368,7 @@ describe("/requester/jobs/:jobId 渲染：No-show 卡片（#2603）", () => {
       autoCancelAtText: "11 Jan 2027, 10:30 am",
       refundCents: 12000,
       serviceFeeCents: 630,
+      paymentFeeCents: 370,
     },
   };
 
@@ -6349,18 +6393,21 @@ describe("/requester/jobs/:jobId 渲染：No-show 卡片（#2603）", () => {
     ]);
   }
 
-  it("en：标题、判定时间、自动取消时限、退款两行与「Cancel and refund in full」按钮按元素断言", () => {
+  it("en：标题、判定时间、自动取消时限、退款三行加合计与「Cancel and refund in full」按钮按元素断言（#3366）", () => {
     const html = renderDetail(NO_SHOW);
 
     // 页面主体先存在（#1101：否定断言之前目标要先存在）。
     expect(html).toContain("Garden tidy-up");
-    // 卡片标题恰好一处；四行 dl 各就各位，金额在 dd 里。
+    // 卡片标题恰好一处；六行 dl 各就各位，金额在 dd 里，合计 = 三行之和
+    //（与取消退款卡同一口径：Job price / Service Fee / Payment Fee / 合计）。
     const card = noShowCard(html, "Worker marked as No-show");
     expect(dlRows(card)).toEqual([
       ["Marked at", "11 Jan 2027, 8:30 am"],
       ["Auto-cancel deadline", "11 Jan 2027, 10:30 am"],
       ["Job price", "NZ$120.00"],
       ["Service Fee", "NZ$6.30"],
+      ["Payment Fee", "NZ$3.70"],
+      ["Refund total", "NZ$130.00"],
     ]);
     // 全退说明与按钮：按钮恰好一个（确认框由交互测试覆盖，静态渲染不出）。
     expect(textsOf(card, "p")).toContain(
@@ -6369,7 +6416,7 @@ describe("/requester/jobs/:jobId 渲染：No-show 卡片（#2603）", () => {
     expect(buttonTagsByName(html, "Cancel and refund in full")).toHaveLength(1);
   });
 
-  it("zh-CN：标题「工人已被判定 No-show（未到场）」（#2651 验收遗留）、判定时间、自动取消时限与「取消并全额退款」按钮", () => {
+  it("zh-CN：标题「工人已被判定 No-show（未到场）」（#2651 验收遗留）、判定时间、自动取消时限、退款三行加合计与「取消并全额退款」按钮", () => {
     const html = renderDetail(NO_SHOW, "zh-CN");
 
     expect(html).toContain("Garden tidy-up");
@@ -6379,11 +6426,27 @@ describe("/requester/jobs/:jobId 渲染：No-show 卡片（#2603）", () => {
       ["自动取消时限", "11 Jan 2027, 10:30 am"],
       ["工单价格", "NZ$120.00"],
       ["平台服务费", "NZ$6.30"],
+      ["支付手续费", "NZ$3.70"],
+      ["退款合计", "NZ$130.00"],
     ]);
     expect(textsOf(card, "p")).toContain(
       "取消后，工单价格与平台服务费将全额退还。",
     );
     expect(buttonTagsByName(html, "取消并全额退款")).toHaveLength(1);
+  });
+
+  it("支付手续费净额为 0（旧快照平台承担）：没有 Payment Fee 行，合计只算 Job price 与 Service Fee 两项（#3366）", () => {
+    const html = renderDetail({ ...NO_SHOW, noShow: { ...NO_SHOW.noShow, paymentFeeCents: 0 } });
+
+    const card = noShowCard(html, "Worker marked as No-show");
+    const rows = dlRows(card);
+    expect(rows).toEqual([
+      ["Marked at", "11 Jan 2027, 8:30 am"],
+      ["Auto-cancel deadline", "11 Jan 2027, 10:30 am"],
+      ["Job price", "NZ$120.00"],
+      ["Service Fee", "NZ$6.30"],
+      ["Refund total", "NZ$126.30"],
+    ]);
   });
 
   it("已取消的 No-show 单（en）：只剩标题、判定时间与「已取消并全额退款」，时限、金额行和两个按钮都不出现", () => {
@@ -6461,6 +6524,7 @@ describe("/requester/jobs/:jobId 渲染：重新放出按钮与 No-show 状态�
       autoCancelAtText: "11 Jan 2027, 10:30 am",
       refundCents: 12000,
       serviceFeeCents: 630,
+      paymentFeeCents: 370,
     },
   };
 
@@ -6865,6 +6929,7 @@ describe("/requester/jobs/:jobId 渲染：No-show 误判成立（#2734）", () =
         autoCancelAtText: "12 Jan 2027, 10:00 am",
         refundCents: 12000,
         serviceFeeCents: 630,
+        paymentFeeCents: 370,
       },
     };
 
@@ -6884,6 +6949,8 @@ describe("/requester/jobs/:jobId 渲染：No-show 误判成立（#2734）", () =
       ["Auto-cancel deadline", "12 Jan 2027, 10:00 am"],
       ["Job price", "NZ$120.00"],
       ["Service Fee", "NZ$6.30"],
+      ["Payment Fee", "NZ$3.70"],
+      ["Refund total", "NZ$130.00"],
     ]);
     expect(textsOf(enCard, "p")).not.toContain("Appeal upheld");
     expect(textsOf(en, "p")).not.toContain(
@@ -6917,6 +6984,7 @@ describe("/requester/jobs/:jobId 渲染：延长重新放出的提示与输入�
       autoCancelAtText: "11 Jan 2027, 10:30 am",
       refundCents: 12000,
       serviceFeeCents: 630,
+      paymentFeeCents: 370,
     },
   };
 

@@ -75,8 +75,10 @@ const state = vi.hoisted(() => ({
   // store.submit 造核验记录，照片 ref 由测试先传进 PhotoStore。
   identityStore: undefined as InMemoryIdentityVerificationStore | undefined,
   // #3106：敏感读审计走共享 InMemoryAuditLog，测试直读断言写入的记录
-  //（写法同 payout 路由测试）。
+  //（写法同 payout 路由测试）。#3333：审计时钟可拨（缺省 NOW），
+  // recordView 的 10 分钟窗口去重用例用它推时间。
   auditLog: undefined as InMemoryAuditLog | undefined,
+  auditNow: undefined as Date | undefined,
 }));
 
 vi.mock("../db/repository.server", async () => {
@@ -100,7 +102,7 @@ vi.mock("../core/audit-log.server", async () => {
   const { InMemoryAuditLog } = await import("../core/audit-log");
   return {
     getServerAuditLog: () =>
-      (state.auditLog ??= new InMemoryAuditLog({ now: () => NOW })),
+      (state.auditLog ??= new InMemoryAuditLog({ now: () => state.auditNow ?? NOW })),
   };
 });
 
@@ -368,6 +370,7 @@ beforeEach(async () => {
   state.warrantyClaimStore = undefined;
   state.identityStore = undefined;
   state.auditLog = undefined;
+  state.auditNow = undefined;
   for (const user of TEST_USERS) {
     await state.repo.createUser(user);
   }
@@ -2051,9 +2054,11 @@ describe("/photos/:ref loader：身份核验自拍", () => {
 
 // 敏感读审计（#3106，ADR 0027）：Operator 经 /photos/:ref 查看身份核验
 // 证件照（含工作权利证明，同一 kind "id"）、自拍与 Worker Credential
-// 证件照时各记一条；Worker 本人与 Requester 的查看不是 Operator 的
-// 敏感读，不记。写入在授权通过之后、读存储之前：审计写失败整个请求
-// 500，照片不下发；授权通过后存储里没有文件的 404 也保留这条审计。
+// 证件照时各记一条（#3333 起：查看类走 recordView，同一运营对同一对象
+// 同一动作 10 分钟窗口内只记一条）；Worker 本人与 Requester 的查看不是
+// Operator 的敏感读，不记。写入在授权通过之后、读存储之前：审计写失败
+// 整个请求 500，照片不下发；授权通过后存储里没有文件的 404 也保留这条
+// 审计。
 describe("/photos/:ref loader：敏感读审计（#3106，ADR 0027）", () => {
   const OPERATORS = [
     { viewerLabel: "Operator general", userId: "operator-general" },
@@ -2278,7 +2283,7 @@ describe("/photos/:ref loader：敏感读审计（#3106，ADR 0027）", () => {
     },
   );
 
-  it("Operator 用 .data 请求读 Credential 证件照：同样写一条（每次取图都记）", async () => {
+  it("Operator 用 .data 请求读 Credential 证件照：同样写一条", async () => {
     stubS3Env();
     routes = await loadRoutes();
     const ref = await putPhoto();
@@ -2293,6 +2298,64 @@ describe("/photos/:ref loader：敏感读审计（#3106，ADR 0027）", () => {
     expect(rows[0]).toMatchObject({
       action: "credentialPhoto.view",
       object: { type: "credential", id: "wc-audit-1" },
+    });
+  });
+
+  it("10 分钟内反复取同一张证件照（页面 + .data）：只记一条；恰好满 10 分钟后再取，新记一条（#3333）", async () => {
+    stubS3Env();
+    routes = await loadRoutes();
+    const idRef = await putPhoto();
+    const recordId = await seedIdentityVerification({
+      idPhotoRef: idRef,
+      selfieRef: await putPhoto(),
+    });
+    const cookie = await loginAs("operator-general");
+
+    // 页面与 .data 两次取图同键（同运营、同动作 identityPhoto.view、
+    // 同对象该核验记录）：窗口内只留先写入的那条
+    expect((await routes.loader(loadPhoto(idRef, cookie))).status).toBe(200);
+    expect(
+      (await routes.loader(loadPhoto(idRef, cookie, ".data"))).status,
+    ).toBe(200);
+    const first = await auditRows();
+    expect(first.total).toBe(1);
+    expect(first.rows[0]).toMatchObject({
+      action: "identityPhoto.view",
+      object: { type: "identityVerification", id: recordId },
+    });
+
+    // 恰好推满 10 分钟：距今「严格小于 10 分钟」才在窗口内，恰好 10
+    // 分钟的旧记录不拦新写入
+    state.auditNow = new Date(NOW.getTime() + 10 * 60 * 1000);
+    expect((await routes.loader(loadPhoto(idRef, cookie))).status).toBe(200);
+    const second = await auditRows();
+    expect(second.total).toBe(2);
+    expect(second.rows[0]!.occurredAt).toEqual(state.auditNow);
+  });
+
+  it("同一核验记录先取证件照再取自拍：同动作同对象，10 分钟内只记一条（#3333）", async () => {
+    stubS3Env();
+    routes = await loadRoutes();
+    const idRef = await putPhoto();
+    const selfieRef = await putPhoto();
+    const recordId = await seedIdentityVerification({
+      idPhotoRef: idRef,
+      selfieRef,
+    });
+    const cookie = await loginAs("operator-general");
+
+    // 证件照与自拍都写 identityPhoto.view、对象都是该核验记录：窗口内
+    // 第二次取图不再落行
+    expect((await routes.loader(loadPhoto(idRef, cookie))).status).toBe(200);
+    expect((await routes.loader(loadPhoto(selfieRef, cookie))).status).toBe(
+      200,
+    );
+    const { total, rows } = await auditRows();
+    expect(total).toBe(1);
+    expect(rows[0]).toMatchObject({
+      action: "identityPhoto.view",
+      subject: { type: "user", id: "worker-1" },
+      object: { type: "identityVerification", id: recordId },
     });
   });
 
@@ -2429,7 +2492,7 @@ describe("/photos/:ref loader：敏感读审计（#3106，ADR 0027）", () => {
     const cookie = await loginAs("operator-general");
     // 先物化审计单例再注入 reject：loader 拿到的是同一个实例。
     const log = routes.getServerAuditLog();
-    const recordSpy = vi.spyOn(log, "record").mockRejectedValue(
+    const recordViewSpy = vi.spyOn(log, "recordView").mockRejectedValue(
       new Error("audit down"),
     );
     const getSpy = vi.spyOn(routes.getServerPhotoStore(), "get");
@@ -2439,7 +2502,7 @@ describe("/photos/:ref loader：敏感读审计（#3106，ADR 0027）", () => {
     await expect(routes.loader(loadPhoto(idRef, cookie))).rejects.toThrow(
       "audit down",
     );
-    expect(recordSpy).toHaveBeenCalledTimes(1);
+    expect(recordViewSpy).toHaveBeenCalledTimes(1);
     expect(getSpy).not.toHaveBeenCalled();
   });
 });

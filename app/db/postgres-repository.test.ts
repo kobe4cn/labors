@@ -1292,7 +1292,92 @@ describePg("PostgresRepository 契约", () => {
   auditLogContract("PostgresAuditLog", async () => ({
     log: new PostgresAuditLog(pool),
     reset: () => truncateAll(pool),
+    // 造历史记录（#3333 recordView 窗口去重用例）：audit_log 只追加
+    // （触发器拒 UPDATE / DELETE），历史时刻只能在插入时指定 occurred_at
+    // （先例：下面「时间区间 [from, to)」用例）。now() 是本条语句自己的
+    // 时刻，减去 msAgo 毫秒即「msAgo 之前」。
+    seedAt: async (entry, msAgo) => {
+      await pool.query(
+        `INSERT INTO audit_log (
+           id, occurred_at, actor_kind, actor_user_id, action,
+           subject_type, subject_id, object_type, object_id,
+           scope_organization_id, reason
+         ) VALUES (
+           gen_random_uuid(), now() - ($1 * interval '1 millisecond'),
+           $2, $3, $4, $5, $6, $7, $8, $9, $10
+         )`,
+        [
+          msAgo,
+          entry.actor.kind,
+          entry.actor.kind === "user" ? entry.actor.userId : null,
+          entry.action,
+          entry.subject?.type ?? null,
+          entry.subject?.id ?? null,
+          entry.object?.type ?? null,
+          entry.object?.id ?? null,
+          entry.scopeOrganizationId ?? null,
+          entry.reason ?? null,
+        ],
+      );
+    },
   }));
+
+  // recordView（#3333）PG 专属部分：窗口去重行为由合约锁，这里锁查询
+  // 次数——一次 SELECT 加一次 INSERT，不随条目数增长（#1101）；全部被
+  // 去重时只有 SELECT、不发 INSERT。
+  describe("PostgresAuditLog.recordView 查询次数（PG 专属，#3333）", () => {
+    let log: PostgresAuditLog;
+
+    const viewEntry = (userId: string, subjectId: string): AuditEntry => ({
+      actor: { kind: "user", userId },
+      action: "identityPhoto.view",
+      subject: { type: "user", id: subjectId },
+      object: { type: "identityVerification", id: "iv-1" },
+      scopeOrganizationId: null,
+      reason: null,
+    });
+
+    beforeEach(async () => {
+      await truncateAll(pool);
+      log = new PostgresAuditLog(pool);
+    });
+
+    it("查库次数是常数：3 条条目也是一次 SELECT 加一次 INSERT", async () => {
+      const query = vi.spyOn(pool, "query");
+      try {
+        await log.recordView([
+          viewEntry("operator-1", "worker-1"),
+          viewEntry("operator-1", "worker-2"),
+          viewEntry("operator-2", "worker-1"),
+        ]);
+        // mockRestore 会清掉调用记录，次数断言必须在 restore 之前
+        expect(query).toHaveBeenCalledTimes(2);
+      } finally {
+        query.mockRestore();
+      }
+      const count = await pool.query<{ n: number }>(
+        "SELECT count(*)::int AS n FROM audit_log",
+      );
+      // 批内不同键的三条都落库
+      expect(count.rows[0]!.n).toBe(3);
+    });
+
+    it("全部被去重：只有一次 SELECT，不发 INSERT、不落行", async () => {
+      await log.recordView([viewEntry("operator-1", "worker-1")]);
+      const query = vi.spyOn(pool, "query");
+      try {
+        await log.recordView([viewEntry("operator-1", "worker-1")]);
+        // mockRestore 会清掉调用记录，次数断言必须在 restore 之前
+        expect(query).toHaveBeenCalledTimes(1);
+      } finally {
+        query.mockRestore();
+      }
+      const count = await pool.query<{ n: number }>(
+        "SELECT count(*)::int AS n FROM audit_log",
+      );
+      expect(count.rows[0]!.n).toBe(1);
+    });
+  });
 
   // runAudited（#3173，语义同 #3099）：业务写经 currentAmbientTx() 与审计
   // 行同事务提交；条目校验在 fn 返回之后做，审计插入失败连业务写一起
@@ -5689,6 +5774,104 @@ describePg("clearAssignmentLocations 8 列置 NULL（PG 专属）", () => {
     for (const column of Object.values(rows[0])) {
       expect(column).toBeNull();
     }
+  });
+
+  it("带 bands 清理后距离档落库：只给一相时另一相列保持 NULL（#3325 第 7 项）", async () => {
+    const makeAccepted = async (title: string, workerId: string) => {
+      const job = await repo.saveJob(openJob(title));
+      const claimed = await repo.claimJob(job.id, workerId, GRAB_AT);
+      if (claimed === undefined) {
+        throw new Error("前置 claimJob 意外返回 undefined");
+      }
+      const accepted: Assignment = {
+        ...claimed,
+        status: "accepted",
+        acceptedAt: new Date("2026-01-05T12:10:00.000Z"),
+        checkInLocation: {
+          lat: -36.8485,
+          lng: 174.7633,
+          accuracyM: 13,
+          capturedAt: new Date("2026-01-05T09:04:30.000Z"),
+        },
+        evidence: {
+          photoRefs: ["photo-1"],
+          note: { text: "all done", lang: "en" },
+          submittedAt: new Date("2026-01-05T11:40:00.000Z"),
+          location: {
+            lat: -41.2865,
+            lng: 174.7762,
+            accuracyM: 0,
+            capturedAt: new Date("2026-01-05T11:39:30.000Z"),
+          },
+        },
+      };
+      const saved = await repo.transitionAssignment(accepted, {
+        status: "grabbed",
+        rejections: 0,
+        variations: 0,
+        variationPending: false,
+        disputed: false,
+      });
+      if (saved === undefined) {
+        throw new Error("前置 transitionAssignment 意外返回 undefined");
+      }
+      return accepted;
+    };
+    const both = await makeAccepted("距离档双相落库", "worker-1");
+    const checkInOnly = await makeAccepted("距离档只给一相", "worker-2");
+
+    expect(
+      await repo.clearAssignmentLocations(
+        [both.id, checkInOnly.id],
+        new Map([
+          [both.id, { checkIn: "within500m", evidence: "beyond2km" }],
+          [checkInOnly.id, { checkIn: "unavailable" }],
+        ]),
+      ),
+    ).toBe(2);
+
+    const { rows } = await pool.query(
+      `SELECT id, check_in_distance_band, evidence_distance_band,
+              check_in_lat, evidence_located_at
+         FROM assignments WHERE id = ANY($1) ORDER BY id`,
+      [[both.id, checkInOnly.id]],
+    );
+    expect(rows).toHaveLength(2);
+    const byId = new Map(rows.map((row) => [row.id as string, row]));
+    expect(byId.get(both.id)?.check_in_distance_band).toBe("within500m");
+    expect(byId.get(both.id)?.evidence_distance_band).toBe("beyond2km");
+    // 该相没给值：距离档列保持 NULL，读回才无此键
+    expect(byId.get(checkInOnly.id)?.check_in_distance_band).toBe("unavailable");
+    expect(byId.get(checkInOnly.id)?.evidence_distance_band).toBeNull();
+    // 8 列定位仍全 NULL
+    expect(byId.get(both.id)?.check_in_lat).toBeNull();
+    expect(byId.get(both.id)?.evidence_located_at).toBeNull();
+  });
+
+  it("距离档列拒绝白名单以外的值：CHECK 约束生效（#3325 第 7 项）", async () => {
+    const job = await repo.saveJob(openJob("距离档 CHECK"));
+    const claimed = await repo.claimJob(job.id, "worker-1", GRAB_AT);
+    if (claimed === undefined) {
+      throw new Error("前置 claimJob 意外返回 undefined");
+    }
+
+    const rejection = pool.query(
+      `UPDATE assignments SET check_in_distance_band = '500m' WHERE id = $1`,
+      [claimed.id],
+    );
+    await expect(rejection).rejects.toMatchObject({ code: "23514" });
+    await expect(rejection).rejects.toThrow(
+      /assignments_check_in_distance_band_check/,
+    );
+
+    const evidenceRejection = pool.query(
+      `UPDATE assignments SET evidence_distance_band = '2km+' WHERE id = $1`,
+      [claimed.id],
+    );
+    await expect(evidenceRejection).rejects.toMatchObject({ code: "23514" });
+    await expect(evidenceRejection).rejects.toThrow(
+      /assignments_evidence_distance_band_check/,
+    );
   });
 });
 

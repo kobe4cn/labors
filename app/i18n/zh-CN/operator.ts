@@ -23,7 +23,7 @@ const zhCN: Record<keyof typeof enOperator, string> = {
   // Service Fee 列，跟随全局的 Category（#3028）：显示当前生效的全局费率，
   // 库里残留的列值不透出（供以后切回单独设置时回填）。
   "operator.categories.serviceFee.followsGlobal": "跟随全局（当前 {rate}）",
-  // Payment fee 列（#3046）：列名与费率页 operator.feeRates.column.paymentFee
+  // Payment Fee 列（#3046）：列名与费率页 operator.feeRates.column.paymentFee
   // 的中文一致（「支付手续费」）。
   "operator.categories.column.paymentFee": "支付手续费",
   "operator.categories.paymentFee.followsGlobal": "跟随全局（当前 {rate}）",

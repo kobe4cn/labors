@@ -188,7 +188,11 @@ import {
 } from "../requester/payment-return";
 import { usePaymentReturnPolling } from "../requester/payment-return-poller";
 import { getServerContentTranslator } from "../translate/translator.server";
-import { MachineTranslatedMark, TranslatedText } from "../ui/translated-text";
+import {
+  MachineTranslatedMark,
+  TranslatedText,
+  TranslatedTitleOriginal,
+} from "../ui/translated-text";
 import { Alert } from "../ui/alert";
 import { Button } from "../ui/button";
 import { Card } from "../ui/card";
@@ -287,8 +291,9 @@ type AcceptanceDistanceData =
 
 /** 一栏的距离行数据（#1901）：locationCheckTarget 选对比点后判定；
  * 没有精确坐标才查 suburb 中心点（nz-suburbs 大表只在服务端动态
- * import，不进客户端 bundle，写法同 app/auth/commands.ts）。 */
-async function acceptanceDistanceRow(
+ * import，不进客户端 bundle，写法同 app/auth/commands.ts）。导出供
+ * 测试与运营证据页（locationCheckView）对口径（#3347）。 */
+export async function acceptanceDistanceRow(
   job: Job,
   phase: LocationCheckPhase,
   fix: GeoFix | undefined,
@@ -1004,6 +1009,10 @@ export async function loader({ request, params }: Route.LoaderArgs) {
           autoCancelAtText: formatDateTime(noShowAutoCancelAt(noShowAt, job), lang),
           refundCents: cancelRefundCents ?? 0,
           serviceFeeCents: cancelFeeNetCents ?? 0,
+          // 支付手续费净额（netForJob，不新算）：No-show 全退（ADR 0033
+          // §6），卡片与取消退款卡一样列出这一行；为 0（旧快照平台承担）
+          // 时页面不渲染该行。
+          paymentFeeCents: cancelPaymentFeeNetCents ?? 0,
         };
   // No-show 取消后的说明（#2684）：Job 已取消（手动取消与 #2553 的自动
   // 取消落库后都是 cancelled，ADR 0022：价格与 Service Fee 全额退款）
@@ -3645,7 +3654,8 @@ export default function RequesterJobDetailPage() {
         title={
           <span className="flex flex-wrap items-center gap-3">
             {/* 标题只放译文纯文本：TranslatedText 是块级元素进不了
-                PageHeader 的 h1，原文收进描述区的 <details>（#807）。 */}
+                PageHeader 的 h1，原标题收进标题下方的「Show original」
+                展开区（#807、#3373）。 */}
             {translatedTitle ?? title}
             {/* 标题是机翻内容时同样加标记（#3303，JOB-052）：写法同
                 Worker 详情页标题下方的标记，全站样式一致；译文为空串按
@@ -3684,6 +3694,14 @@ export default function RequesterJobDetailPage() {
             </Button>
           </div>
         }
+      />
+      {/* 标题的原文（#3373）：机翻标记只属于标题字段，原标题由标题
+          下方自己的「Show original」展开；描述字段的标记与展开区由
+          TranslatedText 按描述自身判断，两者互不影响。 */}
+      <TranslatedTitleOriginal
+        lang={lang}
+        translatedTitle={translatedTitle}
+        original={title}
       />
       {/* 时间窗口单独成块（#159）：不再挂在「工单描述」标题下面，
           免得被当成描述的一部分；写法同 Worker 详情页的时间窗口 Card。
@@ -3735,15 +3753,15 @@ export default function RequesterJobDetailPage() {
         <h2 className="text-base font-semibold">
           {t(lang, "requester.jobDetail.descriptionTitle")}
         </h2>
-        {/* 描述与标题的原文收进 <details>（#807）：用户内容保存原文，
-            界面上始终可以查看原文（#5）。originalTitle 只在标题有译文时
-            才传（translatedTitle 为 undefined 时不显示空的原标题行）。 */}
+        {/* 描述的原文收进 <details>（#807）：用户内容保存原文，界面上
+            始终可以查看原文（#5）。标记与展开按描述字段自身判断（#3373）：
+            描述没有译文时只显示原文，不挂标题的标记；原标题在标题下方
+            的 TranslatedTitleOriginal 里。 */}
         <div className="mt-3 text-sm">
           <TranslatedText
             lang={lang}
             original={description.text}
             translated={translatedDescription}
-            originalTitle={translatedTitle ? title : undefined}
           />
         </div>
       </Card>
@@ -4249,6 +4267,31 @@ export default function RequesterJobDetailPage() {
                   </dt>
                   <dd>
                     <Money cents={noShow.serviceFeeCents} lang={lang} />
+                  </dd>
+                </div>
+                {/* 支付手续费净额为 0（旧快照平台承担）时不渲染该行，同
+                    确认框的写法；合计行加总显示的分项，金额不新算。 */}
+                {noShow.paymentFeeCents > 0 && (
+                  <div className="flex items-baseline justify-between gap-4 py-1.5">
+                    <dt className="text-muted-foreground">
+                      {priceLabels.paymentFee}
+                    </dt>
+                    <dd>
+                      <Money cents={noShow.paymentFeeCents} lang={lang} />
+                    </dd>
+                  </div>
+                )}
+                <div className="mt-1.5 flex items-baseline justify-between gap-4 border-t-2 border-foreground pt-1.5 font-semibold">
+                  <dt>{t(lang, "requester.jobDetail.refundTotal")}</dt>
+                  <dd>
+                    <Money
+                      cents={
+                        noShow.refundCents +
+                        noShow.serviceFeeCents +
+                        noShow.paymentFeeCents
+                      }
+                      lang={lang}
+                    />
                   </dd>
                 </div>
               </>

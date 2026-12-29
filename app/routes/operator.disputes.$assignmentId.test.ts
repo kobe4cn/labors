@@ -34,6 +34,7 @@ import {
 } from "../core/fakes/translation";
 import type { Assignment, GeoFix, LocalizedText, NewJob, Translator } from "../core/ports";
 import { haversineKm, type LatLng } from "../core/geo";
+import { snapLatLng } from "../core/geo-fix";
 import type { TranslateContent } from "../core/translation";
 import { countingProxy } from "../test/counting-proxy";
 import {
@@ -1319,8 +1320,9 @@ describe("/operator/disputes/:assignmentId loader：定位与地图链接（#152
   });
 
   // 定位核对（#1902）：对比点按 locationCheckTarget 选（Job 地址），
-  // 距离取整到米、超过 500 米判 Mismatch。期望米数按 haversineKm 现算
-  //（同 dispute-evidence.test.ts），坐标与原始浮点不进核对结果。
+  // 距离取整到米、超过 500 米判 Mismatch。期望米数按 haversineKm 现算，
+  // 定位先规范化到落库精度（#3347，与 locationCheck 的判定口径一致；
+  // 同 dispute-evidence.test.ts），坐标与原始浮点不进核对结果。
   it("定位核对（#1902）：两行各下发精确距离与 Mismatch 判定，结果里没有坐标", async () => {
     const { route } = await loadRoute();
     const address: LatLng = { lat: -36.9471, lng: 174.876 };
@@ -1351,12 +1353,16 @@ describe("/operator/disputes/:assignmentId loader：定位与地图链接（#152
 
     expect(data.locationCheck.checkIn).toEqual({
       kind: "exact",
-      meters: Math.round(haversineKm(address, fixNorthOf(600)) * 1000),
+      meters: Math.round(
+        haversineKm(address, snapLatLng(fixNorthOf(600))) * 1000,
+      ),
       mismatch: true,
     });
     expect(data.locationCheck.completion).toEqual({
       kind: "exact",
-      meters: Math.round(haversineKm(address, fixNorthOf(320)) * 1000),
+      meters: Math.round(
+        haversineKm(address, snapLatLng(fixNorthOf(320))) * 1000,
+      ),
       mismatch: false,
     });
     // 核对结果不带坐标：坐标只走上面的 location（#40 决定 2）。
