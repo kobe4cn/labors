@@ -54,6 +54,7 @@ import {
 } from "../core/ports/open-phase";
 import { createOtpService } from "../auth/otp-service";
 import { balances, type NewLedgerEntry } from "../core/ledger";
+import { refundDispatchRule } from "../core/refund-dispatch";
 import { outstandingRecovery } from "../core/recovery";
 import { planPayout } from "../core/payout-summary";
 import {
@@ -3673,6 +3674,143 @@ describePg("listPendingRefundEntries（PG 专属，#1014）", () => {
     } finally {
       query.mockRestore();
     }
+  });
+});
+
+// #3298 的 PG 专属部分：jobRefunded 通知占位表在两池并发下同一键只占
+// 一次；两个调度进程同时各派发一轮时，每个退满的 Job 恰好发一条
+// jobRefunded——即 STR-008 / STR-011 看到的重复通知被占位挡住。InMemory
+// 单线程没有真并发，只在 PG 跑。
+describePg("claimJobRefundedNotice 与两进程并发派发（PG，#3298）", () => {
+  let poolA: Pool;
+  let poolB: Pool;
+  let repoA: PostgresRepository;
+  let repoB: PostgresRepository;
+  const AT = new Date("2026-06-02T09:30:00.000Z");
+
+  beforeAll(async () => {
+    poolA = new Pool({ connectionString: pgTestUrl() });
+    poolB = new Pool({ connectionString: pgTestUrl() });
+    await runMigrations(poolA);
+    await runMigrations(poolB);
+    repoA = new PostgresRepository(poolA);
+    repoB = new PostgresRepository(poolB);
+  });
+
+  beforeEach(async () => {
+    await truncateAll(poolA);
+  });
+
+  afterAll(async () => {
+    await poolA.end();
+    await poolB.end();
+  });
+
+  /**
+   * 一张付款已结算的 Job 加一条待派发的退款分录：意图建在传入的网关
+   * 替身上再回填 job_payments，两个进程共用同一替身时重放同一幂等键
+   * 返回同一笔退款（对齐 Stripe）。
+   */
+  async function seedPending(n: number, payments: FakePaymentGateway) {
+    const intent = await payments.createPaymentIntent({
+      jobId: `job-holder-${n}`,
+      amount: 10_500,
+    });
+    await payments.succeed(intent.id);
+    const job = await repoA.saveJobAwaitingPayment(openJob(`待派发 ${n}`), {
+      price: 10_000,
+      fee: 500,
+    });
+    await repoA.setJobPaymentIntent(job.id, intent.id);
+    const entry = await repoA.appendLedgerEntry({
+      at: AT,
+      from: `SECURED:${job.id}`,
+      to: "REQUESTER:requester-1",
+      amount: 10_000,
+      jobId: job.id,
+      memo: "Refund Secured Amount",
+    });
+    return { jobId: job.id, entryId: entry.id, intentId: intent.id };
+  }
+
+  it("两池并发 claim 同一键（Promise.all）恰好一个 true，占位只落一行", async () => {
+    const payments = new FakePaymentGateway();
+    const { jobId, entryId, intentId } = await seedPending(1, payments);
+    // 分录先退满（落退款记录），claim 的「还有待派发分录」放行，才走到占位
+    await repoA.recordGatewayRefund({
+      ledgerEntryId: entryId,
+      jobId,
+      paymentIntentId: intentId,
+      amount: 10_000,
+      reference: `re_claim_${intentId}`,
+      createdAt: AT,
+    });
+
+    // 不依赖谁先到：恰好一个占到
+    const [a, b] = await Promise.all([
+      repoA.claimJobRefundedNotice(jobId, entryId),
+      repoB.claimJobRefundedNotice(jobId, entryId),
+    ]);
+    expect([a, b].filter(Boolean)).toHaveLength(1);
+    // 落败的一方之后同键再 claim 也是 false；占位恰好一行
+    expect(await repoB.claimJobRefundedNotice(jobId, entryId)).toBe(false);
+    const rows = await poolA.query(
+      "select job_id, last_entry_id from job_refunded_notices",
+    );
+    expect(rows.rows).toEqual([{ job_id: jobId, last_entry_id: entryId }]);
+  });
+
+  it("两个调度进程同时各派发一轮：每个退满的 Job 恰好一条 jobRefunded，退款只落一笔", async () => {
+    // 两个进程共用同一网关替身：第二个进程的重放拿到同一笔退款、落库
+    // 被 ON CONFLICT 吞掉，两边都能走完轮次、都到占位——通知恰好一条
+    // 靠的就是占位
+    const payments = new FakePaymentGateway();
+    const seeded = [
+      await seedPending(2, payments),
+      await seedPending(3, payments),
+    ];
+    const notifierA = new FakeNotifier();
+    const notifierB = new FakeNotifier();
+    const ruleA = refundDispatchRule({
+      repo: repoA,
+      payments,
+      notifier: notifierA,
+    });
+    const ruleB = refundDispatchRule({
+      repo: repoB,
+      payments,
+      notifier: notifierB,
+    });
+
+    await Promise.all([ruleA(AT), ruleB(AT)]);
+
+    // 每个退满的 Job 在两个进程合计恰好一条，收件人是 Requester 本人
+    const notices = [...notifierA.items, ...notifierB.items];
+    expect(notices).toHaveLength(2);
+    const refunds = notices.filter((item) => item.event.kind === "jobRefunded");
+    expect(refunds).toHaveLength(2);
+    for (const { jobId } of seeded) {
+      expect(
+        refunds
+          .filter(
+            (item) =>
+              item.event.kind === "jobRefunded" && item.event.jobId === jobId,
+          )
+          .map(({ userId, event }) => ({ userId, event })),
+      ).toEqual([
+        { userId: "requester-1", event: { kind: "jobRefunded", jobId } },
+      ]);
+    }
+    // 每条分录的退款只落一笔；占位恰好两行（每 Job 一行）
+    const outcomes = await repoA.listGatewayRefundOutcomes(
+      seeded.map((seed) => seed.jobId),
+    );
+    expect(outcomes.refunds).toHaveLength(2);
+    expect(outcomes.refunds.map((refund) => refund.ledgerEntryId).sort()).toEqual(
+      seeded.map((seed) => seed.entryId).sort(),
+    );
+    const rows = await poolA.query("select job_id from job_refunded_notices");
+    expect(rows.rows).toHaveLength(2);
   });
 });
 
