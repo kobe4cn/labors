@@ -2968,6 +2968,19 @@ export class PostgresRepository implements Repository {
     return rows.map(assignmentFromRow);
   }
 
+  async listAssignmentsForWorker(workerId: string) {
+    // 形状非法的 userId 不查库（同 listInProgressAssignmentWindows）。
+    if (!isPlausibleUserId(workerId)) return [];
+    // 一条查询（#3299：getReliability 不再整表读取），排序与 fake 一致
+    // （seq 升序 = 写入顺序）；任何状态（含 withdrawn / No-show 行）都在。
+    const rows = await this.db
+      .select()
+      .from(schema.assignments)
+      .where(eq(schema.assignments.workerId, workerId))
+      .orderBy(schema.assignments.seq);
+    return rows.map(assignmentFromRow);
+  }
+
   async listOperatorJobsPage(opts: {
     filter: OperatorJobsFilter;
     limit: number;
