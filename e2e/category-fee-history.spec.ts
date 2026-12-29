@@ -95,6 +95,14 @@ async function resetPaymentFee(): Promise<void> {
   );
 }
 
+/** exterior-washing 的平台服务费恢复预置值 + 跟随全局（#3426 起本文件会改它）。 */
+async function resetServiceFee(): Promise<void> {
+  await pool.query(
+    "UPDATE categories SET fee_bps = 500, fee_fixed = 30, fee_follows_global = true WHERE id = $1",
+    [CATEGORY_ID],
+  );
+}
+
 test.describe.serial("Category 费率修改记录（#3054）", () => {
   test.setTimeout(180_000);
 
@@ -135,6 +143,9 @@ test.describe.serial("Category 费率修改记录（#3054）", () => {
       // 污染后面按全局费率算金额的 spec（fee-rates-scenario 的重置不恢复
       // 支付手续费）。放 finally：关 context 出错也要恢复。
       await resetPaymentFee();
+      // 平台服务费同理（#3426 的「不收」场景改过它）：恢复预置值 +
+      // 跟随全局，不依赖后面的 spec 自己重置。
+      await resetServiceFee();
     }
   });
 
@@ -205,5 +216,38 @@ test.describe.serial("Category 费率修改记录（#3054）", () => {
       }),
     ).toHaveCount(0);
     await expect(general.getByText("No changes yet.")).toHaveCount(0);
+  });
+
+  // 服务费「不收」三态（#3426）：财务设「不收」保存 → 重开编辑页 off
+  // 选中且没有费率输入框；切回「跟随全局」保存 → 重开回显「跟随全局」。
+  // 只动平台服务费区块，支付手续费保持上一场景留下的关闭不碰。
+  test("财务：服务费设「不收」重开回显 off 且无输入框，切回「跟随全局」回显 global", async () => {
+    await openCategoryEdit(finance);
+
+    // 设「不收」保存 → 跳回列表。radio 按表单字段名定位（feeMode 是
+    // 服务费组独有；支付手续费组另有同名「off」单选）。
+    await finance.locator('input[name="feeMode"][value="off"]').check();
+    await finance.getByRole("button", { name: "Save changes" }).click();
+    await expect(finance).toHaveURL(new RegExp(`${CATEGORIES}$`));
+
+    // 重开编辑页：「不收」选中、没有服务费费率输入框（输入框只在
+    // 自定义模式渲染，这里断言不存在——不只是隐藏）。
+    await openCategoryEdit(finance);
+    const offRadio = finance.locator('input[name="feeMode"][value="off"]');
+    await expect(offRadio).toBeChecked();
+    await expect(finance.locator('input[name="feePercent"]')).toHaveCount(0);
+    await expect(finance.locator('input[name="feeFixed"]')).toHaveCount(0);
+
+    // 切回「跟随全局」保存 → 重开回显「跟随全局」（此时费率输入框也不
+    // 在，跟随全局同样不渲染输入框）。
+    await finance.locator('input[name="feeMode"][value="global"]').check();
+    await finance.getByRole("button", { name: "Save changes" }).click();
+    await expect(finance).toHaveURL(new RegExp(`${CATEGORIES}$`));
+    await openCategoryEdit(finance);
+    await expect(
+      finance.locator('input[name="feeMode"][value="global"]'),
+    ).toBeChecked();
+    await expect(finance.locator('input[name="feePercent"]')).toHaveCount(0);
+    await expect(finance.locator('input[name="feeFixed"]')).toHaveCount(0);
   });
 });

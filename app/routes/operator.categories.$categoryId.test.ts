@@ -868,6 +868,72 @@ describe("/operator/categories/:categoryId action：Service Fee 只许财务改�
     expect(saved?.serviceFeeRate).toEqual({ bps: 500, fixed: 30 });
   });
 
+  // 「不收」（#3426）：decided 口径——存储沿用 feeFollowsGlobal=false +
+  // serviceFeeRate 0/0（不加迁移），读回时 loader 判成 off。与支付手续费
+  // off 同款：输入框塞脏值也不校验（off 不读），读回对象上没有
+  // feeFollowsGlobal 键。
+  it("财务选「不收」保存：302，读回 0/0 且无 feeFollowsGlobal 键；费率输入框塞脏值也不校验（off 不读）", async () => {
+    const { route, commitLogin } = await loadRoute();
+    const cookie = await loginOperator(commitLogin, "finance");
+
+    const response = (await route.action(
+      actionArgs(
+        "plumbing",
+        editForm({ feeMode: "off", feePercent: "abc", feeFixed: "-1" }),
+        { Cookie: cookie },
+      ),
+    )) as Response;
+
+    expect(response.status).toBe(302);
+    const saved = await state.repo!.getCategory("plumbing");
+    expect(saved).not.toHaveProperty("feeFollowsGlobal");
+    expect(saved?.serviceFeeRate).toEqual({ bps: 0, fixed: 0 });
+  });
+
+  it("财务从不收切回「跟随全局」保存：读回 feeFollowsGlobal true，费率保留库里现值 0/0（loader 回显 global）", async () => {
+    const { route, commitLogin } = await loadRoute();
+    const cookie = await loginOperator(commitLogin, "finance");
+    // 先切成不收，再改回跟随全局（表单残留输入框值也不吞）。
+    await route.action(
+      actionArgs(
+        "plumbing",
+        editForm({ feeMode: "off", feePercent: "abc", feeFixed: "-1" }),
+        { Cookie: cookie },
+      ),
+    );
+
+    const response = (await route.action(
+      actionArgs(
+        "plumbing",
+        editForm({ feeMode: "global", feePercent: "6", feeFixed: "0" }),
+        { Cookie: cookie },
+      ),
+    )) as Response;
+
+    expect(response.status).toBe(302);
+    const saved = await state.repo!.getCategory("plumbing");
+    expect(saved?.feeFollowsGlobal).toBe(true);
+    // 跟随全局只改标记：费率保留库里现值（此时是 0/0），回显按跟随全局。
+    expect(saved?.serviceFeeRate).toEqual({ bps: 0, fixed: 0 });
+  });
+
+  it("普通运营提交 feeMode=off：403，服务费不变（不能借「不收」改费率，#3426）", async () => {
+    const { route, commitLogin } = await loadRoute();
+    const cookie = await loginOperator(commitLogin, "general");
+    const before = await state.repo!.getCategory("plumbing");
+
+    const caught = await catchThrown(() =>
+      route.action(
+        actionArgs("plumbing", editForm({ feeMode: "off" }), {
+          Cookie: cookie,
+        }),
+      ),
+    );
+
+    expect((caught as { init?: ResponseInit }).init?.status).toBe(403);
+    expect(await state.repo!.getCategory("plumbing")).toEqual(before);
+  });
+
   // overrides 显式标注 Record<string, string>：各用例的键不同，推断出的
   // 联合类型会带 `feeFixed?: undefined`，过不了 editForm 的参数类型。
   it.each<
@@ -2065,6 +2131,42 @@ describe("/operator/categories/:categoryId loader", () => {
     // 库里这份费率是财务切「单独设置」时的回填值。
     expect(data.categoryServiceFee).toEqual({ bps: 500, fixed: 30 });
   });
+
+  // 服务费三态读回（#3426）：off 按 decided 口径从值判出——单独设置且
+  // 0/0 判「不收」，不加迁移；单独设置非零仍是 custom，跟随全局仍是
+  // global。values.feeMode 是普通运营只读文案与财务单选回填的共同来源。
+  it.each([
+    {
+      label: "跟随全局（费率残留 0/0 也不算不收）",
+      save: { feeFollowsGlobal: true, serviceFeeRate: { bps: 0, fixed: 0 } },
+      mode: "global" as const,
+    },
+    {
+      label: "单独设置 0/0（不收）",
+      save: { feeFollowsGlobal: false, serviceFeeRate: { bps: 0, fixed: 0 } },
+      mode: "off" as const,
+    },
+    {
+      label: "单独设置 600/0（自定义）",
+      save: { feeFollowsGlobal: false, serviceFeeRate: { bps: 600, fixed: 0 } },
+      mode: "custom" as const,
+    },
+  ])(
+    "loader：$label——values.feeMode 回填 $mode",
+    async ({ save, mode }) => {
+      const { route, commitLogin } = await loadRoute();
+      const cookie = await loginOperator(commitLogin, "general");
+      const plumbing = (await state.repo!.getCategory("plumbing"))!;
+      // false 存后读回无键 = 单独设置（列语义，contract 同款写法）。
+      await state.repo!.saveCategory({ ...plumbing, ...save });
+
+      const data = (await route.loader(
+        loaderArgs("plumbing", { Cookie: cookie }),
+      )) as { values: Record<string, string> };
+
+      expect(data.values.feeMode).toBe(mode);
+    },
+  );
 
   // 支付手续费（#3045）：loader 下发全局当前值、当前模式与生效值；
   // 普通运营只读文案与财务单选/输入框回填都用这份。
