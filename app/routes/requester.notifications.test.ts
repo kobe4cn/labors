@@ -1110,7 +1110,8 @@ describe("jobNoShowAutoCancelled 通知（#2897）：Requester 一侧的双语�
    * 共用 loader 直测（写法照上面 jobRefunded describe 的 textsOf）：
    * 造一张默认种子的 Job（标题 "Garden tidy-up"），发
    * jobNoShowAutoCancelled 两条——一条 jobId 真实（插标题）、一条
-   * jobId 不存在（回落编号）。
+   * jobId 不存在（回落编号）。#3312（CAN-020）：自动取消与退款是两条
+   * 通知，文案明说「退款到账后会再通知你」，两条有明确关联。
    */
   async function textsOf(lang: "en" | "zh-CN") {
     vi.resetModules();
@@ -1145,15 +1146,15 @@ describe("jobNoShowAutoCancelled 通知（#2897）：Requester 一侧的双语�
 
   it("en：完整文案带 Job 标题，标题取不到时回落 Job 编号", async () => {
     expect(await textsOf("en")).toEqual([
-      'The worker didn\'t show up, so job "Garden tidy-up" has been cancelled automatically. The full amount will be refunded to your original payment method.',
-      'The worker didn\'t show up, so job "job-gone" has been cancelled automatically. The full amount will be refunded to your original payment method.',
+      'The worker didn\'t show up, so job "Garden tidy-up" has been cancelled automatically. We\'ll notify you again once the full refund has been sent.',
+      'The worker didn\'t show up, so job "job-gone" has been cancelled automatically. We\'ll notify you again once the full refund has been sent.',
     ]);
   });
 
   it("zh-CN：完整文案带 Job 标题（Worker 照译名表写「工人」、Job 写「工单」）", async () => {
     expect(await textsOf("zh-CN")).toEqual([
-      "工人未到场，工单「Garden tidy-up」已自动取消，款项将全额原路退回。",
-      "工人未到场，工单「job-gone」已自动取消，款项将全额原路退回。",
+      "工人未到场，工单「Garden tidy-up」已自动取消，全额退款到账后会再通知你。",
+      "工人未到场，工单「job-gone」已自动取消，全额退款到账后会再通知你。",
     ]);
   });
 });
