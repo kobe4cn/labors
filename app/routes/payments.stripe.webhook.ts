@@ -24,6 +24,7 @@ import { opsAlert } from "../core/ops-alert";
 import { getServerRepository } from "../db/repository.server";
 import {
   isStripeSignatureError,
+  isStripeWebhookMalformed,
   parseStripeEvent,
 } from "../payments/stripe-webhook.server";
 import type { Route } from "./+types/payments.stripe.webhook";
@@ -131,6 +132,14 @@ export async function action({
       // 日志不写事件体和签名头：体里可能有账单地址、邮箱（#860 Watch out）。
       // 不在进程里计数（多实例），每失败一次打一行，阈值交给日志平台。
       opsAlert("stripe-webhook-signature-invalid");
+      return new Response(null, { status: 400 });
+    }
+    if (isStripeWebhookMalformed(error)) {
+      // 签名合法但结构错误（体不是 JSON、事件壳不被 SDK 认识、event.data
+      // 缺失或不是对象，#3304 RFD-002）：不是本服务的问题，回 400 让
+      // Stripe 停止重投，不冒成 500 触发重试风暴；与验签失败同级打一行
+      // ops-alert。日志不写事件体（同上）。
+      opsAlert("stripe-webhook-malformed");
       return new Response(null, { status: 400 });
     }
     // 数据库等其他错误不 catch：500 让 Stripe 按它的重试策略重投。

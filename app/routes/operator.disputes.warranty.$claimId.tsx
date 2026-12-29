@@ -34,6 +34,7 @@ import {
   getServerWarrantyClaimStore,
   getServerWarrantyClaims,
 } from "../core/marketplace.server";
+import type { User } from "../core/ports";
 import type { WarrantyDisputeVerdictKind } from "../core/warranty-claim";
 import { getServerRepository } from "../db/repository.server";
 import { readFormData } from "../form.server";
@@ -316,7 +317,7 @@ export async function action({ request, params }: Route.ActionArgs) {
       commands,
       params.claimId,
       form,
-      user.id,
+      user,
       claim.workerId,
     );
   }
@@ -327,7 +328,7 @@ export async function action({ request, params }: Route.ActionArgs) {
       commands,
       params.claimId,
       form,
-      user.id,
+      user,
       claim.workerId,
     );
   }
@@ -408,8 +409,8 @@ export async function action({ request, params }: Route.ActionArgs) {
  * 财务确认裁决（#2138）。错误按 error.name 映射，直接写在这里、不复用
  * warrantyVerdictErrorOf：那里把 GuaranteeAmountError 当提交时的 400
  * 金额错误，确认时它只可能来自状态变化，应是 409。
- * - 非财务（含权限列没设、脏值）：命令层 denyIfNotFinance 抛 403，原样
- *   冒泡，不接成 actionData；
+ * - 非财务（含权限列没设、脏值）：先在本函数开头抛 403（#3304 PERM-015，
+ *   排在 submittedAt 的 400 之前），命令层 denyIfNotFinance 保留；
  * - 四眼原则：提交人本人确认时 core 抛 DisputeSelfConfirmationError →
  *   throw 403。core 先判已结案（409）再判本人，所以本人对已结案的裁决
  *   再 POST 是 409；
@@ -428,11 +429,17 @@ async function confirmVerdict(
   commands: Commands,
   claimId: string,
   form: FormData,
-  // 审计条目用（#3239）：操作人是当前 Operator，数据主体是原 Worker
-  //（Claim 的 workerId，不是 Dispute 上的任何经手人）。
-  actorUserId: string,
+  // 审计条目与财务门禁用（#3239）：操作人是当前 Operator，数据主体是原
+  // Worker（Claim 的 workerId，不是 Dispute 上的任何经手人）。
+  actor: User,
   subjectWorkerId: string,
 ) {
+  // 财务门禁提前到表单校验之前（PERM-015，#3304）：非 finance（含权限
+  // 列没设、脏值）一律 403，排在 submittedAt 的 400 之前，不能靠缺字段
+  // 把 403 换成 400。判定写法同 denyIfNotFinance；命令层的门禁保留。
+  if (actor.operatorPermission !== "finance") {
+    throw data(null, { status: 403 });
+  }
   const submittedAt = submittedAtOf(form);
   if (submittedAt === undefined) {
     return data({ error: "conflict" } satisfies VerdictFormResult, {
@@ -446,7 +453,7 @@ async function confirmVerdict(
     await getServerAuditLog().runAudited(
       [
         {
-          actor: { kind: "user", userId: actorUserId },
+          actor: { kind: "user", userId: actor.id },
           action: "warrantyDispute.confirmVerdict",
           subject: { type: "user", id: subjectWorkerId },
           object: { type: "warrantyClaim", id: claimId },
@@ -502,8 +509,8 @@ async function confirmVerdict(
 /**
  * 财务驳回待确认的裁决（#3122 拆 1/3，退回重填）：清裁决四列，Dispute
  * 回到待提交。错误按 error.name 映射，写法照 confirmVerdict：
- * - 非财务（含权限列没设、脏值）：命令层 denyIfNotFinance 抛 403，原样
- *   冒泡，不接成 actionData；
+ * - 非财务（含权限列没设、脏值）：先在本函数开头抛 403（#3304 PERM-015，
+ *   排在 submittedAt 的 400 之前），命令层 denyIfNotFinance 保留；
  * - 四眼原则：提交人本人驳回时 core 抛 DisputeSelfConfirmationError →
  *   throw 403；
  * - 已结案、还没提交、提交时刻对不上（读到之后已被驳回并重新提交，防
@@ -521,11 +528,16 @@ async function rejectVerdict(
   commands: Commands,
   claimId: string,
   form: FormData,
-  // 审计条目用（#3240）：操作人是驳回的 Operator，数据主体是原 Worker
-  //（Claim 的 workerId，不是 Dispute 上的任何经手人）。
-  actorUserId: string,
+  // 审计条目与财务门禁用（#3240）：操作人是驳回的 Operator，数据主体是
+  // 原 Worker（Claim 的 workerId，不是 Dispute 上的任何经手人）。
+  actor: User,
   subjectWorkerId: string,
 ) {
+  // 财务门禁提前到表单校验之前（PERM-015，#3304）：判定与理由同
+  // confirmVerdict 的那条注释。
+  if (actor.operatorPermission !== "finance") {
+    throw data(null, { status: 403 });
+  }
   const submittedAt = submittedAtOf(form);
   if (submittedAt === undefined) {
     return data({ error: "conflict" } satisfies VerdictFormResult, {
@@ -539,7 +551,7 @@ async function rejectVerdict(
     await getServerAuditLog().runAudited(
       [
         {
-          actor: { kind: "user", userId: actorUserId },
+          actor: { kind: "user", userId: actor.id },
           action: "warrantyDispute.rejectVerdict",
           subject: { type: "user", id: subjectWorkerId },
           object: { type: "warrantyClaim", id: claimId },
