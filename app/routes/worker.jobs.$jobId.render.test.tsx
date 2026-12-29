@@ -696,6 +696,41 @@ describe("/worker/jobs/:jobId 渲染：取消 / 过期的 closed 视图（#3424�
     },
   );
 
+  // 本人有过 Assignment 的历史单（如 Time Window 开始后本人放弃、Job 转
+  // expired）：loader 仍走 detail 且 unavailable 为 true（验收标准 3：
+  // 本人历史单行为不变）。不带 actionData，只靠 loader 数据。
+  it.each(["cancelled", "expired"] as const)(
+    "本人有过 Assignment 的历史单（loader 的 unavailable，%s，en）：恰好一个禁用的「No longer available」，不是 Already grabbed，无 form",
+    (status) => {
+      const html = renderDetail(
+        { ...DETAIL, taken: false, unavailable: true, myAssignmentId: null, status },
+        "en",
+      );
+
+      const buttons = disabledButtons(html);
+      expect(buttons).toHaveLength(1);
+      expect(buttons[0]).toContain("No longer available");
+      expect(buttons[0]).not.toContain("Already grabbed");
+      expect(html).not.toContain("<form");
+    },
+  );
+
+  it.each(["cancelled", "expired"] as const)(
+    "本人有过 Assignment 的历史单（loader 的 unavailable，%s，zh-CN）：恰好一个禁用的「已无法抢单」，不含「已被抢走」，无 form",
+    (status) => {
+      const html = renderDetail(
+        { ...DETAIL, taken: false, unavailable: true, myAssignmentId: null, status },
+        "zh-CN",
+      );
+
+      const buttons = disabledButtons(html);
+      expect(buttons).toHaveLength(1);
+      expect(buttons[0]).toContain("已无法抢单");
+      expect(buttons[0]).not.toContain("已被抢走");
+      expect(html).not.toContain("<form");
+    },
+  );
+
   it("页面打开时还能抢，之后单被取消 / 过期再点（action 409 unavailable，en）：按钮立即变禁用的「No longer available」，不是 Already grabbed，无 form", () => {
     // loader 重读完成前也不能再显示可点的抢单按钮（同 taken，PR #292）。
     const html = renderDetail(DETAIL, "en", { unavailable: true });
