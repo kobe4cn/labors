@@ -529,15 +529,20 @@ export async function loader({ request, params }: Route.LoaderArgs) {
   const canHide = job.status === "paymentFailed" && job.hiddenAt === undefined;
   // 付款回跳的自动等待（#1874）：URL 带 ?paid=1（付款页 return_url 拼的，
   // Stripe 会再追加自己的参数）且是本人待付款的单时，查一次付款记录，
-  // 仍是 pending 就让浏览器端每 2 秒重新取数、等 webhook 推进（约 1 秒
-  // 后到）。付款记录已不是 pending（#1011 审查的乱序：记录先于 Job 推
-  // 进）或不是回跳打开都不等待，行为不变；Organization 代看的单 canPay
-  // 为 false，不查、不轮询。只读 paid 一个参数，Stripe 的 client secret
+  // pending 或 succeeded（#3406：回跳先到、webhook 后到的乱序，记录已
+  // 成功但 Job 还没推进）都让浏览器端每 2 秒重新取数、等 webhook 推进
+  // （约 1 秒后到），页面显示「付款确认中」。failed 不等待（Job 即将转
+  // paymentFailed）、没有付款记录（还没补 Payment Intent 的异常单）或
+  // 不是回跳打开都不等待，行为不变；Organization 代看的单 canPay 为
+  // false，不查、不轮询。只读 paid 一个参数，Stripe 的 client secret
   // 不读、不下发、不打日志。
-  const awaitingPaymentConfirmation =
+  const returnedPayment =
     canPay && isPaymentReturn(new URL(request.url).searchParams)
-      ? (await repo.getJobPayment(job.id))?.status === "pending"
-      : false;
+      ? await repo.getJobPayment(job.id)
+      : undefined;
+  const awaitingPaymentConfirmation =
+    returnedPayment?.status === "pending" ||
+    returnedPayment?.status === "succeeded";
   // Organization 名义扣款的中间态（#2809）：以 Organization 名义发布
   // （publishedBy 有值，ADR 0007）的单由平台对 Organization 绑定的付款
   // 方式离线扣款（ADR 0010），扣款结果靠 Stripe webhook 推进（约 1 秒），
@@ -1691,7 +1696,8 @@ export async function loader({ request, params }: Route.LoaderArgs) {
     //（app/core/job-view.ts 把它列为 restricted）。
     canHide,
     // 付款回跳的自动等待（#1874）：true 时组件轮询等付款结果，期间隐藏
-    // Pay now、显示「正在确认付款」；付款推进后 loader 重跑自然变 false。
+    // Pay now、状态签与提示显示「付款确认中」（#3406）；付款推进后
+    // loader 重跑自然变 false。
     awaitingPaymentConfirmation,
     // Organization 名义扣款的中间态（#2809）：true 时状态签换成「付款
     // 处理中」、显示扣款提示并轮询等 webhook；状态推进成 open 后 loader
@@ -3711,6 +3717,11 @@ export default function RequesterJobDetailPage() {
   } else {
     statusBadgeKey = requesterStatusKey(badgeStatus, isDelivery, {
       orgCharge: orgChargeProcessing,
+      // 付款回跳的确认中（#3406）：用带轮询次数上限的 confirmingPayment，
+      // 不用 loader 的 awaitingPaymentConfirmation——计满 15 次后提示
+      // 换回 Pay now，状态签也要回到「Awaiting payment」，不能卡在
+      // 「Confirming payment」。与 orgCharge 互斥（代看的单不轮询）。
+      confirming: confirmingPayment,
     });
   }
 
@@ -3877,7 +3888,7 @@ export default function RequesterJobDetailPage() {
              只跟 loader 的 canPay 走、不看 status：Organization Member 代看
              的待付款单付款页是 404，不能显示。付款回跳的等待期间（#1874）
              不显示按钮——付款可能已在推进，再点会建新的 PaymentIntent；
-             换成「正在确认付款」提示。usePaymentReturnPolling 在浏览器端每
+             换成「付款确认中」提示（#3406：状态签同换）。usePaymentReturnPolling 在浏览器端每
              2 秒重取一次，计满 15 次（confirmingPayment 变 false）恢复按钮；
              付款推进后 loader 重跑把 awaitingPaymentConfirmation 变 false，
              提示消失、轮询停。 */}

@@ -139,7 +139,7 @@ async function paymentElements(
     clientSecret = undefined;
   }
   // confirm 成功后 Stripe 整页回跳到 return_url：末尾带不带 ?paid=1 由
-  // 分支决定（#1874：详情页的「正在确认付款」自动等待只认首次付款的
+  // 分支决定（#1874：详情页的「付款确认中」自动等待只认首次付款的
   // pendingPayment）。Stripe 回跳时会再追加 payment_intent、
   // payment_intent_client_secret、redirect_status（secret 不落库、不打
   // 日志，详情页 loader 只读 paid）。
@@ -254,7 +254,7 @@ async function loaderTopUp(
   ) {
     return { ...shown, topUpStale: true, ...noPaymentElements() };
   }
-  // returnUrl 直接回详情页：不带 ?paid=1——详情页的「正在确认付款」
+  // returnUrl 直接回详情页：不带 ?paid=1——详情页的「付款确认中」
   // 轮询只认首次付款的 pendingPayment，补付到账由 webhook 推进（Top-up
   // 转 applied），Job 状态不在这页推进。
   const { elements, intentRejected } = await paymentElements(
@@ -304,7 +304,7 @@ export async function loader({ request, params }: Route.LoaderArgs): Promise<Pay
     throw redirect(`/requester/jobs/${job.id}`);
   }
   // confirm 成功后 Stripe 整页回跳到 return_url：末尾带 ?paid=1（#1874），
-  // 详情页据此进入「正在确认付款」的自动等待；补付分支的 returnUrl 在
+  // 详情页据此进入「付款确认中」的自动等待；补付分支的 returnUrl 在
   // loaderTopUp 里拼，不带这个参数。
   return {
     kind: "initial",

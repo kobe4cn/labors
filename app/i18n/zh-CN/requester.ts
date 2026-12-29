@@ -28,6 +28,9 @@ const zhCN: Record<keyof typeof enRequester, string> = {
   // 不是「待付款」——那种单要本人去付款页付款，这种单是平台向
   // Organization 绑定的付款方式扣款（ADR 0010），等 webhook。
   "requester.status.processingPayment": "付款处理中",
+  // 付款回跳后 webhook 还没到、页面自动等待的中间态（#3406，同 en）：
+  // 状态签先换成这个，计满轮询上限回到「待付款」。
+  "requester.status.confirmingPayment": "付款确认中",
   // 已判 No-show 的 grabbed 单的详情页状态签（#2660）：No-show 照
   // GLOSSARY 保留英文（同 requester.jobDetail.noShow.title），括注
   // 「未到场」。
@@ -258,7 +261,7 @@ const zhCN: Record<keyof typeof enRequester, string> = {
   "requester.jobDetail.totalProcessingPayment": "合计（付款处理中）",
   // 付款回跳后的自动等待（#1874，同 en）：等待期间这条提示替代「去付款」
   // 按钮，付款确认后页面自动切到新状态。
-  "requester.jobDetail.confirmingPayment.title": "正在确认付款",
+  "requester.jobDetail.confirmingPayment.title": "付款确认中",
   "requester.jobDetail.confirmingPayment.body":
     "正在等待支付结果确认，通常只需几秒，页面会自动更新，无需手动刷新。",
   // Organization 名义扣款的中间态提示（#2809，同 en）：等 webhook 推进

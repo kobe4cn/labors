@@ -92,6 +92,50 @@ describe("requesterStatusKey", () => {
     );
   });
 
+  it("pendingPayment 带 confirming 换成 requester.status.confirmingPayment（#3406），优先于 orgCharge", () => {
+    expect(
+      requesterStatusKey("pendingPayment", false, { confirming: true }),
+    ).toBe("requester.status.confirmingPayment");
+    // confirming 优先（实际两者互斥：orgCharge 的单 canPay 为 false，
+    // 不查付款记录、不会进入确认中）。
+    expect(
+      requesterStatusKey("pendingPayment", false, {
+        orgCharge: true,
+        confirming: true,
+      }),
+    ).toBe("requester.status.confirmingPayment");
+    expect(
+      requesterStatusKey("pendingPayment", false, { confirming: false }),
+    ).toBe("common.status.pendingPayment");
+    expect(requesterStatusKey("pendingPayment", false)).toBe(
+      "common.status.pendingPayment",
+    );
+  });
+
+  it("confirming 只影响 pendingPayment：其余状态照旧", () => {
+    expect(requesterStatusKey("open", false, { confirming: true })).toBe(
+      "requester.status.open",
+    );
+    expect(requesterStatusKey("grabbed", false, { confirming: true })).toBe(
+      "requester.status.grabbed",
+    );
+    expect(requesterStatusKey("cancelled", false, { confirming: true })).toBe(
+      "common.status.cancelled",
+    );
+  });
+
+  it("中英文下 confirming 的 pendingPayment 是「Confirming payment / 付款确认中」，且不是「Awaiting payment」", () => {
+    const key = requesterStatusKey("pendingPayment", false, {
+      confirming: true,
+    });
+    expect(t("en", key)).toBe("Confirming payment");
+    expect(t("zh-CN", key)).toBe("付款确认中");
+    expect(t("en", key)).not.toBe(t("en", "common.status.pendingPayment"));
+    expect(t("zh-CN", key)).not.toBe(
+      t("zh-CN", "common.status.pendingPayment"),
+    );
+  });
+
   it("中英文下 orgCharge 的 pendingPayment 是「Processing payment / 付款处理中」，且不是「Awaiting payment」", () => {
     const key = requesterStatusKey("pendingPayment", false, {
       orgCharge: true,
