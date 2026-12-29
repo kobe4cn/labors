@@ -2687,9 +2687,10 @@ export function warrantyClaimStoreContract(
       const dispute = await store.insertDispute(newDispute(second));
       const before = await store.getDisputeByClaim(second.id);
 
-      // 60 占用 + 40.01 > 100 上限：抛错且 Dispute 没有裁决留下
-      await expect(
-        store.submitDisputeVerdict(
+      // 60 占用 + 40.01 > 100 上限：抛错且 Dispute 没有裁决留下；
+      // 剩余额度随错误带出（#3320）：100.00 − 占用 60.00 = 40.00
+      const caught = await store
+        .submitDisputeVerdict(
           dispute.id,
           {
             kind: "refund",
@@ -2698,8 +2699,13 @@ export function warrantyClaimStoreContract(
             submittedAt: DISPUTE_SUBMITTED_AT,
           },
           cap,
-        ),
-      ).rejects.toThrow(GuaranteeAmountError);
+        )
+        .then(
+          () => undefined,
+          (error: unknown) => error,
+        );
+      expect(caught).toBeInstanceOf(GuaranteeAmountError);
+      expect((caught as GuaranteeAmountError).remainingCents).toBe(4_000);
       expect(await store.getDisputeByClaim(second.id)).toEqual(before);
 
       // 恰等于剩余额度（100 − 60 = 40.00）可提交
@@ -2752,9 +2758,10 @@ export function warrantyClaimStoreContract(
       }
       const dispute = await store.insertDispute(newDispute(second));
 
-      // 30 已出资 + 70.01 > 100 上限：抛错且账本、Dispute 都不变
-      await expect(
-        store.submitDisputeVerdict(
+      // 30 已出资 + 70.01 > 100 上限：抛错且账本、Dispute 都不变；
+      // 剩余额度随错误带出（#3320）：100.00 − 已出资 30.00 = 70.00
+      const caught = await store
+        .submitDisputeVerdict(
           dispute.id,
           {
             kind: "refund",
@@ -2763,8 +2770,13 @@ export function warrantyClaimStoreContract(
             submittedAt: DISPUTE_SUBMITTED_AT,
           },
           cap,
-        ),
-      ).rejects.toThrow(GuaranteeAmountError);
+        )
+        .then(
+          () => undefined,
+          (error: unknown) => error,
+        );
+      expect(caught).toBeInstanceOf(GuaranteeAmountError);
+      expect((caught as GuaranteeAmountError).remainingCents).toBe(7_000);
       expect(await handle.ledger()).toEqual(before);
       expect(
         (await store.getDisputeByClaim(second.id))?.submittedAt,
