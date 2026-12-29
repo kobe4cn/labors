@@ -99,6 +99,14 @@ export interface Rejection {
   evidenceSubmittedAt?: Date;
 }
 
+/**
+ * 定位清理时保留的距离档（#3325 第 7 项，GLOSSARY：Retention）：清理
+ * 坐标那一刻按当时还存着的两边坐标算好落库。只有「有精确坐标」的相
+ * 才有真实档位；suburb 中心点估算或无对比点按 ADR 0017 不做判定，
+ * 清理时记 unavailable（不猜距离）。
+ */
+export type DistanceBand = "within500m" | "500mTo2km" | "beyond2km" | "unavailable";
+
 /** Job 被某个 Worker Grab 后形成的履约关系（GLOSSARY：Assignment）。 */
 export interface Assignment {
   id: string;
@@ -122,6 +130,14 @@ export interface Assignment {
   beforePhotoCapturedAt?: Date[];
   /** Check-in 时的浏览器定位（#165）：隐私数据，未提供时无此键。 */
   checkInLocation?: GeoFix;
+  /**
+   * 定位清理时写入的距离档（#3325 第 7 项，1/4）：清理时按当时还
+   * 存着的坐标算好落库，让「清理过」和「从未提供」分得开。未清理、
+   * 或清理时该相本来就没有定位时无此键（Worker 没给定位的清理后
+   * 仍显示「未提供定位」）。
+   */
+  checkInDistanceBand?: DistanceBand;
+  evidenceDistanceBand?: DistanceBand;
   evidence?: CompletionEvidence;
   /** 本票恒为空数组；已批准项在 Acceptance 时计入 Worker 应付。 */
   variations: Variation[];
@@ -565,8 +581,16 @@ export interface AssignmentRepository {
    * checkInLocation 与 Completion Evidence 的 evidence.location（存储里
    * 共 8 列），照片、状态、金额、acceptedAt 等其他字段一概不动。
    * 返回其中原来确实有定位的条数，所以对同一批 id 重复调用返回 0。
+   *
+   * bands（#3325 第 7 项，1/4）可选：按 assignment id 给出清理时要
+   * 留下的距离档。不传或空 Map 时行为与不传完全一致；只写本次确实
+   * 清掉定位的行（本来就无定位的行连距离档也不写，保持「未提供」
+   * 的口径）；某相未给值则该相的距离档列不动。
    */
-  clearAssignmentLocations(ids: readonly string[]): Promise<number>;
+  clearAssignmentLocations(
+    ids: readonly string[],
+    bands?: ReadonlyMap<string, { checkIn?: DistanceBand; evidence?: DistanceBand }>,
+  ): Promise<number>;
   /**
    * 保存一条评分（#480）：同一 Assignment 的同一方（raterSide）只能
    * 评一次，重复（含并发下撞唯一约束）抛 RatingAlreadyExistsError。

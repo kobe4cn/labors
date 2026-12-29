@@ -4133,6 +4133,169 @@ export function repositoryContract(
       expect(await repo.getAssignment(accepted.id)).toEqual(afterFirst);
     });
 
+    it("clearAssignmentLocations 带 bands 清理后读回距离档，只给一相时另一相无键（#3325 第 7 项）", async () => {
+      const job1 = await repo.saveJob(newJob(1));
+      const claimed1 = await claimOrFail(repo, job1.id, "worker-1");
+      const bothLocations: Assignment = {
+        ...claimed1,
+        status: "accepted",
+        acceptedAt: new Date("2026-01-05T12:10:00.000Z"),
+        checkInLocation: {
+          lat: -36.8485,
+          lng: 174.7633,
+          accuracyM: 13,
+          capturedAt: new Date("2026-01-05T09:04:30.000Z"),
+        },
+        evidence: {
+          photoRefs: ["photo-1"],
+          note: { text: "all done", lang: "en" },
+          submittedAt: new Date("2026-01-05T11:40:00.000Z"),
+          location: {
+            lat: -41.2865,
+            lng: 174.7762,
+            accuracyM: 0,
+            capturedAt: new Date("2026-01-05T11:39:30.000Z"),
+          },
+        },
+      };
+      expect(
+        await repo.transitionAssignment(
+          bothLocations,
+          preWithoutVariations("grabbed", 0),
+        ),
+      ).toEqual(bothLocations);
+
+      const job2 = await repo.saveJob(newJob(2));
+      const claimed2 = await claimOrFail(repo, job2.id, "worker-2");
+      const checkInOnly: Assignment = {
+        ...claimed2,
+        status: "accepted",
+        acceptedAt: new Date("2026-01-05T12:20:00.000Z"),
+        checkInLocation: {
+          lat: -36.8485,
+          lng: 174.7633,
+          accuracyM: 13,
+          capturedAt: new Date("2026-01-05T09:04:30.000Z"),
+        },
+      };
+      expect(
+        await repo.transitionAssignment(
+          checkInOnly,
+          preWithoutVariations("grabbed", 0),
+        ),
+      ).toEqual(checkInOnly);
+
+      expect(
+        await repo.clearAssignmentLocations(
+          [bothLocations.id, checkInOnly.id],
+          new Map([
+            [bothLocations.id, { checkIn: "within500m", evidence: "beyond2km" }],
+            [checkInOnly.id, { checkIn: "unavailable" }],
+          ]),
+        ),
+      ).toBe(2);
+
+      const readBoth = await repo.getAssignment(bothLocations.id);
+      expect(readBoth).not.toHaveProperty("checkInLocation");
+      expect(readBoth?.evidence).not.toHaveProperty("location");
+      expect(readBoth?.checkInDistanceBand).toBe("within500m");
+      expect(readBoth?.evidenceDistanceBand).toBe("beyond2km");
+      // 该相没给值就不写键（「无此键」约定，赋 undefined 不行）
+      const readCheckInOnly = await repo.getAssignment(checkInOnly.id);
+      expect(readCheckInOnly?.checkInDistanceBand).toBe("unavailable");
+      expect(readCheckInOnly).not.toHaveProperty("evidenceDistanceBand");
+    });
+
+    it("clearAssignmentLocations 不带 bands 时行为不变，读回无距离档键（#3325 第 7 项）", async () => {
+      const job = await repo.saveJob(newJob(1));
+      const claimed = await claimOrFail(repo, job.id, "worker-1");
+      const accepted: Assignment = {
+        ...claimed,
+        status: "accepted",
+        acceptedAt: new Date("2026-01-05T12:10:00.000Z"),
+        checkInLocation: {
+          lat: -36.8485,
+          lng: 174.7633,
+          accuracyM: 13,
+          capturedAt: new Date("2026-01-05T09:04:30.000Z"),
+        },
+        evidence: {
+          photoRefs: ["photo-1"],
+          note: { text: "all done", lang: "en" },
+          submittedAt: new Date("2026-01-05T11:40:00.000Z"),
+          location: {
+            lat: -41.2865,
+            lng: 174.7762,
+            accuracyM: 0,
+            capturedAt: new Date("2026-01-05T11:39:30.000Z"),
+          },
+        },
+      };
+      expect(
+        await repo.transitionAssignment(accepted, preWithoutVariations("grabbed", 0)),
+      ).toEqual(accepted);
+
+      expect(await repo.clearAssignmentLocations([accepted.id])).toBe(1);
+
+      const read = await repo.getAssignment(accepted.id);
+      expect(read).not.toHaveProperty("checkInLocation");
+      expect(read?.evidence).not.toHaveProperty("location");
+      expect(read).not.toHaveProperty("checkInDistanceBand");
+      expect(read).not.toHaveProperty("evidenceDistanceBand");
+    });
+
+    it("clearAssignmentLocations 重复调用带不同 bands 返回 0，不覆盖已写入的距离档（#3325 第 7 项）", async () => {
+      const job = await repo.saveJob(newJob(1));
+      const claimed = await claimOrFail(repo, job.id, "worker-1");
+      const accepted: Assignment = {
+        ...claimed,
+        status: "accepted",
+        acceptedAt: new Date("2026-01-05T12:10:00.000Z"),
+        checkInLocation: {
+          lat: -36.8485,
+          lng: 174.7633,
+          accuracyM: 13,
+          capturedAt: new Date("2026-01-05T09:04:30.000Z"),
+        },
+        evidence: {
+          photoRefs: ["photo-1"],
+          note: { text: "all done", lang: "en" },
+          submittedAt: new Date("2026-01-05T11:40:00.000Z"),
+          location: {
+            lat: -41.2865,
+            lng: 174.7762,
+            accuracyM: 0,
+            capturedAt: new Date("2026-01-05T11:39:30.000Z"),
+          },
+        },
+      };
+      expect(
+        await repo.transitionAssignment(accepted, preWithoutVariations("grabbed", 0)),
+      ).toEqual(accepted);
+
+      expect(
+        await repo.clearAssignmentLocations(
+          [accepted.id],
+          new Map([[accepted.id, { checkIn: "500mTo2km", evidence: "unavailable" }]]),
+        ),
+      ).toBe(1);
+      const afterFirst = await repo.getAssignment(accepted.id);
+      expect(afterFirst?.checkInDistanceBand).toBe("500mTo2km");
+      expect(afterFirst?.evidenceDistanceBand).toBe("unavailable");
+
+      // 定位已清的行不再被命中：返回 0，距离档仍是第一次写入的值
+      expect(
+        await repo.clearAssignmentLocations(
+          [accepted.id],
+          new Map([[accepted.id, { checkIn: "beyond2km", evidence: "within500m" }]]),
+        ),
+      ).toBe(0);
+      const afterSecond = await repo.getAssignment(accepted.id);
+      expect(afterSecond?.checkInDistanceBand).toBe("500mTo2km");
+      expect(afterSecond?.evidenceDistanceBand).toBe("unavailable");
+      expect(afterSecond).toEqual(afterFirst);
+    });
+
     it("transitionAssignment 推进到 rejected 后，打回记录与打回相关时间完整读回（日期是 Date）", async () => {
       const job = await repo.saveJob(newJob(1));
       const claimed = await claimOrFail(repo, job.id, "worker-1");
