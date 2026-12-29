@@ -1794,11 +1794,18 @@ export default function RequesterNewJobPage() {
         </div>
         <div className="flex flex-col gap-4 lg:sticky lg:top-6">
           <Card>
+            {/* #3405（PAY-013）：还没选 Category（含 400 回填下拉外的
+                值）就没有费率可算，显示待计算文案而不是 NZ$0.00。 */}
             <PriceBreakdown
               audience="requester"
               jobPriceCents={jobPriceCents}
               serviceFeeCents={serviceFeeCents}
               paymentFeeCents={paymentFeeCents}
+              serviceFeePending={
+                selected === undefined
+                  ? t(lang, "requester.postJob.serviceFeePending")
+                  : undefined
+              }
               labels={priceLabels}
               lang={lang}
             />
@@ -2103,11 +2110,18 @@ function ReviewStep({
       <Card>
         <CardTitle>{t(lang, "requester.postJob.review.title")}</CardTitle>
         <div className="mt-4">
+          {/* #3405：与表单页一致——categoryId 不在下拉里（篡改或已停用）
+              同样没有费率可算，显示待计算文案而不是 NZ$0.00。 */}
           <PriceBreakdown
             audience="requester"
             jobPriceCents={priceCents ?? 0}
             serviceFeeCents={serviceFeeCents}
             paymentFeeCents={paymentFeeCents}
+            serviceFeePending={
+              selected === undefined
+                ? t(lang, "requester.postJob.serviceFeePending")
+                : undefined
+            }
             labels={priceLabels}
             lang={lang}
           />

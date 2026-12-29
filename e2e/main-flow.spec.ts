@@ -1400,8 +1400,8 @@ test.describe.serial("主链路", () => {
     await expect(page.getByText("NZ$1,000,000.01")).toHaveCount(0);
 
     // 改成恰好等于上限：提示消失，汇总卡照常显示。没选 Category 时
-    // Service Fee 是 0（#305），Job 价格行与合计行金额相同，用 .first()
-    // 避免 strict mode 歧义。
+    // 合计行显示待计算文案（#3405），金额只在 Job 价格行；保留 .first()
+    // 防 strict mode 歧义。
     await price.fill("1000000");
     await expect(
       page.getByText("Enter a job price of NZ$1,000,000 or less."),
@@ -1479,6 +1479,15 @@ test.describe.serial("主链路", () => {
     await expect(category).toHaveValue("");
     await expect(options.nth(1)).toHaveText("Delivery / pickup");
 
+    // #3405（PAY-013，票面 Browser check）：价格 150、不选 Category：
+    // Service Fee 行与合计行都显示待计算文案，不出现 NZ$0.00 或只含 Job
+    // 价格的合计 NZ$150.00（Job 价格行本身仍是 NZ$150.00，只出现一次）。
+    const pending = "Calculated after choosing a Category";
+    await page.getByLabel("Job price").fill("150");
+    await expect(page.getByText(pending)).toHaveCount(2);
+    await expect(page.getByText("NZ$0.00")).toHaveCount(0);
+    await expect(page.getByText("NZ$150.00")).toHaveCount(1);
+
     // 选 Plumbing、价格 150：合计卡按生效的全局费率 5% + $0 实时算
     //（15000 × 5% = 750）；支付手续费按全局 2.7% + $0.30、基数价格 +
     // Service Fee（15750 × 2.7% = 425 + 30 = 455），合计 16205（#2993）。
@@ -1487,10 +1496,14 @@ test.describe.serial("主链路", () => {
     await expect(page.getByText("NZ$7.50")).toBeVisible();
     await expect(page.getByText("NZ$4.55")).toBeVisible();
     await expect(page.getByText("NZ$162.05")).toBeVisible();
+    await expect(page.getByText(pending)).toHaveCount(0);
 
-    // 切回 placeholder：没选 Category 时 fee 回落 0。
+    // 切回 placeholder：金额消失，回到待计算文案（#3405，不再回落 0）。
     await category.selectOption("");
     await expect(page.getByText("NZ$7.50")).toHaveCount(0);
+    await expect(page.getByText("NZ$162.05")).toHaveCount(0);
+    await expect(page.getByText(pending)).toHaveCount(2);
+    await expect(page.getByText("NZ$0.00")).toHaveCount(0);
   });
 
   // #362（票面 Browser check）：Category 取名换成集中回退
