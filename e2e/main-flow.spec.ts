@@ -20512,9 +20512,15 @@ test.describe.serial("主链路", () => {
         await expect(failedRows).toHaveCount(remaining);
       }
     }
-    // 三笔都作废后区块只剩空状态一行（空状态也渲染成 tbody tr）。
-    await expect(failedRows).toHaveCount(1);
-    await expect(failedRows).toHaveText("No failed refunds");
+    // 三笔都作废后区块不渲染表格（#3451：空态不再是 tbody 的一行），
+    // 只显示空态文案；先按元素确认区块标题唯一，再断言空表与空态。
+    await expect(failedHeading).toHaveCount(1);
+    await expect(failedRows).toHaveCount(0);
+    await expect(
+      failedHeading
+        .locator("..")
+        .getByText("No failed refunds", { exact: true }),
+    ).toBeVisible();
 
     // 重派成功（直写）：退款回到合计，「Refund failed」行不渲染。
     await seedRefunds("succeeded", new Date());

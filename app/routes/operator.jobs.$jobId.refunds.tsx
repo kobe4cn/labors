@@ -1737,24 +1737,20 @@ export function FailedRefundsTable({
     },
   ];
 
-  // 空态只渲染一份（任一视口只看得见一份）。有行时双布局：桌面 DataTable
-  // 原样包进 hidden md:block，同一批行在 md:hidden 的手机卡片列表里再渲染
-  // 一份（#3340，写法同 RegistrationTable 的 #3305）。
+  // 空表不渲染表格（#3451）：Status / Actions 表头在 393 / 412 宽下比容器
+  // 宽，空态放进 colSpan 单元格会随表格横滚、被裁掉一截；直接显示空态，
+  // 窄屏不再渲染空表格（写法同本文件 OfflineTransfersSection 的 #3340）。
   if (rows.length === 0) {
     return (
-      <DataTable
-        columns={columns}
-        rows={rows}
-        getRowKey={(row) => row.refundId}
-        empty={
-          <EmptyState
-            icon={<Banknote size={24} />}
-            title={t(lang, "operator.refundRegistration.failed.empty")}
-          />
-        }
+      <EmptyState
+        icon={<Banknote size={24} />}
+        title={t(lang, "operator.refundRegistration.failed.empty")}
       />
     );
   }
+  // 有行时双布局：桌面 DataTable 原样包进 hidden md:block，同一批行在
+  // md:hidden 的手机卡片列表里再渲染一份（#3340，写法同 RegistrationTable
+  // 的 #3305）。
   return (
     <>
       <div className="hidden md:block">
