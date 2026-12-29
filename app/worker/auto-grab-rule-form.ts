@@ -110,6 +110,9 @@ const HH_MM = /^([01]\d|2[0-3]):[0-5]\d$/;
 // 数字（全角数字、小数点、指数、符号、前后空白一律挡下），与
 // profile-form.ts 的 RADIUS_FORMAT 同口径；数值是否越界另查。
 const INTEGER_FORMAT = /^[0-9]+$/;
+// 负整数（-1、-012 也算）：dailyCap 单独接住给 outOfRange（与 0 同码，
+// 页面按「1 到平台上限」提示，#3310）；其余整数字段的负数仍按格式错。
+const NEGATIVE_INTEGER = /^-[0-9]+$/;
 // days 只认单个数字 0–6：两位及以上的 "07" 一并挡下。
 const DAY_FORMAT = /^[0-6]$/;
 
@@ -339,13 +342,16 @@ export function parseAutoGrabRuleForm(
     }
   }
 
-  // 每天上限：整数、1–平台上限（0 报 outOfRange，decided 1）。
+  // 每天上限：整数、1–平台上限（0 报 outOfRange，decided 1；负整数同码
+  // ——提示直接写「1 到平台上限」，#3310）。
   const dailyCap = raws.dailyCap;
   let dailyCapValue: number | undefined;
   if (dailyCap !== undefined && errors.dailyCap === undefined) {
     const value = parseInteger(dailyCap);
     if (value === null) {
-      errors.dailyCap = "invalid";
+      errors.dailyCap = NEGATIVE_INTEGER.test(dailyCap)
+        ? "outOfRange"
+        : "invalid";
     } else if (value === 0) {
       errors.dailyCap = "outOfRange";
     } else if (value > ctx.config.dailyCap) {

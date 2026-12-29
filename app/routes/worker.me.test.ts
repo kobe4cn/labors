@@ -11,7 +11,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { createElement, type ComponentType } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { createRoutesStub } from "react-router";
-import { linkHrefsByName } from "../test/markup";
+import { descriptionByLabel, linkHrefsByName } from "../test/markup";
 import { countingProxy } from "../test/counting-proxy";
 import { InMemoryIdentityVerificationStore } from "../core/identity-verification";
 
@@ -1759,6 +1759,42 @@ describe("/worker/me action：短信偏好（#651）", () => {
       .toMatchObject({ quietStart: "22:00", dailySmsLimit: 5 });
   });
 
+  it("每日上限 -1：400 limitOutOfRange，页面字段级提示「非负」（#3310 验收标准 1）", async () => {
+    const { loader, action, commitLogin, Page } = await loadMe();
+    await seedWorkerRouteUsers(workerRouteState.repo!);
+    const cookie = await commitLogin(new Request("http://x/"), "worker-1");
+    // 先设好偏好（有资料、库里有旧值），再提交负数：库保持旧值。
+    const good = smsForm();
+    good.set("dailySmsLimit", "5");
+    await action(meActionArgs(good, { Cookie: cookie }));
+
+    const bad = smsForm();
+    bad.set("dailySmsLimit", "-1");
+    const result = (await action(
+      meActionArgs(bad, { Cookie: cookie }),
+    )) as ActionData;
+
+    expect(result.init?.status).toBe(400);
+    expect(result.data?.intent).toBe("sms");
+    expect(result.data?.errors?.dailySmsLimit).toBe("limitOutOfRange");
+    expect(result.data?.values).toMatchObject({ dailySmsLimit: "-1" });
+    expect(await workerRouteState.repo!.getWorkerProfile("worker-1"))
+      .toMatchObject({ dailySmsLimit: 5 });
+
+    // 渲染：错误落在每日短信上限字段上，文案整句比对（en 与 zh）。
+    const loaded = (await loader(
+      meLoaderArgs({ Cookie: cookie }),
+    )) as LoaderProfile;
+    const html = renderMe(Page, loaded, result.data);
+    expect(descriptionByLabel(html, "Daily text limit")).toBe(
+      "The daily limit must be a whole number from 0 to 50.",
+    );
+    const zhHtml = renderMe(Page, { ...loaded, lang: "zh-CN" }, result.data);
+    expect(descriptionByLabel(zhHtml, "每日短信上限")).toBe(
+      "每日上限必须是 0 到 50 的整数。",
+    );
+  });
+
   it("没有资料的 Worker 保存短信偏好：400 profileRequired，不写库", async () => {
     const { action, commitLogin } = await loadMe();
     await seedWorkerRouteUsers(workerRouteState.repo!);
@@ -2550,6 +2586,30 @@ describe("/worker/me：收款银行账户（#1306）", () => {
     expect(inputs).toHaveLength(1);
     return inputs![0];
   }
+
+  it("已有账户时打开页面：户名输入框预填原户名，账号输入框为空（验收标准 2，#3310）", async () => {
+    const { loader, action, commitLogin, Page } = await loadMe();
+    await seedWorkerRouteUsers(workerRouteState.repo!);
+    const cookie = await commitLogin(new Request("http://x/"), "worker-1");
+    await action(meActionArgs(bankForm(), { Cookie: cookie }));
+
+    const loaded = (await loader(
+      meLoaderArgs({ Cookie: cookie }),
+    )) as LoaderBank;
+    expect(loaded.bankAccount).toEqual({
+      accountName: "Test Worker",
+      masked: "12-••••-•••••67-00",
+    });
+    const html = renderMe(Page, loaded);
+
+    // 户名预填 loader 下发的当前户名（改账号时不用重填）。
+    expect(singleInput(html, "accountName")).toContain('value="Test Worker"');
+    // 账号仍不预填（页面上只有掩码）：受控输入框 value 为空，完整账号
+    // 不出 HTML。
+    const numberInput = singleInput(html, "accountNumber");
+    expect(numberInput).toContain('value=""');
+    expect(html).not.toContain(SECRET_DIGITS);
+  });
 
   it("渲染 400 回显：户名和账号框都是刚提交的原串，格式错误提示落在账号字段处，掩码仍是已保存的（验收标准 1、2）", async () => {
     const { loader, action, commitLogin, Page } = await loadMe();

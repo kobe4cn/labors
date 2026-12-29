@@ -1183,7 +1183,14 @@ export default function WorkerMePage() {
                   name="accountName"
                   autoComplete="off"
                   maxLength={MAX_BANK_ACCOUNT_NAME_LENGTH}
-                  defaultValue={bankFailure?.values.accountName ?? ""}
+                  // 改账号时户名默认带出原值（#3310）：400 回填刚提交的
+                  // 原串，否则用 loader 下发的当前户名。账号不预填——
+                  // 页面只有掩码，完整账号不出服务端（#1306）。
+                  defaultValue={
+                    bankFailure?.values.accountName ??
+                    bankAccount?.accountName ??
+                    ""
+                  }
                 />
               )}
             </Field>
