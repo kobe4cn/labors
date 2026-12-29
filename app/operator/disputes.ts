@@ -28,24 +28,32 @@ export interface AcceptanceDisputeRow {
 /**
  * Acceptance 阶段 Dispute 的来源（#1351，#1296 决定 3A）：「Rework 后交
  * 终裁」、「两次打回自动进 Dispute」、Worker 对 No-show 判定的申诉
- *（#2620）、其余（Worker 发起、一次打回后 48h 自动）归「其他」，不混进
- * 前两类。
+ *（#2620）、一次打回后 48 小时自动转入（#3327，系统自动），Worker 发起
+ * 与其余归「其他」，不混进前几类。
  */
-export type DisputeOrigin = "escalated" | "twoRejections" | "noShow" | "other";
+export type DisputeOrigin =
+  | "escalated"
+  | "twoRejections"
+  | "noShow"
+  | "autoAfterRejection"
+  | "other";
 
 /**
  * 按 Assignment 与 Dispute 记录判断来源（纯函数，数据都来自列表已查的
  * listAssignments / listAll，不加查库）：
  * - No-show 申诉（kind = noShow，#2559 的记录）最先判断：kind 是来路
- *   的权威标记，noShow 单不走 escalated / 两次打回的判断；
+ *   的权威标记，noShow 单不走 escalated / 打回的判断；
  * - escalatedAt 有值（#1349 起交终裁留痕），或老数据里 disputed 且有
  *   reworkOrderedAt（#1349 之前交终裁没留痕，迁移不回填）→ escalated；
  * - 打回 ≥ 2、没有 Rework、也不是 Worker 发起（raisedBy 只由 Worker 的
  *   recordRaise 写入）→ twoRejections；
+ * - 打回恰 1 次、没有 Rework、也不是 Worker 发起 → autoAfterRejection
+ *  （#3327：打回后 48 小时没人重交、自动转 disputed 的那条规则）；
  * - 其余 → other。record 可能是 undefined（第二次打回自动进 disputed、
  *   还没人建记录，seed-demo 的 disputed 单也是这样）。
  * Rework 已下达、还没交终裁的行（rejected / evidenceSubmitted 等返工）
- * 有 reworkOrderedAt，按票面规则不算两次打回，归 other。
+ * 有 reworkOrderedAt，按票面规则不算打回自动转入，归 other；Worker
+ * 发起的（raisedBy 有值）无论打回几次都归 other。
  */
 export function disputeOrigin(
   assignment: Pick<Assignment, "status" | "rejections">,
@@ -60,11 +68,15 @@ export function disputeOrigin(
     return "escalated";
   }
   if (
-    assignment.rejections.length >= 2 &&
     record?.reworkOrderedAt === undefined &&
     record?.raisedBy === undefined
   ) {
-    return "twoRejections";
+    if (assignment.rejections.length >= 2) {
+      return "twoRejections";
+    }
+    if (assignment.rejections.length === 1) {
+      return "autoAfterRejection";
+    }
   }
   return "other";
 }

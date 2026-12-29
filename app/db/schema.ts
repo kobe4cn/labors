@@ -2444,6 +2444,10 @@ export const requesterWorkerMarks = pgTable(
       table.ownerId,
       table.workerId,
     ),
+    // 按 Worker 一次取全部标记（#3355 的 listRequesterMarksForWorker）
+    // 只按 worker_id 过滤；没有这个索引时表变大后退化成顺序扫描
+    // （#3299）。owner_id 开头的查询走上面的唯一索引，不用另建。
+    index("requester_worker_marks_worker_id_idx").on(table.workerId),
   ],
 );
 

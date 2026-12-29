@@ -1669,6 +1669,32 @@ describe("/requester/jobs/new 渲染：发布名义（#1434）", () => {
     expect(body).not.toMatch(/<option value=""[^>]*selected/);
   });
 
+  // #3334：?from=企业单的预填带 onBehalfOf（values 没有时 fieldValue 取
+  // prefill），下拉预选该企业，不落回「以个人名义」。
+  it("prefill 带 onBehalfOf（?from=企业单）：下拉选中该 Organization", () => {
+    const html = renderNewJob(true, "en", undefined, {
+      organizations: ORGS,
+      prefill: {
+        title: "Garden tidy-up",
+        description: "Mow the lawn",
+        categoryId: "plumbing",
+        price: "120.00",
+        onBehalfOf: ORG_ID_2,
+      },
+    });
+
+    const selects = html.match(/<select[^>]*name="onBehalfOf"[^>]*>/g) ?? [];
+    expect(selects).toHaveLength(1);
+    const start = html.indexOf(selects[0]!);
+    const body = html.slice(start, html.indexOf("</select>", start));
+    expect(body).toMatch(
+      new RegExp(
+        `<option value="${ORG_ID_2}"[^>]*selected[^>]*>Demo Organization Ltd</option>`,
+      ),
+    );
+    expect(body).not.toMatch(/<option value=""[^>]*selected/);
+  });
+
   // #2007：带回的名义已不在可发布列表里时给提示、保留并选中不可用选项。
   const STALE_ORG_ID = "9c1d2e3f-4a5b-4c6d-8e7f-a0b1c2d3e4f5";
   const onBehalfOfOptions = (html: string): string[] => {
@@ -1836,6 +1862,165 @@ describe("/requester/jobs/new 渲染：发布名义（#1434）", () => {
       `<input type="hidden" name="onBehalfOf" value="${ORG_ID}"`,
     );
   });
+
+  // #3309：所选企业没绑付款方式时进入即提示并禁用提交，管理员与成员
+  // 文案不同（管理员带设置入口）；绑了付款方式就没有提示、按钮可用。
+  // 静态渲染跑不到 effect，滚动行为由浏览器验收覆盖。
+  const NO_PM_MEMBER = [
+    {
+      id: ORG_ID,
+      name: "Kiwi Plumbing Ltd",
+      hasPaymentMethod: false,
+      isAdmin: false,
+    },
+  ];
+  const NO_PM_ADMIN = [
+    {
+      id: ORG_ID,
+      name: "Kiwi Plumbing Ltd",
+      hasPaymentMethod: false,
+      isAdmin: true,
+    },
+  ];
+  /** 填单步骤 intent=review 的提交按钮开标签（先断言存在且唯一，后面的
+   *  contains 才不会空过，#1101）。 */
+  const reviewButtonTag = (html: string): string => {
+    const tags = html.match(/<button[^>]*value="review"[^>]*>/g) ?? [];
+    expect(tags).toHaveLength(1);
+    return tags[0]!;
+  };
+  /** 确认步骤 intent=publish 的发布按钮开标签（同上）。 */
+  const publishButtonTag = (html: string): string => {
+    const tags = html.match(/<button[^>]*value="publish"[^>]*>/g) ?? [];
+    expect(tags).toHaveLength(1);
+    return tags[0]!;
+  };
+
+  it("没绑付款方式（成员）：回填名义进入即提示「联系管理员」，提交按钮 disabled", () => {
+    const html = renderNewJob(
+      true,
+      "en",
+      { errors: {}, values: { onBehalfOf: ORG_ID } },
+      { organizations: NO_PM_MEMBER },
+      // 关掉「测试支付」提示（也是 warning Alert），「恰好一条」断言得出。
+      false,
+    );
+
+    expect(alertTexts(html)).toEqual([
+      {
+        title:
+          "This Organization doesn't have a payment method on file yet. Please contact an admin.",
+        body: "Once a payment method is added, you can post under this Organization's name.",
+      },
+    ]);
+    // 成员没有设置入口：页面不出现指向付款方式页的链接。
+    expect(html).not.toContain("/payment-method");
+    expect(reviewButtonTag(html)).toContain("disabled");
+  });
+
+  it("没绑付款方式（管理员）：提示带「Set up payment method」链接到该企业的付款方式页，提交按钮 disabled", () => {
+    const html = renderNewJob(
+      true,
+      "en",
+      { errors: {}, values: { onBehalfOf: ORG_ID } },
+      { organizations: NO_PM_ADMIN },
+      false,
+    );
+
+    const alerts = alertTexts(html);
+    expect(alerts).toHaveLength(1);
+    expect(alerts[0]!.title).toBe("This Organization has no payment method yet");
+    // 正文之外还带链接文字，alertTexts 拼在一起，按 contains 断言正文。
+    expect(alerts[0]!.body).toContain(
+      "Add a payment method to publish on its behalf.",
+    );
+    // 设置入口按元素断言：指向该企业付款方式页的链接恰好一条。
+    const links =
+      html.match(
+        new RegExp(
+          `<a[^>]*href="/requester/organizations/${ORG_ID}/payment-method"[^>]*>`,
+          "g",
+        ),
+      ) ?? [];
+    expect(links).toHaveLength(1);
+    expect(html).toContain(">Set up payment method</a>");
+    expect(reviewButtonTag(html)).toContain("disabled");
+  });
+
+  it("绑了付款方式：没有提示、提交按钮可用；默认（个人名义）进入也不提示", () => {
+    const bound = [
+      {
+        id: ORG_ID,
+        name: "Kiwi Plumbing Ltd",
+        hasPaymentMethod: true,
+        isAdmin: false,
+      },
+    ];
+    const backfilled = renderNewJob(
+      true,
+      "en",
+      { errors: {}, values: { onBehalfOf: ORG_ID } },
+      { organizations: bound },
+      false,
+    );
+    expect(alertTexts(backfilled)).toEqual([]);
+    expect(reviewButtonTag(backfilled)).not.toContain("disabled");
+
+    // 默认进入（没回填名义，选中个人名义）：列表里有没有绑付款方式的
+    // 企业都不提示、不禁用——个人发布不受影响。
+    const fresh = renderNewJob(
+      true,
+      "en",
+      undefined,
+      { organizations: NO_PM_MEMBER },
+      false,
+    );
+    expect(alertTexts(fresh)).toEqual([]);
+    expect(reviewButtonTag(fresh)).not.toContain("disabled");
+  });
+
+  it("确认步骤：名义企业没绑付款方式时发布按钮 disabled 并提示（成员文案）", () => {
+    const html = renderNewJob(
+      true,
+      "en",
+      { review: { ...review, onBehalfOf: ORG_ID } },
+      { organizations: NO_PM_MEMBER },
+      false,
+    );
+
+    expect(alertTexts(html).map((alert) => alert.title)).toContain(
+      "This Organization doesn't have a payment method on file yet. Please contact an admin.",
+    );
+    expect(publishButtonTag(html)).toContain("disabled");
+  });
+
+  it("确认步骤：绑了付款方式时发布按钮可用、无付款方式相关提示", () => {
+    const html = renderNewJob(
+      true,
+      "en",
+      { review: { ...review, onBehalfOf: ORG_ID } },
+      {
+        organizations: [
+          {
+            id: ORG_ID,
+            name: "Kiwi Plumbing Ltd",
+            hasPaymentMethod: true,
+            isAdmin: true,
+          },
+        ],
+      },
+      false,
+    );
+
+    // 确认步骤另有「低于建议区间」提示（review 夹具价格 30 < 50），这里
+    // 只断言付款方式两套文案都不出现。
+    const titles = alertTexts(html).map((alert) => alert.title);
+    expect(titles).not.toContain("This Organization has no payment method yet");
+    expect(titles).not.toContain(
+      "This Organization doesn't have a payment method on file yet. Please contact an admin.",
+    );
+    expect(publishButtonTag(html)).not.toContain("disabled");
+  });
 });
 
 // Organization 发布失败提示（#1435）：action 以 orgError / orgPaymentFailed
@@ -1996,6 +2181,74 @@ describe("/requester/jobs/new 渲染：Organization 发布失败提示（#1435�
 
     expect(alertTexts(html)).toEqual([]);
     expect(html).toContain('name="title"');
+  });
+
+  // #3309：409 的 noPaymentMethod 按提交人角色分两套——管理员换标题并带
+  // 「去设置付款方式」入口；名义不在列表里（已不可用）时按成员文案、
+  // 不给入口。
+  it("orgError=noPaymentMethod（409）且提交人是管理员：换管理员文案，Alert 带「Set up payment method」入口", () => {
+    const html = renderNewJob(
+      true,
+      "en",
+      {
+        orgError: "noPaymentMethod",
+        values: SUBMITTED,
+        requiredEquipment: [],
+        requiredCredentials: [],
+      },
+      {
+        organizations: [
+          {
+            id: SUBMITTED.onBehalfOf,
+            name: "Kiwi Plumbing Ltd",
+            hasPaymentMethod: false,
+            isAdmin: true,
+          },
+        ],
+      },
+      false,
+    );
+
+    // 两条并存：页头下的 orgAlert + 名义卡里的提前提示（回填名义就是该
+    // 组织），都是管理员文案，且都带设置入口。
+    const alerts = alertTexts(html);
+    expect(alerts).toHaveLength(2);
+    for (const alert of alerts) {
+      expect(alert.title).toBe("This Organization has no payment method yet");
+      expect(alert.body).toContain(
+        "Add a payment method to publish on its behalf.",
+      );
+    }
+    expect(html).toContain(
+      `href="/requester/organizations/${SUBMITTED.onBehalfOf}/payment-method"`,
+    );
+    expect(html).toContain(">Set up payment method</a>");
+  });
+
+  it("orgError=noPaymentMethod（409）且名义已不在列表里：按成员文案，不给设置入口", () => {
+    const html = renderNewJob(
+      true,
+      "en",
+      {
+        orgError: "noPaymentMethod",
+        values: SUBMITTED,
+        requiredEquipment: [],
+        requiredCredentials: [],
+      },
+      // 名义已不在可发布列表（如被移出）：找不到提交的名义。
+      { organizations: [] },
+      false,
+    );
+
+    // 两条提示并存（#2007 起的行为）：orgAlert + 名义已不可用。
+    const titles = alertTexts(html).map((alert) => alert.title);
+    expect(titles).toHaveLength(2);
+    expect(titles).toContain(
+      "This Organization doesn't have a payment method on file yet. Please contact an admin.",
+    );
+    expect(titles).toContain("You can no longer post under this Organization");
+    // 成员不给设置入口。
+    expect(html).not.toContain("/payment-method");
   });
 });
 

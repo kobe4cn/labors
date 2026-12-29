@@ -732,6 +732,7 @@ describe("loadOperatorJobDetail 的事件记录：取消（#2824）", () => {
         event.kind === "cancel",
     );
     // plumbing 预置 Call-out Fee $80：退款 = 价格 − Call-out（不是全额退款）。
+    // 退款状态（#3327）：网关退款尚未派发、没有回执，整笔按处理中。
     expect(cancel).toEqual({
       at: cancelledAt,
       kind: "cancel",
@@ -739,6 +740,10 @@ describe("loadOperatorJobDetail 的事件记录：取消（#2824）", () => {
       refundCents: 2_000,
       callOutCents: 8_000,
       fullRefund: false,
+      refundState: "processing",
+      refundedCents: 0,
+      failedCents: 0,
+      processingCents: 2_000,
     });
     expect(detail?.events.map((event) => event.kind)).toEqual([
       "grab",
@@ -836,7 +841,7 @@ describe("loadOperatorJobDetail 的事件记录：Dispute（#3024）", () => {
     ]);
   });
 
-  it("资金类裁决经财务确认：裁决提交、财务确认、裁决生效三行——相关人分别是提交运营、确认财务、提交运营", async () => {
+  it("资金类裁决经财务确认：裁决提交、财务确认、裁决生效三行——相关人分别是提交运营、确认财务、确认财务（R5-19，#3366）", async () => {
     const repo = new InMemoryRepository();
     const job = await seedJob(repo);
     const stored = await seedDisputed(repo, job.id);
@@ -893,7 +898,7 @@ describe("loadOperatorJobDetail 的事件记录：Dispute（#3024）", () => {
         kind: "disputeResolved",
         at: T_CONFIRM,
         workerId: undefined,
-        actorId: "op-1",
+        actorId: "fin-1",
         system: undefined,
       },
     ]);

@@ -597,6 +597,12 @@ export function createAcceptanceCommands(ctx: MarketplaceContext): AcceptanceCom
             // 打回时快照当时的完工照片（#321）：重交会整个覆盖 evidence，
             // 拷贝一份 ref，不和 evidence 共用数组
             evidencePhotoRefs: [...(latest.evidence?.photoRefs ?? [])],
+            // 打回时快照那一版的提交时刻（#3327）：重交覆盖 evidence 后
+            // 「每次提交都出行」的历史行靠它；旧数据没有这个键，undefined
+            // 时不写键（与存储读回一致）
+            ...(latest.evidence?.submittedAt === undefined
+              ? {}
+              : { evidenceSubmittedAt: latest.evidence.submittedAt }),
           },
           now,
         ),

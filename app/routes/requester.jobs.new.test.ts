@@ -3237,10 +3237,11 @@ describe("/requester/jobs/new loader", () => {
     expect(data.prefill).toBeUndefined();
   });
 
-  // 归属只认 requesterId === user.id：Organization 名义发布的单
-  // requesterId 是 orgId（ADR 0007），Member 与管理员都不是本人，
-  // 一律不预填（详情页也不给他们「重新发布」链接）。
-  it("Organization 的 Member 与管理员用 ?from=该 Organization 的单：不预填", async () => {
+  // 归属（#3334）：本人单、以及 requesterId 在本人可发单名单里的企业单
+  // 才预填（ADR 0007：企业单 requesterId 是 orgId）。企业单预填额外带
+  // onBehalfOf（发布身份预选该企业）；普通 Member、非成员不在名单里，
+  // 照旧静默不预填、页面 200，不泄露 Job 是否存在。
+  it("管理员用 ?from=本企业的单：prefill 预填内容字段并带 onBehalfOf=orgId（#3334）", async () => {
     const { route, commitLogin } = await loadRoutes();
     await state.repo!.createUser({
       id: "requester-1",
@@ -3267,16 +3268,296 @@ describe("/requester/jobs/new loader", () => {
       role: "member",
     });
     const source = await saveSourceJob(org.id);
+    const cookie = await commitLogin(new Request("http://x/"), "requester-1");
 
-    for (const userId of ["requester-1", "requester-2"]) {
+    const data = await route.loader(
+      loaderArgs({ Cookie: cookie }, `?from=${source.id}`),
+    );
+
+    expect(data.prefill).toEqual({
+      title: "Garden tidy-up",
+      description: "Mow the lawn",
+      categoryId: "plumbing",
+      price: "120.00",
+      addressStreet: "12 Main Street",
+      addressSuburb: "Mt Wellington",
+      addressCity: "Auckland",
+      addressPostcode: "1060",
+      onBehalfOf: org.id,
+    });
+  });
+
+  it("已授权的 Member（paymentLimitCents 键在）用 ?from=本企业的单：同样预填并带 onBehalfOf（#3334）", async () => {
+    const { route, commitLogin } = await loadRoutes();
+    await state.repo!.createUser({
+      id: "requester-1",
+      phone: "+64210000001",
+      role: "requester",
+    });
+    await state.repo!.createUser({
+      id: "requester-2",
+      phone: "+64210000006",
+      role: "requester",
+    });
+    const org = await state.repo!.createOrganizationWithAdmin(
+      {
+        name: "Kiwi Plumbing Ltd",
+        nzbn: "9429035681278",
+        createdAt: new Date("2026-01-05T08:00:00Z"),
+      },
+      "requester-1",
+    );
+    await state.repo!.addOrganizationMember({
+      orgId: org.id,
+      userId: "requester-2",
+      role: "member",
+    });
+    // 授权只有 setOrganizationMemberPaymentLimit 一个入口（与上面发布
+    // 名单用例同一口径：addOrganizationMember 不带授权）。
+    expect(
+      await state.repo!.setOrganizationMemberPaymentLimit(
+        org.id,
+        "requester-2",
+        500_000,
+      ),
+    ).toBe(true);
+    const source = await saveSourceJob(org.id);
+    const cookie = await commitLogin(new Request("http://x/"), "requester-2");
+
+    const data = await route.loader(
+      loaderArgs({ Cookie: cookie }, `?from=${source.id}`),
+    );
+
+    expect(data.prefill).toMatchObject({ onBehalfOf: org.id });
+    expect(data.prefill?.title).toBe("Garden tidy-up");
+  });
+
+  it("普通 Member 用 ?from=本企业的单：不预填（不在可发单名单，#3334）", async () => {
+    const { route, commitLogin } = await loadRoutes();
+    await state.repo!.createUser({
+      id: "requester-1",
+      phone: "+64210000001",
+      role: "requester",
+    });
+    await state.repo!.createUser({
+      id: "requester-2",
+      phone: "+64210000006",
+      role: "requester",
+    });
+    const org = await state.repo!.createOrganizationWithAdmin(
+      {
+        name: "Kiwi Plumbing Ltd",
+        nzbn: "9429035681278",
+        createdAt: new Date("2026-01-05T08:00:00Z"),
+      },
+      "requester-1",
+    );
+    // 不带授权（无 paymentLimitCents 键）：canPublishOnBehalf false。
+    await state.repo!.addOrganizationMember({
+      orgId: org.id,
+      userId: "requester-2",
+      role: "member",
+    });
+    const source = await saveSourceJob(org.id);
+    const cookie = await commitLogin(new Request("http://x/"), "requester-2");
+
+    const data = await route.loader(
+      loaderArgs({ Cookie: cookie }, `?from=${source.id}`),
+    );
+
+    expect(data.prefill).toBeUndefined();
+  });
+
+  it("非成员用 ?from=企业单：不预填、200（不泄露工单是否存在）", async () => {
+    const { route, commitLogin } = await loadRoutes();
+    await state.repo!.createUser({
+      id: "requester-1",
+      phone: "+64210000001",
+      role: "requester",
+    });
+    await state.repo!.createUser({
+      id: "requester-2",
+      phone: "+64210000006",
+      role: "requester",
+    });
+    const org = await state.repo!.createOrganizationWithAdmin(
+      {
+        name: "Kiwi Plumbing Ltd",
+        nzbn: "9429035681278",
+        createdAt: new Date("2026-01-05T08:00:00Z"),
+      },
+      "requester-1",
+    );
+    const source = await saveSourceJob(org.id);
+    // requester-2 与该企业毫无关系（连成员都不是）。
+    const cookie = await commitLogin(new Request("http://x/"), "requester-2");
+
+    const data = await route.loader(
+      loaderArgs({ Cookie: cookie }, `?from=${source.id}`),
+    );
+
+    expect(data.prefill).toBeUndefined();
+  });
+
+  it("其他企业有发单权限的管理员、已被移出本企业的原授权成员用 ?from=本企业的单：不预填（#3334）", async () => {
+    const { route, commitLogin } = await loadRoutes();
+    for (const [id, phone] of [
+      ["requester-1", "+64210000001"],
+      ["requester-2", "+64210000006"],
+      ["requester-3", "+64210000007"],
+    ] as const) {
+      await state.repo!.createUser({ id, phone, role: "requester" });
+    }
+    const org = await state.repo!.createOrganizationWithAdmin(
+      {
+        name: "Kiwi Plumbing Ltd",
+        nzbn: "9429035681278",
+        createdAt: new Date("2026-01-05T08:00:00Z"),
+      },
+      "requester-1",
+    );
+    // requester-2 是另一家企业的管理员（自己的可发单名单非空）。
+    await state.repo!.createOrganizationWithAdmin(
+      {
+        name: "Other Co Ltd",
+        nzbn: "9429041234567",
+        createdAt: new Date("2026-01-05T08:00:00Z"),
+      },
+      "requester-2",
+    );
+    // requester-3 曾是本企业的已授权 Member，现已被移除。
+    await state.repo!.addOrganizationMember({
+      orgId: org.id,
+      userId: "requester-3",
+      role: "member",
+    });
+    await state.repo!.setOrganizationMemberPaymentLimit(
+      org.id,
+      "requester-3",
+      500_000,
+    );
+    expect(
+      await state.repo!.removeOrganizationMember(org.id, "requester-3"),
+    ).toBe("removed");
+    const source = await saveSourceJob(org.id);
+
+    for (const userId of ["requester-2", "requester-3"]) {
       const cookie = await commitLogin(new Request("http://x/"), userId);
-
       const data = await route.loader(
         loaderArgs({ Cookie: cookie }, `?from=${source.id}`),
       );
-
       expect(data.prefill).toBeUndefined();
+      expect(JSON.stringify(data)).not.toContain("Garden tidy-up");
     }
+  });
+  it("企业单 loader 的成员关系只查一次：预填归属与发布名义名单共用同一次 listOrganizationMembershipsForUser（#3334，#1101）", async () => {
+    const { route, commitLogin } = await loadRoutes();
+    await state.repo!.createUser({
+      id: "requester-1",
+      phone: "+64210000001",
+      role: "requester",
+    });
+    const org = await state.repo!.createOrganizationWithAdmin(
+      {
+        name: "Kiwi Plumbing Ltd",
+        nzbn: "9429035681278",
+        createdAt: new Date("2026-01-05T08:00:00Z"),
+      },
+      "requester-1",
+    );
+    const source = await saveSourceJob(org.id);
+    const repo = state.repo!;
+    let membershipCalls = 0;
+    const original = repo.listOrganizationMembershipsForUser.bind(repo);
+    repo.listOrganizationMembershipsForUser = async (userId) => {
+      membershipCalls += 1;
+      return original(userId);
+    };
+    const cookie = await commitLogin(new Request("http://x/"), "requester-1");
+
+    const data = await route.loader(
+      loaderArgs({ Cookie: cookie }, `?from=${source.id}`),
+    );
+
+    // 先确认确实预填了（断言非空过，#1101），再数查库次数。
+    expect(data.prefill?.onBehalfOf).toBe(org.id);
+    expect(membershipCalls).toBe(1);
+  });
+
+  it("企业单 ?from= 预填后提交：新 Job 归属该企业（requesterId 是 orgId），原单不变（#3334 验收标准 1）", async () => {
+    const { route, commitLogin } = await loadRoutes();
+    await state.repo!.createUser({
+      id: "requester-1",
+      phone: "+64210000001",
+      role: "requester",
+    });
+    const org = await state.repo!.createOrganizationWithAdmin(
+      {
+        name: "Kiwi Plumbing Ltd",
+        nzbn: "9429035681278",
+        createdAt: new Date("2026-01-05T08:00:00Z"),
+      },
+      "requester-1",
+    );
+    // 企业要有付款方式，否则提交 409（orgError=noPaymentMethod）；网关侧
+    // 登记同一份卡摘要（写法同下面发布名义用例的 bindPaymentMethod），
+    // 没登记会被网关拒、整单结成 paymentFailed 回 402。
+    expect(
+      await state.repo!.setOrganizationStripeCustomer(org.id, "cus_org_test"),
+    ).toBe(true);
+    expect(
+      await state.repo!.setOrganizationPaymentMethod(org.id, "pm_org_test", null),
+    ).toBe(true);
+    state.gateway!.paymentMethods.set("pm_org_test", {
+      type: "card",
+      brand: "visa",
+      last4: "4242",
+    });
+    const source = await saveSourceJob(org.id);
+    const before = structuredClone(await state.repo!.getJob(source.id));
+    const cookie = await commitLogin(new Request("http://x/"), "requester-1");
+
+    const data = await route.loader(
+      loaderArgs({ Cookie: cookie }, `?from=${source.id}`),
+    );
+    const prefill = data.prefill!;
+    expect(prefill).toBeDefined();
+
+    // 照发布页：prefill 的字段（含预选的 onBehalfOf）+ 重新选的日期 /
+    // 时段，显式 publish。提交走现有 onBehalfOf 校验与企业付款方式；
+    // 企业发布必须带提交令牌（#1433：org 名义扣企业付款方式，去重键
+    // 必须在场），确认步骤的 hidden 字段会带，测试里显式给一个。
+    const form = new FormData();
+    for (const [field, value] of Object.entries(prefill)) {
+      if (value !== undefined) form.set(field, value);
+    }
+    form.set("submissionToken", "01234567-89ab-cdef-0123-456789abcdef");
+    form.set("date", "2027-01-15");
+    form.set("start", "09:00");
+    form.set("end", "11:00");
+    form.set("intent", "publish");
+
+    const response = (await route.action(
+      actionArgs(form, { Cookie: cookie }),
+    )) as Response;
+
+    expect(response.status).toBe(302);
+    const createdId = (response.headers.get("Location") ?? "")
+      .split("/")
+      .pop()!;
+    const created = await state.repo!.getJob(createdId);
+    expect(created).toBeDefined();
+    expect(created!.id).not.toBe(source.id);
+    // 新单归属该企业，publishedBy 仍是当前成员（ADR 0007）。
+    expect(created!.requesterId).toBe(org.id);
+    expect(created!.publishedBy).toBe("requester-1");
+    expect(created!.title).toBe(prefill.title);
+    expect(created!.price).toBe(12000);
+    // 原单不变。
+    const after = await state.repo!.getJob(source.id);
+    expect(after!.status).toBe(before!.status);
+    expect(after!.requesterId).toBe(before!.requesterId);
+    expect(after!.title).toBe(before!.title);
   });
 
   it.each(controlChars)("?from=$label：不预填，不抛错", async ({ value }) => {
@@ -3996,14 +4277,19 @@ describe("/requester/jobs/new 发布名义（#1434）", () => {
   }
 
   describe("loader：organizations 下发（#1431 的数据源）", () => {
-    it("管理员看到自己的 Organization，只带 id 和 name", async () => {
+    it("管理员看到自己的 Organization，带 id、name 和两个布尔值（isAdmin=true、没绑付款方式 hasPaymentMethod=false，#3309）", async () => {
       const { route, cookie } = await loginAs("requester-1", "+64210000001");
       const org = await createOrg("Kiwi Plumbing Ltd", "requester-1");
 
       const data = await route.loader(loaderArgs({ Cookie: cookie }));
 
       expect(data.organizations).toEqual([
-        { id: org.id, name: "Kiwi Plumbing Ltd" },
+        {
+          id: org.id,
+          name: "Kiwi Plumbing Ltd",
+          hasPaymentMethod: false,
+          isAdmin: true,
+        },
       ]);
     });
 
@@ -4051,7 +4337,12 @@ describe("/requester/jobs/new 发布名义（#1434）", () => {
         loaderArgs({ Cookie: cookie2 }),
       );
       expect(authorized.organizations).toEqual([
-        { id: org.id, name: "Kiwi Plumbing Ltd" },
+        {
+          id: org.id,
+          name: "Kiwi Plumbing Ltd",
+          hasPaymentMethod: false,
+          isAdmin: false,
+        },
       ]);
 
       const unauthorized = await route.loader(

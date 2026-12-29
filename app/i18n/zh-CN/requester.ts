@@ -140,6 +140,14 @@ const zhCN: Record<keyof typeof enRequester, string> = {
     "这个企业还没有绑定付款方式，请联系管理员",
   "requester.postJob.orgError.noPaymentMethod.body":
     "管理员绑定付款方式后，就能以这个企业的名义发布。",
+  // #3309：管理员与成员分开提示——管理员自己就能去设置，不再让他也
+  // 「联系管理员」。
+  "requester.postJob.orgError.noPaymentMethodAdmin.title":
+    "这个企业还没有绑定付款方式",
+  "requester.postJob.orgError.noPaymentMethodAdmin.body":
+    "绑定付款方式后，就能以这个企业的名义发布。",
+  "requester.postJob.orgError.noPaymentMethodAdmin.link":
+    "去设置付款方式",
   // 402 提示不断言扣款结果（#2005）：有没有扣到钱以详情页真实状态为准。
   "requester.postJob.orgError.paymentFailed.title":
     "这张工单没有发布成功",
@@ -582,12 +590,12 @@ const zhCN: Record<keyof typeof enRequester, string> = {
   "requester.jobDetail.warranty.status.closed": "返修申请已关闭",
   "requester.jobDetail.warranty.status.refused": "工人拒绝返修",
   "requester.jobDetail.warranty.status.timedOut": "返修申请超时",
-  "requester.jobDetail.warranty.status.guaranteed": "已由平台兜底赔付",
+  "requester.jobDetail.warranty.status.guaranteed": "已由 Guarantee 赔付",
   // #3038：guaranteed 且对上了 Guarantee 赔付分录时，状态行带金额，
   // 下一行显示退款状态（口径同英文；#2975 方案 A：失败 / 作废待重派
   // 也算处理中）。status.guaranteed 保留：没对上分录时兜底。
   "requester.jobDetail.warranty.guaranteeRefund.amount":
-    "已由平台兜底赔付 {amount}",
+    "已由 Guarantee 赔付 {amount}",
   "requester.jobDetail.warranty.guaranteeRefund.refunded": "已退回原支付方式",
   "requester.jobDetail.warranty.guaranteeRefund.processing": "退款处理中",
   // #3059：原路退款失败、财务已登记线下转账后的兜底通道。

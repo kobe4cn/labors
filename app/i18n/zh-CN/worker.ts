@@ -264,6 +264,9 @@ const zhCN: Record<keyof typeof enWorker, string> = {
   "worker.assignment.photo.takenCountPrefix": "已拍 ",
   "worker.assignment.photo.takenCountSuffixSingular": " 张",
   "worker.assignment.photo.takenCountSuffix": " 张",
+  // 一次选择超过上限的提示（#3311）：{n} 填上限（= 保留的张数），同一
+  // 占位符出现两次全替换（i18n/template）。
+  "worker.assignment.photo.truncated": "最多 {n} 张，已保留前 {n} 张",
   // 已提交内容的展示区
   "worker.assignment.beforePhoto.title": "开工前照片",
   "worker.assignment.submittedEvidence.title": "已提交的完工凭证",
@@ -327,7 +330,7 @@ const zhCN: Record<keyof typeof enWorker, string> = {
   "worker.assignment.warranty.status.closed": "返修申请已关闭",
   "worker.assignment.warranty.status.refused": "已拒绝返修",
   "worker.assignment.warranty.status.timedOut": "返修申请超时",
-  "worker.assignment.warranty.status.guaranteed": "已由平台兜底赔付",
+  "worker.assignment.warranty.status.guaranteed": "已由 Guarantee 赔付",
   "worker.assignment.warranty.status.recoveryEscalated": "Recovery 追偿已升级",
   "worker.assignment.warranty.status.reassigned": "已改派其他工人返修",
   "worker.assignment.warranty.accept": "接受返修",
@@ -574,6 +577,9 @@ const zhCN: Record<keyof typeof enWorker, string> = {
   "worker.me.reliability.recoveryTimedOut": "返修超时",
   // No-show（#2548）：中文正文也直接用 No-show（GLOSSARY），分数不写进文案。
   "worker.me.reliability.noShow": "No-show",
+  // No-show 申诉成立的撤销行（#3311）：分值已如数退还，{n} 填退还的
+  // 分数（fillTemplate；措辞同 operator.workers.detail.reliability.overturned）。
+  "worker.me.reliability.overturned": "已撤销，已还 {n} 分",
   "worker.me.reliability.suspendedBefore": "暂停抢单至",
   "worker.me.reliability.low": "Reliability 过低，暂时不能抢单。",
   // 「我的 Credential」链接与提醒标记（#761）：标记在有记录处于提醒期或

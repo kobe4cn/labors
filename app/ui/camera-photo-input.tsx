@@ -12,10 +12,15 @@
 // lastModified 是拍摄时间核对（#555）的基准：mergeFiles 沿用原 File 对象
 // 不复制；已有 e2e 直接替换隐藏 input 的 files，所以组件只在 onChange 里
 // 写 files，渲染时不回写，不覆盖绕过 state 的用例。
+// 一次选择超过上限（#3311）：mergeFiles 悄悄截到 max，页面不再有反馈；
+// onChange 里先用 selectionTruncated 按合并前的值判定这次选择是否被截
+// （合并后 prev 已截满，比不出来），截了就显示「最多 n 张，已保留前
+// n 张」，再次选择没超上限时提示消失。
 import { useEffect, useRef, useState, type ChangeEvent } from "react";
 
 import { MAX_PHOTOS } from "../core/photo-limits";
 import { t, type Lang } from "../i18n";
+import { fillTemplate } from "../i18n/template";
 import { buttonClasses } from "./button";
 import { Input, type FieldControlProps } from "./field";
 import { Camera } from "./icons";
@@ -38,6 +43,23 @@ export function mergeFiles(
     merged.push(file);
   }
   return merged;
+}
+
+/** 一次选择是否会被截断（#3311）：已有张数 + 本次选择的非空文件数超过
+ * 上限即为 true（空文件不占名额，与 mergeFiles 同一约定）；恰好到上限
+ * 不算截断。要在 mergeFiles 之前调用——合并后 prev 已截满，比不出来。 */
+export function selectionTruncated(
+  prev: readonly File[],
+  added: readonly File[],
+  max: number,
+): boolean {
+  let nonEmpty = 0;
+  for (const file of added) {
+    if (file.size > 0) {
+      nonEmpty += 1;
+    }
+  }
+  return prev.length + nonEmpty > max;
 }
 
 type CameraPhotoInputProps = {
@@ -63,6 +85,9 @@ export function CameraPhotoInput({
 }: CameraPhotoInputProps) {
   const [hydrated, setHydrated] = useState(false);
   const [takenCount, setTakenCount] = useState(0);
+  // #3311：最近一次选择是否被截断；每次 onChange 重算，没超上限的选择
+  // 会把它翻回 false（提示随之消失）。
+  const [truncated, setTruncated] = useState(false);
   const hiddenRef = useRef<HTMLInputElement | null>(null);
 
   // useEffect 里翻面：SSR 与首次渲染（hydrate 前）走原生 input 分支。
@@ -75,11 +100,11 @@ export function CameraPhotoInput({
     if (hidden === null) {
       return;
     }
-    const merged = mergeFiles(
-      Array.from(hidden.files ?? []),
-      Array.from(event.target.files ?? []),
-      maxCount,
-    );
+    const prev = Array.from(hidden.files ?? []);
+    const added = Array.from(event.target.files ?? []);
+    // 截断判定要在合并之前做（#3311）：合并后 prev 已截满，比不出来。
+    setTruncated(selectionTruncated(prev, added, maxCount));
+    const merged = mergeFiles(prev, added, maxCount);
     const transfer = new DataTransfer();
     for (const file of merged) {
       transfer.items.add(file);
@@ -166,6 +191,16 @@ export function CameraPhotoInput({
             )}
           </>
         )}
+      </p>
+      {/* 截断提示（#3311）：mergeFiles 已把保留的文件截到 max，这里只补
+          说明。aria-live=polite 段常驻、只换内容（随内容一起插入的
+          live 区域读屏常不播报）；没超上限的选择清空它；{n} 填上限
+          （= 保留的张数），同一占位符出现两次全替换。 */}
+      <p aria-live="polite" className="mt-1 text-[13px] text-destructive">
+        {truncated &&
+          fillTemplate(t(lang, "worker.assignment.photo.truncated"), {
+            n: String(maxCount),
+          })}
       </p>
     </div>
   );

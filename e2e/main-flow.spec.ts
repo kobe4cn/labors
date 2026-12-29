@@ -35,6 +35,7 @@ import { DEFAULT_NO_SHOW_GRACE_MINUTES } from "../app/core/no-show";
 import { FakeNotifier } from "../app/core/fakes";
 import { noShowRule } from "../app/core/no-show-rule";
 import type { Assignment, GeoFix } from "../app/core/ports";
+import { PostgresDisputeStore } from "../app/db/postgres-dispute-store";
 import { PostgresIdentityVerificationStore } from "../app/db/postgres-identity-verification-store";
 import { PostgresNotifier } from "../app/db/postgres-notifier";
 import { PostgresAuditLog } from "../app/db/postgres-audit-log";
@@ -71,6 +72,7 @@ import {
 import {
   advanceRefunds,
   backdateReworkOrder,
+  disputes,
   e2ePhotoStore,
   marketplace,
   moveJobStartToSoon,
@@ -4410,6 +4412,34 @@ test.describe.serial("主链路", () => {
     await expect(refundCard).toContainText("NZ$80.00");
   });
 
+  // Core cancelJob 带 expected price（#3316）：页面确认框带回 cancelPrice
+  // 且与当前价一致时，路由把确认价透传给 Core；价格没变照常取消。并发
+  // 窗口（路由比价通过后、Core 读价前被降价 → 409 cancelStale）浏览器
+  // 里造不出来，由路由测试「Core cancelJob 读价前被降价」覆盖。
+  test("详情页：取消请求带确认价透传 Core，价格未变照常取消（#3316）", async () => {
+    const page = requesterPage!;
+    const job = await publishE2eJob("requester-1", "E2E expected price cancel job");
+    await login(page, REQUESTER_PHONE, `/requester/jobs/${job.id}`);
+    await page.getByRole("button", { name: "Cancel job" }).click();
+    const dialog = page.getByRole("dialog");
+    await expect(dialog).toBeVisible();
+    await expect(dialog).toContainText("NZ$120.00");
+    const cancelResponse = page.waitForResponse(
+      (response) =>
+        response.request().method() === "POST" &&
+        response.url().includes(`/requester/jobs/${job.id}`),
+    );
+    await dialog.getByRole("button", { name: "Cancel job" }).click();
+    const response = await cancelResponse;
+    expect(response.request().postData()).toContain("cancelPrice=12000");
+    expect(response.status()).not.toBe(409);
+    await expect(
+      page.getByText("Refund processing", { exact: true }),
+    ).toBeVisible();
+    await expectJobStatus(page, job.id, "Cancelled");
+    await expect(page.getByText(PRICE_STALE_EN)).toHaveCount(0);
+  });
+
   // 退款差额按终态显示（#2335 Browser check）：差额记录是终止状态，不会
   // 自动补退，Requester 详情页单独成「Refund shortfall」卡，写已退与差额
   // 两个金额，不再算进「Refund processing」。夹具发一张单、Grab 前取消
@@ -7485,6 +7515,102 @@ test.describe.serial("主链路", () => {
     await expect(page.getByLabel("End time")).toHaveValue("11:00");
   });
 
+  // #3334：企业名义的单开放「再发一单」。requester-1 是 seed 的 Demo
+  // Organization Ltd 管理员，夹具以该企业名义发一张 open 单，从详情页点
+  // 「Post a similar job」：内容与地址按源单预填，发布身份预选该企业；
+  // 确认步骤显示组织名义、提交请求体带 onBehalfOf=orgId。生产构建没有
+  // 支付网关，publish 在进命令层之前 503（同 #1434 用例），提交后新单
+  // 归属企业的完整落库由 app/routes/requester.jobs.new.test.ts 的用例
+  //（沙箱 dev 有网关）覆盖。
+  test("详情页再发一单：企业单预填、发布身份预选该企业（#3334）", async () => {
+    const page = requesterPage!;
+    const org = await demoOrganization();
+    const job = await publishE2eJob(org.id, "E2E org copy source job");
+
+    // 自己登录（写法同上面 #3095 的用例：单独 grep 跑这条用例时前面的
+    // 登录没跑，不能靠夹具的现成会话）。
+    await login(page, REQUESTER_PHONE, "/requester/jobs");
+    await page.goto(`/requester/jobs/${job.id}`);
+    const copyLink = page.getByRole("link", { name: "Post a similar job" });
+    await expect(copyLink).toBeVisible();
+    // 等浏览器真正完成跳转再查预填（e2e 假通过排除）。
+    const navigation = page.waitForURL(`/requester/jobs/new?from=${job.id}`);
+    await copyLink.click();
+    await navigation;
+
+    const title = page.getByLabel("Job title");
+    await expect(title).toBeVisible();
+    await expect(title).toHaveValue("E2E org copy source job");
+    await expect(page.getByLabel("Description")).toHaveValue(
+      "Job published by the e2e main-flow fixture.",
+    );
+    await expect(page.getByLabel("Job price")).toHaveValue("120.00");
+    await expect(page.getByLabel("Street address")).toHaveValue(
+      "1 Smoke Test Lane",
+    );
+    await expect(page.getByLabel("Suburb")).toHaveValue("Mount Wellington");
+    await expect(page.getByLabel("City")).toHaveValue("Auckland");
+    await expect(page.getByLabel("Postcode")).toHaveValue("1060");
+    // 发布身份预选该企业（?from= 的 prefill 带 onBehalfOf），不落回
+    // 「以个人名义」；日期 / 时段不预填，仍是 defaults。
+    const publishAs = page.getByRole("combobox", { name: "Publish as" });
+    await expect(publishAs).toHaveCount(1);
+    await expect(publishAs).toHaveValue(org.id);
+    const tomorrowNz = (() => {
+      const [y, m, d] = localDayKey(new Date()).split("-").map(Number);
+      return new Date(Date.UTC(y, m - 1, d + 1)).toISOString().slice(0, 10);
+    })();
+    await expect(page.getByLabel("Date", { exact: true })).toHaveValue(
+      tomorrowNz,
+    );
+
+    // 走到确认步骤：显示「Publish as Demo Organization Ltd」，hidden
+    // onBehalfOf 带该企业 id（写法同 #1434 用例）。
+    const reviewed = page.waitForResponse(
+      (response) =>
+        response.request().method() === "POST" &&
+        new URL(response.url()).pathname.startsWith("/requester/jobs/new"),
+    );
+    await page
+      .locator('form:has(input[name="price"])')
+      .evaluate((form) => (form as HTMLFormElement).requestSubmit());
+    expect((await reviewed).status()).toBe(200);
+    await expect(
+      page.getByText("Review your job", { exact: true }),
+    ).toBeVisible();
+    await expect(
+      page.getByText("Publish as Demo Organization Ltd", { exact: true }),
+    ).toBeVisible();
+    const hidden = page.locator('input[type="hidden"][name="onBehalfOf"]');
+    await expect(hidden).toHaveCount(1);
+    await expect(hidden).toHaveValue(org.id);
+
+    // 提交 publish：请求体带 onBehalfOf；生产构建没有支付网关，action
+    // 在进命令层前 503（归属企业的落库断言在路由测试里）。
+    const published = page.waitForResponse(
+      (response) =>
+        response.request().method() === "POST" &&
+        new URL(response.url()).pathname.startsWith("/requester/jobs/new"),
+    );
+    const body = await hidden.evaluate((input) => {
+      const form = (input as HTMLInputElement).form!;
+      const intent = document.createElement("input");
+      intent.type = "hidden";
+      intent.name = "intent";
+      intent.value = "publish";
+      form.appendChild(intent);
+      const fields = new FormData(form);
+      form.requestSubmit();
+      return {
+        intent: fields.get("intent"),
+        onBehalfOf: fields.get("onBehalfOf"),
+      };
+    });
+    expect((await published).status()).toBe(503);
+    expect(body.intent).toBe("publish");
+    expect(body.onBehalfOf).toBe(org.id);
+  });
+
   // Organization 名义的 Job（#767 拆 2+3，票面 Browser check）：admin
   // Member（requester-1）打开详情页能看到单子与 Organization 名，改价、
   // 取消都以 onBehalfOf 生效；非成员打开同一个 URL 与不存在的 id 一样
@@ -8213,8 +8339,9 @@ test.describe.serial("主链路", () => {
       true,
     ]);
 
-    // 缺 setupIntentId 是请求体格式错误（#1923 决定 3），仍按 400 抛出，
-    // 不算「绑定失败」：单次抓取的返回体是错误响应，不是 bindFailed 数据。
+    // 缺 setupIntentId（#1923 决定 3 的这一半自 #3309 起改掉）：仍是 400，
+    // 但按返回体回 { bindFailed: true }，页面留在原地提示「绑定失败」，
+    // 不再抛进错误边界。返回体只有这个标记，不带任何 id。
     const confirmMalformed = await requester.request.post(
       `${origin}${path}.data`,
       {
@@ -8224,9 +8351,13 @@ test.describe.serial("主链路", () => {
       },
     );
     expect(confirmMalformed.status()).toBe(400);
-    const malformedText = await confirmMalformed.text();
-    expect(malformedText).toContain("ErrorResponse");
-    expect(malformedText).not.toContain("bindFailed");
+    expect(await confirmMalformed.json()).toEqual([
+      { _1: 2 },
+      "data",
+      { _3: 4 },
+      "bindFailed",
+      true,
+    ]);
   });
 
   // #829：worker-1 已登录时直接 POST 地址查询资源路由，requireRole 挡成 403。
@@ -11554,10 +11685,35 @@ test.describe.serial("主链路", () => {
     ).toContainText("E2E main flow job");
 
     // 直接打开已被抢走的工单详情：按钮原位变禁用的「已被抢走」。
-    await page.goto(`/worker/jobs/${jobId}`);
+    // #3330（PERM-029，票面 Browser check）：非本单 Worker 走精简分支，
+    // 页面 200、只剩标题与唯一一个禁用的「已被抢走」，没有描述、价格、
+    // 地址；.data 也只下发 kind / lang / title / status。
+    const response = await page.goto(`/worker/jobs/${jobId}`);
+    expect(response?.status()).toBe(200);
+    await expect(
+      page.getByRole("heading", { level: 2, name: jobTitle }),
+    ).toBeVisible();
     const taken = page.getByRole("button", { name: "Already grabbed" });
     await expect(taken).toBeVisible();
     await expect(taken).toBeDisabled();
+    // 整页只有这一个按钮（语言切换是 select，不算 button）。
+    await expect(page.getByRole("button")).toHaveCount(1);
+    await expect(
+      page.getByText("Job published by the e2e main-flow fixture."),
+    ).toHaveCount(0);
+    await expect(page.getByRole("heading", { name: "Description" })).toHaveCount(0);
+    await expect(page.getByText("NZ$", { exact: false })).toHaveCount(0);
+    await expect(page.getByText("Mount Wellington")).toHaveCount(0);
+    await expect(page.getByText("Requester rating")).toHaveCount(0);
+    const data = await page.evaluate(async (path) => {
+      const res = await fetch(`${path}.data`);
+      return { status: res.status, body: await res.text() };
+    }, `/worker/jobs/${jobId}`);
+    expect(data.status).toBe(200);
+    expect(data.body).toContain('"taken"');
+    expect(data.body).not.toContain("description");
+    expect(data.body).not.toContain("priceCents");
+    expect(data.body).not.toContain("Job published by the e2e main-flow fixture.");
   });
 
   test("worker-2 抢单输给别人：页面开着时单被抢走，点按钮后原位变禁用的 Already grabbed", async () => {
@@ -15132,6 +15288,134 @@ test.describe.serial("主链路", () => {
         `Warranty repair timed out · ${day(1)} · −10`,
         `Warranty repair timed out · ${day(2)} · −10`,
         `Warranty repair refused · ${day(3)} · −20`,
+      ]);
+    } finally {
+      await context.close();
+    }
+  });
+
+  // Reliability 只读本人的 Assignment（#3356 浏览器验收沉淀，#3299）：
+  // getReliability 改走 listAssignmentsForWorker 后，别人的扣分行不能
+  // 算到自己头上、自己的也不能漏。两个现建 Worker（不动 worker-1 /
+  // worker-2）各夹具抢一单，只给 B 记 No-show（写法同 #2548 用例）。
+  // A 的「我的」页 Reliability 100、没有扣分行，抢单列表照常 200 能打开；
+  // B 的 60、恰好一行 No-show −40。
+  test("Reliability 只算本人 Assignment：别的 Worker 的 No-show 不计入，抢单列表照常打开（#3356）", async ({
+    browser,
+  }) => {
+    const workerA = await repo.createUser({
+      phone: "+64210033561",
+      role: "worker",
+    });
+    const workerB = await repo.createUser({
+      phone: "+64210033562",
+      role: "worker",
+    });
+    const jobA = await publishE2eJob("requester-1", "E2E 3356 reliability job A");
+    const jobB = await publishE2eJob("requester-1", "E2E 3356 reliability job B");
+    await grab(workerA.id, jobA.id);
+    const assignmentB = await grab(workerB.id, jobB.id);
+    await repo.transitionAssignment(
+      { ...assignmentB, status: "withdrawn", noShowAt: new Date() },
+      preconditionOf("grabbed", assignmentB),
+    );
+
+    const reliabilityCard = (page: Page) =>
+      page
+        .getByRole("heading", { level: 2, name: "Reliability", exact: true })
+        .locator("..");
+    const score = (page: Page) =>
+      reliabilityCard(page).locator(
+        'div:has(> dt:text-is("Reliability score")) > dd',
+      );
+
+    const contextA = await browser.newContext({
+      baseURL: process.env.E2E_BASE_URL,
+    });
+    const pageA = await contextA.newPage();
+    try {
+      await login(pageA, "+64210033561", "/worker/me");
+      await expect(score(pageA)).toHaveText("100");
+      await expect(reliabilityCard(pageA).locator("li")).toHaveCount(0);
+      const jobsResponse = await pageA.goto("/worker/jobs");
+      expect(jobsResponse?.status()).toBe(200);
+      await expect(
+        pageA.getByRole("heading", { level: 1, name: "Jobs", exact: true }),
+      ).toBeVisible();
+    } finally {
+      await contextA.close();
+    }
+
+    const contextB = await browser.newContext({
+      baseURL: process.env.E2E_BASE_URL,
+    });
+    const pageB = await contextB.newPage();
+    try {
+      await login(pageB, "+64210033562", "/worker/me");
+      await expect(score(pageB)).toHaveText("60");
+      const rows = reliabilityCard(pageB).locator("li");
+      await expect(rows).toHaveCount(1);
+      await expect(rows.first()).toHaveText(
+        `No-show · ${formatDayKey(localDayKey(new Date()), "en")} · −40`,
+      );
+    } finally {
+      await contextB.close();
+    }
+  });
+
+  // 已撤销的 No-show 显示在工人扣分记录里（#3311 票面 Browser check）：
+  // 现建 Worker（不动共享账号的分数），判 No-show 后由 Worker 申诉、
+  // 裁定误判成立（命令层，写法同 no-show-appeal 的「裁定维持」用例）。
+  // 「我的」页分数回到 100，明细恰好一行，分值处是「已撤销，已还 40 分」
+  // 而不是 −40，中英文各一。
+  test("「我的」页 Reliability：No-show 误判成立后明细显示已撤销、已还 40 分，分数 100，中英文（#3311）", async ({
+    browser,
+  }) => {
+    const worker = await repo.createUser({
+      phone: "+64210033111",
+      role: "worker",
+    });
+    const job = await publishE2eJob("requester-1", "E2E overturned no-show reliability job");
+    const assignment = await grab(worker.id, job.id);
+    await repo.transitionAssignment(
+      { ...assignment, status: "withdrawn", noShowAt: new Date() },
+      preconditionOf("grabbed", assignment),
+    );
+    await disputes().openNoShowAppeal(worker.id, assignment.id, {
+      text: "I was there on time.",
+      lang: "en",
+    });
+    const resolved = await new PostgresDisputeStore(pool).resolveNoShowAppeal(
+      assignment.id,
+      { verdict: "noShowOverturned", operatorId: "operator-2", at: new Date() },
+    );
+    expect(resolved?.noShowVerdict).toBe("noShowOverturned");
+
+    const context = await browser.newContext({
+      baseURL: process.env.E2E_BASE_URL,
+    });
+    const page = await context.newPage();
+    try {
+      await login(page, "+64210033111", "/worker/me");
+      const card = page
+        .getByRole("heading", { level: 2, name: "Reliability", exact: true })
+        .locator("..");
+      await expect(
+        card.getByRole("definition").first(),
+      ).toHaveText("100");
+      await expect(card.locator("li")).toHaveText([
+        `No-show · ${formatDayKey(localDayKey(new Date()), "en")} · Overturned, 40 points refunded`,
+      ]);
+
+      await switchLang(page, "zh-CN", "/worker/me");
+      await expect(page.locator("html")).toHaveAttribute("lang", "zh-CN");
+      await expect(
+        page
+          .getByRole("heading", { level: 2, name: "Reliability", exact: true })
+          .locator("..")
+          .locator("li"),
+      ).toHaveText([
+        `No-show · ${formatDayKey(localDayKey(new Date()), "zh-CN")} · 已撤销，已还 40 分`,
       ]);
     } finally {
       await context.close();
@@ -18896,7 +19180,7 @@ test.describe.serial("主链路", () => {
     await expect(
       guaranteeCard.getByRole("table").locator("tbody tr td").last(),
     ).toHaveText(formatNzd(0, "en"));
-    const paidRow = guaranteeCard.locator("dl");
+    const paidRow = guaranteeCard.locator("dl:not(ul.md\\:hidden dl)");
     await expect(paidRow).toHaveCount(1);
     await expect(paidRow.locator("dt")).toHaveText("Paid to requesters");
     await expect(paidRow.locator("dd")).toHaveText(
@@ -18910,8 +19194,8 @@ test.describe.serial("主链路", () => {
         exact: true,
       }),
     });
-    await expect(guaranteeCardZh.locator("dl dt")).toHaveText("已赔付给发单方");
-    await expect(guaranteeCardZh.locator("dl dd")).toHaveText(
+    await expect(guaranteeCardZh.locator("dl:not(ul.md\\:hidden dl) dt")).toHaveText("已赔付给发单方");
+    await expect(guaranteeCardZh.locator("dl:not(ul.md\\:hidden dl) dd")).toHaveText(
       formatNzd(paidToRequesters, "zh-CN"),
     );
     await expect(guaranteeCardZh).not.toHaveClass(/border-destructive/);
@@ -24598,6 +24882,57 @@ test.describe.serial("主链路", () => {
     await expect(items.nth(1)).not.toHaveAttribute("aria-current", "step");
     await expect(page.getByAltText("Photo before starting")).toHaveCount(2);
     expect(await recordedCapturedAt(page)).toEqual([mergedLastModified]);
+  });
+
+  // 完工照片一次选超上限（#3311 票面 Browser check）：现建 Worker 抢单并
+  // 签到（夹具），在完工表单的拍照输入上一次选 11 张——mergeFiles 截到
+  // 10 张，页面出现「最多 10 张，已保留前 10 张」，计数显示 10 张，带
+  // name 的隐藏 input 里恰好 10 个文件；选之前没有提示。
+  test("完工照片一次选 11 张：保留前 10 张并提示，计数 10 张，中文（#3311）", async ({
+    browser,
+  }) => {
+    const worker = await repo.createUser({
+      phone: "+64210033112",
+      role: "worker",
+    });
+    const job = await publishE2eJob("requester-1", "E2E completion photo cap job");
+    const assignment = await grabAndCheckIn(worker.id, job.id);
+
+    const context = await browser.newContext({
+      baseURL: process.env.E2E_BASE_URL,
+    });
+    const page = await context.newPage();
+    try {
+      await login(page, "+64210033112", `/worker/assignments/${assignment.id}`);
+      await switchLang(page, "zh-CN", `/worker/assignments/${assignment.id}`);
+      // 等 hydrate 翻面（#2642）后再动文件控件。
+      await expect(page.getByText("拍照", { exact: true })).toBeVisible();
+      const hint = page.getByText("最多 10 张，已保留前 10 张", { exact: true });
+      const photo = (i: number) => ({
+        ...PLACEHOLDER_JPEG_PHOTO,
+        name: `cap-${i}.jpg`,
+      });
+
+      // 选之前没有提示；一次选 11 张：截到 10 张并提示。提示的 live 区域
+      // 先就常驻（空段）、截断时只换内容——随内容一起插入的不一定播报。
+      await expect(hint).toHaveCount(0);
+      await expect(
+        page.locator('p[aria-live="polite"].text-destructive'),
+      ).toHaveText("");
+      await page
+        .getByLabel("完工照片")
+        .setInputFiles(Array.from({ length: 11 }, (_, i) => photo(i)));
+      await expect(page.getByText("已拍 10 张")).toBeVisible();
+      await expect(hint).toBeVisible();
+      await expect(hint).toHaveAttribute("aria-live", "polite");
+      expect(
+        await page
+          .locator('input[name="photos"]')
+          .evaluate((el) => (el as HTMLInputElement).files?.length),
+      ).toBe(10);
+    } finally {
+      await context.close();
+    }
   });
 
   // #1295（票面 Browser check）：证据页财务确认裁决。另建 Worker 与新单
@@ -32306,7 +32641,7 @@ test.describe.serial("主链路", () => {
     await switchLang(page, "zh-CN", `/requester/jobs/${pendingJobId}`);
     const zhCard = warrantyCardOf("质保");
     await expect(
-      zhCard.getByText("已由平台兜底赔付 NZ$10.00", { exact: true }),
+      zhCard.getByText("已由 Guarantee 赔付 NZ$10.00", { exact: true }),
     ).toBeVisible();
     await expect(zhCard.getByText("退款处理中", { exact: true })).toBeVisible();
     await page.goto(refundedUrl);
@@ -32325,6 +32660,38 @@ test.describe.serial("主链路", () => {
       .click();
     await expect(page).toHaveURL(refundedUrl);
     await expect(card.getByText(refundedText, { exact: true })).toBeVisible();
+
+    // 5. #3331：运营质保队列（全部）与 Claim 详情页 zh-CN 下 guaranteed 状态
+    //    显示「已由 Guarantee 赔付」，不出现旧文案「平台兜底」（看完切回 en）。
+    const opPage = operatorPage!;
+    await opPage.goto("/operator/warranty-claims?view=all");
+    if (new URL(opPage.url()).pathname === "/login") {
+      await login(opPage, "+64210000004", "/operator/warranty-claims?view=all");
+    }
+    await switchLang(opPage, "zh-CN", "/operator/warranty-claims?view=all");
+    const opRow = opPage
+      .locator("table tbody tr")
+      .filter({ hasText: pendingTitle });
+    await expect(opRow).toHaveCount(1);
+    await expect(opRow.locator("td").nth(3)).toHaveText("已由 Guarantee 赔付");
+    await expect(opPage.getByText(/平台兜底/)).toHaveCount(0);
+    await opRow
+      .locator("td")
+      .nth(0)
+      .getByRole("link", { name: pendingTitle, exact: true })
+      .click();
+    await expect(opPage).toHaveURL(
+      /\/operator\/warranty-claims\/e2e-wc-3038-pending\?from=all$/,
+    );
+    await expect(
+      opPage.locator("dt", { hasText: /^状态$/ }).locator("..").locator("dd"),
+    ).toHaveText("已由 Guarantee 赔付");
+    await expect(opPage.getByText(/平台兜底/)).toHaveCount(0);
+    await switchLang(
+      opPage,
+      "en",
+      "/operator/warranty-claims/e2e-wc-3038-pending",
+    );
   });
 
   // #3059（票面 Browser check 的沉淀）：Guarantee 赔付原路退款 failed、
@@ -32470,7 +32837,7 @@ test.describe.serial("主链路", () => {
     await switchLang(page, "zh-CN", transferredUrl);
     const zhCard = warrantyCardOf("质保");
     await expect(
-      zhCard.getByText("已由平台兜底赔付 NZ$10.00", { exact: true }),
+      zhCard.getByText("已由 Guarantee 赔付 NZ$10.00", { exact: true }),
     ).toBeVisible();
     await expect(
       zhCard.getByText("已通过线下转账退回", { exact: true }),

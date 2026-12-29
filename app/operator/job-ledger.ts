@@ -239,8 +239,10 @@ function isRefundSourceEntry(
  *  网关退款 → 退款失败（#2999：运营侧单独成态，不沿用发单方的
  *  「处理中」口径——运营要看到「作废后重新派发」的动作信号）；没有
  *  待派发 → 已退；否则待派发。优先级：网关外登记 > 差额 > 已线下转账
- *  退回 > 退款失败 > 待派发 > 已退（前两者已是终态说明，盖过失败）。 */
-function refundStatusFor(
+ *  退回 > 退款失败 > 待派发 > 已退（前两者已是终态说明，盖过失败）。
+ *  导出给事件记录复用（#3327）：取消行的退款状态与资金流水同一函数、
+ *  同一口径。 */
+export function refundStatusFor(
   entry: LedgerEntry,
   outcomes: JobLedgerOutcomes,
   externalRefundIds: ReadonlySet<string>,

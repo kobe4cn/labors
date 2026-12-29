@@ -846,3 +846,19 @@ describe("assignments worker_id + status 组合索引迁移：一句 CREATE INDE
     ]);
   });
 });
+
+describe("requester_worker_marks worker_id 索引迁移：一句 CREATE INDEX（#3354）", () => {
+  const files = migrationFiles().filter((name) => name.startsWith("0120_"));
+
+  it("drizzle 下有且只有一个 0120 迁移", () => {
+    expect(files, "drizzle/ 下应有且只有一个 0120_ 迁移").toHaveLength(1);
+  });
+
+  it("恰好一句 CREATE INDEX requester_worker_marks_worker_id_idx，列为 (worker_id)", () => {
+    const sql = readFileSync(`drizzle/${files[0]}`, "utf8");
+    const statements = sql.split("--> statement-breakpoint").map((s) => s.trim());
+    expect(statements).toEqual([
+      'CREATE INDEX "requester_worker_marks_worker_id_idx" ON "requester_worker_marks" USING btree ("worker_id");',
+    ]);
+  });
+});

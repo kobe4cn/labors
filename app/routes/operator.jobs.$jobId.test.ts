@@ -881,15 +881,16 @@ describe("/operator/jobs/:jobId loader：事件记录下发（#2821）", () => {
     expect(reopened?.person).not.toBe("Mia Member");
   });
 
-  // R5-03（#3023）：验收与打回行。事件种类到文案键的映射、验收的相关人
-  //（手动 = 发单方 / 自动 = 系统）与打回的相关人（Worker）在 loader 层
-  // 锁定；72 小时窗口的推断在 job-event-timeline.test.ts。
+  // R5-03（#3023）：验收与打回行。事件种类到文案键的映射、验收与打回的
+  // 相关人（都是发单方 / 自动验收 = 系统）在 loader 层锁定；72 小时窗口
+  // 的推断在 job-event-timeline.test.ts。
   const T_SUBMIT_1 = new Date("2027-01-09T00:00:00Z");
   const T_REJECT = new Date("2027-01-09T06:00:00Z");
   const T_SUBMIT_2 = new Date("2027-01-10T00:00:00Z");
 
-  /** 提交 → 打回一次 → 重交（覆盖 evidence）→ 按 acceptedAt 验收。 */
-  async function seedRejectedAndAccepted(acceptedAt: Date) {
+  /** 提交 → 打回一次 → 重交（覆盖 evidence）→ 按 acceptedAt 验收。
+   * snapshotAt 给出时打回带上那一版的提交时刻快照（#3327）。 */
+  async function seedRejectedAndAccepted(acceptedAt: Date, snapshotAt?: Date) {
     const repo = state.repo!;
     await repo.createUser({
       id: "worker-1",
@@ -916,6 +917,7 @@ describe("/operator/jobs/:jobId loader：事件记录下发（#2821）", () => {
             reason: { text: "Hedge uneven", lang: "en" },
             photoRefs: ["rejection-1"],
             rejectedAt: T_REJECT,
+            ...(snapshotAt === undefined ? {} : { evidenceSubmittedAt: snapshotAt }),
           },
         ],
       },
@@ -936,7 +938,7 @@ describe("/operator/jobs/:jobId loader：事件记录下发（#2821）", () => {
     return job;
   }
 
-  it("手动验收与打回行：验收相关人是发单方、打回相关人是 Worker", async () => {
+  it("手动验收与打回行：验收与打回的相关人都是发单方（#3327）", async () => {
     const { route } = await loadRoute();
     // 重交 1 小时后就验收：在 72 小时窗口内，手动。
     const job = await seedRejectedAndAccepted(
@@ -953,8 +955,9 @@ describe("/operator/jobs/:jobId loader：事件记录下发（#2821）", () => {
       "Completion evidence submitted",
       "Accepted",
     ]);
+    // 打回是发单方的动作：相关人与验收行同口径（发单方），不再是 Worker。
     const rejected = data.events.find((row) => row.label === "Rework requested");
-    expect(rejected?.person).toBe("Worker 1");
+    expect(rejected?.person).toBe("Requester 1");
     expect(rejected?.time).toBe("9 Jan 2027, 7:00 pm");
     // 打回理由（#3319）：详情列下发原文（seedRejectedAndAccepted 里的
     // reason.text），只有运营详情页有这一列。
@@ -962,6 +965,102 @@ describe("/operator/jobs/:jobId loader：事件记录下发（#2821）", () => {
     const accepted = data.events.find((row) => row.label === "Accepted");
     expect(accepted?.person).toBe("Requester 1");
     expect(accepted?.detail).toBeNull();
+  });
+
+  it("打回行的相关人：Organization 单显示 Organization 名，不猜具体 Member（#3327）", async () => {
+    const { route } = await loadRoute();
+    const repo = state.repo!;
+    // 种子写法同上面「重新放出行的相关人」的 Organization 用例。
+    await repo.createUser({
+      id: "member-3",
+      phone: "+64219999997",
+      role: "requester",
+    });
+    await repo.updateUserDisplayName("member-3", "Mia Member");
+    await repo.createUser({ id: "worker-r", phone: "+64219999996", role: "worker" });
+    const org = await repo.createOrganizationWithAdmin(
+      {
+        name: "Borealis Ltd",
+        nzbn: "1234567890124",
+        createdAt: new Date("2027-01-01T00:00:00Z"),
+      },
+      "member-3",
+    );
+    const job = await repo.saveJob({
+      requesterId: org.id,
+      publishedBy: "member-3",
+      title: "Trim hedge",
+      description: { text: "Trim the hedge", lang: "en" },
+      price: 9000,
+      timeWindow: {
+        start: new Date("2027-01-08T20:00:00Z"),
+        end: new Date("2027-01-08T22:00:00Z"),
+      },
+      status: "open",
+      publishedAt: new Date("2027-01-01T00:00:00Z"),
+    });
+    await repo.claimJob(job.id, "worker-r", new Date("2027-01-02T00:00:00Z"));
+    const [grabbed] = (await repo.listAssignments()).filter(
+      (a) => a.jobId === job.id,
+    );
+    await repo.transitionAssignment(
+      {
+        ...grabbed!,
+        status: "rejected",
+        evidence: {
+          photoRefs: ["photo-1"],
+          note: { text: "Done", lang: "en" },
+          submittedAt: new Date("2027-01-09T00:00:00Z"),
+        },
+        rejections: [
+          {
+            reason: { text: "Uneven hedge", lang: "en" },
+            photoRefs: ["rejection-1"],
+            rejectedAt: new Date("2027-01-09T06:00:00Z"),
+          },
+        ],
+      },
+      preconditionOf("grabbed", grabbed!),
+    );
+    const cookie = await createOperator("operator-2", "+64210000005", "general");
+
+    const data = await route.loader(loaderArgs(job.id, { Cookie: cookie }));
+
+    // 打回行的相关人是发单方（#3327）：Organization 名下的单任一 Member
+    // 都能打回、没有留痕是谁，显示 Organization 名（口径同 accepted 行），
+    // 不把发布 Member 当成打回人；理由照常下发。
+    const rejected = data.events.find((row) => row.label === "Rework requested");
+    expect(rejected?.person).toBe("Borealis Ltd");
+    expect(rejected?.person).not.toBe("Mia Member");
+    expect(rejected?.detail).toBe("Uneven hedge");
+  });
+
+  it("打回快照了提交时刻：返工前那次完工凭证也出行（#3327）", async () => {
+    const { route } = await loadRoute();
+    const job = await seedRejectedAndAccepted(
+      new Date("2027-01-10T01:00:00Z"),
+      // 打回时快照第一次提交的时刻（生产在 reject() 里写入）。
+      T_SUBMIT_1,
+    );
+    const cookie = await createOperator("operator-2", "+64210000005", "general");
+
+    const data = await route.loader(loaderArgs(job.id, { Cookie: cookie }));
+
+    // 两次提交都在：第一次（打回快照）→ 打回 → 第二次（当前 evidence）。
+    expect(data.events.map((row) => row.label)).toEqual([
+      "Grab",
+      "Completion evidence submitted",
+      "Rework requested",
+      "Completion evidence submitted",
+      "Accepted",
+    ]);
+    // 历史行的相关人还是提交的 Worker。
+    const [historical, current] = data.events.filter(
+      (row) => row.label === "Completion evidence submitted",
+    );
+    expect(historical?.person).toBe("Worker 1");
+    expect(historical?.time).toBe("9 Jan 2027, 1:00 pm");
+    expect(current?.person).toBe("Worker 1");
   });
 
   it("自动验收行：相关人是「System」、详情标注自动验收", async () => {
@@ -1106,19 +1205,20 @@ describe("/operator/jobs/:jobId loader：取消事件下发（#2824）", () => {
     }
 
     // 两种档位拿到的行完全一致：时间在服务端格式化，金额按 en 拼
-    //（refund 9_000 分、Call-out 3_000 分）。
+    //（refund 9_000 分、Call-out 3_000 分）。退款没发出网关记录：与
+    // 资金流水同口径显示「Refund processing」（#3327，LEDG-005）。
     expect(rows).toEqual([
       {
         label: "Cancelled",
         time: "9 Jan 2027, 10:00 am",
         person: "Requester 1",
-        detail: "Refund NZ$90.00 · Call-out NZ$30.00",
+        detail: "Refund processing NZ$90.00 · Call-out NZ$30.00",
       },
       {
         label: "Cancelled",
         time: "9 Jan 2027, 10:00 am",
         person: "Requester 1",
-        detail: "Refund NZ$90.00 · Call-out NZ$30.00",
+        detail: "Refund processing NZ$90.00 · Call-out NZ$30.00",
       },
     ]);
   });
@@ -1192,10 +1292,10 @@ describe("/operator/jobs/:jobId loader：取消事件下发（#2824）", () => {
     expect(data.placedByName).toBe("Mia Member");
     expect(row?.person).toBe("Acme Ltd");
     expect(row?.person).not.toBe(data.placedByName);
-    expect(row?.detail).toBe("Refund NZ$90.00 · Call-out NZ$30.00");
+    expect(row?.detail).toBe("Refund processing NZ$90.00 · Call-out NZ$30.00");
   });
 
-  it("No-show 后到点自动取消：相关人是「System auto-cancel (No-show)」、详情是全额退款", async () => {
+  it("No-show 后到点自动取消：相关人是「System auto-cancel (No-show)」、退款未发出时按处理中显示（#3327）", async () => {
     const { route } = await loadRoute();
     // 判定 20:30 → 自动取消时限 = min(判定 + 2h, 窗口结束 22:00) = 22:00；
     // 分录落在时限上 → 系统自动取消。Refund Secured + Service Fee
@@ -1235,11 +1335,13 @@ describe("/operator/jobs/:jobId loader：取消事件下发（#2824）", () => {
 
     const data = await route.loader(loaderArgs(job.id, { Cookie: cookie }));
 
+    // 退款还没发出网关记录：与资金流水同口径按「Refund processing」
+    // 显示（#3327，LEDG-005），非「已退」不接 Full refund。
     expect(data.events.find((row) => row.label === "Cancelled")).toEqual({
       label: "Cancelled",
       time: "9 Jan 2027, 11:00 am",
       person: "System auto-cancel (No-show)",
-      detail: "Refund NZ$129.70 · Full refund",
+      detail: "Refund processing NZ$129.70",
     });
   });
 
@@ -1267,7 +1369,44 @@ describe("/operator/jobs/:jobId loader：取消事件下发（#2824）", () => {
       label: "Cancelled",
       time: "9 Jan 2027, 10:00 am",
       person: "Worker 1",
-      detail: "Worker exited · Refund NZ$90.00 · Call-out NZ$30.00",
+      detail: "Worker exited · Refund processing NZ$90.00 · Call-out NZ$30.00",
+    });
+  });
+
+  it("退款网关失败：取消行按「Refund failed」显示、不接 Full refund（#3327，LEDG-005）", async () => {
+    const { route } = await loadRoute();
+    const job = await seedCancelledJob(postGrabEntries);
+    const repo = state.repo!;
+    const entries = await repo.listLedgerEntries();
+    const refundEntry = entries.find(
+      (candidate) => candidate.jobId === job.id && candidate.memo === "Refund",
+    );
+    expect(refundEntry).toBeDefined();
+    // 与资金流水同一份写入路径：网关退款记录 + failed 事件行。
+    await repo.recordGatewayRefund({
+      ledgerEntryId: refundEntry!.id,
+      jobId: job.id,
+      paymentIntentId: "pi_1",
+      amount: 9_000,
+      reference: "re_fail_1",
+    });
+    await repo.recordGatewayRefundEvent({
+      refundId: "re_fail_1",
+      paymentIntentId: "pi_1",
+      amount: 9_000,
+      origin: "platform",
+      status: "failed",
+      at: new Date("2027-01-08T23:00:00Z"),
+    });
+    const cookie = await createOperator("operator-2", "+64210000005", "general");
+
+    const data = await route.loader(loaderArgs(job.id, { Cookie: cookie }));
+
+    expect(data.events.find((row) => row.label === "Cancelled")).toEqual({
+      label: "Cancelled",
+      time: "9 Jan 2027, 10:00 am",
+      person: "Requester 1",
+      detail: "Refund failed NZ$90.00 · Call-out NZ$30.00",
     });
   });
 
@@ -1410,7 +1549,7 @@ describe("/operator/jobs/:jobId loader：Dispute 事件下发（#3024）", () =>
     expect(data.events[1]!.time).toBe("22 Dec 2026, 3:00 pm");
   });
 
-  it("资金类裁决经财务确认（zh）：裁决提交、财务确认、裁决生效三行，相关人分别是提交人、确认财务、提交人", async () => {
+  it("资金类裁决经财务确认（zh）：裁决提交、财务确认、裁决生效三行，相关人分别是提交人、确认财务、确认财务（#3366）", async () => {
     const { route } = await loadRoute();
     const { job, assignment } = await seedDisputedJob();
     await seedOperators();
@@ -1436,7 +1575,8 @@ describe("/operator/jobs/:jobId loader：Dispute 事件下发（#3024）", () =>
       ["Dispute 提交", "工人 1"],
       ["裁决提交", "Operator One"],
       ["财务确认", "Finance One"],
-      ["裁决生效", "Operator One"],
+      // 裁决生效的相关人是确认裁决的 finance 运营（R5-19，#3366）。
+      ["裁决生效", "Finance One"],
     ]);
     expect(data.events[1]!.time).toBe("2026年12月22日 15:00");
   });
