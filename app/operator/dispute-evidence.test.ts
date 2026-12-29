@@ -16,10 +16,16 @@ import {
 import { roundDistanceKm } from "../core/distance-rounding";
 import { FakeClock, FakeNotifier, InMemoryPhotoStore } from "../core/fakes";
 import { haversineKm, type LatLng } from "../core/geo";
+import { snapLatLng } from "../core/geo-fix";
 import { InMemoryRepository } from "../core/fakes/repository/in-memory-repository";
 import { lookupSuburb } from "../core/nz-suburbs";
 import type { Assignment, GeoFix, LocalizedText, NewJob } from "../core/ports";
-import { disputeRulingStatus, loadDisputeEvidence } from "./dispute-evidence";
+import { acceptanceDistanceRow } from "../routes/requester.jobs.$jobId";
+import {
+  disputeRulingStatus,
+  loadDisputeEvidence,
+  locationCheckView,
+} from "./dispute-evidence";
 
 const NOW = new Date("2026-12-14T03:00:00Z");
 
@@ -344,11 +350,33 @@ describe("loadDisputeEvidence", () => {
     return snapshotOf(preset);
   }
 
-  /** 把一个点向北挪 meters 米（同 location-check.test.ts 的逆公式），包成 GeoFix。 */
+  /**
+   * 把一个点向北挪 meters 米（同 location-check.test.ts 的逆公式），包成
+   * GeoFix。用于「原始坐标」用例（#3347）：判定按落库精度（4 位小数）
+   * 规范化后的坐标算，全精度坐标的取整方向由格点决定，不做边界断言。
+   */
   function fixNorthOf(point: LatLng, meters: number): GeoFix {
     return {
       lat: point.lat + ((meters / 1000 / 6371) * 180) / Math.PI,
       lng: point.lng,
+      accuracyM: 10,
+      capturedAt: new Date("2026-12-13T20:05:00Z"),
+    };
+  }
+
+  /**
+   * 落库网格上的定位点（同 location-check.test.ts）：从 point 起正北
+   * north 格、正东 east 格（1 格 = 0.0001 度，即 4 位小数的最后一位）。
+   * 边界用例直接在网格上构造，规范化后不动，距离由格点决定。
+   */
+  function fixOnGrid(point: LatLng, north: number, east: number): GeoFix {
+    const { lat, lng } = snapLatLng({
+      lat: point.lat + north * 0.0001,
+      lng: point.lng + east * 0.0001,
+    });
+    return {
+      lat,
+      lng,
       accuracyM: 10,
       capturedAt: new Date("2026-12-13T20:05:00Z"),
     };
@@ -390,17 +418,20 @@ describe("loadDisputeEvidence", () => {
       assignment.id,
     );
 
-    // 期望的米数按 haversineKm 现算，锁住「精确距离取整到米」的口径；
-    // 600 米判 Mismatch、320 米不判（阈值 500 米、严格大于才算）。
+    // 期望的米数按 haversineKm 现算，定位先规范化到落库精度（#3347，
+    // 与 locationCheck 的判定口径一致），锁住「精确距离取整到米」的
+    // 口径；600 米判 Mismatch、320 米不判（阈值 500 米、严格大于才算）。
     expect(result!.checkInCheck).toEqual({
       kind: "exact",
-      meters: Math.round(haversineKm(ADDRESS, fixNorthOf(ADDRESS, 600)) * 1000),
+      meters: Math.round(
+        haversineKm(ADDRESS, snapLatLng(fixNorthOf(ADDRESS, 600))) * 1000,
+      ),
       mismatch: true,
     });
     expect(result!.evidenceCheck).toEqual({
       kind: "exact",
       meters: Math.round(
-        haversineKm(ADDRESS, fixNorthOf(ADDRESS, 320)) * 1000,
+        haversineKm(ADDRESS, snapLatLng(fixNorthOf(ADDRESS, 320))) * 1000,
       ),
       mismatch: false,
     });
@@ -436,12 +467,16 @@ describe("loadDisputeEvidence", () => {
     // 距离与判定都会变红。Check-in 仍对比取货（Job）地址。
     expect(result!.evidenceCheck).toEqual({
       kind: "exact",
-      meters: Math.round(haversineKm(DROPOFF, fixNorthOf(DROPOFF, 600)) * 1000),
+      meters: Math.round(
+        haversineKm(DROPOFF, snapLatLng(fixNorthOf(DROPOFF, 600))) * 1000,
+      ),
       mismatch: true,
     });
     expect(result!.checkInCheck).toEqual({
       kind: "exact",
-      meters: Math.round(haversineKm(ADDRESS, fixNorthOf(ADDRESS, 300)) * 1000),
+      meters: Math.round(
+        haversineKm(ADDRESS, snapLatLng(fixNorthOf(ADDRESS, 300))) * 1000,
+      ),
       mismatch: false,
     });
   });
@@ -463,11 +498,129 @@ describe("loadDisputeEvidence", () => {
       assignment.id,
     );
 
-    // 期望值照 requester.jobs.$jobId.test.ts 的口径：中心点 + haversine +
-    // roundDistanceKm（估算不判定，没有 mismatch 可断言）。
-    const expectedKm = roundDistanceKm(haversineKm(center, fix));
+    // 期望值照 requester.jobs.$jobId.test.ts 的口径：中心点 + haversine
+    // （定位先规范化到落库精度，#3347）+ roundDistanceKm（估算不判定，
+    // 没有 mismatch 可断言）。
+    const expectedKm = roundDistanceKm(haversineKm(center, snapLatLng(fix)));
     expect(result!.checkInCheck).toEqual({ kind: "estimate", km: expectedKm });
     expect(result!.evidenceCheck).toEqual({ kind: "estimate", km: expectedKm });
+  });
+
+  it("施工单：500 米边界的网格点，运营证据页与判定同一结论（#3347）", async () => {
+    // 499 米（北 17 东 52 格）与 501 米（北 5 东 56 格）：一单里两个相
+    // 各占一边界，判定与显示都不同。500 米显示档（北 28 东 44 格，规范
+    // 后 499.83 米取整到 500）单独一单：不带 Mismatch 标签，显示不超过
+    // 500 米。
+    const straddling = await seedAssignment(
+      {
+        status: "disputed",
+        checkInLocation: fixOnGrid(ADDRESS, 17, 52),
+        evidence: evidenceAt(fixOnGrid(ADDRESS, 5, 56)),
+      },
+      jobAtAddress(),
+    );
+    const atLimit = await seedAssignment(
+      {
+        status: "disputed",
+        checkInLocation: fixOnGrid(ADDRESS, 28, 44),
+        evidence: evidenceAt(fixOnGrid(ADDRESS, 28, 44)),
+      },
+      jobAtAddress(),
+    );
+    const { viewer, chat, disputes } = await depsFor();
+
+    const straddleEvidence = await loadDisputeEvidence(
+      { repo, disputes, chat },
+      viewer,
+      straddling.id,
+    );
+    const limitEvidence = await loadDisputeEvidence(
+      { repo, disputes, chat },
+      viewer,
+      atLimit.id,
+    );
+
+    // 499 米：不判 Mismatch、显示 499；501 米：判 Mismatch、显示 501。
+    expect(straddleEvidence!.checkInCheck).toEqual({
+      kind: "exact",
+      meters: 499,
+      mismatch: false,
+    });
+    expect(straddleEvidence!.evidenceCheck).toEqual({
+      kind: "exact",
+      meters: 501,
+      mismatch: true,
+    });
+    // 500 米显示档：不判 Mismatch、显示不超过 500 米。
+    expect(limitEvidence!.checkInCheck).toEqual({
+      kind: "exact",
+      meters: 500,
+      mismatch: false,
+    });
+    expect(limitEvidence!.evidenceCheck).toEqual({
+      kind: "exact",
+      meters: 500,
+      mismatch: false,
+    });
+  });
+
+  it("原始坐标正北 500 米整：按落库精度规范后 500.38 米，运营也显示 501 m + Mismatch（#3347）", async () => {
+    // #3347 的问题现场：工人端按原始坐标算 500 米不判、运营按落库坐标
+    // 算超 500 米判，出现「500 m away + Location Mismatch」。统一口径后
+    // 两端都判偏离，带标签时显示的距离一定超过 500 米（这里是 501）。
+    const assignment = await seedAssignment(
+      {
+        status: "disputed",
+        checkInLocation: fixNorthOf(ADDRESS, 500),
+        evidence: evidenceAt(fixNorthOf(ADDRESS, 500)),
+      },
+      jobAtAddress(),
+    );
+    const { viewer, chat, disputes } = await depsFor();
+
+    const result = await loadDisputeEvidence(
+      { repo, disputes, chat },
+      viewer,
+      assignment.id,
+    );
+
+    expect(result!.checkInCheck).toEqual({
+      kind: "exact",
+      meters: 501,
+      mismatch: true,
+    });
+    expect(result!.evidenceCheck).toEqual({
+      kind: "exact",
+      meters: 501,
+      mismatch: true,
+    });
+  });
+
+  it("发单方验收区（acceptanceDistanceRow）与运营证据页（locationCheckView）：边界用例同一口径（#3347 第三条验收标准）", async () => {
+    const assignment = await seedAssignment({}, jobAtAddress());
+    const job = (await repo.getJob(assignment.jobId))!;
+
+    // 500 米边界两侧、原始 500 米整、没带定位：两个 phase 各过一遍，
+    // 两边下发的取整距离与 mismatch 必须完全一致。
+    const fixes: Array<GeoFix | undefined> = [
+      fixOnGrid(ADDRESS, 17, 52), // 规范后 499.28 米
+      fixOnGrid(ADDRESS, 28, 44), // 规范后 499.83 米（显示 500）
+      fixNorthOf(ADDRESS, 500), // 原始 500 米整、规范后 500.38 米
+      fixOnGrid(ADDRESS, 5, 56), // 规范后 500.75 米
+      undefined, // 没带定位
+    ];
+    for (const phase of ["checkIn", "evidence"] as const) {
+      for (const fix of fixes) {
+        const requesterView = await acceptanceDistanceRow(job, phase, fix);
+        const operatorView = await locationCheckView(job, phase, fix ?? null);
+        expect(operatorView).toEqual(requesterView);
+      }
+    }
+
+    // 抽一个边界点验值：原始 500 米整在两边都判 Mismatch 且显示 501。
+    expect(
+      await acceptanceDistanceRow(job, "checkIn", fixNorthOf(ADDRESS, 500)),
+    ).toEqual({ kind: "exact", meters: 501, mismatch: true });
   });
 
   it("没有定位（Check-in 与完工都没带）：两条核对都是 noLocation，不查中心点", async () => {

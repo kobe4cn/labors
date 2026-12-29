@@ -3,7 +3,7 @@
 // 字段名和问题，绝不带坐标值；调用方同样不得把定位打进日志。
 import { describe, expect, it } from "vitest";
 
-import { normalizeGeoFix } from "./geo-fix";
+import { normalizeGeoFix, snapLatLng } from "./geo-fix";
 import {
   allMaliciousStrings,
   nonStrings,
@@ -181,5 +181,33 @@ describe("normalizeGeoFix 的取值范围与规范化", () => {
       expect(message).not.toContain("174.763");
       expect(message).not.toContain("12.6");
     }
+  });
+});
+
+// snapLatLng（#3347）：偏离判定与距离显示统一用落库精度坐标，工人端
+// 提交前先按这里把原始定位规范到 4 位小数，服务端按已落库坐标重算时
+// 幂等。
+describe("snapLatLng", () => {
+  it("两分量都四舍五入到 4 位小数（#40 决定 2-A）", () => {
+    expect(snapLatLng({ lat: -36.94261235, lng: 174.87599999 })).toEqual({
+      lat: -36.9426,
+      lng: 174.876,
+    });
+    expect(snapLatLng({ lat: 0.00005, lng: -0.000049 })).toEqual({
+      lat: 0.0001,
+      lng: 0,
+    });
+  });
+
+  it("-0 归成 0（不分正负零，同 normalizeGeoFix）", () => {
+    const snapped = snapLatLng({ lat: -0, lng: -0 });
+    expect(Object.is(snapped.lat, 0)).toBe(true);
+    expect(Object.is(snapped.lng, 0)).toBe(true);
+  });
+
+  it("对已落库坐标（4 位小数）幂等：工人端与服务端重复判定不漂移", () => {
+    const stored = { lat: -36.9471, lng: 174.876 };
+    expect(snapLatLng(stored)).toEqual(stored);
+    expect(snapLatLng(snapLatLng(stored))).toEqual(snapLatLng(stored));
   });
 });
