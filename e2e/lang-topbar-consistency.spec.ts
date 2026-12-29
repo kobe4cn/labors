@@ -33,6 +33,7 @@ import { pool, repo } from "./support/db";
 import { grab, publishE2eJob } from "./support/flow";
 import { switchLang } from "./support/lang";
 import { login } from "./support/login";
+import { waitForHydration } from "./support/navigation";
 
 // 发码有 60 秒限频、users.lang 全场共用：每个要登录的角色一张专用号
 //（避开 +642100000xx 种子段与既有 spec 的号段），整场只登录一次。
@@ -134,24 +135,6 @@ async function markDocument(page: Page): Promise<void> {
   await page.evaluate(() => {
     (window as { __spa3410?: number }).__spa3410 = 1;
   });
-}
-
-/**
- * 等水合真正接管再点链接：react-router 的 hydrated-router 在水合渲染里把
- * 路由器挂到 window.__reactRouterDataRouter 并 initialize 完才写这个值，
- * 在这之前点链接是原生整页导航，同文档（SPA）断言必挂——green run 实测
- * 踩过：networkidle 只等网络安静 500ms，慢机上水合渲染完成得更晚（#3391
- * 同类问题，那票的教训是 load 事件也不够）。
- */
-async function waitForHydration(page: Page): Promise<void> {
-  await page.waitForFunction(
-    () =>
-      (
-        window as {
-          __reactRouterDataRouter?: { state?: { initialized?: boolean } };
-        }
-      ).__reactRouterDataRouter?.state?.initialized === true,
-  );
 }
 
 /** 顶栏与正文一致断言（中文界面）：html lang、下拉选中项、账号入口。 */
