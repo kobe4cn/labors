@@ -858,12 +858,18 @@ describe("新通知 kind（#1778）：Requester 一侧的双语文案", () => {
       'The assignment for job "Garden tidy-up" was abandoned and the job is open to grab again.',
       // 取不到标题：回落编号
       'The assignment for job "job-gone" was abandoned and the job is open to grab again.',
-      'The Worker abandoned job "Garden tidy-up" after the Time Window started. The job has expired and will not reopen for grabbing.',
+      'The Worker abandoned job "Garden tidy-up" after the Time Window started. The job has expired and will not reopen for grabbing. The Job price will be refunded to your original payment method; the Service Fee is not refunded.',
       // 取不到标题：回落编号
-      'The Worker abandoned job "job-gone" after the Time Window started. The job has expired and will not reopen for grabbing.',
+      'The Worker abandoned job "job-gone" after the Time Window started. The job has expired and will not reopen for grabbing. The Job price will be refunded to your original payment method; the Service Fee is not refunded.',
     ]);
     for (const text of texts) {
       expect(text).not.toContain(jobId);
+    }
+    // 退款去向只说去向不写金额（#27、#3348）。
+    for (const text of texts.filter((t) =>
+      t.includes("will not reopen for grabbing"),
+    )) {
+      expect(text).not.toContain("NZ$");
     }
   });
 
@@ -875,8 +881,8 @@ describe("新通知 kind（#1778）：Requester 一侧的双语文案", () => {
       "工单「Garden tidy-up」的 Dispute 已裁决完毕。",
       "工人已放弃承接的工单「Garden tidy-up」，工单重新开放抢单。",
       "工人已放弃承接的工单「job-gone」，工单重新开放抢单。",
-      "工人在时间窗口开始后放弃了工单「Garden tidy-up」，工单已过期，不会重新开放抢单。",
-      "工人在时间窗口开始后放弃了工单「job-gone」，工单已过期，不会重新开放抢单。",
+      "工人在时间窗口开始后放弃了工单「Garden tidy-up」，工单已过期，不会重新开放抢单。工单价格将原路退回，平台服务费不退。",
+      "工人在时间窗口开始后放弃了工单「job-gone」，工单已过期，不会重新开放抢单。工单价格将原路退回，平台服务费不退。",
     ]);
     for (const text of texts) {
       expect(text).not.toContain(jobId);

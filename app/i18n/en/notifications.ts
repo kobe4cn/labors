@@ -93,8 +93,9 @@ const en = {
     "Your Credential was rejected: {reason}. Please update it and resubmit.",
   "notifications.event.assignmentAbandoned":
     'The assignment for job "{title}" was abandoned and the job is open to grab again.',
+  // Refund sentence added per #3348: no amounts (#27); Job price refunded, Service Fee not (ADR 0004).
   "notifications.event.assignmentAbandonedExpired":
-    'The Worker abandoned job "{title}" after the Time Window started. The job has expired and will not reopen for grabbing.',
+    'The Worker abandoned job "{title}" after the Time Window started. The job has expired and will not reopen for grabbing. The Job price will be refunded to your original payment method; the Service Fee is not refunded.',
   // No-show 的两条通知（#2611，#2549 拆 7a）：扣分数不进事件 params
   //（params 只放 id / 布尔值），{points} 由渲染时替换。
   "notifications.event.assignmentNoShowWorker":

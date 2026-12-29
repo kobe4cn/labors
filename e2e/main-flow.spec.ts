@@ -10460,13 +10460,13 @@ test.describe.serial("主链路", () => {
           href: `/requester/jobs/${missingJobId}`,
         },
         {
-          en: `The Worker abandoned job "${jobTitle}" after the Time Window started. The job has expired and will not reopen for grabbing.`,
-          zh: `工人在时间窗口开始后放弃了工单「${jobTitle}」，工单已过期，不会重新开放抢单。`,
+          en: `The Worker abandoned job "${jobTitle}" after the Time Window started. The job has expired and will not reopen for grabbing. The Job price will be refunded to your original payment method; the Service Fee is not refunded.`,
+          zh: `工人在时间窗口开始后放弃了工单「${jobTitle}」，工单已过期，不会重新开放抢单。工单价格将原路退回，平台服务费不退。`,
           href: `/requester/jobs/${jobId}`,
         },
         {
-          en: `The Worker abandoned job "${missingJobId}" after the Time Window started. The job has expired and will not reopen for grabbing.`,
-          zh: `工人在时间窗口开始后放弃了工单「${missingJobId}」，工单已过期，不会重新开放抢单。`,
+          en: `The Worker abandoned job "${missingJobId}" after the Time Window started. The job has expired and will not reopen for grabbing. The Job price will be refunded to your original payment method; the Service Fee is not refunded.`,
+          zh: `工人在时间窗口开始后放弃了工单「${missingJobId}」，工单已过期，不会重新开放抢单。工单价格将原路退回，平台服务费不退。`,
           href: `/requester/jobs/${missingJobId}`,
         },
       ];
@@ -15542,8 +15542,8 @@ test.describe.serial("主链路", () => {
     );
     expect(rows.map((r) => r.kind)).toEqual(["assignmentAbandonedExpired"]);
 
-    const en = `The Worker abandoned job "${title}" after the Time Window started. The job has expired and will not reopen for grabbing.`;
-    const zh = `工人在时间窗口开始后放弃了工单「${title}」，工单已过期，不会重新开放抢单。`;
+    const en = `The Worker abandoned job "${title}" after the Time Window started. The job has expired and will not reopen for grabbing. The Job price will be refunded to your original payment method; the Service Fee is not refunded.`;
+    const zh = `工人在时间窗口开始后放弃了工单「${title}」，工单已过期，不会重新开放抢单。工单价格将原路退回，平台服务费不退。`;
     const page = requesterPage!;
     try {
       await page.goto("/requester/notifications");
