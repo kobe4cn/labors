@@ -13,6 +13,7 @@ import { createMarketplace } from "./marketplace";
 import { createChat, InMemoryChatStore, validateChatBody } from "./chat";
 import {
   ChatAccessError,
+  ChatBodyError,
   ChatReadOnlyError,
   chatReadOnlyReason,
 } from "./chat";
@@ -495,6 +496,50 @@ describe("validateChatBody（验收标准逐行）", () => {
     expect(validateChatBody("／etc／passwd")).toBe("／etc／passwd");
     expect(validateChatBody("搬一台冰箱下楼，谢谢")).toBe(
       "搬一台冰箱下楼，谢谢",
+    );
+  });
+
+  // #3398：错误码区分「非法字符」与「长度」，路由按码选提示文案。
+  /** 取 validateChatBody 抛出的 ChatBodyError；不抛或抛了别的就失败。 */
+  function chatBodyErrorOf(input: unknown): ChatBodyError {
+    try {
+      validateChatBody(input);
+    } catch (error) {
+      if (error instanceof ChatBodyError) {
+        return error;
+      }
+      throw new Error(`expected ChatBodyError, got: ${String(error)}`);
+    }
+    throw new Error("expected validateChatBody to reject the input");
+  }
+  // 每类取代表：非字符串、空串、只有空白、超长、控制字符（NUL / TAB）。
+  it.each([
+    ["非字符串", 123],
+    ["空串", ""],
+    ["只有空白", "   "],
+    ["超过 2000 字符", "a".repeat(2001)],
+    ["控制字符（NUL）", "\0"],
+    ["控制字符（TAB）", "a\tb"],
+  ])("%s：抛 ChatBodyError 且错误码是 length", (_label, input) => {
+    const error = chatBodyErrorOf(input);
+    expect(error).toBeInstanceOf(ChatBodyError);
+    expect(error.code).toBe("length");
+  });
+
+  it("孤立代理项、U+FFFD：抛 ChatBodyError 且错误码是 invalidCharacters", () => {
+    for (const input of ["a\ud800b", "\udfff", "hi�", "�"]) {
+      const error = chatBodyErrorOf(input);
+      expect(error).toBeInstanceOf(ChatBodyError);
+      expect(error.code).toBe("invalidCharacters");
+    }
+  });
+
+  it("错误码是 invalidCharacters 时 message 仍是既有文案", () => {
+    expect(chatBodyErrorOf("a\ud800b").message).toBe(
+      "chat body must not contain lone surrogates",
+    );
+    expect(chatBodyErrorOf("hi�").message).toBe(
+      "chat body must not contain replacement characters",
     );
   });
 });

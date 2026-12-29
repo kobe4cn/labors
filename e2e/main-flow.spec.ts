@@ -10615,11 +10615,12 @@ test.describe.serial("主链路", () => {
     ).toBeVisible();
   });
 
-  // 聊天拒绝非法字符（#3321 浏览器验收沉淀）：浏览器把孤立代理项编码成
-  // U+FFFD 再提交，服务端看到的就是替换字符；两种输入都 400、字段下出现
-  // 现有的 chat.error.body 文案、不落库（这张单的消息数不变）。被拒的
-  // 消息不写库也不发通知，不影响下一用例「未读恰好是 1」的断言。
-  test("worker-1 聊天页：含孤立代理项或 U+FFFD 的消息被拒、不落库（#3321）", async () => {
+  // 聊天拒绝非法字符（#3321 浏览器验收沉淀，#3398 改专门提示）：浏览器把
+  // 孤立代理项编码成 U+FFFD 再提交，服务端看到的就是替换字符；两种输入都
+  // 400、字段下出现 chat.error.invalidCharacters 的专门提示（不再是长度
+  // 提示）、输入保留不清空、不落库（这张单的消息数不变）。被拒的消息
+  // 不写库也不发通知，不影响下一用例「未读恰好是 1」的断言。
+  test("worker-1 聊天页：含孤立代理项或 U+FFFD 的消息被拒并提示非法字符、不落库（#3321、#3398）", async () => {
     const page = workerPage!;
     const countMessages = async () =>
       Number(
@@ -10633,6 +10634,18 @@ test.describe.serial("主链路", () => {
     const before = await countMessages();
     await page.goto(`/assignments/${assignmentId}/chat`);
     const body = page.getByPlaceholder("Type a message");
+    const invalidCharactersHint = page.getByText(
+      "Your message contains characters we can't recognise. Delete them and send again.",
+    );
+    const lengthHint = page.getByText(
+      "Enter a message of 1 to 2000 characters.",
+    );
+    const waitForChatPost = () =>
+      page.waitForResponse(
+        (r) =>
+          r.request().method() === "POST" &&
+          new URL(r.url()).pathname.startsWith(`/assignments/${assignmentId}/chat`),
+      );
 
     for (const text of ["hi \uD800 lone", "price � ok"]) {
       // fill 不接受孤立代理项，直接写 textarea 的 value（React 受控输入要
@@ -10645,18 +10658,25 @@ test.describe.serial("主链路", () => {
         setter.call(element, value);
         element.dispatchEvent(new Event("input", { bubbles: true }));
       }, text);
-      const response = page.waitForResponse(
-        (r) =>
-          r.request().method() === "POST" &&
-          new URL(r.url()).pathname.startsWith(`/assignments/${assignmentId}/chat`),
-      );
+      const response = waitForChatPost();
       await page.getByRole("button", { name: "Send" }).click();
       expect((await response).status()).toBe(400);
-      await expect(
-        page.getByText("Enter a message of 1 to 2000 characters."),
-      ).toBeVisible();
+      await expect(invalidCharactersHint).toBeVisible();
+      await expect(lengthHint).toHaveCount(0);
+      // 输入保留不清空：400 不重读、表单不重挂载（#3398 验收标准）。
+      await expect(body).toHaveValue(text);
       await expect(body).toHaveAttribute("aria-invalid", "true");
     }
+
+    // 反例（#3398 decided：新提示只覆盖非法字符）：只输入空格仍显示长度
+    // 提示。textarea 带 required，空格非空能提交。
+    await body.fill("   ");
+    const blankResponse = waitForChatPost();
+    await page.getByRole("button", { name: "Send" }).click();
+    expect((await blankResponse).status()).toBe(400);
+    await expect(lengthHint).toBeVisible();
+    await expect(invalidCharactersHint).toHaveCount(0);
+    await expect(body).toHaveValue("   ");
     expect(await countMessages()).toBe(before);
   });
 
@@ -10719,6 +10739,51 @@ test.describe.serial("主链路", () => {
     await expect(
       page.getByRole("link", { name: "Chat", exact: true }),
     ).toHaveAttribute("href", `/assignments/${assignmentId}/chat`);
+  });
+
+  // Requester 侧的同一份拒绝行为（#3398 验收标准：发单方与工人的聊天框
+  // 都显示专门提示）。放在 requester 回复之后、铃铛用例之前：被拒的消息
+  // 不写库也不发通知，不影响下一用例「未读恰好是 1」的断言。
+  test("requester-1 聊天页：含 U+FFFD 的消息被拒并提示非法字符、输入保留、不落库（#3398）", async () => {
+    const page = requesterPage!;
+    const countMessages = async () =>
+      Number(
+        (
+          await pool.query<{ n: string }>(
+            "select count(*) as n from chat_messages where assignment_id = $1",
+            [assignmentId],
+          )
+        ).rows[0].n,
+      );
+    const before = await countMessages();
+    await page.goto(`/assignments/${assignmentId}/chat`);
+    const body = page.getByPlaceholder("Type a message");
+
+    // fill 不接受孤立代理项，写含 U+FFFD 的值也要走原生 setter + input
+    // 事件（同 worker 侧用例）。
+    const text = "see you � soon";
+    await body.evaluate((element: HTMLTextAreaElement, value: string) => {
+      const setter = Object.getOwnPropertyDescriptor(
+        HTMLTextAreaElement.prototype,
+        "value",
+      )!.set!;
+      setter.call(element, value);
+      element.dispatchEvent(new Event("input", { bubbles: true }));
+    }, text);
+    const response = page.waitForResponse(
+      (r) =>
+        r.request().method() === "POST" &&
+        new URL(r.url()).pathname.startsWith(`/assignments/${assignmentId}/chat`),
+    );
+    await page.getByRole("button", { name: "Send" }).click();
+    expect((await response).status()).toBe(400);
+    await expect(
+      page.getByText(
+        "Your message contains characters we can't recognise. Delete them and send again.",
+      ),
+    ).toBeVisible();
+    await expect(body).toHaveValue(text);
+    expect(await countMessages()).toBe(before);
   });
 
   // 站内通知 5a（#836，票面 Browser check）：上一用例 requester 回复后
