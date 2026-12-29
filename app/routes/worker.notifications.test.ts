@@ -17,7 +17,6 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
 import type { FakeNotifier } from "../core/fakes";
-import { formatDateTime } from "../i18n/datetime";
 import type { NotificationEvent, User } from "../core/ports";
 import type { WorkerCredential } from "../core/ports/worker-profile";
 import { RELIABILITY_CONFIG } from "../core/reliability";
@@ -1065,18 +1064,19 @@ describe("Ban 通知带期限与理由（#3314）：Worker 一侧的双语文案
   }
 
   it("en：有到期日时文案含到期日与理由（#3314）", async () => {
-    // 到期日按用户语言格式化（formatDateTime，奥克兰本地时区），期望值
+    // 到期日写最后生效的奥克兰本地日（22:00Z 即 NZ 2 月 2 日 11:00，含当天，
+    // 与「我的」页 Ban 区块同口径），期望值
     // 用同一个函数拼出，测试钉住 {date} 占位符插的是 Ban 的到期时刻。
     const expiresAt = new Date("2099-02-01T22:00:00Z");
     expect(await textsOf("en", expiresAt)).toEqual([
-      `The platform has paused you from grabbing new jobs until ${formatDateTime(expiresAt, "en")}. Reason: Repeated no-shows. You can grab again automatically after that date; see Me for details.`,
+      `The platform has paused you from grabbing new jobs until 2 Feb 2099 (inclusive). Reason: Repeated no-shows. You can grab again automatically after that date; see Me for details.`,
     ]);
   });
 
   it("zh-CN：有到期日时文案含到期日与理由（#3314）", async () => {
     const expiresAt = new Date("2099-02-01T22:00:00Z");
     expect(await textsOf("zh-CN", expiresAt)).toEqual([
-      `平台已暂停你抢新单，到 ${formatDateTime(expiresAt, "zh-CN")} 为止。理由：Repeated no-shows。到期后会自动恢复，详情见「我的」页。`,
+      `平台已暂停你抢新单，到 2099年2月2日（含当天）为止。理由：Repeated no-shows。到期后会自动恢复，详情见「我的」页。`,
     ]);
   });
 

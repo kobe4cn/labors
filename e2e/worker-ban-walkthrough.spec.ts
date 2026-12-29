@@ -36,7 +36,7 @@ import { expect, test, type BrowserContext, type Page } from "@playwright/test";
 
 import { PRESET_CATEGORIES } from "../app/core/category";
 import { EQUIPMENT_IDS } from "../app/core/equipment";
-import { formatDateTime, localDayKey } from "../app/i18n/datetime";
+import { formatDayKey, localDayKey } from "../app/i18n/datetime";
 import { parseExpiryDate } from "../app/operator/credential-review-form";
 import { repo } from "./support/db";
 import {
@@ -160,7 +160,7 @@ function banExpiryNzIso(): string {
 
 /** Ban 通知文案（#3314，NOTI-029）：带到期日与理由。到期日与 Operator
  *  表单提交的同源——服务端用 parseExpiryDate 把所填 NZ 日期换成次日
- *  00:00（NZ 时间）的 Date，渲染用 formatDateTime 的 en 文案拼进去；
+ *  00:00（NZ 时间）的 Date，通知写最后生效日（即所填那天，含当天）；
  *  通知页渲染时读当前 Ban 状态，下着 Ban 看就是这条。 */
 function bannedNoticeWithReason(
   reason: string,
@@ -170,7 +170,7 @@ function bannedNoticeWithReason(
   if (expiresAt === null) {
     throw new Error(`ban 到期日 ${expiresOnNzIso} 已不是未来的日期`);
   }
-  return `The platform has paused you from grabbing new jobs until ${formatDateTime(expiresAt, "en")}. Reason: ${reason}. You can grab again automatically after that date; see Me for details.`;
+  return `The platform has paused you from grabbing new jobs until ${formatDayKey(localDayKey(new Date(expiresAt.getTime() - 1)), "en")} (inclusive). Reason: ${reason}. You can grab again automatically after that date; see Me for details.`;
 }
 
 /** 跑 dev 专用 CLI 让指定手机号 Worker 的 Ban 到期（#2073）：流程 2 全程

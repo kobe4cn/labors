@@ -127,7 +127,7 @@ const en = {
   // 句号重复。查不到生效中的 Ban（已解除 / 已到期 / 查询失败）时回落
   // 上面不带理由的原文案。
   "notifications.event.workerBannedWithReason":
-    "The platform has paused you from grabbing new jobs until {date}. Reason: {reason}. You can grab again automatically after that date; see Me for details.",
+    "The platform has paused you from grabbing new jobs until {date} (inclusive). Reason: {reason}. You can grab again automatically after that date; see Me for details.",
   "notifications.event.workerBannedIndefiniteWithReason":
     "The platform has paused you from grabbing new jobs until it lifts the pause. Reason: {reason}.",
   "notifications.event.workerUnbanned":

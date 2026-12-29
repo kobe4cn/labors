@@ -115,7 +115,7 @@ const zhCN: Record<keyof typeof enNotifications, string> = {
   // 句号重复。查不到生效中的 Ban（已解除 / 已到期 / 查询失败）时回落
   // 上面不带理由的原文案。
   "notifications.event.workerBannedWithReason":
-    "平台已暂停你抢新单，到 {date} 为止。理由：{reason}。到期后会自动恢复，详情见「我的」页。",
+    "平台已暂停你抢新单，到 {date}（含当天）为止。理由：{reason}。到期后会自动恢复，详情见「我的」页。",
   "notifications.event.workerBannedIndefiniteWithReason":
     "平台已暂停你抢新单，直到平台解除。理由：{reason}。",
   "notifications.event.workerUnbanned": "平台已解除暂停，你可以重新抢单。",

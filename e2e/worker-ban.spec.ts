@@ -8,7 +8,7 @@
 // 拨不了服务端时钟，由 #2009 / #2010 的单元测试覆盖，这里只走解除。
 import { expect, test } from "@playwright/test";
 
-import { formatDateTime } from "../app/i18n/datetime";
+import { formatDayKey, localDayKey } from "../app/i18n/datetime";
 import { marketplaceWithInbox, repo } from "./support/db";
 import { login } from "./support/login";
 import { fullPageScreenshot } from "./support/screenshot";
@@ -23,9 +23,9 @@ const UNBANNED_NOTICE =
 /** Ban 通知文案（#3314，NOTI-029）：带到期日与理由，通知页渲染时读当前
  *  Ban 状态拼出来（下着 Ban 看就是这条；解除后回落不带理由的旧文案）。
  *  到期日与页面同源：core 的 banWorker 原样存 expiresAt，渲染用
- *  formatDateTime 的 en 文案。 */
+ *  最后生效的 NZ 本地日（expiresAt 前 1ms，含当天，同「我的」页）。 */
 function bannedNoticeText(reason: string, expiresAt: Date): string {
-  return `The platform has paused you from grabbing new jobs until ${formatDateTime(expiresAt, "en")}. Reason: ${reason}. You can grab again automatically after that date; see Me for details.`;
+  return `The platform has paused you from grabbing new jobs until ${formatDayKey(localDayKey(new Date(expiresAt.getTime() - 1)), "en")} (inclusive). Reason: ${reason}. You can grab again automatically after that date; see Me for details.`;
 }
 
 /** 手机宽视口（#2012 验收标准：390 宽截图）。 */
@@ -38,7 +38,7 @@ test(
     const { commands, sms } = marketplaceWithInbox();
 
     // Operator 下 Ban（理由 7 天后到期）。expiresAt 原样入库（core 只校验
-    // 不改写），通知文案里的到期日就是它 formatDateTime 出来的串。
+    // 不改写），通知文案里的到期日由它算出（最后生效日）。
     const banExpiresAt = new Date(Date.now() + 7 * 24 * 60 * 60_000);
     await commands.banWorker({
       workerId: worker.id,

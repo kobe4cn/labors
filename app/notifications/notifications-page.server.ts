@@ -22,7 +22,7 @@ import { RELIABILITY_CONFIG } from "../core/reliability";
 import type { ActiveBan } from "../core/worker-ban-state";
 import { getServerRepository } from "../db/repository.server";
 import { t, type Lang } from "../i18n";
-import { formatDateTime, formatDayKey } from "../i18n/datetime";
+import { formatDateTime, formatDayKey, localDayKey } from "../i18n/datetime";
 import { formatNzd } from "../i18n/money";
 import {
   notificationHref,
@@ -311,7 +311,7 @@ function textFor(
     case "workerBanned": {
       // Ban 通知带到期日与理由（#3314）：当前生效中的 Ban 渲染时读取
       //（loadNotificationsPage 按登录用户自己的 id 一次查回），不进事件
-      //（#27 的红线）。有到期日插 {date}（formatDateTime 按用户语言
+      //（#27 的红线）。有到期日插 {date}（最后生效日，按用户语言
       // 格式化，写法同 workRightsExpired 的日期）；不设到期（持续到平台
       // 解除）换不带日期的键。理由末尾标点先去掉，不与模板的句号重复。
       // 查不到生效中的 Ban（未 Ban / 已解除 / 已到期 / 查询失败）回落
@@ -325,7 +325,14 @@ function textFor(
         }
         return t(lang, "notifications.event.workerBannedWithReason")
           .split("{date}")
-          .join(formatDateTime(ban.expiresAt, lang))
+          // 与「我的」页 Ban 区块同口径（ban-notice.tsx）：写最后生效的 NZ
+          // 本地日（expiresAt 前 1ms 所在日，含当天），不写次日 00:00。
+          .join(
+            formatDayKey(
+              localDayKey(new Date(ban.expiresAt.getTime() - 1)),
+              lang,
+            ),
+          )
           .split("{reason}")
           .join(reason);
       }
