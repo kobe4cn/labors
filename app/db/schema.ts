@@ -590,6 +590,13 @@ export const assignments = pgTable(
     // （job_id = ? 的最后一行 abandoned_at 为空的行）都走本索引；
     // assignments_job_id_live_unique 是部分索引，这两处用不上。
     index("assignments_job_id_seq_idx").on(table.jobId, table.seq),
+    // 抢单并发检查（按档位的在岗单数上限）与进行中时间窗
+    // 查询（#3168）都按 worker_id + status 过滤 assignments：组合索引
+    // 避免按 Worker 查时全表扫。
+    index("assignments_worker_id_status_idx").on(
+      table.workerId,
+      table.status,
+    ),
   ],
 );
 
@@ -2437,6 +2444,10 @@ export const requesterWorkerMarks = pgTable(
       table.ownerId,
       table.workerId,
     ),
+    // 按 Worker 一次取全部标记（#3355 的 listRequesterMarksForWorker）
+    // 只按 worker_id 过滤；没有这个索引时表变大后退化成顺序扫描
+    // （#3299）。owner_id 开头的查询走上面的唯一索引，不用另建。
+    index("requester_worker_marks_worker_id_idx").on(table.workerId),
   ],
 );
 

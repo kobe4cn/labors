@@ -52,6 +52,8 @@ const zhCN: Record<keyof typeof enOperatorPayoutBatch, string> = {
     "填写的内容不合法，请检查银行流水号和失败原因后重试。",
   "operator.payoutBatch.error.alreadyRecorded":
     "这一行已经登记过转账结果，请看该行的最新状态后再操作。",
+  "operator.payoutBatch.error.batchAlreadyRecorded":
+    "这一批的每一行都已登记过转账结果（可能已被他人登记），本次没有登记任何行。请查看各行最新状态。",
 };
 
 export default zhCN;

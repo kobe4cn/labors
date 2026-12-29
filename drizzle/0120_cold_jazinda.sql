@@ -1,0 +1,1 @@
+CREATE INDEX "requester_worker_marks_worker_id_idx" ON "requester_worker_marks" USING btree ("worker_id");

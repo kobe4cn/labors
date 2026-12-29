@@ -107,6 +107,20 @@ const FAKES_ALLOWED = new Map<string, { names: string[] | "*"; reason: string }>
         "生产模式冒烟脚本，不随应用部署；用替身防止真实扣款和外发（#470 的 sandcastle:decided 评论），withInstantPayment 在 Fake 网关下模拟支付 webhook（#693）",
     },
   ],
+  [
+    "scripts/bench-worker-jobs.ts",
+    {
+      names: [
+        "FakeNotifier",
+        "FakePaymentGateway",
+        "FakeSmsSender",
+        "InMemoryPhotoStore",
+        "withInstantPayment",
+      ],
+      reason:
+        "压测脚本（#3353），不随应用部署；模板 Job 走正常发布路径时用替身防止真实扣款和外发，withInstantPayment 在 Fake 网关下模拟支付 webhook（#693），InMemoryPhotoStore 不依赖 S3 桩",
+    },
+  ],
 ]);
 
 // 按允许名单判定，返回每条违规的「文件 — import 语句」描述。

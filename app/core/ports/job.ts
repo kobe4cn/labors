@@ -358,6 +358,15 @@ export interface JobRepository {
    * restricted 字段。
    */
   getJobTitles(ids: readonly string[]): Promise<Map<string, string>>;
+  /**
+   * 按 id 批量取 Job 城区（#3314，通知页一页只查一次）：存在的 id 返回
+   * id→addressSuburb；不存在的、形状非法的 id 与 suburb 为空的（未填
+   * 地址）不在结果里也不抛错（调用方回落不带城区的文案）。只给展示层
+   * 取城区用：城区是 Worker 浏览开放 Job 时可见的字段（ADR 0019），
+   * street / postcode 等 restricted 字段不返回，也不按 requesterId
+   * 过滤（Organization 名义发布的 Job requesterId 是 orgId，ADR 0007）。
+   */
+  getJobSuburbs(ids: readonly string[]): Promise<Map<string, string>>;
   listJobs(): Promise<Job[]>;
   /**
    * 只返回 status 为 open 的 Job，按 seq（插入顺序）排：与 listJobs()

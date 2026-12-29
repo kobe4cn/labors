@@ -465,8 +465,10 @@ describe("/worker/jobs/:jobId loader：详情字段", () => {
   });
 
   // #2430：Job 被抢走 / 已不是 open 时 getJob 不再走 openJobBrowsing，
-  // 送达区域和取货到送达距离都不下发（页面两行都不渲染的数据来源）。
-  it("非开放状态（本单 Worker 之外的 Worker 看 grabbed 单）：dropoffSuburb 与 pickupToDropoffKm 都是 null（#2430）", async () => {
+  // 送达区域和取货到送达距离都不下发。PERM-029（#3330）起非本单 Worker
+  // 看 grabbed 单走精简分支，grabbed 但还没有 Assignment（并发间隙）也
+  // 进精简分支——整份 detail（含送达区域）都不下发，比 null 更严。
+  it("grabbed 且还没有 Assignment，worker-1 打开送货单：精简分支只有 kind / lang / title / status，送达区域不下发（#2430）", async () => {
     const { detail, commitLogin } = await loadRoutes();
     await seedWorkerRouteUsers(workerRouteState.repo!);
     const job = await seedOpenJob(
@@ -491,10 +493,52 @@ describe("/worker/jobs/:jobId loader：详情字段", () => {
 
     const result = (await detail.loader(
       detailLoaderArgs(job.id, { Cookie: cookie }),
-    )) as { dropoffSuburb: unknown; pickupToDropoffKm: unknown };
+    )) as Record<string, unknown>;
 
-    expect(result.dropoffSuburb).toBe(null);
-    expect(result.pickupToDropoffKm).toBe(null);
+    expect(result).toEqual({
+      kind: "taken",
+      lang: "en",
+      title: "Garden tidy-up",
+      status: "grabbed",
+    });
+  });
+
+  // 精简分支只挡非本单 Worker：本单 Worker（刚 claim、未 accept）看
+  // grabbed 的送货单仍是完整 detail，送达区域照旧下发（行为不变，
+  // PERM-029；交付前的地址口径见 ADR 0019 / #473，不由本票改）。
+  it("本单 Worker 看 grabbed 的送货单：仍是 detail，送达区域照旧下发（PERM-029）", async () => {
+    const { detail, commitLogin } = await loadRoutes();
+    await seedWorkerRouteUsers(workerRouteState.repo!);
+    const job = await seedOpenJob(
+      workerRouteState.repo!,
+      snapshotOfPreset("delivery"),
+      {
+        delivery: {
+          dropoff: {
+            street: "128 Ponsonby Road",
+            suburb: "Ponsonby",
+            city: "Auckland",
+            postcode: "1011",
+          },
+          pickupReference: "PM-48213",
+          cargoSize: "12 lengths of 4.8 m timber",
+          cargoWeightKg: 180,
+        },
+      },
+    );
+    await workerRouteState.repo!.claimJob(
+      job.id,
+      "worker-1",
+      new Date("2027-01-10T09:00:00Z"),
+    );
+    const cookie = await commitLogin(new Request("http://x/"), "worker-1");
+
+    const result = (await detail.loader(
+      detailLoaderArgs(job.id, { Cookie: cookie }),
+    )) as { kind: string; dropoffSuburb: unknown };
+
+    expect(result.kind).toBe("detail");
+    expect(result.dropoffSuburb).toBe("Ponsonby");
   });
 
   it("没有 Worker 资料的本单 Worker：distanceKm null（页面整段不渲染，#2426）", async () => {
@@ -821,7 +865,7 @@ describe("/worker/jobs/:jobId loader：详情字段", () => {
       }
     });
 
-    it("已被别人抢走的 Job：Requester 标记中也下发 requesterFlagged false（taken 时不显示提示）", async () => {
+    it("已被别人抢走的 Job（Requester 标记中）：精简分支不含 requesterFlagged（页面没有提示位，PERM-029）", async () => {
       const { commitLogin } = await loadRoutes();
       await seedWorkerRouteUsers(workerRouteState.repo!);
       const job = await seedOpenJob(workerRouteState.repo!);
@@ -834,13 +878,21 @@ describe("/worker/jobs/:jobId loader：详情字段", () => {
       const cookie = await commitLogin(new Request("http://x/"), "worker-2");
 
       for (const result of await loadFlagged(job.id, cookie)) {
-        expect(result.taken).toBe(true);
-        expect(result.requesterFlagged).toBe(false);
+        expect(result).toEqual({
+          kind: "taken",
+          lang: "en",
+          title: "Garden tidy-up",
+          status: "grabbed",
+        });
       }
     });
   });
 
-  it("已被 worker-1 抢走后，worker-2 打开：status 不是 open、taken true（按钮渲染成「已被抢走」的数据来源）", async () => {
+  // PERM-029（#3330，#3325 第 1 项）：非本单 Worker 直链打开已被抢走的
+  // 工单，loader 走精简分支——只下发标题与状态，描述（含译文）、价格、
+  // 地址、评分等详情都不进 loader 数据。页面请求与 .data 请求同价，
+  // 用 toEqual 精确断言整个返回对象，同时证明其他键都不存在。
+  it("已被 worker-1 抢走后，worker-2 打开：精简分支只有 kind / lang / title / status，描述与价格不下发（页面与 .data 同价，PERM-029）", async () => {
     const { detail, commitLogin } = await loadRoutes();
     await seedWorkerRouteUsers(workerRouteState.repo!);
     const job = await seedOpenJob(workerRouteState.repo!);
@@ -851,13 +903,22 @@ describe("/worker/jobs/:jobId loader：详情字段", () => {
     );
     const cookie = await commitLogin(new Request("http://x/"), "worker-2");
 
-    const result = (await detail.loader(
-      detailLoaderArgs(job.id, { Cookie: cookie }),
-    )) as { status: string; taken: boolean; unavailable: boolean };
-
-    expect(result.status).toBe("grabbed");
-    expect(result.taken).toBe(true);
-    expect(result.unavailable).toBe(false);
+    for (const url of [
+      `http://x/worker/jobs/${job.id}`,
+      `http://x/worker/jobs/${job.id}.data`,
+    ]) {
+      const result = (await detail.loader({
+        request: new Request(url, { headers: { Cookie: cookie } }),
+        params: { jobId: job.id },
+        context: {},
+      } as Route.LoaderArgs)) as Record<string, unknown>;
+      expect(result).toEqual({
+        kind: "taken",
+        lang: "en",
+        title: "Garden tidy-up",
+        status: "grabbed",
+      });
+    }
   });
 
   // #1415：取消 / 过期的单不是「已被抢走」。taken 只在 grabbed 时为 true，
@@ -908,8 +969,10 @@ describe("/worker/jobs/:jobId loader：详情字段", () => {
 
     const result = (await detail.loader(
       detailLoaderArgs(job.id, { Cookie: cookie }),
-    )) as { myAssignmentId: string | null };
+    )) as { kind: string; myAssignmentId: string | null };
 
+    // 本单 Worker 不进 PERM-029 的精简分支，照旧走完整详情。
+    expect(result.kind).toBe("detail");
     expect(result.myAssignmentId).toBe(assignment!.id);
   });
 
@@ -987,9 +1050,12 @@ describe("/worker/jobs/:jobId loader：详情字段", () => {
 
     const result = (await detail.loader(
       detailLoaderArgs(job.id, { Cookie: cookie }),
-    )) as { myAssignmentId: string | null };
+    )) as { kind: string; myAssignmentId: string | null };
 
     expect((await repo.getJob(job.id))?.status).toBe("grabbed");
+    // Job 仍 grabbed 且查看者是本单 Worker：不进 PERM-029 的精简分支，
+    // myAssignmentId 照旧下发（「已被抢走」对本人不成立）。
+    expect(result.kind).toBe("detail");
     expect(result.myAssignmentId).toBe(claimed.id);
   });
 
@@ -1020,25 +1086,6 @@ describe("/worker/jobs/:jobId loader：详情字段", () => {
     expect(serialized).not.toContain("+64210000001");
     // 国内写法同样不能出现（原先只有 e2e 能抓到）
     expect(serialized).not.toContain("0210000001");
-  });
-
-  it("worker-2 打开 worker-1 抢走的单：myAssignmentId 是 null（仍渲染「已被抢走」）", async () => {
-    const { detail, commitLogin } = await loadRoutes();
-    await seedWorkerRouteUsers(workerRouteState.repo!);
-    const job = await seedOpenJob(workerRouteState.repo!);
-    await workerRouteState.repo!.claimJob(
-      job.id,
-      "worker-1",
-      new Date("2027-01-10T09:00:00Z"),
-    );
-    const cookie = await commitLogin(new Request("http://x/"), "worker-2");
-
-    const result = (await detail.loader(
-      detailLoaderArgs(job.id, { Cookie: cookie }),
-    )) as { myAssignmentId: string | null; taken: boolean };
-
-    expect(result.myAssignmentId).toBe(null);
-    expect(result.taken).toBe(true);
   });
 
   // #501：详情页要列出这张单要求哪些 Credential。loader 下发
@@ -1767,7 +1814,7 @@ describe("/worker/jobs/:jobId loader：不能 Grab 的原因事先评估（#746�
     },
   );
 
-  it("已被抢走（非 open）：grabBlocker 是 null（没有「不能 Grab 的原因」可显示）", async () => {
+  it("已被抢走（非 open）：走精简分支，grabBlocker 与 missing 不下发（PERM-029）", async () => {
     const { detail, commitLogin } = await loadRoutes();
     await seedWorkerRouteUsers(workerRouteState.repo!);
     const { getServerMarketplace } = await import("../core/marketplace.server");
@@ -1778,9 +1825,12 @@ describe("/worker/jobs/:jobId loader：不能 Grab 的原因事先评估（#746�
     const result = (await detail.loader(
       detailLoaderArgs(job.id, { Cookie: cookie }),
     )) as Record<string, unknown>;
-    expect(result.taken).toBe(true);
-    expect(result.grabBlocker).toBe(null);
-    expect(result.missing).toBe(null);
+    expect(result).toEqual({
+      kind: "taken",
+      lang: "en",
+      title: "Garden tidy-up",
+      status: "grabbed",
+    });
   });
 });
 
@@ -2444,7 +2494,7 @@ describe("/worker/jobs/:jobId loader：Job 发布照片（#2268）", () => {
     expect(page.photoSrcs).toEqual([`/photos/${REF_A}`, `/photos/${REF_B}`]);
   });
 
-  it("被别人抢走（taken）：页面照常打开，photoSrcs 是空数组（页面请求与 .data 请求同价）", async () => {
+  it("被别人抢走（非本单 Worker）：走精简分支，photoSrcs 不下发（页面请求与 .data 请求同价，PERM-029）", async () => {
     const { detail, commitLogin } = await loadRoutes();
     await seedWorkerRouteUsers(workerRouteState.repo!);
     const job = await seedOpenJob(workerRouteState.repo!);
@@ -2460,10 +2510,14 @@ describe("/worker/jobs/:jobId loader：Job 发布照片（#2268）", () => {
       detail,
       job.id,
       cookie,
-    )) as Array<{ photoSrcs: string[]; taken: boolean }>;
-    expect(page.taken).toBe(true);
-    expect(page.photoSrcs).toEqual([]);
-    expect(dotData.photoSrcs).toEqual([]);
+    )) as Array<Record<string, unknown>>;
+    expect(page).toEqual({
+      kind: "taken",
+      lang: "en",
+      title: "Garden tidy-up",
+      status: "grabbed",
+    });
+    expect(dotData).toEqual(page);
   });
 
   it("缺 Credential 的 Worker：详情页仍可见，photoSrcs 是空数组（#1492 评论 Q1–Q3：可见口径比照片宽）", async () => {

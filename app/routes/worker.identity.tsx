@@ -490,7 +490,8 @@ export default function WorkerIdentityPage() {
                       {...control}
                       type="file"
                       name="idPhoto"
-                      // 与服务端 safePhotoContentType 白名单一致（#319）。
+                      // accept 类型集与服务端识别的一致（#319）；服务端
+                      // 按字节魔数判定（#3321），accept 只是浏览器的选择提示。
                       accept="image/jpeg,image/png,image/webp,image/heic,image/heif"
                       required
                     />

@@ -78,6 +78,7 @@ import {
 } from "../i18n";
 import { formatDayKey, localDayKey } from "../i18n/datetime";
 import { getLang } from "../i18n/lang.server";
+import { fillTemplate } from "../i18n/template";
 import { Alert } from "../ui/alert";
 import { Button } from "../ui/button";
 import { Card, CardTitle } from "../ui/card";
@@ -146,7 +147,7 @@ type ReliabilityView = {
         at: string;
         deduction: number;
       }
-    | { kind: "noShow"; at: string; deduction: number }
+    | { kind: "noShow"; overturned: boolean; at: string; deduction: number }
     | { kind: "disputeLoss"; at: string; deduction: number }
     | {
         kind: "recovery";
@@ -182,7 +183,7 @@ export async function loader({ request }: Route.LoaderArgs) {
     categories,
     assessment,
     credentials,
-    reliabilityAssessment,
+    reliabilityDetail,
     bankAccount,
     ban,
     latest,
@@ -193,7 +194,10 @@ export async function loader({ request }: Route.LoaderArgs) {
     repo.listCategories(),
     tierForWorker(repo, user.id, now),
     repo.listWorkerCredentials(user.id),
-    getServerMarketplace().getReliability(user.id),
+    // #3311：用 reliabilityDetailFor 取代 getReliability——assessment
+    // 同口径（查库次数相同），另带已撤销的 No-show（#2692 读取层跳过、
+    // 不在 factors 里）供明细展示。
+    getServerMarketplace().reliabilityDetailFor(user.id),
     repo.getWorkerBankAccount(user.id),
     // 被 Ban 的提示（#2009）：是否生效由命令层按 marketplace 的 clock
     // 判定（不拿本页的 now，测试才拨得动钟）；到期那一刻起不再算 Ban。
@@ -235,31 +239,58 @@ export async function loader({ request }: Route.LoaderArgs) {
         ? ""
         : String(profile.dailySmsLimit),
   };
-  // Reliability 卡片（#635）：判定全以 getReliability 的结果为准（它用
-  // marketplace 自己的 clock，与这里的 now 是两个时钟，路由不重算暂停 /
-  // 过低）；下发前序列化——日期按界面语言格式化，factors 剥掉
-  // assignmentId 与 claimId（隐私：页面只见种类、日期与扣分）。
+  // Reliability 卡片（#635）：判定全以 reliabilityDetailFor 的 assessment
+  // 为准（它用 marketplace 自己的 clock，与这里的 now 是两个时钟，路由
+  // 不重算暂停 / 过低）；下发前序列化——日期按界面语言格式化，factors
+  // 剥掉 assignmentId 与 claimId（隐私：页面只见种类、日期与扣分）。
   // 明细最新在前（#2693）：格式化成日期字符串之前先按原始时间戳倒序排
   // （格式化后的串只有日期，同日先后会丢）；复制后再排，不原地改
   // reliabilityFor 返回的数组。sort 稳定，同一时刻的事件保持传入顺序。
-  const factorsNewestFirst = [...reliabilityAssessment.factors].sort(
-    (a, b) => b.at.getTime() - a.at.getTime(),
-  );
+  // 已撤销的 No-show（#3311）不在 assessment.factors 里（#2692 读取层
+  // 跳过），按原始 noShowAt 合并进同一份明细再一起倒序（写法同
+  // operator.workers.$id.tsx 的 reliabilityViewOf）；分值用 config 的
+  // No-show 扣分（撤销时如数退还），同样不带 assignmentId。
+  const entries: Array<
+    | {
+        at: Date;
+        factor: (typeof reliabilityDetail.assessment.factors)[number];
+      }
+    | { at: Date; overturnedNoShowAt: Date }
+  > = [
+    ...reliabilityDetail.assessment.factors.map((factor) => ({
+      at: factor.at,
+      factor,
+    })),
+    ...reliabilityDetail.overturnedNoShows.map((entry) => ({
+      at: entry.noShowAt,
+      overturnedNoShowAt: entry.noShowAt,
+    })),
+  ];
+  entries.sort((a, b) => b.at.getTime() - a.at.getTime());
   const reliability: ReliabilityView = {
-    score: reliabilityAssessment.score,
+    score: reliabilityDetail.assessment.score,
     minScoreToGrab: RELIABILITY_CONFIG.minScoreToGrab,
-    grabBlock: reliabilityAssessment.grabBlock ?? null,
+    grabBlock: reliabilityDetail.assessment.grabBlock ?? null,
     suspendedUntil:
-      reliabilityAssessment.suspendedUntil === undefined
+      reliabilityDetail.assessment.suspendedUntil === undefined
         ? null
         : formatDayKey(
-            localDayKey(reliabilityAssessment.suspendedUntil),
+            localDayKey(reliabilityDetail.assessment.suspendedUntil),
             lang,
           ),
     // 按 kind 分派（写法同 core reliabilityFor 的 switch）：三元链会把新
     // kind 悄悄落进错误分支且不报类型错，default 用 never 兜底。
-    factors: factorsNewestFirst.map((factor) => {
-      const at = formatDayKey(localDayKey(factor.at), lang);
+    factors: entries.map((entry) => {
+      const at = formatDayKey(localDayKey(entry.at), lang);
+      if ("overturnedNoShowAt" in entry) {
+        return {
+          kind: "noShow" as const,
+          overturned: true,
+          at,
+          deduction: RELIABILITY_CONFIG.deductions.noShow,
+        };
+      }
+      const factor = entry.factor;
       switch (factor.kind) {
         case "abandonment":
           return {
@@ -270,7 +301,7 @@ export async function loader({ request }: Route.LoaderArgs) {
           };
         case "noShow":
           // 只取日期 / 扣分：assignmentId 不下发（同 Abandonment，隐私）。
-          return { kind: "noShow", at, deduction: factor.deduction };
+          return { kind: "noShow", overturned: false, at, deduction: factor.deduction };
         case "disputeLoss":
           return { kind: "disputeLoss", at, deduction: factor.deduction };
         case "recovery":
@@ -1346,9 +1377,27 @@ function reliabilityFactorKey(
 }
 
 /**
+ * 一条扣分记录的分值文案：撤销的 No-show 已如数退还（#3311），显示
+ * 「已撤销，已还 n 分」而不是 −n；其余种类仍显示 −扣分数。t 不支持
+ * 插值，分值用 fillTemplate 填（写法同 operator.workers.$id.tsx）。
+ */
+function reliabilityFactorPoints(
+  lang: Lang,
+  factor: ReliabilityView["factors"][number],
+): string {
+  if (factor.kind === "noShow" && factor.overturned) {
+    return fillTemplate(t(lang, "worker.me.reliability.overturned"), {
+      n: String(factor.deduction),
+    });
+  }
+  return `−${factor.deduction}`;
+}
+
+/**
  * 只读的 Reliability 卡片（#635）：分数、抢单阈值与逐条扣分记录
  * （Abandonment 分档 / No-show / Dispute 败诉 / Recovery 拒绝返修、
- * 返修超时，日期与扣分由 loader 下发）。暂停
+ * 返修超时，日期与扣分由 loader 下发）。已撤销的 No-show（#3311）
+ * 同样一行，分值处显示「已撤销，已还 n 分」。暂停
  * （带到期日）与过低提示按 grabBlock 显示、同一时间只显示一种（暂停
  * 优先的判定在 core 的 reliabilityFor，路由不重算）；数字与文案分开
  * 渲染（t 不支持插值，写法同 TierCard）。
@@ -1403,7 +1452,9 @@ function ReliabilityCard({
               <li key={index}>
                 {t(lang, reliabilityFactorKey(factor))}{" "}
                 · {factor.at} ·{" "}
-                <span className="tabular-nums">−{factor.deduction}</span>
+                <span className="tabular-nums">
+                  {reliabilityFactorPoints(lang, factor)}
+                </span>
               </li>
             ))}
           </ul>

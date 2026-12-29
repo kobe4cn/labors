@@ -1,0 +1,1 @@
+CREATE INDEX "assignments_worker_id_status_idx" ON "assignments" USING btree ("worker_id","status");
