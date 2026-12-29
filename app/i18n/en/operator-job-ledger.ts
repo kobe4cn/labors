@@ -13,17 +13,17 @@ export default {
   "operator.jobLedger.column.direction": "Direction",
   "operator.jobLedger.column.status": "Status",
   // Entry types (mapped from memo, see app/operator/job-ledger.ts).
-  "operator.jobLedger.type.securedAmount": "Secured amount",
-  "operator.jobLedger.type.serviceFee": "Service fee",
+  "operator.jobLedger.type.securedAmount": "Secured Amount",
+  "operator.jobLedger.type.serviceFee": "Service Fee",
   "operator.jobLedger.type.variation": "Variation",
-  "operator.jobLedger.type.variationServiceFee": "Variation service fee",
+  "operator.jobLedger.type.variationServiceFee": "Variation Service Fee",
   "operator.jobLedger.type.paymentFee": "Payment Fee",
   "operator.jobLedger.type.refund": "Refund",
-  "operator.jobLedger.type.callOutFee": "Call-out fee",
+  "operator.jobLedger.type.callOutFee": "Call-out Fee",
   "operator.jobLedger.type.acceptance": "Acceptance",
   "operator.jobLedger.type.dispute": "Dispute",
   "operator.jobLedger.type.topUp": "Top-up",
-  "operator.jobLedger.type.warrantyRepairFee": "Warranty repair fee",
+  "operator.jobLedger.type.warrantyRepairFee": "Warranty Repair Fee",
   "operator.jobLedger.type.warrantyGuarantee": "Guarantee payout",
   "operator.jobLedger.type.warrantyRecovery": "Recovery",
   "operator.jobLedger.type.other": "Other",
@@ -33,14 +33,22 @@ export default {
   // (#3427); {item} = one of operator.jobLedger.refundOf.* below, keyed by
   // the refund's source account.
   "operator.jobLedger.type.refundOf": "Refund · {item}",
-  "operator.jobLedger.refundOf.jobPrice": "Job price",
-  "operator.jobLedger.refundOf.serviceFee": "Service fee",
+  "operator.jobLedger.refundOf.jobPrice": "Job Price",
+  "operator.jobLedger.refundOf.serviceFee": "Service Fee",
   "operator.jobLedger.refundOf.paymentFee": "Payment Fee",
+  // Price top-up rows (#3499): the three entries a settled price_change
+  // Top-up writes share the first payment's memos, so the type column
+  // marks them "Top-up"; {item} = one of operator.jobLedger.topUpOf.*
+  // below, keyed by the row's type.
+  "operator.jobLedger.topUpOf": "Top-up · {item}",
+  "operator.jobLedger.topUpOf.jobPrice": "Job Price",
+  "operator.jobLedger.topUpOf.serviceFee": "Service Fee",
+  "operator.jobLedger.topUpOf.paymentFee": "Payment Fee",
   // Account kinds (no ids: only the kind is shown, #2822 AC 2).
   "operator.jobLedger.account.external": "External (gateway)",
   "operator.jobLedger.account.requester": "Requester",
   "operator.jobLedger.account.secured": "Secured (escrow)",
-  "operator.jobLedger.account.fee": "Service fee",
+  "operator.jobLedger.account.fee": "Service Fee",
   "operator.jobLedger.account.paymentFee": "Payment Fee",
   "operator.jobLedger.account.payable": "Worker payable",
   "operator.jobLedger.account.paidout": "Paid out",
@@ -97,7 +105,7 @@ export default {
   // Net of what flowed in and out of the fee / payment-fee accounts
   // (#3427): hidden when the balance is fully refunded back to the
   // requester (zero).
-  "operator.jobLedger.totals.serviceFee": "Platform service fee",
+  "operator.jobLedger.totals.serviceFee": "Platform Service Fee",
   "operator.jobLedger.totals.paymentFee": "Payment Fee",
   "operator.jobLedger.empty": "No ledger entries for this job.",
   "operator.jobLedger.emptyDescription":

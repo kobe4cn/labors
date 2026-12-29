@@ -38,6 +38,13 @@ const zhCN: Record<keyof typeof enOperatorJobLedger, string> = {
   "operator.jobLedger.refundOf.jobPrice": "工单价格",
   "operator.jobLedger.refundOf.serviceFee": "服务费",
   "operator.jobLedger.refundOf.paymentFee": "支付手续费",
+  // 价格补付行（#3499）：价格补付到账时写下的三笔收款分录 memo 与首付
+  // 完全相同，类型列标成「补付」区分；{item} 是下面
+  // operator.jobLedger.topUpOf.* 之一，按行的类型键取。
+  "operator.jobLedger.topUpOf": "补付 · {item}",
+  "operator.jobLedger.topUpOf.jobPrice": "工单价格",
+  "operator.jobLedger.topUpOf.serviceFee": "平台服务费",
+  "operator.jobLedger.topUpOf.paymentFee": "支付手续费",
   // 账户种类（只显示种类不显示 id，#2822 验收标准 2）。
   "operator.jobLedger.account.external": "外部（网关）",
   "operator.jobLedger.account.requester": "发单方",

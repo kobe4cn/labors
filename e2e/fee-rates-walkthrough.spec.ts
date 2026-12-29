@@ -736,7 +736,7 @@ test.describe.serial("费率走通：排期到点生效前后各页金额（#299
     // 不写分录，FEE-009，与 Top-up / 退款口径一致）。
     await expect(ledgerRows).toHaveCount(2);
     await expect(ledgerRows.nth(0).locator("td").nth(1)).toHaveText(
-      "Secured amount",
+      "Secured Amount",
     );
     await expect(ledgerRows.nth(0).locator("td").nth(2)).toHaveText(
       nzd(PRICE_CENTS),
