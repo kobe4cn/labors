@@ -173,7 +173,9 @@ const zhCN: Record<keyof typeof enWorker, string> = {
     "你在这张工单上已被判定 No-show（未到场），不能再抢这单。",
   // 绕过禁用按钮提交被拒、原因与事先评估相同（#3061，#3031 部分 1）：
   // 原受限提示上方的一行纯文本（不是 alert），原因由下面那条提示说明。
-  "worker.jobDetail.grabRejected.submitted": "抢单未成功：",
+  // #3307：不以冒号结尾（冒号后没有内容是 #3154 的遗留问题），写成
+  // 指向下方原因的完整句子。
+  "worker.jobDetail.grabRejected.submitted": "抢单未成功，原因见下方提示。",
   "worker.jobDetail.applyCredentials": "去申请 Credential",
   // 只缺 Equipment 时的说明卡（#2808，UAT4 X4）：这张单对 Worker 仍不可
   // 见（可抢列表不出现、Grab 404），说明卡只列缺的 Equipment 与补充
@@ -283,6 +285,12 @@ const zhCN: Record<keyof typeof enWorker, string> = {
   // {km} 由 formatExactDistance 填（≥1000 m 时换用这条，一位小数）
   "worker.assignment.location.mismatch.bodyKm":
     "你的定位离工单地址约 {km} 公里，确认在现场吗？",
+  // 送货单（isDelivery）完工凭证偏离时的正文（#3324）：点明对比点是送达
+  // 地址；签到仍用上面的 body / bodyKm（对比点是取货或工单地址）。
+  "worker.assignment.location.mismatch.bodyDropoff":
+    "你的定位离送达地址约 {m} 米，确认在现场吗？",
+  "worker.assignment.location.mismatch.bodyDropoffKm":
+    "你的定位离送达地址约 {km} 公里，确认在现场吗？",
   "worker.assignment.location.mismatch.confirm": "确认在现场",
   "worker.assignment.location.mismatch.cancel": "取消",
   // 字段错误与 409：文案不带任何提交值（定位是隐私数据）

@@ -482,16 +482,17 @@ export default {
   "requester.jobDetail.refundShortfall.line":
     "Refunded {refunded}; {shortfall} will not be refunded automatically.",
   // Variation 退款卡（#3049，#3015 拆 2/4）：开始前放弃退回的 Variation
-  // 三项与合计，按每次放弃一组。行标签沿用 Variation 一节的口径（追加
-  // 金额、追加 Service Fee 分列，ADR 0004）；每行按网关结果显示已退 /
+  // 三项与合计，按每次放弃一组。行标签与运营端放弃行对齐（#3308：
+  // Variation amount / Variation Service Fee / Variation payment fee
+  // 分列，ADR 0004）；每行按网关结果显示已退 /
   // 处理中（#2975：failed / canceled 算处理中），差额终态另标不自动退
   //（#2335）。合计行复用上面的 refundTotal。
   "requester.jobDetail.variationRefund.title": "Variation refunds",
-  "requester.jobDetail.variationRefund.amountLabel": "Additional amount",
+  "requester.jobDetail.variationRefund.amountLabel": "Variation amount",
   "requester.jobDetail.variationRefund.serviceFeeLabel":
-    "Additional Service Fee",
+    "Variation Service Fee",
   "requester.jobDetail.variationRefund.paymentFeeLabel":
-    "Additional payment fee",
+    "Variation payment fee",
   "requester.jobDetail.variationRefund.refundedLabel": "Refunded",
   "requester.jobDetail.variationRefund.processingLabel": "Refund processing",
   "requester.jobDetail.variationRefund.notAutoRefundedLabel":
@@ -555,6 +556,10 @@ export default {
   // 取消确认时阶段或价格已变（#784 审查、#3200）：页面已重读，按新金额再确认。
   "requester.jobDetail.cancelJob.stale":
     "The job's status or price has changed since you opened this page, so the amounts may be different. Check the updated amounts and confirm again.",
+  // Price-change losing (cancellation racing a price change, #3203, #3324):
+  // its own copy, distinct from stale.
+  "requester.jobDetail.cancelJob.priceStale":
+    "The price has changed, so the cancellation amounts may be different. Check the updated amounts and confirm again.",
   "requester.jobDetail.editConflict":
     "This job's status has changed, so it can't be changed or cancelled here. Refresh to see the latest status.",
   // 待批准 / 已回应的 Variation 区（#602）：追加金额与追加 Service Fee

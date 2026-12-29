@@ -537,6 +537,20 @@ export const assignments = pgTable(
     }),
     acceptedAt: timestamp("accepted_at", { withTimezone: true, mode: "date" }),
     /**
+     * 验收方式（#3318）：acceptance 写入，manual（发单方手动）或 auto
+     *（72h 窗口自动）。旧行为 NULL，事件记录按 72h 窗口推断显示。
+     */
+    acceptanceMethod: text("acceptance_method").$type<"manual" | "auto">(),
+    /**
+     * 重新放出时刻（#3318）：No-show 后该 Assignment 被重新放出
+     *（reopenAfterNoShow）的时刻，一条 Assignment 至多被放出一次。
+     * 旧行为 NULL，事件记录只显示 job.reopenedAt 那一条。
+     */
+    reopenedAt: timestamp("reopened_at", {
+      withTimezone: true,
+      mode: "date",
+    }),
+    /**
      * Abandonment（#19、#629）的时刻：仅 Abandonment 写入，有值即这条
      * Assignment 是因 Abandonment 进入 withdrawn 的。有值就不占 Job 的
      * 唯一索引位（Job 可再被 Grab）；旧数据全为 NULL，读回不带键。
@@ -626,6 +640,12 @@ export const warrantyClaims = pgTable(
       .default([]),
     /** Requester 确认关闭或超时的时刻；refused 时为 NULL（结束即 respondedAt）。 */
     closedAt: timestamp("closed_at", { withTimezone: true, mode: "date" }),
+    /**
+     * 超时规则标 timedOut 的时刻（#3319）：只由超时规则写入、之后不被
+     * 覆盖（closed_at 在确认 / 赔付时改写成确认时刻）；可空，列加入前
+     * 超时的存量不回填。
+     */
+    timedOutAt: timestamp("timed_out_at", { withTimezone: true, mode: "date" }),
     /**
      * Recovery 已结清的时刻（#1023）：该 Worker 的 RECOVERY 余额 ≥ 0 时由
      * 滞留规则写上，之后不再进入扫描范围（只新增列，不回填）；未结清
@@ -1824,7 +1844,11 @@ export const organizations = pgTable("organizations", {
 },
 // 存储层兜底（#248）：格式与 core 的 isValidNzbn / isValidGstNumber 一致。
 // PG 正则用 [0-9] 不用 \d（PG 的 \d 可能按 locale 匹配非 ASCII 数字）。
+// 同一 NZBN 只能有一个企业（#3300）：唯一约束是唯一判定点——并发的
+// 「已存在」检查和插入不在同一个原子操作里会漏（UAT ORG-004 建出两个），
+// 应用层不再写先查后插。
 (table) => [
+  unique("organizations_nzbn_unique").on(table.nzbn),
   check("organizations_nzbn_format", sql`${table.nzbn} ~ '^[0-9]{13}$'`),
   check(
     "organizations_gst_number_format",

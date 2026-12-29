@@ -48,13 +48,14 @@ export default {
   "operator.categoryEdit.field.feePercent": "Service Fee (%)",
   "operator.categoryEdit.field.feeFixed": "Service Fee (fixed)",
   // Service Fee 区块（#2935，ADR 0033 第 7 条）：财务单选「跟随全局 /
-  // 单独设置」，选单独设置才显示两个输入框；普通运营只读当前费率。
+  // 自定义」，选自定义才显示两个输入框；普通运营只读当前费率。
+  // #3308：选项叫法与支付手续费区块统一（「Custom」，不再叫「Set separately」）。
   "operator.categoryEdit.field.serviceFee": "Service Fee",
   "operator.categoryEdit.feeMode.global": "Follow global rate",
-  "operator.categoryEdit.feeMode.custom": "Set separately",
+  "operator.categoryEdit.feeMode.custom": "Custom",
   "operator.categoryEdit.feeMode.globalRatePrefix": "Current global rate: ",
   "operator.categoryEdit.feeReadonly.followsGlobal": "Follows global rate: ",
-  "operator.categoryEdit.feeReadonly.custom": "Set separately: ",
+  "operator.categoryEdit.feeReadonly.custom": "Custom: ",
   // 支付手续费区块（#3045）：财务单选「跟随全局 / 自定义 / 关闭」，
   // 选自定义才显示两个输入框；普通运营只读实际生效值。
   "operator.categoryEdit.field.paymentFee": "Payment fee",

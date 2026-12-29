@@ -106,7 +106,7 @@ describe("parseSmsPreferencesForm：格式错误", () => {
     }
   });
 
-  it.each(["-1", "1.5", "1e1", "05a", " 5"])("%s：上限 invalid", (limit) => {
+  it.each(["1.5", "1e1", "05a", " 5"])("%s：上限 invalid", (limit) => {
     const form = smsForm();
     form.set("dailySmsLimit", limit);
     const result = parseSmsPreferencesForm(form);
@@ -123,6 +123,18 @@ describe("parseSmsPreferencesForm：格式错误", () => {
     expect(result.ok).toBe(false);
     if (!result.ok) {
       expect(result.errors.dailySmsLimit).toBe("limitOutOfRange");
+    }
+  });
+
+  it("上限 -1：limitOutOfRange（负整数落在越界码上，页面按字段级非负提示，#3310）", () => {
+    const form = smsForm();
+    form.set("dailySmsLimit", "-1");
+    const result = parseSmsPreferencesForm(form);
+    expect(result.ok).toBe(false);
+    if (!result.ok) {
+      expect(result.errors.dailySmsLimit).toBe("limitOutOfRange");
+      // 400 回填用户输入。
+      expect(result.values.dailySmsLimit).toBe("-1");
     }
   });
 });

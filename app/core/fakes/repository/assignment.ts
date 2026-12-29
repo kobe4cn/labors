@@ -157,6 +157,14 @@ function copyAssignment(assignment: Assignment): Assignment {
       assignment.acceptedAt === undefined
         ? undefined
         : new Date(assignment.acceptedAt),
+    // 验收方式（#3318）只在有值时拷贝，没有时不放键
+    ...(assignment.acceptanceMethod === undefined
+      ? {}
+      : { acceptanceMethod: assignment.acceptanceMethod }),
+    // 重新放出时刻（#3318）只在有值时拷贝（新 Date），没有时不放键
+    ...(assignment.reopenedAt === undefined
+      ? {}
+      : { reopenedAt: new Date(assignment.reopenedAt) }),
     // 有 Abandonment（#629）时刻才拷贝，没有时不放键
     ...(assignment.abandonedAt === undefined
       ? {}

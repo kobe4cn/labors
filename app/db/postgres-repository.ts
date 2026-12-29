@@ -107,6 +107,7 @@ import {
   JobPhotosAlreadySavedError,
   JobSubmissionDuplicateError,
   OrganizationMemberExistsError,
+  OrganizationNzbnTakenError,
   PaymentIntentConflictError,
   PhoneAlreadyRegisteredError,
   RatingAlreadyExistsError,
@@ -569,6 +570,11 @@ function assignmentFromRow(row: AssignmentRow): Assignment {
     assignment.acceptanceReminderAttempts = row.acceptanceReminderAttempts;
   }
   if (row.acceptedAt !== null) assignment.acceptedAt = row.acceptedAt;
+  // 验收方式与重新放出时刻（#3318）：旧数据 NULL 不放键
+  if (row.acceptanceMethod !== null) {
+    assignment.acceptanceMethod = row.acceptanceMethod;
+  }
+  if (row.reopenedAt !== null) assignment.reopenedAt = row.reopenedAt;
   // Abandonment（#629）的时刻：旧数据 NULL 不放键
   if (row.abandonedAt !== null) assignment.abandonedAt = row.abandonedAt;
   if (row.noShowAt !== null) assignment.noShowAt = row.noShowAt;
@@ -2808,6 +2814,10 @@ export class PostgresRepository implements Repository {
         // 验收提醒轮数（#1533）：不带时写 0（整体覆盖语义，同上）
         acceptanceReminderAttempts: next.acceptanceReminderAttempts ?? 0,
         acceptedAt: next.acceptedAt ?? null,
+        // 验收方式与重新放出时刻（#3318）：不带时写 NULL（整体覆盖
+        // 语义，同上；acceptance 写方式，重新放出写时刻）
+        acceptanceMethod: next.acceptanceMethod ?? null,
+        reopenedAt: next.reopenedAt ?? null,
         // Abandonment（#629）：不带时写 NULL（整体覆盖语义，同上）
         abandonedAt: next.abandonedAt ?? null,
         // No-show（#2546）：不带时写 NULL（整体覆盖语义，同上）
@@ -4884,28 +4894,10 @@ export class PostgresRepository implements Repository {
     org: Omit<Organization, "id">,
   ): Promise<Organization> {
     // name / nzbn / gstNumber 已由 core 层校验（app/core/organization.ts）。
-    const rows = await this.db
-      .insert(schema.organizations)
-      .values({
-        id: crypto.randomUUID(),
-        name: org.name,
-        nzbn: org.nzbn,
-        gstNumber: org.gstNumber ?? null,
-        createdAt: org.createdAt,
-      })
-      .returning();
-    return organizationFromRow(rows[0]);
-  }
-
-  async createOrganizationWithAdmin(
-    org: Omit<Organization, "id">,
-    adminUserId: string,
-  ): Promise<Organization> {
-    // 单事务（#247，ADR 0005）：组织和 admin 成员要么都写入、要么都
-    // 不写；成员插入失败（如 PG 拒绝 text 里的 NUL）时回滚组织行，
-    // 不留下没有管理员的孤儿组织。写法照 removeOrganizationMember。
-    return this.db.transaction(async (tx) => {
-      const rows = await tx
+    // 不先查再插：organizations_nzbn_unique 是唯一判定点（#3300），并发的
+    // 两个注册天然只有一个落进去；约束冲突转成业务错误不冒成 500。
+    try {
+      const rows = await this.db
         .insert(schema.organizations)
         .values({
           id: crypto.randomUUID(),
@@ -4915,14 +4907,52 @@ export class PostgresRepository implements Repository {
           createdAt: org.createdAt,
         })
         .returning();
-      const saved = organizationFromRow(rows[0]);
-      await tx.insert(schema.organizationMembers).values({
-        orgId: saved.id,
-        userId: adminUserId,
-        role: "admin",
+      return organizationFromRow(rows[0]);
+    } catch (error) {
+      // 同 createUser 的 users_phone_unique 写法：只改写会撞上的这一种。
+      if (isUniqueViolationOn(error, "organizations_nzbn_unique")) {
+        throw new OrganizationNzbnTakenError();
+      }
+      throw error;
+    }
+  }
+
+  async createOrganizationWithAdmin(
+    org: Omit<Organization, "id">,
+    adminUserId: string,
+  ): Promise<Organization> {
+    // 单事务（#247，ADR 0005）：组织和 admin 成员要么都写入、要么都
+    // 不写；成员插入失败（如 PG 拒绝 text 里的 NUL）时回滚组织行，
+    // 不留下没有管理员的孤儿组织。写法照 removeOrganizationMember。
+    // NZBN 撞 organizations_nzbn_unique（#3300）同样转业务错误，事务
+    // 回滚后组织与成员行都不留。
+    try {
+      return await this.db.transaction(async (tx) => {
+        const rows = await tx
+          .insert(schema.organizations)
+          .values({
+            id: crypto.randomUUID(),
+            name: org.name,
+            nzbn: org.nzbn,
+            gstNumber: org.gstNumber ?? null,
+            createdAt: org.createdAt,
+          })
+          .returning();
+        const saved = organizationFromRow(rows[0]);
+        await tx.insert(schema.organizationMembers).values({
+          orgId: saved.id,
+          userId: adminUserId,
+          role: "admin",
+        });
+        return saved;
       });
-      return saved;
-    });
+    } catch (error) {
+      // 错误信息里不带 NZBN 原值（OrganizationNzbnTakenError 不含它）。
+      if (isUniqueViolationOn(error, "organizations_nzbn_unique")) {
+        throw new OrganizationNzbnTakenError();
+      }
+      throw error;
+    }
   }
 
   async getOrganization(id: string): Promise<Organization | undefined> {
@@ -5996,6 +6026,21 @@ export class PostgresRepository implements Repository {
         ),
       );
     return rows.length === 0 ? undefined : rows[0].kind;
+  }
+
+  async listRequesterMarksForWorker(
+    workerId: string,
+  ): Promise<Map<string, RequesterMarkKind>> {
+    // 形状不合法的 id 不用查库（写法同 getRequesterMark #325）。
+    if (!isPlausibleUserId(workerId)) return new Map();
+    const rows = await this.db
+      .select({
+        ownerId: schema.requesterWorkerMarks.ownerId,
+        kind: schema.requesterWorkerMarks.kind,
+      })
+      .from(schema.requesterWorkerMarks)
+      .where(eq(schema.requesterWorkerMarks.workerId, workerId));
+    return new Map(rows.map((r) => [r.ownerId, r.kind]));
   }
 
   async listRequesterMarks(ownerId: string): Promise<RequesterMark[]> {

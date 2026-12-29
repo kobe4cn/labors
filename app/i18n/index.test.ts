@@ -617,6 +617,12 @@ describe("No-show 申诉裁定通知文案（#2732）", () => {
     expect(message).toContain("{title}");
   });
 
+  // #3312（CAN-031）：申诉维持时 Requester 一侧也有一条，同样带 {title}。
+  it.each(SUPPORTED_LANGS)("%s 的 Requester 维持文案带 {title}", (lang) => {
+    const message = dictionaries[lang]["notifications.event.noShowUpheldRequester"];
+    expect(message).toContain("{title}");
+  });
+
   it("zh-CN 文案照 GLOSSARY 与译名表写 No-show、Reliability、工人、工单", () => {
     expect(
       t("zh-CN", "notifications.event.noShowAppealResolved.overturned"),
@@ -626,6 +632,9 @@ describe("No-show 申诉裁定通知文案（#2732）", () => {
     ).toBe("你的 No-show 申诉未成立，No-show 维持（工单「{title}」）。");
     expect(t("zh-CN", "notifications.event.noShowOverturnedRequester")).toBe(
       "该工人的 No-show 已撤销，退款不受影响（工单「{title}」）。",
+    );
+    expect(t("zh-CN", "notifications.event.noShowUpheldRequester")).toBe(
+      "该工人的 No-show 申诉未成立，No-show 维持（工单「{title}」）。",
     );
   });
 });

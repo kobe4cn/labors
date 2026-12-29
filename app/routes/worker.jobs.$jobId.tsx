@@ -41,6 +41,13 @@ import { parseExpectedPriceCents } from "../core/expected-price";
 import { windowsOverlap } from "../core/grab-limits";
 import { minutesUntilOpen } from "../core/open-phase-access";
 import { isBadFaithFlagActive } from "../core/bad-faith-flag";
+// 核验状态（#3307）：primary 是 identityUnverified 时多查一次，详情
+// 提示复用 Jobs 横幅同一条文案键（identityBannerKey）。
+import { loadIdentityStatus } from "../core/identity-verification";
+import {
+  identityBannerKey,
+  type WorkerIdentityStatus,
+} from "../worker/identity-notice";
 import { readFormData } from "../form.server";
 import {
   getServerDisputes,
@@ -48,7 +55,7 @@ import {
   getServerMarketplace,
 } from "../core/marketplace.server";
 import { t, type Lang, type MessageKey } from "../i18n";
-import { formatDateTime, formatDayKey, formatTimeWindow } from "../i18n/datetime";
+import { formatDateTime, formatDayKey, formatTimeWindow, localDayKey } from "../i18n/datetime";
 import { formatRating } from "../i18n/rating-format";
 // 距离文案（#2426）：只引 distance-format / distance-rounding，不引
 // job-distance（nz-suburbs 大表由 loader 动态 import，不进客户端 bundle）。
@@ -221,6 +228,22 @@ export async function loader({ request, params }: Route.LoaderArgs) {
       };
     }
   }
+  // 受限文案统一（#3307）：primary 是 identityUnverified 时再读一次核验
+  // 状态（loadIdentityStatus 固定两次并行查询，不随数据量增长，写法同
+  // 上面的 suspension），下发状态本身——详情提示用它取 Jobs 横幅同一
+  // 条键；其余原因 / 非 open / 本单 Worker 不多查这次。状态是 verified
+  //（grabBlockerFor 与这次查询之间恰好核验通过的竞态）时页面回落原
+  // 通用文案，不显示已通过的横幅。
+  const identityStatus: WorkerIdentityStatus | null =
+    grabBlocker?.code === "identityUnverified"
+      ? (
+          await loadIdentityStatus(
+            getServerIdentityVerificationStore(),
+            user.id,
+            localDayKey(new Date()),
+          )
+        ).status
+      : null;
   // Requester 的 Bad-faith Flag 中性提示（#439，GLOSSARY「Bad-faith
   // Flag」）：只在提示会显示时（open 且不是本单 Worker）查，只下发算出
   // 的布尔值——事件里的理由、operatorId、次数都不进 loader 数据，也不打
@@ -381,6 +404,9 @@ export async function loader({ request, params }: Route.LoaderArgs) {
     // 暂停原因与恢复时刻（#2815 X9）：primary 是 suspended 时下发
     //（页面按原因选文案并写明恢复时刻）；其余原因是 null。
     suspension,
+    // 当前核验状态（#3307）：primary 是 identityUnverified 时下发（详情
+    // 提示复用 Jobs 横幅同一条文案）；其余原因和无原因都是 null（不多查）。
+    identityStatus,
     // 与本单时间重叠的进行中单（#3118）：只含标题与格式化好的时间窗口
     //（页面在 Grab 按钮上方提前说明是哪一单并禁用按钮），条件不成立 /
     // 无重叠都是空数组。
@@ -554,6 +580,7 @@ export default function WorkerJobDetailPage() {
     missing,
     visaExpiresOn,
     suspension,
+    identityStatus,
     overlaps,
     requesterFlagged,
   } = loaderData;
@@ -819,6 +846,7 @@ export default function WorkerJobDetailPage() {
           missingCredentials={missingCredentials}
           visaExpiresOn={visaExpiresOn}
           suspension={suspension}
+          identityStatus={identityStatus}
           overlaps={overlaps}
         />
       </div>
@@ -856,6 +884,7 @@ function BottomAction({
   missingCredentials,
   visaExpiresOn,
   suspension,
+  identityStatus,
   overlaps,
 }: {
   lang: Lang;
@@ -880,6 +909,9 @@ function BottomAction({
   /** 暂停原因与恢复时刻（#2815 X9）：primary 是 suspended 时非 null；
    * action 的 409 不带它，一律回退用 loader 的值。 */
   suspension: SuspensionNotice | null;
+  /** 当前核验状态（#3307）：primary 是 identityUnverified 时非 null，
+   * 拒绝提示复用 Jobs 横幅同一条文案；其余原因和无原因都是 null。 */
+  identityStatus: WorkerIdentityStatus | null;
   /** 与本单时间重叠的进行中单（#3118）：loader 只下发标题与格式化好
    *  的时间窗口；空数组表示无重叠。 */
   overlaps: OverlapNotice[];
@@ -933,6 +965,7 @@ function BottomAction({
             missingCredentials={missingCredentials}
             visaExpiresOn={visaExpiresOn}
             suspension={suspension}
+            identityStatus={identityStatus}
           />
         )}
         {grabRejected === preEvaluated && (
@@ -954,6 +987,7 @@ function BottomAction({
             missingCredentials={missingCredentials}
             visaExpiresOn={visaExpiresOn}
             suspension={suspension}
+            identityStatus={identityStatus}
           />
         )}
         {preEvaluated !== "timeWindowOverlap" && overlaps.length > 0 && (
@@ -981,6 +1015,7 @@ function BottomAction({
             missingCredentials={missingCredentials}
             visaExpiresOn={visaExpiresOn}
             suspension={suspension}
+            identityStatus={identityStatus}
           />
         )}
         <p
@@ -1015,6 +1050,7 @@ function BottomAction({
           missingCredentials={missingCredentials}
           visaExpiresOn={visaExpiresOn}
           suspension={suspension}
+          identityStatus={identityStatus}
         />
       )}
       {/* 时间重叠的提前说明（#3118）：loader 算 grabBlocker 与查时间窗
@@ -1091,6 +1127,7 @@ function GrabRejectedAlert({
   missingCredentials,
   visaExpiresOn,
   suspension,
+  identityStatus,
 }: {
   lang: Lang;
   code: GrabRejectedCode;
@@ -1100,6 +1137,11 @@ function GrabRejectedAlert({
    * 文案键、用 fillTemplate 填 {until}；一律用 loader 的值（action 的
    * 409 不带它）。 */
   suspension: SuspensionNotice | null;
+  /** 当前核验状态（#3307）：code 是 identityUnverified 时，identityStatus
+   * 非 verified 就用 Jobs 横幅同一条文案键（identityBannerKey，受限
+   * 文案统一）；null（loader 没查）或 verified（竞态兜底）回落原通用
+   * 文案。 */
+  identityStatus: WorkerIdentityStatus | null;
 }) {
   if (code === "suspended") {
     // loader 的权威评估（#746）：事先评估命中 suspended 时 suspension
@@ -1144,9 +1186,15 @@ function GrabRejectedAlert({
     );
   }
   if (code === "identityUnverified") {
+    // 受限文案统一（#3307）：详情提示与 Jobs 横幅同一套（同一状态同一
+    // 句话）；identityStatus 没查到或恰好已核验时回落原通用文案。
+    const messageKey =
+      identityStatus !== null && identityStatus !== "verified"
+        ? identityBannerKey(identityStatus)
+        : GRAB_REJECTED_MESSAGE_KEYS[code];
     return (
       <Alert tone="warning">
-        <p>{t(lang, GRAB_REJECTED_MESSAGE_KEYS[code])}</p>
+        <p>{t(lang, messageKey)}</p>
         <Button
           as="link"
           to="/worker/identity"

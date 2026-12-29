@@ -165,6 +165,8 @@ type LoaderData = {
   saved: boolean;
   categories: { id: string; name: string }[];
   values: Record<string, string | string[]>;
+  /** 库里规则上限高于平台当前值时的原设置，否则 null（#3310）。 */
+  dailyCapClamped: number | null;
   weekly: string[];
   config: { dailyCap: number; minIntervalMinutes: number };
   enabled: boolean;
@@ -214,6 +216,15 @@ async function setMinReliability(minReliability: number): Promise<void> {
   await workerRouteState.repo!.saveAutoGrabConfig({
     ...config,
     minReliability,
+  });
+}
+
+/** 平台每天上限改为给定值（#3310：平台上限调严后已存规则的显示）。 */
+async function setPlatformDailyCap(dailyCap: number): Promise<void> {
+  const config = await workerRouteState.repo!.getAutoGrabConfig();
+  await workerRouteState.repo!.saveAutoGrabConfig({
+    ...config,
+    dailyCap,
   });
 }
 
@@ -512,6 +523,39 @@ describe("/worker/me/auto-grab loader：当前规则与可选 Category", () => {
       dailyCap: "1",
       minIntervalMinutes: "120",
     });
+  });
+
+  it("已存规则上限 3、平台上限调为 2：values.dailyCap 下发生效值 \"2\"，dailyCapClamped 下发原设置 3（验收标准 3）", async () => {
+    const { loader, commitLogin } = await loadPage();
+    await seedWorkerRouteUsers(workerRouteState.repo!);
+    await workerRouteState.repo!.saveAutoGrabRule(
+      ruleFor("worker-1", { dailyCap: 3 }),
+    );
+    await setPlatformDailyCap(2);
+    const cookie = await commitLogin(new Request("http://x/"), "worker-1");
+
+    const result = (await loader(
+      loaderArgs({ Cookie: cookie }),
+    )) as LoaderData;
+
+    // 输入框初值按实际生效值（与 autoGrabLimitReached 的 Math.min 口径
+    // 一致）：工人改别的字段保存不会再撞 aboveCap。
+    expect(result.values.dailyCap).toBe("2");
+    expect(result.dailyCapClamped).toBe(3);
+  });
+
+  it("库里规则上限不高于平台上限：dailyCapClamped 为 null（无调严标注）", async () => {
+    const { loader, commitLogin } = await loadPage();
+    await seedWorkerRouteUsers(workerRouteState.repo!);
+    await workerRouteState.repo!.saveAutoGrabRule(ruleFor("worker-1"));
+    const cookie = await commitLogin(new Request("http://x/"), "worker-1");
+
+    const result = (await loader(
+      loaderArgs({ Cookie: cookie }),
+    )) as LoaderData;
+
+    expect(result.values.dailyCap).toBe("2");
+    expect(result.dailyCapClamped).toBeNull();
   });
 
   it("?saved=1：saved 为 true（保存成功提示的标记）", async () => {
@@ -1123,6 +1167,40 @@ describe("/worker/me/auto-grab action：非法输入 400 不写库", () => {
     expect(stored).toMatchObject({ workerId: "worker-1", dailyCap: 2 });
   });
 
+  it("dailyCap -1：400 outOfRange，渲染字段错误文案「Daily limit must be a whole number from 1 to 3.」（验收标准 1）", async () => {
+    const { action, loader, commitLogin, Page } = await loadPage();
+    await seedWorkerRouteUsers(workerRouteState.repo!);
+    await seedCategories();
+    const cookie = await commitLogin(new Request("http://x/"), "worker-1");
+
+    const fd = validForm();
+    fd.set("dailyCap", "-1");
+    const result = (await action(
+      actionArgs(fd, { Cookie: cookie }),
+    )) as ActionData;
+
+    expect(result.init?.status).toBe(400);
+    expect(result.data?.errors).toEqual({ dailyCap: "outOfRange" });
+    expect(result.data?.values).toMatchObject({ dailyCap: "-1" });
+    // 不写库。
+    expect(
+      await workerRouteState.repo!.getAutoGrabRule("worker-1"),
+    ).toBeUndefined();
+    // 字段错误落在 dailyCap 下：帮助文字 + dailyCapOutOfRange 专用文案
+    // （填入平台上限 3）整句精确比对，不是通用 outOfRange 那句。
+    const data = (await loader(loaderArgs({ Cookie: cookie }))) as LoaderData;
+    const html = renderPage(Page, data, result.data);
+    expect(descriptionByLabel(html, "Daily auto-grab cap")).toBe(
+      "At most this many auto-grabs per day; the platform limit is 3. " +
+        "Daily limit must be a whole number from 1 to 3.",
+    );
+    // 中文界面同一文案走 zh 字典。
+    const zhHtml = renderPage(Page, { ...data, lang: "zh-CN" }, result.data);
+    expect(descriptionByLabel(zhHtml, "每天自动抢单上限")).toBe(
+      "每天最多自动抢这么多单；平台上限是 3。 每天上限需为 1 到 3 的整数。",
+    );
+  });
+
   it("没存过时非法输入：400，库里仍是 undefined", async () => {
     const { action, commitLogin } = await loadPage();
     await seedWorkerRouteUsers(workerRouteState.repo!);
@@ -1173,6 +1251,10 @@ describe("/worker/me/auto-grab 组件渲染", () => {
       reliability40?: boolean;
       /** 预存一条规则（enabled 用给定值）。 */
       storedEnabled?: boolean;
+      /** 预存规则的每天上限（#3310）。 */
+      storedDailyCap?: number;
+      /** 平台每天上限（#3310）。 */
+      platformDailyCap?: number;
       minReliability?: number;
       /** 给 worker-1 下一条生效中的 Ban（#1963）。 */
       banned?: boolean;
@@ -1190,10 +1272,20 @@ describe("/worker/me/auto-grab 组件渲染", () => {
     if (overrides.minReliability !== undefined) {
       await setMinReliability(overrides.minReliability);
     }
-    if (overrides.storedEnabled !== undefined) {
+    if (overrides.storedEnabled !== undefined || overrides.storedDailyCap !== undefined) {
       await workerRouteState.repo!.saveAutoGrabRule(
-        ruleFor("worker-1", { enabled: overrides.storedEnabled }),
+        ruleFor("worker-1", {
+          ...(overrides.storedEnabled !== undefined
+            ? { enabled: overrides.storedEnabled }
+            : {}),
+          ...(overrides.storedDailyCap !== undefined
+            ? { dailyCap: overrides.storedDailyCap }
+            : {}),
+        }),
       );
+    }
+    if (overrides.platformDailyCap !== undefined) {
+      await setPlatformDailyCap(overrides.platformDailyCap);
     }
     if (overrides.banned) {
       await banWorker1();
@@ -1208,6 +1300,23 @@ describe("/worker/me/auto-grab 组件渲染", () => {
       saved: overrides.saved,
     });
   }
+
+  it("平台上限调严（库里规则 3、平台 2）：上限输入框显示生效值 2，帮助文字按 help 元素标注原设置 3（验收标准 3）", async () => {
+    const html = await renderWithLoader({
+      storedDailyCap: 3,
+      platformDailyCap: 2,
+    });
+
+    // 输入框初值是实际生效值（较小者），不是库里存的 3。
+    const capInputs = html.match(/<input[^>]*name="dailyCap"[^>]*>/g);
+    expect(capInputs).toHaveLength(1);
+    expect(capInputs![0]).toContain('value="2"');
+    // 帮助文字按 Field 的 help 元素断言（descriptionByLabel）：换成调严
+    // 标注，标注里带原设置 3 与平台上限 2。
+    expect(descriptionByLabel(html, "Daily auto-grab cap")).toBe(
+      "The platform limit is now 2; your previous setting of 3 now applies as 2.",
+    );
+  });
 
   it("默认值：上限 3、间隔 60、周一至五勾选、Service Area 选中、跟随模式选中且显示未设置提示、无字段错误（验收标准 1、3）", async () => {
     const html = await renderWithLoader();
@@ -1407,6 +1516,7 @@ describe("/worker/me/auto-grab 组件渲染", () => {
         minReliability: 60,
         serviceArea: { suburb: "Ōtāhuhu", radiusKm: 50 },
         weekly: [],
+        dailyCapClamped: null,
       });
 
       expect(descriptionByLabel(html, capLabel)).toBe(capHelp);
@@ -1439,6 +1549,7 @@ describe("/worker/me/auto-grab 组件渲染", () => {
       minReliability: 60,
       serviceArea: { suburb: "Ōtāhuhu", radiusKm: 50 },
       weekly: [],
+      dailyCapClamped: null,
     };
 
     const html = renderPage(
@@ -1635,7 +1746,8 @@ describe("/worker/me/auto-grab 组件渲染", () => {
     {
       lang: "en" as const,
       title: "Paused",
-      body: "Your account has been banned from grabbing new jobs.",
+      // #3307：与 Job 详情页 grabRejected.banned 同一套 paused 口径。
+      body: "You&#x27;ve been paused from grabbing new jobs.",
       newcomer: "your tier is Newcomer",
     },
     {
@@ -1684,7 +1796,7 @@ describe("/worker/me/auto-grab 组件渲染", () => {
     expect(pausedSection(html)).toBe("");
     expect(
       html.match(
-        /<p class="mt-1\.5 text-\[13px\] text-muted-foreground">Your account has been banned from grabbing new jobs\.<\/p>/g,
+        /<p class="mt-1\.5 text-\[13px\] text-muted-foreground">You&#x27;ve been paused from grabbing new jobs\.<\/p>/g,
       ),
     ).toHaveLength(1);
     expect(html).not.toContain("Newcomers cannot enable Auto-Grab yet");

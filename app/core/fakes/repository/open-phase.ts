@@ -10,6 +10,7 @@ import {
   type RequesterMark,
   type RequesterMarkKind,
 } from "../../ports/open-phase";
+import { isPlausibleUserId } from "../../ids";
 import { InMemoryOtpStore } from "./otp";
 
 /** 存取都复制 Date，调用方改手里的 Date 不动存储（写法同 copyOtpChallenge）。 */
@@ -150,6 +151,18 @@ export class InMemoryOpenPhaseStore
     workerId: string,
   ): Promise<RequesterMarkKind | undefined> {
     return this.requesterMarks.get(markKey(ownerId, workerId))?.kind;
+  }
+
+  async listRequesterMarksForWorker(
+    workerId: string,
+  ): Promise<Map<string, RequesterMarkKind>> {
+    // 形状不合法的 id 不查、返回空 Map（端口契约，同 PG 守卫）。
+    if (!isPlausibleUserId(workerId)) return new Map();
+    const marks = new Map<string, RequesterMarkKind>();
+    for (const mark of this.requesterMarks.values()) {
+      if (mark.workerId === workerId) marks.set(mark.ownerId, mark.kind);
+    }
+    return marks;
   }
 
   async listRequesterMarks(ownerId: string): Promise<RequesterMark[]> {

@@ -50,6 +50,10 @@ export default {
   "worker.autoGrab.field.dailyCap": "Daily auto-grab cap",
   "worker.autoGrab.field.dailyCapHelp":
     "At most this many auto-grabs per day; the platform limit is {cap}.",
+  // 平台上限调严后（库里规则的原设置高于平台值，#3310）：输入框按生效值
+  // 显示，帮助文字标注原设置。
+  "worker.autoGrab.field.dailyCapClamped":
+    "The platform limit is now {cap}; your previous setting of {saved} now applies as {cap}.",
   "worker.autoGrab.field.minIntervalMinutes":
     "Minimum interval between auto-grabs (minutes)",
   "worker.autoGrab.field.minIntervalHelp":
@@ -82,6 +86,9 @@ export default {
   "worker.autoGrab.error.startNotBeforeEnd":
     "The end time must be later than the start time.",
   "worker.autoGrab.error.negative": "The minimum price cannot be negative.",
+  // dailyCap 专用（0 与负整数同码）：写明下界 1 与平台上限（#3310）。
+  "worker.autoGrab.error.dailyCapOutOfRange":
+    "Daily limit must be a whole number from 1 to {cap}.",
   "worker.autoGrab.error.outOfRange": "This value is outside the allowed range.",
   "worker.autoGrab.error.notEligible":
     "Auto-Grab cannot be enabled while you are not eligible.",

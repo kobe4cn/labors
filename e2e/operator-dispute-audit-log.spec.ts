@@ -456,12 +456,14 @@ test("Dispute 详情页 6 个运营命令各写一条审计、被拒不写，审
     await expect(
       finance.getByRole("heading", { level: 1, name: "Audit log" }),
     ).toBeVisible();
+    // #3306 起对象列显缩短 id（UUID 前 8 位 + 「…」）：各行 assignment id
+    // 前 8 位不同，缩短后仍能区分；数据主体列只显名字，不拼 id。
     const rowsOfObject = (assignmentId: string) =>
       finance
         .getByRole("main")
         .getByRole("row")
-        .filter({ hasText: `assignment ${assignmentId}` });
-    const subjectOf = (name: string, id: string) => `${name} (${id})`;
+        .filter({ hasText: `assignment ${assignmentId.slice(0, 8)}…` });
+    const subjectOf = (name: string) => name;
     // 倒序：最新的在前。
     const rowsA = rowsOfObject(a);
     await expect(rowsA).toHaveCount(4);
@@ -469,8 +471,8 @@ test("Dispute 详情页 6 个运营命令各写一条审计、被拒不写，审
       /\S/,
       /Ops Finance 3238/,
       "Dispute verdict confirmed",
-      subjectOf(ACCOUNTS.workerA.displayName, ACCOUNTS.workerA.id),
-      `assignment ${a}`,
+      subjectOf(ACCOUNTS.workerA.displayName),
+      `assignment ${a.slice(0, 8)}…`,
       "Platform",
       "—",
     ]);
@@ -487,21 +489,21 @@ test("Dispute 详情页 6 个运营命令各写一条审计、被拒不写，审
       "Dispute verdict submitted",
     );
     await expect(rowsOfObject(b).getByRole("cell").nth(2)).toHaveText(
-      "Dispute verdict ordering rework",
+      "Dispute verdict: rework ordered",
     );
     const revokeRowC = rowsOfObject(c).nth(0);
     await expect(revokeRowC.getByRole("cell")).toHaveText([
       /\S/,
       /Ops General 3238/,
       "Bad-faith flag revoked",
-      subjectOf(ACCOUNTS.requester.displayName, ACCOUNTS.requester.id),
-      `assignment ${c}`,
+      subjectOf(ACCOUNTS.requester.displayName),
+      `assignment ${c.slice(0, 8)}…`,
       "Platform",
       REVOKE_REASON_PERSONAL,
     ]);
     const revokeRowD = rowsOfObject(d).nth(0);
     await expect(revokeRowD.getByRole("cell").nth(3)).toHaveText(
-      subjectOf("E2E Audit 3238 Org Ltd", organization.id),
+      subjectOf("E2E Audit 3238 Org Ltd"),
     );
     await expect(revokeRowD.getByRole("cell").nth(6)).toHaveText(
       REVOKE_REASON_ORG,
@@ -510,8 +512,8 @@ test("Dispute 详情页 6 个运营命令各写一条审计、被拒不写，审
       /\S/,
       /Ops General 3238/,
       "No-show appeal resolved",
-      subjectOf(ACCOUNTS.workerE.displayName, ACCOUNTS.workerE.id),
-      `assignment ${e}`,
+      subjectOf(ACCOUNTS.workerE.displayName),
+      `assignment ${e.slice(0, 8)}…`,
       "Platform",
       "—",
     ]);

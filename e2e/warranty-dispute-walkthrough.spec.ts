@@ -879,7 +879,7 @@ test.describe.serial("质保期 Dispute 走通检查（#2027）", () => {
     });
     const evidenceUrl = `/operator/disputes/warranty/${claim.id}`;
     const overCapNote =
-      "Amount exceeds the Job's remaining Guarantee of NZ$70.00. Reject it and resubmit.";
+      "Amount exceeds the Job's remaining Guarantee of NZ$70.00. Return it for resubmission.";
     const conflictNote =
       "This dispute has already been ruled on or resolved. Reload the page to see the current state.";
 
@@ -890,7 +890,7 @@ test.describe.serial("质保期 Dispute 走通检查（#2027）", () => {
       const rows = rowsOf(cardOf(page, "Ruling status"));
       const confirm = page.getByRole("button", { name: "Confirm ruling" });
       const reject = page.getByRole("button", {
-        name: "Reject and return for resubmission",
+        name: "Return for resubmission",
       });
 
       // 财务（非提交人）：确认与驳回两个按钮都在（待确认裁决旁）。
@@ -917,7 +917,7 @@ test.describe.serial("质保期 Dispute 走通检查（#2027）", () => {
           await login(otherPage, phone, evidenceUrl);
           await expect(
             otherPage.getByRole("button", {
-              name: "Reject and return for resubmission",
+              name: "Return for resubmission",
             }),
           ).toHaveCount(0);
           await expect(
@@ -956,6 +956,15 @@ test.describe.serial("质保期 Dispute 走通检查（#2027）", () => {
       await expect(page.getByTestId("warranty-verdict-form")).toBeVisible();
       await expect(confirm).toHaveCount(0);
       await expect(reject).toHaveCount(0);
+      // #3308 票面 Browser check：「Reject」只留给运营裁决选项（拒绝发单
+      // 方申请），财务按钮不再带它。
+      const verdictForm = page.getByTestId("warranty-verdict-form");
+      await expect(
+        verdictForm.getByRole("radio", { name: "Reject", exact: true }),
+      ).toBeVisible();
+      await expect(
+        page.getByRole("button", { name: /Reject/ }),
+      ).toHaveCount(0);
 
       // 原提交人（general 运营）按剩余额度重新提交（真实命令，写法照
       // #3185 2/2 的造数口径）。

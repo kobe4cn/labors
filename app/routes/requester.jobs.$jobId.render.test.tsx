@@ -440,6 +440,9 @@ type DetailActionData =
         | "rate"
         | "escalate";
     }
+  // 取消确认时阶段 / 价格已变的 409（#784 审查、#3200）：reason 区分
+  // 落败原因，价格变化用专用文案（#3324）。
+  | { conflict: true; intent: "cancelStale"; reason: "phase" | "price" }
   | {
       conflict: true;
       intent: "approveVariation" | "rejectVariation";
@@ -3519,6 +3522,53 @@ describe("/requester/jobs/:jobId 渲染：改价 / 取消（#394，en）", () =>
     expect(html).not.toContain("can no longer be accepted here");
   });
 
+  // 取消落败的 409（#3324）：reason=price 用价格专用文案，reason=phase
+  // 仍是原 stale 文案；en / zh 各一。按 role="alert" 元素断言（#1101）。
+  it.each([
+    {
+      label: "en",
+      reason: "price" as const,
+      lang: "en" as Lang,
+      text: "The price has changed, so the cancellation amounts may be different. Check the updated amounts and confirm again.",
+      other: "The job's status or price has changed since you opened this page",
+    },
+    {
+      label: "zh-CN",
+      reason: "price" as const,
+      lang: "zh-CN" as Lang,
+      text: "价格已变化，取消的金额可能不同。请查看更新后的金额再确认。",
+      other: "打开页面后工单的状态或价格有变化",
+    },
+    {
+      label: "en",
+      reason: "phase" as const,
+      lang: "en" as Lang,
+      text: "The job's status or price has changed since you opened this page, so the amounts may be different. Check the updated amounts and confirm again.",
+      other: "The price has changed, so the cancellation amounts",
+    },
+    {
+      label: "zh-CN",
+      reason: "phase" as const,
+      lang: "zh-CN" as Lang,
+      text: "打开页面后工单的状态或价格有变化，取消的金额可能不同。请查看更新后的金额再确认。",
+      other: "价格已变化",
+    },
+  ])(
+    "取消落败 reason=$reason（$label）：alert 用价格专用 / 原 stale 文案",
+    ({ reason, lang, text, other }) => {
+      const html = renderDetail(DETAIL, lang, {
+        conflict: true,
+        intent: "cancelStale",
+        reason,
+      });
+
+      // 页面先有 alert（目标存在且恰好一条），再断言它不含另一条文案。
+      expect(alertTexts(html)).toContain(text);
+      expect(alertTexts(html)).toHaveLength(1);
+      expect(alertTexts(html)[0]).not.toContain(other);
+    },
+  );
+
   it("改价的 400（priceUnchanged，输入未变）：字段错误回显", () => {
     const html = renderDetail(DETAIL, "en", {
       fieldErrors: { price: "priceUnchanged" },
@@ -4988,13 +5038,13 @@ describe("/requester/jobs/:jobId 渲染：Variation 退款卡（#3049，en）", 
 
     expect(rowTexts(variationRefundCardOf(html))).toEqual([
       "1 Jan 2027, 9:00 am",
-      "Additional amount",
+      "Variation amount",
       "Refund processing",
       "NZ$30.00",
-      "Additional Service Fee",
+      "Variation Service Fee",
       "Refund processing",
       "NZ$1.50",
-      "Additional payment fee",
+      "Variation payment fee",
       "Refund processing",
       "NZ$1.15",
       "Refund total",
@@ -5041,13 +5091,13 @@ describe("/requester/jobs/:jobId 渲染：Variation 退款卡（#3049，en）", 
     });
 
     const card = variationRefundCardOf(html);
-    expect(card).not.toContain("Additional payment fee");
+    expect(card).not.toContain("Variation payment fee");
     expect(rowTexts(card)).toEqual([
       "1 Jan 2027, 9:00 am",
-      "Additional amount",
+      "Variation amount",
       "Refund processing",
       "NZ$25.00",
-      "Additional Service Fee",
+      "Variation Service Fee",
       "Refund processing",
       "NZ$1.25",
       "Refund total",
@@ -5088,13 +5138,13 @@ describe("/requester/jobs/:jobId 渲染：Variation 退款卡（#3049，en）", 
 
     expect(rowTexts(variationRefundCardOf(html))).toEqual([
       "1 Jan 2027, 9:00 am",
-      "Additional amount",
+      "Variation amount",
       "Refunded",
       "NZ$30.00",
-      "Additional Service Fee",
+      "Variation Service Fee",
       "Refunded",
       "NZ$1.50",
-      "Additional payment fee",
+      "Variation payment fee",
       "Refunded",
       "NZ$1.15",
       "Refund total",
@@ -5131,12 +5181,12 @@ describe("/requester/jobs/:jobId 渲染：Variation 退款卡（#3049，en）", 
 
     expect(rowTexts(variationRefundCardOf(html))).toEqual([
       "1 Jan 2027, 9:00 am",
-      "Additional amount",
+      "Variation amount",
       "Refunded",
       "NZ$12.00",
       "Will not be refunded automatically",
       "NZ$18.00",
-      "Additional Service Fee",
+      "Variation Service Fee",
       "Refunded",
       "NZ$1.50",
       "Refund total",
@@ -5274,10 +5324,10 @@ describe("/requester/jobs/:jobId 渲染：Variation 退款卡（#3049，zh-CN）
     expect(cards, "Variation 退款卡没渲染").toHaveLength(1);
     expect(rowTexts(cards[0]!)).toEqual([
       "2027年1月1日 09:00",
-      "追加金额",
+      "Variation 金额",
       "已退",
       "NZ$30.00",
-      "追加的平台服务费",
+      "Variation 平台服务费",
       "退款处理中",
       "NZ$1.50",
       "退款合计",

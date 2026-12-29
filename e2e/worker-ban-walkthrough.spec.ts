@@ -87,8 +87,9 @@ const BANNED_NOTICE =
 const UNBANNED_NOTICE =
   "You can grab new jobs again. The platform has lifted the pause.";
 const BAN_BLOCK_TITLE = "Paused from grabbing new jobs";
-// Job 详情页被 Ban 时的通用文案（#1960 的设计：不带 Operator 写的理由）。
-const BAN_GRAB_TEXT = "Your account has been banned from grabbing new jobs.";
+// Job 详情页被 Ban 时的通用文案（#1960 的设计：不带 Operator 写的理由；
+// #3307 起与横幅同套 paused 口径，不再写 banned）。
+const BAN_GRAB_TEXT = "You've been paused from grabbing new jobs.";
 
 const WORKER_NAME = ACCOUNTS.worker.displayName;
 const WORKER2_NAME = ACCOUNTS.worker2.displayName;

@@ -1209,7 +1209,7 @@ describe("Disputes 门面（createDisputes，#423）", () => {
       label: "误判不成立",
     },
   ] as const)(
-    "resolveNoShowAppeal $label：Worker 恰好一条 noShowAppealResolved(overturned: $overturned)、没有别的通知，也没有 disputeResolved（验收标准 1、2）",
+    "resolveNoShowAppeal $label：Worker 恰好一条 noShowAppealResolved(overturned: $overturned)，也没有 disputeResolved（验收标准 1、2；Requester 一侧见下面两条）",
     async ({ verdict, overturned }) => {
       const ctx = await noShowCtx();
       const { disputes, notifier, job, assignmentId } = ctx;
@@ -1265,20 +1265,72 @@ describe("Disputes 门面（createDisputes，#423）", () => {
     ).toHaveLength(0);
   });
 
-  it("resolveNoShowAppeal 误判不成立：Requester 一侧一条都不收（验收标准 1）", async () => {
+  it("resolveNoShowAppeal 误判不成立：Requester 收件人各一条 noShowUpheldRequester，没有 noShowOverturnedRequester（#3312，CAN-031）", async () => {
     const ctx = await noShowCtx();
-    const { disputes, notifier, assignmentId } = ctx;
+    const { disputes, notifier, job, assignmentId } = ctx;
     await disputes.openNoShowAppeal("w1", assignmentId, {
       text: "I was there.",
       lang: "en",
     });
 
-    await disputes.resolveNoShowAppeal("operator-1", assignmentId, "noShowUpheld");
+    await disputes.resolveNoShowAppeal(
+      "operator-1",
+      assignmentId,
+      "noShowUpheld",
+    );
 
-    // Worker 的裁定通知之外没有任何别的收件人（Requester 不收）
+    // #3312：申诉不成立（No-show 维持）时发单方也要知道结果——每个
+    // Requester 收件人恰好一条专用 kind（不复用 Worker 的
+    // noShowAppealResolved：文案是第二人称、跳转是 Worker 页）。
+    const requesterEvents = notifier.items.filter(
+      (n) => n.event.kind === "noShowUpheldRequester",
+    );
+    expect(requesterEvents).toHaveLength(1);
+    expect(requesterEvents[0]?.userId).toBe("r1");
+    expect(requesterEvents[0]?.event).toEqual({
+      kind: "noShowUpheldRequester",
+      jobId: job.id,
+      assignmentId,
+    });
     expect(
-      notifier.items.filter((n) => n.userId !== "w1"),
+      notifier.items.filter((n) => n.event.kind === "noShowOverturnedRequester"),
     ).toHaveLength(0);
+    // Worker 的裁定通知之外没有其他收件人。
+    expect(
+      notifier.items.filter((n) => n.userId !== "w1" && n.userId !== "r1"),
+    ).toHaveLength(0);
+  });
+
+  it("resolveNoShowAppeal 误判不成立查 Requester 收件人失败：裁定照常生效，Worker 的通知仍在，只记一条日志（#3312）", async () => {
+    const ctx = await noShowCtx();
+    const { disputes, notifier, repo, assignmentId } = ctx;
+    await disputes.openNoShowAppeal("w1", assignmentId, {
+      text: "I was there.",
+      lang: "en",
+    });
+    vi.spyOn(repo, "getOrganization").mockRejectedValueOnce(
+      new TypeError("db down"),
+    );
+    const error = vi.spyOn(console, "error").mockImplementation(() => {});
+    try {
+      await disputes.resolveNoShowAppeal(
+        "operator-1",
+        assignmentId,
+        "noShowUpheld",
+      );
+
+      expect(
+        notifier.items.filter((n) => n.event.kind === "noShowAppealResolved"),
+      ).toHaveLength(1);
+      expect(
+        notifier.items.filter((n) => n.event.kind === "noShowUpheldRequester"),
+      ).toHaveLength(0);
+      expect(error.mock.calls).toEqual([
+        [`notification noShowUpheldRequester ${assignmentId}: TypeError`],
+      ]);
+    } finally {
+      error.mockRestore();
+    }
   });
 
   it("resolveNoShowAppeal 误判成立查 Requester 收件人失败：裁定照常生效，Worker 的通知仍在，只记一条日志（验收标准 1）", async () => {

@@ -250,7 +250,10 @@ function eventFromRow(row: NotificationRow): RowParse {
           }
         : { ok: false, reason: "badParams" };
     }
-    case "noShowOverturnedRequester": {
+    // 两个 Requester 一侧的裁定通知（#2732、#3312 的 noShowUpheldRequester）
+    // 同形同校验。
+    case "noShowOverturnedRequester":
+    case "noShowUpheldRequester": {
       // jobId 决定 Requester 点开后回哪个 Job 详情，缺了就没有可信的
       // 详情，按坏行跳过。
       const { jobId, assignmentId } = row.params;

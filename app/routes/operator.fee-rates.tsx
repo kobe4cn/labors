@@ -47,6 +47,7 @@ import {
   type FeeRateFormErrorCode,
 } from "../operator/fee-rate-form";
 import { loadUserNames } from "../operator/user-names";
+import { labelOrShortId } from "../operator/short-id";
 import { Alert } from "../ui/alert";
 import { Button } from "../ui/button";
 import { Card, CardHeader, CardTitle } from "../ui/card";
@@ -88,11 +89,12 @@ function viewRow(
     effectiveFrom: formatDateTime(row.effectiveFrom, lang),
     serviceFee: rateText(row.rates.serviceFee, lang),
     paymentFee: rateText(row.rates.paymentFee, lang),
-    // 迁移写入的初始行没有录入人（表示「系统」），不走批量取名。
+    // 迁移写入的初始行没有录入人（表示「系统」），不走批量取名。没设
+    // displayName 的录入人（名字回落成 id 本身）显缩短 id（#3306）。
     enteredBy:
       row.createdBy === undefined
         ? t(lang, "operator.feeRates.enteredBy.system")
-        : nameOf(row.createdBy),
+        : labelOrShortId(nameOf(row.createdBy), row.createdBy),
     enteredAt: formatDateTime(row.createdAt, lang),
     superseded: row.superseded,
   };

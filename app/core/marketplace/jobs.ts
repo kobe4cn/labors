@@ -1934,7 +1934,10 @@ export function createJobCommands(ctx: MarketplaceContext): JobCommands {
       // 条件），undefined 转成 concurrent state change（同
       // cancelNoShowJob 的口径）。
       const next = await repo.transitionAssignmentAndJobWithEntries(
-        active,
+        // 每轮重新放出的时刻落在被放出的这条 No-show Assignment 上
+        //（#3318）：一条 Assignment 至多被放出一次，事件记录一行一轮；
+        // 前置条件仍按读到的 active 快照（状态 + noShowAt 有值）。
+        { ...active, reopenedAt: now },
         preconditionOf("withdrawn", active),
         "open",
         [],

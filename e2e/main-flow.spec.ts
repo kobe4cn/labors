@@ -38,6 +38,7 @@ import type { Assignment, GeoFix } from "../app/core/ports";
 import { PostgresIdentityVerificationStore } from "../app/db/postgres-identity-verification-store";
 import { PostgresNotifier } from "../app/db/postgres-notifier";
 import { PostgresAuditLog } from "../app/db/postgres-audit-log";
+import { shortId } from "../app/operator/short-id";
 import { GUARANTEE_PAYOUT_MEMO_PREFIX } from "../app/core/guarantee-refund";
 import {
   formatCheckInOpensAt,
@@ -707,14 +708,15 @@ async function openAuditLogFromNav(page: Page): Promise<void> {
 }
 
 /** 审计记录页上对象为某张 Warranty Claim、动作为给定文案的行（#3239）。
- *  七列依次是 时间 / 操作人 / 动作 / 数据主体 / 对象 / 范围 / 理由。 */
+ *  七列依次是 时间 / 操作人 / 动作 / 数据主体 / 对象 / 范围 / 理由。对象
+ *  列显缩短 id（#3306），这里用 app 同一个 shortId 折算。 */
 function warrantyAuditRow(page: Page, claimId: string, actionLabel: string) {
   return page
     .getByRole("main")
     .getByRole("row")
     .filter({
       has: page.getByRole("cell", {
-        name: `warrantyClaim ${claimId}`,
+        name: `warrantyClaim ${shortId(claimId)}`,
         exact: true,
       }),
     })
@@ -3214,7 +3216,7 @@ test.describe.serial("主链路", () => {
       ).toBeVisible();
 
       await page.getByLabel("企业名称").fill("Test Org Ltd");
-      await page.getByLabel("NZBN").fill("9429041234567");
+      await page.getByLabel("NZBN").fill("9429041234569");
       await page.getByRole("button", { name: "注册", exact: true }).click();
       await expect(page).toHaveURL(/\/requester\/organizations$/);
       const row = page
@@ -3241,6 +3243,86 @@ test.describe.serial("主链路", () => {
       await expect(page).toHaveURL(/\/requester\/organizations\/new$/);
       expect(await repo.listOrganizationsForUser(registrant.id)).toHaveLength(1);
       await switchLang(page, "en", "/requester/organizations");
+    } finally {
+      await context.close();
+    }
+  });
+
+  // #3300：organizations_nzbn_unique 唯一约束。…3300 号的 Requester 先用
+  // 仓库建一家 NZBN 9429033000017 的组织，再进注册页用同一 NZBN 注册：留在
+  // 注册页、NZBN 字段报「该 NZBN 已被注册」/「This NZBN is already
+  // registered」并回显输入，组织数不变；再在页面里同时 POST 两次同一个新
+  // NZBN（9429033000025）：一次 302 回列表、一次 409，不冒 500，库里该用户
+  // 只多一家组织、列表里只有一行。
+  test("注册 Organization：NZBN 已被注册时回注册页报字段错误，并发两次同一 NZBN 只成功一次（#3300）", async ({
+    browser,
+  }) => {
+    const registrant = await repo.createUser({
+      phone: "+64210003300",
+      role: "requester",
+    });
+    await repo.createOrganizationWithAdmin(
+      { name: "NZBN Holder 3300 Ltd", nzbn: "9429033000017", createdAt: new Date() },
+      registrant.id,
+    );
+    const context = await browser.newContext({
+      baseURL: process.env.E2E_BASE_URL,
+    });
+    const page = await context.newPage();
+    try {
+      await login(page, "+64210003300", "/requester/organizations/new");
+      await switchLang(page, "zh-CN", "/requester/organizations/new");
+      await page.getByLabel("企业名称").fill("Duplicate 3300 Ltd");
+      await page.getByLabel("NZBN").fill("9429033000017");
+      const [taken] = await Promise.all([
+        page.waitForResponse(
+          (res) =>
+            res.request().method() === "POST" &&
+            new URL(res.url()).pathname.startsWith("/requester/organizations/new"),
+        ),
+        page.getByRole("button", { name: "注册", exact: true }).click(),
+      ]);
+      expect(taken.status()).toBe(409);
+      const nzbn = page.getByLabel("NZBN");
+      await expect(nzbn).toHaveAttribute("aria-invalid", "true");
+      await expect(nzbn).toHaveAccessibleDescription(/该 NZBN 已被注册/);
+      await expect(nzbn).toHaveValue("9429033000017");
+      await expect(page.getByLabel("企业名称")).toHaveValue("Duplicate 3300 Ltd");
+      await expect(page).toHaveURL(/\/requester\/organizations\/new$/);
+      expect(await repo.listOrganizationsForUser(registrant.id)).toHaveLength(1);
+
+      await switchLang(page, "en", "/requester/organizations/new");
+      await page.getByLabel("Organization name").fill("Duplicate 3300 Ltd");
+      await page.getByLabel("NZBN").fill("9429033000017");
+      await page.getByRole("button", { name: "Register", exact: true }).click();
+      await expect(page.getByLabel("NZBN")).toHaveAccessibleDescription(
+        /This NZBN is already registered/,
+      );
+      await expect(page).toHaveURL(/\/requester\/organizations\/new$/);
+
+      const statuses = await page.evaluate(async () => {
+        const send = () => {
+          const body = new FormData();
+          body.set("name", "Concurrent 3300 Ltd");
+          body.set("nzbn", "9429033000025");
+          return fetch("/requester/organizations/new", {
+            method: "POST",
+            body,
+            redirect: "manual",
+          }).then((res) => (res.type === "opaqueredirect" ? "redirect" : String(res.status)));
+        };
+        return Promise.all([send(), send()]);
+      });
+      expect([...statuses].sort()).toEqual(["409", "redirect"]);
+      const after = await repo.listOrganizationsForUser(registrant.id);
+      expect(after.map((org) => org.name).sort()).toEqual([
+        "Concurrent 3300 Ltd",
+        "NZBN Holder 3300 Ltd",
+      ]);
+      await page.goto("/requester/organizations");
+      await expect(
+        page.locator("[data-organization-row]").filter({ hasText: "Concurrent 3300 Ltd" }),
+      ).toHaveCount(1);
     } finally {
       await context.close();
     }
@@ -4200,6 +4282,11 @@ test.describe.serial("主链路", () => {
   // 改价输入框随重读同步到新价（#3200 浏览器验收 ⚠️）：标签页 A 自己
   // 改过价（输入框里是手输的值），标签页 B 再降价后，A 取消拿到 409
   // 重读，输入框跟着价格卡显示 80.00，不再停在 A 早先手输的 100。
+  // 价格变化导致取消落败的专用提示（#3324），中英文各一条。
+  const PRICE_STALE_EN =
+    "The price has changed, so the cancellation amounts may be different. Check the updated amounts and confirm again.";
+  const PRICE_STALE_ZH =
+    "价格已变化，取消的金额可能不同。请查看更新后的金额再确认。";
   test("详情页：标签页 A 改过价后被别处降价，409 重读后改价输入框显示新价（#3200）", async () => {
     const page = requesterPage!;
     const job = await publishE2eJob("requester-1", "E2E price input resync job");
@@ -4226,17 +4313,49 @@ test.describe.serial("主链路", () => {
     ).toContainText("NZ$80.00");
     await pageB.close();
 
-    // A 按旧价确认 → 409 重读：价格卡与改价输入框都是 80.00。
+    // A 按旧价确认 → 409 重读：价格卡与改价输入框都是 80.00。阶段没变、
+    // 只有价格变了，提示用价格专用文案（#3324），不是泛指的 stale。
     await dialog.getByRole("button", { name: "Cancel job" }).click();
-    await expect(page.getByText("status or price has changed")).toBeVisible();
+    await expect(page.getByRole("alert")).toHaveText(PRICE_STALE_EN);
     await expect(priceCard).toContainText("NZ$80.00");
     await expect(page.getByLabel("New job price")).toHaveValue("80.00");
+
+    // 中文界面重复一遍（#3324 Browser check）：A 打开取消确认框（按
+    // 80.00），B 降到 60，A 按旧价确认 → 中文价格专用文案。用完切回 en。
+    const detailUrl = `/requester/jobs/${job.id}`;
+    try {
+      await switchLang(page, "zh-CN", detailUrl);
+      await expect(
+        page.getByRole("button", { name: "取消工单", exact: true }),
+      ).toBeVisible({ timeout: 60_000 });
+      await page.getByRole("button", { name: "取消工单", exact: true }).click();
+      const zhDialog = page.getByRole("dialog");
+      await expect(zhDialog).toContainText("NZ$80.00");
+      const zhPageB = await page.context().newPage();
+      await zhPageB.goto(detailUrl);
+      await zhPageB.getByLabel("新的工单价格").fill("60");
+      await zhPageB.getByRole("button", { name: "更新价格" }).click();
+      await expect(
+        zhPageB.getByText("工单价格", { exact: true }).first().locator(".."),
+      ).toContainText("NZ$60.00");
+      await zhPageB.close();
+      await zhDialog.getByRole("button", { name: "取消工单" }).click();
+      await expect(page.getByRole("alert")).toHaveText(PRICE_STALE_ZH);
+      await expect(
+        page.getByText("工单价格", { exact: true }).first().locator(".."),
+      ).toContainText("NZ$60.00");
+    } finally {
+      await switchLang(page, "en", detailUrl);
+      await expect(
+        page.getByRole("button", { name: "Cancel job", exact: true }),
+      ).toBeVisible({ timeout: 60_000 });
+    }
   });
 
   // 先降价、后到的取消按确认价判 stale（#3200）：确认框按页面加载时的
   // 120.00 显示退款金额，另一个标签页把价格降到 80.00 后再确认，action
-  // 比对 cancelPrice 与当前价不一致 → 409 重读，提示泛指「状态或价格
-  // 有变化」；重读后按 80.00 确认才取消成功、按 80.00 退款。
+  // 比对 cancelPrice 与当前价不一致 → 409 重读，提示用价格专用文案
+  //（#3324）；重读后按 80.00 确认才取消成功、按 80.00 退款。
   test("详情页：降价与取消先后执行，取消按新价重读（#3200）", async () => {
     const page = requesterPage!;
     const job = await publishE2eJob("requester-1", "E2E stale cancel job");
@@ -4259,11 +4378,9 @@ test.describe.serial("主链路", () => {
     ).toContainText("NZ$80.00");
 
     // 标签页 A 按旧价 120.00 确认：409 重读，Job 仍 open、价格 80.00，
-    // 页面出现泛指「状态或价格有变化」的重读提示。
+    // 页面出现价格专用的重读提示（#3324：阶段没变、只有价格变了）。
     await dialog.getByRole("button", { name: "Cancel job" }).click();
-    await expect(
-      page.getByText("status or price has changed"),
-    ).toBeVisible();
+    await expect(page.getByRole("alert")).toHaveText(PRICE_STALE_EN);
     // Requester 视角 open 的徽章文案（#159），不是 common.status.open。
     await expectJobStatus(page, job.id, "Waiting for a worker");
     await expect(
@@ -10753,18 +10870,20 @@ test.describe.serial("主链路", () => {
     }
   });
 
-  // No-show 申诉裁定的两个专用通知（#2732，浏览器验收沉淀）：Worker 的
+  // No-show 申诉裁定的专用通知（#2732、#3312，浏览器验收沉淀）：Worker 的
   // noShowAppealResolved 按 overturned 分「申诉成立」「No-show 维持」两条
   // 文案，点开 302 到 Assignment 详情；Requester 的
-  // noShowOverturnedRequester 一条文案，点开到 Job 详情。en / zh-CN 都
-  // 按整段文案断言，不复用 disputeResolved。真正发出在 #2733，这里直插
-  // 未读行，用例结束删掉，不影响后面步骤的通知条数。
-  test("No-show 申诉裁定通知：Worker 成立 / 维持与 Requester 撤销的 en / zh-CN 文案，点开跳 Assignment / Job 详情（#2732）", async () => {
+  // noShowOverturnedRequester（撤销）与 noShowUpheldRequester（维持，#3312）
+  // 各一条文案，点开都到 Job 详情。en / zh-CN 都按整段文案断言，不复用
+  // disputeResolved。真正发出在 #2733，这里直插未读行，用例结束删掉，
+  // 不影响后面步骤的通知条数。
+  test("No-show 申诉裁定通知：Worker 成立 / 维持与 Requester 撤销 / 维持的 en / zh-CN 文案，点开跳 Assignment / Job 详情（#2732、#3312）", async () => {
     const worker = workerPage!;
     const requester = requesterPage!;
     const overturnedId = crypto.randomUUID();
     const upheldId = crypto.randomUUID();
     const requesterNoticeId = crypto.randomUUID();
+    const requesterUpheldId = crypto.randomUUID();
     const overturned = {
       en: `Your No-show appeal for job "${jobTitle}" was accepted; the deducted Reliability has been restored.`,
       zh: `你的 No-show 申诉成立，扣掉的 Reliability 已恢复（工单「${jobTitle}」）。`,
@@ -10777,18 +10896,25 @@ test.describe.serial("主链路", () => {
       en: `The Worker's No-show for job "${jobTitle}" has been overturned; the refund is not affected.`,
       zh: `该工人的 No-show 已撤销，退款不受影响（工单「${jobTitle}」）。`,
     };
+    const requesterUpheldText = {
+      en: `The Worker's No-show appeal was not upheld; the No-show stands (job "${jobTitle}").`,
+      zh: `该工人的 No-show 申诉未成立，No-show 维持（工单「${jobTitle}」）。`,
+    };
     try {
       await pool.query(
         `insert into notifications (id, user_id, kind, params, created_at)
          values ($1, 'worker-1', 'noShowAppealResolved', $2::jsonb, now()),
                 ($3, 'worker-1', 'noShowAppealResolved', $4::jsonb, now()),
-                ($5, 'requester-1', 'noShowOverturnedRequester', $6::jsonb, now())`,
+                ($5, 'requester-1', 'noShowOverturnedRequester', $6::jsonb, now()),
+                ($7, 'requester-1', 'noShowUpheldRequester', $8::jsonb, now())`,
         [
           overturnedId,
           JSON.stringify({ jobId, assignmentId, overturned: true }),
           upheldId,
           JSON.stringify({ jobId, assignmentId, overturned: false }),
           requesterNoticeId,
+          JSON.stringify({ jobId, assignmentId }),
+          requesterUpheldId,
           JSON.stringify({ jobId, assignmentId }),
         ],
       );
@@ -10813,31 +10939,40 @@ test.describe.serial("主链路", () => {
         await expect(worker).toHaveURL(`/worker/assignments/${assignmentId}`);
       }
 
-      // Requester：一条撤销文案，点开到 Job 详情。
+      // Requester：撤销 / 维持两条文案，点开都到 Job 详情。
       await requester.goto("/requester/notifications");
       await expect(
         requester.getByText(requesterText.en, { exact: true }),
+      ).toHaveCount(1);
+      await expect(
+        requester.getByText(requesterUpheldText.en, { exact: true }),
       ).toHaveCount(1);
       await switchLang(requester, "zh-CN", "/requester/notifications");
       await expect(
         requester.getByText(requesterText.zh, { exact: true }),
       ).toHaveCount(1);
+      await expect(
+        requester.getByText(requesterUpheldText.zh, { exact: true }),
+      ).toHaveCount(1);
       await switchLang(requester, "en", "/requester/notifications");
-      await requester
-        .locator("main li")
-        .filter({ hasText: requesterText.en })
-        .getByRole("button")
-        .click();
-      await expect(requester).toHaveURL(`/requester/jobs/${jobId}`);
+      for (const text of [requesterText.en, requesterUpheldText.en]) {
+        await requester.goto("/requester/notifications");
+        await requester
+          .locator("main li")
+          .filter({ hasText: text })
+          .getByRole("button")
+          .click();
+        await expect(requester).toHaveURL(`/requester/jobs/${jobId}`);
+      }
 
       const read = await pool.query<{ id: string }>(
         `select id from notifications where id = any($1) and read_at is not null`,
-        [[overturnedId, upheldId, requesterNoticeId]],
+        [[overturnedId, upheldId, requesterNoticeId, requesterUpheldId]],
       );
-      expect(read.rows).toHaveLength(3);
+      expect(read.rows).toHaveLength(4);
     } finally {
       await pool.query(`delete from notifications where id = any($1)`, [
-        [overturnedId, upheldId, requesterNoticeId],
+        [overturnedId, upheldId, requesterNoticeId, requesterUpheldId],
       ]);
     }
   });
@@ -11922,8 +12057,8 @@ test.describe.serial("主链路", () => {
   // cleaning：只读「Follows global rate: 5% + NZ$0.00」、区块里没有费率
   // 输入框；#3045 起往表单里塞任何一个费率字段提交一律 403、不写库，不带
   // 费率字段正常提交 302 照常保存（服务端拦截，不只靠前端隐藏）。
-  // 财务（现建的专用号）看到单选、默认「跟随全局」且没有输入框；选「单独
-  // 设置」填 31 被挡在字段上不写库，填 6 / 0 保存读回单独设置 600/0；改回
+  // 财务（现建的专用号）看到单选、默认「跟随全局」且没有输入框；选「自
+  // 定义」填 31 被挡在字段上不写库，填 6 / 0 保存读回单独设置 600/0；改回
   // 「跟随全局」保存读回跟随全局。支付手续费（#3045）：跟随全局 → 自定义
   // 3 / 0.50 → 关闭，各自读回，平台服务费不受影响；普通运营看关闭的只读
   // 文案；最后改回跟随全局。开场与 finally 都把 Carpet cleaning
@@ -12020,19 +12155,32 @@ test.describe.serial("主链路", () => {
       const followGlobal = finance.locator(
         'input[name="feeMode"][value="global"]',
       );
-      const setSeparately = finance.getByRole("radio", {
-        name: "Set separately",
-      });
+      const feeCustom = finance.locator(
+        'input[name="feeMode"][value="custom"]',
+      );
       await expect(followGlobal).toBeChecked();
-      await expect(setSeparately).not.toBeChecked();
+      await expect(feeCustom).not.toBeChecked();
       await expect(finance.locator('input[name="feePercent"]')).toHaveCount(0);
       await expect(finance.locator('input[name="feeFixed"]')).toHaveCount(0);
       await expect(
         finance.getByText("Current global rate: 5% + NZ$0.00", { exact: true }),
       ).toBeVisible();
+      // #3308 票面 Browser check：平台服务费与支付手续费两组的自定义选项
+      // 同叫「Custom」，页面上没有「Set separately」。
+      const customRadios = finance.getByRole("radio", {
+        name: "Custom",
+        exact: true,
+      });
+      await expect(customRadios).toHaveCount(2);
+      await expect(customRadios.nth(0)).toHaveAttribute("name", "feeMode");
+      await expect(customRadios.nth(1)).toHaveAttribute(
+        "name",
+        "paymentFeeMode",
+      );
+      await expect(finance.getByText("Set separately")).toHaveCount(0);
 
-      // 选「单独设置」填 31%：留在编辑页、比例字段报错，不写库。
-      await setSeparately.check();
+      // 选「自定义」填 31%：留在编辑页、比例字段报错，不写库。
+      await feeCustom.check();
       const feePercent = finance.getByLabel("Service Fee (%)");
       const feeFixed = finance.getByLabel("Service Fee (fixed)");
       await feePercent.fill("31");
@@ -12044,7 +12192,7 @@ test.describe.serial("主链路", () => {
         true,
       );
 
-      // 3. 改填 6 / 0 保存：读回单独设置 600/0，重进页面选中「单独设置」、
+      // 3. 改填 6 / 0 保存：读回单独设置 600/0，重进页面选中「自定义」、
       //    比例 6、固定额 0.00。
       await feePercent.fill("6");
       await finance.getByRole("button", { name: "Save changes" }).click();
@@ -12053,7 +12201,7 @@ test.describe.serial("主链路", () => {
       expect(custom?.feeFollowsGlobal).not.toBe(true);
       expect(custom?.serviceFeeRate).toEqual({ bps: 600, fixed: 0 });
       await finance.goto(editUrl);
-      await expect(setSeparately).toBeChecked();
+      await expect(feeCustom).toBeChecked();
       await expect(feePercent).toHaveValue("6");
       await expect(feeFixed).toHaveValue("0.00");
 
@@ -12073,7 +12221,11 @@ test.describe.serial("主链路", () => {
       const paymentFeeGlobal = finance.locator(
         'input[name="paymentFeeMode"][value="global"]',
       );
-      const paymentFeeCustom = finance.getByRole("radio", { name: "Custom" });
+      // #3308 起编辑页两个区块的选项文字都叫「Custom」，按 name / value
+      // 取支付手续费这一组。
+      const paymentFeeCustom = finance.locator(
+        'input[name="paymentFeeMode"][value="custom"]',
+      );
       const paymentFeeOff = finance.getByRole("radio", {
         name: "Don't charge (covered by the platform)",
       });
@@ -14405,9 +14557,9 @@ test.describe.serial("主链路", () => {
     const cardRow = (label: string) =>
       card.getByText(label, { exact: true }).locator("..");
     for (const [label, amount] of [
-      ["Additional amount", "NZ$30.00"],
-      ["Additional Service Fee", "NZ$1.50"],
-      ["Additional payment fee", "NZ$1.15"],
+      ["Variation amount", "NZ$30.00"],
+      ["Variation Service Fee", "NZ$1.50"],
+      ["Variation payment fee", "NZ$1.15"],
     ] as const) {
       await expect(cardRow(label)).toContainText("Refund processing");
       await expect(cardRow(label)).toContainText(amount);
@@ -14418,9 +14570,9 @@ test.describe.serial("主链路", () => {
     await advanceRefunds();
     await requester.reload();
     for (const [label, amount] of [
-      ["Additional amount", "NZ$30.00"],
-      ["Additional Service Fee", "NZ$1.50"],
-      ["Additional payment fee", "NZ$1.15"],
+      ["Variation amount", "NZ$30.00"],
+      ["Variation Service Fee", "NZ$1.50"],
+      ["Variation payment fee", "NZ$1.15"],
     ] as const) {
       await expect(cardRow(label)).toContainText("Refunded");
       await expect(cardRow(label)).not.toContainText("Refund processing");
@@ -14458,7 +14610,7 @@ test.describe.serial("主链路", () => {
       });
       await expect(zhHeading).toHaveCount(1);
       const zhCard = zhHeading.locator("..");
-      for (const label of ["追加金额", "追加的平台服务费", "追加支付手续费"]) {
+      for (const label of ["Variation 金额", "Variation 平台服务费", "Variation 支付手续费"]) {
         await expect(
           zhCard.getByText(label, { exact: true }).locator(".."),
         ).toContainText("已退");
@@ -15142,13 +15294,13 @@ test.describe.serial("主链路", () => {
 
   // #2937（票面 Browser check 2–3，验收 2，ADR 0033 第 7 条）：新建
   // Category 的 Service Fee 只许财务设。财务（现建的专用号）打开新建页：
-  // 单选「跟随全局 / 单独设置」默认「跟随全局」、没有费率输入框；选「单独
-  // 设置」才出现两个框，填 6 / 0 建类目，读回单独设置 600/0，编辑页选中
-  // 「单独设置」、比例 6、固定额 0.00。再按默认「跟随全局」建一个（不填
+  // 单选「跟随全局 / 自定义」（#3308 起统一叫法）默认「跟随全局」、没有费
+  // 率输入框；选「自定义」才出现两个框，填 6 / 0 建类目，读回单独设置
+  // 600/0，编辑页选中「自定义」、比例 6、固定额 0.00。再按默认「跟随全局」建一个（不填
   // 费率），读回跟随全局、费率用全局当前值 500/0 占位。普通运营的新建
   // 部分（只读、一律跟随全局）在上面 #365 用例里。key 带 Date.now 后缀，
   // finally 停用两个新类目（不留在发布页下拉里，同 #365）。
-  test("Operator 新增 Category 费率：财务可选单独设置 / 跟随全局（#2937）", async ({
+  test("Operator 新增 Category 费率：财务可选自定义 / 跟随全局（#2937）", async ({
     browser,
   }) => {
     const suffix = Date.now().toString(36);
@@ -15177,19 +15329,19 @@ test.describe.serial("主链路", () => {
       const followGlobal = finance.locator(
         'input[name="feeMode"][value="global"]',
       );
-      const setSeparately = finance.getByRole("radio", {
-        name: "Set separately",
-      });
+      const feeCustom = finance.locator(
+        'input[name="feeMode"][value="custom"]',
+      );
       await expect(followGlobal).toBeChecked();
-      await expect(setSeparately).not.toBeChecked();
+      await expect(feeCustom).not.toBeChecked();
       await expect(
         finance.getByText("Current global rate: 5% + NZ$0.00", { exact: true }),
       ).toBeVisible();
       await expect(finance.locator('input[name="feePercent"]')).toHaveCount(0);
       await expect(finance.locator('input[name="feeFixed"]')).toHaveCount(0);
 
-      // 2. 选「单独设置」出现两个框，填 6 / 0 与其余必填字段提交。
-      await setSeparately.check();
+      // 2. 选「自定义」出现两个框，填 6 / 0 与其余必填字段提交。
+      await feeCustom.check();
       const feePercent = finance.getByLabel("Service Fee (%)");
       const feeFixed = finance.getByLabel("Service Fee (fixed)");
       await expect(feePercent).toBeVisible();
@@ -15207,9 +15359,9 @@ test.describe.serial("主链路", () => {
       expect(custom?.feeFollowsGlobal).not.toBe(true);
       expect(custom?.serviceFeeRate).toEqual({ bps: 600, fixed: 0 });
 
-      // 编辑页：选中「单独设置」，比例 6、固定额 0.00。
+      // 编辑页：选中「自定义」，比例 6、固定额 0.00。
       await finance.goto(`/operator/categories/${customId}`);
-      await expect(setSeparately).toBeChecked();
+      await expect(feeCustom).toBeChecked();
       await expect(feePercent).toHaveValue("6");
       await expect(feeFixed).toHaveValue("0.00");
 
@@ -17620,7 +17772,7 @@ test.describe.serial("主链路", () => {
     const org = await repo.createOrganizationWithAdmin(
       {
         name: "E2E Identity Verification Org Ltd",
-        nzbn: "9429035681278",
+        nzbn: "9429039990012",
         createdAt: new Date(),
       },
       orgAdmin.id,
@@ -19585,11 +19737,13 @@ test.describe.serial("主链路", () => {
       await expect.poll(auditLogCount).toBe(before + 1);
 
       await openAuditLogFromNav(page);
+      // 对象列显缩短 id（UUID 前 8 位 + 「…」，#3306）。
+      const objectText = `job ${job.id.slice(0, 8)}…`;
       const auditRow = page
         .getByRole("main")
         .getByRole("row")
         .filter({
-          has: page.getByRole("cell", { name: `job ${job.id}`, exact: true }),
+          has: page.getByRole("cell", { name: objectText, exact: true }),
         })
         .filter({
           has: page.getByRole("cell", {
@@ -19604,7 +19758,7 @@ test.describe.serial("主链路", () => {
         "Operator 1",
         "Gateway refund voided",
         expectedSubject,
-        `job ${job.id}`,
+        objectText,
         "Platform",
         reason,
       ]);
@@ -19617,7 +19771,7 @@ test.describe.serial("主链路", () => {
     await cancelE2eJob("requester-1", personalJob.id);
     await voidAndCheckAudit(
       personalJob,
-      "Requester 1 (requester-1)",
+      "Requester 1",
       "Card closed, redispatch (e2e-3270 personal)",
     );
 
@@ -19634,7 +19788,7 @@ test.describe.serial("主链路", () => {
     await cancelE2eJob(organization.id, orgJob.id);
     await voidAndCheckAudit(
       orgJob,
-      `${orgName} (${organization.id})`,
+      orgName,
       "Card closed, redispatch (e2e-3270 organization)",
     );
   });
@@ -21452,6 +21606,18 @@ test.describe.serial("主链路", () => {
     await page.reload();
     await expect(quietStart).toHaveValue("22:00");
 
+    // #3310：每日上限填 -1 保存：字段下出现越界提示（不再是通用格式错误），
+    // 输入框标 aria-invalid 并经 aria-describedby 关联错误；不写库——刷新后
+    // 仍是 5。
+    await dailyLimit.fill("-1");
+    await smsSave.click();
+    await expect(dailyLimit).toHaveAttribute("aria-invalid", "true");
+    await expect(dailyLimit).toHaveAccessibleDescription(
+      "The daily limit must be a whole number from 0 to 50.",
+    );
+    await page.reload();
+    await expect(dailyLimit).toHaveValue("5");
+
     // 在资料卡片里改半径并保存：短信偏好不受影响（两张表单互不覆盖）。
     const radius = page.getByLabel("Service radius (km)");
     await radius.fill("30");
@@ -21592,6 +21758,35 @@ test.describe.serial("主链路", () => {
     // 不写库：重新打开仍是平台默认的每天上限。
     await page.goto("/worker/me/auto-grab");
     await expect(dailyCap).toHaveValue(String(config.dailyCap));
+
+    // 4.（#3310）每天上限填 -1：字段下报「1 到平台上限」的越界提示。
+    await dailyCap.fill("-1");
+    await save.click();
+    await expect(dailyCap).toHaveAttribute("aria-invalid", "true");
+    await expect(dailyCap).toHaveAccessibleDescription(
+      new RegExp(
+        `Daily limit must be a whole number from 1 to ${config.dailyCap}\\.`,
+      ),
+    );
+
+    // 5.（#3310）库里规则的上限等于平台上限时，平台上限调低 1（Operator
+    // 改配置页由 operator-auto-grab-config.spec.ts 覆盖，这里直接写库）：
+    // 输入框显示实际生效值，帮助文字标注原设置。auto_grab_config 不进
+    // truncateAll，finally 写回。
+    expect((await repo.getAutoGrabRule("worker-1"))?.dailyCap).toBe(
+      config.dailyCap,
+    );
+    const lowered = config.dailyCap - 1;
+    try {
+      await repo.saveAutoGrabConfig({ ...config, dailyCap: lowered });
+      await page.goto("/worker/me/auto-grab");
+      await expect(dailyCap).toHaveValue(String(lowered));
+      await expect(dailyCap).toHaveAccessibleDescription(
+        `The platform limit is now ${lowered}; your previous setting of ${config.dailyCap} now applies as ${lowered}.`,
+      );
+    } finally {
+      await repo.saveAutoGrabConfig(config);
+    }
   });
 
   // #1963（票面 Browser check）：被 Ban 期间 Auto-Grab Rule 显示「已暂停」。
@@ -21653,7 +21848,7 @@ test.describe.serial("主链路", () => {
       await expect(paused.getByText("Paused", { exact: true })).toBeVisible();
       await expect(
         paused.getByText(
-          "Your account has been banned from grabbing new jobs.",
+          "You've been paused from grabbing new jobs.",
           { exact: true },
         ),
       ).toBeVisible();
@@ -21933,10 +22128,9 @@ test.describe.serial("主链路", () => {
     await expect(accountNumber).toHaveValue("");
     expect(await page.content()).not.toContain("7654367");
 
-    // 位数不对：字段下出现格式错误，掩码不变，不写库。刷新后户名框是空
-    // 的（已存的户名只显示在上方的「已保存」里，不回填），要先重新填。
-    await expect(accountName).toHaveValue("");
-    await accountName.fill("Test Worker");
+    // 位数不对：字段下出现格式错误，掩码不变，不写库。刷新后户名框预填
+    // 已存的户名（#3310：改账号不用重填户名），账号框仍为空。
+    await expect(accountName).toHaveValue("Test Worker");
     await accountNumber.fill("12-3456-765");
     await bankSave.click();
     await expect(
@@ -21952,8 +22146,8 @@ test.describe.serial("主链路", () => {
     await page.reload();
     await expect(mask).toHaveCount(1);
 
-    // 换一个账号保存：覆盖旧的（2 位后缀规范成 3 位）。
-    await accountName.fill("Test Worker");
+    // 换一个账号保存：户名沿用预填值，覆盖旧的（2 位后缀规范成 3 位）。
+    await expect(accountName).toHaveValue("Test Worker");
     await accountNumber.fill("06-0901-1234567-02");
     await bankSave.click();
     await expect(
@@ -23622,6 +23816,14 @@ test.describe.serial("主链路", () => {
       if (page.url().includes("/login")) {
         await login(page, WORKER2_PHONE, "/worker/jobs");
       }
+      // #3307 Browser check：Jobs 横幅标题用 paused 口径，横幅里不出现
+      // banned（本用例 Job 标题自带 banned 字样，只断言横幅区块）。
+      await expect(
+        page.locator("#ban").getByText("Paused from grabbing new jobs", {
+          exact: true,
+        }),
+      ).toBeVisible();
+      await expect(page.locator("#ban")).not.toContainText(/banned/i);
       // 抢单页分页后（#3089）共用库里的单可能超过一页：逐页找到本单所在页。
       const card = await gotoOpenJobCard(page, job.id);
       await expect(card).toHaveCount(1);
@@ -23632,9 +23834,11 @@ test.describe.serial("主链路", () => {
       // 没有可提交的表单，缺 Credential 的文案不出现（只显示一个原因）。
       // Grab 表单以 expectedPrice 隐藏域为标记（页头还有 /lang、/logout
       // 的表单，不能按 form 总数断言）。
-      const enText = "Your account has been banned from grabbing new jobs.";
+      const enText = "You've been paused from grabbing new jobs.";
       await expect(page.getByRole("alert")).toHaveCount(1);
       await expect(page.getByRole("alert")).toHaveText(enText);
+      // #3307：详情提示与横幅同一套 paused 口径，不出现 banned。
+      await expect(page.getByRole("alert")).not.toContainText(/banned/i);
       const grabButton = page.getByRole("button", { name: "Grab this job" });
       await expect(grabButton).toBeDisabled();
       await expect(
@@ -23888,11 +24092,17 @@ test.describe.serial("主链路", () => {
     await expect(page.getByText(oldSuspendedText)).toHaveCount(0);
     await expect(grabButton).toBeDisabled();
     // #3061（#3031 部分 1）：409 的原因与事先评估相同——原受限提示上方多
-    // 一行「Grab not accepted:」纯文本（不是 alert，alert 仍恰一条），原因
-    // 文字全页只出现一次。
-    const submittedLine = page.getByText("Grab not accepted:", { exact: true });
+    // 一行「Grab not accepted. See the reason below.」纯文本（#3307 改为
+    // 完整句子，不以冒号结尾；不是 alert，alert 仍恰一条），原因文字全页
+    // 只出现一次。
+    const submittedLine = page.getByText(
+      "Grab not accepted. See the reason below.",
+      { exact: true },
+    );
     await expect(submittedLine).toHaveCount(1);
     await expect(submittedLine).toBeVisible();
+    // #3307 Browser check：页面上没有以冒号结尾的提示行（中英文冒号）。
+    await expect(page.locator("p").filter({ hasText: /[:：]\s*$/ })).toHaveCount(0);
     const lineBox = (await submittedLine.boundingBox())!;
     const alertBox = (await alert.boundingBox())!;
     expect(lineBox.y).toBeLessThan(alertBox.y);
@@ -26647,17 +26857,19 @@ test.describe.serial("主链路", () => {
     ]) {
       const auditRow = warrantyAuditRow(page, claimId, actionLabel);
       await expect(auditRow).toBeVisible();
+      // 数据主体只显名字、对象列显缩短 id（#3306）；原 Worker（无显示名）
+      // 的缩短 id 不出现在行里。
       await expect(auditRow.getByRole("cell")).toHaveText([
         /\S/,
         "Operator 1",
         actionLabel,
-        "Worker 2 (worker-2)",
-        `warrantyClaim ${claimId}`,
+        "Worker 2",
+        `warrantyClaim ${shortId(claimId)}`,
         "Platform",
         "—",
       ]);
       await expect(
-        auditRow.getByRole("cell", { name: new RegExp(claimWorker.id) }),
+        auditRow.getByRole("cell", { name: new RegExp(shortId(claimWorker.id)) }),
       ).toHaveCount(0);
     }
   });
@@ -28006,11 +28218,11 @@ test.describe.serial("主链路", () => {
       .toBe("guaranteed");
 
     // 4. #3239：财务从导航进「Audit log」页，这张 Claim 有提交、确认各一行：
-    //    操作人分别是 general 运营与 operator-1，数据主体是原 Worker
-    //   （claim.workerId，没有显示名时显示 id），对象 warrantyClaim <claimId>，
-    //    范围 Platform，理由 —。
+    //    操作人分别是 general 运营与 operator-1（没显示名的账号显缩短 id，
+    //    #3306），数据主体是原 Worker（没有显示名时显缩短 id），对象
+    //    warrantyClaim <缩短 id>，范围 Platform，理由 —。
     await openAuditLogFromNav(operator);
-    const originalWorker = claimWorker.id; // 没有显示名时只显示 id（#3246 起名字等于 id 不重复括注）
+    const originalWorker = shortId(claimWorker.id); // 没有显示名时显缩短 id（#3306）
     const submittedRow = warrantyAuditRow(
       operator,
       claim.id,
@@ -28019,10 +28231,10 @@ test.describe.serial("主链路", () => {
     await expect(submittedRow).toBeVisible();
     await expect(submittedRow.getByRole("cell")).toHaveText([
       /\S/,
-      generalOperator.id,
+      shortId(generalOperator.id),
       "Warranty Dispute verdict submitted",
       originalWorker,
-      `warrantyClaim ${claim.id}`,
+      `warrantyClaim ${shortId(claim.id)}`,
       "Platform",
       "—",
     ]);
@@ -28037,7 +28249,7 @@ test.describe.serial("主链路", () => {
       "Operator 1",
       "Warranty Dispute verdict confirmed",
       originalWorker,
-      `warrantyClaim ${claim.id}`,
+      `warrantyClaim ${shortId(claim.id)}`,
       "Platform",
       "—",
     ]);
@@ -28373,7 +28585,8 @@ test.describe.serial("主链路", () => {
       await expect.poll(auditLogCount).toBe(auditCountResolved);
 
       // #3240：从导航进「Audit log」页，这张 Claim 恰好一行驳回记录：操作人
-      // 是驳回的财务（没有显示名时显示 id），数据主体是原 Worker。
+      // 是驳回的财务（没显示名的账号显缩短 id，#3306），数据主体是原
+      // Worker（同样显缩短 id）。
       await openAuditLogFromNav(page);
       const rejectedRow = warrantyAuditRow(
         page,
@@ -28383,10 +28596,10 @@ test.describe.serial("主链路", () => {
       await expect(rejectedRow).toHaveCount(1);
       await expect(rejectedRow.getByRole("cell")).toHaveText([
         /\S/,
-        finance.id,
+        shortId(finance.id),
         "Warranty Dispute verdict rejected",
-        claimWorker.id,
-        `warrantyClaim ${claim.id}`,
+        shortId(claimWorker.id),
+        `warrantyClaim ${shortId(claim.id)}`,
         "Platform",
         "—",
       ]);
@@ -29192,7 +29405,7 @@ test.describe.serial("主链路", () => {
     }
   });
 
-  test("送货单：取货定位不偏离直接提交；完工偏离先弹确认框，中文文案确认后提交成功（#1903）", async () => {
+  test("送货单：取货定位不偏离直接提交；完工偏离先弹确认框，正文写明送达地址（中英文），确认后提交成功（#1903、#3324）", async () => {
     // 取货坐标（Mount Wellington 附近）与送达坐标（Ponsonby 附近）：
     // 取货伪造定位离取货点约 55 米（< 500 米，不弹框），完工伪造定位
     // 离送达点 13 公里以上（弹框）。期望米数按同一口径现算。
@@ -29276,17 +29489,51 @@ test.describe.serial("主链路", () => {
       await expect(dialog).toBeVisible();
       await expect(dialog.getByText("定位偏离", { exact: true })).toBeVisible();
       await expect(
-        // #2845：13 公里以上，弹框显示公里（toFixed(1)）。
-        dialog.getByText(`你的定位离工单地址约 ${(expectedMeters / 1000).toFixed(1)} 公里，确认在现场吗？`, {
+        // #2845：13 公里以上，弹框显示公里（toFixed(1)）。送货单完工的
+        // 对比点是送达地址，正文写明「送达地址」（#3324）。
+        dialog.getByText(`你的定位离送达地址约 ${(expectedMeters / 1000).toFixed(1)} 公里，确认在现场吗？`, {
           exact: true,
         }),
       ).toBeVisible();
-      await dialog.getByRole("button", { name: "确认在现场" }).click();
-
+      // 先取消，切回 en 再提交一次，断言英文正文写「drop-off address」
+      //（#3324 Browser check）。切语言整页跳转后 stub 的采集计数从头数，
+      // 第 1 次是 nearPickupFix——离送达点同样 13 公里以上，期望公里数
+      // 按这个定位现算（同口径：haversine 取整米再 toFixed(1)）。
+      await dialog.getByRole("button", { name: "取消" }).click();
+      await expect(page.getByRole("dialog")).toHaveCount(0);
+      const detailUrl = `/worker/assignments/${assignment.id}`;
+      await switchLang(page, "en", detailUrl);
+      const enSubmit = page.getByRole("button", {
+        name: "Submit evidence",
+        exact: true,
+      });
+      await expect(enSubmit).toBeVisible({ timeout: 60_000 });
+      await expect(page.getByText("Take photo", { exact: true })).toBeVisible();
+      await page
+        .locator('input[name="photos"]')
+        .setInputFiles([PLACEHOLDER_PHOTO, PLACEHOLDER_PHOTO]);
+      await page.locator('textarea[name="note"]').fill("Delivered straight from pickup.");
+      await enSubmit.click();
+      const nearPickupKm = (
+        Math.round(
+          haversineKm(dropoffCoords, {
+            lat: nearPickupFix.latitude,
+            lng: nearPickupFix.longitude,
+          }) * 1000,
+        ) / 1000
+      ).toFixed(1);
+      const enDialog = page.getByRole("dialog");
+      await expect(enDialog).toBeVisible();
       await expect(
-        page.getByRole("button", { name: "提交完工凭证", exact: true }),
-      ).toHaveCount(0);
-      await statusBadge(page, "已提交完工凭证");
+        enDialog.getByText(
+          `Your location is about ${nearPickupKm} km from the drop-off address. Are you on site?`,
+          { exact: true },
+        ),
+      ).toBeVisible();
+      await enDialog.getByRole("button", { name: "Yes, I'm on site" }).click();
+
+      await expect(enSubmit).toHaveCount(0);
+      await statusBadge(page, "Evidence submitted");
       // 收尾走正常验收（evidenceSubmitted → accepted）：在途口径
       // （grab-limits 的 IN_PROGRESS_STATUSES）里 accepted 不算进行中，
       // worker-1 的在途单数回到原值，#1403 用例按「恰好顶满」抬高并发
@@ -29885,9 +30132,10 @@ test.describe.serial("主链路", () => {
   });
 
   // #2519（身份核验 7/14）：手动 Grab 的身份核验门槛。现建的 Worker（rawRepo，
-  // 不带 #2518 的自动核验）依次处于未提交、待审核、已驳回：详情页都显示
-  // 「抢单前请先完成身份核验」与指向 /worker/identity 的链接，按钮禁用，
-  // 直接 POST 得 409 identityUnverified，Job 仍 open、没有 Assignment。
+  // 不带 #2518 的自动核验）依次处于未提交、待审核、已驳回：详情页按当前
+  // 状态显示与 Jobs 横幅同一条文案（#3307 统一口径）与指向 /worker/identity
+  // 的链接，按钮禁用，直接 POST 得 409 identityUnverified，Job 仍 open、
+  // 没有 Assignment。
   // 核验通过后同一个 Worker 在页面上点 Grab 进派单页；再写一条更新的、
   // 已过期的通过记录，新的 Grab 又被拦，但已持有的 Assignment 照常签到、
   // 提交凭证，派单页状态随之变化。拒绝码与四种状态的单测见
@@ -29966,16 +30214,18 @@ test.describe.serial("主链路", () => {
     });
     try {
       const page = await context.newPage();
-      const expectBlocked = async (jobId: string, lang: "en" | "zh-CN" = "en") => {
+      // 拦截文案按当前核验状态与 Jobs 横幅同一条（#3307）：调用方按
+      // 状态传期望的整句（各状态文案键 identity.banner.*）。
+      const expectBlocked = async (
+        jobId: string,
+        lang: "en" | "zh-CN" = "en",
+        alertText: string,
+      ) => {
         const response = await page.goto(`/worker/jobs/${jobId}`);
         expect(response?.status()).toBe(200);
         const alert = page.getByRole("alert");
         await expect(alert).toHaveCount(1);
-        await expect(alert).toContainText(
-          lang === "en"
-            ? "Verify your identity before you grab jobs."
-            : "抢单前请先完成身份核验。",
-        );
+        await expect(alert).toContainText(alertText);
         const link = alert.getByRole("link", {
           name: lang === "en" ? "Go to identity verification" : "去身份核验",
         });
@@ -30004,17 +30254,29 @@ test.describe.serial("主链路", () => {
 
       // 未提交（en 与 zh-CN）。
       await login(page, IV_GRAB_WORKER_PHONE, `/worker/jobs/${job.id}`);
-      await expectBlocked(job.id);
+      await expectBlocked(
+        job.id,
+        "en",
+        "Verify your identity to start grabbing jobs.",
+      );
       await switchLang(page, "zh-CN", `/worker/jobs/${job.id}`);
-      await expectBlocked(job.id, "zh-CN");
+      await expectBlocked(job.id, "zh-CN", "完成身份核验后即可抢单。");
       await switchLang(page, "en", `/worker/jobs/${job.id}`);
 
       // 待审核。
       const pendingId = await submitIdentity("2099-12-31");
-      await expectBlocked(job.id);
+      await expectBlocked(
+        job.id,
+        "en",
+        "Your identity verification is under review. You can grab jobs once it's approved.",
+      );
       // 已驳回。
       await reviewIdentity(pendingId, false);
-      await expectBlocked(job.id);
+      await expectBlocked(
+        job.id,
+        "en",
+        "Your identity verification was rejected. Submit again to grab jobs.",
+      );
 
       // 核验通过：同一个 Worker 点 Grab 进派单页。
       await reviewIdentity(await submitIdentity("2099-12-31"), true);
@@ -30025,9 +30287,25 @@ test.describe.serial("主链路", () => {
       const assignmentId = page.url().split("/").pop() as string;
       expect((await repo.getAssignment(assignmentId))?.status).toBe("grabbed");
 
-      // 证件过期（更新的一条通过记录，有效期早于今天）：新的 Grab 被拦。
+      // 证件过期（更新的一条通过记录，有效期早于今天）：新的 Grab 被拦，
+      // 文案与 Jobs 横幅同一条（#3307）。
       await reviewIdentity(await submitIdentity("2000-01-01"), true);
-      await expectBlocked(laterJob.id);
+      await expectBlocked(
+        laterJob.id,
+        "en",
+        "Your ID has expired. Submit a valid ID to keep grabbing jobs.",
+      );
+      // #3307 Browser check：Jobs 列表横幅是同一句（中英文各一）。
+      for (const [lang, text] of [
+        ["en", "Your ID has expired. Submit a valid ID to keep grabbing jobs."],
+        ["zh-CN", "证件已过期，请提交有效证件以继续抢单。"],
+      ] as const) {
+        await switchLang(page, lang, "/worker/jobs");
+        await expect(page.locator("#identity").getByRole("alert")).toContainText(text);
+        await page.goto(`/worker/jobs/${laterJob.id}`);
+        await expect(page.getByRole("alert")).toContainText(text);
+      }
+      await switchLang(page, "en", `/worker/jobs/${laterJob.id}`);
 
       // 已持有的 Assignment 照常推进：签到 → checkedIn，提交凭证 →
       // evidenceSubmitted，派单页状态徽章随之变化。
@@ -32009,12 +32287,14 @@ test.describe.serial("主链路", () => {
       await expect(finance.locator("main th")).toHaveText(headersEn);
       const rows = ownRows(finance);
       await expect(rows).toHaveCount(2);
+      // 对象列显缩短 id（#3306：长度 > 12 → 前 8 位 + 「…」）；
+      // user-e2e-3177 / batch-e2e-3177 都超过 12 位。
       await expect(rows.nth(0).getByRole("cell")).toHaveText([
         /\S/,
         "System",
         "Worker banned",
         "—",
-        "user user-e2e-3177",
+        "user user-e2e…",
         "Platform",
         generalReason,
       ]);
@@ -32023,7 +32303,8 @@ test.describe.serial("主链路", () => {
         "System",
         "Payout run",
         "—",
-        "payout_batch batch-e2e-3177",
+        // batch-e2e-3177 前 8 位是 batch-e2（#3306）。
+        "payout_batch batch-e2…",
         "Platform",
         financeReason,
       ]);
@@ -32164,12 +32445,13 @@ test.describe.serial("主链路", () => {
       await expect(
         operator.getByRole("heading", { level: 1, name: "Audit log" }),
       ).toBeVisible();
+      // 对象列显缩短 id（UUID 前 8 位 + 「…」，#3306）。
       await expect(latestRow(operator).getByRole("cell")).toHaveText([
         /\S/,
         memberName,
         "Assignment rejected",
         /\S/,
-        `assignment ${assignment.id}`,
+        `assignment ${assignment.id.slice(0, 8)}…`,
         orgName,
         "—",
       ]);
@@ -32201,9 +32483,9 @@ test.describe.serial("主链路", () => {
         /\S/,
         /\S/,
         "Payment limit set",
-        // 数据主体列是「名字 (id)」（subjectLabelOf）。
-        `${memberName} (${member.id})`,
-        `organization ${organization.id}`,
+        // 数据主体列只显名字（#3306 起不拼 id）。
+        memberName,
+        `organization ${organization.id.slice(0, 8)}…`,
         orgName,
         "—",
       ]);
@@ -32471,11 +32753,13 @@ test.describe.serial("主链路", () => {
       ]);
 
       // 8. 审计记录页：本用例的 Credential Type 三行，范围 Platform、主体 —。
-      await page.goto("/operator/audit-log");
+      // 对象列显缩短 id（#3306）：actor= 仍收完整 id，先限定本操作人，
+      // 再按缩短后的对象前缀挑行（#3103 的 Category id 同前缀，别混）。
+      await page.goto(`/operator/audit-log?actor=${operatorUser.id}`);
       const auditRows = page
         .getByRole("main")
         .getByRole("row")
-        .filter({ hasText: typeId });
+        .filter({ hasText: shortId(typeId) });
       await expect(auditRows).toHaveCount(3);
       await expect(auditRows.nth(0).getByRole("cell").nth(2)).toHaveText(
         "Credential type updated",
@@ -32637,9 +32921,13 @@ test.describe.serial("主链路", () => {
       expect(revokeRowId).not.toBe(scheduledId);
 
       // 8. 审计记录页（finance）：Category 四行、排期两行，范围 Platform。
-      await page.goto("/operator/audit-log");
+      // 对象列显缩短 id（#3306）：actor= 仍收完整 id，先限定本财务
+      //（#3110 的 Credential Type id 也是同一前缀，别混），再挑行。
+      await page.goto(`/operator/audit-log?actor=${finance.id}`);
       const main = page.getByRole("main");
-      const categoryRows = main.getByRole("row").filter({ hasText: categoryId });
+      const categoryRows = main
+        .getByRole("row")
+        .filter({ hasText: shortId(categoryId) });
       await expect(categoryRows).toHaveCount(4);
       await expect(categoryRows.nth(0).getByRole("cell").nth(2)).toHaveText(
         "Category activated",
@@ -32651,7 +32939,9 @@ test.describe.serial("主链路", () => {
       await expect(categoryRows.nth(3).getByRole("cell").nth(5)).toHaveText(
         "Platform",
       );
-      const feeRows = main.getByRole("row").filter({ hasText: scheduledId });
+      const feeRows = main
+        .getByRole("row")
+        .filter({ hasText: shortId(scheduledId) });
       await expect(feeRows).toHaveCount(2);
       await expect(feeRows.nth(0).getByRole("cell").nth(2)).toHaveText(
         "Fee rate schedule revoked",
@@ -32813,24 +33103,26 @@ test.describe.serial("主链路", () => {
       await expect(page.getByTestId("operator-worker-identity-hold")).toHaveCount(0);
       await expect(markButton).toBeVisible();
 
-      // 4. 审计记录页：按 Worker id 挑出本用例的 5 条，倒序核对。
+      // 4. 审计记录页：按 Worker 缩短 id（前 8 位 + 「…」，#3306）挑出
+      //    本用例的 5 条，倒序核对。
       await page.goto("/operator/audit-log");
       await expect(
         page.getByRole("heading", { level: 1, name: "Audit log" }),
       ).toBeVisible();
+      const workerShortId = `${worker.id.slice(0, 8)}…`;
       const rows = page
         .getByRole("main")
         .getByRole("row")
-        .filter({ hasText: worker.id })
+        .filter({ hasText: workerShortId })
         // 审核页取图会写敏感读审计（#3106），只数本用例的 5 条命令审计。
         .filter({ hasNotText: /Identity photo viewed|Credential photo viewed/ });
       await expect.poll(() => rows.count()).toBe(5);
       const expected = [
-        ["Retention hold cleared", `retentionHold ${worker.id}`, "—"],
-        ["Retention hold set (under investigation)", `retentionHold ${worker.id}`, holdReason],
-        ["Credential approved", `credential ${approvedCredential.id}`, "—"],
-        ["Credential rejected", `credential ${rejectedCredential.id}`, credentialReason],
-        ["Identity verification rejected", `identityVerification ${verificationId}`, identityReason],
+        ["Retention hold cleared", `retentionHold ${workerShortId}`, "—"],
+        ["Retention hold set (under investigation)", `retentionHold ${workerShortId}`, holdReason],
+        ["Credential approved", `credential ${approvedCredential.id.slice(0, 8)}…`, "—"],
+        ["Credential rejected", `credential ${rejectedCredential.id.slice(0, 8)}…`, credentialReason],
+        ["Identity verification rejected", `identityVerification ${verificationId.slice(0, 8)}…`, identityReason],
       ];
       for (const [index, [action, object, reason]] of expected.entries()) {
         const cells = rows.nth(index).getByRole("cell");
@@ -32838,8 +33130,8 @@ test.describe.serial("主链路", () => {
           /\S/,
           "Operator 2",
           action,
-          // 专用 Worker 没有姓名：取不到名字时只显示一次 id（#3178）。
-          worker.id,
+          // 专用 Worker 没有姓名：取不到名字时显示缩短 id（#3178、#3306）。
+          workerShortId,
           object,
           "Platform",
           reason,

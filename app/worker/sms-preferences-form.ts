@@ -16,9 +16,9 @@ export type SmsPreferencesField = "quietStart" | "quietEnd" | "dailySmsLimit";
 
 /**
  * 错误码：invalid 是非字符串 / 重复提交 / 上限格式；invalidTime 只给
- * 时刻格式；limitOutOfRange 只给过了格式但超出 0–50 的上限；
- * pairRequired 只给开始、结束只填了一个的空字段（profileRequired 在
- * 路由 action 里发，不在本模块）。
+ * 时刻格式；limitOutOfRange 只给上限越界——过了格式但超出 0–50，以及
+ * 负整数（#3310，字段级文案已写明非负）；pairRequired 只给开始、结束
+ * 只填了一个的空字段（profileRequired 在路由 action 里发，不在本模块）。
  */
 export type SmsPreferencesErrorCode =
   | "invalid"
@@ -49,9 +49,12 @@ export type SmsPreferencesFormResult =
 // 同形的 HH_MM 兜底存储脏值，那边刻意不导出——本票不改那个文件，这里
 // 另写一份（decided 决定 3），改其中一处时另一处要同步。
 const HH_MM = /^([01]\d|2[0-3]):[0-5]\d$/;
-// 上限的 1–2 位 ASCII 数字（0–99）：符号、小数点、指数、全角数字都
-// 先在这里挡掉，0–50 的范围另查。
+// 上限的 1–2 位 ASCII 数字（0–99）：小数点、指数、全角数字都先在这里
+// 挡掉，0–50 的范围另查；负整数在 NEGATIVE_INTEGER 先接住（#3310）。
 const LIMIT_FORMAT = /^\d{1,2}$/;
+// 负整数（-1、-012 也算）：单独给 limitOutOfRange——上限的字段级文案
+// 已写明「非负」（#3310），比通用格式错误更有指向；-abc 之类仍 invalid。
+const NEGATIVE_INTEGER = /^-[0-9]+$/;
 
 export function parseSmsPreferencesForm(
   form: FormData,
@@ -94,10 +97,13 @@ export function parseSmsPreferencesForm(
     }
   }
 
-  // 上限：先格式后范围（同半径的次序）。负数、小数、指数都被格式挡住。
+  // 上限：先负整数与格式后范围（同半径的次序）。负整数给 limitOutOfRange
+  // （文案已说明非负，#3310），小数、指数、混杂仍是格式错。
   const limit = raws.dailySmsLimit;
   if (limit !== undefined && limit !== "" && errors.dailySmsLimit === undefined) {
-    if (!LIMIT_FORMAT.test(limit)) {
+    if (NEGATIVE_INTEGER.test(limit)) {
+      errors.dailySmsLimit = "limitOutOfRange";
+    } else if (!LIMIT_FORMAT.test(limit)) {
       errors.dailySmsLimit = "invalid";
     } else if (Number(limit) > MAX_DAILY_SMS_LIMIT) {
       errors.dailySmsLimit = "limitOutOfRange";

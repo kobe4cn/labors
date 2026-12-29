@@ -32,6 +32,7 @@ import {
   JobSubmissionDuplicateError,
   OperatorPermissionNotAllowedError,
   OrganizationMemberExistsError,
+  OrganizationNzbnTakenError,
   PaymentIntentConflictError,
   PhoneAlreadyRegisteredError,
   RatingAlreadyExistsError,
@@ -2165,6 +2166,83 @@ export function repositoryContract(
       // 自动单读回带键、时刻等于成交时刻
       const autoStored = await repo.getAssignment(auto.id);
       expect(autoStored?.autoGrabbedAt).toEqual(GRABBED_AT);
+    });
+
+    // #3318：验收方式与每轮重新放出的时刻落在 Assignment 上。键可有
+    // 可无（旧数据为 NULL），读回不能多出键（键值为 undefined 也不行，
+    // 显式用 in 断言），写入后读回一致。
+    it("Assignment 没验收 / 没重新放出时读回无 acceptanceMethod、reopenedAt 键；transition 写入后读回一致（#3318）", async () => {
+      const job = await repo.saveJob(newJob(20));
+      const claimed = await claimOrFail(repo, job.id, "worker-20");
+      // 刚 Grab：两键都 absent
+      expect("acceptanceMethod" in claimed).toBe(false);
+      expect("reopenedAt" in claimed).toBe(false);
+      expect(await repo.getAssignment(claimed.id)).toEqual(claimed);
+
+      // 验收：acceptanceMethod 随状态转移写入（completeAcceptance 的
+      // manual / auto 都走 transitionAssignmentWithEntries）
+      const acceptedAt = new Date("2026-01-06T09:00:00.000Z");
+      const accepted = await repo.transitionAssignmentWithEntries(
+        {
+          ...claimed,
+          status: "accepted",
+          acceptedAt,
+          acceptanceMethod: "manual",
+        },
+        preWithoutVariations("grabbed", 0),
+        [],
+      );
+      expect(accepted).toEqual({
+        ...claimed,
+        status: "accepted",
+        acceptedAt,
+        acceptanceMethod: "manual",
+      });
+      expect(await repo.getAssignment(claimed.id)).toEqual(accepted);
+
+      // 重新放出：reopenedAt 随转移写入（reopenAfterNoShow 走
+      // transitionAssignmentAndJobWithEntries），读回一致
+      const reopenedJob = await repo.saveJob(newJob(21));
+      const noShow = await claimOrFail(repo, reopenedJob.id, "worker-21");
+      const reopenedAt = new Date("2026-01-07T10:00:00.000Z");
+      const reopened = await repo.transitionAssignmentAndJobWithEntries(
+        { ...noShow, status: "withdrawn", noShowAt: acceptedAt, reopenedAt },
+        preWithoutVariations("grabbed", 0),
+        "open",
+        [],
+        { reopenedAt },
+      );
+      expect(reopened).toEqual({
+        ...noShow,
+        status: "withdrawn",
+        noShowAt: acceptedAt,
+        reopenedAt,
+      });
+      expect(await repo.getAssignment(noShow.id)).toEqual(reopened);
+      expect("acceptanceMethod" in (await repo.getAssignment(noShow.id))!).toBe(
+        false,
+      );
+
+      // 不带键的整体覆盖（同 noShowAt 等可空列）：列清回 NULL，键消失。
+      // 调用方不会写显式 undefined（InMemory 的 copyAssignment 会把
+      // undefined 原样存成键），用解构摘键模拟真实形态。
+      if (accepted === undefined) {
+        throw new Error("transitionAssignmentWithEntries 意外返回 undefined");
+      }
+      const { acceptedAt: _acceptedAt, acceptanceMethod: _method, ...bare } =
+        accepted;
+      const withdrawn = {
+        ...bare,
+        status: "withdrawn" as const,
+      };
+      expect(await repo.transitionAssignmentWithEntries(
+        withdrawn,
+        preWithoutVariations("accepted", 0),
+        [],
+      )).toEqual(withdrawn);
+      const cleared = await repo.getAssignment(accepted.id);
+      expect("acceptanceMethod" in cleared!).toBe(false);
+      expect("reopenedAt" in cleared!).toBe(false);
     });
 
     // #1997：给每天上限和两单最小间隔的核对（#1998 接进调度规则），
@@ -13697,6 +13775,52 @@ export function repositoryContract(
       ]);
     });
 
+    it("同一 NZBN 第二次创建抛 OrganizationNzbnTakenError，组织数与成员数不变（#3300）", async () => {
+      // userId 先建好用户：organization_members 有外键，别造悬挂引用。
+      const admin = await repo.createUser({
+        phone: "+64211234575",
+        role: "requester",
+      });
+      const saved = await repo.createOrganizationWithAdmin(
+        {
+          name: "Kiwi Plumbing Ltd",
+          nzbn: "9429035681278",
+          createdAt: new Date("2026-01-05T08:00:00.000Z"),
+        },
+        admin.id,
+      );
+
+      // 注册入口（createOrganizationWithAdmin）撞同一 NZBN：业务错误，
+      // 不是 500；先到者原样保留。
+      await expect(
+        repo.createOrganizationWithAdmin(
+          {
+            name: "Another Plumbing Ltd",
+            nzbn: "9429035681278",
+            createdAt: new Date("2026-01-05T08:01:00.000Z"),
+          },
+          admin.id,
+        ),
+      ).rejects.toBeInstanceOf(OrganizationNzbnTakenError);
+      // createOrganization 是注册之外的第二个入口，同样挡。
+      await expect(
+        repo.createOrganization({
+          name: "Yet Another Ltd",
+          nzbn: "9429035681278",
+          createdAt: new Date("2026-01-05T08:02:00.000Z"),
+        }),
+      ).rejects.toBeInstanceOf(OrganizationNzbnTakenError);
+
+      // 组织数与成员数都不变：admin 名下还是先到的那 1 家，成员表还是
+      // admin 一行（createOrganizationWithAdmin 的成员行随事务回滚）。
+      const mine = await repo.listOrganizationsForUser(admin.id);
+      expect(mine).toHaveLength(1);
+      expect(mine[0].id).toBe(saved.id);
+      expect(await repo.listOrganizationMembers(saved.id)).toEqual([
+        { orgId: saved.id, userId: admin.id, role: "admin" },
+      ]);
+    });
+
     it("addOrganizationMember 写入读回；listOrganizationMembers 按加入顺序；跨 org 互不可见", async () => {
       // #248 起 organization_members 有外键：userId 先建好真实用户。
       const u1 = await repo.createUser({
@@ -15964,7 +16088,7 @@ export function repositoryContract(
       });
     });
 
-    describe("开放阶段（getOpenPhaseConfig / saveOpenPhaseConfig / saveJobOpenPhase / getJobOpenPhase / listJobOpenPhases / setRequesterMark / getRequesterMark / listRequesterMarks / removeRequesterMark）", () => {
+    describe("开放阶段（getOpenPhaseConfig / saveOpenPhaseConfig / saveJobOpenPhase / getJobOpenPhase / listJobOpenPhases / setRequesterMark / getRequesterMark / listRequesterMarksForWorker / listRequesterMarks / removeRequesterMark）", () => {
       it("getOpenPhaseConfig 空库（迁移后）返回默认配置，等于 DEFAULT_OPEN_PHASE_CONFIG", async () => {
         expect(await repo.getOpenPhaseConfig()).toEqual({
           ...DEFAULT_OPEN_PHASE_CONFIG,
@@ -16338,6 +16462,56 @@ export function repositoryContract(
           ),
         ).toBe(false);
       });
+
+      // 可抢列表整批取标记（#3355，#3299）：一条查询返回该 Worker 被各
+      // owner 标的全部标记，查库次数不随 Requester 数增长。
+      it("listRequesterMarksForWorker 返回该 Worker 收到的全部标记（ownerId→kind）；别的 Worker 的标记不出现；改标后取到新 kind", async () => {
+        const owner1 = "requester-1";
+        const owner2 = "requester-2";
+        // requester_worker_marks.worker_id 有外键：先建 Worker 用户。
+        const worker = await repo.createUser({
+          phone: "+64211234570",
+          role: "worker",
+        });
+        const otherWorker = await repo.createUser({
+          phone: "+64211234571",
+          role: "worker",
+        });
+
+        // 没有任何标记：空 Map。
+        expect(await repo.listRequesterMarksForWorker(worker.id)).toEqual(
+          new Map(),
+        );
+
+        await repo.setRequesterMark(owner1, worker.id, "favorite");
+        await repo.setRequesterMark(owner2, worker.id, "block");
+        // 另一个 Worker 的标记不混进来（按 workerId 过滤）。
+        await repo.setRequesterMark(owner1, otherWorker.id, "block");
+
+        expect(await repo.listRequesterMarksForWorker(worker.id)).toEqual(
+          new Map([
+            [owner1, "favorite"],
+            [owner2, "block"],
+          ]),
+        );
+
+        // 后写覆盖：改标后取到新 kind。
+        await repo.setRequesterMark(owner1, worker.id, "block");
+        expect(
+          (await repo.listRequesterMarksForWorker(worker.id)).get(owner1),
+        ).toBe("block");
+      });
+
+      // workerId 由路由 / 命令直接带进来（#325 同一口径）：形状非法的
+      // id 按「没有标记」返回空 Map，不抛错。
+      it.each(controlChars)(
+        "非法形状的 workerId（$label）：listRequesterMarksForWorker 返回空 Map，不抛错",
+        async ({ value }) => {
+          await expect(
+            repo.listRequesterMarksForWorker(value),
+          ).resolves.toEqual(new Map());
+        },
+      );
     });
 
     describe("费率排期（listFeeRateSchedules / appendFeeRateSchedule）", () => {

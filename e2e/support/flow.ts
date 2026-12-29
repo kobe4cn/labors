@@ -315,13 +315,20 @@ function publishMainFlowJob(
  * orgId（ADR 0007），publishJob 不校验 requester 是不是用户、jobs 表也无
  * 该外键（app/auth/commands.test.ts 的 #490 用例同款写法）。
  */
+// organizations_nzbn_unique（#3300）后同一 NZBN 不能建两家：整个 e2e
+// 跑共享一个库（只在开跑时 TRUNCATE 一次），夹具每次调用生成不同的
+// 13 位 NZBN（计数器拼前缀，9429035681 起步避开 UI 注册用的
+// 9429041… 段与 spec 里写死的 9429039… 段）。
+let seedE2eOrganizationNzbnCounter = 0;
+
 export function seedE2eOrganization(
   name = "E2E Organization Ltd",
 ): Promise<Organization> {
+  const nzbn = `9429035681${String(200 + (seedE2eOrganizationNzbnCounter++ % 800)).padStart(3, "0")}`;
   return repo.createOrganizationWithAdmin(
     {
       name,
-      nzbn: "9429035681278",
+      nzbn,
       createdAt: new Date(),
     },
     "requester-1",
@@ -467,6 +474,10 @@ export function refuseWarrantyClaim(
   return warrantyClaims().refuse(workerId, claimId);
 }
 
+/** rejectOnce 的打回理由原文：运营事件记录的打回行详情列显示它（#3319）。 */
+export const REJECT_ONCE_REASON =
+  "Part of the job is not finished as described, please redo it.";
+
 /**
  * Requester 打回一次：evidenceSubmitted → rejected；已有一次打回时再打回
  * 直接 → disputed（nextAfterRejection）。理由与照片走真实校验路径
@@ -479,7 +490,7 @@ export function rejectOnce(
   assignmentId: string,
 ): Promise<Assignment> {
   return marketplace().reject(requesterId, assignmentId, {
-    reason: en("Part of the job is not finished as described, please redo it."),
+    reason: en(REJECT_ONCE_REASON),
     photos: [PLACEHOLDER_PNG],
   });
 }

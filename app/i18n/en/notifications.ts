@@ -27,8 +27,11 @@ const en = {
   // No-show 自动取消（#2897，#2828 拆 1/3）：不带扣分与取消原因，状态与
   // 退款进度在 Job 详情页看（#27 红线）。发出事件的 No-show 自动取消规则
   // 由 #2828 的下一片接上，本票只做文案与跳转。Worker 照译名表写 worker。
+  // #3312（CAN-020）：自动取消和退款是两条通知（Job 上没有取消原因字段，
+  // 退款派发规则分不清自动取消），末句明说退款到账后会再通知，两条有
+  // 明确关联。
   "notifications.event.jobNoShowAutoCancelled":
-    'The worker didn\'t show up, so job "{title}" has been cancelled automatically. The full amount will be refunded to your original payment method.',
+    'The worker didn\'t show up, so job "{title}" has been cancelled automatically. We\'ll notify you again once the full refund has been sent.',
   // Guarantee 线下转账已退款（#3195，#3056 拆 2/6 之二）：发给
   // Requester，不带金额与银行流水号，金额与状态在 Job 详情页看（#27
   // 红线）。发出事件的登记命令由 #3196 接上，本票只做文案与跳转。
@@ -93,6 +96,9 @@ const en = {
     'Your No-show appeal for job "{title}" was rejected; the No-show stands.',
   "notifications.event.noShowOverturnedRequester":
     'The Worker\'s No-show for job "{title}" has been overturned; the refund is not affected.',
+  // #3312（CAN-031）：申诉维持时发给发单方的结果通知，写法与上一条对齐。
+  "notifications.event.noShowUpheldRequester":
+    'The Worker\'s No-show appeal was not upheld; the No-show stands (job "{title}").',
   // 自动抢单的两个事件（#1951，#1114 拆 3/9）：autoGrabbed 插 Job 标题；
   // autoGrabPaused 不带业务数据，不写具体的 Reliability 分数（与设置页
   // 「已暂停」的说法一致：Reliability 回到门槛后自动恢复生效）。

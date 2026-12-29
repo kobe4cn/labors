@@ -378,6 +378,22 @@ describe("jobEventTimeline 的验收与打回（R5-03，#3023）", () => {
       // 只记录最后一次重交，完工凭证行在打回之后。
       { kind: "evidence", at: new Date("2027-01-10T00:00:00Z"), workerId: "worker-1" },
     ]);
+    // 打回理由（#3319）随行下发：详情列显示原文，先断言两行都在，
+    // 再逐行断言理由对应各自的 rejection（不是共用一条）。
+    expect(events.filter((e) => e.kind === "rejected")).toEqual([
+      {
+        at: T_REJECT_1,
+        kind: "rejected",
+        workerId: "worker-1",
+        reason: "Hedge uneven",
+      },
+      {
+        at: T_REJECT_2,
+        kind: "rejected",
+        workerId: "worker-1",
+        reason: "Back yard not touched",
+      },
+    ]);
   });
 
   it("重新放出：操作人取发布人（publishedBy 优先，普通单回落 requesterId）", () => {
@@ -388,6 +404,96 @@ describe("jobEventTimeline 的验收与打回（R5-03，#3023）", () => {
     const plain = timeline({ reopenedAt: T_REOPEN }, []);
     expect(plain).toEqual([
       { at: T_REOPEN, kind: "reopened", byUserId: "requester-1" },
+    ]);
+  });
+
+  // #3318：验收方式落库后按落库值显示；只有旧数据（无键）才按 72h
+  // 窗口推断——边界期手动验收不再被标成自动。
+  it("验收方式落库：acceptanceMethod 优先于 72h 窗口推断，缺失时仍推断", () => {
+    // 落库 manual、但已超过 72 小时窗口（旧推断的已知边界）：按手动
+    // 显示，这是本票要修的行为。
+    const manualBeyondWindow = timeline({}, [
+      assignment({
+        id: "a-1",
+        status: "accepted",
+        evidence: evidence(T_EVIDENCE),
+        acceptedAt: new Date("2027-01-12T01:00:00Z"),
+        acceptanceMethod: "manual",
+      }),
+    ]);
+    expect(manualBeyondWindow.at(-1)).toEqual({
+      at: new Date("2027-01-12T01:00:00Z"),
+      kind: "accepted",
+      auto: false,
+    });
+
+    // 落库 auto、但还在窗口内（自动推进也落库）：按自动显示。
+    const autoWithinWindow = timeline({}, [
+      assignment({
+        id: "a-1",
+        status: "accepted",
+        evidence: evidence(T_EVIDENCE),
+        acceptedAt: new Date("2027-01-09T01:00:00Z"),
+        acceptanceMethod: "auto",
+      }),
+    ]);
+    expect(autoWithinWindow.at(-1)).toEqual({
+      at: new Date("2027-01-09T01:00:00Z"),
+      kind: "accepted",
+      auto: true,
+    });
+
+    // 旧数据没有 acceptanceMethod：仍按 72h 窗口推断（超窗 → 自动）。
+    const legacyBeyondWindow = timeline({}, [
+      assignment({
+        id: "a-1",
+        status: "accepted",
+        evidence: evidence(T_EVIDENCE),
+        acceptedAt: new Date("2027-01-12T01:00:00Z"),
+      }),
+    ]);
+    expect(legacyBeyondWindow.at(-1)).toEqual({
+      at: new Date("2027-01-12T01:00:00Z"),
+      kind: "accepted",
+      auto: true,
+    });
+  });
+
+  // #3318：每轮重新放出各一行。时刻落在被放出的 No-show Assignment
+  // 上；job.reopenedAt 与任何一条的 reopenedAt 相等时不再重复推。
+  it("重新放出两次：两条 Assignment 各带 reopenedAt 推两行；job.reopenedAt 等于其中一轮时不重复；旧数据只有 job.reopenedAt 时一行", () => {
+    const T_REOPEN_1 = new Date("2027-01-03T06:00:00Z");
+    const T_REOPEN_2 = new Date("2027-01-05T06:00:00Z");
+    const noShowOf = (id: string, noShowAt: Date, reopenedAt?: Date) =>
+      assignment({
+        id,
+        workerId: id === "a-1" ? "worker-1" : "worker-2",
+        status: "withdrawn",
+        noShowAt,
+        ...(reopenedAt === undefined ? {} : { reopenedAt }),
+      });
+
+    // 新数据两轮：job.reopenedAt 等于第二轮（最后一轮）的时刻，
+    // 不重复推——只显示两条 Assignment 的行。
+    const twoRounds = timeline(
+      { reopenedAt: T_REOPEN_2, status: "open" },
+      [noShowOf("a-1", T_NO_SHOW, T_REOPEN_1), noShowOf("a-2", T_NO_SHOW, T_REOPEN_2)],
+    );
+    expect(
+      twoRounds.filter((event) => event.kind === "reopened"),
+    ).toEqual([
+      { at: T_REOPEN_1, kind: "reopened", byUserId: "requester-1" },
+      { at: T_REOPEN_2, kind: "reopened", byUserId: "requester-1" },
+    ]);
+
+    // 旧数据：Assignment 都没有 reopenedAt，只有 job.reopenedAt——
+    // 照旧推一行，不报错。
+    const legacy = timeline(
+      { reopenedAt: T_REOPEN_1, status: "open" },
+      [noShowOf("a-1", T_NO_SHOW)],
+    );
+    expect(legacy.filter((event) => event.kind === "reopened")).toEqual([
+      { at: T_REOPEN_1, kind: "reopened", byUserId: "requester-1" },
     ]);
   });
 });
@@ -1051,6 +1157,47 @@ describe("jobEventTimeline 的 Dispute 与返修事件（#3024）", () => {
       system: true,
     });
     expect(closed).not.toHaveProperty("actorId");
+  });
+
+  it("先超时、另派返修后被确认（closed + timedOutAt）：两行 warrantyClosed，超时行是系统行、确认行是发单方（#3319）", () => {
+    const T_CONFIRM = new Date("2027-01-20T10:00:00Z");
+    const events = warrantyTimeline([
+      claim({
+        id: "w-1",
+        status: "closed",
+        closedAt: T_CONFIRM,
+        timedOutAt: T_CLOSE,
+        respondedAt: T_RESPOND,
+        repairSubmittedAt: T_REPAIR,
+      }),
+    ]);
+
+    // 先断言两行都在（否定断言不空过，#1101），再逐行断言时刻与相关人：
+    // 超时关闭行取 timedOutAt、系统行；确认关闭行取 closedAt、发单方。
+    const closed = events.filter((e) => e.kind === "warrantyClosed");
+    expect(closed).toEqual([
+      { at: T_CLOSE, kind: "warrantyClosed", system: true },
+      { at: T_CONFIRM, kind: "warrantyClosed", actorId: "requester-1" },
+    ]);
+    expect(closed[0]).not.toHaveProperty("actorId");
+  });
+
+  it("旧数据 closed 无 timedOutAt：只有确认一行（不报错、不补超时行）", () => {
+    const events = warrantyTimeline([
+      claim({
+        id: "w-1",
+        status: "closed",
+        closedAt: T_CLOSE,
+        respondedAt: T_RESPOND,
+        repairSubmittedAt: T_REPAIR,
+      }),
+    ]);
+
+    const closed = events.filter((e) => e.kind === "warrantyClosed");
+    expect(closed).toEqual([
+      { at: T_CLOSE, kind: "warrantyClosed", actorId: "requester-1" },
+    ]);
+    expect(closed[0]).not.toHaveProperty("system");
   });
 
   it("超时后赔付（guaranteed）保留超时时刻的 closedAt：关闭行恰好一条，是系统行、没有 actorId", () => {

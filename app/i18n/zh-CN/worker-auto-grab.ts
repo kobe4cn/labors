@@ -49,6 +49,10 @@ const zhCN: Record<keyof typeof enWorkerAutoGrab, string> = {
   // 与平台上限的关系
   "worker.autoGrab.field.dailyCap": "每天自动抢单上限",
   "worker.autoGrab.field.dailyCapHelp": "每天最多自动抢这么多单；平台上限是 {cap}。",
+  // 平台上限调严后（库里规则的原设置高于平台值，#3310）：输入框按生效值
+  // 显示，帮助文字标注原设置。
+  "worker.autoGrab.field.dailyCapClamped":
+    "平台上限已调为 {cap}，你原来设置的 {saved} 现按 {cap} 生效。",
   "worker.autoGrab.field.minIntervalMinutes": "两单最低间隔（分钟）",
   "worker.autoGrab.field.minIntervalHelp":
     "两单自动抢单至少间隔这么多分钟；平台最低值是 {minutes}。",
@@ -77,6 +81,8 @@ const zhCN: Record<keyof typeof enWorkerAutoGrab, string> = {
   "worker.autoGrab.error.notQualified": "只能选你已获资格的 Category。",
   "worker.autoGrab.error.startNotBeforeEnd": "结束时间必须晚于开始时间。",
   "worker.autoGrab.error.negative": "最低价格不能是负数。",
+  // dailyCap 专用（0 与负整数同码）：写明下界 1 与平台上限（#3310）。
+  "worker.autoGrab.error.dailyCapOutOfRange": "每天上限需为 1 到 {cap} 的整数。",
   "worker.autoGrab.error.outOfRange": "超出允许的范围。",
   "worker.autoGrab.error.notEligible": "资格不足时不能启用 Auto-Grab Rule。",
 };

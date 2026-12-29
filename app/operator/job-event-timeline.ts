@@ -95,7 +95,13 @@ export type OperatorJobEvent =
   | { at: Date; kind: "grab"; workerId: string; autoGrab?: boolean }
   | { at: Date; kind: "checkIn"; workerId: string; location?: LocationCheckView }
   | { at: Date; kind: "evidence"; workerId: string; location?: LocationCheckView }
-  | { at: Date; kind: "rejected"; workerId: string }
+  | {
+      at: Date;
+      kind: "rejected";
+      workerId: string;
+      /** 打回理由原文（#3319，用户内容不翻译），详情列只对 Operator 下发。 */
+      reason: string;
+    }
   | { at: Date; kind: "accepted"; auto: boolean }
   | {
       at: Date;
@@ -381,6 +387,9 @@ function disputeEvents(
  * 超时后赔付的 guaranteed、另派返修的 reassigned / recoveryEscalated）
  * 保留的是超时规则写的时刻，相关人是系统。refused 的结束时刻就是
  * respondedAt（不重复记 closedAt），所以被拒的申请没有关闭行。
+ * 先超时、后确认的申请（#3319）两行都保留：closedAt 已被确认时刻覆盖，
+ * 超时时刻在 timedOutAt（超时规则写入、之后不再被覆盖）——多推一行
+ * 超时关闭的系统行；旧数据没有 timedOutAt，只显示确认一行。
  */
 function warrantyEvents(claim: WarrantyClaim): OperatorActorEvent[] {
   const events: OperatorActorEvent[] = [
@@ -397,6 +406,9 @@ function warrantyEvents(claim: WarrantyClaim): OperatorActorEvent[] {
         claim.workerId,
       ),
     );
+  }
+  if (claim.status === "closed" && claim.timedOutAt !== undefined) {
+    events.push(actorEvent(claim.timedOutAt, "warrantyClosed", undefined));
   }
   if (claim.closedAt !== undefined) {
     events.push(
@@ -450,29 +462,34 @@ export function jobEventTimeline(
       });
     }
     // 打回（R5-03）：每次打回各一行，时刻取 rejectedAt；相关人是该
-    // Assignment 的 Worker，名字由路由批量取。
+    // Assignment 的 Worker，名字由路由批量取。理由原文随行下发（#3319，
+    // 只进运营详情，发单方 / 工人页面不读本模块）。
     for (const rejection of a.rejections) {
       events.push({
         at: rejection.rejectedAt,
         kind: "rejected",
         workerId: a.workerId,
+        reason: rejection.reason.text,
       });
     }
     if (a.acceptedAt !== undefined) {
-      // 手动还是自动没有落库（completeAcceptance 的 auto 参数只用于
-      // 通知），按时间推断：距最近一次提交（Rework 重交会覆盖 evidence，
+      // 验收方式已落库（#3318）的按落库值显示；旧数据没有这个键，仍
+      // 按时间推断：距最近一次提交（Rework 重交会覆盖 evidence，
       // submittedAt 就是最后一次）满 72 小时自动验收窗口是自动验收。
-      // 已知边界：发单方在超窗后、调度器还没跑的那一小段时间里手动
-      // 验收，也会被标成自动。evidence 缺失（脏数据）无从比时刻，按
-      // 手动显示。
+      // 推断的已知边界：发单方在超窗后、调度器还没跑的那一小段时间里
+      // 手动验收，也会被标成自动。evidence 缺失（脏数据）无从比时刻，
+      // 按手动显示。
       const submittedAt = a.evidence?.submittedAt;
+      const auto =
+        a.acceptanceMethod !== undefined
+          ? a.acceptanceMethod === "auto"
+          : submittedAt !== undefined &&
+            a.acceptedAt.getTime() - submittedAt.getTime() >=
+              ACCEPTANCE_WINDOW_MS;
       events.push({
         at: a.acceptedAt,
         kind: "accepted",
-        auto:
-          submittedAt !== undefined &&
-          a.acceptedAt.getTime() - submittedAt.getTime() >=
-            ACCEPTANCE_WINDOW_MS,
+        auto,
       });
     }
     if (a.abandonedAt !== undefined) {
@@ -491,6 +508,16 @@ export function jobEventTimeline(
     }
     if (a.noShowAt !== undefined) {
       events.push({ at: a.noShowAt, kind: "noShow", workerId: a.workerId });
+    }
+    // 每轮重新放出的时刻落在被放出的这条 No-show Assignment 上
+    //（#3318）：一条 Assignment 至多被放出一次，有值即推一行，多次
+    // 重新放出逐条显示。
+    if (a.reopenedAt !== undefined) {
+      events.push({
+        at: a.reopenedAt,
+        kind: "reopened",
+        byUserId: job.publishedBy ?? job.requesterId,
+      });
     }
     const overturnedAt = overturnedAtById.get(a.id);
     if (overturnedAt !== undefined) {
@@ -511,16 +538,26 @@ export function jobEventTimeline(
       events.push(...warrantyEvents(claim));
     }
   }
-  if (job.reopenedAt !== undefined) {
-    // 重新放出的发单方（R5-03）：只有发单方能重新放出
-    //（reopenAfterNoShow 的门禁），个人单就是发布人本人。Organization
-    // 名下的单任一 Member 都能放出、没有 reopenedBy 字段：路由对
-    // Organization 单显示 Organization 名，不用这里的发布人猜成员。
-    events.push({
-      at: job.reopenedAt,
-      kind: "reopened",
-      byUserId: job.publishedBy ?? job.requesterId,
-    });
+  const jobReopenedAt = job.reopenedAt;
+  if (jobReopenedAt !== undefined) {
+    // 旧数据兼容（#3318）：每轮时刻落库前只有 job.reopenedAt 一个值；
+    // 新旧混合（早几轮旧、最近一轮新）时 job.reopenedAt 等于最后一轮
+    // Assignment 的时刻。等于任何 Assignment 的 reopenedAt（按 getTime
+    // 比较）就不再重复推，只有旧数据独有的那一轮才在这里补一行。
+    const reopenedOnAssignment = assignments.some(
+      (a) => a.reopenedAt?.getTime() === jobReopenedAt.getTime(),
+    );
+    if (!reopenedOnAssignment) {
+      // 重新放出的发单方（R5-03）：只有发单方能重新放出
+      //（reopenAfterNoShow 的门禁），个人单就是发布人本人。Organization
+      // 名下的单任一 Member 都能放出、没有 reopenedBy 字段：路由对
+      // Organization 单显示 Organization 名，不用这里的发布人猜成员。
+      events.push({
+        at: jobReopenedAt,
+        kind: "reopened",
+        byUserId: job.publishedBy ?? job.requesterId,
+      });
+    }
   }
   if (job.status === "cancelled") {
     events.push(cancelEvent(job, assignments, ledger));

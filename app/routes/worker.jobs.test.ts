@@ -1680,8 +1680,92 @@ describe("/worker/jobs loader：开放阶段（#744）", () => {
     )) as { rows: Array<Record<string, unknown>> };
     expect(empty.rows).toHaveLength(0);
     expect(repoCounted.calls.listJobOpenPhases).toBeUndefined();
-    expect(repoCounted.calls.getRequesterMark).toBe(2);
+    // 标记一次查出（#3355）：全被 Block 也只查 1 次，不再按 Requester 逐查。
+    expect(repoCounted.calls.listRequesterMarksForWorker).toBe(1);
     expect(repoCounted.calls.listOpenJobs).toBe(1);
+  });
+
+  // #3355（#3299）：标记整批查一次，loader 查库次数不随 Requester 数
+  // 增长——1 个 Requester 与 5 个不同 Requester（含 Block 与 Favorite）
+  // 时整份 repo 调用相同。被 Block 的 4 家的单在评分 / 组织名之前就被
+  // 滤掉，评分（#3357）与组织名（#3358）随可见行 Requester 数的部分
+  // 不在本票范围：两边可见行相同，计数可比。
+  it("查库次数不随 Requester 数增长：1 个与 5 个不同 Requester（含 Block 与 Favorite）时整份 repo 调用相同，listRequesterMarksForWorker 1 次、getRequesterMark 0 次", async () => {
+    const { loader, commitLogin } = await loadJobs();
+    await seedWorkerRouteUsers(workerRouteState.repo!);
+    // 专属期内的单（favoriteUntil 08:30 还没到）：Favorite 可见、被
+    // Block 的滤掉，本票要覆盖的两种标记都在专属期内。
+    const seedExclusiveWindowJob = async (
+      slot: number,
+      requesterId: string,
+    ): Promise<Job> => {
+      const job = await seedOpenJob(workerRouteState.repo!, undefined, {
+        slot,
+        requesterId,
+      });
+      await workerRouteState.repo!.saveJobOpenPhase(job.id, {
+        favoriteUntil: new Date("2027-01-10T08:30:00.000Z"),
+        priorityUntil: new Date(PRIORITY_UNTIL),
+      });
+      return job;
+    };
+    const job = await seedExclusiveWindowJob(0, "requester-1");
+    await workerRouteState.repo!.setRequesterMark(
+      "requester-1",
+      "worker-1",
+      "favorite",
+    );
+    const cookie = await commitLogin(new Request("http://x/"), "worker-1");
+
+    // 造数的调用不计入：换上 proxy 后每次跑 loader 之前清零，跑完断言
+    // 整份调用表（getServerMarketplace 每次都从 state 读 repo）。
+    const repoCounted = countingProxy(workerRouteState.repo!);
+    workerRouteState.repo = repoCounted.proxy;
+    const runLoader = async () => {
+      repoCounted.reset();
+      const result = (await loader(
+        jobsLoaderArgs({ Cookie: cookie }),
+      )) as { rows: Array<Record<string, unknown>> };
+      return result;
+    };
+
+    const withOneRows = await runLoader();
+    // 计数断言前先断言列表内容：1 张、专属期内的 Favorite（open，没有
+    // 开放时刻）——列表为空时计数断言会空过。
+    expect(withOneRows.rows.map((row) => row.id)).toEqual([job.id]);
+    expect(withOneRows.rows[0].opensAt).toBe(null);
+    const withOne = { ...repoCounted.calls };
+    expect(withOne.listRequesterMarksForWorker).toBe(1);
+    expect(Object.hasOwn(withOne, "getRequesterMark")).toBe(false);
+
+    // 再来 4 家不同 Requester 的单，全部标 Block：只有 requester-1 的
+    // Favorite 单还在。造数的调用在下次 runLoader 的 reset() 里清掉。
+    const more: Job[] = [];
+    for (let slot = 1; slot < 5; slot++) {
+      more.push(
+        await seedExclusiveWindowJob(slot, `requester-${slot + 1}`),
+      );
+      await workerRouteState.repo!.setRequesterMark(
+        `requester-${slot + 1}`,
+        "worker-1",
+        "block",
+      );
+    }
+    expect(more).toHaveLength(4);
+
+    const withFiveRows = await runLoader();
+    // Block 的 4 家的单被过滤，列表仍只有 requester-1 的 Favorite 单。
+    expect(withFiveRows.rows.map((row) => row.id)).toEqual([job.id]);
+    expect(withFiveRows.rows[0].opensAt).toBe(null);
+    const withFive = { ...repoCounted.calls };
+
+    // 整份调用表相同：不随 Requester 数（1 → 5，可见单 1 张不变）增长。
+    expect(withFive).toEqual(withOne);
+    // 明确锁定关键三项（整批标记查询、逐 Requester 逐查绝迹、开放单批量
+    // 阶段查询）。
+    expect(withFive.listRequesterMarksForWorker).toBe(1);
+    expect(Object.hasOwn(withFive, "getRequesterMark")).toBe(false);
+    expect(withFive.listJobOpenPhases).toBe(1);
   });
 });
 

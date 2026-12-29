@@ -73,7 +73,9 @@ type LoaderData = {
     actionLabel: string;
     subjectId: string | null;
     subjectLabel: string;
+    objectId: string | null;
     objectLabel: string;
+    scopeId: string | null;
     scopeLabel: string;
     reasonLabel: string;
   }>;
@@ -418,7 +420,7 @@ describe("/operator/audit-log loader：行显示", () => {
     ]);
   });
 
-  it("数据主体为空显示 —，有主体显示「名字 (id)」；范围为空显示 Platform，有 Organization 显示名称", async () => {
+  it("数据主体为空显示 —，有名字的主体只显示名字不拼 id；范围为空显示 Platform，有 Organization 显示名称", async () => {
     const { route, commitLogin } = await loadRoute();
     const repo = state.repo!;
     await repo.createUser({
@@ -452,8 +454,8 @@ describe("/operator/audit-log loader：行显示", () => {
     )) as LoaderData;
 
     expect(data.rows.map((row) => row.subjectLabel)).toEqual([
-      `Auckland Builders (${org.id})`,
-      "Sue (worker-subject)",
+      "Auckland Builders",
+      "Sue",
       "—",
     ]);
     expect(data.rows.map((row) => row.scopeLabel)).toEqual([
@@ -463,7 +465,7 @@ describe("/operator/audit-log loader：行显示", () => {
     ]);
   });
 
-  it("数据主体取不到名字（user / organization 都查不到）：只显示一次 id，不拼成「id (id)」", async () => {
+  it("数据主体取不到名字（user / organization 都查不到）：显示缩短 id（#3306），activeSubjectName 仍回落 id 本身供标签缩短", async () => {
     const { route, commitLogin } = await loadRoute();
     const ghost = "00000000-0000-4000-8000-000000003246";
     await seedAuditEntries([
@@ -476,16 +478,25 @@ describe("/operator/audit-log loader：行显示", () => {
       loaderArgs({ Cookie: cookie }, `${PAGE_URL}?subject=${ghost}`),
     )) as LoaderData;
 
-    expect(data.rows.map((row) => row.subjectLabel)).toEqual([ghost, ghost]);
+    expect(data.rows.map((row) => row.subjectLabel)).toEqual([
+      "00000000…",
+      "00000000…",
+    ]);
     expect(data.activeSubjectName).toBe(ghost);
   });
 
-  it("对象为空显示 —，有对象显示「类型 id」原样", async () => {
+  it("对象为空显示 —，有对象显示「类型 缩短id」：短 id 原样，UUID 缩短（#3306）", async () => {
     const { route, commitLogin } = await loadRoute();
+    const uuid = "0f1e2d3c-4b5a-4987-8c9d-0e1f2a3b4c5d";
     await seedAuditEntries([
       {
         action: "dispute.orderRework",
         object: { type: "assignment", id: "asg-9" },
+        reason: "工艺不合格",
+      },
+      {
+        action: "dispute.orderRework",
+        object: { type: "assignment", id: uuid },
         reason: "工艺不合格",
       },
       { action: "credential.approve" },
@@ -498,7 +509,14 @@ describe("/operator/audit-log loader：行显示", () => {
 
     expect(data.rows.map((row) => row.objectLabel)).toEqual([
       "—",
+      "assignment 0f1e2d3c…",
       "assignment asg-9",
+    ]);
+    // 完整 id 另带一行，供单元格 title 用。
+    expect(data.rows.map((row) => row.objectId)).toEqual([
+      null,
+      uuid,
+      "asg-9",
     ]);
   });
 
@@ -507,7 +525,8 @@ describe("/operator/audit-log loader：行显示", () => {
     const repo = state.repo!;
     const actors: AuditActor[] = [];
     for (let i = 0; i < 5; i++) {
-      const id = `operator-bulk-${i}`;
+      // 12 位以内的短 id：显示原样（超长的会被 #3306 缩成前 8 位，分不出轮换）。
+      const id = `op-bulk-${i}`;
       await repo.createUser({
         id,
         phone: `+6421100000${i}`,
@@ -547,7 +566,7 @@ describe("/operator/audit-log loader：行显示", () => {
     expect(getOrganization).toHaveBeenCalledWith(org.id);
     // 倒序 + 操作人轮换：第 j 行是第 49-j 条写入，操作人是其 i%5。
     expect(data.rows.map((row) => row.actorLabel)).toEqual(
-      Array.from({ length: 50 }, (_, j) => `operator-bulk-${(49 - j) % 5}`),
+      Array.from({ length: 50 }, (_, j) => `op-bulk-${(49 - j) % 5}`),
     );
   });
 });
