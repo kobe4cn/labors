@@ -150,6 +150,11 @@ test("Requester：发布页 review 步骤选照片、看到不拍门牌提示；
   await requesterPage
     .locator('select[name="categoryId"]')
     .selectOption("general-repair");
+  // 选完断言值（#3461）：goto 已等 networkidle，这里只补兜底断言——水合
+  // 若仍把受控 select 重置成空，当场红，不等后面的照片步骤才暴露。
+  await expect(
+    requesterPage.locator('select[name="categoryId"]'),
+  ).toHaveValue("general-repair");
   await requesterPage.locator('input[name="title"]').fill(JOB_TITLE);
   await requesterPage
     .locator('textarea[name="description"]')

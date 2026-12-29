@@ -2664,6 +2664,114 @@ export function repositoryContract(
       },
     );
 
+    // #3299：Grab 前置检查与 getAssignmentForJob 改走的按 Job 读取，
+    // 一条查询、不随全表增长。只含这些 Job 的全部行（任何状态，含放弃
+    // 的旧行与 No-show 行），按写入顺序（seq）升序；jobIds 为空不查库
+    // 返回 []，形状不合法的 id 忽略。
+    it("listAssignmentsForJobs 只返回这些 Job 的 Assignment：任何状态（含放弃的旧行、No-show 行）都在，别的 Job 不串、按 seq 升序（#3299）", async () => {
+      const at = new Date("2026-01-05T09:30:00.000Z");
+      // 两个 Job 上的行交错写入，锁「按 seq 排」而不是「按 Job 分块」；
+      // 时间窗错开，避开重叠拦截（#479）。
+      const grabbedJob = await repo.saveJob(newJobWithWindow(1, 9, 10));
+      const otherJob = await repo.saveJob(newJobWithWindow(2, 20, 21));
+      const abandonedJob = await repo.saveJob(newJobWithWindow(3, 11, 12));
+      const noShowJob = await repo.saveJob(newJobWithWindow(4, 13, 14));
+      const rejectedJob = await repo.saveJob(newJobWithWindow(5, 15, 16));
+
+      const grabbed = await claimOrFail(repo, grabbedJob.id, "worker-1");
+      const otherClaim = await claimOrFail(repo, otherJob.id, "worker-2");
+      const claimedAbandoned = await claimOrFail(
+        repo,
+        abandonedJob.id,
+        "worker-1",
+      );
+      const claimedNoShow = await claimOrFail(repo, noShowJob.id, "worker-1");
+      const claimedRejected = await claimOrFail(
+        repo,
+        rejectedJob.id,
+        "worker-1",
+      );
+
+      // 四个 Job 各一种状态：grabbed 在用、rejected 打回、放弃
+      //（withdrawn + abandonedAt，Job 回 open）、No-show（withdrawn +
+      // noShowAt）。
+      expect(
+        await repo.transitionAssignment(
+          { ...claimedRejected, status: "rejected" },
+          preWithoutVariations("grabbed", 0),
+        ),
+      ).toBeDefined();
+      expect(
+        await repo.transitionAssignmentAndJobWithEntries(
+          { ...claimedAbandoned, status: "withdrawn", abandonedAt: at },
+          preWithoutVariations("grabbed", 0),
+          "open",
+          [],
+        ),
+      ).toBeDefined();
+      expect(
+        await repo.transitionAssignment(
+          { ...claimedNoShow, status: "withdrawn", noShowAt: at },
+          preWithoutVariations("grabbed", 0),
+        ),
+      ).toBeDefined();
+      // 放弃后 Job 回 open，别人再抢：同一 Job 上旧行在前、新行在后，
+      // getAssignmentForJob 取最后一条依赖这个顺序（#3063）。
+      const regrabbed = await claimOrFail(repo, abandonedJob.id, "worker-3");
+
+      // 前置：这些行都在库里、别的 Job 上也有行（过滤不是因为不存在）。
+      const stored = await repo.listAssignments();
+      expect(stored.some((a) => a.id === otherClaim.id)).toBe(true);
+      const wantedJobs = [
+        grabbedJob.id,
+        abandonedJob.id,
+        noShowJob.id,
+        rejectedJob.id,
+      ];
+      const expected = stored.filter((a) => wantedJobs.includes(a.jobId));
+      expect(expected.map((a) => a.id)).toEqual([
+        grabbed.id,
+        claimedAbandoned.id,
+        claimedNoShow.id,
+        claimedRejected.id,
+        regrabbed.id,
+      ]);
+
+      // 只返回这些 Job 的行、按 seq 升序；对象是拷贝（同 listAssignments
+      // 的 copy 写法，内部态不漏出去）。
+      expect(await repo.listAssignmentsForJobs(wantedJobs)).toEqual(expected);
+      // 单个 Job 也一样；放弃的旧行（abandonedAt 有值）与 No-show 行都在。
+      expect(await repo.listAssignmentsForJobs([noShowJob.id])).toEqual(
+        expected.filter((a) => a.jobId === noShowJob.id),
+      );
+      expect(
+        (await repo.listAssignmentsForJobs([abandonedJob.id])).map((a) => a.id),
+      ).toEqual([claimedAbandoned.id, regrabbed.id]);
+    });
+
+    // 空数组不查库、返回 []；形状非法的 id（控制字符、斜杠、全角斜杠、
+    // 空串、超长串）忽略——全部非法时同样返回 []（#3299）。
+    it.each([
+      { jobIds: [], label: "空数组" },
+      { jobIds: ["\u0000job", "job/1", "job／1", "", "x".repeat(129)], label: "全非法" },
+    ])("listAssignmentsForJobs 对 $label 的 jobIds 返回 []", async ({ jobIds }) => {
+      expect(await repo.listAssignmentsForJobs(jobIds)).toEqual([]);
+    });
+
+    // 混合合法与非法的 id：非法的忽略，合法的照常查出（#3299）。
+    it("listAssignmentsForJobs 对混合合法与非法的 jobIds 忽略非法、查出合法 id 的 Job", async () => {
+      const grabbedJob = await repo.saveJob(newJobWithWindow(1, 9, 10));
+      const grabbed = await claimOrFail(repo, grabbedJob.id, "worker-1");
+      expect(
+        await repo.listAssignmentsForJobs([
+          "\u0000job",
+          "job/1",
+          "",
+          grabbedJob.id,
+        ]),
+      ).toEqual([grabbed]);
+    });
+
     // #1999：放弃过（abandonedAt 有值）的 Worker 一次查出，自动分配
     // 拿它排除。只认 abandonedAt——免责退出 / Grab 后取消（withdrawn
     // 无 abandonedAt）不算放弃，不能一并排除。

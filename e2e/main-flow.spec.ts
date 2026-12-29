@@ -72,6 +72,7 @@ import {
 import {
   advanceRefunds,
   backdateReworkOrder,
+  confirmLateTopUp,
   disputes,
   e2ePhotoStore,
   marketplace,
@@ -1432,11 +1433,16 @@ test.describe.serial("主链路", () => {
   test("发布页：改价后服务端旧价格错误消失（#984）", async () => {
     const page = requesterPage!;
     await page.goto("/requester/jobs/new");
+    // networkidle 等 JS 加载完、水合结束（#3391）：goto 只等 load，水合
+    // 前选的值会被受控 select 重置成空。
+    await page.waitForLoadState("networkidle");
     // 填齐价格外的必填字段（时间窗用 loader 的默认值），价格填 0。选
     // plumbing（非送货类）避免送货字段组的 label 干扰。
     await page.getByLabel("Job title").fill("Price error e2e");
     await page.getByLabel("Description").fill("Fill everything except price.");
     await page.getByLabel("Category").selectOption("plumbing");
+    // 选完断言值（#3461）：水合把值重置成空时当场红。
+    await expect(page.getByLabel("Category")).toHaveValue("plumbing");
     await page.getByLabel("Street address").fill("1 Main St");
     await page.getByLabel("Suburb").fill("Ōtāhuhu");
     await page.getByLabel("City").fill("Auckland");
@@ -1474,6 +1480,9 @@ test.describe.serial("主链路", () => {
   test("发布页：Category 下拉与按所选费率的合计卡预览（#305）", async () => {
     const page = requesterPage!;
     await page.goto("/requester/jobs/new");
+    // networkidle 等 JS 加载完、水合结束（#3391）：goto 只等 load，水合
+    // 前选的值会被受控 select 重置成空。
+    await page.waitForLoadState("networkidle");
 
     // 下拉：空值 placeholder + 15 个预置项，第一项 Delivery / pickup
     //（option 不是 input，首项空值改看 select 自身的值）。
@@ -1496,6 +1505,8 @@ test.describe.serial("主链路", () => {
     //（15000 × 5% = 750）；支付手续费按全局 2.7% + $0.30、基数价格 +
     // Service Fee（15750 × 2.7% = 425 + 30 = 455），合计 16205（#2993）。
     await category.selectOption("plumbing");
+    // 选完断言值（#3461）：水合把值重置成空时当场红，不等合计卡金额。
+    await expect(category).toHaveValue("plumbing");
     await page.getByLabel("Job price").fill("150");
     await expect(page.getByText("NZ$7.50")).toBeVisible();
     await expect(page.getByText("NZ$4.55")).toBeVisible();
@@ -1504,6 +1515,7 @@ test.describe.serial("主链路", () => {
 
     // 切回 placeholder：金额消失，回到待计算文案（#3405，不再回落 0）。
     await category.selectOption("");
+    await expect(category).toHaveValue("");
     await expect(page.getByText("NZ$7.50")).toHaveCount(0);
     await expect(page.getByText("NZ$162.05")).toHaveCount(0);
     await expect(page.getByText(pending)).toHaveCount(2);
@@ -1631,9 +1643,13 @@ test.describe.serial("主链路", () => {
   test("发布页：选 Delivery 出现送货字段与地址小标题，改选 Plumbing 消失（#598）", async () => {
     const page = requesterPage!;
     await page.goto("/requester/jobs/new");
+    // networkidle 等 JS 加载完、水合结束（#3391）：goto 只等 load，水合
+    // 前选的值会被受控 select 重置成空；选完各断言一次值（#3461）兜底。
+    await page.waitForLoadState("networkidle");
 
     const category = page.getByLabel("Category");
     await category.selectOption("delivery");
+    await expect(category).toHaveValue("delivery");
     await expect(page.getByText("Pickup address", { exact: true })).toBeVisible();
     await expect(page.getByText("Drop-off address")).toBeVisible();
     for (const label of [
@@ -1650,6 +1666,7 @@ test.describe.serial("主链路", () => {
 
     // 改选 Plumbing：字段组与两个小标题都消失，取货地址四字段照常。
     await category.selectOption("plumbing");
+    await expect(category).toHaveValue("plumbing");
     await expect(page.getByText("Pickup address", { exact: true })).toHaveCount(0);
     await expect(page.getByText("Drop-off address")).toHaveCount(0);
     for (const name of [
@@ -1680,7 +1697,11 @@ test.describe.serial("主链路", () => {
 
     // zh-CN：小标题与送货字段是中文（下拉 label 也换了，改按 name 选）。
     await switchLang(page, "zh-CN", "/requester/jobs/new");
+    await page.waitForLoadState("networkidle");
     await page.locator('select[name="categoryId"]').selectOption("delivery");
+    await expect(page.locator('select[name="categoryId"]')).toHaveValue(
+      "delivery",
+    );
     await expect(page.getByText("取货地址")).toBeVisible();
     await expect(page.getByText("送达地址")).toBeVisible();
     await expect(page.getByLabel("提货单号")).toBeVisible();
@@ -1720,6 +1741,9 @@ test.describe.serial("主链路", () => {
       } else {
         await switchLang(page, "zh-CN", "/requester/jobs/new");
         await expect(page.getByText("时间与地点")).toBeVisible();
+        // en 分支的 goto 已带 networkidle；zh-CN 走 switchLang（只等
+        // load），这里补等水合（#3391）。
+        await page.waitForLoadState("networkidle");
       }
       const pickup = page.getByRole("combobox", {
         name: c.pickup,
@@ -1728,6 +1752,10 @@ test.describe.serial("主链路", () => {
       await expect(pickup).toHaveAccessibleDescription(c.help);
 
       await page.locator('select[name="categoryId"]').selectOption("delivery");
+      // 选完断言值（#3461）：水合把值重置成空时当场红。
+      await expect(page.locator('select[name="categoryId"]')).toHaveValue(
+        "delivery",
+      );
       const dropoff = page.getByRole("combobox", {
         name: c.dropoff,
         exact: true,
@@ -1804,6 +1832,8 @@ test.describe.serial("主链路", () => {
       .getByLabel("Description")
       .fill("Autocomplete is on, the upstream stub answers 503.");
     await page.getByLabel("Category").selectOption("plumbing");
+    // 选完断言值（#3461）：水合把受控 select 重置成空时当场红。
+    await expect(page.getByLabel("Category")).toHaveValue("plumbing");
     await page.getByLabel("Job price").fill("150");
 
     // 生产构建没有支付网关：页面不渲染提交按钮（#396 起确认步骤的付款
@@ -1851,6 +1881,10 @@ test.describe.serial("主链路", () => {
       await page.goto("/requester/jobs/new", { waitUntil: "networkidle" });
       // 字段按 name 定位：zh-CN 下标签是中文，同一个函数两种语言都能用。
       await page.locator('select[name="categoryId"]').selectOption("plumbing");
+      // 选完断言值（#3461）：goto 已等 networkidle，这里补兜底断言。
+      await expect(page.locator('select[name="categoryId"]')).toHaveValue(
+        "plumbing",
+      );
       await page.locator('input[name="title"]').fill("Job photos e2e");
       await page
         .locator('textarea[name="description"]')
@@ -1983,6 +2017,8 @@ test.describe.serial("主链路", () => {
     await page.getByLabel("Job title").fill("Lookup id e2e");
     await page.getByLabel("Description").fill("Candidate selected, id carried.");
     await page.getByLabel("Category").selectOption("plumbing");
+    // 选完断言值（#3461）：水合把受控 select 重置成空时当场红。
+    await expect(page.getByLabel("Category")).toHaveValue("plumbing");
     await page.getByLabel("Job price").fill("150");
     const submitted = page.waitForResponse(
       (response) =>
@@ -2011,6 +2047,8 @@ test.describe.serial("主链路", () => {
     const page = requesterPage!;
     await page.goto("/requester/jobs/new", { waitUntil: "networkidle" });
     await page.getByLabel("Category").selectOption("delivery");
+    // 选完断言值（#3461）：goto 已等 networkidle，这里补兜底断言。
+    await expect(page.getByLabel("Category")).toHaveValue("delivery");
 
     const pickupStreet = page.getByRole("combobox", {
       name: "Street address",
@@ -2144,6 +2182,8 @@ test.describe.serial("主链路", () => {
     const page = requesterPage!;
     await page.goto("/requester/jobs/new", { waitUntil: "networkidle" });
     await page.getByLabel("Category").selectOption("delivery");
+    // 选完断言值（#3461）：goto 已等 networkidle，这里补兜底断言。
+    await expect(page.getByLabel("Category")).toHaveValue("delivery");
 
     const dropoffStreet = page.getByRole("combobox", {
       name: "Drop-off street address",
@@ -2535,6 +2575,8 @@ test.describe.serial("主链路", () => {
 
     // 送达组：delivery 类目下多一个 p[role=status]，取货在前、送达在后。
     await page.getByLabel("Category").selectOption("delivery");
+    // 选完断言值（#3461）：水合把受控 select 重置成空时当场红。
+    await expect(page.getByLabel("Category")).toHaveValue("delivery");
     await expect(status).toHaveCount(2);
     const dropoffStatus = status.nth(1);
     await expect(dropoffStatus).toHaveText("");
@@ -2624,6 +2666,10 @@ test.describe.serial("主链路", () => {
         .fill("No favorites, no senior workers yet.");
       // select 的 label 也随语言变，改按 name 定位（同上面送货字段用例）。
       await page.locator('select[name="categoryId"]').selectOption("plumbing");
+      // 选完断言值（#3461）：水合把受控 select 重置成空时当场红。
+      await expect(page.locator('select[name="categoryId"]')).toHaveValue(
+        "plumbing",
+      );
       await page.getByLabel(labels.street).fill("1 Main St");
       await page.getByLabel(labels.suburb, { exact: true }).fill("Ōtāhuhu");
       await page.getByLabel(labels.city, { exact: true }).fill("Auckland");
@@ -2715,6 +2761,10 @@ test.describe.serial("主链路", () => {
       .getByLabel("Description")
       .fill("Expected public time follows the candidates.");
     await page.locator('select[name="categoryId"]').selectOption(categoryId);
+    // 选完断言值（#3461）：goto 已等 networkidle，这里补兜底断言。
+    await expect(page.locator('select[name="categoryId"]')).toHaveValue(
+      categoryId,
+    );
     await page.getByLabel("Street address").fill("1 Main St");
     await page.getByLabel("Suburb", { exact: true }).fill("Ōtāhuhu");
     await page.getByLabel("City", { exact: true }).fill("Auckland");
@@ -2891,6 +2941,10 @@ test.describe.serial("主链路", () => {
     await page.getByLabel("工单标题").fill("Publish as org e2e");
     await page.getByLabel("工单描述").fill("Tidy up the office garden.");
     await page.locator('select[name="categoryId"]').selectOption("plumbing");
+    // 选完断言值（#3461）：水合把受控 select 重置成空时当场红。
+    await expect(page.locator('select[name="categoryId"]')).toHaveValue(
+      "plumbing",
+    );
     await page.getByLabel("街道地址").fill("1 Main St");
     await page.getByLabel("城区", { exact: true }).fill("Ōtāhuhu");
     await page.getByLabel("城市", { exact: true }).fill("Auckland");
@@ -2973,6 +3027,10 @@ test.describe.serial("主链路", () => {
       await page.getByLabel("工单标题").fill("Revoked org e2e");
       await page.getByLabel("工单描述").fill("Tidy up the office garden.");
       await page.locator('select[name="categoryId"]').selectOption("plumbing");
+      // 选完断言值（#3461）：水合把受控 select 重置成空时当场红。
+      await expect(page.locator('select[name="categoryId"]')).toHaveValue(
+        "plumbing",
+      );
       await page.getByLabel("街道地址").fill("1 Main St");
       await page.getByLabel("城区", { exact: true }).fill("Ōtāhuhu");
       await page.getByLabel("城市", { exact: true }).fill("Auckland");
@@ -4299,9 +4357,11 @@ test.describe.serial("主链路", () => {
 
     // #3007 交叉核对：运营 Job 资金流水（finance）的收款合计是这张单
     // 所有成功付款的实付（120.00 + 6.00 + 3.70 = NZ$129.70，降价退款
-    // 不动收款），详情页合计等于收款合计 − 退款合计（净实付 129.70 −
-    // 10.50 = NZ$119.20）。必须在下面取消之前比对：已退款的单详情页
-    // 不再渲染 PriceBreakdown。
+    // 不动收款），详情页合计等于收款合计 − 退款合计 − 待派发（净实付
+    // 129.70 − 0 − 10.50 = NZ$119.20）。#3427 起 Refunded 只计实际退
+    // 成功：降价退款还没派发到网关，退款合计是 0、差额进「Refund
+    // awaiting dispatch」单列。必须在下面取消之前比对：已退款的单详情
+    // 页不再渲染 PriceBreakdown。
     const finance = await ledgerFinance();
     await finance.goto(`/operator/jobs/${job.id}/ledger`);
     const decreaseTotals = ledgerTotalsCard(finance);
@@ -4311,9 +4371,14 @@ test.describe.serial("主链路", () => {
       decreaseTotals,
       "Refunded to requester",
     );
+    const awaiting = await ledgerTotalsRowCents(
+      decreaseTotals,
+      "Refund awaiting dispatch",
+    );
     expect(collected).toBe(12_970);
-    expect(refunded).toBe(1_050);
-    expect(collected - refunded).toBe(11_920);
+    expect(refunded).toBe(0);
+    expect(awaiting).toBe(1_050);
+    expect(collected - refunded - awaiting).toBe(11_920);
 
     // 中英文都要覆盖（口径见 prep 的 sandcastle:decided 评论）：中文再
     // 断言价格区两行与合计卡的收款 / 退款，断言完切回英文（两个账号
@@ -4328,7 +4393,9 @@ test.describe.serial("主链路", () => {
     await switchLang(finance, "zh-CN", `/operator/jobs/${job.id}/ledger`);
     const zhTotals = ledgerTotalsCard(finance);
     expect(await ledgerTotalsRowCents(zhTotals, "收款合计")).toBe(12_970);
-    expect(await ledgerTotalsRowCents(zhTotals, "退款合计")).toBe(1_050);
+    // #3427：退款还没派发时退款合计 0、差额进「待派发」单列。
+    expect(await ledgerTotalsRowCents(zhTotals, "退款合计")).toBe(0);
+    expect(await ledgerTotalsRowCents(zhTotals, "待派发")).toBe(1_050);
     await switchLang(finance, "en", `/operator/jobs/${job.id}/ledger`);
     await switchLang(page, "en", `/requester/jobs/${job.id}`);
 
@@ -5909,6 +5976,87 @@ test.describe.serial("主链路", () => {
 
     await cancelE2eJob("requester-1", job.id);
     await cancelE2eJob("requester-1", staleJob.id);
+  });
+
+  // webhook 抢先付款后再放弃补付（#3407，PAY-040，ADR 0018）：夹具直写库
+  // 造 pending Price Change 补付并写 PI id（confirmTopUp 只认记录上的
+  // intent），打开详情页点「放弃补付」弹出确认框后，后台用
+  // confirmLateTopUp（与 webhook 同一命令）把这笔推进成 applied——价格
+  // 120 → 150、账本多 Secured Amount 与 Service Fee 两笔。再点确认：
+  // action 回 409，页面出现 role="alert" 的「无法放弃」提示，URL 仍是
+  // 本详情页，价格与账本不再变动；中文界面同一流程用第二张单验文案。
+  test("放弃补付时 webhook 已先付款：显示「这笔补付已经付款成功，无法放弃」提示、仍在本页、价格账本不变，中英两套（#3407）", async () => {
+    const page = requesterPage!;
+    const ledgerCount = async (jobId: string) =>
+      (await repo.listLedgerEntries()).filter((e) => e.jobId === jobId)
+        .length;
+    const seedPaidAfterDialog = async (
+      title: string,
+      abandonName: string,
+    ) => {
+      const job = await publishE2eJob("requester-1", title);
+      const topUp = await repo.savePendingTopUp({
+        jobId: job.id,
+        kind: "price_change",
+        newPrice: assertCents(15000),
+        amount: assertCents(3000),
+        fee: assertCents(150),
+      });
+      const intentId = `pi_e2e3407${Date.now()}`;
+      await repo.setTopUpPaymentIntent(topUp.id, intentId);
+      await page.goto(`/requester/jobs/${job.id}`);
+      const abandon = page.getByRole("button", { name: abandonName });
+      await expect(abandon).toHaveCount(1);
+      await abandon.click();
+      const dialog = page.getByRole("dialog");
+      await expect(dialog).toBeVisible();
+      // 确认框开着时 webhook 先到：补付转 applied，价格与账本已变。
+      await confirmLateTopUp(topUp.id, intentId);
+      expect((await repo.getTopUp(topUp.id))?.status).toBe("applied");
+      expect((await repo.getJob(job.id))?.price).toBe(15000);
+      const ledgerAfterWebhook = await ledgerCount(job.id);
+      const response = page.waitForResponse(
+        (r) =>
+          r.request().method() === "POST" &&
+          new URL(r.url()).pathname.startsWith(`/requester/jobs/${job.id}`),
+      );
+      await dialog.getByRole("button", { name: abandonName }).click();
+      expect((await response).status()).toBe(409);
+      return { job, topUp, ledgerAfterWebhook };
+    };
+
+    const en = await seedPaidAfterDialog(
+      "E2E abandon top-up already paid job",
+      "Abandon top-up",
+    );
+    await expect(
+      page.getByRole("alert").filter({
+        hasText:
+          "This top-up has already been paid, so it can no longer be abandoned",
+      }),
+    ).toBeVisible();
+    await expect(page).toHaveURL(new RegExp(`/requester/jobs/${en.job.id}$`));
+    expect((await repo.getTopUp(en.topUp.id))?.status).toBe("applied");
+    expect((await repo.getJob(en.job.id))?.price).toBe(15000);
+    expect(await ledgerCount(en.job.id)).toBe(en.ledgerAfterWebhook);
+
+    await switchLang(page, "zh-CN", "/requester/jobs");
+    const zh = await seedPaidAfterDialog(
+      "E2E abandon top-up already paid zh job",
+      "放弃补付",
+    );
+    await expect(
+      page
+        .getByRole("alert")
+        .filter({ hasText: "这笔补付已经付款成功，无法放弃" }),
+    ).toBeVisible();
+    await expect(page).toHaveURL(new RegExp(`/requester/jobs/${zh.job.id}$`));
+    expect((await repo.getJob(zh.job.id))?.price).toBe(15000);
+    expect(await ledgerCount(zh.job.id)).toBe(zh.ledgerAfterWebhook);
+    await switchLang(page, "en", "/requester/jobs");
+
+    await cancelE2eJob("requester-1", en.job.id);
+    await cancelE2eJob("requester-1", zh.job.id);
   });
 
   // 补付权限（#2353，#2172 拆 3/4，ADR 0010 / 0018）：Organization 单的
@@ -15890,6 +16038,9 @@ test.describe.serial("主链路", () => {
       const category = requester.getByLabel("Category");
       const option = category.locator(`option[value="${categoryId}"]`);
       await requester.goto("/requester/jobs/new");
+      // networkidle 等水合（#3391）：goto 只等 load，水合前选的值会被
+      // 受控 select 重置成空。
+      await requester.waitForLoadState("networkidle");
       await expect(option).toHaveText(nameEn);
       await category.selectOption(categoryId);
       await expect(category).toHaveValue(categoryId);
@@ -16177,8 +16328,13 @@ test.describe.serial("主链路", () => {
     });
     try {
       await requester.goto("/requester/jobs/new");
+      // networkidle 等 JS 加载完、水合结束（#3391）：goto 只等 load，
+      // 水合前选的值会被受控 select 重置成空，区间提示就按空 Category
+      // 算；选完各断言一次值（#3461）兜底。
+      await requester.waitForLoadState("networkidle");
       const category = requester.getByLabel("Category");
       await category.selectOption("painting");
+      await expect(category).toHaveValue("painting");
       const price = requester.getByLabel("Job price");
 
       // 价格 30 对下限 50：区间 + 偏低 40%（(50-30)/50 四舍五入）。
@@ -16201,6 +16357,7 @@ test.describe.serial("主链路", () => {
 
       // 换到没配区间的 Plumbing（预置 NULL）：区间也不显示。
       await category.selectOption("plumbing");
+      await expect(category).toHaveValue("plumbing");
       await expect(
         requester.getByText(/Suggested price range:/),
       ).toHaveCount(0);
@@ -20548,8 +20705,9 @@ test.describe.serial("主链路", () => {
   });
 
   // #3123（票面 Browser check，G4 LEDG-005）：资金流水 Totals 的
-  // 「Refunded to requester」扣除失败 / 取消的网关退款，单列「Refund
-  // failed」。专用 Requester 发一张单、Grab 前取消（三条退款分录：价格
+  // 「Refunded to requester」只计实际退成功（#3427），失败 / 取消的
+  // 网关退款不在其中、单列「Refund failed」。专用 Requester 发一张单、
+  // Grab 前取消（三条退款分录：价格
   // 12000 + 平台服务费 600 + 支付手续费 370），三条各直写一笔 25 小时前
   // 发出、最新状态 failed 的平台退款（写法同 #2371）：合计卡退款 NZ$0.00、
   // 退款失败 NZ$129.70，中英文各看一遍。再到登记页把三笔逐一作废（UI），
@@ -20648,9 +20806,15 @@ test.describe.serial("主链路", () => {
         await expect(failedRows).toHaveCount(remaining);
       }
     }
-    // 三笔都作废后区块只剩空状态一行（空状态也渲染成 tbody tr）。
-    await expect(failedRows).toHaveCount(1);
-    await expect(failedRows).toHaveText("No failed refunds");
+    // 三笔都作废后区块不渲染表格（#3451：空态不再是 tbody 的一行），
+    // 只显示空态文案；先按元素确认区块标题唯一，再断言空表与空态。
+    await expect(failedHeading).toHaveCount(1);
+    await expect(failedRows).toHaveCount(0);
+    await expect(
+      failedHeading
+        .locator("..")
+        .getByText("No failed refunds", { exact: true }),
+    ).toBeVisible();
 
     // 重派成功（直写）：退款回到合计，「Refund failed」行不渲染。
     await seedRefunds("succeeded", new Date());
@@ -20738,6 +20902,20 @@ test.describe.serial("主链路", () => {
     await expect(dialog.getByText("Payable: NZ$120.00")).toBeVisible();
     await expect(dialog.getByText("Recovery deducted: -NZ$12.34")).toBeVisible();
     await expect(dialog.getByText("Actual payout: NZ$107.66")).toBeVisible();
+    // #3329（POUT-037）：弹窗列出本批工人明细（工人 / 笔数 / 实付金额），
+    // 每位工人一行；合计行金额等于实付总额与确认按钮金额。
+    const confirmTable = dialog.getByRole("table");
+    await expect(confirmTable.getByRole("columnheader")).toHaveText([
+      "Worker",
+      "Entries",
+      "Amount",
+    ]);
+    const confirmRows = confirmTable.locator("tbody tr");
+    await expect(confirmRows).toHaveCount(1);
+    await expect(confirmRows.locator("td").nth(0)).toHaveText("Worker 1");
+    await expect(confirmRows.locator("td").nth(2)).toHaveText("NZ$107.66");
+    const confirmTotal = dialog.locator("p").filter({ hasText: /^Total/ });
+    await expect(confirmTotal).toContainText("NZ$107.66");
     await dialog
       .getByRole("button", { name: "Confirm payout NZ$107.66" })
       .click();
@@ -21395,9 +21573,9 @@ test.describe.serial("主链路", () => {
         .toBeLessThanOrEqual(0);
       const rootWrap = page.locator("body > div.flex.min-h-0");
       await expect.poll(() => overflowOf(rootWrap)).toBeLessThanOrEqual(0);
-      // 历史表格（较宽的金额 / 状态列）在容器内横滚；抽屉没开，页面上
-      // 只有历史这一个 DataTable 表格容器（统计卡不是 DataTable）。
-      const tableWrap = page
+      // 历史表格（较宽的金额 / 状态列）在容器内横滚。限定在历史区块内：
+      // 确认弹窗（#3329 起带工人明细 DataTable）在 DOM 里排在前面。
+      const tableWrap = historySection
         .locator("div.overflow-auto.rounded-control.border.border-border")
         .first();
       await expect.poll(() => overflowOf(tableWrap)).toBeGreaterThan(0);
@@ -27624,6 +27802,30 @@ test.describe.serial("主链路", () => {
       exact: true,
     });
     await expect(reassign).toHaveCount(1);
+    // #3329：先填一名被 Ban 的 Worker：字段下显示专用提示，不出现通用
+    // 提示，Claim 仍是 Refused。
+    const bannedWorkerId = `e2e-banned-${crypto.randomUUID()}`;
+    await repo.createUser({
+      id: bannedWorkerId,
+      phone: `+6421${String(Date.now()).slice(-7)}`,
+      role: "worker",
+    });
+    await repo.banWorker({
+      workerId: bannedWorkerId,
+      operatorId: "operator-1",
+      reason: "e2e #3329",
+      expiresAt: null,
+      at: new Date(),
+    });
+    await page.getByLabel("Worker id", { exact: true }).fill(bannedWorkerId);
+    await page.getByLabel("Repair fee (NZD)", { exact: true }).fill("50");
+    await reassign.click();
+    await expect(
+      page.getByText("This Worker is currently banned and cannot be assigned."),
+    ).toBeVisible();
+    await expect(page.getByText("This Worker cannot be assigned.")).toHaveCount(0);
+    await expect(cell(claimRows, "Status")).toHaveText(/^Refused$/);
+
     await page.getByLabel("Worker id", { exact: true }).fill("worker-2");
     await page.getByLabel("Repair fee (NZD)", { exact: true }).fill("50");
     await reassign.click();

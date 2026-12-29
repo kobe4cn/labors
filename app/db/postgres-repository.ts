@@ -2995,6 +2995,21 @@ export class PostgresRepository implements Repository {
     return rows.map(assignmentFromRow);
   }
 
+  async listAssignmentsForJobs(jobIds: readonly string[]) {
+    // 形状非法的 id 先滤掉再去重（同 plausibleIds），空集合不查库。
+    const plausible = plausibleIds(jobIds);
+    if (plausible.length === 0) return [];
+    // 一条查询（#3299：Grab 前置检查与 getAssignmentForJob 不再整表
+    // 读取），排序与 fake 一致（seq 升序 = 写入顺序）；任何状态都在，
+    // 走 assignments_job_id_seq_idx。
+    const rows = await this.db
+      .select()
+      .from(schema.assignments)
+      .where(inArray(schema.assignments.jobId, plausible))
+      .orderBy(schema.assignments.seq);
+    return rows.map(assignmentFromRow);
+  }
+
   async listOperatorJobsPage(opts: {
     filter: OperatorJobsFilter;
     limit: number;

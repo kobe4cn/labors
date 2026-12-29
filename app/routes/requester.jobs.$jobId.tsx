@@ -2248,6 +2248,26 @@ export async function action({ request, params }: Route.ActionArgs) {
           candidate.kind === "price_change" && candidate.status === "pending",
       );
       if (!stillPending) {
+        // webhook 抢先（PAY-040，#3407）：已没有 pending 时，这笔
+        // 可能已被 confirmTopUp 推进成 applied（钱已入账、价格已变）。
+        // 确认框带回提交时看到的那笔 topUpId，按 id 核对是本单的 Price
+        // Change 补付且已 applied → 409「无法放弃」，不静默跳回。topUpId
+        // 是页面带来的，不当信任输入：非字符串 / 空串忽略，按 id 查到后
+        // 还要核对 jobId——void、别的单的补付都不在此列，照旧走下面的
+        // 幂等回退。只在没有 pending 时判：还有别的 pending（网关故障等）
+        // 不映射成「已付款」，照旧上抛。
+        const topUpId = form.get("topUpId");
+        if (typeof topUpId === "string" && topUpId !== "") {
+          const applied = await repo.getTopUp(topUpId);
+          if (
+            applied !== undefined &&
+            applied.jobId === job.id &&
+            applied.kind === "price_change" &&
+            applied.status === "applied"
+          ) {
+            return topUpErrorData("abandonFailed");
+          }
+        }
         return redirect(`/requester/jobs/${params.jobId}`);
       }
       throw error;
@@ -3992,6 +4012,10 @@ export default function RequesterJobDetailPage() {
                   onConfirm={() => {
                     const formData = new FormData();
                     formData.set("intent", "abandonTopUp");
+                    // 提交时看到的那笔（#3407）：action 拿它区分「webhook
+                    // 已把这笔推进成 applied」（409 无法放弃）与幂等的
+                    // 重复提交（302 回本页）。
+                    formData.set("topUpId", pendingTopUp.id);
                     submit(formData, { method: "post", action: "." });
                   }}
                 >

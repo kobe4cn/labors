@@ -426,7 +426,15 @@ async function resetFeeRateState(): Promise<void> {
 /** 发布页填表（Category + 内容 + 地址 + 价格，抄自
  * requester-post-job-fee-rates 的 fillPostJobForm）。 */
 async function fillPostJobForm(page: Page, title: string): Promise<void> {
-  await page.locator('select[name="categoryId"]').selectOption(JOB_CATEGORY);
+  // networkidle 等 JS 加载完、水合结束（写法同 #3460）：水合前选的
+  // Category 会被受控 select 重置成空（#3391 的 CI 偶发根因），合计卡
+  // Service Fee 就按 0 算。
+  await page.waitForLoadState("networkidle");
+  const categorySelect = page.locator('select[name="categoryId"]');
+  await categorySelect.selectOption(JOB_CATEGORY);
+  // 水合完成的兜底证据：若水合仍把值重置，这里当场红，而不是等合计卡
+  // 金额断言才暴露成 NZ$0.00。
+  await expect(categorySelect).toHaveValue(JOB_CATEGORY);
   await page.locator('input[name="title"]').fill(title);
   await page
     .locator('textarea[name="description"]')
@@ -436,6 +444,9 @@ async function fillPostJobForm(page: Page, title: string): Promise<void> {
   await page.locator('input[name="addressCity"]').fill("Auckland");
   await page.locator('input[name="addressPostcode"]').fill("1062");
   await page.locator('input[name="price"]').fill(PRICE_INPUT);
+  // 填完价格再断言一次：水合发生在 select 之后、填表中途把值重置的情
+  // 况，这里也能抓到。
+  await expect(categorySelect).toHaveValue(JOB_CATEGORY);
 }
 
 /**
@@ -704,9 +715,9 @@ test.describe.serial("费率走通：排期到点生效前后各页金额（#299
     await expectTotalCard(requester, JOB_A.fee, JOB_A.paymentFee, JOB_A.total);
 
     // ---- 财务：从 Operator Job 详情「Funds ledger」进 Job B 资金流水：
-    // 分录类型「Payment Fee」一行 NZ$3.90，Totals 五行——Collected 是
-    // 实收三项合计 NZ$123.90，Platform service fee NZ$0.00、Payment Fee
-    // NZ$3.90。----
+    // 分录类型「Payment Fee」一行 NZ$3.90，Totals——Collected 是实收三项
+    // 合计 NZ$123.90、Payment Fee NZ$3.90；#3427 起净额 0 的行不显示，
+    // 零费率的 Platform service fee（NZ$0.00）不再列出。----
     await openOperatorJobDetail(finance, jobBId);
     await expect(
       finance.getByRole("heading", { level: 1, name: JOB_B.title, exact: true }),
@@ -745,14 +756,12 @@ test.describe.serial("费率走通：排期到点生效前后各页金额（#299
       "Collected",
       "Refunded to requester",
       "Paid to workers",
-      "Platform service fee",
       "Payment Fee",
     ]);
     await expect(totalsCard.locator("dd")).toHaveText([
       nzd(JOB_B_CENTS.total),
       nzd(0),
       nzd(0),
-      nzd(JOB_B_CENTS.fee),
       nzd(JOB_B_CENTS.paymentFee),
     ]);
 
@@ -773,12 +782,16 @@ test.describe.serial("费率走通：排期到点生效前后各页金额（#299
         const page = await requesterDevice.newPage();
         await page.route("https://js.stripe.com/**", (route) => route.abort());
 
-        // 发单页：合计卡按新费率四行。
+        // 发单页：合计卡按新费率四行。networkidle 等水合（#3391）：
+        // goto 只等 load，水合前选的值会被受控 select 重置成空，合计卡
+        // 按 0 算。
         await page.goto("/requester/jobs/new");
-        await page
-          .locator('select[name="categoryId"]')
-          .selectOption(JOB_CATEGORY);
+        await page.waitForLoadState("networkidle");
+        const categorySelect = page.locator('select[name="categoryId"]');
+        await categorySelect.selectOption(JOB_CATEGORY);
+        await expect(categorySelect).toHaveValue(JOB_CATEGORY);
         await page.locator('input[name="price"]').fill(PRICE_INPUT);
+        await expect(categorySelect).toHaveValue(JOB_CATEGORY);
         await expectTotalCard(page, JOB_B.fee, JOB_B.paymentFee, JOB_B.total);
         await expectTotalCardAligned(page, device);
         await expectNoHorizontalOverflow(page, device);
@@ -824,9 +837,12 @@ test.describe.serial("费率走通：排期到点生效前后各页金额（#299
             has: page.getByRole("heading", { name: "Totals", exact: true }),
           });
         await expect(deviceTotals).toHaveCount(1);
+        // #3427：Job B 服务费净额为 0，Totals 不再渲染「Platform service
+        // fee」行，金额列从 5 行变 4 行（Collected / Refunded / Paid /
+        // Payment Fee）。
         await expectAmountColumnAligned(
           deviceTotals.locator("dd span.tabular-nums"),
-          5,
+          4,
           device,
           "资金流水 Totals 金额",
         );
