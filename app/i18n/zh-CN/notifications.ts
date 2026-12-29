@@ -50,7 +50,7 @@ const zhCN: Record<keyof typeof enNotifications, string> = {
   //「重新发单」入口（通知页跳发布页按这张单预填）。Worker 照译名表
   // 写「工人」。
   "notifications.event.jobExpiredUnclaimed":
-    "工单「{title}」到开始时间仍无人抢单，已自动过期，款项（含 Service Fee）已发起原路退回。点开可按这张单重新发单。",
+    "工单「{title}」到开始时间仍无人抢单，已自动过期，款项（含平台服务费）已发起原路退回。点开可按这张单重新发单。",
   // Guarantee 线下转账已退款（#3195，#3056 拆 2/6 之二）：发给发单方，
   // 不带金额与银行流水号，金额与状态在工单详情页看（#27 红线）。Job
   // 照译名表写「工单」，Guarantee 保留英文。发出事件的登记命令由

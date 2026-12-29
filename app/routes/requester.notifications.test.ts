@@ -1216,8 +1216,8 @@ describe("jobExpiredUnclaimed 通知（#3313）：Requester 一侧的双语文�
 
   it("zh-CN：完整文案带 Job 标题（Worker 照译名表写「工人」、Job 写「工单」）", async () => {
     expect(await textsOf("zh-CN")).toEqual([
-      "工单「Garden tidy-up」到开始时间仍无人抢单，已自动过期，款项（含 Service Fee）已发起原路退回。点开可按这张单重新发单。",
-      "工单「job-gone」到开始时间仍无人抢单，已自动过期，款项（含 Service Fee）已发起原路退回。点开可按这张单重新发单。",
+      "工单「Garden tidy-up」到开始时间仍无人抢单，已自动过期，款项（含平台服务费）已发起原路退回。点开可按这张单重新发单。",
+      "工单「job-gone」到开始时间仍无人抢单，已自动过期，款项（含平台服务费）已发起原路退回。点开可按这张单重新发单。",
     ]);
   });
 });
