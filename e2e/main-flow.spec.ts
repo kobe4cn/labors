@@ -21377,9 +21377,9 @@ test.describe.serial("主链路", () => {
         .toBeLessThanOrEqual(0);
       const rootWrap = page.locator("body > div.flex.min-h-0");
       await expect.poll(() => overflowOf(rootWrap)).toBeLessThanOrEqual(0);
-      // 历史表格（较宽的金额 / 状态列）在容器内横滚；抽屉没开，页面上
-      // 只有历史这一个 DataTable 表格容器（统计卡不是 DataTable）。
-      const tableWrap = page
+      // 历史表格（较宽的金额 / 状态列）在容器内横滚。限定在历史区块内：
+      // 确认弹窗（#3329 起带工人明细 DataTable）在 DOM 里排在前面。
+      const tableWrap = historySection
         .locator("div.overflow-auto.rounded-control.border.border-border")
         .first();
       await expect.poll(() => overflowOf(tableWrap)).toBeGreaterThan(0);
