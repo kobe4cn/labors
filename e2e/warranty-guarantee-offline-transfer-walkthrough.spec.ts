@@ -14,7 +14,8 @@
 // 开新 context 直接 goto（渲染检查点、不算流程步），断言金额行不出视口。
 //
 // 共享库不写死全库合计：流水页只看本 Job 的（Totals 按单统计），登记前
-// 后的退款合计按本单断言。文件名以 warranty-guarantee-o 开头、按字母序
+// 后的退款合计按本单断言；对账页 Guarantee 两列按裁决确认前的基线读
+// 差值（#3335 之二）。文件名以 warranty-guarantee-o 开头、按字母序
 // 排在 warranty-guarantee-refund-walkthrough（#3040）之前（workers: 1）：
 // 本票给专用 Worker 留下未入批的应付与未结 Recovery，但没绑银行账户的
 // Worker 不进 #3040 的打款批次行，它的对账差值又按当前库现算，互不影响。
@@ -41,6 +42,10 @@ import {
 import { pngSize } from "./support/job-map";
 import { login } from "./support/login";
 import { clickNav, forbidDirectNavigation } from "./support/navigation";
+import {
+  guaranteeColumnCents,
+  guaranteeReconCard,
+} from "./support/reconciliation";
 import { postStripeWebhookEvent } from "./support/stripe-webhook";
 
 const DESKTOP = { width: 1280, height: 800 } as const;
@@ -73,6 +78,8 @@ const JOB_TITLE = "E2E guarantee offline transfer walkthrough job";
 const CLAIM_DESCRIPTION = "The resealed shower door still leaks";
 const DISPUTE_STATEMENT = "Worker refused to reseal the shower door.";
 const REFUND_INPUT = "100.00";
+// 裁决金额（分）：对账页两列（#3335 之二）按差值断言用。
+const REFUND_CENTS = 10_000;
 
 // 发单方 Warranty 卡的金额行与两种退款状态行（en，
 // requester.jobDetail.warranty.guaranteeRefund.*：登记前 failed 按 #2975
@@ -177,6 +184,14 @@ async function openFromDisputeList(
   await expect(page).toHaveURL(new RegExp(`${evidenceUrl}$`));
 }
 
+/** Operator：侧栏「Reconciliation」→ 对账页（写法同 #3040 的
+ *  openReconciliation）。 */
+async function openReconciliation(page: Page): Promise<void> {
+  await expandSidebar(page);
+  await clickNav(page, /^Operator main navigation$/, /^Reconciliation$/);
+  await expect(page).toHaveURL(/\/operator\/reconciliation$/);
+}
+
 /** Operator：侧栏「Jobs」→ 列表按标题定位 Job 行 → 详情页 → 页头
  *  「Funds ledger」链接 → 流水页（只有财务看得到这个链接；写法同
  *  #3040 的 openJobLedgerFromJobsNav）。 */
@@ -230,7 +245,7 @@ function ledgerRowOfType(page: Page, type: string): Locator {
 }
 
 test(
-  "照 #3060 Scenario 从各角色导航入口走完 Guarantee 线下转账登记：界面裁决 Refund NZ$100.00、财务确认、派发后 refund.failed、财务在登记页登记线下转账、发单方详情与通知、资金流水计入已退、两机型截图金额行不出视口",
+  "照 #3060 Scenario 从各角色导航入口走完 Guarantee 线下转账登记：界面裁决 Refund NZ$100.00、财务确认、派发后 refund.failed、财务在登记页登记线下转账、发单方详情与通知、资金流水计入已退、对账页两列随失败与登记移动（#3335 之二）、两机型截图金额行不出视口",
   async ({ browser, request }, testInfo) => {
     test.setTimeout(600_000);
 
@@ -297,6 +312,15 @@ test(
       await generalContext.close();
     }
 
+    // ---- 财务：裁决确认前先读对账页两列基线（#3335 之二：赔付分录从
+    //      入账起就算「处理中 / 失败」，基线必须在确认前读，否则看不到
+    //      这笔的增量）。----
+    await openReconciliation(finance);
+    const reconBaseline = await guaranteeColumnCents(
+      guaranteeReconCard(finance),
+      "en",
+    );
+
     // ---- 财务：同样从列表进同一页 → 确认裁决 → Resolved、Claim 显示
     //      Refunded under the Guarantee，赔付分录入账。----
     await openFromDisputeList(finance, JOB_TITLE, evidenceUrl);
@@ -351,6 +375,16 @@ test(
       },
     });
     expect(webhookStatus).toBe(200);
+
+    // ---- 财务：对账页（webhook 失败后，#3335 之二）：「Processing or
+    //      failed」比基线恰好多 NZ$100.00、「Refunded」不变。----
+    await openReconciliation(finance);
+    const afterFailed = await guaranteeColumnCents(
+      guaranteeReconCard(finance),
+      "en",
+    );
+    expect(afterFailed.pending).toBe(reconBaseline.pending + REFUND_CENTS);
+    expect(afterFailed.refunded).toBe(reconBaseline.refunded);
 
     // 普通运营（GENERAL）不能登记线下转账：登记页 loader 与 action 都只放行
     // finance（#3057），带本站 Origin 直接 POST 也回 403、不写库。
@@ -529,6 +563,19 @@ test(
     await expect(
       totalsCard.getByText("Refund failed", { exact: true }),
     ).toHaveCount(0);
+
+    // ---- 财务：对账页（登记后，#3335 之二验收标准）：NZ$100.00 从
+    //      「Processing or failed」移到「Refunded」，两列之和不变。----
+    await openReconciliation(finance);
+    const afterTransfer = await guaranteeColumnCents(
+      guaranteeReconCard(finance),
+      "en",
+    );
+    expect(afterTransfer.pending).toBe(reconBaseline.pending);
+    expect(afterTransfer.refunded).toBe(reconBaseline.refunded + REFUND_CENTS);
+    expect(afterTransfer.refunded + afterTransfer.pending).toBe(
+      reconBaseline.refunded + reconBaseline.pending + REFUND_CENTS,
+    );
 
     // ---- 两机型截图：发单方详情页、通知列表（发单方登录态）与资金
     //      流水页（财务登录态），金额行不出视口宽度。----
