@@ -16393,6 +16393,9 @@ test.describe.serial("主链路", () => {
     await expect(
       page.getByText("Location not provided", { exact: true }),
     ).toHaveCount(0);
+    // 定位没清理过（#3325 第 7 项，4/4）：水印仍是「未提供定位」（上面
+    // 已逐字断言），验收卡上不出现距离档或「定位已按保留期清理」。
+    await expect(page.getByText(/purged per retention policy/)).toHaveCount(0);
 
     // 验收区布局（#407）：sm（≥640）以上前后两栏并排——左栏开工前、
     // 右栏完工后，上边缘对齐；窄屏（390）时完工后一栏排到开工前下方。
@@ -16473,6 +16476,16 @@ test.describe.serial("主链路", () => {
     await expect(
       page.getByText(/ m away| km away|estimated by suburb/),
     ).toHaveCount(0);
+    // 只读块的照片水印与验收卡同一口径（#3325 第 7 项，4/4）：没清理过
+    // 的单仍是「拍摄时间 · Location not provided」，不出现距离档或「定位
+    // 已按保留期清理」。
+    const readonlyWatermarks = page.locator('main img[src^="/photos/"] + p');
+    await expect(readonlyWatermarks).toHaveCount(3);
+    await expect(readonlyWatermarks).toHaveText([
+      ...checkInTimes,
+      ...evidenceTimes,
+    ].map((at) => `${formatDateTime(at, "en")} · Location not provided`));
+    await expect(page.getByText(/purged per retention policy/)).toHaveCount(0);
     await expect(
       page.getByRole("button", { name: "Confirm acceptance" }),
     ).toHaveCount(0);
