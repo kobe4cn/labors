@@ -1351,6 +1351,30 @@ export class PostgresRepository implements Repository {
     return new Map(rows.map((row) => [row.id, row.title]));
   }
 
+  async getJobSuburbs(ids: readonly string[]): Promise<Map<string, string>> {
+    // 非法 id 的整理见 plausibleIds；单条 SELECT，一次调用最多一条 SQL。
+    const plausible = plausibleIds(ids);
+    if (plausible.length === 0) {
+      return new Map();
+    }
+    // 只取 id 与 suburb 两列（#3314）：城区是 Worker 浏览开放 Job 时可见
+    // 的字段（ADR 0019），street / postcode 等 restricted 字段不读进内存，
+    // 也不按 requesterId 过滤（Organization 的 Job requesterId 是 orgId，
+    // ADR 0007）。suburb 为空（NULL / 空串，未填地址）的不进结果，
+    // 调用方回落不带城区的文案。
+    const rows = await this.db
+      .select({ id: schema.jobs.id, suburb: schema.jobs.addressSuburb })
+      .from(schema.jobs)
+      .where(inArray(schema.jobs.id, plausible));
+    const suburbs = new Map<string, string>();
+    for (const row of rows) {
+      if (row.suburb !== null && row.suburb !== "") {
+        suburbs.set(row.id, row.suburb);
+      }
+    }
+    return suburbs;
+  }
+
   async listJobs(): Promise<Job[]> {
     // seq 是插入序号（bigserial），对齐 fake 的「保存顺序即列表顺序」。
     const rows = await this.db.select().from(schema.jobs).orderBy(schema.jobs.seq);

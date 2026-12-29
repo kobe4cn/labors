@@ -200,8 +200,10 @@ test.describe.serial("站内通知往返与新单直达（#1786）", () => {
     );
 
     await worker.goto("/worker/notifications");
+    // #3314（NOTI-006）：newJobAvailable 的文案带城区（publishE2eJob
+    // 默认地址的 suburb）。
     const grabNotice = worker.getByRole("button", {
-      name: `New job "${grabJobTitle}" is available to grab.`,
+      name: `New job "${grabJobTitle}" in Mount Wellington is available to grab.`,
     });
     await expect(grabNotice).toHaveCount(1);
     await grabNotice.click();

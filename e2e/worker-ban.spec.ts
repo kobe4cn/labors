@@ -8,6 +8,7 @@
 // 拨不了服务端时钟，由 #2009 / #2010 的单元测试覆盖，这里只走解除。
 import { expect, test } from "@playwright/test";
 
+import { formatDateTime } from "../app/i18n/datetime";
 import { marketplaceWithInbox, repo } from "./support/db";
 import { login } from "./support/login";
 import { fullPageScreenshot } from "./support/screenshot";
@@ -15,11 +16,17 @@ import { fullPageScreenshot } from "./support/screenshot";
 const WORKER_PHONE = "+64212012001";
 const BAN_REASON = "Repeated no-shows";
 
-// 通知文案（app/i18n/en/notifications.ts，#2011 定稿，不改）。
-const BANNED_NOTICE =
-  "The platform has paused you from grabbing new jobs. Open to see the reason and end date.";
+// 解除通知文案（app/i18n/en/notifications.ts，#2011 定稿，不改）。
 const UNBANNED_NOTICE =
   "You can grab new jobs again. The platform has lifted the pause.";
+
+/** Ban 通知文案（#3314，NOTI-029）：带到期日与理由，通知页渲染时读当前
+ *  Ban 状态拼出来（下着 Ban 看就是这条；解除后回落不带理由的旧文案）。
+ *  到期日与页面同源：core 的 banWorker 原样存 expiresAt，渲染用
+ *  formatDateTime 的 en 文案。 */
+function bannedNoticeText(reason: string, expiresAt: Date): string {
+  return `The platform has paused you from grabbing new jobs until ${formatDateTime(expiresAt, "en")}. Reason: ${reason}. You can grab again automatically after that date; see Me for details.`;
+}
 
 /** 手机宽视口（#2012 验收标准：390 宽截图）。 */
 const MOBILE = { width: 390, height: 844 };
@@ -30,12 +37,14 @@ test(
     const worker = await repo.createUser({ phone: WORKER_PHONE, role: "worker" });
     const { commands, sms } = marketplaceWithInbox();
 
-    // Operator 下 Ban（理由 7 天后到期）。
+    // Operator 下 Ban（理由 7 天后到期）。expiresAt 原样入库（core 只校验
+    // 不改写），通知文案里的到期日就是它 formatDateTime 出来的串。
+    const banExpiresAt = new Date(Date.now() + 7 * 24 * 60 * 60_000);
     await commands.banWorker({
       workerId: worker.id,
       operatorId: "operator-2",
       reason: BAN_REASON,
-      expiresAt: new Date(Date.now() + 7 * 24 * 60 * 60_000),
+      expiresAt: banExpiresAt,
     });
     expect(sms.sent.filter((s) => s.phone === WORKER_PHONE)).toHaveLength(0);
 
@@ -45,9 +54,10 @@ test(
       throw new Error("worker-ban 截图需要固定视口：viewportSize() 为空");
     }
 
-    // 通知页恰好一条 banned 通知按钮。
+    // 通知页恰好一条 banned 通知按钮（#3314：文案带到期日与理由）。
     await page.goto("/worker/notifications");
-    const bannedNotice = page.getByRole("button", { name: BANNED_NOTICE });
+    const noticeText = bannedNoticeText(BAN_REASON, banExpiresAt);
+    const bannedNotice = page.getByRole("button", { name: noticeText });
     await expect(bannedNotice).toHaveCount(1);
     await expect(bannedNotice).toBeVisible();
     await fullPageScreenshot(
@@ -85,7 +95,7 @@ test(
     // 390 宽一套：同样的三个页面。
     await page.setViewportSize(MOBILE);
     await page.goto("/worker/notifications");
-    await expect(page.getByRole("button", { name: BANNED_NOTICE })).toHaveCount(1);
+    await expect(page.getByRole("button", { name: noticeText })).toHaveCount(1);
     await fullPageScreenshot(
       page,
       "test-results/worker-ban/notifications-banned-390.png",
