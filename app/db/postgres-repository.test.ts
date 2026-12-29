@@ -1292,7 +1292,92 @@ describePg("PostgresRepository 契约", () => {
   auditLogContract("PostgresAuditLog", async () => ({
     log: new PostgresAuditLog(pool),
     reset: () => truncateAll(pool),
+    // 造历史记录（#3333 recordView 窗口去重用例）：audit_log 只追加
+    // （触发器拒 UPDATE / DELETE），历史时刻只能在插入时指定 occurred_at
+    // （先例：下面「时间区间 [from, to)」用例）。now() 是本条语句自己的
+    // 时刻，减去 msAgo 毫秒即「msAgo 之前」。
+    seedAt: async (entry, msAgo) => {
+      await pool.query(
+        `INSERT INTO audit_log (
+           id, occurred_at, actor_kind, actor_user_id, action,
+           subject_type, subject_id, object_type, object_id,
+           scope_organization_id, reason
+         ) VALUES (
+           gen_random_uuid(), now() - ($1 * interval '1 millisecond'),
+           $2, $3, $4, $5, $6, $7, $8, $9, $10
+         )`,
+        [
+          msAgo,
+          entry.actor.kind,
+          entry.actor.kind === "user" ? entry.actor.userId : null,
+          entry.action,
+          entry.subject?.type ?? null,
+          entry.subject?.id ?? null,
+          entry.object?.type ?? null,
+          entry.object?.id ?? null,
+          entry.scopeOrganizationId ?? null,
+          entry.reason ?? null,
+        ],
+      );
+    },
   }));
+
+  // recordView（#3333）PG 专属部分：窗口去重行为由合约锁，这里锁查询
+  // 次数——一次 SELECT 加一次 INSERT，不随条目数增长（#1101）；全部被
+  // 去重时只有 SELECT、不发 INSERT。
+  describe("PostgresAuditLog.recordView 查询次数（PG 专属，#3333）", () => {
+    let log: PostgresAuditLog;
+
+    const viewEntry = (userId: string, subjectId: string): AuditEntry => ({
+      actor: { kind: "user", userId },
+      action: "identityPhoto.view",
+      subject: { type: "user", id: subjectId },
+      object: { type: "identityVerification", id: "iv-1" },
+      scopeOrganizationId: null,
+      reason: null,
+    });
+
+    beforeEach(async () => {
+      await truncateAll(pool);
+      log = new PostgresAuditLog(pool);
+    });
+
+    it("查库次数是常数：3 条条目也是一次 SELECT 加一次 INSERT", async () => {
+      const query = vi.spyOn(pool, "query");
+      try {
+        await log.recordView([
+          viewEntry("operator-1", "worker-1"),
+          viewEntry("operator-1", "worker-2"),
+          viewEntry("operator-2", "worker-1"),
+        ]);
+        // mockRestore 会清掉调用记录，次数断言必须在 restore 之前
+        expect(query).toHaveBeenCalledTimes(2);
+      } finally {
+        query.mockRestore();
+      }
+      const count = await pool.query<{ n: number }>(
+        "SELECT count(*)::int AS n FROM audit_log",
+      );
+      // 批内不同键的三条都落库
+      expect(count.rows[0]!.n).toBe(3);
+    });
+
+    it("全部被去重：只有一次 SELECT，不发 INSERT、不落行", async () => {
+      await log.recordView([viewEntry("operator-1", "worker-1")]);
+      const query = vi.spyOn(pool, "query");
+      try {
+        await log.recordView([viewEntry("operator-1", "worker-1")]);
+        // mockRestore 会清掉调用记录，次数断言必须在 restore 之前
+        expect(query).toHaveBeenCalledTimes(1);
+      } finally {
+        query.mockRestore();
+      }
+      const count = await pool.query<{ n: number }>(
+        "SELECT count(*)::int AS n FROM audit_log",
+      );
+      expect(count.rows[0]!.n).toBe(1);
+    });
+  });
 
   // runAudited（#3173，语义同 #3099）：业务写经 currentAmbientTx() 与审计
   // 行同事务提交；条目校验在 fn 返回之后做，审计插入失败连业务写一起

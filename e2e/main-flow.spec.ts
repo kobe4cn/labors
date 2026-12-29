@@ -30004,6 +30004,135 @@ test.describe.serial("主链路", () => {
     }
   });
 
+  // 500 米边界（#3347）：偏离判定统一按落库精度（4 位小数）的坐标。
+  // 签到用浏览器原始坐标「正北恰好 500 米」（原始距离不超过 500 米），
+  // 落库舍到 4 位小数后约 500.38 米——Worker 提交前就判偏离、弹框显示
+  // 501 m，与 Requester 验收区看到的「501 m away + Location Mismatch」
+  // 一致（修复前 Worker 不弹框、Requester 显示「500 m away + Location
+  // Mismatch」）。完工用一个落库网格点，距离约 499.95 米：Worker 不弹框，
+  // Requester 显示「500 m away」且没有标记。收尾同送货单用例走正常验收，
+  // 把 worker-1 的在途单数还原。
+  test("定位 500 米边界：原始正北 500 米签到按落库精度判偏离、弹框 501 m，完工 499.95 米不弹框，Requester 验收区显示 501 m + Location Mismatch 与 500 m 无标记（#3347）", async () => {
+    const jobCoords = { lat: -36.8985, lng: 174.9033 };
+    // 二分出原始距离恰好不超过 500 米的正北点（不写死坐标值）。
+    let lo = 0;
+    let hi = 0.01;
+    for (let i = 0; i < 100; i += 1) {
+      const mid = (lo + hi) / 2;
+      if (haversineKm(jobCoords, { lat: jobCoords.lat + mid, lng: jobCoords.lng }) * 1000 > 500) {
+        hi = mid;
+      } else {
+        lo = mid;
+      }
+    }
+    const rawFix: E2eFix = {
+      latitude: jobCoords.lat + lo,
+      longitude: jobCoords.lng,
+      accuracy: 10,
+    };
+    const snappedCheckIn = {
+      lat: Math.round(rawFix.latitude * 1e4) / 1e4,
+      lng: jobCoords.lng,
+    };
+    // 前提：原始坐标不超过 500 米，落库精度下超过 500 米且四舍五入是 500
+    //（旧代码会显示「500 m away + Location Mismatch」的那种点）。
+    expect(
+      haversineKm(jobCoords, { lat: rawFix.latitude, lng: rawFix.longitude }) * 1000,
+    ).toBeLessThanOrEqual(500);
+    const snappedMeters = haversineKm(jobCoords, snappedCheckIn) * 1000;
+    expect(snappedMeters).toBeGreaterThan(500);
+    expect(Math.round(snappedMeters)).toBe(500);
+    // 完工定位：落库网格点（北 0.0004°、东 0.0056°），约 499.95 米。
+    const nearFix: E2eFix = { latitude: -36.8981, longitude: 174.9089, accuracy: 10 };
+    const nearMeters =
+      haversineKm(jobCoords, { lat: nearFix.latitude, lng: nearFix.longitude }) * 1000;
+    expect(nearMeters).toBeLessThanOrEqual(500);
+    expect(Math.round(nearMeters)).toBe(500);
+
+    const page = await workerPage!.context().newPage();
+    try {
+      await stubGeolocation(page, { 1: rawFix, 2: nearFix });
+      const title = "E2E 500 m boundary job";
+      const job = await publishE2eJob(
+        "requester-1",
+        title,
+        "general-repair",
+        undefined,
+        undefined,
+        undefined,
+        { addressLat: jobCoords.lat, addressLng: jobCoords.lng },
+      );
+      // 同上：先 Grab 再挪窗（#1619 开放签到按钮）。
+      const assignment = await grabWithExtraTierSlot("worker-1", job.id);
+      await moveJobStartToSoon(job.id);
+      const assignmentUrl = `/worker/assignments/${assignment.id}`;
+      await page.goto(assignmentUrl);
+      // 单跑本步骤（-g）时前面没有登录 worker-1 的步骤，补登一次。
+      if (page.url().includes("/login")) {
+        await login(page, WORKER_PHONE, assignmentUrl);
+      }
+
+      await expect(page.getByText("Take photo", { exact: true })).toBeVisible();
+      await page.locator('input[name="photo"]').setInputFiles([
+        PLACEHOLDER_JPEG_PHOTO,
+        { ...PLACEHOLDER_JPEG_PHOTO, name: "placeholder-2.jpg" },
+      ]);
+      await page.getByRole("button", { name: "Check in", exact: true }).click();
+
+      // 原始 500 米整：按落库精度判偏离，弹框显示 501 m（不会是 500 m）。
+      const dialog = page.getByRole("dialog");
+      await expect(dialog).toBeVisible();
+      await expect(
+        dialog.getByText(
+          "Your location is about 501 m from the Job address. Are you on site?",
+          { exact: true },
+        ),
+      ).toBeVisible();
+      await dialog.getByRole("button", { name: "Yes, I'm on site" }).click();
+      await expect(
+        page.getByRole("button", { name: "Check in", exact: true }),
+      ).toHaveCount(0);
+      await statusBadge(page, "Checked in");
+
+      // 完工约 499.95 米：不弹框，直接提交成功。
+      const submit = page.getByRole("button", { name: "Submit evidence", exact: true });
+      await expect(submit).toBeVisible();
+      await page
+        .locator('input[name="photos"]')
+        .setInputFiles([PLACEHOLDER_PHOTO, PLACEHOLDER_PHOTO]);
+      await page.locator('textarea[name="note"]').fill("Boundary check done.");
+      await submit.click();
+      await expect(submit).toHaveCount(0);
+      await expect(page.getByRole("dialog")).toHaveCount(0);
+      await statusBadge(page, "Evidence submitted");
+
+      // Requester 验收区：Check-in 栏「501 m away」+ 标记，完工栏
+      //「500 m away」且没有标记（距离行与标记同在一个 <p> 里）。
+      const requester = requesterPage!;
+      await requester.goto(`/requester/jobs/${job.id}`);
+      if (requester.url().includes("/login")) {
+        await login(requester, REQUESTER_PHONE, `/requester/jobs/${job.id}`);
+      }
+      await expect(
+        requester.getByRole("heading", { level: 1, name: title }),
+      ).toBeVisible();
+      const before = requester.getByRole("region", { name: "Before start", exact: true });
+      const after = requester.getByRole("region", { name: "After completion", exact: true });
+      const beforeRow = before.locator("p", { hasText: /^\d+ m away/ });
+      await expect(beforeRow).toHaveCount(1);
+      await expect(beforeRow).toHaveText(/^501 m away\s*Location Mismatch$/);
+      const afterRow = after.locator("p", { hasText: /^\d+ m away/ });
+      await expect(afterRow).toHaveCount(1);
+      await expect(afterRow).toHaveText("500 m away");
+      await expect(after.getByText("Location Mismatch")).toHaveCount(0);
+      await expect(requester.locator("body")).not.toContainText("500 m awayLocation Mismatch");
+
+      await acceptAssignment("requester-1", assignment.id);
+    } finally {
+      await page.close();
+    }
+  });
+
   // 签到定位 10 秒超时（#1403）：getCurrentPosition 换成什么都不做的
   // stub（success / error 都不回调，模拟权限框一直没人理——真实 API 的
   // timeout 在权限框开着时不开始计时），页面不能永远停在「正在获取

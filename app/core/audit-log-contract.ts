@@ -25,6 +25,13 @@ import {
 export interface AuditLogHandle {
   log: AuditLog;
   reset: () => Promise<void>;
+  /**
+   * 造一条发生在 msAgo 毫秒之前的历史记录（#3333 recordView 窗口去重
+   * 用例）。InMemory 侧把注入时钟拨回去再 record；PG 侧原生 SQL 在插入
+   * 时指定 occurred_at（audit_log 只追加，UPDATE / DELETE 被触发器拒绝，
+   * 写完改不了时间）。
+   */
+  seedAt: (entry: AuditEntry, msAgo: number) => Promise<void>;
 }
 
 export function auditLogContract(
@@ -33,10 +40,12 @@ export function auditLogContract(
 ): void {
   describe(name, () => {
     let log: AuditLog;
+    let seedAt: AuditLogHandle["seedAt"];
 
     beforeEach(async () => {
       const handle = await make();
       log = handle.log;
+      seedAt = handle.seedAt;
       await handle.reset();
     });
 
@@ -426,6 +435,168 @@ export function auditLogContract(
     it("record 空批：不写也不炸", async () => {
       await expect(log.record([])).resolves.toBeUndefined();
       expect((await listAll()).total).toBe(0);
+    });
+
+    // recordView（#3333）：查看类审计按 10 分钟窗口去重，两个实现同一
+    // 口径。窗口边界断言同一个标准：距今严格小于 10 分钟算窗口内，恰好
+    // 10 分钟不算。两边时刻来源不同（PG now() 微秒精度、读回毫秒；内存
+    // 注入时钟毫秒），且 PG 的 seedAt 与查询之间隔着真实耗时，所以只数
+    // 条数、不比对时刻：窗口内用 9 分钟留足余量，窗口边界用 10 分钟整。
+    describe("recordView", () => {
+      /** 查看类条目：identityPhoto.view，主体 worker、对象核验记录。 */
+      const viewEntry = (
+        userId: string,
+        overrides: Partial<AuditEntry> = {},
+      ): AuditEntry =>
+        entry(userId, {
+          action: "identityPhoto.view",
+          subject: { type: "user", id: "worker-1" },
+          object: { type: "identityVerification", id: "iv-1" },
+          ...overrides,
+        });
+
+      it("首次写入照常落库：list 原样读回动作、主体、对象", async () => {
+        await log.recordView([viewEntry("operator-1")]);
+        const { rows, total } = await listAll();
+        expect(total).toBe(1);
+        expect(rows[0]).toMatchObject({
+          actor: { kind: "user", userId: "operator-1" },
+          action: "identityPhoto.view",
+          subject: { type: "user", id: "worker-1" },
+          object: { type: "identityVerification", id: "iv-1" },
+        });
+      });
+
+      it("空批：不写也不炸", async () => {
+        await expect(log.recordView([])).resolves.toBeUndefined();
+        expect((await listAll()).total).toBe(0);
+      });
+
+      it("同一批内重复只写一条：同键条目跳过，其余照写", async () => {
+        await log.recordView([
+          viewEntry("operator-1"),
+          viewEntry("operator-1"),
+          viewEntry("operator-2"),
+        ]);
+        const { rows, total } = await listAll();
+        expect(total).toBe(2);
+        expect(
+          rows.filter(
+            (r) => r.actor.kind === "user" && r.actor.userId === "operator-1",
+          ),
+        ).toHaveLength(1);
+        expect(
+          rows.filter(
+            (r) => r.actor.kind === "user" && r.actor.userId === "operator-2",
+          ),
+        ).toHaveLength(1);
+      });
+
+      it("窗口内（9 分钟前）已有同键记录：跳过不写", async () => {
+        const seeded = viewEntry("operator-1");
+        await seedAt(seeded, 9 * 60_000);
+        await log.recordView([viewEntry("operator-1")]);
+        expect((await listAll()).total).toBe(1);
+      });
+
+      it("恰好 10 分钟前的同键记录：已出窗，新记一条（距今严格小于 10 分钟才去重）", async () => {
+        await seedAt(viewEntry("operator-1"), 10 * 60_000);
+        await log.recordView([viewEntry("operator-1")]);
+        expect((await listAll()).total).toBe(2);
+      });
+
+      it("11 分钟前的同键记录：新记一条", async () => {
+        await seedAt(viewEntry("operator-1"), 11 * 60_000);
+        await log.recordView([viewEntry("operator-1")]);
+        expect((await listAll()).total).toBe(2);
+      });
+
+      it("不同操作人 / 不同主体 / 不同对象 / 不同动作互不去重", async () => {
+        await seedAt(viewEntry("operator-1"), 60_000);
+        await log.recordView([
+          // 换操作人
+          viewEntry("operator-2"),
+          // 换主体
+          viewEntry("operator-1", { subject: { type: "user", id: "worker-2" } }),
+          // 换对象
+          viewEntry("operator-1", {
+            object: { type: "identityVerification", id: "iv-2" },
+          }),
+          // 换动作
+          viewEntry("operator-1", {
+            action: "credentialPhoto.view",
+            object: { type: "credential", id: "wc-1" },
+          }),
+        ]);
+        expect((await listAll()).total).toBe(5);
+      });
+
+      it("主体或对象为 null：null 与 null 同键去重，一边变有值就不同键", async () => {
+        await seedAt(
+          viewEntry("operator-1", { subject: null, object: null }),
+          60_000,
+        );
+        // 同键（两边都是 null）：跳过
+        await log.recordView([
+          viewEntry("operator-1", { subject: null, object: null }),
+        ]);
+        expect((await listAll()).total).toBe(1);
+        // 只主体变有值：不同键，照写
+        await log.recordView([
+          {
+            ...viewEntry("operator-1", { subject: null, object: null }),
+            subject: { type: "user", id: "worker-9" },
+          },
+        ]);
+        expect((await listAll()).total).toBe(2);
+        // 只对象变有值：不同键，照写
+        await log.recordView([
+          {
+            ...viewEntry("operator-1", { subject: null, object: null }),
+            object: { type: "identityVerification", id: "iv-9" },
+          },
+        ]);
+        expect((await listAll()).total).toBe(3);
+      });
+
+      it("非查看类动作与 system 操作人：整批拒绝（含混在合法条目里的情况），一条不落", async () => {
+        await log.recordView([viewEntry("operator-1")]);
+
+        // payoutFile.export 不是查看类（下载付款文件每次都记，走 record）
+        await expect(
+          log.recordView([
+            viewEntry("operator-2", {
+              action: "payoutFile.export",
+              object: { type: "payout", id: "p-1" },
+            }),
+          ]),
+        ).rejects.toThrow(AuditEntryInvalidError);
+        // 混批：合法那条也不能落（先整批校验再查再写）
+        await expect(
+          log.recordView([
+            viewEntry("operator-2"),
+            entry("operator-3", { action: "identity.approve" }),
+          ]),
+        ).rejects.toThrow(AuditEntryInvalidError);
+        // system 操作人：没有 userId，进不了去重键（sandcastle:decided：
+        // 整批拒绝，不是跳过或当 null 键）
+        await expect(
+          log.recordView([systemEntry({ action: "identityPhoto.view" })]),
+        ).rejects.toThrow(AuditEntryInvalidError);
+
+        expect((await listAll()).total).toBe(1);
+        // 拒绝之后合法的查看类写入照常
+        await log.recordView([viewEntry("operator-2")]);
+        expect((await listAll()).total).toBe(2);
+      });
+
+      it("record 仍逐次记录：同键重复写两条；record 写下的窗口内记录同样让 recordView 去重", async () => {
+        await log.record([viewEntry("operator-1")]);
+        await log.record([viewEntry("operator-1")]);
+        await log.recordView([viewEntry("operator-1")]);
+        const { rows } = await listAll();
+        expect(rows).toHaveLength(2);
+      });
     });
 
     // runAudited（#3173）：业务回调先跑，成功后追加审计行；fn 抛错原样
