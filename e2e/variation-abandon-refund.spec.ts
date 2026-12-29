@@ -14,7 +14,7 @@
 // 不改 job.price；开始前放弃把三项原路退回发单方，Job 回 open 后追加
 // 金额不进新 Assignment 的价格（#3048），所以 A2 重新抢单、验收只按
 // 原始价格 12000 付给 Worker——SECURED 净额 +12000 +3000 −3000 −12000
-// = 0。资金流水的「Platform service fee」「Payment fee」是毛流入（含
+// = 0。资金流水的「Platform service fee」「Payment Fee」是毛流入（含
 // A1 的追加费、未扣退款），平衡式要减掉已退的 150 / 115。
 //
 // 费率：本文件按字母序排在 fee-rates-*（在收尾恢复初始费率）之后跑，
@@ -567,7 +567,7 @@ test("场景：A1 开始前放弃退 Variation 后改派 A2 验收，退款卡 =
           page,
           "Platform service fee",
         );
-        const paymentFeeGross = await totalCentsOf(page, "Payment fee");
+        const paymentFeeGross = await totalCentsOf(page, "Payment Fee");
         expect(refunded).toBe(refundTotal);
         expect(collected).toBe(FIRST_PRICE + 600 + 370 + refundTotal);
         expect(paidToWorker).toBe(FIRST_PRICE);

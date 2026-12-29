@@ -1,6 +1,6 @@
 // Category 列表页渲染测试（#180：每行带「编辑」链接，href 指向
 // /operator/categories/<id>；#3028：跟随全局的 Service Fee 显示
-// 「跟随全局（当前 …）」；#3046：Payment fee 列按三种覆盖模式显示）。
+// 「跟随全局（当前 …）」；#3046：Payment Fee 列按三种覆盖模式显示）。
 // 写法照 app/routes/requester.jobs.render.test.tsx
 //（createRoutesStub + hydrationData）；repository.server 顶层不建连接池，
 // 组件渲染不碰库，无需 mock。
@@ -219,12 +219,12 @@ describe("Category 列表页：编辑链接（#180）", () => {
     });
   });
 
-  describe("Payment fee 列：实际生效的支付手续费（#3046）", () => {
-    it("en：表头 Payment fee；global 套跟随全局、custom 显示自己的费率、off 显示不收", () => {
+  describe("Payment Fee 列：实际生效的支付手续费（#3046）", () => {
+    it("en：表头 Payment Fee；global 套跟随全局、custom 显示自己的费率、off 显示不收", () => {
       const html = renderCategories(ROWS);
 
       // 表头按 <th> 元素断言（#1101）。
-      expect(html).toContain(">Payment fee</th>");
+      expect(html).toContain(">Payment Fee</th>");
       // 跟随全局：显示 loader 下发的全局当前生效值。
       expect(rowHtml(html, "plumbing")).toContain(
         "Follows global (currently 2.7% + NZ$0.30)",
