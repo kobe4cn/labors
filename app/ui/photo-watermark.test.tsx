@@ -74,6 +74,65 @@ describe("watermarkText", () => {
       expect(watermarkText(FIX, lang, otherTime)).toBe(without);
     }
   });
+
+  // #3325 第 7 项（4/4）：定位已按保留期清理（坐标删了、距离档还在），
+  // showNoLocation=true 的水印显示距离档文案——档位文案本身已带
+  // 「定位已按保留期清理」括注，unavailable 没有档位、共用纯清理文案。
+  it("定位已清理、距离档 within500m（en，#3325）：拍摄时间 · 档位文案", () => {
+    expect(watermarkText(undefined, "en", CAPTURED_AT, "within500m")).toBe(
+      "9 Dec 2026, 9:30 pm · Within 500 m (location purged per retention policy)",
+    );
+  });
+
+  it("定位已清理、三个距离档与 unavailable（zh-CN，#3325）：拍摄时间 · 各档完整文案", () => {
+    expect(watermarkText(undefined, "zh-CN", CAPTURED_AT, "within500m")).toBe(
+      "2026年12月9日 21:30 · 500 米内（定位已按保留期清理）",
+    );
+    expect(watermarkText(undefined, "zh-CN", CAPTURED_AT, "500mTo2km")).toBe(
+      "2026年12月9日 21:30 · 500 米–2 公里（定位已按保留期清理）",
+    );
+    expect(watermarkText(undefined, "zh-CN", CAPTURED_AT, "beyond2km")).toBe(
+      "2026年12月9日 21:30 · 2 公里以上（定位已按保留期清理）",
+    );
+    expect(watermarkText(undefined, "zh-CN", CAPTURED_AT, "unavailable")).toBe(
+      "2026年12月9日 21:30 · 定位已按保留期清理",
+    );
+  });
+
+  it("定位已清理、没有拍摄时间（en）：只有档位文案，不带「·」前缀", () => {
+    expect(watermarkText(undefined, "en", undefined, "within500m")).toBe(
+      "Within 500 m (location purged per retention policy)",
+    );
+    expect(watermarkText(undefined, "en", undefined, "unavailable")).toBe(
+      "Location purged per retention policy",
+    );
+  });
+
+  it("有定位时传了距离档也不影响：输出与不传距离档逐字相同（档位只在没有定位时用）", () => {
+    for (const lang of LANGS) {
+      const without = watermarkText(FIX, lang);
+      expect(without).toContain(COORDS);
+      expect(watermarkText(FIX, lang, undefined, "within500m")).toBe(without);
+      expect(watermarkText(FIX, lang, CAPTURED_AT, "unavailable")).toBe(
+        without,
+      );
+    }
+  });
+
+  it("不传距离档（distanceBand undefined）：仍是「未提供定位」，中英文案与既有行为逐字相同", () => {
+    expect(watermarkText(undefined, "en", undefined, undefined)).toBe(
+      "Location not provided",
+    );
+    expect(watermarkText(undefined, "en", CAPTURED_AT, undefined)).toBe(
+      "9 Dec 2026, 9:30 pm · Location not provided",
+    );
+    expect(watermarkText(undefined, "zh-CN", undefined, undefined)).toBe(
+      "未提供定位",
+    );
+    expect(watermarkText(undefined, "zh-CN", CAPTURED_AT, undefined)).toBe(
+      "2026年12月9日 21:30 · 未提供定位",
+    );
+  });
 });
 
 describe("PhotoWatermark", () => {
@@ -322,6 +381,68 @@ describe("PhotoWatermark", () => {
     expect(watermarkLayerText(html)).toBe(
       "9 Dec 2026, 9:30 pm · Location not provided",
     );
+  });
+
+  // #3325 第 7 项（4/4）：距离档 prop 透传给水印文字；Requester 页面
+  //（showNoLocation=true）定位已清理时文字层是档位文案。
+  it("没有定位、showNoLocation=true 且传距离档（zh-CN，#3325）：文字层是「拍摄时间 · 档位文案」", () => {
+    const html = renderToStaticMarkup(
+      <PhotoWatermark
+        src={SRC}
+        alt="After photo"
+        location={undefined}
+        lang="zh-CN"
+        showNoLocation
+        capturedAt={CAPTURED_AT}
+        distanceBand="within500m"
+      />,
+    );
+
+    expect(html.match(/<p[ >]/g)).toHaveLength(1);
+    expect(watermarkLayerText(html)).toBe(
+      "2026年12月9日 21:30 · 500 米内（定位已按保留期清理）",
+    );
+  });
+
+  it("有定位时传了距离档也不影响：文字层仍是定位的采集时间与坐标（#3325）", () => {
+    const html = renderToStaticMarkup(
+      <PhotoWatermark
+        src={SRC}
+        alt="After photo"
+        location={FIX}
+        lang="zh-CN"
+        showNoLocation
+        distanceBand="unavailable"
+      />,
+    );
+
+    expect(watermarkLayerText(html)).toBe(
+      `2026年12月9日 21:30 · ${COORDS}`,
+    );
+    expect(html).not.toContain("定位已按保留期清理");
+  });
+
+  it("Worker 页面（showNoLocation=false）传了距离档也不渲染文字层（#3325：工人页面行为不变）", () => {
+    const html = renderToStaticMarkup(
+      <PhotoWatermark
+        src={SRC}
+        alt="Before photo"
+        location={undefined}
+        lang="zh-CN"
+        showNoLocation={false}
+        capturedAt={CAPTURED_AT}
+        distanceBand="within500m"
+        showCapturedAtWithoutLocation
+      />,
+    );
+
+    expect(html.match(/<img /g)).toHaveLength(1);
+    // 文字层只显示拍摄时间（#1279 语义不变），档位与「未提供定位」
+    // 都不出现。
+    expect(html.match(/<p[ >]/g)).toHaveLength(1);
+    expect(watermarkLayerText(html)).toBe("2026年12月9日 21:30");
+    expect(html).not.toContain("500 米内");
+    expect(html).not.toContain("未提供定位");
   });
 });
 
