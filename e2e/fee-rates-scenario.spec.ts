@@ -8,12 +8,12 @@
 // 普通运营导航没有「Fee rates」、直连 403；财务把 exterior-washing 改成
 // 自定义 6% + $0 再改回跟随全局，普通运营只见只读段落。
 //
-// 排期只追加且不进 run.ts 开跑前的整表清空（只留 initial），本文件按字母
-// 序排在 main-flow 等依赖全局费率金额的 spec 之前：用例内先排期撤销、再
-// 立即生效改 0%、最后立即生效改回默认（顺序反了到 T 时刻费率会被改回去），
-// afterAll 把本文件追加的行（含撤销生成的行）删掉、exterior-washing 恢复
-// 跟随全局，后面的文件看到的仍是初始费率（main-flow 断言过
-// "No scheduled changes."）。
+// 排期只追加且不进 run.ts 开跑前的整表清空（只留 initial）：用例内先排
+// 期撤销、再立即生效改 0%、最后立即生效改回默认（顺序反了到 T 时刻费率
+// 会被改回去），afterAll 把本文件追加的行（含撤销生成的行）删掉、
+// exterior-washing 恢复跟随全局。无论和别的 spec 谁先谁后，后跑的 spec
+// 看到的都是初始费率（main-flow 断言过 "No scheduled changes."）；片内
+// workers: 1 串行（playwright.config.ts），不存在并行污染。
 //
 // 不真等 1 分钟：到点自动生效由路由测试覆盖（#2936）。撤销与立即生效的
 // 断言都在生效时刻 T（至少 60 秒后）之前完成。helper 不从 main-flow /

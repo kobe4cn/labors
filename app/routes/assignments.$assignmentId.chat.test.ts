@@ -1361,8 +1361,9 @@ describe("/assignments/:assignmentId/chat action：门禁与输入校验", () =>
   // 表单值只可能是字符串、File 或缺失：字符串类的空 / 空白 / 超长接
   // emptyAndLong，非字符串的两种 HTTP 形态（File、缺字段）单独测；
   // 完整 nonStrings 类别在命令层测试（app/auth/commands.test.ts）覆盖。
+  // 这些类别都归 length：字段下仍显示原来的长度提示（#3398 decided）。
   it.each(emptyAndLong.map((c) => [c.label, c.value] as [string, string]))(
-    "恶意正文（%s）：400 且不写库",
+    "恶意正文（%s）：400、bodyError 是 length 且不写库",
     async (_label, value) => {
       const { action, commitLogin } = await loadChat();
       await seedWorkerRouteUsers(workerRouteState.repo!);
@@ -1376,6 +1377,9 @@ describe("/assignments/:assignmentId/chat action：门禁与输入校验", () =>
       );
 
       expect((result as { init: ResponseInit }).init.status).toBe(400);
+      expect((result as { data: unknown }).data).toEqual({
+        bodyError: "length",
+      });
       expect(await messageCount(assignment.id)).toBe(0);
     },
   );
@@ -1402,7 +1406,7 @@ describe("/assignments/:assignmentId/chat action：门禁与输入校验", () =>
   it.each([
     ["FormData 里的孤立代理项（编码时被换成 U+FFFD）", "hi\uD800"],
     ["直接含 U+FFFD 的正文", "hi\ufffd"],
-  ])("%s：400、bodyError 且不写库", async (_label, body) => {
+  ])("%s：400、bodyError 是 invalidCharacters 且不写库", async (_label, body) => {
     const { action, commitLogin } = await loadChat();
     await seedWorkerRouteUsers(workerRouteState.repo!);
     const { assignment } = await seedGrabbedAssignment();
@@ -1415,7 +1419,9 @@ describe("/assignments/:assignmentId/chat action：门禁与输入校验", () =>
     );
 
     expect((result as { init: ResponseInit }).init.status).toBe(400);
-    expect((result as { data: unknown }).data).toEqual({ bodyError: true });
+    expect((result as { data: unknown }).data).toEqual({
+      bodyError: "invalidCharacters",
+    });
     expect(await messageCount(assignment.id)).toBe(0);
   });
 
@@ -1471,6 +1477,17 @@ function readOnlyHintTexts(markup: string): string[] {
   ].map((match) => unescapeEntities(match[1]!.replace(/<[^>]+>/g, "")));
 }
 
+/** 字段错误段落的文字（#3398：按元素取，口径同 readOnlyHintTexts）。
+ * Field 的 error 渲染成 aria-live=polite 的 text-destructive <p>（无子
+ * 标记）；找不到是空数组（调用方断言整个数组，恰好一条才算过）。 */
+function fieldErrorTexts(markup: string): string[] {
+  return [
+    ...markup.matchAll(
+      /<p id="[^"]*" aria-live="polite" class="mt-1\.5 text-\[13px\] text-destructive">([\s\S]*?)<\/p>/g,
+    ),
+  ].map((match) => unescapeEntities(match[1]!.replace(/<[^>]+>/g, "")));
+}
+
 /** createRoutesStub 的 hydrationData 直接注入 loaderData 锁住渲染路径
  * （写法同 worker.assignments.$assignmentId.test.ts 的 renderPage）。 */
 function renderChatPage(
@@ -1498,6 +1515,9 @@ function renderChatPage(
     /** #1528 返回详情的链接地址：loader 按角色下发，Operator 为 null；
      * 缺省 null（不渲染返回链接，与改动前的形状一致）。 */
     backHref?: string | null;
+    /** #3398 action 的字段错误数据：缺省 undefined（无字段错误）。
+     * 400 不触发 revalidate，注入 actionData 即可复现字段下的错误提示。 */
+    actionData?: Record<string, unknown>;
   },
 ): string {
   const Stub = createRoutesStub([
@@ -1532,6 +1552,10 @@ function renderChatPage(
             })),
           },
         },
+        actionData:
+          hydration.actionData === undefined
+            ? undefined
+            : { page: hydration.actionData },
       },
     }),
   );
@@ -1572,6 +1596,69 @@ describe("/assignments/:assignmentId/chat 页面渲染", () => {
     expect(markup).toContain("<details");
     // 原文收在 details 里，始终可以查看。
     expect(markup).toContain("你好");
+  });
+
+  // #3398：400 的字段错误按错误码选文案（写法同上面 409 用例注入
+  // actionData；400 不触发 revalidate，表单原地显示字段提示）。
+  // invalidCharacters：中英文都用专门的非法字符提示，长度提示不再出现。
+  it("400 字段错误（invalidCharacters）：显示专门的非法字符提示，不出长度提示", async () => {
+    const { Page } = await loadChat();
+
+    const en = renderChatPage(Page, {
+      lang: "en",
+      role: "worker",
+      canSend: true,
+      readOnly: false,
+      messages: [],
+      actionData: { bodyError: "invalidCharacters" },
+    });
+    expect(fieldErrorTexts(en)).toEqual([
+      "Your message contains characters we can't recognise. Delete them and send again.",
+    ]);
+    expect(en).not.toContain("Enter a message of 1 to 2000 characters.");
+
+    const zhCN = renderChatPage(Page, {
+      lang: "zh-CN",
+      role: "worker",
+      canSend: true,
+      readOnly: false,
+      messages: [],
+      actionData: { bodyError: "invalidCharacters" },
+    });
+    expect(fieldErrorTexts(zhCN)).toEqual([
+      "消息里有无法识别的字符，请删掉后再发送。",
+    ]);
+    expect(zhCN).not.toContain("请输入 1–2000 个字符的消息。");
+  });
+
+  // length：空 / 空白 / 超长 / 控制字符等仍显示原来的长度提示（#3398
+  // decided：控制字符不归新提示）。
+  it("400 字段错误（length）：仍显示原来的长度提示，不出非法字符提示", async () => {
+    const { Page } = await loadChat();
+
+    const en = renderChatPage(Page, {
+      lang: "en",
+      role: "worker",
+      canSend: true,
+      readOnly: false,
+      messages: [],
+      actionData: { bodyError: "length" },
+    });
+    expect(fieldErrorTexts(en)).toEqual([
+      "Enter a message of 1 to 2000 characters.",
+    ]);
+    expect(en).not.toContain("characters we can't recognise");
+
+    const zhCN = renderChatPage(Page, {
+      lang: "zh-CN",
+      role: "worker",
+      canSend: true,
+      readOnly: false,
+      messages: [],
+      actionData: { bodyError: "length" },
+    });
+    expect(fieldErrorTexts(zhCN)).toEqual(["请输入 1–2000 个字符的消息。"]);
+    expect(zhCN).not.toContain("无法识别的字符");
   });
 
   it("canSend=false（accepted）：不渲染发送表单，显示只读提示", async () => {

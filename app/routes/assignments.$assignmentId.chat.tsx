@@ -28,7 +28,12 @@ import type { Route } from "./+types/assignments.$assignmentId.chat";
 
 import { commandsFor } from "../auth/commands";
 import { requireUser } from "../auth/session.server";
-import { chatReadOnlyReason, validateChatBody, type ChatReadOnlyReason } from "../core/chat";
+import {
+  ChatBodyError,
+  chatReadOnlyReason,
+  validateChatBody,
+  type ChatReadOnlyReason,
+} from "../core/chat";
 import { getServerChat } from "../core/chat.server";
 import { getServerDisputes, getServerMarketplace } from "../core/marketplace.server";
 import { readFormData } from "../form.server";
@@ -199,11 +204,20 @@ export async function action({ request, params }: Route.ActionArgs) {
   const fd = await readFormData(request);
   // 正文先在路由里校验（共用核心的 validateChatBody，同一份实现）：失败
   // 返回 400 供页面内联显示字典文案，不进命令层、不碰存储和通知。
-  // 非字符串（缺字段 / File）与空串、超长串在这里一并挡下。
+  // 非字符串（缺字段 / File）与空串、超长串在这里一并挡下。bodyError 带
+  // 错误码（#3398）：孤立代理项 / U+FFFD 是 invalidCharacters（专门的
+  // 非法字符提示），其余仍归 length（长度提示）；非 ChatBodyError 的
+  // 兜底也按 length 收口。
   try {
     validateChatBody(fd.get("body"));
-  } catch {
-    return data({ bodyError: true }, { status: 400 });
+  } catch (error) {
+    return data(
+      {
+        bodyError:
+          error instanceof ChatBodyError ? error.code : ("length" as const),
+      },
+      { status: 400 },
+    );
   }
   try {
     await commands.sendChatMessage(params.assignmentId, fd.get("body"));
@@ -247,10 +261,18 @@ export default function AssignmentChatPage() {
     backHref,
   } = useLoaderData<typeof loader>();
   const actionData = useActionData<typeof action>();
-  const bodyError =
-    actionData !== undefined && "bodyError" in actionData
-      ? t(lang, "chat.error.body")
-      : undefined;
+  // 字段错误按错误码选文案（#3398）：invalidCharacters（孤立代理项 /
+  // U+FFFD）用专门的非法字符提示，length（空 / 空白 / 超长 / 控制字符）
+  // 仍用长度提示。
+  let bodyError: string | undefined;
+  if (actionData !== undefined && "bodyError" in actionData) {
+    bodyError = t(
+      lang,
+      actionData.bodyError === "invalidCharacters"
+        ? "chat.error.invalidCharacters"
+        : "chat.error.body",
+    );
+  }
   const conflict = actionData !== undefined && "conflict" in actionData;
 
   const content = (
