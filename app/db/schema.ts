@@ -2435,7 +2435,15 @@ export const jobOpenPhases = pgTable("job_open_phases", {
   }),
   /** Job 转 open 的时刻（#2063），可空：旧行和没写它的调用方存 NULL。 */
   startsAt: timestamp("starts_at", { withTimezone: true, mode: "date" }),
-});
+}, (table) => [
+  // 抢单列表 listActiveOpenJobPhases（#3485，#3299）按
+  // status = 'open' AND (favorite_until > now OR priority_until > now)
+  // 读生效阶段：OR 条件走 BitmapOr，两列各建一个单列 btree 索引——
+  // 组合索引帮不了 OR，部分索引的谓词含不得随时间变的 now，也不适用。
+  // 表随历史单增长，不建则每次抢单列表请求全表扫描。
+  index("job_open_phases_favorite_until_idx").on(table.favoriteUntil),
+  index("job_open_phases_priority_until_idx").on(table.priorityUntil),
+]);
 
 /**
  * Requester 对 Worker 的标记（#735，GLOSSARY「Favorite」「Block」）：

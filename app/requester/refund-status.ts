@@ -17,9 +17,11 @@
 // 退回」的终态文案显示。
 import type { Cents } from "../core/money";
 import type {
+  GatewayRefundPartRecord,
   GatewayRefundRecord,
   GatewayRefundShortfallRecord,
 } from "../core/ports/ledger";
+import type { GatewayRefundStatus } from "../core/ports/payments";
 
 /** 一行退款显示成三格的金额：Refunded 区显示 refundedCents，
  *  Refund processing 区显示 processingCents；notAutoRefundedCents 是
@@ -84,4 +86,36 @@ export function refundLineDisplay(
     processingCents: Math.max(0, entryCents - refundedCents),
     notAutoRefundedCents: 0,
   };
+}
+
+/**
+ * 一笔拆分退款分笔（gateway_refund_parts，#2042）是否已结（退到账）：
+ * succeeded 或没有事件行（不带 gatewayStatus，网关上还没有回音）算已结；
+ * pending / requires_action 还没退到账，failed / canceled 没退成（等运营
+ * 作废后重新派发），都算未结（#2946、#2975）。运营 Job 流水与发单方
+ * 详情页共用这个口径（#3498），未结分笔的金额由 refundLineDisplay 落到
+ * 处理中、不进已退。
+ */
+export function isSettledRefundPart(status?: GatewayRefundStatus): boolean {
+  return status === undefined || status === "succeeded";
+}
+
+/**
+ * 按 ledgerEntryId 累加已结分笔的金额（#3498）：调用方把对应分录的合计
+ * 传给 refundLineDisplay 的 partsCents，未结分笔自然落到处理中。
+ */
+export function settledPartsCentsByEntry(
+  parts: readonly GatewayRefundPartRecord[],
+): Map<string, Cents> {
+  const centsByEntry = new Map<string, Cents>();
+  for (const part of parts) {
+    if (!isSettledRefundPart(part.gatewayStatus)) {
+      continue;
+    }
+    centsByEntry.set(
+      part.ledgerEntryId,
+      (centsByEntry.get(part.ledgerEntryId) ?? 0) + part.amount,
+    );
+  }
+  return centsByEntry;
 }

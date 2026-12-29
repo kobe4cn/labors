@@ -130,6 +130,7 @@ const zhCN: Record<keyof typeof enWorker, string> = {
   "worker.jobDetail.kgUnit": "kg",
   // Requester 评分（#593）：数字由组件拼（写法同 warrantyDaysUnit）。
   "worker.jobDetail.requesterRating": "发单方评分",
+  "worker.jobDetail.ratingCountUnitOne": "条评分",
   "worker.jobDetail.ratingCountUnit": "条评分",
   "worker.jobDetail.noRating": "暂无评分",
   "worker.jobDetail.requesterDisputeNotice":

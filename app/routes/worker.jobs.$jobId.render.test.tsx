@@ -381,6 +381,28 @@ describe("/worker/jobs/:jobId 渲染（en）", () => {
     expect(personal).not.toContain("Kiwi Plumbing Ltd");
   });
 
+  // 评分条数按单复数显示（#3495）：1 条「(1 rating)」，多条「(N ratings)」，
+  // 不再出现 rating(s) 写法。
+  it("Requester 评分条数按单复数显示（#3495）", () => {
+    const plural = renderDetail({
+      ...DETAIL,
+      requesterRating: { average: 4.7, count: 3 },
+    });
+
+    // 3 条：先断言恰好出现一次，否定断言才不空过。
+    expect(plural.match(/4\.7 \(3 ratings\)/g)).toHaveLength(1);
+
+    const singular = renderDetail({
+      ...DETAIL,
+      requesterRating: { average: 4, count: 1 },
+    });
+
+    // 1 条：单数不带 (s)，也不会出现「1 ratings」这类单复数混用。
+    expect(singular.match(/4\.0 \(1 rating\)/g)).toHaveLength(1);
+    expect(singular).not.toContain("rating(s)");
+    expect(singular).not.toContain("(1 ratings)");
+  });
+
   // #439（GLOSSARY「Bad-faith Flag」）：Requester 标记中时，底部操作栏里
   // 抢单按钮上方一行中性提示（muted 小字）；整句不带次数、理由。
   describe("Requester 的 Bad-faith Flag 中性提示（#439）", () => {
