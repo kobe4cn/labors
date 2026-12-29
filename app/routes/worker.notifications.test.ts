@@ -1462,13 +1462,13 @@ describe("收入已转账通知（#2900）：Worker 一侧的双语文案", () =
   it("en：整句文案含到账提示", async () => {
     const { texts } = await textsOf("en");
     expect(texts).toEqual([
-      "One of your earnings has been transferred to your bank account.",
+      "One of your earnings has been transferred to your bank account and usually arrives within 1–2 days.",
     ]);
   });
 
   it("zh-CN：整句文案含到账提示", async () => {
     const { texts } = await textsOf("zh-CN");
-    expect(texts).toEqual(["你的一笔收入已转账到银行账户。"]);
+    expect(texts).toEqual(["你的一笔收入已转账到银行账户，通常 1～2 天到账。"]);
   });
 
   it("页面组件：文案按元素渲染恰好一次，文案与地址都不含 payoutLineId（#1101、#2900）", async () => {
@@ -1478,7 +1478,7 @@ describe("收入已转账通知（#2900）：Worker 一侧的双语文案", () =
       rows: [
         {
           id: "1",
-          text: "你的一笔收入已转账到银行账户。",
+          text: "你的一笔收入已转账到银行账户，通常 1～2 天到账。",
           read: false,
           createdAt: "2027/1/12 09:00",
         },
@@ -1492,7 +1492,7 @@ describe("收入已转账通知（#2900）：Worker 一侧的双语文案", () =
     // 漏渲染或重复渲染都会变红。
     const texts = notificationTexts(html);
     expect(texts).toHaveLength(1);
-    expect(texts).toEqual(["你的一笔收入已转账到银行账户。"]);
+    expect(texts).toEqual(["你的一笔收入已转账到银行账户，通常 1～2 天到账。"]);
     // 整页 HTML 里也不出现批次行 id（#27 红线）。
     expect(html).not.toContain("payout-line-1");
   });

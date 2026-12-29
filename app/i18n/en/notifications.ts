@@ -138,9 +138,11 @@ const en = {
     "Your work rights expired on {date}. Please resubmit your visa details to keep grabbing jobs.",
   // 收入已转账（#2829 1/2，ADR 0015）：不带批次行 id、金额、银行账号、
   // 流水号（#27 的红线），收入页已有这些信息。译法照收入页状态
-  // Transferred → transferred（不写 withdrawal / settlement）。
+  // Transferred → transferred（不写 withdrawal / settlement）。到账
+  // 时间：usually within 1–2 days，用 days 不写 business days
+  // （2026-12-29 用户确认，#2948）。
   "notifications.event.payoutTransferred":
-    "One of your earnings has been transferred to your bank account.",
+    "One of your earnings has been transferred to your bank account and usually arrives within 1–2 days.",
   // 打款失败（#2919，#2831 拆 1/2，ADR 0015）：金额插进句中（例外，
   // 票面明确要求）；payout line id、bank account number、reason
   // 一概不出现。
