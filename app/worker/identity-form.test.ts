@@ -146,6 +146,19 @@ describe("parseIdentityForm", () => {
     }
   });
 
+  it("iPhone 的 HEIC（ftyp heic）不论声明什么 MIME 都通过，存 image/heic（#3321）", async () => {
+    const heic = new Uint8Array([0, 0, 0, 0x18, ...new TextEncoder().encode("ftypheic"), 0, 0, 0, 0]);
+    const result = await parseIdentityForm(
+      validForm({ selfie: new File([heic], "IMG_0001.HEIC", { type: "" }) }),
+      NOW,
+    );
+
+    expect(result.ok).toBe(true);
+    if (result.ok) {
+      expect(result.value.selfie).toEqual({ data: heic, contentType: "image/heic" });
+    }
+  });
+
   it("证件类型与有效期非法：documentTypeInvalid、expiresOnInvalid", async () => {
     const result = await parseIdentityForm(
       validForm({ documentType: "national_id", expiresOn: "2026-12-11" }),

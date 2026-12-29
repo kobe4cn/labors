@@ -7073,6 +7073,7 @@ describe("Abandonment（#631）", () => {
     clock.advance(60_000);
     const abandonedAt = clock.now();
 
+    const ledgerBefore = await marketplace.getLedger();
     const abandoned = await marketplace.abandon("w1", assignment.id);
 
     expect(abandoned).toMatchObject({ status: "withdrawn", abandonedAt });
@@ -7085,6 +7086,39 @@ describe("Abandonment（#631）", () => {
       respondedAt: abandonedAt,
       amount: 2_500,
     });
+    // 未付款的 pending 改 rejected 不产生任何分录（开始前放弃本身也不记账）
+    expect(await marketplace.getLedger()).toEqual(ledgerBefore);
+  });
+
+  it("放弃读到待批准 Variation 后、落库前发单方抢先批准：放弃被拒，Variation 保持 approved、Assignment 仍 checkedIn（#3321）", async () => {
+    const { marketplace, clock, repo, job, assignment } =
+      await grabbedPlumbingAssignment();
+    clock.set(checkInOpensAt(job.timeWindow));
+    await marketplace.checkIn("w1", assignment.id, {
+      beforePhotos: [withCapture("before-photo-bytes")],
+    });
+    await marketplace.proposeVariation("w1", assignment.id, {
+      amount: 2_500,
+      note: { text: "Stairs involved", lang: "en" },
+    });
+    // 放弃读完 Assignment 快照后第一次 getJob 时插入批准，模拟并发里批准先落库
+    const getJob = repo.getJob.bind(repo);
+    let approving: Promise<unknown> | undefined;
+    repo.getJob = async (id) => {
+      if (approving === undefined) {
+        approving = marketplace.approveVariation("r1", assignment.id);
+        await approving;
+      }
+      return getJob(id);
+    };
+
+    await expect(marketplace.abandon("w1", assignment.id)).rejects.toThrow(
+      /no longer abandonable/,
+    );
+    const stored = await repo.getAssignment(assignment.id);
+    expect(stored?.status).toBe("checkedIn");
+    expect(stored?.abandonedAt).toBeUndefined();
+    expect(stored?.variations.at(-1)?.status).toBe("approved");
   });
 
   it("Check-in 后、开始前放弃：Job 同样回 open、不记账", async () => {
