@@ -95,14 +95,17 @@ export async function action({ request, params }: Route.ActionArgs) {
   const user = await requireRole(request, "requester");
   const form = await readFormData(request);
   const intent = form.get("intent");
-  // confirm 的请求体格式校验也在 try 之前（#1923 决定 3）：缺 setupIntentId
-  // 或值不是字符串是格式错误，不属于「被命令层拒绝」的绑定失败——按 400
-  // 抛出，不进日志、也不按「绑定失败」返回；命令调用留在 try 里。
+  // confirm 的请求体格式校验也在 try 之前（#1923 决定 3）；#3309 起改掉
+  // 其中一半：缺 setupIntentId 或值不是字符串（form.get 对同名字段多值 /
+  // 非字符串值回 null）时不再按 400 抛出——fetcher 抛错会落进错误边界，
+  // 页面上没有任何本页提示。改为按 400 返回「绑定失败」标记，页面留在
+  // 原地提示。未知 intent、请求体不是表单仍按原样 400 抛出；命令调用
+  // 留在 try 里。
   const rawSetupIntentId = form.get("setupIntentId");
   const setupIntentId =
     typeof rawSetupIntentId === "string" ? rawSetupIntentId : undefined;
   if (intent === "confirm" && setupIntentId === undefined) {
-    throw data(null, { status: 400 });
+    return data({ bindFailed: true }, { status: 400 });
   }
   try {
     if (intent === "start") {

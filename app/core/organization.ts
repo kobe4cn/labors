@@ -306,14 +306,22 @@ export interface Organizations {
   ): Promise<SavedPaymentMethod | undefined>;
   /**
    * 本人可以以其名义发布 Job 的 Organization（#1431）：管理员，或
-   * paymentLimitCents 键存在的 Member（canPublishOnBehalf）。只返回
-   * id 和 name 给发布页选择器——付款方式、额度等字段不出门面；没绑
-   * 付款方式的也在列（那是发布时的 409，不参与这里的筛选）。实时查库
-   * （ADR 0007），调用方不得缓存结果。
+   * paymentLimitCents 键存在的 Member（canPublishOnBehalf）。给发布页
+   * 选择器只出 id、name 和两个布尔值（#3309）：hasPaymentMethod 与
+   * getSavedPaymentMethod 同口径（绑过 = paymentMethod 两列都有值），
+   * isAdmin 按 member.role——页面用它们区分「联系管理员」与「去设置
+   * 付款方式」；付款方式的 id、类型、掩码等字段仍不出门面（#1431）。
+   * 没绑付款方式的也在列（那是发布时的 409，不参与这里的筛选）。实时
+   * 查库（ADR 0007），调用方不得缓存结果。
    */
-  listPublishableOrganizations(
-    userId: string,
-  ): Promise<{ id: string; name: string }[]>;
+  listPublishableOrganizations(userId: string): Promise<
+    {
+      id: string;
+      name: string;
+      hasPaymentMethod: boolean;
+      isAdmin: boolean;
+    }[]
+  >;
   /**
    * 本人所属的全部 Organization 及本人角色（#2177，「我的 Organization」
    * 列表页）：按加入顺序，只带 id、名称和角色——付款方式、额度等字段
@@ -728,15 +736,19 @@ export function createOrganizations(deps: OrganizationsDeps): Organizations {
 
     // #1431：发布页选择器的数据源。只调一次按用户查成员关系的仓库方法，
     // 筛选在内存里做，不对每个 Organization 再逐个查成员或组织（查库
-    // 次数不随 Organization 总数增长）。
+    // 次数不随 Organization 总数增长）。#3309 起多带两个布尔值：
+    // hasPaymentMethod 与 getSavedPaymentMethod 同口径（两列都有值才算
+    // 绑过，#1120），isAdmin 按 member.role。
     async listPublishableOrganizations(userId) {
       const memberships =
         await repo.listOrganizationMembershipsForUser(userId);
       return memberships
         .filter(({ member }) => canPublishOnBehalf(member))
-        .map(({ organization }) => ({
+        .map(({ organization, member }) => ({
           id: organization.id,
           name: organization.name,
+          hasPaymentMethod: organization.paymentMethod !== undefined,
+          isAdmin: member.role === "admin",
         }));
     },
 
