@@ -28,3 +28,19 @@ export async function clickNav(
   await expect(link).toHaveCount(1);
   await Promise.all([page.waitForEvent("load"), link.click()]);
 }
+
+/**
+ * 等水合接管（写法同 lang-topbar-consistency.spec.ts）：react-router 把
+ * 路由器挂到 window.__reactRouterDataRouter 并 initialize 完才为 true。
+ * 整页跳转后等它，再做页面断言，不用固定延时。
+ */
+export async function waitForHydration(page: Page): Promise<void> {
+  await page.waitForFunction(
+    () =>
+      (
+        window as {
+          __reactRouterDataRouter?: { state?: { initialized?: boolean } };
+        }
+      ).__reactRouterDataRouter?.state?.initialized === true,
+  );
+}

@@ -108,7 +108,7 @@ import {
 import { switchLang } from "./support/lang";
 import { login } from "./support/login";
 import { submitNativeForm } from "./support/native-form";
-import { clickNav } from "./support/navigation";
+import { clickNav, waitForHydration } from "./support/navigation";
 import { fullPageScreenshot } from "./support/screenshot";
 import { postStripeWebhookEvent } from "./support/stripe-webhook";
 import {
@@ -28359,6 +28359,69 @@ test.describe.serial("主链路", () => {
     expect(claimsAfterClose).toHaveLength(2);
     expect(claimsAfterClose[0]).toEqual([claimId, "closed"]);
     expect(claimsAfterClose[1]?.[1]).toBe("open");
+
+    // 10. #3446 返修费行：worker-2 在原单上没有 Assignment，确认后从 Worker
+    //     导航点进 Earnings，「Funds by assignment」里这张单恰好一行，分项
+    //     「Repair fee NZ$50.00」，行金额等于汇总「Ready for payout」。
+    //     worker-2 前面可能还有别的收入行，只按 Job 标题认这一行。切 zh-CN
+    //     后分项是「返修费 NZ$50.00」（看完切回 en）。
+    await clickNav(worker2, /^Worker main navigation$/, /^Earnings$/);
+    await expect(worker2).toHaveURL(/\/worker\/earnings$/);
+    await waitForHydration(worker2);
+    const earningsFunds = worker2.locator("section", {
+      has: worker2.getByRole("heading", { name: "Funds by assignment" }),
+    });
+    const repairRow = earningsFunds
+      .locator("tbody tr")
+      .filter({
+        has: worker2.getByRole("cell", { name: jobTitle, exact: true }),
+      });
+    await expect(repairRow).toHaveCount(1);
+    await expect(repairRow).toBeVisible();
+    const repairAmountCell = repairRow.getByRole("cell").nth(1);
+    await expect(
+      repairAmountCell.getByText("Repair fee", { exact: true }),
+    ).toBeVisible();
+    await expect(
+      repairAmountCell.locator("div > div").filter({ hasText: "Repair fee" }),
+    ).toHaveText("Repair fee NZ$50.00");
+    const repairRowAmount = repairAmountCell.locator("span.tabular-nums").first();
+    await expect(repairRowAmount).toHaveText("NZ$50.00");
+    const payableCardValue = worker2
+      .locator("div.grid > div")
+      .filter({
+        has: worker2.getByText("Ready for payout", { exact: true }),
+      })
+      .locator("p")
+      .nth(1);
+    await expect(payableCardValue).toBeVisible();
+    await expect(payableCardValue).toHaveText(/^NZ\$/);
+    await expect(repairRowAmount).toHaveText(
+      (await payableCardValue.textContent()) ?? "",
+    );
+    try {
+      await switchLang(worker2, "zh-CN", "/worker/earnings");
+      await waitForHydration(worker2);
+      const zhFunds = worker2.locator("section", {
+        has: worker2.getByRole("heading", { name: "按单资金状态", exact: true }),
+      });
+      const zhRepairRow = zhFunds.locator("tbody tr").filter({
+        has: worker2.getByRole("cell", { name: jobTitle, exact: true }),
+      });
+      await expect(zhRepairRow).toHaveCount(1);
+      await expect(
+        zhRepairRow
+          .getByRole("cell")
+          .nth(1)
+          .locator("div > div")
+          .filter({ hasText: "返修费" }),
+      ).toHaveText("返修费 NZ$50.00");
+      await expect(
+        zhRepairRow.getByText("返修费", { exact: true }),
+      ).toBeVisible();
+    } finally {
+      await switchLang(worker2, "en", "/worker/earnings");
+    }
   });
 
   // 质保期 Dispute 1/5（#1334，#432 拆 1/5）：发起入口的页面由后续子票
