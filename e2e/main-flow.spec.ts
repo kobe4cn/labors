@@ -10054,6 +10054,27 @@ test.describe.serial("主链路", () => {
     expect(await page.content()).not.toContain(REQUESTER_PHONE);
   });
 
+  // #3358（#3299 拆分，抢单列表组织名改一条批量查询）：列表里同时有多个
+  // 不同 Organization 的单和个人单时，每张卡的名称对得上自己的 Organization
+  //（批量查回的 Map 不串号），个人单仍没有名称行。另造一个 Organization，
+  // 名字不是 #748 那个的子串，断言互不误中；单没人抢，一直留在列表里。
+  test("worker-1 可抢列表：多个 Organization 的单各显示自己的名称，个人单没有名称行（#3358）", async () => {
+    const second = await seedE2eOrganization("E2E Second Org Ltd");
+    const secondJob = await publishE2eJob(second.id, "E2E second org job");
+    const firstOrgName = "E2E Organization Ltd";
+
+    const page = workerPage!;
+    const secondCard = await gotoOpenJobCard(page, secondJob.id);
+    await expect(secondCard).toContainText("E2E second org job");
+    await expect(secondCard).toContainText("E2E Second Org Ltd");
+    await expect(secondCard).not.toContainText(firstOrgName);
+
+    const personalCard = await gotoOpenJobCard(page, jobId);
+    await expect(personalCard).toContainText("E2E main flow job");
+    await expect(personalCard).not.toContainText(firstOrgName);
+    await expect(personalCard).not.toContainText("E2E Second Org Ltd");
+  });
+
   // #985（#767 拆 1/3，票面 Browser check）：requester-1 是 Organization 的
   // admin Member，「我的工单」列表里也出现 Organization 名下的 Job，同一行
   // 标出 Organization 名；个人单那一行不标。夹具另造一个 Organization
