@@ -80,6 +80,11 @@ test("发单页：送货字段格式提示；提交被拒后修改字段，红�
   await page
     .locator('select[name="categoryId"]')
     .selectOption("delivery");
+  // 选完断言值（#3461）：已等过水合，只补兜底断言——水合若仍把受控
+  // select 重置成空，当场红。
+  await expect(page.locator('select[name="categoryId"]')).toHaveValue(
+    "delivery",
+  );
 
   // ---- 格式提示：三个送货字段各一条「必填 + 格式」，按文案断言且各只有
   // 一条（名称含 Required，必填标记写进 help 前缀——票上的 decided）。----

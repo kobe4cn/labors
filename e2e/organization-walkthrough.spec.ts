@@ -169,6 +169,9 @@ test("组织走通：注册组织、加 Member 并设付款上限，Member 以�
   try {
     await login(memberPage, MEMBER_PHONE, "/");
     await memberPage.goto("/requester/jobs/new");
+    // networkidle 等 JS 加载完、水合结束（#3391）：goto 只等 load，水合
+    // 前选的受控下拉值会被重置成空。
+    await memberPage.waitForLoadState("networkidle");
 
     const publishAs = memberPage.getByRole("combobox", { name: "Publish as" });
     await expect(publishAs).toHaveCount(1);
@@ -187,6 +190,10 @@ test("组织走通：注册组织、加 Member 并设付款上限，Member 以�
     await memberPage
       .locator('select[name="categoryId"]')
       .selectOption("plumbing");
+    // 选完断言值（#3461）：水合把值重置成空时当场红，不等合计卡金额。
+    await expect(
+      memberPage.locator('select[name="categoryId"]'),
+    ).toHaveValue("plumbing");
     await memberPage.getByLabel("Street address").fill("1 Main St");
     await memberPage.getByLabel("Suburb", { exact: true }).fill("Ōtāhuhu");
     await memberPage.getByLabel("City", { exact: true }).fill("Auckland");
