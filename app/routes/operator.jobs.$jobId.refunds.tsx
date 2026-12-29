@@ -954,8 +954,8 @@ export type EntryRow = {
   remainingAmount: Cents;
 };
 
-/** 拆分路径分录的已登记 / 剩余金额（#2309），表格金额格与表单摘要共用；
- * 原路径不渲染（一次登满，已登记恒为 0，显示了只是噪音）。 */
+/** 拆分路径分录的已登记 / 剩余金额（#2309），表格金额格、手机卡片与
+ * 表单摘要共用；原路径不渲染（一次登满，已登记恒为 0，显示了只是噪音）。 */
 function SplitAmounts({ entry, lang }: { entry: EntryRow; lang: "en" | "zh-CN" }) {
   if (entry.path !== "split") {
     return null;
@@ -1379,7 +1379,8 @@ export function ShortfallConfirmDetails({
  * 待登记分录表：记账时间、摘要（来源的本地化标签）、金额与每行的
  * 「登记退款」按钮。busy 时行按钮全部禁用（提交进行中，#2196）。抽成
  * 导出的展示组件：静态渲染测试没有 jsdom，禁用态靠 busy 参数直接渲染
- * 断言，不靠浏览器事件。
+ * 断言，不靠浏览器事件。#3305 起双布局：md 以上是表格（原样），以下
+ * 是手机卡片列表（金额与按钮不再依赖表格容器的 overflow-auto 横滚）。
  */
 export function RegistrationTable({
   entries,
@@ -1437,19 +1438,66 @@ export function RegistrationTable({
     },
   ];
 
-  return (
-    <DataTable
-      columns={columns}
-      rows={entries}
-      getRowKey={(row) => row.id}
-      empty={
-        <EmptyState
-          icon={<Banknote size={24} />}
-          title={t(lang, "operator.refundRegistration.empty")}
-          description={t(lang, "operator.refundRegistration.emptyDescription")}
-        />
-      }
+  const empty = (
+    <EmptyState
+      icon={<Banknote size={24} />}
+      title={t(lang, "operator.refundRegistration.empty")}
+      description={t(lang, "operator.refundRegistration.emptyDescription")}
     />
+  );
+  // 没有待登记分录：空态只渲染一份（两个布局都收进响应式容器，手机
+  // 看不到表格里的这份）。
+  if (entries.length === 0) {
+    return empty;
+  }
+  return (
+    <>
+      {/* PC 表格（md: 以上）；手机不渲染可见表格，转成下面的卡片列表
+          （#3305，REF-034）：金额列被裁、「登记退款」在屏幕外。写法同
+          requester.workers 的表格 / 卡片切换。 */}
+      <div className="hidden md:block">
+        <DataTable
+          columns={columns}
+          rows={entries}
+          getRowKey={(row) => row.id}
+          empty={empty}
+        />
+      </div>
+      {/* 手机卡片：来源一行（时间同排右对齐），金额与拆分分录的
+          已登记 / 剩余、行按钮收尾；字段与表格四列一一对应。金额沿用
+          表格的 nowrap + 右对齐，溢出不再交给表格容器横滚。 */}
+      <ul className="flex flex-col gap-3 md:hidden">
+        {entries.map((row) => (
+          <li key={row.id}>
+            <Card>
+              <div className="flex items-start justify-between gap-3">
+                <span className="min-w-0 font-semibold">
+                  {sourceLabel(row.source, lang)}
+                </span>
+                <span className="shrink-0 text-sm tabular-nums text-muted-foreground">
+                  {row.at}
+                </span>
+              </div>
+              <div className="mt-1 text-right text-sm">
+                <span className="whitespace-nowrap font-semibold tabular-nums">
+                  <Money cents={row.amount} lang={lang} />
+                </span>
+                <SplitAmounts entry={row} lang={lang} />
+              </div>
+              <Button
+                type="button"
+                variant="secondary"
+                disabled={busy}
+                onClick={() => onSelect(row)}
+                className="mt-3 w-full"
+              >
+                {t(lang, "operator.refundRegistration.action")}
+              </Button>
+            </Card>
+          </li>
+        ))}
+      </ul>
+    </>
   );
 }
 

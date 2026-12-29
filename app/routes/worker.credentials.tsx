@@ -277,11 +277,15 @@ export default function WorkerCredentialsPage() {
                 </span>
               </CardHeader>
               <dl className="mt-4 grid content-start gap-x-6 gap-y-2 text-sm sm:grid-cols-2">
-                <div>
+                {/* min-w-0：grid 子项默认 min-width:auto，64 位无空格执照号
+                    会撑破卡片、手机出现横向滚动（CRED-029）。 */}
+                <div className="min-w-0">
                   <dt className="text-[13px] font-medium text-muted-foreground">
                     {t(lang, "worker.credentials.column.licenceNumber")}
                   </dt>
-                  <dd className="mt-0.5 font-mono text-xs">{row.licenceNumber}</dd>
+                  <dd className="mt-0.5 break-all font-mono text-xs">
+                    {row.licenceNumber}
+                  </dd>
                 </div>
                 <div>
                   <dt className="text-[13px] font-medium text-muted-foreground">

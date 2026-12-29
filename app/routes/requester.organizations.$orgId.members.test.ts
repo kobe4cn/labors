@@ -403,9 +403,12 @@ describe("/requester/organizations/:orgId/members：名单内容", () => {
     expect(html).toContain("No name set");
     expect(html).toContain("+64210000001");
     expect(html).toContain("+64210000011");
-    // 角色徽章按属性断言，两行各一次（admin / member 各一）。
-    expect(html.split('data-member-role="admin"').length - 1).toBe(1);
-    expect(html.split('data-member-role="member"').length - 1).toBe(1);
+    // 角色徽章按属性断言，两行各一次（admin / member 各一）；#3305 双
+    // 布局后卡片里还有一份，数数限定在表格段落。
+    expect(tablePart(html).split('data-member-role="admin"').length - 1).toBe(1);
+    expect(tablePart(html).split('data-member-role="member"').length - 1).toBe(
+      1,
+    );
     expect(Page).toBeDefined();
   });
 
@@ -418,10 +421,15 @@ describe("/requester/organizations/:orgId/members：名单内容", () => {
       await loader(loaderArgs(org.id, { Cookie: cookie })),
     );
 
-    const badges = [...html.matchAll(/<span data-member-role="[a-z]+" class="([^"]*)"/g)];
-    expect(badges).toHaveLength(2);
-    for (const [, className] of badges) {
-      expect(className!.split(/\s+/)).toContain("whitespace-nowrap");
+    // #3305 双布局：表格与手机卡片各渲染一份徽章，两处都不折行。
+    for (const part of [tablePart(html), cardList(html)]) {
+      const badges = [
+        ...part.matchAll(/<span data-member-role="[a-z]+" class="([^"]*)"/g),
+      ];
+      expect(badges).toHaveLength(2);
+      for (const [, className] of badges) {
+        expect(className!.split(/\s+/)).toContain("whitespace-nowrap");
+      }
     }
   });
 });
@@ -435,18 +443,19 @@ describe("/requester/organizations/:orgId/members：移除按钮与提示（#218
 
     const html = renderPage(org.id, hydration);
 
-    expect(html).toContain(">Actions</th>");
+    // #3305 双布局后卡片里还有一份移除表单，数数限定在表格段落。
+    expect(tablePart(html)).toContain(">Actions</th>");
     // 两行各一个移除表单：隐藏字段原样带本行 userId（管理员行也有，
     // 最后一个管理员的 409 走它）。Member 行另有上限表单（#2181），
     // 所以按行切开再数。
-    expect(html.split('name="intent" value="remove"').length - 1).toBe(2);
+    expect(tablePart(html).split('name="intent" value="remove"').length - 1).toBe(2);
     for (const userId of ["requester-1", "requester-member"]) {
       const removeForm = rowHtml(html, userId).split(
         'name="intent" value="remove"',
       )[1]!;
       expect(removeForm).toContain(`name="userId" value="${userId}"`);
     }
-    expect(html.split(">Remove</button>").length - 1).toBe(2);
+    expect(tablePart(html).split(">Remove</button>").length - 1).toBe(2);
     expect(Page).toBeDefined();
   });
 
@@ -999,13 +1008,98 @@ async function seedOrgWithLimit() {
   return org;
 }
 
-/** 渲染结果里 data-member-row 为 userId 的那一行（tr）的 HTML。 */
+// #3305 起双布局：同一份名单在表格（hidden md:block）与手机卡片
+//（md:hidden）各渲染一次，整页 HTML 数元素会翻倍——表格断言用
+// tablePart（卡片列表之前的段落），卡片断言用 cardList（列表不存在时
+// 断言失败，不会空过）。
+
+/** 卡片列表（md:hidden）之前的整段 HTML：PageHeader、提示与表格容器。 */
+function tablePart(html: string): string {
+  return html.split('<ul class="flex flex-col gap-3 md:hidden">')[0]!;
+}
+
+/** md:hidden 卡片列表的内容；列表不存在时断言失败。 */
+function cardList(html: string): string {
+  const ul =
+    /<ul class="flex flex-col gap-3 md:hidden">([\s\S]*?)<\/ul>/.exec(html);
+  expect(ul, "md:hidden 卡片列表存在").not.toBeNull();
+  return ul![1];
+}
+
+/** 表格里 data-member-row 为 userId 的那一行（tr）的 HTML。 */
 function rowHtml(html: string, userId: string): string {
   const marker = `data-member-row="${userId}"`;
-  const parts = html.split(marker);
+  const parts = tablePart(html).split(marker);
   expect(parts.length - 1).toBe(1);
   return parts[1]!.split("</tr>")[0]!;
 }
+
+describe("/requester/organizations/:orgId/members：手机卡片列表与桌面表格（#3305）", () => {
+  it("两种布局都渲染：表格包在 hidden md:block 里，卡片列表是 md:hidden", async () => {
+    const { loader, commitLogin } = await loadRoute();
+    const org = await seedOrgActors();
+    const cookie = await commitLogin(new Request("http://x/"), "requester-1");
+    const html = renderPage(
+      org.id,
+      await loader(loaderArgs(org.id, { Cookie: cookie })),
+    );
+
+    expect(tablePart(html)).toContain('<div class="hidden md:block">');
+    expect(tablePart(html)).toContain("<table");
+    expect(html).toContain('<ul class="flex flex-col gap-3 md:hidden">');
+  });
+
+  it("Member 卡片：名字、手机号、角色徽章、上限、设置 / 撤销表单与移除按钮都在；输入框占满剩余宽度（stretch）", async () => {
+    const { loader, commitLogin } = await loadRoute();
+    const org = await seedOrgWithLimit();
+    const cookie = await commitLogin(new Request("http://x/"), "requester-1");
+    const html = renderPage(
+      org.id,
+      await loader(loaderArgs(org.id, { Cookie: cookie })),
+    );
+
+    const cards = cardList(html);
+    // 名字与完整手机号（只有管理员能看），按本行标记定位。
+    expect(cards).toContain('data-member-row="requester-member"');
+    expect(cards).toContain("有名字的成员");
+    expect(cards).toContain("+64210000011");
+    // 角色徽章与上限标签（与表格同一组件）。
+    expect(cards).toContain('data-member-role="member"');
+    expect(cards).toContain('data-payment-limit="30000"');
+    // 上限表单：intent、userId、输入框与「设置上限」「撤销」按钮。
+    // stretch：外层 flex-1 min-w-0、输入框 w-full——手机宽度下按钮完整
+    // 可点、金额能输全（LAY-011）。
+    expect(cards).toContain('name="intent" value="setLimit"');
+    expect(cards).toContain('name="userId" value="requester-member"');
+    expect(cards).toContain("w-full min-w-0");
+    expect(cards).toContain("min-w-0 flex-1");
+    expect(cards).toContain(">Set limit</button>");
+    expect(cards).toContain('name="intent" value="revokeLimit"');
+    expect(cards).toContain(">Revoke</button>");
+    // 移除按钮在卡片里（本行 userId 的表单恰好一份在卡片、一份在表格）。
+    expect(cards).toContain(">Remove</button>");
+  });
+
+  it("管理员卡片：没有上限表单，移除按钮在", async () => {
+    const { loader, commitLogin } = await loadRoute();
+    const org = await seedOrgActors();
+    const cookie = await commitLogin(new Request("http://x/"), "requester-1");
+    const html = renderPage(
+      org.id,
+      await loader(loaderArgs(org.id, { Cookie: cookie })),
+    );
+
+    // 按本行标记切开：只看管理员的卡片，别把 Member 卡片的表单算进来。
+    const adminCard = cardList(html).split('data-member-row="requester-1"')[1]!
+      .split("</li>")[0]!;
+    expect(adminCard).toContain('data-member-role="admin"');
+    expect(adminCard).not.toContain('name="intent" value="setLimit"');
+    expect(adminCard).not.toContain('name="limit"');
+    expect(adminCard).not.toContain('name="intent" value="revokeLimit"');
+    // 否定断言先确认目标存在：管理员的卡片有移除按钮。
+    expect(adminCard).toContain(">Remove</button>");
+  });
+});
 
 describe("/requester/organizations/:orgId/members：付款上限的显示与表单（#2181）", () => {
   it("loader 每行下发 paymentLimitCents：设了的是分，没设的与管理员是 null", async () => {
