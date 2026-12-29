@@ -8,9 +8,11 @@
 // 读后的 taken 都渲染同一个禁用态；Job 已取消 / 过期（#1415）同理，
 // 渲染禁用的「已无法抢单」（unavailable），不当成「已被抢走」；但本单
 // Worker（抢到这张单的就是当前查看者，#578）看到的不是「已被抢走」，
-// 而是去自己的 Assignment 详情的入口。非本单 Worker 直链打开已被抢走
-// 的工单（PERM-029，#3330）时 loader 走精简分支，页面只渲染标题与禁用
-// 的「已被抢走」，描述、价格等详情不下发。Grab 的平台限制（#483：Time
+// 而是去自己的 Assignment 详情的入口。工人直链打开不能抢、又与自己
+// 无关的工单（PERM-029，#3330；#3424 扩到已取消 / 已过期）时 loader 走
+// 精简分支，页面是 closed 视图：只有标题、状态徽标、一句说明和「返回
+// 工单大厅」入口，描述、价格等详情不下发；本人有过任何 Assignment
+//（含放弃、No-show 的历史行）的照旧走完整详情。Grab 的平台限制（#483：Time
 // Window 重叠 / Tier 并发上限；#501：缺 Credential；#898：Reliability
 // 暂停 / 低分）由 loader 事先评估（#746）：多个原因按展示优先级只
 // 下发一个，按钮禁用、上方用 Alert 显示该原因；action 以 409 +
@@ -172,15 +174,8 @@ export async function loader({ request, params }: Route.LoaderArgs) {
   }
   // Requester 的评分聚合（#593）：无评分时 { average: null, count: 0 }；
   // undefined 与 Job 不可见同义，沿用上面的 404，不另造分支。
-  const requesterRating = await commands.getJobRequesterRating(params.jobId);
-  if (requesterRating === undefined) {
-    throw data(null, { status: 404 });
-  }
-  // 开放时刻（#744）：Priority Window 内 Tier 不够（waiting）时是
-  // priorityUntil，页面据此显示「X 分钟后开放」并禁用 Grab 按钮；
-  // 可抢 / 本单 Worker / 不可见都 undefined。只下发时刻，Favorite
-  // 名单与阶段配置不进 loader 数据（分钟数渲染时现算）。
-  const openPhase = await commands.getJobOpenPhase(params.jobId);
+  //（#3424：这两段查询挪到下面精简分支之后——不能抢又与本人无关的
+  // 单不查评分与开放时刻，不先算再丢。）
   // 本单 Worker 的入口（#578）：抢到这张单的就是当前 Worker 时，下发本单
   // Assignment 的 id，页面显示去「我的工单」的入口而不是「已被抢走」。只
   // 下发 id 这个字符串，不展开 Assignment、不调 getJobContact（详情页自己
@@ -205,14 +200,61 @@ export async function loader({ request, params }: Route.LoaderArgs) {
       : null;
   // 工人直链打开已被别人抢走的工单（PERM-029，#3325 第 1 项，用户选的
   // 方案 B：保留页面、只显示「已被抢走」，不改 404）：页面只剩标题和
-  // 禁用的「已被抢走」，描述（含译文）、价格、地址、评分等详情一律不
-  // 查不下发——精简分支放在所有后续查询之前，被抢走的单对非本单
-  // Worker 没有要算的详情。本单 Worker（myAssignmentId 非 null，含
-  // No-show 未重新放出的情形）不进这里，照旧走完整详情；grabbed 但还
-  // 没有 Assignment（并发间隙）同样进精简分支，这是预期。
+  // 状态，描述（含译文）、价格、地址、评分等详情一律不查不下发——精简
+  // 分支放在所有后续查询之前，被抢走的单对非本单 Worker 没有要算的
+  // 详情。本单 Worker（myAssignmentId 非 null，含 No-show 未重新放出
+  // 的情形）不进这里，照旧走完整详情；grabbed 但还没有 Assignment
+  //（并发间隙）同样进精简分支，这是预期。
   if (job.status === "grabbed" && myAssignmentId === null) {
     return { kind: "taken" as const, lang, title: job.title, status: job.status };
   }
+  // 工人直链打开已取消 / 已过期的工单（#3424，把 #3401 的精简返回扩到
+  // 全部不能抢的状态）：与这张单没有任何本人 Assignment（含放弃、
+  // No-show 的历史行）时只下发 { kind, lang, title, status }——地址、
+  // 价格、描述、照片、发单方信息都不暴露（ADR 0009 之外的窗口式例外，
+  // 与 job-photo-access 的 WORKER_NEVER_SEES 同口径）。本人有过任何
+  // Assignment 的照旧走完整详情：myAssignmentId 只看在用行
+  //（getAssignmentForJob 跳过 abandoned 行），所以这里用
+  // workerHasAssignmentOnJob 兜底，且只在这两种状态、myAssignmentId 为
+  // null 时才多查这一次（次数为常数，不随数据量增长）。grabbed 不做
+  // 这个兜底（放弃 / No-show 后被别人重新抢走的单，原 Worker 看到精简
+  // 视图，prep 的 decided 评论）；pendingPayment / paymentFailed 已在
+  // 上面按不可见 404，轮不到这里。
+  // 状态先提进 const：下面的 await 调用会清掉 job.status（可变属性）
+  // 的收窄，const 的收窄能跨 await 存活。kind 拆成两个单字面量成员返回：
+  // 合成一个 kind: "cancelled" | "expired" 的成员时，组件端按 kind 收窄
+  // 剔不掉它，detail 的每个字段都会被推成可选。
+  const closedStatus = job.status;
+  if (
+    (closedStatus === "cancelled" || closedStatus === "expired") &&
+    myAssignmentId === null &&
+    !(await marketplace.workerHasAssignmentOnJob(user.id, job.id))
+  ) {
+    return closedStatus === "cancelled"
+      ? {
+          kind: "cancelled" as const,
+          lang,
+          title: job.title,
+          status: closedStatus,
+        }
+      : {
+          kind: "expired" as const,
+          lang,
+          title: job.title,
+          status: closedStatus,
+        };
+  }
+  // Requester 的评分聚合（#593）：无评分时 { average: null, count: 0 }；
+  // undefined 与 Job 不可见同义，沿用上面的 404，不另造分支。
+  const requesterRating = await commands.getJobRequesterRating(params.jobId);
+  if (requesterRating === undefined) {
+    throw data(null, { status: 404 });
+  }
+  // 开放时刻（#744）：Priority Window 内 Tier 不够（waiting）时是
+  // priorityUntil，页面据此显示「X 分钟后开放」并禁用 Grab 按钮；
+  // 可抢 / 本单 Worker / 不可见都 undefined。只下发时刻，Favorite
+  // 名单与阶段配置不进 loader 数据（分钟数渲染时现算）。
+  const openPhase = await commands.getJobOpenPhase(params.jobId);
   // 不能 Grab 的原因事先评估（#746）：Job 仍 open 且查看者不是本单
   // Worker 时，按 grab 同一口径逐项评估（banned / credentialMissing /
   // suspended / reliabilityLow / concurrencyLimit / timeWindowOverlap，
@@ -575,19 +617,38 @@ export default function WorkerJobDetailPage() {
       </Alert>
     );
   }
-  // 直链打开已被别人抢走的工单（PERM-029，#3330）：只渲染标题与禁用的
-  //「已被抢走」——描述、价格、地址等详情都不在精简 loader 数据里，页面
-  // 上也没有。容器与底栏照 detail 的布局契约（min-h-full + sticky
-  // bottom-0，MASTER.md 第 5 节），按钮位置与完整详情一致；文案 key 与
-  // detail 分支禁用按钮的是同一条。本单 Worker 不进这里（loader 里
-  // myAssignmentId 非 null 时照旧下发 detail，见 loader 同名分支）。
-  if (loaderData.kind === "taken") {
+  // 直链打开不能抢、也与自己无关的工单（PERM-029，#3330；#3424 扩到
+  // 已取消 / 已过期）：closed 视图只渲染标题、状态徽标、一句说明和
+  // 「返回工单大厅」入口——描述、价格、地址等详情都不在精简 loader
+  // 数据里，页面上也没有。容器与底栏照 detail 的布局契约（min-h-full +
+  // sticky bottom-0，MASTER.md 第 5 节），返回入口占原来按钮的位置；
+  // accent 只给抢单（MASTER.md），这里用 secondary。本单 Worker 不进
+  // 这里（loader 里 myAssignmentId 非 null、或本人有过任何历史
+  // Assignment 时照旧下发 detail，见 loader 同名分支）。
+  if (
+    loaderData.kind === "taken" ||
+    loaderData.kind === "cancelled" ||
+    loaderData.kind === "expired"
+  ) {
     return (
       <div className="flex min-h-full flex-col gap-4">
         <h2 className="text-lg font-semibold">{loaderData.title}</h2>
+        <div>
+          <StatusBadge
+            status={loaderData.status}
+            label={t(loaderData.lang, `common.status.${loaderData.status}`)}
+          />
+        </div>
+        <p>{t(loaderData.lang, `worker.jobDetail.closed.${loaderData.kind}`)}</p>
         <div className="sticky bottom-0 -mx-4 -mb-4 mt-auto border-t border-border bg-background px-4 py-3">
-          <Button variant="accent" size="lg" disabled className="w-full">
-            {t(loaderData.lang, "worker.jobDetail.taken")}
+          <Button
+            as="link"
+            to="/worker/jobs"
+            variant="secondary"
+            size="lg"
+            className="w-full"
+          >
+            {t(loaderData.lang, "worker.jobDetail.backToList")}
           </Button>
         </div>
       </div>

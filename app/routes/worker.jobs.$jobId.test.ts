@@ -921,10 +921,13 @@ describe("/worker/jobs/:jobId loader：详情字段", () => {
     }
   });
 
-  // #1415：取消 / 过期的单不是「已被抢走」。taken 只在 grabbed 时为 true，
-  // 这两种状态改下发 unavailable（按钮渲染成「无法抢单」的数据来源）。
+  // #3424：已取消 / 已过期（#1415 的旧口径「unavailable + 完整 detail」
+  // 收成精简 closed 分支）——工人与这张单没有任何本人 Assignment 时只
+  // 下发 kind / lang / title / status。toEqual 当字段白名单，同时证明
+  // address、price、description、photos、requester 等键都不存在；页面
+  // 请求与 .data 请求同价。
   it.each(["cancelled", "expired"] as const)(
-    "%s 的单，worker-1 打开：taken false、unavailable true（页面请求与 .data 请求同价，#1415）",
+    "%s 的单（与本人无 Assignment），worker-1 打开：精简分支只有 kind / lang / title / status（页面与 .data 同价，#3424）",
     async (status) => {
       const { detail, commitLogin } = await loadRoutes();
       await seedWorkerRouteUsers(workerRouteState.repo!);
@@ -942,14 +945,13 @@ describe("/worker/jobs/:jobId loader：详情字段", () => {
           request: new Request(url, { headers: { Cookie: cookie } }),
           params: { jobId: job.id },
           context: {},
-        } as Route.LoaderArgs)) as {
-          status: string;
-          taken: boolean;
-          unavailable: boolean;
-        };
-        expect(result.status).toBe(status);
-        expect(result.taken).toBe(false);
-        expect(result.unavailable).toBe(true);
+        } as Route.LoaderArgs)) as Record<string, unknown>;
+        expect(result).toEqual({
+          kind: status,
+          lang: "en",
+          title: "Garden tidy-up",
+          status,
+        });
       }
     },
   );
@@ -2539,7 +2541,7 @@ describe("/worker/jobs/:jobId loader：Job 发布照片（#2268）", () => {
     expect(page.photoSrcs).toEqual([]);
   });
 
-  it("Job 已取消：页面照常打开（unavailable），photoSrcs 是空数组", async () => {
+  it("Job 已取消、与本人无 Assignment：走精简 closed 分支，照片引用不下发（#3424）", async () => {
     const { detail, commitLogin } = await loadRoutes();
     await seedWorkerRouteUsers(workerRouteState.repo!);
     const job = await seedOpenJob(workerRouteState.repo!, undefined, {
@@ -2552,9 +2554,95 @@ describe("/worker/jobs/:jobId loader：Job 发布照片（#2268）", () => {
       detail,
       job.id,
       cookie,
-    )) as Array<{ photoSrcs: string[]; unavailable: boolean }>;
-    expect(page.unavailable).toBe(true);
+    )) as Array<Record<string, unknown>>;
+    // toEqual 当字段白名单：photoSrcs、价格、地址等键都不在精简数据里。
+    expect(page).toEqual({
+      kind: "cancelled",
+      lang: "en",
+      title: "Garden tidy-up",
+      status: "cancelled",
+    });
+  });
+
+  // AC3 回归（#3424）：Requester 取消已抢的单，本单 Worker 打开照旧走
+  // 完整 detail（含照片引用），不是精简视图。
+  it("Requester 取消已抢的单：本单 Worker 打开照旧走 detail，photoSrcs 下发", async () => {
+    const { detail, commitLogin } = await loadRoutes();
+    const repo = workerRouteState.repo!;
+    await seedWorkerRouteUsers(repo);
+    const job = await seedOpenJob(repo);
+    await repo.saveJobPhotoRefs(job.id, [REF_A, REF_B]);
+    const claimed = await repo.claimJob(
+      job.id,
+      "worker-1",
+      new Date("2027-01-10T09:00:00Z"),
+    );
+    if (claimed === undefined) {
+      throw new Error(`claimJob(${job.id}, worker-1) 意外返回 undefined`);
+    }
+    const stored = await repo.getJob(job.id);
+    if (stored === undefined) {
+      throw new Error("getJob failed");
+    }
+    await repo.updateJob({ ...stored, status: "cancelled" });
+    const cookie = await commitLogin(new Request("http://x/"), "worker-1");
+
+    const [page] = (await loadDetailTwice(
+      detail,
+      job.id,
+      cookie,
+    )) as Array<{ kind: string; myAssignmentId: string | null; photoSrcs: string[] }>;
+    expect(page.kind).toBe("detail");
+    expect(page.myAssignmentId).toBe(claimed.id);
     expect(page.photoSrcs).toEqual([]);
+  });
+
+  // AC3 回归（#3424）：Time Window 开始后本人放弃、Job 转 expired——
+  // getAssignmentForJob 跳过被放弃的行（myAssignmentId 为 null），本人
+  // 打开仍要走完整 detail，loader 靠 workerHasAssignmentOnJob 的历史行
+  // 兜底。去掉这个兜底这条会变红（走精简 expired 分支）。
+  it("Time Window 开始后本人放弃、Job 转 expired：本人打开仍走 detail（myAssignmentId 为 null，靠历史行兜底）", async () => {
+    const { detail, commitLogin } = await loadRoutes();
+    const repo = workerRouteState.repo!;
+    await seedWorkerRouteUsers(repo);
+    const job = await seedOpenJob(repo);
+    const claimed = await repo.claimJob(
+      job.id,
+      "worker-1",
+      new Date("2027-01-10T09:00:00Z"),
+    );
+    if (claimed === undefined) {
+      throw new Error(`claimJob(${job.id}, worker-1) 意外返回 undefined`);
+    }
+    // 照放弃规则的终局状态直接改仓储：withdrawn + abandonedAt，Job 转
+    // expired（真正的放弃命令与退款记账在 marketplace 用例里锁）。
+    const moved = await repo.transitionAssignment(
+      {
+        ...claimed,
+        status: "withdrawn",
+        abandonedAt: new Date("2027-01-10T10:00:00Z"),
+      },
+      preconditionOf("grabbed", claimed),
+    );
+    if (moved === undefined) {
+      throw new Error("把 Assignment 改成 withdrawn + abandonedAt 的条件更新意外失败");
+    }
+    const stored = await repo.getJob(job.id);
+    if (stored === undefined) {
+      throw new Error("getJob failed");
+    }
+    await repo.updateJob({ ...stored, status: "expired" });
+    const cookie = await commitLogin(new Request("http://x/"), "worker-1");
+
+    const [page] = (await loadDetailTwice(
+      detail,
+      job.id,
+      cookie,
+    )) as Array<{ kind: string; myAssignmentId: string | null }>;
+    expect(page.kind).toBe("detail");
+    // 在用行为空（getAssignmentForJob 跳过 abandoned 行）：入口没了，但
+    // 完整详情照旧。
+    expect(page.myAssignmentId).toBeNull();
   });
 
   it("Grab 后 Job 过期（Assignment 没放弃）：本单 Worker 也不下发照片（#2267 的终局状态口径）", async () => {

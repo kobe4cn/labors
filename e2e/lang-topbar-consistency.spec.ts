@@ -159,12 +159,14 @@ test("worker 切成中文后直链打开已被抢走的工单：顶栏与正文�
   await waitForHydration(page);
 
   await assertTopbarZh(page);
-  // 已被抢走的单走精简分支（PERM-029）：标题 + 禁用的「已被抢走」。
+  // 已被抢走的单走精简分支（PERM-029/#3424 的 closed 视图）：标题、
+  // 「已抢单」徽标、中文说明与「返回抢单」入口，整页没有按钮。
   const heading = page.getByRole("heading", { name: TAKEN_TITLE });
   await expect(heading).toHaveCount(1);
-  const taken = page.getByRole("button", { name: "已被抢走" });
-  await expect(taken).toHaveCount(1);
-  await expect(taken).toBeDisabled();
+  await expect(page.getByText("已抢单", { exact: true })).toBeVisible();
+  await expect(page.getByText("这个工单已被别人抢走")).toBeVisible();
+  await expect(page.getByRole("link", { name: "返回抢单" })).toBeVisible();
+  await expect(page.getByRole("button")).toHaveCount(0);
 });
 
 test("worker 多标签页：另一标签页切成中文后点工单卡进详情，顶栏跟随正文（#3410）", async ({
