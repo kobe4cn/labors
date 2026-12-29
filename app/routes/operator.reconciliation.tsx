@@ -171,6 +171,74 @@ function workerAmountColumns<T extends { name: string; amount: Cents }>(
   ];
 }
 
+/** 手机卡片列表（#3340）：桌面的 DataTable 包进 hidden md:block（原样
+ *  保留），同一批行在 md:hidden 的卡片里再渲染一份——任一视口下两份布局
+ *  只看得见一份；「差异」与金额整串不再被裁、也不靠容器横滚。写法同
+ *  #3305 的退款登记页。 */
+function ReconCardList({ children }: { children: ReactNode }) {
+  return <ul className="flex flex-col gap-3 md:hidden">{children}</ul>;
+}
+
+/** 手机卡片里的「标签 / 金额」一行（#3340）：标签 min-w-0 可换行，金额
+ *  整串不折行也不收缩；不用 truncate——裁掉的正是本票要修的金额。 */
+function ReconCardAmountRow({
+  label,
+  children,
+}: {
+  label: string;
+  children: ReactNode;
+}) {
+  return (
+    <div className="flex items-baseline justify-between gap-3">
+      <dt className="min-w-0 text-sm text-muted-foreground">{label}</dt>
+      <dd className="shrink-0 whitespace-nowrap tabular-nums">{children}</dd>
+    </div>
+  );
+}
+
+/** 手机卡片的标题行：Worker 名或「总计」（合计行走 totalBold 加粗，
+ *  与桌面表格的 Worker 列同一写法）。 */
+function reconCardTitle(row: { name: string; total: boolean }): ReactNode {
+  return <div className="min-w-0">{totalBold(row, row.name)}</div>;
+}
+
+/** 「账本 / 对照 / 差异」三列的手机卡片内容（#3340）：标签用表格列头
+ *  同一个 key，差异走 DiffAmount（非 0 标红），wrap 给总计行加粗。 */
+function reconCardAmounts<T extends ReconRow>(
+  lang: Lang,
+  row: T,
+  wrap: (row: T, content: ReactNode) => ReactNode = (_row, content) => content,
+): ReactNode {
+  return (
+    <dl className="mt-2 flex flex-col gap-1.5">
+      <ReconCardAmountRow label={t(lang, COLUMN_KEY.ledger)}>
+        {wrap(row, <Money cents={row.ledger} lang={lang} />)}
+      </ReconCardAmountRow>
+      <ReconCardAmountRow label={t(lang, COLUMN_KEY.expected)}>
+        {wrap(row, <Money cents={row.expected} lang={lang} />)}
+      </ReconCardAmountRow>
+      <ReconCardAmountRow label={t(lang, COLUMN_KEY.diff)}>
+        {wrap(row, <DiffAmount cents={row.diff} lang={lang} />)}
+      </ReconCardAmountRow>
+    </dl>
+  );
+}
+
+/** 「Worker / 金额」两列的手机卡片内容（#3340）：多扣的 Worker、缺银行
+ *  账户的待付共用；合计行标题与金额都加粗。 */
+function workerAmountCard(lang: Lang, row: WorkerAmountRow): ReactNode {
+  return (
+    <Card>
+      {reconCardTitle(row)}
+      <dl className="mt-2 flex flex-col gap-1.5">
+        <ReconCardAmountRow label={t(lang, COLUMN_KEY.amount)}>
+          {totalBold(row, <Money cents={row.amount} lang={lang} />)}
+        </ReconCardAmountRow>
+      </dl>
+    </Card>
+  );
+}
+
 /** 一组：卡片 + 标题。hasDiff 为真时边框和标题标红，并给出「有差异」；
  *  缺银行账户的待付只是清单、没有对照值，不传。 */
 function ReconGroup({
@@ -277,24 +345,43 @@ export default function OperatorReconciliationPage() {
         hasDiff={payoutPendingHasDiff}
         lang={lang}
       >
-        <DataTable
-          columns={pendingColumns}
-          rows={pendingRows}
-          getRowKey={(row) => row.key}
-          empty={null}
-        />
+        <div className="hidden md:block">
+          <DataTable
+            columns={pendingColumns}
+            rows={pendingRows}
+            getRowKey={(row) => row.key}
+            empty={null}
+          />
+        </div>
+        <ReconCardList>
+          {pendingRows.map((row) => (
+            <li key={row.key}>
+              <Card>
+                {reconCardTitle(row)}
+                {reconCardAmounts(lang, row, totalBold)}
+              </Card>
+            </li>
+          ))}
+        </ReconCardList>
       </ReconGroup>
       <ReconGroup
         title={t(lang, "operator.reconciliation.group.paidOut")}
         hasDiff={paidOut.diff !== 0}
         lang={lang}
       >
-        <DataTable
-          columns={amountColumns(lang)}
-          rows={[paidOut]}
-          getRowKey={singleRowKey}
-          empty={null}
-        />
+        <div className="hidden md:block">
+          <DataTable
+            columns={amountColumns(lang)}
+            rows={[paidOut]}
+            getRowKey={singleRowKey}
+            empty={null}
+          />
+        </div>
+        <ReconCardList>
+          <li>
+            <Card>{reconCardAmounts(lang, paidOut)}</Card>
+          </li>
+        </ReconCardList>
         {/* 说明放在表格下方、用弱化的文字：它解释的是历史数据，不是当前的问题。 */}
         <p className="text-sm text-muted-foreground">
           {t(lang, "operator.reconciliation.paidOutNote")}
@@ -305,12 +392,19 @@ export default function OperatorReconciliationPage() {
         hasDiff={guarantee.diff !== 0}
         lang={lang}
       >
-        <DataTable
-          columns={amountColumns(lang)}
-          rows={[guarantee]}
-          getRowKey={singleRowKey}
-          empty={null}
-        />
+        <div className="hidden md:block">
+          <DataTable
+            columns={amountColumns(lang)}
+            rows={[guarantee]}
+            getRowKey={singleRowKey}
+            empty={null}
+          />
+        </div>
+        <ReconCardList>
+          <li>
+            <Card>{reconCardAmounts(lang, guarantee)}</Card>
+          </li>
+        </ReconCardList>
         {/* 已赔付给发单方合计（#3039）：赔付和 Recovery 等额配对记账，上面
             的差异恒为 0，财务从这一行读平台垫付退回了多少；只是展示，不进
             hasDiff、不标红。 */}
@@ -328,12 +422,19 @@ export default function OperatorReconciliationPage() {
         hasDiff={recoveryHasDiff}
         lang={lang}
       >
-        <DataTable
-          columns={amountColumns(lang)}
-          rows={[recovery]}
-          getRowKey={singleRowKey}
-          empty={null}
-        />
+        <div className="hidden md:block">
+          <DataTable
+            columns={amountColumns(lang)}
+            rows={[recovery]}
+            getRowKey={singleRowKey}
+            empty={null}
+          />
+        </div>
+        <ReconCardList>
+          <li>
+            <Card>{reconCardAmounts(lang, recovery)}</Card>
+          </li>
+        </ReconCardList>
         {recovery.overRecovered.length > 0 ? (
           <div className="flex flex-col gap-2">
             <div>
@@ -344,12 +445,19 @@ export default function OperatorReconciliationPage() {
                 {t(lang, "operator.reconciliation.overRecovered.description")}
               </p>
             </div>
-            <DataTable
-              columns={workerAmountColumns(lang)}
-              rows={overRecoveredRows}
-              getRowKey={(row) => row.key}
-              empty={null}
-            />
+            <div className="hidden md:block">
+              <DataTable
+                columns={workerAmountColumns(lang)}
+                rows={overRecoveredRows}
+                getRowKey={(row) => row.key}
+                empty={null}
+              />
+            </div>
+            <ReconCardList>
+              {overRecoveredRows.map((row) => (
+                <li key={row.key}>{workerAmountCard(lang, row)}</li>
+              ))}
+            </ReconCardList>
           </div>
         ) : null}
       </ReconGroup>
@@ -362,12 +470,27 @@ export default function OperatorReconciliationPage() {
         <p className="text-sm text-muted-foreground">
           {t(lang, "operator.reconciliation.missingBankAccount.description")}
         </p>
-        <DataTable
-          columns={workerAmountColumns<WorkerAmountRow>(lang, totalBold)}
-          rows={missingBankAccountRows}
-          getRowKey={(row) => row.key}
-          empty={t(lang, "operator.reconciliation.missingBankAccount.empty")}
-        />
+        <div className="hidden md:block">
+          <DataTable
+            columns={workerAmountColumns<WorkerAmountRow>(lang, totalBold)}
+            rows={missingBankAccountRows}
+            getRowKey={(row) => row.key}
+            empty={t(lang, "operator.reconciliation.missingBankAccount.empty")}
+          />
+        </div>
+        {missingBankAccountRows.length === 0 ? (
+          // 空态只补手机这一份文案：桌面那份在表格的空态行里（md 以上
+          // 可见），手机看不到 hidden 容器里的那份；任一视口只看得见一份。
+          <p className="text-sm text-muted-foreground md:hidden">
+            {t(lang, "operator.reconciliation.missingBankAccount.empty")}
+          </p>
+        ) : (
+          <ReconCardList>
+            {missingBankAccountRows.map((row) => (
+              <li key={row.key}>{workerAmountCard(lang, row)}</li>
+            ))}
+          </ReconCardList>
+        )}
       </ReconGroup>
     </div>
   );
