@@ -54,9 +54,8 @@ export async function loader({ request }: Route.LoaderArgs) {
   // requireRole 已取到 user：传给 getLang 省一次读库（写法同 Worker 列表）。
   const lang = await getLang(request, { user });
   const repo = getServerRepository();
-  const [jobs, assignments, ledger] = await Promise.all([
+  const [jobs, ledger] = await Promise.all([
     repo.listJobs(),
-    repo.listAssignments(),
     repo.listLedgerEntries(),
   ]);
   // Requester 隐藏过的支付失败单不再列出（#1413，#695 决定 Q2=A）：
@@ -69,6 +68,19 @@ export async function loader({ request }: Route.LoaderArgs) {
   // 不是成员的 Organization 静默不显示（不走 commands.listOrganizationJobs，
   // 它对非成员抛 403）。仍然内存过滤、不加 SQL 查询（#48 的决定评论）。
   const memberOrganizations = await repo.listOrganizationsForUser(user.id);
+  // Assignment 只按本页相关的 Job 一次查回（#3299/#3364），不整表扫：
+  // visibleJobs 来自 listJobs 整表、含全平台别的 Requester 的单，所以先
+  // 筛出本人和所属 Organization 名下的单，jobIds 只随这些单增长（也不会
+  // 因 Job 总数撑爆 inArray 的绑定参数上限）。下面两处 requesterJobRows
+  // 本来就只取这些 requesterId 的单，个人分支与各 Organization 分支共用
+  // 这一份，页面输出不变。
+  const memberOrgIds = new Set(memberOrganizations.map((org) => org.id));
+  const relevantJobs = visibleJobs.filter(
+    (job) => job.requesterId === user.id || memberOrgIds.has(job.requesterId),
+  );
+  const assignments = await repo.listAssignmentsForJobs(
+    relevantJobs.map((job) => job.id),
+  );
   // 待付款 / 支付失败的单还没记账（#695 决定 Q1=A）：这两格取付款记录。
   // 候选只含本人和所属 Organization 名下的这两种单，一次批量取回。
   const payments = await paymentsForJobRows(repo, visibleJobs, [

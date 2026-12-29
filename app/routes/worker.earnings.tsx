@@ -2,9 +2,10 @@
 // 转账中、未结 Recovery、已打款累计）、按单列表（#1706：本人每个
 // Assignment 一行的资金状态徽章）与本人的 Payout 记录（倒序，含新批次
 // 的批次行）。汇总与按单状态都在纯函数里（app/worker/earnings.ts、
-// app/worker/assignment-funds.ts），loader 只取数（listAssignments /
-// listLedgerEntries / listPayouts / listJobs 全表一条，批次行走
-// listPayoutLinesForWorker 的掩码读法，ADR 0015）并只下发它们的返回
+// app/worker/assignment-funds.ts），loader 只取数（Assignment 按工人一条
+// listAssignmentsForWorker（#3299），listLedgerEntries / listPayouts /
+// listJobs 全表一条，批次行走 listPayoutLinesForWorker 的掩码读法，
+// ADR 0015）并只下发它们的返回
 // 对象加 lang——账本条目、余额表、批次的 reference / operatorId、批次
 // 行的 payableEntryIds、完整账号都不下发（金额是敏感数据，也不写日志）。
 // 多实例约定：不缓存，每次请求现算。
@@ -85,7 +86,9 @@ export async function loader({ request }: Route.LoaderArgs) {
   const repo = getServerRepository();
   const [assignments, ledgerEntries, payouts, batchLines, jobs] =
     await Promise.all([
-      repo.listAssignments(),
+      // 汇总与资金视图都只算本人的 Assignment：按人一条查询（#3299），
+      // 不整表扫。
+      repo.listAssignmentsForWorker(user.id),
       repo.listLedgerEntries(),
       repo.listPayouts(),
       repo.listPayoutLinesForWorker(user.id),

@@ -34823,4 +34823,97 @@ test.describe.serial("主链路", () => {
       await context.close();
     }
   });
+
+  // #3364（#3299）：工人「我的单」、收入页、发单方列表与详情（job-access）
+  // 改为按工人 / 按 Job 读 Assignment，不再整表读取。现建一个 Requester
+  // 与两个 Worker（不弄脏共享账号的单数与金额）：A 抢一张、抢后开工前
+  // 放弃一张（只剩 withdrawn 旧行），B 抢一张。断言每个页面只出现本人 /
+  // 本单的数据，状态与整表读取时一致。
+  test("按工人 / 按 Job 读 Assignment：我的单、收入页只列本人，发单方列表与详情状态不变（#3364）", async ({
+    browser,
+  }) => {
+    const requester = await repo.createUser({
+      phone: "+642100033640",
+      role: "requester",
+    });
+    const workerA = await repo.createUser({
+      phone: "+642100033641",
+      role: "worker",
+    });
+    const workerB = await repo.createUser({
+      phone: "+642100033642",
+      role: "worker",
+    });
+    const jobA = await publishE2eJob(requester.id, "E2E 3364 job of worker A");
+    const jobB = await publishE2eJob(requester.id, "E2E 3364 job of worker B");
+    const jobAbandoned = await publishE2eJob(
+      requester.id,
+      "E2E 3364 job abandoned by A",
+    );
+    await grab(workerA.id, jobA.id);
+    await grab(workerB.id, jobB.id);
+    const abandoned = await grab(workerA.id, jobAbandoned.id);
+    await abandon(workerA.id, abandoned.id);
+
+    const workerContext = await browser.newContext({
+      baseURL: process.env.E2E_BASE_URL,
+    });
+    const requesterContext = await browser.newContext({
+      baseURL: process.env.E2E_BASE_URL,
+    });
+    try {
+      // 1. Worker A「我的单」：进行中只有 jobA，已放弃那张在 Completed
+      //    下显示 Withdrawn；B 的单不出现。
+      const workerPage = await workerContext.newPage();
+      await login(workerPage, "+642100033641", "/worker/assignments");
+      await expect(
+        workerPage.getByRole("heading", { name: "My assignments" }),
+      ).toBeVisible();
+      await expect(workerPage.getByText(jobA.title)).toBeVisible();
+      await expect(workerPage.getByText(jobAbandoned.title)).toBeVisible();
+      await expect(workerPage.getByText("Withdrawn")).toBeVisible();
+      await expect(workerPage.getByText(jobB.title)).toHaveCount(0);
+
+      // 2. Worker A 收入页：按单列表只有 jobA 一行（Locked NZ$120.00），
+      //    锁定合计就是这一张；B 的单与已放弃的单都不出现。
+      await workerPage.goto("/worker/earnings");
+      const rows = workerPage
+        .getByRole("table")
+        .first()
+        .getByRole("row")
+        .filter({ hasText: "E2E 3364" });
+      await expect(rows).toHaveCount(1);
+      await expect(rows.first()).toContainText(jobA.title);
+      await expect(rows.first()).toContainText("Locked");
+      await expect(workerPage.getByText(jobB.title)).toHaveCount(0);
+
+      // 3. Requester 列表：三张单都在，状态按各自 Assignment 推出——
+      //    A、B 的单 Worker assigned，放弃那张回到 Waiting for a worker。
+      const requesterPage = await requesterContext.newPage();
+      await login(requesterPage, "+642100033640", "/requester/jobs");
+      const rowOf = (title: string) =>
+        requesterPage
+          .getByRole("table")
+          .getByRole("row")
+          .filter({ hasText: title });
+      await expect(rowOf(jobA.title)).toContainText("Worker assigned");
+      await expect(rowOf(jobB.title)).toContainText("Worker assigned");
+      await expect(rowOf(jobAbandoned.title)).toContainText(
+        "Waiting for a worker",
+      );
+
+      // 4. 详情页（经 job-access 只读这张单的 Assignment）：jobB 状态签
+      //    Worker assigned，有「This worker」卡片。
+      const response = await requesterPage.goto(`/requester/jobs/${jobB.id}`);
+      expect(response?.status()).toBe(200);
+      await expect(
+        requesterPage.getByRole("heading", { level: 1 }),
+      ).toContainText(jobB.title);
+      await expect(requesterPage.getByText("Worker assigned").first()).toBeVisible();
+      await expect(requesterPage.getByText("This worker", { exact: true })).toBeVisible();
+    } finally {
+      await workerContext.close();
+      await requesterContext.close();
+    }
+  });
 });

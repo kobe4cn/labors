@@ -12,6 +12,7 @@ import {
   RecordingTranslator,
 } from "../core/fakes/translation";
 import type { Translator } from "../core/ports";
+import { countingProxy } from "../test/counting-proxy";
 import {
   sourceHashOf,
   type TranslateContent,
@@ -875,5 +876,136 @@ describe("/requester/jobs loader：标题译文（#2682）", () => {
     // 增长，且不再逐条调 Translator（#2476 口径）。
     expect(cache.getManyCalls).toBe(1);
     expect(translator.calls).toHaveLength(0);
+  });
+});
+
+describe("/requester/jobs loader：按 Job 读取 Assignment（#3364）", () => {
+  it("查库次数不随全表 Assignment 数增长：加 100 条别的 Job 的 Assignment 后整份 repo 调用相同；整表 listAssignments 一次都不出现，listAssignmentsForJobs 恰好 1 次", async () => {
+    const { requesterJobs, cookie, mine } = await loginWithPersonalJob();
+    // 记下 listAssignmentsForJobs 收到的 jobIds：只该有本人（及所属
+    // Organization）名下的单，不随别的 Requester 的单增长。spy 挂在原
+    // 对象上，countingProxy 取方法时拿到的就是 spy。
+    const forJobsSpy = vi.spyOn(state.repo!, "listAssignmentsForJobs");
+
+    // 写法照 worker.jobs.test.ts 的查库次数用例（#1101）：换上
+    // countingProxy 后每次跑 loader 之前清零，比较 100 条前后的整份
+    // repo 调用表。
+    const repoCounted = countingProxy(state.repo!);
+    state.repo = repoCounted.proxy;
+    const runLoader = async () => {
+      repoCounted.reset();
+      return (await requesterJobs.loader(
+        getJobsLoaderArgs({ Cookie: cookie }),
+      )) as unknown as { rows: Array<Record<string, unknown>> };
+    };
+
+    const withFew = await runLoader();
+    expect(withFew.rows).toHaveLength(1);
+    expect(withFew.rows[0]!.id).toBe(mine.id);
+    const few = { ...repoCounted.calls };
+
+    // 100 条别的 Job 的 Assignment：别的 Requester 的单（listJobs 整表
+    // 读出，会进 visibleJobs，但不是本人也不是所属 Organization 的单，
+    // 不在传给 listAssignmentsForJobs 的 jobIds 里）逐张被 worker-2 直接
+    // 走仓库层 Grab，slot 错开时间窗（#479 的重叠拦截按工人算，同一工人
+    // 也要错开）。
+    for (const slot of Array.from({ length: 100 }, (_, i) => i + 1)) {
+      const offset = slot * 3 * 3_600_000;
+      const otherJob = await state.repo!.saveJob({
+        requesterId: "requester-2",
+        title: `Someone else's job ${slot}`,
+        description: { text: "Not yours", lang: "en" },
+        price: 9000,
+        timeWindow: {
+          start: new Date(new Date("2027-01-08T20:00:00Z").getTime() + offset),
+          end: new Date(new Date("2027-01-08T22:00:00Z").getTime() + offset),
+        },
+        status: "open",
+        publishedAt: new Date("2027-01-01T00:00:00Z"),
+      });
+      const claimed = await state.repo!.claimJob(
+        otherJob.id,
+        "worker-2",
+        new Date("2027-01-09T00:00:00Z"),
+      );
+      if (claimed === undefined) {
+        throw new Error(`claimJob(第 ${slot} 张) 意外返回 undefined`);
+      }
+    }
+
+    const withMany = await runLoader();
+    expect(withMany.rows).toHaveLength(1);
+    const many = { ...repoCounted.calls };
+
+    expect(many).toEqual(few);
+    // #3364：本页按可见的 Job 读取——整表 listAssignments 0 次，
+    // listAssignmentsForJobs 恰好 1 次。
+    expect(few.listAssignments).toBeUndefined();
+    expect(few.listAssignmentsForJobs).toBe(1);
+    // 传入的 jobIds 只有本人的单（个人分支一张），100 张别人的单不在里面。
+    expect(forJobsSpy).toHaveBeenCalledTimes(2);
+    expect(forJobsSpy.mock.calls[0]![0]).toEqual([mine.id]);
+    expect(forJobsSpy.mock.calls[1]![0]).toEqual([mine.id]);
+  });
+
+  it("Organization 分支：组织单的 id 也在传入的 jobIds 里，别人的单不在；org 行的状态照旧取 Assignment", async () => {
+    const { requesterJobs, cookie, mine } = await loginWithPersonalJob();
+    const organization = await state.repo!.createOrganizationWithAdmin(
+      { name: "Kiwi Builders Ltd", nzbn: "9429035681278", createdAt: new Date() },
+      "requester-1",
+    );
+    const orgJob = await state.repo!.saveJob({
+      requesterId: organization.id,
+      title: "Site cleanup",
+      description: { text: "Clear the site", lang: "en" },
+      price: 45000,
+      timeWindow: {
+        start: new Date("2027-01-09T20:00:00Z"),
+        end: new Date("2027-01-09T22:00:00Z"),
+      },
+      status: "open",
+      publishedAt: new Date("2027-01-02T00:00:00Z"),
+    });
+    const otherJob = await state.repo!.saveJob({
+      requesterId: "requester-2",
+      title: "Someone else's job",
+      description: { text: "Not yours", lang: "en" },
+      price: 9000,
+      timeWindow: {
+        start: new Date("2027-01-10T20:00:00Z"),
+        end: new Date("2027-01-10T22:00:00Z"),
+      },
+      status: "open",
+      publishedAt: new Date("2027-01-03T00:00:00Z"),
+    });
+    const claimed = await state.repo!.claimJob(
+      orgJob.id,
+      "worker-2",
+      new Date("2027-01-09T00:00:00Z"),
+    );
+    expect(claimed).toBeDefined();
+    const forJobsSpy = vi.spyOn(state.repo!, "listAssignmentsForJobs");
+
+    const data = (await requesterJobs.loader(
+      getJobsLoaderArgs({ Cookie: cookie }),
+    )) as unknown as {
+      rows: Array<{
+        id: string;
+        status: string;
+        organizationName: string | null;
+      }>;
+    };
+
+    expect(forJobsSpy).toHaveBeenCalledTimes(1);
+    const passed = forJobsSpy.mock.calls[0]![0];
+    expect(new Set(passed)).toEqual(new Set([mine.id, orgJob.id]));
+    expect(passed).not.toContain(otherJob.id);
+    // org 行照旧：状态取该单未放弃的 Assignment 的 status。
+    expect(data.rows.map((row) => row.id)).toEqual([orgJob.id, mine.id]);
+    expect(data.rows[0]).toMatchObject({
+      id: orgJob.id,
+      status: claimed!.status,
+      organizationName: "Kiwi Builders Ltd",
+    });
   });
 });
