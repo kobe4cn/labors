@@ -1,0 +1,2 @@
+CREATE INDEX "job_open_phases_favorite_until_idx" ON "job_open_phases" USING btree ("favorite_until");--> statement-breakpoint
+CREATE INDEX "job_open_phases_priority_until_idx" ON "job_open_phases" USING btree ("priority_until");

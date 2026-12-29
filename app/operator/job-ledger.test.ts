@@ -12,7 +12,10 @@ import type {
   GuaranteeOfflineTransfer,
 } from "../core/ports/ledger";
 import type { WorkerPayoutLine } from "../core/ports/payout";
-import { refundLineDisplay } from "../requester/refund-status";
+import {
+  refundLineDisplay,
+  settledPartsCentsByEntry,
+} from "../requester/refund-status";
 import {
   jobLedgerRows,
   ledgerAccountKind,
@@ -971,7 +974,9 @@ describe("jobLedgerRows：网关退款状态", () => {
     });
   });
 
-  it("拆分路径一成一 pending：pending 照旧计入已退口径，不显示退款失败", () => {
+  // #3498：pending / requires_action 的分笔还没退到账，不再计入已退
+  // （旧口径只剔 failed / canceled），金额由 refundLineDisplay 落到待派发。
+  it("拆分路径一成一 pending：pending 不计入已退，进待派发；四段之和等于分录金额（#3498）", () => {
     const parts: GatewayRefundPartRecord[] = [
       {
         ledgerEntryId: "r-entry",
@@ -1001,13 +1006,159 @@ describe("jobLedgerRows：网关退款状态", () => {
     );
 
     expect(rows[0]!.refund).toEqual({
-      state: "refunded",
-      refundedCents: 12000,
-      processingCents: 0,
+      state: "awaitingDispatch",
+      refundedCents: 7000,
+      processingCents: 5000,
       notAutoRefundedCents: 0,
       failedCents: 0,
       offlineTransferCents: 0,
     });
+    const refund = rows[0]!.refund!;
+    expect(
+      refund.refundedCents +
+        refund.processingCents +
+        refund.notAutoRefundedCents +
+        refund.failedCents,
+    ).toBe(REFUND_ENTRY.amount);
+  });
+
+  it("拆分路径 requires_action：同样不计入已退、金额进待派发（#3498）", () => {
+    const parts: GatewayRefundPartRecord[] = [
+      {
+        ledgerEntryId: "r-entry",
+        jobId: JOB,
+        paymentIntentId: "pi_1",
+        amount: 7000,
+        reference: "re_ra1",
+        createdAt: new Date("2027-01-02T00:00:00Z"),
+        gatewayStatus: "succeeded",
+      },
+      {
+        ledgerEntryId: "r-entry",
+        jobId: JOB,
+        paymentIntentId: "pi_2",
+        amount: 5000,
+        reference: "re_ra2",
+        createdAt: new Date("2027-01-02T01:00:00Z"),
+        gatewayStatus: "requires_action",
+      },
+    ];
+    const { rows } = jobLedgerRows(
+      JOB,
+      [REFUND_ENTRY],
+      { refunds: [], shortfalls: [], parts, offlineTransfers: [] },
+      [],
+      new Set(),
+    );
+
+    expect(rows[0]!.refund).toEqual({
+      state: "awaitingDispatch",
+      refundedCents: 7000,
+      processingCents: 5000,
+      notAutoRefundedCents: 0,
+      failedCents: 0,
+      offlineTransferCents: 0,
+    });
+  });
+
+  it("拆分路径一成一败一 pending：状态退款失败，失败金额封顶在待派发段内；四段之和等于分录金额（#3498）", () => {
+    const parts: GatewayRefundPartRecord[] = [
+      {
+        ledgerEntryId: "r-entry",
+        jobId: JOB,
+        paymentIntentId: "pi_1",
+        amount: 7000,
+        reference: "re_mix1",
+        createdAt: new Date("2027-01-02T00:00:00Z"),
+        gatewayStatus: "succeeded",
+      },
+      {
+        ledgerEntryId: "r-entry",
+        jobId: JOB,
+        paymentIntentId: "pi_2",
+        amount: 3000,
+        reference: "re_mix2",
+        createdAt: new Date("2027-01-02T01:00:00Z"),
+        gatewayStatus: "failed",
+      },
+      {
+        ledgerEntryId: "r-entry",
+        jobId: JOB,
+        paymentIntentId: "pi_3",
+        amount: 2000,
+        reference: "re_mix3",
+        createdAt: new Date("2027-01-02T02:00:00Z"),
+        gatewayStatus: "pending",
+      },
+    ];
+    const { rows } = jobLedgerRows(
+      JOB,
+      [REFUND_ENTRY],
+      { refunds: [], shortfalls: [], parts, offlineTransfers: [] },
+      [],
+      new Set(),
+    );
+
+    // 已结 7000 → 待派发 12000 − 7000 = 5000 → 失败 3000 封顶在其中，
+    // 剩余待派发 2000。
+    expect(rows[0]!.refund).toEqual({
+      state: "failed",
+      refundedCents: 7000,
+      processingCents: 2000,
+      notAutoRefundedCents: 0,
+      failedCents: 3000,
+      offlineTransferCents: 0,
+    });
+    const refund = rows[0]!.refund!;
+    expect(
+      refund.refundedCents +
+        refund.processingCents +
+        refund.notAutoRefundedCents +
+        refund.failedCents,
+    ).toBe(REFUND_ENTRY.amount);
+  });
+
+  // 验收标准 2：同一组分笔数据，运营行的已退与发单方详情页（共用
+  // refundLineDisplay + settledPartsCentsByEntry）相等。
+  it("拆分路径：运营行三格金额与发单方详情页算法（refundLineDisplay + settledPartsCentsByEntry）一致（#3498）", () => {
+    const parts: GatewayRefundPartRecord[] = [
+      {
+        ledgerEntryId: "r-entry",
+        jobId: JOB,
+        paymentIntentId: "pi_1",
+        amount: 7000,
+        reference: "re_eq1",
+        createdAt: new Date("2027-01-02T00:00:00Z"),
+        gatewayStatus: "succeeded",
+      },
+      {
+        ledgerEntryId: "r-entry",
+        jobId: JOB,
+        paymentIntentId: "pi_2",
+        amount: 5000,
+        reference: "re_eq2",
+        createdAt: new Date("2027-01-02T01:00:00Z"),
+        gatewayStatus: "pending",
+      },
+    ];
+    const { rows } = jobLedgerRows(
+      JOB,
+      [REFUND_ENTRY],
+      { refunds: [], shortfalls: [], parts, offlineTransfers: [] },
+      [],
+      new Set(),
+    );
+
+    const requesterDisplay = refundLineDisplay(
+      REFUND_ENTRY.amount,
+      undefined,
+      undefined,
+      settledPartsCentsByEntry(parts).get(REFUND_ENTRY.id),
+    );
+    const refund = rows[0]!.refund!;
+    expect(refund.refundedCents).toBe(requesterDisplay.refundedCents);
+    expect(refund.processingCents).toBe(requesterDisplay.processingCents);
+    expect(refund.notAutoRefundedCents).toBe(requesterDisplay.notAutoRefundedCents);
   });
 
   it("有差额记录且网关退款 failed：差额终态优先，不另计退款失败", () => {
@@ -1226,6 +1377,47 @@ describe("jobLedgerRows：网关退款状态", () => {
     expect(totals.refundedCents).toBe(0);
     expect(totals.refundProcessingCents).toBe(12000);
     expect(totals.refundFailedCents).toBe(0);
+  });
+
+  it("合计：拆分退款有 pending 分笔时已退只算 succeeded，pending 进待派发合计（#3498）", () => {
+    const parts: GatewayRefundPartRecord[] = [
+      {
+        ledgerEntryId: "r-entry",
+        jobId: JOB,
+        paymentIntentId: "pi_1",
+        amount: 7000,
+        reference: "re_tp1",
+        createdAt: new Date("2027-01-02T00:00:00Z"),
+        gatewayStatus: "succeeded",
+      },
+      {
+        ledgerEntryId: "r-entry",
+        jobId: JOB,
+        paymentIntentId: "pi_2",
+        amount: 5000,
+        reference: "re_tp2",
+        createdAt: new Date("2027-01-02T01:00:00Z"),
+        gatewayStatus: "pending",
+      },
+    ];
+    const { totals } = jobLedgerRows(
+      JOB,
+      [REFUND_ENTRY],
+      { refunds: [], shortfalls: [], parts, offlineTransfers: [] },
+      [],
+      new Set(),
+    );
+
+    expect(totals.refundedCents).toBe(7000);
+    expect(totals.refundProcessingCents).toBe(5000);
+    expect(totals.refundShortfallCents).toBe(0);
+    expect(totals.refundFailedCents).toBe(0);
+    expect(
+      totals.refundedCents +
+        totals.refundProcessingCents +
+        totals.refundShortfallCents +
+        totals.refundFailedCents,
+    ).toBe(REFUND_ENTRY.amount);
   });
 });
 

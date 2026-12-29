@@ -312,6 +312,23 @@ describePg("迁移", () => {
     ]);
   });
 
+  // #3485（#3299）：抢单列表 listActiveOpenJobPhases 按
+  // (favorite_until > now OR priority_until > now) 读生效阶段，两个
+  // 截止时间列各一个单列 btree 索引（OR 条件走 BitmapOr）。
+  it("迁移给 job_open_phases 的两个截止时间列建了索引（#3485）", async () => {
+    const { rows } = await pool.query<{ indexdef: string }>(
+      `SELECT indexdef FROM pg_indexes
+        WHERE indexname IN
+          ('job_open_phases_favorite_until_idx',
+           'job_open_phases_priority_until_idx')
+        ORDER BY indexname`,
+    );
+    expect(rows.map((row) => row.indexdef)).toEqual([
+      "CREATE INDEX job_open_phases_favorite_until_idx ON public.job_open_phases USING btree (favorite_until)",
+      "CREATE INDEX job_open_phases_priority_until_idx ON public.job_open_phases USING btree (priority_until)",
+    ]);
+  });
+
   // #3110：迁移给存量行补的默认值是 custom——实际查库验证（迁移跑过
   // 之后 information_schema 里的列默认值）。
   it("auto_grab_rules.slot_mode 迁移默认值是 custom（#3110）", async () => {
@@ -4706,6 +4723,129 @@ describePg("listJobOpenPhases 查库次数（PG 专属，#2077）", () => {
     } finally {
       query.mockRestore();
     }
+  });
+});
+
+// listActiveOpenJobPhases（#3485，#3299）：抢单列表每个请求读一遍生效
+// 阶段，表随历史单增长，计划必须走两个截止时间列的新索引（BitmapOr），
+// 不许对 job_open_phases 全表扫。契约用例只看返回结果，这里 spy 连接池
+// 拿到 SQL 与参数，原样送 EXPLAIN 锁住计划——去掉 schema 上的索引声明
+// 该用例变红（迁移也没了，断言的索引名不出现）。
+describePg("listActiveOpenJobPhases EXPLAIN（PG 专属，#3485）", () => {
+  let pool: Pool;
+  let repo: PostgresRepository;
+
+  // 压测时刻：造数与调用共用，过期 / 生效相对它取值。
+  const NOW = new Date("2026-12-29T12:00:00.000Z");
+
+  beforeAll(async () => {
+    pool = new Pool({ connectionString: pgTestUrl() });
+    await runMigrations(pool);
+  });
+
+  afterAll(async () => {
+    await pool.end();
+  });
+
+  beforeEach(async () => {
+    await truncateAll(pool);
+    repo = new PostgresRepository(pool);
+  });
+
+  it("EXPLAIN 计划走两个截止时间索引、job_open_phases 无 Seq Scan", async () => {
+    // 表里先有规模：4040 张 open Job，4040 条阶段记录——4000 条已过期
+    //（历史单的常态）+ 40 条生效。jobs 全 open：非 open 的 Job 多了
+    // 规划器可能改走 jobs_open_seq_idx + job_open_phases_pkey 嵌套循
+    // 环，两个新索引就照不到。时间相对 NOW 取值，与调用的 now 参数同
+    // 口径，规划器按真实值从统计里估出「生效 ≈ 1%」。
+    await pool.query(
+      `INSERT INTO users (id, phone, role, created_at)
+       VALUES ('explain-requester', '+64210009999', 'requester', $1)`,
+      [NOW],
+    );
+    await pool.query(
+      `INSERT INTO jobs (id, requester_id, title, description, price, status,
+          time_window_start, time_window_end, published_at)
+       SELECT 'explain-job-' || g, 'explain-requester', '压测',
+          '{"text":"d","lang":"en"}', 10000, 'open', $1, $1, $1
+       FROM generate_series(1, 4040) AS g`,
+      [NOW],
+    );
+    await pool.query(
+      `INSERT INTO job_open_phases (job_id, favorite_until, priority_until)
+       SELECT 'explain-job-' || g,
+          $1::timestamptz - interval '1 day', $1::timestamptz - interval '1 day'
+       FROM generate_series(1, 4000) AS g`,
+      [NOW],
+    );
+    await pool.query(
+      `INSERT INTO job_open_phases (job_id, favorite_until, priority_until)
+       SELECT 'explain-job-' || (4000 + g),
+          $1::timestamptz + interval '1 day', $1::timestamptz + interval '2 days'
+       FROM generate_series(1, 40) AS g`,
+      [NOW],
+    );
+    // ANALYZE 刷新统计：truncate 后 reltuples 归 0，不刷新规划器看不见规模差
+    await pool.query("ANALYZE jobs, job_open_phases");
+
+    const query = vi.spyOn(pool, "query");
+    let sql: { text: string; values: unknown[] } | undefined;
+    try {
+      const phases = await repo.listActiveOpenJobPhases(NOW);
+      // mockRestore 会清掉调用记录：次数与 SQL、参数都得先取
+      expect(query).toHaveBeenCalledTimes(1);
+      const [call] = query.mock.calls;
+      assert(call !== undefined);
+      sql = sqlAndValuesOf(call);
+      // 返回值就是那 40 条生效阶段
+      expect(phases.size).toBe(40);
+    } finally {
+      query.mockRestore();
+    }
+    assert(sql !== undefined);
+
+    // EXPLAIN 用 pool.connect() 拿到的同一个 client：SET LOCAL 只在事务里
+    // 生效；也不能走 pool.query——那会被 spy 记进调用次数。关 enable_seqscan
+    // 把「全表扫」这条路堵死，逼计划在索引之间表态（#1399 同款写法）；
+    // 不关 enable_bitmapscan，本查询的 OR 条件要 BitmapOr。
+    const client = await pool.connect();
+    const nodeTypes: string[] = [];
+    const indexNames: string[] = [];
+    const relationNames: string[] = [];
+    let rolledBack = false;
+    try {
+      await client.query("BEGIN");
+      await client.query("SET LOCAL enable_seqscan = off");
+      const explained = await client.query<{ "QUERY PLAN": unknown }>(
+        `EXPLAIN (FORMAT JSON) ${sql.text}`,
+        sql.values,
+      );
+      await client.query("ROLLBACK");
+      rolledBack = true;
+      const plan = explained.rows[0]?.["QUERY PLAN"];
+      assert(Array.isArray(plan));
+      // EXPLAIN (FORMAT JSON) 顶层是数组，根节点在元素的 Plan 键里
+      const [entry] = plan;
+      assert(typeof entry === "object" && entry !== null && "Plan" in entry);
+      collectPlanNodes(entry.Plan, nodeTypes, indexNames, relationNames);
+    } finally {
+      // EXPLAIN 半路抛错也不能把开着一个事务的连接还回池（写法同 #1608
+      // 用例：行锁没放开先 ROLLBACK）
+      if (!rolledBack) await client.query("ROLLBACK").catch(() => {});
+      client.release();
+    }
+
+    // 否定断言之前先断言索引名确实出现：计划坏了（比如改走 pkey 嵌套
+    // 循环）不能让「没有 Seq Scan」空过
+    expect(indexNames).toContain("job_open_phases_favorite_until_idx");
+    expect(indexNames).toContain("job_open_phases_priority_until_idx");
+    // job_open_phases 不许出现 Seq Scan
+    expect(relationNames).toHaveLength(nodeTypes.length);
+    const seqScanOnPhases = nodeTypes.filter(
+      (type, i) =>
+        type === "Seq Scan" && relationNames[i] === "job_open_phases",
+    );
+    expect(seqScanOnPhases).toEqual([]);
   });
 });
 
@@ -11859,6 +11999,66 @@ function assert(condition: boolean): asserts condition {
   }
 }
 
+/** 从 spy 记录里按运行时形状取出 SQL 文本与参数：pg 驱动对 select 调
+ *  的是 query(config, params)，config.text 是占位符形式的 SQL；rowMode、
+ *  types 是驱动配置，不带去 EXPLAIN。pool.query 重载多、mock.calls 推
+ *  不出类型，这里不用 as 断言，形状不对就抛错。（#1399 引入，#3485 起
+ *  各 EXPLAIN 用例共用，放文件顶层。） */
+function sqlAndValuesOf(call: unknown[]): {
+  text: string;
+  values: unknown[];
+} {
+  const [config, values] = call;
+  if (
+    typeof config !== "object" ||
+    config === null ||
+    !("text" in config) ||
+    typeof config.text !== "string"
+  ) {
+    throw new Error(
+      `spy 记录不是 query(config, params) 形状：${JSON.stringify(config)}`,
+    );
+  }
+  if (!Array.isArray(values)) {
+    throw new Error("spy 记录缺第 2 个实参（参数数组）");
+  }
+  return { text: config.text, values };
+}
+
+/** 递归收集 EXPLAIN 计划每个节点的 Node Type 与 Index Name；
+ *  relationNames 传入时同时收 Relation Name，与 nodeTypes 下标对齐
+ *  （判断 Seq Scan 扫的是哪张表用，#3485）。 */
+function collectPlanNodes(
+  node: unknown,
+  nodeTypes: string[],
+  indexNames: string[],
+  relationNames?: string[],
+): void {
+  if (
+    typeof node !== "object" ||
+    node === null ||
+    !("Node Type" in node) ||
+    typeof node["Node Type"] !== "string"
+  ) {
+    throw new Error(`查询计划节点缺 Node Type：${JSON.stringify(node)}`);
+  }
+  nodeTypes.push(node["Node Type"]);
+  if ("Index Name" in node && typeof node["Index Name"] === "string") {
+    indexNames.push(node["Index Name"]);
+  }
+  if (relationNames) {
+    // 与 nodeTypes 按下标对齐：没有 Relation Name 的节点（Hash、BitmapOr
+    // 等）记空串，否则下标错位，Seq Scan 会对到别的表名或 undefined
+    const relation = "Relation Name" in node ? node["Relation Name"] : "";
+    relationNames.push(typeof relation === "string" ? relation : "");
+  }
+  if ("Plans" in node && Array.isArray(node.Plans)) {
+    for (const child of node.Plans) {
+      collectPlanNodes(child, nodeTypes, indexNames, relationNames);
+    }
+  }
+}
+
 describePg("PostgresWarrantyClaimStore（#355）", () => {
   let pool: Pool;
   let store: PostgresWarrantyClaimStore;
@@ -15414,56 +15614,7 @@ describePg("PostgresDisputeStore（#423）", () => {
   // Seq Scan 与 Sort——证据页每个请求查一次，不随事件表变大退化成全表
   // 扫。仓库第一条 EXPLAIN 用例：#1322 实测只关 enable_seqscan 时小表
   // 走 Sort + Bitmap Heap Scan，必须连 enable_bitmapscan 一起关。
-
-  /** 从 spy 记录里按运行时形状取出 SQL 文本与参数：pg 驱动对 select 调
-   *  的是 query(config, params)，config.text 是占位符形式的 SQL；rowMode、
-   *  types 是驱动配置，不带去 EXPLAIN。pool.query 重载多、mock.calls 推
-   *  不出类型，这里不用 as 断言，形状不对就抛错。 */
-  function sqlAndValuesOf(call: unknown[]): {
-    text: string;
-    values: unknown[];
-  } {
-    const [config, values] = call;
-    if (
-      typeof config !== "object" ||
-      config === null ||
-      !("text" in config) ||
-      typeof config.text !== "string"
-    ) {
-      throw new Error(
-        `spy 记录不是 query(config, params) 形状：${JSON.stringify(config)}`,
-      );
-    }
-    if (!Array.isArray(values)) {
-      throw new Error("spy 记录缺第 2 个实参（参数数组）");
-    }
-    return { text: config.text, values };
-  }
-
-  /** 递归收集 EXPLAIN 计划每个节点的 Node Type 与 Index Name。 */
-  function collectPlanNodes(
-    node: unknown,
-    nodeTypes: string[],
-    indexNames: string[],
-  ): void {
-    if (
-      typeof node !== "object" ||
-      node === null ||
-      !("Node Type" in node) ||
-      typeof node["Node Type"] !== "string"
-    ) {
-      throw new Error(`查询计划节点缺 Node Type：${JSON.stringify(node)}`);
-    }
-    nodeTypes.push(node["Node Type"]);
-    if ("Index Name" in node && typeof node["Index Name"] === "string") {
-      indexNames.push(node["Index Name"]);
-    }
-    if ("Plans" in node && Array.isArray(node.Plans)) {
-      for (const child of node.Plans) {
-        collectPlanNodes(child, nodeTypes, indexNames);
-      }
-    }
-  }
+  // （sqlAndValuesOf / collectPlanNodes 在文件顶层，#3485 起共用。）
 
   it("badFaithFlagEventsFor：一次调用只发一条 SQL，EXPLAIN 计划走 requester_id_seq 索引、无 Seq Scan 与 Sort（#1399）", async () => {
     // 表里先有规模：300 条别的 Requester 的噪声事件（表不设外键，直接
