@@ -100,7 +100,7 @@ export interface Rejection {
 }
 
 /**
- * 定位清理时保留的距离档（#3325 第 7 项，GLOSSARY：Retention）：清理
+ * 定位清理时保留的距离档（#3325 第 7 项，GLOSSARY：Data Retention）：清理
  * 坐标那一刻按当时还存着的两边坐标算好落库。只有「有精确坐标」的相
  * 才有真实档位；suburb 中心点估算或无对比点按 ADR 0017 不做判定，
  * 清理时记 unavailable（不猜距离）。

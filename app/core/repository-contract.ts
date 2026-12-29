@@ -4185,15 +4185,21 @@ export function repositoryContract(
         ),
       ).toEqual(checkInOnly);
 
+      // 本来就没有定位的行：即使 bands 给了值也不写（保持「未提供」）
+      const job3 = await repo.saveJob(newJob(3));
+      const noLocation = await claimOrFail(repo, job3.id, "worker-3");
+
       expect(
         await repo.clearAssignmentLocations(
-          [bothLocations.id, checkInOnly.id],
+          [bothLocations.id, checkInOnly.id, noLocation.id],
           new Map([
             [bothLocations.id, { checkIn: "within500m", evidence: "beyond2km" }],
             [checkInOnly.id, { checkIn: "unavailable" }],
+            [noLocation.id, { checkIn: "within500m", evidence: "unavailable" }],
           ]),
         ),
       ).toBe(2);
+      expect(await repo.getAssignment(noLocation.id)).toEqual(noLocation);
 
       const readBoth = await repo.getAssignment(bothLocations.id);
       expect(readBoth).not.toHaveProperty("checkInLocation");
