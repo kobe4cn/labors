@@ -14,11 +14,13 @@ import type { Route } from "./+types/operator.reconciliation";
 
 import { commandsFor } from "../auth/commands";
 import { requireOperator } from "../auth/session.server";
+import { isDispatchableGuaranteePayout } from "../core/guarantee-refund";
 import type { Cents } from "../core/money";
 import { getServerMarketplace } from "../core/marketplace.server";
 import { reconcile, type ReconRow } from "../core/reconciliation";
 import { getServerRepository } from "../db/repository.server";
 import { loadUserNames } from "../operator/user-names";
+import { guaranteePayoutStatusOf } from "../requester/guarantee-refund";
 import { t, type Lang } from "../i18n";
 import { getLang } from "../i18n/lang.server";
 import { Alert } from "../ui/alert";
@@ -41,6 +43,24 @@ export async function loader({ request }: Route.LoaderArgs) {
     commands.listPayouts(),
     commands.previewPayout(),
   ]);
+  // Guarantee 两列口径（#3403）：按赔付分录的 jobId 批量查一次网关退款
+  // 结果、一次线下转账登记，查询次数不随赔付工单数增长；状态判断复用
+  // 发单方详情页的单条口径（guaranteePayoutStatusOf），core 不 import
+  // requester，在这里绑定。jobIds 为空也照常调用（空数组仓库端不查库），
+  // 各请求的查询次数保持一致。
+  const repo = getServerRepository();
+  const jobIds = [
+    ...new Set(
+      entries
+        .filter(isDispatchableGuaranteePayout)
+        .map((entry) => entry.jobId)
+        .filter((jobId) => jobId !== undefined),
+    ),
+  ];
+  const [outcomes, offlineTransfers] = await Promise.all([
+    repo.listGatewayRefundOutcomes(jobIds),
+    repo.listGuaranteeOfflineTransfers(jobIds),
+  ]);
   // 第三个参数直接传全部批次：PAIDOUT 的对照值要加上老批次（只有 jsonb
   // lines，#1307 之前）的金额；#1308 起新批次的 jsonb lines 是空数组，
   // 明细在批次行里，不会重复计。
@@ -49,6 +69,7 @@ export async function loader({ request }: Route.LoaderArgs) {
     lines,
     payouts,
     preview.missingBankAccount,
+    (entry) => guaranteePayoutStatusOf(entry, outcomes, offlineTransfers),
   );
   // Worker 名的取法（#1689）：displayName → 种子预置名 → id 本身，与
   // 打款页共用 helper，三组的 Worker id 合并去重后一次批量取回。下发的是
@@ -59,7 +80,7 @@ export async function loader({ request }: Route.LoaderArgs) {
     ...reconciliation.recovery.overRecovered.map((row) => row.workerId),
     ...reconciliation.missingBankAccount.byWorker.map((row) => row.workerId),
   ]);
-  const nameOf = await loadUserNames(getServerRepository(), workerIds, lang);
+  const nameOf = await loadUserNames(repo, workerIds, lang);
   const workerNames = Object.fromEntries(
     [...workerIds].map((workerId) => [workerId, nameOf(workerId)]),
   );
