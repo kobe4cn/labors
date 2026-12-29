@@ -47,7 +47,9 @@ type PayoutRow = {
 };
 
 /** loader 下发给组件的按单行（#1706、#2811）：Job 标题、金额（这一单
- *  Worker 实际进账，分项 breakdown 之和等于它）与资金状态。 */
+ *  Worker 实际进账，分项 breakdown 之和等于它）与资金状态。breakdown
+ *  只带数字（#3446：返修费、Dispute 裁决各自的金额），账本分录和 memo
+ * （含 claimId 与 Worker id）留在服务端分类用，不下发。 */
 type AssignmentFundView = {
   jobId: string;
   title: string;
@@ -56,11 +58,14 @@ type AssignmentFundView = {
   status: AssignmentFundStatus;
 };
 
-// 分项展示顺序（#2811）：金额下方逐行列出非 0 项。
+// 分项展示顺序（#2811、#3446）：金额下方逐行列出非 0 项；返修费、
+// Dispute 裁决排在「其他调整」之前。
 const BREAKDOWN_KEYS = [
   "jobPrice",
   "variation",
   "callOutFee",
+  "repairFee",
+  "dispute",
   "other",
 ] as const;
 
