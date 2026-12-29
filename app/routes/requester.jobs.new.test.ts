@@ -3399,6 +3399,57 @@ describe("/requester/jobs/new loader", () => {
     expect(data.prefill).toBeUndefined();
   });
 
+  it("其他企业有发单权限的管理员、已被移出本企业的原授权成员用 ?from=本企业的单：不预填（#3334）", async () => {
+    const { route, commitLogin } = await loadRoutes();
+    for (const [id, phone] of [
+      ["requester-1", "+64210000001"],
+      ["requester-2", "+64210000006"],
+      ["requester-3", "+64210000007"],
+    ] as const) {
+      await state.repo!.createUser({ id, phone, role: "requester" });
+    }
+    const org = await state.repo!.createOrganizationWithAdmin(
+      {
+        name: "Kiwi Plumbing Ltd",
+        nzbn: "9429035681278",
+        createdAt: new Date("2026-01-05T08:00:00Z"),
+      },
+      "requester-1",
+    );
+    // requester-2 是另一家企业的管理员（自己的可发单名单非空）。
+    await state.repo!.createOrganizationWithAdmin(
+      {
+        name: "Other Co Ltd",
+        nzbn: "9429041234567",
+        createdAt: new Date("2026-01-05T08:00:00Z"),
+      },
+      "requester-2",
+    );
+    // requester-3 曾是本企业的已授权 Member，现已被移除。
+    await state.repo!.addOrganizationMember({
+      orgId: org.id,
+      userId: "requester-3",
+      role: "member",
+    });
+    await state.repo!.setOrganizationMemberPaymentLimit(
+      org.id,
+      "requester-3",
+      500_000,
+    );
+    expect(
+      await state.repo!.removeOrganizationMember(org.id, "requester-3"),
+    ).toBe("removed");
+    const source = await saveSourceJob(org.id);
+
+    for (const userId of ["requester-2", "requester-3"]) {
+      const cookie = await commitLogin(new Request("http://x/"), userId);
+      const data = await route.loader(
+        loaderArgs({ Cookie: cookie }, `?from=${source.id}`),
+      );
+      expect(data.prefill).toBeUndefined();
+      expect(JSON.stringify(data)).not.toContain("Garden tidy-up");
+    }
+  });
   it("企业单 loader 的成员关系只查一次：预填归属与发布名义名单共用同一次 listOrganizationMembershipsForUser（#3334，#1101）", async () => {
     const { route, commitLogin } = await loadRoutes();
     await state.repo!.createUser({
