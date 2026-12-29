@@ -8,7 +8,9 @@
 // 读后的 taken 都渲染同一个禁用态；Job 已取消 / 过期（#1415）同理，
 // 渲染禁用的「已无法抢单」（unavailable），不当成「已被抢走」；但本单
 // Worker（抢到这张单的就是当前查看者，#578）看到的不是「已被抢走」，
-// 而是去自己的 Assignment 详情的入口。Grab 的平台限制（#483：Time
+// 而是去自己的 Assignment 详情的入口。非本单 Worker 直链打开已被抢走
+// 的工单（PERM-029，#3330）时 loader 走精简分支，页面只渲染标题与禁用
+// 的「已被抢走」，描述、价格等详情不下发。Grab 的平台限制（#483：Time
 // Window 重叠 / Tier 并发上限；#501：缺 Credential；#898：Reliability
 // 暂停 / 低分）由 loader 事先评估（#746）：多个原因按展示优先级只
 // 下发一个，按钮禁用、上方用 Alert 显示该原因；action 以 409 +
@@ -197,6 +199,16 @@ export async function loader({ request, params }: Route.LoaderArgs) {
     (assignment.noShowAt === undefined || job.status !== "open")
       ? assignment.id
       : null;
+  // 工人直链打开已被别人抢走的工单（PERM-029，#3325 第 1 项，用户选的
+  // 方案 B：保留页面、只显示「已被抢走」，不改 404）：页面只剩标题和
+  // 禁用的「已被抢走」，描述（含译文）、价格、地址、评分等详情一律不
+  // 查不下发——精简分支放在所有后续查询之前，被抢走的单对非本单
+  // Worker 没有要算的详情。本单 Worker（myAssignmentId 非 null，含
+  // No-show 未重新放出的情形）不进这里，照旧走完整详情；grabbed 但还
+  // 没有 Assignment（并发间隙）同样进精简分支，这是预期。
+  if (job.status === "grabbed" && myAssignmentId === null) {
+    return { kind: "taken" as const, lang, title: job.title, status: job.status };
+  }
   // 不能 Grab 的原因事先评估（#746）：Job 仍 open 且查看者不是本单
   // Worker 时，按 grab 同一口径逐项评估（banned / credentialMissing /
   // suspended / reliabilityLow / concurrencyLimit / timeWindowOverlap，
@@ -349,8 +361,9 @@ export async function loader({ request, params }: Route.LoaderArgs) {
   // 质保天数来自发布时的 Category 快照（#329）：没有快照的旧 Job 下发
   // null（页面显示「无质保」），N = 0 原样下发、同样显示「无质保」。
   return {
-    // kind 区分两个 loader 分支（#2808）：equipmentMissing 说明卡与
-    // detail 完整详情，页面组件开头按它分支。
+    // kind 区分三个 loader 分支（#2808、#3330）：equipmentMissing 说明
+    // 卡、taken 精简卡（非本单 Worker 看已被抢走的单）与 detail 完整
+    // 详情，页面组件开头按它分支。
     kind: "detail" as const,
     lang,
     title: job.title,
@@ -523,6 +536,15 @@ export default function WorkerJobDetailPage() {
   // #3031 部分 2b）：单已被别人抢走时，不点按钮就显示已被抢。
   useRevalidateOnFocus();
   const loaderData = useLoaderData<typeof loader>();
+  // action 的 409 有三种形态，分开读（联合类型用 in 收窄）：taken＝已被
+  // 抢走、unavailable（#1415）＝Job 已取消 / 过期，这两种按钮都变禁用
+  //（文案不同）；grabRejected（#483）＝页面打开后才出现的拒绝
+  //（priceChanged / 竞争），按钮保持可用、上方显示原因提示。
+  // credentialMissing 再多带 missing（缺少项的类型 id，#501）。
+  // 必须放在所有 kind 分支的提前 return 之前：抢单输了的 409 加
+  // shouldRevalidate 会把 loader 从 detail 重读成 taken，同一次挂载里
+  // 分支切换时 hooks 数量不能变（React「Rendered fewer hooks」）。
+  const actionData = useActionData<typeof action>();
   // #2808：只缺 Equipment 的说明卡分支。loader 已按 kind 区分并在这之前
   // 返回（不查评分、开放时刻等），这里只渲染缺的 Equipment 与补充入口，
   // 不读 Job 的任何字段（标题、价格、地址都不在 loader 数据里）。
@@ -547,6 +569,24 @@ export default function WorkerJobDetailPage() {
           {t(loaderData.lang, "worker.jobDetail.equipmentMissing.link")}
         </Button>
       </Alert>
+    );
+  }
+  // 直链打开已被别人抢走的工单（PERM-029，#3330）：只渲染标题与禁用的
+  //「已被抢走」——描述、价格、地址等详情都不在精简 loader 数据里，页面
+  // 上也没有。容器与底栏照 detail 的布局契约（min-h-full + sticky
+  // bottom-0，MASTER.md 第 5 节），按钮位置与完整详情一致；文案 key 与
+  // detail 分支禁用按钮的是同一条。本单 Worker 不进这里（loader 里
+  // myAssignmentId 非 null 时照旧下发 detail，见 loader 同名分支）。
+  if (loaderData.kind === "taken") {
+    return (
+      <div className="flex min-h-full flex-col gap-4">
+        <h2 className="text-lg font-semibold">{loaderData.title}</h2>
+        <div className="sticky bottom-0 -mx-4 -mb-4 mt-auto border-t border-border bg-background px-4 py-3">
+          <Button variant="accent" size="lg" disabled className="w-full">
+            {t(loaderData.lang, "worker.jobDetail.taken")}
+          </Button>
+        </div>
+      </div>
     );
   }
   const {
@@ -584,12 +624,6 @@ export default function WorkerJobDetailPage() {
     overlaps,
     requesterFlagged,
   } = loaderData;
-  // action 的 409 有三种形态，分开读（联合类型用 in 收窄）：taken＝已被
-  // 抢走、unavailable（#1415）＝Job 已取消 / 过期，这两种按钮都变禁用
-  //（文案不同）；grabRejected（#483）＝页面打开后才出现的拒绝
-  //（priceChanged / 竞争），按钮保持可用、上方显示原因提示。
-  // credentialMissing 再多带 missing（缺少项的类型 id，#501）。
-  const actionData = useActionData<typeof action>();
   const taken = loaderTaken || (actionData !== undefined && "taken" in actionData);
   const unavailable =
     loaderUnavailable ||

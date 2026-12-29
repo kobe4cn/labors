@@ -718,6 +718,10 @@ describe("批次明细页：登记被拒的提示（#1441）", () => {
       "alreadyRecorded",
       "This line already has a transfer result. Check the line's current status before trying again.",
     ],
+    [
+      "batchAlreadyRecorded",
+      "Every line in this batch already has a transfer result (someone else may have just recorded it), so nothing was recorded. Check each line's current status.",
+    ],
   ])("action 返回 %s：表格上方一条 role=\"alert\"，只显示这一种错误的固定文案", (error, message) => {
     const html = renderBatch(WITH_LINES, { error });
 
@@ -780,6 +784,17 @@ describe("批次明细页：逐行登记的 zh-CN 文案", () => {
     );
 
     expect(alertTexts(html)).toEqual(["登记「转账失败」必须填写原因。"]);
+  });
+
+  it("整批登记全部跳过的提示是中文", () => {
+    const html = renderBatch(
+      { ...WITH_LINES, lang: "zh-CN" },
+      { error: "batchAlreadyRecorded" },
+    );
+
+    expect(alertTexts(html)).toEqual([
+      "这一批的每一行都已登记过转账结果（可能已被他人登记），本次没有登记任何行。请查看各行最新状态。",
+    ]);
   });
 });
 

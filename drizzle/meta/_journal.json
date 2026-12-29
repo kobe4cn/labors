@@ -834,6 +834,13 @@
       "when": 1798519231372,
       "tag": "0118_lean_azazel",
       "breakpoints": true
+    },
+    {
+      "idx": 119,
+      "version": "7",
+      "when": 1798525003625,
+      "tag": "0119_hot_blizzard",
+      "breakpoints": true
     }
   ]
 }

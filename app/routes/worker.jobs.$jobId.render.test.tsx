@@ -1,6 +1,7 @@
 // Worker 工单详情的渲染测试（#235）：标题、描述、状态徽章、时间窗口、
-// 到手金额都在；未被抓走时底部是唯一的 accent 按钮「抢单」（一个 form），
-// taken 时按钮原位变禁用的「已被抢走」（无 form）。写法照
+// 到手金额都在；未被抓走时底部是唯一的 accent 按钮「抢单」（一个 form）；
+// 非本单 Worker 直链打开已被抢走的工单（PERM-029，#3330）是精简卡，
+// 只渲染标题与禁用的「已被抢走」（无 form）。写法照
 // app/routes/requester.jobs.$jobId.render.test.tsx（createRoutesStub +
 // 两层 hydrationData + renderToStaticMarkup 查串）。布局导航里没有
 // form / button，可以用 <form 的有无判别 taken；zh 导航「抢单」与按钮
@@ -20,8 +21,8 @@ import type { BadgeStatus } from "../ui/status-badge";
 
 // 与 worker.jobs.$jobId.tsx loader 下发的结构一致（timeWindow 已格式化；
 // 质保天数来自发布时的 Category 快照，#329；myAssignmentId 只在本单
-// Worker 时非空，#578）。#2808 起 loader 按 kind 区分完整详情与只缺
-// Equipment 的说明卡两个分支。
+// Worker 时非空，#578）。#2808 起 loader 按 kind 区分完整详情、只缺
+// Equipment 的说明卡与已被抢走的精简卡三个分支。
 const DETAIL = {
   kind: "detail" as const,
   title: "Garden tidy-up",
@@ -106,8 +107,16 @@ type EQUIPMENT_MISSING = {
   missingEquipment: string[];
 };
 
+// 直链打开已被别人抢走的工单（PERM-029，#3330）：loader 精简分支只有
+// kind / lang / title / status，描述、价格、地址都不在其中。
+type TAKEN = {
+  kind: "taken";
+  title: string;
+  status: BadgeStatus;
+};
+
 function renderDetail(
-  loaderData: typeof DETAIL | EQUIPMENT_MISSING,
+  loaderData: typeof DETAIL | EQUIPMENT_MISSING | TAKEN,
   lang: Lang = "en",
   actionData?:
     | { taken: true }
@@ -442,15 +451,29 @@ describe("/worker/jobs/:jobId 渲染（en）", () => {
     expect(html).toContain("sticky bottom-0");
   });
 
-  it("已被抢走（taken）：按钮原位变禁用的「已被抢走」，无 form", () => {
-    const html = renderDetail({ ...DETAIL, taken: true, status: "grabbed" });
+  // PERM-029（#3330）：非本单 Worker 直链打开已被抢走的工单，页面保留
+  // 但只剩标题与禁用的「已被抢走」——描述、金额、地址都不在精简 loader
+  // 数据里，页面上也没有（loader 测试用 toEqual 断言不下发，这里断言
+  // 不渲染）。
+  it("直链打开已被抢走的工单：标题照常，恰好一个禁用的 Already grabbed；没有描述、金额、地址与 form", () => {
+    const html = renderDetail({
+      kind: "taken",
+      title: "Garden tidy-up",
+      status: "grabbed",
+    });
 
-    expect(html).toContain("Already grabbed");
-    expect(html).not.toContain("Grab this job");
-    // 禁用按钮不走 form；布局导航没有 form / button，全页无 form。
+    expect(html).toContain("Garden tidy-up");
+    // 恰好一个禁用按钮，文案是 taken 的译文（worker.jobDetail.taken）。
+    expect(disabledButtons(html)).toHaveLength(1);
+    expect(disabledButtons(html)[0]).toContain("Already grabbed");
+    // 详情内容不渲染：描述原文、到手金额与地点都不出现。
+    expect(html).not.toContain("Mow the lawn");
+    expect(html).not.toContain("You receive");
+    expect(html).not.toContain("NZ$120.00");
+    expect(html).not.toContain("Mount Eden, Auckland");
+    // 也没有可提交的 Grab 表单。
     expect(html).not.toContain("<form");
-    expect(html).toContain("<button");
-    expect(html).toContain("disabled");
+    expect(html).not.toContain("Grab this job");
   });
 
   // #578：本单 Worker 打开自己抢到的 Job 详情，看到的是去 Assignment
@@ -1715,16 +1738,17 @@ describe("/worker/jobs/:jobId 渲染（zh-CN）", () => {
     expect(html).not.toContain("7 天");
   });
 
-  it("已被抢走（taken）：显示禁用的「已被抢走」，无 form", () => {
+  it("直链打开已被抢走的工单（zh-CN）：标题照常，恰好一个禁用的「已被抢走」，无 form", () => {
     const html = renderDetail(
-      { ...DETAIL, taken: true, status: "grabbed" },
+      { kind: "taken", title: "花园整理", status: "grabbed" },
       "zh-CN",
     );
 
-    expect(html).toContain("已被抢走");
+    expect(html).toContain("花园整理");
+    expect(disabledButtons(html)).toHaveLength(1);
+    expect(disabledButtons(html)[0]).toContain("已被抢走");
     // 导航里的「抢单」与按钮同字，用结构判别：无 form 即没有抢单入口。
     expect(html).not.toContain("<form");
-    expect(html).toContain("disabled");
   });
 
   // #578：zh-CN 的入口文案；导航没有同字 tab，「查看我的工单」可整串断言。
@@ -1779,13 +1803,12 @@ describe("/worker/jobs/:jobId 渲染：开放阶段（#744）", () => {
     expect(html).not.toContain("已被抢走");
   });
 
-  it("已被抢走但仍在 Priority Window（taken 且 opensAt 非 null）：taken 优先，只显示「Already grabbed」、没有 Opens in", () => {
-    // 票面 Watch out：别人在窗口内抢走后 Job 不再 open，窗口可能还没
-    // 结束；BottomAction 里 taken 要先于 waiting 提示。
-    vi.useFakeTimers({ toFake: ["Date"] });
-    vi.setSystemTime(new Date("2027-01-10T08:50:00.000Z"));
+  it("已被抢走（精简分支）：只显示「Already grabbed」恰好一次，没有 Opens in 的 waiting 提示", () => {
+    // 票面 Watch out：别人在 Priority Window 内抢走后 Job 不再 open，
+    // 窗口可能还没结束；精简分支不读 opensAt（loader 也不下发），
+    // waiting 提示只属于 detail 分支的可抢状态。
     const html = renderDetail(
-      { ...DETAIL, taken: true, status: "grabbed", opensAt: OPENS_AT },
+      { kind: "taken", title: "Garden tidy-up", status: "grabbed" },
       "en",
     );
 
