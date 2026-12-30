@@ -2962,6 +2962,90 @@ describePg("No-show 查询的查库次数（PG 专属，#2546）", () => {
   });
 });
 
+// photos 路由（#3543）按 ref 反查 Assignment 的 PG 专属部分：一条 SQL
+// 匹配五处引用、只回一行；ref 形状不合法时端口守卫直接返回，不查库
+//（契约用例只断言返回 undefined，「不查库」由这里的 pool.query 计数锁住）。
+describePg("findAssignmentByPhotoRef 查库次数（PG 专属，#3543）", () => {
+  let pool: Pool;
+  let repo: PostgresRepository;
+
+  beforeAll(async () => {
+    pool = new Pool({ connectionString: pgTestUrl() });
+    await runMigrations(pool);
+  });
+
+  afterAll(async () => {
+    await pool.end();
+  });
+
+  beforeEach(async () => {
+    await truncateAll(pool);
+    repo = new PostgresRepository(pool);
+  });
+
+  it("命中是一条查询；查不到也是一条；形状不合法的 ref 不查库", async () => {
+    // 造一条带 evidence.photoRefs 的 Assignment（ref 用合法 UUID：
+    // 端口守卫与路由同一份 isValidPhotoRef）。
+    const job = await repo.saveJob({
+      requesterId: "requester-1",
+      title: "照片反查",
+      description: { text: "d", lang: "en" },
+      price: 10_000,
+      timeWindow: {
+        start: new Date("2026-01-05T09:00:00.000Z"),
+        end: new Date("2026-01-05T12:00:00.000Z"),
+      },
+      status: "open",
+      publishedAt: new Date("2026-01-01T08:00:00.000Z"),
+    });
+    const claimed = await repo.claimJob(
+      job.id,
+      "worker-1",
+      new Date("2026-01-05T08:30:00.000Z"),
+    );
+    if (claimed === undefined) throw new Error("claim 失败");
+    const ref = "3f2504e0-4f89-11d3-9a0c-0305e82c3303";
+    const submitted = {
+      ...claimed,
+      status: "evidenceSubmitted" as const,
+      evidence: {
+        photoRefs: [ref],
+        note: { text: "all done", lang: "en" },
+        submittedAt: new Date("2026-01-05T11:40:00.000Z"),
+      },
+    };
+    expect(
+      await repo.transitionAssignment(submitted, {
+        status: "grabbed",
+        rejections: 0,
+        variations: 0,
+        variationPending: false,
+        disputed: false,
+      }),
+    ).toEqual(submitted);
+
+    const query = vi.spyOn(pool, "query");
+    try {
+      expect(await repo.findAssignmentByPhotoRef(ref)).toEqual(submitted);
+      expect(query).toHaveBeenCalledTimes(1);
+      // 查不到：格式合法但没人引用，仍只查一次。
+      expect(
+        await repo.findAssignmentByPhotoRef(
+          "3f2504e0-4f89-11d3-9a0c-0305e82c3306",
+        ),
+      ).toBeUndefined();
+      expect(query).toHaveBeenCalledTimes(2);
+      // 形状不合法：守卫直接返回，一次查询都不加。
+      for (const bad of ["\u0000photo", "photo/1", "photo／1", "", "x".repeat(300)]) {
+        expect(await repo.findAssignmentByPhotoRef(bad)).toBeUndefined();
+      }
+      expect(query).toHaveBeenCalledTimes(2);
+    } finally {
+      query.mockRestore();
+    }
+  });
+});
+
 // 网关外退款登记（#1995 拆 2/5）的 PG 专属部分：只追加触发器（手写在
 // 迁移 0080，不进 snapshot，只能靠用例锁住）、审计行内容、列表查库次数，
 // 以及并发时预检没看到、插入撞唯一约束 / 主键也映射成业务结果。

@@ -470,6 +470,15 @@ export interface AssignmentRepository {
     },
   ): Promise<Assignment | undefined>;
   listAssignments(): Promise<Assignment[]>;
+  /**
+   * 按 ref 反查引用它的 Assignment（#3543，推翻 #236 的代拍板「不加
+   * 端口、全表扫描就够」：photos 路由不再整表读取）。匹配五处引用：
+   * Check-in 照片两列（beforePhotoRef、beforePhotoRefs）、
+   * evidence.photoRefs，以及打回记录的 photoRefs / evidencePhotoRefs。
+   * 多条命中返回 seq 最小的一条，不命中返回 undefined。ref 形状不合法
+   *（非 36 位小写 UUID，isValidPhotoRef）不查库、返回 undefined。
+   */
+  findAssignmentByPhotoRef(ref: string): Promise<Assignment | undefined>;
   /** 该 Worker 的全部 Assignment（任何状态，含 withdrawn 与 No-show 行），按 seq 升序（#3299）。一条查询，不随全表增长。workerId 形状不合法返回 []。 */
   listAssignmentsForWorker(workerId: string): Promise<Assignment[]>;
   /** 这些 Job 上的全部 Assignment（任何状态），按 seq 升序（#3299）。一条查询；jobIds 为空不查库，形状不合法的 id 忽略。 */

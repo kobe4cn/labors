@@ -18787,6 +18787,61 @@ test.describe.serial("主链路", () => {
     await reworkOriginal.close();
   });
 
+  // #3543：/photos/:ref 的 Assignment 分支改为按 ref 反查一行
+  //（findAssignmentByPhotoRef），不再整表读。用上面「第二张 Job」两次打回
+  // 进 Dispute 的那条 Assignment（worker-1 / requester-1），它的照片 ref
+  // 分布在签到（beforePhotoRefs）、当前完工证据（evidence.photoRefs）、
+  // 打回照片（rejections[].photoRefs）和第一次提交的完工证据（只在
+  // rejections[0].evidencePhotoRefs 里）四处：每张都给本单 Worker、本单
+  // Requester、general Operator 200（image/png + nosniff + no-store），
+  // 别的 Worker 404；页面与 .data 请求一致；不存在的合法 ref 404。
+  // 旧列 beforePhotoRef、恶意 ref 与调用计数由契约测试与
+  // app/routes/photos.test.ts 覆盖。
+  test("Assignment 照片四处引用：本单 Worker、Requester、Operator 200，别的 Worker 404，页面与 .data 一致（#3543）", async () => {
+    const assignment = await repo.getAssignment(disputeAssignmentId);
+    if (assignment === undefined) {
+      throw new Error(`找不到 Dispute 支线的 Assignment：${disputeAssignmentId}`);
+    }
+    const firstRejection = assignment.rejections[0];
+    const refs = {
+      before: assignment.beforePhotoRefs?.[0],
+      evidence: assignment.evidence?.photoRefs[0],
+      rejectionPhoto: firstRejection?.photoRefs[0],
+      firstEvidence: firstRejection?.evidencePhotoRefs?.find(
+        (r) => !(assignment.evidence?.photoRefs ?? []).includes(r),
+      ),
+    };
+    for (const [where, ref] of Object.entries(refs)) {
+      if (ref === undefined) {
+        throw new Error(`Assignment 上缺 ${where} 照片：${disputeAssignmentId}`);
+      }
+    }
+
+    const allowed = [workerPage!, requesterPage!, operatorPage!];
+    for (const [where, ref] of Object.entries(refs)) {
+      for (const page of allowed) {
+        const res = await page.request.get(`/photos/${ref}`);
+        expect(res.status(), `${where} ${page.url()}`).toBe(200);
+        expect(res.headers()["content-type"]).toBe("image/png");
+        expect(res.headers()["x-content-type-options"]).toBe("nosniff");
+        expect(res.headers()["cache-control"]).toBe("private, no-store");
+        const dataRes = await page.request.get(`/photos/${ref}.data`);
+        expect(dataRes.status(), `${where} .data ${page.url()}`).toBe(200);
+      }
+      const outsider = await worker2Page!.request.get(`/photos/${ref}`);
+      expect(outsider.status(), `${where} worker-2`).toBe(404);
+      const outsiderData = await worker2Page!.request.get(
+        `/photos/${ref}.data`,
+      );
+      expect(outsiderData.status(), `${where} worker-2 .data`).toBe(404);
+    }
+
+    const unknown = await requesterPage!.request.get(
+      "/photos/00000000-0000-4000-8000-000000000000",
+    );
+    expect(unknown.status()).toBe(404);
+  });
+
   // #2515（身份核验 3/14）：/photos/:ref 的身份核验照片分支。证件照只给
   // Operator，Worker 本人、别的 Worker、Requester 一律 404；自拍（头像）
   // 给 Operator，Requester（含 Organization 的 Member）只在这个 Worker
