@@ -100,8 +100,8 @@ export type CategoryFormResult =
  * - "ignore"：非财务提交——feeMode 与费率输入框全部不读（服务端忽略，
  *   不只靠前端隐藏），费率与跟随标记按 existingFee / existingFollowsGlobal
  *   原样写回，支付手续费按 existingPaymentFeeMode / existingPaymentFeeRate
- *   原样写回，其余字段照常保存。路由把带费率键的非财务提交 403 掉之后，
- *   走到这里的编辑表单已没有费率键（新建页 #2937 仍走本分支）。
+ *   原样写回，其余字段照常保存。路由把带费率键的非财务提交 403 掉之后
+ *  （编辑页 #3045、新建页 #3480 同一口径），走到这里的表单已没有费率键。
  */
 export type CategoryFeeOptions =
   | {

@@ -2057,7 +2057,9 @@ export class PostgresRepository implements Repository {
     const recovered = await this.db.transaction(async (tx) => {
       const rows = await tx
         .update(schema.jobs)
-        .set({ status: "open" })
+        // 同一事务里清空 hidden_at（#3342，PAY-008）：这一列除了
+        // hideFailedJob 只有这里能写，恢复生效即清空。
+        .set({ status: "open", hiddenAt: null })
         .where(
           and(
             eq(schema.jobs.id, jobId),
@@ -2071,7 +2073,9 @@ export class PostgresRepository implements Repository {
       }
       await tx
         .update(schema.jobPayments)
-        .set({ status: "succeeded" })
+        // 同一事务里清空失败原因（#3342，PAY-017）：恢复成 succeeded
+        // 不留历史原因。
+        .set({ status: "succeeded", failureReason: null })
         .where(
           and(
             eq(schema.jobPayments.jobId, jobId),

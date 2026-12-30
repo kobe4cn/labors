@@ -289,6 +289,9 @@ export default {
   "requester.jobDetail.totalNotCharged": "Total (not charged)",
   // #2809：Organization 名义等扣款结果的单，与状态签「Processing payment」一致。
   "requester.jobDetail.totalProcessingPayment": "Total due (processing payment)",
+  // #3423：个人付款回跳等 webhook（#3406 的 confirming 状态），与状态签
+  // 「Confirming payment」一致；轮询计满后一起回落「Total due (awaiting payment)」。
+  "requester.jobDetail.totalConfirmingPayment": "Total due (confirming payment)",
   // 付款回跳后的自动等待（#1874）：webhook 通常晚约 1 秒到，页面在付款
   // 记录推进前每 2 秒重新取数；等待期间这条提示替代 Pay now 按钮。
   "requester.jobDetail.confirmingPayment.title": "Confirming payment",
@@ -373,6 +376,11 @@ export default {
     "You don't have permission to use the Organization's payment method to raise the price.",
   "requester.jobDetail.changePrice.error.paymentLimitExceeded":
     "Raising the price would exceed your per-job payment limit for the Organization.",
+  // 无付款权限的 Member 的加价提示（#3421，ADR 0010）：改价表单保留
+  // 降价，提示常驻输入框下方；加价被拒的错误文案用上面的
+  // paymentNotAuthorized。写法同 topUp.noPermission。
+  "requester.jobDetail.changePrice.noIncreasePermission":
+    "Raising the price needs to be done by a member with permission to pay",
   // 待补付（#2124，ADR 0018）：价格明细旁的徽章、到账后生效的新价格与
   // 去付款页的入口；金额行在下面的链接上方。
   "requester.jobDetail.topUp.pendingBadge": "Top-up pending",

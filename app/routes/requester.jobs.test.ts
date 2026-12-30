@@ -681,7 +681,7 @@ describe("/requester/jobs loader：待付款 / 支付失败的单金额取付款
     expect(afterHide.rows.some((row) => row.id === failed.id)).toBe(true);
     expect(afterHide.rows.some((row) => row.id === hidden.id)).toBe(false);
 
-    // 晚到的成功 webhook：recover 把单转回 open（hiddenAt 不清），
+    // 晚到的成功 webhook：recover 把单转回 open（清空 hiddenAt，#3342），
     // 状态不再是 paymentFailed，重新出现在列表里。
     expect(
       await repo.recoverFailedJobPayment(hidden.id, "pi_recover_1413", []),

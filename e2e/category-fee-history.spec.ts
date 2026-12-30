@@ -23,6 +23,9 @@ const CATEGORIES = "/operator/categories";
 const CATEGORY_ID = "exterior-washing";
 const CATEGORY_NAME_EN = "Exterior / water-blast / window washing";
 const HISTORY_TITLE = "Fee change history";
+/** #3480 新建的类目：afterAll 删掉，不留给后面的 spec（无外键引用）。 */
+const NEW_CATEGORY_ID = "no-fee-3480";
+const NEW_CATEGORY_NAME_EN = "No fee 3480";
 
 /**
  * 本文件独有的账号（号段 +6421003054x，取自票号）：发码有 60 秒 / 号码
@@ -146,6 +149,13 @@ test.describe.serial("Category 费率修改记录（#3054）", () => {
       // 平台服务费同理（#3426 的「不收」场景改过它）：恢复预置值 +
       // 跟随全局，不依赖后面的 spec 自己重置。
       await resetServiceFee();
+      // #3480 新建的类目整行删掉，列表页恢复 15 个预置类目。它停留在
+      // 创建时的「不收」，没写过费率修改记录（该表只追加、删不得，见
+      // 最后一个用例的注释），对 categories 的外键不拦这次删除；新建的
+      // 类目也没有 Assignment / Job 引用。
+      await pool.query("DELETE FROM categories WHERE id = $1", [
+        NEW_CATEGORY_ID,
+      ]);
     }
   });
 
@@ -259,5 +269,109 @@ test.describe.serial("Category 费率修改记录（#3054）", () => {
     ).toBeChecked();
     await expect(finance.locator('input[name="feePercent"]')).toHaveCount(0);
     await expect(finance.locator('input[name="feeFixed"]')).toHaveCount(0);
+
+    // 记录显示（#3480，验收标准 1）：刚才 off → 跟随全局的保存写了最上面
+    // 一条（loader 按 seq 倒序）——0/0（「不收」的存储形态）显示成
+    // Not charged，不是 Custom: 0% + NZ$0.00。不断言总行数：记录卡列所有
+    // 字段的历史行，第一个用例的支付手续费行也在里面（复用库下还跨轮
+    // 累积）；#3480 的新建类目用例不写记录，记录显示的 e2e 在这里。
+    const rows = historyDataRows(finance);
+    await expect(rows).not.toHaveCount(0);
+    await expect(rows.nth(0).locator("td").nth(1)).toHaveText("Service Fee");
+    await expect(rows.nth(0).locator("td").nth(2)).toHaveText(
+      "Not charged → Follows global",
+    );
+  });
+
+  // 新建页「不收」（#3480，验收标准 2 / 3）：财务从列表页进新建页，选
+  // 「不收」建类目 → 列表页该行服务费列显示 Not charged（不是
+  // 0% + NZ$0.00）、1440 宽免横向滚动；编辑页回显 off、修改记录空态
+  //（新建不写记录，ADR 0027）。只动新建的类目；exterior-washing 只在
+  // 开头把支付手续费恢复成默认值（第一个用例留下的 off），不改它的
+  // 服务费与记录。验收标准 1 的记录显示在上一个用例断言。
+  test("财务：新建页选「不收」建类目，列表显示 Not charged，编辑页回显 off 且记录空态（#3480）", async () => {
+    // 本用例要断言列表页 1440 宽免横向滚动（验收标准 3）。第一个用例把
+    // exterior-washing 的支付手续费留在 off，那列的「Not charged (covered
+    // by the platform)」是 nowrap 长文案，会把表格撑出横向滚动——那是
+    // 支付手续费列（#3046）的既有宽度驱动，不在本票范围。先恢复支付
+    // 手续费默认值（照 beforeAll 的做法），量出来的才是服务费列「不收」
+    // 本身的影响（默认数据下 1440 放得下由 audit-log 的 #3306 断言守住）。
+    await resetPaymentFee();
+    // 列表页 → 「New category」链接 → 新建页。
+    await expandSidebar(finance);
+    await clickNav(finance, /^Operator main navigation$/, /^Settings$/);
+    await expect(finance).toHaveURL(new RegExp(`${CATEGORIES}$`));
+    await finance
+      .getByRole("link", { name: "New category", exact: true })
+      .click();
+    await expect(finance).toHaveURL(new RegExp(`${CATEGORIES}/new$`));
+
+    // 填 id + 英文名 + 必填数字参数（Call-out Fee / 最少照片 / 质保天，
+    // 之前的用例只动编辑页不用填这些），服务费选「不收」，提交 → 跳回
+    // 列表。evidenceType 下拉浏览器默认选第一项，不用显式选。
+    await finance.getByLabel("Key (id)", { exact: true }).fill(NEW_CATEGORY_ID);
+    await finance
+      .getByLabel("Name (English)", { exact: true })
+      .fill(NEW_CATEGORY_NAME_EN);
+    await finance.getByLabel("Call-out Fee", { exact: true }).fill("90");
+    await finance.getByLabel("Min. photos", { exact: true }).fill("3");
+    await finance.getByLabel("Warranty (days)", { exact: true }).fill("30");
+    await finance.locator('input[name="feeMode"][value="off"]').check();
+    await finance.getByRole("button", { name: "Create category" }).click();
+    await expect(finance).toHaveURL(new RegExp(`${CATEGORIES}$`));
+
+    // 列表页该行：服务费列是「不收」文案，不是 0% + NZ$0.00（按值渲染
+    // 的旧写法在这里变红）。
+    const row = finance
+      .getByRole("table")
+      .locator("tbody tr")
+      // 名称单元格精确匹配：hasText 是子串匹配，名称含 "No fee 3480" 的
+      // 其他类目（复用库里人工验收留下的）会被一起选中。
+      .filter({
+        has: finance.getByRole("cell", {
+          name: NEW_CATEGORY_NAME_EN,
+          exact: true,
+        }),
+      });
+    await expect(row).toHaveCount(1);
+    const cells = row.locator("td");
+    await expect(cells.nth(4)).toHaveText("Not charged");
+    await expect(cells.nth(4)).not.toContainText("0% + NZ$0.00");
+
+    // 1440×900：含「不收」行的列表页免横向滚动（量 DataTable 的
+    // .overflow-auto 容器，写法同 operator-audit-log 的 #3383 断言）。
+    await finance.setViewportSize({ width: 1440, height: 900 });
+    await finance.waitForLoadState("networkidle");
+    const scroll = finance.getByRole("main").locator("div.overflow-auto");
+    await expect(scroll).toHaveCount(1);
+    const overflow = await scroll.evaluate((el) => ({
+      scrollWidth: el.scrollWidth,
+      clientWidth: el.clientWidth,
+    }));
+    expect(
+      overflow.scrollWidth,
+      "Category 列表 1440 宽不应出现横向滚动",
+    ).toBeLessThanOrEqual(overflow.clientWidth);
+
+    // 编辑页：off 回显、无费率输入框（输入框只在自定义模式渲染）、
+    // 修改记录空态（新建不写记录，ADR 0027）。
+    await row.getByRole("link", { name: "Edit", exact: true }).click();
+    await expect(finance).toHaveURL(
+      new RegExp(`${CATEGORIES}/${NEW_CATEGORY_ID}$`),
+    );
+    await expect(
+      finance.locator('input[name="feeMode"][value="off"]'),
+    ).toBeChecked();
+    await expect(finance.locator('input[name="feePercent"]')).toHaveCount(0);
+    await expect(finance.locator('input[name="feeFixed"]')).toHaveCount(0);
+    await expect(historyDataRows(finance)).toHaveCount(0);
+    await expect(
+      historyCard(finance).getByText("No changes yet."),
+    ).toBeVisible();
+
+    // 到此为止，不给它写费率修改记录：category_fee_changes 只追加
+    //（D5，库级挡 DELETE），写了就删不掉这个类目，afterAll 清不干净。
+    // 「Not charged → Follows global」的记录显示由上一个用例在
+    // exterior-washing 上断言。
   });
 });

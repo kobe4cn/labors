@@ -71,8 +71,26 @@ type FeeChangeViewRow = {
   operator: string;
 };
 
-/** 一个费率值的展示串（#3054）：off 整句、custom 前缀 + 费率、global 跟随。 */
-function feeChangeValueText(lang: Lang, value: CategoryFeeValue): string {
+/**
+ * 一个费率值的展示串（#3054）：off 整句、custom 前缀 + 费率、global 跟随。
+ * 服务费的 custom 0/0 例外（#3480）：那是 #3426「不收」档的存储形态
+ * （方案 A，不加迁移），按值判出显示成「不收」，与编辑页回显同一口径；
+ * category_fee_changes 只追加，#3478 之后已有的 custom 0/0 旧行也走这里。
+ * 支付手续费的 0/0 是真实费率（custom 设 0 也是「自定义 0%」），不受影响。
+ */
+function feeChangeValueText(
+  lang: Lang,
+  field: CategoryFeeField,
+  value: CategoryFeeValue,
+): string {
+  if (
+    field === "service_fee" &&
+    value.mode === "custom" &&
+    value.bps === 0 &&
+    value.fixed === 0
+  ) {
+    return t(lang, "operator.categoryEdit.feeMode.off");
+  }
   switch (value.mode) {
     case "off":
       return t(lang, "operator.categoryEdit.feeHistory.value.off");
@@ -116,8 +134,9 @@ async function feeChangeRows(
       seq: change.seq,
       at: formatDateTime(change.at, lang),
       field: fieldText(change.field),
-      change: `${feeChangeValueText(lang, change.oldValue)} → ${feeChangeValueText(
+      change: `${feeChangeValueText(lang, change.field, change.oldValue)} → ${feeChangeValueText(
         lang,
+        change.field,
         change.newValue,
       )}`,
       // 没设 displayName 的操作人（名字回落成 id 本身）显缩短 id（#3306）。

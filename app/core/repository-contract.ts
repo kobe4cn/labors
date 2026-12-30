@@ -6214,9 +6214,9 @@ export function repositoryContract(
       },
     );
 
-    it("已隐藏的单经 recoverFailedJobPayment 转回 open：hiddenAt 保留不清，之后 hideFailedJob 返回 false", async () => {
-      // 支付路径不碰 hiddenAt（#1409）：恢复的单重新出现在列表里，靠
-      // 后续子票的过滤条件 status === 'paymentFailed' && hiddenAt。
+    it("已隐藏的单经 recoverFailedJobPayment 转回 open：同一事务里清空 hiddenAt（#3342，PAY-008），之后 hideFailedJob 返回 false", async () => {
+      // recover 生效即清空 hiddenAt（#3342，推翻 #1409 / #695 的「不清」）：
+      // 恢复的单重新出现在列表里，列表过滤仍先看 status。
       const { job, entries } = await awaitingPaymentJob(repo, 1);
       await repo.setJobPaymentIntent(job.id, "pi_1409_recover");
       expect(await repo.settleJobPayment(job.id, "failed", [])).toBe(true);
@@ -6226,24 +6226,24 @@ export function repositoryContract(
       expect(
         await repo.recoverFailedJobPayment(job.id, "pi_1409_recover", entries),
       ).toBe(true);
-      expect(await repo.getJob(job.id)).toMatchObject({
-        status: "open",
-        hiddenAt,
-      });
+      const recovered = await repo.getJob(job.id);
+      if (recovered === undefined) {
+        throw new Error("前置：Job 要读得到");
+      }
+      expect(recovered.status).toBe("open");
+      expect(recovered).not.toHaveProperty("hiddenAt");
 
-      // 已不是 paymentFailed：不能隐藏，hiddenAt 也没被改写
+      // 已不是 paymentFailed：不能隐藏，hiddenAt 也已清空
       expect(
         await repo.hideFailedJob(job.id, new Date("2026-01-07T08:00:00.000Z")),
       ).toBe(false);
-      expect(await repo.getJob(job.id)).toMatchObject({
-        status: "open",
-        hiddenAt,
-      });
+      expect(await repo.getJob(job.id)).not.toHaveProperty("hiddenAt");
     });
 
-    it("已隐藏、recover 回 open 的单经 transitionOpenJobWithEntries 用隐藏前的旧副本取消：hiddenAt 保留不清", async () => {
+    it("已隐藏、recover 回 open 的单经 transitionOpenJobWithEntries 用隐藏前的旧副本取消：recover 已清空 hiddenAt，旧副本取消后也不会带回", async () => {
       // 整体覆盖不碰 hiddenAt（同 updateJob）：PG 的 jobColumns 不含这一列，
-      // 传入 Job 里的 hiddenAt（这里是没有这个键的旧副本）不采信。
+      // 传入 Job 里的 hiddenAt（这里是没有这个键的旧副本）不采信；
+      // recover 已清空，取消后也不会重新带回。
       const { job, entries } = await awaitingPaymentJob(repo, 1);
       await repo.setJobPaymentIntent(job.id, "pi_1409_transition");
       expect(await repo.settleJobPayment(job.id, "failed", [])).toBe(true);
@@ -6265,11 +6265,11 @@ export function repositoryContract(
         { status: "open", price: stale.price },
         [],
       );
-      expect(cancelled).toMatchObject({ status: "cancelled", hiddenAt });
-      expect(await repo.getJob(job.id)).toMatchObject({
-        status: "cancelled",
-        hiddenAt,
-      });
+      expect(cancelled).toMatchObject({ status: "cancelled" });
+      expect(cancelled).not.toHaveProperty("hiddenAt");
+      const reread = await repo.getJob(job.id);
+      expect(reread).toMatchObject({ status: "cancelled" });
+      expect(reread).not.toHaveProperty("hiddenAt");
     });
 
     it("hideFailedJob：id 不存在返回 false，不抛错，别的 Job 不受影响", async () => {
@@ -8422,7 +8422,7 @@ export function repositoryContract(
       );
     });
 
-    it("failed 带原因后 recoverFailedJobPayment 恢复为 succeeded：原因保留作历史（#1121 决定 A）", async () => {
+    it("failed 带原因后 recoverFailedJobPayment 恢复为 succeeded：同一事务里清空 failureReason（#3342，PAY-017）", async () => {
       const { job, entries } = await awaitingPaymentJob(repo, 1);
       await repo.setJobPaymentIntent(job.id, "pi_1121_recover");
       expect(
@@ -8432,11 +8432,37 @@ export function repositoryContract(
       expect(
         await repo.recoverFailedJobPayment(job.id, "pi_1121_recover", entries),
       ).toBe(true);
-      // 读的一方先看 status：succeeded 说明已恢复，failureReason 只作历史
-      expect(await repo.getJobPayment(job.id)).toMatchObject({
-        status: "succeeded",
-        failureReason: "requires_action",
-      });
+      // recover 生效即清空原因（#3342，推翻 #1121 决定 A 的「保留作历史」）；
+      // 读的一方先看 status，succeeded 说明已恢复且原因已清
+      const recovered = await repo.getJobPayment(job.id);
+      if (recovered === undefined) {
+        throw new Error("前置：付款记录要读得到");
+      }
+      expect(recovered.status).toBe("succeeded");
+      expect(recovered).not.toHaveProperty("failureReason");
+    });
+
+    it("recoverFailedJobPayment 条件不满足（intent 不一致）返回 false 时 hiddenAt 与 failureReason 都不动（#3342）", async () => {
+      const { job } = await awaitingPaymentJob(repo, 2);
+      await repo.setJobPaymentIntent(job.id, "pi_3342_nomove");
+      expect(
+        await repo.settleJobPayment(job.id, "failed", [], "requires_action"),
+      ).toBe(true);
+      const hiddenAt = new Date("2026-01-06T08:00:00.000Z");
+      expect(await repo.hideFailedJob(job.id, hiddenAt)).toBe(true);
+
+      expect(
+        await repo.recoverFailedJobPayment(job.id, "pi_3342_other", []),
+      ).toBe(false);
+
+      // 两列保持原值：hiddenAt 仍是隐藏时间、failureReason 仍是原原因码，
+      // 状态也原地不动（paymentFailed / failed）
+      const reread = await repo.getJob(job.id);
+      expect(reread?.status).toBe("paymentFailed");
+      expect(reread?.hiddenAt).toEqual(hiddenAt);
+      const payment = await repo.getJobPayment(job.id);
+      expect(payment?.status).toBe("failed");
+      expect(payment?.failureReason).toBe("requires_action");
     });
 
     it("listPendingPaymentsWithoutIntent 只返回 pending、无 intent 且带 customer 的记录（#1127）", async () => {

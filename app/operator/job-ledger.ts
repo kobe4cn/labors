@@ -131,6 +131,10 @@ export interface JobLedgerRow {
    *  只给 typeKey 为 refund 的行；Dispute 等其他类型（即使退 Requester）、
    *  Guarantee 赔付为 null。 */
   refundOf: JobLedgerRefundOf | null;
+  /** 价格补付行（#3499）：price_change 的 Top-up 到账生效（confirmTopUp）
+   *  写下的三笔收款分录，memo 与首付完全相同，true 时类型列标成补付
+   *  「Top-up · …」；首付行与 Variation Top-up（#3523）为 false。 */
+  topUp: boolean;
   refund: JobLedgerRefundStatus | null;
   payout: JobLedgerPayoutStatus | null;
 }
@@ -224,6 +228,32 @@ export function jobLedgerTypeKey(memo: string): JobLedgerTypeKey {
   }
   if (memo.startsWith("Recovery for ")) return "warrantyRecovery";
   return "other";
+}
+
+/** 价格补付行判定（#3499）：价格 Top-up 到账生效时，confirmTopUp 写下的
+ *  三笔收款分录与首付的 memo 完全相同（"Secured Amount" / "Service Fee" /
+ *  "Payment Fee"），也没有 topUpId 之类关联字段可认——唯一稳定信号是
+ *  时间：ports/job.ts 保证 Top-up 的 updatedAt（= applyTopUpPriceChange
+ *  写进 updated_at 的 appliedAt）与同一事务里分录的 at 取自同一次读
+ *  时钟，毫秒相等。topUpAtMs 由 loader 一次查出本 Job 的 Top-up、只收
+ *  kind = price_change 且 status = applied 的生效时刻（getTime() 毫秒
+ *  值），pending / void / refunded 与 Variation Top-up（#3523）都不收。
+ *  三个条件同时满足才算补付：来自 REQUESTER 账户、类型是首付三件
+ *  （securedAmount / serviceFee / paymentFee）、at 毫秒值在集合里。
+ *  注意不按 memo 识别：以 "Top-up " 开头的分录（typeKey = topUp）生产
+ *  不写（只在契约测试 / 夹具里出现）。 */
+export function jobLedgerRowIsTopUp(
+  entry: LedgerEntry,
+  typeKey: JobLedgerTypeKey,
+  topUpAtMs: ReadonlySet<number>,
+): boolean {
+  return (
+    ledgerAccountKind(entry.from) === "requester" &&
+    (typeKey === "securedAmount" ||
+      typeKey === "serviceFee" ||
+      typeKey === "paymentFee") &&
+    topUpAtMs.has(entry.at.getTime())
+  );
 }
 
 /** 批次行状态的优先级：已转账 > 待转账 > 失败。失败的钱已退回 PAYABLE、
@@ -398,8 +428,10 @@ function payoutStatusFor(
  * 把一个 Job 的账本分录整理成资金流水行（纯函数）。entries 是全量账本
  * （listLedgerEntries 单查询，#1101），这里按 jobId 过滤；payoutLines 是
  * 本 Job 涉及的 Worker 的批次行（loader 按 Worker 取）；externalRefundIds
- * 是网关外退款号集合（origin=external 的事件）。时间正序，同刻保持传入
- * 顺序（生产里同一动作写下的分录本来就有先后）。
+ * 是网关外退款号集合（origin=external 的事件）；topUpAtMs 是价格补付的
+ * 生效时刻集合（#3499，见 jobLedgerRowIsTopUp，缺省为空集——没有 Top-up
+ * 信息时全部行都不是补付）。时间正序，同刻保持传入顺序（生产里同一动作
+ * 写下的分录本来就有先后）。
  */
 export function jobLedgerRows(
   jobId: string,
@@ -407,6 +439,7 @@ export function jobLedgerRows(
   outcomes: JobLedgerOutcomes,
   payoutLines: readonly WorkerPayoutLine[],
   externalRefundIds: ReadonlySet<string>,
+  topUpAtMs: ReadonlySet<number> = new Set(),
 ): { rows: JobLedgerRow[]; totals: JobLedgerTotals } {
   const totals: JobLedgerTotals = {
     collectedCents: 0,
@@ -472,6 +505,7 @@ export function jobLedgerRows(
         fromKind,
         toKind,
         refundOf,
+        topUp: jobLedgerRowIsTopUp(entry, typeKey, topUpAtMs),
         refund,
         payout: payoutStatusFor(entry, payoutLines),
       };
