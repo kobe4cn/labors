@@ -107,6 +107,16 @@ export function useAddressAutocomplete({
   // 选中候选后 resolve 会改写 street，别让 suggest 效应立刻拿完整地址再
   // 查一轮候选（下拉刚关上又弹出来）：跳过紧随其后的那一次。
   const skipNextSuggestRef = useRef(false);
+  // 慢水合写回的街道（#3553）：写回不是用户输入，street ≥3 字时不跳过的
+  // 话 suggest 效应会在 300ms 后自己发候选查询、弹出下拉。这里不能沿用
+  // 上面的布尔标记：React 会先 flush 挂载 commit 的 passive effects 再做
+  // 写回触发的同步重渲染，挂载首跑（street 还是初值）就把标记消费掉，
+  // 写回那一次照发请求；无条件置位还会吞掉 400 回填后街道 ≥3 字的自动
+  // 联想（#1071 同类的标记卡住）。改记写回值，suggest 效应里跳过
+  // 「street 等于写回值」的那一次并当场消费：400 回填 / 客户端导航读回
+  // 值等于初值，不记、挂载首跑照旧；写回后用户清空重输同样的街道会经过
+  // onStreetChange，值来自用户输入，照常联想。
+  const hydratedStreetRef = useRef<string | undefined>(undefined);
   // 发起 suggest 时的 query（#1071 部分 1）：suggest 响应不回带 q，fetcher
   // 加载完也拿不到，只能自己记。晚到的响应回来时，渲染层用「当前街道仍
   // 等于这个 query」决定下拉要不要弹（shouldShowSuggestions）。
@@ -118,13 +128,15 @@ export function useAddressAutocomplete({
   );
   // 慢水合读回（#3553）：只在挂载后的第一个 layout effect 里写回一次，
   // 首次渲染仍用 initial（与 SSR 一致，直接当受控初值会 hydration
-  // mismatch）。写回前置 skipNextSuggestRef——写回不是用户输入，street
-  // ≥3 字时不跳过的话，suggest 效应会在 300ms 后自己弹出候选下拉。不调
-  // onEdit（不 markChanged、不清错误），不动 lookupId（读回值没有候选
-  // id，服务端照旧按地址文本回查比对兜底）。
+  // mismatch）。street 与初值不同才记进 hydratedStreetRef（suggest 效应
+  // 据此跳过写回那一次，见上面 ref 的注释），不调 onEdit（不
+  // markChanged、不清错误），不动 lookupId（读回值没有候选 id，服务端
+  // 照旧按地址文本回查比对兜底）。
   useLayoutEffect(() => {
     if (preHydration === undefined) return;
-    skipNextSuggestRef.current = true;
+    if (preHydration.street !== street) {
+      hydratedStreetRef.current = preHydration.street;
+    }
     setStreet(preHydration.street);
     setSuburb(preHydration.suburb);
     setCity(preHydration.city);
@@ -135,6 +147,13 @@ export function useAddressAutocomplete({
   useEffect(() => {
     if (skipNextSuggestRef.current) {
       skipNextSuggestRef.current = false;
+      return;
+    }
+    if (
+      hydratedStreetRef.current !== undefined &&
+      street === hydratedStreetRef.current
+    ) {
+      hydratedStreetRef.current = undefined;
       return;
     }
     const query = street.trim();

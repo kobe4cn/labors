@@ -158,6 +158,27 @@ async function pickedDate(target: Page): Promise<string> {
     .slice(0, 10);
 }
 
+/**
+ * 统计页面发出的 /requester/address-lookup 请求（#3553）：慢水合写回不是
+ * 用户输入，street ≥3 字也不许自己发联想查询。只断「候选下拉没弹出」在
+ * 这里空转——e2e 的上游桩没有联想路由，真发了查询也弹不出候选；请求
+ * 计数才是可红的断言。
+ */
+function countAddressLookups(target: Page): { count: () => number } {
+  let lookups = 0;
+  target.on("request", (request) => {
+    if (
+      request.method() === "POST" &&
+      // fetcher 提交走 React Router 的 .data 路径（/requester/address-lookup
+      // .data），无 JS 的原生表单 POST 才落 /requester/address-lookup 本身。
+      new URL(request.url()).pathname.startsWith("/requester/address-lookup")
+    ) {
+      lookups += 1;
+    }
+  });
+  return { count: () => lookups };
+}
+
 /** 建号前查重再插（写法同 beforeAll 的专用 Requester）。 */
 async function ensureUser(phone: string): Promise<string> {
   const existing = await repo.getUserByPhone(phone);
@@ -283,6 +304,7 @@ test("慢水合：水合前改了 Category 和价格，同时填的 Job title �
 test("慢水合：水合前改的日期、开始时间、取货地址保留，发单落库一致（#3553）", async () => {
   const slow = await context.newPage();
   const hydrationErrors = recordHydrationErrors(slow);
+  const addressLookups = countAddressLookups(slow);
   await slow.route("**/assets/**/*.js", async (route) => {
     await new Promise((resolve) => setTimeout(resolve, JS_DELAY_MS));
     await route.continue();
@@ -318,11 +340,16 @@ test("慢水合：水合前改的日期、开始时间、取货地址保留，�
   await expect(slow.locator('input[name="addressPostcode"]')).toHaveValue(
     PICKUP.postcode,
   );
-  // 写回不是用户输入：street ≥3 字也不许触发联想候选（防抖 300ms + 往返，
-  // 等过这个窗口再断言一次，写回没跳过的话下拉在这里已经弹出）。
+  // 写回不是用户输入：street ≥3 字也不许触发联想候选。窗口要盖过两层延迟
+  // ——suggest 防抖 300ms，加上本 spec 把所有 JS 资源都延迟 2s，React
+  // Router 首次 fetcher.submit 才懒加载 address-lookup 的 action chunk，
+  // 这个 chunk 也吃满 2s——写回没跳过的话，POST 要水合后 ~2.5s 才发出
+  // （实测过 1.5s 的窗口会空过：断言跑在请求发出之前）。写回没跳过的话
+  // 计数断言在这里已经红；下拉断言只作示意（见 countAddressLookups）。
   await expect(slow.getByRole("listbox")).toHaveCount(0);
-  await slow.waitForTimeout(1_500);
+  await slow.waitForTimeout(4_000);
   await expect(slow.getByRole("listbox")).toHaveCount(0);
+  expect(addressLookups.count()).toBe(0);
   expect(hydrationErrors).toEqual([]);
 
   // 水合后补齐其余必填项真的发单：读回的 date / start 进提交数据，库里的
@@ -388,6 +415,7 @@ test("慢水合：企业成员水合前选的发布名义、改的时间地址�
   await login(memberPage, ORG_MEMBER_PHONE, "/");
   const slow = await memberContext.newPage();
   const hydrationErrors = recordHydrationErrors(slow);
+  const addressLookups = countAddressLookups(slow);
   await slow.route("**/assets/**/*.js", async (route) => {
     await new Promise((resolve) => setTimeout(resolve, JS_DELAY_MS));
     await route.continue();
@@ -428,6 +456,10 @@ test("慢水合：企业成员水合前选的发布名义、改的时间地址�
     slow.getByRole("combobox", { name: "Publish as" }),
   ).toHaveValue(organization.id);
   expect(hydrationErrors).toEqual([]);
+  // 同个人单：写回不是用户输入，不许自己发联想查询。窗口同样盖过防抖
+  // 300ms + action chunk 被 spec 的 JS 延迟拖住的 ~2s（见上面的注释）。
+  await slow.waitForTimeout(4_000);
+  expect(addressLookups.count()).toBe(0);
 
   // 补齐必填项提交：企业名义走离线扣款，e2e 桩回 requires_payment_method
   // 时页面落在失败提示、不跳详情页（decided A 不断言付款状态）；Job 行在
