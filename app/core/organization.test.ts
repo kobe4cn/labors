@@ -1731,7 +1731,7 @@ describe("listJobRows（#186）", () => {
     // 未隐藏的支付失败单照常出现；隐藏过的消失。
     expect(afterHide.map((row) => row.id)).toEqual([failed.id]);
 
-    // 晚到的成功 webhook：recover 把单转回 open（hiddenAt 不清），
+    // 晚到的成功 webhook：recover 把单转回 open（清空 hiddenAt，#3342），
     // 状态不再是 paymentFailed，重新出现在列表里。
     expect(
       await repo.recoverFailedJobPayment(hidden.id, "pi_recover_1413", []),

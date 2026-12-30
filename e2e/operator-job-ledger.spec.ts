@@ -164,11 +164,17 @@ async function jobTotals(jobId: string): Promise<{
       const failedPartsCents = entryParts
         .filter((p) => isFailedStatus(p.gatewayStatus))
         .reduce((sum, p) => sum + p.amount, 0);
+      // 已退只算已结分笔（succeeded / 无事件行，#3498 与 app 侧
+      // isSettledRefundPart 同一口径）；pending / requires_action 进待派发。
       const settledPartsCents =
         entryParts.length === 0
           ? undefined
           : entryParts
-              .filter((p) => !isFailedStatus(p.gatewayStatus))
+              .filter(
+                (p) =>
+                  p.gatewayStatus === undefined ||
+                  p.gatewayStatus === "succeeded",
+              )
               .reduce((sum, p) => sum + p.amount, 0);
       const failedRefundCents =
         refund !== undefined && isFailedStatus(refund.gatewayStatus)
@@ -926,6 +932,109 @@ test.describe.serial("工单资金流水页（#2822）", () => {
       const zhSucceededRow = securedRefundRow("托管 → 发单方");
       await expect(zhSucceededRow).toHaveCount(1);
       await expect(zhSucceededRow.locator("td").nth(4)).toHaveText("已退");
+    },
+  );
+
+  // #3498（票面 Browser check）：有 Top-up 的单走分笔退款（#2042），其中
+  // 一笔分笔 pending 时，运营流水这一行的已退只算 succeeded 的分笔、pending
+  // 的金额进待派发；发单方详情页同一张单的已退金额与运营页相同、pending
+  // 部分显示在 Refund processing。Top-up 在 e2e 里造不出来（加价要真实
+  // 网关），写法照 refund-flow 的 #2090：取消后直接往价格分录落两笔分笔
+  // ——首次付款那笔 succeeded、Top-up 那笔 pending（事件行按 reference
+  // 关联）。服务费 / 手续费分录不落分笔，可能被别的文件的
+  // advanceRefunds() 推进，只断言价格那一行。
+  test(
+    "财务与发单方：分笔退款一笔 pending 时，运营流水已退只算 succeeded 分笔、其余待派发，与发单方详情页已退相等（#3498）",
+    async ({ browser }) => {
+      const page = financePage;
+      await page.setViewportSize(DESKTOP);
+
+      const job = await publishE2eJob(
+        "requester-1",
+        "E2E ledger split refund pending job",
+      );
+      await cancelE2eJob("requester-1", job.id);
+      const priceEntry = (await repo.listLedgerEntries()).find(
+        (e) => e.jobId === job.id && e.memo === "Refund Secured Amount",
+      );
+      if (priceEntry === undefined) {
+        throw new Error(`夹具缺少退款分录：${job.id}`);
+      }
+      const topUpShare = 4_000;
+      const originalShare = priceEntry.amount - topUpShare;
+      expect(originalShare).toBeGreaterThan(0);
+      const at = new Date();
+      const seedPart = async (
+        paymentIntentId: string,
+        amount: number,
+        status: "succeeded" | "pending",
+      ) => {
+        const reference = `re_e2e3498_${priceEntry.id}_${paymentIntentId}`;
+        await repo.recordGatewayRefundPart({
+          ledgerEntryId: priceEntry.id,
+          jobId: job.id,
+          paymentIntentId,
+          amount: assertCents(amount),
+          reference,
+          createdAt: at,
+        });
+        await repo.recordGatewayRefundEvent({
+          refundId: reference,
+          paymentIntentId,
+          amount: assertCents(amount),
+          origin: "platform",
+          status,
+          at,
+        });
+      };
+      await seedPart(`pi_e2e3498_original_${job.id}`, originalShare, "succeeded");
+      await seedPart(`pi_e2e3498_topup_${job.id}`, topUpShare, "pending");
+
+      // 运营流水：价格退款行显示部分已退 + 待派发（StatusCell 的 partial
+      // 分支），已退金额只等于 succeeded 分笔。上一条用例停在中文界面，
+      // 先切回英文。
+      await switchLang(page, "en", `/operator/jobs/${job.id}/ledger`);
+      await expect(
+        page.getByRole("heading", { name: "Funds ledger", exact: true }),
+      ).toBeVisible();
+      const priceRefundRow = page
+        .getByRole("table")
+        .locator("tbody tr")
+        .filter({ hasText: "Secured (escrow) → Requester" });
+      await expect(priceRefundRow).toHaveCount(1);
+      await expect(priceRefundRow.locator("td").nth(4)).toHaveText(
+        `${nzd(originalShare)} refunded · ${nzd(topUpShare)} awaiting dispatch`,
+      );
+      await fullPageScreenshot(
+        page,
+        "test-results/operator-ledger-3498-split-pending-desktop-en.png",
+      );
+
+      // 发单方详情页：Refunded 区的 Job price 与运营页已退相等，pending
+      // 部分在 Refund processing 区。
+      const requesterContext = await browser.newContext({ viewport: DESKTOP });
+      try {
+        const requesterPage = await requesterContext.newPage();
+        await login(requesterPage, "+64210000001", `/requester/jobs/${job.id}`);
+        const refundedCard = requesterPage
+          .getByRole("heading", { name: "Refunded", exact: true })
+          .locator("..");
+        await expect(
+          refundedCard.getByText("Job price", { exact: true }).locator(".."),
+        ).toContainText(nzd(originalShare));
+        const processingCard = requesterPage
+          .getByRole("heading", { name: "Refund processing", exact: true })
+          .locator("..");
+        await expect(
+          processingCard.getByText("Job price", { exact: true }).locator(".."),
+        ).toContainText(nzd(topUpShare));
+        await fullPageScreenshot(
+          requesterPage,
+          "test-results/operator-ledger-3498-requester-detail-desktop-en.png",
+        );
+      } finally {
+        await requesterContext.close();
+      }
     },
   );
 
