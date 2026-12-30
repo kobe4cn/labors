@@ -7259,6 +7259,54 @@ describe("/requester/jobs/:jobId：No-show 后取消（#2602）", () => {
     });
   });
 
+  it("No-show 卡片合计与账本一致：取消后 SECURED / FEE / PAYMENT_FEE 三笔退款分录合计等于 loader 卡片的退款合计（#3445）", async () => {
+    const { requesterJobDetail, job, cookie } = await noShowJudgedJob();
+
+    // 取消前先取卡片数据：页面「退款合计」就是 noShow 三行相加，取消后
+    // 账本的退款分录合计要与之相等（同一入口的唯一断言口径，#3445）。
+    const before = (await requesterJobDetail.loader(
+      getDetailLoaderArgs(job.id, { Cookie: cookie }),
+    )) as {
+      noShow: {
+        refundCents: number;
+        serviceFeeCents: number;
+        paymentFeeCents: number;
+      } | null;
+    };
+    expect(before.noShow).not.toBeNull();
+    const cardTotal =
+      before.noShow!.refundCents +
+      before.noShow!.serviceFeeCents +
+      before.noShow!.paymentFeeCents;
+
+    // 确认框带回 cancelPhase 与 cancelPrice（照页面提交的字段）。
+    const cancelled = (await requesterJobDetail.action(
+      formActionArgs(
+        job.id,
+        {
+          intent: "cancel",
+          cancelPhase: "withdrawn",
+          cancelPrice: "12000",
+        },
+        { Cookie: cookie },
+      ),
+    )) as Response;
+    expect(cancelled.status).toBe(302);
+
+    // 三笔退款分录逐笔断言（含支付手续费），合计等于卡片合计。
+    const refunds = (await jobLedger(job.id)).filter((entry) =>
+      entry.memo.startsWith("Refund "),
+    );
+    expect(refunds).toEqual([
+      { memo: "Refund Secured Amount", amount: 12000 },
+      { memo: "Refund Service Fee", amount: 600 },
+      { memo: "Refund Payment Fee", amount: 370 },
+    ]);
+    expect(refunds.reduce((sum, entry) => sum + entry.amount, 0)).toBe(
+      cardTotal,
+    );
+  });
+
   it("已判 No-show 的 grabbed 单：loader 下发 noShow 卡数据（判定时间、自动取消时限、三行退款金额）（#2603、#3366）", async () => {
     const { requesterJobDetail, job, cookie, grabbed } = await noShowJudgedJob();
 

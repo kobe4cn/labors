@@ -3751,13 +3751,15 @@ export default function RequesterJobDetailPage() {
   }
 
   // 改价 / 取消的 409 文案显示位置（#3435）：「改价或取消」卡片正在渲染
-  //（canEdit || canCancel）且冲突的 intent 属于改价 / 取消时，红字放进
-  // 卡片内、按钮附近，离表单近、手机上看得到；409 会强制重读 loader，
-  // 状态已被别处推进、卡片消失（已取消、evidenceSubmitted 之后）时卡片
-  // 外的回退仍要显示（PR #370 review 的原始动机）。同一条提示只出现一处。
+  //（canEdit || canCancel，#3445 起已判 No-show 时整卡不渲染，加
+  // noShow === null）且冲突的 intent 属于改价 / 取消时，红字放进卡片内、
+  // 按钮附近，离表单近、手机上看得到；409 会强制重读 loader，状态已被
+  // 别处推进、卡片消失（已取消、evidenceSubmitted 之后）时卡片外的回退
+  // 仍要显示（PR #370 review 的原始动机）。同一条提示只出现一处。
   const conflictInManageCard =
     conflictText !== undefined &&
     (canEdit || canCancel) &&
+    noShow === null &&
     actionData !== undefined &&
     "conflict" in actionData &&
     "intent" in actionData &&
@@ -4470,8 +4472,16 @@ export default function RequesterJobDetailPage() {
           </dl>
           {noShow !== null && (
             <>
+              {/* 全退说明（#3445）与卡片金额行同一判定（上面 Payment Fee
+                  行）：净额大于 0 时写明三项一起全退，为 0（旧快照平台
+                  承担、卡片没有该行）时说明也不提支付手续费。 */}
               <p className="mt-2 text-sm text-muted-foreground">
-                {t(lang, "requester.jobDetail.noShow.refundNote")}
+                {noShow.paymentFeeCents > 0
+                  ? t(
+                      lang,
+                      "requester.jobDetail.noShow.refundNoteWithPaymentFee",
+                    )
+                  : t(lang, "requester.jobDetail.noShow.refundNote")}
               </p>
               <div className="mt-3 flex flex-col gap-2">
                 {/* destructive：取消是不可逆的资金操作（MASTER.md 第 4 节）。 */}
@@ -4563,8 +4573,13 @@ export default function RequesterJobDetailPage() {
       )}
       {/* 改价 / 取消入口（#394 改价只对 open；#784 起取消在 Assignment
           处于 grabbed / checkedIn 时也显示，canCancel）：改价表单消失后
-          取消入口和确认块仍在（evidenceSubmitted 及之后两者都消失）。 */}
-      {(canEdit || canCancel) && (
+          取消入口和确认块仍在（evidenceSubmitted 及之后两者都消失）。
+          #3445：已判 No-show（noShow 非 null）时整卡不渲染——改价本就
+          不可用（canEdit 只对 open），通用取消入口与 No-show 卡的
+          「取消并全额退款」重复且看不出区别，收敛到后者的一个入口。
+          判定用 noShow 不用 cancelNoShow：误判申诉成立（撤销卡）时
+          noShow 为 null 而 cancelNoShow 为真，通用取消还要保留。 */}
+      {(canEdit || canCancel) && noShow === null && (
         <Card>
           <h2 className="text-base font-semibold">
             {t(lang, "requester.jobDetail.manage.title")}
@@ -4622,11 +4637,12 @@ export default function RequesterJobDetailPage() {
             )}
             {canCancel && (
               <div>
-                {/* 已判 No-show（#2660 #2651 验收遗留）：取消改成次要
-                    样式——卡片里的「取消并全额退款」才是这个阶段的主
-                    操作，红色主按钮不再重复强调同一件事。 */}
+                {/* destructive：取消是不可逆的资金操作（MASTER.md 第 4
+                    节）。#3445 起已判 No-show 时整卡不渲染（入口收敛到
+                    No-show 卡），不再有与「取消并全额退款」并排的场景，
+                    #2660 的次要样式分支随之删去。 */}
                 <Button
-                  variant={cancelNoShow ? "secondary" : "destructive"}
+                  variant="destructive"
                   disabled={busy}
                   onClick={() => setCancelOpen(true)}
                 >
@@ -4643,195 +4659,198 @@ export default function RequesterJobDetailPage() {
               {conflictText}
             </p>
           )}
-          {/* 涉及资金的确认（MASTER.md 第 7 节）：正文写明金额；POST 用
-              useSubmit 提交到本路由（action "."，同验收的理由）。 */}
-          {canCancel && (
-            <ConfirmDialog
-              open={cancelOpen}
-              onOpenChange={setCancelOpen}
-              tone="destructive"
-              title={t(lang, "requester.jobDetail.cancelJob.confirmTitle")}
-              confirmLabel={t(lang, "requester.jobDetail.cancelJob.submit")}
-              cancelLabel={t(lang, "common.ui.cancel")}
-              onConfirm={() => {
-                const formData = new FormData();
-                formData.set("intent", "cancel");
-                if (cancelPhase !== null) {
-                  formData.set("cancelPhase", cancelPhase);
-                }
-                // 确认时的价格（#3200）：先后执行的「降价 + 取消」会让
-                // 确认金额与实际退款不符，action 比对不一致就 409 重读。
-                formData.set("cancelPrice", String(cancelPrice));
-                submit(formData, { method: "post", action: "." });
-              }}
-            >
-              {/* No-show（#2602，ADR 0022）：全额退款——Job 价格与
-                  Service Fee 各一行，金额按账本净额（批准过 Variation 的
-                  单净额大于 job.price），分开展示（ADR 0004）。 */}
-              {cancelNoShow ? (
-                <>
-                  <p>
-                    {t(
-                      lang,
-                      "requester.jobDetail.cancelJob.noShowRefundBody",
-                    )}
-                  </p>
-                  <div className="mt-2 flex flex-col gap-1">
-                    <div className="flex items-baseline justify-between gap-4">
-                      <span>
-                        {t(
-                          lang,
-                          "requester.jobDetail.cancelJob.noShowJobPriceRefunded",
-                        )}
-                      </span>
-                      <Money cents={cancelRefundCents ?? 0} lang={lang} />
-                    </div>
-                    <div className="flex items-baseline justify-between gap-4">
-                      <span>
-                        {t(
-                          lang,
-                          "requester.jobDetail.cancelJob.noShowServiceFeeRefunded",
-                        )}
-                      </span>
-                      <Money cents={cancelFeeNetCents ?? 0} lang={lang} />
-                    </div>
-                    {/* 支付手续费 No-show 也全退（ADR 0033 §6，#3020）：
-                        旧快照（平台承担）净额为 0 时不渲染该行；合计行
-                        加总显示的分项。 */}
-                    {(cancelPaymentFeeNetCents ?? 0) > 0 && (
-                      <div className="flex items-baseline justify-between gap-4">
-                        <span>
-                          {t(
-                            lang,
-                            "requester.jobDetail.cancelJob.paymentFeeRefunded",
-                          )}
-                        </span>
-                        <Money cents={cancelPaymentFeeNetCents ?? 0} lang={lang} />
-                      </div>
-                    )}
-                    <div className="mt-1.5 flex items-baseline justify-between gap-4 border-t-2 border-foreground pt-1.5 font-semibold">
-                      <span>{t(lang, "requester.jobDetail.refundTotal")}</span>
-                      <Money
-                        cents={
-                          (cancelRefundCents ?? 0) +
-                          (cancelFeeNetCents ?? 0) +
-                          (cancelPaymentFeeNetCents ?? 0)
-                        }
-                        lang={lang}
-                      />
-                    </div>
-                  </div>
-                </>
-              ) : null}
-              {/* Grab 后（#784）：按实际资金后果写明，金额行复用取消后
-                  金额卡的标签（取消结算卡，#893）——确认时看到的行
-                  就是取消后页面上的行；Service Fee 不退（ADR 0004），
-                  支付手续费也不退（ADR 0033 §6，#3020）。
-                  Call-out Fee 为 0（没签到 / 签到没带定位 / 签到在
-                  Time Window 外）时不出该行，正文按 postGrabCancelSplit
-                  的结果选键（#2810）。 */}
-              {!cancelNoShow &&
-                (cancelCallOutFeeCents !== null && cancelRefundCents !== null ? (
-                <>
-                  <p>
-                    {t(
-                      lang,
-                      cancelConfirmBodyKey(
-                        cancelCallOutFeeCents,
-                        cancelCheckedIn,
-                      ),
-                    )}
-                  </p>
-                  <div className="mt-2 flex flex-col gap-1">
-                    {cancelCallOutFeeCents > 0 && (
-                      <div className="flex items-baseline justify-between gap-4">
-                        <span>
-                          {t(
-                            lang,
-                            "requester.jobDetail.postGrabCancel.callOutFee",
-                          )}
-                        </span>
-                        <Money cents={cancelCallOutFeeCents} lang={lang} />
-                      </div>
-                    )}
-                    <div className="flex items-baseline justify-between gap-4">
-                      <span>
-                        {t(lang, "requester.jobDetail.postGrabCancel.refund")}
-                      </span>
-                      <Money cents={cancelRefundCents} lang={lang} />
-                    </div>
-                    <div className="flex items-baseline justify-between gap-4">
-                      <span>
-                        {t(
-                          lang,
-                          "requester.jobDetail.postGrabCancel.serviceFeeKept",
-                        )}
-                      </span>
-                      <Money cents={serviceFeeCents} lang={lang} />
-                    </div>
-                    {/* 支付手续费 Grab 后不退（ADR 0033 §6，#3020）：取账本
-                        PAYMENT_FEE 净额（loader 的 cancelPaymentFeeNetCents，
-                        含 Variation Payment Fee），同 Service Fee 行用 FEE
-                        净额的口径；大于 0 才出该行（旧快照平台承担时没有
-                        这笔）。 */}
-                    {(cancelPaymentFeeNetCents ?? 0) > 0 && (
-                      <div className="flex items-baseline justify-between gap-4">
-                        <span>
-                          {t(
-                            lang,
-                            "requester.jobDetail.postGrabCancel.paymentFeeKept",
-                          )}
-                        </span>
-                        <Money cents={cancelPaymentFeeNetCents ?? 0} lang={lang} />
-                      </div>
-                    )}
-                  </div>
-                </>
-              ) : (
-                /* open（Grab 前，#394）：照旧退款分项金额；支付手续费
-                    全退（ADR 0033 §6），旧快照（平台承担）为 0 时不渲染
-                    该行，合计行加总显示的分项（#3020）。 */
-                <>
-                  <p>{t(lang, "requester.jobDetail.cancelJob.refundBody")}</p>
-                  <div className="mt-2 flex flex-col gap-1">
-                    <div className="flex items-baseline justify-between gap-4">
-                      <span>{priceLabels.jobPrice}</span>
-                      <Money cents={jobPriceCents} lang={lang} />
-                    </div>
-                    <div className="flex items-baseline justify-between gap-4">
-                      <span>{priceLabels.serviceFee}</span>
-                      <Money cents={serviceFeeCents} lang={lang} />
-                    </div>
-                    {/* 支付手续费标明「退回」（#3020 验收：Payment Fee 标为
-                        退回），与 No-show 全退确认框共用标签。 */}
-                    {paymentFeeCents > 0 && (
-                      <div className="flex items-baseline justify-between gap-4">
-                        <span>
-                          {t(
-                            lang,
-                            "requester.jobDetail.cancelJob.paymentFeeRefunded",
-                          )}
-                        </span>
-                        <Money cents={paymentFeeCents} lang={lang} />
-                      </div>
-                    )}
-                    <div className="mt-1.5 flex items-baseline justify-between gap-4 border-t-2 border-foreground pt-1.5 font-semibold">
-                      <span>{t(lang, "requester.jobDetail.refundTotal")}</span>
-                      <Money
-                        cents={
-                          jobPriceCents +
-                          serviceFeeCents +
-                          (paymentFeeCents > 0 ? paymentFeeCents : 0)
-                        }
-                        lang={lang}
-                      />
-                    </div>
-                  </div>
-                </>
-              ))}
-            </ConfirmDialog>
-          )}
         </Card>
+      )}
+      {/* 涉及资金的确认（MASTER.md 第 7 节）：正文写明金额；POST 用
+          useSubmit 提交到本路由（action "."，同验收的理由）。#3445：放
+          在「改价或取消」卡外——该卡在已判 No-show 时整卡不渲染，而
+          No-show 卡的「取消并全额退款」与这里的通用取消打开的是同一个
+          确认框（共用 cancelOpen），留在卡里 No-show 场景就打不开了。 */}
+      {canCancel && (
+        <ConfirmDialog
+          open={cancelOpen}
+          onOpenChange={setCancelOpen}
+          tone="destructive"
+          title={t(lang, "requester.jobDetail.cancelJob.confirmTitle")}
+          confirmLabel={t(lang, "requester.jobDetail.cancelJob.submit")}
+          cancelLabel={t(lang, "common.ui.cancel")}
+          onConfirm={() => {
+            const formData = new FormData();
+            formData.set("intent", "cancel");
+            if (cancelPhase !== null) {
+              formData.set("cancelPhase", cancelPhase);
+            }
+            // 确认时的价格（#3200）：先后执行的「降价 + 取消」会让
+            // 确认金额与实际退款不符，action 比对不一致就 409 重读。
+            formData.set("cancelPrice", String(cancelPrice));
+            submit(formData, { method: "post", action: "." });
+          }}
+        >
+          {/* No-show（#2602，ADR 0022）：全额退款——Job 价格与
+              Service Fee 各一行，金额按账本净额（批准过 Variation 的
+              单净额大于 job.price），分开展示（ADR 0004）。 */}
+          {cancelNoShow ? (
+            <>
+              <p>
+                {t(
+                  lang,
+                  "requester.jobDetail.cancelJob.noShowRefundBody",
+                )}
+              </p>
+              <div className="mt-2 flex flex-col gap-1">
+                <div className="flex items-baseline justify-between gap-4">
+                  <span>
+                    {t(
+                      lang,
+                      "requester.jobDetail.cancelJob.noShowJobPriceRefunded",
+                    )}
+                  </span>
+                  <Money cents={cancelRefundCents ?? 0} lang={lang} />
+                </div>
+                <div className="flex items-baseline justify-between gap-4">
+                  <span>
+                    {t(
+                      lang,
+                      "requester.jobDetail.cancelJob.noShowServiceFeeRefunded",
+                    )}
+                  </span>
+                  <Money cents={cancelFeeNetCents ?? 0} lang={lang} />
+                </div>
+                {/* 支付手续费 No-show 也全退（ADR 0033 §6，#3020）：
+                    旧快照（平台承担）净额为 0 时不渲染该行；合计行
+                    加总显示的分项。 */}
+                {(cancelPaymentFeeNetCents ?? 0) > 0 && (
+                  <div className="flex items-baseline justify-between gap-4">
+                    <span>
+                      {t(
+                        lang,
+                        "requester.jobDetail.cancelJob.paymentFeeRefunded",
+                      )}
+                    </span>
+                    <Money cents={cancelPaymentFeeNetCents ?? 0} lang={lang} />
+                  </div>
+                )}
+                <div className="mt-1.5 flex items-baseline justify-between gap-4 border-t-2 border-foreground pt-1.5 font-semibold">
+                  <span>{t(lang, "requester.jobDetail.refundTotal")}</span>
+                  <Money
+                    cents={
+                      (cancelRefundCents ?? 0) +
+                      (cancelFeeNetCents ?? 0) +
+                      (cancelPaymentFeeNetCents ?? 0)
+                    }
+                    lang={lang}
+                  />
+                </div>
+              </div>
+            </>
+          ) : null}
+          {/* Grab 后（#784）：按实际资金后果写明，金额行复用取消后
+              金额卡的标签（取消结算卡，#893）——确认时看到的行
+              就是取消后页面上的行；Service Fee 不退（ADR 0004），
+              支付手续费也不退（ADR 0033 §6，#3020）。
+              Call-out Fee 为 0（没签到 / 签到没带定位 / 签到在
+              Time Window 外）时不出该行，正文按 postGrabCancelSplit
+              的结果选键（#2810）。 */}
+          {!cancelNoShow &&
+            (cancelCallOutFeeCents !== null && cancelRefundCents !== null ? (
+            <>
+              <p>
+                {t(
+                  lang,
+                  cancelConfirmBodyKey(
+                    cancelCallOutFeeCents,
+                    cancelCheckedIn,
+                  ),
+                )}
+              </p>
+              <div className="mt-2 flex flex-col gap-1">
+                {cancelCallOutFeeCents > 0 && (
+                  <div className="flex items-baseline justify-between gap-4">
+                    <span>
+                      {t(
+                        lang,
+                        "requester.jobDetail.postGrabCancel.callOutFee",
+                      )}
+                    </span>
+                    <Money cents={cancelCallOutFeeCents} lang={lang} />
+                  </div>
+                )}
+                <div className="flex items-baseline justify-between gap-4">
+                  <span>
+                    {t(lang, "requester.jobDetail.postGrabCancel.refund")}
+                  </span>
+                  <Money cents={cancelRefundCents} lang={lang} />
+                </div>
+                <div className="flex items-baseline justify-between gap-4">
+                  <span>
+                    {t(
+                      lang,
+                      "requester.jobDetail.postGrabCancel.serviceFeeKept",
+                    )}
+                  </span>
+                  <Money cents={serviceFeeCents} lang={lang} />
+                </div>
+                {/* 支付手续费 Grab 后不退（ADR 0033 §6，#3020）：取账本
+                    PAYMENT_FEE 净额（loader 的 cancelPaymentFeeNetCents，
+                    含 Variation Payment Fee），同 Service Fee 行用 FEE
+                    净额的口径；大于 0 才出该行（旧快照平台承担时没有
+                    这笔）。 */}
+                {(cancelPaymentFeeNetCents ?? 0) > 0 && (
+                  <div className="flex items-baseline justify-between gap-4">
+                    <span>
+                      {t(
+                        lang,
+                        "requester.jobDetail.postGrabCancel.paymentFeeKept",
+                      )}
+                    </span>
+                    <Money cents={cancelPaymentFeeNetCents ?? 0} lang={lang} />
+                  </div>
+                )}
+              </div>
+            </>
+          ) : (
+            /* open（Grab 前，#394）：照旧退款分项金额；支付手续费
+                全退（ADR 0033 §6），旧快照（平台承担）为 0 时不渲染
+                该行，合计行加总显示的分项（#3020）。 */
+            <>
+              <p>{t(lang, "requester.jobDetail.cancelJob.refundBody")}</p>
+              <div className="mt-2 flex flex-col gap-1">
+                <div className="flex items-baseline justify-between gap-4">
+                  <span>{priceLabels.jobPrice}</span>
+                  <Money cents={jobPriceCents} lang={lang} />
+                </div>
+                <div className="flex items-baseline justify-between gap-4">
+                  <span>{priceLabels.serviceFee}</span>
+                  <Money cents={serviceFeeCents} lang={lang} />
+                </div>
+                {/* 支付手续费标明「退回」（#3020 验收：Payment Fee 标为
+                    退回），与 No-show 全退确认框共用标签。 */}
+                {paymentFeeCents > 0 && (
+                  <div className="flex items-baseline justify-between gap-4">
+                    <span>
+                      {t(
+                        lang,
+                        "requester.jobDetail.cancelJob.paymentFeeRefunded",
+                      )}
+                    </span>
+                    <Money cents={paymentFeeCents} lang={lang} />
+                  </div>
+                )}
+                <div className="mt-1.5 flex items-baseline justify-between gap-4 border-t-2 border-foreground pt-1.5 font-semibold">
+                  <span>{t(lang, "requester.jobDetail.refundTotal")}</span>
+                  <Money
+                    cents={
+                      jobPriceCents +
+                      serviceFeeCents +
+                      (paymentFeeCents > 0 ? paymentFeeCents : 0)
+                    }
+                    lang={lang}
+                  />
+                </div>
+              </div>
+            </>
+          ))}
+        </ConfirmDialog>
       )}
       {/* 发布时金额（#695 拆 4d-4）：Grab 前取消的单显示发布那一刻的
           Job 价格、Service Fee 与支付手续费（#3020，旧快照没有手续费
