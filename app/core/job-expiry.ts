@@ -83,8 +83,10 @@ export function jobExpiryRule(deps: {
     if (due.length === 0) {
       return;
     }
-    // 账本在锁内读一次，这一轮所有到期的 Job 共用同一份快照
-    const ledger = await deps.repo.listLedgerEntries();
+    // 只读本轮到期 Job 的分录：退款与净额都只看本 Job 的分录
+    const ledger = await deps.repo.listLedgerEntriesForJobs(
+      due.map((job) => job.id),
+    );
     for (const job of due) {
       // 每个 Job 单独兜住：一个失败（仓库抛错、ABA 检查不过）不拖垮
       // 同一轮其他 Job（安全与部署约定）。失败的 Job 留在 open，下一

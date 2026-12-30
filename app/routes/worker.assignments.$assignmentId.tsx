@@ -670,7 +670,7 @@ export async function loader({ request, params }: Route.LoaderArgs) {
     const fee = workerCallOutFeeOnJob(
       user.id,
       job.id,
-      await getServerRepository().listLedgerEntries(),
+      await getServerRepository().listLedgerEntriesForJob(job.id),
     );
     cancelledCallOutFee = fee === 0 ? null : formatNzd(fee, lang);
   }
