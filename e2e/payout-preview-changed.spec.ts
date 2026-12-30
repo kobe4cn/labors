@@ -104,7 +104,7 @@ test("确认打款提交预览指纹，账本变了被 409 拒绝并刷新，再
   // 中英文两整轮（导航、弹窗、409 刷新、再执行、截图）在一个用例里，
   // 默认 30 秒装不下（distance-and-ban-display 同款 180 秒）。
   test.setTimeout(180_000);
-  page.setViewportSize(VIEWPORT);
+  await page.setViewportSize(VIEWPORT);
   // 每个账号整场只登录一次（发码 60 秒限频），登录后落在角色首页。
   await login(page, OPERATOR.phone, "/");
   await waitForHydration(page);
@@ -182,7 +182,9 @@ async function payoutChangedCycle(
     .poll(() => statPayableTotal(page, lang))
     .toBe(beforeTotal + extraCents);
   // 失败路径无副作用：库内没有新批次。
-  expect(await repo.listPayouts()).toHaveLength(payoutsBefore.length);
+  await expect
+    .poll(async () => (await repo.listPayouts()).length)
+    .toBe(payoutsBefore.length);
 
   // 1440×900 整页截图：确认框已关、提示和刷新后的统计卡同屏（中英文
   // 各一张是本票的验收点）。
@@ -213,5 +215,7 @@ async function payoutChangedCycle(
     .poll(async () => (await retryRequest.response())?.status())
     .toBe(200);
   await expect(dialog2).toBeHidden();
-  expect(await repo.listPayouts()).toHaveLength(payoutsBefore.length + 1);
+  await expect
+    .poll(async () => (await repo.listPayouts()).length)
+    .toBe(payoutsBefore.length + 1);
 }
