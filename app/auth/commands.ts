@@ -234,6 +234,9 @@ import {
 import type {
   Assignment,
   Job,
+  // OpenJobCandidate 是 browseOpenJobs 交给同步 pick 的窄列候选（#3360，
+  // #3365）：分页版在 pick 里对它做全部过滤与排序。
+  OpenJobCandidate,
   LocalizedText,
   Organization,
   OrganizationMember,
@@ -254,9 +257,12 @@ import type {
   RequesterMark,
   RequesterMarkKind,
 } from "../core/ports/open-phase";
-// OpenPhaseAccess 是类型（hidden / waiting / open，#742）：判定在
-// marketplace.openPhaseAccessFor，这里只复用返回值的类型。
+// OpenPhaseAccess 是类型（hidden / waiting / open，#742）：全量版判定在
+// marketplace.openPhaseAccessFor，这里只复用返回值的类型。判定本体
+// openPhaseAccess 是纯函数、不带大表（#3365）：分页版在只读快照事务的
+// 同步 pick 里逐张调。
 import type { OpenPhaseAccess } from "../core/open-phase-access";
+import { openPhaseAccess } from "../core/open-phase-access";
 // TierMemo 是请求内的 Tier 缓存格类型（#1050）：格子由命令函数局部
 // 新建，判定仍走 marketplace（tierForWorkerOnce）。
 import type { TierMemo } from "../core/tier";
@@ -1162,13 +1168,24 @@ export interface Commands {
    * filter（「只看我有空的」，#3116 由路由用 jobFitsWorkerSchedule 构造，
    * 命令层不读 availability）：在可见性过滤之后、排序与切页之前执行，
    * total 与各页都是过滤后的条数；不传时行为与 #3088 一致。
+   *
+   * #3365 起数据通路改走 browseOpenJobs（#3360）的只读快照事务：事务外
+   * 并行预取（资料、有效 Credential、全部标记、开放阶段准备），事务内
+   * 同步 pick 完成可见性 / Credential / Block / 开放阶段判定、距离、
+   * filter、排序与切页，同一快照里取回本页完整行。可见单集合、顺序与
+   * 行形状和全量路径完全一致（对照断言见 worker.jobs.test.ts）；每请求
+   * 查库次数是常数，不随开放单数或 Requester 数增长。
    */
   listOpenJobsPageWithRequesterRating(opts: {
     sort: JobSort;
     page: number;
     pageSize: number;
-    /** 「只看我有空的」谓词（#3115）：可选；只对可见单调用。 */
-    filter?: (job: Job) => boolean;
+    /**
+     * 「只看我有空的」谓词（#3115）：可选；只对可见单调用。#3365 起在
+     * 只读快照事务内对窄列候选（OpenJobCandidate）调用，只要求
+     * timeWindow（路由的判定只读它）。
+     */
+    filter?: (job: Pick<Job, "timeWindow">) => boolean;
   }): Promise<{
     rows: OpenJobWithRequesterRating[];
     total: number;
@@ -2791,32 +2808,132 @@ export function commandsFor(
     },
     async listOpenJobsPageWithRequesterRating(opts) {
       // 只有 Worker 能调（#3088）：requester / operator 403，可见性过滤
-      // 与全量版共用 visibleOpenJobsForWorker（同一次可见性判定）。
+      // 与全量版同一套判定（#3365 起在只读快照事务里同步做）。
       denyIfNot("worker");
       // filter（#3115，「只看我有空的」）在可见性过滤之后、排序与切页
       // 之前执行：total 是过滤后的条数，评分也只落到过滤后本页涉及的
       // requesterId。filter 由路由构造（#3116），命令层不读 availability。
-      const visible = await visibleOpenJobsForWorker();
-      // 先排序再切页（STR-017）：sortOpenJobs 不改入参、排序稳定，并列
-      // 时保持门面返回的原顺序。切页只在本页内查评分（withRequesterRatings
-      // 的入参就是本页的行）。
-      const sorted = sortOpenJobs(
-        visible.filter((row) => !opts.filter || opts.filter(row.job)),
-        opts.sort,
+      //
+      // #3365 起改走 browseOpenJobs（#3360）的只读快照事务，查库次数
+      // 不随开放单数或 Requester 数增长：事务外并行预取 4 项（工种、
+      // 有效 Credential、全部标记、阶段准备），事务内的同步 pick 完成
+      // 过滤 / 判定 / 排序 / 切页并选本页 id，同一快照取回完整行，最后
+      // 在事务外做浏览视图裁剪与本页评分。调用方（worker.jobs loader）
+      // 是纯读路径，不在 runAudited 的环境事务里；端口也用 baseDb 自行
+      // 开独立事务，两层都不会退化成 savepoint。
+      //
+      // 有效 Credential 固定查 1 次（#3299）：候选拿到前无法判断有没有
+      // 单带 Credential 要求，跳过优化不再做；绝大多数单不要求
+      // Credential，多出的这次查询换来的是候选与判定解耦。
+      const tierMemo: TierMemo = {};
+      const [
+        profile,
+        valid,
+        allMarks,
+        prep,
+        { isJobVisibleToWorker },
+        { missingCredentials },
+        { jobDistancesKm },
+      ] = await Promise.all([
+        marketplace.getWorkerProfile(user.id),
+        // 有效集合每个请求现查、不缓存：其他实例审核 / 到期要立即生效。
+        marketplace.validCredentialTypeIdsFor(user.id),
+        // 全部 Block/Favorite 标记一次查出（#3355）：局部 Map，不跨请求
+        //（多实例约定，取消 Block 要立即生效）。
+        marketplace.requesterMarksForWorker(user.id),
+        // 阶段准备（#3361）：仍生效阶段一条查出，确实有 Priority Window
+        // 中的阶段才按需算一次 Tier（共用 tierMemo，#1050）。
+        marketplace.prepareOpenPhaseAccess(user.id, tierMemo),
+        // 动态 import 的原因同 visibleOpenJobsForWorker（worker-visibility
+        // 与 job-distance 带 nz-suburbs 大表）。
+        import("../core/worker-visibility"),
+        import("../core/credential-requirement"),
+        import("../core/job-distance"),
+      ]);
+      const { result, pageJobs } = await marketplace.browseOpenJobs(
+        profile?.categoryIds ?? [],
+        prep.now,
+        ({ candidates, activePhases }) => {
+          // 纯同步 pick：不得访问 marketplace / repo（事务占着连接，
+          // #3360）。过滤顺序与 visibleOpenJobsForWorker 一致：先可见性
+          // 与 Credential，再 Block，再开放阶段；候选按 seq 排，排序前的
+          // 原始顺序与全量路径相同，sortOpenJobs 稳定，并列时保持它。
+          const rows: Array<{
+            job: OpenJobCandidate;
+            access: OpenPhaseAccess;
+            toJobKm?: number;
+            pickupToDropoffKm?: number;
+          }> = [];
+          for (const job of candidates) {
+            if (!isJobVisibleToWorker(profile, job)) continue;
+            if (missingCredentials(job.requiredCredentials, valid).length > 0) {
+              continue;
+            }
+            const mark = allMarks.get(job.requesterId);
+            if (mark === "block") continue;
+            const access = openPhaseAccess(
+              activePhases.get(job.id),
+              prep.now,
+              {
+                isFavorite: mark === "favorite",
+                tierAllowsPriority: prep.tierAllowsPriority,
+              },
+            );
+            if (access.kind === "hidden") continue;
+            rows.push({ job, access, ...jobDistancesKm(profile, job) });
+          }
+          const sorted = sortOpenJobs(
+            rows.filter((row) => !opts.filter || opts.filter(row.job)),
+            opts.sort,
+          );
+          // 页码压界（#3088 decided：#3085 的 clampPage 未合并、auth 层不
+          // 依赖 ui 层，本地算）：非整数 / NaN / < 1 回落到 1，越界压到
+          // 最后一页（空表时 totalPages 记 1，行照旧为空）。pageSize 同样
+          // 压到至少 1。
+          const total = sorted.length;
+          const pageSize = Math.max(1, Math.trunc(opts.pageSize) || 1);
+          const totalPages = Math.max(1, Math.ceil(total / pageSize));
+          const page = Math.min(
+            Math.max(1, Math.trunc(opts.page) || 1),
+            totalPages,
+          );
+          const pageRows = sorted.slice((page - 1) * pageSize, page * pageSize);
+          return {
+            pageIds: pageRows.map((row) => row.job.id),
+            result: { pageRows, total, page, pageSize },
+          };
+        },
       );
-      const total = sorted.length;
-      // 页码压界（#3088 decided：#3085 的 clampPage 未合并、auth 层不依赖
-      // ui 层，本地算）：非整数 / NaN / < 1 回落到 1，越界压到最后一页
-      //（空表时 totalPages 记 1，行照旧为空）。pageSize 同样压到至少 1。
-      const pageSize = Math.max(1, Math.trunc(opts.pageSize) || 1);
-      const totalPages = Math.max(1, Math.ceil(total / pageSize));
-      const page = Math.min(Math.max(1, Math.trunc(opts.page) || 1), totalPages);
-      const pageRows = sorted.slice((page - 1) * pageSize, page * pageSize);
+      // 同一快照里取回的本页完整行（#3360），裁剪与评分照旧在事务外：
+      // 浏览视图（ADR 0019）补回送达 suburb / city，街道门牌、邮编、
+      // Pickup Reference、坐标仍不下发；距离已在 pick 里对裁剪前的窄列
+      // 算好（字段与完整行同值，job-distance.ts 的注释）。
+      const full = new Map(pageJobs.map((job) => [job.id, job]));
+      const pageRows: VisibleOpenJobRow[] = result.pageRows.map((row) => {
+        const job = full.get(row.job.id);
+        // 防御性断言：候选、阶段与本页完整行在同一个快照里，必命中；
+        // port 对丢 id 的处理是跳过，这里兜住形状假设，不让 undefined
+        // 往下漏成静默缺行。
+        if (job === undefined) {
+          throw new Error(
+            `browseOpenJobs 的快照里丢了本页 Job ${row.job.id}（#3360 契约破坏）`,
+          );
+        }
+        return {
+          ...row,
+          job: jobViewForOpenJobBrowsing(user, job, undefined),
+        };
+      });
+      // prep.tierAllowsPriority 是事务前按当时的阶段算的：事务内恰好多
+      // 出一张进入 Priority Window 的单、而事务前没有任何处于 Priority
+      // Window 的阶段时，这里按 false 处理，该单显示为 waiting——偏保守
+      // 一侧（不提前放行 Grab，grab 命令另有自己的判定），极少发生，下
+      // 一个请求即恢复正确，不为它补查。
       return {
         rows: await withRequesterRatings(pageRows),
-        total,
-        page,
-        pageSize,
+        total: result.total,
+        page: result.page,
+        pageSize: result.pageSize,
       };
     },
     async getJobOpenPhase(jobId) {

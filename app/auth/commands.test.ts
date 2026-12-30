@@ -2639,9 +2639,17 @@ describe("命令门面的角色收口", () => {
     }
 
     // filter：只留 requester-1 的 4 张（真实 filter 按日程判定，命令层
-    // 不关心谓词内容）。基准顺序：对全量结果先 filter 再 sortOpenJobs。
-    const filter = (job: Job) => job.requesterId === "requester-1";
+    // 不关心谓词内容；#3365 起谓词只拿到 Pick<Job, "timeWindow">，与路由
+    // 只读 timeWindow 一致，这里按开始时间挑出 requester-1 的那 4 张）。
+    // 基准顺序：对全量结果先 filter 再 sortOpenJobs。
     const full = await worker.listOpenJobsWithRequesterRating();
+    const keepStarts = new Set(
+      full
+        .filter((row) => row.job.requesterId === "requester-1")
+        .map((row) => row.job.timeWindow.start.getTime()),
+    );
+    const filter = (job: Pick<Job, "timeWindow">) =>
+      keepStarts.has(job.timeWindow.start.getTime());
     const expectedIds = sortOpenJobs(
       full.filter((row) => filter(row.job)),
       "start",
