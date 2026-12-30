@@ -22,13 +22,13 @@ const VIEWPORT = { width: 1440, height: 900 };
 // 12-3456-0000210 系（12 支行 3456 在 payout-walkthrough 的登记范围表里）。
 const OPERATOR = {
   id: "operator-3532-finance",
-  phone: "+64210000211",
+  phone: "+64213532001",
   role: "operator",
   operatorPermission: "finance",
 } as const;
 const WORKER = {
   id: "worker-3532-banked",
-  phone: "+64210000210",
+  phone: "+64213532002",
   role: "worker",
 } as const;
 
