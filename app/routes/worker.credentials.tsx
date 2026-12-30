@@ -50,7 +50,9 @@ import { t } from "../i18n";
 import { formatDayKey } from "../i18n/datetime";
 import { getLang } from "../i18n/lang.server";
 import { fillTemplate } from "../i18n/template";
+import { operatorTextContent } from "../i18n/content-lang";
 import { getServerPhotoStore } from "../photos/photo-store.server";
+import { getServerBatchContentTranslator } from "../translate/translator.server";
 import { Alert } from "../ui/alert";
 import { Button } from "../ui/button";
 import { Card, CardHeader, CardTitle } from "../ui/card";
@@ -58,6 +60,7 @@ import { EmptyState } from "../ui/empty-state";
 import { Field, Input, Select } from "../ui/field";
 import { PageHeader } from "../ui/page-header";
 import { ShieldCheck } from "../ui/icons";
+import { TranslatedText } from "../ui/translated-text";
 
 /** 与 marketplace.server 共用同一写法：读系统时间，测试用假时钟推进。 */
 const clock = { now: () => new Date() };
@@ -72,6 +75,8 @@ type CredentialRow = {
   licenceNumber: string;
   /** 驳回理由原文（#2800）：只在当前状态是 rejected 时下发，其余为 null。 */
   rejectReason: string | null;
+  /** 驳回理由的阅读者语言译文（#3537）：同语言、上游失败时不下发。 */
+  translatedRejectReason?: string;
 };
 
 export async function loader({ request }: Route.LoaderArgs) {
@@ -101,6 +106,26 @@ export async function loader({ request }: Route.LoaderArgs) {
         state === "rejected" ? (credential.rejectReason ?? null) : null,
     };
   });
+  // 驳回理由按阅读者语言机翻（#3537，写法同 worker.me 的 Ban 理由 #3533）：
+  // 运营端没有存理由语言，先按内容推断原文语言再翻；一页的驳回理由一次
+  // 批量取缓存（查库次数固定为 1，不随卡片数增长）。translateMany 不抛
+  // 错：同语言、上游失败对应的结果都是 undefined，行不加
+  // translatedRejectReason、照常显示原文。没有驳回行不调用。
+  const rejectedRows = rows.filter(
+    (row): row is CredentialRow & { rejectReason: string } =>
+      row.rejectReason !== null,
+  );
+  if (rejectedRows.length > 0) {
+    const translated = await getServerBatchContentTranslator()(
+      rejectedRows.map((row) => operatorTextContent(row.rejectReason, lang)),
+      lang,
+    );
+    for (const [index, text] of translated.entries()) {
+      if (text !== undefined) {
+        rejectedRows[index].translatedRejectReason = text;
+      }
+    }
+  }
   return {
     lang,
     rows,
@@ -302,12 +327,18 @@ export default function WorkerCredentialsPage() {
                     <dt className="text-[13px] font-medium text-muted-foreground">
                       {t(lang, "worker.credentials.column.rejectReason")}
                     </dt>
-                    {/* 驳回理由是 Operator 写的原文，按原样显示。 */}
+                    {/* Operator 写的理由按阅读者语言机翻（#3537）：有译文
+                        时显示译文、机翻标记与「查看原文」展开区，没有时只
+                        显示原文（TranslatedText 统一处理，换行保留在内）。 */}
                     <dd
                       data-testid="credential-reject-reason"
-                      className="mt-0.5 whitespace-pre-wrap break-words"
+                      className="mt-0.5 break-words"
                     >
-                      {row.rejectReason}
+                      <TranslatedText
+                        lang={lang}
+                        original={row.rejectReason}
+                        translated={row.translatedRejectReason}
+                      />
                     </dd>
                   </div>
                 )}
