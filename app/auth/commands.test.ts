@@ -2802,6 +2802,7 @@ describe("命令门面的角色收口", () => {
     await expect(financeOperator.previewPayout()).resolves.toEqual({
       lines: [],
       missingBankAccount: [],
+      fingerprint: expect.any(String),
     });
     await expect(financeOperator.getPayoutBatch("no-such-batch")).resolves.toBeUndefined();
     await expect(financeOperator.listPayoutLines()).resolves.toEqual([]);
@@ -2908,6 +2909,7 @@ describe("命令门面的角色收口", () => {
     expect(await financeOperator.previewPayout()).toEqual({
       lines: [{ workerId: "worker-1", payable: 10_000, recovered: 0, amount: 10_000, entryCount: 1 }],
       missingBankAccount: ["worker-2"],
+      fingerprint: expect.any(String),
     });
     const payout = await financeOperator.runPayout();
     const ledgerAfter = await repo.listLedgerEntries();
@@ -2946,6 +2948,7 @@ describe("命令门面的角色收口", () => {
     expect(await financeOperator.previewPayout()).toEqual({
       lines: [],
       missingBankAccount: ["worker-2"],
+      fingerprint: expect.any(String),
     });
   });
 
@@ -3397,6 +3400,7 @@ describe("命令门面的角色收口", () => {
     expect(await financeOperator.previewPayout()).toEqual({
       lines: [{ workerId: "worker-1", payable: 10_000, recovered: 0, amount: 10_000, entryCount: 1 }],
       missingBankAccount: [],
+      fingerprint: expect.any(String),
     });
 
     const payout = await financeOperator.runPayout();
@@ -3427,6 +3431,7 @@ describe("命令门面的角色收口", () => {
     expect(await financeOperator.previewPayout()).toEqual({
       lines: [],
       missingBankAccount: [],
+      fingerprint: expect.any(String),
     });
   });
 

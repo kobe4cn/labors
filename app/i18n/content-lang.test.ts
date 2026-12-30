@@ -5,7 +5,7 @@
 import { describe, expect, it } from "vitest";
 
 import { controlChars, nonAsciiLookalikes } from "../test/malicious-inputs";
-import { detectContentLang } from "./content-lang";
+import { detectContentLang, operatorTextContent } from "./content-lang";
 
 describe("detectContentLang", () => {
   it("纯中文 → zh-CN（界面语言是 en 也判 zh-CN）", () => {
@@ -89,4 +89,39 @@ describe("detectContentLang", () => {
       expect(detectContentLang(value, "zh-CN")).toBe("en");
     },
   );
+});
+
+// 运营写的文字（Ban 理由，#3533）拼成 LocalizedText：运营端不存语言，
+// 展示时推断；识别不出回落阅读者的界面语言（翻译层视为同语言、不调上游）。
+describe("operatorTextContent", () => {
+  it("中文理由 → lang zh-CN（阅读者界面语言是 en 也判 zh-CN）", () => {
+    expect(
+      operatorTextContent("多次接单后无故缺席，暂停接单。", "en"),
+    ).toEqual({ text: "多次接单后无故缺席，暂停接单。", lang: "zh-CN" });
+  });
+
+  it("英文理由 → lang en（阅读者界面语言是 zh-CN 也判 en）", () => {
+    expect(
+      operatorTextContent("Repeated no-shows after acceptance.", "zh-CN"),
+    ).toEqual({ text: "Repeated no-shows after acceptance.", lang: "en" });
+  });
+
+  it("识别不出语言（纯标点与数字）→ 回落 Worker 界面语言", () => {
+    expect(operatorTextContent("!!! 123", "zh-CN")).toEqual({
+      text: "!!! 123",
+      lang: "zh-CN",
+    });
+    expect(operatorTextContent("!!! 123", "en")).toEqual({
+      text: "!!! 123",
+      lang: "en",
+    });
+  });
+
+  it("空串 → 回落 Worker 界面语言", () => {
+    expect(operatorTextContent("", "zh-CN")).toEqual({
+      text: "",
+      lang: "zh-CN",
+    });
+    expect(operatorTextContent("", "en")).toEqual({ text: "", lang: "en" });
+  });
 });

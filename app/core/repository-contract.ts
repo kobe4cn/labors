@@ -11064,6 +11064,26 @@ export function repositoryContract(
         // 同键再占：去重
         expect(await repo.claimJobRefundedNotice(jobId)).toBeNull();
       });
+
+      it("Job 没有任何退款分录时返回 null 且不占位（#3513）", async () => {
+        const jobId = await paidJob(4, "pi_claim_no_refund");
+
+        // 没写过任何退款分录：没有键可占，返回 null。若实现改成
+        // 「没有退款分录时也插占位」或取非退款分录当键，这条会红
+        expect(await repo.claimJobRefundedNotice(jobId)).toBeNull();
+
+        // 种一条非退款形状的分录（平台收 Service Fee，出向账户不是
+        // REQUESTER:%）也不算：形状条件外，仍返回 null
+        await repo.appendLedgerEntry({
+          at: PUBLISHED_AT,
+          from: `SECURED:${jobId}`,
+          to: "FEE",
+          amount: 530,
+          jobId,
+          memo: "Service Fee",
+        } satisfies NewLedgerEntry);
+        expect(await repo.claimJobRefundedNotice(jobId)).toBeNull();
+      });
     });
 
     // #2343：Top-up 拆分路径（gateway_refund_parts）的作废与可作废退款

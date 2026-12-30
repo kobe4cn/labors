@@ -21,6 +21,7 @@ import { preconditionOf } from "../core/marketplace/shared";
 import { DEFAULT_TIER_RULES } from "../core/tier";
 import type { Assignment } from "../core/ports";
 import { InMemoryRepository } from "../core/fakes";
+import { RecordingTranslator } from "../core/fakes/translation";
 import {
   catchThrown,
   resetWorkerRouteState,
@@ -32,6 +33,7 @@ import {
   workerRouteMarketplaceModule,
   workerRouteRepositoryModule,
   workerRouteState,
+  workerRouteTranslationModule,
 } from "../test/worker-routes";
 import {
   IDENTITY_EXPIRED_ON,
@@ -54,6 +56,10 @@ import {
 vi.mock("../db/repository.server", () => workerRouteRepositoryModule());
 // #635：loader 读 Reliability 走 marketplace（getReliability）。
 vi.mock("../core/marketplace.server", () => workerRouteMarketplaceModule());
+// #3533：loader 给 Ban 理由调内容翻译（getServerContentTranslator）。
+vi.mock("../translate/translator.server", () =>
+  workerRouteTranslationModule(),
+);
 
 beforeEach(() => {
   resetWorkerRouteState();
@@ -1214,9 +1220,14 @@ async function acceptedAssignment(
 }
 
 /** loader 下发的 Ban 提示形状（#2009）：只有理由与到期（ISO 字符串或
- *  null），operatorId / bannedAt 不离开服务端。 */
+ *  null），operatorId / bannedAt 不离开服务端；#3533 起有译文才多
+ *  translatedReason（en 读中文理由）。 */
 type LoaderBan = {
-  ban: { reason: string; expiresAt: string | null } | null;
+  ban: {
+    reason: string;
+    expiresAt: string | null;
+    translatedReason?: string;
+  } | null;
 };
 
 describe("/worker/me：Ban 提示（#2009）", () => {
@@ -1224,13 +1235,13 @@ describe("/worker/me：Ban 提示（#2009）", () => {
   /** 有到期日的 Ban：到 T0 + 7 天，恰好推到到期时刻算已到期（≤ now）。 */
   const EXPIRES_AT = new Date(T0.getTime() + 7 * DAY_MS);
 
-  async function seedBan(expiresAt: Date | null) {
+  async function seedBan(expiresAt: Date | null, reason: string = REASON) {
     const repo = workerRouteState.repo!;
     await seedWorkerRouteUsers(repo);
     const ok = await repo.banWorker({
       workerId: "worker-1",
       operatorId: "operator-1",
-      reason: REASON,
+      reason,
       expiresAt,
       at: T0,
     });
@@ -1286,6 +1297,93 @@ describe("/worker/me：Ban 提示（#2009）", () => {
     expect(html.match(/id="ban"/g)).toHaveLength(1);
     expect(html).toContain(t("en", "worker.ban.untilLifted"));
     expect(html).toContain(REASON);
+  });
+
+  // #3533：理由按阅读者语言机翻。en 读中文理由：源语言按内容推断成
+  // zh-CN，调一次翻译，loader 下发 translatedReason；页面显示译文、
+  // 机翻标记与「Show original」展开区（原文仍在）。
+  it("中文理由、en 阅读者：loader 下发 translatedReason，页面显示译文、机翻标记与 Show original", async () => {
+    const translator = new RecordingTranslator();
+    workerRouteState.translation.translator = translator;
+    const reason = "多次接单后无故缺席";
+    const { loader, commitLogin, Page } = await loadMe();
+    await seedBan(EXPIRES_AT, reason);
+    const cookie = await commitLogin(new Request("http://x/"), "worker-1");
+
+    const result = (await loader(
+      meLoaderArgs({ Cookie: cookie }),
+    )) as LoaderBan;
+    // 整对象相等：没有 operatorId / bannedAt，译文是 RecordingTranslator
+    // 的假译文口径（[en] 原文）。
+    expect(result.ban).toEqual({
+      reason,
+      expiresAt: EXPIRES_AT.toISOString(),
+      translatedReason: `[en] ${reason}`,
+    });
+    expect(translator.calls).toEqual([{ text: reason, toLang: "en" }]);
+
+    const html = renderMe(Page, result);
+    expect(html.match(/id="ban"/g)).toHaveLength(1);
+    expect(html).toContain(`[en] ${reason}`);
+    expect(html).toContain(t("en", "common.translation.machineTranslated"));
+    expect(html).toContain(t("en", "common.translation.showOriginal"));
+    // 原文收进展开区，仍在页面里。
+    expect(html).toContain(reason);
+  });
+
+  it("中文理由、zh-CN 阅读者：同语言不翻译、不下发 translatedReason，页面显示原文、无机翻标记", async () => {
+    const translator = new RecordingTranslator();
+    workerRouteState.translation.translator = translator;
+    const reason = "多次接单后无故缺席";
+    const { loader, commitLogin, Page } = await loadMe();
+    await seedBan(EXPIRES_AT, reason);
+    await workerRouteState.repo!.updateUserLang("worker-1", "zh-CN");
+    const cookie = await commitLogin(new Request("http://x/"), "worker-1");
+
+    const result = (await loader(
+      meLoaderArgs({ Cookie: cookie }),
+    )) as LoaderBan;
+    expect(result.ban).toEqual({
+      reason,
+      expiresAt: EXPIRES_AT.toISOString(),
+    });
+    // 同语言连 Translator 都不调。
+    expect(translator.calls).toHaveLength(0);
+
+    const html = renderMe(Page, result);
+    expect(html).toContain(reason);
+    // 机翻标记 / 展开区在上一条用例里出现过，这里的否定断言不是空过。
+    expect(html).not.toContain(t("zh-CN", "common.translation.machineTranslated"));
+    expect(html).not.toContain(t("zh-CN", "common.translation.showOriginal"));
+  });
+
+  it("翻译上游失败：loader 照常返回，ban 不带 translatedReason，页面显示原文、无机翻标记，恰好记一行日志", async () => {
+    const err = vi.spyOn(console, "error").mockImplementation(() => {});
+    workerRouteState.translation.translator = {
+      translate: async () => {
+        throw new Error("boom");
+      },
+    };
+    const reason = "多次接单后无故缺席";
+    const { loader, commitLogin, Page } = await loadMe();
+    await seedBan(EXPIRES_AT, reason);
+    const cookie = await commitLogin(new Request("http://x/"), "worker-1");
+
+    // translateContent 把失败收口成 undefined，loader 不往外抛。
+    const result = (await loader(
+      meLoaderArgs({ Cookie: cookie }),
+    )) as LoaderBan;
+    expect(result.ban).toEqual({
+      reason,
+      expiresAt: EXPIRES_AT.toISOString(),
+    });
+
+    const html = renderMe(Page, result);
+    expect(html).toContain(reason);
+    expect(html).not.toContain(t("en", "common.translation.machineTranslated"));
+    // 一次翻译失败恰好记一行 console.error，文案固定、不带正文（#1361）。
+    expect(err.mock.calls).toEqual([["内容翻译失败，显示原文（Error）"]]);
+    err.mockRestore();
   });
 
   it("unbanWorker 后：ban 为 null，页面不再出现 id=\"ban\"", async () => {

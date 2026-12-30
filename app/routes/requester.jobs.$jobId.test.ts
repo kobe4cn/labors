@@ -10507,8 +10507,13 @@ describe("/requester/jobs/:jobId action：改价（#394）", () => {
     };
 
     expect(result.init.status).toBe(409);
-    expect(result.data.conflict).toBe(true);
-    expect(result.data.intent).toBe("changePrice");
+    // 状态真的变了（已被抢）：reason 是 phase（#3435），不带当前价，
+    // 页面仍用原来的通用 editConflict 文案（渲染测试另断言）。
+    expect(result.data).toEqual({
+      conflict: true,
+      intent: "changePrice",
+      reason: "phase",
+    });
     expect(JSON.stringify(result)).not.toContain("cannot");
     expect((await workerRouteState.repo!.getJob(job.id))!.price).toBe(12000);
     expect(topUpIntentCount()).toBe(0);
@@ -10590,8 +10595,14 @@ describe("/requester/jobs/:jobId action：改价（#394）", () => {
       };
 
       expect(result.init.status).toBe(409);
-      expect(result.data.conflict).toBe(true);
-      expect(result.data.intent).toBe("changePrice");
+      // 状态仍是 open、价格被并发方改走（PCH-018）：reason 是 price，
+      // 带服务端重读的当前价 10000（#3435）。
+      expect(result.data).toEqual({
+        conflict: true,
+        intent: "changePrice",
+        reason: "price",
+        currentPrice: 10000,
+      });
       expect(JSON.stringify(result)).not.toContain("no longer open");
     } finally {
       repo.transitionOpenJobWithEntries = original;
@@ -10652,8 +10663,14 @@ describe("/requester/jobs/:jobId action：改价（#394）", () => {
       };
 
       expect(result.init.status).toBe(409);
-      expect(result.data.conflict).toBe(true);
-      expect(result.data.intent).toBe("changePrice");
+      // Core 抛 JobPriceChangedError（#3201）：reason 是 price，当前价
+      // 用错误上的 recordedPrice（Core 重读到的 6000，#3435）。
+      expect(result.data).toEqual({
+        conflict: true,
+        intent: "changePrice",
+        reason: "price",
+        currentPrice: 6000,
+      });
       // 不回显 Core 的英文 message（「… cents, now …」）。
       expect(JSON.stringify(result)).not.toContain("cents, now");
     } finally {
@@ -10693,8 +10710,14 @@ describe("/requester/jobs/:jobId action：改价（#394）", () => {
     };
 
     expect(result.init.status).toBe(409);
-    expect(result.data.conflict).toBe(true);
-    expect(result.data.intent).toBe("changePrice");
+    // 并发改价在提交前已生效（#3201）：reason 是 price，当前价是 action
+    // 自己读到的 6000（#3435）。
+    expect(result.data).toEqual({
+      conflict: true,
+      intent: "changePrice",
+      reason: "price",
+      currentPrice: 6000,
+    });
     expect((await workerRouteState.repo!.getJob(job.id))!.price).toBe(6000);
     expect(topUpIntentCount()).toBe(0);
     expect(await pendingPriceChangeTopUp(job.id)).toBeUndefined();

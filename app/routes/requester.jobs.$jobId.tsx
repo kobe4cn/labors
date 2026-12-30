@@ -1773,6 +1773,29 @@ function editConflictData(
   return data({ conflict: true, intent }, { status: 409 });
 }
 
+/** 改价撞上并发改动的 409（#3435，写法照 #3388 的 cancelStaleData）：
+ * reason=price 是状态没变、只有价格被并发请求改走（页面用价格专用文案，
+ * 带服务端重读的当前价，分——只下发分、组件按阅读者语言格式化，同
+ * topUpErrorAlertText）；reason=phase 是状态真的变了（已被抢、已取消
+ * 等），不带价，页面仍用原来的通用 editConflict 文案。都不回显 Core
+ * 的英文 message。 */
+function changePriceStaleData(
+  reason: "price" | "phase",
+  currentPriceCents?: number,
+) {
+  return data(
+    currentPriceCents === undefined
+      ? { conflict: true, intent: "changePrice" as const, reason }
+      : {
+          conflict: true,
+          intent: "changePrice" as const,
+          reason,
+          currentPrice: currentPriceCents,
+        },
+    { status: 409 },
+  );
+}
+
 /** No-show 卡片的延长重新放出数据（#2706）：门槛满足时不下发（卡片
  *  只给 #2660 的「重新放出」按钮，不再给输入框——#2706 的
  *  sandcastle:decided 选 A）；可以延长时 kind extend，带「延长到 X
@@ -2107,7 +2130,9 @@ export async function action({ request, params }: Route.ActionArgs) {
     // 与价格都不动）；两边一致时也把 expectedPrice 透传给 Core，挡住
     // action 读价之后、Core 重读之前的窄窗口。
     if (expectedPrice !== undefined && expectedPrice !== job.price) {
-      return editConflictData("changePrice");
+      // 并发改价在提交前已生效（#3201）：状态没变、价格变了，用价格
+      // 专用 409 下发当前价（action 自己读到的 job.price，#3435）。
+      return changePriceStaleData("price", job.price);
     }
     // 新价是不可信输入：先过 parsePrice（与发布页同一判定、同一上限），
     // 字段错误 400 在扣款、记账之前返回，不动任何数据（#394 验收标准 2）。
@@ -2184,7 +2209,9 @@ export async function action({ request, params }: Route.ActionArgs) {
       // 放在重读核对之前：action 自己读到的价格与 expected 一致时，
       // 重读结果也一致，靠重读会落到下面的原样抛出变 500。
       if (isJobPriceChangedError(error)) {
-        return editConflictData("changePrice");
+        // Core 重读到的价格与确认价不同（#3201）：状态没变、价格变了，
+        // 当前价用错误上的 recordedPrice（Core 重读到的价，#3435）。
+        return changePriceStaleData("price", error.recordedPrice);
       }
       // 先按状态码回表单字段错误（#1038 决定 B、#867）：未授权 Member
       // 以 Organization 名义加价 403、已授权 Member 超本人上限 400——
@@ -2205,16 +2232,17 @@ export async function action({ request, params }: Route.ActionArgs) {
           return priceErrorData("paymentLimitExceeded", priceValue, 400);
         }
       }
-      // 同 accept 的写法：Core 抛普通 Error，重读 Job 状态已不是 open →
-      // 409 + 字典文案（不回显 Core 的英文 message）；仍 open → 原样抛。
-      // 价格已变（并发降价落败，PCH-018）也一样 409：确认块按提交前
-      // 读到的价格算，页面重读后再确认（#784 审查口径）。
+      // 同 accept 的写法：Core 抛普通 Error，重读 Job 区分落败原因
+      //（#3435）：状态已不是 open → reason=phase（通用文案）；仍 open
+      // 但价格已变（并发降价落败，PCH-018）→ reason=price + 当前价。
+      // 两种都 409：确认块按提交前读到的价格算，页面重读后再确认
+      //（#784 审查口径）。仍 open 且价格没变 → 原样抛。
       const latest = await repo.getJob(job.id);
-      if (
-        latest !== undefined &&
-        (latest.status !== "open" || latest.price !== job.price)
-      ) {
-        return editConflictData("changePrice");
+      if (latest !== undefined && latest.status !== "open") {
+        return changePriceStaleData("phase");
+      }
+      if (latest !== undefined && latest.price !== job.price) {
+        return changePriceStaleData("price", latest.price);
       }
       throw error;
     }
@@ -3670,6 +3698,22 @@ export default function RequesterJobDetailPage() {
         staleReason === "price"
           ? t(lang, "requester.jobDetail.cancelJob.priceStale")
           : t(lang, "requester.jobDetail.cancelJob.stale");
+    } else if (actionData.intent === "changePrice") {
+      // 改价落败且价格被并发改动（#3435）：价格专用文案，带服务端重读
+      // 的当前价。reason / currentPrice 按键运行时读（useActionData 的
+      // 合并类型排不出它们，同上面的 cancelStale）；reason=phase（状态
+      // 真的变了）仍落到通用的 editConflict。
+      const staleReason: unknown =
+        "reason" in actionData ? actionData.reason : undefined;
+      const currentPrice: unknown =
+        "currentPrice" in actionData ? actionData.currentPrice : undefined;
+      conflictText =
+        staleReason === "price" && typeof currentPrice === "number"
+          ? fillTemplate(
+              t(lang, "requester.jobDetail.changePrice.priceStale"),
+              { price: formatNzd(currentPrice, lang) },
+            )
+          : t(lang, "requester.jobDetail.editConflict");
     } else if (actionData.intent === "escalate") {
       conflictText = t(lang, "requester.jobDetail.dispute.escalateConflict");
     } else if (actionData.intent === "reject") {
@@ -3705,6 +3749,21 @@ export default function RequesterJobDetailPage() {
       conflictText = t(lang, "requester.jobDetail.editConflict");
     }
   }
+
+  // 改价 / 取消的 409 文案显示位置（#3435）：「改价或取消」卡片正在渲染
+  //（canEdit || canCancel）且冲突的 intent 属于改价 / 取消时，红字放进
+  // 卡片内、按钮附近，离表单近、手机上看得到；409 会强制重读 loader，
+  // 状态已被别处推进、卡片消失（已取消、evidenceSubmitted 之后）时卡片
+  // 外的回退仍要显示（PR #370 review 的原始动机）。同一条提示只出现一处。
+  const conflictInManageCard =
+    conflictText !== undefined &&
+    (canEdit || canCancel) &&
+    actionData !== undefined &&
+    "conflict" in actionData &&
+    "intent" in actionData &&
+    (actionData.intent === "changePrice" ||
+      actionData.intent === "cancel" ||
+      actionData.intent === "cancelStale");
 
   // 结案的裁决文案（#824）：三种结果各一条；带金额的两条用前后缀键拼
   //（t 不支持插值，写法同验收的 payPrefix）。不用嵌套三元，先算好。
@@ -4576,6 +4635,14 @@ export default function RequesterJobDetailPage() {
               </div>
             )}
           </div>
+          {/* 改价 / 取消的 409 文案（#3435）：卡片正在渲染时放在按钮
+              附近——页面最底部的红字离表单太远，手机上看不到。卡片不
+              渲染时回落到页面底部（见下方 conflictInManageCard）。 */}
+          {conflictInManageCard && (
+            <p role="alert" className="mt-3 text-sm text-destructive">
+              {conflictText}
+            </p>
+          )}
           {/* 涉及资金的确认（MASTER.md 第 7 节）：正文写明金额；POST 用
               useSubmit 提交到本路由（action "."，同验收的理由）。 */}
           {canCancel && (
@@ -5119,16 +5186,22 @@ export default function RequesterJobDetailPage() {
       {/* 409 的冲突文案放在操作区外：409 时会强制重读 loader，状态已被别处
           推进，验收 / 评分区随之消失，文案放在里面就看不到了（PR #370
           review）。accept 的 409 不带 intent（acceptance.conflict），改价 /
-          取消 / 评分的各带自己的 intent（conflictText 上面先算好）。
+          取消 / 评分的各带自己的 intent（conflictText 上面先算好）。#3435
+          起改价 / 取消的文案在「改价或取消」卡片正在渲染时改放卡片内
+         （见 conflictInManageCard），这里只留卡片消失时的回退，同一条提示
+          不出现两次。
           capExceeded 平时在待批准卡片内显示；卡片不渲染时（#2162，重读后
-          Variation 过期或已变 rejected）回落到这里。 */}
+          Variation 过期或已变 rejected）回落到这里。conflict 与
+          variationRejected 不会同时出现在一个 actionData 里（一次 action
+          只返回一种形状），卡片内显示时不会把 capExceeded 挤掉。 */}
       {(conflictText !== undefined ||
         (capExceededText !== undefined &&
-          !(variationActionable && variation !== null))) && (
-        <p role="alert" className="text-sm text-destructive">
-          {conflictText ?? capExceededText}
-        </p>
-      )}
+          !(variationActionable && variation !== null))) &&
+        !conflictInManageCard && (
+          <p role="alert" className="text-sm text-destructive">
+            {conflictText ?? capExceededText}
+          </p>
+        )}
       {/* 裁决状态卡（#824）：三种要显示的状态（等待裁决 / 已要求返工 /
           已结案）之外不渲染——reworkSubmitted 时操作在下方验收区（确认
           / 交 Operator 终裁）。结案（resolved）后 Assignment 仍停在

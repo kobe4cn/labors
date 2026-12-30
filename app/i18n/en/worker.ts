@@ -15,11 +15,12 @@ export default {
     "Your service area and Category decide which jobs you can see. Add them in your profile first.",
   "worker.jobs.profileIncomplete.link": "Complete your profile",
   // 被 Ban 的暂停接单提示（#2009）：「我的」页与接单列表（#2010）共用
-  // WorkerBanNotice。理由是 Operator 写的原文，按纯文本渲染。
+  // WorkerBanNotice。理由是 Operator 写的原文，经 TranslatedText 纯文本
+  // 渲染（#3533），所以这里只剩标签文字、不带 {reason} 占位符。
   "worker.ban.title": "Paused from grabbing new jobs",
   "worker.ban.until": "Until {date} (inclusive)",
   "worker.ban.untilLifted": "Until the platform lifts it",
-  "worker.ban.reason": "Reason: {reason}",
+  "worker.ban.reason": "Reason:",
   "worker.ban.body":
     "You can still sign in, finish the Assignments you already have, and view your earnings.",
   // 受限横幅的共用标题（#2815 X9）：Jobs 列表顶部的各条抢单受限——

@@ -586,6 +586,11 @@ export default {
   // its own copy, distinct from stale.
   "requester.jobDetail.cancelJob.priceStale":
     "The price has changed, so the cancellation amounts may be different. Check the updated amounts and confirm again.",
+  // Price-change losing on the change-price side (#3435): the status didn't
+  // change, only the price did — name the current price so the requester can
+  // re-check before changing again. {price} is formatted by the page.
+  "requester.jobDetail.changePrice.priceStale":
+    "The price was just changed to {price}. Please check it before changing again.",
   "requester.jobDetail.editConflict":
     "This job's status has changed, so it can't be changed or cancelled here. Refresh to see the latest status.",
   // 待批准 / 已回应的 Variation 区（#602）：追加金额与追加 Service Fee
