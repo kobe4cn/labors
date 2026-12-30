@@ -1,0 +1,2 @@
+CREATE INDEX "assignments_status_seq_idx" ON "assignments" USING btree ("status","seq");--> statement-breakpoint
+CREATE INDEX "assignments_accepted_at_idx" ON "assignments" USING btree ("accepted_at") WHERE accepted_at IS NOT NULL;
