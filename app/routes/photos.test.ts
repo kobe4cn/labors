@@ -2973,7 +2973,7 @@ describe("/photos/:ref loader：质保期 Dispute 说明照片", () => {
     },
   );
 
-  it("每次请求的查库次数固定：会话 1 次 + 引用扫描 1 次 + 验收 Dispute、质保期 Dispute 按 ref 各查 1 次，Dispute 命中再查 1 次 Assignment；组织单成员判断再加 1 次（#1979）；不放行再查返修照片（#2924）与 Job 照片（#2266）各 1 次", async () => {
+  it("每次请求的查库次数固定：会话 1 次 + 按 ref 反查 Assignment 1 次（#3543）+ 验收 Dispute、质保期 Dispute 按 ref 各查 1 次，Dispute 命中再查 1 次 Assignment；组织单成员判断再加 1 次（#1979）；不放行再查返修照片（#2924）与 Job 照片（#2266）各 1 次", async () => {
     stubS3Env();
     // 造数前换上计数代理：loader 经 mock 的 getServerRepository 拿到的
     // 就是它（state.repo 已是 proxy，包着同一个实例）。
@@ -3005,9 +3005,9 @@ describe("/photos/:ref loader：质保期 Dispute 说明照片", () => {
       "org-x": await routes.commitLogin(new Request("http://x/"), "org-x"),
     };
 
-    // 个人单：任何查看者都是 getUser + listAssignments + getAssignment
-    // 各 1 次——canViewAssignmentNow 同步放行（当事人 / Operator），
-    // 或者 requesterId 是用户 id、不查成员关系（非当事人）。
+    // 个人单：任何查看者都是 getUser + findAssignmentByPhotoRef +
+    // getAssignment 各 1 次——canViewAssignmentNow 同步放行（当事人 /
+    // Operator），或者 requesterId 是用户 id、不查成员关系（非当事人）。
     // 组织单：Member 与非成员都多一次 getOrganizationMember（实时查，
     // ADR 0007，不缓存）。
     const views = [
@@ -3018,7 +3018,7 @@ describe("/photos/:ref loader：质保期 Dispute 说明照片", () => {
         status: 200,
         disputeCalls: { findByPhotoRef: 1 },
         warrantyCalls: { findDisputeByPhotoRef: 1 },
-        calls: { getUser: 1, listAssignments: 1, getAssignment: 1 },
+        calls: { getUser: 1, findAssignmentByPhotoRef: 1, getAssignment: 1 },
       },
       {
         label: "本单 Requester 读个人单",
@@ -3027,7 +3027,7 @@ describe("/photos/:ref loader：质保期 Dispute 说明照片", () => {
         status: 200,
         disputeCalls: { findByPhotoRef: 1 },
         warrantyCalls: { findDisputeByPhotoRef: 1 },
-        calls: { getUser: 1, listAssignments: 1, getAssignment: 1 },
+        calls: { getUser: 1, findAssignmentByPhotoRef: 1, getAssignment: 1 },
       },
       {
         label: "Operator 读个人单",
@@ -3036,7 +3036,7 @@ describe("/photos/:ref loader：质保期 Dispute 说明照片", () => {
         status: 200,
         disputeCalls: { findByPhotoRef: 1 },
         warrantyCalls: { findDisputeByPhotoRef: 1 },
-        calls: { getUser: 1, listAssignments: 1, getAssignment: 1 },
+        calls: { getUser: 1, findAssignmentByPhotoRef: 1, getAssignment: 1 },
       },
       {
         label: "别的 Worker 读个人单",
@@ -3048,7 +3048,7 @@ describe("/photos/:ref loader：质保期 Dispute 说明照片", () => {
         warrantyCalls: { findDisputeByPhotoRef: 1, findClaimByRepairPhotoRef: 1 },
         calls: {
           getUser: 1,
-          listAssignments: 1,
+          findAssignmentByPhotoRef: 1,
           getAssignment: 1,
           findJobIdByPhotoRef: 1,
         },
@@ -3062,7 +3062,7 @@ describe("/photos/:ref loader：质保期 Dispute 说明照片", () => {
         warrantyCalls: { findDisputeByPhotoRef: 1 },
         calls: {
           getUser: 1,
-          listAssignments: 1,
+          findAssignmentByPhotoRef: 1,
           getAssignment: 1,
           getOrganizationMember: 1,
         },
@@ -3076,7 +3076,7 @@ describe("/photos/:ref loader：质保期 Dispute 说明照片", () => {
         warrantyCalls: { findDisputeByPhotoRef: 1, findClaimByRepairPhotoRef: 1 },
         calls: {
           getUser: 1,
-          listAssignments: 1,
+          findAssignmentByPhotoRef: 1,
           getAssignment: 1,
           getOrganizationMember: 1,
           findJobIdByPhotoRef: 1,
@@ -3310,7 +3310,7 @@ describe("/photos/:ref loader：质保期 Dispute 说明照片", () => {
       expect((caught as Response).headers.get("Location")).toMatch(/^\/login/);
     });
 
-    it("返修照片命中时查库次数固定：会话 1 次 + 引用扫描 1 次 + 两个 Dispute、返修 Claim 按 ref 各查 1 次；不再查 Assignment（claim 自带当事人）", async () => {
+    it("返修照片命中时查库次数固定：会话 1 次 + 按 ref 反查 Assignment 1 次（#3543）+ 两个 Dispute、返修 Claim 按 ref 各查 1 次；不再查 Assignment（claim 自带当事人）", async () => {
       stubS3Env();
       const counting = countingProxy(state.repo!);
       state.repo = counting.proxy;
@@ -3333,7 +3333,7 @@ describe("/photos/:ref loader：质保期 Dispute 说明照片", () => {
       disputeCounting.reset();
       warrantyCounting.reset();
       expect((await routes.loader(loadPhoto(ref, cookie))).status).toBe(200);
-      expect(counting.calls).toEqual({ getUser: 1, listAssignments: 1 });
+      expect(counting.calls).toEqual({ getUser: 1, findAssignmentByPhotoRef: 1 });
       expect(disputeCounting.calls).toEqual({ findByPhotoRef: 1 });
       expect(warrantyCounting.calls).toEqual({
         findDisputeByPhotoRef: 1,
@@ -3491,7 +3491,7 @@ describe("/photos/:ref loader：Job 发布照片（#2266）", () => {
     expect((caught as Response).headers.get("Location")).toMatch(/^\/login/);
   });
 
-  it("Job 照片命中时查库次数固定：会话 + 引用扫描 + 两个 Dispute、返修照片按 ref 各 1 次 + 按 ref 查 Job 照片 1 次 + getJob 1 次；组织单 Member 再加 1 次成员判断", async () => {
+  it("Job 照片命中时查库次数固定：会话 + 按 ref 反查 Assignment 1 次（#3543）+ 两个 Dispute、返修照片按 ref 各 1 次 + 按 ref 查 Job 照片 1 次 + getJob 1 次；组织单 Member 再加 1 次成员判断", async () => {
     stubS3Env();
     const counting = countingProxy(state.repo!);
     state.repo = counting.proxy;
@@ -3514,7 +3514,7 @@ describe("/photos/:ref loader：Job 发布照片（#2266）", () => {
 
     const base = {
       getUser: 1,
-      listAssignments: 1,
+      findAssignmentByPhotoRef: 1,
       findJobIdByPhotoRef: 1,
       getJob: 1,
     };
@@ -3760,7 +3760,7 @@ describe("/photos/:ref loader：Job 照片 × Worker 放行（#2267）", () => {
     expect(getSpy).not.toHaveBeenCalled();
   });
 
-  it("Worker 读 open Job 照片的查库次数固定：会话 + 引用扫描 + 两个 Dispute、返修照片按 ref 各 1 次 + 按 ref 查照片 1 次 + getJob 1 次 + 资料 / 标记 / 阶段各 1 次；listOpenJobs 0 次", async () => {
+  it("Worker 读 open Job 照片的查库次数固定：会话 + 按 ref 反查 Assignment 1 次（#3543）+ 两个 Dispute、返修照片按 ref 各 1 次 + 按 ref 查照片 1 次 + getJob 1 次 + 本单 Assignment 按 Job 懒查 1 次 + 资料 / 标记 / 阶段各 1 次；listOpenJobs 0 次", async () => {
     stubS3Env();
     const counting = countingProxy(state.repo!);
     state.repo = counting.proxy;
@@ -3782,12 +3782,14 @@ describe("/photos/:ref loader：Job 照片 × Worker 放行（#2267）", () => {
     warrantyCounting.reset();
     expect((await routes.loader(loadPhoto(ref, cookie))).status).toBe(200);
     // toEqual 锁死键集合：出现 listOpenJobs（visibleOpenJobsForWorker
-    // 的全表入口）或任何多余的库查都会变红。
+    // 的全表入口）、listAssignments（#3543 去掉的整表读取）或任何多余
+    // 的库查都会变红。
     expect(counting.calls).toEqual({
       getUser: 1,
-      listAssignments: 1,
+      findAssignmentByPhotoRef: 1,
       findJobIdByPhotoRef: 1,
       getJob: 1,
+      listAssignmentsForJobs: 1,
       getWorkerProfile: 1,
       getRequesterMark: 1,
       getJobOpenPhase: 1,
@@ -3797,6 +3799,128 @@ describe("/photos/:ref loader：Job 照片 × Worker 放行（#2267）", () => {
       findDisputeByPhotoRef: 1,
       findClaimByRepairPhotoRef: 1,
     });
+  });
+
+  // #3543：加 100 条别的 Job / 别的工人的 Assignment，三条放行路径的
+  // 查库调用表一条不多——引用按 ref 反查只回一行，本单 Assignment
+  //（Job 照片分支）/ 该 Worker 的 Assignment（自拍分支）走到该分支
+  // 才懒查，别人的行不进来；listAssignments（#3543 去掉的整表读取）
+  // 全程 0 次。
+  it("加 100 条别的 Job / 别的工人的 Assignment，三条放行路径的查库调用表不变；listAssignments 全程 0 次（#3543）", async () => {
+    stubS3Env();
+    const counting = countingProxy(state.repo!);
+    state.repo = counting.proxy;
+    const disputeCounting = countingProxy(
+      new InMemoryDisputeStore(counting.proxy),
+    );
+    state.disputeStore = disputeCounting.proxy;
+    const warrantyCounting = countingProxy(
+      new InMemoryWarrantyClaimStore(counting.proxy),
+    );
+    state.warrantyClaimStore = warrantyCounting.proxy;
+    routes = await loadRoutes();
+    await saveWorkerProfileFixture(state.repo!, "worker-1");
+
+    // 路径 1：Assignment 照片——worker-1 读自己 Check-in 引用的照片
+    //（命中后同步放行，不走 Dispute / Job 照片分支）。ref 用真字节：
+    // 授权过了还要从存储读，没传过的 ref 会 404。
+    const checkInRef = await routes
+      .getServerPhotoStore()
+      .put(PNG_BYTES, "image/png");
+    await seedAssignment({ before: checkInRef });
+    // 路径 2：Job 照片——Service Area 内的 Worker 读 open Job 的发布
+    // 照片（无 Assignment，走抢单列表口径）。
+    const { ref: jobPhotoRef } = await seedVisibleJobPhoto("requester-1");
+    // 路径 3：自拍——Requester 读当前头像；worker-1 × requester-1 的
+    // 在岗单（上面那条 Check-in 单）在自拍窗口内放行。
+    const selfieRef = await routes
+      .getServerPhotoStore()
+      .put(PNG_BYTES, "image/png");
+    const identity = routes.getServerIdentityVerificationStore();
+    const submittedIdentity = await identity.submit({
+      id: "iv-counting",
+      workerId: "worker-1",
+      documentType: "nz_driver_licence",
+      expiresOn: "2030-01-01",
+      idPhotoRef: randomUUID(),
+      selfieRef,
+      submittedAt: NOW,
+    });
+    if (!submittedIdentity.ok) {
+      throw new Error("identity submit failed");
+    }
+    const reviewedIdentity = await identity.review("iv-counting", {
+      verified: true,
+      reviewerId: "operator-general",
+      at: NOW,
+      legalNameEnc: LEGAL_NAME_ENC,
+      idNumberEnc: ID_NUMBER_ENC,
+    });
+    if (!reviewedIdentity.ok) {
+      throw new Error("identity review failed");
+    }
+
+    const cookies = {
+      "worker-1": await routes.commitLogin(new Request("http://x/"), "worker-1"),
+      "requester-1": await routes.commitLogin(
+        new Request("http://x/"),
+        "requester-1",
+      ),
+    };
+
+    /** 三条路径各跑一次 loader，回各自的查库调用表。 */
+    const snapshot = async () => {
+      const tables: Array<Record<string, number>> = [];
+      for (const [ref, cookie] of [
+        [checkInRef, cookies["worker-1"]],
+        [jobPhotoRef, cookies["worker-1"]],
+        [selfieRef, cookies["requester-1"]],
+      ] as const) {
+        counting.reset();
+        disputeCounting.reset();
+        warrantyCounting.reset();
+        // 放行路径不该 404：用 catchStatus 包一层，失败时用例名带上 ref
+        //（catchStatus 对未抛错的 200 返回 undefined）。
+        expect(
+          await catchStatus(routes!, ref, cookie),
+          `ref ${ref}`,
+        ).toBeUndefined();
+        // toEqual 已在下面锁死键集合；这里先把议题点名的 listAssignments
+        // 写成显式断言：每条路径都是 0 次。
+        expect(counting.calls.listAssignments).toBeUndefined();
+        tables.push({ ...counting.calls });
+      }
+      return tables;
+    };
+
+    const before = await snapshot();
+
+    // 加 100 条别的 Job / 别的工人的 Assignment（别的工人各抢一条新
+    // Job）：任何一条路径的调用表都不得变化。
+    for (let n = 0; n < 100; n += 1) {
+      const job = await state.repo!.saveJob({
+        requesterId: "requester-1",
+        title: `别人的 Job ${n}`,
+        description: { text: "d", lang: "en" },
+        price: 10_000,
+        timeWindow: {
+          start: new Date("2027-02-08T20:00:00Z"),
+          end: new Date("2027-02-08T22:00:00Z"),
+        },
+        status: "open",
+        publishedAt: NOW,
+      });
+      const claimed = await state.repo!.claimJob(
+        job.id,
+        `worker-extra-${n}`,
+        NOW,
+      );
+      if (claimed === undefined) {
+        throw new Error(`claim ${n} failed`);
+      }
+    }
+
+    expect(await snapshot()).toEqual(before);
   });
 });
 

@@ -2949,6 +2949,207 @@ export function repositoryContract(
       ).toEqual([grabbed]);
     });
 
+    // #3543：photos 路由改走的按 ref 反查（推翻 #236 的代拍板「不加
+    // 端口、全表扫描就够」）：匹配五处引用、只回一行。ref 必须是 36
+    // 位小写 UUID（与路由同一份 isValidPhotoRef），非 UUID 的串（如
+    // 本文件其他用例里的 "photo-1"）按查无处理。
+    it("findAssignmentByPhotoRef 五处引用各自命中；多条命中取 seq 最小的一条；不命中返回 undefined（#3543）", async () => {
+      const refBefore = "3f2504e0-4f89-11d3-9a0c-0305e82c3301";
+      const refBefores = "3f2504e0-4f89-11d3-9a0c-0305e82c3302";
+      const refEvidence = "3f2504e0-4f89-11d3-9a0c-0305e82c3303";
+      const refRejection = "3f2504e0-4f89-11d3-9a0c-0305e82c3304";
+      const refRejectionEvidence = "3f2504e0-4f89-11d3-9a0c-0305e82c3305";
+
+      // 五个工人的单各引一处（五个工人互不挡时间窗），写入顺序即 seq
+      // 升序；每条用 transitionAssignment 推到带照片引用的状态。
+      const beforeJob = await repo.saveJob(newJob(1));
+      const before = await claimOrFail(repo, beforeJob.id, "worker-1");
+      const checkedInBefore: Assignment = {
+        ...before,
+        status: "checkedIn",
+        checkedInAt: new Date("2026-01-05T09:05:00.000Z"),
+        beforePhotoRef: refBefore,
+      };
+      expect(
+        await repo.transitionAssignment(
+          checkedInBefore,
+          preWithoutVariations("grabbed", 0),
+        ),
+      ).toEqual(checkedInBefore);
+
+      const beforesJob = await repo.saveJob(newJob(2));
+      const befores = await claimOrFail(repo, beforesJob.id, "worker-2");
+      const checkedInBefores: Assignment = {
+        ...befores,
+        status: "checkedIn",
+        checkedInAt: new Date("2026-01-05T09:06:00.000Z"),
+        beforePhotoRefs: ["photo-before-2", refBefores],
+      };
+      expect(
+        await repo.transitionAssignment(
+          checkedInBefores,
+          preWithoutVariations("grabbed", 0),
+        ),
+      ).toEqual(checkedInBefores);
+
+      const evidenceJob = await repo.saveJob(newJob(3));
+      const evidenceClaim = await claimOrFail(repo, evidenceJob.id, "worker-3");
+      const submittedEvidence: Assignment = {
+        ...evidenceClaim,
+        status: "evidenceSubmitted",
+        evidence: {
+          photoRefs: ["photo-1", refEvidence],
+          note: { text: "all done", lang: "en" },
+          submittedAt: new Date("2026-01-05T11:40:00.000Z"),
+        },
+      };
+      expect(
+        await repo.transitionAssignment(
+          submittedEvidence,
+          preWithoutVariations("grabbed", 0),
+        ),
+      ).toEqual(submittedEvidence);
+
+      const rejectionJob = await repo.saveJob(newJob(4));
+      const rejectionClaim = await claimOrFail(repo, rejectionJob.id, "worker-4");
+      const submittedForRejection: Assignment = {
+        ...rejectionClaim,
+        status: "evidenceSubmitted",
+        evidence: {
+          photoRefs: ["photo-1"],
+          note: { text: "all done", lang: "en" },
+          submittedAt: new Date("2026-01-05T11:40:00.000Z"),
+        },
+      };
+      expect(
+        await repo.transitionAssignment(
+          submittedForRejection,
+          preWithoutVariations("grabbed", 0),
+        ),
+      ).toEqual(submittedForRejection);
+      const rejectedWithRefs: Assignment = {
+        ...submittedForRejection,
+        status: "rejected",
+        rejections: [
+          {
+            reason: { text: "Not clean enough", lang: "en" },
+            photoRefs: [refRejection],
+            rejectedAt: new Date("2026-01-05T12:05:00.000Z"),
+          },
+        ],
+      };
+      expect(
+        await repo.transitionAssignment(
+          rejectedWithRefs,
+          preWithoutVariations("evidenceSubmitted", 0),
+        ),
+      ).toEqual(rejectedWithRefs);
+
+      const rejectionEvidenceJob = await repo.saveJob(newJob(5));
+      const rejectionEvidenceClaim = await claimOrFail(
+        repo,
+        rejectionEvidenceJob.id,
+        "worker-5",
+      );
+      const submittedForRejectionEvidence: Assignment = {
+        ...rejectionEvidenceClaim,
+        status: "evidenceSubmitted",
+        evidence: {
+          photoRefs: ["photo-1"],
+          note: { text: "all done", lang: "en" },
+          submittedAt: new Date("2026-01-05T11:40:00.000Z"),
+        },
+      };
+      expect(
+        await repo.transitionAssignment(
+          submittedForRejectionEvidence,
+          preWithoutVariations("grabbed", 0),
+        ),
+      ).toEqual(submittedForRejectionEvidence);
+      const rejectedWithEvidenceRefs: Assignment = {
+        ...submittedForRejectionEvidence,
+        status: "rejected",
+        rejections: [
+          {
+            reason: { text: "Not clean enough", lang: "en" },
+            photoRefs: [],
+            rejectedAt: new Date("2026-01-05T12:05:00.000Z"),
+            // 打回时快照的完工照片 ref（#321）：旧数据的这一键可能没有，
+            // 只有 photoRefs: [] 的打回记录不能因为同键缺失而误命中。
+            evidencePhotoRefs: [refRejectionEvidence],
+            evidenceSubmittedAt: new Date("2026-01-05T11:40:00.000Z"),
+          },
+        ],
+      };
+      expect(
+        await repo.transitionAssignment(
+          rejectedWithEvidenceRefs,
+          preWithoutVariations("evidenceSubmitted", 0),
+        ),
+      ).toEqual(rejectedWithEvidenceRefs);
+
+      // 五处引用各自反查到自己的那一条，整行原样读回。
+      expect(await repo.findAssignmentByPhotoRef(refBefore)).toEqual(
+        checkedInBefore,
+      );
+      expect(await repo.findAssignmentByPhotoRef(refBefores)).toEqual(
+        checkedInBefores,
+      );
+      expect(await repo.findAssignmentByPhotoRef(refEvidence)).toEqual(
+        submittedEvidence,
+      );
+      expect(await repo.findAssignmentByPhotoRef(refRejection)).toEqual(
+        rejectedWithRefs,
+      );
+      expect(await repo.findAssignmentByPhotoRef(refRejectionEvidence)).toEqual(
+        rejectedWithEvidenceRefs,
+      );
+
+      // 多条命中取 seq 最小的一条：再写一条引用同 ref 的更晚的单，
+      // 反查仍回第一条（与调用方原来的 .find 写入顺序一致）。
+      const againJob = await repo.saveJob(newJob(6));
+      const again = await claimOrFail(repo, againJob.id, "worker-6");
+      await repo.transitionAssignment(
+        {
+          ...again,
+          status: "checkedIn",
+          checkedInAt: new Date("2026-01-05T09:07:00.000Z"),
+          beforePhotoRef: refBefore,
+        },
+        preWithoutVariations("grabbed", 0),
+      );
+      expect(
+        (await repo.findAssignmentByPhotoRef(refBefore))?.id,
+      ).toBe(before.id);
+
+      // 不命中：格式合法但没人引用的 ref 返回 undefined。
+      expect(
+        await repo.findAssignmentByPhotoRef(
+          "3f2504e0-4f89-11d3-9a0c-0305e82c3306",
+        ),
+      ).toBeUndefined();
+    });
+
+    // 形状不合法的 ref（控制字符、反斜杠 / 斜杠、非 ASCII 近形字符、
+    // 空串 / 超长串、非字符串）按查无处理、返回 undefined，不查库
+    //（#3543；PG 侧「不查库」另有 pool.query 计数用例锁住）。
+    it.each(
+      [
+        ...controlChars,
+        ...slashBackslash,
+        ...nonAsciiLookalikes,
+        ...emptyAndLong,
+        ...nonStrings,
+      ] as ReadonlyArray<{ label: string; value: unknown }>,
+    )(
+      "findAssignmentByPhotoRef 对非法形状的 ref（$label）返回 undefined",
+      async ({ value }) => {
+        expect(
+          await repo.findAssignmentByPhotoRef(value as string),
+        ).toBeUndefined();
+      },
+    );
+
     // #1999：放弃过（abandonedAt 有值）的 Worker 一次查出，自动分配
     // 拿它排除。只认 abandonedAt——免责退出 / Grab 后取消（withdrawn
     // 无 abandonedAt）不算放弃，不能一并排除。

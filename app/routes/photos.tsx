@@ -38,10 +38,10 @@ import { requireUser } from "../auth/session.server";
 import type { AuditEntry } from "../core/audit-log";
 import { getServerAuditLog } from "../core/audit-log.server";
 import { canViewAssignmentNow } from "../core/assignment-view";
-import { beforePhotoRefsOf } from "../core/before-photos";
 import {
   canViewJobPhoto,
   workerPhotoAccessFor,
+  type WorkerJobPhotoAccess,
 } from "../core/job-photo-access";
 import {
   getServerDisputes,
@@ -74,12 +74,13 @@ export async function loader({ params, request }: Route.LoaderArgs) {
     throw data(null, { status: 404 });
   }
   const ref = params.ref;
-  // Assignment 的引用关系不加端口方法：全表扫描就够（#236 代拍板）；
-  // 引用关系认 Check-in 照片两列合并（beforePhotoRefsOf，#407）、
-  // evidence.photoRefs，以及打回记录的 photoRefs / evidencePhotoRefs
-  //（#238 推翻 #49 B1 中打回照片不放行的规定；旧数据的
-  // evidencePhotoRefs 可能没有，用 ?.）。Dispute 说明照片的查询
-  //（findByPhotoRef，#658）、质保期 Dispute 说明照片的查询
+  // Assignment 的引用关系用按 ref 反查的端口方法（#3543，推翻 #236
+  // 的代拍板「不加端口、全表扫描就够」）：数据库侧匹配五处引用、只回
+  // 一行，不再把整表传回应用。引用关系认 Check-in 照片两列
+  //（beforePhotoRefsOf，#407）、evidence.photoRefs，以及打回记录的
+  // photoRefs / evidencePhotoRefs（#238 推翻 #49 B1 中打回照片不放行
+  // 的规定；旧数据的 evidencePhotoRefs 可能没有，用 ?.）。Dispute 说明
+  // 照片的查询（findByPhotoRef，#658）、质保期 Dispute 说明照片的查询
   //（findDisputeByPhotoRef，#1335）、返修照片的查询
   //（findClaimByRepairPhotoRef，#2802）、Job 发布照片的查询
   //（findJobIdByPhotoRef，#2266）和证件照片的查询
@@ -90,19 +91,9 @@ export async function loader({ params, request }: Route.LoaderArgs) {
   // 同步规则放行时不查（canViewAssignmentNow 内部短路）。
   const isOrgMember = (orgId: string, userId: string): Promise<boolean> =>
     repo.getOrganizationMember(orgId, userId).then((m) => m !== undefined);
-  // 引用扫描只查一次（#2267）：Job 照片分支给 Worker 找本单
-  // Assignment 也用这一份结果，不再查库。
-  const assignments = await repo.listAssignments();
-  const referencing = assignments.find(
-    (a) =>
-      beforePhotoRefsOf(a).includes(ref) ||
-      a.evidence?.photoRefs.includes(ref) === true ||
-      a.rejections.some(
-        (r) =>
-          r.photoRefs.includes(ref) ||
-          r.evidencePhotoRefs?.includes(ref) === true,
-      ),
-  );
+  // 引用反查只回一行（#3543）：Job 照片分支给 Worker 找本单 Assignment
+  // 改为走到该分支时才按 Job 懒查，自拍分支同理按 workerId 懒查。
+  const referencing = await repo.findAssignmentByPhotoRef(ref);
   // Assignment 命中且有权（本单 Worker / 本单 Requester / Operator /
   // Organization 的 Member）→ 放行。否则先走 Dispute 分支（#658）：按
   // ref 查一条 Dispute 记录（每请求固定 1 次，#236 的同款理由，不用
@@ -167,21 +158,21 @@ export async function loader({ params, request }: Route.LoaderArgs) {
           const job =
             jobId === undefined ? undefined : await repo.getJob(jobId);
           // Worker 分支的放行依据与 Worker 详情页共用 workerPhotoAccessFor
-          //（#2268）：本单 Assignment 从引用扫描已取的列表里找（不额外
-          // 查库；已放弃的排除——Job 回到 open 后原 Worker 不再是本单
-          // Worker），开放阶段 / Credential / Block 按抢单列表口径懒查，
-          // 只有 open 且无 Assignment 才发生。
-          const workerAccess =
-            job === undefined
-              ? undefined
-              : workerPhotoAccessFor(
-                  repo,
-                  job,
-                  user,
-                  assignments.find(
-                    (a) => a.jobId === job.id && a.abandonedAt === undefined,
-                  ),
-                );
+          //（#2268）：本单 Assignment 走到该分支时才按 Job 懒查（#3543，
+          // 不再复用引用扫描的整表结果；已放弃的排除——Job 回到 open 后
+          // 原 Worker 不再是本单 Worker），开放阶段 / Credential / Block
+          // 按抢单列表口径懒查，只有 open 且无 Assignment 才发生。非
+          // Worker 角色用不到这条放行依据，不查。
+          let workerAccess: WorkerJobPhotoAccess | undefined;
+          if (job !== undefined && user.role === "worker") {
+            const onJob = await repo.listAssignmentsForJobs([job.id]);
+            workerAccess = workerPhotoAccessFor(
+              repo,
+              job,
+              user,
+              onJob.find((a) => a.abandonedAt === undefined),
+            );
+          }
           if (
             job === undefined ||
             !(await canViewJobPhoto(user, job, isOrgMember, workerAccess))
@@ -249,15 +240,17 @@ export async function loader({ params, request }: Route.LoaderArgs) {
                 if (ref !== avatarRef) {
                   throw data(null, { status: 404 });
                 }
-                // 复用引用扫描已取的 assignments（不额外查库）：先按
-                // workerId 内存筛，再用窗口纯函数预筛（disputed 的单
-                // 才查 Dispute 取 resolvedAt，每条最多 1 次），最后按
-                // canViewAssignmentNow 判当事人（本单 Requester /
-                // Organization 的现任 Member），命中一条就放行。
+                // 该 Worker 的 Assignment 走到该分支时才按 workerId 懒查
+                //（#3543，不再复用引用扫描的整表结果；任何状态都在，seq
+                // 升序）：用窗口纯函数预筛（disputed 的单才查 Dispute 取
+                // resolvedAt，每条最多 1 次），最后按 canViewAssignmentNow
+                // 判当事人（本单 Requester / Organization 的现任
+                // Member），命中一条就放行。
                 const now = new Date();
                 let allowed = false;
-                for (const a of assignments) {
-                  if (a.workerId !== record.workerId) continue;
+                for (const a of await repo.listAssignmentsForWorker(
+                  record.workerId,
+                )) {
                   const dispute =
                     a.status === "disputed"
                       ? await getServerDisputes().get(a.id)
