@@ -10,6 +10,7 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 import type { Route } from "./+types/operator.jobs.$jobId.ledger";
 import type { InMemoryDisputeStore } from "../core/dispute";
 import { InMemoryRepository } from "../core/fakes";
+import { countingProxy } from "../test/counting-proxy";
 
 const state = vi.hoisted(() => ({
   repo: undefined as InMemoryRepository | undefined,
@@ -949,5 +950,66 @@ describe("/operator/jobs/:jobId/ledger loader：价格补付行（#3499）", () 
     // 这两枚 updatedAt 也收进集合时，下面的 every 会变红）。
     expect(data.rows).toHaveLength(3);
     expect(data.rows.every((row) => row.topUp === false)).toBe(true);
+  });
+});
+
+// #3572：账本改按单读。整表读 listLedgerEntries 在 loader 里 stub 成抛错
+// ——再调用就直接失败，比断言计数更早暴露；listLedgerEntriesForJob 恰好
+// 1 次、参数是本 Job；加 100 条别的 Job 的分录前后整份下发一致（查库
+// 次数不随全表分录数增长，写法照 operator/job-detail.test.ts 的 #3539）。
+describe("/operator/jobs/:jobId/ledger loader：按单读账本（#3572）", () => {
+  it("查库次数不随全表分录数增长：加 100 条别的 Job 的分录前后整份下发一致；listLedgerEntries 0 次、listLedgerEntriesForJob 恰好 1 次且只传本 Job", async () => {
+    const { route } = await loadRoute();
+    const job = await seedJobWithEntries();
+    const repo = state.repo!;
+    vi.spyOn(repo, "listLedgerEntries").mockImplementation(async () => {
+      throw new Error("loader 不该整表读账本（#3572）");
+    });
+    const forJobSpy = vi.spyOn(repo, "listLedgerEntriesForJob");
+    const counted = countingProxy(repo);
+    state.repo = counted.proxy;
+    const cookie = await createOperator(
+      "operator-1",
+      "+64210000004",
+      "finance",
+    );
+    const run = async () => {
+      counted.reset();
+      return route.loader(
+        loaderArgs(
+          job.id,
+          { Cookie: cookie },
+          `http://x/operator/jobs/${job.id}/ledger.data`,
+        ),
+      );
+    };
+
+    const first = await run();
+    const few = { ...counted.calls };
+    expect(few.listLedgerEntries).toBeUndefined();
+    expect(few.listLedgerEntriesForJob).toBe(1);
+    expect(forJobSpy).toHaveBeenCalledTimes(1);
+    expect(forJobSpy.mock.calls[0]![0]).toBe(job.id);
+
+    // 100 条别的 Job 的分录：noise 单不走页面流程，直接仓库层写账。
+    for (const i of Array.from({ length: 100 }, (_, k) => k)) {
+      await repo.appendLedgerEntry({
+        at: new Date(Date.UTC(2027, 0, 2, 0, 0, i)),
+        from: "REQUESTER:noise-requester",
+        to: "SECURED:noise-job",
+        amount: 1000,
+        jobId: `noise-job-${i}`,
+        memo: "noise",
+      });
+    }
+
+    const second = await run();
+    // 下发不变：整份 loader 返回值与加噪声前一致。
+    expect(second).toEqual(first);
+    const many = { ...counted.calls };
+    expect(many).toEqual(few);
+    // 两轮各一次，传入的 jobId 都是本 Job。
+    expect(forJobSpy).toHaveBeenCalledTimes(2);
+    expect(forJobSpy.mock.calls[1]![0]).toBe(job.id);
   });
 });

@@ -3953,6 +3953,36 @@ export class PostgresRepository implements Repository {
     return rows.map(ledgerEntryFromRow);
   }
 
+  async listLedgerEntriesForJob(jobId: string): Promise<LedgerEntry[]> {
+    // 形状非法的 jobId 不查库（同 listAssignmentsForWorker 的守卫）。
+    if (!isPlausibleId(jobId)) return [];
+    // 一条查询（#3572：运营流水页不再整表读取），排序与 fake 一致
+    // （seq 升序 = 写入顺序）；不带 jobId 的分录不匹配，走
+    // ledger_entries_job_id_seq_idx。
+    const rows = await this.db
+      .select()
+      .from(schema.ledgerEntries)
+      .where(eq(schema.ledgerEntries.jobId, jobId))
+      .orderBy(schema.ledgerEntries.seq);
+    return rows.map(ledgerEntryFromRow);
+  }
+
+  async listLedgerEntriesForJobs(
+    jobIds: readonly string[],
+  ): Promise<LedgerEntry[]> {
+    // 形状非法的 id 先滤掉再去重（同 plausibleIds），空集合不查库。
+    const plausible = plausibleIds(jobIds);
+    if (plausible.length === 0) return [];
+    // 一条查询（#3572），排序与 fake 一致（seq 升序 = 写入顺序），
+    // 走 ledger_entries_job_id_seq_idx。
+    const rows = await this.db
+      .select()
+      .from(schema.ledgerEntries)
+      .where(inArray(schema.ledgerEntries.jobId, plausible))
+      .orderBy(schema.ledgerEntries.seq);
+    return rows.map(ledgerEntryFromRow);
+  }
+
   async listGatewayRefundEntryIds(): Promise<Set<string>> {
     // 三路再合并：差额记录与退款记录都可能单独存在（#1036）；拆分路径
     // 只写 parts，合计到分录金额的也算已处理（#2088）——parts 那路按
