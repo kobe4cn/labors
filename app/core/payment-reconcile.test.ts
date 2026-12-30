@@ -19,6 +19,7 @@ import {
 import { jobExpiryRule } from "./job-expiry";
 import type { PublishJobInput } from "./marketplace";
 import { createMarketplace } from "./marketplace";
+import { PAYMENT_FAILURE_REASONS } from "./marketplace/jobs";
 import { paymentReconcileRule } from "./payment-reconcile";
 import type { InMemoryRepository as Repo } from "./fakes";
 import type { PaymentIntentInfo } from "./ports";
@@ -174,6 +175,7 @@ describe("paymentReconcileRule（advanceToNow 注入 dueRules）", () => {
     {
       label:
         "requires_payment_method（没付过款 / 在线被拒后一直没付 / 支付失败后回到初始态）",
+      reason: "card_declined",
       toFailed: async (payments: FakePaymentGateway, jobId: string) => {
         // Fake 网关发布出来的意图本来就是 requires_payment_method
         void intentFor(payments, jobId);
@@ -181,12 +183,13 @@ describe("paymentReconcileRule（advanceToNow 注入 dueRules）", () => {
     },
     {
       label: "canceled",
+      reason: "payment_canceled",
       toFailed: (payments: FakePaymentGateway, jobId: string) =>
         payments.fail(intentFor(payments, jobId).id),
     },
   ])(
-    "$label：转 paymentFailed、不记账（Job 不发布，资金没动）",
-    async ({ toFailed }) => {
+    "$label：转 paymentFailed、写原因码 $reason、不记账（Job 不发布，资金没动）",
+    async ({ toFailed, reason }) => {
       const { clock, repo, payments, marketplace } = await setup();
       const job = await marketplace.publishJob(publishInput("r1", EARLY_START));
       await toFailed(payments, job.id);
@@ -195,9 +198,16 @@ describe("paymentReconcileRule（advanceToNow 注入 dueRules）", () => {
       await marketplace.advanceToNow();
 
       expect((await marketplace.getJob(job.id))?.status).toBe("paymentFailed");
+      const payment = await repo.getJobPayment(job.id);
+      expect(payment?.status).toBe("failed");
+      expect(payment?.failureReason).toBe(reason);
       expect(await repo.listLedgerEntries()).toEqual([]);
     },
   );
+
+  it("PAYMENT_FAILURE_REASONS 白名单含对账写入的 payment_canceled（#3342）", () => {
+    expect(PAYMENT_FAILURE_REASONS).toContain("payment_canceled");
+  });
 
   it.each(["processing", "requires_action", "requires_confirmation"] as const)(
     "%s：保持 pendingPayment、不记账、不打告警，下一轮再查",

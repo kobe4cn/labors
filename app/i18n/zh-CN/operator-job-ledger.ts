@@ -36,7 +36,7 @@ const zhCN: Record<keyof typeof enOperatorJobLedger, string> = {
   // 下面 operator.jobLedger.refundOf.* 之一，按退款分录的来源账户取。
   "operator.jobLedger.type.refundOf": "退款 · {item}",
   "operator.jobLedger.refundOf.jobPrice": "工单价格",
-  "operator.jobLedger.refundOf.serviceFee": "服务费",
+  "operator.jobLedger.refundOf.serviceFee": "平台服务费",
   "operator.jobLedger.refundOf.paymentFee": "支付手续费",
   // 价格补付行（#3499）：价格补付到账时写下的三笔收款分录 memo 与首付
   // 完全相同，类型列标成「补付」区分；{item} 是下面

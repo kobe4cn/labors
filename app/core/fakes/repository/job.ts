@@ -188,8 +188,17 @@ function variationSlotKey(topUp: {
   return `${topUp.assignmentId}\u0000${topUp.variationIndex}`;
 }
 
-/** Job 层（#466）。 */
-export class InMemoryJobStore extends InMemoryCategoryStore implements JobRepository {
+/**
+ * Job 层（#466）。browseOpenJobs 排除在 implements 之外（#3360）：它
+ * 要同时读 jobs 与仍生效的开放阶段，阶段数据在继承链上层的
+ * InMemoryOpenPhaseStore 里，方法实现在那一层；组合后的
+ * InMemoryRepository implements Repository 仍会整链校验（写法同
+ * InMemoryLedgerStore 的三个排除方法）。
+ */
+export class InMemoryJobStore
+  extends InMemoryCategoryStore
+  implements Omit<JobRepository, "browseOpenJobs">
+{
   protected readonly jobs = new Map<string, Job>();
   /** 付款记录（#517）：每个 Job 一行，键是 jobId。读写都复制一份。 */
   protected readonly jobPayments = new Map<string, JobPayment>();

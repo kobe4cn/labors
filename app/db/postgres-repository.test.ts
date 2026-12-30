@@ -2,7 +2,7 @@ import { spawnSync } from "node:child_process";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { Client, Pool } from "pg";
+import { Client, Pool, type PoolClient } from "pg";
 import {
   afterAll,
   afterEach,
@@ -4067,6 +4067,38 @@ describePg("claimJobRefundedNotice 与两进程并发派发（PG，#3298）", ()
     expect(rows.rows).toEqual([{ job_id: jobId, last_entry_id: entryId }]);
   });
 
+  it("还有待派发分录时 claim 不写占位：job_refunded_notices 行数为 0，退满后才有占位（#3513）", async () => {
+    const payments = new FakePaymentGateway();
+    const { jobId, entryId, intentId } = await seedPending(4, payments);
+
+    // 还有待派发分录：claim 返回 null，也不写占位。契约 handle 拿不到
+    // 连接池，行数断言在这里做：去掉「还有待派发就不占位」的检查，
+    // 第一次 claim 就会插行，这条断言变红
+    expect(await repoA.claimJobRefundedNotice(jobId)).toBeNull();
+    const before = await poolA.query<{ n: number }>(
+      "select count(*)::int as n from job_refunded_notices where job_id = $1",
+      [jobId],
+    );
+    expect(before.rows[0].n).toBe(0);
+
+    // 对照：分录退满后再 claim 才占位，行数变 1——保证上面的 0 不是
+    // 空过（比如查询本身写错）
+    await repoA.recordGatewayRefund({
+      ledgerEntryId: entryId,
+      jobId,
+      paymentIntentId: intentId,
+      amount: 10_000,
+      reference: `re_claim_${intentId}`,
+      createdAt: AT,
+    });
+    expect(await repoA.claimJobRefundedNotice(jobId)).toBe(entryId);
+    const after = await poolA.query<{ n: number }>(
+      "select count(*)::int as n from job_refunded_notices where job_id = $1",
+      [jobId],
+    );
+    expect(after.rows[0].n).toBe(1);
+  });
+
   it("两个调度进程同时各派发一轮：每个退满的 Job 恰好一条 jobRefunded，退款只落一笔", async () => {
     // 两个进程共用同一网关替身：第二个进程的重放拿到同一笔退款、落库
     // 被 ON CONFLICT 吞掉，两边都能走完轮次、都到占位——通知恰好一条
@@ -4846,6 +4878,282 @@ describePg("listActiveOpenJobPhases EXPLAIN（PG 专属，#3485）", () => {
         type === "Seq Scan" && relationNames[i] === "job_open_phases",
     );
     expect(seqScanOnPhases).toEqual([]);
+  });
+});
+
+// 按单读账本分录走索引（#3513，PG 专属）：ledger_entries 原本只有 id 主
+// 键和 seq 唯一索引，claimJobRefundedNotice、listRegistrableRefundEntries
+// 按 job_id 过滤都全表扫；账本只追加不删，规模线性增长。EXPLAIN 断言走
+// ledger_entries_job_id_seq_idx（#3485 同款写法）。
+describePg("claimJobRefundedNotice / listRegistrableRefundEntries EXPLAIN（PG 专属，#3513）", () => {
+  let pool: Pool;
+  let repo: PostgresRepository;
+  const AT = new Date("2026-06-02T09:30:00.000Z");
+
+  beforeAll(async () => {
+    pool = new Pool({ connectionString: pgTestUrl() });
+    await runMigrations(pool);
+  });
+
+  afterAll(async () => {
+    await pool.end();
+  });
+
+  beforeEach(async () => {
+    await truncateAll(pool);
+    repo = new PostgresRepository(pool);
+  });
+
+  /** 5 万条退款形状分录分散到 5000 个 job_id（每单 10 条）：统计里单
+   *  个 job_id 只占 0.02%，规划器该走索引而不是全表；两用例共用。 */
+  async function seedLedger(): Promise<string> {
+    await pool.query(
+      `INSERT INTO ledger_entries (id, at, from_account, to_account, amount, job_id, memo)
+       SELECT 'explain-entry-' || g, $1,
+          'SECURED:explain-job-' || ((g % 5000) + 1), 'REQUESTER:requester-1',
+          1000, 'explain-job-' || ((g % 5000) + 1), 'Refund Secured Amount'
+       FROM generate_series(1, 50000) AS g`,
+      [AT],
+    );
+    // ANALYZE 刷新统计：truncate 后 reltuples 归 0，不刷新规划器看不见规模差
+    await pool.query("ANALYZE ledger_entries");
+    return "explain-job-1";
+  }
+
+  /** 在 client 事务里 EXPLAIN（SET LOCAL 只在事务里生效，#3485 同款）：
+   *  关 seqscan 和 bitmapscan，逼计划在索引之间表态，必须走本票的索引。 */
+  async function explainPlan(sql: { text: string; values: unknown[] }) {
+    const client = await pool.connect();
+    const nodeTypes: string[] = [];
+    const indexNames: string[] = [];
+    const relationNames: string[] = [];
+    let rolledBack = false;
+    try {
+      await client.query("BEGIN");
+      await client.query("SET LOCAL enable_seqscan = off");
+      await client.query("SET LOCAL enable_bitmapscan = off");
+      const explained = await client.query<{ "QUERY PLAN": unknown }>(
+        `EXPLAIN (FORMAT JSON) ${sql.text}`,
+        sql.values,
+      );
+      await client.query("ROLLBACK");
+      rolledBack = true;
+      const plan = explained.rows[0]?.["QUERY PLAN"];
+      assert(Array.isArray(plan));
+      const [entry] = plan;
+      assert(typeof entry === "object" && entry !== null && "Plan" in entry);
+      collectPlanNodes(entry.Plan, nodeTypes, indexNames, relationNames);
+    } finally {
+      // EXPLAIN 半路抛错也不能把开着一个事务的连接还回池（写法同 #1608
+      // 用例：行锁没放开先 ROLLBACK）
+      if (!rolledBack) await client.query("ROLLBACK").catch(() => {});
+      client.release();
+    }
+    return { nodeTypes, indexNames, relationNames };
+  }
+
+  /** 断言计划走 ledger_entries_job_id_seq_idx 且 ledger_entries 上没有
+   *  Seq Scan：先断言索引名确实出现，计划坏了不能让否定断言空过。 */
+  function expectPlanUsesJobIdIndex({
+    nodeTypes,
+    indexNames,
+    relationNames,
+  }: {
+    nodeTypes: string[];
+    indexNames: string[];
+    relationNames: string[];
+  }) {
+    expect(indexNames).toContain("ledger_entries_job_id_seq_idx");
+    expect(relationNames).toHaveLength(nodeTypes.length);
+    const seqScanOnLedger = nodeTypes.filter(
+      (type, i) => type === "Seq Scan" && relationNames[i] === "ledger_entries",
+    );
+    expect(seqScanOnLedger).toEqual([]);
+  }
+
+  /** spy 出方法的 SQL 文本与参数（#3485 同款：mockRestore 清调用记录，
+   *  次数与 SQL、参数都得在 try 里先取）。 */
+  async function sqlOf(repoCall: () => Promise<unknown>) {
+    const query = vi.spyOn(pool, "query");
+    try {
+      await repoCall();
+      expect(query).toHaveBeenCalledTimes(1);
+      const [call] = query.mock.calls;
+      assert(call !== undefined);
+      return sqlAndValuesOf(call);
+    } finally {
+      query.mockRestore();
+    }
+  }
+
+  it("claimJobRefundedNotice 的 SQL 走 job_id 索引、ledger_entries 无 Seq Scan", async () => {
+    const jobId = await seedLedger();
+    const sql = await sqlOf(() => repo.claimJobRefundedNotice(jobId));
+    expectPlanUsesJobIdIndex(await explainPlan(sql));
+  });
+
+  it("listRegistrableRefundEntries 的 SQL 走 job_id 索引、ledger_entries 无 Seq Scan", async () => {
+    const jobId = await seedLedger();
+    const sql = await sqlOf(() => repo.listRegistrableRefundEntries(jobId));
+    expectPlanUsesJobIdIndex(await explainPlan(sql));
+  });
+});
+
+// browseOpenJobs 的快照语义（#3360，#3299）：候选与本页完整行必须读
+// 同一个 REPEATABLE READ 快照，且事务是 read only。内存 fake 没有
+// 事务，契约演不出这两条，只有 PG 能锁住。
+describePg("browseOpenJobs 同一快照与 read only（PG 专属，#3360）", () => {
+  let pool: Pool;
+  let repo: PostgresRepository;
+
+  beforeAll(async () => {
+    pool = new Pool({ connectionString: pgTestUrl() });
+    await runMigrations(pool);
+  });
+
+  afterAll(async () => {
+    await pool.end();
+  });
+
+  beforeEach(async () => {
+    await truncateAll(pool);
+    repo = new PostgresRepository(pool);
+  });
+
+  const NOW = new Date("2026-01-05T10:00:00.000Z");
+
+  function openPlumbingJob(title: string): NewJob {
+    return {
+      ...openJob(title),
+      category: {
+        categoryId: "plumbing",
+        callOutFee: 8_000,
+        minPhotos: 2,
+        warrantyDays: 90,
+        serviceFeeRate: { bps: 500, fixed: 30 },
+        evidenceType: "before-after",
+      },
+    };
+  }
+
+  it("categoryIds 为空时不查库（不开事务、不发查询）", async () => {
+    const query = vi.spyOn(pool, "query");
+    const connect = vi.spyOn(pool, "connect");
+    try {
+      const { result, pageJobs } = await repo.browseOpenJobs(
+        [],
+        NOW,
+        ({ candidates, activePhases }) => ({
+          pageIds: [],
+          result: { candidates, activePhases },
+        }),
+      );
+      expect(result.candidates).toEqual([]);
+      expect(result.activePhases.size).toBe(0);
+      expect(pageJobs).toEqual([]);
+      // 事务路径走 pool.connect，普通查询走 pool.query：两条路都不许走。
+      expect(query).not.toHaveBeenCalled();
+      expect(connect).not.toHaveBeenCalled();
+    } finally {
+      query.mockRestore();
+      connect.mockRestore();
+    }
+  });
+
+  it("pick 执行的位置被并发改成非 open 的单：完整行仍是快照里的 open 版本，不丢单", async () => {
+    const first = await repo.saveJob(openPlumbingJob("快照第一张"));
+    const second = await repo.saveJob(openPlumbingJob("快照第二张"));
+
+    const blocker = new Client({ connectionString: pgTestUrl() });
+    await blocker.connect();
+    try {
+      // 用 job_open_phases 的 ACCESS EXCLUSIVE 把事务停在「候选已读、
+      // 阶段/完整行未读」的位置：候选查询只碰 jobs 不受影响，下一条
+      // （开放阶段）会排队等锁。锁在事务开启前占好，快照一定还没定。
+      await blocker.query("begin");
+      await blocker.query(
+        "lock table job_open_phases in access exclusive mode",
+      );
+
+      const browse = repo.browseOpenJobs(["plumbing"], NOW, ({
+        candidates,
+      }) => ({ pageIds: candidates.map((c) => c.id), result: null }));
+      // 等事务真的停在等锁上（有别的外来后端在 Lock 等待）：此刻之后
+      // 提交的改动必然落在两次读取之间，不会早于快照。
+      await vi.waitFor(
+        async () => {
+          const { rows } = await pool.query(
+            "select 1 from pg_stat_activity where wait_event_type = 'Lock' and pid <> pg_backend_pid()",
+          );
+          expect(rows.length).toBeGreaterThan(0);
+        },
+        { timeout: 5_000 },
+      );
+      // 在 pick 执行的位置把 first 改成非 open 并提交。REPEATABLE READ
+      // 的快照在候选查询时已定：完整行必须读回 open 版本；换成按每条
+      // 语句各读一次（read committed）就会读到 grabbed 而变红。
+      await pool.query("update jobs set status = 'grabbed' where id = $1", [
+        first.id,
+      ]);
+      await blocker.query("commit");
+
+      const { pageJobs } = await browse;
+      // 不丢单：两张都取回，顺序跟候选（seq）一致，内容是快照版本。
+      expect(pageJobs.map((j) => j.id)).toEqual([first.id, second.id]);
+      expect(pageJobs.map((j) => j.status)).toEqual(["open", "open"]);
+      expect(pageJobs.map((j) => j.title)).toEqual([
+        "快照第一张",
+        "快照第二张",
+      ]);
+      // 改动本身确实提交了（getJob 在事务外读）：不是没改成功。
+      expect((await repo.getJob(first.id))?.status).toBe("grabbed");
+    } finally {
+      await blocker.query("rollback").catch(() => {});
+      await blocker.end();
+    }
+  });
+
+  it("事务是 read only：事务内执行写语句报错，且不留副作用", async () => {
+    // 单连接池：pick 里排队的写语句就是这条事务连接上的下一条语句，
+    // 等于在事务内执行写语句——read only 的事务必须拒掉它。
+    const clients: PoolClient[] = [];
+    const single = new Pool({ connectionString: pgTestUrl(), max: 1 });
+    single.on("connect", (client) => clients.push(client));
+    try {
+      await truncateAll(single);
+      const singleRepo = new PostgresRepository(single);
+      const job = await singleRepo.saveJob(openPlumbingJob("只读事务"));
+      expect(clients.length).toBe(1);
+
+      // 写语句的失败原因由 pick 里同步挂上的 catch 记下来：pg 错误若先
+      // rejected、断言后到，Node 会当成 unhandled rejection 让用例报错。
+      let settleInjected!: (error: unknown) => void;
+      const injectedError = new Promise<unknown>((resolve) => {
+        settleInjected = resolve;
+      });
+      const browse = singleRepo.browseOpenJobs(["plumbing"], NOW, ({
+        candidates,
+      }) => {
+        clients[0]!
+          .query("update jobs set status = 'grabbed' where id = $1", [job.id])
+          .then(() => {
+            throw new Error("事务内的写语句不该成功");
+          })
+          .catch(settleInjected);
+        return { pageIds: candidates.map((c) => c.id), result: null };
+      });
+      // 先等 browse 失败：此刻 pick 必然已执行、注入的写语句必然已结束
+      // （后续查询都排在它后面）。写语句被拒（25006：cannot execute
+      // UPDATE in a read-only transaction），整条 browse 随之失败（后续
+      // 查询撞上 aborted）。
+      await expect(browse).rejects.toThrow();
+      expect(String(await injectedError)).toMatch(/read-only transaction/);
+      // 没有副作用：Job 还是 open。去掉 accessMode: "read only" 时这条
+      // 写语句会成功，用例变红。
+      expect((await singleRepo.getJob(job.id))?.status).toBe("open");
+    } finally {
+      await single.end();
+    }
   });
 });
 

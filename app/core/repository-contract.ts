@@ -1736,6 +1736,183 @@ export function repositoryContract(
       expect(again[0]).toEqual(saved);
     });
 
+    // browseOpenJobs（#3360，#3299 抢单列表的快照读取）：fake 与 PG
+    // 同一套契约。同一快照与 read only 是 PG 才演得出的事务语义，
+    // 写在 app/db/postgres-repository.test.ts。
+    describe("browseOpenJobs", () => {
+      const NOW = new Date("2026-01-05T10:00:00.000Z");
+      const plumbing: CategorySnapshot = {
+        categoryId: "plumbing",
+        callOutFee: 8_000,
+        minPhotos: 2,
+        warrantyDays: 90,
+        serviceFeeRate: { bps: 500, fixed: 30 },
+        evidenceType: "before-after",
+      };
+
+      it("候选只含 categoryIds 里工种的 open 单，按 seq 升序，窄列字段齐全", async () => {
+        const withAll = await repo.saveJob({
+          ...newJob(1),
+          dropoffSuburb: "Manukau",
+          dropoffCity: "Auckland",
+          category: plumbing,
+          requiredEquipment: ["van"],
+          requiredCredentials: ["plumber"],
+        });
+        await repo.saveJob({
+          ...newJob(2),
+          category: { ...plumbing, categoryId: "electrical" },
+        });
+        await repo.saveJob({
+          ...newJob(3),
+          status: "grabbed",
+          category: plumbing,
+        });
+        const bare = await repo.saveJob({ ...newJob(4), category: plumbing });
+        await repo.saveJob({
+          ...newJob(5),
+          status: "cancelled",
+          category: plumbing,
+        });
+
+        const { result } = await repo.browseOpenJobs(
+          ["plumbing"],
+          NOW,
+          ({ candidates }) => ({ pageIds: [], result: candidates }),
+        );
+        // 工种不在 categoryIds 里的（electrical）与非 open 的单
+        //（grabbed / cancelled）都不在候选里，剩下的按 seq 升序。
+        expect(result.map((c) => c.id)).toEqual([withAll.id, bare.id]);
+        // 窄列字段齐全：id、requesterId、timeWindow（Date 实例）、地址
+        // 与送达 suburb/city、category.categoryId、equipment、credentials。
+        expect(result[0]).toEqual({
+          id: withAll.id,
+          requesterId: "requester-1",
+          timeWindow: {
+            start: new Date("2026-01-05T09:00:00.000Z"),
+            end: new Date("2026-01-05T12:00:00.000Z"),
+          },
+          addressSuburb: "Ōtāhuhu",
+          addressCity: "Auckland",
+          dropoffSuburb: "Manukau",
+          dropoffCity: "Auckland",
+          category: { categoryId: "plumbing" },
+          requiredEquipment: ["van"],
+          requiredCredentials: ["plumber"],
+        });
+        expect(result[0]?.timeWindow.start).toBeInstanceOf(Date);
+        // 没有地址等可选字段的单只带必带键与 category；street /
+        // postcode 等 restricted 字段（app/core/job-view.ts）任何
+        // 候选都不带。
+        expect(result[1]).toEqual({
+          id: bare.id,
+          requesterId: "requester-4",
+          timeWindow: {
+            start: new Date("2026-01-05T09:00:00.000Z"),
+            end: new Date("2026-01-05T12:00:00.000Z"),
+          },
+          category: { categoryId: "plumbing" },
+        });
+      });
+
+      it("pick 选出的 id 按给定顺序取回完整 Job，与 getJob 逐个相等", async () => {
+        const first = await repo.saveJob({ ...newJob(1), category: plumbing });
+        const second = await repo.saveJob({ ...newJob(2), category: plumbing });
+        const third = await repo.saveJob({ ...newJob(3), category: plumbing });
+
+        const { pageJobs } = await repo.browseOpenJobs(
+          ["plumbing"],
+          NOW,
+          ({ candidates }) => ({
+            // 候选是 seq 升序：pick 故意倒序挑，取回要跟 pick 的顺序。
+            pageIds: candidates.map((c) => c.id).reverse(),
+            result: null,
+          }),
+        );
+        expect(pageJobs.map((j) => j.id)).toEqual([
+          third.id,
+          second.id,
+          first.id,
+        ]);
+        expect(await repo.getJob(third.id)).toEqual(pageJobs[0]);
+        expect(await repo.getJob(second.id)).toEqual(pageJobs[1]);
+        expect(await repo.getJob(first.id)).toEqual(pageJobs[2]);
+      });
+
+      it("activePhases 只含仍生效（now < favoriteUntil 或 priorityUntil）的 open 单阶段", async () => {
+        const favorite = await repo.saveJob({
+          ...newJob(1),
+          category: plumbing,
+        });
+        const priority = await repo.saveJob({
+          ...newJob(2),
+          category: plumbing,
+        });
+        const expired = await repo.saveJob({
+          ...newJob(3),
+          category: plumbing,
+        });
+        const grabbed = await repo.saveJob({
+          ...newJob(4),
+          status: "grabbed",
+          category: plumbing,
+        });
+        const boundary = await repo.saveJob({
+          ...newJob(5),
+          category: plumbing,
+        });
+        await repo.saveJobOpenPhase(favorite.id, {
+          favoriteUntil: new Date("2026-01-05T11:00:00.000Z"),
+          priorityUntil: new Date("2026-01-05T11:10:00.000Z"),
+        });
+        await repo.saveJobOpenPhase(priority.id, {
+          favoriteUntil: new Date("2026-01-05T09:00:00.000Z"),
+          priorityUntil: new Date("2026-01-05T11:00:00.000Z"),
+        });
+        await repo.saveJobOpenPhase(expired.id, {
+          favoriteUntil: new Date("2026-01-05T09:00:00.000Z"),
+          priorityUntil: new Date("2026-01-05T09:10:00.000Z"),
+        });
+        await repo.saveJobOpenPhase(grabbed.id, {
+          favoriteUntil: new Date("2026-01-05T11:00:00.000Z"),
+          priorityUntil: new Date("2026-01-05T11:10:00.000Z"),
+        });
+        // 两个边界可能相等（含压缩与跳过）：恰好压线（now =
+        // favoriteUntil）不算仍生效，条件必须两边都看。
+        await repo.saveJobOpenPhase(boundary.id, {
+          favoriteUntil: NOW,
+          priorityUntil: new Date("2026-01-05T09:10:00.000Z"),
+        });
+
+        const { result } = await repo.browseOpenJobs(
+          ["plumbing"],
+          NOW,
+          ({ activePhases }) => ({
+            pageIds: [],
+            result: [...activePhases.keys()],
+          }),
+        );
+        // favorite 在专属期内、priority 在 Priority Window 内；expired
+        // 全过、grabbed 非 open、boundary 恰好压线都不算。
+        expect(result).toEqual([favorite.id, priority.id]);
+      });
+
+      it("categoryIds 为空：pick 拿到空候选与空阶段，pageJobs 为空、result 原样带回", async () => {
+        await repo.saveJob({ ...newJob(1), category: plumbing });
+        const { result, pageJobs } = await repo.browseOpenJobs(
+          [],
+          NOW,
+          ({ candidates, activePhases }) => ({
+            pageIds: [],
+            result: { candidates, activePhases },
+          }),
+        );
+        expect(result.candidates).toEqual([]);
+        expect(result.activePhases.size).toBe(0);
+        expect(pageJobs).toEqual([]);
+      });
+    });
+
     // STR-015（#3086）：运营列表页按筛选分页取 Job，仓库层一次带回本页
     // 的 Assignment 与总条数。筛选、排序语义与 app/operator/job-rows.ts
     // 的 operatorJobRows 一致（期望顺序在用例里手写，不 import 那边）。
@@ -10684,6 +10861,26 @@ export function repositoryContract(
         await recordRefunded(jobId, second.id, "pi_claim_again", "re_claim_5");
         expect(await repo.claimJobRefundedNotice(jobId)).toBe(second.id);
         // 同键再占：去重
+        expect(await repo.claimJobRefundedNotice(jobId)).toBeNull();
+      });
+
+      it("Job 没有任何退款分录时返回 null 且不占位（#3513）", async () => {
+        const jobId = await paidJob(4, "pi_claim_no_refund");
+
+        // 没写过任何退款分录：没有键可占，返回 null。若实现改成
+        // 「没有退款分录时也插占位」或取非退款分录当键，这条会红
+        expect(await repo.claimJobRefundedNotice(jobId)).toBeNull();
+
+        // 种一条非退款形状的分录（平台收 Service Fee，出向账户不是
+        // REQUESTER:%）也不算：形状条件外，仍返回 null
+        await repo.appendLedgerEntry({
+          at: PUBLISHED_AT,
+          from: `SECURED:${jobId}`,
+          to: "FEE",
+          amount: 530,
+          jobId,
+          memo: "Service Fee",
+        } satisfies NewLedgerEntry);
         expect(await repo.claimJobRefundedNotice(jobId)).toBeNull();
       });
     });
