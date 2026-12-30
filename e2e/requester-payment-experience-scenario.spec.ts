@@ -108,33 +108,34 @@ test.describe.serial("发单付款体验场景", () => {
 
     const pending = "Calculated after choosing a Category";
     const category = page.getByLabel("Category");
-    await page.getByLabel("Job price").fill("150");
+    await page.getByLabel("Job price").fill("120");
     // 未选 Category：Service Fee 行与合计行都显示待计算文案（恰好 2 处），
-    // 不出现 NZ$0.00 或只含 Job 价格的合计 NZ$150.00（价格行本身仍是
-    // NZ$150.00，只出现一次）。
+    // 不出现 NZ$0.00 或只含 Job 价格的合计 NZ$120.00（价格行本身仍是
+    // NZ$120.00，只出现一次）。
     await expect(page.getByText(pending)).toHaveCount(2);
     await expect(page.getByText("NZ$0.00")).toHaveCount(0);
-    await expect(page.getByText("NZ$150.00")).toHaveCount(1);
+    await expect(page.getByText("NZ$120.00")).toHaveCount(1);
 
     // 选 house-cleaning（不选 plumbing：main-flow 会改它的费率参数）：
     // 生效费率是全局初始值（Service Fee 5% + $0、支付手续费 2.7% + $0.30，
-    // 基数是价格 + Service Fee）：15000 分的 Service Fee 750、支付手续费
-    // 15750 × 2.7% + 30 = 455、合计 16205（算法同 main-flow 的 #305）。
+    // 基数是价格 + Service Fee）：12000 分的 Service Fee 600、支付手续费
+    // 12600 × 2.7% + 30 = 370、合计 12970（已拍板示例 120.00 / 6.00 /
+    // 3.70 = 129.70，算法同 main-flow 的 #305）。
     // 选完断言值（#3461）：水合把值重置成空时当场红，不等合计卡金额。
     await category.selectOption("house-cleaning");
     await expect(category).toHaveValue("house-cleaning");
-    await page.getByLabel("Job price").fill("150");
+    await page.getByLabel("Job price").fill("120");
     await expect(page.getByText(pending)).toHaveCount(0);
     // 预览行按行元素断言（#1101）：从行标签向上取一行，断言同行金额。
     await expect(
       page.getByText("Service Fee", { exact: true }).locator(".."),
-    ).toContainText("NZ$7.50");
+    ).toContainText("NZ$6.00");
     await expect(
       page.getByText("Payment Fee", { exact: true }).locator(".."),
-    ).toContainText("NZ$4.55");
+    ).toContainText("NZ$3.70");
     await expect(
       page.getByText("Total due", { exact: true }).locator(".."),
-    ).toContainText("NZ$162.05");
+    ).toContainText("NZ$129.70");
   });
 
   // 步骤 2（#3339 可见结果 2）：付款回跳确认中 → 到账免刷新。e2e 没有
@@ -164,7 +165,12 @@ test.describe.serial("发单付款体验场景", () => {
           publishedAt: new Date(),
           category: snapshotOf(preset),
         },
-        { price: assertCents(12_000), fee: assertCents(600) },
+        {
+          price: assertCents(12_000),
+          fee: assertCents(600),
+          // 支付手续费按全局 2.7% + $0.30、基数价格 + Service Fee：370（缺省 0 时合计只有 126.00）。
+          paymentFee: assertCents(370),
+        },
       );
       const intentId = `pi_e2e_3409_${job.id}`;
       await repo.setJobPaymentIntent(job.id, intentId);
@@ -185,11 +191,16 @@ test.describe.serial("发单付款体验场景", () => {
       await expect(confirmingNotice).toHaveCount(1);
       await expect(confirmingNotice).toBeVisible();
       await expect(page.getByRole("link", { name: "Pay now" })).toHaveCount(0);
+      // 合计行与状态签一致：确认中时合计行标签也是确认中，金额 = 三项合计。
+      const confirmingTotal = page.getByText("Total due (confirming payment)", {
+        exact: true,
+      });
+      await expect(confirmingTotal).toHaveCount(1);
+      await expect(confirmingTotal.locator("..")).toContainText("NZ$129.70");
 
       // 不刷新：页面里留个标记，状态推进后标记还在就说明没有整页重载。
       await page.evaluate(() => {
-        (window as unknown as { __e2e3409Paid?: boolean }).__e2e3409Paid =
-          true;
+        (window as unknown as { __e2e3409Paid?: boolean }).__e2e3409Paid = true;
       });
       // 到账；轮询在浏览器端（app/requester/payment-return.ts，每 2 秒
       // 一次），状态签免刷新翻转，打开页面后要尽快模拟到账。
@@ -202,6 +213,11 @@ test.describe.serial("发单付款体验场景", () => {
       // 新状态签在且唯一之后再否定：确认中的状态签与提示都消失。
       await expect(confirmingBadge).toHaveCount(0);
       await expect(confirmingNotice).toHaveCount(0);
+      // 合计行随状态签回到「Total due」，金额不变。
+      const paidTotal = page.getByText("Total due", { exact: true });
+      await expect(paidTotal).toHaveCount(1);
+      await expect(paidTotal.locator("..")).toContainText("NZ$129.70");
+      await expect(confirmingTotal).toHaveCount(0);
       expect(
         await page.evaluate(
           () =>
@@ -253,9 +269,7 @@ test.describe.serial("发单付款体验场景", () => {
       // 确认框开着时 webhook 先到：补付转 applied，价格与账本已变。
       await confirmLateTopUp(topUp.id, intentId);
       expect((await repo.getTopUp(topUp.id))?.status).toBe("applied");
-      expect((await repo.getJob(job.id))?.price).toBe(
-        TOP_UP_NEW_PRICE_CENTS,
-      );
+      expect((await repo.getJob(job.id))?.price).toBe(TOP_UP_NEW_PRICE_CENTS);
       const ledgerAfterWebhook = await ledgerCount(job.id);
 
       // 确认框里的按钮和触发按钮同名，要在 dialog 范围内定位。
@@ -276,9 +290,7 @@ test.describe.serial("发单付款体验场景", () => {
       // 页面仍停在详情页；价格与账本不再变。
       await expect(page).toHaveURL(new RegExp(`/requester/jobs/${job.id}$`));
       expect((await repo.getTopUp(topUp.id))?.status).toBe("applied");
-      expect((await repo.getJob(job.id))?.price).toBe(
-        TOP_UP_NEW_PRICE_CENTS,
-      );
+      expect((await repo.getJob(job.id))?.price).toBe(TOP_UP_NEW_PRICE_CENTS);
       expect(await ledgerCount(job.id)).toBe(ledgerAfterWebhook);
     } finally {
       if (jobId !== undefined) {
