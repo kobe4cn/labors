@@ -100,7 +100,7 @@ export default {
   "operator.jobDetail.events.abandon.variationServiceFee":
     "Variation Service Fee refund {amount}",
   "operator.jobDetail.events.abandon.variationPaymentFee":
-    "Variation payment fee refund {amount}",
+    "Variation Payment Fee refund {amount}",
   "operator.jobDetail.events.abandon.variationTotal": "Total refund {amount}",
   // Location tiers (LocationCheckView): exact distances are filled by
   // formatExactDistance (<1000 m → {m}, ≥1000 m → {km}, #2847). Wording aligns with the Dispute

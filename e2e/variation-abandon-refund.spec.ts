@@ -314,7 +314,7 @@ async function expectVariationRefundCard(
   const rows = [
     ["Variation amount", amounts.amount],
     ["Variation Service Fee", amounts.serviceFee],
-    ["Variation payment fee", amounts.paymentFee],
+    ["Variation Payment Fee", amounts.paymentFee],
     ["Refund total", amounts.total],
   ] as const;
   for (const [label, cents] of rows) {
@@ -346,7 +346,7 @@ function abandonedDetailText(input: {
     "Less than 24 hours before the time window",
     `Variation amount refund ${nzd(input.amount)}`,
     `Variation Service Fee refund ${nzd(input.serviceFee)}`,
-    `Variation payment fee refund ${nzd(input.paymentFee)}`,
+    `Variation Payment Fee refund ${nzd(input.paymentFee)}`,
     `Total refund ${nzd(input.total)}`,
   ].join(" · ");
 }
