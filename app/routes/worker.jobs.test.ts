@@ -1139,9 +1139,12 @@ describe("/worker/jobs loader：分页快照与全量路径对照（#3365）", (
    * worker-1 是 newcomer → waiting，行带 opensAt）。边界单的开始时间
    * 都在全部普通单之后，一旦被错放会挤进第 1/2 页：
    * - slot 40 Warkworth（约 60 km，半径 50 km 外，可见性按不存在处理）；
-   * - slot 41 requester-3（临时造的用户）的单被 Block。
-   * 两套路径都必须把这些边界单当不存在：可见 36 张，pageSize 30 时
-   * 第 1 页 30 张、第 2 页 6 张。
+   * - slot 41 requester-3（临时造的用户）的单被 Block；
+   * - slot 42 要求 plumber Credential，worker-1 没有有效的（只有一张
+   *   已过期的 plumber），Credential 过滤按不存在处理。
+   * 两套路径都必须把这些边界单当不存在。另有 slot 43 要求 electrician，
+   * worker-1 持有有效的 electrician——锁「有效集合」这一侧，它可见、
+   * 排在最后：可见 37 张，pageSize 30 时第 1 页 30 张、第 2 页 7 张。
    */
   async function seedComparisonFixture(): Promise<Job[]> {
     const repo = workerRouteState.repo!;
@@ -1195,7 +1198,41 @@ describe("/worker/jobs loader：分页快照与全量路径对照（#3365）", (
       requesterId: "requester-3",
     });
     await repo.setRequesterMark("requester-3", "worker-1", "block");
-    return [...jobs, far, blocked];
+    // Credential 边界（#3365 review）：分页路径在快照事务里重新实现了
+    // Credential 过滤，单独锁住。worker-1 的 plumber 已过期（不在有效
+    // 集合里）、electrician 有效（到期日在夹具钟 2027-01-10 之后）。
+    await repo.createWorkerCredential({
+      id: "wc-3365-plumber",
+      workerId: "worker-1",
+      typeId: "plumber",
+      licenceNumber: "PL-3365",
+      photoRef: "photo/wc-3365-plumber",
+      status: "verified",
+      expiresAt: new Date("2027-01-01T00:00:00.000Z"),
+      reviewedBy: "operator-1",
+      reviewedAt: new Date("2026-06-01T00:00:00.000Z"),
+      submittedAt: new Date("2026-06-01T00:00:00.000Z"),
+    });
+    await repo.createWorkerCredential({
+      id: "wc-3365-electrician",
+      workerId: "worker-1",
+      typeId: "electrician",
+      licenceNumber: "EW-3365",
+      photoRef: "photo/wc-3365-electrician",
+      status: "verified",
+      expiresAt: new Date("2027-06-01T00:00:00.000Z"),
+      reviewedBy: "operator-1",
+      reviewedAt: new Date("2026-06-01T00:00:00.000Z"),
+      submittedAt: new Date("2026-06-01T00:00:00.000Z"),
+    });
+    const lacking = await seedOpenJob(repo, undefined, { slot: 42 });
+    await repo.updateJob({ ...lacking, requiredCredentials: ["plumber"] });
+    const credentialed = await seedOpenJob(repo, undefined, { slot: 43 });
+    await repo.updateJob({
+      ...credentialed,
+      requiredCredentials: ["electrician"],
+    });
+    return [...jobs, far, blocked, lacking, credentialed];
   }
 
   /**
@@ -1227,11 +1264,15 @@ describe("/worker/jobs loader：分页快照与全量路径对照（#3365）", (
     const commands = await commandsOf();
     const full = await commands.listOpenJobsWithRequesterRating();
 
-    // 夹具自检：36 张可见（Warkworth 与被 Block 的两张按不存在处理），
-    // 默认序就是 slot 序——slot 32/33 并列保持种入次序（排序稳定）。
-    expect(full.map((row) => row.job.id)).toEqual(
-      jobs.slice(0, 36).map((job) => job.id),
-    );
+    // 夹具自检：37 张可见（Warkworth、被 Block、缺有效 plumber 的三张
+    // 按不存在处理；持有效 electrician 的 slot 43 可见、排最后），默认
+    // 序就是 slot 序——slot 32/33 并列保持种入次序（排序稳定）。
+    const [, , lacking, credentialed] = jobs.slice(36);
+    expect(full.map((row) => row.job.id)).toEqual([
+      ...jobs.slice(0, 36).map((job) => job.id),
+      credentialed.id,
+    ]);
+    expect(full.map((row) => row.job.id)).not.toContain(lacking.id);
     // 行键两路径同形：waiting 行带 opensAt（同一 Date），送货单行带
     // pickupToDropoffKm——下面的逐页 toEqual 已含，这里先点名。
     const waitingRow = full.find((row) => row.job.id === jobs[35].id);
@@ -1285,6 +1326,11 @@ describe("/worker/jobs loader：分页快照与全量路径对照（#3365）", (
           expected.length,
         ]);
         expect(result.rows).toEqual(expected.slice((page - 1) * 30, page * 30));
+        // Credential 边界点名：缺有效 Credential 的单不进任何一页（上面
+        // total 已锁它不计入）。
+        expect(result.rows.map((row) => row.job.id)).not.toContain(
+          lacking.id,
+        );
       }
       // ?page=999 压回最后一页，行也是最后一页的行。
       const overflow = await commands.listOpenJobsPageWithRequesterRating({
@@ -1296,6 +1342,14 @@ describe("/worker/jobs loader：分页快照与全量路径对照（#3365）", (
       expect(overflow.page).toBe(pages);
       expect(overflow.rows).toEqual(expected.slice((pages - 1) * 30));
     }
+    // 有效集合一侧：持有效 electrician 的 slot 43 在默认视图第 2 页末尾。
+    const secondPage = await commands.listOpenJobsPageWithRequesterRating({
+      sort: "start",
+      page: 2,
+      pageSize: 30,
+    });
+    expect(secondPage.total).toBe(37);
+    expect(secondPage.rows.at(-1)?.job.id).toBe(credentialed.id);
 
     // 距离序自检：Ōtāhuhu（<1 km）最先；Mt Wellington 群（约 3.5 km）
     // 在 Pukekohe（约 29 km）之前。并列 km 的按开始时间（slot 序），
