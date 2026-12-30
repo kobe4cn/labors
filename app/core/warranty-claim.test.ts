@@ -4173,6 +4173,23 @@ describe("Warranty Claim 四步的站内通知（#2823 拆 2/3）", () => {
     expect("amount" in recoveryEvent).toBe(false);
   });
 
+  it("另派返修重复确认、并发确认：原 Worker 仍只收一条 warrantyRecoveryRecorded（#3516）", async () => {
+    const ctx = await assignedRepairCtx();
+    const { claims, notifier, raised } = ctx;
+    await claims.submitAssignedRepair("w2", raised.id);
+    const results = await Promise.allSettled([
+      claims.confirm("r1", raised.id),
+      claims.confirm("r1", raised.id),
+    ]);
+    expect(results.filter((r) => r.status === "fulfilled")).toHaveLength(1);
+    await expect(claims.confirm("r1", raised.id)).rejects.toThrow(
+      WarrantyClaimStateError,
+    );
+    expect(
+      sent(notifier).filter((n) => n.event.kind === "warrantyRecoveryRecorded"),
+    ).toHaveLength(1);
+  });
+
   it("另派因 Guarantee 额度不足被拒：谁都不发（#3516）", async () => {
     const ctx = await refusedClaim();
     const { claims, notifier, raised, store } = ctx;

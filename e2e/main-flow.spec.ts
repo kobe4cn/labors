@@ -29038,6 +29038,7 @@ test.describe.serial("主链路", () => {
     const recoveryContext = await browser.newContext({
       baseURL: process.env.E2E_BASE_URL,
       viewport: { width: 393, height: 852 },
+      deviceScaleFactor: 3,
     });
     const recoveryPage = await recoveryContext.newPage();
     try {
@@ -29053,6 +29054,9 @@ test.describe.serial("主链路", () => {
       await recoveryPage.screenshot({
         path: "test-results/worker-3516-recovery-notification-zh-393.png",
       });
+      expect(
+        await pngSize("test-results/worker-3516-recovery-notification-zh-393.png"),
+      ).toEqual({ width: 393 * 3, height: 852 * 3 });
       await switchLang(recoveryPage, "en", "/worker/notifications");
       const enItem = recoveryPage.getByRole("button", {
         name: `The platform paid a warranty refund for job "${jobTitle}" and recorded a Recovery against you`,
@@ -29063,6 +29067,9 @@ test.describe.serial("主链路", () => {
       await recoveryPage.screenshot({
         path: "test-results/worker-3516-recovery-notification-en-393.png",
       });
+      expect(
+        await pngSize("test-results/worker-3516-recovery-notification-en-393.png"),
+      ).toEqual({ width: 393 * 3, height: 852 * 3 });
       await enItem.click();
       await expect(recoveryPage).toHaveURL(
         `/worker/assignments/${assignment.id}`,
