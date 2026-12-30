@@ -1485,7 +1485,14 @@ export class PostgresRepository implements Repository {
     // 读全在同一个 REPEATABLE READ 快照里——候选与本页完整行一定对得上，
     // 不丢单，也不需要补取。事务占着一条连接直到 pick 结束，pick 必须
     // 是同步纯计算（见 ports/job.ts）。
-    return this.db.transaction(
+    //
+    // 刻意走 baseDb（#3365，#3551 review）：this.db 在环境事务里会换成
+    // 外层 tx，这里的 transaction 退化成 savepoint——REPEATABLE READ 和
+    // READ ONLY 都不会生效，快照语义就没了。抢单列表是读路径，正常不
+    // 在 runAudited 里调，但端口自己保证独立：无论从哪条路进来，这里
+    // 永远开一个新的顶层只读事务（行为有 postgres-repository.test.ts
+    // 的「环境事务里的未提交行不可见」用例锁住）。
+    return this.baseDb.transaction(
       async (tx) => {
         // 窄列候选（#3360）：只取可见性 / Credential / Block / 排序 /
         // 距离 / 有空过滤要读的列。工种走 category_snapshot->>'categoryId'，
