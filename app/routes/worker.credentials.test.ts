@@ -924,14 +924,21 @@ describe("/worker/credentials 驳回理由按阅读者语言机翻（#3537）", 
     expect(translator.calls).toHaveLength(0);
 
     const html = renderPage(Page, result);
-    // 每张卡片各显示自己的译文（先断言两段译文都在，再数标记数）。
-    expect(html).toContain(firstTranslated);
-    expect(html).toContain(secondTranslated);
-    expect(html.match(/Machine translated/g)).toHaveLength(2);
-    expect(html.match(/Show original/g)).toHaveLength(2);
-    // 原文收进展开区，仍在页面里。
-    expect(html).toContain(REASON);
-    expect(html).toContain(secondReason);
+    // 按 testid 取出两张卡片的驳回理由 dd，逐个断言各自的译文、机翻标记、
+    // Show original 与收进展开区的原文。
+    const reasons = html.match(
+      /data-testid="credential-reject-reason"[^>]*>([\s\S]*?)<\/dd>/g,
+    );
+    expect(reasons).toHaveLength(2);
+    for (const [dd, translated, original] of [
+      [reasons![0]!, firstTranslated, REASON],
+      [reasons![1]!, secondTranslated, secondReason],
+    ] as const) {
+      expect(dd).toContain(translated);
+      expect(dd).toContain("Machine translated");
+      expect(dd).toContain("Show original");
+      expect(dd).toContain(original);
+    }
   });
 
   it("zh-CN 阅读者：理由同语言，不下发译文、页面显示原文、无机翻标记，缓存与 Translator 都不调", async () => {
@@ -987,8 +994,15 @@ describe("/worker/credentials 驳回理由按阅读者语言机翻（#3537）", 
     expect(result.rows[0]!.rejectReason).toBe(REASON);
 
     const html = renderPage(Page, result);
-    expect(html).toContain(REASON);
-    expect(html).not.toContain("Machine translated");
+    // 先断言驳回理由 dd 恰好 1 个且含原文，再在 dd 内做否定断言。
+    const reasons = html.match(
+      /data-testid="credential-reject-reason"[^>]*>([\s\S]*?)<\/dd>/g,
+    );
+    expect(reasons).toHaveLength(1);
+    expect(reasons![0]).toContain(REASON);
+    expect(reasons![0]).not.toContain("Machine translated");
+    expect(reasons![0]).not.toContain("Show original");
+    expect(reasons![0]).not.toContain("<details");
     // 一次翻译失败恰好记一行 console.error，文案固定、不带正文（#1361）。
     expect(err.mock.calls).toEqual([["内容翻译失败，显示原文（Error）"]]);
     err.mockRestore();
