@@ -10408,6 +10408,104 @@ export function repositoryContract(
       ).toEqual([charge.id]);
     });
 
+    // #3574：按账户读分录，语义与「整表读后按 e.from / e.to 在 accounts
+    // 里过滤」逐条一致——按 seq 升序（= 插入顺序）、from 与 to 都命中
+    // 只返回一次、不带 jobId 的分录（打款、Recovery、Bonus）也在其中、
+    // 别的账户的分录不混进来。账户名含 FEE、BONUS 等固定名，不做 id
+    // 形状过滤。
+    it("listLedgerEntriesForAccounts 返回 from 或 to 命中的分录：seq 升序、无 jobId 的分录包含、from 与 to 都命中只返回一次、别的账户不出现（#3574）", async () => {
+      const worker = "worker-1";
+      const bonus = await repo.appendLedgerEntry({
+        at: PUBLISHED_AT,
+        from: "BONUS",
+        to: `PAYABLE:${worker}`,
+        amount: 4_500,
+        memo: "additional bonus",
+      } satisfies NewLedgerEntry);
+      const acceptance = await repo.appendLedgerEntry({
+        at: new Date(PUBLISHED_AT.getTime() + 1_000),
+        from: "SECURED:job-1",
+        to: `PAYABLE:${worker}`,
+        amount: 10_000,
+        jobId: "job-1",
+        memo: "acceptance transfer for job-1",
+      } satisfies NewLedgerEntry);
+      // from 与 to 都命中：只出现一次（PAYABLE:worker-1 → RECOVERY:worker-1
+      // 这类账户内部转移）。
+      const recovery = await repo.appendLedgerEntry({
+        at: new Date(PUBLISHED_AT.getTime() + 2_000),
+        from: `PAYABLE:${worker}`,
+        to: `RECOVERY:${worker}`,
+        amount: 10_000,
+        memo: "recovery hold",
+      } satisfies NewLedgerEntry);
+      const payout = await repo.appendLedgerEntry({
+        at: new Date(PUBLISHED_AT.getTime() + 3_000),
+        from: `PAYABLE:${worker}`,
+        to: `PAYOUT_PENDING:${worker}`,
+        amount: 4_500,
+        memo: "payout without job",
+      } satisfies NewLedgerEntry);
+      // 别的账户的分录：from、to 都不在查询列表里。
+      await repo.appendLedgerEntry({
+        at: new Date(PUBLISHED_AT.getTime() + 4_000),
+        from: "SECURED:job-2",
+        to: "PAYABLE:worker-2",
+        amount: 20_000,
+        jobId: "job-2",
+        memo: "acceptance transfer for job-2",
+      } satisfies NewLedgerEntry);
+
+      // 前置：五条都写进去了（过滤不是因为不存在）。
+      const all = await repo.listLedgerEntries();
+      expect(all).toHaveLength(5);
+
+      const accounts = [`PAYABLE:${worker}`, "BONUS"];
+      // 与「整表读后按 from / to 过滤」完全一致（含顺序）。
+      expect(await repo.listLedgerEntriesForAccounts(accounts)).toEqual(
+        all.filter(
+          (e) => accounts.includes(e.from) || accounts.includes(e.to),
+        ),
+      );
+      expect(
+        (await repo.listLedgerEntriesForAccounts(accounts)).map((e) => e.id),
+      ).toEqual([bonus.id, acceptance.id, recovery.id, payout.id]);
+      // accounts 里有重复账户：结果与去重后一致（不重复返回）。
+      expect(
+        await repo.listLedgerEntriesForAccounts([
+          `PAYABLE:${worker}`,
+          "BONUS",
+          `PAYABLE:${worker}`,
+        ]),
+      ).toEqual(await repo.listLedgerEntriesForAccounts(accounts));
+      // 形状合法但不存在的账户：返回 []。
+      expect(
+        await repo.listLedgerEntriesForAccounts(["PAYABLE:worker-9"]),
+      ).toEqual([]);
+      // 固定账户名 FEE 也能查（不做 id 形状过滤）。
+      await repo.appendLedgerEntry({
+        at: new Date(PUBLISHED_AT.getTime() + 5_000),
+        from: "SECURED:job-2",
+        to: "FEE",
+        amount: 2_000,
+        memo: "service fee",
+      } satisfies NewLedgerEntry);
+      expect(
+        (await repo.listLedgerEntriesForAccounts(["FEE"])).map((e) => e.id),
+      ).toEqual(
+        (await repo.listLedgerEntries())
+          .filter((e) => e.from === "FEE" || e.to === "FEE")
+          .map((e) => e.id),
+      );
+    });
+
+    // 空数组不查库、返回 []（#3574）：调用方没有账户可查时连库都不碰。
+    it("listLedgerEntriesForAccounts 对空数组返回 []", async () => {
+      await expect(
+        repo.listLedgerEntriesForAccounts([]),
+      ).resolves.toEqual([]);
+    });
+
     // #1017：Additional Bonus 记录与账本条目同一事务写入。fake 不查
     // 外键、PG 查，所以先建 worker 和 operator 两个用户；失败回滚不在
     // 契约里测（注入手段两边不同），fake 在 app/core/fakes.test.ts、

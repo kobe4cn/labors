@@ -374,6 +374,22 @@ describePg("迁移", () => {
     ]);
   });
 
+  // #3574：按账户读账本分录的两个 (account, seq) 索引。断言建出来的
+  // 索引定义本身，不只是 schema 声明。
+  it("迁移给 ledger_entries 的 from_account 与 to_account 建了索引（#3574）", async () => {
+    const { rows } = await pool.query<{ indexdef: string }>(
+      `SELECT indexdef FROM pg_indexes
+        WHERE indexname IN
+          ('ledger_entries_from_account_seq_idx',
+           'ledger_entries_to_account_seq_idx')
+        ORDER BY indexname`,
+    );
+    expect(rows.map((row) => row.indexdef)).toEqual([
+      "CREATE INDEX ledger_entries_from_account_seq_idx ON public.ledger_entries USING btree (from_account, seq)",
+      "CREATE INDEX ledger_entries_to_account_seq_idx ON public.ledger_entries USING btree (to_account, seq)",
+    ]);
+  });
+
   // #3110：迁移给存量行补的默认值是 custom——实际查库验证（迁移跑过
   // 之后 information_schema 里的列默认值）。
   it("auto_grab_rules.slot_mode 迁移默认值是 custom（#3110）", async () => {
@@ -5322,6 +5338,129 @@ describePg("claimJobRefundedNotice / listRegistrableRefundEntries EXPLAIN（PG �
       ).toEqual([]);
       expect(await repo.listLedgerEntriesForJob("\u0000job")).toEqual([]);
       expect(await repo.listLedgerEntriesForJob("")).toEqual([]);
+      expect(query).not.toHaveBeenCalled();
+    } finally {
+      query.mockRestore();
+    }
+  });
+});
+
+// 按账户读账本分录走索引（#3574，PG 专属）：工人收入页、工人订单列表、
+// Recovery 规则按 from / to 账户过滤并按 seq 排序，没有索引就是全表扫；
+// 账本只追加不删，规模线性增长。OR 查询两列各走一个 (account, seq) 索引
+// （BitmapOr 合并，#3485 同款写法）。
+describePg("listLedgerEntriesForAccounts EXPLAIN（PG 专属，#3574）", () => {
+  let pool: Pool;
+  let repo: PostgresRepository;
+  const AT = new Date("2026-06-02T09:30:00.000Z");
+
+  beforeAll(async () => {
+    pool = new Pool({ connectionString: pgTestUrl() });
+    await runMigrations(pool);
+  });
+
+  afterAll(async () => {
+    await pool.end();
+  });
+
+  beforeEach(async () => {
+    await truncateAll(pool);
+    repo = new PostgresRepository(pool);
+  });
+
+  /** 5 万条分录分散到 5000 个 worker（每账户 10 条，from、to 两列各
+   *  约一半）：奇数行是验收转入（to = PAYABLE:<w>），偶数行是打款
+   *  （from = PAYABLE:<w>，无 jobId）。查一个账户等于命中两列各 0.02%，
+   *  规划器该对两列各走一个索引 BitmapOr 合并，而不是全表。 */
+  async function seedLedgerForAccounts(): Promise<string> {
+    await pool.query(
+      `INSERT INTO ledger_entries (id, at, from_account, to_account, amount, job_id, memo)
+       SELECT 'explain-account-' || g, $1,
+          CASE WHEN g % 2 = 0
+            THEN 'PAYABLE:explain-worker-' || ((g % 5000) + 1)
+            ELSE 'SECURED:explain-job-' || ((g % 5000) + 1) END,
+          CASE WHEN g % 2 = 0
+            THEN 'PAYOUT_PENDING:explain-worker-' || ((g % 5000) + 1)
+            ELSE 'PAYABLE:explain-worker-' || ((g % 5000) + 1) END,
+          1000,
+          CASE WHEN g % 2 = 0 THEN NULL ELSE 'explain-job-' || ((g % 5000) + 1) END,
+          'acceptance transfer / payout'
+       FROM generate_series(1, 50000) AS g`,
+      [AT],
+    );
+    // ANALYZE 刷新统计：truncate 后 reltuples 归 0，不刷新规划器看不见规模差
+    await pool.query("ANALYZE ledger_entries");
+    return "explain-worker-1";
+  }
+
+  /** 在 client 事务里 EXPLAIN（SET LOCAL 只在事务里生效）：只关
+   *  seqscan，不能关 bitmapscan——OR 一般走 BitmapOr。 */
+  async function explainPlan(sql: { text: string; values: unknown[] }) {
+    const client = await pool.connect();
+    const nodeTypes: string[] = [];
+    const indexNames: string[] = [];
+    const relationNames: string[] = [];
+    let rolledBack = false;
+    try {
+      await client.query("BEGIN");
+      await client.query("SET LOCAL enable_seqscan = off");
+      const explained = await client.query<{ "QUERY PLAN": unknown }>(
+        `EXPLAIN (FORMAT JSON) ${sql.text}`,
+        sql.values,
+      );
+      await client.query("ROLLBACK");
+      rolledBack = true;
+      const plan = explained.rows[0]?.["QUERY PLAN"];
+      assert(Array.isArray(plan));
+      const [entry] = plan;
+      assert(typeof entry === "object" && entry !== null && "Plan" in entry);
+      collectPlanNodes(entry.Plan, nodeTypes, indexNames, relationNames);
+    } finally {
+      if (!rolledBack) await client.query("ROLLBACK").catch(() => {});
+      client.release();
+    }
+    return { nodeTypes, indexNames, relationNames };
+  }
+
+  /** spy 出方法的 SQL 文本与参数（#3485 同款）。 */
+  async function sqlOf(repoCall: () => Promise<unknown>) {
+    const query = vi.spyOn(pool, "query");
+    try {
+      await repoCall();
+      expect(query).toHaveBeenCalledTimes(1);
+      const [call] = query.mock.calls;
+      assert(call !== undefined);
+      return sqlAndValuesOf(call);
+    } finally {
+      query.mockRestore();
+    }
+  }
+
+  it("listLedgerEntriesForAccounts 的 SQL 走 from / to 两个账户索引、ledger_entries 无 Seq Scan（#3574）", async () => {
+    const worker = await seedLedgerForAccounts();
+    const sql = await sqlOf(() =>
+      repo.listLedgerEntriesForAccounts([`PAYABLE:${worker}`]),
+    );
+    // 否定断言之前先断言两个索引名确实出现：计划坏了（比如改走 pkey
+    // 嵌套循环）不能让「没有 Seq Scan」空过
+    const { nodeTypes, indexNames, relationNames } =
+      await explainPlan(sql);
+    expect(indexNames).toContain("ledger_entries_from_account_seq_idx");
+    expect(indexNames).toContain("ledger_entries_to_account_seq_idx");
+    expect(relationNames).toHaveLength(nodeTypes.length);
+    const seqScanOnLedger = nodeTypes.filter(
+      (type, i) => type === "Seq Scan" && relationNames[i] === "ledger_entries",
+    );
+    expect(seqScanOnLedger).toEqual([]);
+  });
+
+  // 空数组：返回 [] 且不发查询（#3574，契约只断结果，发不发查询只有
+  // PG 侧能 spy）。
+  it("listLedgerEntriesForAccounts 空数组不发查询（#3574）", async () => {
+    await seedLedgerForAccounts();
+    const query = vi.spyOn(pool, "query");
+    try {
+      expect(await repo.listLedgerEntriesForAccounts([])).toEqual([]);
       expect(query).not.toHaveBeenCalled();
     } finally {
       query.mockRestore();

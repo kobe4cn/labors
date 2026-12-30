@@ -3983,6 +3983,29 @@ export class PostgresRepository implements Repository {
     return rows.map(ledgerEntryFromRow);
   }
 
+  async listLedgerEntriesForAccounts(
+    accounts: readonly string[],
+  ): Promise<LedgerEntry[]> {
+    // 账户名含 FEE、BONUS 等固定名（见 app/core/ledger.ts），不做 id
+    // 形状过滤，只去重，空集合不查库。
+    const wanted = [...new Set(accounts)];
+    if (wanted.length === 0) return [];
+    // 一条查询用 OR（#3574：拆两次查再合并会重复、乱序），排序与 fake
+    // 一致（seq 升序 = 写入顺序），from、to 两列分别走
+    // ledger_entries_from_account_seq_idx / ledger_entries_to_account_seq_idx。
+    const rows = await this.db
+      .select()
+      .from(schema.ledgerEntries)
+      .where(
+        or(
+          inArray(schema.ledgerEntries.fromAccount, wanted),
+          inArray(schema.ledgerEntries.toAccount, wanted),
+        ),
+      )
+      .orderBy(schema.ledgerEntries.seq);
+    return rows.map(ledgerEntryFromRow);
+  }
+
   async listGatewayRefundEntryIds(): Promise<Set<string>> {
     // 三路再合并：差额记录与退款记录都可能单独存在（#1036）；拆分路径
     // 只写 parts，合计到分录金额的也算已处理（#2088）——parts 那路按

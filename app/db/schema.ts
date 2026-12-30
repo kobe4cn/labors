@@ -1325,6 +1325,11 @@ export const ledgerEntries = pgTable("ledger_entries", {
   // 账本只追加不删，表线性增长，没有索引就是全表扫描。
 }, (table) => [
   index("ledger_entries_job_id_seq_idx").on(table.jobId, table.seq),
+  // 按账户读账本分录（#3574）：工人收入页、工人订单列表、Recovery 规则
+  // 都按 from / to 账户过滤并按 seq 排序；from、to 各建一个
+  // (account, seq) 索引，OR 查询走 BitmapOr 合并两路结果。
+  index("ledger_entries_from_account_seq_idx").on(table.fromAccount, table.seq),
+  index("ledger_entries_to_account_seq_idx").on(table.toAccount, table.seq),
 ]);
 
 /**
