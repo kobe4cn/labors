@@ -21,6 +21,7 @@ import type { Repository } from "../core/ports";
 import type { Marketplace } from "../core/marketplace";
 import { getServerDisputes, getServerMarketplace } from "../core/marketplace.server";
 import { getServerRepository } from "../db/repository.server";
+import { nzLocalToUtc } from "../i18n/nz-time";
 import type { Lang } from "../i18n";
 import { userDisplayName } from "./user-names";
 
@@ -28,7 +29,7 @@ import { userDisplayName } from "./user-names";
 export interface BonusCandidateSources {
   readonly repo: Pick<
     Repository,
-    | "listAssignments"
+    | "listAssignmentsForBonusMonth"
     | "listJobs"
     | "listLedgerEntries"
     | "listWorkersWithBan"
@@ -37,6 +38,25 @@ export interface BonusCandidateSources {
   >;
   readonly disputes: Pick<Disputes, "listAll">;
   readonly marketplace: Pick<Marketplace, "getReliabilities">;
+}
+
+/** 月份键（YYYY-MM，parseBonusMonth 校验过的格式）的 NZ 本地月首。 */
+function nzMonthStart(monthKey: string): Date {
+  const from = nzLocalToUtc(`${monthKey}-01`, "00:00");
+  if (from === null) {
+    // 格式已过 parseBonusMonth，时区数据异常才可能走到：宁可失败也不给
+    // 出错误的筛选区间。
+    throw new Error(`loadBonusCandidates: cannot resolve month start of ${monthKey}`);
+  }
+  return from;
+}
+
+/** 月份键的下一个月（12 月自动进到次年 1 月，Date.UTC 溢出进位）。 */
+function nextMonthKey(monthKey: string): string {
+  const year = Number(monthKey.slice(0, 4));
+  const month = Number(monthKey.slice(5, 7));
+  const next = new Date(Date.UTC(year, month, 1));
+  return `${next.getUTCFullYear()}-${String(next.getUTCMonth() + 1).padStart(2, "0")}`;
 }
 
 export async function loadBonusCandidates(
@@ -56,7 +76,6 @@ export async function loadBonusCandidates(
   }
 
   const [
-    assignments,
     jobs,
     ledgerEntries,
     disputes,
@@ -64,7 +83,6 @@ export async function loadBonusCandidates(
     tierInputs,
     tierRules,
   ] = await Promise.all([
-    sources.repo.listAssignments(),
     sources.repo.listJobs(),
     sources.repo.listLedgerEntries(),
     sources.disputes.listAll(),
@@ -72,6 +90,39 @@ export async function loadBonusCandidates(
     sources.repo.listWorkerTierInputs(),
     sources.repo.listTierRules(),
   ]);
+
+  // 第二步的窄查询（#3545，不再整表读 Assignment）：ids / jobIds 的参数
+  // 要从 disputes 与 ledgerEntries 里算出来，只能放在第一步之后。一个月
+  // 的 NZ 本地半开区间 [from, to)，与纯函数 monthKeyOf 的口径（NZ 本地
+  // 日）等价。
+  const from = nzMonthStart(parsedMonth);
+  const to = nzMonthStart(nextMonthKey(parsedMonth));
+  const assignments = await sources.repo.listAssignmentsForBonusMonth({
+    from,
+    to,
+    // 当月财务确认的全退 Dispute（条件 4 的 Acceptance 一半）指向的
+    // Assignment——行本身可能发生在别的月份。
+    ids: disputes.flatMap((record) =>
+      record.verdictKind === "refundRequester" &&
+      record.confirmedAt !== undefined &&
+      from <= record.confirmedAt &&
+      record.confirmedAt < to
+        ? [record.assignmentId]
+        : [],
+    ),
+    // 当月 GUARANTEE → REQUESTER:* 的账本分录（条件 4 的质保一半）的
+    // Job——质保赔付归同 Job 最早 accepted 的行，早于当月的行也要带回
+    // 来。条件与 bonus-candidates.ts 的月份事实一致，只要是超集就行。
+    jobIds: ledgerEntries.flatMap((entry) =>
+      entry.from === "GUARANTEE" &&
+      entry.to.startsWith("REQUESTER:") &&
+      entry.jobId !== undefined &&
+      from <= entry.at &&
+      entry.at < to
+        ? [entry.jobId]
+        : [],
+    ),
+  });
 
   // 显示名在服务端按 lang 取好（user-names 的口径：displayName → 种子
   // 预置名 → id），core 的纯函数只拿字符串。

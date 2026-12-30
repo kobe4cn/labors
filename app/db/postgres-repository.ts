@@ -1,5 +1,5 @@
 import { and, asc, desc, eq, gt, gte, inArray, isNotNull, isNull, like, lt, lte, ne, notExists, notInArray, notLike, or, sql, type SQL } from "drizzle-orm";
-import { alias, unionAll } from "drizzle-orm/pg-core";
+import { alias, unionAll, type AnyPgColumn } from "drizzle-orm/pg-core";
 import { drizzle } from "drizzle-orm/node-postgres";
 import type { Pool } from "pg";
 
@@ -3251,6 +3251,47 @@ export class PostgresRepository implements Repository {
             : undefined,
           plausible.length > 0
             ? inArray(schema.assignments.id, plausible)
+            : undefined,
+        ),
+      )
+      .orderBy(schema.assignments.seq);
+    return rows.map(assignmentFromRow);
+  }
+
+  async listAssignmentsForBonusMonth(opts: {
+    from: Date;
+    to: Date;
+    ids: readonly string[];
+    jobIds: readonly string[];
+  }) {
+    // 形状非法的 id 先滤掉再去重（同 plausibleIds，#325：含 NUL 的串 PG
+    // 直接抛错），为空时对应条件写 undefined 不进 or。
+    const ids = plausibleIds(opts.ids);
+    const jobIds = plausibleIds(opts.jobIds);
+    // 一条查询（#3545）：时间、id、jobId 三类条件 OR，同时命中的行只出
+    // 现一次；排序与 fake 一致（seq 升序 = 写入顺序）。IS NOT NULL 显式
+    // 写出：部分索引 assignments_accepted_at_idx（0126）的谓词要被查询
+    // 条件蕴含，规划器才敢用它；no_show_at / abandoned_at 没有索引，OR
+    // 查询可能走顺序扫描——查库次数恒定即符合 #1101，加索引另开票。
+    const inMonth = (column: AnyPgColumn) =>
+      and(
+        isNotNull(column),
+        gte(column, opts.from),
+        lt(column, opts.to),
+      );
+    const rows = await this.db
+      .select()
+      .from(schema.assignments)
+      .where(
+        or(
+          inMonth(schema.assignments.acceptedAt),
+          inMonth(schema.assignments.noShowAt),
+          inMonth(schema.assignments.abandonedAt),
+          ids.length > 0
+            ? inArray(schema.assignments.id, ids)
+            : undefined,
+          jobIds.length > 0
+            ? inArray(schema.assignments.jobId, jobIds)
             : undefined,
         ),
       )

@@ -21958,9 +21958,9 @@ describePg("seed 的核验记录（#2518：ensureSeedVerified / pgSeedIdentity�
 // loadBonusCandidates 的 PG 集成测试（#2818；守卫 #129 规定连库用例只能
 // 放本文件）：起真库，按 5 条条件造一组数据（每人各踩中一条被排除的条
 // 件，剩下的入名单），断言最终行、合计与「查库次数固定」（验收标准 3）：
-// 名单的 6 类全量读取各一次，Assignment 在名单加载与批量 Reliability 各
-// 读一次（listAssignments 共 2 次，批量内部不按人数重读），不随数据量
-// 增长。
+// 名单的 6 类全量读取各一次，Assignment 在名单加载走按月的窄查询 1 次
+//（#3545，不整表读）+ 批量 Reliability 内部按工人批量读 1 次（#3544），
+// 不随数据量增长。
 describePg("loadBonusCandidates（#2818 Bonus 候选名单，PG）", () => {
   // 2026-12-07 15:00（NZDT）：报表在月末次周跑的时点，目标月份是 2026-11
   //（defaultBonusMonth 的口径）。12 月的事件都是「本月」，用来验证条件
@@ -21975,9 +21975,10 @@ describePg("loadBonusCandidates（#2818 Bonus 候选名单，PG）", () => {
 
   // 查库计数（验收标准 3）：直接盖在共享 repo 实例上（遮住原型方法），
   // 名单加载与批量 Reliability 内部的读取都经过同一个计数器；造数的命令
-  // 不用这 7 个读方法，计数只反映 loadBonusCandidates 本身。
+  // 不用这 8 个读方法，计数只反映 loadBonusCandidates 本身。
   const calls: Record<string, number> = {
     listAssignments: 0,
+    listAssignmentsForBonusMonth: 0,
     listAssignmentsForWorkers: 0,
     listJobs: 0,
     listLedgerEntries: 0,
@@ -21996,6 +21997,7 @@ describePg("loadBonusCandidates（#2818 Bonus 候选名单，PG）", () => {
     const patchable = repo as unknown as Record<string, unknown>;
     for (const method of [
       "listAssignments",
+      "listAssignmentsForBonusMonth",
       "listAssignmentsForWorkers",
       "listJobs",
       "listLedgerEntries",
@@ -22428,10 +22430,12 @@ describePg("loadBonusCandidates（#2818 Bonus 候选名单，PG）", () => {
     });
 
     // 查库次数固定（验收标准 3）：6 类全量读取各一次；Assignment 共 2 次
-    //（名单加载自己的整表读 1 次——#3545 去掉——+ 批量 Reliability 内部
-    // 改走的按工人批量读 1 次，#3544，不按人数重读）。
+    //（名单加载走按月的窄查询 1 次——#3545 不再整表读——+ 批量
+    // Reliability 内部改走的按工人批量读 1 次，#3544，不按人数重读）。
+    // 整表读 listAssignments 留在计数里、断言 0 次（#3545 去掉）。
     expect(calls).toEqual({
-      listAssignments: 1,
+      listAssignments: 0,
+      listAssignmentsForBonusMonth: 1,
       listAssignmentsForWorkers: 1,
       listJobs: 1,
       listLedgerEntries: 1,
@@ -22451,7 +22455,50 @@ describePg("loadBonusCandidates（#2818 Bonus 候选名单，PG）", () => {
     await expect(
       loadBonusCandidates("2025-11", NOW, "en", sourcesWithCounters()),
     ).rejects.toThrow("loadBonusCandidates: month is not a bonus month");
-    expect(Object.values(calls)).toEqual([0, 0, 0, 0, 0, 0, 0, 0, 0]);
+    expect(Object.values(calls)).toEqual([0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+  });
+
+  it("加 100 条别的月份、别的 Job 的 Assignment，调用表与名单不变（#3545）", async () => {
+    const before = await loadBonusCandidates(MONTH, NOW, "en", sourcesWithCounters());
+    const callsBefore = { ...calls };
+
+    // 100 条 12 月（目标月份之外）新 Job、新 Worker 的完成单：时间一侧
+    // 命中不了，id / jobId 也不在任何参数里——窄查询带不回它们，查库
+    // 次数不随全表行数增长（#1101），名单也不变。
+    const noiseAt = new Date("2026-12-10T20:00:00.000Z");
+    await repo.createUser({
+      id: "w-noise",
+      phone: "+6422000099",
+      role: "worker",
+      displayName: "Noise Nelly",
+    });
+    for (const slot of Array.from({ length: 100 }, (_, i) => i)) {
+      const job = await repo.saveJob({
+        requesterId: "requester-1",
+        title: "Bonus noise",
+        description: { text: "noise", lang: "en" },
+        price: 1_000,
+        timeWindow: {
+          start: noiseAt,
+          end: new Date(noiseAt.getTime() + 3_600_000),
+        },
+        status: "open",
+        publishedAt: noiseAt,
+      });
+      const claimed = await repo.claimJob(job.id, "w-noise", noiseAt);
+      if (claimed === undefined) {
+        throw new Error(`noise claim ${slot} failed`);
+      }
+      await repo.transitionAssignment(
+        { ...claimed, status: "accepted", acceptedAt: noiseAt },
+        FROM_GRABBED,
+      );
+    }
+
+    for (const key of Object.keys(calls)) calls[key] = 0;
+    const after = await loadBonusCandidates(MONTH, NOW, "en", sourcesWithCounters());
+    expect(calls).toEqual(callsBefore);
+    expect(after).toEqual(before);
   });
 });
 
