@@ -118,8 +118,10 @@ export interface RequesterMarkCommands {
    *（../open-phase-access，纯函数）同步判定：没有阶段记录的单直接判
    * open。与 accessFromPhase 等价——Tier 资格是 Worker 级的，整批共用
    * 一次；openPhaseAccess 只在 Priority Window 分支读 tierAllowsPriority，
-   * 读法是 isFavorite || tierAllowsPriority。#3365 在只读快照事务里做
-   * 同步判定，依赖的就是这一步与纯函数的拆分。
+   * 读法是 isFavorite || tierAllowsPriority。全量路径
+   * openPhaseAccessForJobs 仍走这一步；#3365 的分页快照事务最初也用它，
+   * #3568 起改走 openPhaseBrowseContext（开放阶段并入快照，事务外不再
+   * 查一次），依赖的「准备与纯函数拆分」不变。
    */
   prepareOpenPhaseAccess(
     workerId: string,
@@ -129,6 +131,21 @@ export interface RequesterMarkCommands {
     phases: ReadonlyMap<string, JobOpenPhase>;
     tierAllowsPriority: boolean;
   }>;
+  /**
+   * 抢单列表分页版的浏览上下文（#3568）：同步返回当前时刻，不查库——
+   * 开放阶段由调用方拿着这个 now 在 browseOpenJobs 的只读快照事务里查
+   * （端口已带仍生效阶段的查询），事务外不再预先查一次。Tier 不在这里
+   * 算：返回的 tierAllowsPriority 是惰性函数，调用（事务结束后）才照
+   * prepareOpenPhaseAccess 的口径算一次 Tier（tierForWorkerOnce，共用
+   * tierMemo），senior / certified 返回 true。pick 必须同步（#3360），
+   * 事务里一律按「Tier 不放行」判定，本页有 waiting 行时调用方才调
+   * tierAllowsPriority 把这些行改回 open——本页没有 waiting 行时 Tier
+   * 一次都不算。
+   */
+  openPhaseBrowseContext(
+    workerId: string,
+    tierMemo?: TierMemo,
+  ): { now: Date; tierAllowsPriority: () => Promise<boolean> };
   /**
    * 批量版（#2474，#3299 起走 prepareOpenPhaseAccess + 同步判定）：
    * 阶段整批读一次（repo.listActiveOpenJobPhases，只取仍生效的，
@@ -207,6 +224,21 @@ export function createRequesterMarkCommands(
     return { now, phases, tierAllowsPriority };
   }
 
+  // 分页快照路径的浏览上下文（#3568）：只同步取 now，Tier 挪到惰性
+  // 函数——调用时（事务结束后）才查库，不调就不算。口径同
+  // prepareOpenPhaseAccess：senior / certified 算有 Priority 资格；
+  // tierMemo 照传（#1050），一个请求内至多算一次。
+  function openPhaseBrowseContext(workerId: string, tierMemo?: TierMemo) {
+    const now = ctx.clock.now();
+    return {
+      now,
+      async tierAllowsPriority(): Promise<boolean> {
+        const { tier } = await tierForWorkerOnce(repo, workerId, now, tierMemo);
+        return tier === "senior" || tier === "certified";
+      },
+    };
+  }
+
   return {
     async markWorker(ownerId, workerId, kind) {
       await requireWorkerAccount(repo, workerId);
@@ -230,6 +262,7 @@ export function createRequesterMarkCommands(
       return accessFromPhase(phase, ctx.clock.now(), workerId, mark, tierMemo);
     },
     prepareOpenPhaseAccess,
+    openPhaseBrowseContext,
     async openPhaseAccessForJobs(jobs, workerId, marks, tierMemo) {
       // 准备一次（阶段 + Tier），逐张同步判定（#3299）：批量路径里不再
       // 每张单一个 await，15–17ms 的逐张开销没有了。判定本体

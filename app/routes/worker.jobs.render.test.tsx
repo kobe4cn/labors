@@ -734,8 +734,37 @@ describe("/worker/jobs 渲染：Ban 提示（#2010）", () => {
     // 译文时只显示原文）。
     expect(segment).toContain("<p>Reason:</p>");
     expect(segment).toContain("Repeated no-shows after acceptance");
+    // 没有译文（同语言 / 上游失败，loader 不下发 translatedReason）时
+    // 不出机翻标记与展开区：先断言理由正文出现，否定断言不是空过（#1101）。
+    expect(segment.match(/Machine translated/g) ?? []).toHaveLength(0);
+    expect(segment.match(/<summary/g) ?? []).toHaveLength(0);
     // 被 Ban 期间列表照常显示（不隐藏 Job）。
     expect(html).toContain("Garden tidy-up");
+  });
+
+  // #3534：理由带译文（loader 机翻）时经 TranslatedText 渲染——译文、
+  // 「Machine translated」标记与「Show original」展开区各恰好一处，
+  // 中文原文收进展开区、仍在页面里。
+  it("有译文：译文、机翻标记与 Show original 各恰好一处，原文收进展开区", () => {
+    const reason = "多次接单后无故缺席";
+    const translated = "[en] 多次接单后无故缺席";
+    const html = renderJobs(ROWS, "en", false, "start", {
+      reason,
+      translatedReason: translated,
+      expiresAt: null,
+    });
+
+    expect(html.match(/id="ban"/g)).toHaveLength(1);
+    const segment = notice(html);
+    // 译文里含理由原文作子串，用 split 计数（先断言存在，下面的否定
+    // 断言才有意义，#1101）。
+    expect(segment.split(translated).length - 1).toBe(1);
+    expect(segment.match(/Machine translated/g)).toHaveLength(1);
+    // 提示区块里只有理由这一个 TranslatedText：summary 恰好一处。
+    expect(segment.match(/<summary/g)).toHaveLength(1);
+    expect(segment).toContain("Show original");
+    // 原文收进展开区，仍在页面里。
+    expect(segment).toContain(reason);
   });
 
   it("有 ban 不设到期：显示「直到平台解除」", () => {

@@ -686,4 +686,30 @@ export interface JobRepository {
   getJobFundingSources(
     jobIds: readonly string[],
   ): Promise<Map<string, JobFundingSource[]>>;
+  /**
+   * 把一条 jobRefunded 通知占位标成发送失败（#3369 子议题 2，#3433）：
+   * 置 failed_at，等下一轮重发。键与 claimJobRefundedNotice 的返回值
+   * 同一格式（lastEntryId）。只有已占位且尚未标失败的占位才标；重复
+   * 标记保留第一次的 failed_at（排序稳定），键不存在时什么都不写。
+   */
+  markJobRefundedNoticeFailed(jobId: string, lastEntryId: string): Promise<void>;
+  /**
+   * 列出标记为发送失败的占位（#3433）：按标记失败的先后排序（同一
+   * 时刻并列时按 jobId、lastEntryId 定序），受 limit 限制，供派发规则
+   * 每轮限量重发（#3434）。
+   */
+  listFailedJobRefundedNotices(
+    limit: number,
+  ): Promise<{ jobId: string; lastEntryId: string }[]>;
+  /**
+   * 原子重新占回一条发送失败的占位（#3433）：清 failed_at 并返回
+   * true，调用方随即重发；并发进程只有一个能清到（行锁保证），落败
+   * 的一方返回 false，不会重复发。占位没标失败、或键不存在时返回
+   * false，什么都不写。清空后 claimJobRefundedNotice 仍返回 null——
+   * 键还在表里，重发成功的不会再被当成待发。
+   */
+  reclaimJobRefundedNotice(
+    jobId: string,
+    lastEntryId: string,
+  ): Promise<boolean>;
 }

@@ -2340,7 +2340,7 @@ export function createWarrantyClaims(deps: WarrantyClaimsDeps): WarrantyClaims {
       );
     }
     // 关闭（上面已动账）后通知做返修的新 Worker：assignedRepair 标记
-    // 让跳转走返修单一侧，不做返修的原 Worker 不发（#2823 拆 2/3）。
+    // 让跳转走返修单一侧（#2823 拆 2/3）。
     await notifyClaimRecipients(notifier, claim.id, {
       kind: "warrantyClaimClosed",
       jobId: claim.jobId,
@@ -2348,6 +2348,17 @@ export function createWarrantyClaims(deps: WarrantyClaimsDeps): WarrantyClaims {
       claimId: claim.id,
       assignedRepair: true,
     }, [repair.workerId]);
+    // Recovery 已随上面同一原子写入记入原 Worker 名下（#3516）：发一条
+    // warrantyRecoveryRecorded（复用直接 guarantee 的 kind 与文案，事件
+    // 只带 id、不写金额），排在 warrantyClaimClosed 之后。另派时
+    // （assignRepair）还没有 Recovery，不发；Claim 只会关闭一次，天然只
+    // 发一条，不用进程内去重。
+    await notifyClaimRecipients(notifier, claim.id, {
+      kind: "warrantyRecoveryRecorded",
+      jobId: claim.jobId,
+      assignmentId: claim.assignmentId,
+      claimId: claim.id,
+    }, [claim.workerId]);
     return next;
   }
 

@@ -13,9 +13,14 @@
 // 没有标记。
 //
 // 通知直达锚点（#3067）：Worker 另从顶栏铃铛（Worker 端通知入口，不在
-// 底部导航）进通知页，驳回通知那一行唯一且含理由原文（通知页不翻译）；
+// 底部导航）进通知页，驳回通知那一行唯一且含理由（#3536 起按机翻插译文）；
 // 点它落回 Credentials 列表并滚到被驳回的那张卡（URL 带 #cred-<id>，
 // 卡片在视口内）。
+//
+// 机器翻译（#3536）：en 界面的 Worker 看中文驳回理由的通知——预置了
+// 译文时正文插英文译文、条目下有「Machine translated」，「Show
+// original」展开区里是完整中文原文；不预置（上游桩 503）时正文是中文
+// 原文、没有标记与展开区。
 //
 // 截图（#2800 验收标准 3 + #3067 + #3537 验收标准 3）：Operator 表单桌面
 // 截图一张；Worker 的 credentials 页（en 译文）与通知页在 iPhone 15
@@ -51,9 +56,12 @@ const OPERATOR_PHONE = "+64210002802";
 
 /** Operator 填的驳回理由（Worker 卡片按原文断言）。 */
 const REJECT_REASON = "照片模糊，请重拍证件页";
-/** 预置进 content_translations 的 en 译文（#3537）。 */
-const TRANSLATED_REASON =
-  "The photo is blurry. Please retake the document page.";
+
+/**
+ * REJECT_REASON 的英文机器译文（#3536）：预置进 content_translations
+ *（e2e 的翻译上游一律 503，不预置就回落原文）。
+ */
+const REJECT_REASON_EN = "The photo is blurry, please retake the document page";
 
 /** Operator 表单的桌面视口（验收标准 3：桌面截图检查 Operator 表单）。 */
 const DESKTOP = { width: 1280, height: 800 } as const;
@@ -269,7 +277,7 @@ test.describe.serial("Credential 驳回理由场景", () => {
       `insert into content_translations (source_hash, target_lang, translated, created_at)
        values ($1, 'en', $2, now())
        on conflict (source_hash, target_lang) do update set translated = excluded.translated`,
-      [sourceHash, TRANSLATED_REASON],
+      [sourceHash, REJECT_REASON_EN],
     );
     try {
       // Worker：两种机型从「我的」进 Credentials，en 界面的驳回卡片显示
@@ -304,7 +312,7 @@ test.describe.serial("Credential 驳回理由场景", () => {
           // en 界面（#3537）：显示英文译文与「Machine translated」标记，
           // 中文原文收在「Show original」展开区里、收起时不可见。
           await expect(
-            reasonBlock.getByText(TRANSLATED_REASON, { exact: true }),
+            reasonBlock.getByText(REJECT_REASON_EN, { exact: true }),
           ).toBeVisible();
           await expect(
             reasonBlock.getByText("Machine translated", { exact: true }),
@@ -344,14 +352,16 @@ test.describe.serial("Credential 驳回理由场景", () => {
           await bell.click();
           await expect(worker).toHaveURL(/\/worker\/notifications$/);
 
-          // 驳回通知那一行唯一且含理由原文（按行元素断言，理由在行内文案
-          // 里；通知页不翻译，不受机翻影响）。已通过的核验也各有一条通知，
-          // 行数不止一条，按理由圈出驳回那行。
+          // 驳回通知那一行唯一且含理由（按行元素断言，理由在行内文案里；
+          // 此时预置了译文，#3536 起通知正文插英文译文）。已通过的核验也
+          // 各有一条通知，行数不止一条，按译文圈出驳回那行。
           const rejectNotice = worker
             .getByRole("listitem")
-            .filter({ hasText: REJECT_REASON });
+            .filter({ hasText: REJECT_REASON_EN });
           await expect(rejectNotice).toHaveCount(1);
-          await expect(rejectNotice.getByText(REJECT_REASON)).toBeVisible();
+          await expect(rejectNotice.getByRole("button")).toContainText(
+            REJECT_REASON_EN,
+          );
           await takeShot(
             testInfo,
             `cred-2800-worker-${device.key}-notifications.png`,
@@ -390,7 +400,7 @@ test.describe.serial("Credential 驳回理由场景", () => {
           await expect(
             rejectedRegion
               .getByTestId("credential-reject-reason")
-              .getByText(TRANSLATED_REASON, { exact: true }),
+              .getByText(REJECT_REASON_EN, { exact: true }),
           ).toBeVisible();
         } finally {
           await context.close();
@@ -420,7 +430,7 @@ test.describe.serial("Credential 驳回理由场景", () => {
         await expect(
           zhReason.getByText(REJECT_REASON, { exact: true }),
         ).toBeVisible();
-        await expect(zhReason.getByText(TRANSLATED_REASON)).toHaveCount(0);
+        await expect(zhReason.getByText(REJECT_REASON_EN)).toHaveCount(0);
         await expect(
           zhReason.getByText("机器翻译", { exact: true }),
         ).toHaveCount(0);
@@ -452,7 +462,7 @@ test.describe.serial("Credential 驳回理由场景", () => {
         await expect(
           enReason.getByText(REJECT_REASON, { exact: true }),
         ).toBeVisible();
-        await expect(enReason.getByText(TRANSLATED_REASON)).toHaveCount(0);
+        await expect(enReason.getByText(REJECT_REASON_EN)).toHaveCount(0);
         await expect(
           enReason.getByText("Machine translated", { exact: true }),
         ).toHaveCount(0);
@@ -464,6 +474,93 @@ test.describe.serial("Credential 驳回理由场景", () => {
         "delete from content_translations where source_hash = $1 and target_lang = 'en'",
         [sourceHash],
       );
+    }
+  });
+
+  test("驳回理由按 Worker 语言机器翻译：通知正文插译文并可查看原文，上游失败回落原文（#3536）", async ({
+    browser,
+  }, testInfo) => {
+    test.setTimeout(120_000);
+    // 依赖上一个用例留下的驳回通知（serial：理由是 REJECT_REASON）。预置
+    // 译文按 sourceHashOf 定位，用完在 finally 删掉（写法照
+    // worker-ban.spec.ts 的 Ban 理由翻译用例）。
+    const sourceHash = sourceHashOf({ text: REJECT_REASON, lang: "zh-CN" });
+    await pool.query(
+      `insert into content_translations (source_hash, target_lang, translated, created_at)
+       values ($1, 'en', $2, now())
+       on conflict (source_hash, target_lang) do update set translated = excluded.translated`,
+      [sourceHash, REJECT_REASON_EN],
+    );
+    const device = DEVICES[0];
+    const context = await browser.newContext({
+      viewport: device.viewport,
+      deviceScaleFactor: device.dpr,
+      storageState: workerState,
+    });
+    try {
+      const worker = await context.newPage();
+      await worker.goto("/worker/me");
+      forbidDirectNavigation(worker);
+      await worker
+        .getByRole("link", { name: /^Notifications( \(\d+ unread\))?$/ })
+        .click();
+      await expect(worker).toHaveURL(/\/worker\/notifications$/);
+
+      // 预置了译文：正文插英文译文（模板句号照旧），条目下有「Machine
+      // translated」；中文原文收在「Show original」里，收起时不可见。
+      const rejectNotice = worker
+        .getByRole("listitem")
+        .filter({ hasText: REJECT_REASON_EN });
+      await expect(rejectNotice).toHaveCount(1);
+      await expect(rejectNotice.getByRole("button")).toContainText(
+        `Your Credential was rejected: ${REJECT_REASON_EN}.`,
+      );
+      await expect(
+        rejectNotice.getByText("Machine translated", { exact: true }),
+      ).toBeVisible();
+      const original = rejectNotice.getByText(REJECT_REASON, { exact: true });
+      await expect(original).toBeHidden();
+      await takeShot(
+        testInfo,
+        `cred-3536-worker-${device.key}-notifications-translated.png`,
+        worker,
+        device.viewport,
+        { full: true, dpr: device.dpr },
+      );
+
+      // 展开「Show original」：完整中文原文可见。
+      await rejectNotice.getByText("Show original", { exact: true }).click();
+      await expect(original).toBeVisible();
+      await takeShot(
+        testInfo,
+        `cred-3536-worker-${device.key}-notifications-original.png`,
+        worker,
+        device.viewport,
+        { full: true, dpr: device.dpr },
+      );
+
+      // 删掉预置译文后刷新：上游桩 503，正文回落中文原文，没有标记与
+      // 展开区（上面断言过标记出现，这里的否定断言不是空过）。
+      await pool.query(
+        `delete from content_translations where source_hash = $1 and target_lang = 'en'`,
+        [sourceHash],
+      );
+      const reloaded = await worker.reload();
+      expect(reloaded?.status()).toBe(200);
+      const fallbackNotice = worker
+        .getByRole("listitem")
+        .filter({ hasText: REJECT_REASON });
+      await expect(fallbackNotice).toHaveCount(1);
+      await expect(fallbackNotice.getByText(REJECT_REASON)).toBeVisible();
+      await expect(worker.getByText(REJECT_REASON_EN)).toHaveCount(0);
+      await expect(worker.getByText("Machine translated")).toHaveCount(0);
+      await expect(worker.getByText("Show original")).toHaveCount(0);
+    } finally {
+      await pool.query(
+        `delete from content_translations where source_hash = $1 and target_lang = 'en'`,
+        [sourceHash],
+      );
+      await context.close();
     }
   });
 });

@@ -459,9 +459,18 @@ describe("POST /payments/stripe/webhook：验签通过的事件", () => {
     expect(await state.repo!.listLedgerEntries()).toHaveLength(2);
   });
 
-  it.each(["payment_intent.payment_failed", "payment_intent.canceled"])(
-    "%s 带 customer（离线 off_session 扣款）：Job 转 paymentFailed、不记账、发一条 jobPaymentFailed 通知",
-    async (type) => {
+  it.each([
+    {
+      type: "payment_intent.payment_failed",
+      reason: "card_declined",
+    },
+    {
+      type: "payment_intent.canceled",
+      reason: "payment_canceled",
+    },
+  ])(
+    "$type 带 customer（离线 off_session 扣款）：Job 转 paymentFailed、写原因码 $reason（#3558）、不记账、发一条 jobPaymentFailed 通知",
+    async ({ type, reason }) => {
       const route = await loadRoute();
       const jobId = await seedAwaitingPaymentJob();
 
@@ -472,6 +481,10 @@ describe("POST /payments/stripe/webhook：验签通过的事件", () => {
 
       expect(response.status).toBe(200);
       expect((await state.repo!.getJob(jobId))?.status).toBe("paymentFailed");
+      expect(await state.repo!.getJobPayment(jobId)).toMatchObject({
+        status: "failed",
+        failureReason: reason,
+      });
       expect(await state.repo!.listLedgerEntries()).toEqual([]);
       // 离线扣款页面上没人重试，要立刻失败并通知（#1227）；顺带锁住
       // 「恰好一条」，让上面的通知断言在行为改动时会变红。
@@ -1197,7 +1210,10 @@ describe("POST /payments/stripe/webhook：带 topUpId 的事件分派到 Top-up�
     const job = await state.repo!.getJob(jobId);
     expect(job?.status).toBe("open");
     expect(job?.price).toBe(10_000);
-    expect((await state.repo!.getJobPayment(jobId))?.status).toBe("succeeded");
+    const canceledPayment = await state.repo!.getJobPayment(jobId);
+    expect(canceledPayment?.status).toBe("succeeded");
+    // 不调 failJobPayment：原因码没写（#1987 回归，#3558）
+    expect(canceledPayment).not.toHaveProperty("failureReason");
     expect(await state.repo!.listLedgerEntries()).toHaveLength(2);
     expect((await state.repo!.getTopUp(topUpId))?.status).toBe("pending");
     // 不调 failJobPayment 的直接证据：failed 分支带 topUpId 时连
@@ -1227,7 +1243,10 @@ describe("POST /payments/stripe/webhook：带 topUpId 的事件分派到 Top-up�
     const job = await state.repo!.getJob(jobId);
     expect(job?.status).toBe("open");
     expect(job?.price).toBe(10_000);
-    expect((await state.repo!.getJobPayment(jobId))?.status).toBe("succeeded");
+    const payment = await state.repo!.getJobPayment(jobId);
+    expect(payment?.status).toBe("succeeded");
+    // 不调 failJobPayment：原因码没写（#1987 回归，#3558）
+    expect(payment).not.toHaveProperty("failureReason");
     expect(await state.repo!.listLedgerEntries()).toHaveLength(2);
     expect((await state.repo!.getTopUp(topUpId))?.status).toBe("pending");
     // 同上：break 在实例化 marketplace 之前。

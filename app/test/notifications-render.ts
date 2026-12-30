@@ -9,7 +9,14 @@ import { createRoutesStub } from "react-router";
 /** loader 返回值的形状（页面组件只用到这些字段）。 */
 export interface NotificationsHydration {
   lang: string;
-  rows: Array<{ id: string; text: string; read: boolean; createdAt: string }>;
+  rows: Array<{
+    id: string;
+    text: string;
+    /** 正文插的是机器译文时 loader 下发的未截断原文（#3536）。 */
+    original?: string;
+    read: boolean;
+    createdAt: string;
+  }>;
   unread: number;
   olderHref: string | null;
   before: string | null;

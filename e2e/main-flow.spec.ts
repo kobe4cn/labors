@@ -3030,7 +3030,9 @@ test.describe.serial("主链路", () => {
   test("发布页：确认步骤后 Organization 授权被撤销，返回修改时提示名义不可用且不切回个人（#2007）", async () => {
     const page = requesterPage!;
     const org = await seedE2eOrganization("E2E Revoked Org Ltd");
-    await page.goto("/requester/jobs/new");
+    // networkidle 同 3018、3036：进发布页先等稳定（水合改完受控
+    // select）再切语言（#3570）。
+    await page.goto("/requester/jobs/new", { waitUntil: "networkidle" });
     await switchLang(page, "zh-CN", "/requester/jobs/new");
     try {
       await page.goto("/requester/jobs/new", { waitUntil: "networkidle" });
@@ -5380,6 +5382,143 @@ test.describe.serial("主链路", () => {
     await cancelE2eJob("requester-1", job.id);
   });
 
+  // #3558（PAY-019 后续）：Stripe webhook 判付款失败时按事件类型写原因码，
+  // 与超时对账共用 failureReasonForSettledIntent——payment_failed 写
+  // card_declined、canceled 写 payment_canceled；事件体里的 object.status
+  // 不参与。后到的事件、重放都不覆盖已有原因（含发布时写的
+  // requires_action），账本 0 行。e2e 没有支付网关：待付款单由
+  // saveJobAwaitingPayment 直接落库并补写 intent，事件用服务进程同一个
+  // STRIPE_WEBHOOK_SECRET 签名、从浏览器上下文 POST 到真实路由。两种到达
+  // 顺序（webhook / 对账先后）的 PG 测试在 app/db/postgres-repository.test.ts。
+  test("Stripe 失败 webhook：payment_failed 记 card_declined、canceled 记 payment_canceled，后到与重放不覆盖、账本不动（#3558）", async () => {
+    const page = requesterPage!;
+    const preset = PRESET_CATEGORIES.find((c) => c.id === "general-repair");
+    if (!preset) {
+      throw new Error("PRESET_CATEGORIES 里没有 general-repair");
+    }
+    const awaitingJob = async (label: string) => {
+      const start = new Date(Date.now() + 24 * 60 * 60 * 1000);
+      const job = await repo.saveJobAwaitingPayment(
+        {
+          requesterId: "requester-1",
+          title: `E2E webhook failure reason ${label}`,
+          description: { text: "Awaiting payment.", lang: "en" },
+          price: assertCents(12_000),
+          timeWindow: {
+            start,
+            end: new Date(start.getTime() + 2 * 60 * 60 * 1000),
+          },
+          status: "open",
+          publishedAt: new Date(),
+          category: snapshotOf(preset),
+        },
+        { price: assertCents(12_000), fee: assertCents(600) },
+      );
+      const intentId = `pi_e2e_3558_${label}_${Date.now()}`;
+      await repo.setJobPaymentIntent(job.id, intentId);
+      return { job, intentId };
+    };
+    let eventSeq = 0;
+    const postFailure = (type: string, jobId: string, intentId: string) => {
+      eventSeq += 1;
+      return postStripeWebhookEvent(page.request, {
+        id: `evt_e2e_3558_${Date.now()}_${eventSeq}`,
+        type,
+        object: {
+          id: intentId,
+          object: "payment_intent",
+          amount: 12_600,
+          currency: "nzd",
+          customer: "cus_e2e_3558",
+          // 事件体不可信：故意写成别的状态，原因码仍按事件类型推导。
+          status: "succeeded",
+          metadata: { jobId },
+        },
+      });
+    };
+    const reasonOf = async (jobId: string) =>
+      (await repo.getJobPayment(jobId))?.failureReason;
+    const ledgerRowsOf = async (jobId: string) =>
+      (await repo.listLedgerEntries()).filter((entry) => entry.jobId === jobId)
+        .length;
+
+    const canceled = await awaitingJob("canceled");
+    const declined = await awaitingJob("declined");
+    const presetReason = await awaitingJob("preset");
+    // 发布时已判失败、写了 requires_action 的单（相当于对账 / 发布先到）。
+    expect(
+      await repo.settleJobPayment(
+        presetReason.job.id,
+        "failed",
+        [],
+        "requires_action",
+      ),
+    ).toBe(true);
+
+    // 详情页先是「Awaiting payment」。
+    const heading = page.getByRole("heading", { level: 1 });
+    await page.goto(`/requester/jobs/${canceled.job.id}`);
+    await expect(heading).toContainText(canceled.job.title);
+    await expect(
+      heading.getByText("Awaiting payment", { exact: true }),
+    ).toBeVisible();
+
+    // webhook 先到：两种失败事件各写各的码，Job 转支付失败。
+    expect(
+      await postFailure(
+        "payment_intent.canceled",
+        canceled.job.id,
+        canceled.intentId,
+      ),
+    ).toBe(200);
+    expect(
+      await postFailure(
+        "payment_intent.payment_failed",
+        declined.job.id,
+        declined.intentId,
+      ),
+    ).toBe(200);
+    expect(await reasonOf(canceled.job.id)).toBe("payment_canceled");
+    expect(await reasonOf(declined.job.id)).toBe("card_declined");
+    expect((await repo.getJob(canceled.job.id))?.status).toBe("paymentFailed");
+    expect((await repo.getJob(declined.job.id))?.status).toBe("paymentFailed");
+
+    // 后到的另一类事件、同类重放、对已有 requires_action 的单发事件：都
+    // 200，原因码不变。
+    for (const [type, target] of [
+      ["payment_intent.payment_failed", canceled],
+      ["payment_intent.canceled", canceled],
+      ["payment_intent.canceled", declined],
+      ["payment_intent.canceled", presetReason],
+      ["payment_intent.payment_failed", presetReason],
+    ] as const) {
+      expect(await postFailure(type, target.job.id, target.intentId)).toBe(
+        200,
+      );
+    }
+    expect(await reasonOf(canceled.job.id)).toBe("payment_canceled");
+    expect(await reasonOf(declined.job.id)).toBe("card_declined");
+    expect(await reasonOf(presetReason.job.id)).toBe("requires_action");
+    for (const { job } of [canceled, declined, presetReason]) {
+      expect(await ledgerRowsOf(job.id)).toBe(0);
+    }
+
+    // 页面：同一张单刷新后是「Payment failed」，合计行标「未扣款」。
+    await page.goto(`/requester/jobs/${canceled.job.id}`);
+    await expect(
+      heading.getByText("Payment failed", { exact: true }),
+    ).toBeVisible();
+    await expect(page.getByText("Total (not charged)")).toBeVisible();
+
+    // 断言完删掉判失败发给 requester-1 的通知：后面的铃铛用例（#654 /
+    // #837）要求 requester-1 只有一条未读 jobGrabbed（同 #2130 的收尾）。
+    await pool.query(
+      `delete from notifications
+       where user_id = 'requester-1' and params->>'jobId' = any($1)`,
+      [[canceled.job.id, declined.job.id, presetReason.job.id]],
+    );
+  });
+
   // Stripe 退款事件（#2130，#1996 拆 5/6）：同上一条，用服务进程的
   // STRIPE_WEBHOOK_SECRET 签名，从浏览器上下文 POST 到真实的 webhook 路由。
   // 网关外（不带 ledgerEntryId）的 refund.created 计入已退金额，之后取消
@@ -6546,10 +6685,12 @@ test.describe.serial("主链路", () => {
 
   // No-show 后取消（#2602，票面 Browser check；ADR 0022）：Worker 被判
   // No-show（Assignment 转 withdrawn、写 noShowAt，Job 仍 grabbed）后，
-  // 详情页照旧有「Cancel job」；确认框换成全额退款文案，Job 价格与
-  // Service Fee 各一行（ADR 0004 分开展示）。确认后 Job 变 Cancelled、
-  // 取消按钮消失，账本把 SECURED 与 FEE 都退回 Requester。没有 No-show
-  // 种子数据：把 Time Window 挪到 2 小时前，跑一轮 noShowRule 造数据。
+  // 详情页的取消入口是 No-show 卡的「Cancel and refund in full」（#3445
+  // 起唯一一枚，通用「Cancel job」随「改价或取消」卡一起隐藏）；确认框
+  // 换成全额退款文案，Job 价格与 Service Fee 各一行（ADR 0004 分开展
+  // 示）。确认后 Job 变 Cancelled、取消按钮消失，账本把 SECURED 与 FEE
+  // 都退回 Requester。没有 No-show 种子数据：把 Time Window 挪到 2 小时
+  // 前，跑一轮 noShowRule 造数据。
   test("No-show 后取消：确认框写明全额退款（Job 价格与 Service Fee 两行），取消后 Cancelled 且两笔都退（#2602）", async () => {
     const page = requesterPage!;
     const job = await publishE2eJob("requester-1", "E2E no-show cancel job");
@@ -6573,13 +6714,22 @@ test.describe.serial("主链路", () => {
     expect(judged?.noShowAt).toBeInstanceOf(Date);
     expect((await repo.getJob(job.id))?.status).toBe("grabbed");
 
-    // 1. 已判 No-show 的单：取消入口在。
+    // 1. 已判 No-show 的单：取消入口在——#3445 起是 No-show 卡的
+    //    「Cancel and refund in full」一枚（通用「Cancel job」只剩关闭
+    //    确认框里那枚，不可见）。
     await page.goto(`/requester/jobs/${job.id}`);
-    const cancelButton = page.getByRole("button", { name: "Cancel job" });
-    await expect(cancelButton).toBeVisible();
+    await expect(
+      page
+        .getByRole("button", { name: "Cancel job" })
+        .filter({ visible: true }),
+    ).toHaveCount(0);
+    const refundButton = page.getByRole("button", {
+      name: "Cancel and refund in full",
+    });
+    await expect(refundButton).toHaveCount(1);
 
     // 2. 确认框：全额退款正文，Job 价格与 Service Fee 两行退回金额。
-    await cancelButton.click();
+    await refundButton.click();
     const dialog = page.getByRole("dialog");
     await expect(dialog).toBeVisible();
     await expect(
@@ -6595,14 +6745,14 @@ test.describe.serial("主链路", () => {
     ).toContainText("NZ$6.00");
     await expect(dialog).not.toContainText("the Service Fee is not refunded");
 
-    // 3. 确认取消：标题徽章变 Cancelled，取消按钮消失。
+    // 3. 确认取消：标题徽章变 Cancelled，取消入口消失。
     await dialog.getByRole("button", { name: "Cancel job" }).click();
     await expect(
       page
         .getByRole("heading", { level: 1 })
         .getByText("Cancelled", { exact: true }),
     ).toBeVisible();
-    await expect(cancelButton).toHaveCount(0);
+    await expect(refundButton).toHaveCount(0);
 
     // 账本：SECURED、FEE 与 PAYMENT_FEE 各退一笔给 Requester，金额等于
     // 托管、服务费与支付手续费。
@@ -6915,13 +7065,14 @@ test.describe.serial("主链路", () => {
   // No-show 后重新放出（#2660，票面 Browser check；ADR 0022）：已判
   // No-show、Time Window 剩余 ≥ 宽限 + 60 分钟时，No-show 卡片里有
   // 「Re-release to other workers」次要按钮，标题旁状态签是 No-show 专用
-  // 签（不是 Worker withdrew），通用「Cancel job」换成次要样式；剩余不足
+  // 签（不是 Worker withdrew），#3445 起通用「Cancel job」随「改价或取消」
+  // 卡一起隐藏；剩余不足
   // 的单不显示按钮，强行 POST intent=reopen 被拒（409）且 Job 不变；Worker
   // 页面 POST 403。点按钮后状态签变 Waiting for a worker、卡片消失，另一个
   // Worker 在可抢列表里看到这张单并 Grab 成功。现建 Requester 与 Worker，
   // 自带登录，不依赖前面用例的登录态、不弄脏共享账号。没有 No-show 种子
   // 数据：同上，把 Time Window 挪到 2 小时前，跑一轮 noShowRule 造数据。
-  test("No-show 后重新放出：门槛满足才有按钮、No-show 状态签、取消改次要样式，放出后待抢单、另一个 Worker 能 Grab（#2660）", async ({
+  test("No-show 后重新放出：门槛满足才有按钮、No-show 状态签、取消入口唯一（#3445），放出后待抢单、另一个 Worker 能 Grab（#2660）", async ({
     browser,
   }) => {
     const requester = await repo.createUser({
@@ -7070,22 +7221,22 @@ test.describe.serial("主链路", () => {
       ).toBeVisible();
 
       // 2. 剩余足够：卡片里有按钮；状态签是 No-show 专用签，不是
-      //    Worker withdrew；通用「Cancel job」是次要样式，卡片里的
-      //    「Cancel and refund in full」仍是红色主按钮。
+      //    Worker withdrew；#3445 起通用「Cancel job」随「改价或取消」
+      //    卡隐藏（关闭的确认框 <dialog> 里那枚不进无障碍树，匹配 0），
+      //    唯一取消入口是卡片里的「Cancel and refund in full」红色主按钮。
       await page.goto(`/requester/jobs/${job.id}`);
       await expect(noShowHeading).toHaveCount(1);
       await expect(reopenButton).toHaveCount(1);
       await expect(badge.getByText("No-show", { exact: true })).toBeVisible();
       await expect(badge.getByText("Worker withdrew", { exact: true })).toHaveCount(0);
-      const genericCancel = page.getByRole("button", {
-        name: "Cancel job",
-        exact: true,
-      });
-      await expect(genericCancel).toHaveCount(1);
-      await expect(genericCancel).not.toHaveClass(/\bbg-destructive\b/);
       await expect(
-        page.getByRole("button", { name: "Cancel and refund in full" }),
-      ).toHaveClass(/\bbg-destructive\b/);
+        page.getByRole("button", { name: "Cancel job", exact: true }),
+      ).toHaveCount(0);
+      const refundButton = page.getByRole("button", {
+        name: "Cancel and refund in full",
+      });
+      await expect(refundButton).toHaveCount(1);
+      await expect(refundButton).toHaveClass(/\bbg-destructive\b/);
 
       // 3. Worker 用页面 POST 提交 intent=reopen：403，Job 不变。
       const workerPage = await workerContext.newPage();
@@ -18787,6 +18938,61 @@ test.describe.serial("主链路", () => {
     await reworkOriginal.close();
   });
 
+  // #3543：/photos/:ref 的 Assignment 分支改为按 ref 反查一行
+  //（findAssignmentByPhotoRef），不再整表读。用上面「第二张 Job」两次打回
+  // 进 Dispute 的那条 Assignment（worker-1 / requester-1），它的照片 ref
+  // 分布在签到（beforePhotoRefs）、当前完工证据（evidence.photoRefs）、
+  // 打回照片（rejections[].photoRefs）和第一次提交的完工证据（只在
+  // rejections[0].evidencePhotoRefs 里）四处：每张都给本单 Worker、本单
+  // Requester、general Operator 200（image/png + nosniff + no-store），
+  // 别的 Worker 404；页面与 .data 请求一致；不存在的合法 ref 404。
+  // 旧列 beforePhotoRef、恶意 ref 与调用计数由契约测试与
+  // app/routes/photos.test.ts 覆盖。
+  test("Assignment 照片四处引用：本单 Worker、Requester、Operator 200，别的 Worker 404，页面与 .data 一致（#3543）", async () => {
+    const assignment = await repo.getAssignment(disputeAssignmentId);
+    if (assignment === undefined) {
+      throw new Error(`找不到 Dispute 支线的 Assignment：${disputeAssignmentId}`);
+    }
+    const firstRejection = assignment.rejections[0];
+    const refs = {
+      before: assignment.beforePhotoRefs?.[0],
+      evidence: assignment.evidence?.photoRefs[0],
+      rejectionPhoto: firstRejection?.photoRefs[0],
+      firstEvidence: firstRejection?.evidencePhotoRefs?.find(
+        (r) => !(assignment.evidence?.photoRefs ?? []).includes(r),
+      ),
+    };
+    for (const [where, ref] of Object.entries(refs)) {
+      if (ref === undefined) {
+        throw new Error(`Assignment 上缺 ${where} 照片：${disputeAssignmentId}`);
+      }
+    }
+
+    const allowed = [workerPage!, requesterPage!, operatorPage!];
+    for (const [where, ref] of Object.entries(refs)) {
+      for (const page of allowed) {
+        const res = await page.request.get(`/photos/${ref}`);
+        expect(res.status(), `${where} ${page.url()}`).toBe(200);
+        expect(res.headers()["content-type"]).toBe("image/png");
+        expect(res.headers()["x-content-type-options"]).toBe("nosniff");
+        expect(res.headers()["cache-control"]).toBe("private, no-store");
+        const dataRes = await page.request.get(`/photos/${ref}.data`);
+        expect(dataRes.status(), `${where} .data ${page.url()}`).toBe(200);
+      }
+      const outsider = await worker2Page!.request.get(`/photos/${ref}`);
+      expect(outsider.status(), `${where} worker-2`).toBe(404);
+      const outsiderData = await worker2Page!.request.get(
+        `/photos/${ref}.data`,
+      );
+      expect(outsiderData.status(), `${where} worker-2 .data`).toBe(404);
+    }
+
+    const unknown = await requesterPage!.request.get(
+      "/photos/00000000-0000-4000-8000-000000000000",
+    );
+    expect(unknown.status()).toBe(404);
+  });
+
   // #2515（身份核验 3/14）：/photos/:ref 的身份核验照片分支。证件照只给
   // Operator，Worker 本人、别的 Worker、Requester 一律 404；自拍（头像）
   // 给 Operator，Requester（含 Organization 的 Member）只在这个 Worker
@@ -28591,7 +28797,7 @@ test.describe.serial("主链路", () => {
   // PAYABLE:worker-2、RECOVERY:<原 Worker> → GUARANTEE，各 5000）；确认
   // 之前这张单的账本条数不变。验收会给新 Worker 多出一笔 Payout、确认会
   // 记账，所以排在主链路最后，不影响前面 Payout / Recovery 的金额断言。
-  test("另派返修全程：财务把 refused 的 Claim 另派给 worker-2（NZ$50），worker-2 从 Repairs 分组进返修单提交，requester-1 在 Job 详情确认后 Claim closed、返修费两条账入账，确认前账本条数不变，确认后 worker-2 的返修单页不再有门牌地址（#1595、#1596）", async () => {
+  test("另派返修全程：财务把 refused 的 Claim 另派给 worker-2（NZ$50），worker-2 从 Repairs 分组进返修单提交，requester-1 在 Job 详情确认后 Claim closed、返修费两条账入账，确认前账本条数不变，确认后 worker-2 的返修单页不再有门牌地址（#1595、#1596）；原 Worker 恰好收到一条不带金额的 Recovery 通知，点进原 Assignment（#3516）", async ({ browser }) => {
     const claimWorkerPhone = "+64210000164";
     const claimWorker = await repo.createUser({
       phone: claimWorkerPhone,
@@ -28959,6 +29165,71 @@ test.describe.serial("主链路", () => {
       ).toBeVisible();
     } finally {
       await switchLang(worker2, "en", "/worker/earnings");
+    }
+
+    // 11. #3516：确认（Recovery 记入原 Worker 名下）后，原 Worker 恰好收到
+    //     一条 warrantyRecoveryRecorded，参数只有 id、没有金额；返修 Worker
+    //     和 Requester 都不收这条（另派、提交时不发由 warranty-claim.test.ts
+    //     的 #3516 用例锁住）。原 Worker 登录（新 context）打开通知页：iPhone 15
+    //     视口下中英文各看到这条、正文不含 "$"；点它进原 Assignment 页。
+    const recoveryRows = (
+      await pool.query<{ user_id: string; params: Record<string, unknown> }>(
+        `select user_id, params from notifications
+          where kind = 'warrantyRecoveryRecorded' and params->>'claimId' = $1`,
+        [claimId],
+      )
+    ).rows;
+    expect(recoveryRows).toHaveLength(1);
+    expect(recoveryRows[0]?.user_id).toBe(claimWorker.id);
+    expect(recoveryRows[0]?.params).toEqual({
+      jobId: job.id,
+      assignmentId: assignment.id,
+      claimId,
+    });
+    const recoveryContext = await browser.newContext({
+      baseURL: process.env.E2E_BASE_URL,
+      viewport: { width: 393, height: 852 },
+      deviceScaleFactor: 3,
+    });
+    const recoveryPage = await recoveryContext.newPage();
+    try {
+      await login(recoveryPage, claimWorkerPhone, "/worker/notifications");
+      await expect(recoveryPage).toHaveURL("/worker/notifications");
+      const zhItem = recoveryPage.getByRole("button", {
+        name: `工单「${jobTitle}」的质保赔付已由平台先行支付，并为你记了一笔 Recovery`,
+      });
+      await switchLang(recoveryPage, "zh-CN", "/worker/notifications");
+      await expect(zhItem).toHaveCount(1);
+      await expect(zhItem).toBeVisible();
+      await expect(zhItem).not.toContainText("$");
+      await recoveryPage.screenshot({
+        path: "test-results/worker-3516-recovery-notification-zh-393.png",
+      });
+      expect(
+        await pngSize("test-results/worker-3516-recovery-notification-zh-393.png"),
+      ).toEqual({ width: 393 * 3, height: 852 * 3 });
+      await switchLang(recoveryPage, "en", "/worker/notifications");
+      const enItem = recoveryPage.getByRole("button", {
+        name: `The platform paid a warranty refund for job "${jobTitle}" and recorded a Recovery against you`,
+      });
+      await expect(enItem).toHaveCount(1);
+      await expect(enItem).toBeVisible();
+      await expect(enItem).not.toContainText("$");
+      await recoveryPage.screenshot({
+        path: "test-results/worker-3516-recovery-notification-en-393.png",
+      });
+      expect(
+        await pngSize("test-results/worker-3516-recovery-notification-en-393.png"),
+      ).toEqual({ width: 393 * 3, height: 852 * 3 });
+      await enItem.click();
+      await expect(recoveryPage).toHaveURL(
+        `/worker/assignments/${assignment.id}`,
+      );
+      await expect(
+        recoveryPage.getByRole("heading", { level: 1, name: jobTitle }),
+      ).toBeVisible();
+    } finally {
+      await recoveryContext.close();
     }
   });
 

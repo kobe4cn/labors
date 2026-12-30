@@ -2949,6 +2949,207 @@ export function repositoryContract(
       ).toEqual([grabbed]);
     });
 
+    // #3543：photos 路由改走的按 ref 反查（推翻 #236 的代拍板「不加
+    // 端口、全表扫描就够」）：匹配五处引用、只回一行。ref 必须是 36
+    // 位小写 UUID（与路由同一份 isValidPhotoRef），非 UUID 的串（如
+    // 本文件其他用例里的 "photo-1"）按查无处理。
+    it("findAssignmentByPhotoRef 五处引用各自命中；多条命中取 seq 最小的一条；不命中返回 undefined（#3543）", async () => {
+      const refBefore = "3f2504e0-4f89-11d3-9a0c-0305e82c3301";
+      const refBefores = "3f2504e0-4f89-11d3-9a0c-0305e82c3302";
+      const refEvidence = "3f2504e0-4f89-11d3-9a0c-0305e82c3303";
+      const refRejection = "3f2504e0-4f89-11d3-9a0c-0305e82c3304";
+      const refRejectionEvidence = "3f2504e0-4f89-11d3-9a0c-0305e82c3305";
+
+      // 五个工人的单各引一处（五个工人互不挡时间窗），写入顺序即 seq
+      // 升序；每条用 transitionAssignment 推到带照片引用的状态。
+      const beforeJob = await repo.saveJob(newJob(1));
+      const before = await claimOrFail(repo, beforeJob.id, "worker-1");
+      const checkedInBefore: Assignment = {
+        ...before,
+        status: "checkedIn",
+        checkedInAt: new Date("2026-01-05T09:05:00.000Z"),
+        beforePhotoRef: refBefore,
+      };
+      expect(
+        await repo.transitionAssignment(
+          checkedInBefore,
+          preWithoutVariations("grabbed", 0),
+        ),
+      ).toEqual(checkedInBefore);
+
+      const beforesJob = await repo.saveJob(newJob(2));
+      const befores = await claimOrFail(repo, beforesJob.id, "worker-2");
+      const checkedInBefores: Assignment = {
+        ...befores,
+        status: "checkedIn",
+        checkedInAt: new Date("2026-01-05T09:06:00.000Z"),
+        beforePhotoRefs: ["photo-before-2", refBefores],
+      };
+      expect(
+        await repo.transitionAssignment(
+          checkedInBefores,
+          preWithoutVariations("grabbed", 0),
+        ),
+      ).toEqual(checkedInBefores);
+
+      const evidenceJob = await repo.saveJob(newJob(3));
+      const evidenceClaim = await claimOrFail(repo, evidenceJob.id, "worker-3");
+      const submittedEvidence: Assignment = {
+        ...evidenceClaim,
+        status: "evidenceSubmitted",
+        evidence: {
+          photoRefs: ["photo-1", refEvidence],
+          note: { text: "all done", lang: "en" },
+          submittedAt: new Date("2026-01-05T11:40:00.000Z"),
+        },
+      };
+      expect(
+        await repo.transitionAssignment(
+          submittedEvidence,
+          preWithoutVariations("grabbed", 0),
+        ),
+      ).toEqual(submittedEvidence);
+
+      const rejectionJob = await repo.saveJob(newJob(4));
+      const rejectionClaim = await claimOrFail(repo, rejectionJob.id, "worker-4");
+      const submittedForRejection: Assignment = {
+        ...rejectionClaim,
+        status: "evidenceSubmitted",
+        evidence: {
+          photoRefs: ["photo-1"],
+          note: { text: "all done", lang: "en" },
+          submittedAt: new Date("2026-01-05T11:40:00.000Z"),
+        },
+      };
+      expect(
+        await repo.transitionAssignment(
+          submittedForRejection,
+          preWithoutVariations("grabbed", 0),
+        ),
+      ).toEqual(submittedForRejection);
+      const rejectedWithRefs: Assignment = {
+        ...submittedForRejection,
+        status: "rejected",
+        rejections: [
+          {
+            reason: { text: "Not clean enough", lang: "en" },
+            photoRefs: [refRejection],
+            rejectedAt: new Date("2026-01-05T12:05:00.000Z"),
+          },
+        ],
+      };
+      expect(
+        await repo.transitionAssignment(
+          rejectedWithRefs,
+          preWithoutVariations("evidenceSubmitted", 0),
+        ),
+      ).toEqual(rejectedWithRefs);
+
+      const rejectionEvidenceJob = await repo.saveJob(newJob(5));
+      const rejectionEvidenceClaim = await claimOrFail(
+        repo,
+        rejectionEvidenceJob.id,
+        "worker-5",
+      );
+      const submittedForRejectionEvidence: Assignment = {
+        ...rejectionEvidenceClaim,
+        status: "evidenceSubmitted",
+        evidence: {
+          photoRefs: ["photo-1"],
+          note: { text: "all done", lang: "en" },
+          submittedAt: new Date("2026-01-05T11:40:00.000Z"),
+        },
+      };
+      expect(
+        await repo.transitionAssignment(
+          submittedForRejectionEvidence,
+          preWithoutVariations("grabbed", 0),
+        ),
+      ).toEqual(submittedForRejectionEvidence);
+      const rejectedWithEvidenceRefs: Assignment = {
+        ...submittedForRejectionEvidence,
+        status: "rejected",
+        rejections: [
+          {
+            reason: { text: "Not clean enough", lang: "en" },
+            photoRefs: [],
+            rejectedAt: new Date("2026-01-05T12:05:00.000Z"),
+            // 打回时快照的完工照片 ref（#321）：旧数据的这一键可能没有，
+            // 只有 photoRefs: [] 的打回记录不能因为同键缺失而误命中。
+            evidencePhotoRefs: [refRejectionEvidence],
+            evidenceSubmittedAt: new Date("2026-01-05T11:40:00.000Z"),
+          },
+        ],
+      };
+      expect(
+        await repo.transitionAssignment(
+          rejectedWithEvidenceRefs,
+          preWithoutVariations("evidenceSubmitted", 0),
+        ),
+      ).toEqual(rejectedWithEvidenceRefs);
+
+      // 五处引用各自反查到自己的那一条，整行原样读回。
+      expect(await repo.findAssignmentByPhotoRef(refBefore)).toEqual(
+        checkedInBefore,
+      );
+      expect(await repo.findAssignmentByPhotoRef(refBefores)).toEqual(
+        checkedInBefores,
+      );
+      expect(await repo.findAssignmentByPhotoRef(refEvidence)).toEqual(
+        submittedEvidence,
+      );
+      expect(await repo.findAssignmentByPhotoRef(refRejection)).toEqual(
+        rejectedWithRefs,
+      );
+      expect(await repo.findAssignmentByPhotoRef(refRejectionEvidence)).toEqual(
+        rejectedWithEvidenceRefs,
+      );
+
+      // 多条命中取 seq 最小的一条：再写一条引用同 ref 的更晚的单，
+      // 反查仍回第一条（与调用方原来的 .find 写入顺序一致）。
+      const againJob = await repo.saveJob(newJob(6));
+      const again = await claimOrFail(repo, againJob.id, "worker-6");
+      await repo.transitionAssignment(
+        {
+          ...again,
+          status: "checkedIn",
+          checkedInAt: new Date("2026-01-05T09:07:00.000Z"),
+          beforePhotoRef: refBefore,
+        },
+        preWithoutVariations("grabbed", 0),
+      );
+      expect(
+        (await repo.findAssignmentByPhotoRef(refBefore))?.id,
+      ).toBe(before.id);
+
+      // 不命中：格式合法但没人引用的 ref 返回 undefined。
+      expect(
+        await repo.findAssignmentByPhotoRef(
+          "3f2504e0-4f89-11d3-9a0c-0305e82c3306",
+        ),
+      ).toBeUndefined();
+    });
+
+    // 形状不合法的 ref（控制字符、反斜杠 / 斜杠、非 ASCII 近形字符、
+    // 空串 / 超长串、非字符串）按查无处理、返回 undefined，不查库
+    //（#3543；PG 侧「不查库」另有 pool.query 计数用例锁住）。
+    it.each(
+      [
+        ...controlChars,
+        ...slashBackslash,
+        ...nonAsciiLookalikes,
+        ...emptyAndLong,
+        ...nonStrings,
+      ] as ReadonlyArray<{ label: string; value: unknown }>,
+    )(
+      "findAssignmentByPhotoRef 对非法形状的 ref（$label）返回 undefined",
+      async ({ value }) => {
+        expect(
+          await repo.findAssignmentByPhotoRef(value as string),
+        ).toBeUndefined();
+      },
+    );
+
     // #1999：放弃过（abandonedAt 有值）的 Worker 一次查出，自动分配
     // 拿它排除。只认 abandonedAt——免责退出 / Grab 后取消（withdrawn
     // 无 abandonedAt）不算放弃，不能一并排除。
@@ -10882,6 +11083,103 @@ export function repositoryContract(
           memo: "Service Fee",
         } satisfies NewLedgerEntry);
         expect(await repo.claimJobRefundedNotice(jobId)).toBeNull();
+      });
+
+      // #3433：jobRefunded 通知占位的失败标记与原子重新占回（#3369 子议题
+      // 2）。存储层口径：failed_at 非空即发送失败、等待重发，reclaim 原子
+      // 清回 NULL（并发只有一个成功）；claim 只按键去重，失败与否不影响它，
+      // 重发走 reclaim 不走 claim。
+      describe("jobRefunded 通知占位的失败与重新占回（#3369）", () => {
+        it("mark 后 list 列出失败占位：按标记先后排序、受 limit 限制，重复标记不动顺序", async () => {
+          const jobA = await paidJob(1, "pi_fail_list_a");
+          const jobB = await paidJob(2, "pi_fail_list_b");
+          const entryA = await refundEntry(jobA);
+          const entryB = await refundEntry(jobB);
+          await recordRefunded(jobA, entryA.id, "pi_fail_list_a", "re_fail_a");
+          await recordRefunded(jobB, entryB.id, "pi_fail_list_b", "re_fail_b");
+          const keyA = await repo.claimJobRefundedNotice(jobA);
+          const keyB = await repo.claimJobRefundedNotice(jobB);
+          expect(keyA).toBe(entryA.id);
+          expect(keyB).toBe(entryB.id);
+
+          // 先标 B 后标 A：列表按标记失败的先后排。若重复标记把 B 的
+          // 失败时刻刷到第二次（无条件 set failed_at），B 会排到队尾，
+          // 这条会红
+          await repo.markJobRefundedNoticeFailed(jobB, keyB!);
+          await repo.markJobRefundedNoticeFailed(jobA, keyA!);
+          await repo.markJobRefundedNoticeFailed(jobB, keyB!);
+
+          expect(await repo.listFailedJobRefundedNotices(10)).toEqual([
+            { jobId: jobB, lastEntryId: keyB },
+            { jobId: jobA, lastEntryId: keyA },
+          ]);
+          // limit 取最先标失败的那几条，每轮限量重发（#3434）不受全量增长影响
+          expect(await repo.listFailedJobRefundedNotices(1)).toEqual([
+            { jobId: jobB, lastEntryId: keyB },
+          ]);
+          expect(await repo.listFailedJobRefundedNotices(0)).toEqual([]);
+        });
+
+        it("reclaim 清掉失败标记：true → 列表里不再有它 → 再调 false", async () => {
+          const jobId = await paidJob(1, "pi_fail_reclaim");
+          const entry = await refundEntry(jobId);
+          await recordRefunded(jobId, entry.id, "pi_fail_reclaim", "re_fail_rec");
+          const key = await repo.claimJobRefundedNotice(jobId);
+          expect(key).toBe(entry.id);
+
+          await repo.markJobRefundedNoticeFailed(jobId, key!);
+          expect(await repo.reclaimJobRefundedNotice(jobId, key!)).toBe(true);
+          expect(await repo.listFailedJobRefundedNotices(10)).toEqual([]);
+          // 重发成功后键仍在占位表里：claim 不会再占一次发第二条。若
+          // reclaim 顺手把占位键删了，这条会红
+          expect(await repo.claimJobRefundedNotice(jobId)).toBeNull();
+          // 已清回 NULL 的占位不能二次占回（避免同一次失败发两条）
+          expect(await repo.reclaimJobRefundedNotice(jobId, key!)).toBe(false);
+        });
+
+        it("没标失败的占位、不存在的键 reclaim 都返回 false，失败列表不进新项", async () => {
+          const jobId = await paidJob(2, "pi_fail_unmarked");
+          const entry = await refundEntry(jobId);
+          await recordRefunded(
+            jobId,
+            entry.id,
+            "pi_fail_unmarked",
+            "re_fail_unmark",
+          );
+          const key = await repo.claimJobRefundedNotice(jobId);
+          expect(key).toBe(entry.id);
+
+          // 已占位但没标失败：不能直接占回，重发只针对标过失败的
+          expect(await repo.reclaimJobRefundedNotice(jobId, key!)).toBe(false);
+          // 不存在的键：同样 false，什么都不写
+          expect(
+            await repo.reclaimJobRefundedNotice("job-fail-none", "entry-fail-none"),
+          ).toBe(false);
+          expect(await repo.listFailedJobRefundedNotices(10)).toEqual([]);
+        });
+
+        it("标记失败后 claim 不会重新占位成功：仍返回 null，重发走 reclaim", async () => {
+          const jobId = await paidJob(3, "pi_fail_claim_stays");
+          const entry = await refundEntry(jobId);
+          await recordRefunded(
+            jobId,
+            entry.id,
+            "pi_fail_claim_stays",
+            "re_fail_stays",
+          );
+          const key = await repo.claimJobRefundedNotice(jobId);
+          expect(key).toBe(entry.id);
+
+          await repo.markJobRefundedNoticeFailed(jobId, key!);
+          // 失败标记不把键从占位表里拿掉：claim 的去重仍拦住，不会发出
+          // 第二条；去掉「键在表里就不占」的去重（或 claim 顺手清失败
+          // 标记）这条会红
+          expect(await repo.claimJobRefundedNotice(jobId)).toBeNull();
+          // 失败占位还在列表里，供 #3434 的派发规则取走重发
+          expect(await repo.listFailedJobRefundedNotices(10)).toEqual([
+            { jobId, lastEntryId: key },
+          ]);
+        });
       });
     });
 

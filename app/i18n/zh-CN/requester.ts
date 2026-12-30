@@ -410,17 +410,24 @@ const zhCN: Record<keyof typeof enRequester, string> = {
   // 自动取消时限只做展示（判定后 2 小时与时间窗结束取较早者，#2602 的
   // noShowAutoCancelAt）；真到期由调度进程取消（#2553）。No-show 照
   // GLOSSARY 保留英文（同 worker.assignment.noShow.title）。退款金额两行
-  // 照 ADR 0004 分开展示，refundNote 写明取消即全退。
+  // 照 ADR 0004 分开展示；refundNote 写明取消即全退，#3445 起按支付
+  // 手续费净额是否大于 0 二选一（同 en，键名两份字典一致）。
   "requester.jobDetail.noShow.title": "工人已被判定 No-show（未到场）",
   "requester.jobDetail.noShow.titleOverturned": "No-show 判定已撤销",
   "requester.jobDetail.noShow.markedAt": "判定时间",
   "requester.jobDetail.noShow.autoCancelAt": "自动取消时限",
   "requester.jobDetail.noShow.refundNote":
     "取消后，工单价格与平台服务费将全额退还。",
+  "requester.jobDetail.noShow.refundNoteWithPaymentFee":
+    "取消后，工单价格、平台服务费和支付手续费将全额退还。",
   "requester.jobDetail.noShow.cancelAndRefund": "取消并全额退款",
   // 取消后的说明（#2684）：Job 已取消（手动或自动取消）时卡片只剩这句。
   // 用「将」：退款走 Stripe 异步到账，下方退款卡同时显示「退款处理中」。
   "requester.jobDetail.noShow.cancelledNote": "本单已取消，工单价格与平台服务费将全额退还。",
+  // 收过支付手续费的单取消后改用下面这条（#3582）：与取消前的
+  // refundNoteWithPaymentFee 同口径；手续费为 0 时沿用 cancelledNote。
+  "requester.jobDetail.noShow.cancelledNoteWithPaymentFee":
+    "本单已取消，工单价格、平台服务费和支付手续费将全额退还。",
   // 重新放出（#2660）：门槛满足时才显示的次要按钮；放出后 Job 回
   // open，其他 Worker 可以再抢单。
   "requester.jobDetail.noShow.reopen": "重新放出",

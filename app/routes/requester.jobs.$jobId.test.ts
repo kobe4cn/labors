@@ -6991,8 +6991,19 @@ describe("/requester/jobs/:jobId loader：改价 / 取消数据（#394）", () =
  *  90 分钟，正好等于重新放出门槛（宽限 30 + 路程 60，#2660 用）。没有
  *  No-show 种子数据，照 marketplace.test.ts「No-show 判定后再签到被拒…
  *  （#2547）」的写法自己造。#2602、#2660 两个 describe 共用。 */
-async function noShowJudgedJob() {
+async function noShowJudgedJob(opts: { paymentFeeOff?: boolean } = {}) {
   const { requesterJobDetail, commitLogin, marketplace } = await loadRoutes();
+  // #3582：paymentFeeOff 时在发布前把 general-repair 的支付手续费关掉
+  //（写法照 marketplace.test.ts 的 0/0 用例），快照跟着发布时点走。
+  if (opts.paymentFeeOff) {
+    const generalRepair = await workerRouteState.repo!.getCategory(
+      "general-repair",
+    );
+    await workerRouteState.repo!.saveCategory({
+      ...generalRepair!,
+      paymentFeeMode: "off",
+    });
+  }
   const job = await publishMyJob(marketplace);
   const grabbed = await marketplace.grab("worker-1", job.id);
   workerRouteState.clock!.set(new Date("2027-01-11T20:30:00Z"));
@@ -7259,6 +7270,54 @@ describe("/requester/jobs/:jobId：No-show 后取消（#2602）", () => {
     });
   });
 
+  it("No-show 卡片合计与账本一致：取消后 SECURED / FEE / PAYMENT_FEE 三笔退款分录合计等于 loader 卡片的退款合计（#3445）", async () => {
+    const { requesterJobDetail, job, cookie } = await noShowJudgedJob();
+
+    // 取消前先取卡片数据：页面「退款合计」就是 noShow 三行相加，取消后
+    // 账本的退款分录合计要与之相等（同一入口的唯一断言口径，#3445）。
+    const before = (await requesterJobDetail.loader(
+      getDetailLoaderArgs(job.id, { Cookie: cookie }),
+    )) as {
+      noShow: {
+        refundCents: number;
+        serviceFeeCents: number;
+        paymentFeeCents: number;
+      } | null;
+    };
+    expect(before.noShow).not.toBeNull();
+    const cardTotal =
+      before.noShow!.refundCents +
+      before.noShow!.serviceFeeCents +
+      before.noShow!.paymentFeeCents;
+
+    // 确认框带回 cancelPhase 与 cancelPrice（照页面提交的字段）。
+    const cancelled = (await requesterJobDetail.action(
+      formActionArgs(
+        job.id,
+        {
+          intent: "cancel",
+          cancelPhase: "withdrawn",
+          cancelPrice: "12000",
+        },
+        { Cookie: cookie },
+      ),
+    )) as Response;
+    expect(cancelled.status).toBe(302);
+
+    // 三笔退款分录逐笔断言（含支付手续费），合计等于卡片合计。
+    const refunds = (await jobLedger(job.id)).filter((entry) =>
+      entry.memo.startsWith("Refund "),
+    );
+    expect(refunds).toEqual([
+      { memo: "Refund Secured Amount", amount: 12000 },
+      { memo: "Refund Service Fee", amount: 600 },
+      { memo: "Refund Payment Fee", amount: 370 },
+    ]);
+    expect(refunds.reduce((sum, entry) => sum + entry.amount, 0)).toBe(
+      cardTotal,
+    );
+  });
+
   it("已判 No-show 的 grabbed 单：loader 下发 noShow 卡数据（判定时间、自动取消时限、三行退款金额）（#2603、#3366）", async () => {
     const { requesterJobDetail, job, cookie, grabbed } = await noShowJudgedJob();
 
@@ -7409,6 +7468,83 @@ describe("/requester/jobs/:jobId：No-show 取消后的说明（#2684）", () =>
     expect(data.canReopen).toBe(false);
     expect(data.noShowCancelledAtText).toBe(
       formatDateTime(judged!.noShowAt!, "en"),
+    );
+  });
+
+  it("收过支付手续费的单取消后：loader 的 paymentFeeCents 仍 > 0，页面说明写明 Payment Fee 也全退（#3582）", async () => {
+    const { requesterJobDetail, job, cookie } = await noShowJudgedJob();
+    const { default: RequesterLayout } = await import("./requester");
+    const cancelled = (await requesterJobDetail.action(
+      formActionArgs(
+        job.id,
+        { intent: "cancel", cancelPhase: "withdrawn" },
+        { Cookie: cookie },
+      ),
+    )) as Response;
+    expect(cancelled.status).toBe(302);
+
+    const data = (await requesterJobDetail.loader(
+      getDetailLoaderArgs(job.id, { Cookie: cookie }),
+    )) as {
+      noShow: unknown;
+      noShowCancelledAtText: string | null;
+      paymentFeeCents: number;
+    };
+    expect(data.noShow).toBeNull();
+    // 判断依据是收过的手续费毛额（row.paymentFeeCents，#3582）：取消后
+    // "Refund Payment Fee" 只冲掉净额（netForJob），毛额不归零。
+    expect(data.paymentFeeCents).toBeGreaterThan(0);
+
+    const html = renderDetail(
+      requesterJobDetail.default,
+      RequesterLayout,
+      data,
+    );
+    expect(html).toContain("Garden tidy-up");
+    expect(html).toContain(
+      "This job has been cancelled. The job price, Service Fee and Payment Fee will be refunded in full.",
+    );
+    // 旧键（不含 Payment Fee）不再出现：只提两项会让人以为手续费没退。
+    expect(html).not.toContain(
+      "This job has been cancelled. The job price and Service Fee will be refunded in full.",
+    );
+  });
+
+  it("支付手续费为 0/0 的单取消后：loader 的 paymentFeeCents 是 0，页面说明不提支付手续费（#3582）", async () => {
+    const { requesterJobDetail, job, cookie } = await noShowJudgedJob({
+      paymentFeeOff: true,
+    });
+    const { default: RequesterLayout } = await import("./requester");
+    const cancelled = (await requesterJobDetail.action(
+      formActionArgs(
+        job.id,
+        { intent: "cancel", cancelPhase: "withdrawn" },
+        { Cookie: cookie },
+      ),
+    )) as Response;
+    expect(cancelled.status).toBe(302);
+
+    const data = (await requesterJobDetail.loader(
+      getDetailLoaderArgs(job.id, { Cookie: cookie }),
+    )) as {
+      noShow: unknown;
+      noShowCancelledAtText: string | null;
+      paymentFeeCents: number;
+    };
+    expect(data.noShow).toBeNull();
+    expect(data.paymentFeeCents).toBe(0);
+
+    const html = renderDetail(
+      requesterJobDetail.default,
+      RequesterLayout,
+      data,
+    );
+    expect(html).toContain("Garden tidy-up");
+    expect(html).toContain(
+      "This job has been cancelled. The job price and Service Fee will be refunded in full.",
+    );
+    expect(html).not.toContain(
+      "This job has been cancelled. The job price, Service Fee and Payment Fee will be refunded in full.",
     );
   });
 

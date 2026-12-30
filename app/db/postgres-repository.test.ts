@@ -59,6 +59,10 @@ import {
 import { createOtpService } from "../auth/otp-service";
 import { balances, type NewLedgerEntry } from "../core/ledger";
 import { refundDispatchRule } from "../core/refund-dispatch";
+import {
+  failureReasonForSettledIntent,
+  paymentReconcileRule,
+} from "../core/payment-reconcile";
 import { outstandingRecovery } from "../core/recovery";
 import { planPayout } from "../core/payout-summary";
 import {
@@ -2962,6 +2966,90 @@ describePg("No-show 查询的查库次数（PG 专属，#2546）", () => {
   });
 });
 
+// photos 路由（#3543）按 ref 反查 Assignment 的 PG 专属部分：一条 SQL
+// 匹配五处引用、只回一行；ref 形状不合法时端口守卫直接返回，不查库
+//（契约用例只断言返回 undefined，「不查库」由这里的 pool.query 计数锁住）。
+describePg("findAssignmentByPhotoRef 查库次数（PG 专属，#3543）", () => {
+  let pool: Pool;
+  let repo: PostgresRepository;
+
+  beforeAll(async () => {
+    pool = new Pool({ connectionString: pgTestUrl() });
+    await runMigrations(pool);
+  });
+
+  afterAll(async () => {
+    await pool.end();
+  });
+
+  beforeEach(async () => {
+    await truncateAll(pool);
+    repo = new PostgresRepository(pool);
+  });
+
+  it("命中是一条查询；查不到也是一条；形状不合法的 ref 不查库", async () => {
+    // 造一条带 evidence.photoRefs 的 Assignment（ref 用合法 UUID：
+    // 端口守卫与路由同一份 isValidPhotoRef）。
+    const job = await repo.saveJob({
+      requesterId: "requester-1",
+      title: "照片反查",
+      description: { text: "d", lang: "en" },
+      price: 10_000,
+      timeWindow: {
+        start: new Date("2026-01-05T09:00:00.000Z"),
+        end: new Date("2026-01-05T12:00:00.000Z"),
+      },
+      status: "open",
+      publishedAt: new Date("2026-01-01T08:00:00.000Z"),
+    });
+    const claimed = await repo.claimJob(
+      job.id,
+      "worker-1",
+      new Date("2026-01-05T08:30:00.000Z"),
+    );
+    if (claimed === undefined) throw new Error("claim 失败");
+    const ref = "3f2504e0-4f89-11d3-9a0c-0305e82c3303";
+    const submitted = {
+      ...claimed,
+      status: "evidenceSubmitted" as const,
+      evidence: {
+        photoRefs: [ref],
+        note: { text: "all done", lang: "en" },
+        submittedAt: new Date("2026-01-05T11:40:00.000Z"),
+      },
+    };
+    expect(
+      await repo.transitionAssignment(submitted, {
+        status: "grabbed",
+        rejections: 0,
+        variations: 0,
+        variationPending: false,
+        disputed: false,
+      }),
+    ).toEqual(submitted);
+
+    const query = vi.spyOn(pool, "query");
+    try {
+      expect(await repo.findAssignmentByPhotoRef(ref)).toEqual(submitted);
+      expect(query).toHaveBeenCalledTimes(1);
+      // 查不到：格式合法但没人引用，仍只查一次。
+      expect(
+        await repo.findAssignmentByPhotoRef(
+          "3f2504e0-4f89-11d3-9a0c-0305e82c3306",
+        ),
+      ).toBeUndefined();
+      expect(query).toHaveBeenCalledTimes(2);
+      // 形状不合法：守卫直接返回，一次查询都不加。
+      for (const bad of ["\u0000photo", "photo/1", "photo／1", "", "x".repeat(300)]) {
+        expect(await repo.findAssignmentByPhotoRef(bad)).toBeUndefined();
+      }
+      expect(query).toHaveBeenCalledTimes(2);
+    } finally {
+      query.mockRestore();
+    }
+  });
+});
+
 // 网关外退款登记（#1995 拆 2/5）的 PG 专属部分：只追加触发器（手写在
 // 迁移 0080，不进 snapshot，只能靠用例锁住）、审计行内容、列表查库次数，
 // 以及并发时预检没看到、插入撞唯一约束 / 主键也映射成业务结果。
@@ -4069,6 +4157,40 @@ describePg("claimJobRefundedNotice 与两进程并发派发（PG，#3298）", ()
       "select job_id, last_entry_id from job_refunded_notices",
     );
     expect(rows.rows).toEqual([{ job_id: jobId, last_entry_id: entryId }]);
+  });
+
+  it("两池并发 reclaim 同一条失败占位（Promise.all）恰好一个成功，之后失败列表为空（#3433）", async () => {
+    const payments = new FakePaymentGateway();
+    const { jobId, entryId, intentId } = await seedPending(2, payments);
+    await repoA.recordGatewayRefund({
+      ledgerEntryId: entryId,
+      jobId,
+      paymentIntentId: intentId,
+      amount: 10_000,
+      reference: `re_reclaim_${intentId}`,
+      createdAt: AT,
+    });
+    const key = await repoA.claimJobRefundedNotice(jobId);
+    expect(key).toBe(entryId);
+    await repoA.markJobRefundedNoticeFailed(jobId, key!);
+
+    // 单条条件 UPDATE（failed_at is not null）带行锁：并发进程恰好一
+    // 个清到（true），另一个拿到 0 行（false），不会重复发
+    const [a, b] = await Promise.all([
+      repoA.reclaimJobRefundedNotice(jobId, key!),
+      repoB.reclaimJobRefundedNotice(jobId, key!),
+    ]);
+    // 排序断言只锁「恰好一个 true」，不依赖谁先到
+    expect([a, b].sort()).toEqual([false, true]);
+    // 占回之后失败列表为空；键仍在占位表里，claim 不会重新占位
+    expect(await repoA.listFailedJobRefundedNotices(10)).toEqual([]);
+    expect(await repoB.claimJobRefundedNotice(jobId)).toBeNull();
+    // failed_at 清回 NULL：失败标记没有残留
+    const rows = await poolA.query(
+      "select failed_at from job_refunded_notices where job_id = $1",
+      [jobId],
+    );
+    expect(rows.rows).toEqual([{ failed_at: null }]);
   });
 
   it("还有待派发分录时 claim 不写占位：job_refunded_notices 行数为 0，退满后才有占位（#3513）", async () => {
@@ -12193,6 +12315,177 @@ describePg("changeJobPrice 的 expectedPrice 并发拒绝（#3201）", () => {
 
     expect(result.kind).toBe("changed");
     expect((await market.getJob(job.id))?.price).toBe(11_000);
+  });
+});
+
+// #3558：Stripe webhook 判付款失败与超时对账先后到达（webhook 不再依赖
+// 重放补写原因码），两种顺序下 job_payments.failure_reason 都写同一个码
+// ——两边共用 failureReasonForSettledIntent；后到的一方不覆盖，settleJobPayment
+// 只在本次结算生效时写（#1121）。webhook 方式 = failJobPayment 带映射出的
+// 原因码（路由 failed 分支同款调用）；对账方式 = paymentReconcileRule 的
+// due 单推进（dueRules 里同款调用）。不包 withInstantPayment：Job 要停在
+// pendingPayment 才轮得到这两条路径。
+describePg("webhook 与对账先后判付款失败：原因码同一、后到不覆盖（#3558）", () => {
+  let pool: Pool;
+  let repo: PostgresRepository;
+
+  beforeAll(async () => {
+    pool = new Pool({ connectionString: pgTestUrl() });
+    await runMigrations(pool);
+    repo = new PostgresRepository(pool);
+  });
+
+  beforeEach(async () => {
+    await truncateAll(pool);
+  });
+
+  afterAll(async () => {
+    await pool.end();
+  });
+
+  // 对账只处理越过 min(Time Window 开始, publishedAt + 24h) 的单：发布
+  // （OTP_NOW 2026-01-05）+ 24h 早于窗口起点（2026-01-20），截止即
+  // 2026-01-06，时钟拨到它之后。
+  const PAST_DEADLINE = new Date("2026-01-07T08:00:00.000Z");
+
+  function marketplace(payments = new FakePaymentGateway()): Marketplace {
+    return createMarketplace({
+      clock: new FakeClock(OTP_NOW),
+      repo,
+      payments,
+      notifier: new FakeNotifier(),
+      photos: new InMemoryPhotoStore(),
+      sms: new FakeSmsSender(),
+    });
+  }
+
+  function publishInput(): PublishJobInput {
+    return {
+      requesterId: "r1",
+      title: "Move a fridge",
+      description: { text: "Fridge move", lang: "en" },
+      price: 12_000,
+      categoryId: "general-repair",
+      // 发布引导（#1436）：窗口起点距 OTP_NOW 不超过 60 天。
+      timeWindow: {
+        start: new Date("2026-01-20T08:00:00.000Z"),
+        end: new Date("2026-01-20T12:00:00.000Z"),
+      },
+    };
+  }
+
+  /** 两种失败终态及映射出的原因码（failureReasonForSettledIntent 的口径）。 */
+  const FAILED_END_STATES = [
+    { status: "requires_payment_method" as const, reason: "card_declined" },
+    { status: "canceled" as const, reason: "payment_canceled" },
+  ];
+
+  /**
+   * 造一张 pendingPayment、付款记录带 intent 的单，网关意图已到目标
+   * 失败终态。发布（个人付款分支）自己就会建意图并把 id 补存进付款
+   * 记录，Fake 不带 customer 时停在 requires_payment_method；要
+   * canceled 就用 fail(id) 把这条意图推过去。
+   */
+  async function seedJobWithFailedIntent(
+    payments: FakePaymentGateway,
+    status: "requires_payment_method" | "canceled",
+  ): Promise<{ jobId: string; intentId: string }> {
+    const job = await marketplace(payments).publishJob(publishInput());
+    const intentId = (await repo.getJobPayment(job.id))?.paymentIntentId;
+    if (intentId === undefined) {
+      throw new Error("publishJob did not persist a payment intent id");
+    }
+    if (status === "canceled") {
+      await payments.fail(intentId);
+    }
+    return { jobId: job.id, intentId };
+  }
+
+  /** webhook 方式：路由 failed 分支同款调用（原因码由共用映射出）。 */
+  async function webhookStyleFail(
+    payments: FakePaymentGateway,
+    jobId: string,
+    intentId: string,
+    status: "requires_payment_method" | "canceled",
+  ): Promise<void> {
+    await marketplace(payments).failJobPayment(
+      jobId,
+      intentId,
+      failureReasonForSettledIntent(status),
+    );
+  }
+
+  /** 对账方式：超时规则按网关状态与同一映射推进。 */
+  async function reconcileStyleFail(payments: FakePaymentGateway): Promise<void> {
+    await paymentReconcileRule({
+      repo,
+      payments,
+      settle: () => marketplace(payments),
+    })(PAST_DEADLINE);
+  }
+
+  function alertLines(spy: { mock: { calls: unknown[][] } }): string[] {
+    return spy.mock.calls
+      .map((call) => call.join(" "))
+      .filter((line) => line.startsWith("[ops-alert]"));
+  }
+
+  it.each(FAILED_END_STATES)(
+    "顺序 A（webhook 先、对账后）：$status 的单两边写同一个码 $reason、账本 0 行",
+    async ({ status, reason }) => {
+      const payments = new FakePaymentGateway();
+      const { jobId, intentId } = await seedJobWithFailedIntent(payments, status);
+      const alert = vi.spyOn(console, "error").mockImplementation(() => {});
+
+      await webhookStyleFail(payments, jobId, intentId, status);
+      await reconcileStyleFail(payments);
+
+      expect(await repo.getJobPayment(jobId)).toMatchObject({
+        status: "failed",
+        failureReason: reason,
+      });
+      expect(await repo.listLedgerEntries()).toEqual([]);
+      // 两步都没走岔：岔了会打 mismatch / reconcile 告警
+      expect(alertLines(alert)).toEqual([]);
+    },
+  );
+
+  it.each(FAILED_END_STATES)(
+    "顺序 B（对账先、webhook 后）：$status 的单两边写同一个码 $reason、账本 0 行",
+    async ({ status, reason }) => {
+      const payments = new FakePaymentGateway();
+      const { jobId, intentId } = await seedJobWithFailedIntent(payments, status);
+      const alert = vi.spyOn(console, "error").mockImplementation(() => {});
+
+      await reconcileStyleFail(payments);
+      await webhookStyleFail(payments, jobId, intentId, status);
+
+      expect(await repo.getJobPayment(jobId)).toMatchObject({
+        status: "failed",
+        failureReason: reason,
+      });
+      expect(await repo.listLedgerEntries()).toEqual([]);
+      expect(alertLines(alert)).toEqual([]);
+    },
+  );
+
+  it("后到方不覆盖：先写成 requires_action（发布时口径），webhook / 对账后到码不变", async () => {
+    const payments = new FakePaymentGateway();
+    const { jobId, intentId } = await seedJobWithFailedIntent(payments, "canceled");
+    // 发布时口径先把码写成 requires_action（Job 随之转 paymentFailed）
+    expect(
+      await repo.settleJobPayment(jobId, "failed", [], "requires_action"),
+    ).toBe(true);
+    const alert = vi.spyOn(console, "error").mockImplementation(() => {});
+
+    await webhookStyleFail(payments, jobId, intentId, "canceled");
+    await reconcileStyleFail(payments);
+
+    expect((await repo.getJobPayment(jobId))?.failureReason).toBe(
+      "requires_action",
+    );
+    expect(await repo.listLedgerEntries()).toEqual([]);
+    expect(alertLines(alert)).toEqual([]);
   });
 });
 

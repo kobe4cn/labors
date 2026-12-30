@@ -290,6 +290,8 @@ export default {
     "These Workers have money payable but no bank account, so they aren't included in this payout. Their pay stays payable and joins a later payout once they add an account.",
   "operator.payouts.error.nothingToPay":
     "There is nothing to pay out right now. It may already have been paid out — refresh to see the latest batch.",
+  "operator.payouts.error.payoutChanged":
+    "The payout amount has changed. Please review and confirm again.",
   "operator.payouts.error.payoutFailed":
     "The payout failed. Check the server logs and try again.",
   // Per-batch drawer (#376): paid amounts per Worker and, at the bottom,

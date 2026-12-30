@@ -8,6 +8,8 @@
 // noShowRule 判定（同 main-flow 的 #2602 / #2547 用例）。退款派发照
 // refund-flow 的约定：取消只记账本，测试进程 advanceRefunds() 推进一次，
 // Stripe 桩收到退款后详情页才从 Refund processing 换成 Refunded。
+import { readFile } from "node:fs/promises";
+
 import { expect, test, type Page } from "@playwright/test";
 
 import { FakeNotifier } from "../app/core/fakes";
@@ -22,11 +24,14 @@ const REQUESTER_PHONE = "+64210000001";
 /** 本文件现建的抢单 Worker 手机号（判 No-show 后不能出现在详情页上，#2684）。 */
 const GRABBER_PHONE = "+64210002603";
 
-/** #2684 验收标准 3：1440 桌面与 iPhone 15（写法同 identity-verification-scenario）。 */
-const VIEWPORTS = [
-  { key: "1440", viewport: { width: 1440, height: 900 } },
-  { key: "iphone15", viewport: { width: 393, height: 852 } },
-] as const;
+/** #2684 验收标准 3：1440 桌面直接改视口截图；iPhone 15（393×852）
+ *  按票面要求 DPR 3，用带 deviceScaleFactor 的新 context（写法同
+ *  main-flow 的两机型截图，沿用登录态）。 */
+const DESKTOP_VIEWPORT = { width: 1440, height: 900 } as const;
+const IPHONE15 = {
+  viewport: { width: 393, height: 852 },
+  dpr: 3,
+} as const;
 
 /** 金额在界面上的文案（Money 组件：NZ$ 加两位小数）。 */
 function nzd(cents: number): string {
@@ -67,6 +72,7 @@ async function openJobDetailFromMyJobs(page: Page, title: string, jobId: string)
 
 test("已判 No-show 的 Job：详情页 No-show 卡片 → 取消并全额退款 → Cancelled，退款卡 Job 价格与 Service Fee 两行全退（#2603）", async ({
   page,
+  browser,
 }) => {
   const job = await publishE2eJob("requester-1", "E2E no-show card job");
   // 现建 Worker 抢单：判 No-show 扣 Reliability，不弄脏共享的 worker-1
@@ -121,6 +127,25 @@ test("已判 No-show 的 Job：详情页 No-show 卡片 → 取消并全额退�
   const totalRow = noShowCard.getByText("Refund total", { exact: true });
   await expect(totalRow).toBeVisible();
   await expect(totalRow.locator("..")).toContainText(nzd(12000 + 600 + 370));
+  // #3445：说明写明三项一起全退；页面只有一个取消入口——「改价或取消」
+  // 卡不渲染，可见的取消按钮只有卡片上这一枚（关闭的确认框 <dialog> 里
+  // 还有一枚「Cancel job」，不可见，过滤掉）。
+  await expect(
+    noShowCard.getByText(
+      "If you cancel, the job price, Service Fee and Payment Fee will be refunded in full.",
+      { exact: true },
+    ),
+  ).toBeVisible();
+  await expect(
+    page.getByRole("heading", { name: "Change price or cancel", exact: true }),
+  ).toHaveCount(0);
+  const cancelButtons = page
+    .getByRole("button", { name: /cancel/i })
+    .filter({ visible: true });
+  await expect(cancelButtons).toHaveCount(1);
+  await expect(
+    cancelButtons.filter({ hasText: "Cancel and refund in full" }),
+  ).toHaveCount(1);
 
   // 2. 点卡片上的「Cancel and refund in full」→ #2602 的全退确认框
   //    （Job 价格与 Service Fee 两行退回金额），确认按钮是通用「Cancel job」。
@@ -146,7 +171,7 @@ test("已判 No-show 的 Job：详情页 No-show 卡片 → 取消并全额退�
   await expectCancelledNoShowCard(page, {
     title: "Worker marked as No-show",
     markedAt: "Marked at",
-    note: "This job has been cancelled. The job price and Service Fee will be refunded in full.",
+    note: "This job has been cancelled. The job price, Service Fee and Payment Fee will be refunded in full.",
     momentPattern: MOMENT_PATTERN,
   });
   await expect(
@@ -228,7 +253,7 @@ test("已判 No-show 的 Job：详情页 No-show 卡片 → 取消并全额退�
       texts: {
         title: "Worker marked as No-show",
         markedAt: "Marked at",
-        note: "This job has been cancelled. The job price and Service Fee will be refunded in full.",
+        note: "This job has been cancelled. The job price, Service Fee and Payment Fee will be refunded in full.",
         momentPattern: MOMENT_PATTERN,
       },
     },
@@ -237,7 +262,7 @@ test("已判 No-show 的 Job：详情页 No-show 卡片 → 取消并全额退�
       texts: {
         title: "工人已被判定 No-show（未到场）",
         markedAt: "判定时间",
-        note: "本单已取消，工单价格与平台服务费将全额退还。",
+        note: "本单已取消，工单价格、平台服务费和支付手续费将全额退还。",
         momentPattern: /20\d\d年\d{1,2}月\d{1,2}日 \d{2}:\d{2}/,
       },
     },
@@ -245,13 +270,41 @@ test("已判 No-show 的 Job：详情页 No-show 卡片 → 取消并全额退�
   try {
     for (const { lang, texts } of cases) {
       if (lang !== "en") await switchLang(page, lang, detailPath);
-      for (const { key, viewport } of VIEWPORTS) {
-        await page.setViewportSize(viewport);
-        await expectCancelledNoShowCard(page, texts);
+      // 存登录态（含刚切的语言 cookie）在 switchLang 之后取，新
+      // context 才继承当前语言。
+      const storageState = await page.context().storageState();
+      // 1440 桌面：当前 context 直接改视口。
+      await page.setViewportSize(DESKTOP_VIEWPORT);
+      await expectCancelledNoShowCard(page, texts);
+      await fullPageScreenshot(
+        page,
+        `test-results/no-show-cancelled-${lang}-1440.png`,
+      );
+      // iPhone 15（393×852、DPR 3）：带 deviceScaleFactor 的新 context
+      //（写法同 main-flow），断言与整页截图同上面 1440。
+      const shotContext = await browser.newContext({
+        baseURL: process.env.E2E_BASE_URL,
+        viewport: IPHONE15.viewport,
+        deviceScaleFactor: IPHONE15.dpr,
+        storageState,
+      });
+      try {
+        const shotPage = await shotContext.newPage();
+        await shotPage.goto(detailPath);
+        await expectCancelledNoShowCard(shotPage, texts);
         await fullPageScreenshot(
-          page,
-          `test-results/no-show-cancelled-${lang}-${key}.png`,
+          shotPage,
+          `test-results/no-show-cancelled-${lang}-iphone15.png`,
         );
+        // 出图宽度 = 视口宽 × DPR（PNG IHDR 宽在第 16-19 字节）。
+        const png = await readFile(
+          `test-results/no-show-cancelled-${lang}-iphone15.png`,
+        );
+        expect(png.readUInt32BE(16)).toBe(
+          Math.round(IPHONE15.viewport.width * IPHONE15.dpr),
+        );
+      } finally {
+        await shotContext.close();
       }
     }
   } finally {
