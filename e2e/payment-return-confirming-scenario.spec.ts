@@ -24,10 +24,10 @@ import { expect, test, type BrowserContext, type Page } from "@playwright/test";
 
 import { marketplace, repo } from "./support/db";
 import { cancelE2eJob } from "./support/flow";
+import { pngSize } from "./support/job-map";
 import { switchLang } from "./support/lang";
 import { loginSoon } from "./support/login";
 import { clickNav, waitForHydration } from "./support/navigation";
-import { fullPageScreenshot } from "./support/screenshot";
 
 const PAYMENT_BASE_URL = process.env.E2E_PAYMENT_BASE_URL;
 if (PAYMENT_BASE_URL === undefined) {
@@ -37,7 +37,10 @@ if (PAYMENT_BASE_URL === undefined) {
 }
 
 const DESKTOP = { width: 1280, height: 720 };
-const MOBILE = { width: 390, height: 844 };
+const DEVICES = [
+  { key: "iphone15", viewport: { width: 393, height: 852 }, dpr: 3 },
+  { key: "pixel8", viewport: { width: 412, height: 915 }, dpr: 2.625 },
+] as const;
 
 const REQUESTER = {
   phone: "+64210003420",
@@ -129,7 +132,9 @@ async function expectDetailPriceRows(
   }
 }
 
-test("场景：发单页未选 Category 显示占位文案，选 Category 发布付款，回跳「付款确认中」，到账自动显示已付款状态（#3423）", async () => {
+test("场景：发单页未选 Category 显示占位文案，选 Category 发布付款，回跳「付款确认中」，到账自动显示已付款状态（#3423）", async ({
+  browser,
+}, testInfo) => {
   // loginSoon 的 too_soon 兜底要等 61 秒，整场流程长（见文件头）。
   test.setTimeout(180_000);
   const requesterPage = page!;
@@ -165,9 +170,7 @@ test("场景：发单页未选 Category 显示占位文案，选 Category 发布
   await requesterPage.locator('input[name="addressStreet"]').fill("1 Main St");
   await requesterPage.locator('input[name="addressSuburb"]').fill("Ōtāhuhu");
   await requesterPage.locator('input[name="addressCity"]').fill("Auckland");
-  await requesterPage
-    .locator('input[name="addressPostcode"]')
-    .fill("1062");
+  await requesterPage.locator('input[name="addressPostcode"]').fill("1062");
   // 填完其余字段再断言一次：水合发生在选 Category 之后、填表中途把值
   // 重置的情况，这里也能抓到。
   await expect(categorySelect).toHaveValue("house-cleaning");
@@ -199,9 +202,8 @@ test("场景：发单页未选 Category 显示占位文案，选 Category 发布
   if (paymentIntentId === undefined) {
     throw new Error(`Job ${jobId} 的付款记录没有 paymentIntentId`);
   }
-  await requesterPage.goto(
-    `/requester/jobs/${jobId}?paid=1&redirect_status=succeeded&payment_intent=${paymentIntentId}`,
-  );
+  const returnUrl = `/requester/jobs/${jobId}?paid=1&redirect_status=succeeded&payment_intent=${paymentIntentId}`;
+  await requesterPage.goto(returnUrl);
   await waitForHydration(requesterPage);
 
   // 回跳先到：状态签与提示都是「Confirming payment」（#3406），合计行
@@ -231,17 +233,47 @@ test("场景：发单页未选 Category 显示占位文案，选 Category 发布
   ).toHaveCount(0);
   await expect(requesterPage.getByText("Awaiting payment")).toHaveCount(0);
 
-  // 本票新增的页面变化截两张（1280 / 390，en，写法同 #1874 用例）。
-  await fullPageScreenshot(
-    requesterPage,
-    "test-results/payment-return-3423-confirming-desktop-en.png",
-  );
-  await requesterPage.setViewportSize(MOBILE);
-  await fullPageScreenshot(
-    requesterPage,
-    "test-results/payment-return-3423-confirming-390-en.png",
-  );
-  await requesterPage.setViewportSize(DESKTOP);
+  // 本票新增的页面变化按两台机型截图（写法同 refund-notification）：每台
+  // 新开带 deviceScaleFactor 的 context，沿用登录态，重新打开回跳地址
+  // （轮询计数从零开始，仍是确认中），断言出图尺寸 = 视口 × DPR。
+  const storageState = await context!.storageState();
+  for (const device of DEVICES) {
+    const shotContext = await browser.newContext({
+      baseURL: PAYMENT_BASE_URL,
+      viewport: device.viewport,
+      deviceScaleFactor: device.dpr,
+      storageState,
+    });
+    try {
+      const shotPage = await shotContext.newPage();
+      await shotPage.route("https://js.stripe.com/**", (route) =>
+        route.abort(),
+      );
+      await shotPage.goto(returnUrl);
+      const shotTotal = shotPage.getByText("Total due (confirming payment)", {
+        exact: true,
+      });
+      await expect(shotTotal).toHaveCount(1);
+      await shotTotal.scrollIntoViewIfNeeded();
+      await expect(shotTotal).toBeInViewport();
+      const file = testInfo.outputPath(
+        `payment-return-3423-confirming-${device.key}-en.png`,
+      );
+      await shotPage.screenshot({ path: file });
+      expect(await pngSize(file)).toEqual({
+        width: Math.round(device.viewport.width * device.dpr),
+        height: Math.round(device.viewport.height * device.dpr),
+      });
+    } finally {
+      await shotContext.close();
+    }
+  }
+
+  // 截图期间主页面的轮询还在计数（上限约 30 秒）：重开一次回跳地址把
+  // 计数归零，确认仍是确认中，再模拟到账，避免慢机上轮询先计满。
+  await requesterPage.goto(returnUrl);
+  await waitForHydration(requesterPage);
+  await expect(confirmingBadge).toHaveCount(1);
 
   // webhook 到账：测试进程直调 confirmJobPayment（无 intent 参数的现行
   // 分支就是给「已拿到回执」的推进用的，同 #1874 用例）。
