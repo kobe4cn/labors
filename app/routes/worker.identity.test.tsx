@@ -18,6 +18,7 @@ import type {
   WorkRightsType,
 } from "../core/identity-verification";
 import { InMemoryPhotoStore } from "../core/fakes/photo-store";
+import { RecordingTranslator } from "../core/fakes/translation";
 import { MAX_PHOTO_BYTES } from "../worker/evidence-form";
 import {
   ID_NUMBER_ENC,
@@ -25,7 +26,7 @@ import {
   VISA_NUMBER_ENC,
 } from "../core/identity-verification-contract";
 import { formatDayKey } from "../i18n/datetime";
-import type { Lang } from "../i18n";
+import { t, type Lang } from "../i18n";
 import type { Route } from "./+types/worker.identity";
 import {
   catchThrown,
@@ -34,10 +35,12 @@ import {
   workerRouteMarketplaceModule,
   workerRouteRepositoryModule,
   workerRouteState,
+  workerRouteTranslationModule,
 } from "../test/worker-routes";
 
 vi.mock("../db/repository.server", () => workerRouteRepositoryModule());
 vi.mock("../core/marketplace.server", () => workerRouteMarketplaceModule());
+vi.mock("../translate/translator.server", () => workerRouteTranslationModule());
 
 // photo-store.server 的 mock：getServerPhotoStore 返回共享实例，puts 记录
 // 每次 put（断言失败路径不存照片；写法同 worker.credentials.test.ts）。
@@ -145,10 +148,14 @@ async function approve(
   expect(result.ok).toBe(true);
 }
 
-async function reject(store: InMemoryIdentityVerificationStore, id: string) {
+async function reject(
+  store: InMemoryIdentityVerificationStore,
+  id: string,
+  reason: string = REJECT_REASON,
+) {
   const result = await store.review(id, {
     verified: false,
-    reason: REJECT_REASON,
+    reason,
     reviewerId: "operator-1",
     at: AT,
   });
@@ -257,6 +264,22 @@ function textsOf(html: string, testId: string): string[] {
   );
 }
 
+/** 驳回理由元素里各 <p> 的文本（按出现顺序）：理由经 TranslatedText
+ *  （#3535）包进 <p>，textsOf 只抓元素的直接文本节点，会拿到空串。
+ *  没有译文时只有一个 <p>（原文）；有译文时先是译文、展开区里是原文。 */
+function rejectReasonParagraphsOf(html: string): string[] {
+  const match = html.match(
+    /<dd [^>]*data-testid="identity-reject-reason"[^>]*>([\s\S]*?)<\/dd>/,
+  );
+  if (match === null) {
+    return [];
+  }
+  return Array.from(
+    match[1]!.matchAll(/<p[^>]*>([^<]*)<\/p>/g),
+    (p) => p[1]!.replace(/&#x27;/g, "'").replace(/&amp;/g, "&"),
+  );
+}
+
 describe("/worker/identity loader：门禁", () => {
   // seedWorkerRouteUsers 的 operator-1 是 finance 档；general 档另建一个。
   it.each([
@@ -361,7 +384,9 @@ describe.each(SCENARIOS)("/worker/identity：$name", (scenario) => {
 });
 
 describe("/worker/identity：驳回理由与他人记录", () => {
-  it("已驳回：页面显示驳回理由原文；其他状态不渲染理由元素", async () => {
+  it("已驳回：页面显示驳回理由原文；其他状态不渲染理由元素；非驳回状态不调翻译", async () => {
+    const translator = new RecordingTranslator();
+    workerRouteState.translation.translator = translator;
     const { loader, Page, commitLogin, store } = await loadPage();
     const first = await submit(store);
     await reject(store, first.id);
@@ -369,11 +394,13 @@ describe("/worker/identity：驳回理由与他人记录", () => {
 
     const data = await loader(loaderArgs(cookie));
     expect(data.rejectReason).toBe(REJECT_REASON);
-    expect(textsOf(renderPage(Page, data), "identity-reject-reason")).toEqual([
+    // en 阅读者读英文理由：同语言不翻译，理由元素只有一个 <p>（原文）。
+    expect(translator.calls).toHaveLength(0);
+    expect(rejectReasonParagraphsOf(renderPage(Page, data))).toEqual([
       REJECT_REASON,
     ]);
 
-    // 重新提交后（待审核）理由不再下发，元素也不渲染。
+    // 重新提交后（待审核）理由不再下发，元素也不渲染，也不调翻译。
     await submit(store);
     const pending = await loader(loaderArgs(cookie));
     expect(pending.status).toBe("pending");
@@ -381,6 +408,7 @@ describe("/worker/identity：驳回理由与他人记录", () => {
     const html = renderPage(Page, pending);
     expect(textsOf(html, "identity-status")).toEqual(["Under review"]);
     expect(textsOf(html, "identity-reject-reason")).toEqual([]);
+    expect(translator.calls).toHaveLength(0);
   });
 
   it("已通过后重新提交被驳回：仍显示已通过，不下发驳回理由", async () => {
@@ -408,6 +436,85 @@ describe("/worker/identity：驳回理由与他人记录", () => {
 
     expect(data.status).toBe("none");
     expect(data.latest).toBeNull();
+  });
+});
+
+// 驳回理由按阅读者语言机翻（#3535，写法同 worker.me 的 Ban 理由 #3533）：
+// 运营写的理由没有存语言，先按内容推断原文语言再翻；同语言与上游失败都
+// 不下发 translatedRejectReason，页面显示原文、照常 200。
+describe("/worker/identity：驳回理由机翻", () => {
+  const REASON = "证件照片模糊，无法读取证件号码";
+
+  it("中文理由、en 阅读者：loader 下发 translatedRejectReason，页面显示译文、机翻标记与 Show original", async () => {
+    const translator = new RecordingTranslator();
+    workerRouteState.translation.translator = translator;
+    const { loader, Page, commitLogin, store } = await loadPage();
+    const first = await submit(store);
+    await reject(store, first.id, REASON);
+    const cookie = await commitLogin(new Request("http://x/"), "worker-1");
+
+    const data = await loader(loaderArgs(cookie));
+    expect(data.rejectReason).toBe(REASON);
+    // 译文是 RecordingTranslator 的假译文口径（[en] 原文），恰好调一次
+    // 上游、目标语言是阅读者语言。
+    expect(data.translatedRejectReason).toBe(`[en] ${REASON}`);
+    expect(translator.calls).toEqual([{ text: REASON, toLang: "en" }]);
+
+    const html = renderPage(Page, data);
+    // 有译文：理由元素里先是译文 <p>、展开区里是原文 <p>。
+    expect(rejectReasonParagraphsOf(html)).toEqual([`[en] ${REASON}`, REASON]);
+    expect(html).toContain(t("en", "common.translation.machineTranslated"));
+    expect(html).toContain(t("en", "common.translation.showOriginal"));
+  });
+
+  it("中文理由、zh-CN 阅读者：同语言不翻译、不带 translatedRejectReason，页面显示原文、无机翻标记", async () => {
+    const translator = new RecordingTranslator();
+    workerRouteState.translation.translator = translator;
+    const { loader, Page, commitLogin, store } = await loadPage();
+    const first = await submit(store);
+    await reject(store, first.id, REASON);
+    await workerRouteState.repo!.updateUserLang("worker-1", "zh-CN");
+    const cookie = await commitLogin(new Request("http://x/"), "worker-1");
+
+    const data = await loader(loaderArgs(cookie));
+    expect(data.rejectReason).toBe(REASON);
+    expect("translatedRejectReason" in data).toBe(false);
+    // 同语言连 Translator 都不调。
+    expect(translator.calls).toHaveLength(0);
+
+    const html = renderPage(Page, data);
+    expect(rejectReasonParagraphsOf(html)).toEqual([REASON]);
+    // 机翻标记 / 展开区在上一条用例里出现过，这里的否定断言不是空过。
+    expect(html).not.toContain(
+      t("zh-CN", "common.translation.machineTranslated"),
+    );
+    expect(html).not.toContain(t("zh-CN", "common.translation.showOriginal"));
+  });
+
+  it("翻译上游失败：loader 照常返回，不带 translatedRejectReason，页面显示原文、无机翻标记，恰好记一行日志", async () => {
+    const err = vi.spyOn(console, "error").mockImplementation(() => {});
+    workerRouteState.translation.translator = {
+      translate: async () => {
+        throw new Error("boom");
+      },
+    };
+    const { loader, Page, commitLogin, store } = await loadPage();
+    const first = await submit(store);
+    await reject(store, first.id, REASON);
+    const cookie = await commitLogin(new Request("http://x/"), "worker-1");
+
+    // translateContent 把失败收口成 undefined，loader 不往外抛、页面 200。
+    const data = await loader(loaderArgs(cookie));
+    expect(data.rejectReason).toBe(REASON);
+    expect("translatedRejectReason" in data).toBe(false);
+
+    const html = renderPage(Page, data);
+    expect(rejectReasonParagraphsOf(html)).toEqual([REASON]);
+    expect(html).not.toContain(t("en", "common.translation.machineTranslated"));
+    // 一次翻译失败恰好记一行 console.error，文案固定、不带正文（#1361）；
+    // 理由是身份核验相关文本，日志里不出现原文。
+    expect(err.mock.calls).toEqual([["内容翻译失败，显示原文（Error）"]]);
+    err.mockRestore();
   });
 });
 
