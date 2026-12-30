@@ -76,9 +76,11 @@ import {
   type Lang,
   type MessageKey,
 } from "../i18n";
+import { operatorTextContent } from "../i18n/content-lang";
 import { formatDayKey, localDayKey } from "../i18n/datetime";
 import { getLang } from "../i18n/lang.server";
 import { fillTemplate } from "../i18n/template";
+import { getServerContentTranslator } from "../translate/translator.server";
 import { Alert } from "../ui/alert";
 import { Button } from "../ui/button";
 import { Card, CardTitle } from "../ui/card";
@@ -211,6 +213,17 @@ export async function loader({ request }: Route.LoaderArgs) {
   ]);
   const identity = identityStatusFromLatest(latest, verified.has(user.id));
   const workRights = workRightsStatusFrom(latest, latestVerified, today);
+  // Ban 理由按阅读者语言机翻（#3533）：运营文字没有存语言，先推断原文
+  // 语言再翻；同语言返回 undefined，上游失败记日志后也返回 undefined——
+  // 两种情况都不下发 translatedReason，页面显示原文、照常 200。译文只
+  // 落 content_translations（不进进程内缓存，多实例约定）。
+  const translatedReason =
+    ban === null
+      ? undefined
+      : await getServerContentTranslator()(
+          operatorTextContent(ban.reason, lang),
+          lang,
+        );
   // 城区选择（#2460，资料页城区选择 2/4）：城市全量名单 + 回填城市的
   // 城区名单随资料一起下发，水合后城市换下拉、城区换可过滤 combobox。
   // nz-suburbs 动态 import（同 profile-form：模块没有 .server 后缀，
@@ -323,7 +336,8 @@ export async function loader({ request }: Route.LoaderArgs) {
     lang,
     // 被 Ban 的提示（#2009）：只下发理由与到期（operatorId / bannedAt
     // 是 Operator 侧审计数据，不离开服务端），expiresAt 转 ISO 供组件
-    // 按界面语言格式化。
+    // 按界面语言格式化。translatedReason 只在真的拿到译文时才加键
+    // （#3533）：同语言与上游失败都不留这个键。
     ban:
       ban === null
         ? null
@@ -331,6 +345,9 @@ export async function loader({ request }: Route.LoaderArgs) {
             reason: ban.reason,
             expiresAt:
               ban.expiresAt === null ? null : ban.expiresAt.toISOString(),
+            ...(translatedReason === undefined
+              ? {}
+              : { translatedReason }),
           },
     // 身份核验入口（#2520）：只下发状态与「重新提交待审核」布尔，不带
     // 记录、照片 ref 与驳回理由。

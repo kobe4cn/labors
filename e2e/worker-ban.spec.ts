@@ -8,12 +8,17 @@
 // 拨不了服务端时钟，由 #2009 / #2010 的单元测试覆盖，这里只走解除。
 import { expect, test } from "@playwright/test";
 
+import { sourceHashOf } from "../app/core/translation";
 import { formatDayKey, localDayKey } from "../app/i18n/datetime";
-import { marketplaceWithInbox, repo } from "./support/db";
+import { marketplaceWithInbox, pool, repo } from "./support/db";
 import { login } from "./support/login";
 import { fullPageScreenshot } from "./support/screenshot";
+import { switchLang } from "./support/lang";
 
 const WORKER_PHONE = "+64212012001";
+// #3533 的机翻用例单独一个号（同文件号段、不同号）：同号 60 秒限频，
+// 两个用例挨着跑时不复用登录。
+const TRANSLATED_BAN_WORKER_PHONE = "+64212012002";
 const BAN_REASON = "Repeated no-shows";
 
 // 解除通知文案（app/i18n/en/notifications.ts，#2011 定稿，不改）。
@@ -30,6 +35,9 @@ function bannedNoticeText(reason: string, expiresAt: Date): string {
 
 /** 手机宽视口（#2012 验收标准：390 宽截图）。 */
 const MOBILE = { width: 390, height: 844 };
+// iPhone 15（393×852，#3533 验收标准 3 的截图机型，写法同
+// distance-and-ban-display.spec.ts）。
+const IPHONE_15 = { width: 393, height: 852 };
 
 test(
   "下 Ban / 解除各发一条站内通知，不发短信；点进说明页，解除后提示消失（#2012）",
@@ -75,9 +83,10 @@ test(
       banAlert.getByText("Paused from grabbing new jobs", { exact: true }),
     ).toHaveCount(1);
     await expect(banAlert.getByText(/^Until /)).toHaveCount(1);
-    await expect(
-      banAlert.getByText(`Reason: ${BAN_REASON}`, { exact: true }),
-    ).toHaveCount(1);
+    // #3533：理由标签单独一段，理由正文经 TranslatedText 渲染（en 读
+    // 英文理由同语言、没有译文）。
+    await expect(banAlert.getByText("Reason:", { exact: true })).toHaveCount(1);
+    await expect(banAlert.getByText(BAN_REASON, { exact: true })).toHaveCount(1);
     await fullPageScreenshot(page, "test-results/worker-ban/me-ban-desktop.png");
 
     // 接单列表顶部（#2010 复用同一组件）：同一份标题与理由。
@@ -87,9 +96,8 @@ test(
     await expect(
       jobsBan.getByText("Paused from grabbing new jobs", { exact: true }),
     ).toHaveCount(1);
-    await expect(
-      jobsBan.getByText(`Reason: ${BAN_REASON}`, { exact: true }),
-    ).toHaveCount(1);
+    await expect(jobsBan.getByText("Reason:", { exact: true })).toHaveCount(1);
+    await expect(jobsBan.getByText(BAN_REASON, { exact: true })).toHaveCount(1);
     await fullPageScreenshot(page, "test-results/worker-ban/jobs-ban-desktop.png");
 
     // 390 宽一套：同样的三个页面。
@@ -127,5 +135,85 @@ test(
     await expect(credentials).toHaveCount(1);
     await expect(page.locator("#ban")).toHaveCount(0);
     expect(sms.sent.filter((s) => s.phone === WORKER_PHONE)).toHaveLength(0);
+  },
+);
+
+// #3533（验收标准 1、3）：Ban 理由按 Worker 界面语言机翻。e2e 的翻译
+// 上游是一律回 503 的桩，en 译文直接往 content_translations 预置
+// （sourceHashOf 定位，用完删掉，不影响别的用例）；zh-CN 与理由同语言，
+// 翻译层直接短路、连缓存都不查。iPhone 15（393×852）中英文各截整页图，
+// en 的能看到译文与「Machine translated」标记。
+test(
+  "Ban 理由按 Worker 语言机翻：en 显示译文与机翻标记、可查看原文，zh-CN 显示原文（#3533）",
+  async ({ page }) => {
+    const desktopViewport = page.viewportSize();
+    if (!desktopViewport) {
+      throw new Error("worker-ban 截图需要固定视口：viewportSize() 为空");
+    }
+    const reason = "多次接单后无故缺席，平台暂停接单。";
+    const translated =
+      "Repeated no-shows after accepting jobs. The platform has paused this worker.";
+    const sourceHash = sourceHashOf({ text: reason, lang: "zh-CN" });
+    await pool.query(
+      `insert into content_translations (source_hash, target_lang, translated, created_at)
+       values ($1, 'en', $2, now())
+       on conflict (source_hash, target_lang) do update set translated = excluded.translated`,
+      [sourceHash, translated],
+    );
+    try {
+      const worker = await repo.createUser({
+        phone: TRANSLATED_BAN_WORKER_PHONE,
+        role: "worker",
+      });
+      const { commands } = marketplaceWithInbox();
+      await commands.banWorker({
+        workerId: worker.id,
+        operatorId: "operator-2",
+        reason,
+        expiresAt: null,
+      });
+
+      // en 界面（默认语言）：Ban 区块显示预置的英文译文与「Machine
+      // translated」标记；中文原文收在「Show original」展开区里（展开
+      // 区收起时不可见）。
+      await page.setViewportSize(IPHONE_15);
+      await login(page, TRANSLATED_BAN_WORKER_PHONE, "/worker/me");
+      const banAlert = page.locator("#ban").getByRole("alert");
+      await expect(banAlert.getByText(translated, { exact: true })).toBeVisible();
+      await expect(
+        banAlert.getByText("Machine translated", { exact: true }),
+      ).toBeVisible();
+      await expect(banAlert.getByText(reason)).toBeHidden();
+      await fullPageScreenshot(
+        page,
+        "test-results/worker-ban/me-ban-translated-en-iphone15.png",
+      );
+
+      // 点「Show original」：展开区里看到中文原文。
+      await banAlert.getByText("Show original").click();
+      await expect(banAlert.getByText(reason, { exact: true })).toBeVisible();
+      await fullPageScreenshot(
+        page,
+        "test-results/worker-ban/me-ban-original-en-iphone15.png",
+      );
+
+      // 切 zh-CN：理由同语言，显示原文、没有「机器翻译」标记（标记在
+      // 上面的 en 截图里出现过，这里的否定断言不是空过）。
+      await switchLang(page, "zh-CN", "/worker/me");
+      const zhAlert = page.locator("#ban").getByRole("alert");
+      await expect(zhAlert.getByText(reason, { exact: true })).toBeVisible();
+      await expect(zhAlert.getByText(translated)).toHaveCount(0);
+      await expect(zhAlert.getByText("机器翻译", { exact: true })).toHaveCount(0);
+      await fullPageScreenshot(
+        page,
+        "test-results/worker-ban/me-ban-zh-iphone15.png",
+      );
+    } finally {
+      await pool.query(
+        `delete from content_translations where source_hash = $1 and target_lang = 'en'`,
+        [sourceHash],
+      );
+      await page.setViewportSize(desktopViewport);
+    }
   },
 );

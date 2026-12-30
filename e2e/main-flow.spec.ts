@@ -24987,8 +24987,10 @@ test.describe.serial("主链路", () => {
           exact: true,
         }),
       ).toBeVisible();
+      // #3533：理由标签单独一段，理由正文经 TranslatedText 渲染。
+      await expect(notice.getByText("Reason:", { exact: true })).toBeVisible();
       await expect(
-        notice.getByText("Reason: Repeated no-shows", { exact: true }),
+        notice.getByText("Repeated no-shows", { exact: true }),
       ).toBeVisible();
       // 位置：紧跟在 PageHeader（含 h1）之后。
       await expect(
@@ -25060,8 +25062,10 @@ test.describe.serial("主链路", () => {
           exact: true,
         }),
       ).toBeVisible();
+      // #3533：理由标签单独一段，理由正文经 TranslatedText 渲染。
+      await expect(notice.getByText("Reason:", { exact: true })).toBeVisible();
       await expect(
-        notice.getByText("Reason: Repeated no-shows", { exact: true }),
+        notice.getByText("Repeated no-shows", { exact: true }),
       ).toBeVisible();
       await fullPageScreenshot(page, "test-results/worker-2010-ban-notice-jobs-en.png");
 

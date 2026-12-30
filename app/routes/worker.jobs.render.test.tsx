@@ -730,7 +730,10 @@ describe("/worker/jobs 渲染：Ban 提示（#2010）", () => {
     const segment = notice(html);
     expect(segment).toContain("Paused from grabbing new jobs");
     expect(segment).toContain(UNTIL);
-    expect(segment).toContain("Reason: Repeated no-shows after acceptance");
+    // #3533：理由标签单独一段，理由正文经 TranslatedText 渲染（没有
+    // 译文时只显示原文）。
+    expect(segment).toContain("<p>Reason:</p>");
+    expect(segment).toContain("Repeated no-shows after acceptance");
     // 被 Ban 期间列表照常显示（不隐藏 Job）。
     expect(html).toContain("Garden tidy-up");
   });
@@ -744,7 +747,8 @@ describe("/worker/jobs 渲染：Ban 提示（#2010）", () => {
     expect(html.match(/id="ban"/g)).toHaveLength(1);
     const segment = notice(html);
     expect(segment).toContain("Until the platform lifts it");
-    expect(segment).toContain("Reason: Under investigation");
+    expect(segment).toContain("<p>Reason:</p>");
+    expect(segment).toContain("Under investigation");
     expect(segment).not.toContain("Until 16 Jan 2027");
   });
 
