@@ -448,13 +448,18 @@ export default {
   // No-show 卡片（#2603）：Worker 被判 No-show 且 Job 仍是 grabbed 时
   // 显示。自动取消时限只做展示（判定后 2 小时与 Time Window 结束取较早
   // 者，#2602 的 noShowAutoCancelAt）；真到期由调度进程取消（#2553）。
-  // 退款金额两行照 ADR 0004 分开展示，refundNote 写明取消即全退。
+  // 退款金额两行照 ADR 0004 分开展示；refundNote 写明取消即全退，
+  // #3445 起按 Payment Fee 净额是否大于 0 二选一：净额大于 0 时用
+  // refundNoteWithPaymentFee（三项一起退，与卡片金额行同口径），为 0
+  // （旧快照平台承担，卡片不渲染该行）时用不含手续费的 refundNote。
   "requester.jobDetail.noShow.title": "Worker marked as No-show",
   "requester.jobDetail.noShow.titleOverturned": "No-show overturned",
   "requester.jobDetail.noShow.markedAt": "Marked at",
   "requester.jobDetail.noShow.autoCancelAt": "Auto-cancel deadline",
   "requester.jobDetail.noShow.refundNote":
     "If you cancel, the full job price and Service Fee are refunded.",
+  "requester.jobDetail.noShow.refundNoteWithPaymentFee":
+    "If you cancel, the job price, Service Fee and Payment Fee will be refunded in full.",
   "requester.jobDetail.noShow.cancelAndRefund": "Cancel and refund in full",
   // 取消后的说明（#2684）：Job 已取消（手动或自动取消）时卡片只剩这句。
   // 用「将」：退款走 Stripe 异步到账，下方退款卡同时显示「退款处理中」。

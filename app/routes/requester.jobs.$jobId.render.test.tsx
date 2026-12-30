@@ -6888,9 +6888,10 @@ describe("/requester/jobs/:jobId 渲染：No-show 卡片（#2603）", () => {
       ["Payment Fee", "NZ$3.70"],
       ["Refund total", "NZ$130.00"],
     ]);
-    // 全退说明与按钮：按钮恰好一个（确认框由交互测试覆盖，静态渲染不出）。
+    // 全退说明（#3445）写明三项一起全退，与卡片金额行同口径；按钮恰好
+    // 一个（确认框由交互测试覆盖，静态渲染不出）。
     expect(textsOf(card, "p")).toContain(
-      "If you cancel, the full job price and Service Fee are refunded.",
+      "If you cancel, the job price, Service Fee and Payment Fee will be refunded in full.",
     );
     expect(buttonTagsByName(html, "Cancel and refund in full")).toHaveLength(1);
   });
@@ -6909,12 +6910,12 @@ describe("/requester/jobs/:jobId 渲染：No-show 卡片（#2603）", () => {
       ["退款合计", "NZ$130.00"],
     ]);
     expect(textsOf(card, "p")).toContain(
-      "取消后，工单价格与平台服务费将全额退还。",
+      "取消后，工单价格、平台服务费和支付手续费将全额退还。",
     );
     expect(buttonTagsByName(html, "取消并全额退款")).toHaveLength(1);
   });
 
-  it("支付手续费净额为 0（旧快照平台承担）：没有 Payment Fee 行，合计只算 Job price 与 Service Fee 两项（#3366）", () => {
+  it("支付手续费净额为 0（旧快照平台承担）：没有 Payment Fee 行，说明也不提支付手续费（中英），合计只算 Job price 与 Service Fee 两项（#3366、#3445）", () => {
     const html = renderDetail({ ...NO_SHOW, noShow: { ...NO_SHOW.noShow, paymentFeeCents: 0 } });
 
     const card = noShowCard(html, "Worker marked as No-show");
@@ -6926,6 +6927,21 @@ describe("/requester/jobs/:jobId 渲染：No-show 卡片（#2603）", () => {
       ["Service Fee", "NZ$6.30"],
       ["Refund total", "NZ$126.30"],
     ]);
+    // 说明（#3445）退回不含支付手续费的版本：两键按净额是否大于 0 二选一。
+    expect(textsOf(card, "p")).toContain(
+      "If you cancel, the full job price and Service Fee are refunded.",
+    );
+    expect(textsOf(card, "p").join("\n")).not.toContain("Payment Fee");
+
+    const zh = renderDetail(
+      { ...NO_SHOW, noShow: { ...NO_SHOW.noShow, paymentFeeCents: 0 } },
+      "zh-CN",
+    );
+    const zhCard = noShowCard(zh, "工人已被判定 No-show（未到场）");
+    expect(textsOf(zhCard, "p")).toContain(
+      "取消后，工单价格与平台服务费将全额退还。",
+    );
+    expect(textsOf(zhCard, "p").join("\n")).not.toContain("支付手续费");
   });
 
   it("已取消的 No-show 单（en）：只剩标题、判定时间与「已取消并全额退款」，时限、金额行和两个按钮都不出现", () => {
@@ -7067,33 +7083,51 @@ describe("/requester/jobs/:jobId 渲染：重新放出按钮与 No-show 状态�
     expect(zh).not.toContain("工人已退出");
   });
 
-  it("通用「Cancel job」按钮：cancelNoShow 时改次要样式（无 destructive 红色）；普通 grabbed 单仍是 destructive（#2651 验收遗留；卡片里的「Cancel and refund in full」保持 destructive）", () => {
-    /** 页面上「Cancel job」有两枚：Manage 卡里的通用按钮 + 取消确认框
-     *  （ConfirmDialog 关闭态也在 SSR 标记里，确认按钮文案相同）。剥掉
-     *  <dialog> 再找，剩下的就是通用那枚。 */
-    function manageCardCancel(html: string): string {
-      const outsideDialog = html.replace(/<dialog\b[\s\S]*?<\/dialog>/g, "");
-      const buttons = buttonTagsByName(outsideDialog, "Cancel job");
-      expect(buttons, "通用取消按钮没渲染").toHaveLength(1);
-      return buttons[0]!;
+  it("No-show（noShow 非 null）时只有一个取消入口：「改价或取消」卡不渲染，剥掉确认框后没有「Cancel job」，唯一入口是 No-show 卡的「Cancel and refund in full」（#3445）", () => {
+    /** SSR 输出里关闭的 <dialog>（确认框）也带「Cancel job」按钮，断言
+     *  单一入口前先剥掉。 */
+    function outsideDialog(html: string): string {
+      return html.replace(/<dialog\b[\s\S]*?<\/dialog>/g, "");
     }
 
-    const noShowCancel = manageCardCancel(renderDetail(NO_SHOW_GRABBED));
-    expect(noShowCancel).toContain("bg-card");
-    expect(noShowCancel).not.toContain("bg-destructive");
+    const en = renderDetail(NO_SHOW_GRABBED);
+    // 「改价或取消」卡整个不渲染：No-show 时改价本就不可用（canEdit
+    // false），取消入口收敛到 No-show 卡的「取消并全额退款」（#3445）。
+    expect(manageCardOf(en, "Change price or cancel")).toBeUndefined();
+    expect(buttonTagsByName(outsideDialog(en), "Cancel job")).toEqual([]);
+    expect(buttonTagsByName(en, "Cancel and refund in full")).toHaveLength(1);
 
-    const normalGrabbed = manageCardCancel(
-      renderDetail({ ...DETAIL, status: "grabbed" as BadgeStatus }),
-    );
-    expect(normalGrabbed).toContain("bg-destructive");
+    const zh = renderDetail(NO_SHOW_GRABBED, "zh-CN");
+    expect(manageCardOf(zh, "改价或取消")).toBeUndefined();
+    expect(buttonTagsByName(outsideDialog(zh), "取消工单")).toEqual([]);
+    expect(buttonTagsByName(zh, "取消并全额退款")).toHaveLength(1);
+  });
 
-    // 卡片自己的「取消并全额退款」是这一阶段的主操作，保持 destructive。
-    const cardCancel = buttonTagsByName(
-      renderDetail(NO_SHOW_GRABBED),
-      "Cancel and refund in full",
-    );
-    expect(cardCancel).toHaveLength(1);
-    expect(cardCancel[0]).toContain("bg-destructive");
+  it("普通 grabbed 单（noShow 为 null）：「改价或取消」卡照旧渲染，剥掉确认框后恰有一枚 destructive 的「Cancel job」（#3445 回归）", () => {
+    const html = renderDetail({ ...DETAIL, status: "grabbed" as BadgeStatus });
+
+    expect(manageCardOf(html, "Change price or cancel")).toBeDefined();
+    const stripped = html.replace(/<dialog\b[\s\S]*?<\/dialog>/g, "");
+    const buttons = buttonTagsByName(stripped, "Cancel job");
+    expect(buttons, "通用取消按钮没渲染").toHaveLength(1);
+    expect(buttons[0]).toContain("bg-destructive");
+  });
+
+  it("cancelNoShow 为真但 noShow 为 null（误判申诉成立）：通用「Cancel job」仍在且为 destructive，页面保留取消入口（#3445）", () => {
+    // 撤销卡没有任何按钮，通用取消是页面唯一的取消入口；没有并排的
+    // 「取消并全额退款」可对比，样式回到红色主按钮。
+    const html = renderDetail({
+      ...NO_SHOW_GRABBED,
+      noShow: null,
+      noShowOverturnedAtText: "13 Jan 2027, 11:00 am",
+    });
+
+    expect(manageCardOf(html, "Change price or cancel")).toBeDefined();
+    const stripped = html.replace(/<dialog\b[\s\S]*?<\/dialog>/g, "");
+    const buttons = buttonTagsByName(stripped, "Cancel job");
+    expect(buttons, "通用取消按钮没渲染").toHaveLength(1);
+    expect(buttons[0]).toContain("bg-destructive");
+    expect(buttonTagsByName(html, "Cancel and refund in full")).toEqual([]);
   });
 });
 

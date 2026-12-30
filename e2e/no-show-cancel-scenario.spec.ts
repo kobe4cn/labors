@@ -121,6 +121,25 @@ test("已判 No-show 的 Job：详情页 No-show 卡片 → 取消并全额退�
   const totalRow = noShowCard.getByText("Refund total", { exact: true });
   await expect(totalRow).toBeVisible();
   await expect(totalRow.locator("..")).toContainText(nzd(12000 + 600 + 370));
+  // #3445：说明写明三项一起全退；页面只有一个取消入口——「改价或取消」
+  // 卡不渲染，可见的取消按钮只有卡片上这一枚（关闭的确认框 <dialog> 里
+  // 还有一枚「Cancel job」，不可见，过滤掉）。
+  await expect(
+    noShowCard.getByText(
+      "If you cancel, the job price, Service Fee and Payment Fee will be refunded in full.",
+      { exact: true },
+    ),
+  ).toBeVisible();
+  await expect(
+    page.getByRole("heading", { name: "Change price or cancel", exact: true }),
+  ).toHaveCount(0);
+  const cancelButtons = page
+    .getByRole("button", { name: /cancel/i })
+    .filter({ visible: true });
+  await expect(cancelButtons).toHaveCount(1);
+  await expect(
+    cancelButtons.filter({ hasText: "Cancel and refund in full" }),
+  ).toHaveCount(1);
 
   // 2. 点卡片上的「Cancel and refund in full」→ #2602 的全退确认框
   //    （Job 价格与 Service Fee 两行退回金额），确认按钮是通用「Cancel job」。
