@@ -1,0 +1,1 @@
+CREATE INDEX "ledger_entries_job_id_seq_idx" ON "ledger_entries" USING btree ("job_id","seq");
