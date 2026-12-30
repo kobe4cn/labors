@@ -648,9 +648,10 @@ export async function loadNotificationsPage(
       lang,
     );
     for (const [index, reason] of [...reasons].entries()) {
+      const text = translated[index];
       // 空串译文按没有译文处理（与 TranslatedText 同口径）。
-      if (translated[index]) {
-        reasonTranslations.set(reason, translated[index] as string);
+      if (text) {
+        reasonTranslations.set(reason, text);
       }
     }
   }
