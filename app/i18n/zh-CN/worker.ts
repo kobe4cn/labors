@@ -18,7 +18,7 @@ const zhCN: Record<keyof typeof enWorker, string> = {
   "worker.ban.title": "已被平台暂停接单",
   "worker.ban.until": "到 {date}（含当天）",
   "worker.ban.untilLifted": "直到平台解除",
-  "worker.ban.reason": "理由：{reason}",
+  "worker.ban.reason": "理由：",
   // 「Assignment」按译名表写中文（terms.test.ts 会拦英文术语写回）。
   "worker.ban.body": "你仍可以登录、做完手上的工单、查看收入。",
   // 受限横幅的共用标题（#2815 X9；#3030 起工作权利过期、Reliability

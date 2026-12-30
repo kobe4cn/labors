@@ -6885,6 +6885,58 @@ test.describe.serial("主链路", () => {
     }
   });
 
+  // #3539（浏览器验收）：发单方取消分支出错时的重读改为只按本 Job 读
+  // Assignment。evidenceSubmitted 的单（Job 仍是 grabbed）不带 cancelPhase
+  // 提交取消：Core 拒绝 → 重读本 Job 的 Assignment 判定已不可取消 → 409
+  // 与「状态已变」提示，不是错误页；Job 与 Assignment 不变。自带 Requester
+  // 与登录，不弄脏 requester-1。
+  test("取消出错重读：evidenceSubmitted 的单提交取消回 409 与状态已变提示，单子不变（#3539）", async ({
+    browser,
+  }) => {
+    const requester = await repo.createUser({
+      phone: "+64210035393",
+      role: "requester",
+    });
+    const worker = await repo.createUser({
+      phone: "+64210035394",
+      role: "worker",
+    });
+    const context = await browser.newContext({
+      baseURL: process.env.E2E_BASE_URL,
+    });
+    try {
+      const job = await publishE2eJob(requester.id, "E2E 3539 cancel reread");
+      const assignment = await grabAndCheckIn(worker.id, job.id);
+      await submitEvidence(worker.id, assignment.id);
+      const path = `/requester/jobs/${job.id}`;
+      const page = await context.newPage();
+      await login(page, "+64210035393", path);
+      await expect(
+        page
+          .getByRole("heading", { level: 1 })
+          .getByText("Evidence submitted", { exact: true }),
+      ).toBeVisible();
+
+      const response = page.waitForResponse(
+        (r) => r.request().method() === "POST" && r.url().includes(path),
+      );
+      await submitNativeForm(page, path, { intent: "cancel" });
+      expect((await response).status()).toBe(409);
+      await expect(
+        page.getByRole("alert").filter({
+          hasText: "This job's status has changed",
+        }),
+      ).toBeVisible();
+      await expect(page.getByText("Something went wrong")).toHaveCount(0);
+      expect((await repo.getJob(job.id))?.status).toBe("grabbed");
+      expect((await repo.getAssignment(assignment.id))?.status).toBe(
+        "evidenceSubmitted",
+      );
+    } finally {
+      await context.close();
+    }
+  });
+
   // 改价并发落败按页面确认的旧价拒绝（#3201，#784「动钱操作的确认金额以
   // 页面加载时为准」）：两个标签页都在 NZ$120 时打开详情页，A 先降到 80
   // 生效；B 还停在 120 的页面再提交「降到 100」——以前服务端按重读到的 80
@@ -13590,6 +13642,63 @@ test.describe.serial("主链路", () => {
     ).toBeVisible();
   });
 
+  // #3539（浏览器验收）：运营 Job 详情的 Assignment 改为只按本 Job 读
+  //（listAssignmentsForJobs）。放弃后重抢的历史下，「Current worker」是
+  // 重抢的 Worker、不是放弃的旧行；事件时间线里两次 Grab 与一次放弃都在
+  //（放弃旧行仍被读出）。自带 Operator 与登录，不依赖前面用例的会话。
+  test("Operator Job 详情：放弃后重抢，当前 Worker 是重抢者，时间线保留放弃旧行（#3539）", async ({
+    browser,
+  }) => {
+    await repo.createUser({
+      phone: "+64210035395",
+      role: "operator",
+      operatorPermission: "general",
+    });
+    const context = await browser.newContext({
+      baseURL: process.env.E2E_BASE_URL,
+    });
+    try {
+      const page = await context.newPage();
+      const requester = await repo.createUser({
+        phone: "+64210035390",
+        role: "requester",
+      });
+      const first = await repo.createUser({
+        phone: "+64210035391",
+        role: "worker",
+      });
+      const second = await repo.createUser({
+        phone: "+64210035392",
+        role: "worker",
+      });
+      const job = await publishE2eJob(requester.id, "E2E 3539 abandon then regrab");
+      const abandoned = await grab(first.id, job.id);
+      await abandon(first.id, abandoned.id);
+      await grab(second.id, job.id);
+
+      await login(page, "+64210035395", `/operator/jobs/${job.id}`);
+      const workerCard = page.locator("div.bg-card", {
+        has: page.getByRole("heading", { name: "Current worker" }),
+      });
+      await expect(
+        workerCard.locator('a[href="tel:+64210035392"]'),
+      ).toBeVisible();
+      await expect(
+        workerCard.locator('a[href="tel:+64210035391"]'),
+      ).toHaveCount(0);
+      await expect(workerCard.getByText("Grabbed")).toBeVisible();
+      const events = page.locator("div.bg-card", {
+        has: page.getByRole("heading", { name: "Events" }),
+      });
+      await expect(events.getByRole("cell", { name: "Grab", exact: true })).toHaveCount(2);
+      await expect(
+        events.getByRole("cell", { name: "Abandoned", exact: true }),
+      ).toHaveCount(1);
+    } finally {
+      await context.close();
+    }
+  });
+
   // #813（票面 Browser check）：Operator 外壳窄屏（< 1024px）侧栏默认
   // 收起，点顶栏 ☰ 以完整 240px 浮层展开，点遮罩或导航项后收起。
   // operator-2 在上面 Tier 用例里已登录（发码 60 秒限频，整场只登录一次），
@@ -18813,6 +18922,61 @@ test.describe.serial("主链路", () => {
       .toBeGreaterThan(0);
     expect(page.url()).toBe(`${origin}/operator/disputes/${assignment.id}`);
     await reworkOriginal.close();
+  });
+
+  // #3543：/photos/:ref 的 Assignment 分支改为按 ref 反查一行
+  //（findAssignmentByPhotoRef），不再整表读。用上面「第二张 Job」两次打回
+  // 进 Dispute 的那条 Assignment（worker-1 / requester-1），它的照片 ref
+  // 分布在签到（beforePhotoRefs）、当前完工证据（evidence.photoRefs）、
+  // 打回照片（rejections[].photoRefs）和第一次提交的完工证据（只在
+  // rejections[0].evidencePhotoRefs 里）四处：每张都给本单 Worker、本单
+  // Requester、general Operator 200（image/png + nosniff + no-store），
+  // 别的 Worker 404；页面与 .data 请求一致；不存在的合法 ref 404。
+  // 旧列 beforePhotoRef、恶意 ref 与调用计数由契约测试与
+  // app/routes/photos.test.ts 覆盖。
+  test("Assignment 照片四处引用：本单 Worker、Requester、Operator 200，别的 Worker 404，页面与 .data 一致（#3543）", async () => {
+    const assignment = await repo.getAssignment(disputeAssignmentId);
+    if (assignment === undefined) {
+      throw new Error(`找不到 Dispute 支线的 Assignment：${disputeAssignmentId}`);
+    }
+    const firstRejection = assignment.rejections[0];
+    const refs = {
+      before: assignment.beforePhotoRefs?.[0],
+      evidence: assignment.evidence?.photoRefs[0],
+      rejectionPhoto: firstRejection?.photoRefs[0],
+      firstEvidence: firstRejection?.evidencePhotoRefs?.find(
+        (r) => !(assignment.evidence?.photoRefs ?? []).includes(r),
+      ),
+    };
+    for (const [where, ref] of Object.entries(refs)) {
+      if (ref === undefined) {
+        throw new Error(`Assignment 上缺 ${where} 照片：${disputeAssignmentId}`);
+      }
+    }
+
+    const allowed = [workerPage!, requesterPage!, operatorPage!];
+    for (const [where, ref] of Object.entries(refs)) {
+      for (const page of allowed) {
+        const res = await page.request.get(`/photos/${ref}`);
+        expect(res.status(), `${where} ${page.url()}`).toBe(200);
+        expect(res.headers()["content-type"]).toBe("image/png");
+        expect(res.headers()["x-content-type-options"]).toBe("nosniff");
+        expect(res.headers()["cache-control"]).toBe("private, no-store");
+        const dataRes = await page.request.get(`/photos/${ref}.data`);
+        expect(dataRes.status(), `${where} .data ${page.url()}`).toBe(200);
+      }
+      const outsider = await worker2Page!.request.get(`/photos/${ref}`);
+      expect(outsider.status(), `${where} worker-2`).toBe(404);
+      const outsiderData = await worker2Page!.request.get(
+        `/photos/${ref}.data`,
+      );
+      expect(outsiderData.status(), `${where} worker-2 .data`).toBe(404);
+    }
+
+    const unknown = await requesterPage!.request.get(
+      "/photos/00000000-0000-4000-8000-000000000000",
+    );
+    expect(unknown.status()).toBe(404);
   });
 
   // #2515（身份核验 3/14）：/photos/:ref 的身份核验照片分支。证件照只给
@@ -25131,8 +25295,10 @@ test.describe.serial("主链路", () => {
           exact: true,
         }),
       ).toBeVisible();
+      // #3533：理由标签单独一段，理由正文经 TranslatedText 渲染。
+      await expect(notice.getByText("Reason:", { exact: true })).toBeVisible();
       await expect(
-        notice.getByText("Reason: Repeated no-shows", { exact: true }),
+        notice.getByText("Repeated no-shows", { exact: true }),
       ).toBeVisible();
       // 位置：紧跟在 PageHeader（含 h1）之后。
       await expect(
@@ -25204,8 +25370,10 @@ test.describe.serial("主链路", () => {
           exact: true,
         }),
       ).toBeVisible();
+      // #3533：理由标签单独一段，理由正文经 TranslatedText 渲染。
+      await expect(notice.getByText("Reason:", { exact: true })).toBeVisible();
       await expect(
-        notice.getByText("Reason: Repeated no-shows", { exact: true }),
+        notice.getByText("Repeated no-shows", { exact: true }),
       ).toBeVisible();
       await fullPageScreenshot(page, "test-results/worker-2010-ban-notice-jobs-en.png");
 
@@ -27997,6 +28165,57 @@ test.describe.serial("主链路", () => {
     ).toBeVisible();
     await expect(page.getByText("This Worker cannot be assigned.")).toHaveCount(0);
     await expect(cell(claimRows, "Status")).toHaveText(/^Refused$/);
+
+    // #3448：返修费本身超过单 Job 上限（种子 Job 价格 120.00，上限
+    // NZ$120.00，这张单还没有占用）：120.01 和 1000000 都走 store 的累计
+    // 超额分支，返修费字段下显示带金额的剩余额度文案 NZ$120.00、不出
+    // 通用金额文案；0 仍在 core 快速拒绝，只显示通用文案、不带金额。
+    // 每次都被拒：Claim 仍是 Refused、没有返修单卡、这张单不多分录。
+    const feeInput = page.getByLabel("Repair fee (NZD)", { exact: true });
+    const overCapText = page.getByText(
+      "The repair fee exceeds the remaining Guarantee allowance of NZ$120.00 for this job. Enter a smaller fee and submit again.",
+      { exact: true },
+    );
+    const genericFeeText = page.getByText(
+      "Enter a repair fee above NZ$0 that is no more than what is still available for this Job.",
+      { exact: true },
+    );
+    const ledgerCount = async () =>
+      (
+        await pool.query<{ n: string }>(
+          "select count(*)::text as n from ledger_entries where job_id = $1",
+          [job.id],
+        )
+      ).rows[0]!.n;
+    const ledgerBefore = await ledgerCount();
+    for (const overCapFee of ["120.01", "1000000"]) {
+      await page.getByLabel("Worker id", { exact: true }).fill("worker-2");
+      await feeInput.fill(overCapFee);
+      await reassign.click();
+      await expect(overCapText).toBeVisible();
+      await expect(feeInput).toHaveValue(overCapFee);
+      await expect(feeInput).toHaveAttribute("aria-invalid", "true");
+      await expect(genericFeeText).toHaveCount(0);
+      await expect(cell(claimRows, "Status")).toHaveText(/^Refused$/);
+      await expect(repairCard).toHaveCount(0);
+    }
+    await page.getByLabel("Worker id", { exact: true }).fill("worker-2");
+    await feeInput.fill("0");
+    await reassign.click();
+    await expect(genericFeeText).toBeVisible();
+    await expect(feeInput).toHaveValue("0");
+    await expect(overCapText).toHaveCount(0);
+    // 刷新后 Claim 仍是 Refused、没有返修单卡、错误清掉；库里也没动。
+    await page.reload();
+    await expect(cell(claimRows, "Status")).toHaveText(/^Refused$/);
+    await expect(repairCard).toHaveCount(0);
+    await expect(assignFormTitle).toHaveCount(1);
+    await expect(genericFeeText).toHaveCount(0);
+    await expect(overCapText).toHaveCount(0);
+    expect(await claimStatusesOf(assignment.id)).toEqual([
+      [claimId, "refused"],
+    ]);
+    expect(await ledgerCount()).toBe(ledgerBefore);
 
     await page.getByLabel("Worker id", { exact: true }).fill("worker-2");
     await page.getByLabel("Repair fee (NZD)", { exact: true }).fill("50");

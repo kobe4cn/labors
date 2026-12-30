@@ -3019,11 +3019,18 @@ export function createWarrantyClaims(deps: WarrantyClaimsDeps): WarrantyClaims {
       if ((await repo.activeBanFor(workerId, clock.now())) !== null) {
         throw new WarrantyRepairWorkerBannedError(workerId);
       }
-      // 校验全部完成后才写库（同 guarantee）：单 Job 上限同一算法、
-      // fail-closed；累计上限（已赔 / 已出资 + 进行中占用 + 本次 ≤ 上限）
-      // 在 store 的原子写入里判断（#421 / ADR 0005）。
+      // 校验全部完成后才写库（同 guarantee）：金额只在这里做格式与 > 0 的
+      // 快速校验（parseGuaranteeAmount 的上限放开到最大安全整数——#3448：
+      // 剩余额度不会超过单 Job 上限，所以超过上限的金额一定也超过剩余
+      // 额度，统一交给 store 在事务里判断（ADR 0005），core 另读一次
+      // 占用来显示，数字会和判定时用的不一致）；累计上限（已赔 / 已出资
+      // + 进行中占用 + 本次 ≤ 上限）在 store 的原子写入里判断，超额抛带
+      // remainingCents 的 GuaranteeAmountError（#421 / ADR 0005）。
       const jobCap = await jobCapFor(claim);
-      const cents = parseGuaranteeAmount(fee, jobCap);
+      const cents = parseGuaranteeAmount(
+        fee,
+        assertCents(Number.MAX_SAFE_INTEGER),
+      );
       const next = await store.assignRepair(
         claim.id,
         ["refused", "timedOut"],

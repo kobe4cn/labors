@@ -830,14 +830,13 @@ describe("action：另派返修", () => {
 
 describe("action：另派的字段错误（400，Claim 不变、没有返修单）", () => {
   /**
-   * 被拒的返修费：上限是 NZ$120（Job 价格 12000）；空串 / 空白 / 超长 /
-   * 控制字符（含 TAB、LF、CR、NUL、DEL）、反斜杠、非 ASCII 近形字符来自
-   * 共用的恶意输入集 allMaliciousStrings（含 emptyAndLong、controlChars）。
+   * 被拒的返修费：格式错误与非正数（超单 Job 上限的金额从 #3448 起走
+   * store 的累计超额分支、带剩余额度，见下面专门的用例）；空串 / 空白 /
+   * 超长 / 控制字符（含 TAB、LF、CR、NUL、DEL）、反斜杠、非 ASCII 近形
+   * 字符来自共用的恶意输入集 allMaliciousStrings（含 emptyAndLong、
+   * controlChars）。
    */
   const BAD_FEES: ReadonlyArray<readonly [string, string | File | undefined]> = [
-    ["超上限（120.01）", "120.01"],
-    ["整数超上限（121）", "121"],
-    ["远超上限（1000000）", "1000000"],
     ["0", "0"],
     ["0.00", "0.00"],
     ["负数（-1）", "-1"],
@@ -866,10 +865,35 @@ describe("action：另派的字段错误（400，Claim 不变、没有返修单�
     await expectRefusedUntouched(claimId);
   });
 
-  // 超单 Job 上限（120.01 > 价格 120.00）在上面 BAD_FEES 里只回
-  // { error: "fee" } 不带额度；下面是超累计上限（core 的 store 内超额
-  // 分支）—— GuaranteeAmountError 带 remainingCents，action 原样下发
-  //（#3447），页面用它填带金额的超额文案。
+  // 超单 Job 上限（#3448）：core 不再提前按单 Job 上限拦截，没有占用时
+  // 填 120.01 / 1000000 也走 store 的累计超额分支——GuaranteeAmountError
+  // 带 remainingCents（剩余额度 = 单 Job 上限 = Job 价格 120.00），action
+  // 原样下发，页面用它填带金额的超额文案。
+  it("超单 Job 上限（120.01、1000000 > 价格 120.00）：400 fee 带剩余额度 12000（#3448），Claim 不变、没有返修单", async () => {
+    const claimId = await seedRefused();
+    const route = await loadRoute();
+    const cookie = await financeCookie();
+
+    for (const fee of ["120.01", "1000000"]) {
+      expect(
+        await failureOf(() =>
+          route.action(
+            actionArgs(
+              claimId,
+              assignForm({ workerId: ASSIGNEE_ID, fee }),
+              sameOrigin(cookie),
+            ),
+          ),
+        ),
+      ).toEqual({ status: 400, data: { error: "fee", remainingCents: 12_000 } });
+    }
+    await expectRefusedUntouched(claimId);
+    // 命令被拒：一条审计都不落
+    expect(await auditCount()).toBe(0);
+  });
+
+  // 超累计上限（core 的 store 内超额分支）—— GuaranteeAmountError 带
+  // remainingCents，action 原样下发（#3447），页面用它填带金额的超额文案。
   it("超累计上限（同 Job 已出资 30.00）填 90.01：400 fee 带剩余额度 9000（#3447），Claim 不变、没有返修单", async () => {
     const claimId = await seedRefusedAfterPaidFee();
     const route = await loadRoute();
@@ -1884,6 +1908,22 @@ describe("/operator/warranty-claims/:claimId 渲染：处理表单只对财务�
       "Paid by the platform when the Requester confirms the repair. More than NZ$0 and no more than what is still available for this Job.",
       "The repair fee exceeds the remaining Guarantee allowance of NZ$0.00 for this job. Enter a smaller fee and submit again.",
     ]);
+  });
+
+  it("fee 带剩余额度（#3448）：超单 Job 上限的报错同样挂带金额的 feeOverCap 文案，通用文案不出现", () => {
+    const overSingleCap = renderDetail(
+      { isFinance: true, canAssign: true },
+      { error: "fee", remainingCents: 12_000 },
+    );
+
+    // 帮助文字 + 带具体金额的超额文案（NZ$120.00 = 单 Job 上限），挂在
+    // 返修费控件上（读屏软件经 aria-describedby 念出来）；通用文案不再出现。
+    expect(describedTexts(overSingleCap, "fee")).toEqual([
+      "Paid by the platform when the Requester confirms the repair. More than NZ$0 and no more than what is still available for this Job.",
+      "The repair fee exceeds the remaining Guarantee allowance of NZ$120.00 for this job. Enter a smaller fee and submit again.",
+    ]);
+    expect(overSingleCap).not.toContain("Enter a repair fee above NZ$0");
+    expect(invalidInputNames(overSingleCap)).toEqual(["fee"]);
   });
 
   it("zh-CN：fee 带剩余额度时整句走字典（#3447）", () => {
