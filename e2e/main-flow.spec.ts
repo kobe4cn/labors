@@ -6748,6 +6748,58 @@ test.describe.serial("主链路", () => {
     }
   });
 
+  // #3539（浏览器验收）：发单方取消分支出错时的重读改为只按本 Job 读
+  // Assignment。evidenceSubmitted 的单（Job 仍是 grabbed）不带 cancelPhase
+  // 提交取消：Core 拒绝 → 重读本 Job 的 Assignment 判定已不可取消 → 409
+  // 与「状态已变」提示，不是错误页；Job 与 Assignment 不变。自带 Requester
+  // 与登录，不弄脏 requester-1。
+  test("取消出错重读：evidenceSubmitted 的单提交取消回 409 与状态已变提示，单子不变（#3539）", async ({
+    browser,
+  }) => {
+    const requester = await repo.createUser({
+      phone: "+64210035393",
+      role: "requester",
+    });
+    const worker = await repo.createUser({
+      phone: "+64210035394",
+      role: "worker",
+    });
+    const context = await browser.newContext({
+      baseURL: process.env.E2E_BASE_URL,
+    });
+    try {
+      const job = await publishE2eJob(requester.id, "E2E 3539 cancel reread");
+      const assignment = await grabAndCheckIn(worker.id, job.id);
+      await submitEvidence(worker.id, assignment.id);
+      const path = `/requester/jobs/${job.id}`;
+      const page = await context.newPage();
+      await login(page, "+64210035393", path);
+      await expect(
+        page
+          .getByRole("heading", { level: 1 })
+          .getByText("Evidence submitted", { exact: true }),
+      ).toBeVisible();
+
+      const response = page.waitForResponse(
+        (r) => r.request().method() === "POST" && r.url().includes(path),
+      );
+      await submitNativeForm(page, path, { intent: "cancel" });
+      expect((await response).status()).toBe(409);
+      await expect(
+        page.getByRole("alert").filter({
+          hasText: "This job's status has changed",
+        }),
+      ).toBeVisible();
+      await expect(page.getByText("Something went wrong")).toHaveCount(0);
+      expect((await repo.getJob(job.id))?.status).toBe("grabbed");
+      expect((await repo.getAssignment(assignment.id))?.status).toBe(
+        "evidenceSubmitted",
+      );
+    } finally {
+      await context.close();
+    }
+  });
+
   // 改价并发落败按页面确认的旧价拒绝（#3201，#784「动钱操作的确认金额以
   // 页面加载时为准」）：两个标签页都在 NZ$120 时打开详情页，A 先降到 80
   // 生效；B 还停在 120 的页面再提交「降到 100」——以前服务端按重读到的 80
@@ -13451,6 +13503,63 @@ test.describe.serial("主链路", () => {
     await expect(
       page.getByRole("heading", { name: "Page not found" }),
     ).toBeVisible();
+  });
+
+  // #3539（浏览器验收）：运营 Job 详情的 Assignment 改为只按本 Job 读
+  //（listAssignmentsForJobs）。放弃后重抢的历史下，「Current worker」是
+  // 重抢的 Worker、不是放弃的旧行；事件时间线里两次 Grab 与一次放弃都在
+  //（放弃旧行仍被读出）。自带 Operator 与登录，不依赖前面用例的会话。
+  test("Operator Job 详情：放弃后重抢，当前 Worker 是重抢者，时间线保留放弃旧行（#3539）", async ({
+    browser,
+  }) => {
+    await repo.createUser({
+      phone: "+64210035395",
+      role: "operator",
+      operatorPermission: "general",
+    });
+    const context = await browser.newContext({
+      baseURL: process.env.E2E_BASE_URL,
+    });
+    try {
+      const page = await context.newPage();
+      const requester = await repo.createUser({
+        phone: "+64210035390",
+        role: "requester",
+      });
+      const first = await repo.createUser({
+        phone: "+64210035391",
+        role: "worker",
+      });
+      const second = await repo.createUser({
+        phone: "+64210035392",
+        role: "worker",
+      });
+      const job = await publishE2eJob(requester.id, "E2E 3539 abandon then regrab");
+      const abandoned = await grab(first.id, job.id);
+      await abandon(first.id, abandoned.id);
+      await grab(second.id, job.id);
+
+      await login(page, "+64210035395", `/operator/jobs/${job.id}`);
+      const workerCard = page.locator("div.bg-card", {
+        has: page.getByRole("heading", { name: "Current worker" }),
+      });
+      await expect(
+        workerCard.locator('a[href="tel:+64210035392"]'),
+      ).toBeVisible();
+      await expect(
+        workerCard.locator('a[href="tel:+64210035391"]'),
+      ).toHaveCount(0);
+      await expect(workerCard.getByText("Grabbed")).toBeVisible();
+      const events = page.locator("div.bg-card", {
+        has: page.getByRole("heading", { name: "Events" }),
+      });
+      await expect(events.getByRole("cell", { name: "Grab", exact: true })).toHaveCount(2);
+      await expect(
+        events.getByRole("cell", { name: "Abandoned", exact: true }),
+      ).toHaveCount(1);
+    } finally {
+      await context.close();
+    }
   });
 
   // #813（票面 Browser check）：Operator 外壳窄屏（< 1024px）侧栏默认

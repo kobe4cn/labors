@@ -16,6 +16,7 @@ import {
   RequesterRoleRequiredError,
 } from "./organization";
 import { MAX_PAYMENT_LIMIT_CENTS } from "./payment-limit";
+import { countingProxy } from "../test/counting-proxy";
 import { OrganizationMemberExistsError } from "./ports";
 import type { NewJob, OrganizationMember, Repository, User } from "./ports";
 
@@ -1741,6 +1742,72 @@ describe("listJobRows（#186）", () => {
     expect(afterRecover.map((row) => row.id).sort()).toEqual(
       [failed.id, hidden.id].sort(),
     );
+  });
+
+  // #3539：Assignment 改只按 Organization 名下的 Job 一次查回，不整表
+  // 读取。换上计数仓库后，加 100 条别的 Job 的 Assignment 前后整份 repo
+  // 调用表一致——回归成整表 listAssignments 时变红。
+  it("查库次数不随全表 Assignment 数增长（#3539）：加 100 条别的 Job 的 Assignment 前后整份 repo 调用一致；listAssignments 0 次、listAssignmentsForJobs 恰好 1 次且只传本 Organization 的 Job", async () => {
+    const { organization } = await ownerWithOrg();
+    const mine = await repo.saveJob(newJob(organization.id));
+    const other = await requester(3);
+    const otherJob = await repo.saveJob(newJob(other.id));
+    // 计数代理换上后要重开一个门面：beforeEach 的 orgs 已捕获原仓库。
+    const counted = countingProxy(repo);
+    const orgsCounted = createOrganizations({
+      repo: counted.proxy,
+      clock: new FakeClock(NOW),
+      payments: gateway,
+    });
+    const forJobsSpy = vi.spyOn(repo, "listAssignmentsForJobs");
+    const run = async () => {
+      counted.reset();
+      return orgsCounted.listJobRows(organization.id);
+    };
+
+    const withFew = await run();
+    expect(withFew.map((row) => row.id)).toEqual([mine.id]);
+    const few = { ...counted.calls };
+    // #3539：Assignment 按 Job 读——整表 listAssignments 0 次，
+    // listAssignmentsForJobs 恰好 1 次。
+    expect(few.listAssignments).toBeUndefined();
+    expect(few.listAssignmentsForJobs).toBe(1);
+
+    // 100 条别的 Job 的 Assignment：别人的单（不该进 jobIds）逐张被
+    // worker-noise 直接走仓库层 Grab，slot 错开时间窗（#479 的重叠拦截
+    // 按工人算）。
+    for (const slot of Array.from({ length: 100 }, (_, i) => i + 1)) {
+      const offset = slot * 3 * 3_600_000;
+      const noiseJob = await repo.saveJob({
+        ...newJob(other.id),
+        title: `Someone else's job ${slot}`,
+        timeWindow: {
+          start: new Date(new Date("2027-01-08T20:00:00Z").getTime() + offset),
+          end: new Date(new Date("2027-01-08T22:00:00Z").getTime() + offset),
+        },
+      });
+      const claimed = await repo.claimJob(
+        noiseJob.id,
+        "worker-noise",
+        new Date("2027-01-09T00:00:00Z"),
+      );
+      if (claimed === undefined) {
+        throw new Error(`claimJob(第 ${slot} 张) 意外返回 undefined`);
+      }
+    }
+
+    const withMany = await run();
+    // 展示不变：别的 Requester 的单不出现，本 Organization 的行照旧。
+    expect(withMany).toEqual(withFew);
+    const many = { ...counted.calls };
+    expect(many).toEqual(few);
+    // 传入的 jobIds 只有本 Organization 名下的单（两轮各一次），
+    // 100 张别人的单不在里面。
+    expect(forJobsSpy).toHaveBeenCalledTimes(2);
+    expect(forJobsSpy.mock.calls[0]![0]).toEqual([mine.id]);
+    expect(forJobsSpy.mock.calls[1]![0]).toEqual([mine.id]);
+    // 别人的单也在库里（newJob 确实存进去了），不是造数失败导致的空过。
+    expect(await repo.getJob(otherJob.id)).toBeDefined();
   });
 });
 
