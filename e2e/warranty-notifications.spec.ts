@@ -88,6 +88,8 @@ const EN = {
     `The repair for job "${title}" has been submitted. Please review it.`,
   closed: (title: string) =>
     `The repair for job "${title}" is confirmed done and the warranty claim is closed.`,
+  recoveryRecorded: (title: string) =>
+    `The platform paid a warranty refund for job "${title}" and recorded a Recovery against you; it will be deducted from your future payouts.`,
 } as const;
 /** #2851 定下的通知文案（zh-CN）。 */
 const ZH = {
@@ -395,7 +397,7 @@ test.describe.serial("Warranty Claim 通知", () => {
     );
   });
 
-  test("流程二：拒绝、Operator 另派、另派 Worker 提交、确认——Requester 收「已拒绝」「返修已提交」两条，确认后只有另派 Worker 收「确认关闭」并跳到返修单页，原 Worker 收不到", async () => {
+  test("流程二：拒绝、Operator 另派、另派 Worker 提交、确认——Requester 收「已拒绝」「返修已提交」两条，确认后只有另派 Worker 收「确认关闭」并跳到返修单页，原 Worker 不收「确认关闭」、只收一条 Recovery 通知（#3516）", async () => {
     const { job, assignmentId } = await acceptedJob(TITLE.flow2);
 
     // workerB 的基线：整场收到的第一条是最后的「确认关闭」（另派不发通知）。
@@ -470,8 +472,16 @@ test.describe.serial("Warranty Claim 通知", () => {
       `/worker/warranty-repairs/${claimId}`,
     );
 
-    // 原 Worker 收不到这一条：先断言列表恰好一个（目标存在），再断言条数
-    // 与确认前相同、且「确认关闭」只有流程一那条（正面锚点）、本单的 0 条。
+    // 原 Worker：确认记 Recovery 后 +1 条 warrantyRecoveryRecorded（#3516），
+    // 点击进原 Assignment 页。
+    await expectNotice(
+      workerA,
+      WORKER_NOTIFICATIONS,
+      EN.recoveryRecorded(job.title),
+      `/worker/assignments/${assignmentId}`,
+    );
+    // 原 Worker 不收「确认关闭」：列表恰好一个（目标存在），条数只多了上面
+    // 那条，「确认关闭」只有流程一那条（正面锚点）、本单的 0 条。
     await openNotifications(workerA, WORKER_NOTIFICATIONS);
     await expect(workerA.getByRole("list")).toHaveCount(1);
     await expect(workerA.getByRole("listitem")).toHaveCount(

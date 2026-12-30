@@ -115,10 +115,26 @@ function bonusBody(
   return body;
 }
 
-/** 执行打款的表单体（PERM-047）：action 只认恰好 1 个显式
- *  intent=runPayout，夹具建批次与成功用例都用它。 */
-function payoutIntentBody(): URLSearchParams {
-  return new URLSearchParams({ intent: "runPayout" });
+/** 执行打款的表单体（PERM-047 + #3532）：action 只认恰好 1 个显式
+ *  intent=runPayout，且要带 1 个合法形状的 expectedFingerprint（64 位
+ *  小写 hex），否则 400 不写库。指纹的核对在 core 打款锁内（#3531）：
+ *  够不到核对的用例（跨站 403、general 403、缺 intent 400、nothingToPay
+ *  ——判空在核对之前）用形状合法的占位指纹；会走核对的用例传
+ *  previewPayout() 的真指纹，传错会 409 payoutChanged。 */
+function payoutIntentBody(
+  fingerprint = "0".repeat(64),
+): URLSearchParams {
+  return new URLSearchParams({ intent: "runPayout", expectedFingerprint: fingerprint });
+}
+
+/** 当前账本下 previewPayout 的真指纹：成功类用例在 action 之前取一次，
+ *  预览与提交之间没有别的写入，锁内重算必然一致。 */
+async function previewFingerprintOf(
+  getServerMarketplace: () => {
+    previewPayout(): Promise<{ fingerprint: string }>;
+  },
+): Promise<string> {
+  return (await getServerMarketplace().previewPayout()).fingerprint;
 }
 
 /** 拒绝路径的写库回归网：跑完一次调用，payouts 与 ledger 都没写
@@ -448,7 +464,10 @@ describe("/operator/payouts loader：统计卡与历史表格", () => {
     expect(before.workerCount).toBe(2);
 
     await operatorPayouts.action(
-      actionArgs({ Cookie: cookie }, { body: payoutIntentBody() }),
+      actionArgs(
+        { Cookie: cookie },
+        { body: payoutIntentBody(before.previewFingerprint) },
+      ),
     );
 
     const payouts = await state.repo!.listPayouts();
@@ -525,7 +544,10 @@ describe("/operator/payouts loader：统计卡与历史表格", () => {
     ).toBe(3);
 
     await operatorPayouts.action(
-      actionArgs({ Cookie: cookie }, { body: payoutIntentBody() }),
+      actionArgs(
+        { Cookie: cookie },
+        { body: payoutIntentBody(before.previewFingerprint) },
+      ),
     );
 
     // 同口径落在批次行上：弹窗的笔数 = 建批行 payableEntryIds 的长度
@@ -751,10 +773,18 @@ describe("/operator/payouts loader：统计卡与历史表格", () => {
     expect(before.calls.getUser).toBe(2);
 
     // 批次 2 行（worker-1、worker-2）、缺账户名单 1 人（worker-3）：
-    // 给 worker-2 补银行账户后建批，两行都进批次。
+    // 给 worker-2 补银行账户后建批，两行都进批次。指纹按补账户后的
+    // 账本取（#3532：提交带的是当前预览的指纹）。
     await saveWorkerBankAccountFixture(state.repo!, "worker-2");
     await operatorPayouts.action(
-      actionArgs({ Cookie: cookie }, { body: payoutIntentBody() }),
+      actionArgs(
+        { Cookie: cookie },
+        {
+          body: payoutIntentBody(
+            await previewFingerprintOf(getServerMarketplace),
+          ),
+        },
+      ),
     );
     const after = await countLoader();
     expect(after.batchLines).toBe(2);
@@ -792,7 +822,10 @@ describe("/operator/payouts loader：统计卡与历史表格", () => {
     expect(before.workerCount).toBe(1);
 
     const result = (await operatorPayouts.action(
-      actionArgs({ Cookie: cookie }, { body: payoutIntentBody() }),
+      actionArgs(
+        { Cookie: cookie },
+        { body: payoutIntentBody(before.previewFingerprint) },
+      ),
     )) as { data: unknown };
     expect(result.data).toBeNull();
 
@@ -841,16 +874,23 @@ describe("/operator/payouts loader：统计卡与历史表格", () => {
       "finance",
     );
     await bankedWorker("w1", "+64210000012");
-    // 两批：各自一单（第一笔应付已转出，第二单重新有应付）。
+    // 两批：各自一单（第一笔应付已转出，第二单重新有应付）。每批前各取
+    // 一次当前账本的指纹（#3532：第二批的账本已被第一批推进）。
     await acceptedJob(getServerMarketplace());
     await operatorPayouts.action(
-      actionArgs({ Cookie: cookie }, { body: payoutIntentBody() }),
+      actionArgs(
+        { Cookie: cookie },
+        { body: payoutIntentBody(await previewFingerprintOf(getServerMarketplace)) },
+      ),
     );
     await acceptedJob(getServerMarketplace());
     const second = new Date("2026-12-08T09:00:00.000Z");
     state.clock!.set(second);
     await operatorPayouts.action(
-      actionArgs({ Cookie: cookie }, { body: payoutIntentBody() }),
+      actionArgs(
+        { Cookie: cookie },
+        { body: payoutIntentBody(await previewFingerprintOf(getServerMarketplace)) },
+      ),
     );
     // 更晚的旧批次：直接落库，只有 jsonb lines、没有批次行。
     const legacyAt = new Date("2026-12-08T10:00:00.000Z");
@@ -1228,7 +1268,10 @@ describe("/operator/payouts action：执行打款的门禁（#375）", () => {
     );
 
     const result = (await operatorPayouts.action(
-      actionArgs({ Cookie: cookie }, { body: payoutIntentBody() }),
+      actionArgs(
+        { Cookie: cookie },
+        { body: payoutIntentBody(await previewFingerprintOf(getServerMarketplace)) },
+      ),
     )) as { data: unknown; init?: ResponseInit };
     expect(result.init?.status ?? 200).toBe(200);
     expect(result.data).toBeNull();
@@ -1299,6 +1342,9 @@ describe("/operator/payouts action：执行打款的门禁（#375）", () => {
     await acceptedJob(getServerMarketplace());
     await bankedWorker("w1", "+64210000012");
     const ledgerBefore = await state.repo!.listLedgerEntries();
+    // 指纹按当前账本取（#3532）：核对在锁内重算之后、账本写入之前，
+    // 传真指纹才会走到注入失败的写入。
+    const fingerprint = await previewFingerprintOf(getServerMarketplace);
     // 批次行和账本条目在同一个写入里落库（#1307 验收）：让下一条账本
     // 写入抛错，验证不留「钱已到 PAYOUT_PENDING、批次却没有」的半截。
     state.repo!.failNextLedgerAppend();
@@ -1309,7 +1355,7 @@ describe("/operator/payouts action：执行打款的门禁（#375）", () => {
 
     try {
       const result = (await operatorPayouts.action(
-        actionArgs({ Cookie: cookie }, { body: payoutIntentBody() }),
+        actionArgs({ Cookie: cookie }, { body: payoutIntentBody(fingerprint) }),
       )) as { data: { error: string }; init: ResponseInit };
       expect(result.init.status).toBe(502);
       expect(result.data.error).toBe("payoutFailed");
@@ -1342,13 +1388,16 @@ describe("/operator/payouts action：执行打款的门禁（#375）", () => {
     await acceptedJob(getServerMarketplace());
     await bankedWorker("w1", "+64210000012");
     const ledgerBefore = (await state.repo!.listLedgerEntries()).length;
+    // 两个请求带同一份真指纹（#3532）：赢家的锁内重算一致放行；后到者
+    // 在锁内先判空（核对之前）拿到 nothingToPay，不走指纹核对。
+    const fingerprint = await previewFingerprintOf(getServerMarketplace);
 
     const results = (await Promise.all([
       operatorPayouts.action(
-        actionArgs({ Cookie: cookie }, { body: payoutIntentBody() }),
+        actionArgs({ Cookie: cookie }, { body: payoutIntentBody(fingerprint) }),
       ),
       operatorPayouts.action(
-        actionArgs({ Cookie: cookie }, { body: payoutIntentBody() }),
+        actionArgs({ Cookie: cookie }, { body: payoutIntentBody(fingerprint) }),
       ),
     ])) as Array<{ data: { error?: string } | null; init?: ResponseInit }>;
 
@@ -1388,7 +1437,10 @@ describe("/operator/payouts action：执行打款的门禁（#375）", () => {
     await bankedWorker("w1", "+64210000012");
 
     const result = (await operatorPayouts.action(
-      actionArgs({ Cookie: cookie }, { body: payoutIntentBody() }),
+      actionArgs(
+        { Cookie: cookie },
+        { body: payoutIntentBody(await previewFingerprintOf(getServerMarketplace)) },
+      ),
     )) as { data: unknown };
     // 成功不带错误码（组件只在 fetcher.data?.error 时提示）。
     expect(result.data).toBeNull();
@@ -1425,6 +1477,17 @@ describe("/operator/payouts action：执行打款的门禁（#375）", () => {
   });
 });
 
+/** finance Operator + 一笔可入批的应付（w1 有银行账户）：任何「缺
+ *  intent 兜底走 runPayout」的回归会真的生成批次，status 与 withoutWrite
+ *  都能抓住。指纹类用例（#3532）也用它取当前账本的真指纹。 */
+async function setupPayable() {
+  const { operatorPayouts, getServerMarketplace } = await loadRoutes();
+  await acceptedJob(getServerMarketplace());
+  await bankedWorker("w1", "+64210000012");
+  const cookie = await createOperator("operator-1", "+64210000004", "finance");
+  return { operatorPayouts, cookie, getServerMarketplace };
+}
+
 describe("/operator/payouts action：执行打款需显式 intent=runPayout（PERM-047）", () => {
   /** 带 fields 的打款表单体：undefined 表示去掉该键（无 intent 的用例）。 */
   function payoutBody(fields: Record<string, string | undefined> = {}): URLSearchParams {
@@ -1439,16 +1502,8 @@ describe("/operator/payouts action：执行打款需显式 intent=runPayout（PE
     return body;
   }
 
-  // 先落一笔可入批的应付（w1 有银行账户）：任何「缺 intent 兜底走
-  // runPayout」的回归会真的生成批次，status 与 withoutWrite 都能抓住。
-  async function setupPayable() {
-    const { operatorPayouts, getServerMarketplace } = await loadRoutes();
-    await acceptedJob(getServerMarketplace());
-    await bankedWorker("w1", "+64210000012");
-    const cookie = await createOperator("operator-1", "+64210000004", "finance");
-    return { operatorPayouts, cookie };
-  }
-
+  // setupPayable 在模块层（指纹类用例的 describe 共用）：先落一笔可入批
+  // 的应付（w1 有银行账户）。
   it.each([
     ["无请求体（确认弹窗曾经的形状）", {}, {}],
     ["空表单（无 intent）", {}, { body: new URLSearchParams() }],
@@ -1523,10 +1578,13 @@ describe("/operator/payouts action：执行打款需显式 intent=runPayout（PE
   });
 
   it("finance 会话带显式 intent=runPayout：照常生成待转账批次（确认弹窗的新形状）", async () => {
-    const { operatorPayouts, cookie } = await setupPayable();
+    const { operatorPayouts, cookie, getServerMarketplace } = await setupPayable();
 
     const result = (await operatorPayouts.action(
-      actionArgs({ Cookie: cookie }, { body: payoutIntentBody() }),
+      actionArgs(
+        { Cookie: cookie },
+        { body: payoutIntentBody(await previewFingerprintOf(getServerMarketplace)) },
+      ),
     )) as { data: unknown; init?: ResponseInit };
     expect(result.init?.status ?? 200).toBe(200);
     expect(result.data).toBeNull();
@@ -1534,6 +1592,132 @@ describe("/operator/payouts action：执行打款需显式 intent=runPayout（PE
     expect((await state.repo!.listPayoutLines()).map((line) => line.status)).toEqual([
       "pending",
     ]);
+  });
+});
+
+describe("/operator/payouts action：expectedFingerprint 严格校验（#3532）", () => {
+  /** intent 合法、只换指纹字段的表单体：400 必须来自指纹校验本身，
+   *  不是 intent 或请求形状的别的分支。 */
+  function bodyWithFingerprint(fingerprint: string): URLSearchParams {
+    return new URLSearchParams({ intent: "runPayout", expectedFingerprint: fingerprint });
+  }
+
+  /** 指纹字段的坏形状：缺失 / 重复键 / File 代替 nonStrings（非字符串
+   *  塞不进表单），加共用用例集各类别一条和大写 hex、63 / 65 位。 */
+  const badFingerprintBodies: Array<[string, BodyInit]> = [
+    ["缺失", new URLSearchParams({ intent: "runPayout" })],
+    [
+      "重复出现两次",
+      (() => {
+        const body = bodyWithFingerprint("0".repeat(64));
+        body.append("expectedFingerprint", "0".repeat(64));
+        return body;
+      })(),
+    ],
+    [
+      "File（非字符串）",
+      (() => {
+        const form = new FormData();
+        form.set("intent", "runPayout");
+        form.set("expectedFingerprint", new File(["x"], "x.txt"));
+        return form;
+      })(),
+    ],
+    [`控制字符 ${controlChars[0].label}`, bodyWithFingerprint(controlChars[0].value)],
+    [`控制字符 ${controlChars[3].label}`, bodyWithFingerprint(controlChars[3].value)],
+    [
+      `反斜杠 ${slashBackslash[0].label}`,
+      bodyWithFingerprint(slashBackslash[0].value),
+    ],
+    [`双斜杠 ${slashBackslash[2].label}`, bodyWithFingerprint(slashBackslash[2].value)],
+    [
+      `近形字符 ${nonAsciiLookalikes[4].label}`,
+      bodyWithFingerprint(nonAsciiLookalikes[4].value),
+    ],
+    [`空串 ${emptyAndLong[0].label}`, bodyWithFingerprint(emptyAndLong[0].value)],
+    [
+      `只有空白 ${emptyAndLong[1].label}`,
+      bodyWithFingerprint(emptyAndLong[1].value),
+    ],
+    [`超长串 ${emptyAndLong[2].label}`, bodyWithFingerprint(emptyAndLong[2].value)],
+    ["大写 hex（64 位 A）", bodyWithFingerprint("A".repeat(64))],
+    ["63 位 hex", bodyWithFingerprint("0".repeat(63))],
+    ["65 位 hex", bodyWithFingerprint("0".repeat(65))],
+  ];
+
+  it.each(badFingerprintBodies)(
+    "指纹%s：400，不写库",
+    async (_label, body) => {
+      const { operatorPayouts, cookie } = await setupPayable();
+
+      await withoutWrite(async () => {
+        const result = (await operatorPayouts.action(
+          actionArgs({ Cookie: cookie }, { body }),
+        )) as { data: unknown; init: ResponseInit };
+        expect(result.init.status).toBe(400);
+        expect(result.data).toBeNull();
+      });
+      // 400 发生在任何写库之前：可入批的应付原样留下。
+      expect(
+        pendingPayables(await state.repo!.listLedgerEntries()).total,
+      ).toBe(10_000);
+    },
+  );
+
+  it("指纹合法但预览后账本变了：409 payoutChanged，批次、批次行、账本、审计都不写", async () => {
+    const { operatorPayouts, cookie, getServerMarketplace } =
+      await setupPayable();
+    // 取指纹之后又入账一笔应付（收款 worker 有银行账户，会改变入批
+    // 计划）：锁内重算的指纹与提交的不一致，core 抛
+    // PayoutPreviewChangedError、不写任何东西（#3531）。
+    const staleFingerprint = await previewFingerprintOf(getServerMarketplace);
+    await state.repo!.appendLedgerEntry({
+      at: NOW,
+      from: "BONUS",
+      to: "PAYABLE:w1",
+      amount: 1_234,
+      memo: "Late arrival (test fixture)",
+    });
+    const payoutsBefore = await state.repo!.listPayouts();
+    const ledgerBefore = await state.repo!.listLedgerEntries();
+    const linesBefore = await state.repo!.listPayoutLines();
+    const auditBefore = await state.auditLog!.list({}, { page: 1, pageSize: 50 });
+
+    const result = (await operatorPayouts.action(
+      actionArgs({ Cookie: cookie }, { body: payoutIntentBody(staleFingerprint) }),
+    )) as { data: { error: string }; init: ResponseInit };
+    expect(result.init.status).toBe(409);
+    expect(result.data.error).toBe("payoutChanged");
+    // 拒绝是零副作用：批次、批次行、账本、审计一个都不多。
+    expect(await state.repo!.listPayouts()).toEqual(payoutsBefore);
+    expect(await state.repo!.listLedgerEntries()).toEqual(ledgerBefore);
+    expect(await state.repo!.listPayoutLines()).toEqual(linesBefore);
+    expect(await state.auditLog!.list({}, { page: 1, pageSize: 50 })).toEqual(auditBefore);
+    // 应付原样留在 PAYABLE（两笔都在）。
+    expect(
+      pendingPayables(await state.repo!.listLedgerEntries()).total,
+    ).toBe(11_234);
+  });
+
+  it("指纹与锁内重算一致：照常生成批次，审计照旧写（行为与带指纹前相同）", async () => {
+    const { operatorPayouts, cookie, getServerMarketplace } =
+      await setupPayable();
+
+    const result = (await operatorPayouts.action(
+      actionArgs(
+        { Cookie: cookie },
+        { body: payoutIntentBody(await previewFingerprintOf(getServerMarketplace)) },
+      ),
+    )) as { data: unknown; init?: ResponseInit };
+    expect(result.init?.status ?? 200).toBe(200);
+    expect(result.data).toBeNull();
+    expect(await state.repo!.listPayouts()).toHaveLength(1);
+    expect(
+      (await state.repo!.listPayoutLines()).map((line) => line.status),
+    ).toEqual(["pending"]);
+    expect(
+      (await state.auditLog!.list({}, { page: 1, pageSize: 50 })).total,
+    ).toBe(1);
   });
 });
 
@@ -1954,14 +2138,18 @@ describe("/operator/payouts action：执行打款补写审计（#3268，ADR 0027
     await acceptedJob(getServerMarketplace(), "w1", 10_000);
     await acceptedJob(getServerMarketplace(), "w1", 6_000);
     await acceptedJob(getServerMarketplace(), "w2", 5_500);
-    return { operatorPayouts, cookie };
+    return { operatorPayouts, cookie, getServerMarketplace };
   }
 
   it("批次里每个不同 Worker 各写一条 payout.run：w1 两笔应付仍只 1 条，操作人、主体、对象逐字段核对，只放 ID 不放金额", async () => {
-    const { operatorPayouts, cookie } = await setupTwoWorkers();
+    const { operatorPayouts, cookie, getServerMarketplace } =
+      await setupTwoWorkers();
 
     const result = (await operatorPayouts.action(
-      actionArgs({ Cookie: cookie }, { body: payoutIntentBody() }),
+      actionArgs(
+        { Cookie: cookie },
+        { body: payoutIntentBody(await previewFingerprintOf(getServerMarketplace)) },
+      ),
     )) as { data: unknown; init?: ResponseInit };
 
     expect(result.init?.status ?? 200).toBe(200);
@@ -1992,7 +2180,8 @@ describe("/operator/payouts action：执行打款补写审计（#3268，ADR 0027
   });
 
   it("同一批次里一个 Worker 有多行：只按本批次 id 查一次批次行（不取全部批次行），按人去重仍一人一条", async () => {
-    const { operatorPayouts, cookie } = await setupTwoWorkers();
+    const { operatorPayouts, cookie, getServerMarketplace } =
+      await setupTwoWorkers();
     // 真实批次行按 Worker 汇总（一人一行），造不出「一人多行」：包一层
     // getPayoutBatchMasked，把 w1 的行复制一份。同时记下它被调时
     // listPayoutLines 已被调的次数：runPayout 生成批次前自己会调，补写
@@ -2016,7 +2205,14 @@ describe("/operator/payouts action：执行打款补写审计（#3268，ADR 0027
     let listCallsAfter: number;
     try {
       const result = (await operatorPayouts.action(
-        actionArgs({ Cookie: cookie }, { body: payoutIntentBody() }),
+        actionArgs(
+          { Cookie: cookie },
+          {
+            body: payoutIntentBody(
+              await previewFingerprintOf(getServerMarketplace),
+            ),
+          },
+        ),
       )) as { data: unknown; init?: ResponseInit };
       expect(result.init?.status ?? 200).toBe(200);
       batchCalls = [...batchSpy.mock.calls];
@@ -2067,13 +2263,16 @@ describe("/operator/payouts action：执行打款补写审计（#3268，ADR 0027
     );
     await acceptedJob(getServerMarketplace());
     await bankedWorker("w1", "+64210000012");
+    // 指纹按当前账本取（#3532）：核对在锁内重算之后、账本写入之前，
+    // 传真指纹才会走到注入失败的写入。
+    const fingerprint = await previewFingerprintOf(getServerMarketplace);
     // 让下一条账本写入抛错：整批回滚、不落批次（写法同上面的 502 用例）。
     state.repo!.failNextLedgerAppend();
     const errorSpy = vi.spyOn(console, "error").mockImplementation(() => {});
 
     try {
       const result = (await operatorPayouts.action(
-        actionArgs({ Cookie: cookie }, { body: payoutIntentBody() }),
+        actionArgs({ Cookie: cookie }, { body: payoutIntentBody(fingerprint) }),
       )) as { data: { error: string }; init: ResponseInit };
       expect(result.init.status).toBe(502);
     } finally {
@@ -2084,7 +2283,8 @@ describe("/operator/payouts action：执行打款补写审计（#3268，ADR 0027
   });
 
   it("审计 record 抛错：只打一条固定文案的错误日志，页面仍按打款成功返回，批次已落", async () => {
-    const { operatorPayouts, cookie } = await setupTwoWorkers();
+    const { operatorPayouts, cookie, getServerMarketplace } =
+      await setupTwoWorkers();
     const errorSpy = vi.spyOn(console, "error").mockImplementation(() => {});
     const recordSpy = vi
       .spyOn(state.auditLog!, "record")
@@ -2092,7 +2292,14 @@ describe("/operator/payouts action：执行打款补写审计（#3268，ADR 0027
 
     try {
       const result = (await operatorPayouts.action(
-        actionArgs({ Cookie: cookie }, { body: payoutIntentBody() }),
+        actionArgs(
+          { Cookie: cookie },
+          {
+            body: payoutIntentBody(
+              await previewFingerprintOf(getServerMarketplace),
+            ),
+          },
+        ),
       )) as { data: unknown; init?: ResponseInit };
       // 打款结果不受审计失败影响：200、无错误码。
       expect(result.init?.status ?? 200).toBe(200);
