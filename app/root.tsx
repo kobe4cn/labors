@@ -14,6 +14,8 @@ import {
 } from "react-router";
 import type { ShouldRevalidateFunctionArgs } from "react-router";
 
+import { useEffect } from "react";
+
 import type { Route } from "./+types/root";
 import { roleHomePath } from "./auth/role-home";
 import { getCurrentUser } from "./auth/session.server";
@@ -29,6 +31,7 @@ import { getLang } from "./i18n/lang.server";
 import { Button } from "./ui/button";
 import { EmptyState } from "./ui/empty-state";
 import { AlertTriangle, Globe, XCircle, type IconComponent } from "./ui/icons";
+import { markHydrated } from "./ui/hydration";
 import { ScrollContainerReset } from "./ui/scroll-reset";
 // Inter 自托管（沙箱和国内网络都连不上 Google Fonts），字体族名为 "Inter Variable"。
 import "@fontsource-variable/inter";
@@ -183,6 +186,14 @@ export function Layout({ children }: { children: React.ReactNode }) {
   const routeError = useRouteError();
   const lang =
     deepestMatchLang(useMatches()) ?? root?.lang ?? errorLang(routeError);
+
+  // 水合标记（#3507）：只在客户端 effect 里给 <html> 打 data-hydrated，
+  // SSR 输出里没有（render 测试锁住）——标记早于水合出现的话，e2e 等它
+  // 就没意义了。e2e 的 waitForHydration 等这个标记；react-router 自己的
+  // initialized 在水合渲染开始时就是 true，等不到 React 接管表单。
+  useEffect(() => {
+    markHydrated(document.documentElement);
+  }, []);
 
   return (
     <html lang={lang}>

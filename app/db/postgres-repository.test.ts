@@ -2,7 +2,7 @@ import { spawnSync } from "node:child_process";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { Client, Pool } from "pg";
+import { Client, Pool, type PoolClient } from "pg";
 import {
   afterAll,
   afterEach,
@@ -4996,6 +4996,164 @@ describePg("claimJobRefundedNotice / listRegistrableRefundEntries EXPLAIN（PG �
     const jobId = await seedLedger();
     const sql = await sqlOf(() => repo.listRegistrableRefundEntries(jobId));
     expectPlanUsesJobIdIndex(await explainPlan(sql));
+  });
+});
+
+// browseOpenJobs 的快照语义（#3360，#3299）：候选与本页完整行必须读
+// 同一个 REPEATABLE READ 快照，且事务是 read only。内存 fake 没有
+// 事务，契约演不出这两条，只有 PG 能锁住。
+describePg("browseOpenJobs 同一快照与 read only（PG 专属，#3360）", () => {
+  let pool: Pool;
+  let repo: PostgresRepository;
+
+  beforeAll(async () => {
+    pool = new Pool({ connectionString: pgTestUrl() });
+    await runMigrations(pool);
+  });
+
+  afterAll(async () => {
+    await pool.end();
+  });
+
+  beforeEach(async () => {
+    await truncateAll(pool);
+    repo = new PostgresRepository(pool);
+  });
+
+  const NOW = new Date("2026-01-05T10:00:00.000Z");
+
+  function openPlumbingJob(title: string): NewJob {
+    return {
+      ...openJob(title),
+      category: {
+        categoryId: "plumbing",
+        callOutFee: 8_000,
+        minPhotos: 2,
+        warrantyDays: 90,
+        serviceFeeRate: { bps: 500, fixed: 30 },
+        evidenceType: "before-after",
+      },
+    };
+  }
+
+  it("categoryIds 为空时不查库（不开事务、不发查询）", async () => {
+    const query = vi.spyOn(pool, "query");
+    const connect = vi.spyOn(pool, "connect");
+    try {
+      const { result, pageJobs } = await repo.browseOpenJobs(
+        [],
+        NOW,
+        ({ candidates, activePhases }) => ({
+          pageIds: [],
+          result: { candidates, activePhases },
+        }),
+      );
+      expect(result.candidates).toEqual([]);
+      expect(result.activePhases.size).toBe(0);
+      expect(pageJobs).toEqual([]);
+      // 事务路径走 pool.connect，普通查询走 pool.query：两条路都不许走。
+      expect(query).not.toHaveBeenCalled();
+      expect(connect).not.toHaveBeenCalled();
+    } finally {
+      query.mockRestore();
+      connect.mockRestore();
+    }
+  });
+
+  it("pick 执行的位置被并发改成非 open 的单：完整行仍是快照里的 open 版本，不丢单", async () => {
+    const first = await repo.saveJob(openPlumbingJob("快照第一张"));
+    const second = await repo.saveJob(openPlumbingJob("快照第二张"));
+
+    const blocker = new Client({ connectionString: pgTestUrl() });
+    await blocker.connect();
+    try {
+      // 用 job_open_phases 的 ACCESS EXCLUSIVE 把事务停在「候选已读、
+      // 阶段/完整行未读」的位置：候选查询只碰 jobs 不受影响，下一条
+      // （开放阶段）会排队等锁。锁在事务开启前占好，快照一定还没定。
+      await blocker.query("begin");
+      await blocker.query(
+        "lock table job_open_phases in access exclusive mode",
+      );
+
+      const browse = repo.browseOpenJobs(["plumbing"], NOW, ({
+        candidates,
+      }) => ({ pageIds: candidates.map((c) => c.id), result: null }));
+      // 等事务真的停在等锁上（有别的外来后端在 Lock 等待）：此刻之后
+      // 提交的改动必然落在两次读取之间，不会早于快照。
+      await vi.waitFor(
+        async () => {
+          const { rows } = await pool.query(
+            "select 1 from pg_stat_activity where wait_event_type = 'Lock' and pid <> pg_backend_pid()",
+          );
+          expect(rows.length).toBeGreaterThan(0);
+        },
+        { timeout: 5_000 },
+      );
+      // 在 pick 执行的位置把 first 改成非 open 并提交。REPEATABLE READ
+      // 的快照在候选查询时已定：完整行必须读回 open 版本；换成按每条
+      // 语句各读一次（read committed）就会读到 grabbed 而变红。
+      await pool.query("update jobs set status = 'grabbed' where id = $1", [
+        first.id,
+      ]);
+      await blocker.query("commit");
+
+      const { pageJobs } = await browse;
+      // 不丢单：两张都取回，顺序跟候选（seq）一致，内容是快照版本。
+      expect(pageJobs.map((j) => j.id)).toEqual([first.id, second.id]);
+      expect(pageJobs.map((j) => j.status)).toEqual(["open", "open"]);
+      expect(pageJobs.map((j) => j.title)).toEqual([
+        "快照第一张",
+        "快照第二张",
+      ]);
+      // 改动本身确实提交了（getJob 在事务外读）：不是没改成功。
+      expect((await repo.getJob(first.id))?.status).toBe("grabbed");
+    } finally {
+      await blocker.query("rollback").catch(() => {});
+      await blocker.end();
+    }
+  });
+
+  it("事务是 read only：事务内执行写语句报错，且不留副作用", async () => {
+    // 单连接池：pick 里排队的写语句就是这条事务连接上的下一条语句，
+    // 等于在事务内执行写语句——read only 的事务必须拒掉它。
+    const clients: PoolClient[] = [];
+    const single = new Pool({ connectionString: pgTestUrl(), max: 1 });
+    single.on("connect", (client) => clients.push(client));
+    try {
+      await truncateAll(single);
+      const singleRepo = new PostgresRepository(single);
+      const job = await singleRepo.saveJob(openPlumbingJob("只读事务"));
+      expect(clients.length).toBe(1);
+
+      // 写语句的失败原因由 pick 里同步挂上的 catch 记下来：pg 错误若先
+      // rejected、断言后到，Node 会当成 unhandled rejection 让用例报错。
+      let settleInjected!: (error: unknown) => void;
+      const injectedError = new Promise<unknown>((resolve) => {
+        settleInjected = resolve;
+      });
+      const browse = singleRepo.browseOpenJobs(["plumbing"], NOW, ({
+        candidates,
+      }) => {
+        clients[0]!
+          .query("update jobs set status = 'grabbed' where id = $1", [job.id])
+          .then(() => {
+            throw new Error("事务内的写语句不该成功");
+          })
+          .catch(settleInjected);
+        return { pageIds: candidates.map((c) => c.id), result: null };
+      });
+      // 先等 browse 失败：此刻 pick 必然已执行、注入的写语句必然已结束
+      // （后续查询都排在它后面）。写语句被拒（25006：cannot execute
+      // UPDATE in a read-only transaction），整条 browse 随之失败（后续
+      // 查询撞上 aborted）。
+      await expect(browse).rejects.toThrow();
+      expect(String(await injectedError)).toMatch(/read-only transaction/);
+      // 没有副作用：Job 还是 open。去掉 accessMode: "read only" 时这条
+      // 写语句会成功，用例变红。
+      expect((await singleRepo.getJob(job.id))?.status).toBe("open");
+    } finally {
+      await single.end();
+    }
   });
 });
 
