@@ -272,7 +272,7 @@ export default {
   // 新费率重算，等 Requester 核对后再次确认。
   "requester.postJob.review.feeRatesChanged.title": "Fees updated",
   "requester.postJob.review.feeRatesChanged.body":
-    "Fees have been updated. Please review the new amounts and confirm again.",
+    "The Service Fee or Payment Fee has changed. Please check the new total below and confirm again.",
   "requester.jobDetail.metaTitle": "Job details · Worko",
   "requester.jobDetail.descriptionTitle": "Description",
   // Job 发布照片区块（#2266）：alt 后面由页面拼序号（从 1 起）。

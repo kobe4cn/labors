@@ -245,7 +245,7 @@ const zhCN: Record<keyof typeof enRequester, string> = {
   // 新费率重算，等 Requester 核对后再次确认。
   "requester.postJob.review.feeRatesChanged.title": "费率已更新",
   "requester.postJob.review.feeRatesChanged.body":
-    "费率已更新，请核对新金额后再次确认。",
+    "平台服务费或支付手续费已调整，请核对下方新金额后再次确认。",
   "requester.jobDetail.metaTitle": "工单详情 · Worko",
   "requester.jobDetail.descriptionTitle": "工单描述",
   "requester.jobDetail.photosTitle": "照片",

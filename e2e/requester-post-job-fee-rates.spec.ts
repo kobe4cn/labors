@@ -566,7 +566,7 @@ test("场景：确认页停留期间费率排期生效，按旧金额发布被�
     requesterPage
       .getByRole("alert")
       .getByText(
-        "Fees have been updated. Please review the new amounts and confirm again.",
+        "The Service Fee or Payment Fee has changed. Please check the new total below and confirm again.",
         { exact: true },
       ),
   ).toBeVisible();
