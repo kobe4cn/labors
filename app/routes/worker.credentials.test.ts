@@ -954,10 +954,16 @@ describe("/worker/credentials 驳回理由按阅读者语言机翻（#3537）", 
     expect(translator.calls).toHaveLength(0);
 
     const html = renderPage(Page, result);
-    // 先断言原文在，下面的否定断言才不是空过。
-    expect(html).toContain(REASON);
-    expect(html).not.toContain("Machine translated");
-    expect(html).not.toContain("Show original");
+    // 先按 testid 取出驳回理由 dd、断言恰好 1 个且含原文，下面的否定断言
+    // 才不是空过；zh-CN 页面的标记文案是中文，按中文断言。
+    const reasons = html.match(
+      /data-testid="credential-reject-reason"[^>]*>([\s\S]*?)<\/dd>/g,
+    );
+    expect(reasons).toHaveLength(1);
+    expect(reasons![0]).toContain(REASON);
+    expect(reasons![0]).not.toContain("机器翻译");
+    expect(reasons![0]).not.toContain("查看原文");
+    expect(reasons![0]).not.toContain("<details");
   });
 
   it("翻译上游失败：loader 照常返回、不下发译文，页面显示原文、无机翻标记，恰好记一行日志", async () => {
