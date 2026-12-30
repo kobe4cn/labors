@@ -11599,7 +11599,9 @@ test.describe.serial("主链路", () => {
     ).toContainText("E2E main flow job");
 
     // 点 Remove：两个标记按钮回来、Blocked 状态消失，可抢列表恢复。
-    // 拉黑的 POST 302 后整页重载，同样先等水合接管再点（#3489）。
+    // 拉黑的 POST 302 后页面仍是水合过的——<Form> 水合后由 react-router
+    // 接管走客户端导航，不整页重载（#3507），标记还在、这次等待立即通过；
+    // 留着兜底上面步骤真的发生整页重载的情形（#3489）。
     await waitForHydration(page);
     await page.getByRole("button", { name: "Remove" }).click();
     await expect(favorite).toBeVisible();

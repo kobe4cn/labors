@@ -13,7 +13,7 @@
 // 所需 Credential（#500）：启用中的类型多选（loader 从 credential_types
 // 读，名称按界面语言，ADR 0008），表单层只判字符串与判重，类型存在 /
 // 启用由 Core 扣款前查库拒绝；确认步骤同样带 hidden 字段。
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import {
   Form,
   data,
@@ -102,6 +102,7 @@ import { Alert } from "../ui/alert";
 import { Button } from "../ui/button";
 import { Card, CardTitle } from "../ui/card";
 import { Field, Input, Select, Textarea } from "../ui/field";
+import { preHydrationValue } from "../ui/hydration";
 import { MoneyInput } from "../ui/money-input";
 import { PageHeader } from "../ui/page-header";
 import { PriceBreakdown } from "../ui/price-breakdown";
@@ -1043,11 +1044,42 @@ export default function RequesterNewJobPage() {
   // 汇总卡只是预览：客户端按所选 Category 的费率实时算（不从表单收 fee，
   // #305），服务端发布时按同一快照费率计费。Category 选中值也存 state：
   // 400 回填后保持用户选的那项。
+  //
+  // 慢水合保留用户已选的值（#3507）：受控初值用 fieldValue，慢网 / 慢机
+  // 上用户在水合前选好的 Category、填的价格会在水合提交时被 React 改回
+  // prop（state 的空值）而悄悄清空。首次渲染必须与 SSR 输出一致——若直接
+  // 拿 DOM 值当初值，汇总卡、Category 说明区与服务端 HTML 不同，React 报
+  // hydration mismatch 并在客户端整棵重建，水合前填的 Job title 等非受控
+  // 字段随之丢失。所以：惰性初始化时（水合提交之前，DOM 还是用户操作后的
+  // 样子）由 preHydrationValue 从本页表单读回、只存起来；state 仍用
+  // fieldValue 渲染，水合完成后在 layout effect 里（绘制前，不闪）再写进
+  // state。服务端渲染、客户端导航进来（其他页面也有 name="price"）等情况
+  // preHydrationValue 回落 fieldValue，effect 里写回的就是原值。date /
+  // start 等其他受控字段有同样的问题，不在本票范围。
+  const [preHydration] = useState(() => {
+    const form: HTMLFormElement | null =
+      typeof document === "undefined"
+        ? null
+        : document.querySelector('form[data-form="post-job"]');
+    return {
+      price: preHydrationValue(form, "price", fieldValue("price")),
+      categoryId: preHydrationValue(
+        form,
+        "categoryId",
+        fieldValue("categoryId"),
+      ),
+    };
+  });
   const [price, setPrice] = useState(fieldValue("price"));
   // #982：invalidPrice / priceNotPositive 失焦后才提示，priceTouched 记录
   // 价格框是否失焦过（初值 / 400 回填都算未失焦，中间态不闪错）。
   const [priceTouched, setPriceTouched] = useState(false);
   const [categoryId, setCategoryId] = useState(fieldValue("categoryId"));
+  // 只在挂载时补一次：之后的输入、400 回填各自更新 state。
+  useLayoutEffect(() => {
+    setPrice(preHydration.price);
+    setCategoryId(preHydration.categoryId);
+  }, [preHydration]);
   // 发布名义（#1434）：同 Category 一样存 state，400 回填后保持用户选的
   // 那项；初值走 fieldValue（edit 返回修改带回原选择）。loader 每次进页
   // 都下发完整列表，不记上次的选择（#1128 的代拍板）。
@@ -1255,6 +1287,10 @@ export default function RequesterNewJobPage() {
           汇总卡与提交按钮自然落在表单底部（pages/requester.md 第 2 节）。 */}
       <Form
         method="post"
+        // 本页专用标识（#3507）：preHydrationValue 惰性初始化时只在主表单
+        // 里按 name 找控件，不去确认步骤的表单（没有这些控件）或别的页面
+        // 翻同名控件。
+        data-form="post-job"
         className="grid items-start gap-6 lg:grid-cols-[minmax(0,640px)_20rem] lg:gap-8"
       >
         {/* 提交令牌（#1433）：只用 loader 本次的新令牌，不用 400 回填的
