@@ -6800,9 +6800,16 @@ test.describe.serial("主链路", () => {
       );
       await stale.getByRole("button", { name: "Update price" }).click();
       expect((await conflict).status()).toBe(409);
+      // 状态没变、只有价格变了：价格专用提示带重读到的当前价（#3435）。
+      await expect(
+        stale.getByRole("alert").filter({
+          hasText:
+            "The price was just changed to NZ$80.00. Please check it before changing again.",
+        }),
+      ).toHaveCount(1);
       await expect(
         stale.getByText("This job's status has changed", { exact: false }),
-      ).toBeVisible();
+      ).toHaveCount(0);
       await expect(stale.getByText("Something went wrong")).toHaveCount(0);
       expect((await repo.getJob(job.id))?.price).toBe(8000);
       expect(
