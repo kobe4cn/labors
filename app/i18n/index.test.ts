@@ -57,6 +57,30 @@ describe("i18n 字典", () => {
     expect(t("zh-CN", "common.term.grab")).toBe("抢单");
   });
 
+  // 发单确认页停留期间费率排期生效的提示（#3596）：body 不得重复 title
+  // 同一句话，zh 用 GLOSSARY 术语「平台服务费」「支付手续费」，不出现「佣金」。
+  it("发单确认页费率已更新提示 body 不重复 title，zh 用 GLOSSARY 术语（#3596）", () => {
+    const enTitle = t("en", "requester.postJob.review.feeRatesChanged.title");
+    const enBody = t("en", "requester.postJob.review.feeRatesChanged.body");
+    expect(enBody).toMatch(/\S/);
+    expect(enBody).toBe(
+      "The Service Fee or Payment Fee has changed. Please check the new total below and confirm again.",
+    );
+    expect(enBody).not.toContain(enTitle);
+
+    const zhTitle = t(
+      "zh-CN",
+      "requester.postJob.review.feeRatesChanged.title",
+    );
+    const zhBody = t("zh-CN", "requester.postJob.review.feeRatesChanged.body");
+    expect(zhBody).toMatch(/\S/);
+    expect(zhBody).toBe("平台服务费或支付手续费已调整，请核对下方新金额后再次确认。");
+    expect(zhBody).not.toContain(zhTitle);
+    expect(zhBody).toContain("平台服务费");
+    expect(zhBody).toContain("支付手续费");
+    expect(zhBody).not.toContain("佣金");
+  });
+
   it("Grab 拒绝文案 priceChanged 的中英文案（#853）", () => {
     expect(t("en", "worker.jobDetail.grabRejected.priceChanged")).toBe(
       "The price has changed. Please review the new price before grabbing.",
