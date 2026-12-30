@@ -15,11 +15,17 @@
 // fee-rates），整场只登录一次。第二个用例在慢水合保留值后真的发单
 // （票要求「再成功发单」），发出的单 afterAll 补到账确认转 open 再取消，
 // 不留在 Worker 可抢列表里。
+//
+// #3553 起另有两个用例：水合前改日期、开始时间、取货地址（个人号），
+// 以及企业成员水合前改发布名义——水合后断言控件值都在，个人单走到付款页
+// 查库；企业单按 sandcastle:decided（A）只断言落库字段，不断言付款状态
+// （e2e 的 Stripe 桩对 off_session 扣款一律回 requires_payment_method）。
 import { expect, test, type BrowserContext, type Page } from "@playwright/test";
 
-import { marketplace, repo } from "./support/db";
+import { nzLocalToUtc } from "../app/i18n/nz-time";
+import { marketplace, pool, repo } from "./support/db";
 import { cancelE2eJob } from "./support/flow";
-import { loginSoon } from "./support/login";
+import { login, loginSoon } from "./support/login";
 import { waitForHydration } from "./support/navigation";
 import { switchLang } from "./support/lang";
 
@@ -46,6 +52,23 @@ const JS_DELAY_MS = 2_000;
 // 「待计算」文案（app/i18n/en/requester.ts，#3405）：服务费没算出来时
 // Service Fee 行显示它，不该在选了 Category 之后出现。
 const SERVICE_FEE_PENDING_EN = "Calculated after choosing a Category";
+
+// #3553：水合前改的时间。start 固定 14:30（默认 09:00）；date 取 SSR
+// 默认（新西兰明天）再往后 30 天，保证与默认不同、也总在未来。
+const START_INPUT = "14:30";
+const PICKUP = {
+  street: "1 Main St",
+  suburb: "Ōtāhuhu",
+  city: "Auckland",
+  postcode: "1062",
+} as const;
+// 企业成员（#3553）：管理员建组织、成员带授权上限与已绑付款方式，页面
+// 才既出现在「发布名义」下拉里又不拦提交。手机号沿用 3309 的错位规则。
+const ORG_ADMIN_PHONE = "+64210003553";
+const ORG_MEMBER_PHONE = "+64210013553";
+const ORG_NAME = "E2E Slow Hydration Org 3553 Ltd";
+// 非送货类（#3553 用例只改取货地址）：不用填送达与货物字段。
+const NON_DELIVERY_CATEGORY = "house-cleaning";
 
 let context: BrowserContext;
 let page: Page;
@@ -106,6 +129,43 @@ async function serviceFeeText(target: Page): Promise<string> {
   return (await money.innerText()).trim();
 }
 
+/**
+ * 收集水合相关报错（console error 与 pageerror，写法同下面 #3507 的第二个
+ * 用例）：返回的数组在断言 hydration mismatch 时用。
+ */
+function recordHydrationErrors(target: Page): string[] {
+  const errors: string[] = [];
+  target.on("console", (msg) => {
+    if (msg.type() === "error" && /hydrat/i.test(msg.text())) {
+      errors.push(msg.text());
+    }
+  });
+  target.on("pageerror", (err) => {
+    if (/hydrat/i.test(err.message)) errors.push(err.message);
+  });
+  return errors;
+}
+
+/**
+ * 与 SSR 默认（新西兰明天）必不同的日期：默认日期再往后推 30 天
+ * （#3553 要求改成一个不等于默认的日期）。
+ */
+async function pickedDate(target: Page): Promise<string> {
+  const current = await target.locator('input[name="date"]').inputValue();
+  const [year = 0, month = 0, day = 0] = current.split("-").map(Number);
+  return new Date(Date.UTC(year, month - 1, day + 30))
+    .toISOString()
+    .slice(0, 10);
+}
+
+/** 建号前查重再插（写法同 beforeAll 的专用 Requester）。 */
+async function ensureUser(phone: string): Promise<string> {
+  const existing = await repo.getUserByPhone(phone);
+  if (existing !== undefined) return existing.id;
+  const user = await repo.createUser({ phone, role: "requester" });
+  return user.id;
+}
+
 test("慢水合：水合前选的 Category 和价格保留，服务费按所选 Category 实时算（#3507）", async () => {
   // 参照页（不延迟 JS）：同样的输入读出期望 Service Fee。登录后整页跳转
   // 落到发单页，先等水合再操作。
@@ -160,14 +220,7 @@ test("慢水合：水合前选的 Category 和价格保留，服务费按所选 
 // 顺带断言控制台没有 hydration 报错。
 test("慢水合：水合前改了 Category 和价格，同时填的 Job title 水合后仍在（#3507）", async () => {
   const slow = await context.newPage();
-  const hydrationErrors: string[] = [];
-  const recordHydrationError = (text: string) => {
-    if (/hydrat/i.test(text)) hydrationErrors.push(text);
-  };
-  slow.on("console", (msg) => {
-    if (msg.type() === "error") recordHydrationError(msg.text());
-  });
-  slow.on("pageerror", (err) => recordHydrationError(err.message));
+  const hydrationErrors = recordHydrationErrors(slow);
   await slow.route("**/assets/**/*.js", async (route) => {
     await new Promise((resolve) => setTimeout(resolve, JS_DELAY_MS));
     await route.continue();
@@ -220,4 +273,200 @@ test("慢水合：水合前改了 Category 和价格，同时填的 Job title �
   expect(job?.price).toBe(12_000);
   expect(job?.category?.categoryId).toBe(CATEGORY_ID);
   await slow.close();
+});
+
+// #3553：date / start / 地址、企业成员的发布名义同样是受控字段，慢水合
+// 会把它们清回默认值——用户可能在不知情下按错误的时间或名义发单。照
+// #3507 的做法（惰性读回 + layout effect 写回）之后，水合前的输入必须
+// 原样保留。个人单查库核对 timeWindowStart 与 publishedBy（为空）；
+// 企业单只查落库字段（decided A，见文件头）。
+test("慢水合：水合前改的日期、开始时间、取货地址保留，发单落库一致（#3553）", async () => {
+  const slow = await context.newPage();
+  const hydrationErrors = recordHydrationErrors(slow);
+  await slow.route("**/assets/**/*.js", async (route) => {
+    await new Promise((resolve) => setTimeout(resolve, JS_DELAY_MS));
+    await route.continue();
+  });
+  await slow.goto(NEW_JOB_PATH, { waitUntil: "commit" });
+  await expect(slow.locator('html[data-hydrated="true"]')).toHaveCount(0);
+  const dateInput = await pickedDate(slow);
+  await slow.locator('input[name="date"]').fill(dateInput);
+  await slow.locator('input[name="start"]').fill(START_INPUT);
+  await slow.locator('input[name="addressStreet"]').fill(PICKUP.street);
+  await slow.locator('input[name="addressSuburb"]').fill(PICKUP.suburb);
+  await slow.locator('input[name="addressCity"]').fill(PICKUP.city);
+  await slow.locator('input[name="addressPostcode"]').fill(PICKUP.postcode);
+  // 输入先落在 DOM（原生控件不依赖 JS）：先断言存在，水合后再比对不被清。
+  await expect(slow.locator('input[name="date"]')).toHaveValue(dateInput);
+  await expect(slow.locator('input[name="start"]')).toHaveValue(START_INPUT);
+  await expect(slow.locator('input[name="addressStreet"]')).toHaveValue(
+    PICKUP.street,
+  );
+
+  await waitForHydration(slow);
+  await expect(slow.locator('input[name="date"]')).toHaveValue(dateInput);
+  await expect(slow.locator('input[name="start"]')).toHaveValue(START_INPUT);
+  await expect(slow.locator('input[name="addressStreet"]')).toHaveValue(
+    PICKUP.street,
+  );
+  await expect(slow.locator('input[name="addressSuburb"]')).toHaveValue(
+    PICKUP.suburb,
+  );
+  await expect(slow.locator('input[name="addressCity"]')).toHaveValue(
+    PICKUP.city,
+  );
+  await expect(slow.locator('input[name="addressPostcode"]')).toHaveValue(
+    PICKUP.postcode,
+  );
+  // 写回不是用户输入：street ≥3 字也不许触发联想候选（防抖 300ms + 往返，
+  // 等过这个窗口再断言一次，写回没跳过的话下拉在这里已经弹出）。
+  await expect(slow.getByRole("listbox")).toHaveCount(0);
+  await slow.waitForTimeout(1_500);
+  await expect(slow.getByRole("listbox")).toHaveCount(0);
+  expect(hydrationErrors).toEqual([]);
+
+  // 水合后补齐其余必填项真的发单：读回的 date / start 进提交数据，库里的
+  // 时间窗口就是用户在水合前填的新西兰本地时间。
+  const title = `Slow hydration date time 3553 ${Date.now()}`;
+  await slow.locator('input[name="title"]').fill(title);
+  await slow
+    .locator('textarea[name="description"]')
+    .fill("Posted after a slow hydration with a pre-filled time window.");
+  await slow
+    .locator('select[name="categoryId"]')
+    .selectOption(NON_DELIVERY_CATEGORY);
+  await slow.locator('input[name="price"]').fill(PRICE_INPUT);
+  await slow.locator('input[name="end"]').fill("16:00");
+  await slow.getByRole("button", { name: "Confirm and pay" }).click();
+  await expect(slow.getByText("Review your job", { exact: true })).toHaveCount(1);
+  await Promise.all([
+    slow.waitForURL(/\/requester\/jobs\/[^/]+\/pay$/),
+    slow.getByRole("button", { name: "Post at this price" }).click(),
+  ]);
+  const jobId = new URL(slow.url()).pathname.split("/")[3]!;
+  publishedJobIds.push(jobId);
+  const job = await repo.getJob(jobId);
+  expect(job?.timeWindow.start).toEqual(
+    nzLocalToUtc(dateInput, START_INPUT),
+  );
+  expect(job?.publishedBy).toBeUndefined();
+  await slow.close();
+});
+
+test("慢水合：企业成员水合前选的发布名义、改的时间地址保留，落库以组织名义（#3553）", async ({
+  browser,
+}) => {
+  test.setTimeout(120_000);
+  const adminId = await ensureUser(ORG_ADMIN_PHONE);
+  const memberId = await ensureUser(ORG_MEMBER_PHONE);
+  const organization = await repo.createOrganizationWithAdmin(
+    { name: ORG_NAME, nzbn: "9429043553000", createdAt: new Date() },
+    adminId,
+  );
+  await repo.addOrganizationMember({
+    orgId: organization.id,
+    userId: memberId,
+    role: "member",
+  });
+  // 授权上限（paymentLimitCents 键存在）后该组织才出现在成员的发布名义
+  // 列表里（canPublishOnBehalf，写法同 org-no-payment-method）。
+  await repo.setOrganizationMemberPaymentLimit(
+    organization.id,
+    memberId,
+    500_000,
+  );
+  // 绑付款方式（#3309：没绑页面会拦住提交）：先记 Customer 再挂 PM。
+  await repo.setOrganizationStripeCustomer(organization.id, "cus_3553");
+  expect(
+    await repo.setOrganizationPaymentMethod(organization.id, "pm_3553", null),
+  ).toBe(true);
+
+  const memberContext = await browser.newContext({
+    baseURL: PAYMENT_BASE_URL,
+  });
+  const memberPage = await memberContext.newPage();
+  await login(memberPage, ORG_MEMBER_PHONE, "/");
+  const slow = await memberContext.newPage();
+  const hydrationErrors = recordHydrationErrors(slow);
+  await slow.route("**/assets/**/*.js", async (route) => {
+    await new Promise((resolve) => setTimeout(resolve, JS_DELAY_MS));
+    await route.continue();
+  });
+  await slow.goto(NEW_JOB_PATH, { waitUntil: "commit" });
+  await expect(slow.locator('html[data-hydrated="true"]')).toHaveCount(0);
+  const dateInput = await pickedDate(slow);
+  await slow.locator('input[name="date"]').fill(dateInput);
+  await slow.locator('input[name="start"]').fill(START_INPUT);
+  await slow.locator('input[name="addressStreet"]').fill(PICKUP.street);
+  await slow.locator('input[name="addressSuburb"]').fill(PICKUP.suburb);
+  await slow.locator('input[name="addressCity"]').fill(PICKUP.city);
+  await slow.locator('input[name="addressPostcode"]').fill(PICKUP.postcode);
+  await slow
+    .getByRole("combobox", { name: "Publish as" })
+    .selectOption(organization.id);
+  await expect(slow.locator('input[name="date"]')).toHaveValue(dateInput);
+  await expect(
+    slow.getByRole("combobox", { name: "Publish as" }),
+  ).toHaveValue(organization.id);
+
+  await waitForHydration(slow);
+  await expect(slow.locator('input[name="date"]')).toHaveValue(dateInput);
+  await expect(slow.locator('input[name="start"]')).toHaveValue(START_INPUT);
+  await expect(slow.locator('input[name="addressStreet"]')).toHaveValue(
+    PICKUP.street,
+  );
+  await expect(slow.locator('input[name="addressSuburb"]')).toHaveValue(
+    PICKUP.suburb,
+  );
+  await expect(slow.locator('input[name="addressCity"]')).toHaveValue(
+    PICKUP.city,
+  );
+  await expect(slow.locator('input[name="addressPostcode"]')).toHaveValue(
+    PICKUP.postcode,
+  );
+  await expect(
+    slow.getByRole("combobox", { name: "Publish as" }),
+  ).toHaveValue(organization.id);
+  expect(hydrationErrors).toEqual([]);
+
+  // 补齐必填项提交：企业名义走离线扣款，e2e 桩回 requires_payment_method
+  // 时页面落在失败提示、不跳详情页（decided A 不断言付款状态）；Job 行在
+  // 建 PaymentIntent 之前就写入，按唯一 title 等到落库后核对。
+  const title = `Slow hydration org 3553 ${Date.now()}`;
+  await slow.locator('input[name="title"]').fill(title);
+  await slow
+    .locator('textarea[name="description"]')
+    .fill("Posted after a slow hydration on behalf of the Organization.");
+  await slow
+    .locator('select[name="categoryId"]')
+    .selectOption(NON_DELIVERY_CATEGORY);
+  await slow.locator('input[name="price"]').fill("200");
+  await slow.locator('input[name="end"]').fill("16:00");
+  await slow.getByRole("button", { name: "Confirm and pay" }).click();
+  await expect(slow.getByText("Review your job", { exact: true })).toHaveCount(1);
+  await slow.getByRole("button", { name: "Post at this price" }).click();
+  await expect
+    .poll(
+      async () => {
+        const result = await pool.query(
+          "select count(*)::int as n from jobs where title = $1",
+          [title],
+        );
+        return result.rows[0]!.n as number;
+      },
+      { timeout: 20_000 },
+    )
+    .toBe(1);
+  const { rows } = await pool.query(
+    "select id, requester_id, published_by, time_window_start from jobs where title = $1",
+    [title],
+  );
+  expect(rows).toHaveLength(1);
+  const job = rows[0]!;
+  expect(job.requester_id as string).toBe(organization.id);
+  expect(job.published_by as string).toBe(memberId);
+  expect((job.time_window_start as Date).getTime()).toBe(
+    nzLocalToUtc(dateInput, START_INPUT)?.getTime(),
+  );
+  await memberContext.close();
 });

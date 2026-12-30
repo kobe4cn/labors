@@ -10,6 +10,7 @@
 import {
   useEffect,
   useId,
+  useLayoutEffect,
   useRef,
   useState,
   type ChangeEvent,
@@ -55,6 +56,13 @@ export interface UseAddressAutocompleteOptions {
    * 回查的自动回填不是用户改动，不调它——那一下不该清错误。
    */
   onEdit?: () => void;
+  /**
+   * 慢水合读回（#3553）：水合前用户已填的四个地址字段，由发布页的
+   * preHydrationValue 从本页表单读回；undefined = 不写回（测试等无表单
+   * 场景）。初值仍走 initial（首次渲染必须与 SSR 一致），读回值在水合后
+   * 的 layout effect 里写回，见下面的实现。
+   */
+  preHydration?: AddressFieldValues;
 }
 
 /**
@@ -70,6 +78,7 @@ export function useAddressAutocomplete({
   initialLookupId,
   clearsLookupId,
   onEdit,
+  preHydration,
 }: UseAddressAutocompleteOptions) {
   const [street, setStreet] = useState(initial.street);
   const [suburb, setSuburb] = useState(initial.suburb);
@@ -107,6 +116,20 @@ export function useAddressAutocomplete({
   const resolveSnapshotRef = useRef<ResolvedAddressFields | undefined>(
     undefined,
   );
+  // 慢水合读回（#3553）：只在挂载后的第一个 layout effect 里写回一次，
+  // 首次渲染仍用 initial（与 SSR 一致，直接当受控初值会 hydration
+  // mismatch）。写回前置 skipNextSuggestRef——写回不是用户输入，street
+  // ≥3 字时不跳过的话，suggest 效应会在 300ms 后自己弹出候选下拉。不调
+  // onEdit（不 markChanged、不清错误），不动 lookupId（读回值没有候选
+  // id，服务端照旧按地址文本回查比对兜底）。
+  useLayoutEffect(() => {
+    if (preHydration === undefined) return;
+    skipNextSuggestRef.current = true;
+    setStreet(preHydration.street);
+    setSuburb(preHydration.suburb);
+    setCity(preHydration.city);
+    setPostcode(preHydration.postcode);
+  }, [preHydration]);
   // 输入 3 个以上字符（trim 后）防抖约 300ms 才查候选；更短不发请求、清空
   // 候选。setTimeout 在浏览器端组件里跑，不受多实例部署约束。
   useEffect(() => {
