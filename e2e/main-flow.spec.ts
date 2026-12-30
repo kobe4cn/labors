@@ -6683,10 +6683,12 @@ test.describe.serial("主链路", () => {
 
   // No-show 后取消（#2602，票面 Browser check；ADR 0022）：Worker 被判
   // No-show（Assignment 转 withdrawn、写 noShowAt，Job 仍 grabbed）后，
-  // 详情页照旧有「Cancel job」；确认框换成全额退款文案，Job 价格与
-  // Service Fee 各一行（ADR 0004 分开展示）。确认后 Job 变 Cancelled、
-  // 取消按钮消失，账本把 SECURED 与 FEE 都退回 Requester。没有 No-show
-  // 种子数据：把 Time Window 挪到 2 小时前，跑一轮 noShowRule 造数据。
+  // 详情页的取消入口是 No-show 卡的「Cancel and refund in full」（#3445
+  // 起唯一一枚，通用「Cancel job」随「改价或取消」卡一起隐藏）；确认框
+  // 换成全额退款文案，Job 价格与 Service Fee 各一行（ADR 0004 分开展
+  // 示）。确认后 Job 变 Cancelled、取消按钮消失，账本把 SECURED 与 FEE
+  // 都退回 Requester。没有 No-show 种子数据：把 Time Window 挪到 2 小时
+  // 前，跑一轮 noShowRule 造数据。
   test("No-show 后取消：确认框写明全额退款（Job 价格与 Service Fee 两行），取消后 Cancelled 且两笔都退（#2602）", async () => {
     const page = requesterPage!;
     const job = await publishE2eJob("requester-1", "E2E no-show cancel job");
@@ -6710,13 +6712,22 @@ test.describe.serial("主链路", () => {
     expect(judged?.noShowAt).toBeInstanceOf(Date);
     expect((await repo.getJob(job.id))?.status).toBe("grabbed");
 
-    // 1. 已判 No-show 的单：取消入口在。
+    // 1. 已判 No-show 的单：取消入口在——#3445 起是 No-show 卡的
+    //    「Cancel and refund in full」一枚（通用「Cancel job」只剩关闭
+    //    确认框里那枚，不可见）。
     await page.goto(`/requester/jobs/${job.id}`);
-    const cancelButton = page.getByRole("button", { name: "Cancel job" });
-    await expect(cancelButton).toBeVisible();
+    await expect(
+      page
+        .getByRole("button", { name: "Cancel job" })
+        .filter({ visible: true }),
+    ).toHaveCount(0);
+    const refundButton = page.getByRole("button", {
+      name: "Cancel and refund in full",
+    });
+    await expect(refundButton).toHaveCount(1);
 
     // 2. 确认框：全额退款正文，Job 价格与 Service Fee 两行退回金额。
-    await cancelButton.click();
+    await refundButton.click();
     const dialog = page.getByRole("dialog");
     await expect(dialog).toBeVisible();
     await expect(
@@ -6732,14 +6743,14 @@ test.describe.serial("主链路", () => {
     ).toContainText("NZ$6.00");
     await expect(dialog).not.toContainText("the Service Fee is not refunded");
 
-    // 3. 确认取消：标题徽章变 Cancelled，取消按钮消失。
+    // 3. 确认取消：标题徽章变 Cancelled，取消入口消失。
     await dialog.getByRole("button", { name: "Cancel job" }).click();
     await expect(
       page
         .getByRole("heading", { level: 1 })
         .getByText("Cancelled", { exact: true }),
     ).toBeVisible();
-    await expect(cancelButton).toHaveCount(0);
+    await expect(refundButton).toHaveCount(0);
 
     // 账本：SECURED、FEE 与 PAYMENT_FEE 各退一笔给 Requester，金额等于
     // 托管、服务费与支付手续费。
@@ -7052,13 +7063,14 @@ test.describe.serial("主链路", () => {
   // No-show 后重新放出（#2660，票面 Browser check；ADR 0022）：已判
   // No-show、Time Window 剩余 ≥ 宽限 + 60 分钟时，No-show 卡片里有
   // 「Re-release to other workers」次要按钮，标题旁状态签是 No-show 专用
-  // 签（不是 Worker withdrew），通用「Cancel job」换成次要样式；剩余不足
+  // 签（不是 Worker withdrew），#3445 起通用「Cancel job」随「改价或取消」
+  // 卡一起隐藏；剩余不足
   // 的单不显示按钮，强行 POST intent=reopen 被拒（409）且 Job 不变；Worker
   // 页面 POST 403。点按钮后状态签变 Waiting for a worker、卡片消失，另一个
   // Worker 在可抢列表里看到这张单并 Grab 成功。现建 Requester 与 Worker，
   // 自带登录，不依赖前面用例的登录态、不弄脏共享账号。没有 No-show 种子
   // 数据：同上，把 Time Window 挪到 2 小时前，跑一轮 noShowRule 造数据。
-  test("No-show 后重新放出：门槛满足才有按钮、No-show 状态签、取消改次要样式，放出后待抢单、另一个 Worker 能 Grab（#2660）", async ({
+  test("No-show 后重新放出：门槛满足才有按钮、No-show 状态签、取消入口唯一（#3445），放出后待抢单、另一个 Worker 能 Grab（#2660）", async ({
     browser,
   }) => {
     const requester = await repo.createUser({
@@ -7207,22 +7219,22 @@ test.describe.serial("主链路", () => {
       ).toBeVisible();
 
       // 2. 剩余足够：卡片里有按钮；状态签是 No-show 专用签，不是
-      //    Worker withdrew；通用「Cancel job」是次要样式，卡片里的
-      //    「Cancel and refund in full」仍是红色主按钮。
+      //    Worker withdrew；#3445 起通用「Cancel job」随「改价或取消」
+      //    卡隐藏（关闭的确认框 <dialog> 里那枚不进无障碍树，匹配 0），
+      //    唯一取消入口是卡片里的「Cancel and refund in full」红色主按钮。
       await page.goto(`/requester/jobs/${job.id}`);
       await expect(noShowHeading).toHaveCount(1);
       await expect(reopenButton).toHaveCount(1);
       await expect(badge.getByText("No-show", { exact: true })).toBeVisible();
       await expect(badge.getByText("Worker withdrew", { exact: true })).toHaveCount(0);
-      const genericCancel = page.getByRole("button", {
-        name: "Cancel job",
-        exact: true,
-      });
-      await expect(genericCancel).toHaveCount(1);
-      await expect(genericCancel).not.toHaveClass(/\bbg-destructive\b/);
       await expect(
-        page.getByRole("button", { name: "Cancel and refund in full" }),
-      ).toHaveClass(/\bbg-destructive\b/);
+        page.getByRole("button", { name: "Cancel job", exact: true }),
+      ).toHaveCount(0);
+      const refundButton = page.getByRole("button", {
+        name: "Cancel and refund in full",
+      });
+      await expect(refundButton).toHaveCount(1);
+      await expect(refundButton).toHaveClass(/\bbg-destructive\b/);
 
       // 3. Worker 用页面 POST 提交 intent=reopen：403，Job 不变。
       const workerPage = await workerContext.newPage();
