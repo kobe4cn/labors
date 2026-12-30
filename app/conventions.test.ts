@@ -9,13 +9,19 @@
 //    一旦加进去就会原样下发）；
 // 5) Web 入口（entry.server.tsx、root.tsx、app/routes/）不许引用调度器、
 //    不许 setInterval(（PROJECT.md「安全与部署约定」：Web 服务多实例，
-//    进程里不能起定时器，定时推进放独立调度进程 npm run scheduler，#560）。
+//    进程里不能起定时器，定时推进放独立调度进程 npm run scheduler，#560）；
+// 6) app/ 与 scripts/ 的生产代码不整表读 Assignment（#3546）：查库次数不能
+//    随全表数据量增长（#1101），改用 app/core/ports/assignment.ts 的
+//    listAssignmentsFor* 窄查询端口。
 import { readdirSync, readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
-import { relative } from "node:path";
+import { join, relative, sep } from "node:path";
 import { describe, expect, it } from "vitest";
+import { stripComments } from "./ui/raw-colors";
 
 const appDir = fileURLToPath(new URL("./", import.meta.url));
+const repoRoot = fileURLToPath(new URL("../", import.meta.url));
+const scriptsDir = new URL("../scripts/", import.meta.url);
 
 // 确实不需要同源检查的路由：按相对路径精确匹配（不做前缀匹配，免得新路由被顺带放过）。
 // 新增豁免必须在这里写明理由。
@@ -60,6 +66,27 @@ const JOB_READ_EXEMPT = new Map<string, string>([
   ],
 ]);
 
+// 允许整表读 Assignment 的文件（#3546）：键为仓库根相对路径，以 / 结尾的键
+// 按前缀匹配，其余精确匹配。新加豁免必须在这里写明理由。
+const ASSIGNMENT_FULL_SCAN_EXEMPT = new Map<string, string>([
+  [
+    "app/db/seed-demo.ts",
+    "演示种子数据：离线一次性跑的 seed 脚本（不在请求路径上），要按「已有演示数据的现状」补齐关联记录，数据量只有演示规模",
+  ],
+  [
+    "app/core/ports/assignment.ts",
+    "端口声明本身：listAssignments() 的方法签名就声明在这里，整表读的入口收敛在端口文件里才看得到全貌",
+  ],
+  [
+    "app/db/postgres-repository.ts",
+    "listAssignments 的 PostgreSQL 实现：窄查询（listAssignmentsFor*）也在这一个文件落地，实现文件里必然出现方法名",
+  ],
+  [
+    "app/core/fakes/",
+    "InMemory 替身只给测试用（由 app/no-fakes-in-production.test.ts 守住），内存数组整表读没有查库代价",
+  ],
+]);
+
 const ACTION_EXPORT =
   /^\s*export\s+(?:async\s+)?function\s+action\b|^\s*export\s+const\s+action\b/;
 // 只认带 process.env. 前缀或方括号取值的写法；注释里光写 NODE_ENV= 不算。
@@ -94,6 +121,68 @@ function listSourceFiles(subdir: string): string[] {
 
 function readLines(file: string): string[] {
   return readFileSync(file, "utf8").split("\n");
+}
+
+// 整表读 Assignment 的调用（#3546）：只认调用写法。listAssignmentsForWorker(
+// 这类窄查询名匹配不到（方法名后面跟的是字母不是括号）；
+// shared.ts / disputes.ts 注释里的文字提及由去注释挡掉。
+const ASSIGNMENT_FULL_SCAN = /\blistAssignments\s*\(/;
+
+// 守卫范围照 app/no-fakes-in-production.test.ts 的 isGuarded：排除
+// *-contract.ts（契约测试共享给各实现，repository-contract 里的
+// listAssignments( 是测试辅助的调用）和 app/test/**（测试辅助）。
+// fakes 不在这里排除——它是本约定的豁免名单条目，走
+// ASSIGNMENT_FULL_SCAN_EXEMPT 的前缀匹配，豁免路径下的违规照样要挡。
+function isFullScanGuarded(relPath: string): boolean {
+  if (/-contract\.ts$/.test(relPath)) return false;
+  if (relPath.startsWith("app/test/")) return false;
+  return true;
+}
+
+// 豁免名单命中：键以 / 结尾的按前缀匹配，其余精确匹配。
+function isFullScanExempt(relPath: string): boolean {
+  for (const key of ASSIGNMENT_FULL_SCAN_EXEMPT.keys()) {
+    if (key.endsWith("/") ? relPath.startsWith(key) : relPath === key) return true;
+  }
+  return false;
+}
+
+// 递归列出目录下的 .ts/.tsx/.mts/.cts/.js/.jsx/.mjs/.cjs（排除 *.test.* /
+// *.spec.*），返回仓库根相对、/ 分隔的路径。扩展名规则照
+// app/no-fakes-in-production.test.ts：scripts/ 下有 .mjs 脚本（change-tier.mjs）。
+function listSourceFilesUnder(dir: URL): string[] {
+  return readdirSync(dir, { encoding: "utf8", recursive: true })
+    .filter((entry) => /\.[cm]?[jt]sx?$/.test(entry) && !/\.(test|spec)\./.test(entry))
+    .map((entry) => relative(repoRoot, fileURLToPath(new URL(entry, dir))).split(sep).join("/"));
+}
+
+// 整表读守卫要扫的文件：app/ 与 scripts/ 的非测试源码（appDir 传目录 URL）。
+function listFullScanFiles(): Array<{ path: string; source: string }> {
+  return [...listSourceFilesUnder(new URL("./", import.meta.url)), ...listSourceFilesUnder(scriptsDir)]
+    .filter(isFullScanGuarded)
+    .map((relPath) => ({ path: relPath, source: readFileSync(join(repoRoot, relPath), "utf8") }));
+}
+
+// 生产代码整表读 Assignment 的扫描（#3546）：入参是仓库根相对路径与源码全文，
+// 返回违规条目。先去注释再逐行匹配——stripComments 保留换行，行号不错位
+// （app/core/ports/assignment.ts 的块注释里就提到 listAssignments()）。
+// 命中豁免名单的文件整份跳过。
+function findAssignmentFullScans(relPath: string, source: string): string[] {
+  if (isFullScanExempt(relPath)) return [];
+  const violations: string[] = [];
+  stripComments(source)
+    .split("\n")
+    .forEach((line, index) => {
+      if (ASSIGNMENT_FULL_SCAN.test(line)) {
+        violations.push(
+          `${relPath}:${index + 1} — ${line.trim()}` +
+            `。整表读 Assignment 的查库次数随全平台 Assignment 数量增长（#1101），` +
+            `改用按状态 / 按工人的窄查询（app/core/ports/assignment.ts 的 listAssignmentsFor* 端口）。` +
+            `确实必须整表读的，加进本测试的 ASSIGNMENT_FULL_SCAN_EXEMPT 并注明理由。`,
+        );
+      }
+    });
+  return violations;
 }
 
 // 在代码里找对象字面量中以 job / jobs 为键整体塞进 Job 的写法，返回命中片段。
@@ -251,5 +340,78 @@ describe("代码约定：PROJECT.md「安全与部署约定」", () => {
     ["function loader() {\n  return { rows: f(g(id), jobs) };\n}", false],
   ])("整体展开 Job 的简写检测：%j → 违规 %s", (code, violates) => {
     expect(findJobShorthand(code) !== undefined).toBe(violates);
+  });
+});
+
+describe("代码约定：生产代码不整表读 Assignment（#3546）", () => {
+  it("app/ 与 scripts/ 的非测试源码不得出现 listAssignments(（豁免名单外）", () => {
+    const files = listFullScanFiles();
+    // 防扫描空过：真的扫到了文件，覆盖 scripts/；豁免名单里的文件都在扫描
+    // 范围内（豁免是名单放行，不是没扫到）；契约测试辅助与 app/test/ 不在范围内。
+    expect(files.length).toBeGreaterThan(0);
+    expect(files.some((file) => file.path.startsWith("scripts/"))).toBe(true);
+    const paths = files.map((file) => file.path);
+    for (const key of ASSIGNMENT_FULL_SCAN_EXEMPT.keys()) {
+      if (key.endsWith("/")) {
+        expect(paths.some((p) => p.startsWith(key)), key).toBe(true);
+      } else {
+        expect(paths, key).toContain(key);
+      }
+    }
+    expect(paths).not.toContain("app/core/repository-contract.ts");
+    expect(paths.some((p) => p.startsWith("app/test/"))).toBe(false);
+    expect(files.flatMap(({ path, source }) => findAssignmentFullScans(path, source))).toEqual([]);
+  });
+
+  it.each([
+    {
+      label: "豁免名单外的调用 → 违规，条目含路径行号与原文",
+      path: "app/routes/demo.tsx",
+      source: "const rows = await repo.listAssignments();",
+      expected: [
+        "app/routes/demo.tsx:1 — const rows = await repo.listAssignments();" +
+          "。整表读 Assignment 的查库次数随全平台 Assignment 数量增长（#1101），" +
+          "改用按状态 / 按工人的窄查询（app/core/ports/assignment.ts 的 listAssignmentsFor* 端口）。" +
+          "确实必须整表读的，加进本测试的 ASSIGNMENT_FULL_SCAN_EXEMPT 并注明理由。",
+      ],
+    },
+    {
+      label: "行号按源码行算，缩进在条目里去掉",
+      path: "app/core/marketplace/other.ts",
+      source: "async function load() {\n  const rows =\n    await repo.listAssignments();\n}",
+      expected: [
+        "app/core/marketplace/other.ts:3 — await repo.listAssignments();" +
+          "。整表读 Assignment 的查库次数随全平台 Assignment 数量增长（#1101），" +
+          "改用按状态 / 按工人的窄查询（app/core/ports/assignment.ts 的 listAssignmentsFor* 端口）。" +
+          "确实必须整表读的，加进本测试的 ASSIGNMENT_FULL_SCAN_EXEMPT 并注明理由。",
+      ],
+    },
+    {
+      label: "只在注释里出现（行注释与块注释）→ 不算",
+      path: "app/routes/demo.tsx",
+      source:
+        "// 以前走 listAssignments() 全表扫\n/* listAssignments() 全表扫 */\nconst rows = 1;",
+      expected: [],
+    },
+    {
+      label: "listAssignmentsForWorker(（窄查询）→ 不算",
+      path: "app/routes/demo.tsx",
+      source: "const rows = await repo.listAssignmentsForWorker(workerId);",
+      expected: [],
+    },
+    {
+      label: "豁免精确路径（app/db/seed-demo.ts）→ 不算",
+      path: "app/db/seed-demo.ts",
+      source: 'const assigned = (await repo.listAssignments()).some((a) => a.status === "grabbed");',
+      expected: [],
+    },
+    {
+      label: "豁免前缀路径（app/core/fakes/ 子目录）→ 不算",
+      path: "app/core/fakes/repository/assignment.ts",
+      source: "async listAssignments(): Promise<Assignment[]> {\n    return this.assignments;\n}",
+      expected: [],
+    },
+  ])("整表读扫描：$label", ({ path, source, expected }) => {
+    expect(findAssignmentFullScans(path, source)).toEqual(expected);
   });
 });
