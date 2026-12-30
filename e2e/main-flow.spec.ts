@@ -28854,8 +28854,8 @@ test.describe.serial("主链路", () => {
 
     // 11. #3516：确认（Recovery 记入原 Worker 名下）后，原 Worker 恰好收到
     //     一条 warrantyRecoveryRecorded，参数只有 id、没有金额；返修 Worker
-    //     和 Requester 都不收这条。另派、提交时不发（库里这条的创建时间不早
-    //     于 Claim 关闭）。原 Worker 登录（新 context）打开通知页：iPhone 15
+    //     和 Requester 都不收这条（另派、提交时不发由 warranty-claim.test.ts
+    //     的 #3516 用例锁住）。原 Worker 登录（新 context）打开通知页：iPhone 15
     //     视口下中英文各看到这条、正文不含 "$"；点它进原 Assignment 页。
     const recoveryRows = (
       await pool.query<{ user_id: string; params: Record<string, unknown> }>(
