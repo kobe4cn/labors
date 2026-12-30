@@ -131,8 +131,11 @@ const PENDING: LoaderData = {
   verdict: { status: "pending", kind: null, amount: null },
 };
 
-/** 待裁页面 + 指定的 actionData（formStateOf 的输入形状）。 */
-function renderPageWithActionData(actionData: unknown): string {
+/** 待裁页面 + 指定的 actionData（formStateOf 的输入形状），loader 数据可改（zh-CN 用例改 lang）。 */
+function renderPageWithActionData(
+  actionData: unknown,
+  overrides: Partial<LoaderData> = {},
+): string {
   const Stub = createRoutesStub([
     {
       id: "routes/operator.disputes.warranty.$claimId",
@@ -145,7 +148,10 @@ function renderPageWithActionData(actionData: unknown): string {
       initialEntries={["/operator/disputes/warranty/c-1"]}
       hydrationData={{
         loaderData: {
-          "routes/operator.disputes.warranty.$claimId": PENDING,
+          "routes/operator.disputes.warranty.$claimId": {
+            ...PENDING,
+            ...overrides,
+          },
         },
         actionData: {
           "routes/operator.disputes.warranty.$claimId": actionData,
@@ -291,6 +297,34 @@ describe("退回重填按钮的忙碌态", () => {
   });
 });
 
+/**
+ * 控件 aria-describedby 指向的错误段文字（读屏软件念的就是它）：找
+ * name 的控件，取 -error 结尾的那一段。控件或错误元素找不到直接失败
+ *（按字段错误元素断言完整文案，不在整页标记里搜字——别处碰巧出现同样
+ * 的词时漏渲染也不会变红，#1101）。
+ */
+function fieldErrorOf(html: string, inputName: string): string {
+  const tag = [...html.matchAll(/<input([^>]*)>/g)]
+    .map((match) => match[1])
+    .find((candidate) => candidate.match(/\sname="([^"]*)"/)?.[1] === inputName);
+  if (tag === undefined) {
+    throw new Error(`没有 name="${inputName}" 的控件`);
+  }
+  const errorId = (tag.match(/aria-describedby="([^"]*)"/)?.[1] ?? "")
+    .split(/\s+/)
+    .find((id) => id.endsWith("-error"));
+  if (errorId === undefined) {
+    throw new Error(`name="${inputName}" 的控件没有挂错误段`);
+  }
+  const fragment = html.match(
+    new RegExp(`<p[^>]*\\sid="${errorId}"[^>]*>([\\s\\S]*?)</p>`),
+  )?.[1];
+  if (fragment === undefined) {
+    throw new Error(`没有 id="${errorId}" 的错误元素`);
+  }
+  return fragment.replace(/<[^>]+>/g, "");
+}
+
 // 金额超额报错带剩余额度（#3320）：提交超过剩余 Guarantee 额度且 core
 // 带出 remainingCents 时，金额字段下显示带具体金额的超额报错（与确认
 // 失败的 overCap 提示一致）；core 没带（0 / 负数等格式错误）仍用通用文案。
@@ -308,22 +342,39 @@ describe("金额超额报错带剩余额度", () => {
     });
 
     expect(formCount(html)).toBe(1);
-    expect(html).toContain(
+    expect(fieldErrorOf(html, "amount")).toBe(
       "The refund amount exceeds the remaining Guarantee allowance of NZ$90.00 for this job. Enter a smaller amount and submit again.",
     );
-    expect(html).not.toContain("Enter a refund amount above NZ$0");
     // 已填金额照常回显
     expect(html).toContain('value="90.01"');
   });
 
-  it("actionData 不带 remainingCents（0 / 负数等格式错误）：仍用通用文案", () => {
+  it("actionData 不带 remainingCents（0 / 负数等格式错误）：金额字段仍用通用文案", () => {
     const html = renderPageWithActionData({
       error: "amount",
       echo: { kind: "refund", amount: "0" },
     });
 
     expect(formCount(html)).toBe(1);
-    expect(html).toContain("Enter a refund amount above NZ$0");
-    expect(html).not.toContain("exceeds the remaining Guarantee allowance");
+    expect(fieldErrorOf(html, "amount")).toBe(
+      "Enter a refund amount above NZ$0 and no more than the remaining Guarantee allowance for this job (refunds already paid and repair fees are deducted).",
+    );
+  });
+
+  it("zh-CN：金额字段错误整句走字典（#3447）", () => {
+    const html = renderPageWithActionData(
+      {
+        error: "amount",
+        echo: { kind: "refund", amount: "90.01" },
+        remainingCents: 9_000,
+      },
+      { lang: "zh-CN" },
+    );
+
+    expect(formCount(html)).toBe(1);
+    expect(fieldErrorOf(html, "amount")).toBe(
+      "退款金额超过本单剩余 Guarantee 额度 NZ$90.00，请改小后重新提交。",
+    );
+    expect(html).toContain('value="90.01"');
   });
 });

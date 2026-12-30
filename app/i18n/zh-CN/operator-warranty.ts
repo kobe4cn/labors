@@ -90,6 +90,11 @@ const zhCN: Record<keyof typeof enOperatorWarranty, string> = {
     "该工人当前被禁用，不能另派。",
   "operator.warranty.form.error.fee":
     "请输入大于 NZ$0、且不超过本单剩余可用额度的返修费。",
+  // 另派因返修费超过本单剩余 Guarantee 额度被拒（#3447）：{amount} 是
+  // store 超额分支带出的剩余额度，由代码 split/join 填充 —— t() 不支持
+  // 插值。口径同 dispute.verdict.form.error.amountOverCap。
+  "operator.warranty.form.error.feeOverCap":
+    "返修费超过本单剩余 Guarantee 额度 {amount}，请改小后重新提交。",
   "operator.warranty.form.error.conflict":
     "这张返修申请的状态已经变化，请刷新页面查看最新状态。",
   // 同一单上另一张进行中的 Claim 挡住另派（#1698）：替代另派表单显示，
