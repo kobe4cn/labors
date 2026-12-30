@@ -6,6 +6,8 @@ import { IN_PROGRESS_STATUSES, windowsOverlap } from "../../grab-limits";
 import { GrabRejectedError } from "../../marketplace/assignments";
 import { currentAssignmentForJob } from "../../marketplace/shared";
 import { isPlausibleId, isPlausibleUserId } from "../../ids";
+import { beforePhotoRefsOf } from "../../before-photos";
+import { isValidPhotoRef } from "../../../photos/photo-ref";
 import { isRatingSide } from "../../rating";
 import {
   assertOperatorJobsPageQuery,
@@ -502,6 +504,26 @@ export class InMemoryAssignmentStore extends InMemoryJobStore implements Assignm
 
   async listAssignments(): Promise<Assignment[]> {
     return this.assignments.map(copyAssignment);
+  }
+
+  async findAssignmentByPhotoRef(
+    ref: string,
+  ): Promise<Assignment | undefined> {
+    // ref 形状不合法不扫描（#3543）：与调用方（photos 路由）同一份
+    // isValidPhotoRef 守卫，端口再挡一道。
+    if (!isValidPhotoRef(ref)) return undefined;
+    // this.assignments 本就按写入顺序（即 PG 的 seq）排列，.find 取
+    // 第一条命中等价「多条命中取 seq 最小」。
+    return this.assignments.find(
+      (a) =>
+        beforePhotoRefsOf(a).includes(ref) ||
+        a.evidence?.photoRefs.includes(ref) === true ||
+        a.rejections.some(
+          (r) =>
+            r.photoRefs.includes(ref) ||
+            r.evidencePhotoRefs?.includes(ref) === true,
+        ),
+    );
   }
 
   async listAssignmentsForWorker(workerId: string): Promise<Assignment[]> {
