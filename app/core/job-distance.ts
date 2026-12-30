@@ -32,11 +32,15 @@ export interface JobDistances {
  * 算一张 Job 的两个距离。各键独立：自己那两个 suburb 都查得到中心点
  * 才写键（任一查不到就不写，宁可少展示，ADR 0009 不降级到城市中心
  * 点）；非送货单不写 pickupToDropoffKm。调用方在 jobViewFor 裁剪前
- * 调（拿到的是完整 Job），只把数字带出。
+ * 调（拿到的是完整 Job），只把数字带出。入参只要求地址四字段和
+ * categoryId（#3365）：抢单列表在只读快照事务里对窄列候选
+ *（OpenJobCandidate）逐张算，完整 Job 结构兼容。
  */
 export function jobDistancesKm(
   profile: WorkerProfile | undefined,
-  job: Job,
+  job: Pick<Job, "addressSuburb" | "addressCity" | "dropoffSuburb" | "dropoffCity"> & {
+    category?: { categoryId: string };
+  },
 ): JobDistances {
   const result: JobDistances = {};
   const pickupCenter = lookupSuburb(job.addressSuburb, job.addressCity);
