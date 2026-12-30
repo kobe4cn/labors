@@ -488,6 +488,29 @@ export interface AssignmentRepository {
     workerIds: readonly string[],
   ): Promise<Assignment[]>;
   /**
+   * 后台到期规则的窄查询（#3540，#3541 接入）：status 在 statuses 里、
+   * 或 id 在 ids 里的行，一条 SQL、seq 升序（写入顺序）。ids 命中的行
+   * 不受状态限制——任何状态的行都可能因 ids 返回；OR 两侧同时命中的
+   * 行只出现一次。statuses 与 ids 都为空不查库、返回 []，形状不合法的
+   * id 忽略。规则跑在 exclusive("advance") 的环境事务里，实现只发这条
+   * SELECT，内部不再起事务或加锁。
+   */
+  listAssignmentsByStatusOrIds(
+    statuses: readonly AssignmentStatus[],
+    ids: readonly string[],
+  ): Promise<Assignment[]>;
+  /**
+   * 定位保留清理的窄查询（#3540，#3542 接入）：已验收（acceptedAt 有
+   * 值）且不晚于 acceptedBefore、或 id 在 ids 里的行，一条 SQL、seq 升
+   * 序。ids 命中的行不受 acceptedBefore 限制；OR 两侧同时命中的行只
+   * 出现一次。acceptedBefore 与 ids 都为空（undefined / []）不查库、
+   * 返回 []，形状不合法的 id 忽略。
+   */
+  listAssignmentsAcceptedBeforeOrIds(
+    acceptedBefore: Date | undefined,
+    ids: readonly string[],
+  ): Promise<Assignment[]>;
+  /**
    * 运营 Job 列表页（STR-015，#3086）：按筛选分页取 Job，一次带回这
    * 一页 Job 的全部 Assignment（含 abandonedAt 有值的放弃行——#3087
    * 的路由要用 currentAssignmentForRow 重算 hasWorker，少了行会算错）

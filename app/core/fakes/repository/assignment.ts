@@ -16,6 +16,7 @@ import {
 import type {
   Assignment,
   AssignmentPrecondition,
+  AssignmentStatus,
   AssignmentRepository,
   DistanceBand,
   GeoFix,
@@ -561,6 +562,43 @@ export class InMemoryAssignmentStore extends InMemoryJobStore implements Assignm
     if (wanted.size === 0) return [];
     return this.assignments
       .filter((a) => wanted.has(a.workerId))
+      .map(copyAssignment);
+  }
+
+  async listAssignmentsByStatusOrIds(
+    statuses: readonly AssignmentStatus[],
+    ids: readonly string[],
+  ): Promise<Assignment[]> {
+    // 窄查询（#3540）：id 命中的行不受状态限制（任何状态都返回），OR
+    // 两侧同时命中的行只出现一次；this.assignments 本就按写入顺序（即
+    // PG 的 seq）排列。两个集合都为空不遍历；形状非法的 id 忽略、Set
+    // 顺带去重（同 listAssignmentsForJobs 的口径）。
+    const wantedStatuses = new Set(statuses);
+    const wantedIds = new Set(ids.filter(isPlausibleId));
+    if (wantedStatuses.size === 0 && wantedIds.size === 0) return [];
+    return this.assignments
+      .filter((a) => wantedStatuses.has(a.status) || wantedIds.has(a.id))
+      .map(copyAssignment);
+  }
+
+  async listAssignmentsAcceptedBeforeOrIds(
+    acceptedBefore: Date | undefined,
+    ids: readonly string[],
+  ): Promise<Assignment[]> {
+    // 窄查询（#3540）：id 命中的行不受 acceptedBefore 限制；时间一侧
+    // 只收已验收（acceptedAt 有值）且不晚于 acceptedBefore 的行。两个
+    // 条件都为空不遍历；形状非法的 id 忽略、Set 顺带去重。
+    const wantedIds = new Set(ids.filter(isPlausibleId));
+    if (acceptedBefore === undefined && wantedIds.size === 0) return [];
+    return this.assignments
+      .filter((a) => {
+        if (wantedIds.has(a.id)) return true;
+        return (
+          acceptedBefore !== undefined &&
+          a.acceptedAt !== undefined &&
+          a.acceptedAt <= acceptedBefore
+        );
+      })
       .map(copyAssignment);
   }
 
