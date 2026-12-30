@@ -463,6 +463,14 @@ type DetailActionData =
   // 取消确认时阶段 / 价格已变的 409（#784 审查、#3200）：reason 区分
   // 落败原因，价格变化用专用文案（#3324）。
   | { conflict: true; intent: "cancelStale"; reason: "phase" | "price" }
+  // 改价撞上并发改动的 409（#3435）：reason 区分价格 / 阶段，price 带
+  // 服务端重读的当前价（分），文案带按语言格式化的金额。
+  | {
+      conflict: true;
+      intent: "changePrice";
+      reason: "phase" | "price";
+      currentPrice?: number;
+    }
   | {
       conflict: true;
       intent: "approveVariation" | "rejectVariation";
@@ -570,6 +578,48 @@ function alertTexts(html: string): string[] {
   return [
     ...html.matchAll(/<p[^>]*role="alert"[^>]*>([^<]*)<\/p>/g),
   ].map((m) => m[1].replaceAll("&#x27;", "'").replaceAll("&amp;", "&"));
+}
+
+/** 「改价或取消」卡（manage.title 那段 Card）：#3435 起改价 / 取消的
+ *  409 提示要落在卡片内；卡片不渲染时 undefined（回落到页面底部）。 */
+function manageCardOf(html: string, title: string): string | undefined {
+  return cardContents(html).find((card) => card.includes(title));
+}
+
+/** 含 title 的那张卡里、marker（提示文案里不含撇号的片段）所在位置的
+ *  div 嵌套深度：> 0 说明 alert 在卡的开标签之内；落在卡之后（页面
+ *  底部回退）则是 0。不能只看切段 toContain——cardContents 的最后一段
+ *  会把最后一张卡之后的外溢内容（页面底部的回退 alert）也算进去。
+ *  marker 要选不含撇号的片段：HTML 里撇号被转义成 &#x27;。 */
+function alertDepthInCardOf(
+  html: string,
+  title: string,
+  marker: string,
+): number {
+  let cardStart = -1;
+  for (
+    let i = html.indexOf('<div class="bg-card');
+    i !== -1;
+    i = html.indexOf('<div class="bg-card', i + 1)
+  ) {
+    const nextCard = html.indexOf('<div class="bg-card', i + 1);
+    const segment = html.slice(i, nextCard === -1 ? html.length : nextCard);
+    if (segment.includes(title)) {
+      cardStart = i;
+      break;
+    }
+  }
+  if (cardStart === -1) {
+    return -1;
+  }
+  const markerIdx = html.indexOf(marker, cardStart);
+  if (markerIdx === -1) {
+    return -1;
+  }
+  const between = html.slice(cardStart, markerIdx);
+  const opens = (between.match(/<div\b/g) ?? []).length;
+  const closes = (between.match(/<\/div>/g) ?? []).length;
+  return opens - closes;
 }
 
 /** 把 HTML 按 Card 开标签切段（app/ui/card.tsx 的 class 固定以
@@ -3810,32 +3860,40 @@ describe("/requester/jobs/:jobId 渲染：改价 / 取消（#394，en）", () =>
       reason: "price" as const,
       lang: "en" as Lang,
       text: "The price has changed, so the cancellation amounts may be different. Check the updated amounts and confirm again.",
+      marker: "so the cancellation amounts may be different",
       other: "The job's status or price has changed since you opened this page",
+      title: "Change price or cancel",
     },
     {
       label: "zh-CN",
       reason: "price" as const,
       lang: "zh-CN" as Lang,
       text: "价格已变化，取消的金额可能不同。请查看更新后的金额再确认。",
+      marker: "取消的金额可能不同",
       other: "打开页面后工单的状态或价格有变化",
+      title: "改价或取消",
     },
     {
       label: "en",
       reason: "phase" as const,
       lang: "en" as Lang,
       text: "The job's status or price has changed since you opened this page, so the amounts may be different. Check the updated amounts and confirm again.",
+      marker: "since you opened this page",
       other: "The price has changed, so the cancellation amounts",
+      title: "Change price or cancel",
     },
     {
       label: "zh-CN",
       reason: "phase" as const,
       lang: "zh-CN" as Lang,
       text: "打开页面后工单的状态或价格有变化，取消的金额可能不同。请查看更新后的金额再确认。",
+      marker: "打开页面后工单的状态或价格有变化",
       other: "价格已变化",
+      title: "改价或取消",
     },
   ])(
     "取消落败 reason=$reason（$label）：alert 用价格专用 / 原 stale 文案",
-    ({ reason, lang, text, other }) => {
+    ({ reason, lang, text, marker, other, title }) => {
       const html = renderDetail(DETAIL, lang, {
         conflict: true,
         intent: "cancelStale",
@@ -3846,8 +3904,96 @@ describe("/requester/jobs/:jobId 渲染：改价 / 取消（#394，en）", () =>
       expect(alertTexts(html)).toContain(text);
       expect(alertTexts(html)).toHaveLength(1);
       expect(alertTexts(html)[0]).not.toContain(other);
+      // #3435：卡片正在渲染（DETAIL 是 open），提示放进「改价或取消」
+      // 卡片内、按钮附近（嵌套深度 > 0），不再落在页面底部。
+      expect(alertDepthInCardOf(html, title, marker)).toBeGreaterThan(0);
     },
   );
+
+  // 改价落败的 409（#3435）：reason=price 用价格专用文案（含服务端重读
+  // 的当前价），reason=phase 仍是原 editConflict 文案；en / zh 各一，
+  // 提示都在「改价或取消」卡片内、整页恰好一条。
+  it.each([
+    {
+      label: "en",
+      reason: "price" as const,
+      lang: "en" as Lang,
+      text: "The price was just changed to NZ$120.00. Please check it before changing again.",
+      marker: "was just changed to NZ$120.00",
+      other: "This job&#x27;s status has changed",
+      title: "Change price or cancel",
+    },
+    {
+      label: "zh-CN",
+      reason: "price" as const,
+      lang: "zh-CN" as Lang,
+      text: "价格刚刚被改为 NZ$120.00，请确认后再改价",
+      marker: "价格刚刚被改为",
+      other: "这一单的状态已变化",
+      title: "改价或取消",
+    },
+    {
+      label: "en",
+      reason: "phase" as const,
+      lang: "en" as Lang,
+      text: "This job's status has changed, so it can't be changed or cancelled here. Refresh to see the latest status.",
+      marker: "Refresh to see the latest status",
+      other: "was just changed to NZ$120.00",
+      title: "Change price or cancel",
+    },
+    {
+      label: "zh-CN",
+      reason: "phase" as const,
+      lang: "zh-CN" as Lang,
+      text: "这一单的状态已变化，无法在这里改价或取消，刷新后查看最新状态。",
+      marker: "这一单的状态已变化",
+      other: "价格刚刚被改为",
+      title: "改价或取消",
+    },
+  ])(
+    "改价落败 reason=$reason（$label）：alert 用价格专用 / 原 editConflict 文案",
+    ({ reason, lang, text, marker, other, title }) => {
+      const html = renderDetail(DETAIL, lang, {
+        conflict: true,
+        intent: "changePrice",
+        reason,
+        currentPrice: reason === "price" ? 12000 : undefined,
+      });
+
+      // 整页恰好一条 alert，且文案对（价格专用含金额 / 通用 editConflict
+      // 不含金额）。
+      expect(alertTexts(html)).toContain(text);
+      expect(alertTexts(html)).toHaveLength(1);
+      expect(alertTexts(html)[0]).not.toContain(other);
+      // 提示在「改价或取消」卡片内（#3435，嵌套深度 > 0），页面底部不再
+      // 重复同一条。
+      expect(alertDepthInCardOf(html, title, marker)).toBeGreaterThan(0);
+    },
+  );
+
+  // 卡片不渲染（已取消，canEdit / canCancel 都是 false）时回落到卡片外
+  // （#3435）：409 重读后阶段已被推进，文案仍要能看到。
+  it("卡片不渲染（已取消）：改价落败的提示回落到卡片外，整页仍恰好一条", () => {
+    const html = renderDetail(
+      { ...DETAIL, status: "cancelled", canEdit: false, canCancel: false },
+      "en",
+      {
+        conflict: true,
+        intent: "changePrice",
+        reason: "price",
+        currentPrice: 12000,
+      },
+    );
+
+    expect(alertTexts(html)).toHaveLength(1);
+    expect(alertTexts(html)[0]).toContain(
+      "The price was just changed to NZ$120.00",
+    );
+    // 卡没了，提示的嵌套深度是 -1（找不到「改价或取消」卡）。
+    expect(
+      alertDepthInCardOf(html, "Change price or cancel", "was just changed to"),
+    ).toBe(-1);
+  });
 
   it("改价的 400（priceUnchanged，输入未变）：字段错误回显", () => {
     const html = renderDetail(DETAIL, "en", {
