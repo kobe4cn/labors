@@ -264,6 +264,20 @@ export interface LedgerRepository {
   appendLedgerEntry(entry: NewLedgerEntry): Promise<LedgerEntry>;
   listLedgerEntries(): Promise<LedgerEntry[]>;
   /**
+   * 按单读分录（#3572）：jobId 匹配的全部条目，按 seq 升序（= 写入
+   * 顺序）；不带 jobId 的分录不在其中，别的 Job 的分录不混进来。调用
+   * 方不再整表读后自行过滤（#1101：查询次数不随全表分录数增长）。
+   */
+  listLedgerEntriesForJob(jobId: string): Promise<LedgerEntry[]>;
+  /**
+   * 按多张单批量读分录（#3572）：jobId 在 jobIds 里的全部条目，按 seq
+   * 升序（= 写入顺序）；不带 jobId 的分录不在其中。形状非法的 id 忽略、
+   * 空集合（或全部非法）返回 [] 且不查库。
+   */
+  listLedgerEntriesForJobs(
+    jobIds: readonly string[],
+  ): Promise<LedgerEntry[]>;
+  /**
    * 已处理完的退款分录 id 集合：gateway_refunds、
    * gateway_refund_shortfalls 两张表出现过的 id，并上 gateway_refund_parts
    * 合计已到分录金额的分录（#2088）——拆分路径只写 parts，合计满额即

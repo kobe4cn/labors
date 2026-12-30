@@ -59,12 +59,12 @@ export async function loader({ request, params }: Route.LoaderArgs) {
   }
   const repo = getServerRepository();
   // 查询次数固定（不随分录数增长，#1101 说的是查询条数不是行数）：账本
-  // 一次全表、网关退款两路按 Job 各一次、网关事件一次全表、线下转账
-  // 登记按 Job 一次（#3058，查询次数不随全平台登记条数增长）、Top-up
-  // 按 Job 一次（#3499 识别补付行）。
+  // 按 Job 一次（#3572，不再整表读取）、网关退款两路按 Job 各一次、
+  // 网关事件一次全表、线下转账登记按 Job 一次（#3058，查询次数不随全
+  // 平台登记条数增长）、Top-up 按 Job 一次（#3499 识别补付行）。
   const [entries, outcomes, parts, events, offlineTransfers, topUps] =
     await Promise.all([
-      repo.listLedgerEntries(),
+      repo.listLedgerEntriesForJob(params.jobId),
       repo.listGatewayRefundOutcomes([params.jobId]),
       repo.listGatewayRefundParts([params.jobId]),
       repo.listGatewayRefundEvents(),

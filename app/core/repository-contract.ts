@@ -10264,6 +10264,150 @@ export function repositoryContract(
       expect(await repo.listLedgerEntries()).toEqual([withJob, withoutJob]);
     });
 
+    // #3572：按单读分录，语义与「整表读后按 e.jobId 过滤」逐条一致——
+    // 按 seq 升序（= 插入顺序）、不带 jobId 的分录不返回、别的 Job 的
+    // 分录不混进来。分录交错写入，锁「按 seq 排」而不是「按 Job 分块」。
+    it("listLedgerEntriesForJob / listLedgerEntriesForJobs 只返回这些 Job 的分录：seq 升序、无 jobId 与别的 Job 的分录不出现（#3572）", async () => {
+      const job1Charge = await repo.appendLedgerEntry({
+        at: PUBLISHED_AT,
+        from: "REQUESTER:requester-1",
+        to: "SECURED:job-1",
+        amount: 10_000,
+        jobId: "job-1",
+        memo: "charge for job-1",
+      } satisfies NewLedgerEntry);
+      const job2Charge = await repo.appendLedgerEntry({
+        at: new Date(PUBLISHED_AT.getTime() + 1_000),
+        from: "REQUESTER:requester-1",
+        to: "SECURED:job-2",
+        amount: 20_000,
+        jobId: "job-2",
+        memo: "charge for job-2",
+      } satisfies NewLedgerEntry);
+      const job1Acceptance = await repo.appendLedgerEntry({
+        at: new Date(PUBLISHED_AT.getTime() + 2_000),
+        from: "SECURED:job-1",
+        to: "PAYABLE:worker-1",
+        amount: 10_000,
+        jobId: "job-1",
+        memo: "acceptance transfer for job-1",
+      } satisfies NewLedgerEntry);
+      // 无 jobId 的分录（Service Fee 一类）：哪个 Job 的按单读都不返回。
+      await repo.appendLedgerEntry({
+        at: new Date(PUBLISHED_AT.getTime() + 3_000),
+        from: "SECURED:job-2",
+        to: "FEE",
+        amount: 2_000,
+        memo: "service fee without job",
+      } satisfies NewLedgerEntry);
+      const job2Refund = await repo.appendLedgerEntry({
+        at: new Date(PUBLISHED_AT.getTime() + 4_000),
+        from: "SECURED:job-2",
+        to: "REQUESTER:requester-1",
+        amount: 5_000,
+        jobId: "job-2",
+        memo: "refund for job-2",
+      } satisfies NewLedgerEntry);
+
+      // 前置：五条都写进去了（过滤不是因为不存在）。
+      const all = await repo.listLedgerEntries();
+      expect(all).toHaveLength(5);
+
+      // 与「整表读后按 jobId 过滤」完全一致（含顺序）。
+      expect(await repo.listLedgerEntriesForJob("job-1")).toEqual(
+        all.filter((e) => e.jobId === "job-1"),
+      );
+      expect(
+        (await repo.listLedgerEntriesForJob("job-2")).map((e) => e.id),
+      ).toEqual([job2Charge.id, job2Refund.id]);
+      expect(
+        (await repo.listLedgerEntriesForJobs(["job-1", "job-2"])).map(
+          (e) => e.id,
+        ),
+      ).toEqual([
+        job1Charge.id,
+        job2Charge.id,
+        job1Acceptance.id,
+        job2Refund.id,
+      ]);
+      expect(await repo.listLedgerEntriesForJobs(["job-1", "job-2"])).toEqual(
+        all.filter((e) => e.jobId === "job-1" || e.jobId === "job-2"),
+      );
+      // 形状合法但不存在的 Job：返回 []（不要求是 UUID）。
+      expect(await repo.listLedgerEntriesForJob("job-9")).toEqual([]);
+      expect(await repo.listLedgerEntriesForJobs(["job-9"])).toEqual([]);
+    });
+
+    // 空数组不查库、返回 []；形状非法的 id（控制字符、斜杠、全角斜杠、
+    // 空串、超长串）忽略——全部非法时同样返回 []；单读非法 jobId 同
+    // 口径（#3572）。
+    it.each([
+      { jobIds: [], label: "空数组" },
+      {
+        jobIds: ["\u0000job", "job/1", "job／1", "", "x".repeat(129)],
+        label: "全非法",
+      },
+    ])("listLedgerEntriesForJobs 对 $label 的 jobIds 返回 []", async ({ jobIds }) => {
+      expect(await repo.listLedgerEntriesForJobs(jobIds)).toEqual([]);
+    });
+
+    it.each(controlChars)(
+      "非法形状的 jobId（$label）：listLedgerEntriesForJob 返回 []，不抛错",
+      async ({ value }) => {
+        await expect(repo.listLedgerEntriesForJob(value)).resolves.toEqual([]);
+      },
+    );
+
+    it.each(slashBackslash)(
+      "斜杠与反斜杠的 jobId（$label）：listLedgerEntriesForJob 返回 []，不抛错",
+      async ({ value }) => {
+        await expect(repo.listLedgerEntriesForJob(value)).resolves.toEqual([]);
+      },
+    );
+
+    it.each(nonAsciiLookalikes)(
+      "非 ASCII 近形字符的 jobId（$label）：listLedgerEntriesForJob 返回 []，不抛错",
+      async ({ value }) => {
+        await expect(repo.listLedgerEntriesForJob(value)).resolves.toEqual([]);
+      },
+    );
+
+    it.each(emptyAndLong)(
+      "空串与超长串的 jobId（$label）：listLedgerEntriesForJob 返回 []，不抛错",
+      async ({ value }) => {
+        await expect(repo.listLedgerEntriesForJob(value)).resolves.toEqual([]);
+      },
+    );
+
+    it.each(nonStrings)(
+      "非字符串的 jobId（$label）：listLedgerEntriesForJob 返回 []，不抛错",
+      async ({ value }) => {
+        await expect(
+          repo.listLedgerEntriesForJob(value as string),
+        ).resolves.toEqual([]);
+      },
+    );
+
+    // 混合合法与非法的 jobIds：非法的忽略，合法的照常查出（#3572）。
+    it("listLedgerEntriesForJobs 对混合合法与非法的 jobIds 忽略非法、查出合法 id 的 Job", async () => {
+      const charge = await repo.appendLedgerEntry({
+        at: PUBLISHED_AT,
+        from: "REQUESTER:requester-1",
+        to: "SECURED:job-1",
+        amount: 10_000,
+        jobId: "job-1",
+        memo: "charge for job-1",
+      } satisfies NewLedgerEntry);
+      expect(
+        (await repo.listLedgerEntriesForJobs([
+          "\u0000job",
+          "job/1",
+          "",
+          "job-1",
+        ])).map((e) => e.id),
+      ).toEqual([charge.id]);
+    });
+
     // #1017：Additional Bonus 记录与账本条目同一事务写入。fake 不查
     // 外键、PG 查，所以先建 worker 和 operator 两个用户；失败回滚不在
     // 契约里测（注入手段两边不同），fake 在 app/core/fakes.test.ts、
