@@ -68,7 +68,15 @@ export async function purgeExpiredLocations(
       )
       .map((dispute) => dispute.assignmentId),
   );
-  const assignments = await deps.repo.listAssignments();
+  // 读取走窄查询（#3542，端口见 #3540）：时间一侧的截止恰好
+  // now − 90 天——isLocationExpired 是「now − acceptedAt >= 期限
+  // （含）」，等价于 acceptedAt <= now − 期限，所以到期行一条不漏；
+  // ids 一侧收结案 Dispute 引用的行，不受时间限制。下面的过滤原样
+  // 保留作二次过滤，不做整表读。
+  const assignments = await deps.repo.listAssignmentsAcceptedBeforeOrIds(
+    new Date(now.getTime() - LOCATION_RETENTION_MS),
+    [...disputeResolvedExpiredIds],
+  );
   // 「到期」集合不带「有定位」条件：Job 坐标跟着 jobId 清（#1831），
   // Assignment 自己两组定位都没有时，Job 的坐标仍可能要清。
   const expired = assignments.filter((assignment) => {
