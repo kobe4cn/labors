@@ -27854,6 +27854,57 @@ test.describe.serial("主链路", () => {
     await expect(page.getByText("This Worker cannot be assigned.")).toHaveCount(0);
     await expect(cell(claimRows, "Status")).toHaveText(/^Refused$/);
 
+    // #3448：返修费本身超过单 Job 上限（种子 Job 价格 120.00，上限
+    // NZ$120.00，这张单还没有占用）：120.01 和 1000000 都走 store 的累计
+    // 超额分支，返修费字段下显示带金额的剩余额度文案 NZ$120.00、不出
+    // 通用金额文案；0 仍在 core 快速拒绝，只显示通用文案、不带金额。
+    // 每次都被拒：Claim 仍是 Refused、没有返修单卡、这张单不多分录。
+    const feeInput = page.getByLabel("Repair fee (NZD)", { exact: true });
+    const overCapText = page.getByText(
+      "The repair fee exceeds the remaining Guarantee allowance of NZ$120.00 for this job. Enter a smaller fee and submit again.",
+      { exact: true },
+    );
+    const genericFeeText = page.getByText(
+      "Enter a repair fee above NZ$0 that is no more than what is still available for this Job.",
+      { exact: true },
+    );
+    const ledgerCount = async () =>
+      (
+        await pool.query<{ n: string }>(
+          "select count(*)::text as n from ledger_entries where job_id = $1",
+          [job.id],
+        )
+      ).rows[0]!.n;
+    const ledgerBefore = await ledgerCount();
+    for (const overCapFee of ["120.01", "1000000"]) {
+      await page.getByLabel("Worker id", { exact: true }).fill("worker-2");
+      await feeInput.fill(overCapFee);
+      await reassign.click();
+      await expect(overCapText).toBeVisible();
+      await expect(feeInput).toHaveValue(overCapFee);
+      await expect(feeInput).toHaveAttribute("aria-invalid", "true");
+      await expect(genericFeeText).toHaveCount(0);
+      await expect(cell(claimRows, "Status")).toHaveText(/^Refused$/);
+      await expect(repairCard).toHaveCount(0);
+    }
+    await page.getByLabel("Worker id", { exact: true }).fill("worker-2");
+    await feeInput.fill("0");
+    await reassign.click();
+    await expect(genericFeeText).toBeVisible();
+    await expect(feeInput).toHaveValue("0");
+    await expect(overCapText).toHaveCount(0);
+    // 刷新后 Claim 仍是 Refused、没有返修单卡、错误清掉；库里也没动。
+    await page.reload();
+    await expect(cell(claimRows, "Status")).toHaveText(/^Refused$/);
+    await expect(repairCard).toHaveCount(0);
+    await expect(assignFormTitle).toHaveCount(1);
+    await expect(genericFeeText).toHaveCount(0);
+    await expect(overCapText).toHaveCount(0);
+    expect(await claimStatusesOf(assignment.id)).toEqual([
+      [claimId, "refused"],
+    ]);
+    expect(await ledgerCount()).toBe(ledgerBefore);
+
     await page.getByLabel("Worker id", { exact: true }).fill("worker-2");
     await page.getByLabel("Repair fee (NZD)", { exact: true }).fill("50");
     await reassign.click();
