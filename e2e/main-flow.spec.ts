@@ -17165,6 +17165,24 @@ test.describe.serial("主链路", () => {
       worker2.getByText("Outstanding Recovery balance"),
     ).toHaveCount(0);
     await expect(worker2.getByText("NZ$12.34")).toHaveCount(0);
+
+    // #3560 拆 4：收入页的账本改按账户读（只读本人账户）后，真实 PG 上
+    // Recovery 汇总卡仍读到本人这笔欠款；worker-2 的收入页不出现汇总卡、
+    // 也不出现 worker-1 的欠款金额。
+    await page.goto("/worker/earnings");
+    await expect(
+      page.getByText("Outstanding Recovery", { exact: true }),
+    ).toBeVisible();
+    await expect(page.getByText("NZ$12.34").first()).toBeVisible();
+    await worker2.goto("/worker/earnings");
+    await expect(worker2).toHaveURL(/\/worker\/earnings$/);
+    await expect(
+      worker2.getByText("Ready for payout", { exact: true }),
+    ).toBeVisible();
+    await expect(
+      worker2.getByText("Outstanding Recovery", { exact: true }),
+    ).toHaveCount(0);
+    await expect(worker2.getByText("NZ$12.34")).toHaveCount(0);
   });
 
   // 质保到期日（#329，票面 Browser check）：验收后的 Assignment 详情显示
