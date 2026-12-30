@@ -1005,14 +1005,99 @@ export function refundDispatchRule(deps: {
     // （#3432，键不再由调用方按自己的待派发窗口传），还有待派发分录时
     // 占不了位（跨批第一轮不发），只在最后一轮发一条；本轮被挡的下一轮
     // 补退成功时再发。
-    // 放在整轮循环之后：查收件人或 publish 抛错只记一条日志，不能被当成
-    // 派发失败，也不能影响 advanced 与 stalled 判定。查收件人（含
-    // getJob）与每个 publish 各自兜住；日志只带 kind 与 jobId，不打
-    // userId、金额与错误 message。收件人由 paymentRecipientsFor 现查，
-    // 企业单的 Org Admin 也收（#3429）。不注入 notifier 的调用方
-    // （seed-demo）跳过
+    // 发送失败不丢（#3434）：查收件人或 publish 抛错时把占位标失败，
+    // 每轮开头先把失败的占位限量重新占回并重发（没有新退款的轮次也做），
+    // 保证通知最终会发出且只发一次；多收件人里有一个失败就整条标失败
+    // 重发，已收到的人可能再收一次，换不漏发（#3369 的 decided）。
+    // 放在整轮循环之后：通知侧的失败不能被当成派发失败，也不能影响
+    // advanced 与 stalled 判定。查收件人（含 getJob）、每个 publish 与
+    // 失败占位的标记、占回各自兜住，只记日志；日志只带 kind 与 jobId，
+    // 不打 userId、金额与错误 message。收件人由 paymentRecipientsFor
+    // 现查，企业单的 Org Admin 也收（#3429）。不注入 notifier 的调用方
+    // （seed-demo）跳过，也不碰失败占位的仓库方法
     const notifier = deps.notifier;
     if (notifier !== undefined) {
+      // 发一个 Job 的 jobRefunded 通知：查收件人并逐个 publish。所有
+      // 收件人都发成功才返回 true；getJob 查不到返回 true——没有收件人
+      // 可算，视为已发，免得同一条失败占位每轮都重试。任一步抛错照旧
+      // 只记日志并按失败处理，由调用方标占位、下一轮重发
+      const sendJobRefunded = async (jobId: string): Promise<boolean> => {
+        let recipients: string[];
+        try {
+          const job = await deps.repo.getJob(jobId);
+          // 分录都来自这张 Job，正常查得到；查不到就算了，没有收件人可算
+          if (job === undefined) {
+            return true;
+          }
+          recipients = await paymentRecipientsFor(deps, job.requesterId, jobId);
+        } catch (error) {
+          console.error(
+            `notification jobRefunded ${jobId}: ${errorNameOf(error)}`,
+          );
+          return false;
+        }
+        let delivered = true;
+        for (const userId of recipients) {
+          try {
+            await notifier.publish(userId, { kind: "jobRefunded", jobId });
+          } catch (error) {
+            console.error(
+              `notification jobRefunded ${jobId}: ${errorNameOf(error)}`,
+            );
+            delivered = false;
+          }
+        }
+        return delivered;
+      };
+      // 先重发上一轮发送失败的占位（#3434）：publish 或查收件人抛错的
+      // 通知已标失败，这里按派发同款上限限量重新占回并重发。放在下面
+      // 新占位循环之前：第一轮刚标失败的不在同一轮重发；没有新退款的
+      // 轮次也要走到这里。每一步单独兜住，只记日志，不冒出规则、不影响
+      // 派发与 stalled 判定。占回落败（并发进程已抢走）就跳过：对方
+      // 会发，再把占位标回去反而会造成重复发
+      let failedNotices: { jobId: string; lastEntryId: string }[] = [];
+      try {
+        failedNotices = await deps.repo.listFailedJobRefundedNotices(
+          deps.limit ?? REFUND_DISPATCH_BATCH_LIMIT,
+        );
+      } catch (error) {
+        // 没有 jobId 可带，只记错误类型名；这轮不重发，下一轮列表还在
+        console.error(`list failed jobRefunded notices: ${errorNameOf(error)}`);
+      }
+      for (const { jobId, lastEntryId } of failedNotices) {
+        try {
+          const reclaimed = await deps.repo.reclaimJobRefundedNotice(
+            jobId,
+            lastEntryId,
+          );
+          if (!reclaimed) {
+            continue;
+          }
+        } catch (error) {
+          console.error(
+            `notification jobRefunded ${jobId}: ${errorNameOf(error)}`,
+          );
+          continue;
+        }
+        let delivered: boolean;
+        try {
+          delivered = await sendJobRefunded(jobId);
+        } catch (error) {
+          console.error(
+            `notification jobRefunded ${jobId}: ${errorNameOf(error)}`,
+          );
+          delivered = false;
+        }
+        if (!delivered) {
+          try {
+            await deps.repo.markJobRefundedNoticeFailed(jobId, lastEntryId);
+          } catch (error) {
+            console.error(
+              `notification jobRefunded ${jobId}: ${errorNameOf(error)}`,
+            );
+          }
+        }
+      }
       for (const jobId of jobIds) {
         // pending（#2945）的 Job 不发：退款被网关受理了但还没到账，
         // 通知由 webhook 确认 succeeded 后的入口补发（#2947）；failed /
@@ -1029,39 +1114,39 @@ export function refundDispatchRule(deps: {
         // 发之前先占位（#3298）：键是 claim 时仓库内取的该 Job 最后一条
         // 退款分录 id（#3432），两个进程取到的待派发窗口不同也算出的键
         // 相同，多进程并发或跨批派发都只发一条；该 Job 还有待派发分录时
-        // 占不了位——跨批的第一轮不发，只在最后一轮发。占位成功而
-        // publish 失败会丢这条通知（只记日志），不会重复：站内通知是
-        // 附带效果，取不重复。抛错照 publish 的写法只记日志跳过，不
+        // 占不了位——跨批的第一轮不发，只在最后一轮发。占位成功而发送
+        // 失败会把占位标失败（#3434），下一轮开头重发，不丢也不重复：
+        // 站内通知是附带效果。抛错照 publish 的写法只记日志跳过，不
         // 影响派发结果与 stalled 判定
+        let claimed: string | null;
         try {
-          const claimed = await deps.repo.claimJobRefundedNotice(jobId);
-          // null：还有待派发分录、已被其他进程占过，或没有任何退款分录
-          if (claimed === null) {
-            continue;
-          }
+          claimed = await deps.repo.claimJobRefundedNotice(jobId);
         } catch (error) {
           console.error(
             `notification jobRefunded ${jobId}: ${errorNameOf(error)}`,
           );
           continue;
         }
-        let recipients: string[];
+        // null：还有待派发分录、已被其他进程占过，或没有任何退款分录
+        if (claimed === null) {
+          continue;
+        }
+        // sendJobRefunded 内部已各自兜住，这里再兜一层防意外抛错漏标：
+        // 按失败处理。标记这一步抛错同样只记日志，占位留在未标失败的
+        // 状态、不重发——占位成功后发送前进程崩溃是同一类已知缺口
+        // （与 #3352 相同，#3369 的 decided）
+        let delivered: boolean;
         try {
-          const job = await deps.repo.getJob(jobId);
-          // 分录都来自这张 Job，正常查得到；查不到就算了，没有收件人可算
-          if (job === undefined) {
-            continue;
-          }
-          recipients = await paymentRecipientsFor(deps, job.requesterId, jobId);
+          delivered = await sendJobRefunded(jobId);
         } catch (error) {
           console.error(
             `notification jobRefunded ${jobId}: ${errorNameOf(error)}`,
           );
-          continue;
+          delivered = false;
         }
-        for (const userId of recipients) {
+        if (!delivered) {
           try {
-            await notifier.publish(userId, { kind: "jobRefunded", jobId });
+            await deps.repo.markJobRefundedNoticeFailed(jobId, claimed);
           } catch (error) {
             console.error(
               `notification jobRefunded ${jobId}: ${errorNameOf(error)}`,

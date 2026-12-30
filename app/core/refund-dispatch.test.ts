@@ -7159,42 +7159,167 @@ describe("refundDispatchRule 的 jobRefunded 通知（#2886）", () => {
     ]);
   });
 
-  it("查收件人抛错：分录照常退满落库、advanceToNow 照常完成，只记一条日志（不打 userId 与错误文本）", async () => {
+  it("查收件人抛错：第一轮标失败不发，下一轮重发恰好一条，再推一轮不重发；分录照常退满落库、只记一条日志（不打 userId 与错误文本）", async () => {
     const { clock, repo, marketplace, payments, notifier } = await setup();
     const paid = await publishPaid(marketplace, payments, "r1");
     await marketplace.cancelJob("r1", paid.job.id);
-    vi.spyOn(repo, "getOrganization").mockRejectedValue(
+    vi.spyOn(repo, "getOrganization").mockRejectedValueOnce(
       new TypeError("secret detail"),
     );
     const error = vi.spyOn(console, "error").mockImplementation(() => {});
 
+    // 第一轮：查收件人抛错，通知标失败，0 条；派发结果不受影响
     clock.advance(3_600_000);
     // 通知侧的失败不影响派发结果：规则照常返回，落库照常写成
     await expect(marketplace.advanceToNow()).resolves.toBeUndefined();
     expect((await repo.listGatewayRefundEntryIds()).size).toBe(2);
+    expect(notifier.items).toHaveLength(0);
 
+    // 第二轮：把失败的占位重新占回并重发，恰好一条
+    clock.advance(3_600_000);
+    await marketplace.advanceToNow();
+    expect(notificationsOf(notifier)).toEqual([
+      { userId: "r1", event: { kind: "jobRefunded", jobId: paid.job.id } },
+    ]);
+
+    // 第三轮：已重发成功，不再重发
+    clock.advance(3_600_000);
+    await marketplace.advanceToNow();
+    expect(notifier.items).toHaveLength(1);
+
+    // 三轮合计只记第一轮那条日志，完整文案恰好一次
     expect(error.mock.calls).toEqual([
       [`notification jobRefunded ${paid.job.id}: TypeError`],
     ]);
-    expect(notifier.items).toHaveLength(0);
   });
 
-  it("publish 抛错：分录照常退满落库、advanceToNow 照常完成，只记一条日志", async () => {
+  it("publish 抛错：第一轮标失败不发，下一轮重发恰好一条，再推一轮不重发；分录照常退满落库、只记一条日志", async () => {
     const { clock, repo, marketplace, payments, notifier } = await setup();
     const paid = await publishPaid(marketplace, payments, "r1");
     await marketplace.cancelJob("r1", paid.job.id);
-    vi.spyOn(notifier, "publish").mockRejectedValue(new TypeError("sink down"));
+    vi.spyOn(notifier, "publish").mockRejectedValueOnce(
+      new TypeError("sink down"),
+    );
     const error = vi.spyOn(console, "error").mockImplementation(() => {});
 
+    // 第一轮：publish 抛错，通知标失败，0 条；派发结果不受影响
     clock.advance(3_600_000);
     await expect(marketplace.advanceToNow()).resolves.toBeUndefined();
-
-    // 派发结果不受影响；收件人查到了，只是发布失败，items 里没有
     expect((await repo.listGatewayRefundEntryIds()).size).toBe(2);
+    expect(notifier.items).toHaveLength(0);
+
+    // 第二轮：重新占回并重发，恰好一条
+    clock.advance(3_600_000);
+    await marketplace.advanceToNow();
+    expect(notificationsOf(notifier)).toEqual([
+      { userId: "r1", event: { kind: "jobRefunded", jobId: paid.job.id } },
+    ]);
+
+    // 第三轮：不再重发
+    clock.advance(3_600_000);
+    await marketplace.advanceToNow();
+    expect(notifier.items).toHaveLength(1);
+
+    // 三轮合计只记第一轮那条日志，完整文案恰好一次
     expect(error.mock.calls).toEqual([
       [`notification jobRefunded ${paid.job.id}: TypeError`],
     ]);
+  });
+
+  it("重发轮次不调网关、不写 ledger、不改变派发结果：重发前后网关调用、账本、已处理集合都不变，也没有 stalled 告警", async () => {
+    const { clock, repo, marketplace, payments, notifier } = await setup();
+    const paid = await publishPaid(marketplace, payments, "r1");
+    await marketplace.cancelJob("r1", paid.job.id);
+    vi.spyOn(notifier, "publish").mockRejectedValueOnce(
+      new TypeError("sink down"),
+    );
+    const refund = vi.spyOn(payments, "refund");
+    const error = vi.spyOn(console, "error").mockImplementation(() => {});
+
+    // 第一轮：publish 抛错，通知标失败；两条分录已退满落库
+    clock.advance(3_600_000);
+    await marketplace.advanceToNow();
     expect(notifier.items).toHaveLength(0);
+    const refundsAfterFirstRound = refund.mock.calls.length;
+    const ledgerAfterFirstRound = (await repo.listLedgerEntries()).length;
+    const gatewayIdsAfterFirstRound = (
+      await repo.listGatewayRefundEntryIds()
+    ).size;
+    expect(refundsAfterFirstRound).toBe(2);
+
+    // 第二、三轮：只重发通知，不重派退款
+    clock.advance(3_600_000);
+    await marketplace.advanceToNow();
+    clock.advance(3_600_000);
+    await marketplace.advanceToNow();
+    expect(notificationsOf(notifier)).toEqual([
+      { userId: "r1", event: { kind: "jobRefunded", jobId: paid.job.id } },
+    ]);
+    expect(refund.mock.calls).toHaveLength(refundsAfterFirstRound);
+    expect((await repo.listLedgerEntries()).length).toBe(ledgerAfterFirstRound);
+    expect((await repo.listGatewayRefundEntryIds()).size).toBe(
+      gatewayIdsAfterFirstRound,
+    );
+    // 三轮只有第一轮 publish 抛错那一条日志：重发不算派发失败，
+    // 零推进的重发轮次也不打 stalled 告警
+    expect(error.mock.calls).toEqual([
+      [`notification jobRefunded ${paid.job.id}: TypeError`],
+    ]);
+  });
+
+  it("重发上限：limit=1 时两条失败占位分两轮重发，每轮恰好一条", async () => {
+    const { clock, marketplace, payments, notifier } = await setup({
+      limit: 1,
+    });
+    const first = await publishPaid(marketplace, payments, "r1");
+    const second = await publishPaid(marketplace, payments, "r1");
+    await marketplace.cancelJob("r1", first.job.id);
+    await marketplace.cancelJob("r1", second.job.id);
+    // 四次 publish 抛错：两个 Job 占位后的发送，加上失败占位在第三、
+    // 四轮的重发（limit=1 时每轮只派一条分录，两个 Job 先后占位）
+    vi.spyOn(notifier, "publish")
+      .mockRejectedValueOnce(new TypeError("sink down"))
+      .mockRejectedValueOnce(new TypeError("sink down"))
+      .mockRejectedValueOnce(new TypeError("sink down"))
+      .mockRejectedValueOnce(new TypeError("sink down"));
+    const error = vi.spyOn(console, "error").mockImplementation(() => {});
+
+    // 前四轮把两条分录×两 Job 派完，两个占位都停在被标失败的状态
+    for (let round = 0; round < 4; round++) {
+      clock.advance(3_600_000);
+      await marketplace.advanceToNow();
+    }
+    expect(notifier.items).toHaveLength(0);
+
+    // 第五轮：两条失败占位只重发先标失败的那条（上限 1），后一条留到
+    // 下一轮——没有上限的话这里就会发出两条
+    clock.advance(3_600_000);
+    await marketplace.advanceToNow();
+    expect(notificationsOf(notifier)).toEqual([
+      { userId: "r1", event: { kind: "jobRefunded", jobId: first.job.id } },
+    ]);
+
+    // 第六轮：重发剩下那条
+    clock.advance(3_600_000);
+    await marketplace.advanceToNow();
+    expect(notificationsOf(notifier)).toEqual([
+      { userId: "r1", event: { kind: "jobRefunded", jobId: first.job.id } },
+      { userId: "r1", event: { kind: "jobRefunded", jobId: second.job.id } },
+    ]);
+
+    // 再推一轮不重发
+    clock.advance(3_600_000);
+    await marketplace.advanceToNow();
+    expect(notifier.items).toHaveLength(2);
+
+    // 四次失败各记一条日志：前三次是 first（占位后发送与两轮重发），
+    // 最后一次是 second（占位后发送）
+    expect(error.mock.calls).toEqual([
+      [`notification jobRefunded ${first.job.id}: TypeError`],
+      [`notification jobRefunded ${first.job.id}: TypeError`],
+      [`notification jobRefunded ${first.job.id}: TypeError`],
+      [`notification jobRefunded ${second.job.id}: TypeError`],
+    ]);
   });
 
   it("不注入 notifier：派发照常工作，只是不发通知（seed-demo 等调用方不传）", async () => {

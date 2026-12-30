@@ -4278,6 +4278,30 @@ describePg("claimJobRefundedNotice 与两进程并发派发（PG，#3298）", ()
     expect(rows.rows).toHaveLength(2);
   });
 
+  it("publish 抛错标失败后，下一轮重发恰好一条，再推一轮不重发（PG，#3434）", async () => {
+    const payments = new FakePaymentGateway();
+    const { jobId } = await seedPending(6, payments);
+    const notifier = new FakeNotifier();
+    const rule = refundDispatchRule({ repo: repoA, payments, notifier });
+    vi.spyOn(notifier, "publish").mockRejectedValueOnce(
+      new TypeError("sink down"),
+    );
+
+    // 第一轮：占位成功但 publish 抛错，通知标失败，0 条
+    await rule(AT);
+    expect(notifier.items).toHaveLength(0);
+
+    // 第二轮：重新占回并重发，恰好一条，收件人是 Requester 本人
+    await rule(AT);
+    expect(
+      notifier.items.map(({ userId, event }) => ({ userId, event })),
+    ).toEqual([{ userId: "requester-1", event: { kind: "jobRefunded", jobId } }]);
+
+    // 第三轮：不再重发
+    await rule(AT);
+    expect(notifier.items).toHaveLength(1);
+  });
+
   it("错开窗口（A 取完 limit=1 窗口、发网关前 B 整轮跑完，A 再接着处理）同一 Job：恰好一条 jobRefunded，每条分录退款只落一笔、网关各调用一次", async () => {
     // 顺序确定、不靠时序：A 取到只含第一条分录的窗口、读完本轮状态后，
     // B 整轮退完两条分录并占位，A 再接着处理、claim。旧算法（调用方传本轮
