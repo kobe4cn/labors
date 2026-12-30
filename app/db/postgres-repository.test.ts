@@ -59,6 +59,10 @@ import {
 import { createOtpService } from "../auth/otp-service";
 import { balances, type NewLedgerEntry } from "../core/ledger";
 import { refundDispatchRule } from "../core/refund-dispatch";
+import {
+  failureReasonForSettledIntent,
+  paymentReconcileRule,
+} from "../core/payment-reconcile";
 import { outstandingRecovery } from "../core/recovery";
 import { planPayout } from "../core/payout-summary";
 import {
@@ -12277,6 +12281,177 @@ describePg("changeJobPrice 的 expectedPrice 并发拒绝（#3201）", () => {
 
     expect(result.kind).toBe("changed");
     expect((await market.getJob(job.id))?.price).toBe(11_000);
+  });
+});
+
+// #3558：Stripe webhook 判付款失败与超时对账先后到达（webhook 不再依赖
+// 重放补写原因码），两种顺序下 job_payments.failure_reason 都写同一个码
+// ——两边共用 failureReasonForSettledIntent；后到的一方不覆盖，settleJobPayment
+// 只在本次结算生效时写（#1121）。webhook 方式 = failJobPayment 带映射出的
+// 原因码（路由 failed 分支同款调用）；对账方式 = paymentReconcileRule 的
+// due 单推进（dueRules 里同款调用）。不包 withInstantPayment：Job 要停在
+// pendingPayment 才轮得到这两条路径。
+describePg("webhook 与对账先后判付款失败：原因码同一、后到不覆盖（#3558）", () => {
+  let pool: Pool;
+  let repo: PostgresRepository;
+
+  beforeAll(async () => {
+    pool = new Pool({ connectionString: pgTestUrl() });
+    await runMigrations(pool);
+    repo = new PostgresRepository(pool);
+  });
+
+  beforeEach(async () => {
+    await truncateAll(pool);
+  });
+
+  afterAll(async () => {
+    await pool.end();
+  });
+
+  // 对账只处理越过 min(Time Window 开始, publishedAt + 24h) 的单：发布
+  // （OTP_NOW 2026-01-05）+ 24h 早于窗口起点（2026-01-20），截止即
+  // 2026-01-06，时钟拨到它之后。
+  const PAST_DEADLINE = new Date("2026-01-07T08:00:00.000Z");
+
+  function marketplace(payments = new FakePaymentGateway()): Marketplace {
+    return createMarketplace({
+      clock: new FakeClock(OTP_NOW),
+      repo,
+      payments,
+      notifier: new FakeNotifier(),
+      photos: new InMemoryPhotoStore(),
+      sms: new FakeSmsSender(),
+    });
+  }
+
+  function publishInput(): PublishJobInput {
+    return {
+      requesterId: "r1",
+      title: "Move a fridge",
+      description: { text: "Fridge move", lang: "en" },
+      price: 12_000,
+      categoryId: "general-repair",
+      // 发布引导（#1436）：窗口起点距 OTP_NOW 不超过 60 天。
+      timeWindow: {
+        start: new Date("2026-01-20T08:00:00.000Z"),
+        end: new Date("2026-01-20T12:00:00.000Z"),
+      },
+    };
+  }
+
+  /** 两种失败终态及映射出的原因码（failureReasonForSettledIntent 的口径）。 */
+  const FAILED_END_STATES = [
+    { status: "requires_payment_method" as const, reason: "card_declined" },
+    { status: "canceled" as const, reason: "payment_canceled" },
+  ];
+
+  /**
+   * 造一张 pendingPayment、付款记录带 intent 的单，网关意图已到目标
+   * 失败终态。发布（个人付款分支）自己就会建意图并把 id 补存进付款
+   * 记录，Fake 不带 customer 时停在 requires_payment_method；要
+   * canceled 就用 fail(id) 把这条意图推过去。
+   */
+  async function seedJobWithFailedIntent(
+    payments: FakePaymentGateway,
+    status: "requires_payment_method" | "canceled",
+  ): Promise<{ jobId: string; intentId: string }> {
+    const job = await marketplace(payments).publishJob(publishInput());
+    const intentId = (await repo.getJobPayment(job.id))?.paymentIntentId;
+    if (intentId === undefined) {
+      throw new Error("publishJob did not persist a payment intent id");
+    }
+    if (status === "canceled") {
+      await payments.fail(intentId);
+    }
+    return { jobId: job.id, intentId };
+  }
+
+  /** webhook 方式：路由 failed 分支同款调用（原因码由共用映射出）。 */
+  async function webhookStyleFail(
+    payments: FakePaymentGateway,
+    jobId: string,
+    intentId: string,
+    status: "requires_payment_method" | "canceled",
+  ): Promise<void> {
+    await marketplace(payments).failJobPayment(
+      jobId,
+      intentId,
+      failureReasonForSettledIntent(status),
+    );
+  }
+
+  /** 对账方式：超时规则按网关状态与同一映射推进。 */
+  async function reconcileStyleFail(payments: FakePaymentGateway): Promise<void> {
+    await paymentReconcileRule({
+      repo,
+      payments,
+      settle: () => marketplace(payments),
+    })(PAST_DEADLINE);
+  }
+
+  function alertLines(spy: { mock: { calls: unknown[][] } }): string[] {
+    return spy.mock.calls
+      .map((call) => call.join(" "))
+      .filter((line) => line.startsWith("[ops-alert]"));
+  }
+
+  it.each(FAILED_END_STATES)(
+    "顺序 A（webhook 先、对账后）：$status 的单两边写同一个码 $reason、账本 0 行",
+    async ({ status, reason }) => {
+      const payments = new FakePaymentGateway();
+      const { jobId, intentId } = await seedJobWithFailedIntent(payments, status);
+      const alert = vi.spyOn(console, "error").mockImplementation(() => {});
+
+      await webhookStyleFail(payments, jobId, intentId, status);
+      await reconcileStyleFail(payments);
+
+      expect(await repo.getJobPayment(jobId)).toMatchObject({
+        status: "failed",
+        failureReason: reason,
+      });
+      expect(await repo.listLedgerEntries()).toEqual([]);
+      // 两步都没走岔：岔了会打 mismatch / reconcile 告警
+      expect(alertLines(alert)).toEqual([]);
+    },
+  );
+
+  it.each(FAILED_END_STATES)(
+    "顺序 B（对账先、webhook 后）：$status 的单两边写同一个码 $reason、账本 0 行",
+    async ({ status, reason }) => {
+      const payments = new FakePaymentGateway();
+      const { jobId, intentId } = await seedJobWithFailedIntent(payments, status);
+      const alert = vi.spyOn(console, "error").mockImplementation(() => {});
+
+      await reconcileStyleFail(payments);
+      await webhookStyleFail(payments, jobId, intentId, status);
+
+      expect(await repo.getJobPayment(jobId)).toMatchObject({
+        status: "failed",
+        failureReason: reason,
+      });
+      expect(await repo.listLedgerEntries()).toEqual([]);
+      expect(alertLines(alert)).toEqual([]);
+    },
+  );
+
+  it("后到方不覆盖：先写成 requires_action（发布时口径），webhook / 对账后到码不变", async () => {
+    const payments = new FakePaymentGateway();
+    const { jobId, intentId } = await seedJobWithFailedIntent(payments, "canceled");
+    // 发布时口径先把码写成 requires_action（Job 随之转 paymentFailed）
+    expect(
+      await repo.settleJobPayment(jobId, "failed", [], "requires_action"),
+    ).toBe(true);
+    const alert = vi.spyOn(console, "error").mockImplementation(() => {});
+
+    await webhookStyleFail(payments, jobId, intentId, "canceled");
+    await reconcileStyleFail(payments);
+
+    expect((await repo.getJobPayment(jobId))?.failureReason).toBe(
+      "requires_action",
+    );
+    expect(await repo.listLedgerEntries()).toEqual([]);
+    expect(alertLines(alert)).toEqual([]);
   });
 });
 

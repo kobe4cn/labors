@@ -4,9 +4,13 @@
 // hydrationData）；组件渲染不碰库，无需 mock。
 // #1443：历史行的三项合计「已转账 / 待转账 / 转账失败」逐格断言；抽屉要
 // 选中行才渲染，底部的三项合计直接对导出的 PayoutTotals 组件渲染。
+// #3532：确认弹窗提交的指纹用两个 mock 断言（vitest 环境是 node，点不了
+// 按钮）——useFetcher 捕获 submit 的载荷，ConfirmDialog 捕获 onConfirm；
+// 「点确认 → onConfirm」的接线由 app/ui/dialog.test.tsx 自己覆盖，这里
+// 只测页面把 loaderData 的指纹放进了提交体。
 import { renderToStaticMarkup } from "react-dom/server";
 import { createRoutesStub } from "react-router";
-import { describe, expect, it } from "vitest";
+import { beforeEach, describe, expect, it, vi } from "vitest";
 
 import OperatorPayoutsPage, {
   PayoutConfirmLines,
@@ -16,9 +20,77 @@ import OperatorPayoutsPage, {
 } from "./operator.payouts";
 import type { Lang } from "../i18n";
 
+// useFetcher 的 submit 载荷与 ConfirmDialog 的 onConfirm，测试里先渲染
+// 再手动触发，断言两者接起来的结果。
+const captured = vi.hoisted(() => ({
+  submitTarget: undefined as unknown,
+  confirmProps: undefined as
+    | {
+        title: string;
+        confirmLabel: string;
+        cancelLabel: string;
+        onConfirm: () => void;
+        onOpenChange: (open: boolean) => void;
+        children?: React.ReactNode;
+      }
+    | undefined,
+  fetcherData: undefined as unknown,
+}));
+
+vi.mock("react-router", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("react-router")>();
+  return {
+    ...actual,
+    // 组件读 state / data / Form / submit；其余字段用不到，不给。
+    useFetcher: () => ({
+      state: "idle" as const,
+      data: captured.fetcherData,
+      Form: actual.Form,
+      submit: (target: unknown) => {
+        captured.submitTarget = target;
+      },
+    }),
+  };
+});
+
+vi.mock("../ui/dialog", () => ({
+  // 保留真实弹窗的骨架（标题、正文、两个按钮），把 props 记下来：
+  // 确认按钮的文案断言照常工作，测试再手动调 onConfirm。
+  ConfirmDialog: (props: {
+    title: string;
+    confirmLabel: string;
+    cancelLabel: string;
+    onConfirm: () => void;
+    onOpenChange: (open: boolean) => void;
+    children?: React.ReactNode;
+  }) => {
+    captured.confirmProps = props;
+    return (
+      <dialog>
+        <h2>{props.title}</h2>
+        <div>{props.children}</div>
+        <button type="button" onClick={() => props.onOpenChange(false)}>
+          {props.cancelLabel}
+        </button>
+        <button
+          type="button"
+          onClick={() => {
+            props.onConfirm();
+            props.onOpenChange(false);
+          }}
+        >
+          {props.confirmLabel}
+        </button>
+      </dialog>
+    );
+  },
+}));
+
 // 夹具直接用 loader 的返回类型（金额仍为 cents）：loader 改了下发的形状，
 // 这里不过类型检查。
 type LoaderData = Awaited<ReturnType<typeof loader>>;
+
+const FINGERPRINT = "a".repeat(64);
 
 const EMPTY_DATA: LoaderData = {
   lang: "en",
@@ -28,6 +100,7 @@ const EMPTY_DATA: LoaderData = {
   recoveredTotal: 0,
   payoutTotal: 0,
   workerCount: 0,
+  previewFingerprint: FINGERPRINT,
   missingBankAccount: [],
   previewLines: [],
   lastPayoutAt: "—",
@@ -172,7 +245,9 @@ function listItemTexts(html: string): string[] {
   );
 }
 
-function renderPayouts(data: LoaderData): string {
+function renderPayouts(data: LoaderData, actionData?: unknown): string {
+  // actionData 走 mock 的 fetcher.data（组件读 fetcher，不读 useActionData）。
+  captured.fetcherData = actionData;
   const Stub = createRoutesStub([
     {
       id: "routes/operator.payouts",
@@ -189,6 +264,12 @@ function renderPayouts(data: LoaderData): string {
     />,
   );
 }
+
+beforeEach(() => {
+  captured.submitTarget = undefined;
+  captured.confirmProps = undefined;
+  captured.fetcherData = undefined;
+});
 
 describe("打款页：统计卡", () => {
   it("三张统计卡的标题与数值（金额带 NZ$ 前缀，无 Payout 时上次打款为「—」）", () => {
@@ -819,6 +900,42 @@ describe("打款页：执行打款按钮与确认弹窗（#375）", () => {
       "扣回 Recovery：-NZ$50.00",
       "实付总额：NZ$1,500.00",
     ]);
+  });
+
+  // #3532：确认提交的表单带 loaderData 下发的预览指纹——vitest 环境是
+  // node 点不了按钮，这里手动触发 mock 弹窗的 onConfirm，断言 submit
+  // 载荷；「点确认 → onConfirm」由 app/ui/dialog.test.tsx 覆盖。
+  it("确认提交的表单带 loaderData 的预览指纹（#3532）", () => {
+    renderPayouts({ ...WITH_HISTORY, previewFingerprint: FINGERPRINT });
+
+    expect(captured.confirmProps).toBeDefined();
+    captured.confirmProps!.onConfirm();
+    expect(captured.submitTarget).toEqual({
+      intent: "runPayout",
+      expectedFingerprint: FINGERPRINT,
+    });
+  });
+
+  it("action 返回 payoutChanged：destructive Alert 显示英文提示", () => {
+    const html = renderPayouts(WITH_HISTORY, { error: "payoutChanged" });
+
+    // 打断性提示按 role="alert" 定位（#1101：不在整段 HTML 里搜字），
+    // 文案比对完整固定串。
+    const alert = html.match(/<div role="alert"[^>]*>(.*?)<\/div><\/div><\/div>/s);
+    expect(alert).not.toBeNull();
+    expect(stripTags(alert![1]!)).toBe(
+      "The payout amount has changed. Please review and confirm again.",
+    );
+  });
+
+  it("action 返回 payoutChanged：Alert 显示中文提示", () => {
+    const html = renderPayouts({ ...WITH_HISTORY, lang: "zh-CN" }, {
+      error: "payoutChanged",
+    });
+
+    const alert = html.match(/<div role="alert"[^>]*>(.*?)<\/div><\/div><\/div>/s);
+    expect(alert).not.toBeNull();
+    expect(stripTags(alert![1]!)).toBe("打款金额已变化，请重新确认");
   });
 });
 
