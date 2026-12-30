@@ -6800,9 +6800,16 @@ test.describe.serial("主链路", () => {
       );
       await stale.getByRole("button", { name: "Update price" }).click();
       expect((await conflict).status()).toBe(409);
+      // 状态没变、只有价格变了：价格专用提示带重读到的当前价（#3435）。
+      await expect(
+        stale.getByRole("alert").filter({
+          hasText:
+            "The price was just changed to NZ$80.00. Please check it before changing again.",
+        }),
+      ).toHaveCount(1);
       await expect(
         stale.getByText("This job's status has changed", { exact: false }),
-      ).toBeVisible();
+      ).toHaveCount(0);
       await expect(stale.getByText("Something went wrong")).toHaveCount(0);
       expect((await repo.getJob(job.id))?.price).toBe(8000);
       expect(
@@ -24987,8 +24994,10 @@ test.describe.serial("主链路", () => {
           exact: true,
         }),
       ).toBeVisible();
+      // #3533：理由标签单独一段，理由正文经 TranslatedText 渲染。
+      await expect(notice.getByText("Reason:", { exact: true })).toBeVisible();
       await expect(
-        notice.getByText("Reason: Repeated no-shows", { exact: true }),
+        notice.getByText("Repeated no-shows", { exact: true }),
       ).toBeVisible();
       // 位置：紧跟在 PageHeader（含 h1）之后。
       await expect(
@@ -25060,8 +25069,10 @@ test.describe.serial("主链路", () => {
           exact: true,
         }),
       ).toBeVisible();
+      // #3533：理由标签单独一段，理由正文经 TranslatedText 渲染。
+      await expect(notice.getByText("Reason:", { exact: true })).toBeVisible();
       await expect(
-        notice.getByText("Reason: Repeated no-shows", { exact: true }),
+        notice.getByText("Repeated no-shows", { exact: true }),
       ).toBeVisible();
       await fullPageScreenshot(page, "test-results/worker-2010-ban-notice-jobs-en.png");
 
@@ -27853,6 +27864,57 @@ test.describe.serial("主链路", () => {
     ).toBeVisible();
     await expect(page.getByText("This Worker cannot be assigned.")).toHaveCount(0);
     await expect(cell(claimRows, "Status")).toHaveText(/^Refused$/);
+
+    // #3448：返修费本身超过单 Job 上限（种子 Job 价格 120.00，上限
+    // NZ$120.00，这张单还没有占用）：120.01 和 1000000 都走 store 的累计
+    // 超额分支，返修费字段下显示带金额的剩余额度文案 NZ$120.00、不出
+    // 通用金额文案；0 仍在 core 快速拒绝，只显示通用文案、不带金额。
+    // 每次都被拒：Claim 仍是 Refused、没有返修单卡、这张单不多分录。
+    const feeInput = page.getByLabel("Repair fee (NZD)", { exact: true });
+    const overCapText = page.getByText(
+      "The repair fee exceeds the remaining Guarantee allowance of NZ$120.00 for this job. Enter a smaller fee and submit again.",
+      { exact: true },
+    );
+    const genericFeeText = page.getByText(
+      "Enter a repair fee above NZ$0 that is no more than what is still available for this Job.",
+      { exact: true },
+    );
+    const ledgerCount = async () =>
+      (
+        await pool.query<{ n: string }>(
+          "select count(*)::text as n from ledger_entries where job_id = $1",
+          [job.id],
+        )
+      ).rows[0]!.n;
+    const ledgerBefore = await ledgerCount();
+    for (const overCapFee of ["120.01", "1000000"]) {
+      await page.getByLabel("Worker id", { exact: true }).fill("worker-2");
+      await feeInput.fill(overCapFee);
+      await reassign.click();
+      await expect(overCapText).toBeVisible();
+      await expect(feeInput).toHaveValue(overCapFee);
+      await expect(feeInput).toHaveAttribute("aria-invalid", "true");
+      await expect(genericFeeText).toHaveCount(0);
+      await expect(cell(claimRows, "Status")).toHaveText(/^Refused$/);
+      await expect(repairCard).toHaveCount(0);
+    }
+    await page.getByLabel("Worker id", { exact: true }).fill("worker-2");
+    await feeInput.fill("0");
+    await reassign.click();
+    await expect(genericFeeText).toBeVisible();
+    await expect(feeInput).toHaveValue("0");
+    await expect(overCapText).toHaveCount(0);
+    // 刷新后 Claim 仍是 Refused、没有返修单卡、错误清掉；库里也没动。
+    await page.reload();
+    await expect(cell(claimRows, "Status")).toHaveText(/^Refused$/);
+    await expect(repairCard).toHaveCount(0);
+    await expect(assignFormTitle).toHaveCount(1);
+    await expect(genericFeeText).toHaveCount(0);
+    await expect(overCapText).toHaveCount(0);
+    expect(await claimStatusesOf(assignment.id)).toEqual([
+      [claimId, "refused"],
+    ]);
+    expect(await ledgerCount()).toBe(ledgerBefore);
 
     await page.getByLabel("Worker id", { exact: true }).fill("worker-2");
     await page.getByLabel("Repair fee (NZD)", { exact: true }).fill("50");

@@ -531,6 +531,10 @@ const zhCN: Record<keyof typeof enRequester, string> = {
   // 价格变化导致的取消落败（#3203、#3324）：与 stale 区分开，点明是价格变了。
   "requester.jobDetail.cancelJob.priceStale":
     "价格已变化，取消的金额可能不同。请查看更新后的金额再确认。",
+  // 改价一侧的价格落败（#3435）：状态没变、只有价格变了，点明当前价，
+  // 让发单方确认后再改。{price} 由页面按语言格式化。
+  "requester.jobDetail.changePrice.priceStale":
+    "价格刚刚被改为 {price}，请确认后再改价",
   "requester.jobDetail.editConflict":
     "这一单的状态已变化，无法在这里改价或取消，刷新后查看最新状态。",
   // 待批准 / 已回应的 Variation 区（#602）：追加金额与追加的平台服务费

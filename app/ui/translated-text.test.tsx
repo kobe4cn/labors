@@ -171,3 +171,24 @@ describe("TranslatedTitleOriginal", () => {
     ).toBe("");
   });
 });
+
+describe("「查看原文」触控尺寸（#52）", () => {
+  it("TranslatedText 与 TranslatedTitleOriginal 的 summary 都带 min-h-11（≥ 44px）", () => {
+    for (const html of [
+      renderToStaticMarkup(
+        <TranslatedText lang="en" original="你好" translated="Hello" />,
+      ),
+      renderToStaticMarkup(
+        <TranslatedTitleOriginal
+          lang="en"
+          translatedTitle="Garden tidy"
+          original="花园整理"
+        />,
+      ),
+    ]) {
+      const summary = /<summary class="([^"]*)"/.exec(html);
+      expect(summary).not.toBeNull();
+      expect(summary?.[1].split(" ")).toContain("min-h-11");
+    }
+  });
+});

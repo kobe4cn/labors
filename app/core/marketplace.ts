@@ -89,7 +89,12 @@ export {
   type PublishJobRejectedCode,
 } from "./marketplace/jobs";
 export { currentAssignmentForJob } from "./marketplace/shared";
-export { isNothingToPayError, NothingToPayError } from "./marketplace/payouts";
+export {
+  isNothingToPayError,
+  isPayoutPreviewChangedError,
+  NothingToPayError,
+  PayoutPreviewChangedError,
+} from "./marketplace/payouts";
 export { RequesterMarkWorkerNotFoundError } from "./marketplace/requester-marks";
 export {
   RefundRegistrationError,

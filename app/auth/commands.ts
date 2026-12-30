@@ -919,8 +919,13 @@ export interface Commands {
    * 端口的 RequesterMark（含 ownerId、createdAt）。
    */
   listWorkerMarks(opts?: OnBehalfOfOpts): Promise<RequesterMark[]>;
-  /** 财务 Operator（ADR 0006）触发 Payout，操作者记录为会话用户。 */
-  runPayout(): Promise<Payout>;
+  /**
+   * 财务 Operator（ADR 0006）触发 Payout，操作者记录为会话用户。expected
+   * 带打款预览（previewPayout）返回的指纹时（#3531），core 在锁内核对，
+   * 预览后账本变了抛 PayoutPreviewChangedError、不写任何东西（打款页
+   * 映射成 409）；不传时照旧执行。
+   */
+  runPayout(expected?: { fingerprint: string }): Promise<Payout>;
   /**
    * 财务 Operator（ADR 0006）发放 Additional Bonus（#1018）：操作者
    * 记录为会话用户，不接 operatorId 参数。workerId / amount / reason
@@ -946,6 +951,7 @@ export interface Commands {
   previewPayout(): Promise<{
     lines: PayoutPreviewLine[];
     missingBankAccount: string[];
+    fingerprint: string;
   }>;
   /**
    * 一个批次和它的批次行（行按行号排序）；批次不存在时 undefined。这是
@@ -2529,9 +2535,9 @@ export function commandsFor(
         expectedSubmittedAt,
       );
     },
-    async runPayout() {
+    async runPayout(expected) {
       denyIfNotFinance();
-      return marketplace.runPayout(user.id);
+      return marketplace.runPayout(user.id, expected);
     },
     async grantAdditionalBonus(workerId, amount, reason, idempotencyKey) {
       // 只有财务能发（ADR 0006）：发放即写账本，归财务。403 抛出不

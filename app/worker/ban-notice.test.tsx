@@ -1,15 +1,16 @@
-// WorkerBanNotice 的渲染测试（#2009）：标题、到期日 / 「直到平台解除」、
-// 理由原文与说明按元素齐全，en 与 zh-CN 各一遍；理由是 Operator 写的
-// 原文，必须按文本转义渲染（含 <script> 时不产生可执行标签）；ban 为
-// null 时整段输出为空。锚点 id="ban" 整页只能有一个，由组件自己保证。
-// 到期行按 Operator 定的「最后一天」显示并写「含当天」，不带时刻
-// （#2846）：存储是这一天的次日 NZ 00:00，NZDT / NZST 各测一天。
+// WorkerBanNotice 的渲染测试（#2009，#3533）：标题、到期日 / 「直到平台
+// 解除」、理由标签与理由正文、说明按元素齐全，en 与 zh-CN 各一遍；理由
+// 是 Operator 写的原文，经 TranslatedText 按文本转义渲染（含 <script>
+// 时不产生可执行标签）；有译文时显示译文、「机器翻译」标记与「查看原文」
+// 展开区，没有译文时只显示原文；ban 为 null 时整段输出为空。锚点
+// id="ban" 整页只能有一个，由组件自己保证。到期行按 Operator 定的
+// 「最后一天」显示并写「含当天」，不带时刻（#2846）：存储是这一天的次日
+// NZ 00:00，NZDT / NZST 各测一天。
 import { renderToStaticMarkup } from "react-dom/server";
 import { describe, expect, it } from "vitest";
 
 import { t, type Lang } from "../i18n";
 import { formatDayKey } from "../i18n/datetime";
-import { fillTemplate } from "../i18n/template";
 import { WorkerBanNotice, type WorkerBanView } from "./ban-notice";
 
 const WITHOUT_EXPIRY: WorkerBanView = {
@@ -79,17 +80,42 @@ describe("WorkerBanNotice", () => {
         `<p class="font-semibold">${t(lang, "worker.ban.title")}</p>`,
       );
       expect(html).toContain(`<p>${t(lang, "worker.ban.untilLifted")}</p>`);
+      // 理由标签单独一段，理由正文经 TranslatedText 渲染（没有译文时
+      // 是 whitespace-pre-line 的 <p>）。
+      expect(html).toContain(`<p>${t(lang, "worker.ban.reason")}</p>`);
       expect(html).toContain(
-        `<p>${fillTemplate(t(lang, "worker.ban.reason"), {
-          reason: WITHOUT_EXPIRY.reason,
-        })}</p>`,
+        `<p class="whitespace-pre-line">${WITHOUT_EXPIRY.reason}</p>`,
       );
       expect(html).toContain(`<p>${t(lang, "worker.ban.body")}</p>`);
+      // 没有译文就不显示机翻标记与展开区（标记在下面有译文的用例里
+      // 出现过，这里的否定断言才不是空过）。
+      expect(html).not.toContain(t(lang, "common.translation.machineTranslated"));
+      expect(html).not.toContain(t(lang, "common.translation.showOriginal"));
       // 否定断言的目标先在上面的用例里以 <p> 整行存在过：这里断的是
       // 「到期行」这个具体串不在（en 的 untilLifted 以「Until 」开头，
       // 不能拿前缀当否定目标）。
       const day = formatDayKey(UNTIL_INSTANTS[0].dayKey, lang);
       expect(html).not.toContain(`<p>${UNTIL_TEXT[lang](day)}</p>`);
+    });
+
+    it(`${lang}：有译文时显示译文、机翻标记与「${t(lang, "common.translation.showOriginal")}」展开区，原文收在展开区里`, () => {
+      const reason = lang === "en" ? "多次接单后无故缺席" : "Repeated no-shows";
+      const translated =
+        lang === "en" ? "[en] 多次接单后无故缺席" : "[zh-CN] Repeated no-shows";
+      const html = renderToStaticMarkup(
+        <WorkerBanNotice
+          lang={lang}
+          ban={{ reason, translatedReason: translated, expiresAt: null }}
+        />,
+      );
+
+      expect(html.match(/id="ban"/g)).toHaveLength(1);
+      expect(html).toContain(translated);
+      expect(html).toContain(t(lang, "common.translation.machineTranslated"));
+      expect(html).toContain(t(lang, "common.translation.showOriginal"));
+      // 原文仍在页面里（details 展开区），标签行独立出现。
+      expect(html).toContain(reason);
+      expect(html).toContain(`<p>${t(lang, "worker.ban.reason")}</p>`);
     });
   }
 
@@ -101,8 +127,9 @@ describe("WorkerBanNotice", () => {
       />,
     );
 
-    // 原文可见（转义后）且整段输出里没有真的 script 标签。
-    expect(html).toContain("Reason: &lt;script&gt;alert(1)&lt;/script&gt;");
+    // 标签行单独出现，原文可见（转义后），整段输出里没有真的 script 标签。
+    expect(html).toContain("<p>Reason:</p>");
+    expect(html).toContain("&lt;script&gt;alert(1)&lt;/script&gt;");
     expect(html).not.toContain("<script>");
   });
 
