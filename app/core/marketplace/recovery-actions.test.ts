@@ -3,7 +3,7 @@
 // 处理。存储层的同一事务语义在契约与两侧失败回滚用例里测（本票的
 // repository-contract.ts、fakes.test.ts、postgres-repository.test.ts）。
 
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 
 import {
   FakeClock,
@@ -606,6 +606,57 @@ describe("processRecovery", () => {
     expect(
       outstandingRecovery(await repo.listLedgerEntries(), "worker-1"),
     ).toBe(0);
+  });
+
+  // #3560 拆 4：锁内重读改按账户读。整表读 listLedgerEntries stub 成
+  // 抛错——再调用就直接失败；ForAccounts 恰好 1 次、只传涉事 Worker
+  // 一个 RECOVERY 账户；别的 Worker 的 RECOVERY 分录在场时结果与改动
+  // 前相同（扣回金额、写入的分录都不变）。
+  it("锁内按账户重读：只传 RECOVERY:<workerId>，别的 Worker 的欠款不影响处理结果，listLedgerEntries 0 次", async () => {
+    const { repo, recovery } = setup();
+    await seedOutstanding(repo, "worker-1", 10_000);
+    // 别的 Worker 的欠款（worker-2 欠 4_000）与一条无关分录在场。
+    await seedOutstanding(repo, "worker-2", 4_000);
+    await repo.appendLedgerEntry({
+      at: NOW,
+      from: "GUARANTEE",
+      to: "PAYABLE:worker-2",
+      amount: 1_000,
+      memo: "Repair fee payout (test fixture)",
+    });
+    const fullReadSpy = vi.spyOn(repo, "listLedgerEntries").mockImplementation(
+      async () => {
+        throw new Error("processRecovery 不该整表读账本（#3560 拆 4）");
+      },
+    );
+    const forAccountsSpy = vi.spyOn(repo, "listLedgerEntriesForAccounts");
+
+    const action = await recovery.processRecovery({
+      workerId: "worker-1",
+      kind: "write_off",
+      amount: "100",
+      reason: REASON,
+      operatorId: "operator-1",
+    });
+
+    // 扣回金额与改动前相同：全部 10_000（别的 Worker 的欠款不掺进来）。
+    expect(action).toMatchObject({
+      workerId: "worker-1",
+      kind: "write_off",
+      amount: 10_000,
+    });
+    expect(forAccountsSpy).toHaveBeenCalledTimes(1);
+    expect(forAccountsSpy.mock.calls[0]![0]).toEqual(["RECOVERY:worker-1"]);
+    // 写入的分录与改动前相同：WRITEOFF → RECOVERY:worker-1，只有这一条
+    //（先恢复整表读，测试自身的断言还要用它）。
+    fullReadSpy.mockRestore();
+    const entries = await repo.listLedgerEntries();
+    expect(entries).toHaveLength(4);
+    expect(entries.at(-1)).toMatchObject({
+      from: WRITEOFF_ACCOUNT,
+      to: "RECOVERY:worker-1",
+      amount: 10_000,
+    });
   });
 });
 

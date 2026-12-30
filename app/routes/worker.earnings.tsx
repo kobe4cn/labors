@@ -3,8 +3,9 @@
 // Assignment 一行的资金状态徽章）与本人的 Payout 记录（倒序，含新批次
 // 的批次行）。汇总与按单状态都在纯函数里（app/worker/earnings.ts、
 // app/worker/assignment-funds.ts），loader 只取数（Assignment 按工人一条
-// listAssignmentsForWorker（#3299），listLedgerEntries / listPayouts /
-// listJobs 全表一条，批次行走 listPayoutLinesForWorker 的掩码读法，
+// listAssignmentsForWorker（#3299），listPayouts / listJobs 全表一条，
+// 账本按账户一条读（#3560 拆 4：本人四个资金科目加本人各单的
+// SECURED），批次行走 listPayoutLinesForWorker 的掩码读法，
 // ADR 0015）并只下发它们的返回
 // 对象加 lang——账本条目、余额表、批次的 reference / operatorId、批次
 // 行的 payableEntryIds、完整账号都不下发（金额是敏感数据，也不写日志）。
@@ -84,17 +85,28 @@ export async function loader({ request }: Route.LoaderArgs) {
   const user = await requireRole(request, "worker");
   const lang = await getLang(request, { user });
   const repo = getServerRepository();
-  const [assignments, ledgerEntries, payouts, batchLines, jobs] =
-    await Promise.all([
-      // 汇总与资金视图都只算本人的 Assignment：按人一条查询（#3299），
-      // 不整表扫。
-      repo.listAssignmentsForWorker(user.id),
-      repo.listLedgerEntries(),
-      repo.listPayouts(),
-      repo.listPayoutLinesForWorker(user.id),
-      // 全表一条查询（查库次数是常数），配标题与价格用。
-      repo.listJobs(),
-    ]);
+  const [assignments, payouts, batchLines, jobs] = await Promise.all([
+    // 汇总与资金视图都只算本人的 Assignment：按人一条查询（#3299），
+    // 不整表扫。
+    repo.listAssignmentsForWorker(user.id),
+    repo.listPayouts(),
+    repo.listPayoutLinesForWorker(user.id),
+    // 全表一条查询（查库次数是常数），配标题与价格用。
+    repo.listJobs(),
+  ]);
+  // 账本按账户读（#3560 拆 4）：要等本人 Assignment 返回才能拼全账户
+  // 列表。五个数要用 PAYABLE / RECOVERY / PAYOUT_PENDING / PAIDOUT 四个
+  // 本人账户（PAYOUT_PENDING → PAIDOUT 的分录不经过 PAYABLE，漏传会让
+  // 转账中偏大、已打款少算）；按单资金视图要用本人每张单的
+  // SECURED:<jobId>（Set 去重，含已完成的）。打款、扣回、Recovery 的
+  // 分录可能没有 jobId，不能改成按单读。
+  const ledgerEntries = await repo.listLedgerEntriesForAccounts([
+    `PAYABLE:${user.id}`,
+    `RECOVERY:${user.id}`,
+    `PAYOUT_PENDING:${user.id}`,
+    `PAIDOUT:${user.id}`,
+    ...new Set(assignments.map((assignment) => `SECURED:${assignment.jobId}`)),
+  ]);
   const earnings = workerEarnings(
     user.id,
     assignments,

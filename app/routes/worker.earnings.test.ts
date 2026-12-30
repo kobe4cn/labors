@@ -586,12 +586,13 @@ describe("/worker/earnings loader：本人的汇总与 Payout 记录", () => {
 
     // 查库次数不变（AC 3，#1101 口径）：补行复用 loader 已查出的五份数据，
     // 五个取数方法各仍只调 1 次（#3364 起 Assignment 走按工人的
-    // listAssignmentsForWorker，不再整表）。
+    // listAssignmentsForWorker；#3560 拆 4 起账本走按账户的
+    // listLedgerEntriesForAccounts，都不再整表）。
     const repo = workerRouteState.repo!;
     const spies = (
       [
         "listAssignmentsForWorker",
-        "listLedgerEntries",
+        "listLedgerEntriesForAccounts",
         "listPayouts",
         "listPayoutLinesForWorker",
         "listJobs",
@@ -677,5 +678,165 @@ describe("/worker/earnings loader：本人的汇总与 Payout 记录", () => {
     // listAssignmentsForWorker 恰好 1 次。
     expect(few.listAssignments).toBeUndefined();
     expect(few.listAssignmentsForWorker).toBe(1);
+  });
+});
+
+// #3560 拆 4：账本改按账户读。整表读 listLedgerEntries 在 loader 里 stub
+// 成抛错——再调用就直接失败，比断言计数更早暴露；ForAccounts 恰好 1 次、
+// 参数恰好是本人的账户；加 100 条别的工人的分录前后整份下发一致（查库
+// 次数不随全表分录数增长，写法照本文件 #3364 的 Assignment 用例）。
+describe("/worker/earnings loader：按账户读账本（#3560 拆 4）", () => {
+  it("查库次数不随全表分录数增长：加 100 条别的工人的分录后五个数、打款记录与各单行逐项不变；listLedgerEntries 0 次，listLedgerEntriesForAccounts 恰好 1 次且只传本人账户", async () => {
+    const { loader, commitLogin, marketplace } = await loadEarnings();
+    await seedWorkerRouteUsers(workerRouteState.repo!);
+    // 本人两份数据：进行中的单（SECURED 12_000 → 锁定中）与已验收的单
+    //（SECURED → PAYABLE 进账 → 待打款、按单行待结算）；另直接记
+    // Recovery 欠款与三笔没有 jobId 的打款分录——PAYOUT_PENDING 一笔
+    // 4_000 在途、一笔 5_000 已登记进 PAIDOUT。漏传 PAYOUT_PENDING /
+    // PAIDOUT 账户时不会报错、只会算少（拆 3 的坑）：这两笔凑成一对，
+    // 转账中偏大、已打款少算都会被下面的逐项断言抓住。
+    const repo = workerRouteState.repo!;
+    const open = await seedFundedJob(0);
+    await marketplace.grab("worker-1", open);
+    const accepted1 = await seedAcceptedAssignment(marketplace, 1);
+    await oweRecovery("worker-1", 3_000);
+    const payoutAt = new Date("2027-01-10T09:00:00Z");
+    await repo.appendLedgerEntry({
+      at: payoutAt,
+      from: "PAYABLE:worker-1",
+      to: "PAYOUT_PENDING:worker-1",
+      amount: 4_000,
+      memo: "Payout batch (test fixture)",
+    });
+    await repo.appendLedgerEntry({
+      at: payoutAt,
+      from: "PAYABLE:worker-1",
+      to: "PAYOUT_PENDING:worker-1",
+      amount: 5_000,
+      memo: "Payout batch (test fixture)",
+    });
+    await repo.appendLedgerEntry({
+      at: payoutAt,
+      from: "PAYOUT_PENDING:worker-1",
+      to: "PAIDOUT:worker-1",
+      amount: 5_000,
+      memo: "Payout transferred (test fixture)",
+    });
+    const accepted1JobId = (await repo.getAssignment(accepted1))!.jobId;
+    const cookie = await commitLogin(new Request("http://x/"), "worker-1");
+
+    // 写法照 operator.jobs.$jobId.ledger.test.ts 的 #3572 用例：整表读
+    // stub 成抛错；ForAccounts 记参数；再换 countingProxy 比较加 100 条
+    // 前后的整份 repo 调用表。
+    vi.spyOn(repo, "listLedgerEntries").mockImplementation(async () => {
+      throw new Error("loader 不该整表读账本（#3560 拆 4）");
+    });
+    const forAccountsSpy = vi.spyOn(repo, "listLedgerEntriesForAccounts");
+    const repoCounted = countingProxy(repo);
+    workerRouteState.repo = repoCounted.proxy;
+    type EarningsResult = {
+      locked: number;
+      payable: number;
+      inTransfer: number;
+      recoveryOutstanding: number;
+      recoveryNextDeduction: number;
+      paidTotal: number;
+      payouts: unknown[];
+      assignmentFunds: Array<{
+        jobId: string;
+        title: string;
+        amount: number;
+        breakdown: Record<string, number>;
+        status: string;
+      }>;
+    };
+    const runLoader = async (): Promise<EarningsResult> => {
+      repoCounted.reset();
+      return (await loader(
+        loaderArgs({ Cookie: cookie }),
+      )) as unknown as EarningsResult;
+    };
+
+    const withFew = await runLoader();
+    // 逐项断言（验收标准）：可结算金额、Recovery 余额、转账中、已打款
+    // 累计、各单托管余额。payable = 12_000 − 4_000 − 5_000 = 3_000；
+    // 下次扣回 = min(3_000, floor(3_000 / 2)) = 1_500（RECOVERY 欠 3_000）。
+    expect(withFew.locked).toBe(12_000);
+    expect(withFew.payable).toBe(3_000);
+    expect(withFew.inTransfer).toBe(4_000);
+    expect(withFew.recoveryOutstanding).toBe(3_000);
+    expect(withFew.recoveryNextDeduction).toBe(1_500);
+    expect(withFew.paidTotal).toBe(5_000);
+    expect(withFew.payouts).toEqual([]);
+    // 各单托管余额：锁定中的 12_000 一行、已验收待结算的 12_000 一行。
+    expect(withFew.assignmentFunds).toHaveLength(2);
+    expect(withFew.assignmentFunds).toEqual(
+      expect.arrayContaining([
+        { jobId: open, title: "Garden tidy-up", amount: 12_000, breakdown: { jobPrice: 12_000, variation: 0, callOutFee: 0, repairFee: 0, dispute: 0, other: 0 }, status: "locked" },
+        { jobId: accepted1JobId, title: "Garden tidy-up", amount: 12_000, breakdown: { jobPrice: 12_000, variation: 0, callOutFee: 0, repairFee: 0, dispute: 0, other: 0 }, status: "payable" },
+      ]),
+    );
+    const few = { ...repoCounted.calls };
+
+    // 100 条别的工人的分录：worker-2 的五类账户（SECURED 用不存在的
+    // job id，fake 不校验）各 20 条，凑满 100。页面数据一个数都不变。
+    for (let i = 0; i < 20; i++) {
+      await repo.appendLedgerEntry({
+        at: payoutAt,
+        from: "REQUESTER:requester-1",
+        to: `SECURED:other-job-${i}`,
+        amount: 1_000,
+        memo: "Secured Amount (test fixture)",
+      });
+      await repo.appendLedgerEntry({
+        at: payoutAt,
+        from: `RECOVERY:worker-2`,
+        to: "GUARANTEE",
+        amount: 1_000,
+        memo: "Recovery for warranty claim (test fixture)",
+      });
+      await repo.appendLedgerEntry({
+        at: payoutAt,
+        from: "GUARANTEE",
+        to: "PAYABLE:worker-2",
+        amount: 1_000,
+        memo: "Repair fee payout (test fixture)",
+      });
+      await repo.appendLedgerEntry({
+        at: payoutAt,
+        from: "PAYABLE:worker-2",
+        to: "PAYOUT_PENDING:worker-2",
+        amount: 1_000,
+        memo: "Payout batch (test fixture)",
+      });
+      await repo.appendLedgerEntry({
+        at: payoutAt,
+        from: "PAYOUT_PENDING:worker-2",
+        to: "PAIDOUT:worker-2",
+        amount: 1_000,
+        memo: "Payout transferred (test fixture)",
+      });
+    }
+
+    const withMany = await runLoader();
+    expect(withMany).toEqual(withFew);
+    const many = { ...repoCounted.calls };
+    expect(many).toEqual(few);
+
+    // 整表读 0 次（stub 在，调了直接失败；这里再断言计数表兜一层），
+    // 两轮各一次，参数恰好是本人的账户：四个资金科目加本人各单的
+    // SECURED（去重后两单各一）。
+    expect(few.listLedgerEntries).toBeUndefined();
+    const wantAccounts = [
+      "PAYABLE:worker-1",
+      "RECOVERY:worker-1",
+      "PAYOUT_PENDING:worker-1",
+      "PAIDOUT:worker-1",
+      `SECURED:${open}`,
+      `SECURED:${accepted1JobId}`,
+    ];
+    expect(forAccountsSpy).toHaveBeenCalledTimes(2);
+    expect(forAccountsSpy.mock.calls[0]![0]).toEqual(wantAccounts);
+    expect(forAccountsSpy.mock.calls[1]![0]).toEqual(wantAccounts);
   });
 });

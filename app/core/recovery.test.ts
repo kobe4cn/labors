@@ -1,4 +1,4 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 
 import {
   FakeClock,
@@ -471,5 +471,42 @@ describe("recoveryStaleRule", () => {
       (await store.getRepairByClaim(claim.id))?.recoveryEscalatedAt,
     ).toEqual(clock.now());
     expect((await store.get(claim.id))?.status).toBe("closed");
+  });
+
+  // #3560 拆 4：账本改按账户读。整表读 listLedgerEntries stub 成抛错
+  // ——再调用就直接失败；ForAccounts 恰好 1 次、只传涉事 Worker 的
+  // RECOVERY 账户；别的 Worker（有欠款但没有可升级对象）的账户不传，
+  // 输出与改动前相同（该标的标、该结清的结清）。
+  it("按账户读涉事 Worker 的 RECOVERY：别人的账户不传、有欠款但不欠账的单不受影响，listLedgerEntries 0 次", async () => {
+    const { clock, repo, store, marketplace } = await setup();
+    const stale1 = await store.insert(guaranteedClaim("w1", 1));
+    const stale2 = await store.insert(guaranteedClaim("w2", 2));
+    await oweRecovery(repo, "w1", 8_000);
+    await oweRecovery(repo, "w2", 4_000);
+    // w3 有欠款但没有可升级对象：不在 byWorker 里，账户不该被读。
+    await oweRecovery(repo, "w3", 2_000);
+    const fullReadSpy = vi.spyOn(repo, "listLedgerEntries").mockImplementation(
+      async () => {
+        throw new Error("recoveryStaleRule 不该整表读账本（#3560 拆 4）");
+      },
+    );
+    const forAccountsSpy = vi.spyOn(repo, "listLedgerEntriesForAccounts");
+
+    clock.set(new Date(NOW.getTime() + RECOVERY_STALE_MS));
+    await marketplace.advanceToNow();
+
+    // 输出与改动前相同：两名涉事 Worker 的 Claim 都升级；w3 没有单，
+    // 不受影响；也没有人被误标已结清（都有欠款）。
+    expect((await store.get(stale1.id))?.status).toBe("recoveryEscalated");
+    expect((await store.get(stale2.id))?.status).toBe("recoveryEscalated");
+    expect((await store.get(stale1.id))?.recoverySettledAt).toBeUndefined();
+    expect((await store.get(stale2.id))?.recoverySettledAt).toBeUndefined();
+    expect(forAccountsSpy).toHaveBeenCalledTimes(1);
+    // 按账插入序，byWorker 的键序不保证——排序后比对账户集合。
+    expect([...forAccountsSpy.mock.calls[0]![0]].sort()).toEqual([
+      "RECOVERY:w1",
+      "RECOVERY:w2",
+    ]);
+    fullReadSpy.mockRestore();
   });
 });

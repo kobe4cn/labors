@@ -106,7 +106,9 @@ export async function loader({ request }: Route.LoaderArgs) {
     repo.listJobs(),
     // 本页只用本人的 Assignment：按人一条查询（#3299），不整表扫。
     repo.listAssignmentsForWorker(user.id),
-    repo.listLedgerEntries(),
+    // 账本按账户读（#3560 拆 4）：本页账本只喂 outstandingRecovery 算
+    // 本人未结 Recovery，只读本人一个账户。
+    repo.listLedgerEntriesForAccounts([`RECOVERY:${user.id}`]),
     // #1570：本人的 Claim 一次查回再在内存里挑 open 的，不逐行查
     //（查库次数不随单数增长）。
     claimStore.listByWorker(user.id),
