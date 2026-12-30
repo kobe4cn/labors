@@ -482,7 +482,7 @@ test.describe.serial("工单资金流水页（#2822）", () => {
         ),
       ).toBe(12_000 + 600 + 370);
       await expect(cancelledTotalsCard).not.toContainText(
-        "Platform service fee",
+        "Platform Service Fee",
       );
       await expect(cancelledTotalsCard).not.toContainText("Payment Fee");
 
@@ -783,7 +783,7 @@ test.describe.serial("工单资金流水页（#2822）", () => {
         await totalsRowCents(totalsCard, "Refund shortfall"),
       ).toBe(100);
       await expect(totalsCard).not.toContainText("Refund awaiting dispatch");
-      await expect(totalsCard).not.toContainText("Platform service fee");
+      await expect(totalsCard).not.toContainText("Platform Service Fee");
       await expect(totalsCard).not.toContainText("Payment Fee");
 
       // zh：差额行「未自动退回」、三条备注「退款 · 工单价格 / 服务费 /
