@@ -6800,9 +6800,16 @@ test.describe.serial("主链路", () => {
       );
       await stale.getByRole("button", { name: "Update price" }).click();
       expect((await conflict).status()).toBe(409);
+      // 状态没变、只有价格变了：价格专用提示带重读到的当前价（#3435）。
+      await expect(
+        stale.getByRole("alert").filter({
+          hasText:
+            "The price was just changed to NZ$80.00. Please check it before changing again.",
+        }),
+      ).toHaveCount(1);
       await expect(
         stale.getByText("This job's status has changed", { exact: false }),
-      ).toBeVisible();
+      ).toHaveCount(0);
       await expect(stale.getByText("Something went wrong")).toHaveCount(0);
       expect((await repo.getJob(job.id))?.price).toBe(8000);
       expect(
@@ -24987,8 +24994,10 @@ test.describe.serial("主链路", () => {
           exact: true,
         }),
       ).toBeVisible();
+      // #3533：理由标签单独一段，理由正文经 TranslatedText 渲染。
+      await expect(notice.getByText("Reason:", { exact: true })).toBeVisible();
       await expect(
-        notice.getByText("Reason: Repeated no-shows", { exact: true }),
+        notice.getByText("Repeated no-shows", { exact: true }),
       ).toBeVisible();
       // 位置：紧跟在 PageHeader（含 h1）之后。
       await expect(
@@ -25060,8 +25069,10 @@ test.describe.serial("主链路", () => {
           exact: true,
         }),
       ).toBeVisible();
+      // #3533：理由标签单独一段，理由正文经 TranslatedText 渲染。
+      await expect(notice.getByText("Reason:", { exact: true })).toBeVisible();
       await expect(
-        notice.getByText("Reason: Repeated no-shows", { exact: true }),
+        notice.getByText("Repeated no-shows", { exact: true }),
       ).toBeVisible();
       await fullPageScreenshot(page, "test-results/worker-2010-ban-notice-jobs-en.png");
 

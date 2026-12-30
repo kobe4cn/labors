@@ -1300,7 +1300,12 @@ export const ledgerEntries = pgTable("ledger_entries", {
   amount: cents("amount"),
   jobId: text("job_id"),
   memo: text("memo").notNull(),
-});
+  // 按单读账本分录（#3513）：claimJobRefundedNotice 的退款分录扫描、
+  // 运营 Job 流水、发单方详情页资金明细都按 job_id 过滤并按 seq 排序；
+  // 账本只追加不删，表线性增长，没有索引就是全表扫描。
+}, (table) => [
+  index("ledger_entries_job_id_seq_idx").on(table.jobId, table.seq),
+]);
 
 /**
  * 已对 PaymentIntent 发出的网关退款（#862）：幂等键是 ledger_entry_id

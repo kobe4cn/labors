@@ -23,7 +23,11 @@ import {
   isCheckInTooEarlyError,
 } from "../core/check-in-rejected";
 import type { Marketplace } from "../core/marketplace";
-import { createMarketplace, NothingToPayError } from "../core/marketplace";
+import {
+  createMarketplace,
+  NothingToPayError,
+  PayoutPreviewChangedError,
+} from "../core/marketplace";
 import {
   isJobPriceChangedError,
   type PublishJobInput,
@@ -4067,6 +4071,38 @@ describePg("claimJobRefundedNotice 与两进程并发派发（PG，#3298）", ()
     expect(rows.rows).toEqual([{ job_id: jobId, last_entry_id: entryId }]);
   });
 
+  it("还有待派发分录时 claim 不写占位：job_refunded_notices 行数为 0，退满后才有占位（#3513）", async () => {
+    const payments = new FakePaymentGateway();
+    const { jobId, entryId, intentId } = await seedPending(4, payments);
+
+    // 还有待派发分录：claim 返回 null，也不写占位。契约 handle 拿不到
+    // 连接池，行数断言在这里做：去掉「还有待派发就不占位」的检查，
+    // 第一次 claim 就会插行，这条断言变红
+    expect(await repoA.claimJobRefundedNotice(jobId)).toBeNull();
+    const before = await poolA.query<{ n: number }>(
+      "select count(*)::int as n from job_refunded_notices where job_id = $1",
+      [jobId],
+    );
+    expect(before.rows[0].n).toBe(0);
+
+    // 对照：分录退满后再 claim 才占位，行数变 1——保证上面的 0 不是
+    // 空过（比如查询本身写错）
+    await repoA.recordGatewayRefund({
+      ledgerEntryId: entryId,
+      jobId,
+      paymentIntentId: intentId,
+      amount: 10_000,
+      reference: `re_claim_${intentId}`,
+      createdAt: AT,
+    });
+    expect(await repoA.claimJobRefundedNotice(jobId)).toBe(entryId);
+    const after = await poolA.query<{ n: number }>(
+      "select count(*)::int as n from job_refunded_notices where job_id = $1",
+      [jobId],
+    );
+    expect(after.rows[0].n).toBe(1);
+  });
+
   it("两个调度进程同时各派发一轮：每个退满的 Job 恰好一条 jobRefunded，退款只落一笔", async () => {
     // 两个进程共用同一网关替身：第二个进程的重放拿到同一笔退款、落库
     // 被 ON CONFLICT 吞掉，两边都能走完轮次、都到占位——通知恰好一条
@@ -4846,6 +4882,124 @@ describePg("listActiveOpenJobPhases EXPLAIN（PG 专属，#3485）", () => {
         type === "Seq Scan" && relationNames[i] === "job_open_phases",
     );
     expect(seqScanOnPhases).toEqual([]);
+  });
+});
+
+// 按单读账本分录走索引（#3513，PG 专属）：ledger_entries 原本只有 id 主
+// 键和 seq 唯一索引，claimJobRefundedNotice、listRegistrableRefundEntries
+// 按 job_id 过滤都全表扫；账本只追加不删，规模线性增长。EXPLAIN 断言走
+// ledger_entries_job_id_seq_idx（#3485 同款写法）。
+describePg("claimJobRefundedNotice / listRegistrableRefundEntries EXPLAIN（PG 专属，#3513）", () => {
+  let pool: Pool;
+  let repo: PostgresRepository;
+  const AT = new Date("2026-06-02T09:30:00.000Z");
+
+  beforeAll(async () => {
+    pool = new Pool({ connectionString: pgTestUrl() });
+    await runMigrations(pool);
+  });
+
+  afterAll(async () => {
+    await pool.end();
+  });
+
+  beforeEach(async () => {
+    await truncateAll(pool);
+    repo = new PostgresRepository(pool);
+  });
+
+  /** 5 万条退款形状分录分散到 5000 个 job_id（每单 10 条）：统计里单
+   *  个 job_id 只占 0.02%，规划器该走索引而不是全表；两用例共用。 */
+  async function seedLedger(): Promise<string> {
+    await pool.query(
+      `INSERT INTO ledger_entries (id, at, from_account, to_account, amount, job_id, memo)
+       SELECT 'explain-entry-' || g, $1,
+          'SECURED:explain-job-' || ((g % 5000) + 1), 'REQUESTER:requester-1',
+          1000, 'explain-job-' || ((g % 5000) + 1), 'Refund Secured Amount'
+       FROM generate_series(1, 50000) AS g`,
+      [AT],
+    );
+    // ANALYZE 刷新统计：truncate 后 reltuples 归 0，不刷新规划器看不见规模差
+    await pool.query("ANALYZE ledger_entries");
+    return "explain-job-1";
+  }
+
+  /** 在 client 事务里 EXPLAIN（SET LOCAL 只在事务里生效，#3485 同款）：
+   *  关 seqscan 和 bitmapscan，逼计划在索引之间表态，必须走本票的索引。 */
+  async function explainPlan(sql: { text: string; values: unknown[] }) {
+    const client = await pool.connect();
+    const nodeTypes: string[] = [];
+    const indexNames: string[] = [];
+    const relationNames: string[] = [];
+    let rolledBack = false;
+    try {
+      await client.query("BEGIN");
+      await client.query("SET LOCAL enable_seqscan = off");
+      await client.query("SET LOCAL enable_bitmapscan = off");
+      const explained = await client.query<{ "QUERY PLAN": unknown }>(
+        `EXPLAIN (FORMAT JSON) ${sql.text}`,
+        sql.values,
+      );
+      await client.query("ROLLBACK");
+      rolledBack = true;
+      const plan = explained.rows[0]?.["QUERY PLAN"];
+      assert(Array.isArray(plan));
+      const [entry] = plan;
+      assert(typeof entry === "object" && entry !== null && "Plan" in entry);
+      collectPlanNodes(entry.Plan, nodeTypes, indexNames, relationNames);
+    } finally {
+      // EXPLAIN 半路抛错也不能把开着一个事务的连接还回池（写法同 #1608
+      // 用例：行锁没放开先 ROLLBACK）
+      if (!rolledBack) await client.query("ROLLBACK").catch(() => {});
+      client.release();
+    }
+    return { nodeTypes, indexNames, relationNames };
+  }
+
+  /** 断言计划走 ledger_entries_job_id_seq_idx 且 ledger_entries 上没有
+   *  Seq Scan：先断言索引名确实出现，计划坏了不能让否定断言空过。 */
+  function expectPlanUsesJobIdIndex({
+    nodeTypes,
+    indexNames,
+    relationNames,
+  }: {
+    nodeTypes: string[];
+    indexNames: string[];
+    relationNames: string[];
+  }) {
+    expect(indexNames).toContain("ledger_entries_job_id_seq_idx");
+    expect(relationNames).toHaveLength(nodeTypes.length);
+    const seqScanOnLedger = nodeTypes.filter(
+      (type, i) => type === "Seq Scan" && relationNames[i] === "ledger_entries",
+    );
+    expect(seqScanOnLedger).toEqual([]);
+  }
+
+  /** spy 出方法的 SQL 文本与参数（#3485 同款：mockRestore 清调用记录，
+   *  次数与 SQL、参数都得在 try 里先取）。 */
+  async function sqlOf(repoCall: () => Promise<unknown>) {
+    const query = vi.spyOn(pool, "query");
+    try {
+      await repoCall();
+      expect(query).toHaveBeenCalledTimes(1);
+      const [call] = query.mock.calls;
+      assert(call !== undefined);
+      return sqlAndValuesOf(call);
+    } finally {
+      query.mockRestore();
+    }
+  }
+
+  it("claimJobRefundedNotice 的 SQL 走 job_id 索引、ledger_entries 无 Seq Scan", async () => {
+    const jobId = await seedLedger();
+    const sql = await sqlOf(() => repo.claimJobRefundedNotice(jobId));
+    expectPlanUsesJobIdIndex(await explainPlan(sql));
+  });
+
+  it("listRegistrableRefundEntries 的 SQL 走 job_id 索引、ledger_entries 无 Seq Scan", async () => {
+    const jobId = await seedLedger();
+    const sql = await sqlOf(() => repo.listRegistrableRefundEntries(jobId));
+    expectPlanUsesJobIdIndex(await explainPlan(sql));
   });
 });
 
@@ -8496,6 +8650,52 @@ describePg("两个进程（独立连接池）的 runPayout / advanceToNow 互斥
     expect(pendingForW1).toHaveLength(1);
     expect(pendingForW1[0]!.amount).toBe(10_000);
     expect(balances(entriesAfter).get("PAYOUT_PENDING:w1")).toBe(10_000);
+  });
+
+  it("A 池预览后 B 池另入账一条应付：A 池带旧指纹的 runPayout 被拒，批次与账本分录条数都不变（#3531）", async () => {
+    const repoA = new PostgresRepository(poolA);
+    const marketA = marketplace(repoA);
+    // B 池是另一个进程（独立连接池）：它看到的账本要等 A 池写入提交后。
+    const marketB = marketplace(new PostgresRepository(poolB));
+    await repoA.createUser({ id: "w1", phone: "+64219993018", role: "worker" });
+    await saveWorkerBankAccountFixture(repoA, "w1");
+    await acceptedJob(marketA, "r1", "w1");
+    const preview = await marketA.previewPayout();
+    // 前提防空过：预览确实有可入批的行，且带指纹
+    expect(preview.lines).toHaveLength(1);
+    expect(preview.fingerprint).toMatch(/^[0-9a-f]{64}$/);
+
+    // B 池另入账一条应付分录（Additional Bonus 记 BONUS → PAYABLE:w1）；
+    // additional_bonuses.operator_id 外键到 users，先建发放人。
+    await repoA.createUser({
+      id: "op-b",
+      phone: "+64219993019",
+      role: "operator",
+    });
+    await marketB.grantAdditionalBonus(
+      "op-b",
+      "w1",
+      "1.00",
+      "Thanks for the extra mile",
+      "pg-3531-bonus",
+    );
+    const payoutsBefore = await repoA.listPayouts();
+    const ledgerBefore = await repoA.listLedgerEntries();
+
+    await expect(
+      marketA.runPayout("op-1", { fingerprint: preview.fingerprint }),
+    ).rejects.toBeInstanceOf(PayoutPreviewChangedError);
+
+    // 被拒：库内批次、批次行、账本分录条数都不变
+    expect(await repoA.listPayouts()).toHaveLength(payoutsBefore.length);
+    expect(await repoA.listPayoutLines()).toHaveLength(0);
+    expect(await repoA.listLedgerEntries()).toHaveLength(ledgerBefore.length);
+    // 指纹一致后可照常建批：证明被拒的是指纹、不是别的原因
+    const fresh = await marketA.previewPayout();
+    const payout = await marketA.runPayout("op-1", {
+      fingerprint: fresh.fingerprint,
+    });
+    expect((await repoA.getPayoutBatch(payout.id))!.lines).toHaveLength(1);
   });
 
   it("runPayout 建批写到第二行才失败：批次、批次行、账本条目整批回滚，条数和调用前一样（#1386）", async () => {

@@ -924,3 +924,19 @@ describe("迁移白名单只放行 0122 的挡全表清空触发器（#3315，AU
     );
   });
 });
+
+describe("ledger_entries job_id 索引迁移：一句 CREATE INDEX（#3513）", () => {
+  const files = migrationFiles().filter((name) => name.startsWith("0124_"));
+
+  it("drizzle 下有且只有一个 0124 迁移", () => {
+    expect(files, "drizzle/ 下应有且只有一个 0124_ 迁移").toHaveLength(1);
+  });
+
+  it("恰好一句 CREATE INDEX ledger_entries_job_id_seq_idx，列为 (job_id, seq)", () => {
+    const sql = readFileSync(`drizzle/${files[0]}`, "utf8");
+    const statements = sql.split("--> statement-breakpoint").map((s) => s.trim());
+    expect(statements).toEqual([
+      'CREATE INDEX "ledger_entries_job_id_seq_idx" ON "ledger_entries" USING btree ("job_id","seq");',
+    ]);
+  });
+});
