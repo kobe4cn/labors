@@ -1,0 +1,2 @@
+CREATE INDEX "assignments_no_show_at_idx" ON "assignments" USING btree ("no_show_at") WHERE no_show_at IS NOT NULL;--> statement-breakpoint
+CREATE INDEX "assignments_abandoned_at_idx" ON "assignments" USING btree ("abandoned_at") WHERE abandoned_at IS NOT NULL;

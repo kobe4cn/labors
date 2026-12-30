@@ -355,6 +355,25 @@ describePg("迁移", () => {
     ]);
   });
 
+  // #3602：#3545 的奖金候选月份窄查询对 no_show_at / abandoned_at 各
+  // 有一个 IS NOT NULL 时间条件，与 accepted_at 的条件 OR 在一起。没有
+  // 对应的部分索引时规划器只能按 seq 全表扫描逐行过滤；断言建出来的
+  // 部分索引定义本身（谓词也要一致，查询里的显式 IS NOT NULL 才能蕴含
+  // 它们）。
+  it("迁移给 assignments 的 no_show_at 与 abandoned_at 建了部分索引（#3602）", async () => {
+    const { rows } = await pool.query<{ indexdef: string }>(
+      `SELECT indexdef FROM pg_indexes
+        WHERE indexname IN
+          ('assignments_abandoned_at_idx',
+           'assignments_no_show_at_idx')
+        ORDER BY indexname`,
+    );
+    expect(rows.map((row) => row.indexdef)).toEqual([
+      "CREATE INDEX assignments_abandoned_at_idx ON public.assignments USING btree (abandoned_at) WHERE (abandoned_at IS NOT NULL)",
+      "CREATE INDEX assignments_no_show_at_idx ON public.assignments USING btree (no_show_at) WHERE (no_show_at IS NOT NULL)",
+    ]);
+  });
+
   // #3110：迁移给存量行补的默认值是 custom——实际查库验证（迁移跑过
   // 之后 information_schema 里的列默认值）。
   it("auto_grab_rules.slot_mode 迁移默认值是 custom（#3110）", async () => {
