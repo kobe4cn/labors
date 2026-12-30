@@ -59,6 +59,48 @@ describe("quoteFees", () => {
     });
   });
 
+  it("初始全局费率（5% + $0、2.7% + $0.30）：NZ$120 → 600 / 370，合计 12970", () => {
+    const category = {
+      ...PRESET_CATEGORIES.find((c) => c.id === "house-cleaning")!,
+      feeFollowsGlobal: true,
+    };
+    const rates: FeeRates = {
+      serviceFee: { bps: 500, fixed: 0 },
+      paymentFee: { bps: 270, fixed: 30 },
+    };
+    expect(quoteFees(category, rates, 12_000)).toEqual({
+      serviceFeeCents: 600,
+      paymentFeeCents: 370,
+    });
+  });
+
+  it("Service Fee「不收」（不跟随全局 + 0/0）：Service Fee 为 0，支付手续费基数只有价格", () => {
+    const category = {
+      ...PRESET_CATEGORIES.find((c) => c.id === "house-cleaning")!,
+      feeFollowsGlobal: false,
+      serviceFeeRate: { bps: 0, fixed: 0 },
+    };
+    // 支付手续费跟随全局：12000 × 3% = 360 + 10 = 370。
+    expect(quoteFees(category, RATES, 12_000)).toEqual({
+      serviceFeeCents: 0,
+      paymentFeeCents: 370,
+    });
+  });
+
+  it("全局费率关闭（两项 0/0）：跟随全局的 Category 两项费用都为 0", () => {
+    const category = {
+      ...PRESET_CATEGORIES.find((c) => c.id === "house-cleaning")!,
+      feeFollowsGlobal: true,
+    };
+    const zero: FeeRates = {
+      serviceFee: { bps: 0, fixed: 0 },
+      paymentFee: { bps: 0, fixed: 0 },
+    };
+    expect(quoteFees(category, zero, 12_000)).toEqual({
+      serviceFeeCents: 0,
+      paymentFeeCents: 0,
+    });
+  });
 });
 
 describe("readQuotedFees", () => {
