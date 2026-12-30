@@ -14,11 +14,14 @@ import { Button } from "../ui/button";
 import { Card } from "../ui/card";
 import { EmptyState } from "../ui/empty-state";
 import { PageHeader } from "../ui/page-header";
+import { MachineTranslatedMark } from "../ui/translated-text";
 
 /** 与 notifications-page.server 的 NotificationRow 同形（loader 序列化后）。 */
 export interface NotificationListRow {
   id: string;
   text: string;
+  /** 正文插的是机器译文时 loader 下发的未截断原始理由（#3536）。 */
+  original?: string;
   read: boolean;
   createdAt: string;
 }
@@ -102,6 +105,27 @@ export function NotificationList({
                     </span>
                   </button>
                 </Form>
+                {/* 机翻标记与「查看原文」展开区只属于用了译文的条目
+                    （#3536）：不能放进上面的 <button>（可点元素里嵌
+                    details）也不能放进 <p>（p 里放不进 details，SSR 输出
+                    会被解析器拆开、水合报错），放条目层级。同语言的行
+                    （loader 不下发 original）DOM 与原来完全一致。summary
+                    留 min-h-11（≥ 44px 触控），写法照 translated-text.tsx；
+                    展开区不用 min-w-0（notificationTexts 测试 helper 靠
+                    它抓正文，别让它抓到别的节点）。 */}
+                {row.original !== undefined ? (
+                  <>
+                    <MachineTranslatedMark lang={lang} />
+                    <details>
+                      <summary className="min-h-11 cursor-pointer py-3 text-xs text-muted-foreground underline">
+                        {t(lang, "common.translation.showOriginal")}
+                      </summary>
+                      <p className="mt-1 whitespace-pre-line">
+                        {row.original}
+                      </p>
+                    </details>
+                  </>
+                ) : null}
               </li>
             ))}
           </ul>

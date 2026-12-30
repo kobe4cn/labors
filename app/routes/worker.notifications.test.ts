@@ -17,9 +17,11 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
 import type { FakeNotifier } from "../core/fakes";
+import { RecordingTranslator } from "../core/fakes/translation";
 import type { NotificationEvent, User } from "../core/ports";
 import type { WorkerCredential } from "../core/ports/worker-profile";
 import { RELIABILITY_CONFIG } from "../core/reliability";
+import { t } from "../i18n";
 import type { Route } from "./+types/worker.notifications";
 import {
   allMaliciousStrings,
@@ -38,6 +40,7 @@ import {
   workerRouteMarketplaceModule,
   workerRouteRepositoryModule,
   workerRouteState,
+  workerRouteTranslationModule,
 } from "../test/worker-routes";
 import {
   notificationTexts,
@@ -46,6 +49,7 @@ import {
 
 vi.mock("../db/repository.server", () => workerRouteRepositoryModule());
 vi.mock("../core/marketplace.server", () => workerRouteMarketplaceModule());
+vi.mock("../translate/translator.server", () => workerRouteTranslationModule());
 
 beforeEach(() => {
   resetWorkerRouteState();
@@ -698,6 +702,14 @@ describe("Credential 驳回通知文案带驳回理由（#3034 1/2）：Worker �
    * 顺序）。
    */
   async function textsOf(lang: "en" | "zh-CN"): Promise<string[]> {
+    return (await rowsOf(lang)).map((row) => row.text).reverse();
+  }
+
+  /** 共用 loader 直测的完整行（新的在前，不 reverse）：断言 original
+   * 与翻译调用用（#3536）。 */
+  async function rowsOf(
+    lang: "en" | "zh-CN",
+  ): Promise<Array<{ id: string; text: string; original?: string }>> {
     vi.resetModules();
     const { loadNotificationsPage } = await import(
       "../notifications/notifications-page.server"
@@ -714,7 +726,7 @@ describe("Credential 驳回通知文案带驳回理由（#3034 1/2）：Worker �
       lang,
       new URL("http://x/worker/notifications"),
     );
-    return data.rows.map((row) => row.text).reverse();
+    return data.rows;
   }
 
   it("en：查到理由的驳回通知把理由插进文案", async () => {
@@ -726,8 +738,10 @@ describe("Credential 驳回通知文案带驳回理由（#3034 1/2）：Worker �
       "执照照片模糊，请重拍后重新上传",
     );
     await publishRejection(notifier, "cred-rej-1");
+    // 加翻译 mock（#3536）后：中文理由、en 阅读者会先机翻再插值，
+    // RecordingTranslator 的假译文是「[en] 原文」。
     expect(await textsOf("en")).toEqual([
-      "Your Credential was rejected: 执照照片模糊，请重拍后重新上传. Please update it and resubmit.",
+      "Your Credential was rejected: [en] 执照照片模糊，请重拍后重新上传. Please update it and resubmit.",
     ]);
   });
 
@@ -760,10 +774,12 @@ describe("Credential 驳回通知文案带驳回理由（#3034 1/2）：Worker �
     await publishRejection(notifier, "cred-rej-period");
     await publishRejection(notifier, "cred-rej-dot");
     await publishRejection(notifier, "cred-rej-double");
+    // en 部分走机翻（#3536）：译文先去尾标点再插值，同样不出现重复
+    // 标点；zh-CN 部分同语言不翻译，插的是原文。
     expect(await textsOf("en")).toEqual([
-      "Your Credential was rejected: 执照照片模糊，请重拍后重新上传. Please update it and resubmit.",
-      "Your Credential was rejected: 照片模糊. Please update it and resubmit.",
-      "Your Credential was rejected: 照片模糊. Please update it and resubmit.",
+      "Your Credential was rejected: [en] 执照照片模糊，请重拍后重新上传. Please update it and resubmit.",
+      "Your Credential was rejected: [en] 照片模糊. Please update it and resubmit.",
+      "Your Credential was rejected: [en] 照片模糊. Please update it and resubmit.",
     ]);
     expect(await textsOf("zh-CN")).toEqual([
       "你的 Credential 已被驳回，理由：执照照片模糊，请重拍后重新上传。请更新后重新提交。",
@@ -781,8 +797,11 @@ describe("Credential 驳回通知文案带驳回理由（#3034 1/2）：Worker �
     const reason = "𠀋".repeat(141);
     await seedRejectedCredential("cred-rej-long", reason);
     await publishRejection(notifier, "cred-rej-long");
+    // 141 个码点全是汉字，判成中文、先整条机翻（#3536）再按码点截断：
+    // 截断的是整条译文（含假译文的「[en] 」前缀，4 个码点），140 个
+    // 码点 = 前缀 + 135 个「𠀋」+ …，不切坏代理对。
     expect(await textsOf("en")).toEqual([
-      `Your Credential was rejected: ${"𠀋".repeat(140)}…. Please update it and resubmit.`,
+      `Your Credential was rejected: [en] ${"𠀋".repeat(135)}…. Please update it and resubmit.`,
     ]);
   });
 
@@ -856,8 +875,8 @@ describe("Credential 驳回通知文案带驳回理由（#3034 1/2）：Worker �
     const spy = vi.spyOn(workerRouteState.repo!, "listWorkerCredentials");
     try {
       expect(await textsOf("en")).toEqual([
-        "Your Credential was rejected: 理由一. Please update it and resubmit.",
-        "Your Credential was rejected: 理由二. Please update it and resubmit.",
+        "Your Credential was rejected: [en] 理由一. Please update it and resubmit.",
+        "Your Credential was rejected: [en] 理由二. Please update it and resubmit.",
       ]);
       expect(spy).toHaveBeenCalledTimes(1);
     } finally {
@@ -883,6 +902,180 @@ describe("Credential 驳回通知文案带驳回理由（#3034 1/2）：Worker �
     } finally {
       spy.mockRestore();
     }
+  });
+
+  // #3536：理由按阅读者语言机翻。en 读中文理由：正文插译文（去尾标点
+  // 与截断口径与原文一致），行带 original（未截断的完整原文）。
+  it("中文理由、en 阅读者：正文插英文译文，行带未截断的完整原文（original）", async () => {
+    vi.resetModules();
+    const { getServerNotifier } = await import("../core/marketplace.server");
+    const translator = new RecordingTranslator();
+    workerRouteState.translation.translator = translator;
+    const notifier = getServerNotifier() as FakeNotifier;
+    const reason = "执照照片模糊，请重拍后重新上传。";
+    await seedRejectedCredential("cred-mt-1", reason);
+    await publishRejection(notifier, "cred-mt-1");
+    const rows = await rowsOf("en");
+    expect(rows).toHaveLength(1);
+    // RecordingTranslator 的假译文是「[en] 原文」；插值前对译文去尾
+    // 标点。original 是未去标点、未截断的完整原文。
+    expect(rows[0]!.text).toBe(
+      "Your Credential was rejected: [en] 执照照片模糊，请重拍后重新上传. Please update it and resubmit.",
+    );
+    expect(rows[0]!.original).toBe(reason);
+    // 送去翻译的是完整原文（不去标点、不截断），与「我的」页共用缓存。
+    expect(translator.calls).toEqual([{ text: reason, toLang: "en" }]);
+  });
+
+  it("中文理由、zh-CN 阅读者：同语言不翻译，正文不变、行不带 original，Translator 与缓存都不调", async () => {
+    vi.resetModules();
+    const { getServerNotifier } = await import("../core/marketplace.server");
+    const translator = new RecordingTranslator();
+    workerRouteState.translation.translator = translator;
+    const notifier = getServerNotifier() as FakeNotifier;
+    await seedRejectedCredential("cred-mt-2", "执照照片模糊，请重拍后重新上传");
+    await publishRejection(notifier, "cred-mt-2");
+    const rows = await rowsOf("zh-CN");
+    expect(rows).toHaveLength(1);
+    expect(rows[0]!.text).toBe(
+      "你的 Credential 已被驳回，理由：执照照片模糊，请重拍后重新上传。请更新后重新提交。",
+    );
+    expect(rows[0]!.original).toBeUndefined();
+    // 同语言连 Translator 都不调，缓存也一次不查。
+    expect(translator.calls).toHaveLength(0);
+    expect(workerRouteState.translation.cache!.getManyCalls).toBe(0);
+  });
+
+  it("翻译上游失败：loader 照常返回、正文插原文、行不带 original，恰好记一行固定错误日志", async () => {
+    vi.resetModules();
+    const { getServerNotifier } = await import("../core/marketplace.server");
+    const err = vi.spyOn(console, "error").mockImplementation(() => {});
+    workerRouteState.translation.translator = {
+      translate: async () => {
+        throw new Error("boom");
+      },
+    };
+    const notifier = getServerNotifier() as FakeNotifier;
+    const reason = "执照照片模糊，请重拍后重新上传";
+    await seedRejectedCredential("cred-mt-3", reason);
+    await publishRejection(notifier, "cred-mt-3");
+    try {
+      const rows = await rowsOf("en");
+      expect(rows).toHaveLength(1);
+      expect(rows[0]!.text).toBe(
+        "Your Credential was rejected: 执照照片模糊，请重拍后重新上传. Please update it and resubmit.",
+      );
+      expect(rows[0]!.original).toBeUndefined();
+      // 一次失败恰好一行固定日志，不带理由正文（理由是用户内容）。
+      expect(err.mock.calls).toEqual([["内容翻译失败，显示原文（Error）"]]);
+    } finally {
+      err.mockRestore();
+    }
+  });
+
+  it("一页同时有中文驳回理由与中文 Ban 理由：合成一次批量翻译（缓存 getMany 1 次，Translator 收到 2 条完整原文）", async () => {
+    vi.resetModules();
+    const { getServerNotifier } = await import("../core/marketplace.server");
+    const translator = new RecordingTranslator();
+    workerRouteState.translation.translator = translator;
+    const notifier = getServerNotifier() as FakeNotifier;
+    const rejectReason = "执照照片模糊，请重拍后重新上传";
+    const banReason = "多次接单后无故缺席";
+    await seedRejectedCredential("cred-mt-batch", rejectReason);
+    // Ban 通知要库里真有这个 Worker（写法照 Ban 期限理由 describe）。
+    await seedWorkerRouteUsers(workerRouteState.repo!);
+    await workerRouteState.repo!.banWorker({
+      workerId: "worker-1",
+      operatorId: "operator-1",
+      reason: banReason,
+      expiresAt: null,
+      at: new Date("2026-12-29T00:00:00Z"),
+    });
+    await publishRejection(notifier, "cred-mt-batch");
+    await publish(notifier, "worker-1", { kind: "workerBanned" });
+    const rows = await rowsOf("en");
+    // 两条正文都换成译文，original 各带完整原文（新的在前：先 Ban 后
+    // 驳回）。
+    expect(rows.map((row) => row.text)).toEqual([
+      "The platform has paused you from grabbing new jobs until it lifts the pause. Reason: [en] 多次接单后无故缺席.",
+      "Your Credential was rejected: [en] 执照照片模糊，请重拍后重新上传. Please update it and resubmit.",
+    ]);
+    expect(rows.map((row) => row.original)).toEqual([banReason, rejectReason]);
+    // 整页的理由合成一批：缓存 getMany 1 次（不是每条通知一次），缺
+    // 译文逐条串行调 Translator，收到的是两条完整原文。
+    expect(workerRouteState.translation.cache!.getManyCalls).toBe(1);
+    expect(translator.calls.map((call) => call.text).sort()).toEqual(
+      [rejectReason, banReason].sort(),
+    );
+  });
+});
+
+describe("通知条目的机器翻译标记与查看原文（#3536）：页面渲染", () => {
+  const REASON = "执照照片模糊，请重拍后重新上传";
+  const TRANSLATED_ROW_TEXT = `Your Credential was rejected: [en] ${REASON}. Please update it and resubmit.`;
+
+  it("正文用了译文的条目：条目下有「Machine translated」标记，「Show original」展开区里是完整原文", async () => {
+    const { Page } = await loadNotifications();
+    const html = renderNotificationsPage("/worker/notifications", Page, {
+      lang: "en",
+      rows: [
+        {
+          id: "1",
+          text: TRANSLATED_ROW_TEXT,
+          original: REASON,
+          read: false,
+          createdAt: "2027/1/12 09:00",
+        },
+      ],
+      unread: 1,
+      olderHref: null,
+      before: null,
+    });
+    // 正文按元素恰好一条（先钉住存在且唯一，下面的断言才不空过）。
+    expect(notificationTexts(html)).toEqual([TRANSLATED_ROW_TEXT]);
+    // 标记是条目层级独立的 span，不在正文 <span class="min-w-0"> 里
+    // （notificationTexts 靠它抓正文，新节点不能撞它的选择器）。
+    expect(
+      html.match(
+        /<span class="text-xs text-muted-foreground">Machine translated<\/span>/,
+      ),
+    ).not.toBeNull();
+    // details / summary / 原文按元素断言，恰好一组。
+    const details = [
+      ...html.matchAll(
+        /<details><summary class="min-h-11[^"]*">([^<]*)<\/summary><p class="mt-1[^"]*">([^<]*)<\/p><\/details>/g,
+      ),
+    ];
+    expect(details).toHaveLength(1);
+    expect(details[0]![1]).toBe(t("en", "common.translation.showOriginal"));
+    // 展开区里是未截断的完整原文。
+    expect(details[0]![2]).toBe(REASON);
+  });
+
+  it("同语言的条目（没有 original）：正文照旧，没有标记与展开区", async () => {
+    const { Page } = await loadNotifications();
+    const rowText = "你的 Credential 已被驳回，理由：执照照片模糊，请重拍后重新上传。请更新后重新提交。";
+    const html = renderNotificationsPage("/worker/notifications", Page, {
+      lang: "zh-CN",
+      rows: [
+        {
+          id: "1",
+          text: rowText,
+          read: false,
+          createdAt: "2027/1/12 09:00",
+        },
+      ],
+      unread: 1,
+      olderHref: null,
+      before: null,
+    });
+    expect(notificationTexts(html)).toEqual([rowText]);
+    // 正文存在（上面 toEqual），这里的否定断言不是空过：没有 details、
+    // 没有「机器翻译」标记。
+    expect(html).not.toContain("<details>");
+    expect(html).not.toContain(
+      t("zh-CN", "common.translation.machineTranslated"),
+    );
   });
 });
 
@@ -1076,7 +1269,9 @@ describe("Ban 通知带期限与理由（#3314、#3396）：Worker 一侧的双�
   it("zh-CN：有到期日时文案含到期日与理由（#3314）", async () => {
     const expiresAt = new Date("2099-02-01T22:00:00Z");
     expect(await textsOf("zh-CN", expiresAt)).toEqual([
-      `平台已暂停你抢新单，到 2099年2月2日（含当天）为止。理由：Repeated no-shows。到期后会自动恢复，详情见「我的」页。`,
+      // 英文理由对 zh-CN 阅读者走机翻（#3536）：RecordingTranslator 的
+      // 假译文是「[zh-CN] 原文」。
+      `平台已暂停你抢新单，到 2099年2月2日（含当天）为止。理由：[zh-CN] Repeated no-shows。到期后会自动恢复，详情见「我的」页。`,
     ]);
   });
 
@@ -1088,7 +1283,7 @@ describe("Ban 通知带期限与理由（#3314、#3396）：Worker 一侧的双�
 
   it("zh-CN：不设到期时文案写明持续到平台解除（#3314）", async () => {
     expect(await textsOf("zh-CN", null)).toEqual([
-      "平台已暂停你抢新单，直到平台解除。理由：Repeated no-shows。",
+      "平台已暂停你抢新单，直到平台解除。理由：[zh-CN] Repeated no-shows。",
     ]);
   });
 
@@ -1096,6 +1291,47 @@ describe("Ban 通知带期限与理由（#3314、#3396）：Worker 一侧的双�
     expect(await textsOf("en", null, "Repeated no-shows.")).toEqual([
       "The platform has paused you from grabbing new jobs until it lifts the pause. Reason: Repeated no-shows.",
     ]);
+  });
+
+  // #3536：中文 Ban 理由、en 阅读者——正文插英文译文，行带完整原文。
+  it("中文理由、en 阅读者：正文插英文译文，行带未截断的完整原文（original）", async () => {
+    vi.resetModules();
+    const { loadNotificationsPage } = await import(
+      "../notifications/notifications-page.server"
+    );
+    const { getServerNotifier } = await import("../core/marketplace.server");
+    const translator = new RecordingTranslator();
+    workerRouteState.translation.translator = translator;
+    const notifier = getServerNotifier() as FakeNotifier;
+    const reason = "多次接单后无故缺席";
+    await seedWorkerRouteUsers(workerRouteState.repo!);
+    await workerRouteState.repo!.banWorker({
+      workerId: "worker-1",
+      operatorId: "operator-1",
+      reason,
+      expiresAt: null,
+      at: new Date("2026-12-29T00:00:00Z"),
+    });
+    await publish(notifier, "worker-1", { kind: "workerBanned" });
+    const user: User = {
+      id: "worker-1",
+      phone: "+64210000002",
+      role: "worker",
+      sessionVersion: 0,
+      createdAt: new Date(),
+    };
+    const data = await loadNotificationsPage(
+      user,
+      "en",
+      new URL("http://x/worker/notifications"),
+    );
+    expect(data.rows).toHaveLength(1);
+    expect(data.rows[0]!.text).toBe(
+      "The platform has paused you from grabbing new jobs until it lifts the pause. Reason: [en] 多次接单后无故缺席.",
+    );
+    // original 是未去标点、未截断的完整原文；送去翻译的也是完整原文。
+    expect(data.rows[0]!.original).toBe(reason);
+    expect(translator.calls).toEqual([{ text: reason, toLang: "en" }]);
   });
 
   // 查不到生效中的 Ban（已解除 / 已到期 / 未 Ban / 查询失败）回落
@@ -1212,8 +1448,8 @@ describe("Ban 通知带期限与理由（#3314、#3396）：Worker 一侧的双�
     // 第一次 Ban 已到期：它的历史通知仍显示当时的到期日与理由（不
     // 回落原文案、也不显示第二次的理由）。
     expect(await textsOfBans("zh-CN", [BAN_1, BAN_2])).toEqual([
-      "平台已暂停你抢新单，到 2026年12月29日（含当天）为止。理由：Repeated no-shows。到期后会自动恢复，详情见「我的」页。",
-      "平台已暂停你抢新单，直到平台解除。理由：Third strike。",
+      "平台已暂停你抢新单，到 2026年12月29日（含当天）为止。理由：[zh-CN] Repeated no-shows。到期后会自动恢复，详情见「我的」页。",
+      "平台已暂停你抢新单，直到平台解除。理由：[zh-CN] Third strike。",
     ]);
   });
 
