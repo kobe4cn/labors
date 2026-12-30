@@ -146,7 +146,14 @@ test("发单页 375：送货字段出现、日期时间行不溢出、日期时�
   await requester.setViewportSize(MOBILE);
   try {
     await requester.goto("/requester/jobs/new");
-    await requester.getByLabel("Category").selectOption("delivery");
+    // networkidle 等 JS 加载完、水合结束（写法同 #3460）：水合前选的
+    // Category 会被受控 select 重置成空——load 事件只等资源加载完，水合
+    // 渲染在慢机上可能更晚完成（#3391 的 CI 偶发根因）。
+    await requester.waitForLoadState("networkidle");
+    const categorySelect = requester.getByLabel("Category");
+    await categorySelect.selectOption("delivery");
+    // 水合完成的兜底证据：React 接管受控 select 后若仍把值重置，这里当场红。
+    await expect(categorySelect).toHaveValue("delivery");
     await expect(
       requester.getByText("Pickup address", { exact: true }),
     ).toBeVisible();

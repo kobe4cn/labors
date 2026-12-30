@@ -116,9 +116,12 @@ test("组织没绑付款方式：成员见「联系管理员」提示，管理�
     // 手机视口下的发布 409：以个人名义填单进确认步骤，再把名义改成该
     // 组织发布（模拟填单中付款方式被删 / 直接 POST），服务端 409 兜底。
     await memberPage.setViewportSize(MOBILE);
-    await memberPage
-      .locator('select[name="categoryId"]')
-      .selectOption("house-cleaning");
+    // 前面切换 Publish as 已断言提示出现 / 消失、按钮 enabled/disabled，
+    // 说明已水合，可直接选 Category。
+    const categorySelect = memberPage.locator('select[name="categoryId"]');
+    await categorySelect.selectOption("house-cleaning");
+    // 兜底：受控 select 若被水合重置，这里当场红。
+    await expect(categorySelect).toHaveValue("house-cleaning");
     await memberPage.locator('input[name="title"]').fill("E2E no payment method 3309");
     await memberPage
       .locator('textarea[name="description"]')
