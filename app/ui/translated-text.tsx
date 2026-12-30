@@ -22,11 +22,15 @@ export function TranslatedText({
   lang,
   original,
   translated,
+  originalClassName = "mt-1 whitespace-pre-line",
 }: {
   lang: Lang;
   original: string;
   /** 译文；loader 序列化后没有译文的字段会消失，按可选处理（空串同）。 */
   translated?: string;
+  /** 展开区里原文 <p> 的类名，默认与原来一致；调用方要视觉上突出原文时
+   *  整串传入——Tailwind 按字面量生成类，拼接出来的类不会生效。 */
+  originalClassName?: string;
 }) {
   // 空串按没有译文处理：不显示只有标记没有正文的「译文」。标记与展开区
   // 只属于本字段（#3373）：这个字段没有译文就只显示原文，不挂别的字段
@@ -42,7 +46,7 @@ export function TranslatedText({
         <summary className="min-h-11 cursor-pointer py-3 text-xs text-muted-foreground underline">
           {t(lang, "common.translation.showOriginal")}
         </summary>
-        <p className="mt-1 whitespace-pre-line">{original}</p>
+        <p className={originalClassName}>{original}</p>
       </details>
     </div>
   );
