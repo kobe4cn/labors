@@ -21975,8 +21975,9 @@ describePg("loadBonusCandidates（#2818 Bonus 候选名单，PG）", () => {
 
   // 查库计数（验收标准 3）：直接盖在共享 repo 实例上（遮住原型方法），
   // 名单加载与批量 Reliability 内部的读取都经过同一个计数器；造数的命令
-  // 不用这 7 个读方法，计数只反映 loadBonusCandidates 本身。
+  // 不用这 8 个读方法，计数只反映 loadBonusCandidates 本身。
   const calls: Record<string, number> = {
+    listAssignments: 0,
     listAssignmentsForBonusMonth: 0,
     listAssignmentsForWorkers: 0,
     listJobs: 0,
@@ -21995,6 +21996,7 @@ describePg("loadBonusCandidates（#2818 Bonus 候选名单，PG）", () => {
     repo = new PostgresRepository(pool);
     const patchable = repo as unknown as Record<string, unknown>;
     for (const method of [
+      "listAssignments",
       "listAssignmentsForBonusMonth",
       "listAssignmentsForWorkers",
       "listJobs",
@@ -22430,7 +22432,9 @@ describePg("loadBonusCandidates（#2818 Bonus 候选名单，PG）", () => {
     // 查库次数固定（验收标准 3）：6 类全量读取各一次；Assignment 共 2 次
     //（名单加载走按月的窄查询 1 次——#3545 不再整表读——+ 批量
     // Reliability 内部改走的按工人批量读 1 次，#3544，不按人数重读）。
+    // 整表读 listAssignments 留在计数里、断言 0 次（#3545 去掉）。
     expect(calls).toEqual({
+      listAssignments: 0,
       listAssignmentsForBonusMonth: 1,
       listAssignmentsForWorkers: 1,
       listJobs: 1,
@@ -22451,7 +22455,7 @@ describePg("loadBonusCandidates（#2818 Bonus 候选名单，PG）", () => {
     await expect(
       loadBonusCandidates("2025-11", NOW, "en", sourcesWithCounters()),
     ).rejects.toThrow("loadBonusCandidates: month is not a bonus month");
-    expect(Object.values(calls)).toEqual([0, 0, 0, 0, 0, 0, 0, 0, 0]);
+    expect(Object.values(calls)).toEqual([0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
   });
 
   it("加 100 条别的月份、别的 Job 的 Assignment，调用表与名单不变（#3545）", async () => {
