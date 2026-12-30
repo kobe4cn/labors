@@ -185,14 +185,17 @@ export function isReopenEndInvalidError(
 
 /**
  * 支付失败的原因码白名单（#1125，ADR 0010）：failJobPayment 只接受这
- * 四个机器码，网关的原始 error.message 与发卡行的原始 declineCode 不
+ * 五个机器码，网关的原始 error.message 与发卡行的原始 declineCode 不
  * 入库、不进日志。#524 通知管理员要用其中的 requires_action。
+ * payment_canceled 来自待付款超时对账：网关意图被取消、单判
+ * paymentFailed 时写（#3342）。
  */
 export const PAYMENT_FAILURE_REASONS = [
   "requires_action",
   "card_declined",
   "gateway_error",
   "rate_limited",
+  "payment_canceled",
 ] as const;
 
 export type PaymentFailureReason = (typeof PAYMENT_FAILURE_REASONS)[number];
