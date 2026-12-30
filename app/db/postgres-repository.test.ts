@@ -3050,6 +3050,101 @@ describePg("findAssignmentByPhotoRef 查库次数（PG 专属，#3543）", () =>
   });
 });
 
+// getReliabilities（#3544）改走的按工人批量读取的 PG 专属部分：一条 SQL
+// 查出全部请求工人的行；workerIds 为空、形状全不合法时端口守卫直接返回，
+// 不查库（契约用例只断言返回 []，「不查库」由这里的 pool.query 计数锁住）。
+describePg("listAssignmentsForWorkers 查库次数（PG 专属，#3544）", () => {
+  let pool: Pool;
+  let repo: PostgresRepository;
+
+  beforeAll(async () => {
+    pool = new Pool({ connectionString: pgTestUrl() });
+    await runMigrations(pool);
+  });
+
+  afterAll(async () => {
+    await pool.end();
+  });
+
+  beforeEach(async () => {
+    await truncateAll(pool);
+    repo = new PostgresRepository(pool);
+  });
+
+  it("两个工人是一条查询；空数组与形状全不合法不查库；混合时仍是一条", async () => {
+    const window1 = {
+      start: new Date("2026-01-05T09:00:00.000Z"),
+      end: new Date("2026-01-05T12:00:00.000Z"),
+    };
+    const job1 = await repo.saveJob({
+      requesterId: "requester-1",
+      title: "批量读工人一",
+      description: { text: "d", lang: "en" },
+      price: 10_000,
+      timeWindow: window1,
+      status: "open",
+      publishedAt: new Date("2026-01-01T08:00:00.000Z"),
+    });
+    const claimed1 = await repo.claimJob(
+      job1.id,
+      "worker-1",
+      new Date("2026-01-05T08:30:00.000Z"),
+    );
+    if (claimed1 === undefined) throw new Error("claim 失败");
+    const job2 = await repo.saveJob({
+      requesterId: "requester-1",
+      title: "批量读工人二",
+      description: { text: "d", lang: "en" },
+      price: 10_000,
+      timeWindow: {
+        start: new Date("2026-01-06T09:00:00.000Z"),
+        end: new Date("2026-01-06T12:00:00.000Z"),
+      },
+      status: "open",
+      publishedAt: new Date("2026-01-01T08:00:00.000Z"),
+    });
+    const claimed2 = await repo.claimJob(
+      job2.id,
+      "worker-2",
+      new Date("2026-01-06T08:30:00.000Z"),
+    );
+    if (claimed2 === undefined) throw new Error("claim 失败");
+
+    const query = vi.spyOn(pool, "query");
+    try {
+      expect(
+        await repo.listAssignmentsForWorkers(["worker-1", "worker-2"]),
+      ).toEqual([claimed1, claimed2]);
+      expect(query).toHaveBeenCalledTimes(1);
+      // 空数组：不查库，返回 []。
+      expect(await repo.listAssignmentsForWorkers([])).toEqual([]);
+      expect(query).toHaveBeenCalledTimes(1);
+      // 形状全不合法（控制字符、斜杠、全角斜杠、空串、超长串）：不查库。
+      for (const bad of [
+        ["\u0000worker"],
+        ["worker/1"],
+        ["worker／1"],
+        [""],
+        ["x".repeat(129)],
+      ]) {
+        expect(await repo.listAssignmentsForWorkers(bad)).toEqual([]);
+      }
+      expect(query).toHaveBeenCalledTimes(1);
+      // 混合合法与非法：仍是一条查询，非法的忽略、合法的照常查出。
+      expect(
+        await repo.listAssignmentsForWorkers([
+          "\u0000worker",
+          "worker/1",
+          "worker-2",
+        ]),
+      ).toEqual([claimed2]);
+      expect(query).toHaveBeenCalledTimes(2);
+    } finally {
+      query.mockRestore();
+    }
+  });
+});
+
 // 网关外退款登记（#1995 拆 2/5）的 PG 专属部分：只追加触发器（手写在
 // 迁移 0080，不进 snapshot，只能靠用例锁住）、审计行内容、列表查库次数，
 // 以及并发时预检没看到、插入撞唯一约束 / 主键也映射成业务结果。
@@ -21571,9 +21666,10 @@ describePg("loadBonusCandidates（#2818 Bonus 候选名单，PG）", () => {
 
   // 查库计数（验收标准 3）：直接盖在共享 repo 实例上（遮住原型方法），
   // 名单加载与批量 Reliability 内部的读取都经过同一个计数器；造数的命令
-  // 不用这 6 个读方法，计数只反映 loadBonusCandidates 本身。
+  // 不用这 7 个读方法，计数只反映 loadBonusCandidates 本身。
   const calls: Record<string, number> = {
     listAssignments: 0,
+    listAssignmentsForWorkers: 0,
     listJobs: 0,
     listLedgerEntries: 0,
     listWorkersWithBan: 0,
@@ -21591,6 +21687,7 @@ describePg("loadBonusCandidates（#2818 Bonus 候选名单，PG）", () => {
     const patchable = repo as unknown as Record<string, unknown>;
     for (const method of [
       "listAssignments",
+      "listAssignmentsForWorkers",
       "listJobs",
       "listLedgerEntries",
       "listWorkersWithBan",
@@ -22022,9 +22119,11 @@ describePg("loadBonusCandidates（#2818 Bonus 候选名单，PG）", () => {
     });
 
     // 查库次数固定（验收标准 3）：6 类全量读取各一次；Assignment 共 2 次
-    //（名单加载 1 次 + 批量 Reliability 内部 1 次，不按人数重读）。
+    //（名单加载自己的整表读 1 次——#3545 去掉——+ 批量 Reliability 内部
+    // 改走的按工人批量读 1 次，#3544，不按人数重读）。
     expect(calls).toEqual({
-      listAssignments: 2,
+      listAssignments: 1,
+      listAssignmentsForWorkers: 1,
       listJobs: 1,
       listLedgerEntries: 1,
       listWorkersWithBan: 1,
@@ -22043,7 +22142,7 @@ describePg("loadBonusCandidates（#2818 Bonus 候选名单，PG）", () => {
     await expect(
       loadBonusCandidates("2025-11", NOW, "en", sourcesWithCounters()),
     ).rejects.toThrow("loadBonusCandidates: month is not a bonus month");
-    expect(Object.values(calls)).toEqual([0, 0, 0, 0, 0, 0, 0, 0]);
+    expect(Object.values(calls)).toEqual([0, 0, 0, 0, 0, 0, 0, 0, 0]);
   });
 });
 
