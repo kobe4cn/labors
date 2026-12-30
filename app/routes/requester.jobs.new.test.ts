@@ -30,6 +30,7 @@ import { PublishJobRejectedError } from "../core/marketplace";
 import { useZeroPaymentFee } from "../test/fee-rate-fixtures";
 import { serializeLangCookie } from "../i18n/lang.server";
 import {
+  allMaliciousStrings,
   controlChars,
   emptyAndLong,
   invisibleAndBidi,
@@ -5259,5 +5260,202 @@ describe("/requester/jobs/new 发布名义（#1434）", () => {
       expect(state.gateway!.paymentIntents).toEqual([]);
       expect(await state.repo!.listJobs()).toEqual([]);
     });
+  });
+});
+
+// 费率排期在确认页停留期间生效（#3425，ADR 0033 第 5 条发单快照）：
+// 确认页展示的费用（quotedServiceFee / quotedPaymentFee，分）与发布时
+// 按生效费率重算的不一致时拦下发布，回确认页提示并展示新金额，不建
+// Job、不扣款；一致或缺字段照旧发布。金额口径与 Core 快照一致。
+describe("/requester/jobs/new action：费率排期在确认页停留期间生效（#3425）", () => {
+  async function loginRequester() {
+    const { route, commitLogin } = await loadRoutes();
+    await state.repo!.createUser({
+      id: "requester-1",
+      phone: "+64210000001",
+      role: "requester",
+    });
+    const cookie = await commitLogin(new Request("http://x/"), "requester-1");
+    return { route, cookie };
+  }
+
+  /** 排期基点：确认页展示与提交都拨在这条时间线上（只 fake Date）。 */
+  const BASE = Date.parse("2026-12-30T00:00:00.000Z");
+
+  /** 追加一条 BASE+60s 生效的排期：Service Fee 10% + $0（支付手续费不动）。 */
+  async function scheduleTenPercent() {
+    await state.repo!.appendFeeRateSchedule({
+      effectiveFrom: new Date(BASE + 60_000),
+      rates: {
+        serviceFee: { bps: 1000, fixed: 0 },
+        paymentFee: { bps: 270, fixed: 30 },
+      },
+      createdAt: new Date(BASE),
+    });
+  }
+
+  /** validForm 的价格 150（15000 分）在新旧费率下的两项费用与合计。 */
+  const OLD_QUOTED = { serviceFeeCents: 750, paymentFeeCents: 455 };
+  const NEW_QUOTED = { serviceFeeCents: 1500, paymentFeeCents: 476 };
+
+  function formWithQuoted(
+    quoted: { serviceFeeCents: number; paymentFeeCents: number } | undefined,
+    token?: string,
+  ): FormData {
+    const form = validForm();
+    if (quoted !== undefined) {
+      form.set("quotedServiceFee", String(quoted.serviceFeeCents));
+      form.set("quotedPaymentFee", String(quoted.paymentFeeCents));
+    }
+    if (token !== undefined) {
+      form.set("submissionToken", token);
+    }
+    return form;
+  }
+
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
+  it("确认页带旧金额 publish：200 {review, feeRatesChanged}，不建 Job、不扣款、不记账，submissionToken 沿用（验收标准 1）", async () => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    vi.setSystemTime(BASE);
+    const { route, cookie } = await loginRequester();
+    const token = randomUUID();
+    await scheduleTenPercent();
+    // 推过生效时刻：服务端 publish 比对时新费率已生效。
+    vi.setSystemTime(BASE + 120_000);
+
+    const result = (await route.action(
+      actionArgs(formWithQuoted(OLD_QUOTED, token), { Cookie: cookie }),
+    )) as unknown as {
+      data: {
+        review?: Record<string, string>;
+        feeRatesChanged?: boolean;
+        errors?: Record<string, string>;
+      };
+      init: ResponseInit;
+    };
+
+    expect(result.init.status).toBe(200);
+    expect(result.data.feeRatesChanged).toBe(true);
+    // 回确认页：带表单值重渲染（loader 重跑后按新费率展示新金额），
+    // 不是错误回填（errors 通道）也不是重定向。
+    expect(result.data.errors).toBeUndefined();
+    expect(result.data.review?.price).toBe("150");
+    // 被拦下的确认页沿用提交时的令牌（loader 重跑换新令牌会让服务端
+    // 去重对不上，#1433）。
+    expect(result.data.review?.submissionToken).toBe(token);
+    expect(state.gateway!.paymentIntents).toEqual([]);
+    expect(await state.repo!.listJobs()).toEqual([]);
+    expect(await state.repo!.listLedgerEntries()).toEqual([]);
+  });
+
+  it("带新金额 publish：照常 302 发布，快照与扣款按新费率（1500 / 476，合计 16976）（验收标准 1）", async () => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    vi.setSystemTime(BASE);
+    const { route, cookie } = await loginRequester();
+    await scheduleTenPercent();
+    vi.setSystemTime(BASE + 120_000);
+
+    const response = (await route.action(
+      actionArgs(formWithQuoted(NEW_QUOTED), { Cookie: cookie }),
+    )) as Response;
+
+    expect(response.status).toBe(302);
+    const jobId = (response.headers.get("Location") ?? "").split("/").pop()!;
+    const job = await state.repo!.getJob(jobId);
+    // 收费仍由 Core 按快照算：快照是排期生效后的费率。
+    expect(job?.category?.serviceFeeRate).toEqual({ bps: 1000, fixed: 0 });
+    const payment = await state.repo!.getJobPayment(jobId);
+    expect(payment?.price).toBe(15_000);
+    expect(payment?.fee).toBe(1_500);
+    expect(payment?.paymentFee).toBe(476);
+    expect(state.gateway!.paymentIntents[0]?.amount).toBe(16_976);
+    // 账本三笔：Secured Amount、FEE、PAYMENT_FEE（为 0 不写，这里非 0）。
+    const entries = (await state.repo!.listLedgerEntries()).filter(
+      (entry) => entry.jobId === jobId,
+    );
+    expect(entries.map((entry) => entry.to)).toEqual([
+      `SECURED:${jobId}`,
+      "FEE",
+      "PAYMENT_FEE",
+    ]);
+    expect(entries[1]?.amount).toBe(1_500);
+    expect(entries[2]?.amount).toBe(476);
+  });
+
+  it("金额一致（无排期变化）publish：照常 302，不拦（引用值只用于比对）", async () => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    vi.setSystemTime(BASE);
+    const { route, cookie } = await loginRequester();
+
+    const response = (await route.action(
+      actionArgs(formWithQuoted(OLD_QUOTED), { Cookie: cookie }),
+    )) as Response;
+
+    expect(response.status).toBe(302);
+    expect((await state.repo!.listJobs()).length).toBe(1);
+    expect(state.gateway!.paymentIntents[0]?.amount).toBe(15_000 + 750 + 455);
+  });
+
+  it("缺 quoted 字段时照旧发布（排期已生效也放行，兼容旧确认页与已有用例）", async () => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    vi.setSystemTime(BASE);
+    const { route, cookie } = await loginRequester();
+    await scheduleTenPercent();
+    vi.setSystemTime(BASE + 120_000);
+
+    const response = (await route.action(
+      actionArgs(formWithQuoted(undefined), { Cookie: cookie }),
+    )) as Response;
+
+    expect(response.status).toBe(302);
+    const jobId = (response.headers.get("Location") ?? "").split("/").pop()!;
+    const payment = await state.repo!.getJobPayment(jobId);
+    // 没有引用值可比对，照旧按当时费率发布。
+    expect(payment?.fee).toBe(1_500);
+  });
+
+  it.each(allMaliciousStrings)(
+    "quoted 字段是恶意字符串（$label）：跳过比对照常发布，不 500 不拦截",
+    async ({ value }) => {
+      vi.useFakeTimers({ toFake: ["Date"] });
+      vi.setSystemTime(BASE);
+      const { route, cookie } = await loginRequester();
+      await scheduleTenPercent();
+      vi.setSystemTime(BASE + 120_000);
+      // 一个字段放恶意值、另一个放合法旧值：任一非法就整体跳过比对。
+      const form = validForm();
+      form.set("quotedServiceFee", value);
+      form.set("quotedPaymentFee", String(OLD_QUOTED.paymentFeeCents));
+
+      const response = (await route.action(
+        actionArgs(form, { Cookie: cookie }),
+      )) as Response;
+
+      expect(response.status).toBe(302);
+      expect((await state.repo!.listJobs()).length).toBe(1);
+    },
+  );
+
+  it("quoted 合法但 Category 已停用：400 categoryUnavailable，不建 Job、不扣款（比对让位给 Core 的拒绝）", async () => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    vi.setSystemTime(BASE);
+    const { route, cookie } = await loginRequester();
+    const plumbing = (await state.repo!.getCategory("plumbing"))!;
+    await state.repo!.saveCategory({ ...plumbing, active: false });
+
+    const result = (await route.action(
+      actionArgs(formWithQuoted(OLD_QUOTED), { Cookie: cookie }),
+    )) as unknown as {
+      data: { errors: Record<string, string> };
+      init: ResponseInit;
+    };
+
+    expect(result.init.status).toBe(400);
+    expect(result.data.errors.categoryId).toBe("categoryUnavailable");
+    expect(await state.repo!.listJobs()).toEqual([]);
+    expect(state.gateway!.paymentIntents).toEqual([]);
   });
 });

@@ -26,9 +26,11 @@ import { formResultOf } from "../form-result";
 import { readFormData } from "../form.server";
 import { rejectCrossSitePost } from "../http.server";
 import { t, type MessageKey } from "../i18n";
+import { operatorTextContent } from "../i18n/content-lang";
 import { formatDayKey, localDayKey } from "../i18n/datetime";
 import { getLang } from "../i18n/lang.server";
 import { getServerPhotoStore } from "../photos/photo-store.server";
+import { getServerContentTranslator } from "../translate/translator.server";
 import { Alert } from "../ui/alert";
 import { Button } from "../ui/button";
 import { Card, CardHeader, CardTitle } from "../ui/card";
@@ -41,6 +43,7 @@ import {
   WORK_RIGHTS_TYPE_KEY,
 } from "../ui/identity-status";
 import { PageHeader } from "../ui/page-header";
+import { TranslatedText } from "../ui/translated-text";
 import {
   parseIdentityForm,
   type IdentityFormErrors,
@@ -102,6 +105,22 @@ export async function loader({ request }: Route.LoaderArgs) {
   ]);
   const summary = identityStatusFromLatest(latest, verified.has(user.id));
   const workRights = workRightsStatusFrom(latest, latestVerified, today);
+  // 驳回理由只在当前状态是 rejected 时下发（已通过后重新提交被驳回时，
+  // 旧的通过仍有效，状态显示已通过）。
+  const rejectReason =
+    summary.status === "rejected" ? (latest?.rejectReason ?? null) : null;
+  // 驳回理由按阅读者语言机翻（#3535）：写法同 worker.me 的 Ban 理由
+  // （#3533）。运营文字没有存语言，先推断原文语言再翻；只有真的有理由时
+  // 才调翻译（非驳回状态、驳回但没有理由都不调）。同语言与上游失败都返回
+  // undefined——两种情况都不下发 translatedRejectReason，页面显示原文、
+  // 照常 200。译文只落 content_translations（不进进程内缓存，多实例约定）。
+  const translatedRejectReason =
+    rejectReason === null
+      ? undefined
+      : await getServerContentTranslator()(
+          operatorTextContent(rejectReason, lang),
+          lang,
+        );
   // 白名单下发：不带 id、idPhotoRef、selfieRef、workRightsProofRef、
   // avatarRef 与各项密文。
   return {
@@ -116,10 +135,11 @@ export async function loader({ request }: Route.LoaderArgs) {
       latest === undefined
         ? null
         : { documentType: latest.documentType, expiresOn: latest.expiresOn },
-    // 驳回理由只在当前状态是 rejected 时下发（已通过后重新提交被驳回时，
-    // 旧的通过仍有效，状态显示已通过）。
-    rejectReason:
-      summary.status === "rejected" ? (latest?.rejectReason ?? null) : null,
+    rejectReason,
+    // 只在真的拿到译文时才加键（#3535）：同语言与上游失败都不留这个键。
+    ...(translatedRejectReason === undefined
+      ? {}
+      : { translatedRejectReason }),
     // 工作权利只下发状态、类型与签证到期日，不带证明 ref。
     workRights: {
       status: workRights.status,
@@ -238,6 +258,7 @@ export default function WorkerIdentityPage() {
     canSubmit,
     latest,
     rejectReason,
+    translatedRejectReason,
     submitted,
     workRights,
   } = useLoaderData<typeof loader>();
@@ -311,9 +332,15 @@ export default function WorkerIdentityPage() {
             <dt className="text-[13px] font-medium text-muted-foreground">
               {t(lang, "identity.status.rejectReason")}
             </dt>
-            {/* 驳回理由是 Operator 写的原文，按原样显示。 */}
+            {/* 驳回理由是 Operator 写的原文，按 Worker 语言机翻（#3535）：
+                有译文时显示译文、「机器翻译」标记与「查看原文」展开区，
+                没有译文时只显示原文。 */}
             <dd data-testid="identity-reject-reason" className="mt-0.5 whitespace-pre-wrap">
-              {rejectReason}
+              <TranslatedText
+                lang={lang}
+                original={rejectReason}
+                translated={translatedRejectReason}
+              />
             </dd>
           </dl>
         )}
