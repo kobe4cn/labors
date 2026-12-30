@@ -765,14 +765,22 @@ export function createOrganizations(deps: OrganizationsDeps): Organizations {
       // #48 的决定：不在 Repository 加按 Requester 查询的方法，三份列表
       // 取回后在内存里过滤（requesterJobRows 按 requesterId = orgId 挑出
       // Organization 名下的 Job，与 Member 个人发布的区分开）。
-      const [jobs, assignments, ledger] = await Promise.all([
+      const [jobs, ledger] = await Promise.all([
         repo.listJobs(),
-        repo.listAssignments(),
         repo.listLedgerEntries(),
       ]);
       // Requester 隐藏过的支付失败单不再列出（#1413）：过滤在付款查询
       // 与拼行之前，同个人列表（app/routes/requester.jobs.tsx）。
       const visibleJobs = jobs.filter((job) => !hiddenFromRequesterList(job));
+      // Assignment 只按 Organization 名下的 Job 一次查回（#3539，写法同
+      // requester.jobs.tsx）：listJobs 整表读出、含全平台别的 Requester
+      // 的单，先筛出 requesterId = orgId 的单再查，jobIds 不随全表 Job
+      // 数增长；requesterJobRows 本就只取这些单，展示不变。
+      const assignments = await repo.listAssignmentsForJobs(
+        visibleJobs
+          .filter((job) => job.requesterId === orgId)
+          .map((job) => job.id),
+      );
       // 待付款 / 支付失败的单还没记账（#695 决定 Q1=A）：金额取付款记录，
       // 只取 Organization 名下的候选，一次批量取回。
       const payments = await paymentsForJobRows(repo, visibleJobs, [orgId]);

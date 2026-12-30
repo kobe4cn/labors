@@ -5207,6 +5207,132 @@ describePg("browseOpenJobs 同一快照与 read only（PG 专属，#3360）", ()
   });
 });
 
+// listAssignmentsForJobs EXPLAIN（#3539）：No-show 规则的后台查询（取消
+// 前按到期候选 Job 核对当前 Assignment）走 assignments_job_id_seq_idx、
+// assignments 无 Seq Scan——去掉 schema 上的索引声明（0111）该用例变红。
+describePg("listAssignmentsForJobs EXPLAIN（PG 专属，#3539）", () => {
+  let pool: Pool;
+  let repo: PostgresRepository;
+
+  const NOW = new Date("2026-12-29T12:00:00.000Z");
+
+  beforeAll(async () => {
+    pool = new Pool({ connectionString: pgTestUrl() });
+    await runMigrations(pool);
+  });
+
+  afterAll(async () => {
+    await pool.end();
+  });
+
+  beforeEach(async () => {
+    await truncateAll(pool);
+    repo = new PostgresRepository(pool);
+  });
+
+  it("EXPLAIN 计划走 assignments_job_id_seq_idx、assignments 无 Seq Scan；任何状态都在、seq 升序", async () => {
+    // 表里先有规模：4040 张 Job 各一条 Assignment（历史单的常态），目标
+    // Job（explain-job-0）三条——withdrawn 且放弃的旧行、No-show 行、
+    // 在用的 grabbed 行。查询只碰 assignments，jobs 用 open 即可。
+    await pool.query(
+      `INSERT INTO users (id, phone, role, created_at)
+       VALUES ('explain-requester', '+64210009999', 'requester', $1),
+              ('explain-worker', '+64210009998', 'worker', $1)`,
+      [NOW],
+    );
+    await pool.query(
+      `INSERT INTO jobs (id, requester_id, title, description, price, status,
+          time_window_start, time_window_end, published_at)
+       SELECT 'explain-job-' || g, 'explain-requester', '压测',
+          '{"text":"d","lang":"en"}', 10000, 'open', $1, $1, $1
+       FROM generate_series(0, 4040) AS g`,
+      [NOW],
+    );
+    await pool.query(
+      `INSERT INTO assignments (id, job_id, worker_id, requester_id, status, grabbed_at)
+       SELECT 'explain-a-noise-' || g, 'explain-job-' || g,
+          'explain-worker', 'explain-requester', 'withdrawn', $1
+       FROM generate_series(1, 4040) AS g`,
+      [NOW],
+    );
+    await pool.query(
+      `INSERT INTO assignments (id, job_id, worker_id, requester_id, status,
+          grabbed_at, abandoned_at, no_show_at)
+       VALUES
+         ('explain-a-old', 'explain-job-0', 'explain-worker',
+          'explain-requester', 'withdrawn', $1, $1, NULL),
+         ('explain-a-noshow', 'explain-job-0', 'explain-worker',
+          'explain-requester', 'withdrawn', $1, NULL, $1),
+         ('explain-a-live', 'explain-job-0', 'explain-worker',
+          'explain-requester', 'grabbed', $1, NULL, NULL)`,
+      [NOW],
+    );
+    // ANALYZE 刷新统计：truncate 后 reltuples 归 0，不刷新规划器看不见规模差
+    await pool.query("ANALYZE assignments");
+
+    const query = vi.spyOn(pool, "query");
+    let sql: { text: string; values: unknown[] } | undefined;
+    try {
+      const rows = await repo.listAssignmentsForJobs(["explain-job-0"]);
+      // 一条查询；语义与 fake 一致（#3539）：任何状态都在（放弃旧行、
+      // No-show 行），seq 升序（写入顺序），别的 Job 的行不出现。
+      expect(rows.map((row) => row.id)).toEqual([
+        "explain-a-old",
+        "explain-a-noshow",
+        "explain-a-live",
+      ]);
+      expect(query).toHaveBeenCalledTimes(1);
+      const [call] = query.mock.calls;
+      assert(call !== undefined);
+      sql = sqlAndValuesOf(call);
+    } finally {
+      query.mockRestore();
+    }
+    assert(sql !== undefined);
+
+    // EXPLAIN 用 pool.connect() 拿到的同一个 client：SET LOCAL 只在事务里
+    // 生效；也不能走 pool.query——那会被 spy 记进调用次数。关
+    // enable_seqscan 把「全表扫」这条路堵死，逼计划在索引之间表态
+    //（#3485 同款写法）；不关 enable_bitmapscan，inArray 可能走 BitmapOr。
+    const client = await pool.connect();
+    const nodeTypes: string[] = [];
+    const indexNames: string[] = [];
+    const relationNames: string[] = [];
+    let rolledBack = false;
+    try {
+      await client.query("BEGIN");
+      await client.query("SET LOCAL enable_seqscan = off");
+      const explained = await client.query<{ "QUERY PLAN": unknown }>(
+        `EXPLAIN (FORMAT JSON) ${sql.text}`,
+        sql.values,
+      );
+      await client.query("ROLLBACK");
+      rolledBack = true;
+      const plan = explained.rows[0]?.["QUERY PLAN"];
+      assert(Array.isArray(plan));
+      // EXPLAIN (FORMAT JSON) 顶层是数组，根节点在元素的 Plan 键里
+      const [entry] = plan;
+      assert(typeof entry === "object" && entry !== null && "Plan" in entry);
+      collectPlanNodes(entry.Plan, nodeTypes, indexNames, relationNames);
+    } finally {
+      // EXPLAIN 半路抛错也不能把开着一个事务的连接还回池（写法同 #1608
+      // 用例：行锁没放开先 ROLLBACK）
+      if (!rolledBack) await client.query("ROLLBACK").catch(() => {});
+      client.release();
+    }
+
+    // 否定断言之前先断言索引名确实出现：计划坏了（比如改走 pkey 嵌套
+    // 循环）不能让「没有 Seq Scan」空过
+    expect(indexNames).toContain("assignments_job_id_seq_idx");
+    // assignments 不许出现 Seq Scan
+    expect(relationNames).toHaveLength(nodeTypes.length);
+    const seqScanOnAssignments = nodeTypes.filter(
+      (type, i) => type === "Seq Scan" && relationNames[i] === "assignments",
+    );
+    expect(seqScanOnAssignments).toEqual([]);
+  });
+});
+
 // savePayoutWithLines 的事务性（#1307，PG 专属）：任一批次行写失败
 // 整批回滚。内存 fake 没有 FK，契约演不出回滚，只有 PG 能锁住。
 describePg("savePayoutWithLines 回滚与查询次数（PG 专属）", () => {
