@@ -1176,11 +1176,16 @@ export interface Commands {
    * total 与各页都是过滤后的条数；不传时行为与 #3088 一致。
    *
    * #3365 起数据通路改走 browseOpenJobs（#3360）的只读快照事务：事务外
-   * 并行预取（资料、有效 Credential、全部标记、开放阶段准备），事务内
-   * 同步 pick 完成可见性 / Credential / Block / 开放阶段判定、距离、
-   * filter、排序与切页，同一快照里取回本页完整行。可见单集合、顺序与
-   * 行形状和全量路径完全一致（对照断言见 worker.jobs.test.ts）；每请求
-   * 查库次数是常数，不随开放单数或 Requester 数增长。
+   * 并行预取（资料、有效 Credential、全部标记），事务内同步 pick 完成
+   * 可见性 / Credential / Block / 开放阶段判定、距离、filter、排序与
+   * 切页，同一快照里取回本页完整行。#3568 起开放阶段只在快照里查一次
+   * （端口的 activePhases 就是那次查询，事务外不再预查）；pick 一律按
+   * 「Tier 不放行」判定，本页有 waiting 行时事务结束后才算一次 Tier
+   *（与评分并行），senior / certified 时这些行改回 open——Tier 结果
+   * 只影响 waiting 行的键与值，hidden、total、排序、切页不受影响。
+   * 可见单集合、顺序与行形状和全量路径完全一致（对照断言见
+   * worker.jobs.test.ts）；每请求查库次数是常数，不随开放单数或
+   * Requester 数增长。
    */
   listOpenJobsPageWithRequesterRating(opts: {
     sort: JobSort;
@@ -2821,22 +2826,26 @@ export function commandsFor(
       // requesterId。filter 由路由构造（#3116），命令层不读 availability。
       //
       // #3365 起改走 browseOpenJobs（#3360）的只读快照事务，查库次数
-      // 不随开放单数或 Requester 数增长：事务外并行预取 4 项（工种、
-      // 有效 Credential、全部标记、阶段准备），事务内的同步 pick 完成
-      // 过滤 / 判定 / 排序 / 切页并选本页 id，同一快照取回完整行，最后
-      // 在事务外做浏览视图裁剪与本页评分。调用方（worker.jobs loader）
-      // 是纯读路径，不在 runAudited 的环境事务里；端口也用 baseDb 自行
-      // 开独立事务，两层都不会退化成 savepoint。
+      // 不随开放单数或 Requester 数增长：事务外并行预取 3 项（工种、
+      // 有效 Credential、全部标记），事务内的同步 pick 完成过滤 / 判定 /
+      // 排序 / 切页并选本页 id，同一快照取回完整行，最后在事务外做浏览
+      // 视图裁剪与本页评分。调用方（worker.jobs loader）是纯读路径，不
+      // 在 runAudited 的环境事务里；端口也用 baseDb 自行开独立事务，两层
+      // 都不会退化成 savepoint。#3568 起开放阶段只在快照里查一次（端口的
+      // activePhases 就是那次查询），事务外不再做阶段准备；Tier 也在
+      // 事务结束后按需算（见下面的 tierAllowsPriority）。
       //
       // 有效 Credential 固定查 1 次（#3299）：候选拿到前无法判断有没有
       // 单带 Credential 要求，跳过优化不再做；绝大多数单不要求
       // Credential，多出的这次查询换来的是候选与判定解耦。
       const tierMemo: TierMemo = {};
+      // 浏览上下文（#3568）：同步取 now、不查库；Tier 由返回的惰性函数
+      // 在事务结束后按需算（本页有 waiting 行才调）。
+      const browse = marketplace.openPhaseBrowseContext(user.id, tierMemo);
       const [
         profile,
         valid,
         allMarks,
-        prep,
         { isJobVisibleToWorker },
         { missingCredentials },
         { jobDistancesKm },
@@ -2847,9 +2856,6 @@ export function commandsFor(
         // 全部 Block/Favorite 标记一次查出（#3355）：局部 Map，不跨请求
         //（多实例约定，取消 Block 要立即生效）。
         marketplace.requesterMarksForWorker(user.id),
-        // 阶段准备（#3361）：仍生效阶段一条查出，确实有 Priority Window
-        // 中的阶段才按需算一次 Tier（共用 tierMemo，#1050）。
-        marketplace.prepareOpenPhaseAccess(user.id, tierMemo),
         // 动态 import 的原因同 visibleOpenJobsForWorker（worker-visibility
         // 与 job-distance 带 nz-suburbs 大表）。
         import("../core/worker-visibility"),
@@ -2858,7 +2864,7 @@ export function commandsFor(
       ]);
       const { result, pageJobs } = await marketplace.browseOpenJobs(
         profile?.categoryIds ?? [],
-        prep.now,
+        browse.now,
         ({ candidates, activePhases }) => {
           // 纯同步 pick：不得访问 marketplace / repo（事务占着连接，
           // #3360）。过滤顺序与 visibleOpenJobsForWorker 一致：先可见性
@@ -2879,10 +2885,14 @@ export function commandsFor(
             if (mark === "block") continue;
             const access = openPhaseAccess(
               activePhases.get(job.id),
-              prep.now,
+              browse.now,
               {
                 isFavorite: mark === "favorite",
-                tierAllowsPriority: prep.tierAllowsPriority,
+                // pick 是同步纯计算，Tier 不能在事务里查：一律按「Tier
+                // 不放行」判定，Priority Window 内非 Favorite 的行先判
+                // waiting（hidden、排序、切页都不受 Tier 影响）；本页
+                // 有 waiting 行时事务结束后按 Tier 改回 open（见下）。
+                tierAllowsPriority: false,
               },
             );
             if (access.kind === "hidden") continue;
@@ -2930,13 +2940,32 @@ export function commandsFor(
           job: jobViewForOpenJobBrowsing(user, job, undefined),
         };
       });
-      // prep.tierAllowsPriority 是事务前按当时的阶段算的：事务内恰好多
-      // 出一张进入 Priority Window 的单、而事务前没有任何处于 Priority
-      // Window 的阶段时，这里按 false 处理，该单显示为 waiting——偏保守
-      // 一侧（不提前放行 Grab，grab 命令另有自己的判定），极少发生，下
-      // 一个请求即恢复正确，不为它补查。
+      // Tier 在事务结束后按需算（#3568）：本页有 waiting 行才调一次
+      // tierAllowsPriority（惰性，见 openPhaseBrowseContext），与评分并
+      // 行、不给请求增加串行往返；没有 waiting 行时 Tier 一次都不算。
+      // 判定依据就是快照里那次阶段查询，#3365 的已知边界（事务期间恰有
+      // 单进入 Priority Window、保守显示 waiting）随之消除。
+      const hasWaiting = result.pageRows.some(
+        (row) => row.access.kind === "waiting",
+      );
+      const [tierOpensPriority, rated] = await Promise.all([
+        hasWaiting ? browse.tierAllowsPriority() : Promise.resolve(false),
+        withRequesterRatings(pageRows),
+      ]);
+      // Tier 放行时把本页 waiting 行改回 open：rated 与 pageRows 同序
+      //（map 保序），waiting 行的 opensAt 键一并去掉——open 行不写这个
+      // 键（#744，不区分「是 Favorite」和「Tier 够」）。
+      const rows = tierOpensPriority
+        ? rated.map((row, index) => {
+            if (result.pageRows[index]?.access.kind !== "waiting") {
+              return row;
+            }
+            const { opensAt: _opensAt, ...rest } = row;
+            return rest;
+          })
+        : rated;
       return {
-        rows: await withRequesterRatings(pageRows),
+        rows,
         total: result.total,
         page: result.page,
         pageSize: result.pageSize,
