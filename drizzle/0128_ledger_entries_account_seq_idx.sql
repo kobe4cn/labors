@@ -1,0 +1,2 @@
+CREATE INDEX "ledger_entries_from_account_seq_idx" ON "ledger_entries" USING btree ("from_account","seq");--> statement-breakpoint
+CREATE INDEX "ledger_entries_to_account_seq_idx" ON "ledger_entries" USING btree ("to_account","seq");

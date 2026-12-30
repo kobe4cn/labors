@@ -940,3 +940,22 @@ describe("ledger_entries job_id 索引迁移：一句 CREATE INDEX（#3513）", 
     ]);
   });
 });
+
+// #3574：按账户读账本分录的两个索引。迁移只许加索引、不许碰已有数据
+// 和已有列。
+describe("ledger_entries 账户索引迁移：恰好两句 CREATE INDEX（#3574）", () => {
+  const files = migrationFiles().filter((name) => name.startsWith("0128_"));
+
+  it("drizzle 下有且只有一个 0128 迁移", () => {
+    expect(files, "drizzle/ 下应有且只有一个 0128_ 迁移").toHaveLength(1);
+  });
+
+  it("恰好两句 CREATE INDEX（from_account / to_account 各一个 (account, seq)），没有别的语句", () => {
+    const sql = readFileSync(`drizzle/${files[0]}`, "utf8");
+    const statements = sql.split("--> statement-breakpoint").map((s) => s.trim());
+    expect(statements).toEqual([
+      'CREATE INDEX "ledger_entries_from_account_seq_idx" ON "ledger_entries" USING btree ("from_account","seq");',
+      'CREATE INDEX "ledger_entries_to_account_seq_idx" ON "ledger_entries" USING btree ("to_account","seq");',
+    ]);
+  });
+});

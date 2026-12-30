@@ -133,6 +133,20 @@ export class InMemoryLedgerStore
     );
   }
 
+  async listLedgerEntriesForAccounts(
+    accounts: readonly string[],
+  ): Promise<LedgerEntry[]> {
+    // 语义与 listLedgerEntries 同口径、按 from/to 过滤（#3574）：
+    // this.ledger 本就按写入顺序（即 PG 的 seq）排列；from、to 都命中
+    // 只出现一次。账户名含 FEE、BONUS 等固定名，不做 id 形状过滤，
+    // 只去重 + 空集合短路。
+    const wanted = new Set(accounts);
+    if (wanted.size === 0) return [];
+    return this.ledger.filter(
+      (entry) => wanted.has(entry.from) || wanted.has(entry.to),
+    );
+  }
+
   /** 已落的 Additional Bonus（additional_bonuses 的内存版）。 */
   protected readonly additionalBonuses: AdditionalBonus[] = [];
 

@@ -278,6 +278,16 @@ export interface LedgerRepository {
     jobIds: readonly string[],
   ): Promise<LedgerEntry[]>;
   /**
+   * 按账户读分录（#3574）：from 或 to 在 accounts 里的全部条目，按 seq
+   * 升序（= 写入顺序）；from、to 都命中只返回一次。不带 jobId 的分录
+   * （打款、Recovery）也在其中。账户名含 `FEE`、`BONUS`、`GUARANTEE`
+   * 等固定名（见 app/core/ledger.ts），不做 id 形状过滤；空数组返回 []
+   * 且不查库，调用方不再整表读后自行过滤（#1101）。
+   */
+  listLedgerEntriesForAccounts(
+    accounts: readonly string[],
+  ): Promise<LedgerEntry[]>;
+  /**
    * 已处理完的退款分录 id 集合：gateway_refunds、
    * gateway_refund_shortfalls 两张表出现过的 id，并上 gateway_refund_parts
    * 合计已到分录金额的分录（#2088）——拆分路径只写 parts，合计满额即
