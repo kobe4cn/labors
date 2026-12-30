@@ -633,3 +633,76 @@ test("场景：确认页停留期间费率排期生效，按旧金额发布被�
   // 排期用完即清：别的（换序重跑的）用例看到的都是初始费率。
   await resetFeeRateSchedules(pool);
 });
+
+test("场景：zh-CN 界面下确认页停留期间费率排期生效，「费率已更新」提示正文不重复标题、用 GLOSSARY 术语（#3596）", async () => {
+  test.setTimeout(120_000);
+  const requesterPage = page!;
+
+  // 写法同上一个用例（#3425），只换成中文界面、只走到被拦下的提示：
+  // 不再发布，不建 Job。开头、结尾各清一次排期。
+  await resetFeeRateSchedules(pool);
+
+  // 走真实的 /lang action 切到中文，表单 302 回发布页（不直接输网址）。
+  await switchLang(requesterPage, "zh-CN", "/requester/jobs/new");
+  await expect(requesterPage).toHaveURL(/\/requester\/jobs\/new$/);
+  await expect(
+    requesterPage.getByRole("heading", { level: 1, name: "发布工单" }),
+  ).toBeVisible();
+
+  const title = "E2E fee rates changed job zh";
+  await fillPostJobForm(requesterPage, "house-cleaning", title);
+  await requesterPage.getByRole("button", { name: "确认并付款" }).click();
+  await expect(
+    requesterPage.getByText("确认发布", { exact: true }),
+  ).toHaveCount(1);
+  await expect(requesterPage.locator("main")).toContainText("NZ$129.70");
+
+  const now = Date.now();
+  await repo.appendFeeRateSchedule({
+    effectiveFrom: new Date(now + 1_500),
+    rates: {
+      serviceFee: { bps: 1000, fixed: 0 },
+      paymentFee: { bps: 270, fixed: 30 },
+    },
+    createdAt: new Date(now),
+  });
+  await expect
+    .poll(async () => {
+      const rates = effectiveFeeRates(
+        await repo.listFeeRateSchedules(),
+        new Date(),
+      );
+      return rates.serviceFee.bps;
+    })
+    .toBe(1000);
+
+  await requesterPage.getByRole("button", { name: "仍按此价发布" }).click();
+  const notice = requesterPage
+    .getByRole("alert")
+    .filter({ has: requesterPage.getByText("费率已更新", { exact: true }) });
+  await expect(notice).toHaveCount(1);
+  await expect(notice).toBeVisible();
+  await expect(
+    notice.getByText(
+      "平台服务费或支付手续费已调整，请核对下方新金额后再次确认。",
+      { exact: true },
+    ),
+  ).toBeVisible();
+  // 标题与正文不再重复：整页「费率已更新」只出现一次（标题本身）。
+  await expect(
+    requesterPage.locator("main").getByText("费率已更新"),
+  ).toHaveCount(1);
+  await expect(requesterPage).toHaveURL(/\/requester\/jobs\/new$/);
+  await expect(requesterPage.locator("main")).toContainText("NZ$135.86");
+
+  // 被拦下：没建 Job。
+  const blockedJobs = await pool.query<{ id: string }>(
+    "SELECT id FROM jobs WHERE title = $1",
+    [title],
+  );
+  expect(blockedJobs.rows).toEqual([]);
+
+  // 切回英文、清排期，不影响换序重跑的用例。
+  await switchLang(requesterPage, "en", "/requester/jobs/new");
+  await resetFeeRateSchedules(pool);
+});
