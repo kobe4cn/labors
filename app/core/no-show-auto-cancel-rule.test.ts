@@ -523,7 +523,7 @@ describe("noShowAutoCancelRule", () => {
       await noShowJudged(JUDGED_TWO_HOURS_FIRST);
     const ledgerBefore = await marketplace.getLedger();
     const alert = vi.spyOn(console, "error").mockImplementation(() => {});
-    vi.spyOn(repo, "listLedgerEntries").mockRejectedValueOnce(
+    vi.spyOn(repo, "listLedgerEntriesForJob").mockRejectedValueOnce(
       new Error("ledger down"),
     );
 
@@ -544,17 +544,19 @@ describe("noShowAutoCancelRule", () => {
     const ledgerBefore = await marketplace.getLedger();
     const alert = vi.spyOn(console, "error").mockImplementation(() => {});
     await grantPlumberCredential(repo, "w2");
-    const realListLedgerEntries = repo.listLedgerEntries.bind(repo);
+    const realListLedgerEntries = repo.listLedgerEntriesForJob.bind(repo);
     let second: Awaited<ReturnType<typeof marketplace.getAssignment>> | undefined;
     // cancelNoShowJob 在条件更新之前读一次账本：在这条缝里插入「重新
     // 放出 + 再 Grab」。此刻规则的核对（listAssignments）已经通过、
     // 手上还是旧的 withdrawn A1，存储里 Job 又回到 grabbed——没有仓储
     // 条件时旧快照会把整单取消。
-    vi.spyOn(repo, "listLedgerEntries").mockImplementationOnce(async () => {
-      await repo.updateJob({ ...job, status: "open", reopenedAt: clock.now() });
-      second = await marketplace.grab("w2", job.id);
-      return realListLedgerEntries();
-    });
+    vi.spyOn(repo, "listLedgerEntriesForJob").mockImplementationOnce(
+      async (jobId) => {
+        await repo.updateJob({ ...job, status: "open", reopenedAt: clock.now() });
+        second = await marketplace.grab("w2", job.id);
+        return realListLedgerEntries(jobId);
+      },
+    );
     clock.set(DEADLINE_TWO_HOURS_FIRST);
 
     await expect(rule(clock.now())).resolves.toBeUndefined();
@@ -631,7 +633,7 @@ describe("noShowAutoCancelRule", () => {
     const ledgerBefore = await ctx.marketplace.getLedger();
     const alert = vi.spyOn(console, "error").mockImplementation(() => {});
     // 候选按 seq 升序，job1 的 A1 在前：只有第一条报错，第二条走真数据。
-    vi.spyOn(ctx.repo, "listLedgerEntries").mockRejectedValueOnce(
+    vi.spyOn(ctx.repo, "listLedgerEntriesForJob").mockRejectedValueOnce(
       new Error("ledger down"),
     );
     ctx.clock.set(DEADLINE_TWO_HOURS_FIRST);

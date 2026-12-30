@@ -905,7 +905,7 @@ export async function cancelNoShowJob(
   const entries = refundEntriesForJob(
     job,
     job.requesterId,
-    await deps.repo.listLedgerEntries(),
+    await deps.repo.listLedgerEntriesForJob(job.id),
     deps.clock.now(),
   );
   const next = await deps.repo.transitionAssignmentAndJobWithEntries(
@@ -1866,7 +1866,7 @@ export function createJobCommands(ctx: MarketplaceContext): JobCommands {
         // 不退（ADR 0004）。
         const { securedNet } = netForJob(
           job.id,
-          await repo.listLedgerEntries(),
+          await repo.listLedgerEntriesForJob(job.id),
         );
         const { callOutFee } = postGrabCancelSplit(job, active, securedNet);
         const entries = callOutSettlementEntries(
@@ -1919,7 +1919,7 @@ export function createJobCommands(ctx: MarketplaceContext): JobCommands {
       }
       // 退款金额从账本里该 Job 的净额算（app/core/job-refund.ts），
       // 不按价格重算：改价等多退少补后两者会不一致。
-      const ledger = await repo.listLedgerEntries();
+      const ledger = await repo.listLedgerEntriesForJob(job.id);
       // 账本在事务外读：下面的条件写只比 {status, price}，价格能改回原值
       // （A→B→A），挡不住「读账本时价格是 B」的 ABA。读到的托管净额必须
       // 等于读到的 job.price，否则按并发修改拒绝；账本为空（发布时记账
@@ -2199,7 +2199,7 @@ export function createJobCommands(ctx: MarketplaceContext): JobCommands {
       // （挡 A→B→A 的 ABA 与账本为空的 Job），否则按并发修改拒绝。
       const { securedNet, feeNet } = assertSecuredMatchesPrice(
         job,
-        await repo.listLedgerEntries(),
+        await repo.listLedgerEntriesForJob(job.id),
       );
       const feeDelta = newFee - feeNet;
       // 价差同样对账本净额算（检查通过后等于 job.price），与 feeNet 同口径

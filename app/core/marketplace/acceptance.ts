@@ -820,7 +820,7 @@ export function createAcceptanceCommands(ctx: MarketplaceContext): AcceptanceCom
       // 托管进来」之类净额更小的情况），余额全额退回 Requester。
       const { securedNet } = netForJob(
         job.id,
-        await repo.listLedgerEntries(),
+        await repo.listLedgerEntriesForJob(job.id),
       );
       const callOut = Math.min(callOutFeeFor(job, current), securedNet);
       const entries = callOutSettlementEntries(
