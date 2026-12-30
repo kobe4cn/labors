@@ -1,7 +1,8 @@
 // Recovery 处理命令（#1024，ADR 0012）：财务 Operator 按 Worker 的
 // `RECOVERY:<workerId>` 欠款余额做核销（Write-off）/ 收回（Collection）/
 // 催收中（Collecting）标记。余额判断在 Payout 同一把 exclusive("payout")
-// 锁内重读账本后进行——runPayout 的扣回也拿这把锁，处理与扣回并发时
+// 锁内按账户重读（#3560 拆 4，只读 RECOVERY:<workerId>）后进行——
+// runPayout 的扣回也拿这把锁，处理与扣回并发时
 // 两者之和不会超过欠款。财务权限门禁在命令层之上（ADR 0006，#1025）。
 
 import { isPlausibleUserId } from "../ids";
@@ -122,8 +123,10 @@ export function createRecoveryActionCommands(
       // 与 runPayout 同一把锁：锁内重读余额再判断，扣回与处理并发时
       // 两者之和不超过欠款（锁内不要再嵌套调 exclusive）。
       return repo.exclusive("payout", async () => {
+        // 锁内按账户重读（#3560 拆 4）：这里只算本人 RECOVERY 的欠款，
+        // 不整表读。listRecoveries 仍整表读（要全平台欠款），见其注释。
         const outstanding = outstandingRecovery(
-          await repo.listLedgerEntries(),
+          await repo.listLedgerEntriesForAccounts([`RECOVERY:${workerId}`]),
           workerId,
         );
         if (outstanding <= 0) {

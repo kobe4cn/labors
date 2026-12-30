@@ -1333,3 +1333,53 @@ describe("/worker/assignments loader：按工人读取 Assignment（#3364）", (
     expect(few.listAssignmentsForWorker).toBe(1);
   });
 });
+
+// #3560 拆 4：账本改按账户读。整表读 listLedgerEntries 在 loader 里 stub
+// 成抛错——再调用就直接失败；ForAccounts 恰好 1 次、只传本人一个
+// RECOVERY 账户；加 100 条别的工人的分录前后余额不变（查库次数不随
+// 全表分录数增长，写法照上面 #3364 的 Assignment 用例）。
+describe("/worker/assignments loader：按账户读账本（#3560 拆 4）", () => {
+  it("查库次数不随全表分录数增长：加 100 条别的工人的 RECOVERY 分录后 recoveryOutstanding 不变；listLedgerEntries 0 次，listLedgerEntriesForAccounts 恰好 1 次且只传本人账户", async () => {
+    const { loader, commitLogin } = await loadAssignments();
+    await seedWorkerRouteUsers(workerRouteState.repo!);
+    await oweRecovery("worker-1", 8_000);
+    const cookie = await commitLogin(new Request("http://x/"), "worker-1");
+
+    // 整表读 stub 成抛错（写法照 operator.jobs.$jobId.ledger.test.ts 的
+    // #3572 用例）；ForAccounts 记参数；再换 countingProxy 比较。
+    const repo = workerRouteState.repo!;
+    vi.spyOn(repo, "listLedgerEntries").mockImplementation(async () => {
+      throw new Error("loader 不该整表读账本（#3560 拆 4）");
+    });
+    const forAccountsSpy = vi.spyOn(repo, "listLedgerEntriesForAccounts");
+    const repoCounted = countingProxy(repo);
+    workerRouteState.repo = repoCounted.proxy;
+    const runLoader = async () => {
+      repoCounted.reset();
+      return (await loader(loaderArgs({ Cookie: cookie }))) as unknown as {
+        recoveryOutstanding: number;
+      };
+    };
+
+    const withFew = await runLoader();
+    expect(withFew.recoveryOutstanding).toBe(8_000);
+    const few = { ...repoCounted.calls };
+
+    // 100 条别的工人的 RECOVERY 分录：worker-2 欠 100 笔，余额一个数
+    // 都不变（不泄露别人的欠款，#334）。
+    for (let i = 0; i < 100; i++) {
+      await oweRecovery("worker-2", 1_000);
+    }
+
+    const withMany = await runLoader();
+    expect(withMany.recoveryOutstanding).toBe(8_000);
+    const many = { ...repoCounted.calls };
+    expect(many).toEqual(few);
+
+    expect(few.listLedgerEntries).toBeUndefined();
+    // 两轮各一次，传入的都是本人一个 RECOVERY 账户。
+    expect(forAccountsSpy).toHaveBeenCalledTimes(2);
+    expect(forAccountsSpy.mock.calls[0]![0]).toEqual(["RECOVERY:worker-1"]);
+    expect(forAccountsSpy.mock.calls[1]![0]).toEqual(["RECOVERY:worker-1"]);
+  });
+});

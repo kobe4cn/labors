@@ -103,7 +103,11 @@ export function recoveryStaleRule(deps: {
     if (byWorker.size === 0) {
       return;
     }
-    const entries = await deps.repo.listLedgerEntries();
+    // 账本按账户读（#3560 拆 4）：规则只看涉事 Worker 的 RECOVERY 科目
+    //（余额 + lastEventAt 都按账户过滤），不整表读。
+    const entries = await deps.repo.listLedgerEntriesForAccounts(
+      [...byWorker.keys()].map((workerId) => `RECOVERY:${workerId}`),
+    );
     const accountBalances = balances(entries);
     for (const [workerId, group] of byWorker) {
       const account = `RECOVERY:${workerId}`;
