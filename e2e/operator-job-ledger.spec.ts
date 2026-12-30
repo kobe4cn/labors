@@ -497,9 +497,10 @@ test.describe.serial("工单资金流水页（#2822）", () => {
       );
       await expect(cancelledTotalsCard).not.toContainText("Payment Fee");
 
-      // Variation 单：首付的 Payment Fee（NZ$3.70）与 Variation Payment
-      // Fee（NZ$1.15）两行类型格都是「Payment Fee」，不按 memo 原文显示；
-      // 合计区支付手续费 = 两者之和 NZ$4.85；收款合计 = 价格 + 服务费
+      // Variation 单：首付的 Payment Fee（NZ$3.70）类型格仍是
+      // 「Payment Fee」，Variation Payment Fee（NZ$1.15）有自己的类型格
+      // 「Variation Payment Fee」（#3523），不按 memo 原文显示；合计区
+      // 支付手续费 = 两者之和 NZ$4.85；收款合计 = 价格 + 服务费
       // （首付 600 + Variation 150）+ 两笔手续费 = NZ$162.35（两笔
       // PaymentIntent 之和，#3003）。
       await page.goto(`/operator/jobs/${variationJobId}/ledger`);
@@ -515,13 +516,10 @@ test.describe.serial("工单资金流水页（#2822）", () => {
         "NZ$3.70",
       );
       await expect(variationFeeRows.nth(1).locator("td").nth(1)).toHaveText(
-        "Payment Fee",
+        "Variation Payment Fee",
       );
       await expect(variationFeeRows.nth(1).locator("td").nth(2)).toHaveText(
         "NZ$1.15",
-      );
-      await expect(page.getByRole("table")).not.toContainText(
-        "Variation Payment Fee",
       );
       const variationTotals = await jobTotals(variationJobId);
       expect(variationTotals).toMatchObject({
