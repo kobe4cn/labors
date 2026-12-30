@@ -5159,6 +5159,52 @@ describePg("browseOpenJobs 同一快照与 read only（PG 专属，#3360）", ()
       await single.end();
     }
   });
+
+  it("环境事务里的未提交行不可见：browseOpenJobs 用 baseDb 开独立事务，不在 runAudited 的环境事务里退化成 savepoint（#3365）", async () => {
+    const log = new PostgresAuditLog(pool);
+    const committed = await repo.saveJob(openPlumbingJob("已提交的开放单"));
+    let uncommittedId = "";
+    const seen = await log.runAudited(
+      [
+        {
+          actor: { kind: "user", userId: "operator-1" },
+          action: "identity.approve",
+          subject: { type: "user", id: "worker-1" },
+          object: null,
+          scopeOrganizationId: null,
+          reason: null,
+        },
+      ],
+      async () => {
+        // 环境事务还开着时：先经 repo 写一张新开放单（落在环境事务上、
+        // 尚未提交），再调 browseOpenJobs 收候选 id。
+        const uncommitted = await repo.saveJob(
+          openPlumbingJob("环境事务里未提交的单"),
+        );
+        uncommittedId = uncommitted.id;
+        const { result } = await repo.browseOpenJobs(
+          ["plumbing"],
+          NOW,
+          ({ candidates }) => ({
+            pageIds: candidates.map((c) => c.id),
+            result: candidates.map((c) => c.id),
+          }),
+        );
+        // baseDb 的独立快照看不到环境事务（另一条连接）未提交的写：
+        // 候选里只有已提交的那张。改回 this.db.transaction 会退化成同一
+        // 连接上的 savepoint——未提交行就在同一事务里，会出现在候选里，
+        // 用例变红（事务里已有写语句时 SET READ ONLY 也会直接报错）。
+        expect(result).toEqual([committed.id]);
+        expect(result).not.toContain(uncommittedId);
+        return result;
+      },
+    );
+    // 事后：环境事务提交成功，两张单都落库（未提交单确实写进去了，
+    // 上面的断言不是因为它写失败而空过）。
+    expect(seen).toEqual([committed.id]);
+    expect((await repo.getJob(committed.id))?.status).toBe("open");
+    expect((await repo.getJob(uncommittedId))?.status).toBe("open");
+  });
 });
 
 // listAssignmentsForJobs EXPLAIN（#3539）：No-show 规则的后台查询（取消
