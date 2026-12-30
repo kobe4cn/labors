@@ -82,6 +82,10 @@ const DETAIL_BASE = {
   // checkedIn 时显示；预估金额（Call-out Fee / 退回）只在 grabbed /
   // checkedIn 下发，open 时确认块照旧用价格明细两行。
   canCancel: true,
+  // #3421 loader 新增：加价权限（个人单 / admin / 有 paymentLimitCents
+  // 键的 Member 是 true）。默认 true——现有改价用例都按有权限的人渲染；
+  // false 时改价表单保留，输入框下方多一行提示（用例自己覆盖）。
+  canIncreasePrice: true,
   // #2602 loader 新增：已判 No-show 的 grabbed 单走全额退款确认块
   //（Job 价格与 Service Fee 两行退回金额）；false 时确认块按 #784 的
   // Grab 后 / open 文案。
@@ -1172,7 +1176,9 @@ describe("/requester/jobs/:jobId 渲染：待付款 / 支付失败的单金额�
   // Pay now——付款可能已在推进，再点会建新的 PaymentIntent；换成
   // 「付款确认中」提示（info，role="status"，整页只有这一个）。
   // #3406：状态签同换「Confirming payment」，不再停在「Awaiting payment」。
-  it("en 待付款、付款回跳等待中：状态签与提示都是「Confirming payment」，没有 Pay now 按钮", () => {
+  // #3423：合计行也换成「Total due (confirming payment)」，整页不再出现
+  // 「awaiting payment」（验收标准 1）。
+  it("en 待付款、付款回跳等待中：状态签、提示与合计行都是「Confirming payment」，没有 Pay now 按钮", () => {
     const html = renderDetail({
       ...PENDING,
       canPay: true,
@@ -1180,8 +1186,7 @@ describe("/requester/jobs/:jobId 渲染：待付款 / 支付失败的单金额�
     });
 
     // 状态签存在且唯一（#1101），按元素断言文字：不再是「Awaiting
-    // payment」（合计行仍是「Total due (awaiting payment)」，整页的
-    // 否定断言会空过，只按状态签元素断）。
+    // payment」。
     const badge = badges(html);
     expect(badge).toHaveLength(1);
     expect(badgeText(badge[0]!)).toBe("Confirming payment");
@@ -1192,9 +1197,18 @@ describe("/requester/jobs/:jobId 渲染：待付款 / 支付失败的单金额�
     expect(html).toContain("updates automatically");
     expect(payLinks(html)).toHaveLength(0);
     expect(textsOf(html, "a")).not.toContain("Pay now");
+    // 合计行也换成「付款确认中」（#3423）：三行金额的标签依次是 Job
+    // 价格、Service Fee、合计；整页不出现「awaiting payment」。
+    const card = priceCard(html, "Job price");
+    expect(priceRows(card).map((row) => row[0])).toEqual([
+      "Job price",
+      "Service Fee",
+      "Total due (confirming payment)",
+    ]);
+    expect(html.toLowerCase()).not.toContain("awaiting payment");
   });
 
-  it("zh-CN 待付款、付款回跳等待中：状态签与提示都是「付款确认中」，没有「去付款」按钮", () => {
+  it("zh-CN 待付款、付款回跳等待中：状态签、提示与合计行都是「付款确认中」，没有「去付款」按钮", () => {
     const html = renderDetail(
       { ...PENDING, canPay: true, awaitingPaymentConfirmation: true },
       "zh-CN",
@@ -1204,12 +1218,16 @@ describe("/requester/jobs/:jobId 渲染：待付款 / 支付失败的单金额�
     expect(badge).toHaveLength(1);
     expect(badgeText(badge[0]!)).toBe("付款确认中");
     expect(html.match(/role="status"/g) ?? []).toHaveLength(1);
-    expect((html.match(/付款确认中/g) ?? []).length).toBe(2);
+    // 状态签、提示标题、合计行「合计（付款确认中）」各一次（共 3）。
+    expect((html.match(/付款确认中/g) ?? []).length).toBe(3);
     expect(html).toContain("无需手动刷新");
     expect(payLinks(html)).toHaveLength(0);
     expect(textsOf(html, "a")).not.toContain("去付款");
     // 英文文案不出现（字典按语言取，不串）。
     expect(textsOf(html, "a")).not.toContain("Pay now");
+    // 合计行换成「合计（付款确认中）」（#3423），整页不出现「待付款」。
+    expect((html.match(/合计（付款确认中）/g) ?? []).length).toBe(1);
+    expect(html).not.toContain("待付款");
   });
 
   // #2809：以 Organization 名义发布（publishedBy 有值）的待付款单，平台
@@ -2766,6 +2784,57 @@ describe("/requester/jobs/:jobId 渲染：改价 / 取消（#394，en）", () =>
     expect(expectedPriceInput?.[0]).toContain('value="12000"');
   });
 
+  // #3421：无付款权限的企业 Member（canIncreasePrice false）改价表单
+  // 保留（降价照常），输入框下方常驻一行权限提示。提示按 <p> 元素
+  // 断言且只出现一次（#1101）。
+  it("无付款权限的 Member（canIncreasePrice false）：改价表单仍在，权限提示只出现一次", () => {
+    const html = renderDetail({ ...DETAIL, canIncreasePrice: false });
+
+    // 前提：改价卡与价格输入框存在且唯一（表单没被藏掉），取消入口
+    // 也照常在（#3421：降价与取消不受影响）。
+    expect(html).toContain("Change price or cancel");
+    expect(html.match(/name="price" value="120.00"/g)).toHaveLength(1);
+    expect(textsOf(html, "button")).toContain("Cancel job");
+    expect(textsOf(html, "p")).toContain(
+      "Raising the price needs to be done by a member with permission to pay",
+    );
+    expect(
+      textsOf(html, "p").filter(
+        (text) =>
+          text ===
+          "Raising the price needs to be done by a member with permission to pay",
+      ),
+    ).toHaveLength(1);
+  });
+
+  it("有付款权限（canIncreasePrice true）：没有权限提示", () => {
+    const html = renderDetail(DETAIL);
+
+    // 前提：改价卡与价格输入框存在且唯一，再断言没有提示。
+    expect(html).toContain("Change price or cancel");
+    expect(html.match(/name="price" value="120.00"/g)).toHaveLength(1);
+    expect(textsOf(html, "p")).not.toContain(
+      "Raising the price needs to be done by a member with permission to pay",
+    );
+  });
+
+  it("无付款权限的 Member 加价被拒（paymentNotAuthorized 回显，输入未变）：错误回显，提交按钮禁用", () => {
+    const html = renderDetail(
+      { ...DETAIL, canIncreasePrice: false },
+      "en",
+      { fieldErrors: { price: "paymentNotAuthorized" }, priceValue: "120.00" },
+    );
+
+    expect(html).toContain(
+      "permission to use the Organization&#x27;s payment method to raise the price.",
+    );
+    // 加价被拒时提交按钮禁用（#3421 验收标准）；降价改掉输入后回显与
+    // 禁用一起消失，表单本身照常可用。
+    const submit = html.match(/<button[^>]*>Update price<\/button>/);
+    expect(submit).not.toBeNull();
+    expect(submit?.[0]).toContain("disabled");
+  });
+
   it("grabbed：只有取消入口、没有改价表单；确认块是 Check-in 前文案（退还 + Service Fee 不退，#784）", () => {
     const html = renderDetail({
       ...DETAIL,
@@ -3831,6 +3900,16 @@ describe("/requester/jobs/:jobId 渲染：改价 / 取消（#394，zh-CN）", ()
     expect(html).toContain("新的工单价格");
     expect(html).toContain("更新价格");
     expect(html).toContain("取消工单");
+  });
+
+  // #3421：无付款权限的 Member（canIncreasePrice false）的中文提示，
+  // 按元素断言且只出现一次（#1101）。
+  it("无付款权限的 Member（canIncreasePrice false）：权限提示「加价需要由有付款权限的成员操作」只出现一次", () => {
+    const html = renderDetail({ ...DETAIL, canIncreasePrice: false }, "zh-CN");
+
+    expect(
+      textsOf(html, "p").filter((text) => text === "加价需要由有付款权限的成员操作"),
+    ).toHaveLength(1);
   });
 
   it("checkedIn：只有取消入口；确认块三行金额的中文文案（#784）", () => {

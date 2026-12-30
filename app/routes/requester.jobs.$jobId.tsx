@@ -1592,6 +1592,13 @@ export async function loader({ request, params }: Route.LoaderArgs) {
     // checkedIn（Grab 后）、已判 No-show（#2602）都可取消；预估金额只在
     // open 之外的几种状态下发。
     canCancel: cancelGrabbed || row.status === "open",
+    // 加价权限（#3421，ADR 0010）：个人单（access.member 为 undefined）
+    // 与有发单权限的企业成员可加价；无 paymentLimitCents 键的 Member
+    // 加价会被命令层拒（403 paymentNotAuthorized，判定与服务端的
+    // paymentLimitFor 同一条规则的 canPublishOnBehalf），页面用它提前
+    // 禁提交并显示提示。降价与取消不受影响。纯布尔计算，不另查库。
+    canIncreasePrice:
+      access.member === undefined || canPublishOnBehalf(access.member),
     // No-show 全额退（#2602）：确认框换全退正文与两行金额，action 侧
     // 不需要单独分支（Core 的 cancelJob 自己分派）。
     cancelNoShow,
@@ -3206,6 +3213,7 @@ export default function RequesterJobDetailPage() {
     warranty,
     canEdit,
     canCancel,
+    canIncreasePrice,
     cancelNoShow,
     noShow,
     noShowCancelledAtText,
@@ -3298,6 +3306,11 @@ export default function RequesterJobDetailPage() {
   // 加价在收款开关关着时前后端都拦（action 同判定）：提示同一键、禁提交。
   const increaseUnavailable =
     parsedCents !== null && !paymentAvailable && parsedCents > jobPriceCents;
+  // 无付款权限的企业 Member 加价（#3421）：客户端提前拦，与服务端同一
+  // 判定（命令层拒 403 paymentNotAuthorized）；提示同一键、禁提交。
+  // 拦截顺序与 action 一致（收款开关先于权限）。降价与取消不受影响。
+  const increaseNotAuthorized =
+    parsedCents !== null && !canIncreasePrice && parsedCents > jobPriceCents;
   // 服务端字段错误只在输入没变时回显（priceValue 是 action 收到的原值），
   // 客户端错误优先。#590 起 action 的 fieldErrors 是改价 / 评分两套的联合
   //（键不重叠）：只有改价的错误带 priceValue，按它收窄再取 price（键存
@@ -3312,6 +3325,9 @@ export default function RequesterJobDetailPage() {
     clientPriceError ?? serverPriceError;
   if (priceError === undefined && increaseUnavailable) {
     priceError = "priceIncreaseUnavailable";
+  }
+  if (priceError === undefined && increaseNotAuthorized) {
+    priceError = "paymentNotAuthorized";
   }
   const priceSubmitDisabled =
     busy || price.trim() === "" || priceError !== undefined;
@@ -3339,9 +3355,15 @@ export default function RequesterJobDetailPage() {
   // 写明「待付款」/「未扣款」；其余状态照旧「Total due」。
   // #2809：Organization 名义等扣款结果的单合计行写「付款处理中」，与状态签
   // 一致，页面不出现「待付款」。
+  // #3423：个人付款回跳等 webhook（#3406 的 confirming 状态）合计行同样
+  // 换「付款确认中」，与状态签一致；用 confirmingPayment（带轮询次数
+  // 上限）而不是 loader 的 awaitingPaymentConfirmation，计满后与状态签
+  // 一起回落「待付款」。
   let totalLabel = t(lang, "common.price.total");
   if (status === "pendingPayment" && orgChargeProcessing) {
     totalLabel = t(lang, "requester.jobDetail.totalProcessingPayment");
+  } else if (status === "pendingPayment" && confirmingPayment) {
+    totalLabel = t(lang, "requester.jobDetail.totalConfirmingPayment");
   } else if (status === "pendingPayment") {
     totalLabel = t(lang, "requester.jobDetail.totalAwaitingPayment");
   } else if (status === "paymentFailed") {
@@ -4517,6 +4539,16 @@ export default function RequesterJobDetailPage() {
                       />
                     )}
                   </Field>
+                  {/* 无付款权限的 Member（#3421）：表单保留降价，提示常驻
+                      输入框下方；加价输入时由上面的 priceError 禁提交。 */}
+                  {!canIncreasePrice && (
+                    <p className="mt-2 text-sm text-muted-foreground">
+                      {t(
+                        lang,
+                        "requester.jobDetail.changePrice.noIncreasePermission",
+                      )}
+                    </p>
+                  )}
                 </div>
                 {/* secondary：改价不是主操作（MASTER.md 第 4 节的 accent 只给
                     Worker 抢单，页面的 primary 已是「确认验收」场景）。 */}

@@ -17,6 +17,7 @@ import {
   settledPartsCentsByEntry,
 } from "../requester/refund-status";
 import {
+  jobLedgerRowIsTopUp,
   jobLedgerRows,
   ledgerAccountKind,
   jobLedgerTypeKey,
@@ -329,7 +330,9 @@ describe("jobLedgerRows：Check-in 后取消（Refund + Call-out）", () => {
     );
 
     // 派发器已纳入：与其它退款分录同口径，显示待派发
-    const guaranteeRefund = rows.find((row) => row.id === "c-guarantee-refund")!;
+    const guaranteeRefund = rows.find(
+      (row) => row.id === "c-guarantee-refund",
+    )!;
     expect(guaranteeRefund.refund).toMatchObject({
       state: "awaitingDispatch",
       processingCents: 2000,
@@ -599,6 +602,208 @@ describe("jobLedgerRows：支付手续费（PAYMENT_FEE，#2995）", () => {
   });
 });
 
+describe("jobLedgerRows / jobLedgerRowIsTopUp：价格补付行判定（#3499）", () => {
+  // 价格 Top-up 到账生效（confirmTopUp）写下与首付 memo 完全相同的
+  // 三笔收款分录，at = 生效时刻 appliedAt（与 Top-up 的 updatedAt 同一次
+  // clock.now()，ports/job.ts 保证毫秒相等）。集合照 loader 的过滤口径
+  //（kind = price_change 且 applied）给出。
+  const appliedAt = new Date("2027-01-02T00:00:00Z");
+  const TOP_UP_AT_MS = new Set([appliedAt.getTime()]);
+
+  function firstPaymentEntries(): LedgerEntry[] {
+    return [
+      entry({ id: "f-secure", amount: 12000 }),
+      entry({ id: "f-fee", memo: "Service Fee", to: "FEE", amount: 600 }),
+      entry({
+        id: "f-payfee",
+        memo: "Payment Fee",
+        to: "PAYMENT_FEE",
+        amount: 370,
+      }),
+    ];
+  }
+
+  function topUpEntries(): LedgerEntry[] {
+    return [
+      entry({ id: "u-secure", at: appliedAt, amount: 2000 }),
+      entry({
+        id: "u-fee",
+        at: appliedAt,
+        memo: "Service Fee",
+        to: "FEE",
+        amount: 100,
+      }),
+      entry({
+        id: "u-payfee",
+        at: appliedAt,
+        memo: "Payment Fee",
+        to: "PAYMENT_FEE",
+        amount: 87,
+      }),
+    ];
+  }
+
+  it("价格 Top-up 单：首付三行 topUp=false，补付三行 topUp=true", () => {
+    const { rows } = jobLedgerRows(
+      JOB,
+      [...firstPaymentEntries(), ...topUpEntries()],
+      NO_OUTCOMES,
+      [],
+      new Set(),
+      TOP_UP_AT_MS,
+    );
+
+    expect(rows.map((row) => row.id)).toEqual([
+      "f-secure",
+      "f-fee",
+      "f-payfee",
+      "u-secure",
+      "u-fee",
+      "u-payfee",
+    ]);
+    expect(rows.map((row) => row.topUp)).toEqual([
+      false,
+      false,
+      false,
+      true,
+      true,
+      true,
+    ]);
+  });
+
+  it("两次价格 Top-up：各自三行都标补付，首付不标；合计与不传集合时完全相同", () => {
+    const secondAt = new Date("2027-01-03T00:00:00Z");
+    const second = topUpEntries().map((e) => ({
+      ...e,
+      id: `${e.id}-2`,
+      at: secondAt,
+    }));
+    const all = [...firstPaymentEntries(), ...topUpEntries(), ...second];
+    const labelled = jobLedgerRows(
+      JOB,
+      all,
+      NO_OUTCOMES,
+      [],
+      new Set(),
+      new Set([appliedAt.getTime(), secondAt.getTime()]),
+    );
+    const plain = jobLedgerRows(JOB, all, NO_OUTCOMES, [], new Set());
+
+    expect(labelled.rows.map((row) => row.topUp)).toEqual([
+      false,
+      false,
+      false,
+      true,
+      true,
+      true,
+      true,
+      true,
+      true,
+    ]);
+    expect(labelled.totals).toEqual(plain.totals);
+    expect(labelled.rows.map((row) => ({ ...row, topUp: false }))).toEqual(
+      plain.rows,
+    );
+  });
+
+  it("时刻集合不含分录 at（时间戳不匹配）：补付分录也是 false", () => {
+    const { rows } = jobLedgerRows(
+      JOB,
+      topUpEntries(),
+      NO_OUTCOMES,
+      [],
+      new Set(),
+      new Set(),
+    );
+
+    expect(rows.map((row) => row.topUp)).toEqual([false, false, false]);
+  });
+
+  it("Top-up 非 applied 或 kind=variation（时刻被 loader 过滤掉，集合对不上）：false", () => {
+    // 与上面同一批补付分录，但集合里只有别的时刻——loader 只把
+    // price_change 且 applied 的 updatedAt 收进集合，pending / void /
+    // refunded 与 variation Top-up 的时刻都不收，这里按集合为空验证。
+    const wrongAt = new Date("2027-01-03T00:00:00Z");
+    const { rows } = jobLedgerRows(
+      JOB,
+      topUpEntries(),
+      NO_OUTCOMES,
+      [],
+      new Set(),
+      new Set([wrongAt.getTime()]),
+    );
+
+    expect(rows.map((row) => row.topUp)).toEqual([false, false, false]);
+  });
+
+  it("非 REQUESTER 来源的分录（EXTERNAL → SECURED）即使 at 在集合里也是 false", () => {
+    const external = entry({
+      id: "x-secure",
+      at: appliedAt,
+      from: "EXTERNAL",
+      to: `SECURED:${JOB}`,
+      amount: 5000,
+      memo: "Adjustment",
+    });
+    const { rows } = jobLedgerRows(
+      JOB,
+      [external],
+      NO_OUTCOMES,
+      [],
+      new Set(),
+      TOP_UP_AT_MS,
+    );
+
+    expect(rows).toHaveLength(1);
+    expect(rows[0]!.topUp).toBe(false);
+  });
+
+  it("非首付三件类型（Variation 分录、生产不写的 Top-up 前缀 memo）即使 at 在集合里也是 false", () => {
+    const rows = [
+      entry({
+        id: "v-amount",
+        at: appliedAt,
+        memo: "Variation",
+        amount: 3000,
+      }),
+      entry({
+        id: "v-topup-memo",
+        at: appliedAt,
+        memo: "Top-up for price change",
+        amount: 3000,
+      }),
+    ];
+    const { rows: mapped } = jobLedgerRows(
+      JOB,
+      rows,
+      NO_OUTCOMES,
+      [],
+      new Set(),
+      TOP_UP_AT_MS,
+    );
+
+    expect(mapped.map((row) => row.topUp)).toEqual([false, false]);
+  });
+
+  it("jobLedgerRowIsTopUp 直测：三个条件缺一不可", () => {
+    const secured = topUpEntries()[0]!;
+    expect(jobLedgerRowIsTopUp(secured, "securedAmount", TOP_UP_AT_MS)).toBe(
+      true,
+    );
+    expect(jobLedgerRowIsTopUp(secured, "securedAmount", new Set())).toBe(
+      false,
+    );
+    expect(jobLedgerRowIsTopUp(secured, "other", TOP_UP_AT_MS)).toBe(false);
+    expect(
+      jobLedgerRowIsTopUp(
+        { ...secured, from: "EXTERNAL" },
+        "securedAmount",
+        TOP_UP_AT_MS,
+      ),
+    ).toBe(false);
+  });
+});
+
 describe("jobLedgerRows：网关退款状态", () => {
   const REFUND_ENTRY = entry({
     id: "r-entry",
@@ -734,7 +939,12 @@ describe("jobLedgerRows：网关退款状态", () => {
     const { rows } = jobLedgerRows(
       JOB,
       [REFUND_ENTRY],
-      { refunds: [refund], shortfalls: [shortfall], parts: [], offlineTransfers: [] },
+      {
+        refunds: [refund],
+        shortfalls: [shortfall],
+        parts: [],
+        offlineTransfers: [],
+      },
       [],
       new Set(),
     );
@@ -1158,7 +1368,9 @@ describe("jobLedgerRows：网关退款状态", () => {
     const refund = rows[0]!.refund!;
     expect(refund.refundedCents).toBe(requesterDisplay.refundedCents);
     expect(refund.processingCents).toBe(requesterDisplay.processingCents);
-    expect(refund.notAutoRefundedCents).toBe(requesterDisplay.notAutoRefundedCents);
+    expect(refund.notAutoRefundedCents).toBe(
+      requesterDisplay.notAutoRefundedCents,
+    );
   });
 
   it("有差额记录且网关退款 failed：差额终态优先，不另计退款失败", () => {
@@ -1635,8 +1847,7 @@ describe("jobLedgerRows：线下转账登记（#3058）", () => {
     from: "GUARANTEE",
     to: "REQUESTER:r-1",
     amount: 2000,
-    memo:
-      "Guarantee payout for warranty claim 0c9b6c2e-1c1d-4f4a-9f6e-2b7c8d9e0f1a",
+    memo: "Guarantee payout for warranty claim 0c9b6c2e-1c1d-4f4a-9f6e-2b7c8d9e0f1a",
   });
 
   /** 登记记录：金额默认等于分录的 failed / canceled 合计（登记命令

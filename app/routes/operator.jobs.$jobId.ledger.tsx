@@ -60,14 +60,16 @@ export async function loader({ request, params }: Route.LoaderArgs) {
   const repo = getServerRepository();
   // 查询次数固定（不随分录数增长，#1101 说的是查询条数不是行数）：账本
   // 一次全表、网关退款两路按 Job 各一次、网关事件一次全表、线下转账
-  // 登记按 Job 一次（#3058，查询次数不随全平台登记条数增长）。
-  const [entries, outcomes, parts, events, offlineTransfers] =
+  // 登记按 Job 一次（#3058，查询次数不随全平台登记条数增长）、Top-up
+  // 按 Job 一次（#3499 识别补付行）。
+  const [entries, outcomes, parts, events, offlineTransfers, topUps] =
     await Promise.all([
       repo.listLedgerEntries(),
       repo.listGatewayRefundOutcomes([params.jobId]),
       repo.listGatewayRefundParts([params.jobId]),
       repo.listGatewayRefundEvents(),
       repo.listGuaranteeOfflineTransfers([params.jobId]),
+      repo.getTopUpsByJobIds([params.jobId]),
     ]);
   // 网关外退款号集合：origin="external" 的事件是「网关外退款」的唯一
   // 信号（财务登记网关外退款不写事件，只有外部回调写）。已知限制：财务
@@ -94,12 +96,27 @@ export async function loader({ request, params }: Route.LoaderArgs) {
       ),
     )
   ).flat();
+  // 价格补付（#3499）：price_change 且已生效（applied）的 Top-up，生效
+  // 时刻（applyTopUpPriceChange 写进 updated_at 的 appliedAt）与补付三笔
+  // 分录的 at 同一次 clock.now()（ports/job.ts 保证毫秒相等），集合交给
+  // jobLedgerRowIsTopUp 识别（判定口径见 app/operator/job-ledger.ts）。
+  // pending / void / refunded 没生效、Variation Top-up 不在本票范围
+  //（#3523），它们的 updatedAt 都不收。
+  const topUpAtMs = new Set(
+    (topUps.get(params.jobId) ?? [])
+      .filter(
+        (topUp) =>
+          topUp.kind === "price_change" && topUp.status === "applied",
+      )
+      .map((topUp) => topUp.updatedAt.getTime()),
+  );
   const { rows, totals } = jobLedgerRows(
     params.jobId,
     entries,
     { ...outcomes, parts, offlineTransfers },
     payoutLines,
     externalRefundIds,
+    topUpAtMs,
   );
   return {
     lang,
@@ -116,6 +133,7 @@ export async function loader({ request, params }: Route.LoaderArgs) {
       fromKind: row.fromKind,
       toKind: row.toKind,
       refundOf: row.refundOf,
+      topUp: row.topUp,
       refund: row.refund,
       payout: row.payout,
       atText: formatDateTime(row.at, lang),
@@ -187,6 +205,26 @@ const REFUND_OF_KEY: Record<JobLedgerRefundOf, MessageKey> = {
   serviceFee: "operator.jobLedger.refundOf.serviceFee",
   paymentFee: "operator.jobLedger.refundOf.paymentFee",
 };
+
+/** 补付备注键：topUp 行补的是哪一项（#3499，配合
+ *  operator.jobLedger.topUpOf 模板显示「Top-up · …」）；键复用
+ *  JobLedgerRefundOf 的三项联合。 */
+const TOP_UP_ITEM_KEY: Record<JobLedgerRefundOf, MessageKey> = {
+  jobPrice: "operator.jobLedger.topUpOf.jobPrice",
+  serviceFee: "operator.jobLedger.topUpOf.serviceFee",
+  paymentFee: "operator.jobLedger.topUpOf.paymentFee",
+};
+
+/** 补付行的类型键 → 补的是哪一项：首付三件的 securedAmount / serviceFee /
+ *  paymentFee → 工单价格 / 服务费 / 支付手续费，其余类型键为 null（
+ *  jobLedgerRowIsTopUp 只在前三个键上给出 topUp = true，null 时页面落回
+ *  原类型文案，防御口径回退）。 */
+function topUpItemOf(typeKey: JobLedgerTypeKey): JobLedgerRefundOf | null {
+  if (typeKey === "securedAmount") return "jobPrice";
+  if (typeKey === "serviceFee") return "serviceFee";
+  if (typeKey === "paymentFee") return "paymentFee";
+  return null;
+}
 
 /** 批次行状态复用打款页的文案（待转账 / 已转账 / 失败）。 */
 const LINE_STATUS_KEY: Record<"pending" | "paid" | "failed", MessageKey> = {
@@ -290,6 +328,15 @@ export default function OperatorJobLedgerPage() {
         if (row.refundOf !== null) {
           return fillTemplate(t(lang, "operator.jobLedger.type.refundOf"), {
             item: t(lang, REFUND_OF_KEY[row.refundOf]),
+          });
+        }
+        // 价格补付三行（#3499）：类型列标成补付，备注区分补的是哪一项；
+        // 退款行 topUp 恒为 false，两类备注不重叠。首付行与 Variation
+        // Top-up（#3523）不走这里，仍按 TYPE_KEY 显示。
+        const topUpItem = row.topUp ? topUpItemOf(row.typeKey) : null;
+        if (topUpItem !== null) {
+          return fillTemplate(t(lang, "operator.jobLedger.topUpOf"), {
+            item: t(lang, TOP_UP_ITEM_KEY[topUpItem]),
           });
         }
         return row.typeKey === "other" && row.rawMemo !== null

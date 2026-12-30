@@ -295,6 +295,11 @@ const AUDIT_LOG_GENERAL_OPERATOR_PHONE = "+642100031772";
 // 打回）与查看审计页的 general Operator（现建，避开 60 秒发码限频）。
 const AUDIT_ORG_MEMBER_PHONE = "+642100031051";
 const AUDIT_ORG_OPERATOR_PHONE = "+642100031052";
+// #3421 无额度 Member 改价提示的专用号：现建、加进本场自建的 Organization
+// 且不设 paymentLimitCents（没有发单 / 加价授权），避开 60 秒发码限频。
+const NO_LIMIT_ORG_MEMBER_PHONE = "+642100034211";
+// 同场的 Organization 管理员（现建，不复用 requester-1：用例自足，单跑也能登录）。
+const NO_LIMIT_ORG_ADMIN_PHONE = "+642100034212";
 // #3178 审计记录页筛选：专用 general Operator 与两个操作人（现建账号，
 // 不复用种子号，避开 60 秒发码限频；按 id 挑行，不受库里别的记录影响）。
 const AUDIT_FILTER_GENERAL_OPERATOR_PHONE = "+642100031781";
@@ -34834,6 +34839,133 @@ test.describe.serial("主链路", () => {
       await expect(actionSelect).toHaveValue("");
     } finally {
       await context.close();
+    }
+  });
+
+  // #3421（#3343 拆 2/3，范围 A：只拦加价，ADR 0010）：本场自建 Organization
+  //（专用管理员 + 不设 paymentLimitCents 的专用 Member），以组织名义
+  // 发一张 open 单。管理员的改价卡里没有「加价需要由有付款
+  // 权限的成员操作」提示；Member 打开同一张单，改价输入框下方有且只有一条
+  // 提示。两人都打收款实例（E2E_PAYMENT_BASE_URL，写法同
+  // price-change-cancel-refund / top-up-walkthrough）：主服务收款开关关着，
+  // 加价会先被「加价未开放」拦（拦截顺序同 action：收款开关先于权限），
+  // 走不到无权限这条客户端分支。收款实例上 Member 填 150 时要看到无权限
+  // 错误文案（paymentNotAuthorized）、提交禁用；管理员填 150 时提交可用、
+  // 没有这条错误。降价与取消照常：降到 NZ$110 后价格区按新价更新，取消
+  // 确认后徽章变 Cancelled。
+  test("详情页：无额度的 Organization Member 看到「加价需要由有付款权限的成员操作」，加价禁提交，降价与取消照常；管理员无提示（#3421）", async ({
+    browser,
+  }) => {
+    await repo.createUser({
+      phone: NO_LIMIT_ORG_ADMIN_PHONE,
+      role: "requester",
+      displayName: "E2E No-limit Org Admin",
+    });
+    await repo.createUser({
+      phone: NO_LIMIT_ORG_MEMBER_PHONE,
+      role: "requester",
+      displayName: "E2E No-limit Member",
+    });
+    const admin = (await repo.getUserByPhone(NO_LIMIT_ORG_ADMIN_PHONE))!;
+    const member = (await repo.getUserByPhone(NO_LIMIT_ORG_MEMBER_PHONE))!;
+    // NZBN 用 9429034210xxx 段，不与 seedE2eOrganization 的 9429035681 段撞。
+    const organization = await repo.createOrganizationWithAdmin(
+      {
+        name: "E2E No-limit Org Ltd",
+        nzbn: "9429034210001",
+        createdAt: new Date(),
+      },
+      admin.id,
+    );
+    await repo.addOrganizationMember({
+      orgId: organization.id,
+      userId: member.id,
+      role: "member",
+    });
+    const title = "E2E no-limit member reprice job";
+    const job = await publishE2eJob(organization.id, title);
+    const detailPath = `/requester/jobs/${job.id}`;
+    const hintText =
+      "Raising the price needs to be done by a member with permission to pay";
+    const notAuthorizedText =
+      "You don't have permission to use the Organization's payment method to raise the price.";
+    const paymentBaseUrl = process.env.E2E_PAYMENT_BASE_URL;
+    if (paymentBaseUrl === undefined) {
+      throw new Error(
+        "e2e 缺少 E2E_PAYMENT_BASE_URL：应由 npm run e2e（e2e/run.ts）注入收款实例地址",
+      );
+    }
+
+    // 管理员：改价卡和价格输入框都在且唯一，没有提示；加价到 NZ$150
+    // 时提交可用、没有无权限错误（只填不提交）。
+    const adminContext = await browser.newContext({
+      baseURL: paymentBaseUrl,
+    });
+    try {
+      const adminPage = await adminContext.newPage();
+      await login(adminPage, NO_LIMIT_ORG_ADMIN_PHONE, detailPath);
+      await expect(
+        adminPage.getByRole("heading", { name: "Change price or cancel" }),
+      ).toHaveCount(1);
+      await expect(adminPage.getByLabel("New job price")).toHaveCount(1);
+      await expect(
+        adminPage.getByText(hintText, { exact: true }),
+      ).toHaveCount(0);
+      const adminUpdateButton = adminPage.getByRole("button", {
+        name: "Update price",
+      });
+      await adminPage.getByLabel("New job price").fill("150");
+      await expect(adminUpdateButton).toBeEnabled();
+      await expect(
+        adminPage.getByText(notAuthorizedText, { exact: true }),
+      ).toHaveCount(0);
+    } finally {
+      await adminContext.close();
+    }
+
+    const memberContext = await browser.newContext({
+      baseURL: paymentBaseUrl,
+    });
+    try {
+      const page = await memberContext.newPage();
+      await login(page, NO_LIMIT_ORG_MEMBER_PHONE, detailPath);
+      await expect(
+        page.getByRole("heading", { name: "Change price or cancel" }),
+      ).toBeVisible();
+      // 提示常驻：输入原价时就显示，只有一条。
+      await expect(page.getByText(hintText, { exact: true })).toHaveCount(1);
+      await expect(page.getByText(hintText, { exact: true })).toBeVisible();
+
+      // 加价（高于原价 NZ$120）：收款开着，拦下它的只有无权限这条客户端
+      // 分支——显示无权限错误、提交禁用。
+      const updateButton = page.getByRole("button", { name: "Update price" });
+      await page.getByLabel("New job price").fill("150");
+      await expect(
+        page.getByText(notAuthorizedText, { exact: true }),
+      ).toBeVisible();
+      await expect(updateButton).toBeDisabled();
+
+      // 降价到 NZ$110：提交后价格明细按新价更新（取消确认框里也有
+      // Job price 行，取 .first() 的价格明细那行）。
+      await page.getByLabel("New job price").fill("110");
+      await expect(updateButton).toBeEnabled();
+      await updateButton.click();
+      await expect(
+        page.getByText("Job price", { exact: true }).first().locator(".."),
+      ).toContainText("NZ$110.00");
+
+      // 取消：二次确认后徽章变 Cancelled（先等退款卡出现，确认提交
+      // 回合已完成，再 goto 断言徽章）。
+      await page.getByRole("button", { name: "Cancel job" }).click();
+      const dialog = page.getByRole("dialog");
+      await expect(dialog).toBeVisible();
+      await dialog.getByRole("button", { name: "Cancel job" }).click();
+      await expect(
+        page.getByText("Refund processing", { exact: true }),
+      ).toBeVisible();
+      await expectJobStatus(page, job.id, "Cancelled");
+    } finally {
+      await memberContext.close();
     }
   });
 

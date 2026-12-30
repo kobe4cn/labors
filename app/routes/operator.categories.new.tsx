@@ -3,9 +3,11 @@
 // 至少一种）和与编辑页相同的参数，提交后 createCategory（#363）建一个
 // 启用的类目，sortOrder 排在现有类目最后，新类目马上能被选中发布。
 // Service Fee 只有财务能设（#2937，照编辑页 #2935 / ADR 0033 第 7 条）：
-// 财务用「跟随全局 / 单独设置」单选，新建默认跟随全局；普通运营只读
-// 当前全局费率，新建的一律跟随全局，其提交的费率字段（含 feeMode）由
-// parseNewCategoryForm 在服务端整体忽略——不能只靠前端不渲染输入框。
+// 财务用「跟随全局 / 自定义 / 不收」三档单选（#3426 补「不收」，存储沿用
+// 单独设置 0/0 不带跟随标记），新建默认跟随全局；普通运营只读当前全局
+// 费率、新建的一律跟随全局，提交带任何费率字段（含 feeMode=off）一律
+// 403、不建行（#3480，照编辑页 #3045 收紧——#2937 的「整体忽略、302」
+// 作废，不能只靠前端不渲染输入框）。
 // 不可信输入由 parseNewCategoryForm 在应用层逐类拦截（400 落字段）：
 // categories 表只有证据类型一条 CHECK，非法字段必须挡在 createCategory
 // 之前，不能冒成 5xx（#369 评审）；id 重复由 createCategory 返回
@@ -27,7 +29,11 @@ import { t } from "../i18n";
 import type { Lang } from "../i18n";
 import { getLang } from "../i18n/lang.server";
 import { formatServiceFeeRate } from "../i18n/service-fee-format";
-import type { CategoryErrorCode, CategoryField } from "../operator/category-form";
+import {
+  hasAnyFeeField,
+  type CategoryErrorCode,
+  type CategoryField,
+} from "../operator/category-form";
 import {
   EMPTY_NEW_CATEGORY_VALUES,
   parseNewCategoryForm,
@@ -83,8 +89,7 @@ export async function action({ request }: Route.ActionArgs) {
   }
   // 不传 permission：两档 Operator 都能新建 Category（ADR 0006），但
   // Service Fee 只有财务能设（#2937，ADR 0033 第 7 条）。普通运营提交
-  // 的费率字段（含 feeMode）由 parseNewCategoryForm 在服务端整体忽略，
-  // 新建的一律跟随全局——不能只靠前端不渲染输入框。
+  // 带任何费率字段一律 403、不建行（#3480，见下面检查处）。
   const user = await requireOperator(request);
   const isFinance = user.operatorPermission === "finance";
   const repo = getServerRepository();
@@ -95,6 +100,15 @@ export async function action({ request }: Route.ActionArgs) {
     new Date(),
   ).serviceFee;
   const form = await readFormData(request);
+  // 权限口径与编辑页一致（#3480，Owner 2026-12-29 确认，收紧 #2937 的
+  // 「整体忽略」）：非财务提交带任何费率字段（含 feeMode=off）一律 403、
+  // 什么都不建——不是静默忽略。检查在解析之前：越界 / 脏值也 403 不落
+  // 400；页面上普通运营本来就不渲染费率输入框，带上就是伪造提交。
+  if (!isFinance && hasAnyFeeField(form)) {
+    throw data(null, { status: 403 });
+  }
+  // 走到解析的非财务提交已不带费率键（页面本来就不渲染，带键已被上面
+  // 403）：按跟随全局新建，占位费率用全局当前值。
   const parsed = parseNewCategoryForm(
     form,
     isFinance
@@ -162,10 +176,10 @@ export default function OperatorCategoryNewPage() {
   const submitting =
     navigation.state === "submitting" && navigation.formMethod === "POST";
 
-  // Service Fee 单选（#2937，照编辑页 #2935）：新建一律默认「跟随全局」。
-  // 400 后组件不重挂，用户选中的模式与输入框内容都不丢，不用从
-  // actionData 回填。
-  const [feeMode, setFeeMode] = useState<"global" | "custom">("global");
+  // Service Fee 单选（#2937，照编辑页 #2935 / #3426 三态）：新建一律默认
+  // 「跟随全局」。400 后组件不重挂，用户选中的模式与输入框内容都不丢，
+  // 不用从 actionData 回填。
+  const [feeMode, setFeeMode] = useState<"global" | "custom" | "off">("global");
 
   // actionData 只认对象：非对象值（如裸 Response 解析出的 ""）当作没有。
   const formResult = formResultOf(actionData);
@@ -282,10 +296,12 @@ export default function OperatorCategoryNewPage() {
                 )}
               </Field>
               {/* Service Fee 区块（#2937，ADR 0033 第 7 条）：照编辑页
-                  #2935 收紧，跨两列。费率只有财务能设——单选「跟随全局 /
-                  单独设置」，新建默认跟随全局，选单独设置才显示比例和
-                  固定额输入框；普通运营只读当前生效的全局 Service Fee
-                  （新建的一律跟随全局），区块里没有输入框。 */}
+                  #2935 / #3426 收紧，跨两列。费率只有财务能设——单选
+                  「跟随全局 / 自定义 / 不收」（不收存单独设置 0/0，不加
+                  迁移），新建默认跟随全局，选自定义才显示比例和固定额
+                  输入框，off 没有输入框也没有全局提示；普通运营只读当前
+                  生效的全局 Service Fee（新建的一律跟随全局），区块里没有
+                  输入框，提交带费率字段由 action 403（#3480）。 */}
               <div className="min-w-0 sm:col-span-2">
                 <p className="mb-1.5 block text-sm font-medium">
                   {t(lang, "operator.categoryEdit.field.serviceFee")}
@@ -314,12 +330,27 @@ export default function OperatorCategoryNewPage() {
                       />
                       {t(lang, "operator.categoryEdit.feeMode.custom")}
                     </label>
-                    {feeMode === "global" ? (
+                    <label className="flex min-h-11 items-center gap-2 text-sm">
+                      <input
+                        type="radio"
+                        name="feeMode"
+                        value="off"
+                        checked={feeMode === "off"}
+                        onChange={() => setFeeMode("off")}
+                        className="size-4 accent-primary"
+                      />
+                      {t(lang, "operator.categoryEdit.feeMode.off")}
+                    </label>
+                    {feeMode === "global" && (
                       <p className="text-[13px] text-muted-foreground">
                         {t(lang, "operator.categoryEdit.feeMode.globalRatePrefix")}
                         {formatServiceFeeRate(globalServiceFee, lang)}
                       </p>
-                    ) : (
+                    )}
+                    {/* off（#3426 不收）没有输入框也没有全局提示——照
+                        支付手续费 off；费率输入框只在自定义模式出现，
+                        服务端对 off 也不读它们。 */}
+                    {feeMode === "custom" && (
                       <div className="grid gap-4 sm:grid-cols-2">
                         <Field
                           label={t(lang, "operator.categoryEdit.field.feePercent")}
