@@ -868,8 +868,9 @@ export interface JobCommands {
    * 时，Job 在 pendingPayment、金额等于付款记录的三项合计（price + fee +
    * paymentFee，#2958）、币种是 nzd、事件的 Stripe Customer 与付款记录上的一致才补写 intent 并推进，
    * 任一不符只记一行 payment-fallback-mismatch（写 jobId、intentId、callback）、不推进。
-   * 没有传 intent 时不用。webhook 调用时 reason 传 undefined（事件的
-   * 失败原因不入库，原因码留给调度重放写）。
+   * 没有传 intent 时不用。webhook 按事件类型经
+   * failureReasonForSettledIntent（payment-reconcile.ts）传原因码
+   *（#3558）——与超时对账写同一个码，后结算的一方不覆盖。
    */
   failJobPayment(
     jobId: string,

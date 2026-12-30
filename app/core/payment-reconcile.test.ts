@@ -20,7 +20,7 @@ import { jobExpiryRule } from "./job-expiry";
 import type { PublishJobInput } from "./marketplace";
 import { createMarketplace } from "./marketplace";
 import { PAYMENT_FAILURE_REASONS } from "./marketplace/jobs";
-import { paymentReconcileRule } from "./payment-reconcile";
+import { failureReasonForSettledIntent, paymentReconcileRule } from "./payment-reconcile";
 import type { InMemoryRepository as Repo } from "./fakes";
 import type { PaymentIntentInfo } from "./ports";
 // 发布路径的支付手续费保持 0（#2959 前的口径）：账本/金额断言多数是两
@@ -514,5 +514,35 @@ describe("paymentReconcileRule（advanceToNow 注入 dueRules）", () => {
     expect(opsAlertLines(alert)).toEqual([
       `[ops-alert] payment-reconcile-error jobId=${broken.id} error=TypeError`,
     ]);
+  });
+});
+
+// failureReasonForSettledIntent 的映射（#3558）：对账与 Stripe webhook
+// 判付款失败共用，两边必须写同一个码。
+describe("failureReasonForSettledIntent（对账与 webhook 共用的原因码映射）", () => {
+  it.each([
+    {
+      status: "requires_payment_method" as const,
+      reason: "card_declined",
+    },
+    {
+      status: "canceled" as const,
+      reason: "payment_canceled",
+    },
+  ])("$status → $reason", ({ status, reason }) => {
+    expect(failureReasonForSettledIntent(status)).toBe(reason);
+  });
+
+  it.each([
+    "requires_confirmation",
+    "requires_action",
+    "processing",
+    "succeeded",
+  ] as const)("%s → undefined（不是失败终态，succeeded 走 confirm）", (status) => {
+    expect(failureReasonForSettledIntent(status)).toBeUndefined();
+  });
+
+  it("canceled 不映射成 gateway_error（confirmJobPayment 的自动退款分支只认 gateway_error，#3342）", () => {
+    expect(failureReasonForSettledIntent("canceled")).not.toBe("gateway_error");
   });
 });

@@ -3,9 +3,8 @@
 // 实际状态，按结果推进——succeeded 走 confirmJobPayment（转 open、记账），
 // requires_payment_method（Stripe 支付失败后回到这个状态；没付过款的
 // 单也是）或 canceled 走 failJobPayment（转 paymentFailed、不记账），
-// 原因码：requires_payment_method → card_declined（口径同
-// payment-intent-replay.ts 的 failureReasonFor），canceled →
-// payment_canceled（#3342，PAY-019）。
+// 原因码由 failureReasonForSettledIntent 出（对账与 Stripe webhook 判
+// 失败共用的映射，#3558）。
 // 作为 payments.stripe.webhook 的兜底对账，不直接判失败：其余状态
 // （processing、requires_action、requires_confirmation、requires_capture）
 // 不是终态，不动、下一轮再查。付款记录还没有 intent id 时（succeeded
@@ -26,8 +25,9 @@
 // 条件转移，重放不重复记账。
 import { opsAlert } from "./ops-alert";
 import type { Marketplace } from "./marketplace";
+import type { PaymentFailureReason } from "./marketplace/jobs";
 import { paymentTotal } from "./payment-fee";
-import type { Job, PaymentGateway, Repository } from "./ports";
+import type { GatewayIntentStatus, Job, PaymentGateway, Repository } from "./ports";
 
 /** 进入待付款后多久必须对上账（#861 人的决定）。 */
 const PENDING_PAYMENT_TIMEOUT_MS = 24 * 60 * 60 * 1000;
@@ -40,6 +40,29 @@ export function paymentReconcileDeadline(job: Job): Date {
   return sincePublish.getTime() < job.timeWindow.start.getTime()
     ? sincePublish
     : job.timeWindow.start;
+}
+
+/**
+ * 网关意图已成失败终态时的原因码（#3558）：对账与 Stripe webhook 判
+ * 付款失败共用这一份映射，两边写进 job_payments.failure_reason 的码才
+ * 一致、先后到达也不会出现两种口径。requires_payment_method →
+ * card_declined（口径同 payment-intent-replay.ts 的 failureReasonFor），
+ * canceled → payment_canceled（#3342，PAY-019），其余状态返回 undefined
+ * ——不是失败终态（succeeded 走 confirmJobPayment，其余等下一轮）。
+ * canceled 不能映射成 gateway_error：confirmJobPayment 看到它就自动
+ * 全额退款（#1126 拆 2/2），取消不该触发退款。
+ */
+export function failureReasonForSettledIntent(
+  status: GatewayIntentStatus,
+): PaymentFailureReason | undefined {
+  switch (status) {
+    case "requires_payment_method":
+      return "card_declined";
+    case "canceled":
+      return "payment_canceled";
+    default:
+      return undefined;
+  }
 }
 
 export function paymentReconcileRule(deps: {
@@ -106,19 +129,27 @@ export function paymentReconcileRule(deps: {
             await deps.settle().confirmJobPayment(job.id, intentId);
             break;
           case "requires_payment_method":
-            // 网关意图回到初始态（支付失败后回到这里，没付过款的单也是），
-            // 口径与 payment-intent-replay.ts 的 failureReasonFor 一致
+            // 网关意图回到初始态（支付失败后回到这里，没付过款的单也是）：
+            // 原因码走与 webhook 共用的映射
             await deps
               .settle()
-              .failJobPayment(job.id, intentId, "card_declined");
+              .failJobPayment(
+                job.id,
+                intentId,
+                failureReasonForSettledIntent(intent.status),
+              );
             break;
           case "canceled":
-            // 意图在网关上被取消（#3342）：原因码 payment_canceled，
-            // 不映射成 gateway_error——confirmJobPayment 的自动退款
-            // 分支只认 gateway_error，不能让取消触发退款
+            // 意图在网关上被取消（#3342）：原因码走与 webhook 共用的
+            // 映射（不是 gateway_error——confirmJobPayment 的自动退款
+            // 分支只认 gateway_error，不能让取消触发退款）
             await deps
               .settle()
-              .failJobPayment(job.id, intentId, "payment_canceled");
+              .failJobPayment(
+                job.id,
+                intentId,
+                failureReasonForSettledIntent(intent.status),
+              );
             break;
           default:
             // processing / requires_action / requires_confirmation /
