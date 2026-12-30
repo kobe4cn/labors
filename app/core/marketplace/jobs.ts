@@ -1812,11 +1812,12 @@ export function createJobCommands(ctx: MarketplaceContext): JobCommands {
         // Grab 后取消（#19）：Assignment 转 withdrawn、不写 abandonedAt
         //（区别于 #629 的放弃回 open），Job 转 cancelled。getAssignmentForJob
         // 是 AssignmentCommands 的方法、这里调不到，所以按同一口径（跳过
-        // abandonedAt 有值的旧记录）从 listAssignments 里取当前 Assignment
-        //（#2602：一张 Job 可能同时有 No-show 行和新 Grab 行，取最后
-        // 一条，见 currentAssignmentForJob）。
+        // abandonedAt 有值的旧记录）按 Job 读当前 Assignment（#3299，
+        // 一条查询、不随全表增长；#2602：一张 Job 可能同时有 No-show
+        // 行和新 Grab 行，取最后一条，见 currentAssignmentForJob，
+        // listAssignmentsForJobs 按 seq 升序返回，与整表读的顺序口径一致）。
         const active = currentAssignmentForJob(
-          await repo.listAssignments(),
+          await repo.listAssignmentsForJobs([job.id]),
           job.id,
         );
         if (
@@ -1939,7 +1940,7 @@ export function createJobCommands(ctx: MarketplaceContext): JobCommands {
       // No-show 行和新 Grab 行，取最后一条）。重新放出只认 withdrawn +
       // noShowAt 的 No-show 行；A1 原样传（状态、noShowAt 都不动）。
       const active = currentAssignmentForJob(
-        await repo.listAssignments(),
+        await repo.listAssignmentsForJobs([job.id]),
         job.id,
       );
       if (
@@ -2032,7 +2033,7 @@ export function createJobCommands(ctx: MarketplaceContext): JobCommands {
         return false;
       }
       const active = currentAssignmentForJob(
-        await repo.listAssignments(),
+        await repo.listAssignmentsForJobs([job.id]),
         job.id,
       );
       if (
@@ -2057,7 +2058,7 @@ export function createJobCommands(ctx: MarketplaceContext): JobCommands {
         return undefined;
       }
       const active = currentAssignmentForJob(
-        await repo.listAssignments(),
+        await repo.listAssignmentsForJobs([job.id]),
         job.id,
       );
       if (

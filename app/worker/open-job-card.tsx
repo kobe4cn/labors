@@ -225,7 +225,12 @@ export function OpenJobCard({
               {formatRating(row.requesterRating.average, lang)}
               {t(lang, "common.punct.openParen")}
               {row.requesterRating.count}{" "}
-              {t(lang, "worker.jobDetail.ratingCountUnit")}
+              {t(
+                lang,
+                row.requesterRating.count === 1
+                  ? "worker.jobDetail.ratingCountUnitOne"
+                  : "worker.jobDetail.ratingCountUnit",
+              )}
               {t(lang, "common.punct.closeParen")}
             </span>
           ) : (
