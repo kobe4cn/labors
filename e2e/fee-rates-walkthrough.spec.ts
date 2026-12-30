@@ -246,9 +246,10 @@ function scheduleInAnHour(): { date: string; time: string; text: string } {
 
 /**
  * 合计卡 = main 里含「Total due」行的那张 bg-card。不能按「Service Fee」
- * 定位：详情页「Change price or cancel」卡里藏着关闭态的取消确认
- * <dialog>（app/ui/dialog.tsx 关闭态照样渲染 children），Grab 前取消的
- * 确认正文有「Job price / Service Fee」两行，会把那张卡也匹配进来。
+ * 定位：详情页藏着关闭态的取消确认 <dialog>（app/ui/dialog.tsx 关闭态
+ * 照样渲染 children；#3445 起挂在「Change price or cancel」卡外），Grab
+ * 前取消的确认正文有「Job price / Service Fee」两行，会把那一带的容器
+ * 也匹配进来。
  * 「Total due」只有 PriceBreakdown 渲染（common.price.total）。价格输入卡
  * 的 Field label 也叫「Job price」，不能用 Job price 定位卡。行 = 标签的
  * 父级 flex 行（app/ui/price-breakdown.tsx 的 Row），金额断言在行上。
