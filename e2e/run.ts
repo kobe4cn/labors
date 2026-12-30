@@ -45,6 +45,7 @@ import { seed } from "../app/db/seed";
 import { pgSeedIdentity } from "../app/db/seed-identity";
 import { DEFAULT_TIER_RULES } from "../app/core/tier";
 import type { TierRule } from "../app/core/ports";
+import { DEFAULT_OPEN_PHASE_CONFIG } from "../app/core/ports/open-phase";
 import { PostgresRepository } from "../app/db/postgres-repository";
 import { PRODUCTION_BANK_ACCOUNT_KEYS } from "../app/test/bank-account-keys";
 import { createSignalHandler, once } from "../scripts/e2e-cleanup";
@@ -431,6 +432,12 @@ async function main(): Promise<number> {
           : rule,
       ),
     );
+    // open_phase_config 写回默认（#3368）：几个场景 spec 临时把两段清零、
+    // 靠 afterAll / finally 还原，上一轮被中途打断时 afterAll 没跑，残留的
+    // 0/0 会带进下一轮，主链路默认的 30/10 前提失效。不照 tier_rules 拍
+    // 快照：e2e 要的就是迁移写入的这份默认值。必须在迁移之后（旧复用库
+    // 可能还没有这张表）、pool.end() 之前。
+    await seedRepo.saveOpenPhaseConfig({ ...DEFAULT_OPEN_PHASE_CONFIG });
     console.log("迁移与 seed 完成");
     // 编排进程的连接到此为止：后续查询都走服务进程与测试进程自己的池，
     // 也让 finally 里的 DROP 不被本进程的连接挡住。
