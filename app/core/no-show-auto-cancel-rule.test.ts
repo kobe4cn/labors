@@ -21,6 +21,7 @@ import {
   InMemoryRepository,
 } from "./fakes";
 import { withInstantPayment } from "./fakes/instant-payment";
+import { countingProxy } from "../test/counting-proxy";
 
 const NOW = new Date("2026-12-08T08:00:00.000Z");
 const START = new Date("2026-12-09T08:00:00.000Z");
@@ -485,14 +486,18 @@ describe("noShowAutoCancelRule", () => {
     const { clock, repo, marketplace, job, rule, notifier } =
       await noShowJudged(JUDGED_TWO_HOURS_FIRST);
     const alert = vi.spyOn(console, "error").mockImplementation(() => {});
-    const realListAssignments = repo.listAssignments.bind(repo);
+    // #3539 起规则的核对读走 listAssignmentsForJobs，插桩换到同一个
+    // 位置（核对读返回后、cancelNoShowJob 写库前）。
+    const realForJobs = repo.listAssignmentsForJobs.bind(repo);
     let ledgerAfterManual: Awaited<ReturnType<typeof marketplace.getLedger>> | undefined;
-    vi.spyOn(repo, "listAssignments").mockImplementationOnce(async () => {
-      const snapshot = await realListAssignments();
-      await marketplace.cancelJob("r1", job.id);
-      ledgerAfterManual = await marketplace.getLedger();
-      return snapshot;
-    });
+    vi.spyOn(repo, "listAssignmentsForJobs").mockImplementationOnce(
+      async (jobIds) => {
+        const snapshot = await realForJobs(jobIds);
+        await marketplace.cancelJob("r1", job.id);
+        ledgerAfterManual = await marketplace.getLedger();
+        return snapshot;
+      },
+    );
     clock.set(DEADLINE_TWO_HOURS_FIRST);
 
     await expect(rule(clock.now())).resolves.toBeUndefined();
@@ -801,5 +806,194 @@ describe("noShowAutoCancelRule", () => {
 
     expect((await marketplace.getJob(job.id))?.status).toBe("cancelled");
     expect(autoCancelledNotifications(notifier)).toEqual([]);
+  });
+});
+
+// #3539：核对读不再整表 listAssignments，换成只按到期候选 Job 的
+// listAssignmentsForJobs。换上计数仓库后，加 100 条别的 Job 的
+// Assignment 前后整份 repo 调用表一致——回归成整表读时变红。
+describe("noShowAutoCancelRule 不再整表读取（#3539）", () => {
+  it("加 100 条别的 Job 的 Assignment 前后整份 repo 调用一致；listAssignments 0 次，listAssignmentsForJobs 恰好 1 次且只收到期候选的 Job", async () => {
+    const { clock, repo, marketplace, job, assignment } =
+      await noShowJudged(JUDGED_TWO_HOURS_FIRST);
+    // 规则换上计数代理（marketplace 的造数命令仍走原仓库）：候选固定为
+    // 旧快照，Job 已重新放出且被别的 Worker 再 Grab——两轮的候选相同、
+    // 都在「当前 Assignment 已换人」处跳过，前后调用表才可比。
+    const counted = countingProxy(repo);
+    const rule = noShowAutoCancelRule({ repo: counted.proxy });
+    const stale = await repo.listUnresolvedNoShows();
+    expect(stale.map((item) => item.assignment.id)).toEqual([assignment.id]);
+    vi.spyOn(repo, "listUnresolvedNoShows").mockImplementation(
+      async () => stale,
+    );
+    // 重新放出 → W2 再 Grab：当前 Assignment 换人，规则核对后跳过。
+    await repo.updateJob({
+      ...job,
+      status: "open",
+      reopenedAt: new Date("2026-12-09T10:00:00.000Z"),
+    });
+    await grantPlumberCredential(repo, "w2");
+    await marketplace.grab("w2", job.id);
+    // 记下 listAssignmentsForJobs 收到的 jobIds：只该有到期候选的 Job。
+    const forJobsSpy = vi.spyOn(repo, "listAssignmentsForJobs");
+
+    const runRule = async () => {
+      clock.set(DEADLINE_TWO_HOURS_FIRST);
+      counted.reset();
+      await rule(clock.now());
+      return { ...counted.calls };
+    };
+
+    const few = await runRule();
+    expect(few.listUnresolvedNoShows).toBe(1);
+    // #3539：核对读按 Job 读——整表 listAssignments 0 次，
+    // listAssignmentsForJobs 恰好 1 次。
+    expect(few.listAssignments).toBeUndefined();
+    expect(few.listAssignmentsForJobs).toBe(1);
+    // 跳过：Job 仍 grabbed、W2 的行没被动。
+    expect((await marketplace.getJob(job.id))?.status).toBe("grabbed");
+    expect(
+      (await repo.listAssignments()).find((a) => a.workerId === "w2")?.status,
+    ).toBe("grabbed");
+
+    // 100 条别的 Job 的 Assignment：别的 Requester 的单（不在到期候选
+    // 里，不该进 jobIds）逐张被 w2 直接走仓库层 Grab，slot 错开时间窗
+    //（#479 的重叠拦截按工人算）。
+    for (const slot of Array.from({ length: 100 }, (_, i) => i + 1)) {
+      const offset = slot * 3 * 3_600_000;
+      const otherJob = await repo.saveJob({
+        requesterId: "requester-noise",
+        title: `Someone else's job ${slot}`,
+        description: { text: "Not due", lang: "en" },
+        price: 9000,
+        timeWindow: {
+          start: new Date(new Date("2027-01-08T20:00:00Z").getTime() + offset),
+          end: new Date(new Date("2027-01-08T22:00:00Z").getTime() + offset),
+        },
+        status: "open",
+        publishedAt: new Date("2027-01-01T00:00:00Z"),
+      });
+      const claimed = await repo.claimJob(
+        otherJob.id,
+        "w2",
+        new Date("2027-01-09T00:00:00Z"),
+      );
+      if (claimed === undefined) {
+        throw new Error(`claimJob(第 ${slot} 张) 意外返回 undefined`);
+      }
+    }
+
+    const many = await runRule();
+    expect(many).toEqual(few);
+    // 传入的 jobIds 只有到期候选的 Job（两轮各一次），100 张别人的单不在里面。
+    expect(forJobsSpy).toHaveBeenCalledTimes(2);
+    expect(forJobsSpy.mock.calls[0]![0]).toEqual([job.id]);
+    expect(forJobsSpy.mock.calls[1]![0]).toEqual([job.id]);
+  });
+
+  // 语义等价（#3539）：核对读换成 listAssignmentsForJobs 后，两种多行
+  // 历史下「当前 Assignment」与取消结果和改前（整表读）一致。
+  it("放弃后再 Grab：判定与自动取消都落在新的 A2 上，放弃旧行不动，取消结果与改前一致", async () => {
+    const { clock, repo, marketplace, notifier, rule } = setup();
+    await grantPlumberCredential(repo);
+    const job = await marketplace.publishJob(publishInput("r1"));
+    const a1 = await marketplace.grab("w1", job.id);
+    // 放弃（#629）：A1 withdrawn + abandonedAt、Job 回 open。
+    const T_ABANDON = new Date("2026-12-08T09:00:00.000Z");
+    clock.set(T_ABANDON);
+    await marketplace.abandon("w1", a1.id);
+    const abandoned = await marketplace.getAssignment(a1.id);
+    expect(abandoned?.status).toBe("withdrawn");
+    expect(abandoned?.abandonedAt?.getTime()).toBe(T_ABANDON.getTime());
+    // W2 再 Grab：当前 Assignment 换成 A2。
+    await grantPlumberCredential(repo, "w2");
+    const a2 = await marketplace.grab("w2", job.id);
+
+    // W2 被判 No-show：判定与 noShowAt 都在 A2 上。
+    clock.set(JUDGED_TWO_HOURS_FIRST);
+    await noShowRule({ repo, notifier: new FakeNotifier() })(clock.now());
+    const judged = await marketplace.getAssignment(a2.id);
+    expect(judged?.status).toBe("withdrawn");
+    expect(judged?.noShowAt?.getTime()).toBe(JUDGED_TWO_HOURS_FIRST.getTime());
+    // 放弃旧行原样：没有 noShowAt、abandonedAt 保留。
+    const a1After = await marketplace.getAssignment(a1.id);
+    expect(a1After?.noShowAt).toBeUndefined();
+    expect(a1After?.abandonedAt?.getTime()).toBe(T_ABANDON.getTime());
+
+    // 到 A2 的时限自动取消：整单取消、SECURED 与 FEE 各退一条、通知恰好
+    // 一条给 Requester——与改前一致。
+    clock.set(DEADLINE_TWO_HOURS_FIRST);
+    await rule(clock.now());
+    expect((await marketplace.getJob(job.id))?.status).toBe("cancelled");
+    const entries = await marketplace.getLedger();
+    expect(
+      entries.filter((e) => e.memo === "Refund Secured Amount"),
+    ).toHaveLength(1);
+    expect(entries.filter((e) => e.memo === "Refund Service Fee")).toHaveLength(
+      1,
+    );
+    expect(autoCancelledNotifications(notifier)).toEqual([
+      {
+        userId: "r1",
+        event: { kind: "jobNoShowAutoCancelled", jobId: job.id },
+      },
+    ]);
+  });
+
+  it("No-show 重开：不许按旧行提前取消，到重开的 A2 自己的时限才取消，结果与改前一致", async () => {
+    const { clock, repo, marketplace, notifier, job, assignment, rule } =
+      await noShowJudged(JUDGED_TWO_HOURS_FIRST);
+    // 重新放出（#2557 的页面做的事，照 #2598 契约测试直接改 Job 状态并
+    // 延长窗口）→ W2 再 Grab。
+    clock.set(new Date("2026-12-09T10:00:00.000Z"));
+    await repo.updateJob({
+      ...job,
+      status: "open",
+      reopenedAt: new Date("2026-12-09T09:30:00.000Z"),
+      timeWindow: { start: START, end: new Date("2026-12-09T14:00:00.000Z") },
+    });
+    await grantPlumberCredential(repo, "w2");
+    await marketplace.grab("w2", job.id);
+
+    // 旧行 A1 的时限（11:00）已到：当前 Assignment 是 W2 的在用行，
+    // 不许按旧行把整单取消。
+    clock.set(DEADLINE_TWO_HOURS_FIRST);
+    const ledgerBefore = await marketplace.getLedger();
+    await rule(clock.now());
+    expect((await marketplace.getJob(job.id))?.status).toBe("grabbed");
+    // 没有取消分录：账本与跑规则前一致。
+    expect(await marketplace.getLedger()).toEqual(ledgerBefore);
+
+    // W2 11:30 也被判 No-show：判定在 A2 上，A1 原样（noShowAt 保留、
+    // 无 abandonedAt）。
+    clock.set(new Date("2026-12-09T11:30:00.000Z"));
+    await noShowRule({ repo, notifier: new FakeNotifier() })(clock.now());
+    const a2 = (await repo.listAssignments()).find((a) => a.workerId === "w2")!;
+    expect(a2.status).toBe("withdrawn");
+    expect(a2.noShowAt?.getTime()).toBe(
+      new Date("2026-12-09T11:30:00.000Z").getTime(),
+    );
+    const a1 = await marketplace.getAssignment(assignment.id);
+    expect(a1?.noShowAt?.getTime()).toBe(JUDGED_TWO_HOURS_FIRST.getTime());
+    expect(a1?.abandonedAt).toBeUndefined();
+
+    // 到 W2 自己的时限（2 小时先到：13:30 < 延长后的窗口结束 14:00）才
+    // 取消：SECURED 与 FEE 各退一条、通知恰好一条给 Requester——与改前一致。
+    clock.set(new Date("2026-12-09T13:30:00.000Z"));
+    await rule(clock.now());
+    expect((await marketplace.getJob(job.id))?.status).toBe("cancelled");
+    const entries = await marketplace.getLedger();
+    expect(
+      entries.filter((e) => e.memo === "Refund Secured Amount"),
+    ).toHaveLength(1);
+    expect(entries.filter((e) => e.memo === "Refund Service Fee")).toHaveLength(
+      1,
+    );
+    expect(autoCancelledNotifications(notifier)).toEqual([
+      {
+        userId: "r1",
+        event: { kind: "jobNoShowAutoCancelled", jobId: job.id },
+      },
+    ]);
   });
 });
