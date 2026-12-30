@@ -23,7 +23,11 @@ import {
   isCheckInTooEarlyError,
 } from "../core/check-in-rejected";
 import type { Marketplace } from "../core/marketplace";
-import { createMarketplace, NothingToPayError } from "../core/marketplace";
+import {
+  createMarketplace,
+  NothingToPayError,
+  PayoutPreviewChangedError,
+} from "../core/marketplace";
 import {
   isJobPriceChangedError,
   type PublishJobInput,
@@ -8646,6 +8650,52 @@ describePg("两个进程（独立连接池）的 runPayout / advanceToNow 互斥
     expect(pendingForW1).toHaveLength(1);
     expect(pendingForW1[0]!.amount).toBe(10_000);
     expect(balances(entriesAfter).get("PAYOUT_PENDING:w1")).toBe(10_000);
+  });
+
+  it("A 池预览后 B 池另入账一条应付：A 池带旧指纹的 runPayout 被拒，批次与账本分录条数都不变（#3531）", async () => {
+    const repoA = new PostgresRepository(poolA);
+    const marketA = marketplace(repoA);
+    // B 池是另一个进程（独立连接池）：它看到的账本要等 A 池写入提交后。
+    const marketB = marketplace(new PostgresRepository(poolB));
+    await repoA.createUser({ id: "w1", phone: "+64219993018", role: "worker" });
+    await saveWorkerBankAccountFixture(repoA, "w1");
+    await acceptedJob(marketA, "r1", "w1");
+    const preview = await marketA.previewPayout();
+    // 前提防空过：预览确实有可入批的行，且带指纹
+    expect(preview.lines).toHaveLength(1);
+    expect(preview.fingerprint).toMatch(/^[0-9a-f]{64}$/);
+
+    // B 池另入账一条应付分录（Additional Bonus 记 BONUS → PAYABLE:w1）；
+    // additional_bonuses.operator_id 外键到 users，先建发放人。
+    await repoA.createUser({
+      id: "op-b",
+      phone: "+64219993019",
+      role: "operator",
+    });
+    await marketB.grantAdditionalBonus(
+      "op-b",
+      "w1",
+      "1.00",
+      "Thanks for the extra mile",
+      "pg-3531-bonus",
+    );
+    const payoutsBefore = await repoA.listPayouts();
+    const ledgerBefore = await repoA.listLedgerEntries();
+
+    await expect(
+      marketA.runPayout("op-1", { fingerprint: preview.fingerprint }),
+    ).rejects.toBeInstanceOf(PayoutPreviewChangedError);
+
+    // 被拒：库内批次、批次行、账本分录条数都不变
+    expect(await repoA.listPayouts()).toHaveLength(payoutsBefore.length);
+    expect(await repoA.listPayoutLines()).toHaveLength(0);
+    expect(await repoA.listLedgerEntries()).toHaveLength(ledgerBefore.length);
+    // 指纹一致后可照常建批：证明被拒的是指纹、不是别的原因
+    const fresh = await marketA.previewPayout();
+    const payout = await marketA.runPayout("op-1", {
+      fingerprint: fresh.fingerprint,
+    });
+    expect((await repoA.getPayoutBatch(payout.id))!.lines).toHaveLength(1);
   });
 
   it("runPayout 建批写到第二行才失败：批次、批次行、账本条目整批回滚，条数和调用前一样（#1386）", async () => {

@@ -15,7 +15,8 @@ import {
   uncoveredPayableEntryIds,
   type PayoutPreviewLine,
 } from "../payout-batch";
-import { planPayout } from "../payout-summary";
+import { payoutPreviewFingerprint } from "../payout-fingerprint";
+import { planPayout, type PayoutPlanLine } from "../payout-summary";
 import {
   recordPayoutBatchResultDetailed,
   recordPayoutResult,
@@ -61,6 +62,32 @@ export function isNothingToPayError(
 }
 
 /**
+ * runPayout 带了预览指纹（expected.fingerprint，#3531），但锁内用同一份
+ * 数据重算出的指纹对不上——预览与建批之间账本变了（别人入账、另一位
+ * finance 打掉一批、银行账户增删）。不写批次、批次行和账本分录，调用方
+ * 用 isPayoutPreviewChangedError 判断（打款页映射成 409，#3532 接上）。
+ */
+export class PayoutPreviewChangedError extends Error {
+  constructor() {
+    super("payout preview changed");
+    this.name = "PayoutPreviewChangedError";
+  }
+}
+
+/**
+ * 判断是否 PayoutPreviewChangedError：写法同 isNothingToPayError，
+ * instanceof 失效时按 name 兜底（name 全仓唯一）。
+ */
+export function isPayoutPreviewChangedError(
+  error: unknown,
+): error is PayoutPreviewChangedError {
+  if (error instanceof PayoutPreviewChangedError) {
+    return true;
+  }
+  return error instanceof Error && error.name === "PayoutPreviewChangedError";
+}
+
+/**
  * 逐行登记时调用方给的字段（#1440）：行、结果、流水号、原因——批次与
  * 操作人走 PayoutCommands 的参数，不在这里（表单里夹带的同名键不生效）。
  */
@@ -90,17 +117,20 @@ export interface PayoutCommands {
    *（getPayoutBatch / listPayoutLines），jsonb lines 只留给 #1307 之前
    * 调网关建的历史批次。
    */
-  runPayout(operatorId: string): Promise<Payout>;
+  runPayout(operatorId: string, expected?: { fingerprint: string }): Promise<Payout>;
   /**
    * 打款预览（只读，给财务页的确认弹窗用）：这次 runPayout 会入批的
    * 行（金额、扣回额与随后的批次一致，每人另带「笔数」——本批将覆盖
-   * 的 PAYABLE 入账条数，#3329）和有应付但没有银行账户的 Worker。不拿
+   * 的 PAYABLE 入账条数，#3329）和有应付但没有银行账户的 Worker，外加
+   * 这次入批内容的指纹（#3531）：确认弹窗提交时带回，runPayout 在锁内
+   * 用同一份算法重算比对，对不上抛 PayoutPreviewChangedError。不拿
    * exclusive("payout") 锁：只是调用那一刻的快照，runPayout 自己在锁内
    * 重算，预览与实际建批之间隔了一次 Payout 时以锁内的为准（笔数同）。
    */
   previewPayout(): Promise<{
     lines: PayoutPreviewLine[];
     missingBankAccount: string[];
+    fingerprint: string;
   }>;
   /** 已发生的 Payout 记录（时间、Operator）。新批次的 lines 为空。 */
   listPayouts(): Promise<Payout[]>;
@@ -182,14 +212,44 @@ export interface PayoutCommands {
 }
 
 /**
+ * 用锁内（或预览）读到的数据算指纹（#3531）：每人实付金额 + 本批将覆盖
+ * 的 PAYABLE 条目 id（uncoveredPayableEntryIds，与建批行同口径）。预览与
+ * executePayout 都走这一个函数，指纹必然同算法同口径。
+ */
+function fingerprintOf(
+  planLines: readonly PayoutPlanLine[],
+  ledgerEntries: readonly LedgerEntry[],
+  existingLines: readonly PayoutBatchLine[],
+): string {
+  const entryIds = uncoveredPayableEntryIds(
+    planLines.map((line) => line.workerId),
+    ledgerEntries,
+    existingLines,
+  );
+  return payoutPreviewFingerprint(
+    planLines.map((line) => ({
+      workerId: line.workerId,
+      amount: line.amount,
+      entryIds: entryIds.get(line.workerId) ?? [],
+    })),
+  );
+}
+
+/**
  * 「之前 / 之后 Acceptance」以这次调用读到的余额快照为界，
  * 不比较账本条目的 at：时钟不动时 Acceptance 与 Payout 的时间戳相同。
  * 在 exclusive("payout") 锁里执行：读快照、判空、查银行账户、去重、
  * 建批记账是一整段，并发的下一次读到的已是这次记完账的余额。
+ * expected 带预览指纹时（#3531），在写任何东西之前用锁内读到的数据重算
+ * 指纹并比对：对不上抛 PayoutPreviewChangedError，批次、批次行、账本
+ * 分录一条都不写。判空（NothingToPayError）保持在指纹核对之前——整批
+ * 已被另一位 finance 打完时仍然报 nothingToPay。不传 expected 时行为
+ * 与没有指纹核对时完全一样（seed 与老调用方不用改）。
  */
 export async function executePayout(
   ctx: MarketplaceContext,
   operatorId: string,
+  expected?: { fingerprint: string },
 ): Promise<Payout> {
   const { clock, repo } = ctx;
   const at = clock.now();
@@ -215,6 +275,17 @@ export async function executePayout(
   // 应付的 Worker 都没有银行账户：同样没有可入批的行，应付留在 PAYABLE。
   if (planLines.length === 0) {
     throw new NothingToPayError();
+  }
+
+  // 预览指纹核对（#3531）：用锁内读到的账本、批次行重算，不复用调用方
+  // 传进来的预览数据；对不上在 draftPayoutBatch / savePayoutWithLines
+  // 之前抛，什么都不写。
+  if (
+    expected !== undefined &&
+    fingerprintOf(planLines, ledgerEntries, existingLines) !==
+      expected.fingerprint
+  ) {
+    throw new PayoutPreviewChangedError();
   }
 
   // 批次行与账本条目（先 `PAYABLE:<w>` → `RECOVERY:<w>` 的扣回，再
@@ -244,15 +315,18 @@ export function createPayoutCommands(ctx: MarketplaceContext): PayoutCommands {
       return repo.listLedgerEntries();
     },
 
-    runPayout(operatorId) {
+    runPayout(operatorId, expected) {
       if (operatorId === "") {
         return Promise.reject(new Error("operator id must not be empty"));
       }
       // 互斥由 Repository 的 exclusive 提供（fake 是进程内 promise 链，
       // PostgreSQL 是 advisory lock）：并发 / 跨进程的下一次等这一次
       // 建批记账完成后才读余额快照，读到 0 就抛 NothingToPayError、不落
-      // 批次。去重（已覆盖的 PAYABLE 条目）也在这把锁里算。
-      return repo.exclusive("payout", () => executePayout(ctx, operatorId));
+      // 批次。去重（已覆盖的 PAYABLE 条目）与指纹核对（#3531）也在这把
+      // 锁里算。
+      return repo.exclusive("payout", () =>
+        executePayout(ctx, operatorId, expected),
+      );
     },
 
     async previewPayout() {
@@ -277,7 +351,13 @@ export function createPayoutCommands(ctx: MarketplaceContext): PayoutCommands {
         ...line,
         entryCount: entryIds.get(line.workerId)?.length ?? 0,
       }));
-      return { lines, missingBankAccount: split.missingBankAccount };
+      // 指纹（#3531）：与 executePayout 同一个函数、同一份数据，确认弹窗
+      // 提交时带回，runPayout 在锁内重算比对。
+      return {
+        lines,
+        missingBankAccount: split.missingBankAccount,
+        fingerprint: fingerprintOf(split.lines, ledgerEntries, existingLines),
+      };
     },
 
     listPayouts() {
