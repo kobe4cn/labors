@@ -102,7 +102,9 @@ vi.mock("../core/audit-log.server", async () => {
   const { InMemoryAuditLog } = await import("../core/audit-log");
   return {
     getServerAuditLog: () =>
-      (state.auditLog ??= new InMemoryAuditLog({ now: () => state.auditNow ?? NOW })),
+      (state.auditLog ??= new InMemoryAuditLog({
+        now: () => state.auditNow ?? NOW,
+      })),
   };
 });
 
@@ -110,12 +112,9 @@ vi.mock("../core/marketplace.server", async () => {
   const { createDisputes } = await import("../core/dispute");
   const { InMemoryDisputeStore } = await import("../core/dispute");
   const { FakeClock, InMemoryPhotoStore } = await import("../core/fakes");
-  const { InMemoryIdentityVerificationStore } = await import(
-    "../core/identity-verification"
-  );
-  const { InMemoryWarrantyClaimStore } = await import(
-    "../core/warranty-claim"
-  );
+  const { InMemoryIdentityVerificationStore } =
+    await import("../core/identity-verification");
+  const { InMemoryWarrantyClaimStore } = await import("../core/warranty-claim");
   return {
     getServerDisputes: () => {
       const repo = state.repo!;
@@ -356,7 +355,13 @@ async function seedAssignment(
             })),
           }),
     },
-    { status: "grabbed", rejections: 0, variations: 0, variationPending: false, disputed: false },
+    {
+      status: "grabbed",
+      rejections: 0,
+      variations: 0,
+      variationPending: false,
+      disputed: false,
+    },
   );
   if (saved === undefined) {
     throw new Error("seedAssignment: transitionAssignment failed");
@@ -634,10 +639,7 @@ describe("/photos/:ref loader：当事人授权（决定 B1）", () => {
       stubS3Env();
       routes = await loadRoutes();
       const { rejectionRef } = await seedRejectedAndResubmitted();
-      const cookie = await routes.commitLogin(
-        new Request("http://x/"),
-        userId,
-      );
+      const cookie = await routes.commitLogin(new Request("http://x/"), userId);
 
       const response = await routes.loader(loadPhoto(rejectionRef, cookie));
 
@@ -651,10 +653,7 @@ describe("/photos/:ref loader：当事人授权（决定 B1）", () => {
       stubS3Env();
       routes = await loadRoutes();
       const { historicalRef } = await seedRejectedAndResubmitted();
-      const cookie = await routes.commitLogin(
-        new Request("http://x/"),
-        userId,
-      );
+      const cookie = await routes.commitLogin(new Request("http://x/"), userId);
 
       const response = await routes.loader(loadPhoto(historicalRef, cookie));
 
@@ -670,11 +669,9 @@ describe("/photos/:ref loader：当事人授权（决定 B1）", () => {
     async ({ userId }) => {
       stubS3Env();
       routes = await loadRoutes();
-      const { rejectionRef, historicalRef } = await seedRejectedAndResubmitted();
-      const cookie = await routes.commitLogin(
-        new Request("http://x/"),
-        userId,
-      );
+      const { rejectionRef, historicalRef } =
+        await seedRejectedAndResubmitted();
+      const cookie = await routes.commitLogin(new Request("http://x/"), userId);
       const getSpy = vi.spyOn(routes.getServerPhotoStore(), "get");
 
       expect(await catchStatus(routes, rejectionRef, cookie)).toBe(404);
@@ -689,9 +686,7 @@ describe("/photos/:ref loader：当事人授权（决定 B1）", () => {
     // 与 seedRejectedAndResubmitted 不同：不传 contentType，字节是真 PNG
     // ——打回命令以旧形式（裸字节 / 字符串）写入的照片没有 contentType
     //（旧形式仍合法，#1402 之前存下的历史打回照片也是这样）。
-    const rejectionRef = await routes!
-      .getServerPhotoStore()
-      .put(PNG_BYTES);
+    const rejectionRef = await routes!.getServerPhotoStore().put(PNG_BYTES);
     await seedAssignment({
       rejections: [{ photoRefs: [rejectionRef] }],
     });
@@ -742,9 +737,7 @@ describe("/photos/:ref loader：当事人授权（决定 B1）", () => {
   it("没传 contentType、字节也不是图片魔数的照片回落到 application/octet-stream", async () => {
     stubS3Env();
     routes = await loadRoutes();
-    const ref = await routes
-      .getServerPhotoStore()
-      .put(new Uint8Array([5, 6]));
+    const ref = await routes.getServerPhotoStore().put(new Uint8Array([5, 6]));
     await seedAssignment({ before: ref });
     const cookie = await routes.commitLogin(
       new Request("http://x/"),
@@ -885,9 +878,7 @@ describe("/photos/:ref loader：Organization 的 Member", () => {
       const ref = refs[refKey];
       const cookie = await routes.commitLogin(new Request("http://x/"), userId);
 
-      const response = await routes.loader(
-        loadPhoto(ref, cookie, urlSuffix),
-      );
+      const response = await routes.loader(loadPhoto(ref, cookie, urlSuffix));
 
       expect(response.status).toBe(200);
     },
@@ -1095,10 +1086,7 @@ describe("/photos/:ref loader：Credential 证件照片", () => {
       stubS3Env();
       routes = await loadRoutes();
       const { ref, bytes } = await seedCredentialPhoto();
-      const cookie = await routes.commitLogin(
-        new Request("http://x/"),
-        userId,
-      );
+      const cookie = await routes.commitLogin(new Request("http://x/"), userId);
 
       const response = await routes.loader(loadPhoto(ref, cookie));
 
@@ -1136,10 +1124,7 @@ describe("/photos/:ref loader：Credential 证件照片", () => {
       stubS3Env();
       routes = await loadRoutes();
       const { ref, bytes } = await seedCredentialPhoto();
-      const cookie = await routes.commitLogin(
-        new Request("http://x/"),
-        userId,
-      );
+      const cookie = await routes.commitLogin(new Request("http://x/"), userId);
 
       const response = await routes.loader(loadPhoto(ref, cookie, ".data"));
 
@@ -1154,16 +1139,10 @@ describe("/photos/:ref loader：Credential 证件照片", () => {
       stubS3Env();
       routes = await loadRoutes();
       const { ref } = await seedCredentialPhoto();
-      const cookie = await routes.commitLogin(
-        new Request("http://x/"),
-        userId,
-      );
+      const cookie = await routes.commitLogin(new Request("http://x/"), userId);
       const getSpy = vi.spyOn(routes.getServerPhotoStore(), "get");
       // 非 Operator 不调 findWorkerCredentialByPhotoRef（#496）。
-      const findSpy = vi.spyOn(
-        state.repo!,
-        "findWorkerCredentialByPhotoRef",
-      );
+      const findSpy = vi.spyOn(state.repo!, "findWorkerCredentialByPhotoRef");
 
       expect(await catchStatus(routes, ref, cookie)).toBe(404);
       // 与「不存在」不可区分：对同一用户，已知 ref 与随机 ref 都是 404。
@@ -1179,10 +1158,7 @@ describe("/photos/:ref loader：Credential 证件照片", () => {
       stubS3Env();
       routes = await loadRoutes();
       const { ref } = await seedCredentialPhoto();
-      const cookie = await routes.commitLogin(
-        new Request("http://x/"),
-        userId,
-      );
+      const cookie = await routes.commitLogin(new Request("http://x/"), userId);
 
       expect(await catchStatus(routes, ref, cookie, ".data")).toBe(404);
     },
@@ -1256,10 +1232,7 @@ describe("/photos/:ref loader：身份核验证件照", () => {
       stubS3Env();
       routes = await loadRoutes();
       const { idRef, bytes } = await seedIdentityPhotos();
-      const cookie = await routes.commitLogin(
-        new Request("http://x/"),
-        userId,
-      );
+      const cookie = await routes.commitLogin(new Request("http://x/"), userId);
 
       const response = await routes.loader(loadPhoto(idRef, cookie));
 
@@ -1276,10 +1249,7 @@ describe("/photos/:ref loader：身份核验证件照", () => {
       stubS3Env();
       routes = await loadRoutes();
       const { idRef, bytes } = await seedIdentityPhotos();
-      const cookie = await routes.commitLogin(
-        new Request("http://x/"),
-        userId,
-      );
+      const cookie = await routes.commitLogin(new Request("http://x/"), userId);
 
       const response = await routes.loader(loadPhoto(idRef, cookie, ".data"));
 
@@ -1294,10 +1264,7 @@ describe("/photos/:ref loader：身份核验证件照", () => {
       stubS3Env();
       routes = await loadRoutes();
       const { idRef } = await seedIdentityPhotos();
-      const cookie = await routes.commitLogin(
-        new Request("http://x/"),
-        userId,
-      );
+      const cookie = await routes.commitLogin(new Request("http://x/"), userId);
       const getSpy = vi.spyOn(routes.getServerPhotoStore(), "get");
       // 记录按 ref 查得到（拒绝按角色发生，不是查不到）。
       const findSpy = vi.spyOn(state.identityStore!, "findByPhotoRef");
@@ -1317,10 +1284,7 @@ describe("/photos/:ref loader：身份核验证件照", () => {
       stubS3Env();
       routes = await loadRoutes();
       const { idRef } = await seedIdentityPhotos();
-      const cookie = await routes.commitLogin(
-        new Request("http://x/"),
-        userId,
-      );
+      const cookie = await routes.commitLogin(new Request("http://x/"), userId);
 
       expect(await catchStatus(routes, idRef, cookie, ".data")).toBe(404);
     },
@@ -1355,7 +1319,9 @@ describe("/photos/:ref loader：身份核验工作权利证明文件", () => {
     bytes: Uint8Array;
   }> {
     const bytes = PNG_BYTES;
-    const proofRef = await routes!.getServerPhotoStore().put(bytes, "image/png");
+    const proofRef = await routes!
+      .getServerPhotoStore()
+      .put(bytes, "image/png");
     const store = routes!.getServerIdentityVerificationStore();
     const submitted = await store.submit({
       id: "iv-route-rights-1",
@@ -1392,10 +1358,7 @@ describe("/photos/:ref loader：身份核验工作权利证明文件", () => {
       stubS3Env();
       routes = await loadRoutes();
       const { proofRef, bytes } = await seedWorkRightsProof();
-      const cookie = await routes.commitLogin(
-        new Request("http://x/"),
-        userId,
-      );
+      const cookie = await routes.commitLogin(new Request("http://x/"), userId);
 
       const response = await routes.loader(loadPhoto(proofRef, cookie));
 
@@ -1412,10 +1375,7 @@ describe("/photos/:ref loader：身份核验工作权利证明文件", () => {
       stubS3Env();
       routes = await loadRoutes();
       const { proofRef } = await seedWorkRightsProof();
-      const cookie = await routes.commitLogin(
-        new Request("http://x/"),
-        userId,
-      );
+      const cookie = await routes.commitLogin(new Request("http://x/"), userId);
       const getSpy = vi.spyOn(routes.getServerPhotoStore(), "get");
       // 记录按 ref 查得到（拒绝按角色发生，不是查不到）。
       const findSpy = vi.spyOn(state.identityStore!, "findByPhotoRef");
@@ -1435,10 +1395,7 @@ describe("/photos/:ref loader：身份核验工作权利证明文件", () => {
       stubS3Env();
       routes = await loadRoutes();
       const { proofRef } = await seedWorkRightsProof();
-      const cookie = await routes.commitLogin(
-        new Request("http://x/"),
-        userId,
-      );
+      const cookie = await routes.commitLogin(new Request("http://x/"), userId);
 
       expect(await catchStatus(routes, proofRef, cookie, ".data")).toBe(404);
     },
@@ -1689,9 +1646,7 @@ describe("/photos/:ref loader：身份核验自拍", () => {
       "requester-1",
     );
 
-    const response = await routes.loader(
-      loadPhoto(selfieRef, cookie, ".data"),
-    );
+    const response = await routes.loader(loadPhoto(selfieRef, cookie, ".data"));
 
     expect(response.status).toBe(200);
     expect(new Uint8Array(await response.arrayBuffer())).toEqual(bytes);
@@ -1820,18 +1775,19 @@ describe("/photos/:ref loader：身份核验自拍", () => {
   it.each([
     { viewerLabel: "上传者本人 Worker", userId: "worker-1" },
     { viewerLabel: "别的 Worker", userId: "worker-2" },
-  ])("$viewerLabel 看自拍：404（Worker 一律不给，含本人）", async ({
-    userId,
-  }) => {
-    stubS3Env();
-    routes = await loadRoutes();
-    const { selfieRef } = await seedSelfie();
-    // 单在窗口内：拒绝按角色发生，不是窗口关了。
-    await seedSelfieAssignment({ status: "grabbed" });
-    const cookie = await routes.commitLogin(new Request("http://x/"), userId);
+  ])(
+    "$viewerLabel 看自拍：404（Worker 一律不给，含本人）",
+    async ({ userId }) => {
+      stubS3Env();
+      routes = await loadRoutes();
+      const { selfieRef } = await seedSelfie();
+      // 单在窗口内：拒绝按角色发生，不是窗口关了。
+      await seedSelfieAssignment({ status: "grabbed" });
+      const cookie = await routes.commitLogin(new Request("http://x/"), userId);
 
-    expect(await catchStatus(routes, selfieRef, cookie)).toBe(404);
-  });
+      expect(await catchStatus(routes, selfieRef, cookie)).toBe(404);
+    },
+  );
 
   it("上传者本人 Worker 用 .data 请求：同样 404", async () => {
     stubS3Env();
@@ -1856,10 +1812,7 @@ describe("/photos/:ref loader：身份核验自拍", () => {
         status: "accepted",
         acceptedAt: acceptedOutOfWindow(),
       });
-      const cookie = await routes.commitLogin(
-        new Request("http://x/"),
-        userId,
-      );
+      const cookie = await routes.commitLogin(new Request("http://x/"), userId);
 
       const response = await routes.loader(loadPhoto(selfieRef, cookie));
       expect(response.status).toBe(200);
@@ -1876,9 +1829,7 @@ describe("/photos/:ref loader：身份核验自拍", () => {
       "operator-general",
     );
 
-    const response = await routes.loader(
-      loadPhoto(selfieRef, cookie, ".data"),
-    );
+    const response = await routes.loader(loadPhoto(selfieRef, cookie, ".data"));
 
     expect(response.status).toBe(200);
     expect(new Uint8Array(await response.arrayBuffer())).toEqual(bytes);
@@ -1975,9 +1926,7 @@ describe("/photos/:ref loader：身份核验自拍", () => {
           loadPhoto(current, cookie, suffix),
         );
         expect(response.status).toBe(200);
-        expect(new Uint8Array(await response.arrayBuffer())).toEqual(
-          PNG_BYTES,
-        );
+        expect(new Uint8Array(await response.arrayBuffer())).toEqual(PNG_BYTES);
       },
     );
 
@@ -1987,9 +1936,7 @@ describe("/photos/:ref loader：身份核验自拍", () => {
       { staleLabel: "已被替代的旧 verified 自拍", key: "superseded" },
     ] as const;
 
-    it.each(
-      STALE.flatMap((s) => VARIANTS.map((v) => ({ ...s, ...v }))),
-    )(
+    it.each(STALE.flatMap((s) => VARIANTS.map((v) => ({ ...s, ...v }))))(
       "窗口内的本单 Requester 请求 $staleLabel（$variantLabel）：404，存储的 get 没被调用",
       async ({ key, suffix }) => {
         stubS3Env();
@@ -2002,9 +1949,7 @@ describe("/photos/:ref loader：身份核验自拍", () => {
         );
         const getSpy = vi.spyOn(routes.getServerPhotoStore(), "get");
 
-        expect(await catchStatus(routes, refs[key], cookie, suffix)).toBe(
-          404,
-        );
+        expect(await catchStatus(routes, refs[key], cookie, suffix)).toBe(404);
         expect(getSpy).not.toHaveBeenCalled();
       },
     );
@@ -2492,9 +2437,9 @@ describe("/photos/:ref loader：敏感读审计（#3106，ADR 0027）", () => {
     const cookie = await loginAs("operator-general");
     // 先物化审计单例再注入 reject：loader 拿到的是同一个实例。
     const log = routes.getServerAuditLog();
-    const recordViewSpy = vi.spyOn(log, "recordView").mockRejectedValue(
-      new Error("audit down"),
-    );
+    const recordViewSpy = vi
+      .spyOn(log, "recordView")
+      .mockRejectedValue(new Error("audit down"));
     const getSpy = vi.spyOn(routes.getServerPhotoStore(), "get");
 
     // 不 try/catch 吞错：审计挂了请求就失败（photos 是资源路由，框架把
@@ -2544,9 +2489,9 @@ describe("/photos/:ref loader：Dispute 说明照片", () => {
     // 先物化 Dispute store（与 loader 用同一份单例），再造记录。
     routes!.getServerDisputes();
     await seedAssignment({});
-    const assignment = (await state.repo!
-      .listAssignments())
-      .find((a) => a.requesterId === "requester-1" && a.workerId === "worker-1");
+    const assignment = (await state.repo!.listAssignments()).find(
+      (a) => a.requesterId === "requester-1" && a.workerId === "worker-1",
+    );
     if (assignment === undefined) {
       throw new Error("seedDisputePhoto: assignment not seeded");
     }
@@ -2565,10 +2510,7 @@ describe("/photos/:ref loader：Dispute 说明照片", () => {
       stubS3Env();
       routes = await loadRoutes();
       const { ref, bytes } = await seedDisputePhoto();
-      const cookie = await routes.commitLogin(
-        new Request("http://x/"),
-        userId,
-      );
+      const cookie = await routes.commitLogin(new Request("http://x/"), userId);
 
       const response = await routes.loader(loadPhoto(ref, cookie));
 
@@ -2584,10 +2526,7 @@ describe("/photos/:ref loader：Dispute 说明照片", () => {
       stubS3Env();
       routes = await loadRoutes();
       const { ref } = await seedDisputePhoto();
-      const cookie = await routes.commitLogin(
-        new Request("http://x/"),
-        userId,
-      );
+      const cookie = await routes.commitLogin(new Request("http://x/"), userId);
 
       const response = await routes.loader(loadPhoto(ref, cookie, ".data"));
 
@@ -2601,10 +2540,7 @@ describe("/photos/:ref loader：Dispute 说明照片", () => {
       stubS3Env();
       routes = await loadRoutes();
       const { ref } = await seedDisputePhoto();
-      const cookie = await routes.commitLogin(
-        new Request("http://x/"),
-        userId,
-      );
+      const cookie = await routes.commitLogin(new Request("http://x/"), userId);
       const getSpy = vi.spyOn(routes.getServerPhotoStore(), "get");
 
       expect(await catchStatus(routes, ref, cookie)).toBe(404);
@@ -2620,10 +2556,7 @@ describe("/photos/:ref loader：Dispute 说明照片", () => {
       stubS3Env();
       routes = await loadRoutes();
       const { ref } = await seedDisputePhoto();
-      const cookie = await routes.commitLogin(
-        new Request("http://x/"),
-        userId,
-      );
+      const cookie = await routes.commitLogin(new Request("http://x/"), userId);
 
       expect(await catchStatus(routes, ref, cookie, ".data")).toBe(404);
     },
@@ -2997,10 +2930,22 @@ describe("/photos/:ref loader：质保期 Dispute 说明照片", () => {
 
     // 登录也查库：先备好会话，再清零，只数被测请求。
     const cookies = {
-      "requester-1": await routes.commitLogin(new Request("http://x/"), "requester-1"),
-      "worker-1": await routes.commitLogin(new Request("http://x/"), "worker-1"),
-      "worker-2": await routes.commitLogin(new Request("http://x/"), "worker-2"),
-      "operator-general": await routes.commitLogin(new Request("http://x/"), "operator-general"),
+      "requester-1": await routes.commitLogin(
+        new Request("http://x/"),
+        "requester-1",
+      ),
+      "worker-1": await routes.commitLogin(
+        new Request("http://x/"),
+        "worker-1",
+      ),
+      "worker-2": await routes.commitLogin(
+        new Request("http://x/"),
+        "worker-2",
+      ),
+      "operator-general": await routes.commitLogin(
+        new Request("http://x/"),
+        "operator-general",
+      ),
       "org-m1": await routes.commitLogin(new Request("http://x/"), "org-m1"),
       "org-x": await routes.commitLogin(new Request("http://x/"), "org-x"),
     };
@@ -3045,7 +2990,10 @@ describe("/photos/:ref loader：质保期 Dispute 说明照片", () => {
         status: 404,
         disputeCalls: { findByPhotoRef: 1 },
         // 不放行的路径落到返修照片分支与 Job 照片分支，各按 ref 查 1 次。
-        warrantyCalls: { findDisputeByPhotoRef: 1, findClaimByRepairPhotoRef: 1 },
+        warrantyCalls: {
+          findDisputeByPhotoRef: 1,
+          findClaimByRepairPhotoRef: 1,
+        },
         calls: {
           getUser: 1,
           findAssignmentByPhotoRef: 1,
@@ -3073,7 +3021,10 @@ describe("/photos/:ref loader：质保期 Dispute 说明照片", () => {
         cookie: cookies["org-x"],
         status: 404,
         disputeCalls: { findByPhotoRef: 1 },
-        warrantyCalls: { findDisputeByPhotoRef: 1, findClaimByRepairPhotoRef: 1 },
+        warrantyCalls: {
+          findDisputeByPhotoRef: 1,
+          findClaimByRepairPhotoRef: 1,
+        },
         calls: {
           getUser: 1,
           findAssignmentByPhotoRef: 1,
@@ -3237,27 +3188,21 @@ describe("/photos/:ref loader：质保期 Dispute 说明照片", () => {
     it.each([
       { viewerLabel: "普通 Member", userId: "org-m1" },
       { viewerLabel: "管理员", userId: "org-admin" },
-    ])(
-      "$viewerLabel 读组织单的返修照片：200（#2924）",
-      async ({ userId }) => {
-        stubS3Env();
-        routes = await loadRoutes();
-        const orgId = await seedOrganization();
-        const { ref, bytes } = await seedRepairPhoto(orgId);
-        const cookie = await routes.commitLogin(
-          new Request("http://x/"),
-          userId,
-        );
+    ])("$viewerLabel 读组织单的返修照片：200（#2924）", async ({ userId }) => {
+      stubS3Env();
+      routes = await loadRoutes();
+      const orgId = await seedOrganization();
+      const { ref, bytes } = await seedRepairPhoto(orgId);
+      const cookie = await routes.commitLogin(new Request("http://x/"), userId);
 
-        const response = await routes.loader(loadPhoto(ref, cookie));
+      const response = await routes.loader(loadPhoto(ref, cookie));
 
-        expect(response.status).toBe(200);
-        expect(new Uint8Array(await response.arrayBuffer())).toEqual(bytes);
-        expect(
-          (await routes.loader(loadPhoto(ref, cookie, ".data"))).status,
-        ).toBe(200);
-      },
-    );
+      expect(response.status).toBe(200);
+      expect(new Uint8Array(await response.arrayBuffer())).toEqual(bytes);
+      expect(
+        (await routes.loader(loadPhoto(ref, cookie, ".data"))).status,
+      ).toBe(200);
+    });
 
     it("非成员读组织单的返修照片：404 且存储的 get 没被调用（含别的 Worker）", async () => {
       stubS3Env();
@@ -3333,7 +3278,10 @@ describe("/photos/:ref loader：质保期 Dispute 说明照片", () => {
       disputeCounting.reset();
       warrantyCounting.reset();
       expect((await routes.loader(loadPhoto(ref, cookie))).status).toBe(200);
-      expect(counting.calls).toEqual({ getUser: 1, findAssignmentByPhotoRef: 1 });
+      expect(counting.calls).toEqual({
+        getUser: 1,
+        findAssignmentByPhotoRef: 1,
+      });
       expect(disputeCounting.calls).toEqual({ findByPhotoRef: 1 });
       expect(warrantyCounting.calls).toEqual({
         findDisputeByPhotoRef: 1,
@@ -3395,7 +3343,9 @@ describe("/photos/:ref loader：Job 发布照片（#2266）", () => {
     return { ref, bytes: PNG_BYTES };
   }
 
-  async function seedFor(org: boolean): Promise<{ ref: string; bytes: Uint8Array }> {
+  async function seedFor(
+    org: boolean,
+  ): Promise<{ ref: string; bytes: Uint8Array }> {
     if (!org) {
       return seedJobPhoto("requester-1");
     }
@@ -3508,7 +3458,10 @@ describe("/photos/:ref loader：Job 发布照片（#2266）", () => {
     const orgId = await seedOrganization();
     const { ref: orgRef } = await seedJobPhoto(orgId);
     const cookies = {
-      "requester-1": await routes.commitLogin(new Request("http://x/"), "requester-1"),
+      "requester-1": await routes.commitLogin(
+        new Request("http://x/"),
+        "requester-1",
+      ),
       "org-m1": await routes.commitLogin(new Request("http://x/"), "org-m1"),
     };
 
@@ -3530,7 +3483,9 @@ describe("/photos/:ref loader：Job 发布照片（#2266）", () => {
       counting.reset();
       disputeCounting.reset();
       warrantyCounting.reset();
-      expect((await routes.loader(loadPhoto(view.ref, view.cookie))).status).toBe(200);
+      expect(
+        (await routes.loader(loadPhoto(view.ref, view.cookie))).status,
+      ).toBe(200);
       expect(counting.calls).toEqual(view.calls);
       expect(disputeCounting.calls).toEqual({ findByPhotoRef: 1 });
       expect(warrantyCounting.calls).toEqual({
@@ -3583,7 +3538,10 @@ describe("/photos/:ref loader：Job 照片 × Worker 放行（#2267）", () => {
     routes = await loadRoutes();
     await saveWorkerProfileFixture(state.repo!, "worker-1");
     const { ref, bytes } = await seedVisibleJobPhoto("requester-1");
-    const cookie = await routes.commitLogin(new Request("http://x/"), "worker-1");
+    const cookie = await routes.commitLogin(
+      new Request("http://x/"),
+      "worker-1",
+    );
 
     const response = await routes.loader(loadPhoto(ref, cookie));
 
@@ -3599,7 +3557,10 @@ describe("/photos/:ref loader：Job 照片 × Worker 放行（#2267）", () => {
     const { ref } = await seedVisibleJobPhoto("requester-1", {
       requiredCredentials: ["plumber"],
     });
-    const cookie = await routes.commitLogin(new Request("http://x/"), "worker-1");
+    const cookie = await routes.commitLogin(
+      new Request("http://x/"),
+      "worker-1",
+    );
     const getSpy = vi.spyOn(routes.getServerPhotoStore(), "get");
 
     expect(await catchStatus(routes, ref, cookie)).toBe(404);
@@ -3614,7 +3575,10 @@ describe("/photos/:ref loader：Job 照片 × Worker 放行（#2267）", () => {
       city: "Christchurch",
     });
     const { ref } = await seedVisibleJobPhoto("requester-1");
-    const cookie = await routes.commitLogin(new Request("http://x/"), "worker-1");
+    const cookie = await routes.commitLogin(
+      new Request("http://x/"),
+      "worker-1",
+    );
     const getSpy = vi.spyOn(routes.getServerPhotoStore(), "get");
 
     expect(await catchStatus(routes, ref, cookie)).toBe(404);
@@ -3627,7 +3591,10 @@ describe("/photos/:ref loader：Job 照片 × Worker 放行（#2267）", () => {
     await saveWorkerProfileFixture(state.repo!, "worker-1");
     const { ref } = await seedVisibleJobPhoto("requester-1");
     await state.repo!.setRequesterMark("requester-1", "worker-1", "block");
-    const cookie = await routes.commitLogin(new Request("http://x/"), "worker-1");
+    const cookie = await routes.commitLogin(
+      new Request("http://x/"),
+      "worker-1",
+    );
     const getSpy = vi.spyOn(routes.getServerPhotoStore(), "get");
 
     expect(await catchStatus(routes, ref, cookie)).toBe(404);
@@ -3644,8 +3611,14 @@ describe("/photos/:ref loader：Job 照片 × Worker 放行（#2267）", () => {
     if (claimed === undefined) {
       throw new Error("claimJob failed");
     }
-    const ownCookie = await routes.commitLogin(new Request("http://x/"), "worker-1");
-    const otherCookie = await routes.commitLogin(new Request("http://x/"), "worker-2");
+    const ownCookie = await routes.commitLogin(
+      new Request("http://x/"),
+      "worker-1",
+    );
+    const otherCookie = await routes.commitLogin(
+      new Request("http://x/"),
+      "worker-2",
+    );
 
     expect((await routes.loader(loadPhoto(ref, ownCookie))).status).toBe(200);
     expect(await catchStatus(routes, ref, otherCookie)).toBe(404);
@@ -3683,9 +3656,50 @@ describe("/photos/:ref loader：Job 照片 × Worker 放行（#2267）", () => {
       throw new Error("getJob failed");
     }
     await state.repo!.updateJob({ ...job, status: "open" });
-    const cookie = await routes.commitLogin(new Request("http://x/"), "worker-1");
+    const cookie = await routes.commitLogin(
+      new Request("http://x/"),
+      "worker-1",
+    );
 
     expect(await catchStatus(routes, ref, cookie)).toBe(404);
+  });
+
+  it("放弃后别的 Worker 重抢：新本单 Worker 200，放弃的原 Worker 404（本单取第一条未放弃的 Assignment，#3543）", async () => {
+    stubS3Env();
+    routes = await loadRoutes();
+    await saveWorkerProfileFixture(state.repo!, "worker-1");
+    await saveWorkerProfileFixture(state.repo!, "worker-2");
+    const { ref, jobId } = await seedVisibleJobPhoto("requester-1");
+    const first = await state.repo!.claimJob(jobId, "worker-1", NOW);
+    if (first === undefined) throw new Error("claimJob failed");
+    const withdrawn = await state.repo!.transitionAssignment(
+      { ...first, status: "withdrawn", abandonedAt: NOW },
+      {
+        status: "grabbed",
+        rejections: 0,
+        variations: 0,
+        variationPending: false,
+        disputed: false,
+      },
+    );
+    if (withdrawn === undefined) throw new Error("transitionAssignment failed");
+    const job = await state.repo!.getJob(jobId);
+    if (job === undefined) throw new Error("getJob failed");
+    await state.repo!.updateJob({ ...job, status: "open" });
+    if ((await state.repo!.claimJob(jobId, "worker-2", NOW)) === undefined) {
+      throw new Error("re-grab failed");
+    }
+    const oldCookie = await routes.commitLogin(
+      new Request("http://x/"),
+      "worker-1",
+    );
+    const newCookie = await routes.commitLogin(
+      new Request("http://x/"),
+      "worker-2",
+    );
+
+    expect((await routes.loader(loadPhoto(ref, newCookie))).status).toBe(200);
+    expect(await catchStatus(routes, ref, oldCookie)).toBe(404);
   });
 
   it("取消后（cancelled）：原来可见的 Worker 也拿不到", async () => {
@@ -3693,7 +3707,10 @@ describe("/photos/:ref loader：Job 照片 × Worker 放行（#2267）", () => {
     routes = await loadRoutes();
     await saveWorkerProfileFixture(state.repo!, "worker-1");
     const { ref, jobId } = await seedVisibleJobPhoto("requester-1");
-    const cookie = await routes.commitLogin(new Request("http://x/"), "worker-1");
+    const cookie = await routes.commitLogin(
+      new Request("http://x/"),
+      "worker-1",
+    );
     expect((await routes.loader(loadPhoto(ref, cookie))).status).toBe(200);
 
     const job = await state.repo!.getJob(jobId);
@@ -3775,7 +3792,10 @@ describe("/photos/:ref loader：Job 照片 × Worker 放行（#2267）", () => {
     routes = await loadRoutes();
     await saveWorkerProfileFixture(state.repo!, "worker-1");
     const { ref } = await seedVisibleJobPhoto("requester-1");
-    const cookie = await routes.commitLogin(new Request("http://x/"), "worker-1");
+    const cookie = await routes.commitLogin(
+      new Request("http://x/"),
+      "worker-1",
+    );
 
     counting.reset();
     disputeCounting.reset();
@@ -3861,7 +3881,10 @@ describe("/photos/:ref loader：Job 照片 × Worker 放行（#2267）", () => {
     }
 
     const cookies = {
-      "worker-1": await routes.commitLogin(new Request("http://x/"), "worker-1"),
+      "worker-1": await routes.commitLogin(
+        new Request("http://x/"),
+        "worker-1",
+      ),
       "requester-1": await routes.commitLogin(
         new Request("http://x/"),
         "requester-1",
@@ -4049,9 +4072,9 @@ describe("/photos/:ref loader × 恶意 ref 用例集", () => {
 
   it.each(nonStrings)("$label：404 且不读存储", async ({ value }) => {
     const { cookie, getSpy } = await setupPartySession();
-    expect(
-      await catchStatusFor(routes!, loadPhotoParam(value, cookie)),
-    ).toBe(404);
+    expect(await catchStatusFor(routes!, loadPhotoParam(value, cookie))).toBe(
+      404,
+    );
     expect(getSpy).not.toHaveBeenCalled();
     expect(findSpy).not.toHaveBeenCalled();
     expect(warrantyFindSpy).not.toHaveBeenCalled();
@@ -4139,11 +4162,27 @@ describe("/photos/:ref loader：Content-Type 按字节魔数识别（#1369 拆 1
   );
 
   it.each([
-    { label: "HTML 字节存成 image/png", bytes: HTML_BYTES, stored: "image/png" },
-    { label: "HTML 字节存成 image/jpeg", bytes: HTML_BYTES, stored: "image/jpeg" },
-    { label: "HTML 字节存成 image/heic", bytes: HTML_BYTES, stored: "image/heic" },
+    {
+      label: "HTML 字节存成 image/png",
+      bytes: HTML_BYTES,
+      stored: "image/png",
+    },
+    {
+      label: "HTML 字节存成 image/jpeg",
+      bytes: HTML_BYTES,
+      stored: "image/jpeg",
+    },
+    {
+      label: "HTML 字节存成 image/heic",
+      bytes: HTML_BYTES,
+      stored: "image/heic",
+    },
     { label: "SVG 字节存成 image/png", bytes: SVG_BYTES, stored: "image/png" },
-    { label: "SVG 字节存成 image/jpeg", bytes: SVG_BYTES, stored: "image/jpeg" },
+    {
+      label: "SVG 字节存成 image/jpeg",
+      bytes: SVG_BYTES,
+      stored: "image/jpeg",
+    },
     { label: "GIF 字节存成 image/png", bytes: GIF_BYTES, stored: "image/png" },
     {
       label: "HTML 字节前面拼了半截 PNG 签名、存成 image/png",
@@ -4167,20 +4206,29 @@ describe("/photos/:ref loader：Content-Type 按字节魔数识别（#1369 拆 1
   });
 
   it.each([
-    { label: "HEIC 字节存成 image/heif", bytes: isobmffBytes("heic"), stored: "image/heif" },
-    { label: "HEIF 字节存成 image/heic", bytes: isobmffBytes("mif1"), stored: "image/heic" },
-  ])("$label（heic / heif 同族）：原样回存储的 $stored", async ({ bytes, stored }) => {
-    const { response } = await loadAsParty(bytes, stored);
+    {
+      label: "HEIC 字节存成 image/heif",
+      bytes: isobmffBytes("heic"),
+      stored: "image/heif",
+    },
+    {
+      label: "HEIF 字节存成 image/heic",
+      bytes: isobmffBytes("mif1"),
+      stored: "image/heic",
+    },
+  ])(
+    "$label（heic / heif 同族）：原样回存储的 $stored",
+    async ({ bytes, stored }) => {
+      const { response } = await loadAsParty(bytes, stored);
 
-    expectHeaders(response, stored);
-  });
+      expectHeaders(response, stored);
+    },
+  );
 
   it("ref 带伪造扩展名（.png / .html / .svg / .json 等）：404 且不读存储——类型不从 ref 或文件名来", async () => {
     stubS3Env();
     routes = await loadRoutes();
-    const ref = await routes
-      .getServerPhotoStore()
-      .put(HTML_BYTES, "text/html");
+    const ref = await routes.getServerPhotoStore().put(HTML_BYTES, "text/html");
     await seedAssignment({ before: ref });
     // 桩里真有带扩展名的「同名对象」（HTML 字节，Content-Type 也是
     // text/html）也不读：直接往桩 PUT 一个自选 Key 的对象，再读回确认它在。
@@ -4212,9 +4260,7 @@ describe("/photos/:ref loader：Content-Type 按字节魔数识别（#1369 拆 1
       ".svg",
       ".json",
     ]) {
-      expect(await catchStatus(routes, `${ref}${extension}`, cookie)).toBe(
-        404,
-      );
+      expect(await catchStatus(routes, `${ref}${extension}`, cookie)).toBe(404);
     }
     expect(getSpy).not.toHaveBeenCalled();
   });
