@@ -86,7 +86,8 @@ describe("WorkerBanNotice", () => {
       expect(html).toContain(
         `<p class="whitespace-pre-line">${WITHOUT_EXPIRY.reason}</p>`,
       );
-      expect(html).toContain(`<p>${t(lang, "worker.ban.body")}</p>`);
+      // 说明句仍是独立一段，与理由正文隔开（#3581 加的间距）。
+      expect(html).toContain(`<p class="mt-3">${t(lang, "worker.ban.body")}</p>`);
       // 没有译文就不显示机翻标记与展开区（标记在下面有译文的用例里
       // 出现过，这里的否定断言才不是空过）。
       expect(html).not.toContain(t(lang, "common.translation.machineTranslated"));
@@ -116,6 +117,30 @@ describe("WorkerBanNotice", () => {
       // 原文仍在页面里（details 展开区），标签行独立出现。
       expect(html).toContain(reason);
       expect(html).toContain(`<p>${t(lang, "worker.ban.reason")}</p>`);
+    });
+
+    // #3581：展开的原文与说明句视觉上分属两块——原文整段带引用样式
+    // （左竖线、缩进、浅一级的字色），说明句另起一段带间距；不然中文
+    // 界面里英文原文紧挨着说明句，会被误读成运营写的理由的一部分。
+    it(`${lang}：展开的原文在引用块里、说明句「${t(lang, "worker.ban.body")}」另起一段带间距，不在同一个文本容器里`, () => {
+      const reason = lang === "en" ? "多次接单后无故缺席" : "Repeated no-shows";
+      const translated =
+        lang === "en" ? "[en] 多次接单后无故缺席" : "[zh-CN] Repeated no-shows";
+      const html = renderToStaticMarkup(
+        <WorkerBanNotice
+          lang={lang}
+          ban={{ reason, translatedReason: translated, expiresAt: null }}
+        />,
+      );
+
+      // 横幅唯一，下面的整元素断言才有意义（#1101）。
+      expect(html.match(/id="ban"/g)).toHaveLength(1);
+      // 原文整段匹配：类名少了引用样式、或原文与说明句拼进同一个 <p>，
+      // 这里都会变红。
+      expect(html).toContain(
+        `<p class="mt-1 whitespace-pre-line border-l-2 border-current/30 pl-3 text-muted-foreground">${reason}</p>`,
+      );
+      expect(html).toContain(`<p class="mt-3">${t(lang, "worker.ban.body")}</p>`);
     });
   }
 

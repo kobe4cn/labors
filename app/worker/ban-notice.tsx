@@ -54,8 +54,16 @@ export function WorkerBanNotice({
           lang={lang}
           original={ban.reason}
           translated={ban.translatedReason}
+          // 展开的原文是 Operator 写的原文，不是给这个 Worker 看的译文：
+          // 放进左竖线浅色引用块、字色浅一级（text-muted-foreground 对
+          // warning-soft 底约 6.8，仍在 AA 线上；再浅或半透明橙会掉到线
+          // 下），说明句另起一段带间距（#3581）——否则中文界面里英文原文
+          // 紧挨着「你仍可以登录…」，会被误读成运营理由的一部分。
+          originalClassName="mt-1 whitespace-pre-line border-l-2 border-current/30 pl-3 text-muted-foreground"
         />
-        <p>{t(lang, "worker.ban.body")}</p>
+        {/* 间距加在说明句上：它是 TranslatedText 根节点之后的兄弟元素，
+            加进 details 里只会挪动原文与「查看原文」的距离。 */}
+        <p className="mt-3">{t(lang, "worker.ban.body")}</p>
       </Alert>
     </div>
   );

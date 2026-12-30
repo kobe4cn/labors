@@ -19,6 +19,8 @@ import { renderToStaticMarkup } from "react-dom/server";
 import { createRoutesStub } from "react-router";
 
 import { reviewWorkerCredential } from "../core/credential";
+import { RecordingTranslator } from "../core/fakes/translation";
+import { sourceHashOf } from "../core/translation";
 import { parseExpiryDate } from "../operator/credential-review-form";
 import { JPEG_BYTES, PNG_BYTES, utf8 } from "../test/photo-bytes";
 import { MAX_PHOTO_BYTES } from "../worker/evidence-form";
@@ -38,9 +40,14 @@ import {
   seedWorkerRouteUsers,
   workerRouteRepositoryModule,
   workerRouteState,
+  workerRouteTranslationModule,
 } from "../test/worker-routes";
 
 vi.mock("../db/repository.server", () => workerRouteRepositoryModule());
+
+// 内容翻译（#3537）：translator / cache 的共享状态与重置都在
+// worker-routes 夹具里（resetWorkerRouteState 默认 RecordingTranslator）。
+vi.mock("../translate/translator.server", () => workerRouteTranslationModule());
 
 // photo-store.server 的 mock：getServerPhotoStore 返回共享实例，puts 记录
 // 每次 put（断言失败路径不存照片）。
@@ -124,6 +131,7 @@ type LoaderData = {
     state: string;
     expiresOn: string | null;
     rejectReason: string | null;
+    translatedRejectReason?: string;
   }[];
   types: { id: string; name: string }[];
 };
@@ -851,6 +859,171 @@ describe("/worker/credentials 组件：驳回理由显示（#2800）", () => {
     expect(
       html.match(/data-testid="credential-reject-reason"/g),
     ).toBeNull();
+  });
+});
+
+// #3537：驳回理由按阅读者语言机翻（写法同 worker.me.test 的 Ban 理由
+// #3533 三条用例）。en 读中文理由显示译文、「Machine translated」与
+// 「Show original」，一页多张卡片只批量查 1 次缓存；zh-CN 同语言不查；
+// 上游失败 loader 照常返回、显示原文并恰好记一行日志；没有驳回行不调
+// 翻译器。
+describe("/worker/credentials 驳回理由按阅读者语言机翻（#3537）", () => {
+  beforeEach(async () => {
+    await seedWorkerRouteUsers(workerRouteState.repo!);
+  });
+
+  const REASON = "照片模糊，请重拍证件页。";
+
+  /** 造一条 rejected 记录（Operator 的中文理由），返回记录 id。 */
+  async function seedRejected(reason = REASON, typeId = "electrician") {
+    const repo = workerRouteState.repo!;
+    const credential = await seedCredential("worker-1", { typeId });
+    await reviewWorkerCredential(
+      { repo, clock: { now: () => new Date() } },
+      "operator-1",
+      credential.id,
+      { status: "rejected", reason },
+    );
+    return credential.id;
+  }
+
+  it("en 阅读者、两张中文驳回卡片：各行带译文并显示机翻标记与 Show original，批量缓存只查 1 次、不调 Translator", async () => {
+    const translator = new RecordingTranslator();
+    workerRouteState.translation.translator = translator;
+    const { loader, commitLogin, Page } = await loadPage();
+    const secondReason = "执照号与照片不符，请重新提交。";
+    await seedRejected(REASON, "electrician");
+    await seedRejected(secondReason, "gasfitter");
+    // 两条理由的 en 译文先写进缓存（sourceHash 定位，写法同 e2e 预置）。
+    const cache = workerRouteState.translation.cache!;
+    const firstTranslated = "The photo is blurry. Please retake the document.";
+    const secondTranslated =
+      "The licence number does not match the photo. Please resubmit.";
+    await cache.put(
+      sourceHashOf({ text: REASON, lang: "zh-CN" }),
+      "en",
+      firstTranslated,
+    );
+    await cache.put(
+      sourceHashOf({ text: secondReason, lang: "zh-CN" }),
+      "en",
+      secondTranslated,
+    );
+    const cookie = await commitLogin(new Request("http://x/"), "worker-1");
+
+    const result = (await loader(
+      loaderArgs({ Cookie: cookie }),
+    )) as LoaderData;
+
+    expect(result.rows).toHaveLength(2);
+    expect(
+      result.rows.map((row) => row.translatedRejectReason),
+    ).toEqual([firstTranslated, secondTranslated]);
+    // 一页的驳回理由一次批量取缓存，命中后不再逐条调 Translator。
+    expect(cache.getManyCalls).toBe(1);
+    expect(translator.calls).toHaveLength(0);
+
+    const html = renderPage(Page, result);
+    // 按 testid 取出两张卡片的驳回理由 dd，逐个断言各自的译文、机翻标记、
+    // Show original 与收进展开区的原文。
+    const reasons = html.match(
+      /data-testid="credential-reject-reason"[^>]*>([\s\S]*?)<\/dd>/g,
+    );
+    expect(reasons).toHaveLength(2);
+    for (const [dd, translated, original] of [
+      [reasons![0]!, firstTranslated, REASON],
+      [reasons![1]!, secondTranslated, secondReason],
+    ] as const) {
+      expect(dd).toContain(translated);
+      expect(dd).toContain("Machine translated");
+      expect(dd).toContain("Show original");
+      expect(dd).toContain(original);
+    }
+  });
+
+  it("zh-CN 阅读者：理由同语言，不下发译文、页面显示原文、无机翻标记，缓存与 Translator 都不调", async () => {
+    const translator = new RecordingTranslator();
+    workerRouteState.translation.translator = translator;
+    const { loader, commitLogin, Page } = await loadPage();
+    await seedRejected();
+    await workerRouteState.repo!.updateUserLang("worker-1", "zh-CN");
+    const cookie = await commitLogin(new Request("http://x/"), "worker-1");
+
+    const result = (await loader(
+      loaderArgs({ Cookie: cookie }),
+    )) as LoaderData;
+
+    expect(result.rows).toHaveLength(1);
+    expect(result.rows[0]!.translatedRejectReason).toBeUndefined();
+    expect(result.rows[0]!.rejectReason).toBe(REASON);
+    // 同语言连缓存都不查。
+    expect(workerRouteState.translation.cache!.getManyCalls).toBe(0);
+    expect(translator.calls).toHaveLength(0);
+
+    const html = renderPage(Page, result);
+    // 先按 testid 取出驳回理由 dd、断言恰好 1 个且含原文，下面的否定断言
+    // 才不是空过；zh-CN 页面的标记文案是中文，按中文断言。
+    const reasons = html.match(
+      /data-testid="credential-reject-reason"[^>]*>([\s\S]*?)<\/dd>/g,
+    );
+    expect(reasons).toHaveLength(1);
+    expect(reasons![0]).toContain(REASON);
+    expect(reasons![0]).not.toContain("机器翻译");
+    expect(reasons![0]).not.toContain("查看原文");
+    expect(reasons![0]).not.toContain("<details");
+  });
+
+  it("翻译上游失败：loader 照常返回、不下发译文，页面显示原文、无机翻标记，恰好记一行日志", async () => {
+    const err = vi.spyOn(console, "error").mockImplementation(() => {});
+    workerRouteState.translation.translator = {
+      translate: async () => {
+        throw new Error("boom");
+      },
+    };
+    const { loader, commitLogin, Page } = await loadPage();
+    await seedRejected();
+    const cookie = await commitLogin(new Request("http://x/"), "worker-1");
+
+    // 批量翻译把失败收口成 undefined，loader 不往外抛。
+    const result = (await loader(
+      loaderArgs({ Cookie: cookie }),
+    )) as LoaderData;
+
+    expect(result.rows).toHaveLength(1);
+    expect(result.rows[0]!.translatedRejectReason).toBeUndefined();
+    expect(result.rows[0]!.rejectReason).toBe(REASON);
+
+    const html = renderPage(Page, result);
+    // 先断言驳回理由 dd 恰好 1 个且含原文，再在 dd 内做否定断言。
+    const reasons = html.match(
+      /data-testid="credential-reject-reason"[^>]*>([\s\S]*?)<\/dd>/g,
+    );
+    expect(reasons).toHaveLength(1);
+    expect(reasons![0]).toContain(REASON);
+    expect(reasons![0]).not.toContain("Machine translated");
+    expect(reasons![0]).not.toContain("Show original");
+    expect(reasons![0]).not.toContain("<details");
+    // 一次翻译失败恰好记一行 console.error，文案固定、不带正文（#1361）。
+    expect(err.mock.calls).toEqual([["内容翻译失败，显示原文（Error）"]]);
+    err.mockRestore();
+  });
+
+  it("没有驳回行：不调翻译器，也不查缓存", async () => {
+    const translator = new RecordingTranslator();
+    workerRouteState.translation.translator = translator;
+    const { loader, commitLogin } = await loadPage();
+    await seedCredential("worker-1");
+    const cookie = await commitLogin(new Request("http://x/"), "worker-1");
+
+    const result = (await loader(
+      loaderArgs({ Cookie: cookie }),
+    )) as LoaderData;
+
+    expect(result.rows).toHaveLength(1);
+    expect(result.rows[0]!.rejectReason).toBeNull();
+    expect(result.rows[0]!.translatedRejectReason).toBeUndefined();
+    expect(workerRouteState.translation.cache!.getManyCalls).toBe(0);
+    expect(translator.calls).toHaveLength(0);
   });
 });
 

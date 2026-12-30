@@ -15252,8 +15252,26 @@ test.describe.serial("主链路", () => {
       page.getByText("The English version is binding.", { exact: true }),
     ).toBeVisible();
     await expect(page.getByText("Machine translated")).toHaveCount(0);
-    await page.getByText("Original", { exact: true }).click();
-    await expect(page.getByText("需要把沙发搬上三楼。")).toBeVisible();
+    // 「Original」点击区在 393 宽手机视口下至少 44px（#3563，接 #3561）：
+    // 量 summary 的实际高度；点它下沿（文字行外、44px 框内）也能展开，
+    // 再点上沿收起。
+    const workerViewport = page.viewportSize();
+    await page.setViewportSize({ width: 393, height: 852 });
+    try {
+      const workerOriginal = page.getByText("Original", { exact: true });
+      const workerBox = await workerOriginal.boundingBox();
+      expect(workerBox?.height ?? 0).toBeGreaterThanOrEqual(44);
+      await workerOriginal.click({
+        position: { x: 10, y: (workerBox?.height ?? 44) - 3 },
+      });
+      await expect(page.getByText("需要把沙发搬上三楼。")).toBeVisible();
+      await workerOriginal.click({ position: { x: 10, y: 3 } });
+      await expect(page.getByText("需要把沙发搬上三楼。")).toBeHidden();
+      await workerOriginal.click();
+      await expect(page.getByText("需要把沙发搬上三楼。")).toBeVisible();
+    } finally {
+      if (workerViewport) await page.setViewportSize(workerViewport);
+    }
 
     await requester.goto(`/requester/jobs/${variationJob.id}`);
     await expect(
@@ -15272,7 +15290,12 @@ test.describe.serial("主链路", () => {
       requester.getByText("The English version is binding.", { exact: true }),
     ).toBeVisible();
     await expect(requester.getByText("Machine translated")).toHaveCount(0);
-    await requester.getByText("Original", { exact: true }).click();
+    // Requester 详情用同一个 VariationNoteText，点击区一起是 44px（#3563）。
+    const requesterOriginal = requester.getByText("Original", { exact: true });
+    expect(
+      (await requesterOriginal.boundingBox())?.height ?? 0,
+    ).toBeGreaterThanOrEqual(44);
+    await requesterOriginal.click();
     await expect(requester.getByText("需要把沙发搬上三楼。")).toBeVisible();
     // 价格区的支付手续费只取首次付款（#2994）：第 5 步批准后账本多了一条
     // Variation Payment Fee（172），价格区仍是 NZ$3.70、合计 NZ$129.70。
