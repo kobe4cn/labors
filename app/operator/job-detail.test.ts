@@ -1195,4 +1195,51 @@ describe("loadOperatorJobDetail 读 Assignment 只按本 Job（#3539）", () => 
     expect(forJobsSpy.mock.calls[0]![0]).toEqual([job.id]);
     expect(forJobsSpy.mock.calls[1]![0]).toEqual([job.id]);
   });
+
+  it("查库次数不随全表账本分录数增长（#3576）：加 100 条别的 Job 的分录前后整份 repo 调用一致、输出相同；listLedgerEntries 0 次、listLedgerEntriesForJobs 恰好 1 次且只传本 Job", async () => {
+    const repo = new InMemoryRepository();
+    const job = await seedJob(repo);
+    await grabJob(repo, job.id);
+    const counted = countingProxy(repo);
+    const forJobsSpy = vi.spyOn(repo, "listLedgerEntriesForJobs");
+    const run = async () => {
+      counted.reset();
+      return loadOperatorJobDetail(
+        counted.proxy,
+        job.id,
+        NOW,
+        disputesFor(repo).disputes,
+      );
+    };
+
+    const first = await run();
+    const few = { ...counted.calls };
+    // #3576：账本按 Job 读——整表 listLedgerEntries 0 次，
+    // listLedgerEntriesForJobs 恰好 1 次。
+    expect(few.listLedgerEntries).toBeUndefined();
+    expect(few.listLedgerEntriesForJobs).toBe(1);
+
+    // 100 条别的 Job 的分录：直接落库（各挂一个本 Job 之外的噪声
+    // jobId），详情不该把这些行读进来。
+    for (const slot of Array.from({ length: 100 }, (_, i) => i + 1)) {
+      await repo.appendLedgerEntry({
+        at: new Date(NOW.getTime() + slot * 60_000),
+        from: "REQUESTER:noise",
+        to: `SECURED:noise-job-${slot}`,
+        amount: 9000,
+        jobId: `noise-job-${slot}`,
+        memo: "Secured Amount",
+      });
+    }
+
+    const second = await run();
+    // 展示不变：整份 detail 与加噪声前一致（账本区块没有混进噪声行）。
+    expect(second).toEqual(first);
+    const many = { ...counted.calls };
+    expect(many).toEqual(few);
+    // 两轮各一次，传入的 jobIds 只含本 Job。
+    expect(forJobsSpy).toHaveBeenCalledTimes(2);
+    expect(forJobsSpy.mock.calls[0]![0]).toEqual([job.id]);
+    expect(forJobsSpy.mock.calls[1]![0]).toEqual([job.id]);
+  });
 });

@@ -379,4 +379,72 @@ describe("loadRequesterJobAccess", () => {
     expect(few.listAssignments).toBeUndefined();
     expect(few.listAssignmentsForJobs).toBe(1);
   });
+
+  it("查库次数不随全表分录数增长：加 100 张别人的单和分录后调用组合不变，ledger 只含本单分录；整表 listLedgerEntries 0 次、listLedgerEntriesForJob 恰好 1 次且只传本 Job（#3573）", async () => {
+    const { mine } = await seedJobs();
+    const entry = await repo.appendLedgerEntry({
+      at: new Date("2027-01-02T00:00:00Z"),
+      from: "REQUESTER:requester-1",
+      to: `SECURED:${mine.id}`,
+      amount: 12000,
+      jobId: mine.id,
+      memo: "Secured on publish",
+    });
+
+    // 写法照上面的 #3364 用例：换上 countingProxy 后每次调用之前清零，
+    // 比较 100 张噪声单前后的整份 repo 调用表。
+    const forJobSpy = vi.spyOn(repo, "listLedgerEntriesForJob");
+    const repoCounted = countingProxy(repo);
+    const run = async () => {
+      repoCounted.reset();
+      return loadRequesterJobAccess(
+        repoCounted.proxy,
+        { id: "requester-1" },
+        mine.id,
+      );
+    };
+
+    const withFew = await run();
+    expect(withFew?.ledger.map((e) => e.id)).toEqual([entry.id]);
+    const few = { ...repoCounted.calls };
+
+    // 100 张别人的单与对应分录：账本不该读它们（noise 单不走页面流程，
+    // 直接仓库层写账，不用抢）。
+    for (const slot of Array.from({ length: 100 }, (_, i) => i + 1)) {
+      const offset = slot * 3 * 3_600_000;
+      const otherJob = await repo.saveJob({
+        requesterId: "requester-2",
+        title: `Someone else's job ${slot}`,
+        description: { text: "Not yours", lang: "en" },
+        price: 9000,
+        timeWindow: {
+          start: new Date(new Date("2027-01-08T20:00:00Z").getTime() + offset),
+          end: new Date(new Date("2027-01-08T22:00:00Z").getTime() + offset),
+        },
+        status: "open",
+        publishedAt: new Date("2027-01-01T00:00:00Z"),
+      });
+      await repo.appendLedgerEntry({
+        at: new Date(Date.UTC(2027, 0, 2, 0, 0, slot)),
+        from: "REQUESTER:requester-2",
+        to: `SECURED:${otherJob.id}`,
+        amount: 9000,
+        jobId: otherJob.id,
+        memo: "noise",
+      });
+    }
+
+    const withMany = await run();
+    expect(withMany?.ledger.map((e) => e.id)).toEqual([entry.id]);
+    const many = { ...repoCounted.calls };
+
+    expect(many).toEqual(few);
+    // #3573：账本按这张 Job 读取——整表 listLedgerEntries 0 次，
+    // listLedgerEntriesForJob 恰好 1 次，两轮传的都是本 Job。
+    expect(few.listLedgerEntries).toBeUndefined();
+    expect(few.listLedgerEntriesForJob).toBe(1);
+    expect(forJobSpy).toHaveBeenCalledTimes(2);
+    expect(forJobSpy.mock.calls[0]![0]).toBe(mine.id);
+    expect(forJobSpy.mock.calls[1]![0]).toBe(mine.id);
+  });
 });
