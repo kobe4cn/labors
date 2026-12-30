@@ -1809,6 +1809,96 @@ describe("listJobRows（#186）", () => {
     // 别人的单也在库里（newJob 确实存进去了），不是造数失败导致的空过。
     expect(await repo.getJob(otherJob.id)).toBeDefined();
   });
+
+  // #3573：账本也改只按 Organization 名下的 Job 批量读，不整表读取。
+  // 写法照上面的 #3539：加 100 张别人的单和对应分录前后整份 repo 调用
+  // 与金额行一致——回归成整表 listLedgerEntries 时变红。
+  it("查库次数不随全表分录数增长（#3573）：加 100 张别人的单和分录前后整份 repo 调用与金额行一致；listLedgerEntries 0 次、listLedgerEntriesForJobs 恰好 1 次且只传本 Organization 的 Job", async () => {
+    const { organization } = await ownerWithOrg();
+    const mine = await repo.saveJob(newJob(organization.id));
+    const other = await requester(3);
+    const otherJob = await repo.saveJob(newJob(other.id));
+    // 本 Organization 的单记账：价格入 SECURED、Service Fee 入 FEE，行
+    // 上的费用格来自它（ADR 0004 价格透明）。
+    for (const part of [
+      {
+        from: `REQUESTER:${organization.id}`,
+        to: `SECURED:${mine.id}`,
+        amount: 10_000,
+        memo: "Secure Job price",
+      },
+      {
+        from: `REQUESTER:${organization.id}`,
+        to: "FEE",
+        amount: 500,
+        memo: "Service Fee",
+      },
+    ]) {
+      await repo.appendLedgerEntry({
+        at: new Date("2027-01-05T00:00:00Z"),
+        ...part,
+        jobId: mine.id,
+      });
+    }
+    // 计数代理换上后要重开一个门面：beforeEach 的 orgs 已捕获原仓库。
+    const counted = countingProxy(repo);
+    const orgsCounted = createOrganizations({
+      repo: counted.proxy,
+      clock: new FakeClock(NOW),
+      payments: gateway,
+    });
+    const forJobsSpy = vi.spyOn(repo, "listLedgerEntriesForJobs");
+    const run = async () => {
+      counted.reset();
+      return orgsCounted.listJobRows(organization.id);
+    };
+
+    const withFew = await run();
+    expect(withFew.map((row) => row.id)).toEqual([mine.id]);
+    // 金额来自账本：费用格是 FEE 分录的净额。
+    expect(withFew[0]).toMatchObject({
+      jobPriceCents: 10_000,
+      serviceFeeCents: 500,
+    });
+    const few = { ...counted.calls };
+
+    // 100 张别人的单与对应分录（不该进 jobIds）：直接仓库层写账。
+    for (const slot of Array.from({ length: 100 }, (_, i) => i + 1)) {
+      const offset = slot * 3 * 3_600_000;
+      const noiseJob = await repo.saveJob({
+        ...newJob(other.id),
+        title: `Someone else's job ${slot}`,
+        timeWindow: {
+          start: new Date(new Date("2027-01-08T20:00:00Z").getTime() + offset),
+          end: new Date(new Date("2027-01-08T22:00:00Z").getTime() + offset),
+        },
+      });
+      await repo.appendLedgerEntry({
+        at: new Date(Date.UTC(2027, 0, 2, 0, 0, slot)),
+        from: `REQUESTER:${other.id}`,
+        to: `SECURED:${noiseJob.id}`,
+        amount: 10_000,
+        jobId: noiseJob.id,
+        memo: "noise",
+      });
+    }
+
+    const withMany = await run();
+    // 展示不变：别的 Requester 的单不出现，本 Organization 的行照旧。
+    expect(withMany).toEqual(withFew);
+    const many = { ...counted.calls };
+    expect(many).toEqual(few);
+    // #3573：账本按 Job 读——整表 listLedgerEntries 0 次，
+    // listLedgerEntriesForJobs 恰好 1 次，两轮传的都是本 Organization
+    // 名下的单，100 张别人的单不在里面。
+    expect(few.listLedgerEntries).toBeUndefined();
+    expect(few.listLedgerEntriesForJobs).toBe(1);
+    expect(forJobsSpy).toHaveBeenCalledTimes(2);
+    expect(forJobsSpy.mock.calls[0]![0]).toEqual([mine.id]);
+    expect(forJobsSpy.mock.calls[1]![0]).toEqual([mine.id]);
+    // 别人的单也在库里（newJob 确实存进去了），不是造数失败导致的空过。
+    expect(await repo.getJob(otherJob.id)).toBeDefined();
+  });
 });
 
 // #1431：发布页 Organization 选择器的数据源。授权规则与命令层
