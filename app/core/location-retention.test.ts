@@ -8,6 +8,7 @@ import { describe, expect, it, vi } from "vitest";
 import { PRESET_CATEGORIES, snapshotOf } from "./category";
 import { createDisputes, InMemoryDisputeStore } from "./dispute";
 import { FakeClock, InMemoryPhotoStore, InMemoryRepository } from "./fakes";
+import { countingProxy } from "../test/counting-proxy";
 import type { Assignment, GeoFix, NewJob } from "./ports";
 import {
   isLocationExpired,
@@ -694,6 +695,145 @@ describe("purgeExpiredLocations", () => {
 
     expect(await purgeExpiredLocations({ repo, disputes }, NOW)).toBe(0);
     expect(await repo.getAssignment(disputed.id)).toEqual(afterFirst);
+  });
+
+  // #3542：读取换窄查询后的语义等价——「acceptedAt <= now − 90 天」
+  // 与 isLocationExpired（满 90 天含）精确重合，ids 一侧照旧收结案
+  // Dispute 引用的行（不受时间限制）。四类行放一起：到期（恰好 90
+  // 天、超过 90 天）与被结案 Dispute 引用的清，差 1ms 的不清；Job
+  // 坐标仍按全部到期行的 jobId 清（#1831，差 1ms 行的 Job 不动）。
+  it("恰好 90 天 / 超过 90 天 / 被结案 Dispute 引用的清、差 1ms 的不清，Job 坐标按到期行 jobId 清，返回计数不变（与整表读语义一致）", async () => {
+    const repo = new InMemoryRepository();
+    const disputes = new InMemoryDisputeStore();
+    const exact = await assignmentWithLocations(
+      repo,
+      1,
+      new Date(NOW.getTime() - LOCATION_RETENTION_MS),
+      { checkIn: true, evidence: true },
+      "accepted",
+      true,
+    );
+    const beyond = await assignmentWithLocations(
+      repo,
+      2,
+      new Date(NOW.getTime() - LOCATION_RETENTION_MS - 1),
+      { checkIn: true, evidence: true },
+      "accepted",
+      true,
+    );
+    const almost = await assignmentWithLocations(
+      repo,
+      3,
+      new Date(NOW.getTime() - LOCATION_RETENTION_MS + 1),
+      { checkIn: true, evidence: true },
+      "accepted",
+      true,
+    );
+    const disputed = await assignmentWithLocations(
+      repo,
+      4,
+      undefined,
+      { checkIn: true, evidence: true },
+      "disputed",
+      true,
+    );
+    await disputes.create({
+      assignmentId: disputed.id,
+      jobId: disputed.jobId,
+      photoRefs: [],
+      resolvedAt: new Date(NOW.getTime() - LOCATION_RETENTION_MS),
+    });
+
+    // 3 条 Assignment 定位 + 3 张 Job 坐标（各带坐标，jobId 互不相同；
+    // 差 1ms 的 almost 不算）。
+    expect(await purgeExpiredLocations({ repo, disputes }, NOW)).toBe(6);
+
+    for (const cleared of [exact, beyond, disputed]) {
+      const read = await repo.getAssignment(cleared.id);
+      expect(read).not.toHaveProperty("checkInLocation");
+      expect(read?.evidence).not.toHaveProperty("location");
+      const job = await repo.getJob(cleared.jobId);
+      for (const key of ["addressLat", "addressLng", "dropoffLat", "dropoffLng"] as const) {
+        expect(job).not.toHaveProperty(key);
+      }
+    }
+    expect(await repo.getAssignment(almost.id)).toEqual(almost);
+    expect(await repo.getJob(almost.jobId)).toMatchObject(JOB_COORDINATES);
+  });
+
+  // #3542：核对读不再整表 listAssignments，换成 #3540 的
+  // listAssignmentsAcceptedBeforeOrIds。换上计数仓库后，加 100 条
+  // 90 天内、不被结案 Dispute 引用的 Assignment 前后整份 repo 调用
+  // 表一致——回归成整表读时变红。
+  it("加 100 条 90 天内、不被结案 Dispute 引用的 Assignment 前后整份 repo 调用一致；listAssignments 0 次，窄查询截止等于 now − 90 天、ids 只收结案 Dispute 的 assignmentId", async () => {
+    const repo = new InMemoryRepository();
+    const disputes = new InMemoryDisputeStore();
+    const expired = await assignmentWithLocations(
+      repo,
+      1,
+      new Date(NOW.getTime() - LOCATION_RETENTION_MS),
+      { checkIn: true, evidence: true },
+    );
+    const fresh = await assignmentWithLocations(
+      repo,
+      2,
+      new Date(NOW.getTime() - LOCATION_RETENTION_MS + 1),
+      { checkIn: true, evidence: true },
+    );
+    await disputes.create({
+      assignmentId: expired.id,
+      jobId: expired.jobId,
+      photoRefs: [],
+      resolvedAt: new Date(NOW.getTime() - LOCATION_RETENTION_MS),
+    });
+    // 先清一次再计量：到期行的定位清空后 clearable 恒为空，两轮的
+    // listJobs 调用（只在 clearable 非空时发生）才可比。
+    await purgeExpiredLocations({ repo, disputes }, NOW);
+
+    const counted = countingProxy(repo);
+    const acceptedSpy = vi.spyOn(repo, "listAssignmentsAcceptedBeforeOrIds");
+    const runPurge = async () => {
+      counted.reset();
+      acceptedSpy.mockClear();
+      const cleared = await purgeExpiredLocations(
+        { repo: counted.proxy, disputes },
+        NOW,
+      );
+      return { cleared, calls: { ...counted.calls } };
+    };
+
+    const few = await runPurge();
+    // #3542：整表 listAssignments 0 次；窄查询恰好 1 次，截止时间
+    // 恰好 now − 90 天（不多减不少减 1ms），ids 只收结案 Dispute 的
+    // assignmentId。
+    expect(few.calls.listAssignments).toBeUndefined();
+    expect(few.calls.listAssignmentsAcceptedBeforeOrIds).toBe(1);
+    expect(acceptedSpy.mock.calls[0]?.[0]?.getTime()).toBe(
+      NOW.getTime() - LOCATION_RETENTION_MS,
+    );
+    expect(acceptedSpy.mock.calls[0]?.[1]).toEqual([expired.id]);
+
+    // 100 条 90 天内验收（差 1ms 到更晚）、不被结案 Dispute 引用的
+    // Assignment：不该进窄查询的任一侧。
+    const noise: Assignment[] = [];
+    for (const slot of Array.from({ length: 100 }, (_, i) => i)) {
+      noise.push(
+        await assignmentWithLocations(
+          repo,
+          100 + slot,
+          new Date(NOW.getTime() - LOCATION_RETENTION_MS + 1 + slot),
+          { checkIn: true, evidence: true },
+        ),
+      );
+    }
+    const many = await runPurge();
+
+    expect(many.calls).toEqual(few.calls);
+    expect(many.cleared).toBe(few.cleared);
+    // 未到期与噪声行的定位一概不动。
+    expect(await repo.getAssignment(fresh.id)).toEqual(fresh);
+    expect(await repo.getAssignment(noise[0]!.id)).toEqual(noise[0]);
+    expect(await repo.getAssignment(noise[99]!.id)).toEqual(noise[99]);
   });
 });
 
