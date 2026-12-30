@@ -65,6 +65,8 @@ import {
   isPublishJobRejectedError,
   isReopenEndInvalidError,
   NothingToPayError,
+  isPayoutPreviewChangedError,
+  PayoutPreviewChangedError,
   PaymentLimitExceededError,
   PublishJobRejectedError,
 } from "./marketplace";
@@ -19652,6 +19654,80 @@ describe("advanceToNow / runPayout", () => {
     expect(await marketplace.getLedger()).toHaveLength(ledgerCount);
   });
 
+  it("预览后另入账一条应付：带旧指纹的 runPayout 抛 PayoutPreviewChangedError，批次、批次行、账本一条都不写（#3531）", async () => {
+    const { marketplace, repo } = await setup();
+    await bankedWorker(repo, "w1");
+    await acceptedJob(marketplace, "r1", "w1");
+    const preview = await marketplace.previewPayout();
+    // 预览后另入账一条应付分录（Additional Bonus 记 BONUS → PAYABLE:w1）
+    await marketplace.grantAdditionalBonus(
+      "op-1",
+      "w1",
+      "1.00",
+      "Thanks for the extra mile",
+      "bonus-key-1",
+    );
+    const ledgerBefore = await marketplace.getLedger();
+
+    let error: unknown;
+    try {
+      await marketplace.runPayout("op-1", {
+        fingerprint: preview.fingerprint,
+      });
+    } catch (e) {
+      error = e;
+    }
+
+    expect(isPayoutPreviewChangedError(error)).toBe(true);
+    expect(error).toBeInstanceOf(PayoutPreviewChangedError);
+    // 预览时确实有可入批的行，拒绝不是空转（防空过）
+    expect(preview.lines).toHaveLength(1);
+    expect(await marketplace.listPayouts()).toHaveLength(0);
+    expect(await marketplace.listPayoutLines()).toHaveLength(0);
+    expect(await marketplace.getLedger()).toEqual(ledgerBefore);
+  });
+
+  it("预览后没有变化：带指纹的 runPayout 照常建批，金额与预览的合计、每人金额一致（#3531）", async () => {
+    const { marketplace, repo } = await setup();
+    await bankedWorker(repo, "w1");
+    await bankedWorker(repo, "w2");
+    await acceptedJob(marketplace, "r1", "w1");
+    await acceptedJob(marketplace, "r2", "w2");
+    // w1 欠 8_000：扣 min(8_000, floor(10_000 / 2)) = 5_000，实付 5_000
+    await oweRecovery(repo, "w1", 8_000);
+    const preview = await marketplace.previewPayout();
+
+    const payout = await marketplace.runPayout("op-1", {
+      fingerprint: preview.fingerprint,
+    });
+
+    const lines = (await marketplace.getPayoutBatch(payout.id))!.lines;
+    expect(lines.map((line) => [line.workerId, line.amount, line.recovered])).toEqual(
+      preview.lines.map((line) => [line.workerId, line.amount, line.recovered]),
+    );
+    expect(lines.reduce((sum, line) => sum + line.amount, 0)).toBe(
+      preview.lines.reduce((sum, line) => sum + line.amount, 0),
+    );
+    // 不带指纹的调用照旧（判空在先：应付已清零，报 NothingToPayError）
+    await expect(marketplace.runPayout("op-1")).rejects.toBeInstanceOf(
+      NothingToPayError,
+    );
+  });
+
+  it("预览后整批已被另一位 finance 打完：带旧指纹的 runPayout 仍抛 NothingToPayError，不再建第二批（#3531）", async () => {
+    const { marketplace, repo } = await setup();
+    await bankedWorker(repo, "w1");
+    await acceptedJob(marketplace, "r1", "w1");
+    const preview = await marketplace.previewPayout();
+    await marketplace.runPayout("op-1");
+
+    await expect(
+      marketplace.runPayout("op-2", { fingerprint: preview.fingerprint }),
+    ).rejects.toBeInstanceOf(NothingToPayError);
+
+    expect(await marketplace.listPayouts()).toHaveLength(1);
+  });
+
   it("有 Recovery 时 planPayout 的实付合计与 Worker 数 = runPayout 写出的批次合计与行数（#375 人工决定 2）", async () => {
     const { marketplace, repo } = await setup();
     await bankedWorker(repo, "w1");
@@ -19824,6 +19900,7 @@ describe("advanceToNow / runPayout", () => {
     expect(preview).toEqual({
       lines: [{ workerId: "w1", payable: 10_000, recovered: 5_000, amount: 5_000, entryCount: 1 }],
       missingBankAccount: ["w2"],
+      fingerprint: expect.any(String),
     });
     // 只读：账本、批次都不变
     expect(await marketplace.getLedger()).toEqual(ledgerBefore);
@@ -19840,7 +19917,11 @@ describe("advanceToNow / runPayout", () => {
     const { marketplace, repo } = await setup();
     await bankedWorker(repo, "w1");
 
-    expect(await marketplace.previewPayout()).toEqual({ lines: [], missingBankAccount: [] });
+    expect(await marketplace.previewPayout()).toEqual({
+      lines: [],
+      missingBankAccount: [],
+      fingerprint: expect.any(String),
+    });
   });
 
   it("previewPayout 不走解密入口：listWorkerBankAccountsForPayout 调用 0 次，只读普通的 listWorkerBankAccounts", async () => {
@@ -19858,6 +19939,7 @@ describe("advanceToNow / runPayout", () => {
     expect(preview).toEqual({
       lines: [{ workerId: "w1", payable: 10_000, recovered: 0, amount: 10_000, entryCount: 1 }],
       missingBankAccount: ["w2"],
+      fingerprint: expect.any(String),
     });
     // 预览只看有没有账户、不读账号，按最小权限不解密（ADR 0015）
     expect(forPayout).toHaveBeenCalledTimes(0);
