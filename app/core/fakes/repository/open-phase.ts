@@ -10,8 +10,10 @@ import {
   type RequesterMark,
   type RequesterMarkKind,
 } from "../../ports/open-phase";
+import type { Job, OpenJobCandidate } from "../../ports/job";
 import { isPlausibleUserId } from "../../ids";
 import { InMemoryOtpStore } from "./otp";
+import { copyJob } from "./job";
 
 /** 存取都复制 Date，调用方改手里的 Date 不动存储（写法同 copyOtpChallenge）。 */
 function copyJobOpenPhase(phase: JobOpenPhase): JobOpenPhase {
@@ -108,9 +110,92 @@ export class InMemoryOpenPhaseStore
     return phases;
   }
 
+  /**
+   * browseOpenJobs 的内存版（#3360，#3299）。放在开放阶段层而不是
+   * job.ts：候选与本页完整行要读 jobs，仍生效阶段要读 jobOpenPhases，
+   * 而 JobStore 在继承链上是这个类的祖先，拿不到子类的阶段数据；
+   * 子类读祖先的 jobs 才顺（写法同 assignment.ts 的 this.jobs）。
+   * 内存里没有事务，过滤天然是同一份状态；仍生效阶段与
+   * listActiveOpenJobPhases 共用 activeOpenJobPhases。
+   */
+  async browseOpenJobs<R>(
+    categoryIds: readonly string[],
+    now: Date,
+    pick: (input: {
+      candidates: OpenJobCandidate[];
+      activePhases: ReadonlyMap<string, JobOpenPhase>;
+    }) => { pageIds: readonly string[]; result: R },
+  ): Promise<{ result: R; pageJobs: Job[] }> {
+    // categoryIds 为空时一张候选都不会有：不读任何聚合，直接同步走
+    // pick（口径同 PG 的不查库，#3360）。
+    if (categoryIds.length === 0) {
+      const { result } = pick({ candidates: [], activePhases: new Map() });
+      return { result, pageJobs: [] };
+    }
+    const wanted = new Set(categoryIds);
+    // Map 保留插入顺序，顺序自然与 seq 一致（对齐 PG 按 seq 排）。
+    // 候选只放窄列：可选字段缺键时不写键（同 jobFromRow 的 NULL 口径），
+    // timeWindow / 数组都是副本，改返回值不动存储。
+    const candidates: OpenJobCandidate[] = [];
+    for (const job of this.jobs.values()) {
+      const categoryId = job.category?.categoryId;
+      if (
+        job.status !== "open" ||
+        categoryId === undefined ||
+        !wanted.has(categoryId)
+      ) {
+        continue;
+      }
+      const candidate: OpenJobCandidate = {
+        id: job.id,
+        requesterId: job.requesterId,
+        timeWindow: {
+          start: new Date(job.timeWindow.start),
+          end: new Date(job.timeWindow.end),
+        },
+      };
+      if (job.addressSuburb !== undefined) {
+        candidate.addressSuburb = job.addressSuburb;
+      }
+      if (job.addressCity !== undefined) {
+        candidate.addressCity = job.addressCity;
+      }
+      if (job.dropoffSuburb !== undefined) {
+        candidate.dropoffSuburb = job.dropoffSuburb;
+      }
+      if (job.dropoffCity !== undefined) {
+        candidate.dropoffCity = job.dropoffCity;
+      }
+      if (job.category !== undefined) {
+        candidate.category = { categoryId: job.category.categoryId };
+      }
+      if (job.requiredEquipment !== undefined) {
+        candidate.requiredEquipment = [...job.requiredEquipment];
+      }
+      if (job.requiredCredentials !== undefined) {
+        candidate.requiredCredentials = [...job.requiredCredentials];
+      }
+      candidates.push(candidate);
+    }
+    const activePhases = this.activeOpenJobPhases(now);
+    const { pageIds, result } = pick({ candidates, activePhases });
+    // 完整行按 pick 给的顺序取回；快照后消失的 id 跳过（同 PG 的
+    // byId.get(id) ?? []，fake 里不会发生）。
+    const pageJobs = pageIds.flatMap((id) => {
+      const job = this.jobs.get(id);
+      return job === undefined ? [] : [copyJob(job)];
+    });
+    return { result, pageJobs };
+  }
+
   async listActiveOpenJobPhases(
     now: Date,
   ): Promise<Map<string, JobOpenPhase>> {
+    return this.activeOpenJobPhases(now);
+  }
+
+  /** listActiveOpenJobPhases 的同步本体，browseOpenJobs 复用（#3360）。 */
+  private activeOpenJobPhases(now: Date): Map<string, JobOpenPhase> {
     // 只留仍生效的（#3299）：Job 不是 open（含记录已不在 jobs 里）或
     // 专属期与 Priority Window 都已过的阶段不进结果——判定上等价于
     // 没有阶段记录（openPhaseAccess 对 undefined 判 open）。含端点口径
