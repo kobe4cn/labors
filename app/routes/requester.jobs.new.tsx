@@ -1054,20 +1054,36 @@ export default function RequesterNewJobPage() {
   // 样子）由 preHydrationValue 从本页表单读回、只存起来；state 仍用
   // fieldValue 渲染，水合完成后在 layout effect 里（绘制前，不闪）再写进
   // state。服务端渲染、客户端导航进来（其他页面也有 name="price"）等情况
-  // preHydrationValue 回落 fieldValue，effect 里写回的就是原值。date /
-  // start 等其他受控字段有同样的问题，不在本票范围。
+  // preHydrationValue 回落 fieldValue，effect 里写回的就是原值。#3553 起
+  // 本页全部受控字段都接上了读回：price、categoryId、date、start、
+  // onBehalfOf（publishAs）与取货 / 送达各四个地址字段；end 是非受控的
+  // defaultValue，水合不会改它，不在其中。地址组整包传给
+  // useAddressAutocomplete，写回在 hook 里做（见该文件）。
   const [preHydration] = useState(() => {
     const form: HTMLFormElement | null =
       typeof document === "undefined"
         ? null
         : document.querySelector('form[data-form="post-job"]');
+    const field = (name: string, fallback: string): string =>
+      preHydrationValue(form, name, fallback);
     return {
-      price: preHydrationValue(form, "price", fieldValue("price")),
-      categoryId: preHydrationValue(
-        form,
-        "categoryId",
-        fieldValue("categoryId"),
-      ),
+      price: field("price", fieldValue("price")),
+      categoryId: field("categoryId", fieldValue("categoryId")),
+      date: field("date", fieldValue("date", defaults.date)),
+      start: field("start", fieldValue("start", defaults.start)),
+      onBehalfOf: field("onBehalfOf", fieldValue("onBehalfOf")),
+      pickupAddress: {
+        street: field("addressStreet", fieldValue("addressStreet")),
+        suburb: field("addressSuburb", fieldValue("addressSuburb")),
+        city: field("addressCity", fieldValue("addressCity")),
+        postcode: field("addressPostcode", fieldValue("addressPostcode")),
+      },
+      dropoffAddress: {
+        street: field("dropoffStreet", fieldValue("dropoffStreet")),
+        suburb: field("dropoffSuburb", fieldValue("dropoffSuburb")),
+        city: field("dropoffCity", fieldValue("dropoffCity")),
+        postcode: field("dropoffPostcode", fieldValue("dropoffPostcode")),
+      },
     };
   });
   const [price, setPrice] = useState(fieldValue("price"));
@@ -1075,11 +1091,6 @@ export default function RequesterNewJobPage() {
   // 价格框是否失焦过（初值 / 400 回填都算未失焦，中间态不闪错）。
   const [priceTouched, setPriceTouched] = useState(false);
   const [categoryId, setCategoryId] = useState(fieldValue("categoryId"));
-  // 只在挂载时补一次：之后的输入、400 回填各自更新 state。
-  useLayoutEffect(() => {
-    setPrice(preHydration.price);
-    setCategoryId(preHydration.categoryId);
-  }, [preHydration]);
   // 发布名义（#1434）：同 Category 一样存 state，400 回填后保持用户选的
   // 那项；初值走 fieldValue（edit 返回修改带回原选择）。loader 每次进页
   // 都下发完整列表，不记上次的选择（#1128 的代拍板）。
@@ -1139,6 +1150,7 @@ export default function RequesterNewJobPage() {
     // 用户改了任一取货地址列（或选中候选）就记一笔（#2424）：整组展开、
     // 清掉取货地址上的错误，见 markChanged / clearFieldErrors。
     onEdit: () => markChanged("addressStreet"),
+    preHydration: preHydration.pickupAddress,
   });
   const dropoffAddress = useAddressAutocomplete({
     initial: {
@@ -1151,7 +1163,18 @@ export default function RequesterNewJobPage() {
     clearsLookupId: { street: true, suburb: true, city: true, postcode: true },
     // 同取货组：改动记 street 一笔，清错时展开成送达四列（#2424）。
     onEdit: () => markChanged("dropoffStreet"),
+    preHydration: preHydration.dropoffAddress,
   });
+  // 只在挂载时补一次（#3507，#3553 扩到全部受控字段）：之后的输入、400
+  // 回填各自更新 state。放在全部相关 state 声明之后，一次写回五个；
+  // 地址两组的写回在 useAddressAutocomplete 里。
+  useLayoutEffect(() => {
+    setPrice(preHydration.price);
+    setCategoryId(preHydration.categoryId);
+    setDate(preHydration.date);
+    setStart(preHydration.start);
+    setPublishAs(preHydration.onBehalfOf);
+  }, [preHydration]);
   // 送货类（#598，#12 的决定 1）：Category 受控值是 delivery 时才渲染
   // 送货字段组（条件渲染，不用 CSS 隐藏——改选别的 Category 后请求体里
   // 不能再带这些字段）。判断不 trim，与 parsePublishForm / Core 同一口径。
