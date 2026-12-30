@@ -1756,7 +1756,7 @@ describe("/operator/jobs/:jobId loader：放弃事件的 Variation 退款（#305
     expect(abandons[0]!.detail).toBe(
       "24+ hours before the time window · Variation amount refund NZ$10.00" +
         " · Variation Service Fee refund NZ$0.50" +
-        " · Variation payment fee refund NZ$0.10 · Total refund NZ$10.60",
+        " · Variation Payment Fee refund NZ$0.10 · Total refund NZ$10.60",
     );
     // worker-2：支付手续费没写分录，detail 不含 payment fee 段
     //（金额 2_000/100 分，合计只算两项 2_100 分）。

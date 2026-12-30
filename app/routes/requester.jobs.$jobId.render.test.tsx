@@ -5566,7 +5566,7 @@ describe("/requester/jobs/:jobId 渲染：Variation 退款卡（#3049，en）", 
       "Variation Service Fee",
       "Refund processing",
       "NZ$1.50",
-      "Variation payment fee",
+      "Variation Payment Fee",
       "Refund processing",
       "NZ$1.15",
       "Refund total",
@@ -5613,7 +5613,7 @@ describe("/requester/jobs/:jobId 渲染：Variation 退款卡（#3049，en）", 
     });
 
     const card = variationRefundCardOf(html);
-    expect(card).not.toContain("Variation payment fee");
+    expect(card).not.toContain("Variation Payment Fee");
     expect(rowTexts(card)).toEqual([
       "1 Jan 2027, 9:00 am",
       "Variation amount",
@@ -5666,7 +5666,7 @@ describe("/requester/jobs/:jobId 渲染：Variation 退款卡（#3049，en）", 
       "Variation Service Fee",
       "Refunded",
       "NZ$1.50",
-      "Variation payment fee",
+      "Variation Payment Fee",
       "Refunded",
       "NZ$1.15",
       "Refund total",

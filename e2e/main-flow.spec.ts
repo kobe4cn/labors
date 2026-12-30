@@ -15462,7 +15462,7 @@ test.describe.serial("主链路", () => {
     for (const [label, amount] of [
       ["Variation amount", "NZ$30.00"],
       ["Variation Service Fee", "NZ$1.50"],
-      ["Variation payment fee", "NZ$1.15"],
+      ["Variation Payment Fee", "NZ$1.15"],
     ] as const) {
       await expect(cardRow(label)).toContainText("Refund processing");
       await expect(cardRow(label)).toContainText(amount);
@@ -15475,7 +15475,7 @@ test.describe.serial("主链路", () => {
     for (const [label, amount] of [
       ["Variation amount", "NZ$30.00"],
       ["Variation Service Fee", "NZ$1.50"],
-      ["Variation payment fee", "NZ$1.15"],
+      ["Variation Payment Fee", "NZ$1.15"],
     ] as const) {
       await expect(cardRow(label)).toContainText("Refunded");
       await expect(cardRow(label)).not.toContainText("Refund processing");
