@@ -3030,7 +3030,9 @@ test.describe.serial("主链路", () => {
   test("发布页：确认步骤后 Organization 授权被撤销，返回修改时提示名义不可用且不切回个人（#2007）", async () => {
     const page = requesterPage!;
     const org = await seedE2eOrganization("E2E Revoked Org Ltd");
-    await page.goto("/requester/jobs/new");
+    // networkidle 同 3018、3036：进发布页先等稳定（水合改完受控
+    // select）再切语言（#3570）。
+    await page.goto("/requester/jobs/new", { waitUntil: "networkidle" });
     await switchLang(page, "zh-CN", "/requester/jobs/new");
     try {
       await page.goto("/requester/jobs/new", { waitUntil: "networkidle" });
