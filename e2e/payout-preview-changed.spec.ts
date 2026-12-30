@@ -144,6 +144,9 @@ async function payoutChangedCycle(
   const confirmIn = (scope: ReturnType<Page["getByRole"]>) =>
     scope.getByRole("button", { name: /^(Confirm payout|确认打款) NZ\$/ });
   await expect(confirmIn(dialog)).toBeVisible();
+  // 确认按钮上的实付合计（= 随后批次合计）：统计卡是应付口径，别的 spec
+  // 留下的 Recovery 会让两者不等，第 3 步的新合计按它相对比较。
+  const beforePayout = nzdCents(await confirmIn(dialog).innerText());
 
   // ── 第 2 步：弹窗开着时账本再入账一笔应付（收款 Worker 有银行账户，
   // 会改变入批计划）→ 确认提交的是旧预览的指纹，锁内核对不一致。
@@ -158,7 +161,8 @@ async function payoutChangedCycle(
 
   const post = page.waitForRequest(
     (request) =>
-      request.method() === "POST" && request.url().includes("/operator/payouts"),
+      request.method() === "POST" &&
+      request.url().includes("/operator/payouts"),
   );
   await confirmIn(dialog).click();
   const confirmRequest = await post;
@@ -201,13 +205,13 @@ async function payoutChangedCycle(
   const confirmAgain = confirmIn(dialog2);
   // 确认按钮文本 = 前缀 + 新合计的 NZ$ 文本（money.ts 全语言 NZ$ 前缀、
   // en-NZ/zh-CN 的千分位一致），断言「NZ$ + 新金额」出现。
-  const newTotal = ((beforeTotal + extraCents) / 100).toLocaleString("en-NZ", {
-    minimumFractionDigits: 2,
-  });
-  await expect(confirmAgain).toHaveText(new RegExp(`NZ\\$${newTotal}`));
+  await expect
+    .poll(async () => nzdCents(await confirmAgain.innerText()))
+    .toBe(beforePayout + extraCents);
   const retry = page.waitForRequest(
     (request) =>
-      request.method() === "POST" && request.url().includes("/operator/payouts"),
+      request.method() === "POST" &&
+      request.url().includes("/operator/payouts"),
   );
   await confirmAgain.click();
   const retryRequest = await retry;
@@ -218,4 +222,21 @@ async function payoutChangedCycle(
   await expect
     .poll(async () => (await repo.listPayouts()).length)
     .toBe(payoutsBefore.length + 1);
+  // 新批次照新合计执行：批次各行金额之和 = 刷新后确认框的合计。
+  const created = (await repo.listPayouts()).find(
+    (payout) => !payoutsBefore.some((old) => old.id === payout.id),
+  );
+  const createdLines = (await repo.listPayoutLines()).filter(
+    (line) => line.payoutId === created!.id,
+  );
+  expect(createdLines.reduce((sum, line) => sum + line.amount, 0)).toBe(
+    beforePayout + extraCents,
+  );
+}
+
+/** 「NZ$1,234.56」→ 整数分。 */
+function nzdCents(text: string): number {
+  const match = text.match(/NZ\$([\d,]+\.\d{2})/);
+  expect(match, `应有 NZ$ 金额：${text}`).not.toBeNull();
+  return Math.round(Number(match![1]!.replace(/,/g, "")) * 100);
 }
