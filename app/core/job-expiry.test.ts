@@ -9,6 +9,7 @@ import { balances } from "./ledger";
 import { jobExpiryRule } from "./job-expiry";
 import type { PublishJobInput } from "./marketplace";
 import { createMarketplace } from "./marketplace";
+import { countingProxy } from "../test/counting-proxy";
 import {
   FakeClock,
   FakeNotifier,
@@ -31,9 +32,13 @@ function assert(condition: boolean): asserts condition {
   }
 }
 
-async function setup(options?: { zeroPaymentFee?: boolean }) {
+async function setup(options?: {
+  zeroPaymentFee?: boolean;
+  /** 传入计数代理（app/test/counting-proxy.ts）包好的 repo，供窄读用例断言查库方式。 */
+  repo?: InMemoryRepository;
+}) {
   const clock = new FakeClock(NOW);
-  const repo = new InMemoryRepository();
+  const repo = options?.repo ?? new InMemoryRepository();
   // 过期规则与 marketplace 共用同一个通知出口：断言直接看它（#3313）
   const notifier = new FakeNotifier();
   if (options?.zeroPaymentFee !== false) {
@@ -106,6 +111,63 @@ describe("jobExpiryRule（advanceToNow 注入 dueRules）", () => {
     expect(after.get(`SECURED:${job.id}`)).toBe(0);
     expect(after.get("FEE")).toBe(0);
     expect(after.get("REQUESTER:r1")).toBe(0);
+  });
+
+  it("窄读（#3577）：只按本轮到期 Job 的 id 批量读分录，整表读 0 次；别的 Job 的分录在场时退款金额逐项不变", async () => {
+    const repo = new InMemoryRepository();
+    // spy 挂在原 repo 上，proxy 透传到它：countingProxy 只计数不带参数
+    const forJobsSpy = vi.spyOn(repo, "listLedgerEntriesForJobs");
+    const counted = countingProxy(repo);
+    const { clock, marketplace } = await setup({ repo: counted.proxy });
+    const job = await marketplace.publishJob(publishInput("r1"));
+    // 另一张不到期的 Job（Time Window 更晚）也带分录：规则不该把它读进快照
+    const laterJob = await marketplace.publishJob({
+      ...publishInput("r2"),
+      title: "Not due yet",
+      timeWindow: {
+        start: new Date("2026-12-19T08:00:00.000Z"),
+        end: new Date("2026-12-19T12:00:00.000Z"),
+      },
+    });
+    await repo.appendLedgerEntry({
+      at: NOW,
+      from: "REQUESTER:r2",
+      to: `SECURED:${laterJob.id}`,
+      amount: 777,
+      jobId: laterJob.id,
+      memo: "Secured Amount",
+    });
+
+    clock.set(START);
+    counted.reset();
+    await marketplace.advanceToNow();
+
+    expect((await marketplace.getJob(job.id))?.status).toBe("expired");
+    // 整表读 0 次；按单批量读恰好 1 次、只带本轮到期 Job 的 id
+    expect(counted.calls.listLedgerEntries).toBeUndefined();
+    expect(forJobsSpy).toHaveBeenCalledTimes(1);
+    expect(forJobsSpy.mock.calls[0]![0]).toEqual([job.id]);
+    // 退款分录与首条用例逐项相等（publish 两笔 + laterJob 两笔 + noise 一笔之后是 [5][6]）
+    const entries = await marketplace.getLedger();
+    expect(entries).toHaveLength(7);
+    expect(entries[5]).toMatchObject({
+      at: START,
+      from: `SECURED:${job.id}`,
+      to: "REQUESTER:r1",
+      amount: 10_000,
+      jobId: job.id,
+      memo: "Refund Secured Amount",
+    });
+    expect(entries[6]).toMatchObject({
+      at: START,
+      from: "FEE",
+      to: "REQUESTER:r1",
+      amount: 500,
+      jobId: job.id,
+      memo: "Refund Service Fee",
+    });
+    // 不到期的 Job 原样：仍 open，只付过自己的分录，没被这轮推进碰
+    expect((await marketplace.getJob(laterJob.id))?.status).toBe("open");
   });
 
   it("初始费率（270/30）的 Job 过期：退 Service Fee 时一并退支付手续费，多一笔 Refund Payment Fee（#2967，ADR 0033 §6）", async () => {
