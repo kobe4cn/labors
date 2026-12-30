@@ -89,8 +89,10 @@ type FormIntent = (typeof FORM_INTENTS)[number];
  * blocked 是同一 Assignment 上另一张进行中的 Claim 挡住了另派（#1698，与
  * conflict 一样是 409，但提示是「处理完才能另派」）；invalid_intent 是拼
  * 不出合法表单的请求。成功是 302。fee 错误可以带 remainingCents：超累计
- * 上限时 core 在 GuaranteeAmountError 上带出的剩余 Guarantee 额度（#3447，
- * 可以取 0），页面用它填带具体金额的超额文案。
+ * 上限（含超单 Job 上限——#3448 起 core 金额校验的上限放开到最大安全
+ * 整数，超上限同样走 store 的累计超额分支）时 core 在
+ * GuaranteeAmountError 上带出的剩余 Guarantee 额度（#3447，可以取 0），
+ * 页面用它填带具体金额的超额文案。
  */
 type FormError =
   | "workerId"
@@ -429,8 +431,9 @@ export async function action({ request, params }: Route.ActionArgs) {
     } catch (error) {
       // 超累计上限（#3447）：core 在 GuaranteeAmountError 上带出剩余额度
       //（可以取 0，判断用 !== undefined 不用真值），一并下发给页面填进
-      // 返修费的带金额超额文案；超单 Job 上限等其余金额错误没有
-      // remainingCents，走下面 commandErrorOf 仍是通用文案。取消分支的
+      // 返修费的带金额超额文案；超单 Job 上限也走 store 累计分支、带
+      // 剩余额度（#3448），只有格式错误和非正数没有 remainingCents（仍在
+      // core 快速拒绝），走下面 commandErrorOf 仍是通用文案。取消分支的
       // commandErrorOf 不改——取消不带金额。按 error.name 分流，不用
       // instanceof（路由测试 resetModules 后是另一个类）。
       if (error instanceof Error && error.name === "GuaranteeAmountError") {
@@ -533,8 +536,9 @@ function workerIdErrorOf(
 /**
  * 返修费字段的错误文案（#3447）：超累计上限时 action 带出剩余额度，用
  * 带具体金额的 feeOverCap 文案（{amount} 由 split/join 填，t() 不支持
- * 插值，写法同 Dispute 页的 amountErrorText）；其余金额错误（超单 Job
- * 上限等，没有 remainingCents）沿用通用 fee 文案。其余错误键不出这一格。
+ * 插值，写法同 Dispute 页的 amountErrorText）；其余金额错误（格式错误
+ * 和非正数，没有 remainingCents，#3448）沿用通用 fee 文案。其余错误键
+ * 不出这一格。
  */
 function feeErrorOf(
   lang: "en" | "zh-CN",
