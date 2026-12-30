@@ -98,6 +98,12 @@ export default {
     "This Worker is currently banned and cannot be assigned.",
   "operator.warranty.form.error.fee":
     "Enter a repair fee above NZ$0 that is no more than what is still available for this Job.",
+  // Assign rejected because the fee exceeds the Job's remaining Guarantee
+  // allowance (#3447): {amount} is the remaining allowance from the store's
+  // over-cap branch, filled by code with split/join — t() has no
+  // interpolation. Same wording family as dispute.verdict.form.error.amountOverCap.
+  "operator.warranty.form.error.feeOverCap":
+    "The repair fee exceeds the remaining Guarantee allowance of {amount} for this job. Enter a smaller fee and submit again.",
   "operator.warranty.form.error.conflict":
     "This claim has changed since you opened the page. Refresh it to see the current state.",
   // Another claim on the same assignment is still in progress (#1698): shown

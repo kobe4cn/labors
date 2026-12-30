@@ -337,6 +337,29 @@ test("场景：加价补付到账后 Grab 前取消，退款卡三行之和 = �
       totalOf(operatorPage, "Refund awaiting dispatch"),
     ).toHaveText(nzd(refundSum));
     await expect(totalOf(operatorPage, "Collected")).toHaveText(nzd(paidTotal));
+    // 价格补付三行（#3499）：首付三行仍是原类型，补付三行标成
+    // Top-up · …。九行按时间正序：首付 → 补付 → 取消退款；先断言行数
+    // 再按类型列（第 2 格）精确断言（Playwright 文案区分大小写）。
+    const ledgerRows = operatorPage.getByRole("table").locator("tbody tr");
+    await expect(ledgerRows).toHaveCount(9);
+    await expect(ledgerRows.nth(0).locator("td").nth(1)).toHaveText(
+      "Secured Amount",
+    );
+    await expect(ledgerRows.nth(1).locator("td").nth(1)).toHaveText(
+      "Service Fee",
+    );
+    await expect(ledgerRows.nth(2).locator("td").nth(1)).toHaveText(
+      "Payment Fee",
+    );
+    await expect(ledgerRows.nth(3).locator("td").nth(1)).toHaveText(
+      "Top-up · Job Price",
+    );
+    await expect(ledgerRows.nth(4).locator("td").nth(1)).toHaveText(
+      "Top-up · Service Fee",
+    );
+    await expect(ledgerRows.nth(5).locator("td").nth(1)).toHaveText(
+      "Top-up · Payment Fee",
+    );
   } finally {
     await operatorContext.close();
     await requesterContext.close();

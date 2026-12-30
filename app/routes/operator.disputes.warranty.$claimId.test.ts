@@ -1271,6 +1271,11 @@ describe("/operator/disputes/warranty/:claimId action：提交裁决", () => {
     expect(response).toMatchObject({
       data: { error: "amount", remainingCents: 9_000 },
     });
+    // 回显上次提交所选的种类与已填金额（#2137，#3447 补断言）：裁决不
+    // 落库，但表单要保住运营已选的「退款」与 90.01。
+    expect(response).toMatchObject({
+      data: { echo: { kind: "refund", amount: "90.01" } },
+    });
     // 裁决未落库：Dispute 还没有提交人、种类与金额
     const record = await disputeOf(claimId);
     expect(record?.submittedAt).toBeUndefined();

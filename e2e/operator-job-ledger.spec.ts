@@ -387,8 +387,8 @@ test.describe.serial("工单资金流水页（#2822）", () => {
       ).toBeVisible();
       const rows = table.locator("tbody tr");
       await expect(rows).toHaveCount(4);
-      await expect(rows.nth(0)).toContainText("Secured amount");
-      await expect(rows.nth(1)).toContainText("Service fee");
+      await expect(rows.nth(0)).toContainText("Secured Amount");
+      await expect(rows.nth(1)).toContainText("Service Fee");
       await expect(rows.nth(2)).toContainText("Payment Fee");
       await expect(rows.nth(3)).toContainText("Acceptance");
       // 类型列本身（第 2 格）是「Payment Fee」、金额 NZ$3.70：资金方向列
@@ -482,7 +482,7 @@ test.describe.serial("工单资金流水页（#2822）", () => {
         ),
       ).toBe(12_000 + 600 + 370);
       await expect(cancelledTotalsCard).not.toContainText(
-        "Platform service fee",
+        "Platform Service Fee",
       );
       await expect(cancelledTotalsCard).not.toContainText("Payment Fee");
 
@@ -741,10 +741,10 @@ test.describe.serial("工单资金流水页（#2822）", () => {
         .filter({ hasText: "→ Requester" });
       await expect(refundRows).toHaveCount(3);
       await expect(refundRows.nth(0).locator("td").nth(1)).toHaveText(
-        "Refund · Job price",
+        "Refund · Job Price",
       );
       await expect(refundRows.nth(1).locator("td").nth(1)).toHaveText(
-        "Refund · Service fee",
+        "Refund · Service Fee",
       );
       await expect(refundRows.nth(2).locator("td").nth(1)).toHaveText(
         "Refund · Payment Fee",
@@ -783,7 +783,7 @@ test.describe.serial("工单资金流水页（#2822）", () => {
         await totalsRowCents(totalsCard, "Refund shortfall"),
       ).toBe(100);
       await expect(totalsCard).not.toContainText("Refund awaiting dispatch");
-      await expect(totalsCard).not.toContainText("Platform service fee");
+      await expect(totalsCard).not.toContainText("Platform Service Fee");
       await expect(totalsCard).not.toContainText("Payment Fee");
 
       // zh：差额行「未自动退回」、三条备注「退款 · 工单价格 / 服务费 /

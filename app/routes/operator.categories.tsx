@@ -2,7 +2,10 @@
 // sortOrder 列出全部 Category（含停用），名称随界面语言、金额走
 // formatNzd、费率拼接走 formatServiceFeeRate。跟随全局的 Category 显示
 // 全局当前生效的 Service Fee（#3028，读取时解析，不缓存——Web 多实例
-// 约定），库里的 serviceFeeRate 只是单独设置时的回填值。支付手续费列
+// 约定），库里的 serviceFeeRate 只是单独设置时的回填值。「不收」
+//（#3480，#3426 方案 A：单独设置 0/0 不带跟随标记）的服务费列显示
+// 「不收」，不显示 0% + NZ$0.00；跟随全局且全局本身 0/0 的仍按跟随全局
+// 显示。支付手续费列
 //（#3046）同理按实际生效值下发：effectivePaymentFeeRateOf 解析三种覆盖
 // 模式——跟随全局套「跟随全局（当前 …）」，off 显示不收，custom 显示
 // 自己的费率；库里 payment_fee_* 列只是 custom 模式的回填值。本页不导出
@@ -38,6 +41,10 @@ type CategoryRow = {
   serviceFee: string;
   /** 跟随全局标记：渲染处在显示上加上「跟随全局（当前 …）」。 */
   feeFollowsGlobal: boolean;
+  /** 「不收」（#3480，#3426 方案 A）：单独设置（不带跟随标记）且费率
+   * 0/0 的行，服务费列显示「不收」而不是 0% + NZ$0.00。跟随全局的不算
+   * （全局本身 0/0 时仍按跟随全局显示）。 */
+  serviceFeeOff: boolean;
   /** 实际生效的支付手续费（#3046）：跟随全局时取全局当前生效值，custom
    * 取自己的费率，off 恒为 0/0（不读库里的费率列）。 */
   paymentFee: string;
@@ -72,6 +79,13 @@ export async function loader({ request }: Route.LoaderArgs) {
       lang,
     ),
     feeFollowsGlobal: category.feeFollowsGlobal === true,
+    // 「不收」判断（#3480）：与 effectiveServiceFeeRateOf 的「没有键 =
+    // 单独设置」口径一致——只有单独设置且 0/0 才是「不收」；跟随全局的
+    // 即使全局本身 0/0 也不算（仍按跟随全局显示）。
+    serviceFeeOff:
+      category.feeFollowsGlobal !== true &&
+      category.serviceFeeRate.bps === 0 &&
+      category.serviceFeeRate.fixed === 0,
     paymentFee: formatServiceFeeRate(
       effectivePaymentFeeRateOf(category, globalRates),
       lang,
@@ -173,6 +187,16 @@ export default function OperatorCategoriesPage() {
       header: t(lang, "operator.categories.column.serviceFee"),
       align: "right",
       render: (row) => {
+        // 「不收」（#3480）：单独设置 0/0 显示「不收」（照编辑页费率修改
+        // 记录同款文案键，不用支付手续费的 notCharged——后者是「平台承担」
+        // 的另一种说法）；计费不变（0/0 本来就是 0 元）。
+        if (row.serviceFeeOff) {
+          return (
+            <span className="whitespace-nowrap">
+              {t(lang, "operator.categoryEdit.feeMode.off")}
+            </span>
+          );
+        }
         // 跟随全局的显示短文案「Global · …」（#3383），整句放 title：
         // 全局当前生效值由 loader 下发，库里残留的列值不透出（#3028）。
         if (!row.feeFollowsGlobal) {

@@ -1099,10 +1099,16 @@ export class InMemoryJobStore extends InMemoryCategoryStore implements JobReposi
     // 同 PG 一个事务的语义：状态、付款记录先改，账本随后写，账本写入
     // 抛错（测试用 failNextLedgerAppend 注入）时三样一起回滚。全程
     // 同步，没有 await。
-    this.jobs.set(jobId, copyJob({ ...previous, status: "open" }));
+    // 同一事务里清空 hiddenAt 与 failureReason（#3342，PAY-008 / 017）：
+    // 解构剔掉两个键再写，读回不带键（契约用 not.toHaveProperty 断言）；
+    // 赋 undefined 会留下值为 undefined 的键，不算清空。
+    const { hiddenAt: _clearedHiddenAt, ...recoveredJob } = previous;
+    const { failureReason: _clearedFailureReason, ...recoveredPayment } =
+      previousPayment;
+    this.jobs.set(jobId, copyJob({ ...recoveredJob, status: "open" }));
     this.jobPayments.set(
       jobId,
-      copyJobPayment({ ...previousPayment, status: "succeeded" }),
+      copyJobPayment({ ...recoveredPayment, status: "succeeded" }),
     );
     const appended: LedgerEntry[] = [];
     try {
