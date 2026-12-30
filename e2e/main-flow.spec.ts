@@ -5380,6 +5380,143 @@ test.describe.serial("主链路", () => {
     await cancelE2eJob("requester-1", job.id);
   });
 
+  // #3558（PAY-019 后续）：Stripe webhook 判付款失败时按事件类型写原因码，
+  // 与超时对账共用 failureReasonForSettledIntent——payment_failed 写
+  // card_declined、canceled 写 payment_canceled；事件体里的 object.status
+  // 不参与。后到的事件、重放都不覆盖已有原因（含发布时写的
+  // requires_action），账本 0 行。e2e 没有支付网关：待付款单由
+  // saveJobAwaitingPayment 直接落库并补写 intent，事件用服务进程同一个
+  // STRIPE_WEBHOOK_SECRET 签名、从浏览器上下文 POST 到真实路由。两种到达
+  // 顺序（webhook / 对账先后）的 PG 测试在 app/db/postgres-repository.test.ts。
+  test("Stripe 失败 webhook：payment_failed 记 card_declined、canceled 记 payment_canceled，后到与重放不覆盖、账本不动（#3558）", async () => {
+    const page = requesterPage!;
+    const preset = PRESET_CATEGORIES.find((c) => c.id === "general-repair");
+    if (!preset) {
+      throw new Error("PRESET_CATEGORIES 里没有 general-repair");
+    }
+    const awaitingJob = async (label: string) => {
+      const start = new Date(Date.now() + 24 * 60 * 60 * 1000);
+      const job = await repo.saveJobAwaitingPayment(
+        {
+          requesterId: "requester-1",
+          title: `E2E webhook failure reason ${label}`,
+          description: { text: "Awaiting payment.", lang: "en" },
+          price: assertCents(12_000),
+          timeWindow: {
+            start,
+            end: new Date(start.getTime() + 2 * 60 * 60 * 1000),
+          },
+          status: "open",
+          publishedAt: new Date(),
+          category: snapshotOf(preset),
+        },
+        { price: assertCents(12_000), fee: assertCents(600) },
+      );
+      const intentId = `pi_e2e_3558_${label}_${Date.now()}`;
+      await repo.setJobPaymentIntent(job.id, intentId);
+      return { job, intentId };
+    };
+    let eventSeq = 0;
+    const postFailure = (type: string, jobId: string, intentId: string) => {
+      eventSeq += 1;
+      return postStripeWebhookEvent(page.request, {
+        id: `evt_e2e_3558_${Date.now()}_${eventSeq}`,
+        type,
+        object: {
+          id: intentId,
+          object: "payment_intent",
+          amount: 12_600,
+          currency: "nzd",
+          customer: "cus_e2e_3558",
+          // 事件体不可信：故意写成别的状态，原因码仍按事件类型推导。
+          status: "succeeded",
+          metadata: { jobId },
+        },
+      });
+    };
+    const reasonOf = async (jobId: string) =>
+      (await repo.getJobPayment(jobId))?.failureReason;
+    const ledgerRowsOf = async (jobId: string) =>
+      (await repo.listLedgerEntries()).filter((entry) => entry.jobId === jobId)
+        .length;
+
+    const canceled = await awaitingJob("canceled");
+    const declined = await awaitingJob("declined");
+    const presetReason = await awaitingJob("preset");
+    // 发布时已判失败、写了 requires_action 的单（相当于对账 / 发布先到）。
+    expect(
+      await repo.settleJobPayment(
+        presetReason.job.id,
+        "failed",
+        [],
+        "requires_action",
+      ),
+    ).toBe(true);
+
+    // 详情页先是「Awaiting payment」。
+    const heading = page.getByRole("heading", { level: 1 });
+    await page.goto(`/requester/jobs/${canceled.job.id}`);
+    await expect(heading).toContainText(canceled.job.title);
+    await expect(
+      heading.getByText("Awaiting payment", { exact: true }),
+    ).toBeVisible();
+
+    // webhook 先到：两种失败事件各写各的码，Job 转支付失败。
+    expect(
+      await postFailure(
+        "payment_intent.canceled",
+        canceled.job.id,
+        canceled.intentId,
+      ),
+    ).toBe(200);
+    expect(
+      await postFailure(
+        "payment_intent.payment_failed",
+        declined.job.id,
+        declined.intentId,
+      ),
+    ).toBe(200);
+    expect(await reasonOf(canceled.job.id)).toBe("payment_canceled");
+    expect(await reasonOf(declined.job.id)).toBe("card_declined");
+    expect((await repo.getJob(canceled.job.id))?.status).toBe("paymentFailed");
+    expect((await repo.getJob(declined.job.id))?.status).toBe("paymentFailed");
+
+    // 后到的另一类事件、同类重放、对已有 requires_action 的单发事件：都
+    // 200，原因码不变。
+    for (const [type, target] of [
+      ["payment_intent.payment_failed", canceled],
+      ["payment_intent.canceled", canceled],
+      ["payment_intent.canceled", declined],
+      ["payment_intent.canceled", presetReason],
+      ["payment_intent.payment_failed", presetReason],
+    ] as const) {
+      expect(await postFailure(type, target.job.id, target.intentId)).toBe(
+        200,
+      );
+    }
+    expect(await reasonOf(canceled.job.id)).toBe("payment_canceled");
+    expect(await reasonOf(declined.job.id)).toBe("card_declined");
+    expect(await reasonOf(presetReason.job.id)).toBe("requires_action");
+    for (const { job } of [canceled, declined, presetReason]) {
+      expect(await ledgerRowsOf(job.id)).toBe(0);
+    }
+
+    // 页面：同一张单刷新后是「Payment failed」，合计行标「未扣款」。
+    await page.goto(`/requester/jobs/${canceled.job.id}`);
+    await expect(
+      heading.getByText("Payment failed", { exact: true }),
+    ).toBeVisible();
+    await expect(page.getByText("Total (not charged)")).toBeVisible();
+
+    // 断言完删掉判失败发给 requester-1 的通知：后面的铃铛用例（#654 /
+    // #837）要求 requester-1 只有一条未读 jobGrabbed（同 #2130 的收尾）。
+    await pool.query(
+      `delete from notifications
+       where user_id = 'requester-1' and params->>'jobId' = any($1)`,
+      [[canceled.job.id, declined.job.id, presetReason.job.id]],
+    );
+  });
+
   // Stripe 退款事件（#2130，#1996 拆 5/6）：同上一条，用服务进程的
   // STRIPE_WEBHOOK_SECRET 签名，从浏览器上下文 POST 到真实的 webhook 路由。
   // 网关外（不带 ledgerEntryId）的 refund.created 计入已退金额，之后取消
