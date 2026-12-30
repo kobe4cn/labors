@@ -6574,6 +6574,30 @@ describe("/worker/assignments/:assignmentId 页面：内容翻译（#807）", ()
     );
   });
 
+  it("标题「Show original」summary 带 min-h-11 与 py-3（≥ 44px 触控，#3563）", async () => {
+    const { Page } = await loadAssignment();
+    const html = renderPage(Page, {
+      status: "grabbed",
+      lang: "en",
+      title: "花园整理",
+      translatedTitle: "Garden tidy-up",
+    });
+
+    // 按元素解析：grabbed 页只有标题这一个「Show original」summary。
+    const summaries = [
+      ...html.matchAll(/<summary\b([^>]*)>([\s\S]*?)<\/summary>/g),
+    ].map((m) => ({
+      classTokens:
+        /class="([^"]*)"/.exec(m[1]!)?.[1]!.split(/\s+/) ?? [],
+      text: m[2]!,
+    }));
+    const showOriginal = summaries.filter((s) => s.text === "Show original");
+    expect(showOriginal).toHaveLength(1);
+    expect(showOriginal[0]!.classTokens).toContain("min-h-11");
+    expect(showOriginal[0]!.classTokens).toContain("py-3");
+    expect(showOriginal[0]!.classTokens).not.toContain("list-none");
+  });
+
   it("标题没有译文：显示原标题，无标记、无「Show original」展开区", async () => {
     const { Page } = await loadAssignment();
     const html = renderPage(Page, {

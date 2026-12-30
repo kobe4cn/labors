@@ -2387,7 +2387,7 @@ export default function WorkerAssignmentPage() {
         <div className="flex flex-col gap-1">
           <MachineTranslatedMark lang={lang} />
           <details>
-            <summary className="cursor-pointer text-xs text-muted-foreground underline">
+            <summary className="min-h-11 cursor-pointer py-3 text-xs text-muted-foreground underline">
               {t(lang, "common.translation.showOriginal")}
             </summary>
             <p className="mt-1 whitespace-pre-line text-sm">{title}</p>
