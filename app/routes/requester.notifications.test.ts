@@ -40,10 +40,13 @@ import {
   workerRouteMarketplaceModule,
   workerRouteRepositoryModule,
   workerRouteState,
+  workerRouteTranslationModule,
 } from "../test/worker-routes";
+import { RecordingTranslator } from "../core/fakes/translation";
 
 vi.mock("../db/repository.server", () => workerRouteRepositoryModule());
 vi.mock("../core/marketplace.server", () => workerRouteMarketplaceModule());
+vi.mock("../translate/translator.server", () => workerRouteTranslationModule());
 
 beforeEach(() => {
   resetWorkerRouteState();
@@ -137,6 +140,32 @@ describe("/requester/notifications loader：角色门禁", () => {
     const caught = await catchThrown(() => loader(loaderArgs({ Cookie: cookie })));
 
     expect((caught as { init?: ResponseInit }).init?.status).toBe(403);
+  });
+
+  // #3536：Requester 通知页没有理由可翻，连批量翻译器都不该走到——
+  // 一页的通知照常下发，Translator 与译文缓存一次都不调。
+  it("通知页不调用翻译（Translator 0 次、缓存 getMany 0 次）", async () => {
+    const { loader, commitLogin, notifier } = await loadNotifications();
+    const translator = new RecordingTranslator();
+    workerRouteState.translation.translator = translator;
+    await seedWorkerRouteUsers(workerRouteState.repo!);
+    await publish(notifier, "requester-1", {
+      kind: "jobGrabbed",
+      jobId: "job-a",
+    });
+    await publish(notifier, "requester-1", {
+      kind: "evidenceSubmitted",
+      jobId: "job-b",
+      assignmentId: "asg-b",
+    });
+    const cookie = await commitLogin(new Request("http://x/"), "requester-1");
+
+    const data = (await loader(loaderArgs({ Cookie: cookie }))) as {
+      rows: unknown[];
+    };
+    expect(data.rows).toHaveLength(2);
+    expect(translator.calls).toHaveLength(0);
+    expect(workerRouteState.translation.cache!.getManyCalls).toBe(0);
   });
 
   it("Operator 登录：同样 403", async () => {

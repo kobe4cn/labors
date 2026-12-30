@@ -9,6 +9,11 @@
 // Credentials 列表并滚到被驳回的那张卡（URL 带 #cred-<id>，卡片在视口
 // 内）。
 //
+// 机器翻译（#3536）：en 界面的 Worker 看中文驳回理由的通知——预置了
+// 译文时正文插英文译文、条目下有「Machine translated」，「Show
+// original」展开区里是完整中文原文；不预置（上游桩 503）时正文是中文
+// 原文、没有标记与展开区。
+//
 // 截图（#2800 验收标准 3 + #3067）：Operator 表单桌面截图一张；Worker 的
 // credentials 页与通知页在 iPhone 15（393×852@DPR3）与 Pixel 8
 // （412×915@DPR2.625）各一张，挂成测试附件供 PR 的 Browser check 引用。
@@ -26,6 +31,7 @@
 // 后缀，断言按整串匹配不撞历史行。
 import { expect, test, type Browser, type BrowserContext, type Page, type TestInfo } from "@playwright/test";
 
+import { sourceHashOf } from "../app/core/translation";
 import { pool, rawRepo } from "./support/db";
 import { submitE2eCredential } from "./support/flow";
 import { pngSize } from "./support/job-map";
@@ -40,6 +46,12 @@ const OPERATOR_PHONE = "+64210002802";
 
 /** Operator 填的驳回理由（Worker 卡片按原文断言）。 */
 const REJECT_REASON = "照片模糊，请重拍证件页";
+
+/**
+ * REJECT_REASON 的英文机器译文（#3536）：预置进 content_translations
+ *（e2e 的翻译上游一律 503，不预置就回落原文）。
+ */
+const REJECT_REASON_EN = "The photo is blurry, please retake the document page";
 
 /** Operator 表单的桌面视口（验收标准 3：桌面截图检查 Operator 表单）。 */
 const DESKTOP = { width: 1280, height: 800 } as const;
@@ -354,6 +366,93 @@ test.describe.serial("Credential 驳回理由场景", () => {
       } finally {
         await context.close();
       }
+    }
+  });
+
+  test("驳回理由按 Worker 语言机器翻译：通知正文插译文并可查看原文，上游失败回落原文（#3536）", async ({
+    browser,
+  }, testInfo) => {
+    test.setTimeout(120_000);
+    // 依赖上一个用例留下的驳回通知（serial：理由是 REJECT_REASON）。预置
+    // 译文按 sourceHashOf 定位，用完在 finally 删掉（写法照
+    // worker-ban.spec.ts 的 Ban 理由翻译用例）。
+    const sourceHash = sourceHashOf({ text: REJECT_REASON, lang: "zh-CN" });
+    await pool.query(
+      `insert into content_translations (source_hash, target_lang, translated, created_at)
+       values ($1, 'en', $2, now())
+       on conflict (source_hash, target_lang) do update set translated = excluded.translated`,
+      [sourceHash, REJECT_REASON_EN],
+    );
+    const device = DEVICES[0];
+    const context = await browser.newContext({
+      viewport: device.viewport,
+      deviceScaleFactor: device.dpr,
+      storageState: workerState,
+    });
+    try {
+      const worker = await context.newPage();
+      await worker.goto("/worker/me");
+      forbidDirectNavigation(worker);
+      await worker
+        .getByRole("link", { name: /^Notifications( \(\d+ unread\))?$/ })
+        .click();
+      await expect(worker).toHaveURL(/\/worker\/notifications$/);
+
+      // 预置了译文：正文插英文译文（模板句号照旧），条目下有「Machine
+      // translated」；中文原文收在「Show original」里，收起时不可见。
+      const rejectNotice = worker
+        .getByRole("listitem")
+        .filter({ hasText: REJECT_REASON_EN });
+      await expect(rejectNotice).toHaveCount(1);
+      await expect(rejectNotice.getByRole("button")).toContainText(
+        `Your Credential was rejected: ${REJECT_REASON_EN}.`,
+      );
+      await expect(
+        rejectNotice.getByText("Machine translated", { exact: true }),
+      ).toBeVisible();
+      const original = rejectNotice.getByText(REJECT_REASON, { exact: true });
+      await expect(original).toBeHidden();
+      await takeShot(
+        testInfo,
+        `cred-3536-worker-${device.key}-notifications-translated.png`,
+        worker,
+        device.viewport,
+        { full: true, dpr: device.dpr },
+      );
+
+      // 展开「Show original」：完整中文原文可见。
+      await rejectNotice.getByText("Show original", { exact: true }).click();
+      await expect(original).toBeVisible();
+      await takeShot(
+        testInfo,
+        `cred-3536-worker-${device.key}-notifications-original.png`,
+        worker,
+        device.viewport,
+        { full: true, dpr: device.dpr },
+      );
+
+      // 删掉预置译文后刷新：上游桩 503，正文回落中文原文，没有标记与
+      // 展开区（上面断言过标记出现，这里的否定断言不是空过）。
+      await pool.query(
+        `delete from content_translations where source_hash = $1 and target_lang = 'en'`,
+        [sourceHash],
+      );
+      const reloaded = await worker.reload();
+      expect(reloaded?.status()).toBe(200);
+      const fallbackNotice = worker
+        .getByRole("listitem")
+        .filter({ hasText: REJECT_REASON });
+      await expect(fallbackNotice).toHaveCount(1);
+      await expect(fallbackNotice.getByText(REJECT_REASON)).toBeVisible();
+      await expect(worker.getByText(REJECT_REASON_EN)).toHaveCount(0);
+      await expect(worker.getByText("Machine translated")).toHaveCount(0);
+      await expect(worker.getByText("Show original")).toHaveCount(0);
+    } finally {
+      await pool.query(
+        `delete from content_translations where source_hash = $1 and target_lang = 'en'`,
+        [sourceHash],
+      );
+      await context.close();
     }
   });
 });

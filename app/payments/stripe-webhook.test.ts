@@ -50,6 +50,7 @@ function intentEvent(
     amount?: unknown;
     amountReceived?: unknown;
     currency?: unknown;
+    status?: unknown;
   } = {},
 ): Record<string, unknown> {
   const object: Record<string, unknown> = {
@@ -57,6 +58,11 @@ function intentEvent(
     metadata:
       "metadata" in overrides ? overrides.metadata : { jobId: "job-860" },
   };
+  // 真实 Stripe 事件体里 PaymentIntent 都带 status；缺省不写，让它保持
+  //「旧夹具的形状」（#3558：object.status 不参与 intentStatus 的推导）。
+  if ("status" in overrides) {
+    object.status = overrides.status;
+  }
   // undefined 会被 JSON.stringify 丢掉，正好是「customer 缺失」的形态。
   if ("customer" in overrides) {
     object.customer = overrides.customer;
@@ -92,12 +98,26 @@ describe("parseStripeEvent：事件类型映射", () => {
   // #1126（#523 决定 1 (c)）：事件带金额与币种，供 Core 在付款记录
   // 没有 intent 时按 metadata.jobId 兜底关联。
   it.each([
-    { type: "payment_intent.succeeded", customer: undefined, kind: "succeeded" },
-    { type: "payment_intent.payment_failed", customer: "cus_x", kind: "failed" },
-    { type: "payment_intent.canceled", customer: undefined, kind: "failed" },
+    {
+      type: "payment_intent.succeeded",
+      customer: undefined,
+      kind: "succeeded",
+    },
+    {
+      type: "payment_intent.payment_failed",
+      customer: "cus_x",
+      kind: "failed",
+      intentStatus: "requires_payment_method",
+    },
+    {
+      type: "payment_intent.canceled",
+      customer: undefined,
+      kind: "failed",
+      intentStatus: "canceled",
+    },
   ])(
     "$type 带 amount、amount_received（最小货币单位）与 currency → $kind，带出 amount 与 currency（#1126）",
-    ({ type, customer, kind }) => {
+    ({ type, customer, kind, intentStatus }) => {
       const { body, signature } = signedEvent(
         intentEvent(type, {
           amount: 10_500,
@@ -109,6 +129,7 @@ describe("parseStripeEvent：事件类型映射", () => {
       );
       expect(parseStripeEvent(body, signature, SECRET)).toEqual({
         kind,
+        ...(kind === "failed" ? { intentStatus } : {}),
         jobId: "job-860",
         paymentIntentId: "pi_860",
         amount: 10_500,
@@ -118,14 +139,21 @@ describe("parseStripeEvent：事件类型映射", () => {
     },
   );
 
-  it.each(["payment_intent.payment_failed", "payment_intent.canceled"])(
-    "%s 带 customer → failed（离线 off_session 扣款，ADR 0010）",
-    (type) => {
+  it.each([
+    {
+      type: "payment_intent.payment_failed",
+      intentStatus: "requires_payment_method",
+    },
+    { type: "payment_intent.canceled", intentStatus: "canceled" },
+  ])(
+    "$type 带 customer → failed、intentStatus $intentStatus（离线 off_session 扣款，ADR 0010；#3558）",
+    ({ type, intentStatus }) => {
       const { body, signature } = signedEvent(
         intentEvent(type, { customer: "cus_x" }),
       );
       expect(parseStripeEvent(body, signature, SECRET)).toEqual({
         kind: "failed",
+        intentStatus,
         jobId: "job-860",
         paymentIntentId: "pi_860",
         customer: "cus_x",
@@ -145,6 +173,32 @@ describe("parseStripeEvent：事件类型映射", () => {
   });
 });
 
+// #3558：failed 的 intentStatus 只按事件类型推导，事件体里的
+// object.status 不参与——事件体是不可信输入，状态以事件类型为准。
+describe("parseStripeEvent：failed 的 intentStatus 只按事件类型推导（#3558）", () => {
+  it.each([
+    {
+      type: "payment_intent.payment_failed",
+      intentStatus: "requires_payment_method",
+    },
+    { type: "payment_intent.canceled", intentStatus: "canceled" },
+  ])(
+    "$type 的事件体 object.status 写成矛盾的 succeeded → intentStatus 仍是 $intentStatus",
+    ({ type, intentStatus }) => {
+      const { body, signature } = signedEvent(
+        intentEvent(type, { customer: "cus_x", status: "succeeded" }),
+      );
+      expect(parseStripeEvent(body, signature, SECRET)).toEqual({
+        kind: "failed",
+        intentStatus,
+        jobId: "job-860",
+        paymentIntentId: "pi_860",
+        customer: "cus_x",
+      });
+    },
+  );
+});
+
 describe("parseStripeEvent：payment_failed 按有无 customer 区分在线 / 离线（#1227）", () => {
   it.each([undefined, null, "", { id: "cus_x" }, 42])(
     "payment_intent.payment_failed 不带 customer 字符串 id（%p，在线付款页）→ ignored：单次被拒不判失败，交给待付款超时对账（#1033）",
@@ -158,12 +212,13 @@ describe("parseStripeEvent：payment_failed 按有无 customer 区分在线 / �
     },
   );
 
-  it("payment_intent.payment_failed 带 customer → failed（离线扣款页面上没人重试，立刻失败）", () => {
+  it("payment_intent.payment_failed 带 customer → failed、intentStatus requires_payment_method（离线扣款页面上没人重试，立刻失败）", () => {
     const { body, signature } = signedEvent(
       intentEvent("payment_intent.payment_failed", { customer: "cus_x" }),
     );
     expect(parseStripeEvent(body, signature, SECRET)).toEqual({
       kind: "failed",
+      intentStatus: "requires_payment_method",
       jobId: "job-860",
       paymentIntentId: "pi_860",
       customer: "cus_x",
@@ -171,7 +226,7 @@ describe("parseStripeEvent：payment_failed 按有无 customer 区分在线 / �
   });
 
   it.each([undefined, "cus_x"])(
-    "payment_intent.canceled customer 是 %p → failed（intent 已取消，等不到成功，不区分在线 / 离线）",
+    "payment_intent.canceled customer 是 %p → failed、intentStatus canceled（intent 已取消，等不到成功，不区分在线 / 离线）",
     (customer) => {
       const overrides =
         customer === undefined ? {} : { customer };
@@ -180,6 +235,7 @@ describe("parseStripeEvent：payment_failed 按有无 customer 区分在线 / �
       );
       expect(parseStripeEvent(body, signature, SECRET)).toEqual({
         kind: "failed",
+        intentStatus: "canceled",
         jobId: "job-860",
         paymentIntentId: "pi_860",
         ...(customer === undefined ? {} : { customer }),
@@ -195,18 +251,23 @@ describe("parseStripeEvent：payment_failed 按有无 customer 区分在线 / �
 describe("parseStripeEvent：succeeded / failed 带出 Stripe Customer（#1400）", () => {
   const KIND_BY_TYPE = [
     { type: "payment_intent.succeeded", kind: "succeeded" },
-    { type: "payment_intent.payment_failed", kind: "failed" },
-    { type: "payment_intent.canceled", kind: "failed" },
-  ] as const;
+    {
+      type: "payment_intent.payment_failed",
+      kind: "failed",
+      intentStatus: "requires_payment_method",
+    },
+    { type: "payment_intent.canceled", kind: "failed", intentStatus: "canceled" },
+  ];
 
   it.each(KIND_BY_TYPE)(
-    "$type 带 customer → $kind，原样带出 customer",
-    ({ type, kind }) => {
+    "$type 带 customer → $kind、intentStatus $intentStatus，原样带出 customer",
+    ({ type, kind, intentStatus }) => {
       const { body, signature } = signedEvent(
         intentEvent(type, { customer: "cus_x" }),
       );
       expect(parseStripeEvent(body, signature, SECRET)).toEqual({
         kind,
+        ...(kind === "failed" ? { intentStatus } : {}),
         jobId: "job-860",
         paymentIntentId: "pi_860",
         customer: "cus_x",
@@ -237,7 +298,7 @@ describe("parseStripeEvent：succeeded / failed 带出 Stripe Customer（#1400�
   // 按 ignored 处理（上面 #1227 的 describe）。
   const NOT_CUSTOMER_ID = [
     { type: "payment_intent.succeeded", kind: "succeeded" },
-    { type: "payment_intent.canceled", kind: "failed" },
+    { type: "payment_intent.canceled", kind: "failed", intentStatus: "canceled" },
   ].flatMap((row) =>
     [
       { label: "缺失", value: undefined },
@@ -250,12 +311,13 @@ describe("parseStripeEvent：succeeded / failed 带出 Stripe Customer（#1400�
 
   it.each(NOT_CUSTOMER_ID)(
     "$type 的 customer 是「$label」（不是非空字符串）→ 省略 customer，事件照常是 $kind",
-    ({ type, kind, value }) => {
+    ({ type, kind, intentStatus, value }) => {
       const { body, signature } = signedEvent(
         intentEvent(type, { customer: value }),
       );
       expect(parseStripeEvent(body, signature, SECRET)).toEqual({
         kind,
+        ...(intentStatus === undefined ? {} : { intentStatus }),
         jobId: "job-860",
         paymentIntentId: "pi_860",
       });
@@ -270,10 +332,10 @@ describe("parseStripeEvent：topUpId 的带出（#1986）", () => {
   // payment_failed；在线的 Top-up 被拒不判失败）。
   it.each([
     { type: "payment_intent.succeeded", kind: "succeeded" },
-    { type: "payment_intent.canceled", kind: "failed" },
+    { type: "payment_intent.canceled", kind: "failed", intentStatus: "canceled" },
   ])(
     "$type 的 metadata 带 topUpId → $kind，带出 topUpId",
-    ({ type, kind }) => {
+    ({ type, kind, intentStatus }) => {
       const { body, signature } = signedEvent(
         intentEvent(type, {
           metadata: { jobId: "job-860", topUpId: "topup-1986" },
@@ -281,6 +343,7 @@ describe("parseStripeEvent：topUpId 的带出（#1986）", () => {
       );
       expect(parseStripeEvent(body, signature, SECRET)).toEqual({
         kind,
+        ...(intentStatus === undefined ? {} : { intentStatus }),
         jobId: "job-860",
         paymentIntentId: "pi_860",
         topUpId: "topup-1986",
@@ -297,6 +360,7 @@ describe("parseStripeEvent：topUpId 的带出（#1986）", () => {
     );
     expect(parseStripeEvent(body, signature, SECRET)).toEqual({
       kind: "failed",
+      intentStatus: "requires_payment_method",
       jobId: "job-860",
       paymentIntentId: "pi_860",
       customer: "cus_x",
@@ -378,12 +442,24 @@ const NOT_NON_NEGATIVE_INTEGER = [
   { label: "超出安全整数范围（2^53）", value: Number.MAX_SAFE_INTEGER + 2 },
 ];
 
-const FAILED = {
-  kind: "failed",
-  jobId: "job-860",
-  paymentIntentId: "pi_860",
-  customer: "cus_x",
-};
+// failed 事件的解析基线（不含金额币种）：intentStatus 按事件类型推导
+//（#3558），两种失败事件各一份。
+const FAILED_BY_TYPE = {
+  "payment_intent.payment_failed": {
+    kind: "failed",
+    intentStatus: "requires_payment_method",
+    jobId: "job-860",
+    paymentIntentId: "pi_860",
+    customer: "cus_x",
+  },
+  "payment_intent.canceled": {
+    kind: "failed",
+    intentStatus: "canceled",
+    jobId: "job-860",
+    paymentIntentId: "pi_860",
+    customer: "cus_x",
+  },
+} as const;
 
 describe("parseStripeEvent：金额与币种的判型（#1126）", () => {
   // 不带金额的事件（#1126 之前 Stripe 发出的、以及旧夹具）形状不变：
@@ -399,7 +475,10 @@ describe("parseStripeEvent：金额与币种的判型（#1126）", () => {
   // 被丢掉，Stripe 返回 200 后不再重投。succeeded 读 amount_received，
   // 见下面 #1400 的 describe；failed（payment_failed / canceled）仍读
   // amount——失败事件的 amount_received 通常是 0。
-  const FAILED_TYPES = ["payment_intent.payment_failed", "payment_intent.canceled"];
+  const FAILED_TYPES = [
+    "payment_intent.payment_failed",
+    "payment_intent.canceled",
+  ] as const;
 
   it.each(FAILED_TYPES.flatMap((type) =>
     NOT_NON_NEGATIVE_INTEGER.map((case_) => ({ ...case_, type })),
@@ -409,7 +488,9 @@ describe("parseStripeEvent：金额与币种的判型（#1126）", () => {
       const { body, signature } = signedEvent(
         intentEvent(type, { customer: "cus_x", amount: value }),
       );
-      expect(parseStripeEvent(body, signature, SECRET)).toEqual(FAILED);
+      expect(parseStripeEvent(body, signature, SECRET)).toEqual(
+        FAILED_BY_TYPE[type],
+      );
     },
   );
 
@@ -424,7 +505,7 @@ describe("parseStripeEvent：金额与币种的判型（#1126）", () => {
       }),
     );
     expect(parseStripeEvent(body, signature, SECRET)).toEqual({
-      ...FAILED,
+      ...FAILED_BY_TYPE["payment_intent.payment_failed"],
       amount: value,
     });
   });

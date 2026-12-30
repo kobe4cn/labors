@@ -18,6 +18,7 @@
 // 审核、Recovery、对账页共用同一份）。
 import { useState } from "react";
 import { data, Link, useFetcher, useLoaderData } from "react-router";
+import type { ShouldRevalidateFunctionArgs } from "react-router";
 import type { Route } from "./+types/operator.payouts";
 
 import { commandsFor, type Commands } from "../auth/commands";
@@ -31,7 +32,10 @@ import {
 import { getServerAuditLog } from "../core/audit-log.server";
 import type { Cents } from "../core/money";
 import { getServerMarketplace } from "../core/marketplace.server";
-import { isNothingToPayError } from "../core/marketplace";
+import {
+  isNothingToPayError,
+  isPayoutPreviewChangedError,
+} from "../core/marketplace";
 import type { PayoutBatchLine, PayoutLineStatus } from "../core/ports";
 import {
   sumPayoutLinesByStatus,
@@ -196,6 +200,11 @@ export async function loader({ request }: Route.LoaderArgs) {
     // 实付总额（确认弹窗与按钮）= 批次各行 amount 合计
     payoutTotal,
     workerCount: preview.lines.length,
+    // 本次预览内容的指纹（#3532，SHA-256 的小写 hex 字符串）：确认弹窗
+    // 提交时原样带回，action 交给 core 在打款锁内核对，预览后账本变了
+    // 拒绝执行。core 侧的算法 import 了 node:crypto，组件不能碰它，这里
+    // 只下发表意不透明的字符串。
+    previewFingerprint: preview.fingerprint,
     // 确认弹窗的工人明细（#3329）：本批每位工人的显示名、笔数（本批将
     // 覆盖的 PAYABLE 入账条数）与实付金额。预览不进 exclusive("payout")
     // 锁，笔数只是提交那一刻的快照，以建批时锁内重算的为准。
@@ -238,7 +247,11 @@ export async function loader({ request }: Route.LoaderArgs) {
 }
 
 /** action 的错误码：组件按它映射提示文案（operator.payouts.error.*）。 */
-const PAYOUT_ACTION_ERRORS = ["nothingToPay", "payoutFailed"] as const;
+const PAYOUT_ACTION_ERRORS = [
+  "nothingToPay",
+  "payoutChanged",
+  "payoutFailed",
+] as const;
 
 export type PayoutActionError = (typeof PAYOUT_ACTION_ERRORS)[number];
 
@@ -288,10 +301,19 @@ export async function action({ request }: Route.ActionArgs) {
     return grantBonus(form!, commands, user.id);
   }
   if (intents.length === 1 && intents[0] === "runPayout") {
+    // 确认弹窗提交时带回当次 loader 下发的预览指纹（#3532）：这是不可信
+    // 的表单输入，先严格校验形状（恰好 1 个、64 位小写 hex）再交给 core，
+    // 不合格 400、发生在任何写库之前；指纹只拿来比较，不进日志、审计或
+    // 错误信息。形状合格但与锁内重算不一致时 core 抛
+    // PayoutPreviewChangedError（#3531），拒绝也不写任何东西。
+    const fingerprint = singleString(form!, "expectedFingerprint");
+    if (fingerprint === null || !/^[0-9a-f]{64}$/.test(fingerprint)) {
+      return data(null, { status: 400 });
+    }
     // 生产环境照样能跑（#1309，ADR 0015）：runPayout 只生成「待转账」批次
     // 并记 PAYOUT_PENDING，不调支付网关，不再按网关可用性挡 503。
     try {
-      const payout = await commands.runPayout();
+      const payout = await commands.runPayout({ fingerprint });
       // 补写审计（#3268，ADR 0027）：两个财务命令里 runPayout 是唯一不进
       // 同一事务的——它整段跑在 repo.exclusive("payout") 的独立连接里，
       // 已转账的账目不能因为审计失败回滚，所以命令成功后用 record() 单独
@@ -332,6 +354,14 @@ export async function action({ request }: Route.ActionArgs) {
       if (isNothingToPayError(error)) {
         return data({ error: "nothingToPay" }, { status: 409 });
       }
+      // 预览后账本变了（新应付入账、别人先打了一批、银行账户增删）：
+      // core 在锁内核对指纹不一致抛 PayoutPreviewChangedError，批次行与
+      // 账本都不写（#3531）；审计补写在 runPayout 成功之后，走到这里时
+      // 还没写。409 让 shouldRevalidate 重跑 loader，页面按最新统计重新
+      // 确认（#3532）。
+      if (isPayoutPreviewChangedError(error)) {
+        return data({ error: "payoutChanged" }, { status: 409 });
+      }
       // 中途失败（如账本写入失败）：批次行和账本条目由 Repository 在同一个
       // 事务里写入，失败时整批不落、不留半截；不吞错——细节进日志供排查，
       // 页面只拿到错误码。
@@ -342,6 +372,21 @@ export async function action({ request }: Route.ActionArgs) {
     }
   }
   return data(null, { status: 400 });
+}
+
+// 确认时金额变了（409 payoutChanged，#3532）要重跑 loader：框架对 4xx
+// 默认不重读，页面会停在旧统计上。其余结果按默认——4xx 一律重读会把
+// 发放 Bonus 表单的 bonusNonce 换新值，已填内容被清空（loader 注释）。
+export function shouldRevalidate({
+  actionResult,
+  defaultShouldRevalidate,
+}: ShouldRevalidateFunctionArgs) {
+  // actionResult 是 unknown：只比对错误码（=== 对任意运行时值安全），
+  // 不整包断言。
+  if ((actionResult as { error?: unknown } | undefined)?.error === "payoutChanged") {
+    return true;
+  }
+  return defaultShouldRevalidate;
 }
 
 /** 打款页只对表单形状的 POST 读 intent（PERM-047，推翻 #1223 decided
@@ -937,6 +982,7 @@ export default function OperatorPayoutsPage() {
     recoveredTotal,
     payoutTotal,
     workerCount,
+    previewFingerprint,
     previewLines,
     missingBankAccount,
     lastPayoutAt,
@@ -1042,12 +1088,15 @@ export default function OperatorPayoutsPage() {
         cancelLabel={t(lang, "common.ui.cancel")}
         onConfirm={() =>
           // 执行打款要显式 intent=runPayout（PERM-047）：action 只认这个
-          // 意图，空 POST 一律 400 不生成批次。action 仍要显式给 "."（提交
-          // 到本路由）：不传时 getFormSubmissionInfo 解析不出 action，POST
-          // 根本发不出去（requester.jobs.$jobId.tsx 同款注释）。提交后
-          // fetcher 自动 revalidate loader，统计卡与历史表格随之刷新。
+          // 意图，空 POST 一律 400 不生成批次。提交带回 loader 下发的预览
+          // 指纹（#3532）：预览后账本变了 action 返回 409 payoutChanged，
+          // shouldRevalidate 重跑 loader，统计卡与预览按最新数据刷新。
+          // action 仍要显式给 "."（提交到本路由）：不传时
+          // getFormSubmissionInfo 解析不出 action，POST 根本发不出去
+          //（requester.jobs.$jobId.tsx 同款注释）。提交成功后 fetcher
+          // 自动 revalidate loader，统计卡与历史表格随之刷新。
           fetcher.submit(
-            { intent: "runPayout" },
+            { intent: "runPayout", expectedFingerprint: previewFingerprint },
             { method: "post", action: "." },
           )
         }
