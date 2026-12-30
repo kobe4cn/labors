@@ -241,6 +241,11 @@ const zhCN: Record<keyof typeof enRequester, string> = {
   // suburb 查不到中心点的超范围提示（#382）：只提示、不拦发布。
   "requester.postJob.review.outOfAreaTitle": "该地址不在可匹配范围内",
   "requester.postJob.review.outOfAreaBody": "工人可能看不到这一单。",
+  // 费率排期在确认页停留期间生效（#3425）：发布被服务端拦下、金额已按
+  // 新费率重算，等 Requester 核对后再次确认。
+  "requester.postJob.review.feeRatesChanged.title": "费率已更新",
+  "requester.postJob.review.feeRatesChanged.body":
+    "费率已更新，请核对新金额后再次确认。",
   "requester.jobDetail.metaTitle": "工单详情 · Worko",
   "requester.jobDetail.descriptionTitle": "工单描述",
   "requester.jobDetail.photosTitle": "照片",

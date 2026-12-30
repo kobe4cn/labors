@@ -53,7 +53,7 @@ import {
   paymentCollectionStatus,
 } from "../core/marketplace.server";
 import { isGatewayRateLimitedError } from "../core/ports";
-import type { Job, ServiceFeeRate } from "../core/ports";
+import type { Job, ServiceFeeRate, User } from "../core/ports";
 import type { OpenPhaseConfig } from "../core/ports/open-phase";
 import { getServerRepository } from "../db/repository.server";
 import { readFormData } from "../form.server";
@@ -94,8 +94,10 @@ import {
   type PublishErrorCode,
   type PublishErrorField,
   type PublishField,
+  type PublishFormResult,
   type PublishFormValues,
 } from "../requester/publish-form";
+import { quoteFees, readQuotedFees } from "../requester/fee-quote";
 import { collectJobPhotos } from "../requester/job-photos-form";
 import { rejectCrossSitePost } from "../http.server";
 import { Alert } from "../ui/alert";
@@ -245,6 +247,95 @@ export async function loader({ request }: Route.LoaderArgs) {
   };
 }
 
+/**
+ * 确认步骤的 200 回包体（#395 两步走）：表单值 + outOfArea + 候选标志 +
+ * 勾选值。review（确认步骤）与「费率已更新」（#3425）两个分支共用，被
+ * 拦下的确认视图与正常确认视图一致（只多一条提示），郊区与候选判定不
+ * 重抄一份。outOfArea（#382）：suburb + city 在内置中心点表查不到时提示
+ * 「Worker 可能看不到」，查不到的 Job 对所有 Worker 都不可见（ADR
+ * 0009）——只提示、不拦发布。lookupSuburb 只在服务端这里用，动态
+ * import 引入：nz-suburbs 的数据约 234KB 且模块加载即建索引，不进客户
+ * 端 bundle、也不在组件里 import。
+ *
+ * 候选标志（#1612）按这张单实际会有的两段算：没有候选的那一段不计入，
+ * 两段都没有时显示「发布后立即公开」。候选模块经 worker-visibility 静
+ * 态依赖 nz-suburbs（见其头注释），本路由会进客户端 bundle，同样只在
+ * 这里动态 import。标志只给页面显示：发布时仍由 openPhaseForNewJob 按
+ * 发布当时的候选自己算，不用这里的结果。查库出错不挡确认步骤（口径同
+ * 发布路径的开放阶段降级）：不下发候选标志，页面退回上限估计；日志只
+ * 写错误名，不写个人数据。
+ */
+async function reviewStepData(
+  user: User,
+  parsed: Extract<PublishFormResult, { ok: true }>,
+  values: PublishFormValues,
+) {
+  const { lookupSuburb } = await import("../core/nz-suburbs");
+  const { publicPhaseCandidatesFor } = await import(
+    "../core/marketplace/open-phase-candidates"
+  );
+  // 表单只有 categoryId（还没有 CategorySnapshot 快照）与地址四字段，
+  // 拼候选判定实际用到的子集（CandidateJob）。owner 默认是会话本人
+  // user.id；选了 Organization 名义（#1434）时，先用 loader 同一份
+  // 「本人可发布的 Organization」列表核对，在列表里才用 orgId 作 owner
+  // （ADR 0007：Organization 单的 Favorite 是 Organization 的），不在
+  // 列表里仍用 user.id——不按未经核对的 onBehalfOf 去探别的
+  // Organization 的候选数据；发布时的名义由命令层查库把关后再定。
+  // 候选判断用 action 时刻，预计公开时间仍用 loader 下发的 now——这是
+  // 估计值，两者不必对齐。
+  const repo = getServerRepository();
+  let publicPhaseCandidates: PublicPhaseCandidates | undefined;
+  try {
+    const onBehalfOf = parsed.input.onBehalfOf;
+    const owner =
+      onBehalfOf !== undefined &&
+      (
+        await getServerOrganizations().listPublishableOrganizations(user.id)
+      ).some((org) => org.id === onBehalfOf)
+        ? onBehalfOf
+        : user.id;
+    // Credential 口径同发布（#1008）：表单勾选的加上 Category 预置的
+    // 那一项。缺了它，唯一的 certified 候选缺 Credential 时确认步骤
+    // 仍按「有 Priority 候选」估算公开时间，发布后却跳过 Priority Window。
+    const categoryCredential = (
+      await repo.getCategory(parsed.input.categoryId)
+    )?.requiredCredential;
+    const candidateJob = {
+      requesterId: owner,
+      category: { categoryId: parsed.input.categoryId },
+      requiredEquipment: parsed.input.requiredEquipment,
+      requiredCredentials:
+        categoryCredential === undefined
+          ? parsed.requiredCredentials
+          : [...parsed.requiredCredentials, categoryCredential],
+      addressSuburb: parsed.input.address.suburb,
+      addressCity: parsed.input.address.city,
+    };
+    // 两个标志共用一次批量读取，口径同发布路径（#2217）。
+    publicPhaseCandidates = await publicPhaseCandidatesFor(
+      repo,
+      candidateJob,
+      new Date(),
+    );
+  } catch (candidateError) {
+    const errorName =
+      candidateError instanceof Error
+        ? candidateError.name
+        : typeof candidateError;
+    console.error(`public phase candidates for review: ${errorName}`);
+  }
+  return {
+    review: values,
+    outOfArea:
+      lookupSuburb(values.addressSuburb, values.addressCity) === undefined,
+    ...(publicPhaseCandidates === undefined ? {} : { publicPhaseCandidates }),
+    // 勾选值（#383 / #500）走单独通道：确认步骤渲染 hidden 字段，否则
+    // 「仍按此价发布」提交时勾选会丢。
+    requiredEquipment: parsed.requiredEquipment,
+    requiredCredentials: parsed.requiredCredentials,
+  };
+}
+
 export async function action({ request }: Route.ActionArgs) {
   // 跨站 POST 不能发支付：先挡来源再动库（同 app/routes/login.tsx）。
   // 403 要 throw 交给 root ErrorBoundary：return 裸 Response 会变成
@@ -299,87 +390,45 @@ export async function action({ request }: Route.ActionArgs) {
         { status: 200 },
       );
     }
-    // 确认步骤下发 outOfArea（#382）：suburb + city 在内置中心点表
-    // 查不到时提示「Worker 可能看不到」，查不到的 Job 对所有 Worker
-    // 都不可见（ADR 0009）——只提示、不拦发布。lookupSuburb 只在
-    // 服务端这里用，动态 import 引入：nz-suburbs 的数据约 234KB 且模块
-    // 加载即建索引，不进客户端 bundle、也不在组件里 import。
-    const { lookupSuburb } = await import("../core/nz-suburbs");
-    // 确认步骤的预计公开时间按这张单实际会有的候选算（#1612）：没有
-    // 候选的那一段不计入，两段都没有时显示「发布后立即公开」。候选模块
-    // 经 worker-visibility 静态依赖 nz-suburbs（见其头注释），本路由会进
-    // 客户端 bundle，同样只在这里动态 import。标志只给页面显示：发布时
-    // 仍由 openPhaseForNewJob 按发布当时的候选自己算，不用这里的结果。
-    const { publicPhaseCandidatesFor } = await import(
-      "../core/marketplace/open-phase-candidates"
-    );
-    // 表单只有 categoryId（还没有 CategorySnapshot 快照）与地址四字段，
-    // 拼候选判定实际用到的子集（CandidateJob）。owner 默认是会话本人
-    // user.id；选了 Organization 名义（#1434）时，先用 loader 同一份
-    // 「本人可发布的 Organization」列表核对，在列表里才用 orgId 作 owner
-    // （ADR 0007：Organization 单的 Favorite 是 Organization 的），不在
-    // 列表里仍用 user.id——不按未经核对的 onBehalfOf 去探别的
-    // Organization 的候选数据；发布时的名义由命令层查库把关后再定。
-    // 候选判断用 action 时刻，预计公开时间仍用 loader 下发的 now——这是
-    // 估计值，两者不必对齐。
+    return data(await reviewStepData(user, parsed, values), { status: 200 });
+  }
+  // 费率排期在确认页停留期间生效（#3425，ADR 0033 第 5 条发单快照）：
+  // 确认页展示的费用（quotedServiceFee / quotedPaymentFee，分）与现在按
+  // 生效费率重算的不一致时不发布——不建 Job、不扣款，回确认页提示
+  // 「费率已更新」并展示新金额（2xx 后 loader 重跑，categories 带新费率，
+  // 确认步骤自然按新金额渲染），Requester 再点一次才发布。quoted 值只用
+  // 于比对，收费金额仍由 Core 按快照算；字段缺失或非法（恶意输入）跳过
+  // 比对照旧发布。放行检查在 collectJobPhotos 之前：被拦下的请求不留下
+  // 已上传的照片。Category 查不到 / 已停用时不比对，让 Core 的
+  // categoryUnavailable 拒绝照常走到 400。实时查库（ADR 0007，多实例
+  // 约定），不做模块级费率缓存。
+  const quoted = readQuotedFees(form);
+  if (quoted !== undefined) {
     const repo = getServerRepository();
-    // 查库出错不挡确认步骤（口径同发布路径的开放阶段降级）：不下发
-    // 候选标志，页面退回上限估计；日志只写错误名，不写个人数据。
-    let publicPhaseCandidates: PublicPhaseCandidates | undefined;
-    try {
-      const onBehalfOf = parsed.input.onBehalfOf;
-      const owner =
-        onBehalfOf !== undefined &&
-        (
-          await getServerOrganizations().listPublishableOrganizations(user.id)
-        ).some((org) => org.id === onBehalfOf)
-          ? onBehalfOf
-          : user.id;
-      // Credential 口径同发布（#1008）：表单勾选的加上 Category 预置的
-      // 那一项。缺了它，唯一的 certified 候选缺 Credential 时确认步骤
-      // 仍按「有 Priority 候选」估算公开时间，发布后却跳过 Priority Window。
-      const categoryCredential = (
-        await repo.getCategory(parsed.input.categoryId)
-      )?.requiredCredential;
-      const candidateJob = {
-        requesterId: owner,
-        category: { categoryId: parsed.input.categoryId },
-        requiredEquipment: parsed.input.requiredEquipment,
-        requiredCredentials:
-          categoryCredential === undefined
-            ? parsed.requiredCredentials
-            : [...parsed.requiredCredentials, categoryCredential],
-        addressSuburb: parsed.input.address.suburb,
-        addressCity: parsed.input.address.city,
-      };
-      // 两个标志共用一次批量读取，口径同发布路径（#2217）。
-      publicPhaseCandidates = await publicPhaseCandidatesFor(
-        repo,
-        candidateJob,
+    const category = await repo.getCategory(parsed.input.categoryId);
+    if (category !== undefined && category.active !== false) {
+      const rates = effectiveFeeRates(
+        await repo.listFeeRateSchedules(),
         new Date(),
       );
-    } catch (candidateError) {
-      const errorName =
-        candidateError instanceof Error
-          ? candidateError.name
-          : typeof candidateError;
-      console.error(`public phase candidates for review: ${errorName}`);
+      const current = quoteFees(category, rates, parsed.input.price);
+      if (
+        current.serviceFeeCents !== quoted.serviceFeeCents ||
+        current.paymentFeeCents !== quoted.paymentFeeCents
+      ) {
+        return data(
+          {
+            ...(await reviewStepData(
+              user,
+              parsed,
+              readPublishFormValues(form),
+            )),
+            feeRatesChanged: true,
+          },
+          { status: 200 },
+        );
+      }
     }
-    return data(
-      {
-        review: values,
-        outOfArea:
-          lookupSuburb(values.addressSuburb, values.addressCity) === undefined,
-        ...(publicPhaseCandidates === undefined
-          ? {}
-          : { publicPhaseCandidates }),
-        // 勾选值（#383 / #500）走单独通道：确认步骤渲染 hidden 字段，否则
-        // 「仍按此价发布」提交时勾选会丢。
-        requiredEquipment: parsed.requiredEquipment,
-        requiredCredentials: parsed.requiredCredentials,
-      },
-      { status: 200 },
-    );
   }
   // 照片（#2301）：发布请求才收照片，multipart 里的文件在这里读出字节，
   // 类型校验与存储在 Core（#2300）。放在查 lang 与回查坐标之前——照片
@@ -945,6 +994,14 @@ export default function RequesterNewJobPage() {
     formResult !== undefined && "review" in formResult
       ? formResult.outOfArea === true
       : false;
+  // 费率已更新（#3425）：只在「费率已更新」分支的回包上有这个键（脏
+  // actionData / 静态渲染的旧回包按没有处理），确认步骤顶部渲染提示。
+  const feeRatesChanged =
+    formResult !== undefined &&
+    "review" in formResult &&
+    "feeRatesChanged" in formResult
+      ? formResult.feeRatesChanged === true
+      : false;
   // 确认步骤的预计公开时间按实际候选显示（#1612）：静态渲染的旧
   // actionData 可能缺这个键或值不是 boolean，按没有处理——ExpectedPublicAtRow
   // 不传 candidates 时按两段都有候选算上限（表单右栏同款）。
@@ -1259,6 +1316,7 @@ export default function RequesterNewJobPage() {
           requiredEquipment={checkedEquipment}
           requiredCredentials={checkedCredentials}
           outOfArea={outOfArea}
+          feeRatesChanged={feeRatesChanged}
           categories={categories}
           organizations={organizations}
           submitting={submitting}
@@ -2084,6 +2142,7 @@ function ReviewStep({
   requiredEquipment,
   requiredCredentials,
   outOfArea,
+  feeRatesChanged,
   categories,
   organizations,
   submitting,
@@ -2112,6 +2171,9 @@ function ReviewStep({
   /** 勾选的 Credential（#500）：与 requiredEquipment 同一条 hidden 通道。 */
   requiredCredentials: string[];
   outOfArea: boolean;
+  /** 费率已更新（#3425）：确认页停留期间费率排期生效，publish 被服务端
+   * 拦下，顶部提示并按 loader 重跑后的新费率展示金额，等再次确认。 */
+  feeRatesChanged: boolean;
   categories: {
     id: string;
     serviceFeeRate: ServiceFeeRate;
@@ -2231,6 +2293,36 @@ function ReviewStep({
       {requiredCredentials.map((id) => (
         <input key={id} type="hidden" name="requiredCredentials" value={id} />
       ))}
+      {/* 引用金额（#3425）：确认页此刻展示的两项费用（分）原样带回，
+          publish 时服务端按生效费率重算并比对，不一致拦下提示。金额算
+          不出（未选 Category / 价格解析不出）时不输出，服务端跳过比对
+          照旧发布（由 Core 拒绝）。不进 PUBLISH_FIELDS：不参与表单校验，
+          读取在 fee-quote 的 readQuotedFees。 */}
+      {priceCents !== null && selected !== undefined && (
+        <>
+          <input
+            type="hidden"
+            name="quotedServiceFee"
+            value={serviceFeeCents}
+          />
+          <input
+            type="hidden"
+            name="quotedPaymentFee"
+            value={paymentFeeCents}
+          />
+        </>
+      )}
+      {/* 费率已更新（#3425）：费率排期在停留期间生效，刚才那次发布被
+          服务端拦下（不建 Job、不扣款）；下面的金额已按新费率重算
+          （loader 重跑带来新 categories），核对后再次发布即可。 */}
+      {feeRatesChanged && (
+        <Alert
+          tone="warning"
+          title={t(lang, "requester.postJob.review.feeRatesChanged.title")}
+        >
+          <p>{t(lang, "requester.postJob.review.feeRatesChanged.body")}</p>
+        </Alert>
+      )}
       <Card>
         <CardTitle>{t(lang, "requester.postJob.review.title")}</CardTitle>
         <div className="mt-4">
