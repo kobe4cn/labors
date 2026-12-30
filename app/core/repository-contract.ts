@@ -3101,16 +3101,14 @@ export function repositoryContract(
         ),
       ).toBeDefined();
 
-      // 只按时间：截止前的两行（早于、等于）在，晚于的和没验收的不在；
-      // 传入顺序相反仍按 seq 升序。
-      expect(
-        (
-          await repo.listAssignmentsAcceptedBeforeOrIds(cutoff, [
-            atCutoffClaim.id,
-            earlyClaim.id,
-          ])
-        ).map((a) => a.id),
-      ).toEqual([earlyClaim.id, atCutoffClaim.id]);
+      // 只按时间（ids 为空，全靠时间一侧）：严格早于与恰好等于截止的
+      // 两行都在、seq 升序；晚于截止的和没验收的不在。
+      const timeOnly = (
+        await repo.listAssignmentsAcceptedBeforeOrIds(cutoff, [])
+      ).map((a) => a.id);
+      expect(timeOnly).toEqual([earlyClaim.id, atCutoffClaim.id]);
+      expect(timeOnly).not.toContain(lateClaim.id);
+      expect(timeOnly).not.toContain(grabbed.id);
       // 只按 id：没验收的在用行也因 ids 命中（ids 不受时间限制）。
       expect(
         (await repo.listAssignmentsAcceptedBeforeOrIds(undefined, [grabbed.id])).map(

@@ -5623,6 +5623,8 @@ describePg("listAssignmentsAcceptedBeforeOrIds EXPLAIN（PG 专属，#3540）", 
 
   const NOW = new Date("2026-12-29T12:00:00.000Z");
   const CUTOFF = new Date("2026-12-01T00:00:00.000Z");
+  // 截止前一天：严格早于截止（不是恰好等于），「≤」退化成「=」时抓得住。
+  const BEFORE_CUTOFF = new Date(CUTOFF.getTime() - 24 * 60 * 60 * 1000);
 
   beforeAll(async () => {
     pool = new Pool({ connectionString: pgTestUrl() });
@@ -5675,7 +5677,7 @@ describePg("listAssignmentsAcceptedBeforeOrIds EXPLAIN（PG 专属，#3540）", 
           'explain-requester', 'accepted', $1, $3),
          ('explain-a-live', 'explain-job-2', 'explain-worker',
           'explain-requester', 'grabbed', $1, NULL)`,
-      [NOW, CUTOFF, NOW],
+      [NOW, BEFORE_CUTOFF, NOW],
     );
     // ANALYZE 刷新统计：truncate 后 reltuples 归 0，不刷新规划器看不见规模差
     await pool.query("ANALYZE assignments");
