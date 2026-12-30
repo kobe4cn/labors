@@ -125,9 +125,10 @@ export interface Job {
   /**
    * 支付失败的单被 Requester 隐藏的时间（#1409，#695 决定 Q2=A）：缺键 /
    * NULL = 没隐藏。只对 paymentFailed 的单有意义，只经 hideFailedJob
-   * 条件写入——updateJob 等整体覆盖不碰这一列，保留已存的值。单经
-   * recoverFailedJobPayment 转回 open 后不清，所以读的一方先看 status；
-   * 按状态隐藏的列表过滤在调用方做（#695 后续子票）。
+   * 条件写入——updateJob 等整体覆盖不碰这一列，保留已存的值。
+   * recoverFailedJobPayment 生效时清空（#3342）；读的一方仍先看 status，
+   * 防御清空规则落地前的旧数据。按状态隐藏的列表过滤在调用方做
+   *（#695 后续子票）。
    */
   hiddenAt?: Date;
   /**
@@ -176,9 +177,8 @@ export interface JobPayment {
   /**
    * 结算失败的原因码（#1121）：只在 settleJobPayment 以 failed 生效时
    * 写入，succeeded 或没生效时不写。recoverFailedJobPayment 恢复成
-   * succeeded 后保留作历史（#1121 决定 A），读的一方先看 status。
-   * 只放机器码（如 requires_action、card_declined），不放网关的
-   * 原始错误消息。
+   * succeeded 时清空（#3342），读的一方先看 status。只放机器码
+   *（如 requires_action、card_declined），不放网关的原始错误消息。
    */
   failureReason?: string;
 }
@@ -474,8 +474,8 @@ export interface JobRepository {
    * 隐藏时写入 hiddenAt 并返回 true；已隐藏的、状态不是 paymentFailed
    * 的、id 不存在（含形状非法）的都返回 false，什么都不写。隐藏只是
    * 打标记：Job 与付款记录都保留，晚到的成功 webhook 仍经
-   * recoverFailedJobPayment 把单转回 open（hiddenAt 不清，之后按 status
-   * 判断的列表过滤会让它重新出现）。按状态隐藏的列表过滤在调用方做
+   * recoverFailedJobPayment 把单转回 open（生效时同一事务清空 hiddenAt，
+   * #3342），恢复的单重新出现在列表里。按状态隐藏的列表过滤在调用方做
    *（#695 后续子票）。
    */
   hideFailedJob(jobId: string, at: Date): Promise<boolean>;
@@ -513,10 +513,9 @@ export interface JobRepository {
    * 乱序恢复（#859，#519 决定 A）：webhook 乱序——failed 先到、
    * succeeded 后到——时把 paymentFailed 的 Job 转回 open。只有该
    * Job 是 paymentFailed、付款记录存在且 paymentIntentId 等于传入
-   * 值时才生效：同一事务里 Job 转 open、付款记录转 succeeded 并
-   * 追加 entries，返回 true。恢复后付款记录的 failureReason
-   * （#1121）保留作历史、不清空（#1121 决定 A），读的一方先看
-   * status。其他情况（不是 paymentFailed、没有
+   * 值时才生效：同一事务里 Job 转 open 并清空 hiddenAt、付款记录
+   * 转 succeeded 并清空 failureReason（#3342），再追加 entries，
+   * 返回 true。其他情况（不是 paymentFailed、没有
    * 付款记录、intent 不一致、id 不存在）返回 false、什么都不写，
    * 所以重放没有副作用。settleJobPayment 的签名和语义不变（它只认
    * pendingPayment、不查 intent），两个条件转移互补，由调用方按
