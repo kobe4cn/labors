@@ -614,7 +614,7 @@ describe("/operator/jobs/:jobId/ledger 渲染：Totals 与分录一致、退款�
     expect(dl).not.toContain("支付手续费合计");
     // 三条退款行的类型列都是「退款」+ 各自的备注（按元素各出现一次）。
     expect(html.match(/<td[^>]*>退款 · 工单价格<\/td>/g) ?? []).toHaveLength(1);
-    expect(html.match(/<td[^>]*>退款 · 服务费<\/td>/g) ?? []).toHaveLength(1);
+    expect(html.match(/<td[^>]*>退款 · 平台服务费<\/td>/g) ?? []).toHaveLength(1);
     expect(html.match(/<td[^>]*>退款 · 支付手续费<\/td>/g) ?? []).toHaveLength(1);
   });
 
