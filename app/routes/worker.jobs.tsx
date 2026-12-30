@@ -34,6 +34,7 @@ import {
 import { t, type MessageKey } from "../i18n";
 import { formatDateTime, formatTimeWindow, localDayKey } from "../i18n/datetime";
 import { getLang } from "../i18n/lang.server";
+import { operatorTextContent } from "../i18n/content-lang";
 import {
   roundDistanceKm,
   type RoundedDistanceKm,
@@ -244,18 +245,32 @@ export async function loader({ request }: Route.LoaderArgs) {
   // 原文」（详情页 #807 可看），也不用 TranslatedText 组件（带机器
   // 翻译标记，列表不需要）。
   const translateMany = getServerBatchContentTranslator();
-  const translatedTitles = await translateMany(
-    result.rows.map((entry) => ({
-      text: entry.job.title,
-      lang: entry.job.description.lang,
-    })),
+  // Ban 理由并进标题的同一批（#3534，#3533 同口径）：运营写的理由没有
+  // 存原文语言，展示时按内容推断；同语言与上游失败对应的结果都是
+  // undefined。调用前记下标题数 n，理由追加到末尾——一次 cache.getMany
+  // 仍只查 1 次（不随内容数增长），没有 Ban 时不往 contents 加东西。
+  const titleCount = result.rows.length;
+  const translatedContents = await translateMany(
+    [
+      ...result.rows.map((entry) => ({
+        text: entry.job.title,
+        lang: entry.job.description.lang,
+      })),
+      ...(ban === null ? [] : [operatorTextContent(ban.reason, lang)]),
+    ],
     lang,
   );
-  for (const [index, translated] of translatedTitles.entries()) {
+  // 回填只遍历前 n 位；理由译文固定取第 n 位（ban 为 null 时末位是
+  // 标题，不能用 .at(-1)）。
+  for (const [index, translated] of translatedContents
+    .slice(0, titleCount)
+    .entries()) {
     if (translated !== undefined) {
       rows[index].translatedTitle = translated;
     }
   }
+  const translatedReason =
+    ban === null ? undefined : translatedContents[titleCount];
   return {
     lang,
     rows,
@@ -301,8 +316,9 @@ export async function loader({ request }: Route.LoaderArgs) {
         : (lookupSuburb(profile.homeSuburb, profile.homeCity) ?? null),
     // 被 Ban 的提示（#2010）：只下发理由与到期（operatorId / bannedAt
     // 是 Operator 侧审计数据，不离开服务端），形状照 /worker/me（#2009），
-    // expiresAt 转 ISO 供组件按界面语言格式化。被 Ban 时列表照常显示
-    //（不隐藏 Job；Grab 被拦由 #747 的门面负责）。
+    // expiresAt 转 ISO 供组件按界面语言格式化。translatedReason 只在真
+    // 的拿到译文时才加键（#3534）：同语言与上游失败都不留这个键。被 Ban
+    // 时列表照常显示（不隐藏 Job；Grab 被拦由 #747 的门面负责）。
     ban:
       ban === null
         ? null
@@ -310,6 +326,9 @@ export async function loader({ request }: Route.LoaderArgs) {
             reason: ban.reason,
             expiresAt:
               ban.expiresAt === null ? null : ban.expiresAt.toISOString(),
+            ...(translatedReason === undefined
+              ? {}
+              : { translatedReason }),
           },
     // 受限横幅（#2815 X9）：只有没被 Ban 且 grabBlock 是 suspended 时
     // 才下发——同时被 Ban 时只出 Ban 横幅。判断必须用 grabBlock，不能
