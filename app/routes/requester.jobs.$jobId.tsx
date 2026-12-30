@@ -3355,9 +3355,15 @@ export default function RequesterJobDetailPage() {
   // 写明「待付款」/「未扣款」；其余状态照旧「Total due」。
   // #2809：Organization 名义等扣款结果的单合计行写「付款处理中」，与状态签
   // 一致，页面不出现「待付款」。
+  // #3423：个人付款回跳等 webhook（#3406 的 confirming 状态）合计行同样
+  // 换「付款确认中」，与状态签一致；用 confirmingPayment（带轮询次数
+  // 上限）而不是 loader 的 awaitingPaymentConfirmation，计满后与状态签
+  // 一起回落「待付款」。
   let totalLabel = t(lang, "common.price.total");
   if (status === "pendingPayment" && orgChargeProcessing) {
     totalLabel = t(lang, "requester.jobDetail.totalProcessingPayment");
+  } else if (status === "pendingPayment" && confirmingPayment) {
+    totalLabel = t(lang, "requester.jobDetail.totalConfirmingPayment");
   } else if (status === "pendingPayment") {
     totalLabel = t(lang, "requester.jobDetail.totalAwaitingPayment");
   } else if (status === "paymentFailed") {

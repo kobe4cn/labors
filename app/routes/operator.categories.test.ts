@@ -174,6 +174,7 @@ describe("/operator/categories loader：列表内容", () => {
     warrantyDays: number;
     serviceFee: string;
     feeFollowsGlobal: boolean;
+    serviceFeeOff: boolean;
     paymentFee: string;
     paymentFeeMode: "global" | "custom" | "off";
     evidenceType: string;
@@ -303,6 +304,8 @@ describe("/operator/categories loader：列表内容", () => {
       // 全局当前生效的是初始排期 5% + NZ$0.00；残留列值 0% + NZ$0.00 不能透出。
       expect(plumbing!.serviceFee).toBe("5% + NZ$0.00");
       expect(plumbing!.feeFollowsGlobal).toBe(true);
+      // 跟随全局的行不是「不收」（#3480）：哪怕残留列值是 0/0。
+      expect(plumbing!.serviceFeeOff).toBe(false);
     });
 
     it("单独设置的 Category：照旧显示自己的费率", async () => {
@@ -349,6 +352,49 @@ describe("/operator/categories loader：列表内容", () => {
       plumbing = rows.find((row) => row.id === "plumbing");
       expect(plumbing!.serviceFee).toBe("1% + NZ$0.05");
       expect(plumbing!.feeFollowsGlobal).toBe(true);
+    });
+  });
+
+  // 「不收」（#3480，#3426 方案 A）：loader 只下发 serviceFeeOff 标记，
+  // 显示串仍是格式化费率（渲染层按标记换成「不收」文案）。口径是
+  // 「单独设置（无跟随标记）且 0/0」——手填「自定义 0%」存的也是这个
+  // 形态，两者显示一致、计费一致。
+  describe("不收的服务费列（#3480）", () => {
+    it("单独设置 0/0：serviceFeeOff 为 true，serviceFee 仍是 0% + NZ$0.00；其他跟随全局的行不受影响", async () => {
+      const plumbing = (await state.repo!.getCategory("plumbing"))!;
+      const { feeFollowsGlobal: _follows, ...separate } = plumbing;
+      await state.repo!.saveCategory({
+        ...separate,
+        serviceFeeRate: { bps: 0, fixed: 0 },
+      });
+      const rows = await loadAsOperator("general");
+      const plumbingRow = rows.find((row) => row.id === "plumbing");
+
+      expect(plumbingRow!.serviceFeeOff).toBe(true);
+      expect(plumbingRow!.serviceFee).toBe("0% + NZ$0.00");
+      expect(plumbingRow!.feeFollowsGlobal).toBe(false);
+      // 否定断言前置：其他跟随全局的行不是「不收」，不是整列都换文案。
+      expect(rows.find((row) => row.id === "delivery")!.serviceFeeOff).toBe(
+        false,
+      );
+    });
+
+    it("跟随全局且全局本身 0/0：仍按跟随全局下发，serviceFeeOff 为 false", async () => {
+      await state.repo!.appendFeeRateSchedule({
+        effectiveFrom: new Date(Date.now() - 1_000),
+        rates: {
+          serviceFee: { bps: 0, fixed: 0 },
+          paymentFee: { bps: 270, fixed: 30 },
+        },
+        createdBy: "operator-test",
+        createdAt: new Date(),
+      });
+      const rows = await loadAsOperator("general");
+      const plumbing = rows.find((row) => row.id === "plumbing");
+
+      expect(plumbing!.serviceFee).toBe("0% + NZ$0.00");
+      expect(plumbing!.feeFollowsGlobal).toBe(true);
+      expect(plumbing!.serviceFeeOff).toBe(false);
     });
   });
 

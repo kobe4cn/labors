@@ -717,7 +717,7 @@ test.describe.serial("费率走通：排期到点生效前后各页金额（#299
     // ---- 财务：从 Operator Job 详情「Funds ledger」进 Job B 资金流水：
     // 分录类型「Payment Fee」一行 NZ$3.90，Totals——Collected 是实收三项
     // 合计 NZ$123.90、Payment Fee NZ$3.90；#3427 起净额 0 的行不显示，
-    // 零费率的 Platform service fee（NZ$0.00）不再列出。----
+    // 零费率的 Platform Service Fee（NZ$0.00）不再列出。----
     await openOperatorJobDetail(finance, jobBId);
     await expect(
       finance.getByRole("heading", { level: 1, name: JOB_B.title, exact: true }),
@@ -736,7 +736,7 @@ test.describe.serial("费率走通：排期到点生效前后各页金额（#299
     // 不写分录，FEE-009，与 Top-up / 退款口径一致）。
     await expect(ledgerRows).toHaveCount(2);
     await expect(ledgerRows.nth(0).locator("td").nth(1)).toHaveText(
-      "Secured amount",
+      "Secured Amount",
     );
     await expect(ledgerRows.nth(0).locator("td").nth(2)).toHaveText(
       nzd(PRICE_CENTS),
