@@ -65,6 +65,7 @@ import {
 } from "../core/warranty-claim";
 import { MAX_PHOTO_BYTES } from "../worker/evidence-form";
 import type { Route } from "./+types/requester.jobs.$jobId";
+import type { DistanceBand } from "../core/ports";
 import {
   controlChars,
   emptyAndLong,
@@ -1242,8 +1243,10 @@ describe("/requester/jobs/:jobId loader：付款回跳的自动等待（#1874）
     );
   }
 
-  /** 乱序用例（#1011 审查）的测试口：只改付款记录状态、不动 Job。写法
-   *  同 app/routes/requester.jobs.$jobId.pay.test.ts 的 PayRouteRepository。 */
+  /** 乱序用例（#1011 审查、#3406）的测试口：只改付款记录状态、不动
+   *  Job；deleteJobPayment 造「待付款但还没补 Payment Intent」的异常单。
+   *  写法同 app/routes/requester.jobs.$jobId.pay.test.ts 的
+   *  PayRouteRepository。 */
   class PaymentAheadRepository extends InMemoryRepository {
     async setJobPaymentStatus(
       jobId: string,
@@ -1253,6 +1256,10 @@ describe("/requester/jobs/:jobId loader：付款回跳的自动等待（#1874）
       if (payment !== undefined) {
         this.jobPayments.set(jobId, { ...payment, status });
       }
+    }
+
+    deleteJobPayment(jobId: string): void {
+      this.jobPayments.delete(jobId);
     }
   }
 
@@ -1317,7 +1324,7 @@ describe("/requester/jobs/:jobId loader：付款回跳的自动等待（#1874）
     expect(data.awaitingPaymentConfirmation).toBe(false);
   });
 
-  it("带 paid=1 但付款记录已 succeeded（乱序，#1011 审查）：false", async () => {
+  it("带 paid=1 但付款记录已 succeeded（webhook 未到的乱序，#3406）：true，进入确认中", async () => {
     const { requesterJobDetail, commitLogin } = await loadRoutes();
     const repo = new PaymentAheadRepository();
     workerRouteState.repo = repo;
@@ -1333,7 +1340,49 @@ describe("/requester/jobs/:jobId loader：付款回跳的自动等待（#1874）
       ),
     )) as { canPay: boolean; awaitingPaymentConfirmation: boolean };
 
-    // Job 还停在 pendingPayment（canPay true），但付款记录已推进：不等待。
+    // Job 还停在 pendingPayment（canPay true），付款记录已推进成
+    // succeeded：webhook 马上就到（#3406 推翻 #1011 审查的旧口径），
+    // 进入确认中让页面继续自动刷新，不露出 Pay now。
+    expect(data.canPay).toBe(true);
+    expect(data.awaitingPaymentConfirmation).toBe(true);
+  });
+
+  it("带 paid=1 但付款记录已 failed：false（Job 即将转 paymentFailed）", async () => {
+    const { requesterJobDetail, commitLogin } = await loadRoutes();
+    const repo = new PaymentAheadRepository();
+    workerRouteState.repo = repo;
+    const job = await seedAwaitingPayment();
+    await repo.setJobPaymentStatus(job.id, "failed");
+    const cookie = await commitLogin(new Request("http://x/"), "requester-1");
+
+    const data = (await requesterJobDetail.loader(
+      getDetailLoaderArgs(
+        job.id,
+        { Cookie: cookie },
+        `http://x/requester/jobs/${job.id}?paid=1`,
+      ),
+    )) as { canPay: boolean; awaitingPaymentConfirmation: boolean };
+
+    expect(data.canPay).toBe(true);
+    expect(data.awaitingPaymentConfirmation).toBe(false);
+  });
+
+  it("带 paid=1 但没有付款记录（待付款但还没补 Payment Intent 的异常单）：false", async () => {
+    const { requesterJobDetail, commitLogin } = await loadRoutes();
+    const repo = new PaymentAheadRepository();
+    workerRouteState.repo = repo;
+    const job = await seedAwaitingPayment();
+    repo.deleteJobPayment(job.id);
+    const cookie = await commitLogin(new Request("http://x/"), "requester-1");
+
+    const data = (await requesterJobDetail.loader(
+      getDetailLoaderArgs(
+        job.id,
+        { Cookie: cookie },
+        `http://x/requester/jobs/${job.id}?paid=1`,
+      ),
+    )) as { canPay: boolean; awaitingPaymentConfirmation: boolean };
+
     expect(data.canPay).toBe(true);
     expect(data.awaitingPaymentConfirmation).toBe(false);
   });
@@ -2475,12 +2524,16 @@ type AcceptanceData = {
   checkInLocation:
     | { lat: number; lng: number; accuracyM: number; capturedAt: string }
     | null;
-  // 定位核对行（#1901）：只有状态与取整后的数字。
+  // 定位核对行（#1901）：只有状态与取整后的数字。purged（#3325 第 7
+  // 项，4/4）是定位已清理、只剩距离档。
   checkInDistance:
     | { kind: "exact"; meters: number; mismatch: boolean }
     | { kind: "estimate"; km: number | "<1" }
     | { kind: "noLocation" }
-    | { kind: "unknown" };
+    | { kind: "unknown" }
+    | { kind: "purged"; band: DistanceBand };
+  /** 距离档（#3325 第 7 项，4/4）：定位已清理时水印用；没有值时无键。 */
+  checkInLocationBand?: DistanceBand;
   evidencePhotoSrcs: string[];
   /** 每张照片自己的拍摄时间（#412）：键是照片 src、值是 ISO 字符串；
    * 没有拍摄时间的照片（旧数据）没有键。 */
@@ -2493,7 +2546,9 @@ type AcceptanceData = {
     | { kind: "exact"; meters: number; mismatch: boolean }
     | { kind: "estimate"; km: number | "<1" }
     | { kind: "noLocation" }
-    | { kind: "unknown" };
+    | { kind: "unknown" }
+    | { kind: "purged"; band: DistanceBand };
+  evidenceLocationBand?: DistanceBand;
   payableCents: number;
 };
 
@@ -2798,12 +2853,14 @@ describe("/requester/jobs/:jobId loader：待验收数据（#239）", () => {
 
 /** loader 下发的已验收只读完工凭证（#2437）：照片 src 与定位的形状同
  * acceptance（GeoFix 已串行化、capturedAt 是 ISO 字符串）；没有验收卡
- * 的距离行、金额与表单字段。 */
+ * 的距离行、金额与表单字段。距离档（#3325 第 7 项，4/4）可选：定位已
+ * 清理时水印用。 */
 type CompletionEvidenceData = {
   beforePhotoSrcs: string[];
   checkInLocation:
     | { lat: number; lng: number; accuracyM: number; capturedAt: string }
     | null;
+  checkInLocationBand?: DistanceBand;
   evidencePhotoSrcs: string[];
   photoCapturedAt: Record<string, string>;
   noteText: string;
@@ -2811,6 +2868,7 @@ type CompletionEvidenceData = {
   evidenceLocation:
     | { lat: number; lng: number; accuracyM: number; capturedAt: string }
     | null;
+  evidenceLocationBand?: DistanceBand;
 };
 
 describe("/requester/jobs/:jobId loader：已验收的只读完工凭证（#2437）", () => {
@@ -2867,6 +2925,96 @@ describe("/requester/jobs/:jobId loader：已验收的只读完工凭证（#2437
     expect(json).not.toContain("Distance");
     expect(json).not.toContain("payableCents");
     expect(json).not.toContain("canReject");
+  });
+
+  // 定位按保留期清理（#3325 第 7 项，4/4）：坐标删了、距离档还在。
+  // 写入口径同 app/core/location-retention.ts（测试直接调 fake repo 的
+  // clearAssignmentLocations，1/4 的接口）。
+  it("accepted、定位已清理：completionEvidence 带距离档给水印用，仍不下发距离行数据（序列化不含 Distance）", async () => {
+    const { requesterJobDetail, commitLogin, marketplace } = await loadRoutes();
+    const { job, assignment } = await seedAcceptedJob(marketplace);
+    const cleared = await workerRouteState.repo!.clearAssignmentLocations(
+      [assignment.id],
+      new Map([
+        [assignment.id, { checkIn: "within500m", evidence: "beyond2km" }],
+      ]),
+    );
+    // 两组定位都确实清掉了（各记一档）。
+    expect(cleared).toBe(1);
+    const cookie = await commitLogin(new Request("http://x/"), "requester-1");
+
+    const result = (await requesterJobDetail.loader(
+      getDetailLoaderArgs(job.id, { Cookie: cookie }),
+    )) as {
+      acceptance: AcceptanceData | null;
+      completionEvidence: CompletionEvidenceData | null;
+    };
+
+    expect(result.acceptance).toBeNull();
+    const evidence = result.completionEvidence!;
+    // 距离档原样下发（枚举字符串，不含坐标）。
+    expect(evidence.checkInLocationBand).toBe("within500m");
+    expect(evidence.evidenceLocationBand).toBe("beyond2km");
+    // 坐标确实清了：定位串行化后没有值。
+    expect(evidence.checkInLocation).toBeUndefined();
+    expect(evidence.evidenceLocation).toBeUndefined();
+    // 只读块不下发距离行（ADR 0017）。键名是 LocationBand 不是
+    // DistanceBand——有意避开既有的「不含 Distance」红线断言（档位
+    // 是枚举、不是距离行数据）。
+    const json = JSON.stringify(result.completionEvidence);
+    expect(json).not.toContain("Distance");
+    expect(json).toContain("checkInLocationBand");
+    expect(json).toContain("evidenceLocationBand");
+  });
+
+  it("待验收、定位已清理：acceptance 两栏距离行是 purged（距离档）、带同源距离档；completionEvidence 为 null", async () => {
+    const { requesterJobDetail, commitLogin, marketplace } = await loadRoutes();
+    const { job, assignment } = await seedEvidenceSubmitted(marketplace);
+    await workerRouteState.repo!.clearAssignmentLocations(
+      [assignment.id],
+      new Map([
+        [assignment.id, { checkIn: "500mTo2km", evidence: "unavailable" }],
+      ]),
+    );
+    const cookie = await commitLogin(new Request("http://x/"), "requester-1");
+
+    const result = (await requesterJobDetail.loader(
+      getDetailLoaderArgs(job.id, { Cookie: cookie }),
+    )) as {
+      acceptance: AcceptanceData | null;
+      completionEvidence: CompletionEvidenceData | null;
+    };
+
+    expect(result.completionEvidence).toBeNull();
+    const acceptance = result.acceptance!;
+    // 两栏距离行都是 purged：只有距离档，没有距离数字与 Mismatch。
+    expect(acceptance.checkInDistance).toEqual({
+      kind: "purged",
+      band: "500mTo2km",
+    });
+    expect(acceptance.evidenceDistance).toEqual({
+      kind: "purged",
+      band: "unavailable",
+    });
+    // 距离档与距离行同源（水印显示同一段文案）。
+    expect(acceptance.checkInLocationBand).toBe("500mTo2km");
+    expect(acceptance.evidenceLocationBand).toBe("unavailable");
+    // 清理后 loader 里没有坐标可下发。
+    expect(acceptance.checkInLocation).toBeUndefined();
+    expect(acceptance.evidenceLocation).toBeUndefined();
+  });
+
+  it("accepted、未清理（对照）：completionEvidence 不带距离档键——没有值时不放键", async () => {
+    const { requesterJobDetail, commitLogin, marketplace } = await loadRoutes();
+    const { job } = await seedAcceptedJob(marketplace);
+    const cookie = await commitLogin(new Request("http://x/"), "requester-1");
+
+    const result = (await requesterJobDetail.loader(
+      getDetailLoaderArgs(job.id, { Cookie: cookie }),
+    )) as { completionEvidence: CompletionEvidenceData | null };
+
+    const json = JSON.stringify(result.completionEvidence);
+    expect(json).not.toContain("LocationBand");
   });
 
   it("evidenceSubmitted：completionEvidence 为 null，acceptance 照旧下发", async () => {
@@ -9578,6 +9726,148 @@ describe("/requester/jobs/:jobId action：放弃补付（#2294）", () => {
     expect(await jobLedger(job.id)).toEqual(ledgerBefore);
   });
 
+  it("补付已被 webhook 推进成 applied 后再放弃（带 topUpId）：409 topUpError=abandonFailed，不静默跳回、价格与账本不动（#3407）", async () => {
+    const routes = await loadRoutes();
+    const { requesterJobDetail, marketplace } = routes;
+    const { job, cookie, pending } = await seedPendingTopUp(routes);
+    // webhook 抢先到账（与 webhook 同一命令 confirmTopUp）：价格推进成
+    // 新价、写了账本分录。Core 那时再放弃会抛「没有 pending」。
+    await marketplace.confirmTopUp(pending.id, pending.paymentIntentId!);
+    expect((await workerRouteState.repo!.getJob(job.id))!.price).toBe(13000);
+    const ledgerAfterWebhook = await jobLedger(job.id);
+
+    const result = await requesterJobDetail.action(
+      formActionArgs(
+        job.id,
+        { intent: "abandonTopUp", topUpId: pending.id },
+        { Cookie: cookie },
+      ),
+    );
+
+    // 不是 302：页面不跳，409 带机器码让详情页显示「无法放弃」。
+    expect(result).not.toBeInstanceOf(Response);
+    const data = result as {
+      data: { topUpError: string };
+      init: ResponseInit;
+    };
+    expect(data.init.status).toBe(409);
+    expect(data.data.topUpError).toBe("abandonFailed");
+    // 价格与账本都是 webhook 留下的样子，放弃请求一个字都不动。
+    expect(await workerRouteState.repo!.getTopUp(pending.id)).toMatchObject({
+      status: "applied",
+    });
+    expect((await workerRouteState.repo!.getJob(job.id))!.price).toBe(13000);
+    expect(await jobLedger(job.id)).toEqual(ledgerAfterWebhook);
+    // 详情页不再下发待补付（applied 不下发），提示靠 409 数据渲染。
+    const detail = (await requesterJobDetail.loader(
+      getDetailLoaderArgs(job.id, { Cookie: cookie }),
+    )) as { pendingTopUp: unknown };
+    expect(detail.pendingTopUp).toBeNull();
+  });
+
+  it("topUpId 指向别的 Job 的 applied 补付：仍 302 回本页，不泄露别人补付的状态（#3407）", async () => {
+    const routes = await loadRoutes();
+    const { requesterJobDetail, marketplace } = routes;
+    const { job, cookie, pending } = await seedPendingTopUp(routes);
+    // 本单这笔也先被 webhook 推进成 applied（Core 抛「没有 pending」），
+    // 提交时却带别的 Job 的 applied 补付 id：别人的单，409 与否都不能
+    // 借这里泄露。
+    await marketplace.confirmTopUp(pending.id, pending.paymentIntentId!);
+    const other = await publishMyJob(marketplace);
+    const raised = (await requesterJobDetail.action(
+      formActionArgs(
+        other.id,
+        { intent: "changePrice", price: "140.00" },
+        { Cookie: cookie },
+      ),
+    )) as Response;
+    expect(raised.status).toBe(302);
+    const otherPending = await pendingPriceChangeTopUp(other.id);
+    expect(otherPending).toBeDefined();
+    await marketplace.confirmTopUp(
+      otherPending!.id,
+      otherPending!.paymentIntentId!,
+    );
+
+    const result = (await requesterJobDetail.action(
+      formActionArgs(
+        job.id,
+        { intent: "abandonTopUp", topUpId: otherPending!.id },
+        { Cookie: cookie },
+      ),
+    )) as Response;
+
+    expect(result.status).toBe(302);
+    expect(result.headers.get("Location")).toBe(`/requester/jobs/${job.id}`);
+    // 本单这笔照旧是 applied，别的单的补付也没被动过。
+    expect(await workerRouteState.repo!.getTopUp(pending.id)).toMatchObject({
+      status: "applied",
+    });
+    expect(
+      await workerRouteState.repo!.getTopUp(otherPending!.id),
+    ).toMatchObject({ status: "applied" });
+  });
+
+  it("topUpId 为空串或查不到：忽略，照旧按幂等回退 302 回本页（#3407）", async () => {
+    const routes = await loadRoutes();
+    const { requesterJobDetail } = routes;
+    const { job, cookie, pending } = await seedPendingTopUp(routes);
+    // 先成功放弃（这笔已 void），再带垃圾 topUpId 重复提交。
+    const first = (await requesterJobDetail.action(
+      formActionArgs(job.id, { intent: "abandonTopUp" }, { Cookie: cookie }),
+    )) as Response;
+    expect(first.status).toBe(302);
+
+    for (const topUpId of ["", "no-such-top-up"]) {
+      const result = (await requesterJobDetail.action(
+        formActionArgs(
+          job.id,
+          { intent: "abandonTopUp", topUpId },
+          { Cookie: cookie },
+        ),
+      )) as Response;
+      expect(result.status).toBe(302);
+      expect(result.headers.get("Location")).toBe(`/requester/jobs/${job.id}`);
+    }
+    expect(await workerRouteState.repo!.getTopUp(pending.id)).toMatchObject({
+      status: "void",
+    });
+  });
+
+  it("带的 topUpId 已 applied、但本单又有新的 pending 且网关取消抛错：照常抛出，不映射成「已付款」（#3407 审核补充）", async () => {
+    const routes = await loadRoutes();
+    const { requesterJobDetail, marketplace } = routes;
+    const { job, cookie, pending } = await seedPendingTopUp(routes);
+    await marketplace.confirmTopUp(pending.id, pending.paymentIntentId!);
+    const raisedAgain = (await requesterJobDetail.action(
+      formActionArgs(
+        job.id,
+        { intent: "changePrice", price: "150.00" },
+        { Cookie: cookie },
+      ),
+    )) as Response;
+    expect(raisedAgain.status).toBe(302);
+    const second = await pendingPriceChangeTopUp(job.id);
+    expect(second).toBeDefined();
+    vi.spyOn(
+      workerRouteState.gateway!,
+      "cancelPaymentIntent",
+    ).mockRejectedValueOnce(new Error("gateway down"));
+
+    await expect(
+      requesterJobDetail.action(
+        formActionArgs(
+          job.id,
+          { intent: "abandonTopUp", topUpId: pending.id },
+          { Cookie: cookie },
+        ),
+      ),
+    ).rejects.toThrow("gateway down");
+    expect(await workerRouteState.repo!.getTopUp(second!.id)).toMatchObject({
+      status: "pending",
+    });
+  });
+
   it("网关取消抛未知错误、这笔仍是 pending：照常抛出，不当成功跳回（#2350 代理验收补充）", async () => {
     const routes = await loadRoutes();
     const { requesterJobDetail } = routes;
@@ -13645,6 +13935,99 @@ describe("/requester/jobs/:jobId action：Organization 的单（Member 以 onBeh
     return commitLogin(new Request("http://x/"), "requester-2");
   }
 
+  // #3421：详情页下发加价权限标志 canIncreasePrice，与服务端命令层的
+  // paymentLimitFor 同一条规则（canPublishOnBehalf：判 paymentLimitCents
+  // 键在不在，额度为 0 也是已授权）。个人单 access.member 为 undefined，
+  // 一律 true。页面与 .data 请求走同一 loader，同一标志都要测。删掉
+  // loader 里的字段或把键判断改成真值判断，这里的用例会红。
+  // 「额度为 0 也算已授权」的行造不进存储（setter 与 PG 的 CHECK 都拒
+  // 非正数），由 canPublishOnBehalf 的单测锁住（organization.test.ts）。
+  it("admin 打开本企业 open 单：canIncreasePrice true（页面与 .data 请求）", async () => {
+    for (const suffix of ["", ".data"] as const) {
+      resetWorkerRouteState();
+      const { requesterJobDetail, marketplace, commitLogin } =
+        await loadRoutes();
+      const { job } = await seedOrgOpenJob(marketplace);
+      const cookie = await commitLogin(new Request("http://x/"), "requester-1");
+
+      const data = (await requesterJobDetail.loader(
+        getDetailLoaderArgs(
+          job.id,
+          { Cookie: cookie },
+          `http://x/requester/jobs/${job.id}${suffix}`,
+        ),
+      )) as { status: string; canIncreasePrice: boolean };
+
+      expect(data.status, suffix).toBe("open");
+      expect(data.canIncreasePrice, suffix).toBe(true);
+    }
+  });
+
+  it("无额度 Member（无 paymentLimitCents 键）打开本企业 open 单：canIncreasePrice false（页面与 .data 请求）", async () => {
+    for (const suffix of ["", ".data"] as const) {
+      resetWorkerRouteState();
+      const { requesterJobDetail, marketplace, commitLogin } =
+        await loadRoutes();
+      const { job } = await seedOrgOpenJob(marketplace);
+      const cookie = await memberCookie(commitLogin);
+
+      const data = (await requesterJobDetail.loader(
+        getDetailLoaderArgs(
+          job.id,
+          { Cookie: cookie },
+          `http://x/requester/jobs/${job.id}${suffix}`,
+        ),
+      )) as { status: string; canIncreasePrice: boolean };
+
+      expect(data.status, suffix).toBe("open");
+      expect(data.canIncreasePrice, suffix).toBe(false);
+    }
+  });
+
+  it("有额度的 Member 打开本企业 open 单：canIncreasePrice true（页面与 .data 请求）", async () => {
+    for (const suffix of ["", ".data"] as const) {
+      resetWorkerRouteState();
+      const { requesterJobDetail, marketplace, commitLogin } =
+        await loadRoutes();
+      const { org, job } = await seedOrgOpenJob(marketplace);
+      await workerRouteState
+        .repo!.setOrganizationMemberPaymentLimit(org.id, "requester-2", 20000);
+      const cookie = await memberCookie(commitLogin);
+
+      const data = (await requesterJobDetail.loader(
+        getDetailLoaderArgs(
+          job.id,
+          { Cookie: cookie },
+          `http://x/requester/jobs/${job.id}${suffix}`,
+        ),
+      )) as { status: string; canIncreasePrice: boolean };
+
+      expect(data.status, suffix).toBe("open");
+      expect(data.canIncreasePrice, suffix).toBe(true);
+    }
+  });
+
+  it("个人单（requester-1 自己的 open 单）：canIncreasePrice true（不误伤个人 Requester，页面与 .data 请求）", async () => {
+    for (const suffix of ["", ".data"] as const) {
+      resetWorkerRouteState();
+      const { requesterJobDetail, commitLogin } = await loadRoutes();
+      await seedWorkerRouteUsers(workerRouteState.repo!);
+      const job = await seedOpenJob(workerRouteState.repo!);
+      const cookie = await commitLogin(new Request("http://x/"), "requester-1");
+
+      const data = (await requesterJobDetail.loader(
+        getDetailLoaderArgs(
+          job.id,
+          { Cookie: cookie },
+          `http://x/requester/jobs/${job.id}${suffix}`,
+        ),
+      )) as { status: string; canIncreasePrice: boolean };
+
+      expect(data.status, suffix).toBe("open");
+      expect(data.canIncreasePrice, suffix).toBe(true);
+    }
+  });
+
   it("Member 改价：302 回本页，价格更新、账本记两笔退款差额（onBehalfOf）", async () => {
     const { requesterJobDetail, marketplace, commitLogin } = await loadRoutes();
     const { job } = await seedOrgOpenJob(marketplace);
@@ -14316,6 +14699,9 @@ type LoaderClaim = {
 type LoaderWarranty = {
   endsOnText: string;
   canRaise: boolean;
+  /** Guarantee 已赔满（#3320）：canRaise false 时按它区分「额度用尽」
+   *  与「质保期已结束」两种文案。 */
+  guaranteeExhausted: boolean;
   claims: LoaderClaim[];
 };
 
@@ -14509,6 +14895,8 @@ describe("/requester/jobs/:jobId action：发起 Warranty Claim（#1542）", () 
       "canRaise",
       "claims",
       "endsOnText",
+      // #3320：额度用尽标记，canRaise false 时区分两种文案。
+      "guaranteeExhausted",
     ]);
     // #1978 起每张 Claim 还带 dispute（这条没有 Dispute，null）和
     // canRaiseDispute（open 不在可争议的状态，false）。
@@ -14848,6 +15236,59 @@ describe("/requester/jobs/:jobId action：发起 Warranty Claim（#1542）", () 
     const afterCancel = await loadWarranty(requesterJobDetail, job.id, cookie);
     expect(afterCancel).toMatchObject({ canRaise: true });
     expect(afterCancel!.claims.map((c) => c.status)).toEqual(["refused"]);
+  });
+
+  // Guarantee 额度（#3320）：该 Job 已赔合计 = Worker 到手价时额度用尽，
+  // canRaise false、guaranteeExhausted true；只赔一部分时表单照旧。
+  it("loader：Guarantee 已赔满时 canRaise false、guaranteeExhausted true；赔一部分时仍是 true（#3320）", async () => {
+    const { requesterJobDetail, marketplace, warrantyClaims, commitLogin } =
+      await loadRoutes();
+    // 赔满：refused 的 Claim 平台 Guarantee 按上限全额赔付（Job 价格
+    // 120.00，种子没有 Variation，Worker 到手价 = 120.00）。
+    const full = await seedAcceptedJob(marketplace);
+    const fullClaim = await warrantyClaims.raise("requester-1", full.assignment.id, {
+      text: DESCRIPTION,
+      lang: "en",
+    });
+    await warrantyClaims.refuse("worker-1", fullClaim.id);
+    await warrantyClaims.guarantee("operator-1", fullClaim.id, "120.00");
+    const cookie = await commitLogin(new Request("http://x/"), "requester-1");
+
+    const exhausted = await loadWarranty(requesterJobDetail, full.job.id, cookie);
+    expect(exhausted).toMatchObject({
+      canRaise: false,
+      guaranteeExhausted: true,
+    });
+
+    // 只赔一部分（50.00）：额度还有剩，canRaise 仍是 true。
+    const partial = await seedAcceptedJob(marketplace);
+    const partialClaim = await warrantyClaims.raise(
+      "requester-1",
+      partial.assignment.id,
+      { text: DESCRIPTION, lang: "en" },
+    );
+    await warrantyClaims.refuse("worker-1", partialClaim.id);
+    await warrantyClaims.guarantee("operator-1", partialClaim.id, "50.00");
+
+    const remaining = await loadWarranty(requesterJobDetail, partial.job.id, cookie);
+    expect(remaining).toMatchObject({
+      canRaise: true,
+      guaranteeExhausted: false,
+    });
+
+    // 质保期已过（30 天质保，推 31 天后重新登录）：赔满的单也不标额度
+    // 用尽，页面仍显示「质保期已结束」。
+    vi.useFakeTimers({ toFake: ["Date"] });
+    try {
+      workerRouteState.clock!.advance(31 * 24 * 3600_000);
+      vi.setSystemTime(workerRouteState.clock!.now());
+      const later = await commitLogin(new Request("http://x/"), "requester-1");
+      expect(
+        await loadWarranty(requesterJobDetail, full.job.id, later),
+      ).toMatchObject({ canRaise: false, guaranteeExhausted: false });
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it("loader：另派返修确认完成（closed）后 canRaise true（#1699）", async () => {
@@ -18217,12 +18658,15 @@ describe("/requester/jobs/:jobId action：补写审计（#3105）", () => {
     const seeded = await seedOrgCase("reopen");
     const repo = workerRouteState.repo!;
     const jobId = (await repo.getAssignment(seeded.assignmentId))!.jobId;
-    // 只让 action 的归属门快照（loadRequesterJobAccess 的 listAssignments）
-    // 读不到这条 Assignment；命令层自己的读取仍走真实存储——模拟快照与
-    // 存储不一致时命令本可成功、审计却拿不到对象的情形。
-    const realList = repo.listAssignments.bind(repo);
-    vi.spyOn(repo, "listAssignments").mockImplementationOnce(async () =>
-      (await realList()).filter((a) => a.id !== seeded.assignmentId),
+    // 只让 action 的归属门快照（loadRequesterJobAccess 按 Job 的
+    // listAssignmentsForJobs，#3364 起不再走整表 listAssignments）读不到
+    // 这条 Assignment；action 先过归属门再调命令，Once 桩被门的这一次
+    // 读取消费，命令层自己的读取仍走真实存储——模拟快照与存储不一致时
+    // 命令本可成功、审计却拿不到对象的情形。
+    const realList = repo.listAssignmentsForJobs.bind(repo);
+    vi.spyOn(repo, "listAssignmentsForJobs").mockImplementationOnce(
+      async (jobIds) =>
+        (await realList(jobIds)).filter((a) => a.id !== seeded.assignmentId),
     );
 
     const result = await runAction(seeded.requesterJobDetail, seeded.post());

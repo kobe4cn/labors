@@ -101,6 +101,50 @@ async function noShowJudged(judgedAt: Date) {
   return { ...ctx, job, assignment, judgedAt };
 }
 
+/**
+ * 判定好的 No-show 企业单：creator 建组织（管理员），extraMembers 按顺序
+ * 加入（管理员的通知顺序随加入顺序），发布人记为 publishedBy，照
+ * no-show-rule.test.ts 的 Organization 用例：发布 → Grab → 跑一轮
+ * noShowRule。断言判定成功，避免「没判定上导致后面不动」空过。
+ */
+async function orgNoShowJudged(
+  ctx: ReturnType<typeof setup>,
+  extraMembers: Array<{ userId: string; role: "member" | "admin" }>,
+  publishedBy: string,
+) {
+  await grantPlumberCredential(ctx.repo);
+  await ctx.repo.createUser({
+    id: "creator",
+    phone: "+64210000010",
+    role: "requester",
+  });
+  const org = await ctx.repo.createOrganizationWithAdmin(
+    { name: "Acme Ltd", nzbn: "1234567890123", createdAt: NOW },
+    "creator",
+  );
+  for (let i = 0; i < extraMembers.length; i += 1) {
+    const { userId, role } = extraMembers[i];
+    await ctx.repo.createUser({
+      id: userId,
+      phone: `+6421000001${String(20 + i).padStart(2, "0")}`,
+      role: "requester",
+    });
+    await ctx.repo.addOrganizationMember({ orgId: org.id, userId, role });
+  }
+  const job = await ctx.marketplace.publishJob({
+    ...publishInput(org.id),
+    publishedBy,
+  });
+  const assignment = await ctx.marketplace.grab("w1", job.id);
+  ctx.clock.set(JUDGED_TWO_HOURS_FIRST);
+  await noShowRule({ repo: ctx.repo, notifier: new FakeNotifier() })(
+    ctx.clock.now(),
+  );
+  const judged = await ctx.marketplace.getAssignment(assignment.id);
+  expect(judged?.status).toBe("withdrawn");
+  return { org, job };
+}
+
 /** opsAlert 打一行 [ops-alert] 前缀的 console.error：只挑告警行断言。 */
 function opsAlertLines(spy: { mock: { calls: unknown[][] } }): string[] {
   return spy.mock.calls
@@ -610,54 +654,93 @@ describe("noShowAutoCancelRule", () => {
     );
   });
 
-  it("Organization 名下 Job：jobNoShowAutoCancelled 只发给发布 Member，orgId 与管理员不收（#2828，ADR 0007）", async () => {
+  it("Organization 名下 Job：发布 Member 与全部 Org Admin 各收一条，普通 Member 与 orgId 不收（#3346 口径）", async () => {
     const ctx = setup();
-    await grantPlumberCredential(ctx.repo);
-    // 照 no-show-rule.test.ts 的 Organization 用例建组织：creator 是管理员、
-    // m1 是普通 Member 且记为发布人。
-    await ctx.repo.createUser({
-      id: "creator",
-      phone: "+64210000010",
-      role: "requester",
-    });
-    await ctx.repo.createUser({
-      id: "m1",
-      phone: "+64210000012",
-      role: "requester",
-    });
-    const org = await ctx.repo.createOrganizationWithAdmin(
-      { name: "Acme Ltd", nzbn: "1234567890123", createdAt: NOW },
-      "creator",
-    );
-    await ctx.repo.addOrganizationMember({
-      orgId: org.id,
-      userId: "m1",
-      role: "member",
-    });
-    const job = await ctx.marketplace.publishJob({
-      ...publishInput(org.id),
-      publishedBy: "m1",
-    });
-    const assignment = await ctx.marketplace.grab("w1", job.id);
-    ctx.clock.set(JUDGED_TWO_HOURS_FIRST);
-    await noShowRule({ repo: ctx.repo, notifier: new FakeNotifier() })(
-      ctx.clock.now(),
-    );
-    expect((await ctx.marketplace.getAssignment(assignment.id))?.status).toBe(
-      "withdrawn",
+    const { org, job } = await orgNoShowJudged(
+      ctx,
+      [
+        { userId: "m1", role: "member" },
+        { userId: "m2", role: "member" },
+      ],
+      "m1",
     );
 
     ctx.clock.set(DEADLINE_TWO_HOURS_FIRST);
     await ctx.rule(ctx.clock.now());
 
-    // 守卫：确实取消了（否则「只发一个人」可能空过）。
+    // 守卫：确实取消了（否则「只发给两人」可能空过）。
     expect((await ctx.marketplace.getJob(job.id))?.status).toBe("cancelled");
+    // 整表比对：发布 Member 在前、管理员按加入顺序；事件只有 {kind, jobId}
+    //（#27 红线，不带金额）。
     expect(autoCancelledNotifications(ctx.notifier)).toEqual([
       {
         userId: "m1",
         event: { kind: "jobNoShowAutoCancelled", jobId: job.id },
       },
+      {
+        userId: "creator",
+        event: { kind: "jobNoShowAutoCancelled", jobId: job.id },
+      },
     ]);
+    // 非发布人的普通 Member 与 orgId 本身一条通知都不收。
+    expect(
+      ctx.notifier.items.filter(
+        (item) => item.userId === "m2" || item.userId === org.id,
+      ),
+    ).toEqual([]);
+  });
+
+  it("企业单发单人本身是 Org Admin 时只收一条，不重复（#3346 口径）", async () => {
+    const ctx = setup();
+    const { job } = await orgNoShowJudged(
+      ctx,
+      [{ userId: "org-admin2", role: "admin" }],
+      "creator",
+    );
+
+    ctx.clock.set(DEADLINE_TWO_HOURS_FIRST);
+    await ctx.rule(ctx.clock.now());
+
+    expect((await ctx.marketplace.getJob(job.id))?.status).toBe("cancelled");
+    // 发布人就是管理员：Set 去重后恰好一人一条，另一名管理员照收。
+    expect(autoCancelledNotifications(ctx.notifier)).toEqual([
+      {
+        userId: "creator",
+        event: { kind: "jobNoShowAutoCancelled", jobId: job.id },
+      },
+      {
+        userId: "org-admin2",
+        event: { kind: "jobNoShowAutoCancelled", jobId: job.id },
+      },
+    ]);
+  });
+
+  it("企业单取消后重放（再跑一轮规则）不重发 jobNoShowAutoCancelled", async () => {
+    const ctx = setup();
+    const { job } = await orgNoShowJudged(
+      ctx,
+      [{ userId: "m1", role: "member" }],
+      "m1",
+    );
+
+    ctx.clock.set(DEADLINE_TWO_HOURS_FIRST);
+    await ctx.rule(ctx.clock.now());
+    expect(autoCancelledNotifications(ctx.notifier)).toEqual([
+      {
+        userId: "m1",
+        event: { kind: "jobNoShowAutoCancelled", jobId: job.id },
+      },
+      {
+        userId: "creator",
+        event: { kind: "jobNoShowAutoCancelled", jobId: job.id },
+      },
+    ]);
+
+    // 重复推进：企业单同样只取消一次、通知不重发（沿用状态守卫）。
+    ctx.clock.advance(3_600_000);
+    await ctx.rule(ctx.clock.now());
+    expect((await ctx.marketplace.getJob(job.id))?.status).toBe("cancelled");
+    expect(autoCancelledNotifications(ctx.notifier)).toHaveLength(2);
   });
 
   it("publish 抛错只记日志（完整文案）：Job 照常 cancelled、无 ops 告警、通知一条没发", async () => {

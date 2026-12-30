@@ -14,7 +14,7 @@
 // 不改 job.price；开始前放弃把三项原路退回发单方，Job 回 open 后追加
 // 金额不进新 Assignment 的价格（#3048），所以 A2 重新抢单、验收只按
 // 原始价格 12000 付给 Worker——SECURED 净额 +12000 +3000 −3000 −12000
-// = 0。资金流水的「Platform service fee」「Payment Fee」是毛流入（含
+// = 0。资金流水的「Platform Service Fee」「Payment Fee」是毛流入（含
 // A1 的追加费、未扣退款），平衡式要减掉已退的 150 / 115。
 //
 // 费率：本文件按字母序排在 fee-rates-*（在收尾恢复初始费率）之后跑，
@@ -547,8 +547,10 @@ test("场景：A1 开始前放弃退 Variation 后改派 A2 验收，退款卡 =
     expect(payables[0]?.amount).toBe(FIRST_PRICE);
 
     // ---- 运营资金流水（第 4 方）：Job 详情 →「Funds ledger」（只有
-    // 财务看得到）：退款合计 = 手算；平衡式按毛流入口径减掉已退的两笔
-    // 追加费。预付合计 12970（12000 + 600 + 370）+ 补付 3265 = 16235。
+    // 财务看得到）：退款合计 = 手算（追加费的退款已派发成功，计入已退）；
+    // 平衡式用 #3427 的净额口径——服务费 / 手续费合计是净额，两笔追加费
+    // 都全额退回后各剩首付款那份。预付合计 12970（12000 + 600 + 370）+
+    // 补付 3265 = 16235。
     await withContext(
       browser,
       { viewport: DESKTOP, storageState: operatorState },
@@ -563,19 +565,16 @@ test("场景：A1 开始前放弃退 Variation 后改派 A2 验收，退款卡 =
         const collected = await totalCentsOf(page, "Collected");
         const refunded = await totalCentsOf(page, "Refunded to requester");
         const paidToWorker = await totalCentsOf(page, "Paid to workers");
-        const serviceFeeGross = await totalCentsOf(
+        const serviceFeeNet = await totalCentsOf(
           page,
-          "Platform service fee",
+          "Platform Service Fee",
         );
-        const paymentFeeGross = await totalCentsOf(page, "Payment Fee");
+        const paymentFeeNet = await totalCentsOf(page, "Payment Fee");
         expect(refunded).toBe(refundTotal);
         expect(collected).toBe(FIRST_PRICE + 600 + 370 + refundTotal);
         expect(paidToWorker).toBe(FIRST_PRICE);
         expect(collected).toBe(
-          refunded +
-            paidToWorker +
-            (serviceFeeGross - feeRefund.amount) +
-            (paymentFeeGross - paymentFeeRefund.amount),
+          refunded + paidToWorker + serviceFeeNet + paymentFeeNet,
         );
       },
     );

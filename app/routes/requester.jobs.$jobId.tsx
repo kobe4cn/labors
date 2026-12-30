@@ -68,6 +68,7 @@ import { canPublishOnBehalf } from "../core/organization";
 import { currentAssignmentForRow } from "../core/marketplace/current-assignment-for-row";
 import type {
   Assignment,
+  DistanceBand,
   GeoFix,
   Job,
   TopUp,
@@ -93,6 +94,7 @@ import {
 import {
   MAX_CLAIM_DESCRIPTION_LENGTH,
   RAISE_BLOCKING_CLAIM_STATUSES,
+  guaranteePaidForJob,
   type WarrantyClaimStatus,
 } from "../core/warranty-claim";
 import {
@@ -169,7 +171,11 @@ import {
   parseReopenEnd,
   toDateTimeLocalValue,
 } from "../requester/reopen-end-form";
-import { refundLineDisplay, type RefundLineDisplay } from "../requester/refund-status";
+import {
+  refundLineDisplay,
+  settledPartsCentsByEntry,
+  type RefundLineDisplay,
+} from "../requester/refund-status";
 import { loadRequesterJobAccess } from "../requester/job-access";
 import { parseClaimDescription } from "../requester/warranty-claim-form";
 import { parseWarrantyDisputeForm } from "../requester/warranty-dispute-form";
@@ -287,17 +293,27 @@ type AcceptanceDistanceData =
   | { kind: "exact"; meters: number; mismatch: boolean }
   | { kind: "estimate"; km: ReturnType<typeof roundDistanceKm> }
   | { kind: "noLocation" }
-  | { kind: "unknown" };
+  | { kind: "unknown" }
+  // 定位已按保留期清理（#3325 第 7 项，4/4）：坐标删了、距离档还在。
+  | { kind: "purged"; band: DistanceBand };
 
 /** 一栏的距离行数据（#1901）：locationCheckTarget 选对比点后判定；
  * 没有精确坐标才查 suburb 中心点（nz-suburbs 大表只在服务端动态
  * import，不进客户端 bundle，写法同 app/auth/commands.ts）。导出供
- * 测试与运营证据页（locationCheckView）对口径（#3347）。 */
+ * 测试与运营证据页（locationCheckView）对口径（#3347）。
+ * band（#3325 第 7 项，4/4）可选：清理时落库的距离档。fix 已清理
+ * （undefined）而 band 还在时下发 purged，不再查对比点；band 未给
+ * （从未提供定位，或清理时该相本来就没有定位）时照旧。不传 band
+ * 时行为与之前逐字相同（运营证据页对口径依赖这一点）。 */
 export async function acceptanceDistanceRow(
   job: Job,
   phase: LocationCheckPhase,
   fix: GeoFix | undefined,
+  band?: DistanceBand,
 ): Promise<AcceptanceDistanceData> {
+  if (fix === undefined && band !== undefined) {
+    return { kind: "purged", band };
+  }
   const { target, suburb, city } = locationCheckTarget(job, phase);
   let suburbCenter: LatLng | undefined;
   if (target === undefined) {
@@ -517,15 +533,20 @@ export async function loader({ request, params }: Route.LoaderArgs) {
   const canHide = job.status === "paymentFailed" && job.hiddenAt === undefined;
   // 付款回跳的自动等待（#1874）：URL 带 ?paid=1（付款页 return_url 拼的，
   // Stripe 会再追加自己的参数）且是本人待付款的单时，查一次付款记录，
-  // 仍是 pending 就让浏览器端每 2 秒重新取数、等 webhook 推进（约 1 秒
-  // 后到）。付款记录已不是 pending（#1011 审查的乱序：记录先于 Job 推
-  // 进）或不是回跳打开都不等待，行为不变；Organization 代看的单 canPay
-  // 为 false，不查、不轮询。只读 paid 一个参数，Stripe 的 client secret
+  // pending 或 succeeded（#3406：回跳先到、webhook 后到的乱序，记录已
+  // 成功但 Job 还没推进）都让浏览器端每 2 秒重新取数、等 webhook 推进
+  // （约 1 秒后到），页面显示「付款确认中」。failed 不等待（Job 即将转
+  // paymentFailed）、没有付款记录（还没补 Payment Intent 的异常单）或
+  // 不是回跳打开都不等待，行为不变；Organization 代看的单 canPay 为
+  // false，不查、不轮询。只读 paid 一个参数，Stripe 的 client secret
   // 不读、不下发、不打日志。
-  const awaitingPaymentConfirmation =
+  const returnedPayment =
     canPay && isPaymentReturn(new URL(request.url).searchParams)
-      ? (await repo.getJobPayment(job.id))?.status === "pending"
-      : false;
+      ? await repo.getJobPayment(job.id)
+      : undefined;
+  const awaitingPaymentConfirmation =
+    returnedPayment?.status === "pending" ||
+    returnedPayment?.status === "succeeded";
   // Organization 名义扣款的中间态（#2809）：以 Organization 名义发布
   // （publishedBy 有值，ADR 0007）的单由平台对 Organization 绑定的付款
   // 方式离线扣款（ADR 0010），扣款结果靠 Stripe webhook 推进（约 1 秒），
@@ -569,7 +590,16 @@ export async function loader({ request, params }: Route.LoaderArgs) {
             job,
             "checkIn",
             assignment.checkInLocation,
+            assignment.checkInDistanceBand,
           ),
+          // 距离档（#3325 第 7 项，4/4）：给水印用，与距离行同一段档位
+          // 文案。没有值（未清理、或清理时该相本来就没有定位）时不放键。
+          // 键名不带 Distance：completionEvidence 的序列化断言锁
+          // 「只读块不下发距离行（Distance）」，档位只是枚举、不是距离
+          // 行数据。
+          ...(assignment.checkInDistanceBand !== undefined && {
+            checkInLocationBand: assignment.checkInDistanceBand,
+          }),
           evidencePhotoSrcs: assignment.evidence.photoRefs.map(
             (ref) => `/photos/${ref}`,
           ),
@@ -584,7 +614,11 @@ export async function loader({ request, params }: Route.LoaderArgs) {
             job,
             "evidence",
             assignment.evidence.location,
+            assignment.evidenceDistanceBand,
           ),
+          ...(assignment.evidenceDistanceBand !== undefined && {
+            evidenceLocationBand: assignment.evidenceDistanceBand,
+          }),
           // 照片自己的拍摄时间（#412）：没有定位时水印显示在「未提供
           // 定位」前面；有定位时仍以定位里的采集时间为准。
           photoCapturedAt: photoCapturedAtData(assignment),
@@ -621,6 +655,14 @@ export async function loader({ request, params }: Route.LoaderArgs) {
             (ref) => `/photos/${ref}`,
           ),
           checkInLocation: geoFixData(assignment.checkInLocation),
+          // 距离档（#3325 第 7 项，4/4）：只读块的水印用（距离行不下发，
+          // ADR 0017）。没有值时不放键；键名同验收卡不带 Distance。
+          ...(assignment.checkInDistanceBand !== undefined && {
+            checkInLocationBand: assignment.checkInDistanceBand,
+          }),
+          ...(assignment.evidenceDistanceBand !== undefined && {
+            evidenceLocationBand: assignment.evidenceDistanceBand,
+          }),
           evidencePhotoSrcs: assignment.evidence.photoRefs.map(
             (ref) => `/photos/${ref}`,
           ),
@@ -720,25 +762,10 @@ export async function loader({ request, params }: Route.LoaderArgs) {
             repo.listGatewayRefundOutcomes([job.id]),
             repo.listGatewayRefundParts([job.id]),
           ]);
-          const partsCentsByEntry = new Map<string, Cents>();
-          for (const part of parts) {
-            // Stripe 还没退到账的 part（#2946、#2975：pending /
-            // requires_action 还在处理，failed / canceled 没退成，等运营
-            // 作废后重新派发）不进已退合计，该笔金额由 refundLineDisplay
-            // 落到处理中
-            if (
-              part.gatewayStatus === "pending" ||
-              part.gatewayStatus === "requires_action" ||
-              part.gatewayStatus === "failed" ||
-              part.gatewayStatus === "canceled"
-            ) {
-              continue;
-            }
-            partsCentsByEntry.set(
-              part.ledgerEntryId,
-              (partsCentsByEntry.get(part.ledgerEntryId) ?? 0) + part.amount,
-            );
-          }
+          // 还没退到账的 part（#2946、#2975，#3498 起与运营流水共用
+          // isSettledRefundPart）不进已退合计，该笔金额由
+          // refundLineDisplay 落到处理中
+          const partsCentsByEntry = settledPartsCentsByEntry(parts);
           return { refunds, shortfalls, partsCentsByEntry, parts };
         })()
       : { refunds: [], shortfalls: [], partsCentsByEntry: new Map(), parts: [] };
@@ -1456,19 +1483,26 @@ export async function loader({ request, params }: Route.LoaderArgs) {
         : {}),
     });
   }
+  // 本单剩余 Guarantee 额度（#3320）：Worker 到手价 − 该 Job 已赔合计
+  // （GUARANTEE → REQUESTER / PAYABLE:* 分录，含平台出资返修）。进行中
+  // 返修费不算：有进行中返修单时 Claim 是 reassigned，已被 openClaim 挡
+  // 住（canRaise false），表单本来就不出现。额度用尽只隐藏表单并说明
+  // 原因——提交时仍由 Core 的累计检查兜底，不会多赔。
+  const guaranteeRemaining =
+    workerPayableOnAcceptance(job.price, acceptedAssignment?.variations ?? []) -
+    guaranteePaidForJob(ledger, job.id);
+  // 额度用尽只在质保期内才算原因：质保期已过时仍显示「质保期已结束」。
+  const inWarranty =
+    acceptedAt !== undefined &&
+    isWithinWarranty(acceptedAt, job.category?.warrantyDays, new Date());
   const warranty =
     acceptedAssignment === undefined || warrantyDayKey === null
       ? null
       : {
           endsOnText: formatDayKey(warrantyDayKey, lang),
           canRaise:
-            acceptedAt !== undefined &&
-            openClaim === undefined &&
-            isWithinWarranty(
-              acceptedAt,
-              job.category?.warrantyDays,
-              new Date(),
-            ),
+            inWarranty && openClaim === undefined && guaranteeRemaining > 0,
+          guaranteeExhausted: inWarranty && guaranteeRemaining <= 0,
           claims: claimViews,
         };
   // 待补付（#2124，ADR 0018）：open 的单才有——补付期间 Job 仍按旧价
@@ -1558,6 +1592,13 @@ export async function loader({ request, params }: Route.LoaderArgs) {
     // checkedIn（Grab 后）、已判 No-show（#2602）都可取消；预估金额只在
     // open 之外的几种状态下发。
     canCancel: cancelGrabbed || row.status === "open",
+    // 加价权限（#3421，ADR 0010）：个人单（access.member 为 undefined）
+    // 与有发单权限的企业成员可加价；无 paymentLimitCents 键的 Member
+    // 加价会被命令层拒（403 paymentNotAuthorized，判定与服务端的
+    // paymentLimitFor 同一条规则的 canPublishOnBehalf），页面用它提前
+    // 禁提交并显示提示。降价与取消不受影响。纯布尔计算，不另查库。
+    canIncreasePrice:
+      access.member === undefined || canPublishOnBehalf(access.member),
     // No-show 全额退（#2602）：确认框换全退正文与两行金额，action 侧
     // 不需要单独分支（Core 的 cancelJob 自己分派）。
     cancelNoShow,
@@ -1651,7 +1692,8 @@ export async function loader({ request, params }: Route.LoaderArgs) {
     //（app/core/job-view.ts 把它列为 restricted）。
     canHide,
     // 付款回跳的自动等待（#1874）：true 时组件轮询等付款结果，期间隐藏
-    // Pay now、显示「正在确认付款」；付款推进后 loader 重跑自然变 false。
+    // Pay now、状态签与提示显示「付款确认中」（#3406）；付款推进后
+    // loader 重跑自然变 false。
     awaitingPaymentConfirmation,
     // Organization 名义扣款的中间态（#2809）：true 时状态签换成「付款
     // 处理中」、显示扣款提示并轮询等 webhook；状态推进成 open 后 loader
@@ -2202,6 +2244,26 @@ export async function action({ request, params }: Route.ActionArgs) {
           candidate.kind === "price_change" && candidate.status === "pending",
       );
       if (!stillPending) {
+        // webhook 抢先（PAY-040，#3407）：已没有 pending 时，这笔
+        // 可能已被 confirmTopUp 推进成 applied（钱已入账、价格已变）。
+        // 确认框带回提交时看到的那笔 topUpId，按 id 核对是本单的 Price
+        // Change 补付且已 applied → 409「无法放弃」，不静默跳回。topUpId
+        // 是页面带来的，不当信任输入：非字符串 / 空串忽略，按 id 查到后
+        // 还要核对 jobId——void、别的单的补付都不在此列，照旧走下面的
+        // 幂等回退。只在没有 pending 时判：还有别的 pending（网关故障等）
+        // 不映射成「已付款」，照旧上抛。
+        const topUpId = form.get("topUpId");
+        if (typeof topUpId === "string" && topUpId !== "") {
+          const applied = await repo.getTopUp(topUpId);
+          if (
+            applied !== undefined &&
+            applied.jobId === job.id &&
+            applied.kind === "price_change" &&
+            applied.status === "applied"
+          ) {
+            return topUpErrorData("abandonFailed");
+          }
+        }
         return redirect(`/requester/jobs/${params.jobId}`);
       }
       throw error;
@@ -2946,7 +3008,8 @@ export function shouldRevalidate({
  * 距离、超过 500 米（500 米整不算）加 Location Mismatch 标记；没有精确
  * 坐标显示按 suburb 中心点的估算、不判定。没有定位时照片水印已显示
  * 「未提供定位」、连中心点都查不到时无可展示的距离——两者都不渲染，
- * 不重复显示。精确距离文字与 Worker 弹窗、Operator 证据页共用
+ * 不重复显示；定位已清理（#3325 第 7 项，4/4）时显示距离档或「定位已
+ * 按保留期清理」。精确距离文字与 Worker 弹窗、Operator 证据页共用
  * formatExactDistance（米数满 1 km 换算成一位小数的公里，#2847）。 */
 function AcceptanceDistanceRow({
   lang,
@@ -2983,22 +3046,40 @@ function AcceptanceDistanceRow({
       </p>
     );
   }
+  // 定位已按保留期清理（#3325 第 7 项，4/4）：有距离档显示档位文案
+  //（与照片水印同一段字典文案），unavailable 没有档位、共用
+  // 「定位已按保留期清理」。noLocation / unknown 照旧不渲染。
+  if (check.kind === "purged") {
+    return (
+      <p className="text-sm text-muted-foreground">
+        {t(
+          lang,
+          check.band === "unavailable"
+            ? "common.location.purged"
+            : `common.location.band.${check.band}`,
+        )}
+      </p>
+    );
+  }
   return null;
 }
 
 /** 验收卡与已验收只读凭证块（#2437）共用的照片两栏 + 完工说明：照片
  * src、定位、拍摄时间与说明的口径完全一致。定位核对行（#1901）只在
  * 验收卡有——只读块不下发距离（ADR 0017），不传两个 distance 就不渲染。
- * 照片两栏并排（#407）：sm 以上左 Before、右 After，窄屏上下排；栏内
- * 单列。没有 Check-in 照片时不渲染左栏（进入待验收前都已签到）。 */
+ * 距离档（#3325 第 7 项，4/4）两块都传：定位已清理时照片水印显示档位
+ * 文案。照片两栏并排（#407）：sm 以上左 Before、右 After，窄屏上下排；
+ * 栏内单列。没有 Check-in 照片时不渲染左栏（进入待验收前都已签到）。 */
 function CompletionEvidencePhotos({
   lang,
   beforePhotoSrcs,
   checkInLocation,
   checkInDistance,
+  checkInLocationBand,
   evidencePhotoSrcs,
   evidenceLocation,
   evidenceDistance,
+  evidenceLocationBand,
   photoCapturedAt,
   noteText,
   translatedNoteText,
@@ -3007,9 +3088,13 @@ function CompletionEvidencePhotos({
   beforePhotoSrcs: string[];
   checkInLocation: SerializedGeoFix | undefined;
   checkInDistance?: AcceptanceDistanceData;
+  /** 定位清理时留下的距离档（#3325 第 7 项，4/4）：只给水印，
+   * 没有值（未清理 / 从未提供）时不传。 */
+  checkInLocationBand?: DistanceBand;
   evidencePhotoSrcs: string[];
   evidenceLocation: SerializedGeoFix | undefined;
   evidenceDistance?: AcceptanceDistanceData;
+  evidenceLocationBand?: DistanceBand;
   photoCapturedAt: Record<string, string>;
   noteText: string;
   translatedNoteText: string | undefined;
@@ -3032,9 +3117,11 @@ function CompletionEvidencePhotos({
                   alt={t(lang, "requester.jobDetail.acceptance.before")}
                   location={toGeoFix(checkInLocation)}
                   lang={lang}
-                  // 没有定位时对 Requester 显示「未提供定位」（#49 决定 4）。
+                  // 没有定位时对 Requester 显示「未提供定位」（#49 决定 4）；
+                  // 定位已清理时显示距离档（#3325 第 7 项，4/4）。
                   showNoLocation={true}
                   capturedAt={toCapturedAt(photoCapturedAt, src)}
+                  distanceBand={checkInLocationBand}
                 />
               ))}
             </div>
@@ -3059,6 +3146,7 @@ function CompletionEvidencePhotos({
                 lang={lang}
                 showNoLocation={true}
                 capturedAt={toCapturedAt(photoCapturedAt, src)}
+                distanceBand={evidenceLocationBand}
               />
             ))}
           </div>
@@ -3125,6 +3213,7 @@ export default function RequesterJobDetailPage() {
     warranty,
     canEdit,
     canCancel,
+    canIncreasePrice,
     cancelNoShow,
     noShow,
     noShowCancelledAtText,
@@ -3217,6 +3306,11 @@ export default function RequesterJobDetailPage() {
   // 加价在收款开关关着时前后端都拦（action 同判定）：提示同一键、禁提交。
   const increaseUnavailable =
     parsedCents !== null && !paymentAvailable && parsedCents > jobPriceCents;
+  // 无付款权限的企业 Member 加价（#3421）：客户端提前拦，与服务端同一
+  // 判定（命令层拒 403 paymentNotAuthorized）；提示同一键、禁提交。
+  // 拦截顺序与 action 一致（收款开关先于权限）。降价与取消不受影响。
+  const increaseNotAuthorized =
+    parsedCents !== null && !canIncreasePrice && parsedCents > jobPriceCents;
   // 服务端字段错误只在输入没变时回显（priceValue 是 action 收到的原值），
   // 客户端错误优先。#590 起 action 的 fieldErrors 是改价 / 评分两套的联合
   //（键不重叠）：只有改价的错误带 priceValue，按它收窄再取 price（键存
@@ -3231,6 +3325,9 @@ export default function RequesterJobDetailPage() {
     clientPriceError ?? serverPriceError;
   if (priceError === undefined && increaseUnavailable) {
     priceError = "priceIncreaseUnavailable";
+  }
+  if (priceError === undefined && increaseNotAuthorized) {
+    priceError = "paymentNotAuthorized";
   }
   const priceSubmitDisabled =
     busy || price.trim() === "" || priceError !== undefined;
@@ -3258,9 +3355,15 @@ export default function RequesterJobDetailPage() {
   // 写明「待付款」/「未扣款」；其余状态照旧「Total due」。
   // #2809：Organization 名义等扣款结果的单合计行写「付款处理中」，与状态签
   // 一致，页面不出现「待付款」。
+  // #3423：个人付款回跳等 webhook（#3406 的 confirming 状态）合计行同样
+  // 换「付款确认中」，与状态签一致；用 confirmingPayment（带轮询次数
+  // 上限）而不是 loader 的 awaitingPaymentConfirmation，计满后与状态签
+  // 一起回落「待付款」。
   let totalLabel = t(lang, "common.price.total");
   if (status === "pendingPayment" && orgChargeProcessing) {
     totalLabel = t(lang, "requester.jobDetail.totalProcessingPayment");
+  } else if (status === "pendingPayment" && confirmingPayment) {
+    totalLabel = t(lang, "requester.jobDetail.totalConfirmingPayment");
   } else if (status === "pendingPayment") {
     totalLabel = t(lang, "requester.jobDetail.totalAwaitingPayment");
   } else if (status === "paymentFailed") {
@@ -3645,6 +3748,11 @@ export default function RequesterJobDetailPage() {
   } else {
     statusBadgeKey = requesterStatusKey(badgeStatus, isDelivery, {
       orgCharge: orgChargeProcessing,
+      // 付款回跳的确认中（#3406）：用带轮询次数上限的 confirmingPayment，
+      // 不用 loader 的 awaitingPaymentConfirmation——计满 15 次后提示
+      // 换回 Pay now，状态签也要回到「Awaiting payment」，不能卡在
+      // 「Confirming payment」。与 orgCharge 互斥（代看的单不轮询）。
+      confirming: confirmingPayment,
     });
   }
 
@@ -3811,7 +3919,7 @@ export default function RequesterJobDetailPage() {
              只跟 loader 的 canPay 走、不看 status：Organization Member 代看
              的待付款单付款页是 404，不能显示。付款回跳的等待期间（#1874）
              不显示按钮——付款可能已在推进，再点会建新的 PaymentIntent；
-             换成「正在确认付款」提示。usePaymentReturnPolling 在浏览器端每
+             换成「付款确认中」提示（#3406：状态签同换）。usePaymentReturnPolling 在浏览器端每
              2 秒重取一次，计满 15 次（confirmingPayment 变 false）恢复按钮；
              付款推进后 loader 重跑把 awaitingPaymentConfirmation 变 false，
              提示消失、轮询停。 */}
@@ -3915,6 +4023,10 @@ export default function RequesterJobDetailPage() {
                   onConfirm={() => {
                     const formData = new FormData();
                     formData.set("intent", "abandonTopUp");
+                    // 提交时看到的那笔（#3407）：action 拿它区分「webhook
+                    // 已把这笔推进成 applied」（409 无法放弃）与幂等的
+                    // 重复提交（302 回本页）。
+                    formData.set("topUpId", pendingTopUp.id);
                     submit(formData, { method: "post", action: "." });
                   }}
                 >
@@ -3945,10 +4057,10 @@ export default function RequesterJobDetailPage() {
               )}
             </div>
           )}
-          {/* 409 的提示（放弃失败 / 先放弃再改价，#2353）：放在待补付区块
-              之外——409 后页面重读，这笔可能已被 webhook 转为 applied
-              （pendingTopUp 变 null、上面的区块不再渲染），提示不能跟着
-              一起消失。 */}
+          {/* 409 的提示（放弃失败 / 先放弃再改价，#2353）：价格卡内、
+              待补付区块下方（区块不渲染时提示仍在价格卡内）——409 后
+              页面重读，这笔可能已被 webhook 转为 applied（pendingTopUp
+              变 null、上面的区块不再渲染），提示不能跟着一起消失。 */}
           {topUpError !== undefined && (
             <p role="alert" className="mt-3 text-destructive">
               {topUpErrorAlertText(lang, topUpError, pendingNewPrice)}
@@ -4427,6 +4539,16 @@ export default function RequesterJobDetailPage() {
                       />
                     )}
                   </Field>
+                  {/* 无付款权限的 Member（#3421）：表单保留降价，提示常驻
+                      输入框下方；加价输入时由上面的 priceError 禁提交。 */}
+                  {!canIncreasePrice && (
+                    <p className="mt-2 text-sm text-muted-foreground">
+                      {t(
+                        lang,
+                        "requester.jobDetail.changePrice.noIncreasePermission",
+                      )}
+                    </p>
+                  )}
                 </div>
                 {/* secondary：改价不是主操作（MASTER.md 第 4 节的 accent 只给
                     Worker 抢单，页面的 primary 已是「确认验收」场景）。 */}
@@ -5049,9 +5171,11 @@ export default function RequesterJobDetailPage() {
               beforePhotoSrcs={acceptance.beforePhotoSrcs}
               checkInLocation={acceptance.checkInLocation}
               checkInDistance={acceptance.checkInDistance}
+              checkInLocationBand={acceptance.checkInLocationBand}
               evidencePhotoSrcs={acceptance.evidencePhotoSrcs}
               evidenceLocation={acceptance.evidenceLocation}
               evidenceDistance={acceptance.evidenceDistance}
+              evidenceLocationBand={acceptance.evidenceLocationBand}
               photoCapturedAt={acceptance.photoCapturedAt}
               noteText={acceptance.noteText}
               translatedNoteText={acceptance.translatedNoteText}
@@ -5193,8 +5317,10 @@ export default function RequesterJobDetailPage() {
               lang={lang}
               beforePhotoSrcs={completionEvidence.beforePhotoSrcs}
               checkInLocation={completionEvidence.checkInLocation}
+              checkInLocationBand={completionEvidence.checkInLocationBand}
               evidencePhotoSrcs={completionEvidence.evidencePhotoSrcs}
               evidenceLocation={completionEvidence.evidenceLocation}
+              evidenceLocationBand={completionEvidence.evidenceLocationBand}
               photoCapturedAt={completionEvidence.photoCapturedAt}
               noteText={completionEvidence.noteText}
               translatedNoteText={completionEvidence.translatedNoteText}
@@ -5558,8 +5684,20 @@ export default function RequesterJobDetailPage() {
             </Form>
           )}
           {!hasBlockingClaim && !warranty.canRaise && (
-            <p className="mt-3 text-sm text-muted-foreground">
-              {t(lang, "requester.jobDetail.warranty.ended")}
+            // 额度用尽（#3320）与质保期结束共用一个段落位置：文案按原因
+            // 分开，testid 只标额度用尽这一种（给 e2e / 组件测试定位）。
+            <p
+              className="mt-3 text-sm text-muted-foreground"
+              {...(warranty.guaranteeExhausted
+                ? { "data-testid": "requester-warranty-guarantee-exhausted" }
+                : {})}
+            >
+              {t(
+                lang,
+                warranty.guaranteeExhausted
+                  ? "requester.jobDetail.warranty.guaranteeExhausted"
+                  : "requester.jobDetail.warranty.ended",
+              )}
             </p>
           )}
         </Card>

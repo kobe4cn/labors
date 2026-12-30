@@ -83,14 +83,23 @@ const FORM_INTENTS = ["assign", "cancel"] as const;
 type FormIntent = (typeof FORM_INTENTS)[number];
 
 /**
- * action 失败时下发给页面的错误键：workerId / fee 是另派表单的字段错误；
- * conflict 是页面过期（Claim 已不在可处理的状态）；blocked 是同一
- * Assignment 上另一张进行中的 Claim 挡住了另派（#1698，与 conflict 一样是
- * 409，但提示是「处理完才能另派」）；invalid_intent 是拼不出合法表单的
- * 请求。成功是 302。
+ * action 失败时下发给页面的错误键：workerId / fee 是另派表单的字段错误
+ * （workerBanned 也是 workerId 字段的错，只是文案专用——被 Ban 的 Worker
+ * 不能另派，#3329）；conflict 是页面过期（Claim 已不在可处理的状态）；
+ * blocked 是同一 Assignment 上另一张进行中的 Claim 挡住了另派（#1698，与
+ * conflict 一样是 409，但提示是「处理完才能另派」）；invalid_intent 是拼
+ * 不出合法表单的请求。成功是 302。fee 错误可以带 remainingCents：超累计
+ * 上限时 core 在 GuaranteeAmountError 上带出的剩余 Guarantee 额度（#3447，
+ * 可以取 0），页面用它填带具体金额的超额文案。
  */
-type FormError = "workerId" | "fee" | "conflict" | "blocked" | "invalid_intent";
-type FormResult = { error: FormError };
+type FormError =
+  | "workerId"
+  | "workerBanned"
+  | "fee"
+  | "conflict"
+  | "blocked"
+  | "invalid_intent";
+type FormResult = { error: FormError; remainingCents?: number };
 
 /** loader 下发给组件的返修单：人名、金额、状态、时间已在服务端按语言拼好。 */
 type RepairView = {
@@ -253,15 +262,51 @@ function formErrorOf(raw: unknown): FormError | undefined {
     return undefined;
   }
   return (
-    ["workerId", "fee", "conflict", "blocked", "invalid_intent"] as const
+    [
+      "workerId",
+      "workerBanned",
+      "fee",
+      "conflict",
+      "blocked",
+      "invalid_intent",
+    ] as const
   ).find((key) => key === raw.error);
 }
 
-/** 字段错误 400、页面过期 / 被挡 409。 */
-function failure(error: FormError) {
-  return data({ error } satisfies FormResult, {
-    status: error === "conflict" || error === "blocked" ? 409 : 400,
-  });
+/** 只信非负整数的剩余额度（#3447）：action 数据过了序列化，core 给什么
+ *  形状都兜住（写法同 operator.disputes.warranty.$claimId）。 */
+function nonNegativeIntCents(value: unknown): number | undefined {
+  return typeof value === "number" && Number.isInteger(value) && value >= 0
+    ? value
+    : undefined;
+}
+
+/**
+ * useActionData 的值收窄成错误键与剩余额度：额度只在 fee 错误带非负整数
+ * 时下发（可以取 0，判断用 !== undefined 不用真值），其余错误键一律不带
+ * ——页面只在返修费字段用它填带金额的超额文案。
+ */
+function formStateOf(raw: unknown): {
+  error: FormError | undefined;
+  remainingCents: number | undefined;
+} {
+  const error = formErrorOf(raw);
+  const remainingCents =
+    error === "fee" && typeof raw === "object" && raw !== null
+      ? nonNegativeIntCents((raw as { remainingCents?: unknown }).remainingCents)
+      : undefined;
+  return { error, remainingCents };
+}
+
+/** 字段错误 400、页面过期 / 被挡 409。带 remainingCents 时下发给页面
+ *  （#3447 超累计上限）。 */
+function failure(error: FormError, remainingCents?: number) {
+  return data(
+    remainingCents === undefined
+      ? { error }
+      : { error, remainingCents } satisfies FormResult,
+    { status: error === "conflict" || error === "blocked" ? 409 : 400 },
+  );
 }
 
 /**
@@ -306,16 +351,18 @@ async function assignConflictOf(claimId: string): Promise<FormError> {
 
 /**
  * 命令层抛的错 → 错误键。核心错误按 error.name 映射（不用 instanceof：
- * 路由测试 resetModules 后会是另一个类）：金额、被指派者两类是字段错误，
- * 状态已变是冲突（blocked 与否由 assignConflictOf 再查一次 store 区分，
- * #1698）。Claim 不存在与 loader 同一个 404；其余（含命令层的 403）原样
- * 抛出。
+ * 路由测试 resetModules 后会是另一个类）：金额、被指派者两类是字段错误
+ * （被 Ban 的 Worker 是专用键 workerBanned，#3329），状态已变是冲突
+ * （blocked 与否由 assignConflictOf 再查一次 store 区分，#1698）。Claim
+ * 不存在与 loader 同一个 404；其余（含命令层的 403）原样抛出。
  */
 function commandErrorOf(error: unknown): FormError {
   const name = error instanceof Error ? error.name : undefined;
   switch (name) {
     case "GuaranteeAmountError":
       return "fee";
+    case "WarrantyRepairWorkerBannedError":
+      return "workerBanned";
     case "WarrantyRepairWorkerError":
       return "workerId";
     case "WarrantyClaimStateError":
@@ -380,6 +427,20 @@ export async function action({ request, params }: Route.ActionArgs) {
           ),
       );
     } catch (error) {
+      // 超累计上限（#3447）：core 在 GuaranteeAmountError 上带出剩余额度
+      //（可以取 0，判断用 !== undefined 不用真值），一并下发给页面填进
+      // 返修费的带金额超额文案；超单 Job 上限等其余金额错误没有
+      // remainingCents，走下面 commandErrorOf 仍是通用文案。取消分支的
+      // commandErrorOf 不改——取消不带金额。按 error.name 分流，不用
+      // instanceof（路由测试 resetModules 后是另一个类）。
+      if (error instanceof Error && error.name === "GuaranteeAmountError") {
+        const remainingCents = nonNegativeIntCents(
+          (error as { remainingCents?: unknown }).remainingCents,
+        );
+        if (remainingCents !== undefined) {
+          return failure("fee", remainingCents);
+        }
+      }
       const mapped = commandErrorOf(error);
       // 撞上状态错误时再区分一次原因（#1698）：被另一张 Claim 挡住给
       // blocked（与页面隐藏表单的说明一致），其余仍是页面过期的 conflict。
@@ -451,15 +512,57 @@ function DetailRow({
   );
 }
 
+/**
+ * workerId 字段的错误文案（#3329）：被 Ban 的 Worker 用专用键，其它原因
+ * （原 Worker、账号不存在、角色不对）沿用通用键；其余错误键不落在这一格。
+ */
+function workerIdErrorOf(
+  error: FormError | undefined,
+  lang: "en" | "zh-CN",
+): string | undefined {
+  switch (error) {
+    case "workerId":
+      return t(lang, "operator.warranty.form.error.workerId");
+    case "workerBanned":
+      return t(lang, "operator.warranty.form.error.workerBanned");
+    default:
+      return undefined;
+  }
+}
+
+/**
+ * 返修费字段的错误文案（#3447）：超累计上限时 action 带出剩余额度，用
+ * 带具体金额的 feeOverCap 文案（{amount} 由 split/join 填，t() 不支持
+ * 插值，写法同 Dispute 页的 amountErrorText）；其余金额错误（超单 Job
+ * 上限等，没有 remainingCents）沿用通用 fee 文案。其余错误键不出这一格。
+ */
+function feeErrorOf(
+  lang: "en" | "zh-CN",
+  error: FormError | undefined,
+  remainingCents: number | undefined,
+): string | undefined {
+  if (error !== "fee") {
+    return undefined;
+  }
+  if (remainingCents === undefined) {
+    return t(lang, "operator.warranty.form.error.fee");
+  }
+  return t(lang, "operator.warranty.form.error.feeOverCap")
+    .split("{amount}")
+    .join(formatNzd(remainingCents, lang));
+}
+
 /** 另派返修表单（财务专属）：Worker 用账号 id 文本框选，不弹确认框（照 Payouts 页的 Bonus 表单）。 */
 function AssignRepairForm({
   lang,
   submitting,
   error,
+  remainingCents,
 }: {
   lang: "en" | "zh-CN";
   submitting: boolean;
   error: FormError | undefined;
+  remainingCents: number | undefined;
 }) {
   return (
     <Card>
@@ -472,11 +575,7 @@ function AssignRepairForm({
         <Field
           label={t(lang, "operator.warranty.assign.workerId")}
           help={t(lang, "operator.warranty.assign.workerIdHelp")}
-          error={
-            error === "workerId"
-              ? t(lang, "operator.warranty.form.error.workerId")
-              : undefined
-          }
+          error={workerIdErrorOf(error, lang)}
           disabled={submitting}
         >
           {(control) => (
@@ -486,11 +585,7 @@ function AssignRepairForm({
         <Field
           label={t(lang, "operator.warranty.assign.fee")}
           help={t(lang, "operator.warranty.assign.feeHelp")}
-          error={
-            error === "fee"
-              ? t(lang, "operator.warranty.form.error.fee")
-              : undefined
-          }
+          error={feeErrorOf(lang, error, remainingCents)}
           disabled={submitting}
         >
           {(control) => (
@@ -607,7 +702,7 @@ export default function OperatorWarrantyClaimDetailPage() {
     repairPhotos,
     repairNote,
   } = useLoaderData<typeof loader>();
-  const error = formErrorOf(useActionData<typeof action>());
+  const { error, remainingCents } = formStateOf(useActionData<typeof action>());
   const submitting = useNavigation().state !== "idle";
 
   return (
@@ -772,6 +867,7 @@ export default function OperatorWarrantyClaimDetailPage() {
           lang={lang}
           submitting={submitting}
           error={error}
+          remainingCents={remainingCents}
         />
       )}
       {/* 另派被同单另一张进行中的 Claim 挡住（#1698）：表单换成说明与那张

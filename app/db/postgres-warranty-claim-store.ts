@@ -22,6 +22,7 @@ import {
   WarrantyClaimStateError,
   WarrantyDisputeAlreadyExistsError,
   guaranteePaidForJob,
+  guaranteeRemaining,
   refundBindsDispute,
   type GuaranteeCap,
   type NewWarrantyClaim,
@@ -445,6 +446,8 @@ export class PostgresWarrantyClaimStore implements WarrantyClaimStore {
         if (occupied + repair.fee > cap.limit) {
           throw new GuaranteeAmountError(
             `job ${cap.jobId} already paid ${occupied} cents; this repair would exceed the per-job cap ${cap.limit}`,
+            // 剩余额度随错误带出（#3444）：occupied 就是已占用，不再多查。
+            guaranteeRemaining(cap.limit, occupied),
           );
         }
         // 指派不写账本（#332 决定 4A）：返修费只在返修单上占用。
@@ -1093,6 +1096,7 @@ export class PostgresWarrantyClaimStore implements WarrantyClaimStore {
       if (occupied + (verdict.amountCents ?? 0) > cap.limit) {
         throw new GuaranteeAmountError(
           `job ${cap.jobId} already paid ${occupied} cents; this payout would exceed the per-job cap ${cap.limit}`,
+          guaranteeRemaining(cap.limit, occupied),
         );
       }
       const rows = await write(tx);
@@ -1211,7 +1215,7 @@ export class PostgresWarrantyClaimStore implements WarrantyClaimStore {
       ) {
         throw new GuaranteeAmountError(
           `job ${refund.cap.jobId} already paid ${occupied} cents; this payout would exceed the per-job cap ${refund.cap.limit}`,
-          Math.max(0, refund.cap.limit - occupied),
+          guaranteeRemaining(refund.cap.limit, occupied),
         );
       }
       for (const entry of refund.entries) {

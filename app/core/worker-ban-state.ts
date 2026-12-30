@@ -57,3 +57,36 @@ export function activeBanFromEvents(
     operatorId: last.operatorId,
   };
 }
+
+/** 一条 Ban 通知对应的那次 Ban（#3396）：只带文案要用的两个字段。 */
+export interface NotificationBan {
+  /** Operator 写明的理由（自由文本，Worker 可见，不进日志）。 */
+  reason: string;
+  /** 到期时刻；不设到期（持续到解除）为 null。 */
+  expiresAt: Date | null;
+}
+
+/**
+ * 一条 Ban 通知对应的那次 Ban（#3396）：按 seq 排序后取 at <= createdAt
+ * 的最后一条事件——banWorker 先写事件（at 取当时墙钟）再发通知，通知
+ * 的 createdAt 总不早于触发它的那次 Ban 的 at，所以这条规则对出来的就
+ * 是当次 Ban。是 ban 就返回它的 reason 与 expiresAt；是 unban 或一条
+ * 都没命中（createdAt 早于所有事件）返回 null，调用方回落原文案。
+ * 不做「是否生效中」判断（与 activeBanFromEvents 的差别）：已解除、
+ * 已到期那一次的通知也要照样显示当时的到期日，不回落。
+ * 返回新对象，不外借传入的 Date。
+ */
+export function banForNotification(
+  events: readonly WorkerBanEvent[],
+  createdAt: Date,
+): NotificationBan | null {
+  const last = [...events]
+    .sort((a, b) => a.seq - b.seq)
+    .filter((e) => e.at.getTime() <= createdAt.getTime())
+    .at(-1);
+  if (last === undefined || last.action !== "ban") return null;
+  return {
+    reason: last.reason,
+    expiresAt: last.expiresAt === null ? null : new Date(last.expiresAt),
+  };
+}

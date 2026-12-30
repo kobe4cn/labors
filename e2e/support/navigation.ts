@@ -28,3 +28,20 @@ export async function clickNav(
   await expect(link).toHaveCount(1);
   await Promise.all([page.waitForEvent("load"), link.click()]);
 }
+
+/**
+ * 等水合接管：react-router 把路由器挂到 window.__reactRouterDataRouter
+ * 并 initialize 完才为 true。整页跳转后等它，再做页面断言或点链接，不用
+ * 固定延时；networkidle、load 事件都不够——慢机上水合渲染完成得更晚，
+ * 在这之前点链接是原生整页导航（#3391、#3410 踩过）。
+ */
+export async function waitForHydration(page: Page): Promise<void> {
+  await page.waitForFunction(
+    () =>
+      (
+        window as {
+          __reactRouterDataRouter?: { state?: { initialized?: boolean } };
+        }
+      ).__reactRouterDataRouter?.state?.initialized === true,
+  );
+}

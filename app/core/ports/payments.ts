@@ -347,3 +347,33 @@ export class GatewayIdempotencyConflictError extends Error {
     this.name = "GatewayIdempotencyConflictError";
   }
 }
+
+/**
+ * createPaymentIntent 遇到网关限流（#3414，#3341 第 1 部分）：只有网关
+ * 明确回答「请求太多」（Stripe 对 429 抛 StripeRateLimitError）才抛它；
+ * 卡错误、幂等冲突这些业务结果走各自的分支，网络故障、鉴权失败这些
+ * 其他网关故障照旧原样抛。真实 stripe-node 下 error.name 是 "Error"，
+ * 由适配器按错误子类 / rawType 转成它。限流时请求没被受理，按同一
+ * 幂等键重试安全（withCreateIntentRetry，ADR 0010）。
+ * message 是固定文案、不带 jobId：路由层会把错误记进日志。
+ */
+export class GatewayRateLimitedError extends Error {
+  constructor() {
+    super("payments gateway: rate limited");
+    this.name = "GatewayRateLimitedError";
+  }
+}
+
+/**
+ * 判断是否网关限流：instanceof 失效时按 name 兜底，理由与
+ * isPaymentLimitExceededError 相同（路由测试 vi.resetModules() 会让两边
+ * 各持一份模块实例），name 全仓唯一。
+ */
+export function isGatewayRateLimitedError(
+  error: unknown,
+): error is GatewayRateLimitedError {
+  if (error instanceof GatewayRateLimitedError) {
+    return true;
+  }
+  return error instanceof Error && error.name === "GatewayRateLimitedError";
+}

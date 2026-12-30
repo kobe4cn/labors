@@ -66,10 +66,12 @@ type EventRow = {
 };
 
 /**
- * 定位档的详情文字（#2821）：只显示取整后的距离或「未提供定位」，
- * 坐标不进页面也不进 .data（ADR 0017）。unknown（无可对比的点）没有
- * 可展示的距离，不渲染这一格（写法同 Dispute 证据页的核对结果行）。
- * 距离文字由 formatExactDistance 填（#2847）；导出供单测。
+ * 定位档的详情文字（#2821）：只显示取整后的距离、「未提供定位」或已
+ * 清理的档位文案（#3325 第 7 项：有距离档显示档位、unavailable 显示
+ * 「定位已按保留期清理」），坐标不进页面也不进 .data（ADR 0017）。
+ * unknown（无可对比的点）没有可展示的距离，不渲染这一格（写法同
+ * Dispute 证据页的核对结果行）。距离文字由 formatExactDistance 填
+ *（#2847）；导出供单测。
  */
 export function locationDetailText(
   lang: Lang,
@@ -98,6 +100,12 @@ export function locationDetailText(
         .join(String(location.km));
     case "noLocation":
       return t(lang, "operator.jobDetail.events.loc.none");
+    case "purgedBand":
+      // 定位已按保留期清理、距离档还在（#3325 第 7 项）：档位 key 与
+      // core ports 的 DistanceBand 一一对应，2/4 已加好文案。
+      return t(lang, `common.location.band.${location.band}`);
+    case "purged":
+      return t(lang, "common.location.purged");
     case "unknown":
       return null;
   }
@@ -106,15 +114,18 @@ export function locationDetailText(
 /**
  * 取消事件的详情列（#2824）：退款段按网关退款状态出文案（#3327，
  * LEDG-005，状态由 job-event-timeline 用资金流水同一函数算出）——已退
- * 「退款 NZ$x」（全额退款时接「· 全额退款」）；全部失败
- * 「退款失败 NZ$x」；处理中「退款处理中 NZ$x」；部分失败
- * 「已退 NZ$a · 退款失败 NZ$b」（还有处理中的再接「· 处理中 NZ$c」），
- * 非「已退」不再写「全额退款」。有 Call-out 时接「· Call-out NZ$y」；
- * 免责退出以「Worker 退出」（zh：工人退出——术语表定译，zh 文案不含
- * 英文 Worker）开头。取消分录缺失（at 未知）时整格显示
- * 「已取消（时间未记录）」。{amount} 由 split/join 填——t() 没有插值。
+ * 「退款 NZ$x」（全额退款时接「· 全额退款」）；处理中
+ * 「退款处理中 NZ$x」，已有到账的（#3422）先接「已退 NZ$a ·」、两段
+ * 都显示；全部失败「退款失败 NZ$x」，还有处理中的（#3422）再接
+ * 「· 处理中 NZ$c」；部分失败「已退 NZ$a · 退款失败 NZ$b」（还有
+ * 处理中的再接「· 处理中 NZ$c」）——组合里的非零金额全部列出，分隔符
+ * 与部分失败同用「 · 」，非「已退」不再写「全额退款」。有 Call-out 时
+ * 接「· Call-out NZ$y」；免责退出以「Worker 退出」（zh：工人退出——
+ * 术语表定译，zh 文案不含英文 Worker）开头。取消分录缺失（at 未知）
+ * 时整格显示「已取消（时间未记录）」。{amount} 由 split/join 填——
+ * t() 没有插值。导出供单测（写法同 locationDetailText）。
  */
-function cancelDetailText(
+export function cancelDetailText(
   lang: Lang,
   event: Extract<OperatorJobEvent, { kind: "cancel" }>,
 ): string {
@@ -139,13 +150,38 @@ function cancelDetailText(
           .split("{amount}")
           .join(formatNzd(event.failedCents, lang)),
       );
+      // 失败 + 处理中（#3422，failed 态不会有已退——cancelRefundState
+      // 把「有失败也有已退」归为 partialFailed）：处理中那段照常显示。
+      if (event.processingCents > 0) {
+        parts.push(
+          t(lang, "operator.jobDetail.events.cancel.refundPartialProcessing")
+            .split("{processing}")
+            .join(formatNzd(event.processingCents, lang)),
+        );
+      }
       break;
     case "processing":
-      parts.push(
-        t(lang, "operator.jobDetail.events.cancel.refundProcessing")
-          .split("{amount}")
-          .join(formatNzd(event.processingCents, lang)),
-      );
+      if (event.refundedCents > 0) {
+        // 已退 + 处理中（#3422，processing 态不会有失败）：两段都显示，
+        // 不再只写「退款处理中」；处理中段与部分失败同用
+        // refundPartialProcessing（「处理中 {amount}」）。
+        parts.push(
+          t(lang, "operator.jobDetail.events.cancel.refundRefunded")
+            .split("{amount}")
+            .join(formatNzd(event.refundedCents, lang)),
+        );
+        parts.push(
+          t(lang, "operator.jobDetail.events.cancel.refundPartialProcessing")
+            .split("{processing}")
+            .join(formatNzd(event.processingCents, lang)),
+        );
+      } else {
+        parts.push(
+          t(lang, "operator.jobDetail.events.cancel.refundProcessing")
+            .split("{amount}")
+            .join(formatNzd(event.processingCents, lang)),
+        );
+      }
       break;
     case "partialFailed":
       parts.push(
@@ -334,7 +370,15 @@ export async function loader({ request, params }: Route.LoaderArgs) {
   );
   const organizationName = detail.placedBy.organizationName ?? null;
   const events: EventRow[] = detail.events.map((event) => {
-    const label = t(lang, `operator.jobDetail.events.event.${event.kind}`);
+    // 完工凭证多次提交（#3422）：同一 Assignment 第 n 次提交带序号
+    //（submissionNo 由 job-event-timeline 按提交时刻编好），单次提交
+    // 没有这个字段，用不带序号的事件名。
+    const label =
+      event.kind === "evidence" && event.submissionNo !== undefined
+        ? t(lang, "operator.jobDetail.events.event.evidenceNumbered")
+            .split("{n}")
+            .join(String(event.submissionNo))
+        : t(lang, `operator.jobDetail.events.event.${event.kind}`);
     const detailText = eventDetailText(lang, event);
     if (event.kind === "cancel") {
       // 取消事件（#2824）的相关人：到点自动取消显示「系统自动取消

@@ -88,7 +88,9 @@ const zhCN: Record<keyof typeof enNotifications, string> = {
   "notifications.event.credentialReviewedRejectedWithReason":
     "你的 Credential 已被驳回，理由：{reason}。请更新后重新提交。",
   "notifications.event.assignmentAbandoned": "工人已放弃承接的工单「{title}」，工单重新开放抢单。",
-  "notifications.event.assignmentAbandonedExpired": "工人在时间窗口开始后放弃了工单「{title}」，工单已过期，不会重新开放抢单。",
+  // 退款去向一句按 #3348 补充：不写金额（#27），Job 价格退、平台服务费不退（ADR 0004）。
+  "notifications.event.assignmentAbandonedExpired":
+    "工人在时间窗口开始后放弃了工单「{title}」，工单已过期，不会重新开放抢单。工单价格将原路退回，平台服务费不退。",
   // No-show 的两条通知（#2611）。No-show、Reliability 照 GLOSSARY 保留英文，
   // Worker 照译名表写「工人」；{points} 由渲染时替换。
   "notifications.event.assignmentNoShowWorker": "你在工单「{title}」上被判定 No-show，Reliability 扣 {points} 分。",
@@ -119,8 +121,9 @@ const zhCN: Record<keyof typeof enNotifications, string> = {
   "notifications.event.workerBanned": "平台已暂停你抢新单，点开查看理由和到期时间。",
   // #3314：Ban 通知带到期日与理由（渲染时读取，不进事件——#27 的红线；
   // {date} 服务端按语言格式化）。理由末尾标点由服务端去掉，不与模板的
-  // 句号重复。查不到生效中的 Ban（已解除 / 已到期 / 查询失败）时回落
-  // 上面不带理由的原文案。
+  // 句号重复。#3396：按这条通知对应的那次 Ban 取（已解除、已到期那次
+  // 的通知照样显示当时的理由与到期日）；对不上 Ban 记录或查询失败时
+  // 回落上面不带理由的原文案。
   "notifications.event.workerBannedWithReason":
     "平台已暂停你抢新单，到 {date}（含当天）为止。理由：{reason}。到期后会自动恢复，详情见「我的」页。",
   "notifications.event.workerBannedIndefiniteWithReason":

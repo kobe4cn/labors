@@ -472,6 +472,8 @@ export interface AssignmentRepository {
   listAssignments(): Promise<Assignment[]>;
   /** 该 Worker 的全部 Assignment（任何状态，含 withdrawn 与 No-show 行），按 seq 升序（#3299）。一条查询，不随全表增长。workerId 形状不合法返回 []。 */
   listAssignmentsForWorker(workerId: string): Promise<Assignment[]>;
+  /** 这些 Job 上的全部 Assignment（任何状态），按 seq 升序（#3299）。一条查询；jobIds 为空不查库，形状不合法的 id 忽略。 */
+  listAssignmentsForJobs(jobIds: readonly string[]): Promise<Assignment[]>;
   /**
    * 运营 Job 列表页（STR-015，#3086）：按筛选分页取 Job，一次带回这
    * 一页 Job 的全部 Assignment（含 abandonedAt 有值的放弃行——#3087

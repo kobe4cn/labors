@@ -115,10 +115,8 @@ export class InMemoryOpenPhaseStore
    * job.ts：候选与本页完整行要读 jobs，仍生效阶段要读 jobOpenPhases，
    * 而 JobStore 在继承链上是这个类的祖先，拿不到子类的阶段数据；
    * 子类读祖先的 jobs 才顺（写法同 assignment.ts 的 this.jobs）。
-   * 内存里没有事务，过滤天然是同一份状态；仍生效的口径与 #3361 的
-   * listActiveOpenJobPhases 一致（#3361 未合，在这里内联同一套过滤）：
-   * open 单且 now < favoriteUntil 或 now < priorityUntil（两个边界
-   * 可能相等，条件必须两边都看）。
+   * 内存里没有事务，过滤天然是同一份状态；仍生效阶段与
+   * listActiveOpenJobPhases 共用 activeOpenJobPhases。
    */
   async browseOpenJobs<R>(
     categoryIds: readonly string[],
@@ -179,14 +177,7 @@ export class InMemoryOpenPhaseStore
       }
       candidates.push(candidate);
     }
-    const activePhases = new Map<string, JobOpenPhase>();
-    for (const [jobId, stored] of this.jobOpenPhases) {
-      const job = this.jobs.get(jobId);
-      if (job === undefined || job.status !== "open") continue;
-      if (now.getTime() < stored.favoriteUntil.getTime() || now.getTime() < stored.priorityUntil.getTime()) {
-        activePhases.set(jobId, copyJobOpenPhase(stored));
-      }
-    }
+    const activePhases = this.activeOpenJobPhases(now);
     const { pageIds, result } = pick({ candidates, activePhases });
     // 完整行按 pick 给的顺序取回；快照后消失的 id 跳过（同 PG 的
     // byId.get(id) ?? []，fake 里不会发生）。
@@ -195,6 +186,29 @@ export class InMemoryOpenPhaseStore
       return job === undefined ? [] : [copyJob(job)];
     });
     return { result, pageJobs };
+  }
+
+  async listActiveOpenJobPhases(
+    now: Date,
+  ): Promise<Map<string, JobOpenPhase>> {
+    return this.activeOpenJobPhases(now);
+  }
+
+  /** listActiveOpenJobPhases 的同步本体，browseOpenJobs 复用（#3360）。 */
+  private activeOpenJobPhases(now: Date): Map<string, JobOpenPhase> {
+    // 只留仍生效的（#3299）：Job 不是 open（含记录已不在 jobs 里）或
+    // 专属期与 Priority Window 都已过的阶段不进结果——判定上等价于
+    // 没有阶段记录（openPhaseAccess 对 undefined 判 open）。含端点口径
+    // 与 openPhaseAccess 一致：now === favoriteUntil 仍算在阶段中，
+    // now === priorityUntil 不算。值是副本（同 listJobOpenPhases）。
+    const phases = new Map<string, JobOpenPhase>();
+    for (const [jobId, stored] of this.jobOpenPhases) {
+      if (this.jobs.get(jobId)?.status !== "open") continue;
+      if (now < stored.favoriteUntil || now < stored.priorityUntil) {
+        phases.set(jobId, copyJobOpenPhase(stored));
+      }
+    }
+    return phases;
   }
 
   async markJobOpenPhasePushed(

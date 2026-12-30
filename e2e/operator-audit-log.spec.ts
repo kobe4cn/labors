@@ -441,3 +441,144 @@ test("1440×900：审计记录页与 Category 列表单元格单行、不出现�
     await context.close();
   }
 });
+
+test("1440×900：Category 列表免横向滚动、分类名 ≤ 2 行，审计「动作」列单行（#3383）", async ({
+  browser,
+}, testInfo) => {
+  test.setTimeout(120_000);
+  await ensureUsers();
+  const auditLog = new PostgresAuditLog(pool);
+  // 长动作记录：identity.reject 在中英文里都是最长的动作文案之一
+  //（en 30 字符 / zh 7 字），主体 / 对象挂在本轮专用的 subject id 下，
+  // 重试不撞上一轮的记录。
+  const subjectId = newSubjectId();
+  await auditLog.record([
+    {
+      actor: { kind: "system" },
+      action: "identity.reject",
+      subject: { type: "user", id: subjectId },
+      object: { type: "user", id: subjectId },
+      scopeOrganizationId: null,
+      reason: "e2e-3383 wrap",
+    },
+  ]);
+
+  const context = await browser.newContext({ viewport: DESKTOP });
+  try {
+    const page = await context.newPage();
+    await login(page, GENERAL.phone, "/operator/categories");
+    const main = page.getByRole("main");
+
+    // 中英文各验一遍（票面：中英文都要满足），每轮先切语言再断言。
+    for (const [lang, names] of [
+      [
+        "en",
+        {
+          short: "Locksmith",
+          long: [
+            "End-of-tenancy cleaning",
+            "Exterior / water-blast / window washing",
+            "Gardening / lawn mowing / weeding",
+            "Furniture assembly / appliance install",
+            "Painting / wall patching",
+          ],
+          actionLabel: "Identity verification rejected",
+        },
+      ],
+      [
+        "zh-CN",
+        {
+          short: "开锁 / 换锁",
+          long: ["外墙 / 高压 / 窗户清洗", "园艺 / 割草 / 除草", "家具组装 / 家电安装"],
+          actionLabel: "身份核验驳回",
+        },
+      ],
+    ] as const) {
+      await switchLang(page, lang, "/operator/categories");
+      // 先等水合结束（networkidle）再量尺寸，避免水合前后布局差异。
+      await page.waitForLoadState("networkidle");
+      await expect(
+        main.getByRole("row").filter({ hasText: names.short }),
+      ).toHaveCount(1);
+
+      // 1) 免横向滚动：DataTable 的 .overflow-auto 容器 scrollWidth
+      //    不超过 clientWidth（票面验收标准 1）。
+      const scroll = main.locator("div.overflow-auto");
+      await expect(scroll).toHaveCount(1);
+      const overflow = await scroll.evaluate((el) => ({
+        scrollWidth: el.scrollWidth,
+        clientWidth: el.clientWidth,
+      }));
+      expect(
+        overflow.scrollWidth,
+        `${lang}：Category 列表 1440 宽不应出现横向滚动`,
+      ).toBeLessThanOrEqual(overflow.clientWidth);
+
+      // 2) 分类名 ≤ 2 行：单行参考取 Locksmith 行名称格内 span 的高度，
+      //    上限 = 参考 × 2 + 4px 舍入（span 高度是行高 × 行数）。
+      const nameSpanOf = (rowText: string) =>
+        main
+          .getByRole("row")
+          .filter({ hasText: rowText })
+          .getByRole("cell")
+          .nth(0)
+          .locator("span")
+          .first();
+      const singleLine = await nameSpanOf(names.short).boundingBox();
+      expect(singleLine, "单行参考高度量不到").not.toBeNull();
+      const twoLineMax = singleLine!.height * 2 + 4;
+      for (const long of names.long) {
+        const span = nameSpanOf(long);
+        await expect(span).toHaveCount(1);
+        // 名称被 clamp 时完整名称仍可通过 title 看到（#3383）。
+        await expect(span).toHaveAttribute("title", long);
+        const box = await span.boundingBox();
+        expect(box, `「${long}」名称格量不到`).not.toBeNull();
+        expect(
+          box!.height,
+          `${lang}：「${long}」分类名最多 2 行（≤ ${twoLineMax}px）`,
+        ).toBeLessThanOrEqual(twoLineMax);
+        // 两行内要放得下全名（验收复看）：line-clamp 不应把名称截成
+        // 省略号——被截断时 span 的 scrollHeight 会超过 clientHeight。
+        const clip = await span.evaluate((el) => ({
+          scrollHeight: el.scrollHeight,
+          clientHeight: el.clientHeight,
+        }));
+        expect(
+          clip.scrollHeight,
+          `${lang}：「${long}」两行内应完整显示，不被截成省略号`,
+        ).toBeLessThanOrEqual(clip.clientHeight + 1);
+      }
+      await takeShot(testInfo, `3383-categories-desktop-${lang}.png`, page);
+
+      // 3) 审计页「动作」列单行（验收标准 2）：完整文案在 title，span
+      //    white-space 是 nowrap、高度单行。
+      await page.goto(`/operator/audit-log?subject=${subjectId}`);
+      await page.waitForLoadState("networkidle");
+      const actionRows = main
+        .getByRole("row")
+        .filter({ hasText: "e2e-3383 wrap" });
+      await expect(actionRows).toHaveCount(1);
+      const actionSpan = actionRows
+        .nth(0)
+        .getByRole("cell")
+        .nth(2)
+        .locator("[title]");
+      await expect(actionSpan).toHaveCount(1);
+      await expect(actionSpan).toHaveAttribute("title", names.actionLabel);
+      expect(
+        await actionSpan.evaluate((el) => getComputedStyle(el).whiteSpace),
+        `${lang}：动作单元格 white-space 应为 nowrap`,
+      ).toBe("nowrap");
+      const actionBox = await actionSpan.boundingBox();
+      expect(actionBox).not.toBeNull();
+      expect(
+        actionBox!.height,
+        `${lang}：动作单元格 1440 宽应单行（≤ ${SINGLE_LINE_MAX_HEIGHT}px）`,
+      ).toBeLessThanOrEqual(SINGLE_LINE_MAX_HEIGHT);
+      await takeShot(testInfo, `3383-audit-log-desktop-${lang}.png`, page);
+    }
+  } finally {
+    await context.close();
+  }
+});

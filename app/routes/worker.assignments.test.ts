@@ -33,6 +33,7 @@ import {
   catchThrown,
   resetWorkerRouteState,
   saveWorkerBankAccountFixture,
+  seedClaimedAssignment,
   seedOpenJob,
   seedOtherWorker,
   seedReassignedRepair,
@@ -1285,5 +1286,50 @@ describe("/worker/assignments 页面：No-show 误判成立行的徽章图标（
     const noShowRow = titleRow(html, "a-2");
     expect(noShowRow).toContain("No-show job");
     expect(noShowRow).toContain("rounded-full");
+  });
+});
+
+describe("/worker/assignments loader：按工人读取 Assignment（#3364）", () => {
+  it("查库次数不随全表 Assignment 数增长：加 100 条别的工人的 Assignment 后整份 repo 调用相同；整表 listAssignments 一次都不出现，listAssignmentsForWorker 恰好 1 次", async () => {
+    const { loader, commitLogin, marketplace } = await loadAssignments();
+    await seedWorkerRouteUsers(workerRouteState.repo!);
+    // 本人一张进行中的单：两次 loader 之间本人的数据不变，只加别人的行。
+    const open = await seedOpenJob(workerRouteState.repo!, undefined, {
+      slot: 0,
+    });
+    await marketplace.grab("worker-1", open.id);
+    const cookie = await commitLogin(new Request("http://x/"), "worker-1");
+
+    // 写法照 worker.jobs.test.ts 的查库次数用例（#1101）：换上
+    // countingProxy 后每次跑 loader 之前清零，比较 100 条前后的整份
+    // repo 调用表。
+    const repoCounted = countingProxy(workerRouteState.repo!);
+    workerRouteState.repo = repoCounted.proxy;
+    const runLoader = async () => {
+      repoCounted.reset();
+      return (await loader(loaderArgs({ Cookie: cookie }))) as unknown as {
+        inProgress: Array<Record<string, unknown>>;
+      };
+    };
+
+    const withFew = await runLoader();
+    expect(withFew.inProgress).toHaveLength(1);
+    const few = { ...repoCounted.calls };
+
+    // 100 条别的工人的 Assignment（worker-2 直接走仓库层 Grab，slot
+    // 错开时间窗）：页面数据与查库次数都不变。
+    for (const slot of Array.from({ length: 100 }, (_, i) => i + 1)) {
+      await seedClaimedAssignment(workerRouteState.repo!, slot);
+    }
+
+    const withMany = await runLoader();
+    expect(withMany.inProgress).toHaveLength(1);
+    const many = { ...repoCounted.calls };
+
+    expect(many).toEqual(few);
+    // #3364：本页按工人读取——整表 listAssignments 0 次，
+    // listAssignmentsForWorker 恰好 1 次。
+    expect(few.listAssignments).toBeUndefined();
+    expect(few.listAssignmentsForWorker).toBe(1);
   });
 });

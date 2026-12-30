@@ -295,11 +295,13 @@ describe("/operator/jobs/:jobId/ledger loader：权限门禁", () => {
     ]);
     // 合计与分录加总一致（验收标准 1）；收款合计 = Secured Amount 14400
     // + Service Fee 2400（发单方实付三项之和）。夹具没有支付手续费分录，
-    // 为 0。
+    // 为 0。#3427：退款 5400 还没派发（无网关记录），已退 0、进待派发。
     expect(data.totals).toEqual({
       collectedCents: 16800,
-      refundedCents: 5400,
+      refundedCents: 0,
       refundFailedCents: 0,
+      refundShortfallCents: 0,
+      refundProcessingCents: 5400,
       paidToWorkerCents: 9000,
       serviceFeeCents: 2400,
       paymentFeeCents: 0,
@@ -702,10 +704,11 @@ describe("/operator/jobs/:jobId/ledger loader：线下转账登记（#3058）", 
       failedCents: 0,
       offlineTransferCents: 2000,
     });
-    // 合计（LEDG-005）：Refund 5400（无网关记录，待派发口径）+ Guarantee
-    // 2000（已登记）进退款合计；登记那笔不再进失败合计，别的 Job 的
-    // 1000 也不混入。
-    expect(data.totals.refundedCents).toBe(7400);
+    // 合计（LEDG-005、#3427）：Guarantee 2000（已登记）进退款合计；
+    // Refund 5400 无网关记录，进待派发、不计入已退；登记那笔不再进失败
+    // 合计，别的 Job 的 1000 也不混入。
+    expect(data.totals.refundedCents).toBe(2000);
+    expect(data.totals.refundProcessingCents).toBe(5400);
     expect(data.totals.refundFailedCents).toBe(0);
     // 登记的参考号、备注、登记人 id 不下发。
     const serialized = JSON.stringify(data);
@@ -739,7 +742,212 @@ describe("/operator/jobs/:jobId/ledger loader：线下转账登记（#3058）", 
       failedCents: 2000,
       offlineTransferCents: 0,
     });
-    expect(data.totals.refundedCents).toBe(5400);
+    // #3427：Refund 5400 无网关记录进待派发，已退 0。
+    expect(data.totals.refundedCents).toBe(0);
+    expect(data.totals.refundProcessingCents).toBe(5400);
     expect(data.totals.refundFailedCents).toBe(2000);
+  });
+});
+
+/** 建一张先付款再价格补付到账的单：首付三笔 + 补付三笔，补付分录的
+ *  at 与 Top-up 的 updatedAt（生效时刻 appliedAt）是同一枚时间（照生产
+ *  confirmTopUp 的写法，app/core/marketplace/jobs.ts）。 */
+async function seedJobWithPriceTopUp() {
+  const repo = state.repo!;
+  await repo.createUser({
+    id: "requester-1",
+    phone: "+64210000001",
+    role: "requester",
+  });
+  const job = await repo.saveJob({
+    requesterId: "requester-1",
+    title: "Garden tidy-up",
+    description: { text: "Trim the hedge", lang: "en" },
+    price: 12000,
+    timeWindow: {
+      start: new Date("2027-01-08T20:00:00Z"),
+      end: new Date("2027-01-08T22:00:00Z"),
+    },
+    status: "open",
+    publishedAt: new Date("2027-01-01T00:00:00Z"),
+  });
+  await repo.appendLedgerEntry({
+    at: new Date("2027-01-01T01:00:00Z"),
+    from: "REQUESTER:requester-1",
+    to: `SECURED:${job.id}`,
+    amount: 12000,
+    jobId: job.id,
+    memo: "Secured Amount",
+  });
+  await repo.appendLedgerEntry({
+    at: new Date("2027-01-01T01:00:01Z"),
+    from: "REQUESTER:requester-1",
+    to: "FEE",
+    amount: 600,
+    jobId: job.id,
+    memo: "Service Fee",
+  });
+  await repo.appendLedgerEntry({
+    at: new Date("2027-01-01T01:00:02Z"),
+    from: "REQUESTER:requester-1",
+    to: "PAYMENT_FEE",
+    amount: 370,
+    jobId: job.id,
+    memo: "Payment Fee",
+  });
+  const appliedAt = new Date("2027-01-02T01:00:00Z");
+  const topUp = await repo.savePendingTopUp({
+    jobId: job.id,
+    kind: "price_change",
+    newPrice: 15000,
+    amount: 3000,
+    fee: 600,
+    paymentFee: 37,
+  });
+  const changed = await repo.applyTopUpPriceChange(
+    topUp.id,
+    { status: "open", price: 12000 },
+    [
+      {
+        at: appliedAt,
+        from: "REQUESTER:requester-1",
+        to: `SECURED:${job.id}`,
+        amount: 3000,
+        jobId: job.id,
+        memo: "Secured Amount",
+      },
+      {
+        at: appliedAt,
+        from: "REQUESTER:requester-1",
+        to: "FEE",
+        amount: 600,
+        jobId: job.id,
+        memo: "Service Fee",
+      },
+      {
+        at: appliedAt,
+        from: "REQUESTER:requester-1",
+        to: "PAYMENT_FEE",
+        amount: 37,
+        jobId: job.id,
+        memo: "Payment Fee",
+      },
+    ],
+    appliedAt,
+  );
+  if (changed === undefined) {
+    throw new Error("夹具前提不成立：Top-up 没有生效");
+  }
+  return job;
+}
+
+describe("/operator/jobs/:jobId/ledger loader：价格补付行（#3499）", () => {
+  it("finance Operator：补付三行下发 topUp=true，首付三行 false", async () => {
+    const { route } = await loadRoute();
+    const job = await seedJobWithPriceTopUp();
+    const cookie = await createOperator(
+      "operator-1",
+      "+64210000004",
+      "finance",
+    );
+
+    const data = await route.loader(loaderArgs(job.id, { Cookie: cookie }));
+
+    // 六行按时间正序：首付三行（收款 / 服务费 / 手续费）+ 补付三行，
+    // memo 完全相同，只有 topUp 区分。
+    expect(data.rows.map((row) => row.typeKey)).toEqual([
+      "securedAmount",
+      "serviceFee",
+      "paymentFee",
+      "securedAmount",
+      "serviceFee",
+      "paymentFee",
+    ]);
+    expect(data.rows.map((row) => row.topUp)).toEqual([
+      false,
+      false,
+      false,
+      true,
+      true,
+      true,
+    ]);
+  });
+
+  it("pending 的 price_change 与 kind=variation 的 Top-up：updatedAt 即使与分录 at 相同也不标（loader 只收 applied 的 price_change）", async () => {
+    const { route } = await loadRoute();
+    const repo = state.repo!;
+    // 只建首付（没有已生效的补付）：未生效的补付 updatedAt = createdAt，
+    // 不是生效时刻；各造一笔 at 恰好等于它的分录，验证不因时间巧合被
+    // 标成补付。variation Top-up（#3523 不在本票范围）同样不收。
+    await repo.createUser({
+      id: "requester-1",
+      phone: "+64210000001",
+      role: "requester",
+    });
+    const job = await repo.saveJob({
+      requesterId: "requester-1",
+      title: "Garden tidy-up",
+      description: { text: "Trim the hedge", lang: "en" },
+      price: 12000,
+      timeWindow: {
+        start: new Date("2027-01-08T20:00:00Z"),
+        end: new Date("2027-01-08T22:00:00Z"),
+      },
+      status: "open",
+      publishedAt: new Date("2027-01-01T00:00:00Z"),
+    });
+    await repo.appendLedgerEntry({
+      at: new Date("2027-01-01T01:00:00Z"),
+      from: "REQUESTER:requester-1",
+      to: `SECURED:${job.id}`,
+      amount: 12000,
+      jobId: job.id,
+      memo: "Secured Amount",
+    });
+    const pending = await repo.savePendingTopUp({
+      jobId: job.id,
+      kind: "price_change",
+      newPrice: 16000,
+      amount: 1000,
+      fee: 200,
+      paymentFee: 15,
+    });
+    await repo.appendLedgerEntry({
+      at: pending.updatedAt,
+      from: "REQUESTER:requester-1",
+      to: `SECURED:${job.id}`,
+      amount: 1000,
+      jobId: job.id,
+      memo: "Secured Amount",
+    });
+    const variation = await repo.savePendingTopUp({
+      jobId: job.id,
+      kind: "variation",
+      assignmentId: "assignment-1",
+      variationIndex: 0,
+      amount: 500,
+      fee: 100,
+      paymentFee: 8,
+    });
+    await repo.appendLedgerEntry({
+      at: variation.updatedAt,
+      from: "REQUESTER:requester-1",
+      to: "FEE",
+      amount: 100,
+      jobId: job.id,
+      memo: "Service Fee",
+    });
+    const cookie = await createOperator(
+      "operator-1",
+      "+64210000004",
+      "finance",
+    );
+
+    const data = await route.loader(loaderArgs(job.id, { Cookie: cookie }));
+
+    // 前提：首付与两笔巧合分录都在（loader 漏掉 kind / status 过滤、把
+    // 这两枚 updatedAt 也收进集合时，下面的 every 会变红）。
+    expect(data.rows).toHaveLength(3);
+    expect(data.rows.every((row) => row.topUp === false)).toBe(true);
   });
 });

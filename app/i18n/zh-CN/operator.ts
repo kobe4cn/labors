@@ -23,6 +23,8 @@ const zhCN: Record<keyof typeof enOperator, string> = {
   // Service Fee 列，跟随全局的 Category（#3028）：显示当前生效的全局费率，
   // 库里残留的列值不透出（供以后切回单独设置时回填）。
   "operator.categories.serviceFee.followsGlobal": "跟随全局（当前 {rate}）",
+  // 列表单元格的缩短写法（#3383）：整句放单元格 title，完整说明不丢。
+  "operator.categories.feeFollowsGlobalShort": "全局 · {rate}",
   // Payment Fee 列（#3046）：列名与费率页 operator.feeRates.column.paymentFee
   // 的中文一致（「支付手续费」）。
   "operator.categories.column.paymentFee": "支付手续费",
@@ -47,14 +49,19 @@ const zhCN: Record<keyof typeof enOperator, string> = {
   "operator.categoryEdit.field.feePercent": "平台服务费（百分比）",
   "operator.categoryEdit.field.feeFixed": "平台服务费（固定额）",
   // Service Fee 区块（#2935，ADR 0033 第 7 条）：财务单选「跟随全局 /
-  // 自定义」，选自定义才显示两个输入框；普通运营只读当前费率。
+  // 自定义 / 不收」（#3426 补不收档），选自定义才显示两个输入框；普通
+  // 运营只读当前费率。
   // #3308：选项叫法与支付手续费区块统一（「自定义」，不再叫「单独设置」）。
   "operator.categoryEdit.field.serviceFee": "平台服务费",
   "operator.categoryEdit.feeMode.global": "跟随全局",
   "operator.categoryEdit.feeMode.custom": "自定义",
+  // #3426「不收」档：与支付手续费 off 不同，服务费不收没有「平台承担」
+  // 的对方——平台只是不收，措辞用短的。
+  "operator.categoryEdit.feeMode.off": "不收",
   "operator.categoryEdit.feeMode.globalRatePrefix": "当前全局费率：",
   "operator.categoryEdit.feeReadonly.followsGlobal": "跟随全局：",
   "operator.categoryEdit.feeReadonly.custom": "自定义：",
+  "operator.categoryEdit.feeReadonly.off": "不收",
   // 支付手续费区块（#3045）：财务单选「跟随全局 / 自定义 / 关闭」，
   // 选自定义才显示两个输入框；普通运营只读实际生效值。
   "operator.categoryEdit.field.paymentFee": "支付手续费",
@@ -185,6 +192,10 @@ const zhCN: Record<keyof typeof enOperator, string> = {
   "operator.credentials.error.notFound": "这条申请已经不存在。",
   "operator.evidence.pickup-delivery": "取货 + 送达照片",
   "operator.evidence.before-after": "前后对比照片",
+  // 列表单元格的短标签（#3383）：完整标签放单元格 title，编辑 / 新增页
+  // 仍用上面的 operator.evidence.*。
+  "operator.categories.evidenceShort.pickup-delivery": "取送照片",
+  "operator.categories.evidenceShort.before-after": "前后对比",
   // Tier 规则页（#603，Rating、Tier 与 Grab 限制 6a/11）：表单解析在
   // app/operator/tier-form.ts，页面与路由在后一张子票，这里只加文案；
   // navLink 给 #485（Operator 外壳导航）用。
@@ -239,6 +250,13 @@ const zhCN: Record<keyof typeof enOperator, string> = {
   "operator.payouts.confirm.recoveredTotal": "扣回 Recovery：",
   "operator.payouts.confirm.payPrefix": "实付总额：",
   "operator.payouts.confirm.buttonPrefix": "确认打款 ",
+  // 确认弹窗的工人明细表（#3329，POUT-037）：每人显示名、笔数（本批将
+  // 覆盖的 PAYABLE 入账条数）、实付金额；底部合计与上面的汇总、确认按钮
+  // 一致。
+  "operator.payouts.confirm.column.worker": "工人",
+  "operator.payouts.confirm.column.entries": "笔数",
+  "operator.payouts.confirm.column.amount": "实付金额",
+  "operator.payouts.confirm.linesTotal": "合计",
   // 有应付但没有银行账户的 Worker（ADR 0015）：不进本次批次，也不计入
   // 上面的数字；页面只列名字。
   "operator.payouts.missingBankAccount.title": "缺银行账户",

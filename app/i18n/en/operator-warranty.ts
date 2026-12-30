@@ -92,8 +92,18 @@ export default {
   "operator.warranty.cancel.button": "Cancel reassignment",
   "operator.warranty.form.error.workerId":
     "This Worker cannot be assigned. Enter the account id of another Worker; it cannot be the original Worker.",
+  // The reassigned Worker is currently banned (#3329): its own key so the
+  // operator sees why, without revealing the ban reason.
+  "operator.warranty.form.error.workerBanned":
+    "This Worker is currently banned and cannot be assigned.",
   "operator.warranty.form.error.fee":
     "Enter a repair fee above NZ$0 that is no more than what is still available for this Job.",
+  // Assign rejected because the fee exceeds the Job's remaining Guarantee
+  // allowance (#3447): {amount} is the remaining allowance from the store's
+  // over-cap branch, filled by code with split/join — t() has no
+  // interpolation. Same wording family as dispute.verdict.form.error.amountOverCap.
+  "operator.warranty.form.error.feeOverCap":
+    "The repair fee exceeds the remaining Guarantee allowance of {amount} for this job. Enter a smaller fee and submit again.",
   "operator.warranty.form.error.conflict":
     "This claim has changed since you opened the page. Refresh it to see the current state.",
   // Another claim on the same assignment is still in progress (#1698): shown
@@ -145,6 +155,8 @@ export default {
   "operator.warranty.dispute.verdict.form.saving": "Submitting",
   "operator.warranty.dispute.verdict.form.error.amount":
     "Enter a refund amount above NZ$0 and no more than the remaining Guarantee allowance for this job (refunds already paid and repair fees are deducted).",
+  "operator.warranty.dispute.verdict.form.error.amountOverCap":
+    "The refund amount exceeds the remaining Guarantee allowance of {amount} for this job. Enter a smaller amount and submit again.",
   "operator.warranty.dispute.verdict.form.error.kind":
     "Choose one of the ruling options.",
   "operator.warranty.dispute.verdict.form.error.conflict":

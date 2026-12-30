@@ -25,6 +25,7 @@ import Stripe from "stripe";
 import { isPlausibleId } from "../core/ids";
 import {
   GatewayIdempotencyConflictError,
+  GatewayRateLimitedError,
   RefundAlreadyCompletedError,
   SetupIntentNotFoundError,
 } from "../core/ports";
@@ -320,6 +321,23 @@ function isIdempotencyConflict(error: unknown): boolean {
 }
 
 /**
+ * 网关是否明确回答「请求太多」（#3414，#3341 第 1 部分）。SDK 对 429
+ * （或 400 且 code rate_limit）抛 StripeRateLimitError，其 rawType 来自
+ * 错误体的 "rate_limit_error"：按子类判断，rawType 兜底（与
+ * isIdempotencyConflict 按 rawType 判断的理由一致——真实 SDK 下
+ * error.name 都是 "Error"，调用方没法按 name 分辨）。限流时请求没被
+ * 受理，归一成端口的 GatewayRateLimitedError 让调用方按同一幂等键
+ * 退避重试。
+ */
+function isRateLimited(error: unknown): boolean {
+  return (
+    error instanceof Stripe.errors.StripeRateLimitError ||
+    (error instanceof Stripe.errors.StripeError &&
+      error.rawType === "rate_limit_error")
+  );
+}
+
+/**
  * 用给定的 Stripe 密钥建 PaymentGateway。密钥由调用方传入（接线票从
  * 环境读）；这里不读 process.env，也不在模块顶层做任何事。
  */
@@ -372,6 +390,12 @@ export function createStripeGateway(
         });
         return toPaymentIntentInfo(intent);
       } catch (error) {
+        // 限流不吞（#3414）：请求没被受理，归一成端口的
+        // GatewayRateLimitedError，重试装饰器按同一幂等键退避重试。
+        // 卡错误、其他错误照旧走下面的分支
+        if (isRateLimited(error)) {
+          throw new GatewayRateLimitedError();
+        }
         // 被拒转状态不抛（#1122）：off_session 确认失败时 Stripe 在
         // StripeCardError 上带被拒后的 PaymentIntent，状态总是
         // requires_payment_method。网络错误等非卡错误照旧抛

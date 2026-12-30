@@ -227,15 +227,15 @@ function plausibleIds(ids: readonly string[]): string[] {
 }
 
 /**
- * 待派发退款分录的 where 条件（#1014）：listPendingRefundEntries 与
- * claimJobRefundedNotice 的「还有待派发分录」判断必须共用这一份（#3298），
- * 否则口径分叉后作废重派（#2342 / #2343）的 Job 两边判断会对不上。
+ * 退款分录的形状条件（#3432）：to 进 REQUESTER，from 是 SECURED:% / FEE /
+ * PAYMENT_FEE_ACCOUNT，或新格式 Guarantee 赔付（#3037）。取「该 Job 最后
+ * 一条退款分录」只能用形状加 job_id——不能套完整的
+ * pendingRefundEntryConditions，否则已退满的分录被排除，取不到键。
  * 返回值可为 undefined（drizzle 的 and / or 惯例），.where 与 and 都收。
  */
-function pendingRefundEntryConditions(): SQL | undefined {
+function refundEntryShapeConditions(): SQL | undefined {
   const entries = schema.ledgerEntries;
   return and(
-    isNotNull(entries.jobId),
     sql`${entries.toAccount} like 'REQUESTER:%'`,
     or(
       sql`${entries.fromAccount} like 'SECURED:%'`,
@@ -250,6 +250,20 @@ function pendingRefundEntryConditions(): SQL | undefined {
         notLike(entries.memo, "% by operator %"),
       ),
     ),
+  );
+}
+
+/**
+ * 待派发退款分录的 where 条件（#1014）：listPendingRefundEntries 与
+ * claimJobRefundedNotice 的「还有待派发分录」判断必须共用这一份（#3298），
+ * 否则口径分叉后作废重派（#2342 / #2343）的 Job 两边判断会对不上。
+ * 返回值可为 undefined（drizzle 的 and / or 惯例），.where 与 and 都收。
+ */
+function pendingRefundEntryConditions(): SQL | undefined {
+  const entries = schema.ledgerEntries;
+  return and(
+    isNotNull(entries.jobId),
+    refundEntryShapeConditions(),
     // 作废的行不算已处理（#2342）：分录回到待派发
     sql`not exists (select 1 from ${schema.gatewayRefunds} where ${schema.gatewayRefunds.ledgerEntryId} = ${entries.id} and ${schema.gatewayRefunds.voidedAt} is null)`,
     sql`not exists (select 1 from ${schema.gatewayRefundShortfalls} where ${schema.gatewayRefundShortfalls.ledgerEntryId} = ${entries.id})`,
@@ -1502,30 +1516,12 @@ export class PostgresRepository implements Repository {
             ),
           )
           .orderBy(schema.jobs.seq);
-        // 仍生效的开放阶段：口径同 #3361 的 listActiveOpenJobPhases
-        //（#3361 未合，这里内联同一套查询）——open 单且 now < favoriteUntil
-        // 或 now < priorityUntil；两个边界可能相等，条件必须两边都看。
-        const phaseRows = await tx
-          .select({ p: schema.jobOpenPhases })
-          .from(schema.jobOpenPhases)
-          .innerJoin(
-            schema.jobs,
-            eq(schema.jobs.id, schema.jobOpenPhases.jobId),
-          )
-          .where(
-            and(
-              eq(schema.jobs.status, "open"),
-              or(
-                gt(schema.jobOpenPhases.priorityUntil, now),
-                gt(schema.jobOpenPhases.favoriteUntil, now),
-              ),
-            ),
-          );
+        // 仍生效的开放阶段：与 listActiveOpenJobPhases 共用同一条查询
+        //（#3485），只是走事务连接、落在同一快照里。
+        const activePhases = await this.activeOpenJobPhasesOn(tx as Db, now);
         const { pageIds, result } = pick({
           candidates: rows.map(candidateFromRow),
-          activePhases: new Map(
-            phaseRows.map((row) => [row.p.jobId, jobOpenPhaseFromRow(row.p)]),
-          ),
+          activePhases,
         });
         // 同一快照里取完整行：pick 之后别的连接改了状态也读的是快照
         // 版本；快照里没有的 id（不会发生）照旧跳过。
@@ -2179,7 +2175,9 @@ export class PostgresRepository implements Repository {
     const recovered = await this.db.transaction(async (tx) => {
       const rows = await tx
         .update(schema.jobs)
-        .set({ status: "open" })
+        // 同一事务里清空 hidden_at（#3342，PAY-008）：这一列除了
+        // hideFailedJob 只有这里能写，恢复生效即清空。
+        .set({ status: "open", hiddenAt: null })
         .where(
           and(
             eq(schema.jobs.id, jobId),
@@ -2193,7 +2191,9 @@ export class PostgresRepository implements Repository {
       }
       await tx
         .update(schema.jobPayments)
-        .set({ status: "succeeded" })
+        // 同一事务里清空失败原因（#3342，PAY-017）：恢复成 succeeded
+        // 不留历史原因。
+        .set({ status: "succeeded", failureReason: null })
         .where(
           and(
             eq(schema.jobPayments.jobId, jobId),
@@ -3131,6 +3131,21 @@ export class PostgresRepository implements Repository {
     return rows.map(assignmentFromRow);
   }
 
+  async listAssignmentsForJobs(jobIds: readonly string[]) {
+    // 形状非法的 id 先滤掉再去重（同 plausibleIds），空集合不查库。
+    const plausible = plausibleIds(jobIds);
+    if (plausible.length === 0) return [];
+    // 一条查询（#3299：Grab 前置检查与 getAssignmentForJob 不再整表
+    // 读取），排序与 fake 一致（seq 升序 = 写入顺序）；任何状态都在，
+    // 走 assignments_job_id_seq_idx。
+    const rows = await this.db
+      .select()
+      .from(schema.assignments)
+      .where(inArray(schema.assignments.jobId, plausible))
+      .orderBy(schema.assignments.seq);
+    return rows.map(assignmentFromRow);
+  }
+
   async listOperatorJobsPage(opts: {
     filter: OperatorJobsFilter;
     limit: number;
@@ -3851,34 +3866,36 @@ export class PostgresRepository implements Repository {
     );
   }
 
-  async claimJobRefundedNotice(
-    jobId: string,
-    lastEntryId: string,
-  ): Promise<boolean> {
-    // 「还有待派发分录」的判断与占位写在同一个事务里（#3298）：占位靠
-    // 主键 (job_id, last_entry_id) 原子去重，同键并发只有一方插入成功
-    return this.db.transaction(async (tx) => {
-      const pending = await tx
-        .select({ one: sql<number>`1` })
-        .from(schema.ledgerEntries)
-        .where(
-          and(
-            pendingRefundEntryConditions(),
-            eq(schema.ledgerEntries.jobId, jobId),
-          ),
-        )
-        .limit(1);
-      // 还有待派发分录就不占位：跨批的第一轮不发，只在最后一轮发
-      if (pending.length > 0) {
-        return false;
-      }
-      const inserted = await tx
-        .insert(schema.jobRefundedNotices)
-        .values({ jobId, lastEntryId, createdAt: new Date() })
-        .onConflictDoNothing()
-        .returning({ jobId: schema.jobRefundedNotices.jobId });
-      return inserted.length > 0;
-    });
+  async claimJobRefundedNotice(jobId: string): Promise<string | null> {
+    // 一条语句完成（#3432）：取该 Job 当前 seq 最大的退款分录（只有形状
+    // 条件加 job_id）当键，带「还有待派发分录就不插」的 not exists，主键
+    // (job_id, last_entry_id) 原子去重，同键并发只有一方插入成功。判断
+    // 与占位在同一条语句里，READ COMMITTED 下也不会被中间提交进来的新
+    // 分录插开。子查询不取别名：内外层都叫 ledger_entries，条件里的列
+    // 名限定到最近的同名表，内层条件自然落在待派发的那一行上；内外层
+    // 用 jobId 参数关联，不需要引用外层列
+    const inserted = await this.db.execute(sql`
+      insert into ${schema.jobRefundedNotices} (job_id, last_entry_id, created_at)
+      select ${schema.ledgerEntries.jobId}, ${schema.ledgerEntries.id}, now()
+        from ${schema.ledgerEntries}
+        where ${schema.ledgerEntries.jobId} = ${jobId}
+          and ${refundEntryShapeConditions()}
+          and not exists (
+            select 1 from ${schema.ledgerEntries}
+              where ${schema.ledgerEntries.jobId} = ${jobId}
+                and ${pendingRefundEntryConditions()}
+          )
+        order by ${schema.ledgerEntries.seq} desc
+        limit 1
+      on conflict do nothing
+      returning last_entry_id
+    `);
+    const row = inserted.rows[0];
+    if (row === undefined) {
+      return null;
+    }
+    // last_entry_id 是 text 列，返回行里一定是字符串
+    return typeof row.last_entry_id === "string" ? row.last_entry_id : null;
   }
 
   async listGatewayRefunds(): Promise<GatewayRefundRecord[]> {
@@ -6291,6 +6308,40 @@ export class PostgresRepository implements Repository {
       .from(schema.jobOpenPhases)
       .where(inArray(schema.jobOpenPhases.jobId, ids));
     return new Map(rows.map((row) => [row.jobId, jobOpenPhaseFromRow(row)]));
+  }
+
+  async listActiveOpenJobPhases(
+    now: Date,
+  ): Promise<Map<string, JobOpenPhase>> {
+    // 仍生效的开放阶段（#3299）：一条 join 查询，行数只随「正在阶段中」
+    // 的单数增长。两个 until 条件都要带上（含端点口径同
+    // openPhaseAccess）：含压缩与跳过的阶段两者可能相等，只看
+    // priorityUntil 会跟端口文档的口径对不上；已公开（两个 until 都
+    // ≤ now）与非 open 的 Job 不返回。
+    return this.activeOpenJobPhasesOn(this.db, now);
+  }
+
+  /** listActiveOpenJobPhases 的查询本体，browseOpenJobs 传事务执行器复用（#3360）。 */
+  private async activeOpenJobPhasesOn(
+    db: Db,
+    now: Date,
+  ): Promise<Map<string, JobOpenPhase>> {
+    const rows = await db
+      .select({ p: schema.jobOpenPhases })
+      .from(schema.jobOpenPhases)
+      .innerJoin(schema.jobs, eq(schema.jobs.id, schema.jobOpenPhases.jobId))
+      .where(
+        and(
+          eq(schema.jobs.status, "open"),
+          or(
+            gt(schema.jobOpenPhases.favoriteUntil, now),
+            gt(schema.jobOpenPhases.priorityUntil, now),
+          ),
+        ),
+      );
+    return new Map(
+      rows.map((row) => [row.p.jobId, jobOpenPhaseFromRow(row.p)]),
+    );
   }
 
   async markJobOpenPhasePushed(

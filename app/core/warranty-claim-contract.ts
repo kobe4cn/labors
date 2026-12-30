@@ -700,15 +700,22 @@ export function warrantyClaimStoreContract(
         status: "timedOut",
         closedAt: RAISED_AT,
       });
-      await expect(
-        store.assignRepair(
+      // 超额抛错时剩余额度随错误带出（#3444）：已赔 40.00、无进行中
+      // 返修占用，剩余 100.00 − 40.00 = 60.00
+      const overCap = await store
+        .assignRepair(
           second.id,
           ["refused", "timedOut"],
           { status: "reassigned" },
           newRepair(second.id, cap.jobId, 7_000),
           cap,
-        ),
-      ).rejects.toThrow(GuaranteeAmountError);
+        )
+        .then(
+          () => undefined,
+          (error: unknown) => error,
+        );
+      expect(overCap).toBeInstanceOf(GuaranteeAmountError);
+      expect((overCap as GuaranteeAmountError).remainingCents).toBe(6_000);
       expect((await store.get(second.id))?.status).toBe("timedOut");
       expect(await store.getRepairByClaim(second.id)).toBeUndefined();
 
@@ -740,15 +747,41 @@ export function warrantyClaimStoreContract(
         status: "refused",
         respondedAt: RAISED_AT,
       });
-      await expect(
-        store.assignRepair(
+      // 已赔 40.00 + 进行中返修占用 30.00：剩余 100.00 − 70.00 = 30.00
+      //（#3444：占用算上进行中返修费，不算本次要派的 40.00）
+      const fourthOverCap = await store
+        .assignRepair(
           fourth.id,
           ["refused", "timedOut"],
           { status: "reassigned" },
           newRepair(fourth.id, cap.jobId, 4_000),
           cap,
-        ),
-      ).rejects.toThrow(GuaranteeAmountError);
+        )
+        .then(
+          () => undefined,
+          (error: unknown) => error,
+        );
+      expect(fourthOverCap).toBeInstanceOf(GuaranteeAmountError);
+      expect((fourthOverCap as GuaranteeAmountError).remainingCents).toBe(
+        3_000,
+      );
+      // 边界：比剩余额度多 1 分（30.01）照样拒，带出的剩余仍是 30.00
+      const oneCentOver = await store
+        .assignRepair(
+          fourth.id,
+          ["refused", "timedOut"],
+          { status: "reassigned" },
+          newRepair(fourth.id, cap.jobId, 3_001),
+          cap,
+        )
+        .then(
+          () => undefined,
+          (error: unknown) => error,
+        );
+      expect(oneCentOver).toBeInstanceOf(GuaranteeAmountError);
+      expect((oneCentOver as GuaranteeAmountError).remainingCents).toBe(3_000);
+      expect(await store.getRepairByClaim(fourth.id)).toBeUndefined();
+      // 恰等于剩余额度（30.00）可指派
       expect(
         (
           await store.assignRepair(
@@ -2687,9 +2720,10 @@ export function warrantyClaimStoreContract(
       const dispute = await store.insertDispute(newDispute(second));
       const before = await store.getDisputeByClaim(second.id);
 
-      // 60 占用 + 40.01 > 100 上限：抛错且 Dispute 没有裁决留下
-      await expect(
-        store.submitDisputeVerdict(
+      // 60 占用 + 40.01 > 100 上限：抛错且 Dispute 没有裁决留下；
+      // 剩余额度随错误带出（#3320）：100.00 − 占用 60.00 = 40.00
+      const caught = await store
+        .submitDisputeVerdict(
           dispute.id,
           {
             kind: "refund",
@@ -2698,8 +2732,13 @@ export function warrantyClaimStoreContract(
             submittedAt: DISPUTE_SUBMITTED_AT,
           },
           cap,
-        ),
-      ).rejects.toThrow(GuaranteeAmountError);
+        )
+        .then(
+          () => undefined,
+          (error: unknown) => error,
+        );
+      expect(caught).toBeInstanceOf(GuaranteeAmountError);
+      expect((caught as GuaranteeAmountError).remainingCents).toBe(4_000);
       expect(await store.getDisputeByClaim(second.id)).toEqual(before);
 
       // 恰等于剩余额度（100 − 60 = 40.00）可提交
@@ -2752,9 +2791,10 @@ export function warrantyClaimStoreContract(
       }
       const dispute = await store.insertDispute(newDispute(second));
 
-      // 30 已出资 + 70.01 > 100 上限：抛错且账本、Dispute 都不变
-      await expect(
-        store.submitDisputeVerdict(
+      // 30 已出资 + 70.01 > 100 上限：抛错且账本、Dispute 都不变；
+      // 剩余额度随错误带出（#3320）：100.00 − 已出资 30.00 = 70.00
+      const caught = await store
+        .submitDisputeVerdict(
           dispute.id,
           {
             kind: "refund",
@@ -2763,8 +2803,13 @@ export function warrantyClaimStoreContract(
             submittedAt: DISPUTE_SUBMITTED_AT,
           },
           cap,
-        ),
-      ).rejects.toThrow(GuaranteeAmountError);
+        )
+        .then(
+          () => undefined,
+          (error: unknown) => error,
+        );
+      expect(caught).toBeInstanceOf(GuaranteeAmountError);
+      expect((caught as GuaranteeAmountError).remainingCents).toBe(7_000);
       expect(await handle.ledger()).toEqual(before);
       expect(
         (await store.getDisputeByClaim(second.id))?.submittedAt,

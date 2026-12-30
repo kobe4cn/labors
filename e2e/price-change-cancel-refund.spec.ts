@@ -126,7 +126,7 @@ function totalOf(page: Page, label: string) {
     .locator("xpath=following-sibling::dd[1]");
 }
 
-test("场景：加价补付到账后 Grab 前取消，退款卡三行之和 = 取消退款分录 = 资金流水「Refunded to requester」=「Collected」（#3017）", async ({
+test("场景：加价补付到账后 Grab 前取消，退款卡三行之和 = 取消退款分录，资金流水「Refund awaiting dispatch」=「Collected」（#3017、#3427）", async ({
   browser,
 }) => {
   test.setTimeout(120_000);
@@ -316,7 +316,9 @@ test("场景：加价补付到账后 Grab 前取消，退款卡三行之和 = �
     expect(refundSum).toBe(paidTotal);
 
     // ---- 财务（主实例）：Job 详情 →「Funds ledger」（只有财务看得到）→
-    // 「Refunded to requester」与「Collected」都等于退款合计 ----
+    // #3427 起退款合计只计实际退成功：取消退款还没派发到网关，退款
+    // 合计 0、全额进「Refund awaiting dispatch」单列；「Collected」
+    // 不变，仍是全部实付（服务费 / 手续费全额退回，净额 0 不显示）。----
     const operatorPage = await operatorContext.newPage();
     await login(operatorPage, FINANCE_TOPUP_PHONE, `/operator/jobs/${job.id}`);
     await expect(operatorPage.getByRole("heading", { level: 1 })).toHaveText(
@@ -329,9 +331,35 @@ test("场景：加价补付到账后 Grab 前取消，退款卡三行之和 = �
       new RegExp(`/operator/jobs/${job.id}/ledger$`),
     );
     await expect(totalOf(operatorPage, "Refunded to requester")).toHaveText(
-      nzd(refundSum),
+      nzd(0),
     );
+    await expect(
+      totalOf(operatorPage, "Refund awaiting dispatch"),
+    ).toHaveText(nzd(refundSum));
     await expect(totalOf(operatorPage, "Collected")).toHaveText(nzd(paidTotal));
+    // 价格补付三行（#3499）：首付三行仍是原类型，补付三行标成
+    // Top-up · …。九行按时间正序：首付 → 补付 → 取消退款；先断言行数
+    // 再按类型列（第 2 格）精确断言（Playwright 文案区分大小写）。
+    const ledgerRows = operatorPage.getByRole("table").locator("tbody tr");
+    await expect(ledgerRows).toHaveCount(9);
+    await expect(ledgerRows.nth(0).locator("td").nth(1)).toHaveText(
+      "Secured Amount",
+    );
+    await expect(ledgerRows.nth(1).locator("td").nth(1)).toHaveText(
+      "Service Fee",
+    );
+    await expect(ledgerRows.nth(2).locator("td").nth(1)).toHaveText(
+      "Payment Fee",
+    );
+    await expect(ledgerRows.nth(3).locator("td").nth(1)).toHaveText(
+      "Top-up · Job Price",
+    );
+    await expect(ledgerRows.nth(4).locator("td").nth(1)).toHaveText(
+      "Top-up · Service Fee",
+    );
+    await expect(ledgerRows.nth(5).locator("td").nth(1)).toHaveText(
+      "Top-up · Payment Fee",
+    );
   } finally {
     await operatorContext.close();
     await requesterContext.close();
@@ -350,7 +378,7 @@ test("场景：加价补付到账后 Grab 前取消，退款卡三行之和 = �
   }
 });
 
-test("场景：降价后 Grab 前取消，退款卡三行之和 = 取消退款分录，资金流水「Refunded to requester」= 退款卡之和 + 降价退款 =「Collected」（#3017）", async ({
+test("场景：降价后 Grab 前取消，退款卡三行之和 = 取消退款分录，资金流水「Refund awaiting dispatch」= 退款卡之和 + 降价退款 =「Collected」（#3017、#3427）", async ({
   browser,
 }) => {
   test.setTimeout(120_000);
@@ -512,8 +540,9 @@ test("场景：降价后 Grab 前取消，退款卡三行之和 = 取消退款�
       cardAmounts.jobPrice + cardAmounts.serviceFee + cardAmounts.paymentFee,
     );
 
-    // ---- 财务：资金流水「Refunded to requester」= 退款卡之和 + 降价退款
-    // =「Collected」= 发单方实付合计（只有首付）----
+    // ---- 财务：#3427 起退款合计只计实际退成功——退款还没派发到网关，
+    // 退款合计 0、全额进「Refund awaiting dispatch」单列 = 退款卡之和 +
+    // 降价退款；「Collected」= 发单方实付合计（只有首付）----
     const paidTotal = (await repo.listLedgerEntries())
       .filter(
         (entry) =>
@@ -535,8 +564,11 @@ test("场景：降价后 Grab 前取消，退款卡三行之和 = 取消退款�
       new RegExp(`/operator/jobs/${job.id}/ledger$`),
     );
     await expect(totalOf(operatorPage, "Refunded to requester")).toHaveText(
-      nzd(refundSum + loweredRefundSum),
+      nzd(0),
     );
+    await expect(
+      totalOf(operatorPage, "Refund awaiting dispatch"),
+    ).toHaveText(nzd(refundSum + loweredRefundSum));
     await expect(totalOf(operatorPage, "Collected")).toHaveText(nzd(paidTotal));
   } finally {
     await operatorContext.close();

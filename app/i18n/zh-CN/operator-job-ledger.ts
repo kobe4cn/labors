@@ -32,6 +32,19 @@ const zhCN: Record<keyof typeof enOperatorJobLedger, string> = {
   "operator.jobLedger.type.other": "其他",
   // 未知 memo 原样跟在「其他」后面（{memo} = memo 原文）。
   "operator.jobLedger.type.otherWithMemo": "其他（{memo}）",
+  // 退款行统一显示「退款」，备注区分退的是哪一项（#3427）；{item} 是
+  // 下面 operator.jobLedger.refundOf.* 之一，按退款分录的来源账户取。
+  "operator.jobLedger.type.refundOf": "退款 · {item}",
+  "operator.jobLedger.refundOf.jobPrice": "工单价格",
+  "operator.jobLedger.refundOf.serviceFee": "服务费",
+  "operator.jobLedger.refundOf.paymentFee": "支付手续费",
+  // 价格补付行（#3499）：价格补付到账时写下的三笔收款分录 memo 与首付
+  // 完全相同，类型列标成「补付」区分；{item} 是下面
+  // operator.jobLedger.topUpOf.* 之一，按行的类型键取。
+  "operator.jobLedger.topUpOf": "补付 · {item}",
+  "operator.jobLedger.topUpOf.jobPrice": "工单价格",
+  "operator.jobLedger.topUpOf.serviceFee": "平台服务费",
+  "operator.jobLedger.topUpOf.paymentFee": "支付手续费",
   // 账户种类（只显示种类不显示 id，#2822 验收标准 2）。
   "operator.jobLedger.account.external": "外部（网关）",
   "operator.jobLedger.account.requester": "发单方",
@@ -76,7 +89,13 @@ const zhCN: Record<keyof typeof enOperatorJobLedger, string> = {
   // 失败 / 取消的网关退款金额，已从上面的退款合计里扣除（LEDG-005）；
   // 为 0 时不显示。
   "operator.jobLedger.totals.refundFailed": "退款失败合计",
+  // 未自动退回的差额（终态）与还没派发到网关的退款，都已从上面的退款
+  // 合计里排除、单列展示（#3427）；为 0 时不显示。
+  "operator.jobLedger.totals.refundShortfall": "未自动退回",
+  "operator.jobLedger.totals.refundProcessing": "待派发",
   "operator.jobLedger.totals.paidToWorker": "付工人合计",
+  // 净额（#3427）：fee / paymentFee 账户的进账减去退回发单方的部分，
+  // 全额退回后净额为 0、不显示该行。
   "operator.jobLedger.totals.serviceFee": "平台服务费合计",
   "operator.jobLedger.totals.paymentFee": "支付手续费合计",
   "operator.jobLedger.empty": "该工单还没有资金分录。",

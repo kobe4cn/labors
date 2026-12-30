@@ -1,11 +1,14 @@
 // /operator/jobs/:jobId/ledger（#2822，UAT R4 E-8b）：财务 Operator 的
 // 工单资金流水页（只读）。列出该工单的全部账本分录（时间正序）：类型
-// （按 memo 映射）、金额、资金方向（账户只显示种类不显示 id）；退款分录
+// （按 memo 映射；退款行统一显示 Refund，备注区分退的是哪一项，#3427）、
+// 金额、资金方向（账户只显示种类不显示 id）；退款分录
 // 附网关退款状态（已退 / 待派发 / 差额 / 网关外登记），付工人的分录附
 // Payout 信息（批次序号、待转账 / 已转账 / 失败，还没进批次的显示
-// 「待打款」）；底部合计：收款合计（发单方实付：Job 价格 + 平台服务费
-// + 支付手续费，#3003）、退款合计、付工人合计、平台服务费合计、支付
-// 手续费合计（#2995）。口径与排序在 app/operator/job-ledger.ts（纯函数），这里只查数、
+// 「待打款」）；底部合计（#3427）：收款合计（发单方实付：Job 价格 +
+// 平台服务费 + 支付手续费，#3003）、退款合计（只计实际退成功，待派发 /
+// 差额 / 退款失败单列）、付工人合计、平台服务费合计、支付手续费合计
+// （#2995，按净额，为 0 不显示）。口径与排序在
+// app/operator/job-ledger.ts（纯函数），这里只查数、
 // 算一次、渲染，Web 进程不存跨请求状态。
 // 财务门禁（ADR 0006）：布局 loader 只挡非 Operator，这里 loader 自己
 // requireOperator(request, "finance")（两个 loader 并行执行，见
@@ -25,6 +28,7 @@ import { fillTemplate } from "../i18n/template";
 import { loadOperatorJobDetail } from "../operator/job-detail";
 import {
   jobLedgerRows,
+  type JobLedgerRefundOf,
   type JobLedgerRefundStatus,
   type JobLedgerRow,
   type JobLedgerTypeKey,
@@ -56,14 +60,16 @@ export async function loader({ request, params }: Route.LoaderArgs) {
   const repo = getServerRepository();
   // 查询次数固定（不随分录数增长，#1101 说的是查询条数不是行数）：账本
   // 一次全表、网关退款两路按 Job 各一次、网关事件一次全表、线下转账
-  // 登记按 Job 一次（#3058，查询次数不随全平台登记条数增长）。
-  const [entries, outcomes, parts, events, offlineTransfers] =
+  // 登记按 Job 一次（#3058，查询次数不随全平台登记条数增长）、Top-up
+  // 按 Job 一次（#3499 识别补付行）。
+  const [entries, outcomes, parts, events, offlineTransfers, topUps] =
     await Promise.all([
       repo.listLedgerEntries(),
       repo.listGatewayRefundOutcomes([params.jobId]),
       repo.listGatewayRefundParts([params.jobId]),
       repo.listGatewayRefundEvents(),
       repo.listGuaranteeOfflineTransfers([params.jobId]),
+      repo.getTopUpsByJobIds([params.jobId]),
     ]);
   // 网关外退款号集合：origin="external" 的事件是「网关外退款」的唯一
   // 信号（财务登记网关外退款不写事件，只有外部回调写）。已知限制：财务
@@ -90,12 +96,27 @@ export async function loader({ request, params }: Route.LoaderArgs) {
       ),
     )
   ).flat();
+  // 价格补付（#3499）：price_change 且已生效（applied）的 Top-up，生效
+  // 时刻（applyTopUpPriceChange 写进 updated_at 的 appliedAt）与补付三笔
+  // 分录的 at 同一次 clock.now()（ports/job.ts 保证毫秒相等），集合交给
+  // jobLedgerRowIsTopUp 识别（判定口径见 app/operator/job-ledger.ts）。
+  // pending / void / refunded 没生效、Variation Top-up 不在本票范围
+  //（#3523），它们的 updatedAt 都不收。
+  const topUpAtMs = new Set(
+    (topUps.get(params.jobId) ?? [])
+      .filter(
+        (topUp) =>
+          topUp.kind === "price_change" && topUp.status === "applied",
+      )
+      .map((topUp) => topUp.updatedAt.getTime()),
+  );
   const { rows, totals } = jobLedgerRows(
     params.jobId,
     entries,
     { ...outcomes, parts, offlineTransfers },
     payoutLines,
     externalRefundIds,
+    topUpAtMs,
   );
   return {
     lang,
@@ -111,6 +132,8 @@ export async function loader({ request, params }: Route.LoaderArgs) {
       amountCents: row.amountCents,
       fromKind: row.fromKind,
       toKind: row.toKind,
+      refundOf: row.refundOf,
+      topUp: row.topUp,
       refund: row.refund,
       payout: row.payout,
       atText: formatDateTime(row.at, lang),
@@ -174,6 +197,34 @@ const REFUND_STATE_KEY: Record<JobLedgerRefundStatus["state"], MessageKey> = {
   offlineTransfer: "operator.jobLedger.refund.offlineTransfer",
   failed: "operator.jobLedger.refund.failed",
 };
+
+/** 退款备注键：refundOf → 退的是哪一项（#3427，配合
+ *  operator.jobLedger.type.refundOf 模板显示「Refund · …」）。 */
+const REFUND_OF_KEY: Record<JobLedgerRefundOf, MessageKey> = {
+  jobPrice: "operator.jobLedger.refundOf.jobPrice",
+  serviceFee: "operator.jobLedger.refundOf.serviceFee",
+  paymentFee: "operator.jobLedger.refundOf.paymentFee",
+};
+
+/** 补付备注键：topUp 行补的是哪一项（#3499，配合
+ *  operator.jobLedger.topUpOf 模板显示「Top-up · …」）；键复用
+ *  JobLedgerRefundOf 的三项联合。 */
+const TOP_UP_ITEM_KEY: Record<JobLedgerRefundOf, MessageKey> = {
+  jobPrice: "operator.jobLedger.topUpOf.jobPrice",
+  serviceFee: "operator.jobLedger.topUpOf.serviceFee",
+  paymentFee: "operator.jobLedger.topUpOf.paymentFee",
+};
+
+/** 补付行的类型键 → 补的是哪一项：首付三件的 securedAmount / serviceFee /
+ *  paymentFee → 工单价格 / 服务费 / 支付手续费，其余类型键为 null（
+ *  jobLedgerRowIsTopUp 只在前三个键上给出 topUp = true，null 时页面落回
+ *  原类型文案，防御口径回退）。 */
+function topUpItemOf(typeKey: JobLedgerTypeKey): JobLedgerRefundOf | null {
+  if (typeKey === "securedAmount") return "jobPrice";
+  if (typeKey === "serviceFee") return "serviceFee";
+  if (typeKey === "paymentFee") return "paymentFee";
+  return null;
+}
 
 /** 批次行状态复用打款页的文案（待转账 / 已转账 / 失败）。 */
 const LINE_STATUS_KEY: Record<"pending" | "paid" | "failed", MessageKey> = {
@@ -272,13 +323,29 @@ export default function OperatorJobLedgerPage() {
     {
       key: "type",
       header: t(lang, "operator.jobLedger.column.type"),
-      render: (row) =>
-        row.typeKey === "other" && row.rawMemo !== null
+      render: (row) => {
+        // 退款行统一显示 Refund，备注区分退的是哪一项（#3427）。
+        if (row.refundOf !== null) {
+          return fillTemplate(t(lang, "operator.jobLedger.type.refundOf"), {
+            item: t(lang, REFUND_OF_KEY[row.refundOf]),
+          });
+        }
+        // 价格补付三行（#3499）：类型列标成补付，备注区分补的是哪一项；
+        // 退款行 topUp 恒为 false，两类备注不重叠。首付行与 Variation
+        // Top-up（#3523）不走这里，仍按 TYPE_KEY 显示。
+        const topUpItem = row.topUp ? topUpItemOf(row.typeKey) : null;
+        if (topUpItem !== null) {
+          return fillTemplate(t(lang, "operator.jobLedger.topUpOf"), {
+            item: t(lang, TOP_UP_ITEM_KEY[topUpItem]),
+          });
+        }
+        return row.typeKey === "other" && row.rawMemo !== null
           ? // 未知类型原样带出 memo（只在「其他」里下发），财务对得上账。
             fillTemplate(t(lang, "operator.jobLedger.type.otherWithMemo"), {
               memo: row.rawMemo,
             })
-          : t(lang, TYPE_KEY[row.typeKey]),
+          : t(lang, TYPE_KEY[row.typeKey]);
+      },
     },
     {
       key: "amount",
@@ -365,6 +432,28 @@ export default function OperatorJobLedgerPage() {
                   </dd>
                 </div>
               ) : null}
+              {/* 差额与待派发同是退款合计的分项（已排除，单列展示，
+                  #3427）：为 0 不渲染。 */}
+              {totals.refundShortfallCents > 0 ? (
+                <div className="flex items-baseline justify-between gap-4">
+                  <dt className="text-sm text-muted-foreground">
+                    {t(lang, "operator.jobLedger.totals.refundShortfall")}
+                  </dt>
+                  <dd>
+                    <Money cents={totals.refundShortfallCents} lang={lang} />
+                  </dd>
+                </div>
+              ) : null}
+              {totals.refundProcessingCents > 0 ? (
+                <div className="flex items-baseline justify-between gap-4">
+                  <dt className="text-sm text-muted-foreground">
+                    {t(lang, "operator.jobLedger.totals.refundProcessing")}
+                  </dt>
+                  <dd>
+                    <Money cents={totals.refundProcessingCents} lang={lang} />
+                  </dd>
+                </div>
+              ) : null}
               <div className="flex items-baseline justify-between gap-4">
                 <dt className="text-sm text-muted-foreground">
                   {t(lang, "operator.jobLedger.totals.paidToWorker")}
@@ -373,22 +462,28 @@ export default function OperatorJobLedgerPage() {
                   <Money cents={totals.paidToWorkerCents} lang={lang} />
                 </dd>
               </div>
-              <div className="flex items-baseline justify-between gap-4">
-                <dt className="text-sm text-muted-foreground">
-                  {t(lang, "operator.jobLedger.totals.serviceFee")}
-                </dt>
-                <dd>
-                  <Money cents={totals.serviceFeeCents} lang={lang} />
-                </dd>
-              </div>
-              <div className="flex items-baseline justify-between gap-4">
-                <dt className="text-sm text-muted-foreground">
-                  {t(lang, "operator.jobLedger.totals.paymentFee")}
-                </dt>
-                <dd>
-                  <Money cents={totals.paymentFeeCents} lang={lang} />
-                </dd>
-              </div>
+              {/* 服务费 / 手续费按净额（#3427）：全额退回后净额为 0，
+                  不渲染该行。 */}
+              {totals.serviceFeeCents !== 0 ? (
+                <div className="flex items-baseline justify-between gap-4">
+                  <dt className="text-sm text-muted-foreground">
+                    {t(lang, "operator.jobLedger.totals.serviceFee")}
+                  </dt>
+                  <dd>
+                    <Money cents={totals.serviceFeeCents} lang={lang} />
+                  </dd>
+                </div>
+              ) : null}
+              {totals.paymentFeeCents !== 0 ? (
+                <div className="flex items-baseline justify-between gap-4">
+                  <dt className="text-sm text-muted-foreground">
+                    {t(lang, "operator.jobLedger.totals.paymentFee")}
+                  </dt>
+                  <dd>
+                    <Money cents={totals.paymentFeeCents} lang={lang} />
+                  </dd>
+                </div>
+              ) : null}
             </dl>
           </Card>
         </>

@@ -12,7 +12,10 @@
 // showNoLocation=true 的水印是「照片拍摄时间 · 未提供定位」——旧数据没有
 // 拍摄时间，仍只显示「未提供定位」；有定位时以定位里的采集时间为准，不用
 // 照片的拍摄时间。
-import type { GeoFix } from "../core/ports";
+// #3325 第 7 项（4/4）：定位已按保留期清理（坐标没了、距离档还在）时，
+// showNoLocation=true 的水印显示距离档文案；distanceBand 不传时输出与
+// 之前逐字相同。showNoLocation=false 的 Worker 页面不传、也不受影响。
+import type { DistanceBand, GeoFix } from "../core/ports";
 import { t, type Lang } from "../i18n";
 import { formatDateTime } from "../i18n/datetime";
 
@@ -22,17 +25,28 @@ import { formatDateTime } from "../i18n/datetime";
  * 没有定位时用字典的「未提供定位」，照片带拍摄时间（#412）时前面加
  * 「照片拍摄时间 · 」。t 不支持插值，±、m、数字在代码里拼。
  * capturedAt 只在没有定位时用：有定位时忽略，输出与不传时逐字相同。
+ * distanceBand（#3325 第 7 项，4/4）也只在没有定位时用：定位已清理
+ * 时显示距离档文案（unavailable 没有档位，共用「定位已按保留期
+ * 清理」）；不传时仍是「未提供定位」。
  */
 export function watermarkText(
   location: GeoFix | undefined,
   lang: Lang,
   capturedAt?: Date,
+  distanceBand?: DistanceBand,
 ): string {
   if (location === undefined) {
-    const noLocation = t(lang, "common.watermark.noLocation");
+    let text: string;
+    if (distanceBand === undefined) {
+      text = t(lang, "common.watermark.noLocation");
+    } else if (distanceBand === "unavailable") {
+      text = t(lang, "common.location.purged");
+    } else {
+      text = t(lang, `common.location.band.${distanceBand}`);
+    }
     return capturedAt === undefined
-      ? noLocation
-      : `${formatDateTime(capturedAt, lang)} · ${noLocation}`;
+      ? text
+      : `${formatDateTime(capturedAt, lang)} · ${text}`;
   }
   return `${formatDateTime(location.capturedAt, lang)} · ${location.lat.toFixed(4)}, ${location.lng.toFixed(4)} ±${location.accuracyM} m`;
 }
@@ -52,6 +66,7 @@ export function PhotoWatermark({
   lang,
   showNoLocation,
   capturedAt,
+  distanceBand,
   showCapturedAtWithoutLocation = false,
 }: {
   src: string;
@@ -67,6 +82,11 @@ export function PhotoWatermark({
    * 且 showCapturedAtWithoutLocation=true 时单独显示拍摄时间；旧数据
    * 没有时不传。 */
   capturedAt?: Date;
+  /** 定位按保留期清理后留下的距离档（#3325 第 7 项，4/4）：只在
+   * 没有定位且 showNoLocation=true 时生效——清理过显示档位文案，
+   * unavailable 共用「定位已按保留期清理」；没清理（坐标还在）时
+   * 忽略，不传或 Worker 页面（showNoLocation=false）不受影响。 */
+  distanceBand?: DistanceBand;
   /** 没有定位且 showNoLocation=false 时，有拍摄时间是否只显示拍摄时间
    * （默认 false，Requester / Operator 及打回照片不开启；Worker 自己的
    * Check-in / 完工照片传 true，#1279 决定 1）。 */
@@ -83,7 +103,7 @@ export function PhotoWatermark({
         <p className="absolute inset-x-0 bottom-0 bg-foreground/70 px-3 py-1.5 text-xs text-background">
           {location === undefined && !showNoLocation && capturedAt !== undefined
             ? formatDateTime(capturedAt, lang)
-            : watermarkText(location, lang, capturedAt)}
+            : watermarkText(location, lang, capturedAt, distanceBand)}
         </p>
       )}
     </div>

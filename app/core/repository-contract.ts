@@ -2841,6 +2841,114 @@ export function repositoryContract(
       },
     );
 
+    // #3299：Grab 前置检查与 getAssignmentForJob 改走的按 Job 读取，
+    // 一条查询、不随全表增长。只含这些 Job 的全部行（任何状态，含放弃
+    // 的旧行与 No-show 行），按写入顺序（seq）升序；jobIds 为空不查库
+    // 返回 []，形状不合法的 id 忽略。
+    it("listAssignmentsForJobs 只返回这些 Job 的 Assignment：任何状态（含放弃的旧行、No-show 行）都在，别的 Job 不串、按 seq 升序（#3299）", async () => {
+      const at = new Date("2026-01-05T09:30:00.000Z");
+      // 两个 Job 上的行交错写入，锁「按 seq 排」而不是「按 Job 分块」；
+      // 时间窗错开，避开重叠拦截（#479）。
+      const grabbedJob = await repo.saveJob(newJobWithWindow(1, 9, 10));
+      const otherJob = await repo.saveJob(newJobWithWindow(2, 20, 21));
+      const abandonedJob = await repo.saveJob(newJobWithWindow(3, 11, 12));
+      const noShowJob = await repo.saveJob(newJobWithWindow(4, 13, 14));
+      const rejectedJob = await repo.saveJob(newJobWithWindow(5, 15, 16));
+
+      const grabbed = await claimOrFail(repo, grabbedJob.id, "worker-1");
+      const otherClaim = await claimOrFail(repo, otherJob.id, "worker-2");
+      const claimedAbandoned = await claimOrFail(
+        repo,
+        abandonedJob.id,
+        "worker-1",
+      );
+      const claimedNoShow = await claimOrFail(repo, noShowJob.id, "worker-1");
+      const claimedRejected = await claimOrFail(
+        repo,
+        rejectedJob.id,
+        "worker-1",
+      );
+
+      // 四个 Job 各一种状态：grabbed 在用、rejected 打回、放弃
+      //（withdrawn + abandonedAt，Job 回 open）、No-show（withdrawn +
+      // noShowAt）。
+      expect(
+        await repo.transitionAssignment(
+          { ...claimedRejected, status: "rejected" },
+          preWithoutVariations("grabbed", 0),
+        ),
+      ).toBeDefined();
+      expect(
+        await repo.transitionAssignmentAndJobWithEntries(
+          { ...claimedAbandoned, status: "withdrawn", abandonedAt: at },
+          preWithoutVariations("grabbed", 0),
+          "open",
+          [],
+        ),
+      ).toBeDefined();
+      expect(
+        await repo.transitionAssignment(
+          { ...claimedNoShow, status: "withdrawn", noShowAt: at },
+          preWithoutVariations("grabbed", 0),
+        ),
+      ).toBeDefined();
+      // 放弃后 Job 回 open，别人再抢：同一 Job 上旧行在前、新行在后，
+      // getAssignmentForJob 取最后一条依赖这个顺序（#3063）。
+      const regrabbed = await claimOrFail(repo, abandonedJob.id, "worker-3");
+
+      // 前置：这些行都在库里、别的 Job 上也有行（过滤不是因为不存在）。
+      const stored = await repo.listAssignments();
+      expect(stored.some((a) => a.id === otherClaim.id)).toBe(true);
+      const wantedJobs = [
+        grabbedJob.id,
+        abandonedJob.id,
+        noShowJob.id,
+        rejectedJob.id,
+      ];
+      const expected = stored.filter((a) => wantedJobs.includes(a.jobId));
+      expect(expected.map((a) => a.id)).toEqual([
+        grabbed.id,
+        claimedAbandoned.id,
+        claimedNoShow.id,
+        claimedRejected.id,
+        regrabbed.id,
+      ]);
+
+      // 只返回这些 Job 的行、按 seq 升序；对象是拷贝（同 listAssignments
+      // 的 copy 写法，内部态不漏出去）。
+      expect(await repo.listAssignmentsForJobs(wantedJobs)).toEqual(expected);
+      // 单个 Job 也一样；放弃的旧行（abandonedAt 有值）与 No-show 行都在。
+      expect(await repo.listAssignmentsForJobs([noShowJob.id])).toEqual(
+        expected.filter((a) => a.jobId === noShowJob.id),
+      );
+      expect(
+        (await repo.listAssignmentsForJobs([abandonedJob.id])).map((a) => a.id),
+      ).toEqual([claimedAbandoned.id, regrabbed.id]);
+    });
+
+    // 空数组不查库、返回 []；形状非法的 id（控制字符、斜杠、全角斜杠、
+    // 空串、超长串）忽略——全部非法时同样返回 []（#3299）。
+    it.each([
+      { jobIds: [], label: "空数组" },
+      { jobIds: ["\u0000job", "job/1", "job／1", "", "x".repeat(129)], label: "全非法" },
+    ])("listAssignmentsForJobs 对 $label 的 jobIds 返回 []", async ({ jobIds }) => {
+      expect(await repo.listAssignmentsForJobs(jobIds)).toEqual([]);
+    });
+
+    // 混合合法与非法的 id：非法的忽略，合法的照常查出（#3299）。
+    it("listAssignmentsForJobs 对混合合法与非法的 jobIds 忽略非法、查出合法 id 的 Job", async () => {
+      const grabbedJob = await repo.saveJob(newJobWithWindow(1, 9, 10));
+      const grabbed = await claimOrFail(repo, grabbedJob.id, "worker-1");
+      expect(
+        await repo.listAssignmentsForJobs([
+          "\u0000job",
+          "job/1",
+          "",
+          grabbedJob.id,
+        ]),
+      ).toEqual([grabbed]);
+    });
+
     // #1999：放弃过（abandonedAt 有值）的 Worker 一次查出，自动分配
     // 拿它排除。只认 abandonedAt——免责退出 / Grab 后取消（withdrawn
     // 无 abandonedAt）不算放弃，不能一并排除。
@@ -6283,9 +6391,9 @@ export function repositoryContract(
       },
     );
 
-    it("已隐藏的单经 recoverFailedJobPayment 转回 open：hiddenAt 保留不清，之后 hideFailedJob 返回 false", async () => {
-      // 支付路径不碰 hiddenAt（#1409）：恢复的单重新出现在列表里，靠
-      // 后续子票的过滤条件 status === 'paymentFailed' && hiddenAt。
+    it("已隐藏的单经 recoverFailedJobPayment 转回 open：同一事务里清空 hiddenAt（#3342，PAY-008），之后 hideFailedJob 返回 false", async () => {
+      // recover 生效即清空 hiddenAt（#3342，推翻 #1409 / #695 的「不清」）：
+      // 恢复的单重新出现在列表里，列表过滤仍先看 status。
       const { job, entries } = await awaitingPaymentJob(repo, 1);
       await repo.setJobPaymentIntent(job.id, "pi_1409_recover");
       expect(await repo.settleJobPayment(job.id, "failed", [])).toBe(true);
@@ -6295,24 +6403,24 @@ export function repositoryContract(
       expect(
         await repo.recoverFailedJobPayment(job.id, "pi_1409_recover", entries),
       ).toBe(true);
-      expect(await repo.getJob(job.id)).toMatchObject({
-        status: "open",
-        hiddenAt,
-      });
+      const recovered = await repo.getJob(job.id);
+      if (recovered === undefined) {
+        throw new Error("前置：Job 要读得到");
+      }
+      expect(recovered.status).toBe("open");
+      expect(recovered).not.toHaveProperty("hiddenAt");
 
-      // 已不是 paymentFailed：不能隐藏，hiddenAt 也没被改写
+      // 已不是 paymentFailed：不能隐藏，hiddenAt 也已清空
       expect(
         await repo.hideFailedJob(job.id, new Date("2026-01-07T08:00:00.000Z")),
       ).toBe(false);
-      expect(await repo.getJob(job.id)).toMatchObject({
-        status: "open",
-        hiddenAt,
-      });
+      expect(await repo.getJob(job.id)).not.toHaveProperty("hiddenAt");
     });
 
-    it("已隐藏、recover 回 open 的单经 transitionOpenJobWithEntries 用隐藏前的旧副本取消：hiddenAt 保留不清", async () => {
+    it("已隐藏、recover 回 open 的单经 transitionOpenJobWithEntries 用隐藏前的旧副本取消：recover 已清空 hiddenAt，旧副本取消后也不会带回", async () => {
       // 整体覆盖不碰 hiddenAt（同 updateJob）：PG 的 jobColumns 不含这一列，
-      // 传入 Job 里的 hiddenAt（这里是没有这个键的旧副本）不采信。
+      // 传入 Job 里的 hiddenAt（这里是没有这个键的旧副本）不采信；
+      // recover 已清空，取消后也不会重新带回。
       const { job, entries } = await awaitingPaymentJob(repo, 1);
       await repo.setJobPaymentIntent(job.id, "pi_1409_transition");
       expect(await repo.settleJobPayment(job.id, "failed", [])).toBe(true);
@@ -6334,11 +6442,11 @@ export function repositoryContract(
         { status: "open", price: stale.price },
         [],
       );
-      expect(cancelled).toMatchObject({ status: "cancelled", hiddenAt });
-      expect(await repo.getJob(job.id)).toMatchObject({
-        status: "cancelled",
-        hiddenAt,
-      });
+      expect(cancelled).toMatchObject({ status: "cancelled" });
+      expect(cancelled).not.toHaveProperty("hiddenAt");
+      const reread = await repo.getJob(job.id);
+      expect(reread).toMatchObject({ status: "cancelled" });
+      expect(reread).not.toHaveProperty("hiddenAt");
     });
 
     it("hideFailedJob：id 不存在返回 false，不抛错，别的 Job 不受影响", async () => {
@@ -8491,7 +8599,7 @@ export function repositoryContract(
       );
     });
 
-    it("failed 带原因后 recoverFailedJobPayment 恢复为 succeeded：原因保留作历史（#1121 决定 A）", async () => {
+    it("failed 带原因后 recoverFailedJobPayment 恢复为 succeeded：同一事务里清空 failureReason（#3342，PAY-017）", async () => {
       const { job, entries } = await awaitingPaymentJob(repo, 1);
       await repo.setJobPaymentIntent(job.id, "pi_1121_recover");
       expect(
@@ -8501,11 +8609,37 @@ export function repositoryContract(
       expect(
         await repo.recoverFailedJobPayment(job.id, "pi_1121_recover", entries),
       ).toBe(true);
-      // 读的一方先看 status：succeeded 说明已恢复，failureReason 只作历史
-      expect(await repo.getJobPayment(job.id)).toMatchObject({
-        status: "succeeded",
-        failureReason: "requires_action",
-      });
+      // recover 生效即清空原因（#3342，推翻 #1121 决定 A 的「保留作历史」）；
+      // 读的一方先看 status，succeeded 说明已恢复且原因已清
+      const recovered = await repo.getJobPayment(job.id);
+      if (recovered === undefined) {
+        throw new Error("前置：付款记录要读得到");
+      }
+      expect(recovered.status).toBe("succeeded");
+      expect(recovered).not.toHaveProperty("failureReason");
+    });
+
+    it("recoverFailedJobPayment 条件不满足（intent 不一致）返回 false 时 hiddenAt 与 failureReason 都不动（#3342）", async () => {
+      const { job } = await awaitingPaymentJob(repo, 2);
+      await repo.setJobPaymentIntent(job.id, "pi_3342_nomove");
+      expect(
+        await repo.settleJobPayment(job.id, "failed", [], "requires_action"),
+      ).toBe(true);
+      const hiddenAt = new Date("2026-01-06T08:00:00.000Z");
+      expect(await repo.hideFailedJob(job.id, hiddenAt)).toBe(true);
+
+      expect(
+        await repo.recoverFailedJobPayment(job.id, "pi_3342_other", []),
+      ).toBe(false);
+
+      // 两列保持原值：hiddenAt 仍是隐藏时间、failureReason 仍是原原因码，
+      // 状态也原地不动（paymentFailed / failed）
+      const reread = await repo.getJob(job.id);
+      expect(reread?.status).toBe("paymentFailed");
+      expect(reread?.hiddenAt).toEqual(hiddenAt);
+      const payment = await repo.getJobPayment(job.id);
+      expect(payment?.status).toBe("failed");
+      expect(payment?.failureReason).toBe("requires_action");
     });
 
     it("listPendingPaymentsWithoutIntent 只返回 pending、无 intent 且带 customer 的记录（#1127）", async () => {
@@ -10638,10 +10772,12 @@ export function repositoryContract(
       });
     });
 
-    // #3298：jobRefunded 通知的占位。「还有待派发分录」的判断与占位都在
-    // claim 里（同一事务）：多调度进程并发、或同一 Job 的分录被限量切到
-    // 多轮派发时，同一批分录只发一条通知；Job 后来又有新退款（新分录、
-    // 新键）能再发一条。
+    // #3298、#3432：jobRefunded 通知的占位。键由仓库在 claim 时取——
+    // 该 Job 当前 seq 最大的那条退款分录（只有形状条件，不含「已处理」）
+    // 的 id，「还有待派发分录」的判断与占位都在 claim 里：多调度进程
+    // 并发、或同一 Job 的分录被限量切到多轮派发时，两个进程取到的待派发
+    // 窗口不同也算出的键相同，同一批分录只发一条通知；Job 后来又有新
+    // 退款（新分录、新键）能再发一条。
     describe("jobRefunded 通知占位（claimJobRefundedNotice）", () => {
       /**
        * 付款已结算带 PI 的 Job：listPendingRefundEntries 的条件③只要求
@@ -10686,31 +10822,46 @@ export function repositoryContract(
         });
       }
 
-      it("还有待派发分录时返回 false 且不占位：分录退满后同键首次占位仍是 true", async () => {
+      it("还有待派发分录时返回 null 且不占位：分录退满后 claim 占到最后一条分录的 id", async () => {
         const jobId = await paidJob(1, "pi_claim_pending");
         const entry = await refundEntry(jobId);
 
         // 分录还没退满：跨批的第一轮不发，也不写占位
-        expect(await repo.claimJobRefundedNotice(jobId, entry.id)).toBe(false);
+        expect(await repo.claimJobRefundedNotice(jobId)).toBeNull();
 
-        // 占位确实没写：分录退满后同键的第一次 claim 仍返回 true
+        // 占位确实没写：分录退满后的第一次 claim 仍能占到。若上一条
+        // claim 返回 null 时写了占位（键就是这条分录 id），这里会拿到
+        // null，去掉「还有待派发就不占位」的检查这条就会红
         await recordRefunded(jobId, entry.id, "pi_claim_pending", "re_claim_1");
-        expect(await repo.claimJobRefundedNotice(jobId, entry.id)).toBe(true);
+        expect(await repo.claimJobRefundedNotice(jobId)).toBe(entry.id);
       });
 
-      it("没有待派发分录时：同键首次 true、再次 false、换 lastEntryId 为 true", async () => {
+      it("没有待派发分录时：键取该 Job 最后一条退款分录的 id，同一批只能占位一次", async () => {
         const jobId = await paidJob(2, "pi_claim_once");
         const first = await refundEntry(jobId);
         const second = await refundEntry(jobId, 1_000);
         await recordRefunded(jobId, first.id, "pi_claim_once", "re_claim_2");
         await recordRefunded(jobId, second.id, "pi_claim_once", "re_claim_3");
 
-        expect(await repo.claimJobRefundedNotice(jobId, first.id)).toBe(true);
-        // 同键再占（另一进程处理同一批分录）：去重，false
-        expect(await repo.claimJobRefundedNotice(jobId, first.id)).toBe(false);
-        // 键带最后一条分录 id：同一 Job 后来又产生新退款（新分录收尾）
-        // 能再占、再发一条，不去重过头
-        expect(await repo.claimJobRefundedNotice(jobId, second.id)).toBe(true);
+        // 键是当前 seq 最大的分录，不是先退满的那条
+        expect(await repo.claimJobRefundedNotice(jobId)).toBe(second.id);
+        // 再占（另一进程处理同一批分录）：同键去重，null
+        expect(await repo.claimJobRefundedNotice(jobId)).toBeNull();
+      });
+
+      it("Job 之后又产生新的退款分录：新键能再占位一次", async () => {
+        const jobId = await paidJob(3, "pi_claim_again");
+        const first = await refundEntry(jobId);
+        await recordRefunded(jobId, first.id, "pi_claim_again", "re_claim_4");
+        expect(await repo.claimJobRefundedNotice(jobId)).toBe(first.id);
+
+        // 先降价退一部分、之后取消退剩余：新分录是新键，能再占、再发
+        // 一条，不去重过头
+        const second = await refundEntry(jobId);
+        await recordRefunded(jobId, second.id, "pi_claim_again", "re_claim_5");
+        expect(await repo.claimJobRefundedNotice(jobId)).toBe(second.id);
+        // 同键再占：去重
+        expect(await repo.claimJobRefundedNotice(jobId)).toBeNull();
       });
     });
 
@@ -16733,7 +16884,7 @@ export function repositoryContract(
       });
     });
 
-    describe("开放阶段（getOpenPhaseConfig / saveOpenPhaseConfig / saveJobOpenPhase / getJobOpenPhase / listJobOpenPhases / setRequesterMark / getRequesterMark / listRequesterMarksForWorker / listRequesterMarks / removeRequesterMark）", () => {
+    describe("开放阶段（getOpenPhaseConfig / saveOpenPhaseConfig / saveJobOpenPhase / getJobOpenPhase / listJobOpenPhases / listActiveOpenJobPhases / setRequesterMark / getRequesterMark / listRequesterMarksForWorker / listRequesterMarks / removeRequesterMark）", () => {
       it("getOpenPhaseConfig 空库（迁移后）返回默认配置，等于 DEFAULT_OPEN_PHASE_CONFIG", async () => {
         expect(await repo.getOpenPhaseConfig()).toEqual({
           ...DEFAULT_OPEN_PHASE_CONFIG,
@@ -16882,6 +17033,70 @@ export function repositoryContract(
         ]);
         expect(phases).toEqual(new Map([[job.id, phase]]));
         expect((await repo.listJobOpenPhases(["\u0000bad id"])).size).toBe(0);
+      });
+
+      // 仍生效的开放阶段（#3299）：判定口径与 openPhaseAccess 同一套含
+      // 端点约定（app/core/open-phase-access.ts 头注释）——now ===
+      // favoriteUntil 已进 Priority Window（阶段仍生效），now ===
+      // priorityUntil 已公开（阶段不再生效，判定上等价于没有记录）。
+      it("listActiveOpenJobPhases 只返回仍生效的 open Job：专属期与 Priority Window 中返回，已过（含 priorityUntil 边界）与非 open 不返回，值是副本（#3299）", async () => {
+        const now = new Date("2026-12-12T09:00:00.000Z");
+        const exclusive = await repo.saveJob(newJob(5)); // 专属期内
+        const window = await repo.saveJob(newJob(6)); // Priority Window 内
+        const expired = await repo.saveJob(newJob(7)); // 两个 until 都已过
+        // 边界：now 恰好等于 priorityUntil，算已公开。
+        const boundary = await repo.saveJob(newJob(10));
+        // 阶段仍生效但 Job 不是 open：不返回。
+        const notOpen = await repo.saveJob({
+          ...newJob(11),
+          status: "grabbed",
+        });
+        const exclusivePhase = {
+          favoriteUntil: new Date("2026-12-12T09:30:00.000Z"),
+          priorityUntil: new Date("2026-12-12T09:40:00.000Z"),
+        };
+        const windowPhase = {
+          favoriteUntil: new Date("2026-12-12T08:58:00.000Z"),
+          priorityUntil: new Date("2026-12-12T09:05:00.000Z"),
+        };
+        await repo.saveJobOpenPhase(exclusive.id, exclusivePhase);
+        await repo.saveJobOpenPhase(window.id, windowPhase);
+        await repo.saveJobOpenPhase(expired.id, {
+          favoriteUntil: new Date("2026-12-12T08:50:00.000Z"),
+          priorityUntil: new Date("2026-12-12T08:55:00.000Z"),
+        });
+        await repo.saveJobOpenPhase(boundary.id, {
+          favoriteUntil: new Date("2026-12-12T08:55:00.000Z"),
+          priorityUntil: now,
+        });
+        await repo.saveJobOpenPhase(notOpen.id, exclusivePhase);
+
+        const phases = await repo.listActiveOpenJobPhases(now);
+        expect([...phases.keys()].sort()).toEqual(
+          [exclusive.id, window.id].sort(),
+        );
+        expect(phases.get(window.id)).toEqual(windowPhase);
+
+        // 值是副本：改手里的 Date 不影响再读（同 listJobOpenPhases）。
+        phases.get(window.id)!.favoriteUntil.setFullYear(2000);
+        expect(
+          (await repo.listActiveOpenJobPhases(now)).get(window.id)
+            ?.favoriteUntil,
+        ).toEqual(windowPhase.favoriteUntil);
+
+        // 拨到专属期边界：exclusive 已进 Priority Window，仍返回；其余
+        // 三张此刻都已公开，不返回。
+        const atFavoriteUntil = new Date("2026-12-12T09:30:00.000Z");
+        const atBoundary = await repo.listActiveOpenJobPhases(atFavoriteUntil);
+        expect(atBoundary.has(exclusive.id)).toBe(true);
+        expect(atBoundary.has(window.id)).toBe(false);
+        expect(atBoundary.has(expired.id)).toBe(false);
+        expect(atBoundary.has(boundary.id)).toBe(false);
+
+        // 没有任何阶段记录时返回空 Map。
+        expect(
+          (await repo.listActiveOpenJobPhases(new Date("2027-06-01T00:00:00.000Z"))).size,
+        ).toBe(0);
       });
 
       it("saveJobOpenPhase 带 startsAt 保存后读回一致（Job 转 open 时刻，#2063）", async () => {

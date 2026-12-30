@@ -648,6 +648,79 @@ describe("loadDisputeEvidence", () => {
     expect(result!.evidenceCheck).toEqual({ kind: "noLocation" });
   });
 
+  // #3325 第 7 项（3/4）：清理只删坐标、保留距离档（1/4 落库）。有真实
+  // 档位的相出 purgedBand，清理时算不出档位（unavailable）的相出 purged；
+  // 从未提供定位的相没有档位键，仍是 noLocation（上一条用例）。
+  it("定位已清理但保留了距离档：有档位的相是 purgedBand，unavailable 的相是 purged", async () => {
+    const assignment = await seedAssignment(
+      {
+        status: "disputed",
+        checkInDistanceBand: "within500m",
+        evidenceDistanceBand: "unavailable",
+        // 完工证据还在（清理不清证据），只是证据上不再带坐标。
+        evidence: {
+          photoRefs: ["done-1"],
+          note: en("All done."),
+          submittedAt: new Date("2026-12-13T21:45:00Z"),
+        },
+      },
+      jobAtAddress(),
+    );
+    const { viewer, chat, disputes } = await depsFor();
+
+    const result = await loadDisputeEvidence(
+      { repo, disputes, chat },
+      viewer,
+      assignment.id,
+    );
+
+    expect(result!.checkInCheck).toEqual({
+      kind: "purgedBand",
+      band: "within500m",
+    });
+    expect(result!.evidenceCheck).toEqual({ kind: "purged" });
+    // 档位视图不带坐标（ADR 0017）。
+    expect(JSON.stringify(result!.checkInCheck)).not.toContain("lat");
+    expect(JSON.stringify(result!.evidenceCheck)).not.toContain("lat");
+  });
+
+  it("坐标还在时忽略距离档：有 fix 又有 band 仍是 exact，档位不改变判定", async () => {
+    const assignment = await seedAssignment(
+      {
+        status: "disputed",
+        checkInLocation: fixNorthOf(ADDRESS, 600),
+        checkInDistanceBand: "beyond2km",
+        evidence: evidenceAt(fixNorthOf(ADDRESS, 320)),
+        evidenceDistanceBand: "within500m",
+      },
+      jobAtAddress(),
+    );
+    const { viewer, chat, disputes } = await depsFor();
+
+    const result = await loadDisputeEvidence(
+      { repo, disputes, chat },
+      viewer,
+      assignment.id,
+    );
+
+    // exact / estimate 与清理前完全一样（600 米 Mismatch、320 米不判），
+    // 若档位混进判定或覆盖 exact，这两条断言会红。
+    expect(result!.checkInCheck).toEqual({
+      kind: "exact",
+      meters: Math.round(
+        haversineKm(ADDRESS, snapLatLng(fixNorthOf(ADDRESS, 600))) * 1000,
+      ),
+      mismatch: true,
+    });
+    expect(result!.evidenceCheck).toEqual({
+      kind: "exact",
+      meters: Math.round(
+        haversineKm(ADDRESS, snapLatLng(fixNorthOf(ADDRESS, 320))) * 1000,
+      ),
+      mismatch: false,
+    });
+  });
+
   it("Variation 全部列出：金额、状态、说明与提出时刻都带出", async () => {
     const assignment = await seedAssignment({
       status: "checkedIn",

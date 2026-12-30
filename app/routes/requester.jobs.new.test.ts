@@ -14,7 +14,7 @@ import { DEFAULT_TIER_RULES } from "../core/tier";
 import { PRESET_CREDENTIAL_TYPES } from "../core/credential-type";
 import type { CategorySnapshot } from "../core/ports/category";
 import { DEFAULT_OPEN_PHASE_CONFIG } from "../core/ports/open-phase";
-import type { AddressDetails } from "../core/ports";
+import { GatewayRateLimitedError, type AddressDetails } from "../core/ports";
 import type { JobStatus } from "../core/ports/job";
 import {
   FakeAddressLookup,
@@ -5009,11 +5009,130 @@ describe("/requester/jobs/new 发布名义（#1434）", () => {
       expect(jobs[0]?.status).toBe("paymentFailed");
     });
 
+    // #3415：路由测试 mock 掉 marketplace.server、直接用假网关，不经过
+    // 真实分支的限流退避装饰器（withCreateIntentRetry 只包真实 Stripe
+    // 网关），所以注入 1 次 GatewayRateLimitedError 就等于「重试仍失败」。
+    it("个人发布网关限流（重试仍失败）：503 与 paymentBusy 回主表单，原因 rate_limited，网关细节不出门（#3415）", async () => {
+      const { route, cookie } = await loginOrgAdmin();
+      state.gateway!.failNextPaymentIntents(
+        1,
+        new GatewayRateLimitedError(),
+      );
+      const errorSpy = vi.spyOn(console, "error").mockImplementation(() => {});
+      const form = validForm();
+      form.set("submissionToken", TOKEN);
+      try {
+        const result = (await route.action(
+          actionArgs(form, { Cookie: cookie }),
+        )) as unknown as {
+          data: {
+            paymentBusy: boolean;
+            values: Record<string, string>;
+          };
+          init: ResponseInit;
+        };
+
+        // 不跳转：503 带数据回主表单（不是 500 页）。
+        expect(result.init.status).toBe(503);
+        expect(result.data.paymentBusy).toBe(true);
+        // 回填：用户填过的内容还在（重试不用重填）。
+        expect(result.data.values.title).toBe("Garden tidy-up");
+        // 响应体只有布尔标志与用户自己填的值：网关的固定 message（含
+        // "rate limited"）、pm_、cus_ 都不出现。
+        const serialized = JSON.stringify(result.data);
+        expect(serialized).not.toContain("rate limited");
+        expect(serialized).not.toContain("pm_");
+        expect(serialized).not.toContain("cus_");
+        // Job 恰好 1 条，core 已结成 paymentFailed。
+        const jobs = await state.repo!.listJobs();
+        expect(jobs).toHaveLength(1);
+        expect(jobs[0]?.status).toBe("paymentFailed");
+        // 失败原因写入具体机器码（本票验收 1）。
+        const payment = await state.repo!.getJobPayment(jobs[0]!.id);
+        expect(payment?.failureReason).toBe("rate_limited");
+        // 日志恰好一条，完整固定文案只带 jobId 与错误名（#1096），不带
+        // 网关 message。
+        expect(errorSpy).toHaveBeenCalledTimes(1);
+        expect(errorSpy).toHaveBeenCalledWith(
+          `personal publish failed ${jobs[0]!.id}: GatewayRateLimitedError`,
+        );
+      } finally {
+        errorSpy.mockRestore();
+      }
+    });
+
+    it("个人发布限流且结单失败（Job 停在 pendingPayment）：不回 503、不换令牌，跳详情页看真实状态（#3415）", async () => {
+      const { route, cookie } = await loginOrgAdmin();
+      state.gateway!.failNextPaymentIntents(
+        1,
+        new GatewayRateLimitedError(),
+      );
+      // core 的 failAfterGatewayError 吞掉结单错误：Job 留在 pendingPayment，
+      // 换新令牌重试会再建一张单——跳详情页看真实状态。
+      const settleSpy = vi
+        .spyOn(state.repo!, "settleJobPayment")
+        .mockRejectedValueOnce(new Error("db down"));
+      const errorSpy = vi.spyOn(console, "error").mockImplementation(() => {});
+      try {
+        const form = validForm();
+        form.set("submissionToken", TOKEN);
+
+        const response = (await route.action(
+          actionArgs(form, { Cookie: cookie }),
+        )) as Response;
+
+        const jobs = await state.repo!.listJobs();
+        expect(jobs).toHaveLength(1);
+        expect(jobs[0]?.status).toBe("pendingPayment");
+        expect(response.status).toBe(302);
+        expect(response.headers.get("Location")).toBe(
+          `/requester/jobs/${jobs[0]!.id}`,
+        );
+      } finally {
+        settleSpy.mockRestore();
+        errorSpy.mockRestore();
+      }
+    });
+
+    it("个人发布限流且按令牌查库抛错：不 500、不回 503，跳 /requester/jobs；日志固定文案只带两个错误名（#3415）", async () => {
+      const { route, cookie } = await loginOrgAdmin();
+      state.gateway!.failNextPaymentIntents(
+        1,
+        new GatewayRateLimitedError(),
+      );
+      const lookupSpy = vi
+        .spyOn(state.repo!, "findJobBySubmissionToken")
+        .mockRejectedValue(new TypeError("db down"));
+      const errorSpy = vi.spyOn(console, "error").mockImplementation(() => {});
+      try {
+        const form = validForm();
+        form.set("submissionToken", TOKEN);
+
+        const response = (await route.action(
+          actionArgs(form, { Cookie: cookie }),
+        )) as Response;
+
+        expect(response.status).toBe(302);
+        expect(response.headers.get("Location")).toBe("/requester/jobs");
+        expect(errorSpy).toHaveBeenCalledTimes(1);
+        expect(errorSpy).toHaveBeenCalledWith(
+          "personal publish lookup failed: GatewayRateLimitedError / TypeError",
+        );
+        // 没有替用户重试再建：仍只有这 1 张失败单。
+        expect(await state.repo!.listJobs()).toHaveLength(1);
+      } finally {
+        lookupSpy.mockRestore();
+        errorSpy.mockRestore();
+      }
+    });
+
     // 提交令牌（本票验收 3）：React Router 在 action 返回 4xx / 402 后默认
     // 不重跑 loader，主表单会沿用失败那次的令牌——shouldRevalidate 对带
     // orgError / orgPaymentFailed 的结果强制重跑，令牌换成 loader 新值，
     // 重试才不会被令牌去重挡下。普通 400（表单字段错误）维持默认。
-    it("shouldRevalidate：结果带 orgError 或 orgPaymentFailed 时返回 true，普通 400 维持默认", async () => {
+    // #3415：503 的 paymentBusy 同理——503 默认也不重跑 loader，不换令牌
+    // 重试会被令牌去重挡下（按令牌查回的是失败那张单，跳详情页发不出）。
+    it("shouldRevalidate：结果带 orgError 或 orgPaymentFailed 或 paymentBusy 时返回 true，普通 400 维持默认", async () => {
       const { route } = await loginOrgAdmin();
       const base = {
         currentUrl: new URL("http://x/requester/jobs/new"),
@@ -5034,6 +5153,12 @@ describe("/requester/jobs/new 发布名义（#1434）", () => {
         route.shouldRevalidate({
           ...base,
           actionResult: { orgPaymentFailed: true },
+        }),
+      ).toBe(true);
+      expect(
+        route.shouldRevalidate({
+          ...base,
+          actionResult: { paymentBusy: true },
         }),
       ).toBe(true);
       // 普通 400 的形状（errors + values，没有 org 键）不强制重跑。

@@ -89,7 +89,10 @@ export type CategoryFormResult =
  * feeMode。
  * - "finance"：解析 feeMode 单选——global 时不读、不校验费率输入框，
  *   费率保留 existingFee、结果带 feeFollowsGlobal: true；custom 时按新
- *   费率校验。feeMode 只认这两个值，其余（缺失、大小写不同、File、数组）
+ *   费率校验；off（#3426「不收」）时不读、不校验费率输入框，费率写
+ *   { bps: 0, fixed: 0 }（decided 口径：与手填「自定义 0%」计费完全
+ *   相同，存储不另加列）、结果不带 feeFollowsGlobal（没有键 = 单独
+ *   设置）。feeMode 只认这三个值，其余（缺失、大小写不同、File、数组）
  *   记 invalid 落 400。支付手续费（#3045）照同一规则解析 paymentFeeMode
  *   （global / custom / off），例外是单选键整个缺失不算 invalid——编辑页
  *   旧表单按 existing 模式写回（requiredCredential 先例），不提交这个键
@@ -97,8 +100,8 @@ export type CategoryFormResult =
  * - "ignore"：非财务提交——feeMode 与费率输入框全部不读（服务端忽略，
  *   不只靠前端隐藏），费率与跟随标记按 existingFee / existingFollowsGlobal
  *   原样写回，支付手续费按 existingPaymentFeeMode / existingPaymentFeeRate
- *   原样写回，其余字段照常保存。路由把带费率键的非财务提交 403 掉之后，
- *   走到这里的编辑表单已没有费率键（新建页 #2937 仍走本分支）。
+ *   原样写回，其余字段照常保存。路由把带费率键的非财务提交 403 掉之后
+ *  （编辑页 #3045、新建页 #3480 同一口径），走到这里的表单已没有费率键。
  */
 export type CategoryFeeOptions =
   | {
@@ -266,6 +269,8 @@ export function parseCategoryForm(
   const handling = fee?.handling;
   let readFeeInputs = fee === undefined;
   let feeFollowsGlobal: true | undefined;
+  // 「不收」（#3426）：不读输入框，费率写 0/0（decided 口径）。
+  let feeOff = false;
   // 支付手续费区块（#3045）：结果键照 Category.paymentFeeMode 的语义——
   // 没有键 = 跟随全局，custom / off 才带键。
   let paymentFeeMode: "custom" | "off" | undefined;
@@ -277,6 +282,10 @@ export function parseCategoryForm(
       feeFollowsGlobal = true;
     } else if (rawFeeMode === "custom") {
       readFeeInputs = true;
+    } else if (rawFeeMode === "off") {
+      // 不收（#3426）：不读费率输入框，费率写 0/0、不带 feeFollowsGlobal
+      //（没有键 = 单独设置，与「自定义 0%」的存储完全一致）。
+      feeOff = true;
     } else {
       // 缺失、大小写不同、File、同名键重复（数组形态）都记 invalid。
       errors.feeMode = "invalid";
@@ -449,7 +458,8 @@ export function parseCategoryForm(
   }
 
   // 费率结果：读输入框的模式用解析出的新费率（任一字段缺 / 非法时整体
-  // 失败）；不读的模式（global / ignore）保留库里现值 existingFee。
+  // 失败）；off（#3426）写 0/0；不读的模式（global / ignore）保留库里
+  // 现值 existingFee。
   let serviceFeeRate: ServiceFeeRate | undefined;
   if (readFeeInputs) {
     if (
@@ -460,6 +470,8 @@ export function parseCategoryForm(
     ) {
       serviceFeeRate = { bps: feePercent.value, fixed: feeFixed.value };
     }
+  } else if (feeOff) {
+    serviceFeeRate = { bps: 0, fixed: 0 };
   } else {
     serviceFeeRate = fee?.existingFee;
   }

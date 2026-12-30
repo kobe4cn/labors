@@ -7,7 +7,8 @@
 // seedExternalRefund 与按退款号取退款 getRefund；#2127 同 topUpId 换了
 // jobId 同样按冲突抛错，端口返回值去掉内部记录的 topUpId、与 Stripe
 // 同形（publicIntent）；#2131 加按收款意图列退款的 listRefunds，重放核对
-// 用。
+// 用；#3414 加按次数的 createPaymentIntent 失败旋钮
+// failNextPaymentIntents（限流退避重试的单测用）。
 
 import { randomUUID } from "node:crypto";
 
@@ -90,7 +91,8 @@ export class FakePaymentGateway implements PaymentGateway {
   readonly paymentMethods = new Map<string, PaymentMethodSummary>();
   /** 付款方式 id → 当前挂着的 Customer；解绑即删除（#1243）。 */
   private readonly paymentMethodCustomers = new Map<string, string>();
-  private shouldFailNextPaymentIntent = false;
+  private failNextPaymentIntentsRemaining = 0;
+  private nextPaymentIntentFailure: Error | undefined;
   /** #1122 的离线扣款旋钮：只作用于下一次带 customer 的创建。 */
   private nextOffSessionDeclineCode: string | undefined;
   private nextOffSessionRequiresAction = false;
@@ -109,9 +111,19 @@ export class FakePaymentGateway implements PaymentGateway {
    */
   private readonly refundsById = new Map<string, GatewayRefundInfo>();
 
+  /**
+   * 让前 n 次 createPaymentIntent 抛错（#3414，测限流退避重试用）：
+   * 传 error 时抛它（如端口的 GatewayRateLimitedError），不传抛普通
+   * Error。抛错的那几次不建意图——模拟请求没被网关受理。
+   */
+  failNextPaymentIntents(n: number, error?: Error): void {
+    this.failNextPaymentIntentsRemaining = n;
+    this.nextPaymentIntentFailure = error;
+  }
+
   /** 让下一次 createPaymentIntent 抛错，用于测失败路径。 */
   failNextPaymentIntent(): void {
-    this.shouldFailNextPaymentIntent = true;
+    this.failNextPaymentIntents(1);
   }
 
   /**
@@ -163,9 +175,12 @@ export class FakePaymentGateway implements PaymentGateway {
   async createPaymentIntent(
     input: CreatePaymentIntentInput,
   ): Promise<PaymentIntentInfo> {
-    if (this.shouldFailNextPaymentIntent) {
-      this.shouldFailNextPaymentIntent = false;
-      throw new Error("payment gateway createPaymentIntent failed");
+    if (this.failNextPaymentIntentsRemaining > 0) {
+      this.failNextPaymentIntentsRemaining -= 1;
+      throw (
+        this.nextPaymentIntentFailure ??
+        new Error("payment gateway createPaymentIntent failed")
+      );
     }
     const existing = this.paymentIntents.find(
       (intent) =>

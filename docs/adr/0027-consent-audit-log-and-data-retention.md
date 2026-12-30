@@ -62,7 +62,7 @@ D4 只定 Audit Log。业务事件仓库留给 M12。现有的业务事件表（
 读操作，只记三类：
 
 1. 通过 Consent 或 Share Link 读 Worker 的数据，每次都记。Share Link 的访问者没有身份，只记时间和来源。
-2. Operator 查看敏感资料：证件照、工作权利证明、明文的法定姓名和证件号、银行账户。这一条推翻了 [ADR 0021](0021-worker-identity-verification.md) 的「不做查看留痕」。ADR 0021 当时写明「点开查看明文要先有审计日志」，现在条件具备了。照片都经过 `/photos/:ref` 这一个入口下发，审计加在那里。
+2. Operator 查看敏感资料：证件照、工作权利证明、明文的法定姓名和证件号、银行账户。这一条推翻了 [ADR 0021](0021-worker-identity-verification.md) 的「不做查看留痕」。ADR 0021 当时写明「点开查看明文要先有审计日志」，现在条件具备了。照片都经过 `/photos/:ref` 这一个入口下发，审计加在那里。查看类审计按 10 分钟窗口去重，口径见文末首发实现。
 3. Operator 跨组织访问 Organization 的自有数据（ADR 0026）。
 
 普通的列表页、详情页不记。
@@ -165,3 +165,5 @@ D4 只定 Audit Log。业务事件仓库留给 M12。现有的业务事件表（
 **保存 7 年只写在表注释里**（`drizzle/0107_lean_black_cat.sql` 的 `COMMENT ON TABLE audit_log`），到期删除任务不在首发。「到期删除」和「触发器禁止 DELETE」是一对矛盾：留到 Data Retention 实现时，用受控的维护路径（绕过触发器的专用迁移或存储过程，走审计）解决，届时另开 ADR 说明，首发不做。
 
 **查看权限**：审计记录页首发 general 运营即可查看，不新增「查看审计」Permission。资金类动作的可见范围按用户对 #3107 的决定（2026-12-27）只给 finance 档的 Operator：集合是 `FINANCE_AUDIT_ACTIONS`（`app/core/audit-log.ts`，清单「资金」节全部 10 个码：`payout.run`、`additionalBonus.grant`、`payoutLine.recordResult`、`payoutBatch.recordResult`、`recovery.markCollecting`、`recovery.collect`、`recovery.writeOff`、`gatewayRefund.void`、`externalRefund.register`、`guaranteeOfflineTransfer.register`，加 `feeRate.schedule`、`feeRate.revoke`、`bankAccount.view`、`payoutFile.export`，共 14 个），general 运营在审计记录页看不到这组记录。其余码（含 Dispute / 质保 Dispute 的裁决码、`category.*`、`organizationMember.setLimit` / `revokeLimit`、`identityPhoto.view`、`credentialPhoto.view`）归 `NON_FINANCE_AUDIT_ACTIONS`，两档运营都能看。
+
+**查看类审计去重（#3333 / #3443）**：只有三个查看码去重——`identityPhoto.view`、`credentialPhoto.view`、`bankAccount.view`（集合 `VIEW_AUDIT_ACTIONS`，`app/core/audit-log.ts`），经 `recordView` 写入，刷新页面、重复请求、Range 请求不再反复刷屏。资金类与操作类审计不走去重、每次都记，`payoutFile.export` 不在集合里，下载付款文件每次都记。去重键是操作人 userId + 动作 + 数据主体（type + id）+ 对象（type + id），可空字段以 null 参与。窗口 10 分钟：距上一条同键记录**严格小于** 10 分钟算重复、跳过不写，恰好 10 分钟再记一条；时间以数据库 `now()` 为准（PG 适配器 `app/db/postgres-audit-log.ts` 的窗口条件与写入同源，两边口径由合约用例锁）。实现细节三条：同一批条目里同键的只留第一条；操作人为「系统」的条目整批拒绝（system 没有 userId 进不了去重键，目前也没有 system 的敏感读）；窗口内用 `record` 写下的同键查看码记录同样在窗口内，会让 `recordView` 跳过这一条。并发时先查后写不加锁，先查和后写也不在同一个事务里，多个请求同时查不到对方的记录时会各记一条——可能多记，宁可多记、不漏记。去重查询或写入失败直接抛错：审计写在敏感内容下发之前（`/photos/:ref` 先写审计再从存储读照片；Payout 批次明细页的账号随批次一起查出，但先写审计再组装响应），请求失败，敏感内容不下发。`bankAccount.view` 同时属于 `FINANCE_AUDIT_ACTIONS`——那个集合只控制审计记录页上谁能看到（finance 档），与去重无关，它被去重是有意的。

@@ -143,6 +143,13 @@ export default {
   // 本单 Worker 打开已 Grab 的 Job 详情（#578）：入口替代「已被抢走」
   "worker.jobDetail.viewMyAssignment": "View my assignment",
   "worker.jobDetail.backToList": "Back to jobs",
+  // closed 视图（#3424）的一句说明：工人直链打开与自己无关、已不能抢的
+  // 工单时，按精简 kind 取（taken / cancelled / expired）。
+  "worker.jobDetail.closed.taken": "This job has been grabbed by someone else",
+  "worker.jobDetail.closed.cancelled":
+    "This job was cancelled and can no longer be grabbed",
+  "worker.jobDetail.closed.expired":
+    "This job has expired and can no longer be grabbed",
   // 质保期（#329）：抢单前显示 Category 快照的天数
   "worker.jobDetail.warranty": "Warranty",
   "worker.jobDetail.warrantyDaysUnit": "days",
@@ -155,7 +162,9 @@ export default {
   // Requester 评分（#593）：Grab 前展示聚合；数字由组件拼
   //（t 不支持插值，写法同 warrantyDaysUnit）。
   "worker.jobDetail.requesterRating": "Requester rating",
-  "worker.jobDetail.ratingCountUnit": "rating(s)",
+  // 评分条数按单复数显示（#3495）：count=1 用 One 键（同 clusterLabelOne 的做法）
+  "worker.jobDetail.ratingCountUnitOne": "rating",
+  "worker.jobDetail.ratingCountUnit": "ratings",
   "worker.jobDetail.noRating": "No ratings yet",
   "worker.jobDetail.requesterDisputeNotice":
     "This requester has a dispute record. Please confirm the requirements before grabbing.",
@@ -704,15 +713,19 @@ export default {
   "worker.earnings.list.empty": "No assignments yet.",
   "worker.earnings.list.emptyDescription":
     "Each assignment will appear here with its funds status.",
-  // 行内分项（#2811）：非 0 的分项逐行列在该行金额下方，之和等于行金额。
+  // 行内分项（#2811、#3446）：非 0 的分项逐行列在该行金额下方，之和等于
+  // 行金额；返修费与 Dispute 裁决从「其他调整」里拆出来单独成项。
   "worker.earnings.list.breakdown.jobPrice": "Job price",
   "worker.earnings.list.breakdown.variation": "Variation",
   "worker.earnings.list.breakdown.callOutFee": "Call-out Fee",
+  "worker.earnings.list.breakdown.repairFee": "Repair fee",
+  "worker.earnings.list.breakdown.dispute": "Dispute ruling",
   "worker.earnings.list.breakdown.other": "Other adjustments",
   // 行金额是这一单进账的金额（#2811）：分项之和等于行金额；Recovery 扣回
-  // 在打款批次里扣，不在按单列表里。
+  // 在打款批次里扣，不在按单列表里。#3446 起说明里写明返修费与 Dispute
+  // 裁决的含义。
   "worker.earnings.list.note":
-    "The amount on each row is what you will receive for that assignment; the items under it add up to it. Recovery deductions (taken in the payout batch) and Additional Bonuses are not listed per assignment and are counted only in the totals above.",
+    "The amount on each row is what you will receive for that assignment; the items under it add up to it. Repair fee is what the platform Guarantee pays a reassigned worker for a warranty repair. Dispute ruling is what an operator awarded you when settling a dispute. Recovery deductions (taken in the payout batch) and Additional Bonuses are not listed per assignment and are counted only in the totals above.",
   "worker.earnings.fundStatus.locked": "Locked",
   "worker.earnings.fundStatus.payable": "Ready for payout",
   "worker.earnings.fundStatus.inTransfer": "In transfer",

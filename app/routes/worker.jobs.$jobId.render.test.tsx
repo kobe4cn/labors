@@ -107,16 +107,17 @@ type EQUIPMENT_MISSING = {
   missingEquipment: string[];
 };
 
-// 直链打开已被别人抢走的工单（PERM-029，#3330）：loader 精简分支只有
-// kind / lang / title / status，描述、价格、地址都不在其中。
-type TAKEN = {
-  kind: "taken";
+// 直链打开不能抢、又与自己无关的工单（PERM-029，#3330；#3424 扩到已
+// 取消 / 已过期）：loader 精简分支只有 kind / lang / title / status，
+// 描述、价格、地址都不在其中。
+type CLOSED = {
+  kind: "taken" | "cancelled" | "expired";
   title: string;
   status: BadgeStatus;
 };
 
 function renderDetail(
-  loaderData: typeof DETAIL | EQUIPMENT_MISSING | TAKEN,
+  loaderData: typeof DETAIL | EQUIPMENT_MISSING | CLOSED,
   lang: Lang = "en",
   actionData?:
     | { taken: true }
@@ -159,6 +160,20 @@ function renderDetail(
  *（React 渲染成 disabled=""），不会被 class 里的 disabled: 变体误中。 */
 function disabledButtons(html: string): string[] {
   return html.match(/<button\b[^>]*\sdisabled=""[^>]*>[\s\S]*?<\/button>/g) ?? [];
+}
+
+/** 页面里的 <h2> 元素（连内容），供按元素断言标题：定位不到时断言会
+ *  落空而不是空过（#1101）。 */
+function h2s(html: string): string[] {
+  return html.match(/<h2\b[^>]*>[\s\S]*?<\/h2>/g) ?? [];
+}
+
+/** 页面里指向 /worker/jobs 的链接（连文案），供按元素断言返回入口：
+ *  导航等其他链接不进这个列表。 */
+function backToListLinks(html: string): string[] {
+  return (
+    html.match(/<a\b[^>]*href="\/worker\/jobs"[^>]*>[\s\S]*?<\/a>/g) ?? []
+  );
 }
 
 describe("/worker/jobs/:jobId 渲染（en）", () => {
@@ -366,6 +381,28 @@ describe("/worker/jobs/:jobId 渲染（en）", () => {
     expect(personal).not.toContain("Kiwi Plumbing Ltd");
   });
 
+  // 评分条数按单复数显示（#3495）：1 条「(1 rating)」，多条「(N ratings)」，
+  // 不再出现 rating(s) 写法。
+  it("Requester 评分条数按单复数显示（#3495）", () => {
+    const plural = renderDetail({
+      ...DETAIL,
+      requesterRating: { average: 4.7, count: 3 },
+    });
+
+    // 3 条：先断言恰好出现一次，否定断言才不空过。
+    expect(plural.match(/4\.7 \(3 ratings\)/g)).toHaveLength(1);
+
+    const singular = renderDetail({
+      ...DETAIL,
+      requesterRating: { average: 4, count: 1 },
+    });
+
+    // 1 条：单数不带 (s)，也不会出现「1 ratings」这类单复数混用。
+    expect(singular.match(/4\.0 \(1 rating\)/g)).toHaveLength(1);
+    expect(singular).not.toContain("rating(s)");
+    expect(singular).not.toContain("(1 ratings)");
+  });
+
   // #439（GLOSSARY「Bad-faith Flag」）：Requester 标记中时，底部操作栏里
   // 抢单按钮上方一行中性提示（muted 小字）；整句不带次数、理由。
   describe("Requester 的 Bad-faith Flag 中性提示（#439）", () => {
@@ -451,21 +488,34 @@ describe("/worker/jobs/:jobId 渲染（en）", () => {
     expect(html).toContain("sticky bottom-0");
   });
 
-  // PERM-029（#3330）：非本单 Worker 直链打开已被抢走的工单，页面保留
-  // 但只剩标题与禁用的「已被抢走」——描述、金额、地址都不在精简 loader
-  // 数据里，页面上也没有（loader 测试用 toEqual 断言不下发，这里断言
-  // 不渲染）。
-  it("直链打开已被抢走的工单：标题照常，恰好一个禁用的 Already grabbed；没有描述、金额、地址与 form", () => {
+  // PERM-029（#3330；#3424 改成 closed 视图）：非本单 Worker 直链打开
+  // 已被抢走的工单，页面只剩标题、状态徽标、一句说明与返回入口——
+  // 描述、金额、地址都不在精简 loader 数据里，页面上也没有（loader
+  // 测试用 toEqual 断言不下发，这里断言不渲染）。禁用的「已被抢走」
+  // 按钮去掉（prep 的 decided 评论：与说明重复）。
+  it("直链打开已被抢走的工单（closed 视图）：<h2> 标题、Grabbed 徽标、一句说明与 Back to jobs 链接；没有描述、金额、地址与 form", () => {
     const html = renderDetail({
       kind: "taken",
       title: "Garden tidy-up",
       status: "grabbed",
     });
 
-    expect(html).toContain("Garden tidy-up");
-    // 恰好一个禁用按钮，文案是 taken 的译文（worker.jobDetail.taken）。
-    expect(disabledButtons(html)).toHaveLength(1);
-    expect(disabledButtons(html)[0]).toContain("Already grabbed");
+    // 标题按元素断言：恰好一个 <h2>，内容是标题。
+    expect(h2s(html)).toHaveLength(1);
+    expect(h2s(html)[0]).toContain("Garden tidy-up");
+    // 状态徽标（common.status.grabbed）渲染在 <span> 里。
+    expect(html).toContain(">Grabbed</span>");
+    // 一句说明（worker.jobDetail.closed.taken）按元素断言。
+    expect(html).toContain(
+      "<p>This job has been grabbed by someone else</p>",
+    );
+    // 返回入口是指向 /worker/jobs 的链接，文案 Back to jobs。
+    expect(
+      backToListLinks(html).filter((a) => a.endsWith(">Back to jobs</a>")),
+    ).toHaveLength(1);
+    // 没有禁用的「已被抢走」按钮。
+    expect(disabledButtons(html)).toHaveLength(0);
+    expect(html).not.toContain("Already grabbed");
     // 详情内容不渲染：描述原文、到手金额与地点都不出现。
     expect(html).not.toContain("Mow the lawn");
     expect(html).not.toContain("You receive");
@@ -475,6 +525,38 @@ describe("/worker/jobs/:jobId 渲染（en）", () => {
     expect(html).not.toContain("<form");
     expect(html).not.toContain("Grab this job");
   });
+
+  // #3424：closed 视图同样覆盖已取消 / 已过期（en）。按 kind 取说明，
+  // 徽标取 common.status.<status>。
+  it.each(["cancelled", "expired"] as const)(
+    "直链打开%s的工单（closed 视图，en）：<h2> 标题、对应徽标与说明、Back to jobs 链接；没有金额与 form",
+    (kind) => {
+      const html = renderDetail({
+        kind,
+        title: "Garden tidy-up",
+        status: kind,
+      });
+
+      expect(h2s(html)).toHaveLength(1);
+      expect(h2s(html)[0]).toContain("Garden tidy-up");
+      expect(html).toContain(
+        kind === "cancelled"
+          ? ">Cancelled</span>"
+          : ">Expired</span>",
+      );
+      expect(html).toContain(
+        kind === "cancelled"
+          ? "<p>This job was cancelled and can no longer be grabbed</p>"
+          : "<p>This job has expired and can no longer be grabbed</p>",
+      );
+      expect(
+        backToListLinks(html).filter((a) => a.endsWith(">Back to jobs</a>")),
+      ).toHaveLength(1);
+      expect(disabledButtons(html)).toHaveLength(0);
+      expect(html).not.toContain("NZ$120.00");
+      expect(html).not.toContain("<form");
+    },
+  );
 
   // #578：本单 Worker 打开自己抢到的 Job 详情，看到的是去 Assignment
   // 详情的入口，不是「已被抢走」。
@@ -606,24 +688,67 @@ describe("/worker/jobs/:jobId 渲染：抢单输给别人（action 409）", () =
   });
 });
 
-// #1415：取消 / 过期的单不是「已被抢走」——按钮原位变禁用的「No longer
-// available / 已无法抢单」。文案按元素断言：先确认禁用按钮存在且唯一，
-// 再看它的文案、断言它不含「已被抢走」。
-describe("/worker/jobs/:jobId 渲染：取消 / 过期，无法抢单（#1415）", () => {
+// #3424：取消 / 过期（无人抢）的单，直链打开走 closed 视图——标题、
+// 徽标、一句说明与返回入口，不再有禁用的「No longer available」按钮
+//（#1415 的旧口径只适用于「本单 Worker 打开已取消的单」的 action bar，
+// 那由 detail 分支的下拉 taken/unavailable 渲染，见下面的 action 409
+// 用例）。文案按元素断言。
+describe("/worker/jobs/:jobId 渲染：取消 / 过期的 closed 视图（#3424）", () => {
   it.each(["cancelled", "expired"] as const)(
-    "%s 的单（en，loader 的 unavailable）：唯一的禁用按钮是「No longer available」，不含 Already grabbed，无 form",
+    "直链打开%s的工单（zh-CN，closed 视图）：<h2> 标题、对应徽标与说明、「返回抢单」链接；无 form、无禁用按钮",
+    (kind) => {
+      const html = renderDetail(
+        { kind, title: "花园整理", status: kind },
+        "zh-CN",
+      );
+
+      expect(h2s(html)).toHaveLength(1);
+      expect(h2s(html)[0]).toContain("花园整理");
+      expect(html).toContain(kind === "cancelled" ? ">已取消</span>" : ">已过期</span>");
+      expect(html).toContain(
+        kind === "cancelled"
+          ? "<p>这个工单已取消，不能再抢</p>"
+          : "<p>这个工单已过期，不能再抢</p>",
+      );
+      expect(
+        backToListLinks(html).filter((a) => a.endsWith(">返回抢单</a>")),
+      ).toHaveLength(1);
+      expect(disabledButtons(html)).toHaveLength(0);
+      expect(html).not.toContain("<form");
+    },
+  );
+
+  // 本人有过 Assignment 的历史单（如 Time Window 开始后本人放弃、Job 转
+  // expired）：loader 仍走 detail 且 unavailable 为 true（验收标准 3：
+  // 本人历史单行为不变）。不带 actionData，只靠 loader 数据。
+  it.each(["cancelled", "expired"] as const)(
+    "本人有过 Assignment 的历史单（loader 的 unavailable，%s，en）：恰好一个禁用的「No longer available」，不是 Already grabbed，无 form",
     (status) => {
-      const html = renderDetail({
-        ...DETAIL,
-        taken: false,
-        unavailable: true,
-        status,
-      });
+      const html = renderDetail(
+        { ...DETAIL, taken: false, unavailable: true, myAssignmentId: null, status },
+        "en",
+      );
 
       const buttons = disabledButtons(html);
       expect(buttons).toHaveLength(1);
       expect(buttons[0]).toContain("No longer available");
       expect(buttons[0]).not.toContain("Already grabbed");
+      expect(html).not.toContain("<form");
+    },
+  );
+
+  it.each(["cancelled", "expired"] as const)(
+    "本人有过 Assignment 的历史单（loader 的 unavailable，%s，zh-CN）：恰好一个禁用的「已无法抢单」，不含「已被抢走」，无 form",
+    (status) => {
+      const html = renderDetail(
+        { ...DETAIL, taken: false, unavailable: true, myAssignmentId: null, status },
+        "zh-CN",
+      );
+
+      const buttons = disabledButtons(html);
+      expect(buttons).toHaveLength(1);
+      expect(buttons[0]).toContain("已无法抢单");
+      expect(buttons[0]).not.toContain("已被抢走");
       expect(html).not.toContain("<form");
     },
   );
@@ -638,22 +763,6 @@ describe("/worker/jobs/:jobId 渲染：取消 / 过期，无法抢单（#1415）
     expect(buttons[0]).not.toContain("Already grabbed");
     expect(html).not.toContain("<form");
   });
-
-  it.each(["cancelled", "expired"] as const)(
-    "%s 的单（zh-CN，loader 的 unavailable）：唯一的禁用按钮是「已无法抢单」，不含「已被抢走」，无 form",
-    (status) => {
-      const html = renderDetail(
-        { ...DETAIL, taken: false, unavailable: true, status },
-        "zh-CN",
-      );
-
-      const buttons = disabledButtons(html);
-      expect(buttons).toHaveLength(1);
-      expect(buttons[0]).toContain("已无法抢单");
-      expect(buttons[0]).not.toContain("已被抢走");
-      expect(html).not.toContain("<form");
-    },
-  );
 
   it("页面打开时还能抢，之后单被取消 / 过期再点（action 409 unavailable，zh-CN）：按钮立即变禁用的「已无法抢单」，不含「已被抢走」", () => {
     const html = renderDetail(DETAIL, "zh-CN", { unavailable: true });
@@ -1796,16 +1905,21 @@ describe("/worker/jobs/:jobId 渲染（zh-CN）", () => {
     expect(html).not.toContain("7 天");
   });
 
-  it("直链打开已被抢走的工单（zh-CN）：标题照常，恰好一个禁用的「已被抢走」，无 form", () => {
+  it("直链打开已被抢走的工单（zh-CN，closed 视图）：<h2> 标题、已抢单徽标、说明与「返回抢单」链接；无 form", () => {
     const html = renderDetail(
       { kind: "taken", title: "花园整理", status: "grabbed" },
       "zh-CN",
     );
 
-    expect(html).toContain("花园整理");
-    expect(disabledButtons(html)).toHaveLength(1);
-    expect(disabledButtons(html)[0]).toContain("已被抢走");
-    // 导航里的「抢单」与按钮同字，用结构判别：无 form 即没有抢单入口。
+    expect(h2s(html)).toHaveLength(1);
+    expect(h2s(html)[0]).toContain("花园整理");
+    expect(html).toContain(">已抢单</span>");
+    expect(html).toContain("<p>这个工单已被别人抢走</p>");
+    expect(
+      backToListLinks(html).filter((a) => a.endsWith(">返回抢单</a>")),
+    ).toHaveLength(1);
+    expect(disabledButtons(html)).toHaveLength(0);
+    // 导航里的「抢单」与说明同字，用结构判别：无 form 即没有抢单入口。
     expect(html).not.toContain("<form");
   });
 
@@ -1861,7 +1975,7 @@ describe("/worker/jobs/:jobId 渲染：开放阶段（#744）", () => {
     expect(html).not.toContain("已被抢走");
   });
 
-  it("已被抢走（精简分支）：只显示「Already grabbed」恰好一次，没有 Opens in 的 waiting 提示", () => {
+  it("已被抢走（closed 视图）：只有一句说明，没有 Opens in 的 waiting 提示", () => {
     // 票面 Watch out：别人在 Priority Window 内抢走后 Job 不再 open，
     // 窗口可能还没结束；精简分支不读 opensAt（loader 也不下发），
     // waiting 提示只属于 detail 分支的可抢状态。
@@ -1870,8 +1984,8 @@ describe("/worker/jobs/:jobId 渲染：开放阶段（#744）", () => {
       "en",
     );
 
-    expect(html.match(/Already grabbed/g)).toHaveLength(1);
     expect(html).not.toContain("Opens in");
+    expect(h2s(html)).toHaveLength(1);
   });
 
   it("可抢（opensAt null）：没有提示，抢单按钮可点（有 form）", () => {

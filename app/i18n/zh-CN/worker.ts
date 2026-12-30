@@ -115,6 +115,11 @@ const zhCN: Record<keyof typeof enWorker, string> = {
   // 本单 Worker 打开已 Grab 的 Job 详情（#578）：入口替代「已被抢走」
   "worker.jobDetail.viewMyAssignment": "查看我的工单",
   "worker.jobDetail.backToList": "返回抢单",
+  // closed 视图（#3424）的一句说明：工人直链打开与自己无关、已不能抢的
+  // 工单时，按精简 kind 取（taken / cancelled / expired）。
+  "worker.jobDetail.closed.taken": "这个工单已被别人抢走",
+  "worker.jobDetail.closed.cancelled": "这个工单已取消，不能再抢",
+  "worker.jobDetail.closed.expired": "这个工单已过期，不能再抢",
   // 质保期（#329）：抢单前显示 Category 快照的天数
   "worker.jobDetail.warranty": "质保",
   "worker.jobDetail.warrantyDaysUnit": "天",
@@ -125,6 +130,7 @@ const zhCN: Record<keyof typeof enWorker, string> = {
   "worker.jobDetail.kgUnit": "kg",
   // Requester 评分（#593）：数字由组件拼（写法同 warrantyDaysUnit）。
   "worker.jobDetail.requesterRating": "发单方评分",
+  "worker.jobDetail.ratingCountUnitOne": "条评分",
   "worker.jobDetail.ratingCountUnit": "条评分",
   "worker.jobDetail.noRating": "暂无评分",
   "worker.jobDetail.requesterDisputeNotice":
@@ -619,16 +625,21 @@ const zhCN: Record<keyof typeof enWorker, string> = {
   "worker.earnings.list.empty": "还没有接的单",
   "worker.earnings.list.emptyDescription":
     "每个接过的工单会和它的资金状态一起列在这里。",
-  // 行内分项（#2811）：非 0 的分项逐行列在该行金额下方，之和等于行金额；
-  // 术语按 terms.ts：Variation、Call-out Fee 保留英文。
+  // 行内分项（#2811、#3446）：非 0 的分项逐行列在该行金额下方，之和等于
+  // 行金额；术语按 terms.ts：Variation、Call-out Fee、Dispute 保留英文；
+  // 返修费是 Warranty Claim 改派场景的费用（GLOSSARY：返修指 Warranty
+  // Claim），从「其他调整」里拆出来单独成项。
   "worker.earnings.list.breakdown.jobPrice": "工单价格",
   "worker.earnings.list.breakdown.variation": "Variation",
   "worker.earnings.list.breakdown.callOutFee": "Call-out Fee",
+  "worker.earnings.list.breakdown.repairFee": "返修费",
+  "worker.earnings.list.breakdown.dispute": "Dispute 裁决",
   "worker.earnings.list.breakdown.other": "其他调整",
   // 行金额是这一单进账的金额（#2811）：分项之和等于行金额；Recovery 扣回
-  // 在打款批次里扣，不在按单列表里。
+  // 在打款批次里扣，不在按单列表里。#3446 起说明里写明返修费与 Dispute
+  // 裁决的含义。
   "worker.earnings.list.note":
-    "每行金额是这一单进账的金额，下方分项相加等于行金额；Recovery 扣回（在打款批次里扣）和 Additional Bonus 不在按单列表里，只计入上方汇总。",
+    "每行金额是这一单进账的金额，下方分项相加等于行金额。返修费是质保返修改派给其他工人时由平台 Guarantee 出资支付的费用；Dispute 裁决是运营就 Dispute 作出裁决后判给你的金额。Recovery 扣回（在打款批次里扣）和 Additional Bonus 不在按单列表里，只计入上方汇总。",
   "worker.earnings.fundStatus.locked": "已锁定",
   "worker.earnings.fundStatus.payable": "待打款",
   "worker.earnings.fundStatus.inTransfer": "转账中",

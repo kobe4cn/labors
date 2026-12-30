@@ -314,6 +314,36 @@ async function seedOtherClaim(
   return other.id;
 }
 
+/**
+ * 同 Job 已出资占用 NZ$30 的「另一张 refused Claim」（#3447）：第一张走
+ * transitionWithEntries 到 guaranteed（GUARANTEE→REQUESTER 3000 分录，
+ * 写法照 core 契约测试「assignRepair 与 transitionWithEntries 互相占用」；
+ * 不能用 seedRepair 造占用——reassigned 会把同单第二张 Claim 挡成
+ * blocked），guaranteed 不在挡住发起的集合里，再在同一 Job 上开第二张
+ * refused Claim。这时另派的累计剩余额度是 120.00 − 30.00 = NZ$90.00。
+ */
+async function seedRefusedAfterPaidFee(): Promise<string> {
+  const first = await seedRefused();
+  await claimStore().transitionWithEntries(
+    first,
+    ["refused", "timedOut"],
+    { status: "guaranteed" },
+    [
+      {
+        at: RAISED_AT,
+        from: "GUARANTEE",
+        to: "REQUESTER:requester-1",
+        amount: 3000,
+        jobId,
+        memo: `Guarantee ${first}`,
+      },
+    ],
+    // 上限与 Job 价格一致（seedClaim 价格 12000）。
+    { jobId, limit: 12_000 },
+  );
+  return seedOtherClaim(first, { status: "refused" });
+}
+
 function repairOf(claimId: string) {
   return claimStore().getRepairByClaim(claimId);
 }
@@ -836,6 +866,31 @@ describe("action：另派的字段错误（400，Claim 不变、没有返修单�
     await expectRefusedUntouched(claimId);
   });
 
+  // 超单 Job 上限（120.01 > 价格 120.00）在上面 BAD_FEES 里只回
+  // { error: "fee" } 不带额度；下面是超累计上限（core 的 store 内超额
+  // 分支）—— GuaranteeAmountError 带 remainingCents，action 原样下发
+  //（#3447），页面用它填带金额的超额文案。
+  it("超累计上限（同 Job 已出资 30.00）填 90.01：400 fee 带剩余额度 9000（#3447），Claim 不变、没有返修单", async () => {
+    const claimId = await seedRefusedAfterPaidFee();
+    const route = await loadRoute();
+    const cookie = await financeCookie();
+
+    expect(
+      await failureOf(() =>
+        route.action(
+          actionArgs(
+            claimId,
+            assignForm({ workerId: ASSIGNEE_ID, fee: "90.01" }),
+            sameOrigin(cookie),
+          ),
+        ),
+      ),
+    ).toEqual({ status: 400, data: { error: "fee", remainingCents: 9_000 } });
+    await expectRefusedUntouched(claimId);
+    // 命令被拒：一条审计都不落
+    expect(await auditCount()).toBe(0);
+  });
+
   it.each(NON_STRING_FORMS)("返修费%s：400 fee", async (_label, mutate) => {
     const claimId = await seedRefused();
     const route = await loadRoute();
@@ -875,6 +930,38 @@ describe("action：另派的字段错误（400，Claim 不变、没有返修单�
       ),
     ).toEqual({ status: 400, data: { error: "workerId" } });
     await expectRefusedUntouched(claimId);
+  });
+
+  it("目标 Worker 被 Ban：400 workerBanned（专用错误键，#3329），Claim 与返修单不变", async () => {
+    await seedUsers();
+    // 被 Ban 的第三名 Worker（seed 方式照 core 的 ban 用例：先落账号再 ban，
+    // banWorker 对不存在的用户抛错）。
+    await createUser("worker-banned", "+64210000008", "worker");
+    await state.repo!.banWorker({
+      workerId: "worker-banned",
+      operatorId: FINANCE_ID,
+      reason: "serious violation",
+      expiresAt: null,
+      at: RAISED_AT,
+    });
+    const claimId = await seedClaim();
+    const route = await loadRoute();
+    const cookie = await financeCookie();
+
+    expect(
+      await failureOf(() =>
+        route.action(
+          actionArgs(
+            claimId,
+            assignForm({ workerId: "worker-banned", fee: "50" }),
+            sameOrigin(cookie),
+          ),
+        ),
+      ),
+    ).toEqual({ status: 400, data: { error: "workerBanned" } });
+    await expectRefusedUntouched(claimId);
+    // 命令被拒：一条审计都不落
+    expect(await auditCount()).toBe(0);
   });
 
   it.each(NON_STRING_FORMS)("Worker%s：400 workerId", async (_label, mutate) => {
@@ -1768,6 +1855,66 @@ describe("/operator/warranty-claims/:claimId 渲染：处理表单只对财务�
       "This Worker cannot be assigned. Enter the account id of another Worker; it cannot be the original Worker.",
     ]);
     expect(describedTexts(workerWrong, "fee")).toEqual([
+      "Paid by the platform when the Requester confirms the repair. More than NZ$0 and no more than what is still available for this Job.",
+    ]);
+  });
+
+  it("fee 带剩余额度（#3447）：返修费控件挂带金额的 feeOverCap 文案，通用文案不出现", () => {
+    const overCap = renderDetail(
+      { isFinance: true, canAssign: true },
+      { error: "fee", remainingCents: 9_000 },
+    );
+
+    // 帮助文字 + 带具体金额的超额文案（NZ$90.00），挂在返修费控件上
+    //（读屏软件经 aria-describedby 念出来）；通用文案不再出现。
+    expect(describedTexts(overCap, "fee")).toEqual([
+      "Paid by the platform when the Requester confirms the repair. More than NZ$0 and no more than what is still available for this Job.",
+      "The repair fee exceeds the remaining Guarantee allowance of NZ$90.00 for this job. Enter a smaller fee and submit again.",
+    ]);
+    expect(overCap).not.toContain("Enter a repair fee above NZ$0");
+    expect(invalidInputNames(overCap)).toEqual(["fee"]);
+
+    // remainingCents 取 0（额度用满）也出带金额的文案：判断用
+    // !== undefined 不用真值。
+    const zero = renderDetail(
+      { isFinance: true, canAssign: true },
+      { error: "fee", remainingCents: 0 },
+    );
+    expect(describedTexts(zero, "fee")).toEqual([
+      "Paid by the platform when the Requester confirms the repair. More than NZ$0 and no more than what is still available for this Job.",
+      "The repair fee exceeds the remaining Guarantee allowance of NZ$0.00 for this job. Enter a smaller fee and submit again.",
+    ]);
+  });
+
+  it("zh-CN：fee 带剩余额度时整句走字典（#3447）", () => {
+    const html = renderDetail(
+      { lang: "zh-CN", isFinance: true, canAssign: true },
+      { error: "fee", remainingCents: 9_000 },
+    );
+
+    expect(describedTexts(html, "fee")).toEqual([
+      "由平台出资，发单方确认返修后支付。须大于 NZ$0，且不超过本单剩余可用的额度。",
+      "返修费超过本单剩余 Guarantee 额度 NZ$90.00，请改小后重新提交。",
+    ]);
+    expect(html).not.toContain("请输入大于 NZ$0");
+  });
+
+  it("被 Ban 的专用错误键 workerBanned：workerId 控件挂 Ban 专用文案，不出现通用提示（#3329）", () => {
+    const html = renderDetail(
+      { isFinance: true, canAssign: true },
+      { error: "workerBanned" },
+    );
+
+    // 帮助文字 + 新文案，顺序与通用提示时一致（aria-describedby 念出来）
+    expect(describedTexts(html, "workerId")).toEqual([
+      "The account id of another Worker, e.g. worker-2. It cannot be the original Worker.",
+      "This Worker is currently banned and cannot be assigned.",
+    ]);
+    // 通用提示不再出现：两种原因各有各的话（否定断言靠上面的正面断言不空过）
+    expect(html).not.toContain("This Worker cannot be assigned.");
+    expect(invalidInputNames(html)).toEqual(["workerId"]);
+    // 返修费控件不跟着标错
+    expect(describedTexts(html, "fee")).toEqual([
       "Paid by the platform when the Requester confirms the repair. More than NZ$0 and no more than what is still available for this Job.",
     ]);
   });

@@ -28,6 +28,9 @@ const zhCN: Record<keyof typeof enRequester, string> = {
   // 不是「待付款」——那种单要本人去付款页付款，这种单是平台向
   // Organization 绑定的付款方式扣款（ADR 0010），等 webhook。
   "requester.status.processingPayment": "付款处理中",
+  // 付款回跳后 webhook 还没到、页面自动等待的中间态（#3406，同 en）：
+  // 状态签先换成这个，计满轮询上限回到「待付款」。
+  "requester.status.confirmingPayment": "付款确认中",
   // 已判 No-show 的 grabbed 单的详情页状态签（#2660）：No-show 照
   // GLOSSARY 保留英文（同 requester.jobDetail.noShow.title），括注
   // 「未到场」。
@@ -153,6 +156,9 @@ const zhCN: Record<keyof typeof enRequester, string> = {
     "这张工单没有发布成功",
   "requester.postJob.orgError.paymentFailed.body":
     "你可以直接重试，或改用个人名义发布。",
+  // 503 提示（#3415）：限流时请求没被网关受理，可以断言「未扣款」。
+  "requester.postJob.paymentBusy.title": "支付服务繁忙",
+  "requester.postJob.paymentBusy.body": "请稍后重试，本次未扣款。",
   "requester.postJob.error.required": "请填写这一项。",
   "requester.postJob.error.invalidPrice": "请输入有效金额，如 150 或 150.50。",
   // 表单长度上限与价格 0 的字段错误（#170）；不回显用户输入。
@@ -256,9 +262,12 @@ const zhCN: Record<keyof typeof enRequester, string> = {
   "requester.jobDetail.totalNotCharged": "合计（未扣款）",
   // #2809：Organization 名义等扣款结果的单，与状态签「付款处理中」一致。
   "requester.jobDetail.totalProcessingPayment": "合计（付款处理中）",
+  // #3423：个人付款回跳等 webhook（#3406 的 confirming 状态），与状态签
+  // 「付款确认中」一致；轮询计满后一起回落「合计（待付款）」。
+  "requester.jobDetail.totalConfirmingPayment": "合计（付款确认中）",
   // 付款回跳后的自动等待（#1874，同 en）：等待期间这条提示替代「去付款」
   // 按钮，付款确认后页面自动切到新状态。
-  "requester.jobDetail.confirmingPayment.title": "正在确认付款",
+  "requester.jobDetail.confirmingPayment.title": "付款确认中",
   "requester.jobDetail.confirmingPayment.body":
     "正在等待支付结果确认，通常只需几秒，页面会自动更新，无需手动刷新。",
   // Organization 名义扣款的中间态提示（#2809，同 en）：等 webhook 推进
@@ -337,6 +346,10 @@ const zhCN: Record<keyof typeof enRequester, string> = {
     "你没有使用企业付款方式加价的权限。",
   "requester.jobDetail.changePrice.error.paymentLimitExceeded":
     "加价后的总额超过你对企业单张付款的上限。",
+  // 无付款权限的 Member 的加价提示（#3421，ADR 0010）：改价表单保留
+  // 降价，提示常驻输入框下方；加价被拒的错误文案用上面的
+  // paymentNotAuthorized。写法同 topUp.noPermission。
+  "requester.jobDetail.changePrice.noIncreasePermission": "加价需要由有付款权限的成员操作",
   // 待补付（#2124，ADR 0018）：价格明细旁的徽章、到账后生效的新价格与
   // 去付款页的入口；金额行在下面的链接上方。Top-up 按术语表译「补付」
   //（#2123 的付款页同一口径）。
@@ -580,6 +593,10 @@ const zhCN: Record<keyof typeof enRequester, string> = {
   "requester.jobDetail.warranty.endsOnPrefix": "质保到期日：",
   // 质保期已过、也没有未结束的 Claim：区块只剩到期日和这一句。
   "requester.jobDetail.warranty.ended": "质保期已结束。",
+  // Guarantee 赔付已达每单上限（#3320）：仍在本单质保期内，但额度用尽，
+  // 不再给发起返修申请的表单（Core 侧累计检查照旧兜底，不会多赔）。
+  "requester.jobDetail.warranty.guaranteeExhausted":
+    "本单的 Guarantee 额度已用完，不能再发起返修申请。",
   "requester.jobDetail.warranty.hint":
     "已完工的部分有问题？写明需要返修的地方，工人会在质保期内免费返修。",
   "requester.jobDetail.warranty.descriptionLabel": "需要返修的问题",

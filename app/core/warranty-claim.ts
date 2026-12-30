@@ -22,7 +22,7 @@ import { DisputeSelfConfirmationError } from "./dispute";
 import { validateDisputeStatement } from "./dispute";
 import type { LedgerEntry, NewLedgerEntry } from "./ledger";
 import { isPlausibleId } from "./ids";
-import type { Cents } from "./money";
+import { assertCents, type Cents } from "./money";
 import { isNzPublicHoliday } from "./nz-public-holidays";
 import { putPhoto, type PhotoUpload } from "./marketplace/context";
 import { recipientsFor } from "./marketplace/shared";
@@ -932,6 +932,12 @@ export class InMemoryWarrantyClaimStore implements WarrantyClaimStore {
     ) {
       throw new GuaranteeAmountError(
         `job ${cap.jobId} already paid ${paidSoFar} cents; this repair would exceed the per-job cap ${cap.limit}`,
+        // 剩余额度随错误带出（#3444），口径同 submitDisputeVerdict /
+        // confirmDispute：不含本次返修费。
+        guaranteeRemaining(
+          cap.limit,
+          paidSoFar + activeRepairFeesForJob(this.repairs, cap.jobId),
+        ),
       );
     }
     // 纯内存写入不会失败，applyUpdate 后没有再 await，不需要回滚路径。
@@ -1397,6 +1403,10 @@ export class InMemoryWarrantyClaimStore implements WarrantyClaimStore {
     ) {
       throw new GuaranteeAmountError(
         `job ${cap.jobId} already paid ${paidSoFar} cents; this payout would exceed the per-job cap ${cap.limit}`,
+        guaranteeRemaining(
+          cap.limit,
+          paidSoFar + activeRepairFeesForJob(this.repairs, cap.jobId),
+        ),
       );
     }
     dispute.verdictKind = verdict.kind;
@@ -1486,10 +1496,9 @@ export class InMemoryWarrantyClaimStore implements WarrantyClaimStore {
     ) {
       throw new GuaranteeAmountError(
         `job ${refund.cap.jobId} already paid ${paidSoFar} cents; this payout would exceed the per-job cap ${refund.cap.limit}`,
-        Math.max(
-          0,
-          refund.cap.limit -
-            (paidSoFar + activeRepairFeesForJob(this.repairs, refund.cap.jobId)),
+        guaranteeRemaining(
+          refund.cap.limit,
+          paidSoFar + activeRepairFeesForJob(this.repairs, refund.cap.jobId),
         ),
       );
     }
@@ -1782,6 +1791,15 @@ export class GuaranteeAmountError extends Error {
 }
 
 /**
+ * 超累计上限时随 GuaranteeAmountError 带出的剩余 Guarantee 额度
+ *（#3444）：上限 − 已占用，占用超过上限时回 0（不为负）。内存与 PG
+ * 两个实现共用这一个纯函数，页面显示的数和服务端校验用的是同一份。
+ */
+export function guaranteeRemaining(limit: Cents, occupied: Cents): Cents {
+  return Math.max(0, limit - occupied);
+}
+
+/**
  * 返修单被指派者不合法（#458）：是原 Worker（正是拒绝 / 超时返修的那
  * 一位）、账号不存在（含形状不对的 id）或角色不是 Worker。三种情况用
  * 同一个错误（写法同 WarrantyClaimAccessError）。
@@ -1790,6 +1808,19 @@ export class WarrantyRepairWorkerError extends Error {
   constructor(workerId: unknown, reason: string) {
     super(`cannot assign warranty repair to worker ${String(workerId)}: ${reason}`);
     this.name = "WarrantyRepairWorkerError";
+  }
+}
+
+/**
+ * 返修单另派的对象当前被 Ban（#3329）：与其它被指派者不合法的情况区分开，
+ * 路由好给 workerId 字段挂「被禁用」的专用提示。Ban 理由仍不进错误信息
+ * （不给 Operator 显示理由）；仍是 WarrantyRepairWorkerError 的子类，按
+ * 类型不区分原因的既有判断照旧成立。
+ */
+export class WarrantyRepairWorkerBannedError extends WarrantyRepairWorkerError {
+  constructor(workerId: unknown) {
+    super(workerId, "is banned");
+    this.name = "WarrantyRepairWorkerBannedError";
   }
 }
 
@@ -2106,7 +2137,8 @@ export interface WarrantyClaims {
    *（「元」的十进制字符串，复用 parseGuaranteeAmount），上限与 Guarantee
    * 退款同一算法：workerPayableOnAcceptance(job.price,
    * assignment.variations)。被指派者当前被 Ban（#1961，到期时间
-   * ≤ now 算未 Ban）时抛 WarrantyRepairWorkerError，理由不进错误信息。
+   * ≤ now 算未 Ban）时抛 WarrantyRepairWorkerBannedError（#3329，仍是
+   * WarrantyRepairWorkerError 的子类），理由不进错误信息。
    */
   assignRepair(
     operatorId: string,
@@ -2475,18 +2507,22 @@ export function createWarrantyClaims(deps: WarrantyClaimsDeps): WarrantyClaims {
         throw new WarrantyDisputeVerdictStateError(claimId, "already submitted");
       }
       // 校验全部完成后才写库（金额非法 / 超上限不留任何裁决）：refund
-      // 的金额上限与 Guarantee 退款同一算法（jobCapFor）；reject 不许带
-      // 金额——amount_cents 只在 refund 时有值，带了的输入直接拒。
-      // 单次上限在这里判（parseGuaranteeAmount），累计上限随 cap 交给
-      // store 的原子写入判（WAR-015：提交时按当前占用预判，超出抛
-      // GuaranteeAmountError，路由回 400 金额错误，不再等财务确认才
-      // 409；确认时的累计检查保留——提交与确认之间仍可能有返修费被
-      // 指派，ADR 0005）。
+      // 的金额只在这里做格式与 > 0 的快速校验（parseGuaranteeAmount，
+      // 上限放开到最大安全整数——#3320：单次超上限与累计超额都走 store
+      // 带剩余额度的同一个错误，路由才能把具体剩余金额显示在报错里）；
+      // reject 不许带金额——amount_cents 只在 refund 时有值，带了的输入
+      // 直接拒。累计上限随 cap 交给 store 的原子写入判（WAR-015：提交
+      // 时按当前占用预判，超出抛带 remainingCents 的 GuaranteeAmountError，
+      // 路由回 400 金额错误，不再等财务确认才 409；确认时的累计检查
+      // 保留——提交与确认之间仍可能有返修费被指派，ADR 0005）。
       let amountCents: Cents | undefined;
       let cap: GuaranteeCap | undefined;
       if (input.kind === "refund") {
         const limit = await jobCapFor(claim);
-        amountCents = parseGuaranteeAmount(input.amount, limit);
+        amountCents = parseGuaranteeAmount(
+          input.amount,
+          assertCents(Number.MAX_SAFE_INTEGER),
+        );
         cap = { jobId: claim.jobId, limit };
       } else if (input.amount !== undefined) {
         throw new GuaranteeAmountError(
@@ -2977,10 +3013,11 @@ export function createWarrantyClaims(deps: WarrantyClaimsDeps): WarrantyClaims {
       }
       // 被 Ban 的 Worker 不能接另派返修（#1961，#1493 决定 7）：生效中
       // 的 Ban 就拒（到期时间 ≤ now 算未 Ban，到期或解除后照常可指派）。
-      // Ban 理由不进错误信息（不给 Operator 显示理由），沿用同一个错误
-      // 类型，路由按 workerId 字段错误提示。
+      // Ban 理由不进错误信息（不给 Operator 显示理由）；用专用的子类
+      // （#3329），路由按 workerId 字段挂「被禁用」的专用提示，与其它
+      // 原因的通用提示分开。
       if ((await repo.activeBanFor(workerId, clock.now())) !== null) {
-        throw new WarrantyRepairWorkerError(workerId, "is banned");
+        throw new WarrantyRepairWorkerBannedError(workerId);
       }
       // 校验全部完成后才写库（同 guarantee）：单 Job 上限同一算法、
       // fail-closed；累计上限（已赔 / 已出资 + 进行中占用 + 本次 ≤ 上限）

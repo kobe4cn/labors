@@ -1059,6 +1059,35 @@ describe("/operator/jobs/:jobId/refunds 渲染：失败的退款区块（#2371�
     );
   });
 
+  it("空状态不放进表格（#3451）：空表时不渲染 <table>，空态文案恰好一次（en / zh-CN）", () => {
+    const en = renderToStaticMarkup(
+      <FailedRefundsTable
+        rows={[]}
+        lang="en"
+        busy={false}
+        onVoid={() => {}}
+        jobId="job-1"
+        offlineTransfer={undefined}
+      />,
+    );
+    expect(en.match(/No failed refunds/g)).toHaveLength(1);
+    expect(en).not.toContain("<table");
+    expect(en).not.toContain("overflow-auto");
+    const zh = renderToStaticMarkup(
+      <FailedRefundsTable
+        rows={[]}
+        lang="zh-CN"
+        busy={false}
+        onVoid={() => {}}
+        jobId="job-1"
+        offlineTransfer={undefined}
+      />,
+    );
+    expect(zh.match(/没有失败的退款/g)).toHaveLength(1);
+    expect(zh).not.toContain("<table");
+    expect(zh).not.toContain("overflow-auto");
+  });
+
   it("页面级 en：区块标题与空状态在，没有失败的退款时没有行按钮", () => {
     const html = render();
     expect(html).toContain("Failed refunds");

@@ -9,11 +9,13 @@ import { createRoutesStub } from "react-router";
 import { describe, expect, it } from "vitest";
 
 import OperatorJobLedgerPage from "./operator.jobs.$jobId.ledger";
+import type { LedgerEntry } from "../core/ledger";
 import type { Lang } from "../i18n";
-import type {
-  JobLedgerRefundStatus,
-  JobLedgerRow,
-  JobLedgerTotals,
+import {
+  jobLedgerRows,
+  type JobLedgerRefundStatus,
+  type JobLedgerRow,
+  type JobLedgerTotals,
 } from "../operator/job-ledger";
 
 const ROUTE_ID = "routes/operator.jobs.$jobId.ledger";
@@ -58,7 +60,9 @@ function otherMemoRows(): RowData[] {
       amountCents: 1234,
       fromKind: "guarantee",
       toKind: "other",
+      refundOf: null,
       refund: null,
+      topUp: false,
       payout: null,
       atText: "2027-01-01 10:00",
     },
@@ -69,6 +73,8 @@ const ZERO_TOTALS: JobLedgerTotals = {
   collectedCents: 0,
   refundedCents: 0,
   refundFailedCents: 0,
+  refundShortfallCents: 0,
+  refundProcessingCents: 0,
   paidToWorkerCents: 0,
   serviceFeeCents: 0,
   paymentFeeCents: 0,
@@ -100,7 +106,9 @@ function failedRefundRows(
         refund.offlineTransferCents,
       fromKind: "secured",
       toKind: "requester",
+      refundOf: "jobPrice",
       refund,
+      topUp: false,
       payout: null,
       atText: "2027-01-02 10:00",
     },
@@ -244,7 +252,9 @@ describe("/operator/jobs/:jobId/ledger 渲染：支付手续费（#2995）", () 
       amountCents: 370,
       fromKind: "requester",
       toKind: "paymentFee",
+      refundOf: null,
       refund: null,
+      topUp: false,
       payout: null,
       atText: "2027-01-01 10:00",
     },
@@ -255,25 +265,32 @@ describe("/operator/jobs/:jobId/ledger 渲染：支付手续费（#2995）", () 
       amountCents: 70,
       fromKind: "requester",
       toKind: "paymentFee",
+      refundOf: null,
       refund: null,
+      topUp: false,
       payout: null,
       atText: "2027-01-01 10:01",
     },
     {
+      // Refund Payment Fee 退款行（#3427）：类型键归入统一的 refund，
+      // 类型列显示「Refund · Payment Fee」备注；金额只退一部分（降价
+      // 场景），净额不为 0、合计行仍显示。
       id: "pf-refund",
-      typeKey: "paymentFee",
+      typeKey: "refund",
       rawMemo: null,
-      amountCents: 440,
+      amountCents: 200,
       fromKind: "paymentFee",
       toKind: "requester",
+      refundOf: "paymentFee",
       refund: {
         state: "awaitingDispatch",
         refundedCents: 0,
-        processingCents: 440,
+        processingCents: 200,
         notAutoRefundedCents: 0,
         failedCents: 0,
         offlineTransferCents: 0,
       },
+      topUp: false,
       payout: null,
       atText: "2027-01-02 10:00",
     },
@@ -282,44 +299,55 @@ describe("/operator/jobs/:jobId/ledger 渲染：支付手续费（#2995）", () 
     // 收款合计 = 发单方实付三项之和（#3003）：价格 12000 + Variation 2000
     // + 服务费 600 + 手续费 440 = 15040。
     collectedCents: 15040,
-    refundedCents: 440,
+    refundedCents: 0,
     refundFailedCents: 0,
+    refundShortfallCents: 0,
+    refundProcessingCents: 200,
     paidToWorkerCents: 0,
+    // 支付手续费净额（#3427）：进账 440 − 退回 200 = 240。
     serviceFeeCents: 600,
-    paymentFeeCents: 440,
+    paymentFeeCents: 240,
   };
 
-  it("zh-CN：类型列显示 支付手续费，合计区有 支付手续费合计 与金额", () => {
+  it("zh-CN：收款行类型列显示 支付手续费，退款行显示 退款 · 支付手续费，合计区有 支付手续费合计", () => {
     const html = renderPage("zh-CN", { rows, totals });
 
-    // 类型列按元素断言：三行（两笔收款 + 一笔退款）都是「支付手续费」，
-    // 方向列的「支付手续费 → 发单方」不算类型列。
+    // 类型列按元素断言：两笔收款仍是「支付手续费」（方向列的
+    // 「支付手续费 → 发单方」不算类型列）。
     const typeCells = html.match(/<td[^>]*>支付手续费<\/td>/g) ?? [];
-    expect(typeCells).toHaveLength(3);
+    expect(typeCells).toHaveLength(2);
+    // 退款行（#3427）：类型列统一为「退款」，备注区分退的是哪一项。
+    const refundTypeCell = html.match(
+      /<td[^>]*>退款 · 支付手续费<\/td>/g,
+    ) ?? [];
+    expect(refundTypeCell).toHaveLength(1);
     // 退款行的方向：支付手续费 → 发单方（读作支付手续费的退款）。
     expect(html).toContain("支付手续费 → 发单方");
-    // 合计区：dt 是「支付手续费合计」，同一格里金额 NZ$4.40（370 + 70）。
+    // 合计区：dt 是「支付手续费合计」，净额 NZ$2.40（进账 440 − 退回 200）。
     expect(html).toMatch(/<dt[^>]*>支付手续费合计<\/dt>/);
     const dl = html.match(/<dl[\s\S]*?<\/dl>/)?.[0] ?? "";
-    expect(dl).toMatch(/支付手续费合计[\s\S]*?NZ\$4\.40/);
+    expect(dl).toMatch(/支付手续费合计[\s\S]*?NZ\$2\.40/);
     // 已收款合计是发单方实付三项之和（夹具合计 15040 分 = NZ$150.40，
     // 其中含两笔支付手续费 440 与服务费 600）。
     expect(dl).toMatch(/收款合计[\s\S]*?NZ\$150\.40/);
-    // 退款合计包含 Refund Payment Fee 这一笔。
-    expect(dl).toMatch(/退款合计[\s\S]*?NZ\$4\.40/);
+    // 退款合计只计实际退成功（#3427）：这笔退款还没派发，进待派发分项。
+    expect(dl).toMatch(/退款合计[\s\S]*?NZ\$0\.00/);
+    expect(dl).toMatch(/待派发[\s\S]*?NZ\$2\.00/);
   });
 
-  it("en：类型列显示 Payment Fee，合计区有 Payment Fee 与金额", () => {
+  it("en：收款行类型列显示 Payment Fee，退款行显示 Refund · Payment Fee，合计区有 Payment Fee", () => {
     const html = renderPage("en", { rows, totals });
 
     const typeCells = html.match(/<td[^>]*>Payment Fee<\/td>/g) ?? [];
-    expect(typeCells).toHaveLength(3);
+    expect(typeCells).toHaveLength(2);
+    expect(html.match(/<td[^>]*>Refund · Payment Fee<\/td>/g) ?? []).toHaveLength(1);
     expect(html).toContain("Payment Fee → Requester");
     expect(html).toMatch(/<dt[^>]*>Payment Fee<\/dt>/);
     const dl = html.match(/<dl[\s\S]*?<\/dl>/)?.[0] ?? "";
-    expect(dl).toMatch(/Payment Fee[\s\S]*?NZ\$4\.40/);
+    expect(dl).toMatch(/Payment Fee[\s\S]*?NZ\$2\.40/);
     expect(dl).toMatch(/Collected[\s\S]*?NZ\$150\.40/);
-    expect(dl).toMatch(/Refunded to requester[\s\S]*?NZ\$4\.40/);
+    expect(dl).toMatch(/Refunded to requester[\s\S]*?NZ\$0\.00/);
+    expect(dl).toMatch(/Refund awaiting dispatch[\s\S]*?NZ\$2\.00/);
   });
 });
 
@@ -341,6 +369,8 @@ describe("/operator/jobs/:jobId/ledger 渲染：合计区的退款失败行（LE
     collectedCents: 14400,
     refundedCents: 0,
     refundFailedCents: 12000,
+    refundShortfallCents: 0,
+    refundProcessingCents: 0,
     paidToWorkerCents: 3000,
     serviceFeeCents: 2400,
     paymentFeeCents: 0,
@@ -412,6 +442,8 @@ describe("/operator/jobs/:jobId/ledger 渲染：线下转账登记（#3058）", 
     collectedCents: 14400,
     refundedCents: 12000,
     refundFailedCents: 0,
+    refundShortfallCents: 0,
+    refundProcessingCents: 0,
     paidToWorkerCents: 3000,
     serviceFeeCents: 2400,
     paymentFeeCents: 0,
@@ -479,5 +511,334 @@ describe("/operator/jobs/:jobId/ledger 渲染：线下转账登记（#3058）", 
     expect(cell).toContain("NZ$70.00 refunded · NZ$50.00 refunded by offline transfer");
     expect(cell).not.toContain("Refund failed");
     expect(cell).not.toContain("Awaiting dispatch");
+  });
+});
+
+describe("/operator/jobs/:jobId/ledger 渲染：Totals 与分录一致、退款行备注（#3427）", () => {
+  // NZ$120 单全额退款 + shortfall 的缩减版：价格行退 11900、差额 100
+  //（终态），服务费 / 手续费行全额退成功——合计卡里 Refunded 不含差额、
+  // 未自动退回单列、服务费 / 手续费净额为 0 不渲染。
+  const shortfallRow: RowData[] = [
+    {
+      id: "sf-price",
+      typeKey: "refund",
+      rawMemo: null,
+      amountCents: 12000,
+      fromKind: "secured",
+      toKind: "requester",
+      refundOf: "jobPrice",
+      refund: {
+        state: "shortfall",
+        refundedCents: 11900,
+        processingCents: 0,
+        notAutoRefundedCents: 100,
+        failedCents: 0,
+        offlineTransferCents: 0,
+      },
+      topUp: false,
+      payout: null,
+      atText: "2027-01-02 10:00",
+    },
+    {
+      id: "sf-fee",
+      typeKey: "refund",
+      rawMemo: null,
+      amountCents: 600,
+      fromKind: "fee",
+      toKind: "requester",
+      refundOf: "serviceFee",
+      refund: {
+        state: "refunded",
+        refundedCents: 600,
+        processingCents: 0,
+        notAutoRefundedCents: 0,
+        failedCents: 0,
+        offlineTransferCents: 0,
+      },
+      topUp: false,
+      payout: null,
+      atText: "2027-01-02 10:01",
+    },
+    {
+      id: "sf-payfee",
+      typeKey: "refund",
+      rawMemo: null,
+      amountCents: 370,
+      fromKind: "paymentFee",
+      toKind: "requester",
+      refundOf: "paymentFee",
+      refund: {
+        state: "refunded",
+        refundedCents: 370,
+        processingCents: 0,
+        notAutoRefundedCents: 0,
+        failedCents: 0,
+        offlineTransferCents: 0,
+      },
+      topUp: false,
+      payout: null,
+      atText: "2027-01-02 10:02",
+    },
+  ];
+  const shortfallTotals: JobLedgerTotals = {
+    collectedCents: 12970,
+    refundedCents: 11900 + 600 + 370,
+    refundFailedCents: 0,
+    refundShortfallCents: 100,
+    refundProcessingCents: 0,
+    paidToWorkerCents: 0,
+    // 全额退回：净额为 0，两行都不渲染。
+    serviceFeeCents: 0,
+    paymentFeeCents: 0,
+  };
+
+  /** 合计卡（dl 全页唯一）。 */
+  function dlOf(html: string): string {
+    expect(html.match(/<dl/g) ?? []).toHaveLength(1);
+    const dl = html.match(/<dl[\s\S]*?<\/dl>/)?.[0] ?? "";
+    expect(dl).not.toBe("");
+    return dl;
+  }
+
+  it("zh-CN：合计有 未自动退回 行、无服务费 / 手续费行，三条退款行备注各不相同", () => {
+    const html = renderPage("zh-CN", { rows: shortfallRow, totals: shortfallTotals });
+
+    const dl = dlOf(html);
+    // Refunded 不含差额：退款合计 NZ$128.70（11900 + 600 + 370）。
+    expect(dl).toMatch(/退款合计[\s\S]*?NZ\$128\.70/);
+    // 差额单列（>0 才渲染）。
+    expect(dl).toMatch(/<dt[^>]*>未自动退回<\/dt>/);
+    expect(dl).toMatch(/未自动退回[\s\S]*?NZ\$1\.00/);
+    // 净额为 0：服务费 / 手续费两行都不渲染（合计卡里连标签都没有）。
+    expect(dl).not.toContain("平台服务费合计");
+    expect(dl).not.toContain("支付手续费合计");
+    // 三条退款行的类型列都是「退款」+ 各自的备注（按元素各出现一次）。
+    expect(html.match(/<td[^>]*>退款 · 工单价格<\/td>/g) ?? []).toHaveLength(1);
+    expect(html.match(/<td[^>]*>退款 · 服务费<\/td>/g) ?? []).toHaveLength(1);
+    expect(html.match(/<td[^>]*>退款 · 支付手续费<\/td>/g) ?? []).toHaveLength(1);
+  });
+
+  it("en：totals have Refund shortfall, no service-fee / payment-fee rows, three distinct refund remarks", () => {
+    const html = renderPage("en", { rows: shortfallRow, totals: shortfallTotals });
+
+    const dl = dlOf(html);
+    expect(dl).toMatch(/Refunded to requester[\s\S]*?NZ\$128\.70/);
+    expect(dl).toMatch(/<dt[^>]*>Refund shortfall<\/dt>/);
+    expect(dl).toMatch(/Refund shortfall[\s\S]*?NZ\$1\.00/);
+    expect(dl).not.toContain("Platform Service Fee");
+    expect(dl).not.toContain("Payment Fee");
+    // 类型列的三条备注互不相同（合计卡里已无 Payment Fee，这里的
+    // Refund · Payment Fee 只能来自类型列）。
+    expect(html.match(/<td[^>]*>Refund · Job Price<\/td>/g) ?? []).toHaveLength(1);
+    expect(html.match(/<td[^>]*>Refund · Service Fee<\/td>/g) ?? []).toHaveLength(1);
+    expect(html.match(/<td[^>]*>Refund · Payment Fee<\/td>/g) ?? []).toHaveLength(1);
+  });
+
+  it("zh-CN：差额为 0 时不渲染 未自动退回 行（合计卡本身存在）", () => {
+    const html = renderPage("zh-CN", {
+      rows: shortfallRow,
+      totals: { ...shortfallTotals, refundedCents: 12970, refundShortfallCents: 0 },
+    });
+
+    const dl = dlOf(html);
+    expect(dl).toMatch(/<dt[^>]*>退款合计<\/dt>/);
+    expect(dl).not.toContain("未自动退回");
+    expect(dl).not.toContain("待派发");
+  });
+
+  it("zh-CN：净额不为 0 时服务费行渲染、手续费行仍隐藏（各自独立判断）", () => {
+    const html = renderPage("zh-CN", {
+      rows: shortfallRow,
+      totals: { ...shortfallTotals, serviceFeeCents: 240 },
+    });
+
+    const dl = dlOf(html);
+    expect(dl).toMatch(/平台服务费合计[\s\S]*?NZ\$2\.40/);
+    expect(dl).not.toContain("支付手续费合计");
+  });
+});
+
+describe("/operator/jobs/:jobId/ledger 渲染：Dispute 退 Requester 的行仍显示 Dispute（#3427 review）", () => {
+  // 行数据直接取 jobLedgerRows 的输出（不手写 refundOf），这样 refundOf
+  // 的计算口径回退时这里也会变红。
+  function disputeRefundRows(): RowData[] {
+    const entries: LedgerEntry[] = [
+      {
+        id: "d-refund",
+        at: new Date("2027-01-03T10:00:00Z"),
+        from: "SECURED:job-1",
+        to: "REQUESTER:r-1",
+        amount: 4000,
+        jobId: "job-1",
+        memo: "Dispute: Refund Requester",
+      },
+      {
+        id: "d-split-requester",
+        at: new Date("2027-01-03T10:01:00Z"),
+        from: "SECURED:job-1",
+        to: "REQUESTER:r-1",
+        amount: 6000,
+        jobId: "job-1",
+        memo: "Dispute: Split Requester Share",
+      },
+    ];
+    const { rows } = jobLedgerRows(
+      "job-1",
+      entries,
+      { refunds: [], shortfalls: [], parts: [], offlineTransfers: [] },
+      [],
+      new Set(),
+    );
+    return rows.map(({ at: _at, ...row }, i) => ({
+      ...row,
+      atText: `2027-01-03 10:0${i}`,
+    }));
+  }
+
+  function typeCellsOf(html: string): string[] {
+    return ["2027-01-03 10:00", "2027-01-03 10:01"].map((atText) => {
+      const tr = html.split("<tr").find((chunk) => chunk.includes(atText));
+      expect(tr).toBeDefined();
+      const tds = [...tr!.matchAll(/<td[^>]*>([\s\S]*?)<\/td>/g)].map((m) => m[1]);
+      return tds[1] ?? "";
+    });
+  }
+
+  it("zh-CN：两行类型列都是 Dispute 裁决，不是 退款 · 工单价格", () => {
+    const html = renderPage("zh-CN", { rows: disputeRefundRows(), totals: ZERO_TOTALS });
+
+    expect(typeCellsOf(html)).toEqual(["Dispute 裁决", "Dispute 裁决"]);
+    expect(html).not.toMatch(/<td[^>]*>退款 · 工单价格<\/td>/);
+  });
+
+  it("en：两行类型列都是 Dispute，不是 Refund · Job Price", () => {
+    const html = renderPage("en", { rows: disputeRefundRows(), totals: ZERO_TOTALS });
+
+    expect(typeCellsOf(html)).toEqual(["Dispute", "Dispute"]);
+    expect(html).not.toMatch(/<td[^>]*>Refund · Job Price<\/td>/);
+  });
+});
+
+describe("/operator/jobs/:jobId/ledger 渲染：价格补付三行（#3499）", () => {
+  // 首付三笔 + 价格补付三笔（memo 与首付完全相同，at = 生效时刻），行
+  // 数据直接取 jobLedgerRows 的输出（同 Dispute describe：识别口径回退
+  // 时这里也会变红）。
+  function topUpLedgerRows(): RowData[] {
+    const first = new Date("2027-01-01T10:00:00Z");
+    const appliedAt = new Date("2027-01-02T10:00:00Z");
+    const entries: LedgerEntry[] = [
+      {
+        id: "f-secure",
+        at: first,
+        from: "REQUESTER:r-1",
+        to: "SECURED:job-1",
+        amount: 12000,
+        jobId: "job-1",
+        memo: "Secured Amount",
+      },
+      {
+        id: "f-fee",
+        at: first,
+        from: "REQUESTER:r-1",
+        to: "FEE",
+        amount: 600,
+        jobId: "job-1",
+        memo: "Service Fee",
+      },
+      {
+        id: "f-payfee",
+        at: first,
+        from: "REQUESTER:r-1",
+        to: "PAYMENT_FEE",
+        amount: 370,
+        jobId: "job-1",
+        memo: "Payment Fee",
+      },
+      {
+        id: "u-secure",
+        at: appliedAt,
+        from: "REQUESTER:r-1",
+        to: "SECURED:job-1",
+        amount: 2000,
+        jobId: "job-1",
+        memo: "Secured Amount",
+      },
+      {
+        id: "u-fee",
+        at: appliedAt,
+        from: "REQUESTER:r-1",
+        to: "FEE",
+        amount: 100,
+        jobId: "job-1",
+        memo: "Service Fee",
+      },
+      {
+        id: "u-payfee",
+        at: appliedAt,
+        from: "REQUESTER:r-1",
+        to: "PAYMENT_FEE",
+        amount: 87,
+        jobId: "job-1",
+        memo: "Payment Fee",
+      },
+    ];
+    const { rows } = jobLedgerRows(
+      "job-1",
+      entries,
+      { refunds: [], shortfalls: [], parts: [], offlineTransfers: [] },
+      [],
+      new Set(),
+      new Set([appliedAt.getTime()]),
+    );
+    const atTexts = [
+      "2027-01-01 10:00",
+      "2027-01-01 10:01",
+      "2027-01-01 10:02",
+      "2027-01-02 10:00",
+      "2027-01-02 10:01",
+      "2027-01-02 10:02",
+    ];
+    return rows.map(({ at: _at, ...row }, i) => ({
+      ...row,
+      atText: atTexts[i]!,
+    }));
+  }
+
+  /** 类型列（第 2 格）按行定位（每行 atText 唯一）。 */
+  function typeCellOf(html: string, atText: string): string {
+    const tr = html.split("<tr").find((chunk) => chunk.includes(atText));
+    expect(tr).toBeDefined();
+    const tds = [...tr!.matchAll(/<td[^>]*>([\s\S]*?)<\/td>/g)].map(
+      (m) => m[1],
+    );
+    return tds[1] ?? "";
+  }
+
+  it("zh-CN：首付三行仍是原类型，补付三行显示 补付 · 工单价格 / 平台服务费 / 支付手续费", () => {
+    const html = renderPage("zh-CN", {
+      rows: topUpLedgerRows(),
+      totals: ZERO_TOTALS,
+    });
+
+    expect(typeCellOf(html, "2027-01-01 10:00")).toBe("收款");
+    expect(typeCellOf(html, "2027-01-01 10:01")).toBe("平台服务费");
+    expect(typeCellOf(html, "2027-01-01 10:02")).toBe("支付手续费");
+    expect(typeCellOf(html, "2027-01-02 10:00")).toBe("补付 · 工单价格");
+    expect(typeCellOf(html, "2027-01-02 10:01")).toBe("补付 · 平台服务费");
+    expect(typeCellOf(html, "2027-01-02 10:02")).toBe("补付 · 支付手续费");
+  });
+
+  it("en：首付三行 Secured Amount / Service Fee / Payment Fee，补付三行 Top-up · 同三项", () => {
+    const html = renderPage("en", {
+      rows: topUpLedgerRows(),
+      totals: ZERO_TOTALS,
+    });
+
+    expect(typeCellOf(html, "2027-01-01 10:00")).toBe("Secured Amount");
+    expect(typeCellOf(html, "2027-01-01 10:01")).toBe("Service Fee");
+    expect(typeCellOf(html, "2027-01-01 10:02")).toBe("Payment Fee");
+    expect(typeCellOf(html, "2027-01-02 10:00")).toBe("Top-up · Job Price");
+    expect(typeCellOf(html, "2027-01-02 10:01")).toBe("Top-up · Service Fee");
+    expect(typeCellOf(html, "2027-01-02 10:02")).toBe("Top-up · Payment Fee");
   });
 });

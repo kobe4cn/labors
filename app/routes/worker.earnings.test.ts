@@ -18,11 +18,13 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
 import type { Route } from "./+types/worker.earnings";
+import { countingProxy } from "../test/counting-proxy";
 import {
   atCheckInOpen,
   catchThrown,
   resetWorkerRouteState,
   saveWorkerBankAccountFixture,
+  seedClaimedAssignment,
   seedOpenJob,
   seedWorkerRouteUsers,
   workerRouteRepositoryModule,
@@ -303,7 +305,7 @@ describe("/worker/earnings loader：本人的汇总与 Payout 记录", () => {
         jobId: assignment.jobId,
         title: "Garden tidy-up",
         amount: 12_000,
-        breakdown: { jobPrice: 12_000, variation: 0, callOutFee: 0, other: 0 },
+        breakdown: { jobPrice: 12_000, variation: 0, callOutFee: 0, repairFee: 0, dispute: 0, other: 0 },
         status: "inTransfer",
       },
     ]);
@@ -473,8 +475,8 @@ describe("/worker/earnings loader：本人的汇总与 Payout 记录", () => {
     expect(result1.assignmentFunds).toHaveLength(2);
     expect(result1.assignmentFunds).toEqual(
       expect.arrayContaining([
-        { jobId: open, title: "Garden tidy-up", amount: 12_000, breakdown: { jobPrice: 12_000, variation: 0, callOutFee: 0, other: 0 }, status: "locked" },
-        { jobId: accepted1JobId, title: "Garden tidy-up", amount: 12_000, breakdown: { jobPrice: 12_000, variation: 0, callOutFee: 0, other: 0 }, status: "inTransfer" },
+        { jobId: open, title: "Garden tidy-up", amount: 12_000, breakdown: { jobPrice: 12_000, variation: 0, callOutFee: 0, repairFee: 0, dispute: 0, other: 0 }, status: "locked" },
+        { jobId: accepted1JobId, title: "Garden tidy-up", amount: 12_000, breakdown: { jobPrice: 12_000, variation: 0, callOutFee: 0, repairFee: 0, dispute: 0, other: 0 }, status: "inTransfer" },
       ]),
     );
     const serialized1 = JSON.stringify(result1);
@@ -502,8 +504,8 @@ describe("/worker/earnings loader：本人的汇总与 Payout 记录", () => {
     expect(result2.assignmentFunds).toHaveLength(2);
     expect(result2.assignmentFunds).toEqual(
       expect.arrayContaining([
-        { jobId: other, title: "Garden tidy-up", amount: 12_000, breakdown: { jobPrice: 12_000, variation: 0, callOutFee: 0, other: 0 }, status: "locked" },
-        { jobId: accepted2JobId, title: "Garden tidy-up", amount: 12_000, breakdown: { jobPrice: 12_000, variation: 0, callOutFee: 0, other: 0 }, status: "inTransfer" },
+        { jobId: other, title: "Garden tidy-up", amount: 12_000, breakdown: { jobPrice: 12_000, variation: 0, callOutFee: 0, repairFee: 0, dispute: 0, other: 0 }, status: "locked" },
+        { jobId: accepted2JobId, title: "Garden tidy-up", amount: 12_000, breakdown: { jobPrice: 12_000, variation: 0, callOutFee: 0, repairFee: 0, dispute: 0, other: 0 }, status: "inTransfer" },
       ]),
     );
     const serialized2 = JSON.stringify(result2);
@@ -562,5 +564,118 @@ describe("/worker/earnings loader：本人的汇总与 Payout 记录", () => {
     // 打款记录里有一行待转账（批次行进了 loaderData），状态是行级白名单
     // 字段之一
     expect(result.inTransfer).toBe(6_000);
+  });
+
+  it("返修费行（另派工人原单无 Assignment）：loader 补出该行、查库次数不变，memo（claimId、原 Worker id）不下发（#3446）", async () => {
+    const { loader, commitLogin } = await loadEarnings();
+    await seedWorkerRouteUsers(workerRouteState.repo!);
+    // worker-1 在这张单上没有 Assignment（#3446 的另派收款场景）：直接
+    // 落一条 Guarantee 出资的返修费账（memo 写法照 app/core/
+    // warranty-claim.ts confirmAssignedRepair，含 claimId 与原 Worker id）。
+    const job = await seedOpenJob(workerRouteState.repo!);
+    const claimId = "wc-secret-claim";
+    await workerRouteState.repo!.appendLedgerEntry({
+      at: new Date("2027-01-10T09:00:00Z"),
+      from: "GUARANTEE",
+      to: "PAYABLE:worker-1",
+      amount: 4_000,
+      jobId: job.id,
+      memo: `Repair fee payout for warranty claim ${claimId} to worker worker-2`,
+    });
+    const cookie = await commitLogin(new Request("http://x/"), "worker-1");
+
+    // 查库次数不变（AC 3，#1101 口径）：补行复用 loader 已查出的五份数据，
+    // 五个取数方法各仍只调 1 次（#3364 起 Assignment 走按工人的
+    // listAssignmentsForWorker，不再整表）。
+    const repo = workerRouteState.repo!;
+    const spies = (
+      [
+        "listAssignmentsForWorker",
+        "listLedgerEntries",
+        "listPayouts",
+        "listPayoutLinesForWorker",
+        "listJobs",
+      ] as const
+    ).map((method) => vi.spyOn(repo, method));
+
+    const result = (await loader(loaderArgs({ Cookie: cookie }))) as {
+      payable: number;
+      assignmentFunds: Array<{
+        jobId: string;
+        title: string;
+        amount: number;
+        breakdown: {
+          jobPrice: number;
+          variation: number;
+          callOutFee: number;
+          repairFee: number;
+          dispute: number;
+          other: number;
+        };
+        status: string;
+      }>;
+    };
+    for (const spy of spies) {
+      expect(spy).toHaveBeenCalledTimes(1);
+    }
+
+    // 先断言行存在且唯一（#1101）：金额与分项只有返修费，标题取 jobs。
+    expect(result.payable).toBe(4_000);
+    expect(result.assignmentFunds).toEqual([
+      {
+        jobId: job.id,
+        title: "Garden tidy-up",
+        amount: 4_000,
+        breakdown: { jobPrice: 0, variation: 0, callOutFee: 0, repairFee: 4_000, dispute: 0, other: 0 },
+        status: "payable",
+      },
+    ]);
+    // 再做否定断言：memo 只在服务端分类用，claimId、原 Worker id 都不下发。
+    const serialized = JSON.stringify(result);
+    expect(serialized).not.toContain("Repair fee payout");
+    expect(serialized).not.toContain(claimId);
+    expect(serialized).not.toContain("worker-2");
+  });
+
+  it("查库次数不随全表 Assignment 数增长：加 100 条别的工人的 Assignment 后整份 repo 调用相同；整表 listAssignments 一次都不出现，listAssignmentsForWorker 恰好 1 次（#3364）", async () => {
+    const { loader, commitLogin, marketplace } = await loadEarnings();
+    await seedWorkerRouteUsers(workerRouteState.repo!);
+    // 本人一张进行中的单（有托管账，「锁定中」有数）：两次 loader 之间
+    // 本人的数据不变，只加别人的行。
+    const open = await seedFundedJob(0);
+    await marketplace.grab("worker-1", open);
+    const cookie = await commitLogin(new Request("http://x/"), "worker-1");
+
+    // 写法照 worker.jobs.test.ts 的查库次数用例（#1101）：换上
+    // countingProxy 后每次跑 loader 之前清零，比较 100 条前后的整份
+    // repo 调用表。
+    const repoCounted = countingProxy(workerRouteState.repo!);
+    workerRouteState.repo = repoCounted.proxy;
+    const runLoader = async () => {
+      repoCounted.reset();
+      return (await loader(loaderArgs({ Cookie: cookie }))) as unknown as {
+        locked: number;
+      };
+    };
+
+    const withFew = await runLoader();
+    expect(withFew.locked).toBe(12_000);
+    const few = { ...repoCounted.calls };
+
+    // 100 条别的工人的 Assignment（worker-2 直接走仓库层 Grab，slot
+    // 错开时间窗）：页面数据与查库次数都不变。
+    for (const slot of Array.from({ length: 100 }, (_, i) => i + 1)) {
+      await seedClaimedAssignment(workerRouteState.repo!, slot);
+    }
+
+    const withMany = await runLoader();
+    expect(withMany.locked).toBe(12_000);
+    const many = { ...repoCounted.calls };
+
+    expect(many).toEqual(few);
+    // #3364：本页按工人读取——整表 listAssignments 0 次，
+    // listAssignmentsForWorker 恰好 1 次。
+    expect(few.listAssignments).toBeUndefined();
+    expect(few.listAssignmentsForWorker).toBe(1);
   });
 });

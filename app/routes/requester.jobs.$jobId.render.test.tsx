@@ -8,6 +8,7 @@ import { describe, expect, it } from "vitest";
 
 import RequesterLayout from "./requester";
 import RequesterJobDetailPage from "./requester.jobs.$jobId";
+import type { DistanceBand } from "../core/ports";
 import type { Lang } from "../i18n";
 import type { BadgeStatus } from "../ui/status-badge";
 import type { TimelineItem } from "../ui/timeline";
@@ -81,6 +82,10 @@ const DETAIL_BASE = {
   // checkedIn 时显示；预估金额（Call-out Fee / 退回）只在 grabbed /
   // checkedIn 下发，open 时确认块照旧用价格明细两行。
   canCancel: true,
+  // #3421 loader 新增：加价权限（个人单 / admin / 有 paymentLimitCents
+  // 键的 Member 是 true）。默认 true——现有改价用例都按有权限的人渲染；
+  // false 时改价表单保留，输入框下方多一行提示（用例自己覆盖）。
+  canIncreasePrice: true,
   // #2602 loader 新增：已判 No-show 的 grabbed 单走全额退款确认块
   //（Job 价格与 Service Fee 两行退回金额）；false 时确认块按 #784 的
   // Grab 后 / open 文案。
@@ -207,7 +212,7 @@ const DETAIL_BASE = {
   // app/core/job-view.ts 把它列为 restricted）。
   canHide: false,
   // #1874 loader 新增：付款回跳（URL 带 ?paid=1）且付款记录仍是 pending
-  // 时 true——轮询等 webhook 期间隐藏按钮、显示「正在确认付款」提示。
+  // 时 true——轮询等 webhook 期间隐藏按钮、显示「付款确认中」提示。
   awaitingPaymentConfirmation: false,
   // #2809 loader 新增：以 Organization 名义发布（publishedBy 有值）且
   // 状态 pendingPayment 时 true——平台对 Organization 绑定的付款方式
@@ -313,6 +318,9 @@ type RejectionView = {
 type WarrantyView = {
   endsOnText: string;
   canRaise: boolean;
+  /** Guarantee 已赔满（#3320）：canRaise false 时按它区分「额度用尽」
+   *  与「质保期已结束」两种文案。 */
+  guaranteeExhausted: boolean;
   claims: {
     id: string;
     descriptionText: string;
@@ -358,12 +366,14 @@ type SerializedGeoFixData = {
 };
 
 /** 定位核对行（#1901）过了 loader 序列化后的形状：只有状态与取整后的
- * 数字（同 loader 的 AcceptanceDistanceData，km 是「<1」或整公里）。 */
+ * 数字（同 loader 的 AcceptanceDistanceData，km 是「<1」或整公里）。
+ * purged（#3325 第 7 项，4/4）：定位已按保留期清理，只剩距离档。 */
 type DistanceRowData =
   | { kind: "exact"; meters: number; mismatch: boolean }
   | { kind: "estimate"; km: "<1" | number }
   | { kind: "noLocation" }
-  | { kind: "unknown" };
+  | { kind: "unknown" }
+  | { kind: "purged"; band: DistanceBand };
 
 /** 待验收（evidenceSubmitted）的验收数据：照片不带定位（#407 合并后的
  * Check-in 照片 2 张 + 完工照片 2 张）。#768 的 canReject 默认 true
@@ -375,6 +385,9 @@ const ACCEPTANCE = {
   // 定位核对行（#1901）：默认没有定位（照片水印显示「未提供定位」，
   // 距离行自己不渲染）；别的状态由用例覆写。
   checkInDistance: { kind: "noLocation" } as DistanceRowData,
+  // 距离档（#3325 第 7 项，4/4）：定位已清理时水印用；默认没有值
+  //（loader 没值时不放键，夹具 undefined 同效）。
+  checkInLocationBand: undefined as DistanceBand | undefined,
   evidencePhotoSrcs: ["/photos/evidence-1", "/photos/evidence-2"],
   // 照片自己的拍摄时间（#412）：键是照片 src、值是 ISO 字符串（同 loader
   // 的下发）。一部分照片有、一部分是旧数据没有（不放键）。
@@ -387,6 +400,7 @@ const ACCEPTANCE = {
   translatedNoteText: undefined as string | undefined,
   evidenceLocation: undefined as SerializedGeoFixData | undefined,
   evidenceDistance: { kind: "noLocation" } as DistanceRowData,
+  evidenceLocationBand: undefined as DistanceBand | undefined,
   payableCents: 12000,
   canReject: true,
   // #990：第几轮与页面加载时的打回条数（第一轮：first / 0；已经打回过
@@ -397,15 +411,18 @@ const ACCEPTANCE = {
 
 /** #2437 loader 下发的已验收只读完工凭证：照片两栏与完工说明的口径同
  * ACCEPTANCE（GeoFix 已串行化、拍摄时间键是照片 src），没有验收卡的
- * 距离行、Worker 应付与表单字段（ADR 0017：距离行不进只读块）。 */
+ * 距离行、Worker 应付与表单字段（ADR 0017：距离行不进只读块）。
+ * 距离档（#3325 第 7 项，4/4）可选：定位已清理时水印用。 */
 type CompletionEvidenceData = {
   beforePhotoSrcs: string[];
   checkInLocation: SerializedGeoFixData | undefined;
+  checkInLocationBand?: DistanceBand;
   evidencePhotoSrcs: string[];
   photoCapturedAt: Record<string, string>;
   noteText: string;
   translatedNoteText?: string;
   evidenceLocation: SerializedGeoFixData | undefined;
+  evidenceLocationBand?: DistanceBand;
 };
 
 /** 已验收（accepted）的只读凭证夹具：开工前 1 张（旧数据没有拍摄
@@ -588,6 +605,18 @@ function afterColumnOf(card: string, afterTitle: string): string {
   const start = card.indexOf(`>${afterTitle}</h3>`);
   expect(start, "完工栏没渲染").toBeGreaterThanOrEqual(0);
   return card.slice(start, card.indexOf("</section>", start));
+}
+
+/** 定位核对行（#1901）各自的完整文字：距离行是 text-sm
+ * text-muted-foreground 的 <p>，exact 的 Mismatch 徽章是嵌套 span
+ *（正则不跨子元素，带徽章的行不在结果里，需要时按整行子串断言）。
+ * 照片水印文字层的 class 是 absolute …，不会混进来。 */
+function distanceRowTexts(scope: string): string[] {
+  return [
+    ...scope.matchAll(
+      /<p class="text-sm text-muted-foreground">([^<]*)<\/p>/g,
+    ),
+  ].map((m) => m[1]!);
 }
 
 /** 价格卡（PriceBreakdown 所在的 Card）：按 Job 价格标签的那一行筛
@@ -1145,36 +1174,60 @@ describe("/requester/jobs/:jobId 渲染：待付款 / 支付失败的单金额�
 
   // #1874：付款回跳的等待期间（awaitingPaymentConfirmation）不显示
   // Pay now——付款可能已在推进，再点会建新的 PaymentIntent；换成
-  // 「正在确认付款」提示（info，role="status"，整页只有这一个）。
-  it("en 待付款、付款回跳等待中：「Confirming your payment」提示存在且唯一，没有 Pay now 按钮", () => {
+  // 「付款确认中」提示（info，role="status"，整页只有这一个）。
+  // #3406：状态签同换「Confirming payment」，不再停在「Awaiting payment」。
+  // #3423：合计行也换成「Total due (confirming payment)」，整页不再出现
+  // 「awaiting payment」（验收标准 1）。
+  it("en 待付款、付款回跳等待中：状态签、提示与合计行都是「Confirming payment」，没有 Pay now 按钮", () => {
     const html = renderDetail({
       ...PENDING,
       canPay: true,
       awaitingPaymentConfirmation: true,
     });
 
-    // 提示存在且唯一（#1101）：先断言 role="status" 的提示恰好一个、
-    // 标题正文各出现一次，再做按钮的否定断言。
+    // 状态签存在且唯一（#1101），按元素断言文字：不再是「Awaiting
+    // payment」。
+    const badge = badges(html);
+    expect(badge).toHaveLength(1);
+    expect(badgeText(badge[0]!)).toBe("Confirming payment");
+    // 提示存在且唯一：状态签与提示标题同文案，正好各一次（共 2），
+    // 再做按钮的否定断言。
     expect(html.match(/role="status"/g) ?? []).toHaveLength(1);
-    expect((html.match(/Confirming your payment/g) ?? []).length).toBe(1);
+    expect((html.match(/Confirming payment/g) ?? []).length).toBe(2);
     expect(html).toContain("updates automatically");
     expect(payLinks(html)).toHaveLength(0);
     expect(textsOf(html, "a")).not.toContain("Pay now");
+    // 合计行也换成「付款确认中」（#3423）：三行金额的标签依次是 Job
+    // 价格、Service Fee、合计；整页不出现「awaiting payment」。
+    const card = priceCard(html, "Job price");
+    expect(priceRows(card).map((row) => row[0])).toEqual([
+      "Job price",
+      "Service Fee",
+      "Total due (confirming payment)",
+    ]);
+    expect(html.toLowerCase()).not.toContain("awaiting payment");
   });
 
-  it("zh-CN 待付款、付款回跳等待中：提示是「正在确认付款」，没有「去付款」按钮", () => {
+  it("zh-CN 待付款、付款回跳等待中：状态签、提示与合计行都是「付款确认中」，没有「去付款」按钮", () => {
     const html = renderDetail(
       { ...PENDING, canPay: true, awaitingPaymentConfirmation: true },
       "zh-CN",
     );
 
+    const badge = badges(html);
+    expect(badge).toHaveLength(1);
+    expect(badgeText(badge[0]!)).toBe("付款确认中");
     expect(html.match(/role="status"/g) ?? []).toHaveLength(1);
-    expect((html.match(/正在确认付款/g) ?? []).length).toBe(1);
+    // 状态签、提示标题、合计行「合计（付款确认中）」各一次（共 3）。
+    expect((html.match(/付款确认中/g) ?? []).length).toBe(3);
     expect(html).toContain("无需手动刷新");
     expect(payLinks(html)).toHaveLength(0);
     expect(textsOf(html, "a")).not.toContain("去付款");
     // 英文文案不出现（字典按语言取，不串）。
     expect(textsOf(html, "a")).not.toContain("Pay now");
+    // 合计行换成「合计（付款确认中）」（#3423），整页不出现「待付款」。
+    expect((html.match(/合计（付款确认中）/g) ?? []).length).toBe(1);
+    expect(html).not.toContain("待付款");
   });
 
   // #2809：以 Organization 名义发布（publishedBy 有值）的待付款单，平台
@@ -1248,7 +1301,7 @@ describe("/requester/jobs/:jobId 渲染：待付款 / 支付失败的单金额�
     const html = renderDetail({ ...PENDING, canPay: true });
 
     expect(html.match(/role="status"/g) ?? []).toHaveLength(0);
-    expect(html).not.toContain("Confirming your payment");
+    expect(html).not.toContain("Confirming payment");
     expect(payLinks(html)).toHaveLength(1);
   });
 
@@ -1758,9 +1811,70 @@ describe("/requester/jobs/:jobId 渲染：验收区（#239，en）", () => {
     expect(watermarkTexts(html)["/photos/before-1"]).toBe(
       "Location not provided",
     );
+    // 从未提供定位的距离行按元素断言：一条都没有（#1101）。
+    expect(distanceRowTexts(card)).toEqual([]);
     expect(card).not.toMatch(/ k?m away</);
     expect(card).not.toContain("(estimated by suburb)");
     expect(card).not.toContain("Location Mismatch");
+  });
+
+  // 定位已按保留期清理（#3325 第 7 项，4/4）：坐标删了、距离档还在。
+  // 水印与距离行显示同一段档位文案；unavailable 没有档位、共用纯清理
+  // 文案；从未提供定位的栏不受影响。
+  it("定位已清理且有距离档（#3325）：两栏的水印与距离行各显示同一档位文案", () => {
+    const html = renderDetail({
+      ...PENDING,
+      acceptance: {
+        ...ACCEPTANCE,
+        checkInDistance: { kind: "purged", band: "within500m" },
+        checkInLocationBand: "within500m",
+        evidenceDistance: { kind: "purged", band: "beyond2km" },
+        evidenceLocationBand: "beyond2km",
+      },
+    });
+    const card = acceptanceCardOf(html, "Review and accept");
+
+    // 水印：before-1 是旧数据没有拍摄时间，只显示档位文案；evidence-1
+    // 带拍摄时间，前缀「拍摄时间 · 」。
+    const texts = watermarkTexts(html);
+    expect(texts["/photos/before-1"]).toBe(
+      "Within 500 m (location purged per retention policy)",
+    );
+    expect(texts["/photos/evidence-1"]).toBe(
+      "9 Dec 2026, 9:45 pm · Over 2 km (location purged per retention policy)",
+    );
+    // 距离行恰好两条，文案与各自水印同一段档位文案。
+    expect(distanceRowTexts(card)).toEqual([
+      "Within 500 m (location purged per retention policy)",
+      "Over 2 km (location purged per retention policy)",
+    ]);
+  });
+
+  it("定位已清理、档位 unavailable（#3325）：水印与距离行显示「Location purged per retention policy」，从未提供的栏仍是「未提供定位」且不渲染距离行", () => {
+    const html = renderDetail({
+      ...PENDING,
+      acceptance: {
+        ...ACCEPTANCE,
+        checkInDistance: { kind: "purged", band: "unavailable" },
+        checkInLocationBand: "unavailable",
+        evidenceDistance: { kind: "noLocation" },
+        evidenceLocationBand: undefined,
+      },
+    });
+    const card = acceptanceCardOf(html, "Review and accept");
+
+    // 签到栏（已清理、unavailable）：水印与距离行都是纯清理文案。
+    expect(watermarkTexts(html)["/photos/before-1"]).toBe(
+      "Location purged per retention policy",
+    );
+    expect(distanceRowTexts(card)).toEqual([
+      "Location purged per retention policy",
+    ]);
+    // 完工栏（从未提供定位）：水印仍是「未提供定位」（evidence-1 带拍摄
+    // 时间），距离行不渲染（上面 toEqual 已锁整卡只有一条）。
+    expect(watermarkTexts(html)["/photos/evidence-1"]).toBe(
+      "9 Dec 2026, 9:45 pm · Location not provided",
+    );
   });
 
   it("已验收（acceptance: null）：验收区与「确认验收」按钮都不渲染", () => {
@@ -1997,6 +2111,47 @@ describe("/requester/jobs/:jobId 渲染：已验收的只读完工凭证（#2437
     expect(acceptanceCards).toHaveLength(1);
     expect(completionEvidenceCardsOf(html, "Completion evidence")).toEqual([]);
   });
+
+  // 定位已按保留期清理（#3325 第 7 项，4/4）：只读块的照片水印显示
+  // 距离档，块里仍然没有距离行（ADR 0017：距离行不进只读块）。
+  it("已验收、定位已清理：水印显示距离档，块里没有距离行（#3325）", () => {
+    const html = renderDetail({
+      ...ACCEPTED,
+      completionEvidence: {
+        ...COMPLETION_EVIDENCE,
+        checkInLocationBand: "within500m",
+        evidenceLocationBand: "500mTo2km",
+      },
+    });
+    const blocks = completionEvidenceCardsOf(html, "Completion evidence");
+    expect(blocks).toHaveLength(1);
+
+    // 水印：before-1 旧数据没有拍摄时间，只显示档位文案；evidence-1 带
+    // 拍摄时间，前缀「拍摄时间 · 」。完工照片是 500 米–2 公里档。
+    const texts = watermarkTexts(html);
+    expect(texts["/photos/before-1"]).toBe(
+      "Within 500 m (location purged per retention policy)",
+    );
+    expect(texts["/photos/evidence-1"]).toBe(
+      "9 Dec 2026, 9:45 pm · 500 m–2 km (location purged per retention policy)",
+    );
+    // 只读块不下发距离行：块内一条 text-sm text-muted-foreground 的
+    // 距离行都没有（ADR 0017，按元素断言）。
+    expect(distanceRowTexts(blocks[0]!)).toEqual([]);
+  });
+
+  it("已验收、从未提供定位：水印仍是「未提供定位」，没有距离行也没有清理文案（#3325）", () => {
+    const html = renderDetail(ACCEPTED);
+
+    expect(completionEvidenceCardsOf(html, "Completion evidence")).toHaveLength(
+      1,
+    );
+    expect(watermarkTexts(html)["/photos/before-1"]).toBe(
+      "Location not provided",
+    );
+    expect(html).not.toContain("Location purged per retention policy");
+    expect(html).not.toContain("location purged per retention policy");
+  });
 });
 
 describe("/requester/jobs/:jobId 渲染：已验收的只读完工凭证（#2437，zh-CN）", () => {
@@ -2179,6 +2334,37 @@ describe("/requester/jobs/:jobId 渲染：验收区（#239，zh-CN）", () => {
       "/photos/evidence-1": "2026年12月9日 21:45 · 未提供定位",
       "/photos/evidence-2": "2026年12月9日 21:45 · 未提供定位",
     });
+  });
+
+  // 定位已按保留期清理（#3325 第 7 项，4/4）：中文档位文案与水印、
+  // 距离行同源。
+  it("定位已清理且有距离档（#3325）：水印与距离行显示「500 米内（定位已按保留期清理）」这类中文文案", () => {
+    const html = renderDetail(
+      {
+        ...PENDING_ZH,
+        acceptance: {
+          ...ACCEPTANCE,
+          checkInDistance: { kind: "purged", band: "within500m" },
+          checkInLocationBand: "within500m",
+          evidenceDistance: { kind: "purged", band: "unavailable" },
+          evidenceLocationBand: "unavailable",
+        },
+      },
+      "zh-CN",
+    );
+    const card = acceptanceCardOf(html, "对比照片并验收");
+
+    // 水印：before-1 无拍摄时间只显示档位文案，evidence-1 带拍摄时间。
+    const texts = watermarkTexts(html);
+    expect(texts["/photos/before-1"]).toBe("500 米内（定位已按保留期清理）");
+    expect(texts["/photos/evidence-1"]).toBe(
+      "2026年12月9日 21:45 · 定位已按保留期清理",
+    );
+    // 距离行恰好两条，档位与纯清理文案各一条。
+    expect(distanceRowTexts(card)).toEqual([
+      "500 米内（定位已按保留期清理）",
+      "定位已按保留期清理",
+    ]);
   });
 
   // 定位核对行（#1901）：中文文案与「定位偏离」标记（译名表 terms.ts）。
@@ -2596,6 +2782,57 @@ describe("/requester/jobs/:jobId 渲染：改价 / 取消（#394，en）", () =>
     expect(expectedPriceInput).not.toBeNull();
     expect(expectedPriceInput?.[0]).toContain('type="hidden"');
     expect(expectedPriceInput?.[0]).toContain('value="12000"');
+  });
+
+  // #3421：无付款权限的企业 Member（canIncreasePrice false）改价表单
+  // 保留（降价照常），输入框下方常驻一行权限提示。提示按 <p> 元素
+  // 断言且只出现一次（#1101）。
+  it("无付款权限的 Member（canIncreasePrice false）：改价表单仍在，权限提示只出现一次", () => {
+    const html = renderDetail({ ...DETAIL, canIncreasePrice: false });
+
+    // 前提：改价卡与价格输入框存在且唯一（表单没被藏掉），取消入口
+    // 也照常在（#3421：降价与取消不受影响）。
+    expect(html).toContain("Change price or cancel");
+    expect(html.match(/name="price" value="120.00"/g)).toHaveLength(1);
+    expect(textsOf(html, "button")).toContain("Cancel job");
+    expect(textsOf(html, "p")).toContain(
+      "Raising the price needs to be done by a member with permission to pay",
+    );
+    expect(
+      textsOf(html, "p").filter(
+        (text) =>
+          text ===
+          "Raising the price needs to be done by a member with permission to pay",
+      ),
+    ).toHaveLength(1);
+  });
+
+  it("有付款权限（canIncreasePrice true）：没有权限提示", () => {
+    const html = renderDetail(DETAIL);
+
+    // 前提：改价卡与价格输入框存在且唯一，再断言没有提示。
+    expect(html).toContain("Change price or cancel");
+    expect(html.match(/name="price" value="120.00"/g)).toHaveLength(1);
+    expect(textsOf(html, "p")).not.toContain(
+      "Raising the price needs to be done by a member with permission to pay",
+    );
+  });
+
+  it("无付款权限的 Member 加价被拒（paymentNotAuthorized 回显，输入未变）：错误回显，提交按钮禁用", () => {
+    const html = renderDetail(
+      { ...DETAIL, canIncreasePrice: false },
+      "en",
+      { fieldErrors: { price: "paymentNotAuthorized" }, priceValue: "120.00" },
+    );
+
+    expect(html).toContain(
+      "permission to use the Organization&#x27;s payment method to raise the price.",
+    );
+    // 加价被拒时提交按钮禁用（#3421 验收标准）；降价改掉输入后回显与
+    // 禁用一起消失，表单本身照常可用。
+    const submit = html.match(/<button[^>]*>Update price<\/button>/);
+    expect(submit).not.toBeNull();
+    expect(submit?.[0]).toContain("disabled");
   });
 
   it("grabbed：只有取消入口、没有改价表单；确认块是 Check-in 前文案（退还 + Service Fee 不退，#784）", () => {
@@ -3665,6 +3902,16 @@ describe("/requester/jobs/:jobId 渲染：改价 / 取消（#394，zh-CN）", ()
     expect(html).toContain("取消工单");
   });
 
+  // #3421：无付款权限的 Member（canIncreasePrice false）的中文提示，
+  // 按元素断言且只出现一次（#1101）。
+  it("无付款权限的 Member（canIncreasePrice false）：权限提示「加价需要由有付款权限的成员操作」只出现一次", () => {
+    const html = renderDetail({ ...DETAIL, canIncreasePrice: false }, "zh-CN");
+
+    expect(
+      textsOf(html, "p").filter((text) => text === "加价需要由有付款权限的成员操作"),
+    ).toHaveLength(1);
+  });
+
   it("checkedIn：只有取消入口；确认块三行金额的中文文案（#784）", () => {
     const html = renderDetail(
       {
@@ -4077,7 +4324,7 @@ describe("/requester/jobs/:jobId 渲染：待补付（#2124，en）", () => {
     );
   });
 
-  it("409 提示在待补付区块之外：这笔已转 applied（pendingTopUp null）时提示仍可见（#2353）", () => {
+  it("409 提示在价格卡内、待补付区块下方：这笔已转 applied（pendingTopUp null）时提示仍可见（#2353）", () => {
     const html = renderDetail(
       { ...DETAIL, jobPriceCents: 13000 },
       "en",
@@ -4090,13 +4337,17 @@ describe("/requester/jobs/:jobId 渲染：待补付（#2124，en）", () => {
       priceRows(card).filter(([label]) => label === "Top-up pending"),
     ).toHaveLength(0);
     expect(textsOf(html, "button")).not.toContain("Abandon top-up");
-    // 提示仍然可见。
+    // 提示仍然可见：整页只有这一条，且在价格卡片段里（价格卡内、
+    // 待补付区块下方——区块不渲染时提示仍在卡内，#3320 对齐规格描述）。
     expect(alertTexts(html)).toEqual([
+      "This top-up has already been paid, so it can no longer be abandoned",
+    ]);
+    expect(alertTexts(card)).toEqual([
       "This top-up has already been paid, so it can no longer be abandoned",
     ]);
   });
 
-  it("409 abandonFirst 提示在待补付区块之外：pendingTopUp null 时提示仍可见（#2353）", () => {
+  it("409 abandonFirst 提示在价格卡内、待补付区块下方：pendingTopUp null 时提示仍可见（#2353）", () => {
     const html = renderDetail(
       { ...DETAIL, jobPriceCents: 13000 },
       "en",
@@ -4109,8 +4360,12 @@ describe("/requester/jobs/:jobId 渲染：待补付（#2124，en）", () => {
       priceRows(card).filter(([label]) => label === "Top-up pending"),
     ).toHaveLength(0);
     expect(textsOf(html, "button")).not.toContain("Abandon top-up");
-    // 提示仍然可见。
+    // 提示仍然可见：整页只有这一条，且在价格卡片段里（价格卡内、
+    // 待补付区块下方——区块不渲染时提示仍在卡内，#3320 对齐规格描述）。
     expect(alertTexts(html)).toEqual([
+      "There is a stale top-up pending; abandon it before changing the price again",
+    ]);
+    expect(alertTexts(card)).toEqual([
       "There is a stale top-up pending; abandon it before changing the price again",
     ]);
   });
@@ -7577,6 +7832,7 @@ const WARRANTY_ENDS_ON = "9 Feb 2027";
 const WARRANTY_IN_PERIOD: WarrantyView = {
   endsOnText: WARRANTY_ENDS_ON,
   canRaise: true,
+  guaranteeExhausted: false,
   claims: [],
 };
 const RAISED_AT = "10 Jan 2027, 8:00 am";
@@ -7584,6 +7840,7 @@ const CLAIM_TEXT = "Tap in the kitchen is still dripping";
 const RAISED_CLAIM: WarrantyView = {
   endsOnText: WARRANTY_ENDS_ON,
   canRaise: false,
+  guaranteeExhausted: false,
   claims: [
     {
       id: "claim-1",
@@ -7616,6 +7873,7 @@ const CLOSED_CLAIM: WarrantyView["claims"][number] = {
 const CLAIM_HISTORY: WarrantyView = {
   endsOnText: WARRANTY_ENDS_ON,
   canRaise: false,
+  guaranteeExhausted: false,
   claims: [RAISED_CLAIM.claims[0]!, CLOSED_CLAIM],
 };
 
@@ -8180,6 +8438,67 @@ describe("/requester/jobs/:jobId 渲染：质保卡（#1542，en）", () => {
     expect(paragraphsStartingWith(cards[0]!, "Requested on ")).toHaveLength(1);
     expect(textsOf(cards[0]!, "p")).not.toContain(
       "The warranty period has ended.",
+    );
+  });
+
+  // Guarantee 额度用尽（#3320）：仍在质保期内但额度已赔满，发起表单
+  // 换成说明原因的文案（testid 只标这一种），「已结束」不出现。
+  it("guaranteeExhausted true 且 canRaise false（#3320）：没有发起表单，出现额度用尽文案与 testid，不出「已结束」", () => {
+    const html = renderDetail({
+      ...DETAIL,
+      status: "accepted" as BadgeStatus,
+      warranty: {
+        ...WARRANTY_IN_PERIOD,
+        canRaise: false,
+        guaranteeExhausted: true,
+        claims: [],
+      },
+    });
+
+    // 卡唯一（否定断言的前提），表单不出现。
+    const cards = warrantyCards(html, "Warranty");
+    expect(cards).toHaveLength(1);
+    expect(hasClaimForm(html)).toBe(false);
+    // 额度用尽的文案按 testid 定位、整句相等（#1101：按元素断言；撇号
+    // 在 HTML 里被转义，还原后再比，写法同 alertTexts）。
+    expect(
+      (html.match(/data-testid="requester-warranty-guarantee-exhausted"/g) ?? [])
+        .length,
+    ).toBe(1);
+    const notes = textsOf(cards[0]!, "p").map((text) =>
+      text.replaceAll("&#x27;", "'"),
+    );
+    expect(notes).toContain(
+      "This job's Guarantee allowance is used up, so no new Warranty Claim can be requested.",
+    );
+    expect(notes).not.toContain("The warranty period has ended.");
+  });
+
+  // 对照（#3320）：canRaise false 但额度没用完（质保期已过）仍是原文案，
+  // testid 不出现——锁住 testid 只标额度用尽这一种。
+  it("canRaise false 且 guaranteeExhausted false：仍是「已结束」文案，额度用尽 testid 不出现", () => {
+    const html = renderDetail({
+      ...DETAIL,
+      status: "accepted" as BadgeStatus,
+      warranty: {
+        ...WARRANTY_IN_PERIOD,
+        canRaise: false,
+        guaranteeExhausted: false,
+        claims: [],
+      },
+    });
+
+    const cards = warrantyCards(html, "Warranty");
+    expect(cards).toHaveLength(1);
+    expect(hasClaimForm(html)).toBe(false);
+    expect(textsOf(cards[0]!, "p")).toContain(
+      "The warranty period has ended.",
+    );
+    expect(
+      html.match(/data-testid="requester-warranty-guarantee-exhausted"/g),
+    ).toBeNull();
+    expect(textsOf(cards[0]!, "p")).not.toContain(
+      "Guarantee allowance is used up",
     );
   });
 

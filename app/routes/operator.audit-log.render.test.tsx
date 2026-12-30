@@ -665,3 +665,30 @@ describe("/operator/audit-log 列表页：长 id 列不折行、显缩短 id（#
     expect(html).not.toContain(`${LONG} (${LONG})`);
   });
 });
+
+describe("/operator/audit-log 列表页：动作列单行、title 全文（#3383）", () => {
+  it("表头单行（nowrap 的 span），单元格 block + truncate + nowrap，完整文案只在 title", () => {
+    const html = renderPage({
+      lang: "en",
+      rows: [{ ...SYSTEM_ROW, actionLabel: "Identity verification rejected" }],
+      page: 1,
+      total: 1,
+      pageSize: 50,
+      ...BASE,
+    });
+
+    const thInners = [...html.matchAll(/<th\b[^>]*>([\s\S]*?)<\/th>/g)].map(
+      (match) => match[1],
+    );
+    // 表头照范围列的写法：nowrap 的 span，文案没变。
+    expect(thInners[2]).toBe('<span class="whitespace-nowrap">Action</span>');
+    const tdInners = [...html.matchAll(/<td\b[^>]*>([\s\S]*?)<\/td>/g)].map(
+      (match) => match[1],
+    );
+    // 单元格按元素全等断言：过长时截断（truncate），完整文案只在
+    // title 属性上，可见文本不变。
+    expect(tdInners[2]).toBe(
+      '<span class="block max-w-[240px] truncate whitespace-nowrap" title="Identity verification rejected">Identity verification rejected</span>',
+    );
+  });
+});

@@ -12,8 +12,12 @@ import type {
   GuaranteeOfflineTransfer,
 } from "../core/ports/ledger";
 import type { WorkerPayoutLine } from "../core/ports/payout";
-import { refundLineDisplay } from "../requester/refund-status";
 import {
+  refundLineDisplay,
+  settledPartsCentsByEntry,
+} from "../requester/refund-status";
+import {
+  jobLedgerRowIsTopUp,
   jobLedgerRows,
   ledgerAccountKind,
   jobLedgerTypeKey,
@@ -147,6 +151,8 @@ describe("jobLedgerRows：全链路（收款 → Variation → 验收 → Payout
       collectedCents: 12_000,
       refundedCents: 0,
       refundFailedCents: 0,
+      refundShortfallCents: 0,
+      refundProcessingCents: 0,
       paidToWorkerCents: 0,
       serviceFeeCents: 0,
       paymentFeeCents: 0,
@@ -256,8 +262,13 @@ describe("jobLedgerRows：Check-in 后取消（Refund + Call-out）", () => {
 
     // 收款 = Secured Amount 14400 + Service Fee 2400（发单方实付）。
     expect(totals.collectedCents).toBe(16800);
-    expect(totals.refundedCents).toBe(11400);
+    // 退款没有网关记录：一分未退，全额进待派发（#3427 起不再计入已退）。
+    expect(totals.refundedCents).toBe(0);
+    expect(totals.refundProcessingCents).toBe(11400);
+    expect(totals.refundShortfallCents).toBe(0);
+    expect(totals.refundFailedCents).toBe(0);
     expect(totals.paidToWorkerCents).toBe(3000);
+    // 服务费净额：进账 2400，本组没有服务费退款。
     expect(totals.serviceFeeCents).toBe(2400);
   });
 
@@ -287,7 +298,14 @@ describe("jobLedgerRows：Check-in 后取消（Refund + Call-out）", () => {
       state: "awaitingDispatch",
       processingCents: 2400,
     });
-    expect(totals.refundedCents).toBe(13800);
+    // 退款行（#3427）：类型键 refund、refundOf 按来源账户是 serviceFee。
+    expect(feeRefund.typeKey).toBe("refund");
+    expect(feeRefund.refundOf).toBe("serviceFee");
+    // 退款一分未退：全额进待派发（#3427 起不计入已退）。
+    expect(totals.refundedCents).toBe(0);
+    expect(totals.refundProcessingCents).toBe(11400 + 2400);
+    // 服务费净额（#3427）：进账 2400 − 退回 2400 = 0。
+    expect(totals.serviceFeeCents).toBe(0);
   });
 
   it("新格式 Guarantee 赔付分录算退款合计、带网关状态（#3037）", () => {
@@ -312,12 +330,20 @@ describe("jobLedgerRows：Check-in 后取消（Refund + Call-out）", () => {
     );
 
     // 派发器已纳入：与其它退款分录同口径，显示待派发
-    const guaranteeRefund = rows.find((row) => row.id === "c-guarantee-refund")!;
+    const guaranteeRefund = rows.find(
+      (row) => row.id === "c-guarantee-refund",
+    )!;
     expect(guaranteeRefund.refund).toMatchObject({
       state: "awaitingDispatch",
       processingCents: 2000,
     });
-    expect(totals.refundedCents).toBe(13400);
+    // Guarantee 赔付不属于三种退款项（#3427）：refundOf 为 null，类型键
+    // 维持 warrantyGuarantee、不加 Refund 备注。
+    expect(guaranteeRefund.refundOf).toBeNull();
+    expect(guaranteeRefund.typeKey).toBe("warrantyGuarantee");
+    // 退款一分未退：全额进待派发（#3427 起不计入已退）。
+    expect(totals.refundedCents).toBe(0);
+    expect(totals.refundProcessingCents).toBe(11400 + 2000);
   });
 
   it("带 by operator 的旧格式 Guarantee 赔付分录不派发：不算退款合计、不带网关状态（#3037 存量截止）", () => {
@@ -344,7 +370,8 @@ describe("jobLedgerRows：Check-in 后取消（Refund + Call-out）", () => {
     // 存量截止：永远不会派发，显示「待派发」会误导，不算已退会虚报
     const legacy = rows.find((row) => row.id === "c-guarantee-legacy")!;
     expect(legacy.refund).toBeNull();
-    expect(totals.refundedCents).toBe(11400);
+    expect(totals.refundedCents).toBe(0);
+    expect(totals.refundProcessingCents).toBe(11400);
   });
 });
 
@@ -485,7 +512,7 @@ describe("jobLedgerRows：支付手续费（PAYMENT_FEE，#2995）", () => {
     expect(totals.collectedCents).toBe(12000);
   });
 
-  it("Grab 前取消：Refund Payment Fee 是 paymentFee 类型的退款行（不是 refund/other），带网关状态、进退款合计", () => {
+  it("Grab 前取消：Refund Payment Fee 归入统一的 refund 类型、refundOf 是 paymentFee（#3427），带网关状态、待派发单列", () => {
     const entries = [
       ...paidEntries(),
       entry({
@@ -507,7 +534,8 @@ describe("jobLedgerRows：支付手续费（PAYMENT_FEE，#2995）", () => {
     );
 
     const refundRow = rows.find((row) => row.id === "p-refund-payfee")!;
-    expect(refundRow.typeKey).toBe("paymentFee");
+    expect(refundRow.typeKey).toBe("refund");
+    expect(refundRow.refundOf).toBe("paymentFee");
     expect(refundRow.rawMemo).toBeNull();
     // 资金方向 PAYMENT_FEE → REQUESTER，读作「支付手续费的退款」。
     expect(refundRow.fromKind).toBe("paymentFee");
@@ -521,13 +549,15 @@ describe("jobLedgerRows：支付手续费（PAYMENT_FEE，#2995）", () => {
       failedCents: 0,
       offlineTransferCents: 0,
     });
-    // 退款合计包含这一笔；支付手续费合计仍按进账算（457），收款合计不变。
-    expect(totals.refundedCents).toBe(457);
-    expect(totals.paymentFeeCents).toBe(457);
+    // 退款一分未退：全额进待派发、不进已退（#3427）；支付手续费净额
+    // = 进账 457 − 退回 457 = 0，收款合计不变。
+    expect(totals.refundedCents).toBe(0);
+    expect(totals.refundProcessingCents).toBe(457);
+    expect(totals.paymentFeeCents).toBe(0);
     expect(totals.collectedCents).toBe(15157);
   });
 
-  it("开始前放弃：Refund Variation Payment Fee (Abandonment) 也是 paymentFee 类型的退款行（#3048），进退款合计、不被 Refund 前缀吃掉", () => {
+  it("开始前放弃：Refund Variation Payment Fee (Abandonment) 也归入统一的 refund 类型、refundOf 是 paymentFee（#3048、#3427），不被 Refund 前缀之外的分支吃掉", () => {
     const entries = [
       ...paidEntries(),
       entry({
@@ -549,7 +579,8 @@ describe("jobLedgerRows：支付手续费（PAYMENT_FEE，#2995）", () => {
     );
 
     const refundRow = rows.find((row) => row.id === "p-refund-var-payfee")!;
-    expect(refundRow.typeKey).toBe("paymentFee");
+    expect(refundRow.typeKey).toBe("refund");
+    expect(refundRow.refundOf).toBe("paymentFee");
     expect(refundRow.rawMemo).toBeNull();
     // 资金方向 PAYMENT_FEE → REQUESTER，读作「支付手续费的退款」。
     expect(refundRow.fromKind).toBe("paymentFee");
@@ -563,10 +594,213 @@ describe("jobLedgerRows：支付手续费（PAYMENT_FEE，#2995）", () => {
       failedCents: 0,
       offlineTransferCents: 0,
     });
-    // 退款合计包含这一笔（paidEntries 基线为 0）；支付手续费合计仍按
-    // 进账算（457），不因退款行重复计入。
-    expect(totals.refundedCents).toBe(101);
-    expect(totals.paymentFeeCents).toBe(457);
+    // 退款一分未退：全额进待派发（paidEntries 基线已退为 0）；支付手续
+    // 费净额 = 457 − 101 = 356（#3427 按分录金额扣，不看网关进度）。
+    expect(totals.refundedCents).toBe(0);
+    expect(totals.refundProcessingCents).toBe(101);
+    expect(totals.paymentFeeCents).toBe(356);
+  });
+});
+
+describe("jobLedgerRows / jobLedgerRowIsTopUp：价格补付行判定（#3499）", () => {
+  // 价格 Top-up 到账生效（confirmTopUp）写下与首付 memo 完全相同的
+  // 三笔收款分录，at = 生效时刻 appliedAt（与 Top-up 的 updatedAt 同一次
+  // clock.now()，ports/job.ts 保证毫秒相等）。集合照 loader 的过滤口径
+  //（kind = price_change 且 applied）给出。
+  const appliedAt = new Date("2027-01-02T00:00:00Z");
+  const TOP_UP_AT_MS = new Set([appliedAt.getTime()]);
+
+  function firstPaymentEntries(): LedgerEntry[] {
+    return [
+      entry({ id: "f-secure", amount: 12000 }),
+      entry({ id: "f-fee", memo: "Service Fee", to: "FEE", amount: 600 }),
+      entry({
+        id: "f-payfee",
+        memo: "Payment Fee",
+        to: "PAYMENT_FEE",
+        amount: 370,
+      }),
+    ];
+  }
+
+  function topUpEntries(): LedgerEntry[] {
+    return [
+      entry({ id: "u-secure", at: appliedAt, amount: 2000 }),
+      entry({
+        id: "u-fee",
+        at: appliedAt,
+        memo: "Service Fee",
+        to: "FEE",
+        amount: 100,
+      }),
+      entry({
+        id: "u-payfee",
+        at: appliedAt,
+        memo: "Payment Fee",
+        to: "PAYMENT_FEE",
+        amount: 87,
+      }),
+    ];
+  }
+
+  it("价格 Top-up 单：首付三行 topUp=false，补付三行 topUp=true", () => {
+    const { rows } = jobLedgerRows(
+      JOB,
+      [...firstPaymentEntries(), ...topUpEntries()],
+      NO_OUTCOMES,
+      [],
+      new Set(),
+      TOP_UP_AT_MS,
+    );
+
+    expect(rows.map((row) => row.id)).toEqual([
+      "f-secure",
+      "f-fee",
+      "f-payfee",
+      "u-secure",
+      "u-fee",
+      "u-payfee",
+    ]);
+    expect(rows.map((row) => row.topUp)).toEqual([
+      false,
+      false,
+      false,
+      true,
+      true,
+      true,
+    ]);
+  });
+
+  it("两次价格 Top-up：各自三行都标补付，首付不标；合计与不传集合时完全相同", () => {
+    const secondAt = new Date("2027-01-03T00:00:00Z");
+    const second = topUpEntries().map((e) => ({
+      ...e,
+      id: `${e.id}-2`,
+      at: secondAt,
+    }));
+    const all = [...firstPaymentEntries(), ...topUpEntries(), ...second];
+    const labelled = jobLedgerRows(
+      JOB,
+      all,
+      NO_OUTCOMES,
+      [],
+      new Set(),
+      new Set([appliedAt.getTime(), secondAt.getTime()]),
+    );
+    const plain = jobLedgerRows(JOB, all, NO_OUTCOMES, [], new Set());
+
+    expect(labelled.rows.map((row) => row.topUp)).toEqual([
+      false,
+      false,
+      false,
+      true,
+      true,
+      true,
+      true,
+      true,
+      true,
+    ]);
+    expect(labelled.totals).toEqual(plain.totals);
+    expect(labelled.rows.map((row) => ({ ...row, topUp: false }))).toEqual(
+      plain.rows,
+    );
+  });
+
+  it("时刻集合不含分录 at（时间戳不匹配）：补付分录也是 false", () => {
+    const { rows } = jobLedgerRows(
+      JOB,
+      topUpEntries(),
+      NO_OUTCOMES,
+      [],
+      new Set(),
+      new Set(),
+    );
+
+    expect(rows.map((row) => row.topUp)).toEqual([false, false, false]);
+  });
+
+  it("Top-up 非 applied 或 kind=variation（时刻被 loader 过滤掉，集合对不上）：false", () => {
+    // 与上面同一批补付分录，但集合里只有别的时刻——loader 只把
+    // price_change 且 applied 的 updatedAt 收进集合，pending / void /
+    // refunded 与 variation Top-up 的时刻都不收，这里按集合为空验证。
+    const wrongAt = new Date("2027-01-03T00:00:00Z");
+    const { rows } = jobLedgerRows(
+      JOB,
+      topUpEntries(),
+      NO_OUTCOMES,
+      [],
+      new Set(),
+      new Set([wrongAt.getTime()]),
+    );
+
+    expect(rows.map((row) => row.topUp)).toEqual([false, false, false]);
+  });
+
+  it("非 REQUESTER 来源的分录（EXTERNAL → SECURED）即使 at 在集合里也是 false", () => {
+    const external = entry({
+      id: "x-secure",
+      at: appliedAt,
+      from: "EXTERNAL",
+      to: `SECURED:${JOB}`,
+      amount: 5000,
+      memo: "Adjustment",
+    });
+    const { rows } = jobLedgerRows(
+      JOB,
+      [external],
+      NO_OUTCOMES,
+      [],
+      new Set(),
+      TOP_UP_AT_MS,
+    );
+
+    expect(rows).toHaveLength(1);
+    expect(rows[0]!.topUp).toBe(false);
+  });
+
+  it("非首付三件类型（Variation 分录、生产不写的 Top-up 前缀 memo）即使 at 在集合里也是 false", () => {
+    const rows = [
+      entry({
+        id: "v-amount",
+        at: appliedAt,
+        memo: "Variation",
+        amount: 3000,
+      }),
+      entry({
+        id: "v-topup-memo",
+        at: appliedAt,
+        memo: "Top-up for price change",
+        amount: 3000,
+      }),
+    ];
+    const { rows: mapped } = jobLedgerRows(
+      JOB,
+      rows,
+      NO_OUTCOMES,
+      [],
+      new Set(),
+      TOP_UP_AT_MS,
+    );
+
+    expect(mapped.map((row) => row.topUp)).toEqual([false, false]);
+  });
+
+  it("jobLedgerRowIsTopUp 直测：三个条件缺一不可", () => {
+    const secured = topUpEntries()[0]!;
+    expect(jobLedgerRowIsTopUp(secured, "securedAmount", TOP_UP_AT_MS)).toBe(
+      true,
+    );
+    expect(jobLedgerRowIsTopUp(secured, "securedAmount", new Set())).toBe(
+      false,
+    );
+    expect(jobLedgerRowIsTopUp(secured, "other", TOP_UP_AT_MS)).toBe(false);
+    expect(
+      jobLedgerRowIsTopUp(
+        { ...secured, from: "EXTERNAL" },
+        "securedAmount",
+        TOP_UP_AT_MS,
+      ),
+    ).toBe(false);
   });
 });
 
@@ -705,7 +939,12 @@ describe("jobLedgerRows：网关退款状态", () => {
     const { rows } = jobLedgerRows(
       JOB,
       [REFUND_ENTRY],
-      { refunds: [refund], shortfalls: [shortfall], parts: [], offlineTransfers: [] },
+      {
+        refunds: [refund],
+        shortfalls: [shortfall],
+        parts: [],
+        offlineTransfers: [],
+      },
       [],
       new Set(),
     );
@@ -945,7 +1184,9 @@ describe("jobLedgerRows：网关退款状态", () => {
     });
   });
 
-  it("拆分路径一成一 pending：pending 照旧计入已退口径，不显示退款失败", () => {
+  // #3498：pending / requires_action 的分笔还没退到账，不再计入已退
+  // （旧口径只剔 failed / canceled），金额由 refundLineDisplay 落到待派发。
+  it("拆分路径一成一 pending：pending 不计入已退，进待派发；四段之和等于分录金额（#3498）", () => {
     const parts: GatewayRefundPartRecord[] = [
       {
         ledgerEntryId: "r-entry",
@@ -975,13 +1216,161 @@ describe("jobLedgerRows：网关退款状态", () => {
     );
 
     expect(rows[0]!.refund).toEqual({
-      state: "refunded",
-      refundedCents: 12000,
-      processingCents: 0,
+      state: "awaitingDispatch",
+      refundedCents: 7000,
+      processingCents: 5000,
       notAutoRefundedCents: 0,
       failedCents: 0,
       offlineTransferCents: 0,
     });
+    const refund = rows[0]!.refund!;
+    expect(
+      refund.refundedCents +
+        refund.processingCents +
+        refund.notAutoRefundedCents +
+        refund.failedCents,
+    ).toBe(REFUND_ENTRY.amount);
+  });
+
+  it("拆分路径 requires_action：同样不计入已退、金额进待派发（#3498）", () => {
+    const parts: GatewayRefundPartRecord[] = [
+      {
+        ledgerEntryId: "r-entry",
+        jobId: JOB,
+        paymentIntentId: "pi_1",
+        amount: 7000,
+        reference: "re_ra1",
+        createdAt: new Date("2027-01-02T00:00:00Z"),
+        gatewayStatus: "succeeded",
+      },
+      {
+        ledgerEntryId: "r-entry",
+        jobId: JOB,
+        paymentIntentId: "pi_2",
+        amount: 5000,
+        reference: "re_ra2",
+        createdAt: new Date("2027-01-02T01:00:00Z"),
+        gatewayStatus: "requires_action",
+      },
+    ];
+    const { rows } = jobLedgerRows(
+      JOB,
+      [REFUND_ENTRY],
+      { refunds: [], shortfalls: [], parts, offlineTransfers: [] },
+      [],
+      new Set(),
+    );
+
+    expect(rows[0]!.refund).toEqual({
+      state: "awaitingDispatch",
+      refundedCents: 7000,
+      processingCents: 5000,
+      notAutoRefundedCents: 0,
+      failedCents: 0,
+      offlineTransferCents: 0,
+    });
+  });
+
+  it("拆分路径一成一败一 pending：状态退款失败，失败金额封顶在待派发段内；四段之和等于分录金额（#3498）", () => {
+    const parts: GatewayRefundPartRecord[] = [
+      {
+        ledgerEntryId: "r-entry",
+        jobId: JOB,
+        paymentIntentId: "pi_1",
+        amount: 7000,
+        reference: "re_mix1",
+        createdAt: new Date("2027-01-02T00:00:00Z"),
+        gatewayStatus: "succeeded",
+      },
+      {
+        ledgerEntryId: "r-entry",
+        jobId: JOB,
+        paymentIntentId: "pi_2",
+        amount: 3000,
+        reference: "re_mix2",
+        createdAt: new Date("2027-01-02T01:00:00Z"),
+        gatewayStatus: "failed",
+      },
+      {
+        ledgerEntryId: "r-entry",
+        jobId: JOB,
+        paymentIntentId: "pi_3",
+        amount: 2000,
+        reference: "re_mix3",
+        createdAt: new Date("2027-01-02T02:00:00Z"),
+        gatewayStatus: "pending",
+      },
+    ];
+    const { rows } = jobLedgerRows(
+      JOB,
+      [REFUND_ENTRY],
+      { refunds: [], shortfalls: [], parts, offlineTransfers: [] },
+      [],
+      new Set(),
+    );
+
+    // 已结 7000 → 待派发 12000 − 7000 = 5000 → 失败 3000 封顶在其中，
+    // 剩余待派发 2000。
+    expect(rows[0]!.refund).toEqual({
+      state: "failed",
+      refundedCents: 7000,
+      processingCents: 2000,
+      notAutoRefundedCents: 0,
+      failedCents: 3000,
+      offlineTransferCents: 0,
+    });
+    const refund = rows[0]!.refund!;
+    expect(
+      refund.refundedCents +
+        refund.processingCents +
+        refund.notAutoRefundedCents +
+        refund.failedCents,
+    ).toBe(REFUND_ENTRY.amount);
+  });
+
+  // 验收标准 2：同一组分笔数据，运营行的已退与发单方详情页（共用
+  // refundLineDisplay + settledPartsCentsByEntry）相等。
+  it("拆分路径：运营行三格金额与发单方详情页算法（refundLineDisplay + settledPartsCentsByEntry）一致（#3498）", () => {
+    const parts: GatewayRefundPartRecord[] = [
+      {
+        ledgerEntryId: "r-entry",
+        jobId: JOB,
+        paymentIntentId: "pi_1",
+        amount: 7000,
+        reference: "re_eq1",
+        createdAt: new Date("2027-01-02T00:00:00Z"),
+        gatewayStatus: "succeeded",
+      },
+      {
+        ledgerEntryId: "r-entry",
+        jobId: JOB,
+        paymentIntentId: "pi_2",
+        amount: 5000,
+        reference: "re_eq2",
+        createdAt: new Date("2027-01-02T01:00:00Z"),
+        gatewayStatus: "pending",
+      },
+    ];
+    const { rows } = jobLedgerRows(
+      JOB,
+      [REFUND_ENTRY],
+      { refunds: [], shortfalls: [], parts, offlineTransfers: [] },
+      [],
+      new Set(),
+    );
+
+    const requesterDisplay = refundLineDisplay(
+      REFUND_ENTRY.amount,
+      undefined,
+      undefined,
+      settledPartsCentsByEntry(parts).get(REFUND_ENTRY.id),
+    );
+    const refund = rows[0]!.refund!;
+    expect(refund.refundedCents).toBe(requesterDisplay.refundedCents);
+    expect(refund.processingCents).toBe(requesterDisplay.processingCents);
+    expect(refund.notAutoRefundedCents).toBe(
+      requesterDisplay.notAutoRefundedCents,
+    );
   });
 
   it("有差额记录且网关退款 failed：差额终态优先，不另计退款失败", () => {
@@ -1172,7 +1561,7 @@ describe("jobLedgerRows：网关退款状态", () => {
     expect(totals.refundedCents).toBe(12000);
   });
 
-  it("合计：网关退款 pending 时计入已退、不进失败合计", () => {
+  it("合计：网关退款 pending 时计入待派发、不进已退 / 失败合计（#3427）", () => {
     const { totals } = jobLedgerRows(
       JOB,
       [REFUND_ENTRY],
@@ -1195,8 +1584,258 @@ describe("jobLedgerRows：网关退款状态", () => {
       new Set(),
     );
 
-    expect(totals.refundedCents).toBe(12000);
+    // pending 还没退到账（refundLineDisplay 口径）：#3427 起不再计入
+    // 已退，单列为待派发。
+    expect(totals.refundedCents).toBe(0);
+    expect(totals.refundProcessingCents).toBe(12000);
     expect(totals.refundFailedCents).toBe(0);
+  });
+
+  it("合计：拆分退款有 pending 分笔时已退只算 succeeded，pending 进待派发合计（#3498）", () => {
+    const parts: GatewayRefundPartRecord[] = [
+      {
+        ledgerEntryId: "r-entry",
+        jobId: JOB,
+        paymentIntentId: "pi_1",
+        amount: 7000,
+        reference: "re_tp1",
+        createdAt: new Date("2027-01-02T00:00:00Z"),
+        gatewayStatus: "succeeded",
+      },
+      {
+        ledgerEntryId: "r-entry",
+        jobId: JOB,
+        paymentIntentId: "pi_2",
+        amount: 5000,
+        reference: "re_tp2",
+        createdAt: new Date("2027-01-02T01:00:00Z"),
+        gatewayStatus: "pending",
+      },
+    ];
+    const { totals } = jobLedgerRows(
+      JOB,
+      [REFUND_ENTRY],
+      { refunds: [], shortfalls: [], parts, offlineTransfers: [] },
+      [],
+      new Set(),
+    );
+
+    expect(totals.refundedCents).toBe(7000);
+    expect(totals.refundProcessingCents).toBe(5000);
+    expect(totals.refundShortfallCents).toBe(0);
+    expect(totals.refundFailedCents).toBe(0);
+    expect(
+      totals.refundedCents +
+        totals.refundProcessingCents +
+        totals.refundShortfallCents +
+        totals.refundFailedCents,
+    ).toBe(REFUND_ENTRY.amount);
+  });
+});
+
+// NZ$120 单（#3427 验收场景）：价格 12000 + 服务费 600 + 手续费 370，
+// 取消后三条退款分录（#2967）齐全，正好覆盖三种 refundOf。
+function refundedJobEntries(): LedgerEntry[] {
+  return [
+    entry({ id: "f-secure", amount: 12000 }),
+    entry({ id: "f-fee", memo: "Service Fee", to: "FEE", amount: 600 }),
+    entry({
+      id: "f-payfee",
+      memo: "Payment Fee",
+      to: "PAYMENT_FEE",
+      amount: 370,
+    }),
+    entry({
+      id: "f-r-price",
+      at: new Date("2027-01-02T00:00:00Z"),
+      from: `SECURED:${JOB}`,
+      to: "REQUESTER:r-1",
+      amount: 12000,
+      memo: "Refund Secured Amount",
+    }),
+    entry({
+      id: "f-r-fee",
+      at: new Date("2027-01-02T00:00:01Z"),
+      from: "FEE",
+      to: "REQUESTER:r-1",
+      amount: 600,
+      memo: "Refund Service Fee",
+    }),
+    entry({
+      id: "f-r-payfee",
+      at: new Date("2027-01-02T00:00:02Z"),
+      from: "PAYMENT_FEE",
+      to: "REQUESTER:r-1",
+      amount: 370,
+      memo: "Refund Payment Fee",
+    }),
+  ];
+}
+
+describe("jobLedgerRows：Totals 与分录一致（#3427）", () => {
+  it("三种退款行都是 refund 类型，refundOf 按来源账户分别是 jobPrice / serviceFee / paymentFee", () => {
+    const { rows } = jobLedgerRows(
+      JOB,
+      refundedJobEntries(),
+      NO_OUTCOMES,
+      [],
+      new Set(),
+    );
+
+    const price = rows.find((row) => row.id === "f-r-price")!;
+    expect(price.typeKey).toBe("refund");
+    expect(price.refundOf).toBe("jobPrice");
+    const fee = rows.find((row) => row.id === "f-r-fee")!;
+    expect(fee.typeKey).toBe("refund");
+    expect(fee.refundOf).toBe("serviceFee");
+    const payfee = rows.find((row) => row.id === "f-r-payfee")!;
+    expect(payfee.typeKey).toBe("refund");
+    expect(payfee.refundOf).toBe("paymentFee");
+  });
+
+  it("全额退款 + shortfall：Refunded 只含实际退成功，已退 + 待派发 + 差额 + 失败 = 退款分录总额", () => {
+    // 价格退 11900、差额 100（终态）；服务费 / 手续费全额退成功。
+    const outcomes: JobLedgerOutcomes = {
+      refunds: [
+        {
+          ledgerEntryId: "f-r-price",
+          jobId: JOB,
+          paymentIntentId: "pi_1",
+          amount: 11900,
+          reference: "re_price",
+          gatewayStatus: "succeeded",
+        },
+        {
+          ledgerEntryId: "f-r-fee",
+          jobId: JOB,
+          paymentIntentId: "pi_2",
+          amount: 600,
+          reference: "re_fee",
+          gatewayStatus: "succeeded",
+        },
+        {
+          ledgerEntryId: "f-r-payfee",
+          jobId: JOB,
+          paymentIntentId: "pi_3",
+          amount: 370,
+          reference: "re_payfee",
+          gatewayStatus: "succeeded",
+        },
+      ],
+      shortfalls: [
+        {
+          ledgerEntryId: "f-r-price",
+          jobId: JOB,
+          paymentIntentId: "pi_1",
+          entryAmount: 12000,
+          refundedAmount: 11900,
+          shortfall: 100,
+        },
+      ],
+      parts: [],
+      offlineTransfers: [],
+    };
+    const { totals } = jobLedgerRows(
+      JOB,
+      refundedJobEntries(),
+      outcomes,
+      [],
+      new Set(),
+    );
+
+    expect(totals.collectedCents).toBe(12970);
+    // Refunded 不含差额（#3427 验收标准 1）。
+    expect(totals.refundedCents).toBe(11900 + 600 + 370);
+    expect(totals.refundShortfallCents).toBe(100);
+    expect(totals.refundProcessingCents).toBe(0);
+    expect(totals.refundFailedCents).toBe(0);
+    // 等式（Watch out）：四段之和 = 退款分录总额 12970。
+    expect(
+      totals.refundedCents +
+        totals.refundProcessingCents +
+        totals.refundShortfallCents +
+        totals.refundFailedCents,
+    ).toBe(12970);
+  });
+
+  it("混合状态（一差额一待派发一失败）：四段之和仍等于退款分录总额", () => {
+    const outcomes: JobLedgerOutcomes = {
+      refunds: [
+        {
+          ledgerEntryId: "f-r-price",
+          jobId: JOB,
+          paymentIntentId: "pi_1",
+          amount: 8000,
+          reference: "re_price",
+          gatewayStatus: "succeeded",
+        },
+        {
+          ledgerEntryId: "f-r-fee",
+          jobId: JOB,
+          paymentIntentId: "pi_2",
+          amount: 600,
+          reference: "re_fee",
+          gatewayStatus: "pending",
+        },
+        {
+          ledgerEntryId: "f-r-payfee",
+          jobId: JOB,
+          paymentIntentId: "pi_3",
+          amount: 370,
+          reference: "re_payfee",
+          gatewayStatus: "failed",
+        },
+      ],
+      shortfalls: [
+        {
+          ledgerEntryId: "f-r-price",
+          jobId: JOB,
+          paymentIntentId: "pi_1",
+          entryAmount: 12000,
+          refundedAmount: 8000,
+          shortfall: 4000,
+        },
+      ],
+      parts: [],
+      offlineTransfers: [],
+    };
+    const { totals } = jobLedgerRows(
+      JOB,
+      refundedJobEntries(),
+      outcomes,
+      [],
+      new Set(),
+    );
+
+    expect(totals.refundedCents).toBe(8000);
+    expect(totals.refundShortfallCents).toBe(4000);
+    // pending 的服务费退款：全格进待派发。
+    expect(totals.refundProcessingCents).toBe(600);
+    expect(totals.refundFailedCents).toBe(370);
+    expect(
+      totals.refundedCents +
+        totals.refundProcessingCents +
+        totals.refundShortfallCents +
+        totals.refundFailedCents,
+    ).toBe(12970);
+    // 服务费 / 手续费净额按分录金额扣（#3427，不看网关进度）：
+    // 600 − 600 = 0、370 − 370 = 0，两行都不再显示。
+    expect(totals.serviceFeeCents).toBe(0);
+    expect(totals.paymentFeeCents).toBe(0);
+  });
+
+  it("服务费 / 手续费全额退回后净额为 0；收款合计仍按发单方实付", () => {
+    const { totals } = jobLedgerRows(
+      JOB,
+      refundedJobEntries(),
+      NO_OUTCOMES,
+      [],
+      new Set(),
+    );
+
+    expect(totals.serviceFeeCents).toBe(0);
+    expect(totals.paymentFeeCents).toBe(0);
+    expect(totals.collectedCents).toBe(12970);
   });
 });
 
@@ -1208,8 +1847,7 @@ describe("jobLedgerRows：线下转账登记（#3058）", () => {
     from: "GUARANTEE",
     to: "REQUESTER:r-1",
     amount: 2000,
-    memo:
-      "Guarantee payout for warranty claim 0c9b6c2e-1c1d-4f4a-9f6e-2b7c8d9e0f1a",
+    memo: "Guarantee payout for warranty claim 0c9b6c2e-1c1d-4f4a-9f6e-2b7c8d9e0f1a",
   });
 
   /** 登记记录：金额默认等于分录的 failed / canceled 合计（登记命令
@@ -1651,12 +2289,21 @@ describe("jobLedgerRows：Dispute 与未知 memo", () => {
     );
 
     expect(rows.every((row) => row.typeKey === "dispute")).toBe(true);
+    // 退 Requester 的 Dispute 行不是退款行：refundOf 为 null，类型列仍显示
+    // Dispute（#3427 只统一三种 Refund 前缀的退款行）。
+    for (const id of ["d-refund", "d-split-requester"]) {
+      const row = rows.find((r) => r.id === id)!;
+      expect(row.typeKey).toBe("dispute");
+      expect(row.refundOf).toBeNull();
+    }
     // 退 Requester 的 Dispute 分录也是退款分录，带网关状态（派发规则纳入）。
     expect(rows.find((row) => row.id === "d-refund")!.refund).toMatchObject({
       state: "awaitingDispatch",
     });
     expect(totals.paidToWorkerCents).toBe(14000);
-    expect(totals.refundedCents).toBe(10000);
+    // 退 Requester 的两笔没有网关记录：一分未退，全额进待派发（#3427）。
+    expect(totals.refundedCents).toBe(0);
+    expect(totals.refundProcessingCents).toBe(10000);
   });
 
   it("未知 memo 归「其他」、原样保留 memo，不进任何合计", () => {
@@ -1694,6 +2341,8 @@ describe("jobLedgerRows：Dispute 与未知 memo", () => {
       collectedCents: 0,
       refundedCents: 0,
       refundFailedCents: 0,
+      refundShortfallCents: 0,
+      refundProcessingCents: 0,
       paidToWorkerCents: 0,
       serviceFeeCents: 0,
       paymentFeeCents: 0,
@@ -1834,8 +2483,9 @@ describe("ledgerAccountKind / jobLedgerTypeKey：映射表", () => {
     );
     expect(jobLedgerTypeKey("Payment Fee")).toBe("paymentFee");
     expect(jobLedgerTypeKey("Variation Payment Fee")).toBe("paymentFee");
-    // Refund Payment Fee 在 Refund 前缀之前判断：是支付手续费，不是普通退款。
-    expect(jobLedgerTypeKey("Refund Payment Fee")).toBe("paymentFee");
+    // Refund Payment Fee 也归统一的 refund（#3427），退的是哪一项由
+    // refundOf（按来源账户）区分，不再走支付手续费类型。
+    expect(jobLedgerTypeKey("Refund Payment Fee")).toBe("refund");
     expect(jobLedgerTypeKey("Refund")).toBe("refund");
     expect(jobLedgerTypeKey("Refund Secured Amount")).toBe("refund");
     expect(jobLedgerTypeKey("Refund Secured Amount (Abandonment)")).toBe(

@@ -288,6 +288,37 @@ export async function adminsOf(
 }
 
 /**
+ * 付款 / 退款类通知（jobPaymentSucceeded、jobPaymentFailed 等，含以后
+ * 新增的付款 / 退款类 kind，如 #3340、#3339）的收件人（#3428）：个人
+ * Requester 只发本人；Organization 名下 Job 发给发布 Member + 该组织
+ * 全部管理员——钱是组织的，管理员和经办人一样要知道付款结果。去重
+ * （Set 保序：先发布人、后管理员，管理员按加入顺序），发布人本人是
+ * 管理员时只发一条，发布人已被移除时 recipientsFor 本身就返回全部
+ * 管理员、不重复。成员关系每次实时查、不缓存（口径同 recipientsFor）。
+ * 聊天、Dispute、验收等通知不用它，仍走 recipientsFor；No-show 自动
+ * 取消通知 jobNoShowAutoCancelled 也走它（#3493：取消意味着退款）；
+ * requires_action 分支也不走它（管理员收 paymentVerificationRequired、
+ * 经办 Member 收 jobPaymentFailed，见 failJobPayment）。
+ */
+export async function paymentRecipientsFor(
+  ctx: {
+    repo: Pick<
+      Repository,
+      | "getOrganization"
+      | "getJob"
+      | "getOrganizationMember"
+      | "listOrganizationMembers"
+    >;
+  },
+  requesterId: string,
+  jobId: string,
+): Promise<string[]> {
+  const recipients = await recipientsFor(ctx, requesterId, jobId);
+  const admins = await adminsOf(ctx, requesterId);
+  return [...new Set([...recipients, ...admins])];
+}
+
+/**
  * Requester 侧短信的共用发送骨架（剩 12 小时验收提醒、过期前加价提醒共用）：
  * 按 recipientsFor 解析收件人，逐个发送，返回是否至少一条送达。
  * 收件人用户或手机号不存在：跳过这个收件人，不改发（#187 决定：与个人

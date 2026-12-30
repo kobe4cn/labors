@@ -21,7 +21,7 @@ import {
   type ChangeJobPriceResult,
 } from "./marketplace/jobs";
 import { cancelAndVoidTopUp } from "./marketplace/top-up-void";
-import type { SavedPaymentMethod } from "./ports";
+import { GatewayRateLimitedError, type SavedPaymentMethod } from "./ports";
 import {
   DEFAULT_SERVICE_FEE_RATE,
   PRESET_CATEGORIES,
@@ -177,6 +177,8 @@ interface SetupOptions {
    * 算支付手续费的用例传 false 退出。
    */
   zeroPaymentFee?: boolean;
+  /** 覆盖仓库（#3299：换计数桩断言 Grab 热路径不整表读）；断言用调用方自建的实例。 */
+  repo?: InMemoryRepository;
 }
 
 /**
@@ -209,10 +211,25 @@ function openCheckInClock(job: { timeWindow: TimeWindow }): void {
   }
 }
 
+/**
+ * 数 listAssignments() 调用次数的仓库（#3299）：Grab 热路径、取消与
+ * No-show 重开改按工人 / 按 Job 读之后，grabBlockersFor、grab、
+ * getAssignmentForJob、cancelJob、reopenAfterNoShow、
+ * canReopenAfterNoShow、reopenOptionsAfterNoShow 对整表读的调用必须
+ * 是 0 次——回归成整表读时这条计数会变红。
+ */
+class ListAssignmentsCountingRepo extends InMemoryRepository {
+  listAssignmentsCalls = 0;
+  override async listAssignments(): Promise<Assignment[]> {
+    this.listAssignmentsCalls += 1;
+    return super.listAssignments();
+  }
+}
+
 async function setup(options?: SetupOptions) {
   const clock = new FakeClock(NOW);
   activeClock = clock;
-  const repo = new InMemoryRepository();
+  const repo = options?.repo ?? new InMemoryRepository();
   // 首次付款收支付手续费（#2959）：默认追加「支付手续费 0/0、Service
   // Fee 500/0」的全局排期，price + fee 的旧断言保持原金额；断言初始
   // 270/30 快照或按初始费率算支付手续费的用例传 zeroPaymentFee: false。
@@ -583,6 +600,58 @@ describe("publishJob", () => {
 
   // 提交令牌（#1433）：形状合法的小写 UUID（表单层只认这个形状）。
   const submissionToken = "01234567-89ab-cdef-0123-456789abcdef";
+
+  // #3415：假网关不包限流退避装饰器（marketplace.server.ts 只包真实
+  // Stripe 分支），注入 1 次限流错误就等于「重试仍失败」。
+  it("个人发布网关限流（重试仍失败）：Job 转 paymentFailed、原因 rate_limited，原错误照样抛出（#3415）", async () => {
+    const { repo, payments, notifier, marketplace } = await setup({
+      instantPayment: false,
+    });
+
+    payments.failNextPaymentIntents(1, new GatewayRateLimitedError());
+    await expect(
+      marketplace.publishJob({
+        ...publishInput("r1"),
+        categoryId: "plumbing",
+      }),
+    ).rejects.toThrow(GatewayRateLimitedError);
+
+    const [job] = await repo.listJobs();
+    assert(job !== undefined);
+    expect(job.status).toBe("paymentFailed");
+    const failedPayment = await repo.getJobPayment(job.id);
+    assert(failedPayment !== undefined);
+    expect(failedPayment.failureReason).toBe("rate_limited");
+    // 限流时请求没被受理，网关不留意图记录
+    expect(payments.paymentIntents).toEqual([]);
+    // 只发一条 jobPaymentFailed（failJobPayment 发，这里不重复发）
+    expect(
+      notifier.items.map((n) => ({ userId: n.userId, event: n.event })),
+    ).toEqual([
+      { userId: "r1", event: { kind: "jobPaymentFailed", jobId: job.id } },
+    ]);
+  });
+
+  it("离线扣款网关限流：原因仍写 gateway_error，不写 rate_limited（#3415 只改个人路径）", async () => {
+    const { repo, payments, marketplace } = await setup({
+      instantPayment: false,
+    });
+    payments.failNextPaymentIntents(1, new GatewayRateLimitedError());
+
+    await expect(
+      marketplace.publishJob({
+        ...publishInput("r1"),
+        customer: savedMethod,
+      }),
+    ).rejects.toThrow(GatewayRateLimitedError);
+
+    const [job] = await repo.listJobs();
+    assert(job !== undefined);
+    expect(job.status).toBe("paymentFailed");
+    const payment = await repo.getJobPayment(job.id);
+    assert(payment !== undefined);
+    expect(payment.failureReason).toBe("gateway_error");
+  });
 
   it("同一提交令牌发布两次：只落一张 Job、建一个 PaymentIntent，两次返回同一张（#1433）", async () => {
     const { repo, payments, marketplace } = await setup({
@@ -2922,6 +2991,89 @@ describe("开放阶段访问判定 openPhaseAccessFor / requesterMarkFor（#742�
     expect(result.get(exclusive.id)).toEqual({ kind: "hidden" });
     for (const read of tierReads) {
       expect(read).not.toHaveBeenCalled();
+      read.mockRestore();
+    }
+  });
+
+  // #3299：批量版改走 listActiveOpenJobPhases（只读仍生效的阶段），
+  // 不再把全部可见单的 id 放进 IN 列表（listJobOpenPhases）；过期的
+  // 阶段不在返回值里，判定上等价于没有记录（判 open）。
+  it("批量版走 listActiveOpenJobPhases：整批 1 次、listJobOpenPhases 不再调，判定结果不变", async () => {
+    const { repo, marketplace } = await setup();
+    const exclusive = await jobWithPhase(repo, marketplace); // 专属期内
+    const window = await jobWithPhase(repo, marketplace);
+    // 覆盖写阶段记录：专属期已过、Priority Window 还在。
+    await repo.saveJobOpenPhase(window.id, {
+      favoriteUntil: new Date(NOW.getTime() - 10 * 60_000),
+      priorityUntil: new Date(NOW.getTime() + 10 * 60_000),
+    });
+    // 阶段已完全过期的 Job（加价重开前的旧口径）：判 open。
+    const expired = await jobWithPhase(repo, marketplace);
+    await repo.saveJobOpenPhase(expired.id, {
+      favoriteUntil: new Date(NOW.getTime() - 60 * 60_000),
+      priorityUntil: new Date(NOW.getTime() - 50 * 60_000),
+    });
+    // 无阶段记录的 Job（旧 Job 口径）：判 open。
+    const legacy = await repo.saveJob({
+      requesterId: "r1",
+      title: "Move a fridge",
+      description: { text: "Fridge move", lang: "en" },
+      price: 10_000,
+      timeWindow: validTimeWindow(),
+      status: "open",
+      publishedAt: NOW,
+    });
+    const listActive = vi.spyOn(repo, "listActiveOpenJobPhases");
+    const listAll = vi.spyOn(repo, "listJobOpenPhases");
+
+    const batch = await marketplace.openPhaseAccessForJobs(
+      [exclusive, window, expired, legacy],
+      "w-other",
+      new Map([["r1", undefined]]),
+    );
+    // 新端口整批 1 次；旧的按 id IN 查询在列表路径上不再出现。
+    expect(listActive).toHaveBeenCalledTimes(1);
+    expect(listAll).not.toHaveBeenCalled();
+    listAll.mockRestore();
+
+    // 判定结果与旧实现一致：hidden / waiting / open / open。
+    expect(batch.get(exclusive.id)).toEqual({ kind: "hidden" });
+    expect(batch.get(window.id)).toEqual({
+      kind: "waiting",
+      opensAt: new Date(NOW.getTime() + 10 * 60_000),
+    });
+    expect(batch.get(expired.id)).toEqual({ kind: "open" });
+    expect(batch.get(legacy.id)).toEqual({ kind: "open" });
+  });
+
+  // #3299：Tier 是 Worker 级资格，整批至多算一次——不传 tierMemo 也
+  // 只算一次（此前逐张 accessFromPhase 不传 memo 时每张单各算各的）。
+  it("批量版：多张 Priority Window 单时 Tier 只算一次（不传 tierMemo 也一样）", async () => {
+    const { repo, marketplace } = await setup();
+    const jobs: Job[] = [];
+    for (let i = 0; i < 3; i++) {
+      const job = await jobWithPhase(repo, marketplace);
+      await repo.saveJobOpenPhase(job.id, {
+        favoriteUntil: new Date(NOW.getTime() - 10 * 60_000),
+        priorityUntil: new Date(NOW.getTime() + 10 * 60_000),
+      });
+      jobs.push(job);
+    }
+    const tierReads = [
+      vi.spyOn(repo, "listTierRules"),
+      vi.spyOn(repo, "workerTierStats"),
+      vi.spyOn(repo, "listWorkerCredentials"),
+    ];
+
+    const batch = await marketplace.openPhaseAccessForJobs(
+      jobs,
+      "w-other",
+      new Map([["r1", undefined]]),
+    );
+    expect(batch.size).toBe(3);
+    // 每种读取恰好 1 次：不随 Priority Window 单数增长。
+    for (const read of tierReads) {
+      expect(read).toHaveBeenCalledTimes(1);
       read.mockRestore();
     }
   });
@@ -6149,6 +6301,64 @@ describe("cancelJob：No-show 后取消并全额退款（#2602，ADR 0022）", (
   });
 });
 
+// #3299：取消与 No-show 重开不再整表读取。换成计数仓库后，四个入口对
+// listAssignments 的调用都必须是 0 次——回归成整表读时计数变红。
+describe("取消与 No-show 重开不再整表读取（#3299）", () => {
+  it("cancelJob、reopenAfterNoShow、canReopenAfterNoShow、reopenOptionsAfterNoShow 都不调 listAssignments，且同一 Job 有 No-show 行和新 Grab 行时取消取最新一条（#2602）", async () => {
+    const repo = new ListAssignmentsCountingRepo();
+    const { marketplace, clock } = await setup({ repo });
+    await grantPlumberCredential(repo);
+    const job = await marketplace.publishJob({
+      ...publishInput("r1"),
+      categoryId: "plumbing",
+    });
+    const assignment = await marketplace.grab("w1", job.id);
+    // 拨过 No-show 截止并跑一轮 noShowRule 判定（窗口 12-09 08:00–
+    // 12:00Z，默认宽限 30，09:00 判定）。
+    clock.set(new Date("2026-12-09T09:00:00.000Z"));
+    await noShowRule({ repo, notifier: new FakeNotifier() })(clock.now());
+    const judged = await marketplace.getAssignment(assignment.id);
+    expect(judged?.status).toBe("withdrawn");
+    expect(judged?.noShowAt).toBeDefined();
+
+    // 重开的三个入口（canReopen / reopenOptions 在发单方详情页加载时
+    // 就会被调）：只按 Job 读。时钟拨到门槛刚好满足的时刻（end 12:00
+    // − 宽限 30 − 路程 60）。
+    clock.set(new Date("2026-12-09T10:30:00.000Z"));
+    repo.listAssignmentsCalls = 0;
+    expect(await marketplace.canReopenAfterNoShow("r1", job.id)).toBe(true);
+    expect(repo.listAssignmentsCalls).toBe(0);
+    const options = await marketplace.reopenOptionsAfterNoShow("r1", job.id);
+    expect(options?.currentEnd.getTime()).toBe(
+      new Date("2026-12-09T12:00:00.000Z").getTime(),
+    );
+    expect(repo.listAssignmentsCalls).toBe(0);
+    const reopened = await marketplace.reopenAfterNoShow("r1", job.id);
+    expect(reopened.status).toBe("open");
+    expect(repo.listAssignmentsCalls).toBe(0);
+
+    // 重开后再被 Grab（#2598 放宽唯一索引）：同一 Job 同时有 No-show
+    // 行和新 Grab 行（#2602），cancelJob 必须取最新一条走 Grab 后取消，
+    // 仍然只按 Job 读。
+    await grantPlumberCredential(repo, "w2");
+    const regrabbed = await marketplace.grab("w2", job.id);
+    clock.advance(60_000);
+    repo.listAssignmentsCalls = 0;
+    const cancelled = await marketplace.cancelJob("r1", job.id);
+    expect(cancelled.status).toBe("cancelled");
+    // 动的是新 Grab 行：转 withdrawn、noShowAt 不写；No-show 行原样。
+    const after = await marketplace.getAssignment(regrabbed.id);
+    expect(after).toMatchObject({ status: "withdrawn" });
+    expect(after?.noShowAt).toBeUndefined();
+    expect(repo.listAssignmentsCalls).toBe(0);
+    // Grab 后取消不退 FEE（ADR 0004）：只有普通「Refund」一笔。取错成
+    // No-show 行会走全额退款（多退 FEE），这里一并挡住。
+    const entries = await marketplace.getLedger();
+    expect(entries.filter((e) => e.memo === "Refund")).toHaveLength(1);
+    expect(entries.filter((e) => e.memo === "Refund Service Fee")).toEqual([]);
+  });
+});
+
 describe("reopenAfterNoShow：No-show 后重新放出（#2658）", () => {
   /**
    * 发布（plumbing：默认宽限 30 分钟）→ Grab → 拨过 No-show 截止并跑
@@ -6457,9 +6667,11 @@ describe("reopenAfterNoShow：No-show 后重新放出（#2658）", () => {
 
     // 命令手里的 Assignment 快照还是再 Grab 之前的：只有 A1 一行
     //（存储里已有 A2；模拟读快照发生在再 Grab 之前的并发窗口）。
-    const realListAssignments = repo.listAssignments.bind(repo);
-    vi.spyOn(repo, "listAssignments").mockImplementationOnce(async () =>
-      (await realListAssignments()).filter((a) => a.id !== second.id),
+    // #3299 后命令按 Job 读，桩跟着换成 listAssignmentsForJobs。
+    const realListAssignments = repo.listAssignmentsForJobs.bind(repo);
+    vi.spyOn(repo, "listAssignmentsForJobs").mockImplementationOnce(
+      async (jobIds) =>
+        (await realListAssignments(jobIds)).filter((a) => a.id !== second.id),
     );
 
     await expect(marketplace.reopenAfterNoShow("r1", job.id)).rejects.toThrow(
@@ -6996,6 +7208,27 @@ describe("Abandonment（#631）", () => {
     await expect(
       ctx2.marketplace.getAssignmentForJob(ctx2.job.id),
     ).resolves.toMatchObject({ id: ctx2.assignment.id, status: "withdrawn" });
+  });
+
+  // #3424：工人详情路由的精简分支用这个方法区分「与本人无关的单」（走
+  // closed 视图）与「本人有过 Assignment 的历史单」（照旧完整详情）。
+  // 判定按行不按状态：放弃行（abandonedAt 有值，getAssignmentForJob 已
+  // 跳过）也算「本人有过」。
+  it("workerHasAssignmentOnJob：本人放弃过的单 true、别人的单 false、没人碰过的单 false（#3424）", async () => {
+    const { marketplace, job, assignment } = await grabbedAssignment();
+    await marketplace.abandon("w1", assignment.id);
+    await expect(
+      marketplace.workerHasAssignmentOnJob("w1", job.id),
+    ).resolves.toBe(true);
+    // 别的 Worker：没碰过这张单。
+    await expect(
+      marketplace.workerHasAssignmentOnJob("w2", job.id),
+    ).resolves.toBe(false);
+    // 完全没人抢过的单也 false。
+    const untouched = await marketplace.publishJob(publishInput("r1"));
+    await expect(
+      marketplace.workerHasAssignmentOnJob("w1", untouched.id),
+    ).resolves.toBe(false);
   });
 
   it("AC2：Time Window 开始后放弃：Job 转 expired，SECURED 净额全额退给 Requester、FEE 不动", async () => {
@@ -9110,6 +9343,39 @@ describe("grabBlockersFor：事先评估不能 Grab 的原因（#746）", () => 
     }
     return { marketplace, repo, job, assignment };
   }
+
+  // #3299：Grab 热路径不再整表读取。换成计数仓库后，三个入口对
+  // listAssignments 的调用都必须是 0 次——回归成整表读时计数变红。
+  it("Grab 热路径不再整表读取：grab、grabBlockersFor、getAssignmentForJob 都不调 listAssignments（#3299）", async () => {
+    const repo = new ListAssignmentsCountingRepo();
+    const { marketplace } = await setup({ repo });
+    const job1 = await marketplace.publishJob(publishInput("r1"));
+    repo.listAssignmentsCalls = 0;
+
+    // grab 的 No-show / Reliability 前置检查：按工人读，不整表。
+    await marketplace.grab("w1", job1.id);
+    expect(repo.listAssignmentsCalls).toBe(0);
+
+    // grabBlockersOf：w1 已有一条进行中，评估 job2 的 blockers 仍只
+    // 按工人读。
+    const job2 = await marketplace.publishJob(publishInput("r1"));
+    repo.listAssignmentsCalls = 0;
+    await marketplace.grabBlockersFor("w1", job2.id);
+    expect(repo.listAssignmentsCalls).toBe(0);
+
+    // grab 的前置检查在有历史行的 Job 上同样按工人读：w2 没有任何行，
+    // 抢 job2 成功，检查路径不整表读。
+    repo.listAssignmentsCalls = 0;
+    await marketplace.grab("w2", job2.id);
+    expect(repo.listAssignmentsCalls).toBe(0);
+
+    // getAssignmentForJob：按 Job 读，不整表；行为仍是取在用的那条。
+    repo.listAssignmentsCalls = 0;
+    await expect(marketplace.getAssignmentForJob(job1.id)).resolves.toMatchObject({
+      workerId: "w1",
+    });
+    expect(repo.listAssignmentsCalls).toBe(0);
+  });
 
   it("缺 Credential：codes 含 credentialMissing，missing 带缺的类型 id（顺序与 Job 一致）", async () => {
     const { marketplace, repo } = await setup();
@@ -19556,7 +19822,7 @@ describe("advanceToNow / runPayout", () => {
     const preview = await marketplace.previewPayout();
 
     expect(preview).toEqual({
-      lines: [{ workerId: "w1", payable: 10_000, recovered: 5_000, amount: 5_000 }],
+      lines: [{ workerId: "w1", payable: 10_000, recovered: 5_000, amount: 5_000, entryCount: 1 }],
       missingBankAccount: ["w2"],
     });
     // 只读：账本、批次都不变
@@ -19590,7 +19856,7 @@ describe("advanceToNow / runPayout", () => {
 
     // 预览确实读到了账户并分好了行（防空过）：有账户的 w1 入批，没有的 w2 进 missingBankAccount
     expect(preview).toEqual({
-      lines: [{ workerId: "w1", payable: 10_000, recovered: 0, amount: 10_000 }],
+      lines: [{ workerId: "w1", payable: 10_000, recovered: 0, amount: 10_000, entryCount: 1 }],
       missingBankAccount: ["w2"],
     });
     // 预览只看有没有账户、不读账号，按最小权限不解密（ADR 0015）
@@ -20141,7 +20407,7 @@ describe("confirmJobPayment / failJobPayment：幂等结算与支付失败通知
     ).toHaveLength(1);
   });
 
-  it("Organization 名下的 Job 支付失败：通知发给经办 Member，不发给 orgId 或其他管理员", async () => {
+  it("Organization 名下的 Job 支付失败（不带 reason）：经办 Member 照收一条，两位管理员也各收一条（同 kind、同 jobId、事件不带金额字段），orgId 不收（#3428）", async () => {
     const { marketplace, repo, notifier, org } = await orgWithMembers();
     const job = await repo.saveJobAwaitingPayment(
       { ...awaitingPaymentJob(org.id), publishedBy: "m1" },
@@ -20150,17 +20416,50 @@ describe("confirmJobPayment / failJobPayment：幂等结算与支付失败通知
 
     await marketplace.failJobPayment(job.id);
 
-    expect(
-      notifier.items.filter((n) => n.userId === "m1").map((n) => n.event),
-    ).toEqual([{ kind: "jobPaymentFailed", jobId: job.id }]);
-    expect(
-      notifier.items.filter(
-        (n) =>
-          n.userId === org.id ||
-          n.userId === "creator" ||
-          n.userId === "admin2",
-      ),
-    ).toEqual([]);
+    // 整表比对：管理员收到的事件与经办 Member 的 kind、jobId 一致，事件
+    // 只有 kind + jobId（不带金额字段，#27）；orgId 本身一条不收
+    expect(sortedNotifications(notifier)).toEqual([
+      { userId: "admin2", event: { kind: "jobPaymentFailed", jobId: job.id } },
+      { userId: "creator", event: { kind: "jobPaymentFailed", jobId: job.id } },
+      { userId: "m1", event: { kind: "jobPaymentFailed", jobId: job.id } },
+    ]);
+
+    // 重放（webhook 重投 / 对账再跑）：状态没再转移，三人都不重复收
+    await marketplace.failJobPayment(job.id);
+    expect(notifier.items).toHaveLength(3);
+  });
+
+  it("企业单支付失败、发单人本人是管理员：只收一条 jobPaymentFailed，不重复（#3428）", async () => {
+    const { marketplace, repo, notifier, org } = await orgWithMembers();
+    const job = await repo.saveJobAwaitingPayment(
+      { ...awaitingPaymentJob(org.id), publishedBy: "admin2" },
+      { price: 10_000, fee: 500 },
+    );
+
+    await marketplace.failJobPayment(job.id);
+
+    // admin2 既是发布人又是管理员：只有一条 jobPaymentFailed
+    expect(sortedNotifications(notifier)).toEqual([
+      { userId: "admin2", event: { kind: "jobPaymentFailed", jobId: job.id } },
+      { userId: "creator", event: { kind: "jobPaymentFailed", jobId: job.id } },
+    ]);
+  });
+
+  it("企业单支付失败、发单人已被移出企业：全部管理员各收一条 jobPaymentFailed，不重复（#3428）", async () => {
+    const { marketplace, repo, notifier, org } = await orgWithMembers();
+    const job = await repo.saveJobAwaitingPayment(
+      { ...awaitingPaymentJob(org.id), publishedBy: "m1" },
+      { price: 10_000, fee: 500 },
+    );
+    expect(await repo.removeOrganizationMember(org.id, "m1")).toBe("removed");
+
+    await marketplace.failJobPayment(job.id);
+
+    // 发布人已移除：只有两位管理员各一条，不发给 orgId、被移除的人不再收
+    expect(sortedNotifications(notifier)).toEqual([
+      { userId: "admin2", event: { kind: "jobPaymentFailed", jobId: job.id } },
+      { userId: "creator", event: { kind: "jobPaymentFailed", jobId: job.id } },
+    ]);
   });
 
   /** 离线扣款用的付款方式：命令层从 Organization 读出来的形状，这里直接给。 */
@@ -20253,7 +20552,7 @@ describe("confirmJobPayment / failJobPayment：幂等结算与支付失败通知
     ]);
   });
 
-  it("离线扣卡被拒（card_declined）：同一个调用点，只通知经办 Member，管理员收不到（#524：只有 requires_action 才通知管理员）", async () => {
+  it("离线扣卡被拒（card_declined）：requires_action 以外的原因，经办 Member 照收一条，两位管理员也各收一条 jobPaymentFailed（#3428；requires_action 仍只走 paymentVerificationRequired）", async () => {
     const { marketplace, repo, notifier, payments, org } = await orgWithMembers({
       instantPayment: false,
     });
@@ -20270,6 +20569,8 @@ describe("confirmJobPayment / failJobPayment：幂等结算与支付失败通知
       "card_declined",
     );
     expect(sortedNotifications(notifier)).toEqual([
+      { userId: "admin2", event: { kind: "jobPaymentFailed", jobId: job.id } },
+      { userId: "creator", event: { kind: "jobPaymentFailed", jobId: job.id } },
       {
         userId: "m1",
         event: { kind: "jobPaymentFailed", jobId: job.id },
@@ -20277,7 +20578,7 @@ describe("confirmJobPayment / failJobPayment：幂等结算与支付失败通知
     ]);
   });
 
-  it("离线扣卡网关抛错（gateway_error）：只通知经办 Member，管理员收不到（#524：只有 requires_action 才通知管理员）", async () => {
+  it("离线扣卡网关抛错（gateway_error）：requires_action 以外的原因，经办 Member 照收一条，两位管理员也各收一条 jobPaymentFailed（#3428）", async () => {
     const { marketplace, repo, notifier, payments, org } = await orgWithMembers({
       instantPayment: false,
     });
@@ -20298,6 +20599,8 @@ describe("confirmJobPayment / failJobPayment：幂等结算与支付失败通知
       "gateway_error",
     );
     expect(sortedNotifications(notifier)).toEqual([
+      { userId: "admin2", event: { kind: "jobPaymentFailed", jobId: job.id } },
+      { userId: "creator", event: { kind: "jobPaymentFailed", jobId: job.id } },
       {
         userId: "m1",
         event: { kind: "jobPaymentFailed", jobId: job.id },
@@ -23762,6 +24065,45 @@ describe("confirm / fail 核对 paymentIntentId，乱序时 paymentFailed 转回
     expect(
       notifier.items.filter((n) => n.event.kind === "jobPaymentSucceeded"),
     ).toHaveLength(1);
+  });
+
+  it("乱序恢复（企业单）：failed 先到、succeeded 后到——经办 Member 与全部管理员各收到 failed、succeeded 一对，orgId 不收（#3428）", async () => {
+    const { marketplace, repo, notifier, org } = await orgWithMembers();
+    const job = await repo.saveJobAwaitingPayment(
+      { ...awaitingPaymentJob(org.id), publishedBy: "m1" },
+      { price: 10_000, fee: 500 },
+    );
+    await repo.setJobPaymentIntent(job.id, "pi_859_org_recover");
+    await marketplace.failJobPayment(job.id, "pi_859_org_recover");
+    expect((await marketplace.getJob(job.id))?.status).toBe("paymentFailed");
+
+    await marketplace.confirmJobPayment(job.id, "pi_859_org_recover");
+
+    expect((await marketplace.getJob(job.id))?.status).toBe("open");
+    // 先到的 failed 与恢复补发的 succeeded 收件人相同（paymentRecipientsFor）：
+    // 每人恰好一对，事件只有 kind + jobId（不带金额），orgId 本身不收
+    expect(
+      notifier.items
+        .map((n) => ({ userId: n.userId, event: n.event }))
+        .sort((a, b) => a.userId.localeCompare(b.userId)),
+    ).toEqual([
+      { userId: "admin2", event: { kind: "jobPaymentFailed", jobId: job.id } },
+      {
+        userId: "admin2",
+        event: { kind: "jobPaymentSucceeded", jobId: job.id },
+      },
+      { userId: "creator", event: { kind: "jobPaymentFailed", jobId: job.id } },
+      {
+        userId: "creator",
+        event: { kind: "jobPaymentSucceeded", jobId: job.id },
+      },
+      { userId: "m1", event: { kind: "jobPaymentFailed", jobId: job.id } },
+      { userId: "m1", event: { kind: "jobPaymentSucceeded", jobId: job.id } },
+    ]);
+
+    // succeeded 重放：已是 open，recover 不再生效，不重复补发
+    await marketplace.confirmJobPayment(job.id, "pi_859_org_recover");
+    expect(notifier.items).toHaveLength(6);
   });
 
   it("通知发送失败不拖垮恢复：Job 照常转 open、账本照记，只记一条日志（kind、jobId 与错误名）", async () => {

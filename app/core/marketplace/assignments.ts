@@ -347,6 +347,13 @@ export interface AssignmentCommands {
    */
   getAssignmentForJob(jobId: string): Promise<Assignment | undefined>;
   /**
+   * 该 Worker 在这个 Job 上是否有过任何 Assignment（#3424）：含 withdrawn、
+   * abandonedAt 有值的放弃行与 No-show 行——工人本人有过 Assignment 的
+   * 历史单照旧能看完整详情，即使 getAssignmentForJob 已跳过被放弃的行
+   *（myAssignmentId 为 null）。按人一条查询，不随全表增长。
+   */
+  workerHasAssignmentOnJob(workerId: string, jobId: string): Promise<boolean>;
+  /**
    * Worker Abandonment（GLOSSARY「Abandonment」，#631 的 Core 命令）：
    * 该 Assignment 的 Worker 放弃履约。Time Window 开始前放弃：
    * Assignment 转 withdrawn 并写 abandonedAt、Job 回 open（重新开放
@@ -593,10 +600,10 @@ export function createAssignmentCommands(ctx: MarketplaceContext): AssignmentCom
    * grabBlockersFor 的逐项评估（#746）：banned（#1960）→
    * noShowOnThisJob（#2659 的判定，#3062 接进）→ credentialMissing →
    * suspended / reliabilityLow → concurrencyLimit → timeWindowOverlap，
-   * 按 GRAB_BLOCKER_PRIORITY 的顺序推入。一次 listAssignments 供
-   * noShowOnThisJob 判定、Reliability 与「进行中」计数 / 时间窗比对共用
-   *（查库次数只随该 Worker 自己的 Assignment 增长，不对全表 Job 逐个
-   * 查）。
+   * 按 GRAB_BLOCKER_PRIORITY 的顺序推入。一次 listAssignmentsForWorker
+   * 供 noShowOnThisJob 判定、Reliability 与「进行中」计数 / 时间窗比对
+   * 共用（查库次数只随该 Worker 自己的 Assignment 增长，不对全表 Job
+   * 逐个查，也不整表读取，#3299）。
    */
   async function grabBlockersOf(
     workerId: string,
@@ -619,10 +626,10 @@ export function createAssignmentCommands(ctx: MarketplaceContext): AssignmentCom
     if ((await repo.activeBanFor(workerId, clock.now())) !== null) {
       codes.push("banned");
     }
-    // 一次全量读：noShowOnThisJob 的判定、Reliability 的 Abandonment
-    // 分档与下面「进行中」的并发 / 时间窗评估共用（#746 的查库次数
-    // 约束）。
-    const assignments = await repo.listAssignments();
+    // 按 Worker 一次读（#3299）：noShowOnThisJob 的判定、Reliability 的
+    // Abandonment 分档与下面「进行中」的并发 / 时间窗评估共用（#746 的
+    // 查库次数约束），后面三处都只用本工人的行。
+    const assignments = await repo.listAssignmentsForWorker(workerId);
     // noShowOnThisJob（#2659 的判定，#3062 接进事先评估）：本 Job 上被
     // 判过 No-show（withdrawn + noShowAt 的行）的 Worker 不能再抢这一
     // 单——重新放出之后同样拒；别的 Worker 与别的 Job 不受影响。
@@ -724,11 +731,11 @@ export function createAssignmentCommands(ctx: MarketplaceContext): AssignmentCom
       // No-show 不是 Abandonment）。noShowAt 写下后不会被清掉，这个事实
       // 只增不减，与「读到旧状态」无关，不进 claimJob 的原子段。Job 不是
       // open 时不查，照旧交给 claimJob 报错。被拒不留任何写入、不发通知；
-      // Auto-Grab 也走 grab，同样被拒。一次全量读与下面的 Reliability
-      // 检查共用（#746 的查库次数约束）。
+      // Auto-Grab 也走 grab，同样被拒。按 Worker 一次读（#3299）与下面
+      // 的 Reliability 检查共用（#746 的查库次数约束）。
       const openJobAssignments =
         requiredJob !== undefined && requiredJob.status === "open"
-          ? await repo.listAssignments()
+          ? await repo.listAssignmentsForWorker(workerId)
           : undefined;
       if (openJobAssignments !== undefined) {
         if (
@@ -1305,7 +1312,20 @@ export function createAssignmentCommands(ctx: MarketplaceContext): AssignmentCom
       // Grab（#2598 放宽唯一索引）时，No-show 行和新 Grab 行都没写
       // abandonedAt，按 currentAssignmentForJob 取最后一条（#3063：
       // 取第一条会把新 Worker 当成「别人的单」，详情页 404）。
-      return currentAssignmentForJob(await repo.listAssignments(), jobId);
+      // 按 Job 一次读（#3299，一条查询、不随全表增长）；
+      // currentAssignmentForJob 取最后一条的规则不变，
+      // listAssignmentsForJobs 按 seq 升序返回，与整表读的顺序口径一致。
+      return currentAssignmentForJob(
+        await repo.listAssignmentsForJobs([jobId]),
+        jobId,
+      );
+    },
+
+    async workerHasAssignmentOnJob(workerId, jobId) {
+      // 含所有状态（接口注释）：放弃行、No-show 行都算「本人有过」。
+      return (await repo.listAssignmentsForWorker(workerId)).some(
+        (assignment) => assignment.jobId === jobId,
+      );
     },
   };
 }

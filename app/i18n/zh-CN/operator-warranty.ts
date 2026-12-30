@@ -85,8 +85,16 @@ const zhCN: Record<keyof typeof enOperatorWarranty, string> = {
   "operator.warranty.cancel.button": "取消另派",
   "operator.warranty.form.error.workerId":
     "这名工人不能被指派。请填写另一名工人的账号 id，不能是原工人。",
+  // 另派对象当前被 Ban（#3329）：单独的键让运营看得出原因，但不透露 Ban 理由。
+  "operator.warranty.form.error.workerBanned":
+    "该工人当前被禁用，不能另派。",
   "operator.warranty.form.error.fee":
     "请输入大于 NZ$0、且不超过本单剩余可用额度的返修费。",
+  // 另派因返修费超过本单剩余 Guarantee 额度被拒（#3447）：{amount} 是
+  // store 超额分支带出的剩余额度，由代码 split/join 填充 —— t() 不支持
+  // 插值。口径同 dispute.verdict.form.error.amountOverCap。
+  "operator.warranty.form.error.feeOverCap":
+    "返修费超过本单剩余 Guarantee 额度 {amount}，请改小后重新提交。",
   "operator.warranty.form.error.conflict":
     "这张返修申请的状态已经变化，请刷新页面查看最新状态。",
   // 同一单上另一张进行中的 Claim 挡住另派（#1698）：替代另派表单显示，
@@ -133,6 +141,8 @@ const zhCN: Record<keyof typeof enOperatorWarranty, string> = {
   "operator.warranty.dispute.verdict.form.saving": "提交中",
   "operator.warranty.dispute.verdict.form.error.amount":
     "退款金额请填大于 NZ$0、且不超过本单剩余 Guarantee 额度（已扣除已赔付与返修费）的数字。",
+  "operator.warranty.dispute.verdict.form.error.amountOverCap":
+    "退款金额超过本单剩余 Guarantee 额度 {amount}，请改小后重新提交。",
   "operator.warranty.dispute.verdict.form.error.kind": "请选择一种裁决。",
   "operator.warranty.dispute.verdict.form.error.conflict":
     "这条 Dispute 的裁决已变化（已被提交、退回重填后重新提交或已结案），请刷新页面核对最新裁决。",

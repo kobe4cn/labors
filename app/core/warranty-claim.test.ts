@@ -22,6 +22,7 @@ import {
   createWarrantyClaims,
   GuaranteeAmountError,
   guaranteePaidForJob,
+  guaranteeRemaining,
   InMemoryWarrantyClaimStore,
   refundBindsDispute,
   validateClaimDescription,
@@ -1142,38 +1143,65 @@ describe("质保期 Dispute 裁决（Operator 提交 refund / reject，#1337）"
     expect(updated.amountCents).toBe(10_000);
   });
 
-  it("金额非法（超上限 1 分、0、负数、三位小数、非数字、全角数字）一律 GuaranteeAmountError，Dispute 不落裁决（验收标准 3）", async () => {
+  it("金额非法（0、负数、三位小数、非数字、全角数字）一律 GuaranteeAmountError 且不带 remainingCents，Dispute 不落裁决（验收标准 3）", async () => {
     const ctx = await disputedClaim();
 
-    for (const bad of [
-      "100.01", // 超上限 1 分
-      "0",
-      "-1",
-      "1.005",
-      "abc",
-      "",
-      "1e3",
-      "１００",
-    ]) {
-      await expect(
-        ctx.claims.submitDisputeVerdict("operator-1", ctx.raised.id, {
+    for (const bad of ["0", "-1", "1.005", "abc", "", "1e3", "１００"]) {
+      const caught = await ctx.claims
+        .submitDisputeVerdict("operator-1", ctx.raised.id, {
           kind: "refund",
           amount: bad,
-        }),
-      ).rejects.toThrow(GuaranteeAmountError);
+        })
+        .then(
+          () => undefined,
+          (error: unknown) => error,
+        );
+      expect(caught).toBeInstanceOf(GuaranteeAmountError);
+      // 命令层 parseGuaranteeAmount 拦下的（格式与 > 0）不带剩余额度
+      expect((caught as GuaranteeAmountError).remainingCents).toBeUndefined();
     }
-    // 数字 42 也不是合法输入（只认字符串）
-    await expect(
-      ctx.claims.submitDisputeVerdict("operator-1", ctx.raised.id, {
+    // 数字 42 也不是合法输入（只认字符串），同样不带剩余额度
+    const nonString = await ctx.claims
+      .submitDisputeVerdict("operator-1", ctx.raised.id, {
         kind: "refund",
         amount: 42,
-      }),
-    ).rejects.toThrow(GuaranteeAmountError);
+      })
+      .then(
+        () => undefined,
+        (error: unknown) => error,
+      );
+    expect(nonString).toBeInstanceOf(GuaranteeAmountError);
+    expect((nonString as GuaranteeAmountError).remainingCents).toBeUndefined();
 
     // 被挡下的那次不落任何裁决
     expect(
       (await ctx.store.getDisputeByClaim(ctx.raised.id))?.submittedAt,
     ).toBeUndefined();
+  });
+
+  it("金额超过单 Job 上限 1 分（100.01 > 100.00）：走 store 累计分支，错误带剩余额度 100.00，裁决不落、Claim 与账本不动（#3320 起的单次超上限口径，#3444 保持不变）", async () => {
+    const ctx = await disputedClaim();
+    const ledgerBefore = await ctx.repo.listLedgerEntries();
+    const claimBefore = await ctx.store.get(ctx.raised.id);
+
+    const caught = await ctx.claims
+      .submitDisputeVerdict("operator-1", ctx.raised.id, {
+        kind: "refund",
+        amount: "100.01",
+      })
+      .then(
+        () => undefined,
+        (error: unknown) => error,
+      );
+
+    expect(caught).toBeInstanceOf(GuaranteeAmountError);
+    // 上限 100.00 − 已占用 0 = 剩余 100.00（与路由超上限报错的金额同一来源）
+    expect((caught as GuaranteeAmountError).remainingCents).toBe(10_000);
+    expect(
+      (await ctx.store.getDisputeByClaim(ctx.raised.id))?.submittedAt,
+    ).toBeUndefined();
+    expect(await ctx.store.get(ctx.raised.id)).toEqual(claimBefore);
+    expect(await ctx.repo.listLedgerEntries()).toEqual(ledgerBefore);
   });
 
   it("reject 带了 amount：拒绝（GuaranteeAmountError），amount_cents 不落值", async () => {
@@ -1704,13 +1732,19 @@ describe("质保期 Dispute 财务确认（驳回 / 退款裁决结案，四眼�
     const ledgerAfterRepair = await ctx.repo.listLedgerEntries();
     const disputeBefore = await ctx.store.getDisputeByClaim(second.id);
 
-    // 30.00 已出资 + 70.01 > 100.00：提交时就抛错（不再等财务确认才 409）
-    await expect(
-      ctx.claims.submitDisputeVerdict("operator-1", second.id, {
+    // 30.00 已出资 + 70.01 > 100.00：提交时就抛错（不再等财务确认才 409），
+    // 剩余额度随错误带出（#3320）：100.00 − 已出资 30.00 = 70.00
+    const caught = await ctx.claims
+      .submitDisputeVerdict("operator-1", second.id, {
         kind: "refund",
         amount: "70.01",
-      }),
-    ).rejects.toThrow(GuaranteeAmountError);
+      })
+      .then(
+        () => undefined,
+        (error: unknown) => error,
+      );
+    expect(caught).toBeInstanceOf(GuaranteeAmountError);
+    expect((caught as GuaranteeAmountError).remainingCents).toBe(7_000);
     // 提交被挡下：Dispute 没有裁决留下，账本只有出资那两条
     expect(await ctx.store.getDisputeByClaim(second.id)).toEqual(disputeBefore);
     expect(await ctx.repo.listLedgerEntries()).toEqual(ledgerAfterRepair);
@@ -2512,6 +2546,29 @@ describe("返修指派（财务 Operator 另派 Worker，#458）", () => {
     expect(reassigned.closedAt).toEqual(TIMEOUT_DUE);
   });
 
+  it("返修费本身超过单 Job 上限：命令层 parseGuaranteeAmount 拦下，GuaranteeAmountError 不带 remainingCents，Claim、返修单与账本都不动（#3444）", async () => {
+    const ctx = await refusedClaim();
+    await seedAssignee(ctx);
+    const ledgerBefore = await ctx.repo.listLedgerEntries();
+    const claimBefore = await ctx.store.get(ctx.raised.id);
+
+    // 上限即 Job 价格 100.00，100.01 在进 store 之前就被拦下
+    const caught = await ctx.claims
+      .assignRepair("operator-1", ctx.raised.id, "w2", "100.01")
+      .then(
+        () => undefined,
+        (error: unknown) => error,
+      );
+
+    expect(caught).toBeInstanceOf(GuaranteeAmountError);
+    // 命令层拿不到已占用额度，不填 remainingCents（#3378 decided 选 A，
+    // 单 Job 上限的剩余额度显示归 #3448）
+    expect((caught as GuaranteeAmountError).remainingCents).toBeUndefined();
+    expect(await ctx.store.get(ctx.raised.id)).toEqual(claimBefore);
+    expect(await ctx.store.getRepairByClaim(ctx.raised.id)).toBeUndefined();
+    expect(await ctx.repo.listLedgerEntries()).toEqual(ledgerBefore);
+  });
+
   it("被指派者不合法：原 Worker、不存在的账号、非 Worker 角色一律 WarrantyRepairWorkerError，状态、返修单与账本不变", async () => {
     const ctx = await refusedClaim();
     await seedAssignee(ctx);
@@ -2544,7 +2601,7 @@ describe("返修指派（财务 Operator 另派 Worker，#458）", () => {
     expect(await ctx.repo.listLedgerEntries()).toEqual(ledgerBefore);
   });
 
-  it("被 Ban 的 Worker 不能被指派：WarrantyRepairWorkerError，Claim 状态、返修单与账本不变", async () => {
+  it("被 Ban 的 Worker 不能被指派：专用子类 WarrantyRepairWorkerBannedError（#3329），Claim 状态、返修单与账本不变", async () => {
     const ctx = await refusedClaim();
     // setup 不建用户（w1、w2 都不是 users 行），banWorker 对不存在的
     // 用户抛错，先落被 Ban 的第三名 Worker。
@@ -2566,6 +2623,10 @@ describe("返修指派（财务 Operator 另派 Worker，#458）", () => {
     const error = await p.catch((e: unknown) => e);
     expect(error).toBeInstanceOf(Error);
     expect((error as Error).message).not.toContain("serious violation");
+    // 专用的子类（#3329）：路由按 name 映射成「被禁用」的字段提示，与
+    // 其他原因（原 Worker、账号不存在、角色不对）的通用提示分开。仍是
+    // WarrantyRepairWorkerError（上面的 toThrow 与既有判断都不变）。
+    expect((error as Error).name).toBe("WarrantyRepairWorkerBannedError");
 
     expect((await ctx.store.get(ctx.raised.id))?.status).toBe("refused");
     expect(await ctx.store.getRepairByClaim(ctx.raised.id)).toBeUndefined();
@@ -3803,6 +3864,22 @@ describe("validateClaimDescription（外部输入）", () => {
         lang: string;
       }),
     ).toThrow(/must be an object/);
+  });
+});
+
+// 剩余额度是页面提示与服务端校验共用的数（#3444）：上限 − 已占用，
+// 占用超过上限时回 0，不为负。
+describe("guaranteeRemaining（剩余 Guarantee 额度，#3444）", () => {
+  it("上限 12000、已占用 3000 时为 9000", () => {
+    expect(guaranteeRemaining(12_000, 3_000)).toBe(9_000);
+  });
+
+  it("占用恰好等于上限时为 0", () => {
+    expect(guaranteeRemaining(10_000, 10_000)).toBe(0);
+  });
+
+  it("占用超过上限时回 0，不为负", () => {
+    expect(guaranteeRemaining(10_000, 12_000)).toBe(0);
   });
 });
 

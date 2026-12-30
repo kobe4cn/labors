@@ -31,6 +31,10 @@ export default {
   // 「Awaiting payment」——那种单要本人去付款页付款，Organization 名义的
   // 单是平台向 Organization 绑定的付款方式扣款（ADR 0010），等 webhook。
   "requester.status.processingPayment": "Processing payment",
+  // 付款回跳后 webhook 还没到、页面自动等待的中间态（#3406）：付款记录
+  // 已成功但 Job 还没推进，状态签先换成这个，计满轮询上限回到
+  // 「Awaiting payment」。
+  "requester.status.confirmingPayment": "Confirming payment",
   // 已判 No-show 的 grabbed 单的详情页状态签（#2660）：Worker 是被
   // 规则判定的，不是主动退出，不再用 withdrawn 的「Worker withdrew」。
   "requester.status.noShow": "No-show",
@@ -161,6 +165,10 @@ export default {
     "This Job wasn't posted",
   "requester.postJob.orgError.paymentFailed.body":
     "You can try again, or post under your own name.",
+  // 503 提示（#3415）：限流时请求没被网关受理，可以断言「未扣款」。
+  "requester.postJob.paymentBusy.title": "Payment service is busy",
+  "requester.postJob.paymentBusy.body":
+    "Please try again in a moment. You have not been charged.",
   "requester.postJob.error.required": "This field is required.",
   "requester.postJob.error.invalidPrice": "Enter a valid amount, e.g. 150 or 150.50.",
   // 表单长度上限与价格 0 的字段错误（#170）；不回显用户输入。
@@ -281,9 +289,12 @@ export default {
   "requester.jobDetail.totalNotCharged": "Total (not charged)",
   // #2809：Organization 名义等扣款结果的单，与状态签「Processing payment」一致。
   "requester.jobDetail.totalProcessingPayment": "Total due (processing payment)",
+  // #3423：个人付款回跳等 webhook（#3406 的 confirming 状态），与状态签
+  // 「Confirming payment」一致；轮询计满后一起回落「Total due (awaiting payment)」。
+  "requester.jobDetail.totalConfirmingPayment": "Total due (confirming payment)",
   // 付款回跳后的自动等待（#1874）：webhook 通常晚约 1 秒到，页面在付款
   // 记录推进前每 2 秒重新取数；等待期间这条提示替代 Pay now 按钮。
-  "requester.jobDetail.confirmingPayment.title": "Confirming your payment",
+  "requester.jobDetail.confirmingPayment.title": "Confirming payment",
   "requester.jobDetail.confirmingPayment.body":
     "We are waiting for the payment confirmation. This page updates automatically — it usually takes only a few seconds.",
   // Organization 名义扣款的中间态提示（#2809）：等 webhook 推进期间显示，
@@ -365,6 +376,11 @@ export default {
     "You don't have permission to use the Organization's payment method to raise the price.",
   "requester.jobDetail.changePrice.error.paymentLimitExceeded":
     "Raising the price would exceed your per-job payment limit for the Organization.",
+  // 无付款权限的 Member 的加价提示（#3421，ADR 0010）：改价表单保留
+  // 降价，提示常驻输入框下方；加价被拒的错误文案用上面的
+  // paymentNotAuthorized。写法同 topUp.noPermission。
+  "requester.jobDetail.changePrice.noIncreasePermission":
+    "Raising the price needs to be done by a member with permission to pay",
   // 待补付（#2124，ADR 0018）：价格明细旁的徽章、到账后生效的新价格与
   // 去付款页的入口；金额行在下面的链接上方。
   "requester.jobDetail.topUp.pendingBadge": "Top-up pending",
@@ -641,6 +657,10 @@ export default {
   "requester.jobDetail.warranty.endsOnPrefix": "Warranty ends on ",
   // 质保期已过、也没有未结束的 Claim：区块只剩到期日和这一句。
   "requester.jobDetail.warranty.ended": "The warranty period has ended.",
+  // Guarantee 赔付已达每单上限（#3320）：仍在本单质保期内，但额度用尽，
+  // 不再给发起返修申请的表单（Core 侧累计检查照旧兜底，不会多赔）。
+  "requester.jobDetail.warranty.guaranteeExhausted":
+    "This job's Guarantee allowance is used up, so no new Warranty Claim can be requested.",
   "requester.jobDetail.warranty.hint":
     "If something is wrong with the finished work, describe it here and the worker will fix it for free under warranty.",
   "requester.jobDetail.warranty.descriptionLabel": "What needs fixing",
