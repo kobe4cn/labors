@@ -1176,7 +1176,9 @@ describe("/requester/jobs/:jobId 渲染：待付款 / 支付失败的单金额�
   // Pay now——付款可能已在推进，再点会建新的 PaymentIntent；换成
   // 「付款确认中」提示（info，role="status"，整页只有这一个）。
   // #3406：状态签同换「Confirming payment」，不再停在「Awaiting payment」。
-  it("en 待付款、付款回跳等待中：状态签与提示都是「Confirming payment」，没有 Pay now 按钮", () => {
+  // #3423：合计行也换成「Total due (confirming payment)」，整页不再出现
+  // 「awaiting payment」（验收标准 1）。
+  it("en 待付款、付款回跳等待中：状态签、提示与合计行都是「Confirming payment」，没有 Pay now 按钮", () => {
     const html = renderDetail({
       ...PENDING,
       canPay: true,
@@ -1184,8 +1186,7 @@ describe("/requester/jobs/:jobId 渲染：待付款 / 支付失败的单金额�
     });
 
     // 状态签存在且唯一（#1101），按元素断言文字：不再是「Awaiting
-    // payment」（合计行仍是「Total due (awaiting payment)」，整页的
-    // 否定断言会空过，只按状态签元素断）。
+    // payment」。
     const badge = badges(html);
     expect(badge).toHaveLength(1);
     expect(badgeText(badge[0]!)).toBe("Confirming payment");
@@ -1196,9 +1197,18 @@ describe("/requester/jobs/:jobId 渲染：待付款 / 支付失败的单金额�
     expect(html).toContain("updates automatically");
     expect(payLinks(html)).toHaveLength(0);
     expect(textsOf(html, "a")).not.toContain("Pay now");
+    // 合计行也换成「付款确认中」（#3423）：三行金额的标签依次是 Job
+    // 价格、Service Fee、合计；整页不出现「awaiting payment」。
+    const card = priceCard(html, "Job price");
+    expect(priceRows(card).map((row) => row[0])).toEqual([
+      "Job price",
+      "Service Fee",
+      "Total due (confirming payment)",
+    ]);
+    expect(html.toLowerCase()).not.toContain("awaiting payment");
   });
 
-  it("zh-CN 待付款、付款回跳等待中：状态签与提示都是「付款确认中」，没有「去付款」按钮", () => {
+  it("zh-CN 待付款、付款回跳等待中：状态签、提示与合计行都是「付款确认中」，没有「去付款」按钮", () => {
     const html = renderDetail(
       { ...PENDING, canPay: true, awaitingPaymentConfirmation: true },
       "zh-CN",
@@ -1208,12 +1218,16 @@ describe("/requester/jobs/:jobId 渲染：待付款 / 支付失败的单金额�
     expect(badge).toHaveLength(1);
     expect(badgeText(badge[0]!)).toBe("付款确认中");
     expect(html.match(/role="status"/g) ?? []).toHaveLength(1);
-    expect((html.match(/付款确认中/g) ?? []).length).toBe(2);
+    // 状态签、提示标题、合计行「合计（付款确认中）」各一次（共 3）。
+    expect((html.match(/付款确认中/g) ?? []).length).toBe(3);
     expect(html).toContain("无需手动刷新");
     expect(payLinks(html)).toHaveLength(0);
     expect(textsOf(html, "a")).not.toContain("去付款");
     // 英文文案不出现（字典按语言取，不串）。
     expect(textsOf(html, "a")).not.toContain("Pay now");
+    // 合计行换成「合计（付款确认中）」（#3423），整页不出现「待付款」。
+    expect((html.match(/合计（付款确认中）/g) ?? []).length).toBe(1);
+    expect(html).not.toContain("待付款");
   });
 
   // #2809：以 Organization 名义发布（publishedBy 有值）的待付款单，平台

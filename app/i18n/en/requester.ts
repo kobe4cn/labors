@@ -289,6 +289,9 @@ export default {
   "requester.jobDetail.totalNotCharged": "Total (not charged)",
   // #2809：Organization 名义等扣款结果的单，与状态签「Processing payment」一致。
   "requester.jobDetail.totalProcessingPayment": "Total due (processing payment)",
+  // #3423：个人付款回跳等 webhook（#3406 的 confirming 状态），与状态签
+  // 「Confirming payment」一致；轮询计满后一起回落「Total due (awaiting payment)」。
+  "requester.jobDetail.totalConfirmingPayment": "Total due (confirming payment)",
   // 付款回跳后的自动等待（#1874）：webhook 通常晚约 1 秒到，页面在付款
   // 记录推进前每 2 秒重新取数；等待期间这条提示替代 Pay now 按钮。
   "requester.jobDetail.confirmingPayment.title": "Confirming payment",
