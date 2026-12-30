@@ -673,6 +673,27 @@ test.describe.serial("工单资金流水页（#2822）", () => {
         .locator("main dt", { hasText: "退款合计" })
         .locator("xpath=following-sibling::dd");
       await expect(refundedTotal).toHaveText(nzd(12_000 + 600 + 370));
+
+      // Variation 单的中文类型格（#3523）：首付行仍是「支付手续费」，
+      // Variation 行是「Variation 支付手续费」，两行方向相同。
+      await page.goto(`/operator/jobs/${variationJobId}/ledger`);
+      const zhVariationFeeRows = page
+        .getByRole("table")
+        .locator("tbody tr")
+        .filter({ hasText: "发单方 → 支付手续费" });
+      await expect(zhVariationFeeRows).toHaveCount(2);
+      await expect(zhVariationFeeRows.nth(0).locator("td").nth(1)).toHaveText(
+        "支付手续费",
+      );
+      await expect(zhVariationFeeRows.nth(0).locator("td").nth(2)).toHaveText(
+        "NZ$3.70",
+      );
+      await expect(zhVariationFeeRows.nth(1).locator("td").nth(1)).toHaveText(
+        "Variation 支付手续费",
+      );
+      await expect(zhVariationFeeRows.nth(1).locator("td").nth(2)).toHaveText(
+        "NZ$1.15",
+      );
     },
   );
 
