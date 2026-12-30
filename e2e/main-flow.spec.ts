@@ -3030,7 +3030,9 @@ test.describe.serial("主链路", () => {
   test("发布页：确认步骤后 Organization 授权被撤销，返回修改时提示名义不可用且不切回个人（#2007）", async () => {
     const page = requesterPage!;
     const org = await seedE2eOrganization("E2E Revoked Org Ltd");
-    await page.goto("/requester/jobs/new");
+    // networkidle 同 3018、3036：进发布页先等稳定（水合改完受控
+    // select）再切语言（#3570）。
+    await page.goto("/requester/jobs/new", { waitUntil: "networkidle" });
     await switchLang(page, "zh-CN", "/requester/jobs/new");
     try {
       await page.goto("/requester/jobs/new", { waitUntil: "networkidle" });
@@ -15250,8 +15252,26 @@ test.describe.serial("主链路", () => {
       page.getByText("The English version is binding.", { exact: true }),
     ).toBeVisible();
     await expect(page.getByText("Machine translated")).toHaveCount(0);
-    await page.getByText("Original", { exact: true }).click();
-    await expect(page.getByText("需要把沙发搬上三楼。")).toBeVisible();
+    // 「Original」点击区在 393 宽手机视口下至少 44px（#3563，接 #3561）：
+    // 量 summary 的实际高度；点它下沿（文字行外、44px 框内）也能展开，
+    // 再点上沿收起。
+    const workerViewport = page.viewportSize();
+    await page.setViewportSize({ width: 393, height: 852 });
+    try {
+      const workerOriginal = page.getByText("Original", { exact: true });
+      const workerBox = await workerOriginal.boundingBox();
+      expect(workerBox?.height ?? 0).toBeGreaterThanOrEqual(44);
+      await workerOriginal.click({
+        position: { x: 10, y: (workerBox?.height ?? 44) - 3 },
+      });
+      await expect(page.getByText("需要把沙发搬上三楼。")).toBeVisible();
+      await workerOriginal.click({ position: { x: 10, y: 3 } });
+      await expect(page.getByText("需要把沙发搬上三楼。")).toBeHidden();
+      await workerOriginal.click();
+      await expect(page.getByText("需要把沙发搬上三楼。")).toBeVisible();
+    } finally {
+      if (workerViewport) await page.setViewportSize(workerViewport);
+    }
 
     await requester.goto(`/requester/jobs/${variationJob.id}`);
     await expect(
@@ -15270,7 +15290,12 @@ test.describe.serial("主链路", () => {
       requester.getByText("The English version is binding.", { exact: true }),
     ).toBeVisible();
     await expect(requester.getByText("Machine translated")).toHaveCount(0);
-    await requester.getByText("Original", { exact: true }).click();
+    // Requester 详情用同一个 VariationNoteText，点击区一起是 44px（#3563）。
+    const requesterOriginal = requester.getByText("Original", { exact: true });
+    expect(
+      (await requesterOriginal.boundingBox())?.height ?? 0,
+    ).toBeGreaterThanOrEqual(44);
+    await requesterOriginal.click();
     await expect(requester.getByText("需要把沙发搬上三楼。")).toBeVisible();
     // 价格区的支付手续费只取首次付款（#2994）：第 5 步批准后账本多了一条
     // Variation Payment Fee（172），价格区仍是 NZ$3.70、合计 NZ$129.70。
@@ -28795,7 +28820,7 @@ test.describe.serial("主链路", () => {
   // PAYABLE:worker-2、RECOVERY:<原 Worker> → GUARANTEE，各 5000）；确认
   // 之前这张单的账本条数不变。验收会给新 Worker 多出一笔 Payout、确认会
   // 记账，所以排在主链路最后，不影响前面 Payout / Recovery 的金额断言。
-  test("另派返修全程：财务把 refused 的 Claim 另派给 worker-2（NZ$50），worker-2 从 Repairs 分组进返修单提交，requester-1 在 Job 详情确认后 Claim closed、返修费两条账入账，确认前账本条数不变，确认后 worker-2 的返修单页不再有门牌地址（#1595、#1596）", async () => {
+  test("另派返修全程：财务把 refused 的 Claim 另派给 worker-2（NZ$50），worker-2 从 Repairs 分组进返修单提交，requester-1 在 Job 详情确认后 Claim closed、返修费两条账入账，确认前账本条数不变，确认后 worker-2 的返修单页不再有门牌地址（#1595、#1596）；原 Worker 恰好收到一条不带金额的 Recovery 通知，点进原 Assignment（#3516）", async ({ browser }) => {
     const claimWorkerPhone = "+64210000164";
     const claimWorker = await repo.createUser({
       phone: claimWorkerPhone,
@@ -29163,6 +29188,71 @@ test.describe.serial("主链路", () => {
       ).toBeVisible();
     } finally {
       await switchLang(worker2, "en", "/worker/earnings");
+    }
+
+    // 11. #3516：确认（Recovery 记入原 Worker 名下）后，原 Worker 恰好收到
+    //     一条 warrantyRecoveryRecorded，参数只有 id、没有金额；返修 Worker
+    //     和 Requester 都不收这条（另派、提交时不发由 warranty-claim.test.ts
+    //     的 #3516 用例锁住）。原 Worker 登录（新 context）打开通知页：iPhone 15
+    //     视口下中英文各看到这条、正文不含 "$"；点它进原 Assignment 页。
+    const recoveryRows = (
+      await pool.query<{ user_id: string; params: Record<string, unknown> }>(
+        `select user_id, params from notifications
+          where kind = 'warrantyRecoveryRecorded' and params->>'claimId' = $1`,
+        [claimId],
+      )
+    ).rows;
+    expect(recoveryRows).toHaveLength(1);
+    expect(recoveryRows[0]?.user_id).toBe(claimWorker.id);
+    expect(recoveryRows[0]?.params).toEqual({
+      jobId: job.id,
+      assignmentId: assignment.id,
+      claimId,
+    });
+    const recoveryContext = await browser.newContext({
+      baseURL: process.env.E2E_BASE_URL,
+      viewport: { width: 393, height: 852 },
+      deviceScaleFactor: 3,
+    });
+    const recoveryPage = await recoveryContext.newPage();
+    try {
+      await login(recoveryPage, claimWorkerPhone, "/worker/notifications");
+      await expect(recoveryPage).toHaveURL("/worker/notifications");
+      const zhItem = recoveryPage.getByRole("button", {
+        name: `工单「${jobTitle}」的质保赔付已由平台先行支付，并为你记了一笔 Recovery`,
+      });
+      await switchLang(recoveryPage, "zh-CN", "/worker/notifications");
+      await expect(zhItem).toHaveCount(1);
+      await expect(zhItem).toBeVisible();
+      await expect(zhItem).not.toContainText("$");
+      await recoveryPage.screenshot({
+        path: "test-results/worker-3516-recovery-notification-zh-393.png",
+      });
+      expect(
+        await pngSize("test-results/worker-3516-recovery-notification-zh-393.png"),
+      ).toEqual({ width: 393 * 3, height: 852 * 3 });
+      await switchLang(recoveryPage, "en", "/worker/notifications");
+      const enItem = recoveryPage.getByRole("button", {
+        name: `The platform paid a warranty refund for job "${jobTitle}" and recorded a Recovery against you`,
+      });
+      await expect(enItem).toHaveCount(1);
+      await expect(enItem).toBeVisible();
+      await expect(enItem).not.toContainText("$");
+      await recoveryPage.screenshot({
+        path: "test-results/worker-3516-recovery-notification-en-393.png",
+      });
+      expect(
+        await pngSize("test-results/worker-3516-recovery-notification-en-393.png"),
+      ).toEqual({ width: 393 * 3, height: 852 * 3 });
+      await enItem.click();
+      await expect(recoveryPage).toHaveURL(
+        `/worker/assignments/${assignment.id}`,
+      );
+      await expect(
+        recoveryPage.getByRole("heading", { level: 1, name: jobTitle }),
+      ).toBeVisible();
+    } finally {
+      await recoveryContext.close();
     }
   });
 

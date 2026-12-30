@@ -2,21 +2,30 @@
 // 入口）：Operator 在后台导航 → Credentials 审核队列里通过一条、驳回另一
 // 条——不填理由点「Reject」回 400、该行显示理由必填错误且记录仍在队列；
 // 填了理由再驳回，记录退出队列；Worker 从「我的」→「My credentials」进入，
-// 被驳回的卡片显示理由原文，已通过的卡片没有理由这一项。
+// 被驳回的卡片显示理由，已通过的卡片没有理由这一项。
+//
+// 驳回理由按 Worker 语言机翻（#3537，#3517 场景 e2e）：理由是 Operator 写
+// 的中文，en 界面的 Worker 看到英文译文、「Machine translated」标记，点
+// 「Show original」看到中文原文；zh-CN 界面与理由同语言，直接显示原文、
+// 没有标记。e2e 的翻译上游是一律回 503 的桩，en 译文直接往
+// content_translations 预置（sourceHashOf 定位，用完删掉，写法同
+// worker-ban.spec.ts）；不预置译文时（上游 503）页面照常 200、显示原文、
+// 没有标记。
 //
 // 通知直达锚点（#3067）：Worker 另从顶栏铃铛（Worker 端通知入口，不在
-// 底部导航）进通知页，驳回通知那一行唯一且含理由原文；点它落回
-// Credentials 列表并滚到被驳回的那张卡（URL 带 #cred-<id>，卡片在视口
-// 内）。
+// 底部导航）进通知页，驳回通知那一行唯一且含理由（#3536 起按机翻插译文）；
+// 点它落回 Credentials 列表并滚到被驳回的那张卡（URL 带 #cred-<id>，
+// 卡片在视口内）。
 //
 // 机器翻译（#3536）：en 界面的 Worker 看中文驳回理由的通知——预置了
 // 译文时正文插英文译文、条目下有「Machine translated」，「Show
 // original」展开区里是完整中文原文；不预置（上游桩 503）时正文是中文
 // 原文、没有标记与展开区。
 //
-// 截图（#2800 验收标准 3 + #3067）：Operator 表单桌面截图一张；Worker 的
-// credentials 页与通知页在 iPhone 15（393×852@DPR3）与 Pixel 8
-// （412×915@DPR2.625）各一张，挂成测试附件供 PR 的 Browser check 引用。
+// 截图（#2800 验收标准 3 + #3067 + #3537 验收标准 3）：Operator 表单桌面
+// 截图一张；Worker 的 credentials 页（en 译文）与通知页在 iPhone 15
+// （393×852@DPR3）与 Pixel 8（412×915@DPR2.625）各一张，另有 credentials
+// 页的中文界面一张（iPhone 15），挂成测试附件供 PR 的 Browser check 引用。
 // DEVICES、takeShot、storageState 换视口的写法照
 // e2e/identity-verification-scenario.spec.ts，DPR 写法照
 // refund-registration-mobile.spec.ts。
@@ -38,6 +47,7 @@ import { pngSize } from "./support/job-map";
 import { loginSoon } from "./support/login";
 import { clickNav, forbidDirectNavigation } from "./support/navigation";
 import { fullPageScreenshot } from "./support/screenshot";
+import { switchLang } from "./support/lang";
 
 const WORKER_ID = "worker-2800";
 const WORKER_PHONE = "+64210002801";
@@ -259,113 +269,211 @@ test.describe.serial("Credential 驳回理由场景", () => {
     expect(rejectedRows.rows).toHaveLength(1);
     const credentialId = rejectedRows.rows[0]!.id as string;
 
-    // Worker：两种机型从「我的」进 Credentials，驳回卡片显示理由原文，
-    // 已通过的卡片没有理由项。
-    for (const device of DEVICES) {
-      const context = await browser.newContext({
-        viewport: device.viewport,
-        deviceScaleFactor: device.dpr,
+    // 预置理由的 en 译文（#3537）：e2e 的翻译上游是一律回 503 的桩，译文
+    // 直接写 content_translations（sourceHash 定位，中文理由推断为
+    // zh-CN）；用完删掉，不影响别的用例断言原文。
+    const sourceHash = sourceHashOf({ text: REJECT_REASON, lang: "zh-CN" });
+    await pool.query(
+      `insert into content_translations (source_hash, target_lang, translated, created_at)
+       values ($1, 'en', $2, now())
+       on conflict (source_hash, target_lang) do update set translated = excluded.translated`,
+      [sourceHash, REJECT_REASON_EN],
+    );
+    try {
+      // Worker：两种机型从「我的」进 Credentials，en 界面的驳回卡片显示
+      // 英文译文与机翻标记、可展开看原文（#3537），已通过的卡片没有理由项。
+      for (const device of DEVICES) {
+        const context = await browser.newContext({
+          viewport: device.viewport,
+          deviceScaleFactor: device.dpr,
+          storageState: workerState,
+        });
+        try {
+          const worker = await context.newPage();
+          await worker.goto("/worker/me");
+          forbidDirectNavigation(worker);
+          await clickNav(worker, /^Worker main navigation$/, /^Me$/);
+          await worker
+            .getByRole("link", { name: "My credentials", exact: true })
+            .click();
+          await expect(worker).toHaveURL(/\/worker\/credentials$/);
+
+          const rejectedRegion = worker.getByRole("region", {
+            name: "Public Liability Insurance",
+          });
+          await expect(rejectedRegion).toHaveCount(1);
+          await expect(rejectedRegion.getByText("Rejected")).toBeVisible();
+          await expect(
+            rejectedRegion.getByText("Reason for rejection"),
+          ).toBeVisible();
+          const reasonBlock = rejectedRegion.getByTestId(
+            "credential-reject-reason",
+          );
+          // en 界面（#3537）：显示英文译文与「Machine translated」标记，
+          // 中文原文收在「Show original」展开区里、收起时不可见。
+          await expect(
+            reasonBlock.getByText(REJECT_REASON_EN, { exact: true }),
+          ).toBeVisible();
+          await expect(
+            reasonBlock.getByText("Machine translated", { exact: true }),
+          ).toBeVisible();
+          await expect(reasonBlock.getByText(REJECT_REASON)).toBeHidden();
+          await reasonBlock.getByText("Show original").click();
+          await expect(
+            reasonBlock.getByText(REJECT_REASON, { exact: true }),
+          ).toBeVisible();
+
+          const verifiedRegion = worker.getByRole("region", {
+            name: "Police Vetting",
+          });
+          await expect(verifiedRegion).toHaveCount(1);
+          await expect(verifiedRegion.getByText("Verified")).toBeVisible();
+          // 已通过的卡片没有「驳回理由」项（先断言卡片在，否定断言不空过）。
+          await expect(
+            verifiedRegion.getByTestId("credential-reject-reason"),
+          ).toHaveCount(0);
+
+          await takeShot(
+            testInfo,
+            `cred-2800-worker-${device.key}-credentials.png`,
+            worker,
+            device.viewport,
+            { full: true, dpr: device.dpr },
+          );
+
+          // 通知直达锚点（#3067）：装了走通约束，进通知页必须点顶栏铃铛
+          // （Worker 端的通知入口，不在底部导航）。铃铛名称带未读数时是
+          // 「Notifications (N unread)」，点开通知归零后回到不带数的形态，
+          // 正则兼容两种。
+          const bell = worker.getByRole("link", {
+            name: /^Notifications( \(\d+ unread\))?$/,
+          });
+          await expect(bell).toHaveCount(1);
+          await bell.click();
+          await expect(worker).toHaveURL(/\/worker\/notifications$/);
+
+          // 驳回通知那一行唯一且含理由（按行元素断言，理由在行内文案里；
+          // 此时预置了译文，#3536 起通知正文插英文译文）。已通过的核验也
+          // 各有一条通知，行数不止一条，按译文圈出驳回那行。
+          const rejectNotice = worker
+            .getByRole("listitem")
+            .filter({ hasText: REJECT_REASON_EN });
+          await expect(rejectNotice).toHaveCount(1);
+          await expect(rejectNotice.getByRole("button")).toContainText(
+            REJECT_REASON_EN,
+          );
+          await takeShot(
+            testInfo,
+            `cred-2800-worker-${device.key}-notifications.png`,
+            worker,
+            device.viewport,
+            { full: true, dpr: device.dpr },
+          );
+
+          // 点通知：<Form> 的 .data POST，成功 redirect 同样是 202；落回
+          // Credentials 列表并滚到被驳回那张卡（URL 带 #cred-<id>，卡片在
+          // 视口内，仍显示 rejected 状态与理由）。滚动实测：卡片不高，不滚
+          // 也可能整个落进视口，所以再断言内容区真的滚过——页面加载时
+          // ScrollContainerReset 把内容区归零，锚点跳转必须把它滚到非零
+          // （取条目最近的滚动容器，Worker 外壳的内容区是 div 标记的那个，
+          // root 外层还有一个同名标记）。
+          const noticeClick = worker.waitForResponse(
+            (response) =>
+              response.request().method() === "POST" &&
+              new URL(response.url()).pathname.startsWith("/worker/notifications"),
+          );
+          await rejectNotice.getByRole("button").click();
+          expect((await noticeClick).status()).toBe(202);
+          await expect(worker).toHaveURL(
+            new RegExp(`/worker/credentials#cred-${credentialId}$`),
+          );
+          await expect(rejectedRegion).toBeInViewport();
+          await expect
+            .poll(() =>
+              rejectedRegion.evaluate((el) => {
+                const scroller = el.closest("[data-scroll-reset]");
+                return scroller instanceof HTMLElement ? scroller.scrollTop : -1;
+              }),
+            )
+            .toBeGreaterThan(0);
+          await expect(rejectedRegion.getByText("Rejected")).toBeVisible();
+          await expect(
+            rejectedRegion
+              .getByTestId("credential-reject-reason")
+              .getByText(REJECT_REASON_EN, { exact: true }),
+          ).toBeVisible();
+        } finally {
+          await context.close();
+        }
+      }
+
+      // zh-CN 界面（#3537 验收标准 3 的中文截图）：理由与界面同语言，
+      // 显示原文、没有标记与展开区；iPhone 15 再截一张中文整页图。
+      const zhContext = await browser.newContext({
+        viewport: IPHONE_15,
+        deviceScaleFactor: 3,
         storageState: workerState,
       });
       try {
-        const worker = await context.newPage();
-        await worker.goto("/worker/me");
-        forbidDirectNavigation(worker);
-        await clickNav(worker, /^Worker main navigation$/, /^Me$/);
-        await worker
+        const zhWorker = await zhContext.newPage();
+        await zhWorker.goto("/worker/me");
+        forbidDirectNavigation(zhWorker);
+        await clickNav(zhWorker, /^Worker main navigation$/, /^Me$/);
+        await zhWorker
           .getByRole("link", { name: "My credentials", exact: true })
           .click();
-        await expect(worker).toHaveURL(/\/worker\/credentials$/);
-
-        const rejectedRegion = worker.getByRole("region", {
-          name: "Public Liability Insurance",
-        });
-        await expect(rejectedRegion).toHaveCount(1);
-        await expect(rejectedRegion.getByText("Rejected")).toBeVisible();
+        await expect(zhWorker).toHaveURL(/\/worker\/credentials$/);
+        await switchLang(zhWorker, "zh-CN", "/worker/credentials");
+        const zhReason = zhWorker.getByTestId("credential-reject-reason");
+        await expect(zhReason).toHaveCount(1);
+        // 先断言原文在，下面的否定断言才不是空过。
         await expect(
-          rejectedRegion.getByText("Reason for rejection"),
+          zhReason.getByText(REJECT_REASON, { exact: true }),
         ).toBeVisible();
+        await expect(zhReason.getByText(REJECT_REASON_EN)).toHaveCount(0);
         await expect(
-          rejectedRegion.getByTestId("credential-reject-reason"),
-        ).toHaveText(REJECT_REASON);
-
-        const verifiedRegion = worker.getByRole("region", {
-          name: "Police Vetting",
-        });
-        await expect(verifiedRegion).toHaveCount(1);
-        await expect(verifiedRegion.getByText("Verified")).toBeVisible();
-        // 已通过的卡片没有「驳回理由」项（先断言卡片在，否定断言不空过）。
-        await expect(
-          verifiedRegion.getByTestId("credential-reject-reason"),
+          zhReason.getByText("机器翻译", { exact: true }),
         ).toHaveCount(0);
-
-        await takeShot(
-          testInfo,
-          `cred-2800-worker-${device.key}-credentials.png`,
-          worker,
-          device.viewport,
-          { full: true, dpr: device.dpr },
-        );
-
-        // 通知直达锚点（#3067）：装了走通约束，进通知页必须点顶栏铃铛
-        // （Worker 端的通知入口，不在底部导航）。铃铛名称带未读数时是
-        // 「Notifications (N unread)」，点开通知归零后回到不带数的形态，
-        // 正则兼容两种。
-        const bell = worker.getByRole("link", {
-          name: /^Notifications( \(\d+ unread\))?$/,
-        });
-        await expect(bell).toHaveCount(1);
-        await bell.click();
-        await expect(worker).toHaveURL(/\/worker\/notifications$/);
-
-        // 驳回通知那一行唯一且含理由原文（按行元素断言，理由在行内文案里）。
-        // 已通过的核验也各有一条通知，行数不止一条，按理由圈出驳回那行。
-        const rejectNotice = worker
-          .getByRole("listitem")
-          .filter({ hasText: REJECT_REASON });
-        await expect(rejectNotice).toHaveCount(1);
-        await expect(rejectNotice.getByText(REJECT_REASON)).toBeVisible();
-        await takeShot(
-          testInfo,
-          `cred-2800-worker-${device.key}-notifications.png`,
-          worker,
-          device.viewport,
-          { full: true, dpr: device.dpr },
-        );
-
-        // 点通知：<Form> 的 .data POST，成功 redirect 同样是 202；落回
-        // Credentials 列表并滚到被驳回那张卡（URL 带 #cred-<id>，卡片在
-        // 视口内，仍显示 rejected 状态与理由）。滚动实测：卡片不高，不滚
-        // 也可能整个落进视口，所以再断言内容区真的滚过——页面加载时
-        // ScrollContainerReset 把内容区归零，锚点跳转必须把它滚到非零
-        // （取条目最近的滚动容器，Worker 外壳的内容区是 div 标记的那个，
-        // root 外层还有一个同名标记）。
-        const noticeClick = worker.waitForResponse(
-          (response) =>
-            response.request().method() === "POST" &&
-            new URL(response.url()).pathname.startsWith("/worker/notifications"),
-        );
-        await rejectNotice.getByRole("button").click();
-        expect((await noticeClick).status()).toBe(202);
-        await expect(worker).toHaveURL(
-          new RegExp(`/worker/credentials#cred-${credentialId}$`),
-        );
-        await expect(rejectedRegion).toBeInViewport();
-        await expect
-          .poll(() =>
-            rejectedRegion.evaluate((el) => {
-              const scroller = el.closest("[data-scroll-reset]");
-              return scroller instanceof HTMLElement ? scroller.scrollTop : -1;
-            }),
-          )
-          .toBeGreaterThan(0);
-        await expect(rejectedRegion.getByText("Rejected")).toBeVisible();
         await expect(
-          rejectedRegion.getByTestId("credential-reject-reason"),
-        ).toHaveText(REJECT_REASON);
+          zhReason.getByText("查看原文", { exact: true }),
+        ).toHaveCount(0);
+        await takeShot(
+          testInfo,
+          "cred-3537-worker-iphone15-credentials-zh.png",
+          zhWorker,
+          IPHONE_15,
+          { full: true, dpr: 3 },
+        );
+
+        // 上游失败分支（验收标准 2）：删掉预置译文，e2e 的翻译上游默认
+        // 就是 503 桩——en 界面照常 200、显示原文、没有标记。
+        await pool.query(
+          "delete from content_translations where source_hash = $1 and target_lang = 'en'",
+          [sourceHash],
+        );
+        const reloaded = zhWorker.waitForResponse(
+          (response) =>
+            response.request().method() === "GET" &&
+            new URL(response.url()).pathname === "/worker/credentials",
+        );
+        await switchLang(zhWorker, "en", "/worker/credentials");
+        expect((await reloaded).status()).toBe(200);
+        const enReason = zhWorker.getByTestId("credential-reject-reason");
+        await expect(
+          enReason.getByText(REJECT_REASON, { exact: true }),
+        ).toBeVisible();
+        await expect(enReason.getByText(REJECT_REASON_EN)).toHaveCount(0);
+        await expect(
+          enReason.getByText("Machine translated", { exact: true }),
+        ).toHaveCount(0);
       } finally {
-        await context.close();
+        await zhContext.close();
       }
+    } finally {
+      await pool.query(
+        "delete from content_translations where source_hash = $1 and target_lang = 'en'",
+        [sourceHash],
+      );
     }
   });
 

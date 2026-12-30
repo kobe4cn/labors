@@ -4565,8 +4565,18 @@ export default function RequesterJobDetailPage() {
               #2687 的精简说明卡（重新放出、还没人再 Grab）没有任何
               说明文字，只有上面的标题与判定时间一行。 */}
           {noShowCancelledAtText !== null && (
+            // 取消后的说明（#3582）与取消前 refundNote 同口径：按
+            // loader 的 paymentFeeCents（收过的手续费毛额，取消后
+            // 不归零）二选一。不能用 noShow.paymentFeeCents——
+            // noShow 只在 grabbed 时下发（取消后为 null），且其
+            // 净额已被 "Refund Payment Fee" 冲成 0。
             <p className="mt-2 text-sm text-muted-foreground">
-              {t(lang, "requester.jobDetail.noShow.cancelledNote")}
+              {paymentFeeCents > 0
+                ? t(
+                    lang,
+                    "requester.jobDetail.noShow.cancelledNoteWithPaymentFee",
+                  )
+                : t(lang, "requester.jobDetail.noShow.cancelledNote")}
             </p>
           )}
             </>

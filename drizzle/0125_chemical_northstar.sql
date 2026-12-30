@@ -1,0 +1,1 @@
+ALTER TABLE "job_refunded_notices" ADD COLUMN "failed_at" timestamp with time zone;

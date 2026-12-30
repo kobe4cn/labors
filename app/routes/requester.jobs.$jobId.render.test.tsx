@@ -6971,6 +6971,48 @@ describe("/requester/jobs/:jobId 渲染：No-show 卡片（#2603）", () => {
     expect(imgSrcsByName(html, "Worker profile photo")).toEqual([]);
   });
 
+  it("已取消的 No-show 单收过支付手续费（en）：说明与取消前同口径，写明 Payment Fee 也全退（#3582）", () => {
+    const html = renderDetail({
+      ...DETAIL,
+      // loader 的 paymentFeeCents 是收过的手续费毛额（取消后不归零）。
+      paymentFeeCents: 370,
+      noShow: null,
+      noShowCancelledAtText: "11 Jan 2027, 8:30 am",
+    });
+
+    // 页面主体先存在（#1101：否定断言之前目标要先存在）；卡片恰好一张。
+    expect(html).toContain("Garden tidy-up");
+    const card = noShowCard(html, "Worker marked as No-show");
+    expect(textsOf(card, "p")).toContain(
+      "This job has been cancelled. The job price, Service Fee and Payment Fee will be refunded in full.",
+    );
+    // 旧键（不含 Payment Fee）不再出现：收过手续费时不能只提两项。
+    expect(textsOf(card, "p")).not.toContain(
+      "This job has been cancelled. The job price and Service Fee will be refunded in full.",
+    );
+  });
+
+  it("已取消的 No-show 单收过支付手续费（zh-CN）：说明与取消前同口径，写明支付手续费也全退（#3582）", () => {
+    const html = renderDetail(
+      {
+        ...DETAIL,
+        paymentFeeCents: 370,
+        noShow: null,
+        noShowCancelledAtText: "2027/1/11 08:30",
+      },
+      "zh-CN",
+    );
+
+    expect(html).toContain("Garden tidy-up");
+    const card = noShowCard(html, "工人已被判定 No-show（未到场）");
+    expect(textsOf(card, "p")).toContain(
+      "本单已取消，工单价格、平台服务费和支付手续费将全额退还。",
+    );
+    expect(textsOf(card, "p")).not.toContain(
+      "本单已取消，工单价格与平台服务费将全额退还。",
+    );
+  });
+
   it("已取消的 No-show 单（zh-CN）：标题、判定时间与「本单已取消，工单价格与平台服务费将全额退还。」", () => {
     const html = renderDetail(
       {

@@ -3935,6 +3935,68 @@ export class PostgresRepository implements Repository {
     return typeof row.last_entry_id === "string" ? row.last_entry_id : null;
   }
 
+  async markJobRefundedNoticeFailed(
+    jobId: string,
+    lastEntryId: string,
+  ): Promise<void> {
+    // 只标「已占位且尚未标失败」的：重复标记保留第一次的 failed_at，
+    // list 的顺序才稳定（同一失败占位不会因为重试被排到队尾）；键不
+    // 存在时 0 行更新，什么都不写
+    await this.db
+      .update(schema.jobRefundedNotices)
+      .set({ failedAt: sql`now()` })
+      .where(
+        and(
+          eq(schema.jobRefundedNotices.jobId, jobId),
+          eq(schema.jobRefundedNotices.lastEntryId, lastEntryId),
+          isNull(schema.jobRefundedNotices.failedAt),
+        ),
+      );
+  }
+
+  async listFailedJobRefundedNotices(
+    limit: number,
+  ): Promise<{ jobId: string; lastEntryId: string }[]> {
+    // 先标失败的先重发；failed_at 精度到微秒，同一时刻并列时靠
+    // job_id、last_entry_id 定序，结果稳定
+    const rows = await this.db
+      .select({
+        jobId: schema.jobRefundedNotices.jobId,
+        lastEntryId: schema.jobRefundedNotices.lastEntryId,
+      })
+      .from(schema.jobRefundedNotices)
+      .where(isNotNull(schema.jobRefundedNotices.failedAt))
+      .orderBy(
+        asc(schema.jobRefundedNotices.failedAt),
+        asc(schema.jobRefundedNotices.jobId),
+        asc(schema.jobRefundedNotices.lastEntryId),
+      )
+      .limit(limit);
+    return rows;
+  }
+
+  async reclaimJobRefundedNotice(
+    jobId: string,
+    lastEntryId: string,
+  ): Promise<boolean> {
+    // 单条条件 UPDATE：只清 failed_at 非空的行，RETURNING 判是否清到。
+    // 行锁保证并发进程恰好一个清到（true），其余拿到 0 行（false），
+    // 不会重复发；键不存在或没标失败同样是 0 行。failed_at 清回 NULL
+    // 后键仍在表里，claimJobRefundedNotice 不会把它当新占位再占一次
+    const reclaimed = await this.db
+      .update(schema.jobRefundedNotices)
+      .set({ failedAt: null })
+      .where(
+        and(
+          eq(schema.jobRefundedNotices.jobId, jobId),
+          eq(schema.jobRefundedNotices.lastEntryId, lastEntryId),
+          isNotNull(schema.jobRefundedNotices.failedAt),
+        ),
+      )
+      .returning({ jobId: schema.jobRefundedNotices.jobId });
+    return reclaimed.length === 1;
+  }
+
   async listGatewayRefunds(): Promise<GatewayRefundRecord[]> {
     const rows = await this.db
       .select()

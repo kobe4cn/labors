@@ -4159,6 +4159,40 @@ describePg("claimJobRefundedNotice 与两进程并发派发（PG，#3298）", ()
     expect(rows.rows).toEqual([{ job_id: jobId, last_entry_id: entryId }]);
   });
 
+  it("两池并发 reclaim 同一条失败占位（Promise.all）恰好一个成功，之后失败列表为空（#3433）", async () => {
+    const payments = new FakePaymentGateway();
+    const { jobId, entryId, intentId } = await seedPending(2, payments);
+    await repoA.recordGatewayRefund({
+      ledgerEntryId: entryId,
+      jobId,
+      paymentIntentId: intentId,
+      amount: 10_000,
+      reference: `re_reclaim_${intentId}`,
+      createdAt: AT,
+    });
+    const key = await repoA.claimJobRefundedNotice(jobId);
+    expect(key).toBe(entryId);
+    await repoA.markJobRefundedNoticeFailed(jobId, key!);
+
+    // 单条条件 UPDATE（failed_at is not null）带行锁：并发进程恰好一
+    // 个清到（true），另一个拿到 0 行（false），不会重复发
+    const [a, b] = await Promise.all([
+      repoA.reclaimJobRefundedNotice(jobId, key!),
+      repoB.reclaimJobRefundedNotice(jobId, key!),
+    ]);
+    // 排序断言只锁「恰好一个 true」，不依赖谁先到
+    expect([a, b].sort()).toEqual([false, true]);
+    // 占回之后失败列表为空；键仍在占位表里，claim 不会重新占位
+    expect(await repoA.listFailedJobRefundedNotices(10)).toEqual([]);
+    expect(await repoB.claimJobRefundedNotice(jobId)).toBeNull();
+    // failed_at 清回 NULL：失败标记没有残留
+    const rows = await poolA.query(
+      "select failed_at from job_refunded_notices where job_id = $1",
+      [jobId],
+    );
+    expect(rows.rows).toEqual([{ failed_at: null }]);
+  });
+
   it("还有待派发分录时 claim 不写占位：job_refunded_notices 行数为 0，退满后才有占位（#3513）", async () => {
     const payments = new FakePaymentGateway();
     const { jobId, entryId, intentId } = await seedPending(4, payments);
@@ -4242,6 +4276,30 @@ describePg("claimJobRefundedNotice 与两进程并发派发（PG，#3298）", ()
     );
     const rows = await poolA.query("select job_id from job_refunded_notices");
     expect(rows.rows).toHaveLength(2);
+  });
+
+  it("publish 抛错标失败后，下一轮重发恰好一条，再推一轮不重发（PG，#3434）", async () => {
+    const payments = new FakePaymentGateway();
+    const { jobId } = await seedPending(6, payments);
+    const notifier = new FakeNotifier();
+    const rule = refundDispatchRule({ repo: repoA, payments, notifier });
+    vi.spyOn(notifier, "publish").mockRejectedValueOnce(
+      new TypeError("sink down"),
+    );
+
+    // 第一轮：占位成功但 publish 抛错，通知标失败，0 条
+    await rule(AT);
+    expect(notifier.items).toHaveLength(0);
+
+    // 第二轮：重新占回并重发，恰好一条，收件人是 Requester 本人
+    await rule(AT);
+    expect(
+      notifier.items.map(({ userId, event }) => ({ userId, event })),
+    ).toEqual([{ userId: "requester-1", event: { kind: "jobRefunded", jobId } }]);
+
+    // 第三轮：不再重发
+    await rule(AT);
+    expect(notifier.items).toHaveLength(1);
   });
 
   it("错开窗口（A 取完 limit=1 窗口、发网关前 B 整轮跑完，A 再接着处理）同一 Job：恰好一条 jobRefunded，每条分录退款只落一笔、网关各调用一次", async () => {

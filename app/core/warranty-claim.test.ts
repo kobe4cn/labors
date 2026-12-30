@@ -4091,10 +4091,10 @@ describe("Warranty Claim 四步的站内通知（#2823 拆 2/3）", () => {
     ).toHaveLength(0);
   });
 
-  it("另派返修：提交时 Requester 收恰好一条；确认时另派 Worker 收 assignedRepair: true 的一条，原 Worker 收不到", async () => {
+  it("另派返修：提交时 Requester 收恰好一条；确认时另派 Worker 收 assignedRepair: true 的一条、原 Worker 另收一条 warrantyRecoveryRecorded（#3516）", async () => {
     const ctx = await assignedRepairCtx();
     const { claims, notifier, raised, clock } = ctx;
-    // assignRepair 这一步本身不发通知（Operator 侧不在本票范围）
+    // assignRepair 这一步本身不发通知（还没有 Recovery，#3516）
     const afterAssign = sent(notifier);
     expect(afterAssign).toHaveLength(2);
 
@@ -4131,6 +4131,122 @@ describe("Warranty Claim 四步的站内通知（#2823 拆 2/3）", () => {
           assignmentId: raised.assignmentId,
           claimId: raised.id,
           assignedRepair: true,
+        },
+      },
+      {
+        userId: "w1",
+        event: {
+          kind: "warrantyRecoveryRecorded",
+          jobId: raised.jobId,
+          assignmentId: raised.assignmentId,
+          claimId: raised.id,
+        },
+      },
+    ]);
+  });
+
+  it("另派返修确认后：原 Worker 收恰好一条 warrantyRecoveryRecorded、事件不带金额，返修 Worker 和发单方不收这条（#3516）", async () => {
+    const ctx = await assignedRepairCtx();
+    const { claims, notifier, raised, clock } = ctx;
+    await claims.submitAssignedRepair("w2", raised.id);
+    clock.advance(60_000);
+    await claims.confirm("r1", raised.id);
+
+    // 恰好性靠整组 toEqual：w1 恰好一条，w2 / r1 没有该 kind
+    const recovery = sent(notifier).filter(
+      (n) => n.event.kind === "warrantyRecoveryRecorded",
+    );
+    expect(recovery).toEqual([
+      {
+        userId: "w1",
+        event: {
+          kind: "warrantyRecoveryRecorded",
+          jobId: raised.jobId,
+          assignmentId: raised.assignmentId,
+          claimId: raised.id,
+        },
+      },
+    ]);
+    // 金额不进事件（#27 的红线）：整组 toEqual 已锁形状，这里显式再断一次
+    const recoveryEvent = recovery[0]?.event;
+    assert(recoveryEvent !== undefined);
+    expect("amount" in recoveryEvent).toBe(false);
+  });
+
+  it("另派返修重复确认、并发确认：原 Worker 仍只收一条 warrantyRecoveryRecorded（#3516）", async () => {
+    const ctx = await assignedRepairCtx();
+    const { claims, notifier, raised } = ctx;
+    await claims.submitAssignedRepair("w2", raised.id);
+    const results = await Promise.allSettled([
+      claims.confirm("r1", raised.id),
+      claims.confirm("r1", raised.id),
+    ]);
+    expect(results.filter((r) => r.status === "fulfilled")).toHaveLength(1);
+    await expect(claims.confirm("r1", raised.id)).rejects.toThrow(
+      WarrantyClaimStateError,
+    );
+    expect(
+      sent(notifier).filter((n) => n.event.kind === "warrantyRecoveryRecorded"),
+    ).toHaveLength(1);
+  });
+
+  it("另派因 Guarantee 额度不足被拒：谁都不发（#3516）", async () => {
+    const ctx = await refusedClaim();
+    const { claims, notifier, raised, store } = ctx;
+    await seedAssignee(ctx);
+    // 先赔 60.00：w1 照直接 guarantee 路径收一条，剩余额度 40.00
+    await claims.guarantee("operator-1", raised.id, "60.00");
+    expect(
+      sent(notifier).filter((n) => n.event.kind === "warrantyRecoveryRecorded"),
+    ).toHaveLength(1);
+
+    // 同一 Job 再起一张 Claim 并拒绝，指派 50.00 超剩余额度被拒
+    const second = await claims.raise("r1", ctx.assignmentId, {
+      text: "Still leaking.",
+      lang: "en",
+    });
+    await claims.refuse("w1", second.id);
+    const beforeAssign = sent(notifier);
+
+    await expect(
+      claims.assignRepair("operator-1", second.id, "w2", "50.00"),
+    ).rejects.toThrow(GuaranteeAmountError);
+    // 被拒后没有任何新通知：另派不发、被拒也不发
+    expect(sent(notifier)).toEqual(beforeAssign);
+    // Claim 仍是 refused，没有留返修单
+    expect((await store.get(second.id))?.status).toBe("refused");
+    expect(await store.getRepairByClaim(second.id)).toBeUndefined();
+  });
+
+  it("返修单被取消后再派、最后确认：原 Worker 一共只收一条 warrantyRecoveryRecorded（#3516）", async () => {
+    const ctx = await assignedRepairCtx();
+    const { claims, notifier, raised, clock } = ctx;
+    // 取消（释放占用）与再派都不发通知
+    await claims.cancelRepair("operator-1", raised.id);
+    expect(sent(notifier)).toHaveLength(2);
+
+    clock.advance(60_000);
+    await claims.assignRepair("operator-1", raised.id, "w2", "80.00");
+    expect(sent(notifier)).toHaveLength(2);
+
+    await claims.submitAssignedRepair("w2", raised.id);
+    expect(sent(notifier)).toHaveLength(3);
+    clock.advance(60_000);
+    await claims.confirm("r1", raised.id);
+
+    // 只有最终确认发：w1 一共恰好一条，事件对应本 Claim
+    expect(
+      sent(notifier).filter(
+        (n) => n.event.kind === "warrantyRecoveryRecorded",
+      ),
+    ).toEqual([
+      {
+        userId: "w1",
+        event: {
+          kind: "warrantyRecoveryRecorded",
+          jobId: raised.jobId,
+          assignmentId: raised.assignmentId,
+          claimId: raised.id,
         },
       },
     ]);
@@ -4305,6 +4421,19 @@ describe("Warranty Claim 四步的站内通知（#2823 拆 2/3）", () => {
       expect(error.mock.calls).toEqual([
         [`notification warrantyClaimClosed ${raised.id}: TypeError`],
       ]);
+      // 收件人互不拖累：w2 的 warrantyClaimClosed 失败只记日志，w1 的
+      // warrantyRecoveryRecorded（#3516）照发
+      const last = sent(notifier).at(-1);
+      assert(last !== undefined);
+      expect(last).toEqual({
+        userId: "w1",
+        event: {
+          kind: "warrantyRecoveryRecorded",
+          jobId: raised.jobId,
+          assignmentId: raised.assignmentId,
+          claimId: raised.id,
+        },
+      });
     } finally {
       error.mockRestore();
     }
