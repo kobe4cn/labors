@@ -511,6 +511,23 @@ export interface AssignmentRepository {
     ids: readonly string[],
   ): Promise<Assignment[]>;
   /**
+   * 运营奖金候选月的窄查询（#3545）：三类条件 OR 的一条 SQL，取出纯函数
+   * 筛选所需的超集，seq 升序（写入顺序）、同时命中的行只出现一次——
+   * ① 时间：acceptedAt / noShowAt / abandonedAt 任一落在 [from, to)（当
+   * 月完成、当月 No-show、当月放弃的行）；② id 在 ids 里（当月财务确认
+   * 的全退 Dispute 对应的行，可能发生在别的月份，不受时间限制）；③
+   * jobId 在 jobIds 里（当月有 GUARANTEE 赔付的 Job 的全部历史行——质
+   * 保赔付归同 Job 最早 accepted 的那行，早于当月的行也要带回来）。时
+   * 间不判 status、保持超集，筛选留给 core 的纯函数。from / to 必传；
+   * ids / jobIds 形状不合法的 id 忽略，为空时对应条件不生效。
+   */
+  listAssignmentsForBonusMonth(opts: {
+    from: Date;
+    to: Date;
+    ids: readonly string[];
+    jobIds: readonly string[];
+  }): Promise<Assignment[]>;
+  /**
    * 运营 Job 列表页（STR-015，#3086）：按筛选分页取 Job，一次带回这
    * 一页 Job 的全部 Assignment（含 abandonedAt 有值的放弃行——#3087
    * 的路由要用 currentAssignmentForRow 重算 hasWorker，少了行会算错）

@@ -3276,6 +3276,218 @@ export function repositoryContract(
       ).toEqual([grabbed]);
     });
 
+    // #3545：运营奖金候选月的窄查询。时间（acceptedAt / noShowAt /
+    // abandonedAt 任一落在 [from, to)，不判 status 保持超集）、id、
+    // jobId 三类条件 OR，seq 升序、同时命中不重复；ids / jobIds 为空
+    // 对应条件不生效，形状非法的 id 忽略。
+    it("listAssignmentsForBonusMonth：三类条件各自命中、边界（等于 from 命中、等于 to 不命中）、多类命中不重复，seq 升序（#3545）", async () => {
+      const from = new Date("2026-01-06T00:00:00.000Z");
+      const to = new Date("2026-01-07T00:00:00.000Z");
+      const accept = async (claimed: Assignment, acceptedAt: Date) => {
+        expect(
+          await repo.transitionAssignment(
+            { ...claimed, status: "accepted", acceptedAt },
+            preWithoutVariations("grabbed", 0),
+          ),
+        ).toBeDefined();
+      };
+
+      // 在用一行（无任何时间）→ 只能由 ids 带回；窗口内 accepted 两行
+      //（一行为恰好等于 from，命中；另一组用例盖恰好等于 to 的不命中）。
+      const inUseJob = await repo.saveJob(newJobWithWindow(1, 9, 10));
+      const inUseA = await claimOrFail(repo, inUseJob.id, "worker-1");
+      const acceptedJob = await repo.saveJob(newJobWithWindow(2, 11, 12));
+      const acceptedB = await claimOrFail(repo, acceptedJob.id, "worker-2");
+      await accept(acceptedB, new Date("2026-01-06T09:00:00.000Z"));
+      const atFromJob = await repo.saveJob(newJobWithWindow(3, 13, 14));
+      const atFromC = await claimOrFail(repo, atFromJob.id, "worker-3");
+      await accept(atFromC, from);
+      // 恰好等于 to 不收（半开区间，< 不是 ≤）。
+      const atToJob = await repo.saveJob(newJobWithWindow(4, 15, 16));
+      const atToD = await claimOrFail(repo, atToJob.id, "worker-4");
+      await accept(atToD, to);
+      // 窗口内 No-show 与放弃（withdrawn 行，时间各自独立判）。
+      const noShowJob = await repo.saveJob(newJobWithWindow(5, 17, 18));
+      const noShowClaim = await claimOrFail(repo, noShowJob.id, "worker-5");
+      expect(
+        await repo.transitionAssignment(
+          {
+            ...noShowClaim,
+            status: "withdrawn",
+            noShowAt: new Date("2026-01-06T10:00:00.000Z"),
+          },
+          preWithoutVariations("grabbed", 0),
+        ),
+      ).toBeDefined();
+      const noShowBeforeJob = await repo.saveJob(newJobWithWindow(6, 19, 20));
+      const noShowBeforeClaim = await claimOrFail(
+        repo,
+        noShowBeforeJob.id,
+        "worker-6",
+      );
+      // 窗口之前一天的 No-show：时间一侧不带回。
+      expect(
+        await repo.transitionAssignment(
+          {
+            ...noShowBeforeClaim,
+            status: "withdrawn",
+            noShowAt: new Date("2026-01-05T23:00:00.000Z"),
+          },
+          preWithoutVariations("grabbed", 0),
+        ),
+      ).toBeDefined();
+      const abandonedJob = await repo.saveJob(newJobWithWindow(7, 21, 22));
+      const abandonedClaim = await claimOrFail(repo, abandonedJob.id, "worker-7");
+      expect(
+        await repo.transitionAssignmentAndJobWithEntries(
+          {
+            ...abandonedClaim,
+            status: "withdrawn",
+            abandonedAt: new Date("2026-01-06T11:00:00.000Z"),
+          },
+          preWithoutVariations("grabbed", 0),
+          "open",
+          [],
+        ),
+      ).toBeDefined();
+      // 同一 Job 的两行：放弃行在窗口之前（只能由 jobId 带回），放弃后
+      // 重抢的行在窗口内（时间与 jobId 同时命中）。
+      const historyJob = await repo.saveJob(newJobWithWindow(8, 23, 24));
+      const historyClaim = await claimOrFail(repo, historyJob.id, "worker-8");
+      expect(
+        await repo.transitionAssignmentAndJobWithEntries(
+          {
+            ...historyClaim,
+            status: "withdrawn",
+            abandonedAt: new Date("2026-01-05T12:00:00.000Z"),
+          },
+          preWithoutVariations("grabbed", 0),
+          "open",
+          [],
+        ),
+      ).toBeDefined();
+      const regrabbed = await repo.claimJob(
+        historyJob.id,
+        "worker-9",
+        new Date("2026-01-06T00:30:00.000Z"),
+      );
+      if (regrabbed === undefined) throw new Error("re-claim failed");
+      await accept(regrabbed, new Date("2026-01-06T12:00:00.000Z"));
+
+      // 三类同时开：各类各自命中，seq 升序；acceptedB（时间 + ids）、
+      // regrabbed（时间 + jobId）同时命中只出现一次。
+      const all = await repo.listAssignmentsForBonusMonth({
+        from,
+        to,
+        ids: [inUseA.id, acceptedB.id],
+        jobIds: [historyJob.id],
+      });
+      expect(all.map((a) => a.id)).toEqual([
+        inUseA.id,
+        acceptedB.id,
+        atFromC.id,
+        noShowClaim.id,
+        abandonedClaim.id,
+        historyClaim.id,
+        regrabbed.id,
+      ]);
+      expect(all.filter((a) => a.id === acceptedB.id)).toHaveLength(1);
+      expect(all.filter((a) => a.id === regrabbed.id)).toHaveLength(1);
+
+      // 只按时间（ids / jobIds 为空，对应条件不生效）：在用行与窗口外
+      // 的历史行、No-show 都不回；等于 to 的行不回。
+      const timeOnly = await repo.listAssignmentsForBonusMonth({
+        from,
+        to,
+        ids: [],
+        jobIds: [],
+      });
+      expect(timeOnly.map((a) => a.id)).toEqual([
+        acceptedB.id,
+        atFromC.id,
+        noShowClaim.id,
+        abandonedClaim.id,
+        regrabbed.id,
+      ]);
+
+      // 时间窗口外：在用行由 ids 一侧带回。
+      const idsOnly = await repo.listAssignmentsForBonusMonth({
+        from: new Date("2026-02-01T00:00:00.000Z"),
+        to: new Date("2026-02-02T00:00:00.000Z"),
+        ids: [inUseA.id],
+        jobIds: [],
+      });
+      expect(idsOnly.map((a) => a.id)).toEqual([inUseA.id]);
+      // 时间窗口外：窗口外的历史行由 jobId 一侧带回——同一 Job 的全部
+      // 行都在（重抢行的时间在窗口内也一样带，jobId 不受时间限制）。
+      const jobIdsOnly = await repo.listAssignmentsForBonusMonth({
+        from: new Date("2026-02-01T00:00:00.000Z"),
+        to: new Date("2026-02-02T00:00:00.000Z"),
+        ids: [],
+        jobIds: [historyJob.id],
+      });
+      expect(jobIdsOnly.map((a) => a.id)).toEqual([
+        historyClaim.id,
+        regrabbed.id,
+      ]);
+    });
+
+    it.each([
+      { label: "ids 与 jobIds 都为空", ids: [] as string[], jobIds: [] as string[] },
+      {
+        label: "ids 全非法",
+        ids: ["\u0000job", "job/1", "job／1", "", "b\\c", "x".repeat(129)],
+        jobIds: [] as string[],
+      },
+      {
+        label: "jobIds 全非法",
+        ids: [] as string[],
+        jobIds: ["\u0000job", "job/1", "job／1", "", "b\\c", "x".repeat(129)],
+      },
+    ])(
+      "listAssignmentsForBonusMonth 对 $label：形状非法的 id 忽略、时间窗口内无行返回 []（#3545）",
+      async ({ ids, jobIds }) => {
+        // 窗口取用例没有行覆盖的 2 月：时间一侧命中不了，ids / jobIds
+        // 全非法（或为空）时对应条件不生效，PG 上含 NUL 的串直接进
+        // inArray 会抛错。
+        expect(
+          await repo.listAssignmentsForBonusMonth({
+            from: new Date("2026-02-01T00:00:00.000Z"),
+            to: new Date("2026-02-02T00:00:00.000Z"),
+            ids,
+            jobIds,
+          }),
+        ).toEqual([]);
+      },
+    );
+
+    it("listAssignmentsForBonusMonth 对混合合法与非法的 ids / jobIds 忽略非法、合法 id 的行照常返回（#3545）", async () => {
+      // 时间窗口取 2 月（无行覆盖）：命中的两行都只能靠 id / jobId 侧。
+      const inUseJob = await repo.saveJob(newJobWithWindow(1, 9, 10));
+      const inUseA = await claimOrFail(repo, inUseJob.id, "worker-1");
+      const historyJob = await repo.saveJob(newJobWithWindow(2, 11, 12));
+      const historyClaim = await claimOrFail(repo, historyJob.id, "worker-2");
+      const withdrawn = await repo.transitionAssignmentAndJobWithEntries(
+        {
+          ...historyClaim,
+          status: "withdrawn",
+          abandonedAt: new Date("2026-01-05T12:00:00.000Z"),
+        },
+        preWithoutVariations("grabbed", 0),
+        "open",
+        [],
+      );
+      if (withdrawn === undefined) throw new Error("withdrawn 没写成");
+      expect(
+        await repo.listAssignmentsForBonusMonth({
+          from: new Date("2026-02-01T00:00:00.000Z"),
+          to: new Date("2026-02-02T00:00:00.000Z"),
+          ids: ["\u0000job", "job/1", "", "b\\c", inUseA.id],
+          jobIds: ["job／1", "x".repeat(129), historyJob.id],
+        }),
+      ).toEqual([inUseA, withdrawn]);
+    });
+
     // #3543：photos 路由改走的按 ref 反查（推翻 #236 的代拍板「不加
     // 端口、全表扫描就够」）：匹配五处引用、只回一行。ref 必须是 36
     // 位小写 UUID（与路由同一份 isValidPhotoRef），非 UUID 的串（如

@@ -602,6 +602,30 @@ export class InMemoryAssignmentStore extends InMemoryJobStore implements Assignm
       .map(copyAssignment);
   }
 
+  async listAssignmentsForBonusMonth(opts: {
+    from: Date;
+    to: Date;
+    ids: readonly string[];
+    jobIds: readonly string[];
+  }): Promise<Assignment[]> {
+    // 窄查询（#3545）：时间（acceptedAt / noShowAt / abandonedAt 任一落
+    // 在 [from, to)，不判 status 保持超集）、id、jobId 三类条件 OR，同
+    // 时命中只出现一次；数组本身即写入顺序（seq 升序）。形状非法的 id
+    // 忽略、Set 顺带去重，为空时对应条件不生效。
+    const wantedIds = new Set(opts.ids.filter(isPlausibleId));
+    const wantedJobIds = new Set(opts.jobIds.filter(isPlausibleId));
+    const inMonth = (at: Date | undefined): boolean =>
+      at !== undefined && opts.from <= at && at < opts.to;
+    return this.assignments
+      .filter((a) => {
+        if (wantedIds.has(a.id) || wantedJobIds.has(a.jobId)) return true;
+        return (
+          inMonth(a.acceptedAt) || inMonth(a.noShowAt) || inMonth(a.abandonedAt)
+        );
+      })
+      .map(copyAssignment);
+  }
+
   async listOperatorJobsPage(opts: {
     filter: OperatorJobsFilter;
     limit: number;
