@@ -387,6 +387,17 @@ test.describe.serial("工单资金流水页（#2822）", () => {
       ).toBeVisible();
       const rows = table.locator("tbody tr");
       await expect(rows).toHaveCount(4);
+      // #3572 loader 改按单读账本：全表里确实有别的 Job 的分录（本文件
+      // 另外三张单），页面行数仍等于「整表读后按本 Job 过滤」的条数——
+      // 别的 Job 的分录没混进来。对照组用整表读，不用被测的新方法。
+      const allEntries = await repo.listLedgerEntries();
+      const ownEntries = allEntries.filter((e) => e.jobId === paidJobId);
+      expect(ownEntries).toHaveLength(4);
+      expect(
+        allEntries.some(
+          (e) => e.jobId !== undefined && e.jobId !== paidJobId,
+        ),
+      ).toBe(true);
       await expect(rows.nth(0)).toContainText("Secured Amount");
       await expect(rows.nth(1)).toContainText("Service Fee");
       await expect(rows.nth(2)).toContainText("Payment Fee");
