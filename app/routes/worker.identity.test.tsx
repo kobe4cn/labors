@@ -411,12 +411,16 @@ describe("/worker/identity：驳回理由与他人记录", () => {
     expect(translator.calls).toHaveLength(0);
   });
 
-  it("已通过后重新提交被驳回：仍显示已通过，不下发驳回理由", async () => {
+  it("已通过后重新提交被驳回：仍显示已通过，不下发驳回理由，也不调翻译", async () => {
+    const translator = new RecordingTranslator();
+    workerRouteState.translation.translator = translator;
     const { loader, commitLogin, store } = await loadPage();
     const first = await submit(store);
     await approve(store, first.id);
     const second = await submit(store);
-    await reject(store, second.id);
+    // 中文理由 + en 阅读者：若按最新记录的理由翻译就会调上游；状态是
+    // verified（非驳回）时必须一次都不调（#3535 验收标准 2）。
+    await reject(store, second.id, "证件照片模糊，无法读取证件号码");
     const cookie = await commitLogin(new Request("http://x/"), "worker-1");
 
     const data = await loader(loaderArgs(cookie));
@@ -424,6 +428,8 @@ describe("/worker/identity：驳回理由与他人记录", () => {
     expect(data.status).toBe("verified");
     expect(data.pendingResubmission).toBe(false);
     expect(data.rejectReason).toBeNull();
+    expect(data).not.toHaveProperty("translatedRejectReason");
+    expect(translator.calls).toHaveLength(0);
   });
 
   it("只看自己的：worker-2 已通过，worker-1 仍是未提交", async () => {
