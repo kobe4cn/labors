@@ -2,6 +2,7 @@
 // Variation 说明按内容判语言，而不是按提交时的界面语言——英文界面发中文
 // 单存成 en，中文界面反而显示「机器翻译 / 查看原文」。界面语言只在内容里
 // 既没有汉字也没有拉丁字母（识别不出）时兜底。
+import type { LocalizedText } from "../core/ports";
 import type { Lang } from "./index";
 
 const HAN_SCRIPT = /\p{Script=Han}/u;
@@ -36,4 +37,17 @@ export function detectContentLang(text: string, fallback: Lang): Lang {
     return fallback;
   }
   return han / (han + latin) >= HAN_RATIO_THRESHOLD ? "zh-CN" : "en";
+}
+
+/**
+ * 运营写的文字（Ban 理由，#3533）拼成 LocalizedText：运营端没有存原文
+ * 语言，展示时按内容推断。识别不出（纯数字、标点、控制字符等）回落
+ * 阅读者的界面语言——阅读者语言进入 LocalizedText 后，TranslateContent
+ * 视为同语言、不调翻译上游，页面直接显示原文。
+ */
+export function operatorTextContent(
+  text: string,
+  viewerLang: Lang,
+): LocalizedText {
+  return { text, lang: detectContentLang(text, viewerLang) };
 }

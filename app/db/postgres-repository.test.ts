@@ -23,7 +23,11 @@ import {
   isCheckInTooEarlyError,
 } from "../core/check-in-rejected";
 import type { Marketplace } from "../core/marketplace";
-import { createMarketplace, NothingToPayError } from "../core/marketplace";
+import {
+  createMarketplace,
+  NothingToPayError,
+  PayoutPreviewChangedError,
+} from "../core/marketplace";
 import {
   isJobPriceChangedError,
   type PublishJobInput,
@@ -2958,6 +2962,90 @@ describePg("No-show 查询的查库次数（PG 专属，#2546）", () => {
   });
 });
 
+// photos 路由（#3543）按 ref 反查 Assignment 的 PG 专属部分：一条 SQL
+// 匹配五处引用、只回一行；ref 形状不合法时端口守卫直接返回，不查库
+//（契约用例只断言返回 undefined，「不查库」由这里的 pool.query 计数锁住）。
+describePg("findAssignmentByPhotoRef 查库次数（PG 专属，#3543）", () => {
+  let pool: Pool;
+  let repo: PostgresRepository;
+
+  beforeAll(async () => {
+    pool = new Pool({ connectionString: pgTestUrl() });
+    await runMigrations(pool);
+  });
+
+  afterAll(async () => {
+    await pool.end();
+  });
+
+  beforeEach(async () => {
+    await truncateAll(pool);
+    repo = new PostgresRepository(pool);
+  });
+
+  it("命中是一条查询；查不到也是一条；形状不合法的 ref 不查库", async () => {
+    // 造一条带 evidence.photoRefs 的 Assignment（ref 用合法 UUID：
+    // 端口守卫与路由同一份 isValidPhotoRef）。
+    const job = await repo.saveJob({
+      requesterId: "requester-1",
+      title: "照片反查",
+      description: { text: "d", lang: "en" },
+      price: 10_000,
+      timeWindow: {
+        start: new Date("2026-01-05T09:00:00.000Z"),
+        end: new Date("2026-01-05T12:00:00.000Z"),
+      },
+      status: "open",
+      publishedAt: new Date("2026-01-01T08:00:00.000Z"),
+    });
+    const claimed = await repo.claimJob(
+      job.id,
+      "worker-1",
+      new Date("2026-01-05T08:30:00.000Z"),
+    );
+    if (claimed === undefined) throw new Error("claim 失败");
+    const ref = "3f2504e0-4f89-11d3-9a0c-0305e82c3303";
+    const submitted = {
+      ...claimed,
+      status: "evidenceSubmitted" as const,
+      evidence: {
+        photoRefs: [ref],
+        note: { text: "all done", lang: "en" },
+        submittedAt: new Date("2026-01-05T11:40:00.000Z"),
+      },
+    };
+    expect(
+      await repo.transitionAssignment(submitted, {
+        status: "grabbed",
+        rejections: 0,
+        variations: 0,
+        variationPending: false,
+        disputed: false,
+      }),
+    ).toEqual(submitted);
+
+    const query = vi.spyOn(pool, "query");
+    try {
+      expect(await repo.findAssignmentByPhotoRef(ref)).toEqual(submitted);
+      expect(query).toHaveBeenCalledTimes(1);
+      // 查不到：格式合法但没人引用，仍只查一次。
+      expect(
+        await repo.findAssignmentByPhotoRef(
+          "3f2504e0-4f89-11d3-9a0c-0305e82c3306",
+        ),
+      ).toBeUndefined();
+      expect(query).toHaveBeenCalledTimes(2);
+      // 形状不合法：守卫直接返回，一次查询都不加。
+      for (const bad of ["\u0000photo", "photo/1", "photo／1", "", "x".repeat(300)]) {
+        expect(await repo.findAssignmentByPhotoRef(bad)).toBeUndefined();
+      }
+      expect(query).toHaveBeenCalledTimes(2);
+    } finally {
+      query.mockRestore();
+    }
+  });
+});
+
 // 网关外退款登记（#1995 拆 2/5）的 PG 专属部分：只追加触发器（手写在
 // 迁移 0080，不进 snapshot，只能靠用例锁住）、审计行内容、列表查库次数，
 // 以及并发时预检没看到、插入撞唯一约束 / 主键也映射成业务结果。
@@ -5154,6 +5242,178 @@ describePg("browseOpenJobs 同一快照与 read only（PG 专属，#3360）", ()
     } finally {
       await single.end();
     }
+  });
+
+  it("环境事务里的未提交行不可见：browseOpenJobs 用 baseDb 开独立事务，不在 runAudited 的环境事务里退化成 savepoint（#3365）", async () => {
+    const log = new PostgresAuditLog(pool);
+    const committed = await repo.saveJob(openPlumbingJob("已提交的开放单"));
+    let uncommittedId = "";
+    const seen = await log.runAudited(
+      [
+        {
+          actor: { kind: "user", userId: "operator-1" },
+          action: "identity.approve",
+          subject: { type: "user", id: "worker-1" },
+          object: null,
+          scopeOrganizationId: null,
+          reason: null,
+        },
+      ],
+      async () => {
+        // 环境事务还开着时：先经 repo 写一张新开放单（落在环境事务上、
+        // 尚未提交），再调 browseOpenJobs 收候选 id。
+        const uncommitted = await repo.saveJob(
+          openPlumbingJob("环境事务里未提交的单"),
+        );
+        uncommittedId = uncommitted.id;
+        const { result } = await repo.browseOpenJobs(
+          ["plumbing"],
+          NOW,
+          ({ candidates }) => ({
+            pageIds: candidates.map((c) => c.id),
+            result: candidates.map((c) => c.id),
+          }),
+        );
+        // baseDb 的独立快照看不到环境事务（另一条连接）未提交的写：
+        // 候选里只有已提交的那张。改回 this.db.transaction 会退化成同一
+        // 连接上的 savepoint——未提交行就在同一事务里，会出现在候选里，
+        // 用例变红（事务里已有写语句时 SET READ ONLY 也会直接报错）。
+        expect(result).toEqual([committed.id]);
+        expect(result).not.toContain(uncommittedId);
+        return result;
+      },
+    );
+    // 事后：环境事务提交成功，两张单都落库（未提交单确实写进去了，
+    // 上面的断言不是因为它写失败而空过）。
+    expect(seen).toEqual([committed.id]);
+    expect((await repo.getJob(committed.id))?.status).toBe("open");
+    expect((await repo.getJob(uncommittedId))?.status).toBe("open");
+  });
+});
+
+// listAssignmentsForJobs EXPLAIN（#3539）：No-show 规则的后台查询（取消
+// 前按到期候选 Job 核对当前 Assignment）走 assignments_job_id_seq_idx、
+// assignments 无 Seq Scan——去掉 schema 上的索引声明（0111）该用例变红。
+describePg("listAssignmentsForJobs EXPLAIN（PG 专属，#3539）", () => {
+  let pool: Pool;
+  let repo: PostgresRepository;
+
+  const NOW = new Date("2026-12-29T12:00:00.000Z");
+
+  beforeAll(async () => {
+    pool = new Pool({ connectionString: pgTestUrl() });
+    await runMigrations(pool);
+  });
+
+  afterAll(async () => {
+    await pool.end();
+  });
+
+  beforeEach(async () => {
+    await truncateAll(pool);
+    repo = new PostgresRepository(pool);
+  });
+
+  it("EXPLAIN 计划走 assignments_job_id_seq_idx、assignments 无 Seq Scan；任何状态都在、seq 升序", async () => {
+    // 表里先有规模：4040 张 Job 各一条 Assignment（历史单的常态），目标
+    // Job（explain-job-0）三条——withdrawn 且放弃的旧行、No-show 行、
+    // 在用的 grabbed 行。查询只碰 assignments，jobs 用 open 即可。
+    await pool.query(
+      `INSERT INTO users (id, phone, role, created_at)
+       VALUES ('explain-requester', '+64210009999', 'requester', $1),
+              ('explain-worker', '+64210009998', 'worker', $1)`,
+      [NOW],
+    );
+    await pool.query(
+      `INSERT INTO jobs (id, requester_id, title, description, price, status,
+          time_window_start, time_window_end, published_at)
+       SELECT 'explain-job-' || g, 'explain-requester', '压测',
+          '{"text":"d","lang":"en"}', 10000, 'open', $1, $1, $1
+       FROM generate_series(0, 4040) AS g`,
+      [NOW],
+    );
+    await pool.query(
+      `INSERT INTO assignments (id, job_id, worker_id, requester_id, status, grabbed_at)
+       SELECT 'explain-a-noise-' || g, 'explain-job-' || g,
+          'explain-worker', 'explain-requester', 'withdrawn', $1
+       FROM generate_series(1, 4040) AS g`,
+      [NOW],
+    );
+    await pool.query(
+      `INSERT INTO assignments (id, job_id, worker_id, requester_id, status,
+          grabbed_at, abandoned_at, no_show_at)
+       VALUES
+         ('explain-a-old', 'explain-job-0', 'explain-worker',
+          'explain-requester', 'withdrawn', $1, $1, NULL),
+         ('explain-a-noshow', 'explain-job-0', 'explain-worker',
+          'explain-requester', 'withdrawn', $1, NULL, $1),
+         ('explain-a-live', 'explain-job-0', 'explain-worker',
+          'explain-requester', 'grabbed', $1, NULL, NULL)`,
+      [NOW],
+    );
+    // ANALYZE 刷新统计：truncate 后 reltuples 归 0，不刷新规划器看不见规模差
+    await pool.query("ANALYZE assignments");
+
+    const query = vi.spyOn(pool, "query");
+    let sql: { text: string; values: unknown[] } | undefined;
+    try {
+      const rows = await repo.listAssignmentsForJobs(["explain-job-0"]);
+      // 一条查询；语义与 fake 一致（#3539）：任何状态都在（放弃旧行、
+      // No-show 行），seq 升序（写入顺序），别的 Job 的行不出现。
+      expect(rows.map((row) => row.id)).toEqual([
+        "explain-a-old",
+        "explain-a-noshow",
+        "explain-a-live",
+      ]);
+      expect(query).toHaveBeenCalledTimes(1);
+      const [call] = query.mock.calls;
+      assert(call !== undefined);
+      sql = sqlAndValuesOf(call);
+    } finally {
+      query.mockRestore();
+    }
+    assert(sql !== undefined);
+
+    // EXPLAIN 用 pool.connect() 拿到的同一个 client：SET LOCAL 只在事务里
+    // 生效；也不能走 pool.query——那会被 spy 记进调用次数。关
+    // enable_seqscan 把「全表扫」这条路堵死，逼计划在索引之间表态
+    //（#3485 同款写法）；不关 enable_bitmapscan，inArray 可能走 BitmapOr。
+    const client = await pool.connect();
+    const nodeTypes: string[] = [];
+    const indexNames: string[] = [];
+    const relationNames: string[] = [];
+    let rolledBack = false;
+    try {
+      await client.query("BEGIN");
+      await client.query("SET LOCAL enable_seqscan = off");
+      const explained = await client.query<{ "QUERY PLAN": unknown }>(
+        `EXPLAIN (FORMAT JSON) ${sql.text}`,
+        sql.values,
+      );
+      await client.query("ROLLBACK");
+      rolledBack = true;
+      const plan = explained.rows[0]?.["QUERY PLAN"];
+      assert(Array.isArray(plan));
+      // EXPLAIN (FORMAT JSON) 顶层是数组，根节点在元素的 Plan 键里
+      const [entry] = plan;
+      assert(typeof entry === "object" && entry !== null && "Plan" in entry);
+      collectPlanNodes(entry.Plan, nodeTypes, indexNames, relationNames);
+    } finally {
+      // EXPLAIN 半路抛错也不能把开着一个事务的连接还回池（写法同 #1608
+      // 用例：行锁没放开先 ROLLBACK）
+      if (!rolledBack) await client.query("ROLLBACK").catch(() => {});
+      client.release();
+    }
+
+    // 否定断言之前先断言索引名确实出现：计划坏了（比如改走 pkey 嵌套
+    // 循环）不能让「没有 Seq Scan」空过
+    expect(indexNames).toContain("assignments_job_id_seq_idx");
+    // assignments 不许出现 Seq Scan
+    expect(relationNames).toHaveLength(nodeTypes.length);
+    const seqScanOnAssignments = nodeTypes.filter(
+      (type, i) => type === "Seq Scan" && relationNames[i] === "assignments",
+    );
+    expect(seqScanOnAssignments).toEqual([]);
   });
 });
 
@@ -8646,6 +8906,52 @@ describePg("两个进程（独立连接池）的 runPayout / advanceToNow 互斥
     expect(pendingForW1).toHaveLength(1);
     expect(pendingForW1[0]!.amount).toBe(10_000);
     expect(balances(entriesAfter).get("PAYOUT_PENDING:w1")).toBe(10_000);
+  });
+
+  it("A 池预览后 B 池另入账一条应付：A 池带旧指纹的 runPayout 被拒，批次与账本分录条数都不变（#3531）", async () => {
+    const repoA = new PostgresRepository(poolA);
+    const marketA = marketplace(repoA);
+    // B 池是另一个进程（独立连接池）：它看到的账本要等 A 池写入提交后。
+    const marketB = marketplace(new PostgresRepository(poolB));
+    await repoA.createUser({ id: "w1", phone: "+64219993018", role: "worker" });
+    await saveWorkerBankAccountFixture(repoA, "w1");
+    await acceptedJob(marketA, "r1", "w1");
+    const preview = await marketA.previewPayout();
+    // 前提防空过：预览确实有可入批的行，且带指纹
+    expect(preview.lines).toHaveLength(1);
+    expect(preview.fingerprint).toMatch(/^[0-9a-f]{64}$/);
+
+    // B 池另入账一条应付分录（Additional Bonus 记 BONUS → PAYABLE:w1）；
+    // additional_bonuses.operator_id 外键到 users，先建发放人。
+    await repoA.createUser({
+      id: "op-b",
+      phone: "+64219993019",
+      role: "operator",
+    });
+    await marketB.grantAdditionalBonus(
+      "op-b",
+      "w1",
+      "1.00",
+      "Thanks for the extra mile",
+      "pg-3531-bonus",
+    );
+    const payoutsBefore = await repoA.listPayouts();
+    const ledgerBefore = await repoA.listLedgerEntries();
+
+    await expect(
+      marketA.runPayout("op-1", { fingerprint: preview.fingerprint }),
+    ).rejects.toBeInstanceOf(PayoutPreviewChangedError);
+
+    // 被拒：库内批次、批次行、账本分录条数都不变
+    expect(await repoA.listPayouts()).toHaveLength(payoutsBefore.length);
+    expect(await repoA.listPayoutLines()).toHaveLength(0);
+    expect(await repoA.listLedgerEntries()).toHaveLength(ledgerBefore.length);
+    // 指纹一致后可照常建批：证明被拒的是指纹、不是别的原因
+    const fresh = await marketA.previewPayout();
+    const payout = await marketA.runPayout("op-1", {
+      fingerprint: fresh.fingerprint,
+    });
+    expect((await repoA.getPayoutBatch(payout.id))!.lines).toHaveLength(1);
   });
 
   it("runPayout 建批写到第二行才失败：批次、批次行、账本条目整批回滚，条数和调用前一样（#1386）", async () => {

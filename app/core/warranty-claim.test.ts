@@ -2546,13 +2546,14 @@ describe("返修指派（财务 Operator 另派 Worker，#458）", () => {
     expect(reassigned.closedAt).toEqual(TIMEOUT_DUE);
   });
 
-  it("返修费本身超过单 Job 上限：命令层 parseGuaranteeAmount 拦下，GuaranteeAmountError 不带 remainingCents，Claim、返修单与账本都不动（#3444）", async () => {
+  it("返修费本身超过单 Job 上限 1 分（100.01 > 100.00）：走 store 累计分支，错误带剩余额度 100.00，Claim、返修单与账本都不动（#3448）", async () => {
     const ctx = await refusedClaim();
     await seedAssignee(ctx);
     const ledgerBefore = await ctx.repo.listLedgerEntries();
     const claimBefore = await ctx.store.get(ctx.raised.id);
 
-    // 上限即 Job 价格 100.00，100.01 在进 store 之前就被拦下
+    // 上限即 Job 价格 100.00，core 不再提前按单 Job 上限拦截（#3448），
+    // 超上限的请求交给 store 的累计超额分支拒绝
     const caught = await ctx.claims
       .assignRepair("operator-1", ctx.raised.id, "w2", "100.01")
       .then(
@@ -2561,9 +2562,9 @@ describe("返修指派（财务 Operator 另派 Worker，#458）", () => {
       );
 
     expect(caught).toBeInstanceOf(GuaranteeAmountError);
-    // 命令层拿不到已占用额度，不填 remainingCents（#3378 decided 选 A，
-    // 单 Job 上限的剩余额度显示归 #3448）
-    expect((caught as GuaranteeAmountError).remainingCents).toBeUndefined();
+    // 上限 100.00 − 已占用 0 = 剩余 100.00（store 用 guaranteeRemaining
+    // 算出，与判定同一个函数）
+    expect((caught as GuaranteeAmountError).remainingCents).toBe(10_000);
     expect(await ctx.store.get(ctx.raised.id)).toEqual(claimBefore);
     expect(await ctx.store.getRepairByClaim(ctx.raised.id)).toBeUndefined();
     expect(await ctx.repo.listLedgerEntries()).toEqual(ledgerBefore);
@@ -2837,15 +2838,22 @@ describe("返修指派（财务 Operator 另派 Worker，#458）", () => {
     );
   });
 
-  it("返修费非法：超上限 1 分、0、负数、三位小数、非数字一律 GuaranteeAmountError，且状态与返修单不变", async () => {
+  it("返修费非法：0、负数、三位小数、非数字一律 GuaranteeAmountError（core 快速拒绝，错误不带 remainingCents），且状态与返修单不变", async () => {
     const ctx = await refusedClaim();
     await seedAssignee(ctx);
     const ledgerBefore = await ctx.repo.listLedgerEntries();
 
-    for (const bad of ["100.01", "0", "-1", "1.005", "abc", "", "1e3", "１００"]) {
-      await expect(
-        ctx.claims.assignRepair("operator-1", ctx.raised.id, "w2", bad),
-      ).rejects.toThrow(GuaranteeAmountError);
+    for (const bad of ["0", "-1", "1.005", "abc", "", "1e3", "１００"]) {
+      const caught = await ctx.claims
+        .assignRepair("operator-1", ctx.raised.id, "w2", bad)
+        .then(
+          () => undefined,
+          (error: unknown) => error,
+        );
+      expect(caught).toBeInstanceOf(GuaranteeAmountError);
+      // 格式错误与非正数仍在 core 快速拒绝（不进 store），错误不带
+      // remainingCents（#3448）
+      expect((caught as GuaranteeAmountError).remainingCents).toBeUndefined();
     }
     // 数字 42 也不是合法输入（只认字符串）
     await expect(
@@ -2857,12 +2865,17 @@ describe("返修指派（财务 Operator 另派 Worker，#458）", () => {
     expect(await ctx.repo.listLedgerEntries()).toEqual(ledgerBefore);
   });
 
-  it.each(nonStrings)("返修费是非字符串：$label 一律 GuaranteeAmountError", async ({ value }) => {
+  it.each(nonStrings)("返修费是非字符串：$label 一律 GuaranteeAmountError（不带 remainingCents）", async ({ value }) => {
     const ctx = await refusedClaim();
     await seedAssignee(ctx);
-    await expect(
-      ctx.claims.assignRepair("operator-1", ctx.raised.id, "w2", value),
-    ).rejects.toThrow(GuaranteeAmountError);
+    const caught = await ctx.claims
+      .assignRepair("operator-1", ctx.raised.id, "w2", value)
+      .then(
+        () => undefined,
+        (error: unknown) => error,
+      );
+    expect(caught).toBeInstanceOf(GuaranteeAmountError);
+    expect((caught as GuaranteeAmountError).remainingCents).toBeUndefined();
     expect((await ctx.store.get(ctx.raised.id))?.status).toBe("refused");
   });
 

@@ -410,13 +410,16 @@ const zhCN: Record<keyof typeof enRequester, string> = {
   // 自动取消时限只做展示（判定后 2 小时与时间窗结束取较早者，#2602 的
   // noShowAutoCancelAt）；真到期由调度进程取消（#2553）。No-show 照
   // GLOSSARY 保留英文（同 worker.assignment.noShow.title）。退款金额两行
-  // 照 ADR 0004 分开展示，refundNote 写明取消即全退。
+  // 照 ADR 0004 分开展示；refundNote 写明取消即全退，#3445 起按支付
+  // 手续费净额是否大于 0 二选一（同 en，键名两份字典一致）。
   "requester.jobDetail.noShow.title": "工人已被判定 No-show（未到场）",
   "requester.jobDetail.noShow.titleOverturned": "No-show 判定已撤销",
   "requester.jobDetail.noShow.markedAt": "判定时间",
   "requester.jobDetail.noShow.autoCancelAt": "自动取消时限",
   "requester.jobDetail.noShow.refundNote":
     "取消后，工单价格与平台服务费将全额退还。",
+  "requester.jobDetail.noShow.refundNoteWithPaymentFee":
+    "取消后，工单价格、平台服务费和支付手续费将全额退还。",
   "requester.jobDetail.noShow.cancelAndRefund": "取消并全额退款",
   // 取消后的说明（#2684）：Job 已取消（手动或自动取消）时卡片只剩这句。
   // 用「将」：退款走 Stripe 异步到账，下方退款卡同时显示「退款处理中」。
@@ -531,6 +534,10 @@ const zhCN: Record<keyof typeof enRequester, string> = {
   // 价格变化导致的取消落败（#3203、#3324）：与 stale 区分开，点明是价格变了。
   "requester.jobDetail.cancelJob.priceStale":
     "价格已变化，取消的金额可能不同。请查看更新后的金额再确认。",
+  // 改价一侧的价格落败（#3435）：状态没变、只有价格变了，点明当前价，
+  // 让发单方确认后再改。{price} 由页面按语言格式化。
+  "requester.jobDetail.changePrice.priceStale":
+    "价格刚刚被改为 {price}，请确认后再改价",
   "requester.jobDetail.editConflict":
     "这一单的状态已变化，无法在这里改价或取消，刷新后查看最新状态。",
   // 待批准 / 已回应的 Variation 区（#602）：追加金额与追加的平台服务费

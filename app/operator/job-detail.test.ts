@@ -20,6 +20,7 @@ import { createMarketplace } from "../core/marketplace";
 import { preconditionOf } from "../core/marketplace/shared";
 import { locationCheck } from "../core/location-check";
 import type { Assignment, Job } from "../core/ports";
+import { countingProxy } from "../test/counting-proxy";
 import { currentAssignment, loadOperatorJobDetail } from "./job-detail";
 import type { OperatorJobEvent } from "./job-event-timeline";
 
@@ -1034,5 +1035,164 @@ describe("loadOperatorJobDetail 的事件记录：Dispute（#3024）", () => {
     expect(kinds).toEqual(["grab", "noShow", "noShowOverturned"]);
     expect(kinds).not.toContain("verdictSubmitted");
     expect(kinds).not.toContain("disputeResolved");
+  });
+});
+
+// #3539：详情页的 Assignment 读改成 listAssignmentsForJobs（只读本
+// Job，任何状态都在、seq 升序）。语义等价用例证明两种历史下「当前
+// Worker」区块与 No-show 区块和改前（整表读）一致；计数用例证明查库
+// 次数不随全表 Assignment 数增长。
+describe("loadOperatorJobDetail 读 Assignment 只按本 Job（#3539）", () => {
+  const T_REGRAB = new Date("2027-01-10T09:00:00Z");
+
+  /** 建 worker-2 用户（再 Grab 的 Worker，电话要能带进 Worker 区块）。 */
+  async function seedWorker2(repo: InMemoryRepository) {
+    await repo.createUser({
+      id: "worker-2",
+      phone: "+64210000003",
+      role: "worker",
+    });
+  }
+
+  it("放弃后再 Grab：Worker 区块是新 Grab 的那条（worker-2），放弃旧行不出现，No-show 区块没有", async () => {
+    const repo = new InMemoryRepository();
+    const job = await seedJob(repo);
+    await grabJob(repo, job.id);
+    const [first] = (await repo.listAssignments()).filter(
+      (a) => a.jobId === job.id,
+    );
+    // 放弃照存储直写：A1 withdrawn + abandonedAt，Job 回 open（同
+    // marketplace.abandon 的落库形状）。
+    const T_ABANDON = new Date("2027-01-08T21:00:00Z");
+    await repo.transitionAssignment(
+      { ...first!, status: "withdrawn", abandonedAt: T_ABANDON },
+      preconditionOf("grabbed", first!),
+    );
+    await repo.updateJob({ ...job, status: "open" });
+    await seedWorker2(repo);
+    await repo.claimJob(job.id, "worker-2", T_REGRAB);
+    const second = (await repo.listAssignments()).find(
+      (a) => a.jobId === job.id && a.abandonedAt === undefined,
+    )!;
+
+    const detail = await loadDetail(repo, job.id);
+
+    // 当前 Assignment 是新 Grab 的 A2：worker 区块取它。
+    expect(detail?.status).toBe("grabbed");
+    expect(detail?.worker).toMatchObject({
+      userId: "worker-2",
+      phone: "+64210000003",
+      assignmentStatus: "grabbed",
+    });
+    // 放弃旧行只影响口径不进区块：A1 原样留在库里。
+    const rows = await repo.listAssignmentsForJobs([job.id]);
+    expect(rows).toHaveLength(2);
+    expect(rows[0]).toMatchObject({
+      id: first!.id,
+      status: "withdrawn",
+      abandonedAt: T_ABANDON,
+    });
+    expect(second.id).not.toBe(first!.id);
+    // 放弃历史里没有 No-show：区块不出现。
+    expect(detail?.noShow).toBeUndefined();
+  });
+
+  it("No-show 重开后再 Grab：Worker 区块是新 Grab 的那条（worker-2，无 noShowAt），No-show 区块仍是判定旧行", async () => {
+    const repo = new InMemoryRepository();
+    const job = await seedJob(repo);
+    const first = await seedNoShow(repo, job.id);
+    // 重新放出照存储直写：Assignment 一字不动，Job 回 open（同 434 行
+    // 用例与 marketplace.test.ts 的 noShowJudgedReopenedJob 夹具）。
+    const judged = (await repo.listAssignments()).find(
+      (a) => a.id === first.id,
+    )!;
+    await repo.transitionAssignmentAndJobWithEntries(
+      judged,
+      preconditionOf("withdrawn", judged),
+      "open",
+      [],
+    );
+    await seedWorker2(repo);
+    await repo.claimJob(job.id, "worker-2", T_REGRAB);
+    const second = (await repo.listAssignments()).find(
+      (a) => a.jobId === job.id && a.noShowAt === undefined,
+    )!;
+
+    const detail = await loadDetail(repo, job.id);
+
+    // 当前 Assignment 是新 Grab 的 A2（withdrawn 无 abandonedAt 的 A1 不算）。
+    expect(detail?.status).toBe("grabbed");
+    expect(detail?.worker).toMatchObject({
+      userId: "worker-2",
+      assignmentStatus: "grabbed",
+    });
+    // No-show 区块仍取带 noShowAt 的旧行（判定时刻最新的一条），没有
+    // 申诉就没有 overturnedAt。
+    expect(detail?.noShow).toEqual({ noShowAt: T_NO_SHOW });
+    expect(second.id).not.toBe(first.id);
+  });
+
+  it("查库次数不随全表 Assignment 数增长（#3539）：加 100 条别的 Job 的 Assignment 前后整份 repo 调用一致；listAssignments 0 次、listAssignmentsForJobs 恰好 1 次且只传本 Job", async () => {
+    const repo = new InMemoryRepository();
+    const job = await seedJob(repo);
+    await grabJob(repo, job.id);
+    const counted = countingProxy(repo);
+    const forJobsSpy = vi.spyOn(repo, "listAssignmentsForJobs");
+    const run = async () => {
+      counted.reset();
+      return loadOperatorJobDetail(
+        counted.proxy,
+        job.id,
+        NOW,
+        disputesFor(repo).disputes,
+      );
+    };
+
+    const first = await run();
+    expect(first?.worker).toMatchObject({
+      userId: "worker-1",
+      assignmentStatus: "grabbed",
+    });
+    const few = { ...counted.calls };
+    // #3539：Assignment 按 Job 读——整表 listAssignments 0 次，
+    // listAssignmentsForJobs 恰好 1 次。
+    expect(few.listAssignments).toBeUndefined();
+    expect(few.listAssignmentsForJobs).toBe(1);
+
+    // 100 条别的 Job 的 Assignment：别人的单被 worker-noise 直接走仓库
+    // 层 Grab，slot 错开时间窗（#479 的重叠拦截按工人算）。
+    for (const slot of Array.from({ length: 100 }, (_, i) => i + 1)) {
+      const offset = slot * 3 * 3_600_000;
+      const noiseJob = await repo.saveJob({
+        requesterId: "requester-1",
+        title: `Someone else's job ${slot}`,
+        description: { text: "Noise", lang: "en" },
+        price: 1000,
+        timeWindow: {
+          start: new Date(new Date("2027-02-08T20:00:00Z").getTime() + offset),
+          end: new Date(new Date("2027-02-08T22:00:00Z").getTime() + offset),
+        },
+        status: "open",
+        publishedAt: NOW,
+      });
+      const claimed = await repo.claimJob(
+        noiseJob.id,
+        "worker-noise",
+        new Date("2027-02-09T00:00:00Z"),
+      );
+      if (claimed === undefined) {
+        throw new Error(`claimJob(第 ${slot} 张) 意外返回 undefined`);
+      }
+    }
+
+    const second = await run();
+    // 展示不变：整份 detail 与加噪声前一致（Worker 区块、时间线都照旧）。
+    expect(second).toEqual(first);
+    const many = { ...counted.calls };
+    expect(many).toEqual(few);
+    // 两轮各一次，传入的 jobIds 只含本 Job。
+    expect(forJobsSpy).toHaveBeenCalledTimes(2);
+    expect(forJobsSpy.mock.calls[0]![0]).toEqual([job.id]);
+    expect(forJobsSpy.mock.calls[1]![0]).toEqual([job.id]);
   });
 });

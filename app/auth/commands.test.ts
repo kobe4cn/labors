@@ -2639,9 +2639,17 @@ describe("命令门面的角色收口", () => {
     }
 
     // filter：只留 requester-1 的 4 张（真实 filter 按日程判定，命令层
-    // 不关心谓词内容）。基准顺序：对全量结果先 filter 再 sortOpenJobs。
-    const filter = (job: Job) => job.requesterId === "requester-1";
+    // 不关心谓词内容；#3365 起谓词只拿到 Pick<Job, "timeWindow">，与路由
+    // 只读 timeWindow 一致，这里按开始时间挑出 requester-1 的那 4 张）。
+    // 基准顺序：对全量结果先 filter 再 sortOpenJobs。
     const full = await worker.listOpenJobsWithRequesterRating();
+    const keepStarts = new Set(
+      full
+        .filter((row) => row.job.requesterId === "requester-1")
+        .map((row) => row.job.timeWindow.start.getTime()),
+    );
+    const filter = (job: Pick<Job, "timeWindow">) =>
+      keepStarts.has(job.timeWindow.start.getTime());
     const expectedIds = sortOpenJobs(
       full.filter((row) => filter(row.job)),
       "start",
@@ -2802,6 +2810,7 @@ describe("命令门面的角色收口", () => {
     await expect(financeOperator.previewPayout()).resolves.toEqual({
       lines: [],
       missingBankAccount: [],
+      fingerprint: expect.any(String),
     });
     await expect(financeOperator.getPayoutBatch("no-such-batch")).resolves.toBeUndefined();
     await expect(financeOperator.listPayoutLines()).resolves.toEqual([]);
@@ -2908,6 +2917,7 @@ describe("命令门面的角色收口", () => {
     expect(await financeOperator.previewPayout()).toEqual({
       lines: [{ workerId: "worker-1", payable: 10_000, recovered: 0, amount: 10_000, entryCount: 1 }],
       missingBankAccount: ["worker-2"],
+      fingerprint: expect.any(String),
     });
     const payout = await financeOperator.runPayout();
     const ledgerAfter = await repo.listLedgerEntries();
@@ -2946,6 +2956,7 @@ describe("命令门面的角色收口", () => {
     expect(await financeOperator.previewPayout()).toEqual({
       lines: [],
       missingBankAccount: ["worker-2"],
+      fingerprint: expect.any(String),
     });
   });
 
@@ -3397,6 +3408,7 @@ describe("命令门面的角色收口", () => {
     expect(await financeOperator.previewPayout()).toEqual({
       lines: [{ workerId: "worker-1", payable: 10_000, recovered: 0, amount: 10_000, entryCount: 1 }],
       missingBankAccount: [],
+      fingerprint: expect.any(String),
     });
 
     const payout = await financeOperator.runPayout();
@@ -3427,6 +3439,7 @@ describe("命令门面的角色收口", () => {
     expect(await financeOperator.previewPayout()).toEqual({
       lines: [],
       missingBankAccount: [],
+      fingerprint: expect.any(String),
     });
   });
 

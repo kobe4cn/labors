@@ -474,6 +474,14 @@ type DetailActionData =
   // 取消确认时阶段 / 价格已变的 409（#784 审查、#3200）：reason 区分
   // 落败原因，价格变化用专用文案（#3324）。
   | { conflict: true; intent: "cancelStale"; reason: "phase" | "price" }
+  // 改价撞上并发改动的 409（#3435）：reason 区分价格 / 阶段，price 带
+  // 服务端重读的当前价（分），文案带按语言格式化的金额。
+  | {
+      conflict: true;
+      intent: "changePrice";
+      reason: "phase" | "price";
+      currentPrice?: number;
+    }
   | {
       conflict: true;
       intent: "approveVariation" | "rejectVariation";
@@ -581,6 +589,48 @@ function alertTexts(html: string): string[] {
   return [
     ...html.matchAll(/<p[^>]*role="alert"[^>]*>([^<]*)<\/p>/g),
   ].map((m) => m[1].replaceAll("&#x27;", "'").replaceAll("&amp;", "&"));
+}
+
+/** 「改价或取消」卡（manage.title 那段 Card）：#3435 起改价 / 取消的
+ *  409 提示要落在卡片内；卡片不渲染时 undefined（回落到页面底部）。 */
+function manageCardOf(html: string, title: string): string | undefined {
+  return cardContents(html).find((card) => card.includes(title));
+}
+
+/** 含 title 的那张卡里、marker（提示文案里不含撇号的片段）所在位置的
+ *  div 嵌套深度：> 0 说明 alert 在卡的开标签之内；落在卡之后（页面
+ *  底部回退）则是 0。不能只看切段 toContain——cardContents 的最后一段
+ *  会把最后一张卡之后的外溢内容（页面底部的回退 alert）也算进去。
+ *  marker 要选不含撇号的片段：HTML 里撇号被转义成 &#x27;。 */
+function alertDepthInCardOf(
+  html: string,
+  title: string,
+  marker: string,
+): number {
+  let cardStart = -1;
+  for (
+    let i = html.indexOf('<div class="bg-card');
+    i !== -1;
+    i = html.indexOf('<div class="bg-card', i + 1)
+  ) {
+    const nextCard = html.indexOf('<div class="bg-card', i + 1);
+    const segment = html.slice(i, nextCard === -1 ? html.length : nextCard);
+    if (segment.includes(title)) {
+      cardStart = i;
+      break;
+    }
+  }
+  if (cardStart === -1) {
+    return -1;
+  }
+  const markerIdx = html.indexOf(marker, cardStart);
+  if (markerIdx === -1) {
+    return -1;
+  }
+  const between = html.slice(cardStart, markerIdx);
+  const opens = (between.match(/<div\b/g) ?? []).length;
+  const closes = (between.match(/<\/div>/g) ?? []).length;
+  return opens - closes;
 }
 
 /** 把 HTML 按 Card 开标签切段（app/ui/card.tsx 的 class 固定以
@@ -3888,32 +3938,40 @@ describe("/requester/jobs/:jobId 渲染：改价 / 取消（#394，en）", () =>
       reason: "price" as const,
       lang: "en" as Lang,
       text: "The price has changed, so the cancellation amounts may be different. Check the updated amounts and confirm again.",
+      marker: "so the cancellation amounts may be different",
       other: "The job's status or price has changed since you opened this page",
+      title: "Change price or cancel",
     },
     {
       label: "zh-CN",
       reason: "price" as const,
       lang: "zh-CN" as Lang,
       text: "价格已变化，取消的金额可能不同。请查看更新后的金额再确认。",
+      marker: "取消的金额可能不同",
       other: "打开页面后工单的状态或价格有变化",
+      title: "改价或取消",
     },
     {
       label: "en",
       reason: "phase" as const,
       lang: "en" as Lang,
       text: "The job's status or price has changed since you opened this page, so the amounts may be different. Check the updated amounts and confirm again.",
+      marker: "since you opened this page",
       other: "The price has changed, so the cancellation amounts",
+      title: "Change price or cancel",
     },
     {
       label: "zh-CN",
       reason: "phase" as const,
       lang: "zh-CN" as Lang,
       text: "打开页面后工单的状态或价格有变化，取消的金额可能不同。请查看更新后的金额再确认。",
+      marker: "打开页面后工单的状态或价格有变化",
       other: "价格已变化",
+      title: "改价或取消",
     },
   ])(
     "取消落败 reason=$reason（$label）：alert 用价格专用 / 原 stale 文案",
-    ({ reason, lang, text, other }) => {
+    ({ reason, lang, text, marker, other, title }) => {
       const html = renderDetail(DETAIL, lang, {
         conflict: true,
         intent: "cancelStale",
@@ -3924,8 +3982,96 @@ describe("/requester/jobs/:jobId 渲染：改价 / 取消（#394，en）", () =>
       expect(alertTexts(html)).toContain(text);
       expect(alertTexts(html)).toHaveLength(1);
       expect(alertTexts(html)[0]).not.toContain(other);
+      // #3435：卡片正在渲染（DETAIL 是 open），提示放进「改价或取消」
+      // 卡片内、按钮附近（嵌套深度 > 0），不再落在页面底部。
+      expect(alertDepthInCardOf(html, title, marker)).toBeGreaterThan(0);
     },
   );
+
+  // 改价落败的 409（#3435）：reason=price 用价格专用文案（含服务端重读
+  // 的当前价），reason=phase 仍是原 editConflict 文案；en / zh 各一，
+  // 提示都在「改价或取消」卡片内、整页恰好一条。
+  it.each([
+    {
+      label: "en",
+      reason: "price" as const,
+      lang: "en" as Lang,
+      text: "The price was just changed to NZ$120.00. Please check it before changing again.",
+      marker: "was just changed to NZ$120.00",
+      other: "This job&#x27;s status has changed",
+      title: "Change price or cancel",
+    },
+    {
+      label: "zh-CN",
+      reason: "price" as const,
+      lang: "zh-CN" as Lang,
+      text: "价格刚刚被改为 NZ$120.00，请确认后再改价",
+      marker: "价格刚刚被改为",
+      other: "这一单的状态已变化",
+      title: "改价或取消",
+    },
+    {
+      label: "en",
+      reason: "phase" as const,
+      lang: "en" as Lang,
+      text: "This job's status has changed, so it can't be changed or cancelled here. Refresh to see the latest status.",
+      marker: "Refresh to see the latest status",
+      other: "was just changed to NZ$120.00",
+      title: "Change price or cancel",
+    },
+    {
+      label: "zh-CN",
+      reason: "phase" as const,
+      lang: "zh-CN" as Lang,
+      text: "这一单的状态已变化，无法在这里改价或取消，刷新后查看最新状态。",
+      marker: "这一单的状态已变化",
+      other: "价格刚刚被改为",
+      title: "改价或取消",
+    },
+  ])(
+    "改价落败 reason=$reason（$label）：alert 用价格专用 / 原 editConflict 文案",
+    ({ reason, lang, text, marker, other, title }) => {
+      const html = renderDetail(DETAIL, lang, {
+        conflict: true,
+        intent: "changePrice",
+        reason,
+        currentPrice: reason === "price" ? 12000 : undefined,
+      });
+
+      // 整页恰好一条 alert，且文案对（价格专用含金额 / 通用 editConflict
+      // 不含金额）。
+      expect(alertTexts(html)).toContain(text);
+      expect(alertTexts(html)).toHaveLength(1);
+      expect(alertTexts(html)[0]).not.toContain(other);
+      // 提示在「改价或取消」卡片内（#3435，嵌套深度 > 0），页面底部不再
+      // 重复同一条。
+      expect(alertDepthInCardOf(html, title, marker)).toBeGreaterThan(0);
+    },
+  );
+
+  // 卡片不渲染（已取消，canEdit / canCancel 都是 false）时回落到卡片外
+  // （#3435）：409 重读后阶段已被推进，文案仍要能看到。
+  it("卡片不渲染（已取消）：改价落败的提示回落到卡片外，整页仍恰好一条", () => {
+    const html = renderDetail(
+      { ...DETAIL, status: "cancelled", canEdit: false, canCancel: false },
+      "en",
+      {
+        conflict: true,
+        intent: "changePrice",
+        reason: "price",
+        currentPrice: 12000,
+      },
+    );
+
+    expect(alertTexts(html)).toHaveLength(1);
+    expect(alertTexts(html)[0]).toContain(
+      "The price was just changed to NZ$120.00",
+    );
+    // 卡没了，提示的嵌套深度是 -1（找不到「改价或取消」卡）。
+    expect(
+      alertDepthInCardOf(html, "Change price or cancel", "was just changed to"),
+    ).toBe(-1);
+  });
 
   it("改价的 400（priceUnchanged，输入未变）：字段错误回显", () => {
     const html = renderDetail(DETAIL, "en", {
@@ -6742,9 +6888,10 @@ describe("/requester/jobs/:jobId 渲染：No-show 卡片（#2603）", () => {
       ["Payment Fee", "NZ$3.70"],
       ["Refund total", "NZ$130.00"],
     ]);
-    // 全退说明与按钮：按钮恰好一个（确认框由交互测试覆盖，静态渲染不出）。
+    // 全退说明（#3445）写明三项一起全退，与卡片金额行同口径；按钮恰好
+    // 一个（确认框由交互测试覆盖，静态渲染不出）。
     expect(textsOf(card, "p")).toContain(
-      "If you cancel, the full job price and Service Fee are refunded.",
+      "If you cancel, the job price, Service Fee and Payment Fee will be refunded in full.",
     );
     expect(buttonTagsByName(html, "Cancel and refund in full")).toHaveLength(1);
   });
@@ -6763,12 +6910,12 @@ describe("/requester/jobs/:jobId 渲染：No-show 卡片（#2603）", () => {
       ["退款合计", "NZ$130.00"],
     ]);
     expect(textsOf(card, "p")).toContain(
-      "取消后，工单价格与平台服务费将全额退还。",
+      "取消后，工单价格、平台服务费和支付手续费将全额退还。",
     );
     expect(buttonTagsByName(html, "取消并全额退款")).toHaveLength(1);
   });
 
-  it("支付手续费净额为 0（旧快照平台承担）：没有 Payment Fee 行，合计只算 Job price 与 Service Fee 两项（#3366）", () => {
+  it("支付手续费净额为 0（旧快照平台承担）：没有 Payment Fee 行，说明也不提支付手续费（中英），合计只算 Job price 与 Service Fee 两项（#3366、#3445）", () => {
     const html = renderDetail({ ...NO_SHOW, noShow: { ...NO_SHOW.noShow, paymentFeeCents: 0 } });
 
     const card = noShowCard(html, "Worker marked as No-show");
@@ -6780,6 +6927,21 @@ describe("/requester/jobs/:jobId 渲染：No-show 卡片（#2603）", () => {
       ["Service Fee", "NZ$6.30"],
       ["Refund total", "NZ$126.30"],
     ]);
+    // 说明（#3445）退回不含支付手续费的版本：两键按净额是否大于 0 二选一。
+    expect(textsOf(card, "p")).toContain(
+      "If you cancel, the full job price and Service Fee are refunded.",
+    );
+    expect(textsOf(card, "p").join("\n")).not.toContain("Payment Fee");
+
+    const zh = renderDetail(
+      { ...NO_SHOW, noShow: { ...NO_SHOW.noShow, paymentFeeCents: 0 } },
+      "zh-CN",
+    );
+    const zhCard = noShowCard(zh, "工人已被判定 No-show（未到场）");
+    expect(textsOf(zhCard, "p")).toContain(
+      "取消后，工单价格与平台服务费将全额退还。",
+    );
+    expect(textsOf(zhCard, "p").join("\n")).not.toContain("支付手续费");
   });
 
   it("已取消的 No-show 单（en）：只剩标题、判定时间与「已取消并全额退款」，时限、金额行和两个按钮都不出现", () => {
@@ -6921,33 +7083,51 @@ describe("/requester/jobs/:jobId 渲染：重新放出按钮与 No-show 状态�
     expect(zh).not.toContain("工人已退出");
   });
 
-  it("通用「Cancel job」按钮：cancelNoShow 时改次要样式（无 destructive 红色）；普通 grabbed 单仍是 destructive（#2651 验收遗留；卡片里的「Cancel and refund in full」保持 destructive）", () => {
-    /** 页面上「Cancel job」有两枚：Manage 卡里的通用按钮 + 取消确认框
-     *  （ConfirmDialog 关闭态也在 SSR 标记里，确认按钮文案相同）。剥掉
-     *  <dialog> 再找，剩下的就是通用那枚。 */
-    function manageCardCancel(html: string): string {
-      const outsideDialog = html.replace(/<dialog\b[\s\S]*?<\/dialog>/g, "");
-      const buttons = buttonTagsByName(outsideDialog, "Cancel job");
-      expect(buttons, "通用取消按钮没渲染").toHaveLength(1);
-      return buttons[0]!;
+  it("No-show（noShow 非 null）时只有一个取消入口：「改价或取消」卡不渲染，剥掉确认框后没有「Cancel job」，唯一入口是 No-show 卡的「Cancel and refund in full」（#3445）", () => {
+    /** SSR 输出里关闭的 <dialog>（确认框）也带「Cancel job」按钮，断言
+     *  单一入口前先剥掉。 */
+    function outsideDialog(html: string): string {
+      return html.replace(/<dialog\b[\s\S]*?<\/dialog>/g, "");
     }
 
-    const noShowCancel = manageCardCancel(renderDetail(NO_SHOW_GRABBED));
-    expect(noShowCancel).toContain("bg-card");
-    expect(noShowCancel).not.toContain("bg-destructive");
+    const en = renderDetail(NO_SHOW_GRABBED);
+    // 「改价或取消」卡整个不渲染：No-show 时改价本就不可用（canEdit
+    // false），取消入口收敛到 No-show 卡的「取消并全额退款」（#3445）。
+    expect(manageCardOf(en, "Change price or cancel")).toBeUndefined();
+    expect(buttonTagsByName(outsideDialog(en), "Cancel job")).toEqual([]);
+    expect(buttonTagsByName(en, "Cancel and refund in full")).toHaveLength(1);
 
-    const normalGrabbed = manageCardCancel(
-      renderDetail({ ...DETAIL, status: "grabbed" as BadgeStatus }),
-    );
-    expect(normalGrabbed).toContain("bg-destructive");
+    const zh = renderDetail(NO_SHOW_GRABBED, "zh-CN");
+    expect(manageCardOf(zh, "改价或取消")).toBeUndefined();
+    expect(buttonTagsByName(outsideDialog(zh), "取消工单")).toEqual([]);
+    expect(buttonTagsByName(zh, "取消并全额退款")).toHaveLength(1);
+  });
 
-    // 卡片自己的「取消并全额退款」是这一阶段的主操作，保持 destructive。
-    const cardCancel = buttonTagsByName(
-      renderDetail(NO_SHOW_GRABBED),
-      "Cancel and refund in full",
-    );
-    expect(cardCancel).toHaveLength(1);
-    expect(cardCancel[0]).toContain("bg-destructive");
+  it("普通 grabbed 单（noShow 为 null）：「改价或取消」卡照旧渲染，剥掉确认框后恰有一枚 destructive 的「Cancel job」（#3445 回归）", () => {
+    const html = renderDetail({ ...DETAIL, status: "grabbed" as BadgeStatus });
+
+    expect(manageCardOf(html, "Change price or cancel")).toBeDefined();
+    const stripped = html.replace(/<dialog\b[\s\S]*?<\/dialog>/g, "");
+    const buttons = buttonTagsByName(stripped, "Cancel job");
+    expect(buttons, "通用取消按钮没渲染").toHaveLength(1);
+    expect(buttons[0]).toContain("bg-destructive");
+  });
+
+  it("cancelNoShow 为真但 noShow 为 null（误判申诉成立）：通用「Cancel job」仍在且为 destructive，页面保留取消入口（#3445）", () => {
+    // 撤销卡没有任何按钮，通用取消是页面唯一的取消入口；没有并排的
+    // 「取消并全额退款」可对比，样式回到红色主按钮。
+    const html = renderDetail({
+      ...NO_SHOW_GRABBED,
+      noShow: null,
+      noShowOverturnedAtText: "13 Jan 2027, 11:00 am",
+    });
+
+    expect(manageCardOf(html, "Change price or cancel")).toBeDefined();
+    const stripped = html.replace(/<dialog\b[\s\S]*?<\/dialog>/g, "");
+    const buttons = buttonTagsByName(stripped, "Cancel job");
+    expect(buttons, "通用取消按钮没渲染").toHaveLength(1);
+    expect(buttons[0]).toContain("bg-destructive");
+    expect(buttonTagsByName(html, "Cancel and refund in full")).toEqual([]);
   });
 });
 

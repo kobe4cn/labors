@@ -15,7 +15,8 @@ import type { Assignment, Job, Notifier, Repository } from "./ports";
 
 /**
  * 每轮一次 listUnresolvedNoShows（已排除已取消、已重新放出、被别人再
- * Grab 的，#1101：查库次数是常数）、一次 listAssignments，逐条核对后
+ * Grab 的，#1101：查库次数是常数）、一次只按到期候选 Job 的
+ * listAssignmentsForJobs（#3539，同样一条查询、不随全表增长），逐条核对后
  * 取消。通知的收件人只在真取消后查（paymentRecipientsFor）：每取消一
  * 单多查 2–5 次（recipientsFor 的 1–3 次之外，企业单还要查
  * getOrganization / listOrganizationMembers），仍是常数，上限是本轮到
@@ -25,7 +26,8 @@ import type { Assignment, Job, Notifier, Repository } from "./ports";
  * 能再调 repo.exclusive。
  *
  * 旧快照防误伤：候选来自 listUnresolvedNoShows 的快照，取消前用整轮
- * 一次的 listAssignments 里 currentAssignmentForJob 重新核对当前
+ * 一次的 listAssignmentsForJobs（只读到期候选的 Job，#3539）里
+ * currentAssignmentForJob 重新核对当前
  * Assignment——id 不是候选行（重新放出后又被别的 Worker Grab）或状态
  * 不是 withdrawn 的跳过。cancelJob 不拿 advance 锁，重新读取只缩小
  * 「手动取消 / 再 Grab 抢先」的窗口；「读后、写前被重新放出又被 Grab」
@@ -55,7 +57,9 @@ export function noShowAutoCancelRule(deps: {
     if (due.length === 0) {
       return;
     }
-    const assignments = await deps.repo.listAssignments();
+    const assignments = await deps.repo.listAssignmentsForJobs(
+      due.map(({ job }) => job.id),
+    );
     for (const { assignment, job } of due) {
       const current = currentAssignmentForJob(assignments, job.id);
       if (
