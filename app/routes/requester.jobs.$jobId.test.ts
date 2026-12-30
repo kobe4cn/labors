@@ -7259,6 +7259,54 @@ describe("/requester/jobs/:jobId：No-show 后取消（#2602）", () => {
     });
   });
 
+  it("No-show 卡片合计与账本一致：取消后 SECURED / FEE / PAYMENT_FEE 三笔退款分录合计等于 loader 卡片的退款合计（#3445）", async () => {
+    const { requesterJobDetail, job, cookie } = await noShowJudgedJob();
+
+    // 取消前先取卡片数据：页面「退款合计」就是 noShow 三行相加，取消后
+    // 账本的退款分录合计要与之相等（同一入口的唯一断言口径，#3445）。
+    const before = (await requesterJobDetail.loader(
+      getDetailLoaderArgs(job.id, { Cookie: cookie }),
+    )) as {
+      noShow: {
+        refundCents: number;
+        serviceFeeCents: number;
+        paymentFeeCents: number;
+      } | null;
+    };
+    expect(before.noShow).not.toBeNull();
+    const cardTotal =
+      before.noShow!.refundCents +
+      before.noShow!.serviceFeeCents +
+      before.noShow!.paymentFeeCents;
+
+    // 确认框带回 cancelPhase 与 cancelPrice（照页面提交的字段）。
+    const cancelled = (await requesterJobDetail.action(
+      formActionArgs(
+        job.id,
+        {
+          intent: "cancel",
+          cancelPhase: "withdrawn",
+          cancelPrice: "12000",
+        },
+        { Cookie: cookie },
+      ),
+    )) as Response;
+    expect(cancelled.status).toBe(302);
+
+    // 三笔退款分录逐笔断言（含支付手续费），合计等于卡片合计。
+    const refunds = (await jobLedger(job.id)).filter((entry) =>
+      entry.memo.startsWith("Refund "),
+    );
+    expect(refunds).toEqual([
+      { memo: "Refund Secured Amount", amount: 12000 },
+      { memo: "Refund Service Fee", amount: 600 },
+      { memo: "Refund Payment Fee", amount: 370 },
+    ]);
+    expect(refunds.reduce((sum, entry) => sum + entry.amount, 0)).toBe(
+      cardTotal,
+    );
+  });
+
   it("已判 No-show 的 grabbed 单：loader 下发 noShow 卡数据（判定时间、自动取消时限、三行退款金额）（#2603、#3366）", async () => {
     const { requesterJobDetail, job, cookie, grabbed } = await noShowJudgedJob();
 
@@ -10965,6 +11013,84 @@ describe("/requester/jobs/:jobId action：取消（#394）", () => {
       "grabbed",
     );
     expect(await assignmentStatus(assignment.id)).toBe("evidenceSubmitted");
+    expect(await jobLedger(job.id)).toHaveLength(ledgerBefore);
+  });
+
+  // #3539：取消 catch 里的重读不再整表 listAssignments，换成
+  // listAssignmentsForJobs([job.id])。换上计数仓库后，加 100 条别的 Job
+  // 的 Assignment 前后整份 repo 调用表一致——回归成整表读时变红。
+  it("取消出错重读不再整表读取（#3539）：加 100 条别的 Job 的 Assignment 前后整份 repo 调用一致；listAssignments 0 次，listAssignmentsForJobs 只收本 Job", async () => {
+    const { requesterJobDetail, commitLogin, marketplace } = await loadRoutes();
+    const { job } = await seedEvidenceSubmitted(marketplace);
+    const cookie = await commitLogin(new Request("http://x/"), "requester-1");
+    const ledgerBefore = (await jobLedger(job.id)).length;
+    // 计数代理换上后，路由侧的直读（开头 loadRequesterJobAccess 与 catch
+    // 里的重读）都走代理；marketplace 造数命令已捕获原仓库，不计入。
+    const repo = workerRouteState.repo!;
+    const counted = countingProxy(repo);
+    workerRouteState.repo = counted.proxy;
+    const forJobsSpy = vi.spyOn(repo, "listAssignmentsForJobs");
+    const runAction = async () => {
+      counted.reset();
+      return (await requesterJobDetail.action(
+        formActionArgs(job.id, { intent: "cancel" }, { Cookie: cookie }),
+      )) as {
+        data: { conflict: boolean; intent?: string };
+        init: ResponseInit;
+      };
+    };
+
+    const first = await runAction();
+    // evidenceSubmitted 不能取消：走 catch 的重读，409 conflict。
+    expect(first.init.status).toBe(409);
+    expect(first.data.intent).toBe("cancel");
+    const few = { ...counted.calls };
+    // access 读 1 次 + Core cancelJob 自己的核对读 1 次（#3299 起按 Job）
+    // + catch 重读 1 次，全是按 Job 读；整表 listAssignments 0 次。
+    expect(few.listAssignmentsForJobs).toBe(3);
+    expect(few.listAssignments).toBeUndefined();
+
+    // 100 条别的 Job 的 Assignment：别的 Requester 的单（不该进 jobIds）
+    // 逐张被 worker-noise 直接走仓库层 Grab，slot 错开时间窗（#479 的
+    // 重叠拦截按工人算）。
+    for (const slot of Array.from({ length: 100 }, (_, i) => i + 1)) {
+      const offset = slot * 3 * 3_600_000;
+      const otherJob = await repo.saveJob({
+        requesterId: "requester-noise",
+        title: `Someone else's job ${slot}`,
+        description: { text: "Not yours", lang: "en" },
+        price: 9000,
+        timeWindow: {
+          start: new Date(new Date("2027-02-08T20:00:00Z").getTime() + offset),
+          end: new Date(new Date("2027-02-08T22:00:00Z").getTime() + offset),
+        },
+        status: "open",
+        publishedAt: new Date("2027-01-01T00:00:00Z"),
+      });
+      const claimed = await repo.claimJob(
+        otherJob.id,
+        "worker-noise",
+        new Date("2027-02-09T00:00:00Z"),
+      );
+      if (claimed === undefined) {
+        throw new Error(`claimJob(第 ${slot} 张) 意外返回 undefined`);
+      }
+    }
+
+    const again = await runAction();
+    expect(again.init.status).toBe(409);
+    const many = { ...counted.calls };
+    expect(many).toEqual(few);
+    // 传入的 jobIds 每次都只有本 Job（两轮各 3 次），100 张别人的单不在里面。
+    expect(forJobsSpy.mock.calls.map((call) => call[0])).toEqual([
+      [job.id],
+      [job.id],
+      [job.id],
+      [job.id],
+      [job.id],
+      [job.id],
+    ]);
+    // 失败路径无副作用：账本没动。
     expect(await jobLedger(job.id)).toHaveLength(ledgerBefore);
   });
 
