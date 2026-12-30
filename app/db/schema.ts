@@ -616,6 +616,16 @@ export const assignments = pgTable(
     index("assignments_accepted_at_idx")
       .on(table.acceptedAt)
       .where(sql`accepted_at IS NOT NULL`),
+    // 运营奖金候选月份窄查询（#3545 的 listAssignmentsForBonusMonth）：
+    // no_show_at / abandoned_at 各一个 IS NOT NULL 时间条件与 accepted_at
+    // 的 OR 在一起，各配一个部分索引（#3602，写法照
+    // assignments_accepted_at_idx），查询按 BitmapOr 逐条件走索引。
+    index("assignments_no_show_at_idx")
+      .on(table.noShowAt)
+      .where(sql`no_show_at IS NOT NULL`),
+    index("assignments_abandoned_at_idx")
+      .on(table.abandonedAt)
+      .where(sql`abandoned_at IS NOT NULL`),
     // 距离档取值白名单（#3325 第 7 项，1/4），写法照
     // categories_evidence_type_check。
     check(

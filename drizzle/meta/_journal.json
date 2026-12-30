@@ -890,6 +890,13 @@
       "when": 1798615620112,
       "tag": "0126_assignments_status_accepted_at_idx",
       "breakpoints": true
+    },
+    {
+      "idx": 127,
+      "version": "7",
+      "when": 1798645577510,
+      "tag": "0127_assignments_no_show_abandoned_at_idx",
+      "breakpoints": true
     }
   ]
 }
