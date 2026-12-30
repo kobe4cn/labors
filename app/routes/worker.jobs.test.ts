@@ -2473,13 +2473,13 @@ describe("/worker/jobs loader：Ban 提示（#2010）", () => {
   /** 有到期日的 Ban：恰好推到到期时刻算已到期（≤ now）。 */
   const EXPIRES_AT = new Date(NOW.getTime() + 7 * DAY_MS);
 
-  async function seedBan(expiresAt: Date | null) {
+  async function seedBan(expiresAt: Date | null, reason: string = REASON) {
     const repo = workerRouteState.repo!;
     await seedWorkerRouteUsers(repo);
     const ok = await repo.banWorker({
       workerId: "worker-1",
       operatorId: "operator-1",
-      reason: REASON,
+      reason,
       expiresAt,
       at: NOW,
     });
@@ -2564,6 +2564,95 @@ describe("/worker/jobs loader：Ban 提示（#2010）", () => {
       jobsLoaderArgs({ Cookie: cookie }),
     )) as { ban: unknown };
     expect(result.ban).toBeNull();
+  });
+
+  // #3534：理由并进标题的同一批翻译——整页仍只查 1 次缓存（#2476 的
+  // 口径不变），译文按输入下标对齐：前 n 位回填各行标题，第 n 位是
+  // 理由译文（ban 为 null 时末位是标题，所以按下标取，不用 .at(-1)）。
+  it("中文理由、en 阅读者，另有需翻译的标题：理由译文落在 ban.translatedReason，标题译文落对行，getManyCalls 为 1", async () => {
+    const translator = new RecordingTranslator();
+    workerRouteState.translation.translator = translator;
+    const reason = "多次接单后无故缺席";
+    const { loader, commitLogin } = await loadJobs();
+    await seedBan(EXPIRES_AT, reason);
+    await seedOpenJob(workerRouteState.repo!, undefined, {
+      content: { title: "花园修剪", text: "修剪草坪", lang: "zh-CN" },
+    });
+    const cookie = await commitLogin(new Request("http://x/"), "worker-1");
+
+    const result = (await loader(
+      jobsLoaderArgs({ Cookie: cookie }),
+    )) as {
+      rows: Array<{ title: string; translatedTitle?: string }>;
+      ban: {
+        reason: string;
+        expiresAt: string | null;
+        translatedReason?: string;
+      } | null;
+    };
+
+    // 标题与理由各缺一个键的译文，逐条串行调 Translator；译文各落各位。
+    expect(result.rows[0].translatedTitle).toBe("[en] 花园修剪");
+    expect(result.ban).toEqual({
+      reason,
+      expiresAt: EXPIRES_AT.toISOString(),
+      translatedReason: `[en] ${reason}`,
+    });
+    expect(translator.calls).toEqual([
+      { text: "花园修剪", toLang: "en" },
+      { text: reason, toLang: "en" },
+    ]);
+    // 理由并进标题的同一批：loader 只批量查 1 次缓存（验收标准 2）。
+    expect(workerRouteState.translation.cache!.getManyCalls).toBe(1);
+  });
+
+  it("中文理由、zh-CN 阅读者：同语言不翻译，ban 不带 translatedReason 键", async () => {
+    const translator = new RecordingTranslator();
+    workerRouteState.translation.translator = translator;
+    const reason = "多次接单后无故缺席";
+    const { loader, commitLogin } = await loadJobs();
+    await seedBan(EXPIRES_AT, reason);
+    await workerRouteState.repo!.updateUserLang("worker-1", "zh-CN");
+    const cookie = await commitLogin(new Request("http://x/"), "worker-1");
+
+    const result = (await loader(
+      jobsLoaderArgs({ Cookie: cookie }),
+    )) as { ban: Record<string, unknown> | null };
+
+    // 整对象相等：多出 translatedReason 键会在这条变红。
+    expect(result.ban).toEqual({
+      reason,
+      expiresAt: EXPIRES_AT.toISOString(),
+    });
+    // 同语言连 Translator 都不调。
+    expect(translator.calls).toHaveLength(0);
+  });
+
+  it("Translator 抛错：loader 照常返回，ban 只带原理由（无 translatedReason），恰好记一行日志", async () => {
+    const err = vi.spyOn(console, "error").mockImplementation(() => {});
+    workerRouteState.translation.translator = {
+      translate: async () => {
+        throw new Error("boom");
+      },
+    };
+    const reason = "多次接单后无故缺席";
+    const { loader, commitLogin } = await loadJobs();
+    await seedBan(EXPIRES_AT, reason);
+    const cookie = await commitLogin(new Request("http://x/"), "worker-1");
+
+    // translateMany 把失败收口成 undefined，loader 不往外抛（页面 200）。
+    const result = (await loader(
+      jobsLoaderArgs({ Cookie: cookie }),
+    )) as { ban: Record<string, unknown> | null };
+    expect(result.ban).toEqual({
+      reason,
+      expiresAt: EXPIRES_AT.toISOString(),
+    });
+
+    // 种子行全与阅读者同语言（本用例不种 Job），只有理由一个键失败：
+    // 恰好记一行 console.error，文案固定、不带正文（#1361）。
+    expect(err.mock.calls).toEqual([["内容翻译失败，显示原文（Error）"]]);
+    err.mockRestore();
   });
 });
 

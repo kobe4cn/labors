@@ -217,6 +217,22 @@ test(
       await expect(banAlert.getByText(reason, { exact: true })).toBeVisible();
       await iphoneShot("test-results/worker-ban/me-ban-original-en-iphone15.png", true);
 
+      // 接单列表（#3534）：顶部 Ban 区块与「我的」页共用
+      // WorkerBanNotice，同样显示译文与「Machine translated」标记，
+      // 中文原文收在「Show original」展开区里。
+      await page.goto("/worker/jobs");
+      const jobsAlert = page.locator("#ban").getByRole("alert");
+      await expect(jobsAlert).toHaveCount(1);
+      await expect(
+        jobsAlert.getByText(translated, { exact: true }),
+      ).toBeVisible();
+      await expect(
+        jobsAlert.getByText("Machine translated", { exact: true }),
+      ).toBeVisible();
+      await expect(jobsAlert.getByText(reason)).toBeHidden();
+      await jobsAlert.getByText("Show original").click();
+      await expect(jobsAlert.getByText(reason, { exact: true })).toBeVisible();
+
       // 切 zh-CN：理由同语言，显示原文、没有「机器翻译」标记（标记在
       // 上面的 en 截图里出现过，这里的否定断言不是空过）。
       await switchLang(page, "zh-CN", "/worker/me");
@@ -225,6 +241,18 @@ test(
       await expect(zhAlert.getByText(translated)).toHaveCount(0);
       await expect(zhAlert.getByText("机器翻译", { exact: true })).toHaveCount(0);
       await iphoneShot("test-results/worker-ban/me-ban-zh-iphone15.png", false);
+
+      // zh-CN 的接单列表：与「我的」页同口径，显示原文、没有机翻标记。
+      await page.goto("/worker/jobs");
+      const zhJobsAlert = page.locator("#ban").getByRole("alert");
+      await expect(zhJobsAlert).toHaveCount(1);
+      await expect(
+        zhJobsAlert.getByText(reason, { exact: true }),
+      ).toBeVisible();
+      await expect(zhJobsAlert.getByText(translated)).toHaveCount(0);
+      await expect(
+        zhJobsAlert.getByText("机器翻译", { exact: true }),
+      ).toHaveCount(0);
     } finally {
       await pool.query(
         `delete from content_translations where source_hash = $1 and target_lang = 'en'`,
