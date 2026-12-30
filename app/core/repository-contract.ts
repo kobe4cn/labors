@@ -10415,6 +10415,8 @@ export function repositoryContract(
     // 形状过滤。
     it("listLedgerEntriesForAccounts 返回 from 或 to 命中的分录：seq 升序、无 jobId 的分录包含、from 与 to 都命中只返回一次、别的账户不出现（#3574）", async () => {
       const worker = "worker-1";
+      // 下面查询的 accounts 同时含 BONUS 和 PAYABLE:worker-1，这条 from、
+      // to 都命中，锁住「只返回一次」。
       const bonus = await repo.appendLedgerEntry({
         at: PUBLISHED_AT,
         from: "BONUS",
@@ -10430,8 +10432,7 @@ export function repositoryContract(
         jobId: "job-1",
         memo: "acceptance transfer for job-1",
       } satisfies NewLedgerEntry);
-      // from 与 to 都命中：只出现一次（PAYABLE:worker-1 → RECOVERY:worker-1
-      // 这类账户内部转移）。
+      // 不带 jobId 的 Recovery 分录（PAYABLE:worker-1 → RECOVERY:worker-1）。
       const recovery = await repo.appendLedgerEntry({
         at: new Date(PUBLISHED_AT.getTime() + 2_000),
         from: `PAYABLE:${worker}`,
