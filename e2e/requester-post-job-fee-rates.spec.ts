@@ -27,8 +27,10 @@
 import { expect, test, type BrowserContext, type Page } from "@playwright/test";
 
 import { PRESET_CATEGORIES } from "../app/core/category";
+import { effectiveFeeRates } from "../app/core/fee-rates";
+import { resetFeeRateSchedules } from "../scripts/reuse-db";
 
-import { marketplace, repo } from "./support/db";
+import { marketplace, pool, repo } from "./support/db";
 import { cancelE2eJob } from "./support/flow";
 import { pngSize } from "./support/job-map";
 import { switchLang } from "./support/lang";
@@ -95,6 +97,17 @@ const PAYMENT_FEE_CUSTOM_TOTAL_TEXT = "NZ$131.24";
 
 const REQUESTER_NAV = /^Requester main navigation$/;
 const POST_JOB_ITEM = /^Post a job$/;
+
+/**
+ * 确认页停留期间费率排期生效（#3425）：发布被拦下后确认页按新费率展示
+ * 的三项金额——Service Fee 12000 × 10% = 1200（NZ$12.00）、支付手续费
+ * 13200 × 270‰ + 30 = 386（NZ$3.86，基数含 Service Fee）、合计 13586
+ * （NZ$135.86）。
+ */
+const FEE_RATES_CHANGED_TITLE = "E2E fee rates changed job";
+const FEE_RATES_CHANGED_FEE_TEXT = "NZ$12.00";
+const FEE_RATES_CHANGED_PAYMENT_FEE_TEXT = "NZ$3.86";
+const FEE_RATES_CHANGED_TOTAL_TEXT = "NZ$135.86";
 
 let requesterId: string | undefined;
 let context: BrowserContext | undefined;
@@ -253,6 +266,9 @@ test.afterAll(async () => {
   if (context !== undefined) {
     await context.close();
   }
+  // #3425 的用例正常结束时会自己清排期，这里兜底：用例中途断言失败也得
+  // 把追加的全局排期清掉，别的 spec 看到的才是初始费率。
+  await resetFeeRateSchedules(pool);
 });
 
 test("场景：跟随全局的预置 Category 发布 NZ$120，合计卡 Service Fee NZ$6.00，库 fee 600、paymentFee 370、PaymentIntent 12970、账本含 PAYMENT_FEE（#2940、#2959）", async () => {
@@ -481,4 +497,139 @@ test("两机型截图发单页合计卡（2 张，#2940）", async ({ browser })
       await deviceContext.close();
     }
   }
+});
+
+test("场景：确认页停留期间费率排期生效，按旧金额发布被拦下回确认页提示 Fees updated 并展示新金额，不建 Job 不扣款，再次发布按新金额成功（#3425）", async () => {
+  test.setTimeout(180_000);
+  const requesterPage = page!;
+
+  // 排期是全局的（只追加、不随用例回滚）：开头清回迁移的 initial 行
+  // （Service Fee 5% + $0、支付手续费 2.7% + $0.30），确认页先看到基线
+  // 金额；结束与 afterAll 各清一次（写法同 fee-rates-scenario）。workers
+  // 固定 1（playwright.config.ts），不存在并行污染。
+  await resetFeeRateSchedules(pool);
+
+  // 上一用例停在付款页：点导航「发布」回发布页（不直接输网址）。
+  await clickNav(requesterPage, REQUESTER_NAV, POST_JOB_ITEM);
+  await expect(requesterPage).toHaveURL(/\/requester\/jobs\/new$/);
+
+  // 跟随全局的预置 Category，确认页合计卡按初始费率：NZ$6.00 / NZ$3.70
+  // / NZ$129.70。
+  await fillPostJobForm(requesterPage, "house-cleaning", FEE_RATES_CHANGED_TITLE);
+  await expectTotalCard(requesterPage, GLOBAL_FEE_TEXT, GLOBAL_PAYMENT_FEE_TEXT, GLOBAL_TOTAL_TEXT);
+  await requesterPage.getByRole("button", { name: "Confirm and pay" }).click();
+  await expect(
+    requesterPage.getByText("Review your job", { exact: true }),
+  ).toHaveCount(1);
+  await expectTotalCard(requesterPage, GLOBAL_FEE_TEXT, GLOBAL_PAYMENT_FEE_TEXT, GLOBAL_TOTAL_TEXT);
+
+  // 建意图金额断言的基线（桩的记录跨用例累积，同上面 #2940 的用例）。
+  const intentAmountsBefore = (await stubPaymentIntentAmounts()).length;
+
+  // 停留期间追加一条 1.5 秒后生效的排期（Service Fee 10% + $0、支付手续
+  // 费不动 270/30）：绕过财务 action 是刻意的——e2e 要的是「排期在确认
+  // 页停留期间生效」这个时刻本身。轮询到本进程看到的排期已生效再点发布
+  // （主服务同一个库，两边一致）。
+  const now = Date.now();
+  await repo.appendFeeRateSchedule({
+    effectiveFrom: new Date(now + 1_500),
+    rates: {
+      serviceFee: { bps: 1000, fixed: 0 },
+      paymentFee: { bps: 270, fixed: 30 },
+    },
+    createdAt: new Date(now),
+  });
+  await expect
+    .poll(async () => {
+      const rates = effectiveFeeRates(
+        await repo.listFeeRateSchedules(),
+        new Date(),
+      );
+      return rates.serviceFee.bps;
+    })
+    .toBe(1000);
+
+  // 按旧金额（quoted 600/370 ≠ 现算 1200/386）点发布：被服务端拦下。
+  // 「没有跳去付款页」不能只靠不 waitForURL——要等 action 往返完成的证
+  // 据，即拦下提示出现；提示由 warning 色调的 Alert 带 role="alert"。
+  await requesterPage
+    .getByRole("button", { name: "Post at this price" })
+    .click();
+  await expect(requesterPage).toHaveURL(/\/requester\/jobs\/new$/);
+  await expect(
+    requesterPage.getByText("Review your job", { exact: true }),
+  ).toHaveCount(1);
+  await expect(
+    requesterPage.getByRole("alert").getByText("Fees updated", { exact: true }),
+  ).toBeVisible();
+  await expect(
+    requesterPage
+      .getByRole("alert")
+      .getByText(
+        "Fees have been updated. Please review the new amounts and confirm again.",
+        { exact: true },
+      ),
+  ).toBeVisible();
+  // 确认页金额已按重跑 loader 带来的新费率重算（hidden quoted 字段也
+  // 一起换成新值，下次提交就能过比对）。
+  await expectTotalCard(
+    requesterPage,
+    FEE_RATES_CHANGED_FEE_TEXT,
+    FEE_RATES_CHANGED_PAYMENT_FEE_TEXT,
+    FEE_RATES_CHANGED_TOTAL_TEXT,
+  );
+  // 没建 Job、没建支付意图：库按标题查无此单，意图条数停在发布前。
+  const blockedJobs = await pool.query<{ id: string }>(
+    "SELECT id FROM jobs WHERE title = $1",
+    [FEE_RATES_CHANGED_TITLE],
+  );
+  expect(blockedJobs.rows).toEqual([]);
+  expect((await stubPaymentIntentAmounts()).length).toBe(intentAmountsBefore);
+
+  // 再次发布：quoted（1200/386）与现算一致，发布成功、302 到付款页。
+  await Promise.all([
+    requesterPage.waitForURL(/\/requester\/jobs\/[^/]+\/pay$/),
+    requesterPage
+      .getByRole("button", { name: "Post at this price" })
+      .click(),
+  ]);
+  const jobId = new URL(requesterPage.url()).pathname.split("/")[3]!;
+  publishedJobIds.push(jobId);
+  // 付款页金额按发布快照：与新费率下的确认页一致。
+  await expectTotalCard(
+    requesterPage,
+    FEE_RATES_CHANGED_FEE_TEXT,
+    FEE_RATES_CHANGED_PAYMENT_FEE_TEXT,
+    FEE_RATES_CHANGED_TOTAL_TEXT,
+  );
+
+  // 快照记生效后的新费率（Service Fee 1000/0、支付手续费 270/30）；扣
+  // 款 fee 1200、paymentFee 386、意图一笔 12000 + 1200 + 386 = 13586。
+  const job = await repo.getJob(jobId);
+  expect(job?.status).toBe("pendingPayment");
+  expect(job?.price).toBe(PRICE_CENTS);
+  expect(job?.category?.serviceFeeRate).toEqual({ bps: 1000, fixed: 0 });
+  expect(job?.category?.paymentFeeRate).toEqual({ bps: 270, fixed: 30 });
+  const payment = await repo.getJobPayment(jobId);
+  expect(payment?.status).toBe("pending");
+  expect(payment?.price).toBe(PRICE_CENTS);
+  expect(payment?.fee).toBe(1200);
+  expect(payment?.paymentFee).toBe(386);
+  expect((await stubPaymentIntentAmounts()).slice(intentAmountsBefore)).toEqual(
+    [13_586],
+  );
+
+  // 账本三笔（写法同上面 #2940 的用例）：12000 / 1200 / 386。
+  await marketplace().confirmJobPayment(jobId);
+  const entries = (await repo.listLedgerEntries()).filter(
+    (entry) => entry.jobId === jobId,
+  );
+  expect(entries.map((entry) => [entry.to, entry.amount])).toEqual([
+    [`SECURED:${jobId}`, 12_000],
+    ["FEE", 1200],
+    ["PAYMENT_FEE", 386],
+  ]);
+
+  // 排期用完即清：别的（换序重跑的）用例看到的都是初始费率。
+  await resetFeeRateSchedules(pool);
 });

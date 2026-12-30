@@ -268,6 +268,11 @@ export default {
     "This address may be outside the matching area",
   "requester.postJob.review.outOfAreaBody":
     "Workers may not be able to see this job.",
+  // 费率排期在确认页停留期间生效（#3425）：发布被服务端拦下、金额已按
+  // 新费率重算，等 Requester 核对后再次确认。
+  "requester.postJob.review.feeRatesChanged.title": "Fees updated",
+  "requester.postJob.review.feeRatesChanged.body":
+    "Fees have been updated. Please review the new amounts and confirm again.",
   "requester.jobDetail.metaTitle": "Job details · Worko",
   "requester.jobDetail.descriptionTitle": "Description",
   // Job 发布照片区块（#2266）：alt 后面由页面拼序号（从 1 起）。
