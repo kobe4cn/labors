@@ -11,15 +11,32 @@
 // 串行，见 playwright.config.ts），先用不延迟 JS 的正常页面对同样的输入
 // 读出 Service Fee 作期望值，慢水合页断言同一个值。
 //
-// 账号：共用种子 requester-1（+64210000001），整场只登录一次；只操作表单
-// 控件不提交，不发单、不写库。
+// 账号：本文件专用 Requester（+64210003507，建号前查重再插，写法同
+// fee-rates），整场只登录一次。第二个用例在慢水合保留值后真的发单
+// （票要求「再成功发单」），发出的单 afterAll 补到账确认转 open 再取消，
+// 不留在 Worker 可抢列表里。
 import { expect, test, type BrowserContext, type Page } from "@playwright/test";
 
+import { marketplace, repo } from "./support/db";
+import { cancelE2eJob } from "./support/flow";
 import { loginSoon } from "./support/login";
 import { waitForHydration } from "./support/navigation";
 import { switchLang } from "./support/lang";
 
-const REQUESTER_PHONE = "+64210000001";
+// 发单要能真的付款：主实例没有收款配置（显示「Online payments are not
+// available yet」、没有提交按钮），整个文件打收款实例（同 fee-rates）。
+const PAYMENT_BASE_URL = process.env.E2E_PAYMENT_BASE_URL;
+if (PAYMENT_BASE_URL === undefined) {
+  throw new Error(
+    "e2e 缺少 E2E_PAYMENT_BASE_URL：应由 npm run e2e（e2e/run.ts）注入收款实例地址",
+  );
+}
+
+const REQUESTER = {
+  phone: "+64210003507",
+  role: "requester",
+  displayName: "E2E Slow Hydration Requester 3507",
+} as const;
 const NEW_JOB_PATH = "/requester/jobs/new";
 const CATEGORY_ID = "delivery";
 const PRICE_INPUT = "120";
@@ -32,19 +49,42 @@ const SERVICE_FEE_PENDING_EN = "Calculated after choosing a Category";
 
 let context: BrowserContext;
 let page: Page;
+let requesterId: string | undefined;
+const publishedJobIds: string[] = [];
 
 test.beforeAll(async ({ browser }) => {
-  context = await browser.newContext({ viewport: DESKTOP });
+  if ((await repo.getUserByPhone(REQUESTER.phone)) === undefined) {
+    await repo.createUser(REQUESTER);
+  }
+  requesterId = (await repo.getUserByPhone(REQUESTER.phone))!.id;
+  context = await browser.newContext({
+    viewport: DESKTOP,
+    baseURL: PAYMENT_BASE_URL,
+  });
   page = await context.newPage();
-  // 字母序紧挨在前面的 requester-post-job-fee-rates 等也登录这个号，撞上
-  // 60 秒发码限频时等满窗口重试一次（login 在发码阶段就抛错，还没碰浏览器）。
-  await loginSoon(page, REQUESTER_PHONE, NEW_JOB_PATH);
+  // 撞上 60 秒发码限频时等满窗口重试一次（Playwright 重启 worker 重跑时）。
+  await loginSoon(page, REQUESTER.phone, NEW_JOB_PATH);
   // 界面语言固定 en（前面的 spec 可能改过这个号的 users.lang），金额与
   // 「待计算」文案断言才稳定。
   await switchLang(page, "en", NEW_JOB_PATH);
 });
 
 test.afterAll(async () => {
+  // 写法同 fee-rates：没有 webhook，单停在 pendingPayment，直调
+  // confirmJobPayment 转 open 再取消。
+  for (const jobId of publishedJobIds) {
+    try {
+      if ((await repo.getJob(jobId))?.status === "pendingPayment") {
+        const payment = await repo.getJobPayment(jobId);
+        await marketplace().confirmJobPayment(jobId, payment?.paymentIntentId);
+      }
+      if ((await repo.getJob(jobId))?.status === "open" && requesterId !== undefined) {
+        await cancelE2eJob(requesterId, jobId);
+      }
+    } catch (error) {
+      console.error(`清理 Job ${jobId} 失败：${String(error)}`);
+    }
+  }
   await context.close();
 });
 
@@ -150,5 +190,34 @@ test("慢水合：水合前改了 Category 和价格，同时填的 Job title �
     "Pre-hydration title",
   );
   expect(hydrationErrors).toEqual([]);
+
+  // 水合后补齐其余必填项真的发单：读回的 Category 和价格进了提交数据，
+  // 库里的单就是用户在水合前选的 delivery、NZ$120。
+  await slow
+    .locator('textarea[name="description"]')
+    .fill("Posted after a slow hydration.");
+  await slow.locator('input[name="addressStreet"]').fill("1 Main St");
+  await slow.locator('input[name="addressSuburb"]').fill("Ōtāhuhu");
+  await slow.locator('input[name="addressCity"]').fill("Auckland");
+  await slow.locator('input[name="addressPostcode"]').fill("1062");
+  // delivery 的送货字段（DELIVERY_FIELDS），写法同 field-errors spec。
+  await slow.locator('input[name="dropoffStreet"]').fill("1 Queen Street");
+  await slow.locator('input[name="dropoffSuburb"]').fill("Auckland Central");
+  await slow.locator('input[name="dropoffCity"]').fill("Auckland");
+  await slow.locator('input[name="dropoffPostcode"]').fill("1010");
+  await slow.locator('input[name="pickupReference"]').fill("PM-1");
+  await slow.locator('input[name="cargoSize"]').fill("2 boxes");
+  await slow.locator('input[name="cargoWeightKg"]').fill("5");
+  await slow.getByRole("button", { name: "Confirm and pay" }).click();
+  await expect(slow.getByText("Review your job", { exact: true })).toHaveCount(1);
+  await Promise.all([
+    slow.waitForURL(/\/requester\/jobs\/[^/]+\/pay$/),
+    slow.getByRole("button", { name: "Post at this price" }).click(),
+  ]);
+  const jobId = new URL(slow.url()).pathname.split("/")[3]!;
+  publishedJobIds.push(jobId);
+  const job = await repo.getJob(jobId);
+  expect(job?.price).toBe(12_000);
+  expect(job?.category?.categoryId).toBe(CATEGORY_ID);
   await slow.close();
 });
