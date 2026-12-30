@@ -106,6 +106,7 @@ import { DEFAULT_OPEN_PHASE_CONFIG } from "./ports/open-phase";
 import type { JobOpenPhase, OpenPhaseConfig } from "./ports/open-phase";
 import type {
   Assignment,
+  AssignmentStatus,
   Category,
   Job,
   LocalizedText,
@@ -225,6 +226,35 @@ class ListAssignmentsCountingRepo extends InMemoryRepository {
   override async listAssignments(): Promise<Assignment[]> {
     this.listAssignmentsCalls += 1;
     return super.listAssignments();
+  }
+}
+
+/**
+ * 记 listAssignmentsByStatusOrIds 参数的仓库（#3541）：四条内置到期
+ * 规则改按状态窄读后，每次调用的 statuses 必须是规则自己的状态、ids
+ * 必须是空——回归成整表读（listAssignments）时 statusOrIdQueries 会
+ * 缺条目、listAssignmentsCalls 会大于 0，两条断言都会变红。
+ */
+class StatusOrIdsCountingRepo extends ListAssignmentsCountingRepo {
+  statusOrIdQueries: Array<{ statuses: AssignmentStatus[]; ids: string[] }> =
+    [];
+  override async listAssignmentsByStatusOrIds(
+    statuses: readonly AssignmentStatus[],
+    ids: readonly string[],
+  ): Promise<Assignment[]> {
+    this.statusOrIdQueries.push({ statuses: [...statuses], ids: [...ids] });
+    return super.listAssignmentsByStatusOrIds(statuses, ids);
+  }
+}
+
+/**
+ * 语义等价对照用（#3541）：不管传入什么状态 / id 都整表返回，模拟
+ * 改前 listAssignments 的行为。同一份历史在它与 StatusOrIdsCountingRepo
+ * 上各跑一遍，四条规则的落点（Assignment 最终状态逐行）必须一致。
+ */
+class FullTableStatusRepo extends StatusOrIdsCountingRepo {
+  override async listAssignmentsByStatusOrIds(): Promise<Assignment[]> {
+    return this.listAssignments();
   }
 }
 
@@ -6378,6 +6408,334 @@ describe("取消与 No-show 重开不再整表读取（#3299）", () => {
     const entries = await marketplace.getLedger();
     expect(entries.filter((e) => e.memo === "Refund")).toHaveLength(1);
     expect(entries.filter((e) => e.memo === "Refund Service Fee")).toEqual([]);
+  });
+});
+
+// #3541：内置到期规则改按状态窄读。计数用例断言四次窄查询的参数固定、
+// 整表读为 0 次、且不随其他状态的行数变化；语义等价用例用整表替身对照
+// 同一份历史，挡住「窄读漏行」的改坏。
+describe("内置到期规则不再整表读取（#3541）", () => {
+  /** 发布 → Grab → 拨到签到开放 → Check-in → 提交 Completion Evidence。 */
+  async function grabCheckInSubmit(
+    marketplace: Marketplace,
+    job: { id: string; timeWindow: TimeWindow },
+    workerId: string,
+  ): Promise<Assignment> {
+    const grabbed = await marketplace.grab(workerId, job.id);
+    openCheckInClock(job);
+    await marketplace.checkIn(workerId, grabbed.id, {
+      beforePhotos: [withCapture("before-photo-bytes")],
+    });
+    await marketplace.submitCompletionEvidence(workerId, grabbed.id, {
+      photos: [
+        withCapture("after-photo-bytes-1"),
+        withCapture("after-photo-bytes-2"),
+      ],
+      note: { text: "Done.", lang: "en" },
+    });
+    return grabbed;
+  }
+
+  /** 四次窄查询的调用表：四条规则各一次，ids 恒为空。 */
+  const EXPECTED_QUERIES = [
+    { statuses: ["evidenceSubmitted"], ids: [] }, // autoAcceptDue
+    { statuses: ["rejected"], ids: [] }, // autoDisputeDue
+    { statuses: ["evidenceSubmitted"], ids: [] }, // remindDue
+    { statuses: ["checkedIn"], ids: [] }, // autoRejectVariationDue
+  ];
+
+  /**
+   * 以 base 为起点、1 小时后开始的窗口：publishJob 拒绝开始时刻已在
+   * 过去的窗口，时钟拨过 validTimeWindow 之后再造数要用它（签到开放
+   * 时刻 = start − 1h = base，grab 后立即可签到）。
+   */
+  function windowFrom(base: Date) {
+    return {
+      start: new Date(base.getTime() + 3600_000),
+      end: new Date(base.getTime() + 5 * 3600_000),
+    };
+  }
+
+  it("advanceToNow 的四条内置规则按状态窄读：listAssignments 0 次、传入的状态正确，加 100 条其他状态的 Assignment 前后调用表一致", async () => {
+    const repo = new StatusOrIdsCountingRepo();
+    const { marketplace, clock } = await setup({ repo });
+    // remindDue 要查 Requester 的手机号（#104），r1 得是真实用户
+    await repo.createUser({
+      id: "r1",
+      phone: "+64210000001",
+      role: "requester",
+    });
+
+    // autoAcceptDue 的行：w1 提交后停在 evidenceSubmitted
+    const jobA = await marketplace.publishJob(publishInput("r1"));
+    const a1 = await grabCheckInSubmit(marketplace, jobA, "w1");
+    const submittedAtA = clock.now();
+
+    // autoDisputeDue 的行：w2 被打回后停在 rejected
+    const jobB = await marketplace.publishJob(publishInput("r1"));
+    const a2 = await grabCheckInSubmit(marketplace, jobB, "w2");
+    await marketplace.reject("r1", a2.id, {
+      reason: { text: "Not finished.", lang: "en" },
+      photos: ["rejection-photo-bytes"],
+    });
+
+    // autoRejectVariationDue 的行：w3 check-in 后停在 checkedIn，
+    // 挂一条 pending Variation
+    const jobC = await marketplace.publishJob(publishInput("r1"));
+    const a3 = await marketplace.grab("w3", jobC.id);
+    openCheckInClock(jobC);
+    await marketplace.checkIn("w3", a3.id, {
+      beforePhotos: [withCapture("before-photo-bytes")],
+    });
+    await marketplace.proposeVariation("w3", a3.id, {
+      amount: 2_500,
+      note: { text: "Stairs involved", lang: "en" },
+    });
+
+    // remindDue 的行：晚 12 小时提交，推进时落在 [60h, 72h) 提醒窗口
+    clock.advance(12 * 3600_000);
+    const jobD = await marketplace.publishJob({
+      ...publishInput("r1"),
+      timeWindow: windowFrom(clock.now()),
+    });
+    const a4 = await grabCheckInSubmit(marketplace, jobD, "w4");
+
+    // 推进时刻：w1 满 72 小时、w2 满 48 小时、w3 满 2 小时、w4 满 60 小时
+    clock.set(new Date(submittedAtA.getTime() + ACCEPTANCE_WINDOW_MS + 60_000));
+    repo.listAssignmentsCalls = 0;
+    repo.statusOrIdQueries = [];
+    await marketplace.advanceToNow();
+
+    expect(repo.listAssignmentsCalls).toBe(0);
+    expect(repo.statusOrIdQueries).toEqual(EXPECTED_QUERIES);
+    // 窄读没有漏行：各自到期的行都按规则推进了
+    expect((await marketplace.getAssignment(a1.id))?.status).toBe("accepted");
+    expect((await marketplace.getAssignment(a2.id))?.status).toBe("disputed");
+    // Variation 超时拒绝只回应 Variation，Assignment 停在 checkedIn
+    expect((await marketplace.getAssignment(a3.id))?.variations.at(-1)?.status).toBe(
+      "rejected",
+    );
+    const afterRemind = await marketplace.getAssignment(a4.id);
+    expect(afterRemind?.status).toBe("evidenceSubmitted");
+    expect(afterRemind?.reminderSentAt).toEqual(clock.now());
+
+    // 加 100 条其他状态（grabbed）的 Assignment：查询表不变
+    const fillWindow = windowFrom(clock.now());
+    for (let i = 0; i < 100; i += 1) {
+      const fill = await marketplace.publishJob({
+        ...publishInput("r1"),
+        timeWindow: fillWindow,
+      });
+      await marketplace.grab(`w-fill-${i}`, fill.id);
+    }
+    repo.listAssignmentsCalls = 0;
+    repo.statusOrIdQueries = [];
+    clock.advance(60_000);
+    await marketplace.advanceToNow();
+
+    expect(repo.listAssignmentsCalls).toBe(0);
+    expect(repo.statusOrIdQueries).toEqual(EXPECTED_QUERIES);
+    expect(await marketplace.getAssignment(a1.id)).toMatchObject({
+      status: "accepted",
+    });
+  });
+
+  /**
+   * 语义等价用例的公共历史：放弃后重抢的旧行、No-show 重开的
+   * withdrawn 旧行（带 kind = noShow 的申诉记录）、Rework 中的
+   * rejected（带 reworkOrderedAt 的记录）、Rework 重交的
+   * evidenceSubmitted，混着四条规则各自到期的行。两个仓库各跑一遍，
+   * 时钟与命令序列完全一致。
+   */
+  async function disputedHistory(repo: StatusOrIdsCountingRepo) {
+    const store = new InMemoryDisputeStore();
+    const { marketplace, clock } = await setup({ repo, disputes: store });
+    await repo.createUser({
+      id: "r1",
+      phone: "+64210000001",
+      role: "requester",
+    });
+    const rejectedAt = new Date("2026-12-09T09:05:00.000Z");
+
+    // 放弃后重抢：w1 开始前放弃（withdrawn + abandonedAt 旧行），Job 回
+    // open 后 w2 重抢（窗口定在 12-20，避开下面的 No-show 判定）
+    const jobA = await marketplace.publishJob({
+      ...publishInput("r1"),
+      timeWindow: {
+        start: new Date("2026-12-20T08:00:00.000Z"),
+        end: new Date("2026-12-20T12:00:00.000Z"),
+      },
+    });
+    const a1 = await marketplace.grab("w1", jobA.id);
+    clock.advance(60_000);
+    await marketplace.abandon("w1", a1.id);
+    await marketplace.grab("w2", jobA.id);
+
+    // No-show 重开（照 #2658 夹具）：w3 被判 No-show（withdrawn 旧行 +
+    // noShowAt），重新放出后 w4 重抢；申诉记录未裁定
+    await grantPlumberCredential(repo, "w3");
+    const jobB = await marketplace.publishJob({
+      ...publishInput("r1"),
+      categoryId: "plumbing",
+    });
+    const a3 = await marketplace.grab("w3", jobB.id);
+    clock.set(new Date("2026-12-09T09:00:00.000Z"));
+    await noShowRule({ repo, notifier: new FakeNotifier() })(clock.now());
+    expect((await marketplace.getAssignment(a3.id))?.status).toBe("withdrawn");
+    const judgedJob = await marketplace.getJob(jobB.id);
+    await repo.updateJob({
+      ...judgedJob!,
+      status: "open",
+      reopenedAt: new Date("2026-12-09T09:30:00.000Z"),
+    });
+    await grantPlumberCredential(repo, "w4");
+    await marketplace.grab("w4", jobB.id);
+    await store.create({
+      assignmentId: a3.id,
+      jobId: jobB.id,
+      photoRefs: [],
+      kind: "noShow",
+      raisedBy: "w3",
+    });
+
+    // 四条规则各自到期的行都造在 rejectedAt（09:05）前后：autoAcceptDue
+    // / autoDisputeDue / autoRejectVariationDue 的行造在 09:05，remindDue
+    // 的行晚 61 小时提交（推进时在 [60h, 72h) 窗口内）
+    clock.set(rejectedAt);
+    const makeRejected = async (workerId: string) => {
+      const job = await marketplace.publishJob({
+        ...publishInput("r1"),
+        timeWindow: windowFrom(clock.now()),
+      });
+      const grabbed = await grabCheckInSubmit(marketplace, job, workerId);
+      await marketplace.reject("r1", grabbed.id, {
+        reason: { text: "Not finished.", lang: "en" },
+        photos: ["rejection-photo-bytes"],
+      });
+      return grabbed;
+    };
+    /** 打回后手工进 Dispute、下 Rework 留痕（照 rejectedAfterDispute）。 */
+    const withDisputeAndRework = async (workerId: string) => {
+      const grabbed = await makeRejected(workerId);
+      clock.advance(60_000);
+      await repo.transitionAssignment(
+        { ...grabbed, disputedAt: clock.now() },
+        preconditionOf("rejected", grabbed),
+      );
+      clock.advance(60_000);
+      await store.create({
+        assignmentId: grabbed.id,
+        jobId: grabbed.jobId,
+        photoRefs: [],
+        reworkOrderedBy: "operator-1",
+        reworkOrderedAt: clock.now(),
+      });
+      return grabbed;
+    };
+
+    // autoDisputeDue 第二条分支：带 disputedAt 与 reworkOrderedAt 的
+    // rejected 一直停在 rejected，满 48 小时未重交 → 退回 disputed
+    await withDisputeAndRework("w5");
+    // Rework 重交的 evidenceSubmitted（带 reworkOrderedAt 的记录）：w6
+    // 走完打回 → Dispute → Rework 留痕后重交，满 72 小时 → 自动验收
+    const a6 = await withDisputeAndRework("w6");
+    clock.advance(60_000);
+    await marketplace.submitCompletionEvidence("w6", a6.id, {
+      photos: [
+        withCapture("rework-photo-bytes-1"),
+        withCapture("rework-photo-bytes-2"),
+      ],
+      note: { text: "Fixed.", lang: "en" },
+    });
+    // 首次打回的 rejected（没有 disputedAt）：满 48 小时 → 自动 Dispute
+    await makeRejected("w7");
+    // checkedIn 带 pending Variation：满 2 小时 → 超时拒绝
+    const jobE = await marketplace.publishJob({
+      ...publishInput("r1"),
+      timeWindow: windowFrom(clock.now()),
+    });
+    const a8 = await marketplace.grab("w8", jobE.id);
+    openCheckInClock(jobE);
+    await marketplace.checkIn("w8", a8.id, {
+      beforePhotos: [withCapture("before-photo-bytes")],
+    });
+    await marketplace.proposeVariation("w8", a8.id, {
+      amount: 2_500,
+      note: { text: "Stairs involved", lang: "en" },
+    });
+    // remindDue 的行：推进时刻前 61 小时提交（落在 [60h, 72h) 窗口，
+    // 不到 72 小时不验收）
+    clock.set(new Date(rejectedAt.getTime() + 13 * 3600_000));
+    const jobF = await marketplace.publishJob({
+      ...publishInput("r1"),
+      timeWindow: windowFrom(clock.now()),
+    });
+    await grabCheckInSubmit(marketplace, jobF, "w9");
+
+    // 推进：距 09:05 满 74 小时（重交的满 72 小时、打回的满 48 小时）
+    clock.set(new Date(rejectedAt.getTime() + 74 * 3600_000));
+    await marketplace.advanceToNow();
+
+    // 逐行投影成稳定字段（id / jobId 两趟运行不同，不进比较）
+    const rows = await repo.listAssignments();
+    return rows
+      .map((a) => ({
+        workerId: a.workerId,
+        status: a.status,
+        rejections: a.rejections.length,
+        disputedAt: a.disputedAt !== undefined,
+        noShowAt: a.noShowAt !== undefined,
+        abandonedAt: a.abandonedAt !== undefined,
+        acceptedAt: a.acceptedAt !== undefined,
+        reminderSentAt: a.reminderSentAt !== undefined,
+        lastVariation: a.variations.at(-1)?.status,
+        submittedAt: a.evidence?.submittedAt.getTime(),
+      }))
+      .sort((x, y) => x.workerId.localeCompare(y.workerId));
+  }
+
+  it("语义等价：放弃后重抢、No-show 重开与 Rework 历史下，四条规则按窄读与整表读推进出相同的行集合", async () => {
+    const narrowRows = await disputedHistory(new StatusOrIdsCountingRepo());
+    const fullRows = await disputedHistory(new FullTableStatusRepo());
+
+    expect(narrowRows).toEqual(fullRows);
+    // 不是两边都空转：每种到期行都被推进了（窄读没有漏 rejected /
+    // evidenceSubmitted / checkedIn 的行），withdrawn 旧行原样保留
+    const byWorker = new Map(narrowRows.map((row) => [row.workerId, row]));
+    // 放弃后重抢：旧行 withdrawn + abandonedAt，重抢行还在 grabbed
+    expect(byWorker.get("w1")).toMatchObject({
+      status: "withdrawn",
+      abandonedAt: true,
+    });
+    expect(byWorker.get("w2")).toMatchObject({ status: "grabbed" });
+    // No-show 重开：旧行 withdrawn + noShowAt，重抢行还在 grabbed
+    expect(byWorker.get("w3")).toMatchObject({
+      status: "withdrawn",
+      noShowAt: true,
+    });
+    expect(byWorker.get("w4")).toMatchObject({ status: "grabbed" });
+    // Rework 满 48 小时未重交退回 disputed（disputedAt 是进 Dispute 那次）
+    expect(byWorker.get("w5")).toMatchObject({
+      status: "disputed",
+      disputedAt: true,
+    });
+    // Rework 重交满 72 小时自动验收
+    expect(byWorker.get("w6")).toMatchObject({ status: "accepted" });
+    // 首次打回自动 Dispute
+    expect(byWorker.get("w7")).toMatchObject({
+      status: "disputed",
+      disputedAt: true,
+    });
+    // Variation 超时拒绝：Assignment 停在 checkedIn、最后一条 rejected
+    expect(byWorker.get("w8")).toMatchObject({
+      status: "checkedIn",
+      lastVariation: "rejected",
+    });
+    // 提醒窗口内的发了提醒、还没到 72 小时不验收
+    expect(byWorker.get("w9")).toMatchObject({
+      status: "evidenceSubmitted",
+      reminderSentAt: true,
+    });
   });
 });
 

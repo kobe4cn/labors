@@ -222,7 +222,12 @@ export async function autoAcceptDue(
   now: Date,
 ): Promise<void> {
   const { repo } = ctx;
-  for (const current of await repo.listAssignments()) {
+  // 窄读（#3541）：isAcceptanceDue 第一行就要求 evidenceSubmitted，
+  // 按状态预过滤不会漏行，不再整表读。
+  for (const current of await repo.listAssignmentsByStatusOrIds(
+    ["evidenceSubmitted"],
+    [],
+  )) {
     if (!isAcceptanceDue(current, now)) {
       continue;
     }
@@ -278,7 +283,12 @@ export async function remindDue(
   now: Date,
 ): Promise<void> {
   const { repo } = ctx;
-  for (const current of await repo.listAssignments()) {
+  // 窄读（#3541）：isReminderDue 第一行就要求 evidenceSubmitted，按
+  // 状态预过滤不会漏行，不再整表读。
+  for (const current of await repo.listAssignmentsByStatusOrIds(
+    ["evidenceSubmitted"],
+    [],
+  )) {
     const submittedAt = current.evidence?.submittedAt;
     if (
       submittedAt === undefined ||
@@ -350,7 +360,13 @@ export async function autoRejectVariationDue(
 ): Promise<void> {
   const { repo, notifier } = ctx;
   const rejected: Assignment[] = [];
-  for (const current of await repo.listAssignments()) {
+  // 窄读（#3541）：isVariationExpired 第一行就要求 checkedIn（「最后
+  // 一条 Variation 是 pending」仍是循环里的判定），按状态预过滤不会
+  // 漏行，不再整表读。
+  for (const current of await repo.listAssignmentsByStatusOrIds(
+    ["checkedIn"],
+    [],
+  )) {
     if (!isVariationExpired(current, now)) {
       continue;
     }
