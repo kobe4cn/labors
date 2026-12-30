@@ -53,3 +53,31 @@ describe("e2e 服务进程的翻译接线（#1359，#1302 的 E2）", () => {
     expect(source.match(/\.\.\.googleTranslateEnv\(apiStub\)/g)).toHaveLength(1);
   });
 });
+
+describe("e2e 起场把 open_phase_config 写回默认（#3368）", () => {
+  // run.ts 末尾直接执行 main()，不能 import（e2e/** 被 Vitest 排除），
+  // 照上面翻译接线的做法读源码断言。
+  const anchors = (): { migrations: number; seeded: number; saved: number; done: number } => {
+    const migrations = source.indexOf("await runMigrations(pool)");
+    const seeded = source.indexOf("await seed(", migrations);
+    const saved = source.indexOf("saveOpenPhaseConfig({ ...DEFAULT_OPEN_PHASE_CONFIG })");
+    const done = source.indexOf("迁移与 seed 完成", seeded);
+    // 定位不到就让断言失败：否则 indexOf 返回 -1，下面的比较会空过。
+    expect(migrations).toBeGreaterThan(-1);
+    expect(seeded).toBeGreaterThan(-1);
+    expect(saved).toBeGreaterThan(-1);
+    expect(done).toBeGreaterThan(-1);
+    return { migrations, seeded, saved, done };
+  };
+
+  it("起场时把 open_phase_config 写回 DEFAULT_OPEN_PHASE_CONFIG：删掉这行测试变红", () => {
+    expect(anchors().saved).toBeGreaterThan(-1);
+  });
+
+  it("位置在 runMigrations 和 seed 之后、迁移与 seed 完成 之前：迁移后才建出这张表", () => {
+    const { migrations, seeded, saved, done } = anchors();
+    expect(saved).toBeGreaterThan(migrations);
+    expect(saved).toBeGreaterThan(seeded);
+    expect(saved).toBeLessThan(done);
+  });
+});

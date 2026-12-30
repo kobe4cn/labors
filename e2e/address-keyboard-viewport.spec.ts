@@ -99,7 +99,11 @@ test.describe.serial("发单页地址候选在手机键盘视口内可见（#245
     // 视口截图（不是整页）：验收看的就是 450 高里候选是否可见。
     await page.screenshot({ path: `${SCREENSHOT_DIR}/pickup.png` });
 
-    await page.getByLabel("Category").selectOption("delivery");
+    // 前面取货街道候选已出现（客户端组件渲染的），说明已水合，可直接选。
+    const categorySelect = page.getByLabel("Category");
+    await categorySelect.selectOption("delivery");
+    // 兜底：受控 select 若被水合重置，这里当场红。
+    await expect(categorySelect).toHaveValue("delivery");
     const dropoffStreet = page.getByRole("combobox", {
       name: "Drop-off street address",
     });

@@ -842,3 +842,134 @@ describe("/operator/jobs/:jobId/ledger 渲染：价格补付三行（#3499）", 
     expect(typeCellOf(html, "2027-01-02 10:02")).toBe("Top-up · Payment Fee");
   });
 });
+
+describe("/operator/jobs/:jobId/ledger 渲染：Variation Payment Fee 与首付区分（#3523）", () => {
+  // 首付三笔 + Variation Top-up 三笔（memo 各不相同、at 任意），行数据
+  // 直接取 jobLedgerRows 的输出：识别口径或类型键改动时这里也会变红。
+  function variationLedgerRows(): RowData[] {
+    const first = new Date("2027-01-01T10:00:00Z");
+    const variationAt = new Date("2027-01-02T10:00:00Z");
+    const entries: LedgerEntry[] = [
+      {
+        id: "f-secure",
+        at: first,
+        from: "REQUESTER:r-1",
+        to: "SECURED:job-1",
+        amount: 12000,
+        jobId: "job-1",
+        memo: "Secured Amount",
+      },
+      {
+        id: "f-fee",
+        at: first,
+        from: "REQUESTER:r-1",
+        to: "FEE",
+        amount: 600,
+        jobId: "job-1",
+        memo: "Service Fee",
+      },
+      {
+        id: "f-payfee",
+        at: first,
+        from: "REQUESTER:r-1",
+        to: "PAYMENT_FEE",
+        amount: 370,
+        jobId: "job-1",
+        memo: "Payment Fee",
+      },
+      {
+        id: "v-secured",
+        at: variationAt,
+        from: "REQUESTER:r-1",
+        to: "SECURED:job-1",
+        amount: 3000,
+        jobId: "job-1",
+        memo: "Variation",
+      },
+      {
+        id: "v-fee",
+        at: variationAt,
+        from: "REQUESTER:r-1",
+        to: "FEE",
+        amount: 150,
+        jobId: "job-1",
+        memo: "Variation Service Fee",
+      },
+      {
+        id: "v-payfee",
+        at: variationAt,
+        from: "REQUESTER:r-1",
+        to: "PAYMENT_FEE",
+        amount: 115,
+        jobId: "job-1",
+        memo: "Variation Payment Fee",
+      },
+    ];
+    // Variation Top-up 不收进 topUpAtMs（只有 price_change 收，#3499）。
+    const { rows } = jobLedgerRows(
+      "job-1",
+      entries,
+      { refunds: [], shortfalls: [], parts: [], offlineTransfers: [] },
+      [],
+      new Set(),
+      new Set(),
+    );
+    const atTexts = [
+      "2027-01-01 10:00",
+      "2027-01-01 10:01",
+      "2027-01-01 10:02",
+      "2027-01-02 10:00",
+      "2027-01-02 10:01",
+      "2027-01-02 10:02",
+    ];
+    return rows.map(({ at: _at, ...row }, i) => ({
+      ...row,
+      atText: atTexts[i]!,
+    }));
+  }
+
+  /** 类型列（第 2 格）按行定位（每行 atText 唯一）。 */
+  function typeCellOf(html: string, atText: string): string {
+    const tr = html.split("<tr").find((chunk) => chunk.includes(atText));
+    expect(tr).toBeDefined();
+    const tds = [...tr!.matchAll(/<td[^>]*>([\s\S]*?)<\/td>/g)].map(
+      (m) => m[1],
+    );
+    return tds[1] ?? "";
+  }
+
+  it("zh-CN：首付 Payment Fee 行仍是「支付手续费」，Variation 行是「Variation 支付手续费」", () => {
+    const html = renderPage("zh-CN", {
+      rows: variationLedgerRows(),
+      totals: ZERO_TOTALS,
+    });
+
+    // 两行都定位到（各一个）再比内容。
+    expect(
+      html.split("<tr").filter((c) => c.includes("2027-01-01 10:02")),
+    ).toHaveLength(1);
+    expect(
+      html.split("<tr").filter((c) => c.includes("2027-01-02 10:02")),
+    ).toHaveLength(1);
+    expect(typeCellOf(html, "2027-01-01 10:02")).toBe("支付手续费");
+    expect(typeCellOf(html, "2027-01-02 10:02")).toBe("Variation 支付手续费");
+  });
+
+  it("en：首付 Payment Fee 行仍是「Payment Fee」，Variation 行是「Variation Payment Fee」", () => {
+    const html = renderPage("en", {
+      rows: variationLedgerRows(),
+      totals: ZERO_TOTALS,
+    });
+
+    expect(
+      html.split("<tr").filter((c) => c.includes("2027-01-01 10:02")),
+    ).toHaveLength(1);
+    expect(
+      html.split("<tr").filter((c) => c.includes("2027-01-02 10:02")),
+    ).toHaveLength(1);
+    expect(typeCellOf(html, "2027-01-01 10:02")).toBe("Payment Fee");
+    expect(typeCellOf(html, "2027-01-02 10:02")).toBe(
+      "Variation Payment Fee",
+    );
+  });
+});

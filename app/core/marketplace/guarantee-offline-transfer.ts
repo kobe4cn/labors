@@ -282,9 +282,9 @@ export function createGuaranteeOfflineTransferCommands(
         }
         // ② 只认 Guarantee 赔付分录：存在、属于该 Job、GUARANTEE 出账
         // 给 REQUESTER。SECURED 退款、PAYABLE 打款等别的形状一律拒绝。
-        const entry = (await repo.listLedgerEntries()).find(
-          (candidate) => candidate.id === parsed.ledgerEntryId,
-        );
+        const entry = (
+          await repo.listLedgerEntriesForJob(parsed.jobId)
+        ).find((candidate) => candidate.id === parsed.ledgerEntryId);
         if (
           entry === undefined ||
           entry.jobId !== parsed.jobId ||

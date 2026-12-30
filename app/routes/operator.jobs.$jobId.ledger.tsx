@@ -100,8 +100,8 @@ export async function loader({ request, params }: Route.LoaderArgs) {
   // 时刻（applyTopUpPriceChange 写进 updated_at 的 appliedAt）与补付三笔
   // 分录的 at 同一次 clock.now()（ports/job.ts 保证毫秒相等），集合交给
   // jobLedgerRowIsTopUp 识别（判定口径见 app/operator/job-ledger.ts）。
-  // pending / void / refunded 没生效、Variation Top-up 不在本票范围
-  //（#3523），它们的 updatedAt 都不收。
+  // pending / void / refunded 没生效、Variation Top-up 只改类型文案
+  //（#3523，不走补付识别），它们的 updatedAt 都不收。
   const topUpAtMs = new Set(
     (topUps.get(params.jobId) ?? [])
       .filter(
@@ -176,6 +176,7 @@ const TYPE_KEY: Record<JobLedgerTypeKey, MessageKey> = {
   serviceFee: "operator.jobLedger.type.serviceFee",
   variation: "operator.jobLedger.type.variation",
   variationServiceFee: "operator.jobLedger.type.variationServiceFee",
+  variationPaymentFee: "operator.jobLedger.type.variationPaymentFee",
   paymentFee: "operator.jobLedger.type.paymentFee",
   refund: "operator.jobLedger.type.refund",
   callOutFee: "operator.jobLedger.type.callOutFee",
@@ -331,8 +332,8 @@ export default function OperatorJobLedgerPage() {
           });
         }
         // 价格补付三行（#3499）：类型列标成补付，备注区分补的是哪一项；
-        // 退款行 topUp 恒为 false，两类备注不重叠。首付行与 Variation
-        // Top-up（#3523）不走这里，仍按 TYPE_KEY 显示。
+        // 退款行 topUp 恒为 false，两类备注不重叠。首付行不走这里；
+        // Variation Payment Fee（#3523）有自己的类型键，按 TYPE_KEY 显示。
         const topUpItem = row.topUp ? topUpItemOf(row.typeKey) : null;
         if (topUpItem !== null) {
           return fillTemplate(t(lang, "operator.jobLedger.topUpOf"), {

@@ -20,6 +20,7 @@ const zhCN: Record<keyof typeof enOperatorJobLedger, string> = {
   "operator.jobLedger.type.serviceFee": "平台服务费",
   "operator.jobLedger.type.variation": "Variation",
   "operator.jobLedger.type.variationServiceFee": "Variation 平台服务费",
+  "operator.jobLedger.type.variationPaymentFee": "Variation 支付手续费",
   "operator.jobLedger.type.paymentFee": "支付手续费",
   "operator.jobLedger.type.refund": "退款",
   "operator.jobLedger.type.callOutFee": "Call-out Fee",

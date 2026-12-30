@@ -785,6 +785,46 @@ describe("recordGuaranteeOfflineTransfer：拒绝时登记表不变", () => {
     );
   });
 
+  // #3577：分录改按单读（listLedgerEntriesForJob(parsed.jobId)）。整表
+  // 读 stub 成抛错——改回 listLedgerEntries 这条用例直接失败；别的 Job
+  // 的 Guarantee 分录 id 仍照旧找不到、错误码与完整文案不变。
+  it("别的 Job 的分录（按单读，#3577）：notGuarantee、文案完整相等，listLedgerEntriesForJob 收到 parsed.jobId", async () => {
+    const { repo, marketplace, notifier } = setup();
+    const entryJobId = (await seedJob(repo)).id;
+    const entryId = await seedGuaranteeEntry(repo, entryJobId);
+    const jobId = (await seedJob(repo)).id;
+    vi.spyOn(repo, "listLedgerEntries").mockImplementation(async () => {
+      throw new Error("recordGuaranteeOfflineTransfer 不该整表读账本（#3577）");
+    });
+    const forJobSpy = vi.spyOn(repo, "listLedgerEntriesForJob");
+
+    const transfersBefore = await repo.listGuaranteeOfflineTransfers([jobId]);
+    const notificationsBefore = notifier.items.length;
+    const error: unknown = await marketplace
+      .recordGuaranteeOfflineTransfer(
+        transferInput({ jobId, ledgerEntryId: entryId }),
+      )
+      .then(
+        () => undefined,
+        (thrown: unknown) => thrown,
+      );
+    expect(isGuaranteeOfflineTransferError(error)).toBe(true);
+    expect(isGuaranteeOfflineTransferError(error) ? error.code : undefined).toBe(
+      "notGuarantee",
+    );
+    expect(isGuaranteeOfflineTransferError(error) ? error.message : undefined).toBe(
+      "guarantee offline transfer rejected (notGuarantee): ledger entry is not a guarantee payout of this job",
+    );
+    // 拒绝路径无副作用：登记表不变、不发通知（同 expectRejected）
+    expect(await repo.listGuaranteeOfflineTransfers([jobId])).toEqual(
+      transfersBefore,
+    );
+    expect(notifier.items).toHaveLength(notificationsBefore);
+    // 窄读恰好 1 次、按 parsed.jobId（不是别的 Job）查
+    expect(forJobSpy).toHaveBeenCalledTimes(1);
+    expect(forJobSpy.mock.calls[0]![0]).toBe(jobId);
+  });
+
   it("不存在的分录：notGuarantee", async () => {
     const { repo, marketplace, notifier } = setup();
     const jobId = (await seedJob(repo)).id;

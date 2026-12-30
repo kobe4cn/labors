@@ -71,6 +71,7 @@ import {
   workerRouteMarketplaceModule,
   workerRouteState,
 } from "../test/worker-routes";
+import { countingProxy } from "../test/counting-proxy";
 // 页面测试里按可访问名找链接（vitest 没有 DOM，代替 getByRole）。
 import {
   alertTexts,
@@ -12340,6 +12341,37 @@ describe("/worker/assignments/:assignmentId loader：被发单方取消（#3027�
     expect(result.withdrewPenaltyFree).toBe(false);
     // 金额在服务端格式化（同 withdrawCallOutFee 的先例），en 为 NZ$40.00。
     expect(result.cancelledCallOutFee).toBe("NZ$40.00");
+  });
+
+  // #3577：Call-out 金额改按单读账本。整表读计数为 undefined（没调过）、
+  // listLedgerEntriesForJob 恰好 1 次且带本 Job id；金额与首条用例同源。
+  it("窄读（#3577）：Call-out 金额查账本只按本 Job 读，listLedgerEntries 0 次，金额仍是 NZ$40.00", async () => {
+    const { loader, commitLogin, marketplace } = await loadAssignment();
+    await seedWorkerRouteUsers(workerRouteState.repo!);
+    const checkedIn = await seedSecuredCheckedInAssignment(marketplace, {
+      checkInInWindowWithLocation: true,
+    });
+    await marketplace.cancelJob("requester-1", checkedIn.jobId);
+    // 造数核对同首条用例：取消确实按 Call-out 结算了 4000 分。这个核对
+    // 的 paidCallOutFee 自己走整表读，放在换计数代理之前。
+    expect(await paidCallOutFee(checkedIn.jobId)).toBe(4000);
+
+    // spy 挂在原 repo 上（countingProxy 不带参数），代理换进 state 后
+    // loader 的 getServerRepository() 拿到的就是它。
+    const repo = workerRouteState.repo!;
+    const forJobSpy = vi.spyOn(repo, "listLedgerEntriesForJob");
+    const counted = countingProxy(repo);
+    workerRouteState.repo = counted.proxy;
+    counted.reset();
+    const cookie = await commitLogin(new Request("http://x/"), "worker-1");
+    const result = (await loader(
+      assignmentLoaderArgs(checkedIn.id, { Cookie: cookie }),
+    )) as { cancelledCallOutFee: string | null };
+
+    expect(result.cancelledCallOutFee).toBe("NZ$40.00");
+    expect(counted.calls.listLedgerEntries).toBeUndefined();
+    expect(forJobSpy).toHaveBeenCalledTimes(1);
+    expect(forJobSpy.mock.calls[0]![0]).toBe(checkedIn.jobId);
   });
 
   it("只 Grab 未签到被发单方取消：cancelledByRequester 为 true，没有 Call-out 分录 → 金额为 null（只换徽章、不加行）", async () => {
