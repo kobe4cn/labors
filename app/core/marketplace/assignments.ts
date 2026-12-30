@@ -922,7 +922,7 @@ export function createAssignmentCommands(ctx: MarketplaceContext): AssignmentCom
       if (!beforeStart) {
         const { securedNet } = netForJob(
           job.id,
-          await repo.listLedgerEntries(),
+          await repo.listLedgerEntriesForJob(job.id),
         );
         if (securedNet > 0) {
           entries.push({
