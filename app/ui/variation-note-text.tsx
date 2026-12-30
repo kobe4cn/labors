@@ -41,7 +41,9 @@ export function VariationNoteText({
         {t(lang, "common.translation.englishBinding")}
       </p>
       <details>
-        <summary className="cursor-pointer text-xs text-muted-foreground underline">
+        {/* 「原文」summary 同 translated-text.tsx 的「查看原文」：留 min-h-11
+            + py-3 才有 ≥ 44px 触控（text-xs 行高 16px，只加 py-3 不够，#3563）。 */}
+        <summary className="min-h-11 cursor-pointer py-3 text-xs text-muted-foreground underline">
           {t(lang, "common.translation.original")}
         </summary>
         <TranslatedText
