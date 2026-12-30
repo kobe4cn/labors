@@ -3270,9 +3270,9 @@ export class PostgresRepository implements Repository {
     const jobIds = plausibleIds(opts.jobIds);
     // 一条查询（#3545）：时间、id、jobId 三类条件 OR，同时命中的行只出
     // 现一次；排序与 fake 一致（seq 升序 = 写入顺序）。IS NOT NULL 显式
-    // 写出：部分索引 assignments_accepted_at_idx（0126）的谓词要被查询
-    // 条件蕴含，规划器才敢用它；no_show_at / abandoned_at 没有索引，OR
-    // 查询可能走顺序扫描——查库次数恒定即符合 #1101，加索引另开票。
+    // 写出：部分索引（0126 的 assignments_accepted_at_idx、0127 的
+    // assignments_no_show_at_idx / assignments_abandoned_at_idx）的谓词
+    // 要被查询条件蕴含，规划器才敢按 BitmapOr 逐条件走索引。
     const inMonth = (column: AnyPgColumn) =>
       and(
         isNotNull(column),

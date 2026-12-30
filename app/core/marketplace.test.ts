@@ -31,7 +31,7 @@ import {
 import { DEFAULT_FEE_RATES } from "./fee-rates";
 import { PRESET_CREDENTIAL_TYPES } from "./credential-type";
 import { MAX_CARGO_SIZE_LENGTH } from "./delivery-job";
-import { balances } from "./ledger";
+import { balances, type LedgerEntry } from "./ledger";
 import { MAX_JOB_PRICE_CENTS } from "./money";
 import { refundDispatchRule } from "./refund-dispatch";
 import {
@@ -275,6 +275,25 @@ class GetReliabilitiesCountingRepo extends InMemoryRepository {
   ): Promise<Assignment[]> {
     this.listAssignmentsForWorkersArgs.push([...workerIds]);
     return super.listAssignmentsForWorkers(workerIds);
+  }
+}
+
+/**
+ * 数 listLedgerEntries() 调用次数、记 listLedgerEntriesForJob 参数的
+ * 仓库（#3576）：只看一张单的 Core 规则（取消、改价、免责退出、放弃）
+ * 改按单读账本之后，对整表读的调用必须是 0 次、按单读收到的 jobId 恰好
+ * 是被测的 Job——回归成整表读时计数大于 0、参数列表为空，两条都变红。
+ */
+class ListLedgerEntriesCountingRepo extends InMemoryRepository {
+  listLedgerEntriesCalls = 0;
+  listLedgerEntriesForJobArgs: string[] = [];
+  override async listLedgerEntries(): Promise<LedgerEntry[]> {
+    this.listLedgerEntriesCalls += 1;
+    return super.listLedgerEntries();
+  }
+  override async listLedgerEntriesForJob(jobId: string): Promise<LedgerEntry[]> {
+    this.listLedgerEntriesForJobArgs.push(jobId);
+    return super.listLedgerEntriesForJob(jobId);
   }
 }
 
@@ -6411,6 +6430,233 @@ describe("取消与 No-show 重开不再整表读取（#3299）", () => {
   });
 });
 
+// #3576：只看一张单的 Core 规则不再整表读账本，改按单读
+//（listLedgerEntriesForJob，#3572 加的端口）。换上计数仓库后，每条
+// 规则对整表读的调用必须是 0 次、按单读收到的 jobId 是本 Job；账本里
+// 留着别的 Job 的分录当噪声，退款金额与改前相同——回归成整表读时
+// 计数大于 0、参数列表为空，两条都变红。
+describe("取消、改价、免责退出、放弃不再整表读账本（#3576）", () => {
+  /** 造一张别的 Requester 的 open Job：它的分录留在账本里当噪声。 */
+  async function publishNoiseJob(marketplace: Marketplace) {
+    const noise = await marketplace.publishJob(publishInput("r2"));
+    expect(noise.status).toBe("open");
+    return noise;
+  }
+
+  function resetCounters(repo: ListLedgerEntriesCountingRepo) {
+    repo.listLedgerEntriesCalls = 0;
+    repo.listLedgerEntriesForJobArgs = [];
+  }
+
+  it("cancelJob 的 grabbed 分支：不整表读、按单读只收本 Job，Call-out Fee 前提不满足时托管净额全额退", async () => {
+    const repo = new ListLedgerEntriesCountingRepo();
+    const { marketplace, clock } = await setup({ repo });
+    const job = await marketplace.publishJob(publishInput("r1"));
+    const noise = await publishNoiseJob(marketplace);
+    await marketplace.grab("w1", job.id);
+    clock.advance(60_000);
+    resetCounters(repo);
+
+    const cancelled = await marketplace.cancelJob("r1", job.id);
+
+    expect(cancelled.status).toBe("cancelled");
+    expect(repo.listLedgerEntriesCalls).toBe(0);
+    expect(repo.listLedgerEntriesForJobArgs).toEqual([job.id]);
+    // 与改前一致：只 grabbed、没带定位 Check-in，Call-out Fee 为 0，
+    // 托管净额 10_000 恰好一笔「Refund」退回（零费率 FEE 净额 0 不写）。
+    const entries = await marketplace.getLedger();
+    expect(entries.filter((e) => e.memo === "Refund")).toEqual([
+      expect.objectContaining({
+        jobId: job.id,
+        from: `SECURED:${job.id}`,
+        to: "REQUESTER:r1",
+        amount: 10_000,
+      }),
+    ]);
+    // 噪声单只有发布那一笔，取消没往它名下写。
+    expect(entries.filter((e) => e.jobId === noise.id)).toHaveLength(1);
+  });
+
+  it("cancelNoShowJob（No-show 判定后的整单取消）：不整表读、按单读只收本 Job，全额退款不变", async () => {
+    const repo = new ListLedgerEntriesCountingRepo();
+    const { marketplace, clock } = await setup({ repo });
+    const job = await marketplace.publishJob(publishInput("r1"));
+    const noise = await publishNoiseJob(marketplace);
+    const assignment = await marketplace.grab("w1", job.id);
+    // 拨过 No-show 截止并跑一轮 noShowRule 判定（窗口 12-09 08:00–
+    // 12:00Z，默认宽限 30，09:00 判定），再由发单方取消走
+    // cancelNoShowJob。
+    clock.set(new Date("2026-12-09T09:00:00.000Z"));
+    await noShowRule({ repo, notifier: new FakeNotifier() })(clock.now());
+    const judged = await marketplace.getAssignment(assignment.id);
+    expect(judged?.status).toBe("withdrawn");
+    expect(judged?.noShowAt).toBeDefined();
+    resetCounters(repo);
+
+    const cancelled = await marketplace.cancelJob("r1", job.id);
+
+    expect(cancelled.status).toBe("cancelled");
+    expect(repo.listLedgerEntriesCalls).toBe(0);
+    expect(repo.listLedgerEntriesForJobArgs).toEqual([job.id]);
+    // 与改前一致（ADR 0022 全额退款）：Secured Amount 10_000 一笔；
+    // 零费率下 FEE 净额为 0，Service Fee 那笔不写。
+    const entries = await marketplace.getLedger();
+    expect(entries.filter((e) => e.memo === "Refund Secured Amount")).toEqual([
+      expect.objectContaining({
+        jobId: job.id,
+        to: "REQUESTER:r1",
+        amount: 10_000,
+      }),
+    ]);
+    expect(entries.filter((e) => e.jobId === noise.id)).toHaveLength(1);
+  });
+
+  it("cancelJob 的 open 分支：不整表读、按单读只收本 Job，退款金额不变", async () => {
+    const repo = new ListLedgerEntriesCountingRepo();
+    const { marketplace } = await setup({ repo });
+    const job = await marketplace.publishJob(publishInput("r1"));
+    const noise = await publishNoiseJob(marketplace);
+    resetCounters(repo);
+
+    const cancelled = await marketplace.cancelJob("r1", job.id);
+
+    expect(cancelled.status).toBe("cancelled");
+    expect(repo.listLedgerEntriesCalls).toBe(0);
+    expect(repo.listLedgerEntriesForJobArgs).toEqual([job.id]);
+    // 与改前一致：托管净额 10_000 一笔「Refund Secured Amount」。
+    const entries = await marketplace.getLedger();
+    expect(entries.filter((e) => e.memo === "Refund Secured Amount")).toEqual([
+      expect.objectContaining({
+        jobId: job.id,
+        to: "REQUESTER:r1",
+        amount: 10_000,
+      }),
+    ]);
+    expect(entries.filter((e) => e.jobId === noise.id)).toHaveLength(1);
+  });
+
+  it("changeJobPrice：不整表读、按单读只收本 Job，加价入账金额不变", async () => {
+    const repo = new ListLedgerEntriesCountingRepo();
+    const { marketplace } = await setup({ repo });
+    const job = await marketplace.publishJob(publishInput("r1"));
+    const noise = await publishNoiseJob(marketplace);
+    resetCounters(repo);
+
+    const result = await marketplace.changeJobPrice("r1", job.id, 12_000);
+
+    // instantPayment 包装：pending 的 Top-up 立即到账生效，返回 changed。
+    expect(result.kind).toBe("changed");
+    expect((await marketplace.getJob(job.id))?.price).toBe(12_000);
+    expect(repo.listLedgerEntriesCalls).toBe(0);
+    expect(repo.listLedgerEntriesForJobArgs).toEqual([job.id]);
+    // 与改前一致：发布 + 加价两笔都只动本 Job，加价一笔「Secured
+    // Amount」价差 2_000 进本单托管。
+    const entries = await marketplace.getLedger();
+    expect(entries.filter((e) => e.jobId === job.id)).toEqual([
+      expect.objectContaining({ memo: "Secured Amount", amount: 10_000 }),
+      expect.objectContaining({
+        memo: "Secured Amount",
+        from: "REQUESTER:r1",
+        to: `SECURED:${job.id}`,
+        amount: 2_000,
+      }),
+    ]);
+    expect(entries.filter((e) => e.jobId === noise.id)).toHaveLength(1);
+  });
+
+  it("withdrawAfterRejectedVariation：不整表读、按单读只收本 Job，Call-out Fee 与退款金额不变", async () => {
+    const repo = new ListLedgerEntriesCountingRepo();
+    const { marketplace, clock } = await setup({ repo });
+    const job = await marketplace.publishJob(publishInput("r1"));
+    const noise = await publishNoiseJob(marketplace);
+    const grabbed = await marketplace.grab("w1", job.id);
+    // 窗口内带定位 Check-in（callOutFeeFor 的前提），提一笔 Variation
+    // 被拒后免责退出。
+    const checkedInAt = new Date("2026-12-09T08:15:00.000Z");
+    clock.set(checkedInAt);
+    await marketplace.checkIn("w1", grabbed.id, {
+      beforePhotos: [withCapture("before-photo-bytes")],
+      location: {
+        lat: -36.848461,
+        lng: 174.763331,
+        accuracyM: 12.6,
+        capturedAt: checkedInAt,
+      },
+    });
+    const proposed = await marketplace.proposeVariation("w1", grabbed.id, {
+      amount: 2_500,
+      note: { text: "Stairs involved, needs a second mover", lang: "en" },
+    });
+    clock.advance(60_000);
+    await marketplace.rejectVariation("r1", proposed.id);
+    resetCounters(repo);
+
+    const next = await marketplace.withdrawAfterRejectedVariation(
+      "w1",
+      proposed.id,
+    );
+
+    expect(next.status).toBe("withdrawn");
+    expect((await marketplace.getJob(job.id))?.status).toBe("cancelled");
+    expect(repo.listLedgerEntriesCalls).toBe(0);
+    expect(repo.listLedgerEntriesForJobArgs).toEqual([job.id]);
+    // 与改前一致：Call-out Fee = min(4_000, 净额 10_000) 给 Worker，
+    // 余额 6_000 退 Requester（零费率，Service Fee 不动）。
+    const entries = await marketplace.getLedger();
+    expect(entries.filter((e) => e.memo === "Call-out Fee")).toEqual([
+      expect.objectContaining({
+        jobId: job.id,
+        from: `SECURED:${job.id}`,
+        to: "PAYABLE:w1",
+        amount: 4_000,
+      }),
+    ]);
+    expect(entries.filter((e) => e.memo === "Refund")).toEqual([
+      expect.objectContaining({
+        jobId: job.id,
+        to: "REQUESTER:r1",
+        amount: 6_000,
+      }),
+    ]);
+    expect(entries.filter((e) => e.jobId === noise.id)).toHaveLength(1);
+  });
+
+  it("abandon（开始后放弃）：不整表读、按单读只收本 Job，Secured Amount 全额退不变", async () => {
+    const repo = new ListLedgerEntriesCountingRepo();
+    const { marketplace, clock } = await setup({ repo });
+    const job = await marketplace.publishJob(publishInput("r1"));
+    const noise = await publishNoiseJob(marketplace);
+    const assignment = await marketplace.grab("w1", job.id);
+    // 拨过 Time Window 开始（12-09 08:00Z）：走「开始后」分支才读账本
+    //（开始前分支退 Top-up、不读账本，不在本票范围）。
+    clock.set(new Date("2026-12-09T08:30:00.000Z"));
+    resetCounters(repo);
+
+    const abandoned = await marketplace.abandon("w1", assignment.id);
+
+    expect(abandoned.status).toBe("withdrawn");
+    expect(abandoned.abandonedAt).toBeDefined();
+    expect((await marketplace.getJob(job.id))?.status).toBe("expired");
+    expect(repo.listLedgerEntriesCalls).toBe(0);
+    expect(repo.listLedgerEntriesForJobArgs).toEqual([job.id]);
+    // 与改前一致：「Refund Secured Amount (Abandonment)」10_000 一笔。
+    const entries = await marketplace.getLedger();
+    expect(
+      entries.filter(
+        (e) => e.memo === "Refund Secured Amount (Abandonment)",
+      ),
+    ).toEqual([
+      expect.objectContaining({
+        jobId: job.id,
+        from: `SECURED:${job.id}`,
+        to: "REQUESTER:r1",
+        amount: 10_000,
+      }),
+    ]);
+    expect(entries.filter((e) => e.jobId === noise.id)).toHaveLength(1);
+  });
+});
+
 // #3541：内置到期规则改按状态窄读。计数用例断言四次窄查询的参数固定、
 // 整表读为 0 次、且不随其他状态的行数变化；语义等价用例用整表替身对照
 // 同一份历史，挡住「窄读漏行」的改坏。
@@ -10642,12 +10888,14 @@ describe("changeJobPrice：Grab 前改价（#390）", () => {
     await marketplace.confirmJobPayment(awaiting.id);
     const job = await marketplace.getJob(awaiting.id);
     assert(job !== undefined && job.status === "open");
-    const original = repo.listLedgerEntries.bind(repo);
-    vi.spyOn(repo, "listLedgerEntries").mockImplementationOnce(async () => {
-      const snapshot = await original();
-      await marketplace.grab("w1", job.id);
-      return snapshot;
-    });
+    const original = repo.listLedgerEntriesForJob.bind(repo);
+    vi.spyOn(repo, "listLedgerEntriesForJob").mockImplementationOnce(
+      async (jobId) => {
+        const snapshot = await original(jobId);
+        await marketplace.grab("w1", job.id);
+        return snapshot;
+      },
+    );
 
     const result = await marketplace.changeJobPrice("r1", job.id, 12_000);
 
@@ -12025,14 +12273,16 @@ describe("Grab 前改价 / 取消：托管净额 = job.price 不变式（PR #456
     jobId: string,
     prices: { a: number; b: number },
   ) {
-    const original = repo.listLedgerEntries.bind(repo);
+    const original = repo.listLedgerEntriesForJob.bind(repo);
     // mockImplementationOnce：插入的两次改价自己读账本时走原实现
-    vi.spyOn(repo, "listLedgerEntries").mockImplementationOnce(async () => {
-      await marketplace.changeJobPrice("r1", jobId, prices.b);
-      const snapshot = await original();
-      await marketplace.changeJobPrice("r1", jobId, prices.a);
-      return snapshot;
-    });
+    vi.spyOn(repo, "listLedgerEntriesForJob").mockImplementationOnce(
+      async (readJobId) => {
+        await marketplace.changeJobPrice("r1", jobId, prices.b);
+        const snapshot = await original(readJobId);
+        await marketplace.changeJobPrice("r1", jobId, prices.a);
+        return snapshot;
+      },
+    );
   }
 
   /** open Job 的账本不变式：托管净额 = 价格，FEE 净额 = 快照费率算的新价 Fee。 */
