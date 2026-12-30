@@ -4639,7 +4639,7 @@ export default function RequesterJobDetailPage() {
               附近——页面最底部的红字离表单太远，手机上看不到。卡片不
               渲染时回落到页面底部（见下方 conflictInManageCard）。 */}
           {conflictInManageCard && (
-            <p role="alert" className="text-sm text-destructive">
+            <p role="alert" className="mt-3 text-sm text-destructive">
               {conflictText}
             </p>
           )}
