@@ -801,7 +801,7 @@ test.describe.serial("工单资金流水页（#2822）", () => {
         "退款 · 工单价格",
       );
       await expect(zhRefundRows.nth(1).locator("td").nth(1)).toHaveText(
-        "退款 · 服务费",
+        "退款 · 平台服务费",
       );
       await expect(zhRefundRows.nth(2).locator("td").nth(1)).toHaveText(
         "退款 · 支付手续费",
