@@ -398,11 +398,11 @@ export interface AssignmentCommands {
   noShowDeadlineFor(workerId: string, assignmentId: string): Promise<Date | undefined>;
   /**
    * 批量读多个 Worker 的 Reliability（#2818 Bonus 候选名单）：结果与逐个
-   * 调 getReliability 相同。全表 Assignment 只读一次、按人共用（逐个
-   * getReliability 会每人读一次全表）；剩余的每人查询（No-show 撤销
-   * 集合、Dispute 败诉、Recovery 事件、放弃分档要的 Job）按人数增长、
-   * 不按全表增长。空数组直接返回空 Map、不读库。入参里重复的 id 会先
-   * 去重，返回的 Map 每个 id 一项。
+   * 调 getReliability 相同。Assignment 走 listAssignmentsForWorkers 一条
+   * 查询、按人共用（#3544，逐个 getReliability 会每人读一次本人行）；
+   * 剩余的每人查询（No-show 撤销集合、Dispute 败诉、Recovery 事件、
+   * 放弃分档要的 Job）按人数增长、不按全表增长。空数组直接返回空 Map、
+   * 不读库。入参里重复的 id 会先去重，返回的 Map 每个 id 一项。
    */
   getReliabilities(
     workerIds: readonly string[],
@@ -1026,14 +1026,17 @@ export function createAssignmentCommands(ctx: MarketplaceContext): AssignmentCom
     },
 
     async getReliabilities(workerIds) {
-      // 批量读取（#2818）：全表 Assignment 只读一次、按人共用预取列表；
-      // 剩余的每人查询（No-show 撤销集合、Dispute 败诉、Recovery 事件、
-      // 放弃分档要的 Job）按人数增长、不按全表增长。空数组不读库。
+      // 批量读取（#2818，#3544 改按工人批量端口）：这些 Worker 的
+      // Assignment 一条查询查出、按人共用预取列表，不再整表读取（读的
+      // 行数只随请求的工人增长）；剩余的每人查询（No-show 撤销集合、
+      // Dispute 败诉、Recovery 事件、放弃分档要的 Job）按人数增长、
+      // 不按全表增长。空数组不读库。reliabilityEventsOf 按 workerId
+      // 过滤，合并列表与改前的整表读等价。
       const unique = [...new Set(workerIds)];
       if (unique.length === 0) {
         return new Map();
       }
-      const assignments = await repo.listAssignments();
+      const assignments = await repo.listAssignmentsForWorkers(unique);
       const results = await Promise.all(
         unique.map(async (workerId) => {
           return [workerId, await reliabilityOf(workerId, assignments)] as const;

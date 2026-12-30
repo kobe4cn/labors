@@ -483,6 +483,10 @@ export interface AssignmentRepository {
   listAssignmentsForWorker(workerId: string): Promise<Assignment[]>;
   /** 这些 Job 上的全部 Assignment（任何状态），按 seq 升序（#3299）。一条查询；jobIds 为空不查库，形状不合法的 id 忽略。 */
   listAssignmentsForJobs(jobIds: readonly string[]): Promise<Assignment[]>;
+  /** 这些 Worker 的全部 Assignment（任何状态，含 withdrawn 与 No-show 行），按 seq 升序（#3544）。一条查询，不随全表增长；workerIds 为空不查库，形状不合法的 id 忽略、去重后再查。 */
+  listAssignmentsForWorkers(
+    workerIds: readonly string[],
+  ): Promise<Assignment[]>;
   /**
    * 后台到期规则的窄查询（#3540，#3541 接入）：status 在 statuses 里、
    * 或 id 在 ids 里的行，一条 SQL、seq 升序（写入顺序）。ids 命中的行

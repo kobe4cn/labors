@@ -550,6 +550,21 @@ export class InMemoryAssignmentStore extends InMemoryJobStore implements Assignm
       .map(copyAssignment);
   }
 
+  async listAssignmentsForWorkers(
+    workerIds: readonly string[],
+  ): Promise<Assignment[]> {
+    // 语义与 listAssignments 同口径、按 workerId 过滤（#3544）：任何
+    // 状态（含 withdrawn / No-show 行）都在；this.assignments 本就按
+    // 写入顺序（即 PG 的 seq）排列。空集合不遍历；形状非法的 id
+    //（同 listAssignmentsForWorker 的 isPlausibleUserId 守卫）忽略、
+    // Set 顺带去重。
+    const wanted = new Set(workerIds.filter(isPlausibleUserId));
+    if (wanted.size === 0) return [];
+    return this.assignments
+      .filter((a) => wanted.has(a.workerId))
+      .map(copyAssignment);
+  }
+
   async listAssignmentsByStatusOrIds(
     statuses: readonly AssignmentStatus[],
     ids: readonly string[],
