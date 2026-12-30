@@ -641,13 +641,14 @@ describe("No-show 申诉裁定通知文案（#2732）", () => {
 
 // WAR-038（#3328）：Recovery 通知的文案在每种语言下都带渲染时要替换的
 // {title} 占位，漏写时通知里会缺 Job 标题；金额不进文案（#27 的红线）。
+// #3516 起另派返修确认也复用这条文案，金额红线同样适用。
 describe("Recovery 通知文案（#3328）", () => {
   it.each(SUPPORTED_LANGS)("%s 的原工人文案带 {title} 且不带金额", (lang) => {
     const message = dictionaries[lang]["notifications.event.warrantyRecoveryRecorded"];
     expect(message).toContain("{title}");
     // 金额一概不出现（#27 的红线）：没有 {amount} 占位，也没有货币符号
     expect(message).not.toContain("{amount}");
-    expect(message).not.toContain("NZ$");
+    expect(message).not.toContain("$");
   });
 
   it("zh-CN 文案照 GLOSSARY 与译名表写工单、Recovery", () => {
