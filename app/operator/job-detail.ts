@@ -34,9 +34,9 @@ export type OperatorJobDetailRepo = Pick<
   | "listTierRules"
   | "workerTierStats"
   | "listWorkerCredentials"
-  // 取消事件（#2824）从账本推导：整表读一次，查库次数不随数据量增长
-  //（#1101）。
-  | "listLedgerEntries"
+  // 取消事件（#2824）从账本推导：按单读一次（#3572），下游的取消金额
+  // 与 memo 匹配本就都按 entry.jobId 过滤，结果与整表读一致。
+  | "listLedgerEntriesForJobs"
   // 取消行的退款状态（#3327）：网关退款记录 / 拆分 / 线下转账登记按
   // Job 各一次，网关外事件一次全表——与资金流水页同一套查询，只在
   // Job 已取消时查。
@@ -193,7 +193,7 @@ export async function loadOperatorJobDetail(
       job.publishedBy === undefined
         ? undefined
         : repo.getOrganization(job.requesterId),
-      repo.listLedgerEntries(),
+      repo.listLedgerEntriesForJobs([jobId]),
       job.status === "cancelled"
         ? Promise.all([
             repo.listGatewayRefundOutcomes([jobId]),

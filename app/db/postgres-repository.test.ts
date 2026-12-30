@@ -5184,8 +5184,13 @@ describePg("claimJobRefundedNotice / listRegistrableRefundEntries EXPLAIN（PG �
   }
 
   /** 在 client 事务里 EXPLAIN（SET LOCAL 只在事务里生效，#3485 同款）：
-   *  关 seqscan 和 bitmapscan，逼计划在索引之间表态，必须走本票的索引。 */
-  async function explainPlan(sql: { text: string; values: unknown[] }) {
+   *  关 seqscan 和 bitmapscan（disableBitmapScan=false 时不关，inArray
+   *  可能走 BitmapOr，#3485 同款），逼计划在索引之间表态，必须走本票
+   *  的索引。 */
+  async function explainPlan(
+    sql: { text: string; values: unknown[] },
+    disableBitmapScan = true,
+  ) {
     const client = await pool.connect();
     const nodeTypes: string[] = [];
     const indexNames: string[] = [];
@@ -5194,7 +5199,9 @@ describePg("claimJobRefundedNotice / listRegistrableRefundEntries EXPLAIN（PG �
     try {
       await client.query("BEGIN");
       await client.query("SET LOCAL enable_seqscan = off");
-      await client.query("SET LOCAL enable_bitmapscan = off");
+      if (disableBitmapScan) {
+        await client.query("SET LOCAL enable_bitmapscan = off");
+      }
       const explained = await client.query<{ "QUERY PLAN": unknown }>(
         `EXPLAIN (FORMAT JSON) ${sql.text}`,
         sql.values,
@@ -5259,6 +5266,47 @@ describePg("claimJobRefundedNotice / listRegistrableRefundEntries EXPLAIN（PG �
     const jobId = await seedLedger();
     const sql = await sqlOf(() => repo.listRegistrableRefundEntries(jobId));
     expectPlanUsesJobIdIndex(await explainPlan(sql));
+  });
+
+  // #3572：按单读账本分录，同走 ledger_entries_job_id_seq_idx。等值
+  // 条件连 bitmapscan 一起关（更严）；inArray 可能走 BitmapOr，只关
+  // seqscan（#3485 同款）。
+  it("listLedgerEntriesForJob 的 SQL 走 job_id 索引、ledger_entries 无 Seq Scan（#3572）", async () => {
+    const jobId = await seedLedger();
+    const sql = await sqlOf(() => repo.listLedgerEntriesForJob(jobId));
+    expectPlanUsesJobIdIndex(await explainPlan(sql));
+  });
+
+  it("listLedgerEntriesForJobs 的 SQL 走 job_id 索引、ledger_entries 无 Seq Scan（#3572）", async () => {
+    const jobId = await seedLedger();
+    const sql = await sqlOf(() =>
+      repo.listLedgerEntriesForJobs([jobId, "explain-job-2"]),
+    );
+    expectPlanUsesJobIdIndex(await explainPlan(sql, false));
+  });
+
+  // 空数组、全非法 id、非法 jobId：返回 [] 且不发查询（#3572，契约
+  // 只断结果，发不发查询只有 PG 侧能 spy）。
+  it("listLedgerEntriesForJobs 空数组 / 全非法 jobIds、listLedgerEntriesForJob 非法 jobId 不发查询（#3572）", async () => {
+    await seedLedger();
+    const query = vi.spyOn(pool, "query");
+    try {
+      expect(await repo.listLedgerEntriesForJobs([])).toEqual([]);
+      expect(
+        await repo.listLedgerEntriesForJobs([
+          "\u0000job",
+          "job/1",
+          "job／1",
+          "",
+          "x".repeat(129),
+        ]),
+      ).toEqual([]);
+      expect(await repo.listLedgerEntriesForJob("\u0000job")).toEqual([]);
+      expect(await repo.listLedgerEntriesForJob("")).toEqual([]);
+      expect(query).not.toHaveBeenCalled();
+    } finally {
+      query.mockRestore();
+    }
   });
 });
 

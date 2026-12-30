@@ -112,6 +112,27 @@ export class InMemoryLedgerStore
     return [...this.ledger];
   }
 
+  async listLedgerEntriesForJob(jobId: string): Promise<LedgerEntry[]> {
+    // 语义与 listLedgerEntries 同口径、按 jobId 过滤（#3572）：this.ledger
+    // 本就按写入顺序（即 PG 的 seq）排列；不带 jobId 的分录不匹配。
+    // 形状非法的 jobId 不遍历（同 listGatewayRefundOutcomes 的守卫）。
+    if (!isPlausibleId(jobId)) return [];
+    return this.ledger.filter((entry) => entry.jobId === jobId);
+  }
+
+  async listLedgerEntriesForJobs(
+    jobIds: readonly string[],
+  ): Promise<LedgerEntry[]> {
+    // 语义与 listLedgerEntries 同口径、按 jobId 过滤（#3572）：this.ledger
+    // 本就按写入顺序（即 PG 的 seq）排列。空集合不遍历；形状非法的 id
+    // 忽略、Set 顺带去重（同 listAssignmentsForJobs 的 plausibleIds 口径）。
+    const wanted = new Set(jobIds.filter(isPlausibleId));
+    if (wanted.size === 0) return [];
+    return this.ledger.filter(
+      (entry) => entry.jobId !== undefined && wanted.has(entry.jobId),
+    );
+  }
+
   /** 已落的 Additional Bonus（additional_bonuses 的内存版）。 */
   protected readonly additionalBonuses: AdditionalBonus[] = [];
 

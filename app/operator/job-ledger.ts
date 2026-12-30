@@ -425,8 +425,9 @@ function payoutStatusFor(
 }
 
 /**
- * 把一个 Job 的账本分录整理成资金流水行（纯函数）。entries 是全量账本
- * （listLedgerEntries 单查询，#1101），这里按 jobId 过滤；payoutLines 是
+ * 把一个 Job 的账本分录整理成资金流水行（纯函数）。entries 是本 Job 的
+ * 账本分录（loader 按单读 listLedgerEntriesForJob，#3572；按 jobId 过滤
+ * 的旧逻辑保留，传入全量账本也兼容）；payoutLines 是
  * 本 Job 涉及的 Worker 的批次行（loader 按 Worker 取）；externalRefundIds
  * 是网关外退款号集合（origin=external 的事件）；topUpAtMs 是价格补付的
  * 生效时刻集合（#3499，见 jobLedgerRowIsTopUp，缺省为空集——没有 Top-up
