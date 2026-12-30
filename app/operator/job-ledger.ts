@@ -69,6 +69,7 @@ export type JobLedgerTypeKey =
   | "serviceFee"
   | "variation"
   | "variationServiceFee"
+  | "variationPaymentFee"
   | "paymentFee"
   | "refund"
   | "callOutFee"
@@ -133,7 +134,8 @@ export interface JobLedgerRow {
   refundOf: JobLedgerRefundOf | null;
   /** 价格补付行（#3499）：price_change 的 Top-up 到账生效（confirmTopUp）
    *  写下的三笔收款分录，memo 与首付完全相同，true 时类型列标成补付
-   *  「Top-up · …」；首付行与 Variation Top-up（#3523）为 false。 */
+   *  「Top-up · …」；首付行为 false，Variation Payment Fee 走自己的
+   *  类型键（#3523）。 */
   topUp: boolean;
   refund: JobLedgerRefundStatus | null;
   payout: JobLedgerPayoutStatus | null;
@@ -207,12 +209,14 @@ export function jobLedgerTypeKey(memo: string): JobLedgerTypeKey {
   if (memo === "Service Fee") return "serviceFee";
   if (memo === "Variation") return "variation";
   if (memo === "Variation Service Fee") return "variationServiceFee";
-  // 支付手续费（#2995，PAYMENT_FEE 账户）的收款（Payment Fee /
-  // Variation Payment Fee）显示为「支付手续费」。退款（Refund Payment
-  // Fee、开始前放弃退已付 Variation 的 Refund Variation Payment Fee
-  // (Abandonment)，#3048）自 #3427 起归入统一的 Refund 类型（落到下面
-  // 的 Refund 前缀），退的是哪一项由来源账户的 refundOf 标注在备注里。
-  if (memo === "Payment Fee" || memo === "Variation Payment Fee") {
+  if (memo === "Variation Payment Fee") return "variationPaymentFee";
+  // 支付手续费（#2995，PAYMENT_FEE 账户）的收款（Payment Fee）显示为
+  // 「支付手续费」；Variation Payment Fee（#3523）走自己的类型键，和首
+  // 付区分开。退款（Refund Payment Fee、开始前放弃退已付 Variation 的
+  // Refund Variation Payment Fee (Abandonment)，#3048）自 #3427 起归入
+  // 统一的 Refund 类型（落到下面的 Refund 前缀），退的是哪一项由来源账
+  // 户的 refundOf 标注在备注里。
+  if (memo === "Payment Fee") {
     return "paymentFee";
   }
   if (memo === "Call-out Fee") return "callOutFee";

@@ -413,7 +413,7 @@ describe("jobLedgerRows：支付手续费（PAYMENT_FEE，#2995）", () => {
     ];
   }
 
-  it("Payment Fee 与 Variation Payment Fee 都是 paymentFee 类型（不再按 memo 原文显示）", () => {
+  it("首付 Payment Fee 仍是 paymentFee 类型，Variation Payment Fee 是 variationPaymentFee（#3523），都不按 memo 原文显示", () => {
     const { rows } = jobLedgerRows(
       JOB,
       paidEntries(),
@@ -427,8 +427,10 @@ describe("jobLedgerRows：支付手续费（PAYMENT_FEE，#2995）", () => {
       "p-payfee",
       "p-topup-payfee",
     ]);
+    // 首付行维持原类型；Variation 行有自己的类型键（#3523）。
+    expect(payfeeRows[0]!.typeKey).toBe("paymentFee");
+    expect(payfeeRows[1]!.typeKey).toBe("variationPaymentFee");
     for (const row of payfeeRows) {
-      expect(row.typeKey).toBe("paymentFee");
       expect(row.rawMemo).toBeNull();
       expect(row.fromKind).toBe("requester");
     }
@@ -2482,7 +2484,10 @@ describe("ledgerAccountKind / jobLedgerTypeKey：映射表", () => {
       "variationServiceFee",
     );
     expect(jobLedgerTypeKey("Payment Fee")).toBe("paymentFee");
-    expect(jobLedgerTypeKey("Variation Payment Fee")).toBe("paymentFee");
+    // Variation 的支付手续费（#3523）走自己的类型键，和首付区分开。
+    expect(jobLedgerTypeKey("Variation Payment Fee")).toBe(
+      "variationPaymentFee",
+    );
     // Refund Payment Fee 也归统一的 refund（#3427），退的是哪一项由
     // refundOf（按来源账户）区分，不再走支付手续费类型。
     expect(jobLedgerTypeKey("Refund Payment Fee")).toBe("refund");

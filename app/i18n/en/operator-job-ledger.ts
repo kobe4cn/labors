@@ -17,6 +17,7 @@ export default {
   "operator.jobLedger.type.serviceFee": "Service Fee",
   "operator.jobLedger.type.variation": "Variation",
   "operator.jobLedger.type.variationServiceFee": "Variation Service Fee",
+  "operator.jobLedger.type.variationPaymentFee": "Variation Payment Fee",
   "operator.jobLedger.type.paymentFee": "Payment Fee",
   "operator.jobLedger.type.refund": "Refund",
   "operator.jobLedger.type.callOutFee": "Call-out Fee",
