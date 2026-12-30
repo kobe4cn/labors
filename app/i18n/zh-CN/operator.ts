@@ -264,6 +264,7 @@ const zhCN: Record<keyof typeof enOperator, string> = {
     "这些工人有待打款余额，但没有填写银行账户，不计入本次打款；补填后随下一次打款一起转出。",
   "operator.payouts.error.nothingToPay":
     "当前没有待打款余额，可能已有人完成了本次打款，请刷新查看最新批次。",
+  "operator.payouts.error.payoutChanged": "打款金额已变化，请重新确认",
   "operator.payouts.error.payoutFailed": "打款失败，请查看日志后重试。",
   // 批次抽屉（#376）：按 Worker 的实付金额，底部是三项合计（#1443，人决定
   // 方案 B）：「实付合计」只算登记为已转账的行，待转账与转账失败的行各
