@@ -221,6 +221,14 @@ export class InMemoryJobStore
   // 主键 (job_id, last_entry_id)，键 `${jobId}:${lastEntryId}`——
   // lastEntryId 是 claim 时仓库内取的该 Job 最后一条退款分录 id（#3432）。
   private readonly claimedRefundedNoticeKeys = new Set<string>();
+  // 发送失败的占位（#3433）：键同上，值是顺序号加键的两个组成部分——
+  // 顺序号对应 PG 按 failed_at 排序；重复标记保留第一次的 seq，与 PG
+  // 的 `failed_at is null` 条件更新一致。
+  private readonly failedRefundedNoticeSeq = new Map<
+    string,
+    { seq: number; jobId: string; lastEntryId: string }
+  >();
+  private refundedNoticeFailSeq = 0;
 
   async saveJob(job: NewJob): Promise<Job> {
     // 与 PG 的外键 jobs_category_id_categories_id_fk 对齐：categoryId
@@ -426,6 +434,46 @@ export class InMemoryJobStore
     }
     this.claimedRefundedNoticeKeys.add(key);
     return lastEntryId;
+  }
+
+  async markJobRefundedNoticeFailed(
+    jobId: string,
+    lastEntryId: string,
+  ): Promise<void> {
+    // 只有已占位且尚未标失败的才记 seq（对应 PG 的 `failed_at is null`
+    // 条件更新）；重复标记保留第一次的 seq，键不存在时什么都不写
+    const key = `${jobId}:${lastEntryId}`;
+    if (
+      this.claimedRefundedNoticeKeys.has(key) &&
+      !this.failedRefundedNoticeSeq.has(key)
+    ) {
+      this.failedRefundedNoticeSeq.set(key, {
+        seq: ++this.refundedNoticeFailSeq,
+        jobId,
+        lastEntryId,
+      });
+    }
+  }
+
+  async listFailedJobRefundedNotices(
+    limit: number,
+  ): Promise<{ jobId: string; lastEntryId: string }[]> {
+    // 按 seq 升序（对应 PG 的 order by failed_at, job_id, last_entry_id），
+    // 取前 limit 个；Map 值里同时存了 jobId / lastEntryId，不用拆键
+    return [...this.failedRefundedNoticeSeq.entries()]
+      .sort((a, b) => a[1].seq - b[1].seq)
+      .slice(0, limit)
+      .map(([, notice]) => ({ jobId: notice.jobId, lastEntryId: notice.lastEntryId }));
+  }
+
+  async reclaimJobRefundedNotice(
+    jobId: string,
+    lastEntryId: string,
+  ): Promise<boolean> {
+    // 清失败标记并返回是否占到（对应 PG 的条件 UPDATE … RETURNING）；
+    // claimed 集合里的键保留，claim 不会把重发中的占位再占一次
+    const key = `${jobId}:${lastEntryId}`;
+    return this.failedRefundedNoticeSeq.delete(key);
   }
 
   async listRegistrableRefundEntries(

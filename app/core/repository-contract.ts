@@ -11084,6 +11084,103 @@ export function repositoryContract(
         } satisfies NewLedgerEntry);
         expect(await repo.claimJobRefundedNotice(jobId)).toBeNull();
       });
+
+      // #3433：jobRefunded 通知占位的失败标记与原子重新占回（#3369 子议题
+      // 2）。存储层口径：failed_at 非空即发送失败、等待重发，reclaim 原子
+      // 清回 NULL（并发只有一个成功）；claim 只按键去重，失败与否不影响它，
+      // 重发走 reclaim 不走 claim。
+      describe("jobRefunded 通知占位的失败与重新占回（#3369）", () => {
+        it("mark 后 list 列出失败占位：按标记先后排序、受 limit 限制，重复标记不动顺序", async () => {
+          const jobA = await paidJob(1, "pi_fail_list_a");
+          const jobB = await paidJob(2, "pi_fail_list_b");
+          const entryA = await refundEntry(jobA);
+          const entryB = await refundEntry(jobB);
+          await recordRefunded(jobA, entryA.id, "pi_fail_list_a", "re_fail_a");
+          await recordRefunded(jobB, entryB.id, "pi_fail_list_b", "re_fail_b");
+          const keyA = await repo.claimJobRefundedNotice(jobA);
+          const keyB = await repo.claimJobRefundedNotice(jobB);
+          expect(keyA).toBe(entryA.id);
+          expect(keyB).toBe(entryB.id);
+
+          // 先标 B 后标 A：列表按标记失败的先后排。若重复标记把 B 的
+          // 失败时刻刷到第二次（无条件 set failed_at），B 会排到队尾，
+          // 这条会红
+          await repo.markJobRefundedNoticeFailed(jobB, keyB!);
+          await repo.markJobRefundedNoticeFailed(jobA, keyA!);
+          await repo.markJobRefundedNoticeFailed(jobB, keyB!);
+
+          expect(await repo.listFailedJobRefundedNotices(10)).toEqual([
+            { jobId: jobB, lastEntryId: keyB },
+            { jobId: jobA, lastEntryId: keyA },
+          ]);
+          // limit 取最先标失败的那几条，每轮限量重发（#3434）不受全量增长影响
+          expect(await repo.listFailedJobRefundedNotices(1)).toEqual([
+            { jobId: jobB, lastEntryId: keyB },
+          ]);
+          expect(await repo.listFailedJobRefundedNotices(0)).toEqual([]);
+        });
+
+        it("reclaim 清掉失败标记：true → 列表里不再有它 → 再调 false", async () => {
+          const jobId = await paidJob(1, "pi_fail_reclaim");
+          const entry = await refundEntry(jobId);
+          await recordRefunded(jobId, entry.id, "pi_fail_reclaim", "re_fail_rec");
+          const key = await repo.claimJobRefundedNotice(jobId);
+          expect(key).toBe(entry.id);
+
+          await repo.markJobRefundedNoticeFailed(jobId, key!);
+          expect(await repo.reclaimJobRefundedNotice(jobId, key!)).toBe(true);
+          expect(await repo.listFailedJobRefundedNotices(10)).toEqual([]);
+          // 重发成功后键仍在占位表里：claim 不会再占一次发第二条。若
+          // reclaim 顺手把占位键删了，这条会红
+          expect(await repo.claimJobRefundedNotice(jobId)).toBeNull();
+          // 已清回 NULL 的占位不能二次占回（避免同一次失败发两条）
+          expect(await repo.reclaimJobRefundedNotice(jobId, key!)).toBe(false);
+        });
+
+        it("没标失败的占位、不存在的键 reclaim 都返回 false，失败列表不进新项", async () => {
+          const jobId = await paidJob(2, "pi_fail_unmarked");
+          const entry = await refundEntry(jobId);
+          await recordRefunded(
+            jobId,
+            entry.id,
+            "pi_fail_unmarked",
+            "re_fail_unmark",
+          );
+          const key = await repo.claimJobRefundedNotice(jobId);
+          expect(key).toBe(entry.id);
+
+          // 已占位但没标失败：不能直接占回，重发只针对标过失败的
+          expect(await repo.reclaimJobRefundedNotice(jobId, key!)).toBe(false);
+          // 不存在的键：同样 false，什么都不写
+          expect(
+            await repo.reclaimJobRefundedNotice("job-fail-none", "entry-fail-none"),
+          ).toBe(false);
+          expect(await repo.listFailedJobRefundedNotices(10)).toEqual([]);
+        });
+
+        it("标记失败后 claim 不会重新占位成功：仍返回 null，重发走 reclaim", async () => {
+          const jobId = await paidJob(3, "pi_fail_claim_stays");
+          const entry = await refundEntry(jobId);
+          await recordRefunded(
+            jobId,
+            entry.id,
+            "pi_fail_claim_stays",
+            "re_fail_stays",
+          );
+          const key = await repo.claimJobRefundedNotice(jobId);
+          expect(key).toBe(entry.id);
+
+          await repo.markJobRefundedNoticeFailed(jobId, key!);
+          // 失败标记不把键从占位表里拿掉：claim 的去重仍拦住，不会发出
+          // 第二条；去掉「键在表里就不占」的去重（或 claim 顺手清失败
+          // 标记）这条会红
+          expect(await repo.claimJobRefundedNotice(jobId)).toBeNull();
+          // 失败占位还在列表里，供 #3434 的派发规则取走重发
+          expect(await repo.listFailedJobRefundedNotices(10)).toEqual([
+            { jobId, lastEntryId: key },
+          ]);
+        });
+      });
     });
 
     // #2343：Top-up 拆分路径（gateway_refund_parts）的作废与可作废退款

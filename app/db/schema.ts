@@ -1442,14 +1442,21 @@ export const gatewayRefundParts = pgTable("gateway_refund_parts", {
  * 切成几轮处理都相同，只能占到一次；Job 后来又产生新的退款（先降价退
  * 一部分、再取消退剩余）会有新分录、新键，能再发一条。还有待派发分录
  * 时不写这张表（claim 里一并判断），跨批的第一轮自然不发。job_id /
- * last_entry_id 不加外键，与 gateway_refunds 同口径；只写不删，重复
- * claim 的 ON CONFLICT DO NOTHING 不改已有行。
+ * last_entry_id 不加外键，与 gateway_refunds 同口径；只写不删，发送
+ * 失败时置 failed_at、重新占回时清空，不删行，重复 claim 的
+ * ON CONFLICT DO NOTHING 不改已有行。
  */
 export const jobRefundedNotices = pgTable("job_refunded_notices", {
   jobId: text("job_id").notNull(),
   /** claim 那一轮该 Job 最后一条退款分录的 id。 */
   lastEntryId: text("last_entry_id").notNull(),
   createdAt: at("created_at"),
+  /**
+   * 发送失败时刻（#3433）：非空即这条占位的通知发送失败、等待重发，
+   * 重新占回时清空。NULL 是已占位（正在发或已发出），已有的行都是
+   * NULL，视为已发，不回填。
+   */
+  failedAt: timestamp("failed_at", { withTimezone: true }),
 }, (table) => [
   primaryKey({ columns: [table.jobId, table.lastEntryId] }),
 ]);
