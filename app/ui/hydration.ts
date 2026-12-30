@@ -21,6 +21,9 @@ export function markHydrated(root: HTMLElement): void {
  * 不能去旧 DOM 翻同名控件。控件找不到或值为空时也回落——state 与 SSR
  * 渲染的空值一致，水合不会改动用户看到的内容。必须在 useState 惰性初始化
  * 里调用：effect 跑的时候 React 已完成水合提交，DOM 已被改回 prop，晚了。
+ * 读回的值不能直接当受控 state 的初值：首次渲染与 SSR 输出不一致会触发
+ * hydration mismatch、整棵重建，水合前填的其他非受控字段跟着丢；先存起来，
+ * 水合后在 layout effect 里再写进 state（见 requester.jobs.new）。
  */
 export function preHydrationValue(
   form: ParentNode | null,

@@ -115,9 +115,19 @@ test("慢水合：水合前选的 Category 和价格保留，服务费按所选 
 // 慢水合连带清空其他已填字段（#3507 浏览器验收发现）：水合前改了 Category
 // 或价格后，惰性初始化读回的 state 与 SSR 输出不一致（汇总卡、Category
 // 说明区渲染不同），React 报 hydration mismatch 并在客户端整棵重建，
-// 水合前在 Job title 等非受控字段里输入的内容随之丢失。修好后去掉 fixme。
-test.fixme("慢水合：水合前改了 Category 和价格，同时填的 Job title 水合后仍在（#3507）", async () => {
+// 水合前在 Job title 等非受控字段里输入的内容随之丢失。现在首次渲染沿用
+// SSR 值、layout effect 里再把读回的值写进 state，水合不再 mismatch；
+// 顺带断言控制台没有 hydration 报错。
+test("慢水合：水合前改了 Category 和价格，同时填的 Job title 水合后仍在（#3507）", async () => {
   const slow = await context.newPage();
+  const hydrationErrors: string[] = [];
+  const recordHydrationError = (text: string) => {
+    if (/hydrat/i.test(text)) hydrationErrors.push(text);
+  };
+  slow.on("console", (msg) => {
+    if (msg.type() === "error") recordHydrationError(msg.text());
+  });
+  slow.on("pageerror", (err) => recordHydrationError(err.message));
   await slow.route("**/assets/**/*.js", async (route) => {
     await new Promise((resolve) => setTimeout(resolve, JS_DELAY_MS));
     await route.continue();
@@ -139,5 +149,6 @@ test.fixme("慢水合：水合前改了 Category 和价格，同时填的 Job ti
   await expect(slow.locator('input[name="title"]')).toHaveValue(
     "Pre-hydration title",
   );
+  expect(hydrationErrors).toEqual([]);
   await slow.close();
 });
