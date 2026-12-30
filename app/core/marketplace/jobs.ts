@@ -2646,7 +2646,7 @@ export function createJobCommands(ctx: MarketplaceContext): JobCommands {
         }
         return;
       }
-      // 其他原因（被拒、网关出错）和不带 reason 的 webhook / 对账路径：
+      // 其他原因（被拒、取消、网关出错，含 webhook / 对账写的原因码）：
       // kind 不变，收件人按 paymentRecipientsFor——经办 Member 照收，
       // 企业单该组织的全部管理员也各收一条（#3428）；requires_action
       // 分支不在这里，管理员收的是 paymentVerificationRequired。
