@@ -124,6 +124,41 @@ describe("TranslatedText", () => {
     );
   });
 
+  // originalClassName（#3581）：调用方要视觉上分开展开的原文时整串传入
+  //（Tailwind 只认字面量类名），译文与收起态输出不动。
+  it("传 originalClassName：展开区里的原文 <p> 用传入的类名，译文 <p> 不受影响", () => {
+    const html = renderToStaticMarkup(
+      <TranslatedText
+        lang="en"
+        original={"第一行\n第二行"}
+        translated={"Line one\nLine two"}
+        originalClassName="mt-1 whitespace-pre-line border-l-2 border-current/30 pl-3 text-muted-foreground"
+      />,
+    );
+
+    expect(html).toContain(
+      '<p class="mt-1 whitespace-pre-line border-l-2 border-current/30 pl-3 text-muted-foreground">第一行\n第二行</p>',
+    );
+    expect(html).toContain(
+      '<p class="whitespace-pre-line">Line one\nLine two</p>',
+    );
+  });
+
+  it("不传 originalClassName：展开区里的原文 <p> 仍是默认的 mt-1 whitespace-pre-line", () => {
+    const html = renderToStaticMarkup(
+      <TranslatedText
+        lang="en"
+        original={"第一行\n第二行"}
+        translated={"Line one\nLine two"}
+      />,
+    );
+
+    expect(html).toContain(
+      '<p class="mt-1 whitespace-pre-line">第一行\n第二行</p>',
+    );
+    expect(html).not.toContain("border-l-2");
+  });
+
   it("zh-CN：标记与 summary 用中文字典文案", () => {
     const html = renderToStaticMarkup(
       <TranslatedText lang="zh-CN" original="Hello" translated="你好" />,
