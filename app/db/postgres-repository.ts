@@ -10,6 +10,7 @@ import { TIERS, validateTierRules } from "../core/tier";
 import { GrabRejectedError } from "../core/marketplace/assignments";
 import { JobPriceChangedError } from "../core/marketplace/job-price-changed";
 import { isPlausibleId, isPlausibleUserId, isValidOrgId } from "../core/ids";
+import { isValidPhotoRef } from "../photos/photo-ref";
 import {
   activeBanFromEvents,
   type ActiveBan,
@@ -1484,7 +1485,14 @@ export class PostgresRepository implements Repository {
     // 读全在同一个 REPEATABLE READ 快照里——候选与本页完整行一定对得上，
     // 不丢单，也不需要补取。事务占着一条连接直到 pick 结束，pick 必须
     // 是同步纯计算（见 ports/job.ts）。
-    return this.db.transaction(
+    //
+    // 刻意走 baseDb（#3365，#3551 review）：this.db 在环境事务里会换成
+    // 外层 tx，这里的 transaction 退化成 savepoint——REPEATABLE READ 和
+    // READ ONLY 都不会生效，快照语义就没了。抢单列表是读路径，正常不
+    // 在 runAudited 里调，但端口自己保证独立：无论从哪条路进来，这里
+    // 永远开一个新的顶层只读事务（行为有 postgres-repository.test.ts
+    // 的「环境事务里的未提交行不可见」用例锁住）。
+    return this.baseDb.transaction(
       async (tx) => {
         // 窄列候选（#3360）：只取可见性 / Credential / Block / 排序 /
         // 距离 / 有空过滤要读的列。工种走 category_snapshot->>'categoryId'，
@@ -3116,6 +3124,35 @@ export class PostgresRepository implements Repository {
       .from(schema.assignments)
       .orderBy(schema.assignments.seq);
     return rows.map(assignmentFromRow);
+  }
+
+  async findAssignmentByPhotoRef(
+    ref: string,
+  ): Promise<Assignment | undefined> {
+    // ref 形状不合法不查库（#3543）：与调用方（photos 路由）同一份
+    // isValidPhotoRef 守卫，端口再挡一道。
+    if (!isValidPhotoRef(ref)) return undefined;
+    // 一条查询匹配五处引用（#3543，推翻 #236 的代拍板「不加端口、
+    // 全表扫描就够」）：Check-in 照片两列、evidence.photoRefs（jsonb
+    // 整体包含，键名与 evidenceToJson 的一致）、打回记录的 photoRefs /
+    // evidencePhotoRefs（rejections jsonb 数组的元素级包含，旧数据缺
+    // evidencePhotoRefs 键时包含判定为假，同调用方原 ?. 语义）。多条
+    // 命中 ORDER BY seq LIMIT 1，与调用方原来的 .find（写入顺序）一致。
+    const rows = await this.db
+      .select()
+      .from(schema.assignments)
+      .where(
+        or(
+          eq(schema.assignments.beforePhotoRef, ref),
+          sql`${ref}::text = ANY(${schema.assignments.beforePhotoRefs})`,
+          sql`${schema.assignments.evidence} @> jsonb_build_object('photoRefs', jsonb_build_array(${ref}::text))`,
+          sql`${schema.assignments.rejections} @> jsonb_build_array(jsonb_build_object('photoRefs', jsonb_build_array(${ref}::text)))`,
+          sql`${schema.assignments.rejections} @> jsonb_build_array(jsonb_build_object('evidencePhotoRefs', jsonb_build_array(${ref}::text)))`,
+        ),
+      )
+      .orderBy(schema.assignments.seq)
+      .limit(1);
+    return rows[0] === undefined ? undefined : assignmentFromRow(rows[0]);
   }
 
   async listAssignmentsForWorker(workerId: string) {

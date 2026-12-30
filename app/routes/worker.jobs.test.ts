@@ -23,6 +23,7 @@ import { haversineKm } from "../core/geo";
 import { lookupSuburb } from "../core/nz-suburbs";
 import { DEFAULT_TIER_RULES } from "../core/tier";
 import { sortOpenJobs } from "../worker/open-job-sort";
+import { jobFitsWorkerSchedule } from "../worker/available-jobs";
 import { InMemoryIdentityVerificationStore } from "../core/identity-verification";
 import { formatDateTime } from "../i18n/datetime";
 import { countingProxy } from "../test/counting-proxy";
@@ -1120,6 +1121,360 @@ describe("/worker/jobs loader：分页（#3089，STR-017 2/2）", () => {
   });
 });
 
+// #3365：分页入口改走 browseOpenJobs 只读快照（#3360）后，kobe4cn 在
+// 议题里点名的三条测试——分页结果与现有全量路径（listOpenJobsWith
+// RequesterRating → sortOpenJobs → slice）完全一致（同一组夹具、对照
+// 断言，含排序稳定）；翻页不重不漏（两页之间有单被抢走、有新单发布）；
+// 地域判定仍在应用层做（#3299 口径，快照查询不做地理过滤）。
+describe("/worker/jobs loader：分页快照与全量路径对照（#3365）", () => {
+  const PRIORITY_UNTIL = new Date("2027-01-10T09:00:00.000Z");
+
+  /**
+   * 对照夹具。普通单 slot 0..35（requester-1/2 交替、默认 Mt Wellington
+   * 地址）：slot 30 改 Ōtāhuhu（<1 km）、slot 31 改 Pukekohe（约 29 km），
+   * 让 ?sort=distance 的次序与 start 不同；slot 32/33 共用同一时间窗
+   *（start 并列——排序要稳定，并列单的相对次序两边必须一致）；slot 34
+   * 是送货单（行带 pickupToDropoffKm）；slot 35 正处 Priority Window
+   *（夹具钟 08:00Z、favorite 专属期 07:00Z 已过、priority 到 09:00Z，
+   * worker-1 是 newcomer → waiting，行带 opensAt）。边界单的开始时间
+   * 都在全部普通单之后，一旦被错放会挤进第 1/2 页：
+   * - slot 40 Warkworth（约 60 km，半径 50 km 外，可见性按不存在处理）；
+   * - slot 41 requester-3（临时造的用户）的单被 Block；
+   * - slot 42 要求 plumber Credential，worker-1 没有有效的（只有一张
+   *   已过期的 plumber），Credential 过滤按不存在处理。
+   * 两套路径都必须把这些边界单当不存在。另有 slot 43 要求 electrician，
+   * worker-1 持有有效的 electrician——锁「有效集合」这一侧，它可见、
+   * 排在最后：可见 37 张，pageSize 30 时第 1 页 30 张、第 2 页 7 张。
+   */
+  async function seedComparisonFixture(): Promise<Job[]> {
+    const repo = workerRouteState.repo!;
+    const jobs: Job[] = [];
+    for (let slot = 0; slot < 36; slot++) {
+      if (slot === 34) {
+        // 送货单（样例字段照 #689 用例）：profile 有全部预设 Category，
+        // delivery 单对 worker-1 可见。
+        jobs.push(
+          await seedOpenJob(repo, snapshotOfPreset("delivery"), {
+            slot,
+            delivery: {
+              dropoff: {
+                street: "128 Ponsonby Road",
+                suburb: "Ponsonby",
+                city: "Auckland",
+                postcode: "1011",
+              },
+              pickupReference: "PM-48213",
+              cargoSize: "12 lengths of 4.8 m timber",
+              cargoWeightKg: 180,
+            },
+          }),
+        );
+        continue;
+      }
+      jobs.push(
+        await seedOpenJob(repo, undefined, {
+          slot,
+          requesterId: slot % 2 === 0 ? "requester-1" : "requester-2",
+        }),
+      );
+    }
+    await repo.updateJob({ ...jobs[30], addressSuburb: "Ōtāhuhu" });
+    await repo.updateJob({ ...jobs[31], addressSuburb: "Pukekohe" });
+    // slot 33 改成与 slot 32 同一窗（start 并列）。
+    await repo.updateJob({ ...jobs[33], timeWindow: jobs[32].timeWindow });
+    await repo.saveJobOpenPhase(jobs[35].id, {
+      favoriteUntil: new Date("2027-01-10T07:00:00.000Z"),
+      priorityUntil: new Date(PRIORITY_UNTIL),
+    });
+    const far = await seedOpenJob(repo, undefined, { slot: 40 });
+    await repo.updateJob({ ...far, addressSuburb: "Warkworth" });
+    await repo.createUser({
+      id: "requester-3",
+      phone: "+64210000005",
+      role: "requester",
+    });
+    const blocked = await seedOpenJob(repo, undefined, {
+      slot: 41,
+      requesterId: "requester-3",
+    });
+    await repo.setRequesterMark("requester-3", "worker-1", "block");
+    // Credential 边界（#3365 review）：分页路径在快照事务里重新实现了
+    // Credential 过滤，单独锁住。worker-1 的 plumber 已过期（不在有效
+    // 集合里）、electrician 有效（到期日在夹具钟 2027-01-10 之后）。
+    await repo.createWorkerCredential({
+      id: "wc-3365-plumber",
+      workerId: "worker-1",
+      typeId: "plumber",
+      licenceNumber: "PL-3365",
+      photoRef: "photo/wc-3365-plumber",
+      status: "verified",
+      expiresAt: new Date("2027-01-01T00:00:00.000Z"),
+      reviewedBy: "operator-1",
+      reviewedAt: new Date("2026-06-01T00:00:00.000Z"),
+      submittedAt: new Date("2026-06-01T00:00:00.000Z"),
+    });
+    await repo.createWorkerCredential({
+      id: "wc-3365-electrician",
+      workerId: "worker-1",
+      typeId: "electrician",
+      licenceNumber: "EW-3365",
+      photoRef: "photo/wc-3365-electrician",
+      status: "verified",
+      expiresAt: new Date("2027-06-01T00:00:00.000Z"),
+      reviewedBy: "operator-1",
+      reviewedAt: new Date("2026-06-01T00:00:00.000Z"),
+      submittedAt: new Date("2026-06-01T00:00:00.000Z"),
+    });
+    const lacking = await seedOpenJob(repo, undefined, { slot: 42 });
+    await repo.updateJob({ ...lacking, requiredCredentials: ["plumber"] });
+    const credentialed = await seedOpenJob(repo, undefined, { slot: 43 });
+    await repo.updateJob({
+      ...credentialed,
+      requiredCredentials: ["electrician"],
+    });
+    return [...jobs, far, blocked, lacking, credentialed];
+  }
+
+  /**
+   * 直连命令层（对照断言两条路径走同一 commandsFor、同一 fake 仓库、
+   * 同一时刻）：loader 的粘合（parsePage / 序列化）已有专门用例，这里
+   * 逐行深比对必须在序列化之前做。
+   */
+  async function commandsOf() {
+    const { getServerMarketplace } = await import("../core/marketplace.server");
+    const { commandsFor } = await import("../auth/commands");
+    const user = await workerRouteState.repo!.getUser("worker-1");
+    if (user === undefined) throw new Error("夹具里没有 worker-1");
+    return commandsFor(user, getServerMarketplace());
+  }
+
+  /** 造 count 张可见单（slot 0..count-1，开始时间按 slot 递增）。 */
+  async function seedJobs(count: number): Promise<Job[]> {
+    const jobs: Job[] = [];
+    for (let slot = 0; slot < count; slot++) {
+      jobs.push(await seedOpenJob(workerRouteState.repo!, undefined, { slot }));
+    }
+    return jobs;
+  }
+
+  it("对照断言：默认 / ?sort=distance / ?available=1 三个视图逐页深比对，两条路径逐行一致", async () => {
+    await loadJobs();
+    await seedWorkerRouteUsers(workerRouteState.repo!);
+    const jobs = await seedComparisonFixture();
+    const commands = await commandsOf();
+    const full = await commands.listOpenJobsWithRequesterRating();
+
+    // 夹具自检：37 张可见（Warkworth、被 Block、缺有效 plumber 的三张
+    // 按不存在处理；持有效 electrician 的 slot 43 可见、排最后），默认
+    // 序就是 slot 序——slot 32/33 并列保持种入次序（排序稳定）。
+    const [, , lacking, credentialed] = jobs.slice(36);
+    expect(full.map((row) => row.job.id)).toEqual([
+      ...jobs.slice(0, 36).map((job) => job.id),
+      credentialed.id,
+    ]);
+    expect(full.map((row) => row.job.id)).not.toContain(lacking.id);
+    // 行键两路径同形：waiting 行带 opensAt（同一 Date），送货单行带
+    // pickupToDropoffKm——下面的逐页 toEqual 已含，这里先点名。
+    const waitingRow = full.find((row) => row.job.id === jobs[35].id);
+    expect(waitingRow?.opensAt).toEqual(PRIORITY_UNTIL);
+    const deliveryRow = full.find((row) => row.job.id === jobs[34].id);
+    expect(typeof deliveryRow?.pickupToDropoffKm).toBe("number");
+
+    // 「只看我有空的」入参照 loader 的取法：可工作时间周二 08:00–17:00
+    //（本地，NZDT +13；slot 的默认窗从本地周二 09:00 起）→ 只有
+    // slot 0/1/2（本地周二 9–11 / 12–14 / 15–17，含 17:00 整收尾）在
+    // 时段内；没有进行中单，busy 恒为空。
+    await workerRouteState.repo!.saveWorkerAvailability({
+      workerId: "worker-1",
+      weekly: [{ day: 2, start: "08:00", end: "17:00" }],
+      unavailableDates: [],
+    });
+    const [availability, busy] = await Promise.all([
+      workerRouteState.repo!.getWorkerAvailability("worker-1"),
+      workerRouteState.repo!.listInProgressAssignmentWindows("worker-1"),
+    ]);
+    const availableFilter = (job: Pick<Job, "timeWindow">) =>
+      jobFitsWorkerSchedule(
+        job.timeWindow,
+        availability,
+        busy.map((window) => window.timeWindow),
+      );
+
+    // 每个视图：全量路径推导（过滤 → sortOpenJobs → 切页），再逐页与
+    // 分页命令深比对（含越界页压界）。
+    const views = [
+      { label: "默认", sort: "start" as const, filter: undefined },
+      { label: "?sort=distance", sort: "distance" as const, filter: undefined },
+      { label: "?available=1", sort: "start" as const, filter: availableFilter },
+    ];
+    for (const view of views) {
+      const expected = sortOpenJobs(
+        full.filter((row) => !view.filter || view.filter(row.job)),
+        view.sort,
+      );
+      const pages = Math.ceil(expected.length / 30);
+      for (let page = 1; page <= pages; page++) {
+        const result = await commands.listOpenJobsPageWithRequesterRating({
+          sort: view.sort,
+          page,
+          pageSize: 30,
+          filter: view.filter,
+        });
+        expect([view.label, page, result.total]).toEqual([
+          view.label,
+          page,
+          expected.length,
+        ]);
+        expect(result.rows).toEqual(expected.slice((page - 1) * 30, page * 30));
+        // Credential 边界点名：缺有效 Credential 的单不进任何一页（上面
+        // total 已锁它不计入）。
+        expect(result.rows.map((row) => row.job.id)).not.toContain(
+          lacking.id,
+        );
+      }
+      // ?page=999 压回最后一页，行也是最后一页的行。
+      const overflow = await commands.listOpenJobsPageWithRequesterRating({
+        sort: view.sort,
+        page: 999,
+        pageSize: 30,
+        filter: view.filter,
+      });
+      expect(overflow.page).toBe(pages);
+      expect(overflow.rows).toEqual(expected.slice((pages - 1) * 30));
+    }
+    // 有效集合一侧：持有效 electrician 的 slot 43 在默认视图第 2 页末尾。
+    const secondPage = await commands.listOpenJobsPageWithRequesterRating({
+      sort: "start",
+      page: 2,
+      pageSize: 30,
+    });
+    expect(secondPage.total).toBe(37);
+    expect(secondPage.rows.at(-1)?.job.id).toBe(credentialed.id);
+
+    // 距离序自检：Ōtāhuhu（<1 km）最先；Mt Wellington 群（约 3.5 km）
+    // 在 Pukekohe（约 29 km）之前。并列 km 的按开始时间（slot 序），
+    // slot 32/33 的并列对两侧路径次序一致——上面的逐页 toEqual 已锁，
+    // 这里显式点名（kobe4cn：排序稳定）。
+    const distanceIds = sortOpenJobs(full, "distance").map(
+      (row) => row.job.id,
+    );
+    expect(distanceIds[0]).toBe(jobs[30].id);
+    expect(distanceIds.indexOf(jobs[31].id)).toBeGreaterThan(
+      distanceIds.indexOf(jobs[29].id),
+    );
+    const tieAt = distanceIds.indexOf(jobs[32].id);
+    expect(distanceIds.slice(tieAt, tieAt + 2)).toEqual([
+      jobs[32].id,
+      jobs[33].id,
+    ]);
+  });
+
+  it("翻页不重不漏：两页之间有单被抢走、有新单发布，重走全部页 id 无重复、被抢的不出现、幸存单相对次序不变", async () => {
+    const { loader, commitLogin } = await loadJobs();
+    await seedWorkerRouteUsers(workerRouteState.repo!);
+    const jobs = await seedJobs(70);
+    const cookie = await commitLogin(new Request("http://x/"), "worker-1");
+
+    // 基线：把 3 页全走完（70 = 30 + 30 + 10）。
+    const walk = async () => {
+      const ids: string[] = [];
+      let total = -1;
+      for (let page = 1; page <= 20; page++) {
+        const result = (await loader(
+          jobsLoaderArgs({ Cookie: cookie }, `?page=${page}`),
+        )) as {
+          rows: Array<{ id: string }>;
+          total: number;
+          page: number;
+        };
+        ids.push(...result.rows.map((row) => row.id));
+        total = result.total;
+        expect(result.page).toBe(page);
+        if (result.rows.length < 30) break;
+      }
+      return { ids, total };
+    };
+    const baseline = await walk();
+    expect(baseline.ids).toHaveLength(70);
+    expect(new Set(baseline.ids).size).toBe(70);
+
+    // 翻页之间数据变动：jobs[5] 被 worker-2 抢走（仓库层 claim，与
+    // seedClaimedAssignment 同一端口）；另发一张新单（slot 70，开始
+    // 时间在全部单之后 → 排最后）。
+    await workerRouteState.repo!.claimJob(
+      jobs[5].id,
+      "worker-2",
+      new Date("2027-01-10T09:00:00Z"),
+    );
+    const fresh = await seedOpenJob(workerRouteState.repo!, undefined, {
+      slot: 70,
+    });
+
+    const after = await walk();
+    // 不重不漏：id 无重复、total 70（69 张幸存 + 1 张新单）、被抢的
+    // 不出现、幸存单相对次序保持、新单恰好出现一次且排最后。
+    expect(after.total).toBe(70);
+    expect(new Set(after.ids).size).toBe(70);
+    expect(after.ids).not.toContain(jobs[5].id);
+    expect(after.ids).toEqual([
+      ...baseline.ids.filter((id) => id !== jobs[5].id),
+      fresh.id,
+    ]);
+    // 与全量路径同一时刻的推导一致（同一批单、同一排序）。
+    const commands = await commandsOf();
+    const full = await commands.listOpenJobsWithRequesterRating();
+    expect(after.ids).toEqual(full.map((row) => row.job.id));
+  });
+
+  it("地域判定仍在应用层（#3299 口径）：半径外的 Warkworth 不进任何一页也不进 total，距离由应用层算出、?sort=distance 按它排", async () => {
+    const { loader, commitLogin } = await loadJobs();
+    await seedWorkerRouteUsers(workerRouteState.repo!);
+    const repo = workerRouteState.repo!;
+    const near = await seedOpenJob(repo, undefined, { slot: 0 });
+    await repo.updateJob({ ...near, addressSuburb: "Manurewa" }); // 约 10 km
+    const home = await seedOpenJob(repo, undefined, { slot: 1 });
+    await repo.updateJob({ ...home, addressSuburb: "Ōtāhuhu" }); // <1 km
+    const far = await seedOpenJob(repo, undefined, { slot: 2 });
+    await repo.updateJob({ ...far, addressSuburb: "Warkworth" }); // 约 60 km
+    const plain = await seedOpenJob(repo, undefined, { slot: 3 }); // Mt Wellington（约 3.5 km）
+    const cookie = await commitLogin(new Request("http://x/"), "worker-1");
+
+    const first = (await loader(
+      jobsLoaderArgs({ Cookie: cookie }),
+    )) as {
+      rows: Array<{ id: string; distanceKm: number | null }>;
+      total: number;
+    };
+    // 半径外按不存在：total 与页里都没有 Warkworth（可见性在应用层判，
+    // 不在快照查询里）。
+    expect(first.total).toBe(3);
+    expect(first.rows.map((row) => row.id)).not.toContain(far.id);
+    // 半径内的行带应用层算的距离（服务端取整后的展示值）；坐标不下发。
+    const nearRow = first.rows.find((row) => row.id === near.id);
+    expect(typeof nearRow?.distanceKm).toBe("number");
+    expect(JSON.stringify(first.rows)).not.toContain("addressLat");
+
+    // ?sort=distance 按这个应用层距离排：home（<1 km）最先（开始比
+    // plain / near 晚也靠前），然后是 Mt Wellington（约 3.5 km）、
+    // Manurewa（约 10 km）；半径外的 Warkworth 不参与。
+    const byDistance = (await loader(
+      jobsLoaderArgs({ Cookie: cookie }, "?sort=distance"),
+    )) as { rows: Array<{ id: string }> };
+    expect(byDistance.rows.map((row) => row.id)).toEqual([
+      home.id,
+      plain.id,
+      near.id,
+    ]);
+    // 全量路径同一口径：同样没有 Warkworth、距离序与分页路径一致。
+    const commands = await commandsOf();
+    const full = await commands.listOpenJobsWithRequesterRating();
+    expect(full.map((row) => row.job.id)).not.toContain(far.id);
+    expect(byDistance.rows.map((row) => row.id)).toEqual(
+      sortOpenJobs(full, "distance").map((row) => row.job.id),
+    );
+  });
+});
+
 describe("/worker/jobs loader：只看我有空的（#3116，Availability 7/10）", () => {
   // 夹具时钟 2027-01-10T08:00Z（NZ 周日 21:00，NZDT +13）。「下周一」=
   // 本地 2027-01-11（09:00 本地 = 2027-01-10T20:00Z），「下下周一」=
@@ -1290,11 +1645,20 @@ describe("/worker/jobs loader：只看我有空的（#3116，Availability 7/10�
     const withFive = { ...repoCounted.calls };
 
     expect(withOne).toEqual(withFive);
-    // 明确锁定关键三项：availability、进行中时间窗各查一次（不随开放单
-    // 数增长），分页命令一次。
+    // 明确锁定 #3365 的调用组合：availability、进行中时间窗各查一次（不
+    // 随开放单数增长）；分页命令走只读快照端口（#3360），候选、资料、
+    // Credential、标记、阶段准备、本页评分各 1 次，不再整表读 open 单
+    //（listOpenJobs 绝迹）。这批单不带阶段记录，不触发按需的 Tier 查询。
     expect(withFive.getWorkerAvailability).toBe(1);
     expect(withFive.listInProgressAssignmentWindows).toBe(1);
-    expect(withFive.listOpenJobs).toBe(1);
+    expect(withFive.browseOpenJobs).toBe(1);
+    // 命令预取 1 次 + 路由的资料完整度提示（#1535）1 次 = 2，仍是常数。
+    expect(withFive.getWorkerProfile).toBe(2);
+    expect(withFive.listWorkerCredentials).toBe(1);
+    expect(withFive.listRequesterMarksForWorker).toBe(1);
+    expect(withFive.listActiveOpenJobPhases).toBe(1);
+    expect(withFive.ratingSummariesFor).toBe(1);
+    expect(Object.hasOwn(withFive, "listOpenJobs")).toBe(false);
   });
 
   it("未设置可工作时间：?available=1 只去掉与进行中单重叠的单，并返回 noSchedule；不带参数不过滤、noSchedule false", async () => {
@@ -1769,15 +2133,22 @@ describe("/worker/jobs loader：开放阶段（#744）", () => {
 
     // 整份调用表相同：不随开放单数（1 → 5）与总单数（干扰单）增长。
     expect(withOne).toEqual(withFive);
-    // 明确锁定关键三项（open 单数、批量阶段查询、逐张查询）。
-    expect(withFive.listOpenJobs).toBe(1);
+    // 明确锁定 #3365 的调用组合：候选走只读快照端口（#3360）1 次，不再
+    // 整表 listOpenJobs；阶段整批 1 次（只读仍生效的，逐张查询绝迹）；
+    // 处于 Priority Window 时 Tier 整批按需算一次（3 次查询：规则、
+    // 统计、Credential——后者与有效 Credential 预取共用同一端口）。
+    expect(withFive.browseOpenJobs).toBe(1);
+    expect(Object.hasOwn(withFive, "listOpenJobs")).toBe(false);
     expect(withFive.listActiveOpenJobPhases).toBe(1);
+    expect(withFive.listTierRules).toBe(1);
+    expect(withFive.workerTierStats).toBe(1);
+    expect(withFive.listWorkerCredentials).toBe(2);
     expect(Object.hasOwn(withFive, "listJobOpenPhases")).toBe(false);
     expect(Object.hasOwn(withFive, "getJobOpenPhase")).toBe(false);
     expect(more).toHaveLength(4);
   });
 
-  it("被 Block 的单不查阶段：部分被 Block 时仍只发一次仍生效阶段查询、listJobOpenPhases 不再调，全被 Block 时不发阶段查询（#2474 保持先 Block 再阶段，#3299 起走 listActiveOpenJobPhases）", async () => {
+  it("被 Block 的单不逐张查阶段：部分被 Block 时仍只发一次仍生效阶段查询、listJobOpenPhases 不再调；全被 Block 时阶段准备仍 1 次（#3365 起无条件做），先 Block 再阶段的过滤顺序不变", async () => {
     const { loader, commitLogin } = await loadJobs();
     await seedWorkerRouteUsers(workerRouteState.repo!);
     // requester-1 的两张（会被 Block）+ requester-2 的一张（不被 Block，
@@ -1826,10 +2197,15 @@ describe("/worker/jobs loader：开放阶段（#744）", () => {
       jobsLoaderArgs({ Cookie: cookie }),
     )) as { rows: Array<Record<string, unknown>> };
     expect(empty.rows).toHaveLength(0);
-    expect(repoCounted.calls.listActiveOpenJobPhases).toBeUndefined();
+    // #3365 起阶段准备（#3361）在事务前无条件做（候选拿不到前无从判断
+    // 一张都没剩），全被 Block 也是 1 次、不再省掉；Block 过滤在同步
+    // pick 里做（先可见性、Credential，再 Block，再阶段）。
+    expect(repoCounted.calls.listActiveOpenJobPhases).toBe(1);
     // 标记一次查出（#3355）：全被 Block 也只查 1 次，不再按 Requester 逐查。
     expect(repoCounted.calls.listRequesterMarksForWorker).toBe(1);
-    expect(repoCounted.calls.listOpenJobs).toBe(1);
+    // 候选走只读快照端口（#3360），不再整表读 open 单。
+    expect(repoCounted.calls.browseOpenJobs).toBe(1);
+    expect(repoCounted.calls.listOpenJobs).toBeUndefined();
   });
 
   // #3355（#3299）：标记整批查一次，loader 查库次数不随 Requester 数
@@ -2097,13 +2473,13 @@ describe("/worker/jobs loader：Ban 提示（#2010）", () => {
   /** 有到期日的 Ban：恰好推到到期时刻算已到期（≤ now）。 */
   const EXPIRES_AT = new Date(NOW.getTime() + 7 * DAY_MS);
 
-  async function seedBan(expiresAt: Date | null) {
+  async function seedBan(expiresAt: Date | null, reason: string = REASON) {
     const repo = workerRouteState.repo!;
     await seedWorkerRouteUsers(repo);
     const ok = await repo.banWorker({
       workerId: "worker-1",
       operatorId: "operator-1",
-      reason: REASON,
+      reason,
       expiresAt,
       at: NOW,
     });
@@ -2188,6 +2564,95 @@ describe("/worker/jobs loader：Ban 提示（#2010）", () => {
       jobsLoaderArgs({ Cookie: cookie }),
     )) as { ban: unknown };
     expect(result.ban).toBeNull();
+  });
+
+  // #3534：理由并进标题的同一批翻译——整页仍只查 1 次缓存（#2476 的
+  // 口径不变），译文按输入下标对齐：前 n 位回填各行标题，第 n 位是
+  // 理由译文（ban 为 null 时末位是标题，所以按下标取，不用 .at(-1)）。
+  it("中文理由、en 阅读者，另有需翻译的标题：理由译文落在 ban.translatedReason，标题译文落对行，getManyCalls 为 1", async () => {
+    const translator = new RecordingTranslator();
+    workerRouteState.translation.translator = translator;
+    const reason = "多次接单后无故缺席";
+    const { loader, commitLogin } = await loadJobs();
+    await seedBan(EXPIRES_AT, reason);
+    await seedOpenJob(workerRouteState.repo!, undefined, {
+      content: { title: "花园修剪", text: "修剪草坪", lang: "zh-CN" },
+    });
+    const cookie = await commitLogin(new Request("http://x/"), "worker-1");
+
+    const result = (await loader(
+      jobsLoaderArgs({ Cookie: cookie }),
+    )) as {
+      rows: Array<{ title: string; translatedTitle?: string }>;
+      ban: {
+        reason: string;
+        expiresAt: string | null;
+        translatedReason?: string;
+      } | null;
+    };
+
+    // 标题与理由各缺一个键的译文，逐条串行调 Translator；译文各落各位。
+    expect(result.rows[0].translatedTitle).toBe("[en] 花园修剪");
+    expect(result.ban).toEqual({
+      reason,
+      expiresAt: EXPIRES_AT.toISOString(),
+      translatedReason: `[en] ${reason}`,
+    });
+    expect(translator.calls).toEqual([
+      { text: "花园修剪", toLang: "en" },
+      { text: reason, toLang: "en" },
+    ]);
+    // 理由并进标题的同一批：loader 只批量查 1 次缓存（验收标准 2）。
+    expect(workerRouteState.translation.cache!.getManyCalls).toBe(1);
+  });
+
+  it("中文理由、zh-CN 阅读者：同语言不翻译，ban 不带 translatedReason 键", async () => {
+    const translator = new RecordingTranslator();
+    workerRouteState.translation.translator = translator;
+    const reason = "多次接单后无故缺席";
+    const { loader, commitLogin } = await loadJobs();
+    await seedBan(EXPIRES_AT, reason);
+    await workerRouteState.repo!.updateUserLang("worker-1", "zh-CN");
+    const cookie = await commitLogin(new Request("http://x/"), "worker-1");
+
+    const result = (await loader(
+      jobsLoaderArgs({ Cookie: cookie }),
+    )) as { ban: Record<string, unknown> | null };
+
+    // 整对象相等：多出 translatedReason 键会在这条变红。
+    expect(result.ban).toEqual({
+      reason,
+      expiresAt: EXPIRES_AT.toISOString(),
+    });
+    // 同语言连 Translator 都不调。
+    expect(translator.calls).toHaveLength(0);
+  });
+
+  it("Translator 抛错：loader 照常返回，ban 只带原理由（无 translatedReason），恰好记一行日志", async () => {
+    const err = vi.spyOn(console, "error").mockImplementation(() => {});
+    workerRouteState.translation.translator = {
+      translate: async () => {
+        throw new Error("boom");
+      },
+    };
+    const reason = "多次接单后无故缺席";
+    const { loader, commitLogin } = await loadJobs();
+    await seedBan(EXPIRES_AT, reason);
+    const cookie = await commitLogin(new Request("http://x/"), "worker-1");
+
+    // translateMany 把失败收口成 undefined，loader 不往外抛（页面 200）。
+    const result = (await loader(
+      jobsLoaderArgs({ Cookie: cookie }),
+    )) as { ban: Record<string, unknown> | null };
+    expect(result.ban).toEqual({
+      reason,
+      expiresAt: EXPIRES_AT.toISOString(),
+    });
+
+    // 种子行全与阅读者同语言（本用例不种 Job），只有理由一个键失败：
+    // 恰好记一行 console.error，文案固定、不带正文（#1361）。
+    expect(err.mock.calls).toEqual([["内容翻译失败，显示原文（Error）"]]);
+    err.mockRestore();
   });
 });
 

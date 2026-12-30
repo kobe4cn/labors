@@ -26,14 +26,16 @@ import { locationCheckView, mapPointOf } from "./dispute-evidence";
 export type OperatorJobDetailRepo = Pick<
   Repository,
   | "getJob"
-  | "listAssignments"
+  // Assignment 只读本 Job（#3539）：任何状态（含 withdrawn、放弃旧行与
+  // No-show 行）都在，seq 升序，一条查询不随全表增长（#1101）。
+  | "listAssignmentsForJobs"
   | "getUser"
   | "getOrganization"
   | "listTierRules"
   | "workerTierStats"
   | "listWorkerCredentials"
-  // 取消事件（#2824）从账本推导：整表读一次，与同一 loader 里的
-  // listAssignments 同口径，查库次数不随数据量增长（#1101）。
+  // 取消事件（#2824）从账本推导：整表读一次，查库次数不随数据量增长
+  //（#1101）。
   | "listLedgerEntries"
   // 取消行的退款状态（#3327）：网关退款记录 / 拆分 / 线下转账登记按
   // Job 各一次，网关外事件一次全表——与资金流水页同一套查询，只在
@@ -187,7 +189,7 @@ export async function loadOperatorJobDetail(
   const [placedByUser, assignments, organization, ledger, refundReads] =
     await Promise.all([
       repo.getUser(placedById),
-      repo.listAssignments(),
+      repo.listAssignmentsForJobs([jobId]),
       job.publishedBy === undefined
         ? undefined
         : repo.getOrganization(job.requesterId),

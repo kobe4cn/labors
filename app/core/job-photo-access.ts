@@ -15,8 +15,8 @@ import { workerCanSeeOpenJob } from "./worker-open-job-access";
 import type { Job, JobStatus, Repository, User } from "./ports";
 
 /**
- * Worker 分支的放行依据（#2267）：路由把同一请求引用扫描已取出的
- * Assignment 列表里本单的那条传进来（已放弃的除外），不额外查库；
+ * Worker 分支的放行依据（#2267）：路由把本单那条 Assignment 传进来
+ * （已放弃的除外；photos.tsx 走到该分支时才按 Job 懒查，#3543）；
  * canSeeOpenJob 懒调用，只在 open 且没有 Assignment 时才查库。
  */
 export interface WorkerJobPhotoAccess {
@@ -28,11 +28,11 @@ export interface WorkerJobPhotoAccess {
 
 /**
  * 路由侧组装 Worker 分支的放行依据（#2267 的 /photos/:ref 与 #2268 的
- * Worker 详情页共用）：assignment 由调用方给——photos.tsx 从引用扫描
- * 已取出的列表里找本单那条，详情页用 getAssignmentForJob 的结果，两边
- * 都不含已放弃的；非 Worker 角色返回 undefined，canViewJobPhoto 的
- * Requester / Operator 分支用不到它。canSeeOpenJob 懒调用，调用时刻
- * 才取 now。
+ * Worker 详情页共用）：assignment 由调用方给——photos.tsx 走到该分支
+ * 时才按 Job 懒查（listAssignmentsForJobs，#3543），详情页用
+ * getAssignmentForJob 的结果，两边都不含已放弃的；非 Worker 角色返回
+ * undefined，canViewJobPhoto 的 Requester / Operator 分支用不到它。
+ * canSeeOpenJob 懒调用，调用时刻才取 now。
  */
 export function workerPhotoAccessFor(
   repo: Repository,
