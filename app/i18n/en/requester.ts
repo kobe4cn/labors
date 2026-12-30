@@ -465,6 +465,11 @@ export default {
   // 用「将」：退款走 Stripe 异步到账，下方退款卡同时显示「退款处理中」。
   "requester.jobDetail.noShow.cancelledNote":
     "This job has been cancelled. The job price and Service Fee will be refunded in full.",
+  // Same wording as refundNoteWithPaymentFee above: used when the job
+  // actually collected a Payment Fee (see #3582); cancelledNote stays for
+  // jobs where the fee snapshot was zero.
+  "requester.jobDetail.noShow.cancelledNoteWithPaymentFee":
+    "This job has been cancelled. The job price, Service Fee and Payment Fee will be refunded in full.",
   // 重新放出（#2660）：门槛满足时才显示的次要按钮；放出后 Job 回
   // open，其他 Worker 可以再 Grab。
   "requester.jobDetail.noShow.reopen": "Re-release to other workers",
