@@ -606,6 +606,16 @@ export const assignments = pgTable(
       table.workerId,
       table.status,
     ),
+    // 后台到期规则（#3541）按 status 状态集合扫到期候选行（#3540 的
+    // listAssignmentsByStatusOrIds）：前导列 status 过滤，seq 让结果
+    // 免 Sort 按写入顺序出。
+    index("assignments_status_seq_idx").on(table.status, table.seq),
+    // 定位保留清理（#3542）按验收时刻取截止前的已验收行（#3540 的
+    // listAssignmentsAcceptedBeforeOrIds）：部分索引只收已验收的行，
+    // 绝大多数未验收行不进索引。
+    index("assignments_accepted_at_idx")
+      .on(table.acceptedAt)
+      .where(sql`accepted_at IS NOT NULL`),
     // 距离档取值白名单（#3325 第 7 项，1/4），写法照
     // categories_evidence_type_check。
     check(

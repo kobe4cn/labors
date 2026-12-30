@@ -337,6 +337,24 @@ describePg("迁移", () => {
     ]);
   });
 
+  // #3540（#3519 拆 2）：后台到期规则（#3541）与定位保留清理（#3542）
+  // 的两个窄查询端口各走一个索引：status 条件走 (status, seq)，验收
+  // 时间条件走部分索引（只收 accepted_at 非空的行，绝大多数未验收行
+  // 不进索引）。断言的是建出来的索引定义本身，不只是 schema 声明。
+  it("迁移给 assignments 的 status 与 accepted_at 建了索引（#3540）", async () => {
+    const { rows } = await pool.query<{ indexdef: string }>(
+      `SELECT indexdef FROM pg_indexes
+        WHERE indexname IN
+          ('assignments_accepted_at_idx',
+           'assignments_status_seq_idx')
+        ORDER BY indexname`,
+    );
+    expect(rows.map((row) => row.indexdef)).toEqual([
+      "CREATE INDEX assignments_accepted_at_idx ON public.assignments USING btree (accepted_at) WHERE (accepted_at IS NOT NULL)",
+      "CREATE INDEX assignments_status_seq_idx ON public.assignments USING btree (status, seq)",
+    ]);
+  });
+
   // #3110：迁移给存量行补的默认值是 custom——实际查库验证（迁移跑过
   // 之后 information_schema 里的列默认值）。
   it("auto_grab_rules.slot_mode 迁移默认值是 custom（#3110）", async () => {
@@ -5452,6 +5470,295 @@ describePg("listAssignmentsForJobs EXPLAIN（PG 专属，#3539）", () => {
       (type, i) => type === "Seq Scan" && relationNames[i] === "assignments",
     );
     expect(seqScanOnAssignments).toEqual([]);
+  });
+});
+
+// listAssignmentsByStatusOrIds EXPLAIN（#3540）：后台到期规则（#3541）
+// 的窄查询，status 条件走 assignments_status_seq_idx（0126）、id 条件
+// 走主键，assignments 无 Seq Scan。
+describePg("listAssignmentsByStatusOrIds EXPLAIN（PG 专属，#3540）", () => {
+  let pool: Pool;
+  let repo: PostgresRepository;
+
+  const NOW = new Date("2026-12-29T12:00:00.000Z");
+
+  beforeAll(async () => {
+    pool = new Pool({ connectionString: pgTestUrl() });
+    await runMigrations(pool);
+  });
+
+  afterAll(async () => {
+    await pool.end();
+  });
+
+  beforeEach(async () => {
+    await truncateAll(pool);
+    repo = new PostgresRepository(pool);
+  });
+
+  it("EXPLAIN 计划走 assignments_status_seq_idx 与主键、assignments 无 Seq Scan；一次调用只发一条 SQL、seq 升序", async () => {
+    // 表里先有规模：4040 张 Job 各一条 withdrawn 的噪声 Assignment（都
+    // 不在查询的状态集合里），目标行三条——grabbed 的在用行（状态侧
+    // 命中）、withdrawn 的放弃行与 No-show 行（只由 id 侧命中，锁
+    // 「ids 不受状态限制」）。
+    await pool.query(
+      `INSERT INTO users (id, phone, role, created_at)
+       VALUES ('explain-requester', '+64210009999', 'requester', $1),
+              ('explain-worker', '+64210009998', 'worker', $1)`,
+      [NOW],
+    );
+    await pool.query(
+      `INSERT INTO jobs (id, requester_id, title, description, price, status,
+          time_window_start, time_window_end, published_at)
+       SELECT 'explain-job-' || g, 'explain-requester', '压测',
+          '{"text":"d","lang":"en"}', 10000, 'open', $1, $1, $1
+       FROM generate_series(0, 4040) AS g`,
+      [NOW],
+    );
+    await pool.query(
+      `INSERT INTO assignments (id, job_id, worker_id, requester_id, status, grabbed_at)
+       SELECT 'explain-a-noise-' || g, 'explain-job-' || g,
+          'explain-worker', 'explain-requester', 'withdrawn', $1
+       FROM generate_series(1, 4040) AS g`,
+      [NOW],
+    );
+    await pool.query(
+      `INSERT INTO assignments (id, job_id, worker_id, requester_id, status,
+          grabbed_at, abandoned_at, no_show_at)
+       VALUES
+         ('explain-a-live', 'explain-job-0', 'explain-worker',
+          'explain-requester', 'grabbed', $1, NULL, NULL),
+         ('explain-a-old', 'explain-job-0', 'explain-worker',
+          'explain-requester', 'withdrawn', $1, $1, NULL),
+         ('explain-a-noshow', 'explain-job-0', 'explain-worker',
+          'explain-requester', 'withdrawn', $1, NULL, $1)`,
+      [NOW],
+    );
+    // ANALYZE 刷新统计：truncate 后 reltuples 归 0，不刷新规划器看不见规模差
+    await pool.query("ANALYZE assignments");
+
+    const query = vi.spyOn(pool, "query");
+    let sql: { text: string; values: unknown[] } | undefined;
+    try {
+      const rows = await repo.listAssignmentsByStatusOrIds(
+        ["grabbed"],
+        ["explain-a-old", "explain-a-noshow"],
+      );
+      // 一条查询；语义与 fake 一致（#3540）：状态侧带回在用行，ids 侧
+      // 带回放弃行与 No-show 行（withdrawn），seq 升序与传入顺序无关。
+      expect(rows.map((row) => row.id)).toEqual([
+        "explain-a-live",
+        "explain-a-old",
+        "explain-a-noshow",
+      ]);
+      expect(query).toHaveBeenCalledTimes(1);
+      const [call] = query.mock.calls;
+      assert(call !== undefined);
+      sql = sqlAndValuesOf(call);
+    } finally {
+      query.mockRestore();
+    }
+    assert(sql !== undefined);
+
+    // EXPLAIN 用 pool.connect() 拿到的同一个 client：SET LOCAL 只在事务里
+    // 生效；也不能走 pool.query——那会被 spy 记进调用次数。关
+    // enable_seqscan 把「全表扫」这条路堵死，逼计划在索引之间表态
+    //（#3485 同款写法）；不关 enable_bitmapscan，OR 两侧走 BitmapOr。
+    const client = await pool.connect();
+    const nodeTypes: string[] = [];
+    const indexNames: string[] = [];
+    const relationNames: string[] = [];
+    let rolledBack = false;
+    try {
+      await client.query("BEGIN");
+      await client.query("SET LOCAL enable_seqscan = off");
+      const explained = await client.query<{ "QUERY PLAN": unknown }>(
+        `EXPLAIN (FORMAT JSON) ${sql.text}`,
+        sql.values,
+      );
+      await client.query("ROLLBACK");
+      rolledBack = true;
+      const plan = explained.rows[0]?.["QUERY PLAN"];
+      assert(Array.isArray(plan));
+      const [entry] = plan;
+      assert(typeof entry === "object" && entry !== null && "Plan" in entry);
+      collectPlanNodes(entry.Plan, nodeTypes, indexNames, relationNames);
+    } finally {
+      if (!rolledBack) await client.query("ROLLBACK").catch(() => {});
+      client.release();
+    }
+
+    // 否定断言之前先断言索引名确实出现：status 侧走新索引（0126）、
+    // id 侧走主键；计划坏了（比如改走单一索引 + 过滤）不能空过。
+    expect(indexNames).toContain("assignments_status_seq_idx");
+    expect(indexNames).toContain("assignments_pkey");
+    // assignments 不许出现 Seq Scan
+    expect(relationNames).toHaveLength(nodeTypes.length);
+    const seqScanOnAssignments = nodeTypes.filter(
+      (type, i) => type === "Seq Scan" && relationNames[i] === "assignments",
+    );
+    expect(seqScanOnAssignments).toEqual([]);
+  });
+
+  it("statuses 与 ids 都为空、或 ids 全非法时不发 SQL（#3540）", async () => {
+    const query = vi.spyOn(pool, "query");
+    try {
+      expect(await repo.listAssignmentsByStatusOrIds([], [])).toEqual([]);
+      expect(
+        await repo.listAssignmentsByStatusOrIds([], ["a\0b", "", "job／1"]),
+      ).toEqual([]);
+      expect(query).toHaveBeenCalledTimes(0);
+    } finally {
+      query.mockRestore();
+    }
+  });
+});
+
+// listAssignmentsAcceptedBeforeOrIds EXPLAIN（#3540）：定位保留清理
+// （#3542）的窄查询，验收时间条件走部分索引 assignments_accepted_at_idx
+//（0126）、id 条件走主键，assignments 无 Seq Scan。
+describePg("listAssignmentsAcceptedBeforeOrIds EXPLAIN（PG 专属，#3540）", () => {
+  let pool: Pool;
+  let repo: PostgresRepository;
+
+  const NOW = new Date("2026-12-29T12:00:00.000Z");
+  const CUTOFF = new Date("2026-12-01T00:00:00.000Z");
+
+  beforeAll(async () => {
+    pool = new Pool({ connectionString: pgTestUrl() });
+    await runMigrations(pool);
+  });
+
+  afterAll(async () => {
+    await pool.end();
+  });
+
+  beforeEach(async () => {
+    await truncateAll(pool);
+    repo = new PostgresRepository(pool);
+  });
+
+  it("EXPLAIN 计划走 assignments_accepted_at_idx 与主键、assignments 无 Seq Scan；一次调用只发一条 SQL、seq 升序", async () => {
+    // 表里先有规模：4040 条未验收（accepted_at 为空）的噪声 Assignment
+    // ——部分索引（WHERE accepted_at IS NOT NULL）不收它们，时间条件
+    // 全靠新索引。目标行三条，分散在三个 Job（在岗唯一索引一个 Job 只
+    // 放一条 accepted_at 为空的行）：截止前的已验收行、截止后的已验收
+    // 行（不该回来）、accepted_at 为空但被 ids 命中的在用行。
+    await pool.query(
+      `INSERT INTO users (id, phone, role, created_at)
+       VALUES ('explain-requester', '+64210009999', 'requester', $1),
+              ('explain-worker', '+64210009998', 'worker', $1)`,
+      [NOW],
+    );
+    await pool.query(
+      `INSERT INTO jobs (id, requester_id, title, description, price, status,
+          time_window_start, time_window_end, published_at)
+       SELECT 'explain-job-' || g, 'explain-requester', '压测',
+          '{"text":"d","lang":"en"}', 10000, 'open', $1, $1, $1
+       FROM generate_series(0, 4044) AS g`,
+      [NOW],
+    );
+    await pool.query(
+      `INSERT INTO assignments (id, job_id, worker_id, requester_id, status, grabbed_at)
+       SELECT 'explain-a-noise-' || g, 'explain-job-' || g,
+          'explain-worker', 'explain-requester', 'grabbed', $1
+       FROM generate_series(5, 4044) AS g`,
+      [NOW],
+    );
+    await pool.query(
+      `INSERT INTO assignments (id, job_id, worker_id, requester_id, status,
+          grabbed_at, accepted_at)
+       VALUES
+         ('explain-a-before', 'explain-job-0', 'explain-worker',
+          'explain-requester', 'accepted', $1, $2),
+         ('explain-a-after', 'explain-job-1', 'explain-worker',
+          'explain-requester', 'accepted', $1, $3),
+         ('explain-a-live', 'explain-job-2', 'explain-worker',
+          'explain-requester', 'grabbed', $1, NULL)`,
+      [NOW, CUTOFF, NOW],
+    );
+    // ANALYZE 刷新统计：truncate 后 reltuples 归 0，不刷新规划器看不见规模差
+    await pool.query("ANALYZE assignments");
+
+    const query = vi.spyOn(pool, "query");
+    let sql: { text: string; values: unknown[] } | undefined;
+    try {
+      const rows = await repo.listAssignmentsAcceptedBeforeOrIds(CUTOFF, [
+        "explain-a-live",
+      ]);
+      // 一条查询；语义与 fake 一致（#3540）：截止前的已验收行走时间侧，
+      // 在用行（accepted_at 为空）走 ids 侧；截止后的已验收行不在
+      //（ids 里没有它）；seq 升序与传入顺序无关。
+      expect(rows.map((row) => row.id)).toEqual([
+        "explain-a-before",
+        "explain-a-live",
+      ]);
+      expect(query).toHaveBeenCalledTimes(1);
+      const [call] = query.mock.calls;
+      assert(call !== undefined);
+      sql = sqlAndValuesOf(call);
+    } finally {
+      query.mockRestore();
+    }
+    assert(sql !== undefined);
+
+    // EXPLAIN 用 pool.connect() 拿到的同一个 client：SET LOCAL 只在事务里
+    // 生效；也不能走 pool.query——那会被 spy 记进调用次数。关
+    // enable_seqscan 把「全表扫」这条路堵死；不关 enable_bitmapscan，
+    // OR 两侧走 BitmapOr。
+    const client = await pool.connect();
+    const nodeTypes: string[] = [];
+    const indexNames: string[] = [];
+    const relationNames: string[] = [];
+    let rolledBack = false;
+    try {
+      await client.query("BEGIN");
+      await client.query("SET LOCAL enable_seqscan = off");
+      const explained = await client.query<{ "QUERY PLAN": unknown }>(
+        `EXPLAIN (FORMAT JSON) ${sql.text}`,
+        sql.values,
+      );
+      await client.query("ROLLBACK");
+      rolledBack = true;
+      const plan = explained.rows[0]?.["QUERY PLAN"];
+      assert(Array.isArray(plan));
+      const [entry] = plan;
+      assert(typeof entry === "object" && entry !== null && "Plan" in entry);
+      collectPlanNodes(entry.Plan, nodeTypes, indexNames, relationNames);
+    } finally {
+      if (!rolledBack) await client.query("ROLLBACK").catch(() => {});
+      client.release();
+    }
+
+    // 否定断言之前先断言索引名确实出现：时间侧走部分索引（0126）、
+    // id 侧走主键；计划坏了（比如改走 pkey 全索引扫 + 过滤）不能空过。
+    expect(indexNames).toContain("assignments_accepted_at_idx");
+    expect(indexNames).toContain("assignments_pkey");
+    // assignments 不许出现 Seq Scan
+    expect(relationNames).toHaveLength(nodeTypes.length);
+    const seqScanOnAssignments = nodeTypes.filter(
+      (type, i) => type === "Seq Scan" && relationNames[i] === "assignments",
+    );
+    expect(seqScanOnAssignments).toEqual([]);
+  });
+
+  it("acceptedBefore 与 ids 都为空、或 ids 全非法时不发 SQL（#3540）", async () => {
+    const query = vi.spyOn(pool, "query");
+    try {
+      expect(await repo.listAssignmentsAcceptedBeforeOrIds(undefined, [])).toEqual(
+        [],
+      );
+      expect(
+        await repo.listAssignmentsAcceptedBeforeOrIds(undefined, [
+          "a\0b",
+          "",
+          "job／1",
+        ]),
+      ).toEqual([]);
+      expect(query).toHaveBeenCalledTimes(0);
+    } finally {
+      query.mockRestore();
+    }
   });
 });
 

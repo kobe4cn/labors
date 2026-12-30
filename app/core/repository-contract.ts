@@ -2949,6 +2949,219 @@ export function repositoryContract(
       ).toEqual([grabbed]);
     });
 
+    // #3540：后台到期规则的窄查询（#3541 接入）。status 命中或 id 命中
+    // 都返回、一条查询按 seq 升序；两个集合都空不查库，形状非法的 id
+    // 忽略（PG 侧的查询次数与索引另有 pool.query 计数 + EXPLAIN 用例）。
+    it("listAssignmentsByStatusOrIds：只按状态、只按 id、两侧都命中不重复，任何状态的行都按 seq 升序（#3540）", async () => {
+      const at = new Date("2026-01-05T09:30:00.000Z");
+      // 行在四个 Job 上交错写入（时间窗与工人错开，避开重叠拦截
+      // #479），覆盖 grabbed、rejected、放弃、No-show 四种形态；写入
+      // 顺序即 seq 升序，故意把 withdrawn 行也排在前面，锁「id 命中的
+      // 行不受状态限制」时顺序不塌回输入顺序。
+      const grabbedJob = await repo.saveJob(newJobWithWindow(1, 9, 10));
+      const rejectedJob = await repo.saveJob(newJobWithWindow(2, 20, 21));
+      const abandonedJob = await repo.saveJob(newJobWithWindow(3, 11, 12));
+      const noShowJob = await repo.saveJob(newJobWithWindow(4, 13, 14));
+      const grabbed = await claimOrFail(repo, grabbedJob.id, "worker-1");
+      const rejectedClaim = await claimOrFail(repo, rejectedJob.id, "worker-2");
+      const claimedAbandoned = await claimOrFail(
+        repo,
+        abandonedJob.id,
+        "worker-1",
+      );
+      const claimedNoShow = await claimOrFail(repo, noShowJob.id, "worker-3");
+      expect(
+        await repo.transitionAssignment(
+          { ...rejectedClaim, status: "rejected" },
+          preWithoutVariations("grabbed", 0),
+        ),
+      ).toBeDefined();
+      expect(
+        await repo.transitionAssignmentAndJobWithEntries(
+          { ...claimedAbandoned, status: "withdrawn", abandonedAt: at },
+          preWithoutVariations("grabbed", 0),
+          "open",
+          [],
+        ),
+      ).toBeDefined();
+      expect(
+        await repo.transitionAssignment(
+          { ...claimedNoShow, status: "withdrawn", noShowAt: at },
+          preWithoutVariations("grabbed", 0),
+        ),
+      ).toBeDefined();
+
+      // 前置：四行都在库里（过滤不是因为不存在）；写入顺序即 seq。
+      const stored = await repo.listAssignments();
+      const idsInWriteOrder = [
+        grabbed.id,
+        rejectedClaim.id,
+        claimedAbandoned.id,
+        claimedNoShow.id,
+      ];
+      expect(stored.map((a) => a.id)).toEqual(idsInWriteOrder);
+
+      // 只按状态：grabbed 与 rejected 在（跨 Job），withdrawn 两行不串。
+      expect(
+        (
+          await repo.listAssignmentsByStatusOrIds(["grabbed", "rejected"], [])
+        ).map((a) => a.id),
+      ).toEqual([grabbed.id, rejectedClaim.id]);
+      // 只按 id：任何状态都命中（放弃行、No-show 行都在），且传入顺序
+      // 相反时仍按 seq 升序，不照输入顺序返回。
+      expect(
+        (
+          await repo.listAssignmentsByStatusOrIds([], [
+            claimedNoShow.id,
+            claimedAbandoned.id,
+            rejectedClaim.id,
+            grabbed.id,
+          ])
+        ).map((a) => a.id),
+      ).toEqual(idsInWriteOrder);
+      // 两侧都命中：grabbed 行两侧同时命中只出现一次，rejected 行由
+      // ids 侧带回；没有重复、没有多出 withdrawn 行。
+      const bothSides = await repo.listAssignmentsByStatusOrIds(
+        ["grabbed"],
+        [grabbed.id, rejectedClaim.id],
+      );
+      expect(bothSides.map((a) => a.id)).toEqual([grabbed.id, rejectedClaim.id]);
+      expect(
+        bothSides.filter((a) => a.id === grabbed.id),
+      ).toHaveLength(1);
+    });
+
+    it.each([
+      { label: "statuses 与 ids 都为空", statuses: [], ids: [] },
+      {
+        label: "statuses 为空、ids 全非法",
+        statuses: [],
+        ids: ["\u0000job", "job/1", "job／1", "", "x".repeat(129)],
+      },
+    ])(
+      "listAssignmentsByStatusOrIds 对 $label 不查库、返回 []（#3540）",
+      async ({ statuses, ids }) => {
+        expect(await repo.listAssignmentsByStatusOrIds(statuses, ids)).toEqual(
+          [],
+        );
+      },
+    );
+
+    it("listAssignmentsByStatusOrIds 对混合合法与非法的 ids 忽略非法、合法 id 的行照常返回（#3540）", async () => {
+      const grabbedJob = await repo.saveJob(newJobWithWindow(1, 9, 10));
+      const grabbed = await claimOrFail(repo, grabbedJob.id, "worker-1");
+      expect(
+        await repo.listAssignmentsByStatusOrIds(
+          [],
+          ["\u0000job", "job/1", "job／1", "", "b\\c", grabbed.id],
+        ),
+      ).toEqual([grabbed]);
+    });
+
+    // #3540：定位保留清理的窄查询（#3542 接入）。已验收（acceptedAt
+    // 有值）且不晚于 acceptedBefore、或 id 命中，seq 升序；两个条件都
+    // 空不查库，形状非法的 id 忽略。
+    it("listAssignmentsAcceptedBeforeOrIds：只按验收时间（含等于截止）、只按 id、两侧都命中不重复，seq 升序（#3540）", async () => {
+      const cutoff = new Date("2026-01-06T12:00:00.000Z");
+      // 已验收三行：早于 / 晚于 / 恰好等于截止；在用一行没验收
+      //（acceptedAt 为空，时间一侧永远带不回它）。写入顺序即 seq。
+      const grabbedJob = await repo.saveJob(newJobWithWindow(1, 9, 10));
+      const earlyJob = await repo.saveJob(newJobWithWindow(2, 20, 21));
+      const lateJob = await repo.saveJob(newJobWithWindow(3, 11, 12));
+      const atCutoffJob = await repo.saveJob(newJobWithWindow(4, 13, 14));
+      const grabbed = await claimOrFail(repo, grabbedJob.id, "worker-1");
+      const earlyClaim = await claimOrFail(repo, earlyJob.id, "worker-2");
+      const lateClaim = await claimOrFail(repo, lateJob.id, "worker-3");
+      const atCutoffClaim = await claimOrFail(repo, atCutoffJob.id, "worker-4");
+      expect(
+        await repo.transitionAssignment(
+          {
+            ...earlyClaim,
+            status: "accepted",
+            acceptedAt: new Date("2026-01-06T09:00:00.000Z"),
+          },
+          preWithoutVariations("grabbed", 0),
+        ),
+      ).toBeDefined();
+      expect(
+        await repo.transitionAssignment(
+          {
+            ...lateClaim,
+            status: "accepted",
+            acceptedAt: new Date("2026-01-06T15:00:00.000Z"),
+          },
+          preWithoutVariations("grabbed", 0),
+        ),
+      ).toBeDefined();
+      // 恰好等于截止也收（≤，不是 <）。
+      expect(
+        await repo.transitionAssignment(
+          { ...atCutoffClaim, status: "accepted", acceptedAt: cutoff },
+          preWithoutVariations("grabbed", 0),
+        ),
+      ).toBeDefined();
+
+      // 只按时间：截止前的两行（早于、等于）在，晚于的和没验收的不在；
+      // 传入顺序相反仍按 seq 升序。
+      expect(
+        (
+          await repo.listAssignmentsAcceptedBeforeOrIds(cutoff, [
+            atCutoffClaim.id,
+            earlyClaim.id,
+          ])
+        ).map((a) => a.id),
+      ).toEqual([earlyClaim.id, atCutoffClaim.id]);
+      // 只按 id：没验收的在用行也因 ids 命中（ids 不受时间限制）。
+      expect(
+        (await repo.listAssignmentsAcceptedBeforeOrIds(undefined, [grabbed.id])).map(
+          (a) => a.id,
+        ),
+      ).toEqual([grabbed.id]);
+      // 两侧都命中：早验收行两侧同时命中只出现一次，在用行由 ids 侧
+      // 带回，恰在截止的行仍由时间一侧带回；晚验收的不在。
+      const bothSides = await repo.listAssignmentsAcceptedBeforeOrIds(cutoff, [
+        earlyClaim.id,
+        grabbed.id,
+      ]);
+      expect(bothSides.map((a) => a.id)).toEqual([
+        grabbed.id,
+        earlyClaim.id,
+        atCutoffClaim.id,
+      ]);
+      expect(bothSides.filter((a) => a.id === earlyClaim.id)).toHaveLength(1);
+    });
+
+    it.each([
+      { label: "acceptedBefore 与 ids 都为空", acceptedBefore: undefined, ids: [] },
+      {
+        label: "acceptedBefore 为空、ids 全非法",
+        acceptedBefore: undefined,
+        ids: ["\u0000job", "job/1", "job／1", "", "x".repeat(129)],
+      },
+    ])(
+      "listAssignmentsAcceptedBeforeOrIds 对 $label 不查库、返回 []（#3540）",
+      async ({ acceptedBefore, ids }) => {
+        expect(
+          await repo.listAssignmentsAcceptedBeforeOrIds(acceptedBefore, ids),
+        ).toEqual([]);
+      },
+    );
+
+    it("listAssignmentsAcceptedBeforeOrIds 对混合合法与非法的 ids 忽略非法、合法 id 的行照常返回（#3540）", async () => {
+      const grabbedJob = await repo.saveJob(newJobWithWindow(1, 9, 10));
+      const grabbed = await claimOrFail(repo, grabbedJob.id, "worker-1");
+      expect(
+        await repo.listAssignmentsAcceptedBeforeOrIds(undefined, [
+          "\u0000job",
+          "job/1",
+          "job／1",
+          "",
+          "b\\c",
+          grabbed.id,
+        ]),
+      ).toEqual([grabbed]);
+    });
+
     // #3543：photos 路由改走的按 ref 反查（推翻 #236 的代拍板「不加
     // 端口、全表扫描就够」）：匹配五处引用、只回一行。ref 必须是 36
     // 位小写 UUID（与路由同一份 isValidPhotoRef），非 UUID 的串（如

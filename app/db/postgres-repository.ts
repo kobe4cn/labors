@@ -36,6 +36,7 @@ import type {
 import type {
   Assignment,
   AssignmentPrecondition,
+  AssignmentStatus,
   AutoGrabRule,
   Category,
   CategoryFeeChange,
@@ -3179,6 +3180,64 @@ export class PostgresRepository implements Repository {
       .select()
       .from(schema.assignments)
       .where(inArray(schema.assignments.jobId, plausible))
+      .orderBy(schema.assignments.seq);
+    return rows.map(assignmentFromRow);
+  }
+
+  async listAssignmentsByStatusOrIds(
+    statuses: readonly AssignmentStatus[],
+    ids: readonly string[],
+  ) {
+    // 形状非法的 id 先滤掉再去重（同 plausibleIds），两边都空不查库。
+    const plausible = plausibleIds(ids);
+    if (statuses.length === 0 && plausible.length === 0) return [];
+    // 一条查询（#3540）：id 命中的行不受状态限制，OR 两侧同时命中的
+    // 行只出现一次；排序与 fake 一致（seq 升序 = 写入顺序）。状态条件
+    // 走 assignments_status_seq_idx（0126），id 条件走主键。
+    const rows = await this.db
+      .select()
+      .from(schema.assignments)
+      .where(
+        or(
+          statuses.length > 0
+            ? inArray(schema.assignments.status, [...statuses])
+            : undefined,
+          plausible.length > 0
+            ? inArray(schema.assignments.id, plausible)
+            : undefined,
+        ),
+      )
+      .orderBy(schema.assignments.seq);
+    return rows.map(assignmentFromRow);
+  }
+
+  async listAssignmentsAcceptedBeforeOrIds(
+    acceptedBefore: Date | undefined,
+    ids: readonly string[],
+  ) {
+    // 形状非法的 id 先滤掉再去重（同 plausibleIds），两个条件都空不查库。
+    const plausible = plausibleIds(ids);
+    if (acceptedBefore === undefined && plausible.length === 0) return [];
+    // 一条查询（#3540）：id 命中的行不受 acceptedBefore 限制，OR 两侧
+    // 同时命中的行只出现一次；排序与 fake 一致（seq 升序 = 写入顺序）。
+    // IS NOT NULL 显式写出：部分索引 assignments_accepted_at_idx（0126）
+    // 的谓词要被查询条件蕴含，规划器才敢用它。
+    const rows = await this.db
+      .select()
+      .from(schema.assignments)
+      .where(
+        or(
+          acceptedBefore !== undefined
+            ? and(
+                isNotNull(schema.assignments.acceptedAt),
+                lte(schema.assignments.acceptedAt, acceptedBefore),
+              )
+            : undefined,
+          plausible.length > 0
+            ? inArray(schema.assignments.id, plausible)
+            : undefined,
+        ),
+      )
       .orderBy(schema.assignments.seq);
     return rows.map(assignmentFromRow);
   }
