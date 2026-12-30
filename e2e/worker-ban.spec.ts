@@ -145,7 +145,33 @@ test(
 // en 的能看到译文与「Machine translated」标记。
 test(
   "Ban 理由按 Worker 语言机翻：en 显示译文与机翻标记、可查看原文，zh-CN 显示原文（#3533）",
-  async ({ page }) => {
+  async ({ browser, page }) => {
+    // iPhone 15 截图（393×852@3）：新开带 deviceScaleFactor 的 context、
+    // 沿用当前登录态与语言 cookie，截视口图并断言出图尺寸 = 视口 × DPR
+    //（写法同 refund-notification.spec.ts）。
+    const iphoneShot = async (path: string, showOriginal: boolean) => {
+      const context = await browser.newContext({
+        viewport: IPHONE_15,
+        deviceScaleFactor: 3,
+        storageState: await page.context().storageState(),
+      });
+      try {
+        const shotPage = await context.newPage();
+        await shotPage.goto("/worker/me");
+        const alert = shotPage.locator("#ban").getByRole("alert");
+        await expect(alert).toHaveCount(1);
+        if (showOriginal) {
+          await alert.locator("summary").click();
+        }
+        const png = await shotPage.screenshot({ path });
+        expect([png.readUInt32BE(16), png.readUInt32BE(20)]).toEqual([
+          IPHONE_15.width * 3,
+          IPHONE_15.height * 3,
+        ]);
+      } finally {
+        await context.close();
+      }
+    };
     const desktopViewport = page.viewportSize();
     if (!desktopViewport) {
       throw new Error("worker-ban 截图需要固定视口：viewportSize() 为空");
@@ -184,18 +210,12 @@ test(
         banAlert.getByText("Machine translated", { exact: true }),
       ).toBeVisible();
       await expect(banAlert.getByText(reason)).toBeHidden();
-      await fullPageScreenshot(
-        page,
-        "test-results/worker-ban/me-ban-translated-en-iphone15.png",
-      );
+      await iphoneShot("test-results/worker-ban/me-ban-translated-en-iphone15.png", false);
 
       // 点「Show original」：展开区里看到中文原文。
       await banAlert.getByText("Show original").click();
       await expect(banAlert.getByText(reason, { exact: true })).toBeVisible();
-      await fullPageScreenshot(
-        page,
-        "test-results/worker-ban/me-ban-original-en-iphone15.png",
-      );
+      await iphoneShot("test-results/worker-ban/me-ban-original-en-iphone15.png", true);
 
       // 切 zh-CN：理由同语言，显示原文、没有「机器翻译」标记（标记在
       // 上面的 en 截图里出现过，这里的否定断言不是空过）。
@@ -204,10 +224,7 @@ test(
       await expect(zhAlert.getByText(reason, { exact: true })).toBeVisible();
       await expect(zhAlert.getByText(translated)).toHaveCount(0);
       await expect(zhAlert.getByText("机器翻译", { exact: true })).toHaveCount(0);
-      await fullPageScreenshot(
-        page,
-        "test-results/worker-ban/me-ban-zh-iphone15.png",
-      );
+      await iphoneShot("test-results/worker-ban/me-ban-zh-iphone15.png", false);
     } finally {
       await pool.query(
         `delete from content_translations where source_hash = $1 and target_lang = 'en'`,

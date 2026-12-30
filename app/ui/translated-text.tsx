@@ -5,7 +5,7 @@
 // 文案走字典；正文只经 JSX 文本节点渲染（React 默认转义），换行靠
 // whitespace-pre-line 保留（与聊天气泡一致）。根节点用块级元素（p / div），
 // 调用方的气泡容器不要再套 <p>（p 里放不进 details，SSR 输出会被浏览器
-// 解析器拆开、水合报错）。
+// 解析器拆开、水合报错）。「查看原文」summary 留 min-h-11（≥ 44px 触控，#52）。
 import { t, type Lang } from "../i18n";
 
 /** 「机器翻译」标记（#929，#28 拆）：TranslatedText 内部使用，标题位等
@@ -39,7 +39,7 @@ export function TranslatedText({
       <p className="whitespace-pre-line">{translated}</p>
       <MachineTranslatedMark lang={lang} />
       <details>
-        <summary className="cursor-pointer text-xs text-muted-foreground underline">
+        <summary className="min-h-11 cursor-pointer py-3 text-xs text-muted-foreground underline">
           {t(lang, "common.translation.showOriginal")}
         </summary>
         <p className="mt-1 whitespace-pre-line">{original}</p>
@@ -69,7 +69,7 @@ export function TranslatedTitleOriginal({
   }
   return (
     <details>
-      <summary className="cursor-pointer text-xs text-muted-foreground underline">
+      <summary className="min-h-11 cursor-pointer py-3 text-xs text-muted-foreground underline">
         {t(lang, "common.translation.showOriginal")}
       </summary>
       <p className="mt-1 whitespace-pre-line text-sm">{original}</p>
