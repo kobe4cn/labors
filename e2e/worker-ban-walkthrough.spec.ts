@@ -505,7 +505,10 @@ test.describe.serial("Ban 走通检查", () => {
         ).toHaveCount(1);
         await expect(banAlert.getByText(/^Until /)).toHaveCount(1);
         await expect(
-          banAlert.getByText(`Reason: ${BAN_REASON}`, { exact: true }),
+          banAlert.getByText("Reason:", { exact: true }),
+        ).toHaveCount(1);
+        await expect(
+          banAlert.getByText(BAN_REASON, { exact: true }),
         ).toHaveCount(1);
       },
     });
@@ -525,7 +528,10 @@ test.describe.serial("Ban 走通检查", () => {
           jobsBan.getByText(BAN_BLOCK_TITLE, { exact: true }),
         ).toHaveCount(1);
         await expect(
-          jobsBan.getByText(`Reason: ${BAN_REASON}`, { exact: true }),
+          jobsBan.getByText("Reason:", { exact: true }),
+        ).toHaveCount(1);
+        await expect(
+          jobsBan.getByText(BAN_REASON, { exact: true }),
         ).toHaveCount(1);
         // 抢单页分页后（#3089）共用库里的单可能超过一页：逐页点下一页找到
         // 这张单所在页再断言卡片（Ban 横幅的有无每页一致，找到后再断言一次）。
@@ -859,7 +865,10 @@ test.describe.serial("Ban 走通检查", () => {
           jobsBan.getByText(BAN_BLOCK_TITLE, { exact: true }),
         ).toHaveCount(1);
         await expect(
-          jobsBan.getByText(`Reason: ${BAN_REASON_2}`, { exact: true }),
+          jobsBan.getByText("Reason:", { exact: true }),
+        ).toHaveCount(1);
+        await expect(
+          jobsBan.getByText(BAN_REASON_2, { exact: true }),
         ).toHaveCount(1);
         // 抢单页分页后（#3089）共用库里的单可能超过一页：逐页点下一页找到
         // 这张单所在页再断言卡片（Ban 横幅的有无每页一致，找到后再断言一次）。

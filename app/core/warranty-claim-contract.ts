@@ -793,6 +793,31 @@ export function warrantyClaimStoreContract(
           )
         )?.status,
       ).toBe("reassigned");
+
+      // #3448：fee 本身超过 limit 且占用为 0（fresh job 没有任何已赔 /
+      // 进行中占用）时也走这里拒绝，剩余额度 = limit（core 不再按单
+      // Job 上限提前拦截，超上限交给 store 的累计超额分支）
+      const fifth = await store.insert(newClaim("assignment-3"));
+      await store.transition(fifth.id, ["open"], {
+        status: "refused",
+        respondedAt: RAISED_AT,
+      });
+      const farOver = await store
+        .assignRepair(
+          fifth.id,
+          ["refused", "timedOut"],
+          { status: "reassigned" },
+          newRepair(fifth.id, "job-assignment-3", 12_000),
+          { jobId: "job-assignment-3", limit: 10_000 },
+        )
+        .then(
+          () => undefined,
+          (error: unknown) => error,
+        );
+      expect(farOver).toBeInstanceOf(GuaranteeAmountError);
+      expect((farOver as GuaranteeAmountError).remainingCents).toBe(10_000);
+      expect((await store.get(fifth.id))?.status).toBe("refused");
+      expect(await store.getRepairByClaim(fifth.id)).toBeUndefined();
     });
 
     it("平台已出资返修费（GUARANTEE → PAYABLE:*，4b 完成返修时写）计入累计上限：assignRepair 与 transitionWithEntries 都受它约束", async () => {
