@@ -4,7 +4,18 @@
 // test.tsx（createRoutesStub + 两层 hydrationData + renderToStaticMarkup 查串）。
 import { renderToStaticMarkup } from "react-dom/server";
 import { createRoutesStub } from "react-router";
-import { describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
+
+import { PAYMENT_POLL_MAX_ATTEMPTS } from "../requester/payment-return";
+
+// 轮询次数从 0 起算（SSR 下 effect 不执行，真实 hook 也恒返回 0），已有
+// 用例不受默认值影响；要覆盖「计满后回落待付款」（#3547）就得能控制
+// 次数——mock 掉 hook，真实判断仍走 isConfirmingPayment。次数放在
+// vi.hoisted 里，mock 工厂提升到文件顶部后还能读到。
+const poll = vi.hoisted(() => ({ attempts: 0 }));
+vi.mock("../requester/payment-return-poller", () => ({
+  usePaymentReturnPolling: () => poll.attempts,
+}));
 
 import RequesterLayout from "./requester";
 import RequesterJobDetailPage from "./requester.jobs.$jobId";
@@ -1080,6 +1091,10 @@ describe("/requester/jobs/:jobId 渲染：聊天入口（#1529）", () => {
 // 本来就不给入口，开着的话确认块里会再出现一次 Job 价格与 Service Fee。
 describe("/requester/jobs/:jobId 渲染：待付款 / 支付失败的单金额取付款记录（#695 Q1=A）", () => {
   const noEntry = { canEdit: false, canCancel: false };
+  // mock 的轮询次数只在新用例里临时改，用完复位，别让后面的用例继承。
+  afterEach(() => {
+    poll.attempts = 0;
+  });
   /** 待付款单：付款记录 price 30000 / fee 1500。 */
   const PENDING: DetailData = {
     ...DETAIL,
@@ -1228,6 +1243,69 @@ describe("/requester/jobs/:jobId 渲染：待付款 / 支付失败的单金额�
     // 合计行换成「合计（付款确认中）」（#3423），整页不出现「待付款」。
     expect((html.match(/合计（付款确认中）/g) ?? []).length).toBe(1);
     expect(html).not.toContain("待付款");
+  });
+
+  // #3547：轮询计满（webhook 一直没到）后 isConfirmingPayment 变 false，
+  // 合计行与状态签要一起回到「待付款」，Pay now 重新出现。合计行若改回
+  // 只看 loader 的 awaitingPaymentConfirmation，这两条用例会变红（合计
+  // 行停在「付款确认中」）。
+  it("en 待付款、轮询计满：合计行与状态签一起回到「Awaiting payment」，Pay now 重新出现", () => {
+    poll.attempts = PAYMENT_POLL_MAX_ATTEMPTS;
+    const html = renderDetail({
+      ...PENDING,
+      canPay: true,
+      awaitingPaymentConfirmation: true,
+    });
+
+    // 状态签回到待付款：恰好 1 个，按元素断言文字（#1101）。
+    const badge = badges(html);
+    expect(badge).toHaveLength(1);
+    expect(badgeText(badge[0]!)).toBe("Awaiting payment");
+    // 合计行回到「Total due (awaiting payment)」：三行金额的标签依次是
+    // Job 价格、Service Fee、合计。
+    const card = priceCard(html, "Job price");
+    expect(priceRows(card).map((row) => row[0])).toEqual([
+      "Job price",
+      "Service Fee",
+      "Total due (awaiting payment)",
+    ]);
+    // 付款按钮重新出现：恰好 1 个，在价格卡里。
+    const links = payLinks(html);
+    expect(links).toHaveLength(1);
+    expect(card).toContain(links[0]!);
+    expect(links[0]).toMatch(/^<a\b[^>]*>Pay now<\/a>$/);
+    // 三处一致之后，确认中的一面全部退场：没有 role="status" 提示条，
+    // 也没有任何大小写形式的「confirming payment」（合计行改回只看
+    // loader 布尔值时这里变红）。
+    expect(html.match(/role="status"/g) ?? []).toHaveLength(0);
+    expect(html.toLowerCase()).not.toContain("confirming payment");
+  });
+
+  it("zh-CN 待付款、轮询计满：合计行与状态签一起回到「待付款」，「去付款」重新出现", () => {
+    poll.attempts = PAYMENT_POLL_MAX_ATTEMPTS;
+    const html = renderDetail(
+      { ...PENDING, canPay: true, awaitingPaymentConfirmation: true },
+      "zh-CN",
+    );
+
+    const badge = badges(html);
+    expect(badge).toHaveLength(1);
+    expect(badgeText(badge[0]!)).toBe("待付款");
+    const card = priceCard(html, "工单价格");
+    expect(priceRows(card).map((row) => row[0])).toEqual([
+      "工单价格",
+      "平台服务费",
+      "合计（待付款）",
+    ]);
+    const links = payLinks(html);
+    expect(links).toHaveLength(1);
+    expect(card).toContain(links[0]!);
+    expect(links[0]).toMatch(/^<a\b[^>]*>去付款<\/a>$/);
+    // 确认中的一面全部退场：没有提示条、没有任何「付款确认中」。
+    expect(html.match(/role="status"/g) ?? []).toHaveLength(0);
+    expect(html).not.toContain("付款确认中");
+    // 英文文案不出现（字典按语言取，不串）。
+    expect(textsOf(html, "a")).not.toContain("Pay now");
   });
 
   // #2809：以 Organization 名义发布（publishedBy 有值）的待付款单，平台
