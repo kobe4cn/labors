@@ -1009,3 +1009,186 @@ describe("/requester/jobs loader：按 Job 读取 Assignment（#3364）", () => 
     });
   });
 });
+
+// #3573：账本也改按 Job 批量读。写法照上面 #3364 的查库次数用例：加
+// 100 张别人的单和对应分录，前后整份 repo 调用与金额行一致——回归成
+// 整表 listLedgerEntries 时变红。
+describe("/requester/jobs loader：按 Job 批量读账本（#3573）", () => {
+  it("个人分支：查库次数不随全表分录数增长——加 100 张别人的单和分录前后整份 repo 调用与金额行一致；整表 listLedgerEntries 0 次、listLedgerEntriesForJobs 恰好 1 次且只传本 Job", async () => {
+    const { requesterJobs, cookie, mine } = await loginWithPersonalJob();
+    // 本人单上记账：价格入 SECURED、Service Fee 入 FEE，行上的费用格
+    // 来自它（口径同 paidEntries）。
+    const repo = state.repo!;
+    for (const part of [
+      {
+        from: "REQUESTER:requester-1",
+        to: `SECURED:${mine.id}`,
+        amount: 12000,
+        memo: "Secure Job price",
+      },
+      {
+        from: "REQUESTER:requester-1",
+        to: "FEE",
+        amount: 600,
+        memo: "Service Fee",
+      },
+    ]) {
+      await repo.appendLedgerEntry({
+        at: new Date("2027-01-05T00:00:00Z"),
+        ...part,
+        jobId: mine.id,
+      });
+    }
+    const forJobsSpy = vi.spyOn(repo, "listLedgerEntriesForJobs");
+
+    // 写法照 worker.jobs.test.ts 的查库次数用例（#1101）：换上
+    // countingProxy 后每次跑 loader 之前清零，比较 100 张前后的整份
+    // repo 调用表。
+    const repoCounted = countingProxy(repo);
+    state.repo = repoCounted.proxy;
+    const runLoader = async () => {
+      repoCounted.reset();
+      return (await requesterJobs.loader(
+        getJobsLoaderArgs({ Cookie: cookie }),
+      )) as unknown as { rows: Array<Record<string, unknown>> };
+    };
+
+    const withFew = await runLoader();
+    expect(withFew.rows).toHaveLength(1);
+    expect(withFew.rows[0]!.id).toBe(mine.id);
+    // 金额来自账本：费用格是 FEE 分录的净额，不是当前费率算出来的。
+    expect(withFew.rows[0]).toMatchObject({ serviceFeeCents: 600 });
+    const few = { ...repoCounted.calls };
+
+    // 100 张别人的单与对应分录（别的 Requester 的单不在传给
+    // listLedgerEntriesForJobs 的 jobIds 里），slot 错开时间窗。
+    for (const slot of Array.from({ length: 100 }, (_, i) => i + 1)) {
+      const offset = slot * 3 * 3_600_000;
+      const otherJob = await repo.saveJob({
+        requesterId: "requester-2",
+        title: `Someone else's job ${slot}`,
+        description: { text: "Not yours", lang: "en" },
+        price: 9000,
+        timeWindow: {
+          start: new Date(new Date("2027-01-08T20:00:00Z").getTime() + offset),
+          end: new Date(new Date("2027-01-08T22:00:00Z").getTime() + offset),
+        },
+        status: "open",
+        publishedAt: new Date("2027-01-01T00:00:00Z"),
+      });
+      await repo.appendLedgerEntry({
+        at: new Date(Date.UTC(2027, 0, 2, 0, 0, slot)),
+        from: "REQUESTER:requester-2",
+        to: `SECURED:${otherJob.id}`,
+        amount: 9000,
+        jobId: otherJob.id,
+        memo: "noise",
+      });
+    }
+
+    const withMany = await runLoader();
+    expect(withMany.rows).toHaveLength(1);
+    // 金额输出不变：整份行与加噪声前一致。
+    expect(withMany.rows).toEqual(withFew.rows);
+    const many = { ...repoCounted.calls };
+
+    expect(many).toEqual(few);
+    // #3573：本页按可见的 Job 读账本——整表 listLedgerEntries 0 次，
+    // listLedgerEntriesForJobs 恰好 1 次，两轮传的都是本人的单。
+    expect(few.listLedgerEntries).toBeUndefined();
+    expect(few.listLedgerEntriesForJobs).toBe(1);
+    expect(forJobsSpy).toHaveBeenCalledTimes(2);
+    expect(forJobsSpy.mock.calls[0]![0]).toEqual([mine.id]);
+    expect(forJobsSpy.mock.calls[1]![0]).toEqual([mine.id]);
+  });
+
+  it("Organization 分支：org 单的 id 也在传入的 jobIds 里，别人的单和分录不进来；org 行的金额照旧取账本", async () => {
+    const { requesterJobs, cookie, mine } = await loginWithPersonalJob();
+    const repo = state.repo!;
+    const organization = await repo.createOrganizationWithAdmin(
+      { name: "Kiwi Builders Ltd", nzbn: "9429035681278", createdAt: new Date() },
+      "requester-1",
+    );
+    const orgJob = await repo.saveJob({
+      requesterId: organization.id,
+      title: "Site cleanup",
+      description: { text: "Clear the site", lang: "en" },
+      price: 45000,
+      timeWindow: {
+        start: new Date("2027-01-09T20:00:00Z"),
+        end: new Date("2027-01-09T22:00:00Z"),
+      },
+      status: "open",
+      publishedAt: new Date("2027-01-02T00:00:00Z"),
+    });
+    const otherJob = await repo.saveJob({
+      requesterId: "requester-2",
+      title: "Someone else's job",
+      description: { text: "Not yours", lang: "en" },
+      price: 9000,
+      timeWindow: {
+        start: new Date("2027-01-10T20:00:00Z"),
+        end: new Date("2027-01-10T22:00:00Z"),
+      },
+      status: "open",
+      publishedAt: new Date("2027-01-03T00:00:00Z"),
+    });
+    // org 单上也记账：org 行的费用格来自它的 FEE 分录。
+    for (const part of [
+      {
+        from: `REQUESTER:${organization.id}`,
+        to: `SECURED:${orgJob.id}`,
+        amount: 45000,
+        memo: "Secure Job price",
+      },
+      {
+        from: `REQUESTER:${organization.id}`,
+        to: "FEE",
+        amount: 2250,
+        memo: "Service Fee",
+      },
+    ]) {
+      await repo.appendLedgerEntry({
+        at: new Date("2027-01-05T00:00:00Z"),
+        ...part,
+        jobId: orgJob.id,
+      });
+    }
+    await repo.appendLedgerEntry({
+      at: new Date("2027-01-05T00:00:00Z"),
+      from: "REQUESTER:requester-2",
+      to: `SECURED:${otherJob.id}`,
+      amount: 9000,
+      jobId: otherJob.id,
+      memo: "noise",
+    });
+    const forJobsSpy = vi.spyOn(repo, "listLedgerEntriesForJobs");
+    const ledgerSpy = vi.spyOn(repo, "listLedgerEntries");
+
+    const data = (await requesterJobs.loader(
+      getJobsLoaderArgs({ Cookie: cookie }),
+    )) as unknown as {
+      rows: Array<{
+        id: string;
+        jobPriceCents: number;
+        serviceFeeCents: number;
+        organizationName: string | null;
+      }>;
+    };
+
+    // 账本按 Job 批量读，不整表读。
+    expect(ledgerSpy).toHaveBeenCalledTimes(0);
+    expect(forJobsSpy).toHaveBeenCalledTimes(1);
+    const passed = forJobsSpy.mock.calls[0]![0];
+    expect(new Set(passed)).toEqual(new Set([mine.id, orgJob.id]));
+    expect(passed).not.toContain(otherJob.id);
+    // org 行金额照旧取账本：价格格是 Job 价格，费用格是它的 FEE 净额。
+    expect(data.rows.map((row) => row.id)).toEqual([orgJob.id, mine.id]);
+    expect(data.rows[0]).toMatchObject({
+      id: orgJob.id,
+      jobPriceCents: 45000,
+      serviceFeeCents: 2250,
+      organizationName: "Kiwi Builders Ltd",
+    });
+  });
+});

@@ -30,6 +30,7 @@ export interface RequesterJobAccess {
    *  undefined。 */
   member?: OrganizationMember;
   assignments: readonly Assignment[];
+  /** 本 Job 的账本分录（按单读，#3573；别人的单不进来）。 */
   ledger: readonly LedgerEntry[];
 }
 
@@ -50,7 +51,9 @@ export async function loadRequesterJobAccess(
     // 只按这张 Job 读 Assignment（#3299），不整表扫；形状非法的 jobId
     // 由 repo 按空集合处理。
     repo.listAssignmentsForJobs([jobId]),
-    repo.listLedgerEntries(),
+    // 账本同样只按这张 Job 读（#3573），不整表扫；与 getJob 并行、在
+    // 归属检查之前，原来是这个顺序，保持不变。
+    repo.listLedgerEntriesForJob(jobId),
   ]);
   if (job === undefined) {
     return undefined;
