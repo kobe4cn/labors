@@ -8,6 +8,8 @@
 // noShowRule 判定（同 main-flow 的 #2602 / #2547 用例）。退款派发照
 // refund-flow 的约定：取消只记账本，测试进程 advanceRefunds() 推进一次，
 // Stripe 桩收到退款后详情页才从 Refund processing 换成 Refunded。
+import { readFile } from "node:fs/promises";
+
 import { expect, test, type Page } from "@playwright/test";
 
 import { FakeNotifier } from "../app/core/fakes";
@@ -293,6 +295,13 @@ test("已判 No-show 的 Job：详情页 No-show 卡片 → 取消并全额退�
         await fullPageScreenshot(
           shotPage,
           `test-results/no-show-cancelled-${lang}-iphone15.png`,
+        );
+        // 出图宽度 = 视口宽 × DPR（PNG IHDR 宽在第 16-19 字节）。
+        const png = await readFile(
+          `test-results/no-show-cancelled-${lang}-iphone15.png`,
+        );
+        expect(png.readUInt32BE(16)).toBe(
+          Math.round(IPHONE15.viewport.width * IPHONE15.dpr),
         );
       } finally {
         await shotContext.close();
