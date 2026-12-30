@@ -17,6 +17,13 @@
 // 通知、又让付款页消失，且 Stripe 那边 intent 没取消、旧标签页付成功后
 // 状态来回跳。一直没付成功的单由待付款超时对账（#1033）转 paymentFailed。
 // canceled 不论有没有 customer 都算 failed：intent 已取消，等不到成功。
+//
+// failed 事件另带 intentStatus（#3558）：路由按它经对账共用的
+// failureReasonForSettledIntent 取原因码写进 job_payments.failure_reason。
+// 只按事件类型推导——payment_failed 推导为 requires_payment_method
+// （失败后意图回到初始态）、canceled 推导为 canceled；不读事件体里的
+// object.status（事件体不可信，状态以事件类型为准），也不解析、不存
+// declineCode 或网关原始消息（ADR 0010：只存机器码）。
 // 其余事件、metadata.jobId 或 PaymentIntent id 缺失 / 不是非空字符串的
 // 事件（不是本平台创建的意图，创建时都写了 metadata.jobId，见
 // stripe-gateway），一律 ignored：路由返回 200 且不碰任何数据。jobId 的
@@ -58,32 +65,42 @@ import type { Cents } from "../core/money";
 import type { GatewayRefundStatus } from "../core/ports";
 import { isGatewayRefundStatus } from "./stripe-gateway.server";
 
+/** PaymentIntent 事件（succeeded / failed）共同带出的字段。 */
+interface PaymentIntentEventFields {
+  jobId: string;
+  paymentIntentId: string;
+  /**
+   * 事件体里的金额（最小货币单位）：succeeded 是实收 amount_received，
+   * failed 是 amount；缺失或不是非负整数时省略，不回落到另一个。
+   */
+  amount?: number;
+  /** 事件体里的币种码，原样带出；缺失或不是非空字符串时省略。 */
+  currency?: string;
+  /**
+   * 事件体里 PaymentIntent 的 Stripe Customer id，原样带出；缺失或
+   * 不是非空字符串时省略。只在兜底关联时供 Core 核对（#1400）。
+   */
+  customer?: string;
+  /**
+   * metadata 里的 Top-up id（#1986）：带它是 Top-up 的补付，路由按
+   * 它分派到 Top-up 的推进（#1987）；缺失或不是非空字符串时省略
+   * （那就是首次付款的意图）。
+   */
+  topUpId?: string;
+}
+
 /** 验签通过后路由要推进的动作（ignored = 返回 200 且什么都不做）。 */
 export type StripeWebhookEvent =
   | { kind: "ignored" }
+  | ({ kind: "succeeded" } & PaymentIntentEventFields)
   | {
-      kind: "succeeded" | "failed";
-      jobId: string;
-      paymentIntentId: string;
       /**
-       * 事件体里的金额（最小货币单位）：succeeded 是实收 amount_received，
-       * failed 是 amount；缺失或不是非负整数时省略，不回落到另一个。
+       * 意图在失败终态上的状态（#3558）：只按事件类型推导，路由按它经
+       * failureReasonForSettledIntent 取原因码。
        */
-      amount?: number;
-      /** 事件体里的币种码，原样带出；缺失或不是非空字符串时省略。 */
-      currency?: string;
-      /**
-       * 事件体里 PaymentIntent 的 Stripe Customer id，原样带出；缺失或
-       * 不是非空字符串时省略。只在兜底关联时供 Core 核对（#1400）。
-       */
-      customer?: string;
-      /**
-       * metadata 里的 Top-up id（#1986）：带它是 Top-up 的补付，路由按
-       * 它分派到 Top-up 的推进（#1987）；缺失或不是非空字符串时省略
-       * （那就是首次付款的意图）。
-       */
-      topUpId?: string;
-    }
+      kind: "failed";
+      intentStatus: "requires_payment_method" | "canceled";
+    } & PaymentIntentEventFields
   | {
       kind: "refund";
       /** Stripe 退款号（re_…）。 */
@@ -152,13 +169,20 @@ function parseRefundEvent(
   };
 }
 
-const KIND_BY_EVENT_TYPE: ReadonlyMap<string, "succeeded" | "failed"> = new Map(
+// 事件类型 → 路由动作：failed 事件另带 intentStatus（#3558），只按
+// 事件类型推导，不读事件体里的 object.status（不可信，见头注释）。
+const KIND_BY_EVENT_TYPE: ReadonlyMap<
+  string,
+  | { kind: "succeeded" }
+  | { kind: "failed"; intentStatus: "requires_payment_method" | "canceled" }
+> = new Map([
+  ["payment_intent.succeeded", { kind: "succeeded" }],
   [
-    ["payment_intent.succeeded", "succeeded"],
-    ["payment_intent.payment_failed", "failed"],
-    ["payment_intent.canceled", "failed"],
+    "payment_intent.payment_failed",
+    { kind: "failed", intentStatus: "requires_payment_method" },
   ],
-);
+  ["payment_intent.canceled", { kind: "failed", intentStatus: "canceled" }],
+]);
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null;
@@ -236,8 +260,8 @@ export function parseStripeEvent(
     const created: unknown = event.created;
     return parseRefundEvent(eventData.object, created);
   }
-  const kind = KIND_BY_EVENT_TYPE.get(event.type);
-  if (kind === undefined) {
+  const action = KIND_BY_EVENT_TYPE.get(event.type);
+  if (action === undefined) {
     return { kind: "ignored" };
   }
   // data.object 的形状随事件类型变化（联合类型），且事件体是不可信输入：
@@ -272,7 +296,7 @@ export function parseStripeEvent(
   // （#1400）：amount_received 缺失或类型不对时不回落到 amount——那会
   // 把授权额当实收拿去核对。
   const amount: unknown =
-    kind === "succeeded" ? object.amount_received : object.amount;
+    action.kind === "succeeded" ? object.amount_received : object.amount;
   const currency: unknown = object.currency;
   // Stripe Customer（#1400，#1340 验收后续）：兜底关联时 Core 要拿它与
   // 付款记录上的 Customer id 核对。判型同上面区分在线 / 离线的那一处：
@@ -282,8 +306,7 @@ export function parseStripeEvent(
   // Top-up 的分派键（#1986）：metadata 里是非空字符串才带出。事件体是
   // 不可信输入，判型同上——缺失或类型不对只省略字段、不判 ignored
   const topUpId: unknown = isRecord(metadata) ? metadata.topUpId : undefined;
-  return {
-    kind,
+  const fields = {
     jobId,
     paymentIntentId: object.id,
     ...(typeof amount === "number" &&
@@ -295,6 +318,11 @@ export function parseStripeEvent(
     ...(isNonEmptyString(customer) ? { customer } : {}),
     ...(isNonEmptyString(topUpId) ? { topUpId } : {}),
   };
+  // intentStatus 只按事件类型推导（见 KIND_BY_EVENT_TYPE 与头注释），
+  // 事件体里的 object.status 不参与。
+  return action.kind === "failed"
+    ? { kind: "failed", intentStatus: action.intentStatus, ...fields }
+    : { kind: "succeeded", ...fields };
 }
 
 /** 是否 Stripe 验签失败——路由只把这一种错误转成 400，其余照常 500 让 Stripe 重试。 */

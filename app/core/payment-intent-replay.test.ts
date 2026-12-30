@@ -524,6 +524,30 @@ describe("paymentIntentReplayRule（advanceToNow 注入 dueRules）", () => {
     expect(opsAlertLines(alert)).toEqual([]);
   });
 
+  it("webhook 先判失败的单（failed、无原因码）不在重放范围：不补写原因码、也不再建 PaymentIntent（#3558 第 1 步核实现状）", async () => {
+    const { clock, repo, payments, notifier, marketplace } = await setup();
+    const job = await stuckPendingJob(repo, {
+      customer: SAVED_CUSTOMER,
+    });
+    // 旧 webhook 判失败后的形状：付款记录已 failed、原因码为空
+    //（重放规则只挑 pending 无 intent 的记录，failed 的单永远轮不到）
+    expect(await repo.settleJobPayment(job.id, "failed", [])).toBe(true);
+    const createSpy = vi.spyOn(payments, "createPaymentIntent");
+    const alert = vi.spyOn(console, "error").mockImplementation(() => {});
+
+    clock.set(new Date(NOW.getTime() + HOUR_MS));
+    await marketplace.advanceToNow();
+
+    const payment = await repo.getJobPayment(job.id);
+    expect(payment).toMatchObject({ status: "failed" });
+    expect(payment?.paymentIntentId).toBeUndefined();
+    expect(payment).not.toHaveProperty("failureReason");
+    expect((await marketplace.getJob(job.id))?.status).toBe("paymentFailed");
+    expect(createSpy).not.toHaveBeenCalled();
+    expect(notifier.items).toEqual([]);
+    expect(opsAlertLines(alert)).toEqual([]);
+  });
+
   it("补存成功后重放返回 succeeded：只补存 intent id，不在这里推进状态也不记账（留给 webhook 和超时对账）", async () => {
     const { clock, repo, payments, notifier, marketplace } = await setup();
     const job = await stuckPendingJob(repo, {

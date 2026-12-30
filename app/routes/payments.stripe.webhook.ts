@@ -21,6 +21,7 @@ import {
   getServerNotifier,
 } from "../core/marketplace.server";
 import { opsAlert } from "../core/ops-alert";
+import { failureReasonForSettledIntent } from "../core/payment-reconcile";
 import { getServerRepository } from "../db/repository.server";
 import {
   isStripeSignatureError,
@@ -93,11 +94,13 @@ export async function action({
         if (event.topUpId !== undefined) {
           break;
         }
-        // reason 不传：事件的失败原因不入库，原因码由调度重放写（#1127）。
+        // 原因码按事件类型经对账共用的映射出（#3558）：webhook 先到的
+        // 单与超时对账写同一个码；后到的一方不覆盖——settleJobPayment
+        // 只在本次结算生效时写（#1121）。
         await getServerMarketplace().failJobPayment(
           event.jobId,
           event.paymentIntentId,
-          undefined,
+          failureReasonForSettledIntent(event.intentStatus),
           {
             amount: event.amount,
             currency: event.currency,
