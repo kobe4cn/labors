@@ -11016,6 +11016,84 @@ describe("/requester/jobs/:jobId action：取消（#394）", () => {
     expect(await jobLedger(job.id)).toHaveLength(ledgerBefore);
   });
 
+  // #3539：取消 catch 里的重读不再整表 listAssignments，换成
+  // listAssignmentsForJobs([job.id])。换上计数仓库后，加 100 条别的 Job
+  // 的 Assignment 前后整份 repo 调用表一致——回归成整表读时变红。
+  it("取消出错重读不再整表读取（#3539）：加 100 条别的 Job 的 Assignment 前后整份 repo 调用一致；listAssignments 0 次，listAssignmentsForJobs 只收本 Job", async () => {
+    const { requesterJobDetail, commitLogin, marketplace } = await loadRoutes();
+    const { job } = await seedEvidenceSubmitted(marketplace);
+    const cookie = await commitLogin(new Request("http://x/"), "requester-1");
+    const ledgerBefore = (await jobLedger(job.id)).length;
+    // 计数代理换上后，路由侧的直读（开头 loadRequesterJobAccess 与 catch
+    // 里的重读）都走代理；marketplace 造数命令已捕获原仓库，不计入。
+    const repo = workerRouteState.repo!;
+    const counted = countingProxy(repo);
+    workerRouteState.repo = counted.proxy;
+    const forJobsSpy = vi.spyOn(repo, "listAssignmentsForJobs");
+    const runAction = async () => {
+      counted.reset();
+      return (await requesterJobDetail.action(
+        formActionArgs(job.id, { intent: "cancel" }, { Cookie: cookie }),
+      )) as {
+        data: { conflict: boolean; intent?: string };
+        init: ResponseInit;
+      };
+    };
+
+    const first = await runAction();
+    // evidenceSubmitted 不能取消：走 catch 的重读，409 conflict。
+    expect(first.init.status).toBe(409);
+    expect(first.data.intent).toBe("cancel");
+    const few = { ...counted.calls };
+    // access 读 1 次 + Core cancelJob 自己的核对读 1 次（#3299 起按 Job）
+    // + catch 重读 1 次，全是按 Job 读；整表 listAssignments 0 次。
+    expect(few.listAssignmentsForJobs).toBe(3);
+    expect(few.listAssignments).toBeUndefined();
+
+    // 100 条别的 Job 的 Assignment：别的 Requester 的单（不该进 jobIds）
+    // 逐张被 worker-noise 直接走仓库层 Grab，slot 错开时间窗（#479 的
+    // 重叠拦截按工人算）。
+    for (const slot of Array.from({ length: 100 }, (_, i) => i + 1)) {
+      const offset = slot * 3 * 3_600_000;
+      const otherJob = await repo.saveJob({
+        requesterId: "requester-noise",
+        title: `Someone else's job ${slot}`,
+        description: { text: "Not yours", lang: "en" },
+        price: 9000,
+        timeWindow: {
+          start: new Date(new Date("2027-02-08T20:00:00Z").getTime() + offset),
+          end: new Date(new Date("2027-02-08T22:00:00Z").getTime() + offset),
+        },
+        status: "open",
+        publishedAt: new Date("2027-01-01T00:00:00Z"),
+      });
+      const claimed = await repo.claimJob(
+        otherJob.id,
+        "worker-noise",
+        new Date("2027-02-09T00:00:00Z"),
+      );
+      if (claimed === undefined) {
+        throw new Error(`claimJob(第 ${slot} 张) 意外返回 undefined`);
+      }
+    }
+
+    const again = await runAction();
+    expect(again.init.status).toBe(409);
+    const many = { ...counted.calls };
+    expect(many).toEqual(few);
+    // 传入的 jobIds 每次都只有本 Job（两轮各 3 次），100 张别人的单不在里面。
+    expect(forJobsSpy.mock.calls.map((call) => call[0])).toEqual([
+      [job.id],
+      [job.id],
+      [job.id],
+      [job.id],
+      [job.id],
+      [job.id],
+    ]);
+    // 失败路径无副作用：账本没动。
+    expect(await jobLedger(job.id)).toHaveLength(ledgerBefore);
+  });
+
   it("Grab 后取消时其他错误不被吞成 409：cancelJob 抛错且状态仍可取消 → 原样抛出（#784）", async () => {
     const { requesterJobDetail, commitLogin, marketplace } = await loadRoutes();
     const job = await publishMyJob(marketplace);

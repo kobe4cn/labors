@@ -2341,7 +2341,9 @@ export async function action({ request, params }: Route.ActionArgs) {
       // 一条（#2602，与 cancelJob 一致），已判 No-show 的也算可取消。
       const [latestJob, latestAssignments] = await Promise.all([
         repo.getJob(job.id),
-        repo.listAssignments(),
+        // 只读本 Job 的 Assignment（#3539）：与开头 loadRequesterJobAccess
+        // 的读法同口径，不整表扫。
+        repo.listAssignmentsForJobs([job.id]),
       ]);
       const latestActive = currentAssignmentForJob(latestAssignments, job.id);
       const stillCancellable =

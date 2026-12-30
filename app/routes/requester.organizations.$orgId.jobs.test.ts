@@ -9,7 +9,8 @@
 //    没有 Job 时显示空状态。Organization 名下的单不出现付款链接（付款页
 //    对组织单一律 404）。
 // 3. 查库次数固定：1 张与 5 张本组织单（另加别的组织的单）时，成员关系与
-//    三份列表都只查一次，不随这个组织的 Job 数与全平台 Job 数增长。
+//    三份列表都只查一次，不随这个组织的 Job 数与全平台 Job 数增长；
+//    Assignment 只按本组织的 Job 查一次（#3539），别的组织的单不进 jobIds。
 import { randomUUID } from "node:crypto";
 import { createElement, type ComponentType } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
@@ -542,7 +543,7 @@ describe("/requester/organizations/:orgId/jobs：查库次数固定", () => {
       const spies = [
         "getOrganizationMember",
         "listJobs",
-        "listAssignments",
+        "listAssignmentsForJobs",
         "listLedgerEntries",
       ].map((name) =>
         vi.spyOn(repo as unknown as Record<string, () => unknown>, name),
@@ -553,6 +554,13 @@ describe("/requester/organizations/:orgId/jobs：查库次数固定", () => {
         for (const spy of spies) {
           expect(spy).toHaveBeenCalledTimes(1);
         }
+        // #3539：Assignment 只按本组织的 Job 一次查回，jobIds 与列表行
+        // 是同一批单（顺序各自来自查询，按集合比对），别的组织的单不进
+        // jobIds。
+        const forJobsArgs = spies[2]!.mock.calls[0] as unknown as [string[]];
+        expect([...forJobsArgs[0]].sort()).toEqual(
+          data.rows.map((row) => row.id).sort(),
+        );
       } finally {
         for (const spy of spies) {
           spy.mockRestore();
