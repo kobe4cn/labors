@@ -49,13 +49,13 @@ function readRequestBodies(): Promise<unknown> {
 
 /** POST / PUT / PATCH 以外不带请求体（fetch 不允许 GET 带体）。 */
 function request(
-  method: "GET" | "POST" | "PUT",
+  method: "GET" | "POST" | "PUT" | "DELETE",
   pathAndQuery: string,
   body?: string,
 ): Promise<Response> {
   return fetch(stub.baseUrl + pathAndQuery, {
     method,
-    body: method === "GET" ? undefined : body,
+    body: method === "GET" || method === "DELETE" ? undefined : body,
   });
 }
 
@@ -605,6 +605,16 @@ describe("外部服务桩：登记创建 PaymentIntent 持续限流的金额（#
     // 一条都没登记上：创建请求照旧 200。
     const created = await request("POST", "/v1/payment_intents", limitedForm);
     expect(created.status).toBe(200);
+  });
+
+  it("DELETE 控制路由清空登记：之后同一金额恢复回 200 建意图", async () => {
+    routeStripePaymentIntents(stub);
+    await registerRateLimitedAmount(JSON.stringify({ amount: 35107 }));
+    expect((await request("POST", "/v1/payment_intents", limitedForm)).status).toBe(429);
+    const cleared = await request("DELETE", "/__stub/stripe-rate-limited-amounts", "");
+    expect(cleared.status).toBe(200);
+    expect(stub.rateLimitedAmounts.size).toBe(0);
+    expect((await request("POST", "/v1/payment_intents", limitedForm)).status).toBe(200);
   });
 
   it("限流登记按桩实例隔离：别的桩登记过的金额，新桩照旧建意图", async () => {

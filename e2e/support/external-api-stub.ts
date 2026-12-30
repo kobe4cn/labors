@@ -193,3 +193,14 @@ export async function registerStubRateLimitedAmount(
     throw new Error(`外部服务桩登记限流金额失败：HTTP ${response.status}`);
   }
 }
+
+/** 清空桩里登记的限流金额（DELETE /__stub/stripe-rate-limited-amounts，#3510）：之后建意图恢复正常。 */
+export async function clearStubRateLimitedAmounts(): Promise<void> {
+  const response = await fetch(
+    `${stubUrl}/__stub/stripe-rate-limited-amounts`,
+    { method: "DELETE" },
+  );
+  if (response.status !== 200) {
+    throw new Error(`外部服务桩清空限流金额失败：HTTP ${response.status}`);
+  }
+}

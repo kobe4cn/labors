@@ -12,7 +12,7 @@
 // 创建与按号查（#1994）用 routeStripePaymentIntents(stub)；按 PaymentIntent
 // 登记「退款回 pending」用控制路由 POST /__stub/stripe-refund-pending-intents
 //（#2977）；按金额登记「创建 PaymentIntent 持续回 429」用控制路由
-// POST /__stub/stripe-rate-limited-amounts（#3510）；AddressFinder 的
+// POST /__stub/stripe-rate-limited-amounts，DELETE 同路径清空（#3510）；AddressFinder 的
 // 地址详情用 routeAddressFinderMetadata（scripts/address-finder-stub.ts，#1832）。
 //
 // 记录（跨进程经控制路由读，见 startExternalApiStub）：每条上游请求的
@@ -515,6 +515,15 @@ async function handle(
       }
       rateLimitedAmounts.add(amount);
       respondJson(res, { amount });
+      return;
+    }
+    // 清空限流登记：e2e 用它恢复正常建意图，并在 afterAll 里收尾，不串到后续用例。
+    if (
+      req.method === "DELETE" &&
+      url.pathname === STRIPE_RATE_LIMITED_AMOUNTS_CONTROL_PATH
+    ) {
+      rateLimitedAmounts.clear();
+      respondJson(res, { cleared: true });
       return;
     }
     res.writeHead(404).end();

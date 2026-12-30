@@ -17,8 +17,10 @@
 // 这些字段，jobId 发布前拿不到，金额是唯一能由 e2e 控制、又不改产品代码
 // 的字段。价格用不常见的 NZ$351.07：登记的金额不碰同库别的 spec 的发单。
 // 登记后一直有效（中英两轮、--repeat-each 的重跑都拦同一个金额，Set 重复
-// 登记无副作用）；失败单本来就是 paymentFailed、不在可抢列表，afterAll
-// 不用取消。
+// 登记无副作用）；失败单本来就是 paymentFailed、不在可抢列表，不用取消。
+// 中文轮之后清空登记（DELETE 控制路由），用回填的表单再发一次，断言恢复
+// 后跳付款页、只建 1 次意图、只多 1 张单；afterAll 再清空一次，并把这张
+// 单补到账确认后取消。
 //
 // 每轮在确认页合计卡上读 Total due 换算成分再登记（不按费率自己算——
 // 别的 spec 可能改过全局费率），并读确认步骤带去 publish 的隐藏字段
@@ -34,12 +36,14 @@ import { expect, test, type BrowserContext, type Page } from "@playwright/test";
 
 import type { Lang } from "../app/i18n";
 
-import { pool, repo } from "./support/db";
+import { marketplace, pool, repo } from "./support/db";
 import {
+  clearStubRateLimitedAmounts,
   registerStubRateLimitedAmount,
   stubPaymentIntentAmounts,
 } from "./support/external-api-stub";
 import { switchLang } from "./support/lang";
+import { cancelE2eJob } from "./support/flow";
 import { loginSoon } from "./support/login";
 import { clickNav, forbidDirectNavigation } from "./support/navigation";
 
@@ -113,6 +117,8 @@ const LABELS: Record<Lang, { navItem: RegExp; confirm: string; review: string; p
 
 let context: BrowserContext | undefined;
 let page: Page | undefined;
+/** 恢复后发布成功的 Job：afterAll 补到账确认转 open 再取消（同 requester-post-job-fee-rates）。 */
+const publishedJobIds: string[] = [];
 
 test.beforeAll(async ({ browser }) => {
   test.setTimeout(180_000);
@@ -126,12 +132,25 @@ test.beforeAll(async ({ browser }) => {
     viewport: DESKTOP,
   });
   page = await context.newPage();
+  // 恢复后发布会跳付款页：挡掉 Stripe.js，不出外网（同 requester-post-job-fee-rates）。
+  await page.route("https://js.stripe.com/**", (route) => route.abort());
   // 发码 60 秒限频：worker 重启后的重跑撞 too_soon 时等出窗口重试一次。
   await loginSoon(page, REQUESTER.phone, "/");
 });
 
 test.afterAll(async () => {
-  // 失败单是 paymentFailed，不在可抢列表里，不用取消（见文件头）。
+  // 限流登记清空，不串到后续用例；失败单是 paymentFailed，不用取消（见文件头）。
+  await clearStubRateLimitedAmounts();
+  const requesterId = (await repo.getUserByPhone(REQUESTER.phone))?.id;
+  for (const jobId of publishedJobIds) {
+    if ((await repo.getJob(jobId))?.status === "pendingPayment") {
+      const payment = await repo.getJobPayment(jobId);
+      await marketplace().confirmJobPayment(jobId, payment?.paymentIntentId);
+    }
+    if ((await repo.getJob(jobId))?.status === "open" && requesterId !== undefined) {
+      await cancelE2eJob(requesterId, jobId);
+    }
+  }
   if (context !== undefined) {
     await context.close();
   }
@@ -281,4 +300,28 @@ test("发单遇 Stripe 持续限流：中英文提示、表单回填、paymentFa
   await publishAndExpectRateLimited(requesterPage, "en");
   await switchLang(requesterPage, "zh-CN");
   await publishAndExpectRateLimited(requesterPage, "zh-CN");
+
+  // 限流解除后，用回填的表单再发一次：跳付款页，只建 1 次意图、1 张新单。
+  await clearStubRateLimitedAmounts();
+  await requesterPage.getByRole("button", { name: LABELS["zh-CN"].confirm }).click();
+  await expect(
+    requesterPage.getByText(LABELS["zh-CN"].review, { exact: true }),
+  ).toHaveCount(1);
+  const intentAmountsBefore = (await stubPaymentIntentAmounts()).length;
+  const total = await totalDueCents(requesterPage, "zh-CN");
+  const token = await requesterPage
+    .locator('input[name="submissionToken"]')
+    .inputValue();
+  await Promise.all([
+    requesterPage.waitForURL(/\/requester\/jobs\/[^/]+\/pay$/),
+    requesterPage.getByRole("button", { name: LABELS["zh-CN"].publish }).click(),
+  ]);
+  const jobId = new URL(requesterPage.url()).pathname.split("/")[3]!;
+  publishedJobIds.push(jobId);
+  expect((await repo.findJobBySubmissionToken(token))?.id).toBe(jobId);
+  expect((await repo.getJob(jobId))?.status).toBe("pendingPayment");
+  expect((await repo.getJobPayment(jobId))?.paymentIntentId).toBeDefined();
+  expect(
+    (await stubPaymentIntentAmounts()).slice(intentAmountsBefore),
+  ).toEqual([total]);
 });
