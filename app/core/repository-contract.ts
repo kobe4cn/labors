@@ -1893,8 +1893,9 @@ export function repositoryContract(
           }),
         );
         // favorite 在专属期内、priority 在 Priority Window 内；expired
-        // 全过、grabbed 非 open、boundary 恰好压线都不算。
-        expect(result).toEqual([favorite.id, priority.id]);
+        // 全过、grabbed 非 open、boundary 恰好压线都不算。Map 的键序不在
+        // 契约里（PG 查询没有 ORDER BY，顺序随执行计划变），按集合比。
+        expect([...result].sort()).toEqual([favorite.id, priority.id].sort());
       });
 
       it("categoryIds 为空：pick 拿到空候选与空阶段，pageJobs 为空、result 原样带回", async () => {
