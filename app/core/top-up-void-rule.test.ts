@@ -378,12 +378,14 @@ describe("topUpVoidRule（advanceToNow 注入 dueRules）", () => {
     const jobId = awaiting.id;
     // 未包装的 marketplace：加价只记待补付。加价读账本时插入 Grab
     //（写法同 marketplace.test.ts #482 的并发用例）：Job 按旧价 grabbed
-    const original = repo.listLedgerEntries.bind(repo);
-    vi.spyOn(repo, "listLedgerEntries").mockImplementationOnce(async () => {
-      const snapshot = await original();
-      await marketplace.grab("w1", jobId);
-      return snapshot;
-    });
+    const original = repo.listLedgerEntriesForJob.bind(repo);
+    vi.spyOn(repo, "listLedgerEntriesForJob").mockImplementationOnce(
+      async (jobId) => {
+        const snapshot = await original(jobId);
+        await marketplace.grab("w1", jobId);
+        return snapshot;
+      },
+    );
     const result = await marketplace.changeJobPrice("r1", jobId, 12_000);
     assert(result.kind === "topUpPending");
     const topUpId = result.topUp.id;

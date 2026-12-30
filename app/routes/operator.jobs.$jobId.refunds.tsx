@@ -88,10 +88,9 @@ export async function loader({ request, params }: Route.LoaderArgs) {
   // 本 Job 的 Guarantee 赔付分录（#3057）：失败退款行按它标来源，登记
   // 过线下转账的分录已不在 voidableRefunds 里（存储层排除）。
   const guaranteeEntryIds = new Set(
-    (await getServerRepository().listLedgerEntries())
+    (await getServerRepository().listLedgerEntriesForJob(params.jobId))
       .filter(
         (entry) =>
-          entry.jobId === params.jobId &&
           entry.from === "GUARANTEE" &&
           entry.to.startsWith("REQUESTER:"),
       )
@@ -116,8 +115,8 @@ export async function loader({ request, params }: Route.LoaderArgs) {
         voidable: now.getTime() >= voidableFrom.getTime(),
         voidableAt: voidableFrom.toISOString(),
         // 来源是不是 Guarantee 赔付（#3057）：判定口径与命令一致——分录
-        // GUARANTEE 出账给 REQUESTER。分录一次全查再按 Job 过滤（job-
-        // detail 同款单查询，查询次数不随数据量增长）。
+        // GUARANTEE 出账给 REQUESTER。分录按本 Job 一次查出（job-detail
+        // 同款按单查询，查询次数不随数据量增长，#3573）。
         guarantee: guaranteeEntryIds.has(refund.ledgerEntryId),
       };
     });

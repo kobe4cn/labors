@@ -544,9 +544,14 @@ describe("/requester/organizations/:orgId/jobs：查库次数固定", () => {
         "getOrganizationMember",
         "listJobs",
         "listAssignmentsForJobs",
-        "listLedgerEntries",
+        "listLedgerEntriesForJobs",
       ].map((name) =>
         vi.spyOn(repo as unknown as Record<string, () => unknown>, name),
+      );
+      // #3573：账本改按本页 Job 批量读，不再整表读。
+      const wholeLedgerSpy = vi.spyOn(
+        repo as unknown as Record<string, () => unknown>,
+        "listLedgerEntries",
       );
       try {
         const data = await loader(loaderArgs(org.id, { Cookie: cookie }));
@@ -554,6 +559,11 @@ describe("/requester/organizations/:orgId/jobs：查库次数固定", () => {
         for (const spy of spies) {
           expect(spy).toHaveBeenCalledTimes(1);
         }
+        expect(wholeLedgerSpy).not.toHaveBeenCalled();
+        const ledgerArgs = spies[3]!.mock.calls[0] as unknown as [string[]];
+        expect([...ledgerArgs[0]].sort()).toEqual(
+          data.rows.map((row) => row.id).sort(),
+        );
         // #3539：Assignment 只按本组织的 Job 一次查回，jobIds 与列表行
         // 是同一批单（顺序各自来自查询，按集合比对），别的组织的单不进
         // jobIds。
@@ -565,6 +575,7 @@ describe("/requester/organizations/:orgId/jobs：查库次数固定", () => {
         for (const spy of spies) {
           spy.mockRestore();
         }
+        wholeLedgerSpy.mockRestore();
       }
     }
   });
