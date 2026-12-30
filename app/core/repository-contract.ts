@@ -2950,6 +2950,121 @@ export function repositoryContract(
       ).toEqual([grabbed]);
     });
 
+    // #3544：getReliabilities 改走的按工人批量读取，一条查询、不随全表
+    // 增长。只含这些 Worker 的全部行（任何状态，含放弃的旧行与 No-show
+    // 行），按写入顺序（seq）升序；workerIds 为空不查库返回 []，形状
+    // 不合法的 id 忽略、去重后再查。
+    it("listAssignmentsForWorkers 只返回这些工人的 Assignment：任何状态（含放弃的旧行、No-show 行）都在，别的工人不串、按 seq 升序（#3544）", async () => {
+      const at = new Date("2026-01-05T09:30:00.000Z");
+      // 两个工人的行交错写入，锁「按 seq 排」而不是「按工人分块」；
+      // 时间窗错开，避开重叠拦截（#479）。
+      const grabbedJob = await repo.saveJob(newJobWithWindow(1, 9, 10));
+      const otherJob = await repo.saveJob(newJobWithWindow(2, 20, 21));
+      const abandonedJob = await repo.saveJob(newJobWithWindow(3, 11, 12));
+      const noShowJob = await repo.saveJob(newJobWithWindow(4, 13, 14));
+      const rejectedJob = await repo.saveJob(newJobWithWindow(5, 15, 16));
+
+      const grabbed = await claimOrFail(repo, grabbedJob.id, "worker-1");
+      const otherClaim = await claimOrFail(repo, otherJob.id, "worker-2");
+      const claimedAbandoned = await claimOrFail(
+        repo,
+        abandonedJob.id,
+        "worker-1",
+      );
+      const claimedNoShow = await claimOrFail(repo, noShowJob.id, "worker-1");
+      const claimedRejected = await claimOrFail(
+        repo,
+        rejectedJob.id,
+        "worker-2",
+      );
+
+      // 四种状态各一单：grabbed 在用、rejected 打回、放弃（withdrawn +
+      // abandonedAt，Job 回 open）、No-show（withdrawn + noShowAt）。
+      expect(
+        await repo.transitionAssignment(
+          { ...claimedRejected, status: "rejected" },
+          preWithoutVariations("grabbed", 0),
+        ),
+      ).toBeDefined();
+      expect(
+        await repo.transitionAssignmentAndJobWithEntries(
+          { ...claimedAbandoned, status: "withdrawn", abandonedAt: at },
+          preWithoutVariations("grabbed", 0),
+          "open",
+          [],
+        ),
+      ).toBeDefined();
+      expect(
+        await repo.transitionAssignment(
+          { ...claimedNoShow, status: "withdrawn", noShowAt: at },
+          preWithoutVariations("grabbed", 0),
+        ),
+      ).toBeDefined();
+      // 放弃后 Job 回 open，别的工人再抢：同一 Job 上旧行在前、新行在后，
+      // worker-2 查到自己这份历史。
+      const regrabbed = await claimOrFail(repo, abandonedJob.id, "worker-2");
+
+      // 前置：这些行都在库里、worker-2 也有自己的行（过滤不是因为不存在）。
+      const stored = await repo.listAssignments();
+      expect(stored.some((a) => a.id === claimedRejected.id)).toBe(true);
+      const wantedWorkers = ["worker-1", "worker-2"];
+      const expected = stored.filter((a) =>
+        wantedWorkers.includes(a.workerId),
+      );
+      // 只返回这些工人的行、按 seq 升序（= 写入顺序：grabbed、w2 的
+      // otherClaim、放弃行、No-show 行、w2 的打回行、重抢行）；对象是
+      // 拷贝（同 listAssignments 的 copy 写法，内部态不漏出去）。
+      expect(expected.map((a) => a.id)).toEqual([
+        grabbed.id,
+        otherClaim.id,
+        claimedAbandoned.id,
+        claimedNoShow.id,
+        claimedRejected.id,
+        regrabbed.id,
+      ]);
+      expect(await repo.listAssignmentsForWorkers(wantedWorkers)).toEqual(
+        expected,
+      );
+      // 单个工人也一样；放弃的旧行（abandonedAt 有值）与 No-show 行都在。
+      expect(await repo.listAssignmentsForWorkers(["worker-1"])).toEqual(
+        expected.filter((a) => a.workerId === "worker-1"),
+      );
+      // 重复 id 去重后仍是一份全量（Set 口径）。
+      expect(
+        await repo.listAssignmentsForWorkers(["worker-1", "worker-1"]),
+      ).toEqual(expected.filter((a) => a.workerId === "worker-1"));
+      // 没有行的工人返回空数组。
+      expect(await repo.listAssignmentsForWorkers(["worker-3"])).toEqual([]);
+    });
+
+    // 空数组不查库、返回 []；形状非法的 id（控制字符、斜杠、全角斜杠、
+    // 空串、超长串）忽略——全部非法时同样返回 []（#3544）。
+    it.each([
+      { workerIds: [], label: "空数组" },
+      {
+        workerIds: ["\u0000worker", "worker/1", "worker／1", "", "x".repeat(129)],
+        label: "全非法",
+      },
+    ])("listAssignmentsForWorkers 对 $label 的 workerIds 返回 []", async ({
+      workerIds,
+    }) => {
+      expect(await repo.listAssignmentsForWorkers(workerIds)).toEqual([]);
+    });
+
+    // 混合合法与非法的 id：非法的忽略，合法的照常查出（#3544）。
+    it("listAssignmentsForWorkers 对混合合法与非法的 workerIds 忽略非法、查出合法 id 的行", async () => {
+      const grabbedJob = await repo.saveJob(newJobWithWindow(1, 9, 10));
+      const grabbed = await claimOrFail(repo, grabbedJob.id, "worker-1");
+      expect(
+        await repo.listAssignmentsForWorkers([
+          "\u0000worker",
+          "worker/1",
+          "",
+          "worker-1",
+        ]),
+      ).toEqual([grabbed]);
+    });
+
     // #3540：后台到期规则的窄查询（#3541 接入）。status 命中或 id 命中
     // 都返回、一条查询按 seq 升序；两个集合都空不查库，形状非法的 id
     // 忽略（PG 侧的查询次数与索引另有 pool.query 计数 + EXPLAIN 用例）。

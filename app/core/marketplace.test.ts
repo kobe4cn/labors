@@ -228,6 +228,26 @@ class ListAssignmentsCountingRepo extends InMemoryRepository {
   }
 }
 
+/**
+ * 数 getReliabilities 查库次数的仓库（#3544）：整表读 listAssignments
+ * 的调用必须是 0 次，批量读 listAssignmentsForWorkers 每次调用恰好一次
+ * 且参数是去重后的请求 workerIds——回归成整表读或按人逐个查时计数变红。
+ */
+class GetReliabilitiesCountingRepo extends InMemoryRepository {
+  listAssignmentsCalls = 0;
+  listAssignmentsForWorkersArgs: string[][] = [];
+  override async listAssignments(): Promise<Assignment[]> {
+    this.listAssignmentsCalls += 1;
+    return super.listAssignments();
+  }
+  override async listAssignmentsForWorkers(
+    workerIds: readonly string[],
+  ): Promise<Assignment[]> {
+    this.listAssignmentsForWorkersArgs.push([...workerIds]);
+    return super.listAssignmentsForWorkers(workerIds);
+  }
+}
+
 async function setup(options?: SetupOptions) {
   const clock = new FakeClock(NOW);
   activeClock = clock;
@@ -8612,10 +8632,10 @@ describe("getReliability（#897）", () => {
 });
 
 describe("getReliabilities（#2818 Bonus 候选名单的批量读取）", () => {
-  it("两个 Worker 的结果与逐个 getReliability 相同；listAssignments 只调 1 次", async () => {
+  it("两个 Worker 的结果与逐个 getReliability 相同；listAssignmentsForWorkers 只调 1 次（#3544）", async () => {
     const { marketplace, repo, clock } = await setup();
-    // w1 开工后放弃 2 次（40 分），w2 放弃 1 次（70 分）：批量的结果必须
-    // 与逐个读完全一致（同一份预取列表）。
+    // w1 开工后放弃 2 次（各 30 分，剩 40 分），w2 放弃 1 次（剩 70 分）：
+    // 批量的结果必须与逐个读完全一致（同一份预取列表）。
     const windows = [
       { start: "2026-12-09T09:00:00.000Z", publish: "2026-12-10T08:00:00.000Z", end: "2026-12-10T12:00:00.000Z" },
       { start: "2026-12-11T09:00:00.000Z", publish: "2026-12-12T08:00:00.000Z", end: "2026-12-12T12:00:00.000Z" },
@@ -8647,10 +8667,10 @@ describe("getReliabilities（#2818 Bonus 候选名单的批量读取）", () => 
     const singleW2 = await marketplace.getReliability("w2");
 
     let listCalls = 0;
-    const originalListAssignments = repo.listAssignments.bind(repo);
-    repo.listAssignments = async () => {
+    const originalListForWorkers = repo.listAssignmentsForWorkers.bind(repo);
+    repo.listAssignmentsForWorkers = async (workerIds) => {
       listCalls += 1;
-      return originalListAssignments();
+      return originalListForWorkers(workerIds);
     };
 
     const batch = await marketplace.getReliabilities(["w1", "w2"]);
@@ -8661,13 +8681,13 @@ describe("getReliabilities（#2818 Bonus 候选名单的批量读取）", () => 
     expect(batch.get("w2")).toEqual(singleW2);
   });
 
-  it("重复 id 去重后仍只读一次全表，同一 id 一项", async () => {
+  it("重复 id 去重后仍只读一次，同一 id 一项（#3544）", async () => {
     const { marketplace, repo } = await setup();
     let listCalls = 0;
-    const originalListAssignments = repo.listAssignments.bind(repo);
-    repo.listAssignments = async () => {
+    const originalListForWorkers = repo.listAssignmentsForWorkers.bind(repo);
+    repo.listAssignmentsForWorkers = async (workerIds) => {
       listCalls += 1;
-      return originalListAssignments();
+      return originalListForWorkers(workerIds);
     };
 
     const batch = await marketplace.getReliabilities(["w1", "w1"]);
@@ -8677,19 +8697,172 @@ describe("getReliabilities（#2818 Bonus 候选名单的批量读取）", () => 
     expect(batch.get("w1")?.score).toBe(100);
   });
 
-  it("空数组：空 Map，不读库", async () => {
+  it("空数组：空 Map，不读库（#3544）", async () => {
     const { marketplace, repo } = await setup();
     let listCalls = 0;
+    let forWorkersCalls = 0;
     const originalListAssignments = repo.listAssignments.bind(repo);
     repo.listAssignments = async () => {
       listCalls += 1;
       return originalListAssignments();
     };
+    const originalListForWorkers = repo.listAssignmentsForWorkers.bind(repo);
+    repo.listAssignmentsForWorkers = async (workerIds) => {
+      forWorkersCalls += 1;
+      return originalListForWorkers(workerIds);
+    };
 
     const batch = await marketplace.getReliabilities([]);
 
     expect(listCalls).toBe(0);
+    expect(forWorkersCalls).toBe(0);
     expect(batch.size).toBe(0);
+  });
+
+  // #3544：getReliabilities 不再整表读取。换成计数仓库后，listAssignments
+  // 的调用必须是 0 次、listAssignmentsForWorkers 每次调用恰好一次且参数
+  // 是去重后的请求 workerIds——回归成整表读或按人逐个查时计数变红。
+  it("不再整表读取：listAssignments 0 次、listAssignmentsForWorkers 一次且参数为请求的 workerIds；加 100 条别的工人的 Assignment 前后调用表一致（#3544）", async () => {
+    const repo = new GetReliabilitiesCountingRepo();
+    const { marketplace, clock } = await setup({ repo });
+    // w1 开工后到点放弃 1 次（afterStart，扣 30），w2 无任何行：批量
+    // 结果有内容可比对。别的工人的 100 张单在拨钟前发（发布要求窗口
+    // 起点在未来），拨钟只为让放弃落在窗口开始后。
+    const job = await marketplace.publishJob({
+      ...publishInput("r1"),
+      timeWindow: {
+        start: new Date("2026-12-09T09:00:00.000Z"),
+        end: new Date("2026-12-09T12:00:00.000Z"),
+      },
+    });
+    const w1Assignment = await marketplace.grab("w1", job.id);
+    // 加 100 条别的工人的 Assignment（每个别的工人各抢一张单）：查询
+    // 次数与参数必须一模一样——不随全表数据量增长（#1101）。
+    for (let i = 0; i < 100; i += 1) {
+      const otherJob = await marketplace.publishJob(publishInput("r1"));
+      await marketplace.grab(`other-${i}`, otherJob.id);
+    }
+    clock.set(new Date("2026-12-09T09:30:00.000Z"));
+    await marketplace.abandon("w1", w1Assignment.id);
+
+    const read = async () => {
+      repo.listAssignmentsCalls = 0;
+      repo.listAssignmentsForWorkersArgs = [];
+      const batch = await marketplace.getReliabilities(["w1", "w2"]);
+      return {
+        listAssignments: repo.listAssignmentsCalls,
+        forWorkersArgs: repo.listAssignmentsForWorkersArgs,
+        batch,
+      };
+    };
+
+    const before = await read();
+    expect(before.listAssignments).toBe(0);
+    expect(before.forWorkersArgs).toEqual([["w1", "w2"]]);
+    expect(before.batch.get("w1")?.score).toBe(
+      100 - RELIABILITY_CONFIG.deductions.afterStart,
+    );
+    expect(before.batch.get("w2")?.score).toBe(100);
+
+    const after = await read();
+    expect(after.listAssignments).toBe(0);
+    expect(after.forWorkersArgs).toEqual(before.forWorkersArgs);
+    expect(after.batch).toEqual(before.batch);
+  });
+
+  // 语义等价（#3544）：改前的实现是整表读一条再按人过滤，改后是按工人
+  // 批量读一条。放弃后重抢的历史里同一 Job 上旧行在前、新行在后，批量
+  // 读的合并列表必须还按 workerId 过滤得干净——各工人的结果与逐个
+  // getReliability（按人读，未改的路径）完全一致。
+  it("放弃后重抢的历史下：各工人的结果与逐个 getReliability 相同（#3544）", async () => {
+    const { marketplace, clock } = await setup();
+    // w1 抢后在窗口开始前放弃（Job 回 open；开始后放弃 Job 会转
+    // expired、没法重抢），w2 在同一 Job 上重抢：同一 Job 两个工人的
+    // 行交错在同一份批量结果里。开始前放弃是 heavy 档（扣 15）。
+    const job1 = await marketplace.publishJob({
+      ...publishInput("r1"),
+      timeWindow: {
+        start: new Date("2026-12-09T09:00:00.000Z"),
+        end: new Date("2026-12-09T12:00:00.000Z"),
+      },
+    });
+    const w1First = await marketplace.grab("w1", job1.id);
+    clock.set(new Date("2026-12-09T08:00:00.000Z"));
+    await marketplace.abandon("w1", w1First.id);
+    await marketplace.grab("w2", job1.id);
+    // w1 在另一张单再放弃一次（开始后，afterStart 扣 30）：w1 的历史
+    // 跨两个 Job、两种档位。
+    const job2 = await marketplace.publishJob({
+      ...publishInput("r1"),
+      timeWindow: {
+        start: new Date("2026-12-11T09:00:00.000Z"),
+        end: new Date("2026-12-11T12:00:00.000Z"),
+      },
+    });
+    const w1Second = await marketplace.grab("w1", job2.id);
+    clock.set(new Date("2026-12-11T09:30:00.000Z"));
+    await marketplace.abandon("w1", w1Second.id);
+
+    const singleW1 = await marketplace.getReliability("w1");
+    const singleW2 = await marketplace.getReliability("w2");
+
+    const batch = await marketplace.getReliabilities(["w1", "w2"]);
+
+    expect(batch.get("w1")).toEqual(singleW1);
+    expect(batch.get("w2")).toEqual(singleW2);
+    // 前置：历史确实被读到——w1 两次到点放弃都计为事件、w2 的重抢行
+    // 不产生事件（不是两边都空过）。
+    expect(batch.get("w1")?.factors).toHaveLength(2);
+    expect(batch.get("w1")?.factors.every((f) => f.kind === "abandonment")).toBe(
+      true,
+    );
+    expect(batch.get("w2")?.factors).toEqual([]);
+    expect(batch.get("w2")?.score).toBe(100);
+  });
+
+  // 同上（#3544）：No-show 判定后 Job 重开、别的工人重抢——No-show 旧行
+  // （withdrawn + noShowAt）与重抢新行在同一 Job 上共存，批量读不得把
+  // 别的工人的 No-show 串进来。
+  it("No-show 重开历史下：各工人的结果与逐个 getReliability 相同（#3544）", async () => {
+    const { marketplace, repo } = await setup();
+    const job = await marketplace.publishJob(publishInput("r1"));
+    const w1Row = await marketplace.grab("w1", job.id);
+    await seedNoShowRow(marketplace, repo, w1Row, NOW);
+    // No-show 的 Job 重开（规则同款：withdrawn + noShowAt 的行拨回 open）。
+    const judged = await marketplace.getAssignment(w1Row.id);
+    if (judged === undefined) {
+      throw new Error("前置 assignment 不存在");
+    }
+    const moved = await repo.transitionAssignmentAndJobWithEntries(
+      judged,
+      preconditionOf("withdrawn", judged),
+      "open",
+      [],
+    );
+    if (moved === undefined) {
+      throw new Error("把 Job 拨回 open 的条件更新意外失败");
+    }
+    // w2 重抢同一 Job。
+    await marketplace.grab("w2", job.id);
+
+    const singleW1 = await marketplace.getReliability("w1");
+    const singleW2 = await marketplace.getReliability("w2");
+
+    const batch = await marketplace.getReliabilities(["w1", "w2"]);
+
+    expect(batch.get("w1")).toEqual(singleW1);
+    expect(batch.get("w2")).toEqual(singleW2);
+    // 前置：w1 的 No-show 计一条 noShow 事件（扣 40）、w2 不串到它。
+    expect(batch.get("w1")?.factors).toEqual([
+      {
+        kind: "noShow",
+        at: NOW,
+        deduction: RELIABILITY_CONFIG.deductions.noShow,
+        assignmentId: w1Row.id,
+      },
+    ]);
+    expect(batch.get("w2")?.score).toBe(100);
+    expect(batch.get("w2")?.factors).toEqual([]);
   });
 });
 

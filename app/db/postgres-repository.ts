@@ -3184,6 +3184,22 @@ export class PostgresRepository implements Repository {
     return rows.map(assignmentFromRow);
   }
 
+  async listAssignmentsForWorkers(workerIds: readonly string[]) {
+    // 形状非法的 id 先滤掉再去重（同 listAssignmentsForWorker 的
+    // isPlausibleUserId 守卫与 plausibleIds 的去重口径），空集合不查库。
+    const plausible = [...new Set(workerIds.filter(isPlausibleUserId))];
+    if (plausible.length === 0) return [];
+    // 一条查询（#3544：getReliabilities 不再整表读取），排序与 fake
+    // 一致（seq 升序 = 写入顺序）；任何状态（含 withdrawn / No-show
+    // 行）都在，走 assignments_worker_id_status_idx 的 worker_id 前缀。
+    const rows = await this.db
+      .select()
+      .from(schema.assignments)
+      .where(inArray(schema.assignments.workerId, plausible))
+      .orderBy(schema.assignments.seq);
+    return rows.map(assignmentFromRow);
+  }
+
   async listAssignmentsByStatusOrIds(
     statuses: readonly AssignmentStatus[],
     ids: readonly string[],
