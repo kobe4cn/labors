@@ -387,26 +387,48 @@ describe("selectDisputeRows：不在列表里的几种", () => {
   });
 });
 
-/** 计数替身：只数每个依赖被调几次。 */
+/**
+ * 计数替身：只数每个依赖被调几次。listAssignmentsByStatusOrIds 必须
+ * 真的按状态 / id 过滤并记下参数——原样返回全部数据就测不出 ids 传错
+ *（#3541）。fullTable 为 true 时模拟 #3541 之前的整表行为，只给语义
+ * 等价用例做对照。
+ */
 function countingDeps(
   assignments: Assignment[],
   records: DisputeRecord[],
   openDisputes: NewWarrantyDispute[] = [],
+  fullTable = false,
 ) {
   const calls = {
-    listAssignments: 0,
+    listAssignmentsByStatusOrIds: 0,
     getJobTitles: 0,
     listAll: 0,
     listOpenDisputes: 0,
   };
   const titleIds: string[][] = [];
+  const statusOrIdsQueries: Array<{
+    statuses: AssignmentStatus[];
+    ids: string[];
+  }> = [];
   return {
     calls,
     titleIds,
+    statusOrIdsQueries,
     repo: {
-      async listAssignments() {
-        calls.listAssignments += 1;
-        return assignments;
+      async listAssignmentsByStatusOrIds(
+        statuses: readonly AssignmentStatus[],
+        ids: readonly string[],
+      ) {
+        calls.listAssignmentsByStatusOrIds += 1;
+        statusOrIdsQueries.push({ statuses: [...statuses], ids: [...ids] });
+        if (fullTable) {
+          return assignments;
+        }
+        const wantedStatuses = new Set(statuses);
+        const wantedIds = new Set(ids);
+        return assignments.filter(
+          (a) => wantedStatuses.has(a.status) || wantedIds.has(a.id),
+        );
       },
       async getJobTitles(ids: readonly string[]) {
         calls.getJobTitles += 1;
@@ -439,40 +461,46 @@ describe("listDisputeRows：查库次数固定", () => {
     assignment("asg-3", { status: "evidenceSubmitted" }),
   ];
 
-  it("listAssignments / listAll / listOpenDisputes 各 1 次、getJobTitles 1 次（两类行的标题并进同一次查询）", async () => {
-    const { calls, titleIds, repo, disputes, warrantyClaims } = countingDeps(
-      ASSIGNS,
-      [record("asg-1", { reworkOrderedAt: REWORKED })],
-      [
-        {
-          claimId: "claim-1",
-          assignmentId: "asg-w-1",
-          jobId: "job-asg-1", // 与 Acceptance 行同一张 Job：去重后只查一次
-          raisedBy: "requester-1",
-          raisedAt: RAISED,
-          statement: { text: "Still leaking", lang: "en" },
-          photoRefs: [],
-        },
-        {
-          claimId: "claim-2",
-          assignmentId: "asg-w-2",
-          jobId: "job-w-2",
-          raisedBy: "requester-1",
-          raisedAt: RAISED,
-          statement: { text: "Broken again", lang: "en" },
-          photoRefs: [],
-        },
-      ],
-    );
+  it("listAssignmentsByStatusOrIds / listAll / listOpenDisputes 各 1 次、getJobTitles 1 次（两类行的标题并进同一次查询）", async () => {
+    const { calls, titleIds, statusOrIdsQueries, repo, disputes, warrantyClaims } =
+      countingDeps(
+        ASSIGNS,
+        [record("asg-1", { reworkOrderedAt: REWORKED })],
+        [
+          {
+            claimId: "claim-1",
+            assignmentId: "asg-w-1",
+            jobId: "job-asg-1", // 与 Acceptance 行同一张 Job：去重后只查一次
+            raisedBy: "requester-1",
+            raisedAt: RAISED,
+            statement: { text: "Still leaking", lang: "en" },
+            photoRefs: [],
+          },
+          {
+            claimId: "claim-2",
+            assignmentId: "asg-w-2",
+            jobId: "job-w-2",
+            raisedBy: "requester-1",
+            raisedAt: RAISED,
+            statement: { text: "Broken again", lang: "en" },
+            photoRefs: [],
+          },
+        ],
+      );
 
     const rows = await listDisputeRows(repo, disputes, warrantyClaims);
 
     expect(calls).toEqual({
-      listAssignments: 1,
+      listAssignmentsByStatusOrIds: 1,
       getJobTitles: 1,
       listAll: 1,
       listOpenDisputes: 1,
     });
+    // 窄读（#3541）：disputed 的行加 Rework 未结案记录指向的 id；
+    // asg-2 / asg-3 没有记录，只靠 disputed 状态命中不了也不需要
+    expect(statusOrIdsQueries).toEqual([
+      { statuses: ["disputed"], ids: ["asg-1"] },
+    ]);
     // 只查选中行的标题：两类行的 jobId 去重合并（job-asg-1 只出现一次），
     // 没选中的 asg-2、asg-3 的 jobId 不在参数里。
     expect(titleIds).toEqual([["job-asg-1", "job-w-2"]]);
@@ -523,7 +551,7 @@ describe("listDisputeRows：查库次数固定", () => {
     await listDisputeRows(repo, disputes, warrantyClaims);
 
     expect(calls).toEqual({
-      listAssignments: 1,
+      listAssignmentsByStatusOrIds: 1,
       getJobTitles: 1,
       listAll: 1,
       listOpenDisputes: 1,
@@ -540,7 +568,7 @@ describe("listDisputeRows：查库次数固定", () => {
 
     expect(rows).toEqual([]);
     expect(calls).toEqual({
-      listAssignments: 1,
+      listAssignmentsByStatusOrIds: 1,
       getJobTitles: 0,
       listAll: 1,
       listOpenDisputes: 1,
@@ -575,11 +603,86 @@ describe("listDisputeRows：查库次数固定", () => {
       },
     ]);
     expect(calls).toEqual({
-      listAssignments: 1,
+      listAssignmentsByStatusOrIds: 1,
       getJobTitles: 1,
       listAll: 1,
       listOpenDisputes: 1,
     });
+  });
+});
+
+describe("listDisputeRows：按 (disputed, ids) 窄读与整表读语义等价（#3541）", () => {
+  it("withdrawn 的 noShow 记录、带 reworkOrderedAt 的 rejected / evidenceSubmitted 都不漏：窄读与整表读产出相同的行（含顺序）", async () => {
+    const rows = [
+      // disputed 未结案、还没有记录（第二次打回自动进 disputed）
+      assignment("asg-disputed", { rejections: TWO_REJECTIONS }),
+      // disputed 已结案（resolvedAt 有值）：查回来后被滤掉
+      assignment("asg-resolved"),
+      // Rework 中：rejected / evidenceSubmitted 等，靠记录的 id 命中
+      assignment("asg-rejected", { status: "rejected" }),
+      assignment("asg-evidence", { status: "evidenceSubmitted" }),
+      // accepted 且已结案：靠 id 命中查回来，被滤掉
+      assignment("asg-accepted", { status: "accepted", acceptedAt: RESOLVED }),
+      // 未裁定的 No-show 申诉：Assignment 已 withdrawn（D1），只有
+      // id 命中能取到
+      assignment("asg-noshow", { status: "withdrawn", noShowAt: RAISED }),
+      assignment("asg-noshow-done", { status: "withdrawn", noShowAt: RAISED }),
+      // withdrawn 但没有 noShow 记录：不列
+      assignment("asg-withdrawn", { status: "withdrawn" }),
+    ];
+    const records = [
+      record("asg-disputed"),
+      record("asg-resolved", {
+        verdictKind: "refundRequester",
+        resolvedAt: RESOLVED,
+      }),
+      record("asg-rejected", { reworkOrderedAt: REWORKED }),
+      record("asg-evidence", { reworkOrderedAt: REWORKED }),
+      record("asg-accepted", {
+        reworkOrderedAt: REWORKED,
+        verdictKind: "payWorker",
+        resolvedAt: RESOLVED,
+      }),
+      record("asg-noshow", { kind: "noShow" }),
+      record("asg-noshow-done", { kind: "noShow", noShowVerdict: "noShowUpheld" }),
+    ];
+
+    // 真过滤（新行为）与整表返回（#3541 旧行为）各跑一遍
+    const honest = countingDeps(rows, records);
+    const full = countingDeps(rows, records, [], true);
+    const narrowRows = await listDisputeRows(
+      honest.repo,
+      honest.disputes,
+      honest.warrantyClaims,
+    );
+    const fullRows = await listDisputeRows(
+      full.repo,
+      full.disputes,
+      full.warrantyClaims,
+    );
+
+    // 两种读法产出同一批行、同一顺序
+    expect(narrowRows).toEqual(fullRows);
+    // 且不是两边都空转：三类「只有 ids 才取得到 / 状态才取得到」的行
+    // 都在，已结案的都被滤掉
+    expect(
+      narrowRows.map((row) =>
+        row.phase === "acceptance" ? row.assignmentId : row.claimId,
+      ),
+    ).toEqual(["asg-disputed", "asg-rejected", "asg-evidence", "asg-noshow"]);
+    // 窄读参数：disputed 加记录里 Rework / noShow 指向的 id（按记录顺序去重）
+    expect(honest.statusOrIdsQueries).toEqual([
+      {
+        statuses: ["disputed"],
+        ids: [
+          "asg-rejected",
+          "asg-evidence",
+          "asg-accepted",
+          "asg-noshow",
+          "asg-noshow-done",
+        ],
+      },
+    ]);
   });
 });
 

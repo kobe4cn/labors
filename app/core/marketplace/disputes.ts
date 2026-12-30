@@ -103,7 +103,13 @@ export async function autoDisputeDue(
       record,
     ]),
   );
-  for (const current of await repo.listAssignments()) {
+  // 窄读（#3541）：两条分支的判定（isReworkExpired / isDisputeReworkExpired）
+  // 第一行都要求 rejected，写入前置条件也是 preconditionOf("rejected")，
+  // 按状态预过滤不会漏行，不再整表读。
+  for (const current of await repo.listAssignmentsByStatusOrIds(
+    ["rejected"],
+    [],
+  )) {
     if (current.disputedAt === undefined) {
       // 首次打回满 48 小时未重交：自动 Dispute（#103）
       if (!isReworkExpired(current, now)) {

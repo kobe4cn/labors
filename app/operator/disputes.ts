@@ -159,25 +159,45 @@ function isPending(
 }
 
 /**
- * 列表页的查数入口：listAssignments、disputes.listAll 与质保的
- * listOpenDisputes 并行各查一次，选出行后按两类选中行的 jobId 去重合并
- * 再查一次标题——固定 4 次查库，不随 Assignment / Dispute / Claim 数量
- * 增长（#1101）。选中行先算一遍才能确定要查哪些标题，选中结果与 titles
- * 无关，最后整体重算一遍拿到真标题。质保行走 listOpenDisputes（只回
- * resolvedAt 为空的记录），已结案的自然不进列表；顺序定为 Acceptance
- * 行在前（assignments 的顺序），质保行接在后面（listOpenDisputes 的
- * 插入顺序）。
+ * 列表页的查数入口：disputes.listAll 与质保的 listOpenDisputes 并行
+ * 各查一次，Assignment 用它们的结果一次窄读取回（#3541）——disputed
+ * 的行加 isPending 三类选中行里「只有 id 才取得到」的部分：Rework 后
+ * 未结案（reworkOrderedAt 有值，停在 rejected / evidenceSubmitted 等）
+ * 与 No-show 申诉（kind = noShow，Assignment 已 withdrawn，#2620）。
+ * 已结案的（resolvedAt / noShowVerdict 有值）也查回来，交给
+ * selectDisputeRows 滤掉，不在这里重复结案口径。之后按两类选中行的
+ * jobId 去重合并再查一次标题——固定 4 次查库，不随 Assignment /
+ * Dispute / Claim 数量增长（#1101）。选中行先算一遍才能确定要查哪些
+ * 标题，选中结果与 titles 无关，最后整体重算一遍拿到真标题。质保行走
+ * listOpenDisputes（只回 resolvedAt 为空的记录），已结案的自然不进
+ * 列表；顺序定为 Acceptance 行在前（端口按 seq 升序，与整表读一致），
+ * 质保行接在后面（listOpenDisputes 的插入顺序）。
  */
 export async function listDisputeRows(
-  repo: Pick<Repository, "listAssignments" | "getJobTitles">,
+  repo: Pick<Repository, "listAssignmentsByStatusOrIds" | "getJobTitles">,
   disputes: Pick<Disputes, "listAll">,
   warrantyClaims: Pick<WarrantyClaimStore, "listOpenDisputes">,
 ): Promise<DisputeRow[]> {
-  const [assignments, records, openDisputes] = await Promise.all([
-    repo.listAssignments(),
+  const [records, openDisputes] = await Promise.all([
     disputes.listAll(),
     warrantyClaims.listOpenDisputes(),
   ]);
+  const assignments = await repo.listAssignmentsByStatusOrIds(
+    ["disputed"],
+    // 去重：同一 Assignment 只有一条记录，filter 已不重复；Set 挡住
+    // 脏数据下未来的重复
+    [
+      ...new Set(
+        records
+          .filter(
+            (record) =>
+              record.reworkOrderedAt !== undefined ||
+              record.kind === "noShow",
+          )
+          .map((record) => record.assignmentId),
+      ),
+    ],
+  );
   const selected = selectDisputeRows(assignments, records, new Map());
   if (selected.length === 0 && openDisputes.length === 0) {
     return [];
