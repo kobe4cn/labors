@@ -443,6 +443,17 @@ function historyRowOf(
   event: WorkerBanEvent,
   nameOf: (id: string) => string,
 ): HistoryRow {
+  // 到期列的显示口径同列表页 expiresLabelOf：解除（Unban）行不适用到期日
+  // （解除事件固定不设到期），显示占位符「—」（不走字典）；下 Ban 不设
+  // 到期显示「无到期日」，有值退 1 毫秒取 Operator 定的那一天。
+  let expiresLabel: string;
+  if (event.action === "unban") {
+    expiresLabel = "—";
+  } else if (event.expiresAt === null) {
+    expiresLabel = t(lang, "operator.workers.noExpiry");
+  } else {
+    expiresLabel = localDayKey(new Date(event.expiresAt.getTime() - 1));
+  }
   return {
     actionLabel:
       event.action === "ban"
@@ -451,12 +462,7 @@ function historyRowOf(
     operatorName: nameOf(event.operatorId),
     at: formatDateTime(event.at, lang),
     reason: event.reason,
-    // 到期日的显示口径同列表页 expiresLabelOf：不设到期（解除事件固定
-    // 没有）显示「无到期日」；有值退 1 毫秒取 Operator 定的那一天。
-    expiresLabel:
-      event.expiresAt === null
-        ? t(lang, "operator.workers.noExpiry")
-        : localDayKey(new Date(event.expiresAt.getTime() - 1)),
+    expiresLabel,
   };
 }
 

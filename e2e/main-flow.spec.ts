@@ -14031,7 +14031,7 @@ test.describe.serial("主链路", () => {
   // 2014）：它已有「测试 Ban（后天到期）→ 解除测试」两条事件（第 4 步
   // 今天到期被拒、没写入）。从列表点 Worker 名进详情页：地址是
   // /operator/workers/<id>，两行按时间顺序，操作人是 operator-2 的姓名，
-  // 解除行到期日「No expiry」；页面不下发手机号。不存在的 id 得 404。
+  // 解除行到期列不适用显示「—」；页面不下发手机号。不存在的 id 得 404。
   test("Ban 历史详情：operator-2 从列表点 Worker 名进详情，按顺序看到下 Ban 与解除，不存在的 id 404（#2015）", async () => {
     const page = operatorPage!;
     const banWorker = await repo.getUserByPhone("+64210002014");
@@ -14080,7 +14080,7 @@ test.describe.serial("主链路", () => {
     await expect(second.nth(0)).toHaveText("Unban");
     await expect(second.nth(1)).toHaveText("Operator 2");
     await expect(second.nth(3)).toHaveText("解除测试");
-    await expect(second.nth(4)).toHaveText("No expiry");
+    await expect(second.nth(4)).toHaveText("—");
     const html = await page.content();
     expect(html).not.toContain("+64210002014");
     expect(html).not.toContain("0210002014");
