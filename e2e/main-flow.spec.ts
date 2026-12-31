@@ -107,7 +107,7 @@ import {
   SLOW_QUERY,
 } from "./support/address-candidate";
 import { switchLang } from "./support/lang";
-import { login } from "./support/login";
+import { login, loginSoon } from "./support/login";
 import { submitNativeForm } from "./support/native-form";
 import { clickNav, waitForHydration } from "./support/navigation";
 import {
@@ -27934,6 +27934,101 @@ test.describe.serial("主链路", () => {
       const badge = page
         .getByRole("heading", { level: 1 })
         .locator("span.rounded-full");
+      await expect(badge).toHaveCount(1);
+      await expect(badge).toHaveText("In dispute");
+      await expect(badge).not.toHaveClass(/\bbg-muted\b/);
+    } finally {
+      await ongoing.context.close();
+    }
+  });
+
+  // #3653（票面 Browser check 的沉淀，#3641 拆 3）：Worker My assignments
+  // 列表与详情页同口径——财务确认结案的单（#1295）归已完成分组、行徽章
+  // Resolved（zh-CN「已结案」、neutral 灰）；只提交未确认的（#1609）仍在
+  // 进行中分组、徽章 In dispute。复用 #2163 的两张单（不另造资金裁决，
+  // 理由同 #3651）。列表是卡片不是表格：按分组小节（h2 标题）+ 卡片链接
+  // href 定位，先断言卡片唯一，再断言行里徽章。放 #2150 之后：两个账号
+  // 都在上面登录过，这里用 loginSoon 兜 60 秒发码限频的重试。单跑（-g
+  // 过滤）时本用例不适用。
+  test("Worker My assignments 列表：Dispute 结案的单归已完成分组、行徽章 Resolved / 已结案，未确认的仍在进行中显示 In dispute（#3653）", async ({
+    browser,
+  }) => {
+    expect(financeConfirmedJobId).not.toBe("");
+    expect(selfSubmittedRulingJobId).not.toBe("");
+    const assignmentOf = async (id: string) => {
+      const rows = await pool.query<{ id: string }>(
+        `select id from assignments where job_id = $1`,
+        [id],
+      );
+      expect(rows.rows).toHaveLength(1);
+      return rows.rows[0].id;
+    };
+    const resolvedAssignmentId = await assignmentOf(financeConfirmedJobId);
+    const ongoingAssignmentId = await assignmentOf(selfSubmittedRulingJobId);
+
+    const openAs = async (phone: string) => {
+      const context = await browser.newContext({
+        baseURL: process.env.E2E_BASE_URL,
+      });
+      const page = await context.newPage();
+      await loginSoon(page, phone, "/worker/assignments");
+      return { context, page };
+    };
+    // 分组小节按 h2 标题定位（en 固定 In progress / Completed；小节始终
+    // 渲染，没有记录时空状态兜底）。
+    const sectionOf = (page: Page, heading: string) =>
+      page
+        .getByRole("main")
+        .locator("section")
+        .filter({ has: page.getByRole("heading", { name: heading }) });
+    const cardOf = (section: Locator, assignmentId: string) =>
+      section.locator(`a[href="/worker/assignments/${assignmentId}"]`);
+
+    // 结案单：卡片只在已完成分组，徽章恰好一个、Resolved、neutral 灰。
+    const resolved = await openAs("+64210000094");
+    try {
+      const page = resolved.page;
+      const resolvedCard = cardOf(
+        sectionOf(page, "Completed"),
+        resolvedAssignmentId,
+      );
+      await expect(resolvedCard).toHaveCount(1);
+      await expect(
+        cardOf(sectionOf(page, "In progress"), resolvedAssignmentId),
+      ).toHaveCount(0);
+      const badge = resolvedCard.locator("span.rounded-full");
+      await expect(badge).toHaveCount(1);
+      await expect(badge).toHaveText("Resolved");
+      await expect(badge).toHaveClass(/\bbg-muted\b/);
+
+      // 中文：同一行徽章为「已结案」（分组小节标题变「已完成」）。
+      await switchLang(page, "zh-CN", "/worker/assignments");
+      try {
+        const zhCard = cardOf(sectionOf(page, "已完成"), resolvedAssignmentId);
+        await expect(zhCard).toHaveCount(1);
+        const zhBadge = zhCard.locator("span.rounded-full");
+        await expect(zhBadge).toHaveCount(1);
+        await expect(zhBadge).toHaveText("已结案");
+      } finally {
+        await switchLang(page, "en", "/worker/assignments");
+      }
+    } finally {
+      await resolved.context.close();
+    }
+
+    // 未确认单：卡片只在进行中分组，徽章 In dispute。
+    const ongoing = await openAs("+64210000165");
+    try {
+      const page = ongoing.page;
+      const ongoingCard = cardOf(
+        sectionOf(page, "In progress"),
+        ongoingAssignmentId,
+      );
+      await expect(ongoingCard).toHaveCount(1);
+      await expect(
+        cardOf(sectionOf(page, "Completed"), ongoingAssignmentId),
+      ).toHaveCount(0);
+      const badge = ongoingCard.locator("span.rounded-full");
       await expect(badge).toHaveCount(1);
       await expect(badge).toHaveText("In dispute");
       await expect(badge).not.toHaveClass(/\bbg-muted\b/);
