@@ -355,6 +355,24 @@ describe("notificationHref：Requester 的跳转表", () => {
     expect(notificationHref("requester", event)).toBe("/requester/jobs/j-51");
   });
 
+  it("warrantyRepairReassigned → /requester/jobs/:jobId（另派返修，#3663）", () => {
+    const event: NotificationEvent = {
+      kind: "warrantyRepairReassigned",
+      jobId: "j-59",
+      claimId: "claim-59",
+    };
+    expect(notificationHref("requester", event)).toBe("/requester/jobs/j-59");
+  });
+
+  it("warrantyRepairReassigned：Worker → null（另派返修只发给 Requester，#3663）", () => {
+    const event: NotificationEvent = {
+      kind: "warrantyRepairReassigned",
+      jobId: "j-61",
+      claimId: "claim-61",
+    };
+    expect(notificationHref("worker", event)).toBeNull();
+  });
+
   it("warrantyClaimRaised：Requester → null（返修申请只发给原 Worker，#2850）", () => {
     const event: NotificationEvent = {
       kind: "warrantyClaimRaised",
@@ -1178,6 +1196,16 @@ describe("notificationTextKey：每种 kind 一个文案键", () => {
         claimId: "claim",
       }),
     ).toBe("notifications.event.warrantyRepairSubmitted");
+  });
+
+  it("warrantyRepairReassigned（另派返修，#3663）", () => {
+    expect(
+      notificationTextKey({
+        kind: "warrantyRepairReassigned",
+        jobId: "j",
+        claimId: "claim",
+      }),
+    ).toBe("notifications.event.warrantyRepairReassigned");
   });
 
   it("warrantyClaimClosed（#2850）", () => {
