@@ -20,6 +20,7 @@ import { createMarketplace } from "../core/marketplace";
 import { preconditionOf } from "../core/marketplace/shared";
 import { locationCheck } from "../core/location-check";
 import type { Assignment, Job } from "../core/ports";
+import { InMemoryWarrantyClaimStore } from "../core/warranty-claim";
 import { countingProxy } from "../test/counting-proxy";
 import { currentAssignment, loadOperatorJobDetail } from "./job-detail";
 import type { OperatorJobEvent } from "./job-event-timeline";
@@ -1194,6 +1195,53 @@ describe("loadOperatorJobDetail 读 Assignment 只按本 Job（#3539）", () => 
     expect(forJobsSpy).toHaveBeenCalledTimes(2);
     expect(forJobsSpy.mock.calls[0]![0]).toEqual([job.id]);
     expect(forJobsSpy.mock.calls[1]![0]).toEqual([job.id]);
+  });
+
+  it("另派返修单（#3671）：两张 Claim 时 listRepairsByClaims 恰好调 1 次、参数是全部 claim id，不随 Claim 数逐个查", async () => {
+    const repo = new InMemoryRepository();
+    const job = await seedJob(repo);
+    await grabJob(repo, job.id);
+    const [a] = (await repo.listAssignments()).filter(
+      (x) => x.jobId === job.id,
+    );
+    const claims = new InMemoryWarrantyClaimStore();
+    // 两张 Claim（都不挡再发起：timedOut 与 refused 已结束）。
+    const timedOut = await claims.insert({
+      assignmentId: a!.id,
+      jobId: job.id,
+      requesterId: "requester-1",
+      workerId: "worker-1",
+      description: { text: "Broken hinge", lang: "en" },
+      status: "timedOut",
+      raisedAt: NOW,
+      timedOutAt: NOW,
+    });
+    const refused = await claims.insert({
+      assignmentId: a!.id,
+      jobId: job.id,
+      requesterId: "requester-1",
+      workerId: "worker-1",
+      description: { text: "Still leaking", lang: "en" },
+      status: "refused",
+      raisedAt: NOW,
+      respondedAt: NOW,
+    });
+
+    const spy = vi.spyOn(claims, "listRepairsByClaims");
+    const detail = await loadOperatorJobDetail(
+      repo,
+      job.id,
+      NOW,
+      disputesFor(repo).disputes,
+      claims,
+    );
+
+    // 只调一次，参数是摊平的全部 claim id（插入顺序）。
+    expect(spy).toHaveBeenCalledTimes(1);
+    expect(spy.mock.calls[0]![0]).toEqual([timedOut.id, refused.id]);
+    // 两张 Claim 的事件行都进了时间线（时间线拿到的是同一批读数）。
+    const kinds = detail!.events.map((event) => event.kind);
+    expect(kinds.filter((kind) => kind === "warrantyRaised")).toHaveLength(2);
   });
 
   it("查库次数不随全表账本分录数增长（#3576）：加 100 条别的 Job 的分录前后整份 repo 调用一致、输出相同；listLedgerEntries 0 次、listLedgerEntriesForJobs 恰好 1 次且只传本 Job", async () => {

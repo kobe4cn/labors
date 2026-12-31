@@ -12,7 +12,7 @@ import { abandonmentVariationRefundEntries } from "../core/abandonment-variation
 import type { DisputeRecord } from "../core/dispute";
 import type { LedgerEntry } from "../core/ledger";
 import type { Assignment, Job, JobStatus, TopUp } from "../core/ports";
-import type { WarrantyClaim } from "../core/warranty-claim";
+import type { WarrantyClaim, WarrantyRepair } from "../core/warranty-claim";
 import {
   jobEventTimeline,
   type AssignmentLocationViews,
@@ -62,6 +62,7 @@ function timeline(
   disputeById: ReadonlyMap<string, DisputeRecord> = new Map(),
   claimsById: ReadonlyMap<string, readonly WarrantyClaim[]> = new Map(),
   refundOutcomes?: CancelRefundOutcomes,
+  repairs: readonly WarrantyRepair[] = [],
 ): OperatorJobEvent[] {
   return jobEventTimeline(
     {
@@ -82,6 +83,7 @@ function timeline(
     disputeById,
     claimsById,
     refundOutcomes,
+    repairs,
   );
 }
 
@@ -1471,6 +1473,7 @@ describe("jobEventTimeline 的 Dispute 与返修事件（#3024）", () => {
   function warrantyTimeline(
     claims: readonly WarrantyClaim[],
     overrides: Partial<Assignment> = {},
+    repairs: readonly WarrantyRepair[] = [],
   ): OperatorJobEvent[] {
     return timeline(
       {},
@@ -1480,6 +1483,8 @@ describe("jobEventTimeline 的 Dispute 与返修事件（#3024）", () => {
       new Map(),
       new Map(),
       new Map([["a-1", claims]]),
+      undefined,
+      repairs,
     );
   }
 
@@ -1765,6 +1770,234 @@ describe("jobEventTimeline 的 Dispute 与返修事件（#3024）", () => {
       "grab",
       "noShow",
       "noShowOverturned",
+    ]);
+  });
+});
+
+// #3671：另派返修（WarrantyRepair）的事件行——一张 Claim 被财务另派
+// 返修后，返修单上的留痕动作也进运营事件记录：另派（相关人是另派的
+// finance Operator）、另派 Worker 提交（相关人是返修单上的 Worker，
+// 不是 Claim 存的原 Worker）、取消（cancelledBy 有值才出，超时结束
+// 没有 cancelledBy）。一张 Claim 先另派、取消、再另派时两张单的事件都在。
+describe("jobEventTimeline 的另派返修事件（#3671）", () => {
+  const T_RAISE = new Date("2027-01-09T02:00:00Z");
+  const T_RESPOND = new Date("2027-01-09T04:00:00Z");
+  const T_TIMEOUT = new Date("2027-01-14T04:00:00Z");
+  const T_ASSIGN_1 = new Date("2027-01-15T10:00:00Z");
+  const T_CANCEL_1 = new Date("2027-01-16T10:00:00Z");
+  const T_ASSIGN_2 = new Date("2027-01-17T10:00:00Z");
+  const T_RESUBMIT = new Date("2027-01-18T10:00:00Z");
+  const T_CLOSE = new Date("2027-01-19T10:00:00Z");
+
+  /** WarrantyClaim 的最小形状（status 缺省 timedOut——被另派的 Claim）。 */
+  function claim(
+    overrides: Partial<WarrantyClaim> & { id: string },
+  ): WarrantyClaim {
+    return {
+      assignmentId: "a-1",
+      jobId: "job-1",
+      requesterId: "requester-1",
+      workerId: "worker-1",
+      description: { text: "Broken hinge", lang: "en" },
+      status: "timedOut",
+      raisedAt: T_RAISE,
+      repairPhotoRefs: [],
+      ...overrides,
+    };
+  }
+
+  /** WarrantyRepair 的最小形状（status 缺省 submitted）。 */
+  function repair(
+    overrides: Partial<WarrantyRepair> & { id: string },
+  ): WarrantyRepair {
+    return {
+      claimId: "w-1",
+      jobId: "job-1",
+      workerId: "worker-2",
+      fee: 1000,
+      status: "submitted",
+      assignedBy: "operator-finance",
+      assignedAt: T_ASSIGN_1,
+      ...overrides,
+    };
+  }
+
+  /** 单 Assignment 时间线（写法同上方 #3024 describe 的 warrantyTimeline），带返修单。 */
+  function warrantyTimeline(
+    claims: readonly WarrantyClaim[],
+    repairs: readonly WarrantyRepair[] = [],
+  ): OperatorJobEvent[] {
+    return timeline(
+      {},
+      [assignment({ id: "a-1" })],
+      [],
+      new Map(),
+      new Map(),
+      new Map(),
+      new Map([["a-1", claims]]),
+      undefined,
+      repairs,
+    );
+  }
+
+  it("另派 + 提交：另派行相关人是另派的 Operator、提交行相关人是返修单上的 Worker（不是 Claim 的原 Worker）", () => {
+    const events = warrantyTimeline(
+      [claim({ id: "w-1", status: "reassigned" })],
+      [repair({ id: "r-1", submittedAt: T_RESUBMIT })],
+    );
+
+    const rows = events.filter(
+      (e) =>
+        e.kind === "warrantyRepairAssigned" ||
+        e.kind === "warrantyReassignedRepairSubmitted",
+    );
+    expect(rows).toEqual([
+      {
+        at: T_ASSIGN_1,
+        kind: "warrantyRepairAssigned",
+        actorId: "operator-finance",
+      },
+      {
+        at: T_RESUBMIT,
+        kind: "warrantyReassignedRepairSubmitted",
+        actorId: "worker-2",
+      },
+    ]);
+    // 原申请的提交行（warrantyRepairSubmitted，相关人原 Worker）不重复
+    // 出行：另派后的提交只写返修单 submittedAt，不写 claim.repairSubmittedAt。
+    expect(events.filter((e) => e.kind === "warrantyRepairSubmitted")).toEqual(
+      [],
+    );
+  });
+
+  it("另派、取消、再另派、提交：两张返修单的事件都在、按时间正序排", () => {
+    const events = warrantyTimeline(
+      [claim({ id: "w-1", status: "reassigned" })],
+      [
+        repair({
+          id: "r-old",
+          status: "cancelled",
+          assignedAt: T_ASSIGN_1,
+          endedAt: T_CANCEL_1,
+          cancelledBy: "operator-finance",
+        }),
+        repair({ id: "r-new", assignedAt: T_ASSIGN_2, submittedAt: T_RESUBMIT }),
+      ],
+    );
+
+    const repairRows = events
+      .filter(
+        (e) =>
+          e.kind.startsWith("warrantyRepair") ||
+          e.kind === "warrantyReassignedRepairSubmitted",
+      )
+      .map((e) => ({
+        kind: e.kind,
+        at: e.at,
+        actorId: "actorId" in e ? e.actorId : undefined,
+      }));
+    expect(repairRows).toEqual([
+      {
+        at: T_ASSIGN_1,
+        kind: "warrantyRepairAssigned",
+        actorId: "operator-finance",
+      },
+      {
+        at: T_CANCEL_1,
+        kind: "warrantyRepairCancelled",
+        actorId: "operator-finance",
+      },
+      {
+        at: T_ASSIGN_2,
+        kind: "warrantyRepairAssigned",
+        actorId: "operator-finance",
+      },
+      {
+        at: T_RESUBMIT,
+        kind: "warrantyReassignedRepairSubmitted",
+        actorId: "worker-2",
+      },
+    ]);
+  });
+
+  it("同一时刻并列按 KIND_ORDER：另派行排在取消行之前（assigned < cancelled）", () => {
+    const T_SAME = new Date("2027-01-16T10:00:00Z");
+    const events = warrantyTimeline(
+      [claim({ id: "w-1", status: "reassigned" })],
+      [
+        repair({
+          id: "r-old",
+          status: "cancelled",
+          assignedAt: T_ASSIGN_1,
+          endedAt: T_SAME,
+          cancelledBy: "operator-finance",
+        }),
+        repair({ id: "r-new", assignedAt: T_SAME }),
+      ],
+    );
+
+    const sameInstant = events.filter(
+      (e) => e.at !== null && e.at.getTime() === T_SAME.getTime(),
+    );
+    expect(sameInstant.map((e) => e.kind)).toEqual([
+      "warrantyRepairAssigned",
+      "warrantyRepairCancelled",
+    ]);
+  });
+
+  it("返修单超时结束（有 endedAt、没有 cancelledBy）：不出取消行", () => {
+    const events = warrantyTimeline(
+      [claim({ id: "w-1", status: "reassigned" })],
+      [
+        repair({
+          id: "r-1",
+          status: "timedOut",
+          assignedAt: T_ASSIGN_1,
+          endedAt: T_CANCEL_1,
+        }),
+      ],
+    );
+
+    expect(
+      events.filter((e) => e.kind === "warrantyRepairAssigned"),
+    ).toHaveLength(1);
+    expect(events.filter((e) => e.kind === "warrantyRepairCancelled")).toEqual(
+      [],
+    );
+  });
+
+  it("完成闭环：另派、提交、Requester 确认关闭（completedAt 与 closedAt 同刻）不额外出行，关闭行只有 warrantyClosed 一条", () => {
+    const events = warrantyTimeline(
+      [
+        claim({
+          id: "w-1",
+          status: "closed",
+          respondedAt: T_RESPOND,
+          timedOutAt: T_TIMEOUT,
+          closedAt: T_CLOSE,
+        }),
+      ],
+      [
+        repair({
+          id: "r-1",
+          status: "completed",
+          assignedAt: T_ASSIGN_2,
+          submittedAt: T_RESUBMIT,
+          completedAt: T_CLOSE,
+        }),
+      ],
+    );
+
+    const kinds = events
+      .filter((e) => e.kind !== "grab")
+      .map((e) => ({ kind: e.kind, at: e.at, actorId: "actorId" in e ? e.actorId : undefined }));
+    expect(kinds).toEqual([
+      { kind: "warrantyRaised", at: T_RAISE, actorId: "requester-1" },
+      { kind: "warrantyResponded", at: T_RESPOND, actorId: "worker-1" },
+      { kind: "warrantyClosed", at: T_TIMEOUT, actorId: undefined },
+      { kind: "warrantyRepairAssigned", at: T_ASSIGN_2, actorId: "operator-finance" },
+      { kind: "warrantyReassignedRepairSubmitted", at: T_RESUBMIT, actorId: "worker-2" },
+      { kind: "warrantyClosed", at: T_CLOSE, actorId: "requester-1" },
     ]);
   });
 });
