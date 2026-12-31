@@ -1242,7 +1242,10 @@ describe("/operator/jobs/:jobId/ledger 渲染：Abandonment Variation 退款单�
   // 首付三笔 + Variation 三笔 + 三条开始前放弃的退款（memo 用核心常量）：
   // 行数据直接取 jobLedgerRows 的输出，类型键或退款状态口径改动时这里
   // 也会变红。
-  function abandonmentRefundRows(): RowData[] {
+  // withNormalJobPriceRefund：再加一条普通 Job 价格退款（来源 SECURED、
+  // 通用 Refund memo，字面量见 app/core/job-refund.ts「Refund Secured
+  // Amount」），只给回归用例用，原用例的行数据不变。
+  function abandonmentRefundRows(withNormalJobPriceRefund = false): RowData[] {
     const paidAt = new Date("2027-01-01T10:00:00Z");
     const variationAt = new Date("2027-01-02T10:00:00Z");
     const refundAt = new Date("2027-01-03T10:00:00Z");
@@ -1328,6 +1331,19 @@ describe("/operator/jobs/:jobId/ledger 渲染：Abandonment Variation 退款单�
         jobId: "job-1",
         memo: ABANDONMENT_VARIATION_PAYMENT_FEE_MEMO,
       },
+      ...(withNormalJobPriceRefund
+        ? [
+            {
+              id: "a-r-jobprice",
+              at: new Date("2027-01-03T10:03:00Z"),
+              from: "SECURED:job-1",
+              to: "REQUESTER:r-1",
+              amount: 12000,
+              jobId: "job-1",
+              memo: "Refund Secured Amount",
+            },
+          ]
+        : []),
     ];
     const { rows } = jobLedgerRows(
       "job-1",
@@ -1347,6 +1363,7 @@ describe("/operator/jobs/:jobId/ledger 渲染：Abandonment Variation 退款单�
       "2027-01-03 10:00",
       "2027-01-03 10:01",
       "2027-01-03 10:02",
+      ...(withNormalJobPriceRefund ? ["2027-01-03 10:03"] : []),
     ];
     return rows.map(({ at: _at, ...row }, i) => ({
       ...row,
@@ -1381,12 +1398,16 @@ describe("/operator/jobs/:jobId/ledger 渲染：Abandonment Variation 退款单�
       ).toHaveLength(1);
     }
     expect(typeCellOf(html, "2027-01-03 10:00")).toBe("Variation 退款");
+    // REF-016：类型格显式不再是旧的「工单价格」文案（逐格断言）。
+    expect(typeCellOf(html, "2027-01-03 10:00")).not.toContain("工单价格");
     expect(typeCellOf(html, "2027-01-03 10:01")).toBe(
       "Variation 平台服务费退款",
     );
+    expect(typeCellOf(html, "2027-01-03 10:01")).not.toContain("工单价格");
     expect(typeCellOf(html, "2027-01-03 10:02")).toBe(
       "Variation 支付手续费退款",
     );
+    expect(typeCellOf(html, "2027-01-03 10:02")).not.toContain("工单价格");
     // 通用「退款」只出现在既有 Refund 前缀的文案里：这一页没有别的
     // 退款行，通用类型格不再出现（新键不吃掉 Refund 前缀的对照）。
     expect(html).not.toMatch(/<td[^>]*>退款<\/td>/);
@@ -1403,6 +1424,66 @@ describe("/operator/jobs/:jobId/ledger 渲染：Abandonment Variation 退款单�
       totals: ZERO_TOTALS,
     });
 
+    // 三行都定位到（各一个）再比内容（与 zh-CN 用例同一口径）。
+    for (const atText of [
+      "2027-01-03 10:00",
+      "2027-01-03 10:01",
+      "2027-01-03 10:02",
+    ]) {
+      expect(
+        html.split("<tr").filter((c) => c.includes(atText)),
+      ).toHaveLength(1);
+    }
+    expect(typeCellOf(html, "2027-01-03 10:00")).toBe("Variation refund");
+    // REF-016：类型格显式不再是旧的「Job Price」文案（逐格断言）。
+    expect(typeCellOf(html, "2027-01-03 10:00")).not.toContain("Job Price");
+    expect(typeCellOf(html, "2027-01-03 10:01")).toBe(
+      "Variation Service Fee refund",
+    );
+    expect(typeCellOf(html, "2027-01-03 10:01")).not.toContain("Job Price");
+    expect(typeCellOf(html, "2027-01-03 10:02")).toBe(
+      "Variation Payment Fee refund",
+    );
+    expect(typeCellOf(html, "2027-01-03 10:02")).not.toContain("Job Price");
+    expect(html).not.toMatch(/<td[^>]*>Refund<\/td>/);
+    const statusCell = html
+      .split("<tr")
+      .find((chunk) => chunk.includes("2027-01-03 10:01"));
+    expect(statusCell).toContain("Awaiting dispatch");
+  });
+
+  it("zh-CN：同页普通 Job 价格退款行仍是 退款 · 工单价格，Variation 三行不受影响（回归）", () => {
+    const html = renderPage("zh-CN", {
+      rows: abandonmentRefundRows(true),
+      totals: ZERO_TOTALS,
+    });
+
+    // 普通退款行（来源 SECURED、通用 Refund memo）先定位到且唯一。
+    expect(
+      html.split("<tr").filter((c) => c.includes("2027-01-03 10:03")),
+    ).toHaveLength(1);
+    // 它的类型格走统一的 Refund 键，不吃掉 Variation 独立键。
+    expect(typeCellOf(html, "2027-01-03 10:03")).toBe("退款 · 工单价格");
+    // Variation 三行仍是独立文案。
+    expect(typeCellOf(html, "2027-01-03 10:00")).toBe("Variation 退款");
+    expect(typeCellOf(html, "2027-01-03 10:01")).toBe(
+      "Variation 平台服务费退款",
+    );
+    expect(typeCellOf(html, "2027-01-03 10:02")).toBe(
+      "Variation 支付手续费退款",
+    );
+  });
+
+  it("en：same-page normal Job Price refund row still shows Refund · Job Price, Variation rows unchanged (regression)", () => {
+    const html = renderPage("en", {
+      rows: abandonmentRefundRows(true),
+      totals: ZERO_TOTALS,
+    });
+
+    expect(
+      html.split("<tr").filter((c) => c.includes("2027-01-03 10:03")),
+    ).toHaveLength(1);
+    expect(typeCellOf(html, "2027-01-03 10:03")).toBe("Refund · Job Price");
     expect(typeCellOf(html, "2027-01-03 10:00")).toBe("Variation refund");
     expect(typeCellOf(html, "2027-01-03 10:01")).toBe(
       "Variation Service Fee refund",
@@ -1410,11 +1491,6 @@ describe("/operator/jobs/:jobId/ledger 渲染：Abandonment Variation 退款单�
     expect(typeCellOf(html, "2027-01-03 10:02")).toBe(
       "Variation Payment Fee refund",
     );
-    expect(html).not.toMatch(/<td[^>]*>Refund<\/td>/);
-    const statusCell = html
-      .split("<tr")
-      .find((chunk) => chunk.includes("2027-01-03 10:01"));
-    expect(statusCell).toContain("Awaiting dispatch");
   });
 
   it("zh-CN：合计 heading 旁有 净额 标注（heading 外面），heading 可访问名仍是 合计", () => {
