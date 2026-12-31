@@ -39,7 +39,7 @@ function makeSources(
 ): BonusCandidateSources {
   return {
     repo,
-    disputes: { listAll: () => disputes.listAll() },
+    disputes,
     // Reliability 不在本票范围：候选统一给同一个分数（非 suspended），
     // 行能进名单即可，两次跑用的是同一份替身。
     marketplace: {
@@ -130,6 +130,7 @@ async function seedScenario(
     ["w-disp", "Dan Disputed"],
     ["w-edge-from", "Fiona Edgefrom"],
     ["w-edge-to", "Grace Edgeto"],
+    ["w-ns-ot", "Hal Nsot"],
     ["w-noise", "Nina Noise"],
   ];
   for (const [n, [id, displayName]] of users.entries()) {
@@ -223,6 +224,37 @@ async function seedScenario(
     new Date(NOVEMBER_AT.getTime() + 1_800_000),
   );
   await appendFee(repo, n1, 300);
+
+  // w-ns-ot：11 月被判 No-show、申诉误判成立（noShowOverturned）。窄读
+  // 口径（当月财务确认的全退）不带 noShow 裁定，撤销集合只能由
+  // overturnedNoShowAssignmentIds 进 core——缺了这条接线他会被条件 2
+  // 错误排除。另有一张 11 月完成单，不靠条件 1 挡住他。
+  const o1 = await saveJob(repo, 4_500);
+  const otClaimed = await repo.claimJob(o1, "w-ns-ot", NOVEMBER_AT);
+  if (otClaimed === undefined) throw new Error("claim failed for w-ns-ot");
+  expect(
+    await repo.transitionAssignmentAndJobWithEntries(
+      {
+        ...otClaimed,
+        status: "withdrawn",
+        noShowAt: new Date(NOVEMBER_AT.getTime() + 900_000),
+      },
+      PRE_GRABBED,
+      "open",
+      [],
+    ),
+  ).toBeDefined();
+  // 申诉要在窗口内（noShowAt + NO_SHOW_APPEAL_WINDOW_MS）：把时钟拨到
+  // No-show 之后、申诉裁定完拨回 NOW（后面的 w-disp 自己设定时刻）。
+  clock.set(new Date(NOVEMBER_AT.getTime() + 900_000));
+  await disputes.openNoShowAppeal("w-ns-ot", otClaimed.id, {
+    text: "I checked in but the request was already taken down.",
+    lang: "en",
+  });
+  await disputes.resolveNoShowAppeal("op-gen-1", otClaimed.id, "noShowOverturned");
+  clock.set(NOW);
+  const o2 = await saveJob(repo, 4_500);
+  await claimAndAccept(repo, o2, "w-ns-ot", NOVEMBER_AT, NOVEMBER_AT);
 
   // w-crossmonth：10 月 Grab、11 月验收（跨月 accepted，按验收时刻算）。
   const x1 = await saveJob(repo, 6_000);
@@ -334,52 +366,188 @@ describe("loadBonusCandidates 不再整表读 Assignment（#3545）", () => {
 
     expect(fullTable).toEqual(narrow);
 
-    // 前置：名单确实反映五类形态（不是两边同样空过）。入名单 5 人
-    //（行按完成单数降序、同数按显示名升序）；放弃后重抢的 w-regrab、
-    // No-show 的 w-noshow、质保赔付归其 10 月 accepted 行的
-    // w-early-gua、当月确认全退 Dispute 的 w-disp 都被排除。
+    // 前置：名单确实反映各形态（不是两边同样空过）。入名单 6 人（行按
+    // 完成单数降序、同数按显示名升序）；放弃后重抢的 w-regrab、No-show
+    // 的 w-noshow、质保赔付归其 10 月 accepted 行的 w-early-gua、当月
+    // 确认全退 Dispute 的 w-disp 都被排除；No-show 申诉误判成立的
+    // w-ns-ot 照常进名单（条件 2 的撤销集合走窄读）。
     expect(narrow.rows.map((row) => [row.workerId, row.completedCount])).toEqual([
       ["w-clean", 2],
       ["w-crossmonth", 1],
       ["w-edge-from", 1],
       ["w-edge-to", 1],
+      ["w-ns-ot", 1],
       ["w-takeover", 1],
     ]);
     expect(narrow.totals).toEqual({
-      workers: 5,
-      completedCount: 6,
-      jobPriceTotal: 30_000,
+      workers: 6,
+      completedCount: 7,
+      jobPriceTotal: 34_500,
       serviceFeeTotal: 1_550,
     });
   });
 
-  it("窄查询恰好一次、整表读 0 次；加 100 条别的月份、别的 Job 的 Assignment 前后调用表一致（#3545）", async () => {
-    const seeded = await seedScenario(new FakeClock(NOW));
+  it("窄读各恰好一次、整表读 0 次；加 100 条别的月份、别的 Job 的 Job、分录与 Dispute 后调用表与名单不变（#3620）", async () => {
+    const clock = new FakeClock(NOW);
+    const seeded = await seedScenario(clock);
     const repo = seeded.repo;
     const disputes = seeded.disputes;
-    const counted = countingProxy(repo);
+    const countedRepo = countingProxy(repo);
+    const countedDisputes = countingProxy(disputes);
     const run = async () => {
-      counted.reset();
-      const result = await loadBonusCandidates(MONTH, NOW, "en", makeSources(counted.proxy, disputes));
-      return { result, calls: { ...counted.calls } };
+      countedRepo.reset();
+      countedDisputes.reset();
+      const result = await loadBonusCandidates(MONTH, NOW, "en", {
+        repo: countedRepo.proxy,
+        disputes: countedDisputes.proxy,
+        marketplace: {
+          getReliabilities: async (workerIds) =>
+            new Map(workerIds.map((id) => [id, { score: 80, factors: [] }])),
+        },
+      });
+      return { result, calls: { ...countedRepo.calls, ...countedDisputes.calls } };
     };
 
     const few = await run();
-    // 不再整表读（#3545）：listAssignments 一次都不调；窄查询恰好一次。
+    // 整表读全部退场（#3620）：listJobs / listLedgerEntries / listAll（连
+    // 同 #3545 退场的 listAssignments）一次都不调。
+    expect(few.calls.listJobs).toBeUndefined();
+    expect(few.calls.listLedgerEntries).toBeUndefined();
+    expect(few.calls.listAll).toBeUndefined();
     expect(few.calls.listAssignments).toBeUndefined();
-    expect(few.calls.listAssignmentsForBonusMonth).toBe(1);
+    // 换上的窄读方法各恰好 1 次，除此之外没有别的查库。
+    expect(few.calls).toEqual({
+      listFinanceConfirmedRefundsBetween: 1,
+      overturnedNoShowAssignmentIds: 1,
+      listLedgerEntriesForAccounts: 1,
+      listAssignmentsForBonusMonth: 1,
+      getJobsByIds: 1,
+      listLedgerEntriesForJobs: 1,
+      listWorkersWithBan: 1,
+      listWorkerTierInputs: 1,
+      listTierRules: 1,
+    });
 
-    // 100 条 12 月（目标月份之外）新 Job、新 Worker 的完成单：时间一侧
-    // 命中不了，id / jobId 也不在任何参数里——窄查询带不回它们，查库
-    // 次数不随全表行数增长（#1101），名单也不变。
+    // 100 条 12 月（目标月份之外）的 Job：完成单、Service Fee 分录与
+    // GUARANTEE → REQUESTER:* 赔付都落在 12 月——时间一侧命中不了，
+    // jobId / id 也不在任何窄读参数里。加上这些后再跑，窄读返回值里
+    // 没有它们（GUARANTEE 账户读按端口返回全部历史，月份由 server 层
+    // 筛，单独断言），查库次数不随全表行数增长（#1101），名单逐项不变。
     const noiseAt = new Date("2026-12-10T20:00:00.000Z");
+    const noiseJobIds = new Set<string>();
+    const noiseAssignmentIds: string[] = [];
     for (let i = 0; i < 100; i += 1) {
       const jobId = await saveJob(repo, 1_000);
-      await claimAndAccept(repo, jobId, "w-noise", noiseAt, noiseAt);
+      noiseJobIds.add(jobId);
+      const claimed = await repo.claimJob(jobId, "w-noise", noiseAt);
+      if (claimed === undefined) throw new Error(`noise claim ${i} failed`);
+      const accepted = await repo.transitionAssignment(
+        { ...claimed, status: "accepted", acceptedAt: noiseAt },
+        PRE_GRABBED,
+      );
+      if (accepted === undefined) throw new Error(`noise accept ${i} failed`);
+      // 推进到 disputed（财务确认要求），12 月确认全退——窄读口径按
+      // 确认时刻过滤，这些记录进不了 11 月的候选范围。
+      const disputed = await repo.transitionAssignment(
+        { ...accepted, status: "disputed", disputedAt: noiseAt },
+        PRE_ACCEPTED,
+      );
+      if (disputed === undefined) throw new Error(`noise dispute ${i} failed`);
+      noiseAssignmentIds.push(disputed.id);
+      await repo.appendLedgerEntry({
+        at: noiseAt,
+        from: `SECURED:${jobId}`,
+        to: "FEE",
+        amount: 55,
+        jobId,
+        memo: "noise service fee",
+      });
+      await repo.appendLedgerEntry({
+        at: noiseAt,
+        from: "GUARANTEE",
+        to: "REQUESTER:requester-1",
+        amount: 100,
+        jobId,
+        memo: "noise guarantee payout",
+      });
+    }
+    clock.set(noiseAt);
+    for (const assignmentId of noiseAssignmentIds) {
+      await disputes.ensure(assignmentId);
+      await disputes.submitMoneyVerdict("op-gen-1", assignmentId, {
+        kind: "refundRequester",
+      });
+      await disputes.confirmVerdict("op-fin-1", assignmentId);
     }
 
     const many = await run();
     expect(many.calls).toEqual(few.calls);
     expect(many.result).toEqual(few.result);
+
+    // 窄读返回值里没有噪声：换上带捕获的窄读再跑一遍（同一份数据），
+    // 逐个口径断言。
+    const captured = {
+      financeConfirmedIds: [] as string[],
+      jobsReadIds: [] as string[],
+      jobEntryJobIds: [] as (string | undefined)[],
+      guaranteeEntryJobIds: [] as (string | undefined)[],
+      overturnedIds: [] as string[],
+    };
+    const result = await loadBonusCandidates(MONTH, NOW, "en", {
+      repo: {
+        listAssignmentsForBonusMonth: (opts) =>
+          repo.listAssignmentsForBonusMonth(opts),
+        getJobsByIds: async (ids) => {
+          const jobs = await repo.getJobsByIds(ids);
+          captured.jobsReadIds = jobs.map((job) => job.id);
+          return jobs;
+        },
+        listLedgerEntriesForJobs: async (jobIds) => {
+          const entries = await repo.listLedgerEntriesForJobs(jobIds);
+          captured.jobEntryJobIds = entries.map((entry) => entry.jobId);
+          return entries;
+        },
+        listLedgerEntriesForAccounts: async (accounts) => {
+          const entries = await repo.listLedgerEntriesForAccounts(accounts);
+          captured.guaranteeEntryJobIds = entries.map((entry) => entry.jobId);
+          return entries;
+        },
+        listWorkersWithBan: (at) => repo.listWorkersWithBan(at),
+        listWorkerTierInputs: () => repo.listWorkerTierInputs(),
+        listTierRules: () => repo.listTierRules(),
+      },
+      disputes: {
+        listFinanceConfirmedRefundsBetween: async (from, to) => {
+          const records = await disputes.listFinanceConfirmedRefundsBetween(from, to);
+          captured.financeConfirmedIds = records.map((record) => record.assignmentId);
+          return records;
+        },
+        overturnedNoShowAssignmentIds: async (ids) => {
+          const set = await disputes.overturnedNoShowAssignmentIds(ids);
+          captured.overturnedIds = [...set];
+          return set;
+        },
+      },
+      marketplace: {
+        getReliabilities: async (workerIds) =>
+          new Map(workerIds.map((id) => [id, { score: 80, factors: [] }])),
+      },
+    });
+    expect(result).toEqual(few.result);
+    expect(
+      captured.financeConfirmedIds.some((id) => noiseAssignmentIds.includes(id)),
+    ).toBe(false);
+    expect(captured.jobsReadIds.some((id) => noiseJobIds.has(id))).toBe(false);
+    expect(
+      captured.jobEntryJobIds.some((jobId) => jobId !== undefined && noiseJobIds.has(jobId)),
+    ).toBe(false);
+    expect(
+      captured.overturnedIds.some((id) => noiseAssignmentIds.includes(id)),
+    ).toBe(false);
+    // 前置：GUARANTEE 账户读确实读到了噪声分录（账户口径返回全部历史，
+    // 噪声不是没种上）——名单不变靠的是 server 层的月份过滤。
+    expect(
+      captured.guaranteeEntryJobIds.some((jobId) => jobId !== undefined && noiseJobIds.has(jobId)),
+    ).toBe(true);
   });
 });
