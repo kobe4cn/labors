@@ -15458,6 +15458,40 @@ describe("/requester/jobs/:jobId action：发起 Warranty Claim（#1542）", () 
     expect(claims[0].status).toBe("reassigned");
   });
 
+  it("Guarantee 额度用尽：409 guaranteeExhausted，不新增记录（#3647）", async () => {
+    const { requesterJobDetail, marketplace, warrantyClaims, commitLogin } =
+      await loadRoutes();
+    const { job, assignment } = await seedAcceptedJob(marketplace);
+    const cookie = await commitLogin(new Request("http://x/"), "requester-1");
+    // 赔满（种子 Job 价 120.00，无 Variation，上限 = Worker 到手价）：
+    // 先提一张 Claim 让 Worker 拒绝，再由 Operator 全额 Guarantee 赔付。
+    // guaranteed 不挡再发起（不在 RAISE_BLOCKING_CLAIM_STATUSES 里），
+    // 没加额度检查时这里会放行并新建 open 的 Claim。
+    const raised = await warrantyClaims.raise("requester-1", assignment.id, {
+      text: DESCRIPTION,
+      lang: "en",
+    });
+    await warrantyClaims.refuse("worker-1", raised.id);
+    const paid = await warrantyClaims.guarantee(
+      "operator-1",
+      raised.id,
+      "120.00",
+    );
+    expect(paid.status).toBe("guaranteed");
+    const claimsBefore = await allClaims();
+    expect(claimsBefore).toHaveLength(1);
+
+    expect(await post(requesterJobDetail, job.id, DESCRIPTION, cookie)).toEqual({
+      status: 409,
+      body: {
+        conflict: true,
+        intent: "raiseWarrantyClaim",
+        reason: "guaranteeExhausted",
+      },
+    });
+    expect(await allClaims()).toEqual(claimsBefore);
+  });
+
   it("loader：Claim 是 reassigned 时 canRaise false，取消另派后回到 true（#1699）", async () => {
     const { requesterJobDetail, warrantyClaims, job, claim, cookie } =
       await seedReassignedWithCookie();

@@ -678,7 +678,8 @@ export default {
   // 质保期已过、也没有未结束的 Claim：区块只剩到期日和这一句。
   "requester.jobDetail.warranty.ended": "The warranty period has ended.",
   // Guarantee 赔付已达每单上限（#3320）：仍在本单质保期内，但额度用尽，
-  // 不再给发起返修申请的表单（Core 侧累计检查照旧兜底，不会多赔）。
+  // 不再给发起返修申请的表单；提交时 Core 用同一个 isGuaranteeExhausted
+  // 拒绝（#3647），两处口径一致。
   "requester.jobDetail.warranty.guaranteeExhausted":
     "This job's Guarantee allowance is used up, so no new Warranty Claim can be requested.",
   "requester.jobDetail.warranty.hint":
@@ -729,13 +730,18 @@ export default {
     "The description can't contain control characters such as tabs or line breaks.",
   "requester.jobDetail.warranty.error.tooLong":
     "The description must be 500 characters or fewer.",
-  // 发起撞上状态变化的 409：未验收 / 质保期已过 / 已有未结束的 Claim。
+  // 发起撞上状态变化的 409：未验收 / 质保期已过 / 已有未结束的 Claim /
+  // Guarantee 额度用尽（#3647）。
   "requester.jobDetail.warranty.conflict.notAccepted":
     "This job can't have a Warranty Claim yet because it hasn't been accepted. Refresh to see the latest status.",
   "requester.jobDetail.warranty.conflict.periodEnded":
     "The warranty period for this job has ended, so a Warranty Claim can't be requested.",
   "requester.jobDetail.warranty.conflict.alreadyOpen":
     "This job already has a Warranty Claim. Refresh to see its status.",
+  // 与 warranty.guaranteeExhausted 同文案：页面隐藏了入口，伪造 POST 撞上
+  // 时也要有同样的说明（#3647）。
+  "requester.jobDetail.warranty.conflict.guaranteeExhausted":
+    "This job's Guarantee allowance is used up, so no new Warranty Claim can be requested.",
   // 确认返修完成（#1583，#1487 拆 2/2）：原 Worker 提交返修后，按钮出现
   // 在已提交返修的那条里；撞上状态变化（已不是「已提交返修」）的 409。
   "requester.jobDetail.warranty.confirmRepair": "Confirm repair is done",

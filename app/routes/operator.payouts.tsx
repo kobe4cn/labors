@@ -16,7 +16,7 @@
 // 手机号一概不显示）；用到的 id 合并去重后一次批量取回，不随行数与用户
 // 数逐个查。取名顺序抽在 app/operator/user-names.ts（#1689 起 Credential
 // 审核、Recovery、对账页共用同一份）。
-import { useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { data, Link, useFetcher, useLoaderData } from "react-router";
 import type { ShouldRevalidateFunctionArgs } from "react-router";
 import type { Route } from "./+types/operator.payouts";
@@ -997,6 +997,18 @@ export default function OperatorPayoutsPage() {
   // 提交中（含 revalidate）：按钮 loading 禁用，弹窗里的确认也关掉了，
   // 防重复提交靠这一处状态，不在弹窗里另做。
   const submitting = fetcher.state !== "idle";
+  // 双击「确认打款」防重（POUT-011）：fetcher 的状态更新包在
+  // startTransition 里，双击的第二次 click 可能赶在弹窗关闭的重渲染之前
+  // 进来，只靠 submitting 禁用挡不住。ref 在 onConfirm 里同步置位，已
+  // 提交就直接 return；fetcher 回到 idle（成功或 409 / 400）后复位，
+  // 下次打开弹窗还能确认。浏览器端状态，不违反多实例约定；服务端 409
+  // 兜底保留。
+  const confirmedRef = useRef(false);
+  useEffect(() => {
+    if (fetcher.state === "idle") {
+      confirmedRef.current = false;
+    }
+  }, [fetcher.state]);
 
   // action 成功与 400（PERM-047，界面上不提示）都返回 data(null)，只有
   // 失败带错误码。
@@ -1086,7 +1098,13 @@ export default function OperatorPayoutsPage() {
         title={t(lang, "operator.payouts.confirm.title")}
         confirmLabel={`${t(lang, "operator.payouts.confirm.buttonPrefix")}${formatNzd(payoutTotal, lang)}`}
         cancelLabel={t(lang, "common.ui.cancel")}
-        onConfirm={() =>
+        onConfirm={() => {
+          // 双击防重（POUT-011）：同一次提交里第二次确认直接忽略，见上面
+          // confirmedRef。
+          if (confirmedRef.current) {
+            return;
+          }
+          confirmedRef.current = true;
           // 执行打款要显式 intent=runPayout（PERM-047）：action 只认这个
           // 意图，空 POST 一律 400 不生成批次。提交带回 loader 下发的预览
           // 指纹（#3532）：预览后账本变了 action 返回 409 payoutChanged，
@@ -1098,8 +1116,8 @@ export default function OperatorPayoutsPage() {
           fetcher.submit(
             { intent: "runPayout", expectedFingerprint: previewFingerprint },
             { method: "post", action: "." },
-          )
-        }
+          );
+        }}
       >
         <p>
           {t(lang, "operator.payouts.confirm.workers")}
