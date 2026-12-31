@@ -11,7 +11,11 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { createElement, type ComponentType } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { createRoutesStub } from "react-router";
-import { descriptionByLabel, linkHrefsByName } from "../test/markup";
+import {
+  descriptionByLabel,
+  linkHrefsByName,
+  unescapeEntities,
+} from "../test/markup";
 import { countingProxy } from "../test/counting-proxy";
 import { InMemoryIdentityVerificationStore } from "../core/identity-verification";
 
@@ -2066,6 +2070,136 @@ describe("/worker/me action：短信偏好（#651）", () => {
     expect(result.data?.intent).toBe("sms");
     expect(result.data?.profileRequired).toBe(true);
     expect(await workerRouteState.repo!.getWorkerProfile("worker-3")).toBeUndefined();
+  });
+
+  it("profileRequired 错误关联到短信表单本身：aria-describedby 指向错误段落，三个输入框不带 aria-invalid（WRK-026）", async () => {
+    const { loader, commitLogin, Page } = await loadMe();
+    await seedWorkerRouteUsers(workerRouteState.repo!);
+    const cookie = await commitLogin(new Request("http://x/"), "worker-1");
+    const loaded = (await loader(
+      meLoaderArgs({ Cookie: cookie }),
+    )) as LoaderProfile;
+
+    const html = renderMe(
+      Page,
+      loaded,
+      { intent: "sms", profileRequired: true },
+    );
+
+    // 表单级错误关联到表单（decided 选项 A）：aria-describedby 指向的
+    // 元素全页恰好一个，文字就是 profileRequired 的完整文案。
+    const formTag = /<form\b[^>]*aria-label="Text alerts"[^>]*>/.exec(html);
+    expect(formTag).not.toBeNull();
+    const describedBy = /aria-describedby="([^"]*)"/.exec(formTag![0])?.[1];
+    expect(describedBy).toBeDefined();
+    const errorParagraphs = html.match(
+      new RegExp(`<p[^>]*id="${describedBy}"[^>]*>[\\s\\S]*?</p>`, "g"),
+    );
+    expect(errorParagraphs).toHaveLength(1);
+    expect(errorParagraphs![0]!.replace(/<[^>]+>/g, "").trim()).toBe(
+      "Fill in your service area, categories and equipment above before setting text alerts.",
+    );
+
+    // zh 同样关联，文案按语言切换。
+    const zhHtml = renderMe(
+      Page,
+      { ...loaded, lang: "zh-CN" },
+      { intent: "sms", profileRequired: true },
+    );
+    const zhForm = /<form\b[^>]*aria-label="短信推送"[^>]*>/.exec(zhHtml);
+    expect(zhForm).not.toBeNull();
+    const zhDescribedBy = /aria-describedby="([^"]*)"/.exec(zhForm![0])?.[1];
+    expect(zhDescribedBy).toBeDefined();
+    const zhParagraphs = zhHtml.match(
+      new RegExp(`<p[^>]*id="${zhDescribedBy}"[^>]*>[\\s\\S]*?</p>`, "g"),
+    );
+    expect(zhParagraphs).toHaveLength(1);
+    expect(zhParagraphs![0]!.replace(/<[^>]+>/g, "").trim()).toBe(
+      "请先在上方填好接单范围、类目和设备，再设置短信推送。",
+    );
+
+    // 三个短信输入框的值没错：不带 aria-invalid——focusFirstError 按
+    // aria-invalid 找聚焦目标，不能被带进没错的字段。
+    for (const name of ["quietStart", "quietEnd", "dailySmsLimit"]) {
+      const input = new RegExp(`<input\\b[^>]*name="${name}"[^>]*>`).exec(html);
+      expect(input).not.toBeNull();
+      expect(input![0]).not.toContain("aria-invalid");
+    }
+
+    // 没有 profileRequired 时表单不挂 aria-describedby（去掉实现变红）。
+    const plainForm = /<form\b[^>]*aria-label="Text alerts"[^>]*>/.exec(
+      renderMe(Page, loaded),
+    );
+    expect(plainForm).not.toBeNull();
+    expect(plainForm![0]).not.toContain("aria-describedby");
+  });
+
+  it("半径 outOfRange：错误关联到半径输入框，aria-describedby 指向的文字以完整 outOfRange 文案结尾（WRK-025）", async () => {
+    const { loader, action, commitLogin, Page } = await loadMe();
+    await seedWorkerRouteUsers(workerRouteState.repo!);
+    const cookie = await commitLogin(new Request("http://x/"), "worker-1");
+
+    const bad = validForm();
+    bad.set("radiusKm", "999");
+    const result = (await action(
+      meActionArgs(bad, { Cookie: cookie }),
+    )) as ActionData;
+
+    expect(result.init?.status).toBe(400);
+    expect(result.data?.intent).toBe("profile");
+    expect(result.data?.errors?.radiusKm).toBe("outOfRange");
+
+    const loaded = (await loader(
+      meLoaderArgs({ Cookie: cookie }),
+    )) as LoaderProfile;
+    const html = renderMe(Page, loaded, result.data);
+    // Field 把 help 放前、error 放后：整串完整固定文案比较（en 与 zh）。
+    // en 文案带撇号，SSR 里转义成 &#x27;，先还原再比。
+    expect(unescapeEntities(descriptionByLabel(html, "Service radius (km)")!)).toBe(
+      "You'll see jobs whose suburb is within this distance of your home suburb. The radius must be a whole number from 1 to 200.",
+    );
+    const zhHtml = renderMe(Page, { ...loaded, lang: "zh-CN" }, result.data);
+    // descriptionByLabel 把 help 与 error 两段文字用空格拼起来：中文文案
+    // 自身不带空格，期望串里保留拼接空格。
+    expect(unescapeEntities(descriptionByLabel(zhHtml, "接单半径（km）")!)).toBe(
+      "工单城区距你的常驻城区在这个距离内时，你才能看到它。 半径必须是 1 到 200 的整数。",
+    );
+  });
+
+  it("categoryIds invalid：复选框 aria-invalid 且 aria-describedby 指向组级错误文案（WRK-025）", async () => {
+    const { loader, action, commitLogin, Page } = await loadMe();
+    await seedWorkerRouteUsers(workerRouteState.repo!);
+    const cookie = await commitLogin(new Request("http://x/"), "worker-1");
+
+    const bad = validForm();
+    bad.append("categoryIds", "no-such-category");
+    const result = (await action(
+      meActionArgs(bad, { Cookie: cookie }),
+    )) as ActionData;
+
+    expect(result.init?.status).toBe(400);
+    expect(result.data?.intent).toBe("profile");
+    expect(result.data?.errors?.categoryIds).toBe("invalid");
+
+    const loaded = (await loader(
+      meLoaderArgs({ Cookie: cookie }),
+    )) as LoaderProfile;
+    const html = renderMe(Page, loaded, result.data);
+
+    // 组级错误标在每个选项上：取一个出错复选框，断言 aria-describedby
+    // 指向的元素文字是完整错误文案。
+    const checkbox =
+      /<input\b[^>]*type="checkbox"[^>]*aria-invalid="true"[^>]*>/.exec(html);
+    expect(checkbox).not.toBeNull();
+    const describedBy = /aria-describedby="([^"]*)"/.exec(checkbox![0])?.[1];
+    expect(describedBy).toBe("worker-me-categories-error");
+    const errorParagraphs = html.match(
+      new RegExp(`<p[^>]*id="${describedBy}"[^>]*>[\\s\\S]*?</p>`, "g"),
+    );
+    expect(errorParagraphs).toHaveLength(1);
+    expect(errorParagraphs![0]!.replace(/<[^>]+>/g, "").trim()).toBe(
+      "This value is invalid.",
+    );
   });
 
   it("intent 未知 / 重复：400，不进任何一个分支", async () => {
