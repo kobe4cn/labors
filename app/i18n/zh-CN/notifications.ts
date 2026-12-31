@@ -155,6 +155,10 @@ const zhCN: Record<keyof typeof enNotifications, string> = {
   "notifications.event.warrantyClaimAccepted": "工人已接受工单「{title}」的返修申请。",
   "notifications.event.warrantyClaimRefused": "工人已拒绝工单「{title}」的返修申请，将由运营处理。",
   "notifications.event.warrantyRepairSubmitted": "工单「{title}」的返修已提交，请确认。",
+  // 另派返修（WAR-046，#3663）：发给发单方，说明平台已安排其他工人
+  // 返修。不能复用下面 Recovery 的 Guarantee 赔付文案；金额、退款
+  // 一概不出现（#27 的红线）。
+  "notifications.event.warrantyRepairReassigned": "平台已为工单「{title}」安排其他工人返修。",
   "notifications.event.warrantyClaimClosed": "工单「{title}」的返修已确认完成，返修申请已关闭。",
   // Recovery 已记录（WAR-038，#3328）：发给被记 Recovery 的原 Worker。
   // 金额不出现（#27 的红线），赔付与 Recovery 的明细在 Assignment 详情页看。

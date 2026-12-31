@@ -150,26 +150,42 @@ describe("/worker/suburbs action：权限门禁", () => {
     },
   );
 
+  // 跨站 Origin / Origin: null 的拒绝码是 400（与 React Router 对 UI 路由
+  // action 的 CSRF 检查一致，#3632）；外站 Referer、无来源头属「拿不到
+  // 同源证据」，不随 crossOriginStatus 放宽，仍 403。
   const crossSiteCases: {
     label: string;
     headers: Record<string, string>;
     omitOrigin: boolean;
+    expectedStatus: number;
   }[] = [
     {
       label: "Origin 是别站",
       headers: { Origin: "https://evil.example" },
       omitOrigin: false,
+      expectedStatus: 400,
     },
-    { label: "Origin: null", headers: { Origin: "null" }, omitOrigin: false },
-    { label: "不带任何来源头", headers: {}, omitOrigin: true },
+    {
+      label: "Origin: null",
+      headers: { Origin: "null" },
+      omitOrigin: false,
+      expectedStatus: 400,
+    },
+    {
+      label: "只有外站 Referer",
+      headers: { Referer: "https://evil.example/page" },
+      omitOrigin: true,
+      expectedStatus: 403,
+    },
+    { label: "不带任何来源头", headers: {}, omitOrigin: true, expectedStatus: 403 },
   ];
   it.each(crossSiteCases)(
-    "跨站 POST（$label）：403，不返回名单",
-    async ({ headers, omitOrigin }) => {
+    "跨站 POST（$label）：$expectedStatus，不返回名单",
+    async ({ headers, omitOrigin, expectedStatus }) => {
     const route = await loadRoute();
     const cookie = await createUser("worker-1", "+64210000002", "worker");
 
-    // rejectCrossSitePost 的 403 是 return 不是 throw（写法同
+    // rejectCrossSitePost 的拒绝是 return 不是 throw（写法同
     // requester.address-lookup 的跨站用例）。
     const response = (await route.action(
       actionArgs(cityForm("Auckland"), { Cookie: cookie, ...headers }, {
@@ -177,7 +193,8 @@ describe("/worker/suburbs action：权限门禁", () => {
       }),
     )) as Response;
 
-    expect(response.status).toBe(403);
+    expect(response.status).toBe(expectedStatus);
+    expect(await response.text()).toBe("");
     expect(response.headers.get("Cache-Control")).toBeNull();
   });
 });

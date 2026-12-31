@@ -528,10 +528,10 @@ describe("sourceHashOf", () => {
   // 上线前缓存的错译（grab →「取货」等）要因前缀不同而自然失效。这里
   // 锁死输入格式：去掉前缀或改格式（含升版本号）都会让这条变红，逼着
   // 有意识地同步更新。
-  it("哈希输入带术语表版本前缀（glossary-v1）", () => {
+  it("哈希输入带术语表版本前缀（glossary-v2）", () => {
     expect(sourceHashOf({ text: "修剪树篱", lang: "zh-CN" })).toBe(
       createHash("sha256")
-        .update("glossary-v1\nzh-CN\n修剪树篱")
+        .update("glossary-v2\nzh-CN\n修剪树篱")
         .digest("hex"),
     );
   });

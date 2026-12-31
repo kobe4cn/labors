@@ -168,6 +168,11 @@ const en = {
     'The Worker refused the warranty claim for job "{title}"; an Operator will decide.',
   "notifications.event.warrantyRepairSubmitted":
     'The repair for job "{title}" has been submitted. Please review it.',
+  // 另派返修（WAR-046，#3663）：发给发单方，说明平台已安排其他工人
+  // 返修。不能复用上面 Recovery 的 Guarantee 赔付文案；金额、退款
+  // 一概不出现（#27 的红线）。
+  "notifications.event.warrantyRepairReassigned":
+    'The platform has arranged another worker to carry out the warranty repair for "{title}".',
   "notifications.event.warrantyClaimClosed":
     'The repair for job "{title}" is confirmed done and the warranty claim is closed.',
   // Recovery 已记录（WAR-038，#3328）：发给被记 Recovery 的原 Worker。

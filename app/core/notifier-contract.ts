@@ -480,6 +480,24 @@ export function notifierContract(
           claimId: "claim-wc4",
         },
       },
+      // 另派返修（WAR-046，#3663）：与 warrantyRepairSubmitted 同形
+      // （只带 jobId / claimId）；金额、文案相关字段一概不落库（#27 的
+      // 红线）。发送侧由 #3664 接上，本票只做类型、存取、文案与跳转。
+      {
+        kind: "warrantyRepairReassigned",
+        event: {
+          kind: "warrantyRepairReassigned",
+          jobId: "job-wc13",
+          claimId: "claim-wc13",
+          amount: "80.00",
+          phone: "0210000002",
+        },
+        expected: {
+          kind: "warrantyRepairReassigned",
+          jobId: "job-wc13",
+          claimId: "claim-wc13",
+        },
+      },
       {
         kind: "warrantyClaimClosed",
         event: {
@@ -832,6 +850,28 @@ export function notifierContract(
         kind: "warrantyRepairSubmitted",
         label: "缺 claimId",
         event: { kind: "warrantyRepairSubmitted", jobId: "job-wc9" },
+      },
+      // 另派返修（WAR-046，#3663）：缺任一 id、id 不是字符串都被拒、
+      // 不落库（读回侧对应坏行跳过）。
+      {
+        kind: "warrantyRepairReassigned",
+        label: "缺 jobId",
+        event: { kind: "warrantyRepairReassigned", claimId: "claim-wc14" },
+      },
+      {
+        kind: "warrantyRepairReassigned",
+        label: "缺 claimId",
+        event: { kind: "warrantyRepairReassigned", jobId: "job-wc14" },
+      },
+      {
+        kind: "warrantyRepairReassigned",
+        label: "jobId 是数字",
+        event: { kind: "warrantyRepairReassigned", jobId: 42, claimId: "claim-wc14" },
+      },
+      {
+        kind: "warrantyRepairReassigned",
+        label: "claimId 是数字",
+        event: { kind: "warrantyRepairReassigned", jobId: "job-wc14", claimId: 7 },
       },
       {
         kind: "warrantyClaimClosed",
