@@ -1241,6 +1241,26 @@ test.describe.serial("主链路", () => {
     await page.reload();
     await expect(page.getByLabel("Display name")).toHaveValue("Aroha Smith");
 
+    // 纯空白（3 个半角空格）按非法处理（#3696，AUTH-043）：400，字段下
+    // 恰好 1 条 blank 文案，没有「已保存」；刷新后、库里姓名仍是原值。
+    const blankText =
+      "The name can't be only spaces. Leave it empty to clear it.";
+    await page.getByLabel("Display name").fill("   ");
+    const blanking = accountPost(page);
+    await page.getByRole("button", { name: "Save" }).click();
+    expect((await blanking).status()).toBe(400);
+    await expect(page.getByText(blankText, { exact: true })).toHaveCount(1);
+    await expect(page.getByText("Saved.")).toHaveCount(0);
+    await expect(page.getByLabel("Display name")).toHaveValue("Aroha Smith");
+    await page.reload();
+    await expect(page.getByLabel("Display name")).toHaveValue("Aroha Smith");
+    await expect(page.getByText(blankText)).toHaveCount(0);
+    const afterBlank = await pool.query(
+      "select display_name from users where id = $1",
+      ["requester-1"],
+    );
+    expect(afterBlank.rows).toEqual([{ display_name: "Aroha Smith" }]);
+
     // 清空保存：输入框回到空（库里变回 NULL，验收标准 1）。清空后输入框
     // 的 DOM 值本来就是空串，断言恒真，更要等 POST 返回确认打没打空。
     await page.getByLabel("Display name").fill("");
