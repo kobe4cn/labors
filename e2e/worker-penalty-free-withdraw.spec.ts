@@ -26,7 +26,9 @@ import { repo } from "./support/db";
 import {
   checkIn,
   grab,
+  grabAndCheckIn,
   proposeVariation,
+  publishE2eJob,
   publishE2eJobWithOpenWindow,
   rejectVariation,
   withdrawAfterRejectedVariation,
@@ -48,6 +50,15 @@ const WITHDRAWN_TITLE = "E2E penalty free withdraw display job";
 const PENALTY_FREE_BADGE = {
   en: "Withdrawn without penalty · Job cancelled",
   "zh-CN": "已免责退出 · 工单已取消",
+} as const;
+
+/** 免责退出确认框的文案（#3758 VAR-006，en 字典，改字典时这里一起改）。 */
+const WITHDRAW_DIALOG = {
+  title: "Withdraw without penalty?",
+  body: "After withdrawing you won't be able to submit completion evidence, and the job will be cancelled.",
+  noCallOutFee: "No Call-out Fee is paid for withdrawing.",
+  cancel: "Cancel",
+  confirm: "Confirm withdrawal",
 } as const;
 
 /** 票面指定的两台手机（DPR 对应物理像素断言，写法同
@@ -286,5 +297,130 @@ test.describe.serial("免责退出显示场景（#3130）", () => {
         },
       );
     }
+  });
+});
+
+// VAR-006（#3758，票面 Scenario）：免责退出加二次确认——前置只造到
+// 「Variation 被拒」（publish → grab / 签到 → propose → reject，签到走
+// grabAndCheckIn：Call-out Fee 为 0，弹窗里是「不支付」那句），然后全程
+// 在页面上走：点「免责退出」→ 确认框（role=dialog，标题 + 两条后果 +
+// 上门费说明）→ 取消停在原状态 → 再确认 → Job 显示为已取消。iPhone 15
+// 给确认框截一张（票面验收，物理像素断言写法同上面的 takeShot）。
+test.describe.serial("免责退出二次确认（#3758 VAR-006）", () => {
+  const WORKER_ID_3758 = "worker-3758";
+  const WORKER_PHONE_3758 = "+642100031311";
+  const REQUESTER_ID_3758 = "requester-3758";
+  const REQUESTER_PHONE_3758 = "+642100031312";
+  const TITLE_3758 = "E2E withdraw confirm dialog job";
+  const IPHONE15 = { viewport: { width: 393, height: 852 }, dpr: 3 };
+
+  let job3758: Job;
+  let assignmentId3758 = "";
+  let workerState3758: StorageState;
+
+  test.beforeAll(async ({ browser }) => {
+    test.setTimeout(180_000);
+    const worker = await ensureUser({
+      id: WORKER_ID_3758,
+      phone: WORKER_PHONE_3758,
+      role: "worker",
+    });
+    const requester = await ensureUser({
+      id: REQUESTER_ID_3758,
+      phone: REQUESTER_PHONE_3758,
+      role: "requester",
+    });
+
+    job3758 = await publishE2eJob(requester.id, TITLE_3758);
+    const assignment = await grabAndCheckIn(worker.id, job3758.id);
+    assignmentId3758 = assignment.id;
+    await proposeVariation(worker.id, assignment.id, {
+      amount: 5_000,
+      note: "Tap replacement needed",
+    });
+    await rejectVariation(requester.id, assignment.id);
+    // 造数核对：被拒后仍停在 checkedIn——确认框是页面上唯一的提交入口。
+    expect((await repo.getAssignment(assignment.id))?.status).toBe("checkedIn");
+
+    workerState3758 = await loginAndSaveState(browser, WORKER_PHONE_3758, "/");
+  });
+
+  test("页面上点免责退出：确认框写明后果，取消停在原状态，确认后 Job 取消；iPhone 15 截图（#3758）", async ({
+    browser,
+  }, testInfo) => {
+    test.setTimeout(180_000);
+    const detailPath = `/worker/assignments/${assignmentId3758}`;
+    await withContext(
+      browser,
+      { ...IPHONE15, storageState: workerState3758 },
+      async (page) => {
+        await page.goto("/");
+        // 从底部导航进「我的工单」再进该 Assignment（票面的入口要求）。
+        await clickNav(page, /^Worker main navigation$/, /^Assignments$/);
+        await expect(page).toHaveURL(/\/worker\/assignments$/);
+        const card = page.locator(`a[href="${detailPath}"]`);
+        await expect(card).toHaveCount(1);
+        await card.click();
+        await expect(page).toHaveURL(new RegExp(`${detailPath}$`));
+        const trigger = page.getByRole("button", {
+          name: "Withdraw without penalty",
+        });
+        await expect(trigger).toBeVisible();
+
+        // 点「免责退出」→ 确认框（role=dialog）：标题、不能再交完工凭证、
+        // Job 取消、上门费说明，都在框里。
+        await trigger.click();
+        const dialog = page.getByRole("dialog");
+        await expect(dialog).toBeVisible();
+        await expect(
+          dialog.getByRole("heading", { name: WITHDRAW_DIALOG.title }),
+        ).toBeVisible();
+        await expect(dialog.getByText(WITHDRAW_DIALOG.body)).toBeVisible();
+        await expect(
+          dialog.getByText(WITHDRAW_DIALOG.noCallOutFee),
+        ).toBeVisible();
+
+        // iPhone 15（393×852 @DPR3）给确认框截一张（票面验收）。
+        await takeShot(
+          testInfo,
+          "withdraw-confirm-dialog-3758-iphone15.png",
+          page,
+          IPHONE15.viewport,
+          IPHONE15.dpr,
+          dialog,
+        );
+
+        // 点取消：框关、不提交，仍停在原状态（触发按钮还在、库仍
+        // checkedIn）。
+        await dialog
+          .getByRole("button", { name: WITHDRAW_DIALOG.cancel, exact: true })
+          .click();
+        await expect(dialog).toBeHidden();
+        await expect(trigger).toBeVisible();
+        expect((await repo.getAssignment(assignmentId3758))?.status).toBe(
+          "checkedIn",
+        );
+
+        // 再点并确认：提交后详情页显示「Withdrawn without penalty · Job
+        // cancelled」，触发按钮消失。
+        await trigger.click();
+        await expect(page.getByRole("dialog")).toBeVisible();
+        await page
+          .getByRole("dialog")
+          .getByRole("button", { name: WITHDRAW_DIALOG.confirm, exact: true })
+          .click();
+        await expect(statusBadge(page)).toHaveText(PENALTY_FREE_BADGE.en);
+        await expect(trigger).toHaveCount(0);
+        // 落库核对：Assignment withdrawn、Job 同事务 cancelled（#403）。
+        await expect
+          .poll(
+            async () =>
+              (await repo.getAssignment(assignmentId3758))?.status,
+            { timeout: 15_000 },
+          )
+          .toBe("withdrawn");
+        expect((await repo.getJob(job3758.id))?.status).toBe("cancelled");
+      },
+    );
   });
 });

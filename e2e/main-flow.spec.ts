@@ -16345,8 +16345,12 @@ test.describe.serial("主链路", () => {
     await expect(
       page.getByRole("button", { name: "Withdraw without penalty" }),
     ).toBeVisible();
+    // 卡片里的「不支付」那句（VAR-006 起确认框关闭态也渲染同一句，DOM
+    // 里有两处：卡片在前，first() 取卡片那份）。
     await expect(
-      page.getByText("No Call-out Fee is paid for withdrawing."),
+      page
+        .getByText("No Call-out Fee is paid for withdrawing.")
+        .first(),
     ).toBeVisible();
     await expect(
       page.getByRole("button", { name: "Submit evidence" }),
@@ -16358,10 +16362,16 @@ test.describe.serial("主链路", () => {
       page.getByRole("heading", { name: "Variation awaiting approval" }),
     ).toHaveCount(0);
 
-    // 2. 点「免责退出」：状态徽标变灰色 x-circle，文案是「Withdrawn without
+    // 2. 点「免责退出」：先弹确认框（VAR-006，#3758），点确认才真正提交。
+    //    提交后状态徽标变灰色 x-circle，文案是「Withdrawn without
     //    penalty · Job cancelled」（#3130），退出按钮与两张表单都消失；时间线前两步 done、其余 upcoming
     //    （withdrawn 没有 current 步）。
     await page.getByRole("button", { name: "Withdraw without penalty" }).click();
+    await expect(page.getByRole("dialog")).toBeVisible();
+    await page
+      .getByRole("dialog")
+      .getByRole("button", { name: "Confirm withdrawal" })
+      .click();
     await expect(
       page.getByText("Withdrawn without penalty · Job cancelled", { exact: true }),
     ).toBeVisible();
