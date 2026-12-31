@@ -4146,12 +4146,52 @@ describe("Warranty Claim 四步的站内通知（#2823 拆 2/3）", () => {
     ).toHaveLength(0);
   });
 
-  it("另派返修：提交时 Requester 收恰好一条；确认时另派 Worker 收 assignedRepair: true 的一条、原 Worker 另收一条 warrantyRecoveryRecorded（#3516）", async () => {
+  it("另派返修：另派时发单方收恰好一条 warrantyRepairReassigned（不带金额）；提交时 Requester 收恰好一条；确认时另派 Worker 收 assignedRepair: true 的一条、原 Worker 另收一条 warrantyRecoveryRecorded（#3516、#3664）", async () => {
     const ctx = await assignedRepairCtx();
     const { claims, notifier, raised, clock } = ctx;
-    // assignRepair 这一步本身不发通知（还没有 Recovery，#3516）
+    // 另派给发单方再发恰好一条另派通知（#3664）：前两条是发起（→ 原
+    // Worker）与拒绝（→ 发单方），整组 toEqual 锁收件人、kind 与事件形状
     const afterAssign = sent(notifier);
-    expect(afterAssign).toHaveLength(2);
+    expect(afterAssign).toEqual([
+      {
+        userId: "w1",
+        event: {
+          kind: "warrantyClaimRaised",
+          jobId: raised.jobId,
+          assignmentId: raised.assignmentId,
+          claimId: raised.id,
+        },
+      },
+      {
+        userId: "r1",
+        event: {
+          kind: "warrantyClaimResponded",
+          jobId: raised.jobId,
+          claimId: raised.id,
+          accepted: false,
+        },
+      },
+      {
+        userId: "r1",
+        event: {
+          kind: "warrantyRepairReassigned",
+          jobId: raised.jobId,
+          claimId: raised.id,
+        },
+      },
+    ]);
+    // 原 Worker、另派 Worker 都不收这条；事件不带金额字段（ADR 0004，
+    // 整组 toEqual 已锁形状，这里显式再断一次）
+    expect(
+      sent(notifier).filter(
+        (n) =>
+          n.event.kind === "warrantyRepairReassigned" &&
+          (n.userId === "w1" || n.userId === "w2"),
+      ),
+    ).toHaveLength(0);
+    const reassignedEvent = afterAssign[2]?.event;
+    assert(reassignedEvent !== undefined);
+    expect("amount" in reassignedEvent || "fee" in reassignedEvent).toBe(false);
 
     await claims.submitAssignedRepair("w2", raised.id);
     expect(sent(notifier)).toEqual([
@@ -4273,19 +4313,60 @@ describe("Warranty Claim 四步的站内通知（#2823 拆 2/3）", () => {
     expect(await store.getRepairByClaim(second.id)).toBeUndefined();
   });
 
+  it("另派被拒（目标不是另一名 Worker、目标不存在、Claim 不在 refused / timedOut）：谁都不发（#3664）", async () => {
+    const ctx = await refusedClaim();
+    const { claims, notifier, raised, repo, assignmentId } = ctx;
+    await seedAssignee(ctx);
+    // 再提一张还开着（open）的 Claim：raise 本身给原 Worker 发一条，先记下
+    const open = await claims.raise("r1", assignmentId, {
+      text: "Still leaking.",
+      lang: "en",
+    });
+    await repo.createUser({
+      id: "rq",
+      phone: "+64211234599",
+      role: "requester",
+    });
+    const before = sent(notifier);
+
+    // 目标是原 Worker（正是拒绝的那位）
+    await expect(
+      claims.assignRepair("operator-1", raised.id, "w1", "80.00"),
+    ).rejects.toThrow(WarrantyRepairWorkerError);
+    expect(sent(notifier)).toEqual(before);
+
+    // 目标账号不存在
+    await expect(
+      claims.assignRepair("operator-1", raised.id, "w-nobody", "80.00"),
+    ).rejects.toThrow(WarrantyRepairWorkerError);
+    expect(sent(notifier)).toEqual(before);
+
+    // 目标角色不是 Worker
+    await expect(
+      claims.assignRepair("operator-1", raised.id, "rq", "80.00"),
+    ).rejects.toThrow(WarrantyRepairWorkerError);
+    expect(sent(notifier)).toEqual(before);
+
+    // Claim 还在 open，不在 refused / timedOut
+    await expect(
+      claims.assignRepair("operator-1", open.id, "w2", "80.00"),
+    ).rejects.toThrow(WarrantyClaimStateError);
+    expect(sent(notifier)).toEqual(before);
+  });
+
   it("返修单被取消后再派、最后确认：原 Worker 一共只收一条 warrantyRecoveryRecorded（#3516）", async () => {
     const ctx = await assignedRepairCtx();
     const { claims, notifier, raised, clock } = ctx;
-    // 取消（释放占用）与再派都不发通知
+    // 取消（释放占用）不发通知；再派给发单方再发一条另派通知（#3664）
     await claims.cancelRepair("operator-1", raised.id);
-    expect(sent(notifier)).toHaveLength(2);
+    expect(sent(notifier)).toHaveLength(3);
 
     clock.advance(60_000);
     await claims.assignRepair("operator-1", raised.id, "w2", "80.00");
-    expect(sent(notifier)).toHaveLength(2);
+    expect(sent(notifier)).toHaveLength(4);
 
     await claims.submitAssignedRepair("w2", raised.id);
-    expect(sent(notifier)).toHaveLength(3);
+    expect(sent(notifier)).toHaveLength(5);
     clock.advance(60_000);
     await claims.confirm("r1", raised.id);
 
@@ -4390,6 +4471,77 @@ describe("Warranty Claim 四步的站内通知（#2823 拆 2/3）", () => {
         },
       },
     ]);
+    expect(
+      sent(ctx.notifier).filter(
+        (n) => n.userId === org.id || n.userId === "m1",
+      ),
+    ).toHaveLength(0);
+  });
+
+  it("Organization 单另派返修：另派通知按 recipientsFor 展开给每个管理员各一条，普通 Member 与 orgId 不收（#3664）", async () => {
+    const ctx = await setup();
+    // 组织夹具照上面的组织单用例：creator 任 admin，admin2 第二个管理员，
+    // m1 是普通 Member。
+    await ctx.repo.createUser({
+      id: "creator",
+      phone: "+64210000010",
+      role: "requester",
+    });
+    await ctx.repo.createUser({
+      id: "admin2",
+      phone: "+64210000011",
+      role: "requester",
+    });
+    await ctx.repo.createUser({
+      id: "m1",
+      phone: "+64210000012",
+      role: "requester",
+    });
+    const org = await ctx.repo.createOrganizationWithAdmin(
+      { name: "Acme Ltd", nzbn: "1234567890123", createdAt: NOW },
+      "creator",
+    );
+    await ctx.repo.addOrganizationMember({
+      orgId: org.id,
+      userId: "admin2",
+      role: "admin",
+    });
+    await ctx.repo.addOrganizationMember({
+      orgId: org.id,
+      userId: "m1",
+      role: "member",
+    });
+
+    const assignmentId = await acceptOne(ctx.marketplace, org.id, "w1");
+    const raised = await ctx.claims.raise(org.id, assignmentId, DESCRIPTION);
+    await ctx.claims.refuse("w1", raised.id);
+    await seedAssignee(ctx);
+    await ctx.claims.assignRepair("operator-1", raised.id, "w2", "80.00");
+
+    // 恰好性靠整组 toEqual：每个管理员各一条，事件只带 jobId、claimId
+    expect(
+      sent(ctx.notifier).filter(
+        (n) => n.event.kind === "warrantyRepairReassigned",
+      ),
+    ).toEqual([
+      {
+        userId: "creator",
+        event: {
+          kind: "warrantyRepairReassigned",
+          jobId: raised.jobId,
+          claimId: raised.id,
+        },
+      },
+      {
+        userId: "admin2",
+        event: {
+          kind: "warrantyRepairReassigned",
+          jobId: raised.jobId,
+          claimId: raised.id,
+        },
+      },
+    ]);
+    // 不发给 orgId，也不打扰普通 Member（验收标准 1）
     expect(
       sent(ctx.notifier).filter(
         (n) => n.userId === org.id || n.userId === "m1",

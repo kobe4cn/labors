@@ -2773,6 +2773,61 @@ describe("/worker/assignments/:assignmentId loader：内容翻译（#807）", ()
     ]);
   });
 
+  // 标题语言按标题内容单独识别（#3677，#3648 拆 2）：标题英文、描述
+  // 中文的双语单。zh-CN 阅读者：标题以 en 为源翻成 zh-CN（有译文才挂
+  // 机翻标记）；en 阅读者：标题不翻、无译文（不挂标记）。
+  it("标题英文、描述中文：标题按自己的语言翻，en 阅读者不调 Translator、无标题译文", async () => {
+    const translator = new RecordingTranslator();
+    mockTranslation.translator = translator;
+    const { loader, commitLogin } = await loadAssignment();
+    await seedWorkerRouteUsers(workerRouteState.repo!);
+    const job = await workerRouteState.repo!.saveJob({
+      requesterId: "requester-1",
+      title: "Garden tidy-up",
+      description: { text: "修剪草坪并运走", lang: "zh-CN" },
+      price: 12000,
+      timeWindow: {
+        start: new Date("2027-01-11T20:00:00Z"),
+        end: new Date("2027-01-11T22:00:00Z"),
+      },
+      status: "open",
+      publishedAt: new Date("2027-01-10T08:00:00Z"),
+      addressStreet: "12 Main Street",
+      addressSuburb: "Mt Wellington",
+      addressCity: "Auckland",
+      addressPostcode: "1060",
+      category: snapshotOfPreset("general-repair"),
+    });
+    const assignment = await workerRouteState.repo!.claimJob(
+      job.id,
+      "worker-1",
+      new Date("2027-01-10T09:00:00Z"),
+    );
+
+    await workerRouteState.repo!.updateUserLang("worker-1", "zh-CN");
+    const zhCookie = await commitLogin(new Request("http://x/"), "worker-1");
+    const zh = (await loader(
+      assignmentLoaderArgs(assignment!.id, { Cookie: zhCookie }),
+    )) as { title: string; translatedTitle?: string };
+    expect(zh.title).toBe("Garden tidy-up");
+    expect(zh.translatedTitle).toBe("[zh-CN] Garden tidy-up");
+    expect(translator.calls).toEqual([
+      { text: "Garden tidy-up", toLang: "zh-CN" },
+    ]);
+
+    await workerRouteState.repo!.updateUserLang("worker-1", "en");
+    const enCookie = await commitLogin(new Request("http://x/"), "worker-1");
+    const en = (await loader(
+      assignmentLoaderArgs(assignment!.id, { Cookie: enCookie }),
+    )) as { title: string; translatedTitle?: string };
+    expect(en.title).toBe("Garden tidy-up");
+    expect(en.translatedTitle).toBeUndefined();
+    // 调用列表仍是 zh-CN 轮的那一次：en 轮同语言、没有再调 Translator。
+    expect(translator.calls).toEqual([
+      { text: "Garden tidy-up", toLang: "zh-CN" },
+    ]);
+  });
+
   it("Translator 抛错：loader 照常返回（页面 200），译文字段都是 undefined", async () => {
     const error = vi.spyOn(console, "error").mockImplementation(() => {});
     mockTranslation.translator = {

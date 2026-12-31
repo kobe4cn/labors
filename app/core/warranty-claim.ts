@@ -472,6 +472,13 @@ export interface WarrantyClaimStore {
    */
   getRepairByClaim(claimId: string): Promise<WarrantyRepair | undefined>;
   /**
+   * 这些 Claim 的全部返修单（#3668），含已取消 / 被替换的旧单，按
+   * assignedAt 升序（同刻按写入顺序）；不属于这些 Claim 的不返回。
+   * claimIds 为空数组时不查库直接返回 []；混入非法 id 时忽略该 id，
+   * 不抛错。timeline 用：一张 Claim 可以先另派、取消、再另派。
+   */
+  listRepairsByClaims(claimIds: readonly string[]): Promise<WarrantyRepair[]>;
+  /**
    * 条件流转返修单（#459）：只有该 id 的返修单当前 status 是 assigned
    * 才写入 `submitted` 与 submittedAt、返回新值；已被并发推进或 id 不
    * 存在时返回 undefined，什么都不写。
@@ -959,6 +966,18 @@ export class InMemoryWarrantyClaimStore implements WarrantyClaimStore {
       .filter((repair) => repair.claimId === claimId)
       .at(-1);
     return found === undefined ? undefined : copyRepair(found);
+  }
+
+  async listRepairsByClaims(
+    claimIds: readonly string[],
+  ): Promise<WarrantyRepair[]> {
+    const ids = new Set(claimIds);
+    if (ids.size === 0) return [];
+    // push 顺序即指派顺序；稳定排序保证同刻按写入顺序（#3668）。
+    return this.repairs
+      .filter((repair) => ids.has(repair.claimId))
+      .sort((a, b) => a.assignedAt.getTime() - b.assignedAt.getTime())
+      .map(copyRepair);
   }
 
   async submitRepair(
@@ -3110,6 +3129,17 @@ export function createWarrantyClaims(deps: WarrantyClaimsDeps): WarrantyClaims {
           "no longer in refused / timedOut (concurrently reassigned), another claim on the same assignment blocks reassignment, or the claim got an unresolved warranty dispute",
         );
       }
+      // 另派成功后告诉发单方（WAR-046，#3664）：平台已安排其他工人返修。
+      // 参数只有 jobId、claimId，不带金额（ADR 0004）；原 Worker 不收这条
+      //（它的通知是上面 confirm 时的 warrantyRecoveryRecorded），另派
+      // Worker 也不收（到确认才有 warrantyClaimClosed）。门禁、被指派者
+      // 校验与状态冲突的抛错都在写库之前，被拒时天然不发；通知失败只在
+      // notifyRequesterSide 里记日志，不能回滚已写库的另派。
+      await notifyRequesterSide(notifier, repo, next, {
+        kind: "warrantyRepairReassigned",
+        jobId: next.jobId,
+        claimId: next.id,
+      });
       return next;
     },
 

@@ -35,6 +35,7 @@ import { t, type MessageKey } from "../i18n";
 import { formatDateTime, formatTimeWindow, localDayKey } from "../i18n/datetime";
 import { getLang } from "../i18n/lang.server";
 import { operatorTextContent } from "../i18n/content-lang";
+import { titleContent } from "../i18n/title-content";
 import {
   roundDistanceKm,
   type RoundedDistanceKm,
@@ -235,8 +236,8 @@ export async function loader({ request }: Route.LoaderArgs) {
       ...(dropoffCenter === undefined ? {} : { dropoffCenter }),
     };
   });
-  // 标题按阅读者语言带译文（#808）：原文语言沿用描述的语言（与 #807
-  // 详情页一致，代拍板）。一页标题的已有译文一次批量取缓存（查库次数
+  // 标题按阅读者语言带译文（#808）：原文语言按标题内容识别（#3677，
+  // 与 #807 详情页一致）。一页标题的已有译文一次批量取缓存（查库次数
   // 固定为 1，不随行数增长；全部行与阅读者同语言时不查库，#2476），
   // 缺译文的键仍逐条串行调 Google、不占数据库连接（#806 的 decided
   // 评论；#2475 起翻译不再占连接，串行仍保留）。translateMany 不抛错：
@@ -252,10 +253,11 @@ export async function loader({ request }: Route.LoaderArgs) {
   const titleCount = result.rows.length;
   const translatedContents = await translateMany(
     [
-      ...result.rows.map((entry) => ({
-        text: entry.job.title,
-        lang: entry.job.description.lang,
-      })),
+      // 标题语言按标题内容单独识别（#3677），识别不出回落描述的语言；
+      // 一次 map 拼条目，仍走同一次 translateMany（getMany 查 1 次）。
+      ...result.rows.map((entry) =>
+        titleContent(entry.job.title, entry.job.description.lang),
+      ),
       ...(ban === null ? [] : [operatorTextContent(ban.reason, lang)]),
     ],
     lang,

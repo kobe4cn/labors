@@ -403,12 +403,14 @@ test("1440×900：审计记录页与 Category 列表单元格单行、不出现�
         `${name}单元格 1440 宽应单行（≤ ${SINGLE_LINE_MAX_HEIGHT}px）`,
       ).toBeLessThanOrEqual(SINGLE_LINE_MAX_HEIGHT);
     }
-    // title 属性在单元格内层元素上（td 本身不带）。
-    await expect(cells.nth(3).locator("[title]")).toHaveAttribute(
+    // title 在链接上（td 本身不带）：#3669 起单元格内容包进截断层
+    //（span，title 放显示的缩短 id），完整 id 的 title 仍在筛选链接上，
+    // 断言瞄准链接。
+    await expect(cells.nth(3).locator("a[title]")).toHaveAttribute(
       "title",
       wrapSubjectId,
     );
-    await expect(cells.nth(1).locator("[title]")).toHaveAttribute(
+    await expect(cells.nth(1).locator("a[title]")).toHaveAttribute(
       "title",
       UUID_ACTOR.id,
     );

@@ -11115,8 +11115,10 @@ describe("Organization：以组织名义发布、验收、打回与 Job 列表�
       ["管理员 A", a],
       ["Member B", b],
     ] as const) {
-      const rows = await who.listOrganizationJobs(org.id);
+      const { rows, total } = await who.listOrganizationJobs(org.id);
       expect(rows, label).toHaveLength(2);
+      // #3616 拆 2：默认第 1 页、每页 50 条，total 与行数一致。
+      expect(total, label).toBe(2);
       expect(
         rows.map((row) => row.id),
         label,

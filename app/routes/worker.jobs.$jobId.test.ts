@@ -1987,6 +1987,28 @@ describe("/worker/jobs/:jobId loader：内容翻译（#807）", () => {
     });
   }
 
+  /** 标题英文、描述中文的双语 open 单（#3677）：标题按内容识别为 en。 */
+  async function seedBilingualJob() {
+    await seedWorkerRouteUsers(workerRouteState.repo!);
+    return workerRouteState.repo!.saveJob({
+      requesterId: "requester-1",
+      title: "Garden tidy-up",
+      description: { text: "修剪草坪并运走", lang: "zh-CN" },
+      price: 12000,
+      timeWindow: {
+        start: new Date("2027-01-11T20:00:00Z"),
+        end: new Date("2027-01-11T22:00:00Z"),
+      },
+      status: "open",
+      publishedAt: new Date("2027-01-10T08:00:00Z"),
+      addressStreet: "12 Main Street",
+      addressSuburb: "Mt Wellington",
+      addressCity: "Auckland",
+      addressPostcode: "1060",
+      category: snapshotOfPreset("general-repair"),
+    });
+  }
+
   it("阅读者语言与原文不同：标题、描述都带译文，Translator 依次收到正文和目标语言", async () => {
     const translator = new RecordingTranslator();
     mockTranslation.translator = translator;
@@ -2013,6 +2035,52 @@ describe("/worker/jobs/:jobId loader：内容翻译（#807）", () => {
     // 串行（#806 的决定：翻译缓存在事务里占连接，不并发）。
     expect(translator.calls).toEqual([
       { text: "花园整理", toLang: "en" },
+      { text: "修剪草坪并运走", toLang: "en" },
+    ]);
+  });
+
+  // 标题语言按标题内容单独识别（#3677，#3648 拆 2）：标题英文、描述
+  // 中文的双语单。zh-CN 阅读者：标题以 en 为源翻成 zh-CN（有译文才挂
+  // 机翻标记）、描述同语言不翻；en 阅读者：标题不翻（无译文、不挂
+  // 标记）、描述仍按 description.lang 以 zh-CN 为源翻成 en。
+  it("标题英文、描述中文：标题按自己的语言翻（en 阅读者无标题译文），描述仍按 description.lang", async () => {
+    const translator = new RecordingTranslator();
+    mockTranslation.translator = translator;
+    const { detail, commitLogin } = await loadRoutes();
+    const job = await seedBilingualJob();
+
+    await workerRouteState.repo!.updateUserLang("worker-1", "zh-CN");
+    const zhCookie = await commitLogin(new Request("http://x/"), "worker-1");
+    const zh = (await detail.loader(
+      detailLoaderArgs(job.id, { Cookie: zhCookie }),
+    )) as {
+      title: string;
+      translatedTitle?: string;
+      translatedDescription?: string;
+    };
+    expect(zh.title).toBe("Garden tidy-up");
+    expect(zh.translatedTitle).toBe("[zh-CN] Garden tidy-up");
+    expect(zh.translatedDescription).toBeUndefined();
+    expect(translator.calls).toEqual([
+      { text: "Garden tidy-up", toLang: "zh-CN" },
+    ]);
+
+    await workerRouteState.repo!.updateUserLang("worker-1", "en");
+    const enCookie = await commitLogin(new Request("http://x/"), "worker-1");
+    const en = (await detail.loader(
+      detailLoaderArgs(job.id, { Cookie: enCookie }),
+    )) as {
+      title: string;
+      translatedTitle?: string;
+      translatedDescription?: string;
+    };
+    expect(en.title).toBe("Garden tidy-up");
+    expect(en.translatedTitle).toBeUndefined();
+    expect(en.translatedDescription).toBe("[en] 修剪草坪并运走");
+    // 调用列表是 zh-CN 轮的标题一次 + 本轮的描述一次：标题同语言、
+    // 没有再调 Translator。
+    expect(translator.calls).toEqual([
+      { text: "Garden tidy-up", toLang: "zh-CN" },
       { text: "修剪草坪并运走", toLang: "en" },
     ]);
   });
