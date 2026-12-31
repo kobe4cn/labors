@@ -395,6 +395,21 @@ export interface JobRepository {
   getJobSuburbs(ids: readonly string[]): Promise<Map<string, string>>;
   listJobs(): Promise<Job[]>;
   /**
+   * 按 Requester 分页取 Job（#3623，#3616 拆 1）：requesterIds 传该
+   * Requester 可见的全部发布主体（本人的 id 加上名下 Organization 的
+   * requesterId，ADR 0007），只返回 requesterId 落在里面的 Job，并排除
+   * Requester 隐藏过的支付失败单（hiddenFromRequesterList 的口径，排除
+   * 在查询里做，total 同样不计）。排序 publishedAt 倒序、id 升序（同秒
+   * 发布稳定）。返回当前页与符合条件的总数：查库次数固定（count 一条、
+   * 本页一条），不随全表 Job 数增长。入口由 #3624（企业 Job 列表）与
+   * #3625（发单方 Job 列表）接上。
+   */
+  listRequesterJobsPage(opts: {
+    requesterIds: readonly string[];
+    limit: number;
+    offset: number;
+  }): Promise<{ jobs: Job[]; total: number }>;
+  /**
    * 只返回 status 为 open 的 Job，按 seq（插入顺序）排：与 listJobs()
    * 按 open 过滤后的结果一致（#2472）。抢单列表用它在数据库侧先把非
    * open 的单滤掉，不把全表读进内存再过滤。
@@ -737,4 +752,43 @@ export interface JobRepository {
     jobId: string,
     lastEntryId: string,
   ): Promise<boolean>;
+}
+
+/** listRequesterJobsPage 每页条数上限（页大小来自调用方，必须有上限）。 */
+export const MAX_REQUESTER_JOBS_PAGE_LIMIT = 200;
+
+/**
+ * 校验 listRequesterJobsPage 的查询参数：requesterIds 必须是非空数组且
+ * 每项都是字符串（空列表没有可查的发布主体，调用方保证至少有本人
+ * id），limit 必须是 1 到 MAX_REQUESTER_JOBS_PAGE_LIMIT 的整数，offset
+ * 必须是非负整数，否则抛 RangeError。Fake 与 PostgreSQL 两个实现开头
+ * 都调用它（写法照 assertOperatorJobsPageQuery），保证边界上行为一致：
+ * 非法参数在查库之前就拒绝。
+ */
+export function assertRequesterJobsPageQuery(opts: {
+  requesterIds: readonly string[];
+  limit: number;
+  offset: number;
+}): void {
+  if (
+    !Array.isArray(opts.requesterIds) ||
+    opts.requesterIds.length === 0 ||
+    opts.requesterIds.some((id) => typeof id !== "string")
+  ) {
+    throw new RangeError(
+      "listRequesterJobsPage 的 requesterIds 必须是非空的字符串数组",
+    );
+  }
+  if (
+    !Number.isInteger(opts.limit) ||
+    opts.limit < 1 ||
+    opts.limit > MAX_REQUESTER_JOBS_PAGE_LIMIT
+  ) {
+    throw new RangeError(
+      `listRequesterJobsPage 的 limit 必须是 1 到 ${MAX_REQUESTER_JOBS_PAGE_LIMIT} 的整数`,
+    );
+  }
+  if (!Number.isInteger(opts.offset) || opts.offset < 0) {
+    throw new RangeError("listRequesterJobsPage 的 offset 必须是不小于 0 的整数");
+  }
 }

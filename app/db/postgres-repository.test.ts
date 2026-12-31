@@ -391,6 +391,21 @@ describePg("迁移", () => {
     ]);
   });
 
+  // #3623（#3616 拆 1）：Requester 侧列表按 requester_id 等值过滤 +
+  // ORDER BY published_at DESC, id ASC 切页的索引。断言建出来的索引
+  // 定义本身：列序、DESC 都要与查询一致，规划器才免排序。pg_indexes
+  // 把 DESC 时默认的 NULLS FIRST 省略不打印（迁移里的显式 NULLS FIRST
+  // 是写给 drizzle-kit 的，见 schema.ts 注释），断言按它的输出写。
+  it("迁移给 jobs 的 requester_id 与 published_at 建了索引（#3623）", async () => {
+    const { rows } = await pool.query<{ indexdef: string }>(
+      `SELECT indexdef FROM pg_indexes
+        WHERE indexname = 'jobs_requester_published_at_id_idx'`,
+    );
+    expect(rows.map((row) => row.indexdef)).toEqual([
+      "CREATE INDEX jobs_requester_published_at_id_idx ON public.jobs USING btree (requester_id, published_at DESC, id)",
+    ]);
+  });
+
   // #3110：迁移给存量行补的默认值是 custom——实际查库验证（迁移跑过
   // 之后 information_schema 里的列默认值）。
   it("auto_grab_rules.slot_mode 迁移默认值是 custom（#3110）", async () => {
@@ -5300,6 +5315,144 @@ describePg("listOpenJobsStartingBy EXPLAIN（PG 专属，#3617）", () => {
       expect(query).toHaveBeenCalledTimes(3);
       await repo.listOpenJobsNotPushed();
       expect(query).toHaveBeenCalledTimes(4);
+    } finally {
+      query.mockRestore();
+    }
+  });
+});
+
+// listRequesterJobsPage（#3623，#3616 拆 1）：Requester 侧列表按
+// requester_id 等值 + ORDER BY published_at DESC, id ASC 切页，表随
+// 历史单增长，计划必须走 jobs_requester_published_at_id_idx，不许对
+// jobs 全表扫或全表排序（#3485 同款写法）。
+describePg("listRequesterJobsPage EXPLAIN（PG 专属，#3623）", () => {
+  let pool: Pool;
+  let repo: PostgresRepository;
+
+  // 压测时刻：造数与调用共用。
+  const NOW = new Date("2026-12-29T12:00:00.000Z");
+
+  beforeAll(async () => {
+    pool = new Pool({ connectionString: pgTestUrl() });
+    await runMigrations(pool);
+  });
+
+  afterAll(async () => {
+    await pool.end();
+  });
+
+  beforeEach(async () => {
+    await truncateAll(pool);
+    repo = new PostgresRepository(pool);
+  });
+
+  it("EXPLAIN 计划走 jobs_requester_published_at_id_idx，共两条查询（count + 本页）", async () => {
+    // 表里先有规模：4040 张 Job——目标 Requester 只占 40 张，其余 4000
+    // 张分给三个别的发布主体（企业列表的常态：一个主体只占全表一小
+    // 部分）。目标单全 open：混进 paymentFailed 隐藏单会改变选择率估算，
+    // 那部分口径由契约用例锁。时间相对 NOW 取值，规划器按真实统计
+    // 估出「该主体 ≈ 1%」：走 jobs_requester_published_at_id_idx 只看
+    // 40 个索引项且顺序天然对；走 jobs_published_at_id_idx 要扫 4040
+    // 项才凑得齐 LIMIT，成本更高。
+    await pool.query(
+      `INSERT INTO users (id, phone, role, created_at)
+       SELECT 'explain-requester-' || g, '+6421000999' || g, 'requester', $1
+       FROM generate_series(0, 3) AS g`,
+      [NOW],
+    );
+    await pool.query(
+      `INSERT INTO jobs (id, requester_id, title, description, price, status,
+          time_window_start, time_window_end, published_at)
+       SELECT 'explain-job-' || g,
+          'explain-requester-' || (1 + (g % 3)), '压测',
+          '{"text":"d","lang":"en"}', 10000, 'open',
+          $1::timestamptz + interval '1 day', $1::timestamptz + interval '2 days',
+          $1::timestamptz + (g % 3600) * interval '1 second'
+       FROM generate_series(1, 4000) AS g`,
+      [NOW],
+    );
+    await pool.query(
+      `INSERT INTO jobs (id, requester_id, title, description, price, status,
+          time_window_start, time_window_end, published_at)
+       SELECT 'explain-job-target-' || g, 'explain-requester-0', '压测',
+          '{"text":"d","lang":"en"}', 10000, 'open',
+          $1::timestamptz + interval '1 day', $1::timestamptz + interval '2 days',
+          $1::timestamptz + (g % 3600) * interval '1 second'
+       FROM generate_series(1, 40) AS g`,
+      [NOW],
+    );
+    // ANALYZE 刷新统计：truncate 后 reltuples 归 0，不刷新规划器看不见规模差
+    await pool.query("ANALYZE jobs");
+
+    const query = vi.spyOn(pool, "query");
+    let pageSql: { text: string; values: unknown[] } | undefined;
+    try {
+      const page = await repo.listRequesterJobsPage({
+        requesterIds: ["explain-requester-0"],
+        limit: 50,
+        offset: 0,
+      });
+      // 查库次数固定（#1101）：count 一条、本页一条。
+      expect(query).toHaveBeenCalledTimes(2);
+      const [, pageCall] = query.mock.calls;
+      assert(pageCall !== undefined);
+      pageSql = sqlAndValuesOf(pageCall);
+      // 返回值就是那 40 张单
+      expect(page.jobs).toHaveLength(40);
+      expect(page.total).toBe(40);
+    } finally {
+      query.mockRestore();
+    }
+    assert(pageSql !== undefined);
+
+    // EXPLAIN 用 pool.connect() 拿到的同一个 client：SET LOCAL 只在事务里
+    // 生效；也不能走 pool.query——那会被 spy 记进调用次数。关 enable_seqscan
+    // 把「全表扫」这条路堵死，逼计划在索引之间表态（#1399 同款写法）。
+    const client = await pool.connect();
+    const indexNames: string[] = [];
+    const nodeTypes: string[] = [];
+    let rolledBack = false;
+    try {
+      await client.query("BEGIN");
+      await client.query("SET LOCAL enable_seqscan = off");
+      const explained = await client.query<{ "QUERY PLAN": unknown }>(
+        `EXPLAIN (FORMAT JSON) ${pageSql.text}`,
+        pageSql.values,
+      );
+      await client.query("ROLLBACK");
+      rolledBack = true;
+      const plan = explained.rows[0]?.["QUERY PLAN"];
+      assert(Array.isArray(plan));
+      // EXPLAIN (FORMAT JSON) 顶层是数组，根节点在元素的 Plan 键里
+      const [entry] = plan;
+      assert(typeof entry === "object" && entry !== null && "Plan" in entry);
+      collectPlanNodes(entry.Plan, nodeTypes, indexNames);
+    } finally {
+      // EXPLAIN 半路抛错也不能把开着一个事务的连接还回池（写法同 #1608
+      // 用例：行锁没放开先 ROLLBACK）
+      if (!rolledBack) await client.query("ROLLBACK").catch(() => {});
+      client.release();
+    }
+
+    // 去掉 schema 上的索引声明（迁移也没了）这个断言就变红：不是「计划
+    // 里有随便什么索引」，必须是这一个。
+    expect(indexNames).toContain("jobs_requester_published_at_id_idx");
+  });
+
+  it("非法参数抛 RangeError 且不查库（#3623）", async () => {
+    const query = vi.spyOn(pool, "query");
+    try {
+      await expect(
+        repo.listRequesterJobsPage({ requesterIds: [], limit: 10, offset: 0 }),
+      ).rejects.toThrow(RangeError);
+      await expect(
+        repo.listRequesterJobsPage({
+          requesterIds: ["explain-requester-0"],
+          limit: 0,
+          offset: 0,
+        }),
+      ).rejects.toThrow(RangeError);
+      expect(query).not.toHaveBeenCalled();
     } finally {
       query.mockRestore();
     }
