@@ -81,7 +81,7 @@ const ZERO_TOTALS: JobLedgerTotals = {
   refundFailedCents: 0,
   refundShortfallCents: 0,
   refundProcessingCents: 0,
-    refundDispatchedCents: 0,
+  refundDispatchedCents: 0,
   paidToWorkerCents: 0,
   serviceFeeCents: 0,
   paymentFeeCents: 0,
@@ -130,7 +130,7 @@ describe("/operator/jobs/:jobId/ledger 渲染：退款失败（#2999）", () => 
     notAutoRefundedCents: 0,
     failedCents: 12000,
     offlineTransferCents: 0,
-      dispatchedCents: 0,
+    dispatchedCents: 0,
   };
   const mixedFailed: JobLedgerRefundStatus = {
     state: "failed",
@@ -139,7 +139,7 @@ describe("/operator/jobs/:jobId/ledger 渲染：退款失败（#2999）", () => 
     notAutoRefundedCents: 0,
     failedCents: 5000,
     offlineTransferCents: 0,
-      dispatchedCents: 0,
+    dispatchedCents: 0,
   };
 
   it("zh-CN 纯失败：状态单元格是 退款失败，不含 待派发 / 已退", () => {
@@ -202,7 +202,7 @@ describe("/operator/jobs/:jobId/ledger 渲染：退款失败（#2999）", () => 
     notAutoRefundedCents: 0,
     failedCents: 3000,
     offlineTransferCents: 0,
-      dispatchedCents: 0,
+    dispatchedCents: 0,
   };
 
   it("zh-CN 一成一败一待派发：已退 · 退款失败 · 待派发 三段齐全", () => {
@@ -485,7 +485,7 @@ describe("/operator/jobs/:jobId/ledger 渲染：支付手续费（#2995）", () 
         notAutoRefundedCents: 0,
         failedCents: 0,
         offlineTransferCents: 0,
-      dispatchedCents: 0,
+        dispatchedCents: 0,
       },
       topUp: false,
       payout: null,
@@ -679,7 +679,7 @@ describe("/operator/jobs/:jobId/ledger 渲染：线下转账登记（#3058）", 
     notAutoRefundedCents: 0,
     failedCents: 0,
     offlineTransferCents: 12000,
-      dispatchedCents: 0,
+    dispatchedCents: 0,
   };
   // 拆分一成一败后登记：网关已退的 7000 与登记的 5000 分开。
   const mixedTransferred: JobLedgerRefundStatus = {
@@ -689,7 +689,7 @@ describe("/operator/jobs/:jobId/ledger 渲染：线下转账登记（#3058）", 
     notAutoRefundedCents: 0,
     failedCents: 0,
     offlineTransferCents: 5000,
-      dispatchedCents: 0,
+    dispatchedCents: 0,
   };
   // 登记后失败合计归 0、金额计入退款合计（LEDG-005 + #3189）。
   const transferredTotals: JobLedgerTotals = {
@@ -789,7 +789,7 @@ describe("/operator/jobs/:jobId/ledger 渲染：Totals 与分录一致、退款�
         notAutoRefundedCents: 100,
         failedCents: 0,
         offlineTransferCents: 0,
-      dispatchedCents: 0,
+        dispatchedCents: 0,
       },
       topUp: false,
       payout: null,
@@ -810,7 +810,7 @@ describe("/operator/jobs/:jobId/ledger 渲染：Totals 与分录一致、退款�
         notAutoRefundedCents: 0,
         failedCents: 0,
         offlineTransferCents: 0,
-      dispatchedCents: 0,
+        dispatchedCents: 0,
       },
       topUp: false,
       payout: null,
@@ -831,7 +831,7 @@ describe("/operator/jobs/:jobId/ledger 渲染：Totals 与分录一致、退款�
         notAutoRefundedCents: 0,
         failedCents: 0,
         offlineTransferCents: 0,
-      dispatchedCents: 0,
+        dispatchedCents: 0,
       },
       topUp: false,
       payout: null,
