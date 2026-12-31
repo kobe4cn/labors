@@ -2,7 +2,10 @@
 // 同一份规则（ADR 0033：确认步骤先校验，Post 时 Core 仍复核）。纯函数
 // 不读时钟——now 由调用方传入（Core 用 ctx.clock，路由经 marketplace 用
 // 同一个时钟），两处才会对同一时刻判断。
-import type { PublishJobRejectedField } from "./publish-job-rejected";
+import type {
+  PublishJobRejectedCode,
+  PublishJobRejectedField,
+} from "./publish-job-rejected";
 
 /** 发布时刻与 Time Window 开始时间允许的最大间隔（GLOSSARY：Time Window）。 */
 export const MAX_PUBLISH_LEAD_MS = 60 * 24 * 60 * 60 * 1000;
@@ -11,7 +14,10 @@ export const MAX_PUBLISH_LEAD_MS = 60 * 24 * 60 * 60 * 1000;
  * 调用方（Core）直接拿去抛，路由据此映射 400 的字段错误码。 */
 export interface PublishTimeWindowRejection {
   field: Extract<PublishJobRejectedField, "start" | "end">;
-  code: "startInPast" | "startTooFar" | "endNotAfterStart";
+  code: Extract<
+    PublishJobRejectedCode,
+    "startInPast" | "startTooFar" | "endNotAfterStart"
+  >;
 }
 
 /**
