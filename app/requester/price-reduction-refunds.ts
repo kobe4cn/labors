@@ -26,16 +26,15 @@ export interface PriceReductionRefundGroup {
  * at 可能读回字符串，统一过 new Date 再比），组按 at 升序；同一时刻同
  * memo 出现多条时取最后一条（口径同 abandonmentVariationRefundGroups）。
  *
- * dropLatestGroup：开工后放弃而过期的单 refundCardAmounts 返回 null、
- * 过期写的整单退款分录没有 id 可排除，会把最晚的一组冒充成降价行——
- * 调用方在这种单（expired 且 abandonedAfterStart）传 true，丢弃最晚的
- * at 组（就是过期整单退的那组）。
+ * 开工后放弃而过期的单 refundCardAmounts 返回 null、没有可排除的 id，
+ * 但这种单不会有同 memo 的整单退款：放弃直接把 Job 转 expired（不走
+ * 过期规则），退款分录 memo 是 "Refund Secured Amount (Abandonment)"，
+ * 精确匹配不进来，账本里同 memo 的只有降价写的那几条（#3702 review）。
  */
 export function priceReductionRefundGroups(
   jobId: string,
   ledger: readonly LedgerEntry[],
   excludedIds: ReadonlySet<string>,
-  dropLatestGroup = false,
 ): PriceReductionRefundGroup[] {
   const memoByLine = [
     { memo: "Refund Secured Amount", line: "jobPrice" as const },
@@ -58,7 +57,7 @@ export function priceReductionRefundGroups(
     group[line] = candidate;
     entriesByAt.set(at, group);
   }
-  const groups = [...entriesByAt.entries()]
+  return [...entriesByAt.entries()]
     .sort(([a], [b]) => a - b)
     .map(([at, lines]) => {
       const toLine = (entry: LedgerEntry | undefined): RefundCardLine | null =>
@@ -71,7 +70,4 @@ export function priceReductionRefundGroups(
         serviceFee: toLine(lines.serviceFee),
       };
     });
-  return dropLatestGroup && groups.length > 0
-    ? groups.slice(0, -1)
-    : groups;
 }

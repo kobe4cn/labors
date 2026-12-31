@@ -5,7 +5,7 @@
 import { describe, expect, it } from "vitest";
 
 import type { LedgerEntry } from "../core/ledger";
-import type { Assignment, Job } from "../core/ports";
+import type { Job } from "../core/ports";
 import { refundCardAmounts } from "./cancel-settlement";
 import { priceReductionRefundGroups } from "./price-reduction-refunds";
 
@@ -42,22 +42,6 @@ function job(overrides: Partial<Job> & { id: string }): Job {
     },
     status: "open",
     publishedAt: new Date("2027-01-01T00:00:00Z"),
-    ...overrides,
-  };
-}
-
-/** Assignment 的捷径（写法同 cancel-settlement.test.ts）。 */
-function assignment(
-  overrides: Partial<Assignment> & { jobId: string },
-): Assignment {
-  return {
-    id: `assignment-${overrides.jobId}`,
-    workerId: "worker-1",
-    requesterId: "requester-1",
-    status: "grabbed",
-    grabbedAt: new Date("2027-01-02T00:00:00Z"),
-    variations: [],
-    rejections: [],
     ...overrides,
   };
 }
@@ -254,66 +238,6 @@ describe("priceReductionRefundGroups（#3702）", () => {
         serviceFee: { cents: 100, ledgerEntryId: "drop-fee" },
       },
     ]);
-  });
-
-  it("开工后放弃而过期（refundCard 为 null、过期整单退款没有 id 可排除）：丢弃最晚的 at 组，降价组保留", () => {
-    // 降价一次再开工后放弃过期：过期写的两条与降价同 memo，refundCard
-    // 对这种单是 null（口径见 cancel-settlement 的 refundCardAmounts）。
-    const ledger = [
-      ...funding,
-      entry({
-        id: "drop-price",
-        amount: 2000,
-        memo: "Refund Secured Amount",
-        at: new Date("2027-01-09T08:00:00.000Z"),
-      }),
-      entry({
-        id: "drop-fee",
-        amount: 100,
-        from: "FEE",
-        memo: "Refund Service Fee",
-        at: new Date("2027-01-09T08:00:00.000Z"),
-      }),
-      entry({
-        id: "expire-price",
-        amount: 10000,
-        memo: "Refund Secured Amount",
-        at: new Date("2027-01-11T08:00:00.000Z"),
-      }),
-      entry({
-        id: "expire-fee",
-        amount: 500,
-        from: "FEE",
-        memo: "Refund Service Fee",
-        at: new Date("2027-01-11T08:00:00.000Z"),
-      }),
-    ];
-    expect(
-      refundCardAmounts(
-        job({ id: "job-1", status: "expired" }),
-        [
-          assignment({
-            jobId: "job-1",
-            status: "withdrawn",
-            abandonedAt: new Date("2027-01-08T20:05:00Z"),
-          }),
-        ],
-        ledger,
-      ),
-    ).toBeNull();
-    expect(
-      priceReductionRefundGroups("job-1", ledger, new Set(), true),
-    ).toEqual([
-      {
-        at: new Date("2027-01-09T08:00:00.000Z"),
-        jobPrice: { cents: 2000, ledgerEntryId: "drop-price" },
-        serviceFee: { cents: 100, ledgerEntryId: "drop-fee" },
-      },
-    ]);
-    // 不丢组时过期那组会冒充降价行（本用例锁住的改坏）。
-    expect(
-      priceReductionRefundGroups("job-1", ledger, new Set(), false),
-    ).toHaveLength(2);
   });
 
   it("近似 memo 与别的 Job 的分录不计入：Abandonment、Payment Fee、他单退款", () => {

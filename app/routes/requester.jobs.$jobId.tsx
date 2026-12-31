@@ -757,9 +757,9 @@ export async function loader({ request, params }: Route.LoaderArgs) {
   // 降价退款行（#3702，REF-007/REF-051）：Grab 前降价立即退差价，写的
   // 两条分录与取消 / 过期的整单退款同 memo（上面的 refundCard 只取每种
   // memo 的最后一条，降价的那几条取不到），按 at 分组前先排除 refundCard
-  // 各行指到的分录 id。开工后放弃而过期的单 refundCard 是 null、过期写
-  // 的整单退款分录没有 id 可排除，丢掉最晚的 at 组（就是过期整单退的
-  // 那组），不把过期退款冒充成降价行。
+  // 各行指到的分录 id。开工后放弃而过期的单 refundCard 是 null，但放弃
+  // 写的退款 memo 带 "(Abandonment)" 后缀、不写同 memo 的整单退款，账本
+  // 里同 memo 的只剩降价分录，不用另外排除。
   const priceReductionGroups = priceReductionRefundGroups(
     job.id,
     ledger,
@@ -770,7 +770,6 @@ export async function loader({ request, params }: Route.LoaderArgs) {
             .map((line) => line.ledgerEntryId)
             .filter((id) => id !== undefined),
     ),
-    job.status === "expired" && abandoned,
   );
   // 网关结果一次查询（#1875、#1876）：退款卡、Grab 后取消卡、开工后
   // 放弃的提示三者互斥，每次请求最多命中一个；#3038 起再加三项——本
