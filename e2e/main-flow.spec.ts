@@ -30064,6 +30064,45 @@ test.describe.serial("主链路", () => {
       }),
     ).toHaveCount(0);
 
+    // 3c. #3647（WAR-044，方案 A）：入口隐藏之外，后端也拒绝。requester-1
+    //     在详情页里现建原生表单伪造 POST intent=raiseWarrantyClaim：回
+    //     409，页面出现与额度用尽说明同文案的 alert；本单 Claim 数不变、
+    //     原 Worker 没收到新通知（不建 Claim、不发通知）。
+    const claimCountOf = async () => {
+      const { rows } = await pool.query<{ count: string }>(
+        `select count(*) from warranty_claims where job_id = $1`,
+        [job.id],
+      );
+      return Number(rows[0].count);
+    };
+    const workerNoticeCountOf = async () => {
+      const { rows } = await pool.query<{ count: string }>(
+        `select count(*) from notifications where user_id = $1`,
+        [claimWorker.id],
+      );
+      return Number(rows[0].count);
+    };
+    const claimsBeforeForged = await claimCountOf();
+    const noticesBeforeForged = await workerNoticeCountOf();
+    const forgedResponse = requester.waitForResponse(
+      (response) =>
+        response.request().method() === "POST" &&
+        new URL(response.url()).pathname === requesterJobUrl,
+    );
+    await submitNativeForm(requester, requesterJobUrl, {
+      intent: "raiseWarrantyClaim",
+      description: "Forged claim after the Guarantee is used up",
+    });
+    expect((await forgedResponse).status()).toBe(409);
+    await expect(
+      requester.getByRole("alert").filter({
+        hasText:
+          "This job's Guarantee allowance is used up, so no new Warranty Claim can be requested.",
+      }),
+    ).toHaveCount(1);
+    expect(await claimCountOf()).toBe(claimsBeforeForged);
+    expect(await workerNoticeCountOf()).toBe(noticesBeforeForged);
+
     // 4. #3239：财务从导航进「Audit log」页，这张 Claim 有提交、确认各一行：
     //    操作人分别是 general 运营与 operator-1（没显示名的账号显缩短 id，
     //    #3306），数据主体是原 Worker（没有显示名时显缩短 id），对象

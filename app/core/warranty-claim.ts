@@ -1770,6 +1770,17 @@ export class WarrantyClaimAlreadyOpenError extends Error {
   }
 }
 
+/**
+ * 该 Job 的 Guarantee 额度已用尽（#3647）：页面已隐藏发起入口（#3320），
+ * Core 与页面共用 isGuaranteeExhausted 拒绝伪造 POST，不新建 Claim。
+ */
+export class GuaranteeExhaustedError extends Error {
+  constructor(jobId: string) {
+    super(`job ${jobId} has used up its guarantee allowance`);
+    this.name = "GuaranteeExhaustedError";
+  }
+}
+
 /** Claim 当前状态不允许这次操作（含 refused / timedOut 后不能再操作）。 */
 export class WarrantyClaimStateError extends Error {
   constructor(claimId: string, reason: string) {
@@ -1801,6 +1812,16 @@ export class GuaranteeAmountError extends Error {
  */
 export function guaranteeRemaining(limit: Cents, occupied: Cents): Cents {
   return Math.max(0, limit - occupied);
+}
+
+/**
+ * Guarantee 额度是否已用尽（#3647）：上限 − 已赔 ≤ 0。页面隐藏发起入口
+ * 与 Core 拒绝 raise 用同一个函数，两处口径不会漂移。只看已赔金额
+ *（guaranteePaidForJob），不含进行中返修费——进行中时 Claim 是
+ * reassigned，已被 alreadyOpen 先挡。
+ */
+export function isGuaranteeExhausted(limit: Cents, paid: Cents): boolean {
+  return guaranteeRemaining(limit, paid) <= 0;
 }
 
 /**
@@ -1985,6 +2006,9 @@ export interface WarrantyClaimsDeps {
     | "getJob"
     | "getUser"
     | "activeBanFor"
+    // 发起前查该 Job 已赔合计（isGuaranteeExhausted，#3647）：按单读，
+    // 查询次数不随全表分录数增长（#1101）
+    | "listLedgerEntriesForJob"
     // 通知收件人展开（#2823 拆 2/3，recipientsFor）
     | "getOrganization"
     | "getOrganizationMember"
@@ -2004,7 +2028,8 @@ export interface WarrantyClaims {
   /**
    * Requester 在质保期内对自己 Job 的 accepted Assignment 提出 Claim。
    * 校验与权限判断都在写库之前完成；「质保期内」只在 raise 时检查，
-   * 之后的步骤都不再看到期日（#355 验收 2）。
+   * 之后的步骤都不再看到期日（#355 验收 2）。该 Job 的 Guarantee 额度
+   * 已用尽时同样拒绝（isGuaranteeExhausted，与页面隐藏入口共用，#3647）。
    */
   raise(
     requesterId: string,
@@ -2404,6 +2429,24 @@ export function createWarrantyClaims(deps: WarrantyClaimsDeps): WarrantyClaims {
         );
       if (existing !== undefined) {
         throw new WarrantyClaimAlreadyOpenError(assignmentId);
+      }
+      // Guarantee 额度用尽拒绝发起（#3647，方案 A）：与页面隐藏入口
+      // 共用 isGuaranteeExhausted，口径一致。上限与 jobCapFor 同一算法
+      //（workerPayableOnAcceptance，ADR 0004）；已赔合计按单读账本。
+      // 只拒绝发起、不动钱，此处先读账本与赔付时 store 原子写入里的
+      // 累计检查（ADR 0005「core 不先读账本」针对的是赔付时的原子上
+      // 限）不冲突：并发下同时发起的两张 Claim 至多让一次赔付越过
+      // 上限，赔付时 store 的 cap 仍兜底。
+      const cap =
+        job === undefined
+          ? 0
+          : workerPayableOnAcceptance(job.price, assignment.variations);
+      const paid = guaranteePaidForJob(
+        await repo.listLedgerEntriesForJob(assignment.jobId),
+        assignment.jobId,
+      );
+      if (isGuaranteeExhausted(cap, paid)) {
+        throw new GuaranteeExhaustedError(assignment.jobId);
       }
       // 并发下两张 Claim 可能同时通过上面的检查，insert 撞 partial
       // unique index（内存实现里是同步检查）时转成同一个错误
