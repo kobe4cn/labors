@@ -587,10 +587,11 @@ test("场景：确认页停留期间费率排期生效，按旧金额发布被�
   expect((await stubPaymentIntentAmounts()).length).toBe(intentAmountsBefore);
 
   // 再次发布：quoted（1200/386）与现算一致，发布成功、302 到付款页。
+  // 费率被拦下后按钮改口「按新金额发布」（#3722，FEE-032）。
   await Promise.all([
     requesterPage.waitForURL(/\/requester\/jobs\/[^/]+\/pay$/),
     requesterPage
-      .getByRole("button", { name: "Post at this price" })
+      .getByRole("button", { name: "Post at the new total" })
       .click(),
   ]);
   const jobId = new URL(requesterPage.url()).pathname.split("/")[3]!;
