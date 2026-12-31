@@ -10868,6 +10868,13 @@ test.describe.serial("主链路", () => {
       organization.id,
       "E2E requester org job",
     );
+    // 个人行 / 卡片的断言用本测试新建的单：列表改成服务端分页（#3625）后
+    // 每页只有最新 50 张，早建的「E2E main flow job」可能落在第 2 页，
+    // 第 1 页上找不到它那一行。
+    const personalJob = await publishE2eJob(
+      "requester-1",
+      "E2E requester personal job 985",
+    );
 
     const page = requesterPage!;
     await page.goto("/requester/jobs");
@@ -10887,9 +10894,12 @@ test.describe.serial("主链路", () => {
     const personalRow = page
       .getByRole("table")
       .getByRole("row")
-      .filter({ hasText: "E2E main flow job" });
+      .filter({ hasText: "E2E requester personal job 985" });
     await expect(personalRow).toHaveCount(1);
     await expect(personalRow).not.toContainText("E2E Requester Org Ltd");
+    await expect(
+      personalRow.locator(`a[href="/requester/jobs/${personalJob.id}"]`),
+    ).toBeVisible();
 
     // 手机卡片：卡片列表在桌面视口被 md:hidden 收起来，文本断言不要求
     // 可见（写法同上面外壳导航的 mobileNav 计数）。
@@ -10899,7 +10909,7 @@ test.describe.serial("主链路", () => {
     });
     await expect(orgCard).toContainText("E2E Requester Org Ltd");
     const personalCard = cards.locator("li", {
-      hasText: "E2E main flow job",
+      hasText: "E2E requester personal job 985",
     });
     await expect(personalCard).toHaveCount(1);
     await expect(personalCard).not.toContainText("E2E Requester Org Ltd");
