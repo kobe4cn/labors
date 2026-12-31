@@ -54,7 +54,9 @@ const LONG_REASON =
   `e2e-3669 ${RUN_TAG} long reason: ` +
   "worker repeatedly missed scheduled pickups without any notice across multiple busy sites ";
 
-const WIDE_CATEGORY_ID = "e2e-3669-wide-category";
+// test- 前缀：复用库开跑时按 test-% 清掉（scripts/reuse-db.ts），也不算进
+// Vitest「除 test- 行外恰好 15 个预置类目」的断言。
+const WIDE_CATEGORY_ID = "test-3669-wide-category";
 
 /** 专用类目的常规形态：不启用（不进发布流程），短名，费率跟随默认。 */
 const NORMAL_CATEGORY = {
