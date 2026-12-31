@@ -258,8 +258,9 @@ describe("isValidOrganizationName × 恶意输入用例集", () => {
 
 describe("parseDisplayName × 恶意输入用例集", () => {
   // 账号姓名（#1029，ADR 0013）：字符规则与 Organization 名称同一套
-  // （不可见 / 控制字符在 trim 之前的原串上查），差别只在 trim 后为
-  // 空串是合法的清空（返回 { value: null }，不含控制字符的纯空格）。
+  // （不可见 / 控制字符在 trim 之前的原串上查），差别只在空串是合法
+  // 的清空（返回 { value: null }；不含控制字符的纯空白按非法处理报
+  // blank，#3696，不当成清空）。
   it.each(controlChars)("$label：一律 error: invalidCharacters", ({ value }) => {
     expect(parseDisplayName(value)).toEqual({ error: "invalidCharacters" });
   });
@@ -304,8 +305,8 @@ describe("parseDisplayName × 恶意输入用例集", () => {
     expect(parseDisplayName(value)).toEqual(expected);
   });
 
-  it("不含控制字符的纯空格：返回 { value: null }（清空）", () => {
-    expect(parseDisplayName("   ")).toEqual({ value: null });
+  it("不含控制字符的纯空格：报 blank，不再当成清空（#3696）", () => {
+    expect(parseDisplayName("   ")).toEqual({ error: "blank" });
   });
 
   // 姓名是纯文本展示（React 转义后的文本，不当链接、路径或跳转地址

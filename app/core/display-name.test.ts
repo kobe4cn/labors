@@ -23,9 +23,16 @@ describe("parseDisplayName", () => {
     });
   });
 
-  it("trim 后为空串：返回 { value: null }（表示清空，ADR 0013）", () => {
+  it("空串：返回 { value: null }（清空，ADR 0013）", () => {
     expect(parseDisplayName("")).toEqual({ value: null });
-    expect(parseDisplayName("   ")).toEqual({ value: null });
+  });
+
+  it("不含控制字符的纯空白：报 blank，不再当成清空（#3696，AUTH-043）", () => {
+    expect(parseDisplayName("   ")).toEqual({ error: "blank" });
+    // 全角空格 U+3000、NBSP：trim 都去得掉、又不在 NAME_INVISIBLE 里，
+    // 同样报 blank（U+FEFF、TAB 这类已在前面各步报 invalidCharacters）。
+    expect(parseDisplayName("\u3000")).toEqual({ error: "blank" });
+    expect(parseDisplayName("\u00a0")).toEqual({ error: "blank" });
   });
 
   it("不可见 / 控制字符在 trim 之前查：首尾的 TAB、BOM 也报 invalidCharacters", () => {

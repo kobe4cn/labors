@@ -36,12 +36,12 @@ export const INVISIBLE_FORMATTING_RE = new RegExp(
 
 /**
  * parseDisplayName 的结果：合法时 value 是 trim 后的姓名，null 表示
- * 清空；非法时 error 只带错误码，不带原始输入（ADR 0013：日志 /
- * 错误信息不输出姓名）。
+ * 清空（只有空串）；非法时 error 只带错误码，不带原始输入（ADR 0013：
+ * 日志 / 错误信息不输出姓名）。blank 是不含控制字符的纯空白（#3696）。
  */
 export type ParsedDisplayName =
   | { value: string | null }
-  | { error: "invalidCharacters" | "tooLong" | "invalid" };
+  | { error: "invalidCharacters" | "tooLong" | "invalid" | "blank" };
 
 /**
  * 账号姓名（ADR 0013，#1029）的校验：字符规则照 Organization 名称
@@ -49,11 +49,14 @@ export type ParsedDisplayName =
  * NAME_INVISIBLE 与 invisible-chars.ts，与 Credential 类型名称
  * （credential-type.ts 的 validateName）一样在 trim 之前的原串上查
  * ——trim 会把首尾的 TAB、BOM 当空白去掉，先 trim 再查就漏了。
- * 和 Organization 名称唯一的差别：姓名选填，trim 后为空串是合法的
- * 清空，返回 { value: null }（不含控制字符的纯空格；TAB 一类控制
- * 字符仍拒）。其余同规则：非 ASCII（毛利语长音、中文、emoji）、
- * 斜杠、@、全角近形字符都作为纯文本放行——姓名只做 React 转义后
- * 的文本展示，不当链接、路径或跳转地址用。
+ * 和 Organization 名称唯一的差别：姓名选填，空串是合法的清空，返回
+ * { value: null }；不含控制字符的纯空白（半角空格、全角空格 U+3000、
+ * NBSP 这类 trim 去得掉、又不在 NAME_INVISIBLE 里的字符）按非法处理
+ * 报 blank，不当成清空（#3696，AUTH-043）；含 TAB 一类控制字符的纯
+ * 空白仍报 invalidCharacters（控制字符检查在前，顺序不变）。其余同
+ * 规则：非 ASCII（毛利语长音、中文、emoji）、斜杠、@、全角近形字符
+ * 都作为纯文本放行——姓名只做 React 转义后的文本展示，不当链接、
+ * 路径或跳转地址用。
  */
 export function parseDisplayName(v: unknown): ParsedDisplayName {
   if (typeof v !== "string") {
@@ -68,7 +71,13 @@ export function parseDisplayName(v: unknown): ParsedDisplayName {
   }
   const trimmed = v.trim();
   if (trimmed === "") {
-    return { value: null };
+    // 走到这里不含控制字符（TAB、BOM 等已在前面各步报 invalidCharacters）：
+    // 只有真正的空串是清空；纯空白按非法处理并提示，不再当成清空
+    // （#3696，AUTH-043）。
+    if (v === "") {
+      return { value: null };
+    }
+    return { error: "blank" };
   }
   if (trimmed.length > MAX_NAME_LENGTH) {
     return { error: "tooLong" };

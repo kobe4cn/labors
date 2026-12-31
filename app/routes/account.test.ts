@@ -1,8 +1,9 @@
 // /account 的 loader / action 契约（#1030，ADR 0013）：三个角色都能进，
 // 未登录 302 到 /login；姓名只在本页 loader 下发给本人；action 跨站 POST
 // 抛 403 不写库（#226），校验只走 parseDisplayName，非法输入 400 只带
-// 错误码、不回显姓名原文，空串 / 不含控制字符的纯空格清空（库里变回
-// NULL，读回不带 displayName 键）。repository.server 换成内存 fake（写法
+// 错误码、不回显姓名原文；空串清空（库里变回 NULL，读回不带 displayName
+// 键），不含控制字符的纯空白报 blank、不再当成清空（#3696）。
+// repository.server 换成内存 fake（写法
 // 同 app/routes/lang.test.ts）；恶意输入用例集照 app/test/malicious-inputs
 // 的 parseDisplayName 那组接，每类一个 it.each。
 import { beforeEach, describe, expect, it, vi } from "vitest";
@@ -19,6 +20,7 @@ import {
   invisibleFormatting,
   type MaliciousCase,
 } from "../test/malicious-inputs";
+import { serializeLangCookie } from "../i18n/lang.server";
 import { catchThrown } from "../test/worker-routes";
 
 const state = vi.hoisted(() => ({
@@ -131,12 +133,14 @@ type ActionData = {
 
 /** 载荷：400 只带错误码（ADR 0013），成功带 saved。 */
 type ActionPayload =
-  | { error: "invalidCharacters" | "tooLong" | "invalid" }
+  | { error: "invalidCharacters" | "tooLong" | "invalid" | "blank" }
   | { saved: true };
 
 /** 400 用例的载荷视图：data.error 直接可读。 */
 type ErrorActionData = {
-  data: { error: "invalidCharacters" | "tooLong" | "invalid" } | undefined;
+  data:
+    | { error: "invalidCharacters" | "tooLong" | "invalid" | "blank" }
+    | undefined;
   init?: ResponseInit;
 };
 
@@ -292,7 +296,6 @@ describe("/account action：保存与清空", () => {
 
   it.each([
     ["空串", ""],
-    ["不含控制字符的纯空格", "   "],
   ] as const)("%s：清空，读回的对象没有 displayName 键", async (_label, value) => {
     const { action, commitLogin } = await loadRoute();
     await seedWithName("worker-1", "worker");
@@ -396,7 +399,7 @@ describe("/account action：跨站与登录", () => {
 /** 400、错误码、库里姓名原样——恶意输入用例每条都走这三条断言。 */
 async function expectRejected(
   value: string,
-  error: "invalidCharacters" | "tooLong",
+  error: "invalidCharacters" | "tooLong" | "blank",
 ): Promise<void> {
   const { action, commitLogin } = await loadRoute();
   await seedWithName("worker-1", "worker");
@@ -447,6 +450,15 @@ describe("/account action：恶意输入（#1030 验收标准 2）", () => {
     const onlyWhitespace = emptyAndLong.find((item) => item.label === "只有空白");
     await expectRejected(onlyWhitespace!.value, "invalidCharacters");
   });
+
+  // 不含控制字符的纯空白（trim 去得掉、又不在 NAME_INVISIBLE 里）：
+  // 按非法处理报 blank，不再当成清空（#3696）。
+  it.each([
+    ["半角空格", "   "],
+    ["全角空格 U+3000", "\u3000"],
+  ] as const)("%s：400 blank，姓名不变", (_label, value) =>
+    expectRejected(value, "blank"),
+  );
 });
 
 describe("/account action 400：不回显提交的姓名原文（ADR 0013）", () => {
@@ -491,6 +503,61 @@ describe("/account action 400：不回显提交的姓名原文（ADR 0013）", (
     // 页面（含输入框的 value）不含提交的原文，只回到 loader 的旧值。
     expect(html).not.toContain(submitted);
     expect(html).toContain(`value="${OLD_NAME}"`);
+  });
+});
+
+describe("/account action 400 blank：提示存在且唯一（#3696）", () => {
+  // 提交值用纯空格，与种子旧值互不重叠；en、zh-CN 各按字典固定文案
+  // 计数（不在整页里碰运气）。撇号在静态标记里转义成 &#x27;
+  //（写法同 root.render.test.tsx）。
+  const submitted = "   ";
+  const blankTextEnHtml =
+    "The name can&#x27;t be only spaces. Leave it empty to clear it.";
+  const blankTextZh = "姓名不能只有空白；留空保存即清除。";
+
+  it("en：blank 提示恰好一处，页面不含提交串，输入框回到旧值", async () => {
+    const { loader, action, Page, commitLogin } = await loadRoute();
+    await seedWithName("worker-1", "worker");
+    const cookie = await commitLogin(new Request("http://x/"), "worker-1");
+    const loaderData = await loader(loaderArgs({ Cookie: cookie }));
+    const result = (await action(
+      actionArgs(nameForm(submitted), { Cookie: cookie }),
+    )) as ErrorActionData;
+    expect(result.init?.status).toBe(400);
+    expect(result.data?.error).toBe("blank");
+
+    const html = renderPage(Page, loaderData, result.data);
+
+    expect(html).toContain('aria-live="polite"');
+    expect(html.split(blankTextEnHtml).length).toBe(2);
+    // 400 不算保存成功：没有「已保存」提示。
+    expect(html).not.toContain('role="status"');
+    // 页面（含输入框的 value）不含提交的空白串，只回到 loader 的旧值。
+    expect(html).toContain(`value="${OLD_NAME}"`);
+  });
+
+  it("zh-CN：blank 提示恰好一处，且不出现英文文案", async () => {
+    const { loader, action, Page, commitLogin } = await loadRoute();
+    await seedWithName("worker-1", "worker");
+    const cookie = await commitLogin(new Request("http://x/"), "worker-1");
+    // 种子用户没设 users.lang，语言走 lang cookie。
+    const loaderData = await loader(
+      loaderArgs({
+        // lang cookie 按 /lang 的写入方式构造（值是签名的，不能手拼），
+        // 与会话 cookie 拼在同一个头里（写法同 operator.categories.new.test.ts）。
+        Cookie: `${cookie}; ${await serializeLangCookie("zh-CN")}`,
+      }),
+    );
+    const result = (await action(
+      actionArgs(nameForm(submitted), { Cookie: cookie }),
+    )) as ErrorActionData;
+    expect(result.data?.error).toBe("blank");
+
+    const html = renderPage(Page, loaderData, result.data);
+
+    expect(html).toContain('aria-live="polite"');
+    expect(html.split(blankTextZh).length).toBe(2);
+    expect(html).not.toContain(blankTextEnHtml);
   });
 });
 
