@@ -551,6 +551,24 @@ export default function OperatorJobLedgerPage() {
                   </dd>
                 </div>
               ) : null}
+              {/* 已在网关外退回（#3716）：差额里被网关外退款事件抵掉的
+                  部分，已从上面的差额行里扣掉、这里单列；为 0 不渲染。 */}
+              {totals.refundedOutsidePlatformCents > 0 ? (
+                <div className="flex items-baseline justify-between gap-4">
+                  <dt className="text-sm text-muted-foreground">
+                    {t(
+                      lang,
+                      "operator.jobLedger.totals.refundedOutsidePlatform",
+                    )}
+                  </dt>
+                  <dd>
+                    <Money
+                      cents={totals.refundedOutsidePlatformCents}
+                      lang={lang}
+                    />
+                  </dd>
+                </div>
+              ) : null}
               {totals.refundProcessingCents > 0 ? (
                 <div className="flex items-baseline justify-between gap-4">
                   <dt className="text-sm text-muted-foreground">

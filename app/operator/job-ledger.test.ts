@@ -159,6 +159,7 @@ describe("jobLedgerRows：全链路（收款 → Variation → 验收 → Payout
       refundedCents: 0,
       refundFailedCents: 0,
       refundShortfallCents: 0,
+      refundedOutsidePlatformCents: 0,
       refundProcessingCents: 0,
       refundDispatchedCents: 0,
       paidToWorkerCents: 0,
@@ -2581,6 +2582,7 @@ describe("jobLedgerRows：Dispute 与未知 memo", () => {
       refundedCents: 0,
       refundFailedCents: 0,
       refundShortfallCents: 0,
+      refundedOutsidePlatformCents: 0,
       refundProcessingCents: 0,
       refundDispatchedCents: 0,
       paidToWorkerCents: 0,
@@ -2889,7 +2891,7 @@ describe("externalRefundsByIntent：网关外退回抵扣额度（LEDG-022，#36
     expect(byIntent.get("pi_1")).toBe(1000);
   });
 
-  it("jobLedgerRows：差额全部被网关外退回事件抵扣时行带 refundedOutsideGatewayCents，notAutoRefundedCents 与合计不变", () => {
+  it("jobLedgerRows：差额全部被网关外退回事件抵扣时行带 refundedOutsideGatewayCents，合计里这笔从 Refund shortfall 移进 refundedOutsidePlatformCents（#3716）", () => {
     const externalByIntent = externalRefundsByIntent(
       [externalEvent({ refundId: "re_ext_full" })],
       SHORTFALL_OUTCOMES,
@@ -2914,15 +2916,37 @@ describe("externalRefundsByIntent：网关外退回抵扣额度（LEDG-022，#36
       dispatchedCents: 0,
       refundedOutsideGatewayCents: 4000,
     });
-    // 合计不变：运营合计仍把这笔算在「Refund shortfall」里（与发单方页
-    // 把它抵扣进「已退」不同，有意）。
+    // 合计（#3716）：抵扣部分单列「Refunded outside platform」，
+    // Refund shortfall 只剩抵扣后的余额；refunded 仍只算平台实退。
     expect(totals.refundedCents).toBe(8000);
-    expect(totals.refundShortfallCents).toBe(4000);
+    expect(totals.refundedOutsidePlatformCents).toBe(4000);
+    expect(totals.refundShortfallCents).toBe(0);
     expect(totals.refundProcessingCents).toBe(0);
     expect(totals.refundFailedCents).toBe(0);
   });
 
-  it("jobLedgerRows：差额只被部分抵扣时 refundedOutsideGatewayCents 是抵扣额，notAutoRefundedCents 仍是原差额", () => {
+  it("jobLedgerRows：网关外退款超过差额时只抵到差额为止，网关外已退封顶、Refund shortfall 不为负（#3716）", () => {
+    const externalByIntent = externalRefundsByIntent(
+      [externalEvent({ refundId: "re_ext_over", amount: 6000 })],
+      SHORTFALL_OUTCOMES,
+    );
+    const { totals } = jobLedgerRows(
+      JOB,
+      [REFUND_ENTRY],
+      SHORTFALL_OUTCOMES,
+      [],
+      new Set(),
+      new Set(),
+      externalByIntent,
+    );
+
+    // 超出差额的 20.00 不计入任何合计项（退款分录总额 12000 不变）。
+    expect(totals.refundedCents).toBe(8000);
+    expect(totals.refundedOutsidePlatformCents).toBe(4000);
+    expect(totals.refundShortfallCents).toBe(0);
+  });
+
+  it("jobLedgerRows：差额只被部分抵扣时 refundedOutsideGatewayCents 是抵扣额，notAutoRefundedCents 仍是原差额，合计只移抵扣部分", () => {
     const externalByIntent = externalRefundsByIntent(
       [externalEvent({ refundId: "re_ext_partial", amount: 1500 })],
       SHORTFALL_OUTCOMES,
@@ -2947,7 +2971,9 @@ describe("externalRefundsByIntent：网关外退回抵扣额度（LEDG-022，#36
       dispatchedCents: 0,
       refundedOutsideGatewayCents: 1500,
     });
-    expect(totals.refundShortfallCents).toBe(4000);
+    // 合计只移被抵扣的部分（#3716）：Refund shortfall 保留剩余差额。
+    expect(totals.refundedOutsidePlatformCents).toBe(1500);
+    expect(totals.refundShortfallCents).toBe(2500);
   });
 
   it("jobLedgerRows：同一 PI 有多条差额行时额度按行序（Job 价格 → 服务费 → 支付手续费）递减，抵扣完的行不带字段", () => {
@@ -3018,8 +3044,10 @@ describe("externalRefundsByIntent：网关外退回抵扣额度（LEDG-022，#36
       500,
       undefined,
     ]);
-    // 额度只作展示：三条差额照旧进合计。
-    expect(totals.refundShortfallCents).toBe(6000 + 1200 + 300);
+    // 合计（#3716）：抵扣额合计进 refundedOutsidePlatformCents，差额合计
+    // 只剩抵扣后的余额。
+    expect(totals.refundedOutsidePlatformCents).toBe(6000 + 500);
+    expect(totals.refundShortfallCents).toBe(6000 + 1200 + 300 - 6500);
   });
 
   it("jobLedgerRows：退款号本身已出现在 outcomes 里（已算作网关外登记）时行不抵扣", () => {
@@ -3073,5 +3101,171 @@ describe("externalRefundsByIntent：网关外退回抵扣额度（LEDG-022，#36
       offlineTransferCents: 0,
       dispatchedCents: 0,
     });
+  });
+
+  // AC1（#3716）：订单 120.00 / 6.00 / 3.70，取消后平台只退回价格里的
+  // 79.70，三条退款分录的差额 40.30 / 6.00 / 3.70 全在 pi_ac 上。
+  const AC_ENTRIES = [
+    entry({
+      id: "ac-price",
+      from: `SECURED:${JOB}`,
+      to: "REQUESTER:r-1",
+      amount: 12000,
+      memo: "Refund Secured Amount",
+    }),
+    entry({
+      id: "ac-fee",
+      from: "FEE",
+      to: "REQUESTER:r-1",
+      amount: 600,
+      memo: "Refund Service Fee",
+    }),
+    entry({
+      id: "ac-payfee",
+      from: "PAYMENT_FEE",
+      to: "REQUESTER:r-1",
+      amount: 370,
+      memo: "Refund Payment Fee",
+    }),
+  ];
+  const AC_OUTCOMES: JobLedgerOutcomes = {
+    refunds: [
+      {
+        ledgerEntryId: "ac-price",
+        jobId: JOB,
+        paymentIntentId: "pi_ac",
+        amount: 7970,
+        reference: "re_ac_price",
+      },
+    ],
+    shortfalls: [
+      {
+        ledgerEntryId: "ac-price",
+        jobId: JOB,
+        paymentIntentId: "pi_ac",
+        entryAmount: 12000,
+        refundedAmount: 7970,
+        shortfall: 4030,
+      },
+      {
+        ledgerEntryId: "ac-fee",
+        jobId: JOB,
+        paymentIntentId: "pi_ac",
+        entryAmount: 600,
+        refundedAmount: 0,
+        shortfall: 600,
+      },
+      {
+        ledgerEntryId: "ac-payfee",
+        jobId: JOB,
+        paymentIntentId: "pi_ac",
+        entryAmount: 370,
+        refundedAmount: 0,
+        shortfall: 370,
+      },
+    ],
+    parts: [],
+    offlineTransfers: [],
+  };
+
+  it("jobLedgerRows（AC1，#3716）：网关外退 50.00 抵完三条差额，Totals refunded 7970、网关外已退 5000、Refund shortfall 0", () => {
+    const externalByIntent = externalRefundsByIntent(
+      [
+        externalEvent({
+          refundId: "re_ext_ac_full",
+          amount: 5000,
+          paymentIntentId: "pi_ac",
+        }),
+      ],
+      AC_OUTCOMES,
+    );
+    const { rows, totals } = jobLedgerRows(
+      JOB,
+      AC_ENTRIES,
+      AC_OUTCOMES,
+      [],
+      new Set(),
+      new Set(),
+      externalByIntent,
+    );
+
+    // 按行序 Job 价格 → 服务费 → 支付手续费依次抵扣，三行全被抵完。
+    expect(
+      rows.map((row) => row.refund?.refundedOutsideGatewayCents),
+    ).toEqual([4030, 600, 370]);
+    expect(totals.refundedCents).toBe(7970);
+    expect(totals.refundedOutsidePlatformCents).toBe(5000);
+    expect(totals.refundShortfallCents).toBe(0);
+  });
+
+  it("jobLedgerRows（AC1，#3716）：网关外只有 30.00 时 Totals 网关外已退 3000、Refund shortfall 2000，refunded 不含网关外部分", () => {
+    const externalByIntent = externalRefundsByIntent(
+      [
+        externalEvent({
+          refundId: "re_ext_ac_partial",
+          amount: 3000,
+          paymentIntentId: "pi_ac",
+        }),
+      ],
+      AC_OUTCOMES,
+    );
+    const { rows, totals } = jobLedgerRows(
+      JOB,
+      AC_ENTRIES,
+      AC_OUTCOMES,
+      [],
+      new Set(),
+      new Set(),
+      externalByIntent,
+    );
+
+    // 额度只够抵价格行的差额，服务费 / 手续费行不抵。
+    expect(
+      rows.map((row) => row.refund?.refundedOutsideGatewayCents),
+    ).toEqual([3000, undefined, undefined]);
+    expect(totals.refundedCents).toBe(7970);
+    expect(totals.refundedOutsidePlatformCents).toBe(3000);
+    expect(totals.refundShortfallCents).toBe(2000);
+  });
+
+  it("jobLedgerRows（AC1，#3716）：非 succeeded 与 reference 已登记的事件不进 Totals 的网关外已退，Refund shortfall 照旧", () => {
+    const withRegistrations: JobLedgerOutcomes = {
+      ...AC_OUTCOMES,
+      refunds: [
+        ...AC_OUTCOMES.refunds,
+        {
+          ledgerEntryId: "ac-reg",
+          jobId: JOB,
+          paymentIntentId: "pi_ac",
+          amount: 1000,
+          reference: "re_ac_registered",
+        },
+      ],
+    };
+    const externalByIntent = externalRefundsByIntent(
+      [
+        externalEvent({
+          refundId: "re_ac_pending",
+          amount: 5000,
+          status: "pending",
+        }),
+        externalEvent({ refundId: "re_ac_registered" }),
+      ],
+      withRegistrations,
+    );
+    expect(externalByIntent.size).toBe(0);
+    const { totals } = jobLedgerRows(
+      JOB,
+      AC_ENTRIES,
+      withRegistrations,
+      [],
+      new Set(["re_ac_registered"]),
+      new Set(),
+      externalByIntent,
+    );
+
+    expect(totals.refundedOutsidePlatformCents).toBe(0);
+    expect(totals.refundShortfallCents).toBe(4030 + 600 + 370);
+    expect(totals.refundedCents).toBe(7970);
   });
 });

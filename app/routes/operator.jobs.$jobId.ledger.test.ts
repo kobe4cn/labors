@@ -302,6 +302,7 @@ describe("/operator/jobs/:jobId/ledger loader：权限门禁", () => {
       refundedCents: 0,
       refundFailedCents: 0,
       refundShortfallCents: 0,
+      refundedOutsidePlatformCents: 0,
       refundProcessingCents: 5400,
       refundDispatchedCents: 0,
       paidToWorkerCents: 9000,
@@ -1020,11 +1021,12 @@ describe("/operator/jobs/:jobId/ledger loader：按单读账本（#3572）", () 
   });
 });
 
-// #3661（LEDG-022）：差额已被网关外退回事件抵扣的部分，loader 在内存里
-// 从已整表读出的网关事件汇总（不新增查询），经 jobLedgerRows 记进行上的
-// 展示字段 refundedOutsideGatewayCents；金额与合计不变。
+// #3661（LEDG-022）+ #3716：差额已被网关外退回事件抵扣的部分，loader 在
+// 内存里从已整表读出的网关事件汇总（不新增查询），经 jobLedgerRows 记进
+// 行上的展示字段 refundedOutsideGatewayCents；合计里这笔从 Refund
+// shortfall 移进 refundedOutsidePlatformCents（#3716）。
 describe("/operator/jobs/:jobId/ledger loader：网关外退回抵扣差额（#3661）", () => {
-  it("差额全部被网关外退回时行带 refundedOutsideGatewayCents，差额合计不变；事件整表只读一次", async () => {
+  it("差额全部被网关外退回时行带 refundedOutsideGatewayCents，合计移进 Refunded outside platform；事件整表只读一次", async () => {
     const { route } = await loadRoute();
     const job = await seedJobWithEntries();
     const repo = state.repo!;
@@ -1079,8 +1081,9 @@ describe("/operator/jobs/:jobId/ledger loader：网关外退回抵扣差额（#3
       dispatchedCents: 0,
       refundedOutsideGatewayCents: 2700,
     });
-    // 合计不变：差额照旧整笔进「未自动退回」。
-    expect(data.totals.refundShortfallCents).toBe(2700);
+    // 合计（#3716）：抵扣的 2700 从「未自动退回」移进网关外已退。
+    expect(data.totals.refundedOutsidePlatformCents).toBe(2700);
+    expect(data.totals.refundShortfallCents).toBe(0);
     expect(data.totals.refundedCents).toBe(2700);
   });
 
@@ -1133,5 +1136,119 @@ describe("/operator/jobs/:jobId/ledger loader：网关外退回抵扣差额（#3
       offlineTransferCents: 0,
       dispatchedCents: 0,
     });
+    // 不抵扣时合计也照旧：差额留在「未自动退回」、网关外已退为 0。
+    expect(data.totals.refundShortfallCents).toBe(2700);
+    expect(data.totals.refundedOutsidePlatformCents).toBe(0);
+  });
+
+  it("查库次数不随全表 Job 数增长：加别的 Job（各带网关外事件）前后整份下发一致，网关事件表仍只读一次", async () => {
+    const { route } = await loadRoute();
+    const job = await seedJobWithEntries();
+    const repo = state.repo!;
+    // 本单先造好抵扣场景（与上面全额抵扣同一套口径）。
+    const refundEntry = (await repo.listLedgerEntriesForJob(job.id)).find(
+      (entry) => entry.memo === "Refund",
+    )!;
+    const pi = `pi_q_${job.id}`;
+    await repo.recordGatewayRefund({
+      ledgerEntryId: refundEntry.id,
+      jobId: job.id,
+      paymentIntentId: pi,
+      amount: 2700,
+      reference: "re_pf_count",
+    });
+    await repo.recordGatewayRefundShortfall({
+      ledgerEntryId: refundEntry.id,
+      jobId: job.id,
+      paymentIntentId: pi,
+      entryAmount: 5400,
+      refundedAmount: 2700,
+      shortfall: 2700,
+    });
+    await repo.recordGatewayRefundEvent({
+      refundId: "re_ext_count",
+      paymentIntentId: pi,
+      amount: 2700,
+      origin: "external",
+      status: "succeeded",
+      at: new Date("2027-01-05T05:00:00Z"),
+    });
+
+    const counted = countingProxy(repo);
+    state.repo = counted.proxy;
+    const cookie = await createOperator(
+      "operator-1",
+      "+64210000004",
+      "finance",
+    );
+    const eventsSpy = vi.spyOn(repo, "listGatewayRefundEvents");
+    const run = async () => {
+      counted.reset();
+      return route.loader(
+        loaderArgs(
+          job.id,
+          { Cookie: cookie },
+          `http://x/operator/jobs/${job.id}/ledger.data`,
+        ),
+      );
+    };
+
+    const first = await run();
+    const few = { ...counted.calls };
+
+    // 10 张别的 Job：各自的分录、差额与网关外事件（PI 都不在本单差额上，
+    // 事件表会变大但额度按 PI 隔离）。
+    await repo.createUser({
+      id: "noise-requester",
+      phone: "+64210000009",
+      role: "requester",
+    });
+    for (const i of Array.from({ length: 10 }, (_, k) => k)) {
+      const noiseJob = await repo.saveJob({
+        requesterId: "noise-requester",
+        title: `Noise job ${i}`,
+        description: { text: "noise", lang: "en" },
+        price: 1000,
+        timeWindow: {
+          start: new Date("2027-01-08T20:00:00Z"),
+          end: new Date("2027-01-08T22:00:00Z"),
+        },
+        status: "open",
+        publishedAt: new Date("2027-01-01T00:00:00Z"),
+      });
+      await repo.appendLedgerEntry({
+        at: new Date(Date.UTC(2027, 0, 2, 0, 0, i)),
+        from: "REQUESTER:noise-requester",
+        to: `SECURED:${noiseJob.id}`,
+        amount: 1000,
+        jobId: noiseJob.id,
+        memo: "Secured Amount",
+      });
+      await repo.recordGatewayRefundShortfall({
+        ledgerEntryId: `noise-entry-${i}`,
+        jobId: noiseJob.id,
+        paymentIntentId: `pi_noise_${i}`,
+        entryAmount: 1000,
+        refundedAmount: 0,
+        shortfall: 1000,
+      });
+      await repo.recordGatewayRefundEvent({
+        refundId: `re_ext_noise_${i}`,
+        paymentIntentId: `pi_noise_${i}`,
+        amount: 500,
+        origin: "external",
+        status: "succeeded",
+        at: new Date(Date.UTC(2027, 0, 3, 0, 0, i)),
+      });
+    }
+
+    const second = await run();
+    // 下发不变：整份 loader 返回值与加噪声 Job 前一致（别单的差额、事件
+    // 不串进本单的合计）。
+    expect(second).toEqual(first);
+    const many = { ...counted.calls };
+    expect(many).toEqual(few);
+    // 网关事件表整表仍只读一次：两轮各恰好一次。
+    expect(eventsSpy).toHaveBeenCalledTimes(2);
   });
 });

@@ -80,6 +80,7 @@ const ZERO_TOTALS: JobLedgerTotals = {
   refundedCents: 0,
   refundFailedCents: 0,
   refundShortfallCents: 0,
+  refundedOutsidePlatformCents: 0,
   refundProcessingCents: 0,
   refundDispatchedCents: 0,
   paidToWorkerCents: 0,
@@ -499,6 +500,7 @@ describe("/operator/jobs/:jobId/ledger 渲染：支付手续费（#2995）", () 
     refundedCents: 0,
     refundFailedCents: 0,
     refundShortfallCents: 0,
+    refundedOutsidePlatformCents: 0,
     refundProcessingCents: 200,
     refundDispatchedCents: 0,
     paidToWorkerCents: 0,
@@ -621,6 +623,7 @@ describe("/operator/jobs/:jobId/ledger 渲染：合计区的退款失败行（LE
     refundedCents: 0,
     refundFailedCents: 12000,
     refundShortfallCents: 0,
+    refundedOutsidePlatformCents: 0,
     refundProcessingCents: 0,
     refundDispatchedCents: 0,
     paidToWorkerCents: 3000,
@@ -697,6 +700,7 @@ describe("/operator/jobs/:jobId/ledger 渲染：线下转账登记（#3058）", 
     refundedCents: 12000,
     refundFailedCents: 0,
     refundShortfallCents: 0,
+    refundedOutsidePlatformCents: 0,
     refundProcessingCents: 0,
     refundDispatchedCents: 0,
     paidToWorkerCents: 3000,
@@ -843,6 +847,7 @@ describe("/operator/jobs/:jobId/ledger 渲染：Totals 与分录一致、退款�
     refundedCents: 11900 + 600 + 370,
     refundFailedCents: 0,
     refundShortfallCents: 100,
+    refundedOutsidePlatformCents: 0,
     refundProcessingCents: 0,
     refundDispatchedCents: 0,
     paidToWorkerCents: 0,
@@ -1437,10 +1442,15 @@ describe("/operator/jobs/:jobId/ledger 渲染：Abandonment Variation 退款单�
 });
 
 describe("/operator/jobs/:jobId/ledger 渲染：差额已在网关外退回（LEDG-022，#3661）", () => {
-  // 行数据直接取 jobLedgerRows 的输出（同 #3660 describe）：抵扣口径或
-  // 状态格分支改动时这里也会变红。一条 NZ$120 单的价格退款行：网关退了
-  // 119、差额 1，网关外退回事件抵扣（参数给事件金额）。
-  function offsetShortfallRow(externalCents: number): RowData[] {
+  // 行数据与合计直接取 jobLedgerRows 的输出（同 #3660 describe）：抵扣
+  // 口径或状态格分支改动时这里也会变红；合计按 #3716 的口径（抵扣部分
+  // 从 Refund shortfall 移进 Refunded outside platform）。一条 NZ$120 单
+  // 的价格退款行：网关退了 119、差额 1，网关外退回事件抵扣（参数给事件
+  // 金额）。
+  function offsetShortfallFixtures(externalCents: number): {
+    rows: RowData[];
+    totals: JobLedgerTotals;
+  } {
     const entries: LedgerEntry[] = [
       {
         id: "x-price",
@@ -1489,7 +1499,7 @@ describe("/operator/jobs/:jobId/ledger 渲染：差额已在网关外退回（LE
       ],
       outcomes,
     );
-    const { rows } = jobLedgerRows(
+    const { rows, totals } = jobLedgerRows(
       "job-1",
       entries,
       outcomes,
@@ -1498,21 +1508,18 @@ describe("/operator/jobs/:jobId/ledger 渲染：差额已在网关外退回（LE
       new Set(),
       externalByIntent,
     );
-    return rows.map(({ at: _at, ...row }) => ({
-      ...row,
-      atText: "2027-01-02 10:00",
-    }));
+    return {
+      rows: rows.map(({ at: _at, ...row }) => ({
+        ...row,
+        atText: "2027-01-02 10:00",
+      })),
+      totals,
+    };
   }
 
   it("zh-CN 全额抵扣：状态格是 已在网关外退回，不出现 差额 / 未自动退回", () => {
-    const html = renderPage("zh-CN", {
-      rows: offsetShortfallRow(100),
-      totals: {
-        ...ZERO_TOTALS,
-        refundedCents: 11900,
-        refundShortfallCents: 100,
-      },
-    });
+    const { rows, totals } = offsetShortfallFixtures(100);
+    const html = renderPage("zh-CN", { rows, totals });
 
     const cell = statusCellOf(html, "2027-01-02 10:00");
     expect(cell).toContain("已在网关外退回");
@@ -1522,14 +1529,8 @@ describe("/operator/jobs/:jobId/ledger 渲染：差额已在网关外退回（LE
   });
 
   it("en 全额抵扣：status cell is Refunded outside the gateway, no shortfall wording", () => {
-    const html = renderPage("en", {
-      rows: offsetShortfallRow(100),
-      totals: {
-        ...ZERO_TOTALS,
-        refundedCents: 11900,
-        refundShortfallCents: 100,
-      },
-    });
+    const { rows, totals } = offsetShortfallFixtures(100);
+    const html = renderPage("en", { rows, totals });
 
     const cell = statusCellOf(html, "2027-01-02 10:00");
     expect(cell).toContain("Refunded outside the gateway");
@@ -1538,14 +1539,8 @@ describe("/operator/jobs/:jobId/ledger 渲染：差额已在网关外退回（LE
   });
 
   it("zh-CN 部分抵扣：状态格三段 已退 · 已在网关外退回 · 差额，金额各段可对上", () => {
-    const html = renderPage("zh-CN", {
-      rows: offsetShortfallRow(40),
-      totals: {
-        ...ZERO_TOTALS,
-        refundedCents: 11900,
-        refundShortfallCents: 100,
-      },
-    });
+    const { rows, totals } = offsetShortfallFixtures(40);
+    const html = renderPage("zh-CN", { rows, totals });
 
     const cell = statusCellOf(html, "2027-01-02 10:00");
     expect(cell).toContain("已退 NZ$119.00");
@@ -1554,18 +1549,176 @@ describe("/operator/jobs/:jobId/ledger 渲染：差额已在网关外退回（LE
   });
 
   it("en 部分抵扣：three segments refunded · refunded outside the gateway · shortfall", () => {
-    const html = renderPage("en", {
-      rows: offsetShortfallRow(40),
-      totals: {
-        ...ZERO_TOTALS,
-        refundedCents: 11900,
-        refundShortfallCents: 100,
-      },
-    });
+    const { rows, totals } = offsetShortfallFixtures(40);
+    const html = renderPage("en", { rows, totals });
 
     const cell = statusCellOf(html, "2027-01-02 10:00");
     expect(cell).toContain("NZ$119.00 refunded");
     expect(cell).toContain("NZ$0.40 refunded outside the gateway");
     expect(cell).toContain("shortfall NZ$0.60");
+  });
+
+  // AC2（#3716）：订单 120.00 / 6.00 / 3.70、网关外退 50.00 抵完三条
+  // 差额的 Totals 卡：网关外已退单列一行，Refund shortfall 不出现。行与
+  // 合计同出 jobLedgerRows（差额 4030 / 600 / 370，平台实退 7970），按
+  // 行序抵扣完。
+  function acOffsetFixtures(externalCents: number): {
+    rows: RowData[];
+    totals: JobLedgerTotals;
+  } {
+    const entries: LedgerEntry[] = [
+      {
+        id: "ac-price",
+        at: new Date("2027-01-02T10:00:00Z"),
+        from: "SECURED:job-1",
+        to: "REQUESTER:r-1",
+        amount: 12000,
+        jobId: "job-1",
+        memo: "Refund Secured Amount",
+      },
+      {
+        id: "ac-fee",
+        at: new Date("2027-01-02T10:01:00Z"),
+        from: "FEE",
+        to: "REQUESTER:r-1",
+        amount: 600,
+        jobId: "job-1",
+        memo: "Refund Service Fee",
+      },
+      {
+        id: "ac-payfee",
+        at: new Date("2027-01-02T10:02:00Z"),
+        from: "PAYMENT_FEE",
+        to: "REQUESTER:r-1",
+        amount: 370,
+        jobId: "job-1",
+        memo: "Refund Payment Fee",
+      },
+    ];
+    const outcomes = {
+      refunds: [
+        {
+          ledgerEntryId: "ac-price",
+          jobId: "job-1",
+          paymentIntentId: "pi_ac",
+          amount: 7970,
+          reference: "re_pf_ac",
+        },
+      ],
+      shortfalls: [
+        {
+          ledgerEntryId: "ac-price",
+          jobId: "job-1",
+          paymentIntentId: "pi_ac",
+          entryAmount: 12000,
+          refundedAmount: 7970,
+          shortfall: 4030,
+        },
+        {
+          ledgerEntryId: "ac-fee",
+          jobId: "job-1",
+          paymentIntentId: "pi_ac",
+          entryAmount: 600,
+          refundedAmount: 0,
+          shortfall: 600,
+        },
+        {
+          ledgerEntryId: "ac-payfee",
+          jobId: "job-1",
+          paymentIntentId: "pi_ac",
+          entryAmount: 370,
+          refundedAmount: 0,
+          shortfall: 370,
+        },
+      ],
+      parts: [],
+      offlineTransfers: [],
+    };
+    const externalByIntent = externalRefundsByIntent(
+      [
+        {
+          refundId: "re_ext_ac",
+          paymentIntentId: "pi_ac",
+          amount: externalCents,
+          origin: "external",
+          status: "succeeded",
+          recordedAt: new Date("2027-01-03T10:00:00Z"),
+          updatedAt: new Date("2027-01-03T10:00:00Z"),
+        },
+      ],
+      outcomes,
+    );
+    const { rows, totals } = jobLedgerRows(
+      "job-1",
+      entries,
+      outcomes,
+      [],
+      new Set(),
+      new Set(),
+      externalByIntent,
+    );
+    const atTexts: Record<string, string> = {
+      "ac-price": "2027-01-02 10:00",
+      "ac-fee": "2027-01-02 10:01",
+      "ac-payfee": "2027-01-02 10:02",
+    };
+    return {
+      rows: rows.map(({ at: _at, ...row }) => ({
+        ...row,
+        atText: atTexts[row.id] ?? "2027-01-02 10:00",
+      })),
+      totals,
+    };
+  }
+
+  /** 合计卡（dl 全页唯一）。 */
+  function totalsDl(html: string): string {
+    expect(html.match(/<dl/g) ?? []).toHaveLength(1);
+    const dl = html.match(/<dl[\s\S]*?<\/dl>/)?.[0] ?? "";
+    expect(dl).not.toBe("");
+    return dl;
+  }
+
+  it("zh-CN 全额抵扣：合计有 网关外已退 50.00 一行，未自动退回 行不出现", () => {
+    const { rows, totals } = acOffsetFixtures(5000);
+    // 夹具先自证：totals 是 #3716 口径（抵扣部分已移出 shortfall）。
+    expect(totals.refundedOutsidePlatformCents).toBe(5000);
+    expect(totals.refundShortfallCents).toBe(0);
+    expect(totals.refundedCents).toBe(7970);
+    const html = renderPage("zh-CN", { rows, totals });
+
+    const dl = totalsDl(html);
+    // 按元素断言：该行存在且唯一，金额 50.00 跟在同一行里。
+    expect(dl.match(/<dt[^>]*>网关外已退<\/dt>/g) ?? []).toHaveLength(1);
+    expect(dl).toMatch(/网关外已退[\s\S]*?NZ\$50\.00/);
+    expect(dl).not.toContain("未自动退回");
+    // Refunded 仍只算平台实退 79.70（不含网关外部分）。
+    expect(dl).toMatch(/退款合计[\s\S]*?NZ\$79\.70/);
+  });
+
+  it("en 全额抵扣：totals have one Refunded outside platform row of 50.00, no Refund shortfall row", () => {
+    const { rows, totals } = acOffsetFixtures(5000);
+    const html = renderPage("en", { rows, totals });
+
+    const dl = totalsDl(html);
+    expect(
+      dl.match(/<dt[^>]*>Refunded outside platform<\/dt>/g) ?? [],
+    ).toHaveLength(1);
+    expect(dl).toMatch(/Refunded outside platform[\s\S]*?NZ\$50\.00/);
+    expect(dl).not.toMatch(/<dt[^>]*>Refund shortfall<\/dt>/);
+    expect(dl).toMatch(/Refunded to requester[\s\S]*?NZ\$79\.70/);
+  });
+
+  it("zh-CN 网关外只有 30.00：网关外已退 30.00 与未自动退回 20.00 两行都在", () => {
+    const { rows, totals } = acOffsetFixtures(3000);
+    expect(totals.refundedOutsidePlatformCents).toBe(3000);
+    expect(totals.refundShortfallCents).toBe(2000);
+    const html = renderPage("zh-CN", { rows, totals });
+
+    const dl = totalsDl(html);
+    expect(dl.match(/<dt[^>]*>网关外已退<\/dt>/g) ?? []).toHaveLength(1);
+    expect(dl).toMatch(/网关外已退[\s\S]*?NZ\$30\.00/);
+    expect(dl.match(/<dt[^>]*>未自动退回<\/dt>/g) ?? []).toHaveLength(1);
+    expect(dl).toMatch(/未自动退回[\s\S]*?NZ\$20\.00/);
   });
 });
