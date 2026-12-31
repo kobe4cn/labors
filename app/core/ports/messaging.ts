@@ -70,6 +70,21 @@ export type NotificationEvent =
       assignmentId: string;
       approved: boolean;
     }
+  // Variation 到期未付款的两个 kind（VAR-009，#3688 拆 1）：已批准但
+  // 发单方在回应窗口内未付款的 Variation 到期自动关闭后，发给发单方
+  // （Requester）与工人（Worker）。只带 jobId 与 assignmentId，金额
+  // 不进事件、不进文案（#27 的红线，ADR 0004），账本不新增分录；
+  // 到期发送由 #3762 接上，本票只做类型、存取、文案与跳转。
+  | {
+      kind: "variationExpiredUnpaidRequester";
+      jobId: string;
+      assignmentId: string;
+    }
+  | {
+      kind: "variationExpiredUnpaidWorker";
+      jobId: string;
+      assignmentId: string;
+    }
   | { kind: "disputeOpened"; jobId: string; assignmentId: string }
   | { kind: "disputeResolved"; jobId: string; assignmentId: string }
   | { kind: "credentialReviewed"; credentialId: string; verified: boolean }
@@ -371,6 +386,19 @@ export function pickNotificationEvent(
           event.assignmentId,
         ),
         approved: requireBoolean(event.kind, "approved", event.approved),
+      };
+    // 到期未付款的两个 kind（VAR-009，#3688 拆 1）与 variationProposed
+    // 同形：只留两个 id，金额等多余字段丢弃、不落库（#27 的红线）。
+    case "variationExpiredUnpaidRequester":
+    case "variationExpiredUnpaidWorker":
+      return {
+        kind: event.kind,
+        jobId: requireString(event.kind, "jobId", event.jobId),
+        assignmentId: requireString(
+          event.kind,
+          "assignmentId",
+          event.assignmentId,
+        ),
       };
     case "disputeOpened":
       return {

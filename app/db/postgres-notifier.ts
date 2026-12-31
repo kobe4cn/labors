@@ -182,6 +182,18 @@ function eventFromRow(row: NotificationRow): RowParse {
         ? { ok: true, event: { kind: row.kind, jobId, assignmentId, approved } }
         : { ok: false, reason: "badParams" };
     }
+    // 到期未付款的两个 kind（VAR-009，#3688 拆 1）：读回校验与写入侧
+    // （pickNotificationEvent 的 requireString）对称——id 缺了或不是
+    // 字符串就没有可信的跳转目标，按坏行跳过，不编造半截事件。
+    case "variationExpiredUnpaidRequester":
+    case "variationExpiredUnpaidWorker": {
+      const { jobId, assignmentId } = row.params;
+      const valid =
+        typeof jobId === "string" && typeof assignmentId === "string";
+      return valid
+        ? { ok: true, event: { kind: row.kind, jobId, assignmentId } }
+        : { ok: false, reason: "badParams" };
+    }
     case "disputeOpened": {
       const { jobId, assignmentId } = row.params;
       const valid =
