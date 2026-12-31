@@ -1736,6 +1736,166 @@ export function repositoryContract(
       expect(again[0]).toEqual(saved);
     });
 
+    // 窄读方法（#3617，到期规则与奖金按单读 1）：每个方法的结果都等于
+    // listJobs() 按同样条件在 JS 里过滤，顺序保持 seq。入口由 #3618、
+    // #3619、#3620 接上。
+    it("listOpenJobsStartingBy 只返回 open 且 start ≤ until 的 Job，顺序与 listJobs 过滤后一致", async () => {
+      // newJob 默认 start 是 2026-01-05T09:00:00.000Z：1/3 在 until 之前，
+      // 2/4 在之后（晚 1ms 也不要），4 非 open、start 在前也不返回。
+      const before = new Date("2026-01-05T09:00:00.000Z");
+      const atBoundary = new Date("2026-01-05T09:00:00.000Z");
+      const oneMsLater = new Date("2026-01-05T09:00:00.001Z");
+      const first = await repo.saveJob(newJob(1));
+      const second = await repo.saveJob({
+        ...newJob(2),
+        timeWindow: { start: oneMsLater, end: new Date("2026-01-05T12:00:00.001Z") },
+      });
+      const third = await repo.saveJob(newJob(3));
+      const fourth = await repo.saveJob({
+        ...newJob(4),
+        status: "grabbed",
+        timeWindow: { start: before, end: new Date("2026-01-05T12:00:00.000Z") },
+      });
+
+      const starting = await repo.listOpenJobsStartingBy(atBoundary);
+      expect(starting.map((j) => j.id)).toEqual([first.id, third.id]);
+      expect(
+        starting.every((j) => j.status === "open" && j.timeWindow.start <= atBoundary),
+      ).toBe(true);
+      // 顺序语义与 listJobs 对齐：恰好等于 listJobs 的 open 且 start ≤
+      // until 子集。
+      expect(starting).toEqual(
+        (await repo.listJobs()).filter(
+          (j) => j.status === "open" && j.timeWindow.start <= atBoundary,
+        ),
+      );
+      expect(second.timeWindow.start).toEqual(oneMsLater);
+      expect(fourth.status).toBe("grabbed");
+    });
+
+    it("listOpenJobsStartingBy：边界上 start === until 的单返回", async () => {
+      // newJob 默认 start 恰好等于 until：lte（不是 lt）要把它算进来。
+      const until = new Date("2026-01-05T09:00:00.000Z");
+      const saved = await repo.saveJob(newJob(1));
+      const starting = await repo.listOpenJobsStartingBy(until);
+      expect(starting.map((j) => j.id)).toEqual([saved.id]);
+    });
+
+    it("listOpenJobsStartingBy：从别的状态改回 open 的单按原 seq 出现", async () => {
+      const until = new Date("2026-01-05T09:00:00.000Z");
+      const first = await repo.saveJob(newJob(1));
+      const second = await repo.saveJob(newJob(2));
+      await repo.updateJob({ ...second, status: "grabbed" });
+      expect((await repo.listOpenJobsStartingBy(until)).map((j) => j.id)).toEqual([
+        first.id,
+      ]);
+
+      // fake 的 Map 覆盖保留插入位置，PG 的 UPDATE 不动 seq：改回 open
+      // 后排回原位，不排到末尾。
+      await repo.updateJob({ ...second, status: "open" });
+      expect((await repo.listOpenJobsStartingBy(until)).map((j) => j.id)).toEqual([
+        first.id,
+        second.id,
+      ]);
+    });
+
+    it("listJobsByStatus 只返回该状态的 Job，顺序与 listJobs 过滤后一致", async () => {
+      const first = await repo.saveJob(newJob(1));
+      await repo.saveJob({ ...newJob(2), status: "grabbed" });
+      await repo.saveJob({ ...newJob(3), status: "pendingPayment" });
+      const fourth = await repo.saveJob({ ...newJob(4), status: "expired" });
+      await repo.saveJob({ ...newJob(5), status: "paymentFailed" });
+
+      const expired = await repo.listJobsByStatus("expired");
+      expect(expired.map((j) => j.id)).toEqual([fourth.id]);
+      expect(expired.every((j) => j.status === "expired")).toBe(true);
+      expect(expired).toEqual(
+        (await repo.listJobs()).filter((j) => j.status === "expired"),
+      );
+
+      // 换个状态再查一遍：pendingPayment（驼峰字面量）也按同一口径。
+      const pending = await repo.listJobsByStatus("pendingPayment");
+      expect(pending).toEqual(
+        (await repo.listJobs()).filter((j) => j.status === "pendingPayment"),
+      );
+    });
+
+    it("listOpenJobsNotPushed 只返回 open 且 newJobPushedAt 为空的单", async () => {
+      const unpushed = await repo.saveJob(newJob(1));
+      const pushed = await repo.saveJob(newJob(2));
+      const grabbed = await repo.saveJob({ ...newJob(3), status: "grabbed" });
+      await repo.updateJob({ ...pushed, newJobPushedAt: new Date("2026-01-04T09:05:00.000Z") });
+
+      const notPushed = await repo.listOpenJobsNotPushed();
+      expect(notPushed.map((j) => j.id)).toEqual([unpushed.id]);
+      expect(
+        notPushed.every((j) => j.status === "open" && j.newJobPushedAt === undefined),
+      ).toBe(true);
+      expect(notPushed).toEqual(
+        (await repo.listJobs()).filter(
+          (j) => j.status === "open" && j.newJobPushedAt === undefined,
+        ),
+      );
+      expect(grabbed.status).toBe("grabbed");
+    });
+
+    it("listOpenJobsStartingBy / listJobsByStatus / listOpenJobsNotPushed 返回副本：改返回值不动存储", async () => {
+      const saved = await repo.saveJob(newJob(1));
+      const until = new Date("2026-01-05T09:00:00.000Z");
+      const lists = [
+        await repo.listOpenJobsStartingBy(until),
+        await repo.listJobsByStatus("open"),
+        await repo.listOpenJobsNotPushed(),
+      ];
+      for (const listed of lists) {
+        const first = listed[0];
+        if (first === undefined) throw new Error("前置：单要读得到");
+        first.title = "改了标题";
+        first.price = 1;
+
+        const again = await repo.getJobsByIds([saved.id]);
+        expect(again[0]).toEqual(saved);
+      }
+    });
+
+    it("getJobsByIds 按 seq 顺序返回、去重、跳过不存在的 id，空数组不发查询", async () => {
+      const first = await repo.saveJob(newJob(1));
+      const second = await repo.saveJob(newJob(2));
+      const third = await repo.saveJob(newJob(3));
+      await repo.saveJob({ ...newJob(4), status: "cancelled" });
+
+      // 乱序给 id、带重复、带不存在的 id：结果按 seq 排，每个 id 一次。
+      const jobs = await repo.getJobsByIds([
+        third.id,
+        "no-such-job",
+        first.id,
+        second.id,
+        third.id,
+      ]);
+      expect(jobs.map((j) => j.id)).toEqual([first.id, second.id, third.id]);
+      expect(jobs).toEqual(
+        (await repo.listJobs()).filter((j) =>
+          [first.id, second.id, third.id].includes(j.id),
+        ),
+      );
+
+      // 空数组直接返回空数组，不查库。
+      expect(await repo.getJobsByIds([])).toEqual([]);
+    });
+
+    it("getJobsByIds 返回副本：改返回值不动存储", async () => {
+      const saved = await repo.saveJob(newJob(1));
+      const listed = await repo.getJobsByIds([saved.id]);
+      const first = listed[0];
+      if (first === undefined) throw new Error("前置：单要读得到");
+      first.title = "改了标题";
+      first.price = 1;
+
+      const again = await repo.getJobsByIds([saved.id]);
+      expect(again.map((j) => j.id)).toEqual([saved.id]);
+      expect(again[0]).toEqual(saved);
+    });
+
     // browseOpenJobs（#3360，#3299 抢单列表的快照读取）：fake 与 PG
     // 同一套契约。同一快照与 read only 是 PG 才演得出的事务语义，
     // 写在 app/db/postgres-repository.test.ts。

@@ -590,6 +590,88 @@ function parseDisputePhotos(photos: unknown): PhotoUpload[] {
   return photos;
 }
 
+/** listPendingAcceptancePage 每页条数上限（页大小来自 URL，必须有上限）。 */
+export const MAX_PENDING_DISPUTES_PAGE_LIMIT = 200;
+
+/** listPendingAcceptancePage 的一行：待处理的 Assignment 与（可能没有的）Dispute 记录。 */
+export interface PendingAcceptanceDisputePageEntry {
+  assignment: Assignment;
+  /** 记录不存在（第二次打回自动进 disputed、还没人建记录）时不放键。 */
+  record?: DisputeRecord;
+}
+
+/** listPendingAcceptancePage 的返回：本页行与全部待处理行数。 */
+export interface PendingAcceptanceDisputePage {
+  entries: PendingAcceptanceDisputePageEntry[];
+  /** 全部待处理行数（不是本页行数）：分页控件用它算总页数。 */
+  total: number;
+}
+
+/**
+ * 校验 listPendingAcceptancePage 的分页参数（写法照
+ * assertOperatorJobsPageQuery）：limit 必须是 0 到
+ * MAX_PENDING_DISPUTES_PAGE_LIMIT 的整数（0 只取 total 不取行），offset
+ * 必须是不小于 0 的整数，否则抛 RangeError。两个实现开头都调用它，
+ * 非法参数在碰存储之前就被挡下。
+ */
+export function assertPendingAcceptanceDisputePageQuery(opts: {
+  limit: number;
+  offset: number;
+}): void {
+  if (
+    !Number.isInteger(opts.limit) ||
+    opts.limit < 0 ||
+    opts.limit > MAX_PENDING_DISPUTES_PAGE_LIMIT
+  ) {
+    throw new RangeError(
+      `listPendingAcceptancePage 的 limit 必须是 0 到 ${MAX_PENDING_DISPUTES_PAGE_LIMIT} 的整数`,
+    );
+  }
+  if (!Number.isInteger(opts.offset) || opts.offset < 0) {
+    throw new RangeError(
+      "listPendingAcceptancePage 的 offset 必须是不小于 0 的整数",
+    );
+  }
+}
+
+/**
+ * 单条 Assignment 是否是待处理的 Acceptance Dispute（#3626：判定从
+ * app/operator/disputes.ts 的 isPending 搬来成为纯函数，存储的
+ * listPendingAcceptancePage 与列表拼装共用同一份口径）。三类：
+ * 一是 disputed 且未结案——没有 Dispute 记录，或记录的 resolvedAt 为
+ * 空（资金类裁决经财务确认后 Assignment 仍停在 disputed、只有
+ * resolvedAt 有值，已结案，不列）。
+ * 二是有 Rework 裁决还没结案——记录的 reworkOrderedAt 有值，resolvedAt
+ * 与 Assignment 的 acceptedAt 都为空，状态不是 withdrawn（返工后可能停
+ * 在 rejected 等再提交、evidenceSubmitted 等验收、escalate 后回到
+ * disputed）。
+ * 三是未裁定的 No-show 申诉（#2620）——记录 kind = noShow 且
+ * noShowVerdict 为空。判定 No-show 后 Assignment 已是 withdrawn（D1），
+ * 不能按「withdrawn 不列」挡掉；裁过（verdict 有值）即结案不列。
+ * 每个 Assignment 至多一条记录：disputed 且带 reworkOrderedAt（escalate
+ * 回来的）两条都命中也只算一行。
+ */
+export function isPendingAcceptanceDispute(
+  assignment: Pick<Assignment, "status" | "acceptedAt">,
+  record: DisputeRecord | undefined,
+): boolean {
+  // No-show 申诉只看裁定（#2620）：状态不用管——判定 No-show 后
+  // Assignment 已 withdrawn（D1），裁过即结案。
+  if (record?.kind === "noShow") {
+    return record.noShowVerdict === undefined;
+  }
+  if (assignment.status === "disputed") {
+    return record === undefined || record.resolvedAt === undefined;
+  }
+  return (
+    record !== undefined &&
+    record.reworkOrderedAt !== undefined &&
+    record.resolvedAt === undefined &&
+    assignment.acceptedAt === undefined &&
+    assignment.status !== "withdrawn"
+  );
+}
+
 /**
  * Dispute 记录存储端口：内存 fake 给测试，PostgreSQL 适配器在 app/db/。
  * 裁决提交与确认只比「裁决 / 确认」的单向状态位：confirmed_at 一旦
@@ -609,6 +691,19 @@ export interface DisputeStore {
   create(record: DisputeRecord): Promise<DisputeRecord>;
   /** 全部记录，按插入顺序返回。 */
   listAll(): Promise<DisputeRecord[]>;
+  /**
+   * 按待处理口径分页取 Acceptance Dispute 行（#3626）：口径与
+   * isPendingAcceptanceDispute 完全一致（disputed 未结案、Rework 未结案、
+   * 未裁定的 No-show 申诉三类），按 Assignment 的 seq（写入顺序）升序，
+   * 只在数据库里过滤与切页——查库次数固定（PG 至多两条：count + 本页），
+   * 不随 Assignment / Dispute 总数增长。limit = 0 只返回 total 不取行；
+   * 非法参数先过 assertPendingAcceptanceDisputePageQuery，不碰存储。
+   * #3627 把它和质保行拼成运营 Dispute 列表的分页列表。
+   */
+  listPendingAcceptancePage(params: {
+    limit: number;
+    offset: number;
+  }): Promise<PendingAcceptanceDisputePage>;
   /**
    * Rework 下达后到期的候选（#2396）：rework_ordered_at 已设且
    * <= cutoff、还没提交裁决（verdict_kind 为空）且未确认（confirmed_at
@@ -799,7 +894,10 @@ export class InMemoryDisputeStore implements DisputeStore {
   private nextFlagSeq = 1;
   private readonly repo?: Pick<
     Repository,
-    "appendLedgerEntry" | "getAssignment" | "transitionAssignment"
+    | "appendLedgerEntry"
+    | "getAssignment"
+    | "transitionAssignment"
+    | "listAssignmentsByStatusOrIds"
   >;
   /**
    * 按 assignmentId 的 promise 链互斥（只在 fake 里，相当于 PG 的
@@ -812,7 +910,10 @@ export class InMemoryDisputeStore implements DisputeStore {
   constructor(
     repo?: Pick<
       Repository,
-      "appendLedgerEntry" | "getAssignment" | "transitionAssignment"
+      | "appendLedgerEntry"
+      | "getAssignment"
+      | "transitionAssignment"
+      | "listAssignmentsByStatusOrIds"
     >,
   ) {
     this.repo = repo;
@@ -861,6 +962,54 @@ export class InMemoryDisputeStore implements DisputeStore {
 
   async listAll(): Promise<DisputeRecord[]> {
     return this.records.map(copyDisputeRecord);
+  }
+
+  async listPendingAcceptancePage(params: {
+    limit: number;
+    offset: number;
+  }): Promise<PendingAcceptanceDisputePage> {
+    // 非法参数在碰存储之前挡下（两个实现同一口径，见端口注释）
+    assertPendingAcceptanceDisputePageQuery({
+      limit: params.limit,
+      offset: params.offset,
+    });
+    if (this.repo === undefined) {
+      throw new Error(
+        "InMemoryDisputeStore.listPendingAcceptancePage 需要在构造时注入 repo（按待处理口径读 Assignment）",
+      );
+    }
+    const recordByAssignment = new Map(
+      this.records.map((record) => [record.assignmentId, record]),
+    );
+    // 候选与 listDisputeRows 的窄读同口径（#3541）：disputed 的行，加
+    // 「有 reworkOrderedAt 或 kind = noShow 记录」的行（No-show 申诉的
+    // Assignment 已 withdrawn，靠 id 命中取回）。id 命中不受状态限制、
+    // 两侧同中不重复；仓库按写入顺序（即 PG 的 seq）升序返回，过滤后
+    // 顺序不变，不必再排。
+    const candidates = await this.repo.listAssignmentsByStatusOrIds(
+      ["disputed"],
+      this.records
+        .filter(
+          (record) =>
+            record.reworkOrderedAt !== undefined || record.kind === "noShow",
+        )
+        .map((record) => record.assignmentId),
+    );
+    const pending = candidates.filter((assignment) =>
+      isPendingAcceptanceDispute(
+        assignment,
+        recordByAssignment.get(assignment.id),
+      ),
+    );
+    const entries = pending
+      .slice(params.offset, params.offset + params.limit)
+      .map((assignment) => {
+        const record = recordByAssignment.get(assignment.id);
+        return record === undefined
+          ? { assignment }
+          : { assignment, record: copyDisputeRecord(record) };
+      });
+    return { entries, total: pending.length };
   }
 
   async listReworkExpiring(cutoff: Date): Promise<DisputeRecord[]> {
@@ -1347,6 +1496,15 @@ export interface Disputes {
   /** 全部记录，按插入顺序返回（#1210：Operator Dispute 列表页固定查一次）。 */
   listAll(): Promise<DisputeRecord[]>;
   /**
+   * 按待处理口径分页取 Acceptance Dispute 行（#3626）：透传给 store，
+   * 参数校验与查库次数的约定同 DisputeStore.listPendingAcceptancePage。
+   * #3627 把它和质保行拼成分页列表。
+   */
+  listPendingAcceptancePage(params: {
+    limit: number;
+    offset: number;
+  }): Promise<PendingAcceptanceDisputePage>;
+  /**
    * 批量查 No-show 误判申诉已被裁定成立（verdict = noShowOverturned）的
    * Assignment id（#2730：Worker「我的工单」列表的状态签）。列表页把
    * No-show 行的 id 一次传入、一次查回，不逐行调 get（#1101：查库次数
@@ -1584,6 +1742,10 @@ export function createDisputes(deps: DisputesDeps): Disputes {
 
     listAll() {
       return store.listAll();
+    },
+
+    listPendingAcceptancePage(params) {
+      return store.listPendingAcceptancePage(params);
     },
 
     overturnedNoShowAssignmentIds(ids) {
