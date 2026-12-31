@@ -104,6 +104,7 @@ async function jobTotals(jobId: string): Promise<{
   refunded: number;
   refundShortfall: number;
   refundProcessing: number;
+  refundDispatched: number;
   refundFailed: number;
   paidToWorker: number;
   serviceFee: number;
@@ -119,6 +120,7 @@ async function jobTotals(jobId: string): Promise<{
   let refunded = 0;
   let refundShortfall = 0;
   let refundProcessing = 0;
+  let refundDispatched = 0;
   let refundFailed = 0;
   let paidToWorker = 0;
   let serviceFee = 0;
@@ -207,9 +209,27 @@ async function jobTotals(jobId: string): Promise<{
         refundFailed += rawFailedCents;
       }
       processingCents -= rawFailedCents;
+      // 已派发等待 Stripe（REF-050）：pending / requires_action 的原路径
+      // 退款与分笔金额，封顶到处理中余额（挪走失败之后）；待派发只计
+      // 未派发余额，两行之和 = 处理中余额。
+      const dispatchedRaw =
+        (refund !== undefined &&
+        (refund.gatewayStatus === "pending" ||
+          refund.gatewayStatus === "requires_action")
+          ? refund.amount
+          : 0) +
+        entryParts
+          .filter(
+            (p) =>
+              p.gatewayStatus === "pending" ||
+              p.gatewayStatus === "requires_action",
+          )
+          .reduce((sum, p) => sum + p.amount, 0);
+      const dispatchedCents = Math.min(dispatchedRaw, processingCents);
       refunded += settledCents;
       refundShortfall += shortfallCents;
-      refundProcessing += processingCents;
+      refundDispatched += dispatchedCents;
+      refundProcessing += processingCents - dispatchedCents;
       // 服务费 / 手续费净额（#3427）：按分录全额扣，不看网关进度。
       if (entry.from === "FEE") {
         serviceFee -= entry.amount;
@@ -224,6 +244,7 @@ async function jobTotals(jobId: string): Promise<{
     refunded,
     refundShortfall,
     refundProcessing,
+    refundDispatched,
     refundFailed,
     paidToWorker,
     serviceFee,
@@ -433,6 +454,7 @@ test.describe.serial("工单资金流水页（#2822）", () => {
         refunded: 0,
         refundShortfall: 0,
         refundProcessing: 0,
+        refundDispatched: 0,
         refundFailed: 0,
         paidToWorker: 12_000,
         serviceFee: 600,
@@ -1159,7 +1181,7 @@ test.describe.serial("工单资金流水页（#2822）", () => {
   // 关联）。服务费 / 手续费分录不落分笔，可能被别的文件的
   // advanceRefunds() 推进，只断言价格那一行。
   test(
-    "财务与发单方：分笔退款一笔 pending 时，运营流水已退只算 succeeded 分笔、其余待派发，与发单方详情页已退相等（#3498）",
+    "财务与发单方：分笔退款一笔 pending 时，运营流水已退只算 succeeded 分笔、其余已派发等待 Stripe，与发单方详情页已退相等（#3498、REF-050）",
     async ({ browser }) => {
       const page = financePage;
       await page.setViewportSize(DESKTOP);
@@ -1205,8 +1227,9 @@ test.describe.serial("工单资金流水页（#2822）", () => {
       await seedPart(`pi_e2e3498_original_${job.id}`, originalShare, "succeeded");
       await seedPart(`pi_e2e3498_topup_${job.id}`, topUpShare, "pending");
 
-      // 运营流水：价格退款行显示部分已退 + 待派发（StatusCell 的 partial
-      // 分支），已退金额只等于 succeeded 分笔。上一条用例停在中文界面，
+      // 运营流水：价格退款行显示部分已退 + 已派发等待 Stripe（REF-050，
+      // StatusCell 的 partialDispatched 分支），已退金额只等于 succeeded
+      // 分笔，不再是「awaiting dispatch」。上一条用例停在中文界面，
       // 先切回英文。
       await switchLang(page, "en", `/operator/jobs/${job.id}/ledger`);
       await expect(
@@ -1218,7 +1241,7 @@ test.describe.serial("工单资金流水页（#2822）", () => {
         .filter({ hasText: "Secured (escrow) → Requester" });
       await expect(priceRefundRow).toHaveCount(1);
       await expect(priceRefundRow.locator("td").nth(4)).toHaveText(
-        `${nzd(originalShare)} refunded · ${nzd(topUpShare)} awaiting dispatch`,
+        `${nzd(originalShare)} refunded · ${nzd(topUpShare)} dispatched, awaiting Stripe`,
       );
       await fullPageScreenshot(
         page,

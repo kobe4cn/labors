@@ -204,6 +204,7 @@ const TYPE_KEY: Record<JobLedgerTypeKey, MessageKey> = {
 const REFUND_STATE_KEY: Record<JobLedgerRefundStatus["state"], MessageKey> = {
   refunded: "operator.jobLedger.refund.refunded",
   awaitingDispatch: "operator.jobLedger.refund.awaitingDispatch",
+  dispatched: "operator.jobLedger.refund.dispatched",
   shortfall: "operator.jobLedger.refund.shortfall",
   external: "operator.jobLedger.refund.external",
   offlineTransfer: "operator.jobLedger.refund.offlineTransfer",
@@ -249,17 +250,56 @@ const LINE_STATUS_KEY: Record<"pending" | "paid" | "failed", MessageKey> = {
 function StatusCell({ row, lang }: { row: LedgerRowData; lang: Lang }) {
   if (row.refund !== null) {
     const refund = row.refund;
-    // 部分退款：已退与待派发的金额一起给；差额是终态，给已退与差额；
-    // 已线下转账退回里网关已退的部分照旧给已退金额、登记金额（= 登记时
-    // 失败合计）单列，失败上下文不丢（#3058；登记命令要求全部网关退款
-    // 已结清，本状态不剩待派发余额）；退款失败里已退了的部分给已退与
-    // 失败金额（#2999），还有待派发余额时（拆分路径一成一败一未派）三段
-    // 一起给，余额不丢（#3003 连带）；纯登记行带登记金额；纯失败行走下面的状态键。
+    // 部分退款：已退与处理中的金额一起给；处理中按派发进度拆（REF-050）
+    // ——全部已派发给「已派发等待 Stripe」模板，部分已派发把已派发金额
+    // 单列（拍板口径：混合行仍为待派发），没派发过保持原待派发模板；
+    // 差额是终态，给已退与差额；已线下转账退回里网关已退的部分照旧给
+    // 已退金额、登记金额（= 登记时失败合计）单列，失败上下文不丢
+    // （#3058；登记命令要求全部网关退款已结清，本状态不剩待派发余额）；
+    // 退款失败里已退了的部分给已退与失败金额（#2999），处理中余额里
+    // 已派发的钱用「已派发等待 Stripe」单列、未派发余额仍是待派发；
+    // 纯登记行带登记金额；纯失败行走下面的状态键。
     let text: string;
-    if (refund.state === "awaitingDispatch" && refund.refundedCents > 0) {
-      text = fillTemplate(t(lang, "operator.jobLedger.refund.partial"), {
-        refunded: formatNzd(refund.refundedCents, lang),
-        processing: formatNzd(refund.processingCents, lang),
+    if (
+      (refund.state === "awaitingDispatch" || refund.state === "dispatched") &&
+      refund.refundedCents > 0
+    ) {
+      const remaining = refund.processingCents - refund.dispatchedCents;
+      if (refund.state === "dispatched") {
+        text = fillTemplate(
+          t(lang, "operator.jobLedger.refund.partialDispatched"),
+          {
+            refunded: formatNzd(refund.refundedCents, lang),
+            dispatched: formatNzd(refund.dispatchedCents, lang),
+          },
+        );
+      } else if (remaining > 0 && refund.dispatchedCents > 0) {
+        text = fillTemplate(
+          t(lang, "operator.jobLedger.refund.partialMixedDispatch"),
+          {
+            refunded: formatNzd(refund.refundedCents, lang),
+            dispatched: formatNzd(refund.dispatchedCents, lang),
+            processing: formatNzd(remaining, lang),
+          },
+        );
+      } else {
+        text = fillTemplate(t(lang, "operator.jobLedger.refund.partial"), {
+          refunded: formatNzd(refund.refundedCents, lang),
+          processing: formatNzd(refund.processingCents, lang),
+        });
+      }
+    } else if (
+      refund.state === "awaitingDispatch" &&
+      refund.dispatchedCents > 0
+    ) {
+      // 没有已退金额但已有已派发部分（拆分路径先派了一笔、其余还没派）：
+      // 已派发金额单列，未派发余额仍是待派发。
+      text = fillTemplate(t(lang, "operator.jobLedger.refund.dispatchMixed"), {
+        dispatched: formatNzd(refund.dispatchedCents, lang),
+        processing: formatNzd(
+          refund.processingCents - refund.dispatchedCents,
+          lang,
+        ),
       });
     } else if (refund.state === "shortfall") {
       // 差额被网关外退回事件抵扣的部分（LEDG-022，#3661）：全额抵扣不再
@@ -304,7 +344,29 @@ function StatusCell({ row, lang }: { row: LedgerRowData; lang: Lang }) {
         { offline: formatNzd(refund.offlineTransferCents, lang) },
       );
     } else if (refund.state === "failed" && refund.refundedCents > 0) {
-      if (refund.processingCents > 0) {
+      const remaining = refund.processingCents - refund.dispatchedCents;
+      if (refund.dispatchedCents > 0 && remaining > 0) {
+        text = fillTemplate(
+          t(lang, "operator.jobLedger.refund.partialFailedWithDispatchMixed"),
+          {
+            refunded: formatNzd(refund.refundedCents, lang),
+            failed: formatNzd(refund.failedCents, lang),
+            dispatched: formatNzd(refund.dispatchedCents, lang),
+            processing: formatNzd(remaining, lang),
+          },
+        );
+      } else if (refund.dispatchedCents > 0) {
+        // 处理中余额全部已派发（拆分路径一成一败一 pending，REF-050）：
+        // 已派发金额不再是「待派发」。
+        text = fillTemplate(
+          t(lang, "operator.jobLedger.refund.partialFailedWithDispatch"),
+          {
+            refunded: formatNzd(refund.refundedCents, lang),
+            failed: formatNzd(refund.failedCents, lang),
+            dispatched: formatNzd(refund.dispatchedCents, lang),
+          },
+        );
+      } else if (refund.processingCents > 0) {
         text = fillTemplate(
           t(lang, "operator.jobLedger.refund.partialFailedWithProcessing"),
           {
@@ -477,7 +539,8 @@ export default function OperatorJobLedgerPage() {
                 </div>
               ) : null}
               {/* 差额与待派发同是退款合计的分项（已排除，单列展示，
-                  #3427）：为 0 不渲染。 */}
+                  #3427）：为 0 不渲染。待派发只计未派发余额（REF-050
+                  拍板口径），已派发等待 Stripe 单列在下面一行。 */}
               {totals.refundShortfallCents > 0 ? (
                 <div className="flex items-baseline justify-between gap-4">
                   <dt className="text-sm text-muted-foreground">
@@ -495,6 +558,18 @@ export default function OperatorJobLedgerPage() {
                   </dt>
                   <dd>
                     <Money cents={totals.refundProcessingCents} lang={lang} />
+                  </dd>
+                </div>
+              ) : null}
+              {/* 已派发等待 Stripe（REF-050）：处理中余额里已派发到网关、
+                  等确认的那部分，单列展示；为 0 不渲染。 */}
+              {totals.refundDispatchedCents > 0 ? (
+                <div className="flex items-baseline justify-between gap-4">
+                  <dt className="text-sm text-muted-foreground">
+                    {t(lang, "operator.jobLedger.totals.refundDispatched")}
+                  </dt>
+                  <dd>
+                    <Money cents={totals.refundDispatchedCents} lang={lang} />
                   </dd>
                 </div>
               ) : null}
