@@ -138,6 +138,40 @@ export function notifierContract(
           approved: true,
         },
       },
+      // 到期未付款的两个 kind（VAR-009，#3688 拆 1）：与
+      // variationProposed 同形，只带 jobId / assignmentId；金额、文案
+      // 相关字段一概不落库（#27 的红线）。发送侧由 #3762 接上，本票
+      // 只做类型、存取、文案与跳转。
+      {
+        kind: "variationExpiredUnpaidRequester",
+        event: {
+          kind: "variationExpiredUnpaidRequester",
+          jobId: "job-veu1",
+          assignmentId: "a-veu1",
+          amount: "80.00",
+          phone: "0210000002",
+        },
+        expected: {
+          kind: "variationExpiredUnpaidRequester",
+          jobId: "job-veu1",
+          assignmentId: "a-veu1",
+        },
+      },
+      {
+        kind: "variationExpiredUnpaidWorker",
+        event: {
+          kind: "variationExpiredUnpaidWorker",
+          jobId: "job-veu2",
+          assignmentId: "a-veu2",
+          amount: "80.00",
+          phone: "0210000002",
+        },
+        expected: {
+          kind: "variationExpiredUnpaidWorker",
+          jobId: "job-veu2",
+          assignmentId: "a-veu2",
+        },
+      },
       {
         kind: "disputeOpened",
         event: {
@@ -667,6 +701,36 @@ export function notifierContract(
           jobId: "job-v2",
           assignmentId: "a-v2",
           approved: "true",
+        },
+      },
+      // 到期未付款（VAR-009，#3688 拆 1）：缺任一 id、id 不是字符串
+      // 都被拒、不落库（读回侧对应坏行跳过）。
+      {
+        kind: "variationExpiredUnpaidRequester",
+        label: "缺 jobId",
+        event: { kind: "variationExpiredUnpaidRequester", assignmentId: "a-veu1" },
+      },
+      {
+        kind: "variationExpiredUnpaidRequester",
+        label: "jobId 是数字",
+        event: {
+          kind: "variationExpiredUnpaidRequester",
+          jobId: 42,
+          assignmentId: "a-veu1",
+        },
+      },
+      {
+        kind: "variationExpiredUnpaidWorker",
+        label: "缺 assignmentId",
+        event: { kind: "variationExpiredUnpaidWorker", jobId: "job-veu2" },
+      },
+      {
+        kind: "variationExpiredUnpaidWorker",
+        label: "assignmentId 是 null",
+        event: {
+          kind: "variationExpiredUnpaidWorker",
+          jobId: "job-veu2",
+          assignmentId: null,
         },
       },
       {

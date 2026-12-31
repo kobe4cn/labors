@@ -78,6 +78,13 @@ const en = {
     'The Variation for job "{title}" was approved.',
   "notifications.event.variationRespondedRejected":
     'The Variation for job "{title}" was rejected.',
+  // Variation 到期未付款（VAR-009，#3688 拆 1）：已批准但未付款的
+  // Variation 到期自动关闭后发给双方。金额一概不出现（#27 的红线，
+  // ADR 0004）；到期发送由 #3762 接上，本票只加文案。
+  "notifications.event.variationExpiredUnpaidRequester":
+    'The Variation for job "{title}" has expired without payment.',
+  "notifications.event.variationExpiredUnpaidWorker":
+    'The Variation for job "{title}" has expired without payment; do not continue this additional work.',
   "notifications.event.disputeOpened":
     'A Dispute has been opened for job "{title}"; an Operator will decide.',
   "notifications.event.disputeResolved":

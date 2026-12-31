@@ -768,3 +768,54 @@ describe("另派返修通知文案（#3663）", () => {
     );
   });
 });
+
+// VAR-009（#3688 拆 1）：Variation 到期未付款的两个 kind。文案带
+// {title}，金额一概不出现（#27 的红线、ADR 0004）：不写金额数字、
+// 货币符号，也不写退款（父议题明确不涉及退款）。
+describe("Variation 到期未付款通知文案（#3759）", () => {
+  it.each(SUPPORTED_LANGS)("%s 两条文案带 {title} 且不写金额、退款", (lang) => {
+    for (const key of [
+      "notifications.event.variationExpiredUnpaidRequester",
+      "notifications.event.variationExpiredUnpaidWorker",
+    ] as const) {
+      const message = dictionaries[lang][key];
+      expect(message).toContain("{title}");
+      // 金额一概不出现（#27 的红线）：没有 {amount} 占位、amount 字样、
+      // 货币符号，也没有任何金额数字（模板里连年份、数量都不带数字）。
+      expect(message).not.toContain("{amount}");
+      expect(message).not.toContain("amount");
+      expect(message).not.toContain("Amount");
+      expect(message).not.toContain("$");
+      expect(message).not.toMatch(/\d/);
+      // 父议题：不涉及退款。
+      expect(message).not.toContain("refund");
+      expect(message).not.toContain("Refund");
+      expect(message).not.toContain("退款");
+      expect(message).not.toContain("退回");
+    }
+  });
+
+  it("zh-CN 发单方文案说明该 Variation 因未付款已过期", () => {
+    expect(t("zh-CN", "notifications.event.variationExpiredUnpaidRequester")).toBe(
+      "工单「{title}」的 Variation 因未付款已过期。",
+    );
+  });
+
+  it("en 发单方文案说明该 Variation 因未付款已过期", () => {
+    expect(t("en", "notifications.event.variationExpiredUnpaidRequester")).toBe(
+      'The Variation for job "{title}" has expired without payment.',
+    );
+  });
+
+  it("zh-CN 工人文案说明这部分追加工作不会付款、请勿继续", () => {
+    expect(t("zh-CN", "notifications.event.variationExpiredUnpaidWorker")).toBe(
+      "工单「{title}」的 Variation 因未付款已过期，这部分追加工作不会付款，请勿继续。",
+    );
+  });
+
+  it("en 工人文案说明这部分追加工作不会付款、请勿继续", () => {
+    expect(t("en", "notifications.event.variationExpiredUnpaidWorker")).toBe(
+      'The Variation for job "{title}" has expired without payment; do not continue this additional work.',
+    );
+  });
+});

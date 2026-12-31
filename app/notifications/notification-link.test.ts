@@ -167,6 +167,26 @@ describe("notificationHref：Requester 的跳转表", () => {
     );
   });
 
+  it("variationExpiredUnpaidRequester → /requester/jobs/:jobId#variation（到期未付款，#3688 拆 1）", () => {
+    const event: NotificationEvent = {
+      kind: "variationExpiredUnpaidRequester",
+      jobId: "j-veu1",
+      assignmentId: "a-veu1",
+    };
+    expect(notificationHref("requester", event)).toBe(
+      "/requester/jobs/j-veu1#variation",
+    );
+  });
+
+  it("variationExpiredUnpaidRequester：Worker → null（只发给 Requester，#3688 拆 1）", () => {
+    const event: NotificationEvent = {
+      kind: "variationExpiredUnpaidRequester",
+      jobId: "j-veu2",
+      assignmentId: "a-veu2",
+    };
+    expect(notificationHref("worker", event)).toBeNull();
+  });
+
   it("disputeOpened → /requester/jobs/:jobId（#1778）", () => {
     const event: NotificationEvent = {
       kind: "disputeOpened",
@@ -529,6 +549,24 @@ describe("notificationHref：Worker 的跳转表", () => {
       approved: true,
     };
     expect(notificationHref("worker", event)).toBe("/worker/assignments/a-20");
+  });
+
+  it("variationExpiredUnpaidWorker → /worker/assignments/:assignmentId（到期未付款，#3688 拆 1）", () => {
+    const event: NotificationEvent = {
+      kind: "variationExpiredUnpaidWorker",
+      jobId: "j-veu3",
+      assignmentId: "a-veu3",
+    };
+    expect(notificationHref("worker", event)).toBe("/worker/assignments/a-veu3");
+  });
+
+  it("variationExpiredUnpaidWorker：Requester → null（只发给 Worker，#3688 拆 1）", () => {
+    const event: NotificationEvent = {
+      kind: "variationExpiredUnpaidWorker",
+      jobId: "j-veu4",
+      assignmentId: "a-veu4",
+    };
+    expect(notificationHref("requester", event)).toBeNull();
   });
 
   it("disputeOpened → /worker/assignments/:assignmentId（#1778）", () => {
@@ -955,6 +993,26 @@ describe("notificationTextKey：每种 kind 一个文案键", () => {
         approved: false,
       }),
     ).toBe("notifications.event.variationRespondedRejected");
+  });
+
+  it("variationExpiredUnpaidRequester（到期未付款，#3688 拆 1）", () => {
+    expect(
+      notificationTextKey({
+        kind: "variationExpiredUnpaidRequester",
+        jobId: "j",
+        assignmentId: "a",
+      }),
+    ).toBe("notifications.event.variationExpiredUnpaidRequester");
+  });
+
+  it("variationExpiredUnpaidWorker（到期未付款，#3688 拆 1）", () => {
+    expect(
+      notificationTextKey({
+        kind: "variationExpiredUnpaidWorker",
+        jobId: "j",
+        assignmentId: "a",
+      }),
+    ).toBe("notifications.event.variationExpiredUnpaidWorker");
   });
 
   it("disputeOpened（#1778）", () => {
