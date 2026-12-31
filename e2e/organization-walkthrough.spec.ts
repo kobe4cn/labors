@@ -56,6 +56,7 @@ async function reviewShotIphone15(
   browser: Browser,
   page: Page,
   orgId: string,
+  orgName: string,
 ) {
   const context = await browser.newContext({
     baseURL: process.env.E2E_BASE_URL,
@@ -68,11 +69,24 @@ async function reviewShotIphone15(
     await shotPage.goto("/requester/jobs/new");
     await shotPage.waitForLoadState("networkidle");
     await fillOrgJobForm(shotPage, orgId);
+    // 选完断言值（#3461）：水合把值重置成空时页面走个人名义，拍出来就
+    // 不是企业名义的确认步骤。
+    await expect(
+      shotPage.getByRole("combobox", { name: "Publish as" }),
+    ).toHaveValue(orgId);
     await shotPage
       .locator('form:has(input[name="price"])')
       .evaluate((form) => (form as HTMLFormElement).requestSubmit());
     await expect(
       shotPage.getByText("Review your job", { exact: true }),
+    ).toBeVisible();
+    // 截图前确认是企业名义的确认步骤：「Publish as」行存在且唯一、值是企业名。
+    const publishAsLabel = shotPage.getByText("Publish as", { exact: true });
+    await expect(publishAsLabel).toHaveCount(1);
+    const publishAsRow = publishAsLabel.locator("xpath=..");
+    await expect(publishAsRow).toHaveCount(1);
+    await expect(
+      publishAsRow.getByText(orgName, { exact: true }),
     ).toBeVisible();
     const png = await shotPage.screenshot({
       path: "test-results/organization-walkthrough/review-publish-as-iphone15.png",
@@ -268,7 +282,7 @@ test("组织走通：注册组织、加 Member 并设付款上限，Member 以�
     await expect(hidden).toHaveValue(orgId);
 
     // iPhone 15 截图（#3693 验收标准 2）：确认步骤（企业名义）。
-    await reviewShotIphone15(browser, memberPage, orgId);
+    await reviewShotIphone15(browser, memberPage, orgId, ORG_NAME);
 
     // 生产构建没有支付网关：确认步骤没有「发布」按钮，按 #1434 往确认
     // 表单补 intent=publish 提交（与点「发布」的请求体一致），只断言
