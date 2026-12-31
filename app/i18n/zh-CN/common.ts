@@ -201,6 +201,10 @@ const zhCN: Record<keyof typeof enCommon, string> = {
   "common.home.description":
     "Worko 为新西兰的发单方与熟练工人牵线搭桥。",
   "common.home.login": "登录",
+  // 已登录但 users.role 是白名单外的脏值（AUTH-039）：/ 与 /login 改渲染这
+  // 组说明和退出登录入口，不再显示会原地跳回的登录入口。
+  "common.home.invalidRole.title": "账号状态异常",
+  "common.home.invalidRole.body": "你的账号状态异常，请联系客服，或先退出登录。",
   // 通用分页条（#3085）：STR-015/017 服务端分页共用；summary 的三个占位符
   // 由 Pager 用 fillTemplate 替换。
   "common.pager.prev": "上一页",

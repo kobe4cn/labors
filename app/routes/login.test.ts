@@ -809,7 +809,7 @@ describe("/login loader", () => {
       context: {},
     } as LoginRoute.LoaderArgs);
 
-    expect(data).toEqual({ lang: "en", redirectTo: "/" });
+    expect(data).toEqual({ lang: "en", redirectTo: "/", invalidRole: false });
   });
 
   it("未登录带着 lang cookie（旧值 zh-TW）：loader 按 zh-CN 返回（#505、#584 存量兼容）", async () => {
@@ -826,7 +826,7 @@ describe("/login loader", () => {
       context: {},
     } as LoginRoute.LoaderArgs);
 
-    expect(data).toEqual({ lang: "zh-CN", redirectTo: "/" });
+    expect(data).toEqual({ lang: "zh-CN", redirectTo: "/", invalidRole: false });
   });
 
   it("未登录访问 /login?redirectTo= 时返回值带上站内目标", async () => {
@@ -838,7 +838,7 @@ describe("/login loader", () => {
       context: {},
     } as LoginRoute.LoaderArgs);
 
-    expect(data).toEqual({ lang: "en", redirectTo: "/dev/ui" });
+    expect(data).toEqual({ lang: "en", redirectTo: "/dev/ui", invalidRole: false });
   });
 });
 

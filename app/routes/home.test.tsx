@@ -1,8 +1,9 @@
 // 首页测试（#572、#1524）：模板 Welcome 换成简单首页，meta 与正文文案都按
 // 根路由的语言走字典。只覆盖 en / zh-CN 两种支持语言（#584 已去掉繁体中文）。
-// loader（#1524）：已登录访问 / 按角色 302 到角色首页，未登录和角色值是
-// 脏值时返回 null、留在介绍页。repository.server 换成内存 fake（写法同
-// app/root.test.ts）；脏角色要写进库里才有，那组用例按 #129 守卫放在
+// loader（#1524）：已登录访问 / 按角色 302 到角色首页；未登录返回
+// invalidRole: false、留在介绍页；角色值是脏值时返回 invalidRole: true、
+// 渲染异常说明与退出登录（AUTH-039）。repository.server 换成内存 fake（写法
+// 同 app/root.test.ts）；脏角色要写进库里才有，那组用例按 #129 守卫放在
 // app/db/postgres-repository.test.ts。
 import { renderToStaticMarkup } from "react-dom/server";
 import { createRoutesStub, Outlet } from "react-router";
@@ -64,19 +65,26 @@ describe("home 渲染", () => {
   // 首页组件用 useRouteLoaderData("root") 拿语言：stub 里包一层 id 为
   // "root" 的父路由（写法同 app/routes/not-found.test.tsx，父组件渲染
   // Outlet 让首页出现），语言经 hydrationData 注入，与真实 SSR 的数据一致。
-  async function renderHome(lang: Lang) {
+  // home 自己的 loaderData 也经 hydrationData 注入（AUTH-039：组件按
+  // invalidRole 分支），缺省是未登录 / 正常角色的返回值。
+  async function renderHome(
+    lang: Lang,
+    homeLoaderData: { invalidRole: boolean } = { invalidRole: false },
+  ) {
     const Stub = createRoutesStub([
       {
         id: "root",
         path: "/",
         Component: Outlet,
-        children: [{ index: true, Component: Home }],
+        children: [{ id: "home", index: true, Component: Home }],
       },
     ]);
     return renderToStaticMarkup(
       <Stub
         initialEntries={["/"]}
-        hydrationData={{ loaderData: { root: { lang, homePath: "/" } } }}
+        hydrationData={{
+          loaderData: { root: { lang, homePath: "/" }, home: homeLoaderData },
+        }}
       />,
     );
   }
@@ -127,6 +135,48 @@ describe("home 渲染", () => {
       new RegExp(`<a[^>]*href="/terms"[^>]*>${t(lang, "legal.link.terms")}</a>`),
     );
   });
+  // 角色无效的已登录账号（AUTH-039，#3740）：loader 返回 invalidRole: true
+  // 时渲染异常说明与退出登录表单，不再显示点了原地打转的「Log in」。
+  it.each([
+    { lang: "en" as Lang },
+    { lang: "zh-CN" as Lang },
+  ])(
+    "$lang：invalidRole 时说明标题唯一、正文与退出登录表单在场，没有 Log in",
+    async ({ lang }) => {
+      const html = await renderHome(lang, { invalidRole: true });
+
+      // 标题按元素断言且唯一（#1101）：h1 就是异常说明，不是介绍页标题。
+      const title = t(lang, "common.home.invalidRole.title");
+      expect(html.match(new RegExp(`<h1[^>]*>${title}</h1>`))?.length).toBe(1);
+      expect(html).toContain(t(lang, "common.home.invalidRole.body"));
+      expect(html).not.toContain(t(lang, "common.home.title"));
+
+      // 退出登录入口：原生 form 整页 POST /logout（/logout 是 resource
+      // route），按钮文案来自字典。
+      expect(html).toMatch(/<form action="\/logout" method="post">/);
+      expect(html).toContain(t(lang, "common.ui.signOut"));
+
+      // 不再有「Log in」：链接和文案都不出现（正常介绍页两个都在，见上面的
+      // 用例，否定断言的目标先在那里确认存在）。链接按元素断言：zh-CN 的
+      // 「退出登录」里含「登录」，按整页文本查会误伤。
+      expect(html).not.toContain('href="/login"');
+      expect(html).not.toMatch(
+        new RegExp(`<a[^>]*>${t(lang, "common.home.login")}</a>`),
+      );
+    },
+  );
+
+  it("invalidRole: false（未登录或正常角色被 redirect 前的兜底）仍渲染介绍与 Log in", async () => {
+    const html = await renderHome("en", { invalidRole: false });
+
+    expect(html).toMatch(
+      new RegExp(`<h1[^>]*>${t("en", "common.home.title")}</h1>`),
+    );
+    expect(html).toMatch(
+      new RegExp(`<a[^>]*href="/login"[^>]*>${t("en", "common.home.login")}</a>`),
+    );
+    expect(html).not.toContain('action="/logout"');
+  });
 });
 
 function loaderArgs(headers: Record<string, string> = {}): Route.LoaderArgs {
@@ -169,13 +219,13 @@ describe("home loader：已登录访问 / 按角色进角色首页（#1524）", 
     expect(response.headers.get("Location")).toBe(home);
   });
 
-  it("未登录：不重定向，返回 null（组件照旧渲染介绍和登录按钮）", async () => {
+  it("未登录：不重定向，返回 invalidRole: false（组件照旧渲染介绍和登录按钮）", async () => {
     await state.repo!.createUser({
       id: "worker-1",
       phone: "+64210000002",
       role: "worker",
     });
 
-    await expect(runLoader()).resolves.toBeNull();
+    await expect(runLoader()).resolves.toEqual({ invalidRole: false });
   });
 });

@@ -9,6 +9,7 @@ import { createRoutesStub } from "react-router";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import type { Lang } from "../i18n";
+import { t } from "../i18n";
 import Login from "./login";
 
 const navigationState = vi.hoisted(() => ({
@@ -359,5 +360,57 @@ describe("/login 渲染：验证码步骤的短信未发出提示（#2418）", (
     expect(html).not.toContain("短信没有发出去");
     expect(html).not.toContain("was not sent");
     expect(html).not.toContain('role="alert"');
+  });
+});
+
+// 角色无效的已登录账号（AUTH-039，#3740）：loader 返回 invalidRole: true
+// 时渲染异常说明与退出登录表单，不渲染手机号 / 验证码表单。手机号输入框
+// 在普通渲染里存在（上面的用例断言过 name="phone"），否定断言不空过。
+describe("/login 渲染：角色无效的已登录账号（AUTH-039）", () => {
+  function renderWithLoaderData(
+    loaderData: { invalidRole: boolean },
+    lang: Lang = "en",
+  ) {
+    const Stub = createRoutesStub([{ id: "login", path: "/login", Component: Login }]);
+    return renderToStaticMarkup(
+      <Stub
+        initialEntries={["/login"]}
+        hydrationData={{
+          loaderData: { login: { lang, redirectTo: "/", ...loaderData } },
+        }}
+      />,
+    );
+  }
+
+  it.each([
+    { lang: "en" as Lang },
+    { lang: "zh-CN" as Lang },
+  ])(
+    "$lang：invalidRole 时说明标题唯一、退出登录表单在场，没有手机号表单",
+    ({ lang }) => {
+      const html = renderWithLoaderData({ invalidRole: true }, lang);
+
+      // 整页唯一的一个 h1 就是异常说明，登录页自己的标题不在了。
+      const title = t(lang, "common.home.invalidRole.title");
+      expect(html.match(new RegExp(`<h1[^>]*>${title}</h1>`))?.length).toBe(1);
+      expect(html.match(/<h1\b/g)?.length).toBe(1);
+      expect(html).toContain(t(lang, "common.home.invalidRole.body"));
+
+      // 出路是退出登录（原生 form 整页 POST /logout）。
+      expect(html).toMatch(/<form action="\/logout" method="post">/);
+      expect(html).toContain(t(lang, "common.ui.signOut"));
+
+      // 手机号 / 验证码表单与去 /login 的入口都不渲染。
+      expect(html).not.toContain('name="phone"');
+      expect(html).not.toContain('name="code"');
+      expect(html).not.toContain('href="/login"');
+    },
+  );
+
+  it("invalidRole: false：照旧渲染手机号表单，没有退出登录表单", () => {
+    const html = renderWithLoaderData({ invalidRole: false });
+
+    expect(html).toContain('name="phone"');
+    expect(html).not.toContain('action="/logout"');
   });
 });

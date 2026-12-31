@@ -176,7 +176,11 @@ import { ensureSeedVerified, pgSeedIdentity } from "./seed-identity";
 import { localDayKey } from "../i18n/datetime";
 import { commitLogin, getCurrentUser } from "../auth/session.server";
 import type { Route as HomeRoute } from "../routes/+types/home";
+import type { Route as LoginRoute } from "../routes/+types/login";
+import type { Route as LogoutRoute } from "../routes/+types/logout";
 import { loader as homeLoader } from "../routes/home";
+import { loader as loginLoader } from "../routes/login";
+import { action as logoutAction } from "../routes/logout";
 import type { Route as CategoriesRoute } from "../routes/+types/operator.categories";
 import type { Route as CategoryRoute } from "../routes/+types/operator.categories.$categoryId";
 import type { Route as CategoryNewRoute } from "../routes/+types/operator.categories.new";
@@ -19192,11 +19196,13 @@ describePg("Payout 路由门禁：权限列空值 / 脏值按最小权限 403", 
   );
 });
 
-// #1524：首页 loader 遇到脏角色值（users.role 是没有 CHECK 的 text 列）
-// 时返回 null、留在介绍页，不重定向（否则角色首页再把人赶回 / 会成环）。
-// 路由测试用内存 fake 造不出脏行，只能在真库上造；按 #129 守卫放在本文件
-//（原先写在 app/routes/home.test.tsx，和本文件并行时会被互相 TRUNCATE）。
-describePg("home loader：角色值是脏值时不重定向（#1524）", () => {
+// #1524、AUTH-039（#3740）：首页 / 登录页 loader 遇到脏角色值（users.role
+// 是没有 CHECK 的 text 列）时不重定向——/ 渲染异常说明与退出登录入口、
+// /login 不论带不带 redirectTo 都渲染同一组说明（跳去角色首页会被
+// requireRole 403、跳回 / 又只是介绍页原地打转）。路由测试用内存 fake
+// 造不出脏行，只能在真库上造；按 #129 守卫放在本文件（原先写在
+// app/routes/home.test.tsx，和本文件并行时会被互相 TRUNCATE）。
+describePg("home / login loader：角色值是脏值时不重定向（#1524、AUTH-039）", () => {
   let pool: Pool;
 
   // 列上没有 CHECK、但不在 UserRole 里的取值；每个用例一个新号码（phone 唯一）。
@@ -19256,7 +19262,7 @@ describePg("home loader：角色值是脏值时不重定向（#1524）", () => {
   });
 
   it.each(dirtyUsers)(
-    "users.role 是$label（$role）：会话认得这个用户，但不重定向，返回 null",
+    "users.role 是$label（$role）：home loader 不重定向，返回 invalidRole: true",
     async ({ id, phone, role }) => {
       await insertUser(id, phone, role);
       const cookie = await commitLogin(new Request("http://x/"), id);
@@ -19267,9 +19273,102 @@ describePg("home loader：角色值是脏值时不重定向（#1524）", () => {
       expect(user?.id).toBe(id);
       expect(user?.role).toBe(role);
 
-      await expect(runHomeLoader(cookie)).resolves.toBeNull();
+      await expect(runHomeLoader(cookie)).resolves.toEqual({
+        invalidRole: true,
+      });
     },
   );
+
+  /** 跑登录页 loader 并接住抛出的 Response（重定向）；没抛时返回返回值。 */
+  async function runLoginLoader(
+    cookie?: string,
+    redirectTo?: string,
+  ): Promise<unknown> {
+    const url = redirectTo === undefined
+      ? "http://x/login"
+      : `http://x/login?redirectTo=${encodeURIComponent(redirectTo)}`;
+    try {
+      return await loginLoader({
+        request: new Request(url, {
+          headers: cookie === undefined ? {} : { Cookie: cookie },
+        }),
+        params: {},
+        context: {},
+      } as LoginRoute.LoaderArgs);
+    } catch (error) {
+      return error;
+    }
+  }
+
+  it("对照：合法角色访问 /login 仍 302 到角色首页", async () => {
+    await insertUser("home-pg-worker-login", "+64219915244", "worker");
+    const cookie = await commitLogin(
+      new Request("http://x/login"),
+      "home-pg-worker-login",
+    );
+
+    const caught = await runLoginLoader(cookie);
+
+    expect(caught).toBeInstanceOf(Response);
+    const response = caught as Response;
+    expect(response.status).toBe(302);
+    expect(response.headers.get("Location")).toBe("/worker/jobs");
+  });
+
+  it.each(dirtyUsers)(
+    "users.role 是$label（$role）：/login 不论带不带 redirectTo 都不跳转，返回 invalidRole: true",
+    async ({ id, phone, role }) => {
+      await insertUser(id, phone, role);
+      const cookie = await commitLogin(new Request("http://x/login"), id);
+
+      // 不带 redirectTo：返回说明数据而不是 302（静默跳回 / 是本票要消灭的
+      // 原地打转）。
+      const plain = await runLoginLoader(cookie);
+      expect(plain).not.toBeInstanceOf(Response);
+      expect(plain).toMatchObject({ invalidRole: true, redirectTo: "/" });
+
+      // 带 redirectTo（站内目标）：同样不跳。跳去 /worker/jobs 会被
+      // requireRole 403，同样是静默把人赶走。
+      const targeted = await runLoginLoader(cookie, "/worker/jobs");
+      expect(targeted).not.toBeInstanceOf(Response);
+      expect(targeted).toMatchObject({
+        invalidRole: true,
+        redirectTo: "/worker/jobs",
+      });
+    },
+  );
+
+  it("脏角色会话 POST /logout：302 回 /、Set-Cookie 清会话，之后是未登录结果", async () => {
+    await insertUser("home-dirty-logout", "+64219915245", "admin");
+    const cookie = await commitLogin(new Request("http://x/"), "home-dirty-logout");
+
+    // 退出前是脏角色的 invalidRole 页面。
+    await expect(runHomeLoader(cookie)).resolves.toEqual({ invalidRole: true });
+
+    const response = (await logoutAction({
+      request: new Request("http://x/logout", {
+        method: "POST",
+        headers: { Origin: "http://x", Cookie: cookie },
+      }),
+      params: {},
+      context: {},
+    } as LogoutRoute.ActionArgs)) as Response;
+
+    expect(response.status).toBe(302);
+    expect(response.headers.get("Location")).toBe("/");
+    const cleared = response.headers.get("Set-Cookie")!;
+    expect(cleared).toContain("labors_session=");
+    // 清掉后的 cookie 认不出用户（写法同 app/routes/login.test.ts 的
+    // /logout action 用例）。
+    await expect(
+      getCurrentUser(new Request("http://x/", { headers: { Cookie: cleared } })),
+    ).resolves.toBeUndefined();
+
+    // 退出后再访问 home loader：不带 cookie 一样的未登录结果。
+    await expect(runHomeLoader(cleared)).resolves.toEqual({
+      invalidRole: false,
+    });
+  });
 });
 
 describePg("checkDatabase 启动连库检查（#788，PG 专属）", () => {

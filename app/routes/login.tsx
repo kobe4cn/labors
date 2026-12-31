@@ -3,14 +3,15 @@
 // 30 天 cookie 会话（app/auth/session.server）并跳 redirectTo 指向的
 // 站内页面（#75：目标全程随查询参数 / 表单隐藏域携带，过 safeRedirectTo，
 // 外站一律回落 /）。目标是缺省的 / 时改落角色首页（#1480 拆 1、#1524）：
-// 已登录再打开 /login 也直接去角色首页。界面语言读 lang cookie（#76 的
-// 机制；登录页只有未登录用户看得到，不走 users.lang）。
+// 已登录再打开 /login 也直接去角色首页；角色值是白名单外脏值的账号例外，
+// 不跳转、渲染异常说明与退出登录（AUTH-039）。界面语言读 lang cookie
+// （#76 的机制；登录页只有未登录用户看得到，不走 users.lang）。
 import { Form, Link, data, redirect, useActionData, useLoaderData, useNavigation } from "react-router";
 import type { Route } from "./+types/login";
 
 import type { OtpService } from "../auth/otp-service";
 import { getOtpService } from "../auth/otp.server";
-import { loginRedirectTo } from "../auth/role-home";
+import { loginRedirectTo, roleHomePath } from "../auth/role-home";
 import {
   commitLogin,
   getCurrentUser,
@@ -27,6 +28,7 @@ import { SmsSendError } from "../sms/aws-sms-sender";
 import { Alert } from "../ui/alert";
 import { Button } from "../ui/button";
 import { Card } from "../ui/card";
+import { InvalidRoleNotice } from "../ui/invalid-role-notice";
 import { Field, Input } from "../ui/field";
 import { PublicFooter } from "../ui/public-footer";
 
@@ -81,13 +83,27 @@ export async function loader({ request }: Route.LoaderArgs) {
   const url = new URL(request.url);
   const redirectTo = safeRedirectTo(url.searchParams.get("redirectTo"));
   // 已登录就不再看登录页，直接回目标页；没带目标（或被收口成 /）时是角色首页。
+  // 例外（AUTH-039，#3740）：角色值是白名单外的脏值（roleHomePath 回 /）时
+  // 不论带不带 redirectTo 都不跳转——跳去角色首页会被 requireRole 403、跳回
+  // / 又只是介绍页，都是静默把人赶走；改渲染异常说明与退出登录入口。
   const user = await getCurrentUser(request);
   if (user) {
+    if (roleHomePath(user.role) === "/") {
+      return {
+        lang: await getLang(request, { user }),
+        redirectTo,
+        invalidRole: true,
+      };
+    }
     throw redirect(loginRedirectTo(redirectTo, user.role));
   }
   // 未登录：界面语言读 lang cookie；上面已查明未登录，传 undefined 免得
   // getLang 再读一次会话。
-  return { lang: await getLang(request, { user: undefined }), redirectTo };
+  return {
+    lang: await getLang(request, { user: undefined }),
+    redirectTo,
+    invalidRole: false,
+  };
 }
 
 export async function action({ request }: Route.ActionArgs) {
@@ -386,7 +402,8 @@ function renderStep(
 }
 
 export default function Login() {
-  const { lang, redirectTo: loaderRedirectTo } = useLoaderData<typeof loader>();
+  const { lang, redirectTo: loaderRedirectTo, invalidRole } =
+    useLoaderData<typeof loader>();
   const rawActionData = useActionData<typeof action>();
   // 只认对象类型的 actionData：action return 裸 403 Response 时空 body 被
   // 解析成 ""（#226），null 等退化值同样不读字段，按没有 actionData 处理，
@@ -402,13 +419,23 @@ export default function Login() {
     <>
       <main className="container mx-auto px-4 py-16">
         <Card className="mx-auto w-full max-w-sm">
-          <div className="flex flex-col gap-2 pb-6 text-center">
-            <h1 className="text-2xl font-semibold">{t(lang, "auth.login.title")}</h1>
-            <p className="text-sm text-muted-foreground">
-              {t(lang, "auth.login.description")}
-            </p>
-          </div>
-          {renderStep(step, actionData, lang, redirectTo)}
+          {/* 角色无效的已登录账号（AUTH-039）：异常说明与退出登录入口，不
+              渲染手机号 / 验证码表单（发了验证码也进不去任何角色首页）。 */}
+          {invalidRole ? (
+            <div className="flex justify-center py-6">
+              <InvalidRoleNotice lang={lang} />
+            </div>
+          ) : (
+            <>
+              <div className="flex flex-col gap-2 pb-6 text-center">
+                <h1 className="text-2xl font-semibold">{t(lang, "auth.login.title")}</h1>
+                <p className="text-sm text-muted-foreground">
+                  {t(lang, "auth.login.description")}
+                </p>
+              </div>
+              {renderStep(step, actionData, lang, redirectTo)}
+            </>
+          )}
         </Card>
       </main>
       <PublicFooter lang={lang} />

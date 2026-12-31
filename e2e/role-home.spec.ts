@@ -1,12 +1,13 @@
 // 首页按角色进入的 e2e（#1524，#1480 拆 1）：登录不带目标（redirectTo 是 /）
 // 落到角色首页，已登录访问 / 也去角色首页；未登录访问 / 还是介绍页；角色值
-// 是白名单外的脏值（users.role 是没有 CHECK 的 text 列）时 / 照常 200，
-// 和 /login 之间不成重定向死循环。
+// 是白名单外的脏值（users.role 是没有 CHECK 的 text 列）时 / 与 /login 都
+// 渲染异常说明与退出登录（AUTH-039，#3740），不再显示点了原地打转的
+// 「Log in」，退出后回到未登录的介绍页。
 //
 // 账号在 spec 里现建：发码有 60 秒限频，一场 e2e 每个号码只能登录一次，
 // 种子的 5 个号码和 +6421000009x 里 94–99 都被别的 spec 占了，这里用
 // 没人用的 91–93。
-import { expect, test } from "@playwright/test";
+import { expect, test, type Browser, type Page } from "@playwright/test";
 
 import { pool, repo } from "./support/db";
 import { login } from "./support/login";
@@ -58,8 +59,28 @@ test("未登录访问 /：200 介绍页，登录链接去 /login", async ({ page
   );
 });
 
-test("角色值是白名单外的脏值：登录落回 /，/ 是 200 介绍页，和 /login 不成重定向死循环", async ({
+// iPhone 15（393×852@3，#3740 验收标准 3 的截图机型）：新开 context、沿用
+// 当前登录态，截 / 的视口图并断言出图尺寸 = 视口 × DPR（写法同
+// worker-ban.spec.ts 的 iphoneShot）。
+async function iphone15Shot(browser: Browser, page: Page, path: string) {
+  const context = await browser.newContext({
+    viewport: { width: 393, height: 852 },
+    deviceScaleFactor: 3,
+    storageState: await page.context().storageState(),
+  });
+  try {
+    const shotPage = await context.newPage();
+    await shotPage.goto("/");
+    const png = await shotPage.screenshot({ path });
+    expect([png.readUInt32BE(16), png.readUInt32BE(20)]).toEqual([1179, 2556]);
+  } finally {
+    await context.close();
+  }
+}
+
+test("角色值是白名单外的脏值：/ 与 /login 显示异常说明与退出登录，退出后回到介绍页（AUTH-039）", async ({
   page,
+  browser,
 }) => {
   // 脏值只能用 SQL 直写：repo.createUser 的类型只收 UserRole。
   await pool.query(
@@ -67,26 +88,46 @@ test("角色值是白名单外的脏值：登录落回 /，/ 是 200 介绍页�
     ["e2e-dirty-role", DIRTY_ROLE_PHONE, "supervisor"],
   );
   try {
-    // 登录成功但没有目标：这个角色没有首页，落回 /（第四个参数覆盖默认的
-    // 角色首页断言）。
+    // 登录成功但没有目标：这个角色没有首页，落在 / 的异常说明页（第四个
+    // 参数覆盖默认的落点断言）。
     await login(page, DIRTY_ROLE_PHONE, "/", "/");
+    await expect(page).toHaveURL("/");
 
-    const home = await page.goto("/");
-    expect(home?.status()).toBe(200);
+    // / 不再是介绍页：异常说明标题与退出登录按钮在场，没有去 /login 的
+    // 链接（之前是「Log in」点了 302 又回 /，原地打转）。
+    await expect(
+      page.getByRole("heading", { level: 1, name: "Account issue" }),
+    ).toBeVisible();
+    const signOut = page.getByRole("button", { name: "Sign out" });
+    await expect(signOut).toBeVisible();
+    await expect(page.getByRole("link", { name: "Log in" })).toHaveCount(0);
+
+    // /login 不再静默跳回（还是旧跳转的话这一步会 ERR_TOO_MANY_REDIRECTS）：
+    // URL 停在 /login，同样的说明与退出登录，没有手机号输入框。
+    await page.goto("/login");
+    await expect(page).toHaveURL("/login");
+    await expect(
+      page.getByRole("heading", { level: 1, name: "Account issue" }),
+    ).toBeVisible();
+    await expect(page.getByRole("button", { name: "Sign out" })).toBeVisible();
+    await expect(page.getByRole("textbox")).toHaveCount(0);
+
+    // 验收标准 3：iPhone 15 下角色脏值账号登录后的 / 截一张图。
+    await page.goto("/");
+    await expect(
+      page.getByRole("heading", { level: 1, name: "Account issue" }),
+    ).toBeVisible();
+    await iphone15Shot(browser, page, "test-results/role-home/invalid-role-iphone15.png");
+
+    // 点退出登录：会话清除，回到未登录的介绍页（Welcome to Worko + Log in）。
+    await signOut.click();
+    await expect(page).toHaveURL("/");
     await expect(page.getByRole("heading", { level: 1 })).toHaveText(
       "Welcome to Worko",
     );
     await expect(page.getByRole("link", { name: "Log in" })).toHaveAttribute(
       "href",
       "/login",
-    );
-
-    // 已登录（脏角色）再打开 /login（不带 redirectTo）：回 / 的介绍页。
-    // 成了环的话这一步会以 ERR_TOO_MANY_REDIRECTS 失败。
-    await page.goto("/login");
-    await expect(page).toHaveURL("/");
-    await expect(page.getByRole("heading", { level: 1 })).toHaveText(
-      "Welcome to Worko",
     );
   } finally {
     await pool.query(`DELETE FROM users WHERE id = $1`, ["e2e-dirty-role"]);
