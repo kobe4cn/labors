@@ -14,6 +14,7 @@ import { planPayout } from "./payout-summary";
 import {
   coveredPayableEntryIds,
   draftPayoutBatch,
+  payableIncomeEntryCounts,
   splitPayoutPlan,
   uncoveredPayableEntryIds,
 } from "./payout-batch";
@@ -25,8 +26,9 @@ function entry(
   to: string,
   amount: number,
   id: string,
+  memo = "test",
 ): LedgerEntry {
-  return { id, at: NOW, from, to, amount, memo: "test" };
+  return { id, at: NOW, from, to, amount, memo };
 }
 
 /** 完整账号的账户（listWorkerBankAccountsForPayout 的返回形状，#1462）。 */
@@ -154,6 +156,67 @@ describe("uncoveredPayableEntryIds：每位 Worker 本批将覆盖的 PAYABLE �
     expect(ids.get("w1")).toEqual(["e-w1-job"]);
     expect(ids.get("w3")).toEqual([]);
     expect(ids.has("w2")).toBe(false);
+  });
+});
+
+describe("payableIncomeEntryCounts：确认弹窗笔数只计收入分录，冲回不计（POUT-006）", () => {
+  it("一笔 120 收入 + 上一批转账失败冲回（from PAYOUT_PENDING:<w>），笔数为 1", () => {
+    // 冲回是这个 Worker 已有的钱退回 PAYABLE（#1311），不是新收入：
+    // 不计的话，一笔 120、失败一次后笔数会虚成 2。
+    const ledger = [
+      entry("SECURED:job-1", "PAYABLE:w1", 120, "e-w1-job"),
+      entry("PAYOUT_PENDING:w1", "PAYABLE:w1", 120, "e-w1-reverse", "Payout failed"),
+    ];
+
+    const counts = payableIncomeEntryCounts(["w1"], ledger, []);
+
+    expect(counts.get("w1")).toBe(1);
+  });
+
+  it("Recovery 冲回（from RECOVERY:<w>）同样不计", () => {
+    const ledger = [
+      entry("SECURED:job-1", "PAYABLE:w1", 120, "e-w1-job"),
+      entry("RECOVERY:w1", "PAYABLE:w1", 40, "e-w1-recovery-reverse", "Recovery reversal"),
+    ];
+
+    const counts = payableIncomeEntryCounts(["w1"], ledger, []);
+
+    expect(counts.get("w1")).toBe(1);
+  });
+
+  it("没有冲回的普通场景笔数不变：Job 收入与 Bonus 各计一笔", () => {
+    const ledger = [
+      ...LEDGER,
+      entry("BONUS", "PAYABLE:w1", 2_550, "e-w1-bonus"),
+    ];
+
+    const counts = payableIncomeEntryCounts(["w1", "w2"], ledger, []);
+
+    expect(counts.get("w1")).toBe(2);
+    expect(counts.get("w2")).toBe(1);
+  });
+
+  it("pending / paid 行覆盖的收入条目不计、failed 行的条目照旧计入（覆盖口径与建批一致）", () => {
+    const ledger = [
+      entry("SECURED:job-1", "PAYABLE:w1", 120, "e-w1-job"),
+      entry("SECURED:job-2", "PAYABLE:w2", 3_000, "e-w2-job"),
+    ];
+
+    const counts = payableIncomeEntryCounts(["w1", "w2"], ledger, [
+      batchLine("w2", "paid", ["e-w2-job"]),
+      batchLine("w1", "failed", ["e-w1-job"]),
+    ]);
+
+    expect(counts.get("w1")).toBe(1);
+    expect(counts.get("w2")).toBe(0);
+  });
+
+  it("名单内没有应付条目的 Worker 计 0；名单外的 Worker 不收", () => {
+    const counts = payableIncomeEntryCounts(["w1", "w3"], LEDGER, []);
+
+    expect(counts.get("w1")).toBe(1);
+    expect(counts.get("w3")).toBe(0);
+    expect(counts.has("w2")).toBe(false);
   });
 });
 

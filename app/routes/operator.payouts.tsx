@@ -78,7 +78,8 @@ type PayoutRowLine = {
 
 /** 确认弹窗明细表的一行（#3329）：名字在服务端拼好（不下发手机号或
  *  银行账号），金额仍是 cents，由组件的 Money 加 NZ$ 前缀。笔数是本批
- *  将覆盖的 PAYABLE 入账条数（previewPayout 的快照，建批时锁内重算）。 */
+ *  将覆盖的收入分录数（POUT-006：转账失败冲回与 Recovery 冲回不计，
+ *  previewPayout 的快照，建批时锁内重算）。 */
 type PayoutConfirmLine = {
   workerId: string;
   workerName: string;
@@ -206,8 +207,9 @@ export async function loader({ request }: Route.LoaderArgs) {
     // 只下发表意不透明的字符串。
     previewFingerprint: preview.fingerprint,
     // 确认弹窗的工人明细（#3329）：本批每位工人的显示名、笔数（本批将
-    // 覆盖的 PAYABLE 入账条数）与实付金额。预览不进 exclusive("payout")
-    // 锁，笔数只是提交那一刻的快照，以建批时锁内重算的为准。
+    // 覆盖的收入分录数，POUT-006：转账失败冲回与 Recovery 冲回不计）与
+    // 实付金额。预览不进 exclusive("payout")锁，笔数只是提交那一刻的
+    // 快照，以建批时锁内重算的为准。
     previewLines: preview.lines.map((line) => ({
       workerId: line.workerId,
       workerName: displayNameFor(line.workerId),

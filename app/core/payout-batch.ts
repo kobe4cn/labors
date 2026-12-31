@@ -17,6 +17,8 @@ import type {
 import type { PayoutPlan, PayoutPlanLine } from "./payout-summary";
 
 const PAYABLE_PREFIX = "PAYABLE:";
+const PAYOUT_PENDING_PREFIX = "PAYOUT_PENDING:";
+const RECOVERY_PREFIX = "RECOVERY:";
 
 /** 打款计划按银行账户拆开的结果（也是 previewPayout 的返回形状）。 */
 export interface PayoutPlanSplit {
@@ -70,12 +72,23 @@ export function coveredPayableEntryIds(
 }
 
 /**
+ * 冲回分录：钱退回 PAYABLE——转账失败从 `PAYOUT_PENDING:<w>` 退回
+ * （memo "Payout failed"），Recovery 冲回从 `RECOVERY:<w>` 退回
+ *（memo "Recovery reversal"，#1311）。按 from 前缀识别，不按 memo。
+ */
+function isPayoutReversalEntry(entry: LedgerEntry): boolean {
+  return (
+    entry.from.startsWith(PAYOUT_PENDING_PREFIX) ||
+    entry.from.startsWith(RECOVERY_PREFIX)
+  );
+}
+
+/**
  * 按 Worker 列出「本批将覆盖的 PAYABLE 入账条目 id」（#3329）：该 Worker
  * 所有 `to === "PAYABLE:<w>"` 的条目，去掉已在 pending / paid 行里的
- * （账本顺序）。draftPayoutBatch 建批行与 previewPayout 的每人「笔数」
- * 共用这一个函数，确认弹窗的笔数与批次行的 payableEntryIds.length
- * 必然同口径。workerIds 里的每个人都有一条目（可能为空数组）；名单外
- * 的 Worker 的条目不收。常数次遍历，不对每个 Worker 各扫一遍账本。
+ * （账本顺序）。draftPayoutBatch 建批行用这一个函数，冲回分录也随下一批
+ * 重新覆盖（#1311）。workerIds 里的每个人都有一条目（可能为空数组）；
+ * 名单外的 Worker 的条目不收。常数次遍历，不对每个 Worker 各扫一遍账本。
  */
 export function uncoveredPayableEntryIds(
   workerIds: readonly string[],
@@ -99,9 +112,46 @@ export function uncoveredPayableEntryIds(
   return idsByWorker;
 }
 
+/**
+ * 按 Worker 数「确认弹窗笔数」（#3329，POUT-006）：uncoveredPayableEntryIds
+ * 的结果里去掉冲回分录后计数——冲回只是这个 Worker 已有的钱退回 PAYABLE
+ *（#1311），不是新收入；不计的话一笔 120、失败一次后笔数会虚成 2。
+ * 建批行的 payableEntryIds 仍按 uncoveredPayableEntryIds（冲回要随下一批
+ * 重新覆盖），笔数与它不再同口径。workerIds 里的每个 Worker 都有一个计数
+ *（可能为 0）；名单外的 Worker 不收。常数次遍历，不对每个 Worker 各扫
+ * 一遍账本。
+ */
+export function payableIncomeEntryCounts(
+  workerIds: readonly string[],
+  ledgerEntries: readonly LedgerEntry[],
+  existingLines: readonly PayoutBatchLine[],
+): Map<string, number> {
+  const covered = coveredPayableEntryIds(existingLines);
+  const counts = new Map<string, number>();
+  for (const workerId of workerIds) {
+    counts.set(workerId, 0);
+  }
+  for (const entry of ledgerEntries) {
+    if (
+      !entry.to.startsWith(PAYABLE_PREFIX) ||
+      covered.has(entry.id) ||
+      isPayoutReversalEntry(entry)
+    ) {
+      continue;
+    }
+    const workerId = entry.to.slice(PAYABLE_PREFIX.length);
+    const count = counts.get(workerId);
+    if (count !== undefined) {
+      counts.set(workerId, count + 1);
+    }
+  }
+  return counts;
+}
+
 /** 打款预览的一行（#3329）：计划行另带「笔数」，给确认弹窗的工人明细表。 */
 export type PayoutPreviewLine = PayoutPlanLine & {
-  /** 本批将覆盖的 PAYABLE 入账条数（含 Bonus、返修费等所有入账条目）。 */
+  /** 确认弹窗的「笔数」（POUT-006）：本批将覆盖的收入分录数（Job 收入、
+   *  Bonus 等；转账失败冲回与 Recovery 冲回不计）。 */
   entryCount: number;
 };
 
