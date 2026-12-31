@@ -280,6 +280,38 @@ class GetReliabilitiesCountingRepo extends InMemoryRepository {
 }
 
 /**
+ * 给指定方法包一层记录「同时在跑调用数」的代理（#3621）：进入 +1、让出
+ * 一轮宏任务（setTimeout 0）保证并发真实发生、调通原方法、结束 -1，
+ * state 上记峰值。多个被跟踪的方法共用同一个 state——逐人查询链路上
+ * Dispute 败诉与 Recovery 事件先后各跑一次，合起来才算一个请求的
+ * 在跑查询数。仓库里没有现成 helper，测试文件内自用不外抽。
+ */
+function concurrencyTrackingProxy<T extends object>(
+  target: T,
+  trackedMethods: readonly string[],
+  state: { current: number; peak: number },
+): T {
+  return new Proxy(target, {
+    get(object, property, receiver) {
+      const value = Reflect.get(object, property, receiver) as unknown;
+      if (typeof value !== "function" || !trackedMethods.includes(String(property))) {
+        return value;
+      }
+      return async (...args: unknown[]) => {
+        state.current += 1;
+        state.peak = Math.max(state.peak, state.current);
+        try {
+          await new Promise((resolve) => setTimeout(resolve, 0));
+          return await (value as (...a: unknown[]) => unknown).apply(object, args);
+        } finally {
+          state.current -= 1;
+        }
+      };
+    },
+  });
+}
+
+/**
  * 数 listLedgerEntries() 调用次数、记 listLedgerEntriesForJob 参数的
  * 仓库（#3576）：只看一张单的 Core 规则（取消、改价、免责退出、放弃）
  * 改按单读账本之后，对整表读的调用必须是 0 次、按单读收到的 jobId 恰好
@@ -9468,6 +9500,147 @@ describe("getReliabilities（#2818 Bonus 候选名单的批量读取）", () => 
     ]);
     expect(batch.get("w2")?.score).toBe(100);
     expect(batch.get("w2")?.factors).toEqual([]);
+  });
+
+  // #3621（STR-031：奖金候选页并发 60 次 2 次 500）：逐人剩余的查询也
+  // 批掉——放弃分档要的 Job 整批 getJobsByIds 一次读出（getJob 0 次，
+  // 与放弃记录条数无关）、No-show 撤销集合对全部工人一次批量查（1 次）；
+  // 剩下的逐人查询（Dispute 败诉、Recovery 事件）分批并发、同时在跑的
+  // 不超过 4 个——否则并发请求会同时占满连接池（默认 max 10、取连接
+  // 超时 5000ms）抛 DrizzleQueryError。去掉批量或分批、改成全量并发或
+  // 串行，下面的计数与峰值断言都会变红。
+  it("放弃分档的 Job 整批一次读出（getJob 0 次）、撤销集合一次批量查、逐人查询并发峰值 4；结果与逐个 getReliability 相同（#3621）", async () => {
+    const repoCalls = countingProxy(new InMemoryRepository());
+    // 峰值状态先记录逐人 getReliability 的对照读数，重置后再跑批量。
+    const concurrency = { current: 0, peak: 0 };
+    const disputesCalls = countingProxy(
+      concurrencyTrackingProxy(
+        {
+          get: async () => undefined,
+          listReworkExpiring: async () => [],
+          lossEventsForWorker: async () => [],
+          overturnedNoShowAssignmentIds: async () => new Set<string>(),
+        },
+        ["lossEventsForWorker", "overturnedNoShowAssignmentIds"],
+        concurrency,
+      ),
+    );
+    const recoveriesCalls = countingProxy(
+      concurrencyTrackingProxy(
+        { recoveryEventsForWorker: async () => [] },
+        ["recoveryEventsForWorker"],
+        concurrency,
+      ),
+    );
+    const { marketplace, repo, clock } = await setup({
+      repo: repoCalls.proxy,
+      disputes: disputesCalls.proxy,
+      recoveries: recoveriesCalls.proxy,
+    });
+    // 10 个工人：w1 两次放弃（两个 Job，afterStart 档）、w2 一次放弃、
+    // w4 / w5 各一条 No-show 行、w3 与 w6-w10 无任何行。第一批 4 人
+    // （w1-w4）里既有放弃记录也有 No-show 行。
+    const abandonWindows = [
+      "2026-12-09T09:00:00.000Z",
+      "2026-12-11T09:00:00.000Z",
+    ];
+    for (const start of abandonWindows) {
+      const job = await marketplace.publishJob({
+        ...publishInput("r1"),
+        timeWindow: {
+          start: new Date(start),
+          end: new Date(new Date(start).getTime() + 3 * 3600_000),
+        },
+      });
+      const w1Assignment = await marketplace.grab("w1", job.id);
+      clock.set(new Date(new Date(start).getTime() + 30 * 60_000));
+      await marketplace.abandon("w1", w1Assignment.id);
+    }
+    const w2Start = "2026-12-13T09:00:00.000Z";
+    const w2Job = await marketplace.publishJob({
+      ...publishInput("r1"),
+      timeWindow: {
+        start: new Date(w2Start),
+        end: new Date("2026-12-13T12:00:00.000Z"),
+      },
+    });
+    const w2Assignment = await marketplace.grab("w2", w2Job.id);
+    clock.set(new Date(new Date(w2Start).getTime() + 30 * 60_000));
+    await marketplace.abandon("w2", w2Assignment.id);
+    const noShowJobW4 = await marketplace.publishJob({
+      ...publishInput("r1"),
+      timeWindow: {
+        start: new Date("2026-12-15T09:00:00.000Z"),
+        end: new Date("2026-12-15T12:00:00.000Z"),
+      },
+    });
+    const w4Row = await marketplace.grab("w4", noShowJobW4.id);
+    await seedNoShowRow(marketplace, repo, w4Row, NOW);
+    const noShowJobW5 = await marketplace.publishJob({
+      ...publishInput("r1"),
+      timeWindow: {
+        start: new Date("2026-12-17T09:00:00.000Z"),
+        end: new Date("2026-12-17T12:00:00.000Z"),
+      },
+    });
+    const w5Row = await marketplace.grab("w5", noShowJobW5.id);
+    await seedNoShowRow(marketplace, repo, w5Row, NOW);
+
+    const ids = [
+      "w1",
+      "w2",
+      "w3",
+      "w4",
+      "w5",
+      "w6",
+      "w7",
+      "w8",
+      "w9",
+      "w10",
+    ];
+    const single = new Map(
+      await Promise.all(
+        ids.map(async (workerId) => {
+          return [workerId, await marketplace.getReliability(workerId)] as const;
+        }),
+      ),
+    );
+
+    repoCalls.reset();
+    disputesCalls.reset();
+    recoveriesCalls.reset();
+    concurrency.current = 0;
+    concurrency.peak = 0;
+
+    const batch = await marketplace.getReliabilities(ids);
+
+    // 三类查询各恰好 1 次（或 0 次）：与放弃记录条数、工人数都无关。
+    expect(repoCalls.calls.listAssignments).toBeUndefined();
+    expect(repoCalls.calls.listAssignmentsForWorkers).toBe(1);
+    expect(repoCalls.calls.getJob).toBeUndefined();
+    expect(repoCalls.calls.getJobsByIds).toBe(1);
+    expect(disputesCalls.calls.overturnedNoShowAssignmentIds).toBe(1);
+    // 逐人查询同时在跑的不超过 4（分批并发）：峰值恰好 4 证明批内
+    // 10 人仍并行，改成串行会掉回 1。
+    expect(concurrency.peak).toBeLessThanOrEqual(4);
+    expect(concurrency.peak).toBe(4);
+    // 批量结果与逐个 getReliability 完全一致（含 No-show 与放弃档位）。
+    for (const workerId of ids) {
+      expect(batch.get(workerId)).toEqual(single.get(workerId));
+    }
+    // 前置：数据确实被读到——w1 两次放弃、w4 一条 No-show、w6 无事件。
+    // 防止用例在两边都空过时假通过。
+    expect(batch.get("w1")?.factors).toHaveLength(2);
+    expect(batch.get("w4")?.factors).toEqual([
+      {
+        kind: "noShow",
+        at: NOW,
+        deduction: RELIABILITY_CONFIG.deductions.noShow,
+        assignmentId: w4Row.id,
+      },
+    ]);
+    expect(batch.get("w6")?.score).toBe(100);
+    expect(batch.get("w6")?.factors).toEqual([]);
   });
 });
 

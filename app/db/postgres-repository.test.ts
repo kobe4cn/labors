@@ -23224,7 +23224,9 @@ describePg("loadBonusCandidates（#2818 Bonus 候选名单，PG）", () => {
 
     // 查库次数固定（验收标准 3）：窄读各一次；Assignment 共 2 次（名单
     // 加载走按月的窄查询 1 次——#3545 不再整表读——+ 批量 Reliability
-    // 内部改走的按工人批量读 1 次，#3544，不按人数重读）。整表读
+    // 内部改走的按工人批量读 1 次，#3544，不按人数重读）。getJobsByIds
+    // 共 2 次：候选范围的 Job 1 次（#3620）+ 批量 Reliability 里放弃
+    // 分档要的 Job 整批 1 次（#3621，次数与放弃记录条数无关）。整表读
     //（listAssignments / listJobs / listLedgerEntries / disputesListAll）
     // 留在计数里、断言 0 次（#3545、#3620 去掉）。
     expect(calls).toEqual({
@@ -23233,7 +23235,7 @@ describePg("loadBonusCandidates（#2818 Bonus 候选名单，PG）", () => {
       listAssignmentsForWorkers: 1,
       listJobs: 0,
       listLedgerEntries: 0,
-      getJobsByIds: 1,
+      getJobsByIds: 2,
       listLedgerEntriesForJobs: 1,
       listLedgerEntriesForAccounts: 1,
       listWorkersWithBan: 1,

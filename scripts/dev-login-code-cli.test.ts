@@ -95,7 +95,7 @@ describe("dev-login-code-cli：参数和手机号不合法", { timeout: 35_000 }
 });
 
 describe("dev-login-code-cli：数据库不可用", { timeout: 35_000 }, () => {
-  it("DATABASE_URL 为空串：退出码 1，stderr 第一行是「发码失败」加原因（后面是堆栈），不含手机号", () => {
+  it("DATABASE_URL 为空串：退出码 1，stderr 是「发码失败」加原因的一行，不含手机号", () => {
     const run = runCli([WORKER_PHONE], { DATABASE_URL: "" });
 
     expect(run.status).toBe(1);
