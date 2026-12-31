@@ -1547,8 +1547,8 @@ export function warrantyClaimStoreContract(
       expect(repairs[1]!.status).toBe("assigned");
     });
 
-    it("listRepairsByClaims（#3668）：只返回所传 Claim 的返修单，两张都传时按 assignedAt 升序合并", async () => {
-      const seed = async (assignmentId: string) => {
+    it("listRepairsByClaims（#3668）：只返回所传 Claim 的返修单，多张都传时按 assignedAt 升序合并（不按写入顺序），同刻按写入顺序", async () => {
+      const seed = async (assignmentId: string, assignedAt: Date) => {
         const claim = await store.insert(newClaim(assignmentId));
         await store.transition(claim.id, ["open"], {
           status: "refused",
@@ -1558,26 +1558,33 @@ export function warrantyClaimStoreContract(
           claim.id,
           ["refused", "timedOut"],
           { status: "reassigned" },
-          newRepair(claim.id, `job-${assignmentId}`, 1_000),
+          { ...newRepair(claim.id, `job-${assignmentId}`, 1_000), assignedAt },
           { jobId: `job-${assignmentId}`, limit: 10_000 },
         );
         return claim;
       };
-      const one = await seed("assignment-1");
-      const two = await seed("assignment-2");
+      // 写入顺序 one → two → three，但 one 的 assignedAt 最晚；
+      // two 与 three 同刻，按写入顺序 two 在前（锁住同刻次序 seq）。
+      const one = await seed("assignment-1", REASSIGNED_AT);
+      const two = await seed("assignment-2", ASSIGNED_AT);
+      const three = await seed("assignment-3", ASSIGNED_AT);
       const repairOne = await store.getRepairByClaim(one.id);
       const repairTwo = await store.getRepairByClaim(two.id);
-      // 第二张晚于第一张指派，升序即 [第一张, 第二张]
-      expect(repairTwo!.assignedAt.getTime()).toBeGreaterThanOrEqual(
-        repairOne!.assignedAt.getTime(),
-      );
+      const repairThree = await store.getRepairByClaim(three.id);
 
       expect(
         (await store.listRepairsByClaims([one.id])).map((r) => r.id),
       ).toEqual([repairOne!.id]);
+      // 与写入顺序相反：assignedAt 早的 two 在前，晚的 one 在后
       expect(
         (await store.listRepairsByClaims([one.id, two.id])).map((r) => r.id),
-      ).toEqual([repairOne!.id, repairTwo!.id]);
+      ).toEqual([repairTwo!.id, repairOne!.id]);
+      // 同刻的 two、three 按写入顺序，one 最后
+      expect(
+        (await store.listRepairsByClaims([three.id, one.id, two.id])).map(
+          (r) => r.id,
+        ),
+      ).toEqual([repairTwo!.id, repairThree!.id, repairOne!.id]);
     });
 
     it("listRepairsByClaims（#3668）：空数组返回 []，混入非法 id 不抛错、只按合法 id 查", async () => {
