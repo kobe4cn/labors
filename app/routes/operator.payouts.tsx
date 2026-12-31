@@ -996,9 +996,13 @@ export function PayoutConfirmLines({
           {t(lang, "operator.payouts.confirm.column.worker")}
         </span>
       ),
-      render: (line) => (
-        <span className="whitespace-nowrap">{line.workerName}</span>
-      ),
+      // 显示名可能很长（POUT-042）：单行截断，窄屏（手机确认弹窗）Amount
+      // 列不再被挤出可视区；完整名字放截断层的 title 悬停可看。单行由
+      // 截断层保证（truncate 含 nowrap），单元格不再自带 nowrap。
+      truncate: true,
+      maxWidthClass: "max-w-[7rem]",
+      title: (line) => line.workerName,
+      render: (line) => line.workerName,
     },
     {
       key: "entryCount",
