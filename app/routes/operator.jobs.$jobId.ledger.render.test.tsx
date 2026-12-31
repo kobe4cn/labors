@@ -549,6 +549,58 @@ describe("/operator/jobs/:jobId/ledger 渲染：支付手续费（#2995）", () 
   });
 });
 
+describe("/operator/jobs/:jobId/ledger 渲染：合计区的已派发等待 Stripe 行（REF-050）", () => {
+  // 合计按元素断言：dt 文案后紧跟的 dd 里是该金额（不跨到下一行）。
+  function totalsRowAmount(dl: string, label: string): string | null {
+    const re = new RegExp(
+      `<dt[^>]*>${label}</dt>\\s*<dd[^>]*>((?:(?!</dd>)[\\s\\S])*)</dd>`,
+    );
+    return dl.match(re)?.[1] ?? null;
+  }
+  const dispatchedTotals: JobLedgerTotals = {
+    ...ZERO_TOTALS,
+    refundDispatchedCents: 4321,
+  };
+
+  it("zh-CN：已派发合计 > 0 时有 已派发等待 Stripe 行与金额", () => {
+    const html = renderPage("zh-CN", { rows: otherMemoRows(), totals: dispatchedTotals });
+
+    expect(html.match(/<dl/g) ?? []).toHaveLength(1);
+    const dl = html.match(/<dl[\s\S]*?<\/dl>/)?.[0] ?? "";
+    expect(dl.match(/已派发等待 Stripe/g) ?? []).toHaveLength(1);
+    expect(totalsRowAmount(dl, "已派发等待 Stripe")).toContain("NZ$43.21");
+  });
+
+  it("en：已派发合计 > 0 时有 Refund dispatched, awaiting Stripe 行与金额", () => {
+    const html = renderPage("en", { rows: otherMemoRows(), totals: dispatchedTotals });
+
+    expect(html.match(/<dl/g) ?? []).toHaveLength(1);
+    const dl = html.match(/<dl[\s\S]*?<\/dl>/)?.[0] ?? "";
+    expect(dl.match(/Refund dispatched, awaiting Stripe/g) ?? []).toHaveLength(1);
+    expect(
+      totalsRowAmount(dl, "Refund dispatched, awaiting Stripe"),
+    ).toContain("NZ$43.21");
+  });
+
+  it("zh-CN：已派发合计为 0 时不渲染该行（合计卡本身存在）", () => {
+    const html = renderPage("zh-CN", { rows: otherMemoRows(), totals: ZERO_TOTALS });
+
+    expect(html.match(/<dl/g) ?? []).toHaveLength(1);
+    const dl = html.match(/<dl[\s\S]*?<\/dl>/)?.[0] ?? "";
+    expect(dl).toMatch(/<dt[^>]*>退款合计<\/dt>/);
+    expect(dl).not.toContain("已派发等待 Stripe");
+  });
+
+  it("en：已派发合计为 0 时不渲染该行（合计卡本身存在）", () => {
+    const html = renderPage("en", { rows: otherMemoRows(), totals: ZERO_TOTALS });
+
+    expect(html.match(/<dl/g) ?? []).toHaveLength(1);
+    const dl = html.match(/<dl[\s\S]*?<\/dl>/)?.[0] ?? "";
+    expect(dl).toMatch(/<dt[^>]*>Refunded to requester<\/dt>/);
+    expect(dl).not.toMatch(/dispatched, awaiting Stripe/i);
+  });
+});
+
 describe("/operator/jobs/:jobId/ledger 渲染：合计区的退款失败行（LEDG-005）", () => {
   // J6 场景的缩减版：一条网关退款 failed 的退款行，金额全额进失败合计、
   // 已退合计不含它。
