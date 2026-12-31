@@ -484,6 +484,69 @@ function badFaithColumns(lang: Lang): DataTableColumn<BadFaithEventRow>[] {
   ];
 }
 
+/** 驳回记录卡片的行（#3670，DSP-012）：名字与时间已在 loader 拼好；
+ *  非 split 的裁决没有拆分比例，workerBps 为 null。 */
+type VerdictRejectionRow = {
+  rejectedByName: string;
+  rejectedAt: string;
+  verdictKind: DisputeVerdictKind;
+  submittedByName: string;
+  submittedAt: string;
+  workerBps: number | null;
+};
+
+/** 记录表的五列（驳回人、驳回时间、被驳回的裁决、提交人、提交时间）：
+ *  裁决列复用裁决文案（种类 + 拆分比例，写法同裁决区块）。表头不沿用
+ *  Bad-faith 表的「By / Time」——两表同页，e2e 定位与否定断言要先限定
+ *  在卡片内，不同词少踩坑。 */
+function verdictRejectionColumns(
+  lang: Lang,
+): DataTableColumn<VerdictRejectionRow>[] {
+  return [
+    {
+      key: "rejectedBy",
+      header: t(
+        lang,
+        "operator.disputeEvidence.verdictRejections.column.rejectedBy",
+      ),
+      render: (rejection) => rejection.rejectedByName,
+    },
+    {
+      key: "rejectedAt",
+      header: t(
+        lang,
+        "operator.disputeEvidence.verdictRejections.column.rejectedAt",
+      ),
+      render: (rejection) => rejection.rejectedAt,
+    },
+    {
+      key: "verdict",
+      header: t(
+        lang,
+        "operator.disputeEvidence.verdictRejections.column.verdict",
+      ),
+      render: (rejection) =>
+        verdictLabel(lang, rejection.verdictKind, rejection.workerBps),
+    },
+    {
+      key: "submittedBy",
+      header: t(
+        lang,
+        "operator.disputeEvidence.verdictRejections.column.submittedBy",
+      ),
+      render: (rejection) => rejection.submittedByName,
+    },
+    {
+      key: "submittedAt",
+      header: t(
+        lang,
+        "operator.disputeEvidence.verdictRejections.column.submittedAt",
+      ),
+      render: (rejection) => rejection.submittedAt,
+    },
+  ];
+}
+
 /**
  * No-show 误判裁定的两个 intent（#2694，GLOSSARY「No-show」）：只对
  * kind = noShow 的记录出现，提交走 resolveNoShowAppeal。不进
@@ -1752,6 +1815,8 @@ export default function OperatorDisputeEvidencePage() {
     badFaithRevoked,
     badFaithActive,
     badFaithEvents,
+    // 裁决驳回留痕（#3670）：驳回记录卡片的数据，loader 已按发生顺序排好。
+    verdictRejections,
     // 字段名与本模块导入的 canSubmitVerdict / canOrderRework 同名，改名
     // 避免遮蔽。
     canSubmitVerdict: canSubmitRuling,
@@ -2019,6 +2084,33 @@ export default function OperatorDisputeEvidencePage() {
             <RevokeBadFaithForm lang={lang} result={revokeResult} />
           )}
         </div>
+      </Card>
+
+      {/* 驳回记录卡片（#3670，DSP-012）：这单每次财务确认被驳回的留痕
+          （#3667 loader 下发），按发生顺序排列。「原因」暂不采集也不存，
+          本票不显示（#3645 的 Split into 有后续票）；没有驳回时只出空态
+          文案，不出表格（同 Bad-faith 卡片的写法）。 */}
+      <Card>
+        <CardTitle>
+          {t(lang, "operator.disputeEvidence.section.verdictRejections")}
+        </CardTitle>
+        {verdictRejections.length === 0 ? (
+          <p className="mt-2 text-sm text-muted-foreground">
+            {t(lang, "operator.disputeEvidence.verdictRejections.empty")}
+          </p>
+        ) : (
+          <div className="mt-2">
+            <DataTable
+              columns={verdictRejectionColumns(lang)}
+              rows={verdictRejections}
+              // 时间只精确到分钟：key 在内容上再拼 index，同一分钟内的
+              // 两条驳回也不会撞（库里的 seq 不下发，见 loader 注释）。
+              getRowKey={(rejection, index) =>
+                `vr-${index}-${rejection.rejectedByName}-${rejection.rejectedAt}`
+              }
+            />
+          </div>
+        )}
       </Card>
 
       <Card>
