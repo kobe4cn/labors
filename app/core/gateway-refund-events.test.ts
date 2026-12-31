@@ -493,9 +493,17 @@ describe("recordGatewayRefundEvent：pending 退款确认成功后补发 jobRefu
       shortfall: 7_000,
     });
     // 同一笔钱已在 gateway_refunds 里（reference 就是退款号）：再算额度
-    // 就是重复抵扣，7_000 的「网关外」事件不能吸收差额
+    // 就是重复抵扣，7_000 的「网关外」事件不能吸收差额。退款号要和被确认的
+    // 平台退款 re_1 分开，否则 confirmRefund 写的 platform 事件会把它覆盖掉
+    await setup.repo.recordGatewayRefund({
+      ledgerEntryId: "le-2",
+      jobId: setup.jobId,
+      paymentIntentId: "pi_1",
+      amount: 7_000,
+      reference: "re_registered",
+    });
     await setup.repo.recordGatewayRefundEvent({
-      refundId: "re_1",
+      refundId: "re_registered",
       paymentIntentId: "pi_1",
       amount: 7_000,
       origin: "external",
