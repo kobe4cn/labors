@@ -1178,21 +1178,35 @@ describe("/operator/disputes/:assignmentId loader：裁决驳回留痕（#3645�
     rejecter: string,
     kind: "payWorker" | "refundRequester" | "split" = "payWorker",
     workerBps?: number,
+    at?: { submittedAt: Date; rejectedAt: Date },
   ) {
     const { getServerDisputes } = await import("../core/marketplace.server");
-    await getServerDisputes().submitMoneyVerdict(submitter, assignmentId, {
-      kind,
-      ...(workerBps === undefined ? {} : { workerBps }),
-    });
-    const record = await state.disputeStore!.get(assignmentId);
-    if (record?.submittedAt === undefined) {
-      throw new Error("裁决没提交上，造数没到位");
+    // 固定时刻（at）：门面每次 getServerDisputes() 新建 FakeClock(new Date())，
+    // 提交与驳回前各把系统时间设到给定时刻（只假 Date，不动计时器）。
+    const setNow = (now: Date | undefined) => {
+      if (now === undefined) return;
+      vi.useFakeTimers({ toFake: ["Date"] });
+      vi.setSystemTime(now);
+    };
+    try {
+      setNow(at?.submittedAt);
+      await getServerDisputes().submitMoneyVerdict(submitter, assignmentId, {
+        kind,
+        ...(workerBps === undefined ? {} : { workerBps }),
+      });
+      const record = await state.disputeStore!.get(assignmentId);
+      if (record?.submittedAt === undefined) {
+        throw new Error("裁决没提交上，造数没到位");
+      }
+      setNow(at?.rejectedAt);
+      await getServerDisputes().rejectVerdict(
+        rejecter,
+        assignmentId,
+        record.submittedAt,
+      );
+    } finally {
+      vi.useRealTimers();
     }
-    await getServerDisputes().rejectVerdict(
-      rejecter,
-      assignmentId,
-      record.submittedAt,
-    );
   }
 
   it("没有驳回：verdictRejections 为空数组", async () => {
@@ -1232,7 +1246,19 @@ describe("/operator/disputes/:assignmentId loader：裁决驳回留痕（#3645�
       role: "operator",
       operatorPermission: "finance",
     });
-    await submitAndReject(assignmentId, "operator-named", "operator-2", "split", 7000);
+    // 两个时刻固定且不相等（Pacific/Auckland 夏令时 +13）：取反、取错或
+    // 没按 lang 格式化都会让下面的固定显示串对不上。
+    await submitAndReject(
+      assignmentId,
+      "operator-named",
+      "operator-2",
+      "split",
+      7000,
+      {
+        submittedAt: new Date("2026-12-14T10:00:00Z"),
+        rejectedAt: new Date("2026-12-15T01:30:00Z"),
+      },
+    );
     const cookie = await createOperator(
       "operator-view",
       "+64219941096",
@@ -1246,11 +1272,11 @@ describe("/operator/disputes/:assignmentId loader：裁决驳回留痕（#3645�
     expect(data.verdictRejections).toEqual([
       {
         rejectedByName: "Operator 2",
-        rejectedAt: expect.any(String),
+        rejectedAt: "15 Dec 2026, 2:30 pm",
         verdictKind: "split",
         workerBps: 7000,
         submittedByName: "Ada",
-        submittedAt: expect.any(String),
+        submittedAt: "14 Dec 2026, 11:00 pm",
       },
     ]);
     // 只含这六个键（#2213 同款）：seq 是库里的自增序号不下发，渲染 key
