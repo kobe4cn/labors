@@ -69,10 +69,9 @@ export function newJobPushRule(deps: {
       remaining:
         deps.maxPublishesPerRound ?? NEW_JOB_PUSH_MAX_PUBLISHES_PER_ROUND,
     };
-    let due = (await deps.repo.listJobs())
-      .filter((job) => job.status === "open" && job.newJobPushedAt === undefined)
-      // 按发布时间从早到晚轮转（#3150）；同刻发布的保持 listJobs 的
-      // 插入顺序（两个仓库实现都按插入序返回，sort 稳定）。
+    let due = (await deps.repo.listOpenJobsNotPushed())
+      // 按发布时间从早到晚轮转（#3150）；同刻发布的保持 seq 顺序（两
+      // 个仓库实现都按 seq 返回，sort 稳定）。
       .sort((a, b) => a.publishedAt.getTime() - b.publishedAt.getTime());
     // 轮换起点（#3322）：游标单还在 due 时，把它之后的单转到队首（游
     // 标及之前的单垫后）；游标单已不在（推完 / 被 Grab）时，从发布时

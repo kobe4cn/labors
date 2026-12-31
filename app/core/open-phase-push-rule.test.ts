@@ -26,7 +26,8 @@ import type { PublishJobInput } from "./marketplace";
 import { createMarketplace } from "./marketplace";
 import { jobExpiryRule } from "./job-expiry";
 import { newJobPushRule } from "./new-job-push-rule";
-import type { WorkerProfile } from "./ports";
+import type { NewJob, WorkerProfile } from "./ports";
+import { countingProxy } from "../test/counting-proxy";
 
 // NOW 是 Auckland 21:00：免打扰用例据此设 21:00–23:00（NOW 命中、NOW+35
 // 分钟仍命中）。Time Window 开始离 NOW 48 小时：发布算出的开放阶段是
@@ -186,6 +187,25 @@ function publishInput(requesterId: string): PublishJobInput {
       postcode: "1062",
     },
     requiredEquipment: ["ute", "trailer"],
+  };
+}
+
+/** 干扰 / 抛弃用的单：只经仓库直接落库，不走发布与可见性（照
+ * auto-grab-rule.test.ts 的 historyJob）。 */
+function discardedJob(
+  requesterId: string,
+  title: string,
+  overrides: Partial<NewJob> = {},
+): NewJob {
+  return {
+    requesterId,
+    title,
+    description: { text: title, lang: "en" },
+    price: 10_000,
+    timeWindow: { start: START, end: END },
+    status: "open",
+    publishedAt: NOW,
+    ...overrides,
   };
 }
 
@@ -925,6 +945,122 @@ describe("openPhasePushRule（advanceToNow 注入 dueRules）", () => {
     expect(recipients(notifier)).toHaveLength(4);
     expect(advanced).toEqual([job.id]);
     expect(new Set(recipients(notifier)).size).toBe(4);
+  });
+
+  it("窄读（#3619）：续推候选恰好调一次 listOpenJobs、不再调 listJobs；非 open 单不进候选，补推收件人、信号、阶段标记与没有这批单时逐项相同", async () => {
+    // 两套 repo 逐项比对：baseline 不加干扰单，narrow 加一批非 open 单
+    // （grabbed / cancelled / expired / pendingPayment / paymentFailed 各
+    // 一张）。被测规则单独构造、repo 用 countingProxy 包给规则——setup
+    // 共用的 repo 上还挂着 jobExpiryRule 与 newJobPushRule，包上去会把
+    // 它们的 listJobs 算进来（#2076 同款问题）。
+    async function runEnv(withInterference: boolean) {
+      const clock = new FakeClock(NOW);
+      const repo = new InMemoryRepository();
+      const notifier = new FakeNotifier();
+      const advanced: string[] = [];
+      const raw = createMarketplace({
+        clock,
+        repo,
+        payments: new FakePaymentGateway(),
+        notifier: new FakeNotifier(),
+        photos: new InMemoryPhotoStore(),
+        sms: new FakeSmsSender(),
+        dueRules: [],
+      });
+      const marketplace = withInstantPayment(raw);
+      const requester = await repo.createUser({
+        phone: "+64210000001",
+        role: "requester",
+      });
+      const favorite = await workerWithProfile(repo, "+64210000002");
+      const certified1 = await workerWithProfile(repo, "+64210000003");
+      const certified2 = await workerWithProfile(repo, "+64210000004");
+      certifyWorker(repo, certified1.id);
+      certifyWorker(repo, certified2.id);
+      await repo.setRequesterMark(requester.id, favorite.id, "favorite");
+      const job = await marketplace.publishJob(publishInput(requester.id));
+      // 首轮推送归 newJobPushRule：只推 Favorite、写 newJobPushedAt。
+      await newJobPushRule({ repo, notifier, clock })(NOW);
+      expect(jobRecipients(notifier, job.id)).toEqual([favorite.id]);
+      const interferenceTitles: string[] = [];
+      if (withInterference) {
+        for (const status of [
+          "grabbed",
+          "cancelled",
+          "expired",
+          "pendingPayment",
+          "paymentFailed",
+        ] as const) {
+          const title = `discarded ${status}`;
+          interferenceTitles.push(title);
+          await repo.saveJob(
+            discardedJob(requester.id, title, { status }),
+          );
+        }
+      }
+      const counting = countingProxy(repo);
+      const rule = openPhasePushRule({
+        repo: counting.proxy,
+        notifier,
+        clock,
+        onPhaseAdvanced: async (jobId) => {
+          advanced.push(jobId);
+        },
+      });
+      counting.reset();
+      // pushNewJob 里的 shouldPush 按 deps.clock.now() 判免打扰与资格：
+      // 时钟要拨到与规则的 now 一致（advanceToNow 的轮次里两者同源）。
+      clock.set(minutes(FAVORITE_UNTIL, 1));
+      await rule(minutes(FAVORITE_UNTIL, 1));
+      const phase = await repo.getJobOpenPhase(job.id);
+      const pushedJob = await marketplace.getJob(job.id);
+      // id 是每套环境各自的随机 UUID：比对前按手机号 / 标题归一到稳定键。
+      const phoneByUserId = new Map([
+        [favorite.id, favorite.phone],
+        [certified1.id, certified1.phone],
+        [certified2.id, certified2.phone],
+      ]);
+      return {
+        calls: counting.calls,
+        recipients: jobRecipients(notifier, job.id).map(
+          (id) => phoneByUserId.get(id) ?? id,
+        ),
+        advancedTitles: advanced.map((id) =>
+          id === job.id ? job.title : `unknown:${id}`,
+        ),
+        favoritePushedAt: phase?.favoritePushedAt,
+        jobPushedAt: pushedJob?.newJobPushedAt,
+        interferenceStillUntouched: (await repo.listJobs())
+          .filter((candidate) => interferenceTitles.includes(candidate.title))
+          .every(
+            (candidate) =>
+              candidate.newJobPushedAt === undefined &&
+              candidate.status !== "open",
+          ),
+      };
+    }
+    const baseline = await runEnv(false);
+    const narrow = await runEnv(true);
+    // 窄读恰好一次、全表读没有发生：没调过的方法在 calls 里没有键。
+    expect(narrow.calls.listOpenJobs).toBe(1);
+    expect(narrow.calls.listJobs).toBeUndefined();
+    // 阶段批量读的预算不变（照 #2077 的口径顺手锁住）。
+    expect(narrow.calls.listJobOpenPhases).toBe(1);
+    // 两套环境逐项相同：跨过 favoriteUntil 后两个 certified 都补推
+    //（favorite 不重推）、各发一次信号、favoritePushedAt 都写。
+    expect(baseline.recipients).toEqual([
+      "+64210000002",
+      "+64210000003",
+      "+64210000004",
+    ]);
+    expect(narrow.recipients).toEqual(baseline.recipients);
+    expect(baseline.advancedTitles).toEqual(["Move a fridge"]);
+    expect(narrow.advancedTitles).toEqual(baseline.advancedTitles);
+    expect(baseline.favoritePushedAt).toBeDefined();
+    expect(narrow.favoritePushedAt).toEqual(baseline.favoritePushedAt);
+    expect(narrow.jobPushedAt).toEqual(NOW);
+    // 干扰单没被读到：状态与标记原样（非 open、无推送标记）。
+    expect(narrow.interferenceStillUntouched).toBe(true);
   });
 });
 

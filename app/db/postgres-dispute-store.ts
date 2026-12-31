@@ -3,9 +3,11 @@ import {
   asc,
   desc,
   eq,
+  gte,
   inArray,
   isNotNull,
   isNull,
+  lt,
   lte,
   ne,
   or,
@@ -233,6 +235,27 @@ export class PostgresDisputeStore implements DisputeStore {
     const rows = await this.db
       .select()
       .from(schema.disputes)
+      .orderBy(asc(schema.disputes.seq));
+    return rows.map(recordFromRow);
+  }
+
+  // 当月候选范围的窄读（#3620）：口径见端口注释。confirmed_at 一旦写入
+  // 不再清空（端口注释的条件位），verdict_kind = refundRequester 只命中
+  // 全退裁决（noShow 裁定写的是 noShowOverturned / noShowUpheld）。
+  async listFinanceConfirmedRefundsBetween(
+    from: Date,
+    to: Date,
+  ): Promise<DisputeRecord[]> {
+    const rows = await this.db
+      .select()
+      .from(schema.disputes)
+      .where(
+        and(
+          eq(schema.disputes.verdictKind, "refundRequester"),
+          gte(schema.disputes.confirmedAt, from),
+          lt(schema.disputes.confirmedAt, to),
+        ),
+      )
       .orderBy(asc(schema.disputes.seq));
     return rows.map(recordFromRow);
   }
