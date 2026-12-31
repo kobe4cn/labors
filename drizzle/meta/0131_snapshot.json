@@ -1,5 +1,5 @@
 {
-  "id": "6489e3d9-84f6-44f1-8e31-890527074a92",
+  "id": "7db18c85-ba09-4d2f-a4ab-a7b61216df33",
   "prevId": "69dc67fc-84fe-4ad7-9ff2-7e0d1a56cff2",
   "version": "7",
   "dialect": "postgresql",
@@ -4337,7 +4337,29 @@
           "notNull": true
         }
       },
-      "indexes": {},
+      "indexes": {
+        "refund_dispatch_attempts_job_id_next_attempt_at_idx": {
+          "name": "refund_dispatch_attempts_job_id_next_attempt_at_idx",
+          "columns": [
+            {
+              "expression": "job_id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            },
+            {
+              "expression": "next_attempt_at",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            }
+          ],
+          "isUnique": false,
+          "concurrently": false,
+          "method": "btree",
+          "with": {}
+        }
+      },
       "foreignKeys": {
         "refund_dispatch_attempts_ledger_entry_id_ledger_entries_id_fk": {
           "name": "refund_dispatch_attempts_ledger_entry_id_ledger_entries_id_fk",
