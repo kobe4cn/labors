@@ -320,16 +320,50 @@ describe("Category 列表页：编辑链接（#180）", () => {
   });
 
   describe("Completion evidence 列：短标签 + title 完整标签（#3383）", () => {
-    it("en：单元格显示短标签，title 是完整标签", () => {
+    it("en：单元格显示短标签，title 是完整标签；截断层由 DataTable 的 truncate 选项统一加（#3669）", () => {
       const html = renderCategories(ROWS);
 
       // 按单元格元素断言（#1101）：完整标签只在 title 上。
       expect(cellInner(html, "plumbing", 6)).toBe(
-        '<span class="whitespace-nowrap" title="Before / after photos">Before / after</span>',
+        '<span class="block max-w-[240px] truncate" title="Before / after photos">Before / after</span>',
       );
       expect(cellInner(html, "delivery", 6)).toBe(
-        '<span class="whitespace-nowrap" title="Pickup + delivery photos">Pickup + delivery</span>',
+        '<span class="block max-w-[240px] truncate" title="Pickup + delivery photos">Pickup + delivery</span>',
       );
+    });
+  });
+
+  describe("末列 sticky（#3669，#3645 LAY-022）", () => {
+    it("打开 stickyLastColumn：末列（Actions / Edit）表头与单元格固定在右，首列固定在左，中间列不固定", () => {
+      const html = renderCategories(ROWS);
+
+      const ths = [...html.matchAll(/<th\b([^>]*)>/g)].map(
+        (match) => match[1]!,
+      );
+      expect(ths).toHaveLength(10);
+      // 首列仍是左固定（#1623）；末列右固定：内容超宽表格内部横滚时，
+      // 编辑入口始终可见。
+      expect(ths[0]).toContain("left-0");
+      expect(ths[0]).not.toContain("right-0");
+      for (const th of ths.slice(1, 9)) {
+        expect(th, "中间列表头不应固定").not.toContain("right-0");
+      }
+      expect(ths[9]).toContain("sticky");
+      expect(ths[9]).toContain("right-0");
+      expect(ths[9]).toContain("z-20");
+
+      const tds = [
+        ...rowHtml(html, "plumbing").matchAll(/<td\b([^>]*)>/g),
+      ].map((match) => match[1]!);
+      expect(tds).toHaveLength(10);
+      expect(tds[0]).toContain("sticky left-0");
+      for (const td of tds.slice(1, 9)) {
+        expect(td, "中间列单元格不应固定").not.toContain("sticky");
+      }
+      expect(tds[9]).toContain("sticky right-0");
+      // 不透明底色盖住滑过的列，行 hover 跟色（写法同首列）。
+      expect(tds[9]).toContain("bg-background");
+      expect(tds[9]).toContain("group-hover:bg-muted");
     });
   });
 });

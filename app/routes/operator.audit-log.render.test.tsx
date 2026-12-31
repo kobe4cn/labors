@@ -27,7 +27,6 @@ type Row = {
   subjectLabel: string;
   objectId: string | null;
   objectLabel: string;
-  scopeId: string | null;
   scopeLabel: string;
   reasonLabel: string;
 };
@@ -105,7 +104,6 @@ const SYSTEM_ROW: Row = {
   subjectLabel: "—",
   objectId: null,
   objectLabel: "—",
-  scopeId: null,
   scopeLabel: "Platform",
   reasonLabel: "—",
 };
@@ -209,7 +207,6 @@ describe("/operator/audit-log 列表页：单元格显示（#3177）", () => {
           subjectLabel: "Auckland Builders",
           objectId: "m-1",
           objectLabel: "membership m-1",
-          scopeId: "org-1",
           scopeLabel: "Auckland Builders",
           reasonLabel: "Onboarded by ops",
         },
@@ -249,7 +246,6 @@ describe("/operator/audit-log 列表页：单元格显示（#3177）", () => {
           subjectLabel: "0f1e2d3c…",
           objectId: UUID,
           objectLabel: `job 0f1e2d3c…`,
-          scopeId: UUID,
           scopeLabel: "0f1e2d3c…",
         },
       ],
@@ -264,12 +260,72 @@ describe("/operator/audit-log 列表页：单元格显示（#3177）", () => {
     expect(cells).toHaveLength(7);
     expect(cells.filter((text) => text.includes("0f1e2d3c…"))).toHaveLength(4);
     // 缩短 id 的格子里不出现完整 UUID 文本；完整 id 只出现在 title
-    //（4 格）与筛选链接 href（actor、subject）里，共 6 处。
-    expect(html.match(new RegExp(UUID, "g"))).toHaveLength(6);
-    expect(html.match(new RegExp(`title="${UUID}"`, "g"))).toHaveLength(4);
+    //（actor、subject、object 三格）与筛选链接 href（actor、subject）
+    // 里，共 5 处。范围列（#3669）的 title 改放完整标签文本（这里就是
+    // 缩短 id 本身），完整组织 id 不再放 title。
+    expect(html.match(new RegExp(UUID, "g"))).toHaveLength(5);
+    expect(html.match(new RegExp(`title="${UUID}"`, "g"))).toHaveLength(3);
     // 链接仍带完整 id（筛选参数照旧）。
     expect(html).toContain(`href="/operator/audit-log?actor=${UUID}"`);
     expect(html).toContain(`href="/operator/audit-log?subject=${UUID}"`);
+  });
+});
+
+describe("/operator/audit-log 列表页：长文本列截断（#3669，#3645 AUD-008）", () => {
+  it("六个文本列由 DataTable 的 truncate 选项截断（128px 上限，7 列表装不下 240px），title 放完整文本；时间列不包截断层", () => {
+    const html = renderPage({
+      lang: "en",
+      rows: [
+        {
+          id: "audit-3669",
+          occurredAtLabel: "27 Dec 2026, 18:02",
+          actorUserId: "operator-hank",
+          actorLabel: "Hank",
+          actionLabel: "Organization member added",
+          subjectId: "org-1",
+          subjectLabel: "Auckland Builders",
+          objectId: "m-1",
+          objectLabel: "membership m-1",
+          scopeLabel: "Auckland Builders",
+          reasonLabel: "Onboarded by ops",
+        },
+      ],
+      page: 1,
+      total: 1,
+      pageSize: 50,
+      ...BASE,
+    });
+
+    // 按 td 元素逐格断言（#1101）：列序 时间0 操作人1 动作2 主体3
+    // 对象4 范围5 理由6。截断层是 td 内容外层的 span，class 与 title
+    // 在同一层（悬停整格出提示）；操作人 / 主体是链接时链接自己的
+    // title 仍是完整 id（#3306），截断层 title 是显示名。七列全量
+    // 全等断言：上限写错（128 ↔ 240）、哪列漏截 / 多截都会变红。
+    const tds = [...html.matchAll(/<td\b[^>]*>([\s\S]*?)<\/td>/g)].map(
+      (match) => match[1],
+    );
+    expect(tds).toHaveLength(7);
+    expect(tds[0]).toBe(
+      '<span class="whitespace-nowrap tabular-nums">27 Dec 2026, 18:02</span>',
+    );
+    expect(tds[1]).toBe(
+      '<span class="block max-w-[128px] truncate" title="Hank"><a title="operator-hank" class="text-primary hover:underline" href="/operator/audit-log?actor=operator-hank" data-discover="true">Hank</a></span>',
+    );
+    expect(tds[2]).toBe(
+      '<span class="block max-w-[128px] truncate" title="Organization member added">Organization member added</span>',
+    );
+    expect(tds[3]).toBe(
+      '<span class="block max-w-[128px] truncate" title="Auckland Builders"><a title="org-1" class="text-primary hover:underline" href="/operator/audit-log?subject=org-1" data-discover="true">Auckland Builders</a></span>',
+    );
+    expect(tds[4]).toBe(
+      '<span class="block max-w-[128px] truncate"><span class="tabular-nums" title="m-1">membership m-1</span></span>',
+    );
+    expect(tds[5]).toBe(
+      '<span class="block max-w-[128px] truncate" title="Auckland Builders">Auckland Builders</span>',
+    );
+    expect(tds[6]).toBe(
+      '<span class="block max-w-[128px] truncate" title="Onboarded by ops">Onboarded by ops</span>',
+    );
   });
 });
 
@@ -561,7 +617,7 @@ describe("/operator/audit-log 列表页：动作下拉框（#3178）", () => {
 });
 
 describe("/operator/audit-log 列表页：「范围」列不折行（#3178，#3234 审核截图）", () => {
-  it("表头和单元格各包一层 whitespace-nowrap 的 span", () => {
+  it("表头包 nowrap 的 span；单元格由 DataTable 的 truncate 选项单行截断，title 放完整文本（#3669）", () => {
     const html = renderPage({
       lang: "en",
       rows: [SYSTEM_ROW],
@@ -580,7 +636,7 @@ describe("/operator/audit-log 列表页：「范围」列不折行（#3178，#32
       (match) => match[1],
     );
     expect(tdInners[5]).toBe(
-      '<span class="whitespace-nowrap">Platform</span>',
+      '<span class="block max-w-[128px] truncate" title="Platform">Platform</span>',
     );
   });
 });
@@ -601,7 +657,6 @@ describe("/operator/audit-log 列表页：长 id 列不折行、显缩短 id（#
           subjectLabel: "00000000…",
           objectId: LONG,
           objectLabel: "job 00000000…",
-          scopeId: null,
           scopeLabel: "平台",
         },
       ],
@@ -622,18 +677,25 @@ describe("/operator/audit-log 列表页：长 id 列不折行、显缩短 id（#
       (match) => [...match[1].matchAll(/<td\b[^>]*>([\s\S]*?)<\/td>/g)].map((cell) => cell[1]),
     ).filter((cells) => cells.length === 7);
     expect(rowsHtml).toHaveLength(2);
-    // 系统操作人（纯文本）与用户操作人（链接）都不折行。
-    expect(rowsHtml[0]![1]).toBe('<span class="whitespace-nowrap">System</span>');
-    expect(rowsHtml[1]![1]).toMatch(/^<a [^>]*class="whitespace-nowrap [^"]*"[^>]*>运营 2<\/a>$/);
+    // 系统操作人（纯文本）与用户操作人（链接）都在 128px 截断层里单行
+    //（#3669 起单行由截断层保证，单元格不再自带 nowrap）。
+    expect(rowsHtml[0]![1]).toBe(
+      '<span class="block max-w-[128px] truncate" title="System">System</span>',
+    );
+    expect(rowsHtml[1]![1]).toBe(
+      '<span class="block max-w-[128px] truncate" title="运营 2"><a title="operator-2" class="text-primary hover:underline" href="/operator/audit-log?actor=operator-2" data-discover="true">运营 2</a></span>',
+    );
     expect(rowsHtml[1]![0]).toContain("whitespace-nowrap");
-    expect(rowsHtml[1]![5]).toContain("whitespace-nowrap");
-    // 长 id：数据主体链接与对象显缩短 id、不折行（#3306 起去掉
-    // break-all），完整 id 只在 title 属性里，可见文本不出现。
-    expect(rowsHtml[1]![3]).toMatch(
-      new RegExp(`^<a [^>]*title="${LONG}"[^>]*class="whitespace-nowrap [^"]*"[^>]*>00000000…<\/a>$`),
+    // 范围列（#3669）由 truncate 截断层保证单行（CSS 里含 nowrap）。
+    expect(rowsHtml[1]![5]).toContain("truncate");
+    // 长 id：数据主体链接与对象显缩短 id、单行截断（#3306 起去掉
+    // break-all，#3669 起包进截断层），完整 id 只在 title 属性里，可见
+    // 文本不出现。
+    expect(rowsHtml[1]![3]).toBe(
+      `<span class="block max-w-[128px] truncate" title="00000000…"><a title="${LONG}" class="text-primary hover:underline" href="/operator/audit-log?subject=${LONG}" data-discover="true">00000000…</a></span>`,
     );
     expect(rowsHtml[1]![4]).toBe(
-      `<span class="whitespace-nowrap tabular-nums" title="${LONG}">job 00000000…</span>`,
+      `<span class="block max-w-[128px] truncate"><span class="tabular-nums" title="${LONG}">job 00000000…</span></span>`,
     );
     // 页面可见文本里没有完整 UUID（td 内层去掉标签再断言，title 与
     // href 里的完整 id 不算可见文本）。
@@ -667,7 +729,7 @@ describe("/operator/audit-log 列表页：长 id 列不折行、显缩短 id（#
 });
 
 describe("/operator/audit-log 列表页：动作列单行、title 全文（#3383）", () => {
-  it("表头单行（nowrap 的 span），单元格 block + truncate + nowrap，完整文案只在 title", () => {
+  it("表头单行（nowrap 的 span），单元格由 truncate 选项截断，完整文案只在 title", () => {
     const html = renderPage({
       lang: "en",
       rows: [{ ...SYSTEM_ROW, actionLabel: "Identity verification rejected" }],
@@ -685,10 +747,11 @@ describe("/operator/audit-log 列表页：动作列单行、title 全文（#3383
     const tdInners = [...html.matchAll(/<td\b[^>]*>([\s\S]*?)<\/td>/g)].map(
       (match) => match[1],
     );
-    // 单元格按元素全等断言：过长时截断（truncate），完整文案只在
-    // title 属性上，可见文本不变。
+    // 单元格按元素全等断言：过长时截断（truncate，#3669 起由 DataTable
+    // 统一加，多余的手写 nowrap 已并入 truncate；上限 128px 见路由模块
+    // 的 TRUNCATE_CLASS 注释），完整文案只在 title 属性上，可见文本不变。
     expect(tdInners[2]).toBe(
-      '<span class="block max-w-[240px] truncate whitespace-nowrap" title="Identity verification rejected">Identity verification rejected</span>',
+      '<span class="block max-w-[128px] truncate" title="Identity verification rejected">Identity verification rejected</span>',
     );
   });
 });
