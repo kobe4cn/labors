@@ -143,6 +143,7 @@ import { readFormData } from "../form.server";
 import { workerAvatarSrc as loadWorkerAvatarSrc } from "../photos/avatar-src";
 import { rejectCrossSitePost } from "../http.server";
 import { t, type Lang, type MessageKey } from "../i18n";
+import { titleContent } from "../i18n/title-content";
 import { isPlausibleId } from "../core/ids";
 import { formatExactDistance } from "../i18n/distance-format";
 import { formatDayKey, formatDateTime, formatTimeWindow } from "../i18n/datetime";
@@ -560,11 +561,12 @@ export async function loader({ request, params }: Route.LoaderArgs) {
     job.status === "pendingPayment" && job.publishedBy !== undefined;
   // 内容翻译（#807）：标题 / 描述 / 完工说明按阅读者语言取译文，逐个
   // 串行 await（#806 的决定；#2475 起翻译不再占数据库连接，串行仍保留）。同语言、翻译失败（记 `console.error`）都返回
-  // undefined，页面照常显示原文（#28 人的决定）。标题语言沿用描述的
-  // 语言：jobs 表的标题没有语言字段（#28 评论的代拍板）。
+  // undefined，页面照常显示原文（#28 人的决定）。标题语言按标题内容
+  // 单独识别（#3677，jobs 表的标题没有语言字段，#28 评论的代拍板），
+  // 识别不出回落描述的语言。
   const translateContent = getServerContentTranslator();
   const translatedTitle = await translateContent(
-    { text: row.title, lang: job.description.lang },
+    titleContent(row.title, job.description.lang),
     lang,
   );
   const translatedDescription = await translateContent(job.description, lang);
