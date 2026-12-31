@@ -157,7 +157,11 @@ export default function OperatorJobsPage() {
     {
       key: "title",
       header: t(lang, "operator.jobs.column.title"),
-      // 标题链到详情页（#706）：运营从列表点进详情打电话核对。
+      // 标题链到详情页（#706）：运营从列表点进详情打电话核对。长标题
+      // （#3672）单行截断、悬停看全文：标题上限 120 字，不折行的长单词
+      // 会把 min-content 列宽撑到表溢出 1440 视口。
+      truncate: true,
+      title: (row) => row.title,
       render: (row) => (
         <Link
           to={`/operator/jobs/${row.id}`}
@@ -175,11 +179,21 @@ export default function OperatorJobsPage() {
     {
       key: "location",
       header: t(lang, "operator.jobs.column.location"),
+      // 地址长文本同标题（#3672）：suburb / city 拼出来的串不折行时把表
+      // 撑宽，截断悬停看全文。
+      truncate: true,
+      title: (row) => row.location,
       render: (row) => row.location,
     },
     {
       key: "timeWindow",
       header: t(lang, "operator.jobs.column.timeWindow"),
+      // 跨天时间窗的展示串长（「7 Feb 2027, 11:18 pm – 8 Feb 2027, 1:18
+      // am」），nowrap 下这段的 min-content 宽把表撑出 1440 视口（#3672，
+      // 全量库上有其它 spec 造的跨天单时触发）。同标题列截断悬停看全文，
+      // 内层保留 nowrap + tabular-nums，数字不折行。
+      truncate: true,
+      title: (row) => row.timeWindow,
       render: (row) => <span className="whitespace-nowrap tabular-nums">{row.timeWindow}</span>,
     },
     {

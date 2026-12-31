@@ -12,18 +12,19 @@
 // en 跑；中文只补页面级断言与截图（文案长度不同，宽度以 en 为准）。
 // 数据造在专用类目 / 专用组织上，不动种子：超宽形态 finally 恢复常规
 // 形态，恢复前先落常规形态（saveCategory upsert），重跑与复用库都成立。
-import { expect, test, type Page, type TestInfo } from "@playwright/test";
+import { expect, test } from "@playwright/test";
 
 import { PostgresAuditLog } from "../app/db/postgres-audit-log";
 import { pool, repo } from "./support/db";
-import { pngSize } from "./support/job-map";
 import { login } from "./support/login";
 import { assertNoHorizontalOverflow, overflowOf } from "./support/overflow";
-import { fullPageScreenshot } from "./support/screenshot";
 import { switchLang } from "./support/lang";
-
-/** 票面要求的 1440 宽桌面视口。 */
-const DESKTOP = { width: 1440, height: 900 } as const;
+import {
+  DESKTOP,
+  expectLastColumnHeaderInViewport,
+  expectTruncated,
+  takeShot,
+} from "./support/wide-table";
 
 const OPERATOR = {
   id: "operator-3669-wide",
@@ -120,53 +121,6 @@ async function seedAuditRow(): Promise<void> {
       reason: LONG_REASON,
     },
   ]);
-}
-
-/** 整页截图存 test-results，断言宽是 1440。 */
-async function takeShot(
-  testInfo: TestInfo,
-  name: string,
-  page: Page,
-): Promise<void> {
-  const file = testInfo.outputPath(name);
-  await fullPageScreenshot(page, file);
-  const size = await pngSize(file);
-  expect(size.width, name).toBe(DESKTOP.width);
-  expect(size.height, name).toBeGreaterThanOrEqual(DESKTOP.height);
-  await testInfo.attach(name.replace(/\.png$/, ""), {
-    path: file,
-    contentType: "image/png",
-  });
-}
-
-/** 最后一列（表头）的右缘不超出视口：sticky 或不横滚都要守住的一条。 */
-async function expectLastColumnHeaderInViewport(page: Page): Promise<void> {
-  const lastTh = page.getByRole("main").getByRole("columnheader").last();
-  await expect(lastTh).toBeVisible();
-  const box = await lastTh.boundingBox();
-  expect(box, "最后一列表头量不到").not.toBeNull();
-  expect(
-    box!.x + box!.width,
-    `最后一列表头右缘 ${box!.x + box!.width} 应 ≤ 视口宽 ${DESKTOP.width}`,
-  ).toBeLessThanOrEqual(DESKTOP.width);
-}
-
-/** 一格里截断层（span）真的在截：内容宽超出可见宽，且可见宽 ≤ 上限。 */
-async function expectTruncated(
-  span: ReturnType<Page["getByRole"]>,
-  maxWidth: number,
-) {
-  const measured = await span.evaluate((el) => ({
-    scrollWidth: el.scrollWidth,
-    clientWidth: el.clientWidth,
-  }));
-  expect(
-    measured.scrollWidth,
-    "内容应超出可见宽（真的被截断，不是刚好放得下）",
-  ).toBeGreaterThan(measured.clientWidth);
-  expect(measured.clientWidth, `截断上限 ${maxWidth}px`).toBeLessThanOrEqual(
-    maxWidth,
-  );
 }
 
 test("审计页与 Category 页 1440×900 不横滚、末列完整可见（#3669）", async ({
