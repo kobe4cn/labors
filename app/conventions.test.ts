@@ -853,7 +853,7 @@ const RULE_NO_FULL_SCAN_FILES = new Map<string, string>([
   ],
   [
     "app/core/marketplace/expiry-reminder.ts",
-    "验收提醒规则（#3618）：同 job-expiry，按时间窗窄读 open 单",
+    "过期前加价提醒规则（#3618）：listOpenJobsStartingBy(now + 提前量) 按时间窗窄读 open 单",
   ],
   [
     "app/core/payment-reconcile.ts",
@@ -861,7 +861,7 @@ const RULE_NO_FULL_SCAN_FILES = new Map<string, string>([
   ],
   [
     "app/core/new-job-push-rule.ts",
-    "新 Job 推送规则（#3617）：listOpenJobsNotPushed 走部分索引只读待推单",
+    "新 Job 推送规则（#3619）：listOpenJobsNotPushed（#3617 加的部分索引）只读待推单",
   ],
   [
     "app/core/open-phase-push-rule.ts",
