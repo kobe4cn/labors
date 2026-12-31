@@ -37,6 +37,10 @@ export interface RequesterJobRow {
    *  Payment Fee，降价不退支付手续费、没有从 PAYMENT_FEE 出的分录）。
    *  为 0（旧快照平台承担）时详情页价格区不显示这一行。 */
   paymentFeeCents: Cents;
+  /** 只给 loader 用（不下发组件）：决定展示状态的那条当前 Assignment
+   *  的 id（#2661 口径，与详情页同）——disputed 行拿它批量查 Dispute
+   *  是否已结案（#3651）；没有 Assignment 的行不带。 */
+  currentAssignmentId?: string;
 }
 
 /**
@@ -106,6 +110,7 @@ export function requesterJobRows(
         serviceFeeCentsFor(job.id, ledger),
       paymentFeeCents:
         unpostedPayment?.paymentFee ?? paymentFeeCollectedCents(job.id, ledger),
+      currentAssignmentId: assignment?.id,
     };
   });
 }

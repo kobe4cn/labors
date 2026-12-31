@@ -768,6 +768,27 @@ export class PostgresDisputeStore implements DisputeStore {
     return new Set(rows.map((row) => row.assignmentId));
   }
 
+  async resolvedAssignmentIds(ids: readonly string[]): Promise<Set<string>> {
+    // 含 NUL 等形状不合法的 id 会让 PG 抛错：先过滤，滤完为空不查库
+    //（调用方按本页 disputed 行收集 id，没有行时零查库）
+    const plausible = ids.filter((id) => isPlausibleId(id));
+    if (plausible.length === 0) return new Set<string>();
+    // 按 id 列表一次查出（不整表读 disputes）；kind 口径与详情页一致
+    //（#3651 Watch out）：noShow 申诉裁定也写 resolved_at，同一 Job 旧
+    // Assignment 的 noShow 申诉结案不能算到当前 disputed 行头上
+    const rows = await this.db
+      .select({ assignmentId: schema.disputes.assignmentId })
+      .from(schema.disputes)
+      .where(
+        and(
+          inArray(schema.disputes.assignmentId, [...plausible]),
+          eq(schema.disputes.kind, "rejection"),
+          isNotNull(schema.disputes.resolvedAt),
+        ),
+      );
+    return new Set(rows.map((row) => row.assignmentId));
+  }
+
   async lossEventsForWorker(workerId: string): Promise<DisputeLossEvent[]> {
     if (!isPlausibleId(workerId)) return [];
     const rows = await this.db
