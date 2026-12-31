@@ -700,10 +700,12 @@ export default function WorkerJobsPage() {
           负 margin + 同值内边距盖住滚动区的 px-4：不透明背景才铺满滚动
           区宽，滚过的卡片不会从两侧露出。控件里最低 44px（min-h-11），
           行高够触控区；flex-wrap 只在放不下时折行（目标视口放得下，
-          e2e 断言单行）。 */}
+          e2e 断言单行）。矮视口（LAY-017，short: 见 app.css）：横屏
+          高度不足 500px 时吸顶改随滚动收起——钉住的 44px 会把内容区可视
+          高度压到视口一半以下；竖屏不触发，吸顶照旧。 */}
       <div
         data-testid="jobs-toolbar"
-        className="sticky -top-4 z-[1100] -mx-4 flex flex-wrap items-center justify-between gap-2 bg-background px-4"
+        className="sticky -top-4 z-[1100] -mx-4 flex flex-wrap items-center justify-between gap-2 bg-background px-4 short:static"
       >
         <JobsViewToggle lang={lang} sort={sort} view={view} available={available} />
         <div className="flex flex-wrap items-center justify-end gap-2">

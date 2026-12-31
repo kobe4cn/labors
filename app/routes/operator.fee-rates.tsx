@@ -684,6 +684,9 @@ export default function OperatorFeeRatesPage() {
             rows={pending}
             getRowKey={(row) => row.id}
             empty={t(lang, "operator.feeRates.pending.empty")}
+            // 手机宽度下名称列（sticky left）与撤销操作列（sticky right）
+            // 首屏可见，中间列在表内横滚（#3669 宽表口径）。
+            stickyLastColumn
           />
         </div>
       </Card>
