@@ -1,10 +1,12 @@
 // bench-scheduler-bonus 的纯函数单测（#3622）：压测脚本本身不跑进 CI、
 // 要真库才能起，这里只锁参数解析与目标核对的边界——脚本重跑一遍很贵，
 // 参数与达标判定的坑要在单测里挡住。
+import { DrizzleQueryError } from "drizzle-orm";
 import { describe, expect, it } from "vitest";
 import {
   assertBonusCandidatesPresent,
   evaluateTargets,
+  firstErrorReport,
   parseBenchArgs,
   type BenchArgs,
   type BenchVerdict,
@@ -103,5 +105,29 @@ describe("assertBonusCandidatesPresent（防空过，review 意见 1）", () => 
 
   it.each([1, 400])("候选 %i 行 → 放行", (rows) => {
     expect(() => assertBonusCandidatesPresent(rows)).not.toThrow();
+  });
+});
+
+describe("firstErrorReport（首个错误带栈帧、不带参数，review 意见 2）", () => {
+  it("Drizzle 查询失败：有 cause 原因与 `    at ` 栈帧，没有查询参数", () => {
+    const error = new DrizzleQueryError(
+      'select "id" from "jobs" where "jobs"."id" in ($1, $2)',
+      ["bench-secret-00001", "bench-secret-00002"],
+      new Error("timeout exceeded when trying to connect"),
+    );
+    const report = firstErrorReport(error);
+    expect(report).toContain('select "id" from "jobs"');
+    expect(report).toContain("timeout exceeded when trying to connect");
+    expect(report).toMatch(/\n {4}at /);
+    expect(report).not.toContain("bench-secret");
+    expect(report).not.toContain("params:");
+  });
+
+  it("普通 Error：带 message、cause 链与栈帧", () => {
+    const error = new Error("outer", { cause: new Error("inner reason") });
+    const report = firstErrorReport(error);
+    expect(report).toContain("outer");
+    expect(report).toContain("inner reason");
+    expect(report).toMatch(/\n {4}at /);
   });
 });

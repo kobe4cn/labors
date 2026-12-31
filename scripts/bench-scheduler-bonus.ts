@@ -67,10 +67,12 @@
 // 脚本不进 CI。
 import { randomBytes } from "node:crypto";
 import { pathToFileURL } from "node:url";
+import { DrizzleQueryError } from "drizzle-orm";
 import { Client, Pool } from "pg";
 
 import { defaultBonusMonth } from "../app/core/bonus-candidates";
 import { getServerMarketplace } from "../app/core/marketplace.server";
+import { formatErrorForLog } from "../app/db/db-error-log";
 import { runMigrations } from "../app/db/migrate";
 import {
   closeServerRepository,
@@ -215,16 +217,27 @@ function withDatabase(url: string, database: string): string {
   return parsed.toString();
 }
 
-/** 错误全文：Drizzle 会把底层错误包成 Failed query，cause 链才有真实原因。 */
-function errorText(error: unknown): string {
-  let text = error instanceof Error ? error.message : String(error);
-  let cause: unknown = error instanceof Error ? error.cause : undefined;
+/**
+ * 首个错误的报告（review 意见 2，#3622 验收标准 2「有 500 时记下日志
+ * 栈帧」）：走服务端日志同一个格式化 formatErrorForLog（#3621：
+ * DrizzleQueryError 只出 SQL 模板 + 脱敏 cause + 栈帧，不带查询参数）。
+ * 非 Drizzle 错误的 formatErrorForLog 不展开 cause，这里补一行原因链
+ * （每段同样截掉 `\nparams:` 之后的内容）。
+ */
+export function firstErrorReport(error: unknown): string {
+  const log = formatErrorForLog(error);
+  if (error instanceof DrizzleQueryError || !(error instanceof Error)) {
+    return log;
+  }
+  const causes: string[] = [];
+  let cause: unknown = error.cause;
   while (cause !== undefined && cause !== null) {
-    text +=
-      " ← " + (cause instanceof Error ? cause.message : String(cause));
+    const text = cause instanceof Error ? cause.message : `非 Error 值（${typeof cause}）`;
+    const at = text.indexOf("\nparams:");
+    causes.push(at >= 0 ? text.slice(0, at) : text);
     cause = cause instanceof Error ? cause.cause : undefined;
   }
-  return text;
+  return causes.length === 0 ? log : `${log}\n原因链：${causes.join(" ← ")}`;
 }
 
 /** 候选月份的 [from, to)（NZ 本地半开区间，与 loadBonusCandidates 同口径）。 */
@@ -710,7 +723,9 @@ async function main(): Promise<number> {
           return performance.now() - started;
         } catch (error) {
           errors += 1;
-          firstError ??= errorText(error);
+          // 只记首个：formatErrorForLog 带栈帧、不带查询参数（记到 #3615
+          // 的栈帧以这段输出为准）。
+          firstError ??= firstErrorReport(error);
           return undefined;
         }
       })(),
@@ -721,10 +736,13 @@ async function main(): Promise<number> {
     console.log(
       [
         `奖金候选页（${month}，并发 ${args.concurrency}）：`,
-        `  成功 ${bonusSamples.length}、错误 ${errors}${firstError === undefined ? "" : `（首个：${firstError}）`}`,
+        `  成功 ${bonusSamples.length}、错误 ${errors}`,
         `  p50 ${bonus.p50?.toFixed(0) ?? "—"}ms、p95 ${bonus.p95?.toFixed(0) ?? "—"}ms、max ${bonus.max?.toFixed(0) ?? "—"}ms（目标 p95 < ${BONUS_P95_TARGET_MS}ms）`,
       ].join("\n"),
     );
+    if (firstError !== undefined) {
+      console.log(`首个错误（formatErrorForLog，带栈帧、不带参数）：\n${firstError}`);
+    }
 
     // ---- ③ 目标核对 ----------------------------------------------------
     const verdict = evaluateTargets(schedulerMedian, bonus);
