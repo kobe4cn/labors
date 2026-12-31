@@ -5543,6 +5543,131 @@ describePg("listRequesterJobsPage EXPLAIN（PG 专属，#3623）", () => {
   });
 });
 
+describePg("listOpenDisputesPage EXPLAIN（PG 专属，#3794）", () => {
+  let pool: Pool;
+  let store: PostgresWarrantyClaimStore;
+
+  // 压测时刻：造数与调用共用。
+  const NOW = new Date("2026-12-30T12:00:00.000Z");
+
+  beforeAll(async () => {
+    pool = new Pool({ connectionString: pgTestUrl() });
+    await runMigrations(pool);
+    store = new PostgresWarrantyClaimStore(pool);
+  });
+
+  afterAll(async () => {
+    await pool.end();
+  });
+
+  beforeEach(async () => {
+    await truncateAll(pool);
+  });
+
+  it("EXPLAIN 计数与分页都走 warranty_disputes_open_seq_idx，共两条查询（count + 本页）", async () => {
+    // 表里先有规模：520 条质保 Dispute——500 条已结案（历史行的常态，
+    // 会一直累积）+ 20 条未结案。部分索引只收未结案的 20 条，规划器按
+    // 真实统计估出「未结案 ≈ 4%」：走 warranty_disputes_open_seq_idx 只
+    // 看 20 个索引项；走 warranty_disputes_seq_unique 要扫 520 项才凑得
+    // 齐 LIMIT（count 更是全索引扫）。每条 Dispute 独立一条 Assignment /
+    // Claim 链（claim_id 唯一，每个 Claim 至多一次）；claim 之外不设外键
+    // 的列（job_id）填链上同号的值，满足 NOT NULL 即可。
+    await pool.query(
+      `INSERT INTO assignments (id, job_id, worker_id, requester_id, status, grabbed_at)
+       SELECT 'exw-assign-' || g, 'exw-job-' || g, 'worker-1', 'requester-1',
+          'accepted', $1::timestamptz
+       FROM generate_series(1, 520) AS g`,
+      [NOW],
+    );
+    await pool.query(
+      `INSERT INTO warranty_claims (id, assignment_id, job_id, requester_id,
+          worker_id, description, status, raised_at, closed_at)
+       SELECT 'exw-claim-' || g, 'exw-assign-' || g, 'exw-job-' || g,
+          'requester-1', 'worker-1', '{"en":"fix it"}'::jsonb, 'closed',
+          $1::timestamptz, $1::timestamptz
+       FROM generate_series(1, 520) AS g`,
+      [NOW],
+    );
+    await pool.query(
+      `INSERT INTO warranty_disputes (id, claim_id, assignment_id, job_id,
+          raised_by, raised_at, statement, resolved_at)
+       SELECT 'exw-dispute-' || g, 'exw-claim-' || g, 'exw-assign-' || g,
+          'exw-job-' || g, 'requester-1', $1::timestamptz,
+          '{"en":"bad repair"}'::jsonb,
+          CASE WHEN g <= 500 THEN $1::timestamptz + interval '1 day' END
+       FROM generate_series(1, 520) AS g`,
+      [NOW],
+    );
+    // ANALYZE 刷新统计：truncate 后 reltuples 归 0，不刷新规划器看不见规模差
+    await pool.query("ANALYZE warranty_disputes");
+
+    const query = vi.spyOn(pool, "query");
+    let countSql: { text: string; values: unknown[] } | undefined;
+    let pageSql: { text: string; values: unknown[] } | undefined;
+    try {
+      const page = await store.listOpenDisputesPage({ limit: 10, offset: 0 });
+      // 查库次数固定（#1101）：count 一条、本页一条。
+      expect(query).toHaveBeenCalledTimes(2);
+      const [countCall, pageCall] = query.mock.calls;
+      assert(countCall !== undefined);
+      assert(pageCall !== undefined);
+      countSql = sqlAndValuesOf(countCall);
+      pageSql = sqlAndValuesOf(pageCall);
+      // 返回值就是那 20 条未结案里的第一页：500 条已结案不进索引也不进计数
+      expect(page.disputes).toHaveLength(10);
+      expect(page.total).toBe(20);
+    } finally {
+      query.mockRestore();
+    }
+    assert(countSql !== undefined);
+    assert(pageSql !== undefined);
+
+    // EXPLAIN 用 pool.connect() 拿到的同一个 client：SET LOCAL 只在事务里
+    // 生效；也不能走 pool.query——那会被 spy 记进调用次数。关 enable_seqscan
+    // 把「全表扫」这条路堵死，逼计划在索引之间表态（#1399 同款写法）。
+    const client = await pool.connect();
+    const explainPlan = async (statement: { text: string; values: unknown[] }) => {
+      const explained = await client.query<{ "QUERY PLAN": unknown }>(
+        `EXPLAIN (FORMAT JSON) ${statement.text}`,
+        statement.values,
+      );
+      const plan = explained.rows[0]?.["QUERY PLAN"];
+      assert(Array.isArray(plan));
+      // EXPLAIN (FORMAT JSON) 顶层是数组，根节点在元素的 Plan 键里
+      const [entry] = plan;
+      assert(typeof entry === "object" && entry !== null && "Plan" in entry);
+      const nodeTypes: string[] = [];
+      const indexNames: string[] = [];
+      collectPlanNodes(entry.Plan, nodeTypes, indexNames);
+      return { nodeTypes, indexNames };
+    };
+    const plans: Array<[string, Awaited<ReturnType<typeof explainPlan>>]> = [];
+    let rolledBack = false;
+    try {
+      await client.query("BEGIN");
+      await client.query("SET LOCAL enable_seqscan = off");
+      plans.push(["count", await explainPlan(countSql)]);
+      plans.push(["本页", await explainPlan(pageSql)]);
+      await client.query("ROLLBACK");
+      rolledBack = true;
+    } finally {
+      // EXPLAIN 半路抛错也不能把开着一个事务的连接还回池（写法同 #1608
+      // 用例：行锁没放开先 ROLLBACK）
+      if (!rolledBack) await client.query("ROLLBACK").catch(() => {});
+      client.release();
+    }
+
+    for (const [label, plan] of plans) {
+      // 去掉 schema 上的索引声明（迁移也没了）这个断言就变红：已有
+      // seq 唯一索引也能做到「没有 Seq Scan」（走它加 Filter），必须
+      // 点名这一个——计数查询期望新索引上的 Index Only / Bitmap 扫描。
+      expect(plan.indexNames).toContain("warranty_disputes_open_seq_idx");
+      // 两条查询都只碰 warranty_disputes：这张表上不允许任何 Seq Scan
+      expect(`${label}: ${plan.nodeTypes.join(",")}`).not.toContain("Seq Scan");
+    }
+  });
+});
+
 // 按单读账本分录走索引（#3513，PG 专属）：ledger_entries 原本只有 id 主
 // 键和 seq 唯一索引，claimJobRefundedNotice、listRegistrableRefundEntries
 // 按 job_id 过滤都全表扫；账本只追加不删，规模线性增长。EXPLAIN 断言走
