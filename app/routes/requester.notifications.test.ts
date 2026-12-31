@@ -1257,6 +1257,60 @@ describe("jobExpiredUnclaimed 通知（#3313）：Requester 一侧的双语文�
   });
 });
 
+describe("jobExpiringSoon 通知（#3757）：Requester 一侧的双语文案", () => {
+  /**
+   * 共用 loader 直测（写法照上面 jobExpiredUnclaimed describe 的
+   * textsOf）：造一张默认种子的 Job（标题 "Garden tidy-up"），发
+   * jobExpiringSoon 两条——一条 jobId 真实（插标题）、一条 jobId
+   * 不存在（回落编号）。文案不写金额（#27 红线），加价入口在 Job
+   * 详情页。
+   */
+  async function textsOf(lang: "en" | "zh-CN") {
+    vi.resetModules();
+    const { loadNotificationsPage } = await import(
+      "../notifications/notifications-page.server"
+    );
+    const { getServerNotifier } = await import("../core/marketplace.server");
+    const notifier = getServerNotifier() as FakeNotifier;
+    const job = await seedOpenJob(workerRouteState.repo!);
+    await publish(notifier, "requester-1", {
+      kind: "jobExpiringSoon",
+      jobId: job.id,
+    });
+    await publish(notifier, "requester-1", {
+      kind: "jobExpiringSoon",
+      jobId: "job-gone",
+    });
+    const user: User = {
+      id: "requester-1",
+      phone: "+64210000001",
+      role: "requester",
+      sessionVersion: 0,
+      createdAt: new Date(),
+    };
+    const data = await loadNotificationsPage(
+      user,
+      lang,
+      new URL("http://x/requester/notifications"),
+    );
+    return data.rows.map((row) => row.text).reverse();
+  }
+
+  it("en：完整文案带 Job 标题，标题取不到时回落 Job 编号", async () => {
+    expect(await textsOf("en")).toEqual([
+      'No worker has grabbed job "Garden tidy-up" yet. It expires within 24 hours; you can raise the price to attract workers.',
+      'No worker has grabbed job "job-gone" yet. It expires within 24 hours; you can raise the price to attract workers.',
+    ]);
+  });
+
+  it("zh-CN：完整文案带 Job 标题（Worker 照译名表写「工人」、Job 写「工单」）", async () => {
+    expect(await textsOf("zh-CN")).toEqual([
+      "工单「Garden tidy-up」将在 24 小时内过期，还没有人抢单，可以加价吸引工人。",
+      "工单「job-gone」将在 24 小时内过期，还没有人抢单，可以加价吸引工人。",
+    ]);
+  });
+});
+
 describe("jobRefundedOffline 通知（#3195）：Requester 一侧的双语文案", () => {
   /**
    * 共用 loader 直测（写法照上面 jobNoShowAutoCancelled describe 的
