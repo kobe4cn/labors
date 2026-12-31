@@ -587,7 +587,7 @@ test("定位核对场景：Worker 签到 / 完工偏离超 500 米先确认后�
   }
 
   // ---- 结案：这张单不能留在 Operator Dispute 列表里 ----
-  // 列表不按人过滤（listDisputeRows），本文件按字母序排在 main-flow 前面
+  // 列表不按人过滤（listDisputeRowsPage），本文件按字母序排在 main-flow 前面
   //（workers: 1），留下一行会改坏 main-flow #1210 写死 1 行的断言。走
   // flow.ts 夹具结案：operator-1904 提交「全退 Requester」裁决，另一位
   // Operator（四眼原则）确认，写 resolvedAt，列表不再选中。不用「Rework
