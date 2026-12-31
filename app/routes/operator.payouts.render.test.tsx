@@ -805,8 +805,8 @@ describe("打款页：zh-CN 文案", () => {
 });
 
 describe("打款页：执行打款按钮与确认弹窗（#375）", () => {
-  /** 弹窗正文四行的文字（按页面出现顺序）：Workers / Payable / Recovery /
-   *  Actual payout。en 与 zh 的标签都认，zh-CN 用例共用（#2812 起固定四行）。 */
+  /** 弹窗正文的文字（按页面出现顺序）：Workers / Payable /（扣回大于 0
+   *  时）Recovery / Actual payout。en 与 zh 的标签都认，zh-CN 用例共用。 */
   function confirmRowTexts(html: string): string[] {
     const labels = [
       "Workers to pay:",
@@ -836,13 +836,14 @@ describe("打款页：执行打款按钮与确认弹窗（#375）", () => {
     expect(html).toContain(">Cancel</button>");
   });
 
-  it("没有扣回也固定四行：Payable、Recovery deducted（-NZ$0.00）、Actual payout 依次显示，Payable 等于实付（#2812）", () => {
+  it("扣回为 0 时不显示扣回行：只有 Workers、Payable、Actual payout 三行，Payable 等于实付（#3743）", () => {
     const html = renderPayouts(WITH_HISTORY);
 
+    // confirmRowTexts 认 Recovery deducted 标签：扣回行一旦渲染就会多出
+    // 一行，toEqual 逐行比较整组三行时失败。
     expect(confirmRowTexts(html)).toEqual([
       "Workers to pay: 2",
       "Payable: NZ$1,550.00",
-      "Recovery deducted: -NZ$0.00",
       "Actual payout: NZ$1,550.00",
     ]);
   });
@@ -859,11 +860,10 @@ describe("打款页：执行打款按钮与确认弹窗（#375）", () => {
 
     expect(html).toMatch(/<button[^>]*type="button"[^>]*>.*?执行打款</s);
     expect(html).toContain("确认打款 NZ$1,550.00");
-    // 没有扣回：扣回行固定显示，是 -NZ$0.00（#2812）。
+    // 没有扣回：扣回行不显示（#3743），与英文一致只有三行。
     expect(confirmRowTexts(html)).toEqual([
       "打款工人：2",
       "应付总额：NZ$1,550.00",
-      "扣回 Recovery：-NZ$0.00",
       "实付总额：NZ$1,550.00",
     ]);
   });
