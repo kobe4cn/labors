@@ -3129,6 +3129,17 @@ export function createWarrantyClaims(deps: WarrantyClaimsDeps): WarrantyClaims {
           "no longer in refused / timedOut (concurrently reassigned), another claim on the same assignment blocks reassignment, or the claim got an unresolved warranty dispute",
         );
       }
+      // 另派成功后告诉发单方（WAR-046，#3664）：平台已安排其他工人返修。
+      // 参数只有 jobId、claimId，不带金额（ADR 0004）；原 Worker 不收这条
+      //（它的通知是上面 confirm 时的 warrantyRecoveryRecorded），另派
+      // Worker 也不收（到确认才有 warrantyClaimClosed）。门禁、被指派者
+      // 校验与状态冲突的抛错都在写库之前，被拒时天然不发；通知失败只在
+      // notifyRequesterSide 里记日志，不能回滚已写库的另派。
+      await notifyRequesterSide(notifier, repo, next, {
+        kind: "warrantyRepairReassigned",
+        jobId: next.jobId,
+        claimId: next.id,
+      });
       return next;
     },
 
