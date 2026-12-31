@@ -1604,9 +1604,14 @@ export function warrantyClaimStoreContract(
 
       expect(await store.listRepairsByClaims([])).toEqual([]);
       expect(
-        (await store.listRepairsByClaims(["not-a-uuid", saved.id])).map(
-          (r) => r.id,
-        ),
+        (
+          await store.listRepairsByClaims([
+            "not-a-uuid",
+            // 含 NUL 的串直接交给 PG 会抛编码错误：锁住 isPlausibleId 过滤
+            "bad\u0000id",
+            saved.id,
+          ])
+        ).map((r) => r.id),
       ).toEqual([repair!.id]);
       // 形状合法但不存在（或属于别的 Claim）的 id 查不到东西
       expect(
