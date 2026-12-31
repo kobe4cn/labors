@@ -70,6 +70,13 @@ const zhCN: Record<keyof typeof enOperatorJobDetail, string> = {
   "operator.jobDetail.events.event.warrantyRaised": "提出返修申请",
   "operator.jobDetail.events.event.warrantyResponded": "响应返修申请",
   "operator.jobDetail.events.event.warrantyRepairSubmitted": "提交返修",
+  // 另派返修事件（#3671）：返修单上每个留痕动作一行——财务另派、另派的
+  // 工人提交（相关人是返修单上的 Worker，不是申请上的原 Worker）、财务
+  // 取消；超时结束的返修单没有取消行。Worker 照译名表写「工人」。
+  "operator.jobDetail.events.event.warrantyRepairAssigned": "另派返修",
+  "operator.jobDetail.events.event.warrantyReassignedRepairSubmitted":
+    "另派工人提交返修",
+  "operator.jobDetail.events.event.warrantyRepairCancelled": "另派返修已取消",
   "operator.jobDetail.events.event.warrantyClosed": "关闭返修申请",
   // 没有操作人的系统行（打回到期自动转 disputed；返修申请超时关闭，含之后
   // 赔付、另派返修的申请，关闭行仍取超时时刻）的相关人。
