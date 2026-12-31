@@ -22810,7 +22810,7 @@ test.describe.serial("主链路", () => {
     );
   }
 
-  test("城区名单接口：未登录 401、Requester 与 Operator 403、跨站 400，Worker 按城市拿 LINZ 城区名；资料页伪造 Manukau + Auckland 仍 notFound（#2459）", async ({
+  test("城区名单接口：未登录 401、Requester 与 Operator 403、跨站 Origin 400 / Referer 与无来源头 403，Worker 按城市拿 LINZ 城区名；资料页伪造 Manukau + Auckland 仍 notFound（#2459）", async ({
     browser,
   }) => {
     const anonymous = await browser.newContext({
@@ -22849,14 +22849,23 @@ test.describe.serial("主链路", () => {
       await login(page, WORKER_PHONE, "/worker/me");
     }
 
-    // 跨站（#3638）：带 worker-1 会话 cookie、但 Origin 是别的站点 → 空体
-    // 400，与 /lang、/logout（#3637）一致；名单不外泄（空体已覆盖）。
-    const crossSite = await page.request.post(SUBURBS_PATH, {
-      form: { city: "Auckland" },
-      headers: { Origin: "https://evil.example" },
-    });
-    expect(crossSite.status()).toBe(400);
-    expect(await crossSite.text()).toBe("");
+    // 跨站（#3638）：带 worker-1 会话 cookie，外站 Origin / Origin: null →
+    // 空体 400，与 /lang、/logout（#3637）一致；只带外站 Referer、不带任何
+    // 来源头仍空体 403。名单不外泄（空体已覆盖）。
+    const crossSiteCases: Array<[string, Record<string, string>, 400 | 403]> = [
+      ["外站 Origin", { Origin: "https://evil.example" }, 400],
+      ["Origin: null", { Origin: "null" }, 400],
+      ["只带外站 Referer", { Referer: "https://evil.example/page" }, 403],
+      ["不带任何来源头", {}, 403],
+    ];
+    for (const [label, headers, expected] of crossSiteCases) {
+      const crossSite = await page.request.post(SUBURBS_PATH, {
+        form: { city: "Auckland" },
+        headers,
+      });
+      expect(crossSite.status(), `${label}：状态码`).toBe(expected);
+      expect(await crossSite.text(), `${label}：空响应体`).toBe("");
+    }
 
     const results = await postSuburbs(page, [
       "Auckland",
