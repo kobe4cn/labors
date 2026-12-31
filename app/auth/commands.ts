@@ -2958,7 +2958,7 @@ export function commandsFor(
       // 键（#744，不区分「是 Favorite」和「Tier 够」）。
       const rows = tierOpensPriority
         ? rated.map((row, index) => {
-            // Stryker disable next-line ConditionalExpression, OptionalChaining, BlockStatement: 三处都是等价变异体——strip 对没有 opensAt 键的行恒等（条件恒假 / 删掉 return 都一样），index 越界不可能（rated 与 pageRows 同长同序，?. 改 . 不崩）（#3646）。
+            // Stryker disable next-line ConditionalExpression, OptionalChaining, BlockStatement: 条件恒假、删掉 return、?. 改 . 是等价变异体——strip 对没有 opensAt 键的行恒等，rated 与 pageRows 同长同序 index 不越界；条件恒真不等价（waiting 行留着 opensAt），由混页用例杀死，只因 disable 按 mutator 名整行排除才一并忽略（#3646）。
             if (result.pageRows[index]?.access.kind !== "waiting") {
               return row;
             }

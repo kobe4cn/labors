@@ -2851,7 +2851,6 @@ describe("命令门面的角色收口", () => {
     const { repo, marketplace } = setup();
     await createWorker(repo, "worker-1", "+64210000002");
     await saveWorkerProfileFixture(repo, "worker-1");
-    const worker = commandsFor(USERS.worker, marketplace);
     await marketplace.publishJob({
       requesterId: "requester-1",
       ...publishInput(),
