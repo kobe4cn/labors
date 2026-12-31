@@ -27975,12 +27975,16 @@ test.describe.serial("主链路", () => {
       return { context, page };
     };
     // 分组小节按 h2 标题定位（en 固定 In progress / Completed；小节始终
-    // 渲染，没有记录时空状态兜底）。
+    // 渲染，没有记录时空状态兜底）。Worker 外壳没有 <main> 地标（只有
+    // Requester / Operator 外壳有），不能用 getByRole("main") 限定。
     const sectionOf = (page: Page, heading: string) =>
-      page
-        .getByRole("main")
-        .locator("section")
-        .filter({ has: page.getByRole("heading", { name: heading }) });
+      page.locator("section").filter({
+        has: page.getByRole("heading", {
+          level: 2,
+          name: heading,
+          exact: true,
+        }),
+      });
     const cardOf = (section: Locator, assignmentId: string) =>
       section.locator(`a[href="/worker/assignments/${assignmentId}"]`);
 
