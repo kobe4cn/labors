@@ -210,6 +210,12 @@ export default {
   "common.home.description":
     "Worko connects Requesters with skilled Workers in New Zealand.",
   "common.home.login": "Log in",
+  // Logged in but users.role is outside the whitelist (AUTH-039): shown by
+  // / and /login instead of the intro / login form, with the sign-out form
+  // as the way out.
+  "common.home.invalidRole.title": "Account issue",
+  "common.home.invalidRole.body":
+    "There is a problem with your account status. Please contact support, or sign out.",
   // Pager (#3085): shared pagination bar for STR-015/017; the three
   // placeholders in summary are filled in by Pager via fillTemplate.
   "common.pager.prev": "Previous",
