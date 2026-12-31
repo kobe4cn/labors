@@ -8379,6 +8379,47 @@ describe("refundDispatchRule 的 jobRefunded 通知（#2886）", () => {
     expect(notifier.items).toEqual([]);
   });
 
+  it("网关外 succeeded 45.00 加 pending 5.00：价格行差额 40.30 单算能吸收，算上可退余额为 0 的 6.00 / 3.70 合计 50.00 就不发（#3717）", async () => {
+    const { clock, repo, payments, marketplace, notifier } = await setup();
+    vi.spyOn(console, "error").mockImplementation(() => {});
+    const { job, intentId } = await setupPaidWithPaymentFee(
+      marketplace,
+      payments,
+      repo,
+    );
+    await repo.recordGatewayRefundEvent({
+      refundId: "re_manual_3717_s45",
+      paymentIntentId: intentId,
+      amount: 4_500,
+      origin: "external",
+      status: "succeeded",
+      at: NOW,
+    });
+    await repo.recordGatewayRefundEvent({
+      refundId: "re_manual_3717_p5",
+      paymentIntentId: intentId,
+      amount: 500,
+      origin: "external",
+      status: "pending",
+      at: NOW,
+    });
+    await marketplace.cancelJob("r1", job.id);
+
+    clock.advance(3_600_000);
+    await marketplace.advanceToNow();
+
+    // 可退余额 129.70 − 50.00 = 79.70 全退给价格行；Service Fee 与
+    // Payment Fee 两条可退余额为 0，差额整条照写
+    expect(payments.refunds.map((refund) => refund.amount)).toEqual([7_970]);
+    expect(
+      (await repo.listGatewayRefundOutcomes([job.id])).shortfalls.map(
+        (record) => record.shortfall,
+      ),
+    ).toEqual([4_030, 600, 370]);
+    // 40.30 + 6.00 + 3.70 = 50.00 > succeeded 的 45.00：不发
+    expect(notifier.items).toHaveLength(0);
+  });
+
   // #3717 review：轮末比较的是「本轮差额 + 该 Job 已落库的差额」。
   // publishPaid 实收 105.00，取消前网关外 succeeded 退 50.00，再造一条
   // 80.00 的退款分录：可退余额 55.00，本轮差额 25.00，单算能被 50.00
