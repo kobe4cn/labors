@@ -49,6 +49,9 @@ import { VariationRejectedError } from "../core/variation-rejected";
 // Core 靠 name 兜底识别（isRatingAlreadyExistsError），无需同实例。
 import { RatingAlreadyExistsError } from "../core/ports";
 import type { Route } from "./+types/worker.assignments.$assignmentId";
+// #3735 同口径测试要跑收入页 loader：用它的生成类型拼参数（两个 Route
+// 泛型不同，混用会撞 Info 不兼容）。
+import type { Route as EarningsRoute } from "./+types/worker.earnings";
 import {
   allMaliciousStrings,
   controlChars,
@@ -84,6 +87,8 @@ import {
 // zh-CN 阅读者的 lang cookie（值是签名的，不能手拼 lang=zh-CN）。
 import { serializeLangCookie } from "../i18n/lang.server";
 import { formatCheckInOpensAt } from "../i18n/datetime";
+import { formatNzd } from "../i18n/money";
+import { BREAKDOWN_KEYS } from "../worker/assignment-funds";
 
 vi.mock("../db/repository.server", () => workerRouteRepositoryModule());
 vi.mock("../core/marketplace.server", () => workerRouteMarketplaceModule());
@@ -6109,7 +6114,7 @@ describe("/worker/assignments/:assignmentId loader：已批准 Variation（#1780
     vi.useRealTimers();
   });
 
-  it("最后一条已批准且 checkedIn：approvedVariation 带 formatNzd 的金额", async () => {
+  it("最后一条已批准且 checkedIn：approvedVariation 带 formatNzd 的金额与说明", async () => {
     const { loader, commitLogin, marketplace } = await loadAssignment();
     await seedWorkerRouteUsers(workerRouteState.repo!);
     const checkedIn = await seedSecuredCheckedInAssignment(marketplace);
@@ -6122,13 +6127,22 @@ describe("/worker/assignments/:assignmentId loader：已批准 Variation（#1780
 
     const result = (await loader(
       assignmentLoaderArgs(checkedIn.id, { Cookie: cookie }),
-    )) as { approvedVariation: { amount: string } | null };
+    )) as {
+      approvedVariation: Array<{
+        amount: string;
+        note: string;
+        noteLang: string;
+      }> | null;
+    };
 
-    // 金额在服务端格式化（组件不格式化金额），en 为 NZ$50.00。
-    expect(result.approvedVariation).toEqual({ amount: "NZ$50.00" });
+    // 金额在服务端格式化（组件不格式化金额），en 为 NZ$50.00；说明按
+    // 原文下发（用户内容，#5）。
+    expect(result.approvedVariation).toEqual([
+      { amount: "NZ$50.00", note: "Tap replacement", noteLang: "en" },
+    ]);
   });
 
-  it("批准后又提了一条新的（最后一条 pending）：approvedVariation 为 null", async () => {
+  it("批准后又提了一条新的（最后一条 pending）：approvedVariation 为空（待批准卡接管）", async () => {
     const { loader, commitLogin, marketplace } = await loadAssignment();
     await seedWorkerRouteUsers(workerRouteState.repo!);
     const checkedIn = await seedSecuredCheckedInAssignment(marketplace);
@@ -6145,12 +6159,12 @@ describe("/worker/assignments/:assignmentId loader：已批准 Variation（#1780
 
     const result = (await loader(
       assignmentLoaderArgs(checkedIn.id, { Cookie: cookie }),
-    )) as { approvedVariation: { amount: string } | null };
+    )) as { approvedVariation: unknown[] | null };
 
-    expect(result.approvedVariation).toBeNull();
+    expect(result.approvedVariation).toEqual([]);
   });
 
-  it("最后一条被拒：approvedVariation 为 null", async () => {
+  it("最后一条被拒：approvedVariation 为空（被拒卡接管）", async () => {
     const { loader, commitLogin, marketplace } = await loadAssignment();
     await seedWorkerRouteUsers(workerRouteState.repo!);
     const checkedIn = await seedSecuredCheckedInAssignment(marketplace);
@@ -6163,12 +6177,12 @@ describe("/worker/assignments/:assignmentId loader：已批准 Variation（#1780
 
     const result = (await loader(
       assignmentLoaderArgs(checkedIn.id, { Cookie: cookie }),
-    )) as { approvedVariation: { amount: string } | null };
+    )) as { approvedVariation: unknown[] | null };
 
-    expect(result.approvedVariation).toBeNull();
+    expect(result.approvedVariation).toEqual([]);
   });
 
-  it("不是 checkedIn（批准后已提交完工）：approvedVariation 为 null", async () => {
+  it("不是 checkedIn（批准后已提交完工、待验收）：approvedVariation 为空（#3735 口径：验收后才保留卡片）", async () => {
     const { loader, commitLogin, marketplace } = await loadAssignment();
     await seedWorkerRouteUsers(workerRouteState.repo!);
     const checkedIn = await seedSecuredCheckedInAssignment(marketplace);
@@ -6185,9 +6199,406 @@ describe("/worker/assignments/:assignmentId loader：已批准 Variation（#1780
 
     const result = (await loader(
       assignmentLoaderArgs(checkedIn.id, { Cookie: cookie }),
-    )) as { approvedVariation: { amount: string } | null };
+    )) as { status: string; approvedVariation: unknown[] | null };
 
-    expect(result.approvedVariation).toBeNull();
+    expect(result.status).toBe("evidenceSubmitted");
+    expect(result.approvedVariation).toEqual([]);
+  });
+});
+
+describe("/worker/assignments/:assignmentId loader：验收后保留已批准 Variation（#3735）", () => {
+  /** 已批准一条 NZ$50 的 Variation 并推进到 accepted 的单。 */
+  async function seedAcceptedWithApprovedVariation(
+    marketplace: Marketplace,
+  ): Promise<Assignment> {
+    const checkedIn = await seedSecuredCheckedInAssignment(marketplace);
+    await marketplace.proposeVariation("worker-1", checkedIn.id, {
+      amount: 5000,
+      note: { text: "Tap replacement", lang: "en" },
+    });
+    await marketplace.approveVariation("requester-1", checkedIn.id);
+    await marketplace.submitCompletionEvidence("worker-1", checkedIn.id, {
+      photos: [withCapture(new Uint8Array([1])), withCapture(new Uint8Array([2]))],
+      note: { text: "All done.", lang: "en" },
+    });
+    return marketplace.accept("requester-1", checkedIn.id);
+  }
+
+  it("accepted（已验收）：已批准的 Variation 保留为只读卡片，金额与说明都在", async () => {
+    const { loader, commitLogin, marketplace } = await loadAssignment();
+    await seedWorkerRouteUsers(workerRouteState.repo!);
+    const accepted = await seedAcceptedWithApprovedVariation(marketplace);
+    const cookie = await commitLogin(new Request("http://x/"), "worker-1");
+
+    const result = (await loader(
+      assignmentLoaderArgs(accepted.id, { Cookie: cookie }),
+    )) as {
+      status: string;
+      approvedVariation: Array<{
+        amount: string;
+        note: string;
+        noteLang: string;
+        noteEn?: string;
+      }>;
+    };
+
+    expect(result.status).toBe("accepted");
+    expect(result.approvedVariation).toEqual([
+      { amount: "NZ$50.00", note: "Tap replacement", noteLang: "en" },
+    ]);
+  });
+
+  it("disputed（裁决经财务确认结案）：已批准的 Variation 同样保留", async () => {
+    const { loader, commitLogin, marketplace } = await loadAssignment();
+    await seedWorkerRouteUsers(workerRouteState.repo!);
+    const checkedIn = await seedSecuredCheckedInAssignment(marketplace);
+    await marketplace.proposeVariation("worker-1", checkedIn.id, {
+      amount: 5000,
+      note: { text: "Tap replacement", lang: "en" },
+    });
+    await marketplace.approveVariation("requester-1", checkedIn.id);
+    await marketplace.submitCompletionEvidence("worker-1", checkedIn.id, {
+      photos: [withCapture(new Uint8Array([1])), withCapture(new Uint8Array([2]))],
+      note: { text: "All done.", lang: "en" },
+    });
+    await marketplace.reject("requester-1", checkedIn.id, {
+      reason: { text: "Not clean.", lang: "en" },
+      photos: [new Uint8Array([7, 7])],
+    });
+    const disputed = await marketplace.raiseDispute("worker-1", checkedIn.id);
+    await verdictDispute(disputed.id, { confirm: true, kind: "payWorker" });
+    const cookie = await commitLogin(new Request("http://x/"), "worker-1");
+
+    const result = (await loader(
+      assignmentLoaderArgs(disputed.id, { Cookie: cookie }),
+    )) as {
+      status: string;
+      disputeView: { kind: string } | null;
+      approvedVariation: Array<{ amount: string; note: string }>;
+    };
+
+    expect(result.status).toBe("disputed");
+    // 造数核对：资金裁决已结案（disputeView 是 resolved），卡片仍保留。
+    expect(result.disputeView?.kind).toBe("resolved");
+    expect(result.approvedVariation).toEqual([
+      { amount: "NZ$50.00", note: "Tap replacement", noteLang: "en" },
+    ]);
+  });
+
+  it("accepted 有两条已批准的 Variation：按提出顺序全部列出", async () => {
+    const { loader, commitLogin, marketplace } = await loadAssignment();
+    await seedWorkerRouteUsers(workerRouteState.repo!);
+    const checkedIn = await seedSecuredCheckedInAssignment(marketplace);
+    await marketplace.proposeVariation("worker-1", checkedIn.id, {
+      amount: 5000,
+      note: { text: "Tap replacement", lang: "en" },
+    });
+    await marketplace.approveVariation("requester-1", checkedIn.id);
+    await marketplace.proposeVariation("worker-1", checkedIn.id, {
+      amount: 2000,
+      note: { text: "Also repaint the fence", lang: "en" },
+    });
+    await marketplace.approveVariation("requester-1", checkedIn.id);
+    await marketplace.submitCompletionEvidence("worker-1", checkedIn.id, {
+      photos: [withCapture(new Uint8Array([1])), withCapture(new Uint8Array([2]))],
+      note: { text: "All done.", lang: "en" },
+    });
+    const accepted = await marketplace.accept("requester-1", checkedIn.id);
+    const cookie = await commitLogin(new Request("http://x/"), "worker-1");
+
+    const result = (await loader(
+      assignmentLoaderArgs(accepted.id, { Cookie: cookie }),
+    )) as { approvedVariation: Array<{ amount: string; note: string }> };
+
+    expect(result.approvedVariation).toEqual([
+      { amount: "NZ$50.00", note: "Tap replacement", noteLang: "en" },
+      { amount: "NZ$20.00", note: "Also repaint the fence", noteLang: "en" },
+    ]);
+  });
+
+  it("accepted 没有 Variation：approvedVariation 为空（不渲染卡片）", async () => {
+    const { loader, commitLogin, marketplace } = await loadAssignment();
+    await seedWorkerRouteUsers(workerRouteState.repo!);
+    const accepted = await seedAcceptedAssignment(marketplace);
+    const cookie = await commitLogin(new Request("http://x/"), "worker-1");
+
+    const result = (await loader(
+      assignmentLoaderArgs(accepted.id, { Cookie: cookie }),
+    )) as { approvedVariation: unknown[] };
+
+    expect(result.approvedVariation).toEqual([]);
+  });
+
+  it("非英文说明的已批准卡片：原文下发、带英文版本（noteEn）", async () => {
+    const { loader, commitLogin, marketplace } = await loadAssignment();
+    await seedWorkerRouteUsers(workerRouteState.repo!);
+    const checkedIn = await seedSecuredCheckedInAssignment(marketplace);
+    await marketplace.proposeVariation("worker-1", checkedIn.id, {
+      amount: 5000,
+      note: { text: "换水龙头", lang: "zh-CN" },
+      // 非英文说明提出时必须带英文版本（#931 的 Core 规则）。
+      noteEn: "Tap replacement",
+    });
+    await marketplace.approveVariation("requester-1", checkedIn.id);
+    await marketplace.submitCompletionEvidence("worker-1", checkedIn.id, {
+      photos: [withCapture(new Uint8Array([1])), withCapture(new Uint8Array([2]))],
+      note: { text: "All done.", lang: "en" },
+    });
+    const accepted = await marketplace.accept("requester-1", checkedIn.id);
+    const cookie = await commitLogin(new Request("http://x/"), "worker-1");
+
+    const result = (await loader(
+      assignmentLoaderArgs(accepted.id, { Cookie: cookie }),
+    )) as {
+      approvedVariation: Array<{
+        note: string;
+        noteLang: string;
+        noteEn?: string;
+      }>;
+    };
+
+    expect(result.approvedVariation).toHaveLength(1);
+    expect(result.approvedVariation[0]!.note).toBe("换水龙头");
+    expect(result.approvedVariation[0]!.noteLang).toBe("zh-CN");
+    expect(result.approvedVariation[0]!.noteEn).toBeTypeOf("string");
+  });
+});
+
+describe("/worker/assignments/:assignmentId loader：实得金额与 Earnings 同口径（#3735）", () => {
+  /** 详情页实得金额卡的形状（金额都是 loader formatNzd 的串）。 */
+  type EarnedView = {
+    total: string;
+    breakdown: Array<{ key: string; amount: string }>;
+  } | null;
+  /** 收入页按单行的形状（amount / breakdown 是 cents）。 */
+  type FundsRow = {
+    jobId: string;
+    amount: number;
+    breakdown: Record<(typeof BREAKDOWN_KEYS)[number], number>;
+    status: string;
+  };
+
+  /** loadAssignment 之上再加载收入页 loader：同一份 repo、同一登录态。 */
+  async function loadBoth() {
+    const detail = await loadAssignment();
+    const { loader: earningsLoader } = await import("./worker.earnings");
+    return { ...detail, earningsLoader };
+  }
+
+  function earningsLoaderArgs(cookie: string): EarningsRoute.LoaderArgs {
+    return {
+      request: new Request("http://x/worker/earnings", {
+        headers: { Cookie: cookie },
+      }),
+      params: {},
+      context: {},
+    } as EarningsRoute.LoaderArgs;
+  }
+
+  /** 跑收入页 loader，按 jobId 找该单的行（先断言恰有一行）。 */
+  async function earningsRow(
+    earningsLoader: (args: EarningsRoute.LoaderArgs) => Promise<unknown>,
+    cookie: string,
+    jobId: string,
+  ): Promise<FundsRow> {
+    const result = (await earningsLoader(earningsLoaderArgs(cookie))) as {
+      assignmentFunds: FundsRow[];
+    };
+    const rows = result.assignmentFunds.filter((row) => row.jobId === jobId);
+    expect(rows).toHaveLength(1);
+    return rows[0]!;
+  }
+
+  /** 核心断言：详情页 earned 与收入页该行金额格式化后相等、分项逐项
+   *  相等（顺序按 BREAKDOWN_KEYS，只比非 0 项）。 */
+  function expectEarnedMatchesRow(earned: EarnedView, row: FundsRow): void {
+    expect(earned).not.toBeNull();
+    expect(earned!.total).toBe(formatNzd(row.amount, "en"));
+    const expected = BREAKDOWN_KEYS.filter(
+      (key) => row.breakdown[key] !== 0,
+    ).map((key) => ({ key, amount: formatNzd(row.breakdown[key]!, "en") }));
+    expect(earned!.breakdown).toEqual(expected);
+  }
+
+  it("普通验收：实得金额与 Earnings 行相等（Job price 分项）", async () => {
+    const { loader, commitLogin, marketplace, earningsLoader } =
+      await loadBoth();
+    await seedWorkerRouteUsers(workerRouteState.repo!);
+    const accepted = await seedAcceptedAssignment(marketplace);
+    const cookie = await commitLogin(new Request("http://x/"), "worker-1");
+
+    const detail = (await loader(
+      assignmentLoaderArgs(accepted.id, { Cookie: cookie }),
+    )) as { earned: EarnedView };
+    const row = await earningsRow(earningsLoader, cookie, accepted.jobId);
+
+    expect(row.status).toBe("payable");
+    expectEarnedMatchesRow(detail.earned, row);
+    // 造数核对：普通验收的分项只有 Job price（默认价 NZ$120.00）。
+    expect(detail.earned!.breakdown).toEqual([
+      { key: "jobPrice", amount: "NZ$120.00" },
+    ]);
+  });
+
+  it("含已批准 Variation：合计含 Variation，分项列出 Job price 与 Variation", async () => {
+    const { loader, commitLogin, marketplace, earningsLoader } =
+      await loadBoth();
+    await seedWorkerRouteUsers(workerRouteState.repo!);
+    const checkedIn = await seedSecuredCheckedInAssignment(marketplace);
+    await marketplace.proposeVariation("worker-1", checkedIn.id, {
+      amount: 2500,
+      note: { text: "Extra weeding", lang: "en" },
+    });
+    await marketplace.approveVariation("requester-1", checkedIn.id);
+    await marketplace.submitCompletionEvidence("worker-1", checkedIn.id, {
+      photos: [withCapture(new Uint8Array([1])), withCapture(new Uint8Array([2]))],
+      note: { text: "All done.", lang: "en" },
+    });
+    const accepted = await marketplace.accept("requester-1", checkedIn.id);
+    const cookie = await commitLogin(new Request("http://x/"), "worker-1");
+
+    const detail = (await loader(
+      assignmentLoaderArgs(accepted.id, { Cookie: cookie }),
+    )) as { earned: EarnedView };
+    const row = await earningsRow(earningsLoader, cookie, accepted.jobId);
+
+    expectEarnedMatchesRow(detail.earned, row);
+    // E2 场景：合计 = 工单价格 NZ$120.00 + Variation NZ$25.00。
+    expect(detail.earned!.total).toBe("NZ$145.00");
+    expect(detail.earned!.breakdown).toEqual([
+      { key: "jobPrice", amount: "NZ$120.00" },
+      { key: "variation", amount: "NZ$25.00" },
+    ]);
+  });
+
+  it("含返修费（质保改派给本人）：详情页与 Earnings 行同含 Repair fee 分项", async () => {
+    const { loader, commitLogin, marketplace, earningsLoader } =
+      await loadBoth();
+    await seedWorkerRouteUsers(workerRouteState.repo!);
+    const accepted = await seedAcceptedAssignment(marketplace);
+    // 直接落一条 Guarantee 出资的返修费账（memo 写法照 app/core/
+    // warranty-claim.ts confirmAssignedRepair，含 claimId 与原 Worker id；
+    // 写法同 worker.earnings.test.ts 的 #3446 用例）。
+    await workerRouteState.repo!.appendLedgerEntry({
+      at: new Date("2027-01-12T09:00:00Z"),
+      from: "GUARANTEE",
+      to: "PAYABLE:worker-1",
+      amount: 4000,
+      jobId: accepted.jobId,
+      memo:
+        "Repair fee payout for warranty claim wc-secret-claim to worker worker-2",
+    });
+    const cookie = await commitLogin(new Request("http://x/"), "worker-1");
+
+    const detail = (await loader(
+      assignmentLoaderArgs(accepted.id, { Cookie: cookie }),
+    )) as { earned: EarnedView };
+    const row = await earningsRow(earningsLoader, cookie, accepted.jobId);
+
+    expectEarnedMatchesRow(detail.earned, row);
+    // 合计 = Job price + 返修费，memo（claimId、别人的 Worker id）不下发。
+    expect(detail.earned!.total).toBe("NZ$160.00");
+    expect(detail.earned!.breakdown).toEqual([
+      { key: "jobPrice", amount: "NZ$120.00" },
+      { key: "repairFee", amount: "NZ$40.00" },
+    ]);
+    expect(JSON.stringify(detail)).not.toContain("wc-secret-claim");
+    expect(JSON.stringify(detail)).not.toContain("worker-2");
+  });
+
+  it("Dispute 拆分（结案）：详情页与 Earnings 行同含 Dispute 裁决分项", async () => {
+    const { loader, commitLogin, marketplace, earningsLoader } =
+      await loadBoth();
+    await seedWorkerRouteUsers(workerRouteState.repo!);
+    const disputed = await seedDisputedAssignment(marketplace);
+    await verdictDispute(disputed.id, {
+      confirm: true,
+      kind: "split",
+      workerBps: 6000,
+    });
+    const cookie = await commitLogin(new Request("http://x/"), "worker-1");
+
+    const detail = (await loader(
+      assignmentLoaderArgs(disputed.id, { Cookie: cookie }),
+    )) as { earned: EarnedView };
+    const row = await earningsRow(earningsLoader, cookie, disputed.jobId);
+
+    expectEarnedMatchesRow(detail.earned, row);
+    // 造数核对：拆分基数 NZ$120.00 × 60% = NZ$72.00，分项只有裁决。
+    expect(detail.earned!.total).toBe("NZ$72.00");
+    expect(detail.earned!.breakdown).toEqual([
+      { key: "dispute", amount: "NZ$72.00" },
+    ]);
+  });
+
+  it("Call-out Fee（签到后被发单方取消）：详情页与 Earnings 行同含 Call-out 分项", async () => {
+    const { loader, commitLogin, marketplace, earningsLoader } =
+      await loadBoth();
+    await seedWorkerRouteUsers(workerRouteState.repo!);
+    const checkedIn = await seedSecuredCheckedInAssignment(marketplace, {
+      checkInInWindowWithLocation: true,
+    });
+    await marketplace.cancelJob("requester-1", checkedIn.jobId);
+    const cookie = await commitLogin(new Request("http://x/"), "worker-1");
+
+    const detail = (await loader(
+      assignmentLoaderArgs(checkedIn.id, { Cookie: cookie }),
+    )) as { earned: EarnedView };
+    const row = await earningsRow(earningsLoader, cookie, checkedIn.jobId);
+
+    expectEarnedMatchesRow(detail.earned, row);
+    // 造数核对：账本实付 Call-out 4000 分（同 #3027 用例的口径）。
+    expect(detail.earned!.total).toBe("NZ$40.00");
+    expect(detail.earned!.breakdown).toEqual([
+      { key: "callOutFee", amount: "NZ$40.00" },
+    ]);
+  });
+
+  it("已锁定（checkedIn 已托管、未结算）：earned 为 null，不渲染卡片", async () => {
+    const { loader, commitLogin, marketplace } = await loadAssignment();
+    await seedWorkerRouteUsers(workerRouteState.repo!);
+    const checkedIn = await seedSecuredCheckedInAssignment(marketplace);
+    const cookie = await commitLogin(new Request("http://x/"), "worker-1");
+
+    const result = (await loader(
+      assignmentLoaderArgs(checkedIn.id, { Cookie: cookie }),
+    )) as { earned: EarnedView };
+
+    expect(result.earned).toBeNull();
+  });
+
+  it("grabbed（还没签到）：earned 为 null", async () => {
+    const { loader, commitLogin } = await loadAssignment();
+    await seedWorkerRouteUsers(workerRouteState.repo!);
+    const { assignment } = await seedGrabbedAssignment();
+    const cookie = await commitLogin(new Request("http://x/"), "worker-1");
+
+    const result = (await loader(
+      assignmentLoaderArgs(assignment.id, { Cookie: cookie }),
+    )) as { earned: EarnedView };
+
+    expect(result.earned).toBeNull();
+  });
+
+  it("实得金额卡查库次数固定：listLedgerEntriesForJob 恰 1 次、不整表读", async () => {
+    const { loader, commitLogin, marketplace } = await loadAssignment();
+    await seedWorkerRouteUsers(workerRouteState.repo!);
+    const accepted = await seedAcceptedAssignment(marketplace);
+    const repo = workerRouteState.repo!;
+    const forJobSpy = vi.spyOn(repo, "listLedgerEntriesForJob");
+    const counted = countingProxy(repo);
+    workerRouteState.repo = counted.proxy;
+    counted.reset();
+    const cookie = await commitLogin(new Request("http://x/"), "worker-1");
+
+    const result = (await loader(
+      assignmentLoaderArgs(accepted.id, { Cookie: cookie }),
+    )) as { earned: { total: string } | null };
+
+    expect(result.earned).not.toBeNull();
+    expect(counted.calls.listLedgerEntries).toBeUndefined();
+    expect(forJobSpy).toHaveBeenCalledTimes(1);
+    expect(forJobSpy.mock.calls[0]![0]).toBe(accepted.jobId);
   });
 });
 
@@ -6395,9 +6806,20 @@ function renderPage(
       translatedNote?: string;
     } | null;
     rejectedVariation?: boolean;
-    /** #1780 最后一条 Variation 已批准（checkedIn 才下发）：缺省 null
-     * （不渲染「已批准」卡片）。 */
-    approvedVariation?: { amount: string } | null;
+    /** #1780、#3735 已批准的 Variation 只读卡片（checkedIn 最后一条；
+     * accepted / disputed 全部已批准的）：缺省 []（不渲染卡片）。 */
+    approvedVariation?: Array<{
+      amount: string;
+      note: string;
+      noteLang: string;
+      noteEn?: string;
+    }> | null;
+    /** #3735 实得金额卡：合计与分项金额都是 loader formatNzd 的串；
+     * 缺省 null（不渲染卡片）。 */
+    earned?: {
+      total: string;
+      breakdown: Array<{ key: string; amount: string }>;
+    } | null;
     withdrawCallOutFee?: string | null;
     abandonSeverity?: "light" | "heavy" | "afterStart" | null;
     address?: {
@@ -6500,7 +6922,7 @@ function renderPage(
             lastRejection: hydration.lastRejection ?? null,
             pendingVariation: hydration.pendingVariation ?? null,
             rejectedVariation: hydration.rejectedVariation ?? false,
-            approvedVariation: hydration.approvedVariation ?? null,
+            approvedVariation: hydration.approvedVariation ?? [],
             withdrawCallOutFee: hydration.withdrawCallOutFee ?? null,
             abandonSeverity: hydration.abandonSeverity ?? null,
             address:
@@ -6535,6 +6957,8 @@ function renderPage(
             // #3130 免责退出且 Job 已取消（缺省 false：旧用例徽章照旧）。
             withdrewPenaltyFree: hydration.withdrewPenaltyFree ?? false,
             cancelledCallOutFee: hydration.cancelledCallOutFee ?? null,
+            // #3735 实得金额卡（缺省 null：旧用例不渲染）。
+            earned: hydration.earned ?? null,
             // #1569 返修区块（已验收才查 Claim；缺省空列表，不渲染区块）。
             warrantyClaims: hydration.warrantyClaims ?? [],
             // #1619 签到开放判定（缺省已开放，旧用例按钮可用、无提示）。
@@ -7148,7 +7572,9 @@ describe("/worker/assignments/:assignmentId 页面：已批准 Variation 卡片�
     const html = await renderApprovedPage({
       status: "checkedIn",
       lang: "zh-CN",
-      approvedVariation: { amount: "NZ$50.00" },
+      approvedVariation: [
+        { amount: "NZ$50.00", note: "换水龙头", noteLang: "zh-CN" },
+      ],
     });
 
     expect(h3Count(html, "Variation 已批准")).toBe(1);
@@ -7162,7 +7588,7 @@ describe("/worker/assignments/:assignmentId 页面：已批准 Variation 卡片�
     const html = await renderApprovedPage({
       status: "checkedIn",
       lang: "zh-CN",
-      approvedVariation: null,
+      approvedVariation: [],
       pendingVariation: { amount: "NZ$20.00", note: "需要重刷围栏" },
     });
 
@@ -7174,7 +7600,7 @@ describe("/worker/assignments/:assignmentId 页面：已批准 Variation 卡片�
     const html = await renderApprovedPage({
       status: "checkedIn",
       lang: "zh-CN",
-      approvedVariation: null,
+      approvedVariation: [],
       rejectedVariation: true,
       withdrawCallOutFee: null,
     });
@@ -7187,11 +7613,80 @@ describe("/worker/assignments/:assignmentId 页面：已批准 Variation 卡片�
     const html = await renderApprovedPage({
       status: "checkedIn",
       lang: "en",
-      approvedVariation: { amount: "NZ$50.00" },
+      approvedVariation: [
+        { amount: "NZ$50.00", note: "Tap replacement", noteLang: "en" },
+      ],
     });
 
     expect(h3Count(html, "Variation approved")).toBe(1);
     expect(h3Count(html, "Variation 已批准")).toBe(0);
+  });
+
+  // #3735：验收后已批准的 Variation 卡片保留（只读，无操作按钮）。
+  it("accepted 已批准的 Variation：卡片保留（#3735），金额与说明都在，卡片里没有按钮和表单", async () => {
+    const html = await renderApprovedPage({
+      status: "accepted",
+      lang: "zh-CN",
+      approvedVariation: [
+        { amount: "NZ$25.00", note: "加一次除草", noteLang: "zh-CN" },
+      ],
+    });
+
+    expect(h3Count(html, "Variation 已批准")).toBe(1);
+    expect(html).toContain("NZ$25.00");
+    expect(html).toContain("加一次除草");
+    // 只读：验收后不出任何操作按钮与表单（默认 hydration 无别的表单）。
+    expect(html).not.toContain("<button");
+    expect(formTags(html)).toEqual([]);
+  });
+
+  it("disputed（裁决结案）已批准的 Variation：卡片同样保留（#3735）", async () => {
+    const html = await renderApprovedPage({
+      status: "disputed",
+      lang: "zh-CN",
+      approvedVariation: [
+        { amount: "NZ$25.00", note: "加一次除草", noteLang: "zh-CN" },
+      ],
+    });
+
+    expect(h3Count(html, "Variation 已批准")).toBe(1);
+    expect(html).toContain("NZ$25.00");
+  });
+
+  it("accepted 两条已批准的 Variation：两张只读卡片都保留，金额各自显示（#3735）", async () => {
+    const html = await renderApprovedPage({
+      status: "accepted",
+      lang: "zh-CN",
+      approvedVariation: [
+        { amount: "NZ$25.00", note: "加一次除草", noteLang: "zh-CN" },
+        { amount: "NZ$10.00", note: "补浇水", noteLang: "zh-CN" },
+      ],
+    });
+
+    expect(h3Count(html, "Variation 已批准")).toBe(2);
+    expect(html).toContain("NZ$25.00");
+    expect(html).toContain("NZ$10.00");
+    expect(html).toContain("补浇水");
+    expect(html).not.toContain("<button");
+  });
+
+  it("accepted 有英文版本（noteEn）的已批准卡片：以英文版本为主文字（VariationNoteText 口径）", async () => {
+    const html = await renderApprovedPage({
+      status: "accepted",
+      lang: "zh-CN",
+      approvedVariation: [
+        {
+          amount: "NZ$25.00",
+          note: "加一次除草",
+          noteLang: "zh-CN",
+          noteEn: "One extra weeding visit",
+        },
+      ],
+    });
+
+    expect(h3Count(html, "Variation 已批准")).toBe(1);
+    expect(html).toContain("One extra weeding visit");
+    expect(html).toContain("加一次除草");
   });
 });
 

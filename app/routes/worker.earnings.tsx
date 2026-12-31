@@ -33,7 +33,9 @@ import type {
   AssignmentFundBreakdown,
   AssignmentFundStatus,
 } from "../worker/assignment-funds";
-import { workerAssignmentFunds } from "../worker/assignment-funds";
+// 分项展示顺序（#2811、#3446）收进 assignment-funds：详情页的实得金额
+// 卡（#3735）与这里共用同一份，两处分项顺序不会分叉。
+import { BREAKDOWN_KEYS, workerAssignmentFunds } from "../worker/assignment-funds";
 import { workerEarnings } from "../worker/earnings";
 
 /** loader 下发给组件的 Payout 行：时间在服务端按界面语言格式化；金额仍
@@ -59,17 +61,6 @@ type AssignmentFundView = {
   breakdown: AssignmentFundBreakdown;
   status: AssignmentFundStatus;
 };
-
-// 分项展示顺序（#2811、#3446）：金额下方逐行列出非 0 项；返修费、
-// Dispute 裁决排在「其他调整」之前。
-const BREAKDOWN_KEYS = [
-  "jobPrice",
-  "variation",
-  "callOutFee",
-  "repairFee",
-  "dispute",
-  "other",
-] as const;
 
 // 资金状态 → 徽章状态：已打款复用 paidOut，其余在 UI 层各有一个
 // funds* 徽章（app/ui/status-badge.tsx）。

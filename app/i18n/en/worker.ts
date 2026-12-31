@@ -468,6 +468,11 @@ export default {
   // checkedIn 显示，金额由 loader formatNzd 后拼接。
   "worker.assignment.variation.approved.title": "Variation approved",
   "worker.assignment.variation.approved.amountLabel": "Additional amount",
+  // 实得金额卡（#3735 WRK-065）：已结算单的工人实得金额与构成，合计与
+  // 分项金额由 loader formatNzd，分项标签复用 worker.earnings.list.
+  // breakdown.*（按单列表同一套，两处口径对得上）。
+  "worker.assignment.earned.title": "Amount to you",
+  "worker.assignment.earned.total": "Total",
   "worker.assignment.variation.withdraw.submit": "Withdraw without penalty",
   "worker.assignment.variation.withdraw.callOutFee":
     "Call-out Fee for withdrawing:",
