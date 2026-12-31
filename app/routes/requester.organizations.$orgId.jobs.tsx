@@ -14,6 +14,7 @@ import type { Route } from "./+types/requester.organizations.$orgId.jobs";
 import { commandsFor } from "../auth/commands";
 import { requireRole } from "../auth/session.server";
 import {
+  getServerDisputes,
   getServerMarketplace,
   getServerOrganizations,
 } from "../core/marketplace.server";
@@ -22,6 +23,7 @@ import { t } from "../i18n";
 import { formatTimeWindow } from "../i18n/datetime";
 import { getLang } from "../i18n/lang.server";
 import { DataTable, type DataTableColumn } from "../ui/data-table";
+import { disputeBadgeStatus } from "../ui/dispute-badge";
 import { EmptyState } from "../ui/empty-state";
 import { ClipboardList } from "../ui/icons";
 import { Card } from "../ui/card";
@@ -56,8 +58,9 @@ type OrgJobRow = {
   id: string;
   title: string;
   // 展示状态（requesterJobRows 的窄类型）：Requester 视角只出现
-  // Job / Assignment 状态。
-  status: JobStatus | AssignmentStatus;
+  // Job / Assignment 状态；#3652 起 disputed 行的 Dispute 已结案时换成
+  // Dispute 结案徽章 disputeResolved（不是状态，口径见 dispute-badge.ts）。
+  status: JobStatus | AssignmentStatus | "disputeResolved";
   /** 送货类 Job：checkedIn 的徽章换取货文案（#958 拆 3）。 */
   isDelivery: boolean;
   timeWindow: string;
@@ -94,13 +97,32 @@ export async function loader({ request, params }: Route.LoaderArgs) {
           limit: ORG_JOBS_PAGE_SIZE,
           offset: (page - 1) * ORG_JOBS_PAGE_SIZE,
         });
+  // Dispute 结案徽章（#3652，#3641 拆 2）：disputed 行按详情页同一口径
+  // 判定（dispute-badge.ts）——当前 Assignment 的 Dispute 已结案
+  //（resolvedAt 已设）时徽章换成 disputeResolved。只挑本页 disputed 行的
+  // 当前 Assignment id，一次批量查回（#1101：查库次数不随行数、全表
+  // Assignment / Dispute 数增长，也不逐行查）；空数组不查库（store 兜
+  // 底）。写法同 app/routes/requester.jobs.tsx（#3651）；放在门禁与
+  // listOrganizationJobs 之后，403 时不碰 Dispute。
+  const resolvedAssignmentIds = await getServerDisputes().resolvedAssignmentIds(
+    current.rows.flatMap((row) =>
+      row.status === "disputed" && row.currentAssignmentId !== undefined
+        ? [row.currentAssignmentId]
+        : [],
+    ),
+  );
   const lang = await getLang(request, { user });
   // loader 数据要过 JSON 序列化：显式白名单映射，时间窗口在服务端格式化成
-  // 展示串再下发（同 app/routes/requester.jobs.tsx）。
+  // 展示串再下发（同 app/routes/requester.jobs.tsx）；currentAssignmentId
+  // 只留在服务端判徽章，不下发组件。
   const rows: OrgJobRow[] = current.rows.map((row) => ({
     id: row.id,
     title: row.title,
-    status: row.status,
+    status: disputeBadgeStatus(
+      row.status,
+      row.currentAssignmentId !== undefined &&
+        resolvedAssignmentIds.has(row.currentAssignmentId),
+    ),
     isDelivery: row.isDelivery,
     timeWindow: formatTimeWindow(row.timeWindow, lang),
     jobPriceCents: row.jobPriceCents,

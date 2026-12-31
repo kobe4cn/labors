@@ -27733,6 +27733,94 @@ test.describe.serial("主链路", () => {
     await expect(detailBadge).toHaveText("Resolved");
   });
 
+  // #3652（票面 Browser check 的沉淀，#3641 拆 2）：企业 Org jobs 列表的行
+  // 徽章与详情页同口径——Dispute 已结案的行「Resolved」（zh-CN「已结案」），
+  // 未结案的行「In dispute」（zh-CN「Dispute 中」）。不另造资金裁决（理由
+  // 同 #2163）：新建一个 Organization（requester-1 管理员），把 #2163 的
+  // 两张单临时挂到它名下（requester_id 改成 orgId），用例结束在 finally
+  // 里改回 requester-1，不影响后面的用例。入口走导航：「Organization」→
+  // 该组织行的「Jobs」。单跑（-g 过滤）时本用例不适用。
+  test("Org jobs 列表：Dispute 结案的行徽章显示 Resolved / 已结案，未结案的仍是 In dispute / Dispute 中，与详情页一致（#3652）", async () => {
+    expect(financeConfirmedJobId).not.toBe("");
+    expect(selfSubmittedRulingJobId).not.toBe("");
+    const page = requesterPage!;
+    const organization = await seedE2eOrganization("E2E Dispute Badge Org Ltd");
+    const jobIds = [financeConfirmedJobId, selfSubmittedRulingJobId];
+    const moved = await pool.query(
+      `update jobs set requester_id = $1 where id = any($2) and requester_id = 'requester-1'`,
+      [organization.id, jobIds],
+    );
+    expect(moved.rowCount).toBe(2);
+    try {
+      await page.goto("/requester/jobs/new");
+      if (page.url().includes("/login")) {
+        await login(page, REQUESTER_PHONE, "/requester/jobs/new");
+      }
+      await page
+        .getByRole("navigation", { name: "Requester main navigation" })
+        .getByRole("link", { name: "Organization" })
+        .click();
+      await expect(page).toHaveURL(/\/requester\/organizations$/);
+      const orgRow = page
+        .locator("[data-organization-row]")
+        .filter({ hasText: "E2E Dispute Badge Org Ltd" });
+      await expect(orgRow).toHaveCount(1);
+      await orgRow.getByRole("link", { name: "Jobs" }).click();
+      const jobsPath = `/requester/organizations/${organization.id}/jobs`;
+      await expect(page).toHaveURL(new RegExp(`${jobsPath}$`));
+
+      // 桌面表格行（手机卡片在 Desktop Chrome 下隐藏）：按 href 定位，先
+      // 断言行唯一，再断言行里徽章恰好一个与文案。
+      const rowOf = (id: string) =>
+        page
+          .getByRole("main")
+          .getByRole("row")
+          .filter({ has: page.locator(`a[href="/requester/jobs/${id}"]`) });
+      const rowBadge = (id: string) => rowOf(id).locator("span.rounded-full");
+      const expectRowBadge = async (id: string, label: string) => {
+        await expect(rowOf(id)).toHaveCount(1);
+        await expect(rowBadge(id)).toHaveCount(1);
+        await expect(rowBadge(id)).toHaveText(label);
+      };
+
+      await expectRowBadge(financeConfirmedJobId, "Resolved");
+      await expect(rowBadge(financeConfirmedJobId)).toHaveClass(
+        /\bbg-muted\b/,
+      );
+      await expectRowBadge(selfSubmittedRulingJobId, "In dispute");
+      await expect(rowBadge(selfSubmittedRulingJobId)).not.toHaveClass(
+        /\bbg-muted\b/,
+      );
+
+      await switchLang(page, "zh-CN", jobsPath);
+      try {
+        await expectRowBadge(financeConfirmedJobId, "已结案");
+        await expectRowBadge(selfSubmittedRulingJobId, "Dispute 中");
+      } finally {
+        await switchLang(page, "en", jobsPath);
+      }
+
+      // 与详情页一致：从列表点进结案单，标题旁徽章同为 Resolved。
+      await expectRowBadge(financeConfirmedJobId, "Resolved");
+      await rowOf(financeConfirmedJobId)
+        .locator(`a[href="/requester/jobs/${financeConfirmedJobId}"]`)
+        .click();
+      await expect(page).toHaveURL(
+        new RegExp(`/requester/jobs/${financeConfirmedJobId}$`),
+      );
+      const detailBadge = page
+        .getByRole("heading", { level: 1 })
+        .locator("span.rounded-full");
+      await expect(detailBadge).toHaveCount(1);
+      await expect(detailBadge).toHaveText("Resolved");
+    } finally {
+      await pool.query(
+        `update jobs set requester_id = 'requester-1' where id = any($1) and requester_id = $2`,
+        [jobIds, organization.id],
+      );
+    }
+  });
+
   // #2150（票面 Browser check 的沉淀）：Worker Assignment 详情页时间线——
   // 资金裁决经财务确认结案后，最后一个节点是「Resolved」（zh-CN「已结案」，
   // 与 #2163 徽章共用 common.status.disputeResolved），done、带结案时刻，
