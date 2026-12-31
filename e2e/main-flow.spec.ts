@@ -76,6 +76,7 @@ import {
   disputes,
   e2ePhotoStore,
   marketplace,
+  moveJobStartToPast,
   moveJobStartToSoon,
   pool,
   rawRepo,
@@ -37161,6 +37162,88 @@ test.describe.serial("主链路", () => {
     } finally {
       await workerContext.close();
       await requesterContext.close();
+    }
+  });
+
+  // #3795（CAN-025/CAN-042，票面 Browser check）：无人抢单、到点过期的单，
+  // general Operator 打开运营工单详情，「事件记录」多出「已过期」与过期
+  // 退款两行，相关人都是系统；退款行金额等于这张单资金流水里三条退款分录
+  //（Refund Secured Amount / Refund Service Fee / Refund Payment Fee）的
+  // 合计；切到 zh-CN 两行显示中文。退款派发状态随 Stripe 桩而定，这里只
+  // 断言金额，状态文案由路由单测覆盖。放在主链路最后：advanceRefunds()
+  // 扫整个库，不影响前面步骤的断言。Requester 与 Operator 都用本步骤专用
+  // 号（…3795x），整场唯一。
+  test("运营工单事件记录：无人抢单过期的单显示「已过期」与过期退款两行，相关人为系统、金额等于三条退款分录合计，中英文案（#3795）", async ({
+    browser,
+  }) => {
+    const requester = await repo.createUser({
+      phone: "+642100037950",
+      role: "requester",
+    });
+    await repo.createUser({
+      phone: "+642100037951",
+      role: "operator",
+      operatorPermission: "general",
+    });
+    const job = await publishE2eJob(
+      requester.id,
+      "E2E 3795 nobody-grabbed expired job",
+    );
+    await moveJobStartToPast(job.id);
+    await advanceRefunds();
+    expect((await repo.getJob(job.id))?.status).toBe("expired");
+
+    const refundMemos = [
+      "Refund Secured Amount",
+      "Refund Service Fee",
+      "Refund Payment Fee",
+    ];
+    const refunds = (await repo.listLedgerEntriesForJobs([job.id])).filter(
+      (entry) => refundMemos.includes(entry.memo),
+    );
+    expect(refunds.map((entry) => entry.memo).sort()).toEqual(
+      [...refundMemos].sort(),
+    );
+    const refundTotal = assertCents(
+      refunds.reduce((sum, entry) => sum + entry.amount, 0),
+    );
+
+    const context = await browser.newContext({
+      baseURL: process.env.E2E_BASE_URL,
+      viewport: { width: 1280, height: 800 },
+    });
+    try {
+      const page = await context.newPage();
+      const jobPath = `/operator/jobs/${job.id}`;
+      await login(page, "+642100037951", jobPath);
+      const expectRows = async (
+        lang: Lang,
+        heading: string,
+        labels: [string, string],
+        system: string,
+      ) => {
+        const table = page
+          .getByRole("heading", { level: 2, name: heading, exact: true })
+          .locator("..")
+          .getByRole("table");
+        const rows = table.locator("tbody tr");
+        // 没有 Grab 过：表里只有过期两行。
+        await expect(rows.locator("td:nth-child(1)")).toHaveText(labels);
+        await expect(rows.locator("td:nth-child(3)")).toHaveText([
+          system,
+          system,
+        ]);
+        await expect(rows.nth(0).locator("td:nth-child(4)")).toHaveText("—");
+        await expect(rows.nth(1).locator("td:nth-child(4)")).toContainText(
+          formatNzd(refundTotal, lang),
+        );
+      };
+      await switchLang(page, "en", jobPath);
+      await expectRows("en", "Events", ["Expired", "Expired refund"], "System");
+      await switchLang(page, "zh-CN", jobPath);
+      await expectRows("zh-CN", "事件记录", ["已过期", "过期退款"], "系统");
+    } finally {
+      await context.close();
     }
   });
 });
