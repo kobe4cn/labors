@@ -30,6 +30,7 @@ import {
   DisputeStateError,
   type DisputeStore,
   type DisputeVerdictConfirmation,
+  type DisputeVerdictRejection,
   type DisputeVerdictSubmission,
   assertPendingAcceptanceDisputePageQuery,
   isDisputeVerdictKind,
@@ -847,6 +848,31 @@ export class PostgresDisputeStore implements DisputeStore {
       operatorId: row.operatorId,
       reason: row.reason,
       at: row.at,
+    }));
+  }
+
+  async verdictRejectionsFor(
+    assignmentId: string,
+  ): Promise<DisputeVerdictRejection[]> {
+    // 含 NUL 的 id 会让 PG 抛错：形状不合法按「没有留痕」返回空数组
+    if (!isPlausibleId(assignmentId)) return [];
+    // 一次查询：(assignment_id, seq) 索引同时管过滤与排序，不随表变大
+    // 全表扫（#3645 的证据页每个请求查一次）
+    const rows = await this.db
+      .select()
+      .from(schema.disputeVerdictRejections)
+      .where(eq(schema.disputeVerdictRejections.assignmentId, assignmentId))
+      .orderBy(asc(schema.disputeVerdictRejections.seq));
+    return rows.map((row) => ({
+      assignmentId: row.assignmentId,
+      verdictKind: row.verdictKind,
+      // 可空列 NULL 读回时不带该键（对齐 InMemory 的可选字段，契约的
+      // toEqual 两端才一致）
+      ...(row.workerBps === null ? {} : { workerBps: row.workerBps }),
+      submittedBy: row.submittedBy,
+      submittedAt: row.submittedAt,
+      rejectedBy: row.rejectedBy,
+      rejectedAt: row.rejectedAt,
     }));
   }
 }
