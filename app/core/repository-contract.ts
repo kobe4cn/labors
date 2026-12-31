@@ -2324,6 +2324,217 @@ export function repositoryContract(
       });
     });
 
+    describe("listRequesterJobsPage", () => {
+      // 造一张被 Requester 隐藏的支付失败单（hiddenAt 只经 hideFailedJob
+      // 写入，#1409），listRequesterJobsPage 要把它排除在列表与 total 外。
+      // 造法同 organization.test.ts 的 #1413 用例：先绑 intent 再结算成
+      // failed，让单带付款记录，intent 返回给 recover 用。
+      async function hiddenFailedJob(
+        n: number,
+        intent: string,
+      ): Promise<Job> {
+        const job = await repo.saveJobAwaitingPayment(
+          { ...newJob(n), requesterId: "me-1" },
+          {
+            price: 10_000 + n,
+            fee: 500 + n,
+          },
+        );
+        await repo.setJobPaymentIntent(job.id, intent);
+        if (!(await repo.settleJobPayment(job.id, "failed", []))) {
+          throw new Error("前置：结算成 failed 要生效");
+        }
+        if (
+          !(await repo.hideFailedJob(
+            job.id,
+            new Date("2026-01-06T08:00:00.000Z"),
+          ))
+        ) {
+          throw new Error("前置：paymentFailed 的单要隐藏得掉");
+        }
+        return job;
+      }
+
+      it("只返回 requesterIds 里发布主体的 Job；列表里重复的 id 不影响结果（#3623）", async () => {
+        // requesterIds 传本人加 Organization 两个主体（ADR 0007）：
+        // mine 与 org 的单都进列表，别人的单不进。
+        const mine = await repo.saveJob({ ...newJob(1), requesterId: "me-1" });
+        const org = await repo.saveJob({ ...newJob(2), requesterId: "org-9" });
+        const other = await repo.saveJob({
+          ...newJob(3),
+          requesterId: "someone-else",
+        });
+
+        const page = await repo.listRequesterJobsPage({
+          requesterIds: ["me-1", "org-9"],
+          limit: 50,
+          offset: 0,
+        });
+        expect(page.jobs.map((j) => j.id)).toEqual([org.id, mine.id]);
+        expect(page.total).toBe(2);
+
+        // 同一 id 传两遍：按集合匹配，不产生重复行。
+        const deduped = await repo.listRequesterJobsPage({
+          requesterIds: ["me-1", "me-1", "org-9"],
+          limit: 50,
+          offset: 0,
+        });
+        expect(deduped.jobs.map((j) => j.id)).toEqual([org.id, mine.id]);
+        expect(deduped.total).toBe(2);
+        expect(
+          (await repo.getJob(other.id))?.requesterId,
+        ).toBe("someone-else");
+      });
+
+      it("排除 Requester 隐藏过的支付失败单，total 同样不计（#3623）", async () => {
+        const visible = await repo.saveJob({ ...newJob(1), requesterId: "me-1" });
+        const hiddenFailed = await hiddenFailedJob(2, "pi_3623_hidden");
+        // 未隐藏的支付失败单仍在列表里：排除条件是「paymentFailed 且
+        // 已隐藏」，不是所有失败单。
+        const failedVisible = await repo.saveJobAwaitingPayment(
+          { ...newJob(3), requesterId: "me-1" },
+          { price: 10_003, fee: 503 },
+        );
+        await repo.setJobPaymentIntent(failedVisible.id, "pi_3623_visible");
+        if (!(await repo.settleJobPayment(failedVisible.id, "failed", []))) {
+          throw new Error("前置：结算成 failed 要生效");
+        }
+        // 隐藏过但已恢复（recover 清空 hiddenAt）的单重新出现在列表里。
+        const recovered = await hiddenFailedJob(4, "pi_3623_recover");
+        if (
+          !(await repo.recoverFailedJobPayment(recovered.id, "pi_3623_recover", []))
+        ) {
+          throw new Error("前置：恢复要生效");
+        }
+
+        const page = await repo.listRequesterJobsPage({
+          requesterIds: ["me-1"],
+          limit: 50,
+          offset: 0,
+        });
+        expect(page.jobs.map((j) => j.id)).toEqual([
+          recovered.id,
+          failedVisible.id,
+          visible.id,
+        ]);
+        expect(page.total).toBe(3);
+        // 被排除的那张单还在库里（隐藏只是打标记），只是不进列表。
+        expect((await repo.getJob(hiddenFailed.id))?.status).toBe(
+          "paymentFailed",
+        );
+      });
+
+      it("publishedAt 相同（同一秒）按 id 升序稳定排序（#3623）", async () => {
+        const tieAt = new Date(PUBLISHED_AT.getTime() + 10 * 60_000);
+        const tie1 = await repo.saveJob({
+          ...newJob(1),
+          requesterId: "me-1",
+          publishedAt: tieAt,
+        });
+        const newer = await repo.saveJob({
+          ...newJob(2),
+          requesterId: "me-1",
+          publishedAt: new Date(tieAt.getTime() + 60_000),
+        });
+        const tie2 = await repo.saveJob({
+          ...newJob(3),
+          requesterId: "me-1",
+          publishedAt: tieAt,
+        });
+
+        const page = await repo.listRequesterJobsPage({
+          requesterIds: ["me-1"],
+          limit: 50,
+          offset: 0,
+        });
+        // newer 独占更晚的 publishedAt；两张同秒 Job 里 id 小的在前。
+        const [tieWinner, tieLoser] =
+          tie1.id < tie2.id ? [tie1, tie2] : [tie2, tie1];
+        expect(page.jobs.map((j) => j.id)).toEqual([
+          newer.id,
+          tieWinner.id,
+          tieLoser.id,
+        ]);
+        expect(page.total).toBe(3);
+      });
+
+      it("分页：limit/offset 切页正确；offset 越界返回空 jobs、total 不变（#3623）", async () => {
+        const j1 = await repo.saveJob({ ...newJob(1), requesterId: "me-1" });
+        const j2 = await repo.saveJob({ ...newJob(2), requesterId: "me-1" });
+        const j3 = await repo.saveJob({ ...newJob(3), requesterId: "me-1" });
+
+        const firstPage = await repo.listRequesterJobsPage({
+          requesterIds: ["me-1"],
+          limit: 2,
+          offset: 0,
+        });
+        expect(firstPage.jobs.map((j) => j.id)).toEqual([j3.id, j2.id]);
+        expect(firstPage.total).toBe(3);
+
+        const secondPage = await repo.listRequesterJobsPage({
+          requesterIds: ["me-1"],
+          limit: 2,
+          offset: 2,
+        });
+        expect(secondPage.jobs.map((j) => j.id)).toEqual([j1.id]);
+        expect(secondPage.total).toBe(3);
+
+        const beyond = await repo.listRequesterJobsPage({
+          requesterIds: ["me-1"],
+          limit: 10,
+          offset: 3,
+        });
+        expect(beyond.jobs).toEqual([]);
+        expect(beyond.total).toBe(3);
+      });
+
+      it("limit 为 0、201、1.5，offset 为 -1、2.5，requesterIds 为空数组或含非字符串时抛 RangeError（#3623）", async () => {
+        const bad = async (
+          opts: Parameters<typeof repo.listRequesterJobsPage>[0],
+        ) =>
+          expect(repo.listRequesterJobsPage(opts)).rejects.toThrow(RangeError);
+        await bad({ requesterIds: ["me-1"], limit: 0, offset: 0 });
+        await bad({ requesterIds: ["me-1"], limit: 201, offset: 0 });
+        await bad({ requesterIds: ["me-1"], limit: 1.5, offset: 0 });
+        await bad({ requesterIds: ["me-1"], limit: 10, offset: -1 });
+        await bad({ requesterIds: ["me-1"], limit: 10, offset: 2.5 });
+        await bad({ requesterIds: [], limit: 10, offset: 0 });
+        await bad({ requesterIds: ["me-1", 42 as never], limit: 10, offset: 0 });
+        await bad({ requesterIds: [null as never], limit: 10, offset: 0 });
+        // 边界值合法：1 与 MAX 都放行。
+        await expect(
+          repo.listRequesterJobsPage({
+            requesterIds: ["me-1"],
+            limit: 1,
+            offset: 0,
+          }),
+        ).resolves.toEqual({ jobs: [], total: 0 });
+        await expect(
+          repo.listRequesterJobsPage({
+            requesterIds: ["me-1"],
+            limit: 200,
+            offset: 0,
+          }),
+        ).resolves.toEqual({ jobs: [], total: 0 });
+      });
+
+      it("返回副本：改返回值不动存储（#3623）", async () => {
+        const job = await repo.saveJob({ ...newJob(1), requesterId: "me-1" });
+        const page = await repo.listRequesterJobsPage({
+          requesterIds: ["me-1"],
+          limit: 50,
+          offset: 0,
+        });
+        const listedJob = page.jobs[0];
+        if (listedJob === undefined) {
+          throw new Error("前置：列表要读得到 Job");
+        }
+        listedJob.title = "改了标题";
+
+        expect((await repo.getJob(job.id))?.title).toBe(job.title);
+      });
+    });
+
     it("getLatestPublishedJobForRequester 返回 publishedAt 最晚的已发布 Job；同值按 id 稳定排序", async () => {
       const earlier = await repo.saveJob({
         ...newJob(1),

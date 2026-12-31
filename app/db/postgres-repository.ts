@@ -105,6 +105,7 @@ import type {
 } from "../core/ports";
 import {
   assertOperatorJobsPageQuery,
+  assertRequesterJobsPageQuery,
   assertOperatorPermissionAllowed,
   CategoryNotFoundError,
   DuplicatePendingCredentialError,
@@ -1458,6 +1459,40 @@ export class PostgresRepository implements Repository {
     // seq 是插入序号（bigserial），对齐 fake 的「保存顺序即列表顺序」。
     const rows = await this.db.select().from(schema.jobs).orderBy(schema.jobs.seq);
     return rows.map(jobFromRow);
+  }
+
+  async listRequesterJobsPage(opts: {
+    requesterIds: readonly string[];
+    limit: number;
+    offset: number;
+  }): Promise<{ jobs: Job[]; total: number }> {
+    assertRequesterJobsPageQuery(opts);
+    // 去重后再进 SQL（#3623）：结果按行去重不受影响，少传几个参数。
+    const requesterIds = [...new Set(opts.requesterIds)];
+    // 排除口径同 hiddenFromRequesterList（app/requester/list-visibility.ts）：
+    // status = paymentFailed 且已隐藏的单不进列表，total 同样不计。写成
+    // not (A and B)：与该判断一一对应，不用在 ne / isNull 之间换算。
+    const where = and(
+      inArray(schema.jobs.requesterId, requesterIds),
+      sql`not (${schema.jobs.status} = 'paymentFailed' and ${schema.jobs.hiddenAt} is not null)`,
+    );
+    // 排序与切页都在数据库里做（#3623），共两条查询，次数不随数据量
+    // 增长（#1101）：count、本页。
+    const counted = await this.db
+      .select({ total: sql<string>`count(*)` })
+      .from(schema.jobs)
+      .where(where);
+    const rows = await this.db
+      .select()
+      .from(schema.jobs)
+      .where(where)
+      // 发布时间倒序、id 升序（同秒稳定），对齐 fake 的排序；
+      // published_at 的 NULLS FIRST 与 jobs_requester_published_at_id_idx
+      // 一致。
+      .orderBy(desc(schema.jobs.publishedAt), asc(schema.jobs.id))
+      .limit(opts.limit)
+      .offset(opts.offset);
+    return { jobs: rows.map(jobFromRow), total: Number(counted[0]?.total ?? 0) };
   }
 
   async listOpenJobs(): Promise<Job[]> {

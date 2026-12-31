@@ -4,6 +4,7 @@ import type { LedgerEntry, NewLedgerEntry } from "../../ledger";
 import type { Cents } from "../../money";
 import { isPlausibleId } from "../../ids";
 import {
+  assertRequesterJobsPageQuery,
   CategoryNotFoundError,
   JOB_PHOTO_LIMIT,
   JobPhotosAlreadySavedError,
@@ -11,6 +12,7 @@ import {
   PaymentIntentConflictError,
   TopUpPaymentIntentConflictError,
 } from "../../ports";
+import { hiddenFromRequesterList } from "../../../requester/list-visibility";
 import type {
   CategorySnapshot,
   Job,
@@ -992,6 +994,32 @@ export class InMemoryJobStore
 
   async listJobs(): Promise<Job[]> {
     return [...this.jobs.values()].map(copyJob);
+  }
+
+  async listRequesterJobsPage(opts: {
+    requesterIds: readonly string[];
+    limit: number;
+    offset: number;
+  }): Promise<{ jobs: Job[]; total: number }> {
+    assertRequesterJobsPageQuery(opts);
+    // 口径同 requesterJobRows / hiddenFromRequesterList（#3623）：只看
+    // 给定发布主体的单，Requester 隐藏过的支付失败单不进列表。
+    const requesterIds = new Set(opts.requesterIds);
+    const matched = [...this.jobs.values()].filter(
+      (job) =>
+        requesterIds.has(job.requesterId) && !hiddenFromRequesterList(job),
+    );
+    // publishedAt 倒序、id 升序（同秒稳定）；与 PG 的 order by 一致，
+    // id 按字节序比（不用 localeCompare）。
+    matched.sort(
+      (a, b) =>
+        b.publishedAt.getTime() - a.publishedAt.getTime() ||
+        (a.id < b.id ? -1 : a.id > b.id ? 1 : 0),
+    );
+    const jobs = matched
+      .slice(opts.offset, opts.offset + opts.limit)
+      .map(copyJob);
+    return { jobs, total: matched.length };
   }
 
   async listOpenJobs(): Promise<Job[]> {
