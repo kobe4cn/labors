@@ -22,12 +22,13 @@ import { localDayKey } from "../i18n/datetime";
 import { createMarketplace, type PublishJobInput } from "./marketplace";
 import type { VerifiedWorkers } from "./new-job-push";
 import { paymentReconcileRule } from "./payment-reconcile";
-import type { AutoGrabRule, NewJob, WorkerProfile } from "./ports";
+import type { AutoGrabRule, JobStatus, NewJob, WorkerProfile } from "./ports";
 import {
   DEFAULT_AUTO_GRAB_CONFIG,
   DEFAULT_OPEN_PHASE_CONFIG,
   type JobOpenPhase,
 } from "./ports/open-phase";
+import { countingProxy } from "../test/counting-proxy";
 
 // NOW 是 Auckland 21:00；Time Window 在 48 小时后、同一 Auckland 本地日
 // 的 11:00–12:00（周五），落在规则时段 09:00–18:00 内。
@@ -48,6 +49,7 @@ function ruleRepoCounting(
   repo: InMemoryRepository,
   calls: {
     listJobs: number;
+    listOpenJobs: number;
     getJobOpenPhase: number;
     listJobOpenPhases: number;
   },
@@ -58,6 +60,12 @@ function ruleRepoCounting(
         return () => {
           calls.listJobs += 1;
           return target.listJobs();
+        };
+      }
+      if (prop === "listOpenJobs") {
+        return () => {
+          calls.listOpenJobs += 1;
+          return target.listOpenJobs();
         };
       }
       if (prop === "getJobOpenPhase") {
@@ -91,7 +99,12 @@ async function setup(
   const clock = new FakeClock(NOW);
   const repo = new InMemoryRepository();
   // 规则这轮查了几次全表 Job 与开放阶段：提前返回后两个都是 0（#2076）。
-  const ruleRepoCalls = { listJobs: 0, getJobOpenPhase: 0, listJobOpenPhases: 0 };
+  const ruleRepoCalls = {
+    listJobs: 0,
+    listOpenJobs: 0,
+    getJobOpenPhase: 0,
+    listJobOpenPhases: 0,
+  };
   const notifier = new FakeNotifier();
   const autoNotifier = new FakeNotifier();
   const sms = new FakeSmsSender();
@@ -1456,7 +1469,10 @@ describe("autoGrabRule（advanceToNow 注入 dueRules）", () => {
     // 多张 open Job 一轮也只批量查一次阶段：逐张的 getJobOpenPhase 是
     // 0 次（#2077 的查询预算），到期判断照旧——两张都成交。
     expect(ruleRepoCalls).toEqual({
-      listJobs: 1,
+      // 候选只读 open 单（#3619）：不再全表 listJobs，改 listOpenJobs
+      // 且一轮只批量查一次；逐张的 getJobOpenPhase 是 0 次。
+      listJobs: 0,
+      listOpenJobs: 1,
       getJobOpenPhase: 0,
       listJobOpenPhases: 1,
     });
@@ -1548,6 +1564,7 @@ describe("autoGrabRule（advanceToNow 注入 dueRules）", () => {
 
     expect(ruleRepoCalls).toEqual({
       listJobs: 0,
+      listOpenJobs: 0,
       getJobOpenPhase: 0,
       listJobOpenPhases: 0,
     });
@@ -2022,5 +2039,151 @@ describe("autoGrabRule 按跟随规则的可工作时间筛候选（#3113）", (
     expect(rows).toHaveLength(1);
     expect(workers.map((w) => w.id)).toContain(rows[0]?.workerId);
     spy.mockRestore();
+  });
+});
+
+describe("autoGrabRule 窄读（#3619）", () => {
+  it("候选恰好调一次 listOpenJobs、不再调 listJobs；非 open 单不进候选，成交结果、顺序、通知与没有这批单时逐项相同", async () => {
+    // 两套 repo 逐项比对：baseline 不加干扰单，narrow 加一批非 open 单
+    // （grabbed / cancelled / expired / pendingPayment / paymentFailed 各
+    // 一张）。规则单独构造、repo 用 countingProxy 包给规则——setup 共用
+    // 的 repo 上其他内置到期规则仍查 listJobs，包上去会误红（#2076 同款）。
+    async function runEnv(withInterference: boolean) {
+      const clock = new FakeClock(NOW);
+      const repo = new InMemoryRepository();
+      const notifier = new FakeNotifier();
+      const autoNotifier = new FakeNotifier();
+      const raw = createMarketplace({
+        clock,
+        repo,
+        payments: new FakePaymentGateway(),
+        notifier,
+        photos: new InMemoryPhotoStore(),
+        sms: new FakeSmsSender(),
+        dueRules: [],
+      });
+      const marketplace = withInstantPayment(raw);
+      const requester = await repo.createUser({
+        phone: "+64210000001",
+        role: "requester",
+      });
+      const worker = await workerWithProfile(repo, "+64210000002");
+      await giveCompletedJobs(repo, worker.id, requester.id, 10, 5);
+      // 间隔清零、上限放宽：两张 due Job 同一轮都成交（照 #2077 用例）。
+      await repo.saveAutoGrabConfig({
+        ...DEFAULT_AUTO_GRAB_CONFIG,
+        minIntervalMinutes: 0,
+        dailyCap: 10,
+      });
+      await repo.saveAutoGrabRule({
+        ...ruleFor(worker.id),
+        minIntervalMinutes: 0,
+        dailyCap: 10,
+      });
+      const first = await marketplace.publishJob(publishInput(requester.id));
+      // 隔一分钟发布：due 按阶段开始时刻升序处理，顺序可断言。
+      clock.advance(MINUTE_MS);
+      const second = await marketplace.publishJob({
+        ...publishInput(requester.id),
+        title: "Move a sofa",
+        timeWindow: {
+          start: new Date(START.getTime() + 24 * 3600_000),
+          end: new Date(END.getTime() + 24 * 3600_000),
+        },
+      });
+      const interferenceSpecs: Array<{ title: string; status: JobStatus }> = [];
+      if (withInterference) {
+        for (const status of [
+          "grabbed",
+          "cancelled",
+          "expired",
+          "pendingPayment",
+          "paymentFailed",
+        ] as const) {
+          const title = `discarded ${status}`;
+          interferenceSpecs.push({ title, status });
+          await repo.saveJob({ ...historyJob(requester.id, title, NOW), status });
+        }
+      }
+      const counting = countingProxy(repo);
+      const rule = autoGrabRule({
+        repo: counting.proxy,
+        notifier: autoNotifier,
+        settle: () => marketplace,
+        // random 只在候选比较全相同时起作用：固定序列让两套环境严格一致。
+        random: () => 0,
+      });
+      counting.reset();
+      clock.set(new Date(NOW.getTime() + MANUAL_DEADLINE_MS + MINUTE_MS));
+      await rule(clock.now());
+      // id 是每套环境各自的随机 UUID：比对前按手机号 / 标题归一到稳定键
+      //（requester 收 jobGrabbed、worker 收 autoGrabbed，两边都要归一）。
+      const phoneByUserId = new Map([
+        [worker.id, worker.phone],
+        [requester.id, requester.phone],
+      ]);
+      const titleByJobId = new Map([
+        [first.id, first.title],
+        [second.id, second.title],
+      ]);
+      const assignmentRows = async (jobId: string) =>
+        (await assignmentsFor(repo, jobId)).map((assignment) => ({
+          worker: phoneByUserId.get(assignment.workerId) ?? assignment.workerId,
+          status: assignment.status,
+        }));
+      const allJobs = await repo.listJobs();
+      // 干扰单没被成交：状态原样（非 open）、没有 Assignment。
+      let interferenceClean = true;
+      for (const spec of interferenceSpecs) {
+        const job = allJobs.find((candidate) => candidate.title === spec.title);
+        if (job === undefined || job.status !== spec.status) {
+          interferenceClean = false;
+        } else if ((await assignmentsFor(repo, job.id)).length !== 0) {
+          interferenceClean = false;
+        }
+      }
+      return {
+        calls: counting.calls,
+        firstRows: await assignmentRows(first.id),
+        secondRows: await assignmentRows(second.id),
+        autoNotifications: autoNotifier.items.map((n) => ({
+          userId: phoneByUserId.get(n.userId) ?? n.userId,
+          jobTitle:
+            n.event.kind === "autoGrabbed"
+              ? titleByJobId.get(n.event.jobId)
+              : n.event.kind,
+        })),
+        marketplaceNotifications: notifier.items.map((n) => ({
+          userId: phoneByUserId.get(n.userId) ?? n.userId,
+          jobTitle:
+            n.event.kind === "jobGrabbed"
+              ? titleByJobId.get(n.event.jobId)
+              : n.event.kind,
+        })),
+        interferenceClean,
+      };
+    }
+    const baseline = await runEnv(false);
+    const narrow = await runEnv(true);
+    // 窄读恰好一次、全表读没有发生：没调过的方法在 calls 里没有键。
+    expect(narrow.calls.listOpenJobs).toBe(1);
+    expect(narrow.calls.listJobs).toBeUndefined();
+    // 两套环境逐项相同：两张 due Job 同轮各成交一张（先发布的先成交）、
+    // Requester 收到 jobGrabbed、Worker 收到 autoGrabbed。
+    expect(baseline.firstRows).toEqual([
+      { worker: "+64210000002", status: "grabbed" },
+    ]);
+    expect(baseline.secondRows).toEqual([
+      { worker: "+64210000002", status: "grabbed" },
+    ]);
+    expect(narrow.firstRows).toEqual(baseline.firstRows);
+    expect(narrow.secondRows).toEqual(baseline.secondRows);
+    expect(narrow.autoNotifications).toEqual(baseline.autoNotifications);
+    expect(narrow.marketplaceNotifications).toEqual(
+      baseline.marketplaceNotifications,
+    );
+    expect(baseline.autoNotifications.length).toBeGreaterThan(0);
+    // 干扰单没被读到：状态与 Assignment 原样。
+    expect(narrow.interferenceClean).toBe(true);
   });
 });
