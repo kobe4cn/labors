@@ -56,6 +56,10 @@ export default {
   // Account kinds (no ids: only the kind is shown, #2822 AC 2).
   "operator.jobLedger.account.external": "External (gateway)",
   "operator.jobLedger.account.requester": "Requester",
+  // Organization-owned jobs (ADR 0007) name the organization payer on the
+  // Requester side of Direction (LEDG-013, #3799); {name} = the
+  // organization name as entered (user content, not translated).
+  "operator.jobLedger.account.organization": "Organization ({name})",
   "operator.jobLedger.account.secured": "Secured (escrow)",
   "operator.jobLedger.account.fee": "Service Fee",
   "operator.jobLedger.account.paymentFee": "Payment Fee",
@@ -142,6 +146,11 @@ export default {
   // to the gateway — both excluded from the refunded total above, subitems
   // of it (#3427); hidden when zero.
   "operator.jobLedger.totals.refundShortfall": "Refund shortfall",
+  // The offset part of the shortfall refunded outside the platform
+  // (#3716), already deducted from the Refund shortfall line above and
+  // shown on its own row; hidden when zero.
+  "operator.jobLedger.totals.refundedOutsidePlatform":
+    "Refunded outside platform",
   "operator.jobLedger.totals.refundProcessing": "Refund awaiting dispatch",
   // Dispatched to the gateway, waiting for Stripe to confirm (REF-050) —
   // the dispatched part of the processing balance above; hidden when zero.

@@ -415,6 +415,7 @@ async function readFormIfPresent(
 const BONUS_ACTION_ERRORS = [
   "amount",
   "reason",
+  "reasonTooLong",
   "workerNotFound",
   "invalidIntent",
   "duplicate",
@@ -495,7 +496,12 @@ async function grantBonus(form: FormData, commands: Commands, operatorId: string
   );
   if ("error" in reason) {
     return data(
-      { intent: "grantBonus", error: "reason" } satisfies BonusActionData,
+      {
+        intent: "grantBonus",
+        // 超长（POUT-022）单独错误码：页面提示「超过上限」而不是与
+        // 「没填原因」共用的「请填写」。required / 不可见字符仍回 reason。
+        error: reason.error === "tooLong" ? "reasonTooLong" : "reason",
+      } satisfies BonusActionData,
       { status: 400 },
     );
   }
@@ -608,14 +614,26 @@ export function meta({ loaderData }: Route.MetaArgs) {
   return [{ title: t(loaderData.lang, "operator.payouts.metaTitle") }];
 }
 
+/** t() 不支持插值，计数 / 上限占位符自己替换（split / join，写法同
+ *  operator.payouts.$payoutId.tsx 的 replaceCountPlaceholders）：原因框的
+ *  字数计数与超长提示共用。{count} 不出现的文案照常传值即可。 */
+function replaceCountPlaceholders(text: string, count: number): string {
+  return text
+    .split("{count}")
+    .join(String(count))
+    .split("{max}")
+    .join(String(MAX_ADDITIONAL_BONUS_REASON_LENGTH));
+}
+
 /** 发放 Additional Bonus 表单（#1020 拆 3/3，#1223）：独立的 useFetcher，
  *  不与打款 fetcher 共用（两边都 POST 本路由，data 形状不同）。校验都在
  *  action，组件只按错误码就近显示；invalidIntent / duplicate 是表单级
  *  提示。发放走平台自有资金，与打款批次互不影响（ADR 0004 边界 2）。
  *  幂等键（#1282）：loader 每次渲染发一个 nonce，作为隐藏字段随表单
- *  提交；key={nonce} 让发放成功（loader 重跑、换新 nonce）后整个表单
- *  重建——三个输入框清空、换上新键，再点一次不会多发一笔。useFetcher
- *  留在带 key 的元素外面，成功提示不跟着表单一起被重置。 */
+ *  提交；key={nonce} 挂在下面的 GrantBonusFields 上，发放成功（loader
+ *  重跑、换新 nonce）后整个表单重建——三个输入框清空、换上新键，再点
+ *  一次不会多发一笔。useFetcher 留在带 key 的元素外面，成功提示不跟着
+ *  表单一起被重置。 */
 function GrantBonusForm({
   lang,
   nonce,
@@ -626,21 +644,8 @@ function GrantBonusForm({
   prefill: { workerId: string; reason: string };
 }) {
   const fetcher = useFetcher<typeof action>();
-  const submitting = fetcher.state !== "idle";
   const result = bonusResultOf(fetcher.data);
   const errorCode = result?.kind === "error" ? result.error : undefined;
-  const workerIdError =
-    errorCode === "workerNotFound"
-      ? t(lang, "operator.payouts.bonus.error.workerNotFound")
-      : undefined;
-  const amountError =
-    errorCode === "amount"
-      ? t(lang, "operator.payouts.bonus.error.amount")
-      : undefined;
-  const reasonError =
-    errorCode === "reason"
-      ? t(lang, "operator.payouts.bonus.error.reason")
-      : undefined;
 
   return (
     <section id="grant-bonus" className="flex flex-col gap-3">
@@ -665,68 +670,138 @@ function GrantBonusForm({
           )}
         </Alert>
       ) : null}
-      <fetcher.Form
+      {/* key={nonce} 挂在表单本体上（POUT-022 拆出的子组件）：发放成功
+          （loader 重跑、换新 nonce）后整个表单连受控 state 一起重建；
+          useFetcher 留在上面，成功提示不跟着被重置。 */}
+      <GrantBonusFields
         key={nonce}
-        method="post"
-        action="."
-        className="flex max-w-md flex-col gap-3"
-      >
-        <input type="hidden" name="intent" value="grantBonus" />
-        {/* 幂等键（#1282）：键只在 loader 生成，不回填 400 时用户提交的
-            不可信原值——非法键回填后每次提交都会 400。 */}
-        <input type="hidden" name="idempotencyKey" value={nonce} />
-        <Field
-          label={t(lang, "operator.payouts.bonus.workerId")}
-          help={t(lang, "operator.payouts.bonus.workerIdHelp")}
-          error={workerIdError}
-          disabled={submitting}
-        >
-          {(control) => (
-            <Input
-              {...control}
-              name="workerId"
-              autoComplete="off"
-              required
-              // 名单页链接带来的预填（#2872）：不合法参数 loader 已清洗成
-              // 空串；只作初值，提交仍走 action 的全部校验。
-              defaultValue={prefill.workerId}
-            />
-          )}
-        </Field>
-        <Field
-          label={t(lang, "operator.payouts.bonus.amount")}
-          help={t(lang, "operator.payouts.bonus.amountHelp")}
-          error={amountError}
-          disabled={submitting}
-        >
-          {(control) => (
-            <MoneyInput {...control} name="amount" autoComplete="off" required />
-          )}
-        </Field>
-        <Field
-          label={t(lang, "operator.payouts.bonus.reason")}
-          error={reasonError}
-          disabled={submitting}
-        >
-          {(control) => (
-            <Textarea
-              {...control}
-              name="reason"
-              maxLength={MAX_ADDITIONAL_BONUS_REASON_LENGTH}
-              required
-              defaultValue={prefill.reason}
-            />
-          )}
-        </Field>
-        <Button
-          type="submit"
-          loading={submitting}
-          loadingLabel={t(lang, "operator.payouts.bonus.submitting")}
-        >
-          {t(lang, "operator.payouts.bonus.submit")}
-        </Button>
-      </fetcher.Form>
+        lang={lang}
+        nonce={nonce}
+        prefill={prefill}
+        fetcher={fetcher}
+        errorCode={errorCode}
+      />
     </section>
+  );
+}
+
+/** 发放表单本体：原因是受控输入（POUT-022），去掉原生 maxLength——原生
+ *  截断会把粘贴的后半段悄悄丢掉。计数与超限判断都按 trim 后的长度，与
+ *  服务端 parseFreeText 的 tooLong 同一口径。放在带 key 的子组件里：
+ *  nonce 换新时组件重建，reason state 随表单一起清空。 */
+function GrantBonusFields({
+  lang,
+  nonce,
+  prefill,
+  fetcher,
+  errorCode,
+}: {
+  lang: "en" | "zh-CN";
+  nonce: string;
+  prefill: { workerId: string; reason: string };
+  fetcher: ReturnType<typeof useFetcher<typeof action>>;
+  errorCode: BonusActionError | undefined;
+}) {
+  const submitting = fetcher.state !== "idle";
+  const [reason, setReason] = useState(prefill.reason);
+  const trimmedLength = reason.trim().length;
+  const reasonTooLong = trimmedLength > MAX_ADDITIONAL_BONUS_REASON_LENGTH;
+  const workerIdError =
+    errorCode === "workerNotFound"
+      ? t(lang, "operator.payouts.bonus.error.workerNotFound")
+      : undefined;
+  const amountError =
+    errorCode === "amount"
+      ? t(lang, "operator.payouts.bonus.error.amount")
+      : undefined;
+  let reasonError: string | undefined;
+  if (reasonTooLong) {
+    reasonError = replaceCountPlaceholders(
+      t(lang, "operator.payouts.bonus.reasonTooLongHint"),
+      trimmedLength,
+    );
+  } else if (errorCode === "reason") {
+    reasonError = t(lang, "operator.payouts.bonus.error.reason");
+  } else if (errorCode === "reasonTooLong") {
+    reasonError = replaceCountPlaceholders(
+      t(lang, "operator.payouts.bonus.error.reasonTooLong"),
+      trimmedLength,
+    );
+  }
+
+  return (
+    <fetcher.Form
+      method="post"
+      action="."
+      className="flex max-w-md flex-col gap-3"
+      onSubmit={(event) => {
+        // 超限时硬拦提交（disabled 挡不住在 workerId 框里按 Enter）：
+        // 不发请求；服务端的 reasonTooLong 400 是最后一道底线。
+        if (reasonTooLong) {
+          event.preventDefault();
+        }
+      }}
+    >
+      <input type="hidden" name="intent" value="grantBonus" />
+      {/* 幂等键（#1282）：键只在 loader 生成，不回填 400 时用户提交的
+          不可信原值——非法键回填后每次提交都会 400。 */}
+      <input type="hidden" name="idempotencyKey" value={nonce} />
+      <Field
+        label={t(lang, "operator.payouts.bonus.workerId")}
+        help={t(lang, "operator.payouts.bonus.workerIdHelp")}
+        error={workerIdError}
+        disabled={submitting}
+      >
+        {(control) => (
+          <Input
+            {...control}
+            name="workerId"
+            autoComplete="off"
+            required
+            // 名单页链接带来的预填（#2872）：不合法参数 loader 已清洗成
+            // 空串；只作初值，提交仍走 action 的全部校验。
+            defaultValue={prefill.workerId}
+          />
+        )}
+      </Field>
+      <Field
+        label={t(lang, "operator.payouts.bonus.amount")}
+        help={t(lang, "operator.payouts.bonus.amountHelp")}
+        error={amountError}
+        disabled={submitting}
+      >
+        {(control) => (
+          <MoneyInput {...control} name="amount" autoComplete="off" required />
+        )}
+      </Field>
+      <Field
+        label={t(lang, "operator.payouts.bonus.reason")}
+        help={replaceCountPlaceholders(
+          t(lang, "operator.payouts.bonus.reasonCount"),
+          trimmedLength,
+        )}
+        error={reasonError}
+        disabled={submitting}
+      >
+        {(control) => (
+          <Textarea
+            {...control}
+            name="reason"
+            required
+            value={reason}
+            onChange={(event) => setReason(event.target.value)}
+          />
+        )}
+      </Field>
+      <Button
+        type="submit"
+        loading={submitting}
+        loadingLabel={t(lang, "operator.payouts.bonus.submitting")}
+        disabled={reasonTooLong}
+      >
+        {t(lang, "operator.payouts.bonus.submit")}
+      </Button>
+    </fetcher.Form>
   );
 }
 
@@ -1092,8 +1167,8 @@ export default function OperatorPayoutsPage() {
       ) : null}
       {/* 涉及资金的确认（MASTER.md 第 7 节）：正文写明 Worker 数与实付
           总额，确认按钮也是实付——与批次合计同源（previewPayout，#375
-          人工决定 2）。应付 / Recovery 扣回 / 实付三行固定显示（#2812），
-          没有扣回时扣回行是 -NZ$0.00，财务核对不因数据不同换版式。 */}
+          人工决定 2）。扣回为 0 时不显示扣回行（#3743，推翻 #2812 的固定
+          四行）：-NZ$0.00 看起来像扣了钱；大于 0 时三行照常显示。 */}
       <ConfirmDialog
         open={confirmOpen}
         onOpenChange={setConfirmOpen}
@@ -1131,12 +1206,14 @@ export default function OperatorPayoutsPage() {
             {formatNzd(total, lang)}
           </span>
         </p>
-        <p>
-          {t(lang, "operator.payouts.confirm.recoveredTotal")}
-          <span className="font-semibold text-foreground">
-            -{formatNzd(recoveredTotal, lang)}
-          </span>
-        </p>
+        {recoveredTotal > 0 ? (
+          <p>
+            {t(lang, "operator.payouts.confirm.recoveredTotal")}
+            <span className="font-semibold text-foreground">
+              -{formatNzd(recoveredTotal, lang)}
+            </span>
+          </p>
+        ) : null}
         <p>
           {t(lang, "operator.payouts.confirm.payPrefix")}
           <span className="font-semibold text-foreground">

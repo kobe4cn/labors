@@ -13,6 +13,7 @@ import { t, type Lang } from "../i18n";
 import { formatDateTime } from "../i18n/datetime";
 import {
   alertTexts,
+  buttonTagsByName,
   descriptionByLabel,
   formTags,
   unescapeEntities,
@@ -622,6 +623,79 @@ describe("/requester/jobs/new 渲染：确认步骤（#395）", () => {
 
     expect(html).toContain("该地址不在可匹配范围内");
     expect(html).toContain("工人可能看不到这一单");
+  });
+
+  // 确认步骤 intent=publish 的发布按钮开标签（先断言存在且唯一，后面的
+  // contains 才不会空过，#1101）。
+  const publishButtonTag = (html: string): string => {
+    const tags = html.match(/<button[^>]*value="publish"[^>]*>/g) ?? [];
+    expect(tags).toHaveLength(1);
+    return tags[0]!;
+  };
+
+  // 费率变动后发布按钮改口（#3722，FEE-032）：金额已按新费率重算，
+  // 按钮不再说「仍按此价发布」。按按钮元素断言（buttonTagsByName，
+  // 相当于 getByRole("button")），不在整页 HTML 里搜字。
+  it("feeRatesChanged: true：发布按钮是「Post at the new total」（en）", () => {
+    const html = renderNewJob(true, "en", { review, feeRatesChanged: true });
+
+    expect(buttonTagsByName(html, "Post at the new total")).toHaveLength(1);
+    expect(buttonTagsByName(html, "Post at this price")).toEqual([]);
+    expect(buttonTagsByName(html, "Change price")).toHaveLength(1);
+  });
+
+  it("feeRatesChanged: true（zh-CN）：发布按钮是「按新金额发布」", () => {
+    const html = renderNewJob(true, "zh-CN", { review, feeRatesChanged: true });
+
+    expect(buttonTagsByName(html, "按新金额发布")).toHaveLength(1);
+    expect(buttonTagsByName(html, "仍按此价发布")).toEqual([]);
+  });
+
+  it("没有 feeRatesChanged：发布按钮仍是原文案（en 与 zh-CN）", () => {
+    const en = renderNewJob(true, "en", { review });
+    expect(buttonTagsByName(en, "Post at this price")).toHaveLength(1);
+    expect(buttonTagsByName(en, "Post at the new total")).toEqual([]);
+
+    const zh = renderNewJob(true, "zh-CN", { review });
+    expect(buttonTagsByName(zh, "仍按此价发布")).toHaveLength(1);
+    expect(buttonTagsByName(zh, "按新金额发布")).toEqual([]);
+  });
+
+  // 超限提示（#3722，PAY-027）：Review 步骤返回 overLimit 标记时显示
+  // orgError.overLimit 两段文案并禁用发布按钮（合计恰等于上限不标记，
+  // 服务端兜底在 action 测试）；没有标记时无提示、按钮可用。
+  it("overLimit: true：显示超限标题与正文，发布按钮 disabled（en）", () => {
+    // testPaymentMode 关掉「测试支付」提示，alerts 只剩被测的两条。
+    const html = renderNewJob(
+      true,
+      "en",
+      { review, overLimit: true },
+      undefined,
+      false,
+    );
+
+    // review 夹具价格 30 低于建议区间，偏低提示照旧；超限提示在它之前，
+    // 两条提示各是标题加正文，逐条断言（不只搜标题）。
+    const alerts = alertTexts(html);
+    expect(alerts).toHaveLength(2);
+    expect(alerts[0]).toEqual({
+      title: "This amount is over the Organization's per-job limit for you",
+      body: "Post at a lower price, or ask an admin to raise your limit.",
+    });
+    expect(alerts[1]!.title).toBe("Price below the suggested range");
+    expect(publishButtonTag(html)).toContain("disabled");
+  });
+
+  it("没有 overLimit 标记：没有超限提示，发布按钮可用", () => {
+    const html = renderNewJob(true, "en", { review });
+
+    // 正向对照：偏低提示在（渲染到了 alerts 机制），超限标题不出现。
+    const titles = alertTexts(html).map((alert) => alert.title);
+    expect(titles).toContain("Price below the suggested range");
+    expect(titles).not.toContain(
+      "This amount is over the Organization's per-job limit for you",
+    );
+    expect(publishButtonTag(html)).not.toContain("disabled");
   });
 });
 

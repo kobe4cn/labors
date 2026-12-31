@@ -28,6 +28,8 @@ import { t, type Lang } from "../app/i18n";
 import { fillTemplate } from "../app/i18n/template";
 import { CATEGORY_GROUPS } from "../app/worker/category-group";
 import { assertCents } from "../app/core/money";
+import { effectiveFeeRates } from "../app/core/fee-rates";
+import { quoteFees } from "../app/requester/fee-quote";
 import type { LedgerEntry } from "../app/core/ledger";
 import { preconditionOf } from "../app/core/marketplace/shared";
 import { EQUIPMENT_IDS } from "../app/core/equipment";
@@ -76,6 +78,7 @@ import {
   disputes,
   e2ePhotoStore,
   marketplace,
+  moveJobStartToPast,
   moveJobStartToSoon,
   pool,
   rawRepo,
@@ -3183,6 +3186,147 @@ test.describe.serial("主链路", () => {
         [org.id],
       );
       await switchLang(page, "en", "/requester/jobs/new");
+    }
+  });
+
+  // #3722（#3658 拆 1，PAY-027）：以 Organization 名义发单的已授权 Member，
+  // 确认步骤按「价格 + Service Fee + 支付手续费」合计判断本人的单张上限。
+  // 上限取 NZ$450 那张单的合计（按当时生效费率现算，不写死金额，main-flow
+  // 前面追加过费率排期也不受影响）：填 NZ$470 进确认步骤超限——出现
+  // overLimit 提示、发布按钮禁用，review 回包里没有上限金额；返回改价成
+  // NZ$450（合计恰好等于上限，不算超）——提示消失、按钮可点。打收款实例
+  // （E2E_PAYMENT_BASE_URL）：主服务收款开关关着，确认步骤没有发布按钮。
+  // 新造的 Organization 绑上付款方式（#3309：没绑时按钮另被禁用），用例
+  // 结束删掉 requester-1 的 admin 关系，不影响后面按 requester-1 断言的
+  // Organization 列表。
+  test("发布页确认步骤：Organization Member 合计超单张上限时提示并禁用发布，等于上限时可发布（#3722）", async ({
+    browser,
+  }) => {
+    const paymentBaseUrl = process.env.E2E_PAYMENT_BASE_URL;
+    if (paymentBaseUrl === undefined) {
+      throw new Error(
+        "e2e 缺少 E2E_PAYMENT_BASE_URL：应由 npm run e2e（e2e/run.ts）注入收款实例地址",
+      );
+    }
+    const memberPhone = "+64210003722";
+    const member =
+      (await repo.getUserByPhone(memberPhone)) ??
+      (await repo.createUser({
+        phone: memberPhone,
+        role: "requester",
+        displayName: "E2E Limit Member 3722",
+      }));
+    const org = await seedE2eOrganization("E2E Per-job Limit Ltd");
+    await repo.addOrganizationMember({
+      orgId: org.id,
+      userId: member.id,
+      role: "member",
+    });
+    const category = (await repo.getCategory("gardening"))!;
+    const rates = effectiveFeeRates(
+      await repo.listFeeRateSchedules(),
+      new Date(),
+    );
+    const totalOf = (price: number) => {
+      const quote = quoteFees(category, rates, assertCents(price));
+      return price + quote.serviceFeeCents + quote.paymentFeeCents;
+    };
+    const limitCents = totalOf(45_000);
+    expect(totalOf(47_000)).toBeGreaterThan(limitCents);
+    await repo.setOrganizationMemberPaymentLimit(
+      org.id,
+      member.id,
+      assertCents(limitCents),
+    );
+    await repo.setOrganizationStripeCustomer(org.id, "cus_e2e3722");
+    expect(
+      await repo.setOrganizationPaymentMethod(org.id, "pm_e2e3722", null),
+    ).toBe(true);
+
+    const context = await browser.newContext({ baseURL: paymentBaseUrl });
+    const memberPage = await context.newPage();
+    try {
+      await loginSoon(memberPage, memberPhone, "/requester/jobs/new");
+      await waitForHydration(memberPage);
+
+      const publishAs = memberPage.getByRole("combobox", {
+        name: "Publish as",
+      });
+      await memberPage.getByLabel("Job title").fill("Per-job limit e2e");
+      await memberPage
+        .getByLabel("Description")
+        .fill("Trim the front hedge and take away clippings.");
+      await memberPage
+        .locator('select[name="categoryId"]')
+        .selectOption("gardening");
+      await expect(memberPage.locator('select[name="categoryId"]')).toHaveValue(
+        "gardening",
+      );
+      await memberPage.getByLabel("Street address").fill("120 Great South Road");
+      await memberPage.getByLabel("Suburb", { exact: true }).fill("Epsom");
+      await memberPage.getByLabel("City", { exact: true }).fill("Auckland");
+      await memberPage.getByLabel("Postcode").fill("1051");
+      await memberPage.getByLabel("Job price").fill("470");
+      await publishAs.selectOption({ label: "E2E Per-job Limit Ltd" });
+      await expect(publishAs).toHaveValue(org.id);
+
+      const isReviewPost = (response: { request(): Request; url(): string }) =>
+        response.request().method() === "POST" &&
+        new URL(response.url()).pathname.startsWith("/requester/jobs/new");
+      const overReview = memberPage.waitForResponse(isReviewPost);
+      await memberPage.getByRole("button", { name: "Confirm and pay" }).click();
+      const overResponse = await overReview;
+      expect(overResponse.status()).toBe(200);
+      // 上限金额不下发（验收标准 3）：回包里只有布尔值。
+      const overBody = await overResponse.text();
+      expect(overBody).toContain('"overLimit",true');
+      expect(overBody).not.toContain(String(limitCents));
+      await expect(
+        memberPage.getByText("Review your job", { exact: true }),
+      ).toBeVisible();
+      const overLimitAlert = memberPage.getByRole("alert").filter({
+        hasText: "This amount is over the Organization's per-job limit for you",
+      });
+      await expect(overLimitAlert).toHaveCount(1);
+      await expect(overLimitAlert).toContainText(
+        "Post at a lower price, or ask an admin to raise your limit.",
+      );
+      await expect(
+        memberPage.getByRole("button", { name: "Post at this price" }),
+      ).toBeDisabled();
+
+      // 返回改价：合计恰好等于上限，不算超。
+      const edited = memberPage.waitForResponse(isReviewPost);
+      await memberPage.getByRole("button", { name: "Change price" }).click();
+      expect((await edited).status()).toBe(200);
+      await expect(memberPage.getByLabel("Job price")).toHaveValue("470");
+      await memberPage.getByLabel("Job price").fill("450");
+      await expect(publishAs).toHaveValue(org.id);
+      const atLimitReview = memberPage.waitForResponse(isReviewPost);
+      await memberPage.getByRole("button", { name: "Confirm and pay" }).click();
+      expect((await atLimitReview).status()).toBe(200);
+      await expect(
+        memberPage.getByText("Review your job", { exact: true }),
+      ).toBeVisible();
+      await expect(
+        memberPage.getByText(formatNzd(assertCents(limitCents), "en"), {
+          exact: true,
+        }),
+      ).toBeVisible();
+      await expect(
+        memberPage.getByText(
+          "This amount is over the Organization's per-job limit for you",
+        ),
+      ).toHaveCount(0);
+      await expect(
+        memberPage.getByRole("button", { name: "Post at this price" }),
+      ).toBeEnabled();
+    } finally {
+      await context.close();
+      await pool.query(
+        "delete from organization_members where org_id = $1 and user_id = 'requester-1'",
+        [org.id],
+      );
     }
   });
 
@@ -16221,8 +16365,12 @@ test.describe.serial("主链路", () => {
     await expect(
       page.getByRole("button", { name: "Withdraw without penalty" }),
     ).toBeVisible();
+    // 卡片里的「不支付」那句（VAR-006 起确认框关闭态也渲染同一句，DOM
+    // 里有两处：卡片在前，first() 取卡片那份）。
     await expect(
-      page.getByText("No Call-out Fee is paid for withdrawing."),
+      page
+        .getByText("No Call-out Fee is paid for withdrawing.")
+        .first(),
     ).toBeVisible();
     await expect(
       page.getByRole("button", { name: "Submit evidence" }),
@@ -16234,10 +16382,16 @@ test.describe.serial("主链路", () => {
       page.getByRole("heading", { name: "Variation awaiting approval" }),
     ).toHaveCount(0);
 
-    // 2. 点「免责退出」：状态徽标变灰色 x-circle，文案是「Withdrawn without
+    // 2. 点「免责退出」：先弹确认框（VAR-006，#3758），点确认才真正提交。
+    //    提交后状态徽标变灰色 x-circle，文案是「Withdrawn without
     //    penalty · Job cancelled」（#3130），退出按钮与两张表单都消失；时间线前两步 done、其余 upcoming
     //    （withdrawn 没有 current 步）。
     await page.getByRole("button", { name: "Withdraw without penalty" }).click();
+    await expect(page.getByRole("dialog")).toBeVisible();
+    await page
+      .getByRole("dialog")
+      .getByRole("button", { name: "Confirm withdrawal" })
+      .click();
     await expect(
       page.getByText("Withdrawn without penalty · Job cancelled", { exact: true }),
     ).toBeVisible();
@@ -25205,6 +25359,103 @@ test.describe.serial("主链路", () => {
     }
   });
 
+  // 机翻译文对照原文规整（#3742，#3648 拆 6，I18N-012/018，票面 Browser
+  // check）：上游是回 503 的桩（#1359），把真实 Google 翻译的「问题输出」
+  // 原样预置进 content_translations，走缓存命中路径的规整（命中时也规整、
+  // 不回写）。I18N-012：中文标题、en Worker，缓存里是首字母小写且末尾多
+  // 句号的译文，h2 显示首字母大写、无句号，并带「Machine translated」。
+  // I18N-018：标题「Clear the gutters <b>now</b>」、zh-CN Worker，缓存里
+  // 是丢了开头 <b> 的「立即清理屋檐排水沟</b>」，h2 里不出现单独的 </b>，
+  // 也没有真的 <b> 元素；展开「查看原文」是字面的原标题。iPhone 15 视口。
+  // 结束删缓存、切回英文；新发的单放这里，不进前面用例的列表与统计断言。
+  test("Worker 抢单详情：机翻标题对照原文规整——en 首字母大写去多余句号、不显示残缺标签（#3742）", async ({
+    browser,
+  }) => {
+    const zhTitle = "修剪院子里的树篱并清理落叶";
+    const enTitle = "Clear the gutters <b>now</b>";
+    const zhJob = await publishE2eJob(
+      "requester-1",
+      zhTitle,
+      "general-repair",
+      undefined,
+      { text: "院子里的树篱需要修剪整齐，落叶扫起来装袋带走。", lang: "zh-CN" },
+    );
+    const enJob = await publishE2eJob(
+      "requester-1",
+      enTitle,
+      "general-repair",
+      undefined,
+      { text: "Clear leaves out of the front and back gutters.", lang: "en" },
+    );
+    const zhSourceHash = sourceHashOf({ text: zhTitle, lang: "zh-CN" });
+    const enSourceHash = sourceHashOf({ text: enTitle, lang: "en" });
+    const upsert = `insert into content_translations (source_hash, target_lang, translated, created_at)
+       values ($1, $2, $3, now())
+       on conflict (source_hash, target_lang) do update set translated = excluded.translated`;
+    await pool.query(upsert, [
+      zhSourceHash,
+      "en",
+      "trim the hedges in the yard and clear away the fallen leaves.",
+    ]);
+    await pool.query(upsert, [enSourceHash, "zh-CN", "立即清理屋檐排水沟</b>"]);
+    const context = await browser.newContext({
+      baseURL: process.env.E2E_BASE_URL,
+      viewport: { width: 393, height: 852 },
+      deviceScaleFactor: 3,
+    });
+    try {
+      const worker = await context.newPage();
+      await login(worker, WORKER2_PHONE, `/worker/jobs/${zhJob.id}`);
+      await switchLang(worker, "en", `/worker/jobs/${zhJob.id}`);
+
+      // I18N-012：首字母大写、末尾没有多出的句号，带机翻标记。
+      const h2 = worker.getByRole("heading", { level: 2 });
+      await expect(h2).toHaveCount(1);
+      await expect(
+        h2.getByText("Machine translated", { exact: true }),
+      ).toBeVisible();
+      await expect(h2).toHaveText(
+        "Trim the hedges in the yard and clear away the fallen leavesMachine translated",
+      );
+      await worker.screenshot({
+        path: "test-results/worker-3742-i18n012-iphone15.png",
+      });
+
+      // I18N-018：zh-CN Worker 看英文标题，残缺的 </b> 被删掉。
+      await switchLang(worker, "zh-CN", `/worker/jobs/${enJob.id}`);
+      await expect(h2.getByText("机器翻译", { exact: true })).toBeVisible();
+      await expect(h2).toHaveText("立即清理屋檐排水沟机器翻译");
+      await expect(h2).not.toContainText("<b>");
+      await expect(h2).not.toContainText("</b>");
+      await expect(h2.locator("b")).toHaveCount(0);
+      // 原标题按字面文本显示（没有真的加粗元素）。
+      await worker.getByText("查看原文", { exact: true }).click();
+      await expect(worker.getByText(enTitle, { exact: true })).toBeVisible();
+      await expect(worker.locator("body b")).toHaveCount(0);
+      await worker.screenshot({
+        path: "test-results/worker-3742-i18n018-iphone15.png",
+      });
+
+      // 命中时只规整显示、不回写：缓存里仍是上游原样的译文。
+      const cached = await pool.query<{ translated: string }>(
+        `select translated from content_translations
+         where source_hash = $1 and target_lang = 'zh-CN'`,
+        [enSourceHash],
+      );
+      expect(cached.rows[0]?.translated).toBe("立即清理屋檐排水沟</b>");
+    } finally {
+      await pool.query(
+        `delete from content_translations
+         where (source_hash = $1 and target_lang = 'en')
+            or (source_hash = $2 and target_lang = 'zh-CN')`,
+        [zhSourceHash, enSourceHash],
+      );
+      const page = context.pages()[0];
+      if (page !== undefined) await switchLang(page, "en", "/worker");
+      await context.close();
+    }
+  });
+
   // 标题单独识别语言（#3679，#3648 拆 3）：Requester 端同口径——英文标题、
   // 中文描述的单，发单方工单列表与 Job 详情的标题按标题自己的语言（en）
   // 翻译。上游是回 503 的桩（#1359），译文预置进 content_translations
@@ -27373,11 +27624,12 @@ test.describe.serial("主链路", () => {
     const payoutsBefore = await repo.listPayouts();
     await runButton.click();
     const dialog = page.getByRole("dialog");
-    // #2812：没有 Recovery 扣回时弹窗也固定四行，扣回一行是 -NZ$0.00，
-    // Payable 等于 Actual payout。先点取消：弹窗关闭、不建批次。
+    // #3743：没有 Recovery 扣回时不显示扣回行，Payable 等于 Actual
+    // payout。先点取消：弹窗关闭、不建批次。
     await expect(dialog.getByText("Workers to pay: 1")).toBeVisible();
     await expect(dialog.getByText("Payable: NZ$120.00")).toBeVisible();
-    await expect(dialog.getByText("Recovery deducted: -NZ$0.00")).toBeVisible();
+    // 按标签前缀否定：不论金额怎么格式化，扣回行都不该出现。
+    await expect(dialog.getByText(/^Recovery deducted/)).toHaveCount(0);
     await expect(dialog.getByText("Actual payout: NZ$120.00")).toBeVisible();
     await dialog.getByRole("button", { name: "Cancel" }).click();
     await expect(dialog).toBeHidden();
@@ -37084,6 +37336,88 @@ test.describe.serial("主链路", () => {
     } finally {
       await workerContext.close();
       await requesterContext.close();
+    }
+  });
+
+  // #3795（CAN-025/CAN-042，票面 Browser check）：无人抢单、到点过期的单，
+  // general Operator 打开运营工单详情，「事件记录」多出「已过期」与过期
+  // 退款两行，相关人都是系统；退款行金额等于这张单资金流水里三条退款分录
+  //（Refund Secured Amount / Refund Service Fee / Refund Payment Fee）的
+  // 合计；切到 zh-CN 两行显示中文。退款派发状态随 Stripe 桩而定，这里只
+  // 断言金额，状态文案由路由单测覆盖。放在主链路最后：advanceRefunds()
+  // 扫整个库，不影响前面步骤的断言。Requester 与 Operator 都用本步骤专用
+  // 号（…3795x），整场唯一。
+  test("运营工单事件记录：无人抢单过期的单显示「已过期」与过期退款两行，相关人为系统、金额等于三条退款分录合计，中英文案（#3795）", async ({
+    browser,
+  }) => {
+    const requester = await repo.createUser({
+      phone: "+642100037950",
+      role: "requester",
+    });
+    await repo.createUser({
+      phone: "+642100037951",
+      role: "operator",
+      operatorPermission: "general",
+    });
+    const job = await publishE2eJob(
+      requester.id,
+      "E2E 3795 nobody-grabbed expired job",
+    );
+    await moveJobStartToPast(job.id);
+    await advanceRefunds();
+    expect((await repo.getJob(job.id))?.status).toBe("expired");
+
+    const refundMemos = [
+      "Refund Secured Amount",
+      "Refund Service Fee",
+      "Refund Payment Fee",
+    ];
+    const refunds = (await repo.listLedgerEntriesForJobs([job.id])).filter(
+      (entry) => refundMemos.includes(entry.memo),
+    );
+    expect(refunds.map((entry) => entry.memo).sort()).toEqual(
+      [...refundMemos].sort(),
+    );
+    const refundTotal = assertCents(
+      refunds.reduce((sum, entry) => sum + entry.amount, 0),
+    );
+
+    const context = await browser.newContext({
+      baseURL: process.env.E2E_BASE_URL,
+      viewport: { width: 1280, height: 800 },
+    });
+    try {
+      const page = await context.newPage();
+      const jobPath = `/operator/jobs/${job.id}`;
+      await login(page, "+642100037951", jobPath);
+      const expectRows = async (
+        lang: Lang,
+        heading: string,
+        labels: [string, string],
+        system: string,
+      ) => {
+        const table = page
+          .getByRole("heading", { level: 2, name: heading, exact: true })
+          .locator("..")
+          .getByRole("table");
+        const rows = table.locator("tbody tr");
+        // 没有 Grab 过：表里只有过期两行。
+        await expect(rows.locator("td:nth-child(1)")).toHaveText(labels);
+        await expect(rows.locator("td:nth-child(3)")).toHaveText([
+          system,
+          system,
+        ]);
+        await expect(rows.nth(0).locator("td:nth-child(4)")).toHaveText("—");
+        await expect(rows.nth(1).locator("td:nth-child(4)")).toContainText(
+          formatNzd(refundTotal, lang),
+        );
+      };
+      await switchLang(page, "en", jobPath);
+      await expectRows("en", "Events", ["Expired", "Expired refund"], "System");
+      await switchLang(page, "zh-CN", jobPath);
+      await expectRows("zh-CN", "事件记录", ["已过期", "过期退款"], "系统");
+    } finally {
+      await context.close();
     }
   });
 });

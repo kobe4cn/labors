@@ -59,3 +59,36 @@ export function refundedByIntent(
   }
   return totals;
 }
+
+/**
+ * 差额可被抵扣的网关外退回额度（#3717，#3656 拆 2）：按 PaymentIntent
+ * 汇总 origin = "external"、status = "succeeded"、退款号不在落库记录
+ * reference 集合里的退款事件（纯函数）。口径同
+ * app/operator/job-ledger.ts 的 externalRefundsByIntent（发单方详情页
+ * 的「已在 Stripe 直接退回」），core 不 import operator，两处各自实现、
+ * 靠测试对齐。财务登记过的网关外退款（registerExternalRefund）已经在
+ * gateway_refunds / gateway_refund_parts 里（reference 就是退款号），
+ * 同一笔钱只算一次，所以退款号出现在落库记录里的事件不进额度。
+ * pending / requires_action 的不算：钱还没确认退回到 PaymentIntent 上，
+ * 吸收不了差额（这部分先计入 refundedByIntent 的封顶，等确认后才有额度）。
+ */
+export function succeededExternalByIntent(
+  events: readonly GatewayRefundEventRecord[],
+  recordedReferences: ReadonlySet<string>,
+): Map<string, Cents> {
+  const byIntent = new Map<string, Cents>();
+  for (const event of events) {
+    if (
+      event.origin !== "external" ||
+      event.status !== "succeeded" ||
+      recordedReferences.has(event.refundId)
+    ) {
+      continue;
+    }
+    byIntent.set(
+      event.paymentIntentId,
+      (byIntent.get(event.paymentIntentId) ?? 0) + event.amount,
+    );
+  }
+  return byIntent;
+}

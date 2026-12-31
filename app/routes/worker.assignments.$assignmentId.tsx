@@ -2148,8 +2148,23 @@ export default function WorkerAssignmentPage() {
   const submit = useSubmit();
   const navigation = useNavigation();
   const [abandonOpen, setAbandonOpen] = useState(false);
+  // 免责退出的确认框（VAR-006，#3758）：开合状态同 abandonOpen。
+  const [withdrawOpen, setWithdrawOpen] = useState(false);
   // 提交期间禁用按钮（防双击重复 POST），写法同 requester 详情的取消。
   const busy = navigation.state !== "idle";
+  // 上门费说明：被拒卡片与确认框正文共用同一句（fee 为 0 时 loader
+  // 下发 null → 显示「不支付」那句）。
+  const withdrawCallOutLine =
+    withdrawCallOutFee === null ? (
+      t(lang, "worker.assignment.variation.withdraw.noCallOutFee")
+    ) : (
+      <>
+        {t(lang, "worker.assignment.variation.withdraw.callOutFee")}
+        <span className="ml-2 text-foreground tabular-nums">
+          {withdrawCallOutFee}
+        </span>
+      </>
+    );
   // 回应 / 提交返修撞上状态变化（409，#1569、#1582）：专用文案显示在
   // 返修区块里（按 intent 选），不走下面 "conflict" 的整单级提示（否则两段
   // 重复出现）。
@@ -3083,34 +3098,54 @@ export default function WorkerAssignmentPage() {
             </p>
           )}
           <div className="mt-3 flex flex-col items-start gap-2">
-            <Form method="post">
-              <input type="hidden" name="intent" value="withdraw" />
-              {/* 网络中断（#3217）：提示显示在提交按钮上方。 */}
-              {networkErrorFor("withdraw") && (
-                <p
-                  role="alert"
-                  data-testid="withdraw-network-error"
-                  className="text-[13px] text-destructive"
-                >
-                  {t(lang, "common.error.network")}
-                </p>
-              )}
-              <Button type="submit">
-                {t(lang, "worker.assignment.variation.withdraw.submit")}
-              </Button>
-            </Form>
+            {/* 网络中断（#3217）：确认框提交走 useSubmit，失败后框已关，
+                提示显示在触发按钮上方，重开确认框再确认即可重试（写法同
+                放弃这单）。提示在确认框外面，只进卡片、不进弹窗。 */}
+            {networkErrorFor("withdraw") && (
+              <p
+                role="alert"
+                data-testid="withdraw-network-error"
+                className="text-[13px] text-destructive"
+              >
+                {t(lang, "common.error.network")}
+              </p>
+            )}
+            {/* VAR-006（#3758）：免责退出不可逆（不能再交完工凭证、Job
+                取消），照放弃这单加确认框。按钮不在 <Form> 里，确认时
+                用 useSubmit 提交 intent=withdraw 到本路由（action "."），
+                写法同放弃这单的 onConfirm。 */}
+            <Button disabled={busy} onClick={() => setWithdrawOpen(true)}>
+              {t(lang, "worker.assignment.variation.withdraw.submit")}
+            </Button>
             <p className="text-[13px] text-muted-foreground">
-              {withdrawCallOutFee === null ? (
-                t(lang, "worker.assignment.variation.withdraw.noCallOutFee")
-              ) : (
-                <>
-                  {t(lang, "worker.assignment.variation.withdraw.callOutFee")}
-                  <span className="ml-2 text-foreground tabular-nums">
-                    {withdrawCallOutFee}
-                  </span>
-                </>
-              )}
+              {withdrawCallOutLine}
             </p>
+            <ConfirmDialog
+              open={withdrawOpen}
+              onOpenChange={setWithdrawOpen}
+              title={t(
+                lang,
+                "worker.assignment.variation.withdraw.confirmTitle",
+              )}
+              confirmLabel={t(
+                lang,
+                "worker.assignment.variation.withdraw.confirm",
+              )}
+              cancelLabel={t(
+                lang,
+                "worker.assignment.variation.withdraw.cancel",
+              )}
+              onConfirm={() => {
+                const formData = new FormData();
+                formData.set("intent", "withdraw");
+                submit(formData, { method: "post", action: "." });
+              }}
+            >
+              <p>
+                {t(lang, "worker.assignment.variation.withdraw.confirmBody")}
+              </p>
+              <p>{withdrawCallOutLine}</p>
+            </ConfirmDialog>
           </div>
         </Card>
       )}

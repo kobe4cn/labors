@@ -316,11 +316,16 @@ async function expectConfirmDialog(
   await expect(
     dialog.getByText(`Payable: ${formatNzd(plan.payableTotal, "en")}`),
   ).toBeVisible();
-  await expect(
-    dialog.getByText(
-      `Recovery deducted: -${formatNzd(plan.recoveredTotal, "en")}`,
-    ),
-  ).toBeVisible();
+  if (plan.recoveredTotal > 0) {
+    await expect(
+      dialog.getByText(
+        `Recovery deducted: -${formatNzd(plan.recoveredTotal, "en")}`,
+      ),
+    ).toBeVisible();
+  } else {
+    // 扣回为 0 时不显示扣回行（#3743），不要 -NZ$0.00。
+    await expect(dialog.getByText(/^Recovery deducted/)).toHaveCount(0);
+  }
   await expect(
     dialog.getByText(`Actual payout: ${formatNzd(plan.payoutTotal, "en")}`),
   ).toBeVisible();

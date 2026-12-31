@@ -925,6 +925,20 @@
       "when": 1798705186562,
       "tag": "0131_nasty_shotgun",
       "breakpoints": true
+    },
+    {
+      "idx": 132,
+      "version": "7",
+      "when": 1798744561461,
+      "tag": "0132_complete_talos",
+      "breakpoints": true
+    },
+    {
+      "idx": 133,
+      "version": "7",
+      "when": 1798748326102,
+      "tag": "0133_slim_ma_gnuci",
+      "breakpoints": true
     }
   ]
 }

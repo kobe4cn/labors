@@ -129,6 +129,11 @@ export async function loader({ request, params }: Route.LoaderArgs) {
     lang,
     jobId: params.jobId,
     jobTitle: detail.title,
+    // 企业单 Direction 标明企业付款方（LEDG-013，#3799）：只把企业名给
+    // Direction 列用，个人单没有该键；账户原文 id 仍不下发。
+    ...(detail.placedBy.organizationName === undefined
+      ? {}
+      : { organizationName: detail.placedBy.organizationName }),
     // 时间展示串在服务端按语言拼好；账户原文（REQUESTER:/PAYABLE: 后面的
     // id）不下发（验收标准 2），页面只拿种类与类型键；memo 原文只在未知
     // 类型（other）时下发，生产里拼了 id 的 memo 都有自己的类型键。
@@ -176,6 +181,25 @@ const ACCOUNT_KEY: Record<LedgerAccountKind, MessageKey> = {
   writeoff: "operator.jobLedger.account.writeoff",
   other: "operator.jobLedger.account.other",
 };
+
+/**
+ * Direction 列的账户文案（LEDG-013，#3799）：Organization 名下的 Job
+ * （ADR 0007，requesterId 是 orgId）Requester 一侧标明企业付款方，from /
+ * to 两侧共用；个人单照旧只写 Requester / 发单方。企业名是用户输入
+ * 原文，不翻译，靠 React 转义。
+ */
+function accountLabel(
+  kind: LedgerAccountKind,
+  lang: Lang,
+  organizationName: string | undefined,
+): string {
+  if (kind === "requester" && organizationName !== undefined) {
+    return fillTemplate(t(lang, "operator.jobLedger.account.organization"), {
+      name: organizationName,
+    });
+  }
+  return t(lang, ACCOUNT_KEY[kind]);
+}
 
 /** 类型键 → 文案键。 */
 const TYPE_KEY: Record<JobLedgerTypeKey, MessageKey> = {
@@ -408,7 +432,7 @@ function StatusCell({ row, lang }: { row: LedgerRowData; lang: Lang }) {
 }
 
 export default function OperatorJobLedgerPage() {
-  const { lang, jobId, jobTitle, rows, totals } =
+  const { lang, jobId, jobTitle, organizationName, rows, totals } =
     useLoaderData<typeof loader>();
 
   const columns: DataTableColumn<LedgerRowData>[] = [
@@ -454,7 +478,7 @@ export default function OperatorJobLedgerPage() {
       key: "direction",
       header: t(lang, "operator.jobLedger.column.direction"),
       render: (row) =>
-        `${t(lang, ACCOUNT_KEY[row.fromKind])} → ${t(lang, ACCOUNT_KEY[row.toKind])}`,
+        `${accountLabel(row.fromKind, lang, organizationName)} → ${accountLabel(row.toKind, lang, organizationName)}`,
     },
     {
       key: "status",
@@ -548,6 +572,24 @@ export default function OperatorJobLedgerPage() {
                   </dt>
                   <dd>
                     <Money cents={totals.refundShortfallCents} lang={lang} />
+                  </dd>
+                </div>
+              ) : null}
+              {/* 已在网关外退回（#3716）：差额里被网关外退款事件抵掉的
+                  部分，已从上面的差额行里扣掉、这里单列；为 0 不渲染。 */}
+              {totals.refundedOutsidePlatformCents > 0 ? (
+                <div className="flex items-baseline justify-between gap-4">
+                  <dt className="text-sm text-muted-foreground">
+                    {t(
+                      lang,
+                      "operator.jobLedger.totals.refundedOutsidePlatform",
+                    )}
+                  </dt>
+                  <dd>
+                    <Money
+                      cents={totals.refundedOutsidePlatformCents}
+                      lang={lang}
+                    />
                   </dd>
                 </div>
               ) : null}

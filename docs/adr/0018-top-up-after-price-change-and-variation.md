@@ -7,7 +7,7 @@ Grab 前的 Price Change 加价、Variation 获批，都要 Requester 再付一�
 **补付期间 Job 照常开放**：Price Change 的 Top-up 还没到账时，Job 按旧价格显示，可以按旧价格 Grab。到账前被 Grab，这笔 Top-up 作废：还没付的取消，已经付了的自动退回。
 
 **期限**：
-- Variation 的 Top-up 要在原来的 2 小时回应窗口内到账。超时按拒绝处理，之后才到账的钱自动退回。
+- Variation 的 Top-up 要在原来的 2 小时回应窗口内到账。超时按拒绝处理，之后才到账的钱自动退回。已批准但窗口内未到账的 Variation 自动关闭，状态记为「已过期（未付款）」（expiredUnpaid，#3688）：业务处理同拒绝——不计入累计上限、Worker 可免责退出、晚到款自动退回。
 - Price Change 的 Top-up 不单独设期限。Job 状态一变就作废，Requester 也可以自己放弃。
 
 **一次只有一笔**：同一个 Job 的 Price Change、同一条 Variation，同时最多一笔待补付。已经有一笔时再提交，沿用那一笔，不另开新的付款。

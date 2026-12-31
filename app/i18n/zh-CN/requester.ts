@@ -222,6 +222,9 @@ const zhCN: Record<keyof typeof enRequester, string> = {
   "requester.postJob.review.title": "确认发布",
   "requester.postJob.review.belowTitle": "价格低于建议区间",
   "requester.postJob.review.publish": "仍按此价发布",
+  // 费率变动后确认步骤的发布按钮（#3722，FEE-032）：金额已按新费率重算，
+  // 按钮据此改口。原键保留：几十处 e2e 靠它定位。
+  "requester.postJob.review.publishAtNewTotal": "按新金额发布",
   "requester.postJob.review.edit": "返回修改价格",
   // 照片控件（#2301，#1492 评论 Q4/Q5）：随发布那次请求一起提交；Q5 只是
   // 提示不拍门牌等可定位内容，服务端不识别照片内容。

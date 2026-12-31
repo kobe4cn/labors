@@ -2364,6 +2364,33 @@ describe("按资金来源拆退款（ADR 0018）", () => {
     );
   });
 
+  it("拆分路径的差额 30.00 被首次付款上 succeeded 的网关外退款 30.00 全部吸收：按差额（不是已退的 123.35）比较，发单方恰好收到一条 jobRefunded（#3717）", async () => {
+    const { clock, repo, payments, marketplace, notifier, job, ...intents } =
+      await setupJobWithTopUps();
+    vi.spyOn(console, "error").mockImplementation(() => {});
+    await repo.recordGatewayRefundEvent({
+      refundId: "re_manual_3717_split",
+      paymentIntentId: intents.initialIntentId,
+      amount: 3_000,
+      origin: "external",
+      status: "succeeded",
+      at: NOW,
+    });
+    await appendRefundEntry(repo, job.id, "r1", 15_335);
+
+    clock.advance(3_600_000);
+    await marketplace.advanceToNow();
+
+    expect(
+      (await repo.listGatewayRefundOutcomes([job.id])).shortfalls.map(
+        (record) => [record.refundedAmount, record.shortfall],
+      ),
+    ).toEqual([[12_335, 3_000]]);
+    expect(notificationsOf(notifier)).toEqual([
+      { userId: "r1", event: { kind: "jobRefunded", jobId: job.id } },
+    ]);
+  });
+
   it("本轮开始前来源已有退款记录：这笔来源只退「实收 − 已退」，不够的部分顺延到下一个来源", async () => {
     const { clock, repo, payments, marketplace, job, ...intents } =
       await setupJobWithTopUps();
@@ -8239,6 +8266,284 @@ describe("refundDispatchRule 的 jobRefunded 通知（#2886）", () => {
     expect(payments.refunds).toHaveLength(refundCalls);
     expect((await repo.listGatewayRefunds()).length).toBe(2);
     expect(notifier.items).toHaveLength(0);
+  });
+
+  // #3717（#3656 拆 2，方案 A 读侧抵扣）：订单 120.00 / 6.00 / 3.70，
+  // 取消前网关外已 succeeded 退了 50.00。造数口径同 #2958 用例
+  //（saveJobAwaitingPayment 带三项）：派发的可退余额已扣掉网关外那笔
+  //（#2129），写出的差额正好是它——差额被全部吸收时照常发通知，
+  // 派发与差额写法都不变
+  async function setupPaidWithPaymentFee(
+    marketplace: ReturnType<typeof createMarketplace>,
+    payments: FakePaymentGateway,
+    repo: InMemoryRepository,
+  ) {
+    const job = await repo.saveJobAwaitingPayment(
+      {
+        requesterId: "r1",
+        title: "Move a fridge",
+        description: { text: "Fridge move", lang: "en" },
+        price: 12_000,
+        timeWindow: {
+          start: START,
+          end: new Date("2026-12-09T12:00:00.000Z"),
+        },
+        status: "pendingPayment" as const,
+        publishedAt: NOW,
+      },
+      { price: 12_000, fee: 600, paymentFee: 370 },
+    );
+    const intent = await payments.createPaymentIntent({
+      jobId: job.id,
+      amount: 12_970,
+    });
+    await repo.setJobPaymentIntent(job.id, intent.id);
+    await payments.succeed(intent.id);
+    await marketplace.confirmJobPayment(job.id, intent.id);
+    return { job, intentId: intent.id };
+  }
+
+  it("网关外 succeeded 退款吸收全部差额：派发共退 79.70、shortfall 照写 40.30/6.00/3.70，发单方恰好收到一条 jobRefunded（#3717）", async () => {
+    const { clock, repo, payments, marketplace, notifier } = await setup();
+    vi.spyOn(console, "error").mockImplementation(() => {});
+    const { job, intentId } = await setupPaidWithPaymentFee(
+      marketplace,
+      payments,
+      repo,
+    );
+    // 取消前网关外已退 50.00（Stripe 后台手工退、没登记）
+    await repo.recordGatewayRefundEvent({
+      refundId: "re_manual_3717",
+      paymentIntentId: intentId,
+      amount: 5_000,
+      origin: "external",
+      status: "succeeded",
+      at: NOW,
+    });
+    await marketplace.cancelJob("r1", job.id);
+
+    clock.advance(3_600_000);
+    await marketplace.advanceToNow();
+
+    // 派发共退 129.70 − 50.00 = 79.70
+    expect(payments.refunds.map((refund) => refund.amount)).toEqual([7_970]);
+    // 差额照常写、写法不变：40.30 / 6.00 / 3.70，合计恰好是网关外的 50.00
+    const refundEntries = (await repo.listLedgerEntries()).filter(
+      (item) => item.jobId === job.id && item.memo.startsWith("Refund "),
+    );
+    const entryByMemo = (memo: string) =>
+      refundEntries.find((item) => item.memo === memo)!;
+    expect((await repo.listGatewayRefundOutcomes([job.id])).shortfalls).toEqual(
+      [
+        {
+          ledgerEntryId: entryByMemo("Refund Secured Amount").id,
+          jobId: job.id,
+          paymentIntentId: intentId,
+          entryAmount: 12_000,
+          refundedAmount: 7_970,
+          shortfall: 4_030,
+        },
+        {
+          ledgerEntryId: entryByMemo("Refund Service Fee").id,
+          jobId: job.id,
+          paymentIntentId: intentId,
+          entryAmount: 600,
+          refundedAmount: 0,
+          shortfall: 600,
+        },
+        {
+          ledgerEntryId: entryByMemo("Refund Payment Fee").id,
+          jobId: job.id,
+          paymentIntentId: intentId,
+          entryAmount: 370,
+          refundedAmount: 0,
+          shortfall: 370,
+        },
+      ],
+    );
+    // 差额被全部吸收：发单方恰好收到一条 jobRefunded
+    expect(notificationsOf(notifier)).toEqual([
+      { userId: "r1", event: { kind: "jobRefunded", jobId: job.id } },
+    ]);
+  });
+
+  it("网关外 succeeded 30.00 加 pending 20.00：差额只被吸收一部分，不发 jobRefunded（#3717）", async () => {
+    const { clock, repo, payments, marketplace, notifier } = await setup();
+    vi.spyOn(console, "error").mockImplementation(() => {});
+    const { job, intentId } = await setupPaidWithPaymentFee(
+      marketplace,
+      payments,
+      repo,
+    );
+    await repo.recordGatewayRefundEvent({
+      refundId: "re_manual_3717_s",
+      paymentIntentId: intentId,
+      amount: 3_000,
+      origin: "external",
+      status: "succeeded",
+      at: NOW,
+    });
+    await repo.recordGatewayRefundEvent({
+      refundId: "re_manual_3717_p",
+      paymentIntentId: intentId,
+      amount: 2_000,
+      origin: "external",
+      status: "pending",
+      at: NOW,
+    });
+    await marketplace.cancelJob("r1", job.id);
+
+    clock.advance(3_600_000);
+    await marketplace.advanceToNow();
+
+    // pending 的 20.00 也计入封顶口径（refundedByIntent：非失败的网关外
+    // 事件都算已退），派发与差额和上一条用例相同；但能吸收差额的只有
+    // succeeded 的 30.00：50.00 > 30.00，不发
+    expect(payments.refunds.map((refund) => refund.amount)).toEqual([7_970]);
+    expect(
+      (await repo.listGatewayRefundOutcomes([job.id])).shortfalls,
+    ).toHaveLength(3);
+    expect(notifier.items).toEqual([]);
+  });
+
+  it("网关外 succeeded 45.00 加 pending 5.00：价格行差额 40.30 单算能吸收，算上可退余额为 0 的 6.00 / 3.70 合计 50.00 就不发（#3717）", async () => {
+    const { clock, repo, payments, marketplace, notifier } = await setup();
+    vi.spyOn(console, "error").mockImplementation(() => {});
+    const { job, intentId } = await setupPaidWithPaymentFee(
+      marketplace,
+      payments,
+      repo,
+    );
+    await repo.recordGatewayRefundEvent({
+      refundId: "re_manual_3717_s45",
+      paymentIntentId: intentId,
+      amount: 4_500,
+      origin: "external",
+      status: "succeeded",
+      at: NOW,
+    });
+    await repo.recordGatewayRefundEvent({
+      refundId: "re_manual_3717_p5",
+      paymentIntentId: intentId,
+      amount: 500,
+      origin: "external",
+      status: "pending",
+      at: NOW,
+    });
+    await marketplace.cancelJob("r1", job.id);
+
+    clock.advance(3_600_000);
+    await marketplace.advanceToNow();
+
+    // 可退余额 129.70 − 50.00 = 79.70 全退给价格行；Service Fee 与
+    // Payment Fee 两条可退余额为 0，差额整条照写
+    expect(payments.refunds.map((refund) => refund.amount)).toEqual([7_970]);
+    expect(
+      (await repo.listGatewayRefundOutcomes([job.id])).shortfalls.map(
+        (record) => record.shortfall,
+      ),
+    ).toEqual([4_030, 600, 370]);
+    // 40.30 + 6.00 + 3.70 = 50.00 > succeeded 的 45.00：不发
+    expect(notifier.items).toHaveLength(0);
+  });
+
+  // #3717 review：轮末比较的是「本轮差额 + 该 Job 已落库的差额」。
+  // publishPaid 实收 105.00，取消前网关外 succeeded 退 50.00，再造一条
+  // 80.00 的退款分录：可退余额 55.00，本轮差额 25.00，单算能被 50.00
+  // 吸收。已落库的差额直接用 recordGatewayRefundShortfall 写在同一 PI
+  // 上（形同早先轮次写下的、分录已派发过的差额），分录 id 不对应
+  // 本轮分录，不影响派发
+  async function setupRecordedShortfall(recordedShortfall: number) {
+    const { clock, repo, payments, marketplace, notifier } = await setup();
+    vi.spyOn(console, "error").mockImplementation(() => {});
+    const { job, intentId } = await publishPaid(marketplace, payments, "r1");
+    await repo.recordGatewayRefundEvent({
+      refundId: "re_manual_3717_recorded",
+      paymentIntentId: intentId,
+      amount: 5_000,
+      origin: "external",
+      status: "succeeded",
+      at: NOW,
+    });
+    await repo.recordGatewayRefundShortfall({
+      ledgerEntryId: randomUUID(),
+      jobId: job.id,
+      paymentIntentId: intentId,
+      entryAmount: recordedShortfall,
+      refundedAmount: 0,
+      shortfall: recordedShortfall,
+    });
+    await appendRefundEntry(repo, job.id, "r1", 8_000);
+    return { clock, repo, payments, marketplace, notifier, job, intentId };
+  }
+
+  it("本轮差额单算能被吸收、加上已落库的差额就超出网关外额度：不发 jobRefunded（#3717）", async () => {
+    // 本轮 25.00 + 已落库 25.01 = 50.01 > 50.00
+    const { clock, payments, marketplace, notifier } =
+      await setupRecordedShortfall(2_501);
+
+    clock.advance(3_600_000);
+    await marketplace.advanceToNow();
+
+    expect(payments.refunds.map((refund) => refund.amount)).toEqual([5_500]);
+    expect(notifier.items).toEqual([]);
+  });
+
+  it("本轮差额加已落库的差额正好等于网关外额度：发单方恰好收到一条 jobRefunded（#3717）", async () => {
+    // 本轮 25.00 + 已落库 25.00 = 50.00，正好被吸收
+    const { clock, payments, marketplace, notifier, job } =
+      await setupRecordedShortfall(2_500);
+
+    clock.advance(3_600_000);
+    await marketplace.advanceToNow();
+
+    expect(payments.refunds.map((refund) => refund.amount)).toEqual([5_500]);
+    expect(notificationsOf(notifier)).toEqual([
+      { userId: "r1", event: { kind: "jobRefunded", jobId: job.id } },
+    ]);
+  });
+
+  it("已落库差额挂在另一个 PI 上且没被吸收、本轮差额全部被吸收：不发 jobRefunded（#3717）", async () => {
+    const { clock, repo, payments, marketplace, notifier } = await setup();
+    vi.spyOn(console, "error").mockImplementation(() => {});
+    const { job, intentId } = await publishPaid(marketplace, payments, "r1");
+    // 原 PI 上网关外 succeeded 退 50.00；80.00 的分录本轮差额 25.00，
+    // 全部被吸收
+    await repo.recordGatewayRefundEvent({
+      refundId: "re_manual_3717_cross_pi",
+      paymentIntentId: intentId,
+      amount: 5_000,
+      origin: "external",
+      status: "succeeded",
+      at: NOW,
+    });
+    await appendRefundEntry(repo, job.id, "r1", 8_000);
+    // 加价 Top-up 的 PI 在分录之后才生效，不是本轮分录的来源；早先在
+    // 它上面落库的 10.00 差额没有网关外退款吸收
+    const topUp = await applyPaidTopUp(
+      repo,
+      payments,
+      job.id,
+      10_000,
+      { amount: 1_000, fee: 50 },
+      new Date(NOW.getTime() + 60_000),
+    );
+    await repo.recordGatewayRefundShortfall({
+      ledgerEntryId: randomUUID(),
+      jobId: job.id,
+      paymentIntentId: topUp.paymentIntentId,
+      entryAmount: 1_000,
+      refundedAmount: 0,
+      shortfall: 1_000,
+    });
+
+    clock.advance(3_600_000);
+    await marketplace.advanceToNow();
+
+    expect(payments.refunds).toEqual([
+      expect.objectContaining({ paymentIntentId: intentId, amount: 5_500 }),
+    ]);
+    expect(notifier.items).toEqual([]);
   });
 });
 

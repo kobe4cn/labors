@@ -116,6 +116,10 @@ function jobIdForTitle(event: NotificationEvent): string | undefined {
     case "paymentVerificationRequired":
     case "variationProposed":
     case "variationResponded":
+    // 到期未付款的两个 kind（VAR-009，#3688 拆 1）的文案也只插 Job
+    // 标题，不写金额（#27 的红线）。
+    case "variationExpiredUnpaidRequester":
+    case "variationExpiredUnpaidWorker":
     case "disputeOpened":
     case "disputeResolved":
     case "assignmentAbandoned":
@@ -263,6 +267,10 @@ function textFor(
     case "paymentVerificationRequired":
     case "variationProposed":
     case "variationResponded":
+    // 到期未付款的两个 kind（VAR-009，#3688 拆 1）：同样只插 Job 标题，
+    // 金额不进文案（#27 的红线）。
+    case "variationExpiredUnpaidRequester":
+    case "variationExpiredUnpaidWorker":
     case "disputeOpened":
     case "disputeResolved":
     case "assignmentAbandoned":

@@ -56,6 +56,10 @@ const zhCN: Record<keyof typeof enOperatorJobLedger, string> = {
   // 账户种类（只显示种类不显示 id，#2822 验收标准 2）。
   "operator.jobLedger.account.external": "外部（网关）",
   "operator.jobLedger.account.requester": "发单方",
+  // Organization 名下的 Job（ADR 0007）Direction 的 Requester 一侧标明
+  // 企业付款方（LEDG-013，#3799）；{name} = 企业名原文（用户内容，
+  // 不翻译）。「企业」是现有译名（operator.jobDetail.field.organization）。
+  "operator.jobLedger.account.organization": "企业（{name}）",
   "operator.jobLedger.account.secured": "托管",
   "operator.jobLedger.account.fee": "平台服务费",
   "operator.jobLedger.account.paymentFee": "支付手续费",
@@ -126,6 +130,9 @@ const zhCN: Record<keyof typeof enOperatorJobLedger, string> = {
   // 未自动退回的差额（终态）与还没派发到网关的退款，都已从上面的退款
   // 合计里排除、单列展示（#3427）；为 0 时不显示。
   "operator.jobLedger.totals.refundShortfall": "未自动退回",
+  // 差额里已在网关外退回的部分（#3716）：已从上面的未自动退回行里扣掉、
+  // 单列展示；为 0 时不显示。
+  "operator.jobLedger.totals.refundedOutsidePlatform": "网关外已退",
   "operator.jobLedger.totals.refundProcessing": "待派发",
   // 已派发到网关、等 Stripe 确认（REF-050）——上面待派发行里已派发的
   // 那部分，单列展示；为 0 时不显示。

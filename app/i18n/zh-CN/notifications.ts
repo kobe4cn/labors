@@ -79,6 +79,11 @@ const zhCN: Record<keyof typeof enNotifications, string> = {
   "notifications.event.variationProposed": "工单「{title}」有一项新的 Variation，请查看。",
   "notifications.event.variationRespondedApproved": "工单「{title}」的 Variation 已批准。",
   "notifications.event.variationRespondedRejected": "工单「{title}」的 Variation 已拒绝。",
+  // Variation 到期未付款（VAR-009，#3688 拆 1）：已批准但未付款的
+  // Variation 到期自动关闭后发给双方。金额一概不出现（#27 的红线，
+  // ADR 0004）；到期发送由 #3762 接上，本票只加文案。
+  "notifications.event.variationExpiredUnpaidRequester": "工单「{title}」的 Variation 因未付款已过期。",
+  "notifications.event.variationExpiredUnpaidWorker": "工单「{title}」的 Variation 因未付款已过期，这部分追加工作不会付款，请勿继续。",
   "notifications.event.disputeOpened": "工单「{title}」已开 Dispute，由运营裁决。",
   "notifications.event.disputeResolved": "工单「{title}」的 Dispute 已裁决完毕。",
   "notifications.event.credentialReviewedVerified": "你的 Credential 已通过核验。",

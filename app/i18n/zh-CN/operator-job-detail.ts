@@ -129,6 +129,13 @@ const zhCN: Record<keyof typeof enOperatorJobDetail, string> = {
   "operator.jobDetail.events.cancel.refundPartialProcessing":
     "处理中 {processing}",
   "operator.jobDetail.events.cancel.timeUnknown": "已取消（时间未记录）",
+  // 过期事件（#3795，CAN-025/CAN-042）：没人抢的工单到点过期，到期规则
+  // 整单退款（ADR 0022，支付手续费一起退，ADR 0033）。两行都由系统执行、
+  // 没有操作人；开工后放弃导致的过期（ADR 0004）不加这两行。
+  "operator.jobDetail.events.event.expired": "已过期",
+  "operator.jobDetail.events.event.expiredRefund": "过期退款",
+  // 脏数据兜底：退款分录缺失、过期时刻推导不出来（措辞同取消行）。
+  "operator.jobDetail.events.expired.timeUnknown": "已过期（时间未记录）",
 };
 
 export default zhCN;

@@ -32,6 +32,7 @@ import {
   grabAndCheckIn,
   proposeVariation,
   publishE2eJob,
+  seedE2eOrganization,
   submitEvidence,
 } from "./support/flow";
 import { switchLang } from "./support/lang";
@@ -80,10 +81,14 @@ const WORKER_B = {
   role: "worker",
 } as const;
 
+// 企业单（LEDG-013，#3799）：Direction 的 Requester 一侧标这个企业。
+const ORG_NAME = "E2E Ledger Org Ltd";
+
 let paidJobId: string;
 let awaitingJobId: string;
 let cancelledJobId: string;
 let variationJobId: string;
+let orgJobId: string;
 let payoutSeq: number;
 
 /**
@@ -94,6 +99,9 @@ let payoutSeq: number;
  * #3003）。退款按 #3427 的口径只计实际退成功：网关确认 succeeded 的
  * 金额 + 已登记线下转账；差额（shortfall 终态）、还没派发的余额、
  * 失败的金额各自单列——已退 + 待派发 + 差额 + 失败 = 退款分录总额。
+ * 网关外退回事件的合计抵扣（#3716）不在这份重算里：这里保持抵扣前的
+ * 口径，页面已把抵扣部分从差额挪进 Refunded outside platform 单列——
+ * 对账时页面差额 + 页面网关外已退 = 这里的差额。
  * 服务费 / 手续费按净额：fee / paymentFee 账户的进账减去退回发单方的
  * 分录金额（全额退回后净额 0）。退款行金额拆分照
  * app/requester/refund-status.ts 的 refundLineDisplay（这里不 import
@@ -332,6 +340,18 @@ test.describe.serial("工单资金流水页（#2822）", () => {
     await submitEvidence(WORKER_A.id, paidAssignment.id);
     await acceptAssignment("requester-1", paidAssignment.id);
 
+    // 企业单（LEDG-013，#3799）：Organization 名下发布并付款到验收，
+    // 流水有首付行。publishE2eJob 不写 publishedBy，补成 requester-1
+    // （写法同 operator-dispute-audit-log.spec.ts；ADR 0007：requesterId
+    // 是 orgId、publishedBy 记发布 Member）——详情拼装只在 publishedBy
+    // 有值时查企业名，不补的话 Direction 不显示企业。
+    const org = await seedE2eOrganization(ORG_NAME);
+    const orgJob = await publishE2eJob(org.id, "E2E ledger org job");
+    await repo.updateJob({ ...orgJob, publishedBy: "requester-1" });
+    const orgAssignment = await grabAndCheckIn(WORKER_A.id, orgJob.id);
+    await submitEvidence(WORKER_A.id, orgAssignment.id);
+    await acceptAssignment(org.id, orgAssignment.id);
+
     // 未进批次单：Worker B 没登记银行账户，验收后应付留在 PAYABLE。
     const awaiting = await publishE2eJob(
       "requester-1",
@@ -380,6 +400,7 @@ test.describe.serial("工单资金流水页（#2822）", () => {
     awaitingJobId = awaiting.id;
     cancelledJobId = cancelled.id;
     variationJobId = variation.id;
+    orgJobId = orgJob.id;
 
     financeContext = await browser.newContext({ viewport: DESKTOP });
     financePage = await financeContext.newPage();
@@ -632,6 +653,67 @@ test.describe.serial("工单资金流水页（#2822）", () => {
     },
   );
 
+  // LEDG-013（#3799）：企业单的 Direction 在 Requester 一侧标明企业
+  // 付款方（首付行与退款行同侧）；个人单不变。退款那一侧由渲染测试
+  // 覆盖（app/routes/operator.jobs.$jobId.ledger.render.test.tsx），这里
+  // 走页面：en / zh-CN 文案 + 1440×900 截图（验收标准 2）。
+  test(
+    "财务：企业单流水的 Direction 标明企业付款方，个人单仍是 Requester（LEDG-013 验收标准 1），1440×900 截图（验收标准 2）",
+    async () => {
+      const page = financePage;
+      await page.setViewportSize(DESKTOP);
+      // 前一个用例可能把偏好切成了中文，先切回英文（switchLang 自带跳转）。
+      await switchLang(page, "en", `/operator/jobs/${orgJobId}/ledger`);
+
+      await expect(
+        page.getByRole("heading", { name: "Funds ledger", exact: true }),
+      ).toBeVisible();
+      // 企业单行数与个人已打款单一致：首付三行 + 验收（打款不写新分录）。
+      const rows = page.getByRole("table").locator("tbody tr");
+      await expect(rows).toHaveCount(4);
+      // 首付行的 Requester 一侧是企业：Direction 列（第 4 格）整格断言，
+      // 不在整段 HTML 里搜字。
+      const paymentRow = rows.filter({ hasText: "Secured Amount" });
+      await expect(paymentRow).toHaveCount(1);
+      await expect(paymentRow.locator("td").nth(3)).toHaveText(
+        `Organization (${ORG_NAME}) → Secured (escrow)`,
+      );
+      // 服务费 / 手续费行同向，Requester 一侧同样是企业（描一下即可）。
+      await expect(rows.nth(1).locator("td").nth(3)).toHaveText(
+        `Organization (${ORG_NAME}) → Service Fee`,
+      );
+
+      // 1440×900 整页截图（验收标准 2，DPR 1 出图 1440 宽）。
+      await screenshotIfFits(
+        page,
+        "Desktop 1440",
+        { width: 1440, height: 900 },
+        "test-results/operator-ledger-3799-org-direction-desktop-en.png",
+      );
+
+      // zh-CN：同一行显示 企业（企业名）→ 托管；个人单的「发单方」不受影响
+      // （对照 paidJobId）。
+      await switchLang(page, "zh-CN", `/operator/jobs/${orgJobId}/ledger`);
+      const zhPaymentRow = page
+        .getByRole("table")
+        .locator("tbody tr")
+        .filter({ hasText: `企业（${ORG_NAME}）` });
+      await expect(zhPaymentRow).toHaveCount(3);
+      await expect(zhPaymentRow.nth(0).locator("td").nth(3)).toHaveText(
+        `企业（${ORG_NAME}） → 托管`,
+      );
+      await page.goto(`/operator/jobs/${paidJobId}/ledger`);
+      const zhPersonalRow = page
+        .getByRole("table")
+        .locator("tbody tr")
+        .filter({ hasText: "发单方 → 托管" });
+      await expect(zhPersonalRow).toHaveCount(1);
+      await expect(zhPersonalRow.locator("td").nth(3)).toHaveText(
+        "发单方 → 托管",
+      );
+    },
+  );
+
   test(
     "财务：中文界面文案齐全，手机宽度截图不横向溢出（验收标准 3）",
     async () => {
@@ -870,18 +952,19 @@ test.describe.serial("工单资金流水页（#2822）", () => {
     },
   );
 
-  // LEDG-022（#3661）：差额被网关外退回事件抵扣后的状态格——价格行差额
-  // 被全额抵掉时只标「已在网关外退回」、不再出现「差额」；服务费行只被
-  // 部分抵扣，三段「已退 · 已在网关外退回 · 差额」。抵扣是纯展示：合计
-  // 仍把这笔算在 Refund shortfall 里（与发单方页把抵扣进「已退」不同，
-  // 有意）。造数照 #3427 用例 + main-flow #3127 的网关外事件写法：取消
+  // LEDG-022（#3661）+ 合计抵扣（#3716）：差额被网关外退回事件抵扣后的
+  // 状态格——价格行差额被全额抵掉时只标「已在网关外退回」、不再出现
+  // 「差额」；服务费行只被部分抵扣，三段「已退 · 已在网关外退回 · 差额」。
+  // 合计同步抵扣：页面上抵掉的金额从 Refund shortfall 挪进
+  // Refunded outside platform 单列。造数照 #3427 用例 + main-flow #3127
+  // 的网关外事件写法：取消
   // 产生的三条退款分录共用付款记录上的同一个 PaymentIntent（原路径口径，
   // 三项合计一个 PI），外部退回按行序先抵价格行差额（抵完）、剩下的
   // 抵服务费行差额（部分）。PI 用付款记录里的真实值（回落带本单 id 的
   // 唯一值）——运营 loader 是整表读网关事件，写死 PI 会在重跑时把别单
   // 的外部退回算进来。
   test(
-    "财务：差额已在网关外退回的行标注 Refunded outside the gateway，部分抵扣显示三段，合计不变（LEDG-022，#3661）",
+    "财务：差额已在网关外退回的行标注 Refunded outside the gateway，部分抵扣显示三段，合计拆出 Refunded outside platform（LEDG-022，#3661 与 #3716）",
     async () => {
       const page = financePage;
       await page.setViewportSize(DESKTOP);
@@ -1004,8 +1087,9 @@ test.describe.serial("工单资金流水页（#2822）", () => {
         { width: 1440, height: 900 },
         "test-results/operator-ledger-3661-external-offset-desktop-en.png",
       );
-      // 合计不变：Refunded = 11900 + 350 + 370（不含网关外的 200）、
-      // Refund shortfall 仍是两行差额合计 350，四段之和 = 退款分录总额。
+      // 库重算保持抵扣前口径：Refunded = 11900 + 350 + 370（不含网关外
+      // 的 200）、差额合计仍是两行差额 350（页面把它拆成 网关外已退 200
+      // + 剩余差额 150）。
       const totals = await jobTotals(job.id);
       expect(totals.refunded).toBe(11_900 + 350 + 370);
       expect(totals.refundShortfall).toBe(350);
@@ -1022,12 +1106,19 @@ test.describe.serial("工单资金流水页（#2822）", () => {
       await expect(
         await totalsRowCents(totalsCard, "Refunded to requester"),
       ).toBe(11_900 + 350 + 370);
+      // 页面合计（#3716）：网关外已退单列 200、差额只剩抵扣后余额 150，
+      // 相加回到抵扣前的 350；已退 + 网关外已退 + 差额 = 退款分录总额
+      // 12970。
+      await expect(
+        await totalsRowCents(totalsCard, "Refunded outside platform"),
+      ).toBe(200);
       await expect(
         await totalsRowCents(totalsCard, "Refund shortfall"),
-      ).toBe(350);
+      ).toBe(150);
 
       // zh：价格行「已在网关外退回」、服务费行三段「已退 · 已在网关外
-      // 退回 · 差额」、差额合计与退款合计同 en（断言完切回英文）。
+      // 退回 · 差额」、合计多一行「网关外已退」、差额只剩抵扣后余额
+      // （断言完切回英文）。
       await switchLang(page, "zh-CN", `/operator/jobs/${job.id}/ledger`);
       await expect(
         page.getByRole("heading", { name: "资金流水", exact: true }),
@@ -1043,10 +1134,14 @@ test.describe.serial("工单资金流水页（#2822）", () => {
       await expect(zhRefundRows.nth(1).locator("td").nth(4)).toHaveText(
         "已退 NZ$3.50 · 已在网关外退回 NZ$1.00 · 差额 NZ$1.50",
       );
+      const zhOutsideTotal = page
+        .locator("main dt", { hasText: "网关外已退" })
+        .locator("xpath=following-sibling::dd");
+      await expect(zhOutsideTotal).toHaveText(nzd(200));
       const zhShortfallTotal = page
         .locator("main dt", { hasText: "未自动退回" })
         .locator("xpath=following-sibling::dd");
-      await expect(zhShortfallTotal).toHaveText(nzd(350));
+      await expect(zhShortfallTotal).toHaveText(nzd(150));
       const zhRefundedTotal = page
         .locator("main dt", { hasText: "退款合计" })
         .locator("xpath=following-sibling::dd");

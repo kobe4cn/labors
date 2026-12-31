@@ -258,6 +258,84 @@ describe("createContentTranslator", () => {
     expect(put).not.toHaveBeenCalled();
   });
 
+  // I18N-012：对照原文的对齐规整——返回值和缓存里存的都是对齐后的
+  //（首字母大写、去掉原文没有的句末句号），送翻的仍是原文。
+  it("机翻结果对照原文对齐：返回值与缓存里存的都对齐，原文不变", async () => {
+    const cache = new InMemoryTranslationCache();
+    const put = vi.spyOn(cache, "put");
+    const calls: Array<{ text: string }> = [];
+    const original = "修剪院子里的树篱并清理落叶";
+    const aligned = "Trim the hedges in the yard and clear away the fallen leaves";
+    const translator: Translator = {
+      translate: async (text) => {
+        calls.push({ text });
+        return "trim the hedges in the yard and clear away the fallen leaves.";
+      },
+    };
+    const translateContent = createContentTranslator(translator, cache);
+
+    const result = await translateContent(
+      { text: original, lang: "zh-CN" },
+      "en",
+    );
+
+    expect(result).toBe(aligned);
+    // 送翻的是原文，不是对齐后的译文。
+    expect(calls).toEqual([{ text: original }]);
+    // 写进缓存的是对齐后的译文。
+    expect(put.mock.calls[0]).toEqual([
+      sourceHashOf({ text: original, lang: "zh-CN" }),
+      "en",
+      aligned,
+    ]);
+    // 第二次命中缓存：拿到的仍是对齐后的（缓存里存的就是对齐后的）。
+    const second = await translateContent(
+      { text: original, lang: "zh-CN" },
+      "en",
+    );
+    expect(second).toBe(aligned);
+  });
+
+  // 对齐放在「等于原文」判断之后（I18N-012 的 Watch out）：上游把带首
+  // 空白的原文原样返回（去空白后相等）时，对齐会把译文大写成和原文不
+  // 相等——先判等于原文，这条假译文不能因为对齐而被写进缓存。
+  it("上游原样返回原文：先判等于原文再对齐，返回 undefined、不写缓存", async () => {
+    const cache = new InMemoryTranslationCache();
+    const put = vi.spyOn(cache, "put");
+    // 原文语言标错成 zh-CN 的英文（带首空格），上游原样返回。
+    const translator: Translator = {
+      translate: async () => "trim the hedge",
+    };
+    const translateContent = createContentTranslator(translator, cache);
+
+    await expect(
+      translateContent({ text: " trim the hedge", lang: "zh-CN" }, "en"),
+    ).resolves.toBeUndefined();
+    expect(put).not.toHaveBeenCalled();
+  });
+
+  // I18N-018：库里已有的旧译文带着上游丢的残缺标签，命中缓存处也对齐
+  //——纯函数，不重翻、不回写缓存。
+  it("缓存里的旧译文带残缺标签：命中时返回对齐后的，不重翻", async () => {
+    const cache = new InMemoryTranslationCache();
+    const original = "Clear the gutters <b>now</b>";
+    await cache.put(
+      sourceHashOf({ text: original, lang: "en" }),
+      "zh-CN",
+      "立即清理屋檐排水沟</b>",
+    );
+    // 预置好缓存再挂 spy：断言的只是命中后没有新的写入。
+    const put = vi.spyOn(cache, "put");
+    const translator = new RecordingTranslator();
+    const translateContent = createContentTranslator(translator, cache);
+
+    const result = await translateContent({ text: original, lang: "en" }, "zh-CN");
+
+    expect(result).toBe("立即清理屋檐排水沟");
+    expect(translator.calls).toHaveLength(0);
+    expect(put).not.toHaveBeenCalled();
+  });
+
   // #3676：上游把原文原样返回时等于没有译文——返回 undefined（页面不挂
   // 机翻标记），也不写缓存：写了以后每次都命中这条「假译文」，页面会
   // 挂上机翻标记。
@@ -504,6 +582,32 @@ describe("createBatchContentTranslator", () => {
 
     expect(results).toEqual([
       "Two more trees were found on site that needed trim; an additional NZ$50 was required.",
+    ]);
+    expect(translator.calls).toHaveLength(0);
+    expect(put).not.toHaveBeenCalled();
+  });
+
+  // I18N-012：批量命中缓存处同样对照原文对齐——库里已有的旧译文（小写、
+  // 多句号）显示时被修好；纯函数，不重翻、不回写缓存。
+  it("缓存里的旧译文小写带句号：批量命中时返回对齐后的，不重翻", async () => {
+    const cache = new InMemoryTranslationCache();
+    const original = "修剪院子里的树篱并清理落叶";
+    await cache.put(
+      sourceHashOf({ text: original, lang: "zh-CN" }),
+      "en",
+      "trim the hedges in the yard and clear away the fallen leaves.",
+    );
+    const put = vi.spyOn(cache, "put");
+    const translator = new RecordingTranslator();
+    const translateMany = createBatchContentTranslator(translator, cache);
+
+    const results = await translateMany(
+      [{ text: original, lang: "zh-CN" }],
+      "en",
+    );
+
+    expect(results).toEqual([
+      "Trim the hedges in the yard and clear away the fallen leaves",
     ]);
     expect(translator.calls).toHaveLength(0);
     expect(put).not.toHaveBeenCalled();

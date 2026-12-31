@@ -118,6 +118,13 @@ export interface Job {
    */
   expiryReminderAttempts?: number;
   /**
+   * 过期提醒上次尝试（一条都没送达）的时间（#3756）：重试按它退避——
+   * 第 2 次至少隔 30 秒、第 3 次至少隔 2 分钟（见
+   * marketplace/expiry-reminder-backoff.ts）。缺键 = 还没试过。经
+   * transitionOpenJobWithEntries 条件更新写入，与 attempts 同步落库。
+   */
+  expiryReminderLastAttemptAt?: Date;
+  /**
    * 新 Job 短信推送已执行的时间（#825，#649 拆 3a/5）：缺键 / NULL =
    * 还没推过，一个 Job 只推一轮。经 transitionOpenJobWithEntries 条件
    * 写入（entries 为空），不用 updateJob——那会冲掉并发的 Grab / 取消。

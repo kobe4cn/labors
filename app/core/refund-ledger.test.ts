@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import type { GatewayRefundEventRecord } from "./ports";
-import { refundedByIntent } from "./refund-ledger";
+import { refundedByIntent, succeededExternalByIntent } from "./refund-ledger";
 
 type Event = Pick<
   GatewayRefundEventRecord,
@@ -145,5 +145,67 @@ describe("refundedByIntent（#2129 已退金额口径）", () => {
       (refundId) => refundId === "re_elsewhere" || refundId === "re_other",
     );
     expect(result.get("pi_1")).toBe(0);
+  });
+});
+
+describe("succeededExternalByIntent（#3717 差额可被吸收的网关外额度）", () => {
+  const T1 = new Date("2026-12-10T08:00:00.000Z");
+  // 这个函数收完整的 GatewayRefundEventRecord（口径同 job-ledger 的
+  // externalRefundsByIntent）；recordedAt / updatedAt 不参与判断
+  const record = (overrides: Partial<Event>): GatewayRefundEventRecord => ({
+    recordedAt: T1,
+    updatedAt: T1,
+    ...event(overrides),
+  });
+
+  it("external、succeeded、退款号不在落库记录里的事件按 PI 累加", () => {
+    const result = succeededExternalByIntent(
+      [
+        record({ refundId: "re_ext_1", paymentIntentId: "pi_1", amount: 300 }),
+        record({ refundId: "re_ext_2", paymentIntentId: "pi_1", amount: 200 }),
+        record({ refundId: "re_ext_3", paymentIntentId: "pi_2", amount: 70 }),
+      ],
+      refs,
+    );
+    expect(result).toEqual(
+      new Map([
+        ["pi_1", 500],
+        ["pi_2", 70],
+      ]),
+    );
+  });
+
+  it.each(["pending", "requires_action", "failed", "canceled"] as const)(
+    "external、%s 的事件不计（只有 succeeded 才算吸收额度）",
+    (status) => {
+      const result = succeededExternalByIntent(
+        [record({ refundId: "re_ext", amount: 300, status })],
+        refs,
+      );
+      expect(result.get("pi_1")).toBeUndefined();
+    },
+  );
+
+  it("platform 的事件不计（含 succeeded：钱已在落库记录里）", () => {
+    const result = succeededExternalByIntent(
+      [
+        record({ refundId: "re_new", origin: "platform", amount: 400 }),
+        record({ refundId: "re_platform", origin: "platform", amount: 1000 }),
+      ],
+      refs,
+    );
+    expect(result.size).toBe(0);
+  });
+
+  it("external、succeeded 但退款号已是落库 reference（财务登记过）的不计", () => {
+    const result = succeededExternalByIntent(
+      [record({ refundId: "re_registered", paymentIntentId: "pi_2", amount: 500 })],
+      refs,
+    );
+    expect(result.get("pi_2")).toBeUndefined();
+  });
+
+  it("没有符合条件的事件时返回空 Map", () => {
+    expect(succeededExternalByIntent([], refs)).toEqual(new Map());
   });
 });

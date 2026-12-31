@@ -147,4 +147,15 @@ export default {
     "{processing} processing",
   "operator.jobDetail.events.cancel.timeUnknown":
     "Cancelled (time not recorded)",
+  // Expiry events (#3795, CAN-025/CAN-042): a job nobody grabbed expires at
+  // the end of its time window; the timeout rule refunds the full secured
+  // amount (ADR 0022) plus the payment fee (ADR 0033). Both rows are
+  // executed by the system (no actor). Abandonment-expired jobs (ADR 0004)
+  // get neither row.
+  "operator.jobDetail.events.event.expired": "Expired",
+  "operator.jobDetail.events.event.expiredRefund": "Expired refund",
+  // Dirty-data fallback: refund entries missing so the expiry time cannot
+  // be derived from the ledger (same pattern as the cancel row).
+  "operator.jobDetail.events.expired.timeUnknown":
+    "Expired (time not recorded)",
 };

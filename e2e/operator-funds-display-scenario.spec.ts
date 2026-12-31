@@ -7,10 +7,10 @@
 //   ② 运营 Job 详情 →「Funds ledger」（LEDG-012/024/#3660）：开始前放弃、
 //      已付 Variation 的 Job，三条退款行类型格显示独立的 Variation 退款
 //      文案，合计是净额口径、heading 旁注明「Net」；
-//   ③ 退款差额已在网关外退回的 Job 流水（LEDG-022）：价格行状态格只标
-//      「Refunded outside the gateway」，合计的「Refund shortfall」金额
-//      不变（差额整笔仍进 shortfall，与发单方页抵扣进「已退」不同，
-//      有意），留 1440×900 运营流水截图。
+//   ③ 退款差额已在网关外退回的 Job 流水（LEDG-022 与 #3716）：价格行
+//      状态格只标「Refunded outside the gateway」，合计里抵扣部分从
+//      「Refund shortfall」挪进单列的「Refunded outside platform」、
+//      shortfall 行不再渲染，留 1440×900 运营流水截图。
 // 造数：发布 / 抢单 / 验收 / Variation / 放弃 / 取消走 flow.ts 夹具，
 // 网关退款与网关外事件、银行账户直接调 core（写法同
 // operator-job-ledger 的 shortfall 用例 + main-flow #3127 的事件写法；
@@ -460,7 +460,8 @@ test("场景：打款确认框笔数不含冲回分录、放弃退 Variation 三
     expect(paymentFeeNet).toBe(370);
 
     // ---- 场景 ③：差额已在网关外退回的 Job 流水，价格行状态格只标
-    // 「Refunded outside the gateway」，差额整笔仍进 Refund shortfall。 ----
+    // 「Refunded outside the gateway」，合计里抵扣部分单列进
+    // Refunded outside platform、Refund shortfall 行消失（#3716）。 ----
     await page.goto(`/operator/jobs/${offsetJob.id}`);
     const offsetLink = page.getByRole("link", { name: "Funds ledger" });
     await expect(offsetLink).toHaveCount(1);
@@ -488,7 +489,13 @@ test("场景：打款确认框笔数不含冲回分录、放弃退 Variation 三
     expect(await totalCentsOf(page, "Refunded to requester")).toBe(
       11_900 + 600 + 370,
     );
-    expect(await totalCentsOf(page, "Refund shortfall")).toBe(100);
+    // 合计（#3716）：差额 100 被网关外退回全额抵扣——Refund shortfall
+    // 行不再渲染、Refunded outside platform 单列 100（相加回到退款分录
+    // 总额）。
+    expect(
+      await page.getByText("Refund shortfall", { exact: true }).count(),
+    ).toBe(0);
+    expect(await totalCentsOf(page, "Refunded outside platform")).toBe(100);
 
     // 1440×900 运营流水截图：先量横向溢出（写法同 operator-job-ledger 的
     // screenshotIfFits 的量法），再整页出图。
@@ -528,7 +535,8 @@ test("场景：打款确认框笔数不含冲回分录、放弃退 Variation 三
     }
     await expect(page.getByText("净额", { exact: true })).toHaveCount(1);
 
-    // ---- zh：③ 价格行「已在网关外退回」、差额整笔仍进「未自动退回」。 ----
+    // ---- zh：③ 价格行「已在网关外退回」、合计「网关外已退」单列、
+    // 「未自动退回」行不再渲染（#3716）。 ----
     await switchLang(page, "zh-CN", `/operator/jobs/${offsetJob.id}/ledger`);
     await expect(
       page.getByRole("heading", { name: "资金流水", exact: true }),
@@ -544,10 +552,11 @@ test("场景：打款确认框笔数不含冲回分录、放弃退 Variation 三
     await expect(zhOffsetRows.nth(0).locator("td").nth(4)).toHaveText(
       "已在网关外退回",
     );
-    const zhShortfallTotal = page
-      .locator("main dt", { hasText: "未自动退回" })
+    await expect(page.getByText("未自动退回", { exact: true })).toHaveCount(0);
+    const zhOutsideTotal = page
+      .locator("main dt", { hasText: "网关外已退" })
       .locator("xpath=following-sibling::dd");
-    await expect(zhShortfallTotal).toHaveText(nzd(100));
+    await expect(zhOutsideTotal).toHaveText(nzd(100));
     const zhRefundedTotal = page
       .locator("main dt", { hasText: "退款合计" })
       .locator("xpath=following-sibling::dd");

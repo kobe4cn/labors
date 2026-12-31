@@ -2,7 +2,7 @@ import { createHash } from "node:crypto";
 
 import type { Lang } from "../i18n";
 import type { LocalizedText, Translator } from "./ports";
-import { polishTranslation } from "./translation-polish";
+import { alignWithSource, polishTranslation } from "./translation-polish";
 
 /**
  * 内容翻译的底层（#805，#28 拆）：用户内容保存原文，展示时按目标语言
@@ -108,9 +108,10 @@ export function createContentTranslator(
       const hits = await cache.getMany([{ sourceHash, targetLang: to }]);
       const hit = hits.get(cacheKeyOf(sourceHash, to));
       if (hit !== undefined) {
-        // 库里已有的旧译文可能存的是未规整的（VAR-005）：命中处也过
-        // 一遍规整，纯函数、不重翻、不回写缓存。
-        return polishTranslation(hit, to);
+        // 库里已有的旧译文可能存的是未规整的（VAR-005）、未对齐的
+        //（I18N-012/018）：命中处也过一遍规整与对齐，纯函数、不重翻、
+        // 不回写缓存——不升缓存版本，旧译文读出来就是规整后的。
+        return alignWithSource(polishTranslation(hit, to), content.text, to);
       }
     } catch (err) {
       console.error(`内容翻译失败，显示原文（${failureCategoryOf(err)}）`);
@@ -193,8 +194,13 @@ export function createBatchContentTranslator(
     for (const [sourceHash, entry] of pending) {
       const hit = hits.get(cacheKeyOf(sourceHash, to));
       if (hit !== undefined) {
-        // 旧译文在命中处也规整（VAR-005）：纯函数、不重翻、不回写缓存。
-        const polished = polishTranslation(hit, to);
+        // 旧译文在命中处也规整并对齐（VAR-005、I18N-012/018）：纯函数、
+        // 不重翻、不回写缓存。
+        const polished = alignWithSource(
+          polishTranslation(hit, to),
+          entry.text,
+          to,
+        );
         for (const index of entry.indexes) {
           results[index] = polished;
         }
@@ -254,6 +260,11 @@ async function translateAndCache(
   if (translated.trim() === text.trim()) {
     return undefined;
   }
+  // 对照原文的对齐（I18N-012/018）：en 首字母大写、句末标点跟随原文，
+  // 所有语言删掉不成对的标签文本。放在「等于原文」判断之后——上游把
+  // 小写原文原样返回时，大写后就和原文不相等了，这条假译文不能写进
+  // 缓存；缓存里存的是对齐后的。
+  translated = alignWithSource(translated, text, to);
   try {
     await cache.put(sourceHash, to, translated);
   } catch (err) {

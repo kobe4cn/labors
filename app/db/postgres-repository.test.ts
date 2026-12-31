@@ -15732,6 +15732,47 @@ describePg("PostgresNotifier（#538）", () => {
     }
   });
 
+  // 到期未付款的两个 kind（VAR-009，#3688 拆 1）：读回校验与写入侧
+  // （pickNotificationEvent）对称——缺 jobId / assignmentId 或不是字符串
+  // 的行按坏行跳过并记 badParams 日志，同批好行照常返回。
+  it("variationExpiredUnpaid 的坏参数（缺 jobId、assignmentId 是数字）：跳过坏行并记 badParams 日志，好行照常返回（#3759）", async () => {
+    const notifier = new PostgresNotifier(pool);
+    await notifier.publish("u1", {
+      kind: "variationExpiredUnpaidRequester",
+      jobId: "job-veu-ok",
+      assignmentId: "a-veu-ok",
+    });
+    await pool.query(
+      `INSERT INTO notifications (id, user_id, kind, params, created_at) VALUES
+        ('n-veu-miss-j', 'u1', 'variationExpiredUnpaidRequester', '{"assignmentId":"a-veu1"}'::jsonb, now()),
+        ('n-veu-num-a', 'u1', 'variationExpiredUnpaidWorker', '{"jobId":"job-veu2","assignmentId":42}'::jsonb, now())`,
+    );
+
+    const error = vi.spyOn(console, "error").mockImplementation(() => {});
+    try {
+      expect(
+        (await notifier.listFor("u1", { limit: 50 })).map((n) => n.event),
+      ).toEqual([
+        {
+          kind: "variationExpiredUnpaidRequester",
+          jobId: "job-veu-ok",
+          assignmentId: "a-veu-ok",
+        },
+      ]);
+      // 日志只有行 id 和原因类别，不含 params 内容。两行同一 now()
+      // 插入，读回顺序不定，排序后比对。
+      expect(error).toHaveBeenCalledTimes(2);
+      expect(error.mock.calls.map((call) => call[0]).sort()).toEqual(
+        [
+          "notification row n-veu-miss-j: badParams",
+          "notification row n-veu-num-a: badParams",
+        ].sort(),
+      );
+    } finally {
+      error.mockRestore();
+    }
+  });
+
   // #2732 的两个 No-show 申诉裁定 kind：读回侧与写入侧对称校验，
   // overturned 必须是布尔、jobId / assignmentId 必须是字符串；坏行跳过并
   // 记 badParams 日志，同批好行照常返回。
@@ -16409,6 +16450,18 @@ describePg("PostgresNotifier（#538）", () => {
       // No-show 的两个 kind（#2612）：只带 jobId 与 assignmentId。
       { kind: "assignmentNoShowWorker", jobId: "job-1", assignmentId: "a-1" },
       { kind: "assignmentNoShow", jobId: "job-2", assignmentId: "a-2" },
+      // 到期未付款的两个 kind（VAR-009，#3688 拆 1）：与
+      // variationProposed 同形，只带 jobId 与 assignmentId。
+      {
+        kind: "variationExpiredUnpaidRequester",
+        jobId: "job-1",
+        assignmentId: "a-1",
+      },
+      {
+        kind: "variationExpiredUnpaidWorker",
+        jobId: "job-1",
+        assignmentId: "a-1",
+      },
     ];
     for (const event of events) {
       await notifier.publish("u1", event);
@@ -16418,6 +16471,16 @@ describePg("PostgresNotifier（#538）", () => {
       (n) => n.event,
     );
     expect(written).toEqual([
+      {
+        kind: "variationExpiredUnpaidWorker",
+        jobId: "job-1",
+        assignmentId: "a-1",
+      },
+      {
+        kind: "variationExpiredUnpaidRequester",
+        jobId: "job-1",
+        assignmentId: "a-1",
+      },
       { kind: "assignmentNoShow", jobId: "job-2", assignmentId: "a-2" },
       { kind: "assignmentNoShowWorker", jobId: "job-1", assignmentId: "a-1" },
       { kind: "workerUnbanned" },

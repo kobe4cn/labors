@@ -208,4 +208,8 @@ export default {
   "operator.disputeEvidence.variationStatus.pending": "Pending approval",
   "operator.disputeEvidence.variationStatus.approved": "Approved",
   "operator.disputeEvidence.variationStatus.rejected": "Rejected",
+  // #3760: approved but unpaid within the response window, auto-closed;
+  // business handling same as rejected (see ADR 0018).
+  "operator.disputeEvidence.variationStatus.expiredUnpaid":
+    "Expired (unpaid)",
 };

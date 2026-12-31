@@ -988,6 +988,36 @@ export function repositoryContract(
       expect(await repo.getJob(plain.id)).toEqual(bare);
     });
 
+    it("saveJob 没给 expiryReminderLastAttemptAt（旧 Job）时读回没有该键；transitionOpenJobWithEntries 写入、updateJob 保留都生效（#3756）", async () => {
+      const plain = await repo.saveJob(newJob(8));
+      expect("expiryReminderLastAttemptAt" in plain).toBe(false);
+      expect(await repo.getJob(plain.id)).toEqual(plain);
+
+      // 过期提醒规则经条件更新记上次尝试时间（#3756）：entries 为空，
+      // 只改 Job 行
+      const lastAttemptAt = new Date("2026-01-04T09:30:00.000Z");
+      const withLastAttempt: Job = {
+        ...plain,
+        expiryReminderLastAttemptAt: lastAttemptAt,
+      };
+      const attempted = await repo.transitionOpenJobWithEntries(
+        withLastAttempt,
+        { status: "open", price: plain.price },
+        [],
+      );
+      expect(attempted).toEqual(withLastAttempt);
+      expect(await repo.getJob(plain.id)).toEqual(withLastAttempt);
+
+      // 整行更新带上该键：值保留（持久化在库里，重启不清零）
+      expect(await repo.updateJob(withLastAttempt)).toEqual(withLastAttempt);
+      expect(await repo.getJob(plain.id)).toEqual(withLastAttempt);
+
+      // 不带该键再整体覆盖：列清回 NULL，键消失（与旧 Job 形态对齐）
+      const bare: Job = { ...plain };
+      expect(await repo.updateJob(bare)).toEqual(bare);
+      expect(await repo.getJob(plain.id)).toEqual(bare);
+    });
+
     it("listCategories 包含全部预置（参数一致）且按 sortOrder 升序", async () => {
       const list = await repo.listCategories();
       const presetIds = new Set(PRESET_CATEGORIES.map((c) => c.id));
@@ -15079,7 +15109,10 @@ export function repositoryContract(
       });
 
       it("同一 refundId 再写只更新 status：返回之前的 status，origin / amount / payment_intent_id 不改", async () => {
-        const input = refundEvent("re_1");
+        // 首写 pending、再写 succeeded：REF-040 起已存 succeeded 后的
+        // pending 不再覆盖，这里用允许的迁移方向（pending → succeeded）
+        // 验证字段不变
+        const input = refundEvent("re_1", { status: "pending" });
         await repo.recordGatewayRefundEvent(input);
         const later = new Date("2026-06-01T09:00:00.000Z");
         // 再写时换掉 origin / amount / payment_intent_id：都不覆盖首次的
@@ -15088,19 +15121,19 @@ export function repositoryContract(
             paymentIntentId: "pi_other",
             amount: 1,
             origin: "external",
-            status: "pending",
+            status: "succeeded",
             at: later,
           }),
         );
         expect(second).toEqual({
-          previousStatus: "succeeded",
-          status: "pending",
+          previousStatus: "pending",
+          status: "succeeded",
         });
 
         expect(await repo.listGatewayRefundEvents()).toEqual([
           {
             ...eventRecord(input),
-            status: "pending",
+            status: "succeeded",
             updatedAt: later,
           },
         ]);
@@ -15184,6 +15217,67 @@ export function repositoryContract(
           eventRecord(refundEvent("re_tie", { status: "succeeded" })),
         ]);
       });
+
+      // REF-040：Stripe 的 event.created 只精确到秒，同一秒到达的
+      // pending / requires_action 事件不能按「相等时后到者覆盖」盖掉已存
+      // 的 succeeded。状态只前进：已存 succeeded / failed 后，不论时间
+      // 先后，晚到的 pending / requires_action 一律忽略，行原样不动。
+      it.each(
+        (["succeeded", "failed"] as const).flatMap((stored) =>
+          (["pending", "requires_action"] as const).flatMap((late) =>
+            (
+              [
+                { label: "同秒", at: PUBLISHED_AT },
+                { label: "更晚", at: new Date(PUBLISHED_AT.getTime() + 1_000) },
+              ] as const
+            ).map((timing) => ({ stored, late, ...timing })),
+          ),
+        ),
+      )(
+        "已存 $stored 后 $label 到的 $late 事件不覆盖（状态只前进）：行原样不动",
+        async ({ stored, late, at }) => {
+          await repo.recordGatewayRefundEvent(
+            refundEvent("re_forward", { status: stored }),
+          );
+          expect(
+            await repo.recordGatewayRefundEvent(
+              refundEvent("re_forward", { status: late, at }),
+            ),
+          ).toEqual({ previousStatus: stored, status: stored });
+
+          const listed = await repo.listGatewayRefundEvents();
+          expect(listed).toEqual([
+            eventRecord(refundEvent("re_forward", { status: stored })),
+          ]);
+          expect(listed[0].updatedAt).toEqual(PUBLISHED_AT);
+        },
+      );
+
+      // Stripe 退款可能事后失败：succeeded → failed 继续允许覆盖（同秒
+      // 或更晚都行）；早于已存时间的旧事件不覆盖已由上面乱序用例锁住。
+      it.each([
+        { label: "同秒", at: PUBLISHED_AT },
+        { label: "更晚", at: new Date(PUBLISHED_AT.getTime() + 1_000) },
+      ])(
+        "succeeded 之后 $label 到的 failed 仍覆盖：status 与 updated_at 更新",
+        async ({ at }) => {
+          await repo.recordGatewayRefundEvent(
+            refundEvent("re_to_failed", { status: "succeeded" }),
+          );
+          expect(
+            await repo.recordGatewayRefundEvent(
+              refundEvent("re_to_failed", { status: "failed", at }),
+            ),
+          ).toEqual({ previousStatus: "succeeded", status: "failed" });
+          expect(await repo.listGatewayRefundEvents()).toEqual([
+            {
+              ...eventRecord(refundEvent("re_to_failed")),
+              status: "failed",
+              updatedAt: at,
+            },
+          ]);
+        },
+      );
 
       it("改 listGatewayRefundEvents 的返回值不影响存储", async () => {
         const input = refundEvent("re_copy");
@@ -19132,6 +19226,92 @@ export function repositoryContract(
         await expect(
           repo.removeRequesterMark(owner, worker.id),
         ).resolves.toBeUndefined();
+      });
+
+      // 标记人（#3662 拆 1，#3707）：工单页以企业名义写标记时带上标记
+      // 人（#3708 接入口），存储层只负责存读。已有行 marked_by 为 NULL。
+      it("setRequesterMark 带 markedBy：getRequesterMarkDetail 与 listRequesterMarks 都读回标记人；读回的是副本", async () => {
+        const owner = "requester-1";
+        // requester_worker_marks.worker_id 有外键：先建 Worker 用户。
+        const worker = await repo.createUser({
+          phone: "+64211234570",
+          role: "worker",
+        });
+
+        // 没标记过的一对：detail 返回 undefined。
+        expect(
+          await repo.getRequesterMarkDetail(owner, worker.id),
+        ).toBeUndefined();
+
+        await repo.setRequesterMark(owner, worker.id, "block", "operator-9");
+        expect(await repo.getRequesterMarkDetail(owner, worker.id)).toEqual({
+          ownerId: owner,
+          workerId: worker.id,
+          kind: "block",
+          markedBy: "operator-9",
+          createdAt: expect.any(Date),
+        });
+        const listed = await repo.listRequesterMarks(owner);
+        expect(
+          listed.find((mark) => mark.workerId === worker.id)?.markedBy,
+        ).toBe("operator-9");
+
+        // 读回的是副本：改手里的对象（含 Date）不影响已存数据。
+        const detail = (await repo.getRequesterMarkDetail(owner, worker.id))!;
+        const createdAt = detail.createdAt.getTime();
+        detail.kind = "favorite";
+        detail.markedBy = "someone-else";
+        detail.createdAt.setFullYear(2000);
+        const after = (await repo.getRequesterMarkDetail(owner, worker.id))!;
+        expect(after.kind).toBe("block");
+        expect(after.markedBy).toBe("operator-9");
+        expect(after.createdAt.getTime()).toBe(createdAt);
+      });
+
+      it("同一 (ownerId, workerId) 再写：kind 与 markedBy 一起被覆盖", async () => {
+        const owner = "requester-1";
+        const worker = await repo.createUser({
+          phone: "+64211234570",
+          role: "worker",
+        });
+
+        await repo.setRequesterMark(owner, worker.id, "favorite", "operator-1");
+        await repo.setRequesterMark(owner, worker.id, "block", "operator-2");
+        expect(await repo.getRequesterMarkDetail(owner, worker.id)).toEqual({
+          ownerId: owner,
+          workerId: worker.id,
+          kind: "block",
+          markedBy: "operator-2",
+          createdAt: expect.any(Date),
+        });
+        // 整条替换：仍然只有一条标记。
+        expect(await repo.listRequesterMarks(owner)).toHaveLength(1);
+      });
+
+      it("三参数写入：markedBy 读回 null，覆盖写清掉旧标记人", async () => {
+        const owner = "requester-1";
+        const worker = await repo.createUser({
+          phone: "+64211234570",
+          role: "worker",
+        });
+
+        // 不传 markedBy（现有约 100 处调用）：读回 null，不是 undefined。
+        await repo.setRequesterMark(owner, worker.id, "favorite");
+        expect(await repo.getRequesterMarkDetail(owner, worker.id)).toEqual({
+          ownerId: owner,
+          workerId: worker.id,
+          kind: "favorite",
+          markedBy: null,
+          createdAt: expect.any(Date),
+        });
+
+        // 带过标记人后再三参数写入：旧标记人被清掉（PG 的 onConflictDoUpdate
+        // 漏写 markedBy 就不变红）。
+        await repo.setRequesterMark(owner, worker.id, "block", "operator-1");
+        await repo.setRequesterMark(owner, worker.id, "favorite");
+        expect(
+          (await repo.getRequesterMarkDetail(owner, worker.id))?.markedBy,
+        ).toBeNull();
       });
 
       it("listRequesterMarks 只列该 owner 名下的标记；读回的副本改不动已存数据", async () => {

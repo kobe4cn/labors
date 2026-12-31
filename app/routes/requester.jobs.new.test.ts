@@ -4810,6 +4810,118 @@ describe("/requester/jobs/new 发布名义（#1434）", () => {
     );
   });
 
+  // 确认步骤的单张上限标记（#3722，PAY-027）：intent=review 按「价格 +
+  // 平台服务费 + 支付手续费」合计与本人的单张上限现算 overLimit 布尔值，
+  // 页面据此提示并禁用发布按钮；上限金额不下发（回包只有布尔值）。
+  // 合计恰等于上限不算超；admin 与个人名义不标记。发布时的命令层拒绝
+  // （上面 #1435 验收 1 的用例）保持不变，作为确认步骤的兜底。
+  describe("action：intent=review 的单张上限标记（#3722）", () => {
+    /** 授权 Member（上限 limit）+ 表单（默认 plumbing，可改价）。 */
+    async function memberWithLimit(limit: number) {
+      const { route, commitLogin } = await loadRoutes();
+      await state.repo!.createUser({
+        id: "requester-1",
+        phone: "+64210000001",
+        role: "requester",
+      });
+      await state.repo!.createUser({
+        id: "requester-2",
+        phone: "+64210000006",
+        role: "requester",
+      });
+      const org = await createOrg("Kiwi Plumbing Ltd", "requester-1");
+      await state.repo!.addOrganizationMember({
+        orgId: org.id,
+        userId: "requester-2",
+        role: "member",
+      });
+      expect(
+        await state.repo!.setOrganizationMemberPaymentLimit(
+          org.id,
+          "requester-2",
+          limit,
+        ),
+      ).toBe(true);
+      const cookie2 = await commitLogin(new Request("http://x/"), "requester-2");
+      return { route, org, cookie2 };
+    }
+
+    function reviewFormWith(price: string, onBehalfOf?: string) {
+      const form = validForm();
+      form.set("intent", "review");
+      form.set("price", price);
+      // Organization 名义必须带提交令牌（缺令牌的 400 另有用例锁住）。
+      form.set("submissionToken", TOKEN);
+      if (onBehalfOf !== undefined) {
+        form.set("onBehalfOf", onBehalfOf);
+      }
+      return form;
+    }
+
+    it("合计超上限（上限 50000、合计 50712）：review 返回 overLimit: true，不建 Job、网关没有意图，上限金额不下发", async () => {
+      const { route, org, cookie2 } = await memberWithLimit(50_000);
+      // plumbing 跟随全局（500/0 + 270/30）：价 47000 → Service Fee 2350、
+      // 基数 49350 → 手续费 round(1332.45) + 30 = 1362，合计 50712 > 50000。
+      const result = (await route.action(
+        actionArgs(reviewFormWith("470", org.id), { Cookie: cookie2 }),
+      )) as unknown as {
+        data: { overLimit: boolean; review: Record<string, string> };
+        init: ResponseInit;
+      };
+
+      expect(result.init.status).toBe(200);
+      expect(result.data.overLimit).toBe(true);
+      // 确认步骤照常带回原值（超限只是标记，不是拒绝）。
+      expect(result.data.review.price).toBe("470");
+      expect(await state.repo!.listJobs()).toEqual([]);
+      expect(state.gateway!.paymentIntents).toEqual([]);
+      // 上限金额不下发浏览器：回包里只有布尔值，没有上限字段。
+      expect(JSON.stringify(result.data)).not.toContain("paymentLimitCents");
+    });
+
+    it("合计恰等于上限（50000）：不标记 overLimit", async () => {
+      const { route, org, cookie2 } = await memberWithLimit(50_000);
+      // 价 46339 → Service Fee round(2316.95) = 2317、基数 48656 →
+      // 手续费 round(1313.712) + 30 = 1344，合计恰好 50000 = 上限。
+      const result = (await route.action(
+        actionArgs(reviewFormWith("463.39", org.id), { Cookie: cookie2 }),
+      )) as unknown as { data: { overLimit: boolean }; init: ResponseInit };
+
+      expect(result.init.status).toBe(200);
+      expect(result.data.overLimit).toBe(false);
+      expect(await state.repo!.listJobs()).toEqual([]);
+    });
+
+    it("Organization admin（不限额）：不标记 overLimit", async () => {
+      const { route, commitLogin } = await loadRoutes();
+      await state.repo!.createUser({
+        id: "requester-1",
+        phone: "+64210000001",
+        role: "requester",
+      });
+      const org = await createOrg("Kiwi Plumbing Ltd", "requester-1");
+      const cookie1 = await commitLogin(new Request("http://x/"), "requester-1");
+
+      const result = (await route.action(
+        actionArgs(reviewFormWith("470", org.id), { Cookie: cookie1 }),
+      )) as unknown as { data: { overLimit: boolean }; init: ResponseInit };
+
+      expect(result.init.status).toBe(200);
+      expect(result.data.overLimit).toBe(false);
+    });
+
+    it("个人名义（即使本人有上限）：不标记 overLimit", async () => {
+      const { route, cookie2 } = await memberWithLimit(50_000);
+
+      const result = (await route.action(
+        actionArgs(reviewFormWith("470"), { Cookie: cookie2 }),
+      )) as unknown as { data: { overLimit: boolean }; init: ResponseInit };
+
+      expect(result.init.status).toBe(200);
+      expect(result.data.overLimit).toBe(false);
+    });
+  });
+
   // 拒绝与扣款失败的可读提示（#1435，#1128 验收 2 + 追加第 2 条）：三种
   // 扣款失败（发卡行拒绝、要求验证、网关抛错）都回 402 与同一条提示的
   // 数据（orgPaymentFailed），不跳转、不 500；响应与日志里没有网关的

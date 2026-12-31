@@ -33,6 +33,7 @@ import {
   payoutRouteState as state,
   resetPayoutRouteState,
 } from "../test/payout-routes";
+import { MAX_ADDITIONAL_BONUS_REASON_LENGTH } from "../core/additional-bonus";
 import { balances } from "../core/ledger";
 import { pendingPayables } from "../core/payout-summary";
 import { countingProxy } from "../test/counting-proxy";
@@ -2166,6 +2167,84 @@ describe("/operator/payouts action：发放 Additional Bonus（#1223）", () => 
       );
       expect((caught as { init?: ResponseInit }).init?.status).toBe(403);
     });
+  });
+});
+
+/** 原因长度边界（POUT-022，同打款登记）：超长在路由层拒，回专用字段
+ *  错误码 reasonTooLong（不再与「没填原因」共用 reason），不发 Bonus、
+ *  不写账本、不写审计；恰好上限的字照常发放。口径与前端计数一致：
+ *  trim 后的长度。 */
+describe("/operator/payouts action：发放 Additional Bonus 的原因长度边界（POUT-022）", () => {
+  /** 发放目标 worker-1 + finance Operator（写法同上面 #1223 的 describe）。 */
+  async function seedWorkerAndLoginFinance(): Promise<string> {
+    await state.repo!.createUser({
+      id: "worker-1",
+      phone: "+64210000002",
+      role: "worker",
+    });
+    return createOperator("operator-1", "+64210000004", "finance");
+  }
+
+  it(`恰好 ${MAX_ADDITIONAL_BONUS_REASON_LENGTH + 1} 字：400 reasonTooLong，不发 Bonus、不写账本、不写审计（去掉长度分支这条会变红）`, async () => {
+    const { operatorPayouts } = await loadRoutes();
+    const cookie = await seedWorkerAndLoginFinance();
+    const auditBefore = await state.auditLog!.list({}, { page: 1, pageSize: 50 });
+
+    await withoutWrite(async () => {
+      const result = (await operatorPayouts.action(
+        actionArgs(
+          { Cookie: cookie },
+          {
+            body: bonusBody({
+              reason: "a".repeat(MAX_ADDITIONAL_BONUS_REASON_LENGTH + 1),
+            }),
+          },
+        ),
+      )) as { data: unknown; init: ResponseInit };
+      expect(result.init.status).toBe(400);
+      expect(result.data).toEqual({
+        intent: "grantBonus",
+        error: "reasonTooLong",
+      });
+    });
+
+    expect(await state.repo!.listAdditionalBonuses()).toEqual([]);
+    expect(
+      (await state.auditLog!.list({}, { page: 1, pageSize: 50 })).total,
+    ).toBe(auditBefore.total);
+  });
+
+  it(`恰好 ${MAX_ADDITIONAL_BONUS_REASON_LENGTH} 字：照常发放成功，Bonus 带完整原因`, async () => {
+    const { operatorPayouts } = await loadRoutes();
+    const cookie = await seedWorkerAndLoginFinance();
+    const ledgerBefore = (await state.repo!.listLedgerEntries()).length;
+    const reason = "a".repeat(MAX_ADDITIONAL_BONUS_REASON_LENGTH);
+
+    const result = (await operatorPayouts.action(
+      actionArgs({ Cookie: cookie }, { body: bonusBody({ reason }) }),
+    )) as { data: unknown; init?: ResponseInit };
+
+    expect(result.init?.status ?? 200).toBe(200);
+    expect(result.data).toEqual({ intent: "grantBonus", granted: true });
+    const [bonus] = await state.repo!.listAdditionalBonuses();
+    expect(bonus?.reason).toBe(reason);
+    expect(await state.repo!.listLedgerEntries()).toHaveLength(
+      ledgerBefore + 1,
+    );
+  });
+
+  it(`原串 ${MAX_ADDITIONAL_BONUS_REASON_LENGTH + 1} 字、trim 后 ${MAX_ADDITIONAL_BONUS_REASON_LENGTH} 字：照常发放成功，入库 trim 后的原因（与前端计数同口径）`, async () => {
+    const { operatorPayouts } = await loadRoutes();
+    const cookie = await seedWorkerAndLoginFinance();
+    const reason = `${"a".repeat(MAX_ADDITIONAL_BONUS_REASON_LENGTH)} `;
+
+    const result = (await operatorPayouts.action(
+      actionArgs({ Cookie: cookie }, { body: bonusBody({ reason }) }),
+    )) as { data: unknown; init?: ResponseInit };
+
+    expect(result.init?.status ?? 200).toBe(200);
+    const [bonus] = await state.repo!.listAdditionalBonuses();
+    expect(bonus?.reason).toBe("a".repeat(MAX_ADDITIONAL_BONUS_REASON_LENGTH));
   });
 });
 

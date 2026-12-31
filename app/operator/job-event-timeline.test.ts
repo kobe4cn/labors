@@ -1205,6 +1205,193 @@ describe("jobEventTimeline 的取消事件（#2824）", () => {
   });
 });
 
+// #3795（CAN-025/CAN-042）：无人抢单到点过期的单，时间线补「已过期」
+// 与过期全额退款两行——判定只看 job.status === "expired" 且不是开工后
+// 放弃（abandonedAfterStart，#631 的那种过期 Service Fee 不退，ADR 0004，
+// 不加这两行）；金额照取消行的整单路径取（expiredRefundAmounts 三项
+// 合计，ADR 0022 / ADR 0033），时刻从 FULL_REFUND_MEMOS 分录推导（Job
+// 上没有 expiredAt 字段）。
+describe("jobEventTimeline 的过期事件（#3795）", () => {
+  const T_EXPIRE = new Date("2027-01-08T22:00:00Z");
+
+  /** 到期整单退款会写的三条分录（refundEntriesForJob：价格 + Service
+   * Fee + 支付手续费，ADR 0022 / ADR 0033）。 */
+  function expiredEntries(at: Date = T_EXPIRE): LedgerEntry[] {
+    return [
+      {
+        id: "l-1",
+        at,
+        from: "SECURED:job-1",
+        to: "REQUESTER:requester-1",
+        amount: 12_000,
+        jobId: "job-1",
+        memo: "Refund Secured Amount",
+      },
+      {
+        id: "l-2",
+        at,
+        from: "FEE",
+        to: "REQUESTER:requester-1",
+        amount: 600,
+        jobId: "job-1",
+        memo: "Refund Service Fee",
+      },
+      {
+        id: "l-3",
+        at,
+        from: "PAYMENT_FEE",
+        to: "REQUESTER:requester-1",
+        amount: 370,
+        jobId: "job-1",
+        memo: "Refund Payment Fee",
+      },
+    ];
+  }
+
+  /** 过期单时间线的最后两行（已过期在前、过期退款在后）。 */
+  function lastTwo(events: OperatorJobEvent[]): [
+    Extract<OperatorJobEvent, { kind: "expired" }>,
+    Extract<OperatorJobEvent, { kind: "expiredRefund" }>,
+  ] {
+    const expired = events.at(-2);
+    const refund = events.at(-1);
+    if (expired?.kind !== "expired" || refund?.kind !== "expiredRefund") {
+      throw new Error("fixture：时间线末尾应有 expired 与 expiredRefund 两行");
+    }
+    return [expired, refund];
+  }
+
+  it("无人抢单过期：产出「已过期」与过期退款两行，金额是 expiredRefundAmounts 三项合计", () => {
+    const events = timeline({ status: "expired" }, [], expiredEntries());
+
+    expect(events.map((event) => event.kind).slice(-2)).toEqual([
+      "expired",
+      "expiredRefund",
+    ]);
+    const [expired, refund] = lastTwo(events);
+    expect(expired).toEqual({ at: T_EXPIRE, kind: "expired" });
+    // 12_000 + 600 + 370 = 12_970；无 Call-out，价格与 Service Fee 全退
+    //（fullRefund），没传网关读数时按已退显示（#3327 同取消行）。
+    expect(refund).toEqual({
+      at: T_EXPIRE,
+      kind: "expiredRefund",
+      refundCents: 12_970,
+      callOutCents: 0,
+      fullRefund: true,
+      refundState: "refunded",
+      refundedCents: 0,
+      failedCents: 0,
+      processingCents: 0,
+    });
+  });
+
+  it("未过期的单不产出这两行（同样的账本分录、status 不是 expired）", () => {
+    const events = timeline({ status: "open" }, [], expiredEntries());
+
+    expect(events.some((event) => event.kind === "expired")).toBe(false);
+    expect(events.some((event) => event.kind === "expiredRefund")).toBe(false);
+  });
+
+  it("开工后放弃导致过期（abandonedAfterStart）的单不产出这两行", () => {
+    const events = timeline(
+      { status: "expired" },
+      [
+        assignment({
+          id: "a-1",
+          status: "withdrawn",
+          checkedInAt: T_CHECK_IN,
+          abandonedAt: new Date("2027-01-08T20:30:00Z"),
+        }),
+      ],
+      expiredEntries(),
+    );
+
+    expect(events.some((event) => event.kind === "expired")).toBe(false);
+    expect(events.some((event) => event.kind === "expiredRefund")).toBe(false);
+  });
+
+  it("开工前放弃后无人再 Grab 的过期单照常产出（abandonedAt 在窗口开始之前）", () => {
+    const events = timeline(
+      { status: "expired" },
+      [
+        assignment({
+          id: "a-1",
+          status: "withdrawn",
+          abandonedAt: new Date("2027-01-02T00:00:00Z"),
+        }),
+      ],
+      expiredEntries(),
+    );
+
+    const [expired, refund] = lastTwo(events);
+    expect(expired.kind).toBe("expired");
+    expect(refund.refundCents).toBe(12_970);
+  });
+
+  it("No-show 后重新放出再过期：按无人抢单过期处理（No-show 行不写 abandonedAt）", () => {
+    const events = timeline(
+      { status: "expired" },
+      [
+        assignment({
+          id: "a-1",
+          status: "withdrawn",
+          noShowAt: new Date("2027-01-08T20:30:00Z"),
+          reopenedAt: new Date("2027-01-08T21:00:00Z"),
+        }),
+      ],
+      expiredEntries(),
+    );
+
+    const [expired, refund] = lastTwo(events);
+    expect(expired.kind).toBe("expired");
+    expect(refund.refundCents).toBe(12_970);
+  });
+
+  it("降过价的单：退款金额取各 memo 最后一条（过期整单那笔），不含降价写的那笔", () => {
+    const entries = [
+      {
+        id: "l-0",
+        at: new Date("2027-01-02T00:00:00Z"),
+        from: "SECURED:job-1",
+        to: "REQUESTER:requester-1",
+        amount: 3_000,
+        jobId: "job-1",
+        memo: "Refund Secured Amount",
+      },
+      ...expiredEntries(),
+    ];
+    const events = timeline({ status: "expired" }, [], entries);
+
+    const [, refund] = lastTwo(events);
+    expect(refund.refundCents).toBe(12_970);
+  });
+
+  it("没有退款分录的过期单（脏数据兜底）：两行照出、at 为 null、金额为 0", () => {
+    const events = timeline({ status: "expired" }, [], []);
+
+    const [expired, refund] = lastTwo(events);
+    expect(expired).toEqual({ at: null, kind: "expired" });
+    expect(refund).toEqual({
+      at: null,
+      kind: "expiredRefund",
+      refundCents: 0,
+      callOutCents: 0,
+      fullRefund: true,
+      refundState: "refunded",
+      refundedCents: 0,
+      failedCents: 0,
+      processingCents: 0,
+    });
+  });
+
+  it("取消的单不产出过期两行（有整单退款分录也不行）", () => {
+    const events = timeline({ status: "cancelled" }, [], expiredEntries());
+
+    expect(events.some((event) => event.kind === "expired")).toBe(false);
+    expect(events.some((event) => event.kind === "expiredRefund")).toBe(false);
+  });
+});
+
 // #3050：开始前放弃事件的 Variation 退款——#3048 退给发单方的三项与
 // 合计从账本推导（不加字段、不加迁移），按 jobId + 分录 at 归到该次
 // 放弃事件。分录用 abandonmentVariationRefundEntries 造（与生产写入同
