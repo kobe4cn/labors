@@ -22,6 +22,9 @@ describe("protectTerms：en → zh-CN（领域词，#3303 I18N-017）", () => {
     ["Trim", "修剪"],
     ["trimming", "修剪"],
     ["green waste", "园林垃圾"],
+    ["ban", "封禁"],
+    ["bans", "封禁"],
+    ["banned", "封禁"],
   ])("%s → %s：整词包成一个 translate=no 的 span", (term, fixed) => {
     const { html, protectedCount } = protectTerms(term, "zh-CN");
 
@@ -39,6 +42,14 @@ describe("protectTerms：en → zh-CN（领域词，#3303 I18N-017）", () => {
   it("按词边界：grabs、trimmed 不命中（去掉词边界就会误包，测试变红）", () => {
     expect(protectTerms("He grabs and trimmed", "zh-CN")).toEqual({
       html: "He grabs and trimmed",
+      protectedCount: 0,
+    });
+  });
+
+  // #3666：ban 整词命中，banner 不能跟着命中。
+  it("按词边界：banner 不命中（去掉词边界就会误包，测试变红）", () => {
+    expect(protectTerms("Show the banner", "zh-CN")).toEqual({
+      html: "Show the banner",
       protectedCount: 0,
     });
   });

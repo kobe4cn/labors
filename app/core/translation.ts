@@ -58,7 +58,7 @@ function normalizeSourceLang(lang: string): string {
  * 自然失效——旧条目不再命中，同段内容只多一次重翻，不删缓存旧行。
  * 术语表内容再有修订时，把这里的版本号一并升一位。
  */
-const SOURCE_HASH_GLOSSARY_VERSION = "glossary-v1";
+const SOURCE_HASH_GLOSSARY_VERSION = "glossary-v2";
 
 /** 缓存键里的原文定位：版本前缀、归一化后的 lang 与正文一起求 sha256 hex。 */
 export function sourceHashOf(content: LocalizedText): string {

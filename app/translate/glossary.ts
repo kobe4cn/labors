@@ -7,7 +7,7 @@
 // Google 原样保留 span 内文，只翻其余部分；返回后 unprotect 去掉 span、
 // 反转义，缓存与页面拿到的仍是纯文本。固定译法按 GLOSSARY.md /
 // app/i18n/terms.ts 的口径（Grab 中文界面叫「抢单」），其余词 GLOSSARY
-// 没有，按 #3303 议题定死。金额只在 en 方向保护：平台只有 NZ$
+// 没有，按 #3303、#3666 议题定死。金额只在 en 方向保护：平台只有 NZ$
 //（ADR 0004 价格透明），不做人民币口径。
 
 /** 同一术语的一组写法与固定译法。 */
@@ -30,6 +30,8 @@ export const GLOSSARY: Readonly<
     { terms: ["open home"], fixed: "开放看房" },
     { terms: ["green waste"], fixed: "园林垃圾" },
     { terms: ["grab", "grabbed", "grabbing"], fixed: "抢单" },
+    // #3666：Ban 理由里的 ban 曾被机翻成「禁赛」（NOTI-064），固定为「封禁」。
+    { terms: ["ban", "bans", "banned"], fixed: "封禁" },
     { terms: ["mow", "mowing"], fixed: "割草" },
     { terms: ["trim", "trimming"], fixed: "修剪" },
   ],
