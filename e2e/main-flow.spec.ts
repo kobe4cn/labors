@@ -1382,6 +1382,29 @@ test.describe.serial("主链路", () => {
     ]);
   });
 
+  // #3638：地址查询资源路由的跨站拒绝码与 /lang、/logout（#3637）一致：
+  // 带 requester-1 会话、外站 Origin / Origin: null 回空体 400，只带外站
+  // Referer、不带任何来源头仍空体 403；都不调上游（桩的请求记录不变）。
+  test("地址查询资源路由跨站 POST：外站 Origin / Origin: null 400，外站 Referer 与无来源头 403，不调上游（#3638）", async () => {
+    const page = requesterPage!;
+    const requestsBefore = await stubRequests();
+    const cases: Array<[string, Record<string, string>, 400 | 403]> = [
+      ["外站 Origin", { Origin: "https://evil.example" }, 400],
+      ["Origin: null", { Origin: "null" }, 400],
+      ["只带外站 Referer", { Referer: "https://evil.example/page" }, 403],
+      ["不带任何来源头", {}, 403],
+    ];
+    for (const [label, headers, expected] of cases) {
+      const response = await page.request.post("/requester/address-lookup", {
+        form: { intent: "suggest", q: "Queen St" },
+        headers,
+      });
+      expect(response.status(), `${label}：状态码`).toBe(expected);
+      expect(await response.text(), `${label}：空响应体`).toBe("");
+    }
+    expect(await stubRequests()).toEqual(requestsBefore);
+  });
+
   test("发布页：生产构建没有支付网关，显示 Online payments are not available yet", async () => {
     const page = requesterPage!;
     await page.goto("/requester/jobs/new");
