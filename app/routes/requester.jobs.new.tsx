@@ -2219,8 +2219,7 @@ function ReviewStep({
       : undefined;
   // 发布名义回显（#1434）：选了 Organization 时按 id 从 loader 下发的
   // 列表找名称；找不到（提交后列表已变，如被移出）不显示这一行——发布
-  // 时命令层仍会查库把关，这里只是确认步骤的回显。t 不支持插值，用
-  // .replace 拼 {name}，React 文本节点自动转义（#1128 的局部取舍）。
+  // 时命令层仍会查库把关，这里只是确认步骤的回显。
   const publishAsOrg =
     review.onBehalfOf === ""
       ? undefined
@@ -2341,16 +2340,13 @@ function ReviewStep({
             labels={priceLabels}
             lang={lang}
           />
-          {/* 发布名义（#1434）：以 Organization 名义发布时核对名义。 */}
+          {/* 发布名义（#1434，#3693）：以 Organization 名义发布时核对
+              名义；值只显示企业名，label 已是「Publish as」。 */}
           {publishAsOrg !== undefined && (
             <div className="mt-4 flex flex-col gap-2">
               <ReviewRow
                 label={t(lang, "requester.postJob.publishAs.label")}
-                value={t(lang, "requester.postJob.publishAs.review").replace(
-                  "{name}",
-                  // 函数形式：名称里的 $&、$` 等不按替换模式解析。
-                  () => publishAsOrg.name,
-                )}
+                value={publishAsOrg.name}
               />
               {/* #3309：该企业没绑付款方式时确认步骤同样提示（发布按钮
                   已禁用，这里说明原因）。 */}

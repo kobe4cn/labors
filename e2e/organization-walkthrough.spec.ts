@@ -21,7 +21,7 @@
 // 号码的限频，不用种子账号；两个号码都先在库里建成 Requester，否则登录
 // 后停在选角色页，加 Member 也会被拒（要求对方已注册为 Requester）。
 // 组织名整场唯一（e2e 串行共用一个库）。
-import { expect, test } from "@playwright/test";
+import { expect, test, type Browser, type Page } from "@playwright/test";
 
 import { repo } from "./support/db";
 import { login } from "./support/login";
@@ -32,6 +32,59 @@ const MEMBER_PHONE = "+64210012183";
 const ORG_NAME = "E2E Walkthrough Org 2183 Ltd";
 const LIMIT_INVALID =
   "Enter an amount in NZD between NZ$0.01 and NZ$2,000,000.00, with at most 2 decimal places";
+
+// 发布表单的公共填写（member 流程与 iPhone 15 截图共用）：选组织名义并
+// 填齐必填字段；提交由调用方自己做（各自要断言响应）。
+async function fillOrgJobForm(page: Page, orgId: string) {
+  await page.getByRole("combobox", { name: "Publish as" }).selectOption(orgId);
+  await page.getByLabel("Job title").fill("E2E walkthrough org job");
+  await page.getByLabel("Description").fill("Tidy up the office garden.");
+  await page.locator('select[name="categoryId"]').selectOption("plumbing");
+  await page.getByLabel("Street address").fill("1 Main St");
+  await page.getByLabel("Suburb", { exact: true }).fill("Ōtāhuhu");
+  await page.getByLabel("City", { exact: true }).fill("Auckland");
+  await page.getByLabel("Postcode").fill("1062");
+  await page.getByLabel("Job price").fill("150");
+}
+
+// iPhone 15（393×852@3，#3693 验收标准 2）：新开带 deviceScaleFactor 的
+// context、沿用当前登录态，重新走到确认步骤截视口图并断言出图尺寸 =
+// 视口 × DPR（写法同 e2e/worker-ban.spec.ts 的 iphoneShot）。
+const IPHONE_15 = { width: 393, height: 852 };
+
+async function reviewShotIphone15(
+  browser: Browser,
+  page: Page,
+  orgId: string,
+) {
+  const context = await browser.newContext({
+    baseURL: process.env.E2E_BASE_URL,
+    viewport: IPHONE_15,
+    deviceScaleFactor: 3,
+    storageState: await page.context().storageState(),
+  });
+  try {
+    const shotPage = await context.newPage();
+    await shotPage.goto("/requester/jobs/new");
+    await shotPage.waitForLoadState("networkidle");
+    await fillOrgJobForm(shotPage, orgId);
+    await shotPage
+      .locator('form:has(input[name="price"])')
+      .evaluate((form) => (form as HTMLFormElement).requestSubmit());
+    await expect(
+      shotPage.getByText("Review your job", { exact: true }),
+    ).toBeVisible();
+    const png = await shotPage.screenshot({
+      path: "test-results/organization-walkthrough/review-publish-as-iphone15.png",
+    });
+    expect([png.readUInt32BE(16), png.readUInt32BE(20)]).toEqual([
+      IPHONE_15.width * 3,
+      IPHONE_15.height * 3,
+    ]);
+  } finally {
+    await context.close();
+  }
+}
 
 test("组织走通：注册组织、加 Member 并设付款上限，Member 以组织名义发布", async ({
   browser,
@@ -180,25 +233,12 @@ test("组织走通：注册组织、加 Member 并设付款上限，Member 以�
     await expect(orgOption).toHaveCount(1);
     await expect(orgOption).toHaveText(ORG_NAME);
     await expect(publishAs).toHaveValue("");
-    await publishAs.selectOption(orgId);
-    await expect(publishAs).toHaveValue(orgId);
-
-    await memberPage.getByLabel("Job title").fill("E2E walkthrough org job");
-    await memberPage
-      .getByLabel("Description")
-      .fill("Tidy up the office garden.");
-    await memberPage
-      .locator('select[name="categoryId"]')
-      .selectOption("plumbing");
+    await fillOrgJobForm(memberPage, orgId);
     // 选完断言值（#3461）：水合把值重置成空时当场红，不等合计卡金额。
+    await expect(publishAs).toHaveValue(orgId);
     await expect(
       memberPage.locator('select[name="categoryId"]'),
     ).toHaveValue("plumbing");
-    await memberPage.getByLabel("Street address").fill("1 Main St");
-    await memberPage.getByLabel("Suburb", { exact: true }).fill("Ōtāhuhu");
-    await memberPage.getByLabel("City", { exact: true }).fill("Auckland");
-    await memberPage.getByLabel("Postcode").fill("1062");
-    await memberPage.getByLabel("Job price").fill("150");
 
     // 提交发布表单到确认步骤；确认步骤显示组织名义，hidden onBehalfOf
     // 是这个组织。
@@ -214,12 +254,21 @@ test("组织走通：注册组织、加 Member 并设付款上限，Member 以�
     await expect(
       memberPage.getByText("Review your job", { exact: true }),
     ).toBeVisible();
+    // 「Publish as」行（#3693，ORG-018/031）：label 只出现一次，值只有
+    // 企业名，不再是「Publish as {企业名}」整句。
+    const publishAsLabel = memberPage.getByText("Publish as", { exact: true });
+    await expect(publishAsLabel).toHaveCount(1);
+    const publishAsRow = publishAsLabel.locator("xpath=..");
+    await expect(publishAsRow).toHaveCount(1);
     await expect(
-      memberPage.getByText(`Publish as ${ORG_NAME}`, { exact: true }),
+      publishAsRow.getByText(ORG_NAME, { exact: true }),
     ).toBeVisible();
     const hidden = memberPage.locator('input[type="hidden"][name="onBehalfOf"]');
     await expect(hidden).toHaveCount(1);
     await expect(hidden).toHaveValue(orgId);
+
+    // iPhone 15 截图（#3693 验收标准 2）：确认步骤（企业名义）。
+    await reviewShotIphone15(browser, memberPage, orgId);
 
     // 生产构建没有支付网关：确认步骤没有「发布」按钮，按 #1434 往确认
     // 表单补 intent=publish 提交（与点「发布」的请求体一致），只断言

@@ -51,10 +51,8 @@ export default {
   "requester.postJob.section.schedule": "Time & place",
   "requester.postJob.section.price": "Price",
   // 发布名义（#1434）：发布页的「以谁的名义发布」下拉与确认步骤回显。
-  // t 不支持插值，review 的 {name} 由调用方 .replace 拼名称。
   "requester.postJob.publishAs.label": "Publish as",
   "requester.postJob.publishAs.personal": "Personally",
-  "requester.postJob.publishAs.review": "Publish as {name}",
   "requester.postJob.publishAs.unavailable.title":
     "You can no longer post under this Organization",
   "requester.postJob.publishAs.unavailable.body":
