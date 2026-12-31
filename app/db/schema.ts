@@ -324,6 +324,15 @@ export const jobs = pgTable("jobs", {
     table.publishedAt.desc().nullsFirst(),
     table.id,
   ),
+  // Requester 侧列表分页（#3623，#3616 拆 1）按 requester_id 等值过滤
+  // 再按 ORDER BY published_at DESC, id ASC 切页：requester_id 在前吃掉
+  // 等值条件，其余按序排，免全表排序。DESC 显式补 nullsFirst，写法与
+  // 理由同 jobs_published_at_id_idx。
+  index("jobs_requester_published_at_id_idx").on(
+    table.requesterId,
+    table.publishedAt.desc().nullsFirst(),
+    table.id,
+  ),
   // 到期规则与奖金按单读（#3617，#3615 拆 1）的三个窄读方法各配一个
   // 部分索引，写法同 jobs_open_seq_idx：只收各自查询要的那部分行。
   // listOpenJobsStartingBy（#3618 到期 / 提醒规则取超集）按
