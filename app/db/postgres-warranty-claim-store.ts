@@ -492,6 +492,24 @@ export class PostgresWarrantyClaimStore implements WarrantyClaimStore {
     return rows[0] === undefined ? undefined : repairFromRow(rows[0]);
   }
 
+  async listRepairsByClaims(
+    claimIds: readonly string[],
+  ): Promise<WarrantyRepair[]> {
+    // 混入非法 id 时忽略（#3668）；全部非法 / 为空不查库。
+    const ids = [...new Set(claimIds.filter(isPlausibleId))];
+    if (ids.length === 0) return [];
+    // 一次 inArray 查询；assignedAt 升序，同刻按 seq（写入顺序）。
+    const rows = await this.db
+      .select()
+      .from(schema.warrantyRepairs)
+      .where(inArray(schema.warrantyRepairs.claimId, ids))
+      .orderBy(
+        asc(schema.warrantyRepairs.assignedAt),
+        asc(schema.warrantyRepairs.seq),
+      );
+    return rows.map(repairFromRow);
+  }
+
   async submitRepair(
     repairId: string,
     at: Date,
