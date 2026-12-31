@@ -35107,6 +35107,8 @@ test.describe.serial("主链路", () => {
         .getByRole("heading", { level: 2, name, exact: true })
         .locator("..");
     const amountText = "Refunded NZ$10.00 under the Guarantee";
+    // REC-012（#2975 方案 A）：pending 的标题是处理中文案，不写 Refunded。
+    const processingAmountText = "Guarantee refund of NZ$10.00 processing";
     const refundedText = "Refunded to original payment method";
     const processingText = "Refund processing";
 
@@ -35121,11 +35123,15 @@ test.describe.serial("主链路", () => {
     await expect(card.getByText(refundedText, { exact: true })).toBeVisible();
     await expect(card.getByText(processingText, { exact: true })).toHaveCount(0);
 
-    // 2. pending 那张：状态行是处理中，不出现已退回。
+    // 2. pending 那张：标题是处理中文案（不写 Refunded），状态行是处理
+    //    中，不出现已退回。
     await clickNav(page, /^Requester main navigation$/, /^My jobs$/);
     await page.getByRole("link", { name: pendingTitle, exact: true }).click();
     await expect(page).toHaveURL(`/requester/jobs/${pendingJobId}`);
-    await expect(card.getByText(amountText, { exact: true })).toHaveCount(1);
+    await expect(
+      card.getByText(processingAmountText, { exact: true }),
+    ).toHaveCount(1);
+    await expect(card.getByText(amountText, { exact: true })).toHaveCount(0);
     await expect(card.getByText(processingText, { exact: true })).toBeVisible();
     await expect(page.getByText(refundedText)).toHaveCount(0);
 
@@ -35133,8 +35139,11 @@ test.describe.serial("主链路", () => {
     await switchLang(page, "zh-CN", `/requester/jobs/${pendingJobId}`);
     const zhCard = warrantyCardOf("质保");
     await expect(
-      zhCard.getByText("已由 Guarantee 赔付 NZ$10.00", { exact: true }),
+      zhCard.getByText("Guarantee 赔付 NZ$10.00 退款处理中", { exact: true }),
     ).toBeVisible();
+    await expect(
+      zhCard.getByText("已由 Guarantee 赔付 NZ$10.00", { exact: true }),
+    ).toHaveCount(0);
     await expect(zhCard.getByText("退款处理中", { exact: true })).toBeVisible();
     await page.goto(refundedUrl);
     await expect(
@@ -35316,11 +35325,17 @@ test.describe.serial("主链路", () => {
     expect(html).not.toContain(bankReference);
     expect(html).not.toContain(transferNote);
 
-    // 3. 同样 failed 但未登记的那张：仍是处理中。
+    // 3. 同样 failed 但未登记的那张：标题处理中（REC-012，不写
+    //    Refunded），状态行仍是处理中。
     await clickNav(page, /^Requester main navigation$/, /^My jobs$/);
     await page.getByRole("link", { name: failedTitle, exact: true }).click();
     await expect(page).toHaveURL(`/requester/jobs/${failedJobId}`);
-    await expect(card.getByText(amountText, { exact: true })).toHaveCount(1);
+    await expect(
+      card.getByText("Guarantee refund of NZ$10.00 processing", {
+        exact: true,
+      }),
+    ).toHaveCount(1);
+    await expect(card.getByText(amountText, { exact: true })).toHaveCount(0);
     await expect(card.getByText(processingText, { exact: true })).toBeVisible();
     await expect(page.getByText(transferredText)).toHaveCount(0);
 

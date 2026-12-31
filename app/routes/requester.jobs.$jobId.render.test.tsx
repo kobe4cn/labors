@@ -8371,7 +8371,7 @@ describe("/requester/jobs/:jobId 渲染：质保卡（#1542，en）", () => {
     expect(spans).not.toContain("Refunded under the Guarantee");
   });
 
-  it("#3038 guaranteed 带赔付分录（处理中）：退款状态行「Refund processing」，没有已退回", () => {
+  it("#3038 guaranteed 带赔付分录（处理中）：状态行「Guarantee refund of NZ$100.00 processing」不含 Refunded，退款状态行「Refund processing」恰好一个", () => {
     const html = renderDetail({
       ...DETAIL,
       status: "accepted" as BadgeStatus,
@@ -8391,10 +8391,16 @@ describe("/requester/jobs/:jobId 渲染：质保卡（#1542，en）", () => {
     expect(cards).toHaveLength(1);
     const items = claimItems(cards[0]!);
     expect(items).toHaveLength(1);
-    expect(claimStatusOf(items[0]!)).toBe(
-      "Refunded NZ$100.00 under the Guarantee",
-    );
     const spans = textsOf(items[0]!, "span");
+    // REC-012：退款处理中标题不写 Refunded。标题元素存在且唯一，再做
+    // 否定断言（#1101）。
+    expect(
+      spans.filter((s) => s === "Guarantee refund of NZ$100.00 processing"),
+    ).toHaveLength(1);
+    expect(spans.filter((s) => s.includes("Refunded"))).toHaveLength(0);
+    expect(claimStatusOf(items[0]!)).toBe(
+      "Guarantee refund of NZ$100.00 processing",
+    );
     expect(spans.filter((s) => s === "Refund processing")).toHaveLength(1);
     expect(spans).not.toContain("Refunded to original payment method");
   });
@@ -9310,7 +9316,7 @@ describe("/requester/jobs/:jobId 渲染：质保卡（#1542，zh-CN）", () => {
     expect(spans).not.toContain("已由 Guarantee 赔付");
   });
 
-  it("#3038 guaranteed 带赔付分录（处理中）：退款状态行「退款处理中」，没有已退回", () => {
+  it("#3038 guaranteed 带赔付分录（处理中）：状态行「Guarantee 赔付 NZ$100.00 退款处理中」不含已退款，退款状态行「退款处理中」恰好一个", () => {
     const html = renderDetail(
       {
         ...DETAIL,
@@ -9333,8 +9339,14 @@ describe("/requester/jobs/:jobId 渲染：质保卡（#1542，zh-CN）", () => {
     expect(cards).toHaveLength(1);
     const items = claimItems(cards[0]!);
     expect(items).toHaveLength(1);
-    expect(claimStatusOf(items[0]!)).toBe("已由 Guarantee 赔付 NZ$100.00");
     const spans = textsOf(items[0]!, "span");
+    // REC-012：退款处理中标题不写已退款。标题元素存在且唯一，再做
+    // 否定断言（#1101）。
+    expect(
+      spans.filter((s) => s === "Guarantee 赔付 NZ$100.00 退款处理中"),
+    ).toHaveLength(1);
+    expect(spans.filter((s) => s.includes("已退款"))).toHaveLength(0);
+    expect(claimStatusOf(items[0]!)).toBe("Guarantee 赔付 NZ$100.00 退款处理中");
     expect(spans.filter((s) => s === "退款处理中")).toHaveLength(1);
     expect(spans).not.toContain("已退回原支付方式");
   });

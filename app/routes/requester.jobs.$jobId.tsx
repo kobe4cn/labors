@@ -419,6 +419,18 @@ function guaranteeClaimStatusText(
     refund !== null &&
     refund !== undefined
   ) {
+    // REC-012（#2975 方案 A）：退款处理中（网关 pending / failed /
+    // 作废待重派在 view 层都归 processing）标题不写 Refunded；已退 /
+    // 已线下转账（#3059）/ 存量分录（status null）仍用原标题。
+    if (refund.status === "processing") {
+      return fillTemplate(
+        t(
+          lang,
+          "requester.jobDetail.warranty.guaranteeRefund.amountProcessing",
+        ),
+        { amount: formatNzd(refund.amountCents, lang) },
+      );
+    }
     return fillTemplate(
       t(lang, "requester.jobDetail.warranty.guaranteeRefund.amount"),
       { amount: formatNzd(refund.amountCents, lang) },
