@@ -2925,6 +2925,27 @@ describe("externalRefundsByIntent：网关外退回抵扣额度（LEDG-022，#36
     expect(totals.refundFailedCents).toBe(0);
   });
 
+  it("jobLedgerRows：网关外退款超过差额时只抵到差额为止，网关外已退封顶、Refund shortfall 不为负（#3716）", () => {
+    const externalByIntent = externalRefundsByIntent(
+      [externalEvent({ refundId: "re_ext_over", amount: 6000 })],
+      SHORTFALL_OUTCOMES,
+    );
+    const { totals } = jobLedgerRows(
+      JOB,
+      [REFUND_ENTRY],
+      SHORTFALL_OUTCOMES,
+      [],
+      new Set(),
+      new Set(),
+      externalByIntent,
+    );
+
+    // 超出差额的 20.00 不计入任何合计项（退款分录总额 12000 不变）。
+    expect(totals.refundedCents).toBe(8000);
+    expect(totals.refundedOutsidePlatformCents).toBe(4000);
+    expect(totals.refundShortfallCents).toBe(0);
+  });
+
   it("jobLedgerRows：差额只被部分抵扣时 refundedOutsideGatewayCents 是抵扣额，notAutoRefundedCents 仍是原差额，合计只移抵扣部分", () => {
     const externalByIntent = externalRefundsByIntent(
       [externalEvent({ refundId: "re_ext_partial", amount: 1500 })],
