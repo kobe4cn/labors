@@ -1633,7 +1633,7 @@ describe("/requester/jobs/new 渲染：提交令牌（#1433）", () => {
 
 // 发布名义选择器（#1128 验收 1，#1434）：列表非空时渲染「以谁的名义
 // 发布」下拉（首项空值 = 以个人名义、默认选中），列表为空时整块不渲染；
-// 确认步骤以 Organization 名义时回显「以 <名称> 名义发布」。
+// 确认步骤的「Publish as」行 label 一次、值只有企业名（#3693，ORG-018/031）。
 describe("/requester/jobs/new 渲染：发布名义（#1434）", () => {
   const ORG_ID = "5f0a80f6-4d9c-4f27-9a86-8b7e3d21c904";
   const ORG_ID_2 = "01234567-89ab-cdef-0123-456789abcdef";
@@ -1689,7 +1689,18 @@ describe("/requester/jobs/new 渲染：发布名义（#1434）", () => {
     expect(html).not.toContain("Publish as");
   });
 
-  it("确认步骤：以 Organization 名义发布时显示「Publish as Kiwi Plumbing Ltd」，hidden 带回名义 id", () => {
+  // ReviewRow 渲染成 <span class="text-muted-foreground">{label}</span>
+  // <span>{value}</span>；按整行正则断言，label 与值的边界不空过（#1101）。
+  function publishAsRow(html: string, label: string): string[] {
+    return html.match(
+      new RegExp(
+        `<span class="text-muted-foreground">${label}</span><span>([^<]*)</span>`,
+        "g",
+      ),
+    ) ?? [];
+  }
+
+  it("确认步骤：「Publish as」行 label 一次、值只有企业名，hidden 带回名义 id（en）", () => {
     const html = renderNewJob(
       true,
       "en",
@@ -1697,15 +1708,35 @@ describe("/requester/jobs/new 渲染：发布名义（#1434）", () => {
       { organizations: ORGS },
     );
 
-    expect(html).toContain("Publish as");
-    // ReviewRow 的 value 是整句插值结果（t 不支持插值，.replace 拼的）。
-    expect(html).toContain("<span>Publish as Kiwi Plumbing Ltd</span>");
+    // 该行存在且唯一，值只有企业名（#3693）：不再回显「Publish as {name}」整句。
+    const rows = publishAsRow(html, "Publish as");
+    expect(rows).toHaveLength(1);
+    expect(rows[0]).toBe(
+      '<span class="text-muted-foreground">Publish as</span><span>Kiwi Plumbing Ltd</span>',
+    );
+    // 整页「Publish as」只出现在 label 上一次。
+    expect(html.split("Publish as").length - 1).toBe(1);
     expect(html).toContain(
       `<input type="hidden" name="onBehalfOf" value="${ORG_ID}"`,
     );
   });
 
-  it("确认步骤：名称含 $&、$` 时按字面显示（不按 replace 的替换模式解析）", () => {
+  it("确认步骤（zh-CN）：label「发布名义」、值只有企业名", () => {
+    const html = renderNewJob(
+      true,
+      "zh-CN",
+      { review: { ...review, onBehalfOf: ORG_ID } },
+      { organizations: ORGS },
+    );
+
+    const rows = publishAsRow(html, "发布名义");
+    expect(rows).toHaveLength(1);
+    expect(rows[0]).toBe(
+      '<span class="text-muted-foreground">发布名义</span><span>Kiwi Plumbing Ltd</span>',
+    );
+  });
+
+  it("确认步骤：企业名含 $&、$` 时按字面显示（React 文本节点自动转义）", () => {
     const html = renderNewJob(
       true,
       "en",
@@ -1713,7 +1744,7 @@ describe("/requester/jobs/new 渲染：发布名义（#1434）", () => {
       { organizations: [{ id: ORG_ID, name: "A$&B$`C Ltd" }] },
     );
 
-    expect(html).toContain("<span>Publish as A$&amp;B$`C Ltd</span>");
+    expect(html).toContain("<span>A$&amp;B$`C Ltd</span>");
   });
 
   it("400 回填：values 带 onBehalfOf 时下拉选中该 Organization（不退回个人名义）", () => {
@@ -1896,17 +1927,6 @@ describe("/requester/jobs/new 渲染：发布名义（#1434）", () => {
     const titles = alertTexts(html).map((alert) => alert.title);
     expect(titles).toHaveLength(2);
     expect(titles).toContain("You can no longer post under this Organization");
-  });
-
-  it("确认步骤：zh-CN 显示「以 Kiwi Plumbing Ltd 名义发布」", () => {
-    const html = renderNewJob(
-      true,
-      "zh-CN",
-      { review: { ...review, onBehalfOf: ORG_ID } },
-      { organizations: ORGS },
-    );
-
-    expect(html).toContain("以 Kiwi Plumbing Ltd 名义发布");
   });
 
   it("确认步骤：个人名义（空串）不显示名义行、不输出 hidden", () => {

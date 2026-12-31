@@ -878,8 +878,8 @@ export const disputes = pgTable(
  * disputes 表上的 submit 四列——两步在驳回的同一个事务里，这份表是那次
  * 提交唯一的留痕去处。一个 Dispute 可以反复「驳回 → 重新提交 → 再驳回」
  *（assignment_id 不是主键），表只插入不回改（只插入触发器在迁移 0088
- * 里手写，写法同 bad_faith_flag_events 的 0057）。#433 决定：留痕只存
- * 不显示，core 端口上没有读，页面读不到。
+ * 里手写，写法同 bad_faith_flag_events 的 0057）。#433 决定过「只存不
+ * 显示」，#3645 起运营证据页按单读（DisputeStore.verdictRejectionsFor）。
  */
 export const disputeVerdictRejections = pgTable(
   "dispute_verdict_rejections",

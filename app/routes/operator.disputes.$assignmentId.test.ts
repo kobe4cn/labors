@@ -1163,6 +1163,249 @@ describe("/operator/disputes/:assignmentId loader：Bad-faith Flag 记录（#217
   });
 });
 
+// 裁决驳回留痕（#3645 拆 1/2）：loader 下发这单被驳回的裁决提交连同
+// 驳回动作（verdictRejections，与下面 rejections 的 Worker 打回记录
+// 区分），名字并进同一次批量取名；区块展示（入口）由下一张子票接上。
+describe("/operator/disputes/:assignmentId loader：裁决驳回留痕（#3645）", () => {
+  /**
+   * 提交资金类裁决并驳回一次（经与生产同构的 facade，写法同上面的
+   * flagRequester）：提交与驳回用不同的 Operator（四眼原则），驳回人
+   * 必须有财务权限。split 带 workerBps。
+   */
+  async function submitAndReject(
+    assignmentId: string,
+    submitter: string,
+    rejecter: string,
+    kind: "payWorker" | "refundRequester" | "split" = "payWorker",
+    workerBps?: number,
+    at?: { submittedAt: Date; rejectedAt: Date },
+  ) {
+    const { getServerDisputes } = await import("../core/marketplace.server");
+    // 固定时刻（at）：门面每次 getServerDisputes() 新建 FakeClock(new Date())，
+    // 提交与驳回前各把系统时间设到给定时刻（只假 Date，不动计时器）。
+    const setNow = (now: Date | undefined) => {
+      if (now === undefined) return;
+      vi.useFakeTimers({ toFake: ["Date"] });
+      vi.setSystemTime(now);
+    };
+    try {
+      setNow(at?.submittedAt);
+      await getServerDisputes().submitMoneyVerdict(submitter, assignmentId, {
+        kind,
+        ...(workerBps === undefined ? {} : { workerBps }),
+      });
+      const record = await state.disputeStore!.get(assignmentId);
+      if (record?.submittedAt === undefined) {
+        throw new Error("裁决没提交上，造数没到位");
+      }
+      setNow(at?.rejectedAt);
+      await getServerDisputes().rejectVerdict(
+        rejecter,
+        assignmentId,
+        record.submittedAt,
+      );
+    } finally {
+      vi.useRealTimers();
+    }
+  }
+
+  it("没有驳回：verdictRejections 为空数组", async () => {
+    const { route } = await loadRoute();
+    const assignmentId = await seedDisputedAssignment();
+    const cookie = await createOperator(
+      "operator-view",
+      "+64219941096",
+      "general",
+    );
+
+    const data = await route.loader(
+      loaderArgs(assignmentId, { Cookie: cookie }),
+    );
+
+    expect(data.verdictRejections).toEqual([]);
+  });
+
+  it("有一条驳回：逐字段下发被驳回裁决的种类与比例、提交人显示名与时刻、驳回人显示名与时刻", async () => {
+    const { route } = await loadRoute();
+    const assignmentId = await seedDisputedAssignment();
+    // 提交人用带 displayName 的非种子账号：预置名映射（userNameKey）盖
+    // 不住它，名字只有进 loadUserNames 的批量集合才显示得出来——这条
+    // 断言锁住「驳回留痕的两边都并进同一次批量取名」。
+    await state.repo!.createUser({
+      id: "operator-named",
+      phone: "+64219941097",
+      role: "operator",
+      operatorPermission: "general",
+    });
+    await state.repo!.updateUserDisplayName("operator-named", "Ada");
+    // 驳回人是另一位财务权限 Operator（四眼原则）：用种子 operator-2
+    //（预置名 Operator 2，走 userNameKey 静态映射）。
+    await state.repo!.createUser({
+      id: "operator-2",
+      phone: "+64219941098",
+      role: "operator",
+      operatorPermission: "finance",
+    });
+    // 两个时刻固定且不相等（Pacific/Auckland 夏令时 +13）：取反、取错或
+    // 没按 lang 格式化都会让下面的固定显示串对不上。
+    await submitAndReject(
+      assignmentId,
+      "operator-named",
+      "operator-2",
+      "split",
+      7000,
+      {
+        submittedAt: new Date("2026-12-14T10:00:00Z"),
+        rejectedAt: new Date("2026-12-15T01:30:00Z"),
+      },
+    );
+    const cookie = await createOperator(
+      "operator-view",
+      "+64219941096",
+      "general",
+    );
+
+    const data = await route.loader(
+      loaderArgs(assignmentId, { Cookie: cookie }),
+    );
+
+    expect(data.verdictRejections).toEqual([
+      {
+        rejectedByName: "Operator 2",
+        rejectedAt: "15 Dec 2026, 2:30 pm",
+        verdictKind: "split",
+        workerBps: 7000,
+        submittedByName: "Ada",
+        submittedAt: "14 Dec 2026, 11:00 pm",
+      },
+    ]);
+    // 只含这六个键（#2213 同款）：seq 是库里的自增序号不下发，渲染 key
+    // 用条目内容拼，下发它反而给「按行号定位审计记录」留口子。
+    expect(Object.keys(data.verdictRejections[0]!).sort()).toEqual([
+      "rejectedAt",
+      "rejectedByName",
+      "submittedAt",
+      "submittedByName",
+      "verdictKind",
+      "workerBps",
+    ]);
+  });
+
+  it("被驳回的裁决不是 split：workerBps 下发 null", async () => {
+    const { route } = await loadRoute();
+    const assignmentId = await seedDisputedAssignment();
+    await state.repo!.createUser({
+      id: "operator-1",
+      phone: "+64219941099",
+      role: "operator",
+      operatorPermission: "general",
+    });
+    await state.repo!.createUser({
+      id: "operator-2",
+      phone: "+64219941098",
+      role: "operator",
+      operatorPermission: "finance",
+    });
+    await submitAndReject(assignmentId, "operator-1", "operator-2");
+    const cookie = await createOperator(
+      "operator-view",
+      "+64219941096",
+      "general",
+    );
+
+    const data = await route.loader(
+      loaderArgs(assignmentId, { Cookie: cookie }),
+    );
+
+    expect(data.verdictRejections).toEqual([
+      {
+        rejectedByName: "Operator 2",
+        rejectedAt: expect.any(String),
+        verdictKind: "payWorker",
+        workerBps: null,
+        submittedByName: "Operator 1",
+        submittedAt: expect.any(String),
+      },
+    ]);
+  });
+
+  it("反复驳回按发生顺序返回；别的 Assignment 的驳回不混入", async () => {
+    const { route } = await loadRoute();
+    const ownId = await seedDisputedAssignment();
+    const otherId = await seedDisputedAssignment({}, {}, "requester-2");
+    await state.repo!.createUser({
+      id: "operator-1",
+      phone: "+64219941099",
+      role: "operator",
+      operatorPermission: "general",
+    });
+    await state.repo!.createUser({
+      id: "operator-2",
+      phone: "+64219941098",
+      role: "operator",
+      operatorPermission: "finance",
+    });
+    // 本单驳回两次（payWorker 先、split 后），另一单驳回一次
+    await submitAndReject(ownId, "operator-1", "operator-2");
+    await submitAndReject(ownId, "operator-1", "operator-2", "split", 3000);
+    await submitAndReject(otherId, "operator-1", "operator-2");
+    const cookie = await createOperator(
+      "operator-view",
+      "+64219941096",
+      "general",
+    );
+
+    const own = await route.loader(loaderArgs(ownId, { Cookie: cookie }));
+    const other = await route.loader(loaderArgs(otherId, { Cookie: cookie }));
+
+    // 各页只看本单：顺序按驳回发生顺序（seq 升序）
+    expect(
+      own.verdictRejections.map((entry) => entry.verdictKind),
+    ).toEqual(["payWorker", "split"]);
+    expect(own.verdictRejections).toHaveLength(2);
+    expect(other.verdictRejections.map((entry) => entry.verdictKind)).toEqual([
+      "payWorker",
+    ]);
+  });
+
+  it("查库次数固定：verdictRejectionsFor 只调 1 次、参数是本单 id，两个名字并进同一次批量取名（getUsersByIds 仍 1 次）", async () => {
+    const { route } = await loadRoute();
+    const assignmentId = await seedDisputedAssignment();
+    await state.repo!.createUser({
+      id: "operator-1",
+      phone: "+64219941099",
+      role: "operator",
+      operatorPermission: "general",
+    });
+    await state.repo!.createUser({
+      id: "operator-2",
+      phone: "+64219941098",
+      role: "operator",
+      operatorPermission: "finance",
+    });
+    await submitAndReject(assignmentId, "operator-1", "operator-2");
+    const cookie = await createOperator(
+      "operator-view",
+      "+64219941096",
+      "general",
+    );
+
+    // 造数的调用不计入：spy 在造数之后挂上，跑 loader 前换上 repo proxy。
+    const rejectionsSpy = vi.spyOn(state.disputeStore!, "verdictRejectionsFor");
+    const counted = countingProxy(state.repo!);
+    state.repo = counted.proxy;
+
+    const data = await route.loader(
+      loaderArgs(assignmentId, { Cookie: cookie }),
+    );
+
+    expect(rejectionsSpy).toHaveBeenCalledTimes(1);
+    expect(rejectionsSpy).toHaveBeenCalledWith(assignmentId);
+    expect(data.verdictRejections).toHaveLength(1);
+    expect(counted.calls.getUsersByIds).toBe(1);
+  });
+});
+
 // #1523（#40 决定 2）：证据页下发 Check-in 与完工定位的经纬度，地图
 // 链接在 loader 里拼好（mapPointUrl）。期望的链接在这里手写（不调
 // mapPointUrl 算期望值），锁住链接格式：6 位小数。定位是隐私数据，

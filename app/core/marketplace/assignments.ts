@@ -400,9 +400,14 @@ export interface AssignmentCommands {
    * 批量读多个 Worker 的 Reliability（#2818 Bonus 候选名单）：结果与逐个
    * 调 getReliability 相同。Assignment 走 listAssignmentsForWorkers 一条
    * 查询、按人共用（#3544，逐个 getReliability 会每人读一次本人行）；
-   * 剩余的每人查询（No-show 撤销集合、Dispute 败诉、Recovery 事件、
-   * 放弃分档要的 Job）按人数增长、不按全表增长。空数组直接返回空 Map、
-   * 不读库。入参里重复的 id 会先去重，返回的 Map 每个 id 一项。
+   * 剩余查询里可以批量的也整批读（#3621）：放弃分档要的 Job 按 jobId
+   * 去重后 getJobsByIds 一条查出、No-show 撤销集合对全部工人的 No-show
+   * 行一次查出——两类查询各 1 次、与放弃记录条数和工人数无关。没法
+   * 批量的逐人查询（Dispute 败诉、Recovery 事件）分批并发，同时在跑的
+   * 不超过 4 个（#3621：并发请求会占满连接池——默认 max 10、取连接
+   * 超时 5000ms——抛 DrizzleQueryError；分批是函数内局部分批，不是
+   * 跨请求限流）。空数组直接返回空 Map、不读库。入参里重复的 id 会
+   * 先去重，返回的 Map 每个 id 一项。
    */
   getReliabilities(
     workerIds: readonly string[],
@@ -451,17 +456,35 @@ export function createAssignmentCommands(ctx: MarketplaceContext): AssignmentCom
   const { clock, repo, notifier, photos } = ctx;
 
   /**
+   * getReliabilities 批量路径共享的预取结果（#3621）：撤销集合与放弃
+   * 分档要的 Job 都已在入口对全部工人一次查出，这里按行 id / jobId 取
+   * 用，不再逐人查。单人路径不传，走原来的逐条读法。
+   */
+  interface ReliabilityPrefetched {
+    /** 放弃分档要的 Job，按 jobId 索引；缺行（Job 读不到）时跳过该条。 */
+    readonly jobs: ReadonlyMap<string, Job>;
+    /** 误判成立的 No-show 行 id（全部工人的合集）。 */
+    readonly overturnedIds: ReadonlySet<string>;
+  }
+
+  /**
    * 读该 Worker 截至当前时刻的 Reliability（#897 的 getReliability、
    * #898 grab 的拦截与 #746 grabBlockersFor 共用）：只读查询，每次现算、
    * 不缓存（多实例约束）。事件收集在 reliabilityEventsOf（#2820 拆出，
    * 与 reliabilityDetailFor 共用），这里只做 reliabilityFor 现算。
-   * prefetchedAssignments 原样透传（#746）。
+   * prefetchedAssignments 原样透传（#746），prefetched（#3621 批量路径
+   * 的撤销集合与 Job）一并透传。
    */
   async function reliabilityOf(
     workerId: string,
     prefetchedAssignments?: Assignment[],
+    prefetched?: ReliabilityPrefetched,
   ): Promise<ReliabilityAssessment> {
-    const { events } = await reliabilityEventsOf(workerId, prefetchedAssignments);
+    const { events } = await reliabilityEventsOf(
+      workerId,
+      prefetchedAssignments,
+      prefetched,
+    );
     return reliabilityFor(events, clock.now());
   }
 
@@ -474,10 +497,15 @@ export function createAssignmentCommands(ctx: MarketplaceContext): AssignmentCom
    * Assignment 走 listAssignmentsForWorker 只读本人（#3299，一条查询、
    * 不随全表增长）；prefetchedAssignments 传入调用方已取的列表时原样
    * 透传（#746：assessment 批量路径与全表列表共用一次读取，不重复读）。
+   * prefetched 传入时（getReliabilities 批量路径，#3621）撤销集合与
+   * 放弃分档的 Job 都取自共享结果——撤销集合已对全部工人一次查出，
+   * Job 已整批 getJobsByIds 读出（缺行照旧跳过该条放弃记录），这里
+   * 两类查询各 0 次；不传时保持单人路径的逐条读法不变。
    */
   async function reliabilityEventsOf(
     workerId: string,
     prefetchedAssignments?: Assignment[],
+    prefetched?: ReliabilityPrefetched,
   ): Promise<{
     events: ReliabilityEvent[];
     overturnedNoShows: Array<{ assignmentId: string; noShowAt: Date }>;
@@ -487,6 +515,7 @@ export function createAssignmentCommands(ctx: MarketplaceContext): AssignmentCom
     // 该 Worker 的 No-show 行（#2548 的形状，withdrawn + noShowAt）：
     // 撤销查询按 id 列表一次查（审计表没有 worker_id，不按 Worker 扫），
     // 查库次数按 Worker 固定一次、不随行数增长；没有 No-show 行时不查。
+    // 批量路径的集合已按全部工人查出，这里直接取用、不再查（#3621）。
     const noShowRows: Array<{ assignmentId: string; noShowAt: Date }> = [];
     for (const assignment of assignments) {
       if (assignment.workerId === workerId && assignment.noShowAt !== undefined) {
@@ -495,11 +524,12 @@ export function createAssignmentCommands(ctx: MarketplaceContext): AssignmentCom
     }
     // 没有注入撤销查询的旧桩按「没有撤销」处理（#2692 前的行为）。
     const overturnedIds =
-      noShowRows.length === 0
+      prefetched?.overturnedIds ??
+      (noShowRows.length === 0
         ? new Set<string>()
         : ((await ctx.disputes.overturnedNoShowAssignmentIds?.(
             noShowRows.map((row) => row.assignmentId),
-          )) ?? new Set<string>());
+          )) ?? new Set<string>()));
     const events: ReliabilityEvent[] = [];
     for (const assignment of assignments) {
       if (assignment.workerId !== workerId) {
@@ -525,8 +555,11 @@ export function createAssignmentCommands(ctx: MarketplaceContext): AssignmentCom
         continue;
       }
       // 分档要按对应 Job 的 timeWindow.start；Job 读不到（防御性，
-      // 正常不会发生）无从分档，跳过该条而不是抛错。
-      const job = await repo.getJob(assignment.jobId);
+      // 正常不会发生）无从分档，跳过该条而不是抛错。批量路径查预取的
+      // Map（整批一次 getJobsByIds 读出，缺行同样跳过，#3621）。
+      const job = prefetched
+        ? prefetched.jobs.get(assignment.jobId)
+        : await repo.getJob(assignment.jobId);
       if (job === undefined) {
         continue;
       }
@@ -1026,22 +1059,67 @@ export function createAssignmentCommands(ctx: MarketplaceContext): AssignmentCom
     },
 
     async getReliabilities(workerIds) {
-      // 批量读取（#2818，#3544 改按工人批量端口）：这些 Worker 的
-      // Assignment 一条查询查出、按人共用预取列表，不再整表读取（读的
-      // 行数只随请求的工人增长）；剩余的每人查询（No-show 撤销集合、
-      // Dispute 败诉、Recovery 事件、放弃分档要的 Job）按人数增长、
-      // 不按全表增长。空数组不读库。reliabilityEventsOf 按 workerId
-      // 过滤，合并列表与改前的整表读等价。
+      // 批量读取（#2818，#3544 改按工人批量端口，#3621 再批掉逐人查询）：
+      // Assignment 一条查询、按人共用预取列表；放弃分档要的 Job 与
+      // No-show 撤销集合从预取列表收集去重后各一条批量查询查出（次数
+      // 与放弃记录条数、工人数无关）。剩下的逐人查询（Dispute 败诉、
+      // Recovery 事件）按人数增长、不按全表增长，分批并发（每批 4 人）
+      // 限住一个请求同时在跑的查询数——并发请求叠加时不再占满连接池。
+      // 分批是函数内局部常量：不做跨请求限流、不引入模块级状态（多实例
+      // 约束）。空数组不读库。reliabilityEventsOf 按 workerId 过滤，
+      // 合并列表与改前的整表读等价。
       const unique = [...new Set(workerIds)];
       if (unique.length === 0) {
         return new Map();
       }
       const assignments = await repo.listAssignmentsForWorkers(unique);
-      const results = await Promise.all(
-        unique.map(async (workerId) => {
-          return [workerId, await reliabilityOf(workerId, assignments)] as const;
-        }),
+      // 从预取列表收集两类共享查询的入参：No-show 行 id（撤销审计表
+      // 没有 worker_id，按行 id 查）；放弃记录的 jobId（No-show 行不读
+      // Job 分档，与 reliabilityEventsOf 的分支一致）。
+      const noShowIds = new Set<string>();
+      const abandonedJobIds = new Set<string>();
+      for (const assignment of assignments) {
+        if (assignment.noShowAt !== undefined) {
+          noShowIds.add(assignment.id);
+          continue;
+        }
+        if (assignment.abandonedAt !== undefined) {
+          abandonedJobIds.add(assignment.jobId);
+        }
+      }
+      // 没有注入撤销查询的旧桩按「没有撤销」处理（#2692 前的行为）；
+      // 没有 No-show 行时不查。
+      const overturnedIds =
+        noShowIds.size === 0
+          ? new Set<string>()
+          : ((await ctx.disputes.overturnedNoShowAssignmentIds?.([
+              ...noShowIds,
+            ])) ?? new Set<string>());
+      // 放弃分档要的 Job：去重后整批一次读（缺行时 reliabilityEventsOf
+      // 按既有口径跳过该条放弃记录）。
+      const jobs = new Map(
+        abandonedJobIds.size === 0
+          ? []
+          : (await repo.getJobsByIds([...abandonedJobIds])).map(
+              (job) => [job.id, job] as const,
+            ),
       );
+      const prefetched = { jobs, overturnedIds };
+      // 每批 4 人并发：一个请求同时在跑的逐人查询不超过 4 组（#3621）。
+      // 某批失败时后面的批不再启动，仍是第一个错误整体 reject。
+      const batchSize = 4;
+      const results: Array<readonly [string, ReliabilityAssessment]> = [];
+      for (let start = 0; start < unique.length; start += batchSize) {
+        const batchResults = await Promise.all(
+          unique.slice(start, start + batchSize).map(async (workerId) => {
+            return [
+              workerId,
+              await reliabilityOf(workerId, assignments, prefetched),
+            ] as const;
+          }),
+        );
+        results.push(...batchResults);
+      }
       return new Map(results);
     },
 

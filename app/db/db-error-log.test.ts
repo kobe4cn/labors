@@ -148,7 +148,23 @@ describe("formatErrorForLog", () => {
       const logged = formatErrorForLog(error);
       expect(logged).toContain("$1");
       expect(logged).toContain("22P02");
-      expect(logged).not.toContain(value);
+      // #3621 起输出按验收标准附最多 15 行栈帧、必然多行，单独一个 LF
+      // 必然是子串，只有这一条不比整段；其余照旧比整段输出。另对每条
+      // 都核对：帧行恰好是真实 stack 头部之后的前 15 帧（参数里的内容
+      // 没有混进帧），首行（SQL 模板 + cause）不含原值。
+      if (value !== "\n") {
+        expect(logged).not.toContain(value);
+      }
+      const [headLine, ...frameLines] = logged.split("\n");
+      expect(headLine).not.toContain(value);
+      const realFrames = (error.stack ?? "")
+        .slice(`${error.name}: ${error.message}`.length)
+        .split("\n")
+        .filter((line) => /^\s+at /.test(line))
+        .slice(0, 15);
+      expect(frameLines.length).toBeGreaterThan(0);
+      expect(frameLines).toEqual(realFrames);
+      expect(logged).not.toContain("params:");
     },
   );
 
@@ -166,6 +182,81 @@ describe("formatErrorForLog", () => {
     const logged = formatErrorForLog(error);
     expect(logged).not.toContain(PHONE);
     expect(logged).toContain("ECONNREFUSED");
+  });
+
+  // #3621：DrizzleQueryError 的日志带上调用栈帧（不带查询参数）——
+  // 压测的 500 只有 SQL 模板和 cause 时没有栈可查。stack 头部是
+  // `${name}: ${message}`（message 自带 params），截掉整段头部再取帧。
+  it("DrizzleQueryError 附上最多 15 行栈帧：完整输出固定比对，第 16 帧与 params 里的手机号不出现", () => {
+    const query = 'select ... from "users" where phone = $1';
+    const error = new DrizzleQueryError(
+      query,
+      [PHONE],
+      Object.assign(new Error("connect ECONNREFUSED 127.0.0.1:1"), {
+        code: "ECONNREFUSED",
+      }),
+    );
+    // 手动给固定 stack：第一行是 `${name}: ${message}`（真实形状，
+    // drizzle 不改 name、仍是 "Error"，手机号在 params 里），后面 20 行
+    // 栈帧。
+    const frames = Array.from(
+      { length: 20 },
+      (_, i) => `    at handler${i + 1} (/app/src/file${i + 1}.ts:${i + 1}:1)`,
+    );
+    error.stack = `${error.name}: ${error.message}\n${frames.join("\n")}`;
+
+    const logged = formatErrorForLog(error);
+    // 完整输出固定比对：原有那行（SQL 模板 + cause）+ 前 15 帧。
+    const expected =
+      `[db] 查询失败：${query}（ECONNREFUSED: connect ECONNREFUSED 127.0.0.1:1）` +
+      "\n" +
+      frames.slice(0, 15).join("\n");
+    expect(logged).toBe(expected);
+    // 栈帧有了，但 stack 头部（params）与第 16 帧不能带出来。
+    expect(logged).not.toContain(PHONE);
+    expect(logged).not.toContain("params:");
+    expect(logged).not.toContain("handler16");
+  });
+
+  // 参数（用户自由文本）可以伪造 `\n    at …` 行：它在 message / stack
+  // 头部里，截前缀时整段去掉，只有真帧留下。
+  it("参数里伪造的栈帧行不进日志：截掉 stack 头部整段，只留真帧", () => {
+    const poisoned = `${PHONE}\n    at fakeFrame (/evil/injected.ts:1:1)`;
+    const error = new DrizzleQueryError(
+      'select ... from "users" where note = $1',
+      [poisoned],
+      Object.assign(new Error("connect ECONNREFUSED 127.0.0.1:1"), {
+        code: "ECONNREFUSED",
+      }),
+    );
+    error.stack = `${error.name}: ${error.message}\n    at realFrame (/app/src/real.ts:1:1)`;
+
+    const logged = formatErrorForLog(error);
+    expect(logged).toBe(
+      `[db] 查询失败：select ... from "users" where note = $1（ECONNREFUSED: connect ECONNREFUSED 127.0.0.1:1）` +
+        "\n    at realFrame (/app/src/real.ts:1:1)",
+    );
+    expect(logged).not.toContain(PHONE);
+    expect(logged).not.toContain("fakeFrame");
+  });
+
+  // stack 与 `${name}: ${message}` 对不上（被改写等）就不附任何帧：
+  // 宁缺勿泄（fail-closed）。
+  it("stack 头部对不上时不附栈帧；stack 缺省也不附", () => {
+    const cause = Object.assign(new Error("connect ECONNREFUSED 127.0.0.1:1"), {
+      code: "ECONNREFUSED",
+    });
+    const mismatched = new DrizzleQueryError("select ... where phone = $1", [PHONE], cause);
+    mismatched.stack = "DrizzleQueryError: (rewritten)\n    at suspicious (/x.ts:1:1)";
+    expect(formatErrorForLog(mismatched)).toBe(
+      "[db] 查询失败：select ... where phone = $1（ECONNREFUSED: connect ECONNREFUSED 127.0.0.1:1）",
+    );
+
+    const withoutStack = new DrizzleQueryError("select ... where phone = $1", [PHONE], cause);
+    withoutStack.stack = undefined;
+    expect(formatErrorForLog(withoutStack)).toBe(
+      "[db] 查询失败：select ... where phone = $1（ECONNREFUSED: connect ECONNREFUSED 127.0.0.1:1）",
+    );
   });
 
   it("普通错误：截掉 message/stack 里 \\nparams: 及之后的内容（兜底）", () => {

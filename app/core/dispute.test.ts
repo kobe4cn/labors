@@ -640,7 +640,8 @@ disputeStoreContract("InMemoryDisputeStore", async () => {
   return {
     store,
     ledger: () => repo.listLedgerEntries(),
-    // 驳回留痕读内存里那只插入数组（#433 决定只存不显示，port 上没有读）
+    // 驳回留痕读内存里那只插入数组（#433 决定过只存不显示，#3667 起
+    // port 上有 verdictRejectionsFor 按单读，这里全量读只给契约核对写入）
     verdictRejections: async () => store.allVerdictRejections(),
     // No-show 裁定审计事件同上（#2559，只存不显示，port 上没有读）
     noShowVerdictEvents: async () => store.allNoShowVerdictEvents(),

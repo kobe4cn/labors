@@ -107,7 +107,7 @@ import {
   SLOW_QUERY,
 } from "./support/address-candidate";
 import { switchLang } from "./support/lang";
-import { login } from "./support/login";
+import { login, loginSoon } from "./support/login";
 import { submitNativeForm } from "./support/native-form";
 import { clickNav, waitForHydration } from "./support/navigation";
 import {
@@ -154,6 +154,7 @@ import {
   seedE2eOrganization,
   submitE2eCredential,
   submitEvidence,
+  rejectMoneyVerdict,
   submitMoneyVerdict,
   withdrawAfterRejectedVariation,
 } from "./support/flow";
@@ -333,6 +334,30 @@ const PAGER_FILLER_REQUESTER = {
   id: "requester-3087",
   phone: "+642100030871",
   role: "requester",
+} as const;
+// #3627 运营 Dispute 列表分页：待处理行挂在这些专用账号名下（repo /
+// rawRepo 现建），不进主链路账号的列表与队列断言。filler 的
+// publishedAt 同 #3087 落在 2020 年，不把别的用例的单挤出运营 Job
+// 列表第 1 页；Operator 现建登录，不占用 operator-2 的会话。
+const DISPUTES_PAGER_REQUESTER = {
+  id: "requester-3627",
+  phone: "+64210003626",
+  role: "requester",
+} as const;
+const DISPUTES_PAGER_WORKER = {
+  id: "worker-3627",
+  phone: "+64210003627",
+  role: "worker",
+} as const;
+const DISPUTES_PAGER_WARRANTY_WORKER = {
+  id: "worker-3627w",
+  phone: "+64210003628",
+  role: "worker",
+} as const;
+const DISPUTES_PAGER_OPERATOR = {
+  id: "operator-3627",
+  phone: "+64210003629",
+  role: "operator",
 } as const;
 // #3123 资金流水 Totals「Refund failed」：三笔网关退款都 failed 的取消单
 // 挂在这个专用 Requester 名下（不进 requester-1 等主链路账号的列表）。
@@ -2953,8 +2978,8 @@ test.describe.serial("主链路", () => {
   // #1434（#1128 拆 3/4）：发布页「发布名义」下拉。requester-1 是 seed 的
   // Demo Organization Ltd 管理员：「以个人名义」（空值）与该 Organization
   // 的选项都按 value 定位，不依赖选项顺序；「以个人名义」默认选中。选
-  // Organization 后确认步骤显示「以 <名称>名义发布」，确认表单的 hidden
-  // onBehalfOf 带该 Organization 的 id，提交 publish 时请求体带上它。
+  // Organization 后确认步骤「发布名义」行的值只有企业名（#3693），确认
+  // 表单的 hidden onBehalfOf 带该 Organization 的 id，提交 publish 时请求体带上它。
   // 生产构建没有支付网关，确认步骤没有发布按钮，按同一张确认表单补
   // intent=publish 提交（与点「发布」的请求体一致）。
   test("发布页：发布名义下拉默认个人，选 Organization 后确认步骤显示名义并带 onBehalfOf（#1434）", async () => {
@@ -3002,8 +3027,13 @@ test.describe.serial("主链路", () => {
       .evaluate((form) => (form as HTMLFormElement).requestSubmit());
     expect((await reviewed).status()).toBe(200);
     await expect(page.getByText("确认发布", { exact: true })).toBeVisible();
+    // 「发布名义」行（#3693）：label 只出现一次，值只有企业名。
+    const publishAsLabel = page.getByText("发布名义", { exact: true });
+    await expect(publishAsLabel).toHaveCount(1);
+    const publishAsRow = publishAsLabel.locator("xpath=..");
+    await expect(publishAsRow).toHaveCount(1);
     await expect(
-      page.getByText("以 Demo Organization Ltd 名义发布", { exact: true }),
+      publishAsRow.getByText("Demo Organization Ltd", { exact: true }),
     ).toBeVisible();
     const hidden = page.locator('input[type="hidden"][name="onBehalfOf"]');
     await expect(hidden).toHaveCount(1);
@@ -3090,8 +3120,13 @@ test.describe.serial("主链路", () => {
         .evaluate((form) => (form as HTMLFormElement).requestSubmit());
       expect((await reviewed).status()).toBe(200);
       await expect(page.getByText("确认发布", { exact: true })).toBeVisible();
+      // 「发布名义」行（#3693）：label 只出现一次，值只有企业名。
+      const revokedLabel = page.getByText("发布名义", { exact: true });
+      await expect(revokedLabel).toHaveCount(1);
+      const revokedRow = revokedLabel.locator("xpath=..");
+      await expect(revokedRow).toHaveCount(1);
       await expect(
-        page.getByText("以 E2E Revoked Org Ltd 名义发布", { exact: true }),
+        revokedRow.getByText("E2E Revoked Org Ltd", { exact: true }),
       ).toBeVisible();
 
       await pool.query(
@@ -8115,7 +8150,7 @@ test.describe.serial("主链路", () => {
       tomorrowNz,
     );
 
-    // 走到确认步骤：显示「Publish as Demo Organization Ltd」，hidden
+    // 走到确认步骤：「Publish as」行的值只有企业名（#3693），hidden
     // onBehalfOf 带该企业 id（写法同 #1434 用例）。
     const reviewed = page.waitForResponse(
       (response) =>
@@ -8129,8 +8164,13 @@ test.describe.serial("主链路", () => {
     await expect(
       page.getByText("Review your job", { exact: true }),
     ).toBeVisible();
+    // 「Publish as」行：label 只出现一次，值只有企业名。
+    const reviewAsLabel = page.getByText("Publish as", { exact: true });
+    await expect(reviewAsLabel).toHaveCount(1);
+    const reviewAsRow = reviewAsLabel.locator("xpath=..");
+    await expect(reviewAsRow).toHaveCount(1);
     await expect(
-      page.getByText("Publish as Demo Organization Ltd", { exact: true }),
+      reviewAsRow.getByText("Demo Organization Ltd", { exact: true }),
     ).toBeVisible();
     const hidden = page.locator('input[type="hidden"][name="onBehalfOf"]');
     await expect(hidden).toHaveCount(1);
@@ -16299,6 +16339,65 @@ test.describe.serial("主链路", () => {
     }
   });
 
+  // 「我的」页表单报错关联到控件（#3695 浏览器验收沉淀，WRK-025/026）：
+  // 现建一个没写资料的 Worker（不动种子 Worker）。短信偏好卡片直接保存：
+  // action 回 profileRequired，短信 <form> 的 aria-describedby 指向这条
+  // 提示（恰好一个元素），三个短信输入框不带 aria-invalid。资料表单半径
+  // 填 999 保存：半径框 aria-invalid="true"，aria-describedby 指向的最后
+  // 一个元素是 outOfRange 文案。
+  test("「我的」页报错关联：短信表单 profileRequired 由 form 的 aria-describedby 指向，半径 outOfRange 关联到半径框（#3695）", async ({
+    browser,
+  }) => {
+    await repo.createUser({ phone: "+64210036951", role: "worker" });
+    const context = await browser.newContext({
+      baseURL: process.env.E2E_BASE_URL,
+    });
+    const page = await context.newPage();
+    try {
+      await login(page, "+64210036951", "/worker/me");
+      const describedText = (target: Locator) =>
+        target.evaluate((el) =>
+          (el.getAttribute("aria-describedby") ?? "")
+            .split(/\s+/)
+            .filter(Boolean)
+            .map((id) => document.getElementById(id)?.textContent ?? ""),
+        );
+
+      const smsForm = page.getByRole("form", { name: "Text alerts" });
+      await expect(smsForm).not.toHaveAttribute("aria-describedby");
+      await smsForm.getByRole("button", { name: "Save" }).click();
+      const profileRequired =
+        "Fill in your service area, categories and equipment above before setting text alerts.";
+      await expect(smsForm.getByText(profileRequired)).toBeVisible();
+      const smsErrorId = await smsForm.getAttribute("aria-describedby");
+      expect(smsErrorId).toBeTruthy();
+      await expect(page.locator(`[id="${smsErrorId}"]`)).toHaveCount(1);
+      expect(await describedText(smsForm)).toEqual([profileRequired]);
+      for (const label of [
+        "Quiet hours start",
+        "Quiet hours end",
+        "Daily text limit",
+      ]) {
+        await expect(smsForm.getByLabel(label)).not.toHaveAttribute(
+          "aria-invalid",
+        );
+      }
+
+      const radius = page.getByLabel("Service radius (km)");
+      await radius.fill("999");
+      await radius
+        .locator("xpath=ancestor::form")
+        .getByRole("button", { name: "Save" })
+        .click();
+      await expect(radius).toHaveAttribute("aria-invalid", "true");
+      await expect
+        .poll(async () => (await describedText(radius)).at(-1))
+        .toBe("The radius must be a whole number from 1 to 200.");
+    } finally {
+      await context.close();
+    }
+  });
+
   // Reliability 只读本人的 Assignment（#3356 浏览器验收沉淀，#3299）：
   // getReliability 改走 listAssignmentsForWorker 后，别人的扣分行不能
   // 算到自己头上、自己的也不能漏。两个现建 Worker（不动 worker-1 /
@@ -18551,6 +18650,183 @@ test.describe.serial("主链路", () => {
     await expect(
       rows.nth(0).getByRole("link", { name: "E2E dispute job" }),
     ).toHaveAttribute("href", `/operator/disputes/${disputeAssignmentId}`);
+  });
+
+  // #3627（#3616 拆 5）：运营 Dispute 列表服务端分页。此刻队列里已有上一
+  // 条用例留下的待处理单（E2E dispute job，还没裁定），先从页面数出基线
+  //（个位数，单页放得下），再补 50 条 Acceptance 行与 1 条未结案的质保行
+  // 合计 51 条新的：Acceptance 直调 rawRepo 把 Assignment 转到 disputed
+  //（与主链路「第二次打回自动进 Dispute」同一落点，isPendingAcceptanceDispute
+  // 第一类），质保行走真实命令 raise → refuse → raiseDispute（写法同
+  // operator.disputes.warranty.$claimId.test.ts 的 seedWarrantyDispute）。
+  // 断言：第 1 页恰好 50 行、分页条「Page 1 of 2 · N total」；点「下一页」
+  // URL 带 ?page=2，剩下的行都在，质保行恰在最后一页（阶段列 Warranty、
+  // 状态与来源列都是「—」），两段拼页不重不漏；?page=99 越界压回最后一
+  // 页、?page=abc 非法压回第 1 页。filler 的 Time Window 在 2020 年首尾
+  // 相接（半开区间不算重叠，同一 Worker 连抢 50 张不撞 #479）、
+  // publishedAt 同 #3087 逐分钟递增垫底；finally 里把 50 条 Assignment
+  // 转成已验收、质保 Dispute 写 resolved_at，队列还原成基线，不污染后面
+  // 的用例（写法同 no-show-appeal 结尾的裁定）。
+  test("Operator Dispute 列表：?page= 服务端分页，Acceptance 与质保两段拼页（#3627）", async ({
+    browser,
+  }) => {
+    for (const account of [
+      DISPUTES_PAGER_REQUESTER,
+      DISPUTES_PAGER_WORKER,
+      DISPUTES_PAGER_WARRANTY_WORKER,
+      DISPUTES_PAGER_OPERATOR,
+    ]) {
+      if ((await repo.getUser(account.id)) === undefined) {
+        await repo.createUser(account);
+      }
+    }
+
+    const context = await browser.newContext({
+      baseURL: process.env.E2E_BASE_URL,
+    });
+    const page = await context.newPage();
+    const fillerAssignments: Assignment[] = [];
+    let warrantyClaimId = "";
+    try {
+      await login(page, DISPUTES_PAGER_OPERATOR.phone, "/operator/disputes");
+      // 基线：补数之前队列里已待处理的条数（整跑 = 上一条用例那 1 条；
+      // 单跑 -g = 0）。count() 不自动等待，先等文档 load（SSR 整页到齐）
+      // 再数，避免数在渲染完成之前。
+      await page.waitForLoadState("load");
+      const baseline = await page.locator("tbody tr").count();
+
+      // 50 条 Acceptance filler：publishedAt 2020 年逐分钟递增（运营 Job
+      // 列表排序垫底），Time Window 首尾相接（同一 Worker 不重叠）。
+      const base = Date.UTC(2020, 0, 1);
+      for (let i = 0; i < 50; i++) {
+        const publishedAt = new Date(base + i * 60 * 1000);
+        const saved = await rawRepo.saveJob({
+          requesterId: DISPUTES_PAGER_REQUESTER.id,
+          title: `E2E dispute pager job ${String(i + 1).padStart(2, "0")}`,
+          description: {
+            text: "Filler job for dispute pagination.",
+            lang: "en",
+          },
+          price: 5000,
+          timeWindow: {
+            start: new Date(base + i * 2 * 60 * 60 * 1000),
+            end: new Date(base + (i + 1) * 2 * 60 * 60 * 1000),
+          },
+          status: "open",
+          publishedAt,
+        });
+        const grabbed = await rawRepo.claimJob(
+          saved.id,
+          DISPUTES_PAGER_WORKER.id,
+          new Date(),
+        );
+        const disputed = await rawRepo.transitionAssignment(
+          { ...grabbed!, status: "disputed", disputedAt: new Date() },
+          preconditionOf("grabbed", grabbed!),
+        );
+        fillerAssignments.push(disputed!);
+      }
+
+      // 1 条未结案的质保期 Dispute：Job 带质保品类快照（carpet-cleaning，
+      // warrantyDays 7），Assignment 直推到 accepted（acceptedAt 现在，
+      // 恒在质保期内），raise → refuse → raiseDispute 走真实命令。
+      const warrantyJob = await rawRepo.saveJob({
+        requesterId: DISPUTES_PAGER_REQUESTER.id,
+        title: "E2E warranty dispute pager job",
+        description: {
+          text: "Warranty row for dispute pagination.",
+          lang: "en",
+        },
+        price: 5000,
+        timeWindow: {
+          start: new Date(base + 100 * 60 * 60 * 1000),
+          end: new Date(base + 102 * 60 * 60 * 1000),
+        },
+        status: "open",
+        publishedAt: new Date(base + 50 * 60 * 1000),
+        category: snapshotOf(
+          PRESET_CATEGORIES.find((c) => c.id === "carpet-cleaning")!,
+        ),
+      });
+      const warrantyGrabbed = await rawRepo.claimJob(
+        warrantyJob.id,
+        DISPUTES_PAGER_WARRANTY_WORKER.id,
+        new Date(),
+      );
+      const warrantyAccepted = await rawRepo.transitionAssignment(
+        { ...warrantyGrabbed!, status: "accepted", acceptedAt: new Date() },
+        preconditionOf("grabbed", warrantyGrabbed!),
+      );
+      const claim = await raiseWarrantyClaim(
+        DISPUTES_PAGER_REQUESTER.id,
+        warrantyAccepted!.id,
+        "Tap leaking again",
+      );
+      await refuseWarrantyClaim(DISPUTES_PAGER_WARRANTY_WORKER.id, claim.id);
+      await raiseE2eWarrantyDisputeWithPhoto(
+        DISPUTES_PAGER_REQUESTER.id,
+        claim.id,
+        "Refused but still leaking",
+      );
+      warrantyClaimId = claim.id;
+
+      // 总数 = 基线 + 51；基线 ≤ 49 时恰好两页（此刻至多 1，成立）。
+      const total = baseline + 51;
+      const pager = page.getByRole("navigation", { name: "Pagination" });
+      const warrantyRow = page.getByRole("row", {
+        name: /E2E warranty dispute pager job/,
+      });
+
+      // 第 1 页：恰好 50 行，分页条显示页码与总数；质保行排在所有
+      // Acceptance 之后（#2027 起的顺序），不进第 1 页。
+      await page.goto("/operator/disputes");
+      await expect(page.locator("tbody tr")).toHaveCount(50);
+      await expect(
+        pager.getByText(`Page 1 of 2 · ${total} total`),
+      ).toBeVisible();
+      await expect(warrantyRow).toHaveCount(0);
+
+      // 第 2 页：URL 带 ?page=2，剩下的行（含质保行）都在。
+      await pager.getByRole("link", { name: "Next" }).click();
+      await expect(page).toHaveURL(/\/operator\/disputes\?page=2$/);
+      await expect(page.locator("tbody tr")).toHaveCount(total - 50);
+      await expect(warrantyRow).toHaveCount(1);
+      await expect(
+        warrantyRow.getByRole("cell", { name: "Warranty", exact: true }),
+      ).toBeVisible();
+      // 质保行状态列与来源列都是「—」（#2027 / #1351）。
+      await expect(
+        warrantyRow.getByRole("cell", { name: "—" }),
+      ).toHaveCount(2);
+
+      // 越界 ?page=99 压回最后一页；非法 ?page=abc 压回第 1 页。
+      await page.goto("/operator/disputes?page=99");
+      await expect(
+        pager.getByText(`Page 2 of 2 · ${total} total`),
+      ).toBeVisible();
+      await expect(page.locator("tbody tr")).toHaveCount(total - 50);
+      await page.goto("/operator/disputes?page=abc");
+      await expect(
+        pager.getByText(`Page 1 of 2 · ${total} total`),
+      ).toBeVisible();
+      await expect(page.locator("tbody tr")).toHaveCount(50);
+    } finally {
+      await context.close();
+      // 队列还原成基线：Acceptance filler 转成已验收（acceptedAt 有值即
+      // 结案），质保 Dispute 写 resolved_at。断言中途失败也清理。
+      for (const assignment of fillerAssignments) {
+        await rawRepo.transitionAssignment(
+          { ...assignment, status: "accepted", acceptedAt: new Date() },
+          preconditionOf("disputed", assignment),
+        );
+      }
+      if (warrantyClaimId !== "") {
+        await pool.query(
+          "update warranty_disputes set resolved_at = now() where claim_id = $1",
+          [warrantyClaimId],
+        );
+      }
+    }
   });
 
   // #2522（票面 Browser check）：Worker 头像就是核验通过的那张自拍。e2e
@@ -26486,8 +26762,15 @@ test.describe.serial("主链路", () => {
     await rejectOnce("requester-1", assignment.id);
     await submitEvidence(disputeWorker.id, assignment.id);
     await rejectOnce("requester-1", assignment.id);
+    // #3667（#3645 拆 1/2，请求级 Browser check 的沉淀）：先由 operator-2
+    // 提交一次 40% 拆分裁决，页面打开时还没有驳回，证据页 loader 下发的
+    // verdictRejections 是空数组；operator-1（finance）驳回后 operator-2
+    // 改交全额付 Worker，reload 后 loader 下发恰好一条驳回记录（驳回人、
+    // 提交人按显示名，被驳回裁决的种类与比例）。页面本身不展示（下一张
+    // 子票接入口）。门面驳回不写审计，不影响后面审计页的断言。
     await submitMoneyVerdict("operator-2", assignment.id, {
-      kind: "payWorker",
+      kind: "split",
+      workerBps: 4000,
     });
 
     await login(page, "+64210000004", `/operator/disputes/${assignment.id}`);
@@ -26499,6 +26782,42 @@ test.describe.serial("主链路", () => {
     await expect(
       rulingCard.getByText("Pending finance confirmation"),
     ).toBeVisible();
+    const evidenceLoaderData = () =>
+      page.evaluate(
+        () =>
+          (
+            window as unknown as {
+              __reactRouterDataRouter?: {
+                state: { loaderData: Record<string, unknown> };
+              };
+            }
+          ).__reactRouterDataRouter?.state.loaderData[
+            "routes/operator.disputes.$assignmentId"
+          ] as { verdictRejections?: unknown } | undefined,
+      );
+    // __reactRouterDataRouter 水合后才挂上：上面等到的文字 SSR 就有。
+    await waitForHydration(page);
+    expect((await evidenceLoaderData())?.verdictRejections).toEqual([]);
+
+    await rejectMoneyVerdict("operator-1", assignment.id);
+    await submitMoneyVerdict("operator-2", assignment.id, {
+      kind: "payWorker",
+    });
+    await page.reload();
+    await expect(
+      rulingCard.locator("dd").filter({ hasText: "Pay worker in full" }),
+    ).toHaveCount(1);
+    await waitForHydration(page);
+    expect((await evidenceLoaderData())?.verdictRejections).toEqual([
+      {
+        rejectedByName: "Operator 1",
+        rejectedAt: expect.any(String),
+        verdictKind: "split",
+        workerBps: 4000,
+        submittedByName: "Operator 2",
+        submittedAt: expect.any(String),
+      },
+    ]);
 
     const confirmTrigger = rulingCard.getByRole("button", {
       name: "Confirm ruling",
@@ -28044,6 +28363,105 @@ test.describe.serial("主链路", () => {
       const badge = page
         .getByRole("heading", { level: 1 })
         .locator("span.rounded-full");
+      await expect(badge).toHaveCount(1);
+      await expect(badge).toHaveText("In dispute");
+      await expect(badge).not.toHaveClass(/\bbg-muted\b/);
+    } finally {
+      await ongoing.context.close();
+    }
+  });
+
+  // #3653（票面 Browser check 的沉淀，#3641 拆 3）：Worker My assignments
+  // 列表与详情页同口径——财务确认结案的单（#1295）归已完成分组、行徽章
+  // Resolved（zh-CN「已结案」、neutral 灰）；只提交未确认的（#1609）仍在
+  // 进行中分组、徽章 In dispute。复用 #2163 的两张单（不另造资金裁决，
+  // 理由同 #3651）。列表是卡片不是表格：按分组小节（h2 标题）+ 卡片链接
+  // href 定位，先断言卡片唯一，再断言行里徽章。放 #2150 之后：两个账号
+  // 都在上面登录过，这里用 loginSoon 兜 60 秒发码限频的重试。单跑（-g
+  // 过滤）时本用例不适用。
+  test("Worker My assignments 列表：Dispute 结案的单归已完成分组、行徽章 Resolved / 已结案，未确认的仍在进行中显示 In dispute（#3653）", async ({
+    browser,
+  }) => {
+    expect(financeConfirmedJobId).not.toBe("");
+    expect(selfSubmittedRulingJobId).not.toBe("");
+    const assignmentOf = async (id: string) => {
+      const rows = await pool.query<{ id: string }>(
+        `select id from assignments where job_id = $1`,
+        [id],
+      );
+      expect(rows.rows).toHaveLength(1);
+      return rows.rows[0].id;
+    };
+    const resolvedAssignmentId = await assignmentOf(financeConfirmedJobId);
+    const ongoingAssignmentId = await assignmentOf(selfSubmittedRulingJobId);
+
+    const openAs = async (phone: string) => {
+      const context = await browser.newContext({
+        baseURL: process.env.E2E_BASE_URL,
+      });
+      const page = await context.newPage();
+      await loginSoon(page, phone, "/worker/assignments");
+      return { context, page };
+    };
+    // 分组小节按 h2 标题定位（en 固定 In progress / Completed；小节始终
+    // 渲染，没有记录时空状态兜底）。Worker 外壳没有 <main> 地标（只有
+    // Requester / Operator 外壳有），不能用 getByRole("main") 限定。
+    const sectionOf = (page: Page, heading: string) =>
+      page.locator("section").filter({
+        has: page.getByRole("heading", {
+          level: 2,
+          name: heading,
+          exact: true,
+        }),
+      });
+    const cardOf = (section: Locator, assignmentId: string) =>
+      section.locator(`a[href="/worker/assignments/${assignmentId}"]`);
+
+    // 结案单：卡片只在已完成分组，徽章恰好一个、Resolved、neutral 灰。
+    const resolved = await openAs("+64210000094");
+    try {
+      const page = resolved.page;
+      const resolvedCard = cardOf(
+        sectionOf(page, "Completed"),
+        resolvedAssignmentId,
+      );
+      await expect(resolvedCard).toHaveCount(1);
+      await expect(
+        cardOf(sectionOf(page, "In progress"), resolvedAssignmentId),
+      ).toHaveCount(0);
+      const badge = resolvedCard.locator("span.rounded-full");
+      await expect(badge).toHaveCount(1);
+      await expect(badge).toHaveText("Resolved");
+      await expect(badge).toHaveClass(/\bbg-muted\b/);
+
+      // 中文：同一行徽章为「已结案」（分组小节标题变「已完成」）。
+      await switchLang(page, "zh-CN", "/worker/assignments");
+      try {
+        const zhCard = cardOf(sectionOf(page, "已完成"), resolvedAssignmentId);
+        await expect(zhCard).toHaveCount(1);
+        const zhBadge = zhCard.locator("span.rounded-full");
+        await expect(zhBadge).toHaveCount(1);
+        await expect(zhBadge).toHaveText("已结案");
+      } finally {
+        await switchLang(page, "en", "/worker/assignments");
+      }
+    } finally {
+      await resolved.context.close();
+    }
+
+    // 未确认单：卡片只在进行中分组，徽章 In dispute。
+    const ongoing = await openAs("+64210000165");
+    try {
+      const page = ongoing.page;
+      const ongoingCard = cardOf(
+        sectionOf(page, "In progress"),
+        ongoingAssignmentId,
+      );
+      await expect(ongoingCard).toHaveCount(1);
+      await expect(
+        cardOf(sectionOf(page, "Completed"), ongoingAssignmentId),
+      ).toHaveCount(0);
+      const badge = ongoingCard.locator("span.rounded-full");
       await expect(badge).toHaveCount(1);
       await expect(badge).toHaveText("In dispute");
       await expect(badge).not.toHaveClass(/\bbg-muted\b/);

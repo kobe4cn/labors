@@ -8,21 +8,48 @@ import { DrizzleQueryError } from "drizzle-orm";
  * 直接打 error / error.message / error.stack 会把查询参数（手机号等
  * 个人信息）带进日志（.sandcastle/PROJECT.md 隐私红线）。所以对
  * DrizzleQueryError 只输出 SQL 模板（占位符形式）加脱敏后的 cause
- * （见 formatCause）；pg 的 DatabaseError.detail 可能是
- * `Key (phone)=(+64…)`，不能打整个对象。其他错误也截掉 `\nparams:`
- * 及之后的内容兜底（比如 drizzle 包了一层没被 instanceof 认出的场景）。
- *
- * 只减少日志里的个人信息，不新增任何输出。
+ * （见 formatCause），再附最多 15 行调用栈帧（见 drizzleStackFrames，
+ * #3621）——只有栈帧、不带带参数的 message；pg 的 DatabaseError.detail
+ * 可能是 `Key (phone)=(+64…)`，不能打整个对象。其他错误也截掉
+ * `\nparams:` 及之后的内容兜底（比如 drizzle 包了一层没被 instanceof
+ * 认出的场景）。
  */
 export function formatErrorForLog(error: unknown): string {
   if (error instanceof DrizzleQueryError) {
-    return `[db] 查询失败：${error.query}（${formatCause(error.cause)}）`;
+    return cutParams(
+      `[db] 查询失败：${error.query}（${formatCause(error.cause)}）${drizzleStackFrames(error)}`,
+    );
   }
   if (!(error instanceof Error)) {
     // 整只 String() 不可控（对象可能带自定义 toString），只报类型。
     return `非 Error 值（${typeof error}）`;
   }
   return cutParams(`${error.name}: ${error.message}\n${error.stack ?? ""}`);
+}
+
+/**
+ * DrizzleQueryError 的栈帧（#3621）：stack 头部是 `${name}: ${message}`
+ * （跨多行，message 自带 `Failed query: <sql>\nparams: <params>`），
+ * 先确认 stack 以这段开头再整段截掉——参数是用户自由文本，可以伪造
+ * `\n    at …` 行，只按行首过滤会把参数漏进日志；头部对不上（stack
+ * 被改写等）就不附任何帧，宁缺勿泄。剩下只留以空白 + `at ` 开头的
+ * 栈帧行、最多 15 行，给日志带上调用方位置而不带参数值。
+ */
+function drizzleStackFrames(error: DrizzleQueryError): string {
+  const { stack } = error;
+  if (stack === undefined) {
+    return "";
+  }
+  const header = `${error.name}: ${error.message}`;
+  if (!stack.startsWith(header)) {
+    return "";
+  }
+  const frames = stack
+    .slice(header.length)
+    .split("\n")
+    .filter((line) => /^\s+at /.test(line))
+    .slice(0, 15);
+  return frames.length === 0 ? "" : `\n${frames.join("\n")}`;
 }
 
 /** PG SQLSTATE：5 位大写字母 / 数字（22P02、23505…）；ECONNREFUSED 这类 Node 系统错误码不匹配。 */

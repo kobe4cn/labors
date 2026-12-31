@@ -16816,8 +16816,9 @@ describePg("PostgresDisputeStore（#423）", () => {
     store,
     // confirmWithEntries 写下的账：用共享同一 pool 的仓库读。
     ledger: () => new PostgresRepository(pool).listLedgerEntries(),
-    // 驳回留痕只存不显示（#433 决定，port 上没有读）：契约用例直接 SQL
-    // 读表，可空列 NULL 读回时不带该键（对齐 recordFromRow）。
+    // 驳回留痕只存不显示（#433 决定过；#3667 起 port 上有按单读，这个
+    // 全量读法只给契约用例核对写入内容）：契约用例直接 SQL 读表，可空
+    // 列 NULL 读回时不带该键（对齐 recordFromRow）。
     verdictRejections: async (): Promise<DisputeVerdictRejection[]> => {
       const { rows } = await pool.query<{
         assignment_id: string;
@@ -16921,6 +16922,56 @@ describePg("PostgresDisputeStore（#423）", () => {
       await expect(
         store.listPendingAcceptancePage({ limit: -1, offset: 0 }),
       ).rejects.toThrow(RangeError);
+      expect(query).toHaveBeenCalledTimes(0);
+    } finally {
+      query.mockRestore();
+    }
+  });
+
+  // #3667 / #1101：契约锁两边行为一致，这里锁查库次数——一条按
+  // (assignment_id, seq) 索引的查询拿全部，不随留痕数或全平台 Dispute
+  // 数增长；非法 id 不发 SQL。
+  it("verdictRejectionsFor 查库次数固定：有留痕 1 次、非法 id 0 次（#3667）", async () => {
+    // 局部常量（写法同下面 Bad-faith 用例的 REVOKED_AT，2026-12-11 NZDT）。
+    const rejectedAt = new Date("2026-12-11T10:00:00.000Z");
+    const resubmittedAt = new Date("2026-12-11T11:00:00.000Z");
+    await seedContractAssignments();
+    await pool.query(
+      `INSERT INTO dispute_verdict_rejections
+         (assignment_id, verdict_kind, worker_bps, submitted_by, submitted_at, rejected_by, rejected_at)
+       VALUES
+         ('assignment-1', 'payWorker', NULL, 'operator-1', $1, 'operator-finance', $2),
+         ('assignment-1', 'split', 5000, 'operator-2', $3, 'operator-finance', $2),
+         ('assignment-2', 'payWorker', NULL, 'operator-1', $1, 'operator-finance', $2)`,
+      [DISPUTE_NOW, rejectedAt, resubmittedAt],
+    );
+
+    const query = vi.spyOn(pool, "query");
+    try {
+      // 本单两条按 seq 升序；可空列 NULL 读回不带 workerBps 键
+      expect(await store.verdictRejectionsFor("assignment-1")).toEqual([
+        {
+          assignmentId: "assignment-1",
+          verdictKind: "payWorker",
+          submittedBy: "operator-1",
+          submittedAt: DISPUTE_NOW,
+          rejectedBy: "operator-finance",
+          rejectedAt: rejectedAt,
+        },
+        {
+          assignmentId: "assignment-1",
+          verdictKind: "split",
+          workerBps: 5000,
+          submittedBy: "operator-2",
+          submittedAt: resubmittedAt,
+          rejectedBy: "operator-finance",
+          rejectedAt: rejectedAt,
+        },
+      ]);
+      expect(query).toHaveBeenCalledTimes(1);
+      query.mockClear();
+
+      expect(await store.verdictRejectionsFor("a\0b")).toEqual([]);
       expect(query).toHaveBeenCalledTimes(0);
     } finally {
       query.mockRestore();
@@ -23224,7 +23275,9 @@ describePg("loadBonusCandidates（#2818 Bonus 候选名单，PG）", () => {
 
     // 查库次数固定（验收标准 3）：窄读各一次；Assignment 共 2 次（名单
     // 加载走按月的窄查询 1 次——#3545 不再整表读——+ 批量 Reliability
-    // 内部改走的按工人批量读 1 次，#3544，不按人数重读）。整表读
+    // 内部改走的按工人批量读 1 次，#3544，不按人数重读）。getJobsByIds
+    // 共 2 次：候选范围的 Job 1 次（#3620）+ 批量 Reliability 里放弃
+    // 分档要的 Job 整批 1 次（#3621，次数与放弃记录条数无关）。整表读
     //（listAssignments / listJobs / listLedgerEntries / disputesListAll）
     // 留在计数里、断言 0 次（#3545、#3620 去掉）。
     expect(calls).toEqual({
@@ -23233,7 +23286,7 @@ describePg("loadBonusCandidates（#2818 Bonus 候选名单，PG）", () => {
       listAssignmentsForWorkers: 1,
       listJobs: 0,
       listLedgerEntries: 0,
-      getJobsByIds: 1,
+      getJobsByIds: 2,
       listLedgerEntriesForJobs: 1,
       listLedgerEntriesForAccounts: 1,
       listWorkersWithBan: 1,

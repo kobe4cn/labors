@@ -2665,6 +2665,64 @@ export function warrantyClaimStoreContract(
       ]);
     });
 
+    // ---- listOpenDisputesPage（#3627，运营 Dispute 列表服务端分页）----
+
+    it("listOpenDisputesPage：按写入顺序切页、跨页不重不漏，total 是全部未结案数，已结案的不计入", async () => {
+      const open1 = await refusedClaim("assignment-1");
+      const open2 = await refusedClaim("assignment-2");
+      const open3 = await refusedClaim("assignment-3");
+      const d1 = await store.insertDispute(newDispute(open1));
+      const d2 = await store.insertDispute(newDispute(open2));
+      const d3 = await store.insertDispute(newDispute(open3));
+      const resolvedClaim = await refusedClaim("assignment-4");
+      await store.insertDispute({
+        ...newDispute(resolvedClaim),
+        resolvedAt: DISPUTE_RESOLVED_AT,
+      });
+
+      const first = await store.listOpenDisputesPage({ limit: 2, offset: 0 });
+      expect(first.disputes.map((d) => d.id)).toEqual([d1.id, d2.id]);
+      expect(first.total).toBe(3);
+      const second = await store.listOpenDisputesPage({ limit: 2, offset: 2 });
+      expect(second.disputes.map((d) => d.id)).toEqual([d3.id]);
+      expect(second.total).toBe(3);
+    });
+
+    it("listOpenDisputesPage：越界空页行数为空，total 不变", async () => {
+      const claim = await refusedClaim("assignment-1");
+      await store.insertDispute(newDispute(claim));
+
+      const beyond = await store.listOpenDisputesPage({ limit: 2, offset: 5 });
+      expect(beyond.disputes).toEqual([]);
+      expect(beyond.total).toBe(1);
+    });
+
+    it("listOpenDisputesPage：limit = 0 只回 total 不取行", async () => {
+      const claim = await refusedClaim("assignment-1");
+      await store.insertDispute(newDispute(claim));
+
+      const totalOnly = await store.listOpenDisputesPage({
+        limit: 0,
+        offset: 0,
+      });
+      expect(totalOnly.disputes).toEqual([]);
+      expect(totalOnly.total).toBe(1);
+    });
+
+    // 非法参数在碰存储之前挡下：空库上调用也抛 RangeError（去掉校验
+    // 就变红——没有校验时会静默返回空页）。
+    it.each([
+      ["limit 是负数", { limit: -1, offset: 0 }],
+      ["limit 超过上限", { limit: 201, offset: 0 }],
+      ["limit 是小数", { limit: 1.5, offset: 0 }],
+      ["offset 是负数", { limit: 1, offset: -1 }],
+      ["offset 是小数", { limit: 1, offset: 0.5 }],
+    ])("listOpenDisputesPage：%s 抛 RangeError，不碰存储", async (_label, params) => {
+      await expect(
+        store.listOpenDisputesPage(params),
+      ).rejects.toBeInstanceOf(RangeError);
+    });
+
     it("assignRepair：Claim 有未结案的 Dispute 返回 undefined，状态、返修单与账本都不动（验收标准 3，#432 决定 4）", async () => {
       const cap: GuaranteeCap = { jobId: "job-assignment-1", limit: 10_000 };
       const target = await refusedClaim("assignment-1");
