@@ -109,7 +109,8 @@ test.describe.serial("错误页", () => {
   // CSRF 检查先以 400 拒绝（先于 action 执行，拒绝本身有效、无副作用）。
   // 这是预期行为，不要求改成 403；POST 的目标必须是「有组件的路由」——
   // resource 路由（如 /lang，无组件无 ErrorBoundary）走 handleResourceRequest、
-  // 不经过框架检查，由各自 action 里的 rejectCrossSitePost 回 403 守住。
+  // 不经过框架检查，由各自 action 里的 rejectCrossSitePost 守住：跨站
+  // Origin 回空体 400，Referer 或无来源头仍 403（#3638）。
   // 框架检查只比 Origin 头，所以请求必须真的带跨站 Origin（真实浏览器的
   // 跨站表单 POST 一定带）。page.request 不是浏览器、带不上 Origin；浏览器
   // 内 fetch 又禁改 Origin——因此用 Node 的 fetch 直发（测试进程没有禁头
@@ -132,7 +133,8 @@ test.describe.serial("错误页", () => {
 
     expect(response.status).toBe(400);
     // 响应体固定是框架的 "Bad Request"：证明拒绝发生在框架层（app 层的
-    // rejectCrossSitePost 回的是空体 403，到不了这行就说明分层变了）。
+    // rejectCrossSitePost 回的是空体 400/403，靠响应体是不是空串区分是哪
+    // 一层拦下；到不了这行就说明分层变了）。
     expect(await response.text()).toBe("Bad Request");
   });
 });

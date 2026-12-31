@@ -62,12 +62,14 @@ export function parseLookupQuery(v: unknown): string | undefined {
 
 export async function action({ request }: Route.ActionArgs) {
   // 跨站 POST 不能拿用户会话去查地址：先挡来源（资源路由没有 default，
-  // return 裸 403 即可，写法同 app/routes/logout.tsx）。再挡角色，之后才
+  // return 裸响应即可，写法同 app/routes/logout.tsx）：跨站 Origin /
+  // Origin: null 回空体 400（与 React Router 对 UI 路由 action 的 CSRF
+  // 检查一致，#3632），外站 Referer 或无来源头仍 403。再挡角色，之后才
   // 组装 AddressLookup——凭据缺任何一个时 getServerAddressLookup 抛错走 500，
   // 不吞成 unavailable：缺 key 是配置错误，不该静默关掉补全（#938 验收
   // 后续项）。缺 key 的进程在启动挂点就已经起不来（#1360），走到这里的
   // 只有不经启动挂点的调用方。
-  const forbidden = rejectCrossSitePost(request);
+  const forbidden = rejectCrossSitePost(request, { crossOriginStatus: 400 });
   if (forbidden) {
     return forbidden;
   }
@@ -162,7 +164,7 @@ export async function action({ request }: Route.ActionArgs) {
 // Error）或上游网关 5xx（抛 status≥500 的 Response）时，整页会跳 root 的
 // 500 错误页、表单全部丢失。clientAction 把这三种都转成 unavailable
 //（与服务端降级同形）：无候选、可手填。服务端的正常结果原样返回——400
-// invalid、403（return / throw 的裸 Response）、409（命令层 throw 的
+// invalid、400/403（return / throw 的裸 Response）、409（命令层 throw 的
 // data）都不是网络问题，行为不变。
 export async function clientAction({ serverAction }: Route.ClientActionArgs) {
   try {
@@ -182,7 +184,7 @@ export async function clientAction({ serverAction }: Route.ClientActionArgs) {
     // status / statusText / internal / data 字段，但既不继承 Error 也不
     // 继承 Response，上面的 instanceof 分支都接不住——网关把 503 的 HTML
     // 页当响应体回来就是这条路，得用 isRouteErrorResponse 判。5xx 同样按
-    // 上游不可用降级；4xx（如服务端 403 的裸页）不是网络问题，原样抛。
+    // 上游不可用降级；4xx（如服务端 400/403 的裸页）不是网络问题，原样抛。
     if (isRouteErrorResponse(error)) {
       if (error.status >= 500) {
         return unavailable();

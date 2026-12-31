@@ -1382,6 +1382,29 @@ test.describe.serial("主链路", () => {
     ]);
   });
 
+  // #3638：地址查询资源路由的跨站拒绝码与 /lang、/logout（#3637）一致：
+  // 带 requester-1 会话、外站 Origin / Origin: null 回空体 400，只带外站
+  // Referer、不带任何来源头仍空体 403；都不调上游（桩的请求记录不变）。
+  test("地址查询资源路由跨站 POST：外站 Origin / Origin: null 400，外站 Referer 与无来源头 403，不调上游（#3638）", async () => {
+    const page = requesterPage!;
+    const requestsBefore = await stubRequests();
+    const cases: Array<[string, Record<string, string>, 400 | 403]> = [
+      ["外站 Origin", { Origin: "https://evil.example" }, 400],
+      ["Origin: null", { Origin: "null" }, 400],
+      ["只带外站 Referer", { Referer: "https://evil.example/page" }, 403],
+      ["不带任何来源头", {}, 403],
+    ];
+    for (const [label, headers, expected] of cases) {
+      const response = await page.request.post("/requester/address-lookup", {
+        form: { intent: "suggest", q: "Queen St" },
+        headers,
+      });
+      expect(response.status(), `${label}：状态码`).toBe(expected);
+      expect(await response.text(), `${label}：空响应体`).toBe("");
+    }
+    expect(await stubRequests()).toEqual(requestsBefore);
+  });
+
   test("发布页：生产构建没有支付网关，显示 Online payments are not available yet", async () => {
     const page = requesterPage!;
     await page.goto("/requester/jobs/new");
@@ -22753,7 +22776,7 @@ test.describe.serial("主链路", () => {
 
   // #2459（资料页城区选择 1/4）：Worker 专用的城区名单资源路由
   // /worker/suburbs（只收 POST，城市不进 URL）。在浏览器里带各角色的会话
-  // 直接 fetch：未登录 401、Requester / general Operator 403、跨站来源 403；
+  // 直接 fetch：未登录 401、Requester / general Operator 403、跨站来源 400；
   // worker-1 按城市拿到 LINZ 城区名（Auckland 含 Manukau City Centre、不含
   // Takanini 的 Conifer Grove），大小写与首尾空格不影响，非法城市空列表，
   // 只回名称、Cache-Control: private, no-store。再在资料页伪造提交不存在
@@ -22787,7 +22810,7 @@ test.describe.serial("主链路", () => {
     );
   }
 
-  test("城区名单接口：未登录 401、Requester 与 Operator 403、跨站 403，Worker 按城市拿 LINZ 城区名；资料页伪造 Manukau + Auckland 仍 notFound（#2459）", async ({
+  test("城区名单接口：未登录 401、Requester 与 Operator 403、跨站 Origin 400 / Referer 与无来源头 403，Worker 按城市拿 LINZ 城区名；资料页伪造 Manukau + Auckland 仍 notFound（#2459）", async ({
     browser,
   }) => {
     const anonymous = await browser.newContext({
@@ -22826,13 +22849,23 @@ test.describe.serial("主链路", () => {
       await login(page, WORKER_PHONE, "/worker/me");
     }
 
-    // 跨站：带 worker-1 会话 cookie、但 Origin 是别的站点 → 403 无 body。
-    const crossSite = await page.request.post(SUBURBS_PATH, {
-      form: { city: "Auckland" },
-      headers: { Origin: "https://evil.example" },
-    });
-    expect(crossSite.status()).toBe(403);
-    expect(await crossSite.text()).not.toContain("Manukau");
+    // 跨站（#3638）：带 worker-1 会话 cookie，外站 Origin / Origin: null →
+    // 空体 400，与 /lang、/logout（#3637）一致；只带外站 Referer、不带任何
+    // 来源头仍空体 403。名单不外泄（空体已覆盖）。
+    const crossSiteCases: Array<[string, Record<string, string>, 400 | 403]> = [
+      ["外站 Origin", { Origin: "https://evil.example" }, 400],
+      ["Origin: null", { Origin: "null" }, 400],
+      ["只带外站 Referer", { Referer: "https://evil.example/page" }, 403],
+      ["不带任何来源头", {}, 403],
+    ];
+    for (const [label, headers, expected] of crossSiteCases) {
+      const crossSite = await page.request.post(SUBURBS_PATH, {
+        form: { city: "Auckland" },
+        headers,
+      });
+      expect(crossSite.status(), `${label}：状态码`).toBe(expected);
+      expect(await crossSite.text(), `${label}：空响应体`).toBe("");
+    }
 
     const results = await postSuburbs(page, [
       "Auckland",
