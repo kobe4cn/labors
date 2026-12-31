@@ -69,6 +69,9 @@ const zhCN: Record<keyof typeof enOperatorJobLedger, string> = {
   // 退款分录附的网关退款状态。
   "operator.jobLedger.refund.refunded": "已退",
   "operator.jobLedger.refund.awaitingDispatch": "待派发",
+  // 已派发到网关、等 Stripe 确认（REF-050）：pending / requires_action
+  // 的钱已发出，不再是「待派发」（还没发过）。
+  "operator.jobLedger.refund.dispatched": "已派发，等待 Stripe",
   "operator.jobLedger.refund.shortfall": "差额",
   "operator.jobLedger.refund.external": "网关外登记",
   // 线下转账登记（#3058）：失败金额经财务登记的线下银行转账退回。
@@ -83,7 +86,22 @@ const zhCN: Record<keyof typeof enOperatorJobLedger, string> = {
     "已退 {refunded} · 线下转账退回 {offline}",
   "operator.jobLedger.refund.partialFailedWithProcessing":
     "已退 {refunded} · 退款失败 {failed} · 待派发 {processing}",
+  // 失败退款的处理中余额已派发到网关（REF-050）：已派发金额单独成段；
+  // 没派发的余额仍是待派发（{processing} = 未派发余额）。
+  "operator.jobLedger.refund.partialFailedWithDispatch":
+    "已退 {refunded} · 退款失败 {failed} · 已派发，等待 Stripe {dispatched}",
+  "operator.jobLedger.refund.partialFailedWithDispatchMixed":
+    "已退 {refunded} · 退款失败 {failed} · 已派发，等待 Stripe {dispatched} · 待派发 {processing}",
   "operator.jobLedger.refund.partial": "已退 {refunded} · 待派发 {processing}",
+  // 带已派发金额的部分退款（REF-050）：已派发态指处理中余额全部已发出；
+  // 混合行（部分已派发、部分未派发）仍是待派发，已派发金额单列
+  // （{processing} = 未派发余额）。
+  "operator.jobLedger.refund.partialDispatched":
+    "已退 {refunded} · 已派发，等待 Stripe {dispatched}",
+  "operator.jobLedger.refund.partialMixedDispatch":
+    "已退 {refunded} · 已派发，等待 Stripe {dispatched} · 待派发 {processing}",
+  "operator.jobLedger.refund.dispatchMixed":
+    "已派发，等待 Stripe {dispatched} · 待派发 {processing}",
   "operator.jobLedger.refund.shortfallDetail":
     "已退 {refunded} · 差额 {notAutoRefunded}",
   // 差额已被网关外退回事件全额抵扣（LEDG-022）：不再显示「差额」。
@@ -109,6 +127,9 @@ const zhCN: Record<keyof typeof enOperatorJobLedger, string> = {
   // 合计里排除、单列展示（#3427）；为 0 时不显示。
   "operator.jobLedger.totals.refundShortfall": "未自动退回",
   "operator.jobLedger.totals.refundProcessing": "待派发",
+  // 已派发到网关、等 Stripe 确认（REF-050）——上面待派发行里已派发的
+  // 那部分，单列展示；为 0 时不显示。
+  "operator.jobLedger.totals.refundDispatched": "已派发等待 Stripe",
   "operator.jobLedger.totals.paidToWorker": "付工人合计",
   // 净额（#3427）：fee / paymentFee 账户的进账减去退回发单方的部分，
   // 全额退回后净额为 0、不显示该行。

@@ -3,7 +3,8 @@
 // - 退款分录（to=REQUESTER 且 from=SECURED/FEE/PAYMENT_FEE，或新格式
 //   Guarantee 赔付 #3037；与退款派发的纳入口径一致，
 //   app/core/refund-dispatch.ts）附网关退款状态：已退 /
-//   待派发 / 差额 / 网关外登记 / 退款失败 / 已线下转账退回。金额直接调
+//   待派发 / 已派发等待网关（REF-050） / 差额 / 网关外登记 / 退款失败 /
+//   已线下转账退回。金额直接调
 //   Requester 退款状态页的 refundLineDisplay（app/requester/refund-status.ts），
 //   本模块只判断状态；差额是终态，不再自动派发。failed / canceled 的网关
 //   退款（原路径或拆分 part，未作废）运营侧单独显示「退款失败」（#2999，
@@ -26,8 +27,9 @@
 // FEE/PAYMENT_FEE，即 Job 价格 + 平台服务费 + 支付手续费三项之和，等于
 // 该单全部成功 PaymentIntent 之和，#3003），退款只计实际退成功的金额
 // （网关已退 + 已登记线下转账；LEDG-005），退款分录总额的其余部分按
-// 状态单列——待派发、差额（终态）、退款失败，已退 + 待派发 + 差额 +
-// 失败 = 退款分录总额；付 Worker=进 PAYABLE；平台服务费、支付手续费
+// 状态单列——待派发（仅未派发）、已派发等待 Stripe（REF-050）、差额
+// （终态）、退款失败，已退 + 待派发 + 已派发 + 差额 + 失败 = 退款分录
+// 总额；付 Worker=进 PAYABLE；平台服务费、支付手续费
 // 按净额算（进账减去退回发单方的部分，全额退回后净额为 0）。方向口径
 // 天然与分录加总一致（验收标准 1）；类型只影响文案，不影响合计。
 // 账户只下发种类（ledgerAccountKind），不带 id：页面和 .data 都不能出现
@@ -94,23 +96,33 @@ export type JobLedgerTypeKey =
   | "warrantyRecovery"
   | "other";
 
-/** 网关退款状态：已退 / 待派发 / 差额 / 网关外登记 / 已线下转账退回 /
- *  退款失败（#2999）。金额互相说明：分录金额 = 已退 + 待派发 + 差额 +
- *  退款失败 + 线下转账退回（差额是终态时待派发为 0；退款失败的金额不
- *  计入已退 / 待派发，未作废时等运营作废后重新派发；已登记线下转账的
- *  #3058，失败金额挪进 offlineTransferCents、视为已退）。 */
+/** 网关退款状态：已退 / 待派发 / 已派发等待网关 / 差额 / 网关外登记 /
+ *  已线下转账退回 / 退款失败（#2999）。金额互相说明：分录金额 = 已退 +
+ *  处理中（待派发 + 已派发）+ 差额 + 退款失败 + 线下转账退回（差额是
+ *  终态时处理中为 0；退款失败的金额不计入已退 / 处理中，未作废时等运营
+ *  作废后重新派发；已登记线下转账的 #3058，失败金额挪进
+ *  offlineTransferCents、视为已退）。 */
 export type JobLedgerRefundStatus = {
   state:
     | "refunded"
     | "awaitingDispatch"
+    | "dispatched"
     | "shortfall"
     | "external"
     | "offlineTransfer"
     | "failed";
   refundedCents: Cents;
+  /** 还没退到账的金额（待派发 + 已派发），含在分录金额、不含在
+   *  refundedCents 里。 */
   processingCents: Cents;
   notAutoRefundedCents: Cents;
   failedCents: Cents;
+  /** 已派发到网关、等网关确认的金额（REF-050）：pending /
+   *  requires_action 的原路径退款与分笔之和，封顶到 processingCents；
+   *  processingCents 里其余部分是还没派发的（含 failed /
+   *  canceled 的失败金额被挪走后的余额）。有网关记录但没有 gatewayStatus
+   *  不算已派发——没派发过就没有网关回音。 */
+  dispatchedCents: Cents;
   /** 已登记线下转账的金额（#3058）：= 登记时该分录 failed / canceled
    *  合计（登记命令口径），失败上下文靠它保留；没有登记为 0。 */
   offlineTransferCents: Cents;
@@ -161,9 +173,9 @@ export interface JobLedgerRow {
 
 /** 底部合计（按资金方向）：平台服务费、支付手续费是收款的分项（已包含
  *  在收款合计里，单列展示，按净额算、为 0 时页面不渲染）；其余口径互
- *  不重叠。退款合计只计实际退成功（#3427），待派发、差额、退款失败是
- *  它的分项（已从退款合计里排除，单列展示）：已退 + 待派发 + 差额 +
- *  失败 = 退款分录总额。 */
+ *  不重叠。退款合计只计实际退成功（#3427），待派发（仅未派发）、已派发
+ *  等待 Stripe、差额、退款失败是它的分项（已从退款合计里排除，单列展
+ *  示）：已退 + 待派发 + 已派发 + 差额 + 失败 = 退款分录总额。 */
 export interface JobLedgerTotals {
   collectedCents: Cents;
   /** 实际退成功的金额：网关已退 + 已登记线下转账（#3058 登记后计入
@@ -176,9 +188,14 @@ export interface JobLedgerTotals {
   /** 未自动退回的差额（终态，#2335）：不会再派发，也不在 refundedCents
    *  里（#3427 单列）。 */
   refundShortfallCents: Cents;
-  /** 还没派发到网关的退款（无网关记录或 pending / requires_action）：
-   *  派发成功后回到 refundedCents（#3427 单列，不再计入已退）。 */
+  /** 还没派发到网关的退款（无网关记录或已派发余额之外的未派发部分）：
+   *  派发后先进 refundDispatchedCents、网关确认成功后回到 refundedCents
+   *  （#3427 单列，不再计入已退）。 */
   refundProcessingCents: Cents;
+  /** 已派发到网关、等网关确认的退款（REF-050）：pending /
+   *  requires_action 的金额，refundProcessingCents 里已派发的那部分，
+   *  单列展示（两行之和 = 处理中余额）。 */
+  refundDispatchedCents: Cents;
   paidToWorkerCents: Cents;
   /** 平台服务费净额：进账减去退回发单方的部分（#3427）；全额退回后为
    *  0，页面不渲染该行。 */
@@ -334,11 +351,12 @@ function refundOfKind(fromKind: LedgerAccountKind): JobLedgerRefundOf | null {
  *  不沿用发单方的「处理中」口径——运营要看到「作废后重新派发」的动作
  *  信号）；拆分路径（有 Top-up 的单，#2042）的已退只算已结分笔
  *  （isSettledRefundPart，与发单方详情页同一口径，#3498），pending /
- *  requires_action 的分笔金额进待派发；没有
- *  待派发 → 已退；否则待派发。优先级：网关外登记 > 差额 > 已线下转账
- *  退回 > 退款失败 > 待派发 > 已退（前两者已是终态说明，盖过失败）。
- *  导出给事件记录复用（#3327）：取消行的退款状态与资金流水同一函数、
- *  同一口径。 */
+ *  requires_action 的分笔金额进已派发等待网关（REF-050）；处理中余额
+ *  全部已派发 → 已派发，没有处理中 → 已退；否则待派发（部分已派发的
+ *  混合行仍为待派发，dispatchedCents 单列已派发金额）。优先级：网关外
+ *  登记 > 差额 > 已线下转账退回 > 退款失败 > 已派发/待派发 > 已退
+ *  （前两者已是终态说明，盖过失败）。导出给事件记录复用（#3327）：取消
+ *  行的退款状态与资金流水同一函数、同一口径。 */
 export function refundStatusFor(
   entry: LedgerEntry,
   outcomes: JobLedgerOutcomes,
@@ -402,11 +420,31 @@ export function refundStatusFor(
   );
   const offlineTransferCents = transfer !== undefined ? rawFailedCents : 0;
   const failedCents = transfer !== undefined ? 0 : rawFailedCents;
+  // 已派发到网关、等网关确认的金额（REF-050）：pending /
+  // requires_action 的原路径退款与分笔之和。failed / canceled 的不算
+  // （钱没退成，作废重派前不算已派发），有记录但还没有网关事件行
+  // （gatewayStatus 不带）的也不算——没到过网关就不存在「已派发」。
+  // 封顶到处理中余额（挪走失败金额之后），行金额保持
+  // 已退 + 处理中 + 失败 = 分录金额。
+  const gatewayDispatched = (status: GatewayRefundStatus | undefined) =>
+    status === "pending" || status === "requires_action";
+  const dispatchedRaw =
+    (refund !== undefined && gatewayDispatched(refund.gatewayStatus)
+      ? refund.amount
+      : 0) +
+    parts
+      .filter((p) => gatewayDispatched(p.gatewayStatus))
+      .reduce((sum, p) => sum + p.amount, 0);
+  const dispatchedCents = Math.min(
+    dispatchedRaw,
+    display.processingCents - rawFailedCents,
+  );
   const amounts = {
     ...display,
     processingCents: display.processingCents - rawFailedCents,
     failedCents,
     offlineTransferCents,
+    dispatchedCents,
   };
   const references = [
     ...(refund === undefined ? [] : [refund.reference]),
@@ -424,10 +462,16 @@ export function refundStatusFor(
   if (failedCents > 0) {
     return { state: "failed", ...amounts };
   }
-  return {
-    state: amounts.processingCents === 0 ? "refunded" : "awaitingDispatch",
-    ...amounts,
-  };
+  let state: JobLedgerRefundStatus["state"];
+  if (amounts.processingCents === 0) {
+    state = "refunded";
+  } else if (amounts.dispatchedCents === amounts.processingCents) {
+    // 处理中余额全部已派发：已派发等待网关（REF-050），不是待派发。
+    state = "dispatched";
+  } else {
+    state = "awaitingDispatch";
+  }
+  return { state, ...amounts };
 }
 
 /**
@@ -525,6 +569,7 @@ export function jobLedgerRows(
     refundFailedCents: 0,
     refundShortfallCents: 0,
     refundProcessingCents: 0,
+    refundDispatchedCents: 0,
     paidToWorkerCents: 0,
     serviceFeeCents: 0,
     paymentFeeCents: 0,
@@ -547,8 +592,9 @@ export function jobLedgerRows(
       }
       // 退款合计（#3427、LEDG-005）：与行状态同一份 refundStatusFor，
       // 只计实际退成功（已退 + 已登记线下转账，#3058 登记后金额在这里）；
-      // 待派发、差额（终态）、退款失败各自单列，四段之和 = 退款分录
-      // 总额（字段金额互相说明，见 JobLedgerRefundStatus 的注释）。
+      // 待派发（仅未派发）、已派发等待 Stripe、差额（终态）、退款失败
+      // 各自单列，五段之和 = 退款分录总额（字段金额互相说明，见
+      // JobLedgerRefundStatus 的注释）。
       const refund = refundStatusFor(entry, outcomes, externalRefundIds);
       const typeKey = jobLedgerTypeKey(entry.memo);
       // 退的是哪一项按来源账户算；净额扣减照旧看来源，但类型列备注
@@ -561,7 +607,12 @@ export function jobLedgerRows(
           refund.refundedCents + refund.offlineTransferCents;
         totals.refundFailedCents += refund.failedCents;
         totals.refundShortfallCents += refund.notAutoRefundedCents;
-        totals.refundProcessingCents += refund.processingCents;
+        // 处理中拆两段合计（REF-050 拍板口径）：待派发只计未派发余额，
+        // 已派发等待 Stripe 单列；行上的 processingCents 保持含已派发
+        // 部分（事件时间线只累加 processingCents，不受影响）。
+        totals.refundProcessingCents +=
+          refund.processingCents - refund.dispatchedCents;
+        totals.refundDispatchedCents += refund.dispatchedCents;
         // 服务费 / 手续费按净额（#3427）：退款从 fee / paymentFee 账户
         // 流回发单方时等额扣减，全额退回后净额为 0。
         if (refundSource === "serviceFee") {

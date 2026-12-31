@@ -81,6 +81,7 @@ const ZERO_TOTALS: JobLedgerTotals = {
   refundFailedCents: 0,
   refundShortfallCents: 0,
   refundProcessingCents: 0,
+  refundDispatchedCents: 0,
   paidToWorkerCents: 0,
   serviceFeeCents: 0,
   paymentFeeCents: 0,
@@ -129,6 +130,7 @@ describe("/operator/jobs/:jobId/ledger 渲染：退款失败（#2999）", () => 
     notAutoRefundedCents: 0,
     failedCents: 12000,
     offlineTransferCents: 0,
+    dispatchedCents: 0,
   };
   const mixedFailed: JobLedgerRefundStatus = {
     state: "failed",
@@ -137,6 +139,7 @@ describe("/operator/jobs/:jobId/ledger 渲染：退款失败（#2999）", () => 
     notAutoRefundedCents: 0,
     failedCents: 5000,
     offlineTransferCents: 0,
+    dispatchedCents: 0,
   };
 
   it("zh-CN 纯失败：状态单元格是 退款失败，不含 待派发 / 已退", () => {
@@ -199,6 +202,7 @@ describe("/operator/jobs/:jobId/ledger 渲染：退款失败（#2999）", () => 
     notAutoRefundedCents: 0,
     failedCents: 3000,
     offlineTransferCents: 0,
+    dispatchedCents: 0,
   };
 
   it("zh-CN 一成一败一待派发：已退 · 退款失败 · 待派发 三段齐全", () => {
@@ -223,6 +227,192 @@ describe("/operator/jobs/:jobId/ledger 渲染：退款失败（#2999）", () => 
     expect(cell).toContain(
       "NZ$40.00 refunded · NZ$30.00 refund failed · NZ$50.00 awaiting dispatch",
     );
+  });
+});
+
+describe("/operator/jobs/:jobId/ledger 渲染：已派发等待 Stripe（REF-050）", () => {
+  // 已派发到网关、等网关确认（pending / requires_action）：不再是
+  // 「待派发 / Awaiting dispatch」。
+  const dispatchedRefund: JobLedgerRefundStatus = {
+    state: "dispatched",
+    refundedCents: 0,
+    processingCents: 5000,
+    notAutoRefundedCents: 0,
+    failedCents: 0,
+    offlineTransferCents: 0,
+    dispatchedCents: 5000,
+  };
+  // 拆分路径一成一 pending（#3498、REF-050）：已退部分照旧给，处理中
+  // 余额全部已派发，用新文案。
+  const partialDispatchedRefund: JobLedgerRefundStatus = {
+    state: "dispatched",
+    refundedCents: 7000,
+    processingCents: 5000,
+    notAutoRefundedCents: 0,
+    failedCents: 0,
+    offlineTransferCents: 0,
+    dispatchedCents: 5000,
+  };
+
+  it("zh-CN 纯已派发：状态单元格是 已派发，等待 Stripe，不含 待派发", () => {
+    const html = renderPage("zh-CN", {
+      rows: failedRefundRows(dispatchedRefund, "dr-1"),
+      totals: ZERO_TOTALS,
+    });
+
+    // 单元格存在且唯一：整页只有这一处「已派发，等待 Stripe」，且在
+    // 状态列里（合计传 0，避免合计标签撞词）。
+    const texts = html.match(/已派发，等待 Stripe/g) ?? [];
+    expect(texts).toHaveLength(1);
+    const cell = statusCellOf(html, "2027-01-02 10:00");
+    expect(cell).toContain("已派发，等待 Stripe");
+    expect(cell).not.toContain("待派发");
+  });
+
+  it("en 部分已派发（一成一 pending）：已退 · 已派发等待 Stripe 两段，不含 Awaiting dispatch", () => {
+    const html = renderPage("en", {
+      rows: failedRefundRows(partialDispatchedRefund, "dr-2"),
+      totals: ZERO_TOTALS,
+    });
+
+    // 单元格存在且唯一：整页只有这一处 "dispatched, awaiting Stripe"，
+    // 且在状态列里（合计传 0）。
+    expect(html.match(/dispatched, awaiting Stripe/g) ?? []).toHaveLength(1);
+    const cell = statusCellOf(html, "2027-01-02 10:00");
+    expect(cell).toContain("NZ$70.00 refunded");
+    expect(cell).toContain("NZ$50.00 dispatched, awaiting Stripe");
+    // 不区分大小写：partial 模板里是小写的 "awaiting dispatch"。
+    expect(cell).not.toMatch(/awaiting dispatch/i);
+  });
+
+  // failed 优先于 pending（REF-050 Watch out）：failed 行里的处理中余额
+  // 可能是已派发的钱，要和未派发余额分开显示。
+  const failedAllDispatched: JobLedgerRefundStatus = {
+    state: "failed",
+    refundedCents: 7000,
+    processingCents: 2000,
+    notAutoRefundedCents: 0,
+    failedCents: 3000,
+    offlineTransferCents: 0,
+    dispatchedCents: 2000,
+  };
+  const failedPartlyDispatched: JobLedgerRefundStatus = {
+    ...failedAllDispatched,
+    dispatchedCents: 1000,
+  };
+  // 混合行（部分已派发、部分未派发）仍是 awaitingDispatch，已派发金额单列。
+  const mixedWithRefunded: JobLedgerRefundStatus = {
+    state: "awaitingDispatch",
+    refundedCents: 7000,
+    processingCents: 5000,
+    notAutoRefundedCents: 0,
+    failedCents: 0,
+    offlineTransferCents: 0,
+    dispatchedCents: 2000,
+  };
+  const mixedNoRefunded: JobLedgerRefundStatus = {
+    ...mixedWithRefunded,
+    refundedCents: 0,
+  };
+
+  it("zh-CN 一成一败、处理中余额全部已派发：已退 · 退款失败 · 已派发，等待 Stripe，不含 待派发", () => {
+    const html = renderPage("zh-CN", {
+      rows: failedRefundRows(failedAllDispatched, "dr-3"),
+      totals: ZERO_TOTALS,
+    });
+
+    expect(html.match(/已派发，等待 Stripe/g) ?? []).toHaveLength(1);
+    const cell = statusCellOf(html, "2027-01-02 10:00");
+    expect(cell).toContain(
+      "已退 NZ$70.00 · 退款失败 NZ$30.00 · 已派发，等待 Stripe NZ$20.00",
+    );
+    expect(cell).not.toContain("待派发");
+  });
+
+  it("en 一成一败、处理中余额全部已派发：refunded · refund failed · dispatched, awaiting Stripe，不含 awaiting dispatch", () => {
+    const html = renderPage("en", {
+      rows: failedRefundRows(failedAllDispatched, "dr-4"),
+      totals: ZERO_TOTALS,
+    });
+
+    expect(html.match(/dispatched, awaiting Stripe/g) ?? []).toHaveLength(1);
+    const cell = statusCellOf(html, "2027-01-02 10:00");
+    expect(cell).toContain(
+      "NZ$70.00 refunded · NZ$30.00 refund failed · NZ$20.00 dispatched, awaiting Stripe",
+    );
+    expect(cell).not.toMatch(/awaiting dispatch/i);
+  });
+
+  it("zh-CN 一成一败、部分已派发：已退 · 退款失败 · 已派发 · 待派发 四段齐全", () => {
+    const html = renderPage("zh-CN", {
+      rows: failedRefundRows(failedPartlyDispatched, "dr-5"),
+      totals: ZERO_TOTALS,
+    });
+
+    const cell = statusCellOf(html, "2027-01-02 10:00");
+    expect(cell).toContain(
+      "已退 NZ$70.00 · 退款失败 NZ$30.00 · 已派发，等待 Stripe NZ$10.00 · 待派发 NZ$10.00",
+    );
+  });
+
+  it("en 一成一败、部分已派发：refunded · refund failed · dispatched · awaiting dispatch 四段齐全", () => {
+    const html = renderPage("en", {
+      rows: failedRefundRows(failedPartlyDispatched, "dr-6"),
+      totals: ZERO_TOTALS,
+    });
+
+    const cell = statusCellOf(html, "2027-01-02 10:00");
+    expect(cell).toContain(
+      "NZ$70.00 refunded · NZ$30.00 refund failed · NZ$10.00 dispatched, awaiting Stripe · NZ$10.00 awaiting dispatch",
+    );
+  });
+
+  it("en 混合行（有已退）：refunded · dispatched, awaiting Stripe · awaiting dispatch", () => {
+    const html = renderPage("en", {
+      rows: failedRefundRows(mixedWithRefunded, "dr-7"),
+      totals: ZERO_TOTALS,
+    });
+
+    const cell = statusCellOf(html, "2027-01-02 10:00");
+    expect(cell).toContain(
+      "NZ$70.00 refunded · NZ$20.00 dispatched, awaiting Stripe · NZ$30.00 awaiting dispatch",
+    );
+  });
+
+  it("zh-CN 混合行（有已退）：已退 · 已派发，等待 Stripe · 待派发", () => {
+    const html = renderPage("zh-CN", {
+      rows: failedRefundRows(mixedWithRefunded, "dr-8"),
+      totals: ZERO_TOTALS,
+    });
+
+    const cell = statusCellOf(html, "2027-01-02 10:00");
+    expect(cell).toContain(
+      "已退 NZ$70.00 · 已派发，等待 Stripe NZ$20.00 · 待派发 NZ$30.00",
+    );
+  });
+
+  it("zh-CN 混合行（无已退）：已派发，等待 Stripe · 待派发", () => {
+    const html = renderPage("zh-CN", {
+      rows: failedRefundRows(mixedNoRefunded, "dr-9"),
+      totals: ZERO_TOTALS,
+    });
+
+    const cell = statusCellOf(html, "2027-01-02 10:00");
+    expect(cell).toContain("已派发，等待 Stripe NZ$20.00 · 待派发 NZ$30.00");
+    expect(cell).not.toContain("已退");
+  });
+
+  it("en 混合行（无已退）：dispatched, awaiting Stripe · awaiting dispatch", () => {
+    const html = renderPage("en", {
+      rows: failedRefundRows(mixedNoRefunded, "dr-10"),
+      totals: ZERO_TOTALS,
+    });
+
+    const cell = statusCellOf(html, "2027-01-02 10:00");
+    expect(cell).toContain(
+      "NZ$20.00 dispatched, awaiting Stripe · NZ$30.00 awaiting dispatch",
+    );
+    expect(cell).not.toContain("refunded");
   });
 });
 
@@ -295,6 +485,7 @@ describe("/operator/jobs/:jobId/ledger 渲染：支付手续费（#2995）", () 
         notAutoRefundedCents: 0,
         failedCents: 0,
         offlineTransferCents: 0,
+        dispatchedCents: 0,
       },
       topUp: false,
       payout: null,
@@ -309,6 +500,7 @@ describe("/operator/jobs/:jobId/ledger 渲染：支付手续费（#2995）", () 
     refundFailedCents: 0,
     refundShortfallCents: 0,
     refundProcessingCents: 200,
+    refundDispatchedCents: 0,
     paidToWorkerCents: 0,
     // 支付手续费净额（#3427）：进账 440 − 退回 200 = 240。
     serviceFeeCents: 600,
@@ -357,6 +549,58 @@ describe("/operator/jobs/:jobId/ledger 渲染：支付手续费（#2995）", () 
   });
 });
 
+describe("/operator/jobs/:jobId/ledger 渲染：合计区的已派发等待 Stripe 行（REF-050）", () => {
+  // 合计按元素断言：dt 文案后紧跟的 dd 里是该金额（不跨到下一行）。
+  function totalsRowAmount(dl: string, label: string): string | null {
+    const re = new RegExp(
+      `<dt[^>]*>${label}</dt>\\s*<dd[^>]*>((?:(?!</dd>)[\\s\\S])*)</dd>`,
+    );
+    return dl.match(re)?.[1] ?? null;
+  }
+  const dispatchedTotals: JobLedgerTotals = {
+    ...ZERO_TOTALS,
+    refundDispatchedCents: 4321,
+  };
+
+  it("zh-CN：已派发合计 > 0 时有 已派发等待 Stripe 行与金额", () => {
+    const html = renderPage("zh-CN", { rows: otherMemoRows(), totals: dispatchedTotals });
+
+    expect(html.match(/<dl/g) ?? []).toHaveLength(1);
+    const dl = html.match(/<dl[\s\S]*?<\/dl>/)?.[0] ?? "";
+    expect(dl.match(/已派发等待 Stripe/g) ?? []).toHaveLength(1);
+    expect(totalsRowAmount(dl, "已派发等待 Stripe")).toContain("NZ$43.21");
+  });
+
+  it("en：已派发合计 > 0 时有 Refund dispatched, awaiting Stripe 行与金额", () => {
+    const html = renderPage("en", { rows: otherMemoRows(), totals: dispatchedTotals });
+
+    expect(html.match(/<dl/g) ?? []).toHaveLength(1);
+    const dl = html.match(/<dl[\s\S]*?<\/dl>/)?.[0] ?? "";
+    expect(dl.match(/Refund dispatched, awaiting Stripe/g) ?? []).toHaveLength(1);
+    expect(
+      totalsRowAmount(dl, "Refund dispatched, awaiting Stripe"),
+    ).toContain("NZ$43.21");
+  });
+
+  it("zh-CN：已派发合计为 0 时不渲染该行（合计卡本身存在）", () => {
+    const html = renderPage("zh-CN", { rows: otherMemoRows(), totals: ZERO_TOTALS });
+
+    expect(html.match(/<dl/g) ?? []).toHaveLength(1);
+    const dl = html.match(/<dl[\s\S]*?<\/dl>/)?.[0] ?? "";
+    expect(dl).toMatch(/<dt[^>]*>退款合计<\/dt>/);
+    expect(dl).not.toContain("已派发等待 Stripe");
+  });
+
+  it("en：已派发合计为 0 时不渲染该行（合计卡本身存在）", () => {
+    const html = renderPage("en", { rows: otherMemoRows(), totals: ZERO_TOTALS });
+
+    expect(html.match(/<dl/g) ?? []).toHaveLength(1);
+    const dl = html.match(/<dl[\s\S]*?<\/dl>/)?.[0] ?? "";
+    expect(dl).toMatch(/<dt[^>]*>Refunded to requester<\/dt>/);
+    expect(dl).not.toMatch(/dispatched, awaiting Stripe/i);
+  });
+});
+
 describe("/operator/jobs/:jobId/ledger 渲染：合计区的退款失败行（LEDG-005）", () => {
   // J6 场景的缩减版：一条网关退款 failed 的退款行，金额全额进失败合计、
   // 已退合计不含它。
@@ -368,6 +612,7 @@ describe("/operator/jobs/:jobId/ledger 渲染：合计区的退款失败行（LE
       notAutoRefundedCents: 0,
       failedCents: 12000,
       offlineTransferCents: 0,
+      dispatchedCents: 0,
     },
     "lf-1",
   );
@@ -377,6 +622,7 @@ describe("/operator/jobs/:jobId/ledger 渲染：合计区的退款失败行（LE
     refundFailedCents: 12000,
     refundShortfallCents: 0,
     refundProcessingCents: 0,
+    refundDispatchedCents: 0,
     paidToWorkerCents: 3000,
     serviceFeeCents: 2400,
     paymentFeeCents: 0,
@@ -433,6 +679,7 @@ describe("/operator/jobs/:jobId/ledger 渲染：线下转账登记（#3058）", 
     notAutoRefundedCents: 0,
     failedCents: 0,
     offlineTransferCents: 12000,
+    dispatchedCents: 0,
   };
   // 拆分一成一败后登记：网关已退的 7000 与登记的 5000 分开。
   const mixedTransferred: JobLedgerRefundStatus = {
@@ -442,6 +689,7 @@ describe("/operator/jobs/:jobId/ledger 渲染：线下转账登记（#3058）", 
     notAutoRefundedCents: 0,
     failedCents: 0,
     offlineTransferCents: 5000,
+    dispatchedCents: 0,
   };
   // 登记后失败合计归 0、金额计入退款合计（LEDG-005 + #3189）。
   const transferredTotals: JobLedgerTotals = {
@@ -450,6 +698,7 @@ describe("/operator/jobs/:jobId/ledger 渲染：线下转账登记（#3058）", 
     refundFailedCents: 0,
     refundShortfallCents: 0,
     refundProcessingCents: 0,
+    refundDispatchedCents: 0,
     paidToWorkerCents: 3000,
     serviceFeeCents: 2400,
     paymentFeeCents: 0,
@@ -540,6 +789,7 @@ describe("/operator/jobs/:jobId/ledger 渲染：Totals 与分录一致、退款�
         notAutoRefundedCents: 100,
         failedCents: 0,
         offlineTransferCents: 0,
+        dispatchedCents: 0,
       },
       topUp: false,
       payout: null,
@@ -560,6 +810,7 @@ describe("/operator/jobs/:jobId/ledger 渲染：Totals 与分录一致、退款�
         notAutoRefundedCents: 0,
         failedCents: 0,
         offlineTransferCents: 0,
+        dispatchedCents: 0,
       },
       topUp: false,
       payout: null,
@@ -580,6 +831,7 @@ describe("/operator/jobs/:jobId/ledger 渲染：Totals 与分录一致、退款�
         notAutoRefundedCents: 0,
         failedCents: 0,
         offlineTransferCents: 0,
+        dispatchedCents: 0,
       },
       topUp: false,
       payout: null,
@@ -592,6 +844,7 @@ describe("/operator/jobs/:jobId/ledger 渲染：Totals 与分录一致、退款�
     refundFailedCents: 0,
     refundShortfallCents: 100,
     refundProcessingCents: 0,
+    refundDispatchedCents: 0,
     paidToWorkerCents: 0,
     // 全额退回：净额为 0，两行都不渲染。
     serviceFeeCents: 0,

@@ -69,6 +69,10 @@ export default {
   // Gateway refund status on refund entries.
   "operator.jobLedger.refund.refunded": "Refunded",
   "operator.jobLedger.refund.awaitingDispatch": "Awaiting dispatch",
+  // Dispatched to the gateway, waiting for Stripe to confirm (REF-050):
+  // pending / requires_action money has been sent to Stripe — it is not
+  // "awaiting dispatch" (nothing sent yet) any more.
+  "operator.jobLedger.refund.dispatched": "Dispatched, awaiting Stripe",
   "operator.jobLedger.refund.shortfall": "Shortfall",
   "operator.jobLedger.refund.external": "Registered outside gateway",
   // Offline transfer record on the entry (#3058): the failed amount was
@@ -87,8 +91,25 @@ export default {
     "{refunded} refunded · {offline} refunded by offline transfer",
   "operator.jobLedger.refund.partialFailedWithProcessing":
     "{refunded} refunded · {failed} refund failed · {processing} awaiting dispatch",
+  // Failed refund whose processing balance has been dispatched (REF-050):
+  // dispatched money gets its own wording; the not-yet-dispatched balance
+  // keeps the awaiting-dispatch wording ({processing} = remaining).
+  "operator.jobLedger.refund.partialFailedWithDispatch":
+    "{refunded} refunded · {failed} refund failed · {dispatched} dispatched, awaiting Stripe",
+  "operator.jobLedger.refund.partialFailedWithDispatchMixed":
+    "{refunded} refunded · {failed} refund failed · {dispatched} dispatched, awaiting Stripe · {processing} awaiting dispatch",
   "operator.jobLedger.refund.partial":
     "{refunded} refunded · {processing} awaiting dispatch",
+  // Partial refunds with dispatched money (REF-050): state dispatched
+  // means the whole processing balance was sent to Stripe; a mixed
+  // awaiting-dispatch row lists the dispatched amount separately from the
+  // remaining balance ({processing} = not yet dispatched).
+  "operator.jobLedger.refund.partialDispatched":
+    "{refunded} refunded · {dispatched} dispatched, awaiting Stripe",
+  "operator.jobLedger.refund.partialMixedDispatch":
+    "{refunded} refunded · {dispatched} dispatched, awaiting Stripe · {processing} awaiting dispatch",
+  "operator.jobLedger.refund.dispatchMixed":
+    "{dispatched} dispatched, awaiting Stripe · {processing} awaiting dispatch",
   "operator.jobLedger.refund.shortfallDetail":
     "{refunded} refunded · shortfall {notAutoRefunded}",
   // The shortfall was refunded outside the gateway (LEDG-022): the whole
@@ -122,6 +143,10 @@ export default {
   // of it (#3427); hidden when zero.
   "operator.jobLedger.totals.refundShortfall": "Refund shortfall",
   "operator.jobLedger.totals.refundProcessing": "Refund awaiting dispatch",
+  // Dispatched to the gateway, waiting for Stripe to confirm (REF-050) —
+  // the dispatched part of the processing balance above; hidden when zero.
+  "operator.jobLedger.totals.refundDispatched":
+    "Refund dispatched, awaiting Stripe",
   "operator.jobLedger.totals.paidToWorker": "Paid to workers",
   // Net of what flowed in and out of the fee / payment-fee accounts
   // (#3427): hidden when the balance is fully refunded back to the

@@ -160,6 +160,7 @@ describe("jobLedgerRows：全链路（收款 → Variation → 验收 → Payout
       refundFailedCents: 0,
       refundShortfallCents: 0,
       refundProcessingCents: 0,
+      refundDispatchedCents: 0,
       paidToWorkerCents: 0,
       serviceFeeCents: 0,
       paymentFeeCents: 0,
@@ -250,6 +251,7 @@ describe("jobLedgerRows：Check-in 后取消（Refund + Call-out）", () => {
       notAutoRefundedCents: 0,
       failedCents: 0,
       offlineTransferCents: 0,
+      dispatchedCents: 0,
     });
     expect(rows[2]!.payout).toEqual({
       state: "inBatch",
@@ -557,6 +559,7 @@ describe("jobLedgerRows：支付手续费（PAYMENT_FEE，#2995）", () => {
       notAutoRefundedCents: 0,
       failedCents: 0,
       offlineTransferCents: 0,
+      dispatchedCents: 0,
     });
     // 退款一分未退：全额进待派发、不进已退（#3427）；支付手续费净额
     // = 进账 457 − 退回 457 = 0，收款合计不变。
@@ -603,6 +606,7 @@ describe("jobLedgerRows：支付手续费（PAYMENT_FEE，#2995）", () => {
       notAutoRefundedCents: 0,
       failedCents: 0,
       offlineTransferCents: 0,
+      dispatchedCents: 0,
     });
     // 合计按来源账户算、不看类型键：退款一分未退，全额进待派发
     // （paidEntries 基线已退为 0）；支付手续费净额 = 457 − 101 = 356
@@ -915,7 +919,144 @@ describe("jobLedgerRows：网关退款状态", () => {
       notAutoRefundedCents: 0,
       failedCents: 0,
       offlineTransferCents: 0,
+      dispatchedCents: 0,
     });
+  });
+
+  // REF-050：已派发到网关、等网关确认（pending）的退款不再是待派发，
+  // 单独成「已派发」态。
+  it("原路径网关退款 pending：已派发等待 Stripe，不再是待派发（REF-050）", () => {
+    const { rows } = jobLedgerRows(
+      JOB,
+      [REFUND_ENTRY],
+      {
+        refunds: [
+          {
+            ledgerEntryId: "r-entry",
+            jobId: JOB,
+            paymentIntentId: "pi_1",
+            amount: 12000,
+            reference: "re_d1",
+            gatewayStatus: "pending",
+          },
+        ],
+        shortfalls: [],
+        parts: [],
+        offlineTransfers: [],
+      },
+      [],
+      new Set(),
+    );
+
+    expect(rows[0]!.refund).toEqual({
+      state: "dispatched",
+      refundedCents: 0,
+      processingCents: 12000,
+      notAutoRefundedCents: 0,
+      failedCents: 0,
+      offlineTransferCents: 0,
+      dispatchedCents: 12000,
+    });
+  });
+
+  it("原路径网关退款 requires_action：同样算已派发等待 Stripe", () => {
+    const { rows } = jobLedgerRows(
+      JOB,
+      [REFUND_ENTRY],
+      {
+        refunds: [
+          {
+            ledgerEntryId: "r-entry",
+            jobId: JOB,
+            paymentIntentId: "pi_1",
+            amount: 12000,
+            reference: "re_d2",
+            gatewayStatus: "requires_action",
+          },
+        ],
+        shortfalls: [],
+        parts: [],
+        offlineTransfers: [],
+      },
+      [],
+      new Set(),
+    );
+
+    expect(rows[0]!.refund).toMatchObject({
+      state: "dispatched",
+      dispatchedCents: 12000,
+    });
+  });
+
+  it("原路径网关退款 pending 不满额：仍有未派发余额，是待派发、已派发金额单列", () => {
+    const { rows, totals } = jobLedgerRows(
+      JOB,
+      [REFUND_ENTRY],
+      {
+        refunds: [
+          {
+            ledgerEntryId: "r-entry",
+            jobId: JOB,
+            paymentIntentId: "pi_1",
+            amount: 5000,
+            reference: "re_d3",
+            gatewayStatus: "pending",
+          },
+        ],
+        shortfalls: [],
+        parts: [],
+        offlineTransfers: [],
+      },
+      [],
+      new Set(),
+    );
+
+    expect(rows[0]!.refund).toEqual({
+      state: "awaitingDispatch",
+      refundedCents: 0,
+      processingCents: 12000,
+      notAutoRefundedCents: 0,
+      failedCents: 0,
+      offlineTransferCents: 0,
+      dispatchedCents: 5000,
+    });
+    // 合计拆分（拍板口径）：待派发合计只计未派发余额，已派发的进
+    // 「已派发等待 Stripe」合计。
+    expect(totals.refundProcessingCents).toBe(7000);
+    expect(totals.refundDispatchedCents).toBe(5000);
+  });
+
+  it("拆分路径 pending 分笔加未派发余额：仍是待派发，已派发金额单列", () => {
+    const parts: GatewayRefundPartRecord[] = [
+      {
+        ledgerEntryId: "r-entry",
+        jobId: JOB,
+        paymentIntentId: "pi_1",
+        amount: 5000,
+        reference: "re_d4",
+        createdAt: new Date("2027-01-02T00:00:00Z"),
+        gatewayStatus: "pending",
+      },
+    ];
+    const { rows, totals } = jobLedgerRows(
+      JOB,
+      [REFUND_ENTRY],
+      { refunds: [], shortfalls: [], parts, offlineTransfers: [] },
+      [],
+      new Set(),
+    );
+
+    expect(rows[0]!.refund).toEqual({
+      state: "awaitingDispatch",
+      refundedCents: 0,
+      processingCents: 12000,
+      notAutoRefundedCents: 0,
+      failedCents: 0,
+      offlineTransferCents: 0,
+      dispatchedCents: 5000,
+    });
+    expect(totals.refundProcessingCents).toBe(7000);
+    expect(totals.refundDispatchedCents).toBe(5000);
   });
 
   it("部分退款、剩余待派发：已退金额与待派发金额分开", () => {
@@ -947,6 +1088,7 @@ describe("jobLedgerRows：网关退款状态", () => {
       notAutoRefundedCents: 0,
       failedCents: 0,
       offlineTransferCents: 0,
+      dispatchedCents: 0,
     });
   });
 
@@ -988,6 +1130,7 @@ describe("jobLedgerRows：网关退款状态", () => {
       notAutoRefundedCents: 4000,
       failedCents: 0,
       offlineTransferCents: 0,
+      dispatchedCents: 0,
     });
   });
 
@@ -1027,6 +1170,7 @@ describe("jobLedgerRows：网关退款状态", () => {
       ...refundLineDisplay(12000, refund, shortfall, undefined),
       failedCents: 0,
       offlineTransferCents: 0,
+      dispatchedCents: 0,
     });
     expect(rows[0]!.refund).toMatchObject({
       refundedCents: 7000,
@@ -1068,6 +1212,7 @@ describe("jobLedgerRows：网关退款状态", () => {
       notAutoRefundedCents: 0,
       failedCents: 0,
       offlineTransferCents: 0,
+      dispatchedCents: 0,
     });
   });
 
@@ -1103,6 +1248,7 @@ describe("jobLedgerRows：网关退款状态", () => {
       notAutoRefundedCents: 0,
       failedCents: 12000,
       offlineTransferCents: 0,
+      dispatchedCents: 0,
     });
   });
 
@@ -1136,6 +1282,7 @@ describe("jobLedgerRows：网关退款状态", () => {
       notAutoRefundedCents: 0,
       failedCents: 12000,
       offlineTransferCents: 0,
+      dispatchedCents: 0,
     });
   });
 
@@ -1176,6 +1323,7 @@ describe("jobLedgerRows：网关退款状态", () => {
       notAutoRefundedCents: 0,
       failedCents: 440,
       offlineTransferCents: 0,
+      dispatchedCents: 0,
     });
   });
 
@@ -1215,6 +1363,7 @@ describe("jobLedgerRows：网关退款状态", () => {
       notAutoRefundedCents: 0,
       failedCents: 12000,
       offlineTransferCents: 0,
+      dispatchedCents: 0,
     });
   });
 
@@ -1254,12 +1403,13 @@ describe("jobLedgerRows：网关退款状态", () => {
       notAutoRefundedCents: 0,
       failedCents: 5000,
       offlineTransferCents: 0,
+      dispatchedCents: 0,
     });
   });
 
   // #3498：pending / requires_action 的分笔还没退到账，不再计入已退
   // （旧口径只剔 failed / canceled），金额由 refundLineDisplay 落到待派发。
-  it("拆分路径一成一 pending：pending 不计入已退，进待派发；四段之和等于分录金额（#3498）", () => {
+  it("拆分路径一成一 pending：pending 不计入已退，已全部派发是已派发态（REF-050）；四段之和等于分录金额（#3498）", () => {
     const parts: GatewayRefundPartRecord[] = [
       {
         ledgerEntryId: "r-entry",
@@ -1289,12 +1439,13 @@ describe("jobLedgerRows：网关退款状态", () => {
     );
 
     expect(rows[0]!.refund).toEqual({
-      state: "awaitingDispatch",
+      state: "dispatched",
       refundedCents: 7000,
       processingCents: 5000,
       notAutoRefundedCents: 0,
       failedCents: 0,
       offlineTransferCents: 0,
+      dispatchedCents: 5000,
     });
     const refund = rows[0]!.refund!;
     expect(
@@ -1305,7 +1456,7 @@ describe("jobLedgerRows：网关退款状态", () => {
     ).toBe(REFUND_ENTRY.amount);
   });
 
-  it("拆分路径 requires_action：同样不计入已退、金额进待派发（#3498）", () => {
+  it("拆分路径 requires_action：同样不计入已退、已全部派发是已派发态（#3498、REF-050）", () => {
     const parts: GatewayRefundPartRecord[] = [
       {
         ledgerEntryId: "r-entry",
@@ -1335,12 +1486,13 @@ describe("jobLedgerRows：网关退款状态", () => {
     );
 
     expect(rows[0]!.refund).toEqual({
-      state: "awaitingDispatch",
+      state: "dispatched",
       refundedCents: 7000,
       processingCents: 5000,
       notAutoRefundedCents: 0,
       failedCents: 0,
       offlineTransferCents: 0,
+      dispatchedCents: 5000,
     });
   });
 
@@ -1383,7 +1535,8 @@ describe("jobLedgerRows：网关退款状态", () => {
     );
 
     // 已结 7000 → 待派发 12000 − 7000 = 5000 → 失败 3000 封顶在其中，
-    // 剩余待派发 2000。
+    // 剩余处理中 2000 全是 pending 分笔：算已派发，状态仍是退款失败、
+    // 失败金额与已派发金额在状态格分开显示（REF-050）。
     expect(rows[0]!.refund).toEqual({
       state: "failed",
       refundedCents: 7000,
@@ -1391,6 +1544,7 @@ describe("jobLedgerRows：网关退款状态", () => {
       notAutoRefundedCents: 0,
       failedCents: 3000,
       offlineTransferCents: 0,
+      dispatchedCents: 2000,
     });
     const refund = rows[0]!.refund!;
     expect(
@@ -1485,6 +1639,7 @@ describe("jobLedgerRows：网关退款状态", () => {
       notAutoRefundedCents: 4000,
       failedCents: 0,
       offlineTransferCents: 0,
+      dispatchedCents: 0,
     });
   });
 
@@ -1634,7 +1789,7 @@ describe("jobLedgerRows：网关退款状态", () => {
     expect(totals.refundedCents).toBe(12000);
   });
 
-  it("合计：网关退款 pending 时计入待派发、不进已退 / 失败合计（#3427）", () => {
+  it("合计：网关退款 pending 时进已派发等待 Stripe 合计，不进已退 / 待派发 / 失败合计（#3427、REF-050）", () => {
     const { totals } = jobLedgerRows(
       JOB,
       [REFUND_ENTRY],
@@ -1658,13 +1813,15 @@ describe("jobLedgerRows：网关退款状态", () => {
     );
 
     // pending 还没退到账（refundLineDisplay 口径）：#3427 起不再计入
-    // 已退，单列为待派发。
+    // 已退；已派发的部分单列为「已派发等待 Stripe」，没有未派发余额时
+    // 待派发合计为 0（REF-050 拍板口径）。
     expect(totals.refundedCents).toBe(0);
-    expect(totals.refundProcessingCents).toBe(12000);
+    expect(totals.refundDispatchedCents).toBe(12000);
+    expect(totals.refundProcessingCents).toBe(0);
     expect(totals.refundFailedCents).toBe(0);
   });
 
-  it("合计：拆分退款有 pending 分笔时已退只算 succeeded，pending 进待派发合计（#3498）", () => {
+  it("合计：拆分退款有 pending 分笔时已退只算 succeeded，pending 进已派发等待 Stripe 合计（#3498、REF-050）", () => {
     const parts: GatewayRefundPartRecord[] = [
       {
         ledgerEntryId: "r-entry",
@@ -1694,12 +1851,14 @@ describe("jobLedgerRows：网关退款状态", () => {
     );
 
     expect(totals.refundedCents).toBe(7000);
-    expect(totals.refundProcessingCents).toBe(5000);
+    expect(totals.refundDispatchedCents).toBe(5000);
+    expect(totals.refundProcessingCents).toBe(0);
     expect(totals.refundShortfallCents).toBe(0);
     expect(totals.refundFailedCents).toBe(0);
     expect(
       totals.refundedCents +
         totals.refundProcessingCents +
+        totals.refundDispatchedCents +
         totals.refundShortfallCents +
         totals.refundFailedCents,
     ).toBe(REFUND_ENTRY.amount);
@@ -1882,12 +2041,15 @@ describe("jobLedgerRows：Totals 与分录一致（#3427）", () => {
 
     expect(totals.refundedCents).toBe(8000);
     expect(totals.refundShortfallCents).toBe(4000);
-    // pending 的服务费退款：全格进待派发。
-    expect(totals.refundProcessingCents).toBe(600);
+    // pending 的服务费退款（REF-050）：全格是已派发，进「已派发等待
+    // Stripe」合计、待派发合计为 0。
+    expect(totals.refundDispatchedCents).toBe(600);
+    expect(totals.refundProcessingCents).toBe(0);
     expect(totals.refundFailedCents).toBe(370);
     expect(
       totals.refundedCents +
         totals.refundProcessingCents +
+        totals.refundDispatchedCents +
         totals.refundShortfallCents +
         totals.refundFailedCents,
     ).toBe(12970);
@@ -1973,6 +2135,7 @@ describe("jobLedgerRows：线下转账登记（#3058）", () => {
       notAutoRefundedCents: 0,
       failedCents: 0,
       offlineTransferCents: 2000,
+      dispatchedCents: 0,
     });
   });
 
@@ -1999,6 +2162,7 @@ describe("jobLedgerRows：线下转账登记（#3058）", () => {
       notAutoRefundedCents: 0,
       failedCents: 0,
       offlineTransferCents: 2000,
+      dispatchedCents: 0,
     });
   });
 
@@ -2043,6 +2207,7 @@ describe("jobLedgerRows：线下转账登记（#3058）", () => {
       notAutoRefundedCents: 0,
       failedCents: 0,
       offlineTransferCents: 800,
+      dispatchedCents: 0,
     });
   });
 
@@ -2067,6 +2232,7 @@ describe("jobLedgerRows：线下转账登记（#3058）", () => {
       notAutoRefundedCents: 0,
       failedCents: 2000,
       offlineTransferCents: 0,
+      dispatchedCents: 0,
     });
   });
 
@@ -2416,6 +2582,7 @@ describe("jobLedgerRows：Dispute 与未知 memo", () => {
       refundFailedCents: 0,
       refundShortfallCents: 0,
       refundProcessingCents: 0,
+      refundDispatchedCents: 0,
       paidToWorkerCents: 0,
       serviceFeeCents: 0,
       paymentFeeCents: 0,
@@ -2744,6 +2911,7 @@ describe("externalRefundsByIntent：网关外退回抵扣额度（LEDG-022，#36
       notAutoRefundedCents: 4000,
       failedCents: 0,
       offlineTransferCents: 0,
+      dispatchedCents: 0,
       refundedOutsideGatewayCents: 4000,
     });
     // 合计不变：运营合计仍把这笔算在「Refund shortfall」里（与发单方页
@@ -2776,6 +2944,7 @@ describe("externalRefundsByIntent：网关外退回抵扣额度（LEDG-022，#36
       notAutoRefundedCents: 4000,
       failedCents: 0,
       offlineTransferCents: 0,
+      dispatchedCents: 0,
       refundedOutsideGatewayCents: 1500,
     });
     expect(totals.refundShortfallCents).toBe(4000);
@@ -2902,6 +3071,7 @@ describe("externalRefundsByIntent：网关外退回抵扣额度（LEDG-022，#36
       notAutoRefundedCents: 4000,
       failedCents: 0,
       offlineTransferCents: 0,
+      dispatchedCents: 0,
     });
   });
 });
