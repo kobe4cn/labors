@@ -700,7 +700,7 @@ test.describe.serial("工单资金流水页（#2822）", () => {
         .filter({ hasText: `企业（${ORG_NAME}）` });
       await expect(zhPaymentRow).toHaveCount(3);
       await expect(zhPaymentRow.nth(0).locator("td").nth(3)).toHaveText(
-        `企业（${ORG_NAME}）→ 托管`,
+        `企业（${ORG_NAME}） → 托管`,
       );
       await page.goto(`/operator/jobs/${paidJobId}/ledger`);
       const zhPersonalRow = page
