@@ -1001,6 +1001,9 @@ PaymentIntent 上、还在平台账户里，Requester 没收到。webhook 收到
   表示没带：Stripe 后台手工退款，或 `pf-refund:` / `topup-refund:` 幂等键
   的自动全额退款（Web 日志里同一 PaymentIntent 前面有
   `payment-failed-refunded`、或 Top-up 退款的那一行）。
+  `refundId` 以 `rejected_` 开头时是 Stripe 拒绝创建退款的合成号（#3633）：
+  Stripe 后台查不到这笔退款，按 `paymentIntentId` 到 Stripe 后台看拒绝
+  原因，在运营 Refunds 页作废后重新派发或登记线下退款。
 - **第一步处理**：拿 `refundId` 到 Stripe 后台看这笔退款的失败原因
   （`failure_reason`，常见是卡已注销、过期），再找到它对应的分录：
 

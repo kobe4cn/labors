@@ -5180,6 +5180,132 @@ describePg("listActiveOpenJobPhases EXPLAIN（PG 专属，#3485）", () => {
   });
 });
 
+// listOpenJobsStartingBy（#3617，#3615 拆 1）：到期 / 提醒规则每个 tick
+// 读一遍 start ≤ until 的开放单，表随历史单增长，计划必须走
+// jobs_open_time_window_start_idx，不许对 jobs 全表扫（#3485 同款写法）。
+describePg("listOpenJobsStartingBy EXPLAIN（PG 专属，#3617）", () => {
+  let pool: Pool;
+  let repo: PostgresRepository;
+
+  // 压测时刻：造数与调用共用，start 相对它取值。
+  const NOW = new Date("2026-12-29T12:00:00.000Z");
+
+  beforeAll(async () => {
+    pool = new Pool({ connectionString: pgTestUrl() });
+    await runMigrations(pool);
+  });
+
+  afterAll(async () => {
+    await pool.end();
+  });
+
+  beforeEach(async () => {
+    await truncateAll(pool);
+    repo = new PostgresRepository(pool);
+  });
+
+  it("EXPLAIN 计划走 jobs_open_time_window_start_idx", async () => {
+    // 表里先有规模：4040 张 open Job——4000 张 start 在 until 之后（还
+    // 没到期的常态）+ 40 张已到。全 open：混进非 open 单，规划器可能
+    // 改走 jobs_open_seq_idx 过滤，新索引就照不到。时间相对 NOW 取值，
+    // 与调用的 until 参数同口径，规划器按真实值从统计里估出「已到
+    // ≈ 1%」，40 行加排序比扫 4040 行便宜。
+    await pool.query(
+      `INSERT INTO users (id, phone, role, created_at)
+       VALUES ('explain-requester', '+64210009998', 'requester', $1)`,
+      [NOW],
+    );
+    await pool.query(
+      `INSERT INTO jobs (id, requester_id, title, description, price, status,
+          time_window_start, time_window_end, published_at)
+       SELECT 'explain-job-' || g, 'explain-requester', '压测',
+          '{"text":"d","lang":"en"}', 10000, 'open',
+          $1::timestamptz + interval '1 day', $1::timestamptz + interval '2 days', $1
+       FROM generate_series(1, 4000) AS g`,
+      [NOW],
+    );
+    await pool.query(
+      `INSERT INTO jobs (id, requester_id, title, description, price, status,
+          time_window_start, time_window_end, published_at)
+       SELECT 'explain-job-' || (4000 + g), 'explain-requester', '压测',
+          '{"text":"d","lang":"en"}', 10000, 'open', $1, $1, $1
+       FROM generate_series(1, 40) AS g`,
+      [NOW],
+    );
+    // ANALYZE 刷新统计：truncate 后 reltuples 归 0，不刷新规划器看不见规模差
+    await pool.query("ANALYZE jobs");
+
+    const query = vi.spyOn(pool, "query");
+    let sql: { text: string; values: unknown[] } | undefined;
+    try {
+      const jobs = await repo.listOpenJobsStartingBy(NOW);
+      // mockRestore 会清掉调用记录：次数与 SQL、参数都得先取
+      expect(query).toHaveBeenCalledTimes(1);
+      const [call] = query.mock.calls;
+      assert(call !== undefined);
+      sql = sqlAndValuesOf(call);
+      // 返回值就是那 40 张已到的单
+      expect(jobs).toHaveLength(40);
+    } finally {
+      query.mockRestore();
+    }
+    assert(sql !== undefined);
+
+    // EXPLAIN 用 pool.connect() 拿到的同一个 client：SET LOCAL 只在事务里
+    // 生效；也不能走 pool.query——那会被 spy 记进调用次数。关 enable_seqscan
+    // 把「全表扫」这条路堵死，逼计划在索引之间表态（#1399 同款写法）。
+    const client = await pool.connect();
+    const indexNames: string[] = [];
+    const nodeTypes: string[] = [];
+    let rolledBack = false;
+    try {
+      await client.query("BEGIN");
+      await client.query("SET LOCAL enable_seqscan = off");
+      const explained = await client.query<{ "QUERY PLAN": unknown }>(
+        `EXPLAIN (FORMAT JSON) ${sql.text}`,
+        sql.values,
+      );
+      await client.query("ROLLBACK");
+      rolledBack = true;
+      const plan = explained.rows[0]?.["QUERY PLAN"];
+      assert(Array.isArray(plan));
+      // EXPLAIN (FORMAT JSON) 顶层是数组，根节点在元素的 Plan 键里
+      const [entry] = plan;
+      assert(typeof entry === "object" && entry !== null && "Plan" in entry);
+      collectPlanNodes(entry.Plan, nodeTypes, indexNames);
+    } finally {
+      // EXPLAIN 半路抛错也不能把开着一个事务的连接还回池（写法同 #1608
+      // 用例：行锁没放开先 ROLLBACK）
+      if (!rolledBack) await client.query("ROLLBACK").catch(() => {});
+      client.release();
+    }
+
+    // 去掉 schema 上的索引声明（迁移也没了）这个断言就变红：不是「计划
+    // 里有随便什么索引」，必须是这一个。
+    expect(indexNames).toContain("jobs_open_time_window_start_idx");
+  });
+
+  it("getJobsByIds 空数组不发查询，四个窄读方法各只发一条查询（#1101）", async () => {
+    const saved = await repo.saveJob(openJob("窄读查库次数"));
+    const query = vi.spyOn(pool, "query");
+    try {
+      expect(await repo.getJobsByIds([])).toEqual([]);
+      expect(query).not.toHaveBeenCalled();
+
+      expect(await repo.getJobsByIds([saved.id])).toHaveLength(1);
+      expect(query).toHaveBeenCalledTimes(1);
+      await repo.listOpenJobsStartingBy(new Date("2026-12-30T00:00:00.000Z"));
+      expect(query).toHaveBeenCalledTimes(2);
+      await repo.listJobsByStatus("open");
+      expect(query).toHaveBeenCalledTimes(3);
+      await repo.listOpenJobsNotPushed();
+      expect(query).toHaveBeenCalledTimes(4);
+    } finally {
+      query.mockRestore();
+    }
+  });
+});
+
 // 按单读账本分录走索引（#3513，PG 专属）：ledger_entries 原本只有 id 主
 // 键和 seq 唯一索引，claimJobRefundedNotice、listRegistrableRefundEntries
 // 按 job_id 过滤都全表扫；账本只追加不删，规模线性增长。EXPLAIN 断言走
@@ -22387,17 +22513,24 @@ describePg("loadBonusCandidates（#2818 Bonus 候选名单，PG）", () => {
 
   // 查库计数（验收标准 3）：直接盖在共享 repo 实例上（遮住原型方法），
   // 名单加载与批量 Reliability 内部的读取都经过同一个计数器；造数的命令
-  // 不用这 8 个读方法，计数只反映 loadBonusCandidates 本身。
+  // 不用这些读方法，计数只反映 loadBonusCandidates 本身。整表读
+  //（listAssignments / listJobs / listLedgerEntries / disputesListAll）
+  // 留在计数里、断言 0 次（#3545、#3620 去掉）。
   const calls: Record<string, number> = {
     listAssignments: 0,
     listAssignmentsForBonusMonth: 0,
     listAssignmentsForWorkers: 0,
     listJobs: 0,
     listLedgerEntries: 0,
+    getJobsByIds: 0,
+    listLedgerEntriesForJobs: 0,
+    listLedgerEntriesForAccounts: 0,
     listWorkersWithBan: 0,
     listWorkerTierInputs: 0,
     listTierRules: 0,
     disputesListAll: 0,
+    disputesListFinanceConfirmedRefundsBetween: 0,
+    disputesOverturnedNoShowAssignmentIds: 0,
     getReliabilities: 0,
   };
   let reliabilitiesIds: string[] = [];
@@ -22413,6 +22546,9 @@ describePg("loadBonusCandidates（#2818 Bonus 候选名单，PG）", () => {
       "listAssignmentsForWorkers",
       "listJobs",
       "listLedgerEntries",
+      "getJobsByIds",
+      "listLedgerEntriesForJobs",
+      "listLedgerEntriesForAccounts",
       "listWorkersWithBan",
       "listWorkerTierInputs",
       "listTierRules",
@@ -22792,9 +22928,13 @@ describePg("loadBonusCandidates（#2818 Bonus 候选名单，PG）", () => {
     return {
       repo,
       disputes: {
-        listAll: () => {
-          calls.disputesListAll += 1;
-          return disputes.listAll();
+        listFinanceConfirmedRefundsBetween: (from, to) => {
+          calls.disputesListFinanceConfirmedRefundsBetween += 1;
+          return disputes.listFinanceConfirmedRefundsBetween(from, to);
+        },
+        overturnedNoShowAssignmentIds: (ids) => {
+          calls.disputesOverturnedNoShowAssignmentIds += 1;
+          return disputes.overturnedNoShowAssignmentIds(ids);
         },
       },
       marketplace: {
@@ -22841,20 +22981,26 @@ describePg("loadBonusCandidates（#2818 Bonus 候选名单，PG）", () => {
       serviceFeeTotal: 1_073,
     });
 
-    // 查库次数固定（验收标准 3）：6 类全量读取各一次；Assignment 共 2 次
-    //（名单加载走按月的窄查询 1 次——#3545 不再整表读——+ 批量
-    // Reliability 内部改走的按工人批量读 1 次，#3544，不按人数重读）。
-    // 整表读 listAssignments 留在计数里、断言 0 次（#3545 去掉）。
+    // 查库次数固定（验收标准 3）：窄读各一次；Assignment 共 2 次（名单
+    // 加载走按月的窄查询 1 次——#3545 不再整表读——+ 批量 Reliability
+    // 内部改走的按工人批量读 1 次，#3544，不按人数重读）。整表读
+    //（listAssignments / listJobs / listLedgerEntries / disputesListAll）
+    // 留在计数里、断言 0 次（#3545、#3620 去掉）。
     expect(calls).toEqual({
       listAssignments: 0,
       listAssignmentsForBonusMonth: 1,
       listAssignmentsForWorkers: 1,
-      listJobs: 1,
-      listLedgerEntries: 1,
+      listJobs: 0,
+      listLedgerEntries: 0,
+      getJobsByIds: 1,
+      listLedgerEntriesForJobs: 1,
+      listLedgerEntriesForAccounts: 1,
       listWorkersWithBan: 1,
       listWorkerTierInputs: 1,
       listTierRules: 1,
-      disputesListAll: 1,
+      disputesListAll: 0,
+      disputesListFinanceConfirmedRefundsBetween: 1,
+      disputesOverturnedNoShowAssignmentIds: 1,
       getReliabilities: 1,
     });
     // 批量 Reliability 查通过了条件 1–4 与 Ban 的人：w-susp 的「停接单」
@@ -22867,7 +23013,7 @@ describePg("loadBonusCandidates（#2818 Bonus 候选名单，PG）", () => {
     await expect(
       loadBonusCandidates("2025-11", NOW, "en", sourcesWithCounters()),
     ).rejects.toThrow("loadBonusCandidates: month is not a bonus month");
-    expect(Object.values(calls)).toEqual([0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+    expect(Object.values(calls)).toEqual([0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
   });
 
   it("加 100 条别的月份、别的 Job 的 Assignment，调用表与名单不变（#3545）", async () => {

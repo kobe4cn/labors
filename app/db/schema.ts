@@ -324,6 +324,23 @@ export const jobs = pgTable("jobs", {
     table.publishedAt.desc().nullsFirst(),
     table.id,
   ),
+  // 到期规则与奖金按单读（#3617，#3615 拆 1）的三个窄读方法各配一个
+  // 部分索引，写法同 jobs_open_seq_idx：只收各自查询要的那部分行。
+  // listOpenJobsStartingBy（#3618 到期 / 提醒规则取超集）按
+  // time_window_start 找 start ≤ until 的开放单。
+  index("jobs_open_time_window_start_idx")
+    .on(table.timeWindowStart)
+    .where(sql`status = 'open'`),
+  // listJobsByStatus('pendingPayment')（#3618 支付对账）：待支付单是
+  // 少数，按 seq 扫它自己的索引。
+  index("jobs_pending_payment_seq_idx")
+    .on(table.seq)
+    .where(sql`status = 'pendingPayment'`),
+  // listOpenJobsNotPushed（#3619 新单推送）：只收还没推送过的开放单，
+  // 推送过（new_job_pushed_at 有值）的历史单不进索引。
+  index("jobs_open_unpushed_seq_idx")
+    .on(table.seq)
+    .where(sql`status = 'open' AND new_job_pushed_at IS NULL`),
 ]);
 
 /**

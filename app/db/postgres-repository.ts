@@ -61,6 +61,7 @@ import type {
   Job,
   JobFundingSource,
   JobPayment,
+  JobStatus,
   NewJob,
   OpenJobCandidate,
   NewPayoutBatchLine,
@@ -1466,6 +1467,64 @@ export class PostgresRepository implements Repository {
       .select()
       .from(schema.jobs)
       .where(eq(schema.jobs.status, "open"))
+      .orderBy(schema.jobs.seq);
+    return rows.map(jobFromRow);
+  }
+
+  async listOpenJobsStartingBy(until: Date): Promise<Job[]> {
+    // 到期规则取超集（#3617）：start ≤ until 用 lte，过期时刻（reopened
+    // 的单取 end）在规则端用 JS 判定，不写进 SQL。走
+    // jobs_open_time_window_start_idx 部分索引。
+    const rows = await this.db
+      .select()
+      .from(schema.jobs)
+      .where(
+        and(
+          eq(schema.jobs.status, "open"),
+          lte(schema.jobs.timeWindowStart, until),
+        ),
+      )
+      .orderBy(schema.jobs.seq);
+    return rows.map(jobFromRow);
+  }
+
+  async listJobsByStatus(status: JobStatus): Promise<Job[]> {
+    // 支付对账按状态取单（#3617）：pendingPayment 有
+    // jobs_pending_payment_seq_idx 部分索引，其余状态退回全表条件扫。
+    const rows = await this.db
+      .select()
+      .from(schema.jobs)
+      .where(eq(schema.jobs.status, status))
+      .orderBy(schema.jobs.seq);
+    return rows.map(jobFromRow);
+  }
+
+  async listOpenJobsNotPushed(): Promise<Job[]> {
+    // 新单推送只取待推送的单（#3617）：走 jobs_open_unpushed_seq_idx
+    // 部分索引。isNull 对应「没推送过」（列 NULL，#825）。
+    const rows = await this.db
+      .select()
+      .from(schema.jobs)
+      .where(
+        and(
+          eq(schema.jobs.status, "open"),
+          isNull(schema.jobs.newJobPushedAt),
+        ),
+      )
+      .orderBy(schema.jobs.seq);
+    return rows.map(jobFromRow);
+  }
+
+  async getJobsByIds(ids: readonly string[]): Promise<Job[]> {
+    // 空数组不发查询（#3617）：inArray 带空数组 drizzle 会生成
+    // where false，但发一次查询毫无意义。按 seq 排去重（IN 天然去重）。
+    if (ids.length === 0) {
+      return [];
+    }
+    const rows = await this.db
+      .select()
+      .from(schema.jobs)
+      .where(inArray(schema.jobs.id, [...ids]))
       .orderBy(schema.jobs.seq);
     return rows.map(jobFromRow);
   }

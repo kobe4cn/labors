@@ -57,7 +57,14 @@ export async function remindExpiryDue(
   now: Date,
 ): Promise<void> {
   const { repo } = ctx;
-  const due = (await repo.listJobs()).filter(
+  // 窄读（#3618）：只取「open 且 start ≤ now + 提前量」的候选，不把全表
+  // 读进内存再过滤。窗口的左边界（start − 提前量 ≤ now）与越过 start
+  // 的不提醒留在 JS 里判。
+  const due = (
+    await repo.listOpenJobsStartingBy(
+      new Date(now.getTime() + EXPIRY_REMINDER_LEAD_MS),
+    )
+  ).filter(
     (job) =>
       job.status === "open" &&
       job.expiryReminderSentAt === undefined &&

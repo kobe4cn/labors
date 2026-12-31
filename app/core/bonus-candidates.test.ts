@@ -444,6 +444,48 @@ describe("bonusCandidatesFor（5 条默认条件筛选与合计）", () => {
     expect(rows.map((row) => row.workerId)).toContain("w-c2b");
   });
 
+  it("条件 2 的窄读来源：overturnedNoShowAssignmentIds 集合与扫 disputes 的集合取并集（#3620）", () => {
+    const input = base();
+    input.workers = [
+      ...input.workers,
+      worker("w-c2n", "C2N"),
+      worker("w-c2s", "C2S"),
+    ];
+    input.assignments = [
+      ...input.assignments,
+      assignment({ id: "a-c2n", jobId: "j-a", workerId: "w-c2n" }),
+      assignment({
+        id: "a-c2n-noshow",
+        jobId: "j-b",
+        workerId: "w-c2n",
+        status: "withdrawn",
+        acceptedAt: undefined,
+        noShowAt: IN_MONTH,
+      }),
+      assignment({ id: "a-c2s", jobId: "j-a", workerId: "w-c2s" }),
+      assignment({
+        id: "a-c2s-noshow",
+        jobId: "j-b",
+        workerId: "w-c2s",
+        status: "withdrawn",
+        acceptedAt: undefined,
+        noShowAt: IN_MONTH,
+      }),
+    ];
+    // 生产窄读（listFinanceConfirmedRefundsBetween，#3620）不带 noShow
+    // 裁定：disputes 里扫不到误判成立的记录，撤销集合只能由
+    // overturnedNoShowAssignmentIds 窄读方法给出。
+    input.overturnedNoShowAssignmentIds = new Set(["a-c2n-noshow"]);
+
+    // 对照：w-main 不受影响，rows 不是空的。
+    const { rows } = forAll(input);
+    expect(rows.map((row) => row.workerId)).toContain("w-main");
+    // 集合里的撤销算数：w-c2n 照常进名单。
+    expect(rows.map((row) => row.workerId)).toContain("w-c2n");
+    // 集合外的当月 No-show 照常排除（不是集合一给就全放行）。
+    expect(rows.map((row) => row.workerId)).not.toContain("w-c2s");
+  });
+
   it("条件 2 只看当月：No-show 在上个月不排除", () => {
     const input = base();
     input.workers = [...input.workers, worker("w-c2p", "C2P")];

@@ -11,7 +11,8 @@
 // 与状态守卫（#2130）。
 // 事件带回的金额、币种与 Stripe Customer（#1126、#1400）原样交给 Core：
 // 付款记录没有 intent 时 Core 按 metadata.jobId 找到本单、核对状态、
-// 金额、币种和 Customer 后兜底关联，路由这一层不做判断。未知事件、找不到 Job 的
+// 金额、币种和 Customer 后兜底关联；intent 一致的 succeeded 也核对金额
+// 币种（SYS-041），路由这一层不做判断。未知事件、找不到 Job 的
 // 事件一律 200 忽略——返回错误只会让 Stripe 无意义地重投。
 import { existsSync } from "node:fs";
 
@@ -69,14 +70,22 @@ export async function action({
         // intent 不在 Job 的付款记录上，落进去只会误报
         // payment-intent-mismatch（#1986 验收后续第 2 条）。
         if (event.topUpId !== undefined) {
+          // 金额币种原样交给 Core 核对（SYS-041）：intent 一致但金额
+          // 币种与 Top-up 记录不符时，Core 只告警、不推进不退款。
           await getServerMarketplace().confirmTopUp(
             event.topUpId,
             event.paymentIntentId,
+            {
+              amount: event.amount,
+              currency: event.currency,
+              customer: event.customer,
+            },
           );
           break;
         }
-        // 金额币种与 Stripe Customer（#1126、#1400）：只在付款记录没有
-        // intent 时用来兜底关联，对不上时 Core 只告警、不推进。
+        // 金额币种与 Stripe Customer（#1126、#1400）：付款记录没有
+        // intent 时用来兜底关联，intent 一致时用来核对金额币种
+        //（SYS-041），对不上时 Core 只告警、不推进。
         await getServerMarketplace().confirmJobPayment(
           event.jobId,
           event.paymentIntentId,
@@ -138,9 +147,10 @@ export async function action({
       return new Response(null, { status: 400 });
     }
     if (isStripeWebhookMalformed(error)) {
-      // 签名合法但结构错误（体不是 JSON、事件壳不被 SDK 认识、event.data
-      // 缺失或不是对象，#3304 RFD-002）：不是本服务的问题，回 400 让
-      // Stripe 停止重投，不冒成 500 触发重试风暴；与验签失败同级打一行
+      // 签名合法但结构错误（体不是 JSON、体不是对象、事件壳不被 SDK
+      // 认识，#3304 RFD-002；缺 data 或 data.object 按 SYS-039 口径改回
+      // 200 ignored，不再算畸形）：不是本服务的问题，回 400 让 Stripe
+      // 停止重投，不冒成 500 触发重试风暴；与验签失败同级打一行
       // ops-alert。日志不写事件体（同上）。
       opsAlert("stripe-webhook-malformed");
       return new Response(null, { status: 400 });

@@ -1094,7 +1094,7 @@ describe("跨站防护（Origin / Referer 校验）", () => {
     expect(state.sms!.sent).toEqual([]);
   });
 
-  it("logout：跨站 Origin 403 且不清 cookie 也不作废会话；同站 Origin 照常 302 清掉并作废", async () => {
+  it("logout：跨站 Origin 400 且不清 cookie 也不作废会话；同站 Origin 照常 302 清掉并作废", async () => {
     const { logout, getCurrentUser } = await loadRoutes();
     const saved = await state.repo!.createUser({
       id: "worker-1",
@@ -1110,7 +1110,8 @@ describe("跨站防护（Origin / Referer 校验）", () => {
         Origin: "https://evil.example",
       }),
     )) as Response;
-    expect(rejected.status).toBe(403);
+    // /logout 是资源路由：跨站 Origin 回 400（app/http.server、#3632）。
+    expect(rejected.status).toBe(400);
     expect(rejected.headers.get("Set-Cookie")).toBeNull();
     // 跨站被拒时版本号不能加：退出前的 cookie 仍然有效。
     await expect(
@@ -1207,7 +1208,7 @@ describe("反向代理后的 HTTPS 来源（APP_ORIGIN）", () => {
     expect(loggedOut.headers.get("Set-Cookie")).toContain("labors_session=;");
   });
 
-  it("同样设置下跨站 Origin 仍 403：不发短信、没有 Set-Cookie", async () => {
+  it("同样设置下跨站 Origin：/login 仍 403、/logout 回 400（资源路由）：不发短信、没有 Set-Cookie", async () => {
     vi.stubEnv("APP_ORIGIN", "https://app.example.com");
     const { login, logout } = await loadRoutes();
     const evil = { Origin: "https://evil.example" };
@@ -1222,7 +1223,8 @@ describe("反向代理后的 HTTPS 来源（APP_ORIGIN）", () => {
     const rejected = (await logout.action(
       postHttp<LogoutRoute.ActionArgs>("/logout", new URLSearchParams(), evil),
     )) as Response;
-    expect(rejected.status).toBe(403);
+    // /logout 是资源路由：跨站 Origin 回 400（app/http.server、#3632）。
+    expect(rejected.status).toBe(400);
     expect(rejected.headers.get("Set-Cookie")).toBeNull();
   });
 });

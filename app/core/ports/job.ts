@@ -401,6 +401,31 @@ export interface JobRepository {
    */
   listOpenJobs(): Promise<Job[]>;
   /**
+   * 只返回 status 为 open 且 timeWindow.start ≤ until 的 Job，按 seq
+   * （插入顺序）排：与 listJobs() 按「open 且 start ≤ until」过滤后的
+   * 结果一致（#3617）。到期规则用它取超集，过期时刻（reopened 的单取
+   * end）在规则端用 JS 判定，不写进 SQL。
+   */
+  listOpenJobsStartingBy(until: Date): Promise<Job[]>;
+  /**
+   * 只返回 status 等于给定值的 Job，按 seq（插入顺序）排：与 listJobs()
+   * 按该状态过滤后的结果一致（#3617）。支付对账用它在数据库侧只取
+   * pendingPayment 的单，不把全表读进内存再过滤。
+   */
+  listJobsByStatus(status: JobStatus): Promise<Job[]>;
+  /**
+   * 只返回 status 为 open 且 newJobPushedAt 为空（新单还没推送过）的
+   * Job，按 seq（插入顺序）排：与 listJobs() 按「open 且未推送」过滤后
+   * 的结果一致（#3617）。新单推送规则用它只取待推送的单。
+   */
+  listOpenJobsNotPushed(): Promise<Job[]>;
+  /**
+   * 按 id 批量取完整 Job，按 seq（插入顺序）排：存在的 id 各返回一次
+   * （重复 id 去重），不存在的 id 跳过不抛错，ids 为空数组直接返回空
+   * 数组不发查询（#3617）。结果与 listJobs() 按 id 集合过滤后一致。
+   */
+  getJobsByIds(ids: readonly string[]): Promise<Job[]>;
+  /**
    * 抢单列表专用（#3299）：一个只读 REPEATABLE READ 事务内，先按工种
    * 粗筛取 open 单窄列候选（seq 升序）与仍生效的开放阶段（口径同
    * listActiveOpenJobPhases，#3361），交给同步的 pick 选出本页 id，

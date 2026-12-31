@@ -1654,5 +1654,68 @@ export function disputeStoreContract(
         new Set(["assignment-3"]),
       );
     });
+
+    describe("listFinanceConfirmedRefundsBetween（#3620：Bonus 候选当月财务确认全退的窄读）", () => {
+      // 2026-11 的 NZ 本地半开区间（NZDT = UTC+13）：11 月 1 日 00:00 与
+      // 12 月 1 日 00:00 NZDT。口径与 bonus-candidates.ts 条件 4 的
+      // Acceptance 一半一致（monthKeyOf 按 NZ 本地日）。
+      const FROM = new Date("2026-10-31T11:00:00.000Z");
+      const TO = new Date("2026-11-30T11:00:00.000Z");
+      const CONFIRMED_IN_MONTH = new Date("2026-11-15T20:00:00.000Z");
+
+      /** 已确认的全退裁决（confirmedAt 由用例给，提交在确认前一小时）。 */
+      function confirmedRefund(assignmentId: string, confirmedAt: Date): DisputeRecord {
+        return {
+          ...newRecord(assignmentId),
+          verdictKind: "refundRequester",
+          submittedBy: "operator-1",
+          submittedAt: new Date(confirmedAt.getTime() - 3_600_000),
+          confirmedBy: "operator-2",
+          confirmedAt,
+          resolvedAt: confirmedAt,
+        };
+      }
+
+      it("只返回 confirmedAt 在半开区间 [from, to) 的记录：from 边界返回、to 边界不返回，按写入顺序排", async () => {
+        await store.create(confirmedRefund("assignment-1", CONFIRMED_IN_MONTH));
+        await store.create(confirmedRefund("assignment-2", FROM));
+        // 区间外：from 之前（PG harness 只种到 assignment-4，to 之后的
+        // 记录被「to 当刻不返回」覆盖——半开区间同一口径）。
+        await store.create(confirmedRefund("assignment-3", new Date("2026-10-20T20:00:00.000Z")));
+        await store.create(confirmedRefund("assignment-4", TO));
+
+        expect(
+          (
+            await store.listFinanceConfirmedRefundsBetween(FROM, TO)
+          ).map((record) => record.assignmentId),
+        ).toEqual(["assignment-1", "assignment-2"]);
+      });
+
+      it("未确认（confirmedAt 为空）的全退裁决不返回", async () => {
+        await store.create({
+          ...newRecord("assignment-1"),
+          verdictKind: "refundRequester",
+          submittedBy: "operator-1",
+          submittedAt: SUBMITTED_AT,
+        });
+
+        expect(await store.listFinanceConfirmedRefundsBetween(FROM, TO)).toEqual([]);
+      });
+
+      it("非 refundRequester 的裁决（split）即使已确认也不返回", async () => {
+        await store.create({
+          ...newRecord("assignment-1"),
+          verdictKind: "split",
+          workerBps: 5_000,
+          submittedBy: "operator-1",
+          submittedAt: SUBMITTED_AT,
+          confirmedBy: "operator-2",
+          confirmedAt: CONFIRMED_IN_MONTH,
+          resolvedAt: CONFIRMED_IN_MONTH,
+        });
+
+        expect(await store.listFinanceConfirmedRefundsBetween(FROM, TO)).toEqual([]);
+      });
+    });
   });
 }
