@@ -47,6 +47,8 @@ export interface RequesterMark {
   kind: RequesterMarkKind;
   /** 本轮标记的设置时刻（仓库写库时取，重复设置会更新）。 */
   createdAt: Date;
+  /** 标记人（#3707）：以企业名义标记时是操作者 userId；不带标记人的写入与已有行是 null。 */
+  markedBy: string | null;
 }
 
 /**
@@ -133,17 +135,23 @@ export interface OpenPhaseRepository {
     boundaries: { favoriteUntil?: Date; priorityUntil?: Date },
     pushedAt: Date,
   ): Promise<void>;
-  /** 同一 (ownerId, workerId) 只留一条：后写覆盖（含 kind 改变）。 */
+  /** 同一 (ownerId, workerId) 只留一条：后写覆盖（含 kind 与 markedBy 一起覆盖，#3707）。 */
   setRequesterMark(
     ownerId: string,
     workerId: string,
     kind: RequesterMarkKind,
+    markedBy?: string | null,
   ): Promise<void>;
   /** 当前标记的 kind；没标记过返回 undefined。 */
   getRequesterMark(
     ownerId: string,
     workerId: string,
   ): Promise<RequesterMarkKind | undefined>;
+  /** 单条标记全量（#3707）：含 markedBy；没标记过返回 undefined。 */
+  getRequesterMarkDetail(
+    ownerId: string,
+    workerId: string,
+  ): Promise<RequesterMark | undefined>;
   /** 该 Worker 被各 owner 标的全部标记（#3299）：ownerId → kind，一条查询；没有标记的 owner 不在 Map 里。workerId 形状不合法返回空 Map。 */
   listRequesterMarksForWorker(
     workerId: string,

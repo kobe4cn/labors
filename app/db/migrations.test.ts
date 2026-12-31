@@ -987,3 +987,21 @@ describe("refund_dispatch_attempts 迁移：一句 CREATE TABLE、一句外键�
     ]);
   });
 });
+
+// #3707：工人标记加标记人列。只加可空列（可空、无默认值、不回填已有行），
+// 不改任何已有列。
+describe("requester_worker_marks 加 marked_by 列：一句 ADD COLUMN（#3707）", () => {
+  const files = migrationFiles().filter((name) => name.startsWith("0132_"));
+
+  it("drizzle 下有且只有一个 0132 迁移", () => {
+    expect(files, "drizzle/ 下应有且只有一个 0132_ 迁移").toHaveLength(1);
+  });
+
+  it("恰好一句 ALTER TABLE 加可空列，没有别的语句", () => {
+    const sql = readFileSync(`drizzle/${files[0]}`, "utf8");
+    const statements = sql.split("--> statement-breakpoint").map((s) => s.trim());
+    expect(statements).toEqual([
+      'ALTER TABLE "requester_worker_marks" ADD COLUMN "marked_by" text;',
+    ]);
+  });
+});
