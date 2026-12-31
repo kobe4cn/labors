@@ -13,6 +13,8 @@ export default {
   "account.link": "Account",
   "account.error.invalidCharacters":
     "The name contains characters that are not allowed.",
+  "account.error.blank":
+    "The name can't be only spaces. Leave it empty to clear it.",
   "account.error.tooLong": "The name is limited to 80 characters.",
   "account.error.invalid": "Enter a valid name.",
 };

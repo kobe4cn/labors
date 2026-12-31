@@ -86,9 +86,19 @@ function rowCells(html: string, title: string): string[][] {
   return rows;
 }
 
+/**
+ * 分页数据（#3627 loader 下发的 page / total / pageSize）：默认单页
+ *（total = 本页行数），Pager 只有一页不渲染，既有用例不受影响。
+ */
 function renderDisputes(
   rows: Row[],
   lang: Lang = "en",
+  pageData: { page: number; total: number; pageSize: number } = {
+    page: 1,
+    total: rows.length,
+    pageSize: 50,
+  },
+  search: string = "",
 ): string {
   const Stub = createRoutesStub([
     {
@@ -106,11 +116,13 @@ function renderDisputes(
   ]);
   return renderToStaticMarkup(
     <Stub
-      initialEntries={["/operator/disputes"]}
+      initialEntries={[
+        search === "" ? "/operator/disputes" : `/operator/disputes?${search}`,
+      ]}
       hydrationData={{
         loaderData: {
           "routes/operator": { lang, userId: "user-1", isFinance: false },
-          "routes/operator.disputes": { lang, rows },
+          "routes/operator.disputes": { lang, rows, ...pageData },
         },
       }}
     />,
@@ -270,5 +282,55 @@ describe("/operator/disputes 来源列：No-show 申诉（#2620，#3319 Stage �
     expect(rowCells(html, "No-show job")).toEqual([
       ["No-show", "No-show job", "已退出", "No-show 申诉"],
     ]);
+  });
+});
+
+// 分页条（#3627）：多页时显示页码与总数；翻页链接从当前 query 复制、
+// 只改 page（page=1 不写进 URL）；单页不渲染。
+describe("/operator/disputes 分页条（#3627）", () => {
+  const ROW: Row = {
+    phase: "acceptance",
+    assignmentId: "asg-pager",
+    title: "Pager job",
+    status: "disputed",
+    origin: "other",
+  };
+
+  it("单页：不渲染分页条", () => {
+    const html = renderDisputes([ROW]);
+
+    expect(html).not.toContain("Page 1 of 1");
+    expect(linkHrefsByName(html, "Next")).toEqual([]);
+  });
+
+  it("第 1 页（共 2 页 51 条）：显示页码与总数，下一页链接 ?page=2", () => {
+    const html = renderDisputes([ROW], "en", {
+      page: 1,
+      total: 51,
+      pageSize: 50,
+    });
+
+    expect(html).toContain("Page 1 of 2 · 51 total");
+    expect(linkHrefsByName(html, "Next")).toEqual([
+      "/operator/disputes?page=2",
+    ]);
+  });
+
+  it("最后一页：下一页只是占位没有链接；上一页保留其余 query、page=1 不写进 URL", () => {
+    const html = renderDisputes(
+      [ROW],
+      "zh-CN",
+      { page: 2, total: 51, pageSize: 50 },
+      "foo=bar",
+    );
+
+    expect(html).toContain("第 2 / 2 页 · 共 51 条");
+    // 上一页链接：保留 foo=bar，page 回到第 1 页时不写进 URL。
+    expect(linkHrefsByName(html, "上一页")).toEqual([
+      "/operator/disputes?foo=bar",
+    ]);
+    // 下一页已是占位 span（没有 href）。
+    expect(linkHrefsByName(html, "下一页")).toEqual([]);
+    expect(html).not.toContain("page=3");
   });
 });

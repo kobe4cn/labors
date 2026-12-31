@@ -34,7 +34,7 @@
 //（共用组件 app/worker/ban-notice.tsx，接单列表 #2010 复用）：命令层
 // myActiveBan 按 marketplace 的 clock 判定是否生效，loader 只下发理由
 // 与到期日（operatorId 不离开服务端），解除或到期后不渲染。
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useId, useRef, useState } from "react";
 import {
   Form,
   Link,
@@ -652,6 +652,10 @@ export default function WorkerMePage() {
     actionData != null &&
     actionData.intent === "sms" &&
     "profileRequired" in actionData;
+  // 表单级错误关联到表单本身（WRK-026）：profileRequired 是「Worker 还没有
+  // 资料」，三个输入框的值没错，不加 aria-invalid——focusFirstError 按
+  // aria-invalid 找聚焦目标，标在框上会把焦点带进没错的字段。
+  const smsProfileRequiredId = useId();
   const bankFailure =
     actionData != null && actionData.intent === "bank" && "errors" in actionData
       ? actionData
@@ -1110,6 +1114,7 @@ export default function WorkerMePage() {
         ref={smsFormRef}
         method="post"
         aria-label={t(lang, "worker.me.sms.section")}
+        aria-describedby={smsProfileRequired ? smsProfileRequiredId : undefined}
       >
         <input type="hidden" name="intent" value="sms-preferences" />
         <Card>
@@ -1118,7 +1123,10 @@ export default function WorkerMePage() {
             {t(lang, "worker.me.sms.description")}
           </p>
           {smsProfileRequired && (
-            <p className="mt-1.5 text-[13px] text-destructive">
+            <p
+              id={smsProfileRequiredId}
+              className="mt-1.5 text-[13px] text-destructive"
+            >
               {t(lang, "worker.me.error.profileRequired")}
             </p>
           )}

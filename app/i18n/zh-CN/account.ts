@@ -13,6 +13,7 @@ const zhCN: Record<keyof typeof enAccount, string> = {
   "account.saved": "已保存。",
   "account.link": "账号",
   "account.error.invalidCharacters": "姓名里有不允许的字符。",
+  "account.error.blank": "姓名不能只有空白；留空保存即清除。",
   "account.error.tooLong": "姓名最长 80 个字符。",
   "account.error.invalid": "请输入有效的姓名。",
 };

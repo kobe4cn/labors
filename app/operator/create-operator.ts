@@ -61,12 +61,16 @@ export async function runOperatorCreate(
     return failure(FAILURE_MESSAGES.invalidPermission);
   }
   const parsedName = parseDisplayName(argv[1]);
+  // 纯空白（blank，#3696）与空串一样按「必填」报：本命令要求显示名必填
+  // （票面参数列了显示名），放在 "error" in 之前，避免掉进 invalidDisplayName。
+  if ("error" in parsedName && parsedName.error === "blank") {
+    return failure(FAILURE_MESSAGES.missingDisplayName);
+  }
   if ("error" in parsedName) {
     return failure(FAILURE_MESSAGES.invalidDisplayName);
   }
   if (parsedName.value === null) {
-    // parseDisplayName 的 null 是「清空」语义；本命令要求显示名必填（票面
-    // 参数列了显示名），纯空白的姓名不接受。
+    // 走到这里 null 的只有空串 ""：同样按「必填」报。
     return failure(FAILURE_MESSAGES.missingDisplayName);
   }
 

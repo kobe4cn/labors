@@ -126,6 +126,26 @@ export default {
   "operator.disputeEvidence.badFaith.action.flag": "Flag",
   "operator.disputeEvidence.badFaith.action.revoke": "Revoke",
   "operator.disputeEvidence.badFaith.empty": "No flag or revocation records.",
+  // Verdict rejections card (#3670, DSP-012): every rejected finance
+  // confirmation on this dispute, in the order they happened. "Reason"
+  // is not collected or stored yet (#3645 shows a follow-up ticket), so
+  // the table has five columns only; the rejected ruling reuses the
+  // verdict wording (kind and, for splits, the worker share). Header
+  // wording avoids the bare "By" / "Time" of the Bad-faith table on
+  // purpose: e2e locators and negative assertions must stay scoped to
+  // the card.
+  "operator.disputeEvidence.section.verdictRejections": "Verdict rejections",
+  "operator.disputeEvidence.verdictRejections.empty": "No verdict rejections.",
+  "operator.disputeEvidence.verdictRejections.column.rejectedBy":
+    "Rejected by",
+  "operator.disputeEvidence.verdictRejections.column.rejectedAt":
+    "Rejected at",
+  "operator.disputeEvidence.verdictRejections.column.verdict":
+    "Rejected ruling",
+  "operator.disputeEvidence.verdictRejections.column.submittedBy":
+    "Submitted by",
+  "operator.disputeEvidence.verdictRejections.column.submittedAt":
+    "Submitted at",
   // Revoke form (#1324, part 3/3): shown in the card while the flag is
   // active; reason help text is shared with the verdict form's reason
   // (form.badFaith.reasonHelp). The success notice is brought back via a
