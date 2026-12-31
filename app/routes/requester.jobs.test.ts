@@ -2,10 +2,14 @@
 // /login?redirectTo=<原路径>，Worker 403，Requester 放行且只返回自己的行。
 // repository.server 换成内存 fake（写法同 app/routes/lang.test.ts），
 // 302 / 403 的断言写法照 app/auth/session.server.test.ts。
+import { createElement, type ComponentType } from "react";
+import { renderToStaticMarkup } from "react-dom/server";
+import { createRoutesStub } from "react-router";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
 import type { Route } from "./+types/requester.jobs";
 import type { Route as IndexRoute } from "./+types/requester.index";
+import type { loader as requesterJobsLoader } from "./requester.jobs";
 import type { InMemoryDisputeStore } from "../core/dispute";
 import { InMemoryRepository } from "../core/fakes";
 import {
@@ -112,9 +116,10 @@ async function loadRoutes() {
 
 function getJobsLoaderArgs(
   headers: Record<string, string> = {},
+  search = "",
 ): Route.LoaderArgs {
   return {
-    request: new Request("http://x/requester/jobs", { headers }),
+    request: new Request(`http://x/requester/jobs${search}`, { headers }),
     params: {},
     context: {},
   } as Route.LoaderArgs;
@@ -990,11 +995,10 @@ describe("/requester/jobs loader：按 Job 读取 Assignment（#3364）", () => 
     expect(withFew.rows[0]!.id).toBe(mine.id);
     const few = { ...repoCounted.calls };
 
-    // 100 条别的 Job 的 Assignment：别的 Requester 的单（listJobs 整表
-    // 读出，会进 visibleJobs，但不是本人也不是所属 Organization 的单，
-    // 不在传给 listAssignmentsForJobs 的 jobIds 里）逐张被 worker-2 直接
-    // 走仓库层 Grab，slot 错开时间窗（#479 的重叠拦截按工人算，同一工人
-    // 也要错开）。
+    // 100 条别的 Job 的 Assignment：别的 Requester 的单不在
+    // listRequesterJobsPage 的 requesterIds 里（整页不出现），也不在传给
+    // listAssignmentsForJobs 的 jobIds 里——逐张被 worker-2 直接走仓库层
+    // Grab，slot 错开时间窗（#479 的重叠拦截按工人算，同一工人也要错开）。
     for (const slot of Array.from({ length: 100 }, (_, i) => i + 1)) {
       const offset = slot * 3 * 3_600_000;
       const otherJob = await state.repo!.saveJob({
@@ -1476,5 +1480,509 @@ describe("/requester/jobs loader：Dispute 结案徽章（#3651，#3641 拆 1）
       [resolved.assignmentId, unresolved.assignmentId].sort(),
     );
     expect(withMany.rows).toHaveLength(3);
+  });
+});
+
+// 服务端分页（#3625，#3616 拆 3）：个人单与所属 Organization 的单合并成
+// 一个发布主体集合、一次取页（不能每个来源各分一次页），每页 50 条；
+// Assignment、账本、付款与标题翻译只看本页，查库次数与翻译条目数不随
+// 本人和全平台 Job 数增长。
+describe("/requester/jobs loader：服务端分页（#3625，#3616 拆 3）", () => {
+  /** requester-1 登录态（不建 Job，由用例自己造数）。 */
+  async function loginRequester1() {
+    const { requesterJobs, commitLogin } = await loadRoutes();
+    await state.repo!.createUser({
+      id: "requester-1",
+      phone: "+64210000001",
+      role: "requester",
+    });
+    const cookie = await commitLogin(new Request("http://x/"), "requester-1");
+    return { requesterJobs, cookie };
+  }
+
+  /** 一张 open 单。 */
+  async function saveTimedJob(
+    requesterId: string,
+    title: string,
+    publishedAt: Date,
+  ) {
+    return state.repo!.saveJob({
+      requesterId,
+      title,
+      description: { text: "Filler job", lang: "en" },
+      price: 12000,
+      timeWindow: {
+        start: new Date("2027-01-08T20:00:00Z"),
+        end: new Date("2027-01-08T22:00:00Z"),
+      },
+      status: "open",
+      publishedAt,
+    });
+  }
+
+  /** 一张待付款单（列表的两格金额取付款记录，个人行给 Pay now 数据）。 */
+  async function savePendingPaymentJob(
+    requesterId: string,
+    title: string,
+    publishedAt: Date,
+  ) {
+    return state.repo!.saveJobAwaitingPayment(
+      {
+        requesterId,
+        title,
+        description: { text: "Pay first", lang: "en" },
+        price: 30_000,
+        timeWindow: {
+          start: new Date("2027-01-08T20:00:00Z"),
+          end: new Date("2027-01-08T22:00:00Z"),
+        },
+        status: "open",
+        publishedAt,
+      },
+      { price: 30_000, fee: 1_500 },
+    );
+  }
+
+  /** requester-1 的两个 Organization：orgA 是 admin，orgB 是 member。 */
+  async function seedTwoOrganizations() {
+    const orgA = await state.repo!.createOrganizationWithAdmin(
+      {
+        name: "Alpha Fencing Ltd",
+        nzbn: "9429035681278",
+        createdAt: new Date(),
+      },
+      "requester-1",
+    );
+    await state.repo!.createUser({
+      id: "requester-2",
+      phone: "+64210000009",
+      role: "requester",
+    });
+    const orgB = await state.repo!.createOrganizationWithAdmin(
+      {
+        name: "Beta Fencing Ltd",
+        nzbn: "9429035681279",
+        createdAt: new Date(),
+      },
+      "requester-2",
+    );
+    await state.repo!.addOrganizationMember({
+      orgId: orgB.id,
+      userId: "requester-1",
+      role: "member",
+    });
+    return { orgA, orgB };
+  }
+
+  /**
+   * 51 张单按时间交错挂在三个发布主体名下：i 从 0（最早）到 50（最新），
+   * publishedAt = 2027-01-01T00:00 + i 分钟；i % 3 为 0 是个人、1 是
+   * orgA、2 是 orgB。i=0 与 i=3 的个人单是待付款（最早的落在最后一页、
+   * 第 3 张落在第 1 页），其余 open。返回按 i 索引的 id（ids[i] 第 i+1 张）。
+   */
+  async function saveInterleavedJobs(
+    personalId: string,
+    orgAId: string,
+    orgBId: string,
+  ): Promise<string[]> {
+    const ids: string[] = [];
+    const requesterIdOf = (i: number) => {
+      switch (i % 3) {
+        case 1:
+          return orgAId;
+        case 2:
+          return orgBId;
+        default:
+          return personalId;
+      }
+    };
+    for (const i of Array.from({ length: 51 }, (_, index) => index)) {
+      const title = `Job ${String(i + 1).padStart(3, "0")}`;
+      const publishedAt = new Date(Date.UTC(2027, 0, 1, 0, i, 0));
+      const pendingPayment = i % 3 === 0 && (i === 0 || i === 3);
+      const saved = pendingPayment
+        ? await savePendingPaymentJob(requesterIdOf(i), title, publishedAt)
+        : await saveTimedJob(requesterIdOf(i), title, publishedAt);
+      ids.push(saved.id);
+    }
+    return ids;
+  }
+
+  it("个人单与两个 Organization 的单交错共 51 张：第 1 页是合并后最新的 50 张（Organization 名、待付款金额照旧），第 2 页只有最早那张；别人的单一张都不出现", async () => {
+    const { requesterJobs, cookie } = await loginRequester1();
+    const { orgA, orgB } = await seedTwoOrganizations();
+    const ids = await saveInterleavedJobs("requester-1", orgA.id, orgB.id);
+    // 别人的单（个人 + 别的 Organization）也在全表里，一张都不能出现。
+    const strangerJob = await saveTimedJob(
+      "requester-2",
+      "Stranger job",
+      new Date(Date.UTC(2027, 0, 1, 2, 0, 0)),
+    );
+    const outsiderOrg = await state.repo!.createOrganizationWithAdmin(
+      {
+        name: "Outsider Ltd",
+        nzbn: "9429035681280",
+        createdAt: new Date(),
+      },
+      "requester-2",
+    );
+    const outsiderJob = await saveTimedJob(
+      outsiderOrg.id,
+      "Outsider org job",
+      new Date(Date.UTC(2027, 0, 1, 2, 1, 0)),
+    );
+
+    const first = (await requesterJobs.loader(
+      getJobsLoaderArgs({ Cookie: cookie }),
+    )) as unknown as {
+      rows: Array<{
+        id: string;
+        status: string;
+        jobPriceCents: number;
+        serviceFeeCents: number;
+        organizationName: string | null;
+      }>;
+      page: number;
+      total: number;
+      pageSize: number;
+    };
+
+    expect(first.page).toBe(1);
+    expect(first.pageSize).toBe(50);
+    expect(first.total).toBe(51);
+    expect(first.rows).toHaveLength(50);
+    // publishedAt 倒序：最新一张（i=50，orgB）在最前，最早一张（i=0）不在
+    // 第 1 页，第 1 页最后一行是 i=1（orgA）。
+    expect(first.rows[0]!.id).toBe(ids[50]);
+    expect(first.rows.at(-1)!.id).toBe(ids[1]);
+    expect(first.rows.some((row) => row.id === ids[0])).toBe(false);
+    // 别人的单一张都不出现。
+    expect(first.rows.some((row) => row.id === strangerJob.id)).toBe(false);
+    expect(first.rows.some((row) => row.id === outsiderJob.id)).toBe(false);
+    // Organization 名与各单一一对应（i=49 orgA、i=47 orgB），个人单是
+    // null（i=48）。
+    const nameOf = (id: string) => {
+      const matches = first.rows.filter((row) => row.id === id);
+      expect(matches).toHaveLength(1);
+      return matches[0]!.organizationName;
+    };
+    expect(nameOf(ids[49])).toBe("Alpha Fencing Ltd");
+    expect(nameOf(ids[48])).toBeNull();
+    expect(nameOf(ids[47])).toBe("Beta Fencing Ltd");
+    // 第 1 页上的待付款个人单（i=3）：状态与两格金额照旧取付款记录。
+    expect(first.rows.find((row) => row.id === ids[3])).toMatchObject({
+      status: "pendingPayment",
+      jobPriceCents: 30_000,
+      serviceFeeCents: 1_500,
+      organizationName: null,
+    });
+
+    const second = (await requesterJobs.loader(
+      getJobsLoaderArgs({ Cookie: cookie }, "?page=2"),
+    )) as unknown as {
+      rows: Array<{ id: string; status: string; organizationName: string | null }>;
+      page: number;
+      total: number;
+    };
+    expect(second.page).toBe(2);
+    expect(second.total).toBe(51);
+    expect(second.rows.map((row) => row.id)).toEqual([ids[0]]);
+    // 最早的这张是待付款个人单：第 2 页也照旧带付款记录的金额数据。
+    expect(second.rows[0]).toMatchObject({ status: "pendingPayment" });
+  });
+
+  it.each([
+    { raw: "0", label: "0", expectedPage: 1 },
+    { raw: "-1", label: "负数", expectedPage: 1 },
+    { raw: "abc", label: "非数字", expectedPage: 1 },
+    { raw: "99", label: "超出总页数", expectedPage: 2 },
+  ])("非法 / 越界 ?page=$label 压回第 $expectedPage 页", async ({
+    raw,
+    expectedPage,
+  }) => {
+    const { requesterJobs, cookie } = await loginRequester1();
+    const { orgA, orgB } = await seedTwoOrganizations();
+    const ids = await saveInterleavedJobs("requester-1", orgA.id, orgB.id);
+
+    const data = (await requesterJobs.loader(
+      getJobsLoaderArgs({ Cookie: cookie }, `?page=${raw}`),
+    )) as unknown as {
+      rows: Array<{ id: string }>;
+      page: number;
+      total: number;
+    };
+
+    expect(data.page).toBe(expectedPage);
+    expect(data.total).toBe(51);
+    const expectedIds =
+      expectedPage === 1
+        ? // 第 1 页：最新 50 张（ids[50] 到 ids[1]，不含最早的 ids[0]）。
+          ids.slice(1).reverse()
+        : [ids[0]];
+    expect(data.rows.map((row) => row.id)).toEqual(expectedIds);
+  });
+
+  it("越界页（?page=99 > 总页数）压回最后一页重取：listRequesterJobsPage 恰好 2 次、listJobs 0 次；合法 ?page=2 只取 1 次", async () => {
+    const { requesterJobs, cookie } = await loginRequester1();
+    const { orgA, orgB } = await seedTwoOrganizations();
+    const ids = await saveInterleavedJobs("requester-1", orgA.id, orgB.id);
+
+    const repoCounted = countingProxy(state.repo!);
+    state.repo = repoCounted.proxy;
+    const run = async (search: string) => {
+      repoCounted.reset();
+      const data = (await requesterJobs.loader(
+        getJobsLoaderArgs({ Cookie: cookie }, search),
+      )) as unknown as {
+        rows: Array<{ id: string }>;
+        page: number;
+        total: number;
+      };
+      return { data, calls: { ...repoCounted.calls } };
+    };
+
+    const overflow = await run("?page=99");
+    expect(overflow.data.page).toBe(2);
+    expect(overflow.data.total).toBe(51);
+    expect(overflow.data.rows.map((row) => row.id)).toEqual([ids[0]]);
+    expect(overflow.calls.listRequesterJobsPage).toBe(2);
+    expect(overflow.calls.listJobs).toBeUndefined();
+
+    // 合法页不重取：只取 1 次。
+    const valid = await run("?page=2");
+    expect(valid.data.page).toBe(2);
+    expect(valid.data.rows.map((row) => row.id)).toEqual([ids[0]]);
+    expect(valid.calls.listRequesterJobsPage).toBe(1);
+    expect(valid.calls.listJobs).toBeUndefined();
+  });
+
+  it("已隐藏的支付失败单不出现、也不计入总数（#1413）：50 张可见 + 1 张隐藏，?page=2 压回第 1 页", async () => {
+    const { requesterJobs, cookie } = await loginRequester1();
+    const repo = state.repo!;
+    const ids: string[] = [];
+    for (const i of Array.from({ length: 50 }, (_, index) => index)) {
+      const saved = await saveTimedJob(
+        "requester-1",
+        `Job ${String(i + 1).padStart(3, "0")}`,
+        new Date(Date.UTC(2027, 0, 1, 0, i, 0)),
+      );
+      ids.push(saved.id);
+    }
+    // 隐藏的支付失败单发布得最晚：不排除的话会占掉第 1 页最前一位、
+    // 把最早那张挤到第 2 页。
+    const hidden = await repo.saveJobAwaitingPayment(
+      {
+        requesterId: "requester-1",
+        title: "Hidden failed job",
+        description: { text: "Hidden failed", lang: "en" },
+        price: 45_000,
+        timeWindow: {
+          start: new Date("2027-01-09T20:00:00Z"),
+          end: new Date("2027-01-09T22:00:00Z"),
+        },
+        status: "open",
+        publishedAt: new Date(Date.UTC(2027, 0, 1, 2, 0, 0)),
+      },
+      { price: 45_000, fee: 2_250 },
+    );
+    await repo.setJobPaymentIntent(hidden.id, "pi_hidden_3625");
+    await repo.settleJobPayment(hidden.id, "failed", []);
+    await repo.hideFailedJob(hidden.id, new Date("2027-01-06T00:00:00Z"));
+
+    const first = (await requesterJobs.loader(
+      getJobsLoaderArgs({ Cookie: cookie }),
+    )) as unknown as {
+      rows: Array<{ id: string }>;
+      page: number;
+      total: number;
+    };
+    expect(first.page).toBe(1);
+    expect(first.total).toBe(50);
+    expect(first.rows).toHaveLength(50);
+    expect(first.rows.some((row) => row.id === hidden.id)).toBe(false);
+    // 第 1 页恰好装下全部 50 张：最新（i=49）在前、最早（i=0）在最后。
+    expect(first.rows[0]!.id).toBe(ids[49]);
+    expect(first.rows.at(-1)!.id).toBe(ids[0]);
+
+    // ?page=2 越界（总数只有一页）：压回第 1 页重取，行与第 1 页相同。
+    const overflow = (await requesterJobs.loader(
+      getJobsLoaderArgs({ Cookie: cookie }, "?page=2"),
+    )) as unknown as { rows: Array<{ id: string }>; page: number };
+    expect(overflow.page).toBe(1);
+    expect(overflow.rows.map((row) => row.id)).toEqual(
+      first.rows.map((row) => row.id),
+    );
+    // 隐藏单确实在库里（被查询口径排除了），不是造数失败导致的空过。
+    expect(await repo.getJob(hidden.id)).toBeDefined();
+  });
+
+  it("50 张与 120 张（另加别人的单）：整份 repo 调用一致，listRequesterJobsPage 每次请求 1 次、listJobs 0 次，翻译批量调用的条目数不变", async () => {
+    const { requesterJobs, cookie } = await loginRequester1();
+    const repo = state.repo!;
+    // 阅读者 zh-CN、标题英文：本页每一行都要调一次翻译，Translator 的
+    // 调用数就是批量翻译的条目数（用例自己换上 RecordingTranslator）。
+    const translator = (mockTranslation.translator = new RecordingTranslator());
+    await repo.updateUserLang("requester-1", "zh-CN");
+    const saveMyJobs = async (count: number, startMinute: number) => {
+      for (const i of Array.from({ length: count }, (_, index) => index)) {
+        await saveTimedJob(
+          "requester-1",
+          `Job ${String(startMinute + i + 1).padStart(3, "0")}`,
+          new Date(Date.UTC(2027, 0, 1, 0, startMinute + i, 0)),
+        );
+      }
+    };
+    await saveMyJobs(50, 0);
+    // 别人的单也在全表里：全平台 Job 数与本人的单数一起涨。
+    await state.repo!.createUser({
+      id: "requester-2",
+      phone: "+64210000009",
+      role: "requester",
+    });
+    await saveTimedJob(
+      "requester-2",
+      "Stranger job",
+      new Date(Date.UTC(2027, 0, 1, 5, 0, 0)),
+    );
+
+    const repoCounted = countingProxy(state.repo!);
+    state.repo = repoCounted.proxy;
+    const run = async () => {
+      repoCounted.reset();
+      const translatedBefore = translator.calls.length;
+      const data = (await requesterJobs.loader(
+        getJobsLoaderArgs({ Cookie: cookie }),
+      )) as unknown as { rows: Array<{ id: string }>; total: number };
+      return {
+        data,
+        translated: translator.calls.length - translatedBefore,
+        calls: { ...repoCounted.calls },
+      };
+    };
+
+    const firstRun = await run();
+    expect(firstRun.data.rows).toHaveLength(50);
+    // total 只计本人名下的单，别人的单不进口径。
+    expect(firstRun.data.total).toBe(50);
+    expect(firstRun.translated).toBe(50);
+    expect(firstRun.calls.listJobs).toBeUndefined();
+    expect(firstRun.calls.listRequesterJobsPage).toBe(1);
+    expect(firstRun.calls.listAssignments).toBeUndefined();
+    expect(firstRun.calls.listAssignmentsForJobs).toBe(1);
+    expect(firstRun.calls.listLedgerEntries).toBeUndefined();
+    expect(firstRun.calls.listLedgerEntriesForJobs).toBe(1);
+
+    // 本人补到 120 张（新单发布得更晚、占满第 1 页），全平台 Job 数也涨：
+    // 整份 repo 调用与翻译条目数前后一致。
+    await saveMyJobs(70, 50);
+
+    const secondRun = await run();
+    expect(secondRun.data.rows).toHaveLength(50);
+    expect(secondRun.data.total).toBe(120);
+    expect(secondRun.translated).toBe(50);
+    expect(secondRun.calls).toEqual(firstRun.calls);
+  });
+});
+
+// 页面组件（#3625）：分页条翻页链接从当前 query 复制、只改 page（page=1
+// 不写进 URL）；Pay now 只给待付款的个人行，Organization 名下的行不给
+//（付款页对它一律 404，ADR 0007）。
+describe("/requester/jobs 页面：分页条与 Pay now（#3625）", () => {
+  type JobsPageData = Awaited<ReturnType<typeof requesterJobsLoader>>;
+
+  function renderJobsPage(
+    page: ComponentType,
+    hydration: JobsPageData,
+    search = "",
+  ): string {
+    const Stub = createRoutesStub([
+      {
+        id: "page",
+        path: "/requester/jobs",
+        Component: page as ComponentType,
+      },
+    ]);
+    const query = search === "" ? "" : `?${search}`;
+    return renderToStaticMarkup(
+      createElement(Stub, {
+        initialEntries: [`/requester/jobs${query}`],
+        hydrationData: { loaderData: { page: hydration } },
+      }),
+    );
+  }
+
+  /** `href="/requester/jobs/<id>/pay"` 的出现次数（表格与卡片各渲染一次）。 */
+  function payLinkCount(html: string, jobId: string): number {
+    return html.split(`href="/requester/jobs/${jobId}/pay"`).length - 1;
+  }
+
+  it("分页条：多页时显示页码与总数；翻页链接从当前 query 复制、只改 page（page=1 不写进 URL）", async () => {
+    const { requesterJobs } = await loadRoutes();
+    const page = requesterJobs.default;
+    const row: JobsPageData["rows"][number] = {
+      id: "job-3625",
+      title: "Garden tidy-up",
+      status: "open",
+      isDelivery: false,
+      timeWindow: "1 Feb 2027, 08:00 – 10:00",
+      jobPriceCents: 12_000,
+      serviceFeeCents: 0,
+      organizationName: null,
+    };
+
+    // 第 1 页（无其余参数）：下一页链接是 ?page=2。
+    const first = renderJobsPage(
+      page,
+      { lang: "en", rows: [row], page: 1, total: 51, pageSize: 50 },
+    );
+    expect(first).toContain("Page 1 of 2 · 51 total");
+    expect(first).toContain('href="/requester/jobs?page=2"');
+
+    // 第 2 页 + 其余 query 参数：上一页保留它们、page 从 URL 里去掉；
+    // 已是最后一页，下一页只是占位、没有链接。
+    const second = renderJobsPage(
+      page,
+      { lang: "zh-CN", rows: [row], page: 2, total: 51, pageSize: 50 },
+      "foo=bar",
+    );
+    expect(second).toContain("第 2 / 2 页 · 共 51 条");
+    expect(second).toContain('href="/requester/jobs?foo=bar"');
+    expect(second).not.toContain("page=1");
+    expect(second).not.toContain("page=3");
+  });
+
+  it("Pay now 只给待付款的个人行，Organization 名下的行不给", async () => {
+    const { requesterJobs } = await loadRoutes();
+    const page = requesterJobs.default;
+    const pendingPersonal: JobsPageData["rows"][number] = {
+      id: "job-pay-1",
+      title: "Pay me",
+      status: "pendingPayment",
+      isDelivery: false,
+      timeWindow: "1 Feb 2027, 08:00 – 10:00",
+      jobPriceCents: 30_000,
+      serviceFeeCents: 1_500,
+      organizationName: null,
+    };
+    const pendingOrg: JobsPageData["rows"][number] = {
+      ...pendingPersonal,
+      id: "job-pay-2",
+      organizationName: "Kiwi Builders Ltd",
+    };
+
+    const html = renderJobsPage(
+      page,
+      {
+        lang: "en",
+        rows: [pendingPersonal, pendingOrg],
+        page: 1,
+        total: 51,
+        pageSize: 50,
+      },
+    );
+
+    // 个人行：表格与卡片各有一个 Pay now 链接；org 行一个都没有。
+    expect(payLinkCount(html, "job-pay-1")).toBe(2);
+    expect(payLinkCount(html, "job-pay-2")).toBe(0);
   });
 });

@@ -48,7 +48,6 @@ const SAME_ORIGIN_EXEMPT = new Map<string, string>([
 // 只取标题，行字段逐个下发（id / title / status），地址等其余字段不下发。
 // 按相对路径精确匹配。
 const JOB_READ_EXEMPT = new Map<string, string>([
-  ["routes/requester.jobs.tsx", "requester 自己的页面：列表 loader 直接 repo.listJobs()"],
   ["routes/requester.jobs.$jobId.tsx", "requester 自己的页面：详情 loader 直接 repo.getJob()"],
   [
     "routes/requester.jobs.$jobId.pay.tsx",
@@ -577,6 +576,10 @@ const LIST_NO_FULL_SCAN_FILES = new Map<string, string>([
   [
     "app/core/organization.ts",
     "企业 Job 列表（#3624）：listJobRowsPage 按 Requester 分页取本页 Job，不再整表读",
+  ],
+  [
+    "app/routes/requester.jobs.tsx",
+    "发单方 Job 列表（#3625）：listRequesterJobsPage 按发布主体合并分页取本页 Job，不再整表读",
   ],
   [
     "app/operator/disputes.ts",
