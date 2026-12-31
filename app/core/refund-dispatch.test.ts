@@ -2364,6 +2364,33 @@ describe("按资金来源拆退款（ADR 0018）", () => {
     );
   });
 
+  it("拆分路径的差额 30.00 被首次付款上 succeeded 的网关外退款 30.00 全部吸收：按差额（不是已退的 123.35）比较，发单方恰好收到一条 jobRefunded（#3717）", async () => {
+    const { clock, repo, payments, marketplace, notifier, job, ...intents } =
+      await setupJobWithTopUps();
+    vi.spyOn(console, "error").mockImplementation(() => {});
+    await repo.recordGatewayRefundEvent({
+      refundId: "re_manual_3717_split",
+      paymentIntentId: intents.initialIntentId,
+      amount: 3_000,
+      origin: "external",
+      status: "succeeded",
+      at: NOW,
+    });
+    await appendRefundEntry(repo, job.id, "r1", 15_335);
+
+    clock.advance(3_600_000);
+    await marketplace.advanceToNow();
+
+    expect(
+      (await repo.listGatewayRefundOutcomes([job.id])).shortfalls.map(
+        (record) => [record.refundedAmount, record.shortfall],
+      ),
+    ).toEqual([[12_335, 3_000]]);
+    expect(notificationsOf(notifier)).toEqual([
+      { userId: "r1", event: { kind: "jobRefunded", jobId: job.id } },
+    ]);
+  });
+
   it("本轮开始前来源已有退款记录：这笔来源只退「实收 − 已退」，不够的部分顺延到下一个来源", async () => {
     const { clock, repo, payments, marketplace, job, ...intents } =
       await setupJobWithTopUps();

@@ -797,11 +797,8 @@ export function refundDispatchRule(deps: {
           entry.amount - remaining,
         );
         if (shortfallRecorded) {
-          recordShortfallByJob(
-            entry.jobId,
-            shortfallIntentId,
-            entry.amount - remaining,
-          );
+          // 记的是差额（没退出去的 remaining），不是已退的合计
+          recordShortfallByJob(entry.jobId, shortfallIntentId, remaining);
           return "shortfall";
         }
         return "blocked";
