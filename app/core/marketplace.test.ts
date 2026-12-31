@@ -53,6 +53,7 @@ import {
   EXPIRY_REMINDER_MAX_ATTEMPTS,
 } from "./marketplace/expiry-reminder";
 import { useZeroPaymentFee } from "../test/fee-rate-fixtures";
+import { countingProxy } from "../test/counting-proxy";
 import { localDayKey } from "../i18n/datetime";
 import { ACCEPTANCE_REMINDER_MAX_ATTEMPTS } from "./marketplace/acceptance";
 import { preconditionOf } from "./marketplace/shared";
@@ -19492,7 +19493,7 @@ describe("过期前 24 小时加价提醒（advanceToNow，#392）", () => {
     const first = await ctx.marketplace.publishJob(publishInput("r1"));
     const second = await ctx.marketplace.publishJob(publishInput("r2"));
 
-    // listJobs 按发布顺序处理：第一张 Job 记时间时仓库抛错
+    // 窄读按发布顺序（seq）返回：第一张 Job 记时间时仓库抛错
     vi.spyOn(ctx.repo, "transitionOpenJobWithEntries").mockImplementationOnce(() => {
       throw new TypeError("boom");
     });
@@ -19643,6 +19644,90 @@ describe("过期前 24 小时加价提醒（advanceToNow，#392）", () => {
     expect(
       (await ctx.marketplace.getJob(job.id))?.expiryReminderAttempts,
     ).toBe(1);
+  });
+
+  it("窄读（#3618）：候选只经 listOpenJobsStartingBy 取、listJobs 0 次；不在候选状态或窗口外的单不被读到，提醒结果与没有这些单时逐项相同", async () => {
+    // proxy 包住同一个 repo 交给 setup：默认 dueRules 为空，advance 里
+    // 只有内置 remindExpiryDue 调这个方法，计数就是 1 次
+    const repo = new InMemoryRepository();
+    const counted = countingProxy(repo);
+    const ctx = await setup({ repo: counted.proxy });
+    await ensureRequester(ctx, "r1");
+    // start 距发布 20 小时：发布后第一次推进（时钟还在 NOW）就在提醒窗口
+    // （start − 24h ≤ now < start）内
+    const start = new Date(NOW.getTime() + 20 * 3600_000);
+    const job = await ctx.marketplace.publishJob({
+      ...publishInput("r1"),
+      timeWindow: { start, end: new Date(start.getTime() + 4 * 3600_000) },
+    });
+    // 噪声单 repo 直存：grabbed（已被人抢走）/ cancelled / expired 的
+    // start 都在提醒窗口内，只是 status 不在窄读候选里
+    const inWindow = {
+      start,
+      end: new Date(start.getTime() + 4 * 3600_000),
+    };
+    const saveNoise = (
+      status: "grabbed" | "cancelled" | "expired" | "open",
+      timeWindow: { start: Date; end: Date },
+    ) =>
+      ctx.repo.saveJob({
+        requesterId: "r1",
+        title: "Noise",
+        description: { text: "Noise", lang: "en" },
+        price: 10_000,
+        timeWindow,
+        status,
+        publishedAt: NOW,
+      });
+    const grabbed = await saveNoise("grabbed", inWindow);
+    const cancelled = await saveNoise("cancelled", inWindow);
+    const expiredNoise = await saveNoise("expired", inWindow);
+    // 还没进窗口的 open 单：start 晚于窄读参数（now + 24h），窄读不带回
+    const futureOpen = await saveNoise("open", {
+      start: new Date(NOW.getTime() + 48 * 3600_000),
+      end: new Date(NOW.getTime() + 52 * 3600_000),
+    });
+    // start 已过的 open 单：窄读会带回，但「now < start」的判定必须留下
+    // 它（越过 start 的单交给过期规则，不再提醒）——删掉判定它会被误
+    // 提醒，本用例变红
+    const pastOpen = await saveNoise("open", {
+      start: new Date(NOW.getTime() - 3600_000),
+      end: new Date(NOW.getTime() + 3 * 3600_000),
+    });
+
+    const startingBySpy = vi.spyOn(repo, "listOpenJobsStartingBy");
+    counted.reset();
+    startingBySpy.mockClear();
+    await ctx.marketplace.advanceToNow();
+
+    // 整表读 0 次；窄读恰好 1 次，参数是 now + 提前量（EXPIRY_REMINDER_LEAD_MS）
+    expect(counted.calls.listJobs).toBeUndefined();
+    expect(counted.calls.listOpenJobsStartingBy).toBe(1);
+    expect(startingBySpy).toHaveBeenCalledTimes(1);
+    expect(startingBySpy.mock.calls[0]![0]).toEqual(
+      new Date(NOW.getTime() + EXPIRY_REMINDER_LEAD_MS),
+    );
+    // 窄读返回值里没有噪声单：候选内的只有 due 单与 start 已过的 open 单
+    const candidates: Job[] = await startingBySpy.mock.results[0]!.value;
+    expect(candidates.map((candidate) => candidate.id)).toEqual([
+      job.id,
+      pastOpen.id,
+    ]);
+
+    // 提醒结果与没有噪声单时逐项相同：恰好一条短信给 r1、记下送达时间
+    expect(ctx.sms.sent).toHaveLength(1);
+    expect(ctx.sms.sent[0].phone).toBe(
+      (await ctx.repo.getUser("r1"))?.phone,
+    );
+    expect(
+      (await ctx.marketplace.getJob(job.id))?.expiryReminderSentAt,
+    ).toEqual(ctx.clock.now());
+    // 噪声单没被提醒：start 已过的 open 单也不发（其余 status 原样）
+    for (const noise of [grabbed, cancelled, expiredNoise, futureOpen, pastOpen]) {
+      expect(
+        (await ctx.marketplace.getJob(noise.id))?.expiryReminderSentAt,
+      ).toBeUndefined();
+    }
   });
 });
 
@@ -23067,6 +23152,70 @@ describe("confirmTopUp：Variation Top-up 到账（#1989）", () => {
     ).toEqual(assignment.variations);
   });
 
+  it("事件 PI 一致但金额差 1 分：打同一个告警返回，不退款、不改状态、不记账（SYS-041）", async () => {
+    const {
+      marketplace,
+      repo,
+      payments,
+      notifier,
+      assignment,
+      topUpId,
+      paymentIntentId,
+    } = await seedPendingVariationOn();
+    const ledgerBefore = await marketplace.getLedger();
+    const notificationsBefore = notifier.items.length;
+    const refundSpy = vi.spyOn(payments, "refund");
+    const error = vi.spyOn(console, "error").mockImplementation(() => {});
+
+    try {
+      // 事件金额比 Top-up 记录上的三项合计（amount + fee，paymentFee 0）
+      // 少 1 分
+      await marketplace.confirmTopUp(topUpId, paymentIntentId, {
+        amount: VARIATION_AMOUNT + VARIATION_FEE - 1,
+        currency: "nzd",
+      });
+      // 整行与 intent 不一致同一文案：只有 topUpId 与 intentId
+      expect(error.mock.calls).toEqual([
+        [
+          `[ops-alert] topup-intent-mismatch topUpId=${topUpId} intentId=${paymentIntentId}`,
+        ],
+      ]);
+    } finally {
+      error.mockRestore();
+    }
+
+    expect(refundSpy).not.toHaveBeenCalled();
+    expect(await marketplace.getLedger()).toEqual(ledgerBefore);
+    expect(notifier.items).toHaveLength(notificationsBefore);
+    expect((await repo.getTopUp(topUpId))?.status).toBe("pending");
+    // Variation 状态不变
+    expect(
+      (await marketplace.getAssignment(assignment.id))?.variations,
+    ).toEqual(assignment.variations);
+  });
+
+  it("事件 PI 一致且金额币种一致：照常批准记账（SYS-041 正向对照，charged 传 webhook 形状）", async () => {
+    const { marketplace, repo, clock, job, topUpId, paymentIntentId } =
+      await seedPendingVariationOn();
+    clock.advance(90 * 1000);
+    const now = clock.now();
+
+    await marketplace.confirmTopUp(topUpId, paymentIntentId, {
+      amount: VARIATION_AMOUNT + VARIATION_FEE,
+      currency: "nzd",
+    });
+
+    expect((await repo.getTopUp(topUpId))?.status).toBe("applied");
+    const entries = await marketplace.getLedger();
+    expect(entries.slice(-2).map((e) => [e.amount, e.memo])).toEqual([
+      [VARIATION_AMOUNT, "Variation"],
+      [VARIATION_FEE, "Variation Service Fee"],
+    ]);
+    expect(entries.slice(-1)[0]?.at).toEqual(now);
+    // Variation 不改 Job 价格（ADR 0004：差额在 Acceptance 计入 Worker 应付）
+    expect((await marketplace.getJob(job.id))?.price).toBe(10_000);
+  });
+
   it("Variation 已被拒：全额退回，Top-up 转 refunded，Variation 状态不变、账本不变、不发批准通知", async () => {
     const {
       marketplace,
@@ -24814,15 +24963,35 @@ describe("confirm / fail 核对 paymentIntentId，乱序时 paymentFailed 转回
       expect(notifier.items).toEqual([]);
     });
 
-    it("记录已有同一个 intent：核对以 intent 为准，金额币种不符、没带 charged 都照常推进", async () => {
+    it("记录已有同一个 intent：没带 charged 照常推进（进程内可信调用）；金额币种不符不推进、打 payment-intent-mismatch（SYS-041）", async () => {
       const { marketplace, repo } = await setup();
       const jobId = await jobWithoutIntent(repo);
       await repo.setJobPaymentIntent(jobId, "pi_mine");
 
-      await marketplace.confirmJobPayment(jobId, "pi_mine", { amount: 1, currency: "aud" });
-      await marketplace.failJobPayment(jobId, "pi_mine", undefined, { amount: 1, currency: "aud" });
-
+      // 没带 charged：进程内可信调用（Fake 网关、对账），不核对金额币种
+      await marketplace.confirmJobPayment(jobId, "pi_mine");
       expect((await marketplace.getJob(jobId))?.status).toBe("open");
+      expect(await marketplace.getLedger()).toHaveLength(2);
+
+      // 另一单：intent 一致但金额币种不符（SYS-041）——不推进、打告警
+      const jobId2 = await jobWithoutIntent(repo);
+      await repo.setJobPaymentIntent(jobId2, "pi_mine2");
+      const error = vi.spyOn(console, "error").mockImplementation(() => {});
+      try {
+        await marketplace.confirmJobPayment(jobId2, "pi_mine2", {
+          amount: 1,
+          currency: "aud",
+        });
+        expect(error.mock.calls).toEqual([
+          [
+            `[ops-alert] payment-intent-mismatch jobId=${jobId2} intentId=pi_mine2 callback=succeeded`,
+          ],
+        ]);
+      } finally {
+        error.mockRestore();
+      }
+      expect((await marketplace.getJob(jobId2))?.status).toBe("pendingPayment");
+      // 账本仍是第一单的两笔，第二单一笔未记
       expect(await marketplace.getLedger()).toHaveLength(2);
     });
 

@@ -16,6 +16,10 @@
 // 7) app/ 与 scripts/ 的生产代码不整表读账本（#3578）：同样随全平台账目
 //    数量增长（#1101），改用 app/core/ports/ledger.ts 的
 //    listLedgerEntriesForJobs / listLedgerEntriesForAccounts 窄查询端口。
+// 8) 按 Job 挑「当前 Assignment」不许用 .find(abandonedAt === undefined)
+//    （#3640）：No-show 行不写 abandonedAt（两者互斥），这样挑行会拿到
+//    已判 No-show 的旧行，改用 app/core/marketplace/shared.ts 的
+//    currentAssignmentForJob。
 import { readdirSync, readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { join, relative, sep } from "node:path";
@@ -113,10 +117,6 @@ const LEDGER_FULL_SCAN_EXEMPT = new Map<string, string>([
   [
     "app/core/marketplace/recovery-actions.ts",
     "listRecoveries 统计全平台 Recovery 余额（ADR 0012）：一次拿到所有 Worker 的待扣回金额，按单读要遍历全平台的单",
-  ],
-  [
-    "app/operator/bonus-candidates.server.ts",
-    "Bonus 候选统计：整月全平台账目统计，按单读要把全平台的单各读一遍才能算出同一个结果",
   ],
   [
     "app/core/warranty-claim.ts",
@@ -561,5 +561,186 @@ describe("代码约定：生产代码不整表读账本（#3578）", () => {
     },
   ])("整表读账本扫描：$label", ({ path, source, expected }) => {
     expect(findLedgerFullScans(path, source)).toEqual(expected);
+  });
+});
+
+// 按 Job 挑「当前 Assignment」的取行守卫（#3640）：`.find(` 的谓词只用
+// abandonedAt === undefined 挑行就红——No-show 行不写 abandonedAt（两者
+// 互斥，app/core/ports/assignment.ts），重新放出后旧 No-show 行还在，这样
+// 挑到的是已判 No-show 的旧行（第八轮 LEDG-031：发单方确认验收 409）。
+// 先去注释再折叠空白后整篇匹配——生产代码里 find( 的谓词几乎都跨行写。
+const STALE_ASSIGNMENT_FIND =
+  /\.find\((?:[^();]|\([^()]*\))*?abandonedAt === undefined/;
+
+// 允许 `.find(` 谓词里出现 abandonedAt === undefined 的文件（#3640）：键为
+// 仓库根相对路径，以 / 结尾的键按前缀匹配，其余精确匹配。新加豁免必须
+// 在这里写明理由。
+const STALE_ASSIGNMENT_FIND_EXEMPT = new Map<string, string>([
+  [
+    "app/core/marketplace/shared.ts",
+    "currentAssignmentForJob 的实现本身：口径（abandonedAt === undefined 的行里取 seq 最大的一条）就定义在这里",
+  ],
+  [
+    "app/core/fakes/",
+    "InMemory 替身只给测试用（由 app/no-fakes-in-production.test.ts 守住），存储语义由替身自行定义",
+  ],
+  [
+    'app/operator/job-detail.ts',
+    "currentAssignment 的谓词另排除了 status !== \"withdrawn\"（No-show 行也是 withdrawn），不会取到 No-show 旧行",
+  ],
+  [
+    "app/requester/cancel-settlement.ts",
+    "问的是「有无活跃行」（.some 且同时排除 noShowAt），不承担按 Job 挑当前 Assignment 的职责",
+  ],
+  [
+    "app/routes/worker.assignments.$assignmentId.tsx",
+    "单行状态守卫：Assignment 已按 id / latest 取定，这里只判断这一行的状态，不是按 Job 挑行",
+  ],
+  [
+    "app/core/marketplace/assignments.ts",
+    "Assignment 事件流的过滤，不是按 Job 挑当前 Assignment",
+  ],
+  [
+    "app/db/seed-demo.ts",
+    "演示种子数据：离线一次性跑的 seed 脚本（不在请求路径上），按已有演示数据的现状补齐关联记录",
+  ],
+]);
+
+function findStaleAssignmentFinds(relPath: string, source: string): string[] {
+  if (isFullScanExempt(relPath, STALE_ASSIGNMENT_FIND_EXEMPT)) return [];
+  const violations: string[] = [];
+  const folded = stripComments(source).replace(/\s+/g, " ");
+  for (const match of folded.matchAll(new RegExp(STALE_ASSIGNMENT_FIND.source, "g"))) {
+    const snippet = match[0].length > 120 ? `${match[0].slice(0, 120)}…` : match[0];
+    violations.push(
+      `${relPath} — ${snippet}` +
+        `。.find( 只用 abandonedAt === undefined 按 Job 挑 Assignment，会拿到已判 No-show 的旧行` +
+        `（No-show 不写 abandonedAt，重新放出后旧行还在，#3640），` +
+        `改用 app/core/marketplace/shared.ts 的 currentAssignmentForJob。` +
+        `确实必须这样挑行的，加进本测试的 STALE_ASSIGNMENT_FIND_EXEMPT 并注明理由。`,
+    );
+  }
+  return violations;
+}
+
+describe("代码约定：挑当前 Assignment 不许只用 abandonedAt === undefined（#3640）", () => {
+  it("app/ 与 scripts/ 的非测试源码不得出现 .find(abandonedAt === undefined)（豁免名单外）", () => {
+    const files = listFullScanFiles();
+    // 防扫描空过：真的扫到了文件，覆盖 scripts/；豁免名单里的文件都在扫描
+    // 范围内（豁免是名单放行，不是没扫到）；契约测试辅助与 app/test/ 不在范围内。
+    expect(files.length).toBeGreaterThan(0);
+    expect(files.some((file) => file.path.startsWith("scripts/"))).toBe(true);
+    const paths = files.map((file) => file.path);
+    for (const key of STALE_ASSIGNMENT_FIND_EXEMPT.keys()) {
+      if (key.endsWith("/")) {
+        expect(paths.some((p) => p.startsWith(key)), key).toBe(true);
+      } else {
+        expect(paths, key).toContain(key);
+      }
+    }
+    expect(files.flatMap(({ path, source }) => findStaleAssignmentFinds(path, source))).toEqual([]);
+  });
+
+  it.each([
+    {
+      label: "action 里按 jobId 挑行（requester.jobs.$jobId.tsx 修复前的写法）→ 违规",
+      path: "app/routes/requester.jobs.$jobId.tsx",
+      source:
+        "const assignment = assignments.find(\n" +
+        "      (a) => a.jobId === job.id && a.abandonedAt === undefined,\n" +
+        "    );",
+      expectPath: true,
+    },
+    {
+      label: "拉黑 / 收藏时挑接单工人（requester.workers.tsx 修复前的写法）→ 违规",
+      path: "app/routes/requester.workers.tsx",
+      source:
+        "const assignment = access.assignments.find(\n" +
+        "    (a) => a.jobId === jobId && a.abandonedAt === undefined,\n" +
+        "  );",
+      expectPath: true,
+    },
+    {
+      label: "照片放行挑本单 Assignment（photos.tsx 修复前的写法）→ 违规",
+      path: "app/routes/photos.tsx",
+      source: "workerPhotoAccessFor(\n              repo,\n              job,\n              user,\n              onJob.find((a) => a.abandonedAt === undefined),\n            );",
+      expectPath: true,
+    },
+    {
+      label: "谓词另排除 withdrawn（job-detail.ts 的正确写法）→ 走豁免名单，不在非豁免文件里放行",
+      path: "app/routes/demo.tsx",
+      source:
+        "assignments.find(\n" +
+        "    (a) =>\n" +
+        "      a.jobId === jobId &&\n" +
+        "      a.abandonedAt === undefined &&\n" +
+        '      a.status !== "withdrawn",\n' +
+        "  );",
+      expectPath: true,
+    },
+    {
+      label: "currentAssignmentForJob( → 不算",
+      path: "app/routes/demo.tsx",
+      source: "const assignment = currentAssignmentForJob(assignments, job.id);",
+      expectPath: false,
+    },
+    {
+      label: ".some( 问有无活跃行（cancel-settlement.ts 的写法）→ 不算",
+      path: "app/routes/demo.tsx",
+      source:
+        "const hasActiveAssignment = assignments.some(\n" +
+        "    (a) =>\n" +
+        "      a.jobId === job.id &&\n" +
+        "      a.abandonedAt === undefined &&\n" +
+        "      a.noShowAt === undefined,\n" +
+        "  );",
+      expectPath: false,
+    },
+    {
+      label: "单行状态守卫（不按 Job 挑行）→ 不算",
+      path: "app/routes/demo.tsx",
+      source:
+        "const cancelledByRequester =\n" +
+        '    assignment.status === "withdrawn" &&\n' +
+        '    job.status === "cancelled" &&\n' +
+        "    assignment.abandonedAt === undefined;",
+      expectPath: false,
+    },
+    {
+      label: "只在注释里提及（行注释与块注释）→ 不算",
+      path: "app/routes/demo.tsx",
+      source:
+        "// 以前走 .find((a) => a.abandonedAt === undefined)\n" +
+        "/* onJob.find((a) => a.abandonedAt === undefined) */\n" +
+        "const assignment = currentAssignmentForJob(onJob, job.id);",
+      expectPath: false,
+    },
+    {
+      label: "豁免精确路径（app/operator/job-detail.ts）→ 不算",
+      path: "app/operator/job-detail.ts",
+      source:
+        "return assignments.find(\n" +
+        "    (a) =>\n" +
+        "      a.jobId === jobId &&\n" +
+        "      a.abandonedAt === undefined &&\n" +
+        '      a.status !== "withdrawn",\n' +
+        "  );",
+      expectPath: false,
+    },
+    {
+      label: "豁免前缀路径（app/core/fakes/ 子目录）→ 不算",
+      path: "app/core/fakes/repository/assignment.ts",
+      source: "const row = this.assignments.find((a) => a.abandonedAt === undefined);",
+      expectPath: false,
+    },
+  ])("挑行守卫扫描：$label", ({ path, source, expectPath }) => {
+    const violations = findStaleAssignmentFinds(path, source);
+    if (expectPath) {
+      expect(violations).toHaveLength(1);
+      expect(violations[0]).toContain(path);
+      expect(violations[0]).toContain("currentAssignmentForJob");
+    } else {
+      expect(violations).toEqual([]);
+    }
   });
 });

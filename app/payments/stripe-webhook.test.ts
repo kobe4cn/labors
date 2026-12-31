@@ -910,12 +910,14 @@ function signedRaw(
   };
 }
 
-// 签名合法但结构错误（#3304 RFD-002）：constructEvent 验签通过后不校验
-// 结构——体不是 JSON 的 SyntaxError、事件壳没有 data（SDK 只做壳提取，
-// data === undefined 照样构造成功）、data 不是对象（下面的 .object 会
-// TypeError 冒成 500）都要包成 StripeWebhookMalformedError，让路由回
-// 400 让 Stripe 停止重投，而不是 500。验签错必须原样抛、不被误包——
-// 那半边在上面「验签失败」的 describe。
+// 签名合法后的结构分界（#3304 RFD-002、第八轮 SYS-039 拍板口径）：体
+// 不是 JSON 的 SyntaxError、整个体不是对象（数组、数字、字符串、null）
+// 都包成 StripeWebhookMalformedError，让路由回 400 让 Stripe 停止重投，
+// 而不是 500；是事件对象但缺 data、或 data 不是对象（含 data 为 "x"、
+// data 为数组——isRecord 对数组也返回 true，落到 object 缺失的同一路）
+// 按「缺 data.object」ignored 回 200——没有可推进的内容，回 400 只会让
+// Stripe 无意义地重投。验签错必须原样抛、不被误包——那半边在上面
+// 「验签失败」的 describe。
 describe("parseStripeEvent：签名合法但结构错误（#3304 RFD-002）", () => {
   it("体不是 JSON → 抛 StripeWebhookMalformedError（cause 保留 SyntaxError），不是验签错", () => {
     const { body, signature } = signedRaw("not-json{{");
@@ -928,38 +930,35 @@ describe("parseStripeEvent：签名合法但结构错误（#3304 RFD-002）", ()
     expect(isStripeSignatureError(thrown)).toBe(false);
   });
 
-  it("合法 JSON 但事件壳没有 data → 抛 StripeWebhookMalformedError", () => {
-    const { body, signature } = signedRaw(
-      JSON.stringify({
-        id: "evt_860",
-        type: "payment_intent.succeeded",
-        object: "event",
-      }),
-    );
+  it.each([
+    {
+      label: "事件壳没有 data",
+      event: { id: "evt_860", type: "payment_intent.succeeded", object: "event" },
+    },
+    { label: "空对象 {}", event: {} },
+    { label: "只有不认识的 type", event: { type: "x" } },
+    {
+      label: "有 type 没 data",
+      event: { type: "payment_intent.succeeded" },
+    },
+    {
+      label: "data 是字符串",
+      event: { id: "evt_860", type: "payment_intent.succeeded", data: "nope" },
+    },
+    {
+      label: "data 是数组",
+      event: { id: "evt_860", type: "payment_intent.succeeded", data: [] },
+    },
+  ])(
+    "$label → ignored（SYS-039：缺 data 或 data.object 回 200，不回 400）",
+    ({ event }) => {
+      const { body, signature } = signedRaw(JSON.stringify(event));
 
-    const thrown = thrownBy(() => parseStripeEvent(body, signature, SECRET));
-
-    expect(isStripeWebhookMalformed(thrown)).toBe(true);
-    expect((thrown as Error).name).toBe("StripeWebhookMalformedError");
-    expect(isStripeSignatureError(thrown)).toBe(false);
-  });
-
-  it("data 不是对象（字符串）→ 抛 StripeWebhookMalformedError", () => {
-    const { body, signature } = signedRaw(
-      JSON.stringify({
-        id: "evt_860",
-        type: "payment_intent.succeeded",
-        object: "event",
-        data: "nope",
-      }),
-    );
-
-    const thrown = thrownBy(() => parseStripeEvent(body, signature, SECRET));
-
-    expect(isStripeWebhookMalformed(thrown)).toBe(true);
-    expect((thrown as Error).name).toBe("StripeWebhookMalformedError");
-    expect(isStripeSignatureError(thrown)).toBe(false);
-  });
+      expect(parseStripeEvent(body, signature, SECRET)).toEqual({
+        kind: "ignored",
+      });
+    },
+  );
 
   it.each([
     { label: "体为 JSON null", raw: "null" },

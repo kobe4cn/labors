@@ -115,7 +115,10 @@ import {
   guaranteeReconCard,
 } from "./support/reconciliation";
 import { fullPageScreenshot } from "./support/screenshot";
-import { postStripeWebhookEvent } from "./support/stripe-webhook";
+import {
+  postRawStripeWebhookBody,
+  postStripeWebhookEvent,
+} from "./support/stripe-webhook";
 import {
   chooseJobSort,
   gotoOpenJobCard,
@@ -5221,6 +5224,10 @@ test.describe.serial("主链路", () => {
       intentId: string,
       metadata: Record<string, string>,
       eventId: string,
+      charged: { amount: number; currency: string } = {
+        amount: 3265,
+        currency: "nzd",
+      },
     ) =>
       postStripeWebhookEvent(page.request, {
         id: eventId,
@@ -5229,8 +5236,11 @@ test.describe.serial("主链路", () => {
           id: intentId,
           object: "payment_intent",
           // 实收三项合计 3000 + 150 + 115（#2964 起补付的 PI 收支付手续费）。
-          amount: 3265,
-          currency: "nzd",
+          // succeeded 按实收 amount_received 核对（SYS-041）：缺了会被
+          // 判金额不符、Top-up 不生效。
+          amount: charged.amount,
+          amount_received: charged.amount,
+          currency: charged.currency,
           customer: null,
           metadata,
         },
@@ -5260,10 +5270,49 @@ test.describe.serial("主链路", () => {
       page.getByText("Job price", { exact: true }).first().locator(".."),
     ).toContainText("NZ$120.00");
 
+    // intent 一致但实收少 1 分 / 币种是 aud 的 succeeded（SYS-041，
+    // #3630）：都回 200（不让 Stripe 重投），但 Top-up 仍 pending、Job
+    // 价格不变、账本不多一行；详情页仍显示原价。
+    const metadata = { jobId: job.id, topUpId: topUp.id };
+    for (const [eventId, charged] of [
+      ["evt_e2e_topup_short", { amount: 3264, currency: "nzd" }],
+      ["evt_e2e_topup_aud", { amount: 3265, currency: "aud" }],
+    ] as const) {
+      expect(
+        await postIntentEvent(
+          "payment_intent.succeeded",
+          intentId,
+          metadata,
+          eventId,
+          charged,
+        ),
+      ).toBe(200);
+    }
+    expect(await ledgerOf(job.id)).toEqual(ledgerBefore);
+    expect((await repo.getTopUp(topUp.id))?.status).toBe("pending");
+    expect((await repo.getJob(job.id))?.price).toBe(12000);
+    await page.reload();
+    await expect(
+      page.getByText("Job price", { exact: true }).first().locator(".."),
+    ).toContainText("NZ$120.00");
+
+    // 结构口径（SYS-039，#3630）：签名有效、是对象但缺 data（含 {}）
+    // 按 ignored 回 200；体不是对象或不是 JSON 仍回 400。都不动账本。
+    for (const body of [
+      "{}",
+      JSON.stringify({ type: "x" }),
+      JSON.stringify({ type: "payment_intent.succeeded" }),
+    ]) {
+      expect(await postRawStripeWebhookBody(page.request, body)).toBe(200);
+    }
+    for (const body of ["[]", '"x"', "null", "42", "not json{"]) {
+      expect(await postRawStripeWebhookBody(page.request, body)).toBe(400);
+    }
+    expect(await ledgerOf(job.id)).toEqual(ledgerBefore);
+
     // succeeded（带 topUpId）：200；Job 改成 NZ$150、账本多 Secured
     // Amount NZ$30、Service Fee NZ$1.50 与 Payment Fee NZ$1.15 三笔、
     // Top-up 转 applied。
-    const metadata = { jobId: job.id, topUpId: topUp.id };
     expect(
       await postIntentEvent(
         "payment_intent.succeeded",

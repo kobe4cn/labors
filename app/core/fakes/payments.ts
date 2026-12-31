@@ -100,6 +100,13 @@ export class FakePaymentGateway implements PaymentGateway {
 
   /** nextRefundPending 的旋钮状态：只作用一次（#2945）。 */
   private nextRefundPendingOnce = false;
+  /** rejectRefundsFor 的旋钮状态：按 PaymentIntent 持续生效（#3633）。 */
+  private readonly refundRejections = new Map<string, Error>();
+  /**
+   * 各 PaymentIntent 被拒的 refund() 调用次数（含跨轮重试）：被拒的调用
+   * 不往 refunds 记（没有退款对象），「只调了网关几次」靠它断言。
+   */
+  readonly refundRejectionAttempts = new Map<string, number>();
   private nextReference = 1;
   /**
    * 网关上的退款，按退款号（#2091）：refund() 发出的与
@@ -133,6 +140,22 @@ export class FakePaymentGateway implements PaymentGateway {
    */
   failNextRefund(error?: Error): void {
     this.nextRefundError = error ?? new Error("payment gateway refund failed");
+  }
+
+  /**
+   * 让某个 PaymentIntent 的 refund 持续抛给定的错误（#3633），模拟
+   * Stripe 明确拒绝创建退款（卡错误、参数错误这类重试也不会过的拒绝）：
+   * 命中时抛 error、不往 refunds 记（请求被拒，没有退款对象）。与只作用
+   * 一次的 failNextRefund 不同，它跨轮持续生效——测「拒绝后不再重试」
+   * 用。clearRefundRejections() 清除。
+   */
+  rejectRefundsFor(paymentIntentId: string, error: Error): void {
+    this.refundRejections.set(paymentIntentId, error);
+  }
+
+  /** 清掉 rejectRefundsFor 的全部拒绝（如 Operator 处理后重派成功）。 */
+  clearRefundRejections(): void {
+    this.refundRejections.clear();
   }
 
   /**
@@ -394,6 +417,16 @@ export class FakePaymentGateway implements PaymentGateway {
       const error = this.nextRefundError;
       this.nextRefundError = undefined;
       throw error;
+    }
+    // 拒绝旋钮同样先于幂等重放的判断：Stripe 对同一笔退款的拒绝是
+    // 确定性的，重放撞上它还是被拒。计数在抛错之前。
+    const rejection = this.refundRejections.get(input.paymentIntentId);
+    if (rejection !== undefined) {
+      this.refundRejectionAttempts.set(
+        input.paymentIntentId,
+        (this.refundRejectionAttempts.get(input.paymentIntentId) ?? 0) + 1,
+      );
+      throw rejection;
     }
     const intent = this.findIntent(input.paymentIntentId);
     // 幂等键已过期（expireIdempotencyKeys）的旧退款不参与重放：同一个

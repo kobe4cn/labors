@@ -2509,9 +2509,7 @@ export async function action({ request, params }: Route.ActionArgs) {
     // 本单在用的 Assignment（跳过 Abandonment 的旧记录，#775）。没有
     // Assignment 的单不可能已验收，按冲突处理而不是 404（能走到这里的
     // 通常是状态已被别处推进）。
-    const assignment = assignments.find(
-      (a) => a.jobId === job.id && a.abandonedAt === undefined,
-    );
+    const assignment = currentAssignmentForJob(assignments, job.id);
     if (assignment === undefined) {
       return data({ conflict: true, intent: "rate" as const }, { status: 409 });
     }
@@ -2562,9 +2560,7 @@ export async function action({ request, params }: Route.ActionArgs) {
     // Assignment（跳过 Abandonment 的旧记录，#775）。没有 Assignment 的
     // 单不可能有待批准 Variation，按冲突处理而不是 404（能走到这里的
     // 通常是状态已被别处推进）。
-    const assignment = assignments.find(
-      (a) => a.jobId === job.id && a.abandonedAt === undefined,
-    );
+    const assignment = currentAssignmentForJob(assignments, job.id);
     if (assignment === undefined) {
       return data({ conflict: true, intent }, { status: 409 });
     }
@@ -2654,9 +2650,7 @@ export async function action({ request, params }: Route.ActionArgs) {
     // 那条 Assignment（跳过 Abandonment 的旧记录，#775）。没有
     // Assignment 的单不可能处于 evidenceSubmitted，按冲突处理而不是
     // 404（能走到这里的通常是状态已被别处推进）。
-    const assignment = assignments.find(
-      (a) => a.jobId === job.id && a.abandonedAt === undefined,
-    );
+    const assignment = currentAssignmentForJob(assignments, job.id);
     if (assignment === undefined) {
       return escalateConflictData();
     }
@@ -2703,9 +2697,7 @@ export async function action({ request, params }: Route.ActionArgs) {
     // disputedAt 已设——进过 Dispute 的单再次打回会直接进第二次 Dispute，
     // Core 在 ensureRejectable 里挡），预判命中时不读照片字节（multipart
     // 体可能很大）。
-    const assignment = assignments.find(
-      (a) => a.jobId === job.id && a.abandonedAt === undefined,
-    );
+    const assignment = currentAssignmentForJob(assignments, job.id);
     if (
       assignment === undefined ||
       assignment.status !== "evidenceSubmitted" ||
@@ -2788,9 +2780,7 @@ export async function action({ request, params }: Route.ActionArgs) {
     // assignmentId 同 accept 不从表单里取：服务端按 jobId 取本单在用的
     // 那条 Assignment（跳过 Abandonment 的旧记录，#775）。没有 Assignment
     // 的单不可能已验收，按冲突处理而不是 404（写法同 escalate）。
-    const assignment = assignments.find(
-      (a) => a.jobId === job.id && a.abandonedAt === undefined,
-    );
+    const assignment = currentAssignmentForJob(assignments, job.id);
     if (assignment === undefined) {
       return warrantyClaimConflictData("notAccepted");
     }
@@ -2863,9 +2853,7 @@ export async function action({ request, params }: Route.ActionArgs) {
     const claimIds = form.getAll("claimId");
     const claimId = claimIds.length === 1 ? claimIds[0] : undefined;
     const store = getServerWarrantyClaimStore();
-    const assignment = assignments.find(
-      (a) => a.jobId === job.id && a.abandonedAt === undefined,
-    );
+    const assignment = currentAssignmentForJob(assignments, job.id);
     const claim =
       isPlausibleId(claimId) && assignment !== undefined
         ? (await store.listByAssignment(assignment.id)).find(
@@ -3009,9 +2997,7 @@ export async function action({ request, params }: Route.ActionArgs) {
   // Assignment（跳过 Abandonment 的旧记录，#629 之后一张 Job 可能有多
   // 条）。没有 Assignment 的单不可能处于待验收，按冲突处理而不是 404
   //（能走到这里的通常是状态已被别处推进）。
-  const assignment = assignments.find(
-    (a) => a.jobId === job.id && a.abandonedAt === undefined,
-  );
+  const assignment = currentAssignmentForJob(assignments, job.id);
   if (assignment === undefined) {
     return data({ conflict: true }, { status: 409 });
   }

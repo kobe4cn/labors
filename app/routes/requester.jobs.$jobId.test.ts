@@ -18952,3 +18952,294 @@ describe("/requester/jobs/:jobId action：补写审计（#3105）", () => {
     expect(rows).toEqual([]);
   });
 });
+
+// #3640（第八轮 LEDG-031）：No-show 重新放出后新工人交凭证，发单方按
+// 「当前 Assignment」的动作必须作用在新 Assignment（A2）上——旧行不写
+// abandonedAt（与 Abandonment 互斥），按 `.find(abandonedAt === undefined)`
+// 取行会拿到已判 No-show 的 A1，accept 等命令对 withdrawn 的 A1 全部
+// 409，只能等 72 小时自动验收。
+describe("/requester/jobs/:jobId：No-show 重新放出后新工人的动作作用在新 Assignment 上（#3640）", () => {
+  const CLAIM_DESCRIPTION = "Tap in the kitchen is still dripping";
+
+  /** noShowJudgedJob 之上补重新放出 + worker-2 再 Grab、签到（写法照
+   * reopenedNoShowJob 与 seedRegrabbedEvidenceSubmitted，把放弃换成
+   * No-show 判定）。noShowJudgedJob 的钟停在判定时刻（窗口结束前 90
+   * 分钟），worker-2 的签到窗未关，不用再拨钟。返回值里 noShowGrabbed
+   * 是旧 No-show 行（A1），checkedIn 是重新放出后的新行（A2）。 */
+  async function seedNoShowRegrabbedCheckedIn() {
+    const routes = await noShowJudgedJob();
+    const redirect = (await routes.requesterJobDetail.action(
+      formActionArgs(routes.job.id, { intent: "reopen" }, { Cookie: routes.cookie }),
+    )) as Response;
+    expect(redirect.status).toBe(302);
+    const regrabbed = await routes.marketplace.grab("worker-2", routes.job.id);
+    const checkedIn = await routes.marketplace.checkIn(
+      "worker-2",
+      regrabbed.id,
+      {
+        beforePhotos: [withCapture(new Uint8Array([1]))],
+        location: CHECK_IN_LOCATION,
+      },
+    );
+    return { ...routes, noShowGrabbed: routes.grabbed, checkedIn };
+  }
+
+  /** 上面的种子再由 worker-2 交完工凭证（assignment 是 A2）。 */
+  async function seedNoShowRegrabbedEvidenceSubmitted() {
+    const routes = await seedNoShowRegrabbedCheckedIn();
+    const assignment = await routes.marketplace.submitCompletionEvidence(
+      "worker-2",
+      routes.checkedIn.id,
+      {
+        photos: [withCapture(new Uint8Array([2])), withCapture(new Uint8Array([3]))],
+        note: { text: "All done.", lang: "en" },
+        location: EVIDENCE_LOCATION,
+      },
+    );
+    return { ...routes, assignment };
+  }
+
+  /** 旧 No-show 行（A1）保持原样：withdrawn、noShowAt 是判定时刻写入的
+   *  那个值、abandonedAt 仍为空。每个用例的收尾断言都用它。 */
+  async function expectOldRowUntouched(noShowGrabbedId: string): Promise<void> {
+    const oldRow = await workerRouteState.repo!.getAssignment(noShowGrabbedId);
+    expect(oldRow?.status).toBe("withdrawn");
+    expect(oldRow?.noShowAt).toBeDefined();
+    expect(oldRow?.abandonedAt).toBeUndefined();
+  }
+
+  it("确认验收：新 Assignment 推进到 accepted，旧 No-show 行不变，Acceptance 分录恰好 1 条、付给新工人", async () => {
+    const { requesterJobDetail, job, noShowGrabbed, assignment, cookie } =
+      await seedNoShowRegrabbedEvidenceSubmitted();
+    const noShowAtBefore = (
+      await workerRouteState.repo!.getAssignment(noShowGrabbed.id)
+    )!.noShowAt;
+
+    const result = await requesterJobDetail.action(
+      acceptActionArgs(job.id, { Cookie: cookie }),
+    );
+
+    expect(result).toBeInstanceOf(Response);
+    const response = result as Response;
+    expect(response.status).toBe(302);
+    expect(response.headers.get("Location")).toBe(`/requester/jobs/${job.id}`);
+    expect(await assignmentStatus(assignment.id)).toBe("accepted");
+    const oldRow = await workerRouteState.repo!.getAssignment(noShowGrabbed.id);
+    expect(oldRow?.noShowAt).toEqual(noShowAtBefore);
+    await expectOldRowUntouched(noShowGrabbed.id);
+    // 放款分录只写一次：金额是 Job 价格、从本单 SECURED 付给新工人
+    // worker-2（ADR 0004：accept 只记一笔 SECURED→PAYABLE）。
+    const acceptance = (await workerRouteState.repo!.listLedgerEntries()).filter(
+      (entry) => entry.memo === "Acceptance" && entry.jobId === job.id,
+    );
+    expect(acceptance).toHaveLength(1);
+    expect(acceptance[0]).toMatchObject({
+      from: `SECURED:${job.id}`,
+      to: "PAYABLE:worker-2",
+      amount: (await workerRouteState.repo!.getJob(job.id))!.price,
+    });
+  });
+
+  it("打回返工：新 Assignment 进入 rejected（rejections 记 1 条），旧 No-show 行不变", async () => {
+    const { requesterJobDetail, job, noShowGrabbed, assignment, cookie } =
+      await seedNoShowRegrabbedEvidenceSubmitted();
+
+    const result = await requesterJobDetail.action(
+      multipartActionArgs(job.id, rejectForm("Corner not cleaned"), {
+        Cookie: cookie,
+      }),
+    );
+
+    expect((result as Response).status).toBe(302);
+    expect(await assignmentStatus(assignment.id)).toBe("rejected");
+    const a2 = await workerRouteState.repo!.getAssignment(assignment.id);
+    expect(a2?.rejections).toHaveLength(1);
+    await expectOldRowUntouched(noShowGrabbed.id);
+  });
+
+  it("交 Operator 终裁：新 Assignment 进入 disputed（Dispute 挂在 A2 上），旧 No-show 行不变、不动账", async () => {
+    // escalate 的前提是返工后再交证据（写法照 seedReworkSubmitted：打回
+    // → Worker 提 Dispute → Operator 下 Rework → Worker 重交）。
+    const { requesterJobDetail, job, noShowGrabbed, assignment, cookie, marketplace } =
+      await seedNoShowRegrabbedEvidenceSubmitted();
+    await marketplace.reject("requester-1", assignment.id, {
+      reason: { text: "Not clean.", lang: "en" },
+      photos: [new Uint8Array([7, 7])],
+    });
+    await marketplace.raiseDispute("worker-2", assignment.id);
+    // disputes 门面与 action 用的是同一个单例（写法同 loadRoutes）。
+    const { getServerDisputes } = await import("../core/marketplace.server");
+    await getServerDisputes().orderRework("operator-1", assignment.id);
+    await marketplace.submitCompletionEvidence("worker-2", assignment.id, {
+      photos: [withCapture(new Uint8Array([4])), withCapture(new Uint8Array([5]))],
+      note: { text: "Done again.", lang: "en" },
+      location: EVIDENCE_LOCATION,
+    });
+    const ledgerBefore = await jobLedger(job.id);
+
+    const result = await requesterJobDetail.action(
+      formActionArgs(job.id, { intent: "escalate" }, { Cookie: cookie }),
+    );
+
+    expect((result as Response).status).toBe(302);
+    expect(await assignmentStatus(assignment.id)).toBe("disputed");
+    const a2 = await workerRouteState.repo!.getAssignment(assignment.id);
+    expect(a2?.disputedAt).toBeDefined();
+    const oldRow = await workerRouteState.repo!.getAssignment(noShowGrabbed.id);
+    expect(oldRow?.disputedAt).toBeUndefined();
+    await expectOldRowUntouched(noShowGrabbed.id);
+    expect(await jobLedger(job.id)).toEqual(ledgerBefore);
+  });
+
+  it("评分：分数记在新 Assignment 上——loader（按当前 Assignment 读）myRating 为 4，旧 No-show 行不变", async () => {
+    const {
+      requesterJobDetail,
+      job,
+      noShowGrabbed,
+      assignment,
+      cookie,
+      marketplace,
+    } = await seedNoShowRegrabbedEvidenceSubmitted();
+    await marketplace.accept("requester-1", assignment.id);
+
+    const result = await requesterJobDetail.action(
+      formActionArgs(job.id, { intent: "rate", score: "4" }, { Cookie: cookie }),
+    );
+
+    expect((result as Response).status).toBe(302);
+    const data = (await requesterJobDetail.loader(
+      getDetailLoaderArgs(job.id, { Cookie: cookie }),
+    )) as { myRating: number | null };
+    expect(data.myRating).toBe(4);
+    await expectOldRowUntouched(noShowGrabbed.id);
+  });
+
+  it("批准 Variation：新 Assignment 的 Variation 变 approved，旧 No-show 行不变", async () => {
+    const {
+      requesterJobDetail,
+      job,
+      noShowGrabbed,
+      checkedIn,
+      cookie,
+      marketplace,
+    } = await seedNoShowRegrabbedCheckedIn();
+    await marketplace.proposeVariation("worker-2", checkedIn.id, {
+      amount: 2500,
+      note: { text: "Stairs", lang: "en" },
+    });
+
+    const result = await requesterJobDetail.action(
+      formActionArgs(job.id, { intent: "approveVariation" }, { Cookie: cookie }),
+    );
+
+    expect((result as Response).status).toBe(302);
+    const a2 = await workerRouteState.repo!.getAssignment(checkedIn.id);
+    expect(a2?.variations).toHaveLength(1);
+    expect(a2?.variations[0]?.status).toBe("approved");
+    await expectOldRowUntouched(noShowGrabbed.id);
+  });
+
+  it("拒绝 Variation：新 Assignment 的 Variation 变 rejected，旧 No-show 行不变", async () => {
+    const {
+      requesterJobDetail,
+      job,
+      noShowGrabbed,
+      checkedIn,
+      cookie,
+      marketplace,
+    } = await seedNoShowRegrabbedCheckedIn();
+    await marketplace.proposeVariation("worker-2", checkedIn.id, {
+      amount: 2500,
+      note: { text: "Stairs", lang: "en" },
+    });
+
+    const result = await requesterJobDetail.action(
+      formActionArgs(job.id, { intent: "rejectVariation" }, { Cookie: cookie }),
+    );
+
+    expect((result as Response).status).toBe(302);
+    const a2 = await workerRouteState.repo!.getAssignment(checkedIn.id);
+    expect(a2?.variations).toHaveLength(1);
+    expect(a2?.variations[0]?.status).toBe("rejected");
+    await expectOldRowUntouched(noShowGrabbed.id);
+  });
+
+  it("发起 Warranty Claim：Claim 落在新 Assignment（assignmentId 是 A2）上，旧 No-show 行不变", async () => {
+    // loader 的「现在」是生产时钟 new Date()：系统时间跟着 fake clock 走
+    //（写法同发起 Warranty Claim 的 seedAcceptedWithCookie）。
+    vi.useFakeTimers({ toFake: ["Date"] });
+    vi.setSystemTime(workerRouteState.clock!.now());
+    const {
+      requesterJobDetail,
+      job,
+      noShowGrabbed,
+      assignment,
+      cookie,
+      marketplace,
+    } = await seedNoShowRegrabbedEvidenceSubmitted();
+    await marketplace.accept("requester-1", assignment.id);
+
+    const result = await requesterJobDetail.action(
+      formActionArgs(
+        job.id,
+        { intent: "raiseWarrantyClaim", description: CLAIM_DESCRIPTION },
+        { Cookie: cookie },
+      ),
+    );
+
+    expect((result as Response).status).toBe(302);
+    const claims = await allClaims();
+    expect(claims).toHaveLength(1);
+    expect(claims[0]?.assignmentId).toBe(assignment.id);
+    expect(claims[0]?.jobId).toBe(job.id);
+    expect(claims[0]?.status).toBe("open");
+    await expectOldRowUntouched(noShowGrabbed.id);
+  });
+
+  it("确认返修完成：Claim（挂在新 Assignment 上）变 closed、closedAt 已写入，旧 No-show 行不变", async () => {
+    // 系统时间跟着 fake clock 走（写法同确认返修的 seedClaimWithCookie）。
+    vi.useFakeTimers({ toFake: ["Date"] });
+    vi.setSystemTime(workerRouteState.clock!.now());
+    const {
+      requesterJobDetail,
+      job,
+      noShowGrabbed,
+      assignment,
+      cookie,
+      marketplace,
+    } = await seedNoShowRegrabbedEvidenceSubmitted();
+    const accepted = await marketplace.accept("requester-1", assignment.id);
+    // Claim store 与 action 用的是同一个单例（共用 repo / clock，写法同
+    // loadRoutes 的 warrantyClaims），经 marketplace.server 取。
+    const { getServerWarrantyClaims } = await import("../core/marketplace.server");
+    const warrantyClaims = getServerWarrantyClaims();
+    const raised = await warrantyClaims.raise("requester-1", accepted.id, {
+      text: CLAIM_DESCRIPTION,
+      lang: "en",
+    });
+    const claimAccepted = await warrantyClaims.accept("worker-2", raised.id);
+    await warrantyClaims.submitRepair("worker-2", claimAccepted.id, {
+      photos: [PNG_BYTES],
+    });
+
+    const result = await requesterJobDetail.action(
+      formActionArgs(
+        job.id,
+        { intent: "confirmWarrantyRepair", claimId: raised.id },
+        { Cookie: cookie },
+      ),
+    );
+
+    expect((result as Response).status).toBe(302);
+    const claim = await workerRouteState.warrantyClaimStore!.get(raised.id);
+    expect(claim?.status).toBe("closed");
+    expect(claim?.closedAt).toBeDefined();
+    expect(claim?.assignmentId).toBe(assignment.id);
+    expect(await assignmentStatus(assignment.id)).toBe("accepted");
+    await expectOldRowUntouched(noShowGrabbed.id);
+  });
+
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+});

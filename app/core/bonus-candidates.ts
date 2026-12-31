@@ -91,6 +91,14 @@ export interface BonusCandidatesBaseInput {
   readonly jobs: readonly Job[];
   readonly ledgerEntries: readonly LedgerEntry[];
   readonly disputes: readonly DisputeRecord[];
+  /**
+   * 误判成立（noShowOverturned）的 No-show Assignment id（#3620）：服务
+   * 端用 disputes.overturnedNoShowAssignmentIds 按当月 Assignment 的 id
+   * 一次窄读出来的集合。可选——缺省时条件 2 只扫 disputes；窄读口径
+   * （当月财务确认的全退）不带 noShow 裁定，生产路径必须传，否则当月
+   * 被撤销的 No-show 会被当成有效排除。
+   */
+  readonly overturnedNoShowAssignmentIds?: ReadonlySet<string>;
   readonly workers: readonly BonusWorkerInput[];
   readonly tierInputs: readonly WorkerTierInput[];
   readonly tierRules: readonly TierRule[];
@@ -137,14 +145,34 @@ interface MonthFacts {
 }
 
 /** 一个 Job 的账本 FEE 净入账：转入（to === "FEE"）减转出（from === "FEE"）。 */
-function serviceFeeNetFor(entries: readonly LedgerEntry[], jobId: string): Cents {
+function serviceFeeNetFor(entries: readonly LedgerEntry[]): Cents {
   let net = 0;
   for (const entry of entries) {
-    if (entry.jobId !== jobId) continue;
     if (entry.to === "FEE") net += entry.amount;
     if (entry.from === "FEE") net -= entry.amount;
   }
   return net;
+}
+
+/**
+ * 分录按 jobId 分组（#3620）：serviceFeeNetFor 原来每张完成单都扫一遍
+ * 全部分录，是 O(单数 × 分录数) 的循环；循环前分一次组，合计变
+ * O(分录数 + 单数)。不带 jobId 的分录（打款、Recovery）不在任何组里。
+ */
+function groupEntriesByJob(
+  entries: readonly LedgerEntry[],
+): Map<string, LedgerEntry[]> {
+  const byJob = new Map<string, LedgerEntry[]>();
+  for (const entry of entries) {
+    if (entry.jobId === undefined) continue;
+    const list = byJob.get(entry.jobId);
+    if (list === undefined) {
+      byJob.set(entry.jobId, [entry]);
+    } else {
+      list.push(entry);
+    }
+  }
+  return byJob;
 }
 
 /**
@@ -162,9 +190,13 @@ function monthFactsOf(input: BonusCandidatesBaseInput): MonthFacts {
   const abandonedWorkers = new Set<string>();
   const lostWorkers = new Set<string>();
 
-  // 误判成立（noShowOverturned）的 No-show 不算条件 2：按 Dispute 记录
-  // 一次收集撤销的 Assignment。
-  const overturnedNoShowIds = new Set<string>();
+  // 误判成立（noShowOverturned）的 No-show 不算条件 2：撤销集合来自
+  // 两个口径的并集（#3620）——输入里的窄读集合（服务端按当月
+  // Assignment 的 id 查审计）和扫 disputes 得到的集合（既有测试与旧
+  // 调用方传全量记录的形态，两者重合时是同一集合）。
+  const overturnedNoShowIds = new Set<string>(
+    input.overturnedNoShowAssignmentIds ?? [],
+  );
   for (const record of disputes) {
     if (record.kind === "noShow" && record.noShowVerdict === "noShowOverturned") {
       overturnedNoShowIds.add(record.assignmentId);
@@ -284,6 +316,7 @@ export function bonusCandidatesFor(
 ): BonusCandidatesResult {
   const facts = monthFactsOf(input);
   const jobById = new Map(input.jobs.map((job) => [job.id, job]));
+  const entriesByJob = groupEntriesByJob(input.ledgerEntries);
   const tierInputByUser = new Map(
     input.tierInputs.map((tierInput) => [tierInput.userId, tierInput]),
   );
@@ -319,7 +352,7 @@ export function bonusCandidatesFor(
       const job = jobById.get(assignment.jobId);
       if (job === undefined) continue;
       jobPriceTotal += job.price;
-      serviceFeeTotal += serviceFeeNetFor(input.ledgerEntries, assignment.jobId);
+      serviceFeeTotal += serviceFeeNetFor(entriesByJob.get(assignment.jobId) ?? []);
     }
     rows.push({
       workerId: worker.id,

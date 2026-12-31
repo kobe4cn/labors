@@ -30,13 +30,17 @@ export interface BonusCandidateSources {
   readonly repo: Pick<
     Repository,
     | "listAssignmentsForBonusMonth"
-    | "listJobs"
-    | "listLedgerEntries"
+    | "getJobsByIds"
+    | "listLedgerEntriesForJobs"
+    | "listLedgerEntriesForAccounts"
     | "listWorkersWithBan"
     | "listWorkerTierInputs"
     | "listTierRules"
   >;
-  readonly disputes: Pick<Disputes, "listAll">;
+  readonly disputes: Pick<
+    Disputes,
+    "listFinanceConfirmedRefundsBetween" | "overturnedNoShowAssignmentIds"
+  >;
   readonly marketplace: Pick<Marketplace, "getReliabilities">;
 }
 
@@ -75,47 +79,36 @@ export async function loadBonusCandidates(
     throw new Error("loadBonusCandidates: month is not a bonus month");
   }
 
-  const [
-    jobs,
-    ledgerEntries,
-    disputes,
-    workersWithBan,
-    tierInputs,
-    tierRules,
-  ] = await Promise.all([
-    sources.repo.listJobs(),
-    // 整表读账本：Bonus 候选要整月全平台账目统计，按单读要遍历全平台的单。
-    sources.repo.listLedgerEntries(),
-    sources.disputes.listAll(),
-    sources.repo.listWorkersWithBan(now),
-    sources.repo.listWorkerTierInputs(),
-    sources.repo.listTierRules(),
-  ]);
-
-  // 第二步的窄查询（#3545，不再整表读 Assignment）：ids / jobIds 的参数
-  // 要从 disputes 与 ledgerEntries 里算出来，只能放在第一步之后。一个月
-  // 的 NZ 本地半开区间 [from, to)，与纯函数 monthKeyOf 的口径（NZ 本地
-  // 日）等价。
   const from = nzMonthStart(parsedMonth);
   const to = nzMonthStart(nextMonthKey(parsedMonth));
+
+  // 第一步：当月候选范围窄读（#3620，不再整表读 jobs / 账本 /
+  // disputes）。一个月的 NZ 本地半开区间 [from, to)，与纯函数
+  // monthKeyOf 的口径（NZ 本地日）等价。
+  const [financeConfirmed, guaranteeEntries, workersWithBan, tierInputs, tierRules] =
+    await Promise.all([
+      // 当月财务确认的全退 Dispute（条件 4 的 Acceptance 一半），窄读
+      // 口径本身已按 refundRequester 与确认时刻过滤。
+      sources.disputes.listFinanceConfirmedRefundsBetween(from, to),
+      // GUARANTEE 账户的全部历史分录（端口口径），月份在下面筛。
+      sources.repo.listLedgerEntriesForAccounts(["GUARANTEE"]),
+      sources.repo.listWorkersWithBan(now),
+      sources.repo.listWorkerTierInputs(),
+      sources.repo.listTierRules(),
+    ]);
+
+  // 第二步的窄查询（#3545，不再整表读 Assignment）：ids / jobIds 的参数
+  // 要从第一步的窄读结果里算出来。
   const assignments = await sources.repo.listAssignmentsForBonusMonth({
     from,
     to,
-    // 当月财务确认的全退 Dispute（条件 4 的 Acceptance 一半）指向的
-    // Assignment——行本身可能发生在别的月份。
-    ids: disputes.flatMap((record) =>
-      record.verdictKind === "refundRequester" &&
-      record.confirmedAt !== undefined &&
-      from <= record.confirmedAt &&
-      record.confirmedAt < to
-        ? [record.assignmentId]
-        : [],
-    ),
+    // 第一步的全退 Dispute（已按当月确认过滤）指向的 Assignment——行
+    // 本身可能发生在别的月份。
+    ids: financeConfirmed.flatMap((record) => [record.assignmentId]),
     // 当月 GUARANTEE → REQUESTER:* 的账本分录（条件 4 的质保一半）的
     // Job——质保赔付归同 Job 最早 accepted 的行，早于当月的行也要带回
     // 来。条件与 bonus-candidates.ts 的月份事实一致，只要是超集就行。
-    jobIds: ledgerEntries.flatMap((entry) =>
-      entry.from === "GUARANTEE" &&
+    jobIds: guaranteeEntries.flatMap((entry) =>
       entry.to.startsWith("REQUESTER:") &&
       entry.jobId !== undefined &&
       from <= entry.at &&
@@ -124,6 +117,30 @@ export async function loadBonusCandidates(
         : [],
     ),
   });
+
+  // 第三步：按当月 Assignment 去重后的 jobId / id 批量窄读 Job、分录与
+  // 误判成立的 No-show（条件 2 的撤销集合，窄读口径不带 noShow 裁定，
+  // 只能从当月 Assignment 的 id 查审计）。
+  const jobIds = [...new Set(assignments.map((assignment) => assignment.jobId))];
+  const [jobs, jobLedgerEntries, overturnedNoShowAssignmentIds] = await Promise.all([
+    sources.repo.getJobsByIds(jobIds),
+    sources.repo.listLedgerEntriesForJobs(jobIds),
+    sources.disputes.overturnedNoShowAssignmentIds(
+      assignments.map((assignment) => assignment.id),
+    ),
+  ]);
+
+  // GUARANTEE 账户分录与按单分录有重叠（同一笔质保赔付两边都命中），
+  // 按 id 去重后再交给 core：FEE 合计与集合判定本不受重复影响，去重是
+  // 为了稳妥（指引 Watch out）。core 的月份条件会滤掉当月之外的分录。
+  const seenEntryIds = new Set<string>();
+  const ledgerEntries = [...guaranteeEntries, ...jobLedgerEntries].filter(
+    (entry) => {
+      if (seenEntryIds.has(entry.id)) return false;
+      seenEntryIds.add(entry.id);
+      return true;
+    },
+  );
 
   // 显示名在服务端按 lang 取好（user-names 的口径：displayName → 种子
   // 预置名 → id），core 的纯函数只拿字符串。
@@ -139,7 +156,8 @@ export async function loadBonusCandidates(
     assignments,
     jobs,
     ledgerEntries,
-    disputes,
+    disputes: financeConfirmed,
+    overturnedNoShowAssignmentIds,
     workers,
     tierInputs,
     tierRules,

@@ -21,8 +21,9 @@ import type { PublishJobInput } from "./marketplace";
 import { createMarketplace } from "./marketplace";
 import { PAYMENT_FAILURE_REASONS } from "./marketplace/jobs";
 import { failureReasonForSettledIntent, paymentReconcileRule } from "./payment-reconcile";
+import { countingProxy } from "../test/counting-proxy";
 import type { InMemoryRepository as Repo } from "./fakes";
-import type { PaymentIntentInfo } from "./ports";
+import type { Job, PaymentIntentInfo } from "./ports";
 // 发布路径的支付手续费保持 0（#2959 前的口径）：账本/金额断言多数是两
 // 笔口径写的；带 paymentFee 的记录走 #2958/#2959 专用用例。
 import { useZeroPaymentFee } from "../test/fee-rate-fixtures";
@@ -137,6 +138,105 @@ describe("paymentReconcileRule（advanceToNow 注入 dueRules）", () => {
     await marketplace.advanceToNow();
 
     expect((await marketplace.getJob(job.id))?.status).toBe("open");
+    expect(
+      (await repo.listLedgerEntries()).map((e) => [
+        e.from,
+        e.to,
+        e.amount,
+        e.memo,
+      ]),
+    ).toEqual([
+      ["REQUESTER:r1", `SECURED:${job.id}`, 10_000, "Secured Amount"],
+      ["REQUESTER:r1", "FEE", 500, "Service Fee"],
+    ]);
+  });
+
+  it("窄读（#3618）：候选只经 listJobsByStatus(\"pendingPayment\") 取、listJobs 0 次；不在候选状态或未到期的单不被读到，对账结果与没有这些单时逐项相同", async () => {
+    const { repo, payments, marketplace } = await setup();
+    // LATE_START：截止时间是发布 + 24h（同上一条用例），confirm 成 open
+    // 后同轮的 jobExpiryRule 不会接手
+    const job = await marketplace.publishJob(publishInput("r1", LATE_START));
+    await payments.succeed(intentFor(payments, job.id).id);
+    // 噪声单 repo 直存：grabbed（已被人抢走）/ cancelled / expired / open
+    // 的截止时间（min(发布 + 24h, start)）都已到，只是 status 不在窄读候选里
+    const saveNoise = (status: "grabbed" | "cancelled" | "expired" | "open") =>
+      repo.saveJob({
+        requesterId: "r1",
+        title: "Noise",
+        description: { text: "Noise", lang: "en" },
+        price: 10_000,
+        timeWindow: {
+          start: EARLY_START,
+          end: new Date(EARLY_START.getTime() + 4 * 3600_000),
+        },
+        status,
+        publishedAt: NOW,
+      });
+    const grabbed = await saveNoise("grabbed");
+    const cancelled = await saveNoise("cancelled");
+    const expiredNoise = await saveNoise("expired");
+    const openNoise = await saveNoise("open");
+    // 还没到期的 pendingPayment（有付款记录、还没有 intent）：窄读会带回
+    // （status 就是候选状态），截止时间（publishedAt + 24h）在推进时刻
+    // 之后，规则端的到期判定必须跳过它——删掉判定它会被误对账（无
+    // intent 时打 no-intent 告警），本用例变红
+    const notDue = await repo.saveJobAwaitingPayment(
+      {
+        requesterId: "r1",
+        title: "Not due yet",
+        description: { text: "Noise", lang: "en" },
+        price: 10_000,
+        timeWindow: {
+          start: LATE_START,
+          end: new Date(LATE_START.getTime() + 4 * 3600_000),
+        },
+        status: "pendingPayment",
+        publishedAt: new Date(NOW.getTime() + 3600_000),
+      },
+      { price: 10_000, fee: 500 },
+    );
+
+    const byStatusSpy = vi.spyOn(repo, "listJobsByStatus");
+    const lookups = vi.spyOn(payments, "getPaymentIntent");
+    const alert = vi.spyOn(console, "error").mockImplementation(() => {});
+    const counted = countingProxy(repo);
+    counted.reset();
+    // 只把 proxy 交给被测规则：setup 里 marketplace 还挂着 jobExpiryRule、
+    // advance 里还有内置 remindExpiryDue，同一个 repo 走 advance 会重复计数
+    await paymentReconcileRule({
+      repo: counted.proxy,
+      payments,
+      settle: () => marketplace,
+    })(PUBLISH_PLUS_24H);
+
+    // 整表读 0 次；窄读恰好 1 次、只按 pendingPayment 取
+    expect(counted.calls.listJobs).toBeUndefined();
+    expect(counted.calls.listJobsByStatus).toBe(1);
+    expect(byStatusSpy).toHaveBeenCalledTimes(1);
+    expect(byStatusSpy.mock.calls[0]![0]).toBe("pendingPayment");
+    // 窄读返回值里没有噪声单：候选内的只有 due 单与还没到期的单
+    const candidates: Job[] = await byStatusSpy.mock.results[0]!.value;
+    expect(candidates.map((candidate) => candidate.id)).toEqual([
+      job.id,
+      notDue.id,
+    ]);
+
+    // 对账结果与没有噪声单时逐项相同：due 单确认收款转 open
+    expect((await marketplace.getJob(job.id))?.status).toBe("open");
+    // 网关查 intent 恰好 1 次、只查 due 单的：噪声单没被读、没到期的单
+    // 被到期判定跳过，都不发生对账调用
+    expect(lookups).toHaveBeenCalledTimes(1);
+    expect(lookups.mock.calls[0]![0]).toBe(intentFor(payments, job.id).id);
+    // 没有对账告警：没到期的单没被误处理（无 intent 的单被错误推进会
+    // 打 payment-reconcile-no-intent）
+    expect(opsAlertLines(alert)).toEqual([]);
+    // 噪声单原样：状态没被碰
+    expect((await marketplace.getJob(grabbed.id))?.status).toBe("grabbed");
+    expect((await marketplace.getJob(cancelled.id))?.status).toBe("cancelled");
+    expect((await marketplace.getJob(expiredNoise.id))?.status).toBe("expired");
+    expect((await marketplace.getJob(openNoise.id))?.status).toBe("open");
+    expect((await marketplace.getJob(notDue.id))?.status).toBe("pendingPayment");
+    // 账本分录与没有噪声单时逐项相同：恰好 due 单的两笔托管账
     expect(
       (await repo.listLedgerEntries()).map((e) => [
         e.from,
