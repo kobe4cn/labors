@@ -3865,6 +3865,100 @@ describe("按资金来源拆退款（ADR 0018）", () => {
     ).toEqual([]);
   });
 
+  it("来源 X 作废后、来源 Y 的键不变（REF-039）：同一轮两个来源都派发时，作废过的 Top-up 用「分录 id:PI:v1」，从没作废过的首次付款仍用不带后缀的「分录 id:PI」", async () => {
+    const { clock, repo, payments, marketplace } = await setup();
+    const paid = await publishPaid(marketplace, payments, "r1");
+    const job = paid.job;
+    const initialIntentId = paid.intentId;
+    const error = vi.spyOn(console, "error").mockImplementation(() => {});
+    // 拆分路径按来源顺序（Top-up 在先、首次付款最后）只推进前缀，所以
+    // 作废的来源 X 取排在前面的 Top-up，来源 Y 取首次付款
+    const topUpX = await applyPaidTopUp(
+      repo,
+      payments,
+      job.id,
+      10_000,
+      { amount: 1_200, fee: 62 },
+      new Date(NOW.getTime() - 60_000),
+    );
+    const splitEntry = await appendRefundEntry(repo, job.id, "r1", 3_000);
+    // spyOn 之前先拿住真实实现，桩里转调它（转调 spy 本身会无限递归）
+    const realRefund = payments.refund.bind(payments);
+    const refundCalls = vi.spyOn(payments, "refund");
+
+    // 首轮：X 正常退成落 part；Y 的网关调用抛普通错误（不是
+    // RefundRejectedError），Y 的 part 不落库、也不留作废记录
+    refundCalls.mockImplementation(async (input) => {
+      if (input.paymentIntentId === initialIntentId) {
+        throw new Error("network down");
+      }
+      return realRefund(input);
+    });
+    clock.advance(3_600_000);
+    await marketplace.advanceToNow();
+    refundCalls.mockReset();
+    refundCalls.mockImplementation(realRefund);
+    expect(
+      (await repo.listGatewayRefundParts([job.id])).map((part) => [
+        part.paymentIntentId,
+        part.amount,
+      ]),
+    ).toEqual([[topUpX.paymentIntentId, 1_262]]);
+
+    // X 那笔在网关上失败，满 24 小时作废一次；Y 一次都没作废过
+    const xPart = (await repo.listGatewayRefundParts([job.id]))[0]!;
+    payments.failRefund(xPart.reference);
+    await repo.recordGatewayRefundEvent({
+      refundId: xPart.reference,
+      paymentIntentId: topUpX.paymentIntentId,
+      amount: 1_262,
+      origin: "platform",
+      status: "failed",
+      at: clock.now(),
+    });
+    clock.set(new Date(xPart.createdAt.getTime() + 24 * 3_600_000));
+    await marketplace.voidGatewayRefund({
+      jobId: job.id,
+      ledgerEntryId: splitEntry.id,
+      refundId: xPart.reference,
+      reason: "Refund failed on Stripe",
+      operatorId: "op-finance",
+    });
+
+    error.mockClear();
+    // 同一轮两个来源都派发：X 带 :v1，Y 用原键（借用 X 的次数或按整条
+    // 分录计数的话 Y 会错拿 :v1）
+    clock.advance(3_600_000);
+    await marketplace.advanceToNow();
+    expect(
+      refundCalls.mock.calls.map(([input]) => [
+        input.paymentIntentId,
+        input.amount,
+        input.idempotencyKey,
+      ]),
+    ).toEqual([
+      [topUpX.paymentIntentId, 1_262, `${splitEntry.id}:${topUpX.paymentIntentId}:v1`],
+      [initialIntentId, 1_738, `${splitEntry.id}:${initialIntentId}`],
+    ]);
+    // 两份都落了新 part，分录退满
+    expect(
+      (await repo.listGatewayRefundParts([job.id]))
+        .map((part) => [part.paymentIntentId, part.amount])
+        .sort((a, b) => Number(a[1]) - Number(b[1])),
+    ).toEqual([
+      [topUpX.paymentIntentId, 1_262],
+      [initialIntentId, 1_738],
+    ]);
+    // 再下一轮：分录已退满，不再调网关
+    clock.advance(3_600_000);
+    await marketplace.advanceToNow();
+    expect(refundCalls).toHaveBeenCalledTimes(2);
+    // 首轮的网关抛错打过 refund dispatch failed（已清掉），重派及之后不该再告警
+    expect(
+      error.mock.calls.filter(([message]) => String(message).includes("refund")),
+    ).toEqual([]);
+  });
+
   it("拆分路径某来源的 part 作废后网关异常回放已作废的旧退款号（#2375）：不写新 part、打一条 refund-replayed-voided 告警、分录留在待派发，Y 来源不被再退；下一轮重发落新 part", async () => {
     const { clock, repo, payments, marketplace, job, initialIntentId, splitEntry } =
       await splitRefundThenFailInitialPart();
