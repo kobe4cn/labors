@@ -8,6 +8,7 @@ import {
   isNull,
   lte,
   ne,
+  or,
   sql,
 } from "drizzle-orm";
 import { drizzle } from "drizzle-orm/node-postgres";
@@ -28,16 +29,22 @@ import {
   type DisputeStore,
   type DisputeVerdictConfirmation,
   type DisputeVerdictSubmission,
+  assertPendingAcceptanceDisputePageQuery,
   isDisputeVerdictKind,
   isNoShowVerdictKind,
   type NoShowVerdictKind,
+  type PendingAcceptanceDisputePage,
 } from "../core/dispute";
 import { isPlausibleId } from "../core/ids";
 import { matchesAssignmentPrecondition } from "../core/marketplace/shared";
 import type { AssignmentPrecondition } from "../core/ports";
 import { currentAmbientTx, type Db, type Tx } from "./ambient-transaction";
 import * as schema from "./schema";
-import { isUniqueViolationOn, ledgerValues } from "./postgres-repository";
+import {
+  assignmentFromRow,
+  isUniqueViolationOn,
+  ledgerValues,
+} from "./postgres-repository";
 
 /**
  * DisputeStore 的 PostgreSQL 适配器（ADR 0005：Drizzle 只出现在 app/db/）。
@@ -228,6 +235,100 @@ export class PostgresDisputeStore implements DisputeStore {
       .from(schema.disputes)
       .orderBy(asc(schema.disputes.seq));
     return rows.map(recordFromRow);
+  }
+
+  async listPendingAcceptancePage(params: {
+    limit: number;
+    offset: number;
+  }): Promise<PendingAcceptanceDisputePage> {
+    // 非法参数在碰存储之前挡下（两个实现同一口径，见端口注释）
+    assertPendingAcceptanceDisputePageQuery({
+      limit: params.limit,
+      offset: params.offset,
+    });
+    // 候选先收窄再过滤（#3626 Watch out：不对 assignments 全表 LEFT JOIN
+    // 再过滤，5 万行量级会慢）：候选集从「disputed 的行 ∪ 有
+    // rework_ordered_at 或 kind = noShow 记录的行」出发，去重后按主键
+    // 回表（EXPLAIN 锁过：status 侧走 assignments_status_seq_idx 0126、
+    // 回表走 assignments_pkey，assignments 无全表扫；No-show 申诉的
+    // Assignment 已 withdrawn，只靠记录那一支命中）。UNION 不是 UNION
+    // ALL：一个 Assignment 两条来源都命中（第二次打回后 disputed、
+    // 记录还留着 Rework）只 join 一次，否则整行翻倍。
+    const candidateIds = this.db
+      .select({ id: schema.assignments.id })
+      .from(schema.assignments)
+      .where(eq(schema.assignments.status, "disputed"))
+      .union(
+        this.db
+          .select({ id: schema.disputes.assignmentId })
+          .from(schema.disputes)
+          .where(
+            or(
+              isNotNull(schema.disputes.reworkOrderedAt),
+              eq(schema.disputes.kind, "noShow"),
+            ),
+          ),
+      )
+      .as("candidate_ids");
+    // 与 isPendingAcceptanceDispute 等价的 SQL，三支顺序与纯函数一致。
+    // 记录不存在时 LEFT JOIN 的 disputes 侧全为 NULL：kind 用
+    // IS DISTINCT FROM 'noShow'（NULL 也算「不是 noShow」）；第三支的
+    // rework_ordered_at IS NOT NULL 同时是「记录存在」的判据。verdict
+    // 共用 verdict_kind 列（noShow 行读进 noShowVerdict，见 recordFromRow）。
+    const pendingOnly = sql`(
+      (${schema.disputes.kind} = 'noShow' and ${schema.disputes.verdictKind} is null)
+      or (
+        ${schema.disputes.kind} is distinct from 'noShow'
+        and ${schema.assignments.status} = 'disputed'
+        and (${schema.disputes.assignmentId} is null or ${schema.disputes.resolvedAt} is null)
+      )
+      or (
+        ${schema.disputes.kind} is distinct from 'noShow'
+        and ${schema.disputes.reworkOrderedAt} is not null
+        and ${schema.disputes.resolvedAt} is null
+        and ${schema.assignments.acceptedAt} is null
+        and ${schema.assignments.status} is distinct from 'withdrawn'
+      )
+    )`;
+    // count 与本页各一条（见端口注释）；limit = 0 只发 count
+    const countRows = await this.db
+      .select({ total: sql<string>`count(*)` })
+      .from(candidateIds)
+      .innerJoin(
+        schema.assignments,
+        eq(schema.assignments.id, candidateIds.id),
+      )
+      .leftJoin(
+        schema.disputes,
+        eq(schema.disputes.assignmentId, schema.assignments.id),
+      )
+      .where(pendingOnly);
+    const total = Number(countRows[0]?.total ?? 0);
+    if (params.limit === 0) {
+      return { entries: [], total };
+    }
+    const rows = await this.db
+      .select({ assignment: schema.assignments, dispute: schema.disputes })
+      .from(candidateIds)
+      .innerJoin(
+        schema.assignments,
+        eq(schema.assignments.id, candidateIds.id),
+      )
+      .leftJoin(
+        schema.disputes,
+        eq(schema.disputes.assignmentId, schema.assignments.id),
+      )
+      .where(pendingOnly)
+      .orderBy(asc(schema.assignments.seq))
+      .limit(params.limit)
+      .offset(params.offset);
+    const entries = rows.map((row) => {
+      const assignment = assignmentFromRow(row.assignment);
+      const record =
+        row.dispute === null ? undefined : recordFromRow(row.dispute);
+      return record === undefined ? { assignment } : { assignment, record };
+    });
+    return { entries, total };
   }
 
   async listReworkExpiring(cutoff: Date): Promise<DisputeRecord[]> {
