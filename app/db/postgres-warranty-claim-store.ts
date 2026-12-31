@@ -21,6 +21,7 @@ import {
   WarrantyClaimAlreadyOpenError,
   WarrantyClaimStateError,
   WarrantyDisputeAlreadyExistsError,
+  assertOpenWarrantyDisputePageQuery,
   guaranteePaidForJob,
   guaranteeRemaining,
   refundBindsDispute,
@@ -29,6 +30,7 @@ import {
   type NewWarrantyDispute,
   type NewWarrantyRepair,
   type NewWarrantyRecoveryEvent,
+  type OpenWarrantyDisputePage,
   type WarrantyClaim,
   type WarrantyClaimStatus,
   type WarrantyClaimStore,
@@ -1049,6 +1051,35 @@ export class PostgresWarrantyClaimStore implements WarrantyClaimStore {
       .where(isNull(schema.warrantyDisputes.resolvedAt))
       .orderBy(schema.warrantyDisputes.seq);
     return rows.map(disputeFromRow);
+  }
+
+  // count 与本页各一条（见端口注释）；limit = 0 只发 count。未结案 =
+  // 财务还没确认（resolvedAt 为空）；ORDER BY seq = 写入顺序，与
+  // listOpenDisputes 一致。
+  async listOpenDisputesPage(params: {
+    limit: number;
+    offset: number;
+  }): Promise<OpenWarrantyDisputePage> {
+    assertOpenWarrantyDisputePageQuery({
+      limit: params.limit,
+      offset: params.offset,
+    });
+    const countRows = await this.db
+      .select({ total: sql<string>`count(*)` })
+      .from(schema.warrantyDisputes)
+      .where(isNull(schema.warrantyDisputes.resolvedAt));
+    const total = Number(countRows[0]?.total ?? 0);
+    if (params.limit === 0) {
+      return { disputes: [], total };
+    }
+    const rows = await this.db
+      .select()
+      .from(schema.warrantyDisputes)
+      .where(isNull(schema.warrantyDisputes.resolvedAt))
+      .orderBy(schema.warrantyDisputes.seq)
+      .limit(params.limit)
+      .offset(params.offset);
+    return { disputes: rows.map(disputeFromRow), total };
   }
 
   // 条件写入裁决（#1337）：单条 UPDATE 只在未提交且未结案时命中

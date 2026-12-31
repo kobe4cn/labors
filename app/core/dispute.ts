@@ -1032,7 +1032,8 @@ export class InMemoryDisputeStore implements DisputeStore {
     const recordByAssignment = new Map(
       this.records.map((record) => [record.assignmentId, record]),
     );
-    // 候选与 listDisputeRows 的窄读同口径（#3541）：disputed 的行，加
+    // 候选与 listDisputeRowsPage 的 Acceptance 段窄读同口径（#3541）：
+    // disputed 的行，加
     // 「有 reworkOrderedAt 或 kind = noShow 记录」的行（No-show 申诉的
     // Assignment 已 withdrawn，靠 id 命中取回）。id 命中不受状态限制、
     // 两侧同中不重复；仓库按写入顺序（即 PG 的 seq）升序返回，过滤后

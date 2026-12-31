@@ -569,16 +569,23 @@ describe("代码约定：生产代码不整表读账本（#3578）", () => {
 
 // 「三个列表不整表读」的正向清单（#3624）：发单方视角的 Job 列表改成
 // 服务端分页（#3616）后，清单里的文件不得再整表读——出现 listJobs(
-// （整表读 Job）或 .listAll(（整表读清单类数据）即失败。#3625（发单方
-// 个人 Job 列表）、#3627 往这份清单里加自己的文件，不加就不受守卫。
+// （整表读 Job）、.listAll(（整表读清单类数据）或 listOpenDisputes(
+// （整表读质保 Dispute，#3627）即失败；分页窄读的 listOpenDisputesPage(
+// 不在列（\s*\( 要求紧跟括号，Page( 不命中）。#3625（发单方个人 Job
+// 列表）、#3627 往这份清单里加自己的文件，不加就不受守卫。
 const LIST_NO_FULL_SCAN_FILES = new Map<string, string>([
   [
     "app/core/organization.ts",
     "企业 Job 列表（#3624）：listJobRowsPage 按 Requester 分页取本页 Job，不再整表读",
   ],
+  [
+    "app/operator/disputes.ts",
+    "运营 Dispute 列表（#3627）：listDisputeRowsPage 两段各按 limit/offset 取本页，不再整表读",
+  ],
 ]);
 
-const LIST_NO_FULL_SCAN = /\blistJobs\s*\(|\.listAll\s*\(/;
+const LIST_NO_FULL_SCAN =
+  /\blistJobs\s*\(|\.listAll\s*\(|\blistOpenDisputes\s*\(/;
 
 // 清单文件的整表读扫描（#3624）：入参是仓库根相对路径与源码全文，返回
 // 违规条目「路径:行号 — 原文」。先去注释再逐行匹配（stripComments 保留
@@ -593,7 +600,7 @@ function findListFullScans(relPath: string, source: string): string[] {
         violations.push(
           `${relPath}:${index + 1} — ${line.trim()}` +
             `。清单里的列表不整表读：查库次数不得随全表数据量增长（#1101），` +
-            `改用分页 / 窄查询端口（如 app/core/ports/job.ts 的 listRequesterJobsPage）。`,
+            `改用分页 / 窄查询端口（如 listRequesterJobsPage / listPendingAcceptancePage / listOpenDisputesPage）。`,
         );
       }
     });
@@ -601,7 +608,7 @@ function findListFullScans(relPath: string, source: string): string[] {
 }
 
 describe("代码约定：三个列表不整表读（#3624）", () => {
-  it("清单里的文件都存在，且不出现 listJobs( 或 .listAll(", () => {
+  it("清单里的文件都存在，且不出现 listJobs(、.listAll( 或 listOpenDisputes(", () => {
     // 防扫描空过：清单非空、文件都在盘上。
     expect(LIST_NO_FULL_SCAN_FILES.size).toBeGreaterThan(0);
     for (const [path, reason] of LIST_NO_FULL_SCAN_FILES) {
@@ -622,7 +629,7 @@ describe("代码约定：三个列表不整表读（#3624）", () => {
       expected: [
         "app/core/organization.ts:1 — const jobs = await repo.listJobs();" +
           "。清单里的列表不整表读：查库次数不得随全表数据量增长（#1101），" +
-          "改用分页 / 窄查询端口（如 app/core/ports/job.ts 的 listRequesterJobsPage）。",
+          "改用分页 / 窄查询端口（如 listRequesterJobsPage / listPendingAcceptancePage / listOpenDisputesPage）。",
       ],
     },
     {
@@ -631,8 +638,23 @@ describe("代码约定：三个列表不整表读（#3624）", () => {
       expected: [
         "app/core/organization.ts:1 — const rows = await store.listAll();" +
           "。清单里的列表不整表读：查库次数不得随全表数据量增长（#1101），" +
-          "改用分页 / 窄查询端口（如 app/core/ports/job.ts 的 listRequesterJobsPage）。",
+          "改用分页 / 窄查询端口（如 listRequesterJobsPage / listPendingAcceptancePage / listOpenDisputesPage）。",
       ],
+    },
+    {
+      label: "listOpenDisputes(（整表读质保 Dispute，#3627）→ 违规",
+      source: "const disputes = await warrantyClaims.listOpenDisputes();",
+      expected: [
+        "app/core/organization.ts:1 — const disputes = await warrantyClaims.listOpenDisputes();" +
+          "。清单里的列表不整表读：查库次数不得随全表数据量增长（#1101），" +
+          "改用分页 / 窄查询端口（如 listRequesterJobsPage / listPendingAcceptancePage / listOpenDisputesPage）。",
+      ],
+    },
+    {
+      label: "listOpenDisputesPage(（分页窄读，#3627）→ 不算",
+      source:
+        "const page = await warrantyClaims.listOpenDisputesPage({ limit, offset });",
+      expected: [],
     },
     {
       label: "listJobsByStatus(（窄查询）→ 不算",
