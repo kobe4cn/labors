@@ -37,8 +37,9 @@ export interface DisputeStoreHandle {
   /** 读 Assignment 的当前状态；没有该行返回 undefined。 */
   assignmentStatus(id: string): Promise<string | undefined>;
   /**
-   * 读全部驳回留痕（#2395：只插入表，port 上没有读——#433 决定留痕只存
-   * 不显示，业务代码读不到；这里走各实现自己的测试读法，按写入顺序）。
+   * 读全部驳回留痕（#2395：只插入表；#433 决定过「只存不显示」，#3645
+   * 起 port 上有 verdictRejectionsFor 按单读、业务代码读得到，这个全量
+   * 读法只给契约用例核对写入内容，按写入顺序）。
    */
   verdictRejections: () => Promise<DisputeVerdictRejection[]>;
   /**
@@ -968,6 +969,92 @@ export function disputeStoreContract(
         submittedBy: "operator-2",
         rejectedBy: "operator-finance",
       });
+    });
+
+    it("verdictRejectionsFor：按 seq 升序返回这单的全部驳回留痕，别的 Assignment 的不混入；没有留痕或 id 形状非法返回空数组（#3667）", async () => {
+      // assignment-1 反复驳回两次（payWorker 先、split 后），assignment-2
+      // 驳回一次：三个断言面（顺序、隔离、空态）都用同一份留痕
+      await store.create(newRecord("assignment-1"));
+      await store.create(newRecord("assignment-2"));
+      await store.submitVerdict("assignment-1", {
+        verdictKind: "payWorker",
+        submittedBy: "operator-1",
+        submittedAt: SUBMITTED_AT,
+      });
+      expect(
+        await store.rejectSubmitted("assignment-1", rejectionFor(SUBMITTED_AT)),
+      ).toBeDefined();
+      await store.submitVerdict("assignment-1", {
+        verdictKind: "split",
+        workerBps: 5_000,
+        submittedBy: "operator-2",
+        submittedAt: RESUBMITTED_AT,
+      });
+      expect(
+        await store.rejectSubmitted(
+          "assignment-1",
+          rejectionFor(RESUBMITTED_AT),
+        ),
+      ).toBeDefined();
+      await store.submitVerdict("assignment-2", {
+        verdictKind: "payWorker",
+        submittedBy: "operator-1",
+        submittedAt: SUBMITTED_AT,
+      });
+      expect(
+        await store.rejectSubmitted("assignment-2", rejectionFor(SUBMITTED_AT)),
+      ).toBeDefined();
+
+      // 本单两条按 seq 升序，字段逐项等于写入值；payWorker 没有
+      // workerBps 键（可空列 NULL 读回不带键，对齐 PG 的行映射）
+      expect(await store.verdictRejectionsFor("assignment-1")).toEqual([
+        {
+          assignmentId: "assignment-1",
+          verdictKind: "payWorker",
+          submittedBy: "operator-1",
+          submittedAt: SUBMITTED_AT,
+          rejectedBy: "operator-finance",
+          rejectedAt: REVOKED_AT,
+        },
+        {
+          assignmentId: "assignment-1",
+          verdictKind: "split",
+          workerBps: 5_000,
+          submittedBy: "operator-2",
+          submittedAt: RESUBMITTED_AT,
+          rejectedBy: "operator-finance",
+          rejectedAt: REVOKED_AT,
+        },
+      ]);
+      // 别的单的留痕不混入
+      expect(await store.verdictRejectionsFor("assignment-2")).toEqual([
+        {
+          assignmentId: "assignment-2",
+          verdictKind: "payWorker",
+          submittedBy: "operator-1",
+          submittedAt: SUBMITTED_AT,
+          rejectedBy: "operator-finance",
+          rejectedAt: REVOKED_AT,
+        },
+      ]);
+      // 没有留痕的 Assignment 返回空数组
+      expect(await store.verdictRejectionsFor("assignment-3")).toEqual([]);
+      // id 形状非法（含 NUL、路径形状、超长）返回空数组，不碰存储
+      expect(await store.verdictRejectionsFor("a\0b")).toEqual([]);
+      expect(await store.verdictRejectionsFor("../x")).toEqual([]);
+      expect(await store.verdictRejectionsFor("x".repeat(500))).toEqual([]);
+
+      // 读出的是副本：调用方改返回值不影响存储（时间换新 Date）
+      const rejections = await store.verdictRejectionsFor("assignment-1");
+      rejections[0]!.rejectedBy = "tampered";
+      rejections[0]!.rejectedAt.setTime(0);
+      expect(await store.verdictRejectionsFor("assignment-1")).toEqual([
+        expect.objectContaining({
+          rejectedBy: "operator-finance",
+          rejectedAt: REVOKED_AT,
+        }),
+        expect.objectContaining({ verdictKind: "split", workerBps: 5_000 }),
+      ]);
     });
 
     it("confirmWithEntries 按读到的提交记账（#2395 防ABA）：读到之后被驳回并重新提交，带旧提交时刻的确认失败且账本、败诉事件、确认留痕都不变；带新提交时刻的确认照常成功", async () => {

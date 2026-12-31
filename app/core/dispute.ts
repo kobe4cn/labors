@@ -278,10 +278,11 @@ export interface DisputeVerdictConfirmation {
 }
 
 /**
- * 被驳回的那次裁决提交连同驳回动作的留痕（#2395，#433 决定：只存不
- * 显示）：驳回清空 disputes 表上的 submit 四列，这份留痕是那次提交
- * 唯一的去处。一个 Dispute 可以反复「驳回 → 重新提交 → 再驳回」，表
- * 只插入、不更新不删除，没有独立 id，以 assignmentId + seq 标识。
+ * 被驳回的那次裁决提交连同驳回动作的留痕（#2395，#433 决定只存不显
+ * 示、#3645 起运营证据页按单读）：驳回清空 disputes 表上的 submit 四
+ * 列，这份留痕是那次提交唯一的去处。一个 Dispute 可以反复「驳回 →
+ * 重新提交 → 再驳回」，表只插入、不更新不删除，没有独立 id，以
+ * assignmentId + seq 标识。
  */
 export interface DisputeVerdictRejection {
   assignmentId: string;
@@ -898,6 +899,15 @@ export interface DisputeStore {
    * 拆 1/3）；id 形状不合法时返回空数组，不碰存储。
    */
   badFaithFlagEventsFor(requesterId: string): Promise<BadFaithFlagEvent[]>;
+  /**
+   * 读该 Assignment 的全部裁决驳回留痕，按 seq 升序（#3645 起运营证据
+   * 页按单读：#433 决定的「只存不显示」由本方法放开）。id 形状不合法
+   * （isPlausibleId 不过）或没有留痕时返回空数组，不碰存储。表只插入
+   * 不回改，本端口没有写方法。
+   */
+  verdictRejectionsFor(
+    assignmentId: string,
+  ): Promise<DisputeVerdictRejection[]>;
 }
 
 /**
@@ -1415,15 +1425,11 @@ export class InMemoryDisputeStore implements DisputeStore {
   }
 
   /**
-   * 读全部驳回留痕（只给测试的契约用例用：#433 决定留痕只存不显示，
-   * port 上没有读，业务代码读不到）。
+   * 读全部驳回留痕（只给测试的契约用例用；#3645 起业务代码走 port 上的
+   * verdictRejectionsFor 按单读，这个全量读法不再承担页面读）。
    */
   allVerdictRejections(): DisputeVerdictRejection[] {
-    return this.verdictRejections.map((rejection) => ({
-      ...rejection,
-      submittedAt: new Date(rejection.submittedAt),
-      rejectedAt: new Date(rejection.rejectedAt),
-    }));
+    return this.verdictRejections.map(copyDisputeVerdictRejection);
   }
 
   /** 读全部 No-show 裁定审计事件（同 allVerdictRejections，只给契约用例用）。 */
@@ -1478,6 +1484,18 @@ export class InMemoryDisputeStore implements DisputeStore {
       .filter((event) => event.requesterId === requesterId)
       .map(copyBadFaithFlagEvent);
   }
+
+  async verdictRejectionsFor(
+    assignmentId: string,
+  ): Promise<DisputeVerdictRejection[]> {
+    if (!isPlausibleId(assignmentId)) {
+      return [];
+    }
+    // push 顺序即 seq 顺序（只插入、不回改），过滤后不用再排
+    return this.verdictRejections
+      .filter((rejection) => rejection.assignmentId === assignmentId)
+      .map(copyDisputeVerdictRejection);
+  }
 }
 
 /** 深拷贝一条败诉事件（时间换新 Date），调用方改副本不影响存储。 */
@@ -1488,6 +1506,17 @@ function copyDisputeLossEvent(event: DisputeLossEvent): DisputeLossEvent {
 /** 深拷贝一条 Bad-faith Flag 事件（时间换新 Date），调用方改副本不影响存储。 */
 function copyBadFaithFlagEvent(event: BadFaithFlagEvent): BadFaithFlagEvent {
   return { ...event, at: new Date(event.at) };
+}
+
+/** 深拷贝一条裁决驳回留痕（时间换新 Date），调用方改副本不影响存储。 */
+function copyDisputeVerdictRejection(
+  rejection: DisputeVerdictRejection,
+): DisputeVerdictRejection {
+  return {
+    ...rejection,
+    submittedAt: new Date(rejection.submittedAt),
+    rejectedAt: new Date(rejection.rejectedAt),
+  };
 }
 
 /** 深拷贝一条记录：时间换成新 Date、statement 与 photoRefs 复制，调用方改副本不影响存储。 */
@@ -1712,8 +1741,9 @@ export interface Disputes {
    * 财务驳回待确认的资金类裁决（#2395，#433 决定 A 的四眼原则）：驳回
    * 后 Dispute 回到未裁决（submit 四列清空、Rework / escalate 留痕
    * 保留），可以重新提交资金类裁决；被驳回的那次提交连同驳回动作写进
-   * 只插入的留痕表（只存不显示），账本、败诉事件、Bad-faith 标记都不
-   * 变。驳回人不能是提交人本人（同确认一条四眼规则）：是本人时抛
+   * 只插入的留痕表（#3645 起运营证据页按单读），账本、败诉事件、
+   * Bad-faith 标记都不变。驳回人不能是提交人本人（同确认一条四眼规
+   * 则）：是本人时抛
    * DisputeSelfConfirmationError。没有记录、没提交裁决（含 Rework）、
    * 已确认、Assignment 不在 disputed、或读到的提交已被驳回并重新提交
    * （提交时刻对不上）时抛 DisputeStateError，什么都不写。
@@ -1752,6 +1782,15 @@ export interface Disputes {
    * 事件里的理由不下发给 Worker（#439 只做中性提示）。
    */
   badFaithFlagEventsFor(requesterId: string): Promise<BadFaithFlagEvent[]>;
+  /**
+   * 该 Assignment 的全部裁决驳回留痕，按 seq 升序（#3645 起运营证据页
+   * 按单读），id 形状不合法或没有留痕时返回空数组。只给 Operator 侧的
+   * 页面用：被驳回的那次提交（种类、拆分比例、提交人与时刻）连同驳回
+   * 人与驳回时刻，不下发给 Worker / Requester。
+   */
+  verdictRejectionsFor(
+    assignmentId: string,
+  ): Promise<DisputeVerdictRejection[]>;
 }
 
 function errorNameOf(error: unknown): string {
@@ -2349,6 +2388,10 @@ export function createDisputes(deps: DisputesDeps): Disputes {
 
     badFaithFlagEventsFor(requesterId) {
       return store.badFaithFlagEventsFor(requesterId);
+    },
+
+    verdictRejectionsFor(assignmentId) {
+      return store.verdictRejectionsFor(assignmentId);
     },
   };
 }

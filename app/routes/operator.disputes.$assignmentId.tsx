@@ -211,6 +211,14 @@ export async function loader({ request, params }: Route.LoaderArgs) {
   const badFaithEvents = await disputes.badFaithFlagEventsFor(
     evidence.requesterId,
   );
+  // 裁决驳回留痕（#3645 拆 1/2，GLOSSARY「Dispute」）：这单被驳回的
+  // 裁决提交连同驳回动作，按 (assignment_id, seq) 索引一次查出，不随
+  // 全表数据量增长；#433 决定的「只存不显示」由 #3645 放开，只进本
+  // Operator 页的 loader，Worker / Requester 的 loader 不带。每次请求
+  // 现查，不做进程内缓存（多实例约束）。
+  const verdictRejections = await disputes.verdictRejectionsFor(
+    params.assignmentId,
+  );
   // 名字口径（#1536 2/3，#1689 同口径）：裁决的提交 / 确认人、交终裁人
   //（#1350）、Bad-faith Flag 的操作人与聊天发送人按 displayName → 种子
   // 预置名 → id 本身取。提交 / 确认人可能缺省（未裁决、Rework），交终裁
@@ -231,6 +239,12 @@ export async function loader({ request, params }: Route.LoaderArgs) {
         ? []
         : [evidence.ruling.escalatedBy]),
       ...badFaithEvents.map((event) => event.operatorId),
+      // 驳回留痕的两边（驳回人与被驳回那次提交的提交人，#3645）也进
+      // 同一次批量集合，不新增查库。
+      ...verdictRejections.flatMap((rejection) => [
+        rejection.rejectedBy,
+        rejection.submittedBy,
+      ]),
       ...evidence.chat.map((message) => message.senderId),
     ],
     lang,
@@ -328,6 +342,20 @@ export async function loader({ request, params }: Route.LoaderArgs) {
       operator: personName(event.operatorId),
       at: formatDateTime(event.at, lang),
       reason: event.reason,
+    })),
+    // 裁决驳回留痕（#3645）：被驳回的那次提交（种类、拆分比例、提交
+    // 人与时刻）连同驳回人与驳回时刻，按发生顺序（seq 升序）。名字走
+    // 上面的人名口径并进同一次批量取名，时间已按语言格式化；非 split
+    // 的裁决没有拆分比例，workerBps 下发 null（同 ruling 区块的写法）。
+    // 不下发 seq（同 badFaithEvents：库里的自增序号不下发，行 key 用
+    // 条目内容拼）。字段名与下面的 rejections（Worker 打回记录）区分。
+    verdictRejections: verdictRejections.map((rejection) => ({
+      rejectedByName: nameOf(rejection.rejectedBy),
+      rejectedAt: formatDateTime(rejection.rejectedAt, lang),
+      verdictKind: rejection.verdictKind,
+      workerBps: rejection.workerBps ?? null,
+      submittedByName: nameOf(rejection.submittedBy),
+      submittedAt: formatDateTime(rejection.submittedAt, lang),
     })),
     canSubmitVerdict: canSubmit,
     canOrderRework: canRework,
