@@ -6,7 +6,8 @@
 // 造数走真实命令层（写法同 operator-job-ledger）：长标题的 Job（120 上限
 // 内塞一个 90 字符长单词——不折行的 min-content 宽是撑宽列表列的最坏数据）、
 // 验收后打款一批（打款历史与批次行有数据，顺带把库里残留应付全量扫走）、
-// 质保 Claim（测试期间队列有行，afterAll 拒绝结束、不留队列残留）、Ban
+// 质保 Claim（测试期间队列有行，afterAll 拒绝 → 另派 → 返修 → 确认
+// 结案，不留队列残留）、Ban
 // 历史（Worker 详情的 reason 列有长文案素材）。退款登记表的三张表需要
 // 完整退款流才有行，这里整页空态（不渲染表）。
 //
@@ -16,7 +17,7 @@ import { expect, test, type Page, type TestInfo } from "@playwright/test";
 
 import type { Job } from "../app/core/ports";
 import type { Payout } from "../app/core/ports/payout";
-import { marketplace, repo } from "./support/db";
+import { marketplace, repo, warrantyClaims } from "./support/db";
 import {
   acceptAssignment,
   grabAndCheckIn,
@@ -52,6 +53,13 @@ const WORKER = {
   role: "worker",
   displayName: "Worker Wide 3672",
 } as const;
+/** 收尾另派返修的 Worker（原 Worker 拒绝后由财务另派给他）。 */
+const REPAIR_WORKER = {
+  id: "worker-3672-wide-repair",
+  phone: "+642100031804",
+  role: "worker",
+  displayName: "Worker Wide 3672 Repair",
+} as const;
 
 /** 长标题：120 上限内、带 90 字符长单词（不折行，最坏数据）。 */
 const LONG_TITLE = `E2E 3672 wide sweep ${"t".repeat(90)}`;
@@ -66,7 +74,7 @@ let job: Job;
 let payout: Payout;
 
 test.beforeAll(async () => {
-  for (const user of [FINANCE, REQUESTER, WORKER]) {
+  for (const user of [FINANCE, REQUESTER, WORKER, REPAIR_WORKER]) {
     if ((await repo.getUser(user.id)) === undefined) {
       await repo.createUser(user);
     }
@@ -76,7 +84,7 @@ test.beforeAll(async () => {
   const assignment = await grabAndCheckIn(WORKER.id, job.id);
   await submitEvidence(WORKER.id, assignment.id);
   await acceptAssignment(REQUESTER.id, assignment.id);
-  // 质保 Claim：队列有行（长说明素材）；finally 拒绝结束，不占队列。
+  // 质保 Claim：队列有行（长说明素材）；afterAll 走完结案路径，不占队列。
   const claim = await raiseWarrantyClaim(
     REQUESTER.id,
     assignment.id,
@@ -106,16 +114,38 @@ test.beforeAll(async () => {
       at: new Date(),
     }),
   ).toBe(true);
-  // Claim 留到 afterAll 再拒绝：质保队列在测试期间有行（长说明素材）。
+  // Claim 留到 afterAll 再结案：质保队列在测试期间有行（长说明素材）。
   openClaimId = claim.id;
 });
 
-/** 测试期间开着的那张 Claim：afterAll 拒绝结束，不把队列残留留给后面的 spec。 */
+/**
+ * 测试期间开着的那张 Claim：afterAll 走完结案路径，不把队列残留留给后面
+ * 的 spec（#1904）。只拒绝不够——refused 本身就在待处理队列里
+ * （operator.warranty-claims.tsx 头注释：refused、timedOut、reassigned、
+ * recoveryEscalated），所以照场景 spec 的收尾：原 Worker 拒绝 → 财务另派
+ * 给另一个 Worker → 新 Worker 提交返修 → Requester 确认结案。
+ */
 let openClaimId: string | undefined;
+
+/** 另派返修的报价（照 warranty-walkthrough 的 REPAIR_FEE）。 */
+const REPAIR_FEE = "50.00";
 
 test.afterAll(async () => {
   if (openClaimId !== undefined) {
     await refuseWarrantyClaim(WORKER.id, openClaimId);
+    await warrantyClaims().assignRepair(
+      FINANCE.id,
+      openClaimId,
+      REPAIR_WORKER.id,
+      REPAIR_FEE,
+    );
+    await warrantyClaims().submitAssignedRepair(REPAIR_WORKER.id, openClaimId);
+    await warrantyClaims().confirm(REQUESTER.id, openClaimId);
+    const queue = await warrantyClaims().listOperatorQueue();
+    expect(
+      queue.map((claim) => claim.id),
+      "收尾后待处理队列里不应留着本 spec 的 Claim",
+    ).not.toContain(openClaimId);
   }
 });
 
