@@ -12,7 +12,10 @@
 //    进程里不能起定时器，定时推进放独立调度进程 npm run scheduler，#560）；
 // 6) app/ 与 scripts/ 的生产代码不整表读 Assignment（#3546）：查库次数不能
 //    随全表数据量增长（#1101），改用 app/core/ports/assignment.ts 的
-//    listAssignmentsFor* 窄查询端口。
+//    listAssignmentsFor* 窄查询端口；
+// 7) app/ 与 scripts/ 的生产代码不整表读账本（#3578）：同样随全平台账目
+//    数量增长（#1101），改用 app/core/ports/ledger.ts 的
+//    listLedgerEntriesForJobs / listLedgerEntriesForAccounts 窄查询端口。
 import { readdirSync, readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { join, relative, sep } from "node:path";
@@ -87,6 +90,44 @@ const ASSIGNMENT_FULL_SCAN_EXEMPT = new Map<string, string>([
   ],
 ]);
 
+// 允许整表读账本的文件（#3578）：键为仓库根相对路径，以 / 结尾的键
+// 按前缀匹配，其余精确匹配。新加豁免必须在这里写明理由，并在调用处
+// 加一行一致的注释。
+const LEDGER_FULL_SCAN_EXEMPT = new Map<string, string>([
+  [
+    "app/core/ports/ledger.ts",
+    "端口声明本身：listLedgerEntries() 的方法签名就声明在这里，整表读的入口收敛在端口文件里才看得到全貌",
+  ],
+  [
+    "app/core/fakes/",
+    "InMemory 替身只给测试用（由 app/no-fakes-in-production.test.ts 守住），内存数组整表读没有查库代价",
+  ],
+  [
+    "app/db/postgres-repository.ts",
+    "listLedgerEntries 的 PostgreSQL 实现：按单 / 按账户的窄查询（listLedgerEntriesForJobs / listLedgerEntriesForAccounts）也在这一个文件落地，实现文件里必然出现方法名",
+  ],
+  [
+    "app/core/marketplace/payouts.ts",
+    "打款计划与对账（ADR 0015）：建批前要按全平台账目算每位 Worker 的应付与 Recovery 扣回，运营对账读的是同一份账",
+  ],
+  [
+    "app/core/marketplace/recovery-actions.ts",
+    "listRecoveries 统计全平台 Recovery 余额（ADR 0012）：一次拿到所有 Worker 的待扣回金额，按单读要遍历全平台的单",
+  ],
+  [
+    "app/operator/bonus-candidates.server.ts",
+    "Bonus 候选统计：整月全平台账目统计，按单读要把全平台的单各读一遍才能算出同一个结果",
+  ],
+  [
+    "app/core/warranty-claim.ts",
+    "InMemoryWarrantyClaimStore / AtomicLedger：内存实现要在一次原子写入里读账本算该 Job 已赔合计；PG 路径走 guaranteeOccupiedForJob 按单读",
+  ],
+  [
+    "app/db/seed-demo.ts",
+    "演示种子数据：离线一次性跑的 seed 脚本（不在请求路径上），数据量只有演示规模",
+  ],
+]);
+
 const ACTION_EXPORT =
   /^\s*export\s+(?:async\s+)?function\s+action\b|^\s*export\s+const\s+action\b/;
 // 只认带 process.env. 前缀或方括号取值的写法；注释里光写 NODE_ENV= 不算。
@@ -128,6 +169,13 @@ function readLines(file: string): string[] {
 // shared.ts / disputes.ts 注释里的文字提及由去注释挡掉。
 const ASSIGNMENT_FULL_SCAN = /\blistAssignments\s*\(/;
 
+// 整表读账本的调用（#3578）：只认调用写法。listLedgerEntriesForJobs(
+// / listLedgerEntriesForAccounts( 这类窄查询名匹配不到（方法名后面跟的是
+// 字母不是括号）；端口、PG 实现与 fakes 里的方法声明照样命中，由豁免名单
+// 放行——不收窄成只匹配 .listLedgerEntries(，否则 seed-demo 等处换个调用
+// 写法就漏。shared / disputes 式注释提及由去注释挡掉。
+const LEDGER_FULL_SCAN = /\blistLedgerEntries\s*\(/;
+
 // 守卫范围照 app/no-fakes-in-production.test.ts 的 isGuarded：排除
 // *-contract.ts（契约测试共享给各实现，repository-contract 里的
 // listAssignments( 是测试辅助的调用）和 app/test/**（测试辅助）。
@@ -139,9 +187,9 @@ function isFullScanGuarded(relPath: string): boolean {
   return true;
 }
 
-// 豁免名单命中：键以 / 结尾的按前缀匹配，其余精确匹配。
-function isFullScanExempt(relPath: string): boolean {
-  for (const key of ASSIGNMENT_FULL_SCAN_EXEMPT.keys()) {
+// 豁免名单命中：键以 / 结尾的按前缀匹配，其余精确匹配（两条整表读约定共用）。
+function isFullScanExempt(relPath: string, exempt: ReadonlyMap<string, string>): boolean {
+  for (const key of exempt.keys()) {
     if (key.endsWith("/") ? relPath.startsWith(key) : relPath === key) return true;
   }
   return false;
@@ -168,7 +216,7 @@ function listFullScanFiles(): Array<{ path: string; source: string }> {
 // （app/core/ports/assignment.ts 的块注释里就提到 listAssignments()）。
 // 命中豁免名单的文件整份跳过。
 function findAssignmentFullScans(relPath: string, source: string): string[] {
-  if (isFullScanExempt(relPath)) return [];
+  if (isFullScanExempt(relPath, ASSIGNMENT_FULL_SCAN_EXEMPT)) return [];
   const violations: string[] = [];
   stripComments(source)
     .split("\n")
@@ -179,6 +227,27 @@ function findAssignmentFullScans(relPath: string, source: string): string[] {
             `。整表读 Assignment 的查库次数随全平台 Assignment 数量增长（#1101），` +
             `改用按状态 / 按工人的窄查询（app/core/ports/assignment.ts 的 listAssignmentsFor* 端口）。` +
             `确实必须整表读的，加进本测试的 ASSIGNMENT_FULL_SCAN_EXEMPT 并注明理由。`,
+        );
+      }
+    });
+  return violations;
+}
+
+// 生产代码整表读账本的扫描（#3578）：入参与返回值同 findAssignmentFullScans。
+// 先去注释再逐行匹配——warranty-claim.ts 等处的注释里会提到方法名，
+// stripComments 保留换行，行号不错位。命中豁免名单的文件整份跳过。
+function findLedgerFullScans(relPath: string, source: string): string[] {
+  if (isFullScanExempt(relPath, LEDGER_FULL_SCAN_EXEMPT)) return [];
+  const violations: string[] = [];
+  stripComments(source)
+    .split("\n")
+    .forEach((line, index) => {
+      if (LEDGER_FULL_SCAN.test(line)) {
+        violations.push(
+          `${relPath}:${index + 1} — ${line.trim()}` +
+            `。整表读账本的查库次数随全平台账目数量增长（#1101），` +
+            `改用按单 / 按账户的窄查询（app/core/ports/ledger.ts 的 listLedgerEntriesForJobs / listLedgerEntriesForAccounts）。` +
+            `确实必须整表读的，加进本测试的 LEDGER_FULL_SCAN_EXEMPT 并注明理由。`,
         );
       }
     });
@@ -413,5 +482,84 @@ describe("代码约定：生产代码不整表读 Assignment（#3546）", () => 
     },
   ])("整表读扫描：$label", ({ path, source, expected }) => {
     expect(findAssignmentFullScans(path, source)).toEqual(expected);
+  });
+});
+
+describe("代码约定：生产代码不整表读账本（#3578）", () => {
+  it("app/ 与 scripts/ 的非测试源码不得出现 listLedgerEntries(（豁免名单外）", () => {
+    const files = listFullScanFiles();
+    // 防扫描空过：真的扫到了文件，覆盖 scripts/；豁免名单里的文件都在扫描
+    // 范围内（豁免是名单放行，不是没扫到）；契约测试辅助与 app/test/ 不在范围内。
+    expect(files.length).toBeGreaterThan(0);
+    expect(files.some((file) => file.path.startsWith("scripts/"))).toBe(true);
+    const paths = files.map((file) => file.path);
+    for (const key of LEDGER_FULL_SCAN_EXEMPT.keys()) {
+      if (key.endsWith("/")) {
+        expect(paths.some((p) => p.startsWith(key)), key).toBe(true);
+      } else {
+        expect(paths, key).toContain(key);
+      }
+    }
+    expect(paths).not.toContain("app/core/repository-contract.ts");
+    expect(paths.some((p) => p.startsWith("app/test/"))).toBe(false);
+    expect(files.flatMap(({ path, source }) => findLedgerFullScans(path, source))).toEqual([]);
+  });
+
+  it.each([
+    {
+      label: "豁免名单外的调用 → 违规，条目含路径行号与原文",
+      path: "app/routes/demo.tsx",
+      source: "const rows = await repo.listLedgerEntries();",
+      expected: [
+        "app/routes/demo.tsx:1 — const rows = await repo.listLedgerEntries();" +
+          "。整表读账本的查库次数随全平台账目数量增长（#1101），" +
+          "改用按单 / 按账户的窄查询（app/core/ports/ledger.ts 的 listLedgerEntriesForJobs / listLedgerEntriesForAccounts）。" +
+          "确实必须整表读的，加进本测试的 LEDGER_FULL_SCAN_EXEMPT 并注明理由。",
+      ],
+    },
+    {
+      label: "行号按源码行算，缩进在条目里去掉",
+      path: "app/core/marketplace/other.ts",
+      source: "async function load() {\n  const rows =\n    await repo.listLedgerEntries();\n}",
+      expected: [
+        "app/core/marketplace/other.ts:3 — await repo.listLedgerEntries();" +
+          "。整表读账本的查库次数随全平台账目数量增长（#1101），" +
+          "改用按单 / 按账户的窄查询（app/core/ports/ledger.ts 的 listLedgerEntriesForJobs / listLedgerEntriesForAccounts）。" +
+          "确实必须整表读的，加进本测试的 LEDGER_FULL_SCAN_EXEMPT 并注明理由。",
+      ],
+    },
+    {
+      label: "只在注释里出现（行注释与块注释）→ 不算",
+      path: "app/routes/demo.tsx",
+      source:
+        "// 以前走 listLedgerEntries() 全表扫\n/* listLedgerEntries() 全表扫 */\nconst rows = 1;",
+      expected: [],
+    },
+    {
+      label: "listLedgerEntriesForJobs(（按单窄查询）→ 不算",
+      path: "app/routes/demo.tsx",
+      source: "const rows = await repo.listLedgerEntriesForJobs([jobId]);",
+      expected: [],
+    },
+    {
+      label: "listLedgerEntriesForAccounts(（按账户窄查询）→ 不算",
+      path: "app/routes/demo.tsx",
+      source: "const rows = await repo.listLedgerEntriesForAccounts([accountId]);",
+      expected: [],
+    },
+    {
+      label: "豁免精确路径（app/core/marketplace/payouts.ts）→ 不算",
+      path: "app/core/marketplace/payouts.ts",
+      source: "const ledgerEntries = await repo.listLedgerEntries();",
+      expected: [],
+    },
+    {
+      label: "豁免前缀路径（app/core/fakes/ 子目录）→ 不算",
+      path: "app/core/fakes/repository/ledger.ts",
+      source: "async listLedgerEntries(): Promise<LedgerEntry[]> {\n    return this.entries;\n}",
+      expected: [],
+    },
+  ])("整表读账本扫描：$label", ({ path, source, expected }) => {
+    expect(findLedgerFullScans(path, source)).toEqual(expected);
   });
 });

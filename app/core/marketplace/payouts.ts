@@ -256,6 +256,7 @@ export async function executePayout(
   // 每位 Worker 的应付、Recovery 扣回、实付都由 planPayout 算（打款页
   // 预览同一个函数，#375）。Recovery 只在这里扣，不在 Guarantee /
   // Acceptance 时动 PAYABLE:（ADR 0004 边界 3），也不延后支付 Job 价格。
+  // 整表读账本：建批要按全平台账目算每位 Worker 的应付与扣回（ADR 0015）。
   const ledgerEntries = await repo.listLedgerEntries();
   const plan = planPayout(ledgerEntries);
   // 没有应付不落批次、不记账（#375）：判断在锁内，并发 / 重复提交的
@@ -312,6 +313,7 @@ export function createPayoutCommands(ctx: MarketplaceContext): PayoutCommands {
 
   return {
     getLedger() {
+      // 整表读账本：运营对账要核对全账本流水（ADR 0015）。
       return repo.listLedgerEntries();
     },
 
@@ -336,6 +338,7 @@ export function createPayoutCommands(ctx: MarketplaceContext): PayoutCommands {
       // 账号、不依赖密钥，按最小权限不解密（ADR 0015）。
       // 每人「笔数」（#3329）与建批行共用 uncoveredPayableEntryIds：多读
       // 一次已有的批次行（与账本、账户并行的固定三次查询），不逐人查。
+      // 账本这条是整表读：打款预览与建批共用 planPayout（ADR 0015）。
       const [ledgerEntries, accounts, existingLines] = await Promise.all([
         repo.listLedgerEntries(),
         repo.listWorkerBankAccounts(),
