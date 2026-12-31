@@ -81,6 +81,30 @@ describe("i18n 字典", () => {
     expect(zhBody).not.toContain("佣金");
   });
 
+  it("费率页 0 费率的叫法与「不收」勾选框文案按列分开（#3723）", () => {
+    // 服务费用短叫法（同 operator.categoryEdit.feeMode.off，#3426/#3480），
+    // 支付手续费保持长叫法；勾选框文案里保留费用名，两个勾选框的可访问
+    // 名称才能区分。
+    expect(t("en", "operator.feeRates.form.serviceFeeOff")).toBe(
+      "Don't charge Service Fee",
+    );
+    expect(t("en", "operator.feeRates.form.paymentFeeOff")).toBe(
+      "Don't charge Payment Fee (covered by the platform)",
+    );
+    expect(t("zh-CN", "operator.feeRates.form.serviceFeeOff")).toBe(
+      "平台服务费不收",
+    );
+    expect(t("zh-CN", "operator.feeRates.form.paymentFeeOff")).toBe(
+      "支付手续费不收（平台承担）",
+    );
+    expect(t("en", "operator.feeRates.notCharged")).toBe(
+      "Not charged (covered by the platform)",
+    );
+    expect(t("zh-CN", "operator.feeRates.notCharged")).toBe("不收（平台承担）");
+    expect(t("en", "operator.categoryEdit.feeMode.off")).toBe("Not charged");
+    expect(t("zh-CN", "operator.categoryEdit.feeMode.off")).toBe("不收");
+  });
+
   it("Grab 拒绝文案 priceChanged 的中英文案（#853）", () => {
     expect(t("en", "worker.jobDetail.grabRejected.priceChanged")).toBe(
       "The price has changed. Please review the new price before grabbing.",

@@ -72,7 +72,15 @@ function renderJobs(rows: typeof ROWS, lang: Lang = "en"): string {
       hydrationData={{
         loaderData: {
           "routes/requester": { lang },
-          "routes/requester.jobs": { lang, rows },
+          // #3625 起 loader 还下发分页字段：单页（total ≤ 50）时 Pager
+          // 不渲染，这里的渲染断言与分页无关。
+          "routes/requester.jobs": {
+            lang,
+            rows,
+            page: 1,
+            total: rows.length,
+            pageSize: 50,
+          },
         },
       }}
     />,

@@ -71,8 +71,10 @@ const INITIAL_SERVICE_FEE = "5% + NZ$0.00";
 const INITIAL_PAYMENT_FEE = "2.7% + NZ$0.30";
 const SAVED_BANNER =
   "Saved. The schedule takes effect automatically at its effective time.";
-// 两项都是 0 的费率（GLOSSARY「Payment Fee」：设为 0 时由平台承担）。
+// 支付手续费 0/0 的长叫法（GLOSSARY「Payment Fee」：设为 0 时由平台承担）。
 const NOT_CHARGED = "Not charged (covered by the platform)";
+// 服务费 0/0 用短叫法，复用 operator.categoryEdit.feeMode.off（#3723）。
+const SERVICE_FEE_NOT_CHARGED = "Not charged";
 const NEW_PAYMENT_FEE = "3% + NZ$0.30";
 /** 排期的新费率（ADR 0033 §6）：支付手续费基数 = 价格 + Service Fee。 */
 const NEW_RATES: FeeRates = {
@@ -646,9 +648,9 @@ test.describe.serial("费率走通：排期到点生效前后各页金额（#299
     await expect(pendingRows.nth(0).locator("td").nth(0)).toHaveText(
       schedule.text,
     );
-    // Service Fee 两项都是 0：待生效行显示「不收（平台承担）」。
+    // Service Fee 两项都是 0：待生效行显示短叫法「不收」（#3723）。
     await expect(pendingRows.nth(0).locator("td").nth(1)).toHaveText(
-      NOT_CHARGED,
+      SERVICE_FEE_NOT_CHARGED,
     );
     await expect(pendingRows.nth(0).locator("td").nth(2)).toHaveText(
       NEW_PAYMENT_FEE,
@@ -694,7 +696,7 @@ test.describe.serial("费率走通：排期到点生效前后各页金额（#299
       client.release();
     }
     await openFeeRates(finance);
-    await expectCurrentRates(finance, NOT_CHARGED, NEW_PAYMENT_FEE);
+    await expectCurrentRates(finance, SERVICE_FEE_NOT_CHARGED, NEW_PAYMENT_FEE);
 
     // ---- 生效后：Requester 从导航发布 Job B（120 元）→ 发单页与付款页
     // 都按新费率：Service Fee NZ$0.00、支付手续费 NZ$3.90、合计 NZ$123.90。----

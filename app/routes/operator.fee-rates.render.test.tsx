@@ -1,5 +1,6 @@
-// 费率页的渲染测试（#3041、#3079）：「当前生效」卡上「不收（平台承担）」
-// 按元素落在对应的 dd 里（中英文各一遍），表单按 loader 的预填下发数字框
+// 费率页的渲染测试（#3041、#3079、#3723）：「当前生效」卡上 0 费率的
+// 叫法按列分开（服务费「不收」、支付手续费「不收（平台承担）」）按元素
+// 落在对应的 dd 里（中英文各一遍），表单按 loader 的预填下发数字框
 // 初值、当前 0/0 的项「不收」勾选框默认勾上（formOff）；400 重渲染时勾过
 // 的「不收」保持勾选、对应数字框禁用且为空（勾选状态服务端已知，不依赖
 // JS），取消勾选的也不被预填盖回，另一项照常回填。写法照
@@ -157,9 +158,10 @@ describe("operator.fee-rates 渲染（#3041、#3079）", () => {
       "Not charged (covered by the platform)",
     );
     expect(currentRow(html, "Service Fee")).toBe("6% + NZ$0.00");
-    // 两个勾选框的可访问名称各自点明是哪一项，读屏 / 按名称定位能区分。
+    // 两个勾选框的可访问名称各自点明是哪一项，读屏 / 按名称定位能区分；
+    // 服务费勾选框用短叫法，不带「平台承担」（#3723）。
     expect(checkboxLabel(html, "serviceFeeOff")).toBe(
-      "Don't charge Service Fee (covered by the platform)",
+      "Don't charge Service Fee",
     );
     expect(checkboxLabel(html, "paymentFeeOff")).toBe(
       "Don't charge Payment Fee (covered by the platform)",
@@ -197,9 +199,9 @@ describe("operator.fee-rates 渲染（#3041、#3079）", () => {
 
     expect(currentRow(html, "支付手续费")).toBe("不收（平台承担）");
     expect(currentRow(html, "平台服务费")).toBe("6% + NZ$0.00");
-    // 勾选框名称带上费用名，两项可区分。
+    // 勾选框名称带上费用名，两项可区分；服务费勾选框短叫法（#3723）。
     expect(checkboxLabel(html, "serviceFeeOff")).toBe(
-      "平台服务费不收（平台承担）",
+      "平台服务费不收",
     );
     expect(checkboxLabel(html, "paymentFeeOff")).toBe(
       "支付手续费不收（平台承担）",

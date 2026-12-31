@@ -23,6 +23,11 @@
 // 9) 「三个列表不整表读」（#3624）：正向清单里的文件（发单方视角的
 //    Job 列表的取数模块）不得出现 listJobs( 或 .listAll(——列表改成
 //    服务端分页后查库次数不得随全表数据量增长（#3616）。
+// 10) 「到期规则与奖金候选页不整表读」（#3615）：清单里的调度规则与
+//     奖金候选取数模块不得出现 listJobs( 或 listLedgerEntries(，
+//     bonus-candidates.server.ts 还不得出现 listAll(——第八轮量级下
+//     整表读会拖垮调度空闲轮与奖金候选页，改用按状态 / 按单 / 按账户
+//     的窄查询端口（#1101）。
 import { existsSync, readdirSync, readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { join, relative, sep } from "node:path";
@@ -48,7 +53,6 @@ const SAME_ORIGIN_EXEMPT = new Map<string, string>([
 // 只取标题，行字段逐个下发（id / title / status），地址等其余字段不下发。
 // 按相对路径精确匹配。
 const JOB_READ_EXEMPT = new Map<string, string>([
-  ["routes/requester.jobs.tsx", "requester 自己的页面：列表 loader 直接 repo.listJobs()"],
   ["routes/requester.jobs.$jobId.tsx", "requester 自己的页面：详情 loader 直接 repo.getJob()"],
   [
     "routes/requester.jobs.$jobId.pay.tsx",
@@ -579,6 +583,10 @@ const LIST_NO_FULL_SCAN_FILES = new Map<string, string>([
     "企业 Job 列表（#3624）：listJobRowsPage 按 Requester 分页取本页 Job，不再整表读",
   ],
   [
+    "app/routes/requester.jobs.tsx",
+    "发单方 Job 列表（#3625）：listRequesterJobsPage 按发布主体合并分页取本页 Job，不再整表读",
+  ],
+  [
     "app/operator/disputes.ts",
     "运营 Dispute 列表（#3627）：listDisputeRowsPage 两段各按 limit/offset 取本页，不再整表读",
   ],
@@ -852,5 +860,170 @@ describe("代码约定：挑当前 Assignment 不许只用 abandonedAt === undef
     } else {
       expect(violations).toEqual([]);
     }
+  });
+});
+
+// 「到期规则与奖金候选页不整表读」的正向清单（#3615 拆 6）：#3618–#3621
+// 把调度空闲一轮要读的数据全部改成按状态 / 按单 / 按账户的窄查询后，
+// 这些文件不得退回整表读——出现 listJobs( 或 listLedgerEntries( 即失败；
+// bonus-candidates.server.ts 是清单里唯一还允许清一类账户整读的取数
+// 模块（listLedgerEntriesForAccounts），连 listAll( 这种「全表不分型」
+// 的读法也不许有，所以只对它多挡一条。#3578 的全仓整表读账本约定已经
+// 挡了 listLedgerEntries(，这里再留一份清单是防以后有人把这些文件加进
+// 那边的豁免名单（两边独立生效）。
+const RULE_NO_FULL_SCAN_FILES = new Map<string, string>([
+  [
+    "app/core/job-expiry.ts",
+    "Job 过期规则（#3618）：listOpenJobsStartingBy 按时间窗窄读 open 单、listLedgerEntriesForJobs 按单读分录",
+  ],
+  [
+    "app/core/marketplace/expiry-reminder.ts",
+    "过期前加价提醒规则（#3618）：listOpenJobsStartingBy(now + 提前量) 按时间窗窄读 open 单",
+  ],
+  [
+    "app/core/payment-reconcile.ts",
+    "待付款超时对账规则（#3618）：listJobsByStatus 只读 pendingPayment 单",
+  ],
+  [
+    "app/core/new-job-push-rule.ts",
+    "新 Job 推送规则（#3619）：listOpenJobsNotPushed（#3617 加的部分索引）只读待推单",
+  ],
+  [
+    "app/core/open-phase-push-rule.ts",
+    "开放阶段推送规则（#3619）：listOpenJobs 只读 open 单",
+  ],
+  [
+    "app/core/auto-grab-rule.ts",
+    "自动抢单规则（#3619）：listOpenJobs 只读 open 单，资格数据各自窄读",
+  ],
+  [
+    "app/operator/bonus-candidates.server.ts",
+    "奖金候选页取数（#3620）：listAssignmentsForBonusMonth 等窄读按月取数，不整表读 jobs / 账本 / disputes",
+  ],
+]);
+
+// 只认调用写法：listOpenJobs(、listLedgerEntriesForJobs(、
+// listLedgerEntriesForAccounts(、listJobsByStatus( 这类窄查询名后面跟的
+// 是字母不是括号，匹配不到；注释里的文字提及由去注释挡掉。
+const RULE_NO_FULL_SCAN = /\blistJobs\s*\(|\blistLedgerEntries\s*\(/;
+
+// listAll( 只对 bonus-candidates.server.ts 多挡一条（见清单上方说明）。
+const RULE_NO_LIST_ALL = /\blistAll\s*\(/;
+
+// 清单文件的整表读扫描（#3615）：入参是仓库根相对路径与源码全文，返回
+// 违规条目「路径:行号 — 原文」。先去注释再逐行匹配（stripComments 保留
+// 换行，行号不错位）；与两条全仓整表读约定不同，这里只扫清单里的文件，
+// 清单之外的文件（如 fakes、ports、requester.jobs.tsx）本来就不归它管，
+// 传进来也直接放行。
+function findRuleFullScans(relPath: string, source: string): string[] {
+  if (!RULE_NO_FULL_SCAN_FILES.has(relPath)) return [];
+  const violations: string[] = [];
+  stripComments(source)
+    .split("\n")
+    .forEach((line, index) => {
+      const hit =
+        RULE_NO_FULL_SCAN.test(line) ||
+        (relPath === "app/operator/bonus-candidates.server.ts" &&
+          RULE_NO_LIST_ALL.test(line));
+      if (hit) {
+        violations.push(
+          `${relPath}:${index + 1} — ${line.trim()}` +
+            `。到期规则与奖金候选页不整表读（#3615）：查库次数不得随全表` +
+            `数据量增长（#1101），改用按状态 / 按单 / 按账户的窄查询端口。`,
+        );
+      }
+    });
+  return violations;
+}
+
+describe("代码约定：到期规则与奖金候选页不整表读（#3615）", () => {
+  it("清单里的文件都存在、都在扫描范围内，且不出现 listJobs( / listLedgerEntries( / listAll(", () => {
+    // 防扫描空过：清单非空、文件都在盘上、也都落在 listFullScanFiles()
+    // 的范围（app/ 与 scripts/ 的非测试源码）里——搬走文件或改成排除
+    // 名单时，约定不能悄悄失效。
+    expect(RULE_NO_FULL_SCAN_FILES.size).toBeGreaterThan(0);
+    const scanned = new Set(listFullScanFiles().map((file) => file.path));
+    for (const [path, reason] of RULE_NO_FULL_SCAN_FILES) {
+      expect(existsSync(join(repoRoot, path)), `${path}（${reason}）`).toBe(
+        true,
+      );
+      expect(
+        scanned.has(path),
+        `${path} 应在 listFullScanFiles() 的扫描范围内（${reason}）`,
+      ).toBe(true);
+    }
+    const violations = [...RULE_NO_FULL_SCAN_FILES.keys()].flatMap((path) =>
+      findRuleFullScans(path, readFileSync(join(repoRoot, path), "utf8")),
+    );
+    expect(violations).toEqual([]);
+  });
+
+  it.each([
+    {
+      label: "repo.listJobs( → 违规，条目含路径行号与原文",
+      path: "app/core/job-expiry.ts",
+      source: "const jobs = await repo.listJobs();",
+      expected: [
+        "app/core/job-expiry.ts:1 — const jobs = await repo.listJobs();" +
+          "。到期规则与奖金候选页不整表读（#3615）：查库次数不得随全表" +
+          "数据量增长（#1101），改用按状态 / 按单 / 按账户的窄查询端口。",
+      ],
+    },
+    {
+      label: "repo.listLedgerEntries( → 违规",
+      path: "app/core/open-phase-push-rule.ts",
+      source: "const entries = await repo.listLedgerEntries();",
+      expected: [
+        "app/core/open-phase-push-rule.ts:1 — const entries = await repo.listLedgerEntries();" +
+          "。到期规则与奖金候选页不整表读（#3615）：查库次数不得随全表" +
+          "数据量增长（#1101），改用按状态 / 按单 / 按账户的窄查询端口。",
+      ],
+    },
+    {
+      label: "store.listAll(（bonus-candidates.server.ts）→ 违规",
+      path: "app/operator/bonus-candidates.server.ts",
+      source: "const rows = await store.listAll();",
+      expected: [
+        "app/operator/bonus-candidates.server.ts:1 — const rows = await store.listAll();" +
+          "。到期规则与奖金候选页不整表读（#3615）：查库次数不得随全表" +
+          "数据量增长（#1101），改用按状态 / 按单 / 按账户的窄查询端口。",
+      ],
+    },
+    {
+      label: "listOpenJobs( / listLedgerEntriesForJobs(（窄查询）→ 不算",
+      path: "app/core/job-expiry.ts",
+      source:
+        "const jobs = await repo.listOpenJobsStartingBy(now);\n" +
+        "const entries = await repo.listLedgerEntriesForJobs(ids);",
+      expected: [],
+    },
+    {
+      label: "listLedgerEntriesForAccounts(（bonus-candidates 的窄读口径）→ 不算",
+      path: "app/operator/bonus-candidates.server.ts",
+      source:
+        "const entries = await sources.repo.listLedgerEntriesForAccounts(['GUARANTEE']);",
+      expected: [],
+    },
+    {
+      label: "listAll(（清单内非 bonus-candidates 文件）→ 不算",
+      path: "app/core/auto-grab-rule.ts",
+      source: "const rows = await store.listAll();",
+      expected: [],
+    },
+    {
+      label: "只在注释里出现（行注释与块注释）→ 不算",
+      path: "app/core/payment-reconcile.ts",
+      source:
+        "// 以前走 listJobs() 全表扫\n/* repo.listLedgerEntries() 全表扫 */\nconst jobs: string[] = [];",
+      expected: [],
+    },
+    {
+      label: "清单外的文件 → 不算",
+      path: "app/routes/requester.jobs.tsx",
+      source: "const jobs = await repo.listJobs();",
+      expected: [],
+    },
+  ])("清单文件整表读扫描：$label", ({ path, source, expected }) => {
+    expect(findRuleFullScans(path, source)).toEqual(expected);
   });
 });

@@ -8913,6 +8913,106 @@ test.describe.serial("主链路", () => {
     }
   });
 
+  // #3625（票面 Browser check 的沉淀）：发单方 Job 列表服务端分页——个人
+  // 单与所属 Organization 的单合并成一个发布主体集合、一次取页。专用
+  // requester（手机号 …3625 整场唯一）+ 专用 Organization：51 张单交错
+  // 挂在个人与 org 名下（偶数序号 org、奇数序号个人，含最早一张在 org
+  // 名下）、状态 cancelled、publishedAt 从 2020 年逐分钟递增——排在运营
+  // Job 列表的最后，也不进任何别人的个人列表（requesterId 都不是他们）。
+  // 第 1 页是合并后最新的 50 张，点「下一页」到 ?page=2 看到最早那张
+  //（org 名下，Organization 名列照常显示），回第 1 页最新的那张在最前。
+  test("Requester Job 列表：?page= 服务端分页，个人单与 Organization 单合并取页（#3625）", async ({
+    browser,
+  }) => {
+    const member = await repo.createUser({
+      phone: "+64210003625",
+      role: "requester",
+    });
+    const organization = await seedE2eOrganization("E2E Requester Pager Ltd");
+    await repo.addOrganizationMember({
+      orgId: organization.id,
+      userId: member.id,
+      role: "member",
+    });
+    const jobsPath = "/requester/jobs";
+    const base = Date.UTC(2020, 0, 1);
+    const jobs: { id: string }[] = [];
+    for (let i = 0; i < 51; i++) {
+      const publishedAt = new Date(base + i * 60 * 1000);
+      const saved = await rawRepo.saveJob({
+        requesterId: i % 2 === 0 ? organization.id : member.id,
+        title: `E2E requester pager job ${String(i + 1).padStart(3, "0")}`,
+        description: {
+          text: "Filler job for requester pagination.",
+          lang: "en",
+        },
+        price: 5000,
+        timeWindow: {
+          start: publishedAt,
+          end: new Date(publishedAt.getTime() + 2 * 60 * 60 * 1000),
+        },
+        status: "cancelled",
+        publishedAt,
+      });
+      jobs.push(saved);
+    }
+    const oldest = jobs[0]!;
+    const newest = jobs[50]!;
+
+    const context = await browser.newContext({
+      baseURL: process.env.E2E_BASE_URL,
+    });
+    const page = await context.newPage();
+    try {
+      await login(page, "+64210003625", jobsPath);
+      const pager = page.getByRole("navigation", { name: "Pagination" });
+
+      // 第 1 页：合并后最新 50 张（最新那张在、最早那张不在），分页条
+      // 显示页码与总数；最新那张挂 org 名下，Organization 名列照常显示。
+      await expect(page.locator("tbody tr")).toHaveCount(50);
+      await expect(pager.getByText("Page 1 of 2 · 51 total")).toBeVisible();
+      const newestLink = page.locator(
+        `tbody a[href="/requester/jobs/${newest.id}"]`,
+      );
+      await expect(newestLink).toHaveCount(1);
+      await expect(newestLink).toHaveText("E2E requester pager job 051");
+      await expect(
+        page
+          .locator("tbody tr")
+          .filter({ has: page.locator(`a[href="/requester/jobs/${newest.id}"]`) }),
+      ).toContainText("E2E Requester Pager Ltd");
+      await expect(
+        page.locator(`a[href="/requester/jobs/${oldest.id}"]`),
+      ).toHaveCount(0);
+
+      // 下一页：URL 带 ?page=2，只有最早那张（org 名下，名列照常显示）。
+      await pager.getByRole("link", { name: "Next" }).click();
+      await expect(page).toHaveURL(new RegExp(`${jobsPath}\\?page=2$`));
+      await expect(pager.getByText("Page 2 of 2 · 51 total")).toBeVisible();
+      await expect(page.locator("tbody tr")).toHaveCount(1);
+      const oldestLink = page.locator(
+        `tbody a[href="/requester/jobs/${oldest.id}"]`,
+      );
+      await expect(oldestLink).toHaveCount(1);
+      await expect(oldestLink).toHaveText("E2E requester pager job 001");
+      await expect(
+        page
+          .locator("tbody tr")
+          .filter({ has: page.locator(`a[href="/requester/jobs/${oldest.id}"]`) }),
+      ).toContainText("E2E Requester Pager Ltd");
+
+      // 回第 1 页：URL 的 ?page= 去掉，最新那张回到第一行。
+      await pager.getByRole("link", { name: "Previous" }).click();
+      await expect(page).toHaveURL(new RegExp(`${jobsPath}$`));
+      await expect(pager.getByText("Page 1 of 2 · 51 total")).toBeVisible();
+      await expect(
+        page.locator("tbody tr").first(),
+      ).toContainText("E2E requester pager job 051");
+    } finally {
+      await context.close();
+    }
+  });
+
   // #2013（票面 Browser check）：Worker 打开 Operator「Worker」列表得 403
   //（页面与 .data）。worker-1 上面已登录、已切回英文。
   test("Worker 列表：worker-1 访问 /operator/workers 与 .data 都是 403（#2013）", async () => {
@@ -10828,6 +10928,13 @@ test.describe.serial("主链路", () => {
       organization.id,
       "E2E requester org job",
     );
+    // 个人行 / 卡片的断言用本测试新建的单：列表改成服务端分页（#3625）后
+    // 每页只有最新 50 张，早建的「E2E main flow job」可能落在第 2 页，
+    // 第 1 页上找不到它那一行。
+    const personalJob = await publishE2eJob(
+      "requester-1",
+      "E2E requester personal job 985",
+    );
 
     const page = requesterPage!;
     await page.goto("/requester/jobs");
@@ -10847,9 +10954,12 @@ test.describe.serial("主链路", () => {
     const personalRow = page
       .getByRole("table")
       .getByRole("row")
-      .filter({ hasText: "E2E main flow job" });
+      .filter({ hasText: "E2E requester personal job 985" });
     await expect(personalRow).toHaveCount(1);
     await expect(personalRow).not.toContainText("E2E Requester Org Ltd");
+    await expect(
+      personalRow.locator(`a[href="/requester/jobs/${personalJob.id}"]`),
+    ).toBeVisible();
 
     // 手机卡片：卡片列表在桌面视口被 md:hidden 收起来，文本断言不要求
     // 可见（写法同上面外壳导航的 mobileNav 计数）。
@@ -10859,7 +10969,7 @@ test.describe.serial("主链路", () => {
     });
     await expect(orgCard).toContainText("E2E Requester Org Ltd");
     const personalCard = cards.locator("li", {
-      hasText: "E2E main flow job",
+      hasText: "E2E requester personal job 985",
     });
     await expect(personalCard).toHaveCount(1);
     await expect(personalCard).not.toContainText("E2E Requester Org Ltd");
@@ -20696,7 +20806,7 @@ test.describe.serial("主链路", () => {
       })
       .locator("tbody tr");
     const serviceFeeOffBox = scheduleCard.getByRole("checkbox", {
-      name: "Don't charge Service Fee (covered by the platform)",
+      name: "Don't charge Service Fee",
       exact: true,
     });
     const paymentFeeOffBox = scheduleCard.getByRole("checkbox", {
@@ -20775,16 +20885,41 @@ test.describe.serial("主链路", () => {
       "2.7% + NZ$0.30",
     ]);
 
-    // 3. 立即生效 Service Fee 0 + 0：当前生效显示「不收（平台承担）」。
+    // 3. 立即生效 Service Fee 0 + 0：当前生效显示短叫法「不收」（#3723）。
     await submitFeeRates({
       immediate: true,
       serviceFeePercent: "0",
       serviceFeeFixed: "0",
     });
     await expect(currentRates.locator("dd")).toHaveText([
-      "Not charged (covered by the platform)",
+      "Not charged",
       "2.7% + NZ$0.30",
     ]);
+    // 历史表也按列分开叫法（#3723）：新增的这一行服务费列是短叫法
+    //「Not charged」，整格没有「covered by the platform」。
+    const serviceFeeOffHistoryRow = page
+      .locator("main div.rounded-card")
+      .filter({
+        has: page.getByRole("heading", {
+          level: 2,
+          name: "History",
+          exact: true,
+        }),
+      })
+      .locator("tbody tr")
+      .filter({
+        has: page.locator("td:nth-child(2)", { hasText: /^Not charged$/ }),
+      })
+      .first();
+    await expect(serviceFeeOffHistoryRow.locator("td").nth(1)).toHaveText(
+      "Not charged",
+    );
+    await expect(serviceFeeOffHistoryRow.locator("td").nth(2)).toHaveText(
+      "2.7% + NZ$0.30",
+    );
+    await expect(serviceFeeOffHistoryRow.locator("td").nth(3)).toHaveText(
+      "Operator 1",
+    );
 
     // 4. 比例 31：比例输入框标 invalid、下面出现超限提示，待生效行数不变。
     await submitFeeRates({
@@ -20802,8 +20937,8 @@ test.describe.serial("主链路", () => {
     ).toBeVisible();
     await expect(pendingRows).toHaveCount(2);
 
-    // #3041（票面 Browser check）+ #3079：两项各一个「不收（平台承担）」
-    // 勾选框。从导航重新进入（外壳导航是普通 <a>，整页加载，清掉上面
+    // #3041（票面 Browser check）+ #3079：两项各一个「不收」勾选框（名称
+    // 各带费用名，服务费短叫法、支付手续费长叫法，#3723）。从导航重新进入（外壳导航是普通 <a>，整页加载，清掉上面
     // 400 的回填）。此刻 Service Fee 当前生效是 0/0，但库里还挂着一条
     // 待生效的撤销行（明天 10:00 恢复 5% / 2.7%）：「不收」勾选框的默认
     // 勾选以最新一条待生效排期为准（#3079 decided 口径 A），两项都不勾、
@@ -26676,8 +26811,9 @@ test.describe.serial("主链路", () => {
     // 提交一次 40% 拆分裁决，页面打开时还没有驳回，证据页 loader 下发的
     // verdictRejections 是空数组；operator-1（finance）驳回后 operator-2
     // 改交全额付 Worker，reload 后 loader 下发恰好一条驳回记录（驳回人、
-    // 提交人按显示名，被驳回裁决的种类与比例）。页面本身不展示（下一张
-    // 子票接入口）。门面驳回不写审计，不影响后面审计页的断言。
+    // 提交人按显示名，被驳回裁决的种类与比例），页面由 #3670 的
+    // 「Verdict rejections」卡片展示。门面驳回不写审计，不影响后面审计页
+    // 的断言。
     await submitMoneyVerdict("operator-2", assignment.id, {
       kind: "split",
       workerBps: 4000,

@@ -91,6 +91,16 @@ type LoaderData = {
     at: string;
     reason: string;
   }>;
+  /** 裁决驳回留痕（#3670）：名字与时间已在 loader 拼好；非 split 的
+   *  裁决没有拆分比例，workerBps 为 null；按发生顺序（seq 升序）下发。 */
+  verdictRejections: Array<{
+    rejectedByName: string;
+    rejectedAt: string;
+    verdictKind: DisputeVerdictKind;
+    submittedByName: string;
+    submittedAt: string;
+    workerBps: number | null;
+  }>;
   evidence: {
     photos: Array<{ src: string }>;
     note: string;
@@ -190,6 +200,27 @@ const FULL: LoaderData = {
       reason: "Keeps rejecting finished work to dodge payment",
     },
   ],
+  // 裁决驳回留痕（#3670）：两条、按发生顺序——先交的 split 40% 被
+  // Operator 2 驳回，改交 payWorker 后又被 Operator 3 驳回；提交人都是
+  // Operator 1（与驳回人不同，两列名字对得上号）。
+  verdictRejections: [
+    {
+      rejectedByName: "Operator 2",
+      rejectedAt: "14 Dec, 13:45",
+      verdictKind: "split",
+      workerBps: 4000,
+      submittedByName: "Operator 1",
+      submittedAt: "14 Dec, 13:30",
+    },
+    {
+      rejectedByName: "Operator 3",
+      rejectedAt: "14 Dec, 14:15",
+      verdictKind: "payWorker",
+      workerBps: null,
+      submittedByName: "Operator 1",
+      submittedAt: "14 Dec, 14:00",
+    },
+  ],
   evidence: {
     photos: [{ src: "/photos/redone-1" }, { src: "/photos/redone-2" }],
     note: "Redone as requested.",
@@ -275,6 +306,8 @@ function emptyData(lang: Lang): LoaderData {
     badFaithRevoked: false,
     badFaithActive: false,
     badFaithEvents: [],
+    // 从没人驳回过裁决（#3670）：只出空态文案，不出表格。
+    verdictRejections: [],
     evidence: null,
     rejections: [],
     variations: [],
@@ -440,7 +473,7 @@ function renderPage(data: LoaderData, actionData?: unknown): string {
 }
 
 describe("/operator/disputes/:assignmentId 渲染（en）", () => {
-  it("页首是 Job 标题，八个区块标题按 <h2> 断言，返回链接指向列表页", () => {
+  it("页首是 Job 标题，九个区块标题按 <h2> 断言，返回链接指向列表页", () => {
     const html = renderPage(FULL);
 
     expect(html).toContain(">Steam-clean lounge carpet</h1>");
@@ -448,6 +481,8 @@ describe("/operator/disputes/:assignmentId 渲染（en）", () => {
     expect(html).toContain(">Ruling status</h2>");
     // Bad-faith Flag 卡片（#2174）：在裁决与完工证据之间，恰好一张。
     expect(html.split(">Bad-faith flag</h2>").length - 1).toBe(1);
+    // 驳回记录卡片（#3670）：恰好一张。
+    expect(html.split(">Verdict rejections</h2>").length - 1).toBe(1);
     expect(html).toContain(">Completion evidence</h2>");
     expect(html).toContain(">Location</h2>");
     expect(html).toContain(">Rework</h2>");
@@ -648,6 +683,8 @@ describe("/operator/disputes/:assignmentId 渲染（en）", () => {
     expect(html).not.toContain(">No messages in this assignment.<");
     // Bad-faith Flag 有一条记录（#2174）：空态文案不出现。
     expect(html).not.toContain(">No flag or revocation records.<");
+    // Verdict rejections 有两条记录（#3670）：空态文案不出现。
+    expect(html).not.toContain(">No verdict rejections.<");
   });
 
   it("全空：七个空态按元素出现，没有照片、金额与消息", () => {
@@ -656,6 +693,11 @@ describe("/operator/disputes/:assignmentId 渲染（en）", () => {
     expect(html).toContain(">No completion evidence submitted yet.<");
     // Bad-faith Flag 从没被标记过（#2174）：空态文案出现，没有记录表。
     expect(html).toContain(">No flag or revocation records.<");
+    // Verdict rejections 从没驳回过（#3670）：空态文案恰好一次，区块里
+    // 没有表格（否定断言前先切出区块，空态文案在别处不出现）。
+    const vrSection = sectionOf(html, "Verdict rejections");
+    expect(vrSection.split(">No verdict rejections.<").length - 1).toBe(1);
+    expect(vrSection).not.toContain("<table");
     // 定位两行都没有定位：各显示一次「未提供定位」（#1523）。
     expect(html.split(">Location not provided<").length - 1).toBe(2);
     expect(html).toContain(
@@ -716,6 +758,47 @@ describe("/operator/disputes/:assignmentId 渲染（en）", () => {
     // 没在标记态才有的冲突与成功提示。
     expect(section).not.toContain("nothing to revoke");
     expect(section).not.toContain('role="status"');
+  });
+
+  // #3670：驳回记录卡片。区块断言先切出卡片范围（从它的 <h2> 到下一个
+  // <h2>），单元格按固定值与出现位置断言（写法同上面的 Bad-faith 卡片）。
+  it("Verdict rejections（#3670）：卡片在 Bad-faith 与完工证据之间，两行按发生顺序渲染，五列表头齐全", () => {
+    const html = renderPage(FULL);
+
+    // 卡片位置：Bad-faith 之后、完工证据之前。
+    expect(html.indexOf(">Bad-faith flag</h2>")).toBeLessThan(
+      html.indexOf(">Verdict rejections</h2>"),
+    );
+    expect(html.indexOf(">Verdict rejections</h2>")).toBeLessThan(
+      html.indexOf(">Completion evidence</h2>"),
+    );
+    const section = sectionOf(html, "Verdict rejections");
+    // 五列表头按 <th> 断言。
+    expect(section).toContain(">Rejected by</th>");
+    expect(section).toContain(">Rejected at</th>");
+    expect(section).toContain(">Rejected ruling</th>");
+    expect(section).toContain(">Submitted by</th>");
+    expect(section).toContain(">Submitted at</th>");
+    // 第一行（先发生的 split 40%）：驳回人、驳回时间、被驳回裁决（种类
+    // 与比例共用裁决文案）、提交人、提交时间。
+    expect(section).toContain(">Operator 2</td>");
+    expect(section).toContain(">14 Dec, 13:45</td>");
+    expect(section).toContain(">Split by percentage · Worker share 40%</td>");
+    expect(section).toContain(">14 Dec, 13:30</td>");
+    // 第二行（后发生的 payWorker，没有比例）。
+    expect(section).toContain(">Operator 3</td>");
+    expect(section).toContain(">14 Dec, 14:15</td>");
+    expect(section).toContain(">Pay worker in full</td>");
+    expect(section).toContain(">14 Dec, 14:00</td>");
+    // 提交人两行都是 Operator 1：各一个单元格（裁决区块的同一名字在
+    // <dd> 里，不进 td 计数）。
+    expect(section.split(">Operator 1</td>").length - 1).toBe(2);
+    // 记录按发生顺序：split 行在 payWorker 行之前（seq 升序下发）。
+    expect(section.indexOf(">Split by percentage")).toBeLessThan(
+      section.indexOf(">Pay worker in full</td>"),
+    );
+    // 空态文案在有数据时不出现。
+    expect(section).not.toContain(">No verdict rejections.<");
   });
 
   it("撤销表单只在标记中出现（#1324 拆 3/3）：已撤销 / 没记录时不渲染", () => {
@@ -2071,6 +2154,9 @@ describe("/operator/disputes/:assignmentId 渲染（zh-CN）", () => {
     // Bad-faith Flag 卡片（#2174）：标题与空态文案用 zh-CN。
     expect(html.split(">恶意发起标记</h2>").length - 1).toBe(1);
     expect(html).toContain(">暂无标记与撤销记录。<");
+    // 驳回记录卡片（#3670）：标题与空态文案用 zh-CN。
+    expect(html.split(">驳回记录</h2>").length - 1).toBe(1);
+    expect(html).toContain(">暂无驳回记录。<");
     expect(html).toContain(">完工凭证</h2>");
     expect(html).toContain(">打回</h2>");
     expect(html).toContain(">Variation</h2>");
@@ -2100,6 +2186,17 @@ describe("/operator/disputes/:assignmentId 渲染（zh-CN）", () => {
     expect(flaggedSection).toContain(">理由</th>");
     expect(flaggedSection.split(">标记</td>").length - 1).toBe(1);
     expect(flaggedSection).toContain(">Operator 2</td>");
+    // 驳回记录卡片（#3670）：zh-CN 的表头与单元格值（split 的裁决文案
+    // 带比例），有数据时空态文案不出现。
+    const vrSection = sectionOf(html, "驳回记录");
+    expect(vrSection).toContain(">驳回人</th>");
+    expect(vrSection).toContain(">驳回时间</th>");
+    expect(vrSection).toContain(">被驳回的裁决</th>");
+    expect(vrSection).toContain(">提交人</th>");
+    expect(vrSection).toContain(">提交时间</th>");
+    expect(vrSection).toContain(">按比例拆分 · 工人份额 40%</td>");
+    expect(vrSection).toContain(">Operator 2</td>");
+    expect(html).not.toContain(">暂无驳回记录。<");
   });
 
   // #2805（UAT R4 G5，zh-CN）：说明来自 Requester 打回原因时标注用

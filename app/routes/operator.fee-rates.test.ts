@@ -2,7 +2,8 @@
 //（ADR 0006——未登录 302 到登录页，Worker / Requester / general Operator /
 // 未设权限或权限列是脏值的 Operator 403，页面与 .data 请求都挡）与只读
 // 展示数据（当前生效 / 待生效 / 历史三组，同刻被覆盖标「已被替代」，初始
-// 行录入人显示「系统」，0 费率显示「不收（平台承担）」，生效时刻与录入
+// 行录入人显示「系统」，0 费率的叫法按列分开（#3723：服务费「不收」、
+// 支付手续费「不收（平台承担）」），生效时刻与录入
 // 时间是新西兰时间的展示串），以及查库次数固定（录入人名字一次批量查）。
 // mock、账号与登录夹具和打款页测试共用（app/test/payout-routes.ts）。
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -355,7 +356,7 @@ describe("/operator/fee-rates loader：只读展示数据", () => {
     expect(sameTime.map((row) => row.superseded)).toEqual([true, false]);
   });
 
-  it("0 费率显示「不收（平台承担）」：按费用各自判断，只收其中一项时另一项照常显示", async () => {
+  it("服务费 0/0 显示「不收」、支付手续费非 0 照常拼串：当前卡与历史行都按列分开（#3723）", async () => {
     const { operatorFeeRates } = await loadRoute();
     const cookie = await loginFinance();
     await appendSchedule({
@@ -371,12 +372,17 @@ describe("/operator/fee-rates loader：只读展示数据", () => {
       loaderArgs({ Cookie: cookie }),
     );
 
+    // 服务费用短叫法（operator.categoryEdit.feeMode.off，#3426/#3480），
+    // 不带「平台承担」；支付手续费的长叫法只在支付手续费列用。
+    const serviceFeeOff = t("en", "operator.categoryEdit.feeMode.off");
+    expect(serviceFeeOff).toBe("Not charged");
     const notCharged = t("en", "operator.feeRates.notCharged");
     expect(notCharged).toBe("Not charged (covered by the platform)");
-    // 两项都为 0 才是「不收」；只免其中一项时另一项照常拼比例 + 固定额。
-    expect(data.current.serviceFee).toBe(notCharged);
+    // 当前卡：服务费列「不收」，支付手续费照常拼比例 + 固定额。
+    expect(data.current.serviceFee).toBe(serviceFeeOff);
     expect(data.current.paymentFee).toBe("1% + NZ$0.00");
-    expect(data.history[1].serviceFee).toBe(notCharged);
+    // 历史行同样按列分开。
+    expect(data.history[1].serviceFee).toBe(serviceFeeOff);
     expect(data.history[1].paymentFee).toBe("1% + NZ$0.00");
     // 平台服务费当前 0/0：预填回落默认费率，支付手续费预填当前值（#3041）。
     expect(data.formPrefill).toEqual({
@@ -385,6 +391,30 @@ describe("/operator/fee-rates loader：只读展示数据", () => {
       paymentFeePercent: "1",
       paymentFeeFixed: "0.00",
     });
+  });
+
+  it("两项都 0/0 的历史行：服务费列「不收」、支付手续费列「不收（平台承担）」，两列叫法逐项分开（#3723）", async () => {
+    const { operatorFeeRates } = await loadRoute();
+    const cookie = await loginFinance();
+    await appendSchedule({
+      effectiveFrom: new Date("2026-01-01T00:00:00.000Z"),
+      rates: {
+        serviceFee: { bps: 0, fixed: 0 },
+        paymentFee: { bps: 0, fixed: 0 },
+      },
+      createdAt: new Date("2025-12-01T00:00:00.000Z"),
+    });
+
+    const data = await operatorFeeRates.loader(
+      loaderArgs({ Cookie: cookie }),
+    );
+
+    const serviceFeeOff = t("en", "operator.categoryEdit.feeMode.off");
+    const notCharged = t("en", "operator.feeRates.notCharged");
+    // 历史表按列断言：服务费列短叫法、支付手续费列长叫法——两列共用
+    // 一个文案键时这里不变红（去掉按列分开即红）。
+    expect(data.history[1].serviceFee).toBe(serviceFeeOff);
+    expect(data.history[1].paymentFee).toBe(notCharged);
   });
 
   it("zh-CN：到点后「不收」的项显示中文文案、另一项不受影响，0/0 项的预填回落默认费率", async () => {
@@ -612,7 +642,7 @@ describe("action：排期", () => {
     expect(after.history[1].enteredBy).toBe(t("en", userNameKey("operator-1")));
   });
 
-  it("勾「立即生效」提交 Service Fee 0% + $0：当前生效的 Service Fee 显示「不收（平台承担）」，支付手续费照常", async () => {
+  it("勾「立即生效」提交 Service Fee 0% + $0：当前生效的 Service Fee 显示「不收」，支付手续费照常", async () => {
     const { operatorFeeRates } = await loadRoute();
     const cookie = await loginFinance();
     const form = new FormData();
@@ -632,8 +662,10 @@ describe("action：排期", () => {
     const data = await operatorFeeRates.loader(
       loaderArgs({ Cookie: cookie }),
     );
-    const notCharged = t("en", "operator.feeRates.notCharged");
-    expect(data.current.serviceFee).toBe(notCharged);
+    expect(data.current.serviceFee).toBe(
+      t("en", "operator.categoryEdit.feeMode.off"),
+    );
+    expect(data.current.serviceFee).toBe("Not charged");
     expect(data.current.paymentFee).toBe("2.7% + NZ$0.30");
     // 立即生效的那条直接进历史（effectiveFrom = 提交时刻，已到点）。
     expect(data.pending).toHaveLength(0);
@@ -756,17 +788,20 @@ describe("action：排期", () => {
     expect(appended.rates.serviceFee).toEqual({ bps: 0, fixed: 0 });
     expect(appended.rates.paymentFee).toEqual({ bps: 300, fixed: 50 });
 
-    // 排的是未来时刻：待生效行平台服务费显示「不收」，支付手续费照常。
+    // 排的是未来时刻：待生效行平台服务费显示「不收」（短叫法），支付
+    // 手续费照常。
     const data = await operatorFeeRates.loader(
       loaderArgs({ Cookie: cookie }),
     );
-    const notCharged = t("en", "operator.feeRates.notCharged");
     expect(data.pending).toHaveLength(1);
-    expect(data.pending[0].serviceFee).toBe(notCharged);
+    expect(data.pending[0].serviceFee).toBe(
+      t("en", "operator.categoryEdit.feeMode.off"),
+    );
+    expect(data.pending[0].serviceFee).toBe("Not charged");
     expect(data.pending[0].paymentFee).toBe("3% + NZ$0.50");
   });
 
-  it("两项都勾（数字框缺失）：两项都按 0/0 写进排期行，当前生效两项都显示「不收」", async () => {
+  it("两项都勾（数字框缺失）：两项都按 0/0 写进排期行，当前生效服务费「不收」、支付手续费「不收（平台承担）」（#3723）", async () => {
     const { operatorFeeRates } = await loadRoute();
     const cookie = await loginFinance();
     const form = new FormData();
@@ -790,9 +825,13 @@ describe("action：排期", () => {
     const data = await operatorFeeRates.loader(
       loaderArgs({ Cookie: cookie }),
     );
-    const notCharged = t("en", "operator.feeRates.notCharged");
-    expect(data.current.serviceFee).toBe(notCharged);
-    expect(data.current.paymentFee).toBe(notCharged);
+    // 两列都 0/0，但叫法按列分开（#3723）：服务费短叫法、支付手续费长叫法。
+    expect(data.current.serviceFee).toBe(
+      t("en", "operator.categoryEdit.feeMode.off"),
+    );
+    expect(data.current.paymentFee).toBe(
+      t("en", "operator.feeRates.notCharged"),
+    );
     // 两项都是 0/0：预填整体回落默认费率。
     expect(data.formPrefill).toEqual({
       serviceFeePercent: "5",

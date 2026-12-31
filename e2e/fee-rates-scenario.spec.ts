@@ -52,7 +52,10 @@ const INITIAL_SERVICE_FEE = "5% + NZ$0.00";
 const INITIAL_PAYMENT_FEE = "2.7% + NZ$0.30";
 const SAVED_BANNER =
   "Saved. The schedule takes effect automatically at its effective time.";
+// 支付手续费 0/0 的长叫法（GLOSSARY「Payment Fee」：设为 0 时由平台承担）。
 const NOT_CHARGED = "Not charged (covered by the platform)";
+// 服务费 0/0 用短叫法，复用 operator.categoryEdit.feeMode.off（#3723）。
+const SERVICE_FEE_NOT_CHARGED = "Not charged";
 
 /**
  * 本文件独有的账号（号段 +64210029380 起，…2934–2937 已被占）：发码有
@@ -399,14 +402,14 @@ test.describe.serial("全局费率排期与 Category 跟随全局（#2938）", (
     ).toHaveCount(1);
     await expectCurrentRates(finance, INITIAL_SERVICE_FEE, INITIAL_PAYMENT_FEE);
 
-    // 勾「立即生效」把 Service Fee 改成 0% + $0：当前生效显示「不收
-    //（平台承担）」，支付手续费不动（都在生效时刻 T 之前完成）。
+    // 勾「立即生效」把 Service Fee 改成 0% + $0：当前生效显示短叫法
+    //「不收」（#3723），支付手续费不动（都在生效时刻 T 之前完成）。
     await submitFeeRates(finance, {
       immediate: true,
       serviceFeePercent: "0",
       serviceFeeFixed: "0",
     });
-    await expectCurrentRates(finance, NOT_CHARGED, INITIAL_PAYMENT_FEE);
+    await expectCurrentRates(finance, SERVICE_FEE_NOT_CHARGED, INITIAL_PAYMENT_FEE);
 
     // 立即生效改回初始值，当前生效恢复（后续用例与后面的文件都从这里
     // 接着走）。
@@ -630,7 +633,7 @@ test.describe.serial("全局费率排期与 Category 跟随全局（#2938）", (
       ).toBeChecked();
       await expect(
         card.getByRole("checkbox", {
-          name: "Don't charge Service Fee (covered by the platform)",
+          name: "Don't charge Service Fee",
           exact: true,
         }),
       ).not.toBeChecked();
@@ -671,7 +674,7 @@ test.describe.serial("全局费率排期与 Category 跟随全局（#2938）", (
       ).toBeChecked();
       await expect(
         zhCard.getByRole("checkbox", {
-          name: "平台服务费不收（平台承担）",
+          name: "平台服务费不收",
           exact: true,
         }),
       ).not.toBeChecked();
