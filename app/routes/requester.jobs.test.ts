@@ -773,8 +773,8 @@ describe("/requester loader：入口 302 到 /requester/jobs", () => {
 // 标题按阅读者语言带译文（#2682，写法照 worker.jobs.test.ts 的 #808）：
 // 阅读者语言与原文不同 → 行带 translatedTitle；同语言 → 不写键、不调
 // Translator；翻译失败 → loader 照常返回、显示原文；已有译文一次批量
-// 取缓存，查库次数不随行数增长。原文语言沿用描述的语言（与详情页
-// #807 同口径）。
+// 取缓存，查库次数不随行数增长。标题语言按标题内容单独识别（#3677，
+// 与详情页 #807 同口径），识别不出回落描述的语言。
 describe("/requester/jobs loader：标题译文（#2682）", () => {
   /** requester-1 登录态 + 一张中文标题 / 中文描述的个人 Job。 */
   async function loginWithChineseJob() {
@@ -815,8 +815,8 @@ describe("/requester/jobs loader：标题译文（#2682）", () => {
 
     expect(data.rows).toHaveLength(1);
     expect(data.rows[0]!.title).toBe("花园修剪");
-    // 与详情页（#807）同口径：同一个 Translator、同一 sourceHash（标题
-    // 源语言沿用描述的语言），同输入得到同一个译文。
+    // 与详情页（#807）同口径：同一个 Translator、同一 sourceHash（中文
+    // 标题按内容识别仍是 zh-CN），同输入得到同一个译文。
     const { getServerContentTranslator } = await import(
       "../translate/translator.server"
     );
@@ -839,6 +839,59 @@ describe("/requester/jobs loader：标题译文（#2682）", () => {
     expect(data.rows[0]!.title).toBe("Garden tidy-up");
     expect("translatedTitle" in data.rows[0]!).toBe(false);
     expect(translator.calls).toHaveLength(0);
+  });
+
+  /** requester-1 登录态 + 一张英文标题 / 中文描述的双语 Job（#3677）。 */
+  async function loginWithBilingualJob() {
+    const { commitLogin } = await loadRoutes();
+    await state.repo!.createUser({
+      id: "requester-1",
+      phone: "+64210000001",
+      role: "requester",
+    });
+    await state.repo!.saveJob({
+      requesterId: "requester-1",
+      title: "Garden tidy-up",
+      description: { text: "修剪草坪", lang: "zh-CN" },
+      price: 12000,
+      timeWindow: {
+        start: new Date("2027-01-08T20:00:00Z"),
+        end: new Date("2027-01-08T22:00:00Z"),
+      },
+      status: "open",
+      publishedAt: new Date("2027-01-01T00:00:00Z"),
+    });
+    return { commitLogin };
+  }
+
+  // 标题语言按标题内容单独识别（#3677，#3648 拆 3）：标题英文、描述
+  // 中文的双语单，zh-CN 阅读者以 en 标题为源翻成 zh-CN（挂标记的前提）；
+  // en 阅读者不调 Translator、行不写 translatedTitle 键（不挂标记）。
+  it("标题英文、描述中文：zh-CN 阅读者以 en 标题为源翻成 zh-CN，en 阅读者不调 Translator、无 translatedTitle", async () => {
+    const translator = mockTranslation.translator = new RecordingTranslator();
+    const { commitLogin } = await loginWithBilingualJob();
+
+    await state.repo!.updateUserLang("requester-1", "zh-CN");
+    const zhCookie = await commitLogin(new Request("http://x/"), "requester-1");
+    const zh = await loadRows(zhCookie);
+
+    expect(zh.rows).toHaveLength(1);
+    expect(zh.rows[0]!.title).toBe("Garden tidy-up");
+    expect(zh.rows[0]!.translatedTitle).toBe("[zh-CN] Garden tidy-up");
+    expect(translator.calls).toEqual([
+      { text: "Garden tidy-up", toLang: "zh-CN" },
+    ]);
+
+    await state.repo!.updateUserLang("requester-1", "en");
+    const enCookie = await commitLogin(new Request("http://x/"), "requester-1");
+    const en = await loadRows(enCookie);
+
+    expect(en.rows[0]!.title).toBe("Garden tidy-up");
+    expect("translatedTitle" in en.rows[0]!).toBe(false);
+    // 调用列表仍是 zh-CN 轮的那一次：en 轮标题同语言、没有再调 Translator。
+    expect(translator.calls).toEqual([
+      { text: "Garden tidy-up", toLang: "zh-CN" },
+    ]);
   });
 
   it("Translator 抛错：loader 照常返回，行只带原标题，console.error 文案固定", async () => {

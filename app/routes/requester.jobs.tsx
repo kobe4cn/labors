@@ -15,6 +15,7 @@ import { getServerRepository } from "../db/repository.server";
 import { t, type Lang } from "../i18n";
 import { formatTimeWindow } from "../i18n/datetime";
 import { getLang } from "../i18n/lang.server";
+import { titleContent } from "../i18n/title-content";
 import { getServerBatchContentTranslator } from "../translate/translator.server";
 import { Card } from "../ui/card";
 import { Button } from "../ui/button";
@@ -147,11 +148,12 @@ export async function loader({ request }: Route.LoaderArgs) {
     organizationName,
   }));
   const translateMany = getServerBatchContentTranslator();
+  // 标题语言按标题内容单独识别（#3677），识别不出回落描述的语言；
+  // 与详情页（#807）同口径，仍走同一次 translateMany。
   const translatedTitles = await translateMany(
-    serialized.map((row) => ({
-      text: row.title,
-      lang: jobsById.get(row.id)!.description.lang,
-    })),
+    serialized.map((row) =>
+      titleContent(row.title, jobsById.get(row.id)!.description.lang),
+    ),
     lang,
   );
   for (const [index, translated] of translatedTitles.entries()) {
