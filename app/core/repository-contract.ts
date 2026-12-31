@@ -13795,8 +13795,7 @@ export function repositoryContract(
             await repo.recordRefundDispatchAttempt(ok),
           ).toEqual({ attempts: 1 });
         });
-
-    });
+      });
     });
 
     // #1995 拆 2/5：网关外退款登记。钱已在 Stripe 后台手工退了，Operator
