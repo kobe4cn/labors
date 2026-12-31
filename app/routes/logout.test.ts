@@ -1,8 +1,9 @@
 // /logout 的 loader / action 契约（#219）：GET 重定向到首页 `/`，不登出
 // ——响应不带 Set-Cookie，带会话 cookie 时会话仍然有效（POST 之外的请求
 // 不能作废会话）；POST：同站作废会话并 302 跳首页 `/`（#1525 起不再跳
-// /login），跨站 Origin 403、不碰 cookie。走公开接口直接调导出的
-// loader / action；loader 不碰
+// /login），跨站 Origin POST 400、不碰 cookie（资源路由的拒绝码，见
+// app/http.server；外站 Referer 等拿不到同源证据的仍 403）。走公开接口
+// 直接调导出的 loader / action；loader 不碰
 // 库，POST 用例要签会话、要验证会话是否仍有效，repository.server 换
 // 内存 fake（写法同 app/routes/lang.test.ts）。
 import { beforeEach, describe, expect, it, vi } from "vitest";
@@ -126,7 +127,32 @@ describe("/logout action：POST 登出", () => {
     ).toBeUndefined();
   });
 
-  it("跨站 Origin：403，没有 Set-Cookie，会话没被点掉", async () => {
+  // 跨站 Origin 的拒绝码是 400：资源路由与 React Router 对 UI 路由 action
+  // 的 CSRF 检查回 400 一致（app/http.server、#3632）。
+  it.each(["https://evil.example", "null"])(
+    "跨站 Origin %s：400，没有 Set-Cookie，会话没被点掉",
+    async (origin) => {
+      const { logout, commitLogin, getCurrentUser } = await loadRoute();
+      const saved = await state.repo!.createUser({
+        id: "worker-1",
+        phone: "+64210000002",
+        role: "worker",
+      });
+      const cookie = await commitLogin(new Request("http://x/"), saved.id);
+
+      const rejected = (await logout.action(
+        postLogout({ Cookie: cookie, Origin: origin }),
+      )) as Response;
+
+      expect(rejected.status).toBe(400);
+      expect(rejected.headers.get("Set-Cookie")).toBeNull();
+      expect(
+        (await getCurrentUser(new Request("http://x/", { headers: { Cookie: cookie } })))?.id,
+      ).toBe(saved.id);
+    },
+  );
+
+  it("外站 Referer、无 Origin：仍 403，没有 Set-Cookie，会话没被点掉", async () => {
     const { logout, commitLogin, getCurrentUser } = await loadRoute();
     const saved = await state.repo!.createUser({
       id: "worker-1",
@@ -135,8 +161,9 @@ describe("/logout action：POST 登出", () => {
     });
     const cookie = await commitLogin(new Request("http://x/"), saved.id);
 
+    // 外站 Referer 属「拿不到同源证据」，不随 crossOriginStatus 放宽成 400。
     const rejected = (await logout.action(
-      postLogout({ Cookie: cookie, Origin: "https://evil.example" }),
+      postLogout({ Cookie: cookie, Referer: "https://evil.example/page" }),
     )) as Response;
 
     expect(rejected.status).toBe(403);

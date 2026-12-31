@@ -14,11 +14,13 @@ import { resolveLang } from "../i18n";
 import { serializeLangCookie } from "../i18n/lang.server";
 
 export async function action({ request }: Route.ActionArgs) {
-  // 跨站 POST 不能替用户改语言偏好：先挡来源，再碰库和 cookie。
-  const forbidden = rejectCrossSitePost(request);
+  // 跨站 POST 不能替用户改语言偏好：先挡来源，再碰库和 cookie。资源路由
+  // 传 crossOriginStatus: 400，与 React Router 对 UI 路由 action 的 CSRF
+  // 检查回 400 一致（app/http.server、#3632）。
+  const forbidden = rejectCrossSitePost(request, { crossOriginStatus: 400 });
   if (forbidden) {
     // 保留 return 而不是 throw（#698 拆 3 的结论）：本路由无组件（见文件
-    // 头注释），return 与 throw 都直接得到 403，改 throw 没有收益。
+    // 头注释），return 与 throw 都直接得到跨站拒绝码，改 throw 没有收益。
     return forbidden;
   }
 
