@@ -27294,6 +27294,67 @@ test.describe.serial("主链路", () => {
     await expect(badge).not.toHaveClass(/\bbg-muted\b/);
   });
 
+  // #3651（票面 Browser check 的沉淀，#3641 拆 1）：Requester My jobs 列表
+  // 的行徽章与详情页同口径——#1295 财务确认结案的单显示「Resolved」
+  //（zh-CN「已结案」）、neutral 灰；#1609 只提交未确认的单仍是
+  //「In dispute」。复用 #2163 的两张单（不另造资金裁决，理由同上）。从
+  // 导航「My jobs」进列表，按 href 定位桌面表格里那一行（Desktop Chrome
+  // 下手机卡片隐藏），先断言行唯一，再断言行里徽章；最后从列表点进结案单
+  // 详情，标题旁徽章同为 Resolved。单跑（-g 过滤）时本用例不适用。
+  test("Requester My jobs 列表：Dispute 结案的行徽章显示 Resolved / 已结案，未经财务确认的仍是 In dispute，与详情页一致（#3651）", async () => {
+    expect(financeConfirmedJobId).not.toBe("");
+    expect(selfSubmittedRulingJobId).not.toBe("");
+    const page = requesterPage!;
+    await page.goto("/requester/jobs/new");
+    if (page.url().includes("/login")) {
+      await login(page, REQUESTER_PHONE, "/requester/jobs/new");
+    }
+    await page
+      .getByRole("navigation", { name: "Requester main navigation" })
+      .getByRole("link", { name: "My jobs" })
+      .click();
+    await expect(page).toHaveURL(/\/requester\/jobs$/);
+    const rowOf = (id: string) =>
+      page
+        .getByRole("main")
+        .getByRole("row")
+        .filter({ has: page.locator(`a[href="/requester/jobs/${id}"]`) });
+    const rowBadge = (id: string) => rowOf(id).locator("span.rounded-full");
+    const expectRowBadge = async (id: string, label: string) => {
+      await expect(rowOf(id)).toHaveCount(1);
+      await expect(rowBadge(id)).toHaveCount(1);
+      await expect(rowBadge(id)).toHaveText(label);
+    };
+
+    await expectRowBadge(financeConfirmedJobId, "Resolved");
+    await expect(rowBadge(financeConfirmedJobId)).toHaveClass(/\bbg-muted\b/);
+    await expectRowBadge(selfSubmittedRulingJobId, "In dispute");
+    await expect(rowBadge(selfSubmittedRulingJobId)).not.toHaveClass(
+      /\bbg-muted\b/,
+    );
+
+    await switchLang(page, "zh-CN", "/requester/jobs");
+    try {
+      await expectRowBadge(financeConfirmedJobId, "已结案");
+      await expectRowBadge(selfSubmittedRulingJobId, "Dispute 中");
+    } finally {
+      await switchLang(page, "en", "/requester/jobs");
+    }
+
+    await expectRowBadge(financeConfirmedJobId, "Resolved");
+    await rowOf(financeConfirmedJobId)
+      .locator(`a[href="/requester/jobs/${financeConfirmedJobId}"]`)
+      .click();
+    await expect(page).toHaveURL(
+      new RegExp(`/requester/jobs/${financeConfirmedJobId}$`),
+    );
+    const detailBadge = page
+      .getByRole("heading", { level: 1 })
+      .locator("span.rounded-full");
+    await expect(detailBadge).toHaveCount(1);
+    await expect(detailBadge).toHaveText("Resolved");
+  });
+
   // #2150（票面 Browser check 的沉淀）：Worker Assignment 详情页时间线——
   // 资金裁决经财务确认结案后，最后一个节点是「Resolved」（zh-CN「已结案」，
   // 与 #2163 徽章共用 common.status.disputeResolved），done、带结案时刻，
