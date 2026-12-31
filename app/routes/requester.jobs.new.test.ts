@@ -759,6 +759,142 @@ describe("/requester/jobs/new action：Core 拒绝发布（#225）", () => {
   );
 });
 
+describe("/requester/jobs/new action：确认步骤前移时间校验（#3754，JOB-023）", () => {
+  async function loginRequester() {
+    const { route, commitLogin } = await loadRoutes();
+    await state.repo!.createUser({
+      id: "requester-1",
+      phone: "+64210000001",
+      role: "requester",
+    });
+    const cookie = await commitLogin(new Request("http://x/"), "requester-1");
+    return { route, cookie };
+  }
+
+  /** 基于 validForm 去掉 intent（走确认步骤路径）再覆盖时间字段。 */
+  function reviewFormWith(
+    overrides: Partial<Record<string, string>>,
+  ): FormData {
+    const form = validForm();
+    form.delete("intent");
+    for (const [name, value] of Object.entries(overrides)) {
+      if (value !== undefined) {
+        form.set(name, value);
+      }
+    }
+    return form;
+  }
+
+  it.each([
+    {
+      label: "开始时间在过去（date 2027-01-09）→ errors.start = startInPast",
+      form: reviewFormWith({ date: "2027-01-09" }),
+      field: "start",
+      code: "startInPast",
+      values: {
+        title: "Garden tidy-up",
+        description: "Mow the lawn.",
+        price: "150",
+        date: "2027-01-09",
+        start: "09:00",
+        end: "11:00",
+        categoryId: "plumbing",
+        addressStreet: "1 Main St",
+        addressSuburb: "Ōtāhuhu",
+        addressCity: "Auckland",
+        addressPostcode: "1062",
+        // 提交令牌（#1433）与发布名义（#1434）进了 PUBLISH_FIELDS：这份表单
+        // 没带它们，回填值取默认的空串。地址候选 id（#1833）没带，同样是空串。
+        submissionToken: "",
+        onBehalfOf: "",
+        addressLookupId: "",
+      },
+    },
+    {
+      label: "开始时间晚于发布后 60 天（date 2027-03-15）→ errors.start = startTooFar",
+      form: reviewFormWith({ date: "2027-03-15" }),
+      field: "start",
+      code: "startTooFar",
+      values: {
+        title: "Garden tidy-up",
+        description: "Mow the lawn.",
+        price: "150",
+        date: "2027-03-15",
+        start: "09:00",
+        end: "11:00",
+        categoryId: "plumbing",
+        addressStreet: "1 Main St",
+        addressSuburb: "Ōtāhuhu",
+        addressCity: "Auckland",
+        addressPostcode: "1062",
+        submissionToken: "",
+        onBehalfOf: "",
+        addressLookupId: "",
+      },
+    },
+    {
+      label: "结束时间不晚于开始（11:00–09:00）→ errors.end = endNotAfterStart",
+      form: reviewFormWith({ start: "11:00", end: "09:00" }),
+      field: "end",
+      code: "endNotAfterStart",
+      values: {
+        title: "Garden tidy-up",
+        description: "Mow the lawn.",
+        price: "150",
+        date: "2027-01-15",
+        start: "11:00",
+        end: "09:00",
+        categoryId: "plumbing",
+        addressStreet: "1 Main St",
+        addressSuburb: "Ōtāhuhu",
+        addressCity: "Auckland",
+        addressPostcode: "1062",
+        submissionToken: "",
+        onBehalfOf: "",
+        addressLookupId: "",
+      },
+    },
+  ])(
+    "$label：确认步骤返回与 Core 拒绝同形状的 400，不进确认步骤、不建 Job",
+    async ({ form, field, code, values }) => {
+      const { route, cookie } = await loginRequester();
+
+      const result = (await route.action(
+        actionArgs(form, { Cookie: cookie }),
+      )) as unknown as {
+        data: {
+          errors: Record<string, string>;
+          values: Record<string, string>;
+        };
+        init: ResponseInit;
+      };
+
+      expect(result.init.status).toBe(400);
+      expect(result.data.errors).toEqual({ [field]: code });
+      // 主表单形状（errors + 回填值），不是确认步骤的 { review }。
+      expect(result.data).not.toHaveProperty("review");
+      expect(result.data.values).toEqual(values);
+      expect(await state.repo!.listJobs()).toEqual([]);
+      expect(await state.repo!.listLedgerEntries()).toEqual([]);
+    },
+  );
+
+  it("时间窗合法的确认步骤（intent=review）不受影响：照旧返回 { review }（200）", async () => {
+    const { route, cookie } = await loginRequester();
+
+    const result = (await route.action(
+      actionArgs(reviewFormWith({ intent: "review" }), { Cookie: cookie }),
+    )) as unknown as {
+      data: { review: Record<string, string> };
+      init: ResponseInit;
+    };
+
+    expect(result.init.status).toBe(200);
+    expect(result.data.review.date).toBe("2027-01-15");
+    expect(await state.repo!.listJobs()).toEqual([]);
+  });
+});
+
 describe("/requester/jobs/new action：Core 拒绝 categoryId（#305）", () => {
   async function loginRequester() {
     const { route, commitLogin } = await loadRoutes();

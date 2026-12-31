@@ -207,6 +207,8 @@ import {
   type WorkerBanWriteResult,
 } from "../core/marketplace";
 import type { ActiveBan, WorkerBanEvent } from "../core/worker-ban-state";
+// 发布时间窗的只读校验返回类型（#3754，JOB-023）：确认步骤透传用的。
+import type { PublishTimeWindowRejection } from "../core/publish-time-window";
 // #746：多个不能 Grab 的原因只显示一个——展示优先级的取舍在纯函数里，
 // 命令层（grabBlockerFor / grab）负责把原因收集全后交给它取一个。
 import { primaryGrabBlocker } from "../core/grab-eligibility";
@@ -417,6 +419,17 @@ export interface Commands {
     jobId: string,
     opts?: OnBehalfOfOpts & { expectedPrice?: Cents },
   ): Promise<Job>;
+  /**
+   * 发布时间窗的只读校验（#3754，JOB-023）：透传 Core 的
+   * publishTimeWindowRejection（同一份纯函数、marketplace 时钟），给
+   * 发单确认步骤在进确认视图前退回表单用；不合规返回 { field, code }
+   * （与 publishJob 拒绝时同款），其余 undefined。查询不写任何东西。
+   * 角色限 requester（同 cancelJob）。
+   */
+  checkPublishTimeWindow(
+    start: Date,
+    end: Date,
+  ): PublishTimeWindowRejection | undefined;
   /**
    * Requester 把已判 No-show、还停在 grabbed 的 Job 重新放出（#2660，
    * ADR 0022）：Job 回 open 并写 reopenedAt，No-show 行与账本都原样
@@ -2046,6 +2059,10 @@ export function commandsFor(
         jobId,
         opts?.expectedPrice,
       );
+    },
+    checkPublishTimeWindow(start, end) {
+      denyIfNot("requester");
+      return marketplace.publishTimeWindowRejection(start, end);
     },
     async reopenAfterNoShow(jobId, opts, newEnd) {
       denyIfNot("requester");
