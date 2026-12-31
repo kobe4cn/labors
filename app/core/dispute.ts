@@ -869,6 +869,18 @@ export interface DisputeStore {
    */
   overturnedNoShowAssignmentIds(ids: readonly string[]): Promise<Set<string>>;
   /**
+   * 批量查资金类 Dispute 已结案（#3651，GLOSSARY「Rating」：resolvedAt
+   * 已设）的 Assignment id——列表页的结案徽章用（#3641 拆 1：发单方
+   * My jobs 先接上）。只认 kind = rejection 的行：noShow 申诉裁定也写
+   * resolvedAt（#2559），但同一 Job 旧 Assignment 的 noShow 申诉结案
+   * 不能让当前 disputed 行显示成已结案，判定必须按 assignmentId 且带
+   * kind 口径（与详情页 requesterDisputeView 一致）。按 id 列表一次
+   * 查出，一次调用只查一次库、不随 id 数或全平台 Dispute 数增长；
+   * id 形状不合法（isPlausibleId 不过）的先滤掉，滤完为空不碰存储
+   * 直接返回空集合。
+   */
+  resolvedAssignmentIds(ids: readonly string[]): Promise<Set<string>>;
+  /**
    * 读该 Worker 的全部败诉事件，按写入顺序升序（#437）。id 形状不合法
    * （isPlausibleId 不过）时返回空数组，不碰存储。
    */
@@ -1382,6 +1394,25 @@ export class InMemoryDisputeStore implements DisputeStore {
     return new Set(plausible.filter((id) => overturned.has(id)));
   }
 
+  async resolvedAssignmentIds(ids: readonly string[]): Promise<Set<string>> {
+    // 同 PG：形状不合法的先滤掉，滤完为空不碰存储
+    const plausible = ids.filter((id) => isPlausibleId(id));
+    if (plausible.length === 0) {
+      return new Set<string>();
+    }
+    // kind 只在 noShow 行带这个键（缺省即 rejection），判定写
+    // `!== "noShow"` 而不是 `=== "rejection"`；resolvedAt 有值即结案
+    //（只有资金裁决的财务确认与 noShow 裁定会写，后者已被 kind 排除）
+    const resolved = new Set(
+      this.records
+        .filter(
+          (record) => record.kind !== "noShow" && record.resolvedAt !== undefined,
+        )
+        .map((record) => record.assignmentId),
+    );
+    return new Set(plausible.filter((id) => resolved.has(id)));
+  }
+
   /**
    * 读全部驳回留痕（只给测试的契约用例用：#433 决定留痕只存不显示，
    * port 上没有读，业务代码读不到）。
@@ -1551,6 +1582,14 @@ export interface Disputes {
    * 存储。
    */
   overturnedNoShowAssignmentIds(ids: readonly string[]): Promise<Set<string>>;
+  /**
+   * 批量查资金类 Dispute 已结案（resolvedAt 已设且 kind = rejection）的
+   * Assignment id（#3651：列表页的 Dispute 结案徽章，发单方 My jobs 先
+   * 接上，#3641 拆 1）。列表页把 disputed 行的当前 Assignment id 一次
+   * 传入、一次查回，不逐行调 get（#1101：查库次数不随行数增长）；
+   * 透传给 store，id 形状不合法的先滤掉、滤完为空不碰存储。
+   */
+  resolvedAssignmentIds(ids: readonly string[]): Promise<Set<string>>;
   /**
    * 按说明照片的 ref 查记录（#658：/photos/:ref 的 Dispute 授权分支）；
    * 没有时 undefined。
@@ -1793,6 +1832,10 @@ export function createDisputes(deps: DisputesDeps): Disputes {
 
     overturnedNoShowAssignmentIds(ids) {
       return store.overturnedNoShowAssignmentIds(ids);
+    },
+
+    resolvedAssignmentIds(ids) {
+      return store.resolvedAssignmentIds(ids);
     },
 
     findByPhotoRef(ref) {

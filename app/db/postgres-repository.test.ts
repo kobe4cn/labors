@@ -16776,6 +16776,55 @@ describePg("PostgresDisputeStore（#423）", () => {
     }
   });
 
+  // #3651 / #1101：契约锁两边行为一致，这里锁查库次数——一条 IN 查询拿全部
+  // id，不随 id 数或全平台 Dispute 数增长；空列表与滤完为空都不发 SQL。
+  it("resolvedAssignmentIds 查库次数是常数：1 个和多个 id 都是 1 次，空列表与非法 id 0 次（#3651）", async () => {
+    // 确认时刻（写法同下面确认用例的局部常量，2026-12-11 NZDT 上午）。
+    const CONFIRMED_AT = new Date("2026-12-11T09:00:00.000Z");
+    await seedContractAssignments();
+    // 已结案的 rejection（assignment-1）与已裁定的 noShow 申诉
+    //（assignment-3，resolved_at 也有值但 kind 不同）：一次 SQL 种好
+    await pool.query(
+      `INSERT INTO disputes (assignment_id, job_id, kind, verdict_kind, submitted_by, submitted_at, confirmed_by, confirmed_at, resolved_at)
+       VALUES ('assignment-1', 'job-1', 'rejection', 'refundRequester', 'operator-1', $1, 'operator-finance', $2, $2)`,
+      [DISPUTE_NOW, CONFIRMED_AT],
+    );
+    await pool.query(
+      `INSERT INTO disputes (assignment_id, job_id, kind, verdict_kind, submitted_by, submitted_at, resolved_at)
+       VALUES ('assignment-3', 'job-3', 'noShow', 'noShowOverturned', 'operator-1', $1, $1)`,
+      [DISPUTE_NOW],
+    );
+
+    const query = vi.spyOn(pool, "query");
+    try {
+      expect(await store.resolvedAssignmentIds(["assignment-1"])).toEqual(
+        new Set(["assignment-1"]),
+      );
+      expect(query).toHaveBeenCalledTimes(1);
+      query.mockClear();
+
+      expect(
+        await store.resolvedAssignmentIds([
+          "assignment-1",
+          "assignment-3",
+          "assignment-missing",
+        ]),
+      ).toEqual(new Set(["assignment-1"]));
+      expect(query).toHaveBeenCalledTimes(1);
+      query.mockClear();
+
+      expect(await store.resolvedAssignmentIds([])).toEqual(
+        new Set<string>(),
+      );
+      expect(await store.resolvedAssignmentIds(["a\0b"])).toEqual(
+        new Set<string>(),
+      );
+      expect(query).toHaveBeenCalledTimes(0);
+    } finally {
+      query.mockRestore();
+    }
+  });
+
   it("disputes.kind 列 NOT NULL、默认 'rejection'（#2559）：已有行由默认值回填", async () => {
     const result = await pool.query<{
       column_name: string;
