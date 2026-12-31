@@ -8,6 +8,7 @@ import { describe, expect, it, vi } from "vitest";
 import { balances } from "./ledger";
 import { jobExpiryRule } from "./job-expiry";
 import type { PublishJobInput } from "./marketplace";
+import type { Job } from "./ports";
 import { createMarketplace } from "./marketplace";
 import { countingProxy } from "../test/counting-proxy";
 import {
@@ -168,6 +169,107 @@ describe("jobExpiryRule（advanceToNow 注入 dueRules）", () => {
     });
     // 不到期的 Job 原样：仍 open，只付过自己的分录，没被这轮推进碰
     expect((await marketplace.getJob(laterJob.id))?.status).toBe("open");
+  });
+
+  it("窄读（#3618）：候选只经 listOpenJobsStartingBy 取、listJobs 0 次；不在候选状态或未到期的单不被读到，处理结果与没有这些单时逐项相同", async () => {
+    const { repo, marketplace, notifier } = await setup();
+    const job = await marketplace.publishJob(publishInput("r1"));
+    // 噪声单 repo 直存（不带分录）：grabbed（已被人抢走）/ cancelled /
+    // expired 的 Time Window 都已到期，只是 status 不在窄读候选里
+    const noiseWindow = {
+      start: START,
+      end: new Date(START.getTime() + 4 * 3600_000),
+    };
+    const saveNoise = (
+      status: "grabbed" | "cancelled" | "expired" | "open",
+      timeWindow: { start: Date; end: Date },
+    ) =>
+      repo.saveJob({
+        requesterId: "r2",
+        title: "Noise",
+        description: { text: "Noise", lang: "en" },
+        price: 10_000,
+        timeWindow,
+        status,
+        publishedAt: NOW,
+      });
+    const grabbed = await saveNoise("grabbed", noiseWindow);
+    const cancelled = await saveNoise("cancelled", noiseWindow);
+    const expiredNoise = await saveNoise("expired", noiseWindow);
+    // 还没开始的 open 单：start 在本轮推进时刻之后，窄读（start ≤ now）
+    // 不带回
+    const futureOpen = await saveNoise("open", {
+      start: new Date("2026-12-19T08:00:00.000Z"),
+      end: new Date("2026-12-19T12:00:00.000Z"),
+    });
+    // 重新放出的 open 单（#2556）：start 已过、（延长后的）end 未到——
+    // 窄读会带回（start ≤ now），但 expiresAt 取 end 还没到，规则端的
+    // JS 过滤必须留下它：删掉过滤它会被误过期，本用例变红
+    const reopenedNoise = await marketplace.publishJob(publishInput("r2"));
+    await repo.updateJob({
+      ...reopenedNoise,
+      reopenedAt: new Date("2026-12-09T09:00:00.000Z"),
+      timeWindow: {
+        start: START,
+        end: new Date("2026-12-09T14:00:00.000Z"),
+      },
+    });
+
+    const startingBySpy = vi.spyOn(repo, "listOpenJobsStartingBy");
+    const forJobsSpy = vi.spyOn(repo, "listLedgerEntriesForJobs");
+    const counted = countingProxy(repo);
+    counted.reset();
+    // 只把 proxy 交给被测规则：marketplace 里还挂着内置 remindExpiryDue，
+    // 同一个 repo 走 advance 会让「恰好 1 次」变成 2 次
+    await jobExpiryRule({ repo: counted.proxy, notifier })(START);
+
+    // 整表读 0 次；窄读恰好 1 次，参数就是本轮推进时刻
+    expect(counted.calls.listJobs).toBeUndefined();
+    expect(counted.calls.listOpenJobsStartingBy).toBe(1);
+    expect(startingBySpy).toHaveBeenCalledTimes(1);
+    expect(startingBySpy.mock.calls[0]![0]).toEqual(START);
+    // 窄读返回值里没有噪声单：只有候选内的两张（due 单与 reopen 单）
+    const candidates: Job[] = await startingBySpy.mock.results[0]!.value;
+    expect(candidates.map((candidate) => candidate.id)).toEqual([
+      job.id,
+      reopenedNoise.id,
+    ]);
+
+    // 处理结果与没有噪声单时逐项相同：due 单过期、噪声单原样没被碰
+    expect((await marketplace.getJob(job.id))?.status).toBe("expired");
+    expect((await marketplace.getJob(grabbed.id))?.status).toBe("grabbed");
+    expect((await marketplace.getJob(cancelled.id))?.status).toBe("cancelled");
+    expect((await marketplace.getJob(expiredNoise.id))?.status).toBe("expired");
+    expect((await marketplace.getJob(futureOpen.id))?.status).toBe("open");
+    expect((await marketplace.getJob(reopenedNoise.id))?.status).toBe("open");
+    // 后续按单读分录恰好 1 次、只带 due 单的 id，噪声单 id 不进参数
+    expect(forJobsSpy).toHaveBeenCalledTimes(1);
+    expect(forJobsSpy.mock.calls[0]![0]).toEqual([job.id]);
+    expect(counted.calls.listLedgerEntries).toBeUndefined();
+    // 账本分录：due 单发布两笔 + reopen 噪声单发布两笔 + due 单退款两笔，
+    // 退款金额与没有噪声单时逐项相同
+    const entries = await marketplace.getLedger();
+    expect(entries).toHaveLength(6);
+    expect(entries[4]).toMatchObject({
+      at: START,
+      from: `SECURED:${job.id}`,
+      to: "REQUESTER:r1",
+      amount: 10_000,
+      jobId: job.id,
+      memo: "Refund Secured Amount",
+    });
+    expect(entries[5]).toMatchObject({
+      at: START,
+      from: "FEE",
+      to: "REQUESTER:r1",
+      amount: 500,
+      jobId: job.id,
+      memo: "Refund Service Fee",
+    });
+    // 通知与没有噪声单时逐项相同：恰好一条给 r1
+    expect(expiredUnclaimedNotifications(notifier)).toEqual([
+      { userId: "r1", event: { kind: "jobExpiredUnclaimed", jobId: job.id } },
+    ]);
   });
 
   it("初始费率（270/30）的 Job 过期：退 Service Fee 时一并退支付手续费，多一笔 Refund Payment Fee（#2967，ADR 0033 §6）", async () => {
@@ -572,7 +674,7 @@ describe("jobExpiryRule（advanceToNow 注入 dueRules）", () => {
     const second = await marketplace.publishJob(publishInput("r2"));
 
     const error = vi.spyOn(console, "error").mockImplementation(() => {});
-    // listJobs 按发布顺序处理：第一张 Job 落地时仓库抛错
+    // 窄读按发布顺序（seq）返回：第一张 Job 落地时仓库抛错
     vi.spyOn(repo, "transitionOpenJobWithEntries").mockImplementationOnce(() => {
       throw new TypeError("boom");
     });

@@ -76,7 +76,9 @@ export function paymentReconcileRule(deps: {
   settle: () => Pick<Marketplace, "confirmJobPayment" | "failJobPayment">;
 }): (now: Date) => Promise<void> {
   return async (now: Date) => {
-    const due = (await deps.repo.listJobs()).filter(
+    // 窄读（#3618）：只取 pendingPayment 的候选，不把全表读进内存再
+    // 过滤。到期判定（deadline ≤ now）留在 JS。
+    const due = (await deps.repo.listJobsByStatus("pendingPayment")).filter(
       (job) =>
         job.status === "pendingPayment" &&
         now.getTime() >= paymentReconcileDeadline(job).getTime(),
