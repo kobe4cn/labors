@@ -8888,6 +8888,50 @@ test.describe.serial("主链路", () => {
     ]);
   });
 
+  // #3637：/lang、/logout 是资源路由，跨站 Origin（外站或 null）的 POST 回
+  // 空体 400，与 UI 路由 action 被框架 CSRF 检查拒绝时的 400 一致；拿不到
+  // 同源证据的（只带外站 Referer、不带任何来源头）仍 403。被拒的请求不带
+  // Set-Cookie、不写库：之后 requester 仍登录、界面语言仍是英文。
+  test("/lang、/logout 跨站 POST：外站 Origin / Origin: null 400，外站 Referer 与无来源头 403，会话与语言不变（#3637）", async () => {
+    const requester = requesterPage!;
+    const origin = new URL(process.env.E2E_BASE_URL!).origin;
+    const cases: Array<[string, Record<string, string>, 400 | 403]> = [
+      ["外站 Origin", { Origin: "https://evil.example" }, 400],
+      ["Origin: null", { Origin: "null" }, 400],
+      ["只带外站 Referer", { Referer: "https://evil.example/" }, 403],
+      ["不带任何来源头", {}, 403],
+    ];
+    const targets: Array<[string, Record<string, string>]> = [
+      ["/lang", { lang: "zh-CN", redirectTo: "/requester/jobs" }],
+      ["/logout", {}],
+    ];
+
+    for (const [path, form] of targets) {
+      for (const [caseLabel, headers, expected] of cases) {
+        const response = await requester.request.post(`${origin}${path}`, {
+          form,
+          headers,
+          maxRedirects: 0,
+        });
+        const label = `${path} ${caseLabel}`;
+        expect(response.status(), `${label}：状态码`).toBe(expected);
+        expect(await response.text(), `${label}：空响应体`).toBe("");
+        expect(
+          response
+            .headersArray()
+            .filter((header) => header.name.toLowerCase() === "set-cookie"),
+          `${label}：不带 Set-Cookie`,
+        ).toEqual([]);
+      }
+    }
+
+    // 会话没被点掉、users.lang 没被改：仍停在 requester 页面，界面是英文。
+    const page = await requester.goto("/requester/jobs");
+    expect(page?.status()).toBe(200);
+    await expect(requester).toHaveURL(/\/requester\/jobs$/);
+    await expect(requester.locator("html")).toHaveAttribute("lang", "en");
+  });
+
   // #829：worker-1 已登录时直接 POST 地址查询资源路由，requireRole 挡成 403。
   test("地址查询资源路由：worker-1 直接 POST 得 403（#829）", async () => {
     const page = workerPage!;

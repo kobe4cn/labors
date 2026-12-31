@@ -6,7 +6,11 @@
 // Acceptance 行的结案口径与 app/auth/commands.ts 的 jobIfContactVisible
 // 一致（acceptedAt、resolvedAt、withdrawn 任一有值即结案），例外是
 // 未裁定的 No-show 申诉（#2620）：withdrawn 也列出，裁过才结案。
-import type { Disputes, DisputeRecord } from "../core/dispute";
+import {
+  type Disputes,
+  type DisputeRecord,
+  isPendingAcceptanceDispute,
+} from "../core/dispute";
 import type {
   WarrantyClaimStore,
 } from "../core/warranty-claim";
@@ -123,7 +127,9 @@ export function selectDisputeRows(
   const rows: AcceptanceDisputeRow[] = [];
   for (const assignment of assignments) {
     const record = recordByAssignment.get(assignment.id);
-    if (!isPending(assignment, record)) continue;
+    // 待处理的判定只有一份口径（#3626：纯函数搬进 core/dispute，存储的
+    // listPendingAcceptancePage 与这里共用）
+    if (!isPendingAcceptanceDispute(assignment, record)) continue;
     rows.push({
       phase: "acceptance",
       assignmentId: assignment.id,
@@ -136,32 +142,11 @@ export function selectDisputeRows(
   return rows;
 }
 
-/** 单条 Assignment 是否待处理（条件见 selectDisputeRows 注释）。 */
-function isPending(
-  assignment: Assignment,
-  record: DisputeRecord | undefined,
-): boolean {
-  // No-show 申诉只看裁定（#2620）：状态不用管——判定 No-show 后
-  // Assignment 已 withdrawn（D1），裁过即结案。
-  if (record?.kind === "noShow") {
-    return record.noShowVerdict === undefined;
-  }
-  if (assignment.status === "disputed") {
-    return record === undefined || record.resolvedAt === undefined;
-  }
-  return (
-    record !== undefined &&
-    record.reworkOrderedAt !== undefined &&
-    record.resolvedAt === undefined &&
-    assignment.acceptedAt === undefined &&
-    assignment.status !== "withdrawn"
-  );
-}
-
 /**
  * 列表页的查数入口：disputes.listAll 与质保的 listOpenDisputes 并行
  * 各查一次，Assignment 用它们的结果一次窄读取回（#3541）——disputed
- * 的行加 isPending 三类选中行里「只有 id 才取得到」的部分：Rework 后
+ * 的行加 isPendingAcceptanceDispute 三类选中行里「只有 id 才取得到」
+ * 的部分：Rework 后
  * 未结案（reworkOrderedAt 有值，停在 rejected / evidenceSubmitted 等）
  * 与 No-show 申诉（kind = noShow，Assignment 已 withdrawn，#2620）。
  * 已结案的（resolvedAt / noShowVerdict 有值）也查回来，交给

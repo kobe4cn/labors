@@ -1,7 +1,9 @@
 // /lang 的 action 契约（#76）：切换界面语言——已登录写 users.lang（换浏览器
 // 登录仍生效），未登录只写 lang cookie；跳回 redirectTo 只放行站内路径；
-// 跨站 POST 403、不写库不写 cookie。走公开的表单接口，不连 PostgreSQL——
-// repository.server 换成内存 fake（写法同 app/routes/login.test.ts）。
+// 跨站 Origin POST 400、不写库不写 cookie（资源路由的拒绝码，见
+// app/http.server；外站 Referer 等拿不到同源证据的仍 403）。走公开的表单
+// 接口，不连 PostgreSQL——repository.server 换成内存 fake（写法同
+// app/routes/login.test.ts）。
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
 import type { Route } from "./+types/lang";
@@ -214,7 +216,33 @@ describe("/lang action：redirectTo 只放行站内路径", () => {
 });
 
 describe("/lang action：跨站防护", () => {
-  it("跨站 Origin：403，没有 Set-Cookie，也不写库", async () => {
+  // 跨站 Origin 的拒绝码是 400：资源路由与 React Router 对 UI 路由 action
+  // 的 CSRF 检查回 400 一致（app/http.server、#3632）。
+  it.each(["https://evil.example", "null"])(
+    "跨站 Origin %s：400，没有 Set-Cookie，也不写库",
+    async (origin) => {
+      const { lang, commitLogin } = await loadRoute();
+      const saved = await state.repo!.createUser({
+        id: "worker-1",
+        phone: "+64210000002",
+        role: "worker",
+      });
+      const session = await commitLogin(new Request("http://x/"), saved.id);
+
+      const rejected = (await lang.action(
+        postForm(new URLSearchParams({ lang: "zh-CN", redirectTo: "/" }), {
+          Cookie: session,
+          Origin: origin,
+        }),
+      )) as Response;
+
+      expect(rejected.status).toBe(400);
+      expect(rejected.headers.get("Set-Cookie")).toBeNull();
+      expect((await state.repo!.getUser(saved.id))?.lang).toBeUndefined();
+    },
+  );
+
+  it("外站 Referer、无 Origin：仍 403，没有 Set-Cookie，也不写库", async () => {
     const { lang, commitLogin } = await loadRoute();
     const saved = await state.repo!.createUser({
       id: "worker-1",
@@ -223,11 +251,18 @@ describe("/lang action：跨站防护", () => {
     });
     const session = await commitLogin(new Request("http://x/"), saved.id);
 
+    // 外站 Referer 属「拿不到同源证据」，不随 crossOriginStatus 放宽成 400。
+    // postForm 默认带同站 Origin，这里手工构造不带 Origin 的请求。
     const rejected = (await lang.action(
-      postForm(new URLSearchParams({ lang: "zh-CN", redirectTo: "/" }), {
-        Cookie: session,
-        Origin: "https://evil.example",
-      }),
+      {
+        request: new Request("http://x/lang", {
+          method: "POST",
+          body: new URLSearchParams({ lang: "zh-CN", redirectTo: "/" }),
+          headers: { Cookie: session, Referer: "https://evil.example/page" },
+        }),
+        params: {},
+        context: {},
+      } as Route.ActionArgs,
     )) as Response;
 
     expect(rejected.status).toBe(403);

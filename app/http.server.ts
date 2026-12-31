@@ -2,10 +2,15 @@
 // cookie，挡不住跨站响应写 cookie——跨站 POST /login 能把攻击者的会话
 // 种进受害者浏览器（login CSRF），跨站 POST /logout 也会无条件点掉会话。
 // 所以会写或清会话 cookie 的 action 开头都要过这道检查，跨站请求在这里
-// 就挡下（403），不触发短信、不碰 cookie。
+// 就挡下，不触发短信、不碰 cookie。
+// 拒绝码：页面路由默认 403；资源路由（/lang、/logout）传
+// crossOriginStatus: 400——它们没有 UI 路由的 action 包着，React Router 对
+// UI 路由 action 的 CSRF 检查回 400，资源路由跟它对齐（PERM-040、#3632）。
+// 400 只用于「有 Origin 且能证明是跨站」（null、解析成功但不同）这一个
+// 分支；拿不到同源证据的分支仍 403，不放宽拒绝条件。
 // 规则（#1067 起「拿不到同源证据就拒绝」，#513 选 A）：
-// 1. Origin 存在：必须等于本站 origin，null 或无法解析一律 403，不回退
-//    看 Referer；
+// 1. Origin 存在：必须等于本站 origin（放行）；null 或解析成功但不同按
+//    跨站拒绝（crossOriginStatus），空串或解析不了仍 403，不回退看 Referer；
 // 2. 没有 Origin、有 Referer：Referer 的 origin 必须等于本站 origin，
 //    无法解析一律 403；
 // 3. 两个头都没有：只有 Sec-Fetch-Site: same-origin（浏览器明确声明
@@ -51,21 +56,44 @@ export function readAppOrigin(): string | undefined {
   return value;
 }
 
-export function rejectCrossSitePost(request: Request): Response | undefined {
+export function rejectCrossSitePost(
+  request: Request,
+  options?: { crossOriginStatus?: 400 | 403 },
+): Response | undefined {
   const siteOrigin = readAppOrigin() ?? new URL(request.url).origin;
-  // 头是否存在用 !== null 判断：空串 Origin 是「存在但无法解析」，照样 403。
-  for (const header of [request.headers.get("Origin"), request.headers.get("Referer")]) {
-    if (header === null) {
-      continue;
+  // 资源路由传 400：与 React Router 对 UI 路由 action 的 CSRF 检查回 400
+  // 一致（PERM-040、#3632）；页面路由不传，默认仍是 403。
+  const crossOriginStatus = options?.crossOriginStatus ?? 403;
+  // Origin 存在时不回退看 Referer。头是否存在用 !== null 判断：空串 Origin
+  // 是「存在但无法解析」，证明不了同站，照样 403。
+  const origin = request.headers.get("Origin");
+  if (origin !== null) {
+    // "null" 是浏览器发的显式跨站声明（沙箱 iframe 等），证明不了同站。
+    if (origin === "null") {
+      return new Response(null, { status: crossOriginStatus });
     }
-    let origin: string | null = null;
+    let parsed: string | null = null;
     try {
-      origin = new URL(header).origin;
+      parsed = new URL(origin).origin;
     } catch {
-      // 解析不了的头（例如 Origin: null）证明不了同站，按跨站处理；
-      // Origin 无效时不回退看 Referer，Referer 无效时不看 Sec-Fetch-Site。
+      // 解析不了的 Origin 证明不了同站，按跨站处理（仍 403）。
     }
-    return origin === siteOrigin ? undefined : new Response(null, { status: 403 });
+    if (parsed === null) {
+      return new Response(null, { status: 403 });
+    }
+    return parsed === siteOrigin ? undefined : new Response(null, { status: crossOriginStatus });
+  }
+  // 没有 Origin、有 Referer：Referer 的 origin 必须等于本站 origin，
+  // 无法解析一律 403，也不回退看 Sec-Fetch-Site。
+  const referer = request.headers.get("Referer");
+  if (referer !== null) {
+    let parsed: string | null = null;
+    try {
+      parsed = new URL(referer).origin;
+    } catch {
+      // Referer 解析不了也证明不了同站。
+    }
+    return parsed === siteOrigin ? undefined : new Response(null, { status: 403 });
   }
   // 两个头都没有：只有浏览器明确声明同源才放行；其余（curl、恶意脚本、
   // 老浏览器）拿不到同源证据，一律 403。

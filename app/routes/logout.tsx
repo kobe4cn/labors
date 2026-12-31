@@ -15,11 +15,14 @@ export async function loader(_args: Route.LoaderArgs) {
 }
 
 export async function action({ request }: Route.ActionArgs) {
-  const forbidden = rejectCrossSitePost(request);
+  // 资源路由传 crossOriginStatus: 400，与 React Router 对 UI 路由 action 的
+  // CSRF 检查回 400 一致（app/http.server、#3632）。拒绝仍要在 destroySession
+  // 之前 return：跨站请求不能清 cookie。
+  const forbidden = rejectCrossSitePost(request, { crossOriginStatus: 400 });
   if (forbidden) {
     // 保留 return 而不是 throw（#698 拆 3 的结论）：本路由是 resource
-    // route、没有 default 组件，return 与 throw 都直接得到不带页面的 403，
-    // 改 throw 没有收益。
+    // route、没有 default 组件，return 与 throw 都直接得到不带页面的跨站
+    // 拒绝码，改 throw 没有收益。
     return forbidden;
   }
   return redirect("/", {
