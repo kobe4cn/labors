@@ -1741,8 +1741,8 @@ export interface Disputes {
    * 后 Dispute 回到未裁决（submit 四列清空、Rework / escalate 留痕
    * 保留），可以重新提交资金类裁决；被驳回的那次提交连同驳回动作写进
    * 只插入的留痕表（#3645 起运营证据页按单读），账本、败诉事件、
-   * Bad-faith 标记都不
-   * 变。驳回人不能是提交人本人（同确认一条四眼规则）：是本人时抛
+   * Bad-faith 标记都不变。驳回人不能是提交人本人（同确认一条四眼规
+   * 则）：是本人时抛
    * DisputeSelfConfirmationError。没有记录、没提交裁决（含 Rework）、
    * 已确认、Assignment 不在 disputed、或读到的提交已被驳回并重新提交
    * （提交时刻对不上）时抛 DisputeStateError，什么都不写。
