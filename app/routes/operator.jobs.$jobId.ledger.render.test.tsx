@@ -275,10 +275,14 @@ describe("/operator/jobs/:jobId/ledger 渲染：已派发等待 Stripe（REF-050
       totals: ZERO_TOTALS,
     });
 
+    // 单元格存在且唯一：整页只有这一处 "dispatched, awaiting Stripe"，
+    // 且在状态列里（合计传 0）。
+    expect(html.match(/dispatched, awaiting Stripe/g) ?? []).toHaveLength(1);
     const cell = statusCellOf(html, "2027-01-02 10:00");
     expect(cell).toContain("NZ$70.00 refunded");
     expect(cell).toContain("NZ$50.00 dispatched, awaiting Stripe");
-    expect(cell).not.toContain("Awaiting dispatch");
+    // 不区分大小写：partial 模板里是小写的 "awaiting dispatch"。
+    expect(cell).not.toMatch(/awaiting dispatch/i);
   });
 
   // failed 优先于 pending（REF-050 Watch out）：failed 行里的处理中余额
