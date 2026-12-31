@@ -33,6 +33,13 @@
     "Microsoft YaHei", "Noto Sans CJK SC", system-ui, sans-serif;
 }
 
+/*
+ * 矮视口变体（LAY-017）：手机横屏高度约 390-410px，竖屏 850+。高度不足
+ * 500px 时吸顶元素（如 Worker 列表的工具行）改为随滚动收起，给内容区让
+ * 出可视高度；竖屏不触发，行为不变。
+ */
+@custom-variant short (@media (max-height: 500px));
+
 @layer base {
   * {
     border-color: var(--color-border);
