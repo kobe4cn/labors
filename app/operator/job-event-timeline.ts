@@ -524,20 +524,6 @@ function disputeEvents(
 }
 
 /**
- * 一条返修申请的事件行（#3024，GLOSSARY「返修」）：按申请上的留痕逐行
- * 生成——提出（raisedAt，发单方；Organization 名下的 Job 是 orgId，
- * 路由按 Organization 名显示）、响应（respondedAt，接受或拒绝，Worker）、
- * 提交返修（repairSubmittedAt，Worker）、关闭（closedAt）。只有 closed
- * 状态的 closedAt 是发单方确认的时刻（confirm / confirmAssignedRepair
- * 写确认时刻），相关人是发单方；其余带 closedAt 的状态（timedOut，以及
- * 超时后赔付的 guaranteed、另派返修的 reassigned / recoveryEscalated）
- * 保留的是超时规则写的时刻，相关人是系统。refused 的结束时刻就是
- * respondedAt（不重复记 closedAt），所以被拒的申请没有关闭行。
- * 先超时、后确认的申请（#3319）两行都保留：closedAt 已被确认时刻覆盖，
- * 超时时刻在 timedOutAt（超时规则写入、之后不再被覆盖）——多推一行
- * 超时关闭的系统行；旧数据没有 timedOutAt，只显示确认一行。
- */
-/**
  * 一张另派返修单的事件行（#3671）：另派（assignedAt，相关人是另派的
  * finance Operator）、另派 Worker 提交（submittedAt，相关人是返修单上
  * 的 Worker——不是 Claim 存的原 Worker，#3645）与取消（endedAt，
@@ -570,6 +556,20 @@ function warrantyRepairEvents(repair: WarrantyRepair): OperatorActorEvent[] {
   return events;
 }
 
+/**
+ * 一条返修申请的事件行（#3024，GLOSSARY「返修」）：按申请上的留痕逐行
+ * 生成——提出（raisedAt，发单方；Organization 名下的 Job 是 orgId，
+ * 路由按 Organization 名显示）、响应（respondedAt，接受或拒绝，Worker）、
+ * 提交返修（repairSubmittedAt，Worker）、关闭（closedAt）。只有 closed
+ * 状态的 closedAt 是发单方确认的时刻（confirm / confirmAssignedRepair
+ * 写确认时刻），相关人是发单方；其余带 closedAt 的状态（timedOut，以及
+ * 超时后赔付的 guaranteed、另派返修的 reassigned / recoveryEscalated）
+ * 保留的是超时规则写的时刻，相关人是系统。refused 的结束时刻就是
+ * respondedAt（不重复记 closedAt），所以被拒的申请没有关闭行。
+ * 先超时、后确认的申请（#3319）两行都保留：closedAt 已被确认时刻覆盖，
+ * 超时时刻在 timedOutAt（超时规则写入、之后不再被覆盖）——多推一行
+ * 超时关闭的系统行；旧数据没有 timedOutAt，只显示确认一行。
+ */
 function warrantyEvents(
   claim: WarrantyClaim,
   repairs: readonly WarrantyRepair[] = [],
