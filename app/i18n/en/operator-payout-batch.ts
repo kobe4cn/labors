@@ -36,6 +36,12 @@ export default {
   "operator.payoutBatch.record.paid": "Transferred",
   "operator.payoutBatch.record.failed": "Transfer failed",
   "operator.payoutBatch.record.saving": "Saving",
+  // 失败原因框的字数计数与超长提示（POUT-022）：{count} / {max} 占位符由
+  // 页面替换（t() 不支持插值）；计数与上限都按 trim 后的长度，与 action
+  // 的 reasonTooLong 校验同口径。
+  "operator.payoutBatch.record.reasonCount": "{count}/{max} characters",
+  "operator.payoutBatch.record.reasonTooLongHint":
+    "The failure reason is over the {max}-character limit. Shorten it to record the result.",
   // 全批登记（#1442，ADR 0015）：只登记仍是「待转账」的行，已登记过的行跳过；
   // 提示里的 {recorded} / {skipped} 占位符由页面替换。
   "operator.payoutBatch.batch.title": "Record the whole batch",
@@ -53,6 +59,8 @@ export default {
     "Enter a failure reason before marking this line as transfer failed.",
   "operator.payoutBatch.error.batchReasonRequired":
     "Enter a failure reason before marking the whole batch as transfer failed.",
+  "operator.payoutBatch.error.reasonTooLong":
+    "The failure reason is over the {max}-character limit, so nothing was recorded. Shorten the reason and record the result again.",
   "operator.payoutBatch.error.invalidInput":
     "Some of the information you entered is not valid. Check the bank reference and failure reason, then try again.",
   "operator.payoutBatch.error.alreadyRecorded":

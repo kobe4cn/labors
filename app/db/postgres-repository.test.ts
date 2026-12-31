@@ -22513,17 +22513,24 @@ describePg("loadBonusCandidates（#2818 Bonus 候选名单，PG）", () => {
 
   // 查库计数（验收标准 3）：直接盖在共享 repo 实例上（遮住原型方法），
   // 名单加载与批量 Reliability 内部的读取都经过同一个计数器；造数的命令
-  // 不用这 8 个读方法，计数只反映 loadBonusCandidates 本身。
+  // 不用这些读方法，计数只反映 loadBonusCandidates 本身。整表读
+  //（listAssignments / listJobs / listLedgerEntries / disputesListAll）
+  // 留在计数里、断言 0 次（#3545、#3620 去掉）。
   const calls: Record<string, number> = {
     listAssignments: 0,
     listAssignmentsForBonusMonth: 0,
     listAssignmentsForWorkers: 0,
     listJobs: 0,
     listLedgerEntries: 0,
+    getJobsByIds: 0,
+    listLedgerEntriesForJobs: 0,
+    listLedgerEntriesForAccounts: 0,
     listWorkersWithBan: 0,
     listWorkerTierInputs: 0,
     listTierRules: 0,
     disputesListAll: 0,
+    disputesListFinanceConfirmedRefundsBetween: 0,
+    disputesOverturnedNoShowAssignmentIds: 0,
     getReliabilities: 0,
   };
   let reliabilitiesIds: string[] = [];
@@ -22539,6 +22546,9 @@ describePg("loadBonusCandidates（#2818 Bonus 候选名单，PG）", () => {
       "listAssignmentsForWorkers",
       "listJobs",
       "listLedgerEntries",
+      "getJobsByIds",
+      "listLedgerEntriesForJobs",
+      "listLedgerEntriesForAccounts",
       "listWorkersWithBan",
       "listWorkerTierInputs",
       "listTierRules",
@@ -22918,9 +22928,13 @@ describePg("loadBonusCandidates（#2818 Bonus 候选名单，PG）", () => {
     return {
       repo,
       disputes: {
-        listAll: () => {
-          calls.disputesListAll += 1;
-          return disputes.listAll();
+        listFinanceConfirmedRefundsBetween: (from, to) => {
+          calls.disputesListFinanceConfirmedRefundsBetween += 1;
+          return disputes.listFinanceConfirmedRefundsBetween(from, to);
+        },
+        overturnedNoShowAssignmentIds: (ids) => {
+          calls.disputesOverturnedNoShowAssignmentIds += 1;
+          return disputes.overturnedNoShowAssignmentIds(ids);
         },
       },
       marketplace: {
@@ -22967,20 +22981,26 @@ describePg("loadBonusCandidates（#2818 Bonus 候选名单，PG）", () => {
       serviceFeeTotal: 1_073,
     });
 
-    // 查库次数固定（验收标准 3）：6 类全量读取各一次；Assignment 共 2 次
-    //（名单加载走按月的窄查询 1 次——#3545 不再整表读——+ 批量
-    // Reliability 内部改走的按工人批量读 1 次，#3544，不按人数重读）。
-    // 整表读 listAssignments 留在计数里、断言 0 次（#3545 去掉）。
+    // 查库次数固定（验收标准 3）：窄读各一次；Assignment 共 2 次（名单
+    // 加载走按月的窄查询 1 次——#3545 不再整表读——+ 批量 Reliability
+    // 内部改走的按工人批量读 1 次，#3544，不按人数重读）。整表读
+    //（listAssignments / listJobs / listLedgerEntries / disputesListAll）
+    // 留在计数里、断言 0 次（#3545、#3620 去掉）。
     expect(calls).toEqual({
       listAssignments: 0,
       listAssignmentsForBonusMonth: 1,
       listAssignmentsForWorkers: 1,
-      listJobs: 1,
-      listLedgerEntries: 1,
+      listJobs: 0,
+      listLedgerEntries: 0,
+      getJobsByIds: 1,
+      listLedgerEntriesForJobs: 1,
+      listLedgerEntriesForAccounts: 1,
       listWorkersWithBan: 1,
       listWorkerTierInputs: 1,
       listTierRules: 1,
-      disputesListAll: 1,
+      disputesListAll: 0,
+      disputesListFinanceConfirmedRefundsBetween: 1,
+      disputesOverturnedNoShowAssignmentIds: 1,
       getReliabilities: 1,
     });
     // 批量 Reliability 查通过了条件 1–4 与 Ban 的人：w-susp 的「停接单」
@@ -22993,7 +23013,7 @@ describePg("loadBonusCandidates（#2818 Bonus 候选名单，PG）", () => {
     await expect(
       loadBonusCandidates("2025-11", NOW, "en", sourcesWithCounters()),
     ).rejects.toThrow("loadBonusCandidates: month is not a bonus month");
-    expect(Object.values(calls)).toEqual([0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+    expect(Object.values(calls)).toEqual([0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
   });
 
   it("加 100 条别的月份、别的 Job 的 Assignment，调用表与名单不变（#3545）", async () => {

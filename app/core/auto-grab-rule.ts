@@ -22,7 +22,8 @@
 // 读数据每样一次（open Job 的开放阶段也是一次批量查出，#2077）；每张
 // open Job 另查 1 次 Requester 标记，Reliability 只对筛完剩下的候选逐个
 // 查，且同一轮里同一个 Worker 只算一次（本轮 RoundData 内复用，#2076）。
-// 没有启用的规则时整轮提前返回，连全表 Job 都不读（#2076）。单张 Job
+// 没有启用的规则时整轮提前返回，连 open Job 都不读（#2076，#3619 起
+// 候选只读 open 单）。单张 Job
 // 兜住异常只记日志：一条失败不拖垮同一轮的其他 Job（安全与部署约定）。
 //
 // 身份核验没通过的 Worker 不自动派（#2568，ADR 0021）：自动成交直接调
@@ -179,7 +180,7 @@ export function autoGrabRule(deps: {
     // 这一条依赖前两条的结果，不能与其余批量读并行。总量仍是每样一次。
     const config = await deps.repo.getAutoGrabConfig();
     const rules = await deps.repo.listEnabledAutoGrabRules();
-    // 没有启用的规则时整轮直接返回：没有要成交的东西，不读全表 Job、
+    // 没有启用的规则时整轮直接返回：没有要成交的东西，不读 open Job、
     // 不逐张查开放阶段（#2076）。
     if (rules.length === 0) return;
     const since = new Date(
@@ -195,7 +196,7 @@ export function autoGrabRule(deps: {
     // 批量读数据，每样每轮只查一次（查库次数不随数据量增长）。
     const ruleWorkerIds = rules.map((rule) => rule.workerId);
     const [
-      jobs,
+      openJobs,
       profiles,
       tierInputs,
       tierRules,
@@ -205,7 +206,7 @@ export function autoGrabRule(deps: {
       availabilities,
       gate,
     ] = await Promise.all([
-      deps.repo.listJobs(),
+      deps.repo.listOpenJobs(),
       deps.repo.listWorkerProfiles(),
       deps.repo.listWorkerTierInputs(),
       deps.repo.listTierRules(),
@@ -263,14 +264,13 @@ export function autoGrabRule(deps: {
     };
 
     // 算每张 open Job 当前阶段的开始时刻，过了手动时段的才处理；阶段
-    // 记录留给 openPhaseAccess 用，不再二次查库。listJobs 是全表查询，
-    // 状态在这里筛（仓库没有按状态查的方法）。开放阶段一次批量查出
-    //（#2077，#1101：查库次数不随 open Job 数增长），没存过的 Job
-    // 不在 Map 里，autoGrabPhaseStartAt 按 undefined 处理。批量调用与
-    // 其他每轮批量读一样在单张 try/catch 之外：失败则整轮失败（语义
-    // 不变）。按开始时刻升序处理。
+    // 记录留给 openPhaseAccess 用，不再二次查库。候选只取 open 单
+    //（listOpenJobs，#3619：不再全表 listJobs 后内存筛状态）。开放
+    // 阶段一次批量查出（#2077，#1101：查库次数不随 open Job 数增长），
+    // 没存过的 Job 不在 Map 里，autoGrabPhaseStartAt 按 undefined 处
+    // 理。批量调用与其他每轮批量读一样在单张 try/catch 之外：失败则
+    // 整轮失败（语义不变）。按开始时刻升序处理。
     const manualUntilMs = config.manualGrabMinutes * MINUTE_MS;
-    const openJobs = jobs.filter((job) => job.status === "open");
     const phases = await deps.repo.listJobOpenPhases(
       openJobs.map((job) => job.id),
     );

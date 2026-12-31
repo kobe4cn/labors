@@ -34,6 +34,12 @@ const zhCN: Record<keyof typeof enOperatorPayoutBatch, string> = {
   "operator.payoutBatch.record.paid": "已转账",
   "operator.payoutBatch.record.failed": "转账失败",
   "operator.payoutBatch.record.saving": "登记中",
+  // 失败原因框的字数计数与超长提示（POUT-022）：{count} / {max} 占位符由
+  // 页面替换；计数与上限都按 trim 后的长度，与 action 的 reasonTooLong
+  // 校验同口径。
+  "operator.payoutBatch.record.reasonCount": "{count}/{max} 字",
+  "operator.payoutBatch.record.reasonTooLongHint":
+    "失败原因超过 {max} 字上限，请删减后再登记。",
   "operator.payoutBatch.batch.title": "全批登记",
   "operator.payoutBatch.batch.description":
     "只登记仍是「待转账」的行；已经登记过转账结果的行保持不变，计为跳过。",
@@ -48,6 +54,8 @@ const zhCN: Record<keyof typeof enOperatorPayoutBatch, string> = {
     "登记「转账失败」必须填写原因。",
   "operator.payoutBatch.error.batchReasonRequired":
     "登记「全批转账失败」必须填写原因。",
+  "operator.payoutBatch.error.reasonTooLong":
+    "失败原因超过 {max} 字上限，本次没有登记任何结果。请删减原因后重新登记。",
   "operator.payoutBatch.error.invalidInput":
     "填写的内容不合法，请检查银行流水号和失败原因后重试。",
   "operator.payoutBatch.error.alreadyRecorded":

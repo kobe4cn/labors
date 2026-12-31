@@ -119,10 +119,6 @@ const LEDGER_FULL_SCAN_EXEMPT = new Map<string, string>([
     "listRecoveries 统计全平台 Recovery 余额（ADR 0012）：一次拿到所有 Worker 的待扣回金额，按单读要遍历全平台的单",
   ],
   [
-    "app/operator/bonus-candidates.server.ts",
-    "Bonus 候选统计：整月全平台账目统计，按单读要把全平台的单各读一遍才能算出同一个结果",
-  ],
-  [
     "app/core/warranty-claim.ts",
     "InMemoryWarrantyClaimStore / AtomicLedger：内存实现要在一次原子写入里读账本算该 Job 已赔合计；PG 路径走 guaranteeOccupiedForJob 按单读",
   ],

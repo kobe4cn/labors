@@ -91,11 +91,12 @@ export function openPhasePushRule(deps: {
       remaining:
         deps.maxPublishesPerRound ?? NEW_JOB_PUSH_MAX_PUBLISHES_PER_ROUND,
     };
-    // 待推候选：open（被抢 / 取消 / 过期都不是 open，每轮按状态筛掉）
-    // 且已首轮推送。一次 listJobs + 一次 listJobOpenPhases（#2077，
-    // #1101：查库次数是常数，不随 open Job 数增长）。
-    const pushed = (await deps.repo.listJobs()).flatMap((job) =>
-      job.status === "open" && job.newJobPushedAt !== undefined
+    // 待推候选：open（listOpenJobs 只回 open 单）且已首轮推送——
+    // newJobPushedAt 的过滤留在规则端（listOpenJobs 不做这层）。一次
+    // listOpenJobs + 一次 listJobOpenPhases（#2077，#1101：查库次数
+    // 是常数，不随 open Job 数增长）。
+    const pushed = (await deps.repo.listOpenJobs()).flatMap((job) =>
+      job.newJobPushedAt !== undefined
         ? [{ job, pushedAt: job.newJobPushedAt }]
         : [],
     );
@@ -103,7 +104,7 @@ export function openPhasePushRule(deps: {
       pushed.map(({ job }) => job.id),
     );
     // 本轮真正待推的单：有待推边界才进轮转，按 newJobPushedAt 从早到
-    // 晚（#3150；同刻发布的保持 listJobs 的插入顺序，sort 稳定）。
+    // 晚（#3150；同刻发布的保持 seq 顺序，sort 稳定）。
     const due = pushed
       .flatMap(({ job, pushedAt }) => {
         const phase = phases.get(job.id);

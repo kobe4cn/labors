@@ -75,7 +75,10 @@ export function jobExpiryRule(deps: {
   notifier: Notifier;
 }): (now: Date) => Promise<void> {
   return async (now: Date) => {
-    const due = (await deps.repo.listJobs()).filter(
+    // 窄读（#3618）：只取「open 且 start ≤ now」的候选，不把全表读进
+    // 内存再过滤。候选里还有未到期的单（重新放出的单 start 已过、
+    // expiresAt 取 end），status 与 expiresAt 的判定留在 JS。
+    const due = (await deps.repo.listOpenJobsStartingBy(now)).filter(
       (job) =>
         job.status === "open" &&
         now.getTime() >= expiresAt(job).getTime(),
