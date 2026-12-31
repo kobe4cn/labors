@@ -417,6 +417,13 @@ const zhCN: Record<keyof typeof enWorker, string> = {
     "本次退出可得的 Call-out Fee：",
   "worker.assignment.variation.withdraw.noCallOutFee":
     "本次退出不支付 Call-out Fee。",
+  // VAR-006（#3758）确认框（en 同块）：confirm 文案故意不同于触发按钮，
+  // e2e 按 role + name 定位不能撞上两个同名按钮。
+  "worker.assignment.variation.withdraw.confirmTitle": "确认免责退出？",
+  "worker.assignment.variation.withdraw.confirmBody":
+    "退出后不能再提交完工凭证，工单也会转为已取消。",
+  "worker.assignment.variation.withdraw.confirm": "确认退出",
+  "worker.assignment.variation.withdraw.cancel": "取消",
   "worker.assignment.variation.error.amount.invalidPrice": "请输入有效的金额。",
   "worker.assignment.variation.error.amount.priceNotPositive": "金额必须大于 0。",
   "worker.assignment.variation.error.amount.priceTooHigh": "金额超出上限。",
