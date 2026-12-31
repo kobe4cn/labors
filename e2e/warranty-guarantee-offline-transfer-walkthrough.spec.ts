@@ -81,10 +81,12 @@ const REFUND_INPUT = "100.00";
 // 裁决金额（分）：对账页两列（#3335 之二）按差值断言用。
 const REFUND_CENTS = 10_000;
 
-// 发单方 Warranty 卡的金额行与两种退款状态行（en，
+// 发单方 Warranty 卡的两种金额标题与两种退款状态行（en，
 // requester.jobDetail.warranty.guaranteeRefund.*：登记前 failed 按 #2975
-// 方案 A 也算处理中，登记后是线下转账已退）。
+// 方案 A 也算处理中，标题用 amountProcessing、不写 Refunded（#3700）；
+// 登记后是线下转账已退，标题回到 Refunded …）。
 const REFUNDED_AMOUNT_TEXT = "Refunded NZ$100.00 under the Guarantee";
+const PROCESSING_AMOUNT_TEXT = "Guarantee refund of NZ$100.00 processing";
 const PROCESSING_STATUS_TEXT = "Refund processing";
 const OFFLINE_STATUS_TEXT = "Refunded by bank transfer";
 
@@ -415,8 +417,9 @@ test(
       await generalApiContext.close();
     }
 
-    // ---- 发单方：详情页 Warranty 卡显示金额行 + Refund processing
-    //      （原路退款失败也算处理中，#2975 方案 A）。----
+    // ---- 发单方：详情页 Warranty 卡显示处理中标题 + Refund processing
+    //      （原路退款失败也算处理中，#2975 方案 A；标题不写 Refunded，
+    //      #3700）。----
     const requesterContext = await browser.newContext({ viewport: DESKTOP });
     const requester = await requesterContext.newPage();
     await login(requester, REQUESTER.phone, "/");
@@ -429,8 +432,11 @@ test(
       });
     await expect(warrantyCard).toHaveCount(1);
     await expect(
-      warrantyCard.getByText(REFUNDED_AMOUNT_TEXT, { exact: true }),
+      warrantyCard.getByText(PROCESSING_AMOUNT_TEXT, { exact: true }),
     ).toHaveCount(1);
+    await expect(
+      warrantyCard.getByText(REFUNDED_AMOUNT_TEXT, { exact: true }),
+    ).toHaveCount(0);
     await expect(
       warrantyCard.getByText(PROCESSING_STATUS_TEXT, { exact: true }),
     ).toHaveCount(1);
