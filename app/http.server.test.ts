@@ -146,3 +146,59 @@ describe("无 Origin/Referer 时的判定", () => {
     ).toBe(403);
   });
 });
+
+// #3637：资源路由（/lang、/logout）传 crossOriginStatus: 400，与 React Router
+// 对 UI 路由 action 的 CSRF 检查回 400 一致（PERM-040、#3632）。只有「有
+// Origin 且能证明是跨站」（null、解析成功但不同）用传入的拒绝码；拿不到
+// 同源证据（空串、解析不了的 Origin、外站 Referer、两头都无）仍 403，
+// 不放宽任何拒绝条件。
+describe("crossOriginStatus: 400（资源路由）", () => {
+  beforeEach(() => {
+    // 空串按没配算；不 stub 成 undefined：那样会读宿主机 .env 补回真值（#1551）。
+    vi.stubEnv("APP_ORIGIN", "");
+  });
+
+  function reject400(request: Request): Response | undefined {
+    return rejectCrossSitePost(request, { crossOriginStatus: 400 });
+  }
+
+  it("外站 Origin → 400，空响应体", async () => {
+    const rejected = reject400(post("http://x/lang", "https://evil.example"));
+    expect(rejected?.status).toBe(400);
+    expect(await rejected?.text()).toBe("");
+  });
+
+  it('Origin: null → 400', () => {
+    expect(reject400(postWithHeaders("http://x/lang", { Origin: "null" }))?.status).toBe(400);
+  });
+
+  it("同源 Origin → 放行", () => {
+    expect(reject400(post("http://x/lang", "http://x"))).toBeUndefined();
+  });
+
+  it("外站 Referer（无 Origin）→ 仍 403", () => {
+    expect(
+      reject400(postWithHeaders("http://x/lang", { Referer: "https://evil.example/page" }))
+        ?.status,
+    ).toBe(403);
+  });
+
+  it("无 Origin、无 Referer → 仍 403", () => {
+    expect(reject400(postWithHeaders("http://x/lang", {}))?.status).toBe(403);
+  });
+
+  it('Origin: ""（存在但为空）→ 仍 403', () => {
+    expect(reject400(postWithHeaders("http://x/lang", { Origin: "" }))?.status).toBe(403);
+  });
+
+  it("Origin 无法解析 → 仍 403", () => {
+    expect(reject400(postWithHeaders("http://x/lang", { Origin: "not a url" }))?.status).toBe(403);
+  });
+
+  it("不传参数：外站 Origin 与 Origin: null 仍 403（默认行为不变）", () => {
+    expect(rejectCrossSitePost(post("http://x/lang", "https://evil.example"))?.status).toBe(403);
+    expect(
+      rejectCrossSitePost(postWithHeaders("http://x/lang", { Origin: "null" }))?.status,
+    ).toBe(403);
+  });
+});
