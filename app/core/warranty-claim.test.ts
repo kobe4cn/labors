@@ -21,6 +21,7 @@ import {
   addWorkingDays,
   createWarrantyClaims,
   GuaranteeAmountError,
+  GuaranteeExhaustedError,
   guaranteePaidForJob,
   guaranteeRemaining,
   InMemoryWarrantyClaimStore,
@@ -601,6 +602,60 @@ describe("Warranty Claim 流程（createWarrantyClaims）", () => {
       lang: "en",
     });
     expect(again.status).toBe("open");
+  });
+
+  it("Guarantee 额度用尽：拒绝且不留任何写入、不发通知（#3647）", async () => {
+    const ctx = await acceptedCtx();
+    // 赔满（上限 = 种子 Job 价格 10_000 分，无 Variation）：先提一张
+    // Claim 让 Worker 拒绝，再由 Operator 全额 Guarantee 赔付。guaranteed
+    // 不挡再发起（不在 RAISE_BLOCKING_CLAIM_STATUSES 里），没加额度检查
+    // 时这里会放行并新建 open 的 Claim。
+    const raised = await ctx.claims.raise("r1", ctx.assignmentId, DESCRIPTION);
+    await ctx.claims.refuse("w1", raised.id);
+    const paid = await ctx.claims.guarantee("operator-1", raised.id, "100.00");
+    expect(paid.status).toBe("guaranteed");
+    const claimsBefore = await ctx.store.listByAssignment(ctx.assignmentId);
+    // 挡发起的状态集合不含 guaranteed：赔满的那张确实是旧检查漏掉的
+    expect(claimsBefore).toHaveLength(1);
+    const notificationsBefore = [...ctx.notifier.items];
+
+    await expect(
+      ctx.claims.raise("r1", ctx.assignmentId, {
+        text: "Tap is still leaking.",
+        lang: "en",
+      }),
+    ).rejects.toThrow(GuaranteeExhaustedError);
+    // 不写库：该 Assignment 仍只有已赔付的那一张，内容不变
+    expect(await ctx.store.listByAssignment(ctx.assignmentId)).toEqual(
+      claimsBefore,
+    );
+    // 不发通知：逐条比对，与赔付后的通知完全一致
+    expect(ctx.notifier.items).toEqual(notificationsBefore);
+  });
+
+  it("Guarantee 部分赔付（额度未用尽）：再发起照常建 Claim 并只发 warrantyClaimRaised（#3647）", async () => {
+    const ctx = await acceptedCtx();
+    const raised = await ctx.claims.raise("r1", ctx.assignmentId, DESCRIPTION);
+    await ctx.claims.refuse("w1", raised.id);
+    // 只赔 3_000 / 10_000，额度没用完
+    await ctx.claims.guarantee("operator-1", raised.id, "30.00");
+    const notificationsBefore = [...ctx.notifier.items];
+
+    const again = await ctx.claims.raise("r1", ctx.assignmentId, {
+      text: "Tap is still leaking.",
+      lang: "en",
+    });
+    expect(again.status).toBe("open");
+    // 通知恰好新增一条：warrantyClaimRaised 给原 Worker，不带别的
+    const newItems = ctx.notifier.items.slice(notificationsBefore.length);
+    expect(newItems).toHaveLength(1);
+    expect(newItems[0]?.userId).toBe("w1");
+    expect(newItems[0]?.event).toEqual({
+      kind: "warrantyClaimRaised",
+      jobId: again.jobId,
+      assignmentId: ctx.assignmentId,
+      claimId: again.id,
+    });
   });
 
   it("不是 Claim 双方的用户操作：拒绝（不暴露是否存在）", async () => {
