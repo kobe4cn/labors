@@ -2,6 +2,7 @@ import { createHash } from "node:crypto";
 
 import type { Lang } from "../i18n";
 import type { LocalizedText, Translator } from "./ports";
+import { polishTranslation } from "./translation-polish";
 
 /**
  * 内容翻译的底层（#805，#28 拆）：用户内容保存原文，展示时按目标语言
@@ -107,7 +108,9 @@ export function createContentTranslator(
       const hits = await cache.getMany([{ sourceHash, targetLang: to }]);
       const hit = hits.get(cacheKeyOf(sourceHash, to));
       if (hit !== undefined) {
-        return hit;
+        // 库里已有的旧译文可能存的是未规整的（VAR-005）：命中处也过
+        // 一遍规整，纯函数、不重翻、不回写缓存。
+        return polishTranslation(hit, to);
       }
     } catch (err) {
       console.error(`内容翻译失败，显示原文（${failureCategoryOf(err)}）`);
@@ -127,7 +130,7 @@ export function createContentTranslator(
 /** 列表一页调用的批量翻译签名（#2476）：结果按输入顺序一一对应。 */
 export type TranslateContentMany = (
   contents: ReadonlyArray<LocalizedText>,
-  to: string,
+  to: Lang,
 ) => Promise<Array<string | undefined>>;
 
 /**
@@ -190,8 +193,10 @@ export function createBatchContentTranslator(
     for (const [sourceHash, entry] of pending) {
       const hit = hits.get(cacheKeyOf(sourceHash, to));
       if (hit !== undefined) {
+        // 旧译文在命中处也规整（VAR-005）：纯函数、不重翻、不回写缓存。
+        const polished = polishTranslation(hit, to);
         for (const index of entry.indexes) {
-          results[index] = hit;
+          results[index] = polished;
         }
         continue;
       }
@@ -224,7 +229,7 @@ async function translateAndCache(
   sourceHash: string,
   text: string,
   lang: string,
-  to: string,
+  to: Lang,
 ): Promise<string | undefined> {
   let translated: string;
   try {
@@ -239,6 +244,11 @@ async function translateAndCache(
   if (to === "zh-CN") {
     translated = translated.replaceAll("您", "你");
   }
+  // 机翻结果的空白与标点规整（VAR-005）：连续空白合并、首尾去空白，
+  // 英文目标再去掉标点前的空格。放在「等于原文」判断之前——上游把原
+  // 文原样返回、只是多了空白时，规整后仍判为没有译文；缓存里存的也是
+  // 规整后的。
+  translated = polishTranslation(translated, to);
   // 上游把原文原样返回等于没有译文（#3676）：返回 undefined（页面不挂
   // 机翻标记），也不写缓存——写了以后每次都命中这条「假译文」。
   if (translated.trim() === text.trim()) {
