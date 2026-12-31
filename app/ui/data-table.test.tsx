@@ -176,6 +176,182 @@ describe("DataTable", () => {
   });
 });
 
+describe("DataTable stickyLastColumn / truncate（#3669）", () => {
+  type WideRow = { id: string; name: string; amount: string; note: string };
+
+  const WIDE_COLUMNS = [
+    ...COLUMNS,
+    {
+      key: "note",
+      header: "Note header",
+      render: (row: WideRow) => row.note,
+    },
+  ];
+
+  const wideRows: WideRow[] = [
+    { id: "r1", name: "Row one", amount: "12.00", note: "Note one" },
+    { id: "r2", name: "Row two", amount: "34.00", note: "Note two" },
+  ];
+
+  it("打开 stickyLastColumn：末列表头 sticky right-0 z-20，末列数据格 sticky right-0 带不透明底色，首列与中间列不变", () => {
+    const html = renderToStaticMarkup(
+      <DataTable
+        columns={WIDE_COLUMNS}
+        rows={wideRows}
+        getRowKey={(row) => row.id}
+        empty="should not show"
+        stickyLastColumn
+      />,
+    );
+
+    const ths = tagAttrs(html, "th");
+    expect(ths).toHaveLength(3);
+    // 首列仍是左固定（#1623 的写法原样）。
+    const firstTh = classAttr(ths[0]!);
+    expect(firstTh).toContain("left-0");
+    expect(firstTh).toContain("z-20");
+    expect(firstTh).not.toContain("right-0");
+    // 中间列：普通表头，不固定。
+    const middleTh = classAttr(ths[1]!);
+    expect(middleTh).toContain("z-10");
+    expect(middleTh).not.toContain("right-0");
+    expect(middleTh).not.toContain("sticky right");
+    // 末列：右固定（写法照首列），层级压过滑进来的其他表头（z-10）
+    // 与边列数据格（z-[1]）。
+    const lastTh = classAttr(ths[2]!);
+    expect(lastTh).toContain("sticky");
+    expect(lastTh).toContain("right-0");
+    expect(lastTh).toContain("z-20");
+    expect(lastTh).not.toContain("left-0");
+
+    // 两行 × 三列：每行首格左固定、中格不固定、末格右固定（底色与
+    // hover 跟色同首列）。
+    const tds = tagAttrs(html, "td");
+    expect(tds).toHaveLength(6);
+    for (const [first, middle, last] of [
+      [tds[0]!, tds[1]!, tds[2]!],
+      [tds[3]!, tds[4]!, tds[5]!],
+    ]) {
+      expect(classAttr(first)).toContain("sticky left-0");
+      expect(classAttr(middle)).not.toContain("sticky");
+      const lastCls = classAttr(last);
+      expect(lastCls).toContain("sticky");
+      expect(lastCls).toContain("right-0");
+      expect(lastCls).toContain("z-[1]");
+      expect(lastCls).toContain("bg-background");
+      expect(lastCls).toContain("group-hover:bg-muted");
+      expect(lastCls).not.toContain("left-0");
+    }
+  });
+
+  it("不开 stickyLastColumn（默认）：末列渲染与旧版一致——表头 z-10 无 right-0，末列数据格不固定", () => {
+    const html = renderToStaticMarkup(
+      <DataTable
+        columns={WIDE_COLUMNS}
+        rows={wideRows}
+        getRowKey={(row) => row.id}
+        empty="should not show"
+      />,
+    );
+
+    const ths = tagAttrs(html, "th");
+    expect(ths).toHaveLength(3);
+    const lastTh = classAttr(ths[2]!);
+    expect(lastTh).toContain("z-10");
+    expect(lastTh).not.toContain("right-0");
+
+    const tds = tagAttrs(html, "td");
+    expect(tds).toHaveLength(6);
+    // 末列数据格没有 sticky：右边缘就在表格自然位置，不钉在容器右边。
+    for (const lastCell of [tds[2]!, tds[5]!]) {
+      const cls = classAttr(lastCell);
+      expect(cls).not.toContain("sticky");
+      expect(cls).not.toContain("right-0");
+    }
+  });
+
+  it("truncate 列：内容包进 block max-w-[240px] truncate 的单行 span，title 放悬停全文；没有 title 函数就不加 title", () => {
+    const truncated = renderToStaticMarkup(
+      <DataTable
+        columns={[
+          {
+            key: "reason",
+            header: "Reason header",
+            truncate: true,
+            title: (row: Row) => `full ${row.name}`,
+            render: (row: Row) => row.name,
+          },
+        ]}
+        rows={[{ id: "r1", name: "Row one", amount: "12.00" }]}
+        getRowKey={(row) => row.id}
+      />,
+    );
+
+    const tds = tagAttrs(truncated, "td");
+    expect(tds).toHaveLength(1);
+    // 截断包在 td 内容外层：class 与 title 都在这一层（悬停整格都有提示）。
+    expect(classAttr(tds[0]!)).not.toContain("truncate");
+    expect(truncated).toContain(
+      '<span class="block max-w-[240px] truncate" title="full Row one">',
+    );
+    expect(truncated).toContain(">Row one</span>");
+
+    const untitled = renderToStaticMarkup(
+      <DataTable
+        columns={[
+          {
+            key: "reason",
+            header: "Reason header",
+            truncate: true,
+            render: (row: Row) => row.name,
+          },
+        ]}
+        rows={[{ id: "r1", name: "Row one", amount: "12.00" }]}
+        getRowKey={(row) => row.id}
+      />,
+    );
+    expect(untitled).toContain('<span class="block max-w-[240px] truncate">');
+    expect(untitled).not.toContain("title=");
+  });
+
+  it("maxWidthClass 覆盖默认的 max-w-[240px]（#3669 审计表 7 列用 128px）；只对 truncate 列生效", () => {
+    const html = renderToStaticMarkup(
+      <DataTable
+        columns={[
+          {
+            key: "scope",
+            header: "Scope header",
+            truncate: true,
+            maxWidthClass: "max-w-[128px]",
+            title: (row: Row) => row.name,
+            render: (row: Row) => row.name,
+          },
+        ]}
+        rows={[{ id: "r1", name: "Row one", amount: "12.00" }]}
+        getRowKey={(row) => row.id}
+      />,
+    );
+
+    expect(html).toContain(
+      '<span class="block max-w-[128px] truncate" title="Row one">',
+    );
+    expect(html).not.toContain("max-w-[240px]");
+  });
+
+  it("默认（不开 truncate）：td 内容原样渲染，不包截断 span", () => {
+    const html = renderToStaticMarkup(
+      <DataTable
+        columns={COLUMNS}
+        rows={[{ id: "r1", name: "Row one", amount: "12.00" }]}
+        getRowKey={(row) => row.id}
+        empty="should not show"
+      />,
+    );
+    expect(html).not.toContain("max-w-[240px]");
+    expect(html).not.toContain("truncate");
+  });
+});
+
 describe("hasMoreToRight", () => {
   it.each([
     ["内容不超出（差值 0）", 600, 600, 0, false],

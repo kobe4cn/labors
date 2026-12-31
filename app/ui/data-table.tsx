@@ -9,8 +9,39 @@ export type DataTableColumn<T> = {
   header: React.ReactNode;
   /** 数字列用 "right"（th / td 都会加 text-right tabular-nums）。 */
   align?: "left" | "right";
+  /** 长文本列（#3645 AUD-008 / LAY-022）：内容套 block max-w-[240px] truncate
+      单行截断，宽屏不再把表撑出横向滚动；完整文本放 title 悬停看。 */
+  truncate?: boolean;
+  /** truncate 列悬停显示的全文；只对 truncate 列生效，返回 undefined 不加 title。 */
+  title?: (row: T) => string | undefined;
+  /** 截断宽度上限类，默认 "max-w-[240px]"（列少的表够用）；列多的表按
+      1440 的内容宽摊派更小的上限（#3669 审计表 7 列用 max-w-[128px]），
+      最坏数据（长组织名、长显示名）也不会把表撑出视口。只对 truncate
+      列生效。 */
+  maxWidthClass?: string;
   render: (row: T) => React.ReactNode;
 };
+
+/** 边列表头的 z 序（#3669）：首列与打开 stickyLastColumn 时的末列都是
+    sticky 边列，要压住横滚滑过来的其他表头（z-10）和边列数据格（z-[1]）；
+    首末两列同时存在的极窄表格里二者重叠，按 DOM 顺序末列（通常是操作列）
+    在上。 */
+function thSideClass(isFirst: boolean, isStickyLast: boolean): string {
+  if (isFirst) return "left-0 z-20";
+  if (isStickyLast) return "right-0 z-20";
+  return "z-10";
+}
+
+/** 边列数据格（#3669）：写法与首列（#1623）一致——不透明底色盖住后面
+    滑过的列，行 hover 时跟着行变色（不透明底会盖住 hover 色，所以用
+    group-hover 补回）。 */
+function tdSideClass(isFirst: boolean, isStickyLast: boolean): string {
+  if (isFirst) return "sticky left-0 z-[1] bg-background group-hover:bg-muted";
+  if (isStickyLast) {
+    return "sticky right-0 z-[1] bg-background group-hover:bg-muted";
+  }
+  return "";
+}
 
 const CELL_ALIGN_CLASS = {
   left: "",
@@ -46,6 +77,7 @@ export function DataTable<T>({
   getRowKey,
   empty,
   onRowClick,
+  stickyLastColumn,
 }: {
   columns: DataTableColumn<T>[];
   rows: T[];
@@ -57,6 +89,10 @@ export function DataTable<T>({
   empty?: React.ReactNode;
   /** 传入时数据行可点击（tabIndex + Enter 同 onClick，供行点开抽屉等）。 */
   onRowClick?: (row: T) => void;
+  /** 末列固定在右边（#3645 LAY-022）：表格内部横滚时操作列（Edit 等）
+      始终可见——页面不横滚、最后一列完整落在视口内的口径就靠它守住。
+      默认关闭，不传的表渲染不变。 */
+  stickyLastColumn?: boolean;
 }) {
   const scrollRef = useRef<HTMLDivElement>(null);
   // 初始必须是 false：SSR 量不到宽度，首屏不渲染提示，否则水合不一致、宽屏还会闪一下。
@@ -100,9 +136,12 @@ export function DataTable<T>({
                   // 侧栏的 <1024 区间）表头不折成一字一行，溢出交给外层
                   // overflow-auto 容器横滚（#814）；宽屏保持可折行——无条件
                   // nowrap 会让表比宽屏容器还宽（tiers 在 1280 溢出 55px）。
-                  // 首列再加 left-0 横向固定（#1623）：z-20 压住其他 sticky 表头
-                  // （z-10）和横滚过来的首列数据格（z-[1]），角落重叠时表头在上。
-                  className={`sticky top-0 bg-muted px-3 py-2 text-left font-semibold max-lg:whitespace-nowrap ${index === 0 ? "left-0 z-20" : "z-10"} ${CELL_ALIGN_CLASS[column.align ?? "left"]}`}
+                  // 首列横向固定靠 left-0（#1623）；打开 stickyLastColumn 时
+                  // 末列同样固定在右（#3669），z 序见 thSideClass。
+                  className={`sticky top-0 bg-muted px-3 py-2 text-left font-semibold max-lg:whitespace-nowrap ${thSideClass(
+                    index === 0,
+                    index === columns.length - 1 && stickyLastColumn === true,
+                  )} ${CELL_ALIGN_CLASS[column.align ?? "left"]}`}
                 >
                   {column.header}
                 </th>
@@ -146,12 +185,26 @@ export function DataTable<T>({
                   {columns.map((column, index) => (
                     <td
                       key={column.key}
-                      // 首列随横滚固定（#1623）：bg-background 与外壳 main、Drawer
-                      // 一致，宽屏下看不出差别，滚动时盖住后面的列；不透明底会盖住
-                      // 行的 hover 色，所以再用 group-hover:bg-muted 跟着行变色。
-                      className={`px-3 py-2 ${index === 0 ? "sticky left-0 z-[1] bg-background group-hover:bg-muted" : ""} ${CELL_ALIGN_CLASS[column.align ?? "left"]}`}
+                      // 边列随横滚固定：首列 left-0（#1623），末列 right-0
+                      // （#3669，写法同首列），底色与 hover 跟色见 tdSideClass。
+                      className={`px-3 py-2 ${tdSideClass(
+                        index === 0,
+                        index === columns.length - 1 && stickyLastColumn === true,
+                      )} ${CELL_ALIGN_CLASS[column.align ?? "left"]}`}
                     >
-                      {column.render(row)}
+                      {column.truncate ? (
+                        // 长文本列（#3645）：单行截断，完整文本悬停看（title
+                        // 在截断层上，整格都能悬出提示）。上限类见
+                        // maxWidthClass 注释。
+                        <span
+                          className={`block ${column.maxWidthClass ?? "max-w-[240px]"} truncate`}
+                          title={column.title?.(row)}
+                        >
+                          {column.render(row)}
+                        </span>
+                      ) : (
+                        column.render(row)
+                      )}
                     </td>
                   ))}
                 </tr>
