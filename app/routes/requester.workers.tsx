@@ -38,6 +38,7 @@ import type { Route } from "./+types/requester.workers";
 
 import { commandsFor } from "../auth/commands";
 import { requireRole } from "../auth/session.server";
+import { currentAssignmentForJob } from "../core/marketplace";
 import { getServerMarketplace } from "../core/marketplace.server";
 import type { RequesterMarkKind } from "../core/ports/open-phase";
 import { getServerRepository } from "../db/repository.server";
@@ -143,9 +144,7 @@ export async function action({ request }: Route.ActionArgs) {
   ) {
     throw data(null, { status: 404 });
   }
-  const assignment = access.assignments.find(
-    (a) => a.jobId === jobId && a.abandonedAt === undefined,
-  );
+  const assignment = currentAssignmentForJob(access.assignments, jobId);
   if (assignment === undefined) {
     return data({ conflict: true }, { status: 409 });
   }
