@@ -27357,9 +27357,8 @@ test.describe.serial("主链路", () => {
     // payout。先点取消：弹窗关闭、不建批次。
     await expect(dialog.getByText("Workers to pay: 1")).toBeVisible();
     await expect(dialog.getByText("Payable: NZ$120.00")).toBeVisible();
-    await expect(
-      dialog.getByText("Recovery deducted: -NZ$0.00"),
-    ).toHaveCount(0);
+    // 按标签前缀否定：不论金额怎么格式化，扣回行都不该出现。
+    await expect(dialog.getByText(/^Recovery deducted/)).toHaveCount(0);
     await expect(dialog.getByText("Actual payout: NZ$120.00")).toBeVisible();
     await dialog.getByRole("button", { name: "Cancel" }).click();
     await expect(dialog).toBeHidden();
