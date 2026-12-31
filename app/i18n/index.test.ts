@@ -358,6 +358,28 @@ describe("i18n 字典", () => {
     }
   });
 
+  // #3724（#3658 的决定）：Category 编辑页支付手续费 off 的单选项叫法与
+  // 只读项统一为「Not charged (covered by the platform)」；服务费 off 的
+  // 短叫法与修改记录两个键都不动——修改记录靠这三个键按费用项区分长短
+  // 叫法，改错任何一个都会红。
+  it("Category 编辑页 feeMode / paymentFeeMode / feeHistory 的 off 文案（#3724）", () => {
+    const expected: [MessageKey, string][] = [
+      ["operator.categoryEdit.paymentFeeMode.off", "Not charged (covered by the platform)"],
+      ["operator.categoryEdit.feeMode.off", "Not charged"],
+      ["operator.categoryEdit.feeHistory.value.off", "Not charged (covered by the platform)"],
+    ];
+    for (const [key, value] of expected) {
+      expect(t("en", key), key).toBe(value);
+    }
+    expect(t("zh-CN", "operator.categoryEdit.paymentFeeMode.off")).toBe(
+      "不收（平台承担）",
+    );
+    expect(t("zh-CN", "operator.categoryEdit.feeMode.off")).toBe("不收");
+    expect(t("zh-CN", "operator.categoryEdit.feeHistory.value.off")).toBe(
+      "不收（平台承担）",
+    );
+  });
+
   // #1178：Worker 设置页短信说明补一句——打回返工通知也会发短信，但在免打扰
   // 时段内或每日上限为 0 时不发（中英文对齐，zh-CN 遵守 #1115 译名表）。
   it("worker.me.sms.description 在 en / zh-CN 下说明打回通知受免打扰与上限为 0 约束（#1178）", () => {

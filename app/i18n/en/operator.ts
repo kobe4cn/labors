@@ -70,9 +70,12 @@ export default {
   "operator.categoryEdit.field.paymentFeeFixed": "Payment Fee (fixed)",
   "operator.categoryEdit.paymentFeeMode.global": "Follow global rate",
   "operator.categoryEdit.paymentFeeMode.custom": "Custom",
-  // 与费率页 paymentFee off 的措辞一致（不收，平台承担）。
+  // #3724（#3658 的决定）：与本页只读项 paymentFeeReadonly.off 的措辞统一
+  // （不收，平台承担）——单选项不再叫「Don't charge …」。费率页
+  // operator-fee-rates 的「Don't charge Service/Payment Fee …」是另一处
+  // 界面，不在这次统一范围。
   "operator.categoryEdit.paymentFeeMode.off":
-    "Don't charge (covered by the platform)",
+    "Not charged (covered by the platform)",
   "operator.categoryEdit.paymentFeeMode.globalRatePrefix": "Current global rate: ",
   "operator.categoryEdit.paymentFeeReadonly.followsGlobal": "Follows global: ",
   "operator.categoryEdit.paymentFeeReadonly.custom": "Custom: ",

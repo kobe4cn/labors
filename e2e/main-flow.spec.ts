@@ -13417,7 +13417,7 @@ test.describe.serial("主链路", () => {
         'input[name="paymentFeeMode"][value="custom"]',
       );
       const paymentFeeOff = finance.getByRole("radio", {
-        name: "Don't charge (covered by the platform)",
+        name: "Not charged (covered by the platform)",
       });
       await expect(paymentFeeGlobal).toBeChecked();
       await expect(
