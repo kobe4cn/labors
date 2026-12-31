@@ -1534,6 +1534,54 @@ describe("refundDispatchRule 封顶到 PaymentIntent 可退余额（决定 1B，
     ).toEqual([]);
   });
 
+  it("作废后 :v1 重派落库前崩溃、下一轮重试（REF-039）：两轮都用同一把 :v1 键，网关只多出一笔新退款，不重复退款", async () => {
+    const { clock, repo, payments, marketplace } = await setup();
+    vi.spyOn(console, "error").mockImplementation(() => {});
+    const refundCalls = vi.spyOn(payments, "refund");
+    const { job, intentId } = await publishPaid(marketplace, payments, "r1");
+    const entry = await appendRefundEntry(repo, job.id, "r1", 4_000);
+    clock.advance(3_600_000);
+    const issuedAt = clock.now();
+    await marketplace.advanceToNow();
+    const failedReference = (await repo.listGatewayRefunds())[0]!.reference;
+    payments.failRefund(failedReference);
+    await repo.recordGatewayRefundEvent({
+      refundId: failedReference,
+      paymentIntentId: intentId,
+      amount: 4_000,
+      origin: "platform",
+      status: "failed",
+      at: clock.now(),
+    });
+    clock.set(new Date(issuedAt.getTime() + 24 * 3_600_000));
+    await marketplace.voidGatewayRefund({
+      jobId: job.id,
+      ledgerEntryId: entry.id,
+      refundId: failedReference,
+      reason: "Refund failed on Stripe",
+      operatorId: "op-finance",
+    });
+
+    // 网关已退、落库失败（模拟进程在 Stripe 调用后、写库前崩溃），下一轮重试
+    vi.spyOn(repo, "recordGatewayRefund").mockRejectedValueOnce(
+      new Error("crash"),
+    );
+    clock.advance(3_600_000);
+    await marketplace.advanceToNow().catch(() => {});
+    clock.advance(3_600_000);
+    await marketplace.advanceToNow();
+
+    const keys = refundCalls.mock.calls
+      .slice(1)
+      .map(([input]) => input.idempotencyKey);
+    expect(keys.length).toBeGreaterThanOrEqual(2);
+    expect(new Set(keys)).toEqual(new Set([`${entry.id}:v1`]));
+    expect(payments.refunds).toHaveLength(2);
+    const records = await repo.listGatewayRefunds();
+    expect(records).toHaveLength(1);
+    expect(records[0]!.reference).toBe(payments.refunds[1]!.reference);
+  });
+
   it("作废后网关异常回放已作废的旧退款号（#2375）：原路径不写 gateway_refunds、打一条 refund-replayed-voided 告警、分录留在待派发；下一轮重发落新行、告警不再增加", async () => {
     const { clock, repo, payments, marketplace } = await setup();
     const error = vi.spyOn(console, "error").mockImplementation(() => {});
