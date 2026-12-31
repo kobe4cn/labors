@@ -251,8 +251,8 @@ const zhCN: Record<keyof typeof enOperator, string> = {
   "operator.payouts.confirm.payPrefix": "实付总额：",
   "operator.payouts.confirm.buttonPrefix": "确认打款 ",
   // 确认弹窗的工人明细表（#3329，POUT-037）：每人显示名、笔数（本批将
-  // 覆盖的 PAYABLE 入账条数）、实付金额；底部合计与上面的汇总、确认按钮
-  // 一致。
+  // 覆盖的收入分录数，POUT-006：转账失败冲回与 Recovery 冲回不计）、
+  // 实付金额；底部合计与上面的汇总、确认按钮一致。
   "operator.payouts.confirm.column.worker": "工人",
   "operator.payouts.confirm.column.entries": "笔数",
   "operator.payouts.confirm.column.amount": "实付金额",

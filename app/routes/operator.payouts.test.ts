@@ -506,7 +506,7 @@ describe("/operator/payouts loader：统计卡与历史表格", () => {
     expect(after.missingBankAccount).toEqual([]);
   });
 
-  it("确认弹窗的明细 previewLines：每人笔数与随后 action 写出的批次行 payableEntryIds 同口径，金额合计等于实付总额（#3329）", async () => {
+  it("确认弹窗的明细 previewLines：每人笔数只计收入分录（无冲回时与建批行 payableEntryIds 数一致），金额合计等于实付总额（#3329，POUT-006）", async () => {
     const { operatorPayouts, getServerMarketplace } = await loadRoutes();
     const cookie = await createOperator(
       "operator-1",
@@ -550,7 +550,8 @@ describe("/operator/payouts loader：统计卡与历史表格", () => {
       ),
     );
 
-    // 同口径落在批次行上：弹窗的笔数 = 建批行 payableEntryIds 的长度
+    // 无冲回场景里笔数仍与建批行 payableEntryIds 的长度一致（POUT-006 后
+    // 只有冲回场景分口径，见下一条用例）。
     const lines = await state.repo!.listPayoutLines();
     expect(
       lines.map((line) => [line.workerId, line.amount, line.payableEntryIds.length]),
@@ -558,6 +559,60 @@ describe("/operator/payouts loader：统计卡与历史表格", () => {
       ["w1", 12_550, 2],
       ["w2", 5_500, 1],
     ]);
+  });
+
+  it("上一批转账失败后重新预览：笔数只计收入分录为 1，金额不变，建批行 payableEntryIds 仍含原收入和冲回分录（POUT-006）", async () => {
+    const { operatorPayouts, getServerMarketplace } = await loadRoutes();
+    const cookie = await createOperator("operator-1", "+64210000004", "finance");
+    await acceptedJob(getServerMarketplace(), "w1", 12_000);
+    await bankedWorker("w1", "+64210000012");
+
+    // 首批把 120 打出去，再登记转账失败：钱退回 PAYABLE，多一条冲回
+    // 分录（from PAYOUT_PENDING:w1，memo "Payout failed"）。
+    const first = await getServerMarketplace().runPayout("operator-1");
+    const firstLine = (await state.repo!.listPayoutLines()).find(
+      (line) => line.payoutId === first.id,
+    )!;
+    expect(firstLine).toMatchObject({
+      workerId: "w1",
+      amount: 12_000,
+      status: "pending",
+    });
+    await getServerMarketplace().recordPayoutLineResult("operator-1", first.id, {
+      lineId: firstLine.id,
+      outcome: "failed",
+      reason: "Account closed",
+    });
+
+    // 失败后重新预览：未覆盖的 PAYABLE 条目是原收入 + 冲回共 2 条，但
+    // 笔数只计收入分录 → 1；金额不受冲回影响，仍是 120。
+    const after = await operatorPayouts.loader(
+      payoutsLoaderArgs({ Cookie: cookie }),
+    );
+    expect(after.previewLines).toEqual([
+      { workerId: "w1", workerName: "w1", entryCount: 1, amount: 12_000 },
+    ]);
+
+    // 建批口径不变（POUT-006 只改笔数）：再建一批，payableEntryIds 仍按
+    // uncoveredPayableEntryIds，含原收入与冲回分录（种子里没有失败批次，
+    // 这里用真 runPayout + 逐行登记造出来）。
+    await operatorPayouts.action(
+      actionArgs(
+        { Cookie: cookie },
+        { body: payoutIntentBody(await previewFingerprintOf(getServerMarketplace)) },
+      ),
+    );
+    const secondLine = (await state.repo!.listPayoutLines()).find(
+      (line) => line.payoutId !== first.id,
+    )!;
+    expect(secondLine).toMatchObject({ workerId: "w1", amount: 12_000 });
+    const reversed = (await state.repo!.listLedgerEntries()).find(
+      (entry) => entry.memo === "Payout failed",
+    )!;
+    expect(secondLine.payableEntryIds).toEqual(
+      expect.arrayContaining([firstLine.payableEntryIds[0]!, reversed.id]),
+    );
+    expect(secondLine.payableEntryIds).toHaveLength(2);
   });
 
   it("zh-CN：上次打款占位随语言（仍为「—」）", async () => {

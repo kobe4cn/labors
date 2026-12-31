@@ -2,7 +2,9 @@
 // 财务在批次明细页把含本票 Worker 的一行登记为「转账失败」（填原因），
 // 该 Worker 点顶栏铃铛进通知页，列表恰好多一条含 NZ$ 金额的完整文案条目，
 // 点击落到「我的」页的银行账户区块（#bank-account）；切换 en 后文案也
-// 完整；最后在 iPhone 15 / Pixel 8 下各截一张 Worker 通知列表。
+// 完整；失败后重新预览，确认框该 Worker 笔数只计收入分录（1，POUT-006，
+// #3659）并留 1440×900 打款确认框截图；最后在 iPhone 15 / Pixel 8 下
+// 各截一张 Worker 通知列表。
 // 造数（发布、抢单、验收）走 flow.ts 夹具——测试进程接的是 FakeNotifier，
 // 不产生通知；财务的登记走界面，服务端接真实的 PG 通知（#2900）。
 // helper 从 payout-transferred-notifications / payout-walkthrough 抄过来
@@ -311,6 +313,46 @@ test("财务逐行登记转账失败 → Worker 通知恰好多一条、点击�
   await expect(
     worker.getByRole("link", { name: /^Notifications$/ }),
   ).toHaveCount(1);
+});
+
+test("转账失败后重新预览：确认框该 Worker 笔数只计收入分录为 1，1440×900 截图（POUT-006，#3659）", async ({
+  browser,
+}) => {
+  // 1440×900 是票面指定的截图尺寸：沿用 Operator 已登录的 storageState
+  // 新开 context，不重新登录（避开发码限频）。
+  const storageState = await operator.context().storageState();
+  const context = await browser.newContext({
+    viewport: { width: 1440, height: 900 },
+    storageState,
+  });
+  const page = await context.newPage();
+  try {
+    // storageState 带着会话 cookie：先加载角色首页，导航才渲染出来。
+    await page.goto("/");
+    await openOperatorPayouts(page);
+    const runButton = page.getByRole("button", { name: "Run payout" });
+    await expect(runButton).toBeEnabled();
+    await runButton.click();
+    const dialog = page.getByRole("dialog");
+    await expect(dialog).toBeVisible();
+    // 失败后该 Worker 未覆盖的 PAYABLE 条目是原收入 + 冲回共 2 条，但
+    // 笔数只计收入分录 → 1；金额不受冲回影响。共库里可能有本票之外的
+    // 残留行，行按 Worker id（弹窗显示名回落 id）定位。
+    const row = dialog.getByRole("row").filter({ hasText: ACCOUNTS.worker.id });
+    await expect(row).toHaveCount(1);
+    await expect(row.getByRole("cell").nth(1)).toHaveText("1");
+    await expect(row.getByRole("cell").nth(2)).toHaveText("NZ$120.00");
+    const file = "test-results/payout-3659-confirm-dialog-1440x900.png";
+    await fullPageScreenshot(page, file);
+    const size = await pngSize(file);
+    expect(size.width).toBe(1440);
+    expect(size.height).toBeGreaterThanOrEqual(900);
+    // 只看预览不真打款：取消关掉弹窗。
+    await dialog.getByRole("button", { name: "Cancel", exact: true }).click();
+    await expect(dialog).toBeHidden();
+  } finally {
+    await context.close();
+  }
 });
 
 test("切换 zh-CN 后含金额的文案完整，切回 en 后文案也完整", async () => {

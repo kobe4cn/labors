@@ -12,6 +12,7 @@ import type { LedgerEntry } from "../ledger";
 import {
   draftPayoutBatch,
   splitPayoutPlan,
+  payableIncomeEntryCounts,
   uncoveredPayableEntryIds,
   type PayoutPreviewLine,
 } from "../payout-batch";
@@ -336,8 +337,11 @@ export function createPayoutCommands(ctx: MarketplaceContext): PayoutCommands {
       // 的 Worker、金额就是随后建批的（锁内重算，见接口注释）。
       // 银行账户读普通列表、不走解密入口：预览只需知道有没有账户，不读
       // 账号、不依赖密钥，按最小权限不解密（ADR 0015）。
-      // 每人「笔数」（#3329）与建批行共用 uncoveredPayableEntryIds：多读
-      // 一次已有的批次行（与账本、账户并行的固定三次查询），不逐人查。
+      // 每人「笔数」（#3329）用 payableIncomeEntryCounts：只计收入分录，
+      // 转账失败 / Recovery 冲回不计（POUT-006，否则失败一次笔数虚加）；
+      // 建批行的 payableEntryIds 仍由 draftPayoutBatch 用
+      // uncoveredPayableEntryIds（冲回要重新覆盖），笔数与它不再同口径。
+      // 多读一次已有的批次行（与账本、账户并行的固定三次查询），不逐人查。
       // 账本这条是整表读：打款预览与建批共用 planPayout（ADR 0015）。
       const [ledgerEntries, accounts, existingLines] = await Promise.all([
         repo.listLedgerEntries(),
@@ -345,14 +349,14 @@ export function createPayoutCommands(ctx: MarketplaceContext): PayoutCommands {
         repo.listPayoutLines(),
       ]);
       const split = splitPayoutPlan(planPayout(ledgerEntries), accounts);
-      const entryIds = uncoveredPayableEntryIds(
+      const entryCounts = payableIncomeEntryCounts(
         split.lines.map((line) => line.workerId),
         ledgerEntries,
         existingLines,
       );
       const lines: PayoutPreviewLine[] = split.lines.map((line) => ({
         ...line,
-        entryCount: entryIds.get(line.workerId)?.length ?? 0,
+        entryCount: entryCounts.get(line.workerId) ?? 0,
       }));
       // 指纹（#3531）：与 executePayout 同一个函数、同一份数据，确认弹窗
       // 提交时带回，runPayout 在锁内重算比对。
