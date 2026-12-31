@@ -93,15 +93,20 @@ async function expectReassignEvents(page: Page): Promise<void> {
     .locator("..");
   await expect(card).toHaveCount(1);
   const rows = card.getByRole("table").locator("tbody tr");
-  const rowCount = await rows.count();
-  const labels: string[] = [];
-  for (let index = 0; index < rowCount; index += 1) {
-    labels.push((await rows.nth(index).locator("td").first().innerText()) ?? "");
-  }
-  expect(labels.filter((text) => text === "Repair reassigned")).toHaveLength(1);
-  expect(
-    labels.filter((text) => text === "Reassigned repair submitted"),
-  ).toHaveLength(1);
+  const reassignedRows = rows.filter({
+    has: page.getByRole("cell", { name: "Repair reassigned", exact: true }),
+  });
+  const submittedRows = rows.filter({
+    has: page.getByRole("cell", {
+      name: "Reassigned repair submitted",
+      exact: true,
+    }),
+  });
+  // 计数用自动重试的 toHaveCount（编码规范：不一次性读取）。
+  await expect(reassignedRows).toHaveCount(1);
+  await expect(submittedRows).toHaveCount(1);
+  // 两者计数都稳定之后再比先后：提交行排在另派行之后。
+  const labels = await rows.locator("td:first-child").allInnerTexts();
   expect(labels.indexOf("Reassigned repair submitted")).toBeGreaterThan(
     labels.indexOf("Repair reassigned"),
   );

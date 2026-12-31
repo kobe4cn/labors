@@ -61,11 +61,14 @@ export async function expectEveryTableLastColumnInViewport(
   minTables = 1,
 ): Promise<void> {
   const tables = page.getByRole("main").getByRole("table");
+  // 计数类断言用 expect.poll（编码规范）：表可能还在渲染，一次性读取
+  // 读到 0 时 minTables=0 会直接空过。轮询到达下限后再读一次实际张数逐张查。
+  await expect
+    .poll(() => tables.count(), {
+      message: `页面里应有至少 ${minTables} 张表`,
+    })
+    .toBeGreaterThanOrEqual(minTables);
   const tableCount = await tables.count();
-  expect(
-    tableCount,
-    `页面里应有至少 ${minTables} 张表`,
-  ).toBeGreaterThanOrEqual(minTables);
   for (let index = 0; index < tableCount; index += 1) {
     const lastTh = tables.nth(index).getByRole("columnheader").last();
     await expect(lastTh).toBeVisible();
