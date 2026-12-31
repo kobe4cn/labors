@@ -243,12 +243,11 @@ export default function OperatorCategoriesPage() {
       key: "evidenceType",
       header: t(lang, "operator.categories.column.evidenceType"),
       // 短标签 + title 完整标签（#3383）：「Pickup + delivery photos」
-      // 这类完整标签在 1440 宽下折行。
-      render: (row) => (
-        <span className="whitespace-nowrap" title={row.evidenceType}>
-          {row.evidenceShort}
-        </span>
-      ),
+      // 这类完整标签在 1440 宽下折行；截断由 DataTable 的 truncate 选项
+      // 统一做（#3645），1440 下不再把表撑宽。
+      truncate: true,
+      title: (row) => row.evidenceType,
+      render: (row) => row.evidenceShort,
     },
     {
       key: "priceGuide",
@@ -327,6 +326,9 @@ export default function OperatorCategoriesPage() {
         rows={rows}
         getRowKey={(row) => row.id}
         empty={t(lang, "operator.categories.empty")}
+        // 末列 Edit 固定在右（#3645 LAY-022）：内容超宽表格内部横滚时，
+        // 编辑入口始终可见。
+        stickyLastColumn
       />
     </div>
   );

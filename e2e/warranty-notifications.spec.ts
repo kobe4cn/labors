@@ -86,6 +86,8 @@ const EN = {
     `The Worker refused the warranty claim for job "${title}"; an Operator will decide.`,
   repairSubmitted: (title: string) =>
     `The repair for job "${title}" has been submitted. Please review it.`,
+  reassigned: (title: string) =>
+    `The platform has arranged another worker to carry out the warranty repair for "${title}".`,
   closed: (title: string) =>
     `The repair for job "${title}" is confirmed done and the warranty claim is closed.`,
   recoveryRecorded: (title: string) =>
@@ -94,6 +96,7 @@ const EN = {
 /** #2851 定下的通知文案（zh-CN）。 */
 const ZH = {
   raised: (title: string) => `工单「${title}」有一张返修申请待你处理。`,
+  reassigned: (title: string) => `平台已为工单「${title}」安排其他工人返修。`,
 } as const;
 
 /** 列表页里标题为 title 的分组（<section> 里一个 h2）。 */
@@ -397,10 +400,11 @@ test.describe.serial("Warranty Claim 通知", () => {
     );
   });
 
-  test("流程二：拒绝、Operator 另派、另派 Worker 提交、确认——Requester 收「已拒绝」「返修已提交」两条，确认后只有另派 Worker 收「确认关闭」并跳到返修单页，原 Worker 不收「确认关闭」、只收一条 Recovery 通知（#3516）", async () => {
+  test("流程二：拒绝、Operator 另派、另派 Worker 提交、确认——Requester 收「已拒绝」「另派返修」「返修已提交」三条，确认后只有另派 Worker 收「确认关闭」并跳到返修单页，原 Worker 不收「确认关闭」、只收一条 Recovery 通知（#3516、#3664）", async () => {
     const { job, assignmentId } = await acceptedJob(TITLE.flow2);
 
-    // workerB 的基线：整场收到的第一条是最后的「确认关闭」（另派不发通知）。
+    // workerB 的基线：整场收到的第一条是最后的「确认关闭」（另派通知只发
+    // 发单方，另派 Worker 不收）。
     await recordBaseline(workerB, WORKER_NOTIFICATIONS);
 
     // 发起：Requester 从「My jobs」进 Job 详情发起。
@@ -429,13 +433,40 @@ test.describe.serial("Warranty Claim 通知", () => {
       `/requester/jobs/${job.id}`,
     );
 
-    // Operator 另派给 workerB（不发通知）。
+    // Operator 另派给 workerB（另派通知只发发单方，workerB 不收）。
     await openOperatorClaim(operator, job, claimId);
     await expect(cardOf(operator, "Reassign repair")).toHaveCount(1);
     await operator.getByLabel("Worker id", { exact: true }).fill(ACCOUNTS.workerB.id);
     await operator.getByLabel("Repair fee (NZD)", { exact: true }).fill("50");
     await operator.getByRole("button", { name: "Reassign", exact: true }).click();
     await expect(cardOf(operator, "Reassigned repair")).toHaveCount(1);
+    // 发单方：+1「另派返修」那条，点击进 Job 详情（验收标准 2）。
+    await expectNotice(
+      requester,
+      REQUESTER_NOTIFICATIONS,
+      EN.reassigned(job.title),
+      `/requester/jobs/${job.id}`,
+    );
+
+    // zh-CN：同一条另派通知按元素断言完整中文文案（expectNotice 刚点过，
+    // 条目还在列表里，最新一条就是它）。
+    await switchLang(requester, "zh-CN", REQUESTER_NOTIFICATIONS);
+    await expect(
+      requester
+        .getByRole("listitem")
+        .first()
+        .getByRole("button", { name: ZH.reassigned(job.title) }),
+    ).toHaveCount(1);
+    // 列表里不出现退款字样（ADR 0004：这条不带金额）：先断言列表存在且
+    // 目标条目存在（上面已断言），再对整个列表断言不含。
+    const zhList = requester.getByRole("list");
+    await expect(zhList).toHaveCount(1);
+    await expect(zhList.getByText(/退款|refund/i)).toHaveCount(0);
+    await switchLang(requester, "en", REQUESTER_NOTIFICATIONS);
+    // en 列表同样不含 refund（Recovery 文案只在原 Worker 的列表里）。
+    const enList = requester.getByRole("list");
+    await expect(enList).toHaveCount(1);
+    await expect(enList.getByText(/退款|refund/i)).toHaveCount(0);
 
     // 另派 Worker：从「Assignments」的 Repairs 分组进返修单提交。
     await openWorkerRepair(workerB, claimId);

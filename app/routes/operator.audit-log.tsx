@@ -40,6 +40,15 @@ import { clampPage, Pager } from "../ui/pager";
 /** 每页条数（#3177）：与运营 Job 列表（STR-015）一致。 */
 const AUDIT_LOG_PAGE_SIZE = 50;
 
+/** 长文本列的截断上限（#3645 AUD-008 / #3669）：本表 7 列，1440 宽的内容
+    区（~1150px）扣掉时间列（日期串 ~176px，格式固定）与各格内边距后，
+    每个文本列只能分到 ~128px。截断层默认的 240px 是给列少的表用的——
+    实测 1440 下 Scope / Reason 都按 240 算就把表撑出视口 59px（首轮
+    e2e 里库里有长组织名主体的记录时超 174px），所以六个文本列统一压到
+    128px：最坏数据（长组织名 / 长显示名做主体、长理由）也不会把表撑出
+    视口，完整文本都在各自的 title 上悬停可看。 */
+const TRUNCATE_CLASS = "max-w-[128px]";
+
 /** loader 下发给组件的行：展示串全部在服务端拼好。 */
 type Row = {
   id: string;
@@ -54,8 +63,6 @@ type Row = {
   /** 对象 id；对象为空为 null。完整 id 只进单元格 title，不上屏。 */
   objectId: string | null;
   objectLabel: string;
-  /** 范围 Organization id；平台范围为 null。 */
-  scopeId: string | null;
   scopeLabel: string;
   reasonLabel: string;
 };
@@ -279,7 +286,6 @@ async function auditRows(
       record.object === null
         ? t(lang, "operator.auditLog.none")
         : `${record.object.type} ${shortId(record.object.id)}`,
-    scopeId: record.scopeOrganizationId,
     scopeLabel:
       record.scopeOrganizationId === null
         ? t(lang, "operator.auditLog.scope.platform")
@@ -382,16 +388,21 @@ export default function OperatorAuditLogPage() {
         </span>
       ),
       // 名字链到「只看这个操作人」：带上该行 id、保留其他已生效筛选、
-      // 回到第 1 页；系统写入没有 id，纯文本不可点。title 放完整 id
-      //（#3306：缩短 id 悬停可看全量），系统写入没有。
+      // 回到第 1 页；系统写入没有 id，纯文本不可点。链接的 title 放完整
+      // id（#3306：缩短 id 悬停可看全量），系统写入没有。显示名单行截断
+      //（#3669，上限见 TRUNCATE_CLASS），完整显示名在截断层的 title 上；
+      // 单行由截断层保证（truncate 含 nowrap），单元格不再自带 nowrap。
+      truncate: true,
+      maxWidthClass: TRUNCATE_CLASS,
+      title: (row) => row.actorLabel,
       render: (row) =>
         row.actorUserId === null ? (
-          <span className="whitespace-nowrap">{row.actorLabel}</span>
+          row.actorLabel
         ) : (
           <Link
             to={auditLogHref(active, 1, { actor: row.actorUserId })}
             title={row.actorUserId}
-            className="whitespace-nowrap text-primary hover:underline"
+            className="text-primary hover:underline"
           >
             {row.actorLabel}
           </Link>
@@ -399,26 +410,28 @@ export default function OperatorAuditLogPage() {
     },
     {
       key: "action",
-      // 「动作」列单行（#3383）：过长截断，title 显示完整文案（写法同
-      // 范围列：内层 span nowrap + title 全文）。
+      // 「动作」列单行（#3383）：过长截断，title 显示完整文案；截断由
+      // DataTable 的 truncate 选项统一做（#3645），上限见 TRUNCATE_CLASS
+      //（#3669：7 列表装不下默认的 240px）。
       header: (
         <span className="whitespace-nowrap">
           {t(lang, "operator.auditLog.column.action")}
         </span>
       ),
-      render: (row) => (
-        <span
-          className="block max-w-[240px] truncate whitespace-nowrap"
-          title={row.actionLabel}
-        >
-          {row.actionLabel}
-        </span>
-      ),
+      truncate: true,
+      maxWidthClass: TRUNCATE_CLASS,
+      title: (row) => row.actionLabel,
+      render: (row) => row.actionLabel,
     },
     {
       key: "subject",
       header: t(lang, "operator.auditLog.column.subject"),
-      // 同操作人：名字链到「只看这个数据主体」；主体为空纯文本。
+      // 同操作人：名字链到「只看这个数据主体」；主体为空纯文本。单行
+      // 截断（#3669）：主体可以是长组织名（用户内容，长度无上界），不
+      // 截住最坏数据就把表撑出视口；链接 title 仍是完整 id（#3306）。
+      truncate: true,
+      maxWidthClass: TRUNCATE_CLASS,
+      title: (row) => row.subjectLabel,
       render: (row) =>
         row.subjectId === null ? (
           row.subjectLabel
@@ -426,7 +439,7 @@ export default function OperatorAuditLogPage() {
           <Link
             to={auditLogHref(active, 1, { subject: row.subjectId })}
             title={row.subjectId}
-            className="whitespace-nowrap text-primary hover:underline"
+            className="text-primary hover:underline"
           >
             {row.subjectLabel}
           </Link>
@@ -435,35 +448,42 @@ export default function OperatorAuditLogPage() {
     {
       key: "object",
       header: t(lang, "operator.auditLog.column.object"),
+      // 单行截断（#3669）：type 前缀（organization 最长）+ 缩短 id，最坏
+      // ~200px；完整对象 id 仍在 span 自己的 title 上（#3306），截断层
+      // 不另加 title。
+      truncate: true,
+      maxWidthClass: TRUNCATE_CLASS,
       render: (row) => (
-        <span
-          className="whitespace-nowrap tabular-nums"
-          title={row.objectId ?? undefined}
-        >
+        <span className="tabular-nums" title={row.objectId ?? undefined}>
           {row.objectLabel}
         </span>
       ),
     },
     {
       key: "scope",
-      // 「范围」列窄（#3234 审核截图）：表头与单元格都不折行。
+      // 「范围」列窄（#3234 审核截图）：表头不折行。
       header: (
         <span className="whitespace-nowrap">
           {t(lang, "operator.auditLog.column.scope")}
         </span>
       ),
-      render: (row) => (
-        <span
-          className="whitespace-nowrap"
-          title={row.scopeId ?? undefined}
-        >
-          {row.scopeLabel}
-        </span>
-      ),
+      // 长文本截断（#3645 AUD-008）：1440 下 Scope / Reason 不把表撑出
+      // 横向滚动；完整文本放 title 悬停看。scopeId 不再放 title（原来
+      // 悬停看完整组织 id，#3306），组织 id 仍可从操作人 / 主体筛选链
+      // 的 URL 与 title 里看到。上限见 TRUNCATE_CLASS（#3669）。
+      truncate: true,
+      maxWidthClass: TRUNCATE_CLASS,
+      title: (row) => row.scopeLabel,
+      render: (row) => row.scopeLabel,
     },
     {
       key: "reason",
       header: t(lang, "operator.auditLog.column.reason"),
+      // 同范围列：理由是自由文本（最长 500 字），128px 截断 + title 全文
+      //（#3669）。
+      truncate: true,
+      maxWidthClass: TRUNCATE_CLASS,
+      title: (row) => row.reasonLabel,
       render: (row) => row.reasonLabel,
     },
   ];
