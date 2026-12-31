@@ -104,6 +104,7 @@ async function jobTotals(jobId: string): Promise<{
   refunded: number;
   refundShortfall: number;
   refundProcessing: number;
+  refundDispatched: number;
   refundFailed: number;
   paidToWorker: number;
   serviceFee: number;
@@ -119,6 +120,7 @@ async function jobTotals(jobId: string): Promise<{
   let refunded = 0;
   let refundShortfall = 0;
   let refundProcessing = 0;
+  let refundDispatched = 0;
   let refundFailed = 0;
   let paidToWorker = 0;
   let serviceFee = 0;
@@ -207,9 +209,27 @@ async function jobTotals(jobId: string): Promise<{
         refundFailed += rawFailedCents;
       }
       processingCents -= rawFailedCents;
+      // 已派发等待 Stripe（REF-050）：pending / requires_action 的原路径
+      // 退款与分笔金额，封顶到处理中余额（挪走失败之后）；待派发只计
+      // 未派发余额，两行之和 = 处理中余额。
+      const dispatchedRaw =
+        (refund !== undefined &&
+        (refund.gatewayStatus === "pending" ||
+          refund.gatewayStatus === "requires_action")
+          ? refund.amount
+          : 0) +
+        entryParts
+          .filter(
+            (p) =>
+              p.gatewayStatus === "pending" ||
+              p.gatewayStatus === "requires_action",
+          )
+          .reduce((sum, p) => sum + p.amount, 0);
+      const dispatchedCents = Math.min(dispatchedRaw, processingCents);
       refunded += settledCents;
       refundShortfall += shortfallCents;
-      refundProcessing += processingCents;
+      refundDispatched += dispatchedCents;
+      refundProcessing += processingCents - dispatchedCents;
       // 服务费 / 手续费净额（#3427）：按分录全额扣，不看网关进度。
       if (entry.from === "FEE") {
         serviceFee -= entry.amount;
@@ -224,6 +244,7 @@ async function jobTotals(jobId: string): Promise<{
     refunded,
     refundShortfall,
     refundProcessing,
+    refundDispatched,
     refundFailed,
     paidToWorker,
     serviceFee,
@@ -433,6 +454,7 @@ test.describe.serial("工单资金流水页（#2822）", () => {
         refunded: 0,
         refundShortfall: 0,
         refundProcessing: 0,
+        refundDispatched: 0,
         refundFailed: 0,
         paidToWorker: 12_000,
         serviceFee: 600,
@@ -1159,7 +1181,7 @@ test.describe.serial("工单资金流水页（#2822）", () => {
   // 关联）。服务费 / 手续费分录不落分笔，可能被别的文件的
   // advanceRefunds() 推进，只断言价格那一行。
   test(
-    "财务与发单方：分笔退款一笔 pending 时，运营流水已退只算 succeeded 分笔、其余待派发，与发单方详情页已退相等（#3498）",
+    "财务与发单方：分笔退款一笔 pending 时，运营流水已退只算 succeeded 分笔、其余已派发等待 Stripe，与发单方详情页已退相等（#3498、REF-050）",
     async ({ browser }) => {
       const page = financePage;
       await page.setViewportSize(DESKTOP);
@@ -1205,8 +1227,9 @@ test.describe.serial("工单资金流水页（#2822）", () => {
       await seedPart(`pi_e2e3498_original_${job.id}`, originalShare, "succeeded");
       await seedPart(`pi_e2e3498_topup_${job.id}`, topUpShare, "pending");
 
-      // 运营流水：价格退款行显示部分已退 + 待派发（StatusCell 的 partial
-      // 分支），已退金额只等于 succeeded 分笔。上一条用例停在中文界面，
+      // 运营流水：价格退款行显示部分已退 + 已派发等待 Stripe（REF-050，
+      // StatusCell 的 partialDispatched 分支），已退金额只等于 succeeded
+      // 分笔，不再是「awaiting dispatch」。上一条用例停在中文界面，
       // 先切回英文。
       await switchLang(page, "en", `/operator/jobs/${job.id}/ledger`);
       await expect(
@@ -1218,7 +1241,7 @@ test.describe.serial("工单资金流水页（#2822）", () => {
         .filter({ hasText: "Secured (escrow) → Requester" });
       await expect(priceRefundRow).toHaveCount(1);
       await expect(priceRefundRow.locator("td").nth(4)).toHaveText(
-        `${nzd(originalShare)} refunded · ${nzd(topUpShare)} awaiting dispatch`,
+        `${nzd(originalShare)} refunded · ${nzd(topUpShare)} dispatched, awaiting Stripe`,
       );
       await fullPageScreenshot(
         page,
@@ -1250,6 +1273,128 @@ test.describe.serial("工单资金流水页（#2822）", () => {
       } finally {
         await requesterContext.close();
       }
+    },
+  );
+
+  // #3699（REF-050 票面 Browser check）：取消单三条退款分录都走原路径
+  // 网关退款且状态 pending（已派发到 Stripe、等确认）。运营流水三行状态
+  // 都是「Dispatched, awaiting Stripe」、不再是「Awaiting dispatch」；
+  // 合计区单列「已派发等待 Stripe」= 三笔 pending 金额之和，「Refund
+  // awaiting dispatch」不出现；zh-CN 同一行「已派发，等待 Stripe」，页面
+  // 不含「待派发」。
+  test(
+    "财务：退款已派发到网关（pending）时，运营流水行显示已派发等待 Stripe、合计单列已派发、无待派发（#3699，REF-050）",
+    async () => {
+      const page = financePage;
+      await page.setViewportSize(DESKTOP);
+
+      const job = await publishE2eJob(
+        "requester-1",
+        "E2E ledger dispatched refund job",
+      );
+      await cancelE2eJob("requester-1", job.id);
+      const refundEntries = (await repo.listLedgerEntries()).filter(
+        (e) => e.jobId === job.id && e.to.startsWith("REQUESTER:"),
+      );
+      expect(refundEntries).toHaveLength(3);
+      const at = new Date();
+      for (const entry of refundEntries) {
+        const paymentIntentId = `pi_e2e3699_${job.id}`;
+        const reference = `re_e2e3699_${entry.id}`;
+        await repo.recordGatewayRefund({
+          ledgerEntryId: entry.id,
+          jobId: job.id,
+          paymentIntentId,
+          amount: entry.amount,
+          reference,
+          createdAt: at,
+        });
+        await repo.recordGatewayRefundEvent({
+          refundId: reference,
+          paymentIntentId,
+          amount: entry.amount,
+          origin: "platform",
+          status: "pending",
+          at,
+        });
+      }
+      const dispatchedTotal = refundEntries.reduce(
+        (sum, e) => sum + e.amount,
+        0,
+      );
+      const totals = await jobTotals(job.id);
+      expect(totals.refundDispatched).toBe(dispatchedTotal);
+      expect(totals.refundProcessing).toBe(0);
+      expect(totals.refunded).toBe(0);
+
+      // en：三条退款行状态格都是已派发等待 Stripe（先断言行存在且数量
+      // 确定，再做否定断言）。
+      await switchLang(page, "en", `/operator/jobs/${job.id}/ledger`);
+      await expect(
+        page.getByRole("heading", { name: "Funds ledger", exact: true }),
+      ).toBeVisible();
+      const refundRows = page
+        .getByRole("table")
+        .locator("tbody tr")
+        .filter({ hasText: "→ Requester" });
+      await expect(refundRows).toHaveCount(3);
+      for (let i = 0; i < 3; i++) {
+        await expect(refundRows.nth(i).locator("td").nth(4)).toHaveText(
+          "Dispatched, awaiting Stripe",
+        );
+      }
+      await expect(page.getByRole("table")).not.toContainText(
+        /awaiting dispatch/i,
+      );
+      const totalsCard = page
+        .locator("main div.rounded-card")
+        .filter({
+          has: page.getByRole("heading", { name: "Totals", exact: true }),
+        });
+      await expect(totalsCard).toBeVisible();
+      expect(
+        await totalsRowCents(totalsCard, "Refund dispatched, awaiting Stripe"),
+      ).toBe(dispatchedTotal);
+      expect(
+        await totalsRowCents(totalsCard, "Refunded to requester"),
+      ).toBe(0);
+      await expect(totalsCard).not.toContainText("Refund awaiting dispatch");
+      await fullPageScreenshot(
+        page,
+        "test-results/operator-ledger-3699-dispatched-desktop-en.png",
+      );
+
+      // zh-CN：同一批行显示「已派发，等待 Stripe」、合计「已派发等待
+      // Stripe」，页面不含「待派发」（断言完切回英文）。
+      await switchLang(page, "zh-CN", `/operator/jobs/${job.id}/ledger`);
+      await expect(
+        page.getByRole("heading", { name: "资金流水", exact: true }),
+      ).toBeVisible();
+      const zhRefundRows = page
+        .getByRole("table")
+        .locator("tbody tr")
+        .filter({ hasText: "→ 发单方" });
+      await expect(zhRefundRows).toHaveCount(3);
+      for (let i = 0; i < 3; i++) {
+        await expect(zhRefundRows.nth(i).locator("td").nth(4)).toHaveText(
+          "已派发，等待 Stripe",
+        );
+      }
+      const zhTotalsCard = page
+        .locator("main div.rounded-card")
+        .filter({
+          has: page.getByRole("heading", { name: "合计", exact: true }),
+        });
+      await expect(zhTotalsCard).toBeVisible();
+      expect(await totalsRowCents(zhTotalsCard, "已派发等待 Stripe")).toBe(
+        dispatchedTotal,
+      );
+      await expect(page.locator("main")).not.toContainText("待派发");
+      await fullPageScreenshot(
+        page,
+        "test-results/operator-ledger-3699-dispatched-desktop-zh.png",
+      );
+      await switchLang(page, "en", `/operator/jobs/${job.id}/ledger`);
     },
   );
 

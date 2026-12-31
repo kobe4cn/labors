@@ -77,8 +77,12 @@ type FeeChangeViewRow = {
  * （方案 A，不加迁移），按值判出显示成「不收」，与编辑页回显同一口径；
  * category_fee_changes 只追加，#3478 之后已有的 custom 0/0 旧行也走这里。
  * 支付手续费的 0/0 是真实费率（custom 设 0 也是「自定义 0%」），不受影响。
+ * off 按 field 区分长短叫法（#3724，#3658 的决定）：服务费 off 显示短
+ * 叫法（#3426 的「不收」档，防御分支——normalizeServiceFee 不产生 off，
+ * 但历史脏行仍可能带）；支付手续费 off 是「不收，平台承担」，长叫法。
+ * 导出供渲染测试直接单测长短叫法的区分。
  */
-function feeChangeValueText(
+export function feeChangeValueText(
   lang: Lang,
   field: CategoryFeeField,
   value: CategoryFeeValue,
@@ -93,7 +97,12 @@ function feeChangeValueText(
   }
   switch (value.mode) {
     case "off":
-      return t(lang, "operator.categoryEdit.feeHistory.value.off");
+      return t(
+        lang,
+        field === "service_fee"
+          ? "operator.categoryEdit.feeMode.off"
+          : "operator.categoryEdit.feeHistory.value.off",
+      );
     case "custom":
       return `${t(lang, "operator.categoryEdit.feeHistory.value.customPrefix")}${formatServiceFeeRate(
         { bps: value.bps ?? 0, fixed: value.fixed ?? 0 },

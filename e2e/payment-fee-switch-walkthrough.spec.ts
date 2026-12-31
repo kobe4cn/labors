@@ -924,15 +924,14 @@ test.describe.serial("支付手续费开关走通（#3047）", () => {
         await expectPngSize(ratesFile, device);
 
         // Category 编辑页：关闭态选中（关闭模式没有全局费率提示——那句
-        // 只在「Follow global rate」单选下渲染）。
+        // 只在「Follow global rate」单选下渲染）。#3724 起单选项叫法与
+        // 只读项一致，按可访问名称取这个单选（不再叫「Don't charge …」）。
         await page.goto(`${CATEGORIES}/${CATEGORY_ID}`);
         await expect(
           page.locator('input[name="paymentFeeMode"][value="off"]'),
         ).toBeChecked();
         await expect(
-          page.getByText("Don't charge (covered by the platform)", {
-            exact: true,
-          }),
+          page.getByRole("radio", { name: NOT_CHARGED }),
         ).toBeVisible();
         await expectNoHorizontalOverflow(page, device);
         const editFile = `test-results/payment-fee-3047-category-edit-${device.key}.png`;

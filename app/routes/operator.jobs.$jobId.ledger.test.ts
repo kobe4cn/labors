@@ -303,6 +303,7 @@ describe("/operator/jobs/:jobId/ledger loader：权限门禁", () => {
       refundFailedCents: 0,
       refundShortfallCents: 0,
       refundProcessingCents: 5400,
+      refundDispatchedCents: 0,
       paidToWorkerCents: 9000,
       serviceFeeCents: 2400,
       paymentFeeCents: 0,
@@ -475,6 +476,7 @@ describe("/operator/jobs/:jobId/ledger loader：退款失败（#2999）", () => 
       notAutoRefundedCents: 0,
       failedCents: 5400,
       offlineTransferCents: 0,
+      dispatchedCents: 0,
     });
     // 退款失败不计入已退 / 待派发两格，合计同口径（LEDG-005）：已退
     // 不含失败金额，单列失败合计。
@@ -537,6 +539,7 @@ describe("/operator/jobs/:jobId/ledger loader：退款失败（#2999）", () => 
       notAutoRefundedCents: 0,
       failedCents: 0,
       offlineTransferCents: 0,
+      dispatchedCents: 0,
     });
   });
 
@@ -592,6 +595,7 @@ describe("/operator/jobs/:jobId/ledger loader：退款失败（#2999）", () => 
       notAutoRefundedCents: 0,
       failedCents: 2700,
       offlineTransferCents: 0,
+      dispatchedCents: 0,
     });
   });
 });
@@ -704,6 +708,7 @@ describe("/operator/jobs/:jobId/ledger loader：线下转账登记（#3058）", 
       notAutoRefundedCents: 0,
       failedCents: 0,
       offlineTransferCents: 2000,
+      dispatchedCents: 0,
     });
     // 合计（LEDG-005、#3427）：Guarantee 2000（已登记）进退款合计；
     // Refund 5400 无网关记录，进待派发、不计入已退；登记那笔不再进失败
@@ -742,6 +747,7 @@ describe("/operator/jobs/:jobId/ledger loader：线下转账登记（#3058）", 
       notAutoRefundedCents: 0,
       failedCents: 2000,
       offlineTransferCents: 0,
+      dispatchedCents: 0,
     });
     // #3427：Refund 5400 无网关记录进待派发，已退 0。
     expect(data.totals.refundedCents).toBe(0);
@@ -1070,6 +1076,7 @@ describe("/operator/jobs/:jobId/ledger loader：网关外退回抵扣差额（#3
       notAutoRefundedCents: 2700,
       failedCents: 0,
       offlineTransferCents: 0,
+      dispatchedCents: 0,
       refundedOutsideGatewayCents: 2700,
     });
     // 合计不变：差额照旧整笔进「未自动退回」。
@@ -1124,6 +1131,7 @@ describe("/operator/jobs/:jobId/ledger loader：网关外退回抵扣差额（#3
       notAutoRefundedCents: 2700,
       failedCents: 0,
       offlineTransferCents: 0,
+      dispatchedCents: 0,
     });
   });
 });

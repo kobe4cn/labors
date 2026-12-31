@@ -7,6 +7,9 @@ import { describe, expect, it } from "vitest";
 import type { Assignment, Job } from "../core/ports";
 import { operatorJobRows, parseStatusFilter } from "./job-rows";
 
+/** 既有用例没有 Dispute 结案行：resolvedIds 传空集合。 */
+const NO_RESOLVED = new Set<string>();
+
 function job(overrides: Partial<Job> & { id: string }): Job {
   return {
     requesterId: "requester-1",
@@ -69,6 +72,7 @@ describe("operatorJobRows", () => {
       ],
       [],
       "all",
+      NO_RESOLVED,
     );
 
     expect(rows).toHaveLength(2);
@@ -94,6 +98,7 @@ describe("operatorJobRows", () => {
       ],
       [],
       "all",
+      NO_RESOLVED,
     );
 
     expect(rows.map((row) => row.id)).toEqual(["job-a", "job-b", "job-c"]);
@@ -118,6 +123,7 @@ describe("operatorJobRows", () => {
       ],
       [],
       "all",
+      NO_RESOLVED,
     );
 
     expect(rows[0]!.categoryId).toBe("plumbing");
@@ -135,6 +141,7 @@ describe("operatorJobRows", () => {
       ],
       [],
       "open",
+      NO_RESOLVED,
     );
 
     expect(rows.map((row) => row.id)).toEqual(["job-open"]);
@@ -177,6 +184,7 @@ describe("operatorJobRows", () => {
         }),
       ],
       "inProgress",
+      NO_RESOLVED,
     );
 
     expect(rows.map((row) => row.id).sort()).toEqual(
@@ -195,9 +203,9 @@ describe("operatorJobRows", () => {
       assignment({ id: "a-1", jobId: "job-1", status: "withdrawn" }),
     ];
 
-    const all = operatorJobRows(jobs, assignments, "all");
+    const all = operatorJobRows(jobs, assignments, "all", NO_RESOLVED);
     expect(all.find((row) => row.id === "job-1")?.hasWorker).toBe(false);
-    expect(operatorJobRows(jobs, assignments, "inProgress")).toEqual([]);
+    expect(operatorJobRows(jobs, assignments, "inProgress", NO_RESOLVED)).toEqual([]);
   });
 
   it("Job cancelled 且 Assignment withdrawn（Grab 后 Requester 取消，#632）：hasWorker false", () => {
@@ -205,6 +213,7 @@ describe("operatorJobRows", () => {
       [job({ id: "job-1", status: "cancelled" })],
       [assignment({ id: "a-1", jobId: "job-1", status: "withdrawn" })],
       "all",
+      NO_RESOLVED,
     );
 
     expect(rows.find((row) => row.id === "job-1")?.hasWorker).toBe(false);
@@ -222,10 +231,10 @@ describe("operatorJobRows", () => {
       assignment({ id: "a-new", jobId: "job-1", status: "checkedIn" }),
     ];
 
-    const all = operatorJobRows(jobs, assignments, "all");
+    const all = operatorJobRows(jobs, assignments, "all", NO_RESOLVED);
     expect(all.find((row) => row.id === "job-1")?.hasWorker).toBe(true);
     // 当前那条在 IN_PROGRESS_STATUSES 里，进行中筛选也取它。
-    expect(operatorJobRows(jobs, assignments, "inProgress")).toHaveLength(1);
+    expect(operatorJobRows(jobs, assignments, "inProgress", NO_RESOLVED)).toHaveLength(1);
   });
 
   // #2661：行的「当前 Assignment」与详情页 currentAssignmentForJob 同
@@ -244,9 +253,9 @@ describe("operatorJobRows", () => {
       const jobs = [job({ id: "job-1", status: "grabbed" })];
       const assignments = [assignment({ ...noShowA1 })];
 
-      const all = operatorJobRows(jobs, assignments, "all");
+      const all = operatorJobRows(jobs, assignments, "all", NO_RESOLVED);
       expect(all.find((row) => row.id === "job-1")?.hasWorker).toBe(false);
-      expect(operatorJobRows(jobs, assignments, "inProgress")).toEqual([]);
+      expect(operatorJobRows(jobs, assignments, "inProgress", NO_RESOLVED)).toEqual([]);
     });
 
     it("已重新放出（Job 回 open、还没人再 Grab）：不把被判 No-show 的 Worker 当当前", () => {
@@ -254,7 +263,7 @@ describe("operatorJobRows", () => {
       const assignments = [assignment({ ...noShowA1 })];
 
       expect(
-        operatorJobRows(jobs, assignments, "all").find(
+        operatorJobRows(jobs, assignments, "all", NO_RESOLVED).find(
           (row) => row.id === "job-1",
         )?.hasWorker,
       ).toBe(false);
@@ -266,10 +275,10 @@ describe("operatorJobRows", () => {
       const jobs = [job({ id: "job-1", status: "expired" })];
       const assignments = [assignment({ ...noShowA1 })];
 
-      const all = operatorJobRows(jobs, assignments, "all");
+      const all = operatorJobRows(jobs, assignments, "all", NO_RESOLVED);
       expect(all.find((row) => row.id === "job-1")?.hasWorker).toBe(false);
       expect(all.find((row) => row.id === "job-1")?.status).toBe("expired");
-      expect(operatorJobRows(jobs, assignments, "inProgress")).toEqual([]);
+      expect(operatorJobRows(jobs, assignments, "inProgress", NO_RESOLVED)).toEqual([]);
     });
 
     it("重新放出后又被另一个 Worker Grab：显示新 Worker——hasWorker true 且进 inProgress", () => {
@@ -284,9 +293,57 @@ describe("operatorJobRows", () => {
         }),
       ];
 
-      const all = operatorJobRows(jobs, assignments, "all");
+      const all = operatorJobRows(jobs, assignments, "all", NO_RESOLVED);
       expect(all.find((row) => row.id === "job-1")?.hasWorker).toBe(true);
-      expect(operatorJobRows(jobs, assignments, "inProgress")).toHaveLength(1);
+      expect(operatorJobRows(jobs, assignments, "inProgress", NO_RESOLVED)).toHaveLength(1);
+    });
+  });
+
+  // #3654：disputed 行的展示 Status 不再显示 Job 停留的 grabbed，按
+  // resolvedIds（调用方对本页 disputed 行批量查回的已结案集合）显示
+  // disputed / disputeResolved；筛选仍按 Job 状态，不受影响。
+  describe("Dispute 结案徽章（#3654，#3641 拆 4）", () => {
+    const jobs = [job({ id: "job-1", status: "grabbed" })];
+    const assignments = [
+      assignment({ id: "a-1", jobId: "job-1", status: "disputed" }),
+    ];
+
+    it("未结案（id 不在 resolvedIds）：行 status 是 disputed", () => {
+      const rows = operatorJobRows(jobs, assignments, "all", new Set());
+
+      expect(rows).toHaveLength(1);
+      expect(rows[0]!.status).toBe("disputed");
+    });
+
+    it("已结案（id 在 resolvedIds）：行 status 是 disputeResolved", () => {
+      const rows = operatorJobRows(
+        jobs,
+        assignments,
+        "all",
+        new Set(["a-1"]),
+      );
+
+      expect(rows).toHaveLength(1);
+      expect(rows[0]!.status).toBe("disputeResolved");
+    });
+
+    it("resolvedIds 只影响展示、不参与筛选：同一页数据换集合，行数与筛选结果不变", () => {
+      // ?status=grabbed 在路由层回落 all（白名单外），disputed 行（Job
+      // 仍 grabbed）照样出现；这里在纯函数层锁定同一件事：resolvedIds
+      // 换成已结案集合，行数与行序都不变，只有 status 值换。
+      const withResolved = operatorJobRows(
+        jobs,
+        assignments,
+        "all",
+        new Set(["a-1"]),
+      );
+      expect(withResolved.map((row) => row.id)).toEqual(["job-1"]);
+      expect(withResolved[0]!.status).toBe("disputeResolved");
+      // inProgress 白名单不看展示 status：disputed 已脱离「进行中」，
+      // 行 status 换成 disputeResolved 也不进结果（语义不变）。
+      expect(
+        operatorJobRows(jobs, assignments, "inProgress", new Set(["a-1"])),
+      ).toEqual([]);
     });
   });
 });

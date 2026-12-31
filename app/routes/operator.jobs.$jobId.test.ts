@@ -349,6 +349,48 @@ describe("/operator/jobs/:jobId loader：详情逐字段下发", () => {
     return createOperator("operator-2", "+64210000005", "general");
   }
 
+  /**
+   * 把 seedJob 的单推进 disputed（存储直写 + recordRaise 留痕），返回
+   * Assignment id。resolved = true 时资金裁决提交并经财务确认结案
+   *（resolvedAt 已设；#22 决定 2A：Assignment 仍停在 disputed）。
+   */
+  async function seedDisputed(
+    jobId: string,
+    resolved: boolean,
+  ): Promise<string> {
+    const repo = state.repo!;
+    await repo.createUser({
+      id: "worker-1",
+      phone: "+64210000002",
+      role: "worker",
+    });
+    await repo.claimJob(jobId, "worker-1", new Date("2027-01-02T00:00:00Z"));
+    const [stored] = (await repo.listAssignments()).filter(
+      (a) => a.jobId === jobId,
+    );
+    await repo.transitionAssignment(
+      {
+        ...stored!,
+        status: "disputed",
+        disputedAt: new Date("2027-01-09T01:00:00Z"),
+      },
+      preconditionOf("grabbed", stored!),
+    );
+    const { getServerDisputes } = await import("../core/marketplace.server");
+    const disputes = getServerDisputes();
+    await disputes.recordRaise("worker-1", stored!.id, {
+      statement: { text: "Wrongly rejected.", lang: "en" },
+      photos: [],
+    });
+    if (resolved) {
+      await disputes.submitMoneyVerdict("op-1", stored!.id, {
+        kind: "refundRequester",
+      });
+      await disputes.confirmVerdict("fin-1", stored!.id);
+    }
+    return stored!.id;
+  }
+
   it("无 Worker：下单人电话下发、worker 为 null", async () => {
     const { route } = await loadRoute();
     const job = await seedJob();
@@ -415,6 +457,31 @@ describe("/operator/jobs/:jobId loader：详情逐字段下发", () => {
 
     expect(data.status).toBe("accepted");
     expect(data.worker?.assignmentStatus).toBe("accepted");
+  });
+  // #3654：Dispute 中的单 Status 不再显示 Job 停留的 grabbed，改按
+  // Worker 徽章同一判定下发 disputed / disputeResolved。
+  it("Dispute 未结案：Status 下发 disputed（不再显示 grabbed）", async () => {
+    const { route } = await loadRoute();
+    const job = await seedJob();
+    await seedDisputed(job.id, false);
+    const cookie = await loginGeneral();
+
+    const data = await route.loader(loaderArgs(job.id, { Cookie: cookie }));
+
+    expect(data.status).toBe("disputed");
+    expect(data.worker?.assignmentStatus).toBe("disputed");
+    expect(data.worker?.disputeResolved).toBe(false);
+  });
+  it("Dispute 已结案：Status 下发 disputeResolved（Assignment 仍停在 disputed，#22 决定 2A）", async () => {
+    const { route } = await loadRoute();
+    const job = await seedJob();
+    await seedDisputed(job.id, true);
+    const cookie = await loginGeneral();
+
+    const data = await route.loader(loaderArgs(job.id, { Cookie: cookie }));
+
+    expect(data.status).toBe("disputeResolved");
+    expect(data.worker?.disputeResolved).toBe(true);
   });
   it("Organization 名下的 Job：下单 Member 的电话与 Organization 名称下发（#706 验收补测）", async () => {
     const { route } = await loadRoute();

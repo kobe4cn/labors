@@ -12,6 +12,8 @@ import { Link, useLoaderData } from "react-router";
 import type { Route } from "./+types/operator.jobs";
 
 import { requireOperator } from "../auth/session.server";
+import { currentAssignmentForRow } from "../core/marketplace/current-assignment-for-row";
+import { getServerDisputes } from "../core/marketplace.server";
 import type { JobStatus } from "../core/ports";
 import { getServerRepository } from "../db/repository.server";
 import { categoryDisplayName, t } from "../i18n";
@@ -37,7 +39,7 @@ type Row = {
   location: string;
   timeWindow: string;
   price: string;
-  status: JobStatus;
+  status: JobStatus | "disputed" | "disputeResolved";
   hasWorker: boolean;
 };
 
@@ -92,7 +94,24 @@ export async function loader({ request }: Route.LoaderArgs) {
         });
   // 库里已按 filter 筛过，这里再过一遍结果不变：operatorJobRows 还负责
   // hasWorker 等派生字段，保持口径一致。
-  const rows = operatorJobRows(current.jobs, current.assignments, filter);
+  // Dispute 结案徽章（#3654，#3641 拆 4）：disputed 行按详情页同一口径
+  // 显示 In dispute / Resolved，不再显示 Job 停留的 Grabbed。只挑本页
+  // disputed 行的当前 Assignment id（列表与详情页口径不同，必须用
+  // currentAssignmentForRow，#2661），一次批量查回（#1101：调用次数不随
+  // 行数、全表 Assignment / Dispute 数增长）；没有 disputed 行也照调、
+  // 传空数组，store 不查库。
+  const resolvedAssignmentIds = await getServerDisputes().resolvedAssignmentIds(
+    current.jobs.flatMap((job) => {
+      const assignment = currentAssignmentForRow(job, current.assignments);
+      return assignment?.status === "disputed" ? [assignment.id] : [];
+    }),
+  );
+  const rows = operatorJobRows(
+    current.jobs,
+    current.assignments,
+    filter,
+    resolvedAssignmentIds,
+  );
   // Category 显示名要查列表：Map 只在本次请求里建，不进模块级缓存
   //（多实例部署）。
   const categoryById = new Map(categories.map((category) => [category.id, category]));

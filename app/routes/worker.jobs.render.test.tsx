@@ -1413,11 +1413,12 @@ describe("/worker/jobs 渲染：列表 / 地图切换（#2574）", () => {
 
 describe("/worker/jobs 渲染：两行工具条（#2628）", () => {
   // 紧凑两行的锁：根容器 gap-1、工具行 sticky 吸顶（不透明背景、盖住
-  // 滚动区 px-4）、地图框 isolate + 按新工具条高度重算的 calc。这些类
-  // 删掉（吸顶失效 / 地图盖住工具行 / 高度回旧值）对应的用例就红。
+  // 滚动区 px-4；short: 横屏矮视口下改随滚动收起，LAY-017）、地图框
+  // isolate + 按新工具条高度重算的 calc。这些类删掉（吸顶失效 /
+  // 地图盖住工具行 / 高度回旧值）对应的用例就红。
   // 类串当纯文本找（z-[1100] 的方括号在正则里是字符类，先转义）。
   const STICKY_CLASSES =
-    'sticky -top-4 z-[1100] -mx-4 flex flex-wrap items-center justify-between gap-2 bg-background px-4';
+    'sticky -top-4 z-[1100] -mx-4 flex flex-wrap items-center justify-between gap-2 bg-background px-4 short:static';
   const stickyAt = (html: string) => html.indexOf(STICKY_CLASSES);
   const renderView = (
     opts: {

@@ -44,6 +44,20 @@ import type { Assignment, Job, Payout, WorkerPayoutLine } from "../core/ports";
 
 export type AssignmentFundStatus = "locked" | "payable" | "inTransfer" | "paid";
 
+/**
+ * 分项的展示顺序（#2811、#3446；收入页按单列表与 Assignment 详情页的
+ * 实得金额卡 #3735 共用）：非 0 的分项按这个顺序逐行列出，返修费、
+ * Dispute 裁决排在「其他调整」之前。
+ */
+export const BREAKDOWN_KEYS = [
+  "jobPrice",
+  "variation",
+  "callOutFee",
+  "repairFee",
+  "dispute",
+  "other",
+] as const;
+
 /** 该行金额的分项（#2811、#3446）：之和恒等于同一行的 amount。 */
 export interface AssignmentFundBreakdown {
   /** Job 价格：有 Acceptance 条目时等于 Job 现价（ADR 0018）。 */

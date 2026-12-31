@@ -987,6 +987,9 @@ describe("loadOperatorJobDetail 的事件记录：Dispute（#3024）", () => {
 
     expect(detail?.worker?.assignmentStatus).toBe("disputed");
     expect(detail?.worker?.disputeResolved).toBe(true);
+    // Status 行同口径（#3654）：已结案显示 disputeResolved，不再显示
+    // Job 停留的 grabbed。
+    expect(detail?.status).toBe("disputeResolved");
   });
 
   it("资金裁决待财务确认（未 confirmVerdict）：worker.disputeResolved 为 false（#3128）", async () => {
@@ -1013,6 +1016,8 @@ describe("loadOperatorJobDetail 的事件记录：Dispute（#3024）", () => {
 
     expect(detail?.worker?.assignmentStatus).toBe("disputed");
     expect(detail?.worker?.disputeResolved).toBe(false);
+    // Status 行同口径（#3654）：未结案显示 disputed。
+    expect(detail?.status).toBe("disputed");
   });
 
   it("No-show 申诉（kind = noShow）裁定后不生成 Dispute 事件行：事件只有 grab、noShow 与 noShowOverturned", async () => {

@@ -16,7 +16,7 @@ import type { JobStatus } from "../core/ports";
 import type { OperatorJobFilter } from "../operator/job-rows";
 
 // 与 operator.jobs.tsx loader 下发的行结构一致（Category、地点、时间窗、
-// 价格都已在服务端拼好）。
+// 价格都已在服务端拼好）；status 带 Dispute 口径的两个值（#3654）。
 const ROWS: Array<{
   id: string;
   title: string;
@@ -24,7 +24,7 @@ const ROWS: Array<{
   location: string;
   timeWindow: string;
   price: string;
-  status: JobStatus;
+  status: JobStatus | "disputed" | "disputeResolved";
   hasWorker: boolean;
 }> = [
   {
@@ -139,6 +139,53 @@ describe("/operator/jobs 渲染（表格/卡片切换断点，#1059）", () => {
     // md:px-6 / md:p-6 这类间距类，不会误伤）。
     expect(html).not.toContain("md:hidden");
     expect(html).not.toContain("md:block");
+  });
+});
+
+// #3654：disputed 行的卡片状态徽章不再显示 Grabbed——未结案 Dispute 中、
+// 已结案已结案，按行（卡片 <li>）逐个断言，不整页搜词。
+describe("/operator/jobs 渲染（Dispute 结案徽章，#3654）", () => {
+  const DISPUTED_ROWS: typeof ROWS = [
+    {
+      ...ROWS[0]!,
+      id: "job-disputed",
+      title: "Disputed job",
+      status: "disputed",
+    },
+    {
+      ...ROWS[0]!,
+      id: "job-resolved",
+      title: "Resolved job",
+      status: "disputeResolved",
+    },
+  ];
+
+  /** 按卡片 <li> 切开，返回含指定标题的那张卡片。 */
+  function cardOf(html: string, title: string): string {
+    const cards = html.split("<li").slice(1);
+    expect(cards).toHaveLength(DISPUTED_ROWS.length);
+    const card = cards.find((segment) => segment.includes(title));
+    expect(card).toBeDefined();
+    return card!;
+  }
+
+  it("zh-CN：disputed 行徽章 Dispute 中、已结案行已结案，不再是已抢单/Grabbed", () => {
+    const html = renderJobs(DISPUTED_ROWS, "zh-CN");
+
+    expect(cardOf(html, "Disputed job")).toContain("Dispute 中");
+    expect(cardOf(html, "Resolved job")).toContain("已结案");
+    // 两张卡片里都不再出现 Job 停留状态的已抢单（Grabbed）徽章。
+    expect(cardOf(html, "Disputed job")).not.toContain("已抢单");
+    expect(cardOf(html, "Resolved job")).not.toContain("已抢单");
+  });
+
+  it("en：disputed 行徽章 In dispute、已结案行 Resolved，不再是 Grabbed", () => {
+    const html = renderJobs(DISPUTED_ROWS, "en");
+
+    expect(cardOf(html, "Disputed job")).toContain("In dispute");
+    expect(cardOf(html, "Resolved job")).toContain("Resolved");
+    expect(cardOf(html, "Disputed job")).not.toContain("Grabbed");
+    expect(cardOf(html, "Resolved job")).not.toContain("Grabbed");
   });
 });
 

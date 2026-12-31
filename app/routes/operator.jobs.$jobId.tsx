@@ -537,8 +537,9 @@ export default function OperatorJobDetailPage() {
 
   // Worker 卡 Assignment 徽章（#3128）：资金裁决经财务确认结案后
   // Assignment 仍停在 disputed（#22 决定 2A），徽章按共用口径换成
-  // disputeResolved，与发单方 / 工人页同一文案。Job 状态徽章与 No-show
-  // 固定 withdrawn 的徽章不接这个口径。
+  // disputeResolved，与发单方 / 工人页同一文案。Job 状态行的 Status 同
+  // 口径（#3654，loader 下发的 status 已带 disputed / disputeResolved，
+  // 文案回落 common.status.*）；No-show 固定 withdrawn 的徽章不接。
   const workerBadgeStatus =
     worker === null
       ? undefined
