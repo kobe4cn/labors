@@ -6,14 +6,16 @@
 // 隐私字段不下发。#2551：行带 noShow——被判 No-show 的单（noShowAt 有值）
 // 徽章换专用文案，不再显示成普通 Abandonment 的「已退出」。
 import type { Assignment, AssignmentStatus, Job } from "../core/ports";
+import { titleContent } from "../i18n/title-content";
 
 /** 列表页的一行（只带展示需要的字段）。 */
 export interface WorkerAssignmentRow {
   id: string;
   title: string;
   /**
-   * 标题的原文语言（#808）：取自 job.description.lang，路由层据此按阅读者
-   * 语言翻标题。只给 loader 用，不下发给组件（见路由里的下发行类型）。
+   * 标题的原文语言（#808）：按标题内容单独识别（#3677），识别不出回落
+   * job.description.lang；路由层据此按阅读者语言翻标题。只给 loader 用，
+   * 不下发给组件（见路由里的下发行类型）。
    */
   titleLang: string;
   status: AssignmentStatus;
@@ -55,7 +57,8 @@ export function workerAssignmentRows(
       job.id,
       {
         title: job.title,
-        lang: job.description.lang,
+        // 标题语言按标题内容识别（#3677），识别不出回落描述的语言。
+        lang: titleContent(job.title, job.description.lang).lang,
         // 送货判定（#1063）：一并存进 Map，建行时取。
         isDelivery: job.category?.categoryId === "delivery",
       },

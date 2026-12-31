@@ -24389,6 +24389,70 @@ test.describe.serial("主链路", () => {
     }
   });
 
+  // 标题单独识别语言（#3677，#3648 拆 2，票面 Browser check）：英文标题、
+  // 中文描述的单，Worker 抢单详情的标题按标题自己的语言（en）翻译，不再
+  // 沿用描述的 zh-CN。上游是回 503 的桩（#1359），译文预置进
+  // content_translations：以 en 为源、目标 zh-CN 的一条是正确译文；另预置
+  // 「误把标题当 zh-CN、翻成 en」才会命中的一条作反证——en Worker 看到它
+  // 就说明还在沿用描述语言。en Worker：h2 是英文原标题、没有「Machine
+  // translated」；切 zh-CN：h2 是中文译文并带「机器翻译」。结束删缓存、
+  // 切回英文；新发的单放这里，不进前面用例的列表与统计断言。
+  test("Worker 抢单详情：英文标题、中文描述的单按标题语言翻译，en Worker 不挂机翻标记（#3677）", async ({
+    browser,
+  }) => {
+    const title = "E2E Fix the garden gate latch";
+    const text = "后院木门的门闩松了，需要重新固定并调整门铰链。";
+    const zhTitle = "[E2E] 修理花园门闩";
+    const wrongEn = "[E2E] title treated as Chinese";
+    const job = await publishE2eJob(
+      "requester-1",
+      title,
+      "general-repair",
+      undefined,
+      { text, lang: "zh-CN" },
+    );
+    const enSourceHash = sourceHashOf({ text: title, lang: "en" });
+    const zhSourceHash = sourceHashOf({ text: title, lang: "zh-CN" });
+    const upsert = `insert into content_translations (source_hash, target_lang, translated, created_at)
+       values ($1, $2, $3, now())
+       on conflict (source_hash, target_lang) do update set translated = excluded.translated`;
+    await pool.query(upsert, [enSourceHash, "zh-CN", zhTitle]);
+    await pool.query(upsert, [zhSourceHash, "en", wrongEn]);
+    const context = await browser.newContext({
+      baseURL: process.env.E2E_BASE_URL,
+    });
+    try {
+      const worker = await context.newPage();
+      await login(worker, WORKER2_PHONE, `/worker/jobs/${job.id}`);
+      await switchLang(worker, "en", `/worker/jobs/${job.id}`);
+
+      // en Worker：英文原标题，无机翻标记，反证译文不出现。
+      const h2 = worker.getByRole("heading", { level: 2 });
+      await expect(h2).toHaveCount(1);
+      await expect(h2).toContainText(title);
+      await expect(worker.getByText(text)).toBeVisible();
+      await expect(worker.getByText("Machine translated")).toHaveCount(0);
+      await expect(worker.getByText("Show original")).toHaveCount(0);
+      await expect(worker.getByText(wrongEn)).toHaveCount(0);
+
+      // zh-CN Worker：标题是以 en 为源的中文译文，标题旁带「机器翻译」。
+      await switchLang(worker, "zh-CN", `/worker/jobs/${job.id}`);
+      await expect(h2).toContainText(zhTitle);
+      await expect(h2.getByText("机器翻译", { exact: true })).toBeVisible();
+      await expect(worker.getByText("机器翻译")).toHaveCount(1);
+    } finally {
+      await pool.query(
+        `delete from content_translations
+         where (source_hash = $1 and target_lang = 'zh-CN')
+            or (source_hash = $2 and target_lang = 'en')`,
+        [enSourceHash, zhSourceHash],
+      );
+      const page = context.pages()[0];
+      if (page !== undefined) await switchLang(page, "en", "/worker");
+      await context.close();
+    }
+  });
+
   // UAT4 X1 / X7（#2806，票面 Browser check）：用户内容按文字识别原文语
   // 言。UI 发布要真去 Stripe 建 PaymentIntent，e2e 发不了（发单 action 的
   // 识别由 app/routes/requester.jobs.new.test.ts 覆盖），这里照 action 的
