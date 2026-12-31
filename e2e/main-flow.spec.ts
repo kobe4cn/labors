@@ -22753,7 +22753,7 @@ test.describe.serial("主链路", () => {
 
   // #2459（资料页城区选择 1/4）：Worker 专用的城区名单资源路由
   // /worker/suburbs（只收 POST，城市不进 URL）。在浏览器里带各角色的会话
-  // 直接 fetch：未登录 401、Requester / general Operator 403、跨站来源 403；
+  // 直接 fetch：未登录 401、Requester / general Operator 403、跨站来源 400；
   // worker-1 按城市拿到 LINZ 城区名（Auckland 含 Manukau City Centre、不含
   // Takanini 的 Conifer Grove），大小写与首尾空格不影响，非法城市空列表，
   // 只回名称、Cache-Control: private, no-store。再在资料页伪造提交不存在
@@ -22787,7 +22787,7 @@ test.describe.serial("主链路", () => {
     );
   }
 
-  test("城区名单接口：未登录 401、Requester 与 Operator 403、跨站 403，Worker 按城市拿 LINZ 城区名；资料页伪造 Manukau + Auckland 仍 notFound（#2459）", async ({
+  test("城区名单接口：未登录 401、Requester 与 Operator 403、跨站 400，Worker 按城市拿 LINZ 城区名；资料页伪造 Manukau + Auckland 仍 notFound（#2459）", async ({
     browser,
   }) => {
     const anonymous = await browser.newContext({
@@ -22826,13 +22826,14 @@ test.describe.serial("主链路", () => {
       await login(page, WORKER_PHONE, "/worker/me");
     }
 
-    // 跨站：带 worker-1 会话 cookie、但 Origin 是别的站点 → 403 无 body。
+    // 跨站（#3638）：带 worker-1 会话 cookie、但 Origin 是别的站点 → 空体
+    // 400，与 /lang、/logout（#3637）一致；名单不外泄（空体已覆盖）。
     const crossSite = await page.request.post(SUBURBS_PATH, {
       form: { city: "Auckland" },
       headers: { Origin: "https://evil.example" },
     });
-    expect(crossSite.status()).toBe(403);
-    expect(await crossSite.text()).not.toContain("Manukau");
+    expect(crossSite.status()).toBe(400);
+    expect(await crossSite.text()).toBe("");
 
     const results = await postSuburbs(page, [
       "Auckland",
