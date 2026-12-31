@@ -94,6 +94,9 @@ let payoutSeq: number;
  * #3003）。退款按 #3427 的口径只计实际退成功：网关确认 succeeded 的
  * 金额 + 已登记线下转账；差额（shortfall 终态）、还没派发的余额、
  * 失败的金额各自单列——已退 + 待派发 + 差额 + 失败 = 退款分录总额。
+ * 网关外退回事件的合计抵扣（#3716）不在这份重算里：这里保持抵扣前的
+ * 口径，页面已把抵扣部分从差额挪进 Refunded outside platform 单列——
+ * 对账时页面差额 + 页面网关外已退 = 这里的差额。
  * 服务费 / 手续费按净额：fee / paymentFee 账户的进账减去退回发单方的
  * 分录金额（全额退回后净额 0）。退款行金额拆分照
  * app/requester/refund-status.ts 的 refundLineDisplay（这里不 import
@@ -870,18 +873,19 @@ test.describe.serial("工单资金流水页（#2822）", () => {
     },
   );
 
-  // LEDG-022（#3661）：差额被网关外退回事件抵扣后的状态格——价格行差额
-  // 被全额抵掉时只标「已在网关外退回」、不再出现「差额」；服务费行只被
-  // 部分抵扣，三段「已退 · 已在网关外退回 · 差额」。抵扣是纯展示：合计
-  // 仍把这笔算在 Refund shortfall 里（与发单方页把抵扣进「已退」不同，
-  // 有意）。造数照 #3427 用例 + main-flow #3127 的网关外事件写法：取消
+  // LEDG-022（#3661）+ 合计抵扣（#3716）：差额被网关外退回事件抵扣后的
+  // 状态格——价格行差额被全额抵掉时只标「已在网关外退回」、不再出现
+  // 「差额」；服务费行只被部分抵扣，三段「已退 · 已在网关外退回 · 差额」。
+  // 合计同步抵扣：页面上抵掉的金额从 Refund shortfall 挪进
+  // Refunded outside platform 单列。造数照 #3427 用例 + main-flow #3127
+  // 的网关外事件写法：取消
   // 产生的三条退款分录共用付款记录上的同一个 PaymentIntent（原路径口径，
   // 三项合计一个 PI），外部退回按行序先抵价格行差额（抵完）、剩下的
   // 抵服务费行差额（部分）。PI 用付款记录里的真实值（回落带本单 id 的
   // 唯一值）——运营 loader 是整表读网关事件，写死 PI 会在重跑时把别单
   // 的外部退回算进来。
   test(
-    "财务：差额已在网关外退回的行标注 Refunded outside the gateway，部分抵扣显示三段，合计不变（LEDG-022，#3661）",
+    "财务：差额已在网关外退回的行标注 Refunded outside the gateway，部分抵扣显示三段，合计拆出 Refunded outside platform（LEDG-022，#3661 与 #3716）",
     async () => {
       const page = financePage;
       await page.setViewportSize(DESKTOP);
@@ -1004,8 +1008,9 @@ test.describe.serial("工单资金流水页（#2822）", () => {
         { width: 1440, height: 900 },
         "test-results/operator-ledger-3661-external-offset-desktop-en.png",
       );
-      // 合计不变：Refunded = 11900 + 350 + 370（不含网关外的 200）、
-      // Refund shortfall 仍是两行差额合计 350，四段之和 = 退款分录总额。
+      // 库重算保持抵扣前口径：Refunded = 11900 + 350 + 370（不含网关外
+      // 的 200）、差额合计仍是两行差额 350（页面把它拆成 网关外已退 200
+      // + 剩余差额 150）。
       const totals = await jobTotals(job.id);
       expect(totals.refunded).toBe(11_900 + 350 + 370);
       expect(totals.refundShortfall).toBe(350);
@@ -1022,12 +1027,19 @@ test.describe.serial("工单资金流水页（#2822）", () => {
       await expect(
         await totalsRowCents(totalsCard, "Refunded to requester"),
       ).toBe(11_900 + 350 + 370);
+      // 页面合计（#3716）：网关外已退单列 200、差额只剩抵扣后余额 150，
+      // 相加回到抵扣前的 350；已退 + 网关外已退 + 差额 = 退款分录总额
+      // 12970。
+      await expect(
+        await totalsRowCents(totalsCard, "Refunded outside platform"),
+      ).toBe(200);
       await expect(
         await totalsRowCents(totalsCard, "Refund shortfall"),
-      ).toBe(350);
+      ).toBe(150);
 
       // zh：价格行「已在网关外退回」、服务费行三段「已退 · 已在网关外
-      // 退回 · 差额」、差额合计与退款合计同 en（断言完切回英文）。
+      // 退回 · 差额」、合计多一行「网关外已退」、差额只剩抵扣后余额
+      // （断言完切回英文）。
       await switchLang(page, "zh-CN", `/operator/jobs/${job.id}/ledger`);
       await expect(
         page.getByRole("heading", { name: "资金流水", exact: true }),
@@ -1043,10 +1055,14 @@ test.describe.serial("工单资金流水页（#2822）", () => {
       await expect(zhRefundRows.nth(1).locator("td").nth(4)).toHaveText(
         "已退 NZ$3.50 · 已在网关外退回 NZ$1.00 · 差额 NZ$1.50",
       );
+      const zhOutsideTotal = page
+        .locator("main dt", { hasText: "网关外已退" })
+        .locator("xpath=following-sibling::dd");
+      await expect(zhOutsideTotal).toHaveText(nzd(200));
       const zhShortfallTotal = page
         .locator("main dt", { hasText: "未自动退回" })
         .locator("xpath=following-sibling::dd");
-      await expect(zhShortfallTotal).toHaveText(nzd(350));
+      await expect(zhShortfallTotal).toHaveText(nzd(150));
       const zhRefundedTotal = page
         .locator("main dt", { hasText: "退款合计" })
         .locator("xpath=following-sibling::dd");
