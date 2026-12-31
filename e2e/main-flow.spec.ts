@@ -5229,7 +5229,10 @@ test.describe.serial("主链路", () => {
           id: intentId,
           object: "payment_intent",
           // 实收三项合计 3000 + 150 + 115（#2964 起补付的 PI 收支付手续费）。
+          // succeeded 按实收 amount_received 核对（SYS-041）：缺了会被
+          // 判金额不符、Top-up 不生效。
           amount: 3265,
+          amount_received: 3265,
           currency: "nzd",
           customer: null,
           metadata,

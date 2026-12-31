@@ -425,7 +425,7 @@ describe("POST /payments/stripe/webhook：验签通过的事件", () => {
     const jobId = await seedAwaitingPaymentJob();
 
     const { body, signature } = signedEvent(
-      intentEvent("payment_intent.succeeded", jobId),
+      intentEvent("payment_intent.succeeded", jobId, "pi_860", undefined, CHARGED),
     );
     const response = await callAction(route, body, signature);
 
@@ -449,7 +449,7 @@ describe("POST /payments/stripe/webhook：验签通过的事件", () => {
     const jobId = await seedAwaitingPaymentJob();
 
     const { body, signature } = signedEvent(
-      intentEvent("payment_intent.succeeded", jobId),
+      intentEvent("payment_intent.succeeded", jobId, "pi_860", undefined, CHARGED),
     );
     await callAction(route, body, signature);
     const replay = await callAction(route, body, signature);
@@ -509,7 +509,7 @@ describe("POST /payments/stripe/webhook：验签通过的事件", () => {
     // 发单方留在付款页重试并付成功：恢复逻辑不额外写代码——ignored
     // 不碰 Job，confirmJobPayment 从 pendingPayment 正常转移。
     const succeeded = signedEvent(
-      intentEvent("payment_intent.succeeded", jobId),
+      intentEvent("payment_intent.succeeded", jobId, "pi_860", undefined, CHARGED),
     );
     const retry = await callAction(route, succeeded.body, succeeded.signature);
 
@@ -530,7 +530,7 @@ describe("POST /payments/stripe/webhook：验签通过的事件", () => {
     expect((await state.repo!.getJob(jobId))?.status).toBe("paymentFailed");
 
     const succeeded = signedEvent(
-      intentEvent("payment_intent.succeeded", jobId),
+      intentEvent("payment_intent.succeeded", jobId, "pi_860", undefined, CHARGED),
     );
     await callAction(route, succeeded.body, succeeded.signature);
 
@@ -629,6 +629,68 @@ describe("POST /payments/stripe/webhook：验签通过的事件", () => {
 
 /** #1126 的事件金额币种：与 seedJobWithoutIntent 的 price 10_000 + fee 500 一致。 */
 const CHARGED = { amount: 10_500, currency: "nzd" };
+
+// SYS-041：intent 一致的 succeeded 也核对金额币种——金额少 1 分或币种
+// 不同的事件不能确认收款、不能记账，与 intent 不一致同一处理（打
+// payment-intent-mismatch 后回 200 不重试）。
+describe("POST /payments/stripe/webhook：intent 一致也核对金额币种（SYS-041）", () => {
+  it.each([
+    {
+      label: "金额差 1 分",
+      charged: { amount: CHARGED.amount - 1, currency: "nzd" },
+    },
+    { label: "币种是 aud", charged: { amount: CHARGED.amount, currency: "aud" } },
+    { label: "事件不带金额币种", charged: {} },
+  ])(
+    "succeeded、intent 一致但$label：200、Job 仍 pendingPayment、账本空（没有 3 行分录），只打一行 payment-intent-mismatch（callback=succeeded）",
+    async ({ charged }) => {
+      const route = await loadRoute();
+      const jobId = await seedAwaitingPaymentJob();
+      const alert = vi.spyOn(console, "error").mockImplementation(() => {});
+
+      const { body, signature } = signedEvent(
+        intentEvent("payment_intent.succeeded", jobId, "pi_860", undefined, charged),
+      );
+      const response = await callAction(route, body, signature);
+
+      expect(response.status).toBe(200);
+      expect((await state.repo!.getJob(jobId))?.status).toBe("pendingPayment");
+      expect(await state.repo!.listLedgerEntries()).toEqual([]);
+      // 整行只有 jobId、intentId、callback 三个字段，与 intent 不一致
+      // 的用例同一行文案（金额、币种和事件体不进告警）。
+      expect(alert).toHaveBeenCalledTimes(1);
+      expect(alert.mock.calls[0].join(" ")).toBe(
+        `[ops-alert] payment-intent-mismatch jobId=${jobId} intentId=pi_860 callback=succeeded`,
+      );
+    },
+  );
+
+  it("succeeded、intent 一致且金额币种一致：照常确认——Job 转 open、按付款记录记两笔账、不打告警", async () => {
+    const route = await loadRoute();
+    const jobId = await seedAwaitingPaymentJob();
+    const alert = vi.spyOn(console, "error").mockImplementation(() => {});
+
+    const { body, signature } = signedEvent(
+      intentEvent("payment_intent.succeeded", jobId, "pi_860", undefined, CHARGED),
+    );
+    const response = await callAction(route, body, signature);
+
+    expect(response.status).toBe(200);
+    expect((await state.repo!.getJob(jobId))?.status).toBe("open");
+    expect(
+      (await state.repo!.listLedgerEntries()).map((e) => [
+        e.from,
+        e.to,
+        e.amount,
+        e.memo,
+      ]),
+    ).toEqual([
+      ["REQUESTER:r1", `SECURED:${jobId}`, 10_000, "Secured Amount"],
+      ["REQUESTER:r1", "FEE", 500, "Service Fee"],
+    ]);
+    expect(alert).not.toHaveBeenCalled();
+  });
+});
 
 describe("POST /payments/stripe/webhook：付款记录没有 intent 时按事件金额币种兜底关联（#1126）", () => {
   it("兜底 succeeded：事件带 metadata.jobId、amount 10_500、currency nzd → 200、付款记录补上 intent、Job 转 open、按付款记录记两笔账，不发告警", async () => {
@@ -1002,6 +1064,9 @@ describe("POST /payments/stripe/webhook：带 topUpId 的事件分派到 Top-up�
   /** Top-up 补付的意图 id（setTopUpPaymentIntent 补写、事件带回的要一致）。 */
   const TOP_UP_INTENT = "pi_topup_1987";
 
+  /** seedOpenJobWithTopUp 的 Top-up 三项合计：amount 2_000 + fee 100（paymentFee 0）。 */
+  const TOP_UP_CHARGED = { amount: 2_100, currency: "nzd" };
+
   /**
    * 造一张已付款 open 的 Job（price 10_000，首次付款两笔分录在账上）
    * 加一笔 pending 的 Price Change Top-up（newPrice 12_000 = 10_000 +
@@ -1055,7 +1120,7 @@ describe("POST /payments/stripe/webhook：带 topUpId 的事件分派到 Top-up�
         jobId,
         TOP_UP_INTENT,
         undefined,
-        undefined,
+        TOP_UP_CHARGED,
         topUpId,
       ),
     );
@@ -1092,7 +1157,7 @@ describe("POST /payments/stripe/webhook：带 topUpId 的事件分派到 Top-up�
         jobId,
         TOP_UP_INTENT,
         undefined,
-        undefined,
+        TOP_UP_CHARGED,
         topUpId,
       ),
     );
@@ -1132,7 +1197,7 @@ describe("POST /payments/stripe/webhook：带 topUpId 的事件分派到 Top-up�
         jobId,
         TOP_UP_INTENT,
         undefined,
-        undefined,
+        TOP_UP_CHARGED,
         topUpId,
       ),
     );
@@ -1187,6 +1252,56 @@ describe("POST /payments/stripe/webhook：带 topUpId 的事件分派到 Top-up�
     expect((await state.repo!.getJob(jobId))?.price).toBe(10_000);
     expect((await state.repo!.getTopUp(topUpId))?.status).toBe("pending");
     expect(await state.repo!.listLedgerEntries()).toHaveLength(2);
+  });
+
+  it("带 topUpId 的 succeeded、intent 一致但金额差 1 分：回 200，打一行 topup-intent-mismatch，不退款——Top-up 仍 pending、Job 价格与账本不变（SYS-041）", async () => {
+    const route = await loadRoute();
+    const { jobId, topUpId } = await seedOpenJobWithTopUp();
+    const alert = vi.spyOn(console, "error").mockImplementation(() => {});
+
+    const { body, signature } = signedEvent(
+      intentEvent(
+        "payment_intent.succeeded",
+        jobId,
+        TOP_UP_INTENT,
+        undefined,
+        { amount: TOP_UP_CHARGED.amount - 1, currency: "nzd" },
+        topUpId,
+      ),
+    );
+    const response = await callAction(route, body, signature);
+
+    expect(response.status).toBe(200);
+    // 告警整行与 intent 不一致同一文案（只写 id，不写金额币种）
+    expect(alertLines(alert)).toEqual([
+      `[ops-alert] topup-intent-mismatch topUpId=${topUpId} intentId=${TOP_UP_INTENT}`,
+    ]);
+    expect((await state.repo!.getJob(jobId))?.price).toBe(10_000);
+    expect((await state.repo!.getTopUp(topUpId))?.status).toBe("pending");
+    expect(await state.repo!.listLedgerEntries()).toHaveLength(2);
+  });
+
+  it("带 topUpId 的 succeeded、intent 一致且金额币种一致：照常生效——Job 改价、Top-up applied（SYS-041 正向对照）", async () => {
+    const route = await loadRoute();
+    const { jobId, topUpId } = await seedOpenJobWithTopUp();
+    const alert = vi.spyOn(console, "error").mockImplementation(() => {});
+
+    const { body, signature } = signedEvent(
+      intentEvent(
+        "payment_intent.succeeded",
+        jobId,
+        TOP_UP_INTENT,
+        undefined,
+        TOP_UP_CHARGED,
+        topUpId,
+      ),
+    );
+    const response = await callAction(route, body, signature);
+
+    expect(response.status).toBe(200);
+    expect((await state.repo!.getJob(jobId))?.price).toBe(12_000);
+    expect((await state.repo!.getTopUp(topUpId))?.status).toBe("applied");
+    expect(alert).not.toHaveBeenCalled();
   });
 
   it("带 topUpId 的 canceled：回 200，不调 failJobPayment——Job、付款记录、账本、Top-up 都不变，不打告警", async () => {
@@ -1516,7 +1631,7 @@ describe("POST /payments/stripe/webhook：验签失败与配置缺失", () => {
     const jobId = await seedAwaitingPaymentJob();
 
     const { body, signature } = signedEvent(
-      intentEvent("payment_intent.succeeded", jobId),
+      intentEvent("payment_intent.succeeded", jobId, "pi_860", undefined, CHARGED),
     );
     const response = await callAction(route, body, signature);
 
@@ -1536,7 +1651,7 @@ describe("POST /payments/stripe/webhook：验签失败与配置缺失", () => {
       const jobId = await seedAwaitingPaymentJob();
 
       const { body, signature } = signedEvent(
-        intentEvent("payment_intent.succeeded", jobId),
+        intentEvent("payment_intent.succeeded", jobId, "pi_860", undefined, CHARGED),
       );
       const response = await callAction(route, body, signature);
 
@@ -1552,7 +1667,7 @@ describe("POST /payments/stripe/webhook：验签失败与配置缺失", () => {
     const jobId = await seedAwaitingPaymentJob();
 
     const { body, signature } = signedEvent(
-      intentEvent("payment_intent.succeeded", jobId),
+      intentEvent("payment_intent.succeeded", jobId, "pi_860", undefined, CHARGED),
     );
     const response = await callAction(route, body, signature);
 
@@ -1586,7 +1701,7 @@ describe("POST /payments/stripe/webhook：验签失败与配置缺失", () => {
     const jobId = await seedAwaitingPaymentJob();
 
     const { body, signature } = signedEvent(
-      intentEvent("payment_intent.succeeded", jobId),
+      intentEvent("payment_intent.succeeded", jobId, "pi_860", undefined, CHARGED),
     );
     const response = await callAction(route, body, signature);
 
@@ -1640,7 +1755,10 @@ describe("POST /payments/stripe/webhook：BECS 延迟到账（#524，ADR 0010）
 
     // succeeded：Job 才发布——转 open、按付款记录记两笔账、可以抢
     const succeeded = signedEvent(
-      intentEvent("payment_intent.succeeded", jobId, paymentIntentId),
+      intentEvent("payment_intent.succeeded", jobId, paymentIntentId, undefined, {
+        amount: 10_000 + serviceFee,
+        currency: "nzd",
+      }),
     );
     expect((await callAction(route, succeeded.body, succeeded.signature)).status).toBe(200);
     expect((await state.repo!.getJob(jobId))?.status).toBe("open");
@@ -1759,7 +1877,7 @@ describe("POST /payments/stripe/webhook：退款事件（#2130）", () => {
       clientSecret: null,
     });
     const { body, signature } = signedEvent(
-      intentEvent("payment_intent.succeeded", jobId, REFUND_INTENT),
+      intentEvent("payment_intent.succeeded", jobId, REFUND_INTENT, undefined, CHARGED),
     );
     expect((await callAction(route, body, signature)).status).toBe(200);
     expect((await state.repo!.getJob(jobId))?.status).toBe("open");
@@ -2018,6 +2136,8 @@ describe("POST /payments/stripe/webhook：退款事件（#2130）", () => {
 // Stripe 停止重投，不冒成 500 触发重试风暴。与验签失败同级打一行
 // ops-alert（key：stripe-webhook-malformed，runbook 有对应小节）；告警
 // 行同样不许带事件体内容（体里可能有账单地址、邮箱，#860 Watch out）。
+// 是事件对象但缺 data / data.object 的按 SYS-039 拍板口径 ignored 回
+// 200，在下面的 describe。
 describe("POST /payments/stripe/webhook：签名合法但结构错误（#3304 RFD-002）", () => {
   /** 同 expectSignatureAlert，key 换成 stripe-webhook-malformed。 */
   function expectMalformedAlert(alert: Mock, leaked: readonly string[]): void {
@@ -2044,15 +2164,6 @@ describe("POST /payments/stripe/webhook：签名合法但结构错误（#3304 RF
       label: "体不是 JSON",
       body: "not-json{{",
       leaked: ["not-json"],
-    },
-    {
-      label: "合法 JSON 但事件壳没有 data",
-      body: JSON.stringify({
-        id: "evt_860",
-        type: "payment_intent.succeeded",
-        object: "event",
-      }),
-      leaked: ["evt_860", "payment_intent"],
     },
     {
       label: "体为 JSON null",
@@ -2087,6 +2198,55 @@ describe("POST /payments/stripe/webhook：签名合法但结构错误（#3304 RF
       expect((await state.repo!.getJob(jobId))?.status).toBe("pendingPayment");
       expect(await state.repo!.listLedgerEntries()).toEqual([]);
       expectMalformedAlert(alert, [...leaked, jobId, "pi_860"]);
+    },
+  );
+
+  // SYS-039 拍板口径：是事件对象但缺 data / data.object 的按 ignored 回
+  // 200——没有可推进的内容，回 400 只会让 Stripe 无意义地重投。
+  it.each([
+    {
+      label: "事件壳没有 data",
+      body: JSON.stringify({
+        id: "evt_860",
+        type: "payment_intent.succeeded",
+        object: "event",
+      }),
+    },
+    { label: "空对象 {}", body: "{}" },
+    { label: "只有 type", body: JSON.stringify({ type: "x" }) },
+    {
+      label: "有 type 没 data",
+      body: JSON.stringify({ type: "payment_intent.succeeded" }),
+    },
+    {
+      label: "data 是字符串",
+      body: JSON.stringify({
+        id: "evt_860",
+        type: "payment_intent.succeeded",
+        data: "x",
+      }),
+    },
+    {
+      label: "data 是数组",
+      body: JSON.stringify({
+        id: "evt_860",
+        type: "payment_intent.succeeded",
+        data: [],
+      }),
+    },
+  ])(
+    "$label：200 ignored（不回 400），Job 仍 pendingPayment、账本空、不打告警",
+    async ({ body }) => {
+      const route = await loadRoute();
+      const jobId = await seedAwaitingPaymentJob();
+      const alert = vi.spyOn(console, "error").mockImplementation(() => {});
+
+      const response = await callAction(route, body, signRaw(body));
+
+      expect(response.status).toBe(200);
+      expect((await state.repo!.getJob(jobId))?.status).toBe("pendingPayment");
+      expect(await state.repo!.listLedgerEntries()).toEqual([]);
+      expect(alert).not.toHaveBeenCalled();
     },
   );
 });
