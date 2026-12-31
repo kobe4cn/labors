@@ -6758,7 +6758,17 @@ test.describe.serial("主链路", () => {
       page.getByRole("link", { name: "Pay the top-up" }),
     ).toHaveCount(0);
     // 降过价的单（#3702）除价格卡外降价退款卡也有一行 Job price：
-    // .first() 取价格明细那行（价格区在降价退款卡之前）。
+    // .first() 取价格明细那行（价格区在降价退款卡之前）。降价退款卡以
+    // 外仍只有一行 Job price（原 toHaveCount(1) 的口径，失效补付的价格
+    // 行不再出现）。
+    const reductionCardJobPrice = page
+      .getByRole("heading", { name: "Price reduction refunds", exact: true })
+      .locator("..")
+      .getByText("Job price", { exact: true });
+    await expect(reductionCardJobPrice).toHaveCount(1);
+    await expect(
+      page.getByText("Job price", { exact: true }).filter({ visible: true }),
+    ).toHaveCount(2);
     const detailJobPrice = page
       .getByText("Job price", { exact: true })
       .first()
