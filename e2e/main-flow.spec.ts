@@ -22618,6 +22618,50 @@ test.describe.serial("主链路", () => {
           .getByRole("region", { name: "Public Liability Insurance" })
           .getByText("Rejected"),
       ).toBeVisible();
+
+      // #3678（#3648 拆 4）：插进通知的理由不改原文句末标点。Operator 在
+      // 页面上用自带 "." 的英文理由驳回一条 Gas Fitter 申请，worker-1 切到
+      // zh-CN 看通知：理由原样保留 "."，后面不补「。」，也不把 "." 换成
+      // 「。」；上一条中文理由末尾没有标点，照旧补模板的「。」。e2e 的翻
+      // 译上游一律 503，没有译文、插原文。看完切回 en，不影响后面的用例。
+      const gasReason = "Gas fitting licence has expired.";
+      const gas = await submitE2eCredential(
+        "worker-1",
+        "gasfitter",
+        `E2E-GF-${suffix}`,
+      );
+      created.push(gas.id);
+      await operator.reload();
+      await expect(
+        operator.getByRole("heading", { level: 2, name: "Licensed Gasfitter" }),
+      ).toBeVisible();
+      await operator.getByLabel("Reason for rejection").fill(gasReason);
+      const rejectGas = operator.waitForResponse(
+        (response) =>
+          response.request().method() === "POST" &&
+          new URL(response.url()).pathname.startsWith("/operator/credentials"),
+      );
+      await operator.getByRole("button", { name: "Reject" }).click();
+      expect((await rejectGas).status()).toBe(202);
+      await expect(operator.getByText("No pending applications.")).toBeVisible();
+
+      await worker.goto("/worker/notifications");
+      await switchLang(worker, "zh-CN", "/worker/notifications");
+      try {
+        const zhItems = worker.locator("ul li");
+        await expect(zhItems.nth(0).getByRole("button")).toContainText(
+          `你的 Credential 已被驳回，理由：${gasReason}请更新后重新提交。`,
+        );
+        await expect(zhItems.nth(1).getByRole("button")).toContainText(
+          "你的 Credential 已被驳回，理由：照片模糊，请重拍证件页。请更新后重新提交。",
+        );
+        await expect(worker.getByText(/expired\.。|expired。/)).toHaveCount(0);
+      } finally {
+        await switchLang(worker, "en", "/worker/notifications");
+      }
+      await expect(worker.locator("ul li").nth(0).getByRole("button")).toContainText(
+        `Your Credential was rejected: ${gasReason} Please update it and resubmit.`,
+      );
     } finally {
       await pool.query(
         `delete from notifications where user_id = 'worker-1' and kind = 'credentialReviewed'`,
