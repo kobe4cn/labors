@@ -113,9 +113,9 @@ export function uncoveredPayableEntryIds(
 }
 
 /**
- * 按 Worker 数「确认弹窗笔数」（#3329，POUT-006）：uncoveredPayableEntryIds
- * 的结果里去掉冲回分录后计数——冲回只是这个 Worker 已有的钱退回 PAYABLE
- *（#1311），不是新收入；不计的话一笔 120、失败一次后笔数会虚成 2。
+ * 按 Worker 数「确认弹窗笔数」（#3329，POUT-006）：在 uncoveredPayableEntryIds
+ * 结果上去掉冲回后计数（覆盖口径只在那一处）——冲回只是这个 Worker
+ * 已有的钱退回 PAYABLE（#1311），不是新收入；不计的话一笔 120、失败一次后笔数会虚成 2。
  * 建批行的 payableEntryIds 仍按 uncoveredPayableEntryIds（冲回要随下一批
  * 重新覆盖），笔数与它不再同口径。workerIds 里的每个 Worker 都有一个计数
  *（可能为 0）；名单外的 Worker 不收。常数次遍历，不对每个 Worker 各扫
@@ -126,24 +126,19 @@ export function payableIncomeEntryCounts(
   ledgerEntries: readonly LedgerEntry[],
   existingLines: readonly PayoutBatchLine[],
 ): Map<string, number> {
-  const covered = coveredPayableEntryIds(existingLines);
-  const counts = new Map<string, number>();
-  for (const workerId of workerIds) {
-    counts.set(workerId, 0);
-  }
+  const reversalIds = new Set<string>();
   for (const entry of ledgerEntries) {
-    if (
-      !entry.to.startsWith(PAYABLE_PREFIX) ||
-      covered.has(entry.id) ||
-      isPayoutReversalEntry(entry)
-    ) {
-      continue;
+    if (isPayoutReversalEntry(entry)) {
+      reversalIds.add(entry.id);
     }
-    const workerId = entry.to.slice(PAYABLE_PREFIX.length);
-    const count = counts.get(workerId);
-    if (count !== undefined) {
-      counts.set(workerId, count + 1);
-    }
+  }
+  const counts = new Map<string, number>();
+  for (const [workerId, ids] of uncoveredPayableEntryIds(
+    workerIds,
+    ledgerEntries,
+    existingLines,
+  )) {
+    counts.set(workerId, ids.filter((id) => !reversalIds.has(id)).length);
   }
   return counts;
 }
