@@ -32,11 +32,14 @@
 // 只有一份。
 //
 // 金额与币种（#1126）：succeeded / failed 事件另带金额（最小货币单位的
-// 非负整数）与 object.currency，缺失或类型不对时省略该字段。它们只用于
+// 非负整数）与 object.currency，缺失或类型不对时省略该字段。它们用于
 // 付款记录没有 intent 时的兜底关联（#523 决定 1 (c)）：离线扣款时
 // intent id 存库失败、Job 留在 pendingPayment，webhook 只能按
 // metadata.jobId 找到本单，再核对金额、币种和 Stripe Customer（#1400）；
-// 对不上不推进（#1125）。金额 succeeded 读 object.amount_received、
+// 对不上不推进（#1125）。succeeded 且付款记录上 intent 一致时也按它们
+// 核对金额币种（SYS-041）：金额少 1 分或币种不同的事件不确认、不记账，
+// 与 intent 不一致同一处理（告警后回 200 不重试）。金额 succeeded 读
+// object.amount_received、
 // failed（payment_failed / canceled）读 object.amount：自动扣款时两者
 // 相等，以后改手动 capture 时 amount 是授权额、amount_received 才是
 // 实收；失败事件的 amount_received 通常是 0。
@@ -249,11 +252,16 @@ export function parseStripeEvent(
   if (!isRecord(raw) || Array.isArray(raw)) {
     throw new StripeWebhookMalformedError(raw);
   }
-  // event.data 按类型是 { object }，同样不可信：不是对象时下面的 .object
-  // 会 TypeError 冒成 500，先判型，不是对象抛结构错误。
+  // event.data 按类型是 { object }，同样不可信：缺失或不是对象时视为
+  // 「缺 data.object」（SYS-039 拍板口径：是事件壳但缺 type 或
+  // data.object 按 ignored 回 200，包括空对象 {} 与 data 是 "x" 这类
+  // 非对象；isRecord 对数组也返回 true，data: [] 同样落到下面 object
+  // 缺失的 ignored）——不是本平台会发出的形状，但跟事件壳缺 data 一样
+  // 没有可推进的内容，回 200 让 Stripe 停止重投即可；体本身不是 JSON、
+  // 或整个体不是对象（[]、"x"、null、42）仍然抛结构错误回 400。
   const eventData: unknown = event.data;
   if (!isRecord(eventData)) {
-    throw new StripeWebhookMalformedError(eventData);
+    return { kind: "ignored" };
   }
   if (REFUND_EVENT_TYPES.has(event.type)) {
     // 同下：data.object 与 created 都是不可信输入，收窄成 unknown 判型
@@ -288,8 +296,9 @@ export function parseStripeEvent(
   ) {
     return { kind: "ignored" };
   }
-  // 金额与币种（#1126，#523 决定 1 (c)）：只在付款记录没有 intent 时
-  // 供 Core 按 metadata.jobId 兜底关联，不是推进的依据。缺失或类型不
+  // 金额与币种（#1126，#523 决定 1 (c)）：在付款记录没有 intent 时供
+  // Core 按 metadata.jobId 兜底关联；intent 一致的 succeeded 也由 Core
+  // 按它们核对金额币种（SYS-041），对不上时只告警、不推进。缺失或类型不
   // 对时只省略该字段、不判 ignored——判成 ignored 会让带 intent 的正常
   // 付款事件被丢掉（Stripe 收到 200 后不再重投）。币种原样带出、不归
   // 一化：Core 只认小写 nzd，其余一律判不符。金额读哪个字段见头注释
