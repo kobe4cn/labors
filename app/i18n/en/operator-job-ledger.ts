@@ -20,6 +20,14 @@ export default {
   "operator.jobLedger.type.variationPaymentFee": "Variation Payment Fee",
   "operator.jobLedger.type.paymentFee": "Payment Fee",
   "operator.jobLedger.type.refund": "Refund",
+  // The three Abandonment Variation refunds (#3048) have their own type
+  // keys instead of the generic "Refund" (#3660); wording aligns with
+  // operator.jobDetail.events.abandon.*.
+  "operator.jobLedger.type.variationRefund": "Variation refund",
+  "operator.jobLedger.type.variationServiceFeeRefund":
+    "Variation Service Fee refund",
+  "operator.jobLedger.type.variationPaymentFeeRefund":
+    "Variation Payment Fee refund",
   "operator.jobLedger.type.callOutFee": "Call-out Fee",
   "operator.jobLedger.type.acceptance": "Acceptance",
   "operator.jobLedger.type.dispute": "Dispute",
@@ -89,6 +97,9 @@ export default {
   "operator.jobLedger.payout.awaitingBatch": "Awaiting payout",
   // Bottom totals.
   "operator.jobLedger.totals.title": "Totals",
+  // Totals are net (decision on #3660): refunds and chargebacks already
+  // deducted, equal to the account balances — not gross inflow.
+  "operator.jobLedger.totals.net": "Net",
   // Collected is the requester-paid total: job price + platform service
   // fee + payment fee (#3003), i.e. the sum of this job's successful
   // PaymentIntents.
