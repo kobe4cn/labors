@@ -27353,11 +27353,13 @@ test.describe.serial("主链路", () => {
     const payoutsBefore = await repo.listPayouts();
     await runButton.click();
     const dialog = page.getByRole("dialog");
-    // #2812：没有 Recovery 扣回时弹窗也固定四行，扣回一行是 -NZ$0.00，
-    // Payable 等于 Actual payout。先点取消：弹窗关闭、不建批次。
+    // #3743：没有 Recovery 扣回时不显示扣回行，Payable 等于 Actual
+    // payout。先点取消：弹窗关闭、不建批次。
     await expect(dialog.getByText("Workers to pay: 1")).toBeVisible();
     await expect(dialog.getByText("Payable: NZ$120.00")).toBeVisible();
-    await expect(dialog.getByText("Recovery deducted: -NZ$0.00")).toBeVisible();
+    await expect(
+      dialog.getByText("Recovery deducted: -NZ$0.00"),
+    ).toHaveCount(0);
     await expect(dialog.getByText("Actual payout: NZ$120.00")).toBeVisible();
     await dialog.getByRole("button", { name: "Cancel" }).click();
     await expect(dialog).toBeHidden();

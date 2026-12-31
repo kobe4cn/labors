@@ -1092,8 +1092,8 @@ export default function OperatorPayoutsPage() {
       ) : null}
       {/* 涉及资金的确认（MASTER.md 第 7 节）：正文写明 Worker 数与实付
           总额，确认按钮也是实付——与批次合计同源（previewPayout，#375
-          人工决定 2）。应付 / Recovery 扣回 / 实付三行固定显示（#2812），
-          没有扣回时扣回行是 -NZ$0.00，财务核对不因数据不同换版式。 */}
+          人工决定 2）。扣回为 0 时不显示扣回行（#3743，推翻 #2812 的固定
+          四行）：-NZ$0.00 看起来像扣了钱；大于 0 时三行照常显示。 */}
       <ConfirmDialog
         open={confirmOpen}
         onOpenChange={setConfirmOpen}
@@ -1131,12 +1131,14 @@ export default function OperatorPayoutsPage() {
             {formatNzd(total, lang)}
           </span>
         </p>
-        <p>
-          {t(lang, "operator.payouts.confirm.recoveredTotal")}
-          <span className="font-semibold text-foreground">
-            -{formatNzd(recoveredTotal, lang)}
-          </span>
-        </p>
+        {recoveredTotal > 0 ? (
+          <p>
+            {t(lang, "operator.payouts.confirm.recoveredTotal")}
+            <span className="font-semibold text-foreground">
+              -{formatNzd(recoveredTotal, lang)}
+            </span>
+          </p>
+        ) : null}
         <p>
           {t(lang, "operator.payouts.confirm.payPrefix")}
           <span className="font-semibold text-foreground">
