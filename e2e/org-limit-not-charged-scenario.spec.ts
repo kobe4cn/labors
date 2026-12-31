@@ -322,12 +322,24 @@ test("Organization Member 合计超单张上限时提示并禁用发布，恰好
     // 发布成功：Organization 离线扣款的单停在 pendingPayment，回详情页
     // （没有付款页），显示 "Processing payment"；桩收到的建意图金额增量
     // 是三项合计 50000。先取基线再点，整场串行、增量就是本单的。
+    // waitForURL 对「当前 URL 已匹配」会立即返回，发单页自己就是
+    // /requester/jobs/new、同样命中 /jobs/<尾段>：谓词里排除 new，等的
+    // 才是发布后的详情页跳转，id 也不会取成 "new"。
     const amountsBefore = await stubPaymentIntentAmounts();
     await Promise.all([
-      page.waitForURL(/\/requester\/jobs\/[^/]+$/),
+      page.waitForURL(
+        (url) =>
+          /\/requester\/jobs\/[^/]+$/.test(url.pathname) &&
+          !url.pathname.endsWith("/new"),
+      ),
       page.getByRole("button", { name: "Post at this price" }).click(),
     ]);
     publishedJobId = new URL(page.url()).pathname.split("/").pop();
+    // 尾段必须是 Job 的 uuid：取成 "new" 说明等错了 URL——waitForURL 对
+    // 「当前 URL 已匹配」立即返回，finally 的清理会随之整个跳过。
+    expect(publishedJobId).toMatch(
+      /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/,
+    );
     await expect(
       page.getByText("Processing payment", { exact: true }),
     ).toBeVisible();
@@ -336,7 +348,8 @@ test("Organization Member 合计超单张上限时提示并禁用发布，恰好
   } finally {
     // 发布出的单不补到账会留在所有 Worker 的可抢列表里，干扰后面的
     // spec：先 confirmJobPayment 转 open，再走真实命令取消（写法同
-    // walkthrough 的 afterAll）。
+    // walkthrough 的 afterAll）。机构名义的单 requesterId 是 org id
+    // （ADR 0007），cancelJob 按它等值判断，要以 org 的身份取消。
     await context.close();
     if (publishedJobId !== undefined) {
       try {
@@ -349,7 +362,7 @@ test("Organization Member 合计超单张上限时提示并禁用发布，恰好
           );
         }
         if ((await repo.getJob(publishedJobId))?.status === "open") {
-          await cancelE2eJob(member.id, publishedJobId);
+          await cancelE2eJob(org.id, publishedJobId);
         }
       } catch (error) {
         console.error(`清理 Job ${publishedJobId} 失败：${String(error)}`);
