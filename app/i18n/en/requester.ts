@@ -706,6 +706,11 @@ export default {
   // 处理中）。
   "requester.jobDetail.warranty.guaranteeRefund.amount":
     "Refunded {amount} under the Guarantee",
+  // REC-012（#2975 方案 A）：退款处理中（含 failed / 作废）标题不写
+  // Refunded；与下面 processing 状态行的「Refund processing」刻意不同，
+  // e2e 按 exact 定位不撞车。
+  "requester.jobDetail.warranty.guaranteeRefund.amountProcessing":
+    "Guarantee refund of {amount} processing",
   "requester.jobDetail.warranty.guaranteeRefund.refunded":
     "Refunded to original payment method",
   "requester.jobDetail.warranty.guaranteeRefund.processing":

@@ -8,8 +8,10 @@
 // 应付是 240，50% 上限扣不到 60）；发单方提质保、工人拒绝、升级为
 // Dispute；普通运营从「Dispute」列表进证据页提交 Refund NZ$100.00 →
 // 待财务确认；财务同样从列表进同一页确认 → Resolved、Claim 显示
-//「Refunded under the Guarantee」。派发后：发单方详情页 Warranty 卡显示
-//「Refunded NZ$100.00 under the Guarantee」和「Refunded to original
+//「Refunded under the Guarantee」。派发前发单方详情页 Warranty 卡标题是
+//「Guarantee refund of NZ$100.00 processing」（#3700：处理中不写
+// Refunded）、状态行「Refund processing」。派发后：标题变为
+//「Refunded NZ$100.00 under the Guarantee」，状态行「Refunded to original
 // payment method」、通知列表恰好一条退款通知、点开落回详情；财务在该
 // Job 的 Funds ledger 看到「Guarantee payout」行 Refunded、Totals 计入
 // Refunded to requester，对账页 Guarantee 组「已退成功」（#3335 之二）
@@ -100,6 +102,8 @@ const REFUND_NOTICE = `Refund for job "${JOB_ONE_TITLE}" has been issued to your
 
 const REFUNDED_AMOUNT_TEXT = "Refunded NZ$100.00 under the Guarantee";
 const REFUNDED_STATUS_TEXT = "Refunded to original payment method";
+// 派发前（无网关记录，view 层归 processing）的标题（#3700）。
+const PROCESSING_AMOUNT_TEXT = "Guarantee refund of NZ$100.00 processing";
 const PROCESSING_STATUS_TEXT = "Refund processing";
 
 // #3040 验收的两台机型（写法同 refund-notification.spec.ts）。
@@ -471,7 +475,8 @@ test(
     await expect(recoveryRow).toHaveCount(1);
     await expect(recoveryRow.getByRole("cell").nth(2)).toHaveText("NZ$100.00");
 
-    // ---- 发单方：详情页 Warranty 卡（派发前显示 Refund processing）。----
+    // ---- 发单方：详情页 Warranty 卡（派发前标题为处理中文案、不写
+    //      Refunded，状态行 Refund processing，#3700）。----
     const requesterContext = await browser.newContext({ viewport: DESKTOP });
     const requester = await requesterContext.newPage();
     await login(requester, REQUESTER.phone, "/");
@@ -484,8 +489,11 @@ test(
       });
     await expect(warrantyCard).toHaveCount(1);
     await expect(
-      warrantyCard.getByText(REFUNDED_AMOUNT_TEXT, { exact: true }),
+      warrantyCard.getByText(PROCESSING_AMOUNT_TEXT, { exact: true }),
     ).toHaveCount(1);
+    await expect(
+      warrantyCard.getByText(REFUNDED_AMOUNT_TEXT, { exact: true }),
+    ).toHaveCount(0);
     await expect(
       warrantyCard.getByText(PROCESSING_STATUS_TEXT, { exact: true }),
     ).toHaveCount(1);
