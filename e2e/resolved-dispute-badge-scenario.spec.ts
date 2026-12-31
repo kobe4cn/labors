@@ -16,9 +16,10 @@
 // 所以每张单都要趁「已提交、未确认」时先从列表点进证据页断言
 // 「In dispute」，再确认结案、停在证据页上整页刷新断言「Resolved」。
 //
-// 徽章断言全部限定位置：Requester / Worker 的徽章在 h1 里（Worker 列表卡片
-// 上的徽章结案后仍写「In dispute」，Requester My jobs 列表 #3651 起已换成
-// Resolved、由 main-flow 断言；Worker 裁决卡里也有「Resolved」字样），
+// 徽章断言全部限定位置：Requester / Worker 的徽章在 h1 里（两边的列表
+// 也与详情页同口径了：Requester My jobs 列表 #3651 起、Worker My
+// assignments 列表 #3653 起结案行都换成 Resolved，由 main-flow 断言；
+// Worker 裁决卡里也有「Resolved」字样），
 // Operator 证据页徽章不在 h1 里，按 assignmentId 那个说明文字前紧邻的
 // span.rounded-full 定位（写法同 main-flow #2150）。Job 标题全局唯一、
 // 不含 "Resolved"、"dispute" 等词。

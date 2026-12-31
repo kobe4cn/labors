@@ -4,9 +4,13 @@
 // 领域核心；页面汇总逻辑是展示层关注点）。行只带 id / title / status /
 // isDelivery——Assignment 里的 evidence（照片 ref、备注、定位）等
 // 隐私字段不下发。#2551：行带 noShow——被判 No-show 的单（noShowAt 有值）
-// 徽章换专用文案，不再显示成普通 Abandonment 的「已退出」。
+// 徽章换专用文案，不再显示成普通 Abandonment 的「已退出」。#3653：Dispute
+// 已结案（resolvedAt 有值，集合由路由层按本页 disputed 行批量查回）的
+// disputed 行按共用口径换成 disputeResolved，并归入已完成分组——
+// Assignment 仍停在 disputed（#22 决定 2A），只改显示与分组，不改状态。
 import type { Assignment, AssignmentStatus, Job } from "../core/ports";
 import { titleContent } from "../i18n/title-content";
+import { disputeBadgeStatus } from "../ui/dispute-badge";
 
 /** 列表页的一行（只带展示需要的字段）。 */
 export interface WorkerAssignmentRow {
@@ -18,7 +22,11 @@ export interface WorkerAssignmentRow {
    * 不下发给组件（见路由里的下发行类型）。
    */
   titleLang: string;
-  status: AssignmentStatus;
+  /**
+   * #3653：比 AssignmentStatus 多一个 disputeResolved——disputed 且
+   * Dispute 已结案的行（见文件头注释），不是 Assignment 自己的状态。
+   */
+  status: AssignmentStatus | "disputeResolved";
   /**
    * 是否送货类（#1063）：按 job.category?.categoryId === "delivery"
    *（#12 决定 1）。送货类的 Check-in 是取货，路由层徽章文案不同；
@@ -45,12 +53,15 @@ export function isInProgress(status: AssignmentStatus): boolean {
 /**
  * 汇总 worker 本人的工单行：只留 workerId 匹配的 Assignment，标题与原文
  * 语言按 jobId 从 jobs 里取（取不到的跳过——没有 Job 就没有标题可展示），
- * 两组各自按 grabbedAt 倒序（最新抢的在最前）。
+ * 两组各自按 grabbedAt 倒序（最新抢的在最前）。resolvedIds（#3653）是
+ * 已结案 Dispute 的 Assignment id 集合，由路由层一次批量查回；缺省空集，
+ * 旧调用不传时行为不变。
  */
 export function workerAssignmentRows(
   workerId: string,
   jobs: Job[],
   assignments: Assignment[],
+  resolvedIds: ReadonlySet<string> = new Set(),
 ): { inProgress: WorkerAssignmentRow[]; completed: WorkerAssignmentRow[] } {
   const titleByJobId = new Map(
     jobs.map((job) => [
@@ -79,14 +90,20 @@ export function workerAssignmentRows(
       id: a.id,
       title: entry.title,
       titleLang: entry.lang,
-      status: a.status,
+      // 徽章口径（#3653）：disputed 且已结案时换 disputeResolved，与
+      // 详情页同一共用判定（dispute-badge.ts），其余原样返回。
+      status: disputeBadgeStatus(a.status, resolvedIds.has(a.id)),
       isDelivery: entry.isDelivery,
       noShow: a.noShowAt !== undefined,
     };
-    if (isInProgress(a.status)) {
-      inProgress.push(row);
-    } else {
+    // 分组先判结案（#3653）：disputeResolved 不是 AssignmentStatus，
+    // isInProgress 只认状态枚举会把结案行留在进行中；结案行与
+    // accepted / withdrawn 同归已完成。
+    const status = row.status;
+    if (status === "disputeResolved" || !isInProgress(status)) {
       completed.push(row);
+    } else {
+      inProgress.push(row);
     }
   }
   return { inProgress, completed };
