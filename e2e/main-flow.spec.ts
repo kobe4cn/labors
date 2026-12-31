@@ -35493,12 +35493,12 @@ test.describe.serial("主链路", () => {
       await expect(ownRows).toHaveCount(2);
       await expect(ownRows.nth(0)).toContainText("e2e-3178 B");
       await expect(ownRows.nth(1)).toContainText("e2e-3178 A");
-      // 「Scope」列表头与单元格各包 whitespace-nowrap、只占一行。
+      // 「Scope」列表头包 whitespace-nowrap；单元格走 DataTable 截断层（truncate 含 nowrap），都只占一行（#3669）。
       const scopeHeader = main.locator("th").nth(5);
       await expect(scopeHeader).toHaveText("Scope");
       await expect(scopeHeader.locator("span.whitespace-nowrap")).toHaveCount(1);
       await expect(
-        ownRows.nth(0).getByRole("cell").nth(5).locator("span.whitespace-nowrap"),
+        ownRows.nth(0).getByRole("cell").nth(5).locator("span.truncate"),
       ).toHaveText("Platform");
 
       // 点第一条的操作人名字：带上 actor=，只剩该操作人，出现一个标签。
