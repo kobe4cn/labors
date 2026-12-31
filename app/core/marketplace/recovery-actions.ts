@@ -173,6 +173,7 @@ export function createRecoveryActionCommands(
     },
 
     async listRecoveries() {
+      // 整表读账本：统计全平台 Recovery 余额（ADR 0012），按单读要遍历全平台的单。
       const [entries, actions] = await Promise.all([
         repo.listLedgerEntries(),
         repo.listRecoveryActions(),

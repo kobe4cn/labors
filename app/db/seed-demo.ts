@@ -692,6 +692,7 @@ async function dispatchAbandonedRefund(
   }
   const scoped = new Proxy(repo, {
     get(target, property, receiver) {
+      // 整表读账本再按单过滤：演示种子离线一次性跑，只让退款派发规则看到本单分录。
       if (property === "listLedgerEntries") {
         return async () =>
           (await target.listLedgerEntries()).filter(

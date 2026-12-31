@@ -825,6 +825,7 @@ export class InMemoryWarrantyClaimStore implements WarrantyClaimStore {
     // 已赔合计；之后查状态、查上限、改状态直到 appendLedgerEntries 之间
     // 不再有 await，检查与写入之间没有交错点（内存 fake 只保证单次调用
     // 内的原子性，跨调用并发由 PG 的行锁保证）。
+    // 整表读账本：内存 AtomicLedger 在一次原子写入里算该 Job 已赔合计；PG 走 guaranteeOccupiedForJob 按单读。
     const paidSoFar =
       cap === undefined
         ? 0
@@ -896,6 +897,7 @@ export class InMemoryWarrantyClaimStore implements WarrantyClaimStore {
     // 同 transitionWithEntries：先读账本算该 Job 已赔 / 已出资合计，
     // 之后查状态、查上限、改状态直到写入返修单之间不再有 await，
     // 检查与写入之间没有交错点（ADR 0005；跨调用并发由 PG 行锁保证）。
+    // 整表读账本：内存 AtomicLedger 在一次原子写入里算该 Job 已赔合计；PG 走 guaranteeOccupiedForJob 按单读。
     const paidSoFar = guaranteePaidForJob(
       await this.ledger.listLedgerEntries(),
       cap.jobId,
@@ -1368,6 +1370,7 @@ export class InMemoryWarrantyClaimStore implements WarrantyClaimStore {
     // 带 cap 的提交先取整份账本算该 Job 已赔 / 已出资合计，之后查
     // Dispute、判上限直到改可写列之间不再有 await，检查与写入之间没有
     // 交错点。驳回裁决不碰账本，不读。
+    // 整表读账本：内存 AtomicLedger 在一次原子写入里算该 Job 已赔合计；PG 走 guaranteeOccupiedForJob 按单读。
     const paidSoFar =
       cap === undefined || ledger === undefined
         ? 0
@@ -1432,6 +1435,7 @@ export class InMemoryWarrantyClaimStore implements WarrantyClaimStore {
     // 之后查 Dispute、查 Claim 状态、查上限直到 appendLedgerEntries
     // 之间不再有 await，检查与写入之间没有交错点。驳回结案不碰账本，
     // 不读。
+    // 整表读账本：内存 AtomicLedger 在一次原子写入里算该 Job 已赔合计；PG 走 guaranteeOccupiedForJob 按单读。
     const paidSoFar =
       refund === undefined || ledger === undefined
         ? 0

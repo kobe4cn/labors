@@ -42,9 +42,15 @@ import type { DisputeStore } from "./dispute";
 import { MAX_CLAIM_DESCRIPTION_LENGTH } from "./warranty-claim";
 import { checkInOpensAt } from "./check-in-rejected";
 import { noShowRule } from "./no-show-rule";
-import type { Assignment, AssignmentPrecondition, Job } from "./ports";
+import type {
+  Assignment,
+  AssignmentPrecondition,
+  AssignmentStatus,
+  Job,
+} from "./ports";
 import { matchesAssignmentPrecondition } from "./marketplace/shared";
 import { disputeStoreContract } from "./dispute-contract";
+import { disputePendingPageContract } from "./dispute-pending-page-contract";
 
 describe("parseWorkerBps", () => {
   it("放行 1–9999 的整数", () => {
@@ -613,6 +619,22 @@ disputeStoreContract("InMemoryDisputeStore", async () => {
       assignments.set(next.id, moved);
       return { ...moved };
     },
+    listAssignmentsByStatusOrIds: async (
+      statuses: readonly AssignmentStatus[],
+      ids: readonly string[],
+    ): Promise<Assignment[]> => {
+      // 同 InMemoryRepository 的口径（#3540）：id 命中不受状态限制、
+      // 两侧同中不重复，插入顺序（即 seq）升序
+      const wantedStatuses = new Set(statuses);
+      const wantedIds = new Set(ids);
+      const found: Assignment[] = [];
+      for (const assignment of assignments.values()) {
+        if (wantedStatuses.has(assignment.status) || wantedIds.has(assignment.id)) {
+          found.push({ ...assignment });
+        }
+      }
+      return found;
+    },
   };
   const store = new InMemoryDisputeStore(repoStub);
   return {
@@ -643,6 +665,32 @@ disputeStoreContract("InMemoryDisputeStore", async () => {
     },
     assignmentStatus: async (id) => assignments.get(id)?.status,
   };
+});
+
+// listPendingAcceptancePage 的契约（#3626）：与 PG 适配器共用同一组
+// 用例，InMemory 走真实仓库建 Assignment（契约要按 Assignment 过滤、
+// 排序与切页）。
+disputePendingPageContract(
+  "InMemoryDisputeStore.listPendingAcceptancePage（#3626 契约）",
+  async () => {
+    // 每条用例新建一套：仓库与 store 都是新实例，reset 是空操作
+    const repo = new InMemoryRepository();
+    const store = new InMemoryDisputeStore(repo);
+    return { store, repo, reset: async () => {} };
+  },
+);
+
+// #3626：分页读要按 Assignment 过滤，构造时没注入能读 Assignment 的
+// 仓库就显式报错——不能悄悄当成「没有待处理」返回空页。
+describe("InMemoryDisputeStore.listPendingAcceptancePage 未注入 repo（#3626）", () => {
+  it("构造时没传 repo 抛说明性错误，不返回空页", async () => {
+    const store = new InMemoryDisputeStore();
+    await expect(
+      store.listPendingAcceptancePage({ limit: 10, offset: 0 }),
+    ).rejects.toThrow(
+      "InMemoryDisputeStore.listPendingAcceptancePage 需要在构造时注入 repo",
+    );
+  });
 });
 
 describe("Disputes 门面（createDisputes，#423）", () => {
@@ -870,6 +918,26 @@ describe("Disputes 门面（createDisputes，#423）", () => {
     const { disputes: withRecord, assignmentId } = await disputedCtx();
     const record = await withRecord.ensure(assignmentId);
     expect(await withRecord.listAll()).toEqual([record]);
+  });
+
+  // #3626：门面把 store.listPendingAcceptancePage 原样转发（#3627 的
+  // 待处理分页路由接它）。
+  it("listPendingAcceptancePage 转发 store：空时返回空页，有未结案记录时进本页", async () => {
+    const { disputes } = await setup();
+    expect(
+      await disputes.listPendingAcceptancePage({ limit: 10, offset: 0 }),
+    ).toEqual({ entries: [], total: 0 });
+
+    const { disputes: withRecord, assignmentId } = await disputedCtx();
+    const record = await withRecord.ensure(assignmentId);
+    const page = await withRecord.listPendingAcceptancePage({
+      limit: 10,
+      offset: 0,
+    });
+    expect(page.total).toBe(1);
+    expect(page.entries).toHaveLength(1);
+    expect(page.entries[0]?.assignment.id).toBe(assignmentId);
+    expect(page.entries[0]?.record).toEqual(record);
   });
 
   it("recordRaise：上传说明照片并把 raisedBy、statement、photoRefs 写进记录（#657 验收标准 1）", async () => {

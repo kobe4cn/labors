@@ -126,6 +126,7 @@ import {
   type NoShowVerdictEvent,
 } from "../core/dispute";
 import { disputeStoreContract } from "../core/dispute-contract";
+import { disputePendingPageContract } from "../core/dispute-pending-page-contract";
 import {
   ID_NUMBER_ENC,
   identityVerificationStoreContract,
@@ -13608,9 +13609,10 @@ function sqlAndValuesOf(call: unknown[]): {
   return { text: config.text, values };
 }
 
-/** 递归收集 EXPLAIN 计划每个节点的 Node Type 与 Index Name；
- *  relationNames 传入时同时收 Relation Name，与 nodeTypes 下标对齐
- *  （判断 Seq Scan 扫的是哪张表用，#3485）。 */
+/** 递归收集 EXPLAIN 计划每个节点的 Node Type 与 Index Name（节点没有
+ *  Index Name 记空串，两个数组按节点下标对齐）；relationNames 传入时
+ *  同时收 Relation Name，与 nodeTypes 下标对齐（判断 Seq Scan 扫的是
+ *  哪张表用，#3485）。 */
 function collectPlanNodes(
   node: unknown,
   nodeTypes: string[],
@@ -13626,9 +13628,8 @@ function collectPlanNodes(
     throw new Error(`查询计划节点缺 Node Type：${JSON.stringify(node)}`);
   }
   nodeTypes.push(node["Node Type"]);
-  if ("Index Name" in node && typeof node["Index Name"] === "string") {
-    indexNames.push(node["Index Name"]);
-  }
+  const indexName = "Index Name" in node ? node["Index Name"] : "";
+  indexNames.push(typeof indexName === "string" ? indexName : "");
   if (relationNames) {
     // 与 nodeTypes 按下标对齐：没有 Relation Name 的节点（Hash、BitmapOr
     // 等）记空串，否则下标错位，Seq Scan 会对到别的表名或 undefined
@@ -16685,6 +16686,55 @@ describePg("PostgresDisputeStore（#423）", () => {
     },
   }));
 
+  // listPendingAcceptancePage 的契约（#3626）：与 InMemoryDisputeStore
+  // 共用同一组用例，Assignment 行用真实仓库建（saveJob / claimJob /
+  // transitionAssignment），每条用例前 truncate。
+  disputePendingPageContract(
+    "PostgresDisputeStore.listPendingAcceptancePage（#3626 契约）",
+    async () => ({
+      store,
+      repo: new PostgresRepository(pool),
+      reset: async () => {
+        await truncateAll(pool);
+      },
+    }),
+  );
+
+  // #3626：契约锁两边行为一致，这里锁查库次数与计划——count + 本页至多
+  // 两条（不随 Assignment / Dispute 总数增长），limit = 0 只发 count，
+  // 非法参数不碰库。
+  it("listPendingAcceptancePage 查库次数固定：本页 2 次、limit = 0 只发 1 次 count、非法参数 0 次", async () => {
+    await seedContractAssignments();
+    await store.create({
+      assignmentId: "assignment-1",
+      jobId: "job-1",
+      photoRefs: [],
+    });
+    const query = vi.spyOn(pool, "query");
+    try {
+      const page = await store.listPendingAcceptancePage({ limit: 1, offset: 0 });
+      // assignment-1（disputed + 记录未结案）与 assignment-2（disputed
+      // 无记录）都待处理，只取本页 1 行
+      expect(page.total).toBe(2);
+      expect(page.entries).toHaveLength(1);
+      expect(query).toHaveBeenCalledTimes(2);
+      query.mockClear();
+      const totalOnly = await store.listPendingAcceptancePage({
+        limit: 0,
+        offset: 0,
+      });
+      expect(totalOnly).toEqual({ entries: [], total: 2 });
+      expect(query).toHaveBeenCalledTimes(1);
+      query.mockClear();
+      await expect(
+        store.listPendingAcceptancePage({ limit: -1, offset: 0 }),
+      ).rejects.toThrow(RangeError);
+      expect(query).toHaveBeenCalledTimes(0);
+    } finally {
+      query.mockRestore();
+    }
+  });
+
   // #2692 / #1101：契约锁两边行为一致，这里锁查库次数——一条 IN 查询拿全部
   // id，不随 id 数或全平台裁定事件数增长；空列表与滤完为空都不发 SQL。
   it("overturnedNoShowAssignmentIds 查库次数是常数：1 个和多个 id 都是 1 次，空列表 0 次（#2692）", async () => {
@@ -17271,6 +17321,162 @@ describePg("PostgresDisputeStore（#423）", () => {
     expect(indexNames).toContain("bad_faith_flag_events_requester_id_seq_idx");
     expect(nodeTypes).not.toContain("Seq Scan");
     expect(nodeTypes).not.toContain("Sort");
+  });
+});
+
+// listPendingAcceptancePage EXPLAIN（#3626）：争议待处理分页的窄查询，
+// 候选集从「disputed 的行 ∪ 有 rework_ordered_at 或 kind=noShow 记录的
+// 行」出发、去重后按主键回表，assignments 不许全表扫（Watch out：5 万
+// 行量级，扫全表随存量变慢）。
+describePg("listPendingAcceptancePage EXPLAIN（PG 专属，#3626）", () => {
+  let pool: Pool;
+  let store: PostgresDisputeStore;
+
+  const NOW = new Date("2026-12-29T12:00:00.000Z");
+
+  beforeAll(async () => {
+    pool = new Pool({ connectionString: pgTestUrl() });
+    await runMigrations(pool);
+    store = new PostgresDisputeStore(pool);
+  });
+
+  afterAll(async () => {
+    await pool.end();
+  });
+
+  beforeEach(async () => {
+    await truncateAll(pool);
+  });
+
+  it("EXPLAIN 计划候选走 assignments_status_seq_idx、回表走主键，assignments 无全表扫；一次调用只发两条 SQL", async () => {
+    // 表里先有规模：4040 条噪声 Assignment 各配一张 Job（部分 accepted，
+    // 接近存量构成），目标行四条——Rework 未结案与 No-show 申诉未裁定
+    // （记录侧命中）、disputed 无记录（status 侧命中）、第二次打回后
+    // disputed 且记录还留着 Rework（两侧同中，UNION 去重不重复出行）。
+    await pool.query(
+      `INSERT INTO users (id, phone, role, created_at)
+       VALUES ('explain-requester', '+64210009999', 'requester', $1),
+              ('explain-worker', '+64210009998', 'worker', $1)`,
+      [NOW],
+    );
+    await pool.query(
+      `INSERT INTO jobs (id, requester_id, title, description, price, status,
+          time_window_start, time_window_end, published_at)
+       SELECT 'explain-job-' || g, 'explain-requester', '压测',
+          '{"text":"d","lang":"en"}', 10000, 'open', $1, $1, $1
+       FROM generate_series(0, 4043) AS g`,
+      [NOW],
+    );
+    await pool.query(
+      `INSERT INTO assignments (id, job_id, worker_id, requester_id, status, grabbed_at)
+       SELECT 'explain-a-noise-' || g, 'explain-job-' || g,
+          'explain-worker', 'explain-requester',
+          CASE WHEN g % 25 = 0 THEN 'accepted' ELSE 'withdrawn' END, $1
+       FROM generate_series(1, 4040) AS g`,
+      [NOW],
+    );
+    await pool.query(
+      `INSERT INTO assignments (id, job_id, worker_id, requester_id, status,
+          grabbed_at, disputed_at, no_show_at)
+       VALUES
+         ('explain-a-rework', 'explain-job-0', 'explain-worker',
+          'explain-requester', 'rejected', $1, NULL, NULL),
+         ('explain-a-noshow', 'explain-job-4041', 'explain-worker',
+          'explain-requester', 'withdrawn', $1, NULL, $1),
+         ('explain-a-disputed', 'explain-job-4042', 'explain-worker',
+          'explain-requester', 'disputed', $1, $1, NULL),
+         ('explain-a-back', 'explain-job-4043', 'explain-worker',
+          'explain-requester', 'disputed', $1, $1, NULL)`,
+      [NOW],
+    );
+    await pool.query(
+      `INSERT INTO disputes (assignment_id, job_id, kind, rework_ordered_at)
+       VALUES ('explain-a-rework', 'explain-job-0', 'rejection', $1),
+              ('explain-a-noshow', 'explain-job-4041', 'noShow', NULL),
+              ('explain-a-back', 'explain-job-4043', 'rejection', $1)`,
+      [NOW],
+    );
+    // ANALYZE 刷新统计：truncate 后 reltuples 归 0，不刷新规划器看不见规模差
+    await pool.query("ANALYZE assignments");
+    await pool.query("ANALYZE disputes");
+
+    const query = vi.spyOn(pool, "query");
+    let pageSql: { text: string; values: unknown[] } | undefined;
+    try {
+      const page = await store.listPendingAcceptancePage({
+        limit: 200,
+        offset: 0,
+      });
+      // count + 本页各一条；本页 SQL 取第二条去 EXPLAIN
+      expect(page.total).toBe(4);
+      expect(page.entries.map((entry) => entry.assignment.id)).toEqual([
+        "explain-a-rework",
+        "explain-a-noshow",
+        "explain-a-disputed",
+        "explain-a-back",
+      ]);
+      expect(query).toHaveBeenCalledTimes(2);
+      const [countCall, pageCall] = query.mock.calls;
+      assert(countCall !== undefined);
+      assert(pageCall !== undefined);
+      pageSql = sqlAndValuesOf(pageCall);
+    } finally {
+      query.mockRestore();
+    }
+    assert(pageSql !== undefined);
+
+    // EXPLAIN 用 pool.connect() 拿到的同一个 client：SET LOCAL 只在事务里
+    // 生效；半路抛错也不能把开着一个事务的连接还回池（写法同 #3540）。
+    // 故意不关 enable_seqscan：候选收窄的查询在默认设置下就没有全表扫，
+    // 写回「全表扫再过滤」的回归会被这里当场抓住。
+    const client = await pool.connect();
+    const nodeTypes: string[] = [];
+    const indexNames: string[] = [];
+    const relationNames: string[] = [];
+    let rolledBack = false;
+    try {
+      await client.query("BEGIN");
+      const explained = await client.query<{ "QUERY PLAN": unknown }>(
+        `EXPLAIN (FORMAT JSON) ${pageSql.text}`,
+        pageSql.values,
+      );
+      await client.query("ROLLBACK");
+      rolledBack = true;
+      const plan = explained.rows[0]?.["QUERY PLAN"];
+      assert(Array.isArray(plan));
+      const [entry] = plan;
+      assert(typeof entry === "object" && entry !== null && "Plan" in entry);
+      collectPlanNodes(entry.Plan, nodeTypes, indexNames, relationNames);
+    } finally {
+      if (!rolledBack) await client.query("ROLLBACK").catch(() => {});
+      client.release();
+    }
+
+    // 否定断言之前先断言索引名确实出现：计划坏了（比如全表扫）不能让
+    // 「没有全表扫」空过。status 侧取候选、主键回表，两个都必须在。
+    expect(indexNames).toContain("assignments_status_seq_idx");
+    expect(indexNames).toContain("assignments_pkey");
+    // assignments 上的扫描节点只许两类：按 status 索引取候选、按主键
+    // 回表。Seq Scan、以及走其他索引的 Index Scan（比如改回 OR 候选后
+    // 沿 seq 索引整表过一遍）都不许有；Bitmap Heap Scan 只是取堆层的
+    // 节点，驱动的 Bitmap Index Scan 子节点自带索引名，单独核对。
+    expect(relationNames).toHaveLength(nodeTypes.length);
+    const fullScansOnAssignments = nodeTypes.filter((type, i) => {
+      if (relationNames[i] !== "assignments") {
+        return false;
+      }
+      if (type === "Seq Scan") {
+        return true;
+      }
+      if (type === "Index Scan") {
+        return (
+          indexNames[i] !== "assignments_pkey" &&
+          indexNames[i] !== "assignments_status_seq_idx"
+        );
+      }
+      return false;
+    });
+    expect(fullScansOnAssignments).toEqual([]);
   });
 });
 

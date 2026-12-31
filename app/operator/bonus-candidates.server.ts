@@ -84,6 +84,7 @@ export async function loadBonusCandidates(
     tierRules,
   ] = await Promise.all([
     sources.repo.listJobs(),
+    // 整表读账本：Bonus 候选要整月全平台账目统计，按单读要遍历全平台的单。
     sources.repo.listLedgerEntries(),
     sources.disputes.listAll(),
     sources.repo.listWorkersWithBan(now),
