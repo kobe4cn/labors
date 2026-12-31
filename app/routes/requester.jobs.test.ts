@@ -1722,6 +1722,40 @@ describe("/requester/jobs loader：服务端分页（#3625，#3616 拆 3）", ()
     expect(data.rows.map((row) => row.id)).toEqual(expectedIds);
   });
 
+  it("越界页（?page=99 > 总页数）压回最后一页重取：listRequesterJobsPage 恰好 2 次、listJobs 0 次；合法 ?page=2 只取 1 次", async () => {
+    const { requesterJobs, cookie } = await loginRequester1();
+    const { orgA, orgB } = await seedTwoOrganizations();
+    const ids = await saveInterleavedJobs("requester-1", orgA.id, orgB.id);
+
+    const repoCounted = countingProxy(state.repo!);
+    state.repo = repoCounted.proxy;
+    const run = async (search: string) => {
+      repoCounted.reset();
+      const data = (await requesterJobs.loader(
+        getJobsLoaderArgs({ Cookie: cookie }, search),
+      )) as unknown as {
+        rows: Array<{ id: string }>;
+        page: number;
+        total: number;
+      };
+      return { data, calls: { ...repoCounted.calls } };
+    };
+
+    const overflow = await run("?page=99");
+    expect(overflow.data.page).toBe(2);
+    expect(overflow.data.total).toBe(51);
+    expect(overflow.data.rows.map((row) => row.id)).toEqual([ids[0]]);
+    expect(overflow.calls.listRequesterJobsPage).toBe(2);
+    expect(overflow.calls.listJobs).toBeUndefined();
+
+    // 合法页不重取：只取 1 次。
+    const valid = await run("?page=2");
+    expect(valid.data.page).toBe(2);
+    expect(valid.data.rows.map((row) => row.id)).toEqual([ids[0]]);
+    expect(valid.calls.listRequesterJobsPage).toBe(1);
+    expect(valid.calls.listJobs).toBeUndefined();
+  });
+
   it("已隐藏的支付失败单不出现、也不计入总数（#1413）：50 张可见 + 1 张隐藏，?page=2 压回第 1 页", async () => {
     const { requesterJobs, cookie } = await loginRequester1();
     const repo = state.repo!;
