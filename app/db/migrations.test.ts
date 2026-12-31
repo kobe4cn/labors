@@ -959,3 +959,29 @@ describe("ledger_entries 账户索引迁移：恰好两句 CREATE INDEX（#3574�
     ]);
   });
 });
+
+// #3634：退款派发退避状态的新表。迁移只许新增这一张表（建表 + 外键），
+// 不改任何已有表、不动已有数据。
+describe("refund_dispatch_attempts 迁移：一句 CREATE TABLE 加一句外键（#3634）", () => {
+  const files = migrationFiles().filter((name) => name.startsWith("0131_"));
+
+  it("drizzle 下有且只有一个 0131 迁移", () => {
+    expect(files, "drizzle/ 下应有且只有一个 0131_ 迁移").toHaveLength(1);
+  });
+
+  it("恰好建 refund_dispatch_attempts 一张表（ledger_entry_id 主键外键到 ledger_entries、job_id、attempts 默认 0、next_attempt_at、last_error_kind、updated_at），没有别的语句", () => {
+    const sql = readFileSync(`drizzle/${files[0]}`, "utf8");
+    const statements = sql.split("--> statement-breakpoint").map((s) => s.trim());
+    expect(statements).toEqual([
+      `CREATE TABLE "refund_dispatch_attempts" (
+\t"ledger_entry_id" text PRIMARY KEY NOT NULL,
+\t"job_id" text NOT NULL,
+\t"attempts" integer DEFAULT 0 NOT NULL,
+\t"next_attempt_at" timestamp with time zone,
+\t"last_error_kind" text,
+\t"updated_at" timestamp with time zone NOT NULL
+);`,
+      'ALTER TABLE "refund_dispatch_attempts" ADD CONSTRAINT "refund_dispatch_attempts_ledger_entry_id_ledger_entries_id_fk" FOREIGN KEY ("ledger_entry_id") REFERENCES "public"."ledger_entries"("id") ON DELETE no action ON UPDATE no action;',
+    ]);
+  });
+});
