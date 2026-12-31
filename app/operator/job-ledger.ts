@@ -127,9 +127,9 @@ export type JobLedgerRefundStatus = {
    *  合计（登记命令口径），失败上下文靠它保留；没有登记为 0。 */
   offlineTransferCents: Cents;
   /** 差额里已被网关外退回事件抵扣的部分（LEDG-022，#3661，展示字段）：
-   *  只在 state = shortfall 且抵扣额 > 0 时带；不动 notAutoRefundedCents
-   *  与合计（运营合计仍把这笔算在「Refund shortfall」里，与发单方页把
-   *  它抵扣进「已退」不同，是有意的）。 */
+   *  只在 state = shortfall 且抵扣额 > 0 时带；不动 notAutoRefundedCents，
+   *  合计里这笔从「Refund shortfall」移进 refundedOutsidePlatformCents
+   *  （#3716，与发单方页把它抵扣进「已退」不同，是有意的）。 */
   refundedOutsideGatewayCents?: Cents;
 };
 
@@ -174,8 +174,9 @@ export interface JobLedgerRow {
 /** 底部合计（按资金方向）：平台服务费、支付手续费是收款的分项（已包含
  *  在收款合计里，单列展示，按净额算、为 0 时页面不渲染）；其余口径互
  *  不重叠。退款合计只计实际退成功（#3427），待派发（仅未派发）、已派发
- *  等待 Stripe、差额、退款失败是它的分项（已从退款合计里排除，单列展
- *  示）：已退 + 待派发 + 已派发 + 差额 + 失败 = 退款分录总额。 */
+ *  等待 Stripe、差额、退款失败、网关外已退是它的分项（已从退款合计里
+ *  排除，单列展示）：已退 + 网关外已退 + 待派发 + 已派发 + 差额 + 失败
+ *  = 退款分录总额（差额是抵扣后的余额，#3716）。 */
 export interface JobLedgerTotals {
   collectedCents: Cents;
   /** 实际退成功的金额：网关已退 + 已登记线下转账（#3058 登记后计入
@@ -186,8 +187,12 @@ export interface JobLedgerTotals {
    *  金额计入 refundedCents。 */
   refundFailedCents: Cents;
   /** 未自动退回的差额（终态，#2335）：不会再派发，也不在 refundedCents
-   *  里（#3427 单列）。 */
+   *  里（#3427 单列）。已按下面的网关外已退抵扣后的余额（#3716）。 */
   refundShortfallCents: Cents;
+  /** 已在网关外退回的金额（#3716，读时抵扣）：差额里被网关外 succeeded
+   *  退款事件抵掉的部分（与行上 refundedOutsideGatewayCents 同源），从
+   *  refundShortfallCents 里移到这里单列；没有抵扣时为 0、页面不渲染。 */
+  refundedOutsidePlatformCents: Cents;
   /** 还没派发到网关的退款（无网关记录或已派发余额之外的未派发部分）：
    *  派发后先进 refundDispatchedCents、网关确认成功后回到 refundedCents
    *  （#3427 单列，不再计入已退）。 */
@@ -568,6 +573,7 @@ export function jobLedgerRows(
     refundedCents: 0,
     refundFailedCents: 0,
     refundShortfallCents: 0,
+    refundedOutsidePlatformCents: 0,
     refundProcessingCents: 0,
     refundDispatchedCents: 0,
     paidToWorkerCents: 0,
@@ -642,8 +648,9 @@ export function jobLedgerRows(
   // 差额里已在网关外退回的部分（LEDG-022，#3661）：行已按时间正序（取
   // 消单写分录顺序就是 Job 价格 → 服务费 → 支付手续费，与发单方页同一
   // 行序），把有差额的行一次交给 offsetExternalRefunds 按行序抵扣，抵扣
-  // 额记进展示字段 refundedOutsideGatewayCents——不动 notAutoRefundedCents
-  // 与合计（合计的累加在上面已经做完，这里只改行）。「网关外登记」的行
+  // 额记进展示字段 refundedOutsideGatewayCents；合计里这笔从差额移进
+  // refundedOutsidePlatformCents、从 refundShortfallCents 里扣掉
+  // （#3716），行上的 notAutoRefundedCents 不动。「网关外登记」的行
   // （state = external，退款号本身命中事件）金额已计入已退，不重复抵扣。
   if (externalByIntent.size > 0) {
     const pending: {
@@ -685,6 +692,10 @@ export function jobLedgerRows(
           ...line.refund,
           refundedOutsideGatewayCents: offset,
         };
+        // 合计同步抵扣（#3716）：这笔不再算在「Refund shortfall」里，
+        // 单列进「Refunded outside platform」。
+        totals.refundedOutsidePlatformCents += offset;
+        totals.refundShortfallCents -= offset;
       }
     });
   }

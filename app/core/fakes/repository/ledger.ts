@@ -612,12 +612,18 @@ export class InMemoryLedgerStore
       return { previousStatus: undefined, status: input.status };
     }
     const previousStatus = existing.status;
-    // failed / canceled 是终态：不再改回别的状态；事件时间早于已存
-    // updatedAt 的（迟到的旧事件）不覆盖新状态。两种情况行都原样不动
-    // （与 PG 的 UPDATE … WHERE status not in (…) and updated_at <= at 同语义）
+    // 状态只前进（REF-040）：failed / canceled 是终态，不再改回别的
+    // 状态；已存 succeeded 后晚到的 pending / requires_action 也忽略
+    // （Stripe 的 event.created 只精确到秒，同一秒到达的事件不能按
+    // 「相等时后到者覆盖」盖掉已存的 succeeded）；事件时间早于已存
+    // updatedAt 的（迟到的旧事件）不覆盖新状态。三种情况行都原样不动
+    // （与 PG 的 UPDATE … WHERE 同语义）
+    const latePending =
+      input.status === "pending" || input.status === "requires_action";
     if (
       previousStatus !== "failed" &&
       previousStatus !== "canceled" &&
+      !(previousStatus === "succeeded" && latePending) &&
       existing.updatedAt.getTime() <= input.at.getTime()
     ) {
       existing.status = input.status;

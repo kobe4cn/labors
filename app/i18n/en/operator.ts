@@ -331,12 +331,21 @@ export default {
   "operator.payouts.bonus.amountHelp":
     "Between NZ$0.01 and NZ$1,000.",
   "operator.payouts.bonus.reason": "Reason",
+  // Character counter and over-limit hint for the reason box (POUT-022,
+  // same approach as the payout result reason): {count} / {max} are
+  // replaced by the page (t() doesn't interpolate); the count uses the
+  // trimmed length, matching the action's reasonTooLong check.
+  "operator.payouts.bonus.reasonCount": "{count}/{max} characters",
+  "operator.payouts.bonus.reasonTooLongHint":
+    "The reason is over the {max}-character limit. Shorten it to grant the bonus.",
   "operator.payouts.bonus.submit": "Grant bonus",
   "operator.payouts.bonus.submitting": "Granting…",
   "operator.payouts.bonus.success": "Additional Bonus granted.",
   "operator.payouts.bonus.error.amount":
     "Enter an amount between NZ$0.01 and NZ$1,000.",
   "operator.payouts.bonus.error.reason": "Enter a reason for this bonus.",
+  "operator.payouts.bonus.error.reasonTooLong":
+    "The reason is over the {max}-character limit, so the bonus was not granted. Shorten the reason and grant the bonus again.",
   "operator.payouts.bonus.error.workerNotFound":
     "No Worker with this id was found. Check the id and try again.",
   "operator.payouts.bonus.error.invalidIntent":

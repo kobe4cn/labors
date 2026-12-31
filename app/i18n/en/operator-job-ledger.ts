@@ -142,6 +142,11 @@ export default {
   // to the gateway — both excluded from the refunded total above, subitems
   // of it (#3427); hidden when zero.
   "operator.jobLedger.totals.refundShortfall": "Refund shortfall",
+  // The offset part of the shortfall refunded outside the platform
+  // (#3716), already deducted from the Refund shortfall line above and
+  // shown on its own row; hidden when zero.
+  "operator.jobLedger.totals.refundedOutsidePlatform":
+    "Refunded outside platform",
   "operator.jobLedger.totals.refundProcessing": "Refund awaiting dispatch",
   // Dispatched to the gateway, waiting for Stripe to confirm (REF-050) —
   // the dispatched part of the processing balance above; hidden when zero.

@@ -126,6 +126,9 @@ const zhCN: Record<keyof typeof enOperatorJobLedger, string> = {
   // 未自动退回的差额（终态）与还没派发到网关的退款，都已从上面的退款
   // 合计里排除、单列展示（#3427）；为 0 时不显示。
   "operator.jobLedger.totals.refundShortfall": "未自动退回",
+  // 差额里已在网关外退回的部分（#3716）：已从上面的未自动退回行里扣掉、
+  // 单列展示；为 0 时不显示。
+  "operator.jobLedger.totals.refundedOutsidePlatform": "网关外已退",
   "operator.jobLedger.totals.refundProcessing": "待派发",
   // 已派发到网关、等 Stripe 确认（REF-050）——上面待派发行里已派发的
   // 那部分，单列展示；为 0 时不显示。

@@ -80,6 +80,7 @@ const ZERO_TOTALS: JobLedgerTotals = {
   refundedCents: 0,
   refundFailedCents: 0,
   refundShortfallCents: 0,
+  refundedOutsidePlatformCents: 0,
   refundProcessingCents: 0,
   refundDispatchedCents: 0,
   paidToWorkerCents: 0,
@@ -499,6 +500,7 @@ describe("/operator/jobs/:jobId/ledger 渲染：支付手续费（#2995）", () 
     refundedCents: 0,
     refundFailedCents: 0,
     refundShortfallCents: 0,
+    refundedOutsidePlatformCents: 0,
     refundProcessingCents: 200,
     refundDispatchedCents: 0,
     paidToWorkerCents: 0,
@@ -621,6 +623,7 @@ describe("/operator/jobs/:jobId/ledger 渲染：合计区的退款失败行（LE
     refundedCents: 0,
     refundFailedCents: 12000,
     refundShortfallCents: 0,
+    refundedOutsidePlatformCents: 0,
     refundProcessingCents: 0,
     refundDispatchedCents: 0,
     paidToWorkerCents: 3000,
@@ -697,6 +700,7 @@ describe("/operator/jobs/:jobId/ledger 渲染：线下转账登记（#3058）", 
     refundedCents: 12000,
     refundFailedCents: 0,
     refundShortfallCents: 0,
+    refundedOutsidePlatformCents: 0,
     refundProcessingCents: 0,
     refundDispatchedCents: 0,
     paidToWorkerCents: 3000,
@@ -843,6 +847,7 @@ describe("/operator/jobs/:jobId/ledger 渲染：Totals 与分录一致、退款�
     refundedCents: 11900 + 600 + 370,
     refundFailedCents: 0,
     refundShortfallCents: 100,
+    refundedOutsidePlatformCents: 0,
     refundProcessingCents: 0,
     refundDispatchedCents: 0,
     paidToWorkerCents: 0,
@@ -1237,7 +1242,10 @@ describe("/operator/jobs/:jobId/ledger 渲染：Abandonment Variation 退款单�
   // 首付三笔 + Variation 三笔 + 三条开始前放弃的退款（memo 用核心常量）：
   // 行数据直接取 jobLedgerRows 的输出，类型键或退款状态口径改动时这里
   // 也会变红。
-  function abandonmentRefundRows(): RowData[] {
+  // withNormalJobPriceRefund：再加一条普通 Job 价格退款（来源 SECURED、
+  // 通用 Refund memo，字面量见 app/core/job-refund.ts「Refund Secured
+  // Amount」），只给回归用例用，原用例的行数据不变。
+  function abandonmentRefundRows(withNormalJobPriceRefund = false): RowData[] {
     const paidAt = new Date("2027-01-01T10:00:00Z");
     const variationAt = new Date("2027-01-02T10:00:00Z");
     const refundAt = new Date("2027-01-03T10:00:00Z");
@@ -1323,6 +1331,19 @@ describe("/operator/jobs/:jobId/ledger 渲染：Abandonment Variation 退款单�
         jobId: "job-1",
         memo: ABANDONMENT_VARIATION_PAYMENT_FEE_MEMO,
       },
+      ...(withNormalJobPriceRefund
+        ? [
+            {
+              id: "a-r-jobprice",
+              at: new Date("2027-01-03T10:03:00Z"),
+              from: "SECURED:job-1",
+              to: "REQUESTER:r-1",
+              amount: 12000,
+              jobId: "job-1",
+              memo: "Refund Secured Amount",
+            },
+          ]
+        : []),
     ];
     const { rows } = jobLedgerRows(
       "job-1",
@@ -1342,6 +1363,7 @@ describe("/operator/jobs/:jobId/ledger 渲染：Abandonment Variation 退款单�
       "2027-01-03 10:00",
       "2027-01-03 10:01",
       "2027-01-03 10:02",
+      ...(withNormalJobPriceRefund ? ["2027-01-03 10:03"] : []),
     ];
     return rows.map(({ at: _at, ...row }, i) => ({
       ...row,
@@ -1376,12 +1398,16 @@ describe("/operator/jobs/:jobId/ledger 渲染：Abandonment Variation 退款单�
       ).toHaveLength(1);
     }
     expect(typeCellOf(html, "2027-01-03 10:00")).toBe("Variation 退款");
+    // REF-016：类型格显式不再是旧的「工单价格」文案（逐格断言）。
+    expect(typeCellOf(html, "2027-01-03 10:00")).not.toContain("工单价格");
     expect(typeCellOf(html, "2027-01-03 10:01")).toBe(
       "Variation 平台服务费退款",
     );
+    expect(typeCellOf(html, "2027-01-03 10:01")).not.toContain("工单价格");
     expect(typeCellOf(html, "2027-01-03 10:02")).toBe(
       "Variation 支付手续费退款",
     );
+    expect(typeCellOf(html, "2027-01-03 10:02")).not.toContain("工单价格");
     // 通用「退款」只出现在既有 Refund 前缀的文案里：这一页没有别的
     // 退款行，通用类型格不再出现（新键不吃掉 Refund 前缀的对照）。
     expect(html).not.toMatch(/<td[^>]*>退款<\/td>/);
@@ -1398,6 +1424,66 @@ describe("/operator/jobs/:jobId/ledger 渲染：Abandonment Variation 退款单�
       totals: ZERO_TOTALS,
     });
 
+    // 三行都定位到（各一个）再比内容（与 zh-CN 用例同一口径）。
+    for (const atText of [
+      "2027-01-03 10:00",
+      "2027-01-03 10:01",
+      "2027-01-03 10:02",
+    ]) {
+      expect(
+        html.split("<tr").filter((c) => c.includes(atText)),
+      ).toHaveLength(1);
+    }
+    expect(typeCellOf(html, "2027-01-03 10:00")).toBe("Variation refund");
+    // REF-016：类型格显式不再是旧的「Job Price」文案（逐格断言）。
+    expect(typeCellOf(html, "2027-01-03 10:00")).not.toContain("Job Price");
+    expect(typeCellOf(html, "2027-01-03 10:01")).toBe(
+      "Variation Service Fee refund",
+    );
+    expect(typeCellOf(html, "2027-01-03 10:01")).not.toContain("Job Price");
+    expect(typeCellOf(html, "2027-01-03 10:02")).toBe(
+      "Variation Payment Fee refund",
+    );
+    expect(typeCellOf(html, "2027-01-03 10:02")).not.toContain("Job Price");
+    expect(html).not.toMatch(/<td[^>]*>Refund<\/td>/);
+    const statusCell = html
+      .split("<tr")
+      .find((chunk) => chunk.includes("2027-01-03 10:01"));
+    expect(statusCell).toContain("Awaiting dispatch");
+  });
+
+  it("zh-CN：同页普通 Job 价格退款行仍是 退款 · 工单价格，Variation 三行不受影响（回归）", () => {
+    const html = renderPage("zh-CN", {
+      rows: abandonmentRefundRows(true),
+      totals: ZERO_TOTALS,
+    });
+
+    // 普通退款行（来源 SECURED、通用 Refund memo）先定位到且唯一。
+    expect(
+      html.split("<tr").filter((c) => c.includes("2027-01-03 10:03")),
+    ).toHaveLength(1);
+    // 它的类型格走统一的 Refund 键，不吃掉 Variation 独立键。
+    expect(typeCellOf(html, "2027-01-03 10:03")).toBe("退款 · 工单价格");
+    // Variation 三行仍是独立文案。
+    expect(typeCellOf(html, "2027-01-03 10:00")).toBe("Variation 退款");
+    expect(typeCellOf(html, "2027-01-03 10:01")).toBe(
+      "Variation 平台服务费退款",
+    );
+    expect(typeCellOf(html, "2027-01-03 10:02")).toBe(
+      "Variation 支付手续费退款",
+    );
+  });
+
+  it("en：same-page normal Job Price refund row still shows Refund · Job Price, Variation rows unchanged (regression)", () => {
+    const html = renderPage("en", {
+      rows: abandonmentRefundRows(true),
+      totals: ZERO_TOTALS,
+    });
+
+    expect(
+      html.split("<tr").filter((c) => c.includes("2027-01-03 10:03")),
+    ).toHaveLength(1);
+    expect(typeCellOf(html, "2027-01-03 10:03")).toBe("Refund · Job Price");
     expect(typeCellOf(html, "2027-01-03 10:00")).toBe("Variation refund");
     expect(typeCellOf(html, "2027-01-03 10:01")).toBe(
       "Variation Service Fee refund",
@@ -1405,11 +1491,6 @@ describe("/operator/jobs/:jobId/ledger 渲染：Abandonment Variation 退款单�
     expect(typeCellOf(html, "2027-01-03 10:02")).toBe(
       "Variation Payment Fee refund",
     );
-    expect(html).not.toMatch(/<td[^>]*>Refund<\/td>/);
-    const statusCell = html
-      .split("<tr")
-      .find((chunk) => chunk.includes("2027-01-03 10:01"));
-    expect(statusCell).toContain("Awaiting dispatch");
   });
 
   it("zh-CN：合计 heading 旁有 净额 标注（heading 外面），heading 可访问名仍是 合计", () => {
@@ -1437,10 +1518,15 @@ describe("/operator/jobs/:jobId/ledger 渲染：Abandonment Variation 退款单�
 });
 
 describe("/operator/jobs/:jobId/ledger 渲染：差额已在网关外退回（LEDG-022，#3661）", () => {
-  // 行数据直接取 jobLedgerRows 的输出（同 #3660 describe）：抵扣口径或
-  // 状态格分支改动时这里也会变红。一条 NZ$120 单的价格退款行：网关退了
-  // 119、差额 1，网关外退回事件抵扣（参数给事件金额）。
-  function offsetShortfallRow(externalCents: number): RowData[] {
+  // 行数据与合计直接取 jobLedgerRows 的输出（同 #3660 describe）：抵扣
+  // 口径或状态格分支改动时这里也会变红；合计按 #3716 的口径（抵扣部分
+  // 从 Refund shortfall 移进 Refunded outside platform）。一条 NZ$120 单
+  // 的价格退款行：网关退了 119、差额 1，网关外退回事件抵扣（参数给事件
+  // 金额）。
+  function offsetShortfallFixtures(externalCents: number): {
+    rows: RowData[];
+    totals: JobLedgerTotals;
+  } {
     const entries: LedgerEntry[] = [
       {
         id: "x-price",
@@ -1489,7 +1575,7 @@ describe("/operator/jobs/:jobId/ledger 渲染：差额已在网关外退回（LE
       ],
       outcomes,
     );
-    const { rows } = jobLedgerRows(
+    const { rows, totals } = jobLedgerRows(
       "job-1",
       entries,
       outcomes,
@@ -1498,21 +1584,18 @@ describe("/operator/jobs/:jobId/ledger 渲染：差额已在网关外退回（LE
       new Set(),
       externalByIntent,
     );
-    return rows.map(({ at: _at, ...row }) => ({
-      ...row,
-      atText: "2027-01-02 10:00",
-    }));
+    return {
+      rows: rows.map(({ at: _at, ...row }) => ({
+        ...row,
+        atText: "2027-01-02 10:00",
+      })),
+      totals,
+    };
   }
 
   it("zh-CN 全额抵扣：状态格是 已在网关外退回，不出现 差额 / 未自动退回", () => {
-    const html = renderPage("zh-CN", {
-      rows: offsetShortfallRow(100),
-      totals: {
-        ...ZERO_TOTALS,
-        refundedCents: 11900,
-        refundShortfallCents: 100,
-      },
-    });
+    const { rows, totals } = offsetShortfallFixtures(100);
+    const html = renderPage("zh-CN", { rows, totals });
 
     const cell = statusCellOf(html, "2027-01-02 10:00");
     expect(cell).toContain("已在网关外退回");
@@ -1522,14 +1605,8 @@ describe("/operator/jobs/:jobId/ledger 渲染：差额已在网关外退回（LE
   });
 
   it("en 全额抵扣：status cell is Refunded outside the gateway, no shortfall wording", () => {
-    const html = renderPage("en", {
-      rows: offsetShortfallRow(100),
-      totals: {
-        ...ZERO_TOTALS,
-        refundedCents: 11900,
-        refundShortfallCents: 100,
-      },
-    });
+    const { rows, totals } = offsetShortfallFixtures(100);
+    const html = renderPage("en", { rows, totals });
 
     const cell = statusCellOf(html, "2027-01-02 10:00");
     expect(cell).toContain("Refunded outside the gateway");
@@ -1538,14 +1615,8 @@ describe("/operator/jobs/:jobId/ledger 渲染：差额已在网关外退回（LE
   });
 
   it("zh-CN 部分抵扣：状态格三段 已退 · 已在网关外退回 · 差额，金额各段可对上", () => {
-    const html = renderPage("zh-CN", {
-      rows: offsetShortfallRow(40),
-      totals: {
-        ...ZERO_TOTALS,
-        refundedCents: 11900,
-        refundShortfallCents: 100,
-      },
-    });
+    const { rows, totals } = offsetShortfallFixtures(40);
+    const html = renderPage("zh-CN", { rows, totals });
 
     const cell = statusCellOf(html, "2027-01-02 10:00");
     expect(cell).toContain("已退 NZ$119.00");
@@ -1554,18 +1625,176 @@ describe("/operator/jobs/:jobId/ledger 渲染：差额已在网关外退回（LE
   });
 
   it("en 部分抵扣：three segments refunded · refunded outside the gateway · shortfall", () => {
-    const html = renderPage("en", {
-      rows: offsetShortfallRow(40),
-      totals: {
-        ...ZERO_TOTALS,
-        refundedCents: 11900,
-        refundShortfallCents: 100,
-      },
-    });
+    const { rows, totals } = offsetShortfallFixtures(40);
+    const html = renderPage("en", { rows, totals });
 
     const cell = statusCellOf(html, "2027-01-02 10:00");
     expect(cell).toContain("NZ$119.00 refunded");
     expect(cell).toContain("NZ$0.40 refunded outside the gateway");
     expect(cell).toContain("shortfall NZ$0.60");
+  });
+
+  // AC2（#3716）：订单 120.00 / 6.00 / 3.70、网关外退 50.00 抵完三条
+  // 差额的 Totals 卡：网关外已退单列一行，Refund shortfall 不出现。行与
+  // 合计同出 jobLedgerRows（差额 4030 / 600 / 370，平台实退 7970），按
+  // 行序抵扣完。
+  function acOffsetFixtures(externalCents: number): {
+    rows: RowData[];
+    totals: JobLedgerTotals;
+  } {
+    const entries: LedgerEntry[] = [
+      {
+        id: "ac-price",
+        at: new Date("2027-01-02T10:00:00Z"),
+        from: "SECURED:job-1",
+        to: "REQUESTER:r-1",
+        amount: 12000,
+        jobId: "job-1",
+        memo: "Refund Secured Amount",
+      },
+      {
+        id: "ac-fee",
+        at: new Date("2027-01-02T10:01:00Z"),
+        from: "FEE",
+        to: "REQUESTER:r-1",
+        amount: 600,
+        jobId: "job-1",
+        memo: "Refund Service Fee",
+      },
+      {
+        id: "ac-payfee",
+        at: new Date("2027-01-02T10:02:00Z"),
+        from: "PAYMENT_FEE",
+        to: "REQUESTER:r-1",
+        amount: 370,
+        jobId: "job-1",
+        memo: "Refund Payment Fee",
+      },
+    ];
+    const outcomes = {
+      refunds: [
+        {
+          ledgerEntryId: "ac-price",
+          jobId: "job-1",
+          paymentIntentId: "pi_ac",
+          amount: 7970,
+          reference: "re_pf_ac",
+        },
+      ],
+      shortfalls: [
+        {
+          ledgerEntryId: "ac-price",
+          jobId: "job-1",
+          paymentIntentId: "pi_ac",
+          entryAmount: 12000,
+          refundedAmount: 7970,
+          shortfall: 4030,
+        },
+        {
+          ledgerEntryId: "ac-fee",
+          jobId: "job-1",
+          paymentIntentId: "pi_ac",
+          entryAmount: 600,
+          refundedAmount: 0,
+          shortfall: 600,
+        },
+        {
+          ledgerEntryId: "ac-payfee",
+          jobId: "job-1",
+          paymentIntentId: "pi_ac",
+          entryAmount: 370,
+          refundedAmount: 0,
+          shortfall: 370,
+        },
+      ],
+      parts: [],
+      offlineTransfers: [],
+    };
+    const externalByIntent = externalRefundsByIntent(
+      [
+        {
+          refundId: "re_ext_ac",
+          paymentIntentId: "pi_ac",
+          amount: externalCents,
+          origin: "external",
+          status: "succeeded",
+          recordedAt: new Date("2027-01-03T10:00:00Z"),
+          updatedAt: new Date("2027-01-03T10:00:00Z"),
+        },
+      ],
+      outcomes,
+    );
+    const { rows, totals } = jobLedgerRows(
+      "job-1",
+      entries,
+      outcomes,
+      [],
+      new Set(),
+      new Set(),
+      externalByIntent,
+    );
+    const atTexts: Record<string, string> = {
+      "ac-price": "2027-01-02 10:00",
+      "ac-fee": "2027-01-02 10:01",
+      "ac-payfee": "2027-01-02 10:02",
+    };
+    return {
+      rows: rows.map(({ at: _at, ...row }) => ({
+        ...row,
+        atText: atTexts[row.id] ?? "2027-01-02 10:00",
+      })),
+      totals,
+    };
+  }
+
+  /** 合计卡（dl 全页唯一）。 */
+  function totalsDl(html: string): string {
+    expect(html.match(/<dl/g) ?? []).toHaveLength(1);
+    const dl = html.match(/<dl[\s\S]*?<\/dl>/)?.[0] ?? "";
+    expect(dl).not.toBe("");
+    return dl;
+  }
+
+  it("zh-CN 全额抵扣：合计有 网关外已退 50.00 一行，未自动退回 行不出现", () => {
+    const { rows, totals } = acOffsetFixtures(5000);
+    // 夹具先自证：totals 是 #3716 口径（抵扣部分已移出 shortfall）。
+    expect(totals.refundedOutsidePlatformCents).toBe(5000);
+    expect(totals.refundShortfallCents).toBe(0);
+    expect(totals.refundedCents).toBe(7970);
+    const html = renderPage("zh-CN", { rows, totals });
+
+    const dl = totalsDl(html);
+    // 按元素断言：该行存在且唯一，金额 50.00 跟在同一行里。
+    expect(dl.match(/<dt[^>]*>网关外已退<\/dt>/g) ?? []).toHaveLength(1);
+    expect(dl).toMatch(/网关外已退[\s\S]*?NZ\$50\.00/);
+    expect(dl).not.toContain("未自动退回");
+    // Refunded 仍只算平台实退 79.70（不含网关外部分）。
+    expect(dl).toMatch(/退款合计[\s\S]*?NZ\$79\.70/);
+  });
+
+  it("en 全额抵扣：totals have one Refunded outside platform row of 50.00, no Refund shortfall row", () => {
+    const { rows, totals } = acOffsetFixtures(5000);
+    const html = renderPage("en", { rows, totals });
+
+    const dl = totalsDl(html);
+    expect(
+      dl.match(/<dt[^>]*>Refunded outside platform<\/dt>/g) ?? [],
+    ).toHaveLength(1);
+    expect(dl).toMatch(/Refunded outside platform[\s\S]*?NZ\$50\.00/);
+    expect(dl).not.toMatch(/<dt[^>]*>Refund shortfall<\/dt>/);
+    expect(dl).toMatch(/Refunded to requester[\s\S]*?NZ\$79\.70/);
+  });
+
+  it("zh-CN 网关外只有 30.00：网关外已退 30.00 与未自动退回 20.00 两行都在", () => {
+    const { rows, totals } = acOffsetFixtures(3000);
+    expect(totals.refundedOutsidePlatformCents).toBe(3000);
+    expect(totals.refundShortfallCents).toBe(2000);
+    const html = renderPage("zh-CN", { rows, totals });
+
+    const dl = totalsDl(html);
+    expect(dl.match(/<dt[^>]*>网关外已退<\/dt>/g) ?? []).toHaveLength(1);
+    expect(dl).toMatch(/网关外已退[\s\S]*?NZ\$30\.00/);
+    expect(dl.match(/<dt[^>]*>未自动退回<\/dt>/g) ?? []).toHaveLength(1);
+    expect(dl).toMatch(/未自动退回[\s\S]*?NZ\$20\.00/);
   });
 });

@@ -25328,6 +25328,103 @@ test.describe.serial("主链路", () => {
     }
   });
 
+  // 机翻译文对照原文规整（#3742，#3648 拆 6，I18N-012/018，票面 Browser
+  // check）：上游是回 503 的桩（#1359），把真实 Google 翻译的「问题输出」
+  // 原样预置进 content_translations，走缓存命中路径的规整（命中时也规整、
+  // 不回写）。I18N-012：中文标题、en Worker，缓存里是首字母小写且末尾多
+  // 句号的译文，h2 显示首字母大写、无句号，并带「Machine translated」。
+  // I18N-018：标题「Clear the gutters <b>now</b>」、zh-CN Worker，缓存里
+  // 是丢了开头 <b> 的「立即清理屋檐排水沟</b>」，h2 里不出现单独的 </b>，
+  // 也没有真的 <b> 元素；展开「查看原文」是字面的原标题。iPhone 15 视口。
+  // 结束删缓存、切回英文；新发的单放这里，不进前面用例的列表与统计断言。
+  test("Worker 抢单详情：机翻标题对照原文规整——en 首字母大写去多余句号、不显示残缺标签（#3742）", async ({
+    browser,
+  }) => {
+    const zhTitle = "修剪院子里的树篱并清理落叶";
+    const enTitle = "Clear the gutters <b>now</b>";
+    const zhJob = await publishE2eJob(
+      "requester-1",
+      zhTitle,
+      "general-repair",
+      undefined,
+      { text: "院子里的树篱需要修剪整齐，落叶扫起来装袋带走。", lang: "zh-CN" },
+    );
+    const enJob = await publishE2eJob(
+      "requester-1",
+      enTitle,
+      "general-repair",
+      undefined,
+      { text: "Clear leaves out of the front and back gutters.", lang: "en" },
+    );
+    const zhSourceHash = sourceHashOf({ text: zhTitle, lang: "zh-CN" });
+    const enSourceHash = sourceHashOf({ text: enTitle, lang: "en" });
+    const upsert = `insert into content_translations (source_hash, target_lang, translated, created_at)
+       values ($1, $2, $3, now())
+       on conflict (source_hash, target_lang) do update set translated = excluded.translated`;
+    await pool.query(upsert, [
+      zhSourceHash,
+      "en",
+      "trim the hedges in the yard and clear away the fallen leaves.",
+    ]);
+    await pool.query(upsert, [enSourceHash, "zh-CN", "立即清理屋檐排水沟</b>"]);
+    const context = await browser.newContext({
+      baseURL: process.env.E2E_BASE_URL,
+      viewport: { width: 393, height: 852 },
+      deviceScaleFactor: 3,
+    });
+    try {
+      const worker = await context.newPage();
+      await login(worker, WORKER2_PHONE, `/worker/jobs/${zhJob.id}`);
+      await switchLang(worker, "en", `/worker/jobs/${zhJob.id}`);
+
+      // I18N-012：首字母大写、末尾没有多出的句号，带机翻标记。
+      const h2 = worker.getByRole("heading", { level: 2 });
+      await expect(h2).toHaveCount(1);
+      await expect(
+        h2.getByText("Machine translated", { exact: true }),
+      ).toBeVisible();
+      await expect(h2).toHaveText(
+        "Trim the hedges in the yard and clear away the fallen leavesMachine translated",
+      );
+      await worker.screenshot({
+        path: "test-results/worker-3742-i18n012-iphone15.png",
+      });
+
+      // I18N-018：zh-CN Worker 看英文标题，残缺的 </b> 被删掉。
+      await switchLang(worker, "zh-CN", `/worker/jobs/${enJob.id}`);
+      await expect(h2.getByText("机器翻译", { exact: true })).toBeVisible();
+      await expect(h2).toHaveText("立即清理屋檐排水沟机器翻译");
+      await expect(h2).not.toContainText("<b>");
+      await expect(h2).not.toContainText("</b>");
+      await expect(h2.locator("b")).toHaveCount(0);
+      // 原标题按字面文本显示（没有真的加粗元素）。
+      await worker.getByText("查看原文", { exact: true }).click();
+      await expect(worker.getByText(enTitle, { exact: true })).toBeVisible();
+      await expect(worker.locator("body b")).toHaveCount(0);
+      await worker.screenshot({
+        path: "test-results/worker-3742-i18n018-iphone15.png",
+      });
+
+      // 命中时只规整显示、不回写：缓存里仍是上游原样的译文。
+      const cached = await pool.query<{ translated: string }>(
+        `select translated from content_translations
+         where source_hash = $1 and target_lang = 'zh-CN'`,
+        [enSourceHash],
+      );
+      expect(cached.rows[0]?.translated).toBe("立即清理屋檐排水沟</b>");
+    } finally {
+      await pool.query(
+        `delete from content_translations
+         where (source_hash = $1 and target_lang = 'en')
+            or (source_hash = $2 and target_lang = 'zh-CN')`,
+        [zhSourceHash, enSourceHash],
+      );
+      const page = context.pages()[0];
+      if (page !== undefined) await switchLang(page, "en", "/worker");
+      await context.close();
+    }
+  });
+
   // 标题单独识别语言（#3679，#3648 拆 3）：Requester 端同口径——英文标题、
   // 中文描述的单，发单方工单列表与 Job 详情的标题按标题自己的语言（en）
   // 翻译。上游是回 503 的桩（#1359），译文预置进 content_translations
@@ -27496,11 +27593,12 @@ test.describe.serial("主链路", () => {
     const payoutsBefore = await repo.listPayouts();
     await runButton.click();
     const dialog = page.getByRole("dialog");
-    // #2812：没有 Recovery 扣回时弹窗也固定四行，扣回一行是 -NZ$0.00，
-    // Payable 等于 Actual payout。先点取消：弹窗关闭、不建批次。
+    // #3743：没有 Recovery 扣回时不显示扣回行，Payable 等于 Actual
+    // payout。先点取消：弹窗关闭、不建批次。
     await expect(dialog.getByText("Workers to pay: 1")).toBeVisible();
     await expect(dialog.getByText("Payable: NZ$120.00")).toBeVisible();
-    await expect(dialog.getByText("Recovery deducted: -NZ$0.00")).toBeVisible();
+    // 按标签前缀否定：不论金额怎么格式化，扣回行都不该出现。
+    await expect(dialog.getByText(/^Recovery deducted/)).toHaveCount(0);
     await expect(dialog.getByText("Actual payout: NZ$120.00")).toBeVisible();
     await dialog.getByRole("button", { name: "Cancel" }).click();
     await expect(dialog).toBeHidden();
