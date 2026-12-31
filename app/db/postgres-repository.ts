@@ -1239,6 +1239,7 @@ function requesterMarkFromRow(row: RequesterMarkRow): RequesterMark {
     workerId: row.workerId,
     kind: row.kind,
     createdAt: row.createdAt,
+    markedBy: row.markedBy,
   };
 }
 
@@ -6904,16 +6905,18 @@ export class PostgresRepository implements Repository {
     ownerId: string,
     workerId: string,
     kind: RequesterMarkKind,
+    markedBy?: string | null,
   ): Promise<void> {
     // 同一 (ownerId, workerId) 只留一条：后写覆盖（createdAt 一并更新为
-    // 本轮标记的设置时刻）。
+    // 本轮标记的设置时刻）。onConflictDoUpdate 里也要写 markedBy：
+    // 不传（null）的覆盖写会清掉旧标记人，#3707。
     const createdAt = new Date();
     await this.db
       .insert(schema.requesterWorkerMarks)
-      .values({ ownerId, workerId, kind, createdAt })
+      .values({ ownerId, workerId, kind, createdAt, markedBy: markedBy ?? null })
       .onConflictDoUpdate({
         target: [schema.requesterWorkerMarks.ownerId, schema.requesterWorkerMarks.workerId],
-        set: { kind, createdAt },
+        set: { kind, createdAt, markedBy: markedBy ?? null },
       });
   }
 
@@ -6935,6 +6938,26 @@ export class PostgresRepository implements Repository {
         ),
       );
     return rows.length === 0 ? undefined : rows[0].kind;
+  }
+
+  async getRequesterMarkDetail(
+    ownerId: string,
+    workerId: string,
+  ): Promise<RequesterMark | undefined> {
+    // 形状不合法的 id 不用查库（守卫同 getRequesterMark）。
+    if (!isPlausibleId(ownerId) || !isPlausibleUserId(workerId)) {
+      return undefined;
+    }
+    const rows = await this.db
+      .select()
+      .from(schema.requesterWorkerMarks)
+      .where(
+        and(
+          eq(schema.requesterWorkerMarks.ownerId, ownerId),
+          eq(schema.requesterWorkerMarks.workerId, workerId),
+        ),
+      );
+    return rows.length === 0 ? undefined : requesterMarkFromRow(rows[0]);
   }
 
   async listRequesterMarksForWorker(

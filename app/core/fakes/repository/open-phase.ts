@@ -238,14 +238,17 @@ export class InMemoryOpenPhaseStore
     ownerId: string,
     workerId: string,
     kind: RequesterMarkKind,
+    markedBy?: string | null,
   ): Promise<void> {
     // createdAt 是本轮标记的设置时刻（仓库定，调用方不传；同 PG 的
-    // onConflictDoUpdate 一起覆盖，重设标记会刷新它）。
+    // onConflictDoUpdate 一起覆盖，重设标记会刷新它）。整条 set 替换：
+    // 不传 markedBy 的覆盖写会清掉旧标记人（markedBy ?? null）。
     this.requesterMarks.set(markKey(ownerId, workerId), {
       ownerId,
       workerId,
       kind,
       createdAt: new Date(),
+      markedBy: markedBy ?? null,
     });
   }
 
@@ -254,6 +257,14 @@ export class InMemoryOpenPhaseStore
     workerId: string,
   ): Promise<RequesterMarkKind | undefined> {
     return this.requesterMarks.get(markKey(ownerId, workerId))?.kind;
+  }
+
+  async getRequesterMarkDetail(
+    ownerId: string,
+    workerId: string,
+  ): Promise<RequesterMark | undefined> {
+    const mark = this.requesterMarks.get(markKey(ownerId, workerId));
+    return mark ? copyRequesterMark(mark) : undefined;
   }
 
   async listRequesterMarksForWorker(

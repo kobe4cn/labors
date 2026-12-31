@@ -1,0 +1,1 @@
+ALTER TABLE "requester_worker_marks" ADD COLUMN "marked_by" text;

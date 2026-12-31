@@ -19198,6 +19198,92 @@ export function repositoryContract(
         ).resolves.toBeUndefined();
       });
 
+      // 标记人（#3662 拆 1，#3707）：工单页以企业名义写标记时带上标记
+      // 人（#3708 接入口），存储层只负责存读。已有行 marked_by 为 NULL。
+      it("setRequesterMark 带 markedBy：getRequesterMarkDetail 与 listRequesterMarks 都读回标记人；读回的是副本", async () => {
+        const owner = "requester-1";
+        // requester_worker_marks.worker_id 有外键：先建 Worker 用户。
+        const worker = await repo.createUser({
+          phone: "+64211234570",
+          role: "worker",
+        });
+
+        // 没标记过的一对：detail 返回 undefined。
+        expect(
+          await repo.getRequesterMarkDetail(owner, worker.id),
+        ).toBeUndefined();
+
+        await repo.setRequesterMark(owner, worker.id, "block", "operator-9");
+        expect(await repo.getRequesterMarkDetail(owner, worker.id)).toEqual({
+          ownerId: owner,
+          workerId: worker.id,
+          kind: "block",
+          markedBy: "operator-9",
+          createdAt: expect.any(Date),
+        });
+        const listed = await repo.listRequesterMarks(owner);
+        expect(
+          listed.find((mark) => mark.workerId === worker.id)?.markedBy,
+        ).toBe("operator-9");
+
+        // 读回的是副本：改手里的对象（含 Date）不影响已存数据。
+        const detail = (await repo.getRequesterMarkDetail(owner, worker.id))!;
+        const createdAt = detail.createdAt.getTime();
+        detail.kind = "favorite";
+        detail.markedBy = "someone-else";
+        detail.createdAt.setFullYear(2000);
+        const after = (await repo.getRequesterMarkDetail(owner, worker.id))!;
+        expect(after.kind).toBe("block");
+        expect(after.markedBy).toBe("operator-9");
+        expect(after.createdAt.getTime()).toBe(createdAt);
+      });
+
+      it("同一 (ownerId, workerId) 再写：kind 与 markedBy 一起被覆盖", async () => {
+        const owner = "requester-1";
+        const worker = await repo.createUser({
+          phone: "+64211234570",
+          role: "worker",
+        });
+
+        await repo.setRequesterMark(owner, worker.id, "favorite", "operator-1");
+        await repo.setRequesterMark(owner, worker.id, "block", "operator-2");
+        expect(await repo.getRequesterMarkDetail(owner, worker.id)).toEqual({
+          ownerId: owner,
+          workerId: worker.id,
+          kind: "block",
+          markedBy: "operator-2",
+          createdAt: expect.any(Date),
+        });
+        // 整条替换：仍然只有一条标记。
+        expect(await repo.listRequesterMarks(owner)).toHaveLength(1);
+      });
+
+      it("三参数写入：markedBy 读回 null，覆盖写清掉旧标记人", async () => {
+        const owner = "requester-1";
+        const worker = await repo.createUser({
+          phone: "+64211234570",
+          role: "worker",
+        });
+
+        // 不传 markedBy（现有约 100 处调用）：读回 null，不是 undefined。
+        await repo.setRequesterMark(owner, worker.id, "favorite");
+        expect(await repo.getRequesterMarkDetail(owner, worker.id)).toEqual({
+          ownerId: owner,
+          workerId: worker.id,
+          kind: "favorite",
+          markedBy: null,
+          createdAt: expect.any(Date),
+        });
+
+        // 带过标记人后再三参数写入：旧标记人被清掉（PG 的 onConflictDoUpdate
+        // 漏写 markedBy 就不变红）。
+        await repo.setRequesterMark(owner, worker.id, "block", "operator-1");
+        await repo.setRequesterMark(owner, worker.id, "favorite");
+        expect(
+          (await repo.getRequesterMarkDetail(owner, worker.id))?.markedBy,
+        ).toBeNull();
+      });
+
       it("listRequesterMarks 只列该 owner 名下的标记；读回的副本改不动已存数据", async () => {
         const owner = "requester-1";
         const worker1 = await repo.createUser({

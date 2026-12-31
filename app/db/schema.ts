@@ -2562,6 +2562,9 @@ export const requesterWorkerMarks = pgTable(
       .references(() => users.id),
     kind: text("kind").$type<RequesterMarkKind>().notNull(),
     createdAt: at("created_at"),
+    // 标记人（#3707）：以企业名义标记时的操作者 userId。可空无默认值
+    // 不回填（已有行保持 NULL）；不加外键，与 owner_id 同口径。
+    markedBy: text("marked_by"),
   },
   (table) => [
     // 存储层兜底（写法同 tier_rules 的 tier_check）：kind 只在白名单里。
