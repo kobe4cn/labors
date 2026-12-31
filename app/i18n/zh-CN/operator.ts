@@ -294,11 +294,18 @@ const zhCN: Record<keyof typeof enOperator, string> = {
   "operator.payouts.bonus.amount": "金额（NZD）",
   "operator.payouts.bonus.amountHelp": "在 NZ$0.01 到 NZ$1,000 之间。",
   "operator.payouts.bonus.reason": "原因",
+  // 原因框的字数计数与超长提示（POUT-022，照打款登记的写法）：{count} /
+  // {max} 占位符由页面替换（t() 不支持插值）；计数按 trim 后的长度，与
+  // action 的 reasonTooLong 校验同口径。
+  "operator.payouts.bonus.reasonCount": "{count}/{max} 字",
+  "operator.payouts.bonus.reasonTooLongHint": "原因超过 {max} 字上限，请删减后再发放。",
   "operator.payouts.bonus.submit": "发放奖励",
   "operator.payouts.bonus.submitting": "发放中…",
   "operator.payouts.bonus.success": "已发放 Additional Bonus。",
   "operator.payouts.bonus.error.amount": "请输入 NZ$0.01 到 NZ$1,000 之间的金额。",
   "operator.payouts.bonus.error.reason": "请填写发放原因。",
+  "operator.payouts.bonus.error.reasonTooLong":
+    "原因超过 {max} 字上限，本次没有发放。请删减原因后重新发放。",
   "operator.payouts.bonus.error.workerNotFound":
     "找不到这个工人 id，请核对后重试。",
   "operator.payouts.bonus.error.invalidIntent":
