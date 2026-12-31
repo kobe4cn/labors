@@ -692,6 +692,19 @@ export interface DisputeStore {
   /** 全部记录，按插入顺序返回。 */
   listAll(): Promise<DisputeRecord[]>;
   /**
+   * 当月候选范围的窄读（#3620，Bonus 候选）：裁决为全退 Requester
+   *（verdictKind = refundRequester）且财务确认时刻落在半开区间
+   * [from, to) 的记录，按 seq（插入顺序）排。未确认的、区间外的、其他
+   * 裁决（split、noShow 裁定）都不返回——口径与 bonus-candidates.ts
+   * 条件 4 的 Acceptance 一半一致（monthKeyOf 按 NZ 本地日，与
+   * [NZ 月首, 下月 NZ 月首) 等价）。一次调用一次查询，不随 Dispute
+   * 总数增长，Bonus 候选页用它替代 listAll。
+   */
+  listFinanceConfirmedRefundsBetween(
+    from: Date,
+    to: Date,
+  ): Promise<DisputeRecord[]>;
+  /**
    * 按待处理口径分页取 Acceptance Dispute 行（#3626）：口径与
    * isPendingAcceptanceDispute 完全一致（disputed 未结案、Rework 未结案、
    * 未裁定的 No-show 申诉三类），按 Assignment 的 seq（写入顺序）升序，
@@ -962,6 +975,22 @@ export class InMemoryDisputeStore implements DisputeStore {
 
   async listAll(): Promise<DisputeRecord[]> {
     return this.records.map(copyDisputeRecord);
+  }
+
+  async listFinanceConfirmedRefundsBetween(
+    from: Date,
+    to: Date,
+  ): Promise<DisputeRecord[]> {
+    // 保存顺序即 seq 顺序（见 listAll），过滤后顺序不变，不必再排。
+    return this.records
+      .filter(
+        (record) =>
+          record.verdictKind === "refundRequester" &&
+          record.confirmedAt !== undefined &&
+          from <= record.confirmedAt &&
+          record.confirmedAt < to,
+      )
+      .map(copyDisputeRecord);
   }
 
   async listPendingAcceptancePage(params: {
@@ -1496,6 +1525,16 @@ export interface Disputes {
   /** 全部记录，按插入顺序返回（#1210：Operator Dispute 列表页固定查一次）。 */
   listAll(): Promise<DisputeRecord[]>;
   /**
+   * 当月候选范围的窄读（#3620）：全退 Requester 且财务确认时刻在半开
+   * 区间 [from, to) 的记录；透传给 store，口径与查库次数的约定同
+   * DisputeStore.listFinanceConfirmedRefundsBetween。Bonus 候选页用它
+   * 替代 listAll（不再整表读 Dispute）。
+   */
+  listFinanceConfirmedRefundsBetween(
+    from: Date,
+    to: Date,
+  ): Promise<DisputeRecord[]>;
+  /**
    * 按待处理口径分页取 Acceptance Dispute 行（#3626）：透传给 store，
    * 参数校验与查库次数的约定同 DisputeStore.listPendingAcceptancePage。
    * #3627 把它和质保行拼成分页列表。
@@ -1742,6 +1781,10 @@ export function createDisputes(deps: DisputesDeps): Disputes {
 
     listAll() {
       return store.listAll();
+    },
+
+    listFinanceConfirmedRefundsBetween(from, to) {
+      return store.listFinanceConfirmedRefundsBetween(from, to);
     },
 
     listPendingAcceptancePage(params) {
