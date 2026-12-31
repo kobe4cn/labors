@@ -377,3 +377,34 @@ export function isGatewayRateLimitedError(
   }
   return error instanceof Error && error.name === "GatewayRateLimitedError";
 }
+
+/**
+ * refund 被 Stripe 明确拒绝（#3633，#3631 拆 1）：网关受理了请求但明确
+ * 回答「这笔不能退」——卡错误（StripeCardError）与参数类错误
+ * （StripeInvalidRequestError，「已全额退款」除外，那走
+ * RefundAlreadyCompletedError）。拒绝不因重试改变，调用方当「网关同步
+ * 返回 failed」处理，不再重试；连接故障、限流、5xx、幂等冲突与其他
+ * 未知错误不归成它（照旧原样抛、下一轮重试）。
+ * message 是固定文案、不带 intent id：路由层会把错误记进日志。code 是
+ * Stripe 的错误码（如 card_declined），只供对账查询。
+ * 内存版与真实适配器共用，调用方用 instanceof 判断。
+ */
+export class RefundRejectedError extends Error {
+  constructor(readonly code?: string) {
+    super("refund: gateway rejected creating the refund");
+    this.name = "RefundRejectedError";
+  }
+}
+
+/**
+ * 判断是否网关明确拒绝退款：instanceof 失效时按 name 兜底，理由与
+ * isGatewayRateLimitedError 相同。
+ */
+export function isRefundRejectedError(
+  error: unknown,
+): error is RefundRejectedError {
+  if (error instanceof RefundRejectedError) {
+    return true;
+  }
+  return error instanceof Error && error.name === "RefundRejectedError";
+}

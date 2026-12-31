@@ -12,7 +12,7 @@ import type {
   PaymentGateway,
   Repository,
 } from "./ports";
-import { RefundAlreadyCompletedError } from "./ports";
+import { RefundAlreadyCompletedError, isRefundRejectedError } from "./ports";
 import { refundedByIntent as computeRefundedByIntent } from "./refund-ledger";
 
 /**
@@ -646,10 +646,21 @@ export function refundDispatchRule(deps: {
             }
             return false;
           }
-          // 钱可能其实已经退出去、已退金额不确定：记下来跳过同一
-          // PaymentIntent 剩下的分录，再抛给分录级的兜底告警
-          uncertain.add(source.paymentIntentId);
-          throw error;
+          // Stripe 明确拒绝创建退款（#3633）：钱确定没退出去，不算
+          // uncertain——同一 PaymentIntent 后面的分录照常派发。拒绝不因
+          // 重试改变，当成本次调用同步返回 failed 处理：合成退款号（带
+          // 时间戳，事件主键不冲突、作废重派后再被拒也不冲突）走下面与
+          // 网关同步 failed 完全相同的落库路径；恢复靠 Operator 作废后重派
+          if (isRefundRejectedError(error)) {
+            reference = `rejected_${entry.id}_${now.getTime()}`;
+            refundStatus = "failed";
+            refundCreatedAt = now;
+          } else {
+            // 钱可能其实已经退出去、已退金额不确定：记下来跳过同一
+            // PaymentIntent 剩下的分录，再抛给分录级的兜底告警
+            uncertain.add(source.paymentIntentId);
+            throw error;
+          }
         }
         // 重放的是已作废的旧退款号：本轮放弃这条分录剩下的来源（只按来
         // 源顺序的前缀推进，同 uncertain 的道理），不写 part
@@ -901,10 +912,21 @@ export function refundDispatchRule(deps: {
             }
             continue;
           }
-          // 钱可能其实已经退出去、已退金额不确定：记下来跳过同一
-          // PaymentIntent 剩下的分录，再抛给分录级的兜底告警
-          uncertain.add(paymentIntentId);
-          throw error;
+          // Stripe 明确拒绝创建退款（#3633）：钱确定没退出去，不算
+          // uncertain——同一 PaymentIntent 后面的分录照常派发。拒绝不因
+          // 重试改变，当成本次调用同步返回 failed 处理：合成退款号（带
+          // 时间戳，事件主键不冲突、作废重派后再被拒也不冲突）走下面与
+          // 网关同步 failed 完全相同的落库路径；恢复靠 Operator 作废后重派
+          if (isRefundRejectedError(error)) {
+            reference = `rejected_${entry.id}_${now.getTime()}`;
+            refundStatus = "failed";
+            refundCreatedAt = now;
+          } else {
+            // 钱可能其实已经退出去、已退金额不确定：记下来跳过同一
+            // PaymentIntent 剩下的分录，再抛给分录级的兜底告警
+            uncertain.add(paymentIntentId);
+            throw error;
+          }
         }
         // 重放的是已作废的旧退款号：不写 gateway_refunds、不写差额
         if (isReplayedVoidedRefund(entry, paymentIntentId, reference)) {
