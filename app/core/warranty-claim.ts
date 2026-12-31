@@ -472,6 +472,13 @@ export interface WarrantyClaimStore {
    */
   getRepairByClaim(claimId: string): Promise<WarrantyRepair | undefined>;
   /**
+   * 这些 Claim 的全部返修单（#3668），含已取消 / 被替换的旧单，按
+   * assignedAt 升序（同刻按写入顺序）；不属于这些 Claim 的不返回。
+   * claimIds 为空数组时不查库直接返回 []；混入非法 id 时忽略该 id，
+   * 不抛错。timeline 用：一张 Claim 可以先另派、取消、再另派。
+   */
+  listRepairsByClaims(claimIds: readonly string[]): Promise<WarrantyRepair[]>;
+  /**
    * 条件流转返修单（#459）：只有该 id 的返修单当前 status 是 assigned
    * 才写入 `submitted` 与 submittedAt、返回新值；已被并发推进或 id 不
    * 存在时返回 undefined，什么都不写。
@@ -959,6 +966,18 @@ export class InMemoryWarrantyClaimStore implements WarrantyClaimStore {
       .filter((repair) => repair.claimId === claimId)
       .at(-1);
     return found === undefined ? undefined : copyRepair(found);
+  }
+
+  async listRepairsByClaims(
+    claimIds: readonly string[],
+  ): Promise<WarrantyRepair[]> {
+    const ids = new Set(claimIds);
+    if (ids.size === 0) return [];
+    // push 顺序即指派顺序；稳定排序保证同刻按写入顺序（#3668）。
+    return this.repairs
+      .filter((repair) => ids.has(repair.claimId))
+      .sort((a, b) => a.assignedAt.getTime() - b.assignedAt.getTime())
+      .map(copyRepair);
   }
 
   async submitRepair(

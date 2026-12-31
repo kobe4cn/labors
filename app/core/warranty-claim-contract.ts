@@ -45,6 +45,7 @@ export interface WarrantyClaimStoreHandle {
 
 const RAISED_AT = new Date("2026-12-08T08:00:00.000Z");
 const ASSIGNED_AT = new Date("2026-12-09T08:00:00.000Z");
+const REASSIGNED_AT = new Date("2026-12-09T09:00:00.000Z");
 const SUBMITTED_AT = new Date("2026-12-10T08:00:00.000Z");
 const COMPLETED_AT = new Date("2026-12-11T08:00:00.000Z");
 const RELEASED_AT = new Date("2026-12-12T08:00:00.000Z");
@@ -1502,6 +1503,110 @@ export function warrantyClaimStoreContract(
       ).toEqual([assigned!.id, submitted!.id]);
       expect(await store.listRepairsByStatuses(["cancelled"])).toEqual([]);
       expect(await store.listRepairsByStatuses([])).toEqual([]);
+    });
+
+    it("listRepairsByClaims（#3668）：先另派、取消、再另派返回两条，按 assignedAt 升序，旧单不丢", async () => {
+      const cap: GuaranteeCap = { jobId: "job-assignment-1", limit: 10_000 };
+      const saved = await store.insert(newClaim("assignment-1"));
+      await store.transition(saved.id, ["open"], {
+        status: "refused",
+        respondedAt: RAISED_AT,
+      });
+      await store.assignRepair(
+        saved.id,
+        ["refused", "timedOut"],
+        { status: "reassigned" },
+        newRepair(saved.id, cap.jobId, 6_000),
+        cap,
+      );
+      const first = await store.getRepairByClaim(saved.id);
+      const cancelled = await store.releaseRepair(
+        first!.id,
+        "cancelled",
+        RELEASED_AT,
+        "operator-1",
+      );
+      await store.assignRepair(
+        saved.id,
+        ["refused", "timedOut"],
+        { status: "reassigned" },
+        { ...newRepair(saved.id, cap.jobId, 3_000), assignedAt: REASSIGNED_AT },
+        cap,
+      );
+      const second = await store.getRepairByClaim(saved.id);
+
+      const repairs = await store.listRepairsByClaims([saved.id]);
+      expect(repairs.map((r) => r.id)).toEqual([first!.id, second!.id]);
+      // 升序：第一张的 assignedAt 早于第二张
+      expect(repairs[0]!.assignedAt.getTime()).toBeLessThan(
+        repairs[1]!.assignedAt.getTime(),
+      );
+      // 含已取消的旧单（连同取消人），第二张仍是 assigned
+      expect(repairs[0]).toEqual(cancelled);
+      expect(repairs[0]!.status).toBe("cancelled");
+      expect(repairs[1]!.status).toBe("assigned");
+    });
+
+    it("listRepairsByClaims（#3668）：只返回所传 Claim 的返修单，两张都传时按 assignedAt 升序合并", async () => {
+      const seed = async (assignmentId: string) => {
+        const claim = await store.insert(newClaim(assignmentId));
+        await store.transition(claim.id, ["open"], {
+          status: "refused",
+          respondedAt: RAISED_AT,
+        });
+        await store.assignRepair(
+          claim.id,
+          ["refused", "timedOut"],
+          { status: "reassigned" },
+          newRepair(claim.id, `job-${assignmentId}`, 1_000),
+          { jobId: `job-${assignmentId}`, limit: 10_000 },
+        );
+        return claim;
+      };
+      const one = await seed("assignment-1");
+      const two = await seed("assignment-2");
+      const repairOne = await store.getRepairByClaim(one.id);
+      const repairTwo = await store.getRepairByClaim(two.id);
+      // 第二张晚于第一张指派，升序即 [第一张, 第二张]
+      expect(repairTwo!.assignedAt.getTime()).toBeGreaterThanOrEqual(
+        repairOne!.assignedAt.getTime(),
+      );
+
+      expect(
+        (await store.listRepairsByClaims([one.id])).map((r) => r.id),
+      ).toEqual([repairOne!.id]);
+      expect(
+        (await store.listRepairsByClaims([one.id, two.id])).map((r) => r.id),
+      ).toEqual([repairOne!.id, repairTwo!.id]);
+    });
+
+    it("listRepairsByClaims（#3668）：空数组返回 []，混入非法 id 不抛错、只按合法 id 查", async () => {
+      const saved = await store.insert(newClaim("assignment-1"));
+      await store.transition(saved.id, ["open"], {
+        status: "refused",
+        respondedAt: RAISED_AT,
+      });
+      await store.assignRepair(
+        saved.id,
+        ["refused", "timedOut"],
+        { status: "reassigned" },
+        newRepair(saved.id, "job-assignment-1", 1_000),
+        { jobId: "job-assignment-1", limit: 10_000 },
+      );
+      const repair = await store.getRepairByClaim(saved.id);
+
+      expect(await store.listRepairsByClaims([])).toEqual([]);
+      expect(
+        (await store.listRepairsByClaims(["not-a-uuid", saved.id])).map(
+          (r) => r.id,
+        ),
+      ).toEqual([repair!.id]);
+      // 形状合法但不存在（或属于别的 Claim）的 id 查不到东西
+      expect(
+        await store.listRepairsByClaims([
+          "00000000-0000-4000-8000-000000000000",
+        ]),
+      ).toEqual([]);
     });
 
     /** 造一张走完 #459 流程的 completed 返修单（#759 升级规则的对象）。 */
