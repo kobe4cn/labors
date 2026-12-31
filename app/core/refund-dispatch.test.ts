@@ -7839,6 +7839,29 @@ describe("refundDispatchRule 的 jobRefunded 通知（#2886）", () => {
 // 不可重试的错误）时只调网关一次——当「网关同步返回 failed」走 #2974
 // 已有的落库路径：分录按落库记录跳过，下一轮不再重试、不再刷
 // refund dispatch failed；恢复靠 Operator 作废后重派
+// #3631 owner 补充：真实 SDK 下 Stripe 错误的 name 是 "Error"，派发失败
+// 日志追加网关错误的 type/code/message，message 里的对象 ID 遮蔽
+it("可重试的网关错误带 type/code 时，refund dispatch failed 日志追加 type/code/message 且遮蔽对象 ID（#3631）", async () => {
+  const { clock, repo, marketplace, payments } = await setup();
+  const error = vi.spyOn(console, "error").mockImplementation(() => {});
+  const { job, intentId } = await publishPaid(marketplace, payments, "r1");
+  const entry = await appendRefundEntry(repo, job.id, "r1", 4_000);
+  const stripeLike = Object.assign(
+    new Error("Request req_AbCdEf123456 for pi_3NabcDEF123456 failed"),
+    { type: "StripeAPIError", code: "lock_timeout" },
+  );
+  vi.spyOn(payments, "refund").mockRejectedValueOnce(stripeLike);
+
+  clock.advance(3_600_000);
+  await marketplace.advanceToNow();
+
+  expect(error).toHaveBeenCalledWith(
+    `refund dispatch failed for entry ${entry.id} (job ${job.id}, paymentIntent ${intentId}): Error type=StripeAPIError code=lock_timeout message="Request req_*** for pi_*** failed"`,
+  );
+  // 可重试：没有落失败
+  expect(await repo.listGatewayRefundEvents()).toEqual([]);
+});
+
 describe("refundDispatchRule 遇 RefundRejectedError：只调网关一次即转失败（#3633）", () => {
   it("原路径：网关抛 RefundRejectedError 时本轮只调网关 1 次，落一条 gateway 行和 platform/failed 事件、打 refund-failed 告警，不发 jobRefunded；再推进两轮不再调网关、不再刷 refund dispatch failed", async () => {
     const { clock, repo, marketplace, payments, notifier } = await setup();
@@ -7897,6 +7920,10 @@ describe("refundDispatchRule 遇 RefundRejectedError：只调网关一次即转�
         String(message).includes("refund dispatch failed"),
       ),
     ).toEqual([]);
+    // 被拒写一行带 Stripe 错误码的日志（#3631 owner 补充）
+    expect(error).toHaveBeenCalledWith(
+      `refund rejected by gateway for entry ${entry.id} (job ${job.id}, paymentIntent ${intentId}): RefundRejectedError type=- code=card_declined message="refund: gateway rejected creating the refund"`,
+    );
 
     // 再推进两轮：分录按落库记录跳过，网关调用次数仍是 1，
     // refund dispatch failed 日志不再出现、告警也不再增加

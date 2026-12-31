@@ -652,6 +652,9 @@ export function refundDispatchRule(deps: {
           // 时间戳，事件主键不冲突、作废重派后再被拒也不冲突）走下面与
           // 网关同步 failed 完全相同的落库路径；恢复靠 Operator 作废后重派
           if (isRefundRejectedError(error)) {
+            console.error(
+              `refund rejected by gateway for entry ${entry.id} (job ${entry.jobId}, paymentIntent ${source.paymentIntentId}): ${error.name}${gatewayErrorDetail(error)}`,
+            );
             reference = `rejected_${entry.id}_${now.getTime()}`;
             refundStatus = "failed";
             refundCreatedAt = now;
@@ -918,6 +921,9 @@ export function refundDispatchRule(deps: {
           // 时间戳，事件主键不冲突、作废重派后再被拒也不冲突）走下面与
           // 网关同步 failed 完全相同的落库路径；恢复靠 Operator 作废后重派
           if (isRefundRejectedError(error)) {
+            console.error(
+              `refund rejected by gateway for entry ${entry.id} (job ${entry.jobId}, paymentIntent ${paymentIntentId}): ${error.name}${gatewayErrorDetail(error)}`,
+            );
             reference = `rejected_${entry.id}_${now.getTime()}`;
             refundStatus = "failed";
             refundCreatedAt = now;
@@ -1012,7 +1018,7 @@ export function refundDispatchRule(deps: {
             ? ""
             : `, paymentIntent ${paymentIntentId}`;
         console.error(
-          `refund dispatch failed for entry ${entry.id} (job ${entry.jobId}${paymentIntentPart}): ${errorName}`,
+          `refund dispatch failed for entry ${entry.id} (job ${entry.jobId}${paymentIntentPart}): ${errorName}${gatewayErrorDetail(error)}`,
         );
         // 抛到兜底的整条被挡（#2886）：网关失败、查付款记录失败、核对
         // 抛错、差额写不成（一分没退）等，轮末不发该 Job 的通知
@@ -1198,4 +1204,30 @@ export function refundDispatchRule(deps: {
 /** 错误类型名（Error 取 name，非 Error 取 typeof）：日志不打 message，可能含隐私。 */
 function errorNameOf(error: unknown): string {
   return error instanceof Error ? error.name : typeof error;
+}
+
+/**
+ * 网关错误的 type/code/message（#3631 owner 补充）：真实 SDK 下 Stripe
+ * 错误的 name 都是 "Error"，只打 name 看不出原因。错误带字符串 type 或
+ * code（Stripe 错误、RefundRejectedError）时追加这几项；message 是网关
+ * 返回的文案，其中形如 pi_xxx / ch_xxx 的对象 ID 遮成「前缀_***」，截断
+ * 到 200 字。别的错误不追加（message 可能含隐私）。
+ */
+function gatewayErrorDetail(error: unknown): string {
+  if (typeof error !== "object" || error === null) {
+    return "";
+  }
+  const { type, code } = error as { type?: unknown; code?: unknown };
+  if (typeof type !== "string" && typeof code !== "string") {
+    return "";
+  }
+  const message =
+    error instanceof Error
+      ? error.message
+          .replace(/\b([a-z]{2,8})_[A-Za-z0-9]{6,}\b/g, "$1_***")
+          .slice(0, 200)
+      : "";
+  const typePart = typeof type === "string" ? type : "-";
+  const codePart = typeof code === "string" ? code : "-";
+  return ` type=${typePart} code=${codePart} message=${JSON.stringify(message)}`;
 }
