@@ -20785,6 +20785,31 @@ test.describe.serial("主链路", () => {
       "Not charged",
       "2.7% + NZ$0.30",
     ]);
+    // 历史表也按列分开叫法（#3723）：新增的这一行服务费列是短叫法
+    //「Not charged」，整格没有「covered by the platform」。
+    const serviceFeeOffHistoryRow = page
+      .locator("main div.rounded-card")
+      .filter({
+        has: page.getByRole("heading", {
+          level: 2,
+          name: "History",
+          exact: true,
+        }),
+      })
+      .locator("tbody tr")
+      .filter({
+        has: page.locator("td:nth-child(2)", { hasText: /^Not charged$/ }),
+      })
+      .first();
+    await expect(serviceFeeOffHistoryRow.locator("td").nth(1)).toHaveText(
+      "Not charged",
+    );
+    await expect(serviceFeeOffHistoryRow.locator("td").nth(2)).toHaveText(
+      "2.7% + NZ$0.30",
+    );
+    await expect(serviceFeeOffHistoryRow.locator("td").nth(3)).toHaveText(
+      "Operator 1",
+    );
 
     // 4. 比例 31：比例输入框标 invalid、下面出现超限提示，待生效行数不变。
     await submitFeeRates({
