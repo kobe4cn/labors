@@ -11,9 +11,17 @@
 // 历史（Worker 详情的 reason 列有长文案素材）。退款登记表的三张表需要
 // 完整退款流才有行，这里整页空态（不渲染表）。
 //
-// 巡检不按走通检查写（直接 goto，登录一次）：走通查入口的覆盖在
+// 登录一次。无参数页面直接 goto；带参数页面（Job 资金流水 / 退款、批次、
+// Worker 详情）和二级入口（Tier 规则、证书类型、奖金候选）从列表或详情页
+// 点链接进去，id 不写死。侧栏走通的覆盖在
 // operator-visibility-1440-scenario.spec.ts。
-import { expect, test, type Page, type TestInfo } from "@playwright/test";
+import {
+  expect,
+  test,
+  type Locator,
+  type Page,
+  type TestInfo,
+} from "@playwright/test";
 
 import type { Job } from "../app/core/ports";
 import type { Payout } from "../app/core/ports/payout";
@@ -149,8 +157,24 @@ test.afterAll(async () => {
   }
 });
 
-/** 打开一个页面：等 h1 出现（页面真的加载到位），再跑三层断言与截图。 */
+/** 当前页面已经到位：等 h1 出现（页面真的加载到位），再跑三层断言与截图。 */
 async function sweep(
+  page: Page,
+  testInfo: TestInfo,
+  name: string,
+  heading: string | RegExp,
+  minTables = 1,
+): Promise<void> {
+  await expect(
+    page.getByRole("heading", { level: 1, name: heading }),
+  ).toBeVisible();
+  await assertNoHorizontalOverflow(page);
+  await expectEveryTableLastColumnInViewport(page, minTables);
+  await takeShot(testInfo, name, page);
+}
+
+/** 无参数页面直接打开再巡检。 */
+async function sweepUrl(
   page: Page,
   testInfo: TestInfo,
   name: string,
@@ -159,12 +183,20 @@ async function sweep(
   minTables = 1,
 ): Promise<void> {
   await page.goto(url);
-  await expect(
-    page.getByRole("heading", { level: 1, name: heading }),
-  ).toBeVisible();
-  await assertNoHorizontalOverflow(page);
-  await expectEveryTableLastColumnInViewport(page, minTables);
-  await takeShot(testInfo, name, page);
+  await sweep(page, testInfo, name, heading, minTables);
+}
+
+/**
+ * 带参数页面从列表 / 详情页点链接进去（id 不写死，实现指引的口径）：
+ * 点 main 里的链接、等 URL 落到目标路径，再巡检。
+ */
+async function clickThrough(
+  page: Page,
+  link: Locator,
+  url: RegExp,
+): Promise<void> {
+  await expect(link).toBeVisible();
+  await Promise.all([page.waitForURL(url), link.click()]);
 }
 
 test("运营其余宽表页面 1440×900 不横滚、每张表末列完整可见（#3672）", async ({
@@ -175,9 +207,10 @@ test("运营其余宽表页面 1440×900 不横滚、每张表末列完整可见
   try {
     const page = await context.newPage();
     await login(page, FINANCE.phone, "/operator/jobs");
+    const main = page.getByRole("main");
 
     // ── 1. Jobs 列表（表格只在 xl: 以上渲染，1440 在区间内）────────
-    await sweep(
+    await sweepUrl(
       page,
       testInfo,
       "3672-jobs-desktop.png",
@@ -193,18 +226,29 @@ test("运营其余宽表页面 1440×900 不横滚、每张表末列完整可见
     ).toHaveAttribute("title", LONG_TITLE);
 
     // ── 2/3. Job 资金流水、退款登记（表头 = Job 标题）──────────────
-    await sweep(
+    // 从 Jobs 列表点标题进 Job 详情，再点页头的财务入口
+    // （operator.jobs.$jobId.tsx 的 Funds ledger / Register external refunds）。
+    await clickThrough(
       page,
-      testInfo,
-      "3672-job-ledger-desktop.png",
-      `/operator/jobs/${job.id}/ledger`,
-      LONG_TITLE,
+      longTitleRow.getByRole("link", { name: LONG_TITLE, exact: true }),
+      new RegExp(`/operator/jobs/${job.id}$`),
+    );
+    await clickThrough(
+      page,
+      main.getByRole("link", { name: "Funds ledger", exact: true }),
+      new RegExp(`/operator/jobs/${job.id}/ledger$`),
+    );
+    await sweep(page, testInfo, "3672-job-ledger-desktop.png", LONG_TITLE);
+    await page.goBack();
+    await clickThrough(
+      page,
+      main.getByRole("link", { name: "Register external refunds", exact: true }),
+      new RegExp(`/operator/jobs/${job.id}/refunds$`),
     );
     await sweep(
       page,
       testInfo,
       "3672-job-refunds-desktop.png",
-      `/operator/jobs/${job.id}/refunds`,
       LONG_TITLE,
       // 三个区块（可登记 / 失败 / 线下转账）都没有行时整页不渲染表：
       // 空态即验收口径（「每张表」查的是渲染出来的表），minTables 0。
@@ -212,69 +256,90 @@ test("运营其余宽表页面 1440×900 不横滚、每张表末列完整可见
     );
 
     // ── 4/5. 打款历史、批次行 ──────────────────────────────────────
-    await sweep(
+    await sweepUrl(
       page,
       testInfo,
       "3672-payouts-desktop.png",
       "/operator/payouts",
       "Payouts & reconciliation",
     );
+    // 打款历史表的「P{seq}」链接进本场造的批次。
+    await clickThrough(
+      page,
+      main.getByRole("link", { name: `P${payout.seq}`, exact: true }),
+      new RegExp(`/operator/payouts/${payout.id}$`),
+    );
     await sweep(
       page,
       testInfo,
       "3672-payout-batch-desktop.png",
-      `/operator/payouts/${payout.id}`,
       new RegExp(`^Payout batch P\\d+$`),
     );
 
-    // ── 6/7. 对账、奖金候选 ────────────────────────────────────────
-    await sweep(
+    // ── 6/7. 对账、奖金候选（从打款页的入口进）────────────────────
+    await sweepUrl(
       page,
       testInfo,
       "3672-reconciliation-desktop.png",
       "/operator/reconciliation",
       "Reconciliation",
     );
+    await page.goto("/operator/payouts");
+    await clickThrough(
+      page,
+      main.getByRole("link", { name: "Bonus candidates", exact: true }),
+      /\/operator\/bonus-candidates$/,
+    );
     await sweep(
       page,
       testInfo,
       "3672-bonus-candidates-desktop.png",
-      "/operator/bonus-candidates",
       "Bonus candidates",
     );
 
-    // ── 8/9/10. 费率、Tier 规则、证书类型 ──────────────────────────
-    await sweep(
+    // ── 8/9/10. 费率、Tier 规则（从 Categories 进）、证书类型（从
+    //    Credential review 进）──────────────────────────────────────
+    await sweepUrl(
       page,
       testInfo,
       "3672-fee-rates-desktop.png",
       "/operator/fee-rates",
       "Fee rates",
     );
-    await sweep(
+    await page.goto("/operator/categories");
+    await clickThrough(
       page,
-      testInfo,
-      "3672-tiers-desktop.png",
-      "/operator/tiers",
-      "Tier rules",
+      main.getByRole("link", { name: "Tier rules", exact: true }),
+      /\/operator\/tiers$/,
+    );
+    await sweep(page, testInfo, "3672-tiers-desktop.png", "Tier rules");
+    await page.goto("/operator/credentials");
+    await clickThrough(
+      page,
+      main.getByRole("link", { name: "Credential types", exact: true }),
+      /\/operator\/credential-types$/,
     );
     await sweep(
       page,
       testInfo,
       "3672-credential-types-desktop.png",
-      "/operator/credential-types",
       "Credential types",
     );
 
-    // ── 11/12. Worker 详情（Ban 历史）、质保队列 ───────────────────
+    // ── 11/12. Worker 详情（从 Workers 列表点名字进）、质保队列 ────
+    await page.goto("/operator/workers");
+    await clickThrough(
+      page,
+      main.getByRole("link", { name: WORKER.displayName, exact: true }),
+      new RegExp(`/operator/workers/${WORKER.id}$`),
+    );
     await sweep(
       page,
       testInfo,
       "3672-worker-detail-desktop.png",
-      `/operator/workers/${WORKER.id}`,
-      "Worker Wide 3672",
+      WORKER.displayName,
     );
-    await sweep(
+    await sweepUrl(
       page,
       testInfo,
       "3672-warranty-claims-desktop.png",
