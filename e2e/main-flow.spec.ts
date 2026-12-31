@@ -154,6 +154,7 @@ import {
   seedE2eOrganization,
   submitE2eCredential,
   submitEvidence,
+  rejectMoneyVerdict,
   submitMoneyVerdict,
   withdrawAfterRejectedVariation,
 } from "./support/flow";
@@ -26376,8 +26377,15 @@ test.describe.serial("主链路", () => {
     await rejectOnce("requester-1", assignment.id);
     await submitEvidence(disputeWorker.id, assignment.id);
     await rejectOnce("requester-1", assignment.id);
+    // #3667（#3645 拆 1/2，请求级 Browser check 的沉淀）：先由 operator-2
+    // 提交一次 40% 拆分裁决，页面打开时还没有驳回，证据页 loader 下发的
+    // verdictRejections 是空数组；operator-1（finance）驳回后 operator-2
+    // 改交全额付 Worker，reload 后 loader 下发恰好一条驳回记录（驳回人、
+    // 提交人按显示名，被驳回裁决的种类与比例）。页面本身不展示（下一张
+    // 子票接入口）。门面驳回不写审计，不影响后面审计页的断言。
     await submitMoneyVerdict("operator-2", assignment.id, {
-      kind: "payWorker",
+      kind: "split",
+      workerBps: 4000,
     });
 
     await login(page, "+64210000004", `/operator/disputes/${assignment.id}`);
@@ -26389,6 +26397,39 @@ test.describe.serial("主链路", () => {
     await expect(
       rulingCard.getByText("Pending finance confirmation"),
     ).toBeVisible();
+    const evidenceLoaderData = () =>
+      page.evaluate(
+        () =>
+          (
+            window as unknown as {
+              __reactRouterDataRouter?: {
+                state: { loaderData: Record<string, unknown> };
+              };
+            }
+          ).__reactRouterDataRouter?.state.loaderData[
+            "routes/operator.disputes.$assignmentId"
+          ] as { verdictRejections?: unknown } | undefined,
+      );
+    expect((await evidenceLoaderData())?.verdictRejections).toEqual([]);
+
+    await rejectMoneyVerdict("operator-1", assignment.id);
+    await submitMoneyVerdict("operator-2", assignment.id, {
+      kind: "payWorker",
+    });
+    await page.reload();
+    await expect(
+      rulingCard.locator("dd").filter({ hasText: "Pay worker in full" }),
+    ).toHaveCount(1);
+    expect((await evidenceLoaderData())?.verdictRejections).toEqual([
+      {
+        rejectedByName: "Operator 1",
+        rejectedAt: expect.any(String),
+        verdictKind: "split",
+        workerBps: 4000,
+        submittedByName: "Operator 2",
+        submittedAt: expect.any(String),
+      },
+    ]);
 
     const confirmTrigger = rulingCard.getByRole("button", {
       name: "Confirm ruling",
