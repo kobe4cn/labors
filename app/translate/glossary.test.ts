@@ -25,6 +25,18 @@ describe("protectTerms：en → zh-CN（领域词，#3303 I18N-017）", () => {
     ["ban", "封禁"],
     ["bans", "封禁"],
     ["banned", "封禁"],
+    // #3676：Credential 名称按 credential_types.names 的中文名固定，
+    // 机翻不再把 gasfitter licence 翻成「燃气工 licence」。
+    ["gasfitter", "持牌燃气工"],
+    ["gas fitter", "持牌燃气工"],
+    ["Gasfitter Licence", "持牌燃气工"],
+    ["Licensed Gasfitter", "持牌燃气工"],
+    ["plumber", "持牌水管工"],
+    ["Licensed Plumber", "持牌水管工"],
+    ["electrician", "持牌电工"],
+    ["Licensed Electrician", "持牌电工"],
+    ["police vetting", "Police Vetting"],
+    ["Police Vetting", "Police Vetting"],
   ])("%s → %s：整词包成一个 translate=no 的 span", (term, fixed) => {
     const { html, protectedCount } = protectTerms(term, "zh-CN");
 
@@ -259,6 +271,28 @@ describe("protectTerms：长词优先", () => {
 
     expect(protectedCount).toBe(1);
     expect(html).toBe(SPAN_OF("开放看房"));
+  });
+
+  // #3676：gasfitter licence 整体命中，不能被更短的 gasfitter 拆成
+  // 「持牌燃气工 licence」；Credential 英文名 licensed gasfitter 也整体
+  // 命中，不出现 licensed 被单独翻成「持牌」拼出「持牌持牌燃气工」。
+  it("gasfitter licence 整体命中一个 span，不被 gasfitter 拆开", () => {
+    const { html, protectedCount } = protectTerms(
+      "He holds a gasfitter licence",
+      "zh-CN",
+    );
+
+    expect(protectedCount).toBe(1);
+    expect(html).toBe(`He holds a ${SPAN_OF("持牌燃气工")}`);
+    expect(html).not.toContain("licence");
+  });
+
+  it("licensed gasfitter 整体命中，不剩 licensed 单独翻", () => {
+    const { html, protectedCount } = protectTerms("Licensed Gasfitter", "zh-CN");
+
+    expect(protectedCount).toBe(1);
+    expect(html).toBe(SPAN_OF("持牌燃气工"));
+    expect(html).not.toContain("Licensed");
   });
 });
 

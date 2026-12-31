@@ -56,9 +56,10 @@ function normalizeSourceLang(lang: string): string {
  * 术语表版本前缀（#3303）：术语表上线会改变译文口径，把它加进哈希
  * 输入，让上线前缓存的错译（grab →「取货」、「五十元」→ fifty yuan 等）
  * 自然失效——旧条目不再命中，同段内容只多一次重翻，不删缓存旧行。
- * 术语表内容再有修订时，把这里的版本号一并升一位。
+ * 术语表内容再有修订时，把这里的版本号一并升一位（#3666 升到 v2，
+ * #3676 补 Credential 词条、送翻带 source、「您」改「你」升到 v3）。
  */
-const SOURCE_HASH_GLOSSARY_VERSION = "glossary-v2";
+const SOURCE_HASH_GLOSSARY_VERSION = "glossary-v3";
 
 /** 缓存键里的原文定位：版本前缀、归一化后的 lang 与正文一起求 sha256 hex。 */
 export function sourceHashOf(content: LocalizedText): string {
@@ -112,7 +113,14 @@ export function createContentTranslator(
       console.error(`内容翻译失败，显示原文（${failureCategoryOf(err)}）`);
       return undefined;
     }
-    return translateAndCache(translator, cache, sourceHash, content.text, to);
+    return translateAndCache(
+      translator,
+      cache,
+      sourceHash,
+      content.text,
+      content.lang,
+      to,
+    );
   };
 }
 
@@ -144,7 +152,7 @@ export function createBatchContentTranslator(
     // undefined），同键的多行记下下标，拿到译文后一起回填。
     const pending = new Map<
       string,
-      { sourceHash: string; text: string; indexes: Array<number> }
+      { sourceHash: string; text: string; lang: string; indexes: Array<number> }
     >();
     for (const [index, content] of contents.entries()) {
       if (normalizeSourceLang(content.lang) === to) {
@@ -153,7 +161,12 @@ export function createBatchContentTranslator(
       const sourceHash = sourceHashOf(content);
       const entry = pending.get(sourceHash);
       if (entry === undefined) {
-        pending.set(sourceHash, { sourceHash, text: content.text, indexes: [index] });
+        pending.set(sourceHash, {
+          sourceHash,
+          text: content.text,
+          lang: content.lang,
+          indexes: [index],
+        });
       } else {
         entry.indexes.push(index);
       }
@@ -187,6 +200,7 @@ export function createBatchContentTranslator(
         cache,
         sourceHash,
         entry.text,
+        entry.lang,
         to,
       );
       if (translated !== undefined) {
@@ -200,21 +214,34 @@ export function createBatchContentTranslator(
 }
 
 /**
- * 翻译一条并写缓存（单条版与批量版共用）：翻译失败记一行日志、返回
- * undefined（不写缓存，下次重试）；写缓存失败另记一行、仍返回译文。
+ * 翻译一条并写缓存（单条版与批量版共用）：送翻带原文语言 lang（#3676，
+ * 归一化后作 fromLang）；翻译失败记一行日志、返回 undefined（不写缓存，
+ * 下次重试）；写缓存失败另记一行、仍返回译文。
  */
 async function translateAndCache(
   translator: Translator,
   cache: TranslationCache,
   sourceHash: string,
   text: string,
+  lang: string,
   to: string,
 ): Promise<string | undefined> {
   let translated: string;
   try {
-    translated = await translator.translate(text, to);
+    translated = await translator.translate(text, to, normalizeSourceLang(lang));
   } catch (err) {
     console.error(`内容翻译失败，显示原文（${failureCategoryOf(err)}）`);
+    return undefined;
+  }
+  // 中文译文的「您」统一成「你」（#3676）：界面文案口径用「你」，机翻
+  // 会翻出「您」；只对 zh-CN 目标做，且在「等于原文」判断和写缓存之前——
+  // 缓存里存的也是「你」。
+  if (to === "zh-CN") {
+    translated = translated.replaceAll("您", "你");
+  }
+  // 上游把原文原样返回等于没有译文（#3676）：返回 undefined（页面不挂
+  // 机翻标记），也不写缓存——写了以后每次都命中这条「假译文」。
+  if (translated.trim() === text.trim()) {
     return undefined;
   }
   try {

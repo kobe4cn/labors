@@ -688,5 +688,10 @@ export interface SmsSender {
 
 /** 翻译服务：用户内容保存原文，展示时可按语言翻译。 */
 export interface Translator {
-  translate(text: string, toLang: string): Promise<string>;
+  /**
+   * fromLang 是原文语言（#3676，可选）：上游知道了原文语言才不会把带
+   * 中文术语 span 的 html 送翻判成中文、英文部分原样返回。不传时由
+   * 上游自动检测。
+   */
+  translate(text: string, toLang: string, fromLang?: string): Promise<string>;
 }
