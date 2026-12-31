@@ -56,6 +56,10 @@ const zhCN: Record<keyof typeof enOperatorJobLedger, string> = {
   // 账户种类（只显示种类不显示 id，#2822 验收标准 2）。
   "operator.jobLedger.account.external": "外部（网关）",
   "operator.jobLedger.account.requester": "发单方",
+  // Organization 名下的 Job（ADR 0007）Direction 的 Requester 一侧标明
+  // 企业付款方（LEDG-013，#3799）；{name} = 企业名原文（用户内容，
+  // 不翻译）。「企业」是现有译名（operator.jobDetail.field.organization）。
+  "operator.jobLedger.account.organization": "企业（{name}）",
   "operator.jobLedger.account.secured": "托管",
   "operator.jobLedger.account.fee": "平台服务费",
   "operator.jobLedger.account.paymentFee": "支付手续费",
