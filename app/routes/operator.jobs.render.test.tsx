@@ -143,8 +143,7 @@ describe("/operator/jobs 渲染（表格/卡片切换断点，#1059）", () => {
 });
 
 // #3654：disputed 行的卡片状态徽章不再显示 Grabbed——未结案 Dispute 中、
-// 已结案已结案，按行（卡片 <li>）逐个断言，不整页搜词（「可抢」还会
-// 出现在筛选按钮上）。
+// 已结案已结案，按行（卡片 <li>）逐个断言，不整页搜词。
 describe("/operator/jobs 渲染（Dispute 结案徽章，#3654）", () => {
   const DISPUTED_ROWS: typeof ROWS = [
     {
@@ -170,14 +169,14 @@ describe("/operator/jobs 渲染（Dispute 结案徽章，#3654）", () => {
     return card!;
   }
 
-  it("zh-CN：disputed 行徽章 Dispute 中、已结案行已结案，不再是可抢/Grabbed", () => {
+  it("zh-CN：disputed 行徽章 Dispute 中、已结案行已结案，不再是已抢单/Grabbed", () => {
     const html = renderJobs(DISPUTED_ROWS, "zh-CN");
 
     expect(cardOf(html, "Disputed job")).toContain("Dispute 中");
     expect(cardOf(html, "Resolved job")).toContain("已结案");
-    // 两张卡片里都不再出现 Job 停留状态的可抢（Grabbed）徽章。
-    expect(cardOf(html, "Disputed job")).not.toContain("可抢");
-    expect(cardOf(html, "Resolved job")).not.toContain("可抢");
+    // 两张卡片里都不再出现 Job 停留状态的已抢单（Grabbed）徽章。
+    expect(cardOf(html, "Disputed job")).not.toContain("已抢单");
+    expect(cardOf(html, "Resolved job")).not.toContain("已抢单");
   });
 
   it("en：disputed 行徽章 In dispute、已结案行 Resolved，不再是 Grabbed", () => {
