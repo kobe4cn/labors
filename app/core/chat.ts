@@ -1,3 +1,4 @@
+import { detectContentLang } from "../i18n/content-lang";
 import { canViewAssignmentNow } from "./assignment-view";
 import { isValidOrgId } from "./ids";
 import { recipientsFor } from "./marketplace/shared";
@@ -30,7 +31,7 @@ export interface ChatMessage {
   id: string;
   assignmentId: string;
   senderId: string;
-  /** 用户内容：保存原文和原文语言（lang 取发送者的界面语言）。 */
+  /** 用户内容：保存原文和原文语言（lang 按内容识别，识别不出回落发送者的界面语言）。 */
   body: LocalizedText;
   sentAt: Date;
 }
@@ -270,7 +271,10 @@ export function createChat(deps: ChatDeps): Chat {
       const message = await store.append({
         assignmentId,
         senderId: sender.id,
-        body: { text, lang: sender.lang ?? "en" },
+        // 原文语言按内容识别（EXE-010，同 #3677 的标题识别）：英文界面
+        // 发中文消息存 zh-CN，中文界面查看时不再误挂机翻标签；两类字符
+        // 都没有（纯数字、emoji）识别不出时，回落发送者的界面语言。
+        body: { text, lang: detectContentLang(text, sender.lang ?? "en") },
         sentAt: clock.now(),
       });
       // 写库成功后才提醒；不提醒发送者。Worker 发送时提醒 Requester 侧

@@ -823,9 +823,20 @@ describe("/assignments/:assignmentId/chat：No-show 或 Job 已取消后只读�
 });
 
 describe("/assignments/:assignmentId/chat：消息译文（#806）", () => {
-  /** 种好一条 worker-1 发的英文消息（夹具用户没有 lang，写入时
-   * sender.lang ?? "en"），返回 assignment。 */
+  /** 种好一条 worker-1 发的英文消息（夹具用户没有 lang，写入时按内容
+   * 识别，"hello" 是拉丁字母识别成 en），返回 assignment。 */
   async function seedEnglishMessage() {
+    return seedWorkerMessage("hello");
+  }
+
+  /** 种好一条 worker-1 发的中文消息（worker-1 没有 lang 偏好、界面是
+   * 英文）：写入语言按内容识别成 zh-CN（EXE-010）。 */
+  async function seedChineseMessage() {
+    return seedWorkerMessage("明天上午到");
+  }
+
+  /** worker-1 用界面默认语言（夹具用户没有 lang 偏好）发一条消息。 */
+  async function seedWorkerMessage(body: string) {
     const { action, commitLogin } = await loadChat();
     await seedWorkerRouteUsers(workerRouteState.repo!);
     const { assignment } = await seedGrabbedAssignment();
@@ -834,7 +845,7 @@ describe("/assignments/:assignmentId/chat：消息译文（#806）", () => {
       "worker-1",
     );
     const result = await action(
-      chatActionArgs(assignment.id, new URLSearchParams({ body: "hello" }), {
+      chatActionArgs(assignment.id, new URLSearchParams({ body }), {
         Cookie: workerCookie,
       }),
     );
@@ -883,6 +894,35 @@ describe("/assignments/:assignmentId/chat：消息译文（#806）", () => {
     };
 
     expect(view.messages[0].text).toBe("hello");
+    expect(view.messages[0].translated).toBeUndefined();
+    expect(translator.calls).toHaveLength(0);
+  });
+
+  it("英文界面发出的中文消息按内容存成中文：中文界面查看不挂译文、不调 Translator（EXE-010）", async () => {
+    const translator = new RecordingTranslator();
+    workerRouteState.translation.translator = translator;
+    const { loader, commitLogin } = await loadChat();
+    const assignment = await seedChineseMessage();
+    // 存库语言按内容识别：worker-1 没有 lang 偏好（英文界面），消息是
+    // 中文，存成 zh-CN 而不是发送者的界面语言 en。
+    const stored = await mockChatStore.store!.listByAssignment(assignment.id);
+    expect(stored).toHaveLength(1);
+    expect(stored[0].body).toEqual({ text: "明天上午到", lang: "zh-CN" });
+    // 阅读者（requester-1）切到 zh-CN：与消息原文同语言，不送翻、不挂
+    // 机翻标签（TranslatedText 只在有译文时挂标签）。
+    await workerRouteState.repo!.updateUserLang("requester-1", "zh-CN");
+    const requesterCookie = await commitLogin(
+      new Request("http://x/"),
+      "requester-1",
+    );
+
+    const view = (await loader(
+      chatLoaderArgs(assignment.id, { Cookie: requesterCookie }),
+    )) as {
+      messages: Array<{ text: string; translated?: string }>;
+    };
+
+    expect(view.messages[0].text).toBe("明天上午到");
     expect(view.messages[0].translated).toBeUndefined();
     expect(translator.calls).toHaveLength(0);
   });
