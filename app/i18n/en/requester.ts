@@ -507,6 +507,13 @@ export default {
   // 全退齐全时）的合计，等于显示的退款分项之和。样式照 PriceBreakdown
   // 的合计行。
   "requester.jobDetail.refundTotal": "Refund total",
+  // 合计的两行拆分（#3718，REF-035 方案 A）：取消前有人在 Stripe 后台
+  // 网关外退过款时，Refunded 卡合计下分出这两行，之和等于合计。不与
+  // "Refunded" / "Refund processing" / "Refund shortfall" 三个卡标题
+  // 相同，e2e 按 exact: true 区分。
+  "requester.jobDetail.refundTotal.platform": "Refunded by platform",
+  "requester.jobDetail.refundTotal.outsideStripe":
+    "Refunded directly in Stripe",
   // 退款已提交、网关还没退（或差额没退出去）的区（#1875）：标题含
   // "Refund" 但不与 "Refunded" 相同，e2e 按 exact: true 区分两张卡。
   "requester.jobDetail.refundProcessing.title": "Refund processing",

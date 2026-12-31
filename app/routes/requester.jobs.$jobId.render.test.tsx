@@ -54,6 +54,9 @@ interface RefundCardData {
     processingCents: number;
     notAutoRefundedCents: number;
   };
+  /** 网关外已退合计（#3718）：loader 恒下发（没有网关外退款时 0）；
+   *  夹具省略按 0 处理（合计下不拆两行）。 */
+  externalRefundedCents?: number;
 }
 
 // 与 requester.jobs.$jobId.tsx loader 下发的结构一致（timeWindow 已格式化）。
@@ -3243,6 +3246,95 @@ describe("/requester/jobs/:jobId 渲染：改价 / 取消（#394，en）", () =>
     ]);
     // 合计标签不是「Total due」（#783：已取消的单不出现「合计应付」）。
     expect(cards[0]!).not.toContain("Total due");
+  });
+
+  // 网关外已退款后取消（#3718，REF-035 方案 A）：Refunded 卡合计下拆
+  // 「平台已退」与「已在 Stripe 直接退回」两行，之和等于合计（= 原金
+  // 额）；只有网关外抵扣额 > 0 才显示。
+  it("已取消：网关外退过款时 Refunded 卡合计下加两行拆分，之和等于合计（#3718）", () => {
+    // 议题例子的形状：付款 120.00 / 6.00 / 3.70，网关外已退 50.00，平
+    // 台实退 79.70 → 合计 129.70。
+    const html = renderDetail({
+      ...CANCELLED,
+      refund: {
+        jobPrice: { refundedCents: 12000, processingCents: 0, notAutoRefundedCents: 0 },
+        serviceFee: { refundedCents: 600, processingCents: 0, notAutoRefundedCents: 0 },
+        paymentFee: { refundedCents: 370, processingCents: 0, notAutoRefundedCents: 0 },
+        externalRefundedCents: 5000,
+      },
+    });
+
+    // Refunded 卡存在且唯一（#1101：否定断言前先定位目标）。
+    const cards = cardContents(html).filter((card) =>
+      textsOf(card, "h2").includes("Refunded"),
+    );
+    expect(cards).toHaveLength(1);
+    // 三行分项 + 合计 + 两行拆分各恰好一行；79.70 + 50.00 = 129.70
+    //（金额逐项断言，之和等于合计）。
+    expect(priceRows(cards[0]!)).toEqual([
+      ["Job price", "NZ$120.00"],
+      ["Service Fee", "NZ$6.00"],
+      ["Payment Fee", "NZ$3.70"],
+      ["Refund total", "NZ$129.70"],
+      ["Refunded by platform", "NZ$79.70"],
+      ["Refunded directly in Stripe", "NZ$50.00"],
+    ]);
+  });
+
+  it("zh-CN：网关外退过款时两行拆分显示「平台已退」「已在 Stripe 直接退回」（#3718）", () => {
+    const html = renderDetail(
+      {
+        ...CANCELLED,
+        refund: {
+          jobPrice: { refundedCents: 12000, processingCents: 0, notAutoRefundedCents: 0 },
+          serviceFee: { refundedCents: 600, processingCents: 0, notAutoRefundedCents: 0 },
+          paymentFee: { refundedCents: 370, processingCents: 0, notAutoRefundedCents: 0 },
+          externalRefundedCents: 5000,
+        },
+      },
+      "zh-CN",
+    );
+
+    // 已退款卡存在且唯一（#1101）。
+    const cards = cardContents(html).filter((card) =>
+      textsOf(card, "h2").includes("已退款"),
+    );
+    expect(cards).toHaveLength(1);
+    expect(priceRows(cards[0]!)).toEqual([
+      ["工单价格", "NZ$120.00"],
+      ["平台服务费", "NZ$6.00"],
+      ["支付手续费", "NZ$3.70"],
+      ["退款合计", "NZ$129.70"],
+      ["平台已退", "NZ$79.70"],
+      ["已在 Stripe 直接退回", "NZ$50.00"],
+    ]);
+  });
+
+  it("已取消：没有网关外退款的全退单不出现两行拆分（#3718）", () => {
+    const html = renderDetail({
+      ...CANCELLED,
+      refund: {
+        jobPrice: { refundedCents: 12000, processingCents: 0, notAutoRefundedCents: 0 },
+        serviceFee: { refundedCents: 630, processingCents: 0, notAutoRefundedCents: 0 },
+        paymentFee: { refundedCents: 370, processingCents: 0, notAutoRefundedCents: 0 },
+        externalRefundedCents: 0,
+      },
+    });
+
+    // Refunded 卡存在且唯一（#1101：否定断言前先定位目标）。
+    const cards = cardContents(html).filter((card) =>
+      textsOf(card, "h2").includes("Refunded"),
+    );
+    expect(cards).toHaveLength(1);
+    // 恰好四行（分项 + 合计）：两行拆分数量为 0。
+    expect(priceRows(cards[0]!)).toEqual([
+      ["Job price", "NZ$120.00"],
+      ["Service Fee", "NZ$6.30"],
+      ["Payment Fee", "NZ$3.70"],
+      ["Refund total", "NZ$130.00"],
+    ]);
+    expect(cards[0]!).not.toContain("Refunded by platform");
+    expect(cards[0]!).not.toContain("Refunded directly in Stripe");
   });
 
   it("已取消：支付手续费退款还在处理中时落在 Refund processing 区（#2996）", () => {

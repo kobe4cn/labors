@@ -463,6 +463,10 @@ const zhCN: Record<keyof typeof enRequester, string> = {
   // 齐全时）的合计，等于显示的退款分项之和。样式照 PriceBreakdown 的
   // 合计行。
   "requester.jobDetail.refundTotal": "退款合计",
+  // 合计的两行拆分（#3718，REF-035 方案 A）：取消前有人在 Stripe 后台
+  // 网关外退过款时，已退款卡合计下分出这两行，之和等于合计。
+  "requester.jobDetail.refundTotal.platform": "平台已退",
+  "requester.jobDetail.refundTotal.outsideStripe": "已在 Stripe 直接退回",
   // 退款已提交、网关还没退（或差额没退出去）的区（#1875）。
   "requester.jobDetail.refundProcessing.title": "退款处理中",
   "requester.jobDetail.refundProcessing.note":
