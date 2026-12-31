@@ -579,7 +579,8 @@ function credentialTypeValues(type: CredentialType) {
   };
 }
 
-function assignmentFromRow(row: AssignmentRow): Assignment {
+/** assignments 行到 Assignment 的映射：DisputeStore 的分页查询也用（#3626），只读不改行。 */
+export function assignmentFromRow(row: AssignmentRow): Assignment {
   const assignment: Assignment = {
     id: row.id,
     jobId: row.jobId,
