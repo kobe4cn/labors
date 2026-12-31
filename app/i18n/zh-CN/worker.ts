@@ -403,6 +403,12 @@ const zhCN: Record<keyof typeof enWorker, string> = {
   "worker.assignment.variation.rejected.title": "Variation 已被拒绝",
   "worker.assignment.variation.rejected.timeoutHint":
     "发单方未在 2 小时内回应，这条 Variation 超时视为拒绝。",
+  // 最后一条 Variation 到期未付款（#3763）：Requester 批准后未在期限内
+  // 付款（expiredUnpaid，业务处理同拒绝，ADR 0018）；免责退出按钮由页面
+  // 按 rejectedVariation 显隐（#3762 放开 Core 后才出现）。
+  "worker.assignment.variation.expiredUnpaid.title": "已过期（未付款）",
+  "worker.assignment.variation.expiredUnpaid.hint":
+    "发单方未在期限内付款，这部分追加工作不会付款，请勿继续。",
   // 最后一条 Variation 已批准（#1780）：卡片与被拒卡片同规则只在
   // checkedIn 显示，金额由 loader formatNzd 后拼接。
   "worker.assignment.variation.approved.title": "Variation 已批准",

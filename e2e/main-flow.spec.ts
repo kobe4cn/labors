@@ -16437,6 +16437,106 @@ test.describe.serial("主链路", () => {
     ).toHaveCount(0);
   });
 
+  // Variation 到期未付款（#3763，票面 Browser check）：独立新工单、现建
+  // Worker（单停在 checkedIn，不动 worker-1 / worker-2 的在岗数与收入）。
+  // 目前没有 Core 命令写入 expiredUnpaid（#3762 才做），这里提出
+  // Variation 后直接把最后一条的 status 改成 expiredUnpaid，专测 Worker
+  // 页的渲染：「已过期（未付款）」卡片与说明中英文各一份，不出现被拒
+  // 卡片、也没有免责退出按钮（Core 放开前按钮不出现，sandcastle:decided）；
+  // 再改回 rejected，被拒卡片与免责退出按钮照旧、新卡片消失。
+  test("Variation 到期未付款：Worker 详情页显示「已过期（未付款）」，不显示被拒卡片与免责退出，中英文（#3763）", async ({
+    browser,
+  }) => {
+    const expiredWorkerPhone = "+64213763001";
+    const expiredWorker = await repo.createUser({
+      phone: expiredWorkerPhone,
+      role: "worker",
+    });
+    const workerContext = await browser.newContext({
+      baseURL: process.env.E2E_BASE_URL,
+    });
+    const page = await workerContext.newPage();
+    try {
+      const expiredJob = await publishE2eJob(
+        "requester-1",
+        "E2E variation expired unpaid job",
+      );
+      const expiredAssignment = await grabAndCheckIn(
+        expiredWorker.id,
+        expiredJob.id,
+      );
+      await proposeVariation(expiredWorker.id, expiredAssignment.id, {
+        amount: 5000,
+        note: "Need extra shelving brackets.",
+      });
+      const setLatestVariationStatus = async (status: string) => {
+        const result = await pool.query(
+          `update assignments set variations = jsonb_set(
+             variations,
+             array[(jsonb_array_length(variations) - 1)::text, 'status'],
+             to_jsonb($2::text)
+           )
+           where id = $1 and jsonb_array_length(variations) > 0`,
+          [expiredAssignment.id, status],
+        );
+        expect(result.rowCount).toBe(1);
+      };
+      await setLatestVariationStatus("expiredUnpaid");
+      const assignmentPath = `/worker/assignments/${expiredAssignment.id}`;
+      await login(page, expiredWorkerPhone, assignmentPath);
+
+      // 1. 英文：标题与说明各一份，没有被拒卡片和免责退出按钮。
+      const expiredHeadingEn = page.getByRole("heading", {
+        level: 3,
+        name: "Expired (unpaid)",
+      });
+      await expect(expiredHeadingEn).toHaveCount(1);
+      await expect(expiredHeadingEn).toBeVisible();
+      await expect(
+        page.getByText(
+          "The requester didn't pay in time. This extra work won't be paid — please don't continue.",
+          { exact: true },
+        ),
+      ).toHaveCount(1);
+      await expect(
+        page.getByRole("heading", { name: "Variation rejected" }),
+      ).toHaveCount(0);
+      await expect(
+        page.getByRole("button", { name: "Withdraw without penalty" }),
+      ).toHaveCount(0);
+
+      // 2. 切到中文：「已过期（未付款）」与「不会付款，请勿继续」说明。
+      await switchLang(page, "zh-CN", assignmentPath);
+      const expiredHeadingZh = page.getByRole("heading", {
+        level: 3,
+        name: "已过期（未付款）",
+      });
+      await expect(expiredHeadingZh).toHaveCount(1);
+      await expect(expiredHeadingZh).toBeVisible();
+      await expect(
+        page.getByText(
+          "发单方未在期限内付款，这部分追加工作不会付款，请勿继续。",
+          { exact: true },
+        ),
+      ).toHaveCount(1);
+      await expect(
+        page.getByRole("heading", { name: "Variation 已被拒绝" }),
+      ).toHaveCount(0);
+      await expect(page.getByRole("button", { name: "免责退出" })).toHaveCount(0);
+
+      // 3. 最后一条改回 rejected：只剩原来的被拒卡片与免责退出按钮。
+      await setLatestVariationStatus("rejected");
+      await page.goto(assignmentPath);
+      await expect(
+        page.getByRole("heading", { level: 3, name: "Variation 已被拒绝" }),
+      ).toBeVisible();
+      await expect(page.getByRole("button", { name: "免责退出" })).toBeVisible();
+      await expect(expiredHeadingZh).toHaveCount(0);
+    } finally {
+      await workerContext.close();
+    }
+  });
+
   // 放弃时待批准 Variation 改 rejected（#3321 浏览器验收沉淀）：现建 Worker
   //（放弃会扣 Reliability，不动 worker-1 的分数，下一用例要断言 95）夹具
   // 抢单签到（签到把窗口挪到 1 小时内，仍在开始前）、提出 Variation；UI 上

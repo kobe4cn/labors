@@ -6173,6 +6173,93 @@ describe("/worker/assignments/:assignmentId loader：被拒 Variation 与退出�
   });
 });
 
+describe("/worker/assignments/:assignmentId loader：到期未付款的 Variation（#3763）", () => {
+  beforeEach(() => {
+    // loader 的最新一条 Variation 判定与 Core 用 FakeClock：两边钉在
+    // 同一起点（写法同上面的被拒 Variation describe）。
+    vi.useFakeTimers({ toFake: ["Date"] });
+    vi.setSystemTime(workerRouteState.clock!.now());
+  });
+
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
+  // 目前没有 Core 命令能写入 expiredUnpaid（#3762 才做）：照 approve /
+  // reject 的落库形状把最后一条 pending 直接改成 expiredUnpaid（存储层
+  // 条件更新，前置同 proposeVariation 留下的快照；pending 标志一并清掉）。
+  async function expireLastVariationUnpaid(assignmentId: string): Promise<void> {
+    const current = await workerRouteState.repo!.getAssignment(assignmentId);
+    expect(current).toBeDefined();
+    const last = current!.variations[current!.variations.length - 1]!;
+    expect(last.status).toBe("pending");
+    const updated = await workerRouteState.repo!.transitionAssignment(
+      {
+        ...current!,
+        variations: [
+          ...current!.variations.slice(0, -1),
+          { ...last, status: "expiredUnpaid" as const },
+        ],
+      },
+      {
+        status: current!.status,
+        rejections: current!.rejections.length,
+        variations: current!.variations.length,
+        variationPending: true,
+        disputed: false,
+      },
+    );
+    expect(updated).toBeDefined();
+  }
+
+  it("最后一条 expiredUnpaid：expiredUnpaidVariation 为 true，rejectedVariation 与 approvedVariation 都是空口径（新卡片接管，免责退出不放开）", async () => {
+    const { loader, commitLogin, marketplace } = await loadAssignment();
+    await seedWorkerRouteUsers(workerRouteState.repo!);
+    const checkedIn = await seedSecuredCheckedInAssignment(marketplace);
+    await marketplace.proposeVariation("worker-1", checkedIn.id, {
+      amount: 5000,
+      note: { text: "Tap replacement", lang: "en" },
+    });
+    await expireLastVariationUnpaid(checkedIn.id);
+    const cookie = await commitLogin(new Request("http://x/"), "worker-1");
+
+    const result = (await loader(
+      assignmentLoaderArgs(checkedIn.id, { Cookie: cookie }),
+    )) as {
+      expiredUnpaidVariation: boolean;
+      rejectedVariation: boolean;
+      approvedVariation: unknown[];
+      withdrawCallOutFee: string | null;
+    };
+
+    expect(result.expiredUnpaidVariation).toBe(true);
+    // Core 还没放开（ensureWithdrawable 只认 rejected，#3762 才改）：
+    // rejectedVariation 仍为 false，Call-out Fee 不预算。
+    expect(result.rejectedVariation).toBe(false);
+    expect(result.approvedVariation).toEqual([]);
+    expect(result.withdrawCallOutFee).toBeNull();
+  });
+
+  it("最后一条 rejected：expiredUnpaidVariation 为 false（被拒卡片照旧，新卡片不出现）", async () => {
+    const { loader, commitLogin, marketplace } = await loadAssignment();
+    await seedWorkerRouteUsers(workerRouteState.repo!);
+    const checkedIn = await seedSecuredCheckedInAssignment(marketplace);
+    await marketplace.proposeVariation("worker-1", checkedIn.id, {
+      amount: 5000,
+      note: { text: "Tap replacement", lang: "en" },
+    });
+    await marketplace.rejectVariation("requester-1", checkedIn.id);
+    const cookie = await commitLogin(new Request("http://x/"), "worker-1");
+
+    const result = (await loader(
+      assignmentLoaderArgs(checkedIn.id, { Cookie: cookie }),
+    )) as { expiredUnpaidVariation: boolean; rejectedVariation: boolean };
+
+    expect(result.expiredUnpaidVariation).toBe(false);
+    expect(result.rejectedVariation).toBe(true);
+  });
+});
+
 describe("/worker/assignments/:assignmentId loader：已批准 Variation（#1780）", () => {
   beforeEach(() => {
     // loader 的最新一条 Variation 判定与 Core 用 FakeClock：两边钉在
@@ -6877,6 +6964,8 @@ function renderPage(
       translatedNote?: string;
     } | null;
     rejectedVariation?: boolean;
+    /** #3763 最后一条 Variation 到期未付款：缺省 false（不渲染新卡片）。 */
+    expiredUnpaidVariation?: boolean;
     /** #1780、#3735 已批准的 Variation 只读卡片（checkedIn 最后一条；
      * accepted / disputed 全部已批准的）：缺省 []（不渲染卡片）。 */
     approvedVariation?: Array<{
@@ -6993,6 +7082,7 @@ function renderPage(
             lastRejection: hydration.lastRejection ?? null,
             pendingVariation: hydration.pendingVariation ?? null,
             rejectedVariation: hydration.rejectedVariation ?? false,
+            expiredUnpaidVariation: hydration.expiredUnpaidVariation ?? false,
             approvedVariation: hydration.approvedVariation ?? [],
             withdrawCallOutFee: hydration.withdrawCallOutFee ?? null,
             abandonSeverity: hydration.abandonSeverity ?? null,
@@ -7619,6 +7709,95 @@ describe("/worker/assignments/:assignmentId 页面：被拒 Variation 与免责�
     expect(html).toContain("Variation rejected");
     expect(html).toContain("No Call-out Fee is paid for withdrawing.");
     expect(html).toContain("Withdraw without penalty");
+  });
+});
+
+describe("/worker/assignments/:assignmentId 页面：到期未付款的 Variation（#3763）", () => {
+  /** 加载路由模块后按 hydration 最小形状渲染（写法同上面的被拒 describe）。 */
+  async function renderExpiredUnpaidPage(
+    hydration: Parameters<typeof renderPage>[1],
+  ) {
+    const { Page } = await loadAssignment();
+    return renderPage(Page, hydration);
+  }
+
+  it("checkedIn 最后一条 expiredUnpaid（zh-CN）：显示「已过期（未付款）」标题与「不会付款，请勿继续」说明，各恰好一次；被拒标题与免责退出按钮不出现，完工与提出表单照常", async () => {
+    const html = await renderExpiredUnpaidPage({
+      status: "checkedIn",
+      lang: "zh-CN",
+      expiredUnpaidVariation: true,
+    });
+
+    // 标题、说明按元素断言且唯一（#1101：否定断言前先锚定目标存在）。
+    expect(headingTagsByName(html, 3, "已过期（未付款）")).toHaveLength(1);
+    expect(
+      html.split("这部分追加工作不会付款，请勿继续。").length - 1,
+    ).toBe(1);
+    // 被拒卡片让位：标题与免责退出按钮都是 0。
+    expect(headingTagsByName(html, 3, "Variation 已被拒绝")).toHaveLength(0);
+    expect(buttonTagsByName(html, "免责退出")).toHaveLength(0);
+    // 免责退出的 Call-out Fee 行同样不出现（rejectedVariation 为 false）。
+    expect(html).not.toContain("Call-out Fee");
+    // pendingVariation 为 null：完工凭证与提出 Variation 表单照常显示
+    //（与 rejected 同口径，#3763 Watch out）。
+    expect(inputTagsByName(html, "photos")).toHaveLength(1);
+    expect(inputTagsByName(html, "variationAmount")).toHaveLength(1);
+  });
+
+  it("checkedIn 最后一条 expiredUnpaid（en）：显示 Expired (unpaid) 与 won't be paid，被拒标题与退出按钮不出现", async () => {
+    const html = await renderExpiredUnpaidPage({
+      status: "checkedIn",
+      lang: "en",
+      expiredUnpaidVariation: true,
+    });
+
+    expect(headingTagsByName(html, 3, "Expired (unpaid)")).toHaveLength(1);
+    // 撇号在静态标记里被转义（&#x27;），先还原再比完整句子。
+    expect(
+      unescapeEntities(html).split(
+        "This extra work won't be paid — please don't continue.",
+      ).length - 1,
+    ).toBe(1);
+    expect(headingTagsByName(html, 3, "Variation rejected")).toHaveLength(0);
+    expect(buttonTagsByName(html, "Withdraw without penalty")).toHaveLength(0);
+  });
+
+  it("最后一条 rejected：被拒卡片照旧（标题与免责退出按钮各一次），新卡片标题不出现", async () => {
+    const html = await renderExpiredUnpaidPage({
+      status: "checkedIn",
+      lang: "zh-CN",
+      rejectedVariation: true,
+      withdrawCallOutFee: null,
+    });
+
+    expect(headingTagsByName(html, 3, "Variation 已被拒绝")).toHaveLength(1);
+    expect(buttonTagsByName(html, "免责退出")).toHaveLength(1);
+    expect(headingTagsByName(html, 3, "已过期（未付款）")).toHaveLength(0);
+    expect(html).not.toContain("这部分追加工作不会付款，请勿继续。");
+  });
+
+  // #3762 放开 Core 后 loader 会对 expiredUnpaid 同时下发两个 true
+  //（latestVariationCountsAsRejected 扩到 expiredUnpaid）；现在 loader
+  // 还发不出这个组合，这里经 hydration 直传锁住「被拒卡片让位、免责
+  // 退出区块挂到新卡片上」的互斥条件——去掉 !expiredUnpaidVariation
+  // 这条测试会红。
+  it("rejectedVariation 与 expiredUnpaidVariation 同时为 true：只显示新卡片，免责退出区块挂在新卡片上", async () => {
+    const html = await renderExpiredUnpaidPage({
+      status: "checkedIn",
+      lang: "zh-CN",
+      rejectedVariation: true,
+      expiredUnpaidVariation: true,
+      withdrawCallOutFee: "NZ$40.00",
+    });
+
+    expect(headingTagsByName(html, 3, "已过期（未付款）")).toHaveLength(1);
+    expect(headingTagsByName(html, 3, "Variation 已被拒绝")).toHaveLength(0);
+    // 免责退出区块只出现一次、在新卡片上（按钮旁带 Call-out Fee 金额）；
+    // Fee 行在按钮旁与确认框正文各一次（ConfirmDialog 关闭态也在标记里）。
+    expect(buttonTagsByName(html, "免责退出")).toHaveLength(1);
+    expect(
+      unescapeEntities(html).split("本次退出可得的 Call-out Fee：").length - 1,
+    ).toBe(2);
   });
 });
 
