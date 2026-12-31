@@ -81,6 +81,17 @@ describe("i18n 字典", () => {
     expect(zhBody).not.toContain("佣金");
   });
 
+  // 费率变动后确认步骤的发布按钮（#3722，FEE-032）：新 key 的中英值；
+  // 原 key「仍按此价发布」/ "Post at this price" 不动（几十处 e2e 靠它定位）。
+  it("费率变动后的发布按钮文案 publishAtNewTotal 中英值（#3722）", () => {
+    expect(t("en", "requester.postJob.review.publishAtNewTotal")).toBe(
+      "Post at the new total",
+    );
+    expect(t("zh-CN", "requester.postJob.review.publishAtNewTotal")).toBe(
+      "按新金额发布",
+    );
+  });
+
   it("费率页 0 费率的叫法与「不收」勾选框文案按列分开（#3723）", () => {
     // 服务费用短叫法（同 operator.categoryEdit.feeMode.off，#3426/#3480），
     // 支付手续费保持长叫法；勾选框文案里保留费用名，两个勾选框的可访问

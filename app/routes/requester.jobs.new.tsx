@@ -37,6 +37,7 @@ import {
   effectivePaymentFeeRateOf,
 } from "../core/category";
 import { paymentFeeFor } from "../core/payment-fee";
+import { exceedsPaymentLimit } from "../core/payment-limit";
 import { effectiveFeeRates } from "../core/fee-rates";
 import { MAX_CARGO_SIZE_LENGTH } from "../core/delivery-job";
 import { EQUIPMENT_IDS } from "../core/equipment";
@@ -285,15 +286,19 @@ async function reviewStepData(
   // 估计值，两者不必对齐。
   const repo = getServerRepository();
   let publicPhaseCandidates: PublicPhaseCandidates | undefined;
+  // 命名义（#1434）核过在可发布列表里才按 Organization 算上限提示：变量
+  // 提到 try 外，候选查库出错时下面的上限判断照常走（两个降级互不拖累）。
+  let publishOrgId: string | undefined;
   try {
     const onBehalfOf = parsed.input.onBehalfOf;
-    const owner =
+    publishOrgId =
       onBehalfOf !== undefined &&
       (
         await getServerOrganizations().listPublishableOrganizations(user.id)
       ).some((org) => org.id === onBehalfOf)
         ? onBehalfOf
-        : user.id;
+        : undefined;
+    const owner = publishOrgId ?? user.id;
     // Credential 口径同发布（#1008）：表单勾选的加上 Category 预置的
     // 那一项。缺了它，唯一的 certified 候选缺 Credential 时确认步骤
     // 仍按「有 Priority 候选」估算公开时间，发布后却跳过 Priority Window。
@@ -324,6 +329,42 @@ async function reviewStepData(
         : typeof candidateError;
     console.error(`public phase candidates for review: ${errorName}`);
   }
+  // 单张上限提示（#3722，PAY-027，ADR 0010）：以 Organization 名义发布
+  // 的已授权 Member，按「价格 + Service Fee + 支付手续费」合计与本人
+  // 单张上限比较（exceedsPaymentLimit，等于上限不算超），只回布尔值给
+  // 确认步骤提示并禁用发布按钮；上限金额不下发。费率取值与发布快照同
+  // 口径（effective*Of + effectiveFeeRates），发布时命令层的
+  // PaymentLimitExceededError 拒绝不变，仍是这里的兜底。成员行实时查库
+  // （ADR 0007）；查库出错不挡确认步骤（口径同上面的候选标志）：不下发
+  // 超限标记，页面不提示，兜底仍在。未授权 Member（没有上限键）与
+  // admin（set 端不许设上限，键必不在）按不限额不标记——前者发布时
+  // 严格模式 403，照旧由服务端把关。
+  let overLimit = false;
+  if (publishOrgId !== undefined) {
+    try {
+      const category = await repo.getCategory(parsed.input.categoryId);
+      const member = (
+        await repo.listOrganizationMembershipsForUser(user.id)
+      ).find((row) => row.member.orgId === publishOrgId)?.member;
+      const limitCents = member?.paymentLimitCents;
+      if (category !== undefined && limitCents !== undefined) {
+        const rates = effectiveFeeRates(
+          await repo.listFeeRateSchedules(),
+          new Date(),
+        );
+        overLimit = exceedsPaymentLimit(
+          parsed.input.price,
+          effectiveServiceFeeRateOf(category, rates),
+          limitCents,
+          effectivePaymentFeeRateOf(category, rates),
+        );
+      }
+    } catch (limitError) {
+      const errorName =
+        limitError instanceof Error ? limitError.name : typeof limitError;
+      console.error(`payment limit for review: ${errorName}`);
+    }
+  }
   return {
     review: values,
     outOfArea:
@@ -333,6 +374,7 @@ async function reviewStepData(
     // 「仍按此价发布」提交时勾选会丢。
     requiredEquipment: parsed.requiredEquipment,
     requiredCredentials: parsed.requiredCredentials,
+    overLimit,
   };
 }
 
@@ -1002,6 +1044,15 @@ export default function RequesterNewJobPage() {
     "feeRatesChanged" in formResult
       ? formResult.feeRatesChanged === true
       : false;
+  // 单张上限超限（#3722，PAY-027）：只在 review 回包上有这个键（脏
+  // actionData / 静态渲染的旧回包按没有处理），确认步骤渲染提示并禁用
+  // 发布按钮。上限金额不下发，回包里只有这个布尔值。
+  const overLimit =
+    formResult !== undefined &&
+    "review" in formResult &&
+    "overLimit" in formResult
+      ? formResult.overLimit === true
+      : false;
   // 确认步骤的预计公开时间按实际候选显示（#1612）：静态渲染的旧
   // actionData 可能缺这个键或值不是 boolean，按没有处理——ExpectedPublicAtRow
   // 不传 candidates 时按两段都有候选算上限（表单右栏同款）。
@@ -1317,6 +1368,7 @@ export default function RequesterNewJobPage() {
           requiredCredentials={checkedCredentials}
           outOfArea={outOfArea}
           feeRatesChanged={feeRatesChanged}
+          overLimit={overLimit}
           categories={categories}
           organizations={organizations}
           submitting={submitting}
@@ -2143,6 +2195,7 @@ function ReviewStep({
   requiredCredentials,
   outOfArea,
   feeRatesChanged,
+  overLimit,
   categories,
   organizations,
   submitting,
@@ -2174,6 +2227,11 @@ function ReviewStep({
   /** 费率已更新（#3425）：确认页停留期间费率排期生效，publish 被服务端
    * 拦下，顶部提示并按 loader 重跑后的新费率展示金额，等再次确认。 */
   feeRatesChanged: boolean;
+  /** 单张上限超限（#3722，PAY-027）：action 按「价格 + Service Fee +
+   * 支付手续费」合计与本人上限现算的布尔值；上限金额不下发。超限时
+   * 顶部提示并禁用发布按钮，发布时命令层照旧拒绝（兜底）。静态渲染的
+   * 旧 actionData 缺键按 false 处理。 */
+  overLimit?: boolean;
   categories: {
     id: string;
     serviceFeeRate: ServiceFeeRate;
@@ -2322,6 +2380,17 @@ function ReviewStep({
           <p>{t(lang, "requester.postJob.review.feeRatesChanged.body")}</p>
         </Alert>
       )}
+      {/* 单张上限超限（#3722，PAY-027）：合计恰等于上限不算超（服务端
+          同一口径）；提示沿用 orgError.overLimit 两段文案，发布按钮禁用，
+          发布时的命令层拒绝仍是兜底。 */}
+      {overLimit && (
+        <Alert
+          tone="warning"
+          title={t(lang, "requester.postJob.orgError.overLimit.title")}
+        >
+          <p>{t(lang, "requester.postJob.orgError.overLimit.body")}</p>
+        </Alert>
+      )}
       <Card>
         <CardTitle>{t(lang, "requester.postJob.review.title")}</CardTitle>
         <div className="mt-4">
@@ -2466,11 +2535,13 @@ function ReviewStep({
               type="submit"
               name="intent"
               value="publish"
-              disabled={publishBlocked}
+              disabled={publishBlocked || overLimit === true}
               loading={submitting}
               loadingLabel={t(lang, "common.ui.loading")}
             >
-              {t(lang, "requester.postJob.review.publish")}
+              {feeRatesChanged
+                ? t(lang, "requester.postJob.review.publishAtNewTotal")
+                : t(lang, "requester.postJob.review.publish")}
             </Button>
             <Button
               type="submit"

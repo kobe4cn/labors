@@ -5245,12 +5245,14 @@ describe("Requester 对 Worker 的 Favorite / Block 标记（#874）", () => {
         workerId: "worker-1",
         kind: "favorite",
         createdAt: expect.any(Date),
+        markedBy: null,
       },
       {
         ownerId: "requester-1",
         workerId: "worker-2",
         kind: "block",
         createdAt: expect.any(Date),
+        markedBy: null,
       },
     ]);
 
@@ -11383,6 +11385,7 @@ describe("Organization：以组织名义发布、验收、打回与 Job 列表�
         workerId: "worker-1",
         kind: "block",
         createdAt: expect.any(Date),
+        markedBy: null,
       },
     ]);
 

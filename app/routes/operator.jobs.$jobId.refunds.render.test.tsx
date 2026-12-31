@@ -33,7 +33,7 @@ import {
 } from "./operator.jobs.$jobId.refunds";
 import { formatDateTime } from "../i18n/datetime";
 import { t } from "../i18n";
-import { buttonTagsByName, headingTagsByName } from "../test/markup";
+import { buttonTagsByName, headingTagsByName, unescapeEntities } from "../test/markup";
 import type { Lang } from "../i18n";
 
 const ENTRIES: EntryRow[] = [
@@ -169,11 +169,17 @@ function render(overrides: Partial<typeof BASE> = {}): string {
   );
 }
 
-/** 文字正好等于 text 的 <td>（整段开标签加内容）：先断言目标单元格存在
- * 且唯一，再谈「不含 memo 原文」（#1101 的教训：否定断言不先定位会空过）。
- * 这里的标签文字没有正则特殊字符。 */
+/** 文字正好等于 text 的 <td>：单元格内层去掉标签（#3672 起银行流水号 /
+ * 备注列有 DataTable truncate 的 span，#1101 的教训：先定位再谈唯一）再
+ * 反转义后与 text 精确比较，返回整段 <td> 标记（调用方只看条数）。 */
 function cellTags(html: string, text: string): string[] {
-  return html.match(new RegExp(`<td[^>]*>${text}</td>`, "g")) ?? [];
+  return [
+    ...html.matchAll(/<td\b[^>]*>([\s\S]*?)<\/td>/g),
+  ]
+    .filter(
+      (match) => unescapeEntities(match[1].replace(/<[^>]*>/g, "")) === text,
+    )
+    .map((match) => match[0]);
 }
 
 /** 表格里含 marker 文字的 <tr>（整行标记）。 */
