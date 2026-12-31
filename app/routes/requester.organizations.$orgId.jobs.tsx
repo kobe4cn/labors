@@ -1,12 +1,13 @@
-// Organization 名下的 Job 列表页（#2182，#1478 拆 6/7；ADR 0007）：列出
-// 这个 Organization 名下发布的全部 Job——所有 Member 发布的，不含个人名义
+// Organization 名下的 Job 列表页（#2182，#1478 拆 6/7；ADR 0007）：按页
+// 列出这个 Organization 名下发布的 Job——所有 Member 发布的，不含个人名义
 // 发布的。全体 Member（含管理员）都能看；非成员 Requester、Worker、Operator
 // 一律 403。布局 loader 与本页 loader 并行执行，.data 请求直达本页 loader，
 // 所以角色门禁在本模块里自己做，命令层（listOrganizationJobs）再实时查一次
-// 成员关系兜底。数据经命令层一次取回，查库次数固定，不随这个组织的 Job 数
-// 与全平台 Job 数增长。Organization 名下的单不提供付款入口（付款页对它一律
-// 404，ADR 0007），列表也只读——没有 action。
-import { Link, useLoaderData } from "react-router";
+// 成员关系兜底。数据经命令层一次取回（?page= 服务端分页，每页 50 条，
+// #3616 拆 2），查库次数固定，不随这个组织的 Job 数与全平台 Job 数增长。
+// Organization 名下的单不提供付款入口（付款页对它一律 404，ADR 0007），
+// 列表也只读——没有 action。
+import { Link, useLoaderData, useLocation, useParams } from "react-router";
 
 import type { Route } from "./+types/requester.organizations.$orgId.jobs";
 
@@ -26,9 +27,29 @@ import { ClipboardList } from "../ui/icons";
 import { Card } from "../ui/card";
 import { Money } from "../ui/money";
 import { PageHeader } from "../ui/page-header";
+import { clampPage, parsePage, Pager } from "../ui/pager";
 import { StatusBadge } from "../ui/status-badge";
 import { AmountRows } from "../requester/amount-rows";
 import { requesterStatusKey } from "../requester/status-label";
+
+/** 每页条数（#3616 拆 2）：与运营 Job 列表的 OPERATOR_JOBS_PAGE_SIZE 一致。 */
+const ORG_JOBS_PAGE_SIZE = 50;
+
+/**
+ * 翻页链接：从当前 URL 的 query 复制（本页暂无筛选参数，日后加筛选时
+ * 翻页自动保留），只改 page；page=1 不写进 URL，保持链接最短。
+ */
+function orgJobsPageHref(orgId: string, search: string, page: number): string {
+  const params = new URLSearchParams(search);
+  if (page > 1) {
+    params.set("page", String(page));
+  } else {
+    params.delete("page");
+  }
+  const query = params.toString();
+  const base = `/requester/organizations/${encodeURIComponent(orgId)}/jobs`;
+  return query === "" ? base : `${base}?${query}`;
+}
 
 /** loader 下发给组件的行（timeWindow 已在服务端格式化成展示串）。 */
 type OrgJobRow = {
@@ -48,15 +69,35 @@ export async function loader({ request, params }: Route.LoaderArgs) {
   // 顺序：未登录 302 → 非 requester 403 → 命令层校验 orgId 形状并实时查库
   // 确认是本 Organization 的 Member（否则统一 403，不区分不存在与无权）。
   const user = await requireRole(request, "requester");
-  const orgRows = await commandsFor(
+  const commands = commandsFor(
     user,
     getServerMarketplace(),
     getServerOrganizations(),
-  ).listOrganizationJobs(params.orgId);
+  );
+  const url = new URL(request.url);
+  const requestedPage = parsePage(url.searchParams.get("page"));
+  const first = await commands.listOrganizationJobs(params.orgId, {
+    limit: ORG_JOBS_PAGE_SIZE,
+    offset: (requestedPage - 1) * ORG_JOBS_PAGE_SIZE,
+  });
+  // 越界页（?page=999 > 总页数）：按 total 压回最后一页再取一次（写法同
+  // app/routes/operator.jobs.tsx）；页码以压回后的值为准，链接、高亮才和
+  // 数据对得上。
+  const page =
+    first.rows.length === 0 && first.total > 0
+      ? clampPage(requestedPage, first.total, ORG_JOBS_PAGE_SIZE)
+      : requestedPage;
+  const current =
+    page === requestedPage
+      ? first
+      : await commands.listOrganizationJobs(params.orgId, {
+          limit: ORG_JOBS_PAGE_SIZE,
+          offset: (page - 1) * ORG_JOBS_PAGE_SIZE,
+        });
   const lang = await getLang(request, { user });
   // loader 数据要过 JSON 序列化：显式白名单映射，时间窗口在服务端格式化成
   // 展示串再下发（同 app/routes/requester.jobs.tsx）。
-  const rows: OrgJobRow[] = orgRows.map((row) => ({
+  const rows: OrgJobRow[] = current.rows.map((row) => ({
     id: row.id,
     title: row.title,
     status: row.status,
@@ -65,7 +106,13 @@ export async function loader({ request, params }: Route.LoaderArgs) {
     jobPriceCents: row.jobPriceCents,
     serviceFeeCents: row.serviceFeeCents,
   }));
-  return { lang, rows };
+  return {
+    lang,
+    rows,
+    page,
+    total: current.total,
+    pageSize: ORG_JOBS_PAGE_SIZE,
+  };
 }
 
 export function meta({ loaderData }: Route.MetaArgs) {
@@ -88,7 +135,11 @@ function TitleLink({ row }: { row: OrgJobRow }) {
 }
 
 export default function OrganizationJobsPage() {
-  const { lang, rows } = useLoaderData<typeof loader>();
+  const { lang, rows, page, total, pageSize } = useLoaderData<typeof loader>();
+  // 翻页链接要带上当前 URL 的 query（orgJobsPageHref 复制后再只改 page）：
+  // orgId 取路由参数、query 取当前地址，不经过 loader 下发。
+  const { orgId } = useParams();
+  const { search } = useLocation();
 
   const columns: DataTableColumn<OrgJobRow>[] = [
     {
@@ -135,7 +186,7 @@ export default function OrganizationJobsPage() {
         title={t(lang, "organizations.jobs.title")}
         description={t(lang, "organizations.jobs.description")}
       />
-      {rows.length > 0 ? (
+      {total > 0 ? (
         <>
           {/* PC 表格（md: 以上）；手机不渲染可见表格，转成下面的卡片
               列表（R5-16）：价格列在窄屏要横滚才看得到、标题被挤成
@@ -173,6 +224,15 @@ export default function OrganizationJobsPage() {
               </li>
             ))}
           </ul>
+          {/* 分页条放在表格和卡片列表两者之外（同 app/routes/operator.jobs.tsx
+              #3087）：小于 md 的视口不渲染表格，放进任何一侧都会看不到。 */}
+          <Pager
+            lang={lang}
+            page={page}
+            total={total}
+            pageSize={pageSize}
+            hrefFor={(p) => orgJobsPageHref(orgId ?? "", search, p)}
+          />
         </>
       ) : (
         <EmptyState

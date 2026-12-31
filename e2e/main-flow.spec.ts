@@ -8767,6 +8767,94 @@ test.describe.serial("主链路", () => {
     await expectPaymentMethodPageForbidden(workerPage!, jobsPath);
   });
 
+  // #3624（票面 Browser check 的沉淀）：企业 Job 列表服务端分页，每页
+  // 50 条。专用 Organization + 专用 Member（手机号 …3624 整场唯一）：51 张
+  // 单挂在 org 名下、状态 cancelled、publishedAt 从 2020 年逐分钟递增——
+  // 排在运营 Job 列表的最后（publishedAt 倒序），不把别的用例的单挤出
+  // 运营列表第 1 页，也不进任何人的个人列表（requesterId 是 orgId）。
+  // 第 1 页是最新 50 张（最早那张不在），点「下一页」到 ?page=2 看到最早
+  // 那张；?page=99 越界压回最后一页。
+  test("Organization Job 列表：?page= 服务端分页，第 1 页 50 张，翻页看到最早那张（#3624）", async ({
+    browser,
+  }) => {
+    const member = await repo.createUser({
+      phone: "+64210003624",
+      role: "requester",
+    });
+    const organization = await seedE2eOrganization("E2E Org Pager Ltd");
+    await repo.addOrganizationMember({
+      orgId: organization.id,
+      userId: member.id,
+      role: "member",
+    });
+    const jobsPath = `/requester/organizations/${organization.id}/jobs`;
+    const base = Date.UTC(2020, 0, 1);
+    const jobs: { id: string }[] = [];
+    for (let i = 0; i < 51; i++) {
+      const publishedAt = new Date(base + i * 60 * 1000);
+      const saved = await rawRepo.saveJob({
+        requesterId: organization.id,
+        title: `E2E org pager job ${String(i + 1).padStart(3, "0")}`,
+        description: {
+          text: "Filler job for organization pagination.",
+          lang: "en",
+        },
+        price: 5000,
+        timeWindow: {
+          start: publishedAt,
+          end: new Date(publishedAt.getTime() + 2 * 60 * 60 * 1000),
+        },
+        status: "cancelled",
+        publishedAt,
+      });
+      jobs.push(saved);
+    }
+    const oldest = jobs[0]!;
+    const newest = jobs[50]!;
+
+    const context = await browser.newContext({
+      baseURL: process.env.E2E_BASE_URL,
+    });
+    const page = await context.newPage();
+    try {
+      await login(page, "+64210003624", jobsPath);
+      const pager = page.getByRole("navigation", { name: "Pagination" });
+
+      // 第 1 页：最新 50 张（最新那张在、最早那张不在），分页条显示
+      // 页码与总数。
+      await expect(page.locator("tbody tr")).toHaveCount(50);
+      await expect(pager.getByText("Page 1 of 2 · 51 total")).toBeVisible();
+      const newestLink = page.locator(
+        `tbody a[href="/requester/jobs/${newest.id}"]`,
+      );
+      await expect(newestLink).toHaveCount(1);
+      await expect(newestLink).toHaveText("E2E org pager job 051");
+      await expect(
+        page.locator(`a[href="/requester/jobs/${oldest.id}"]`),
+      ).toHaveCount(0);
+
+      // 下一页：URL 带 ?page=2，最早那张出现在表格里。
+      await pager.getByRole("link", { name: "Next" }).click();
+      await expect(page).toHaveURL(new RegExp(`${jobsPath}\\?page=2$`));
+      await expect(pager.getByText("Page 2 of 2 · 51 total")).toBeVisible();
+      await expect(page.locator("tbody tr")).toHaveCount(1);
+      await expect(
+        page.locator(`tbody a[href="/requester/jobs/${oldest.id}"]`),
+      ).toHaveCount(1);
+
+      // 越界 ?page=99 压回最后一页：显示的还是最早那张。
+      await page.goto(`${jobsPath}?page=99`);
+      await expect(pager.getByText("Page 2 of 2 · 51 total")).toBeVisible();
+      await expect(
+        page.locator(`tbody a[href="/requester/jobs/${oldest.id}"]`),
+      ).toHaveCount(1);
+    } finally {
+      await context.close();
+    }
+  });
+
+  // #2013（票面 Browser check）：Worker 打开 Operator「Worker」列表得 403
+
   // #2013（票面 Browser check）：Worker 打开 Operator「Worker」列表得 403
   //（页面与 .data）。worker-1 上面已登录、已切回英文。
   test("Worker 列表：worker-1 访问 /operator/workers 与 .data 都是 403（#2013）", async () => {

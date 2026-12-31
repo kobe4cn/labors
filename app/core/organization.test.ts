@@ -1620,7 +1620,9 @@ describe("confirmPaymentMethodSetup / removePaymentMethod（#1243，ADR 0010）"
   });
 });
 
-describe("listJobRows（#186）", () => {
+describe("listJobRowsPage（#186，#3616 拆 2）", () => {
+  /** 测试用的固定页参数（第 1 页、每页 50 条）：与路由页一致。 */
+  const PAGE = { limit: 50, offset: 0 };
   /** 直接入库的一个新 Job（不走 marketplace：这里只测过滤规则）。 */
   function newJob(requesterId: string, publishedBy?: string): NewJob {
     return {
@@ -1649,9 +1651,11 @@ describe("listJobRows（#186）", () => {
     await repo.saveJob(newJob(owner.id));
     await repo.saveJob(newJob(member.id));
 
-    const rows = await orgs.listJobRows(organization.id);
-    expect(rows).toHaveLength(2);
-    expect(rows.map((row) => row.id)).toEqual(
+    const page = await orgs.listJobRowsPage(organization.id, PAGE);
+    expect(page.rows).toHaveLength(2);
+    // total 只算 Organization 名下的单，个人名义的不计入。
+    expect(page.total).toBe(2);
+    expect(page.rows.map((row) => row.id)).toEqual(
       expect.arrayContaining([byOwner.id, byMember.id]),
     );
   });
@@ -1684,17 +1688,17 @@ describe("listJobRows（#186）", () => {
     const paymentsSpy = vi.spyOn(repo, "getJobPayments");
     const singleSpy = vi.spyOn(repo, "getJobPayment");
 
-    const rows = await orgs.listJobRows(organization.id);
+    const page = await orgs.listJobRowsPage(organization.id, PAGE);
 
-    expect(rows).toHaveLength(2);
-    expect(rows.map((row) => row.id).sort()).toEqual(
+    expect(page.rows).toHaveLength(2);
+    expect(page.rows.map((row) => row.id).sort()).toEqual(
       [orgPending.id, orgFailed.id].sort(),
     );
     expect(
-      rows.find((row) => row.id === orgPending.id),
+      page.rows.find((row) => row.id === orgPending.id),
     ).toMatchObject({ jobPriceCents: 12_000, serviceFeeCents: 630 });
     expect(
-      rows.find((row) => row.id === orgFailed.id),
+      page.rows.find((row) => row.id === orgFailed.id),
     ).toMatchObject({ jobPriceCents: 80_000, serviceFeeCents: 4_000 });
     expect(paymentsSpy).toHaveBeenCalledTimes(1);
     // 按集合比对，不依赖顺序。
@@ -1721,27 +1725,84 @@ describe("listJobRows（#186）", () => {
     await repo.setJobPaymentIntent(hidden.id, "pi_recover_1413");
     await repo.settleJobPayment(hidden.id, "failed", []);
 
-    const before = await orgs.listJobRows(organization.id);
-    expect(before.map((row) => row.id).sort()).toEqual(
+    const before = await orgs.listJobRowsPage(organization.id, PAGE);
+    expect(before.rows.map((row) => row.id).sort()).toEqual(
       [failed.id, hidden.id].sort(),
     );
 
     await repo.hideFailedJob(hidden.id, new Date("2027-01-06T00:00:00Z"));
 
-    const afterHide = await orgs.listJobRows(organization.id);
-    // 未隐藏的支付失败单照常出现；隐藏过的消失。
-    expect(afterHide.map((row) => row.id)).toEqual([failed.id]);
+    const afterHide = await orgs.listJobRowsPage(organization.id, PAGE);
+    // 未隐藏的支付失败单照常出现；隐藏过的消失，也不计入 total。
+    expect(afterHide.rows.map((row) => row.id)).toEqual([failed.id]);
+    expect(afterHide.total).toBe(1);
 
     // 晚到的成功 webhook：recover 把单转回 open（清空 hiddenAt，#3342），
     // 状态不再是 paymentFailed，重新出现在列表里。
     expect(
       await repo.recoverFailedJobPayment(hidden.id, "pi_recover_1413", []),
     ).toBe(true);
-    const afterRecover = await orgs.listJobRows(organization.id);
+    const afterRecover = await orgs.listJobRowsPage(organization.id, PAGE);
     // 两张单 createdAt 相同，列表顺序随 id 而定：按集合比对，不依赖顺序。
-    expect(afterRecover.map((row) => row.id).sort()).toEqual(
+    expect(afterRecover.rows.map((row) => row.id).sort()).toEqual(
       [failed.id, hidden.id].sort(),
     );
+    expect(afterRecover.total).toBe(2);
+  });
+
+  // #3616 拆 2：分页取本页，total 不含隐藏过的支付失败单；offset 越界
+  // 时 rows 为空、total 照旧。造数错开 publishedAt（分钟粒度），避免
+  // 同秒排序歧义让断言不稳。
+  it("分页：第 1 页是最新的 limit 张、下一页接着取，total 排除隐藏过的支付失败单，offset 越界返回空 rows 且 total 不变", async () => {
+    const { organization } = await ownerWithOrg();
+    const ids: string[] = [];
+    for (const minute of [0, 1, 2]) {
+      const saved = await repo.saveJob({
+        ...newJob(organization.id),
+        title: `Org job ${minute}`,
+        publishedAt: new Date(Date.UTC(2027, 0, 1, 0, minute, 0)),
+      });
+      ids.push(saved.id);
+    }
+    // 隐藏过的支付失败单发布得最晚（若可见会排在第 1 页最前）。
+    const hidden = await repo.saveJobAwaitingPayment(
+      {
+        ...newJob(organization.id),
+        publishedAt: new Date(Date.UTC(2027, 0, 1, 0, 3, 0)),
+      },
+      { price: 80_000, fee: 4_000 },
+    );
+    await repo.setJobPaymentIntent(hidden.id, "pi_page_3624");
+    await repo.settleJobPayment(hidden.id, "failed", []);
+    await repo.hideFailedJob(hidden.id, new Date("2027-01-06T00:00:00Z"));
+
+    const firstPage = await orgs.listJobRowsPage(organization.id, {
+      limit: 2,
+      offset: 0,
+    });
+    // publishedAt 倒序（最新在前），隐藏的失败单不在第 1 页。
+    expect(firstPage.rows.map((row) => row.id)).toEqual([
+      ids[2],
+      ids[1],
+    ]);
+    // total 排除隐藏单：3 张可见。
+    expect(firstPage.total).toBe(3);
+
+    const secondPage = await orgs.listJobRowsPage(organization.id, {
+      limit: 2,
+      offset: 2,
+    });
+    expect(secondPage.rows.map((row) => row.id)).toEqual([ids[0]]);
+    expect(secondPage.total).toBe(3);
+
+    const beyond = await orgs.listJobRowsPage(organization.id, {
+      limit: 2,
+      offset: 99,
+    });
+    expect(beyond.rows).toEqual([]);
+    expect(beyond.total).toBe(3);
+    // 隐藏单确实在库里（按 requesterJobRows 的口径过滤了它），不是造数失败。
+    expect(await repo.getJob(hidden.id)).toBeDefined();
   });
 
   // #3539：Assignment 改只按 Organization 名下的 Job 一次查回，不整表
@@ -1762,12 +1823,16 @@ describe("listJobRows（#186）", () => {
     const forJobsSpy = vi.spyOn(repo, "listAssignmentsForJobs");
     const run = async () => {
       counted.reset();
-      return orgsCounted.listJobRows(organization.id);
+      return orgsCounted.listJobRowsPage(organization.id, PAGE);
     };
 
     const withFew = await run();
-    expect(withFew.map((row) => row.id)).toEqual([mine.id]);
+    expect(withFew.rows.map((row) => row.id)).toEqual([mine.id]);
     const few = { ...counted.calls };
+    // #3616 拆 2：Job 按 Requester 分页读——整表 listJobs 0 次，
+    // listRequesterJobsPage 恰好 1 次。
+    expect(few.listJobs).toBeUndefined();
+    expect(few.listRequesterJobsPage).toBe(1);
     // #3539：Assignment 按 Job 读——整表 listAssignments 0 次，
     // listAssignmentsForJobs 恰好 1 次。
     expect(few.listAssignments).toBeUndefined();
@@ -1850,17 +1915,20 @@ describe("listJobRows（#186）", () => {
     const forJobsSpy = vi.spyOn(repo, "listLedgerEntriesForJobs");
     const run = async () => {
       counted.reset();
-      return orgsCounted.listJobRows(organization.id);
+      return orgsCounted.listJobRowsPage(organization.id, PAGE);
     };
 
     const withFew = await run();
-    expect(withFew.map((row) => row.id)).toEqual([mine.id]);
+    expect(withFew.rows.map((row) => row.id)).toEqual([mine.id]);
     // 金额来自账本：费用格是 FEE 分录的净额。
-    expect(withFew[0]).toMatchObject({
+    expect(withFew.rows[0]).toMatchObject({
       jobPriceCents: 10_000,
       serviceFeeCents: 500,
     });
     const few = { ...counted.calls };
+    // #3616 拆 2：Job 按 Requester 分页读，整表 listJobs 0 次。
+    expect(few.listJobs).toBeUndefined();
+    expect(few.listRequesterJobsPage).toBe(1);
 
     // 100 张别人的单与对应分录（不该进 jobIds）：直接仓库层写账。
     for (const slot of Array.from({ length: 100 }, (_, i) => i + 1)) {
