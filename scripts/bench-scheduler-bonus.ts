@@ -10,14 +10,23 @@
 //      教训：500 不能当作「很快」）。
 //
 // 造数口径（第八轮量级，#3615 正文）：jobs 约 5.8 万（约 2900 张 open，
-// 其余按 g 散列分给 expired / cancelled / completed 三种历史状态）、
-// assignments 约 5 万（completed 单一单一条 + 3000 张历史单各叠 10 条
-// withdrawn 放弃）、ledger_entries 约 20 万（按单生命周期铺：completed
-// 单 5 条、expired / cancelled 单 3 条，GUARANTEE 出资退款占 completed
-// 单的 1/3、其中 1/9 落在候选月份——奖金数据若全不落在候选月份、不带
-// GUARANTEE 分录，窄读结果永远是空的、测不出耗时）。100 个 Requester、400 个
-// Worker 轮流拥有单；约 1/3 的 completed Assignment 落在候选月份（每个
-// Worker 约 15 条，是名单的真实候选量）。
+// 其余按 g 散列分给 expired / cancelled / grabbed 三种历史状态）、
+// assignments 约 5 万（完成单一单一条 accepted + 3000 张历史单各叠 10 条
+// withdrawn 放弃）、ledger_entries 约 20 万（按单生命周期铺：完成单 5 条、
+// expired / cancelled 单 3 条，GUARANTEE 出资退款占完成单的 1/3、其中
+// 1/90 落在候选月份——奖金数据若全不落在候选月份、不带 GUARANTEE 分录，
+// 窄读结果永远是空的、测不出耗时；当月赔付又会让 Worker 落选，比例
+// 太高候选就只剩个位数）。100 个 Requester、400 个 Worker 轮流
+// 拥有单；约 1/3 的 accepted Assignment 落在候选月份（每个 Worker 约
+// 15 条，是名单的真实候选量）。
+//
+// 「完成单」的领域口径：JobStatus 没有 completed——Requester 验收后 Job
+// 停在 grabbed，履约看 Assignment；AssignmentStatus 里表示完成的是
+// accepted（monthFactsOf 只认 accepted + acceptedAt）。accepted 行补齐
+// 真实验收路径会写的列：checked_in_at、evidence（jsonb，含 submittedAt）、
+// accepted_at、acceptance_method，时刻依次递增。造数之后、并发压测之前
+// 先串行调一次 loadBonusCandidates，候选为 0 行直接抛错退出（防空过：
+// 候选名单空了，getReliabilities 那条路径就没跑到，数字不可信）。
 //
 // 「空闲」的保证（测到的是窄读耗时，不是过期 / 推送 / 对账的写）：
 //   - open 单的 Time Window 放在 now() + 3 天（不过期）；
@@ -93,10 +102,10 @@ const WORKER_COUNT = 400;
 const WITHDRAWN_JOBS = 3_000;
 const WITHDRAWN_PER_JOB = 10;
 
-// 账本按单生命周期铺（≈ 20 万条）：completed 单 5 条（托管进账、支付
-// 手续费、验收转应付、Service Fee、打款），expired / cancelled 单 3 条
-// （托管进账、支付手续费、全额退款），GUARANTEE 出资退款只占 completed
-// 单的 1/3、其中 1/9 落在候选月份——奖金页窄读与 GUARANTEE 全户读的
+// 账本按单生命周期铺（≈ 20 万条）：完成单（Job grabbed + Assignment
+// accepted）5 条（托管进账、支付手续费、验收转应付、Service Fee、打款），
+// expired / cancelled 单 3 条（托管进账、支付手续费、全额退款），GUARANTEE
+// 出资退款只占完成单的 1/3、其中 1/90 落在候选月份——奖金页窄读与 GUARANTEE 全户读的
 // 读入量都按真实比例来，不人为加压。
 
 /** 历史数据的固定基准时刻（同 bench-worker-jobs 的 REALISTIC_BASE）。 */
@@ -180,6 +189,19 @@ export function evaluateTargets(
     problems.push(`奖金候选页有 ${bonus.errors} 次错误，要求 0 错误`);
   }
   return { pass: problems.length === 0, problems };
+}
+
+/**
+ * 防空过（review 意见 1）：造数之后先串行跑一次奖金候选页，候选 0 行就
+ * 抛错中止——候选名单为空时 getReliabilities([]) 不查库，测出来的耗时
+ * 不代表真实路径，不能打印「达标 / 未达标」。
+ */
+export function assertBonusCandidatesPresent(rowCount: number): void {
+  if (rowCount <= 0) {
+    throw new Error(
+      "奖金候选名单为 0 行：造数没让任何 Worker 成为候选，奖金页的耗时测不到 getReliabilities 那条路径，压测中止",
+    );
+  }
 }
 
 /** 数据库连接串里的库名（与 bench-worker-jobs、e2e/run.ts 同式）。 */
@@ -317,7 +339,8 @@ async function seed(): Promise<void> {
     throw new Error("information_schema 里查不到 jobs 的列，造数中止");
   }
   // 状态分布：g % 20 = 0 → open（约 2900 张），其余轮转
-  // expired / cancelled / completed（各约 1.84 万）。
+  // expired / cancelled / grabbed（各约 1.84 万；grabbed 是验收完成后
+  // Job 停留的状态，JobStatus 没有 completed，履约看 Assignment）。
   // 时刻：published_at 固定基准递减；历史单的 Time Window 一年内错开；
   // open 单的 Time Window 相对真实 now()（放在未来，过期规则无事可做）。
   const selectOf: Record<string, string> = {
@@ -326,7 +349,7 @@ async function seed(): Promise<void> {
     status: `CASE WHEN g % 20 = 0 THEN 'open'
                   WHEN g % 3 = 0 THEN 'expired'
                   WHEN g % 3 = 1 THEN 'cancelled'
-                  ELSE 'completed' END`,
+                  ELSE 'grabbed' END`,
     published_at: `$1::timestamptz - g * interval '1 minute'`,
     time_window_start: `CASE WHEN g % 20 = 0 THEN now() + interval '3 days'
                              ELSE $1::timestamptz - (g % 525600) * interval '1 minute' END`,
@@ -372,27 +395,35 @@ async function seed(): Promise<void> {
     Math.floor((to.getTime() - from.getTime()) / (60 * 60 * 1000)),
   );
 
-  // ---- ⑥ Assignment：completed 一单一条 + withdrawn 叠放弃 -----------
-  // 约 1/3 的 completed 落在候选月份（散列抽取），其余一年内错开；
+  // ---- ⑥ Assignment：完成单一单一条 accepted + withdrawn 叠放弃 -----
+  // 约 1/3 的完成单落在候选月份（散列抽取），其余一年内错开；
   // Worker 按 job id 散列轮换（400 人都有月份完成单，是名单的真实候选量）。
+  // accepted 行照真实验收路径补齐列（assignmentFromRow 读出合法的
+  // accepted 行）：grabbed_at < checked_in_at < evidence.submittedAt <
+  // accepted_at，acceptance_method 为 manual。accepted_at 锚在月份内
+  // [from, to)，其余时刻往前推，免得月末最后一小时溢出到下个月。
+  const acceptedAtExpr =
+    `CASE WHEN abs(hashtext(j.id || 'm')::bigint) % 3 = 0 ` +
+    `THEN $2::timestamptz + (abs(hashtext(j.id)::bigint) % $3) * interval '1 hour' ` +
+    `ELSE $4::timestamptz - (abs(hashtext(j.id)::bigint) % 365) * interval '1 day' END`;
   await pool.query(
-    `INSERT INTO assignments (id, job_id, worker_id, requester_id, status, grabbed_at, accepted_at, checked_in_at)
+    `INSERT INTO assignments (id, job_id, worker_id, requester_id, status, grabbed_at, checked_in_at, evidence, accepted_at, acceptance_method)
      SELECT 'bench-a-' || j.id,
             j.id,
             'bench-wkr-' || (1 + abs(hashtext(j.id || 'w')::bigint) % $1),
             j.requester_id,
-            'completed',
-            CASE WHEN abs(hashtext(j.id || 'm')::bigint) % 3 = 0
-                 THEN $2::timestamptz + (abs(hashtext(j.id)::bigint) % $3) * interval '1 hour'
-                 ELSE $4::timestamptz - (abs(hashtext(j.id)::bigint) % 365) * interval '1 day' END,
-            CASE WHEN abs(hashtext(j.id || 'm')::bigint) % 3 = 0
-                 THEN $2::timestamptz + (abs(hashtext(j.id)::bigint) % $3) * interval '1 hour' + interval '1 hour'
-                 ELSE $4::timestamptz - (abs(hashtext(j.id)::bigint) % 365) * interval '1 day' + interval '1 hour' END,
-            CASE WHEN abs(hashtext(j.id || 'm')::bigint) % 3 = 0
-                 THEN $2::timestamptz + (abs(hashtext(j.id)::bigint) % $3) * interval '1 hour' + interval '30 minutes'
-                 ELSE $4::timestamptz - (abs(hashtext(j.id)::bigint) % 365) * interval '1 day' + interval '30 minutes' END
+            'accepted',
+            (${acceptedAtExpr}) - interval '1 hour',
+            (${acceptedAtExpr}) - interval '30 minutes',
+            jsonb_build_object(
+              'photoRefs', jsonb_build_array('bench-evidence-' || j.id),
+              'note', jsonb_build_object('text', 'Done, all tidy.', 'lang', 'en'),
+              'submittedAt', to_jsonb((${acceptedAtExpr}) - interval '15 minutes')
+            ),
+            ${acceptedAtExpr},
+            'manual'
      FROM jobs j
-     WHERE j.status = 'completed' AND j.id LIKE 'bench-%'`,
+     WHERE j.status = 'grabbed' AND j.id LIKE 'bench-%'`,
     [WORKER_COUNT - 1, from, monthHours, HISTORY_BASE],
   );
   // 放弃行：3000 张 expired / cancelled 历史单各叠 10 条 withdrawn。
@@ -419,27 +450,30 @@ async function seed(): Promise<void> {
   // ---- ⑦ 账本：按单生命周期铺，合计约 20 万条 -------------------------
   // append-only 触发器只挡 UPDATE / DELETE，INSERT … SELECT 放行；
   // seq 是 bigserial 默认值，不进列清单、按插入顺序生成。
+  // 完成单 = Job grabbed 且带 accepted Assignment（复制出的 grabbed 单
+  // 全是完成单，⑥ 一单一条 accepted）。
   const completed = await pool.query<{ n: string }>(
-    `SELECT count(*) AS n FROM jobs WHERE status = 'completed' AND id LIKE 'bench-%'`,
+    `SELECT count(*) AS n FROM assignments
+     WHERE status = 'accepted' AND id LIKE 'bench-a-%'`,
   );
   const completedCount = Number(completed.rows[0]?.n ?? 0);
   if (completedCount === 0) {
-    throw new Error("复制出的 completed 单为 0，账本造数中止");
+    throw new Error("复制出的完成单（accepted Assignment）为 0，账本造数中止");
   }
   const workerExpr = `'bench-wkr-' || (1 + abs(hashtext(j.id || 'w')::bigint) % ${WORKER_COUNT - 1})`;
   const monthAtExpr = `$1::timestamptz + (abs(hashtext(j.id)::bigint) % $3) * interval '1 hour'`;
   const historyAtExpr = `$2::timestamptz - (abs(hashtext(j.id)::bigint) % 365) * interval '1 day'`;
-  const completedJobs = `FROM jobs j WHERE j.status = 'completed' AND j.id LIKE 'bench-%'`;
+  const completedJobs = `FROM jobs j WHERE j.status = 'grabbed' AND j.id LIKE 'bench-%'`;
   const terminatedJobs = `FROM jobs j WHERE j.status IN ('expired', 'cancelled') AND j.id LIKE 'bench-%'`;
   // 只用历史时刻、不带月份参数：参数清单收窄到 $1，免得 pg 推不出
   // 未引用参数的类型（42P18）。
   const historyAtOnly = `$1::timestamptz - (abs(hashtext(j.id)::bigint) % 365) * interval '1 day'`;
-  // 时刻与 Assignment 对齐：1/3 的 completed 单落在候选月份——月份内的
+  // 时刻与 Assignment 对齐：1/3 的完成单落在候选月份——月份内的
   // 单连着自己的分录一起被奖金窄读带出来，其余分录在一年内错开。
   const completedAt =
     `CASE WHEN abs(hashtext(j.id || 'm')::bigint) % 3 = 0 ` +
     `THEN ${monthAtExpr} ELSE ${historyAtExpr} END`;
-  // completed 单 5 条：托管进账、支付手续费（ADR 0033 的 PAYMENT_FEE）、
+  // 完成单 5 条：托管进账、支付手续费（ADR 0033 的 PAYMENT_FEE）、
   // 验收转应付、Service Fee、打款。
   const completedEntries: Array<[string, string, number, string, string]> = [
     ["'REQUESTER:' || j.requester_id", "'SECURED:' || j.id", 12000, "j.id", "bench secured in"],
@@ -483,11 +517,17 @@ async function seed(): Promise<void> {
     [HISTORY_BASE],
   );
   // GUARANTEE 出资退款（listLedgerEntriesForAccounts(["GUARANTEE"]) 的
-  // 读入量）：completed 单的 1/3，时刻沿用上面的月份 / 历史分布
-  // （落在候选月份的条目同样喂进奖金窄读的 jobIds）。
+  // 读入量）：完成单的 1/3。只有月份内完成单里约 1/30 的赔付记在候选
+  // 月份（喂进奖金窄读的 jobIds），其余记在历史：当月 GUARANTEE 赔付
+  // 会让该单的 Worker 落选（条件 4），月份内 1/3 都赔的话 400 人几乎
+  // 全被排除、候选只剩个位数，getReliabilities 测不到真实候选量。
+  const guaranteeAt =
+    `CASE WHEN abs(hashtext(j.id || 'm')::bigint) % 3 = 0 ` +
+    `AND abs(hashtext(j.id || 'g')::bigint) % 30 = 0 ` +
+    `THEN ${monthAtExpr} ELSE ${historyAtExpr} END`;
   await pool.query(
     `INSERT INTO ledger_entries (id, at, from_account, to_account, amount, job_id, memo)
-     SELECT 'bench-g-' || j.id, ${completedAt},
+     SELECT 'bench-g-' || j.id, ${guaranteeAt},
             'GUARANTEE', 'REQUESTER:' || j.requester_id,
             500, j.id, 'bench guarantee refund'
      ${completedJobs}
@@ -622,6 +662,24 @@ async function main(): Promise<number> {
     await migratePool.end();
 
     await seed();
+
+    // ---- 防空过：串行跑一次奖金候选页，候选 0 行直接中止 --------------
+    // 放在调度轮之前：空名单时连调度数字也不打印，免得误读成有效复测。
+    {
+      const preflightNow = new Date();
+      const started = performance.now();
+      const preflight = await loadBonusCandidates(
+        defaultBonusMonth(preflightNow),
+        preflightNow,
+        "en",
+      );
+      // 串行单次耗时：并发数字的对照基线（单次就慢是查询本身慢，单次快
+      // 并发慢是连接池排队）。
+      console.log(
+        `奖金候选预检：候选 ${preflight.rows.length} 人，串行单次 ${(performance.now() - started).toFixed(0)}ms`,
+      );
+      assertBonusCandidatesPresent(preflight.rows.length);
+    }
 
     // ---- ① 调度空闲轮：advanceToNow 连跑 N 轮 ------------------------
     const marketplace = getServerMarketplace();

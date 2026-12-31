@@ -3,6 +3,7 @@
 // 参数与达标判定的坑要在单测里挡住。
 import { describe, expect, it } from "vitest";
 import {
+  assertBonusCandidatesPresent,
   evaluateTargets,
   parseBenchArgs,
   type BenchArgs,
@@ -90,5 +91,17 @@ describe("evaluateTargets", () => {
     const verdict = evaluateTargets(1_500, bonusSummary({ p95: 3_000, errors: 1 }));
     expect(verdict.pass).toBe(false);
     expect(verdict.problems).toHaveLength(3);
+  });
+});
+
+describe("assertBonusCandidatesPresent（防空过，review 意见 1）", () => {
+  it("候选 0 行 → 抛错，不让压测在空名单上测出漂亮数字", () => {
+    expect(() => assertBonusCandidatesPresent(0)).toThrow(
+      "奖金候选名单为 0 行：造数没让任何 Worker 成为候选，奖金页的耗时测不到 getReliabilities 那条路径，压测中止",
+    );
+  });
+
+  it.each([1, 400])("候选 %i 行 → 放行", (rows) => {
+    expect(() => assertBonusCandidatesPresent(rows)).not.toThrow();
   });
 });
