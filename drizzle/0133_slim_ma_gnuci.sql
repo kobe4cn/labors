@@ -1,0 +1,1 @@
+ALTER TABLE "jobs" ADD COLUMN "expiry_reminder_last_attempt_at" timestamp with time zone;

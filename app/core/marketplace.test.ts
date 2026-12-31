@@ -19726,7 +19726,7 @@ describe("过期前 24 小时加价提醒（advanceToNow，#392）", () => {
     ).toEqual(clock.now());
   });
 
-  it("短信一直失败：同一张 Job 最多尝试 3 次，第 4 轮起不再调 sendSms，放弃日志只打一次且不带手机号", async () => {
+  it("短信一直失败：重试按上次尝试退避，不足间隔的推进不调 sendSms、次数不变，跨过间隔才发下一次，最多 3 次、放弃日志只打一次（#3756）", async () => {
     let sendCalls = 0;
     const failing: SmsSender = {
       async sendSms() {
@@ -19744,23 +19744,49 @@ describe("过期前 24 小时加价提醒（advanceToNow，#392）", () => {
     ).toBeUndefined();
 
     const error = vi.spyOn(console, "error").mockImplementation(() => {});
-    // 每轮推进 1 小时：5 轮都落在 [start-24h, start) 窗口内，区别只
-    // 在尝试次数是否已达上限
-    const callsPerRound = [1, 1, 1, 0, 0];
-    const attemptsPerRound = [1, 2, 3, 3, 3];
-    for (let round = 0; round < 5; round += 1) {
+    // publishInput 的 start 恰为 NOW + 24h，发布后时钟还在窗口左边界。
+    // 分段推进：第 1 次尝试立即发出，之后不足 30 秒 / 2 分钟的 tick 都
+    // 不重试（QA 把 ADVANCE_INTERVAL_MS 调小后 3 次在几秒内发完的回归）
+    const schedule = [
+      // [推进毫秒, 本次尝试次数, 尝试后的总次数]
+      [1_000, 1, 1], // 0 次：立即到期
+      [10_000, 0, 1], // 距上次尝试 10s < 30s
+      [19_000, 0, 1], // 距上次尝试 29s < 30s
+      [1_000, 1, 2], // 距上次尝试 30s：第 2 次
+      [60_000, 0, 2], // 距上次尝试 60s < 2 分钟
+      [59_000, 0, 2], // 距上次尝试 119s < 2 分钟
+      [1_000, 1, 3], // 距上次尝试 120s：第 3 次，记上限即放弃
+      [30_000, 0, 3], // 距上次尝试 30s < 2 分钟
+      [370_000, 0, 3], // 已达 3 次上限，隔再久也不到期
+    ] as const;
+    let lastAttemptAt: Date | undefined;
+    for (const [advanceMs, expectedCalls, expectedAttempts] of schedule) {
+      ctx.clock.advance(advanceMs);
       const before = sendCalls;
-      ctx.clock.advance(3600_000);
       await ctx.marketplace.advanceToNow();
-      expect(sendCalls - before).toBe(callsPerRound[round]);
+      expect(sendCalls - before).toBe(expectedCalls);
       expect(
         (await ctx.marketplace.getJob(job.id))?.expiryReminderAttempts,
-      ).toBe(attemptsPerRound[round]);
+      ).toBe(expectedAttempts);
+      if (expectedCalls > 0) {
+        lastAttemptAt = ctx.clock.now();
+        // 上次尝试时间随次数一起写回，退避判定靠它
+        expect(
+          (await ctx.marketplace.getJob(job.id))?.expiryReminderLastAttemptAt,
+        ).toEqual(lastAttemptAt);
+      }
     }
 
-    // 前 3 轮各有 1 条 send failed 日志，第 3 轮记上限时多 1 条放弃
-    // 日志；第 4 轮起筛选直接跳过，日志也不再新增
+    // 3 次尝试各有 1 条 send failed 日志，记上限的那轮多 1 条放弃日志；
+    // 不足间隔与已达上限的 tick 筛选直接跳过，日志不再新增
     expect(error).toHaveBeenCalledTimes(4);
+    expect(
+      error.mock.calls.filter((call) =>
+        call
+          .join(" ")
+          .startsWith(`expiry reminder send failed for job ${job.id}`),
+      ),
+    ).toHaveLength(3);
     const givenUp = `expiry reminder given up for job ${job.id} after ${EXPIRY_REMINDER_MAX_ATTEMPTS} attempts`;
     expect(
       error.mock.calls.filter((call) => call.join(" ") === givenUp),
@@ -19768,9 +19794,9 @@ describe("过期前 24 小时加价提醒（advanceToNow，#392）", () => {
     // 所有 error 日志（含放弃日志）都不带手机号（隐私红线）
     expect(error.mock.calls.flat().join(" ")).not.toContain(phone);
     // 仍不记送达时间：放弃这个状态由次数表达，不靠 sentAt
-    expect(
-      (await ctx.marketplace.getJob(job.id))?.expiryReminderSentAt,
-    ).toBeUndefined();
+    const abandoned = await ctx.marketplace.getJob(job.id);
+    expect(abandoned?.expiryReminderSentAt).toBeUndefined();
+    expect(abandoned?.expiryReminderLastAttemptAt).toEqual(lastAttemptAt);
     error.mockRestore();
   });
 
