@@ -1560,6 +1560,109 @@ test.describe.serial("主链路", () => {
     ).toHaveCount(0);
   });
 
+  // #3754（JOB-023）：时间窗校验前移到确认步骤。开始时间在过去、超过
+  // 60 天、结束不晚于开始，进确认步骤（非 publish 的提交）时服务端就拒：
+  // 400，错误挂在对应时间字段上，输入原样保留，不出现确认视图，也不建
+  // Job；合法时间窗照常进确认视图。生产构建没有提交按钮，用不带
+  // submitter 的 requestSubmit()（没有 intent，走确认步骤，不撞 503）。
+  test("发布页：开始时间在过去 / 超过 60 天 / 结束不晚于开始，确认步骤就退回表单（#3754）", async () => {
+    const page = requesterPage!;
+    const DAY_MS = 24 * 60 * 60 * 1000;
+    const nzDate = (offsetDays: number) =>
+      new Intl.DateTimeFormat("en-CA", { timeZone: TIME_ZONE }).format(
+        new Date(Date.now() + offsetDays * DAY_MS),
+      );
+    const titlePrefix = "JOB-023 time window e2e";
+    const jobCount = async () => {
+      const { rows } = await pool.query<{ count: string }>(
+        `select count(*)::text as count from jobs where title like $1`,
+        [`${titlePrefix}%`],
+      );
+      return Number(rows[0]?.count);
+    };
+
+    /** 填齐表单、按给定时间窗提交确认步骤，返回状态码。 */
+    const submitReview = async (
+      label: string,
+      window: { date: string; start: string; end: string },
+    ): Promise<number> => {
+      await page.goto("/requester/jobs/new");
+      await page.waitForLoadState("networkidle");
+      await page.getByLabel("Category").selectOption("plumbing");
+      await expect(page.getByLabel("Category")).toHaveValue("plumbing");
+      await page.getByLabel("Job title").fill(`${titlePrefix} ${label}`);
+      await page.getByLabel("Description").fill("Time window check.");
+      await page.locator('input[name="date"]').fill(window.date);
+      await page.locator('input[name="start"]').fill(window.start);
+      await page.locator('input[name="end"]').fill(window.end);
+      await page.getByLabel("Street address").fill("128 Ponsonby Road");
+      await page.getByLabel("Suburb").fill("Ponsonby");
+      await page.getByLabel("City").fill("Auckland");
+      await page.getByLabel("Postcode").fill("1062");
+      await page.getByLabel("Job price").fill("150");
+      const submitted = page.waitForResponse(
+        (response) =>
+          response.request().method() === "POST" &&
+          new URL(response.url()).pathname.startsWith("/requester/jobs/new"),
+      );
+      await page
+        .locator('form:has(input[name="price"])')
+        .evaluate((form) => (form as HTMLFormElement).requestSubmit());
+      return (await submitted).status();
+    };
+
+    const reviewTitle = t("en", "requester.postJob.review.title");
+    const cases = [
+      {
+        label: "past",
+        window: { date: nzDate(-2), start: "09:00", end: "11:00" },
+        field: "start",
+        message: t("en", "requester.postJob.error.startInPast"),
+      },
+      {
+        label: "too far",
+        window: { date: nzDate(75), start: "09:00", end: "11:00" },
+        field: "start",
+        message: t("en", "requester.postJob.error.startTooFar"),
+      },
+      {
+        label: "end before start",
+        window: { date: nzDate(2), start: "11:00", end: "09:00" },
+        field: "end",
+        message: t("en", "requester.postJob.error.endNotAfterStart"),
+      },
+    ] as const;
+    for (const c of cases) {
+      expect(await submitReview(c.label, c.window), c.label).toBe(400);
+      const input = page.locator(`input[name="${c.field}"]`);
+      await expect(input, c.label).toHaveAttribute("aria-invalid", "true");
+      await expect(page.getByText(c.message), c.label).toBeVisible();
+      // 输入原样保留、仍停在表单上（没有确认视图）。
+      await expect(page.locator('input[name="date"]')).toHaveValue(
+        c.window.date,
+      );
+      await expect(page.locator('input[name="start"]')).toHaveValue(
+        c.window.start,
+      );
+      await expect(page.locator('input[name="end"]')).toHaveValue(
+        c.window.end,
+      );
+      await expect(page.getByText(reviewTitle)).toHaveCount(0);
+    }
+    await expect.poll(jobCount).toBe(0);
+
+    // 合法时间窗（后天 09:00–11:00）照常进确认视图，确认步骤同样不建 Job。
+    expect(
+      await submitReview("valid", {
+        date: nzDate(2),
+        start: "09:00",
+        end: "11:00",
+      }),
+    ).toBe(200);
+    await expect(page.getByText(reviewTitle)).toBeVisible();
+    await expect.poll(jobCount).toBe(0);
+  });
+
   // #305：Category 选择器与按所选费率算的合计卡（不依赖支付入口，生产构建
   // 也能测）。提交走不到 Core（生产没有支付网关，发布 POST 直接 503），
   // 表单提交路径的断言由路由测试与浏览器验收覆盖。
