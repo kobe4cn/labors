@@ -187,12 +187,21 @@ function truncateCredentialRejectReason(reason: string): string {
 }
 
 /**
- * 拼接前去掉理由末尾的空白与句末标点（#3314）：字典模板自带「。」或
- * “.”，理由末尾自带标点时直接拼接会出现「。。」「..」。半角与全角的
- * 句号 / 叹号 / 问号、连续多个都算；理由中间的标点不动。
+ * 拼接前处理理由的句末标点（#3648 拆 4）：理由只 trim 末尾空白、原样
+ * 拼接，不改原文的句末标点——末尾已经是句末标点（半角与全角的句号 /
+ * 叹号 / 问号，连续多个都算）时 reasonEnd 为空串，否则补模板语言的
+ * 句号（zh-CN「。」/ en「.」）。既不把理由自带的 "." 换成「。」，也
+ * 不出现「。。」「..」（#3314 的效果保持）；理由中间的标点不动。
  */
-function stripTrailingPunctuation(reason: string): string {
-  return reason.replace(/[\s。．.！!？?]+$/, "");
+function reasonWithEnd(
+  reason: string,
+  lang: Lang,
+): { reason: string; reasonEnd: string } {
+  const trimmed = reason.replace(/\s+$/, "");
+  if (/[。．.！!？?]$/.test(trimmed)) {
+    return { reason: trimmed, reasonEnd: "" };
+  }
+  return { reason: trimmed, reasonEnd: lang === "zh-CN" ? "。" : "." };
 }
 
 /**
@@ -209,7 +218,7 @@ function stripTrailingPunctuation(reason: string): string {
  *
  * #3536：插进文案的理由按 reasonTranslations（原文 → 译文，由
  * loadNotificationsPage 一批算好）换成机器译文——正文插译文（驳回
- * 理由对译文去尾标点再截断，口径与原文一致；Ban 理由只去尾标点），
+ * 理由对译文先截断再算句尾，口径与原文一致；Ban 理由不截断），
  * 返回值带 original（未截断的原始理由，页面收进「查看原文」展开区）。
  * 拿不到译文（同语言 / 上游失败，Map 里没有该条）照旧插原文，不带
  * original——同一条理由整页只会出现同一种形态（译文或原文），不存在
@@ -351,23 +360,26 @@ function textFor(
       if (event.verified === false) {
         const reason = rejectReasons.get(event.credentialId);
         if (reason !== undefined) {
-          // 理由按阅读者语言机翻（#3536）：有译文时正文插译文——先去
-          // 尾标点再截断，与原文同一口径；original 带未截断的完整原文
-          //（页面收进「查看原文」）。空串译文按没有译文处理（与
-          // TranslatedText 同口径）。同语言 / 上游失败时 Map 里没有该
-          // 条，照旧插原文、不下发 original。
+          // 理由按阅读者语言机翻（#3536）：有译文时正文插译文——先截
+          // 断（与原文同一口径，#3034 1/2）再算句尾，reasonEnd 按实际
+          // 插入的那段文字算（截断后以「…」结尾，照旧补句号）；
+          // original 带未截断的完整原文（页面收进「查看原文」）。空串
+          // 译文按没有译文处理（与 TranslatedText 同口径）。同语言 /
+          // 上游失败时 Map 里没有该条，照旧插原文、不下发 original。
           const translated = reasonTranslations.get(reason);
+          const inserted = reasonWithEnd(
+            truncateCredentialRejectReason(translated ?? reason),
+            lang,
+          );
           return {
             text: t(
               lang,
               "notifications.event.credentialReviewedRejectedWithReason",
             )
               .split("{reason}")
-              .join(
-                truncateCredentialRejectReason(
-                  stripTrailingPunctuation(translated ?? reason),
-                ),
-              ),
+              .join(inserted.reason)
+              .split("{reasonEnd}")
+              .join(inserted.reasonEnd),
             ...(translated ? { original: reason } : {}),
           };
         }
@@ -380,15 +392,16 @@ function textFor(
       // 事件历史，再按通知的 createdAt 对出当次），不进事件（#27 的红
       // 线）。有到期日插 {date}（最后生效日，按用户语言格式化，写法同
       // workRightsExpired 的日期）；不设到期（持续到平台解除）换不带日
-      // 期的键。理由末尾标点先去掉，不与模板的句号重复。对不上那次 Ban
-      //（通知早于第一次 Ban 发出 / 它之前已解除 / 查询失败）回落原文
-      // 案，文案要能单独看懂（解除后提示区块消失，#2011）。
+      // 期的键。理由原样保留（不改句末标点，#3648 拆 4），末尾没有标
+      // 点时由 {reasonEnd} 补模板语言的句号，不与理由自带的标点重复。
+      // 对不上那次 Ban（通知早于第一次 Ban 发出 / 它之前已解除 / 查询
+      // 失败）回落原文案，文案要能单独看懂（解除后提示区块消失，#2011）。
       if (ban !== null) {
-        // 理由按阅读者语言机翻（#3536）：有译文时正文插译文（只去尾
-        // 标点，Ban 理由原本就不截断），original 带完整原文；同语言 /
-        // 上游失败照旧插原文，不下发 original。
+        // 理由按阅读者语言机翻（#3536）：有译文时正文插译文（Ban 理由
+        // 不截断），reasonEnd 按实际插入的那段文字算，original 带完整
+        // 原文；同语言 / 上游失败照旧插原文，不下发 original。
         const translated = reasonTranslations.get(ban.reason);
-        const reason = stripTrailingPunctuation(translated ?? ban.reason);
+        const inserted = reasonWithEnd(translated ?? ban.reason, lang);
         if (ban.expiresAt === null) {
           return {
             text: t(
@@ -396,7 +409,9 @@ function textFor(
               "notifications.event.workerBannedIndefiniteWithReason",
             )
               .split("{reason}")
-              .join(reason),
+              .join(inserted.reason)
+              .split("{reasonEnd}")
+              .join(inserted.reasonEnd),
             ...(translated ? { original: ban.reason } : {}),
           };
         }
@@ -412,7 +427,9 @@ function textFor(
               ),
             )
             .split("{reason}")
-            .join(reason),
+            .join(inserted.reason)
+            .split("{reasonEnd}")
+            .join(inserted.reasonEnd),
           ...(translated ? { original: ban.reason } : {}),
         };
       }
