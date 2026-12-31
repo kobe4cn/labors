@@ -69,6 +69,57 @@ describe("requesterJobRows", () => {
     expect(rows.find((row) => row.id === "job-2")?.status).toBe("open");
   });
 
+  it("行带上当前 Assignment 的 id（#3651：loader 批量查 Dispute 结案用），没有 Assignment 的行不带", () => {
+    const rows = requesterJobRows(
+      "requester-1",
+      [
+        job({ id: "job-1", status: "grabbed" }),
+        job({ id: "job-2", status: "open" }),
+      ],
+      [
+        assignment({ jobId: "job-1", status: "disputed" }),
+        // 别人的 Assignment 不该指到本 Requester 的行上
+        assignment({ jobId: "别人的", status: "accepted" }),
+      ],
+      [],
+    );
+
+    expect(rows).toHaveLength(2);
+    expect(rows.find((row) => row.id === "job-1")?.currentAssignmentId).toBe(
+      "assignment-job-1",
+    );
+    expect(rows.find((row) => row.id === "job-2")?.currentAssignmentId).toBeUndefined();
+  });
+
+  it("No-show 旧行已重新放出又被 Grab（#2661）：currentAssignmentId 指向当前 Assignment，不是已判 No-show 的那条", () => {
+    // A1 已判 No-show 且 Job 回 open 放出，又被 A2 Grab：行的展示状态与
+    // currentAssignmentId 都取 A2（结案判定按当前 Assignment 查，#3651）
+    const rows = requesterJobRows(
+      "requester-1",
+      [job({ id: "job-1", status: "grabbed" })],
+      [
+        assignment({
+          id: "assignment-a1",
+          jobId: "job-1",
+          status: "withdrawn",
+          noShowAt: new Date("2027-01-03T00:00:00Z"),
+        }),
+        assignment({
+          id: "assignment-a2",
+          jobId: "job-1",
+          status: "disputed",
+          workerId: "worker-2",
+          grabbedAt: new Date("2027-01-04T00:00:00Z"),
+        }),
+      ],
+      [],
+    );
+
+    expect(rows).toHaveLength(1);
+    expect(rows[0]!.status).toBe("disputed");
+    expect(rows[0]!.currentAssignmentId).toBe("assignment-a2");
+  });
+
   it("isDelivery 按 Category 快照判断：delivery 为真，其他类与旧单为假（#958 拆 3）", () => {
     // 与 Worker 详情页同一判断（job.category?.categoryId === "delivery"）；
     // 迁移前的旧 Job 没有 category 键，按非送货处理。

@@ -276,9 +276,9 @@ export default {
   "operator.payouts.confirm.payPrefix": "Actual payout: ",
   "operator.payouts.confirm.buttonPrefix": "Confirm payout ",
   // Per-Worker detail table in the confirm dialog (#3329, POUT-037): display
-  // name, entry count (the PAYABLE entries this batch will cover) and amount
-  // per Worker; the totals line equals the summary above and the confirm
-  // button.
+  // name, entry count (the income entries this batch will cover; payout
+  // failure and Recovery reversals don't count, POUT-006) and amount per
+  // Worker; the totals line equals the summary above and the confirm button.
   "operator.payouts.confirm.column.worker": "Worker",
   "operator.payouts.confirm.column.entries": "Entries",
   "operator.payouts.confirm.column.amount": "Amount",

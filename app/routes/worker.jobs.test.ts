@@ -1821,6 +1821,42 @@ describe("/worker/jobs loader：标题译文（#808）", () => {
     expect(translator.calls).toEqual([{ text: "花园修剪", toLang: "en" }]);
   });
 
+  // 标题语言按标题内容单独识别（#3677，#3648 拆 2）：标题英文、描述
+  // 中文的双语单，zh-CN 阅读者以 en 标题为源翻成 zh-CN（挂标记的前提）；
+  // en 阅读者不翻译、行不写 translatedTitle 键（不挂标记）。
+  it("标题英文、描述中文：zh-CN 阅读者以 en 标题为源翻成 zh-CN，en 阅读者不调 Translator、无 translatedTitle", async () => {
+    const translator = new RecordingTranslator();
+    workerRouteState.translation.translator = translator;
+    const { loader, commitLogin } = await loadJobs();
+    await seedWorkerRouteUsers(workerRouteState.repo!);
+    await seedOpenJob(workerRouteState.repo!, undefined, {
+      content: { title: "Garden tidy-up", text: "修剪草坪", lang: "zh-CN" },
+    });
+
+    await workerRouteState.repo!.updateUserLang("worker-1", "zh-CN");
+    const zhCookie = await commitLogin(new Request("http://x/"), "worker-1");
+    const zh = (await loader(jobsLoaderArgs({ Cookie: zhCookie }))) as {
+      rows: Array<{ title: string; translatedTitle?: string }>;
+    };
+    expect(zh.rows[0].title).toBe("Garden tidy-up");
+    expect(zh.rows[0].translatedTitle).toBe("[zh-CN] Garden tidy-up");
+    expect(translator.calls).toEqual([
+      { text: "Garden tidy-up", toLang: "zh-CN" },
+    ]);
+
+    await workerRouteState.repo!.updateUserLang("worker-1", "en");
+    const enCookie = await commitLogin(new Request("http://x/"), "worker-1");
+    const en = (await loader(jobsLoaderArgs({ Cookie: enCookie }))) as {
+      rows: Array<Record<string, unknown>>;
+    };
+    expect(en.rows[0].title).toBe("Garden tidy-up");
+    expect("translatedTitle" in en.rows[0]).toBe(false);
+    // 调用列表仍是 zh-CN 轮的那一次：en 轮同语言、没有再调 Translator。
+    expect(translator.calls).toEqual([
+      { text: "Garden tidy-up", toLang: "zh-CN" },
+    ]);
+  });
+
   it("Translator 抛错：loader 照常返回（页面 200），行只带原标题", async () => {
     const error = vi.spyOn(console, "error").mockImplementation(() => {});
     workerRouteState.translation.translator = {

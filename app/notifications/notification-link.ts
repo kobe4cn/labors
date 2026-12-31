@@ -188,8 +188,9 @@ export function notificationHref(
       // Worker 一侧收不到，保底回本页。布尔值只影响文案，跳转目标相同。
       return role === "requester" ? `/requester/jobs/${event.jobId}` : null;
     case "warrantyRepairSubmitted":
-      // 返修提交（#2850）发给 Requester 一侧：回 Job 详情确认；Worker
-      // 一侧收不到，保底回本页。
+    case "warrantyRepairReassigned":
+      // 返修提交（#2850）与另派返修（WAR-046，#3663）都发给 Requester
+      // 一侧：回 Job 详情确认；Worker 一侧收不到，保底回本页。
       return role === "requester" ? `/requester/jobs/${event.jobId}` : null;
     case "warrantyClaimClosed": {
       // 返修完成（#2850）发给做返修的 Worker：另派返修时跳返修单详情
@@ -339,6 +340,10 @@ export function notificationTextKey(event: NotificationEvent): MessageKey {
         : "notifications.event.warrantyClaimRefused";
     case "warrantyRepairSubmitted":
       return "notifications.event.warrantyRepairSubmitted";
+    case "warrantyRepairReassigned":
+      // 另派返修（WAR-046，#3663）：不复用 Guarantee 赔付文案，不写
+      // 退款、金额。
+      return "notifications.event.warrantyRepairReassigned";
     case "warrantyClaimClosed":
       return "notifications.event.warrantyClaimClosed";
     case "warrantyRecoveryRecorded":

@@ -4,7 +4,8 @@
 // 禁用 JS 时用 noscript 里的「Switch」按钮仍能切换；桌面与 390 宽手机各截
 // 一张图，证明顶栏不换行、不溢出，下拉框与 Account 链接垂直对齐。
 //
-// 服务端行为（写库 / 写 cookie、redirectTo 校验、非法回落、跨站 403）由
+// 服务端行为（写库 / 写 cookie、redirectTo 校验、非法回落、跨站 Origin
+// 400 / Referer 403）由
 // app/routes/lang.test.ts 覆盖；main-flow.spec.ts 已覆盖首页未登录选中即
 // 切换（#572 用例）和已登录 /account 写库（#1208 用例）——本 spec 只补
 // 它们没覆盖的组合（带查询串时的 cookie / users.lang、禁用 JS、布局）。

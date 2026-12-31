@@ -208,6 +208,59 @@ async function openOperatorClaim(
   }
 }
 
+/**
+ * 事件记录里另派返修的两行（#3671）：区块标题圈定卡片；桌面（≥768）是
+ * 四列表格、手机是 ul li 列表（md 断点切换，walkthrough 两个宽度各验一
+ * 遍）。文案按单元格精确匹配——zh 里「提交返修」是「另派 Worker 提交
+ * 返修」的子串，统一精确匹配不靠包含。相关人是财务 Operator 与新
+ * Worker（这两个账号没有 displayName，页面显示 id），提交行排在另派行
+ * 之后。
+ */
+async function expectOperatorReassignEvents(page: Page): Promise<void> {
+  const card = page
+    .getByRole("heading", { level: 2, name: "Events", exact: true })
+    .locator("..");
+  await expect(card).toHaveCount(1);
+  const desktop = (page.viewportSize()?.width ?? 0) >= 768;
+  const rows = desktop
+    ? card.getByRole("table").locator("tbody tr")
+    : card.locator("ul > li");
+  const rowCount = await rows.count();
+  const labels: string[] = [];
+  for (let index = 0; index < rowCount; index += 1) {
+    labels.push(
+      desktop
+        ? ((await rows.nth(index).locator("td").first().innerText()) ?? "")
+        : ((await rows.nth(index).locator("p").first().innerText()) ?? ""),
+    );
+  }
+  // 两行各恰好一次（先数行数再断言内容，否定/计数断言不空过，#1101）。
+  expect(labels.filter((text) => text === "Repair reassigned")).toHaveLength(1);
+  expect(
+    labels.filter((text) => text === "Reassigned repair submitted"),
+  ).toHaveLength(1);
+  const assigned = labels.indexOf("Repair reassigned");
+  const submitted = labels.indexOf("Reassigned repair submitted");
+  expect(submitted).toBeGreaterThan(assigned);
+  if (desktop) {
+    // 列序：事件(0) 时间(1) 相关人(2) 详情(3)。
+    await expect(
+      rows.nth(assigned).locator("td").nth(2),
+    ).toHaveText("operator-1490-finance");
+    await expect(
+      rows.nth(submitted).locator("td").nth(2),
+    ).toHaveText("worker-1490-b");
+  } else {
+    // 手机列表：相关人在 dl 的 dd 里。
+    await expect(
+      rows.nth(assigned).getByText("operator-1490-finance", { exact: true }),
+    ).toHaveCount(1);
+    await expect(
+      rows.nth(submitted).getByText("worker-1490-b", { exact: true }),
+    ).toHaveCount(1);
+  }
+}
+
 /** 列表页里标题为 title 的分组（<section> 里一个 h2）。 */
 function section(page: Page, title: string): Locator {
   return page.locator("section").filter({
@@ -1135,6 +1188,29 @@ test.describe.serial("质保走通检查", () => {
           REPAIR_FEE,
         ]);
       },
+    });
+
+    // 15. Operator：Claim 已 closed，队列视图没有行（#2950），从「全部」
+    //     筛进 Claim 详情、点 Job 标题进 Job 详情（本 spec 禁止 page.goto，
+    //     全程只走导航和点击）。事件记录里「Repair reassigned」「Reassigned
+    //     repair submitted」各恰好一行，相关人分别是财务 Operator 与新
+    //     Worker，先后顺序正确（#3671）；桌面表格、手机列表两个宽度各
+    //     验一遍（walkthrough）。
+    await step({
+      shot: "15-operator-job-events",
+      page: operator,
+      enter: async () => {
+        await openOperatorClaim(operator, job, claimId, "all");
+        const jobLink = operator.locator(
+          `a[href="/operator/jobs/${job.id}"]`,
+        );
+        await expect(jobLink).toHaveCount(1);
+        await jobLink.click();
+        await expect(operator).toHaveURL(
+          new RegExp(`/operator/jobs/${job.id}$`),
+        );
+      },
+      verify: () => expectOperatorReassignEvents(operator),
     });
   });
 });

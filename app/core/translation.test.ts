@@ -112,6 +112,180 @@ describe("createContentTranslator", () => {
     expect(translator.calls).toHaveLength(1);
   });
 
+  // #3676：送翻带 source——命中术语按 html 送翻时 span 里是中文固定译法，
+  // Google 不知道原文语言会把整段判成中文、英文部分原样返回；把原文语言
+  // （zh 归一化成 zh-CN）作为 fromLang 传给 Translator。
+  it("送翻把原文语言作为 fromLang 传给 Translator（zh 归一化成 zh-CN）", async () => {
+    const calls: Array<{
+      text: string;
+      toLang: string;
+      fromLang?: string;
+    }> = [];
+    const translator: Translator = {
+      translate: async (text, toLang, fromLang) => {
+        calls.push({ text, toLang, fromLang });
+        return `[${toLang}] ${text}`;
+      },
+    };
+    const translateContent = createContentTranslator(
+      translator,
+      new InMemoryTranslationCache(),
+    );
+
+    await translateContent({ text: "Trim the hedge", lang: "en" }, "zh-CN");
+    await translateContent({ text: "修剪树篱", lang: "zh" }, "en");
+
+    expect(calls).toEqual([
+      { text: "Trim the hedge", toLang: "zh-CN", fromLang: "en" },
+      { text: "修剪树篱", toLang: "en", fromLang: "zh-CN" },
+    ]);
+  });
+
+  // #3676：中文译文统一用「你」——上游会翻出「您」，界面文案口径是
+  // 「你」；替换在写缓存之前做，缓存里存的也是「你」。
+  it("目标是 zh-CN 时译文里的「您」换成「你」，缓存里存的也是「你」", async () => {
+    const cache = new InMemoryTranslationCache();
+    const put = vi.spyOn(cache, "put");
+    const translator: Translator = {
+      translate: async () => "您好，我们周五上午到，请您在家等候",
+    };
+    const translateContent = createContentTranslator(translator, cache);
+
+    const first = await translateContent(
+      { text: "Hi, we will arrive on Friday morning", lang: "en" },
+      "zh-CN",
+    );
+
+    expect(first).toBe("你好，我们周五上午到，请你在家等候");
+    expect(put).toHaveBeenCalledTimes(1);
+    expect(put.mock.calls[0]).toEqual([
+      sourceHashOf({ text: "Hi, we will arrive on Friday morning", lang: "en" }),
+      "zh-CN",
+      "你好，我们周五上午到，请你在家等候",
+    ]);
+    // 第二次命中缓存：translator 会回「您」版本，拿到的仍是「你」版本，
+    // 证明缓存里存的就是换过的。
+    const second = await translateContent(
+      { text: "Hi, we will arrive on Friday morning", lang: "en" },
+      "zh-CN",
+    );
+    expect(second).toBe("你好，我们周五上午到，请你在家等候");
+  });
+
+  it("目标不是 zh-CN 时「您」不替换", async () => {
+    const translator: Translator = {
+      translate: async () => "您好",
+    };
+    const translateContent = createContentTranslator(
+      translator,
+      new InMemoryTranslationCache(),
+    );
+
+    await expect(
+      translateContent({ text: "问候语", lang: "zh-CN" }, "en"),
+    ).resolves.toBe("您好");
+  });
+
+  // VAR-005：机翻结果的空白与标点规整——返回值和缓存里存的都是规整后
+  // 的（规整在写缓存之前）；送翻的仍是原文，原文不被改动。
+  it("机翻结果做空白与标点规整：返回值与缓存里存的都规整，原文不变", async () => {
+    const cache = new InMemoryTranslationCache();
+    const put = vi.spyOn(cache, "put");
+    const calls: Array<{ text: string }> = [];
+    const original =
+      "现场又发现两棵树需要修剪；另外需要 50 元。";
+    const raw = "Two more trees were found on site that needed trim ; an additional NZ$50 was required.";
+    const translator: Translator = {
+      translate: async (text) => {
+        calls.push({ text });
+        return raw;
+      },
+    };
+    const translateContent = createContentTranslator(translator, cache);
+
+    const result = await translateContent({ text: original, lang: "zh-CN" }, "en");
+
+    expect(result).toBe(
+      "Two more trees were found on site that needed trim; an additional NZ$50 was required.",
+    );
+    // 送翻的是原文，不是规整后的译文。
+    expect(calls).toEqual([{ text: original }]);
+    expect(put.mock.calls[0]).toEqual([
+      sourceHashOf({ text: original, lang: "zh-CN" }),
+      "en",
+      "Two more trees were found on site that needed trim; an additional NZ$50 was required.",
+    ]);
+  });
+
+  // VAR-005：库里已有的旧译文（标点前带空格）在命中缓存处也规整——
+  // 纯函数，不重翻、不回写缓存。
+  it("缓存里的旧译文带多余空格：命中时返回规整后的，不重翻", async () => {
+    const cache = new InMemoryTranslationCache();
+    const original = "现场又发现两棵树需要修剪；另外需要 50 元。";
+    await cache.put(
+      sourceHashOf({ text: original, lang: "zh-CN" }),
+      "en",
+      "Two more trees were found on site that needed trim ; an additional NZ$50 was required.",
+    );
+    // 预置好缓存再挂 spy：断言的只是命中后没有新的写入。
+    const put = vi.spyOn(cache, "put");
+    const translator = new RecordingTranslator();
+    const translateContent = createContentTranslator(translator, cache);
+
+    const result = await translateContent({ text: original, lang: "zh-CN" }, "en");
+
+    expect(result).toBe(
+      "Two more trees were found on site that needed trim; an additional NZ$50 was required.",
+    );
+    expect(translator.calls).toHaveLength(0);
+    expect(put).not.toHaveBeenCalled();
+  });
+
+  // 上游把原文原样返回、只是多了空白：规整后等于原文，仍判为没有译文
+  //（返回 undefined、不写缓存）——规整在「等于原文」判断之前。
+  it("译文规整后等于原文：返回 undefined、不写缓存", async () => {
+    const cache = new InMemoryTranslationCache();
+    const put = vi.spyOn(cache, "put");
+    // 上游把原文（原文语言标错成 zh-CN 的英文）原样返回、只是多了空白。
+    const translator: Translator = {
+      translate: async () => "Trim  the hedge",
+    };
+    const translateContent = createContentTranslator(translator, cache);
+
+    await expect(
+      translateContent({ text: "Trim the hedge", lang: "zh-CN" }, "en"),
+    ).resolves.toBeUndefined();
+    expect(put).not.toHaveBeenCalled();
+  });
+
+  // #3676：上游把原文原样返回时等于没有译文——返回 undefined（页面不挂
+  // 机翻标记），也不写缓存：写了以后每次都命中这条「假译文」，页面会
+  // 挂上机翻标记。
+  it("译文 trim 后等于原文：单条返回 undefined、不写缓存，下次重翻", async () => {
+    const cache = new InMemoryTranslationCache();
+    const put = vi.spyOn(cache, "put");
+    let calls = 0;
+    // 带首尾空白返回：锁住 trim 后比较，不是全等比较。
+    const translator: Translator = {
+      translate: async (text) => {
+        calls += 1;
+        return `  ${text}  `;
+      },
+    };
+    const translateContent = createContentTranslator(translator, cache);
+
+    await expect(
+      translateContent({ text: "Nice job", lang: "en" }, "zh-CN"),
+    ).resolves.toBeUndefined();
+    expect(put).not.toHaveBeenCalled();
+    // 没写缓存：下次同样内容会再调一次 Translator（对照「失败不写缓存」）。
+    await expect(
+      translateContent({ text: "Nice job", lang: "en" }, "zh-CN"),
+    ).resolves.toBeUndefined();
+    expect(calls).toBe(2);
+    expect(put).not.toHaveBeenCalled();
+  });
+
   it("Translator 抛错时返回 undefined（显示原文），console.error 恰好 1 次、文案是完整固定文案，不含正文、Key 和报错原文", async () => {
     const error = vi.spyOn(console, "error").mockImplementation(() => {});
     // 原错误 message 回显了正文和 Key（真实上游的报错会带这些），不能跟着进日志。
@@ -309,6 +483,32 @@ describe("createContentTranslator", () => {
 // 为 1，不随行数增长），缺译文的键仍逐条串行调 Translator（#806）。
 // 降级口径与单条版一致，错误日志文案同一份（failureLog）。
 describe("createBatchContentTranslator", () => {
+  // VAR-005：批量命中缓存处同样规整——库里已有的旧译文（标点前带空格）
+  // 显示时也被修好；纯函数，不重翻、不回写缓存。
+  it("缓存里的旧译文带多余空格：批量命中时返回规整后的，不重翻", async () => {
+    const cache = new InMemoryTranslationCache();
+    const original = "现场又发现两棵树需要修剪；另外需要 50 元。";
+    await cache.put(
+      sourceHashOf({ text: original, lang: "zh-CN" }),
+      "en",
+      "Two more trees were found on site that needed trim ; an additional NZ$50 was required.",
+    );
+    const put = vi.spyOn(cache, "put");
+    const translator = new RecordingTranslator();
+    const translateMany = createBatchContentTranslator(translator, cache);
+
+    const results = await translateMany(
+      [{ text: original, lang: "zh-CN" }],
+      "en",
+    );
+
+    expect(results).toEqual([
+      "Two more trees were found on site that needed trim; an additional NZ$50 was required.",
+    ]);
+    expect(translator.calls).toHaveLength(0);
+    expect(put).not.toHaveBeenCalled();
+  });
+
   it("结果按输入顺序一一对应：命中的行回填缓存译文，缺的行现翻，同语言行保持 undefined", async () => {
     const translator = new RecordingTranslator();
     const cache = new InMemoryTranslationCache();
@@ -348,6 +548,68 @@ describe("createBatchContentTranslator", () => {
     expect(translator.calls).toEqual([
       { text: "Fresh title one", toLang: "zh-CN" },
       { text: "Fresh title two", toLang: "zh-CN" },
+    ]);
+  });
+
+  // #3676：批量版同样把原文语言作为 fromLang 传给 Translator（同一 pending
+  // 键只有一种原文语言，zh 归一化成 zh-CN）。
+  it("批量送翻把原文语言作为 fromLang 传给 Translator", async () => {
+    const calls: Array<{
+      text: string;
+      toLang: string;
+      fromLang?: string;
+    }> = [];
+    const translator: Translator = {
+      translate: async (text, toLang, fromLang) => {
+        calls.push({ text, toLang, fromLang });
+        return `[${toLang}] ${text}`;
+      },
+    };
+    const translateMany = createBatchContentTranslator(
+      translator,
+      new InMemoryTranslationCache(),
+    );
+
+    await translateMany(
+      [
+        { text: "修剪树篱", lang: "zh-CN" },
+        { text: "清理前院", lang: "zh" },
+      ],
+      "en",
+    );
+
+    expect(calls).toEqual([
+      { text: "修剪树篱", toLang: "en", fromLang: "zh-CN" },
+      { text: "清理前院", toLang: "en", fromLang: "zh-CN" },
+    ]);
+  });
+
+  // #3676：批量版同样把「等于原文」当作没有译文——该键的行是 undefined、
+  // 不写缓存；其他键照常回填与写缓存（不是整批作废）。
+  it("批量：译文等于原文的键返回 undefined、不写缓存，其他键照常", async () => {
+    const cache = new InMemoryTranslationCache();
+    const put = vi.spyOn(cache, "put");
+    const translator: Translator = {
+      translate: async (text) =>
+        text === "Echo title" ? text : `[zh-CN] ${text}`,
+    };
+    const translateMany = createBatchContentTranslator(translator, cache);
+
+    const results = await translateMany(
+      [
+        { text: "Echo title", lang: "en" },
+        { text: "Real title", lang: "en" },
+      ],
+      "zh-CN",
+    );
+
+    expect(results).toEqual([undefined, "[zh-CN] Real title"]);
+    // 只有 Real title 写了缓存。
+    expect(put).toHaveBeenCalledTimes(1);
+    expect(put.mock.calls[0]).toEqual([
+      sourceHashOf({ text: "Real title", lang: "en" }),
+      "zh-CN",
+      "[zh-CN] Real title",
     ]);
   });
 
@@ -527,13 +789,32 @@ describe("sourceHashOf", () => {
   // #3303：哈希输入带术语表版本前缀——术语表上线会改变译文口径，
   // 上线前缓存的错译（grab →「取货」等）要因前缀不同而自然失效。这里
   // 锁死输入格式：去掉前缀或改格式（含升版本号）都会让这条变红，逼着
-  // 有意识地同步更新。
-  it("哈希输入带术语表版本前缀（glossary-v1）", () => {
+  // 有意识地同步更新。#3666 升到 v2，#3676 补 Credential 词条升到 v3。
+  it("哈希输入带术语表版本前缀（glossary-v3）", () => {
     expect(sourceHashOf({ text: "修剪树篱", lang: "zh-CN" })).toBe(
       createHash("sha256")
-        .update("glossary-v1\nzh-CN\n修剪树篱")
+        .update("glossary-v3\nzh-CN\n修剪树篱")
         .digest("hex"),
     );
+  });
+
+  // #3676：升版本让旧缓存自然失效——按 v2 哈希预置的译文（旧错译）不再
+  // 命中，同段内容重新调 Translator 翻一遍；旧行不删、不迁移。
+  it("按 glossary-v2 哈希预置的缓存不命中，重新调 Translator 翻译", async () => {
+    const cache = new InMemoryTranslationCache();
+    const text = "Trim the hedge and mow the back lawn";
+    const staleHash = createHash("sha256")
+      .update(`glossary-v2\nen\n${text}`)
+      .digest("hex");
+    await cache.put(staleHash, "zh-CN", "v2 的旧错译");
+    const translateContent = createContentTranslator(
+      new RecordingTranslator(),
+      cache,
+    );
+
+    await expect(
+      translateContent({ text, lang: "en" }, "zh-CN"),
+    ).resolves.toBe(`[zh-CN] ${text}`);
   });
 });
 

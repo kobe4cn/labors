@@ -324,6 +324,15 @@ export const jobs = pgTable("jobs", {
     table.publishedAt.desc().nullsFirst(),
     table.id,
   ),
+  // Requester 侧列表分页（#3623，#3616 拆 1）按 requester_id 等值过滤
+  // 再按 ORDER BY published_at DESC, id ASC 切页：requester_id 在前吃掉
+  // 等值条件，其余按序排，免全表排序。DESC 显式补 nullsFirst，写法与
+  // 理由同 jobs_published_at_id_idx。
+  index("jobs_requester_published_at_id_idx").on(
+    table.requesterId,
+    table.publishedAt.desc().nullsFirst(),
+    table.id,
+  ),
   // 到期规则与奖金按单读（#3617，#3615 拆 1）的三个窄读方法各配一个
   // 部分索引，写法同 jobs_open_seq_idx：只收各自查询要的那部分行。
   // listOpenJobsStartingBy（#3618 到期 / 提醒规则取超集）按
@@ -1608,6 +1617,45 @@ export const gatewayRefundEvents = pgTable(
     check(
       "gateway_refund_events_status_check",
       sql`${table.status} in ('succeeded', 'pending', 'failed', 'canceled', 'requires_action')`,
+    ),
+  ],
+);
+
+/**
+ * 退款派发的可重试失败退避（#3634）：一条退款分录连续派发失败时按
+ * Job 记下次重试时间与已试次数，待派发查询据此把仍在退避期内的 Job
+ * 整体排除（同一 PaymentIntent 的其他分录一起暂停）。状态只能放库里：
+ * 规则跑在多实例 Web / 独立调度进程，进程内存不算数。派发成功后由
+ * 调用方删行，行不删历史也不算审计（转失败的最终状态在退款记录 /
+ * shortfall 里，这里只是「还没退出去、先等等」的暂存）。
+ */
+export const refundDispatchAttempts = pgTable(
+  "refund_dispatch_attempts",
+  {
+    /** 主键就是 ledger_entry_id：一条退款分录最多一条退避状态（写法同 gateway_refund_shortfalls）。 */
+    ledgerEntryId: text("ledger_entry_id")
+      .primaryKey()
+      .references(() => ledgerEntries.id),
+    /** 按 Job 排除退避中的分录用；账本分录的 job_id 不可变，这里存一份冗余，不必回连账本。 */
+    jobId: text("job_id").notNull(),
+    /** 已失败的派发次数（record 累加，首次为 1）；调用方按它算指数退避间隔、超限转失败。 */
+    attempts: integer("attempts").notNull().default(0),
+    /** 下次允许派发的时刻；到点（严格大于才排除）分录重新出现在待派发结果里。 */
+    nextAttemptAt: timestamp("next_attempt_at", {
+      withTimezone: true,
+      mode: "date",
+    }),
+    /** 上次失败的错误类别（可重试网络 / 限流等，派发规则打日志与转失败判断用）。 */
+    lastErrorKind: text("last_error_kind"),
+    /** 最后一次记录退避的时刻。 */
+    updatedAt: at("updated_at"),
+  },
+  (table) => [
+    // 待派发查询的 NOT EXISTS 按 job_id 等值 + next_attempt_at 范围探测，
+    // 没有这条索引每轮都整表扫退避表（#3634 审核补）
+    index("refund_dispatch_attempts_job_id_next_attempt_at_idx").on(
+      table.jobId,
+      table.nextAttemptAt,
     ),
   ],
 );

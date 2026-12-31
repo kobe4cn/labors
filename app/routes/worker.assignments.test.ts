@@ -480,6 +480,43 @@ describe("/worker/assignments loader：标题译文（#808）", () => {
     expect(translator.calls).toHaveLength(0);
   });
 
+  // 标题语言按标题内容单独识别（#3677，#3648 拆 2）：标题英文、描述
+  // 中文的双语单，zh-CN 阅读者行带 translatedTitle（源 en、挂标记的
+  // 前提）；en 阅读者不调 Translator、行不写 translatedTitle 键。
+  it("标题英文、描述中文：zh-CN 阅读者以 en 标题为源翻成 zh-CN，en 阅读者不调 Translator、无 translatedTitle", async () => {
+    const translator = new RecordingTranslator();
+    workerRouteState.translation.translator = translator;
+    const { loader, commitLogin, marketplace } = await loadAssignments();
+    await seedWorkerRouteUsers(workerRouteState.repo!);
+    const open = await seedOpenJob(workerRouteState.repo!, undefined, {
+      content: { title: "Garden tidy-up", text: "修剪草坪", lang: "zh-CN" },
+    });
+    await marketplace.grab("worker-1", open.id);
+
+    await workerRouteState.repo!.updateUserLang("worker-1", "zh-CN");
+    const zhCookie = await commitLogin(new Request("http://x/"), "worker-1");
+    const zh = (await loader(loaderArgs({ Cookie: zhCookie }))) as {
+      inProgress: Array<{ title: string; translatedTitle?: string }>;
+    };
+    expect(zh.inProgress[0].title).toBe("Garden tidy-up");
+    expect(zh.inProgress[0].translatedTitle).toBe("[zh-CN] Garden tidy-up");
+    expect(translator.calls).toEqual([
+      { text: "Garden tidy-up", toLang: "zh-CN" },
+    ]);
+
+    await workerRouteState.repo!.updateUserLang("worker-1", "en");
+    const enCookie = await commitLogin(new Request("http://x/"), "worker-1");
+    const en = (await loader(loaderArgs({ Cookie: enCookie }))) as {
+      inProgress: Array<Record<string, unknown>>;
+    };
+    expect(en.inProgress[0].title).toBe("Garden tidy-up");
+    expect("translatedTitle" in en.inProgress[0]).toBe(false);
+    // 调用列表仍是 zh-CN 轮的那一次：en 轮同语言、没有再调 Translator。
+    expect(translator.calls).toEqual([
+      { text: "Garden tidy-up", toLang: "zh-CN" },
+    ]);
+  });
+
   it("Translator 抛错：loader 照常返回（页面 200），行只带原标题", async () => {
     const error = vi.spyOn(console, "error").mockImplementation(() => {});
     workerRouteState.translation.translator = {
@@ -1142,6 +1179,21 @@ describe("/worker/assignments loader：No-show 标记（#2551）", () => {
   });
 });
 
+/** href 指到该 Assignment 的卡片链接里的状态徽章整段标记（每张卡一个
+ *  徽章，先断言恰好一个再断言图标）。给 #2769 与 #3653 的渲染用例共用。 */
+function cardBadge(html: string, id: string): string {
+  const link = new RegExp(
+    `<a[^>]*href="/worker/assignments/${id}"[\\s\\S]*?</a>`,
+  ).exec(html)?.[0];
+  expect(link, `card link ${id}`).toBeTruthy();
+  const badge =
+    /<span class="[^"]*\brounded-full\b[^"]*">[\s\S]*?<\/svg>([^<]*)<\/span>/.exec(
+      link!,
+    )?.[0];
+  expect(badge, `badge in card ${id}`).toBeTruthy();
+  return badge!;
+}
+
 // #2769：列表卡片徽章的图标按行断言（withdrawn 与 disputeResolved 色调
 // 相同，只有 svg 图标不同）。render 不走 loader——直接喂 loader 会下发的
 // 行形状，写法同详情页测试的 renderPage（createRoutesStub +
@@ -1180,21 +1232,6 @@ describe("/worker/assignments 页面：No-show 误判成立行的徽章图标（
         },
       }),
     );
-  }
-
-  /** href 指到该 Assignment 的卡片链接里的状态徽章整段标记（每张卡一个
-   *  徽章，先断言恰好一个再断言图标）。 */
-  function cardBadge(html: string, id: string): string {
-    const link = new RegExp(
-      `<a[^>]*href="/worker/assignments/${id}"[\\s\\S]*?</a>`,
-    ).exec(html)?.[0];
-    expect(link, `card link ${id}`).toBeTruthy();
-    const badge =
-      /<span class="[^"]*\brounded-full\b[^"]*">[\s\S]*?<\/svg>([^<]*)<\/span>/.exec(
-        link!,
-      )?.[0];
-    expect(badge, `badge in card ${id}`).toBeTruthy();
-    return badge!;
   }
 
   it("误判成立行徽章是勾（disputeResolved），只 noShow 与普通 withdrawn 行仍是叉（withdrawn）", async () => {
@@ -1381,5 +1418,334 @@ describe("/worker/assignments loader：按账户读账本（#3560 拆 4）", () 
     expect(forAccountsSpy).toHaveBeenCalledTimes(2);
     expect(forAccountsSpy.mock.calls[0]![0]).toEqual(["RECOVERY:worker-1"]);
     expect(forAccountsSpy.mock.calls[1]![0]).toEqual(["RECOVERY:worker-1"]);
+  });
+});
+
+// #3653（#3641 拆 3）：Dispute 已结案（资金裁决经财务确认，resolvedAt
+// 已设）的 disputed 行在 My assignments 里归已完成分组、行徽章与详情页
+// 同一口径换 disputeResolved；未结案的仍在进行中、徽章仍是 In dispute。
+// Assignment 仍停在 disputed（#22 决定 2A），只改显示与分组，不改状态。
+describe("/worker/assignments loader：Dispute 结案徽章与分组（#3653）", () => {
+  /**
+   * worker-1 名下一张 disputed 单 + Dispute 记录；resolved = true 时资金
+   * 裁决提交后经财务确认结案（resolvedAt 已设）。造数直接走 store 层
+   *（写法同 requester.jobs.test.ts 的 seedDisputedJob，#3651）：列表徽章
+   * 只看记录，不走命令层的权限判断。
+   */
+  async function seedDisputedAssignment(title: string, resolved: boolean) {
+    const repo = workerRouteState.repo!;
+    // 先建出懒加载单例，disputeStore 才有值（resetModules 后要与路由模块
+    // 同一份，动态 import）。
+    const { getServerDisputes } = await import("../core/marketplace.server");
+    getServerDisputes();
+    const store = workerRouteState.disputeStore!;
+    const job = await repo.saveJob({
+      requesterId: "requester-1",
+      title,
+      description: { text: "Disputed work", lang: "en" },
+      price: 12000,
+      timeWindow: {
+        start: new Date("2027-01-08T20:00:00Z"),
+        end: new Date("2027-01-08T22:00:00Z"),
+      },
+      status: "open",
+      publishedAt: new Date("2027-01-01T00:00:00Z"),
+    });
+    const claimed = await repo.claimJob(
+      job.id,
+      "worker-1",
+      new Date("2027-01-09T00:00:00Z"),
+    );
+    if (claimed === undefined) {
+      throw new Error("claimJob 意外返回 undefined");
+    }
+    const disputed = await repo.transitionAssignment(
+      {
+        ...claimed,
+        status: "disputed",
+        disputedAt: new Date("2027-01-09T01:00:00Z"),
+      },
+      // claimJob 刚建出的行：grabbed、没有 rejections / variations、没争议过
+      {
+        status: "grabbed",
+        rejections: 0,
+        variations: 0,
+        variationPending: false,
+        disputed: false,
+      },
+    );
+    if (disputed === undefined) {
+      throw new Error("transitionAssignment(disputed) 意外返回 undefined");
+    }
+    await store.create({ assignmentId: claimed.id, jobId: job.id, photoRefs: [] });
+    if (resolved) {
+      const submittedAt = new Date("2026-12-20T08:00:00.000Z");
+      await store.submitVerdict(claimed.id, {
+        verdictKind: "payWorker",
+        submittedBy: "operator-1",
+        submittedAt,
+      });
+      const confirmedAt = new Date("2026-12-20T09:00:00.000Z");
+      await store.confirmWithEntries(
+        claimed.id,
+        {
+          confirmedBy: "operator-finance",
+          confirmedAt,
+          resolvedAt: confirmedAt,
+          expectedSubmittedAt: submittedAt,
+        },
+        [],
+      );
+    }
+    return { job, assignmentId: claimed.id };
+  }
+
+  it("已结案的 disputed 行归已完成分组且 status 为 disputeResolved，不在进行中；未结案的仍在进行中、status 仍为 disputed", async () => {
+    const { loader, commitLogin } = await loadAssignments();
+    await seedWorkerRouteUsers(workerRouteState.repo!);
+    const resolved = await seedDisputedAssignment("Resolved dispute job", true);
+    const unresolved = await seedDisputedAssignment(
+      "Unresolved dispute job",
+      false,
+    );
+    const cookie = await commitLogin(new Request("http://x/"), "worker-1");
+
+    const result = (await loader(loaderArgs({ Cookie: cookie }))) as unknown as {
+      inProgress: Array<Record<string, unknown>>;
+      completed: Array<Record<string, unknown>>;
+    };
+
+    // 两组恰好各一张（否定断言不空过，#1101）：结案行只在已完成组，
+    // 未结案行只在进行中组，行 status 分别为 disputeResolved / disputed。
+    expect(result.completed).toHaveLength(1);
+    expect(result.completed[0]).toEqual({
+      id: resolved.assignmentId,
+      title: "Resolved dispute job",
+      status: "disputeResolved",
+      isDelivery: false,
+    });
+    expect(result.inProgress).toHaveLength(1);
+    expect(result.inProgress[0]).toEqual({
+      id: unresolved.assignmentId,
+      title: "Unresolved dispute job",
+      status: "disputed",
+      isDelivery: false,
+    });
+    // 只改显示与分组：Assignment 状态不动（#22 决定 2A）。
+    const stored = await workerRouteState.repo!.getAssignment(
+      resolved.assignmentId,
+    );
+    expect(stored?.status).toBe("disputed");
+  });
+
+  it("Dispute 查询次数不随 disputed 行数增长：1 条和 3 条时都只调 1 次 resolvedAssignmentIds，0 条不调（#3653）", async () => {
+    // 计数代理要在 loadAssignments 之后、第一次跑 loader 之前换上：
+    // mock 里 getServerDisputes 懒建 disputeStore（??=），先赋值才包得住。
+    const { loader, commitLogin } = await loadAssignments();
+    await seedWorkerRouteUsers(workerRouteState.repo!);
+    const storeCounted = countingProxy(
+      new InMemoryDisputeStore(workerRouteState.repo!),
+    );
+    workerRouteState.disputeStore = storeCounted.proxy;
+    // 为计数用例造 disputed 行（repo 层直接推进，不写 Dispute 记录：
+    // resolvedAssignmentIds 对没有记录的 id 返回空集合，调用本身照常
+    // 计数；造数走 seedDisputedAssignment 同一条 repo 路径的简化版）。
+    const seedDisputedRow = async (title: string) => {
+      const repo = workerRouteState.repo!;
+      const job = await repo.saveJob({
+        requesterId: "requester-1",
+        title,
+        description: { text: "Disputed work", lang: "en" },
+        price: 12000,
+        timeWindow: {
+          start: new Date("2027-01-08T20:00:00Z"),
+          end: new Date("2027-01-08T22:00:00Z"),
+        },
+        status: "open",
+        publishedAt: new Date("2027-01-01T00:00:00Z"),
+      });
+      const claimed = await repo.claimJob(
+        job.id,
+        "worker-1",
+        new Date("2027-01-09T00:00:00Z"),
+      );
+      if (claimed === undefined) {
+        throw new Error("claimJob 意外返回 undefined");
+      }
+      const disputed = await repo.transitionAssignment(
+        {
+          ...claimed,
+          status: "disputed",
+          disputedAt: new Date("2027-01-09T01:00:00Z"),
+        },
+        {
+          status: "grabbed",
+          rejections: 0,
+          variations: 0,
+          variationPending: false,
+          disputed: false,
+        },
+      );
+      if (disputed === undefined) {
+        throw new Error("transitionAssignment(disputed) 意外返回 undefined");
+      }
+      return claimed.id;
+    };
+    const cookie = await commitLogin(new Request("http://x/"), "worker-1");
+
+    // 造数的调用不计入：每次跑 loader 之前清零，跑完断言整份调用表
+    //（整表相等同时锁住「没有 disputed 行时不调」，#1101）。
+    const countLoader = async () => {
+      storeCounted.reset();
+      const result = (await loader(loaderArgs({ Cookie: cookie }))) as unknown as {
+        inProgress: Array<Record<string, unknown>>;
+      };
+      return {
+        calls: { ...storeCounted.calls },
+        disputedRows: result.inProgress.filter(
+          (row) => row.status === "disputed",
+        ).length,
+      };
+    };
+
+    const withZero = await countLoader();
+    expect(withZero.disputedRows).toBe(0);
+    expect(withZero.calls).toEqual({});
+
+    await seedDisputedRow("Counting dispute 1");
+    const withOne = await countLoader();
+    expect(withOne.disputedRows).toBe(1);
+    expect(withOne.calls).toEqual({ resolvedAssignmentIds: 1 });
+
+    await seedDisputedRow("Counting dispute 2");
+    await seedDisputedRow("Counting dispute 3");
+    const withThree = await countLoader();
+    expect(withThree.disputedRows).toBe(3);
+    expect(withThree.calls).toEqual({ resolvedAssignmentIds: 1 });
+  });
+});
+
+// #3653：渲染断言（render 不走 loader，直接喂 loader 会下发的行形状，
+// 写法同上面 #2769 的 renderList）：结案行在已完成分组、徽章是
+// disputeResolved（文案 Resolved / 已结案，neutral 灰 + 勾），未结案行
+// 在进行中分组、徽章仍是 In dispute。
+describe("/worker/assignments 页面：Dispute 结案行的分组与徽章（#3653）", () => {
+  type ListRow = {
+    id: string;
+    title: string;
+    status: string;
+    isDelivery: boolean;
+  };
+
+  async function renderList(
+    groups: { inProgress: ListRow[]; completed: ListRow[] },
+    lang: "en" | "zh-CN",
+  ): Promise<string> {
+    const { default: Page } = await import("./worker.assignments");
+    const Stub = createRoutesStub([
+      { id: "page", path: "/worker/assignments", Component: Page },
+    ]);
+    return renderToStaticMarkup(
+      createElement(Stub, {
+        initialEntries: ["/worker/assignments"],
+        hydrationData: {
+          loaderData: {
+            page: {
+              lang,
+              inProgress: groups.inProgress,
+              completed: groups.completed,
+              abandoned: false,
+              recoveryOutstanding: 0,
+              repairs: [],
+            },
+          },
+        },
+      }),
+    );
+  }
+
+  /** 小节标题下面的整段标记（到本节的 </section> 为止）。 */
+  function sectionHtml(html: string, heading: string): string {
+    const start = html.indexOf(
+      `<h2 class="text-lg font-semibold">${heading}</h2>`,
+    );
+    expect(start, `section ${heading}`).toBeGreaterThanOrEqual(0);
+    return html.slice(start, html.indexOf("</section>", start));
+  }
+
+  it("结案行的徽章是 Resolved（en）且只在已完成分组，未结案行仍是 In dispute 且只在进行中分组", async () => {
+    const html = await renderList(
+      {
+        inProgress: [
+          {
+            id: "a-open",
+            title: "Unresolved dispute job",
+            status: "disputed",
+            isDelivery: false,
+          },
+        ],
+        completed: [
+          {
+            id: "a-done",
+            title: "Resolved dispute job",
+            status: "disputeResolved",
+            isDelivery: false,
+          },
+        ],
+      },
+      "en",
+    );
+
+    // 先断言两节与两张卡都存在且唯一（否定断言不空过，#1101），再断言
+    // 分组归属与徽章。
+    const inProgress = sectionHtml(html, "In progress");
+    const completed = sectionHtml(html, "Completed");
+    expect(completed.match(/a-done/g)).toHaveLength(1);
+    expect(inProgress.match(/a-open/g)).toHaveLength(1);
+    // 结案行只在已完成组：进行中一节里没有它的链接。
+    expect(inProgress).not.toContain('href="/worker/assignments/a-done"');
+    expect(completed).not.toContain('href="/worker/assignments/a-open"');
+    // 徽章文案按元素断言（#1101）：结案 Resolved（disputeResolved 的
+    // neutral 外观带 bg-muted），未结案 In dispute。
+    const resolvedBadge = cardBadge(completed, "a-done");
+    expect(resolvedBadge).toContain("Resolved");
+    expect(resolvedBadge).toContain("bg-muted");
+    expect(resolvedBadge).toContain('d="m9 12 2 2 4-4"');
+    const openBadge = cardBadge(inProgress, "a-open");
+    expect(openBadge).toContain("In dispute");
+    expect(openBadge).not.toContain("bg-muted");
+  });
+
+  it("切到中文：结案行徽章为「已结案」，未结案行仍为「Dispute 中」", async () => {
+    const html = await renderList(
+      {
+        inProgress: [
+          {
+            id: "a-open",
+            title: "Unresolved dispute job",
+            status: "disputed",
+            isDelivery: false,
+          },
+        ],
+        completed: [
+          {
+            id: "a-done",
+            title: "Resolved dispute job",
+            status: "disputeResolved",
+            isDelivery: false,
+          },
+        ],
+      },
+      "zh-CN",
+    );
+
+    const inProgress = sectionHtml(html, "进行中");
+    const completed = sectionHtml(html, "已完成");
+    expect(completed).toContain('href="/worker/assignments/a-done"');
+    expect(inProgress).not.toContain('href="/worker/assignments/a-done"');
+    const resolvedBadge = cardBadge(completed, "a-done");
+    expect(resolvedBadge).toContain("已结案");
+    const openBadge = cardBadge(inProgress, "a-open");
+    expect(openBadge).toContain("Dispute 中");
   });
 });

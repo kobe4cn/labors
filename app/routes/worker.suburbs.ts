@@ -22,8 +22,10 @@ export function headers() {
 
 export async function action({ request }: Route.ActionArgs) {
   // 跨站 POST 不能拿用户会话查城区名单：先挡来源，再挡角色（资源路由
-  // 没有 default，return 裸 403 即可，写法同 requester.address-lookup）。
-  const forbidden = rejectCrossSitePost(request);
+  // 没有 default，return 裸响应即可，写法同 requester.address-lookup）：
+  // 跨站 Origin / Origin: null 回空体 400（与 React Router 对 UI 路由
+  // action 的 CSRF 检查一致，#3632），外站 Referer 或无来源头仍 403。
+  const forbidden = rejectCrossSitePost(request, { crossOriginStatus: 400 });
   if (forbidden) {
     return forbidden;
   }

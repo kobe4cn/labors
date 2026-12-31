@@ -2,6 +2,7 @@ import { createHash } from "node:crypto";
 
 import type { Lang } from "../i18n";
 import type { LocalizedText, Translator } from "./ports";
+import { polishTranslation } from "./translation-polish";
 
 /**
  * 内容翻译的底层（#805，#28 拆）：用户内容保存原文，展示时按目标语言
@@ -56,9 +57,10 @@ function normalizeSourceLang(lang: string): string {
  * 术语表版本前缀（#3303）：术语表上线会改变译文口径，把它加进哈希
  * 输入，让上线前缓存的错译（grab →「取货」、「五十元」→ fifty yuan 等）
  * 自然失效——旧条目不再命中，同段内容只多一次重翻，不删缓存旧行。
- * 术语表内容再有修订时，把这里的版本号一并升一位。
+ * 术语表内容再有修订时，把这里的版本号一并升一位（#3666 升到 v2，
+ * #3676 补 Credential 词条、送翻带 source、「您」改「你」升到 v3）。
  */
-const SOURCE_HASH_GLOSSARY_VERSION = "glossary-v1";
+const SOURCE_HASH_GLOSSARY_VERSION = "glossary-v3";
 
 /** 缓存键里的原文定位：版本前缀、归一化后的 lang 与正文一起求 sha256 hex。 */
 export function sourceHashOf(content: LocalizedText): string {
@@ -106,20 +108,29 @@ export function createContentTranslator(
       const hits = await cache.getMany([{ sourceHash, targetLang: to }]);
       const hit = hits.get(cacheKeyOf(sourceHash, to));
       if (hit !== undefined) {
-        return hit;
+        // 库里已有的旧译文可能存的是未规整的（VAR-005）：命中处也过
+        // 一遍规整，纯函数、不重翻、不回写缓存。
+        return polishTranslation(hit, to);
       }
     } catch (err) {
       console.error(`内容翻译失败，显示原文（${failureCategoryOf(err)}）`);
       return undefined;
     }
-    return translateAndCache(translator, cache, sourceHash, content.text, to);
+    return translateAndCache(
+      translator,
+      cache,
+      sourceHash,
+      content.text,
+      content.lang,
+      to,
+    );
   };
 }
 
 /** 列表一页调用的批量翻译签名（#2476）：结果按输入顺序一一对应。 */
 export type TranslateContentMany = (
   contents: ReadonlyArray<LocalizedText>,
-  to: string,
+  to: Lang,
 ) => Promise<Array<string | undefined>>;
 
 /**
@@ -144,7 +155,7 @@ export function createBatchContentTranslator(
     // undefined），同键的多行记下下标，拿到译文后一起回填。
     const pending = new Map<
       string,
-      { sourceHash: string; text: string; indexes: Array<number> }
+      { sourceHash: string; text: string; lang: string; indexes: Array<number> }
     >();
     for (const [index, content] of contents.entries()) {
       if (normalizeSourceLang(content.lang) === to) {
@@ -153,7 +164,12 @@ export function createBatchContentTranslator(
       const sourceHash = sourceHashOf(content);
       const entry = pending.get(sourceHash);
       if (entry === undefined) {
-        pending.set(sourceHash, { sourceHash, text: content.text, indexes: [index] });
+        pending.set(sourceHash, {
+          sourceHash,
+          text: content.text,
+          lang: content.lang,
+          indexes: [index],
+        });
       } else {
         entry.indexes.push(index);
       }
@@ -177,8 +193,10 @@ export function createBatchContentTranslator(
     for (const [sourceHash, entry] of pending) {
       const hit = hits.get(cacheKeyOf(sourceHash, to));
       if (hit !== undefined) {
+        // 旧译文在命中处也规整（VAR-005）：纯函数、不重翻、不回写缓存。
+        const polished = polishTranslation(hit, to);
         for (const index of entry.indexes) {
-          results[index] = hit;
+          results[index] = polished;
         }
         continue;
       }
@@ -187,6 +205,7 @@ export function createBatchContentTranslator(
         cache,
         sourceHash,
         entry.text,
+        entry.lang,
         to,
       );
       if (translated !== undefined) {
@@ -200,21 +219,39 @@ export function createBatchContentTranslator(
 }
 
 /**
- * 翻译一条并写缓存（单条版与批量版共用）：翻译失败记一行日志、返回
- * undefined（不写缓存，下次重试）；写缓存失败另记一行、仍返回译文。
+ * 翻译一条并写缓存（单条版与批量版共用）：送翻带原文语言 lang（#3676，
+ * 归一化后作 fromLang）；翻译失败记一行日志、返回 undefined（不写缓存，
+ * 下次重试）；写缓存失败另记一行、仍返回译文。
  */
 async function translateAndCache(
   translator: Translator,
   cache: TranslationCache,
   sourceHash: string,
   text: string,
-  to: string,
+  lang: string,
+  to: Lang,
 ): Promise<string | undefined> {
   let translated: string;
   try {
-    translated = await translator.translate(text, to);
+    translated = await translator.translate(text, to, normalizeSourceLang(lang));
   } catch (err) {
     console.error(`内容翻译失败，显示原文（${failureCategoryOf(err)}）`);
+    return undefined;
+  }
+  // 中文译文的「您」统一成「你」（#3676）：界面文案口径用「你」，机翻
+  // 会翻出「您」；只对 zh-CN 目标做，且在「等于原文」判断和写缓存之前——
+  // 缓存里存的也是「你」。
+  if (to === "zh-CN") {
+    translated = translated.replaceAll("您", "你");
+  }
+  // 机翻结果的空白与标点规整（VAR-005）：连续空白合并、首尾去空白，
+  // 英文目标再去掉标点前的空格。放在「等于原文」判断之前——上游把原
+  // 文原样返回、只是多了空白时，规整后仍判为没有译文；缓存里存的也是
+  // 规整后的。
+  translated = polishTranslation(translated, to);
+  // 上游把原文原样返回等于没有译文（#3676）：返回 undefined（页面不挂
+  // 机翻标记），也不写缓存——写了以后每次都命中这条「假译文」。
+  if (translated.trim() === text.trim()) {
     return undefined;
   }
   try {

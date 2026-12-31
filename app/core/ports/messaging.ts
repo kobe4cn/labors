@@ -154,6 +154,11 @@ export type NotificationEvent =
       accepted: boolean;
     }
   | { kind: "warrantyRepairSubmitted"; jobId: string; claimId: string }
+  // 另派返修（WAR-046，#3644 拆 1）：平台为 Claim 安排了其他工人返修
+  // 后发给发单方。只带两个 id（#27 的红线），文案不写退款、金额；详情
+  // 在 Job 详情页看。发出事件的 action 由 #3664 接上，本票只做类型、
+  // 存取、文案与跳转。
+  | { kind: "warrantyRepairReassigned"; jobId: string; claimId: string }
   | {
       kind: "warrantyClaimClosed";
       jobId: string;
@@ -532,7 +537,10 @@ export function pickNotificationEvent(
         claimId: requireString(event.kind, "claimId", event.claimId),
         accepted: requireBoolean(event.kind, "accepted", event.accepted),
       };
+    // 返修提交（#2850）与另派返修（WAR-046，#3663）同形：只留两个 id，
+    // 金额等多余字段丢弃、不落库（#27 的红线）。
     case "warrantyRepairSubmitted":
+    case "warrantyRepairReassigned":
       return {
         kind: event.kind,
         jobId: requireString(event.kind, "jobId", event.jobId),
@@ -680,5 +688,10 @@ export interface SmsSender {
 
 /** 翻译服务：用户内容保存原文，展示时可按语言翻译。 */
 export interface Translator {
-  translate(text: string, toLang: string): Promise<string>;
+  /**
+   * fromLang 是原文语言（#3676，可选）：上游知道了原文语言才不会把带
+   * 中文术语 span 的 html 送翻判成中文、英文部分原样返回。不传时由
+   * 上游自动检测。
+   */
+  translate(text: string, toLang: string, fromLang?: string): Promise<string>;
 }

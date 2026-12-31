@@ -1,0 +1,1 @@
+CREATE INDEX "jobs_requester_published_at_id_idx" ON "jobs" USING btree ("requester_id","published_at" DESC NULLS FIRST,"id");

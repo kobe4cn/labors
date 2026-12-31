@@ -75,7 +75,6 @@ type LoaderData = {
     subjectLabel: string;
     objectId: string | null;
     objectLabel: string;
-    scopeId: string | null;
     scopeLabel: string;
     reasonLabel: string;
   }>;

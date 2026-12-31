@@ -4,13 +4,17 @@ import type { LedgerEntry, NewLedgerEntry } from "../../ledger";
 import type { Cents } from "../../money";
 import { isPlausibleId } from "../../ids";
 import {
+  assertRequesterJobsPageQuery,
   CategoryNotFoundError,
   JOB_PHOTO_LIMIT,
   JobPhotosAlreadySavedError,
   JobSubmissionDuplicateError,
   PaymentIntentConflictError,
   TopUpPaymentIntentConflictError,
+  validateRefundDispatchAttemptInput,
+  validateRefundDispatchListNow,
 } from "../../ports";
+import { hiddenFromRequesterList } from "../../../requester/list-visibility";
 import type {
   CategorySnapshot,
   Job,
@@ -206,6 +210,20 @@ export class InMemoryJobStore
   /** Top-up（#1985）：读写都复制一份，插入顺序对应 PG 的 seq。 */
   protected readonly topUps = new Map<string, TopUp>();
   /**
+   * 退款派发退避状态（#3634）：键是 ledgerEntryId，对应 PG 的
+   * refund_dispatch_attempts（主键同）。读写都复制一份。
+   */
+  protected readonly refundDispatchAttempts = new Map<
+    string,
+    {
+      jobId: string;
+      attempts: number;
+      nextAttemptAt: Date;
+      lastErrorKind: string;
+      updatedAt: Date;
+    }
+  >();
+  /**
    * pending 槽位的索引（#1985）：对应 PG 的两个部分唯一索引
    * top_ups_price_change_pending_unique / top_ups_variation_pending_unique，
    * 值是占着这个槽位的 topUpId。Top-up 离开 pending 时删键。
@@ -381,13 +399,28 @@ export class InMemoryJobStore
 
   async listPendingRefundEntries(
     limit: number,
+    now?: Date,
   ): Promise<(LedgerEntry & { jobId: string })[]> {
+    // 与 PG 同口径：时间非法先拒，不碰存储
+    validateRefundDispatchListNow(now);
     // 与 PG 同口径：不是正整数就不派发任何分录
     if (!Number.isInteger(limit) || limit <= 0) return [];
     // 已处理集合（gateway_refunds、shortfalls、满额 parts）整个用现成
     // 方法算；账本 this.listLedgerEntries() 的顺序就是插入顺序，对应
     // PG 的 seq。hasGatewayRecord 在父类里是 private，不走它
     const refunded = await this.listGatewayRefundEntryIds();
+    // 退避中的 Job（#3634）：有任一分录 next_attempt_at > now 的 Job 整体
+    // 排除——退避行按 Job 存冗余的 job_id，与 PG 的 NOT EXISTS 同一份
+    // 口径。只在传了 now 时排除：claimJobRefundedNotice 不传 now（它
+    // 的「还有待派发分录」判断不能把退避中的分录当已处理）
+    const backoffJobs = new Set<string>();
+    if (now !== undefined) {
+      for (const attempt of this.refundDispatchAttempts.values()) {
+        if (attempt.nextAttemptAt.getTime() > now.getTime()) {
+          backoffJobs.add(attempt.jobId);
+        }
+      }
+    }
     const pending: (LedgerEntry & { jobId: string })[] = [];
     for (const entry of await this.listLedgerEntries()) {
       if (pending.length >= limit) break;
@@ -400,9 +433,56 @@ export class InMemoryJobStore
       if (this.jobPayments.get(jobId)?.paymentIntentId === undefined) {
         continue;
       }
+      // 退避中的 Job 在查询阶段排除（#3634）：分录不占 limit 名额
+      if (backoffJobs.has(jobId)) {
+        continue;
+      }
       pending.push({ ...entry, jobId });
     }
     return pending;
+  }
+
+  async recordRefundDispatchAttempt(input: {
+    ledgerEntryId: string;
+    jobId: string;
+    nextAttemptAt: Date;
+    errorKind: string;
+    at: Date;
+  }): Promise<{ attempts: number }> {
+    // 与 PG 共用同一份校验（写在碰存储之前）：被拒时不留任何状态
+    validateRefundDispatchAttemptInput(input);
+    // 时间复制一份：调用方复用同一个 Date 对象改时间不会改到已存的行
+    const existing = this.refundDispatchAttempts.get(input.ledgerEntryId);
+    const attempts = (existing?.attempts ?? 0) + 1;
+    this.refundDispatchAttempts.set(input.ledgerEntryId, {
+      jobId: input.jobId,
+      attempts,
+      nextAttemptAt: new Date(input.nextAttemptAt.getTime()),
+      lastErrorKind: input.errorKind,
+      updatedAt: new Date(input.at.getTime()),
+    });
+    return { attempts };
+  }
+
+  async getRefundDispatchAttempt(
+    ledgerEntryId: string,
+  ): Promise<{
+    attempts: number;
+    nextAttemptAt: Date;
+    lastErrorKind: string;
+  } | null> {
+    const attempt = this.refundDispatchAttempts.get(ledgerEntryId);
+    if (attempt === undefined) return null;
+    return {
+      attempts: attempt.attempts,
+      nextAttemptAt: new Date(attempt.nextAttemptAt.getTime()),
+      lastErrorKind: attempt.lastErrorKind,
+    };
+  }
+
+  async clearRefundDispatchAttempt(ledgerEntryId: string): Promise<void> {
+    // 行不存在时什么都不做（与 PG 的 DELETE 0 行同口径），不抛错
+    this.refundDispatchAttempts.delete(ledgerEntryId);
   }
 
   async claimJobRefundedNotice(jobId: string): Promise<string | null> {
@@ -992,6 +1072,32 @@ export class InMemoryJobStore
 
   async listJobs(): Promise<Job[]> {
     return [...this.jobs.values()].map(copyJob);
+  }
+
+  async listRequesterJobsPage(opts: {
+    requesterIds: readonly string[];
+    limit: number;
+    offset: number;
+  }): Promise<{ jobs: Job[]; total: number }> {
+    assertRequesterJobsPageQuery(opts);
+    // 口径同 requesterJobRows / hiddenFromRequesterList（#3623）：只看
+    // 给定发布主体的单，Requester 隐藏过的支付失败单不进列表。
+    const requesterIds = new Set(opts.requesterIds);
+    const matched = [...this.jobs.values()].filter(
+      (job) =>
+        requesterIds.has(job.requesterId) && !hiddenFromRequesterList(job),
+    );
+    // publishedAt 倒序、id 升序（同秒稳定）；与 PG 的 order by 一致，
+    // id 按字节序比（不用 localeCompare）。
+    matched.sort(
+      (a, b) =>
+        b.publishedAt.getTime() - a.publishedAt.getTime() ||
+        (a.id < b.id ? -1 : a.id > b.id ? 1 : 0),
+    );
+    const jobs = matched
+      .slice(opts.offset, opts.offset + opts.limit)
+      .map(copyJob);
+    return { jobs, total: matched.length };
   }
 
   async listOpenJobs(): Promise<Job[]> {

@@ -23,6 +23,13 @@ const zhCN: Record<keyof typeof enOperatorJobLedger, string> = {
   "operator.jobLedger.type.variationPaymentFee": "Variation 支付手续费",
   "operator.jobLedger.type.paymentFee": "支付手续费",
   "operator.jobLedger.type.refund": "退款",
+  // 开始前放弃退已付 Variation 的三条退款（#3048）有独立类型键，不再
+  // 显示成通用的「退款」（#3660）；文案对齐运营 Job 详情的放弃事件。
+  "operator.jobLedger.type.variationRefund": "Variation 退款",
+  "operator.jobLedger.type.variationServiceFeeRefund":
+    "Variation 平台服务费退款",
+  "operator.jobLedger.type.variationPaymentFeeRefund":
+    "Variation 支付手续费退款",
   "operator.jobLedger.type.callOutFee": "Call-out Fee",
   "operator.jobLedger.type.acceptance": "验收付工人",
   "operator.jobLedger.type.dispute": "Dispute 裁决",
@@ -79,12 +86,20 @@ const zhCN: Record<keyof typeof enOperatorJobLedger, string> = {
   "operator.jobLedger.refund.partial": "已退 {refunded} · 待派发 {processing}",
   "operator.jobLedger.refund.shortfallDetail":
     "已退 {refunded} · 差额 {notAutoRefunded}",
+  // 差额已被网关外退回事件全额抵扣（LEDG-022）：不再显示「差额」。
+  "operator.jobLedger.refund.refundedOutsideGateway": "已在网关外退回",
+  // 差额只被部分抵扣：三段——网关已退 · 网关外退回 · 剩余差额。
+  "operator.jobLedger.refund.shortfallOffsetDetail":
+    "已退 {refunded} · 已在网关外退回 {external} · 差额 {notAutoRefunded}",
   // 付工人分录附的 Payout 信息；{status} 复用
   // operator.payouts.lineStatus.* 的文案。
   "operator.jobLedger.payout.batch": "批次 #{seq} · {status}",
   "operator.jobLedger.payout.awaitingBatch": "待打款",
   // 底部合计。
   "operator.jobLedger.totals.title": "合计",
+  // 合计是净额口径（#3660 已拍板）：已扣退款、冲回，与账户余额一致，
+  // 不是毛流入。
+  "operator.jobLedger.totals.net": "净额",
   "operator.jobLedger.totals.collected": "收款合计",
   "operator.jobLedger.totals.refunded": "退款合计",
   // 失败 / 取消的网关退款金额，已从上面的退款合计里扣除（LEDG-005）；

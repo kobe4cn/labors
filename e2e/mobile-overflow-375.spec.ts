@@ -19,7 +19,7 @@
 // 普通成员，成员卡片才有 Set limit 表单）、退款分录用 publishE2eJob +
 // cancelE2eJob（Grab 前取消得工单价格、平台服务费、支付手续费三条）、
 // 聊天用 publishE2eJob + grab。
-import { expect, test, type Locator, type Page } from "@playwright/test";
+import { expect, test, type Page } from "@playwright/test";
 
 import { repo } from "./support/db";
 import {
@@ -29,6 +29,7 @@ import {
   submitE2eCredential,
 } from "./support/flow";
 import { loginSoon } from "./support/login";
+import { assertNoHorizontalOverflow, overflowOf } from "./support/overflow";
 
 const VIEWPORT = { width: 375, height: 812 };
 
@@ -53,35 +54,6 @@ const ENTRY_LABELS = ["Job price", "Service Fee", "Payment Fee"];
 // 400 拒掉）。
 const CHAT_MESSAGE = "X".repeat(2000);
 const CHAT_MESSAGE_HEAD = CHAT_MESSAGE.slice(0, 40);
-
-/** 元素的横向溢出量（scrollWidth − clientWidth，溢出为正）。 */
-const overflowOf = (locator: Locator) =>
-  locator.evaluate((el) => el.scrollWidth - el.clientWidth);
-
-/** #3305 的验收口径：document 宽度不超过视口；再补滚动容器的分层断言
- * （内容超宽时在层内滚，document 查不出来）。三个外壳的内容区都带
- * data-scroll-reset（worker 外壳是 div、requester / operator 是 main），
- * root 的外包层 body > div.flex.min-h-0 也带，全部逐层断言、不按外壳写死
- * （#814 同款的分层思路）。 */
-async function assertNoHorizontalOverflow(page: Page): Promise<void> {
-  await expect
-    .poll(() =>
-      page.evaluate(
-        () =>
-          document.documentElement.scrollWidth <=
-          document.documentElement.clientWidth,
-      ),
-    )
-    .toBe(true);
-  const layers = page.locator("[data-scroll-reset]");
-  const layerCount = await layers.count();
-  expect(layerCount, "滚动容器层（root 外包层 + 外壳内容区）").toBeGreaterThanOrEqual(
-    2,
-  );
-  for (let i = 0; i < layerCount; i++) {
-    await expect.poll(() => overflowOf(layers.nth(i))).toBeLessThanOrEqual(0);
-  }
-}
 
 test("375 宽视口：四个页面无横向溢出，成员页 Set limit 可点，退款金额与按钮完整可见（#3305）", async ({
   browser,

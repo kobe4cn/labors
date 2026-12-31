@@ -27,6 +27,7 @@ import { formatNzd } from "../i18n/money";
 import { fillTemplate } from "../i18n/template";
 import { loadOperatorJobDetail } from "../operator/job-detail";
 import {
+  externalRefundsByIntent,
   jobLedgerRows,
   type JobLedgerRefundOf,
   type JobLedgerRefundStatus,
@@ -110,13 +111,19 @@ export async function loader({ request, params }: Route.LoaderArgs) {
       )
       .map((topUp) => topUp.updatedAt.getTime()),
   );
+  const ledgerOutcomes = { ...outcomes, parts, offlineTransfers };
+  // 差额里已在网关外退回的部分（LEDG-022，#3661）：事件已整表读出，在
+  // 内存里按本单差额分录的 PI 过滤、汇总（筛选口径见
+  // externalRefundsByIntent，与发单方页一致），不新增查询。
+  const externalByIntent = externalRefundsByIntent(events, ledgerOutcomes);
   const { rows, totals } = jobLedgerRows(
     params.jobId,
     entries,
-    { ...outcomes, parts, offlineTransfers },
+    ledgerOutcomes,
     payoutLines,
     externalRefundIds,
     topUpAtMs,
+    externalByIntent,
   );
   return {
     lang,
@@ -179,6 +186,10 @@ const TYPE_KEY: Record<JobLedgerTypeKey, MessageKey> = {
   variationPaymentFee: "operator.jobLedger.type.variationPaymentFee",
   paymentFee: "operator.jobLedger.type.paymentFee",
   refund: "operator.jobLedger.type.refund",
+  variationRefund: "operator.jobLedger.type.variationRefund",
+  variationServiceFeeRefund: "operator.jobLedger.type.variationServiceFeeRefund",
+  variationPaymentFeeRefund:
+    "operator.jobLedger.type.variationPaymentFeeRefund",
   callOutFee: "operator.jobLedger.type.callOutFee",
   acceptance: "operator.jobLedger.type.acceptance",
   dispute: "operator.jobLedger.type.dispute",
@@ -251,10 +262,33 @@ function StatusCell({ row, lang }: { row: LedgerRowData; lang: Lang }) {
         processing: formatNzd(refund.processingCents, lang),
       });
     } else if (refund.state === "shortfall") {
-      text = fillTemplate(t(lang, "operator.jobLedger.refund.shortfallDetail"), {
-        refunded: formatNzd(refund.refundedCents, lang),
-        notAutoRefunded: formatNzd(refund.notAutoRefundedCents, lang),
-      });
+      // 差额被网关外退回事件抵扣的部分（LEDG-022，#3661）：全额抵扣不再
+      // 显示「差额」，标注「已在网关外退回」；部分抵扣给三段（已退 ·
+      // 已在网关外退回 · 剩余差额）。抵扣额只是展示，金额合计不变。
+      const outside = refund.refundedOutsideGatewayCents ?? 0;
+      if (outside >= refund.notAutoRefundedCents && outside > 0) {
+        text = t(lang, "operator.jobLedger.refund.refundedOutsideGateway");
+      } else if (outside > 0) {
+        text = fillTemplate(
+          t(lang, "operator.jobLedger.refund.shortfallOffsetDetail"),
+          {
+            refunded: formatNzd(refund.refundedCents, lang),
+            external: formatNzd(outside, lang),
+            notAutoRefunded: formatNzd(
+              refund.notAutoRefundedCents - outside,
+              lang,
+            ),
+          },
+        );
+      } else {
+        text = fillTemplate(
+          t(lang, "operator.jobLedger.refund.shortfallDetail"),
+          {
+            refunded: formatNzd(refund.refundedCents, lang),
+            notAutoRefunded: formatNzd(refund.notAutoRefundedCents, lang),
+          },
+        );
+      }
     } else if (refund.state === "offlineTransfer" && refund.refundedCents > 0) {
       text = fillTemplate(
         t(lang, "operator.jobLedger.refund.partialOfflineTransfer"),
@@ -404,7 +438,16 @@ export default function OperatorJobLedgerPage() {
           </Card>
           {/* 合计按资金方向算（纯函数里口径），与分录加总一致（验收标准 1）。 */}
           <Card>
-            <CardTitle>{t(lang, "operator.jobLedger.totals.title")}</CardTitle>
+            {/* 净额标注放在 heading 元素外面：多个 e2e 按 heading 的
+             * 可访问名「合计 / Totals」exact 定位，不能并进 <h2>。 */}
+            <div className="flex items-baseline gap-2">
+              <CardTitle>
+                {t(lang, "operator.jobLedger.totals.title")}
+              </CardTitle>
+              <span className="text-sm text-muted-foreground">
+                {t(lang, "operator.jobLedger.totals.net")}
+              </span>
+            </div>
             <dl className="mt-3 grid grid-cols-1 gap-x-8 gap-y-2 sm:grid-cols-2">
               <div className="flex items-baseline justify-between gap-4">
                 <dt className="text-sm text-muted-foreground">

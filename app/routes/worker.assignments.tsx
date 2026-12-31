@@ -58,7 +58,9 @@ import {
 type AssignmentListRow = {
   id: string;
   title: string;
-  status: AssignmentStatus;
+  /** #3653：比 AssignmentStatus 多一个 disputeResolved（Dispute 已结案的
+   * disputed 行，见文件头注释），与汇总行的 status 同型。 */
+  status: AssignmentStatus | "disputeResolved";
   /** 送货类（#1063）：徽章在 checkedIn 时换取货文案，纯展示用。 */
   isDelivery: boolean;
   /**
@@ -115,7 +117,26 @@ export async function loader({ request }: Route.LoaderArgs) {
     // #1594：指派给本人的返修单（每条带 Claim）同样一次查回。
     claimStore.listRepairsByWorker(user.id),
   ]);
-  const rows = workerAssignmentRows(user.id, jobs, assignments);
+  // Dispute 结案徽章（#3653，#3641 拆 3）：disputed 行按详情页同一口径
+  //（dispute-badge.ts）判定——Dispute 已结案（resolvedAt 已设）的行
+  // 徽章换 disputeResolved 并归已完成分组。只挑本人、Job 仍在（列表会
+  // 展示）、status 为 disputed 的 Assignment id，一次批量查回（#1101：
+  // 查库次数不随行数、全表 Assignment / Dispute 数增长，也不逐行查）；
+  // 不按 jobId 挑：同一 Job 旧 Assignment 的 noShow 申诉结案不能让当前
+  // disputed 行误判成已结案。没有 disputed 行时不调（查询次数恒定）。
+  const listedJobIds = new Set(jobs.map((job) => job.id));
+  const disputedIds = assignments.flatMap((a) =>
+    a.workerId === user.id &&
+    a.status === "disputed" &&
+    listedJobIds.has(a.jobId)
+      ? [a.id]
+      : [],
+  );
+  const resolvedIds =
+    disputedIds.length > 0
+      ? await getServerDisputes().resolvedAssignmentIds(disputedIds)
+      : new Set<string>();
+  const rows = workerAssignmentRows(user.id, jobs, assignments, resolvedIds);
   // 待处理只认 status === "open"，不用 OPEN_WARRANTY_CLAIM_STATUSES
   //（它含 accepted / repairSubmitted，那时 Worker 已经回应过了）。
   const pendingWarrantyAssignmentIds = new Set(
@@ -123,8 +144,8 @@ export async function loader({ request }: Route.LoaderArgs) {
       .filter((claim) => claim.status === "open")
       .map((claim) => claim.assignmentId),
   );
-  // 标题按阅读者语言带译文（#808）：行带原文语言 titleLang（取自
-  // job.description.lang，与 #807 详情页一致）。两组标题拼成一个数组，
+  // 标题按阅读者语言带译文（#808）：行带原文语言 titleLang（按标题内容
+  // 识别，#3677，与详情页一致）。两组标题拼成一个数组，
   // 已有译文一次批量查缓存（查库次数固定为 1，不随行数增长；全部行与
   // 阅读者同语言时不查库，#2476），缺译文的键逐条串行调 Google、不占
   // 数据库连接（#806 的 decided 评论；#2475 起翻译不再占连接，串行仍

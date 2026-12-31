@@ -15,6 +15,7 @@ import { getServerRepository } from "../db/repository.server";
 import { t, type Lang } from "../i18n";
 import { formatTimeWindow } from "../i18n/datetime";
 import { getLang } from "../i18n/lang.server";
+import { titleContent } from "../i18n/title-content";
 import { getServerBatchContentTranslator } from "../translate/translator.server";
 import { Card } from "../ui/card";
 import { Button } from "../ui/button";
@@ -29,14 +30,17 @@ import { paymentsForJobRows, requesterJobRows } from "../requester/job-rows";
 import { hiddenFromRequesterList } from "../requester/list-visibility";
 import { AmountRows } from "../requester/amount-rows";
 import { requesterStatusKey } from "../requester/status-label";
+import { getServerDisputes } from "../core/marketplace.server";
+import { disputeBadgeStatus } from "../ui/dispute-badge";
 
 /** loader 下发给组件的行（timeWindow 已在服务端格式化成展示串）。 */
 type JobRow = {
   id: string;
   title: string;
   // 展示状态（requesterJobRows 的窄类型）：资金徽章是 Worker 收入页独有的，
-  // Requester 列表只出现 Job / Assignment 状态。
-  status: JobStatus | AssignmentStatus;
+  // Requester 列表只出现 Job / Assignment 状态；#3651 起 disputed 行的
+  // Dispute 已结案时换成 Dispute 结案徽章 disputeResolved（不是状态）。
+  status: JobStatus | AssignmentStatus | "disputeResolved";
   /** 送货类 Job：checkedIn 的徽章换取货文案（#958 拆 3）。 */
   isDelivery: boolean;
   timeWindow: string;
@@ -116,11 +120,27 @@ export async function loader({ request }: Route.LoaderArgs) {
       b.publishedAt.getTime() - a.publishedAt.getTime() ||
       a.row.id.localeCompare(b.row.id),
   );
+  // Dispute 结案徽章（#3651，#3641 拆 1）：disputed 行按详情页同一口径
+  // 判定（dispute-badge.ts）——当前 Assignment 的 Dispute 已结案
+  //（resolvedAt 已设）时徽章换成 disputeResolved。只挑 disputed 行的
+  // 当前 Assignment id，一次批量查回（#1101：查库次数不随行数、全表
+  // Assignment / Dispute 数增长，也不逐行查）；空数组不查库（store 兜底）。
+  const resolvedAssignmentIds = await getServerDisputes().resolvedAssignmentIds(
+    merged.flatMap(({ row }) =>
+      row.status === "disputed" && row.currentAssignmentId !== undefined
+        ? [row.currentAssignmentId]
+        : [],
+    ),
+  );
   // loader 数据要过 JSON 序列化：时间窗口在服务端格式化成展示串再下发。
   const serialized: JobRow[] = merged.map(({ row, organizationName }) => ({
     id: row.id,
     title: row.title,
-    status: row.status,
+    status: disputeBadgeStatus(
+      row.status,
+      row.currentAssignmentId !== undefined &&
+        resolvedAssignmentIds.has(row.currentAssignmentId),
+    ),
     isDelivery: row.isDelivery,
     timeWindow: formatTimeWindow(row.timeWindow, lang),
     jobPriceCents: row.jobPriceCents,
@@ -128,11 +148,12 @@ export async function loader({ request }: Route.LoaderArgs) {
     organizationName,
   }));
   const translateMany = getServerBatchContentTranslator();
+  // 标题语言按标题内容单独识别（#3677），识别不出回落描述的语言；
+  // 与详情页（#807）同口径，仍走同一次 translateMany。
   const translatedTitles = await translateMany(
-    serialized.map((row) => ({
-      text: row.title,
-      lang: jobsById.get(row.id)!.description.lang,
-    })),
+    serialized.map((row) =>
+      titleContent(row.title, jobsById.get(row.id)!.description.lang),
+    ),
     lang,
   );
   for (const [index, translated] of translatedTitles.entries()) {

@@ -37,6 +37,7 @@ import {
   PaymentIntentConflictError,
   PhoneAlreadyRegisteredError,
   RatingAlreadyExistsError,
+  RefundDispatchAttemptInvalidError,
   TopUpPaymentIntentConflictError,
 } from "./ports";
 import type {
@@ -2321,6 +2322,217 @@ export function repositoryContract(
           "grabbed",
         );
         expect(await repo.listAssignments()).toHaveLength(1);
+      });
+    });
+
+    describe("listRequesterJobsPage", () => {
+      // 造一张被 Requester 隐藏的支付失败单（hiddenAt 只经 hideFailedJob
+      // 写入，#1409），listRequesterJobsPage 要把它排除在列表与 total 外。
+      // 造法同 organization.test.ts 的 #1413 用例：先绑 intent 再结算成
+      // failed，让单带付款记录，intent 返回给 recover 用。
+      async function hiddenFailedJob(
+        n: number,
+        intent: string,
+      ): Promise<Job> {
+        const job = await repo.saveJobAwaitingPayment(
+          { ...newJob(n), requesterId: "me-1" },
+          {
+            price: 10_000 + n,
+            fee: 500 + n,
+          },
+        );
+        await repo.setJobPaymentIntent(job.id, intent);
+        if (!(await repo.settleJobPayment(job.id, "failed", []))) {
+          throw new Error("前置：结算成 failed 要生效");
+        }
+        if (
+          !(await repo.hideFailedJob(
+            job.id,
+            new Date("2026-01-06T08:00:00.000Z"),
+          ))
+        ) {
+          throw new Error("前置：paymentFailed 的单要隐藏得掉");
+        }
+        return job;
+      }
+
+      it("只返回 requesterIds 里发布主体的 Job；列表里重复的 id 不影响结果（#3623）", async () => {
+        // requesterIds 传本人加 Organization 两个主体（ADR 0007）：
+        // mine 与 org 的单都进列表，别人的单不进。
+        const mine = await repo.saveJob({ ...newJob(1), requesterId: "me-1" });
+        const org = await repo.saveJob({ ...newJob(2), requesterId: "org-9" });
+        const other = await repo.saveJob({
+          ...newJob(3),
+          requesterId: "someone-else",
+        });
+
+        const page = await repo.listRequesterJobsPage({
+          requesterIds: ["me-1", "org-9"],
+          limit: 50,
+          offset: 0,
+        });
+        expect(page.jobs.map((j) => j.id)).toEqual([org.id, mine.id]);
+        expect(page.total).toBe(2);
+
+        // 同一 id 传两遍：按集合匹配，不产生重复行。
+        const deduped = await repo.listRequesterJobsPage({
+          requesterIds: ["me-1", "me-1", "org-9"],
+          limit: 50,
+          offset: 0,
+        });
+        expect(deduped.jobs.map((j) => j.id)).toEqual([org.id, mine.id]);
+        expect(deduped.total).toBe(2);
+        expect(
+          (await repo.getJob(other.id))?.requesterId,
+        ).toBe("someone-else");
+      });
+
+      it("排除 Requester 隐藏过的支付失败单，total 同样不计（#3623）", async () => {
+        const visible = await repo.saveJob({ ...newJob(1), requesterId: "me-1" });
+        const hiddenFailed = await hiddenFailedJob(2, "pi_3623_hidden");
+        // 未隐藏的支付失败单仍在列表里：排除条件是「paymentFailed 且
+        // 已隐藏」，不是所有失败单。
+        const failedVisible = await repo.saveJobAwaitingPayment(
+          { ...newJob(3), requesterId: "me-1" },
+          { price: 10_003, fee: 503 },
+        );
+        await repo.setJobPaymentIntent(failedVisible.id, "pi_3623_visible");
+        if (!(await repo.settleJobPayment(failedVisible.id, "failed", []))) {
+          throw new Error("前置：结算成 failed 要生效");
+        }
+        // 隐藏过但已恢复（recover 清空 hiddenAt）的单重新出现在列表里。
+        const recovered = await hiddenFailedJob(4, "pi_3623_recover");
+        if (
+          !(await repo.recoverFailedJobPayment(recovered.id, "pi_3623_recover", []))
+        ) {
+          throw new Error("前置：恢复要生效");
+        }
+
+        const page = await repo.listRequesterJobsPage({
+          requesterIds: ["me-1"],
+          limit: 50,
+          offset: 0,
+        });
+        expect(page.jobs.map((j) => j.id)).toEqual([
+          recovered.id,
+          failedVisible.id,
+          visible.id,
+        ]);
+        expect(page.total).toBe(3);
+        // 被排除的那张单还在库里（隐藏只是打标记），只是不进列表。
+        expect((await repo.getJob(hiddenFailed.id))?.status).toBe(
+          "paymentFailed",
+        );
+      });
+
+      it("publishedAt 相同（同一秒）按 id 升序稳定排序（#3623）", async () => {
+        const tieAt = new Date(PUBLISHED_AT.getTime() + 10 * 60_000);
+        const tie1 = await repo.saveJob({
+          ...newJob(1),
+          requesterId: "me-1",
+          publishedAt: tieAt,
+        });
+        const newer = await repo.saveJob({
+          ...newJob(2),
+          requesterId: "me-1",
+          publishedAt: new Date(tieAt.getTime() + 60_000),
+        });
+        const tie2 = await repo.saveJob({
+          ...newJob(3),
+          requesterId: "me-1",
+          publishedAt: tieAt,
+        });
+
+        const page = await repo.listRequesterJobsPage({
+          requesterIds: ["me-1"],
+          limit: 50,
+          offset: 0,
+        });
+        // newer 独占更晚的 publishedAt；两张同秒 Job 里 id 小的在前。
+        const [tieWinner, tieLoser] =
+          tie1.id < tie2.id ? [tie1, tie2] : [tie2, tie1];
+        expect(page.jobs.map((j) => j.id)).toEqual([
+          newer.id,
+          tieWinner.id,
+          tieLoser.id,
+        ]);
+        expect(page.total).toBe(3);
+      });
+
+      it("分页：limit/offset 切页正确；offset 越界返回空 jobs、total 不变（#3623）", async () => {
+        const j1 = await repo.saveJob({ ...newJob(1), requesterId: "me-1" });
+        const j2 = await repo.saveJob({ ...newJob(2), requesterId: "me-1" });
+        const j3 = await repo.saveJob({ ...newJob(3), requesterId: "me-1" });
+
+        const firstPage = await repo.listRequesterJobsPage({
+          requesterIds: ["me-1"],
+          limit: 2,
+          offset: 0,
+        });
+        expect(firstPage.jobs.map((j) => j.id)).toEqual([j3.id, j2.id]);
+        expect(firstPage.total).toBe(3);
+
+        const secondPage = await repo.listRequesterJobsPage({
+          requesterIds: ["me-1"],
+          limit: 2,
+          offset: 2,
+        });
+        expect(secondPage.jobs.map((j) => j.id)).toEqual([j1.id]);
+        expect(secondPage.total).toBe(3);
+
+        const beyond = await repo.listRequesterJobsPage({
+          requesterIds: ["me-1"],
+          limit: 10,
+          offset: 3,
+        });
+        expect(beyond.jobs).toEqual([]);
+        expect(beyond.total).toBe(3);
+      });
+
+      it("limit 为 0、201、1.5，offset 为 -1、2.5，requesterIds 为空数组或含非字符串时抛 RangeError（#3623）", async () => {
+        const bad = async (
+          opts: Parameters<typeof repo.listRequesterJobsPage>[0],
+        ) =>
+          expect(repo.listRequesterJobsPage(opts)).rejects.toThrow(RangeError);
+        await bad({ requesterIds: ["me-1"], limit: 0, offset: 0 });
+        await bad({ requesterIds: ["me-1"], limit: 201, offset: 0 });
+        await bad({ requesterIds: ["me-1"], limit: 1.5, offset: 0 });
+        await bad({ requesterIds: ["me-1"], limit: 10, offset: -1 });
+        await bad({ requesterIds: ["me-1"], limit: 10, offset: 2.5 });
+        await bad({ requesterIds: [], limit: 10, offset: 0 });
+        await bad({ requesterIds: ["me-1", 42 as never], limit: 10, offset: 0 });
+        await bad({ requesterIds: [null as never], limit: 10, offset: 0 });
+        // 边界值合法：1 与 MAX 都放行。
+        await expect(
+          repo.listRequesterJobsPage({
+            requesterIds: ["me-1"],
+            limit: 1,
+            offset: 0,
+          }),
+        ).resolves.toEqual({ jobs: [], total: 0 });
+        await expect(
+          repo.listRequesterJobsPage({
+            requesterIds: ["me-1"],
+            limit: 200,
+            offset: 0,
+          }),
+        ).resolves.toEqual({ jobs: [], total: 0 });
+      });
+
+      it("返回副本：改返回值不动存储（#3623）", async () => {
+        const job = await repo.saveJob({ ...newJob(1), requesterId: "me-1" });
+        const page = await repo.listRequesterJobsPage({
+          requesterIds: ["me-1"],
+          limit: 50,
+          offset: 0,
+        });
+        const listedJob = page.jobs[0];
+        if (listedJob === undefined) {
+          throw new Error("前置：列表要读得到 Job");
+        }
+        listedJob.title = "改了标题";
+
+        expect((await repo.getJob(job.id))?.title).toBe(job.title);
       });
     });
 
@@ -13365,6 +13577,224 @@ export function repositoryContract(
         expect(
           (await repo.listPendingRefundEntries(1)).map((entry) => entry.id),
         ).toEqual([due.id]);
+      });
+
+      // #3634：可重试的退款派发失败按 Job 记退避（refund_dispatch_attempts），
+      // 待派发查询在查询阶段就排除仍在退避期内的 Job，避免退避中的分录
+      // 占满每轮名额、误报 stalled。
+      it("传 now 时按 Job 排除退避中的分录：同一 Job 的其他分录一起暂停，到期后重新出现", async () => {
+        const backoffJobId = await paidJob(1, "pi_backoff_job");
+        const backoff = await seedEntry({ jobId: backoffJobId });
+        const sameJobOther = await seedEntry({ jobId: backoffJobId });
+        const otherJob = await seedEntry({
+          jobId: await paidJob(2, "pi_backoff_other"),
+        });
+        const at = new Date("2026-01-01T09:00:00.000Z");
+        await repo.recordRefundDispatchAttempt({
+          ledgerEntryId: backoff.id,
+          jobId: backoffJobId,
+          nextAttemptAt: new Date(at.getTime() + 10_000),
+          errorKind: "network",
+          at,
+        });
+        // now 在退避期内：该 Job 的两条分录都不在（按 Job 排除，不是只
+        // 排除记录退避的那一条），别的 Job 不受影响
+        expect(
+          (await repo.listPendingRefundEntries(50, at)).map(
+            (entry) => entry.id,
+          ),
+        ).toEqual([otherJob.id]);
+        // 恰好到 next_attempt_at 就不算退避中（条件是严格大于）：分录回来
+        expect(
+          (
+            await repo.listPendingRefundEntries(
+              50,
+              new Date(at.getTime() + 10_000),
+            )
+          ).map((entry) => entry.id),
+        ).toEqual([backoff.id, sameJobOther.id, otherJob.id]);
+        // 不传 now 行为与现在完全一致：退避记录不排除任何分录
+        expect(
+          (await repo.listPendingRefundEntries(50)).map((entry) => entry.id),
+        ).toEqual([backoff.id, sameJobOther.id, otherJob.id]);
+      });
+
+      it("claimJobRefundedNotice 的「还有待派发分录」判断不受退避影响", async () => {
+        const jobId = await paidJob(1, "pi_backoff_claim");
+        const entry = await seedEntry({ jobId });
+        const at = new Date("2026-01-01T09:00:00.000Z");
+        await repo.recordRefundDispatchAttempt({
+          ledgerEntryId: entry.id,
+          jobId,
+          nextAttemptAt: new Date(at.getTime() + 60_000),
+          errorKind: "network",
+          at,
+        });
+        // 分录退避中但没处理完：仍然算「还有待派发分录」，不发 jobRefunded
+        expect(await repo.claimJobRefundedNotice(jobId)).toBeNull();
+        // 处理完（网关退款落库）后，退避记录还没清也不影响占位：判断只看
+        // 待派发口径，不看退避
+        await repo.recordGatewayRefund({
+          ledgerEntryId: entry.id,
+          jobId,
+          paymentIntentId: "pi_backoff_claim",
+          amount: 5_000,
+          reference: "re_backoff_claim",
+        });
+        expect(await repo.claimJobRefundedNotice(jobId)).toBe(entry.id);
+      });
+
+      it("传 now 时仍是先过滤再限量；now 不是有效的 Date 直接拒绝、不查库", async () => {
+        const backoffJobId = await paidJob(1, "pi_backoff_limit_1");
+        const backoff = await seedEntry({ jobId: backoffJobId });
+        const due = await seedEntry({
+          jobId: await paidJob(2, "pi_backoff_limit_2"),
+        });
+        const at = new Date("2026-01-01T09:00:00.000Z");
+        await repo.recordRefundDispatchAttempt({
+          ledgerEntryId: backoff.id,
+          jobId: backoffJobId,
+          nextAttemptAt: new Date(at.getTime() + 10_000),
+          errorKind: "network",
+          at,
+        });
+        // 退避中的分录不占名额：limit 1 也取到的是过滤后的第一条
+        expect(
+          (await repo.listPendingRefundEntries(1, at)).map(
+            (entry) => entry.id,
+          ),
+        ).toEqual([due.id]);
+        // 退避与 limit 的既有口径一致：不是正整数的 limit 照旧返回空数组
+        expect(await repo.listPendingRefundEntries(0, at)).toEqual([]);
+        // 时间非法被拒：无效 Date、非 Date 都一样，两个实现不能一边悄悄
+        // 放行、一边撞库报 5xx
+        for (const badNow of [
+          new Date("not a date"),
+          "2026-01-01T09:00:00.000Z",
+          at.getTime(),
+          null,
+        ]) {
+          await expect(
+            repo.listPendingRefundEntries(50, badNow as unknown as Date),
+          ).rejects.toThrow(RefundDispatchAttemptInvalidError);
+        }
+      });
+      // #3634：退款派发退避状态的存储（Web 多实例 + 独立调度进程，状态只能
+      // 放库里）。recordRefundDispatchAttempt 累加次数并覆盖下次时间，
+      // getRefundDispatchAttempt 读回，clearRefundDispatchAttempt 在派发
+      // 成功后清除。
+      describe("refundDispatchAttempts（#3634 退款派发退避状态）", () => {
+        /** 种一条带 PI 付款记录的 Job 和一条退款分录（退避行挂在分录上）。 */
+        async function seedBackoffEntry(n: number) {
+          const jobId = await paidJob(n, `pi_backoff_store_${n}`);
+          const entry = await seedEntry({ jobId });
+          return { jobId, entryId: entry.id };
+        }
+
+        it("recordRefundDispatchAttempt 第一次记 1 次，再记累加并覆盖下次时间与错误类别", async () => {
+          const { jobId, entryId } = await seedBackoffEntry(1);
+          const firstAt = new Date("2026-01-01T09:00:00.000Z");
+          expect(
+            await repo.recordRefundDispatchAttempt({
+              ledgerEntryId: entryId,
+              jobId,
+              nextAttemptAt: new Date(firstAt.getTime() + 10_000),
+              errorKind: "network",
+              at: firstAt,
+            }),
+          ).toEqual({ attempts: 1 });
+          expect(await repo.getRefundDispatchAttempt(entryId)).toEqual({
+            attempts: 1,
+            nextAttemptAt: new Date(firstAt.getTime() + 10_000),
+            lastErrorKind: "network",
+          });
+          const secondAt = new Date(firstAt.getTime() + 10_000);
+          expect(
+            await repo.recordRefundDispatchAttempt({
+              ledgerEntryId: entryId,
+              jobId,
+              nextAttemptAt: new Date(secondAt.getTime() + 20_000),
+              errorKind: "rate_limited",
+              at: secondAt,
+            }),
+          ).toEqual({ attempts: 2 });
+          expect(await repo.getRefundDispatchAttempt(entryId)).toEqual({
+            attempts: 2,
+            nextAttemptAt: new Date(secondAt.getTime() + 20_000),
+            lastErrorKind: "rate_limited",
+          });
+        });
+
+        it("clearRefundDispatchAttempt 删除退避状态；没记录过的分录 get 是 null、clear 不抛错", async () => {
+          const { jobId, entryId } = await seedBackoffEntry(2);
+          const at = new Date("2026-01-01T09:00:00.000Z");
+          await repo.recordRefundDispatchAttempt({
+            ledgerEntryId: entryId,
+            jobId,
+            nextAttemptAt: new Date(at.getTime() + 10_000),
+            errorKind: "network",
+            at,
+          });
+          await repo.clearRefundDispatchAttempt(entryId);
+          expect(await repo.getRefundDispatchAttempt(entryId)).toBeNull();
+          // 行已经不在：再 clear 一次也不抛错
+          await expect(
+            repo.clearRefundDispatchAttempt(entryId),
+          ).resolves.toBeUndefined();
+        });
+
+        it("非法输入被拒且不写任何状态：id / 错误类别要非空串，时间要是有效的 Date", async () => {
+          const { jobId, entryId } = await seedBackoffEntry(3);
+          const at = new Date("2026-01-01T09:00:00.000Z");
+          const nextAttemptAt = new Date(at.getTime() + 10_000);
+          const ok = {
+            ledgerEntryId: entryId,
+            jobId,
+            nextAttemptAt,
+            errorKind: "network",
+            at,
+          };
+          const cases: { label: string; input: Record<string, unknown> }[] = [
+            { label: "ledgerEntryId 空串", input: { ...ok, ledgerEntryId: "" } },
+            {
+              label: "ledgerEntryId 非字符串",
+              input: { ...ok, ledgerEntryId: 123 },
+            },
+            { label: "jobId 空串", input: { ...ok, jobId: "" } },
+            { label: "jobId 非字符串", input: { ...ok, jobId: null } },
+            { label: "errorKind 空串", input: { ...ok, errorKind: "" } },
+            {
+              label: "errorKind 非字符串",
+              input: { ...ok, errorKind: undefined },
+            },
+            {
+              label: "nextAttemptAt 是无效 Date",
+              input: { ...ok, nextAttemptAt: new Date("not a date") },
+            },
+            {
+              label: "nextAttemptAt 非日期",
+              input: { ...ok, nextAttemptAt: nextAttemptAt.getTime() },
+            },
+            { label: "at 是无效 Date", input: { ...ok, at: new Date("nope") } },
+            { label: "at 非日期", input: { ...ok, at: "2026-01-01" } },
+          ];
+          for (const { label, input } of cases) {
+            await expect(
+              repo.recordRefundDispatchAttempt(
+                input as unknown as Parameters<
+                  Repository["recordRefundDispatchAttempt"]
+                >[0],
+              ),
+              label,
+            ).rejects.toThrow(RefundDispatchAttemptInvalidError);
+          }
+          // 失败路径没有副作用：非法输入一条都没写进去
+          expect(await repo.getRefundDispatchAttempt(entryId)).toBeNull();
+          // 合法的那条只记一次：上面十次被拒的尝试没有累加
+          expect(
+            await repo.recordRefundDispatchAttempt(ok),
+          ).toEqual({ attempts: 1 });
+        });
       });
     });
 

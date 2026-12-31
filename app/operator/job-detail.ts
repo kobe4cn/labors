@@ -4,7 +4,11 @@
 // （Operator 详情 loader 用），不放进任何共享 loader 或命令，也不做
 // 模块级缓存（Web 多实例约定）。
 import type { DisputeRecord, Disputes } from "../core/dispute";
-import type { WarrantyClaimStore } from "../core/warranty-claim";
+import type {
+  WarrantyClaim,
+  WarrantyClaimStore,
+  WarrantyRepair,
+} from "../core/warranty-claim";
 import type {
   Assignment,
   AssignmentStatus,
@@ -166,15 +170,20 @@ function noShowOverturnedAtOf(
  * 用于 No-show 申诉裁定（#2735）与 Dispute 事件行（#3024）：每条带
  * noShowAt 或 disputedAt 的 Assignment 一次 get（#2821 的事件记录要列出
  * 每条的撤销），条数受重新放出次数与 Dispute 次数限制，与全表数据量
- * 无关（#1101）。warrantyClaims 用于返修申请事件行（#3024）：传了才按
- * 本 Job 的 Assignment 逐条 listByAssignment，不传不查（既有调用方不动）。
+ * 无关（#1101）。warrantyClaims 用于返修申请事件行（#3024）与另派返修单
+ * 事件行（#3671）：传了才按本 Job 的 Assignment 逐条 listByAssignment、
+ * 全部 claim id 摊平后只调一次 listRepairsByClaims（#3668 的批量端口，
+ * 不随 Claim 数逐个查），不传不查（既有调用方不动）。
  */
 export async function loadOperatorJobDetail(
   repo: OperatorJobDetailRepo,
   jobId: string,
   now: Date,
   disputes: Pick<Disputes, "get">,
-  warrantyClaims?: Pick<WarrantyClaimStore, "listByAssignment">,
+  warrantyClaims?: Pick<
+    WarrantyClaimStore,
+    "listByAssignment" | "listRepairsByClaims"
+  >,
 ): Promise<OperatorJobDetail | undefined> {
   const job = await repo.getJob(jobId);
   if (job === undefined) {
@@ -314,18 +323,23 @@ export async function loadOperatorJobDetail(
     }
   }
   // 返修申请（#3024）：每条本 Job 的 Assignment 一次 listByAssignment
-  //（一张单至多几条）；没传就不查，时间线按空表拼。
-  const claimsById =
-    warrantyClaims === undefined
-      ? undefined
-      : new Map(
-          await Promise.all(
-            jobAssignments.map(
-              async (a) =>
-                [a.id, await warrantyClaims.listByAssignment(a.id)] as const,
-            ),
-          ),
-        );
+  //（一张单至多几条）；另派返修单（#3671）：全部 claim id 摊平后只调
+  // 一次 listRepairsByClaims（#3668 的批量端口，含已取消 / 被替换的旧
+  // 单，空数组不查库）。没传 warrantyClaims 就都不查，时间线按空表拼。
+  let claimsById: ReadonlyMap<string, readonly WarrantyClaim[]> | undefined;
+  let repairs: readonly WarrantyRepair[] = [];
+  if (warrantyClaims !== undefined) {
+    const claims = await Promise.all(
+      jobAssignments.map(
+        async (a) =>
+          [a.id, await warrantyClaims.listByAssignment(a.id)] as const,
+      ),
+    );
+    claimsById = new Map(claims);
+    repairs = await warrantyClaims.listRepairsByClaims(
+      claims.flatMap(([, list]) => list.map((claim) => claim.id)),
+    );
+  }
   // 取消行的网关退款读数（#3327）：合并成 JobLedgerOutcomes、网关外退款
   // 号集合的口径照资金流水页（origin="external" 的事件是网关外退款的
   // 唯一信号）；取消行的状态由 jobEventTimeline 用同一函数
@@ -355,6 +369,7 @@ export async function loadOperatorJobDetail(
     disputeById,
     claimsById,
     refundOutcomes,
+    repairs,
   );
   const address = joinedAddress({
     street: job.addressStreet,

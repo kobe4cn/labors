@@ -358,7 +358,11 @@ function eventFromRow(row: NotificationRow): RowParse {
         ? { ok: true, event: { kind: row.kind, jobId, claimId, accepted } }
         : { ok: false, reason: "badParams" };
     }
-    case "warrantyRepairSubmitted": {
+    // 返修提交（#2850）与另派返修（WAR-046，#3663）同形：读回校验与
+    // 写入侧（pickNotificationEvent 的 requireString）对称，共用自己的
+    // case——id 缺了或不是字符串就没有可信的跳转目标，按坏行跳过。
+    case "warrantyRepairSubmitted":
+    case "warrantyRepairReassigned": {
       const { jobId, claimId } = row.params;
       const valid = typeof jobId === "string" && typeof claimId === "string";
       return valid

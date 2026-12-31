@@ -192,6 +192,88 @@ export function refundEntrySource(fromAccount: string): RefundEntrySource {
   );
 }
 
+/**
+ * 退款派发退避状态的输入不合法（#3634：id / 错误类别要非空串，时间要
+ * 是有效的 Date）。校验与 InMemory / PG 两个实现共用（写法同 audit-log
+ * 的 AuditEntryInvalidError）：不然内存放行、PG 撞库抛 5xx，合约就对
+ * 不上了。
+ */
+export class RefundDispatchAttemptInvalidError extends Error {
+  constructor(field: string, reason: string) {
+    super(`invalid refund dispatch attempt ${field}: ${reason}`);
+    this.name = "RefundDispatchAttemptInvalidError";
+  }
+}
+
+function isNonEmptyString(v: unknown): v is string {
+  return typeof v === "string" && v.length > 0;
+}
+
+/** 时间必须是有效的 Date：类型撒谎（运行期传了别的）或 new Date(垃圾)
+ * 的 Invalid Date 都拒，两个实现在写库之前一起挡。 */
+function isValidDate(v: unknown): v is Date {
+  return v instanceof Date && !Number.isNaN(v.getTime());
+}
+
+/**
+ * 写入前校验一条退避记录（#3634），不合法抛
+ * RefundDispatchAttemptInvalidError。在两个实现的写库之前调用：被拒时
+ * 不碰存储，不留任何状态。
+ */
+export function validateRefundDispatchAttemptInput(input: {
+  ledgerEntryId: string;
+  jobId: string;
+  nextAttemptAt: Date;
+  errorKind: string;
+  at: Date;
+}): void {
+  if (!isNonEmptyString(input.ledgerEntryId)) {
+    throw new RefundDispatchAttemptInvalidError(
+      "ledgerEntryId",
+      `must be a non-empty string, got ${JSON.stringify(input.ledgerEntryId)}`,
+    );
+  }
+  if (!isNonEmptyString(input.jobId)) {
+    throw new RefundDispatchAttemptInvalidError(
+      "jobId",
+      `must be a non-empty string, got ${JSON.stringify(input.jobId)}`,
+    );
+  }
+  if (!isNonEmptyString(input.errorKind)) {
+    throw new RefundDispatchAttemptInvalidError(
+      "errorKind",
+      `must be a non-empty string, got ${JSON.stringify(input.errorKind)}`,
+    );
+  }
+  if (!isValidDate(input.at)) {
+    throw new RefundDispatchAttemptInvalidError(
+      "at",
+      `must be a valid Date, got ${JSON.stringify(input.at)}`,
+    );
+  }
+  if (!isValidDate(input.nextAttemptAt)) {
+    throw new RefundDispatchAttemptInvalidError(
+      "nextAttemptAt",
+      `must be a valid Date, got ${JSON.stringify(input.nextAttemptAt)}`,
+    );
+  }
+}
+
+/**
+ * 校验 listPendingRefundEntries 的 now（#3634）：不传放行（行为与未加
+ * 退避前一致），传了必须是有效的 Date，否则抛
+ * RefundDispatchAttemptInvalidError——无效时间在内存里会悄悄不排除任何
+ * Job、在 PG 里撞库报错，两边必须同口径拒绝。
+ */
+export function validateRefundDispatchListNow(now: Date | undefined): void {
+  if (now !== undefined && !isValidDate(now)) {
+    throw new RefundDispatchAttemptInvalidError(
+      "now",
+      `must be a valid Date when provided, got ${JSON.stringify(now)}`,
+    );
+  }
+}
+
 /** 还没有任何网关记录的退款分录（listRegistrableRefundEntries）。 */
 export interface RegistrableRefundEntry {
   id: string;
@@ -316,10 +398,53 @@ export interface LedgerRepository {
    * 的话限量之后会每轮占住前 limit 个名额，后面的分录饿死。按账本写入
    * 顺序（seq 升序）取前 limit 条；limit 不是正整数时直接返回空数组、
    * 不查库。
+   *
+   * now（#3634）：传了就再排除「同一 Job 有分录 next_attempt_at > now」
+   * 的退款分录——同一 PaymentIntent 的其他分录一起暂停（退避中的分录
+   * 先退会算错已退金额），到期后重新出现。排除在查询阶段做（一条 SQL
+   * 带 NOT EXISTS），退避中的分录不占 limit 名额。不传 now 时不看退避
+   * 状态，行为与未加退避前完全一致——claimJobRefundedNotice 的「还有
+   * 待派发分录」判断不能排除退避中的分录，否则会把没处理完的 Job 当
+   * 已退满、提前发 jobRefunded 通知。now 传了但不是有效的 Date 抛
+   * RefundDispatchAttemptInvalidError，两个实现同口径。
    */
   listPendingRefundEntries(
     limit: number,
+    now?: Date,
   ): Promise<(LedgerEntry & { jobId: string })[]>;
+  /**
+   * 记一条退款分录的可重试派发失败（#3634，refund_dispatch_attempts）：
+   * 没有行就插入 attempts = 1，已有行把次数 +1，并覆盖下次重试时间、
+   * 错误类别与更新时刻，返回累加后的次数（调用方按它算下一次指数退避
+   * 间隔、判断是否超限转失败）。派发成功后由调用方 clear，不在这里
+   * 联动。ledgerEntryId / jobId / errorKind 非空串、at / nextAttemptAt
+   * 必须是有效的 Date，违反抛 RefundDispatchAttemptInvalidError；两个
+   * 实现共用同一份校验（validateRefundDispatchAttemptInput），校验在
+   * 写库之前，被拒时不留任何状态。
+   */
+  recordRefundDispatchAttempt(input: {
+    ledgerEntryId: string;
+    jobId: string;
+    nextAttemptAt: Date;
+    errorKind: string;
+    at: Date;
+  }): Promise<{ attempts: number }>;
+  /**
+   * 读一条退款分录当前的退避状态（#3634）：次数、下次重试时间、上次
+   * 错误类别。没记过（或已 clear）返回 null。
+   */
+  getRefundDispatchAttempt(
+    ledgerEntryId: string,
+  ): Promise<{
+    attempts: number;
+    nextAttemptAt: Date;
+    lastErrorKind: string;
+  } | null>;
+  /**
+   * 删一条退款分录的退避状态（#3634）：派发成功后调用，分录回到「无
+   * 退避」。行不存在时什么都不做、不抛错。
+   */
+  clearRefundDispatchAttempt(ledgerEntryId: string): Promise<void>;
   /**
    * 退满的 Job 发 jobRefunded 站内通知前的占位（#3298、#3432）：多调度
    * 进程并发、或同一 Job 的分录被限量切到多轮派发时，同一个 Job 也只发

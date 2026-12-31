@@ -1,9 +1,10 @@
 // 运营 Job 详情页「事件记录」（UAT R4 G2-b，#2821/#2824；R5-03 补验收与
 // 打回，#3023）的事件编排：把一张 Job 全部 Assignment 上的关键时刻
 //（Grab、Check-in、完工凭证、打回、验收、放弃、No-show、No-show 撤销，
-// #3024 起加 Dispute 与返修申请的关键动作）与 Job 级的重新放出、取消合成
+// #3024 起加 Dispute 与返修申请的关键动作，#3671 起加另派返修单的关键
+// 动作）与 Job 级的重新放出、取消合成
 // 一条按时间正序的时间线。纯函数、不读库：定位核对视图、撤销时刻、
-// Dispute 记录、返修申请与账本分录由调用方（job-detail.ts 的
+// Dispute 记录、返修申请、另派返修单与账本分录由调用方（job-detail.ts 的
 // loadOperatorJobDetail）先取好传入——定位视图只带距离档、不带坐标
 //（ADR 0017）；事件里也只放用户 id，名字由路由 loader 用 loadUserNames
 // 批量取后再下发。assignments 须是本 Job 的（调用方过滤）。
@@ -27,13 +28,14 @@ import {
 } from "../requester/cancel-settlement";
 import type { Cents } from "../core/money";
 import type { DisputeRecord } from "../core/dispute";
-import type { WarrantyClaim } from "../core/warranty-claim";
+import type { WarrantyClaim, WarrantyRepair } from "../core/warranty-claim";
 import type { LocationCheckView } from "./dispute-evidence";
 import { refundStatusFor, type JobLedgerOutcomes } from "./job-ledger";
 
 /**
- * Dispute 与 Warranty Claim（返修）事件的种类（#3024）：一行一个动作，
- * 直接取 DisputeRecord / WarrantyClaim 上的留痕字段。
+ * Dispute 与 Warranty Claim（返修）事件的种类（#3024，#3671 起含另派
+ * 返修单）：一行一个动作，直接取 DisputeRecord / WarrantyClaim /
+ * WarrantyRepair 上的留痕字段。
  */
 export type OperatorActorEventKind =
   | "disputeRaised"
@@ -45,6 +47,9 @@ export type OperatorActorEventKind =
   | "warrantyRaised"
   | "warrantyResponded"
   | "warrantyRepairSubmitted"
+  | "warrantyRepairAssigned"
+  | "warrantyReassignedRepairSubmitted"
+  | "warrantyRepairCancelled"
   | "warrantyClosed";
 
 /** 事件种类；同一时刻并列时按票面列出的顺序排（见 KIND_ORDER）。 */
@@ -199,9 +204,12 @@ const KIND_ORDER: Record<OperatorJobEventKind, number> = {
   warrantyRaised: 14,
   warrantyResponded: 15,
   warrantyRepairSubmitted: 16,
-  warrantyClosed: 17,
-  reopened: 18,
-  cancel: 19,
+  warrantyRepairAssigned: 17,
+  warrantyReassignedRepairSubmitted: 18,
+  warrantyRepairCancelled: 19,
+  warrantyClosed: 20,
+  reopened: 21,
+  cancel: 22,
 };
 
 /** 取消会写的账本分录 memo（精确匹配）：Grab 后取消与免责退出写前两种
@@ -516,6 +524,39 @@ function disputeEvents(
 }
 
 /**
+ * 一张另派返修单的事件行（#3671）：另派（assignedAt，相关人是另派的
+ * finance Operator）、另派 Worker 提交（submittedAt，相关人是返修单上
+ * 的 Worker——不是 Claim 存的原 Worker，#3645）与取消（endedAt，
+ * 相关人是取消的 finance Operator；超时结束的返修单没有 cancelledBy，
+ * 不出取消行）。completedAt 与 Claim 的 closedAt 同笔写入
+ *（completeRepair），关闭行已表达，不再出行。
+ */
+function warrantyRepairEvents(repair: WarrantyRepair): OperatorActorEvent[] {
+  const events: OperatorActorEvent[] = [
+    actorEvent(repair.assignedAt, "warrantyRepairAssigned", repair.assignedBy),
+  ];
+  if (repair.submittedAt !== undefined) {
+    events.push(
+      actorEvent(
+        repair.submittedAt,
+        "warrantyReassignedRepairSubmitted",
+        repair.workerId,
+      ),
+    );
+  }
+  if (
+    repair.status === "cancelled" &&
+    repair.cancelledBy !== undefined &&
+    repair.endedAt !== undefined
+  ) {
+    events.push(
+      actorEvent(repair.endedAt, "warrantyRepairCancelled", repair.cancelledBy),
+    );
+  }
+  return events;
+}
+
+/**
  * 一条返修申请的事件行（#3024，GLOSSARY「返修」）：按申请上的留痕逐行
  * 生成——提出（raisedAt，发单方；Organization 名下的 Job 是 orgId，
  * 路由按 Organization 名显示）、响应（respondedAt，接受或拒绝，Worker）、
@@ -529,7 +570,10 @@ function disputeEvents(
  * 超时时刻在 timedOutAt（超时规则写入、之后不再被覆盖）——多推一行
  * 超时关闭的系统行；旧数据没有 timedOutAt，只显示确认一行。
  */
-function warrantyEvents(claim: WarrantyClaim): OperatorActorEvent[] {
+function warrantyEvents(
+  claim: WarrantyClaim,
+  repairs: readonly WarrantyRepair[] = [],
+): OperatorActorEvent[] {
   const events: OperatorActorEvent[] = [
     actorEvent(claim.raisedAt, "warrantyRaised", claim.requesterId),
   ];
@@ -557,7 +601,8 @@ function warrantyEvents(claim: WarrantyClaim): OperatorActorEvent[] {
       ),
     );
   }
-  return events;
+  // 先另派、取消、再另派的 Claim（#3668 的多张返修单）逐张展开。
+  return [...events, ...repairs.flatMap(warrantyRepairEvents)];
 }
 
 export function jobEventTimeline(
@@ -572,8 +617,20 @@ export function jobEventTimeline(
   disputeById: ReadonlyMap<string, DisputeRecord> = new Map(),
   claimsById: ReadonlyMap<string, readonly WarrantyClaim[]> = new Map(),
   refundOutcomes?: CancelRefundOutcomes,
+  repairs: readonly WarrantyRepair[] = [],
 ): OperatorJobEvent[] {
   const events: OperatorJobEvent[] = [];
+  // 另派返修单（#3671）按 Claim 分组：一张 Claim 可以先另派、取消、
+  // 再另派，全部返修单的事件都展开。调用方一次批量取好传入（不查库）。
+  const repairsByClaim = new Map<string, WarrantyRepair[]>();
+  for (const repair of repairs) {
+    const list = repairsByClaim.get(repair.claimId);
+    if (list === undefined) {
+      repairsByClaim.set(repair.claimId, [repair]);
+    } else {
+      list.push(repair);
+    }
+  }
   for (const a of assignments) {
     const views = locationViews.get(a.id);
     // 自动 Grab 的成交时刻与 grabbedAt 同一笔转移写入，取它并标注；
@@ -708,7 +765,9 @@ export function jobEventTimeline(
       events.push(...disputeEvents(dispute, a.disputedAt));
     }
     for (const claim of claimsById.get(a.id) ?? []) {
-      events.push(...warrantyEvents(claim));
+      events.push(
+        ...warrantyEvents(claim, repairsByClaim.get(claim.id) ?? []),
+      );
     }
   }
   const jobReopenedAt = job.reopenedAt;

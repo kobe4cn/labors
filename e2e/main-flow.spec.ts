@@ -107,7 +107,7 @@ import {
   SLOW_QUERY,
 } from "./support/address-candidate";
 import { switchLang } from "./support/lang";
-import { login } from "./support/login";
+import { login, loginSoon } from "./support/login";
 import { submitNativeForm } from "./support/native-form";
 import { clickNav, waitForHydration } from "./support/navigation";
 import {
@@ -1380,6 +1380,29 @@ test.describe.serial("主链路", () => {
       "/api/nz/address/autocomplete",
       "/api/nz/address/metadata",
     ]);
+  });
+
+  // #3638：地址查询资源路由的跨站拒绝码与 /lang、/logout（#3637）一致：
+  // 带 requester-1 会话、外站 Origin / Origin: null 回空体 400，只带外站
+  // Referer、不带任何来源头仍空体 403；都不调上游（桩的请求记录不变）。
+  test("地址查询资源路由跨站 POST：外站 Origin / Origin: null 400，外站 Referer 与无来源头 403，不调上游（#3638）", async () => {
+    const page = requesterPage!;
+    const requestsBefore = await stubRequests();
+    const cases: Array<[string, Record<string, string>, 400 | 403]> = [
+      ["外站 Origin", { Origin: "https://evil.example" }, 400],
+      ["Origin: null", { Origin: "null" }, 400],
+      ["只带外站 Referer", { Referer: "https://evil.example/page" }, 403],
+      ["不带任何来源头", {}, 403],
+    ];
+    for (const [label, headers, expected] of cases) {
+      const response = await page.request.post("/requester/address-lookup", {
+        form: { intent: "suggest", q: "Queen St" },
+        headers,
+      });
+      expect(response.status(), `${label}：状态码`).toBe(expected);
+      expect(await response.text(), `${label}：空响应体`).toBe("");
+    }
+    expect(await stubRequests()).toEqual(requestsBefore);
   });
 
   test("发布页：生产构建没有支付网关，显示 Online payments are not available yet", async () => {
@@ -8742,6 +8765,92 @@ test.describe.serial("主链路", () => {
     }
 
     await expectPaymentMethodPageForbidden(workerPage!, jobsPath);
+  });
+
+  // #3624（票面 Browser check 的沉淀）：企业 Job 列表服务端分页，每页
+  // 50 条。专用 Organization + 专用 Member（手机号 …3624 整场唯一）：51 张
+  // 单挂在 org 名下、状态 cancelled、publishedAt 从 2020 年逐分钟递增——
+  // 排在运营 Job 列表的最后（publishedAt 倒序），不把别的用例的单挤出
+  // 运营列表第 1 页，也不进任何人的个人列表（requesterId 是 orgId）。
+  // 第 1 页是最新 50 张（最早那张不在），点「下一页」到 ?page=2 看到最早
+  // 那张；?page=99 越界压回最后一页。
+  test("Organization Job 列表：?page= 服务端分页，第 1 页 50 张，翻页看到最早那张（#3624）", async ({
+    browser,
+  }) => {
+    const member = await repo.createUser({
+      phone: "+64210003624",
+      role: "requester",
+    });
+    const organization = await seedE2eOrganization("E2E Org Pager Ltd");
+    await repo.addOrganizationMember({
+      orgId: organization.id,
+      userId: member.id,
+      role: "member",
+    });
+    const jobsPath = `/requester/organizations/${organization.id}/jobs`;
+    const base = Date.UTC(2020, 0, 1);
+    const jobs: { id: string }[] = [];
+    for (let i = 0; i < 51; i++) {
+      const publishedAt = new Date(base + i * 60 * 1000);
+      const saved = await rawRepo.saveJob({
+        requesterId: organization.id,
+        title: `E2E org pager job ${String(i + 1).padStart(3, "0")}`,
+        description: {
+          text: "Filler job for organization pagination.",
+          lang: "en",
+        },
+        price: 5000,
+        timeWindow: {
+          start: publishedAt,
+          end: new Date(publishedAt.getTime() + 2 * 60 * 60 * 1000),
+        },
+        status: "cancelled",
+        publishedAt,
+      });
+      jobs.push(saved);
+    }
+    const oldest = jobs[0]!;
+    const newest = jobs[50]!;
+
+    const context = await browser.newContext({
+      baseURL: process.env.E2E_BASE_URL,
+    });
+    const page = await context.newPage();
+    try {
+      await login(page, "+64210003624", jobsPath);
+      const pager = page.getByRole("navigation", { name: "Pagination" });
+
+      // 第 1 页：最新 50 张（最新那张在、最早那张不在），分页条显示
+      // 页码与总数。
+      await expect(page.locator("tbody tr")).toHaveCount(50);
+      await expect(pager.getByText("Page 1 of 2 · 51 total")).toBeVisible();
+      const newestLink = page.locator(
+        `tbody a[href="/requester/jobs/${newest.id}"]`,
+      );
+      await expect(newestLink).toHaveCount(1);
+      await expect(newestLink).toHaveText("E2E org pager job 051");
+      await expect(
+        page.locator(`a[href="/requester/jobs/${oldest.id}"]`),
+      ).toHaveCount(0);
+
+      // 下一页：URL 带 ?page=2，最早那张出现在表格里。
+      await pager.getByRole("link", { name: "Next" }).click();
+      await expect(page).toHaveURL(new RegExp(`${jobsPath}\\?page=2$`));
+      await expect(pager.getByText("Page 2 of 2 · 51 total")).toBeVisible();
+      await expect(page.locator("tbody tr")).toHaveCount(1);
+      await expect(
+        page.locator(`tbody a[href="/requester/jobs/${oldest.id}"]`),
+      ).toHaveCount(1);
+
+      // 越界 ?page=99 压回最后一页：显示的还是最早那张。
+      await page.goto(`${jobsPath}?page=99`);
+      await expect(pager.getByText("Page 2 of 2 · 51 total")).toBeVisible();
+      await expect(
+        page.locator(`tbody a[href="/requester/jobs/${oldest.id}"]`),
+      ).toHaveCount(1);
+    } finally {
+      await context.close();
+    }
   });
 
   // #2013（票面 Browser check）：Worker 打开 Operator「Worker」列表得 403
@@ -22595,6 +22704,50 @@ test.describe.serial("主链路", () => {
           .getByRole("region", { name: "Public Liability Insurance" })
           .getByText("Rejected"),
       ).toBeVisible();
+
+      // #3678（#3648 拆 4）：插进通知的理由不改原文句末标点。Operator 在
+      // 页面上用自带 "." 的英文理由驳回一条 Gas Fitter 申请，worker-1 切到
+      // zh-CN 看通知：理由原样保留 "."，后面不补「。」，也不把 "." 换成
+      // 「。」；上一条中文理由末尾没有标点，照旧补模板的「。」。e2e 的翻
+      // 译上游一律 503，没有译文、插原文。看完切回 en，不影响后面的用例。
+      const gasReason = "Gas fitting licence has expired.";
+      const gas = await submitE2eCredential(
+        "worker-1",
+        "gasfitter",
+        `E2E-GF-${suffix}`,
+      );
+      created.push(gas.id);
+      await operator.reload();
+      await expect(
+        operator.getByRole("heading", { level: 2, name: "Licensed Gasfitter" }),
+      ).toBeVisible();
+      await operator.getByLabel("Reason for rejection").fill(gasReason);
+      const rejectGas = operator.waitForResponse(
+        (response) =>
+          response.request().method() === "POST" &&
+          new URL(response.url()).pathname.startsWith("/operator/credentials"),
+      );
+      await operator.getByRole("button", { name: "Reject" }).click();
+      expect((await rejectGas).status()).toBe(202);
+      await expect(operator.getByText("No pending applications.")).toBeVisible();
+
+      await worker.goto("/worker/notifications");
+      await switchLang(worker, "zh-CN", "/worker/notifications");
+      try {
+        const zhItems = worker.locator("ul li");
+        await expect(zhItems.nth(0).getByRole("button")).toContainText(
+          `你的 Credential 已被驳回，理由：${gasReason}请更新后重新提交。`,
+        );
+        await expect(zhItems.nth(1).getByRole("button")).toContainText(
+          "你的 Credential 已被驳回，理由：照片模糊，请重拍证件页。请更新后重新提交。",
+        );
+        await expect(worker.getByText(/expired\.。|expired。/)).toHaveCount(0);
+      } finally {
+        await switchLang(worker, "en", "/worker/notifications");
+      }
+      await expect(worker.locator("ul li").nth(0).getByRole("button")).toContainText(
+        `Your Credential was rejected: ${gasReason} Please update it and resubmit.`,
+      );
     } finally {
       await pool.query(
         `delete from notifications where user_id = 'worker-1' and kind = 'credentialReviewed'`,
@@ -22753,7 +22906,7 @@ test.describe.serial("主链路", () => {
 
   // #2459（资料页城区选择 1/4）：Worker 专用的城区名单资源路由
   // /worker/suburbs（只收 POST，城市不进 URL）。在浏览器里带各角色的会话
-  // 直接 fetch：未登录 401、Requester / general Operator 403、跨站来源 403；
+  // 直接 fetch：未登录 401、Requester / general Operator 403、跨站来源 400；
   // worker-1 按城市拿到 LINZ 城区名（Auckland 含 Manukau City Centre、不含
   // Takanini 的 Conifer Grove），大小写与首尾空格不影响，非法城市空列表，
   // 只回名称、Cache-Control: private, no-store。再在资料页伪造提交不存在
@@ -22787,7 +22940,7 @@ test.describe.serial("主链路", () => {
     );
   }
 
-  test("城区名单接口：未登录 401、Requester 与 Operator 403、跨站 403，Worker 按城市拿 LINZ 城区名；资料页伪造 Manukau + Auckland 仍 notFound（#2459）", async ({
+  test("城区名单接口：未登录 401、Requester 与 Operator 403、跨站 Origin 400 / Referer 与无来源头 403，Worker 按城市拿 LINZ 城区名；资料页伪造 Manukau + Auckland 仍 notFound（#2459）", async ({
     browser,
   }) => {
     const anonymous = await browser.newContext({
@@ -22826,13 +22979,23 @@ test.describe.serial("主链路", () => {
       await login(page, WORKER_PHONE, "/worker/me");
     }
 
-    // 跨站：带 worker-1 会话 cookie、但 Origin 是别的站点 → 403 无 body。
-    const crossSite = await page.request.post(SUBURBS_PATH, {
-      form: { city: "Auckland" },
-      headers: { Origin: "https://evil.example" },
-    });
-    expect(crossSite.status()).toBe(403);
-    expect(await crossSite.text()).not.toContain("Manukau");
+    // 跨站（#3638）：带 worker-1 会话 cookie，外站 Origin / Origin: null →
+    // 空体 400，与 /lang、/logout（#3637）一致；只带外站 Referer、不带任何
+    // 来源头仍空体 403。名单不外泄（空体已覆盖）。
+    const crossSiteCases: Array<[string, Record<string, string>, 400 | 403]> = [
+      ["外站 Origin", { Origin: "https://evil.example" }, 400],
+      ["Origin: null", { Origin: "null" }, 400],
+      ["只带外站 Referer", { Referer: "https://evil.example/page" }, 403],
+      ["不带任何来源头", {}, 403],
+    ];
+    for (const [label, headers, expected] of crossSiteCases) {
+      const crossSite = await page.request.post(SUBURBS_PATH, {
+        form: { city: "Auckland" },
+        headers,
+      });
+      expect(crossSite.status(), `${label}：状态码`).toBe(expected);
+      expect(await crossSite.text(), `${label}：空响应体`).toBe("");
+    }
 
     const results = await postSuburbs(page, [
       "Auckland",
@@ -24352,6 +24515,150 @@ test.describe.serial("主链路", () => {
         `delete from content_translations where source_hash = $1 and target_lang = 'en'`,
         [sourceHash],
       );
+      await context.close();
+    }
+  });
+
+  // 标题单独识别语言（#3677，#3648 拆 2，票面 Browser check）：英文标题、
+  // 中文描述的单，Worker 抢单详情的标题按标题自己的语言（en）翻译，不再
+  // 沿用描述的 zh-CN。上游是回 503 的桩（#1359），译文预置进
+  // content_translations：以 en 为源、目标 zh-CN 的一条是正确译文；另预置
+  // 「误把标题当 zh-CN、翻成 en」才会命中的一条作反证——en Worker 看到它
+  // 就说明还在沿用描述语言。en Worker：h2 是英文原标题、没有「Machine
+  // translated」；切 zh-CN：h2 是中文译文并带「机器翻译」。结束删缓存、
+  // 切回英文；新发的单放这里，不进前面用例的列表与统计断言。
+  test("Worker 抢单详情：英文标题、中文描述的单按标题语言翻译，en Worker 不挂机翻标记（#3677）", async ({
+    browser,
+  }) => {
+    const title = "E2E Fix the garden gate latch";
+    const text = "后院木门的门闩松了，需要重新固定并调整门铰链。";
+    const zhTitle = "[E2E] 修理花园门闩";
+    const wrongEn = "[E2E] title treated as Chinese";
+    const job = await publishE2eJob(
+      "requester-1",
+      title,
+      "general-repair",
+      undefined,
+      { text, lang: "zh-CN" },
+    );
+    const enSourceHash = sourceHashOf({ text: title, lang: "en" });
+    const zhSourceHash = sourceHashOf({ text: title, lang: "zh-CN" });
+    const upsert = `insert into content_translations (source_hash, target_lang, translated, created_at)
+       values ($1, $2, $3, now())
+       on conflict (source_hash, target_lang) do update set translated = excluded.translated`;
+    await pool.query(upsert, [enSourceHash, "zh-CN", zhTitle]);
+    await pool.query(upsert, [zhSourceHash, "en", wrongEn]);
+    const context = await browser.newContext({
+      baseURL: process.env.E2E_BASE_URL,
+    });
+    try {
+      const worker = await context.newPage();
+      await login(worker, WORKER2_PHONE, `/worker/jobs/${job.id}`);
+      await switchLang(worker, "en", `/worker/jobs/${job.id}`);
+
+      // en Worker：英文原标题，无机翻标记，反证译文不出现。
+      const h2 = worker.getByRole("heading", { level: 2 });
+      await expect(h2).toHaveCount(1);
+      await expect(h2).toContainText(title);
+      await expect(worker.getByText(text)).toBeVisible();
+      await expect(worker.getByText("Machine translated")).toHaveCount(0);
+      await expect(worker.getByText("Show original")).toHaveCount(0);
+      await expect(worker.getByText(wrongEn)).toHaveCount(0);
+
+      // zh-CN Worker：标题是以 en 为源的中文译文，标题旁带「机器翻译」。
+      await switchLang(worker, "zh-CN", `/worker/jobs/${job.id}`);
+      await expect(h2).toContainText(zhTitle);
+      await expect(h2.getByText("机器翻译", { exact: true })).toBeVisible();
+      await expect(worker.getByText("机器翻译")).toHaveCount(1);
+    } finally {
+      await pool.query(
+        `delete from content_translations
+         where (source_hash = $1 and target_lang = 'zh-CN')
+            or (source_hash = $2 and target_lang = 'en')`,
+        [enSourceHash, zhSourceHash],
+      );
+      const page = context.pages()[0];
+      if (page !== undefined) await switchLang(page, "en", "/worker");
+      await context.close();
+    }
+  });
+
+  // 标题单独识别语言（#3679，#3648 拆 3）：Requester 端同口径——英文标题、
+  // 中文描述的单，发单方工单列表与 Job 详情的标题按标题自己的语言（en）
+  // 翻译。上游是回 503 的桩（#1359），译文预置进 content_translations
+  //（写法同上面 #3677 的 Worker 用例）：以 en 为源、目标 zh-CN 的一条是
+  // 正确译文；「误把标题当 zh-CN、翻成 en」才会命中的一条作反证。en
+  // Requester：列表链接与详情 h1 都是英文原标题、没有「Machine
+  // translated」；切 zh-CN：列表链接与 h1 是中文译文，h1 带「机器翻译」。
+  // 结束删缓存、切回英文；新发的单放这里，不进前面用例的列表与统计断言。
+  test("Requester 列表与详情：英文标题、中文描述的单按标题语言翻译，en Requester 不挂机翻标记（#3679）", async ({
+    browser,
+  }) => {
+    const title = "E2E Replace the laundry tap washer";
+    const text = "洗衣房的水龙头一直滴水，需要更换垫圈。";
+    const zhTitle = "[E2E] 更换洗衣房水龙头垫圈";
+    const wrongEn = "[E2E] requester title treated as Chinese";
+    const job = await publishE2eJob(
+      "requester-1",
+      title,
+      "general-repair",
+      undefined,
+      { text, lang: "zh-CN" },
+    );
+    const enSourceHash = sourceHashOf({ text: title, lang: "en" });
+    const zhSourceHash = sourceHashOf({ text: title, lang: "zh-CN" });
+    const upsert = `insert into content_translations (source_hash, target_lang, translated, created_at)
+       values ($1, $2, $3, now())
+       on conflict (source_hash, target_lang) do update set translated = excluded.translated`;
+    await pool.query(upsert, [enSourceHash, "zh-CN", zhTitle]);
+    await pool.query(upsert, [zhSourceHash, "en", wrongEn]);
+    const context = await browser.newContext({
+      baseURL: process.env.E2E_BASE_URL,
+    });
+    try {
+      const page = await context.newPage();
+      await login(page, REQUESTER_PHONE, "/requester/jobs");
+      await switchLang(page, "en", "/requester/jobs");
+
+      // en 列表：PC 表格里的标题链接是英文原文，反证译文不出现。
+      const enLink = page
+        .getByRole("table")
+        .getByRole("link", { name: title, exact: true });
+      await expect(enLink).toHaveAttribute("href", `/requester/jobs/${job.id}`);
+      await expect(page.getByText(wrongEn)).toHaveCount(0);
+
+      // en 详情：h1 是英文原标题，没有机翻标记（描述上游 503，也没有）。
+      await page.goto(`/requester/jobs/${job.id}`);
+      const h1 = page.getByRole("heading", { level: 1 });
+      await expect(h1).toContainText(title);
+      await expect(page.getByText(text)).toBeVisible();
+      await expect(page.getByText("Machine translated")).toHaveCount(0);
+      await expect(page.getByText(wrongEn)).toHaveCount(0);
+
+      // zh-CN 详情：h1 是以 en 为源的中文译文，标题旁带「机器翻译」。
+      await switchLang(page, "zh-CN", `/requester/jobs/${job.id}`);
+      await expect(h1).toContainText(zhTitle);
+      await expect(h1.getByText("机器翻译", { exact: true })).toBeVisible();
+      await expect(page.getByText("机器翻译")).toHaveCount(1);
+
+      // zh-CN 列表：标题链接是同一条中文译文，不再显示英文原文。
+      await page.goto("/requester/jobs");
+      const zhLink = page
+        .getByRole("table")
+        .getByRole("link", { name: zhTitle, exact: true });
+      await expect(zhLink).toHaveAttribute("href", `/requester/jobs/${job.id}`);
+      await expect(
+        page.getByRole("table").getByRole("link", { name: title, exact: true }),
+      ).toHaveCount(0);
+    } finally {
+      await pool.query(
+        `delete from content_translations
+         where (source_hash = $1 and target_lang = 'zh-CN')
+            or (source_hash = $2 and target_lang = 'en')`,
+        [enSourceHash, zhSourceHash],
+      );
+      const page = context.pages()[0];
+      if (page !== undefined) await switchLang(page, "en", "/requester/jobs");
       await context.close();
     }
   });
@@ -26140,6 +26447,21 @@ test.describe.serial("主链路", () => {
           response.request().method() === "POST" &&
           new URL(response.request().url()).pathname === `${path}.data`,
       );
+    // 双击防重（#3643）：记下此后发往该路由的全部 POST 请求（不等响应），
+    // 断言恰好几次用。
+    const collectPosts = (path: string) => {
+      const posts: Request[] = [];
+      page.on("request", (request) => {
+        const { pathname } = new URL(request.url());
+        if (
+          request.method() === "POST" &&
+          (pathname === path || pathname === `${path}.data`)
+        ) {
+          posts.push(request);
+        }
+      });
+      return posts;
+    };
     const lineOf = async (lineId: string) =>
       (await repo.listPayoutLines()).find((line) => line.id === lineId);
     const resultsOn = async (lineId: string) =>
@@ -26397,16 +26719,25 @@ test.describe.serial("主链路", () => {
     await runButton.click();
     await expect(dialog.getByText("Workers to pay: 1")).toBeVisible();
     await expect(dialog.getByText("Actual payout: NZ$120.00")).toBeVisible();
+    // #3643（POUT-011）：确认按钮双击只发一次 POST、照常建批，不出现
+    // 「打款金额已变化」类 409 提示。fetcher.submit 的 POST 在下一拍才发出，
+    // 先 poll 等它出现，页面落定后再锁死恰好一次（防重缺失时是 2）。
+    const runPosts = collectPosts("/operator/payouts");
     const payoutPost = recordPost("/operator/payouts");
     await dialog
       .getByRole("button", { name: "Confirm payout NZ$120.00" })
-      .click();
-    await payoutPost;
+      .dblclick();
+    expect((await payoutPost).status()).toBe(200);
+    await expect.poll(() => runPosts.length).toBe(1);
     await expect(dialog).toBeHidden();
+    await expect(
+      page.getByRole("alert").filter({ hasText: "The payout amount has changed" }),
+    ).toHaveCount(0);
     const created = (await repo.listPayouts()).filter(
       (payout) => !payoutsBefore.some((before) => before.id === payout.id),
     );
     expect(created).toHaveLength(1);
+    expect(runPosts).toHaveLength(1);
     // #3315：库里已有第一批（worker-1 的行），第二批执行后补写的 payout.run
     // 只按本批次的行去重——恰好一条、主体是本批唯一的 Worker，不混入
     // 前一批的 worker-1。
@@ -26491,13 +26822,59 @@ test.describe.serial("主链路", () => {
       "Pending transfer",
     );
 
-    await failedRow.getByLabel("Failure reason").fill("Account closed");
+    // #3643（POUT-022）：原因框填 501 字——不被截断，计数 501/500、出现
+    // 超长提示、「转账失败」按钮禁用，硬点也不发请求；行仍是待转账。截
+    // 1440×900 整页图（主链路视口 1280，截完恢复）。
+    const failureReason = failedRow.getByLabel("Failure reason");
+    const failButton = failedRow.getByRole("button", {
+      name: "Transfer failed",
+      exact: true,
+    });
+    const overlongHint =
+      "The failure reason is over the 500-character limit. Shorten it to record the result.";
+    await failureReason.fill("");
+    await expect(
+      failedRow.getByText("0/500 characters", { exact: true }),
+    ).toBeVisible();
+    await failureReason.fill("a".repeat(501));
+    await expect(failureReason).toHaveValue("a".repeat(501));
+    await expect(
+      failedRow.getByText("501/500 characters", { exact: true }),
+    ).toBeVisible();
+    await expect(failedRow.getByText(overlongHint)).toBeVisible();
+    await expect(failButton).toBeDisabled();
+    const recordPosts = collectPosts(failedBatchPath);
+    await failButton.click({ force: true });
+    const viewportBefore = page.viewportSize()!;
+    await page.setViewportSize({ width: 1440, height: 900 });
+    await fullPageScreenshot(
+      page,
+      "test-results/payout-3643-reason-501-hint-1440-en.png",
+    );
+    await page.setViewportSize(viewportBefore);
+    expect(recordPosts).toHaveLength(0);
+    await expect(failedRow.getByRole("cell").nth(7)).toHaveText(
+      "Pending transfer",
+    );
+    expect(await resultsOn(failedLineId)).toEqual([]);
+
+    // #3643（POUT-011）：改成正常原因后双击「转账失败」——只发一次 POST，
+    // 不出现「该行已有结果」（409 alreadyRecorded）提示。
+    await failureReason.fill("Account closed");
+    await expect(failedRow.getByText(overlongHint)).toHaveCount(0);
+    await expect(failButton).toBeEnabled();
     const failedPost = recordPost(failedBatchPath);
-    await failedRow
-      .getByRole("button", { name: "Transfer failed", exact: true })
-      .click();
+    await failButton.dblclick();
     expect((await failedPost).status()).toBe(200);
     await expect(failedRow.getByRole("cell").nth(7)).toHaveText("Failed");
+    await expect(
+      page
+        .getByRole("alert")
+        .filter({ hasText: "This line already has a transfer result" }),
+    ).toHaveCount(0);
+    // Form 提交的 POST 在下一拍才发出：先 poll 等它出现，登记结果落定后
+    // 再锁死恰好一次（防重缺失时是 2）。
+    await expect.poll(() => recordPosts.length).toBe(1);
     const failedRecord = failedRow.getByRole("cell").nth(8);
     await expect(failedRecord.locator("dt")).toHaveText([
       "Operator",
@@ -26510,6 +26887,7 @@ test.describe.serial("主链路", () => {
       "Account closed",
     ]);
     await expect(failedRow.locator("form")).toHaveCount(0);
+    expect(recordPosts).toHaveLength(1);
     expect(await lineOf(failedLineId)).toMatchObject({ status: "failed" });
     expect(await resultsOn(failedLineId)).toMatchObject([
       { outcome: "failed", reason: "Account closed", operatorId: "operator-1" },
@@ -27294,6 +27672,155 @@ test.describe.serial("主链路", () => {
     await expect(badge).not.toHaveClass(/\bbg-muted\b/);
   });
 
+  // #3651（票面 Browser check 的沉淀，#3641 拆 1）：Requester My jobs 列表
+  // 的行徽章与详情页同口径——#1295 财务确认结案的单显示「Resolved」
+  //（zh-CN「已结案」）、neutral 灰；#1609 只提交未确认的单仍是
+  //「In dispute」。复用 #2163 的两张单（不另造资金裁决，理由同上）。从
+  // 导航「My jobs」进列表，按 href 定位桌面表格里那一行（Desktop Chrome
+  // 下手机卡片隐藏），先断言行唯一，再断言行里徽章；最后从列表点进结案单
+  // 详情，标题旁徽章同为 Resolved。单跑（-g 过滤）时本用例不适用。
+  test("Requester My jobs 列表：Dispute 结案的行徽章显示 Resolved / 已结案，未经财务确认的仍是 In dispute，与详情页一致（#3651）", async () => {
+    expect(financeConfirmedJobId).not.toBe("");
+    expect(selfSubmittedRulingJobId).not.toBe("");
+    const page = requesterPage!;
+    await page.goto("/requester/jobs/new");
+    if (page.url().includes("/login")) {
+      await login(page, REQUESTER_PHONE, "/requester/jobs/new");
+    }
+    await page
+      .getByRole("navigation", { name: "Requester main navigation" })
+      .getByRole("link", { name: "My jobs" })
+      .click();
+    await expect(page).toHaveURL(/\/requester\/jobs$/);
+    const rowOf = (id: string) =>
+      page
+        .getByRole("main")
+        .getByRole("row")
+        .filter({ has: page.locator(`a[href="/requester/jobs/${id}"]`) });
+    const rowBadge = (id: string) => rowOf(id).locator("span.rounded-full");
+    const expectRowBadge = async (id: string, label: string) => {
+      await expect(rowOf(id)).toHaveCount(1);
+      await expect(rowBadge(id)).toHaveCount(1);
+      await expect(rowBadge(id)).toHaveText(label);
+    };
+
+    await expectRowBadge(financeConfirmedJobId, "Resolved");
+    await expect(rowBadge(financeConfirmedJobId)).toHaveClass(/\bbg-muted\b/);
+    await expectRowBadge(selfSubmittedRulingJobId, "In dispute");
+    await expect(rowBadge(selfSubmittedRulingJobId)).not.toHaveClass(
+      /\bbg-muted\b/,
+    );
+
+    await switchLang(page, "zh-CN", "/requester/jobs");
+    try {
+      await expectRowBadge(financeConfirmedJobId, "已结案");
+      await expectRowBadge(selfSubmittedRulingJobId, "Dispute 中");
+    } finally {
+      await switchLang(page, "en", "/requester/jobs");
+    }
+
+    await expectRowBadge(financeConfirmedJobId, "Resolved");
+    await rowOf(financeConfirmedJobId)
+      .locator(`a[href="/requester/jobs/${financeConfirmedJobId}"]`)
+      .click();
+    await expect(page).toHaveURL(
+      new RegExp(`/requester/jobs/${financeConfirmedJobId}$`),
+    );
+    const detailBadge = page
+      .getByRole("heading", { level: 1 })
+      .locator("span.rounded-full");
+    await expect(detailBadge).toHaveCount(1);
+    await expect(detailBadge).toHaveText("Resolved");
+  });
+
+  // #3652（票面 Browser check 的沉淀，#3641 拆 2）：企业 Org jobs 列表的行
+  // 徽章与详情页同口径——Dispute 已结案的行「Resolved」（zh-CN「已结案」），
+  // 未结案的行「In dispute」（zh-CN「Dispute 中」）。不另造资金裁决（理由
+  // 同 #2163）：新建一个 Organization（requester-1 管理员），把 #2163 的
+  // 两张单临时挂到它名下（requester_id 改成 orgId），用例结束在 finally
+  // 里改回 requester-1，不影响后面的用例。入口走导航：「Organization」→
+  // 该组织行的「Jobs」。单跑（-g 过滤）时本用例不适用。
+  test("Org jobs 列表：Dispute 结案的行徽章显示 Resolved / 已结案，未结案的仍是 In dispute / Dispute 中，与详情页一致（#3652）", async () => {
+    expect(financeConfirmedJobId).not.toBe("");
+    expect(selfSubmittedRulingJobId).not.toBe("");
+    const page = requesterPage!;
+    const organization = await seedE2eOrganization("E2E Dispute Badge Org Ltd");
+    const jobIds = [financeConfirmedJobId, selfSubmittedRulingJobId];
+    const moved = await pool.query(
+      `update jobs set requester_id = $1 where id = any($2) and requester_id = 'requester-1'`,
+      [organization.id, jobIds],
+    );
+    expect(moved.rowCount).toBe(2);
+    try {
+      await page.goto("/requester/jobs/new");
+      if (page.url().includes("/login")) {
+        await login(page, REQUESTER_PHONE, "/requester/jobs/new");
+      }
+      await page
+        .getByRole("navigation", { name: "Requester main navigation" })
+        .getByRole("link", { name: "Organization" })
+        .click();
+      await expect(page).toHaveURL(/\/requester\/organizations$/);
+      const orgRow = page
+        .locator("[data-organization-row]")
+        .filter({ hasText: "E2E Dispute Badge Org Ltd" });
+      await expect(orgRow).toHaveCount(1);
+      await orgRow.getByRole("link", { name: "Jobs" }).click();
+      const jobsPath = `/requester/organizations/${organization.id}/jobs`;
+      await expect(page).toHaveURL(new RegExp(`${jobsPath}$`));
+
+      // 桌面表格行（手机卡片在 Desktop Chrome 下隐藏）：按 href 定位，先
+      // 断言行唯一，再断言行里徽章恰好一个与文案。
+      const rowOf = (id: string) =>
+        page
+          .getByRole("main")
+          .getByRole("row")
+          .filter({ has: page.locator(`a[href="/requester/jobs/${id}"]`) });
+      const rowBadge = (id: string) => rowOf(id).locator("span.rounded-full");
+      const expectRowBadge = async (id: string, label: string) => {
+        await expect(rowOf(id)).toHaveCount(1);
+        await expect(rowBadge(id)).toHaveCount(1);
+        await expect(rowBadge(id)).toHaveText(label);
+      };
+
+      await expectRowBadge(financeConfirmedJobId, "Resolved");
+      await expect(rowBadge(financeConfirmedJobId)).toHaveClass(
+        /\bbg-muted\b/,
+      );
+      await expectRowBadge(selfSubmittedRulingJobId, "In dispute");
+      await expect(rowBadge(selfSubmittedRulingJobId)).not.toHaveClass(
+        /\bbg-muted\b/,
+      );
+
+      await switchLang(page, "zh-CN", jobsPath);
+      try {
+        await expectRowBadge(financeConfirmedJobId, "已结案");
+        await expectRowBadge(selfSubmittedRulingJobId, "Dispute 中");
+      } finally {
+        await switchLang(page, "en", jobsPath);
+      }
+
+      // 与详情页一致：从列表点进结案单，标题旁徽章同为 Resolved。
+      await expectRowBadge(financeConfirmedJobId, "Resolved");
+      await rowOf(financeConfirmedJobId)
+        .locator(`a[href="/requester/jobs/${financeConfirmedJobId}"]`)
+        .click();
+      await expect(page).toHaveURL(
+        new RegExp(`/requester/jobs/${financeConfirmedJobId}$`),
+      );
+      const detailBadge = page
+        .getByRole("heading", { level: 1 })
+        .locator("span.rounded-full");
+      await expect(detailBadge).toHaveCount(1);
+      await expect(detailBadge).toHaveText("Resolved");
+    } finally {
+      await pool.query(
+        `update jobs set requester_id = 'requester-1' where id = any($1) and requester_id = $2`,
+        [jobIds, organization.id],
+      );
+    }
+  });
+
   // #2150（票面 Browser check 的沉淀）：Worker Assignment 详情页时间线——
   // 资金裁决经财务确认结案后，最后一个节点是「Resolved」（zh-CN「已结案」，
   // 与 #2163 徽章共用 common.status.disputeResolved），done、带结案时刻，
@@ -27407,6 +27934,105 @@ test.describe.serial("主链路", () => {
       const badge = page
         .getByRole("heading", { level: 1 })
         .locator("span.rounded-full");
+      await expect(badge).toHaveCount(1);
+      await expect(badge).toHaveText("In dispute");
+      await expect(badge).not.toHaveClass(/\bbg-muted\b/);
+    } finally {
+      await ongoing.context.close();
+    }
+  });
+
+  // #3653（票面 Browser check 的沉淀，#3641 拆 3）：Worker My assignments
+  // 列表与详情页同口径——财务确认结案的单（#1295）归已完成分组、行徽章
+  // Resolved（zh-CN「已结案」、neutral 灰）；只提交未确认的（#1609）仍在
+  // 进行中分组、徽章 In dispute。复用 #2163 的两张单（不另造资金裁决，
+  // 理由同 #3651）。列表是卡片不是表格：按分组小节（h2 标题）+ 卡片链接
+  // href 定位，先断言卡片唯一，再断言行里徽章。放 #2150 之后：两个账号
+  // 都在上面登录过，这里用 loginSoon 兜 60 秒发码限频的重试。单跑（-g
+  // 过滤）时本用例不适用。
+  test("Worker My assignments 列表：Dispute 结案的单归已完成分组、行徽章 Resolved / 已结案，未确认的仍在进行中显示 In dispute（#3653）", async ({
+    browser,
+  }) => {
+    expect(financeConfirmedJobId).not.toBe("");
+    expect(selfSubmittedRulingJobId).not.toBe("");
+    const assignmentOf = async (id: string) => {
+      const rows = await pool.query<{ id: string }>(
+        `select id from assignments where job_id = $1`,
+        [id],
+      );
+      expect(rows.rows).toHaveLength(1);
+      return rows.rows[0].id;
+    };
+    const resolvedAssignmentId = await assignmentOf(financeConfirmedJobId);
+    const ongoingAssignmentId = await assignmentOf(selfSubmittedRulingJobId);
+
+    const openAs = async (phone: string) => {
+      const context = await browser.newContext({
+        baseURL: process.env.E2E_BASE_URL,
+      });
+      const page = await context.newPage();
+      await loginSoon(page, phone, "/worker/assignments");
+      return { context, page };
+    };
+    // 分组小节按 h2 标题定位（en 固定 In progress / Completed；小节始终
+    // 渲染，没有记录时空状态兜底）。Worker 外壳没有 <main> 地标（只有
+    // Requester / Operator 外壳有），不能用 getByRole("main") 限定。
+    const sectionOf = (page: Page, heading: string) =>
+      page.locator("section").filter({
+        has: page.getByRole("heading", {
+          level: 2,
+          name: heading,
+          exact: true,
+        }),
+      });
+    const cardOf = (section: Locator, assignmentId: string) =>
+      section.locator(`a[href="/worker/assignments/${assignmentId}"]`);
+
+    // 结案单：卡片只在已完成分组，徽章恰好一个、Resolved、neutral 灰。
+    const resolved = await openAs("+64210000094");
+    try {
+      const page = resolved.page;
+      const resolvedCard = cardOf(
+        sectionOf(page, "Completed"),
+        resolvedAssignmentId,
+      );
+      await expect(resolvedCard).toHaveCount(1);
+      await expect(
+        cardOf(sectionOf(page, "In progress"), resolvedAssignmentId),
+      ).toHaveCount(0);
+      const badge = resolvedCard.locator("span.rounded-full");
+      await expect(badge).toHaveCount(1);
+      await expect(badge).toHaveText("Resolved");
+      await expect(badge).toHaveClass(/\bbg-muted\b/);
+
+      // 中文：同一行徽章为「已结案」（分组小节标题变「已完成」）。
+      await switchLang(page, "zh-CN", "/worker/assignments");
+      try {
+        const zhCard = cardOf(sectionOf(page, "已完成"), resolvedAssignmentId);
+        await expect(zhCard).toHaveCount(1);
+        const zhBadge = zhCard.locator("span.rounded-full");
+        await expect(zhBadge).toHaveCount(1);
+        await expect(zhBadge).toHaveText("已结案");
+      } finally {
+        await switchLang(page, "en", "/worker/assignments");
+      }
+    } finally {
+      await resolved.context.close();
+    }
+
+    // 未确认单：卡片只在进行中分组，徽章 In dispute。
+    const ongoing = await openAs("+64210000165");
+    try {
+      const page = ongoing.page;
+      const ongoingCard = cardOf(
+        sectionOf(page, "In progress"),
+        ongoingAssignmentId,
+      );
+      await expect(ongoingCard).toHaveCount(1);
+      await expect(
+        cardOf(sectionOf(page, "Completed"), ongoingAssignmentId),
+      ).toHaveCount(0);
+      const badge = ongoingCard.locator("span.rounded-full");
       await expect(badge).toHaveCount(1);
       await expect(badge).toHaveText("In dispute");
       await expect(badge).not.toHaveClass(/\bbg-muted\b/);
@@ -35389,12 +36015,12 @@ test.describe.serial("主链路", () => {
       await expect(ownRows).toHaveCount(2);
       await expect(ownRows.nth(0)).toContainText("e2e-3178 B");
       await expect(ownRows.nth(1)).toContainText("e2e-3178 A");
-      // 「Scope」列表头与单元格各包 whitespace-nowrap、只占一行。
+      // 「Scope」列表头包 whitespace-nowrap；单元格走 DataTable 截断层（truncate 含 nowrap），都只占一行（#3669）。
       const scopeHeader = main.locator("th").nth(5);
       await expect(scopeHeader).toHaveText("Scope");
       await expect(scopeHeader.locator("span.whitespace-nowrap")).toHaveCount(1);
       await expect(
-        ownRows.nth(0).getByRole("cell").nth(5).locator("span.whitespace-nowrap"),
+        ownRows.nth(0).getByRole("cell").nth(5).locator("span.truncate"),
       ).toHaveText("Platform");
 
       // 点第一条的操作人名字：带上 actor=，只剩该操作人，出现一个标签。

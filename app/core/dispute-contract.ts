@@ -1655,6 +1655,78 @@ export function disputeStoreContract(
       );
     });
 
+    describe("resolvedAssignmentIds（#3651：列表页 Dispute 结案徽章的批量窄读）", () => {
+      /** 种一条已结案的 rejection：提交资金裁决后由财务确认写 resolvedAt。 */
+      async function seedResolvedRejection(assignmentId: string) {
+        await store.create(newRecord(assignmentId));
+        await store.submitVerdict(assignmentId, {
+          verdictKind: "refundRequester",
+          submittedBy: "operator-1",
+          submittedAt: SUBMITTED_AT,
+        });
+        await store.confirmWithEntries(
+          assignmentId,
+          confirmFor(SUBMITTED_AT),
+          settlementEntries(newRecord(assignmentId)),
+        );
+      }
+
+      it("只返回 kind = rejection 且 resolvedAt 已设的 id：已裁定的 noShow 申诉（resolvedAt 也有值）与未结案的 rejection 都不返回", async () => {
+        await seedResolvedRejection("assignment-1");
+        // 未结案：记录还在等裁决（或已提交没确认），resolvedAt 空
+        await store.create(newRecord("assignment-2"));
+        // noShow 申诉裁定也写 resolvedAt（#2559 一步写完），但 kind =
+        // noShow：同一 Assignment 没有资金类结案，不能进结果
+        await store.openNoShowAppeal(noShowAppealRecord("assignment-3"));
+        await store.resolveNoShowAppeal(
+          "assignment-3",
+          noShowResolution("noShowOverturned", "operator-1", NO_SHOW_RESOLVED_AT),
+        );
+
+        expect(
+          await store.resolvedAssignmentIds([
+            "assignment-1",
+            "assignment-2",
+            "assignment-3",
+            "assignment-missing",
+          ]),
+        ).toEqual(new Set(["assignment-1"]));
+      });
+
+      it("同一 Job 旧 Assignment 的 noShow 申诉已结案不影响新 Assignment 的判定（#3651 Watch out：按 assignmentId 查，不按 job_id）", async () => {
+        // 旧 Assignment（withdrawn + noShowAt）的申诉误判成立，resolvedAt
+        // 有值；当前 disputed 的 assignment-2 没有记录
+        await store.openNoShowAppeal(noShowAppealRecord("assignment-3"));
+        await store.resolveNoShowAppeal(
+          "assignment-3",
+          noShowResolution("noShowOverturned", "operator-1", NO_SHOW_RESOLVED_AT),
+        );
+
+        expect(
+          await store.resolvedAssignmentIds(["assignment-2", "assignment-3"]),
+        ).toEqual(new Set<string>());
+      });
+
+      it("空数组与形状不合法的 id 返回空集合，不碰存储", async () => {
+        await seedResolvedRejection("assignment-1");
+
+        expect(await store.resolvedAssignmentIds([])).toEqual(
+          new Set<string>(),
+        );
+        expect(
+          await store.resolvedAssignmentIds([
+            "a\0b",
+            "../x",
+            "x".repeat(500),
+          ]),
+        ).toEqual(new Set<string>());
+        // 对照：合法形状的同一个 id 能查到，证明上面的空结果不是没种数据
+        expect(await store.resolvedAssignmentIds(["assignment-1"])).toEqual(
+          new Set(["assignment-1"]),
+        );
+      });
+    });
+
     describe("listFinanceConfirmedRefundsBetween（#3620：Bonus 候选当月财务确认全退的窄读）", () => {
       // 2026-11 的 NZ 本地半开区间（NZDT = UTC+13）：11 月 1 日 00:00 与
       // 12 月 1 日 00:00 NZDT。口径与 bonus-candidates.ts 条件 4 的

@@ -73,6 +73,15 @@ export default {
   "operator.jobDetail.events.event.warrantyRaised": "Warranty claim raised",
   "operator.jobDetail.events.event.warrantyResponded": "Warranty claim responded",
   "operator.jobDetail.events.event.warrantyRepairSubmitted": "Repair submitted",
+  // Reassigned repair events (#3671): one row per recorded action on the
+  // WarrantyRepair — assigned by the finance operator, submitted by the
+  // reassigned Worker (not the claim's original Worker), cancelled by
+  // finance. Timeout-ended repairs have no cancellation row.
+  "operator.jobDetail.events.event.warrantyRepairAssigned": "Repair reassigned",
+  "operator.jobDetail.events.event.warrantyReassignedRepairSubmitted":
+    "Reassigned repair submitted",
+  "operator.jobDetail.events.event.warrantyRepairCancelled":
+    "Reassigned repair cancelled",
   "operator.jobDetail.events.event.warrantyClosed": "Warranty claim closed",
   // Person for system rows without an actor (rework-expiry auto-disputes,
   // warranty claims closed by the timeout rule — including claims later

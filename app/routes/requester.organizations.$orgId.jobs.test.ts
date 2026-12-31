@@ -18,6 +18,9 @@ import { createRoutesStub } from "react-router";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
 import type { JobStatus, OperatorPermission } from "../core/ports";
+import { t } from "../i18n";
+import { requesterStatusKey } from "../requester/status-label";
+import { countingProxy } from "../test/counting-proxy";
 import { allMaliciousStrings } from "../test/malicious-inputs";
 import {
   catchThrown,
@@ -27,6 +30,7 @@ import {
   workerRouteRepositoryModule,
   workerRouteState,
 } from "../test/worker-routes";
+import type { CommonBadgeStatus } from "../ui/status-badge";
 import type { Route } from "./+types/requester.organizations.$orgId.jobs";
 
 import { commitLogin } from "../auth/session.server";
@@ -46,13 +50,14 @@ async function loadRoute() {
 function loaderArgs(
   orgId: string,
   headers: Record<string, string> = {},
-  options: { dataRequest?: boolean } = {},
+  options: { dataRequest?: boolean; search?: string } = {},
 ): Route.LoaderArgs {
   const suffix = options.dataRequest ? ".data" : "";
+  const search = options.search === undefined ? "" : `?${options.search}`;
   const encoded = encodeURIComponent(orgId);
   return {
     request: new Request(
-      `http://x/requester/organizations/${encoded}/jobs${suffix}`,
+      `http://x/requester/organizations/${encoded}/jobs${suffix}${search}`,
       { headers },
     ),
     params: { orgId },
@@ -137,9 +142,31 @@ async function savePersonalJob(
   });
 }
 
+/**
+ * 本组织名下的 count 张 Job（#3624）：publishedAt 从 2027-01-01T00:00 起
+ * 逐分钟错开（返回值按发布时间升序，ids[0] 最早），避免同秒排序歧义让
+ * 页内顺序断言不稳。
+ */
+async function saveTimedOrgJobs(orgId: string, count: number): Promise<string[]> {
+  const ids: string[] = [];
+  for (const minute of Array.from({ length: count }, (_, i) => i)) {
+    const saved = await saveOrgJob(
+      orgId,
+      `Org job ${String(minute).padStart(3, "0")}`,
+      new Date(Date.UTC(2027, 0, 1, 0, minute, 0)),
+    );
+    ids.push(saved.id);
+  }
+  return ids;
+}
+
 type LoaderData = Awaited<ReturnType<typeof route.loader>>;
 
-function renderPage(orgId: string, hydration: LoaderData): string {
+function renderPage(
+  orgId: string,
+  hydration: LoaderData,
+  search = "",
+): string {
   const Stub = createRoutesStub([
     {
       id: "page",
@@ -147,10 +174,11 @@ function renderPage(orgId: string, hydration: LoaderData): string {
       Component: route.default as ComponentType,
     },
   ]);
+  const query = search === "" ? "" : `?${search}`;
   return renderToStaticMarkup(
     createElement(Stub, {
       initialEntries: [
-        `/requester/organizations/${encodeURIComponent(orgId)}/jobs`,
+        `/requester/organizations/${encodeURIComponent(orgId)}/jobs${query}`,
       ],
       hydrationData: { loaderData: { page: hydration } },
     }),
@@ -504,8 +532,16 @@ describe("/requester/organizations/:orgId/jobs：列表内容", () => {
   });
 });
 
-describe("/requester/organizations/:orgId/jobs：查库次数固定", () => {
-  it("1 张与 5 张本组织单（另加别的组织的单）时，成员关系与三份列表都只查一次", async () => {
+describe("/requester/organizations/:orgId/jobs：查库次数固定（#3624）", () => {
+  /** 把仓库换上计数代理：门面单例捕获了原仓库，清掉让 loader 重建。 */
+  function countRepoCalls() {
+    const counted = countingProxy(workerRouteState.repo!);
+    workerRouteState.repo = counted.proxy;
+    workerRouteState.organizations = undefined;
+    return counted;
+  }
+
+  it("51 张与 120 张本组织单（另加别的 Requester 的单）：整份 repo 调用一致，listRequesterJobsPage 每次请求 1 次、listJobs 0 次", async () => {
     const { loader, commitLogin } = await loadRoute();
     const org = await seedOrgActors();
     const repo = workerRouteState.repo!;
@@ -519,65 +555,205 @@ describe("/requester/organizations/:orgId/jobs：查库次数固定", () => {
     );
     const cookie = await commitLogin(new Request("http://x/"), "requester-1");
 
-    for (const [round, total] of [
-      [1, 1],
-      [2, 5],
-    ] as const) {
-      // 本组织补到 total 张；另加一张别的组织的单，让全平台 Job 数也变化。
-      while (
-        (await loader(loaderArgs(org.id, { Cookie: cookie }))).rows.length <
-        total
-      ) {
-        await saveOrgJob(
-          org.id,
-          `Site cleanup ${round}`,
-          new Date(`2027-01-0${round + 1}T00:00:00Z`),
-        );
-      }
-      await saveOrgJob(
-        otherOrg.id,
-        `Other org job ${round}`,
-        new Date(`2027-02-0${round}T00:00:00Z`),
-      );
+    await saveTimedOrgJobs(org.id, 51);
+    // 别的 Requester（组织与个人）的单也在全表里，全平台 Job 数与本组织
+    // 名下单数一起涨。
+    await saveOrgJob(
+      otherOrg.id,
+      "Other org job 1",
+      new Date("2027-03-01T00:00:00Z"),
+    );
+    await savePersonalJob(
+      "requester-member",
+      "Member personal job 1",
+      new Date("2027-03-02T00:00:00Z"),
+    );
 
-      const spies = [
-        "getOrganizationMember",
-        "listJobs",
-        "listAssignmentsForJobs",
-        "listLedgerEntriesForJobs",
-      ].map((name) =>
-        vi.spyOn(repo as unknown as Record<string, () => unknown>, name),
-      );
-      // #3573：账本改按本页 Job 批量读，不再整表读。
-      const wholeLedgerSpy = vi.spyOn(
-        repo as unknown as Record<string, () => unknown>,
-        "listLedgerEntries",
-      );
-      try {
-        const data = await loader(loaderArgs(org.id, { Cookie: cookie }));
-        expect(data.rows).toHaveLength(total);
-        for (const spy of spies) {
-          expect(spy).toHaveBeenCalledTimes(1);
-        }
-        expect(wholeLedgerSpy).not.toHaveBeenCalled();
-        const ledgerArgs = spies[3]!.mock.calls[0] as unknown as [string[]];
-        expect([...ledgerArgs[0]].sort()).toEqual(
-          data.rows.map((row) => row.id).sort(),
-        );
-        // #3539：Assignment 只按本组织的 Job 一次查回，jobIds 与列表行
-        // 是同一批单（顺序各自来自查询，按集合比对），别的组织的单不进
-        // jobIds。
-        const forJobsArgs = spies[2]!.mock.calls[0] as unknown as [string[]];
-        expect([...forJobsArgs[0]].sort()).toEqual(
-          data.rows.map((row) => row.id).sort(),
-        );
-      } finally {
-        for (const spy of spies) {
-          spy.mockRestore();
-        }
-        wholeLedgerSpy.mockRestore();
-      }
-    }
+    const counted = countRepoCalls();
+    const run = async () => {
+      counted.reset();
+      return loader(loaderArgs(org.id, { Cookie: cookie }));
+    };
+
+    const first = await run();
+    expect(first.rows).toHaveLength(50);
+    expect(first.total).toBe(51);
+    const few = { ...counted.calls };
+    // #3616 拆 2：Job 按 Requester 分页取——整表 listJobs 不再调；
+    // 成员关系 1 次，本页 Job、Assignment、账本各 1 次（#3539 / #3573）。
+    expect(few.listJobs).toBeUndefined();
+    expect(few.listRequesterJobsPage).toBe(1);
+    expect(few.listAssignments).toBeUndefined();
+    expect(few.listAssignmentsForJobs).toBe(1);
+    expect(few.listLedgerEntries).toBeUndefined();
+    expect(few.listLedgerEntriesForJobs).toBe(1);
+
+    // 本组织补到 120 张，全平台 Job 数也涨：查库次数不随数据量增长。
+    await saveTimedOrgJobs(org.id, 69);
+    await saveOrgJob(
+      otherOrg.id,
+      "Other org job 2",
+      new Date("2027-03-03T00:00:00Z"),
+    );
+    await savePersonalJob(
+      "requester-member",
+      "Member personal job 2",
+      new Date("2027-03-04T00:00:00Z"),
+    );
+
+    const second = await run();
+    expect(second.rows).toHaveLength(50);
+    expect(second.total).toBe(120);
+    const many = { ...counted.calls };
+    expect(many).toEqual(few);
+  });
+
+  it("越界页（?page=99 > 总页数）压回最后一页重取：listRequesterJobsPage 恰好 2 次、listJobs 0 次", async () => {
+    const { loader, commitLogin } = await loadRoute();
+    const org = await seedOrgActors();
+    await saveTimedOrgJobs(org.id, 51);
+    const cookie = await commitLogin(new Request("http://x/"), "requester-1");
+    const counted = countRepoCalls();
+
+    const data = await loader(
+      loaderArgs(org.id, { Cookie: cookie }, { search: "page=99" }),
+    );
+
+    expect(data.page).toBe(2);
+    expect(data.total).toBe(51);
+    expect(data.rows).toHaveLength(1);
+    expect(counted.calls.listRequesterJobsPage).toBe(2);
+    expect(counted.calls.listJobs).toBeUndefined();
+  });
+});
+
+describe("/requester/organizations/:orgId/jobs：服务端分页（#3624）", () => {
+  it("51 张单：第 1 页只有最新 50 张（不含最早那张），?page=2 只有最早那张", async () => {
+    const { loader, commitLogin } = await loadRoute();
+    const org = await seedOrgActors();
+    const ids = await saveTimedOrgJobs(org.id, 51);
+    const cookie = await commitLogin(new Request("http://x/"), "requester-1");
+
+    const first = await loader(loaderArgs(org.id, { Cookie: cookie }));
+    expect(first.page).toBe(1);
+    expect(first.pageSize).toBe(50);
+    expect(first.total).toBe(51);
+    expect(first.rows).toHaveLength(50);
+    // publishedAt 倒序：最新一张在最前，最早那张不在第 1 页。
+    expect(first.rows[0]!.id).toBe(ids[50]);
+    expect(first.rows.map((row) => row.id)).not.toContain(ids[0]);
+    expect(first.rows.at(-1)!.id).toBe(ids[1]);
+
+    const second = await loader(
+      loaderArgs(org.id, { Cookie: cookie }, { search: "page=2" }),
+    );
+    expect(second.page).toBe(2);
+    expect(second.total).toBe(51);
+    expect(second.rows.map((row) => row.id)).toEqual([ids[0]]);
+  });
+
+  it.each([
+    { raw: "0", label: "0", expectedPage: 1 },
+    { raw: "-1", label: "负数", expectedPage: 1 },
+    { raw: "abc", label: "非数字", expectedPage: 1 },
+    { raw: "99", label: "超出总页数", expectedPage: 2 },
+  ])("非法 / 越界 ?page=$label 压回第 $expectedPage 页", async ({
+    raw,
+    expectedPage,
+  }) => {
+    const { loader, commitLogin } = await loadRoute();
+    const org = await seedOrgActors();
+    const ids = await saveTimedOrgJobs(org.id, 51);
+    const cookie = await commitLogin(new Request("http://x/"), "requester-1");
+
+    const data = await loader(
+      loaderArgs(org.id, { Cookie: cookie }, { search: `page=${raw}` }),
+    );
+
+    expect(data.page).toBe(expectedPage);
+    expect(data.total).toBe(51);
+    const expectedIds =
+      expectedPage === 1
+        ? // 第 1 页：最新 50 张（ids[50] 到 ids[1]，不含最早的 ids[0]）。
+          ids.slice(1).reverse()
+        : [ids[0]];
+    expect(data.rows.map((row) => row.id)).toEqual(expectedIds);
+  });
+
+  it("已隐藏的支付失败单不出现、也不计入 total（#1413）：51 张可见 + 1 张隐藏，分页与 51 张一致", async () => {
+    const { loader, commitLogin } = await loadRoute();
+    const org = await seedOrgActors();
+    const ids = await saveTimedOrgJobs(org.id, 51);
+    const repo = workerRouteState.repo!;
+    // 隐藏的支付失败单发布得最晚：不排除的话会占掉第 1 页最前一位、
+    // 把最早那张挤到第 2 页。
+    const hidden = await repo.saveJobAwaitingPayment(
+      {
+        requesterId: org.id,
+        title: "Hidden failed job",
+        description: { text: "Hidden failed", lang: "en" },
+        price: 45_000,
+        timeWindow: {
+          start: new Date("2027-01-09T20:00:00Z"),
+          end: new Date("2027-01-09T22:00:00Z"),
+        },
+        status: "open",
+        publishedAt: new Date(Date.UTC(2027, 0, 1, 2, 0, 0)),
+      },
+      { price: 45_000, fee: 2_250 },
+    );
+    await repo.setJobPaymentIntent(hidden.id, "pi_hidden_3624");
+    await repo.settleJobPayment(hidden.id, "failed", []);
+    await repo.hideFailedJob(hidden.id, new Date("2027-01-06T00:00:00Z"));
+    const cookie = await commitLogin(new Request("http://x/"), "requester-1");
+
+    const first = await loader(loaderArgs(org.id, { Cookie: cookie }));
+    expect(first.total).toBe(51);
+    expect(first.rows).toHaveLength(50);
+    expect(first.rows.map((row) => row.id)).not.toContain(hidden.id);
+
+    const second = await loader(
+      loaderArgs(org.id, { Cookie: cookie }, { search: "page=2" }),
+    );
+    expect(second.total).toBe(51);
+    expect(second.rows.map((row) => row.id)).toEqual([ids[0]]);
+    // 隐藏单确实在库里（被查询口径排除了），不是造数失败导致的空过。
+    expect(await repo.getJob(hidden.id)).toBeDefined();
+  });
+
+  it("分页条：多页时显示页码与总数；翻页链接从当前 query 复制、只改 page（page=1 不写进 URL）", () => {
+    const row: LoaderData["rows"][number] = {
+      id: "job-3624",
+      title: "Site cleanup",
+      status: "open",
+      isDelivery: false,
+      timeWindow: "1 Feb 2027, 08:00 – 10:00",
+      jobPriceCents: 45_000,
+      serviceFeeCents: 9_000,
+    };
+    // 第 1 页（无其余参数）：下一页链接是 ?page=2。
+    const first = renderPage(
+      "org-3624",
+      { lang: "en", rows: [row], page: 1, total: 51, pageSize: 50 },
+    );
+    expect(first).toContain("Page 1 of 2 · 51 total");
+    expect(first).toContain(
+      'href="/requester/organizations/org-3624/jobs?page=2"',
+    );
+
+    // 第 2 页 + 其余 query 参数（为日后加筛选准备）：上一页保留它们、
+    // page 从 URL 里去掉；已是最后一页，下一页只是占位、没有链接。
+    const second = renderPage(
+      "org-3624",
+      { lang: "zh-CN", rows: [row], page: 2, total: 51, pageSize: 50 },
+      "foo=bar",
+    );
+    expect(second).toContain("第 2 / 2 页 · 共 51 条");
+    expect(second).toContain(
+      'href="/requester/organizations/org-3624/jobs?foo=bar"',
+    );
+    expect(second).not.toContain("page=1");
+    expect(second).not.toContain("page=3");
   });
 });
 
@@ -608,14 +784,14 @@ describe("/requester/organizations/:orgId/jobs：手机卡片列表与桌面表�
   }
 
   it("两种布局都渲染：表格包在 hidden md:block 里，卡片列表是 md:hidden", () => {
-    const html = renderPage("org-3033", { lang: "en", rows: CARD_ROWS });
+    const html = renderPage("org-3033", { lang: "en", rows: CARD_ROWS, page: 1, total: 1, pageSize: 50 });
     expect(html).toContain('<div class="hidden md:block">');
     expect(html).toContain("<table");
     expect(html).toContain('<ul class="flex flex-col gap-3 md:hidden">');
   });
 
   it("卡片含原表格全部列：标题链到详情、状态徽章、时间窗口、Job 价格与 Service Fee 分开", () => {
-    const html = renderPage("org-3033", { lang: "en", rows: CARD_ROWS });
+    const html = renderPage("org-3033", { lang: "en", rows: CARD_ROWS, page: 1, total: 1, pageSize: 50 });
     const list = cardList(html);
     // 标题：链到详情页。
     expect(list).toContain('href="/requester/jobs/job-3033-org"');
@@ -632,7 +808,7 @@ describe("/requester/organizations/:orgId/jobs：手机卡片列表与桌面表�
   });
 
   it("卡片标题独占整行：标题段落里只有标题链接，状态徽章另起一行（浏览器验收：标题不与徽章挤在一行）", () => {
-    const html = renderPage("org-3033", { lang: "en", rows: CARD_ROWS });
+    const html = renderPage("org-3033", { lang: "en", rows: CARD_ROWS, page: 1, total: 1, pageSize: 50 });
     const list = cardList(html);
     // 标题包在自己的段落里，段落里只有这一个链接（徽章不在同一行容器）。
     const titleLine =
@@ -648,7 +824,7 @@ describe("/requester/organizations/:orgId/jobs：手机卡片列表与桌面表�
   });
 
   it("zh-CN：卡片状态与金额标签和表格同源", () => {
-    const html = renderPage("org-3033", { lang: "zh-CN", rows: CARD_ROWS });
+    const html = renderPage("org-3033", { lang: "zh-CN", rows: CARD_ROWS, page: 1, total: 1, pageSize: 50 });
     const list = cardList(html);
     expect(list).toContain("Site cleanup");
     // zh-CN 下 open 的 Requester 视角文案与金额标签，和表格同一批键。
@@ -658,5 +834,239 @@ describe("/requester/organizations/:orgId/jobs：手机卡片列表与桌面表�
     // zh-CN 金额串（formatNzd 按语言格式化，前缀 NZ$）。
     expect(list).toContain("450");
     expect(list).toContain("90");
+  });
+});
+
+describe("/requester/organizations/:orgId/jobs loader：Dispute 结案徽章（#3652，#3641 拆 2）", () => {
+  /**
+   * 本组织名下一张 disputed 单 + Dispute 记录；resolved = true 时资金
+   * 裁决提交后经财务确认结案（resolvedAt 已设）。造数直接走 store 层
+   * （写法同 requester.jobs.test.ts 的 seedDisputedJob）：列表徽章只看
+   * 记录，不走命令层的权限判断。Organization 单的 requesterId 是
+   * orgId（ADR 0007）。
+   */
+  async function seedOrgDisputedJob(
+    orgId: string,
+    title: string,
+    resolved: boolean,
+  ) {
+    const repo = workerRouteState.repo!;
+    // 先调一次 getServerDisputes 建出懒加载单例，disputeStore 才有值。
+    // 动态 import：顶部的 vi.mock 工厂要等 worker-routes 的绑定初始化
+    // 后才能调用，静态导入会在初始化前触发工厂（ReferenceError）。
+    const { getServerDisputes } = await import("../core/marketplace.server");
+    getServerDisputes();
+    const store = workerRouteState.disputeStore!;
+    const job = await repo.saveJob({
+      requesterId: orgId,
+      title,
+      description: { text: "Disputed work", lang: "en" },
+      price: 12000,
+      timeWindow: {
+        start: new Date("2027-01-08T20:00:00Z"),
+        end: new Date("2027-01-08T22:00:00Z"),
+      },
+      status: "open",
+      publishedAt: new Date("2027-01-01T00:00:00Z"),
+    });
+    const claimed = await repo.claimJob(
+      job.id,
+      "worker-2",
+      new Date("2027-01-09T00:00:00Z"),
+    );
+    if (claimed === undefined) {
+      throw new Error("claimJob 意外返回 undefined");
+    }
+    const disputed = await repo.transitionAssignment(
+      {
+        ...claimed,
+        status: "disputed",
+        disputedAt: new Date("2027-01-09T01:00:00Z"),
+      },
+      // claimJob 刚建出的行：grabbed、没有 rejections / variations、没争议过
+      { status: "grabbed", rejections: 0, variations: 0, variationPending: false, disputed: false },
+    );
+    if (disputed === undefined) {
+      throw new Error("transitionAssignment(disputed) 意外返回 undefined");
+    }
+    await store.create({ assignmentId: claimed.id, jobId: job.id, photoRefs: [] });
+    if (resolved) {
+      const submittedAt = new Date("2026-12-20T08:00:00.000Z");
+      await store.submitVerdict(claimed.id, {
+        verdictKind: "refundRequester",
+        submittedBy: "operator-1",
+        submittedAt,
+      });
+      const confirmedAt = new Date("2026-12-20T09:00:00.000Z");
+      await store.confirmWithEntries(
+        claimed.id,
+        {
+          confirmedBy: "operator-finance",
+          confirmedAt,
+          resolvedAt: confirmedAt,
+          expectedSubmittedAt: submittedAt,
+        },
+        [],
+      );
+    }
+    return { job, assignmentId: claimed.id };
+  }
+
+  it("已结案 disputed 行徽章为 Resolved / 已结案，未结案的仍 In dispute / Dispute 中，与详情页同一口径", async () => {
+    const { loader, commitLogin } = await loadRoute();
+    const org = await seedOrgActors();
+    const resolved = await seedOrgDisputedJob(org.id, "Org resolved job", true);
+    const unresolved = await seedOrgDisputedJob(
+      org.id,
+      "Org unresolved job",
+      false,
+    );
+    const cookie = await commitLogin(new Request("http://x/"), "requester-1");
+
+    const data = await loader(loaderArgs(org.id, { Cookie: cookie }));
+
+    // 先断言行存在且唯一，再按元素断言状态（#1101）。
+    const resolvedRows = data.rows.filter((row) => row.id === resolved.job.id);
+    const unresolvedRows = data.rows.filter(
+      (row) => row.id === unresolved.job.id,
+    );
+    expect(resolvedRows).toHaveLength(1);
+    expect(unresolvedRows).toHaveLength(1);
+    expect(resolvedRows[0]!.status).toBe("disputeResolved");
+    expect(unresolvedRows[0]!.status).toBe("disputed");
+    // 徽章文案按元素断言（组件渲染 t(lang, requesterStatusKey(status,
+    // isDelivery))）：结案行 Resolved、未结案行 In dispute，与详情页
+    // common.status.* 同一份文案。
+    expect(
+      t(
+        "en",
+        requesterStatusKey(
+          resolvedRows[0]!.status as CommonBadgeStatus,
+          resolvedRows[0]!.isDelivery,
+        ),
+      ),
+    ).toBe("Resolved");
+    expect(
+      t(
+        "en",
+        requesterStatusKey(
+          unresolvedRows[0]!.status as CommonBadgeStatus,
+          unresolvedRows[0]!.isDelivery,
+        ),
+      ),
+    ).toBe("In dispute");
+    // 中文：结案行「已结案」、未结案行「Dispute 中」（本票不改未结案文案）。
+    expect(
+      t(
+        "zh-CN",
+        requesterStatusKey(
+          resolvedRows[0]!.status as CommonBadgeStatus,
+          resolvedRows[0]!.isDelivery,
+        ),
+      ),
+    ).toBe("已结案");
+    expect(
+      t(
+        "zh-CN",
+        requesterStatusKey(
+          unresolvedRows[0]!.status as CommonBadgeStatus,
+          unresolvedRows[0]!.isDelivery,
+        ),
+      ),
+    ).toBe("Dispute 中");
+  });
+
+  it("resolvedAssignmentIds 每次请求恰好调 1 次、只传本组织 disputed 行的当前 Assignment id，不随全表 Assignment / Dispute 数增长（#3652）", async () => {
+    const { loader, commitLogin } = await loadRoute();
+    const org = await seedOrgActors();
+    const resolved = await seedOrgDisputedJob(org.id, "Org resolved job", true);
+    const unresolved = await seedOrgDisputedJob(
+      org.id,
+      "Org unresolved job",
+      false,
+    );
+    const store = workerRouteState.disputeStore!;
+    const spy = vi.spyOn(store, "resolvedAssignmentIds");
+    const cookie = await commitLogin(new Request("http://x/"), "requester-1");
+
+    const runLoader = async () => {
+      spy.mockClear();
+      return await loader(loaderArgs(org.id, { Cookie: cookie }));
+    };
+
+    const withFew = await runLoader();
+    expect(spy).toHaveBeenCalledTimes(1);
+    expect([...spy.mock.calls[0]![0]].sort()).toEqual(
+      [resolved.assignmentId, unresolved.assignmentId].sort(),
+    );
+    expect(withFew.rows).toHaveLength(2);
+
+    // 100 张别人的 disputed 单（各自带一条未结案的记录，requesterId 是
+    // 个人用户、不属于本组织）：都不在本组织的行里，调用次数与传入 id
+    // 都不变（#1101）。
+    const repo = workerRouteState.repo!;
+    for (const slot of Array.from({ length: 100 }, (_, i) => i + 1)) {
+      const job = await repo.saveJob({
+        requesterId: "requester-outsider",
+        title: `Someone else's job ${slot}`,
+        description: { text: "Not yours", lang: "en" },
+        price: 9000,
+        timeWindow: {
+          start: new Date("2027-01-08T20:00:00Z"),
+          end: new Date("2027-01-08T22:00:00Z"),
+        },
+        status: "open",
+        publishedAt: new Date("2027-01-02T00:00:00Z"),
+      });
+      const claimed = await repo.claimJob(
+        job.id,
+        "worker-2",
+        new Date("2027-01-09T00:00:00Z"),
+      );
+      if (claimed === undefined) {
+        throw new Error(`claimJob(第 ${slot} 张) 意外返回 undefined`);
+      }
+      await repo.transitionAssignment(
+        {
+          ...claimed,
+          status: "disputed",
+          disputedAt: new Date("2027-01-09T01:00:00Z"),
+        },
+        { status: "grabbed", rejections: 0, variations: 0, variationPending: false, disputed: false },
+      );
+      await store.create({ assignmentId: claimed.id, jobId: job.id, photoRefs: [] });
+    }
+
+    const withMany = await runLoader();
+    expect(spy).toHaveBeenCalledTimes(1);
+    expect([...spy.mock.calls[0]![0]].sort()).toEqual(
+      [resolved.assignmentId, unresolved.assignmentId].sort(),
+    );
+    expect(withMany.rows).toHaveLength(2);
+  });
+
+  it("非成员 Requester：页面与 .data 请求都 403，不调 resolvedAssignmentIds（#3652）", async () => {
+    const { loader, commitLogin } = await loadRoute();
+    const org = await seedOrgActors();
+    // 造一行 disputed：若有人把查 Dispute 挪到门禁之前，spy 就会被意外
+    // 调用——没有这行时 ids 为空，挡不住顺序错误。
+    await seedOrgDisputedJob(org.id, "Org disputed job", false);
+    const spy = vi.spyOn(
+      workerRouteState.disputeStore!,
+      "resolvedAssignmentIds",
+    );
+    const cookie = await commitLogin(
+      new Request("http://x/"),
+      "requester-outsider",
+    );
+
+    for (const dataRequest of [false, true]) {
+      spy.mockClear();
+      const caught = await catchThrown(() =>
+        loader(loaderArgs(org.id, { Cookie: cookie }, { dataRequest })),
+      );
+      expect((caught as { init?: ResponseInit }).init?.status).toBe(403);
+      expect(spy).not.toHaveBeenCalled();
+    }
   });
 });

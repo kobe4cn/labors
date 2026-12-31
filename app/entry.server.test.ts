@@ -110,7 +110,7 @@ describe("handleError", () => {
 // 抛回给框架重渲染——hydration 数据在 handleRequest 之前就已按 errors 当时
 // 的内容编码定稿，只改 data 救不了客户端（SSR 渲染出中文页，hydration 按补
 // 写前的数据整页翻回英文）；抛回后框架重建 hydration 数据，两端一致。
-describe("langForFrameworkError：框架 405 补 lang 后抛回重渲染（#3304）", () => {
+describe("langForFrameworkError：框架 405 / 403 补 lang 后抛回重渲染（#3304、#3665）", () => {
   beforeEach(() => {
     getCurrentUserMock.mockReset();
     getCurrentUserMock.mockResolvedValue(undefined);
@@ -140,12 +140,14 @@ describe("langForFrameworkError：框架 405 补 lang 后抛回重渲染（#3304
    * internal + data 字段）；框架 405 的 data 是内部 Error 转成的字符串。
    */
   function frameworkError(status: number, data: unknown) {
-    return {
-      status,
-      statusText: status === 405 ? "Method Not Allowed" : "Bad Request",
-      data,
-      internal: true,
-    };
+    let statusText = "Bad Request";
+    if (status === 405) {
+      statusText = "Method Not Allowed";
+    } else if (status === 403) {
+      // data() 抛出没带 statusText 时框架填的默认值（与状态码无关）。
+      statusText = "Internal Server Error";
+    }
+    return { status, statusText, data, internal: true };
   }
 
   /** 只装 errors 的 EntryContext（langForFrameworkError 只读这一处）。 */
@@ -163,7 +165,7 @@ describe("langForFrameworkError：框架 405 补 lang 后抛回重渲染（#3304
     expect(caught).toBe(error);
     expect((error.data as { lang?: string }).lang).toBe("zh-CN");
     // 标记不可枚举：hydration 数据按可枚举属性序列化，标记不能进 payload。
-    expect(Object.keys(error)).not.toContain("localizedFramework405");
+    expect(Object.keys(error)).not.toContain("localizedFrameworkError");
   });
 
   it("handleError 对抛回的 405 不打日志（框架立刻二次渲染，非留痕错误）", async () => {
@@ -194,6 +196,43 @@ describe("langForFrameworkError：框架 405 补 lang 后抛回重渲染（#3304
     ).resolves.toBeUndefined();
 
     expect(error.data).toEqual({ lang: "zh-CN" });
+  });
+
+  // #3665：action 抛出的 403（requireRole / requireOperator 的
+  // data(null, { status: 403 })）出错时 root loader 不跑，错误页语言只能
+  // 靠这里补写。statusText 同步改成 Forbidden：框架给没带 statusText 的
+  // data() 填的默认值是 "Internal Server Error"，与状态码无关。
+  it("data 是 null 的框架 403：补上 cookie 的 lang、statusText 改为 Forbidden，把同一个错误抛回", async () => {
+    const error = frameworkError(403, null);
+
+    const caught = await catchThrown(async () =>
+      langForFrameworkError(await zhRequest(), contextWith({ root: error })),
+    );
+
+    expect(caught).toBe(error);
+    expect((error.data as { lang?: string }).lang).toBe("zh-CN");
+    expect(error.statusText).toBe("Forbidden");
+  });
+
+  it("自带 lang 的 403：不抛、不改写 data、不动 statusText", async () => {
+    const error = frameworkError(403, { lang: "zh-CN" });
+
+    await expect(
+      langForFrameworkError(await zhRequest(), contextWith({ root: error })),
+    ).resolves.toBeUndefined();
+
+    expect(error.data).toEqual({ lang: "zh-CN" });
+    expect(error.statusText).toBe("Internal Server Error");
+  });
+
+  it("非 403 / 405（500）：不抛、不改写 data", async () => {
+    const error = frameworkError(500, "boom");
+
+    await expect(
+      langForFrameworkError(await zhRequest(), contextWith({ root: error })),
+    ).resolves.toBeUndefined();
+
+    expect(error.data).toBe("boom");
   });
 
   it("非 405（跨站 POST 的 400）：不抛、不改写 data", async () => {

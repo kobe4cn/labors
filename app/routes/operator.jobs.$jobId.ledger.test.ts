@@ -1013,3 +1013,117 @@ describe("/operator/jobs/:jobId/ledger loader：按单读账本（#3572）", () 
     expect(forJobSpy.mock.calls[1]![0]).toBe(job.id);
   });
 });
+
+// #3661（LEDG-022）：差额已被网关外退回事件抵扣的部分，loader 在内存里
+// 从已整表读出的网关事件汇总（不新增查询），经 jobLedgerRows 记进行上的
+// 展示字段 refundedOutsideGatewayCents；金额与合计不变。
+describe("/operator/jobs/:jobId/ledger loader：网关外退回抵扣差额（#3661）", () => {
+  it("差额全部被网关外退回时行带 refundedOutsideGatewayCents，差额合计不变；事件整表只读一次", async () => {
+    const { route } = await loadRoute();
+    const job = await seedJobWithEntries();
+    const repo = state.repo!;
+    // 给 seed 的 5400 退款分录补网关记录：退了 2700、差额 2700，在 pi 上。
+    const refundEntry = (await repo.listLedgerEntriesForJob(job.id)).find(
+      (entry) => entry.memo === "Refund",
+    )!;
+    const pi = `pi_${job.id}`;
+    await repo.recordGatewayRefund({
+      ledgerEntryId: refundEntry.id,
+      jobId: job.id,
+      paymentIntentId: pi,
+      amount: 2700,
+      reference: "re_pf_loader",
+    });
+    await repo.recordGatewayRefundShortfall({
+      ledgerEntryId: refundEntry.id,
+      jobId: job.id,
+      paymentIntentId: pi,
+      entryAmount: 5400,
+      refundedAmount: 2700,
+      shortfall: 2700,
+    });
+    // 网关外退回 2700（外部回调）：差额被全额抵扣。
+    await repo.recordGatewayRefundEvent({
+      refundId: "re_ext_loader",
+      paymentIntentId: pi,
+      amount: 2700,
+      origin: "external",
+      status: "succeeded",
+      at: new Date("2027-01-05T03:00:00Z"),
+    });
+    const cookie = await createOperator(
+      "operator-1",
+      "+64210000004",
+      "finance",
+    );
+    const eventsSpy = vi.spyOn(repo, "listGatewayRefundEvents");
+
+    const data = await route.loader(loaderArgs(job.id, { Cookie: cookie }));
+
+    // 不新增查询：事件本来整表读一次（:70 已有），仍是 1 次。
+    expect(eventsSpy).toHaveBeenCalledTimes(1);
+    const refundRow = data.rows.find((row) => row.id === refundEntry.id)!;
+    expect(refundRow.refund).toEqual({
+      state: "shortfall",
+      refundedCents: 2700,
+      processingCents: 0,
+      notAutoRefundedCents: 2700,
+      failedCents: 0,
+      offlineTransferCents: 0,
+      refundedOutsideGatewayCents: 2700,
+    });
+    // 合计不变：差额照旧整笔进「未自动退回」。
+    expect(data.totals.refundShortfallCents).toBe(2700);
+    expect(data.totals.refundedCents).toBe(2700);
+  });
+
+  it("网关外事件还没成功（pending）时不抵扣，行不带展示字段", async () => {
+    const { route } = await loadRoute();
+    const job = await seedJobWithEntries();
+    const repo = state.repo!;
+    const refundEntry = (await repo.listLedgerEntriesForJob(job.id)).find(
+      (entry) => entry.memo === "Refund",
+    )!;
+    const pi = `pi_p_${job.id}`;
+    await repo.recordGatewayRefund({
+      ledgerEntryId: refundEntry.id,
+      jobId: job.id,
+      paymentIntentId: pi,
+      amount: 2700,
+      reference: "re_pf_pending",
+    });
+    await repo.recordGatewayRefundShortfall({
+      ledgerEntryId: refundEntry.id,
+      jobId: job.id,
+      paymentIntentId: pi,
+      entryAmount: 5400,
+      refundedAmount: 2700,
+      shortfall: 2700,
+    });
+    await repo.recordGatewayRefundEvent({
+      refundId: "re_ext_pending",
+      paymentIntentId: pi,
+      amount: 2700,
+      origin: "external",
+      status: "pending",
+      at: new Date("2027-01-05T04:00:00Z"),
+    });
+    const cookie = await createOperator(
+      "operator-1",
+      "+64210000004",
+      "finance",
+    );
+
+    const data = await route.loader(loaderArgs(job.id, { Cookie: cookie }));
+
+    const refundRow = data.rows.find((row) => row.id === refundEntry.id)!;
+    expect(refundRow.refund).toEqual({
+      state: "shortfall",
+      refundedCents: 2700,
+      processingCents: 0,
+      notAutoRefundedCents: 2700,
+      failedCents: 0,
+      offlineTransferCents: 0,
+    });
+  });
+});
