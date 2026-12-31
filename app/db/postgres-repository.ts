@@ -120,6 +120,8 @@ import {
   RatingAlreadyExistsError,
   refundEntrySource,
   TopUpPaymentIntentConflictError,
+  validateRefundDispatchAttemptInput,
+  validateRefundDispatchListNow,
 } from "../core/ports";
 import {
   DEFAULT_AUTO_GRAB_CONFIG,
@@ -4143,7 +4145,10 @@ export class PostgresRepository implements Repository {
 
   async listPendingRefundEntries(
     limit: number,
+    now?: Date,
   ): Promise<(LedgerEntry & { jobId: string })[]> {
+    // 与 fake 同口径：时间非法（#3634）先拒，不发 SQL
+    validateRefundDispatchListNow(now);
     // 与 fake 同口径：不是正整数就什么都不派发，不发 SQL
     if (!Number.isInteger(limit) || limit <= 0) {
       return [];
@@ -4153,10 +4158,23 @@ export class PostgresRepository implements Repository {
     // 起 claimJobRefundedNotice 共用同一份），seq 有唯一索引，按它排序
     // 取前 limit 条
     const entries = schema.ledgerEntries;
+    // 退避中的 Job（#3634）：有任一分录 next_attempt_at > now 的 Job 整体
+    // 排除（退避行按 Job 存冗余的 job_id，同一 PaymentIntent 的其他分录
+    // 一起暂停），在查询阶段做——退避中的分录不占 limit 名额，也不会
+    // 占满名额误报 stalled。不在这里动 pendingRefundEntryConditions：
+    // claimJobRefundedNotice 复用它，加进去会把退避中的分录当成已处理、
+    // 提前发 jobRefunded 通知
+    const where =
+      now === undefined
+        ? pendingRefundEntryConditions()
+        : and(
+            pendingRefundEntryConditions(),
+            sql`not exists (select 1 from ${schema.refundDispatchAttempts} where ${schema.refundDispatchAttempts.jobId} = ${entries.jobId} and ${schema.refundDispatchAttempts.nextAttemptAt} > ${now})`,
+          );
     const rows = await this.db
       .select()
       .from(entries)
-      .where(pendingRefundEntryConditions())
+      .where(where)
       .orderBy(entries.seq)
       .limit(limit);
     return rows.flatMap((row) =>
@@ -4165,6 +4183,89 @@ export class PostgresRepository implements Repository {
         ? []
         : [{ ...ledgerEntryFromRow(row), jobId: row.jobId }],
     );
+  }
+
+  async recordRefundDispatchAttempt(input: {
+    ledgerEntryId: string;
+    jobId: string;
+    nextAttemptAt: Date;
+    errorKind: string;
+    at: Date;
+  }): Promise<{ attempts: number }> {
+    // 校验与 fake 共用同一份（写在碰库之前）：被拒时不写任何状态
+    validateRefundDispatchAttemptInput(input);
+    // 一条语句完成「累加并覆盖」：没有行插入 attempts = 1，已有行在
+    // 原次数上 +1（不是照 excluded 的 1 覆盖，那会重置次数），并覆盖
+    // 下次时间、错误类别与更新时刻，返回累加后的次数给调用方算下一次
+    // 退避间隔、判断是否超限转失败
+    const rows = await this.db
+      .insert(schema.refundDispatchAttempts)
+      .values({
+        ledgerEntryId: input.ledgerEntryId,
+        jobId: input.jobId,
+        attempts: 1,
+        nextAttemptAt: input.nextAttemptAt,
+        lastErrorKind: input.errorKind,
+        updatedAt: input.at,
+      })
+      .onConflictDoUpdate({
+        target: schema.refundDispatchAttempts.ledgerEntryId,
+        set: {
+          // SET 里的表名限定引用的是已有行（不是 excluded 的新值）
+          attempts: sql`${schema.refundDispatchAttempts.attempts} + 1`,
+          jobId: input.jobId,
+          nextAttemptAt: input.nextAttemptAt,
+          lastErrorKind: input.errorKind,
+          updatedAt: input.at,
+        },
+      })
+      .returning({ attempts: schema.refundDispatchAttempts.attempts });
+    const row = rows[0];
+    if (row === undefined) {
+      // on conflict do update 命中或插入总有一行返回；走到这里说明
+      // 返回形状变了，显式失败而不是谎报次数
+      throw new Error("recordRefundDispatchAttempt: no row returned");
+    }
+    return { attempts: row.attempts };
+  }
+
+  async getRefundDispatchAttempt(
+    ledgerEntryId: string,
+  ): Promise<{
+    attempts: number;
+    nextAttemptAt: Date;
+    lastErrorKind: string;
+  } | null> {
+    const rows = await this.db
+      .select({
+        attempts: schema.refundDispatchAttempts.attempts,
+        nextAttemptAt: schema.refundDispatchAttempts.nextAttemptAt,
+        lastErrorKind: schema.refundDispatchAttempts.lastErrorKind,
+      })
+      .from(schema.refundDispatchAttempts)
+      .where(
+        eq(schema.refundDispatchAttempts.ledgerEntryId, ledgerEntryId),
+      )
+      .limit(1);
+    const row = rows[0];
+    if (row === undefined || row.nextAttemptAt === null) {
+      return null;
+    }
+    // last_error_kind 是 text 列、record 时必写非空串；类型上的可空收窄掉
+    return {
+      attempts: row.attempts,
+      nextAttemptAt: row.nextAttemptAt,
+      lastErrorKind: row.lastErrorKind ?? "",
+    };
+  }
+
+  async clearRefundDispatchAttempt(ledgerEntryId: string): Promise<void> {
+    // 行不存在时删 0 行，与 fake 的 delete 同口径，不抛错
+    await this.db
+      .delete(schema.refundDispatchAttempts)
+      .where(
+        eq(schema.refundDispatchAttempts.ledgerEntryId, ledgerEntryId),
+      );
   }
 
   async claimJobRefundedNotice(jobId: string): Promise<string | null> {
