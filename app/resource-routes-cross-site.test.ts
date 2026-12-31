@@ -66,7 +66,8 @@ function listPostResourceRoutes(): string[] {
         !SAME_ORIGIN_EXEMPT.has(relativeToApp(file))
       );
     })
-    .map(relativeToApp);
+    .map(relativeToApp)
+    .sort();
 }
 
 // 静态表：每个 POST 资源路由的模块加载器（不按文件名拼路径动态 import）。
