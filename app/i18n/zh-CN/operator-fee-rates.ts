@@ -18,7 +18,9 @@ const zhCN: Record<keyof typeof enOperatorFeeRates, string> = {
   "operator.feeRates.column.paymentFee": "支付手续费",
   "operator.feeRates.column.enteredBy": "录入人",
   "operator.feeRates.column.enteredAt": "录入时间",
-  // 两项都是 0 的费率（GLOSSARY「Payment Fee」：设为 0 时由平台承担）。
+  // 支付手续费 0/0 的长叫法（GLOSSARY「Payment Fee」：设为 0 时由平台
+  // 承担）；只用于支付手续费列——服务费 0/0 用短叫法，复用
+  // operator.categoryEdit.feeMode.off（#3426/#3480，#3723）。
   "operator.feeRates.notCharged": "不收（平台承担）",
   // 迁移写入的初始排期行没有录入人，显示「系统」（#2934）。
   "operator.feeRates.enteredBy.system": "系统",
@@ -37,10 +39,12 @@ const zhCN: Record<keyof typeof enOperatorFeeRates, string> = {
   "operator.feeRates.form.serviceFeeFixed": "平台服务费固定额（NZ$）",
   "operator.feeRates.form.paymentFeePercent": "支付手续费比例（%）",
   "operator.feeRates.form.paymentFeeFixed": "支付手续费固定额（NZ$）",
-  // 「不收（平台承担）」勾选框（#3041）：勾上那一项按 0% + NZ$0.00 排期、
-  // 输入框禁用；两项各一个、互不影响（ADR 0033 §1）。文案带上费用名，
-  // 两个勾选框的可访问名称才能区分（读屏 / 按名称定位）。
-  "operator.feeRates.form.serviceFeeOff": "平台服务费不收（平台承担）",
+  // 「不收」勾选框（#3041）：勾上那一项按 0% + NZ$0.00 排期、输入框禁用；
+  // 两项各一个、互不影响（ADR 0033 §1）。文案带上费用名，两个勾选框的
+  // 可访问名称才能区分（读屏 / 按名称定位）；叫法按列分开（#3723）——
+  // 服务费短叫法（同 operator.categoryEdit.feeMode.off），支付手续费保留
+  // 「（平台承担）」。
+  "operator.feeRates.form.serviceFeeOff": "平台服务费不收",
   "operator.feeRates.form.paymentFeeOff": "支付手续费不收（平台承担）",
   "operator.feeRates.error.invalidDate": "请填写有效的新西兰时间日期与时间。",
   "operator.feeRates.error.invalidNumber": "请填写非负数字，最多两位小数。",

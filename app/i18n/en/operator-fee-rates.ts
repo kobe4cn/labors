@@ -19,7 +19,9 @@ export default {
   "operator.feeRates.column.paymentFee": "Payment Fee",
   "operator.feeRates.column.enteredBy": "Entered by",
   "operator.feeRates.column.enteredAt": "Entered at",
-  // 两项都是 0 的费率（GLOSSARY「Payment Fee」：设为 0 时由平台承担）。
+  // 支付手续费 0/0 的长叫法（GLOSSARY「Payment Fee」：设为 0 时由平台
+  // 承担）；只用于支付手续费列——服务费 0/0 用短叫法，复用
+  // operator.categoryEdit.feeMode.off（#3426/#3480，#3723）。
   "operator.feeRates.notCharged": "Not charged (covered by the platform)",
   // 迁移写入的初始排期行没有录入人，显示「系统」（#2934）。
   "operator.feeRates.enteredBy.system": "System",
@@ -38,11 +40,12 @@ export default {
   "operator.feeRates.form.serviceFeeFixed": "Service Fee fixed amount (NZ$)",
   "operator.feeRates.form.paymentFeePercent": "Payment Fee percent (%)",
   "operator.feeRates.form.paymentFeeFixed": "Payment Fee fixed amount (NZ$)",
-  // 「不收（平台承担）」勾选框（#3041）：勾上那一项按 0% + NZ$0.00 排期、
-  // 输入框禁用；两项各一个、互不影响（ADR 0033 §1）。文案带上费用名，
-  // 两个勾选框的可访问名称才能区分（读屏 / 按名称定位）。
-  "operator.feeRates.form.serviceFeeOff":
-    "Don't charge Service Fee (covered by the platform)",
+  // 「不收」勾选框（#3041）：勾上那一项按 0% + NZ$0.00 排期、输入框禁用；
+  // 两项各一个、互不影响（ADR 0033 §1）。文案带上费用名，两个勾选框的
+  // 可访问名称才能区分（读屏 / 按名称定位）；叫法按列分开（#3723）——
+  // 服务费短叫法（同 operator.categoryEdit.feeMode.off），支付手续费保留
+  // 「（covered by the platform）」。
+  "operator.feeRates.form.serviceFeeOff": "Don't charge Service Fee",
   "operator.feeRates.form.paymentFeeOff":
     "Don't charge Payment Fee (covered by the platform)",
   "operator.feeRates.error.invalidDate":
