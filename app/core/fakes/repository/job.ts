@@ -17,6 +17,7 @@ import type {
   JobFundingSource,
   JobPayment,
   JobRepository,
+  JobStatus,
   NewJob,
   NewTopUp,
   RegistrableRefundEntry,
@@ -997,6 +998,37 @@ export class InMemoryJobStore
     // Map 保留插入顺序，顺序自然与 seq 一致（对齐 PG 按 seq 排）。
     return [...this.jobs.values()]
       .filter((job) => job.status === "open")
+      .map(copyJob);
+  }
+
+  async listOpenJobsStartingBy(until: Date): Promise<Job[]> {
+    // 结果等于 listJobs 按「open 且 timeWindow.start ≤ until」过滤
+    // （#3617），顺序同 Map 插入序（对齐 PG 按 seq 排）。
+    return [...this.jobs.values()]
+      .filter((job) => job.status === "open" && job.timeWindow.start <= until)
+      .map(copyJob);
+  }
+
+  async listJobsByStatus(status: JobStatus): Promise<Job[]> {
+    // 结果等于 listJobs 按状态过滤（#3617）。
+    return [...this.jobs.values()]
+      .filter((job) => job.status === status)
+      .map(copyJob);
+  }
+
+  async listOpenJobsNotPushed(): Promise<Job[]> {
+    // newJobPushedAt 为空 = 键不存在或 undefined（旧 Job 读回没有该键，
+    // #825）。结果等于 listJobs 按「open 且未推送」过滤（#3617）。
+    return [...this.jobs.values()]
+      .filter((job) => job.status === "open" && job.newJobPushedAt === undefined)
+      .map(copyJob);
+  }
+
+  async getJobsByIds(ids: readonly string[]): Promise<Job[]> {
+    // 按 seq 顺序返回、重复 id 去重、不存在的 id 跳过（#3617）。
+    const wanted = new Set(ids);
+    return [...this.jobs.values()]
+      .filter((job) => wanted.has(job.id))
       .map(copyJob);
   }
 
