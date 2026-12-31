@@ -773,19 +773,31 @@ describe("/operator/workers action：业务拒绝（不写入）（#2014）", ()
     expect(events[0]).toMatchObject({ operatorId: "operator-test" });
   });
 
-  it("解除理由为空：400 invalid_reason，历史仍只有 seedBan 一条", async () => {
+  it.each([
+    { label: "空串", value: "" },
+    { label: "纯空白", value: "   " },
+  ])("解除理由$label：400 invalid_reason，状态与审计都不变（#3694）", async ({
+    value,
+  }) => {
     const { route, commitLogin } = await loadRoute();
     await seedWorkers(state.repo!);
     await seedBan(state.repo!);
     const cookie = await loginOperator(commitLogin, "general");
 
     const result = (await route.action(
-      actionArgs(unbanForm("worker-2", ""), { Cookie: cookie }),
+      actionArgs(unbanForm("worker-2", value), { Cookie: cookie }),
     )) as BanActionData;
 
     expect(result.init.status).toBe(400);
     expect(result.data).toEqual({ workerId: "worker-2", error: "invalid_reason" });
     expect(await banHistory("worker-2")).toHaveLength(1);
+    // 状态不变：seedBan（到期 2026-12-20）在 NOW（2026-12-11）仍生效中，
+    // 被拒的解除不把它变成未 Ban。
+    expect(await state.repo!.activeBanFor("worker-2", NOW)).not.toBeNull();
+    // 没有审计记录：审计与事件同事务追加（#3241），core 拒绝时整条不写。
+    expect((await state.audit!.list({}, { page: 1, pageSize: 50 })).total).toBe(
+      0,
+    );
   });
 
   it("到期日是 File：400 invalid_expires_at（singleString 得 null），不写入", async () => {
