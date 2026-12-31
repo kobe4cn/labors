@@ -26472,7 +26472,9 @@ test.describe.serial("主链路", () => {
         .getByRole("alert")
         .filter({ hasText: "This line already has a transfer result" }),
     ).toHaveCount(0);
-    expect(recordPosts).toHaveLength(1);
+    // Form 提交的 POST 在下一拍才发出：先 poll 等它出现，登记结果落定后
+    // 再锁死恰好一次（防重缺失时是 2）。
+    await expect.poll(() => recordPosts.length).toBe(1);
     const failedRecord = failedRow.getByRole("cell").nth(8);
     await expect(failedRecord.locator("dt")).toHaveText([
       "Operator",
@@ -26485,6 +26487,7 @@ test.describe.serial("主链路", () => {
       "Account closed",
     ]);
     await expect(failedRow.locator("form")).toHaveCount(0);
+    expect(recordPosts).toHaveLength(1);
     expect(await lineOf(failedLineId)).toMatchObject({ status: "failed" });
     expect(await resultsOn(failedLineId)).toMatchObject([
       { outcome: "failed", reason: "Account closed", operatorId: "operator-1" },
