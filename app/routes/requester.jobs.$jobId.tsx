@@ -168,6 +168,7 @@ import { parseRejectForm } from "../requester/reject-form";
 // 延长超上限的最晚时刻（#2816 X11）：maxReopenEnd 与 Core 校验同一来源，
 // 路由不另写「+ 12 小时」。
 import { maxReopenEnd } from "../core/no-show-reopen-extension";
+import { priceReductionRefundGroups } from "../requester/price-reduction-refunds";
 import {
   ceilToMinute,
   parseReopenEnd,
@@ -753,11 +754,30 @@ export async function loader({ request, params }: Route.LoaderArgs) {
     job.id,
     ledger,
   );
+  // 降价退款行（#3702，REF-007/REF-051）：Grab 前降价立即退差价，写的
+  // 两条分录与取消 / 过期的整单退款同 memo（上面的 refundCard 只取每种
+  // memo 的最后一条，降价的那几条取不到），按 at 分组前先排除 refundCard
+  // 各行指到的分录 id。开工后放弃而过期的单 refundCard 是 null、过期写
+  // 的整单退款分录没有 id 可排除，丢掉最晚的 at 组（就是过期整单退的
+  // 那组），不把过期退款冒充成降价行。
+  const priceReductionGroups = priceReductionRefundGroups(
+    job.id,
+    ledger,
+    new Set(
+      refundCard === null
+        ? []
+        : [refundCard.jobPrice, refundCard.serviceFee, refundCard.paymentFee]
+            .map((line) => line.ledgerEntryId)
+            .filter((id) => id !== undefined),
+    ),
+    job.status === "expired" && abandoned,
+  );
   // 网关结果一次查询（#1875、#1876）：退款卡、Grab 后取消卡、开工后
-  // 放弃的提示三者互斥，每次请求最多命中一个；#3038 起再加两项——本
+  // 放弃的提示三者互斥，每次请求最多命中一个；#3038 起再加三项——本
   // Job 有可派发的 Guarantee 赔付分录（质保区块要显示赔付金额与退款
   // 状态）、有开始前放弃退回的 Variation 分录（#3049 的退款卡要显示
-  // 各行退款状态）。命中才查（refunds、shortfalls、parts 三张表各一条
+  // 各行退款状态）、有降价退的差价分录（#3702 的降价退款卡同样按真实
+  // 退款状态显示）。命中才查（refunds、shortfalls、parts 三张表各一条
   // SQL，不随全表增长），不命中不查。claims 到下面才查，这里按账本
   // 判断（access.ledger 已在手，不新增查库）；存量分录不派发、不显示
   // 状态，不触发。只按分录 id 配对算金额，网关原始记录（shortfall、
@@ -768,6 +788,7 @@ export async function loader({ request, params }: Route.LoaderArgs) {
     postGrabCancelBase !== null ||
     abandoned ||
     variationRefundGroups.length > 0 ||
+    priceReductionGroups.length > 0 ||
     ledger.some(
       (entry) =>
         entry.jobId === job.id && isDispatchableGuaranteePayout(entry),
@@ -883,6 +904,24 @@ export async function loader({ request, params }: Route.LoaderArgs) {
         (group.amount?.cents ?? 0) +
         (group.serviceFee?.cents ?? 0) +
         (group.paymentFee?.cents ?? 0),
+    };
+  });
+  // 降价退款按网关结果拆三格（#3702，REF-007/REF-051）：每组一次降价，
+  // 两行各自拆（写法同上面的 Variation 退款卡），合计是两条分录金额之
+  // 和（支付手续费降价不退，ADR 0033 §6）。时间在服务端按阅读者语言
+  // 格式化（loader 数据要过 JSON 序列化），atMs 供组件当 React key。
+  const priceReductionRefunds = priceReductionGroups.map((group) => {
+    const toLine = (line: RefundCardLine | null) =>
+      line === null
+        ? null
+        : { cents: line.cents, ...refundLineOf(line, outcomes) };
+    return {
+      atMs: group.at.getTime(),
+      atText: formatDateTime(group.at, lang),
+      jobPrice: toLine(group.jobPrice),
+      serviceFee: toLine(group.serviceFee),
+      totalCents:
+        (group.jobPrice?.cents ?? 0) + (group.serviceFee?.cents ?? 0),
     };
   });
   // 「已批准 Variation」一节里前任 Assignment 已退款的 Variation 行
@@ -1701,6 +1740,8 @@ export async function loader({ request, params }: Route.LoaderArgs) {
     refund,
     // 开始前放弃退回的 Variation 三项（#3049）：空数组时整卡不渲染。
     variationAbandonmentRefunds,
+    // Grab 前降价退的差价（#3702）：空数组时整卡不渲染。
+    priceReductionRefunds,
     // 前任 Assignment 已退款的 Variation 行（#3049 方案 A）：空数组时
     //「已批准 Variation」一节维持原样。
     refundedVariationsOfPriorAssignments,
@@ -3284,9 +3325,11 @@ export default function RequesterJobDetailPage() {
     paymentAvailable,
     pendingTopUp,
     refund,
-    // 开始前放弃退回的 Variation 三项（#3049）与前任 Assignment 已退款
-    // 的 Variation 行（方案 A）：空数组 / 空列表时区块不渲染。
+    // 开始前放弃退回的 Variation 三项（#3049）、Grab 前降价退的差价
+    // （#3702）与前任 Assignment 已退款的 Variation 行（方案 A）：空数组
+    // / 空列表时区块不渲染。
     variationAbandonmentRefunds,
+    priceReductionRefunds,
     refundedVariationsOfPriorAssignments,
     postGrabCancel,
     originalAmounts,
@@ -5083,6 +5126,70 @@ export default function RequesterJobDetailPage() {
                     { label: t(lang, "requester.jobDetail.variationRefund.amountLabel"), line: group.amount },
                     { label: t(lang, "requester.jobDetail.variationRefund.serviceFeeLabel"), line: group.serviceFee },
                     { label: t(lang, "requester.jobDetail.variationRefund.paymentFeeLabel"), line: group.paymentFee },
+                  ] as const
+                ).map(
+                  ({ label, line }) =>
+                    line !== null && (
+                      <div
+                        key={label}
+                        className="flex items-baseline justify-between gap-4 py-1.5"
+                      >
+                        <span className="text-muted-foreground">{label}</span>
+                        <span className="flex flex-col items-end gap-0.5">
+                          {(
+                            [
+                              { status: t(lang, "requester.jobDetail.variationRefund.refundedLabel"), cents: line.refundedCents },
+                              { status: t(lang, "requester.jobDetail.variationRefund.processingLabel"), cents: line.processingCents },
+                              { status: t(lang, "requester.jobDetail.variationRefund.notAutoRefundedLabel"), cents: line.notAutoRefundedCents },
+                            ] as const
+                          )
+                            .filter((row) => row.cents > 0)
+                            .map((row) => (
+                              <span
+                                key={row.status}
+                                className="flex items-baseline gap-2"
+                              >
+                                <span className="text-xs text-muted-foreground">
+                                  {row.status}
+                                </span>
+                                <Money cents={row.cents} lang={lang} />
+                              </span>
+                            ))}
+                        </span>
+                      </div>
+                    ),
+                )}
+                <div className="mt-1.5 flex items-baseline justify-between gap-4 border-t-2 border-foreground pt-1.5 font-semibold">
+                  <span>{t(lang, "requester.jobDetail.refundTotal")}</span>
+                  <Money cents={group.totalCents} lang={lang} />
+                </div>
+              </div>
+            ))}
+          </div>
+        </Card>
+      )}
+      {/* 降价退款（#3702，REF-007/REF-051）：Grab 前降价立即退差价（两
+          条分录与整单退款同 memo，退款卡的口径取不到），每次降价一组两
+          行：Job 价格与 Service Fee（支付手续费降价不退，ADR 0033 §6），
+          金额与分录一致、合计是两条分录金额之和。每行按网关结果显示已
+          退 / 处理中（#2975），有差额记录（终态，#2335）的行另标不会自
+          动退回；组按降价时间先后排列。 */}
+      {priceReductionRefunds.length > 0 && (
+        <Card>
+          <h2 className="text-base font-semibold">
+            {t(lang, "requester.jobDetail.priceReductionRefund.title")}
+          </h2>
+          <div className="mt-2 flex flex-col gap-3 text-sm">
+            {priceReductionRefunds.map((group) => (
+              <div
+                key={group.atMs}
+                className="border-t border-border pt-3 first:border-t-0 first:pt-0"
+              >
+                <p className="pb-1 text-muted-foreground">{group.atText}</p>
+                {(
+                  [
+                    { label: t(lang, "requester.jobDetail.priceReductionRefund.jobPriceLabel"), line: group.jobPrice },
+                    { label: t(lang, "requester.jobDetail.priceReductionRefund.serviceFeeLabel"), line: group.serviceFee },
                   ] as const
                 ).map(
                   ({ label, line }) =>
