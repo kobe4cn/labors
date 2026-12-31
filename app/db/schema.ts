@@ -264,6 +264,15 @@ export const jobs = pgTable("jobs", {
     .notNull()
     .default(0),
   /**
+   * 过期提醒上次尝试的时间（#3756，JOB-050）：重试按它退避——第 2 次
+   * 至少隔 30 秒、第 3 次至少隔 2 分钟。NULL = 还没试过。写法照上面的
+   * expiryReminderSentAt（可空，不能用 notNull 的 at() 助手）。
+   */
+  expiryReminderLastAttemptAt: timestamp("expiry_reminder_last_attempt_at", {
+    withTimezone: true,
+    mode: "date",
+  }),
+  /**
    * 新 Job 短信推送已执行的时间（#825）：NULL = 还没推过，一个 Job
    * 只推一轮。写法照上面的 expiryReminderSentAt（#392）。
    */
