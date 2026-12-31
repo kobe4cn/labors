@@ -15079,7 +15079,10 @@ export function repositoryContract(
       });
 
       it("同一 refundId 再写只更新 status：返回之前的 status，origin / amount / payment_intent_id 不改", async () => {
-        const input = refundEvent("re_1");
+        // 首写 pending、再写 succeeded：REF-040 起已存 succeeded 后的
+        // pending 不再覆盖，这里用允许的迁移方向（pending → succeeded）
+        // 验证字段不变
+        const input = refundEvent("re_1", { status: "pending" });
         await repo.recordGatewayRefundEvent(input);
         const later = new Date("2026-06-01T09:00:00.000Z");
         // 再写时换掉 origin / amount / payment_intent_id：都不覆盖首次的
@@ -15088,19 +15091,19 @@ export function repositoryContract(
             paymentIntentId: "pi_other",
             amount: 1,
             origin: "external",
-            status: "pending",
+            status: "succeeded",
             at: later,
           }),
         );
         expect(second).toEqual({
-          previousStatus: "succeeded",
-          status: "pending",
+          previousStatus: "pending",
+          status: "succeeded",
         });
 
         expect(await repo.listGatewayRefundEvents()).toEqual([
           {
             ...eventRecord(input),
-            status: "pending",
+            status: "succeeded",
             updatedAt: later,
           },
         ]);
@@ -15184,6 +15187,67 @@ export function repositoryContract(
           eventRecord(refundEvent("re_tie", { status: "succeeded" })),
         ]);
       });
+
+      // REF-040：Stripe 的 event.created 只精确到秒，同一秒到达的
+      // pending / requires_action 事件不能按「相等时后到者覆盖」盖掉已存
+      // 的 succeeded。状态只前进：已存 succeeded / failed 后，不论时间
+      // 先后，晚到的 pending / requires_action 一律忽略，行原样不动。
+      it.each(
+        (["succeeded", "failed"] as const).flatMap((stored) =>
+          (["pending", "requires_action"] as const).flatMap((late) =>
+            (
+              [
+                { label: "同秒", at: PUBLISHED_AT },
+                { label: "更晚", at: new Date(PUBLISHED_AT.getTime() + 1_000) },
+              ] as const
+            ).map((timing) => ({ stored, late, ...timing })),
+          ),
+        ),
+      )(
+        "已存 $stored 后 $label 到的 $late 事件不覆盖（状态只前进）：行原样不动",
+        async ({ stored, late, at }) => {
+          await repo.recordGatewayRefundEvent(
+            refundEvent("re_forward", { status: stored }),
+          );
+          expect(
+            await repo.recordGatewayRefundEvent(
+              refundEvent("re_forward", { status: late, at }),
+            ),
+          ).toEqual({ previousStatus: stored, status: stored });
+
+          const listed = await repo.listGatewayRefundEvents();
+          expect(listed).toEqual([
+            eventRecord(refundEvent("re_forward", { status: stored })),
+          ]);
+          expect(listed[0].updatedAt).toEqual(PUBLISHED_AT);
+        },
+      );
+
+      // Stripe 退款可能事后失败：succeeded → failed 继续允许覆盖（同秒
+      // 或更晚都行）；早于已存时间的旧事件不覆盖已由上面乱序用例锁住。
+      it.each([
+        { label: "同秒", at: PUBLISHED_AT },
+        { label: "更晚", at: new Date(PUBLISHED_AT.getTime() + 1_000) },
+      ])(
+        "succeeded 之后 $label 到的 failed 仍覆盖：status 与 updated_at 更新",
+        async ({ at }) => {
+          await repo.recordGatewayRefundEvent(
+            refundEvent("re_to_failed", { status: "succeeded" }),
+          );
+          expect(
+            await repo.recordGatewayRefundEvent(
+              refundEvent("re_to_failed", { status: "failed", at }),
+            ),
+          ).toEqual({ previousStatus: "succeeded", status: "failed" });
+          expect(await repo.listGatewayRefundEvents()).toEqual([
+            {
+              ...eventRecord(refundEvent("re_to_failed")),
+              status: "failed",
+              updatedAt: at,
+            },
+          ]);
+        },
+      );
 
       it("改 listGatewayRefundEvents 的返回值不影响存储", async () => {
         const input = refundEvent("re_copy");

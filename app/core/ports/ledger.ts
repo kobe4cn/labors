@@ -327,7 +327,11 @@ export interface GatewayRefundEventInput {
   amount: Cents;
   origin: "platform" | "external";
   status: GatewayRefundStatus;
-  /** 事件时间：首次写入落 recorded_at，之后再写落 updated_at（早于已存 updated_at 的不落）。 */
+  /**
+   * 事件时间：首次写入落 recorded_at，之后再写落 updated_at（早于已存
+   * updated_at 的不落；已存 succeeded 后来的 pending / requires_action
+   * 不论时间一律不落，REF-040）。
+   */
   at: Date;
 }
 
@@ -349,7 +353,10 @@ export interface GatewayRefundEventRecord {
   status: GatewayRefundStatus;
   /** 首次写入那条事件的时间。 */
   recordedAt: Date;
-  /** 最近一次事件的时间；进入 failed / canceled 后不再变。 */
+  /**
+   * 最近一次事件的时间；进入 failed / canceled 后不再变，已存 succeeded
+   * 后来的 pending / requires_action 也不改它（REF-040）。
+   */
   updatedAt: Date;
 }
 
@@ -588,17 +595,20 @@ export interface LedgerRepository {
    * 落一条 Stripe 退款事件（gateway_refund_events，#1996）：同一 refundId
    * 首次写入插入，返回 { previousStatus: undefined }；再写只更新 status
    * 与 updated_at——origin / amount / payment_intent_id 首次写入后不改，
-   * 返回写入前的 status。已经是 failed / canceled（终态）的不再改回别的
-   * 状态（行原样不动），previousStatus 照常给出存储里的 status。事件
-   * 时间 at 早于已存 updated_at 的（webhook 乱序到达的旧事件）同样不改
-   * 行，只返回 previousStatus；at 与已存 updated_at 相等时后到者覆盖，
-   * 所以调用方给的 at 要足以区分先后。同一 refundId 并发首次写入时只有
-   * 一方拿到 previousStatus undefined，其余各方拿到写入前最近一次落定的
-   * status。注意 previousStatus 不代表本次写入已生效：被终态或乱序守卫
-   * 挡住时同样返回，调用方不能用「previousStatus !== 入参 status」判断
-   * 状态发生了迁移，要以同时返回的 status（本次写入之后存储里的
-   * status，被守卫挡住时就是原值）为准（#2130）：同一事务里读出，不用
-   * 另查全表。
+   * 返回写入前的 status。状态只前进（REF-040）：已经是 failed / canceled
+   * （终态）的不再改回别的状态（行原样不动），已存 succeeded 之后来的
+   * pending / requires_action 也不论时间先后一律忽略（Stripe 的
+   * event.created 只精确到秒，同一秒到达的事件不能按「相等时后到者覆盖」
+   * 盖掉已存的 succeeded）；succeeded → failed 仍允许（Stripe 退款可能
+   * 事后失败），previousStatus 照常给出存储里的 status。事件时间 at 早于
+   * 已存 updated_at 的（webhook 乱序到达的旧事件）同样不改行，只返回
+   * previousStatus；其余情形 at 与已存 updated_at 相等时后到者覆盖。同一
+   * refundId 并发首次写入时只有一方拿到 previousStatus undefined，其余
+   * 各方拿到写入前最近一次落定的 status。注意 previousStatus 不代表本次
+   * 写入已生效：被终态、只前进或乱序守卫挡住时同样返回，调用方不能用
+   * 「previousStatus !== 入参 status」判断状态发生了迁移，要以同时返回
+   * 的 status（本次写入之后存储里的 status，被守卫挡住时就是原值）为准
+   * （#2130）：同一事务里读出，不用另查全表。
    */
   recordGatewayRefundEvent(
     input: GatewayRefundEventInput,

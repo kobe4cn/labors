@@ -4938,10 +4938,13 @@ export class PostgresRepository implements Repository {
     // 也不插（返回空），再 FOR UPDATE 锁住先到方已提交的行、读出它的
     // status——两边不会都拿到 previousStatus undefined，后到方的覆盖也
     // 走下面同一条带守卫的 UPDATE。UPDATE 只改 status / updated_at
-    // （origin / amount / payment_intent_id 首次写入后不改），守卫两条：
-    // 已是 failed / canceled（终态）的不再改回；事件时间早于已存的
+    // （origin / amount / payment_intent_id 首次写入后不改），守卫三条
+    // （状态只前进，REF-040）：已是 failed / canceled（终态）的不再改回
+    // 别的状态；已存 succeeded 后晚到的 pending / requires_action 不覆盖
+    // （Stripe 的 event.created 只精确到秒，同一秒到达的事件不能按
+    // 「相等时后到者覆盖」盖掉已存的 succeeded）；事件时间早于已存的
     // updated_at 的（Stripe webhook 不保证顺序，迟到的旧事件）不覆盖新
-    // 状态。两种情况行都原样不动，previousStatus 照常给出存储里的值。
+    // 状态。三种情况行都原样不动，previousStatus 照常给出存储里的值。
     return this.db.transaction(async (tx) => {
       const inserted = await tx
         .insert(schema.gatewayRefundEvents)
@@ -4964,6 +4967,11 @@ export class PostgresRepository implements Repository {
         .from(schema.gatewayRefundEvents)
         .where(eq(schema.gatewayRefundEvents.refundId, input.refundId))
         .for("update");
+      // 入参是 pending 类状态时追加「已存 succeeded 不覆盖」：新状态在
+      // JS 里就能确定，条件按入参拼进 UPDATE 的 WHERE，与行锁一起保证
+      // 多实例下并发 webhook 的原子判定，不在锁外拿读出的值判断
+      const latePending =
+        input.status === "pending" || input.status === "requires_action";
       const updated = await tx
         .update(schema.gatewayRefundEvents)
         .set({ status: input.status, updatedAt: input.at })
@@ -4972,6 +4980,9 @@ export class PostgresRepository implements Repository {
             eq(schema.gatewayRefundEvents.refundId, input.refundId),
             sql`${schema.gatewayRefundEvents.status} not in ('failed', 'canceled')`,
             lte(schema.gatewayRefundEvents.updatedAt, input.at),
+            ...(latePending
+              ? [sql`${schema.gatewayRefundEvents.status} <> 'succeeded'`]
+              : []),
           ),
         )
         .returning({ status: schema.gatewayRefundEvents.status });
