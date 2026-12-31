@@ -190,42 +190,43 @@ test("Operator 从导航进 Dispute 列表，翻到第 2 页看到第 51 条（#
   // 基线已过 51 时也补 10 条，验证新行追加队尾、总数随之增长。
   const fillerCount = Math.max(0, 51 - baseline.total) + 10;
   const fillerAssignments: Assignment[] = [];
-  for (let i = 0; i < fillerCount; i++) {
-    // Time Window 首尾相接（半开区间不算重叠，同一 Worker 连抢不撞 #479）；
-    // publishedAt 照旧落在 2020 年垫底。
-    const saved = await rawRepo.saveJob({
-      requesterId: DISPUTE_REQUESTER.id,
-      title: `E2E paged lists dispute job ${String(i + 1).padStart(2, "0")}`,
-      description: { text: "Filler job for paged list scenario.", lang: "en" },
-      price: 5000,
-      timeWindow: {
-        start: new Date(BASE + i * 2 * 60 * 60 * 1000),
-        end: new Date(BASE + (i + 1) * 2 * 60 * 60 * 1000),
-      },
-      status: "open",
-      publishedAt: new Date(BASE + i * 60 * 1000),
-    });
-    const grabbed = await rawRepo.claimJob(
-      saved.id,
-      DISPUTE_WORKER.id,
-      new Date(),
-    );
-    const disputed = await rawRepo.transitionAssignment(
-      { ...grabbed!, status: "disputed", disputedAt: new Date() },
-      preconditionOf("grabbed", grabbed!),
-    );
-    fillerAssignments.push(disputed!);
-  }
-
-  // 补数后再读一次：total = 基线 + 新造条数；第 51 行按 offset 50 取——
-  // 不管它落在 Acceptance 段还是质保段、是新造的还是基线里已有的。
-  const expected = await rowsPage(51, 0);
-  const total = baseline.total + fillerCount;
-  const pages = Math.max(1, Math.ceil(total / PAGE_SIZE));
-  expect(expected.total).toBe(total);
-  const row51 = expected.rows[50]!;
-
+  // try 从造 filler 起就包住：造数或基线断言中途失败，已造的也要还原。
   try {
+    for (let i = 0; i < fillerCount; i++) {
+      // Time Window 首尾相接（半开区间不算重叠，同一 Worker 连抢不撞 #479）；
+      // publishedAt 照旧落在 2020 年垫底。
+      const saved = await rawRepo.saveJob({
+        requesterId: DISPUTE_REQUESTER.id,
+        title: `E2E paged lists dispute job ${String(i + 1).padStart(2, "0")}`,
+        description: { text: "Filler job for paged list scenario.", lang: "en" },
+        price: 5000,
+        timeWindow: {
+          start: new Date(BASE + i * 2 * 60 * 60 * 1000),
+          end: new Date(BASE + (i + 1) * 2 * 60 * 60 * 1000),
+        },
+        status: "open",
+        publishedAt: new Date(BASE + i * 60 * 1000),
+      });
+      const grabbed = await rawRepo.claimJob(
+        saved.id,
+        DISPUTE_WORKER.id,
+        new Date(),
+      );
+      const disputed = await rawRepo.transitionAssignment(
+        { ...grabbed!, status: "disputed", disputedAt: new Date() },
+        preconditionOf("grabbed", grabbed!),
+      );
+      fillerAssignments.push(disputed!);
+    }
+
+    // 补数后再读一次：total = 基线 + 新造条数；第 51 行按 offset 50 取——
+    // 不管它落在 Acceptance 段还是质保段、是新造的还是基线里已有的。
+    const expected = await rowsPage(51, 0);
+    const total = baseline.total + fillerCount;
+    const pages = Math.max(1, Math.ceil(total / PAGE_SIZE));
+    expect(expected.total).toBe(total);
+    const row51 = expected.rows[50]!;
+
     // operator-1（finance 档）别的 spec 可能刚登录过，loginSoon 兜 60 秒限频。
     await loginSoon(page, "+64210000004", "/");
     forbidDirectNavigation(page);

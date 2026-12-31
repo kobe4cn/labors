@@ -31,7 +31,8 @@
 // 不走翻译路径；外部服务桩照起（服务启动必填项要显式给值），桩上没有
 // 请求属预期。
 //
-// 用法：npx tsx scripts/bench-requester-lists.ts [--pool-max 10]
+// 用法：[PG_POOL_MAX=10] npx tsx scripts/bench-requester-lists.ts
+//   服务端连接池上限只读环境变量 PG_POOL_MAX（默认 10），不收命令行参数。
 //   需要 E2E_DATABASE_URL 或 DATABASE_URL（管理连接，能 CREATE DATABASE）。
 //   数字只打印，不写结果文件；本脚本不进 CI，package.json 不加 script。
 import { spawn, type ChildProcess } from "node:child_process";
