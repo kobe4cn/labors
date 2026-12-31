@@ -117,7 +117,7 @@ test("Operator 从导航「Workers」进入：下 Ban（带到期日）→ 列�
   await expect(rowAfter.getByRole("cell").nth(1)).toHaveText("Not banned");
   await fullPageScreenshot(page, "test-results/1940-unban-desktop-en.png");
 
-  // 5. 再进详情：两条历史按顺序，第二条是解除、无到期日。
+  // 5. 再进详情：两条历史按顺序，第二条是解除，到期列不适用显示「—」。
   await rowAfter.getByRole("link", { name: WORKER_NAME }).click();
   await expect(page).toHaveURL(
     new RegExp(`/operator/workers/${banWorker!.id}$`),
@@ -135,7 +135,7 @@ test("Operator 从导航「Workers」进入：下 Ban（带到期日）→ 列�
   await expect(second.nth(0)).toHaveText("Unban");
   await expect(second.nth(1)).toHaveText(OPERATOR_NAME);
   await expect(second.nth(3)).toHaveText(UNBAN_REASON);
-  await expect(second.nth(4)).toHaveText("No expiry");
+  await expect(second.nth(4)).toHaveText("—");
   await fullPageScreenshot(page, "test-results/1940-history-desktop-en.png");
 });
 

@@ -26,6 +26,35 @@ function visibleText(html: string): string {
   return unescapeEntities(html.replace(/<[^>]+>/g, " "));
 }
 
+/** StatusBadge 渲染出的徽章元素（neutral 色对 + rounded-full 底座是它的
+ *  固定签名），按「去标签后的可见文本」挑出整个元素；徽章内不嵌套
+ *  span，非贪婪匹配到第一个 </span> 即元素结尾。 */
+function badgeSpansByLabel(html: string, label: string): string[] {
+  return [
+    ...html.matchAll(
+      /<span class="bg-muted text-muted-foreground[^"]*rounded-full[^"]*">([\s\S]*?)<\/span>/g,
+    ),
+  ]
+    .filter((match) => visibleText(match[0]!).trim() === label)
+    .map((match) => match[0]!);
+}
+
+/** 可见文本含指定串的表格行（tr 元素；行内没有嵌套 tr）。 */
+function rowHtmlContaining(html: string, text: string): string | undefined {
+  return [...html.matchAll(/<tr[\s\S]*?<\/tr>/g)]
+    .map((match) => match[0]!)
+    .find((tr) => visibleText(tr).includes(text));
+}
+
+/** 可见文本恰好等于指定串的 span 的 class（span 内没有嵌套 span 时才
+ *  用——非贪婪匹配到第一个 </span>）。 */
+function spanClassOf(html: string, text: string): string | undefined {
+  const match = [
+    ...html.matchAll(/<span class="([^"]*)"[^>]*>([\s\S]*?)<\/span>/g),
+  ].find((candidate) => visibleText(candidate[0]!).trim() === text);
+  return match?.[1];
+}
+
 /** 与 loader 下发一致：行串已拼好，页面上不再取名字或格式化时间。 */
 type LoaderData = {
   lang: Lang;
@@ -54,7 +83,7 @@ const NO_IDENTITY: WorkerIdentityView = {
   hold: null,
 };
 
-/** 两条历史：下 Ban（有到期日）与解除（无到期日）。 */
+/** 两条历史：下 Ban（有到期日）与解除（到期列不适用，占位符「—」）。 */
 const ROWS: LoaderData["rows"] = [
   {
     actionLabel: "Ban",
@@ -68,7 +97,7 @@ const ROWS: LoaderData["rows"] = [
     operatorName: "Ban Operator 1940",
     at: "18 Dec 2026, 9:30 pm",
     reason: "解除测试",
-    expiresLabel: "No expiry",
+    expiresLabel: "—",
   },
 ];
 
@@ -268,6 +297,51 @@ describe("/operator/workers/:id 详情页：Reliability 区块（#2820）", () =
       // 撤销行的分值列是「已撤销，已还分」文案；计数行的分值列还是 −40。
       expect(text).toContain(overturnedPoints);
       expect(text).toContain("−40");
+    },
+  );
+
+  it.each([
+    ["en", "Overturned", "Overturned, 40 points refunded"],
+    ["zh-CN", "已撤销", "已撤销，已还 40 分"],
+  ] as const)(
+    "%s：已撤销扣分行带「已撤销」徽章（按元素断言）与弱化样式，正常扣分行没有",
+    (lang, badgeLabel, overturnedPoints) => {
+      const html = renderPage({
+        lang,
+        workerName: "Reliability Target 2820",
+        avatarSrc: null,
+        rows: ROWS,
+        reliability: {
+          ...RELIABILITY,
+          factors: [
+            { ...RELIABILITY.factors[0]!, points: overturnedPoints },
+            ...RELIABILITY.factors.slice(1),
+          ],
+        },
+      });
+
+      // 撤销行的「已撤销」徽章恰好一个（先断言存在且唯一，再做下面的
+      // 行级否定断言）。
+      expect(badgeSpansByLabel(html, badgeLabel)).toHaveLength(1);
+      // 撤销行：种类 / 日期 / 分值三个格都带弱化 token 类。zh-CN 的徽章
+      // 文案与分值列前缀相同（「已撤销」），按整元素文本恰好相等挑格，
+      // 不会混。
+      const overturnedRow = rowHtmlContaining(html, badgeLabel);
+      expect(overturnedRow).toBeDefined();
+      expect(spanClassOf(overturnedRow!, "2026-12-11")).toBe(
+        "tabular-nums text-muted-foreground",
+      );
+      expect(spanClassOf(overturnedRow!, overturnedPoints)).toBe(
+        "tabular-nums text-muted-foreground",
+      );
+
+      // 正常 No-show 行（先断言行存在）：没有徽章、没有弱化样式类。
+      const normalRow = rowHtmlContaining(html, "2026-12-10");
+      expect(normalRow).toBeDefined();
+      expect(normalRow).not.toContain("rounded-full");
+      expect(normalRow).not.toContain("text-muted-foreground");
+      expect(spanClassOf(normalRow!, "2026-12-10")).toBe("tabular-nums");
+      expect(spanClassOf(normalRow!, "−40")).toBe("tabular-nums");
     },
   );
 

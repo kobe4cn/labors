@@ -438,7 +438,7 @@ describe("/operator/workers/:id loader：放行与 404", () => {
         operatorName: "operator-b",
         at: "5 Dec 2026, 6:00 pm",
         reason: "复核后解除",
-        expiresLabel: "No expiry",
+        expiresLabel: "—",
       },
       {
         actionLabel: "Ban",
@@ -476,7 +476,7 @@ describe("/operator/workers/:id loader：放行与 404", () => {
         operatorName: "operator-b",
         at: "5 Dec 2026, 6:00 pm",
         reason: "复核后解除",
-        expiresLabel: "No expiry",
+        expiresLabel: "—",
       },
       {
         actionLabel: "Ban",
@@ -552,7 +552,7 @@ describe("/operator/workers/:id loader：放行与 404", () => {
 });
 
 describe("/operator/workers/:id loader：历史内容", () => {
-  it("zh-CN 界面：动作是「下 Ban / 解除」，没有到期日显示「无到期日」", async () => {
+  it("zh-CN 界面：动作是「下 Ban / 解除」，解除行到期列为「—」，下 Ban 不设到期仍是「无到期日」", async () => {
     await seedWorkers(state.repo!);
     await seedOperators(state.repo!);
     await seedHistory(state.repo!);
@@ -565,7 +565,9 @@ describe("/operator/workers/:id loader：历史内容", () => {
       "解除",
       "下 Ban",
     ]);
-    expect(data.rows[1]!.expiresLabel).toBe("无到期日");
+    // 解除（Unban）行不适用到期日，显示占位符「—」（口径同列表页）；
+    // 下 Ban 不设到期仍是「无到期日」。
+    expect(data.rows[1]!.expiresLabel).toBe("—");
     expect(data.rows[2]!.expiresLabel).toBe("无到期日");
     expect(data.rows.map((row) => row.operatorName)).toEqual([
       "Alice Ops",
