@@ -1,7 +1,6 @@
 import { normalizePhone } from "../auth/otp";
 import { paymentsForJobRows, requesterJobRows } from "../requester/job-rows";
 import type { RequesterJobRow } from "../requester/job-rows";
-import { hiddenFromRequesterList } from "../requester/list-visibility";
 import { parsePaymentLimitCents } from "./payment-limit";
 import {
   OrganizationMemberExistsError,
@@ -332,11 +331,18 @@ export interface Organizations {
     userId: string,
   ): Promise<{ orgId: string; name: string; role: "admin" | "member" }[]>;
   /**
-   * Organization 名下的全部 Job（#186，ADR 0007）：所有 Member 发布的
-   * （requesterId = orgId），不含 Member 以个人名义发布的。成员校验不
-   * 在 core（放命令层），这里不做权限判断。
+   * Organization 名下 Job 的当前页（#186，#3616 拆 2，ADR 0007）：所有
+   * Member 发布的（requesterId = orgId），不含 Member 以个人名义发布的；
+   * Requester 隐藏过的支付失败单不出现、也不计入 total（#1413，排除在
+   * Repository 的查询里做）。排序同 Repository：publishedAt 倒序、同秒
+   * id 升序。成员校验不在 core（放命令层），这里不做权限判断。
+   * #3616：按 Requester 分页取本页 Job，查库次数固定，不随这个
+   * Organization 名下与全平台的 Job 数增长（#1101）。
    */
-  listJobRows(orgId: string): Promise<RequesterJobRow[]>;
+  listJobRowsPage(
+    orgId: string,
+    page: { limit: number; offset: number },
+  ): Promise<{ rows: RequesterJobRow[]; total: number }>;
   /**
    * 管理员授权某个 Member 使用 Organization 的共享付款方式并设单张
    * 上限（#865，ADR 0010）：raw 是表单值（不可信），非法一律
@@ -761,30 +767,31 @@ export function createOrganizations(deps: OrganizationsDeps): Organizations {
       }));
     },
 
-    async listJobRows(orgId) {
-      // #48 的决定：不在 Repository 加按 Requester 查询的方法，Job 整表
-      // 取回后在内存里过滤（requesterJobRows 按 requesterId = orgId 挑出
-      // Organization 名下的 Job，与 Member 个人发布的区分开）。
-      const jobs = await repo.listJobs();
-      // Requester 隐藏过的支付失败单不再列出（#1413）：过滤在付款查询
-      // 与拼行之前，同个人列表（app/routes/requester.jobs.tsx）。
-      const visibleJobs = jobs.filter((job) => !hiddenFromRequesterList(job));
-      // Assignment 与账本分录只按 Organization 名下的 Job 一次查回
-      //（#3539，账本按单批量读是 #3573；写法同 requester.jobs.tsx）：
-      // listJobs 整表读出、含全平台别的 Requester 的单，先筛出
-      // requesterId = orgId 的单再查，jobIds 不随全表 Job 数增长；
-      // requesterJobRows 本就只取这些单，展示不变。
-      const orgJobIds = visibleJobs
-        .filter((job) => job.requesterId === orgId)
-        .map((job) => job.id);
+    async listJobRowsPage(orgId, { limit, offset }) {
+      // #3616：按 Requester 分页取——只从仓库取本页 Job（requesterId =
+      // orgId，隐藏过的支付失败单在查询里排除，#1413），不再整表读 Job
+      // （#48 的旧决定由父票 #3616 推翻，见 app/core/ports/job.ts 的
+      // listRequesterJobsPage）。total 是排除后的总数，页面按它算页数。
+      const { jobs, total } = await repo.listRequesterJobsPage({
+        requesterIds: [orgId],
+        limit,
+        offset,
+      });
+      // Assignment 与账本分录只按本页 Job 一次查回（#3539，账本按单
+      // 批量读是 #3573；写法同 requester.jobs.tsx）：jobIds 至多一页的
+      // 量，不随全表 Job 数增长。
+      const jobIds = jobs.map((job) => job.id);
       const [assignments, ledger] = await Promise.all([
-        repo.listAssignmentsForJobs(orgJobIds),
-        repo.listLedgerEntriesForJobs(orgJobIds),
+        repo.listAssignmentsForJobs(jobIds),
+        repo.listLedgerEntriesForJobs(jobIds),
       ]);
       // 待付款 / 支付失败的单还没记账（#695 决定 Q1=A）：金额取付款记录，
-      // 只取 Organization 名下的候选，一次批量取回。
-      const payments = await paymentsForJobRows(repo, visibleJobs, [orgId]);
-      return requesterJobRows(orgId, visibleJobs, assignments, ledger, payments);
+      // 只取本页里的候选，一次批量取回。
+      const payments = await paymentsForJobRows(repo, jobs, [orgId]);
+      return {
+        rows: requesterJobRows(orgId, jobs, assignments, ledger, payments),
+        total,
+      };
     },
   };
 }

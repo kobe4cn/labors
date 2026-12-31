@@ -22,7 +22,7 @@
 //   其标记，决定 A；目标不是 Worker 账号 404、kind 非法 400）；
 //   registerOrganization / addOrganizationMember /
 //   removeOrganizationMember / listOrganizationJobs（Organization 名下的
-//   全部 Job）；worker → grab / checkIn / submitCompletionEvidence /
+//   Job，按页取）；worker → grab / checkIn / submitCompletionEvidence /
 //   raiseDispute（#657 起可附说明与 0–5 张照片，带 input 时需接
 //   disputes，不带 input 的旧调用照旧不写记录）/ proposeVariation
 //   （#399，checkedIn 的自己单上提出 Variation）/
@@ -889,11 +889,15 @@ export interface Commands {
     { orgId: string; name: string; role: "admin" | "member" }[]
   >;
   /**
-   * Member（含管理员）列出 Organization 名下的全部 Job——所有 Member
+   * Member（含管理员）列出 Organization 名下 Job 的当前页——所有 Member
    * 发布的，不含个人名义发布的（#186，ADR 0007：列表对全体 Member 可
-   * 见，成员关系每次实时查）。
+   * 见，成员关系每次实时查）。分页参数可选（#3616 拆 2）：不传取第 1
+   * 页、每页 50 条；返回 `{ rows, total }`，total 供页面算页数。
    */
-  listOrganizationJobs(orgId: string): Promise<RequesterJobRow[]>;
+  listOrganizationJobs(
+    orgId: string,
+    page?: { limit: number; offset: number },
+  ): Promise<{ rows: RequesterJobRow[]; total: number }>;
   /**
    * Requester 把 Worker 标为 Favorite 或 Block（#874；#740 起可选以
    * Organization 名义——凡是能以该组织名义发布 Job 的 Member 都能管理
@@ -1286,6 +1290,13 @@ function chatErrorResponse(error: unknown): unknown {
 /** 资金类裁决的白名单（#424）：submitMoneyVerdict 运行时不查 kind，
  * 乱写的值也会落库，命令层必须先做白名单校验。 */
 const MONEY_VERDICT_KINDS = ["payWorker", "refundRequester", "split"] as const;
+
+/**
+ * listOrganizationJobs 不带分页参数时的默认页（#3616 拆 2）：第 1 页、
+ * 每页 50 条——与页面路由的 ORG_JOBS_PAGE_SIZE 一致（既有调用方只传
+ * orgId，不加参数也能得到一页合理大小的数据）。
+ */
+const ORGANIZATION_JOBS_DEFAULT_PAGE = { limit: 50, offset: 0 };
 
 function isMoneyVerdictKind(value: unknown): value is MoneyVerdictKind {
   return MONEY_VERDICT_KINDS.some((kind) => kind === value);
@@ -3155,12 +3166,16 @@ export function commandsFor(
       denyIfNot("requester");
       return denyIfNoOrganizations().listMyOrganizations(user.id);
     },
-    async listOrganizationJobs(orgId) {
+    async listOrganizationJobs(orgId, page) {
       // 顺序同其他组织命令：先角色、再成员关系（orgIdIfMember 实时查库，
-      // 非法 orgId 含 NUL 也在这层挡下）、最后才碰仓库列表。
+      // 非法 orgId 含 NUL 也在这层挡下）、最后才碰仓库列表。分页参数
+      // 原样透传给 core（#3616 拆 2），由 Repository 校验范围。
       denyIfNot("requester");
       const id = await orgIdIfMember(orgId);
-      return denyIfNoOrganizations().listJobRows(id);
+      return denyIfNoOrganizations().listJobRowsPage(
+        id,
+        page ?? ORGANIZATION_JOBS_DEFAULT_PAGE,
+      );
     },
     // #874 / #740：顺序——先角色、再 kind 白名单、再成员关系
     // （requesterIdFor 实时查库，403 在进 core 之前，保证不写库），
