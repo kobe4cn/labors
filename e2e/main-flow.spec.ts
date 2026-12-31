@@ -28,6 +28,8 @@ import { t, type Lang } from "../app/i18n";
 import { fillTemplate } from "../app/i18n/template";
 import { CATEGORY_GROUPS } from "../app/worker/category-group";
 import { assertCents } from "../app/core/money";
+import { effectiveFeeRates } from "../app/core/fee-rates";
+import { quoteFees } from "../app/requester/fee-quote";
 import type { LedgerEntry } from "../app/core/ledger";
 import { preconditionOf } from "../app/core/marketplace/shared";
 import { EQUIPMENT_IDS } from "../app/core/equipment";
@@ -3183,6 +3185,147 @@ test.describe.serial("主链路", () => {
         [org.id],
       );
       await switchLang(page, "en", "/requester/jobs/new");
+    }
+  });
+
+  // #3722（#3658 拆 1，PAY-027）：以 Organization 名义发单的已授权 Member，
+  // 确认步骤按「价格 + Service Fee + 支付手续费」合计判断本人的单张上限。
+  // 上限取 NZ$450 那张单的合计（按当时生效费率现算，不写死金额，main-flow
+  // 前面追加过费率排期也不受影响）：填 NZ$470 进确认步骤超限——出现
+  // overLimit 提示、发布按钮禁用，review 回包里没有上限金额；返回改价成
+  // NZ$450（合计恰好等于上限，不算超）——提示消失、按钮可点。打收款实例
+  // （E2E_PAYMENT_BASE_URL）：主服务收款开关关着，确认步骤没有发布按钮。
+  // 新造的 Organization 绑上付款方式（#3309：没绑时按钮另被禁用），用例
+  // 结束删掉 requester-1 的 admin 关系，不影响后面按 requester-1 断言的
+  // Organization 列表。
+  test("发布页确认步骤：Organization Member 合计超单张上限时提示并禁用发布，等于上限时可发布（#3722）", async ({
+    browser,
+  }) => {
+    const paymentBaseUrl = process.env.E2E_PAYMENT_BASE_URL;
+    if (paymentBaseUrl === undefined) {
+      throw new Error(
+        "e2e 缺少 E2E_PAYMENT_BASE_URL：应由 npm run e2e（e2e/run.ts）注入收款实例地址",
+      );
+    }
+    const memberPhone = "+64210003722";
+    const member =
+      (await repo.getUserByPhone(memberPhone)) ??
+      (await repo.createUser({
+        phone: memberPhone,
+        role: "requester",
+        displayName: "E2E Limit Member 3722",
+      }));
+    const org = await seedE2eOrganization("E2E Per-job Limit Ltd");
+    await repo.addOrganizationMember({
+      orgId: org.id,
+      userId: member.id,
+      role: "member",
+    });
+    const category = (await repo.getCategory("gardening"))!;
+    const rates = effectiveFeeRates(
+      await repo.listFeeRateSchedules(),
+      new Date(),
+    );
+    const totalOf = (price: number) => {
+      const quote = quoteFees(category, rates, assertCents(price));
+      return price + quote.serviceFeeCents + quote.paymentFeeCents;
+    };
+    const limitCents = totalOf(45_000);
+    expect(totalOf(47_000)).toBeGreaterThan(limitCents);
+    await repo.setOrganizationMemberPaymentLimit(
+      org.id,
+      member.id,
+      assertCents(limitCents),
+    );
+    await repo.setOrganizationStripeCustomer(org.id, "cus_e2e3722");
+    expect(
+      await repo.setOrganizationPaymentMethod(org.id, "pm_e2e3722", null),
+    ).toBe(true);
+
+    const context = await browser.newContext({ baseURL: paymentBaseUrl });
+    const memberPage = await context.newPage();
+    try {
+      await loginSoon(memberPage, memberPhone, "/requester/jobs/new");
+      await waitForHydration(memberPage);
+
+      const publishAs = memberPage.getByRole("combobox", {
+        name: "Publish as",
+      });
+      await memberPage.getByLabel("Job title").fill("Per-job limit e2e");
+      await memberPage
+        .getByLabel("Description")
+        .fill("Trim the front hedge and take away clippings.");
+      await memberPage
+        .locator('select[name="categoryId"]')
+        .selectOption("gardening");
+      await expect(memberPage.locator('select[name="categoryId"]')).toHaveValue(
+        "gardening",
+      );
+      await memberPage.getByLabel("Street address").fill("120 Great South Road");
+      await memberPage.getByLabel("Suburb", { exact: true }).fill("Epsom");
+      await memberPage.getByLabel("City", { exact: true }).fill("Auckland");
+      await memberPage.getByLabel("Postcode").fill("1051");
+      await memberPage.getByLabel("Job price").fill("470");
+      await publishAs.selectOption({ label: "E2E Per-job Limit Ltd" });
+      await expect(publishAs).toHaveValue(org.id);
+
+      const isReviewPost = (response: { request(): Request; url(): string }) =>
+        response.request().method() === "POST" &&
+        new URL(response.url()).pathname.startsWith("/requester/jobs/new");
+      const overReview = memberPage.waitForResponse(isReviewPost);
+      await memberPage.getByRole("button", { name: "Confirm and pay" }).click();
+      const overResponse = await overReview;
+      expect(overResponse.status()).toBe(200);
+      // 上限金额不下发（验收标准 3）：回包里只有布尔值。
+      const overBody = await overResponse.text();
+      expect(overBody).toContain('"overLimit",true');
+      expect(overBody).not.toContain(String(limitCents));
+      await expect(
+        memberPage.getByText("Review your job", { exact: true }),
+      ).toBeVisible();
+      const overLimitAlert = memberPage.getByRole("alert").filter({
+        hasText: "This amount is over the Organization's per-job limit for you",
+      });
+      await expect(overLimitAlert).toHaveCount(1);
+      await expect(overLimitAlert).toContainText(
+        "Post at a lower price, or ask an admin to raise your limit.",
+      );
+      await expect(
+        memberPage.getByRole("button", { name: "Post at this price" }),
+      ).toBeDisabled();
+
+      // 返回改价：合计恰好等于上限，不算超。
+      const edited = memberPage.waitForResponse(isReviewPost);
+      await memberPage.getByRole("button", { name: "Change price" }).click();
+      expect((await edited).status()).toBe(200);
+      await expect(memberPage.getByLabel("Job price")).toHaveValue("470");
+      await memberPage.getByLabel("Job price").fill("450");
+      await expect(publishAs).toHaveValue(org.id);
+      const atLimitReview = memberPage.waitForResponse(isReviewPost);
+      await memberPage.getByRole("button", { name: "Confirm and pay" }).click();
+      expect((await atLimitReview).status()).toBe(200);
+      await expect(
+        memberPage.getByText("Review your job", { exact: true }),
+      ).toBeVisible();
+      await expect(
+        memberPage.getByText(formatNzd(assertCents(limitCents), "en"), {
+          exact: true,
+        }),
+      ).toBeVisible();
+      await expect(
+        memberPage.getByText(
+          "This amount is over the Organization's per-job limit for you",
+        ),
+      ).toHaveCount(0);
+      await expect(
+        memberPage.getByRole("button", { name: "Post at this price" }),
+      ).toBeEnabled();
+    } finally {
+      await context.close();
+      await pool.query(
+        "delete from organization_members where org_id = $1 and user_id = 'requester-1'",
+        [org.id],
+      );
     }
   });
 
