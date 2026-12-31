@@ -239,6 +239,34 @@ describe("recordGatewayRefundEvent：pending 退款确认成功后补发 jobRefu
     expect(errorSpy).not.toHaveBeenCalled();
   });
 
+  // REF-040：Stripe 的 event.created 只精确到秒，succeeded 之后同一秒
+  // 到达的 pending 事件被存储守卫挡住（状态只前进），后面真正的
+  // succeeded 再到时 previousStatus 仍是 succeeded，不补发第二条
+  // jobRefunded。
+  it("succeeded 后同秒晚到的 pending 被挡住：再来的 succeeded 不重复发 jobRefunded", async () => {
+    const setup = await seedRefundedJob();
+    // 派发当场已确认成功（通知由派发规则发过，这里只看 webhook 侧）
+    await recordGatewayRefundEvent(
+      { repo: setup.repo, notify: setup },
+      notice({ ledgerEntryId: "le-1", status: "succeeded", at: T1 }),
+    );
+    expect(notified(setup)).toEqual([]);
+    // 同一秒晚到的 refund.updated（pending）：被守卫挡住，不改变存储
+    await recordGatewayRefundEvent(
+      { repo: setup.repo, notify: setup },
+      notice({ ledgerEntryId: "le-1", status: "pending", at: T1 }),
+    );
+    // 之后的 succeeded：previousStatus 仍是 succeeded，不补发
+    await recordGatewayRefundEvent(
+      { repo: setup.repo, notify: setup },
+      notice({ ledgerEntryId: "le-1", status: "succeeded", at: T2 }),
+    );
+    expect(notified(setup)).toEqual([]);
+    expect(errorSpy).not.toHaveBeenCalled();
+    const [event] = await setup.repo.listGatewayRefundEvents();
+    expect(event.status).toBe("succeeded");
+  });
+
   it("external 退款（不带 ledgerEntryId）：不发；同设置的平台退款发一条", async () => {
     const repo = new InMemoryRepository();
     const notifier = new FakeNotifier();
