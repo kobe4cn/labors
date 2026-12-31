@@ -2949,6 +2949,7 @@ export function commandsFor(
         (row) => row.access.kind === "waiting",
       );
       const [tierOpensPriority, rated] = await Promise.all([
+        // Stryker disable next-line BooleanLiteral: 回退分支恒真是等价变异体——没有 waiting 行时每行都没有 opensAt 键，strip 对它是恒等，Tier 也照旧不算（#3646）。
         hasWaiting ? browse.tierAllowsPriority() : Promise.resolve(false),
         withRequesterRatings(pageRows),
       ]);
@@ -2957,6 +2958,7 @@ export function commandsFor(
       // 键（#744，不区分「是 Favorite」和「Tier 够」）。
       const rows = tierOpensPriority
         ? rated.map((row, index) => {
+            // Stryker disable next-line ConditionalExpression, OptionalChaining, BlockStatement: 三处都是等价变异体——strip 对没有 opensAt 键的行恒等（条件恒假 / 删掉 return 都一样），index 越界不可能（rated 与 pageRows 同长同序，?. 改 . 不崩）（#3646）。
             if (result.pageRows[index]?.access.kind !== "waiting") {
               return row;
             }
