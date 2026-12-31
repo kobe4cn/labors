@@ -12,7 +12,7 @@ import type {
   PaymentGateway,
   Repository,
 } from "./ports";
-import { RefundAlreadyCompletedError } from "./ports";
+import { RefundAlreadyCompletedError, isRefundRejectedError } from "./ports";
 import { refundedByIntent as computeRefundedByIntent } from "./refund-ledger";
 
 /**
@@ -646,10 +646,24 @@ export function refundDispatchRule(deps: {
             }
             return false;
           }
-          // 钱可能其实已经退出去、已退金额不确定：记下来跳过同一
-          // PaymentIntent 剩下的分录，再抛给分录级的兜底告警
-          uncertain.add(source.paymentIntentId);
-          throw error;
+          // Stripe 明确拒绝创建退款（#3633）：钱确定没退出去，不算
+          // uncertain——同一 PaymentIntent 后面的分录照常派发。拒绝不因
+          // 重试改变，当成本次调用同步返回 failed 处理：合成退款号（带
+          // 时间戳，事件主键不冲突、作废重派后再被拒也不冲突）走下面与
+          // 网关同步 failed 完全相同的落库路径；恢复靠 Operator 作废后重派
+          if (isRefundRejectedError(error)) {
+            console.error(
+              `refund rejected by gateway for entry ${entry.id} (job ${entry.jobId}, paymentIntent ${source.paymentIntentId}): ${error.name}${gatewayErrorDetail(error)}`,
+            );
+            reference = `rejected_${entry.id}_${now.getTime()}`;
+            refundStatus = "failed";
+            refundCreatedAt = now;
+          } else {
+            // 钱可能其实已经退出去、已退金额不确定：记下来跳过同一
+            // PaymentIntent 剩下的分录，再抛给分录级的兜底告警
+            uncertain.add(source.paymentIntentId);
+            throw error;
+          }
         }
         // 重放的是已作废的旧退款号：本轮放弃这条分录剩下的来源（只按来
         // 源顺序的前缀推进，同 uncertain 的道理），不写 part
@@ -901,10 +915,24 @@ export function refundDispatchRule(deps: {
             }
             continue;
           }
-          // 钱可能其实已经退出去、已退金额不确定：记下来跳过同一
-          // PaymentIntent 剩下的分录，再抛给分录级的兜底告警
-          uncertain.add(paymentIntentId);
-          throw error;
+          // Stripe 明确拒绝创建退款（#3633）：钱确定没退出去，不算
+          // uncertain——同一 PaymentIntent 后面的分录照常派发。拒绝不因
+          // 重试改变，当成本次调用同步返回 failed 处理：合成退款号（带
+          // 时间戳，事件主键不冲突、作废重派后再被拒也不冲突）走下面与
+          // 网关同步 failed 完全相同的落库路径；恢复靠 Operator 作废后重派
+          if (isRefundRejectedError(error)) {
+            console.error(
+              `refund rejected by gateway for entry ${entry.id} (job ${entry.jobId}, paymentIntent ${paymentIntentId}): ${error.name}${gatewayErrorDetail(error)}`,
+            );
+            reference = `rejected_${entry.id}_${now.getTime()}`;
+            refundStatus = "failed";
+            refundCreatedAt = now;
+          } else {
+            // 钱可能其实已经退出去、已退金额不确定：记下来跳过同一
+            // PaymentIntent 剩下的分录，再抛给分录级的兜底告警
+            uncertain.add(paymentIntentId);
+            throw error;
+          }
         }
         // 重放的是已作废的旧退款号：不写 gateway_refunds、不写差额
         if (isReplayedVoidedRefund(entry, paymentIntentId, reference)) {
@@ -990,7 +1018,7 @@ export function refundDispatchRule(deps: {
             ? ""
             : `, paymentIntent ${paymentIntentId}`;
         console.error(
-          `refund dispatch failed for entry ${entry.id} (job ${entry.jobId}${paymentIntentPart}): ${errorName}`,
+          `refund dispatch failed for entry ${entry.id} (job ${entry.jobId}${paymentIntentPart}): ${errorName}${gatewayErrorDetail(error)}`,
         );
         // 抛到兜底的整条被挡（#2886）：网关失败、查付款记录失败、核对
         // 抛错、差额写不成（一分没退）等，轮末不发该 Job 的通知
@@ -1176,4 +1204,30 @@ export function refundDispatchRule(deps: {
 /** 错误类型名（Error 取 name，非 Error 取 typeof）：日志不打 message，可能含隐私。 */
 function errorNameOf(error: unknown): string {
   return error instanceof Error ? error.name : typeof error;
+}
+
+/**
+ * 网关错误的 type/code/message（#3631 owner 补充）：真实 SDK 下 Stripe
+ * 错误的 name 都是 "Error"，只打 name 看不出原因。错误带字符串 type 或
+ * code（Stripe 错误、RefundRejectedError）时追加这几项；message 是网关
+ * 返回的文案，其中形如 pi_xxx / ch_xxx 的对象 ID 遮成「前缀_***」，截断
+ * 到 200 字。别的错误不追加（message 可能含隐私）。
+ */
+function gatewayErrorDetail(error: unknown): string {
+  if (typeof error !== "object" || error === null) {
+    return "";
+  }
+  const { type, code } = error as { type?: unknown; code?: unknown };
+  if (typeof type !== "string" && typeof code !== "string") {
+    return "";
+  }
+  const message =
+    error instanceof Error
+      ? error.message
+          .replace(/\b([a-z]{2,8})_[A-Za-z0-9]{6,}\b/g, "$1_***")
+          .slice(0, 200)
+      : "";
+  const typePart = typeof type === "string" ? type : "-";
+  const codePart = typeof code === "string" ? code : "-";
+  return ` type=${typePart} code=${codePart} message=${JSON.stringify(message)}`;
 }

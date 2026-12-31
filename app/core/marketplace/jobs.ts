@@ -202,9 +202,11 @@ export type PaymentFailureReason = (typeof PAYMENT_FAILURE_REASONS)[number];
 
 /**
  * 网关 webhook 事件带回的扣款金额与币种（#1126，#523 决定 1 (c)）：
- * 只用来在付款记录没有 intent 时把事件关联到本单，不用来记账（记账
- * 只取付款记录的 price / fee）。三项都可缺省——事件里没有、或类型不
- * 对时省略；金额、币种缺了就按不符处理，customer 见下。
+ * 在付款记录没有 intent 时把事件关联到本单；intent 一致的 succeeded
+ * 也用它核对金额与币种（SYS-041），都不用来记账（记账只取付款记录的
+ * price / fee）。三项都可缺省——事件里没有、或类型不对时省略；金额、
+ * 币种缺了就按不符处理，customer 见下。整个 charged 缺省（不传）表示
+ * 进程内的可信调用（Fake 网关、付款对账），不做金额币种核对。
  */
 export interface ChargedAmount {
   /** 事件里的金额，最小货币单位（新西兰分），与付款记录的 price + fee + paymentFee（三项合计）同单位。 */
@@ -813,7 +815,10 @@ export interface JobCommands {
    *
    * Top-up 不存在、intent 为空或与事件不一致时打 topup-intent-mismatch
    * 告警后返回、什么都不写（#2068）——applied / refunded 的重投要幂等，
-   * 也绝不对不认识的 intent 退款。
+   * 也绝不对不认识的 intent 退款。事件带的金额币种（charged）与记录
+   * 不符时同样只打 topup-intent-mismatch、不退款不改状态不记账
+   *（SYS-041）：核对放在任何退款判断之前，对金额不明的钱自动退款
+   * 风险更大，交人工对账。charged 缺省表示进程内的可信调用，不核对。
    *
    * 到账时已不能生效就自动全额退回（#2066，ADR 0018「到账时已不能
    * 生效就自动退回」）：Price Change 的 Top-up 已 void、Job 已不是
@@ -833,7 +838,11 @@ export interface JobCommands {
    * 重做。webhook 按 metadata.topUpId 分派到这里，不再落进首次付款的
    * confirmJobPayment，也就不会误报 payment-intent-mismatch。
    */
-  confirmTopUp(topUpId: string, paymentIntentId: string): Promise<void>;
+  confirmTopUp(
+    topUpId: string,
+    paymentIntentId: string,
+    charged?: ChargedAmount,
+  ): Promise<void>;
   /**
    * 支付失败结算（#692）：把 pendingPayment 的 Job 转 paymentFailed、
    * 不记账（#517：Job 不发布，资金没动）。只有这次真的转移了状态才
@@ -1088,7 +1097,9 @@ export function createJobCommands(ctx: MarketplaceContext): JobCommands {
 
   /**
    * 传了 intent 时核对本单的付款记录（#519 决定 A）：记录上的 intent
-   * 与事件的一致才推进。记录还没有 intent 时按事件带回的金额币种
+   * 与事件的一致才推进；succeeded 且带 charged 时还核对金额币种与
+   * 记录一致（SYS-041，failed 不核对——不推进记账，金额没有意义）。
+   * 记录还没有 intent 时按事件带回的金额币种
    * 兜底关联（#1126，#523 决定 1 (c)）：离线扣款时 intent id 存库
    * 失败、Job 留在 pendingPayment，webhook 只能靠 metadata.jobId 找到
    * 本单，所以再核对 Job 状态、金额（付款记录的三项合计 price + fee +
@@ -1116,6 +1127,20 @@ export function createJobCommands(ctx: MarketplaceContext): JobCommands {
         callback,
       });
     if (payment?.paymentIntentId === paymentIntentId) {
+      // intent 一致的 succeeded 也核对金额币种（SYS-041）：金额少 1 分
+      // 或币种不同的事件不能确认收款、不能记账，与 intent 不一致同一
+      // 处理——告警后不推进，交人工对账。charged 缺省是进程内的可信
+      // 调用（Fake 网关、对账），不核对；传了但字段缺了按不符处理。
+      // failed 不核对：不推进记账，金额没有意义。
+      if (
+        callback === "succeeded" &&
+        charged !== undefined &&
+        (charged.amount !== paymentTotal(payment) ||
+          charged.currency !== "nzd")
+      ) {
+        mismatch();
+        return undefined;
+      }
       return payment;
     }
     if (payment === undefined || payment.paymentIntentId !== undefined) {
@@ -1288,6 +1313,30 @@ export function createJobCommands(ctx: MarketplaceContext): JobCommands {
   }
 
   /**
+   * Top-up 到账时的金额币种核对（SYS-041，口径同 paymentIntentMatches
+   * 的 intent 一致分支）：事件金额要与 Top-up 记录上的三项合计
+   *（amount + fee + paymentFee，照 paymentTotal）一致、币种是小写
+   * nzd。charged 缺省表示进程内的可信调用（Fake 网关、付款对账），
+   * 不核对；传了但字段缺了按不符处理。
+   */
+  function topUpChargedMatches(
+    topUp: Pick<TopUp, "amount" | "fee" | "paymentFee">,
+    charged: ChargedAmount | undefined,
+  ): boolean {
+    if (charged === undefined) {
+      return true;
+    }
+    return (
+      charged.amount ===
+        paymentTotal({
+          price: topUp.amount,
+          fee: topUp.fee,
+          paymentFee: topUp.paymentFee,
+        }) && charged.currency === "nzd"
+    );
+  }
+
+  /**
    * Variation Top-up 的到账生效与退回（#1989，ADR 0018）：调用方已确认
    * Top-up 存在。顺序与退款口径同 Price Change 分支。查库次数：生效走
    * getAssignment + applyVariationTopUp 的一次事务；返回 undefined 时
@@ -1298,6 +1347,7 @@ export function createJobCommands(ctx: MarketplaceContext): JobCommands {
   async function confirmVariationTopUp(
     topUp: TopUp & { kind: "variation" },
     paymentIntentId: string,
+    charged?: ChargedAmount,
   ): Promise<void> {
     // 已 applied 的重投幂等（别的投递已生效，绝不能再退）；已
     // refunded 的不再退第二次。
@@ -1308,6 +1358,16 @@ export function createJobCommands(ctx: MarketplaceContext): JobCommands {
     // 对不认识的 PI 退款（webhook 事件可能属于别的对象），必须在任何
     // 退款判断之前。
     if (topUp.paymentIntentId !== paymentIntentId) {
+      opsAlert("topup-intent-mismatch", {
+        topUpId: topUp.id,
+        intentId: paymentIntentId,
+      });
+      return;
+    }
+    // 金额币种不符与 intent 不一致同一处理（SYS-041）：打同一个告警
+    // 后直接返回，仍要在 void 退款等任何退款判断之前——不退款、不改
+    // 状态、不记账，交人工对账。
+    if (!topUpChargedMatches(topUp, charged)) {
       opsAlert("topup-intent-mismatch", {
         topUpId: topUp.id,
         intentId: paymentIntentId,
@@ -2447,7 +2507,7 @@ export function createJobCommands(ctx: MarketplaceContext): JobCommands {
       }
     },
 
-    async confirmTopUp(topUpId, paymentIntentId) {
+    async confirmTopUp(topUpId, paymentIntentId, charged) {
       // 重投幂等的基准先查 Top-up（查库次数固定：getTopUp + 各分支自己的
       // 读与一次事务，见 confirmVariationTopUp 与下面 Price Change 分支）。
       // 查不到说明 Stripe 有一笔带 topUpId 的到账、库里却没有对应记录：
@@ -2464,7 +2524,7 @@ export function createJobCommands(ctx: MarketplaceContext): JobCommands {
       // Variation 的生效走它自己的分支（#1989）：条件不满足时钱要退回，
       // 不能照旧静默。
       if (topUp.kind === "variation") {
-        await confirmVariationTopUp(topUp, paymentIntentId);
+        await confirmVariationTopUp(topUp, paymentIntentId, charged);
         return;
       }
       // 不认识的 kind（类型上到不了）：没有可生效、也无从退起的对象，
@@ -2481,6 +2541,16 @@ export function createJobCommands(ctx: MarketplaceContext): JobCommands {
       // 对不认识的 PI 退款（webhook 事件可能属于别的对象），必须在任何
       // 退款判断之前。
       if (topUp.paymentIntentId !== paymentIntentId) {
+        opsAlert("topup-intent-mismatch", {
+          topUpId,
+          intentId: paymentIntentId,
+        });
+        return;
+      }
+      // 金额币种不符与 intent 不一致同一处理（SYS-041）：打同一个告警
+      // 后直接返回，仍要在 void 退款等任何退款判断之前——不退款、不改
+      // 状态、不记账，交人工对账。
+      if (!topUpChargedMatches(topUp, charged)) {
         opsAlert("topup-intent-mismatch", {
           topUpId,
           intentId: paymentIntentId,
