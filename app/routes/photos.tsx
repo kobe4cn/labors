@@ -38,6 +38,7 @@ import { requireUser } from "../auth/session.server";
 import type { AuditEntry } from "../core/audit-log";
 import { getServerAuditLog } from "../core/audit-log.server";
 import { canViewAssignmentNow } from "../core/assignment-view";
+import { currentAssignmentForJob } from "../core/marketplace";
 import {
   canViewJobPhoto,
   workerPhotoAccessFor,
@@ -170,7 +171,7 @@ export async function loader({ params, request }: Route.LoaderArgs) {
               repo,
               job,
               user,
-              onJob.find((a) => a.abandonedAt === undefined),
+              currentAssignmentForJob(onJob, job.id),
             );
           }
           if (
