@@ -8,6 +8,10 @@
 // 走同一错误页，lang 由 entry.server 补）；general Operator 打开财务页得
 // 403 中文错误页（顶栏照常渲染）；跨站 Origin 的 POST 被框架先以 400
 // 拒绝属预期行为（PERM-040/061），不要求 403。
+//
+// #3665 加一条：general Operator 在财务专属页的 action 上 POST——action
+// 抛的 403 不走 root loader，lang 由 entry.server 补写，错误页同样中文，
+// 响应状态行是标准的 Forbidden。
 import { expect, test } from "@playwright/test";
 
 import { repo } from "./support/db";
@@ -105,11 +109,51 @@ test.describe.serial("错误页", () => {
     await expect(page.getByLabel("语言")).toBeVisible();
   });
 
+  // #3665（验收标准 2）：中文 general Operator 在财务专属页的 action 上
+  // POST——requireOperator 在 action 里抛的 403 不走 root loader，lang 靠
+  // entry.server 补写（#3665），错误页整体中文；响应的状态行是标准的
+  // Forbidden（entry.server 显式写，dev / 生产一致），不是框架给没带
+  // statusText 的 data() 兜底的 "Internal Server Error"。
+  test("中文 general Operator 在财务专属页 action 上 POST：403 中文错误页、statusText Forbidden", async ({
+    page,
+  }) => {
+    await login(page, GENERAL_OPERATOR.phone, "/");
+    await switchLang(page, "zh-CN");
+    await expect(page.getByLabel("语言")).toBeVisible();
+
+    // requireOperator(request, "finance") 在 action 里最先校验权限（先于
+    // 表单校验与写库，#3644 拆 1 的顺序）：Job id 不存在也停在 403，
+    // POST 无副作用。原生表单 POST 走文档请求路径（带本站 Origin，过
+    // 框架 CSRF 检查），与上面 405 的两条用例同款。
+    const response = page.waitForResponse(
+      (response) =>
+        new URL(response.url()).pathname ===
+        "/operator/jobs/job-e2e-3665/refunds",
+    );
+    await page.evaluate(() => {
+      const form = document.createElement("form");
+      form.method = "post";
+      form.action = "/operator/jobs/job-e2e-3665/refunds";
+      document.body.appendChild(form);
+      form.submit();
+    });
+
+    const forbidden = await response;
+    expect(forbidden.status()).toBe(403);
+    expect(forbidden.statusText()).toBe("Forbidden");
+    await expect(page.locator("html")).toHaveAttribute("lang", "zh-CN");
+    // error.403 的中文标题按元素断言（EmptyState 把标题渲染成 h1）。
+    await expect(
+      page.getByRole("heading", { level: 1, name: "没有权限访问这个页面" }),
+    ).toBeVisible();
+  });
+
   // #3304（PERM-040/061）：带跨站 Origin 的写请求由 React Router 的 action
   // CSRF 检查先以 400 拒绝（先于 action 执行，拒绝本身有效、无副作用）。
   // 这是预期行为，不要求改成 403；POST 的目标必须是「有组件的路由」——
   // resource 路由（如 /lang，无组件无 ErrorBoundary）走 handleResourceRequest、
-  // 不经过框架检查，由各自 action 里的 rejectCrossSitePost 回 403 守住。
+  // 不经过框架检查，由各自 action 里的 rejectCrossSitePost 守住：跨站
+  // Origin 回空体 400，Referer 或无来源头仍 403（#3638）。
   // 框架检查只比 Origin 头，所以请求必须真的带跨站 Origin（真实浏览器的
   // 跨站表单 POST 一定带）。page.request 不是浏览器、带不上 Origin；浏览器
   // 内 fetch 又禁改 Origin——因此用 Node 的 fetch 直发（测试进程没有禁头
@@ -132,7 +176,8 @@ test.describe.serial("错误页", () => {
 
     expect(response.status).toBe(400);
     // 响应体固定是框架的 "Bad Request"：证明拒绝发生在框架层（app 层的
-    // rejectCrossSitePost 回的是空体 403，到不了这行就说明分层变了）。
+    // rejectCrossSitePost 回的是空体 400/403，靠响应体是不是空串区分是哪
+    // 一层拦下；到不了这行就说明分层变了）。
     expect(await response.text()).toBe("Bad Request");
   });
 });

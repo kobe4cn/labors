@@ -687,3 +687,38 @@ describe("Recovery 通知文案（#3328）", () => {
     );
   });
 });
+
+// WAR-046（#3663）：另派返修通知说明平台已安排其他工人返修，不能复用
+// Guarantee 赔付文案（「The platform paid a warranty refund…」）。文案
+// 带 {title}，退款、金额一概不出现（#27 的红线）。
+describe("另派返修通知文案（#3663）", () => {
+  it.each(SUPPORTED_LANGS)("%s 文案带 {title} 且不写退款、金额", (lang) => {
+    const message =
+      dictionaries[lang]["notifications.event.warrantyRepairReassigned"];
+    expect(message).toContain("{title}");
+    // 金额一概不出现（#27 的红线）：没有 {amount} 占位、amount 字样、
+    // 货币符号，也没有任何金额数字（模板里连年份、数量都不带数字）。
+    expect(message).not.toContain("{amount}");
+    expect(message).not.toContain("amount");
+    expect(message).not.toContain("Amount");
+    expect(message).not.toContain("$");
+    expect(message).not.toMatch(/\d/);
+    // 父议题 WAR-046：不能写退款。
+    expect(message).not.toContain("refund");
+    expect(message).not.toContain("Refund");
+    expect(message).not.toContain("退款");
+    expect(message).not.toContain("金额");
+  });
+
+  it("zh-CN 文案说明平台已安排其他工人返修", () => {
+    expect(t("zh-CN", "notifications.event.warrantyRepairReassigned")).toBe(
+      "平台已为工单「{title}」安排其他工人返修。",
+    );
+  });
+
+  it("en 文案说明平台已安排其他工人返修", () => {
+    expect(t("en", "notifications.event.warrantyRepairReassigned")).toBe(
+      'The platform has arranged another worker to carry out the warranty repair for "{title}".',
+    );
+  });
+});

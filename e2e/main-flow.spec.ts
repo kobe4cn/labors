@@ -1382,6 +1382,29 @@ test.describe.serial("主链路", () => {
     ]);
   });
 
+  // #3638：地址查询资源路由的跨站拒绝码与 /lang、/logout（#3637）一致：
+  // 带 requester-1 会话、外站 Origin / Origin: null 回空体 400，只带外站
+  // Referer、不带任何来源头仍空体 403；都不调上游（桩的请求记录不变）。
+  test("地址查询资源路由跨站 POST：外站 Origin / Origin: null 400，外站 Referer 与无来源头 403，不调上游（#3638）", async () => {
+    const page = requesterPage!;
+    const requestsBefore = await stubRequests();
+    const cases: Array<[string, Record<string, string>, 400 | 403]> = [
+      ["外站 Origin", { Origin: "https://evil.example" }, 400],
+      ["Origin: null", { Origin: "null" }, 400],
+      ["只带外站 Referer", { Referer: "https://evil.example/page" }, 403],
+      ["不带任何来源头", {}, 403],
+    ];
+    for (const [label, headers, expected] of cases) {
+      const response = await page.request.post("/requester/address-lookup", {
+        form: { intent: "suggest", q: "Queen St" },
+        headers,
+      });
+      expect(response.status(), `${label}：状态码`).toBe(expected);
+      expect(await response.text(), `${label}：空响应体`).toBe("");
+    }
+    expect(await stubRequests()).toEqual(requestsBefore);
+  });
+
   test("发布页：生产构建没有支付网关，显示 Online payments are not available yet", async () => {
     const page = requesterPage!;
     await page.goto("/requester/jobs/new");
@@ -22753,7 +22776,7 @@ test.describe.serial("主链路", () => {
 
   // #2459（资料页城区选择 1/4）：Worker 专用的城区名单资源路由
   // /worker/suburbs（只收 POST，城市不进 URL）。在浏览器里带各角色的会话
-  // 直接 fetch：未登录 401、Requester / general Operator 403、跨站来源 403；
+  // 直接 fetch：未登录 401、Requester / general Operator 403、跨站来源 400；
   // worker-1 按城市拿到 LINZ 城区名（Auckland 含 Manukau City Centre、不含
   // Takanini 的 Conifer Grove），大小写与首尾空格不影响，非法城市空列表，
   // 只回名称、Cache-Control: private, no-store。再在资料页伪造提交不存在
@@ -22787,7 +22810,7 @@ test.describe.serial("主链路", () => {
     );
   }
 
-  test("城区名单接口：未登录 401、Requester 与 Operator 403、跨站 403，Worker 按城市拿 LINZ 城区名；资料页伪造 Manukau + Auckland 仍 notFound（#2459）", async ({
+  test("城区名单接口：未登录 401、Requester 与 Operator 403、跨站 Origin 400 / Referer 与无来源头 403，Worker 按城市拿 LINZ 城区名；资料页伪造 Manukau + Auckland 仍 notFound（#2459）", async ({
     browser,
   }) => {
     const anonymous = await browser.newContext({
@@ -22826,13 +22849,23 @@ test.describe.serial("主链路", () => {
       await login(page, WORKER_PHONE, "/worker/me");
     }
 
-    // 跨站：带 worker-1 会话 cookie、但 Origin 是别的站点 → 403 无 body。
-    const crossSite = await page.request.post(SUBURBS_PATH, {
-      form: { city: "Auckland" },
-      headers: { Origin: "https://evil.example" },
-    });
-    expect(crossSite.status()).toBe(403);
-    expect(await crossSite.text()).not.toContain("Manukau");
+    // 跨站（#3638）：带 worker-1 会话 cookie，外站 Origin / Origin: null →
+    // 空体 400，与 /lang、/logout（#3637）一致；只带外站 Referer、不带任何
+    // 来源头仍空体 403。名单不外泄（空体已覆盖）。
+    const crossSiteCases: Array<[string, Record<string, string>, 400 | 403]> = [
+      ["外站 Origin", { Origin: "https://evil.example" }, 400],
+      ["Origin: null", { Origin: "null" }, 400],
+      ["只带外站 Referer", { Referer: "https://evil.example/page" }, 403],
+      ["不带任何来源头", {}, 403],
+    ];
+    for (const [label, headers, expected] of crossSiteCases) {
+      const crossSite = await page.request.post(SUBURBS_PATH, {
+        form: { city: "Auckland" },
+        headers,
+      });
+      expect(crossSite.status(), `${label}：状态码`).toBe(expected);
+      expect(await crossSite.text(), `${label}：空响应体`).toBe("");
+    }
 
     const results = await postSuburbs(page, [
       "Auckland",
@@ -26140,6 +26173,21 @@ test.describe.serial("主链路", () => {
           response.request().method() === "POST" &&
           new URL(response.request().url()).pathname === `${path}.data`,
       );
+    // 双击防重（#3643）：记下此后发往该路由的全部 POST 请求（不等响应），
+    // 断言恰好几次用。
+    const collectPosts = (path: string) => {
+      const posts: Request[] = [];
+      page.on("request", (request) => {
+        const { pathname } = new URL(request.url());
+        if (
+          request.method() === "POST" &&
+          (pathname === path || pathname === `${path}.data`)
+        ) {
+          posts.push(request);
+        }
+      });
+      return posts;
+    };
     const lineOf = async (lineId: string) =>
       (await repo.listPayoutLines()).find((line) => line.id === lineId);
     const resultsOn = async (lineId: string) =>
@@ -26397,16 +26445,25 @@ test.describe.serial("主链路", () => {
     await runButton.click();
     await expect(dialog.getByText("Workers to pay: 1")).toBeVisible();
     await expect(dialog.getByText("Actual payout: NZ$120.00")).toBeVisible();
+    // #3643（POUT-011）：确认按钮双击只发一次 POST、照常建批，不出现
+    // 「打款金额已变化」类 409 提示。fetcher.submit 的 POST 在下一拍才发出，
+    // 先 poll 等它出现，页面落定后再锁死恰好一次（防重缺失时是 2）。
+    const runPosts = collectPosts("/operator/payouts");
     const payoutPost = recordPost("/operator/payouts");
     await dialog
       .getByRole("button", { name: "Confirm payout NZ$120.00" })
-      .click();
-    await payoutPost;
+      .dblclick();
+    expect((await payoutPost).status()).toBe(200);
+    await expect.poll(() => runPosts.length).toBe(1);
     await expect(dialog).toBeHidden();
+    await expect(
+      page.getByRole("alert").filter({ hasText: "The payout amount has changed" }),
+    ).toHaveCount(0);
     const created = (await repo.listPayouts()).filter(
       (payout) => !payoutsBefore.some((before) => before.id === payout.id),
     );
     expect(created).toHaveLength(1);
+    expect(runPosts).toHaveLength(1);
     // #3315：库里已有第一批（worker-1 的行），第二批执行后补写的 payout.run
     // 只按本批次的行去重——恰好一条、主体是本批唯一的 Worker，不混入
     // 前一批的 worker-1。
@@ -26491,13 +26548,59 @@ test.describe.serial("主链路", () => {
       "Pending transfer",
     );
 
-    await failedRow.getByLabel("Failure reason").fill("Account closed");
+    // #3643（POUT-022）：原因框填 501 字——不被截断，计数 501/500、出现
+    // 超长提示、「转账失败」按钮禁用，硬点也不发请求；行仍是待转账。截
+    // 1440×900 整页图（主链路视口 1280，截完恢复）。
+    const failureReason = failedRow.getByLabel("Failure reason");
+    const failButton = failedRow.getByRole("button", {
+      name: "Transfer failed",
+      exact: true,
+    });
+    const overlongHint =
+      "The failure reason is over the 500-character limit. Shorten it to record the result.";
+    await failureReason.fill("");
+    await expect(
+      failedRow.getByText("0/500 characters", { exact: true }),
+    ).toBeVisible();
+    await failureReason.fill("a".repeat(501));
+    await expect(failureReason).toHaveValue("a".repeat(501));
+    await expect(
+      failedRow.getByText("501/500 characters", { exact: true }),
+    ).toBeVisible();
+    await expect(failedRow.getByText(overlongHint)).toBeVisible();
+    await expect(failButton).toBeDisabled();
+    const recordPosts = collectPosts(failedBatchPath);
+    await failButton.click({ force: true });
+    const viewportBefore = page.viewportSize()!;
+    await page.setViewportSize({ width: 1440, height: 900 });
+    await fullPageScreenshot(
+      page,
+      "test-results/payout-3643-reason-501-hint-1440-en.png",
+    );
+    await page.setViewportSize(viewportBefore);
+    expect(recordPosts).toHaveLength(0);
+    await expect(failedRow.getByRole("cell").nth(7)).toHaveText(
+      "Pending transfer",
+    );
+    expect(await resultsOn(failedLineId)).toEqual([]);
+
+    // #3643（POUT-011）：改成正常原因后双击「转账失败」——只发一次 POST，
+    // 不出现「该行已有结果」（409 alreadyRecorded）提示。
+    await failureReason.fill("Account closed");
+    await expect(failedRow.getByText(overlongHint)).toHaveCount(0);
+    await expect(failButton).toBeEnabled();
     const failedPost = recordPost(failedBatchPath);
-    await failedRow
-      .getByRole("button", { name: "Transfer failed", exact: true })
-      .click();
+    await failButton.dblclick();
     expect((await failedPost).status()).toBe(200);
     await expect(failedRow.getByRole("cell").nth(7)).toHaveText("Failed");
+    await expect(
+      page
+        .getByRole("alert")
+        .filter({ hasText: "This line already has a transfer result" }),
+    ).toHaveCount(0);
+    // Form 提交的 POST 在下一拍才发出：先 poll 等它出现，登记结果落定后
+    // 再锁死恰好一次（防重缺失时是 2）。
+    await expect.poll(() => recordPosts.length).toBe(1);
     const failedRecord = failedRow.getByRole("cell").nth(8);
     await expect(failedRecord.locator("dt")).toHaveText([
       "Operator",
@@ -26510,6 +26613,7 @@ test.describe.serial("主链路", () => {
       "Account closed",
     ]);
     await expect(failedRow.locator("form")).toHaveCount(0);
+    expect(recordPosts).toHaveLength(1);
     expect(await lineOf(failedLineId)).toMatchObject({ status: "failed" });
     expect(await resultsOn(failedLineId)).toMatchObject([
       { outcome: "failed", reason: "Account closed", operatorId: "operator-1" },
@@ -30124,6 +30228,45 @@ test.describe.serial("主链路", () => {
         exact: true,
       }),
     ).toHaveCount(0);
+
+    // 3c. #3647（WAR-044，方案 A）：入口隐藏之外，后端也拒绝。requester-1
+    //     在详情页里现建原生表单伪造 POST intent=raiseWarrantyClaim：回
+    //     409，页面出现与额度用尽说明同文案的 alert；本单 Claim 数不变、
+    //     原 Worker 没收到新通知（不建 Claim、不发通知）。
+    const claimCountOf = async () => {
+      const { rows } = await pool.query<{ count: string }>(
+        `select count(*) from warranty_claims where job_id = $1`,
+        [job.id],
+      );
+      return Number(rows[0].count);
+    };
+    const workerNoticeCountOf = async () => {
+      const { rows } = await pool.query<{ count: string }>(
+        `select count(*) from notifications where user_id = $1`,
+        [claimWorker.id],
+      );
+      return Number(rows[0].count);
+    };
+    const claimsBeforeForged = await claimCountOf();
+    const noticesBeforeForged = await workerNoticeCountOf();
+    const forgedResponse = requester.waitForResponse(
+      (response) =>
+        response.request().method() === "POST" &&
+        new URL(response.url()).pathname === requesterJobUrl,
+    );
+    await submitNativeForm(requester, requesterJobUrl, {
+      intent: "raiseWarrantyClaim",
+      description: "Forged claim after the Guarantee is used up",
+    });
+    expect((await forgedResponse).status()).toBe(409);
+    await expect(
+      requester.getByRole("alert").filter({
+        hasText:
+          "This job's Guarantee allowance is used up, so no new Warranty Claim can be requested.",
+      }),
+    ).toHaveCount(1);
+    expect(await claimCountOf()).toBe(claimsBeforeForged);
+    expect(await workerNoticeCountOf()).toBe(noticesBeforeForged);
 
     // 4. #3239：财务从导航进「Audit log」页，这张 Claim 有提交、确认各一行：
     //    操作人分别是 general 运营与 operator-1（没显示名的账号显缩短 id，

@@ -128,11 +128,13 @@ function jobIdForTitle(event: NotificationEvent): string | undefined {
     case "noShowAppealResolved":
     case "noShowOverturnedRequester":
     case "noShowUpheldRequester":
-    // Warranty Claim 的四个 kind（#2850）的文案都插 Job 标题：claimId /
-    // assignmentId 不进文案（详情页自己展示）。
+    // Warranty Claim 的四个 kind（#2850）与另派返修（WAR-046，#3663）的
+    // 文案都插 Job 标题：claimId / assignmentId 不进文案（详情页自己
+    // 展示）。
     case "warrantyClaimRaised":
     case "warrantyClaimResponded":
     case "warrantyRepairSubmitted":
+    case "warrantyRepairReassigned":
     case "warrantyClaimClosed":
     // Recovery 已记录（WAR-038，#3328）：文案只插 Job 标题，赔付金额
     // 不进通知（#27）。
@@ -258,11 +260,13 @@ function textFor(
     case "noShowAppealResolved":
     case "noShowOverturnedRequester":
     case "noShowUpheldRequester":
-    // Warranty Claim 的四个 kind（#2850）：文案只插 Job 标题，accepted /
-    // assignedRepair 已在文案键的选择里用掉，claimId 不进文案。
+    // Warranty Claim 的四个 kind（#2850）与另派返修（WAR-046，#3663）：
+    // 文案只插 Job 标题，accepted / assignedRepair 已在文案键的选择里
+    // 用掉，claimId 不进文案。
     case "warrantyClaimRaised":
     case "warrantyClaimResponded":
     case "warrantyRepairSubmitted":
+    case "warrantyRepairReassigned":
     case "warrantyClaimClosed":
     // Recovery 已记录（WAR-038，#3328）：同样只插 Job 标题。
     case "warrantyRecoveryRecorded":

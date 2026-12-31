@@ -6,6 +6,11 @@
 // REQUESTER:/PAYABLE: 后面的 id），账户只留种类。
 import { describe, expect, it } from "vitest";
 
+import {
+  ABANDONMENT_VARIATION_MEMO,
+  ABANDONMENT_VARIATION_PAYMENT_FEE_MEMO,
+  ABANDONMENT_VARIATION_SERVICE_FEE_MEMO,
+} from "../core/abandonment-variation-refund";
 import type { LedgerEntry } from "../core/ledger";
 import type {
   GatewayRefundPartRecord,
@@ -559,7 +564,7 @@ describe("jobLedgerRows：支付手续费（PAYMENT_FEE，#2995）", () => {
     expect(totals.collectedCents).toBe(15157);
   });
 
-  it("开始前放弃：Refund Variation Payment Fee (Abandonment) 也归入统一的 refund 类型、refundOf 是 paymentFee（#3048、#3427），不被 Refund 前缀之外的分支吃掉", () => {
+  it("开始前放弃：Refund Variation Payment Fee (Abandonment) 归独立类型键 variationPaymentFeeRefund（#3660），退款状态格照常、合计净额与改前相同", () => {
     const entries = [
       ...paidEntries(),
       entry({
@@ -568,7 +573,7 @@ describe("jobLedgerRows：支付手续费（PAYMENT_FEE，#2995）", () => {
         from: "PAYMENT_FEE",
         to: "REQUESTER:r-1",
         amount: 101,
-        memo: "Refund Variation Payment Fee (Abandonment)",
+        memo: ABANDONMENT_VARIATION_PAYMENT_FEE_MEMO,
       }),
     ];
 
@@ -581,13 +586,14 @@ describe("jobLedgerRows：支付手续费（PAYMENT_FEE，#2995）", () => {
     );
 
     const refundRow = rows.find((row) => row.id === "p-refund-var-payfee")!;
-    expect(refundRow.typeKey).toBe("refund");
-    expect(refundRow.refundOf).toBe("paymentFee");
+    expect(refundRow.typeKey).toBe("variationPaymentFeeRefund");
+    // 类型键不再是 refund，refundOf 备注不下发（类型格直接显示新文案）。
+    expect(refundRow.refundOf).toBeNull();
     expect(refundRow.rawMemo).toBeNull();
     // 资金方向 PAYMENT_FEE → REQUESTER，读作「支付手续费的退款」。
     expect(refundRow.fromKind).toBe("paymentFee");
     expect(refundRow.toKind).toBe("requester");
-    // 与其他退款行同口径：没有网关记录 → 待派发。
+    // 退款状态格与统一 Refund 行同口径：没有网关记录 → 待派发。
     expect(refundRow.refund).toEqual({
       state: "awaitingDispatch",
       refundedCents: 0,
@@ -596,11 +602,74 @@ describe("jobLedgerRows：支付手续费（PAYMENT_FEE，#2995）", () => {
       failedCents: 0,
       offlineTransferCents: 0,
     });
-    // 退款一分未退：全额进待派发（paidEntries 基线已退为 0）；支付手续
-    // 费净额 = 457 − 101 = 356（#3427 按分录金额扣，不看网关进度）。
+    // 合计按来源账户算、不看类型键：退款一分未退，全额进待派发
+    // （paidEntries 基线已退为 0）；支付手续费净额 = 457 − 101 = 356
+    //（#3427 按分录金额扣，不看网关进度）。
     expect(totals.refundedCents).toBe(0);
     expect(totals.refundProcessingCents).toBe(101);
     expect(totals.paymentFeeCents).toBe(356);
+  });
+
+  it("开始前放弃三条退款 memo 各得新类型键，含这三行的合计（退款合计、服务费 / 手续费净额）与归 refund 时相同（#3660）", () => {
+    const entries = [
+      ...paidEntries(),
+      entry({
+        id: "p-refund-var",
+        at: new Date("2027-01-04T00:00:00Z"),
+        from: `SECURED:${JOB}`,
+        to: "REQUESTER:r-1",
+        amount: 2000,
+        memo: ABANDONMENT_VARIATION_MEMO,
+      }),
+      entry({
+        id: "p-refund-var-fee",
+        at: new Date("2027-01-04T00:00:01Z"),
+        from: "FEE",
+        to: "REQUESTER:r-1",
+        amount: 100,
+        memo: ABANDONMENT_VARIATION_SERVICE_FEE_MEMO,
+      }),
+      entry({
+        id: "p-refund-var-payfee",
+        at: new Date("2027-01-04T00:00:02Z"),
+        from: "PAYMENT_FEE",
+        to: "REQUESTER:r-1",
+        amount: 87,
+        memo: ABANDONMENT_VARIATION_PAYMENT_FEE_MEMO,
+      }),
+    ];
+
+    const { rows, totals } = jobLedgerRows(
+      JOB,
+      entries,
+      NO_OUTCOMES,
+      [],
+      new Set(),
+    );
+
+    const byId = new Map(rows.map((row) => [row.id, row]));
+    expect(byId.get("p-refund-var")?.typeKey).toBe("variationRefund");
+    expect(byId.get("p-refund-var-fee")?.typeKey).toBe(
+      "variationServiceFeeRefund",
+    );
+    expect(byId.get("p-refund-var-payfee")?.typeKey).toBe(
+      "variationPaymentFeeRefund",
+    );
+    // 三行都没有 refundOf 备注（类型格只显示新文案）。
+    expect(byId.get("p-refund-var")?.refundOf).toBeNull();
+    expect(byId.get("p-refund-var-fee")?.refundOf).toBeNull();
+    expect(byId.get("p-refund-var-payfee")?.refundOf).toBeNull();
+    // 与旧口径（归 refund）相同的合计：全部待派发，退款合计 0、待派发
+    // 2187；服务费净额 700 − 100 = 600、手续费净额 457 − 87 = 370
+    //（#3427 扣减看来源账户，不看类型键）。
+    expect(totals.refundedCents).toBe(0);
+    expect(totals.refundProcessingCents).toBe(2000 + 100 + 87);
+    expect(totals.refundFailedCents).toBe(0);
+    expect(totals.refundShortfallCents).toBe(0);
+    expect(totals.serviceFeeCents).toBe(600);
+    expect(totals.paymentFeeCents).toBe(370);
+    expect(totals.collectedCents).toBe(12000 + 600 + 370 + 2000 + 100 + 87);
+    expect(totals.paidToWorkerCents).toBe(0);
   });
 });
 
@@ -2514,5 +2583,31 @@ describe("ledgerAccountKind / jobLedgerTypeKey：映射表", () => {
     expect(jobLedgerTypeKey("Guarantee payout")).toBe("other");
     expect(jobLedgerTypeKey("Payout")).toBe("other");
     expect(jobLedgerTypeKey("")).toBe("other");
+  });
+
+  it("开始前放弃退已付 Variation 的三条退款 memo 各得独立类型键（#3660），按常量精确匹配、其余 Refund 前缀映射不变", () => {
+    expect(jobLedgerTypeKey(ABANDONMENT_VARIATION_MEMO)).toBe(
+      "variationRefund",
+    );
+    expect(jobLedgerTypeKey(ABANDONMENT_VARIATION_SERVICE_FEE_MEMO)).toBe(
+      "variationServiceFeeRefund",
+    );
+    expect(jobLedgerTypeKey(ABANDONMENT_VARIATION_PAYMENT_FEE_MEMO)).toBe(
+      "variationPaymentFeeRefund",
+    );
+    // 近似 memo 仍走 Refund 前缀：少后缀、不带 (Abandonment) 的变体
+    // 不吃掉新键（精确匹配，不是 startsWith）。
+    expect(jobLedgerTypeKey("Refund Variation")).toBe("refund");
+    expect(jobLedgerTypeKey("Refund Variation Service Fee")).toBe("refund");
+    expect(jobLedgerTypeKey("Refund Variation Payment Fee")).toBe("refund");
+    expect(jobLedgerTypeKey("Refund Secured Amount (Abandonment)")).toBe(
+      "refund",
+    );
+    // 原有映射不变（#3523、#3427）。
+    expect(jobLedgerTypeKey("Variation")).toBe("variation");
+    expect(jobLedgerTypeKey("Variation Payment Fee")).toBe(
+      "variationPaymentFee",
+    );
+    expect(jobLedgerTypeKey("Refund Payment Fee")).toBe("refund");
   });
 });

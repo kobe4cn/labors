@@ -44,6 +44,11 @@ import type { WorkerPayoutLine } from "../core/ports/payout";
 import type { GatewayRefundStatus } from "../core/ports/payments";
 import { isDispatchableGuaranteePayout } from "../core/guarantee-refund";
 import {
+  ABANDONMENT_VARIATION_MEMO,
+  ABANDONMENT_VARIATION_PAYMENT_FEE_MEMO,
+  ABANDONMENT_VARIATION_SERVICE_FEE_MEMO,
+} from "../core/abandonment-variation-refund";
+import {
   isSettledRefundPart,
   refundLineDisplay,
 } from "../requester/refund-status";
@@ -72,6 +77,9 @@ export type JobLedgerTypeKey =
   | "variationPaymentFee"
   | "paymentFee"
   | "refund"
+  | "variationRefund"
+  | "variationServiceFeeRefund"
+  | "variationPaymentFeeRefund"
   | "callOutFee"
   | "acceptance"
   | "dispute"
@@ -212,12 +220,23 @@ export function jobLedgerTypeKey(memo: string): JobLedgerTypeKey {
   if (memo === "Variation Payment Fee") return "variationPaymentFee";
   // 支付手续费（#2995，PAYMENT_FEE 账户）的收款（Payment Fee）显示为
   // 「支付手续费」；Variation Payment Fee（#3523）走自己的类型键，和首
-  // 付区分开。退款（Refund Payment Fee、开始前放弃退已付 Variation 的
-  // Refund Variation Payment Fee (Abandonment)，#3048）自 #3427 起归入
-  // 统一的 Refund 类型（落到下面的 Refund 前缀），退的是哪一项由来源账
-  // 户的 refundOf 标注在备注里。
+  // 付区分开。退款（Refund Payment Fee 等）自 #3427 起归入统一的 Refund
+  // 类型（落到下面的 Refund 前缀），退的是哪一项由来源账户的 refundOf
+  // 标注在备注里；开始前放弃退已付 Variation 的三条（#3048）例外，下面
+  // 按常量精确匹配成独立类型键（#3660）。
   if (memo === "Payment Fee") {
     return "paymentFee";
+  }
+  // 开始前放弃退已付 Variation 的三条退款（#3048，LEDG-012/024）按常量
+  // 精确匹配成独立类型键（#3660，LEDG-006），不再显示成通用的 Refund；
+  // 其余 Refund 前缀仍归统一的 refund。合计不受影响：扣减看来源账户，
+  // 不看类型键。
+  if (memo === ABANDONMENT_VARIATION_MEMO) return "variationRefund";
+  if (memo === ABANDONMENT_VARIATION_SERVICE_FEE_MEMO) {
+    return "variationServiceFeeRefund";
+  }
+  if (memo === ABANDONMENT_VARIATION_PAYMENT_FEE_MEMO) {
+    return "variationPaymentFeeRefund";
   }
   if (memo === "Call-out Fee") return "callOutFee";
   if (memo === "Acceptance") return "acceptance";

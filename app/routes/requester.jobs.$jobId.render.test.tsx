@@ -497,11 +497,12 @@ type DetailActionData =
   // pendingFirst（PCH-007）另带那笔待补付的目标价，文案里按语言格式化。
   | { topUpError: "abandonFailed" | "abandonFirst" }
   | { topUpError: "pendingFirst"; pendingNewPrice: number }
-  // #1542 发起 Warranty Claim：409 带冲突原因，400 只有说明字段的错误码。
+  // #1542 发起 Warranty Claim：409 带冲突原因（#3647 加 guaranteeExhausted），
+  // 400 只有说明字段的错误码。
   | {
       conflict: true;
       intent: "raiseWarrantyClaim";
-      reason: "notAccepted" | "periodEnded" | "alreadyOpen";
+      reason: "notAccepted" | "periodEnded" | "alreadyOpen" | "guaranteeExhausted";
     }
   // #1583 确认返修完成：409 只有一种（这张 Claim 已不是「已提交返修」），
   // 不带 reason。
@@ -8561,13 +8562,17 @@ describe("/requester/jobs/:jobId 渲染：质保卡（#1542，en）", () => {
     }
   });
 
-  it("409 的三种冲突各有文案，表单按 loader 的数据走（这里已不给）", () => {
+  it("409 的四种冲突各有文案，表单按 loader 的数据走（这里已不给）", () => {
     const expected: Record<string, string> = {
       notAccepted:
         "This job can't have a Warranty Claim yet because it hasn't been accepted. Refresh to see the latest status.",
       periodEnded:
         "The warranty period for this job has ended, so a Warranty Claim can't be requested.",
       alreadyOpen: "This job already has a Warranty Claim. Refresh to see its status.",
+      // #3647：与额度用尽的区块文案一致（页面已隐藏入口，伪造 POST 撞上时
+      // 也要有同样的说明）。
+      guaranteeExhausted:
+        "This job's Guarantee allowance is used up, so no new Warranty Claim can be requested.",
     };
     for (const [reason, text] of Object.entries(expected)) {
       const html = renderDetail(
@@ -8576,7 +8581,11 @@ describe("/requester/jobs/:jobId 渲染：质保卡（#1542，en）", () => {
         {
           conflict: true,
           intent: "raiseWarrantyClaim",
-          reason: reason as "notAccepted" | "periodEnded" | "alreadyOpen",
+          reason: reason as
+            | "notAccepted"
+            | "periodEnded"
+            | "alreadyOpen"
+            | "guaranteeExhausted",
         },
       );
       expect(alertTexts(html)).toContain(text);

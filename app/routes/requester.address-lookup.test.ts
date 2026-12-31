@@ -51,14 +51,19 @@ async function loadRoutes() {
 function actionArgs(
   body: BodyInit,
   headers: Record<string, string> = {},
-  options: { url?: string } = {},
+  options: { url?: string; omitOrigin?: boolean } = {},
 ): Route.ActionArgs {
   // Origin 默认带上（同站 http://x）；跨站用例经 headers 覆盖成别站。
+  // omitOrigin 用于「三个来源头都不带」「只有 Referer」的用例：不能靠传
+  // undefined 覆盖，那样默认值会留在请求里。
+  const originHeaders: Record<string, string> = options.omitOrigin
+    ? {}
+    : { Origin: "http://x" };
   return {
     request: new Request(options.url ?? "http://x/requester/address-lookup", {
       method: "post",
       body,
-      headers: { Origin: "http://x", ...headers },
+      headers: { ...originHeaders, ...headers },
     }),
     context: {},
   } as Route.ActionArgs;
@@ -205,20 +210,58 @@ describe("/requester/address-lookup action：权限门禁", () => {
     },
   );
 
-  it("跨站 POST：403 Response，不调上游", async () => {
-    const { route, cookie } = await loginRequester();
+  // 跨站 Origin / Origin: null 的拒绝码是 400（与 React Router 对 UI 路由
+  // action 的 CSRF 检查一致，#3632）；外站 Referer、无来源头属「拿不到
+  // 同源证据」，不随 crossOriginStatus 放宽，仍 403。
+  const crossSiteCases: {
+    label: string;
+    headers: Record<string, string>;
+    omitOrigin: boolean;
+    expectedStatus: number;
+  }[] = [
+    {
+      label: "Origin 是别站",
+      headers: { Origin: "https://evil.example" },
+      omitOrigin: false,
+      expectedStatus: 400,
+    },
+    {
+      label: "Origin: null",
+      headers: { Origin: "null" },
+      omitOrigin: false,
+      expectedStatus: 400,
+    },
+    {
+      label: "只有外站 Referer",
+      headers: { Referer: "https://evil.example/page" },
+      omitOrigin: true,
+      expectedStatus: 403,
+    },
+    {
+      label: "不带任何来源头",
+      headers: {},
+      omitOrigin: true,
+      expectedStatus: 403,
+    },
+  ];
+  it.each(crossSiteCases)(
+    "跨站 POST（$label）：$expectedStatus，响应体为空，不调上游",
+    async ({ headers, omitOrigin, expectedStatus }) => {
+      const { route, cookie } = await loginRequester();
 
-    const response = (await route.action(
-      actionArgs(lookupForm({ intent: "suggest", q: "Queen St" }), {
-        Cookie: cookie,
-        Origin: "https://evil.example",
-      }),
-    )) as Response;
+      const response = (await route.action(
+        actionArgs(lookupForm({ intent: "suggest", q: "Queen St" }), {
+          Cookie: cookie,
+          ...headers,
+        }, { omitOrigin }),
+      )) as Response;
 
-    expect(response.status).toBe(403);
-    expect(state.lookup!.suggestQueries).toEqual([]);
-    expect(state.lookup!.detailsIds).toEqual([]);
-  });
+      expect(response.status).toBe(expectedStatus);
+      expect(await response.text()).toBe("");
+      expect(state.lookup!.suggestQueries).toEqual([]);
+      expect(state.lookup!.detailsIds).toEqual([]);
+    },
+  );
 });
 
 describe("/requester/address-lookup action：suggest", () => {
@@ -992,7 +1035,7 @@ describe("地址片段不写进 console（#441 决定 3 同款）", () => {
 // clientAction（#3133，R6 JOB-017）：fetcher 提交的 fetch 失败要按
 // unavailable 降级（无候选、可手填），整页不跳 500。断网（TypeError）、
 // 网关 5xx 的 HTML 解码失败（普通 Error）与上游网关 5xx（status≥500 的
-// Response）都转；服务端的正常结果——400 invalid、403、409——原样
+// Response）都转；服务端的正常结果——400 invalid、400/403、409——原样
 // 返回或抛出，行为不变。
 describe("/requester/address-lookup clientAction：网络失败按 unavailable 降级", () => {
   async function loadClientAction() {

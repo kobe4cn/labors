@@ -15657,6 +15657,45 @@ describePg("PostgresNotifier（#538）", () => {
     }
   });
 
+  // 另派返修（WAR-046，#3663）：读回校验与写入侧（pickNotificationEvent）
+  // 对称——缺 jobId / claimId 或不是字符串的行按坏行跳过并记 badParams
+  // 日志，同批好行照常返回。
+  it("warrantyRepairReassigned 的坏参数（缺 jobId、claimId 是数字）：跳过坏行并记 badParams 日志，好行照常返回（#3663）", async () => {
+    const notifier = new PostgresNotifier(pool);
+    await notifier.publish("u1", {
+      kind: "warrantyRepairReassigned",
+      jobId: "job-wrr-ok",
+      claimId: "claim-wrr-ok",
+    });
+    await pool.query(
+      `INSERT INTO notifications (id, user_id, kind, params, created_at) VALUES
+        ('n-wrr-miss-j', 'u1', 'warrantyRepairReassigned', '{"claimId":"claim-wrr1"}'::jsonb, now()),
+        ('n-wrr-num-c', 'u1', 'warrantyRepairReassigned', '{"jobId":"job-wrr2","claimId":7}'::jsonb, now())`,
+    );
+
+    const error = vi.spyOn(console, "error").mockImplementation(() => {});
+    try {
+      expect(
+        (await notifier.listFor("u1", { limit: 50 })).map((n) => n.event),
+      ).toEqual([
+        {
+          kind: "warrantyRepairReassigned",
+          jobId: "job-wrr-ok",
+          claimId: "claim-wrr-ok",
+        },
+      ]);
+      expect(error).toHaveBeenCalledTimes(2);
+      expect(error.mock.calls.map((call) => call[0]).sort()).toEqual(
+        [
+          "notification row n-wrr-miss-j: badParams",
+          "notification row n-wrr-num-c: badParams",
+        ].sort(),
+      );
+    } finally {
+      error.mockRestore();
+    }
+  });
+
   it("Warranty Claim 的四个 kind 写进 PG 读回往返，落库的 params 只有声明的 id 与布尔值（#2850）", async () => {
     const notifier = new PostgresNotifier(pool, () => NOTIFY_NOW);
     await notifier.publish("u1", {
