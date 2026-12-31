@@ -2978,8 +2978,8 @@ test.describe.serial("主链路", () => {
   // #1434（#1128 拆 3/4）：发布页「发布名义」下拉。requester-1 是 seed 的
   // Demo Organization Ltd 管理员：「以个人名义」（空值）与该 Organization
   // 的选项都按 value 定位，不依赖选项顺序；「以个人名义」默认选中。选
-  // Organization 后确认步骤显示「以 <名称>名义发布」，确认表单的 hidden
-  // onBehalfOf 带该 Organization 的 id，提交 publish 时请求体带上它。
+  // Organization 后确认步骤「发布名义」行的值只有企业名（#3693），确认
+  // 表单的 hidden onBehalfOf 带该 Organization 的 id，提交 publish 时请求体带上它。
   // 生产构建没有支付网关，确认步骤没有发布按钮，按同一张确认表单补
   // intent=publish 提交（与点「发布」的请求体一致）。
   test("发布页：发布名义下拉默认个人，选 Organization 后确认步骤显示名义并带 onBehalfOf（#1434）", async () => {
@@ -3027,8 +3027,13 @@ test.describe.serial("主链路", () => {
       .evaluate((form) => (form as HTMLFormElement).requestSubmit());
     expect((await reviewed).status()).toBe(200);
     await expect(page.getByText("确认发布", { exact: true })).toBeVisible();
+    // 「发布名义」行（#3693）：label 只出现一次，值只有企业名。
+    const publishAsLabel = page.getByText("发布名义", { exact: true });
+    await expect(publishAsLabel).toHaveCount(1);
+    const publishAsRow = publishAsLabel.locator("xpath=..");
+    await expect(publishAsRow).toHaveCount(1);
     await expect(
-      page.getByText("以 Demo Organization Ltd 名义发布", { exact: true }),
+      publishAsRow.getByText("Demo Organization Ltd", { exact: true }),
     ).toBeVisible();
     const hidden = page.locator('input[type="hidden"][name="onBehalfOf"]');
     await expect(hidden).toHaveCount(1);
@@ -3115,8 +3120,13 @@ test.describe.serial("主链路", () => {
         .evaluate((form) => (form as HTMLFormElement).requestSubmit());
       expect((await reviewed).status()).toBe(200);
       await expect(page.getByText("确认发布", { exact: true })).toBeVisible();
+      // 「发布名义」行（#3693）：label 只出现一次，值只有企业名。
+      const revokedLabel = page.getByText("发布名义", { exact: true });
+      await expect(revokedLabel).toHaveCount(1);
+      const revokedRow = revokedLabel.locator("xpath=..");
+      await expect(revokedRow).toHaveCount(1);
       await expect(
-        page.getByText("以 E2E Revoked Org Ltd 名义发布", { exact: true }),
+        revokedRow.getByText("E2E Revoked Org Ltd", { exact: true }),
       ).toBeVisible();
 
       await pool.query(
@@ -8140,7 +8150,7 @@ test.describe.serial("主链路", () => {
       tomorrowNz,
     );
 
-    // 走到确认步骤：显示「Publish as Demo Organization Ltd」，hidden
+    // 走到确认步骤：「Publish as」行的值只有企业名（#3693），hidden
     // onBehalfOf 带该企业 id（写法同 #1434 用例）。
     const reviewed = page.waitForResponse(
       (response) =>
@@ -8154,8 +8164,13 @@ test.describe.serial("主链路", () => {
     await expect(
       page.getByText("Review your job", { exact: true }),
     ).toBeVisible();
+    // 「Publish as」行：label 只出现一次，值只有企业名。
+    const reviewAsLabel = page.getByText("Publish as", { exact: true });
+    await expect(reviewAsLabel).toHaveCount(1);
+    const reviewAsRow = reviewAsLabel.locator("xpath=..");
+    await expect(reviewAsRow).toHaveCount(1);
     await expect(
-      page.getByText("Publish as Demo Organization Ltd", { exact: true }),
+      reviewAsRow.getByText("Demo Organization Ltd", { exact: true }),
     ).toBeVisible();
     const hidden = page.locator('input[type="hidden"][name="onBehalfOf"]');
     await expect(hidden).toHaveCount(1);

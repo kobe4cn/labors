@@ -49,10 +49,8 @@ const zhCN: Record<keyof typeof enRequester, string> = {
   "requester.postJob.section.schedule": "时间与地点",
   "requester.postJob.section.price": "价格",
   // 发布名义（#1434）：发布页的「以谁的名义发布」下拉与确认步骤回显。
-  // t 不支持插值，review 的 {name} 由调用方 .replace 拼名称。
   "requester.postJob.publishAs.label": "发布名义",
   "requester.postJob.publishAs.personal": "以个人名义",
-  "requester.postJob.publishAs.review": "以 {name} 名义发布",
   "requester.postJob.publishAs.unavailable.title":
     "你已不能以这个企业的名义发布",
   "requester.postJob.publishAs.unavailable.body":
