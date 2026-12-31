@@ -163,25 +163,53 @@ describe("payableIncomeEntryCounts：确认弹窗笔数只计收入分录，冲�
   it("一笔 120 收入 + 上一批转账失败冲回（from PAYOUT_PENDING:<w>），笔数为 1", () => {
     // 冲回是这个 Worker 已有的钱退回 PAYABLE（#1311），不是新收入：
     // 不计的话，一笔 120、失败一次后笔数会虚成 2。
+    // 账本自洽：收入 120 → 首批出账到 PAYOUT_PENDING → 转账失败冲回。
     const ledger = [
       entry("SECURED:job-1", "PAYABLE:w1", 120, "e-w1-job"),
+      entry("PAYABLE:w1", "PAYOUT_PENDING:w1", 120, "e-w1-out", "Payout"),
       entry("PAYOUT_PENDING:w1", "PAYABLE:w1", 120, "e-w1-reverse", "Payout failed"),
     ];
+    const lines = [batchLine("w1", "failed", ["e-w1-job"])];
 
-    const counts = payableIncomeEntryCounts(["w1"], ledger, []);
+    const counts = payableIncomeEntryCounts(["w1"], ledger, lines);
 
     expect(counts.get("w1")).toBe(1);
+    // 金额合计不变：净额仍是 120（只改笔数，不改金额）。
+    const plan = planPayout(ledger);
+    expect(plan.lines).toEqual([
+      { workerId: "w1", payable: 120, recovered: 0, amount: 120 },
+    ]);
+    expect(plan.payoutTotal).toBe(120);
+    expect(
+      splitPayoutPlan(plan, [account("w1", "01")]).lines.map((l) => l.amount),
+    ).toEqual([120]);
   });
 
   it("Recovery 冲回（from RECOVERY:<w>）同样不计", () => {
+    // 账本自洽：欠 40 的 Recovery、收入 120 → 首批扣回 40、出账 80 →
+    // 转账失败：出账冲回 80、扣回冲回 40，回到建批前的状态。
     const ledger = [
+      entry("RECOVERY:w1", "GUARANTEE", 40, "e-w1-recovery"),
       entry("SECURED:job-1", "PAYABLE:w1", 120, "e-w1-job"),
+      entry("PAYABLE:w1", "RECOVERY:w1", 40, "e-w1-recovered", "Recovery"),
+      entry("PAYABLE:w1", "PAYOUT_PENDING:w1", 80, "e-w1-out", "Payout"),
+      entry("PAYOUT_PENDING:w1", "PAYABLE:w1", 80, "e-w1-reverse", "Payout failed"),
       entry("RECOVERY:w1", "PAYABLE:w1", 40, "e-w1-recovery-reverse", "Recovery reversal"),
     ];
+    const lines = [batchLine("w1", "failed", ["e-w1-job"])];
 
-    const counts = payableIncomeEntryCounts(["w1"], ledger, []);
+    const counts = payableIncomeEntryCounts(["w1"], ledger, lines);
 
     expect(counts.get("w1")).toBe(1);
+    // 金额合计不变：应付 120、扣回 40、实发 80，与建批前一致。
+    const plan = planPayout(ledger);
+    expect(plan.lines).toEqual([
+      { workerId: "w1", payable: 120, recovered: 40, amount: 80 },
+    ]);
+    expect(plan.payoutTotal).toBe(80);
+    expect(
+      splitPayoutPlan(plan, [account("w1", "01")]).lines.map((l) => l.amount),
+    ).toEqual([80]);
   });
 
   it("没有冲回的普通场景笔数不变：Job 收入与 Bonus 各计一笔", () => {
