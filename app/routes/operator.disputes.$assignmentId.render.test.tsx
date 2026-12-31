@@ -666,6 +666,24 @@ describe("/operator/disputes/:assignmentId 渲染（en）", () => {
     expect(html).toContain("Extra dehumidifier needed.");
   });
 
+  // expiredUnpaid（#3760）：已批准但回应窗口内未付款的终态，文案与
+  // 「已拒绝」区分；rejected 的文案不变。
+  it("Variation expiredUnpaid 显示 Expired (unpaid)，rejected 仍是 Rejected", () => {
+    const html = renderPage({
+      ...FULL,
+      variations: [
+        { ...FULL.variations[0], status: "rejected" },
+        { ...FULL.variations[0], status: "expiredUnpaid", amount: "$30.00" },
+      ],
+    });
+
+    // 先断言 Variation 区块存在且新状态那行在（否定断言才有定位，#1101）。
+    const section = sectionOf(html, "Variations");
+    expect(section).toContain(">$30.00<");
+    expect(section.split(">Expired (unpaid)<").length - 1).toBe(1);
+    expect(section.split(">Rejected<").length - 1).toBe(1);
+  });
+
   it("有数据时六个空态都不出现（先断言目标存在，断言才有定位）", () => {
     const html = renderPage(FULL);
 
@@ -2197,6 +2215,24 @@ describe("/operator/disputes/:assignmentId 渲染（zh-CN）", () => {
     expect(vrSection).toContain(">按比例拆分 · 工人份额 40%</td>");
     expect(vrSection).toContain(">Operator 2</td>");
     expect(html).not.toContain(">暂无驳回记录。<");
+  });
+
+  // expiredUnpaid（#3760，zh-CN）：文案「已过期（未付款）」与「已拒绝」区分。
+  it("Variation expiredUnpaid 显示已过期（未付款），rejected 仍是已拒绝", () => {
+    const html = renderPage({
+      ...FULL,
+      lang: "zh-CN",
+      variations: [
+        { ...FULL.variations[0], status: "rejected" },
+        { ...FULL.variations[0], status: "expiredUnpaid", amount: "$30.00" },
+      ],
+    });
+
+    // 先断言 Variation 区块存在且新状态那行在（否定断言才有定位，#1101）。
+    const section = sectionOf(html, "Variation");
+    expect(section).toContain(">$30.00<");
+    expect(section.split(">已过期（未付款）<").length - 1).toBe(1);
+    expect(section.split(">已拒绝<").length - 1).toBe(1);
   });
 
   // #2805（UAT R4 G5，zh-CN）：说明来自 Requester 打回原因时标注用
