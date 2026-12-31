@@ -9,6 +9,7 @@ import type { Cents } from "../core/money";
 import { IN_PROGRESS_STATUSES } from "../core/grab-limits";
 import { currentAssignmentForRow } from "../core/marketplace/current-assignment-for-row";
 import type { Assignment, Job, JobStatus, TimeWindow } from "../core/ports";
+import { disputeAwareStatus } from "./display-status";
 
 /** ?status= 的白名单；白名单外的值一律按 all 处理（不回 400）。 */
 export type OperatorJobFilter = "all" | "open" | "inProgress";
@@ -32,7 +33,13 @@ export interface OperatorJobRow {
   addressCity?: string;
   timeWindow: TimeWindow;
   price: Cents;
-  status: JobStatus;
+  /**
+   * 展示 Status：默认照 Job 状态；当前 Assignment 是 disputed 时不再
+   * 显示 grabbed，改按共用口径显示 disputed / disputeResolved（#3654，
+   * 结案只看记录的 resolvedAt）。accepted 不在这里翻（列表维持
+   * job.status，#3654 的 sandcastle:decided 评论）。
+   */
+  status: JobStatus | "disputed" | "disputeResolved";
   /** 是否已有 Worker 接单：有当前（未放弃）Assignment 且未撤回；
    *  已判 No-show 的旧行在 Job 回 open（重新放出）时不算（#2661）。 */
   hasWorker: boolean;
@@ -43,11 +50,15 @@ export interface OperatorJobRow {
  * 排，保证稳定）。open 只看 Job 状态；inProgress 要求 Job 是 grabbed 且
  * 当前 Assignment 还在履约中（IN_PROGRESS_STATUSES）——accepted /
  * disputed 已脱离「进行中」，withdrawn（含 #402 免责退出）也不算。
+ * resolvedIds 是 Dispute 已结案的当前 Assignment id 集合（调用方对本页
+ * disputed 行一次批量查回，#3654）：只影响 disputed 行的展示 Status，
+ * 不参与筛选——?status= 仍按 Job 状态筛。
  */
 export function operatorJobRows(
   jobs: readonly Job[],
   assignments: readonly Assignment[],
   filter: OperatorJobFilter,
+  resolvedIds: ReadonlySet<string>,
 ): OperatorJobRow[] {
   // 不改传入的数组（调用方还会用它）；发布时间相同（同秒）时按 id 稳定排序。
   return [...jobs]
@@ -84,7 +95,13 @@ export function operatorJobRows(
         addressCity: job.addressCity,
         timeWindow: job.timeWindow,
         price: job.price,
-        status: job.status,
+        // Dispute 口径（#3654）：disputed 行按结案与否显示 disputed /
+        // disputeResolved，不再显示 grabbed；其余行原样返回 job.status。
+        status: disputeAwareStatus(
+          job.status,
+          assignment?.status,
+          assignment !== undefined && resolvedIds.has(assignment.id),
+        ),
         hasWorker: assignment !== undefined && assignment.status !== "withdrawn",
       };
     });

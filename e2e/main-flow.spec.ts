@@ -28575,6 +28575,106 @@ test.describe.serial("主链路", () => {
     }
   });
 
+  // #3654（票面 Browser check 的沉淀，#3641 拆 4）：运营 Jobs 列表（表格
+  // 与窄屏卡片）和 Job 详情的 Status 不再显示 Job 停留的 Grabbed——财务
+  // 确认结案的单（#1295）显示「Resolved」（zh-CN「已结案」），只提交未
+  // 确认的单（#1609）显示「In dispute」。复用 #2163 的两张单（不另造资金
+  // 裁决，理由同 #3651）。普通运营 operator-2 在 #2165 刚登录过，新上下文
+  // 用 loginSoon 兜 60 秒发码限频。列表分页（#3087），按库里排序算出各自
+  // 所在页再打开；表格 / 卡片各渲染一份链接，按容器（table / ul）区分。
+  // 单跑（-g 过滤）时本用例不适用。
+  test("Operator Jobs 列表与 Job 详情 Status：Dispute 结案显示 Resolved / 已结案，未确认的显示 In dispute，不再显示 Grabbed（#3654）", async ({
+    browser,
+  }) => {
+    expect(financeConfirmedJobId).not.toBe("");
+    expect(selfSubmittedRulingJobId).not.toBe("");
+    const context = await browser.newContext({
+      baseURL: process.env.E2E_BASE_URL,
+      viewport: { width: 1280, height: 800 },
+    });
+    try {
+      const page = await context.newPage();
+      await loginSoon(page, "+64210000005", "/operator/jobs");
+      await expect(page).toHaveURL(/\/operator\/jobs$/);
+
+      const tableBadge = (id: string) =>
+        page
+          .locator("table")
+          .getByRole("row")
+          .filter({ has: page.locator(`a[href="/operator/jobs/${id}"]`) })
+          .locator("span.rounded-full");
+      const expectTableBadge = async (id: string, label: string) => {
+        await page.goto(await operatorJobsPageHrefOf(id));
+        await expect(tableBadge(id)).toHaveCount(1);
+        await expect(tableBadge(id)).toHaveText(label);
+      };
+      await expectTableBadge(financeConfirmedJobId, "Resolved");
+      await expectTableBadge(selfSubmittedRulingJobId, "In dispute");
+
+      // 窄屏卡片（xl 以下，#1059）：卡片里的状态徽章同口径。
+      await page.setViewportSize({ width: 1024, height: 768 });
+      try {
+        for (const [id, label] of [
+          [financeConfirmedJobId, "Resolved"],
+          [selfSubmittedRulingJobId, "In dispute"],
+        ] as const) {
+          await page.goto(await operatorJobsPageHrefOf(id));
+          const card = page
+            .locator("ul li")
+            .filter({ has: page.locator(`a[href="/operator/jobs/${id}"]`) });
+          await expect(card).toHaveCount(1);
+          await expect(card).toBeVisible();
+          const badge = card.locator("span.rounded-full");
+          await expect(badge).toHaveCount(1);
+          await expect(badge).toHaveText(label);
+        }
+      } finally {
+        await page.setViewportSize({ width: 1280, height: 800 });
+      }
+
+      // Job 详情 Job 卡「Status」行：按 DetailRow 的标签 span 定位右侧值
+      // 里的徽章（Worker 卡「Assignment status」行另有徽章，不整页搜字）。
+      const statusRowBadge = (label: string) =>
+        page
+          .locator("span.text-muted-foreground")
+          .filter({ hasText: new RegExp(`^${label}$`) })
+          .locator("xpath=following-sibling::span[1]")
+          .locator("span.rounded-full");
+      for (const [id, label] of [
+        [financeConfirmedJobId, "Resolved"],
+        [selfSubmittedRulingJobId, "In dispute"],
+      ] as const) {
+        await page.goto(await operatorJobsPageHrefOf(id));
+        await page.locator(`table a[href="/operator/jobs/${id}"]`).click();
+        await expect(page).toHaveURL(new RegExp(`/operator/jobs/${id}$`));
+        await expect(statusRowBadge("Status")).toHaveCount(1);
+        await expect(statusRowBadge("Status")).toHaveText(label);
+      }
+
+      // 中文界面：结案单详情 Status 为「已结案」，列表行同为「已结案」。
+      const resolvedDetail = `/operator/jobs/${financeConfirmedJobId}`;
+      await page.goto(resolvedDetail);
+      await switchLang(page, "zh-CN", resolvedDetail);
+      try {
+        await expect(statusRowBadge("状态")).toHaveCount(1);
+        await expect(statusRowBadge("状态")).toHaveText("已结案");
+        await expectTableBadge(financeConfirmedJobId, "已结案");
+        await expectTableBadge(selfSubmittedRulingJobId, "Dispute 中");
+      } finally {
+        await switchLang(page, "en", "/operator/jobs");
+      }
+
+      // 只改展示：两张单的 Job 仍停在 grabbed（#22 决定 2A）。
+      const jobs = await pool.query(
+        `select status from jobs where id = any($1)`,
+        [[financeConfirmedJobId, selfSubmittedRulingJobId]],
+      );
+      expect(jobs.rows).toEqual([{ status: "grabbed" }, { status: "grabbed" }]);
+    } finally {
+      await context.close();
+    }
+  });
+
   // #1544（票面 Browser check 的沉淀）：运营的质保 Claim 队列与详情页（只
   // 读）。另建 Worker 与新单并排在 describe 最后：不用 worker-1 / worker-2，
   // 免得改坏前面 Payout、收入页与 Reliability 的断言；新造的 Job 与 Claim
