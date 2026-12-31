@@ -5007,6 +5007,163 @@ test.describe.serial("主链路", () => {
     await expect(refundedCard).not.toContainText("Job price");
   });
 
+  // 网关外退款后取消的 Refunded 卡合计拆分（#3718，REF-035 方案 A，#3656
+  // 拆 3 浏览器验收沉淀）：付款 120.00 / 6.00 / 3.70，取消前在 Stripe 后台
+  // 网关外退了 50.00（succeeded），取消后平台只派发了 70.00 / 6.00 / 3.70
+  //（Job price 差额 50.00 被网关外退款抵扣）→ 退款合计 129.70，合计下分
+  // 「Refunded by platform」79.70 与「Refunded directly in Stripe」50.00
+  // 两行；zh-CN 为「平台已退」「已在 Stripe 直接退回」。没有网关外退款的
+  // 全退取消单不出现这两行。造数写法同上面 #3127 用例。
+  test("详情页：网关外退款后取消，Refunded 卡合计下拆「平台已退」与「已在 Stripe 直接退回」两行，无网关外退款时不显示（#3718）", async () => {
+    const page = requesterPage!;
+    const seedCancelled = async (
+      title: string,
+      external: number,
+      priceRefunded: number,
+    ): Promise<string> => {
+      const job = await publishE2eJob("requester-1", title);
+      await cancelE2eJob("requester-1", job.id);
+      const entries = (await repo.listLedgerEntries()).filter(
+        (entry) => entry.jobId === job.id,
+      );
+      const priceEntry = entries.find(
+        (entry) => entry.memo === "Refund Secured Amount",
+      );
+      const feeEntry = entries.find(
+        (entry) => entry.memo === "Refund Service Fee",
+      );
+      const paymentFeeEntry = entries.find(
+        (entry) => entry.memo === "Refund Payment Fee",
+      );
+      if (
+        priceEntry === undefined ||
+        feeEntry === undefined ||
+        paymentFeeEntry === undefined
+      ) {
+        throw new Error("取消后账本里缺三项退款分录");
+      }
+      const paymentIntentId =
+        (await repo.getJobPayment(job.id))?.paymentIntentId ??
+        `pi_e2e_3718_${job.id}`;
+      if (external > 0) {
+        await repo.recordGatewayRefundEvent({
+          refundId: `re_e2e_3718_external_${job.id}`,
+          paymentIntentId,
+          amount: assertCents(external),
+          origin: "external",
+          status: "succeeded",
+          at: new Date(Date.now() - 60 * 60 * 1000),
+        });
+      }
+      for (const [entry, refunded, suffix] of [
+        [priceEntry, priceRefunded, "price"],
+        [feeEntry, feeEntry.amount, "fee"],
+        [paymentFeeEntry, paymentFeeEntry.amount, "payment_fee"],
+      ] as const) {
+        await repo.recordGatewayRefund({
+          ledgerEntryId: entry.id,
+          jobId: job.id,
+          paymentIntentId,
+          amount: assertCents(refunded),
+          reference: `re_e2e_3718_${suffix}_${job.id}`,
+        });
+        if (refunded < entry.amount) {
+          await repo.recordGatewayRefundShortfall({
+            ledgerEntryId: entry.id,
+            jobId: job.id,
+            paymentIntentId,
+            entryAmount: assertCents(entry.amount),
+            refundedAmount: assertCents(refunded),
+            shortfall: assertCents(entry.amount - refunded),
+          });
+        }
+      }
+      return `/requester/jobs/${job.id}`;
+    };
+    const openDetail = async (detailPath: string) => {
+      await page.goto(detailPath);
+      if (page.url().includes("/login")) {
+        await login(page, REQUESTER_PHONE, detailPath);
+      }
+      await switchLang(page, "en", detailPath);
+    };
+    /** Refunded 卡里文案恰好为 label 的那一行（先断言存在且唯一）。 */
+    const rowOf = async (card: Locator, label: string) => {
+      const labelEl = card.getByText(label, { exact: true });
+      await expect(labelEl).toHaveCount(1);
+      return labelEl.locator("..");
+    };
+
+    const splitPath = await seedCancelled(
+      "E2E external refund split job",
+      5000,
+      7000,
+    );
+    try {
+      await openDetail(splitPath);
+      const refundedHeading = page.getByRole("heading", {
+        name: "Refunded",
+        exact: true,
+      });
+      await expect(refundedHeading).toHaveCount(1);
+      const card = refundedHeading.locator("..");
+      await expect(await rowOf(card, "Refund total")).toHaveText(
+        "Refund totalNZ$129.70",
+      );
+      await expect(await rowOf(card, "Refunded by platform")).toHaveText(
+        "Refunded by platformNZ$79.70",
+      );
+      await expect(
+        await rowOf(card, "Refunded directly in Stripe"),
+      ).toHaveText("Refunded directly in StripeNZ$50.00");
+      await expect(
+        page.getByRole("heading", { name: "Refund shortfall", exact: true }),
+      ).toHaveCount(0);
+
+      await switchLang(page, "zh-CN", splitPath);
+      const zhHeading = page.getByRole("heading", {
+        name: "已退款",
+        exact: true,
+      });
+      await expect(zhHeading).toHaveCount(1);
+      const zhCard = zhHeading.locator("..");
+      await expect(await rowOf(zhCard, "退款合计")).toHaveText(
+        "退款合计NZ$129.70",
+      );
+      await expect(await rowOf(zhCard, "平台已退")).toHaveText(
+        "平台已退NZ$79.70",
+      );
+      await expect(await rowOf(zhCard, "已在 Stripe 直接退回")).toHaveText(
+        "已在 Stripe 直接退回NZ$50.00",
+      );
+    } finally {
+      await switchLang(page, "en", splitPath);
+    }
+
+    // 没有网关外退款的全退取消单：Refunded 卡存在且唯一，拆分两行为 0
+    const plainPath = await seedCancelled(
+      "E2E full refund no external job",
+      0,
+      12000,
+    );
+    await openDetail(plainPath);
+    const plainHeading = page.getByRole("heading", {
+      name: "Refunded",
+      exact: true,
+    });
+    await expect(plainHeading).toHaveCount(1);
+    const plainCard = plainHeading.locator("..");
+    await expect(await rowOf(plainCard, "Refund total")).toHaveText(
+      "Refund totalNZ$129.70",
+    );
+    await expect(
+      plainCard.getByText("Refunded by platform", { exact: true }),
+    ).toHaveCount(0);
+    await expect(
+      plainCard.getByText("Refunded directly in Stripe", { exact: true }),
+    ).toHaveCount(0);
+  });
+
   // Grab 后取消卡与开工后放弃提示的网关外退款抵扣（#3187 浏览器验收沉淀，
   // 同上面 #3127 的退款卡口径）：派发按可退余额封顶只退了 NZ$10.00 / 13.00、
   // 其余写成差额记录时，同一 PI 上 origin=external 的 succeeded 退款按行

@@ -842,15 +842,26 @@ export async function loader({ request, params }: Route.LoaderArgs) {
           // 依次抵扣；每个 PI 的剩余额度在行间递减（offsetExternalRefunds
           // 的纯函数语义）。没有网关外退款时 externalByIntent 为空、
           // 三行原样返回，与既有行为一致。
+          const lines = [
+            offsetLine(refundCard.jobPrice),
+            offsetLine(refundCard.serviceFee),
+            offsetLine(refundCard.paymentFee),
+          ];
           const [jobPrice, serviceFee, paymentFee] = offsetExternalRefunds(
-            [
-              offsetLine(refundCard.jobPrice),
-              offsetLine(refundCard.serviceFee),
-              offsetLine(refundCard.paymentFee),
-            ],
+            lines,
             externalByIntent,
           );
-          return { jobPrice, serviceFee, paymentFee };
+          // 网关外已退合计（#3718，REF-035 方案 A）：每行的抵扣额是抵
+          // 扣前后 refundedCents 之差（抵扣只从「不会自动退回」挪进
+          // 「已退」，processingCents 不动），三行合计下发给 Refunded
+          // 卡拆「平台已退 / 已在 Stripe 直接退回」两行。没有网关外退
+          // 款时为 0，卡不显示拆分。
+          const externalRefundedCents =
+            jobPrice.refundedCents +
+            serviceFee.refundedCents +
+            paymentFee.refundedCents -
+            lines.reduce((sum, line) => sum + line.display.refundedCents, 0);
+          return { jobPrice, serviceFee, paymentFee, externalRefundedCents };
         })();
   // 开始前放弃退回的 Variation 三项按网关结果拆三格（#3049）：每组一次
   // 放弃，三行各自拆（写法同上面的退款卡）；金额与分录 id 都取自分组
@@ -4963,6 +4974,32 @@ export default function RequesterJobDetailPage() {
                 <Money cents={refundTotalCents} lang={lang} />
               </div>
             )}
+            {/* 合计的拆分（#3718，REF-035 方案 A）：取消前有人在 Stripe
+                后台网关外退过款时，合计里分出「平台已退」与「已在
+                Stripe 直接退回」两行，之和等于合计（= 原金额）；只有
+                网关外抵扣额 > 0 才显示，样式照上面的分项行。refund 在
+                Refunded 卡渲染时非 null（showRefundedCard 由它推出）。 */}
+            {refundTotalCents !== null &&
+              refund !== null &&
+              refund.externalRefundedCents > 0 && (
+                <>
+                  <div className="flex items-baseline justify-between gap-4 py-1.5">
+                    <span className="text-muted-foreground">
+                      {t(lang, "requester.jobDetail.refundTotal.platform")}
+                    </span>
+                    <Money
+                      cents={refundTotalCents - refund.externalRefundedCents}
+                      lang={lang}
+                    />
+                  </div>
+                  <div className="flex items-baseline justify-between gap-4 py-1.5">
+                    <span className="text-muted-foreground">
+                      {t(lang, "requester.jobDetail.refundTotal.outsideStripe")}
+                    </span>
+                    <Money cents={refund.externalRefundedCents} lang={lang} />
+                  </div>
+                </>
+              )}
           </div>
         </Card>
       )}

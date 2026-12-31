@@ -135,6 +135,9 @@ interface RefundCardData {
     processingCents: number;
     notAutoRefundedCents: number;
   };
+  /** 网关外已退合计（#3718）：三行抵扣额之和，抵扣只从「不会自动退
+   *  回」挪进「已退」。没有网关外退款时为 0。 */
+  externalRefundedCents: number;
 }
 
 /** 详情页发布时金额卡（#695 拆 4d-4）下发的数据：只有 Grab 前取消的
@@ -5064,6 +5067,7 @@ describe("/requester/jobs/:jobId loader：改价 / 取消数据（#394）", () =
       jobPrice: { refundedCents: 0, processingCents: 12000, notAutoRefundedCents: 0 },
       serviceFee: { refundedCents: 0, processingCents: 600, notAutoRefundedCents: 0 },
       paymentFee: { refundedCents: 0, processingCents: 370, notAutoRefundedCents: 0 },
+      externalRefundedCents: 0,
     });
     // 三行之和与账本三笔退款分录（含 PAYMENT_FEE→REQUESTER 的 Refund
     // Payment Fee）之和一致：12970。
@@ -5135,6 +5139,7 @@ describe("/requester/jobs/:jobId loader：改价 / 取消数据（#394）", () =
       jobPrice: { refundedCents: 0, processingCents: 12000, notAutoRefundedCents: 0 },
       serviceFee: { refundedCents: 0, processingCents: 600, notAutoRefundedCents: 0 },
       paymentFee: { refundedCents: 0, processingCents: 0, notAutoRefundedCents: 0 },
+      externalRefundedCents: 0,
     });
   });
 
@@ -5203,6 +5208,7 @@ describe("/requester/jobs/:jobId loader：改价 / 取消数据（#394）", () =
       jobPrice: { refundedCents: 12000, processingCents: 0, notAutoRefundedCents: 0 },
       serviceFee: { refundedCents: 600, processingCents: 0, notAutoRefundedCents: 0 },
       paymentFee: { refundedCents: 370, processingCents: 0, notAutoRefundedCents: 0 },
+      externalRefundedCents: 0,
     });
     // parts 只把汇总金额带进 loader 数据，网关原始字段不下发。
     expect(JSON.stringify(data.refund)).not.toContain("paymentIntentId");
@@ -5226,6 +5232,7 @@ describe("/requester/jobs/:jobId loader：改价 / 取消数据（#394）", () =
       jobPrice: { refundedCents: 10000, processingCents: 2000, notAutoRefundedCents: 0 },
       serviceFee: { refundedCents: 600, processingCents: 0, notAutoRefundedCents: 0 },
       paymentFee: { refundedCents: 0, processingCents: 370, notAutoRefundedCents: 0 },
+      externalRefundedCents: 0,
     });
   });
 
@@ -5251,6 +5258,7 @@ describe("/requester/jobs/:jobId loader：改价 / 取消数据（#394）", () =
       jobPrice: { refundedCents: 9000, processingCents: 0, notAutoRefundedCents: 3000 },
       serviceFee: { refundedCents: 0, processingCents: 600, notAutoRefundedCents: 0 },
       paymentFee: { refundedCents: 0, processingCents: 370, notAutoRefundedCents: 0 },
+      externalRefundedCents: 0,
     });
   });
 
@@ -5294,6 +5302,7 @@ describe("/requester/jobs/:jobId loader：改价 / 取消数据（#394）", () =
       jobPrice: { refundedCents: 12000, processingCents: 0, notAutoRefundedCents: 0 },
       serviceFee: { refundedCents: 600, processingCents: 0, notAutoRefundedCents: 0 },
       paymentFee: { refundedCents: 370, processingCents: 0, notAutoRefundedCents: 0 },
+      externalRefundedCents: 0,
     });
     // 只下发两格金额：网关原始记录（paymentIntentId、reference）和
     // shortfall 等内部字样不进 Requester 页面（#1875）。
@@ -5335,6 +5344,7 @@ describe("/requester/jobs/:jobId loader：改价 / 取消数据（#394）", () =
       jobPrice: { refundedCents: 0, processingCents: 12000, notAutoRefundedCents: 0 },
       serviceFee: { refundedCents: 0, processingCents: 600, notAutoRefundedCents: 0 },
       paymentFee: { refundedCents: 0, processingCents: 370, notAutoRefundedCents: 0 },
+      externalRefundedCents: 0,
     });
     // 状态词与 gatewayStatus 字段不下发（#1875：内部字样不进页面）
     expect(JSON.stringify(data.refund)).not.toContain("gatewayStatus");
@@ -5357,6 +5367,7 @@ describe("/requester/jobs/:jobId loader：改价 / 取消数据（#394）", () =
       jobPrice: { refundedCents: 12000, processingCents: 0, notAutoRefundedCents: 0 },
       serviceFee: { refundedCents: 0, processingCents: 600, notAutoRefundedCents: 0 },
       paymentFee: { refundedCents: 0, processingCents: 370, notAutoRefundedCents: 0 },
+      externalRefundedCents: 0,
     });
   });
 
@@ -5390,6 +5401,7 @@ describe("/requester/jobs/:jobId loader：改价 / 取消数据（#394）", () =
       jobPrice: { refundedCents: 0, processingCents: 12000, notAutoRefundedCents: 0 },
       serviceFee: { refundedCents: 0, processingCents: 600, notAutoRefundedCents: 0 },
       paymentFee: { refundedCents: 0, processingCents: 370, notAutoRefundedCents: 0 },
+      externalRefundedCents: 0,
     });
 
     // 确认 succeeded 后：价格行翻 Refunded，其余两行照旧处理中
@@ -5408,6 +5420,7 @@ describe("/requester/jobs/:jobId loader：改价 / 取消数据（#394）", () =
       jobPrice: { refundedCents: 12000, processingCents: 0, notAutoRefundedCents: 0 },
       serviceFee: { refundedCents: 0, processingCents: 600, notAutoRefundedCents: 0 },
       paymentFee: { refundedCents: 0, processingCents: 370, notAutoRefundedCents: 0 },
+      externalRefundedCents: 0,
     });
   });
 
@@ -5456,6 +5469,7 @@ describe("/requester/jobs/:jobId loader：改价 / 取消数据（#394）", () =
         jobPrice: { refundedCents: 0, processingCents: 12000, notAutoRefundedCents: 0 },
         serviceFee: { refundedCents: 0, processingCents: 600, notAutoRefundedCents: 0 },
         paymentFee: { refundedCents: 0, processingCents: 370, notAutoRefundedCents: 0 },
+        externalRefundedCents: 0,
       });
       expect(JSON.stringify(data.refund)).not.toContain(status);
     },
@@ -5535,6 +5549,7 @@ describe("/requester/jobs/:jobId loader：改价 / 取消数据（#394）", () =
       jobPrice: { refundedCents: 9000, processingCents: 0, notAutoRefundedCents: 3000 },
       serviceFee: { refundedCents: 0, processingCents: 600, notAutoRefundedCents: 0 },
       paymentFee: { refundedCents: 0, processingCents: 370, notAutoRefundedCents: 0 },
+      externalRefundedCents: 0,
     });
   });
 
@@ -5558,6 +5573,7 @@ describe("/requester/jobs/:jobId loader：改价 / 取消数据（#394）", () =
       jobPrice: { refundedCents: 0, processingCents: 0, notAutoRefundedCents: 12000 },
       serviceFee: { refundedCents: 0, processingCents: 600, notAutoRefundedCents: 0 },
       paymentFee: { refundedCents: 0, processingCents: 370, notAutoRefundedCents: 0 },
+      externalRefundedCents: 0,
     });
   });
 
@@ -5613,13 +5629,77 @@ describe("/requester/jobs/:jobId loader：改价 / 取消数据（#394）", () =
       jobPrice: { refundedCents: 12000, processingCents: 0, notAutoRefundedCents: 0 },
       serviceFee: { refundedCents: 600, processingCents: 0, notAutoRefundedCents: 0 },
       paymentFee: { refundedCents: 370, processingCents: 0, notAutoRefundedCents: 0 },
+      externalRefundedCents: 11670,
     });
     // 已退合计与实际到账一致：平台派发 1300 + 网关外 11670
+    //（externalRefundedCents 就是网关外那部分）
     expect(
       data.refund!.jobPrice.refundedCents +
         data.refund!.serviceFee.refundedCents +
         data.refund!.paymentFee.refundedCents,
     ).toBe(1300 + 11670);
+  });
+
+  it("网关外退 5000、平台封顶只退 7970：externalRefundedCents 5000，平台已退 + 网关外 = 退款合计 12970（#3718 例）", async () => {
+    // 议题例子的形状：付款 120.00 / 6.00 / 3.70，取消前在 Stripe 后台
+    // 网关外退了 50.00，平台派发按可退余额封顶只退 79.70（差额 50.00
+    // 记在 Job 价格行）。Refunded 卡合计 129.70 = 平台已退 79.70 +
+    // 已在 Stripe 直接退回 50.00。
+    const { requesterJobDetail, cookie, jobId, priceEntryId, feeEntryId, paymentFeeEntryId } =
+      await cancelledWithRefundEntryIds();
+    const repo = workerRouteState.repo!;
+    // 平台派发：价格行封顶只退出去 7000（差额 5000），Service Fee 与
+    // 支付手续费整笔退掉。
+    await repo.recordGatewayRefundShortfall({
+      ledgerEntryId: priceEntryId,
+      jobId,
+      paymentIntentId: "pi_1",
+      entryAmount: 12000,
+      refundedAmount: 7000,
+      shortfall: 5000,
+    });
+    await repo.recordGatewayRefund({
+      ledgerEntryId: feeEntryId,
+      jobId,
+      paymentIntentId: "pi_original",
+      amount: 600,
+      reference: "re_fee_full",
+    });
+    await repo.recordGatewayRefund({
+      ledgerEntryId: paymentFeeEntryId,
+      jobId,
+      paymentIntentId: "pi_original",
+      amount: 370,
+      reference: "re_payment_fee_full",
+    });
+    // 网关外退 5000（origin=external），恰好抵掉价格行的差额。
+    await repo.recordGatewayRefundEvent({
+      refundId: "re_external_issue_example",
+      paymentIntentId: "pi_1",
+      amount: 5000,
+      origin: "external",
+      status: "succeeded",
+      at: new Date("2026-12-18T00:00:00Z"),
+    });
+
+    const data = (await requesterJobDetail.loader(
+      getDetailLoaderArgs(jobId, { Cookie: cookie }),
+    )) as { refund: RefundCardData | null };
+
+    // 三行全部已退（合计 12970），其中 5000 是网关外退的。
+    expect(data.refund).toEqual({
+      jobPrice: { refundedCents: 12000, processingCents: 0, notAutoRefundedCents: 0 },
+      serviceFee: { refundedCents: 600, processingCents: 0, notAutoRefundedCents: 0 },
+      paymentFee: { refundedCents: 370, processingCents: 0, notAutoRefundedCents: 0 },
+      externalRefundedCents: 5000,
+    });
+    // 平台已退（合计 − 网关外）= 79.70，两者之和等于退款合计。
+    expect(
+      data.refund!.jobPrice.refundedCents +
+        data.refund!.serviceFee.refundedCents +
+        data.refund!.paymentFee.refundedCents -
+        data.refund!.externalRefundedCents,
+    ).toBe(7970);
   });
 
   it("网关外退款只够抵第一行：按 Job price → Service Fee → Payment Fee 顺序，只抵 Job price（#3323）", async () => {
@@ -5645,6 +5725,7 @@ describe("/requester/jobs/:jobId loader：改价 / 取消数据（#394）", () =
       jobPrice: { refundedCents: 12000, processingCents: 0, notAutoRefundedCents: 0 },
       serviceFee: { refundedCents: 0, processingCents: 0, notAutoRefundedCents: 600 },
       paymentFee: { refundedCents: 0, processingCents: 0, notAutoRefundedCents: 370 },
+      externalRefundedCents: 10700,
     });
   });
 
@@ -5671,6 +5752,9 @@ describe("/requester/jobs/:jobId loader：改价 / 取消数据（#394）", () =
       jobPrice: { refundedCents: 12000, processingCents: 0, notAutoRefundedCents: 0 },
       serviceFee: { refundedCents: 100, processingCents: 0, notAutoRefundedCents: 500 },
       paymentFee: { refundedCents: 0, processingCents: 0, notAutoRefundedCents: 370 },
+      // 抵扣合计 = 10700（价格行全额抵掉）+ 100（Service Fee 行抵掉
+      // 的部分），剩余额度 0，不是没用掉的 100。
+      externalRefundedCents: 10800,
     });
   });
 
@@ -5698,6 +5782,7 @@ describe("/requester/jobs/:jobId loader：改价 / 取消数据（#394）", () =
         jobPrice: { refundedCents: 1300, processingCents: 0, notAutoRefundedCents: 10700 },
         serviceFee: { refundedCents: 0, processingCents: 0, notAutoRefundedCents: 600 },
         paymentFee: { refundedCents: 0, processingCents: 0, notAutoRefundedCents: 370 },
+        externalRefundedCents: 0,
       });
     },
   );
@@ -5779,6 +5864,7 @@ describe("/requester/jobs/:jobId loader：改价 / 取消数据（#394）", () =
       jobPrice: { refundedCents: 0, processingCents: 0, notAutoRefundedCents: 12000 },
       serviceFee: { refundedCents: 600, processingCents: 0, notAutoRefundedCents: 0 },
       paymentFee: { refundedCents: 0, processingCents: 370, notAutoRefundedCents: 0 },
+      externalRefundedCents: 0,
     });
   });
 
@@ -6425,6 +6511,7 @@ describe("/requester/jobs/:jobId loader：改价 / 取消数据（#394）", () =
       jobPrice: { refundedCents: 0, processingCents: 11000, notAutoRefundedCents: 0 },
       serviceFee: { refundedCents: 0, processingCents: 550, notAutoRefundedCents: 0 },
       paymentFee: { refundedCents: 0, processingCents: 370, notAutoRefundedCents: 0 },
+      externalRefundedCents: 0,
     });
   });
 
@@ -6514,6 +6601,7 @@ describe("/requester/jobs/:jobId loader：改价 / 取消数据（#394）", () =
       jobPrice: { refundedCents: 0, processingCents: 11000, notAutoRefundedCents: 0 },
       serviceFee: { refundedCents: 0, processingCents: 550, notAutoRefundedCents: 0 },
       paymentFee: { refundedCents: 0, processingCents: 370, notAutoRefundedCents: 0 },
+      externalRefundedCents: 0,
     });
   });
 
@@ -6656,6 +6744,7 @@ describe("/requester/jobs/:jobId loader：改价 / 取消数据（#394）", () =
       jobPrice: { refundedCents: 0, processingCents: 12000, notAutoRefundedCents: 0 },
       serviceFee: { refundedCents: 0, processingCents: 600, notAutoRefundedCents: 0 },
       paymentFee: { refundedCents: 0, processingCents: 370, notAutoRefundedCents: 0 },
+      externalRefundedCents: 0,
     });
   });
 
@@ -6682,6 +6771,7 @@ describe("/requester/jobs/:jobId loader：改价 / 取消数据（#394）", () =
       jobPrice: { refundedCents: 0, processingCents: 11000, notAutoRefundedCents: 0 },
       serviceFee: { refundedCents: 0, processingCents: 550, notAutoRefundedCents: 0 },
       paymentFee: { refundedCents: 0, processingCents: 370, notAutoRefundedCents: 0 },
+      externalRefundedCents: 0,
     });
   });
 
@@ -6715,6 +6805,7 @@ describe("/requester/jobs/:jobId loader：改价 / 取消数据（#394）", () =
       jobPrice: { refundedCents: 0, processingCents: 12000, notAutoRefundedCents: 0 },
       serviceFee: { refundedCents: 0, processingCents: 600, notAutoRefundedCents: 0 },
       paymentFee: { refundedCents: 0, processingCents: 370, notAutoRefundedCents: 0 },
+      externalRefundedCents: 0,
     });
   });
 
@@ -7329,6 +7420,7 @@ describe("/requester/jobs/:jobId：No-show 后取消（#2602）", () => {
         processingCents: 370,
         notAutoRefundedCents: 0,
       },
+      externalRefundedCents: 0,
     });
   });
 
@@ -8072,6 +8164,7 @@ describe("/requester/jobs/:jobId：重新放出后的工人卡片与聊天入口
       jobPrice: { refundedCents: 0, processingCents: 12000, notAutoRefundedCents: 0 },
       serviceFee: { refundedCents: 0, processingCents: 600, notAutoRefundedCents: 0 },
       paymentFee: { refundedCents: 0, processingCents: 370, notAutoRefundedCents: 0 },
+      externalRefundedCents: 0,
     });
     // No-show 的重新放出说明卡（#2687）只在 Job 回 open 时下发。
     expect(data.noShowReopenedAtText).toBeNull();
