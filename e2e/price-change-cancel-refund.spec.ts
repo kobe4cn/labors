@@ -433,7 +433,14 @@ test("场景：降价后 Grab 前取消，退款卡三行之和 = 取消退款�
     await expect(jobPrice).toHaveCount(1);
     await requesterPage.getByLabel("New job price").fill("100.00");
     await requesterPage.getByRole("button", { name: "Update price" }).click();
-    await expect(jobPrice).toContainText(nzd(LOWERED_PRICE));
+    // #3702 起降价后详情页多一张「降价退款」卡（也有一行 Job price）：
+    // 价格明细行的标签在 DOM 里先于它，用 .first() 仍取价格明细那行。
+    await expect(
+      requesterPage
+        .getByText("Job price", { exact: true })
+        .first()
+        .locator(".."),
+    ).toContainText(nzd(LOWERED_PRICE));
     expect((await repo.getJob(job.id))?.price).toBe(LOWERED_PRICE);
 
     // 降价退的两笔与它们的和（资金流水合计要用）；支付手续费没有出账。

@@ -78,6 +78,7 @@ import {
   disputes,
   e2ePhotoStore,
   marketplace,
+  moveJobStartToPast,
   moveJobStartToSoon,
   pool,
   rawRepo,
@@ -4756,13 +4757,15 @@ test.describe.serial("主链路", () => {
     // 再断言徽章；这里过早 goto 会打断还没发出的提交 POST。网关退款要等
     // 调度推进派发，刚取消时显示「Refund processing」、不显示
     // 「Refunded」（#1875）。
+    // #3702 起降过价的单还多一张「降价退款」卡（卡内也有 Refund
+    // processing 行）：改按退款卡的 h2 定位，断言对象仍是同一张卡。
     await expect(
-      page.getByText("Refund processing", { exact: true }),
+      page.getByRole("heading", { name: "Refund processing", exact: true }),
     ).toBeVisible();
     await expect(page.getByText("Refunded", { exact: true })).toHaveCount(0);
     await expectJobStatus(page, job.id, "Cancelled");
     const refundCard = page
-      .getByText("Refund processing", { exact: true })
+      .getByRole("heading", { name: "Refund processing", exact: true })
       .locator("..");
     await expect(refundCard).toContainText("NZ$110.00");
     await expect(refundCard).toContainText("NZ$5.50");
@@ -4919,12 +4922,14 @@ test.describe.serial("主链路", () => {
     await expect(freshDialog).toBeVisible();
     await expect(freshDialog).toContainText("NZ$80.00");
     await freshDialog.getByRole("button", { name: "Cancel job" }).click();
+    // #3702 起降过价的单还多一张「降价退款」卡（卡内也有 Refund
+    // processing 行）：改按退款卡的 h2 定位，断言对象仍是同一张卡。
     await expect(
-      page.getByText("Refund processing", { exact: true }),
+      page.getByRole("heading", { name: "Refund processing", exact: true }),
     ).toBeVisible();
     await expectJobStatus(page, job.id, "Cancelled");
     const refundCard = page
-      .getByText("Refund processing", { exact: true })
+      .getByRole("heading", { name: "Refund processing", exact: true })
       .locator("..");
     await expect(refundCard).toContainText("NZ$80.00");
   });
@@ -6654,7 +6659,11 @@ test.describe.serial("主链路", () => {
     await expect(page.getByText("价格已变，这笔补付已失效")).toHaveCount(0);
     expect((await repo.getTopUp(staleTopUp.id))?.status).toBe("void");
     await switchLang(page, "en", `/requester/jobs/${staleJob.id}`);
-    await expect(jobPrice()).toContainText("NZ$110.00");
+    // 这张单降过价，#3702 起降价退款卡也有一行 Job price：.first() 取
+    // 价格明细那行（价格区在降价退款卡之前）。
+    await expect(
+      page.getByText("Job price", { exact: true }).first().locator(".."),
+    ).toContainText("NZ$110.00");
 
     await cancelE2eJob("requester-1", job.id);
     await cancelE2eJob("requester-1", staleJob.id);
@@ -6939,11 +6948,6 @@ test.describe.serial("主链路", () => {
 
   test("放弃补付场景：补付期间降过价的待补付显示失效、只能放弃，放弃后只显示当前价格（#2297）", async () => {
     const page = requesterPage!;
-    const jobPrice = () =>
-      page
-        .getByText("Job price", { exact: true })
-        .filter({ visible: true })
-        .locator("..");
 
     // 加价到 NZ$150 的 pending Top-up，补付期间降价到 NZ$110：110 + 30 ≠ 150，
     // Top-up 仍 pending（降价不动它，由详情页按 stale 显示）。
@@ -7000,8 +7004,24 @@ test.describe.serial("主链路", () => {
     await expect(
       page.getByRole("link", { name: "Pay the top-up" }),
     ).toHaveCount(0);
-    await expect(jobPrice()).toHaveCount(1);
-    await expect(jobPrice()).toContainText("NZ$110.00");
+    // 降过价的单（#3702）除价格卡外降价退款卡也有一行 Job price：
+    // .first() 取价格明细那行（价格区在降价退款卡之前）。降价退款卡以
+    // 外仍只有一行 Job price（原 toHaveCount(1) 的口径，失效补付的价格
+    // 行不再出现）。
+    const reductionCardJobPrice = page
+      .getByRole("heading", { name: "Price reduction refunds", exact: true })
+      .locator("..")
+      .getByText("Job price", { exact: true });
+    await expect(reductionCardJobPrice).toHaveCount(1);
+    await expect(
+      page.getByText("Job price", { exact: true }).filter({ visible: true }),
+    ).toHaveCount(2);
+    const detailJobPrice = page
+      .getByText("Job price", { exact: true })
+      .first()
+      .locator("..");
+    await expect(detailJobPrice).toBeVisible();
+    await expect(detailJobPrice).toContainText("NZ$110.00");
     expect((await repo.getTopUp(topUp.id))?.status).toBe("void");
     expect((await repo.getJob(job.id))?.price).toBe(11000);
 
@@ -8702,8 +8722,9 @@ test.describe.serial("主链路", () => {
     await expect(dialog).toBeVisible();
     await dialog.getByRole("button", { name: "Cancel job" }).click();
     // 网关退款要等调度推进派发，刚取消时显示「Refund processing」（#1875）。
+    // #3702 起降过价的单还多一张「降价退款」卡：改按退款卡的 h2 定位。
     await expect(
-      page.getByText("Refund processing", { exact: true }),
+      page.getByRole("heading", { name: "Refund processing", exact: true }),
     ).toBeVisible();
     await expectJobStatus(page, orgJob.id, "Cancelled");
 
@@ -16447,8 +16468,12 @@ test.describe.serial("主链路", () => {
     await expect(
       page.getByRole("button", { name: "Withdraw without penalty" }),
     ).toBeVisible();
+    // 卡片里的「不支付」那句（VAR-006 起确认框关闭态也渲染同一句，DOM
+    // 里有两处：卡片在前，first() 取卡片那份）。
     await expect(
-      page.getByText("No Call-out Fee is paid for withdrawing."),
+      page
+        .getByText("No Call-out Fee is paid for withdrawing.")
+        .first(),
     ).toBeVisible();
     await expect(
       page.getByRole("button", { name: "Submit evidence" }),
@@ -16460,10 +16485,16 @@ test.describe.serial("主链路", () => {
       page.getByRole("heading", { name: "Variation awaiting approval" }),
     ).toHaveCount(0);
 
-    // 2. 点「免责退出」：状态徽标变灰色 x-circle，文案是「Withdrawn without
+    // 2. 点「免责退出」：先弹确认框（VAR-006，#3758），点确认才真正提交。
+    //    提交后状态徽标变灰色 x-circle，文案是「Withdrawn without
     //    penalty · Job cancelled」（#3130），退出按钮与两张表单都消失；时间线前两步 done、其余 upcoming
     //    （withdrawn 没有 current 步）。
     await page.getByRole("button", { name: "Withdraw without penalty" }).click();
+    await expect(page.getByRole("dialog")).toBeVisible();
+    await page
+      .getByRole("dialog")
+      .getByRole("button", { name: "Confirm withdrawal" })
+      .click();
     await expect(
       page.getByText("Withdrawn without penalty · Job cancelled", { exact: true }),
     ).toBeVisible();
@@ -37308,8 +37339,9 @@ test.describe.serial("主链路", () => {
       const dialog = page.getByRole("dialog");
       await expect(dialog).toBeVisible();
       await dialog.getByRole("button", { name: "Cancel job" }).click();
+      // #3702 起降过价的单还多一张「降价退款」卡：改按退款卡的 h2 定位。
       await expect(
-        page.getByText("Refund processing", { exact: true }),
+        page.getByRole("heading", { name: "Refund processing", exact: true }),
       ).toBeVisible();
       await expectJobStatus(page, job.id, "Cancelled");
     } finally {
@@ -37407,6 +37439,88 @@ test.describe.serial("主链路", () => {
     } finally {
       await workerContext.close();
       await requesterContext.close();
+    }
+  });
+
+  // #3795（CAN-025/CAN-042，票面 Browser check）：无人抢单、到点过期的单，
+  // general Operator 打开运营工单详情，「事件记录」多出「已过期」与过期
+  // 退款两行，相关人都是系统；退款行金额等于这张单资金流水里三条退款分录
+  //（Refund Secured Amount / Refund Service Fee / Refund Payment Fee）的
+  // 合计；切到 zh-CN 两行显示中文。退款派发状态随 Stripe 桩而定，这里只
+  // 断言金额，状态文案由路由单测覆盖。放在主链路最后：advanceRefunds()
+  // 扫整个库，不影响前面步骤的断言。Requester 与 Operator 都用本步骤专用
+  // 号（…3795x），整场唯一。
+  test("运营工单事件记录：无人抢单过期的单显示「已过期」与过期退款两行，相关人为系统、金额等于三条退款分录合计，中英文案（#3795）", async ({
+    browser,
+  }) => {
+    const requester = await repo.createUser({
+      phone: "+642100037950",
+      role: "requester",
+    });
+    await repo.createUser({
+      phone: "+642100037951",
+      role: "operator",
+      operatorPermission: "general",
+    });
+    const job = await publishE2eJob(
+      requester.id,
+      "E2E 3795 nobody-grabbed expired job",
+    );
+    await moveJobStartToPast(job.id);
+    await advanceRefunds();
+    expect((await repo.getJob(job.id))?.status).toBe("expired");
+
+    const refundMemos = [
+      "Refund Secured Amount",
+      "Refund Service Fee",
+      "Refund Payment Fee",
+    ];
+    const refunds = (await repo.listLedgerEntriesForJobs([job.id])).filter(
+      (entry) => refundMemos.includes(entry.memo),
+    );
+    expect(refunds.map((entry) => entry.memo).sort()).toEqual(
+      [...refundMemos].sort(),
+    );
+    const refundTotal = assertCents(
+      refunds.reduce((sum, entry) => sum + entry.amount, 0),
+    );
+
+    const context = await browser.newContext({
+      baseURL: process.env.E2E_BASE_URL,
+      viewport: { width: 1280, height: 800 },
+    });
+    try {
+      const page = await context.newPage();
+      const jobPath = `/operator/jobs/${job.id}`;
+      await login(page, "+642100037951", jobPath);
+      const expectRows = async (
+        lang: Lang,
+        heading: string,
+        labels: [string, string],
+        system: string,
+      ) => {
+        const table = page
+          .getByRole("heading", { level: 2, name: heading, exact: true })
+          .locator("..")
+          .getByRole("table");
+        const rows = table.locator("tbody tr");
+        // 没有 Grab 过：表里只有过期两行。
+        await expect(rows.locator("td:nth-child(1)")).toHaveText(labels);
+        await expect(rows.locator("td:nth-child(3)")).toHaveText([
+          system,
+          system,
+        ]);
+        await expect(rows.nth(0).locator("td:nth-child(4)")).toHaveText("—");
+        await expect(rows.nth(1).locator("td:nth-child(4)")).toContainText(
+          formatNzd(refundTotal, lang),
+        );
+      };
+      await switchLang(page, "en", jobPath);
+      await expectRows("en", "Events", ["Expired", "Expired refund"], "System");
+      await switchLang(page, "zh-CN", jobPath);
+      await expectRows("zh-CN", "事件记录", ["已过期", "过期退款"], "系统");
+    } finally {
+      await context.close();
     }
   });
 });

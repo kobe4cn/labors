@@ -59,6 +59,8 @@ const PIXEL8 = { width: 412, height: 915, dpr: 2.625 };
 const SUBMIT_EVIDENCE = "Submit evidence";
 const SEND_FOR_APPROVAL = "Send for approval";
 const WITHDRAW = "Withdraw without penalty";
+// VAR-006（#3758）确认框的确认按钮（en 字典，改字典时这里一起改）。
+const CONFIRM_WITHDRAW = "Confirm withdrawal";
 const SUBMIT_RATING = "Submit rating";
 const SUBMIT_DISPUTE = "Submit dispute";
 const APPEAL = "Appeal (I was actually there)";
@@ -291,7 +293,13 @@ test.describe.serial("Assignment 详情表单网络中断（#3217）", () => {
     const { context, page } = await openAssignmentPage(browser, assignment.id);
     try {
       const aborted = await abortPost(page, path);
+      // VAR-006（#3758）：免责退出走确认框，点确认才发出 POST（被拦，
+      // 框已关、提示亮在触发按钮上方）。
       await page.getByRole("button", { name: WITHDRAW, exact: true }).click();
+      await page
+        .getByRole("dialog")
+        .getByRole("button", { name: CONFIRM_WITHDRAW, exact: true })
+        .click();
       await expect(networkAlert(page, "withdraw-network-error")).toHaveCount(1);
       await expect(networkAlert(page, "withdraw-network-error")).toBeVisible();
       await expect.poll(() => aborted.count()).toBe(1);
@@ -305,7 +313,12 @@ test.describe.serial("Assignment 详情表单网络中断（#3217）", () => {
       );
 
       await page.unroute(`**${path}.data*`);
+      // 恢复后重试：确认框已随失败关掉，重新打开再确认一次。
       await page.getByRole("button", { name: WITHDRAW, exact: true }).click();
+      await page
+        .getByRole("dialog")
+        .getByRole("button", { name: CONFIRM_WITHDRAW, exact: true })
+        .click();
       // 同上：提示随提交开始清掉，状态推进轮询等落库。
       await expect
         .poll(async () => (await repo.getAssignment(assignment.id))?.status, {

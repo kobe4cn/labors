@@ -303,6 +303,16 @@ const DETAIL_BASE = {
   // #3049 loader 新增：前任 Assignment 已退款（开始前放弃）的 Variation
   // 金额（方案 A：列在已批准一节三项与小计下面，不进小计）。
   refundedVariationsOfPriorAssignments: [] as { amountCents: number }[],
+  // #3702 loader 新增：Grab 前降价退的差价（一次降价一组，at 已在服务端
+  // 格式化、atMs 供 React key；每行按网关结果拆三格，支付手续费不退、
+  // 只有两行）。默认没有降价（整卡不渲染），要卡的用例自己带值。
+  priceReductionRefunds: [] as {
+    atMs: number;
+    atText: string;
+    jobPrice: VariationRefundLineData | null;
+    serviceFee: VariationRefundLineData | null;
+    totalCents: number;
+  }[],
 };
 
 /** #3049 退款卡一行的三格（同 RefundCardData 的行，外加账面金额
@@ -5979,6 +5989,260 @@ describe("/requester/jobs/:jobId 渲染：Variation 退款卡（#3049，zh-CN）
       ["支付手续费", "NZ$1.72"],
       ["小计", "NZ$54.22"],
       ["已退款（工人开工前放弃）", "NZ$30.00"],
+    ]);
+  });
+});
+
+// Grab 前降价退的差价（#3702，REF-007/REF-051）：详情页的「降价退款」
+// 卡（每次降价一组两行 + 合计，每行按网关结果显示退款状态）。卡片先按
+// 标题定位成 Card 段再按元素断言（#1101），行序列整段比对。
+describe("/requester/jobs/:jobId 渲染：降价退款卡（#3702，en）", () => {
+  /** 详情页「降价退款」卡的 Card 段（恰一张）；没有时断言失败。 */
+  function priceReductionCardOf(html: string): string {
+    const cards = cardContents(html).filter((card) =>
+      card.includes("Price reduction refunds"),
+    );
+    expect(cards, "降价退款卡没渲染").toHaveLength(1);
+    return cards[0]!;
+  }
+
+  /** 一次降价的一组（未派发：两格全处理中，金额 12000→10000 的价差）。 */
+  const PROCESSING_GROUP = {
+    atMs: 1767225600000,
+    atText: "1 Jan 2027, 9:00 am",
+    jobPrice: {
+      cents: 2000,
+      refundedCents: 0,
+      processingCents: 2000,
+      notAutoRefundedCents: 0,
+    },
+    serviceFee: {
+      cents: 100,
+      refundedCents: 0,
+      processingCents: 100,
+      notAutoRefundedCents: 0,
+    },
+    totalCents: 2100,
+  };
+
+  it("一组两行与合计：组头时间、行标签、状态与金额按元素成对（退款还没到账时全处理中）", () => {
+    const html = renderDetail({
+      ...DETAIL,
+      status: "open",
+      canEdit: false,
+      canCancel: false,
+      priceReductionRefunds: [PROCESSING_GROUP],
+    });
+
+    expect(rowTexts(priceReductionCardOf(html))).toEqual([
+      "1 Jan 2027, 9:00 am",
+      "Job price",
+      "Refund processing",
+      "NZ$20.00",
+      "Service Fee",
+      "Refund processing",
+      "NZ$1.00",
+      "Refund total",
+      "NZ$21.00",
+    ]);
+  });
+
+  it("没有降价退款分录（空数组）：整卡不渲染", () => {
+    const html = renderDetail({ ...DETAIL, status: "open" });
+
+    expect(html).not.toContain("Price reduction refunds");
+  });
+
+  it("费率为 0（Service Fee 分录没写、行是 null）：不显示该行，合计只有 Job price", () => {
+    const html = renderDetail({
+      ...DETAIL,
+      status: "open",
+      canEdit: false,
+      canCancel: false,
+      priceReductionRefunds: [
+        {
+          ...PROCESSING_GROUP,
+          serviceFee: null,
+          totalCents: 2000,
+        },
+      ],
+    });
+
+    const card = priceReductionCardOf(html);
+    expect(card).not.toContain("Service Fee");
+    expect(rowTexts(card)).toEqual([
+      "1 Jan 2027, 9:00 am",
+      "Job price",
+      "Refund processing",
+      "NZ$20.00",
+      "Refund total",
+      "NZ$20.00",
+    ]);
+  });
+
+  it("网关退到账（两行已退）：状态是「Refunded」，没有处理中格子", () => {
+    const html = renderDetail({
+      ...DETAIL,
+      status: "open",
+      canEdit: false,
+      canCancel: false,
+      priceReductionRefunds: [
+        {
+          ...PROCESSING_GROUP,
+          jobPrice: {
+            cents: 2000,
+            refundedCents: 2000,
+            processingCents: 0,
+            notAutoRefundedCents: 0,
+          },
+          serviceFee: {
+            cents: 100,
+            refundedCents: 100,
+            processingCents: 0,
+            notAutoRefundedCents: 0,
+          },
+        },
+      ],
+    });
+
+    const card = priceReductionCardOf(html);
+    expect(rowTexts(card)).toEqual([
+      "1 Jan 2027, 9:00 am",
+      "Job price",
+      "Refunded",
+      "NZ$20.00",
+      "Service Fee",
+      "Refunded",
+      "NZ$1.00",
+      "Refund total",
+      "NZ$21.00",
+    ]);
+    // 状态文案是成对出现的行标签下的格子：整卡不再有处理中字样。
+    expect(card).not.toContain("Refund processing");
+  });
+
+  it("有差额记录的行：已退与「Will not be refunded automatically」两格分开，合计仍是分录金额", () => {
+    const html = renderDetail({
+      ...DETAIL,
+      status: "open",
+      canEdit: false,
+      canCancel: false,
+      priceReductionRefunds: [
+        {
+          ...PROCESSING_GROUP,
+          jobPrice: {
+            cents: 2000,
+            refundedCents: 800,
+            processingCents: 0,
+            notAutoRefundedCents: 1200,
+          },
+        },
+      ],
+    });
+
+    expect(rowTexts(priceReductionCardOf(html))).toEqual([
+      "1 Jan 2027, 9:00 am",
+      "Job price",
+      "Refunded",
+      "NZ$8.00",
+      "Will not be refunded automatically",
+      "NZ$12.00",
+      "Service Fee",
+      "Refund processing",
+      "NZ$1.00",
+      "Refund total",
+      "NZ$21.00",
+    ]);
+  });
+
+  it("同一 Job 两次降价：两组按降价时间排先后，各有自己的合计", () => {
+    const html = renderDetail({
+      ...DETAIL,
+      status: "open",
+      canEdit: false,
+      canCancel: false,
+      priceReductionRefunds: [
+        PROCESSING_GROUP,
+        {
+          atMs: 1767312000000,
+          atText: "2 Jan 2027, 9:00 am",
+          jobPrice: {
+            cents: 1000,
+            refundedCents: 1000,
+            processingCents: 0,
+            notAutoRefundedCents: 0,
+          },
+          serviceFee: {
+            cents: 50,
+            refundedCents: 50,
+            processingCents: 0,
+            notAutoRefundedCents: 0,
+          },
+          totalCents: 1050,
+        },
+      ],
+    });
+
+    const card = priceReductionCardOf(html);
+    // 两个组头时间按先后出现，合计行每组一个（共两个）。
+    expect(textsOf(card, "p")).toEqual([
+      "1 Jan 2027, 9:00 am",
+      "2 Jan 2027, 9:00 am",
+    ]);
+    expect(card.match(/Refund total/g)).toHaveLength(2);
+    expect(card.indexOf("1 Jan 2027, 9:00 am")).toBeLessThan(
+      card.indexOf("2 Jan 2027, 9:00 am"),
+    );
+    expect(card.match(/NZ\$21\.00/g)).toHaveLength(1);
+    expect(card.match(/NZ\$10\.50/g)).toHaveLength(1);
+  });
+});
+
+describe("/requester/jobs/:jobId 渲染：降价退款卡（#3702，zh-CN）", () => {
+  it("卡片标题、组头时间、两行标签与状态按 zh-CN 字典渲染", () => {
+    const html = renderDetail(
+      {
+        ...DETAIL,
+        status: "open",
+        canEdit: false,
+        canCancel: false,
+        priceReductionRefunds: [
+          {
+            atMs: 1767225600000,
+            atText: "2027年1月1日 09:00",
+            jobPrice: {
+              cents: 2000,
+              refundedCents: 2000,
+              processingCents: 0,
+              notAutoRefundedCents: 0,
+            },
+            serviceFee: {
+              cents: 100,
+              refundedCents: 0,
+              processingCents: 100,
+              notAutoRefundedCents: 0,
+            },
+            totalCents: 2100,
+          },
+        ],
+      },
+      "zh-CN",
+    );
+
+    const cards = cardContents(html).filter((card) =>
+      card.includes("降价退款"),
+    );
+    expect(cards, "降价退款卡没渲染").toHaveLength(1);
+    expect(rowTexts(cards[0]!)).toEqual([
+      "2027年1月1日 09:00",
+      "工单价格",
+      "已退",
+      "NZ$20.00",
+      "平台服务费",
+      "退款处理中",
+      "NZ$1.00",
+      "退款合计",
+      "NZ$21.00",
     ]);
   });
 });

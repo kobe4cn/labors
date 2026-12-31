@@ -196,9 +196,9 @@ export async function loadOperatorJobDetail(
   // Organization 名下的 Job 的 requesterId 是 orgId（ADR 0007），下单
   // Member 存在 publishedBy：先看它（写法同 getJobContactPhone）。
   const placedById = job.publishedBy ?? job.requesterId;
-  // 取消行的退款状态（#3327）：只在已取消的单查这四路（未取消的单取消
-  // 行不渲染，不多查）；查询与口径照资金流水页
-  //（app/routes/operator.jobs.$jobId.ledger.tsx）。
+  // 取消行 / 过期退款行的退款状态（#3327、#3795）：只在已取消或已过期
+  // 的单查这四路（其余状态这两行不渲染，不多查）；查询与口径照资金流水
+  // 页（app/routes/operator.jobs.$jobId.ledger.tsx）。
   const [placedByUser, assignments, organization, ledger, refundReads] =
     await Promise.all([
       repo.getUser(placedById),
@@ -207,7 +207,7 @@ export async function loadOperatorJobDetail(
         ? undefined
         : repo.getOrganization(job.requesterId),
       repo.listLedgerEntriesForJobs([jobId]),
-      job.status === "cancelled"
+      job.status === "cancelled" || job.status === "expired"
         ? Promise.all([
             repo.listGatewayRefundOutcomes([jobId]),
             repo.listGatewayRefundParts([jobId]),

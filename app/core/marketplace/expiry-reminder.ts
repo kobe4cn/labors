@@ -8,7 +8,15 @@
 import type { Lang } from "../../i18n";
 import { formatDateTime } from "../../i18n/datetime";
 import type { MarketplaceContext } from "./context";
+import {
+  EXPIRY_REMINDER_MAX_ATTEMPTS,
+  expiryReminderRetryDue,
+} from "./expiry-reminder-backoff";
 import { sendSmsToRequesterSide } from "./shared";
+
+// 上限常量挪进了 expiry-reminder-backoff.ts（退避判定要用，放那边避免
+// 循环引用）；这里重新导出保持既有 import 路径不变。
+export { EXPIRY_REMINDER_MAX_ATTEMPTS } from "./expiry-reminder-backoff";
 
 /**
  * 各语言的固定文案（#16 人的决定，G3 JOB-050）：不带链接、Job 标题、
@@ -28,15 +36,10 @@ const EXPIRY_REMINDER_SMS: Record<Lang, (at: string) => string> = {
 export const EXPIRY_REMINDER_LEAD_MS = 24 * 3600_000;
 
 /**
- * 提醒尝试上限：连续这么多个推进轮次一条都没送达就放弃，之后的推进
- * 不再发送、不做站内通知（#1533）。不加间隔翻倍，每轮推进最多尝试一次。
- */
-export const EXPIRY_REMINDER_MAX_ATTEMPTS = 3;
-
-/**
  * 与 remindDue（acceptance.ts）同一套骨架：先发短信，至少一条送达才记
  * expiryReminderSentAt——一条都没送达（收件人查不到手机号或全部失败）
- * 时不记，下次推进仍在窗口内就重试。记时间用条件更新
+ * 时不记，下次推进仍在窗口内、且距上次尝试满退避间隔（#3756，见
+ * expiry-reminder-backoff.ts）就重试。记时间用条件更新
  * transitionOpenJobWithEntries：被并发的 Grab / 取消 / 改价抢先时返回
  * undefined，静默跳过；先发后记意味着短信已发出而条件更新失败（存储
  * 故障）时下次推进会重发，提醒按「至少一次」送达，可接受。单个 Job
@@ -44,13 +47,16 @@ export const EXPIRY_REMINDER_MAX_ATTEMPTS = 3;
  * 否则会卡住其他提醒、注入的 dueRules（过期退款等动钱的规则）和
  * 推进时间的保存（安全与部署约定）。
  *
- * 尝试次数上限（#1775）：一条都没送达（包括「没有手机号」）也把
- * expiryReminderAttempts 加 1，连续达到上限记为「已放弃」——之后的
- * 推进在筛选处直接跳过，所以放弃日志自然只打一次；成功时不清零次数。
- * 次数与 sentAt 一样经 transitionOpenJobWithEntries 整行覆盖写回，条件
- * 只比 status 与 price：改价、取消、新单推送等路径若在提醒之前读到旧
- * 对象，写回时可能把次数带回旧值，最坏的后果是多发一轮提醒，与
- * expiryReminderSentAt / newJobPushedAt 是同一个模式，可接受，不在这里修。
+ * 尝试次数上限与退避（#1775、#3756）：一条都没送达（包括「没有手机号」）
+ * 也把 expiryReminderAttempts 加 1 并记 expiryReminderLastAttemptAt，
+ * 连续达到上限记为「已放弃」——之后的推进在筛选处直接跳过，所以放弃
+ * 日志自然只打一次；未达上限的按上次尝试时间退避，不足间隔的推进轮次
+ * 在筛选处跳过，不调 sendSms（QA 把 ADVANCE_INTERVAL_MS 调小后 3 次在
+ * 几秒内发完的问题就在这里挡住）。成功时不清零次数。次数与时间戳一样
+ * 经 transitionOpenJobWithEntries 整行覆盖写回，条件只比 status 与
+ * price：改价、取消、新单推送等路径若在提醒之前读到旧对象，写回时可能
+ * 把次数带回旧值，最坏的后果是多发一轮提醒，与 expiryReminderSentAt /
+ * newJobPushedAt 是同一个模式，可接受，不在这里修。
  */
 export async function remindExpiryDue(
   ctx: MarketplaceContext,
@@ -68,8 +74,14 @@ export async function remindExpiryDue(
     (job) =>
       job.status === "open" &&
       job.expiryReminderSentAt === undefined &&
-      // 已达尝试上限的 Job 放弃，不再发送（次数见下方没送达分支）
+      // 已达尝试上限的 Job 放弃，不再发送（次数见下方没送达分支）；
+      // 未达上限的按上次尝试时间退避，不足间隔的推进轮次跳过（#3756）
       (job.expiryReminderAttempts ?? 0) < EXPIRY_REMINDER_MAX_ATTEMPTS &&
+      expiryReminderRetryDue(
+        job.expiryReminderAttempts ?? 0,
+        job.expiryReminderLastAttemptAt,
+        now,
+      ) &&
       // 一次推进直接越过 start 的 Job 不提醒（那时已交给过期规则）
       now.getTime() < job.timeWindow.start.getTime() &&
       job.timeWindow.start.getTime() - EXPIRY_REMINDER_LEAD_MS <=
@@ -95,7 +107,11 @@ export async function remindExpiryDue(
         // 不会重复打。
         const attempts = (job.expiryReminderAttempts ?? 0) + 1;
         const updated = await repo.transitionOpenJobWithEntries(
-          { ...job, expiryReminderAttempts: attempts },
+          {
+            ...job,
+            expiryReminderAttempts: attempts,
+            expiryReminderLastAttemptAt: now,
+          },
           { status: "open", price: job.price },
           [],
         );

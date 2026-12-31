@@ -47,6 +47,20 @@ export function notificationHref(
       return role === "worker"
         ? `/worker/assignments/${event.assignmentId}`
         : null;
+    case "variationExpiredUnpaidRequester":
+      // 到期未付款（VAR-009，#3688 拆 1）发给 Requester：回 Job 详情的
+      // Variation 区块（与提议入口一致）；Worker 一侧收不到，保底回
+      // 本页。
+      return role === "requester"
+        ? `/requester/jobs/${event.jobId}#variation`
+        : null;
+    case "variationExpiredUnpaidWorker":
+      // 到期未付款发给本单 Worker：直达 Assignment 详情（与回复结果
+      // 一致），提醒勿再继续这部分追加工作；Requester 一侧收不到，
+      // 保底回本页。
+      return role === "worker"
+        ? `/worker/assignments/${event.assignmentId}`
+        : null;
     case "disputeOpened":
     case "disputeResolved":
       // Dispute 开庭与裁决（#1778）双方都收：各跳各的本单详情页。
@@ -282,6 +296,12 @@ export function notificationTextKey(event: NotificationEvent): MessageKey {
       return event.approved
         ? "notifications.event.variationRespondedApproved"
         : "notifications.event.variationRespondedRejected";
+    case "variationExpiredUnpaidRequester":
+      // 到期未付款（VAR-009，#3688 拆 1）：两个 kind 各一条文案，只插
+      // Job 标题，不写金额（#27 的红线）。
+      return "notifications.event.variationExpiredUnpaidRequester";
+    case "variationExpiredUnpaidWorker":
+      return "notifications.event.variationExpiredUnpaidWorker";
     case "disputeOpened":
       return "notifications.event.disputeOpened";
     case "disputeResolved":

@@ -185,6 +185,8 @@ const zhCN: Record<keyof typeof enOperatorDisputeEvidence, string> = {
   "operator.disputeEvidence.variationStatus.pending": "待批准",
   "operator.disputeEvidence.variationStatus.approved": "已批准",
   "operator.disputeEvidence.variationStatus.rejected": "已拒绝",
+  // #3760：已批准但回应窗口内未付款而自动关闭；业务处理同拒绝（ADR 0018）。
+  "operator.disputeEvidence.variationStatus.expiredUnpaid": "已过期（未付款）",
 };
 
 export default zhCN;

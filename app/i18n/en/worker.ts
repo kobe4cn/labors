@@ -478,6 +478,15 @@ export default {
     "Call-out Fee for withdrawing:",
   "worker.assignment.variation.withdraw.noCallOutFee":
     "No Call-out Fee is paid for withdrawing.",
+  // VAR-006（#3758）确认框：正文写明两条后果（不能再交完工凭证、Job
+  // 取消；上门费说明复用上面两句）。confirm 文案故意不同于触发按钮
+  // submit——e2e 按 role + name 定位，不能撞上两个同名按钮。
+  "worker.assignment.variation.withdraw.confirmTitle":
+    "Withdraw without penalty?",
+  "worker.assignment.variation.withdraw.confirmBody":
+    "After withdrawing you won't be able to submit completion evidence, and the job will be cancelled.",
+  "worker.assignment.variation.withdraw.confirm": "Confirm withdrawal",
+  "worker.assignment.variation.withdraw.cancel": "Cancel",
   "worker.assignment.variation.error.amount.invalidPrice":
     "Enter a valid amount.",
   "worker.assignment.variation.error.amount.priceNotPositive":

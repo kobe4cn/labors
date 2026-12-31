@@ -30,6 +30,7 @@ import { getLang } from "../i18n/lang.server";
 import { formatNzd } from "../i18n/money";
 import { loadOperatorJobDetail } from "../operator/job-detail";
 import type {
+  CancelMoney,
   OperatorActorEvent,
   OperatorJobEvent,
 } from "../operator/job-event-timeline";
@@ -112,18 +113,97 @@ export function locationDetailText(
 }
 
 /**
- * 取消事件的详情列（#2824）：退款段按网关退款状态出文案（#3327，
- * LEDG-005，状态由 job-event-timeline 用资金流水同一函数算出）——已退
- * 「退款 NZ$x」（全额退款时接「· 全额退款」）；处理中
+ * 退款行的资金结果文案（#3795 从取消详情抽出共用）：按网关退款状态出
+ * 文案（#3327，LEDG-005，状态由 job-event-timeline 用资金流水同一函数
+ * 算出）——已退「退款 NZ$x」（全额退款时接「· 全额退款」）；处理中
  * 「退款处理中 NZ$x」，已有到账的（#3422）先接「已退 NZ$a ·」、两段
  * 都显示；全部失败「退款失败 NZ$x」，还有处理中的（#3422）再接
  * 「· 处理中 NZ$c」；部分失败「已退 NZ$a · 退款失败 NZ$b」（还有
  * 处理中的再接「· 处理中 NZ$c」）——组合里的非零金额全部列出，分隔符
- * 与部分失败同用「 · 」，非「已退」不再写「全额退款」。有 Call-out 时
- * 接「· Call-out NZ$y」；免责退出以「Worker 退出」（zh：工人退出——
- * 术语表定译，zh 文案不含英文 Worker）开头。取消分录缺失（at 未知）
- * 时整格显示「已取消（时间未记录）」。{amount} 由 split/join 填——
- * t() 没有插值。导出供单测（写法同 locationDetailText）。
+ * 与部分失败同用「 · 」，非「已退」不再写「全额退款」。取消行与过期
+ * 退款行共用；「Worker 退出」前缀与 Call-out 段是取消行独有的，留在
+ * cancelDetailText 里拼。{amount} 由 split/join 填——t() 没有插值。
+ * 全额退款标注拼在退款段之后：fullRefund 只在整单路径为真，与 Call-out
+ * 不同时出现，先后顺序不影响取消行文案。
+ */
+function refundMoneyText(lang: Lang, money: CancelMoney): string {
+  const parts: string[] = [];
+  switch (money.refundState) {
+    case "refunded":
+      parts.push(
+        t(lang, "operator.jobDetail.events.cancel.refund")
+          .split("{amount}")
+          .join(formatNzd(money.refundCents, lang)),
+      );
+      break;
+    case "failed":
+      parts.push(
+        t(lang, "operator.jobDetail.events.cancel.refundFailed")
+          .split("{amount}")
+          .join(formatNzd(money.failedCents, lang)),
+      );
+      // 失败 + 处理中（#3422，failed 态不会有已退——cancelRefundState
+      // 把「有失败也有已退」归为 partialFailed）：处理中那段照常显示。
+      if (money.processingCents > 0) {
+        parts.push(
+          t(lang, "operator.jobDetail.events.cancel.refundPartialProcessing")
+            .split("{processing}")
+            .join(formatNzd(money.processingCents, lang)),
+        );
+      }
+      break;
+    case "processing":
+      if (money.refundedCents > 0) {
+        // 已退 + 处理中（#3422，processing 态不会有失败）：两段都显示，
+        // 不再只写「退款处理中」；处理中段与部分失败同用
+        // refundPartialProcessing（「处理中 {amount}」）。
+        parts.push(
+          t(lang, "operator.jobDetail.events.cancel.refundRefunded")
+            .split("{amount}")
+            .join(formatNzd(money.refundedCents, lang)),
+        );
+        parts.push(
+          t(lang, "operator.jobDetail.events.cancel.refundPartialProcessing")
+            .split("{processing}")
+            .join(formatNzd(money.processingCents, lang)),
+        );
+      } else {
+        parts.push(
+          t(lang, "operator.jobDetail.events.cancel.refundProcessing")
+            .split("{amount}")
+            .join(formatNzd(money.processingCents, lang)),
+        );
+      }
+      break;
+    case "partialFailed":
+      parts.push(
+        t(lang, "operator.jobDetail.events.cancel.refundPartial")
+          .split("{refunded}")
+          .join(formatNzd(money.refundedCents, lang))
+          .split("{failed}")
+          .join(formatNzd(money.failedCents, lang)),
+      );
+      if (money.processingCents > 0) {
+        parts.push(
+          t(lang, "operator.jobDetail.events.cancel.refundPartialProcessing")
+            .split("{processing}")
+            .join(formatNzd(money.processingCents, lang)),
+        );
+      }
+      break;
+  }
+  if (money.refundState === "refunded" && money.fullRefund) {
+    parts.push(t(lang, "operator.jobDetail.events.cancel.fullRefund"));
+  }
+  return parts.join(" · ");
+}
+
+/**
+ * 取消事件的详情列（#2824）：退款段由 refundMoneyText 按网关状态出文案
+ * （#3327）；有 Call-out 时接「· Call-out NZ$y」；免责退出以「Worker
+ * 退出」（zh：工人退出——术语表定译，zh 文案不含英文 Worker）开头。
+ * 取消分录缺失（at 未知）时整格显示「已取消（时间未记录）」。
+ * 导出供单测（写法同 locationDetailText）。
  */
 export function cancelDetailText(
   lang: Lang,
@@ -136,79 +216,13 @@ export function cancelDetailText(
   if (event.by === "worker") {
     parts.push(t(lang, "operator.jobDetail.events.cancel.byWorker"));
   }
-  switch (event.refundState) {
-    case "refunded":
-      parts.push(
-        t(lang, "operator.jobDetail.events.cancel.refund")
-          .split("{amount}")
-          .join(formatNzd(event.refundCents, lang)),
-      );
-      break;
-    case "failed":
-      parts.push(
-        t(lang, "operator.jobDetail.events.cancel.refundFailed")
-          .split("{amount}")
-          .join(formatNzd(event.failedCents, lang)),
-      );
-      // 失败 + 处理中（#3422，failed 态不会有已退——cancelRefundState
-      // 把「有失败也有已退」归为 partialFailed）：处理中那段照常显示。
-      if (event.processingCents > 0) {
-        parts.push(
-          t(lang, "operator.jobDetail.events.cancel.refundPartialProcessing")
-            .split("{processing}")
-            .join(formatNzd(event.processingCents, lang)),
-        );
-      }
-      break;
-    case "processing":
-      if (event.refundedCents > 0) {
-        // 已退 + 处理中（#3422，processing 态不会有失败）：两段都显示，
-        // 不再只写「退款处理中」；处理中段与部分失败同用
-        // refundPartialProcessing（「处理中 {amount}」）。
-        parts.push(
-          t(lang, "operator.jobDetail.events.cancel.refundRefunded")
-            .split("{amount}")
-            .join(formatNzd(event.refundedCents, lang)),
-        );
-        parts.push(
-          t(lang, "operator.jobDetail.events.cancel.refundPartialProcessing")
-            .split("{processing}")
-            .join(formatNzd(event.processingCents, lang)),
-        );
-      } else {
-        parts.push(
-          t(lang, "operator.jobDetail.events.cancel.refundProcessing")
-            .split("{amount}")
-            .join(formatNzd(event.processingCents, lang)),
-        );
-      }
-      break;
-    case "partialFailed":
-      parts.push(
-        t(lang, "operator.jobDetail.events.cancel.refundPartial")
-          .split("{refunded}")
-          .join(formatNzd(event.refundedCents, lang))
-          .split("{failed}")
-          .join(formatNzd(event.failedCents, lang)),
-      );
-      if (event.processingCents > 0) {
-        parts.push(
-          t(lang, "operator.jobDetail.events.cancel.refundPartialProcessing")
-            .split("{processing}")
-            .join(formatNzd(event.processingCents, lang)),
-        );
-      }
-      break;
-  }
+  parts.push(refundMoneyText(lang, event));
   if (event.callOutCents > 0) {
     parts.push(
       t(lang, "operator.jobDetail.events.cancel.callOut")
         .split("{amount}")
         .join(formatNzd(event.callOutCents, lang)),
     );
-  }
-  if (event.refundState === "refunded" && event.fullRefund) {
-    parts.push(t(lang, "operator.jobDetail.events.cancel.fullRefund"));
   }
   return parts.join(" · ");
 }
@@ -255,7 +269,9 @@ function abandonDetailText(
 
 /** 一行事件的详情列：自动 Grab 与自动验收标注、打回理由原文（#3319，
  * 用户内容不翻译、React 转义后输出）、放弃分档与 Variation 退款、定位
- * 距离档、取消的资金结果。 */
+ * 距离档、取消与过期退款的资金结果。过期两行（#3795）的「已过期」行
+ * 没有详情；退款分录缺失（at 未知，脏数据）时照取消行显示时间未记录
+ * 文案，正常时过期退款行的金额文案与取消行同一格式（refundMoneyText）。 */
 function eventDetailText(lang: Lang, event: OperatorJobEvent): string | null {
   switch (event.kind) {
     case "grab":
@@ -275,6 +291,14 @@ function eventDetailText(lang: Lang, event: OperatorJobEvent): string | null {
       return abandonDetailText(lang, event);
     case "cancel":
       return cancelDetailText(lang, event);
+    case "expired":
+      return event.at === null
+        ? t(lang, "operator.jobDetail.events.expired.timeUnknown")
+        : null;
+    case "expiredRefund":
+      return event.at === null
+        ? t(lang, "operator.jobDetail.events.expired.timeUnknown")
+        : refundMoneyText(lang, event);
     default:
       return null;
   }
@@ -421,6 +445,17 @@ export async function loader({ request, params }: Route.LoaderArgs) {
         label,
         time: formatDateTime(event.at, lang),
         person: organizationName ?? placedByName,
+        detail: detailText,
+      };
+    }
+    if (event.kind === "expired" || event.kind === "expiredRefund") {
+      // 过期与过期退款（#3795）：无人抢单到点过期由到期规则自动执行，
+      // 没有操作人，相关人显示系统；退款分录缺失（脏数据）时没有时刻
+      // 可显示（同取消行的时间列）。
+      return {
+        label,
+        time: event.at === null ? "—" : formatDateTime(event.at, lang),
+        person: t(lang, "operator.jobDetail.events.person.system"),
         detail: detailText,
       };
     }

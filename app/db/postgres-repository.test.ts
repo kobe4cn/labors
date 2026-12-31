@@ -18,6 +18,7 @@ import { AdditionalBonusDuplicateError } from "../core/additional-bonus";
 import { effectiveFeeRates } from "../core/fee-rates";
 import { PNG_BYTES } from "../test/photo-bytes";
 import { autoGrabRule } from "../core/auto-grab-rule";
+import { openPhasePushRule } from "../core/open-phase-push-rule";
 import {
   checkInOpensAt,
   isCheckInTooEarlyError,
@@ -5153,6 +5154,135 @@ describePg("listJobOpenPhases 查库次数（PG 专属，#2077）", () => {
     } finally {
       query.mockRestore();
     }
+  });
+});
+
+// 开放阶段的边界可能来自 SQL now()（微秒精度，管不住插库来源与存量
+// 行）：JS Date 只有毫秒，读回截断后与库里的值做等值比较永远对不上，
+// 标记写不进去，规则每轮重推、调度被自己的 NOTIFY 唤醒成紧循环
+//（#3690 拆 1）。markJobOpenPhasePushed 按毫秒截断比较——去掉
+// date_trunc 本块变红。微秒只在 PG 专属测：契约在 InMemory 上表达
+// 不出（repository-contract.ts 的「边界值不一致时不写」只测整毫秒）。
+describePg("markJobOpenPhasePushed 边界带微秒（PG 专属，#3690）", () => {
+  let pool: Pool;
+  let repo: PostgresRepository;
+  let clock: FakeClock;
+  let notifier: FakeNotifier;
+
+  const NOW = new Date("2026-12-08T08:00:00.000Z");
+  const FAVORITE_UNTIL = new Date("2026-12-08T08:10:00.000Z");
+  const PRIORITY_UNTIL = new Date("2026-12-08T08:20:00.000Z");
+  // 规则的推进时刻：已跨过两个边界。
+  const ROUND_1 = new Date("2026-12-08T08:30:00.000Z");
+
+  beforeAll(async () => {
+    pool = new Pool({ connectionString: pgTestUrl() });
+    await runMigrations(pool);
+  });
+
+  afterAll(async () => {
+    await pool.end();
+  });
+
+  beforeEach(async () => {
+    await truncateAll(pool);
+    repo = new PostgresRepository(pool);
+    clock = new FakeClock(ROUND_1);
+    notifier = new FakeNotifier();
+  });
+
+  /** 一张已首轮推送的 open Job，阶段边界用原生 SQL 加上 micros 微秒，
+      模拟 SQL now() 直接写入的来源（saveJobOpenPhase 只收 JS Date，
+      只能存整毫秒）。返回 jobId。 */
+  async function jobWithMicrosecondPhase(
+    micros: number,
+  ): Promise<string> {
+    const requester = await repo.createUser({
+      phone: "+64210000001",
+      role: "requester",
+    });
+    const job = await repo.saveJob({
+      requesterId: requester.id,
+      title: "微秒边界",
+      description: { text: "d", lang: "en" },
+      price: 10_000,
+      timeWindow: {
+        start: new Date("2026-12-09T09:00:00.000Z"),
+        end: new Date("2026-12-09T12:00:00.000Z"),
+      },
+      status: "open",
+      publishedAt: NOW,
+      // 首轮推送在两个边界之前：边界对它是「待推」。
+      newJobPushedAt: new Date("2026-12-08T08:05:00.000Z"),
+    });
+    await repo.saveJobOpenPhase(job.id, {
+      favoriteUntil: FAVORITE_UNTIL,
+      priorityUntil: PRIORITY_UNTIL,
+    });
+    await pool.query(
+      "UPDATE job_open_phases SET favorite_until = favorite_until + interval '1 microsecond' * $1, priority_until = priority_until + interval '1 microsecond' * $1 WHERE job_id = $2",
+      [micros, job.id],
+    );
+    return job.id;
+  }
+
+  /** 组装推送规则，onPhaseAdvanced 用 spy（生产接线里它发 NOTIFY，
+      不再调它 = 不再发信号）；run(now) 推进一轮。 */
+  function makeRule(): {
+    run: (now: Date) => Promise<void>;
+    advanced: ReturnType<typeof vi.fn>;
+  } {
+    const advanced = vi.fn();
+    const rule = openPhasePushRule({
+      repo,
+      notifier,
+      clock,
+      onPhaseAdvanced: advanced,
+    });
+    return { run: (now: Date) => rule(now), advanced };
+  }
+
+  it.each([
+    { micros: 123456, label: "123456 微秒" },
+    { micros: 123999, label: "123999 微秒（读回截断不四舍五入）" },
+  ])(
+    "边界带微秒（$label）：一轮推送后两列标记写入，再推进不再调 onPhaseAdvanced",
+    async ({ micros }) => {
+      const jobId = await jobWithMicrosecondPhase(micros);
+
+      const { run, advanced } = makeRule();
+      await run(ROUND_1);
+      expect(advanced).toHaveBeenCalledTimes(1);
+      const { rows } = await pool.query(
+        "SELECT favorite_pushed_at, priority_pushed_at FROM job_open_phases WHERE job_id = $1",
+        [jobId],
+      );
+      expect(rows).toHaveLength(1);
+      expect(rows[0].favorite_pushed_at).not.toBeNull();
+      expect(rows[0].priority_pushed_at).not.toBeNull();
+
+      // 时钟拨过边界之后再推进两轮：标记已在，没有待推边界——不调
+      // onPhaseAdvanced（不发 NOTIFY），调度器不被自己唤醒空转。
+      const round2 = new Date("2026-12-08T09:00:00.000Z");
+      clock.set(round2);
+      await run(round2);
+      const round3 = new Date("2026-12-08T09:30:00.000Z");
+      clock.set(round3);
+      await run(round3);
+      expect(advanced).toHaveBeenCalledTimes(1);
+      expect(notifier.items).toHaveLength(0);
+    },
+  );
+
+  it("123999 微秒读回截断到 .123（不四舍五入），截断值就是标记的比较值", async () => {
+    const jobId = await jobWithMicrosecondPhase(123999);
+    const phase = await repo.getJobOpenPhase(jobId);
+    expect(phase?.favoriteUntil?.toISOString()).toBe(
+      "2026-12-08T08:10:00.123Z",
+    );
+    expect(phase?.priorityUntil?.toISOString()).toBe(
+      "2026-12-08T08:20:00.123Z",
+    );
   });
 });
 
@@ -15732,6 +15862,47 @@ describePg("PostgresNotifier（#538）", () => {
     }
   });
 
+  // 到期未付款的两个 kind（VAR-009，#3688 拆 1）：读回校验与写入侧
+  // （pickNotificationEvent）对称——缺 jobId / assignmentId 或不是字符串
+  // 的行按坏行跳过并记 badParams 日志，同批好行照常返回。
+  it("variationExpiredUnpaid 的坏参数（缺 jobId、assignmentId 是数字）：跳过坏行并记 badParams 日志，好行照常返回（#3759）", async () => {
+    const notifier = new PostgresNotifier(pool);
+    await notifier.publish("u1", {
+      kind: "variationExpiredUnpaidRequester",
+      jobId: "job-veu-ok",
+      assignmentId: "a-veu-ok",
+    });
+    await pool.query(
+      `INSERT INTO notifications (id, user_id, kind, params, created_at) VALUES
+        ('n-veu-miss-j', 'u1', 'variationExpiredUnpaidRequester', '{"assignmentId":"a-veu1"}'::jsonb, now()),
+        ('n-veu-num-a', 'u1', 'variationExpiredUnpaidWorker', '{"jobId":"job-veu2","assignmentId":42}'::jsonb, now())`,
+    );
+
+    const error = vi.spyOn(console, "error").mockImplementation(() => {});
+    try {
+      expect(
+        (await notifier.listFor("u1", { limit: 50 })).map((n) => n.event),
+      ).toEqual([
+        {
+          kind: "variationExpiredUnpaidRequester",
+          jobId: "job-veu-ok",
+          assignmentId: "a-veu-ok",
+        },
+      ]);
+      // 日志只有行 id 和原因类别，不含 params 内容。两行同一 now()
+      // 插入，读回顺序不定，排序后比对。
+      expect(error).toHaveBeenCalledTimes(2);
+      expect(error.mock.calls.map((call) => call[0]).sort()).toEqual(
+        [
+          "notification row n-veu-miss-j: badParams",
+          "notification row n-veu-num-a: badParams",
+        ].sort(),
+      );
+    } finally {
+      error.mockRestore();
+    }
+  });
+
   // #2732 的两个 No-show 申诉裁定 kind：读回侧与写入侧对称校验，
   // overturned 必须是布尔、jobId / assignmentId 必须是字符串；坏行跳过并
   // 记 badParams 日志，同批好行照常返回。
@@ -16409,6 +16580,18 @@ describePg("PostgresNotifier（#538）", () => {
       // No-show 的两个 kind（#2612）：只带 jobId 与 assignmentId。
       { kind: "assignmentNoShowWorker", jobId: "job-1", assignmentId: "a-1" },
       { kind: "assignmentNoShow", jobId: "job-2", assignmentId: "a-2" },
+      // 到期未付款的两个 kind（VAR-009，#3688 拆 1）：与
+      // variationProposed 同形，只带 jobId 与 assignmentId。
+      {
+        kind: "variationExpiredUnpaidRequester",
+        jobId: "job-1",
+        assignmentId: "a-1",
+      },
+      {
+        kind: "variationExpiredUnpaidWorker",
+        jobId: "job-1",
+        assignmentId: "a-1",
+      },
     ];
     for (const event of events) {
       await notifier.publish("u1", event);
@@ -16418,6 +16601,16 @@ describePg("PostgresNotifier（#538）", () => {
       (n) => n.event,
     );
     expect(written).toEqual([
+      {
+        kind: "variationExpiredUnpaidWorker",
+        jobId: "job-1",
+        assignmentId: "a-1",
+      },
+      {
+        kind: "variationExpiredUnpaidRequester",
+        jobId: "job-1",
+        assignmentId: "a-1",
+      },
       { kind: "assignmentNoShow", jobId: "job-2", assignmentId: "a-2" },
       { kind: "assignmentNoShowWorker", jobId: "job-1", assignmentId: "a-1" },
       { kind: "workerUnbanned" },

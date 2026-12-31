@@ -15,7 +15,7 @@
 // mock 夹具见 app/test/worker-routes.ts（写法源自
 // requester.jobs.$jobId.test.ts）。
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { createElement, type ComponentType } from "react";
+import { createElement, type ComponentType, type ReactNode } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { createRoutesStub } from "react-router";
 import type { ShouldRevalidateFunctionArgs } from "react-router";
@@ -83,6 +83,7 @@ import {
   headingTagsByName,
   inputTagsByName,
   linkHrefsByName,
+  unescapeEntities,
 } from "../test/markup";
 // zh-CN 阅读者的 lang cookie（值是签名的，不能手拼 lang=zh-CN）。
 import { serializeLangCookie } from "../i18n/lang.server";
@@ -92,6 +93,73 @@ import { BREAKDOWN_KEYS } from "../worker/assignment-funds";
 
 vi.mock("../db/repository.server", () => workerRouteRepositoryModule());
 vi.mock("../core/marketplace.server", () => workerRouteMarketplaceModule());
+
+// VAR-006（#3758）确认框接线测试的捕获器（vitest 环境是 node 点不了
+// 按钮，写法同 operator.payouts.render.test.tsx 的两个 mock）：
+// useSubmit 捕获提交载荷，ConfirmDialog 保留骨架（标题、正文、取消 /
+// 确认按钮）并记下 props——测试手动调 onConfirm / onOpenChange 模拟
+// 点确认 / 取消；「点确认按钮 → onConfirm」的接线由 app/ui/dialog.test.tsx
+// 覆盖。SSR 渲染不会调 useSubmit，其余用例不受影响。
+const capturedDialogs = vi.hoisted(() => ({
+  submitTarget: undefined as unknown,
+  dialogs: [] as Array<{
+    title: string;
+    confirmLabel: string;
+    cancelLabel: string;
+    onConfirm: () => void;
+    onOpenChange: (open: boolean) => void;
+    children?: ReactNode;
+  }>,
+}));
+
+vi.mock("react-router", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("react-router")>();
+  return {
+    ...actual,
+    useSubmit:
+      () =>
+      (target: unknown): void => {
+        capturedDialogs.submitTarget = target;
+      },
+  };
+});
+
+vi.mock("../ui/dialog", () => ({
+  ConfirmDialog: (props: {
+    title: string;
+    confirmLabel: string;
+    cancelLabel: string;
+    onConfirm: () => void;
+    onOpenChange: (open: boolean) => void;
+    children?: ReactNode;
+  }) => {
+    capturedDialogs.dialogs.push(props);
+    // createElement 而非 JSX：本文件是 .test.ts（JSX 由项目里 .test.tsx
+    // 文件才用）。骨架同 operator.payouts.render.test.tsx 的 mock。
+    return createElement(
+      "dialog",
+      null,
+      createElement("h2", null, props.title),
+      createElement("div", null, props.children),
+      createElement(
+        "button",
+        { type: "button", onClick: () => props.onOpenChange(false) },
+        props.cancelLabel,
+      ),
+      createElement(
+        "button",
+        {
+          type: "button",
+          onClick: () => {
+            props.onConfirm();
+            props.onOpenChange(false);
+          },
+        },
+        props.confirmLabel,
+      ),
+    );
+  },
+}));
 
 // 内容翻译（#807）：写法照 assignments.$assignmentId.chat.test.ts——
 // 仓储 mock 模块不导出 getServerPool，不 mock translator 的话 loader 调
@@ -125,6 +193,9 @@ beforeEach(() => {
   mockTranslation.translator = new RecordingTranslator();
   mockTranslation.cache = new InMemoryTranslationCache();
   mockTranslation.content = undefined;
+  // 确认框捕获器（VAR-006）：清掉上一个用例留下的 props / 提交载荷。
+  capturedDialogs.dialogs.length = 0;
+  capturedDialogs.submitTarget = undefined;
 });
 
 /** loader 返回值里 Timeline 的形状（state 用宽串，断言写起来短）。 */
@@ -7451,9 +7522,10 @@ describe("/worker/assignments/:assignmentId 页面：被拒 Variation 与免责�
       withdrawCallOutFee: null,
     });
 
-    // 被拒卡片：标题、退出表单（隐藏 intent）、「不支付 Call-out Fee」。
+    // 被拒卡片：标题、免责退出按钮、「不支付 Call-out Fee」。不再有
+    // 直接提交的隐藏 intent（VAR-006 起走确认框，接线见下面的 describe）。
     expect(html).toContain("Variation 已被拒绝");
-    expect(html).toContain('value="withdraw"');
+    expect(html).not.toContain('value="withdraw"');
     expect(html).toContain("免责退出");
     expect(html).toContain("本次退出不支付 Call-out Fee。");
     expect(html).not.toContain("本次退出可得的 Call-out Fee");
@@ -7494,7 +7566,6 @@ describe("/worker/assignments/:assignmentId 页面：被拒 Variation 与免责�
     // 「稍后刷新」提示已删（#812）：Core 直接收下超时未推进的提交，
     // 表单照常显示、不再需要刷新。
     expect(html).not.toContain("稍后刷新");
-    expect(html).toContain('value="withdraw"');
     expect(html).toContain("免责退出");
     // 待批准卡片让位给被拒卡片；完工表单照常显示（提交走 302）。
     expect(html).not.toContain("Variation 待批准");
@@ -7548,6 +7619,125 @@ describe("/worker/assignments/:assignmentId 页面：被拒 Variation 与免责�
     expect(html).toContain("Variation rejected");
     expect(html).toContain("No Call-out Fee is paid for withdrawing.");
     expect(html).toContain("Withdraw without penalty");
+  });
+});
+
+// VAR-006（#3758）：免责退出改成确认框后，提交不再由 <Form> 直发——
+// 「点确认 → useSubmit(intent=withdraw)」的接线用文件顶部的两个 mock
+// 断言（点不了按钮，写法同 operator.payouts.render.test.tsx）；role=
+// dialog 的真实打开 / 关闭由 e2e 覆盖（worker-penalty-free-withdraw）。
+describe("/worker/assignments/:assignmentId 页面：免责退出的确认框（VAR-006，#3758）", () => {
+  /** 本 describe 渲染出的免责退出确认框（按标题找：页面上放弃这单的
+   *  确认框也走同一个 mock，标题不同）。 */
+  function withdrawDialog(title: string) {
+    const dialog = capturedDialogs.dialogs.find(
+      (props) => props.title === title,
+    );
+    expect(dialog, `页面要渲染标题为「${title}」的确认框`).toBeDefined();
+    return dialog!;
+  }
+
+  it.each([
+    [
+      "en",
+      "Withdraw without penalty?",
+      ">Withdraw without penalty<",
+      "After withdrawing you won't be able to submit completion evidence, and the job will be cancelled.",
+      "No Call-out Fee is paid for withdrawing.",
+    ],
+    [
+      "zh-CN",
+      "确认免责退出？",
+      ">免责退出<",
+      "退出后不能再提交完工凭证，工单也会转为已取消。",
+      "本次退出不支付 Call-out Fee。",
+    ],
+  ] as const)("%s：点按钮出确认框——标题、两条后果与上门费说明都在（SSR 关闭态也输出内容）", async (
+    lang,
+    title,
+    trigger,
+    body,
+    callOut,
+  ) => {
+    const { Page } = await loadAssignment();
+    const html = renderPage(Page, {
+      status: "checkedIn",
+      lang,
+      rejectedVariation: true,
+      withdrawCallOutFee: null,
+    });
+
+    // 触发按钮还在（文案同改动前的提交按钮），旧的直接提交表单不在。
+    expect(html).toContain(trigger);
+    expect(html).not.toContain('value="withdraw"');
+    const dialog = withdrawDialog(title);
+    // 确认文案不同于触发按钮（e2e 按 role + name 定位不能撞上两个按钮）。
+    expect(dialog.confirmLabel).toBe(
+      lang === "en" ? "Confirm withdrawal" : "确认退出",
+    );
+    expect(dialog.cancelLabel).toBe(lang === "en" ? "Cancel" : "取消");
+    // 弹窗正文：两条后果 + 上门费说明（fee 为 0 → 「不支付」那句）。
+    // unescapeEntities：renderToStaticMarkup 会把撇号转成实体（#1101 的
+    // 口径，写法同 requester.jobs.$jobId.render.test.tsx）。
+    const bodyHtml = unescapeEntities(
+      renderToStaticMarkup(createElement("div", null, dialog.children)),
+    );
+    expect(bodyHtml).toContain(body);
+    expect(bodyHtml).toContain(callOut);
+    expect(bodyHtml).not.toContain("本次退出可得的 Call-out Fee");
+  });
+
+  it("Call-out Fee 非 0：确认框正文带金额那句", async () => {
+    const { Page } = await loadAssignment();
+    renderPage(Page, {
+      status: "checkedIn",
+      lang: "zh-CN",
+      rejectedVariation: true,
+      withdrawCallOutFee: "NZ$40.00",
+    });
+
+    const bodyHtml = renderToStaticMarkup(
+      createElement(
+        "div",
+        null,
+        withdrawDialog("确认免责退出？").children,
+      ),
+    );
+    expect(bodyHtml).toContain("本次退出可得的 Call-out Fee：");
+    expect(bodyHtml).toContain("NZ$40.00");
+  });
+
+  it("点确认：提交的 FormData 里 intent=withdraw（提交到本路由）", async () => {
+    const { Page } = await loadAssignment();
+    renderPage(Page, {
+      status: "checkedIn",
+      lang: "zh-CN",
+      rejectedVariation: true,
+      withdrawCallOutFee: null,
+    });
+
+    const dialog = withdrawDialog("确认免责退出？");
+    expect(capturedDialogs.submitTarget).toBeUndefined();
+    dialog.onConfirm();
+    const fd = capturedDialogs.submitTarget as FormData;
+    expect(fd).toBeInstanceOf(FormData);
+    expect(fd.get("intent")).toBe("withdraw");
+  });
+
+  it("点取消：不触发提交（触发按钮仍在，状态不变）", async () => {
+    const { Page } = await loadAssignment();
+    const html = renderPage(Page, {
+      status: "checkedIn",
+      lang: "zh-CN",
+      rejectedVariation: true,
+      withdrawCallOutFee: null,
+    });
+
+    const dialog = withdrawDialog("确认免责退出？");
+    dialog.onOpenChange(false);
+    expect(capturedDialogs.submitTarget).toBeUndefined();
+    // 仍停在原状态：触发按钮还在页面上（checkedIn 的被拒卡片没消失）。
+    expect(html).toContain(">免责退出<");
   });
 });
 
