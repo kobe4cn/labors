@@ -8,9 +8,10 @@
 // 存储测（替身绕过了过滤就不算覆盖）。
 import { describe, expect, it } from "vitest";
 
-import type {
-  DisputeRecord,
-  PendingAcceptanceDisputePageEntry,
+import {
+  isPendingAcceptanceDispute,
+  type DisputeRecord,
+  type PendingAcceptanceDisputePageEntry,
 } from "../core/dispute";
 import type { Assignment, AssignmentStatus } from "../core/ports";
 import {
@@ -70,6 +71,38 @@ const ONE_REJECTION = [rejection("2026-12-02T00:00:00Z")];
 const RESOLVED = new Date("2026-12-10T00:00:00Z");
 const REWORKED = new Date("2026-12-09T00:00:00Z");
 const RAISED = new Date("2026-12-05T00:00:00Z");
+
+// 待处理口径（#1210 / #2620）：原 selectDisputeRows 的逐类用例，#3627
+// 删掉整表读的 selectDisputeRows 后改测同一口径的纯函数（存储的
+// listPendingAcceptancePage 只靠它过滤），在列 / 不在列的组合一条不丢。
+describe("isPendingAcceptanceDispute：Acceptance 行进不进列表", () => {
+  const NO_SHOW_AT = new Date("2026-12-08T00:00:00Z");
+  it.each<[string, Partial<Assignment>, Partial<DisputeRecord> | undefined, boolean]>([
+    ["disputed 且没有记录（第二次打回自动进 disputed）", {}, undefined, true],
+    ["disputed 且记录 resolvedAt 为空（待财务确认）", {}, { verdictKind: "refundRequester" }, true],
+    ["Rework 后返工中（rejected）", { status: "rejected" }, { reworkOrderedAt: REWORKED }, true],
+    ["Rework 后等验收（evidenceSubmitted）", { status: "evidenceSubmitted" }, { reworkOrderedAt: REWORKED }, true],
+    ["escalate 回到 disputed（disputed + reworkOrderedAt）", {}, { reworkOrderedAt: REWORKED }, true],
+    ["未裁定的 No-show 申诉（withdrawn）", { status: "withdrawn", noShowAt: NO_SHOW_AT }, { kind: "noShow" }, true],
+    ["No-show 已裁定 noShowUpheld", { status: "withdrawn", noShowAt: NO_SHOW_AT }, { kind: "noShow", noShowVerdict: "noShowUpheld" }, false],
+    ["No-show 已裁定 noShowOverturned", { status: "withdrawn", noShowAt: NO_SHOW_AT }, { kind: "noShow", noShowVerdict: "noShowOverturned" }, false],
+    ["withdrawn 的 rejection 记录（kind 缺省）", { status: "withdrawn" }, {}, false],
+    ["disputed 但 resolvedAt 有值（资金裁决已确认）", {}, { resolvedAt: RESOLVED }, false],
+    ["Rework 后已 accepted", { status: "accepted", acceptedAt: RESOLVED }, { reworkOrderedAt: REWORKED }, false],
+    ["Rework 后 withdrawn", { status: "withdrawn" }, { reworkOrderedAt: REWORKED }, false],
+    ["Rework 后 resolvedAt 有值、状态不是 disputed", { status: "evidenceSubmitted" }, { reworkOrderedAt: REWORKED, resolvedAt: RESOLVED }, false],
+    ["ensure 建出的空记录、Assignment 不是 disputed", { status: "evidenceSubmitted" }, {}, false],
+    ["没进 disputed 的 rejected、无记录", { status: "rejected" }, undefined, false],
+    ["accepted、无记录", { status: "accepted", acceptedAt: RESOLVED }, undefined, false],
+  ])("%s", (_label, a, r, expected) => {
+    expect(
+      isPendingAcceptanceDispute(
+        assignment("asg-1", a),
+        r === undefined ? undefined : record("asg-1", r),
+      ),
+    ).toBe(expected);
+  });
+});
 
 describe("disputeOrigin：Dispute 来源（#1351）", () => {
   it("escalatedAt 有值：Rework 后交终裁", () => {
