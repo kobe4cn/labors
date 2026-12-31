@@ -8378,6 +8378,62 @@ describe("refundDispatchRule 的 jobRefunded 通知（#2886）", () => {
     ).toHaveLength(3);
     expect(notifier.items).toEqual([]);
   });
+
+  // #3717 review：轮末比较的是「本轮差额 + 该 Job 已落库的差额」。
+  // publishPaid 实收 105.00，取消前网关外 succeeded 退 50.00，再造一条
+  // 80.00 的退款分录：可退余额 55.00，本轮差额 25.00，单算能被 50.00
+  // 吸收。已落库的差额直接用 recordGatewayRefundShortfall 写在同一 PI
+  // 上（形同早先轮次写下的、分录已派发过的差额），分录 id 不对应
+  // 本轮分录，不影响派发
+  async function setupRecordedShortfall(recordedShortfall: number) {
+    const { clock, repo, payments, marketplace, notifier } = await setup();
+    vi.spyOn(console, "error").mockImplementation(() => {});
+    const { job, intentId } = await publishPaid(marketplace, payments, "r1");
+    await repo.recordGatewayRefundEvent({
+      refundId: "re_manual_3717_recorded",
+      paymentIntentId: intentId,
+      amount: 5_000,
+      origin: "external",
+      status: "succeeded",
+      at: NOW,
+    });
+    await repo.recordGatewayRefundShortfall({
+      ledgerEntryId: randomUUID(),
+      jobId: job.id,
+      paymentIntentId: intentId,
+      entryAmount: recordedShortfall,
+      refundedAmount: 0,
+      shortfall: recordedShortfall,
+    });
+    await appendRefundEntry(repo, job.id, "r1", 8_000);
+    return { clock, repo, payments, marketplace, notifier, job, intentId };
+  }
+
+  it("本轮差额单算能被吸收、加上已落库的差额就超出网关外额度：不发 jobRefunded（#3717）", async () => {
+    // 本轮 25.00 + 已落库 25.01 = 50.01 > 50.00
+    const { clock, payments, marketplace, notifier } =
+      await setupRecordedShortfall(2_501);
+
+    clock.advance(3_600_000);
+    await marketplace.advanceToNow();
+
+    expect(payments.refunds.map((refund) => refund.amount)).toEqual([5_500]);
+    expect(notifier.items).toEqual([]);
+  });
+
+  it("本轮差额加已落库的差额正好等于网关外额度：发单方恰好收到一条 jobRefunded（#3717）", async () => {
+    // 本轮 25.00 + 已落库 25.00 = 50.00，正好被吸收
+    const { clock, payments, marketplace, notifier, job } =
+      await setupRecordedShortfall(2_500);
+
+    clock.advance(3_600_000);
+    await marketplace.advanceToNow();
+
+    expect(payments.refunds.map((refund) => refund.amount)).toEqual([5_500]);
+    expect(notificationsOf(notifier)).toEqual([
+      { userId: "r1", event: { kind: "jobRefunded", jobId: job.id } },
+    ]);
+  });
 });
 
 // #3633（#3631 拆 1）：Stripe 明确拒绝创建退款（卡错误、参数错误这类
