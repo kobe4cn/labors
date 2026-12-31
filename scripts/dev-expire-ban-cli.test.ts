@@ -3,12 +3,12 @@
 // （tsx 直跑没有 import.meta.env，isProduction() 走 NODE_ENV 回退），断言
 // 退出码和 stdout / stderr 的完整文案。
 //
-// 子进程不连库（连库用例在 dev-expire-ban.test.ts）：这里的用例走生产拒绝、
-// 用法、手机号不合法三条路径，DATABASE_URL 指向端口 1（没有服务，连接立刻
-// 被拒）——子进程要是越过了「生产拒绝」、或者拿不合法的手机号去查了库，
-// stderr 会变成连接错误，不再是断言的固定文案。「让 Ban 到期成功」和
-// no_worker / no_active_expiring_ban 这几条要查库的路径，输出与退出码由
-// runDevExpireBan 的单元测试覆盖（scripts/dev-expire-ban.test.ts）。
+// 子进程连不上库（只有「连不上库」用例断言的就是这个错误）：这里的用例走
+// 生产拒绝、用法、手机号不合法、连不上库四条路径，DATABASE_URL 指向端口 1
+// （没有服务，连接立刻被拒）——子进程要是越过了「生产拒绝」、或者拿不合法
+// 的手机号去查了库，stderr 会变成连接错误，不再是断言的固定文案。「让 Ban
+// 到期成功」和 no_worker / no_active_expiring_ban 这几条要查库的路径，输出
+// 与退出码由 runDevExpireBan 的单元测试覆盖（scripts/dev-expire-ban.test.ts）。
 import { spawnSync } from "node:child_process";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -92,5 +92,22 @@ describe("dev-expire-ban-cli：参数和手机号不合法", { timeout: 35_000 }
       stderr: `${INVALID_PHONE}\n`,
     });
     expect(run.stderr).not.toContain("dev-expire-ban-marker-9c4e");
+  });
+});
+
+describe("dev-expire-ban-cli：数据库不可用", { timeout: 35_000 }, () => {
+  it("连不上数据库：退出码 1，stderr 只有一行，带脱敏后的原因，不回显手机号", () => {
+    // pool.connect() 的连接错误不是 DrizzleQueryError，走 formatErrorForLog
+    // 的兜底分支（Error 名 + message，原本就带 stack）；开发 CLI 只打第一行
+    // （#3621，照 dev-login-code-cli 的做法），stderr 保持一行固定文案。
+    const run = runCli([WORKER_PHONE]);
+
+    expect(run.status).toBe(1);
+    expect(run.stdout).toBe("");
+    expect(run.stderr).toMatch(
+      /^让 Ban 到期失败：Error: connect ECONNREFUSED 127\.0\.0\.1:1\n$/,
+    );
+    expect(run.stderr).not.toContain("+64219990001");
+    expect(run.stderr).not.toContain("postgres://");
   });
 });

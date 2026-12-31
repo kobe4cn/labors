@@ -186,6 +186,78 @@ describe("createContentTranslator", () => {
     ).resolves.toBe("您好");
   });
 
+  // VAR-005：机翻结果的空白与标点规整——返回值和缓存里存的都是规整后
+  // 的（规整在写缓存之前）；送翻的仍是原文，原文不被改动。
+  it("机翻结果做空白与标点规整：返回值与缓存里存的都规整，原文不变", async () => {
+    const cache = new InMemoryTranslationCache();
+    const put = vi.spyOn(cache, "put");
+    const calls: Array<{ text: string }> = [];
+    const original =
+      "现场又发现两棵树需要修剪；另外需要 50 元。";
+    const raw = "Two more trees were found on site that needed trim ; an additional NZ$50 was required.";
+    const translator: Translator = {
+      translate: async (text) => {
+        calls.push({ text });
+        return raw;
+      },
+    };
+    const translateContent = createContentTranslator(translator, cache);
+
+    const result = await translateContent({ text: original, lang: "zh-CN" }, "en");
+
+    expect(result).toBe(
+      "Two more trees were found on site that needed trim; an additional NZ$50 was required.",
+    );
+    // 送翻的是原文，不是规整后的译文。
+    expect(calls).toEqual([{ text: original }]);
+    expect(put.mock.calls[0]).toEqual([
+      sourceHashOf({ text: original, lang: "zh-CN" }),
+      "en",
+      "Two more trees were found on site that needed trim; an additional NZ$50 was required.",
+    ]);
+  });
+
+  // VAR-005：库里已有的旧译文（标点前带空格）在命中缓存处也规整——
+  // 纯函数，不重翻、不回写缓存。
+  it("缓存里的旧译文带多余空格：命中时返回规整后的，不重翻", async () => {
+    const cache = new InMemoryTranslationCache();
+    const original = "现场又发现两棵树需要修剪；另外需要 50 元。";
+    await cache.put(
+      sourceHashOf({ text: original, lang: "zh-CN" }),
+      "en",
+      "Two more trees were found on site that needed trim ; an additional NZ$50 was required.",
+    );
+    // 预置好缓存再挂 spy：断言的只是命中后没有新的写入。
+    const put = vi.spyOn(cache, "put");
+    const translator = new RecordingTranslator();
+    const translateContent = createContentTranslator(translator, cache);
+
+    const result = await translateContent({ text: original, lang: "zh-CN" }, "en");
+
+    expect(result).toBe(
+      "Two more trees were found on site that needed trim; an additional NZ$50 was required.",
+    );
+    expect(translator.calls).toHaveLength(0);
+    expect(put).not.toHaveBeenCalled();
+  });
+
+  // 上游把原文原样返回、只是多了空白：规整后等于原文，仍判为没有译文
+  //（返回 undefined、不写缓存）——规整在「等于原文」判断之前。
+  it("译文规整后等于原文：返回 undefined、不写缓存", async () => {
+    const cache = new InMemoryTranslationCache();
+    const put = vi.spyOn(cache, "put");
+    // 上游把原文（原文语言标错成 zh-CN 的英文）原样返回、只是多了空白。
+    const translator: Translator = {
+      translate: async () => "Trim  the hedge",
+    };
+    const translateContent = createContentTranslator(translator, cache);
+
+    await expect(
+      translateContent({ text: "Trim the hedge", lang: "zh-CN" }, "en"),
+    ).resolves.toBeUndefined();
+    expect(put).not.toHaveBeenCalled();
+  });
+
   // #3676：上游把原文原样返回时等于没有译文——返回 undefined（页面不挂
   // 机翻标记），也不写缓存：写了以后每次都命中这条「假译文」，页面会
   // 挂上机翻标记。
@@ -411,6 +483,32 @@ describe("createContentTranslator", () => {
 // 为 1，不随行数增长），缺译文的键仍逐条串行调 Translator（#806）。
 // 降级口径与单条版一致，错误日志文案同一份（failureLog）。
 describe("createBatchContentTranslator", () => {
+  // VAR-005：批量命中缓存处同样规整——库里已有的旧译文（标点前带空格）
+  // 显示时也被修好；纯函数，不重翻、不回写缓存。
+  it("缓存里的旧译文带多余空格：批量命中时返回规整后的，不重翻", async () => {
+    const cache = new InMemoryTranslationCache();
+    const original = "现场又发现两棵树需要修剪；另外需要 50 元。";
+    await cache.put(
+      sourceHashOf({ text: original, lang: "zh-CN" }),
+      "en",
+      "Two more trees were found on site that needed trim ; an additional NZ$50 was required.",
+    );
+    const put = vi.spyOn(cache, "put");
+    const translator = new RecordingTranslator();
+    const translateMany = createBatchContentTranslator(translator, cache);
+
+    const results = await translateMany(
+      [{ text: original, lang: "zh-CN" }],
+      "en",
+    );
+
+    expect(results).toEqual([
+      "Two more trees were found on site that needed trim; an additional NZ$50 was required.",
+    ]);
+    expect(translator.calls).toHaveLength(0);
+    expect(put).not.toHaveBeenCalled();
+  });
+
   it("结果按输入顺序一一对应：命中的行回填缓存译文，缺的行现翻，同语言行保持 undefined", async () => {
     const translator = new RecordingTranslator();
     const cache = new InMemoryTranslationCache();

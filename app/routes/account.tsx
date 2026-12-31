@@ -3,6 +3,7 @@
 // 的注释），页面自己按 user.role 选外壳（写法同聊天页）；门禁全在本路由：
 // 未登录 302 到 /login。姓名只在本页 loader 下发给本人，不进 root loader、
 // 日志或错误信息；错误码只带回错误码本身，不回显提交的姓名原文。
+import { useEffect, useState } from "react";
 import {
   Form,
   data,
@@ -104,7 +105,18 @@ export default function AccountPage() {
   // 400 时输入框回到 loader 的旧值、不留在提交值上（ADR 0013 不回显姓名
   // 原文）：React Router 只在重定向后重置非受控输入框，非重定向的响应
   // 不重置，所以按「动作结果 + 当前姓名」换 key 重挂，defaultValue 重新
-  // 生效。成功后框架重验证 loader，姓名变化本身也换 key 重挂成新值。
+  // 生效。但连续两次以上 400 时动作状态和姓名都不变，只按这两个拼 key
+  // 第二次起不再重挂，输入框就留着刚提交的非法原文（#3692）——所以每
+  // 次拿到新的 actionData（对象身份变化）都在 effect 里递增计数，key 拼
+  // 上计数，保证每个动作结果都重挂一次。成功后框架重验证 loader，姓名
+  // 变化本身也换 key 重挂成新值，行为保留。
+  const [actionSeq, setActionSeq] = useState(0);
+  useEffect(() => {
+    // 没有动作结果（首次挂载 / 整页加载）不计数。
+    if (actionData !== undefined) {
+      setActionSeq((n) => n + 1);
+    }
+  }, [actionData]);
   let inputKeyState: "fresh" | "rejected" | "saved";
   if (actionData === undefined) {
     inputKeyState = "fresh";
@@ -113,7 +125,7 @@ export default function AccountPage() {
   } else {
     inputKeyState = "saved";
   }
-  const inputKey = `${inputKeyState}:${displayName}`;
+  const inputKey = `${inputKeyState}:${actionSeq}:${displayName}`;
 
   const content = (
     <div className="flex flex-col gap-6">

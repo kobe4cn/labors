@@ -130,6 +130,54 @@ describe("workerAssignmentRows：按状态分组", () => {
   });
 });
 
+describe("workerAssignmentRows：Dispute 结案徽章（#3653）", () => {
+  const at = (h: number) => new Date(`2027-01-11T0${h}:00:00Z`);
+
+  it("disputed 且已结案的行归已完成、status 为 disputeResolved，未结案的 disputed 行仍在进行中、status 仍为 disputed", () => {
+    const jobs = [
+      job("job-1", "Resolved job"),
+      job("job-2", "Unresolved job"),
+      job("job-3", "Accepted job"),
+    ];
+    const assignments = [
+      assignment("a-1", "job-1", "disputed", at(1)),
+      assignment("a-2", "job-2", "disputed", at(2)),
+      assignment("a-3", "job-3", "accepted", at(3)),
+    ];
+
+    const rows = workerAssignmentRows(
+      "worker-1",
+      jobs,
+      assignments,
+      // 只传已结案的 Assignment id（路由层按本页 disputed 行批量查回）。
+      new Set(["a-1"]),
+    );
+
+    // 结案行进已完成组且仍按 grabbedAt 倒序（a-3 比 a-1 新，在前）；
+    // 未结案 disputed 行不进已完成组。
+    expect(rows.completed.map((row) => [row.id, row.status])).toEqual([
+      ["a-3", "accepted"],
+      ["a-1", "disputeResolved"],
+    ]);
+    expect(rows.inProgress.map((row) => [row.id, row.status])).toEqual([
+      ["a-2", "disputed"],
+    ]);
+  });
+
+  it("不传集合时行为不变：disputed 行仍在进行中、status 仍为 disputed", () => {
+    const rows = workerAssignmentRows(
+      "worker-1",
+      [job("job-1", "Disputed job")],
+      [assignment("a-1", "job-1", "disputed", at(1))],
+    );
+
+    expect(rows.inProgress.map((row) => [row.id, row.status])).toEqual([
+      ["a-1", "disputed"],
+    ]);
+    expect(rows.completed).toEqual([]);
+  });
+});
+
 describe("workerAssignmentRows：No-show 标记（#2551）", () => {
   // 同一时刻创建，排除排序干扰，只看 noShow。
   const at = new Date("2027-01-11T08:00:00Z");

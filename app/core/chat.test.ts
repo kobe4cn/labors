@@ -1013,7 +1013,7 @@ describe("chat.send 落库", () => {
     ]);
   });
 
-  it("双方各发一条：按插入顺序返回，lang 取发送者语言（缺省 en）", async () => {
+  it("双方各发一条：按插入顺序返回，lang 按内容识别（EXE-010）", async () => {
     const { chat, assignment, clock } = await grabbedAssignment();
 
     const first = await chat.send(worker, assignment.id, "明天几点到？");
@@ -1023,7 +1023,9 @@ describe("chat.send 落库", () => {
     expect(first).toMatchObject({
       assignmentId: assignment.id,
       senderId: "w1",
-      body: { text: "明天几点到？", lang: "en" },
+      // 英文界面发出、内容是中文：按内容识别成 zh-CN，不再按界面语言
+      // 存成 en（EXE-010）。
+      body: { text: "明天几点到？", lang: "zh-CN" },
     });
     expect(second.body).toEqual({ text: "9 o'clock", lang: "en" });
     expect(first.sentAt.getTime()).toBe(NOW.getTime());
@@ -1031,5 +1033,27 @@ describe("chat.send 落库", () => {
 
     const messages = await chat.list(worker, assignment.id);
     expect(messages.map((m) => m.id)).toEqual([first.id, second.id]);
+  });
+
+  it("英文消息存 en；纯数字 / emoji 识别不出，回落发送者界面语言", async () => {
+    const { chat, assignment } = await grabbedAssignment();
+
+    // 夹具用户没有 lang 偏好（界面 en）：拉丁字母内容识别出 en。
+    const english = await chat.send(worker, assignment.id, "See you at 9");
+    expect(english.body).toEqual({ text: "See you at 9", lang: "en" });
+    // 纯数字 / emoji：两类字符都没有，回落发送者的界面语言 en。
+    const digits = await chat.send(worker, assignment.id, "9:30 👍");
+    expect(digits.body).toEqual({ text: "9:30 👍", lang: "en" });
+  });
+
+  it("中文界面的发送者发纯数字：回落界面语言 zh-CN（EXE-010）", async () => {
+    const { chat, assignment } = await grabbedAssignment();
+
+    const message = await chat.send(
+      { ...worker, lang: "zh-CN" },
+      assignment.id,
+      "9:30 👍",
+    );
+    expect(message.body).toEqual({ text: "9:30 👍", lang: "zh-CN" });
   });
 });
