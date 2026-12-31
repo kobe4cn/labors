@@ -2,7 +2,8 @@
 // 打回，#3023）的事件编排：把一张 Job 全部 Assignment 上的关键时刻
 //（Grab、Check-in、完工凭证、打回、验收、放弃、No-show、No-show 撤销，
 // #3024 起加 Dispute 与返修申请的关键动作，#3671 起加另派返修单的关键
-// 动作）与 Job 级的重新放出、取消合成
+// 动作）与 Job 级的重新放出、取消、无人抢单过期的「已过期」与过期退款
+// 两行（#3795，开工后放弃的过期不算）合成
 // 一条按时间正序的时间线。纯函数、不读库：定位核对视图、撤销时刻、
 // Dispute 记录、返修申请、另派返修单与账本分录由调用方（job-detail.ts 的
 // loadOperatorJobDetail）先取好传入——定位视图只带距离档、不带坐标
@@ -23,6 +24,7 @@ import {
   type AbandonmentSeverity,
 } from "../core/reliability";
 import {
+  abandonedAfterStart,
   expiredRefundAmounts,
   postGrabCancelAmounts,
 } from "../requester/cancel-settlement";
@@ -64,11 +66,15 @@ export type OperatorJobEventKind =
   | "noShowOverturned"
   | OperatorActorEventKind
   | "reopened"
-  | "cancel";
+  | "cancel"
+  | "expired"
+  | "expiredRefund";
 
 /** 取消事件的资金结果（#2824，从账本推导）：退给 Requester 的金额与
- * 付给 Worker 的 Call-out Fee（没有则 0，页面不显示该段）。 */
-type CancelMoney = {
+ * 付给 Worker 的 Call-out Fee（没有则 0，页面不显示该段）。过期退款行
+ *（#3795）复用同一组金额字段（callOutCents 恒为 0）；导出给路由的退款
+ * 文案函数共用。 */
+export type CancelMoney = {
   refundCents: Cents;
   callOutCents: Cents;
   /** Grab 前取消 / No-show 取消：Job 价格与 Service Fee 全退（ADR 0022）。 */
@@ -152,7 +158,9 @@ export type OperatorJobEvent =
   | OperatorActorEvent
   | { at: Date; kind: "reopened"; byUserId: string }
   | ({ at: Date | null; kind: "cancel"; by: "requester" | "system" } & CancelMoney)
-  | ({ at: Date | null; kind: "cancel"; by: "worker"; workerId: string } & CancelMoney);
+  | ({ at: Date | null; kind: "cancel"; by: "worker"; workerId: string } & CancelMoney)
+  | { at: Date | null; kind: "expired" }
+  | ({ at: Date | null; kind: "expiredRefund"; fullRefund: true } & CancelMoney);
 
 /** 一条 Assignment 的两个定位核对视图（没做的相无此键）。 */
 export type AssignmentLocationViews = {
@@ -210,6 +218,10 @@ const KIND_ORDER: Record<OperatorJobEventKind, number> = {
   warrantyClosed: 20,
   reopened: 21,
   cancel: 22,
+  // 过期两行（#3795）：「已过期」在前、过期退款在后；它们与取消不同时
+  // 出现（status 互斥），排在取消之后只为并列顺序留位。
+  expired: 23,
+  expiredRefund: 24,
 };
 
 /** 取消会写的账本分录 memo（精确匹配）：Grab 后取消与免责退出写前两种
@@ -415,6 +427,53 @@ function cancelEvent(
     };
   }
   return { at, kind: "cancel", by: by.by, ...money };
+}
+
+/**
+ * 无人抢单过期的两张事件行（#3795，CAN-025/CAN-042）：「已过期」与过期
+ * 全额退款。只展示与取数，过期与退款的执行不在这里：判定由调用方按
+ * `job.status === "expired" && !abandonedAfterStart(...)` 先做——开工后
+ * 放弃（Abandonment，#631）同样把 Job 置为 expired 但 Service Fee 不退
+ *（ADR 0004），不加这两行。Job 上没有 expiredAt 字段，时刻也从账本推
+ * 导：取 FULL_REFUND_MEMOS 各自最后一条里最晚的（整单退款落账的时刻），
+ * 一条都没有（脏数据）时照取消行给 at: null。金额照 cancelEvent 的整单
+ * 路径写：expiredRefundAmounts 三项合计——价格与 Service Fee 全退
+ *（ADR 0022），支付手续费也退（ADR 0033），fullRefund 为真；网关退款
+ * 状态复用 cancelRefundState（#3327），与资金流水同一口径。降过价的单
+ * 取各 memo 最后一条，降价写的同 memo 分录不会混进来。
+ */
+function expiredEvents(
+  job: Pick<Job, "id">,
+  ledger: readonly LedgerEntry[],
+  refundOutcomes?: CancelRefundOutcomes,
+): [
+  Extract<OperatorJobEvent, { kind: "expired" }>,
+  Extract<OperatorJobEvent, { kind: "expiredRefund" }>,
+] {
+  const expired = expiredRefundAmounts(job.id, ledger);
+  const at = lastEntryAt(job.id, ledger, FULL_REFUND_MEMOS) ?? null;
+  const money: CancelMoney = {
+    refundCents:
+      expired === null
+        ? 0
+        : expired.jobPriceCents +
+          expired.serviceFeeCents +
+          expired.paymentFeeCents,
+    callOutCents: 0,
+    fullRefund: true,
+    ...cancelRefundState(job.id, ledger, false, refundOutcomes),
+  };
+  return [
+    { at, kind: "expired" },
+    {
+      at,
+      kind: "expiredRefund",
+      ...money,
+      // CancelMoney.fullRefund 是宽类型 boolean；这一行的值恒为真（上面
+      // 构造 money 时也写 true），显式收窄满足事件类型。
+      fullRefund: true,
+    },
+  ];
 }
 
 /**
@@ -793,6 +852,9 @@ export function jobEventTimeline(
   }
   if (job.status === "cancelled") {
     events.push(cancelEvent(job, assignments, ledger, refundOutcomes));
+  }
+  if (job.status === "expired" && !abandonedAfterStart(job, assignments)) {
+    events.push(...expiredEvents(job, ledger, refundOutcomes));
   }
   return events.sort((a, b) => {
     // at 未知的取消（脏数据）不参与时刻排序，固定排最后：取消本来就是

@@ -1542,6 +1542,204 @@ describe("/operator/jobs/:jobId loader：取消事件下发（#2824）", () => {
   });
 });
 
+// #3795（CAN-025/CAN-042）：无人抢单过期的工单，事件记录补「已过期」与
+// 过期退款两行。金额推导在 app/operator/job-event-timeline.test.ts，这
+// 里只测路由接线：两行下发、相关人是系统、退款金额文案与取消行同一
+// 格式（#3327 同口径）、zh-CN 文案、开工后放弃的过期单不下发。
+describe("/operator/jobs/:jobId loader：过期事件下发（#3795）", () => {
+  const T_EXPIRE = new Date("2027-01-08T22:00:00Z"); // 9 Jan 2027, 11:00 am NZDT
+
+  /**
+   * 造一张无人抢、到点过期的 Job（status 直接过期，账本按入参落分录，
+   * 分录与到期规则写的 refundEntriesForJob 同形状）。
+   */
+  async function seedExpiredJob(
+    entries: (jobId: string) => NewLedgerEntry[] = (jobId) => [
+      {
+        at: T_EXPIRE,
+        from: `SECURED:${jobId}`,
+        to: "REQUESTER:requester-1",
+        amount: 12_000,
+        jobId,
+        memo: "Refund Secured Amount",
+      },
+      {
+        at: T_EXPIRE,
+        from: "FEE",
+        to: "REQUESTER:requester-1",
+        amount: 600,
+        jobId,
+        memo: "Refund Service Fee",
+      },
+      {
+        at: T_EXPIRE,
+        from: "PAYMENT_FEE",
+        to: "REQUESTER:requester-1",
+        amount: 370,
+        jobId,
+        memo: "Refund Payment Fee",
+      },
+    ],
+  ) {
+    const repo = state.repo!;
+    await repo.createUser({
+      id: "requester-1",
+      phone: "+64210000001",
+      role: "requester",
+    });
+    const job = await repo.saveJob({
+      requesterId: "requester-1",
+      title: "Garden tidy-up",
+      description: { text: "Trim the hedge", lang: "en" },
+      price: 12000,
+      timeWindow: {
+        start: new Date("2027-01-08T20:00:00Z"),
+        end: new Date("2027-01-08T22:00:00Z"),
+      },
+      status: "expired",
+      publishedAt: new Date("2027-01-01T00:00:00Z"),
+    });
+    for (const entry of entries(job.id)) {
+      await repo.appendLedgerEntry(entry);
+    }
+    return job;
+  }
+
+  it("无人抢单过期：下发「已过期」与过期退款两行，相关人是系统、退款金额与取消行同一格式", async () => {
+    const { route } = await loadRoute();
+    const job = await seedExpiredJob();
+    const cookie = await createOperator("operator-2", "+64210000005", "general");
+
+    const data = await route.loader(loaderArgs(job.id, { Cookie: cookie }));
+
+    // 时间线末尾恰是这两行；退款没发出网关记录：与资金流水同口径按
+    // 「Refund processing」显示（#3327，LEDG-005）——与取消行的退款段
+    // 同一格式，金额是三项合计 12_970。
+    expect(data.events.slice(-2)).toEqual([
+      {
+        label: "Expired",
+        time: "9 Jan 2027, 11:00 am",
+        person: "System",
+        detail: null,
+      },
+      {
+        label: "Expired refund",
+        time: "9 Jan 2027, 11:00 am",
+        person: "System",
+        detail: "Refund processing NZ$129.70",
+      },
+    ]);
+  });
+
+  it("zh-CN：两行下发中文事件名，相关人「系统」", async () => {
+    const { route } = await loadRoute();
+    const job = await seedExpiredJob();
+    const cookie = await createOperator("operator-2", "+64210000005", "general");
+    // lang cookie 是签名的，不能手拼（写法同 requester.jobs.$jobId.test.ts）。
+    const { serializeLangCookie } = await import("../i18n/lang.server");
+    const langCookie = await serializeLangCookie("zh-CN");
+
+    const data = await route.loader(
+      loaderArgs(job.id, { Cookie: `${cookie}; ${langCookie}` }),
+    );
+
+    expect(data.events.slice(-2).map((row) => row.label)).toEqual([
+      "已过期",
+      "过期退款",
+    ]);
+    expect(
+      data.events.slice(-2).every((row) => row.person === "系统"),
+    ).toBe(true);
+  });
+
+  it("开工后放弃（Abandonment）导致的过期单：不下发这两行", async () => {
+    const { route } = await loadRoute();
+    const repo = state.repo!;
+    await repo.createUser({
+      id: "requester-1",
+      phone: "+64210000001",
+      role: "requester",
+    });
+    await repo.createUser({
+      id: "worker-1",
+      phone: "+64210000002",
+      role: "worker",
+    });
+    const job = await repo.saveJob({
+      requesterId: "requester-1",
+      title: "Garden tidy-up",
+      description: { text: "Trim the hedge", lang: "en" },
+      price: 12000,
+      timeWindow: {
+        start: new Date("2027-01-08T20:00:00Z"),
+        end: new Date("2027-01-08T22:00:00Z"),
+      },
+      status: "open",
+      publishedAt: new Date("2027-01-01T00:00:00Z"),
+    });
+    await repo.claimJob(job.id, "worker-1", new Date("2027-01-02T00:00:00Z"));
+    const [grabbed] = (await repo.listAssignments()).filter(
+      (a) => a.jobId === job.id,
+    );
+    // 开工后放弃走生产同一条转移：Assignment 置 withdrawn + abandonedAt
+    //（窗口开始之后）、Job 转 expired，退 Secured 净额的 Abandonment 分录
+    // 一并落库（不是整单退款那三种 memo）。
+    await repo.transitionAssignmentAndJobWithEntries(
+      {
+        ...grabbed!,
+        status: "withdrawn",
+        checkedInAt: new Date("2027-01-08T20:05:00Z"),
+        abandonedAt: new Date("2027-01-08T20:30:00Z"),
+      },
+      preconditionOf("grabbed", grabbed!),
+      "expired",
+      [
+        {
+          at: new Date("2027-01-08T20:30:00Z"),
+          from: `SECURED:${job.id}`,
+          to: "REQUESTER:requester-1",
+          amount: 12_000,
+          jobId: job.id,
+          memo: "Refund Secured Amount (Abandonment)",
+        },
+      ],
+    );
+    const cookie = await createOperator("operator-2", "+64210000005", "general");
+
+    const data = await route.loader(loaderArgs(job.id, { Cookie: cookie }));
+
+    // expired 两行不出现，放弃行照常下发（先断言存在，否定断言才不空过）。
+    expect(data.events.some((row) => row.label === "Abandoned")).toBe(true);
+    expect(data.events.some((row) => row.label === "Expired")).toBe(false);
+    expect(data.events.some((row) => row.label === "Expired refund")).toBe(
+      false,
+    );
+  });
+
+  it("退款分录缺失（脏数据）：时间列是「—」、详情是「时间未记录」文案，不报错", async () => {
+    const { route } = await loadRoute();
+    const job = await seedExpiredJob(() => []);
+    const cookie = await createOperator("operator-2", "+64210000005", "general");
+
+    const data = await route.loader(loaderArgs(job.id, { Cookie: cookie }));
+
+    expect(data.events.slice(-2)).toEqual([
+      {
+        label: "Expired",
+        time: "—",
+        person: "System",
+        detail: "Expired (time not recorded)",
+      },
+      {
+        label: "Expired refund",
+        time: "—",
+        person: "System",
+        detail: "Expired (time not recorded)",
+      },
+    ]);
+  });
+});
+
 // #3024：Dispute 事件行的 loader 下发契约。事件编排与口径在
 // app/operator/job-event-timeline.test.ts 与 app/operator/job-detail.test.ts；
 // 这里只测路由接线：事件名按语言下发、相关人取 DisputeRecord 上留痕
