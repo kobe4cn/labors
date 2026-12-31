@@ -27,9 +27,9 @@ export type AssignmentStatus =
 
 /**
  * Variation 的状态（GLOSSARY：Variation）：Worker 提出后 pending，
- * Requester 批准 / 拒绝后终态；approved 后发单方在回应窗口内没付款的
- * 自动关闭为 expiredUnpaid（#3760，写入逻辑在 #3762），业务处理同
- * rejected。免责退出（#402）不新增 withdrawn 状态：最后一条保持
+ * Requester 批准 / 拒绝后终态。批准时仍是 pending、只记一笔待补付
+ * Top-up，到账才改 approved（ADR 0018）；回应窗口内没到账的自动关闭为
+ * expiredUnpaid（#3760，写入逻辑在 #3762），业务处理同 rejected。免责退出（#402）不新增 withdrawn 状态：最后一条保持
  * rejected，退出只写该条的 withdrawnAt。同一 Assignment 的 variations
  * 里只有最后一条可能是 pending——有待批准项时不允许再提、也不允许
  * 提交完工。
