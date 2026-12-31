@@ -1012,9 +1012,13 @@ describe("打款页：发放 Additional Bonus 表单（#1223）", () => {
     expect(html).toMatch(/<input[^>]*name="workerId"/);
     // MoneyInput 把 name 放在展开属性之后，inputMode 在 name 前面
     expect(html).toMatch(/<input[^>]*inputMode="decimal"[^>]*name="amount"/);
-    expect(html).toMatch(
-      /<textarea[^>]*name="reason"[^>]*maxLength="500"/s,
+    // 原因框不带原生 maxLength（POUT-022）：原生截断会把粘贴的超长文字
+    // 悄悄剪掉；改受控输入，计数随框显示（空框 0/500）。
+    expect(html).toMatch(/<textarea[^>]*name="reason"/s);
+    expect(html).not.toMatch(
+      /<textarea[^>]*name="reason"[^>]*maxLength/s,
     );
+    expect(html).toContain(">0/500 characters</p>");
     expect(html).toContain(">Grant bonus</button>");
   });
 
@@ -1025,6 +1029,8 @@ describe("打款页：发放 Additional Bonus 表单（#1223）", () => {
     expect(html).toContain(">工人 id</label>");
     expect(html).toContain(">金额（NZD）</label>");
     expect(html).toContain(">原因</label>");
+    // 计数的中文文案（POUT-022，键与英文一致由字典类型约束保证）。
+    expect(html).toContain(">0/500 字</p>");
     expect(html).toContain(">发放奖励</button>");
     // 成功 / 错误提示只随 fetcher.data 出现（SSR 静态标记里没有），交互
     // 状态由 e2e 覆盖；键与英文一致由 i18n 字典的类型约束保证。

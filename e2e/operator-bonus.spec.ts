@@ -3,7 +3,7 @@
 // 进程里直查同一个库（BONUS → PAYABLE:worker-1）。
 // 财务用例合并在一个 test 里：发码有 60 秒限频，同账号整场只登录一次。
 // 账号来自 seed（operator-1 finance / operator-2 general）。
-import { expect, test } from "@playwright/test";
+import { expect, test, type Request } from "@playwright/test";
 
 import { pool, repo } from "./support/db";
 import { login } from "./support/login";
@@ -204,6 +204,62 @@ test("财务 Operator 发放 Additional Bonus：成功提示与账本条目；�
   expect(await worker1BonusEntries()).toHaveLength(before.length + 2);
   // 命令拒绝（Worker 不存在）不写审计。
   expect(await bonusGrantAuditCount()).toBe(auditAfterFirst + 1);
+
+  // POUT-022：原因框填 501 字——不被原生 maxLength 悄悄截断，计数
+  // 501/500、出现超长提示、提交按钮禁用，硬点也不发请求（服务端的
+  // reasonTooLong 400 只兜 API 直发）。删到恰好 500 字：提示消失、
+  // 按钮恢复，照常发放成功；成功后表单重建，计数回到 0/500。
+  const reasonBox = page.getByLabel("Reason");
+  const grantButton = page.getByRole("button", { name: "Grant bonus" });
+  const overlongHint =
+    "The reason is over the 500-character limit. Shorten it to grant the bonus.";
+  const collectPayoutPosts = () => {
+    const posts: Request[] = [];
+    page.on("request", (request) => {
+      if (
+        request.method() === "POST" &&
+        new URL(request.url()).pathname.startsWith("/operator/payouts")
+      ) {
+        posts.push(request);
+      }
+    });
+    return posts;
+  };
+
+  await reasonBox.fill("");
+  await expect(
+    page.getByText("0/500 characters", { exact: true }),
+  ).toBeVisible();
+  await reasonBox.fill("a".repeat(501));
+  await expect(reasonBox).toHaveValue("a".repeat(501));
+  await expect(
+    page.getByText("501/500 characters", { exact: true }),
+  ).toBeVisible();
+  await expect(page.getByText(overlongHint)).toBeVisible();
+  await expect(grantButton).toBeDisabled();
+  const overlongPosts = collectPayoutPosts();
+  await grantButton.click({ force: true });
+  await expect(reasonBox).toHaveValue("a".repeat(501));
+  expect(overlongPosts).toHaveLength(0);
+  expect(await worker1BonusEntries()).toHaveLength(before.length + 2);
+  expect(await bonusGrantAuditCount()).toBe(auditAfterFirst + 1);
+
+  await reasonBox.fill("a".repeat(500));
+  await expect(page.getByText(overlongHint)).toHaveCount(0);
+  await expect(
+    page.getByText("500/500 characters", { exact: true }),
+  ).toBeVisible();
+  await expect(grantButton).toBeEnabled();
+  await page.getByLabel("Worker id").fill("worker-1");
+  await page.getByLabel("Amount (NZD)").fill("25.00");
+  await grantButton.click();
+  await expect(page.getByText("Additional Bonus granted.")).toBeVisible();
+  expect(await worker1BonusEntries()).toHaveLength(before.length + 3);
+  await expect.poll(bonusGrantAuditCount).toBe(auditAfterFirst + 2);
+  await expect(reasonBox).toHaveValue("");
+  await expect(
+    page.getByText("0/500 characters", { exact: true }),
+  ).toBeVisible();
 });
 
 test("general Operator 打开打款页：403，发放表单不渲染", async ({ page }) => {
