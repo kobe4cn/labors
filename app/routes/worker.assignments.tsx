@@ -123,8 +123,8 @@ export async function loader({ request }: Route.LoaderArgs) {
       .filter((claim) => claim.status === "open")
       .map((claim) => claim.assignmentId),
   );
-  // 标题按阅读者语言带译文（#808）：行带原文语言 titleLang（取自
-  // job.description.lang，与 #807 详情页一致）。两组标题拼成一个数组，
+  // 标题按阅读者语言带译文（#808）：行带原文语言 titleLang（按标题内容
+  // 识别，#3677，与详情页一致）。两组标题拼成一个数组，
   // 已有译文一次批量查缓存（查库次数固定为 1，不随行数增长；全部行与
   // 阅读者同语言时不查库，#2476），缺译文的键逐条串行调 Google、不占
   // 数据库连接（#806 的 decided 评论；#2475 起翻译不再占连接，串行仍

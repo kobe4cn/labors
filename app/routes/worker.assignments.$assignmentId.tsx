@@ -110,6 +110,7 @@ import {
   formatTimeWindow,
 } from "../i18n/datetime";
 import { getLang } from "../i18n/lang.server";
+import { titleContent } from "../i18n/title-content";
 import { formatExactDistance } from "../i18n/distance-format";
 import { formatNzd } from "../i18n/money";
 import { fillTemplate } from "../i18n/template";
@@ -482,11 +483,11 @@ export async function loader({ request, params }: Route.LoaderArgs) {
   // 内容翻译（#807）：标题与完工说明按阅读者语言取译文，串行 await（#806
   // 的决定；#2475 起翻译不再占数据库连接，串行仍保留）。
   // 同语言、翻译失败（记 `console.error`）都返回 undefined，页面照常
-  // 显示原文（#28 人的决定）。标题语言沿用描述的语言：jobs 表的标题
-  // 没有语言字段（#28 评论的代拍板）。
+  // 显示原文（#28 人的决定）。标题语言按标题内容单独识别（#3677）：
+  // jobs 表的标题没有语言字段，识别不出回落描述的语言。
   const translateContent = getServerContentTranslator();
   const translatedTitle = await translateContent(
-    { text: job.title, lang: job.description.lang },
+    titleContent(job.title, job.description.lang),
     lang,
   );
   const translatedNote =

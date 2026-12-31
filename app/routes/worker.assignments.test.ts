@@ -480,6 +480,43 @@ describe("/worker/assignments loader：标题译文（#808）", () => {
     expect(translator.calls).toHaveLength(0);
   });
 
+  // 标题语言按标题内容单独识别（#3677，#3648 拆 2）：标题英文、描述
+  // 中文的双语单，zh-CN 阅读者行带 translatedTitle（源 en、挂标记的
+  // 前提）；en 阅读者不调 Translator、行不写 translatedTitle 键。
+  it("标题英文、描述中文：zh-CN 阅读者以 en 标题为源翻成 zh-CN，en 阅读者不调 Translator、无 translatedTitle", async () => {
+    const translator = new RecordingTranslator();
+    workerRouteState.translation.translator = translator;
+    const { loader, commitLogin, marketplace } = await loadAssignments();
+    await seedWorkerRouteUsers(workerRouteState.repo!);
+    const open = await seedOpenJob(workerRouteState.repo!, undefined, {
+      content: { title: "Garden tidy-up", text: "修剪草坪", lang: "zh-CN" },
+    });
+    await marketplace.grab("worker-1", open.id);
+
+    await workerRouteState.repo!.updateUserLang("worker-1", "zh-CN");
+    const zhCookie = await commitLogin(new Request("http://x/"), "worker-1");
+    const zh = (await loader(loaderArgs({ Cookie: zhCookie }))) as {
+      inProgress: Array<{ title: string; translatedTitle?: string }>;
+    };
+    expect(zh.inProgress[0].title).toBe("Garden tidy-up");
+    expect(zh.inProgress[0].translatedTitle).toBe("[zh-CN] Garden tidy-up");
+    expect(translator.calls).toEqual([
+      { text: "Garden tidy-up", toLang: "zh-CN" },
+    ]);
+
+    await workerRouteState.repo!.updateUserLang("worker-1", "en");
+    const enCookie = await commitLogin(new Request("http://x/"), "worker-1");
+    const en = (await loader(loaderArgs({ Cookie: enCookie }))) as {
+      inProgress: Array<Record<string, unknown>>;
+    };
+    expect(en.inProgress[0].title).toBe("Garden tidy-up");
+    expect("translatedTitle" in en.inProgress[0]).toBe(false);
+    // 调用列表仍是 zh-CN 轮的那一次：en 轮同语言、没有再调 Translator。
+    expect(translator.calls).toEqual([
+      { text: "Garden tidy-up", toLang: "zh-CN" },
+    ]);
+  });
+
   it("Translator 抛错：loader 照常返回（页面 200），行只带原标题", async () => {
     const error = vi.spyOn(console, "error").mockImplementation(() => {});
     workerRouteState.translation.translator = {
