@@ -8854,8 +8854,6 @@ test.describe.serial("主链路", () => {
   });
 
   // #2013（票面 Browser check）：Worker 打开 Operator「Worker」列表得 403
-
-  // #2013（票面 Browser check）：Worker 打开 Operator「Worker」列表得 403
   //（页面与 .data）。worker-1 上面已登录、已切回英文。
   test("Worker 列表：worker-1 访问 /operator/workers 与 .data 都是 403（#2013）", async () => {
     const page = workerPage!;
