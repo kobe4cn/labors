@@ -16214,6 +16214,65 @@ test.describe.serial("主链路", () => {
     }
   });
 
+  // 「我的」页表单报错关联到控件（#3695 浏览器验收沉淀，WRK-025/026）：
+  // 现建一个没写资料的 Worker（不动种子 Worker）。短信偏好卡片直接保存：
+  // action 回 profileRequired，短信 <form> 的 aria-describedby 指向这条
+  // 提示（恰好一个元素），三个短信输入框不带 aria-invalid。资料表单半径
+  // 填 999 保存：半径框 aria-invalid="true"，aria-describedby 指向的最后
+  // 一个元素是 outOfRange 文案。
+  test("「我的」页报错关联：短信表单 profileRequired 由 form 的 aria-describedby 指向，半径 outOfRange 关联到半径框（#3695）", async ({
+    browser,
+  }) => {
+    await repo.createUser({ phone: "+64210036951", role: "worker" });
+    const context = await browser.newContext({
+      baseURL: process.env.E2E_BASE_URL,
+    });
+    const page = await context.newPage();
+    try {
+      await login(page, "+64210036951", "/worker/me");
+      const describedText = (target: Locator) =>
+        target.evaluate((el) =>
+          (el.getAttribute("aria-describedby") ?? "")
+            .split(/\s+/)
+            .filter(Boolean)
+            .map((id) => document.getElementById(id)?.textContent ?? ""),
+        );
+
+      const smsForm = page.getByRole("form", { name: "Text alerts" });
+      await expect(smsForm).not.toHaveAttribute("aria-describedby");
+      await smsForm.getByRole("button", { name: "Save" }).click();
+      const profileRequired =
+        "Fill in your service area, categories and equipment above before setting text alerts.";
+      await expect(smsForm.getByText(profileRequired)).toBeVisible();
+      const smsErrorId = await smsForm.getAttribute("aria-describedby");
+      expect(smsErrorId).toBeTruthy();
+      await expect(page.locator(`[id="${smsErrorId}"]`)).toHaveCount(1);
+      expect(await describedText(smsForm)).toEqual([profileRequired]);
+      for (const label of [
+        "Quiet hours start",
+        "Quiet hours end",
+        "Daily text limit",
+      ]) {
+        await expect(smsForm.getByLabel(label)).not.toHaveAttribute(
+          "aria-invalid",
+        );
+      }
+
+      const radius = page.getByLabel("Service radius (km)");
+      await radius.fill("999");
+      await radius
+        .locator("xpath=ancestor::form")
+        .getByRole("button", { name: "Save" })
+        .click();
+      await expect(radius).toHaveAttribute("aria-invalid", "true");
+      await expect
+        .poll(async () => (await describedText(radius)).at(-1))
+        .toBe("The radius must be a whole number from 1 to 200.");
+    } finally {
+      await context.close();
+    }
+  });
+
   // Reliability 只读本人的 Assignment（#3356 浏览器验收沉淀，#3299）：
   // getReliability 改走 listAssignmentsForWorker 后，别人的扣分行不能
   // 算到自己头上、自己的也不能漏。两个现建 Worker（不动 worker-1 /
