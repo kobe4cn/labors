@@ -7,8 +7,9 @@
 // 「到手金额」卡合计 = 工单价格 + Variation（与 Earnings 同一账本口径，
 // 同源相等由 worker.assignments.$assignmentId.test.ts 逐状态覆盖，这里只
 // 串场景），已批准卡片只读保留（卡里没有按钮 / 表单）。最后 iPhone 15
-//（393×852，写法同 operator-worker-reliability）整页截图（验收标准 3）。
+//（393×852@3）与 Pixel 8（412×915@2.625）中英各截实得金额卡（验收标准 3）。
 import { expect, test } from "@playwright/test";
+import type { Locator, Page, TestInfo } from "@playwright/test";
 
 import { repo } from "./support/db";
 import {
@@ -21,7 +22,8 @@ import {
   submitEvidence,
 } from "./support/flow";
 import { login } from "./support/login";
-import { fullPageScreenshot } from "./support/screenshot";
+import { pngSize } from "./support/job-map";
+import { switchLang } from "./support/lang";
 
 /** 本文件专用账号（号段不与别的文件共用；发码 60 秒限频，各登录一次）。 */
 const REQUESTER = {
@@ -47,13 +49,43 @@ const VARIATION_AMOUNT_TEXT = "NZ$25.00";
 /** 票面指定的 iPhone 15 视口。 */
 const IPHONE_15 = { width: 393, height: 852 } as const;
 
-const SHOTS = "test-results/worker-assignment-earned-variation";
+/** 截图机型：每台新开带 deviceScaleFactor 的 context（写法同
+ *  refund-notification），出图尺寸断言为视口 × DPR。 */
+const DEVICES = [
+  { key: "iphone15", viewport: IPHONE_15, dpr: 3 },
+  { key: "pixel8", viewport: { width: 412, height: 915 }, dpr: 2.625 },
+] as const;
+
+/** 把实得金额卡滚进视口截图，断言物理像素 = 视口 × DPR 并挂成附件。 */
+async function takeShot(
+  testInfo: TestInfo,
+  name: string,
+  page: Page,
+  viewport: { width: number; height: number },
+  dpr: number,
+  focus: Locator,
+): Promise<void> {
+  const file = testInfo.outputPath(name);
+  await focus.evaluate((el) =>
+    el.scrollIntoView({ block: "start", inline: "nearest" }),
+  );
+  await expect(focus).toBeInViewport();
+  await page.screenshot({ path: file });
+  const size = await pngSize(file);
+  expect(size.width, name).toBe(Math.round(viewport.width * dpr));
+  expect(size.height, name).toBe(Math.round(viewport.height * dpr));
+  await testInfo.attach(name.replace(/\.png$/, ""), {
+    path: file,
+    contentType: "image/png",
+  });
+}
 
 test.use({ viewport: IPHONE_15 });
 
 test("场景：验收后详情显示到手金额与构成、已批准 Variation 卡片只读保留（#3735）", async ({
   page,
-}) => {
+  browser,
+}, testInfo) => {
   // 建号查重再插：用例超时 Playwright 会重启 worker、对同一个共享库重跑，
   // 直接插会撞 users 手机号唯一约束（写法同 top-up-variation-scenario）。
   if ((await repo.getUserByPhone(REQUESTER.phone)) === undefined) {
@@ -112,11 +144,43 @@ test("场景：验收后详情显示到手金额与构成、已批准 Variation 
     await expect(approvedCard.getByRole("button")).toHaveCount(0);
     await expect(approvedCard.locator("form")).toHaveCount(0);
 
-    // 验收标准 3：iPhone 15 整页截图。
-    await fullPageScreenshot(
-      page,
-      `${SHOTS}/accepted-earned-variation-iphone15.png`,
-    );
+    // 验收标准 3：手机视口（带 DPR）截实得金额卡，中英各一张。
+    const detailUrl = `/worker/assignments/${assignment.id}`;
+    const titles = { en: "Amount to you", "zh-CN": "到手金额" } as const;
+    for (const lang of ["en", "zh-CN"] as const) {
+      if (lang !== "en") {
+        await switchLang(page, lang, detailUrl);
+      }
+      const storageState = await page.context().storageState();
+      for (const device of DEVICES) {
+        const context = await browser.newContext({
+          viewport: device.viewport,
+          deviceScaleFactor: device.dpr,
+          storageState,
+        });
+        try {
+          const shotPage = await context.newPage();
+          await shotPage.goto(detailUrl);
+          const card = shotPage
+            .locator("div.bg-card")
+            .filter({ hasText: titles[lang] });
+          await expect(card).toHaveCount(1);
+          await expect(card).toContainText(TOTAL_TEXT);
+          await takeShot(
+            testInfo,
+            `worker-earned-3735-${lang}-${device.key}.png`,
+            shotPage,
+            device.viewport,
+            device.dpr,
+            card,
+          );
+        } finally {
+          await context.close();
+        }
+      }
+    }
+    // 切回 en，不把语言偏好漏给后面的用例。
+    await switchLang(page, "en", detailUrl);
   } finally {
     // 失败时可能停在 open（写法同 top-up-variation-scenario 的 cancelIfStillOpen）。
     if (jobId !== undefined) {
