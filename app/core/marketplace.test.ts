@@ -53,6 +53,7 @@ import {
   EXPIRY_REMINDER_MAX_ATTEMPTS,
 } from "./marketplace/expiry-reminder";
 import { useZeroPaymentFee } from "../test/fee-rate-fixtures";
+import { countingProxy } from "../test/counting-proxy";
 import { localDayKey } from "../i18n/datetime";
 import { ACCEPTANCE_REMINDER_MAX_ATTEMPTS } from "./marketplace/acceptance";
 import { preconditionOf } from "./marketplace/shared";
@@ -19492,7 +19493,7 @@ describe("过期前 24 小时加价提醒（advanceToNow，#392）", () => {
     const first = await ctx.marketplace.publishJob(publishInput("r1"));
     const second = await ctx.marketplace.publishJob(publishInput("r2"));
 
-    // listJobs 按发布顺序处理：第一张 Job 记时间时仓库抛错
+    // 窄读按发布顺序（seq）返回：第一张 Job 记时间时仓库抛错
     vi.spyOn(ctx.repo, "transitionOpenJobWithEntries").mockImplementationOnce(() => {
       throw new TypeError("boom");
     });
@@ -19643,6 +19644,90 @@ describe("过期前 24 小时加价提醒（advanceToNow，#392）", () => {
     expect(
       (await ctx.marketplace.getJob(job.id))?.expiryReminderAttempts,
     ).toBe(1);
+  });
+
+  it("窄读（#3618）：候选只经 listOpenJobsStartingBy 取、listJobs 0 次；不在候选状态或窗口外的单不被读到，提醒结果与没有这些单时逐项相同", async () => {
+    // proxy 包住同一个 repo 交给 setup：默认 dueRules 为空，advance 里
+    // 只有内置 remindExpiryDue 调这个方法，计数就是 1 次
+    const repo = new InMemoryRepository();
+    const counted = countingProxy(repo);
+    const ctx = await setup({ repo: counted.proxy });
+    await ensureRequester(ctx, "r1");
+    // start 距发布 20 小时：发布后第一次推进（时钟还在 NOW）就在提醒窗口
+    // （start − 24h ≤ now < start）内
+    const start = new Date(NOW.getTime() + 20 * 3600_000);
+    const job = await ctx.marketplace.publishJob({
+      ...publishInput("r1"),
+      timeWindow: { start, end: new Date(start.getTime() + 4 * 3600_000) },
+    });
+    // 噪声单 repo 直存：grabbed（已被人抢走）/ cancelled / expired 的
+    // start 都在提醒窗口内，只是 status 不在窄读候选里
+    const inWindow = {
+      start,
+      end: new Date(start.getTime() + 4 * 3600_000),
+    };
+    const saveNoise = (
+      status: "grabbed" | "cancelled" | "expired" | "open",
+      timeWindow: { start: Date; end: Date },
+    ) =>
+      ctx.repo.saveJob({
+        requesterId: "r1",
+        title: "Noise",
+        description: { text: "Noise", lang: "en" },
+        price: 10_000,
+        timeWindow,
+        status,
+        publishedAt: NOW,
+      });
+    const grabbed = await saveNoise("grabbed", inWindow);
+    const cancelled = await saveNoise("cancelled", inWindow);
+    const expiredNoise = await saveNoise("expired", inWindow);
+    // 还没进窗口的 open 单：start 晚于窄读参数（now + 24h），窄读不带回
+    const futureOpen = await saveNoise("open", {
+      start: new Date(NOW.getTime() + 48 * 3600_000),
+      end: new Date(NOW.getTime() + 52 * 3600_000),
+    });
+    // start 已过的 open 单：窄读会带回，但「now < start」的判定必须留下
+    // 它（越过 start 的单交给过期规则，不再提醒）——删掉判定它会被误
+    // 提醒，本用例变红
+    const pastOpen = await saveNoise("open", {
+      start: new Date(NOW.getTime() - 3600_000),
+      end: new Date(NOW.getTime() + 3 * 3600_000),
+    });
+
+    const startingBySpy = vi.spyOn(repo, "listOpenJobsStartingBy");
+    counted.reset();
+    startingBySpy.mockClear();
+    await ctx.marketplace.advanceToNow();
+
+    // 整表读 0 次；窄读恰好 1 次，参数是 now + 提前量（EXPIRY_REMINDER_LEAD_MS）
+    expect(counted.calls.listJobs).toBeUndefined();
+    expect(counted.calls.listOpenJobsStartingBy).toBe(1);
+    expect(startingBySpy).toHaveBeenCalledTimes(1);
+    expect(startingBySpy.mock.calls[0]![0]).toEqual(
+      new Date(NOW.getTime() + EXPIRY_REMINDER_LEAD_MS),
+    );
+    // 窄读返回值里没有噪声单：候选内的只有 due 单与 start 已过的 open 单
+    const candidates: Job[] = await startingBySpy.mock.results[0]!.value;
+    expect(candidates.map((candidate) => candidate.id)).toEqual([
+      job.id,
+      pastOpen.id,
+    ]);
+
+    // 提醒结果与没有噪声单时逐项相同：恰好一条短信给 r1、记下送达时间
+    expect(ctx.sms.sent).toHaveLength(1);
+    expect(ctx.sms.sent[0].phone).toBe(
+      (await ctx.repo.getUser("r1"))?.phone,
+    );
+    expect(
+      (await ctx.marketplace.getJob(job.id))?.expiryReminderSentAt,
+    ).toEqual(ctx.clock.now());
+    // 噪声单没被提醒：start 已过的 open 单也不发（其余 status 原样）
+    for (const noise of [grabbed, cancelled, expiredNoise, futureOpen, pastOpen]) {
+      expect(
+        (await ctx.marketplace.getJob(noise.id))?.expiryReminderSentAt,
+      ).toBeUndefined();
+    }
   });
 });
 
