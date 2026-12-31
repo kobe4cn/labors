@@ -192,6 +192,8 @@ function truncateCredentialRejectReason(reason: string): string {
  * 叹号 / 问号，连续多个都算）时 reasonEnd 为空串，否则补模板语言的
  * 句号（zh-CN「。」/ en「.」）。既不把理由自带的 "." 换成「。」，也
  * 不出现「。。」「..」（#3314 的效果保持）；理由中间的标点不动。
+ * 模板里先替换 {reasonEnd} 再替换 {reason}：理由是 Operator 填的
+ * 自由文本，原文里出现字面的「{reasonEnd}」也不会被改写。
  */
 function reasonWithEnd(
   reason: string,
@@ -376,10 +378,10 @@ function textFor(
               lang,
               "notifications.event.credentialReviewedRejectedWithReason",
             )
-              .split("{reason}")
-              .join(inserted.reason)
               .split("{reasonEnd}")
-              .join(inserted.reasonEnd),
+              .join(inserted.reasonEnd)
+              .split("{reason}")
+              .join(inserted.reason),
             ...(translated ? { original: reason } : {}),
           };
         }
@@ -408,10 +410,10 @@ function textFor(
               lang,
               "notifications.event.workerBannedIndefiniteWithReason",
             )
-              .split("{reason}")
-              .join(inserted.reason)
               .split("{reasonEnd}")
-              .join(inserted.reasonEnd),
+              .join(inserted.reasonEnd)
+              .split("{reason}")
+              .join(inserted.reason),
             ...(translated ? { original: ban.reason } : {}),
           };
         }
@@ -426,10 +428,10 @@ function textFor(
                 lang,
               ),
             )
-            .split("{reason}")
-            .join(inserted.reason)
             .split("{reasonEnd}")
-            .join(inserted.reasonEnd),
+            .join(inserted.reasonEnd)
+            .split("{reason}")
+            .join(inserted.reason),
           ...(translated ? { original: ban.reason } : {}),
         };
       }
