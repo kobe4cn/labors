@@ -127,7 +127,8 @@ export interface OpenPhaseRepository {
    * 把「边界推完了」写进对应列（#3151）：openPhasePushRule 一批推完后
    * 调，boundaries 里给出要标记的边界值。只有库里的边界值等于传入值时
    * 才写对应列、写 pushedAt——加价重开（saveJobOpenPhase 覆盖出新边界）
-   * 与并发标记赛跑时，不把新边界误标成已推。没给或对不上的列不动；
+   * 与并发标记赛跑时，不把新边界误标成已推。按毫秒比较边界值，库里多
+   * 出的微秒忽略（#3690）。没给或对不上的列不动；
    * Job 没有阶段记录时整条 no-op。
    */
   markJobOpenPhasePushed(
