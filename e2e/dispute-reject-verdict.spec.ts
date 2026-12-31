@@ -18,6 +18,7 @@
 // 是另一位财务驳回的那条：A 的旧页面驳回不落任何痕迹。
 import { expect, test } from "@playwright/test";
 
+import { cardOf } from "./support/detail-rows";
 import { disputes, pool, repo } from "./support/db";
 import {
   grabAndCheckIn,
@@ -82,9 +83,16 @@ test("证据页 finance 驳回待确认裁决：回到未裁决、资金类表�
   for (const account of Object.values(ACCOUNTS)) {
     await repo.createUser(account);
   }
+  // 驳回记录卡片（#3670）：提交裁决的 Operator 与驳回的两位财务都设
+  // 显示名，卡片的驳回人 / 提交人列按显示名断言。
+  await repo.updateUserDisplayName(ACCOUNTS.operator.id, "Ops General 2397");
   await repo.updateUserDisplayName(
     ACCOUNTS.financeOperator.id,
     "Ops Finance 2397",
+  );
+  await repo.updateUserDisplayName(
+    ACCOUNTS.otherFinanceOperator.id,
+    "Ops Finance 2397B",
   );
   const job = await publishE2eJob(ACCOUNTS.requester.id, JOB_TITLE);
   const assignment = await grabAndCheckIn(ACCOUNTS.worker.id, job.id);
@@ -141,6 +149,20 @@ test("证据页 finance 驳回待确认裁决：回到未裁决、资金类表�
   ).toHaveCount(0);
   // 驳回不动钱：账本与驳回前完全一致（验收标准 1 的账本不变）。
   expect(await repo.listLedgerEntries()).toEqual(ledgerBeforeReject);
+
+  // 驳回记录卡片（#3670，票面 e2e）：驳回后回到证据页，卡片恰好一张，
+  // 表格恰好一行——驳回人是那位财务的显示名，被驳回的裁决是刚才那次
+  // payWorker 提交，提交人是提交裁决 Operator 的显示名。定位限定在卡片
+  // 内（Card 只是 div 没有 region 角色，用 cardOf 取 h2 的父元素）。
+  const rejectionCard = cardOf(page, "Verdict rejections");
+  await expect(rejectionCard).toHaveCount(1);
+  const rejectionRows = rejectionCard.locator("tbody tr");
+  await expect(rejectionRows).toHaveCount(1);
+  // 列序：驳回人、驳回时间、被驳回的裁决、提交人、提交时间。
+  const firstRejectionCells = rejectionRows.first().locator("td");
+  await expect(firstRejectionCells.nth(0)).toHaveText("Ops Finance 2397");
+  await expect(firstRejectionCells.nth(2)).toHaveText("Pay worker in full");
+  await expect(firstRejectionCells.nth(3)).toHaveText("Ops General 2397");
   await fullPageScreenshot(page, `${SHOTS}/01-rejected-back-to-unruled.png`);
 
   // general Operator 重新提交（夹具直调）：refundRequester 只退发单方、
@@ -160,6 +182,9 @@ test("证据页 finance 驳回待确认裁决：回到未裁决、资金类表�
   await expect(
     rulingCard.locator("dd").filter({ hasText: "Refund requester in full" }),
   ).toHaveCount(1);
+  // 重新提交不改写驳回留痕（#3670）：卡片仍只有第一次驳回的那一行。
+  await expect(rejectionRows).toHaveCount(1);
+  await expect(firstRejectionCells.nth(2)).toHaveText("Pay worker in full");
 
   // #2407（票面 Browser check 2）：旧页面打开期间，另一位财务驳回、
   // general 重新提交（仍是 refundRequester，见文件头），旧页面带的是上一次
@@ -212,6 +237,24 @@ test("证据页 finance 驳回待确认裁决：回到未裁决、资金类表�
     rulingCard.locator("dd").filter({ hasText: "Refund requester in full" }),
   ).toHaveCount(1);
   await expect(rulingCard.getByRole("alert")).toHaveCount(0);
+
+  // 两次驳回各一行（#3670，票面 e2e）：顺序先旧后新，第二行的驳回人是
+  // 另一位财务的显示名、被驳回的裁决是第一次重新提交的
+  // refundRequester；页面上那次过期驳回得 409，库里也不落痕（上面已逐
+  // 字段核对），卡片行数不增加。
+  await expect(rejectionRows).toHaveCount(2);
+  await expect(rejectionRows.first().locator("td").nth(0)).toHaveText(
+    "Ops Finance 2397",
+  );
+  await expect(rejectionRows.first().locator("td").nth(2)).toHaveText(
+    "Pay worker in full",
+  );
+  await expect(rejectionRows.nth(1).locator("td").nth(0)).toHaveText(
+    "Ops Finance 2397B",
+  );
+  await expect(rejectionRows.nth(1).locator("td").nth(2)).toHaveText(
+    "Refund requester in full",
+  );
 
   // #2412：手工构造的驳回请求不带 submittedAt（页面正常走不到）→ 400，
   // 卡片里显示确认、驳回通用的提示（不再只说「这次确认」）；裁决仍待
