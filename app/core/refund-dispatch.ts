@@ -54,7 +54,8 @@ import { refundedByIntent as computeRefundedByIntent } from "./refund-ledger";
  * 首次付款加几笔 Top-up，一条待退分录按「最新 Top-up → 较早 Top-up →
  * 首次付款」的顺序拆到各笔 PaymentIntent 上（来源顺序由
  * getJobFundingSources 排好），每笔最多退到它剩下的金额（含本轮已退）。
- * 拆分的幂等键是「分录 id:PaymentIntent id」，网关侧 metadata 仍带分录
+ * 拆分的幂等键是「分录 id:PaymentIntent id」（作废后重派按已作废次数
+ * 追加 :v<n> 后缀，REF-039；原路径同理），网关侧 metadata 仍带分录
  * id；成功后只写 gateway_refund_parts、不写 gateway_refunds（同一笔钱
  * 只记一次）。以前「加价 / Variation 的补扣走网关扣款，钱不在
  * PaymentIntent 上」的封顶缺口已由 #1992 按资金来源处理：首次付款与每笔
@@ -166,15 +167,26 @@ export function refundDispatchRule(deps: {
       string,
       { total: Cents; intents: Set<string> }
     >();
-    // 本轮分录已作废的退款号（#2375），一轮一次批量查（#1101）。作废并
-    // 重新派发后重新退款沿用原来的幂等键，Stripe 的键还没清理时网关原样
-    // 返回那笔已失败的旧退款号：没有新退款发出、钱没退，不能当成功落记
-    // 录（落了就又是一条未作废的失败退款）。识别到就打告警、这条分录留
-    // 在待派发，等键过期后下一轮真正重发
+    // 本轮分录已作废的退款号（#2375），一轮一次批量查（#1101）。重派
+    // 的幂等键已带作废次数后缀（见下），网关不会再按原键重放旧退款号，
+    // 这份集合只兜住网关侧异常回放旧号的情形：没有新退款发出、钱没退，
+    // 不能当成功落记录（落了就又是一条未作废的失败退款）。识别到就打
+    // 告警、这条分录留在待派发，下一轮重试
     const voidedReferencesByEntry =
       await deps.repo.listGatewayRefundVoidedReferences(
         due.map((entry) => entry.id),
       );
+    // 已作废次数按路径 / 来源分开数（REF-039，#3697 sandcastle:decided），
+    // 一轮一次批量查（#1101）：重派时幂等键在原键后追加 :v<n>（n 是这
+    // 笔退款已作废的次数），Stripe 当成新请求真正重退，不再撞
+    // idempotency_error。每个键只在它自己那笔退款被作废时才变化，与头
+    // 注释「重试之间键必须稳定」一致；换路径仍换键，后缀只追加在路径键
+    // 之后
+    const voidCountsByEntry = await deps.repo.countGatewayRefundVoids(
+      due.map((entry) => entry.id),
+    );
+    const withVoidSuffix = (base: string, n: number): string =>
+      n > 0 ? `${base}:v${n}` : base;
     // 网关返回的退款号是这条分录已作废的那笔时返回 true 并告警。告警只带
     // 三个 id，金额、退款号都不写；不累加本轮已退、不标 uncertain（重放
     // 不动钱，同一 PaymentIntent 后面的分录照常派发）、不算推进
@@ -597,7 +609,12 @@ export function refundDispatchRule(deps: {
             await deps.payments.refund({
               paymentIntentId: source.paymentIntentId,
               amount: toRefund,
-              idempotencyKey: `${entry.id}:${source.paymentIntentId}`,
+              idempotencyKey: withVoidSuffix(
+                `${entry.id}:${source.paymentIntentId}`,
+                voidCountsByEntry.get(entry.id)?.parts.get(
+                  source.paymentIntentId,
+                ) ?? 0,
+              ),
               // 分录 id 写进网关退款的 metadata，对账用（#1474）
               ledgerEntryId: entry.id,
             }));
@@ -854,7 +871,10 @@ export function refundDispatchRule(deps: {
             await deps.payments.refund({
               paymentIntentId,
               amount: toRefund,
-              idempotencyKey: entry.id,
+              idempotencyKey: withVoidSuffix(
+                entry.id,
+                voidCountsByEntry.get(entry.id)?.refunds ?? 0,
+              ),
               // 分录 id 写进网关退款的 metadata，对账用（#1474）：幂等键只存
               // 24 小时，过期后的重放会真的再退一次，靠它查出重复退款
               ledgerEntryId: entry.id,

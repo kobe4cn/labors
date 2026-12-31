@@ -50,6 +50,18 @@ export interface GatewayRefundVoidInput {
 }
 
 /**
+ * 一条分录的作废次数（REF-039：重派时幂等键追加 `:v<n>` 后缀，n 是
+ * 这笔退款已作废的次数）。按路径 / 来源分开数（#3697 sandcastle:decided）：
+ * 每个幂等键只在它自己那笔退款被作废时才变化，重试之间保持稳定。
+ */
+export type GatewayRefundVoidCounts = {
+  /** 原路径退款的作废次数（作废号不属于该分录任何一条 gateway_refund_parts）。 */
+  refunds: number;
+  /** 拆分路径按 PaymentIntent 分开计的作废次数，键是 paymentIntentId。 */
+  parts: Map<string, number>;
+};
+
+/**
  * 退款分录超出 PaymentIntent 可退余额、没退出去的差额
  * （gateway_refund_shortfalls，#1036）：终止状态，等人工处理，不重试。
  * 没有网关 reference——这部分根本没调网关。
@@ -560,6 +572,18 @@ export interface LedgerRepository {
   listGatewayRefundVoidedReferences(
     ledgerEntryIds: readonly string[],
   ): Promise<Map<string, Set<string>>>;
+  /**
+   * 按分录 id 批量统计 gateway_refund_voids 的作废次数（REF-039）：派发
+   * 规则重派已作废的退款时，幂等键按它加 `:v<n>` 后缀。口径：数
+   * gateway_refund_voids 行，同一退款号作废两次算 2；退款号属于该分录
+   * 某条 gateway_refund_parts 的（作废行也算）归到该 part 的
+   * PaymentIntent，否则归原路径 refunds。每轮派发对全部待派发分录只
+   * 批量查一次（#1101）。空列表（或整理后没有合法 id）不查库、返回空
+   * Map；没作废过的分录与不存在的分录 id 都不在返回里。顺序不作约定。
+   */
+  countGatewayRefundVoids(
+    ledgerEntryIds: readonly string[],
+  ): Promise<Map<string, GatewayRefundVoidCounts>>;
   /**
    * 落一条 Stripe 退款事件（gateway_refund_events，#1996）：同一 refundId
    * 首次写入插入，返回 { previousStatus: undefined }；再写只更新 status

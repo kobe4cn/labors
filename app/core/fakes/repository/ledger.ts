@@ -18,6 +18,7 @@ import type {
   GatewayRefundRecord,
   GatewayRefundShortfallRecord,
   GatewayRefundStatus,
+  GatewayRefundVoidCounts,
   GatewayRefundVoidInput,
   GuaranteeOfflineTransfer,
   LedgerRepository,
@@ -543,6 +544,46 @@ export class InMemoryLedgerStore
       } else {
         result.set(row.ledgerEntryId, new Set([row.refundId]));
       }
+    }
+    return result;
+  }
+
+  async countGatewayRefundVoids(
+    ledgerEntryIds: readonly string[],
+  ): Promise<Map<string, GatewayRefundVoidCounts>> {
+    // 与 PG 同语义：非法形状的 id 按查无处理，整理后为空直接返回空结果
+    const ids = new Set(ledgerEntryIds.filter(isPlausibleId));
+    const result = new Map<string, GatewayRefundVoidCounts>();
+    if (ids.size === 0) {
+      return result;
+    }
+    for (const row of this.gatewayRefundVoids) {
+      if (!ids.has(row.ledgerEntryId)) {
+        continue;
+      }
+      // 退款号属于这条分录某条 part 的归到该 part 的 PaymentIntent（按
+      // 路径 / 来源分开数，#3697 sandcastle:decided）：作废的 part 已被
+      // voidGatewayRefund 移出 gatewayRefundParts、推进 voidedGateway
+      // RefundParts，从这里按（分录, 退款号）找回它；找不到的归原路径。
+      // PG 的作废 part 行留在表上（voided_at 非空）同样能被找回
+      const part = this.voidedGatewayRefundParts.find(
+        (candidate) =>
+          candidate.ledgerEntryId === row.ledgerEntryId &&
+          candidate.reference === row.refundId,
+      );
+      const counts = result.get(row.ledgerEntryId) ?? {
+        refunds: 0,
+        parts: new Map<string, number>(),
+      };
+      if (part) {
+        counts.parts.set(
+          part.paymentIntentId,
+          (counts.parts.get(part.paymentIntentId) ?? 0) + 1,
+        );
+      } else {
+        counts.refunds += 1;
+      }
+      result.set(row.ledgerEntryId, counts);
     }
     return result;
   }

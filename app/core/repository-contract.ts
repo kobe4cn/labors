@@ -13345,6 +13345,186 @@ export function repositoryContract(
           ]),
         ).toEqual(new Map([[entry.id, new Set(["re_vref_dirty"])]]));
       });
+
+      // REF-039（#3697）：作废次数按路径 / 来源分开数，重派时幂等键带
+      // `:v<n>` 后缀。数 gateway_refund_voids 行，同一退款号作废两次算
+      // 2；作废号属于该分录某条 gateway_refund_parts 的归到该 part 的
+      // PaymentIntent，否则归原路径 refunds。
+      describe("按分录批量统计作废次数（countGatewayRefundVoids）", () => {
+        it("原路径与拆分 part 分开归组：原路径的作废计入 refunds，拆分 part 的按 PaymentIntent 计入 parts", async () => {
+          // 原路径（gateway_refunds）
+          const entryA = await refundEntry("job-vcount-a");
+          await repo.recordGatewayRefund(
+            refundRow(
+              entryA,
+              "job-vcount-a",
+              "pi_vcount_a",
+              "re_vcount_a",
+              OLD_RECORDED_AT,
+            ),
+          );
+          expect(
+            await repo.voidGatewayRefund(voidInput(entryA.id, "re_vcount_a")),
+          ).toBe(true);
+          // 拆分路径（gateway_refund_parts）
+          const entryB = await refundEntry("job-vcount-b", 5_000);
+          await repo.recordGatewayRefundPart(
+            refundRow(
+              entryB,
+              "job-vcount-b",
+              "pi_vcount_b",
+              "re_vcount_b",
+              OLD_RECORDED_AT,
+              5_000,
+            ),
+          );
+          expect(
+            await repo.voidGatewayRefund(voidInput(entryB.id, "re_vcount_b")),
+          ).toBe(true);
+
+          expect(
+            await repo.countGatewayRefundVoids([entryA.id, entryB.id]),
+          ).toEqual(
+            new Map([
+              [entryA.id, { refunds: 1, parts: new Map() }],
+              [entryB.id, { refunds: 0, parts: new Map([["pi_vcount_b", 1]]) }],
+            ]),
+          );
+        });
+
+        it("同一分录两个来源分开计：来源 X 作废 2 次、来源 Y 作废 1 次，各自的 n 互不影响", async () => {
+          const entry = await refundEntry("job-vcount-xy", 8_000);
+          await repo.recordGatewayRefundPart(
+            refundRow(
+              entry,
+              "job-vcount-xy",
+              "pi_vcount_x",
+              "re_vcount_x1",
+              OLD_RECORDED_AT,
+              4_000,
+            ),
+          );
+          await repo.recordGatewayRefundPart(
+            refundRow(
+              entry,
+              "job-vcount-xy",
+              "pi_vcount_y",
+              "re_vcount_y1",
+              OLD_RECORDED_AT,
+              4_000,
+            ),
+          );
+          expect(
+            await repo.voidGatewayRefund(voidInput(entry.id, "re_vcount_x1")),
+          ).toBe(true);
+          // X 重派后再作废一次；Y 只作废一次
+          await repo.recordGatewayRefundPart(
+            refundRow(
+              entry,
+              "job-vcount-xy",
+              "pi_vcount_x",
+              "re_vcount_x2",
+              VOID_AT,
+              4_000,
+            ),
+          );
+          expect(
+            await repo.voidGatewayRefund(voidInput(entry.id, "re_vcount_x2")),
+          ).toBe(true);
+          expect(
+            await repo.voidGatewayRefund(voidInput(entry.id, "re_vcount_y1")),
+          ).toBe(true);
+
+          expect(await repo.countGatewayRefundVoids([entry.id])).toEqual(
+            new Map([
+              [
+                entry.id,
+                {
+                  refunds: 0,
+                  parts: new Map([
+                    ["pi_vcount_x", 2],
+                    ["pi_vcount_y", 1],
+                  ]),
+                },
+              ],
+            ]),
+          );
+        });
+
+        it("同一退款号被作废两次算 2 次（重放旧号落了记录又被作废）", async () => {
+          const entry = await refundEntry("job-vcount-replay");
+          const row = refundRow(
+            entry,
+            "job-vcount-replay",
+            "pi_vcount_replay",
+            "re_vcount_replay",
+            OLD_RECORDED_AT,
+          );
+          await repo.recordGatewayRefund(row);
+          expect(
+            await repo.voidGatewayRefund(
+              voidInput(entry.id, "re_vcount_replay"),
+            ),
+          ).toBe(true);
+          // 幂等键未过期，网关重放旧号又被落成一行、再次作废
+          await repo.recordGatewayRefund({ ...row, createdAt: VOID_AT });
+          expect(
+            await repo.voidGatewayRefund(
+              voidInput(entry.id, "re_vcount_replay"),
+            ),
+          ).toBe(true);
+
+          expect(await repo.countGatewayRefundVoids([entry.id])).toEqual(
+            new Map([[entry.id, { refunds: 2, parts: new Map() }]]),
+          );
+        });
+
+        it("空列表返回空 Map；未作废的分录与不存在的 id 不在结果里", async () => {
+          expect(await repo.countGatewayRefundVoids([])).toEqual(new Map());
+
+          const liveEntry = await refundEntry("job-vcount-live");
+          await repo.recordGatewayRefund(
+            refundRow(
+              liveEntry,
+              "job-vcount-live",
+              "pi_vcount_live",
+              "re_vcount_live",
+              OLD_RECORDED_AT,
+            ),
+          );
+          expect(
+            await repo.countGatewayRefundVoids([
+              "job-vcount-missing",
+              liveEntry.id,
+            ]),
+          ).toEqual(new Map());
+        });
+
+        it("非法形状 id（控制字符、斜杠、非 ASCII 近形字符）按查无处理，不抛错、不影响合法 id 的结果", async () => {
+          const entry = await refundEntry("job-vcount-dirty");
+          await repo.recordGatewayRefund(
+            refundRow(
+              entry,
+              "job-vcount-dirty",
+              "pi_vcount_dirty",
+              "re_vcount_dirty",
+              OLD_RECORDED_AT,
+            ),
+          );
+          expect(
+            await repo.voidGatewayRefund(voidInput(entry.id, "re_vcount_dirty")),
+          ).toBe(true);
+
+          expect(
+            await repo.countGatewayRefundVoids([
+              "entry\u00001",
+              "entry/1",
+              "entry／1",
+              entry.id,
+            ]),
+          ).toEqual(new Map([[entry.id, { refunds: 1, parts: new Map() }]]));
+        });
+      });
     });
 
     // #1014：退款派发每轮的输入改为按条件查（listPendingRefundEntries），

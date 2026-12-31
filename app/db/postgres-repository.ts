@@ -56,6 +56,7 @@ import type {
   GatewayRefundRecord,
   GatewayRefundShortfallRecord,
   GatewayRefundStatus,
+  GatewayRefundVoidCounts,
   GatewayRefundVoidInput,
   GuaranteeOfflineTransfer,
   Job,
@@ -4877,6 +4878,54 @@ export class PostgresRepository implements Repository {
       } else {
         result.set(row.ledgerEntryId, new Set([row.refundId]));
       }
+    }
+    return result;
+  }
+
+  async countGatewayRefundVoids(
+    ledgerEntryIds: readonly string[],
+  ): Promise<Map<string, GatewayRefundVoidCounts>> {
+    // 非法 id 的整理见 plausibleIds（同 listGatewayRefundVoidedReferences）
+    const plausible = plausibleIds(ledgerEntryIds);
+    const result = new Map<string, GatewayRefundVoidCounts>();
+    if (plausible.length === 0) {
+      return result;
+    }
+    // 一条 SQL（#1101）：按（分录, 退款号）归组数 gateway_refund_voids
+    // 行（同一退款号作废两次算 2），再在内存里把每组归到路径 / 来源：
+    // 标量子查询按（分录, 退款号）在 gateway_refund_parts 里取该 part 的
+    // payment_intent_id（作废行留在表上、同样能取到，走
+    // gateway_refund_parts_reference_idx），取不到的归原路径 refunds。
+    // 子查询 limit 1 保证每行作废只归一处——普通 join 再 count 会在同
+    // 一退款号有多条 part 时把次数翻倍（#2359 的数据异常口径，#3697）
+    const rows = await this.db
+      .select({
+        ledgerEntryId: schema.gatewayRefundVoids.ledgerEntryId,
+        paymentIntentId: sql<
+          string | null
+        >`(select p.payment_intent_id from ${schema.gatewayRefundParts} p where p.ledger_entry_id = ${schema.gatewayRefundVoids.ledgerEntryId} and p.reference = ${schema.gatewayRefundVoids.refundId} limit 1)`,
+        voids: sql<number>`count(*)`,
+      })
+      .from(schema.gatewayRefundVoids)
+      .where(inArray(schema.gatewayRefundVoids.ledgerEntryId, plausible))
+      .groupBy(
+        schema.gatewayRefundVoids.ledgerEntryId,
+        schema.gatewayRefundVoids.refundId,
+      );
+    for (const row of rows) {
+      const counts = result.get(row.ledgerEntryId) ?? {
+        refunds: 0,
+        parts: new Map<string, number>(),
+      };
+      if (row.paymentIntentId !== null) {
+        counts.parts.set(
+          row.paymentIntentId,
+          (counts.parts.get(row.paymentIntentId) ?? 0) + Number(row.voids),
+        );
+      } else {
+        counts.refunds += Number(row.voids);
+      }
+      result.set(row.ledgerEntryId, counts);
     }
     return result;
   }
