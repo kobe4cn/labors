@@ -113,9 +113,12 @@ export async function langForFrameworkError(
       // 405 的 data 是内部 Error 转成的字符串，错误页只读 lang，直接覆盖。
       error.data = { lang };
     } else {
-      // 403 的 data 是 data(null, { status: 403 }) 的 null；展开保留，
-      // 路由将来在 data 里带别的字段时不会被抹掉。
-      error.data = { ...(error.data as object | null), lang };
+      // 403 的 data 是 data(null, { status: 403 }) 的 null；是对象时展开
+      // 保留，路由将来在 data 里带别的字段时不会被抹掉。字符串等非对象
+      // （thrown Response 的正文）不展开，免得拆成按下标的字符字段。
+      const base =
+        typeof error.data === "object" && error.data !== null ? error.data : {};
+      error.data = { ...base, lang };
       error.statusText = "Forbidden";
     }
   }
