@@ -7,8 +7,8 @@
 // Google 原样保留 span 内文，只翻其余部分；返回后 unprotect 去掉 span、
 // 反转义，缓存与页面拿到的仍是纯文本。固定译法按 GLOSSARY.md /
 // app/i18n/terms.ts 的口径（Grab 中文界面叫「抢单」），其余词 GLOSSARY
-// 没有，按 #3303、#3666 议题定死。金额只在 en 方向保护：平台只有 NZ$
-//（ADR 0004 价格透明），不做人民币口径。
+// 没有，按 #3303、#3666、#3676 议题定死。金额只在 en 方向保护：平台只有
+// NZ$（ADR 0004 价格透明），不做人民币口径。
 
 /** 同一术语的一组写法与固定译法。 */
 export interface GlossaryGroup {
@@ -34,6 +34,24 @@ export const GLOSSARY: Readonly<
     { terms: ["ban", "bans", "banned"], fixed: "封禁" },
     { terms: ["mow", "mowing"], fixed: "割草" },
     { terms: ["trim", "trimming"], fixed: "修剪" },
+    // #3676：Credential 名称按 credential_types.names 的中文名（#492）固定，
+    // 机翻会把 gasfitter licence 翻成「燃气工 licence」这类残留。带 licensed
+    // 写法（Credential 英文名是 "Licensed Gasfitter" 等），不剩 licensed
+    // 单独翻成「持牌」再拼出「持牌持牌燃气工」。长词优先由 compileTerms
+    // 保证：licensed gasfitter / gasfitter licence 整体命中，不被 gasfitter 拆开。
+    {
+      terms: [
+        "licensed gasfitter",
+        "gasfitter licence",
+        "gasfitter",
+        "gas fitter",
+      ],
+      fixed: "持牌燃气工",
+    },
+    { terms: ["licensed plumber", "plumber"], fixed: "持牌水管工" },
+    { terms: ["licensed electrician", "electrician"], fixed: "持牌电工" },
+    // 专有名词，中文界面也保留原文（与 credential_types.names 一致）。
+    { terms: ["police vetting"], fixed: "Police Vetting" },
   ],
   en: [
     { terms: ["绿色垃圾", "园林垃圾"], fixed: "green waste" },

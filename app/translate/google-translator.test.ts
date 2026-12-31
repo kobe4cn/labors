@@ -93,6 +93,66 @@ describe("GoogleTranslator", () => {
     expect(translated).not.toContain("&");
   });
 
+  // #3676：送翻带 source（原文语言）——命中术语按 html 送翻时 span 里是
+  // 中文固定译法，不带 source 的话 Google 会把整段判成中文、英文部分原样
+  // 返回；带上 source 后整句仍翻成目标语言。
+  it("传 fromLang 时请求体带 source=en、format=html，返回完整中文", async () => {
+    const fetchMock = vi.fn(
+      async (_url: string, _init: RequestInit): Promise<Response> =>
+        // 桩回一段带 span 的完整中文译文（Google 原样保留 span、翻其余部分）。
+        okResponse(
+          '<span translate="no">修剪</span>树篱并<span translate="no">割草</span>后院草坪',
+        ),
+    );
+    vi.stubGlobal("fetch", fetchMock);
+    const translator = new GoogleTranslator({ apiKey: API_KEY });
+
+    const translated = await translator.translate(
+      "Trim the hedge and mow the back lawn",
+      "zh-CN",
+      "en",
+    );
+
+    expect(translated).toBe("修剪树篱并割草后院草坪");
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    const [, init] = fetchMock.mock.calls[0] as [string, RequestInit];
+    const body = JSON.parse(String(init.body)) as {
+      q: string;
+      target: string;
+      source?: string;
+      format: string;
+    };
+    expect(body.source).toBe("en");
+    expect(body.target).toBe("zh-CN");
+    expect(body.format).toBe("html");
+  });
+
+  it("传 fromLang、原文没命中术语时按 text 格式送翻，source 仍带上", async () => {
+    const fetchMock = vi.fn(
+      async (_url: string, _init: RequestInit): Promise<Response> =>
+        okResponse("搬一台冰箱下楼"),
+    );
+    vi.stubGlobal("fetch", fetchMock);
+    const translator = new GoogleTranslator({ apiKey: API_KEY });
+
+    const translated = await translator.translate(
+      "Move a fridge downstairs",
+      "zh-CN",
+      "en",
+    );
+
+    expect(translated).toBe("搬一台冰箱下楼");
+    const [, init] = fetchMock.mock.calls[0] as [string, RequestInit];
+    expect(init.body).toBe(
+      JSON.stringify({
+        q: "Move a fridge downstairs",
+        target: "zh-CN",
+        format: "text",
+        source: "en",
+      }),
+    );
+  });
+
   it("原文含金额与术语（zh→en，VAR-005）：五十元保护成 NZ$50、割草带固定译法 mow", async () => {
     const fetchMock = vi.fn(
       async (_url: string, _init: RequestInit): Promise<Response> =>

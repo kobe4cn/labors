@@ -58,13 +58,27 @@ export class GoogleTranslator implements Translator {
     this.url = new URL(TRANSLATE_PATH, options.apiBase ?? DEFAULT_API_BASE).href;
   }
 
-  async translate(text: string, toLang: string): Promise<string> {
+  async translate(
+    text: string,
+    toLang: string,
+    fromLang?: string,
+  ): Promise<string> {
     // 领域术语 / 金额先包成 translate="no" 的 span（#3303）：命中时按
     // html 格式送翻，Google 原样保留 span 内文、只翻其余部分；返回后
     // 去掉 span、反转义再返回——缓存与页面拿到的仍是纯文本。没命中时
     // 请求体与原来一致（q 是原文、format 是 text）。
     const { html, protectedCount } = protectTerms(text, toLang);
     const asHtml = protectedCount > 0;
+    // fromLang 有值时带上 source（#3676）：span 里是中文固定译法，Google
+    // 自动检测会把整段判成中文、英文部分原样返回；zh-CN 直接传，Google 认。
+    const requestBody: Record<string, string> = {
+      q: asHtml ? html : text,
+      target: toLang,
+      format: asHtml ? "html" : "text",
+    };
+    if (fromLang !== undefined && fromLang !== "") {
+      requestBody.source = fromLang;
+    }
     let response: Response;
     try {
       response = await fetch(this.url, {
@@ -73,11 +87,7 @@ export class GoogleTranslator implements Translator {
           "X-goog-api-key": this.#apiKey,
           "content-type": "application/json",
         },
-        body: JSON.stringify({
-          q: asHtml ? html : text,
-          target: toLang,
-          format: asHtml ? "html" : "text",
-        }),
+        body: JSON.stringify(requestBody),
         signal: AbortSignal.timeout(this.timeoutMs),
       });
     } catch {
