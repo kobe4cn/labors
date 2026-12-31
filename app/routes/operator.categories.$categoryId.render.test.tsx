@@ -5,7 +5,9 @@ import { renderToStaticMarkup } from "react-dom/server";
 import { createRoutesStub } from "react-router";
 import { describe, expect, it } from "vitest";
 
-import OperatorCategoryEditPage from "./operator.categories.$categoryId";
+import OperatorCategoryEditPage, {
+  feeChangeValueText,
+} from "./operator.categories.$categoryId";
 import { MAX_NO_SHOW_GRACE_MINUTES } from "../core/no-show";
 import { t } from "../i18n";
 import type { Lang } from "../i18n";
@@ -448,6 +450,22 @@ describe("/operator/categories/:categoryId 渲染：支付手续费区块（#304
     );
   }
 
+  /** 支付手续费单选的可访问名称（包住它的 label 文字，去标签与注释）。 */
+  function paymentRadioLabel(html: string, value: string): string {
+    const labels = [...html.matchAll(/<label[^>]*>([\s\S]*?)<\/label>/g)]
+      .map((match) => match[0]!)
+      .filter(
+        (label) =>
+          label.includes(`name="paymentFeeMode"`) &&
+          label.includes(`value="${value}"`),
+      );
+    expect(labels, `paymentFeeMode value=${value} 的单选 label`).toHaveLength(1);
+    return labels[0]!
+      .replaceAll("<!-- -->", "")
+      .replace(/<[^>]+>/g, "")
+      .trim();
+  }
+
   // 验收标准的展示面（普通运营）：三种模式各显示实际生效值，没有
   // 单选和输入框。fixture 生效值 {270, 30} → 「2.7% + NZ$0.30」。
   // zh 的「跟随全局：」与 Service Fee 区块只读文案同形，按费率定位本
@@ -539,11 +557,13 @@ describe("/operator/categories/:categoryId 渲染：支付手续费区块（#304
   });
 
   // 验收标准的展示面（财务）：三态单选。跟随全局——global 选中、无输入
-  // 框、提示当前全局值。
+  // 框、提示当前全局值。三个单选按可访问名称断言（#3724）：off 的叫法
+  // 与只读项一致（「Not charged (covered by the platform)」，不再是
+  // 「Don't charge …」）。
   it.each([
-    { lang: "en" as Lang, globalLabel: "Follow global rate", customLabel: "Custom", offLabel: "Don't charge (covered by the platform)", hint: "Current global rate:" },
+    { lang: "en" as Lang, globalLabel: "Follow global rate", customLabel: "Custom", offLabel: "Not charged (covered by the platform)", hint: "Current global rate:" },
     { lang: "zh-CN" as Lang, globalLabel: "跟随全局", customLabel: "自定义", offLabel: "不收（平台承担）", hint: "当前全局费率：" },
-  ])("$lang：财务 + 跟随全局——三态单选 global 选中，提示当前全局支付手续费", ({ lang, hint }) => {
+  ])("$lang：财务 + 跟随全局——三态单选 global 选中，提示当前全局支付手续费", ({ lang, hint, globalLabel, customLabel, offLabel }) => {
     const html = renderEditPage(undefined, lang, { isFinance: true });
 
     const radios = inputsByName(html, "paymentFeeMode");
@@ -551,6 +571,10 @@ describe("/operator/categories/:categoryId 渲染：支付手续费区块（#304
     expect(paymentRadio(html, "global")).toContain("checked");
     expect(paymentRadio(html, "custom")).not.toContain("checked");
     expect(paymentRadio(html, "off")).not.toContain("checked");
+
+    expect(paymentRadioLabel(html, "global")).toBe(globalLabel);
+    expect(paymentRadioLabel(html, "custom")).toBe(customLabel);
+    expect(paymentRadioLabel(html, "off")).toBe(offLabel);
 
     expect(inputsByName(html, "paymentFeePercent")).toHaveLength(0);
     expect(inputsByName(html, "paymentFeeFixed")).toHaveLength(0);
@@ -745,5 +769,50 @@ describe("/operator/categories/:categoryId 渲染：费率修改记录（#3054�
     // 否定断言先立目标：主标题（h1）存在且唯一，这一节的 h2 不存在。
     expect(html.match(/<h1[^>]*>Plumbing<\/h1>/g)).toHaveLength(1);
     expect(headingTexts(html)).toHaveLength(0);
+  });
+});
+
+// 修改记录的「不收」叫法按费用项区分（#3724，#3658 的决定）：服务费的
+// off 与 0/0 都是 #3426 的「不收」档，显示短叫法；支付手续费的 off 是
+// 「不收，平台承担」，显示长叫法。feeChangeValueText 从路由模块导出供
+// 这里直接单测（loader 级端到端断言在 $categoryId.test.ts）。
+describe("/operator/categories/:categoryId feeChangeValueText：off 按 field 区分长短叫法（#3724）", () => {
+  it.each([
+    { lang: "en" as Lang, short: "Not charged", long: "Not charged (covered by the platform)" },
+    { lang: "zh-CN" as Lang, short: "不收", long: "不收（平台承担）" },
+  ])(
+    "$lang：服务费 mode off 显示短叫法「$short」，支付手续费 mode off 显示长叫法「$long」",
+    ({ lang, short, long }) => {
+      // 服务费的 mode off 是防御分支：normalizeServiceFee 不会产生 off
+      //（feeFollowsGlobal 只映射 global / custom），但 category_fee_changes
+      // 只追加，历史脏行仍可能带 off，不能把它显示成长叫法。
+      expect(feeChangeValueText(lang, "service_fee", { mode: "off" })).toBe(
+        short,
+      );
+      expect(feeChangeValueText(lang, "payment_fee", { mode: "off" })).toBe(
+        long,
+      );
+    },
+  );
+
+  it.each([
+    { lang: "en" as Lang, short: "Not charged" },
+    { lang: "zh-CN" as Lang, short: "不收" },
+  ])("$lang：服务费 custom 0/0 仍显示短叫法「$short」（#3480 既有行为不回退）", ({ lang, short }) => {
+    expect(
+      feeChangeValueText(lang, "service_fee", {
+        mode: "custom",
+        bps: 0,
+        fixed: 0,
+      }),
+    ).toBe(short);
+    // 对照：支付手续费的 0/0 是真实费率，仍显示「自定义 0% + NZ$0.00」。
+    expect(
+      feeChangeValueText(lang, "payment_fee", {
+        mode: "custom",
+        bps: 0,
+        fixed: 0,
+      }),
+    ).toBe(`${t(lang, "operator.categoryEdit.feeHistory.value.customPrefix")}0% + NZ$0.00`);
   });
 });

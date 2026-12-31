@@ -13417,7 +13417,7 @@ test.describe.serial("主链路", () => {
         'input[name="paymentFeeMode"][value="custom"]',
       );
       const paymentFeeOff = finance.getByRole("radio", {
-        name: "Don't charge (covered by the platform)",
+        name: "Not charged (covered by the platform)",
       });
       await expect(paymentFeeGlobal).toBeChecked();
       await expect(
@@ -13455,6 +13455,20 @@ test.describe.serial("主链路", () => {
       await finance.goto(editUrl);
       await expect(paymentFeeOff).toBeChecked();
       await expect(followGlobal).toBeChecked();
+      // #3724：修改记录里支付手续费的 off 用长叫法，和单选项、只读项同一
+      // 文案（服务费的 off 才用短叫法「Not charged」）。
+      const feeHistory = finance
+        .getByRole("table")
+        .filter({ has: finance.getByRole("columnheader", { name: "Old → new" }) });
+      const paymentFeeOffRow = feeHistory
+        .getByRole("row")
+        .filter({ has: finance.getByRole("cell", { name: "Payment Fee", exact: true }) })
+        .filter({
+          has: finance.getByRole("cell", {
+            name: /→ Not charged \(covered by the platform\)$/,
+          }),
+        });
+      await expect(paymentFeeOffRow).toHaveCount(1);
       await expect(
         finance.getByText("Current global rate: 5% + NZ$0.00", { exact: true }),
       ).toBeVisible();
