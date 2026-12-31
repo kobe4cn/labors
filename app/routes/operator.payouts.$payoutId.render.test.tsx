@@ -26,8 +26,12 @@ vi.mock("react-router", async (importOriginal) => {
   const actual = await importOriginal<typeof import("react-router")>();
   return {
     ...actual,
-    // 组件只读 formData；没有表单在提交时是 undefined（同 idle）。
-    useNavigation: () => ({ formData: navigationState.formData }),
+    // 组件只读 formData 与 state；没有表单在提交时 formData 是
+    // undefined（同 idle）。
+    useNavigation: () => ({
+      formData: navigationState.formData,
+      state: "idle",
+    }),
   };
 });
 
@@ -332,7 +336,8 @@ describe("批次明细页：表格", () => {
         "Payout",
         "P3-1",
         "Pending transfer",
-        "Bank reference (optional)TransferredFailure reasonTransfer failed",
+        // 原因框的 help 带字数计数（POUT-022）。
+        "Bank reference (optional)TransferredFailure reasonTransfer failed0/500 characters",
       ],
       [
         "2",
@@ -508,13 +513,20 @@ describe("批次明细页：逐行登记（#1441）", () => {
         inputs: [
           { name: "intent", value: "line-failed", type: "hidden", maxLength: "" },
           { name: "lineId", value: "line-1", type: "hidden", maxLength: "" },
-          { name: "reason", value: "", type: "text", maxLength: "500" },
+          // 原因框不带原生 maxLength（POUT-022）：原生截断会把粘贴的
+          // 501 字静默剪成 500 字照常登记，超长改由受控输入 + 计数挡。
+          { name: "reason", value: "", type: "text", maxLength: "" },
         ],
         buttons: [{ type: "submit", text: "Transfer failed" }],
       },
     ]);
     // 输入框的标签跟着各自的表单。
     expect(labels(rows[0]!)).toEqual(["Bank reference (optional)", "Failure reason"]);
+    // 原因框的 help 是字数计数（trim 后的长度，上限同 core 常量）：
+    // Field 渲染成一个单独的 <p>，流水号框没有。
+    expect(
+      recordCell(rows[0]!).match(/<p\b[^>]*>0\/500 characters<\/p>/),
+    ).toHaveLength(1);
   });
 
   // #1607：1280px 下登记列放不下横排（min-w-72 会把表格撑出容器），待
@@ -766,6 +778,10 @@ describe("批次明细页：逐行登记的 zh-CN 文案", () => {
       forms(rowHtmls(html)[0]!).map((form) => form.buttons.map((button) => button.text)),
     ).toEqual([["已转账"], ["转账失败"]]);
     expect(labels(rowHtmls(html)[0]!)).toEqual(["银行流水号（选填）", "失败原因"]);
+    // 字数计数的中文文案（POUT-022）。
+    expect(
+      recordCell(rowHtmls(html)[0]!).match(/<p\b[^>]*>0\/500 字<\/p>/),
+    ).toHaveLength(1);
     expect(recordPairs(recordCell(rowHtmls(html)[1]!))).toEqual([
       ["操作人", "Operator 1"],
       ["登记时间", "8 Dec 2026, 8:00 pm"],
@@ -821,7 +837,9 @@ const BATCH_FORMS = [
     action: "/operator/payouts/payout-3",
     inputs: [
       { name: "intent", value: "batch-failed", type: "hidden", maxLength: "" },
-      { name: "reason", value: "", type: "text", maxLength: "500" },
+      // 不带原生 maxLength（POUT-022，同逐行的原因框）：超长由受控输入
+      // 加字数计数挡，见逐行登记的用例。
+      { name: "reason", value: "", type: "text", maxLength: "" },
     ],
     buttons: [{ type: "submit", text: "Mark all as transfer failed" }],
   },

@@ -37,6 +37,7 @@ import {
   type MaliciousCase,
 } from "../test/malicious-inputs";
 import type { Payout } from "../core/ports";
+import { MAX_REJECTION_REASON_LENGTH } from "../core/acceptance";
 import { formatDateTime } from "../i18n/datetime";
 import { formatNzd } from "../i18n/money";
 import { countingProxy } from "../test/counting-proxy";
@@ -1177,12 +1178,19 @@ const HOSTILE_REASON: readonly MaliciousCase<string>[] = [
   ...emptyAndLong,
 ];
 
-/** 原因被拒时的错误码：只有空白的按「没填原因」提示，其余是输入不合法。 */
+/** 原因被拒时的错误码：只有空白的按「没填原因」提示，超长的按专用字段
+ *  错误 reasonTooLong 提示（POUT-022），其余是输入不合法。口径与 action
+ *  的 isOverlongReason 一致：trim 后的长度。 */
 function reasonErrorOf(
   value: string,
   intent: RecordIntent | BatchIntent,
 ): string {
-  return value.trim() === "" ? reasonRequiredErrorOf(intent) : "invalidInput";
+  if (value.trim() === "") {
+    return reasonRequiredErrorOf(intent);
+  }
+  return value.trim().length > MAX_REJECTION_REASON_LENGTH
+    ? "reasonTooLong"
+    : "invalidInput";
 }
 
 describe.each([
@@ -1210,6 +1218,82 @@ describe.each([
       },
     });
     await expectNothingRecorded(payout.id);
+  });
+});
+
+/** 原因长度边界（POUT-022，第八轮）：超长在调命令前拒，回专用字段错误
+ *  reasonTooLong（不再回泛化 invalidInput），一行都不登记；恰好上限的字
+ *  照常登记成功。口径与前端计数一致：trim 后的长度。 */
+describe.each([
+  ["逐行登记", "line-failed"],
+  ["全批登记", "batch-failed"],
+] as const)("/operator/payouts/:payoutId %s：原因长度边界（POUT-022）", (_shape, intent) => {
+  it(`恰好 ${MAX_REJECTION_REASON_LENGTH + 1} 字：400 reasonTooLong，一行都不登记，不写账本、不写登记记录（去掉长度检查这条会变红）`, async () => {
+    const { cookie, payout, batch } = await seedTwoLineBatch();
+    const form = recordSubmit(
+      intent,
+      batch.lines[0]!.id,
+      ["reason", "a".repeat(MAX_REJECTION_REASON_LENGTH + 1)],
+    );
+
+    const call = await rejectedRecord(
+      recordArgs(payout.id, { Cookie: cookie }, { body: form }),
+    );
+
+    expect(call).toEqual({ status: 400, data: { error: "reasonTooLong" } });
+    await expectNothingRecorded(payout.id);
+  });
+
+  it(`恰好 ${MAX_REJECTION_REASON_LENGTH} 字：照常登记成功，登记记录带完整原因`, async () => {
+    const { cookie, batchPage, payout, batch } = await seedTwoLineBatch();
+    const reason = "a".repeat(MAX_REJECTION_REASON_LENGTH);
+
+    const result = await batchPage.action(
+      recordArgs(
+        payout.id,
+        { Cookie: cookie },
+        { body: recordSubmit(intent, batch.lines[0]!.id, ["reason", reason]) },
+      ),
+    );
+
+    if (isBatchIntent(intent)) {
+      expect(actionDataOf(result)).toEqual({
+        batchResult: { recorded: 2, skipped: 0 },
+      });
+      expect(await lineStatusesOf(payout.id)).toEqual(["failed", "failed"]);
+      expect(
+        (await state.repo!.listPayoutLineResults()).map((row) => row.reason),
+      ).toEqual([reason, reason]);
+    } else {
+      expect(actionDataOf(result)).toBeNull();
+      expect(await lineStatusesOf(payout.id)).toEqual(["failed", "pending"]);
+      const stored = (await state.repo!.listPayoutLineResults())[0]!;
+      expect(stored.payoutLineId).toBe(batch.lines[0]!.id);
+      expect(stored.reason).toBe(reason);
+    }
+  });
+});
+
+describe("/operator/payouts/:payoutId 逐行登记：500 字加尾随空格按 trim 后的长度放行（POUT-022）", () => {
+  it("原串 501 字、trim 后 500：照常登记成功，入库 trim 后的原因（与前端计数同口径）", async () => {
+    const { cookie, batchPage, payout, batch } = await seedTwoLineBatch();
+    // 原串 501 字、trim 后恰好 500：不能被超长检查挡下，入库 trim 后的原因。
+    const reason = `${"a".repeat(MAX_REJECTION_REASON_LENGTH)} `;
+
+    const result = await batchPage.action(
+      recordArgs(
+        payout.id,
+        { Cookie: cookie },
+        {
+          body: recordSubmit("line-failed", batch.lines[0]!.id, ["reason", reason]),
+        },
+      ),
+    );
+
+    expect(actionDataOf(result)).toBeNull();
+    expect(await lineStatusesOf(payout.id)).toEqual(["failed", "pending"]);
+    const stored = (await state.repo!.listPayoutLineResults())[0]!;
+    expect(stored.reason).toBe("a".repeat(MAX_REJECTION_REASON_LENGTH));
   });
 });
 
