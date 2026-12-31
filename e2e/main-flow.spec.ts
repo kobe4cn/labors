@@ -20696,7 +20696,7 @@ test.describe.serial("主链路", () => {
       })
       .locator("tbody tr");
     const serviceFeeOffBox = scheduleCard.getByRole("checkbox", {
-      name: "Don't charge Service Fee (covered by the platform)",
+      name: "Don't charge Service Fee",
       exact: true,
     });
     const paymentFeeOffBox = scheduleCard.getByRole("checkbox", {
@@ -20775,14 +20775,14 @@ test.describe.serial("主链路", () => {
       "2.7% + NZ$0.30",
     ]);
 
-    // 3. 立即生效 Service Fee 0 + 0：当前生效显示「不收（平台承担）」。
+    // 3. 立即生效 Service Fee 0 + 0：当前生效显示短叫法「不收」（#3723）。
     await submitFeeRates({
       immediate: true,
       serviceFeePercent: "0",
       serviceFeeFixed: "0",
     });
     await expect(currentRates.locator("dd")).toHaveText([
-      "Not charged (covered by the platform)",
+      "Not charged",
       "2.7% + NZ$0.30",
     ]);
 
@@ -20802,8 +20802,8 @@ test.describe.serial("主链路", () => {
     ).toBeVisible();
     await expect(pendingRows).toHaveCount(2);
 
-    // #3041（票面 Browser check）+ #3079：两项各一个「不收（平台承担）」
-    // 勾选框。从导航重新进入（外壳导航是普通 <a>，整页加载，清掉上面
+    // #3041（票面 Browser check）+ #3079：两项各一个「不收」勾选框（名称
+    // 各带费用名，服务费短叫法、支付手续费长叫法，#3723）。从导航重新进入（外壳导航是普通 <a>，整页加载，清掉上面
     // 400 的回填）。此刻 Service Fee 当前生效是 0/0，但库里还挂着一条
     // 待生效的撤销行（明天 10:00 恢复 5% / 2.7%）：「不收」勾选框的默认
     // 勾选以最新一条待生效排期为准（#3079 decided 口径 A），两项都不勾、

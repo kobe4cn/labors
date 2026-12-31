@@ -59,12 +59,22 @@ import { PageHeader } from "../ui/page-header";
  *  redirect ?saved=1，之后的提交不再把成功参数带过去（#1896 同款）。 */
 const PAGE_PATH = "/operator/fee-rates";
 
-/** 一条费率的展示串：比例与固定额都是 0 时是「不收（平台承担）」
- * （GLOSSARY「Payment Fee」：设为 0 时由平台承担），否则「x% + NZ$y」。 */
-function rateText(rate: ServiceFeeRate, lang: Lang): string {
-  return rate.bps === 0 && rate.fixed === 0
-    ? t(lang, "operator.feeRates.notCharged")
-    : formatServiceFeeRate(rate, lang);
+/** 一条费率的展示串：比例与固定额都是 0 时「不收」的叫法按费用分开
+ *  （#3658 拆 2）——服务费用短叫法（复用 operator.categoryEdit.feeMode.off，
+ *  #3426/#3480：服务费不收没有「平台承担」的对方），支付手续费仍用
+ *  「不收（平台承担）」（GLOSSARY「Payment Fee」：设为 0 时由平台承担）；
+ *  否则「x% + NZ$y」。 */
+function rateText(
+  rate: ServiceFeeRate,
+  lang: Lang,
+  kind: "serviceFee" | "paymentFee",
+): string {
+  if (rate.bps !== 0 || rate.fixed !== 0) {
+    return formatServiceFeeRate(rate, lang);
+  }
+  return kind === "serviceFee"
+    ? t(lang, "operator.categoryEdit.feeMode.off")
+    : t(lang, "operator.feeRates.notCharged");
 }
 
 /** 排期表的一行：日期、费率在 loader 里按界面语言格式化成串（下发的是
@@ -87,8 +97,8 @@ function viewRow(
   return {
     id: row.id,
     effectiveFrom: formatDateTime(row.effectiveFrom, lang),
-    serviceFee: rateText(row.rates.serviceFee, lang),
-    paymentFee: rateText(row.rates.paymentFee, lang),
+    serviceFee: rateText(row.rates.serviceFee, lang, "serviceFee"),
+    paymentFee: rateText(row.rates.paymentFee, lang, "paymentFee"),
     // 迁移写入的初始行没有录入人（表示「系统」），不走批量取名。没设
     // displayName 的录入人（名字回落成 id 本身）显缩短 id（#3306）。
     enteredBy:
@@ -140,8 +150,8 @@ export async function loader({ request }: Route.LoaderArgs) {
     lang,
     saved,
     current: {
-      serviceFee: rateText(current.serviceFee, lang),
-      paymentFee: rateText(current.paymentFee, lang),
+      serviceFee: rateText(current.serviceFee, lang, "serviceFee"),
+      paymentFee: rateText(current.paymentFee, lang, "paymentFee"),
     },
     // 待生效行下发 id：撤销表单把它放进隐藏字段（不整行展示裸 id）。
     pending: pending.map((row) => viewRow(row, lang, nameOf)),
@@ -618,7 +628,7 @@ export default function OperatorFeeRatesPage() {
         description={t(lang, "operator.feeRates.description")}
       />
       {/* 「当前生效」：每组费率一行标签 / 值，字号与 StatCard 的数值一致；
-          值复用排期表的费率串（含「不收（平台承担）」）。 */}
+          值复用排期表的费率串（0 费率按列分开叫法，#3723）。 */}
       <Card>
         <CardHeader>
           <CardTitle>{t(lang, "operator.feeRates.current.title")}</CardTitle>
