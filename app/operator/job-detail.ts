@@ -19,6 +19,7 @@ import type {
 } from "../core/ports";
 import type { Cents } from "../core/money";
 import { tierForWorker } from "../core/tier";
+import { disputeAwareStatus } from "./display-status";
 import {
   jobEventTimeline,
   type AssignmentLocationViews,
@@ -137,8 +138,11 @@ export interface OperatorJobDetail {
    * accepted（Job 停在 grabbed），验收落在当前 Assignment 上；当前
    * Assignment 是 accepted 时以它为准，其余状态照 Job。文案复用
    * common.status.accepted（Assignment 状态同一键）。
+   * Dispute 口径（#3654，#3641 拆 4）：当前 Assignment 是 disputed 时
+   * 不再显示 grabbed，按 dispute-badge.ts 同一口径显示 disputed /
+   * disputeResolved（结案只看记录的 resolvedAt）。
    */
-  status: JobStatus | "accepted";
+  status: JobStatus | "accepted" | "disputed" | "disputeResolved";
   placedBy: OperatorJobPlacedBy;
   worker?: OperatorJobWorker;
   /** 本 Job 带 noShowAt 的 Assignment 里判定时刻最新的一条；没有
@@ -279,6 +283,13 @@ export async function loadOperatorJobDetail(
             ? {}
             : { overturnedAt: noShowOverturnedAt }),
         };
+  // 结案只看 Dispute 记录的 resolvedAt（#22 决定 2A）；orderRework 退回
+  // 后记录仍在，必须带 status === "disputed" 条件。没有当前 Assignment
+  // 取 false；Worker 徽章（#3128）与 Status 行（#3654）共用这一判定。
+  const disputeResolved =
+    assignment !== undefined &&
+    assignment.status === "disputed" &&
+    disputeRecordById.get(assignment.id)?.resolvedAt !== undefined;
   const worker =
     assignment === undefined
       ? undefined
@@ -290,11 +301,7 @@ export async function loadOperatorJobDetail(
             : { displayName: workerUser.displayName }),
           tier: (await tierForWorker(repo, assignment.workerId, now)).tier,
           assignmentStatus: assignment.status,
-          // 结案只看 Dispute 记录的 resolvedAt（#22 决定 2A）；orderRework
-          // 退回后记录仍在，必须带 status === "disputed" 条件。
-          disputeResolved:
-            assignment.status === "disputed" &&
-            disputeRecordById.get(assignment.id)?.resolvedAt !== undefined,
+          disputeResolved,
         };
   // 事件记录（#2821）：定位核对视图在这里算（async、可能懒加载 suburb
   // 数据）；原始坐标只在本函数内流转，返回值里只有距离档（ADR 0017）。
@@ -390,7 +397,14 @@ export async function loadOperatorJobDetail(
     ...(dropoff === undefined ? {} : { dropoff }),
     timeWindow: job.timeWindow,
     price: job.price,
-    status: assignment?.status === "accepted" ? "accepted" : job.status,
+    // Status 行接 Dispute 口径（#3654）：当前 Assignment 是 disputed 时
+    // 显示 disputed / disputeResolved，不再显示 Job 停留的 grabbed；
+    // accepted 与其余状态维持原判断（原样返回 base）。
+    status: disputeAwareStatus(
+      assignment?.status === "accepted" ? "accepted" : job.status,
+      assignment?.status,
+      disputeResolved,
+    ),
     placedBy: {
       userId: placedById,
       phone: placedByUser?.phone ?? "",

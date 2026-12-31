@@ -4,14 +4,27 @@
 // Requester 403（页面与 .data 请求都挡）。筛选与行拼装的规则在
 // app/operator/job-rows.test.ts，这里只测路由接线：?status= 传进
 // parseStatusFilter、行字段逐个下发。mock 写法照
-// app/routes/operator.tiers.test.ts。
+// app/routes/operator.tiers.test.ts；Dispute 门面的 mock 写法照
+// app/routes/requester.jobs.test.ts（store 挂 hoisted state，beforeEach
+// 与 repo 同批重置——loadRoute 每次 vi.resetModules()，不挂 state 的
+// 话测试和 loader 拿到的是两个实例）。
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
 import type { Route } from "./+types/operator.jobs";
+import type { InMemoryDisputeStore } from "../core/dispute";
 import { InMemoryRepository } from "../core/fakes";
+// vi.mock 生效：测试里拿与 loader 同一份懒加载门面（先建出 store 才能造记录）
+import { getServerDisputes } from "../core/marketplace.server";
 
 const state = vi.hoisted(() => ({
   repo: undefined as InMemoryRepository | undefined,
+}));
+
+// Dispute 门面（#3654）：store 挂在 hoisted state 上供用例造 Dispute
+// 记录与断言调用次数。
+const disputesState = vi.hoisted(() => ({
+  disputes: undefined as unknown,
+  store: undefined as InMemoryDisputeStore | undefined,
 }));
 
 vi.mock("../db/repository.server", async () => {
@@ -19,6 +32,22 @@ vi.mock("../db/repository.server", async () => {
   return {
     getServerRepository: () => (state.repo ??= new InMemoryRepository()),
     closeServerRepository: async () => {},
+  };
+});
+
+vi.mock("../core/marketplace.server", async () => {
+  const { createDisputes, InMemoryDisputeStore } = await import(
+    "../core/dispute"
+  );
+  const { InMemoryPhotoStore } = await import("../core/fakes");
+  return {
+    getServerDisputes: () =>
+      (disputesState.disputes ??= createDisputes({
+        clock: { now: () => new Date() },
+        repo: state.repo!,
+        store: (disputesState.store ??= new InMemoryDisputeStore(state.repo!)),
+        photos: new InMemoryPhotoStore(),
+      })),
   };
 });
 
@@ -83,6 +112,9 @@ async function createOperator(
 
 beforeEach(() => {
   state.repo = new InMemoryRepository();
+  // Dispute 门面 / store 与 repo 同批重置：门面握着 repo，不能跨用例复用。
+  disputesState.disputes = undefined;
+  disputesState.store = undefined;
 });
 
 describe("/operator/jobs loader：权限门禁", () => {
@@ -467,5 +499,266 @@ describe("/operator/jobs loader：?page= 分页（STR-015 2/2）", () => {
     expect(data.page).toBe(2);
     expect(data.total).toBe(70);
     expect(data.pageSize).toBe(PAGE_SIZE);
+  });
+});
+
+describe("/operator/jobs loader：Dispute 结案徽章（#3654，#3641 拆 4）", () => {
+  /** 幂等建用户：同一用例里的多个 seed helper 共用 requester-1 / worker-1。 */
+  async function ensureUser(
+    id: string,
+    phone: string,
+    role: "worker" | "requester",
+  ) {
+    if ((await state.repo!.getUser(id)) === undefined) {
+      await state.repo!.createUser({ id, phone, role });
+    }
+  }
+
+  /**
+   * 一张 disputed 单（Job 仍停在 grabbed，#22 决定 2A）+ Dispute 记录；
+   * resolved = true 时资金裁决提交后经财务确认结案（resolvedAt 已设）。
+   * 造数直接走 store 层（写法同 requester.jobs.test.ts 的 seedDisputedJob）：
+   * 列表徽章只看记录，不走命令层的权限判断。
+   */
+  async function seedDisputedJob(title: string, resolved: boolean) {
+    const repo = state.repo!;
+    // 先建出懒加载单例，disputesState.store 才有值
+    getServerDisputes();
+    await ensureUser("requester-1", "+64210000001", "requester");
+    const job = await repo.saveJob({
+      requesterId: "requester-1",
+      title,
+      description: { text: "Disputed work", lang: "en" },
+      price: 12000,
+      timeWindow: {
+        start: new Date("2027-01-08T20:00:00Z"),
+        end: new Date("2027-01-08T22:00:00Z"),
+      },
+      status: "open",
+      publishedAt: new Date("2027-01-01T00:00:00Z"),
+    });
+    const assignmentId = await grabAndDispute(job.id);
+    await disputesState.store!.create({
+      assignmentId,
+      jobId: job.id,
+      photoRefs: [],
+    });
+    if (resolved) {
+      await resolveDispute(assignmentId);
+    }
+    return { job, assignmentId };
+  }
+
+  /** 把一张 open 单被 Worker Grab 后直写推进 disputed（记 disputedAt）。 */
+  async function grabAndDispute(jobId: string): Promise<string> {
+    const repo = state.repo!;
+    await ensureUser("worker-1", "+64210000002", "worker");
+    const claimed = await repo.claimJob(
+      jobId,
+      "worker-1",
+      new Date("2027-01-09T00:00:00Z"),
+    );
+    if (claimed === undefined) {
+      throw new Error("claimJob 意外返回 undefined");
+    }
+    const disputed = await repo.transitionAssignment(
+      {
+        ...claimed,
+        status: "disputed",
+        disputedAt: new Date("2027-01-09T01:00:00Z"),
+      },
+      // claimJob 刚建出的行：grabbed、没有 rejections / variations、没争议过
+      {
+        status: "grabbed",
+        rejections: 0,
+        variations: 0,
+        variationPending: false,
+        disputed: false,
+      },
+    );
+    if (disputed === undefined) {
+      throw new Error("transitionAssignment(disputed) 意外返回 undefined");
+    }
+    return claimed.id;
+  }
+
+  /** 资金裁决提交并经财务确认结案（resolvedAt 已设）。 */
+  async function resolveDispute(assignmentId: string) {
+    const store = disputesState.store!;
+    const submittedAt = new Date("2026-12-20T08:00:00.000Z");
+    await store.submitVerdict(assignmentId, {
+      verdictKind: "refundRequester",
+      submittedBy: "operator-1",
+      submittedAt,
+    });
+    const confirmedAt = new Date("2026-12-20T09:00:00.000Z");
+    await store.confirmWithEntries(
+      assignmentId,
+      {
+        confirmedBy: "operator-finance",
+        confirmedAt,
+        resolvedAt: confirmedAt,
+        expectedSubmittedAt: submittedAt,
+      },
+      [],
+    );
+  }
+
+  /** 再造一张普通被抢走的单（Job grabbed、Assignment grabbed，无 Dispute）。 */
+  async function seedGrabbedJob(title: string) {
+    const repo = state.repo!;
+    await ensureUser("requester-1", "+64210000001", "requester");
+    await ensureUser("worker-1", "+64210000002", "worker");
+    const job = await repo.saveJob({
+      requesterId: "requester-1",
+      title,
+      description: { text: "desc", lang: "en" },
+      price: 9000,
+      timeWindow: {
+        start: new Date("2027-01-10T20:00:00Z"),
+        end: new Date("2027-01-10T22:00:00Z"),
+      },
+      status: "open",
+      publishedAt: new Date("2027-01-02T00:00:00Z"),
+    });
+    await repo.claimJob(job.id, "worker-1", new Date("2027-01-09T02:00:00Z"));
+    return job;
+  }
+
+  async function loginGeneral(): Promise<string> {
+    return createOperator("operator-2", "+64210000005", "general");
+  }
+
+  it("disputed 行未结案显示 disputed、已结案显示 disputeResolved，普通 grabbed 行不变", async () => {
+    const { route } = await loadRoute();
+    const resolved = await seedDisputedJob("Resolved job", true);
+    const unresolved = await seedDisputedJob("Unresolved job", false);
+    const grabbed = await seedGrabbedJob("Plain grabbed job");
+    const cookie = await loginGeneral();
+
+    const data = await route.loader(loaderArgs({ Cookie: cookie }));
+
+    // 先断言行存在且唯一，再按行（元素）断言状态。
+    const rowsById = new Set(data.rows.map((row: { id: string }) => row.id));
+    expect(rowsById).toEqual(
+      new Set([resolved.job.id, unresolved.job.id, grabbed.id]),
+    );
+    const rowOf = (id: string) =>
+      data.rows.find((row: { id: string }) => row.id === id);
+    expect(rowOf(resolved.job.id)!.status).toBe("disputeResolved");
+    expect(rowOf(unresolved.job.id)!.status).toBe("disputed");
+    expect(rowOf(grabbed.id)!.status).toBe("grabbed");
+    // 文案回落 common.status.*（与详情页同一键）：结案 Resolved / 已结案，
+    // 未结案 In dispute / Dispute 中。
+    const { t } = await import("../i18n");
+    expect(t("en", `common.status.${rowOf(resolved.job.id)!.status}`)).toBe(
+      "Resolved",
+    );
+    expect(t("en", `common.status.${rowOf(unresolved.job.id)!.status}`)).toBe(
+      "In dispute",
+    );
+    expect(
+      t("zh-CN", `common.status.${rowOf(resolved.job.id)!.status}`),
+    ).toBe("已结案");
+    expect(
+      t("zh-CN", `common.status.${rowOf(unresolved.job.id)!.status}`),
+    ).toBe("Dispute 中");
+  });
+
+  it("?status=grabbed（白名单外回落 all）：Dispute 中的单仍在结果里，筛选行为不变", async () => {
+    const { route } = await loadRoute();
+    const resolved = await seedDisputedJob("Resolved job", true);
+    const unresolved = await seedDisputedJob("Unresolved job", false);
+    const cookie = await loginGeneral();
+
+    const data = await route.loader(
+      loaderArgs({ Cookie: cookie }, "http://x/operator/jobs?status=grabbed"),
+    );
+
+    // grabbed 不在白名单 → 回落 all：两张 disputed 单都出现（Job 仍
+    // grabbed），只是徽章不再写 Grabbed。
+    expect(data.filter).toBe("all");
+    const ids = data.rows.map((row: { id: string }) => row.id);
+    expect(ids).toContain(resolved.job.id);
+    expect(ids).toContain(unresolved.job.id);
+  });
+
+  it("resolvedAssignmentIds 每次请求恰好调 1 次、只传本页 disputed 行的当前 Assignment id（#3651 同口径）", async () => {
+    const { route } = await loadRoute();
+    const resolved = await seedDisputedJob("Resolved job", true);
+    const unresolved = await seedDisputedJob("Unresolved job", false);
+    await seedGrabbedJob("Plain grabbed job");
+    const cookie = await loginGeneral();
+    const store = disputesState.store!;
+    const spy = vi.spyOn(store, "resolvedAssignmentIds");
+
+    const runLoader = async () => {
+      spy.mockClear();
+      return await route.loader(loaderArgs({ Cookie: cookie }));
+    };
+
+    await runLoader();
+    expect(spy).toHaveBeenCalledTimes(1);
+    expect([...spy.mock.calls[0]![0]].sort()).toEqual(
+      [resolved.assignmentId, unresolved.assignmentId].sort(),
+    );
+
+    // 第二次请求（同一页）：仍然恰好 1 次，不累积。
+    await runLoader();
+    expect(spy).toHaveBeenCalledTimes(1);
+
+    // 再造 100 张 disputed 单（各带一条未结案的记录）：运营列表收全部
+    // Job，本页会多出 47 张 disputed 行，但查询仍是一次批量——调用次数
+    // 恰好 1 次，传入 id 覆盖本页全部 disputed 行、不含普通 grabbed 行
+    //（#1101：不随行数、全表 Assignment / Dispute 数增长）。
+    const repo = state.repo!;
+    for (const slot of Array.from({ length: 100 }, (_, i) => i + 1)) {
+      const job = await repo.saveJob({
+        requesterId: "requester-1",
+        title: `Bulk disputed ${slot}`,
+        description: { text: "Disputed work", lang: "en" },
+        price: 9000,
+        timeWindow: {
+          start: new Date(Date.UTC(2027, 0, 1, slot * 2)),
+          end: new Date(Date.UTC(2027, 0, 1, slot * 2, 0, 1800)),
+        },
+        status: "open",
+        publishedAt: new Date(Date.UTC(2026, 0, 1, 0, 0, slot)),
+      });
+      const assignmentId = await grabAndDispute(job.id);
+      await store.create({ assignmentId, jobId: job.id, photoRefs: [] });
+    }
+
+    const data = await runLoader();
+    expect(spy).toHaveBeenCalledTimes(1);
+    const passed = spy.mock.calls[0]![0];
+    // 页大小 50：本页 = 原来的 3 张 + 最新的 47 张 bulk，其中 disputed
+    // 行 49 张（resolved + unresolved + 47 bulk）。
+    expect([...passed]).toContain(resolved.assignmentId);
+    expect([...passed]).toContain(unresolved.assignmentId);
+    expect(passed).toHaveLength(49);
+    // 传入 id 与本页 disputed 行一一对应：行 status 已换成 disputed /
+    // disputeResolved 的恰好 49 行。
+    const disputedRows = (data as { rows: Array<{ status: string }> }).rows.filter(
+      (row) => row.status === "disputed" || row.status === "disputeResolved",
+    );
+    expect(disputedRows).toHaveLength(49);
+  });
+
+  it("没有 disputed 行也调一次、传空数组（store 不查库）", async () => {
+    const { route } = await loadRoute();
+    await seedGrabbedJob("Plain grabbed job");
+    const cookie = await loginGeneral();
+    // 先建出懒加载单例，disputesState.store 才有值
+    getServerDisputes();
+    const store = disputesState.store!;
+    const spy = vi.spyOn(store, "resolvedAssignmentIds");
+
+    const data = await route.loader(loaderArgs({ Cookie: cookie }));
+
+    expect(spy).toHaveBeenCalledTimes(1);
+    expect([...spy.mock.calls[0]![0]]).toEqual([]);
+    expect(data.rows).toHaveLength(1);
+    expect(data.rows[0]!.status).toBe("grabbed");
   });
 });
