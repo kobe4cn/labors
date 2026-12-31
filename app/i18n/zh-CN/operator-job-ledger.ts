@@ -86,6 +86,11 @@ const zhCN: Record<keyof typeof enOperatorJobLedger, string> = {
   "operator.jobLedger.refund.partial": "已退 {refunded} · 待派发 {processing}",
   "operator.jobLedger.refund.shortfallDetail":
     "已退 {refunded} · 差额 {notAutoRefunded}",
+  // 差额已被网关外退回事件全额抵扣（LEDG-022）：不再显示「差额」。
+  "operator.jobLedger.refund.refundedOutsideGateway": "已在网关外退回",
+  // 差额只被部分抵扣：三段——网关已退 · 网关外退回 · 剩余差额。
+  "operator.jobLedger.refund.shortfallOffsetDetail":
+    "已退 {refunded} · 已在网关外退回 {external} · 差额 {notAutoRefunded}",
   // 付工人分录附的 Payout 信息；{status} 复用
   // operator.payouts.lineStatus.* 的文案。
   "operator.jobLedger.payout.batch": "批次 #{seq} · {status}",

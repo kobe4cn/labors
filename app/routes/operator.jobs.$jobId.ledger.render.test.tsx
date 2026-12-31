@@ -17,6 +17,7 @@ import {
 import type { LedgerEntry } from "../core/ledger";
 import type { Lang } from "../i18n";
 import {
+  externalRefundsByIntent,
   jobLedgerRows,
   type JobLedgerRefundStatus,
   type JobLedgerRow,
@@ -1179,5 +1180,139 @@ describe("/operator/jobs/:jobId/ledger 渲染：Abandonment Variation 退款单�
 
     expect(html).toMatch(/<h2[^>]*>Totals<\/h2><span[^>]*>Net<\/span>/);
     expect(html).not.toMatch(/<h2[^>]*>[^<]*Net/);
+  });
+});
+
+describe("/operator/jobs/:jobId/ledger 渲染：差额已在网关外退回（LEDG-022，#3661）", () => {
+  // 行数据直接取 jobLedgerRows 的输出（同 #3660 describe）：抵扣口径或
+  // 状态格分支改动时这里也会变红。一条 NZ$120 单的价格退款行：网关退了
+  // 119、差额 1，网关外退回事件抵扣（参数给事件金额）。
+  function offsetShortfallRow(externalCents: number): RowData[] {
+    const entries: LedgerEntry[] = [
+      {
+        id: "x-price",
+        at: new Date("2027-01-02T10:00:00Z"),
+        from: "SECURED:job-1",
+        to: "REQUESTER:r-1",
+        amount: 12000,
+        jobId: "job-1",
+        memo: "Refund Secured Amount",
+      },
+    ];
+    const outcomes = {
+      refunds: [
+        {
+          ledgerEntryId: "x-price",
+          jobId: "job-1",
+          paymentIntentId: "pi_e",
+          amount: 11900,
+          reference: "re_pf_render",
+        },
+      ],
+      shortfalls: [
+        {
+          ledgerEntryId: "x-price",
+          jobId: "job-1",
+          paymentIntentId: "pi_e",
+          entryAmount: 12000,
+          refundedAmount: 11900,
+          shortfall: 100,
+        },
+      ],
+      parts: [],
+      offlineTransfers: [],
+    };
+    const externalByIntent = externalRefundsByIntent(
+      [
+        {
+          refundId: "re_ext_render",
+          paymentIntentId: "pi_e",
+          amount: externalCents,
+          origin: "external",
+          status: "succeeded",
+          recordedAt: new Date("2027-01-03T10:00:00Z"),
+          updatedAt: new Date("2027-01-03T10:00:00Z"),
+        },
+      ],
+      outcomes,
+    );
+    const { rows } = jobLedgerRows(
+      "job-1",
+      entries,
+      outcomes,
+      [],
+      new Set(),
+      new Set(),
+      externalByIntent,
+    );
+    return rows.map(({ at: _at, ...row }) => ({
+      ...row,
+      atText: "2027-01-02 10:00",
+    }));
+  }
+
+  it("zh-CN 全额抵扣：状态格是 已在网关外退回，不出现 差额 / 未自动退回", () => {
+    const html = renderPage("zh-CN", {
+      rows: offsetShortfallRow(100),
+      totals: {
+        ...ZERO_TOTALS,
+        refundedCents: 11900,
+        refundShortfallCents: 100,
+      },
+    });
+
+    const cell = statusCellOf(html, "2027-01-02 10:00");
+    expect(cell).toContain("已在网关外退回");
+    // 全额抵扣后不再显示差额文案（Browser check：不出现「差额」）。
+    expect(cell).not.toContain("差额");
+    expect(cell).not.toContain("未自动退回");
+  });
+
+  it("en 全额抵扣：status cell is Refunded outside the gateway, no shortfall wording", () => {
+    const html = renderPage("en", {
+      rows: offsetShortfallRow(100),
+      totals: {
+        ...ZERO_TOTALS,
+        refundedCents: 11900,
+        refundShortfallCents: 100,
+      },
+    });
+
+    const cell = statusCellOf(html, "2027-01-02 10:00");
+    expect(cell).toContain("Refunded outside the gateway");
+    expect(cell).not.toContain("shortfall");
+    expect(cell).not.toContain("Refunded ·");
+  });
+
+  it("zh-CN 部分抵扣：状态格三段 已退 · 已在网关外退回 · 差额，金额各段可对上", () => {
+    const html = renderPage("zh-CN", {
+      rows: offsetShortfallRow(40),
+      totals: {
+        ...ZERO_TOTALS,
+        refundedCents: 11900,
+        refundShortfallCents: 100,
+      },
+    });
+
+    const cell = statusCellOf(html, "2027-01-02 10:00");
+    expect(cell).toContain("已退 NZ$119.00");
+    expect(cell).toContain("已在网关外退回 NZ$0.40");
+    expect(cell).toContain("差额 NZ$0.60");
+  });
+
+  it("en 部分抵扣：three segments refunded · refunded outside the gateway · shortfall", () => {
+    const html = renderPage("en", {
+      rows: offsetShortfallRow(40),
+      totals: {
+        ...ZERO_TOTALS,
+        refundedCents: 11900,
+        refundShortfallCents: 100,
+      },
+    });
+
+    const cell = statusCellOf(html, "2027-01-02 10:00");
+    expect(cell).toContain("NZ$119.00 refunded");
+    expect(cell).toContain("NZ$0.40 refunded outside the gateway");
+    expect(cell).toContain("shortfall NZ$0.60");
   });
 });

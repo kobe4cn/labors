@@ -27,6 +27,7 @@ import { formatNzd } from "../i18n/money";
 import { fillTemplate } from "../i18n/template";
 import { loadOperatorJobDetail } from "../operator/job-detail";
 import {
+  externalRefundsByIntent,
   jobLedgerRows,
   type JobLedgerRefundOf,
   type JobLedgerRefundStatus,
@@ -110,13 +111,19 @@ export async function loader({ request, params }: Route.LoaderArgs) {
       )
       .map((topUp) => topUp.updatedAt.getTime()),
   );
+  const ledgerOutcomes = { ...outcomes, parts, offlineTransfers };
+  // 差额里已在网关外退回的部分（LEDG-022，#3661）：事件已整表读出，在
+  // 内存里按本单差额分录的 PI 过滤、汇总（筛选口径见
+  // externalRefundsByIntent，与发单方页一致），不新增查询。
+  const externalByIntent = externalRefundsByIntent(events, ledgerOutcomes);
   const { rows, totals } = jobLedgerRows(
     params.jobId,
     entries,
-    { ...outcomes, parts, offlineTransfers },
+    ledgerOutcomes,
     payoutLines,
     externalRefundIds,
     topUpAtMs,
+    externalByIntent,
   );
   return {
     lang,
@@ -255,10 +262,33 @@ function StatusCell({ row, lang }: { row: LedgerRowData; lang: Lang }) {
         processing: formatNzd(refund.processingCents, lang),
       });
     } else if (refund.state === "shortfall") {
-      text = fillTemplate(t(lang, "operator.jobLedger.refund.shortfallDetail"), {
-        refunded: formatNzd(refund.refundedCents, lang),
-        notAutoRefunded: formatNzd(refund.notAutoRefundedCents, lang),
-      });
+      // 差额被网关外退回事件抵扣的部分（LEDG-022，#3661）：全额抵扣不再
+      // 显示「差额」，标注「已在网关外退回」；部分抵扣给三段（已退 ·
+      // 已在网关外退回 · 剩余差额）。抵扣额只是展示，金额合计不变。
+      const outside = refund.refundedOutsideGatewayCents ?? 0;
+      if (outside >= refund.notAutoRefundedCents && outside > 0) {
+        text = t(lang, "operator.jobLedger.refund.refundedOutsideGateway");
+      } else if (outside > 0) {
+        text = fillTemplate(
+          t(lang, "operator.jobLedger.refund.shortfallOffsetDetail"),
+          {
+            refunded: formatNzd(refund.refundedCents, lang),
+            external: formatNzd(outside, lang),
+            notAutoRefunded: formatNzd(
+              refund.notAutoRefundedCents - outside,
+              lang,
+            ),
+          },
+        );
+      } else {
+        text = fillTemplate(
+          t(lang, "operator.jobLedger.refund.shortfallDetail"),
+          {
+            refunded: formatNzd(refund.refundedCents, lang),
+            notAutoRefunded: formatNzd(refund.notAutoRefundedCents, lang),
+          },
+        );
+      }
     } else if (refund.state === "offlineTransfer" && refund.refundedCents > 0) {
       text = fillTemplate(
         t(lang, "operator.jobLedger.refund.partialOfflineTransfer"),

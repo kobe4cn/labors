@@ -848,6 +848,191 @@ test.describe.serial("工单资金流水页（#2822）", () => {
     },
   );
 
+  // LEDG-022（#3661）：差额被网关外退回事件抵扣后的状态格——价格行差额
+  // 被全额抵掉时只标「已在网关外退回」、不再出现「差额」；服务费行只被
+  // 部分抵扣，三段「已退 · 已在网关外退回 · 差额」。抵扣是纯展示：合计
+  // 仍把这笔算在 Refund shortfall 里（与发单方页把抵扣进「已退」不同，
+  // 有意）。造数照 #3427 用例 + main-flow #3127 的网关外事件写法：取消
+  // 产生的三条退款分录共用付款记录上的同一个 PaymentIntent（原路径口径，
+  // 三项合计一个 PI），外部退回按行序先抵价格行差额（抵完）、剩下的
+  // 抵服务费行差额（部分）。PI 用付款记录里的真实值（回落带本单 id 的
+  // 唯一值）——运营 loader 是整表读网关事件，写死 PI 会在重跑时把别单
+  // 的外部退回算进来。
+  test(
+    "财务：差额已在网关外退回的行标注 Refunded outside the gateway，部分抵扣显示三段，合计不变（LEDG-022，#3661）",
+    async () => {
+      const page = financePage;
+      await page.setViewportSize(DESKTOP);
+
+      const job = await publishE2eJob(
+        "requester-1",
+        "E2E ledger external offset job",
+      );
+      await cancelE2eJob("requester-1", job.id);
+      const entries = (await repo.listLedgerEntries()).filter(
+        (e) => e.jobId === job.id,
+      );
+      const byMemo = (memo: string) => {
+        const entry = entries.find((e) => e.memo === memo);
+        if (entry === undefined) {
+          throw new Error(`夹具缺少退款分录 ${memo}：${job.id}`);
+        }
+        return entry;
+      };
+      const priceEntry = byMemo("Refund Secured Amount");
+      const feeEntry = byMemo("Refund Service Fee");
+      const payfeeEntry = byMemo("Refund Payment Fee");
+      const paymentIntentId =
+        (await repo.getJobPayment(job.id))?.paymentIntentId ??
+        `pi_ledg022_${job.id}`;
+      const at = new Date();
+      const seedShortfall = async (
+        entry: { id: string; amount: number },
+        suffix: string,
+        refunded: number,
+      ): Promise<void> => {
+        const reference = `re_ledg022_${suffix}_${job.id}`;
+        await repo.recordGatewayRefund({
+          ledgerEntryId: entry.id,
+          jobId: job.id,
+          paymentIntentId,
+          amount: refunded,
+          reference,
+          createdAt: at,
+        });
+        await repo.recordGatewayRefundEvent({
+          refundId: reference,
+          paymentIntentId,
+          amount: refunded,
+          origin: "platform",
+          status: "succeeded",
+          at,
+        });
+        await repo.recordGatewayRefundShortfall({
+          ledgerEntryId: entry.id,
+          jobId: job.id,
+          paymentIntentId,
+          entryAmount: entry.amount,
+          refundedAmount: refunded,
+          shortfall: entry.amount - refunded,
+        });
+      };
+      // 价格 12000 退 11900（差额 100）；服务费 600 退 350（差额 250）；
+      // 手续费 370 全额退成功（无差额行）。
+      await seedShortfall(priceEntry, "price", 11_900);
+      await seedShortfall(feeEntry, "fee", 350);
+      const payfeeReference = `re_ledg022_payfee_${job.id}`;
+      await repo.recordGatewayRefund({
+        ledgerEntryId: payfeeEntry.id,
+        jobId: job.id,
+        paymentIntentId,
+        amount: 370,
+        reference: payfeeReference,
+        createdAt: at,
+      });
+      await repo.recordGatewayRefundEvent({
+        refundId: payfeeReference,
+        paymentIntentId,
+        amount: 370,
+        origin: "platform",
+        status: "succeeded",
+        at,
+      });
+      // 网关外退回 200（同一 PI）：按行序先抵价格行差额 100（抵完），
+      // 剩 100 抵服务费行差额 250（部分抵扣，剩 150）。
+      await repo.recordGatewayRefundEvent({
+        refundId: `re_ledg022_ext_${job.id}`,
+        paymentIntentId,
+        amount: 200,
+        origin: "external",
+        status: "succeeded",
+        at,
+      });
+
+      // en：价格行只标 Refunded outside the gateway（无金额、无 shortfall
+      // 字样），服务费行三段，手续费行照常 Refunded。
+      await switchLang(page, "en", `/operator/jobs/${job.id}/ledger`);
+      const refundRows = page
+        .getByRole("table")
+        .locator("tbody tr")
+        .filter({ hasText: "→ Requester" });
+      await expect(refundRows).toHaveCount(3);
+      await expect(refundRows.nth(0).locator("td").nth(1)).toHaveText(
+        "Refund · Job Price",
+      );
+      await expect(refundRows.nth(1).locator("td").nth(1)).toHaveText(
+        "Refund · Service Fee",
+      );
+      await expect(refundRows.nth(2).locator("td").nth(1)).toHaveText(
+        "Refund · Payment Fee",
+      );
+      await expect(refundRows.nth(0).locator("td").nth(4)).toHaveText(
+        "Refunded outside the gateway",
+      );
+      await expect(refundRows.nth(1).locator("td").nth(4)).toHaveText(
+        "NZ$3.50 refunded · NZ$1.00 refunded outside the gateway · shortfall NZ$1.50",
+      );
+      await expect(refundRows.nth(2).locator("td").nth(4)).toHaveText(
+        "Refunded",
+      );
+      // 1440×900 整页截图（#3642 场景 3 的佐证，DPR 1 出图 1440 宽）。
+      await screenshotIfFits(
+        page,
+        "Desktop 1440",
+        { width: 1440, height: 900 },
+        "test-results/operator-ledger-3661-external-offset-desktop-en.png",
+      );
+      // 合计不变：Refunded = 11900 + 350 + 370（不含网关外的 200）、
+      // Refund shortfall 仍是两行差额合计 350，四段之和 = 退款分录总额。
+      const totals = await jobTotals(job.id);
+      expect(totals.refunded).toBe(11_900 + 350 + 370);
+      expect(totals.refundShortfall).toBe(350);
+      expect(totals.refundProcessing).toBe(0);
+      expect(totals.refundFailed).toBe(0);
+      const totalsCard = page
+        .locator("main div.rounded-card")
+        .filter({
+          has: page.getByRole("heading", { name: "Totals", exact: true }),
+        });
+      await expect(
+        await totalsRowCents(totalsCard, "Collected"),
+      ).toBe(12_970);
+      await expect(
+        await totalsRowCents(totalsCard, "Refunded to requester"),
+      ).toBe(11_900 + 350 + 370);
+      await expect(
+        await totalsRowCents(totalsCard, "Refund shortfall"),
+      ).toBe(350);
+
+      // zh：价格行「已在网关外退回」、服务费行三段「已退 · 已在网关外
+      // 退回 · 差额」、差额合计与退款合计同 en（断言完切回英文）。
+      await switchLang(page, "zh-CN", `/operator/jobs/${job.id}/ledger`);
+      await expect(
+        page.getByRole("heading", { name: "资金流水", exact: true }),
+      ).toBeVisible();
+      const zhRefundRows = page
+        .getByRole("table")
+        .locator("tbody tr")
+        .filter({ hasText: "→ 发单方" });
+      await expect(zhRefundRows).toHaveCount(3);
+      await expect(zhRefundRows.nth(0).locator("td").nth(4)).toHaveText(
+        "已在网关外退回",
+      );
+      await expect(zhRefundRows.nth(1).locator("td").nth(4)).toHaveText(
+        "已退 NZ$3.50 · 已在网关外退回 NZ$1.00 · 差额 NZ$1.50",
+      );
+      const zhShortfallTotal = page
+        .locator("main dt", { hasText: "未自动退回" })
+        .locator("xpath=following-sibling::dd");
+      await expect(zhShortfallTotal).toHaveText(nzd(350));
+      const zhRefundedTotal = page
+        .locator("main dt", { hasText: "退款合计" })
+        .locator("xpath=following-sibling::dd");
+      await expect(zhRefundedTotal).toHaveText(nzd(11_900 + 350 + 370));
+      await switchLang(page, "en", `/operator/jobs/${job.id}/ledger`);
+    },
+  );
+
   test(
     "普通 Operator：详情页没有资金流水入口，直连流水页 403（验收标准 2）",
     async ({ browser }) => {

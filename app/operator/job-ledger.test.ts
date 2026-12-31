@@ -13,6 +13,7 @@ import {
 } from "../core/abandonment-variation-refund";
 import type { LedgerEntry } from "../core/ledger";
 import type {
+  GatewayRefundEventRecord,
   GatewayRefundPartRecord,
   GuaranteeOfflineTransfer,
 } from "../core/ports/ledger";
@@ -22,6 +23,7 @@ import {
   settledPartsCentsByEntry,
 } from "../requester/refund-status";
 import {
+  externalRefundsByIntent,
   jobLedgerRowIsTopUp,
   jobLedgerRows,
   ledgerAccountKind,
@@ -2609,5 +2611,297 @@ describe("ledgerAccountKind / jobLedgerTypeKey：映射表", () => {
       "variationPaymentFee",
     );
     expect(jobLedgerTypeKey("Refund Payment Fee")).toBe("refund");
+  });
+});
+
+describe("externalRefundsByIntent：网关外退回抵扣额度（LEDG-022，#3661）", () => {
+  const REFUND_ENTRY = entry({
+    id: "r-entry",
+    from: `SECURED:${JOB}`,
+    to: "REQUESTER:r-1",
+    amount: 12000,
+    memo: "Refund Secured Amount",
+  });
+
+  /** 网关退了 8000、差额 4000（终态），差额分录配对 pi_1。 */
+  const SHORTFALL_OUTCOMES: JobLedgerOutcomes = {
+    refunds: [
+      {
+        ledgerEntryId: "r-entry",
+        jobId: JOB,
+        paymentIntentId: "pi_1",
+        amount: 8000,
+        reference: "re_platform",
+      },
+    ],
+    shortfalls: [
+      {
+        ledgerEntryId: "r-entry",
+        jobId: JOB,
+        paymentIntentId: "pi_1",
+        entryAmount: 12000,
+        refundedAmount: 8000,
+        shortfall: 4000,
+      },
+    ],
+    parts: [],
+    offlineTransfers: [],
+  };
+
+  function externalEvent(
+    overrides: Partial<GatewayRefundEventRecord> & { refundId: string },
+  ): GatewayRefundEventRecord {
+    return {
+      paymentIntentId: "pi_1",
+      amount: 4000,
+      origin: "external",
+      status: "succeeded",
+      recordedAt: new Date("2027-01-02T00:00:00Z"),
+      updatedAt: new Date("2027-01-02T00:00:00Z"),
+      ...overrides,
+    };
+  }
+
+  it("差额分录 PI 上的 external succeeded 事件按 PI 汇总成额度", () => {
+    const byIntent = externalRefundsByIntent(
+      [
+        externalEvent({ refundId: "re_ext_1", amount: 2500 }),
+        externalEvent({ refundId: "re_ext_2", amount: 1500 }),
+      ],
+      SHORTFALL_OUTCOMES,
+    );
+    expect(byIntent.get("pi_1")).toBe(4000);
+  });
+
+  it("status 非 succeeded、platform 来源、不在本单差额 PI 上的事件都不进额度", () => {
+    const byIntent = externalRefundsByIntent(
+      [
+        externalEvent({ refundId: "re_pending", status: "pending" }),
+        externalEvent({ refundId: "re_failed", status: "failed" }),
+        externalEvent({ refundId: "re_platform", origin: "platform" }),
+        externalEvent({ refundId: "re_other_pi", paymentIntentId: "pi_9" }),
+      ],
+      SHORTFALL_OUTCOMES,
+    );
+    expect(byIntent.size).toBe(0);
+  });
+
+  it("退款号已出现在 outcomes.refunds / parts 里的事件不进额度（已是网关外登记，不重复抵扣）", () => {
+    const withRegistrations: JobLedgerOutcomes = {
+      ...SHORTFALL_OUTCOMES,
+      refunds: [
+        ...SHORTFALL_OUTCOMES.refunds,
+        {
+          ledgerEntryId: "reg-entry",
+          jobId: JOB,
+          paymentIntentId: "pi_1",
+          amount: 2000,
+          reference: "re_registered",
+        },
+      ],
+      parts: [
+        {
+          ledgerEntryId: "part-entry",
+          jobId: JOB,
+          paymentIntentId: "pi_1",
+          amount: 2000,
+          reference: "re_part_ref",
+          createdAt: new Date("2027-01-02T00:00:00Z"),
+        },
+      ],
+    };
+    const byIntent = externalRefundsByIntent(
+      [
+        externalEvent({ refundId: "re_registered" }),
+        externalEvent({ refundId: "re_part_ref" }),
+        // 之外的一笔照常进额度。
+        externalEvent({ refundId: "re_ext_free", amount: 1000 }),
+      ],
+      withRegistrations,
+    );
+    expect(byIntent.get("pi_1")).toBe(1000);
+  });
+
+  it("jobLedgerRows：差额全部被网关外退回事件抵扣时行带 refundedOutsideGatewayCents，notAutoRefundedCents 与合计不变", () => {
+    const externalByIntent = externalRefundsByIntent(
+      [externalEvent({ refundId: "re_ext_full" })],
+      SHORTFALL_OUTCOMES,
+    );
+    const { rows, totals } = jobLedgerRows(
+      JOB,
+      [REFUND_ENTRY],
+      SHORTFALL_OUTCOMES,
+      [],
+      new Set(),
+      new Set(),
+      externalByIntent,
+    );
+
+    expect(rows[0]!.refund).toEqual({
+      state: "shortfall",
+      refundedCents: 8000,
+      processingCents: 0,
+      notAutoRefundedCents: 4000,
+      failedCents: 0,
+      offlineTransferCents: 0,
+      refundedOutsideGatewayCents: 4000,
+    });
+    // 合计不变：运营合计仍把这笔算在「Refund shortfall」里（与发单方页
+    // 把它抵扣进「已退」不同，有意）。
+    expect(totals.refundedCents).toBe(8000);
+    expect(totals.refundShortfallCents).toBe(4000);
+    expect(totals.refundProcessingCents).toBe(0);
+    expect(totals.refundFailedCents).toBe(0);
+  });
+
+  it("jobLedgerRows：差额只被部分抵扣时 refundedOutsideGatewayCents 是抵扣额，notAutoRefundedCents 仍是原差额", () => {
+    const externalByIntent = externalRefundsByIntent(
+      [externalEvent({ refundId: "re_ext_partial", amount: 1500 })],
+      SHORTFALL_OUTCOMES,
+    );
+    const { rows, totals } = jobLedgerRows(
+      JOB,
+      [REFUND_ENTRY],
+      SHORTFALL_OUTCOMES,
+      [],
+      new Set(),
+      new Set(),
+      externalByIntent,
+    );
+
+    expect(rows[0]!.refund).toEqual({
+      state: "shortfall",
+      refundedCents: 8000,
+      processingCents: 0,
+      notAutoRefundedCents: 4000,
+      failedCents: 0,
+      offlineTransferCents: 0,
+      refundedOutsideGatewayCents: 1500,
+    });
+    expect(totals.refundShortfallCents).toBe(4000);
+  });
+
+  it("jobLedgerRows：同一 PI 有多条差额行时额度按行序（Job 价格 → 服务费 → 支付手续费）递减，抵扣完的行不带字段", () => {
+    // 三条退款分录各退一半：差额 6000 / 1200 / 300，全在 pi_x 上；
+    // 网关外退回合计 6500 → 价格行吃满 6000、服务费行吃剩 500、
+    // 手续费行没有剩余可抵。
+    const refunds = [
+      entry({
+        id: "r-price",
+        from: `SECURED:${JOB}`,
+        to: "REQUESTER:r-1",
+        amount: 12000,
+        memo: "Refund Secured Amount",
+      }),
+      entry({
+        id: "r-fee",
+        from: "FEE",
+        to: "REQUESTER:r-1",
+        amount: 2400,
+        memo: "Refund Service Fee",
+      }),
+      entry({
+        id: "r-payfee",
+        from: "PAYMENT_FEE",
+        to: "REQUESTER:r-1",
+        amount: 600,
+        memo: "Refund Payment Fee",
+      }),
+    ];
+    const outcomes: JobLedgerOutcomes = {
+      refunds: refunds.map((e, i) => ({
+        ledgerEntryId: e.id,
+        jobId: JOB,
+        paymentIntentId: "pi_x",
+        amount: e.amount / 2,
+        reference: `re_half_${i}`,
+      })),
+      shortfalls: refunds.map((e) => ({
+        ledgerEntryId: e.id,
+        jobId: JOB,
+        paymentIntentId: "pi_x",
+        entryAmount: e.amount,
+        refundedAmount: e.amount / 2,
+        shortfall: e.amount / 2,
+      })),
+      parts: [],
+      offlineTransfers: [],
+    };
+    const externalByIntent = externalRefundsByIntent(
+      [
+        externalEvent({ refundId: "re_ext_a", amount: 6000, paymentIntentId: "pi_x" }),
+        externalEvent({ refundId: "re_ext_b", amount: 500, paymentIntentId: "pi_x" }),
+      ],
+      outcomes,
+    );
+    const { rows, totals } = jobLedgerRows(
+      JOB,
+      refunds,
+      outcomes,
+      [],
+      new Set(),
+      new Set(),
+      externalByIntent,
+    );
+
+    expect(rows.map((row) => row.refund?.refundedOutsideGatewayCents)).toEqual([
+      6000,
+      500,
+      undefined,
+    ]);
+    // 额度只作展示：三条差额照旧进合计。
+    expect(totals.refundShortfallCents).toBe(6000 + 1200 + 300);
+  });
+
+  it("jobLedgerRows：退款号本身已出现在 outcomes 里（已算作网关外登记）时行不抵扣", () => {
+    const externalByIntent = externalRefundsByIntent(
+      [externalEvent({ refundId: "re_registered" })],
+      {
+        ...SHORTFALL_OUTCOMES,
+        refunds: [
+          ...SHORTFALL_OUTCOMES.refunds,
+          {
+            ledgerEntryId: "reg-entry",
+            jobId: JOB,
+            paymentIntentId: "pi_1",
+            amount: 4000,
+            reference: "re_registered",
+          },
+        ],
+      },
+    );
+    expect(externalByIntent.size).toBe(0);
+    const { rows } = jobLedgerRows(
+      JOB,
+      [REFUND_ENTRY],
+      {
+        ...SHORTFALL_OUTCOMES,
+        refunds: [
+          ...SHORTFALL_OUTCOMES.refunds,
+          {
+            ledgerEntryId: "reg-entry",
+            jobId: JOB,
+            paymentIntentId: "pi_1",
+            amount: 4000,
+            reference: "re_registered",
+          },
+        ],
+      },
+      [],
+      // 事件在 externalRefundIds 里：本行自己的退款号不在集合中，行仍是
+      // shortfall（登记走的是另一条分录），且没有额度可抵。
+      new Set(["re_registered"]),
+      new Set(),
+      externalByIntent,
+    );
+
+    expect(rows[0]!.refund).toEqual({
+      state: "shortfall",
+      refundedCents: 8000,
+      processingCents: 0,
+      notAutoRefundedCents: 4000,
+      failedCents: 0,
+      offlineTransferCents: 0,
+    });
   });
 });

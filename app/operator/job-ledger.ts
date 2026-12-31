@@ -35,6 +35,7 @@
 import type { LedgerEntry } from "../core/ledger";
 import type { Cents } from "../core/money";
 import type {
+  GatewayRefundEventRecord,
   GatewayRefundPartRecord,
   GatewayRefundRecord,
   GatewayRefundShortfallRecord,
@@ -48,6 +49,10 @@ import {
   ABANDONMENT_VARIATION_PAYMENT_FEE_MEMO,
   ABANDONMENT_VARIATION_SERVICE_FEE_MEMO,
 } from "../core/abandonment-variation-refund";
+import {
+  offsetExternalRefunds,
+  type RefundLineWithIntent,
+} from "../requester/external-refund-offset";
 import {
   isSettledRefundPart,
   refundLineDisplay,
@@ -109,6 +114,11 @@ export type JobLedgerRefundStatus = {
   /** 已登记线下转账的金额（#3058）：= 登记时该分录 failed / canceled
    *  合计（登记命令口径），失败上下文靠它保留；没有登记为 0。 */
   offlineTransferCents: Cents;
+  /** 差额里已被网关外退回事件抵扣的部分（LEDG-022，#3661，展示字段）：
+   *  只在 state = shortfall 且抵扣额 > 0 时带；不动 notAutoRefundedCents
+   *  与合计（运营合计仍把这笔算在「Refund shortfall」里，与发单方页把
+   *  它抵扣进「已退」不同，是有意的）。 */
+  refundedOutsideGatewayCents?: Cents;
 };
 
 /** Payout 状态：没进批次 → awaitingBatch（待打款）；进了批次 → 批次
@@ -420,6 +430,47 @@ export function refundStatusFor(
   };
 }
 
+/**
+ * 差额可抵扣的网关外退回额度（LEDG-022，#3661）：按 PaymentIntent 汇总
+ * origin = "external" 且 succeeded 的退款事件（纯函数）。口径与发单方页
+ * 一致（app/routes/requester.jobs.$jobId.tsx 的 externalByIntent）：
+ * 财务已登记的网关外退款（registerExternalRefund）会写 gateway_refunds /
+ * gateway_refund_parts，reference 就是退款号、金额已算进该行「已退」，
+ * 退款号出现在 outcomes 里的事件不进额度（已是「网关外登记」，不能重复
+ * 抵扣）；只收本单有差额记录的 PI，别的 PI 上的事件带不进额度。
+ * webhook 可能被伪造或金额偏大：抵扣时每行封顶到本行差额（在
+ * jobLedgerRows 里经 offsetExternalRefunds 做），额度多出的部分丢掉。
+ */
+export function externalRefundsByIntent(
+  events: readonly GatewayRefundEventRecord[],
+  outcomes: JobLedgerOutcomes,
+): ReadonlyMap<string, Cents> {
+  const byIntent = new Map<string, Cents>();
+  if (outcomes.shortfalls.length === 0) return byIntent;
+  const alreadyCounted = new Set([
+    ...outcomes.refunds.map((record) => record.reference),
+    ...outcomes.parts.map((part) => part.reference),
+  ]);
+  const shortfallIntents = new Set(
+    outcomes.shortfalls.map((record) => record.paymentIntentId),
+  );
+  for (const event of events) {
+    if (
+      event.origin !== "external" ||
+      event.status !== "succeeded" ||
+      alreadyCounted.has(event.refundId) ||
+      !shortfallIntents.has(event.paymentIntentId)
+    ) {
+      continue;
+    }
+    byIntent.set(
+      event.paymentIntentId,
+      (byIntent.get(event.paymentIntentId) ?? 0) + event.amount,
+    );
+  }
+  return byIntent;
+}
+
 /** 付 Worker 分录的 Payout 状态（非 PAYABLE 分录返回 null）。在同一分录
  *  出现的多条批次行里取最靠前的状态，并列取最新批次。 */
 function payoutStatusFor(
@@ -454,8 +505,10 @@ function payoutStatusFor(
  * 本 Job 涉及的 Worker 的批次行（loader 按 Worker 取）；externalRefundIds
  * 是网关外退款号集合（origin=external 的事件）；topUpAtMs 是价格补付的
  * 生效时刻集合（#3499，见 jobLedgerRowIsTopUp，缺省为空集——没有 Top-up
- * 信息时全部行都不是补付）。时间正序，同刻保持传入顺序（生产里同一动作
- * 写下的分录本来就有先后）。
+ * 信息时全部行都不是补付）；externalByIntent 是差额可抵扣的网关外退回
+ * 额度（LEDG-022，#3661，externalRefundsByIntent 的产出，缺省为空——
+ * 不抵扣）。时间正序，同刻保持传入顺序（生产里同一动作写下的分录本来
+ * 就有先后）。
  */
 export function jobLedgerRows(
   jobId: string,
@@ -464,6 +517,7 @@ export function jobLedgerRows(
   payoutLines: readonly WorkerPayoutLine[],
   externalRefundIds: ReadonlySet<string>,
   topUpAtMs: ReadonlySet<number> = new Set(),
+  externalByIntent: ReadonlyMap<string, Cents> = new Map(),
 ): { rows: JobLedgerRow[]; totals: JobLedgerTotals } {
   const totals: JobLedgerTotals = {
     collectedCents: 0,
@@ -534,5 +588,54 @@ export function jobLedgerRows(
         payout: payoutStatusFor(entry, payoutLines),
       };
     });
+  // 差额里已在网关外退回的部分（LEDG-022，#3661）：行已按时间正序（取
+  // 消单写分录顺序就是 Job 价格 → 服务费 → 支付手续费，与发单方页同一
+  // 行序），把有差额的行一次交给 offsetExternalRefunds 按行序抵扣，抵扣
+  // 额记进展示字段 refundedOutsideGatewayCents——不动 notAutoRefundedCents
+  // 与合计（合计的累加在上面已经做完，这里只改行）。「网关外登记」的行
+  // （state = external，退款号本身命中事件）金额已计入已退，不重复抵扣。
+  if (externalByIntent.size > 0) {
+    const pending: {
+      row: JobLedgerRow;
+      refund: JobLedgerRefundStatus;
+      paymentIntentId: string;
+    }[] = [];
+    for (const row of rows) {
+      const refund = row.refund;
+      if (
+        refund === null ||
+        refund.state !== "shortfall" ||
+        refund.notAutoRefundedCents <= 0
+      ) {
+        continue;
+      }
+      const paymentIntentId = outcomes.shortfalls.find(
+        (record) => record.ledgerEntryId === row.id,
+      )?.paymentIntentId;
+      if (paymentIntentId === undefined) continue;
+      pending.push({ row, refund, paymentIntentId });
+    }
+    const offsetDisplays = offsetExternalRefunds(
+      pending.map(({ refund, paymentIntentId }) => ({
+        display: {
+          refundedCents: refund.refundedCents,
+          processingCents: refund.processingCents,
+          notAutoRefundedCents: refund.notAutoRefundedCents,
+        },
+        paymentIntentId,
+      })),
+      externalByIntent,
+    );
+    pending.forEach((line, i) => {
+      const offset =
+        offsetDisplays[i]!.refundedCents - line.refund.refundedCents;
+      if (offset > 0) {
+        line.row.refund = {
+          ...line.refund,
+          refundedOutsideGatewayCents: offset,
+        };
+      }
+    });
+  }
   return { rows, totals };
 }

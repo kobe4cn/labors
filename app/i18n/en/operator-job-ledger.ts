@@ -91,6 +91,15 @@ export default {
     "{refunded} refunded · {processing} awaiting dispatch",
   "operator.jobLedger.refund.shortfallDetail":
     "{refunded} refunded · shortfall {notAutoRefunded}",
+  // The shortfall was refunded outside the gateway (LEDG-022): the whole
+  // shortfall was covered by external gateway refunds, so no shortfall
+  // remains to show.
+  "operator.jobLedger.refund.refundedOutsideGateway":
+    "Refunded outside the gateway",
+  // Only part of the shortfall was covered externally: three segments —
+  // gateway-refunded, refunded outside the gateway, remaining shortfall.
+  "operator.jobLedger.refund.shortfallOffsetDetail":
+    "{refunded} refunded · {external} refunded outside the gateway · shortfall {notAutoRefunded}",
   // Payout info on payable entries; {status} reuses
   // operator.payouts.lineStatus.*.
   "operator.jobLedger.payout.batch": "Batch #{seq} · {status}",
