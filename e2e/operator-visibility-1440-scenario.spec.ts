@@ -34,6 +34,7 @@ import {
   submitEvidence,
   submitMoneyVerdict,
 } from "./support/flow";
+import { switchLang } from "./support/lang";
 import { login } from "./support/login";
 import { assertNoHorizontalOverflow } from "./support/overflow";
 import {
@@ -157,6 +158,9 @@ test("财务 Operator 1440×900 走查驳回记录、另派事件、审计与 Ca
     const page = await context.newPage();
     await login(page, FINANCE.phone, "/operator/disputes");
     // 重跑 / 重试可能把账号留在中文：显式切回 en 再做英文文案断言。
+    // switchLang 走原生表单 POST /lang，跳回 Dispute 队列；要在
+    // forbidDirectNavigation 之前做。
+    await switchLang(page, "en", "/operator/disputes");
     await waitForHydration(page);
     forbidDirectNavigation(page);
 
