@@ -7136,6 +7136,160 @@ describe("/requester/jobs/:jobId loader：改价 / 取消数据（#394）", () =
       "cancelled",
     );
   });
+
+  // 降价退款行的 loader 接线（#3702 review）：排除 refundCard 已用的分录
+  // id、网关结果查询条件加上「降价分组非空」、开工后放弃而过期的单不误
+  // 丢降价组。三条用例分别锁住这几处（纯函数测试覆盖不到路由里的接线）。
+  type PriceReductionLine = {
+    cents: number;
+    refundedCents: number;
+    processingCents: number;
+    notAutoRefundedCents: number;
+  };
+  type PriceReductionLoaderData = {
+    status: string;
+    refund: RefundCardData | null;
+    priceReductionRefunds: {
+      atMs: number;
+      atText: string;
+      jobPrice: PriceReductionLine | null;
+      serviceFee: PriceReductionLine | null;
+      totalCents: number;
+    }[];
+  };
+  const plainRefundEntries = async (jobId: string) =>
+    (await workerRouteState.repo!.listLedgerEntries()).filter(
+      (entry) =>
+        entry.jobId === jobId &&
+        (entry.memo === "Refund Secured Amount" ||
+          entry.memo === "Refund Service Fee"),
+    );
+
+  it("open 单降价一次：恰好一组、金额等于两条分录；派发 succeeded 后两行全额已退（#3702）", async () => {
+    const { requesterJobDetail, commitLogin, marketplace } = await loadRoutes();
+    const job = await publishMyJob(marketplace);
+    // 12000 → 11000：退价差 1000、Service Fee 差额 600 − 550 = 50。
+    await marketplace.changeJobPrice("requester-1", job.id, 11000);
+    const entries = await plainRefundEntries(job.id);
+    expect(entries.map((entry) => [entry.memo, entry.amount])).toEqual([
+      ["Refund Secured Amount", 1000],
+      ["Refund Service Fee", 50],
+    ]);
+    const cookie = await commitLogin(new Request("http://x/"), "requester-1");
+
+    const before = (await requesterJobDetail.loader(
+      getDetailLoaderArgs(job.id, { Cookie: cookie }),
+    )) as PriceReductionLoaderData;
+
+    expect(before.status).toBe("open");
+    expect(before.refund).toBeNull();
+    expect(before.priceReductionRefunds).toHaveLength(1);
+    expect(before.priceReductionRefunds[0]).toMatchObject({
+      atMs: new Date(entries[0]!.at).getTime(),
+      jobPrice: { cents: 1000, refundedCents: 0, processingCents: 1000, notAutoRefundedCents: 0 },
+      serviceFee: { cents: 50, refundedCents: 0, processingCents: 50, notAutoRefundedCents: 0 },
+      totalCents: 1050,
+    });
+
+    // 派发：spy 成 succeeded（fake 上 publish 的 intent 不是 succeeded，
+    // 真实替身会拒退；写法同 #2975 那组用例）。
+    vi.spyOn(workerRouteState.gateway!, "refund").mockResolvedValue({
+      reference: "re_price_drop",
+      status: "succeeded",
+      createdAt: new Date("2027-01-10T08:01:00Z"),
+    });
+    await refundDispatchRule({
+      repo: workerRouteState.repo!,
+      payments: workerRouteState.gateway!,
+    })(workerRouteState.clock!.now());
+
+    const after = (await requesterJobDetail.loader(
+      getDetailLoaderArgs(job.id, { Cookie: cookie }),
+    )) as PriceReductionLoaderData;
+
+    // open 单的 refundCard 是 null：网关结果查询必须因降价分组触发，
+    // 否则两行一直显示处理中。
+    expect(after.priceReductionRefunds).toHaveLength(1);
+    expect(after.priceReductionRefunds[0]!.jobPrice).toEqual({
+      cents: 1000,
+      refundedCents: 1000,
+      processingCents: 0,
+      notAutoRefundedCents: 0,
+    });
+    expect(after.priceReductionRefunds[0]!.serviceFee).toEqual({
+      cents: 50,
+      refundedCents: 50,
+      processingCents: 0,
+      notAutoRefundedCents: 0,
+    });
+  });
+
+  it("降价后再取消：降价仍只有一组、金额是差额，取消写的整单分录不进来；refund 卡等于取消分录（#3702）", async () => {
+    const { requesterJobDetail, commitLogin, marketplace } = await loadRoutes();
+    const job = await publishMyJob(marketplace);
+    await marketplace.changeJobPrice("requester-1", job.id, 11000);
+    await marketplace.cancelJob("requester-1", job.id);
+    // 账本里同 memo 的四条：降价 1000 / 50，取消 11000 / 550（FakeClock
+    // 不走，两组 at 可能相同——只能靠排除 refundCard 用到的 id 区分）。
+    const entries = await plainRefundEntries(job.id);
+    expect(entries.map((entry) => [entry.memo, entry.amount])).toEqual([
+      ["Refund Secured Amount", 1000],
+      ["Refund Service Fee", 50],
+      ["Refund Secured Amount", 11000],
+      ["Refund Service Fee", 550],
+    ]);
+    const cookie = await commitLogin(new Request("http://x/"), "requester-1");
+
+    const data = (await requesterJobDetail.loader(
+      getDetailLoaderArgs(job.id, { Cookie: cookie }),
+    )) as PriceReductionLoaderData;
+
+    expect(data.status).toBe("cancelled");
+    expect(data.priceReductionRefunds).toHaveLength(1);
+    expect(data.priceReductionRefunds[0]).toMatchObject({
+      jobPrice: { cents: 1000, refundedCents: 0, processingCents: 1000, notAutoRefundedCents: 0 },
+      serviceFee: { cents: 50, refundedCents: 0, processingCents: 50, notAutoRefundedCents: 0 },
+      totalCents: 1050,
+    });
+    expect(data.refund).toEqual({
+      jobPrice: { refundedCents: 0, processingCents: 11000, notAutoRefundedCents: 0 },
+      serviceFee: { refundedCents: 0, processingCents: 550, notAutoRefundedCents: 0 },
+      paymentFee: { refundedCents: 0, processingCents: 370, notAutoRefundedCents: 0 },
+      externalRefundedCents: 0,
+    });
+  });
+
+  it("先降价、再 Grab、开工后放弃而过期：降价那组照样列出（#3702）", async () => {
+    const { requesterJobDetail, commitLogin, marketplace } = await loadRoutes();
+    const job = await publishMyJob(marketplace);
+    await marketplace.changeJobPrice("requester-1", job.id, 11000);
+    const grabbed = await marketplace.grab("worker-1", job.id);
+    const clock = workerRouteState.clock!;
+    clock.advance(job.timeWindow.start.getTime() - clock.now().getTime() + 60_000);
+    await marketplace.abandon("worker-1", grabbed.id);
+    // 开工后放弃直接 expired，退 Job 价格的分录 memo 带 "(Abandonment)"
+    // 后缀，不写同 memo 的整单退款：账本里同 memo 的只有降价那两条。
+    const entries = await plainRefundEntries(job.id);
+    expect(entries.map((entry) => [entry.memo, entry.amount])).toEqual([
+      ["Refund Secured Amount", 1000],
+      ["Refund Service Fee", 50],
+    ]);
+    const cookie = await commitLogin(new Request("http://x/"), "requester-1");
+
+    const data = (await requesterJobDetail.loader(
+      getDetailLoaderArgs(job.id, { Cookie: cookie }),
+    )) as PriceReductionLoaderData;
+
+    expect(data.status).toBe("expired");
+    expect(data.refund).toBeNull();
+    // 放弃退的 11000 不冒充降价行，降价那组也不能被丢掉。
+    expect(data.priceReductionRefunds).toHaveLength(1);
+    expect(data.priceReductionRefunds[0]).toMatchObject({
+      jobPrice: { cents: 1000 },
+      serviceFee: { cents: 50 },
+      totalCents: 1050,
+    });
+  });
 });
 
 /** 发布（general-repair 跟随全局（#2884），生效 5% + $0，FEE 600）→ Grab → 拨过
