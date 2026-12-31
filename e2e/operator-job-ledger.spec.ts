@@ -32,6 +32,7 @@ import {
   grabAndCheckIn,
   proposeVariation,
   publishE2eJob,
+  seedE2eOrganization,
   submitEvidence,
 } from "./support/flow";
 import { switchLang } from "./support/lang";
@@ -80,10 +81,14 @@ const WORKER_B = {
   role: "worker",
 } as const;
 
+// 企业单（LEDG-013，#3799）：Direction 的 Requester 一侧标这个企业。
+const ORG_NAME = "E2E Ledger Org Ltd";
+
 let paidJobId: string;
 let awaitingJobId: string;
 let cancelledJobId: string;
 let variationJobId: string;
+let orgJobId: string;
 let payoutSeq: number;
 
 /**
@@ -335,6 +340,18 @@ test.describe.serial("工单资金流水页（#2822）", () => {
     await submitEvidence(WORKER_A.id, paidAssignment.id);
     await acceptAssignment("requester-1", paidAssignment.id);
 
+    // 企业单（LEDG-013，#3799）：Organization 名下发布并付款到验收，
+    // 流水有首付行。publishE2eJob 不写 publishedBy，补成 requester-1
+    // （写法同 operator-dispute-audit-log.spec.ts；ADR 0007：requesterId
+    // 是 orgId、publishedBy 记发布 Member）——详情拼装只在 publishedBy
+    // 有值时查企业名，不补的话 Direction 不显示企业。
+    const org = await seedE2eOrganization(ORG_NAME);
+    const orgJob = await publishE2eJob(org.id, "E2E ledger org job");
+    await repo.updateJob({ ...orgJob, publishedBy: "requester-1" });
+    const orgAssignment = await grabAndCheckIn(WORKER_A.id, orgJob.id);
+    await submitEvidence(WORKER_A.id, orgAssignment.id);
+    await acceptAssignment(org.id, orgAssignment.id);
+
     // 未进批次单：Worker B 没登记银行账户，验收后应付留在 PAYABLE。
     const awaiting = await publishE2eJob(
       "requester-1",
@@ -383,6 +400,7 @@ test.describe.serial("工单资金流水页（#2822）", () => {
     awaitingJobId = awaiting.id;
     cancelledJobId = cancelled.id;
     variationJobId = variation.id;
+    orgJobId = orgJob.id;
 
     financeContext = await browser.newContext({ viewport: DESKTOP });
     financePage = await financeContext.newPage();
@@ -631,6 +649,67 @@ test.describe.serial("工单资金流水页（#2822）", () => {
         "Pixel 8",
         PIXEL_8,
         "test-results/operator-ledger-2822-pixel-8-en.png",
+      );
+    },
+  );
+
+  // LEDG-013（#3799）：企业单的 Direction 在 Requester 一侧标明企业
+  // 付款方（首付行与退款行同侧）；个人单不变。退款那一侧由渲染测试
+  // 覆盖（app/routes/operator.jobs.$jobId.ledger.render.test.tsx），这里
+  // 走页面：en / zh-CN 文案 + 1440×900 截图（验收标准 2）。
+  test(
+    "财务：企业单流水的 Direction 标明企业付款方，个人单仍是 Requester（LEDG-013 验收标准 1），1440×900 截图（验收标准 2）",
+    async () => {
+      const page = financePage;
+      await page.setViewportSize(DESKTOP);
+      // 前一个用例可能把偏好切成了中文，先切回英文（switchLang 自带跳转）。
+      await switchLang(page, "en", `/operator/jobs/${orgJobId}/ledger`);
+
+      await expect(
+        page.getByRole("heading", { name: "Funds ledger", exact: true }),
+      ).toBeVisible();
+      // 企业单行数与个人已打款单一致：首付三行 + 验收（打款不写新分录）。
+      const rows = page.getByRole("table").locator("tbody tr");
+      await expect(rows).toHaveCount(4);
+      // 首付行的 Requester 一侧是企业：Direction 列（第 4 格）整格断言，
+      // 不在整段 HTML 里搜字。
+      const paymentRow = rows.filter({ hasText: "Secured Amount" });
+      await expect(paymentRow).toHaveCount(1);
+      await expect(paymentRow.locator("td").nth(3)).toHaveText(
+        `Organization (${ORG_NAME}) → Secured (escrow)`,
+      );
+      // 服务费 / 手续费行同向，Requester 一侧同样是企业（描一下即可）。
+      await expect(rows.nth(1).locator("td").nth(3)).toHaveText(
+        `Organization (${ORG_NAME}) → Service Fee`,
+      );
+
+      // 1440×900 整页截图（验收标准 2，DPR 1 出图 1440 宽）。
+      await screenshotIfFits(
+        page,
+        "Desktop 1440",
+        { width: 1440, height: 900 },
+        "test-results/operator-ledger-3799-org-direction-desktop-en.png",
+      );
+
+      // zh-CN：同一行显示 企业（企业名）→ 托管；个人单的「发单方」不受影响
+      // （对照 paidJobId）。
+      await switchLang(page, "zh-CN", `/operator/jobs/${orgJobId}/ledger`);
+      const zhPaymentRow = page
+        .getByRole("table")
+        .locator("tbody tr")
+        .filter({ hasText: `企业（${ORG_NAME}）` });
+      await expect(zhPaymentRow).toHaveCount(3);
+      await expect(zhPaymentRow.nth(0).locator("td").nth(3)).toHaveText(
+        `企业（${ORG_NAME}） → 托管`,
+      );
+      await page.goto(`/operator/jobs/${paidJobId}/ledger`);
+      const zhPersonalRow = page
+        .getByRole("table")
+        .locator("tbody tr")
+        .filter({ hasText: "发单方 → 托管" });
+      await expect(zhPersonalRow).toHaveCount(1);
+      await expect(zhPersonalRow.locator("td").nth(3)).toHaveText(
+        "发单方 → 托管",
       );
     },
   );

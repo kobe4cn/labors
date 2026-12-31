@@ -56,6 +56,10 @@ export default {
   // Account kinds (no ids: only the kind is shown, #2822 AC 2).
   "operator.jobLedger.account.external": "External (gateway)",
   "operator.jobLedger.account.requester": "Requester",
+  // Organization-owned jobs (ADR 0007) name the organization payer on the
+  // Requester side of Direction (LEDG-013, #3799); {name} = the
+  // organization name as entered (user content, not translated).
+  "operator.jobLedger.account.organization": "Organization ({name})",
   "operator.jobLedger.account.secured": "Secured (escrow)",
   "operator.jobLedger.account.fee": "Service Fee",
   "operator.jobLedger.account.paymentFee": "Payment Fee",

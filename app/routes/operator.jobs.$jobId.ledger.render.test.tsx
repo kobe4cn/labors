@@ -30,7 +30,13 @@ type RowData = Omit<JobLedgerRow, "at"> & { atText: string };
 
 function renderPage(
   lang: Lang,
-  data: { rows: RowData[]; totals: JobLedgerTotals },
+  data: {
+    rows: RowData[];
+    totals: JobLedgerTotals;
+    // 企业单才有（LEDG-013，#3799）：loader 只在 Job 记了发布 Member 时
+    // 查企业名，个人单没有该键。
+    organizationName?: string;
+  },
 ): string {
   const Stub = createRoutesStub([
     {
@@ -50,6 +56,9 @@ function renderPage(
             jobTitle: "Garden tidy-up",
             rows: data.rows,
             totals: data.totals,
+            ...(data.organizationName === undefined
+              ? {}
+              : { organizationName: data.organizationName }),
           },
         },
       }}
@@ -94,6 +103,21 @@ function statusCellOf(html: string, atText: string): string {
   if (tr === undefined) return "";
   const tds = [...tr.matchAll(/<td[^>]*>[\s\S]*?<\/td>/g)].map((m) => m[0]);
   return tds[tds.length - 1] ?? "";
+}
+
+/** Direction 列是每行第 4 格（time / type / amount / direction / status）；
+ *  行用唯一的 atText 定位（表头没有 atText）。返回去标签后的可见文本，
+ *  断言不依赖 className。 */
+function directionCellOf(html: string, atText: string): string {
+  const chunks = html
+    .split("<tr")
+    .filter((chunk) => chunk.includes(atText));
+  // atText 每行唯一：定位不到或多行命中都按定位失败红掉。
+  if (chunks.length !== 1) return "";
+  const tds = [...chunks[0]!.matchAll(/<td[^>]*>[\s\S]*?<\/td>/g)].map(
+    (m) => m[0],
+  );
+  return (tds[3] ?? "").replace(/<[^>]*>/g, "");
 }
 
 /** failed / canceled / 已线下转账退回的网关退款行（#2999、#3058）：一条
@@ -435,6 +459,111 @@ describe("/operator/jobs/:jobId/ledger 渲染：「其他」类型带 memo", () 
     });
 
     expect(html).toContain("其他（Mystery adjustment）");
+  });
+});
+
+/** 企业单 Direction（LEDG-013，#3799）的两行：首付（Requester → Secured）
+ *  与退款（Secured → Requester），atText 互不相同便于按行定位。 */
+function orgDirectionRows(): RowData[] {
+  return [
+    {
+      id: "e-org-1",
+      typeKey: "securedAmount",
+      rawMemo: null,
+      amountCents: 14400,
+      fromKind: "requester",
+      toKind: "secured",
+      refundOf: null,
+      refund: null,
+      topUp: false,
+      payout: null,
+      atText: "2027-02-01 10:00",
+    },
+    {
+      id: "e-org-2",
+      typeKey: "refund",
+      rawMemo: null,
+      amountCents: 5400,
+      fromKind: "secured",
+      toKind: "requester",
+      refundOf: "jobPrice",
+      refund: null,
+      topUp: false,
+      payout: null,
+      atText: "2027-02-04 10:00",
+    },
+  ];
+}
+
+describe("/operator/jobs/:jobId/ledger 渲染：企业单 Direction 标明企业付款方（LEDG-013）", () => {
+  const PAYMENT_AT = "2027-02-01 10:00";
+  const REFUND_AT = "2027-02-04 10:00";
+
+  it("en：企业单首付行与退款行的 Requester 一侧都是 Organization (企业名)，不是 Requester", () => {
+    const html = renderPage("en", {
+      rows: orgDirectionRows(),
+      totals: ZERO_TOTALS,
+      organizationName: "Demo Organization Ltd",
+    });
+
+    const payment = directionCellOf(html, PAYMENT_AT);
+    const refund = directionCellOf(html, REFUND_AT);
+    // 按单元格断言：企业名出现在 Direction 列两侧，账户种类原文照旧。
+    expect(payment).toContain("Organization (Demo Organization Ltd)");
+    expect(payment).toContain("Secured (escrow)");
+    expect(payment).not.toContain("Requester");
+    expect(refund).toContain("Organization (Demo Organization Ltd)");
+    expect(refund).toContain("Secured (escrow)");
+    expect(refund).not.toContain("Requester");
+    // 半角括号，不用全角。
+    expect(payment).not.toContain("Organization（");
+    expect(refund).not.toContain("Organization（");
+  });
+
+  it("zh-CN：企业单首付行与退款行的 Requester 一侧都是 企业（企业名），不是 发单方", () => {
+    const html = renderPage("zh-CN", {
+      rows: orgDirectionRows(),
+      totals: ZERO_TOTALS,
+      organizationName: "Demo Organization Ltd",
+    });
+
+    const payment = directionCellOf(html, PAYMENT_AT);
+    const refund = directionCellOf(html, REFUND_AT);
+    expect(payment).toContain("企业（Demo Organization Ltd）");
+    expect(payment).toContain("托管");
+    expect(payment).not.toContain("发单方");
+    expect(refund).toContain("企业（Demo Organization Ltd）");
+    expect(refund).toContain("托管");
+    expect(refund).not.toContain("发单方");
+    // 全角括号，不用半角。
+    expect(payment).not.toContain("企业 (");
+    expect(refund).not.toContain("企业 (");
+  });
+
+  it("en：个人单（没有 organizationName）Direction 仍是 Requester → Secured (escrow)", () => {
+    const html = renderPage("en", {
+      rows: orgDirectionRows(),
+      totals: ZERO_TOTALS,
+    });
+
+    expect(directionCellOf(html, PAYMENT_AT)).toBe(
+      "Requester → Secured (escrow)",
+    );
+    expect(directionCellOf(html, REFUND_AT)).toBe(
+      "Secured (escrow) → Requester",
+    );
+    expect(html).not.toContain("Organization (");
+  });
+
+  it("zh-CN：个人单（没有 organizationName）Direction 仍是 发单方 → 托管", () => {
+    const html = renderPage("zh-CN", {
+      rows: orgDirectionRows(),
+      totals: ZERO_TOTALS,
+    });
+
+    expect(directionCellOf(html, PAYMENT_AT)).toBe("发单方 → 托管");
+    expect(directionCellOf(html, REFUND_AT)).toBe("托管 → 发单方");
+    expect(html).not.toContain("企业（");
   });
 });
 

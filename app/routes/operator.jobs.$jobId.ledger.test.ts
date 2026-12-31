@@ -1252,3 +1252,75 @@ describe("/operator/jobs/:jobId/ledger loader：网关外退回抵扣差额（#3
     expect(eventsSpy).toHaveBeenCalledTimes(2);
   });
 });
+
+describe("/operator/jobs/:jobId/ledger loader：企业单下发企业名（LEDG-013）", () => {
+  /** 造一张 Organization 名下、带首付分录的 Job（ADR 0007：requesterId
+   *  是 orgId、publishedBy 记发布 Member）。 */
+  async function seedOrgJobWithEntries() {
+    const repo = state.repo!;
+    await repo.createUser({
+      id: "requester-1",
+      phone: "+64210000001",
+      role: "requester",
+    });
+    const org = await repo.createOrganizationWithAdmin(
+      { name: "Demo Organization Ltd", nzbn: "9429035681001", createdAt: new Date("2027-01-01T00:00:00Z") },
+      "requester-1",
+    );
+    const job = await repo.saveJob({
+      requesterId: org.id,
+      publishedBy: "requester-1",
+      title: "Org garden tidy-up",
+      description: { text: "Trim the hedge", lang: "en" },
+      price: 12000,
+      timeWindow: {
+        start: new Date("2027-01-08T20:00:00Z"),
+        end: new Date("2027-01-08T22:00:00Z"),
+      },
+      status: "open",
+      publishedAt: new Date("2027-01-01T00:00:00Z"),
+    });
+    await repo.appendLedgerEntry({
+      at: new Date("2027-01-01T01:00:00Z"),
+      from: `REQUESTER:${org.id}`,
+      to: `SECURED:${job.id}`,
+      amount: 14400,
+      jobId: job.id,
+      memo: "Secured Amount",
+    });
+    return job;
+  }
+
+  it("Organization 名下的 Job：下发 organizationName，行仍是 requester 侧的普通种类", async () => {
+    const { route } = await loadRoute();
+    const job = await seedOrgJobWithEntries();
+    const cookie = await createOperator(
+      "operator-1",
+      "+64210000004",
+      "finance",
+    );
+
+    const data = await route.loader(loaderArgs(job.id, { Cookie: cookie }));
+
+    expect(data.organizationName).toBe("Demo Organization Ltd");
+    // 只加企业名，行结构不变：首付行的 fromKind / toKind 仍是种类值，
+    // 账户原文（REQUESTER:<orgId>）不下发。
+    expect(data.rows[0]!.fromKind).toBe("requester");
+    expect(data.rows[0]!.toKind).toBe("secured");
+    expect(JSON.stringify(data)).not.toContain("REQUESTER:");
+  });
+
+  it("个人单：不下发 organizationName", async () => {
+    const { route } = await loadRoute();
+    const job = await seedJobWithEntries();
+    const cookie = await createOperator(
+      "operator-1",
+      "+64210000004",
+      "finance",
+    );
+
+    const data = await route.loader(loaderArgs(job.id, { Cookie: cookie }));
+
+    expect(data.organizationName).toBeUndefined();
+  });
+});
