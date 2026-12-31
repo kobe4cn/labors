@@ -8434,6 +8434,49 @@ describe("refundDispatchRule 的 jobRefunded 通知（#2886）", () => {
       { userId: "r1", event: { kind: "jobRefunded", jobId: job.id } },
     ]);
   });
+
+  it("已落库差额挂在另一个 PI 上且没被吸收、本轮差额全部被吸收：不发 jobRefunded（#3717）", async () => {
+    const { clock, repo, payments, marketplace, notifier } = await setup();
+    vi.spyOn(console, "error").mockImplementation(() => {});
+    const { job, intentId } = await publishPaid(marketplace, payments, "r1");
+    // 原 PI 上网关外 succeeded 退 50.00；80.00 的分录本轮差额 25.00，
+    // 全部被吸收
+    await repo.recordGatewayRefundEvent({
+      refundId: "re_manual_3717_cross_pi",
+      paymentIntentId: intentId,
+      amount: 5_000,
+      origin: "external",
+      status: "succeeded",
+      at: NOW,
+    });
+    await appendRefundEntry(repo, job.id, "r1", 8_000);
+    // 加价 Top-up 的 PI 在分录之后才生效，不是本轮分录的来源；早先在
+    // 它上面落库的 10.00 差额没有网关外退款吸收
+    const topUp = await applyPaidTopUp(
+      repo,
+      payments,
+      job.id,
+      10_000,
+      { amount: 1_000, fee: 50 },
+      new Date(NOW.getTime() + 60_000),
+    );
+    await repo.recordGatewayRefundShortfall({
+      ledgerEntryId: randomUUID(),
+      jobId: job.id,
+      paymentIntentId: topUp.paymentIntentId,
+      entryAmount: 1_000,
+      refundedAmount: 0,
+      shortfall: 1_000,
+    });
+
+    clock.advance(3_600_000);
+    await marketplace.advanceToNow();
+
+    expect(payments.refunds).toEqual([
+      expect.objectContaining({ paymentIntentId: intentId, amount: 5_500 }),
+    ]);
+    expect(notifier.items).toEqual([]);
+  });
 });
 
 // #3633（#3631 拆 1）：Stripe 明确拒绝创建退款（卡错误、参数错误这类

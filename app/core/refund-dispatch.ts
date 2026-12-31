@@ -1213,38 +1213,49 @@ export function refundDispatchRule(deps: {
           }
         }
       }
-      // 本轮只因写差额被挡的 Job（#3717，#3656 方案 A 读侧抵扣）：本轮
-      // 差额加上已落库的该 Job 的差额，按 PaymentIntent 和 succeeded、
-      // 未登记的网关外退款额度比。每个 PI 的差额都被吸收（≤ 额度）的 Job
-      // 算退完，补进 refundedJobs 照常发 jobRefunded；分录全是 shortfall
-      // 的 Job 原本不会进 refundedJobs，由这里补。没吸收完的（部分吸收、
-      // pending 未确认、登记过的网关外退款不算额度）加回 blockedJobs，
-      // 不发。gatewayRefundEvents 与 recordedReferences 都是开轮已读的
-      // 数据，outcomes.shortfalls 也来自开轮那次 listGatewayRefundOutcomes
-      // （本轮写的差额在 shortfallByJob 里），不新增查询
+      // 本轮只因写差额被挡的 Job（#3717，#3656 方案 A 读侧抵扣）：先按
+      // PaymentIntent 合并该 Job 的本轮差额与已落库的全部差额（落库差额
+      // 挂在本轮没出差额的 PI 上也算），再逐个 PI 和 succeeded、未登记的
+      // 网关外退款额度比，口径同 webhook 补发入口。每个 PI 的差额都被
+      // 吸收（≤ 额度）的 Job 算退完，补进 refundedJobs 照常发
+      // jobRefunded；分录全是 shortfall 的 Job 原本不会进 refundedJobs，
+      // 由这里补。没吸收完的（部分吸收、pending 未确认、登记过的网关外
+      // 退款不算额度）加回 blockedJobs，不发。gatewayRefundEvents 与
+      // recordedReferences 都是开轮已读的数据，outcomes.shortfalls 也来自
+      // 开轮那次 listGatewayRefundOutcomes（本轮写的差额在
+      // shortfallByJob 里），不新增查询
       if (shortfallByJob.size > 0) {
         const externalByIntent = succeededExternalByIntent(
           gatewayRefundEvents,
           recordedReferences,
         );
-        for (const [jobId, shortfallsThisRound] of shortfallByJob) {
-          let absorbed = true;
-          for (const [intentId, shortfallThisRound] of shortfallsThisRound) {
-            const recordedShortfall = gatewayRefundOutcomes.shortfalls
-              .filter(
-                (record) =>
-                  record.jobId === jobId &&
-                  record.paymentIntentId === intentId,
-              )
-              .reduce((total, record) => total + record.shortfall, 0);
-            if (
-              shortfallThisRound + recordedShortfall >
-              (externalByIntent.get(intentId) ?? 0)
-            ) {
-              absorbed = false;
-              break;
-            }
+        // 已落库差额按 jobId → PI 预先汇总一次
+        const recordedShortfallByJob = new Map<string, Map<string, Cents>>();
+        for (const record of gatewayRefundOutcomes.shortfalls) {
+          if (!shortfallByJob.has(record.jobId)) {
+            continue;
           }
+          const byIntent =
+            recordedShortfallByJob.get(record.jobId) ??
+            new Map<string, Cents>();
+          byIntent.set(
+            record.paymentIntentId,
+            (byIntent.get(record.paymentIntentId) ?? 0) + record.shortfall,
+          );
+          recordedShortfallByJob.set(record.jobId, byIntent);
+        }
+        for (const [jobId, shortfallsThisRound] of shortfallByJob) {
+          const totalByIntent = new Map(recordedShortfallByJob.get(jobId));
+          for (const [intentId, shortfall] of shortfallsThisRound) {
+            totalByIntent.set(
+              intentId,
+              (totalByIntent.get(intentId) ?? 0) + shortfall,
+            );
+          }
+          const absorbed = [...totalByIntent].every(
+            ([intentId, shortfall]) =>
+              shortfall <= (externalByIntent.get(intentId) ?? 0),
+          );
           if (absorbed) {
             refundedJobs.add(jobId);
           } else {
