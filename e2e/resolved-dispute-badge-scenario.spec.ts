@@ -50,7 +50,6 @@ import {
   type BrowserContext,
   type Locator,
   type Page,
-  type TestInfo,
 } from "@playwright/test";
 
 import type { Job } from "../app/core/ports";
@@ -118,7 +117,6 @@ const PERSONAL_JOB_TITLE = "E2E badge 3655 personal job";
 const ORG_JOB_TITLE = "E2E badge 3655 org job";
 
 /** #3655 验收的两台手机（机型表写法同 payment-fee-refund #3020）。 */
-type Viewport = { width: number; height: number };
 const DEVICES = [
   { key: "iphone15", viewport: { width: 393, height: 852 }, dpr: 3 },
   { key: "pixel8", viewport: { width: 412, height: 915 }, dpr: 2.625 },
