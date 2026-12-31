@@ -18,6 +18,8 @@ import { createRoutesStub } from "react-router";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
 import type { JobStatus, OperatorPermission } from "../core/ports";
+import { t } from "../i18n";
+import { requesterStatusKey } from "../requester/status-label";
 import { allMaliciousStrings } from "../test/malicious-inputs";
 import {
   catchThrown,
@@ -27,6 +29,7 @@ import {
   workerRouteRepositoryModule,
   workerRouteState,
 } from "../test/worker-routes";
+import type { CommonBadgeStatus } from "../ui/status-badge";
 import type { Route } from "./+types/requester.organizations.$orgId.jobs";
 
 import { commitLogin } from "../auth/session.server";
@@ -658,5 +661,239 @@ describe("/requester/organizations/:orgId/jobs：手机卡片列表与桌面表�
     // zh-CN 金额串（formatNzd 按语言格式化，前缀 NZ$）。
     expect(list).toContain("450");
     expect(list).toContain("90");
+  });
+});
+
+describe("/requester/organizations/:orgId/jobs loader：Dispute 结案徽章（#3652，#3641 拆 2）", () => {
+  /**
+   * 本组织名下一张 disputed 单 + Dispute 记录；resolved = true 时资金
+   * 裁决提交后经财务确认结案（resolvedAt 已设）。造数直接走 store 层
+   * （写法同 requester.jobs.test.ts 的 seedDisputedJob）：列表徽章只看
+   * 记录，不走命令层的权限判断。Organization 单的 requesterId 是
+   * orgId（ADR 0007）。
+   */
+  async function seedOrgDisputedJob(
+    orgId: string,
+    title: string,
+    resolved: boolean,
+  ) {
+    const repo = workerRouteState.repo!;
+    // 先调一次 getServerDisputes 建出懒加载单例，disputeStore 才有值。
+    // 动态 import：顶部的 vi.mock 工厂要等 worker-routes 的绑定初始化
+    // 后才能调用，静态导入会在初始化前触发工厂（ReferenceError）。
+    const { getServerDisputes } = await import("../core/marketplace.server");
+    getServerDisputes();
+    const store = workerRouteState.disputeStore!;
+    const job = await repo.saveJob({
+      requesterId: orgId,
+      title,
+      description: { text: "Disputed work", lang: "en" },
+      price: 12000,
+      timeWindow: {
+        start: new Date("2027-01-08T20:00:00Z"),
+        end: new Date("2027-01-08T22:00:00Z"),
+      },
+      status: "open",
+      publishedAt: new Date("2027-01-01T00:00:00Z"),
+    });
+    const claimed = await repo.claimJob(
+      job.id,
+      "worker-2",
+      new Date("2027-01-09T00:00:00Z"),
+    );
+    if (claimed === undefined) {
+      throw new Error("claimJob 意外返回 undefined");
+    }
+    const disputed = await repo.transitionAssignment(
+      {
+        ...claimed,
+        status: "disputed",
+        disputedAt: new Date("2027-01-09T01:00:00Z"),
+      },
+      // claimJob 刚建出的行：grabbed、没有 rejections / variations、没争议过
+      { status: "grabbed", rejections: 0, variations: 0, variationPending: false, disputed: false },
+    );
+    if (disputed === undefined) {
+      throw new Error("transitionAssignment(disputed) 意外返回 undefined");
+    }
+    await store.create({ assignmentId: claimed.id, jobId: job.id, photoRefs: [] });
+    if (resolved) {
+      const submittedAt = new Date("2026-12-20T08:00:00.000Z");
+      await store.submitVerdict(claimed.id, {
+        verdictKind: "refundRequester",
+        submittedBy: "operator-1",
+        submittedAt,
+      });
+      const confirmedAt = new Date("2026-12-20T09:00:00.000Z");
+      await store.confirmWithEntries(
+        claimed.id,
+        {
+          confirmedBy: "operator-finance",
+          confirmedAt,
+          resolvedAt: confirmedAt,
+          expectedSubmittedAt: submittedAt,
+        },
+        [],
+      );
+    }
+    return { job, assignmentId: claimed.id };
+  }
+
+  it("已结案 disputed 行徽章为 Resolved / 已结案，未结案的仍 In dispute / Dispute 中，与详情页同一口径", async () => {
+    const { loader, commitLogin } = await loadRoute();
+    const org = await seedOrgActors();
+    const resolved = await seedOrgDisputedJob(org.id, "Org resolved job", true);
+    const unresolved = await seedOrgDisputedJob(
+      org.id,
+      "Org unresolved job",
+      false,
+    );
+    const cookie = await commitLogin(new Request("http://x/"), "requester-1");
+
+    const data = await loader(loaderArgs(org.id, { Cookie: cookie }));
+
+    // 先断言行存在且唯一，再按元素断言状态（#1101）。
+    const resolvedRows = data.rows.filter((row) => row.id === resolved.job.id);
+    const unresolvedRows = data.rows.filter(
+      (row) => row.id === unresolved.job.id,
+    );
+    expect(resolvedRows).toHaveLength(1);
+    expect(unresolvedRows).toHaveLength(1);
+    expect(resolvedRows[0]!.status).toBe("disputeResolved");
+    expect(unresolvedRows[0]!.status).toBe("disputed");
+    // 徽章文案按元素断言（组件渲染 t(lang, requesterStatusKey(status,
+    // isDelivery))）：结案行 Resolved、未结案行 In dispute，与详情页
+    // common.status.* 同一份文案。
+    expect(
+      t(
+        "en",
+        requesterStatusKey(
+          resolvedRows[0]!.status as CommonBadgeStatus,
+          resolvedRows[0]!.isDelivery,
+        ),
+      ),
+    ).toBe("Resolved");
+    expect(
+      t(
+        "en",
+        requesterStatusKey(
+          unresolvedRows[0]!.status as CommonBadgeStatus,
+          unresolvedRows[0]!.isDelivery,
+        ),
+      ),
+    ).toBe("In dispute");
+    // 中文：结案行「已结案」、未结案行「Dispute 中」（本票不改未结案文案）。
+    expect(
+      t(
+        "zh-CN",
+        requesterStatusKey(
+          resolvedRows[0]!.status as CommonBadgeStatus,
+          resolvedRows[0]!.isDelivery,
+        ),
+      ),
+    ).toBe("已结案");
+    expect(
+      t(
+        "zh-CN",
+        requesterStatusKey(
+          unresolvedRows[0]!.status as CommonBadgeStatus,
+          unresolvedRows[0]!.isDelivery,
+        ),
+      ),
+    ).toBe("Dispute 中");
+  });
+
+  it("resolvedAssignmentIds 每次请求恰好调 1 次、只传本组织 disputed 行的当前 Assignment id，不随全表 Assignment / Dispute 数增长（#3652）", async () => {
+    const { loader, commitLogin } = await loadRoute();
+    const org = await seedOrgActors();
+    const resolved = await seedOrgDisputedJob(org.id, "Org resolved job", true);
+    const unresolved = await seedOrgDisputedJob(
+      org.id,
+      "Org unresolved job",
+      false,
+    );
+    const store = workerRouteState.disputeStore!;
+    const spy = vi.spyOn(store, "resolvedAssignmentIds");
+    const cookie = await commitLogin(new Request("http://x/"), "requester-1");
+
+    const runLoader = async () => {
+      spy.mockClear();
+      return await loader(loaderArgs(org.id, { Cookie: cookie }));
+    };
+
+    const withFew = await runLoader();
+    expect(spy).toHaveBeenCalledTimes(1);
+    expect([...spy.mock.calls[0]![0]].sort()).toEqual(
+      [resolved.assignmentId, unresolved.assignmentId].sort(),
+    );
+    expect(withFew.rows).toHaveLength(2);
+
+    // 100 张别人的 disputed 单（各自带一条未结案的记录，requesterId 是
+    // 个人用户、不属于本组织）：都不在本组织的行里，调用次数与传入 id
+    // 都不变（#1101）。
+    const repo = workerRouteState.repo!;
+    for (const slot of Array.from({ length: 100 }, (_, i) => i + 1)) {
+      const job = await repo.saveJob({
+        requesterId: "requester-outsider",
+        title: `Someone else's job ${slot}`,
+        description: { text: "Not yours", lang: "en" },
+        price: 9000,
+        timeWindow: {
+          start: new Date("2027-01-08T20:00:00Z"),
+          end: new Date("2027-01-08T22:00:00Z"),
+        },
+        status: "open",
+        publishedAt: new Date("2027-01-02T00:00:00Z"),
+      });
+      const claimed = await repo.claimJob(
+        job.id,
+        "worker-2",
+        new Date("2027-01-09T00:00:00Z"),
+      );
+      if (claimed === undefined) {
+        throw new Error(`claimJob(第 ${slot} 张) 意外返回 undefined`);
+      }
+      await repo.transitionAssignment(
+        {
+          ...claimed,
+          status: "disputed",
+          disputedAt: new Date("2027-01-09T01:00:00Z"),
+        },
+        { status: "grabbed", rejections: 0, variations: 0, variationPending: false, disputed: false },
+      );
+      await store.create({ assignmentId: claimed.id, jobId: job.id, photoRefs: [] });
+    }
+
+    const withMany = await runLoader();
+    expect(spy).toHaveBeenCalledTimes(1);
+    expect([...spy.mock.calls[0]![0]].sort()).toEqual(
+      [resolved.assignmentId, unresolved.assignmentId].sort(),
+    );
+    expect(withMany.rows).toHaveLength(2);
+  });
+
+  it("非成员 Requester：页面与 .data 请求都 403，不调 resolvedAssignmentIds（#3652）", async () => {
+    const { loader, commitLogin } = await loadRoute();
+    const org = await seedOrgActors();
+    // 造一行 disputed：若有人把查 Dispute 挪到门禁之前，spy 就会被意外
+    // 调用——没有这行时 ids 为空，挡不住顺序错误。
+    await seedOrgDisputedJob(org.id, "Org disputed job", false);
+    const spy = vi.spyOn(
+      workerRouteState.disputeStore!,
+      "resolvedAssignmentIds",
+    );
+    const cookie = await commitLogin(
+      new Request("http://x/"),
+      "requester-outsider",
+    );
+
+    for (const dataRequest of [false, true]) {
+      spy.mockClear();
+      const caught = await catchThrown(() =>
+        loader(loaderArgs(org.id, { Cookie: cookie }, { dataRequest })),
+      );
+      expect((caught as { init?: ResponseInit }).init?.status).toBe(403);
+      expect(spy).not.toHaveBeenCalled();
+    }
   });
 });

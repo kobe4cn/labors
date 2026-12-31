@@ -1228,17 +1228,23 @@ describe("/requester/jobs loader：按 Job 批量读账本（#3573）", () => {
 
 describe("/requester/jobs loader：Dispute 结案徽章（#3651，#3641 拆 1）", () => {
   /**
-   * 本人名下一张 disputed 单 + Dispute 记录；resolved = true 时资金裁决
-   * 提交后经财务确认结案（resolvedAt 已设）。造数直接走 store 层（写法
+   * 一张 disputed 单 + Dispute 记录；resolved = true 时资金裁决
+   * 提交后经财务确认结案（resolvedAt 已设）。requesterId 默认本人
+   * （requester-1），传 orgId 时是企业单（requesterId = orgId，ADR 0007）。
+   * 造数直接走 store 层（写法
    * 同 dispute-contract.ts）：列表徽章只看记录，不走命令层的权限判断。
    */
-  async function seedDisputedJob(title: string, resolved: boolean) {
+  async function seedDisputedJob(
+    title: string,
+    resolved: boolean,
+    requesterId = "requester-1",
+  ) {
     const repo = state.repo!;
     // 先建出懒加载单例，disputesState.store 才有值
     getServerDisputes();
     const store = disputesState.store!;
     const job = await repo.saveJob({
-      requesterId: "requester-1",
+      requesterId,
       title,
       description: { text: "Disputed work", lang: "en" },
       price: 12000,
@@ -1316,6 +1322,45 @@ describe("/requester/jobs loader：Dispute 结案徽章（#3651，#3641 拆 1）
     // 中文同理（切到中文徽章为「已结案」）
     expect(t("zh-CN", requesterStatusKey(resolvedRows[0]!.status as CommonBadgeStatus, resolvedRows[0]!.isDelivery))).toBe("已结案");
     // 未结案行的中文文案是字典现值「Dispute 中」（本票不改未结案文案）
+    expect(t("zh-CN", requesterStatusKey(unresolvedRows[0]!.status as CommonBadgeStatus, unresolvedRows[0]!.isDelivery))).toBe("Dispute 中");
+  });
+
+  it("企业单（requesterId=orgId）走个人单同一份 merged 数据：已结案行显示 Resolved / 已结案，未结案行仍 In dispute / Dispute 中（#3652）", async () => {
+    const { requesterJobs, cookie } = await loginWithPersonalJob();
+    const organization = await state.repo!.createOrganizationWithAdmin(
+      { name: "Kiwi Builders Ltd", nzbn: "9429035681278", createdAt: new Date() },
+      "requester-1",
+    );
+    const resolved = await seedDisputedJob(
+      "Org resolved job",
+      true,
+      organization.id,
+    );
+    const unresolved = await seedDisputedJob(
+      "Org unresolved job",
+      false,
+      organization.id,
+    );
+
+    const data = (await requesterJobs.loader(
+      getJobsLoaderArgs({ Cookie: cookie }),
+    )) as unknown as {
+      rows: Array<{ id: string; status: string; isDelivery: boolean }>;
+    };
+
+    // 先断言行存在且唯一，再按元素断言状态（#1101）
+    const resolvedRows = data.rows.filter((row) => row.id === resolved.job.id);
+    const unresolvedRows = data.rows.filter(
+      (row) => row.id === unresolved.job.id,
+    );
+    expect(resolvedRows).toHaveLength(1);
+    expect(unresolvedRows).toHaveLength(1);
+    expect(resolvedRows[0]!.status).toBe("disputeResolved");
+    expect(unresolvedRows[0]!.status).toBe("disputed");
+    // 徽章文案按元素断言，与个人单、Org jobs 列表同一份文案。
+    expect(t("en", requesterStatusKey(resolvedRows[0]!.status as CommonBadgeStatus, resolvedRows[0]!.isDelivery))).toBe("Resolved");
+    expect(t("en", requesterStatusKey(unresolvedRows[0]!.status as CommonBadgeStatus, unresolvedRows[0]!.isDelivery))).toBe("In dispute");
+    expect(t("zh-CN", requesterStatusKey(resolvedRows[0]!.status as CommonBadgeStatus, resolvedRows[0]!.isDelivery))).toBe("已结案");
     expect(t("zh-CN", requesterStatusKey(unresolvedRows[0]!.status as CommonBadgeStatus, unresolvedRows[0]!.isDelivery))).toBe("Dispute 中");
   });
 
