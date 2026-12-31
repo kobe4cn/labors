@@ -23067,6 +23067,70 @@ describe("confirmTopUp：Variation Top-up 到账（#1989）", () => {
     ).toEqual(assignment.variations);
   });
 
+  it("事件 PI 一致但金额差 1 分：打同一个告警返回，不退款、不改状态、不记账（SYS-041）", async () => {
+    const {
+      marketplace,
+      repo,
+      payments,
+      notifier,
+      assignment,
+      topUpId,
+      paymentIntentId,
+    } = await seedPendingVariationOn();
+    const ledgerBefore = await marketplace.getLedger();
+    const notificationsBefore = notifier.items.length;
+    const refundSpy = vi.spyOn(payments, "refund");
+    const error = vi.spyOn(console, "error").mockImplementation(() => {});
+
+    try {
+      // 事件金额比 Top-up 记录上的三项合计（amount + fee，paymentFee 0）
+      // 少 1 分
+      await marketplace.confirmTopUp(topUpId, paymentIntentId, {
+        amount: VARIATION_AMOUNT + VARIATION_FEE - 1,
+        currency: "nzd",
+      });
+      // 整行与 intent 不一致同一文案：只有 topUpId 与 intentId
+      expect(error.mock.calls).toEqual([
+        [
+          `[ops-alert] topup-intent-mismatch topUpId=${topUpId} intentId=${paymentIntentId}`,
+        ],
+      ]);
+    } finally {
+      error.mockRestore();
+    }
+
+    expect(refundSpy).not.toHaveBeenCalled();
+    expect(await marketplace.getLedger()).toEqual(ledgerBefore);
+    expect(notifier.items).toHaveLength(notificationsBefore);
+    expect((await repo.getTopUp(topUpId))?.status).toBe("pending");
+    // Variation 状态不变
+    expect(
+      (await marketplace.getAssignment(assignment.id))?.variations,
+    ).toEqual(assignment.variations);
+  });
+
+  it("事件 PI 一致且金额币种一致：照常批准记账（SYS-041 正向对照，charged 传 webhook 形状）", async () => {
+    const { marketplace, repo, clock, job, topUpId, paymentIntentId } =
+      await seedPendingVariationOn();
+    clock.advance(90 * 1000);
+    const now = clock.now();
+
+    await marketplace.confirmTopUp(topUpId, paymentIntentId, {
+      amount: VARIATION_AMOUNT + VARIATION_FEE,
+      currency: "nzd",
+    });
+
+    expect((await repo.getTopUp(topUpId))?.status).toBe("applied");
+    const entries = await marketplace.getLedger();
+    expect(entries.slice(-2).map((e) => [e.amount, e.memo])).toEqual([
+      [VARIATION_AMOUNT, "Variation"],
+      [VARIATION_FEE, "Variation Service Fee"],
+    ]);
+    expect(entries.slice(-1)[0]?.at).toEqual(now);
+    // Variation 不改 Job 价格（ADR 0004：差额在 Acceptance 计入 Worker 应付）
+    expect((await marketplace.getJob(job.id))?.price).toBe(10_000);
+  });
+
   it("Variation 已被拒：全额退回，Top-up 转 refunded，Variation 状态不变、账本不变、不发批准通知", async () => {
     const {
       marketplace,
@@ -24814,15 +24878,35 @@ describe("confirm / fail 核对 paymentIntentId，乱序时 paymentFailed 转回
       expect(notifier.items).toEqual([]);
     });
 
-    it("记录已有同一个 intent：核对以 intent 为准，金额币种不符、没带 charged 都照常推进", async () => {
+    it("记录已有同一个 intent：没带 charged 照常推进（进程内可信调用）；金额币种不符不推进、打 payment-intent-mismatch（SYS-041）", async () => {
       const { marketplace, repo } = await setup();
       const jobId = await jobWithoutIntent(repo);
       await repo.setJobPaymentIntent(jobId, "pi_mine");
 
-      await marketplace.confirmJobPayment(jobId, "pi_mine", { amount: 1, currency: "aud" });
-      await marketplace.failJobPayment(jobId, "pi_mine", undefined, { amount: 1, currency: "aud" });
-
+      // 没带 charged：进程内可信调用（Fake 网关、对账），不核对金额币种
+      await marketplace.confirmJobPayment(jobId, "pi_mine");
       expect((await marketplace.getJob(jobId))?.status).toBe("open");
+      expect(await marketplace.getLedger()).toHaveLength(2);
+
+      // 另一单：intent 一致但金额币种不符（SYS-041）——不推进、打告警
+      const jobId2 = await jobWithoutIntent(repo);
+      await repo.setJobPaymentIntent(jobId2, "pi_mine2");
+      const error = vi.spyOn(console, "error").mockImplementation(() => {});
+      try {
+        await marketplace.confirmJobPayment(jobId2, "pi_mine2", {
+          amount: 1,
+          currency: "aud",
+        });
+        expect(error.mock.calls).toEqual([
+          [
+            `[ops-alert] payment-intent-mismatch jobId=${jobId2} intentId=pi_mine2 callback=succeeded`,
+          ],
+        ]);
+      } finally {
+        error.mockRestore();
+      }
+      expect((await marketplace.getJob(jobId2))?.status).toBe("pendingPayment");
+      // 账本仍是第一单的两笔，第二单一笔未记
       expect(await marketplace.getLedger()).toHaveLength(2);
     });
 

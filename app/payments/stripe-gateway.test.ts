@@ -28,6 +28,7 @@ import {
 import {
   GatewayIdempotencyConflictError,
   RefundAlreadyCompletedError,
+  RefundRejectedError,
   SetupIntentNotFoundError,
 } from "../core/ports";
 import {
@@ -1045,9 +1046,11 @@ describe("createStripeGateway（不需要密钥的行为）", () => {
   // 离线锁住（sandbox 只看得到结果，看不到请求参数）；错误分类只认
   // charge_already_refunded——Stripe 明确回答「这笔已全额退款」（幂等键
   // 只存 24 小时，过期后的重放网关不再认键），归到端口的
-  // RefundAlreadyCompletedError，webhook 据此回 200、停止重投。其余错误
-  // （别的 invalid_request、网络、鉴权、限流、非 Stripe 错误）原样抛：
-  // 归成「已退款」的话没退成的钱会被当成退了。
+  // RefundAlreadyCompletedError，webhook 据此回 200、停止重投；卡错误与
+  // 别的 invalid_request 是网关受理后明确拒绝，归到端口的
+  // RefundRejectedError（#3633），派发规则据此停止重试。其余错误（网络、
+  // 鉴权、限流、5xx、幂等冲突、非 Stripe 错误）原样抛：请求没被受理或
+  // 结果未知，下一轮重试——归成「已退款」的话没退成的钱会被当成退了。
   describe("退款（离线打桩）", () => {
     const sdk = new Stripe("sk_test_构造不调用 API");
     // ledgerEntryId 为 null（#1416 失败后到账的全额退款没有分录）：
@@ -1181,20 +1184,58 @@ describe("createStripeGateway（不需要密钥的行为）", () => {
       );
     });
 
+    // #3633：网关受理了请求但明确拒绝创建退款——卡错误与参数类错误
+    // （「已全额退款」除外，上面已先行分支）重试只会每轮撞同一个错，
+    // 归一成端口的 RefundRejectedError 让派发规则停止重试；code 带给
+    // 对账的人。
     it.each([
+      {
+        label: "卡错误 StripeCardError",
+        error: new Stripe.errors.StripeCardError({
+          message: "Your card was declined.",
+          code: "card_declined",
+        }),
+        code: "card_declined",
+      },
       {
         label: "code 不是 charge_already_refunded 的 StripeInvalidRequestError",
         error: new Stripe.errors.StripeInvalidRequestError({
           message: "No such payment_intent: 'pi_1341'",
           code: "resource_missing",
         }),
+        code: "resource_missing",
       },
       {
         label: "没带 code 的 StripeInvalidRequestError",
         error: new Stripe.errors.StripeInvalidRequestError({
           message: "Invalid request.",
         }),
+        code: undefined,
       },
+    ])(
+      "refund 遇 $label：抛 RefundRejectedError、code 原样带出，message 不带 intent id（#3633）",
+      async ({ error, code }) => {
+        const create = vi
+          .spyOn(protoOf(sdk.refunds), "create")
+          .mockRejectedValue(error);
+        const gateway = createStripeGateway("sk_test_构造不调用 API");
+
+        const caught: unknown = await gateway
+          .refund(input)
+          .catch((error_: unknown) => error_);
+
+        expect(create).toHaveBeenCalledTimes(1);
+        expect(caught).toBeInstanceOf(RefundRejectedError);
+        // 端口错误的固定文案。Stripe 的原始 message 带 intent id，不能
+        // 带出来：调用方把错误名和 message 记进告警日志。
+        expect((caught as Error).message).toBe(
+          "refund: gateway rejected creating the refund",
+        );
+        expect((caught as RefundRejectedError).code).toBe(code);
+      },
+    );
+
+    it.each([
       {
         label: "网络故障 StripeConnectionError",
         error: new Stripe.errors.StripeConnectionError({
@@ -1213,9 +1254,22 @@ describe("createStripeGateway（不需要密钥的行为）", () => {
           message: "Too many requests.",
         }),
       },
+      {
+        label: "5xx StripeAPIError",
+        error: new Stripe.errors.StripeAPIError({
+          message: "internal error",
+          statusCode: 500,
+        }),
+      },
+      {
+        label: "幂等冲突 StripeIdempotencyError",
+        error: new Stripe.errors.StripeIdempotencyError({
+          message: "Keys for idempotent requests can only be used with the same endpoints.",
+        }),
+      },
       { label: "非 Stripe 错误", error: new Error("boom") },
     ])(
-      "refund 遇其他错误原样抛，不归成「已全额退款」：$label（#1341）",
+      "refund 遇其他错误原样抛（可重试），不归成「已全额退款」或「被拒」：$label（#1341、#3633）",
       async ({ error }) => {
         const create = vi
           .spyOn(protoOf(sdk.refunds), "create")
