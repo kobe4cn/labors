@@ -20,11 +20,13 @@
 // requires_action → succeeded 的迁移」时发：派发当场 succeeded 的退款
 // 由派发规则发过，它的首个 webhook 事件 previousStatus 是 undefined 或
 // succeeded，不会重发。同一 Job 的其他退款仍在途（pending /
-// requires_action）或有差额时不发——等最后一笔确认（或差额落库）的那次
-// 事件再发，一条 Job 只发一条。
+// requires_action）时不发——等最后一笔确认的那次事件再发，一条 Job 只
+// 发一条。有差额记录时原样不发（#2947），#3717 起差额全部被 succeeded、
+// 未登记的网关外退款吸收的照常发（#3656 方案 A 读侧抵扣）。
 
 import { paymentRecipientsFor } from "./marketplace/shared";
 import { opsAlert } from "./ops-alert";
+import { succeededExternalByIntent } from "./refund-ledger";
 import type { Cents } from "./money";
 import type {
   GatewayRefundStatus,
@@ -70,6 +72,7 @@ export interface GatewayRefundNotifyDeps {
     | "findGatewayRefundJobId"
     | "listGatewayRefundOutcomes"
     | "listGatewayRefundParts"
+    | "listExternalGatewayRefundEvents"
     | "getJob"
     | "getOrganization"
     | "getOrganizationMember"
@@ -131,19 +134,47 @@ async function notifyRequesterOfGatewayRefund(
     if (jobId === undefined) {
       return;
     }
-    // 只看这个 Job 已落库的退款：还有别的退款在途或有差额时等下一次
-    // 事件再发（两笔 pending 时最后一笔确认的那次发，一条 Job 一条）。
-    // outcomes / parts 各一条 SQL，不查别的 Job（#1101）
+    // 只看这个 Job 已落库的退款：还有别的退款在途时等下一次事件再发
+    //（两笔 pending 时最后一笔确认的那次发，一条 Job 一条）。outcomes /
+    // parts 各一条 SQL，不查别的 Job（#1101）
     const [outcomes, parts] = await Promise.all([
       deps.repo.listGatewayRefundOutcomes([jobId]),
       deps.repo.listGatewayRefundParts([jobId]),
     ]);
     if (
       outcomes.refunds.some((r) => isUnsettledStatus(r.gatewayStatus)) ||
-      parts.some((part) => isUnsettledStatus(part.gatewayStatus)) ||
-      outcomes.shortfalls.length > 0
+      parts.some((part) => isUnsettledStatus(part.gatewayStatus))
     ) {
       return;
+    }
+    // 有差额时（#3717，#3656 方案 A 读侧抵扣）：每个 PI 的差额合计都被
+    // succeeded、未登记的网关外退款吸收才算退完、照常发；部分吸收或
+    // pending 未确认的不发。额度按 PI 汇总一次查出（只在有差额时多查
+    // 这一条 SQL，#1101）；recordedReferences 用上面已读的 refunds 与
+    // parts 的 reference——财务登记过的网关外退款已在落库记录里，同一
+    // 笔钱只算一次
+    const shortfallsByIntent = new Map<string, Cents>();
+    for (const record of outcomes.shortfalls) {
+      shortfallsByIntent.set(
+        record.paymentIntentId,
+        (shortfallsByIntent.get(record.paymentIntentId) ?? 0) + record.shortfall,
+      );
+    }
+    if (shortfallsByIntent.size > 0) {
+      const externalByIntent = succeededExternalByIntent(
+        await deps.repo.listExternalGatewayRefundEvents([
+          ...shortfallsByIntent.keys(),
+        ]),
+        new Set([
+          ...outcomes.refunds.map((refund) => refund.reference),
+          ...parts.map((part) => part.reference),
+        ]),
+      );
+      for (const [intentId, shortfall] of shortfallsByIntent) {
+        if (shortfall > (externalByIntent.get(intentId) ?? 0)) {
+          return;
+        }
+      }
     }
     const job = await deps.repo.getJob(jobId);
     // 分录都来自这张 Job，正常查得到；查不到就算了，没有收件人可算
