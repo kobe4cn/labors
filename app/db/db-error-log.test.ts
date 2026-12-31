@@ -148,16 +148,22 @@ describe("formatErrorForLog", () => {
       const logged = formatErrorForLog(error);
       expect(logged).toContain("$1");
       expect(logged).toContain("22P02");
-      // #3621 起输出附最多 15 行栈帧；帧行来自本仓调用栈（message /
-      // params 随 stack 头部整段截掉），含换行的用例按非帧行比对，
-      // 其余仍比整段输出。params 段任何用例都不出现。
-      const leakageSurface = /[\r\n]/.test(value)
-        ? logged
-            .split("\n")
-            .filter((line) => !/^\s+at /.test(line))
-            .join("\n")
-        : logged;
-      expect(leakageSurface).not.toContain(value);
+      // #3621 起输出按验收标准附最多 15 行栈帧、必然多行，单独一个 LF
+      // 必然是子串，只有这一条不比整段；其余照旧比整段输出。另对每条
+      // 都核对：帧行恰好是真实 stack 头部之后的前 15 帧（参数里的内容
+      // 没有混进帧），首行（SQL 模板 + cause）不含原值。
+      if (value !== "\n") {
+        expect(logged).not.toContain(value);
+      }
+      const [headLine, ...frameLines] = logged.split("\n");
+      expect(headLine).not.toContain(value);
+      const realFrames = (error.stack ?? "")
+        .slice(`${error.name}: ${error.message}`.length)
+        .split("\n")
+        .filter((line) => /^\s+at /.test(line))
+        .slice(0, 15);
+      expect(frameLines.length).toBeGreaterThan(0);
+      expect(frameLines).toEqual(realFrames);
       expect(logged).not.toContain("params:");
     },
   );
