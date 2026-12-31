@@ -374,7 +374,14 @@ test("场景：Requester 详情页加价、付款页补付到账，Worker 在抢
     await requesterPage
       .getByRole("button", { name: "Update price" })
       .click();
-    await expect(jobPrice).toContainText(LOWERED_PRICE_TEXT);
+    // #3702 起降价后详情页多一张「降价退款」卡（也有一行 Job price）：
+    // 价格明细行的标签在 DOM 里先于它，用 .first() 仍取价格明细那行。
+    await expect(
+      requesterPage
+        .getByText("Job price", { exact: true })
+        .first()
+        .locator(".."),
+    ).toContainText(LOWERED_PRICE_TEXT);
     const jobEntries = (await repo.listLedgerEntries()).filter(
       (entry) => entry.jobId === job.id,
     );
