@@ -86,9 +86,14 @@ import { readFormData } from "../form.server";
 import { isNetworkErrorResult, withNetworkError } from "../form-network-error";
 import { rejectCrossSitePost } from "../http.server";
 // 被发单方取消的 Call-out 金额（#3027）：按账本实付求和，与收入页同一
-// 个函数（取消后不能按费率重算，见 loader 里的注释）。
+// 个函数（取消后不能按费率重算，见 loader 里的注释）。实得金额卡
+//（#3735）也走收入页的 workerAssignmentFunds，两处口径不会分叉。
 import { getServerRepository } from "../db/repository.server";
-import { workerCallOutFeeOnJob } from "../worker/assignment-funds";
+import {
+  BREAKDOWN_KEYS,
+  workerAssignmentFunds,
+  workerCallOutFeeOnJob,
+} from "../worker/assignment-funds";
 import { DEFAULT_MIN_PHOTOS } from "../core/photo-limits";
 import { warrantyEndsAt } from "../core/warranty";
 import {
@@ -463,15 +468,39 @@ export async function loader({ request, params }: Route.LoaderArgs) {
     const fee = callOutFeeFor(job, assignment);
     withdrawCallOutFee = fee === 0 ? null : formatNzd(fee, lang);
   }
-  // 最后一条 Variation 已批准（#1780）：与被拒卡片同一规则只在
-  // checkedIn 显示（本票 decided 评论）；批准是终态，没有 pending
-  // 超时那层口径。只用已加载的 assignment，不加查库。金额在服务端
-  // formatNzd（组件不格式化金额）。
+  // 已批准的 Variation（#1780，#3735 放宽）：checkedIn 照旧只看最后一条；
+  // 已验收（accepted）与 Dispute 结案（资金裁决经财务确认后状态仍停在
+  // disputed，#22 决定 2A）时，已批准的全部以只读卡片保留（金额、说明），
+  // 供与实得金额卡 / Earnings 对照——批准是终态，验收后不会消失。已提交
+  // 完工待验收（evidenceSubmitted）维持不下发：验收口径未定，卡片等验收
+  // 后回来。只用已加载的 assignment，不加查库。金额在服务端 formatNzd
+  //（组件不格式化金额），说明按原文下发（用户内容保存原文与原文语言，
+  // #5；有英文版本带英文版本，VariationNoteText 以英文为准）。
+  const toApprovedCard = (variation: Assignment["variations"][number]) => ({
+    amount: formatNzd(variation.amount, lang),
+    note: variation.note.text,
+    noteLang: variation.note.lang,
+    ...(variation.noteEn === undefined ? {} : { noteEn: variation.noteEn }),
+  });
   const latestVariation = assignment.variations.at(-1);
-  const approvedVariation =
-    assignment.status === "checkedIn" && latestVariation?.status === "approved"
-      ? { amount: formatNzd(latestVariation.amount, lang) }
-      : null;
+  let approvedVariation: Array<{
+    amount: string;
+    note: string;
+    noteLang: string;
+    noteEn?: string;
+  }> = [];
+  if (assignment.status === "checkedIn") {
+    if (latestVariation?.status === "approved") {
+      approvedVariation = [toApprovedCard(latestVariation)];
+    }
+  } else if (
+    assignment.status === "accepted" ||
+    assignment.status === "disputed"
+  ) {
+    approvedVariation = assignment.variations
+      .filter((variation) => variation.status === "approved")
+      .map(toApprovedCard);
+  }
   // 放弃档位（#631 Abandonment 6/9）：确认文案按「现在离 Time Window 开始
   // 多久」分三档，服务端算好下发（不用浏览器时间）；只有 grabbed /
   // checkedIn 可放弃（其余状态 null，页面不渲染放弃入口）。有待批准的
@@ -666,15 +695,46 @@ export async function loader({ request, params }: Route.LoaderArgs) {
   // 退出时查一次账本（两类共用这一次读取）；金额在服务端 formatNzd
   //（组件不格式化金额），为 0（只 Grab 未签到，或签到不在窗口）下发
   // null、页面不加行。
+  // 本单账本读一次（#3735，原 #3577 的窄读不变）：实得金额卡与被取消 /
+  // 免责退出的 Call-out 行（#3027）共用这一份 entries。任何状态都读
+  //（查库次数固定 1 次、不随状态分叉，也不随数据量增长）；没有分录的
+  //（未结算）两处都自然为空。
+  const jobLedgerEntries = await getServerRepository().listLedgerEntriesForJob(
+    job.id,
+  );
   let cancelledCallOutFee: string | null = null;
   if (cancelledByRequester || withdrewPenaltyFree) {
-    const fee = workerCallOutFeeOnJob(
-      user.id,
-      job.id,
-      await getServerRepository().listLedgerEntriesForJob(job.id),
-    );
+    const fee = workerCallOutFeeOnJob(user.id, job.id, jobLedgerEntries);
     cancelledCallOutFee = fee === 0 ? null : formatNzd(fee, lang);
   }
+  // 实得金额与构成（#3735 WRK-065）：口径与收入页按单列表同源——同一个
+  // workerAssignmentFunds（batchLines / payouts 传空数组只影响 status，
+  // 不影响金额），不自己另算（范围说明：不新增计算口径，ADR 0004 只
+  // 展示、不改金额，ADR 0018 价格与 Variation 拆分照账本 memo）。行不
+  // 存在（withdrawn 又没有 Call-out 等）、已锁定（还没结算）或金额为 0
+  //（全额退给发单方等）不下发，页面不渲染卡片。分项只放非 0 项、金额在
+  // 服务端 formatNzd；账本分录与 memo 不下发（memo 含 claimId 与别人的
+  // Worker id，#3446 口径）。
+  const fundRow = workerAssignmentFunds(
+    user.id,
+    [assignment],
+    jobLedgerEntries,
+    [],
+    [],
+    [job],
+  )[0];
+  const earned =
+    fundRow !== undefined && fundRow.status !== "locked" && fundRow.amount !== 0
+      ? {
+          total: formatNzd(fundRow.amount, lang),
+          breakdown: BREAKDOWN_KEYS.filter(
+            (key) => fundRow.breakdown[key] !== 0,
+          ).map((key) => ({
+            key,
+            amount: formatNzd(fundRow.breakdown[key], lang),
+          })),
+        }
+      : null;
   return {
     lang,
     title: job.title,
@@ -785,6 +845,9 @@ export async function loader({ request, params }: Route.LoaderArgs) {
     // 与 cancelledByRequester 互斥（withdrawnAt 守卫分开两类 withdrawn）。
     withdrewPenaltyFree,
     cancelledCallOutFee,
+    // 实得金额与构成（#3735）：合计与分项都已是 formatNzd 的串、分项
+    // key 对应 worker.earnings.list.breakdown.* 的文案键；null 不渲染卡。
+    earned,
   };
 }
 
@@ -2063,7 +2126,7 @@ function WarrantyClaimsCard({
 }
 
 export default function WorkerAssignmentPage() {
-  const { lang, title, translatedTitle, status, timeline, timeWindowText, warrantyEndDate, minPhotos, myRating, canRate, canRaiseDispute, disputeView, disputeStatement, warrantyClaims, beforePhotos, evidence, lastRejection, pendingVariation, rejectedVariation, approvedVariation, withdrawCallOutFee, abandonSeverity, address, isDelivery, pickupReference, dropoff, pickupMapUrl, dropoffMapUrl, cargoSize, cargoWeightKg, pickedUpAt, assignmentId, canCheckIn, checkInOpensAtText, lateCheckInDeadlineText, noShowAtText, noShowDeduction, noShowAppeal, appealWindowClosed, noShowOverturned, checkInTarget, evidenceTarget, chatHistoryOnly, cancelledByRequester, withdrewPenaltyFree, cancelledCallOutFee, reopened } =
+  const { lang, title, translatedTitle, status, timeline, timeWindowText, warrantyEndDate, minPhotos, myRating, canRate, canRaiseDispute, disputeView, disputeStatement, warrantyClaims, beforePhotos, evidence, lastRejection, pendingVariation, rejectedVariation, approvedVariation, withdrawCallOutFee, abandonSeverity, address, isDelivery, pickupReference, dropoff, pickupMapUrl, dropoffMapUrl, cargoSize, cargoWeightKg, pickedUpAt, assignmentId, canCheckIn, checkInOpensAtText, lateCheckInDeadlineText, noShowAtText, noShowDeduction, noShowAppeal, appealWindowClosed, noShowOverturned, checkInTarget, evidenceTarget, chatHistoryOnly, cancelledByRequester, withdrewPenaltyFree, cancelledCallOutFee, earned, reopened } =
     useLoaderData<typeof loader>();
   const actionData = useActionData<typeof clientAction>();
   // 网络中断（#3133、#3217）：按 intent（返修的三个操作再按 claimId）判
@@ -2395,6 +2458,37 @@ export default function WorkerAssignmentPage() {
           </details>
         </div>
       ) : null}
+      {/* 实得金额与构成（#3735 WRK-065）：已结算单在徽章下方显示工人
+          实得金额卡，合计与分项都是 loader 按账本算好的串（与 Earnings
+          按单列表、运营资金流水同一口径）；未结算（锁定中）不下发、
+          不渲染。组件不做金额算术，分项标签复用收入页的六个分项键。 */}
+      {earned !== null && (
+        <Card>
+          <h3 className="text-base font-semibold">
+            {t(lang, "worker.assignment.earned.title")}
+          </h3>
+          <p className="mt-2 text-sm text-muted-foreground">
+            {t(lang, "worker.assignment.earned.total")}
+            <span className="ml-2 text-foreground text-lg font-semibold tabular-nums">
+              {earned.total}
+            </span>
+          </p>
+          {earned.breakdown.map((item) => (
+            <div
+              key={item.key}
+              data-testid={`earned-breakdown-${item.key}`}
+              className="mt-1 text-sm text-muted-foreground"
+            >
+              <span className="whitespace-nowrap">
+                {t(lang, `worker.earnings.list.breakdown.${item.key}`)}
+              </span>{" "}
+              <span className="whitespace-nowrap tabular-nums">
+                {item.amount}
+              </span>
+            </div>
+          ))}
+        </Card>
+      )}
       {/* 设计稿「Assignment 详情」：顶部 Timeline（PageHeader 之后、
           时间窗口 Card 之前）。 */}
       <Card>
@@ -3020,21 +3114,31 @@ export default function WorkerAssignmentPage() {
           </div>
         </Card>
       )}
-      {/* 已批准的 Variation（#1780）：与被拒卡片同一规则只在 checkedIn
-          显示（本票 decided 评论），金额由 loader formatNzd。 */}
-      {approvedVariation && (
-        <Card>
+      {/* 已批准的 Variation（#1780，#3735 放宽）：checkedIn 与已验收 /
+          Dispute 结案都显示（只读卡片，验收后没有操作按钮），金额与
+          说明由 loader 下发；说明照待批准卡片走 VariationNoteText（有
+          英文版本时以英文为准、原文可展开）。 */}
+      {approvedVariation.map((variation, index) => (
+        <Card key={index}>
           <h3 className="text-base font-semibold">
             {t(lang, "worker.assignment.variation.approved.title")}
           </h3>
           <p className="mt-2 text-sm text-muted-foreground">
             {t(lang, "worker.assignment.variation.approved.amountLabel")}
             <span className="ml-2 text-foreground tabular-nums">
-              {approvedVariation.amount}
+              {variation.amount}
             </span>
           </p>
+          <p className="mt-2 text-sm text-muted-foreground">
+            {t(lang, "worker.assignment.variation.pending.noteLabel")}
+          </p>
+          <VariationNoteText
+            lang={lang}
+            original={variation.note}
+            noteEn={variation.noteEn}
+          />
         </Card>
-      )}
+      ))}
       {/* 提出 Variation（#399）：仅 checkedIn 且没有待批准项；普通表单，
           不采集定位（不涉及照片 / 到场）。 */}
       {status === "checkedIn" && pendingVariation === null && (

@@ -407,6 +407,11 @@ const zhCN: Record<keyof typeof enWorker, string> = {
   // checkedIn 显示，金额由 loader formatNzd 后拼接。
   "worker.assignment.variation.approved.title": "Variation 已批准",
   "worker.assignment.variation.approved.amountLabel": "追加金额",
+  // 实得金额卡（#3735 WRK-065）：已结算单的工人实得金额与构成，合计与
+  // 分项金额由 loader formatNzd，分项标签复用 worker.earnings.list.
+  // breakdown.*（按单列表同一套，两处口径对得上）。
+  "worker.assignment.earned.title": "到手金额",
+  "worker.assignment.earned.total": "合计",
   "worker.assignment.variation.withdraw.submit": "免责退出",
   "worker.assignment.variation.withdraw.callOutFee":
     "本次退出可得的 Call-out Fee：",
