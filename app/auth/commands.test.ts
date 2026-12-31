@@ -2707,6 +2707,176 @@ describe("命令门面的角色收口", () => {
     ).toBe(false);
   });
 
+  // #3646（第八轮 G1 mutation）：#3568 的快照改造——pick 里一律按
+  // 「Tier 不放行」判 waiting，事务结束后只在本页有 waiting 行时才调
+  // tierAllowsPriority，把 waiting 行改回 open（opensAt 键一并去掉）。
+  // 这组用例锁三个行为：混页改回、快照丢行不静默、没有 waiting 行不查
+  // Tier。前置断言（newcomer 行带 opensAt）保证夹具真的造出了 waiting
+  // 行，senior 侧的否定断言不会空过（#1101）。
+  it("listOpenJobsPageWithRequesterRating：senior 的同一页混有 Priority Window 的 waiting 行与公开 open 行时，Tier 放行只把 waiting 行改回 open（opensAt 键去掉），open 行其余字段不变（#3646）", async () => {
+    const { repo, marketplace } = setup();
+    // worker-1 持有效 Credential（zeroBars(true) 判到 certified，有
+    // Priority 资格）；worker-2 没有 Credential（最高 skilled，判
+    // waiting）。同一夹具下两条查询互为对照。
+    await createWorker(repo, "worker-1", "+64210000002");
+    await saveWorkerProfileFixture(repo, "worker-1");
+    await createWorker(repo, "worker-2", "+64210000003");
+    await saveWorkerProfileFixture(repo, "worker-2");
+    // 公开阶段的 open 行：发布时还没有 Priority 候选（Tier 规则仍是
+    // 默认，worker-1 判不出 senior / certified），computeOpenPhases 两段
+    // 都为 0 → favoriteUntil = priorityUntil = 发布时刻，直接公开。
+    // 开始时间早，排在前。它必须在 saveTierRules 之前发布，否则发布会
+    // 给它算出 10 分钟 Priority Window，newcomer 看它也是 waiting。
+    const publicJob = await marketplace.publishJob({
+      requesterId: "requester-1",
+      ...publishInput(),
+      address: ADDRESS,
+    });
+    await repo.saveTierRules(zeroBars(true));
+    await repo.createWorkerCredential(
+      createWorkerCredential("worker-1", "wc-3646-a"),
+    );
+    const senior = commandsFor(USERS.worker, marketplace);
+    const newcomer = commandsAs(marketplace, "worker", "worker-2");
+    // Priority Window 内的 waiting 行（非 Favorite）：now === favoriteUntil
+    // 算进入下一阶段、priorityUntil 未到；开始时间晚 4 小时，排在后。
+    const windowStart = new Date(
+      validTimeWindow().start.getTime() + 4 * 3600_000,
+    );
+    const windowJob = await marketplace.publishJob({
+      requesterId: "requester-2",
+      ...publishInput(),
+      address: {
+        street: "3 Test St",
+        suburb: "Mount Wellington",
+        city: "Auckland",
+        postcode: "1060",
+      },
+      timeWindow: {
+        start: windowStart,
+        end: new Date(windowStart.getTime() + 4 * 3600_000),
+      },
+    });
+    const priorityUntil = new Date(NOW.getTime() + 10 * 60_000);
+    await repo.saveJobOpenPhase(windowJob.id, {
+      favoriteUntil: NOW,
+      priorityUntil,
+    });
+    const tierStats = vi.spyOn(repo, "workerTierStats");
+
+    // 前置对照（newcomer）：waiting 行带 opensAt，open 行不带；本页有
+    // waiting 行，Tier 算了一次（只是结果是不放行）。
+    const newcomerPage = await newcomer.listOpenJobsPageWithRequesterRating({
+      sort: "start",
+      page: 1,
+      pageSize: 10,
+    });
+    expect(newcomerPage.rows.map((row) => row.job.id)).toEqual([
+      publicJob.id,
+      windowJob.id,
+    ]);
+    expect(newcomerPage.rows[1].opensAt).toEqual(priorityUntil);
+    expect(newcomerPage.rows[0]).not.toHaveProperty("opensAt");
+    expect(tierStats).toHaveBeenCalledTimes(1);
+    tierStats.mockClear();
+
+    // senior：Tier 放行，两行都不带 opensAt。
+    const seniorPage = await senior.listOpenJobsPageWithRequesterRating({
+      sort: "start",
+      page: 1,
+      pageSize: 10,
+    });
+    // 两行都在（顺序同 newcomer）、id 唯一：改回逻辑不得丢行或重复行。
+    const ids = seniorPage.rows.map((row) => row.job.id);
+    expect(ids).toEqual([publicJob.id, windowJob.id]);
+    expect(new Set(ids).size).toBe(ids.length);
+    expect(seniorPage.rows[0]).not.toHaveProperty("opensAt");
+    expect(seniorPage.rows[1]).not.toHaveProperty("opensAt");
+    // open 行的其余字段（job 视图、评分、toJobKm）与不放行时逐字段一致。
+    expect(seniorPage.rows[0]).toEqual(newcomerPage.rows[0]);
+    // 本页有 waiting 行，Tier 照算（没有 waiting 行的口径见下一个用例）。
+    expect(tierStats).toHaveBeenCalledTimes(1);
+  });
+
+  it("listOpenJobsPageWithRequesterRating：本页没有 waiting 行时一次都不算 Tier（#3646）", async () => {
+    const { repo, marketplace } = setup();
+    await createWorker(repo, "worker-1", "+64210000002");
+    await saveWorkerProfileFixture(repo, "worker-1");
+    const worker = commandsFor(USERS.worker, marketplace);
+    // 只有一张无阶段记录的公开单：整页没有 waiting 行。
+    const job = await marketplace.publishJob({
+      requesterId: "requester-1",
+      ...publishInput(),
+      address: ADDRESS,
+    });
+    const tierStats = vi.spyOn(repo, "workerTierStats");
+    const page = await worker.listOpenJobsPageWithRequesterRating({
+      sort: "start",
+      page: 1,
+      pageSize: 10,
+    });
+    // 行照常返回（行存在再断言否定项，#1101）。
+    expect(page.rows.map((row) => row.job.id)).toEqual([job.id]);
+    expect(page.rows[0]).not.toHaveProperty("opensAt");
+    // Tier 一次都不算（tierForWorker 的三查里以 workerTierStats 代表）。
+    expect(tierStats).toHaveBeenCalledTimes(0);
+  });
+
+  it("listOpenJobsPageWithRequesterRating：没有资料的 Worker 用空 categoryIds 走端口的空表快路径，返回空列表（#3646）", async () => {
+    const { repo, marketplace } = setup();
+    // 账号存在但没有 Worker 资料：profile undefined，categoryIds 回落
+    // 空数组。
+    await createWorker(repo, "worker-1", "+64210000002");
+    // 库里有可见条件的 open 单：回落值如果被换成别的东西，端口入参
+    // 就不是空数组（结果的空列表两边一样，断言要落在入参上）。
+    await marketplace.publishJob({
+      requesterId: "requester-1",
+      ...publishInput(),
+      address: ADDRESS,
+    });
+    const browseSpy = vi.spyOn(repo, "browseOpenJobs");
+    const worker = commandsFor(USERS.worker, marketplace);
+    const page = await worker.listOpenJobsPageWithRequesterRating({
+      sort: "start",
+      page: 1,
+      pageSize: 10,
+    });
+    expect(page.rows).toEqual([]);
+    // 端口入参是空数组（browseOpenJobs 的空表快路径，#3360）。
+    expect(browseSpy).toHaveBeenCalledTimes(1);
+    expect(browseSpy.mock.calls[0][0]).toEqual([]);
+  });
+
+  it("listOpenJobsPageWithRequesterRating：browseOpenJobs 的快照丢了本页 Job 时抛契约破坏错误，不让 undefined 静默缺行（#3646）", async () => {
+    const { repo, marketplace } = setup();
+    await createWorker(repo, "worker-1", "+64210000002");
+    await saveWorkerProfileFixture(repo, "worker-1");
+    await marketplace.publishJob({
+      requesterId: "requester-1",
+      ...publishInput(),
+      address: ADDRESS,
+    });
+    // 展开 marketplace 只覆盖 browseOpenJobs：快照的 result 照常返回、
+    // pageJobs 置空——候选选了本页 id，但同一快照取不回完整行，命令层
+    // 的防御性断言必须把缺行报出来（#3360 契约）。
+    const broken = commandsFor(USERS.worker, {
+      ...marketplace,
+      browseOpenJobs: async (categoryIds, now, pick) => ({
+        ...(await marketplace.browseOpenJobs(categoryIds, now, pick)),
+        pageJobs: [],
+      }),
+    });
+    await expect(
+      broken.listOpenJobsPageWithRequesterRating({
+        sort: "start",
+        page: 1,
+        pageSize: 10,
+      }),
+    ).rejects.toThrow(
+      /browseOpenJobs 的快照里丢了本页 Job .*（#3360 契约破坏）/,
+    );
+  });
+
   // #1828：可抢列表每行带大约距离（原始 km，suburb 中心点估算，取整
   // 在展示层）。普通单只有 toJobKm；送货单按取货点算 toJobKm、另有
   // pickupToDropoffKm；行里的 Job 走 ADR 0019 的浏览视图（送达
