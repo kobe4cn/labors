@@ -2197,11 +2197,18 @@ export function OfflineTransfersSection({
         lang,
         "operator.refundRegistration.offlineTransfer.column.bankReference",
       ),
+      // 自由文本列单行截断、悬停看全文（#3672）：bankReference 上限 50 字、
+      // note 上限 2000 字，不折行的长串会把 6 列表的 min-content 宽撑出
+      // 1440 视口（#3669 同款修法）。
+      truncate: true,
+      title: (row) => row.bankReference,
       render: (row) => row.bankReference,
     },
     {
       key: "note",
       header: t(lang, "operator.refundRegistration.offlineTransfer.column.note"),
+      truncate: true,
+      title: (row) => row.note,
       render: (row) => row.note,
     },
     {
