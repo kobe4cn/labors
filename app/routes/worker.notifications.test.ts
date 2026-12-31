@@ -759,8 +759,9 @@ describe("Credential 驳回通知文案带驳回理由（#3034 1/2）：Worker �
     ]);
   });
 
-  // #3314：理由末尾自带句末标点时拼接前去掉，不与文案模板自带的
-  // 「。」/「.」重复（三种末尾标点，中英各断言完整文本）。
+  // #3314：理由末尾自带句末标点时不再另补句号，不与文案模板的句尾
+  // 重复（#3648 拆 4：标点原样保留，不去掉也不替换；三种末尾标点，
+  // 中英各断言完整文本，都不能出现「。。」「..」「.。」）。
   it("理由以「。」/「.」/「。。」结尾时，中英文案都不出现重复标点（#3314）", async () => {
     vi.resetModules();
     const { getServerNotifier } = await import("../core/marketplace.server");
@@ -774,18 +775,50 @@ describe("Credential 驳回通知文案带驳回理由（#3034 1/2）：Worker �
     await publishRejection(notifier, "cred-rej-period");
     await publishRejection(notifier, "cred-rej-dot");
     await publishRejection(notifier, "cred-rej-double");
-    // en 部分走机翻（#3536）：译文先去尾标点再插值，同样不出现重复
-    // 标点；zh-CN 部分同语言不翻译，插的是原文。
+    // en 部分走机翻（#3536）：译文原样插值（假译文保留原文标点），同
+    // 样不出现重复标点；zh-CN 部分同语言不翻译，插的是原文。
     expect(await textsOf("en")).toEqual([
-      "Your Credential was rejected: [en] 执照照片模糊，请重拍后重新上传. Please update it and resubmit.",
+      "Your Credential was rejected: [en] 执照照片模糊，请重拍后重新上传。 Please update it and resubmit.",
       "Your Credential was rejected: [en] 照片模糊. Please update it and resubmit.",
-      "Your Credential was rejected: [en] 照片模糊. Please update it and resubmit.",
+      "Your Credential was rejected: [en] 照片模糊。。 Please update it and resubmit.",
     ]);
     expect(await textsOf("zh-CN")).toEqual([
       "你的 Credential 已被驳回，理由：执照照片模糊，请重拍后重新上传。请更新后重新提交。",
-      "你的 Credential 已被驳回，理由：照片模糊。请更新后重新提交。",
-      "你的 Credential 已被驳回，理由：照片模糊。请更新后重新提交。",
+      "你的 Credential 已被驳回，理由：照片模糊.请更新后重新提交。",
+      "你的 Credential 已被驳回，理由：照片模糊。。请更新后重新提交。",
     ]);
+  });
+
+  // #3648 拆 4：理由不改原文句末标点。zh-CN Worker 收到英文理由（无
+  // 译文——翻译上游失败回落原文）：句末的 "." 原样保留，不换成「。」，
+  // 后面也不再补「。」。末尾没有标点的理由照旧补模板语言的句号（上面
+  // zh-CN 用例补「。」、en 用例补「.」已覆盖）。
+  it("zh-CN：英文理由没有译文时原样插入，句末的 . 不换成「。」也不再补「。」（#3648 拆 4）", async () => {
+    vi.resetModules();
+    const { getServerNotifier } = await import("../core/marketplace.server");
+    workerRouteState.translation.translator = {
+      translate: async () => {
+        throw new Error("boom");
+      },
+    };
+    const err = vi.spyOn(console, "error").mockImplementation(() => {});
+    const notifier = getServerNotifier() as FakeNotifier;
+    const reason = "Gas fitting licence has expired.";
+    await seedRejectedCredential("cred-rej-en", reason);
+    await publishRejection(notifier, "cred-rej-en");
+    try {
+      const rows = await rowsOf("zh-CN");
+      expect(rows).toHaveLength(1);
+      expect(rows[0]!.text).toBe(
+        "你的 Credential 已被驳回，理由：Gas fitting licence has expired.请更新后重新提交。",
+      );
+      // 无译文回落：行不带 original（与 #3536 同口径），恰好一行固定
+      // 错误日志。
+      expect(rows[0]!.original).toBeUndefined();
+      expect(err.mock.calls).toEqual([["内容翻译失败，显示原文（Error）"]]);
+    } finally {
+      err.mockRestore();
+    }
   });
 
   it("理由超过 140 个码点：按码点截断加 …，不切坏代理对", async () => {
@@ -904,8 +937,8 @@ describe("Credential 驳回通知文案带驳回理由（#3034 1/2）：Worker �
     }
   });
 
-  // #3536：理由按阅读者语言机翻。en 读中文理由：正文插译文（去尾标点
-  // 与截断口径与原文一致），行带 original（未截断的完整原文）。
+  // #3536：理由按阅读者语言机翻。en 读中文理由：正文插译文（截断与
+  // 句尾口径与原文一致，#3648 拆 4），行带 original（未截断的完整原文）。
   it("中文理由、en 阅读者：正文插英文译文，行带未截断的完整原文（original）", async () => {
     vi.resetModules();
     const { getServerNotifier } = await import("../core/marketplace.server");
@@ -917,10 +950,11 @@ describe("Credential 驳回通知文案带驳回理由（#3034 1/2）：Worker �
     await publishRejection(notifier, "cred-mt-1");
     const rows = await rowsOf("en");
     expect(rows).toHaveLength(1);
-    // RecordingTranslator 的假译文是「[en] 原文」；插值前对译文去尾
-    // 标点。original 是未去标点、未截断的完整原文。
+    // RecordingTranslator 的假译文是「[en] 原文」；译文末尾的「。」
+    // 原样保留（#3648 拆 4），不再另补「.」。original 是未截断的完整
+    // 原文。
     expect(rows[0]!.text).toBe(
-      "Your Credential was rejected: [en] 执照照片模糊，请重拍后重新上传. Please update it and resubmit.",
+      "Your Credential was rejected: [en] 执照照片模糊，请重拍后重新上传。 Please update it and resubmit.",
     );
     expect(rows[0]!.original).toBe(reason);
     // 送去翻译的是完整原文（不去标点、不截断），与「我的」页共用缓存。
@@ -1287,9 +1321,28 @@ describe("Ban 通知带期限与理由（#3314、#3396）：Worker 一侧的双�
     ]);
   });
 
-  it("理由末尾自带句号时去掉，不与模板的句号重复（#3314）", async () => {
+  // #3648 拆 4：理由句末的 "." 原样保留（不去掉、不替换），末尾不再
+  // 另补句号，不与模板的句尾重复（#3314）。
+  it("en：理由末尾自带句号时原样保留，不与模板的句号重复（#3648 拆 4）", async () => {
     expect(await textsOf("en", null, "Repeated no-shows.")).toEqual([
       "The platform has paused you from grabbing new jobs until it lifts the pause. Reason: Repeated no-shows.",
+    ]);
+  });
+
+  // #3648 拆 4：英文理由（句末带 "."）对 zh-CN 阅读者走机翻（#3536，
+  // RecordingTranslator 假译文是「[zh-CN] 原文」）——译文末尾的 "."
+  // 原样保留，不换成「。」、后面也不再补「。」；两条模板（有到期日 /
+  // 无到期日）同样按新规则。
+  it("zh-CN：英文理由带句末 . 时原样保留，有到期日的文案不出现「.。」（#3648 拆 4）", async () => {
+    const expiresAt = new Date("2099-02-01T22:00:00Z");
+    expect(await textsOf("zh-CN", expiresAt, "Repeated no-shows.")).toEqual([
+      `平台已暂停你抢新单，到 2099年2月2日（含当天）为止。理由：[zh-CN] Repeated no-shows.到期后会自动恢复，详情见「我的」页。`,
+    ]);
+  });
+
+  it("zh-CN：英文理由带句末 . 时原样保留，无到期日的文案不出现「.。」（#3648 拆 4）", async () => {
+    expect(await textsOf("zh-CN", null, "Repeated no-shows.")).toEqual([
+      "平台已暂停你抢新单，直到平台解除。理由：[zh-CN] Repeated no-shows.",
     ]);
   });
 

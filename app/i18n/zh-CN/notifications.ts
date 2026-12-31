@@ -83,10 +83,12 @@ const zhCN: Record<keyof typeof enNotifications, string> = {
   "notifications.event.disputeResolved": "工单「{title}」的 Dispute 已裁决完毕。",
   "notifications.event.credentialReviewedVerified": "你的 Credential 已通过核验。",
   "notifications.event.credentialReviewedRejected": "你的 Credential 已被驳回，请更新后重新提交。",
-  // #3034 1/2：被驳回的通知插运营填写的驳回理由（{reason} 由服务端
-  // split/join 替换）；查不到理由时回落上一条不带理由的文案。
+  // #3034 1/2：被驳回的通知插运营填写的驳回理由（{reason}、{reasonEnd}
+  // 由服务端 split/join 替换；{reasonEnd} 是理由末尾的句号——理由自带
+  // 句末标点时为空串，不改原文标点，#3648 拆 4）；查不到理由时回落上
+  // 一条不带理由的文案。
   "notifications.event.credentialReviewedRejectedWithReason":
-    "你的 Credential 已被驳回，理由：{reason}。请更新后重新提交。",
+    "你的 Credential 已被驳回，理由：{reason}{reasonEnd}请更新后重新提交。",
   "notifications.event.assignmentAbandoned": "工人已放弃承接的工单「{title}」，工单重新开放抢单。",
   // 退款去向一句按 #3348 补充：不写金额（#27），Job 价格退、平台服务费不退（ADR 0004）。
   "notifications.event.assignmentAbandonedExpired":
@@ -120,14 +122,14 @@ const zhCN: Record<keyof typeof enNotifications, string> = {
   // 区块显示）；解除后提示区块消失，文案要能单独看懂。
   "notifications.event.workerBanned": "平台已暂停你抢新单，点开查看理由和到期时间。",
   // #3314：Ban 通知带到期日与理由（渲染时读取，不进事件——#27 的红线；
-  // {date} 服务端按语言格式化）。理由末尾标点由服务端去掉，不与模板的
-  // 句号重复。#3396：按这条通知对应的那次 Ban 取（已解除、已到期那次
-  // 的通知照样显示当时的理由与到期日）；对不上 Ban 记录或查询失败时
-  // 回落上面不带理由的原文案。
+  // {date} 服务端按语言格式化）。理由原样保留，句末标点由 {reasonEnd}
+  // 按需补（#3648 拆 4）。#3396：按这条通知对应的那次 Ban 取（已解除、
+  // 已到期那次的通知照样显示当时的理由与到期日）；对不上 Ban 记录或查
+  // 询失败时回落上面不带理由的原文案。
   "notifications.event.workerBannedWithReason":
-    "平台已暂停你抢新单，到 {date}（含当天）为止。理由：{reason}。到期后会自动恢复，详情见「我的」页。",
+    "平台已暂停你抢新单，到 {date}（含当天）为止。理由：{reason}{reasonEnd}到期后会自动恢复，详情见「我的」页。",
   "notifications.event.workerBannedIndefiniteWithReason":
-    "平台已暂停你抢新单，直到平台解除。理由：{reason}。",
+    "平台已暂停你抢新单，直到平台解除。理由：{reason}{reasonEnd}",
   "notifications.event.workerUnbanned": "平台已解除暂停，你可以重新抢单。",
   // 工作权利到期（#2752，ADR 0023）。术语照 GLOSSARY：Work Rights
   // Verification → 工作权利核验，不写「工签认证」；{date} 是签证到期日

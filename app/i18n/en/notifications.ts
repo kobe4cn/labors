@@ -86,11 +86,13 @@ const en = {
     "Your Credential has been verified.",
   "notifications.event.credentialReviewedRejected":
     "Your Credential was rejected. Please update it and submit it again.",
-  // #3034 1/2：被驳回的通知插运营填写的驳回理由（{reason} 由服务端
-  // split/join 替换；理由渲染时批量读取，不进事件——#27 的红线）。查
-  // 不到理由时回落上一条不带理由的文案（notifications-page.server.ts）。
+  // #3034 1/2：被驳回的通知插运营填写的驳回理由（{reason}、{reasonEnd}
+  // 由服务端 split/join 替换；{reasonEnd} 是理由末尾的句号——理由自带
+  // 句末标点时为空串，不改原文标点，#3648 拆 4。理由渲染时批量读取，
+  // 不进事件——#27 的红线）。查不到理由时回落上一条不带理由的文案
+  //（notifications-page.server.ts）。
   "notifications.event.credentialReviewedRejectedWithReason":
-    "Your Credential was rejected: {reason}. Please update it and resubmit.",
+    "Your Credential was rejected: {reason}{reasonEnd} Please update it and resubmit.",
   "notifications.event.assignmentAbandoned":
     'The assignment for job "{title}" was abandoned and the job is open to grab again.',
   // Refund sentence added per #3348: no amounts (#27); Job price refunded, Service Fee not (ADR 0004).
@@ -130,14 +132,14 @@ const en = {
   "notifications.event.workerBanned":
     "The platform has paused you from grabbing new jobs. Open to see the reason and end date.",
   // #3314：Ban 通知带到期日与理由（渲染时读取，不进事件——#27 的红线；
-  // {date} 服务端按语言格式化）。理由末尾标点由服务端去掉，不与模板的
-  // 句号重复。#3396：按这条通知对应的那次 Ban 取（已解除、已到期那次
-  // 的通知照样显示当时的理由与到期日）；对不上 Ban 记录或查询失败时
-  // 回落上面不带理由的原文案。
+  // {date} 服务端按语言格式化）。理由原样保留，句末标点由 {reasonEnd}
+  // 按需补（#3648 拆 4）。#3396：按这条通知对应的那次 Ban 取（已解除、
+  // 已到期那次的通知照样显示当时的理由与到期日）；对不上 Ban 记录或查
+  // 询失败时回落上面不带理由的原文案。
   "notifications.event.workerBannedWithReason":
-    "The platform has paused you from grabbing new jobs until {date} (inclusive). Reason: {reason}. You can grab again automatically after that date; see Me for details.",
+    "The platform has paused you from grabbing new jobs until {date} (inclusive). Reason: {reason}{reasonEnd} You can grab again automatically after that date; see Me for details.",
   "notifications.event.workerBannedIndefiniteWithReason":
-    "The platform has paused you from grabbing new jobs until it lifts the pause. Reason: {reason}.",
+    "The platform has paused you from grabbing new jobs until it lifts the pause. Reason: {reason}{reasonEnd}",
   "notifications.event.workerUnbanned":
     "You can grab new jobs again. The platform has lifted the pause.",
   // 工作权利到期（#2752，ADR 0023）：{date} 是签证到期日（新西兰当地
