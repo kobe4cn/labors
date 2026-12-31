@@ -22,7 +22,7 @@ import type { PublishJobInput } from "./marketplace";
 import { createMarketplace } from "./marketplace";
 import { recordGatewayRefundEvent } from "./gateway-refund-events";
 import { refundDispatchRule } from "./refund-dispatch";
-import { RefundAlreadyCompletedError } from "./ports";
+import { RefundAlreadyCompletedError, RefundRejectedError } from "./ports";
 // 支付手续费保持 0（#2959 前的口径）：退款可退余额/封顶的金额断言都是
 // 两相加口径写的；三项合计本身由 marketplace.test.ts 的 #2959 用例专测。
 import { useZeroPaymentFee } from "../test/fee-rate-fixtures";
@@ -7832,5 +7832,330 @@ describe("refundDispatchRule 的 jobRefunded 通知（#2886）", () => {
     expect(payments.refunds).toHaveLength(refundCalls);
     expect((await repo.listGatewayRefunds()).length).toBe(2);
     expect(notifier.items).toHaveLength(0);
+  });
+});
+
+// #3633（#3631 拆 1）：Stripe 明确拒绝创建退款（卡错误、参数错误这类
+// 不可重试的错误）时只调网关一次——当「网关同步返回 failed」走 #2974
+// 已有的落库路径：分录按落库记录跳过，下一轮不再重试、不再刷
+// refund dispatch failed；恢复靠 Operator 作废后重派
+// #3631 owner 补充：真实 SDK 下 Stripe 错误的 name 是 "Error"，派发失败
+// 日志追加网关错误的 type/code/message，message 里的对象 ID 遮蔽
+it("可重试的网关错误带 type/code 时，refund dispatch failed 日志追加 type/code/message 且遮蔽对象 ID（#3631）", async () => {
+  const { clock, repo, marketplace, payments } = await setup();
+  const error = vi.spyOn(console, "error").mockImplementation(() => {});
+  const { job, intentId } = await publishPaid(marketplace, payments, "r1");
+  const entry = await appendRefundEntry(repo, job.id, "r1", 4_000);
+  const stripeLike = Object.assign(
+    new Error("Request req_AbCdEf123456 for pi_3NabcDEF123456 failed"),
+    { type: "StripeAPIError", code: "lock_timeout" },
+  );
+  vi.spyOn(payments, "refund").mockRejectedValueOnce(stripeLike);
+
+  clock.advance(3_600_000);
+  await marketplace.advanceToNow();
+
+  expect(error).toHaveBeenCalledWith(
+    `refund dispatch failed for entry ${entry.id} (job ${job.id}, paymentIntent ${intentId}): Error type=StripeAPIError code=lock_timeout message="Request req_*** for pi_*** failed"`,
+  );
+  // 可重试：没有落失败
+  expect(await repo.listGatewayRefundEvents()).toEqual([]);
+});
+
+describe("refundDispatchRule 遇 RefundRejectedError：只调网关一次即转失败（#3633）", () => {
+  it("原路径：网关抛 RefundRejectedError 时本轮只调网关 1 次，落一条 gateway 行和 platform/failed 事件、打 refund-failed 告警，不发 jobRefunded；再推进两轮不再调网关、不再刷 refund dispatch failed", async () => {
+    const { clock, repo, marketplace, payments, notifier } = await setup();
+    const error = vi.spyOn(console, "error").mockImplementation(() => {});
+    const refundCalls = vi.spyOn(payments, "refund");
+    const { job, intentId } = await publishPaid(marketplace, payments, "r1");
+    const entry = await appendRefundEntry(repo, job.id, "r1", 4_000);
+    payments.rejectRefundsFor(
+      intentId,
+      new RefundRejectedError("card_declined"),
+    );
+
+    clock.advance(3_600_000);
+    await marketplace.advanceToNow();
+
+    // 本轮只调网关 1 次（被拒不重试）；钱确定没退出去
+    expect(refundCalls).toHaveBeenCalledTimes(1);
+    expect(payments.refundRejectionAttempts.get(intentId)).toBe(1);
+    expect(payments.refunds).toHaveLength(0);
+    // 该 Job 本轮不发 jobRefunded（被拒不算 refunded）
+    expect(notifier.items).toHaveLength(0);
+    // 落一条 gateway 行：合成退款号（Stripe 后台查不到），createdAt 取
+    // 派发时钟——满 24 小时作废的判断才对得上派发时钟
+    const records = await repo.listGatewayRefunds();
+    expect(records).toHaveLength(1);
+    const reference = records[0]!.reference;
+    expect(reference).toMatch(/^rejected_/);
+    expect(records[0]).toMatchObject({
+      ledgerEntryId: entry.id,
+      jobId: job.id,
+      paymentIntentId: intentId,
+      amount: 4_000,
+      createdAt: clock.now(),
+    });
+    // platform/failed 事件恰好一条，at 同步取落库时钟
+    expect(await repo.listGatewayRefundEvents()).toMatchObject([
+      {
+        refundId: reference,
+        paymentIntentId: intentId,
+        amount: 4_000,
+        origin: "platform",
+        status: "failed",
+      },
+    ]);
+    // 首次转失败告警恰好一次，完整固定文案（字段顺序即 opsAlert 的输出
+    // 顺序）；没有别的派发失败日志
+    const alerts = error.mock.calls.filter(([message]) =>
+      String(message).startsWith("[ops-alert] refund-failed"),
+    );
+    expect(alerts).toHaveLength(1);
+    expect(alerts[0]![0]).toBe(
+      `[ops-alert] refund-failed refundId=${reference} paymentIntentId=${intentId} origin=platform`,
+    );
+    expect(
+      error.mock.calls.filter(([message]) =>
+        String(message).includes("refund dispatch failed"),
+      ),
+    ).toEqual([]);
+    // 被拒写一行带 Stripe 错误码的日志（#3631 owner 补充）
+    expect(error).toHaveBeenCalledWith(
+      `refund rejected by gateway for entry ${entry.id} (job ${job.id}, paymentIntent ${intentId}): RefundRejectedError type=- code=card_declined message="refund: gateway rejected creating the refund"`,
+    );
+
+    // 再推进两轮：分录按落库记录跳过，网关调用次数仍是 1，
+    // refund dispatch failed 日志不再出现、告警也不再增加
+    clock.advance(3_600_000);
+    await marketplace.advanceToNow();
+    clock.advance(3_600_000);
+    await marketplace.advanceToNow();
+    expect(refundCalls).toHaveBeenCalledTimes(1);
+    expect(payments.refundRejectionAttempts.get(intentId)).toBe(1);
+    expect(
+      error.mock.calls.filter(([message]) =>
+        String(message).includes("refund dispatch failed"),
+      ),
+    ).toEqual([]);
+    expect(
+      error.mock.calls.filter(([message]) =>
+        String(message).startsWith("[ops-alert] refund-failed"),
+      ),
+    ).toHaveLength(1);
+  });
+
+  it("拆分路径：分录整条落在被拒的一笔来源上时本轮只调网关 1 次，part 行照落、事件与告警同原路径，不发 jobRefunded；再推进两轮不再调网关", async () => {
+    const { clock, repo, marketplace, payments, notifier } = await setup();
+    const error = vi.spyOn(console, "error").mockImplementation(() => {});
+    const refundCalls = vi.spyOn(payments, "refund");
+    const paid = await publishPaid(marketplace, payments, "r1");
+    // 一笔生效的 Top-up（可退 1,262）：分录产生（NOW）时来源集合固定，
+    // 走拆分路径，来源顺序是 Top-up 在前
+    const topUp = await applyPaidTopUp(
+      repo,
+      payments,
+      paid.job.id,
+      10_000,
+      { amount: 1_200, fee: 62 },
+      new Date(NOW.getTime() - 60_000),
+    );
+    // 金额不超过 Top-up 来源的可退余额：整条分录只落到被拒的这笔来源上
+    const entry = await appendRefundEntry(repo, paid.job.id, "r1", 500);
+    payments.rejectRefundsFor(
+      topUp.paymentIntentId,
+      new RefundRejectedError("card_declined"),
+    );
+
+    clock.advance(3_600_000);
+    await marketplace.advanceToNow();
+
+    // 本轮只调网关 1 次：分录金额整条落在被拒的这笔来源上（remaining
+    // 归零），本轮不再试别的来源，被拒也不重试
+    expect(refundCalls).toHaveBeenCalledTimes(1);
+    expect(payments.refundRejectionAttempts.get(topUp.paymentIntentId)).toBe(
+      1,
+    );
+    expect(notifier.items).toHaveLength(0);
+    // part 行照落（拆分路径只写 parts、不写 gateway_refunds）
+    const parts = await repo.listGatewayRefundParts([paid.job.id]);
+    expect(parts).toHaveLength(1);
+    expect(parts[0]).toMatchObject({
+      ledgerEntryId: entry.id,
+      paymentIntentId: topUp.paymentIntentId,
+      amount: 500,
+    });
+    expect(parts[0]!.reference).toMatch(/^rejected_/);
+    const reference = parts[0]!.reference;
+    expect(await repo.listGatewayRefundEvents()).toMatchObject([
+      {
+        refundId: reference,
+        paymentIntentId: topUp.paymentIntentId,
+        amount: 500,
+        origin: "platform",
+        status: "failed",
+      },
+    ]);
+    const alerts = error.mock.calls.filter(([message]) =>
+      String(message).startsWith("[ops-alert] refund-failed"),
+    );
+    expect(alerts).toHaveLength(1);
+    expect(alerts[0]![0]).toBe(
+      `[ops-alert] refund-failed refundId=${reference} paymentIntentId=${topUp.paymentIntentId} origin=platform`,
+    );
+    expect(
+      error.mock.calls.filter(([message]) =>
+        String(message).includes("refund dispatch failed"),
+      ),
+    ).toEqual([]);
+
+    // 再推进两轮：不再调网关、不再告警、也不刷 refund dispatch failed
+    clock.advance(3_600_000);
+    await marketplace.advanceToNow();
+    clock.advance(3_600_000);
+    await marketplace.advanceToNow();
+    expect(refundCalls).toHaveBeenCalledTimes(1);
+    expect(
+      error.mock.calls.filter(([message]) =>
+        String(message).includes("refund dispatch failed"),
+      ),
+    ).toEqual([]);
+    expect(
+      error.mock.calls.filter(([message]) =>
+        String(message).startsWith("[ops-alert] refund-failed"),
+      ),
+    ).toHaveLength(1);
+  });
+
+  it("同一 PaymentIntent 上排在被拒分录后面的分录不被误标失败、也不重复退款：被拒分录落 platform/failed，后面那笔照常退款且 events 只有一行；下一轮不重试", async () => {
+    const { clock, repo, marketplace, payments, notifier } = await setup();
+    const error = vi.spyOn(console, "error").mockImplementation(() => {});
+    const refundCalls = vi.spyOn(payments, "refund");
+    const paid = await publishPaid(marketplace, payments, "r1");
+    await marketplace.cancelJob("r1", paid.job.id);
+    // 先派发的那笔（Secured Amount）被拒，同一 PaymentIntent 排在后面的
+    // Service Fee 照常走真实替身退款
+    refundCalls.mockRejectedValueOnce(
+      new RefundRejectedError("card_declined"),
+    );
+
+    clock.advance(3_600_000);
+    await marketplace.advanceToNow();
+
+    // 钱确定没退出去、不算 uncertain：后面的分录照常调网关退款恰好一次
+    expect(refundCalls).toHaveBeenCalledTimes(2);
+    // 不重复退款：真实退出去的只有 Service Fee 那笔 500
+    expect(payments.refunds.map((refund) => refund.amount)).toEqual([500]);
+    // 后面的分录不被误标失败：events 只有一行（被拒那笔），succeeded 的
+    // Service Fee 不写事件
+    const records = await repo.listGatewayRefunds();
+    expect(records).toHaveLength(2);
+    const rejected = records.find((record) =>
+      record.reference.startsWith("rejected_"),
+    );
+    expect(rejected).toMatchObject({
+      amount: 10_000,
+      paymentIntentId: paid.intentId,
+    });
+    const events = await repo.listGatewayRefundEvents();
+    expect(events).toHaveLength(1);
+    expect(events[0]).toMatchObject({
+      refundId: rejected!.reference,
+      paymentIntentId: paid.intentId,
+      amount: 10_000,
+      origin: "platform",
+      status: "failed",
+    });
+    // 该 Job 本轮不发 jobRefunded
+    expect(notificationsOf(notifier)).toEqual([]);
+
+    // 下一轮：两条分录都按落库记录跳过，不重试也不重复退款
+    clock.advance(3_600_000);
+    await marketplace.advanceToNow();
+    expect(refundCalls).toHaveBeenCalledTimes(2);
+    expect(payments.refunds).toHaveLength(1);
+    expect(
+      error.mock.calls.filter(([message]) =>
+        String(message).includes("refund dispatch failed"),
+      ),
+    ).toEqual([]);
+  });
+
+  it("被拒分录作废后（时钟推过 24 小时）重新进入待派发，重新派发成功后显示已退", async () => {
+    const { clock, repo, marketplace, payments } = await setup();
+    const error = vi.spyOn(console, "error").mockImplementation(() => {});
+    const refundCalls = vi.spyOn(payments, "refund");
+    const { job, intentId } = await publishPaid(marketplace, payments, "r1");
+    const entry = await appendRefundEntry(repo, job.id, "r1", 4_000);
+    payments.rejectRefundsFor(intentId, new RefundRejectedError("card_declined"));
+
+    // 第一轮：被拒，合成 failed 落库（事件跟着落，作废的前提成立）
+    clock.advance(3_600_000);
+    const issuedAt = clock.now();
+    await marketplace.advanceToNow();
+    const [rejectedRecord] = await repo.listGatewayRefunds();
+    expect(rejectedRecord).toMatchObject({
+      ledgerEntryId: entry.id,
+      amount: 4_000,
+      createdAt: issuedAt,
+    });
+    const rejectedReference = rejectedRecord!.reference;
+    expect(rejectedReference).toMatch(/^rejected_/);
+
+    // 作废之前：被拒分录不重发
+    clock.advance(3_600_000);
+    await marketplace.advanceToNow();
+    expect(refundCalls).toHaveBeenCalledTimes(1);
+
+    // 满 24 小时作废；Stripe 的幂等键此时已过期
+    clock.set(new Date(issuedAt.getTime() + 24 * 3_600_000));
+    await marketplace.voidGatewayRefund({
+      jobId: job.id,
+      ledgerEntryId: entry.id,
+      refundId: rejectedReference,
+      reason: "Refund rejected by Stripe",
+      operatorId: "op-finance",
+    });
+    payments.expireIdempotencyKeys();
+    // 拒绝是确定性的：假设 Operator 已把原因处理掉（如换卡成功），清掉
+    // 旋钮后重派才会走通
+    payments.clearRefundRejections();
+
+    clock.advance(3_600_000);
+    const reissuedAt = clock.now();
+    await marketplace.advanceToNow();
+
+    expect(refundCalls).toHaveBeenCalledTimes(2);
+    expect(refundCalls.mock.calls[1]?.[0]).toMatchObject({
+      paymentIntentId: intentId,
+      amount: 4_000,
+      idempotencyKey: entry.id,
+    });
+    // 落的新行替换掉已作废的旧行，退款号不再是合成号
+    const records = await repo.listGatewayRefunds();
+    expect(records).toHaveLength(1);
+    expect(records[0]).toMatchObject({
+      ledgerEntryId: entry.id,
+      amount: 4_000,
+      createdAt: reissuedAt,
+    });
+    expect(records[0]!.reference).not.toBe(rejectedReference);
+    expect(records[0]!.reference).not.toMatch(/^rejected_/);
+    // 显示已退：被拒那笔按 failed 事件回扣、作废行不计，refunded 只是
+    // 重派成功的这一笔
+    const sources = (await repo.getJobFundingSources([job.id])).get(job.id)!;
+    expect(sources).toHaveLength(1);
+    expect(sources[0]).toMatchObject({
+      paymentIntentId: intentId,
+      refunded: 4_000,
+    });
+    // 派发不应告警（作废前的告警在第一轮已打过）
+    expect(
+      error.mock.calls.filter(
+        ([message]) =>
+          String(message).includes("refund dispatch failed") ||
+          String(message).startsWith("[ops-alert] refund-failed"),
+      ),
+    ).toHaveLength(1);
   });
 });

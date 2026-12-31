@@ -27,6 +27,7 @@ import {
   GatewayIdempotencyConflictError,
   GatewayRateLimitedError,
   RefundAlreadyCompletedError,
+  RefundRejectedError,
   SetupIntentNotFoundError,
 } from "../core/ports";
 import type {
@@ -545,14 +546,27 @@ export function createStripeGateway(
         // charge_already_refunded 是 Stripe 明确回答「这笔已经全额退过
         // 了」（#1341）：幂等键只存 24 小时，过期后的重放网关不再认键，
         // 调用方要据此停止重投，所以归到端口的
-        // RefundAlreadyCompletedError。只认这一种——限流、网络故障、别的
-        // 参数错都原样抛，不然没退成的钱会被报成「已退款」。新错误的
+        // RefundAlreadyCompletedError。它必须先于下面的拒绝判断，
+        // 不然「已全额退款」会被误判成失败退款。新错误的
         // message 不带 intent id：Stripe 的原始文案带，会跟着告警日志走。
         if (
           error instanceof Stripe.errors.StripeInvalidRequestError &&
           error.code === "charge_already_refunded"
         ) {
           throw new RefundAlreadyCompletedError();
+        }
+        // 网关受理了请求但明确拒绝创建退款（#3633，#3631 拆 1）：卡错误
+        // 与参数类错误重试只会每轮撞同一个错，归一成端口的
+        // RefundRejectedError，让派发规则当「同步返回 failed」处理、停止
+        // 重试（code 带给对账的人）。连接故障、限流、5xx（StripeAPIError）、
+        // 幂等冲突与其他未知错误照旧原样抛——请求没被受理或结果未知，
+        // 下一轮重试（判断写法同上面 isRateLimited：按错误子类）。
+        if (
+          error instanceof Stripe.errors.StripeCardError ||
+          (error instanceof Stripe.errors.StripeInvalidRequestError &&
+            error.code !== "charge_already_refunded")
+        ) {
+          throw new RefundRejectedError(error.code);
         }
         throw error;
       }
