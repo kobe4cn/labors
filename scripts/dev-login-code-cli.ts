@@ -27,7 +27,9 @@ if (isProduction()) {
   } catch (error) {
     // 走 formatErrorForLog 脱敏（#257），不能直接打 error.message：查询失败的
     // DrizzleQueryError 的 message 自带查询参数（手机号、验证码哈希）。
-    console.error(`发码失败：${formatErrorForLog(error)}`);
+    // 只打第一行（#3621）：formatErrorForLog 从这票起给查询失败附调用栈帧，
+    // 栈帧只进服务端日志，开发 CLI 的 stderr 保持一行固定文案。
+    console.error(`发码失败：${formatErrorForLog(error).split("\n")[0]}`);
     process.exitCode = 1;
   } finally {
     await closeServerRepository();
