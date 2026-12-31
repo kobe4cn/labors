@@ -576,6 +576,52 @@ test("场景：A1 开始前放弃退 Variation 后改派 A2 验收，退款卡 =
         expect(collected).toBe(
           refunded + paidToWorker + serviceFeeNet + paymentFeeNet,
         );
+
+        // 三条放弃退款行的类型格（#3660）：各自独立类型键文案，不再
+        // 统一显示 Refund；退款已派发成功，状态格照常显示 Refunded。
+        const refundRows = page
+          .getByRole("table")
+          .locator("tbody tr")
+          .filter({ hasText: "→ Requester" });
+        await expect(refundRows).toHaveCount(3);
+        for (const [label, amount] of [
+          ["Variation refund", nzd(VARIATION_CENTS)],
+          ["Variation Service Fee refund", nzd(serviceFee)],
+          ["Variation Payment Fee refund", nzd(paymentFee)],
+        ] as const) {
+          const row = refundRows.filter({ hasText: label });
+          await expect(row).toHaveCount(1);
+          await expect(row.locator("td").nth(1)).toHaveText(label);
+          await expect(row).toContainText(amount);
+          await expect(row).toContainText("Refunded");
+        }
+        // 合计 heading 的可访问名仍是「Totals」（「Net」标注在 heading
+        // 外面，#3660）。
+        await expect(
+          page.getByRole("heading", { name: "Totals", exact: true }),
+        ).toHaveCount(1);
+        await expect(page.getByText("Net", { exact: true })).toHaveCount(1);
+
+        // 1440×900 运营流水截图（#3660 验收标准 3）：视口整页一张，
+        // 出图尺寸即 1440×900，存 test-results 并挂附件；滚到底让退款
+        // 行与合计同框（页面在内层容器里滚，写法同 takeShot）。
+        await page.setViewportSize({ width: 1440, height: 900 });
+        await page
+          .getByRole("heading", { name: "Totals", exact: true })
+          .evaluate((el) =>
+            el.scrollIntoView({ block: "end", inline: "nearest" }),
+          );
+        const shot = testInfo.outputPath(
+          "operator-ledger-3660-1440x900-en.png",
+        );
+        await page.screenshot({ path: shot });
+        const shotSize = await pngSize(shot);
+        expect(shotSize.width).toBe(1440);
+        expect(shotSize.height).toBe(900);
+        await testInfo.attach("operator-ledger-3660-1440x900-en", {
+          path: shot,
+          contentType: "image/png",
+        });
       },
     );
 

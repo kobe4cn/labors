@@ -179,6 +179,10 @@ const TYPE_KEY: Record<JobLedgerTypeKey, MessageKey> = {
   variationPaymentFee: "operator.jobLedger.type.variationPaymentFee",
   paymentFee: "operator.jobLedger.type.paymentFee",
   refund: "operator.jobLedger.type.refund",
+  variationRefund: "operator.jobLedger.type.variationRefund",
+  variationServiceFeeRefund: "operator.jobLedger.type.variationServiceFeeRefund",
+  variationPaymentFeeRefund:
+    "operator.jobLedger.type.variationPaymentFeeRefund",
   callOutFee: "operator.jobLedger.type.callOutFee",
   acceptance: "operator.jobLedger.type.acceptance",
   dispute: "operator.jobLedger.type.dispute",
@@ -404,7 +408,16 @@ export default function OperatorJobLedgerPage() {
           </Card>
           {/* 合计按资金方向算（纯函数里口径），与分录加总一致（验收标准 1）。 */}
           <Card>
-            <CardTitle>{t(lang, "operator.jobLedger.totals.title")}</CardTitle>
+            {/* 净额标注放在 heading 元素外面：多个 e2e 按 heading 的
+             * 可访问名「合计 / Totals」exact 定位，不能并进 <h2>。 */}
+            <div className="flex items-baseline gap-2">
+              <CardTitle>
+                {t(lang, "operator.jobLedger.totals.title")}
+              </CardTitle>
+              <span className="text-sm text-muted-foreground">
+                {t(lang, "operator.jobLedger.totals.net")}
+              </span>
+            </div>
             <dl className="mt-3 grid grid-cols-1 gap-x-8 gap-y-2 sm:grid-cols-2">
               <div className="flex items-baseline justify-between gap-4">
                 <dt className="text-sm text-muted-foreground">
