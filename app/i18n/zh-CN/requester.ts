@@ -610,7 +610,8 @@ const zhCN: Record<keyof typeof enRequester, string> = {
   // 质保期已过、也没有未结束的 Claim：区块只剩到期日和这一句。
   "requester.jobDetail.warranty.ended": "质保期已结束。",
   // Guarantee 赔付已达每单上限（#3320）：仍在本单质保期内，但额度用尽，
-  // 不再给发起返修申请的表单（Core 侧累计检查照旧兜底，不会多赔）。
+  // 不再给发起返修申请的表单；提交时 Core 用同一个 isGuaranteeExhausted
+  // 拒绝（#3647），两处口径一致。
   "requester.jobDetail.warranty.guaranteeExhausted":
     "本单的 Guarantee 额度已用完，不能再发起返修申请。",
   "requester.jobDetail.warranty.hint":
@@ -647,13 +648,18 @@ const zhCN: Record<keyof typeof enRequester, string> = {
   "requester.jobDetail.warranty.error.invalidCharacters":
     "说明不能包含制表符、换行等控制字符。",
   "requester.jobDetail.warranty.error.tooLong": "说明不能超过 500 字。",
-  // 发起撞上状态变化的 409：未验收 / 质保期已过 / 已有未结束的 Claim。
+  // 发起撞上状态变化的 409：未验收 / 质保期已过 / 已有未结束的 Claim /
+  // Guarantee 额度用尽（#3647）。
   "requester.jobDetail.warranty.conflict.notAccepted":
     "这一单还没有验收，暂时不能发起返修申请，刷新后查看最新状态。",
   "requester.jobDetail.warranty.conflict.periodEnded":
     "这一单的质保期已结束，不能再发起返修申请。",
   "requester.jobDetail.warranty.conflict.alreadyOpen":
     "这一单已经有一张进行中的返修申请，刷新后查看它的状态。",
+  // 与 warranty.guaranteeExhausted 同文案：页面隐藏了入口，伪造 POST 撞上
+  // 时也要有同样的说明（#3647）。
+  "requester.jobDetail.warranty.conflict.guaranteeExhausted":
+    "本单的 Guarantee 额度已用完，不能再发起返修申请。",
   // 确认返修完成（#1583，#1487 拆 2/2）：原 Worker 提交返修后，按钮出现
   // 在已提交返修的那条里；撞上状态变化的 409。
   "requester.jobDetail.warranty.confirmRepair": "确认返修完成",

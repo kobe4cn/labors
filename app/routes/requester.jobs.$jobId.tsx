@@ -95,6 +95,7 @@ import {
   MAX_CLAIM_DESCRIPTION_LENGTH,
   RAISE_BLOCKING_CLAIM_STATUSES,
   guaranteePaidForJob,
+  isGuaranteeExhausted,
   type WarrantyClaimStatus,
 } from "../core/warranty-claim";
 import {
@@ -1487,10 +1488,12 @@ export async function loader({ request, params }: Route.LoaderArgs) {
   // （GUARANTEE → REQUESTER / PAYABLE:* 分录，含平台出资返修）。进行中
   // 返修费不算：有进行中返修单时 Claim 是 reassigned，已被 openClaim 挡
   // 住（canRaise false），表单本来就不出现。额度用尽只隐藏表单并说明
-  // 原因——提交时仍由 Core 的累计检查兜底，不会多赔。
-  const guaranteeRemaining =
-    workerPayableOnAcceptance(job.price, acceptedAssignment?.variations ?? []) -
-    guaranteePaidForJob(ledger, job.id);
+  // 原因——提交时 Core 用同一个 isGuaranteeExhausted 拒绝（#3647）。
+  const guaranteeCap = workerPayableOnAcceptance(
+    job.price,
+    acceptedAssignment?.variations ?? [],
+  );
+  const guaranteePaid = guaranteePaidForJob(ledger, job.id);
   // 额度用尽只在质保期内才算原因：质保期已过时仍显示「质保期已结束」。
   const inWarranty =
     acceptedAt !== undefined &&
@@ -1501,8 +1504,11 @@ export async function loader({ request, params }: Route.LoaderArgs) {
       : {
           endsOnText: formatDayKey(warrantyDayKey, lang),
           canRaise:
-            inWarranty && openClaim === undefined && guaranteeRemaining > 0,
-          guaranteeExhausted: inWarranty && guaranteeRemaining <= 0,
+            inWarranty &&
+            openClaim === undefined &&
+            !isGuaranteeExhausted(guaranteeCap, guaranteePaid),
+          guaranteeExhausted:
+            inWarranty && isGuaranteeExhausted(guaranteeCap, guaranteePaid),
           claims: claimViews,
         };
   // 待补付（#2124，ADR 0018）：open 的单才有——补付期间 Job 仍按旧价
@@ -1966,12 +1972,13 @@ type WarrantyClaimView = {
   guaranteeRefund?: GuaranteeRefundView | null;
 };
 
-/** 发起 Warranty Claim 的三种冲突（#1542）：未验收、质保期已过、已有未
- * 结束的 Claim。 */
+/** 发起 Warranty Claim 的四种冲突（#1542；guaranteeExhausted 为 #3647）：
+ * 未验收、质保期已过、已有未结束的 Claim、Guarantee 额度用尽。 */
 type WarrantyClaimConflictReason =
   | "notAccepted"
   | "periodEnded"
-  | "alreadyOpen";
+  | "alreadyOpen"
+  | "guaranteeExhausted";
 
 /** 发起 Warranty Claim 撞上状态变化的 409（#1542；形状同 escalate：
  * conflict + intent，另带 reason 区分三种文案——三种都要 Requester 看到
@@ -1984,7 +1991,7 @@ function warrantyClaimConflictData(reason: WarrantyClaimConflictReason) {
 }
 
 const WARRANTY_CLAIM_CONFLICT_REASONS: readonly WarrantyClaimConflictReason[] =
-  ["notAccepted", "periodEnded", "alreadyOpen"];
+  ["notAccepted", "periodEnded", "alreadyOpen", "guaranteeExhausted"];
 
 /** 确认返修完成撞上状态变化的 409（#1583，#1487 拆 2/2；#1595 起另派返修
  * 已提交的也能确认；形状同 escalate：conflict + intent，不带 reason——页面
@@ -2817,7 +2824,8 @@ export async function action({ request, params }: Route.ActionArgs) {
       // 映射按 error.name 判断、不用 instanceof（写法同 escalate 分支）。
       // 不存在与非本人（WarrantyClaimAccessError）→ 404：归属门之外的
       // 第二道防线；未验收 / 质保期已过 / 已有未结束的 Claim（含并发
-      // 落败）→ 409（conflict + intent + reason）；其他错误原样抛出。
+      // 落败）/ Guarantee 额度用尽（#3647）→ 409（conflict + intent +
+      // reason）；其他错误原样抛出。
       const errorName = error instanceof Error ? error.name : undefined;
       if (errorName === "WarrantyClaimAccessError") {
         throw data(null, { status: 404 });
@@ -2830,6 +2838,9 @@ export async function action({ request, params }: Route.ActionArgs) {
       }
       if (errorName === "WarrantyClaimAlreadyOpenError") {
         return warrantyClaimConflictData("alreadyOpen");
+      }
+      if (errorName === "GuaranteeExhaustedError") {
+        return warrantyClaimConflictData("guaranteeExhausted");
       }
       throw error;
     }
