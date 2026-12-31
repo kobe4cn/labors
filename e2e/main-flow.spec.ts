@@ -26410,6 +26410,8 @@ test.describe.serial("主链路", () => {
             "routes/operator.disputes.$assignmentId"
           ] as { verdictRejections?: unknown } | undefined,
       );
+    // __reactRouterDataRouter 水合后才挂上：上面等到的文字 SSR 就有。
+    await waitForHydration(page);
     expect((await evidenceLoaderData())?.verdictRejections).toEqual([]);
 
     await rejectMoneyVerdict("operator-1", assignment.id);
@@ -26420,6 +26422,7 @@ test.describe.serial("主链路", () => {
     await expect(
       rulingCard.locator("dd").filter({ hasText: "Pay worker in full" }),
     ).toHaveCount(1);
+    await waitForHydration(page);
     expect((await evidenceLoaderData())?.verdictRejections).toEqual([
       {
         rejectedByName: "Operator 1",
