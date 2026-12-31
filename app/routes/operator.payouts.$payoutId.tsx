@@ -21,6 +21,7 @@
 // #3281 起逐行与全批登记都经 runAudited 与审计写在同一个事务里（ADR
 // 0027）：操作人是当前 Operator，范围是平台、理由写 null（#3269 decided），
 // 整批按本次实际登记的行逐个 Worker 去重写、跳过的行不写。
+import { useEffect, useRef, useState, type FormEvent } from "react";
 import {
   data,
   Form,
@@ -186,6 +187,7 @@ export async function loader({ request, params }: Route.LoaderArgs) {
 const RECORD_ERRORS = [
   "reasonRequired",
   "batchReasonRequired",
+  "reasonTooLong",
   "invalidInput",
   "alreadyRecorded",
   "batchAlreadyRecorded",
@@ -228,6 +230,11 @@ function recordErrorMessage(lang: Lang, error: RecordError): string {
       return t(lang, "operator.payoutBatch.error.reasonRequired");
     case "batchReasonRequired":
       return t(lang, "operator.payoutBatch.error.batchReasonRequired");
+    case "reasonTooLong":
+      return replaceCountPlaceholders(
+        t(lang, "operator.payoutBatch.error.reasonTooLong"),
+        MAX_REJECTION_REASON_LENGTH,
+      );
     case "invalidInput":
       return t(lang, "operator.payoutBatch.error.invalidInput");
     case "alreadyRecorded":
@@ -279,6 +286,27 @@ function batchResultMessage(
     .join(String(counts.recorded))
     .split("{skipped}")
     .join(String(counts.skipped));
+}
+
+/** t() 不支持插值，计数 / 上限占位符自己替换（split / join，写法同上面的
+ *  batchResultMessage）：原因框的字数计数与超长提示共用。{count} 不出现的
+ *  文案照常传值即可，不会被当成替换模式。 */
+function replaceCountPlaceholders(text: string, count: number): string {
+  return text
+    .split("{count}")
+    .join(String(count))
+    .split("{max}")
+    .join(String(MAX_REJECTION_REASON_LENGTH));
+}
+
+/** 原因超长（POUT-022）：按 trim 后的 JS 字符串长度判（UTF-16 码元，同
+ *  core parseText 的 tooLong 规则），前端计数用同一口径，避免「500 字 +
+ *  尾随空格」前端挡、服务端放。 */
+function isOverlongReason(reason: string | undefined): boolean {
+  return (
+    typeof reason === "string" &&
+    reason.trim().length > MAX_REJECTION_REASON_LENGTH
+  );
 }
 
 /** 全批登记的两个 intent（#1442）。 */
@@ -399,6 +427,14 @@ async function recordBatch(
       status: 400,
     });
   }
+  // 原因超长（POUT-022）在调命令前拒：回专用的字段错误码 reasonTooLong，
+  // 不登记任何行（core 也会拒，但报的是泛化 invalidInput，页面分不清是
+  // 哪个字段的问题）。全批已转账不带 reason（undefined），走不到这里。
+  if (isOverlongReason(reason)) {
+    return data({ error: "reasonTooLong" } satisfies RecordActionResult, {
+      status: 400,
+    });
+  }
   try {
     const { recorded, skipped } = await getServerAuditLog().runAudited(
       (detailed) =>
@@ -491,6 +527,13 @@ export async function action({ request, params }: Route.ActionArgs) {
       status: 400,
     });
   }
+  // 原因超长（POUT-022）同全批：调命令前回 400 reasonTooLong，一行都
+  // 不登记；其余非法输入仍走命令层校验后的 invalidInput。
+  if (isOverlongReason(reason)) {
+    return data({ error: "reasonTooLong" } satisfies RecordActionResult, {
+      status: 400,
+    });
+  }
   try {
     // 登记与审计写在 runAudited 的同一个事务里（#3281，ADR 0027）：core
     // 拒绝（行不存在、已登记过、输入不合法）fn 抛错，审计一条不落。条目
@@ -558,8 +601,13 @@ function RecordForm({
   intent: "line-paid" | "line-failed" | BatchIntent;
   /** 逐行登记的表单带这一行的 lineId；全批登记的不带（全批 intent 不读行）。 */
   lineId?: string;
-  /** 输入框的字段名、标签与最大长度（与 core 的上限一致）。 */
-  field: { name: "reference" | "reason"; label: string; maxLength: number };
+  /** 输入框的字段名与标签。流水号带原生 maxLength=50（与 core 上限一致，
+   *  粘贴截断对对账用的短流水号无害）；原因不带——原生 maxLength 会在
+   *  粘贴 501 字时静默剪成 500 字再照常发放（POUT-022），改成受控输入 +
+   *  字数计数 + 超限挡提交，上限常量在组件内取 core 的。 */
+  field:
+    | { name: "reference"; label: string; maxLength: number }
+    | { name: "reason"; label: string };
   button: { label: string; variant: "primary" | "secondary" };
   /** 正在提交的是这个表单：按钮转圈。 */
   busy: boolean;
@@ -570,20 +618,71 @@ function RecordForm({
    *  时才有意义，竖排下不带。 */
   stacked?: boolean;
 }) {
+  const navigation = useNavigation();
+  // 双击防重（POUT-011）：React Router 把导航状态更新包在 startTransition
+  // 里，双击的第二次 submit 可能赶在按钮变 disabled 的重渲染之前进来，
+  // disabled 挡不住。ref 在事件里同步置位，第二次 submit 直接
+  // preventDefault；导航回到 idle（成功或失败）后复位。浏览器端状态，
+  // 不违反多实例约定；服务端 409 兜底保留。
+  const submittedRef = useRef(false);
+  useEffect(() => {
+    if (navigation.state === "idle") {
+      submittedRef.current = false;
+    }
+  }, [navigation.state]);
+  // 原因是受控输入（POUT-022）：计数与超限判断都按 trim 后的长度，与
+  // 服务端 isOverlongReason、core 的 tooLong 规则同一口径。
+  const [reason, setReason] = useState("");
+  const trimmedLength = reason.trim().length;
+  const reasonTooLong =
+    field.name === "reason" &&
+    trimmedLength > MAX_REJECTION_REASON_LENGTH;
+
+  function handleSubmit(event: FormEvent<HTMLFormElement>) {
+    if (submittedRef.current || reasonTooLong) {
+      event.preventDefault();
+      return;
+    }
+    submittedRef.current = true;
+  }
+
   return (
-    <Form method="post" className="flex flex-col gap-1">
+    <Form method="post" className="flex flex-col gap-1" onSubmit={handleSubmit}>
       <input type="hidden" name="intent" value={intent} />
       {lineId === undefined ? null : (
         <input type="hidden" name="lineId" value={lineId} />
       )}
-      <Field label={field.label}>
+      <Field
+        label={field.label}
+        help={
+          field.name === "reason"
+            ? replaceCountPlaceholders(
+                t(lang, "operator.payoutBatch.record.reasonCount"),
+                trimmedLength,
+              )
+            : undefined
+        }
+        error={
+          reasonTooLong
+            ? replaceCountPlaceholders(
+                t(lang, "operator.payoutBatch.record.reasonTooLongHint"),
+                trimmedLength,
+              )
+            : undefined
+        }
+      >
         {(control) => (
           <span className={stacked ? "flex flex-col gap-2" : "flex gap-2"}>
             <Input
               {...control}
               name={field.name}
               type="text"
-              maxLength={field.maxLength}
+              {...(field.name === "reason"
+                ? {
+                    value: reason,
+                    onChange: (event) => setReason(event.target.value),
+                  }
+                : { maxLength: field.maxLength })}
               autoComplete="off"
               className={stacked ? "" : "min-w-0"}
             />
@@ -593,7 +692,7 @@ function RecordForm({
               className={stacked ? "self-start" : "shrink-0"}
               loading={busy}
               loadingLabel={t(lang, "operator.payoutBatch.record.saving")}
-              disabled={disabled}
+              disabled={disabled || reasonTooLong}
             >
               {button.label}
             </Button>
@@ -645,7 +744,6 @@ function RecordForms({
         field={{
           name: "reason",
           label: t(lang, "operator.payoutBatch.record.reason"),
-          maxLength: MAX_REJECTION_REASON_LENGTH,
         }}
         button={{ label: t(lang, "operator.payoutBatch.record.failed"), variant: "secondary" }}
         busy={busy}
@@ -695,7 +793,6 @@ function BatchRecordForms({
           field={{
             name: "reason",
             label: t(lang, "operator.payoutBatch.record.batchReason"),
-            maxLength: MAX_REJECTION_REASON_LENGTH,
           }}
           button={{ label: t(lang, "operator.payoutBatch.record.batchFailed"), variant: "secondary" }}
           busy={submittingIntent === "batch-failed"}
