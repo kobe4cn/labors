@@ -407,6 +407,43 @@ export function refundBindsDispute(
   return payout === dispute.amountCents;
 }
 
+/** listOpenDisputesPage 每页条数上限（页大小来自路由常量，必须有上限）。 */
+export const MAX_WARRANTY_DISPUTES_PAGE_LIMIT = 200;
+
+/** listOpenDisputesPage 的返回：本页行与全部未结案数。 */
+export interface OpenWarrantyDisputePage {
+  disputes: WarrantyDispute[];
+  /** 全部未结案 Dispute 数（不是本页行数）：分页控件用它算总页数。 */
+  total: number;
+}
+
+/**
+ * 校验 listOpenDisputesPage 的分页参数（写法照 dispute.ts 的
+ * assertPendingAcceptanceDisputePageQuery）：limit 必须是 0 到
+ * MAX_WARRANTY_DISPUTES_PAGE_LIMIT 的整数（0 只取 total 不取行），offset
+ * 必须是不小于 0 的整数，否则抛 RangeError。两个实现开头都调用它，非法
+ * 参数在碰存储之前就被挡下。
+ */
+export function assertOpenWarrantyDisputePageQuery(opts: {
+  limit: number;
+  offset: number;
+}): void {
+  if (
+    !Number.isInteger(opts.limit) ||
+    opts.limit < 0 ||
+    opts.limit > MAX_WARRANTY_DISPUTES_PAGE_LIMIT
+  ) {
+    throw new RangeError(
+      `listOpenDisputesPage 的 limit 必须是 0 到 ${MAX_WARRANTY_DISPUTES_PAGE_LIMIT} 的整数`,
+    );
+  }
+  if (!Number.isInteger(opts.offset) || opts.offset < 0) {
+    throw new RangeError(
+      "listOpenDisputesPage 的 offset 必须是不小于 0 的整数",
+    );
+  }
+}
+
 /** Warranty Claim 存储端口：内存 fake 给测试，PostgreSQL 适配器在 app/db/。 */
 export interface WarrantyClaimStore {
   /**
@@ -633,6 +670,18 @@ export interface WarrantyClaimStore {
   findClaimByRepairPhotoRef(ref: string): Promise<WarrantyClaim | undefined>;
   /** 未结案的质保期 Dispute（resolvedAt 为空），按插入顺序返回。 */
   listOpenDisputes(): Promise<WarrantyDispute[]>;
+  /**
+   * 按未结案口径分页取质保期 Dispute（#3627）：口径与 listOpenDisputes
+   * 一致（resolvedAt 为空），按 seq（写入顺序）升序，只在数据库里切页
+   * ——查库次数固定（PG 至多两条：count + 本页），不随 Claim / Dispute
+   * 总数增长。limit = 0 只返回 total 不取行；非法参数先过
+   * assertOpenWarrantyDisputePageQuery，不碰存储。运营 Dispute 列表把
+   * 它和 Acceptance 段拼成分页列表（Acceptance 在前、质保在后）。
+   */
+  listOpenDisputesPage(params: {
+    limit: number;
+    offset: number;
+  }): Promise<OpenWarrantyDisputePage>;
   /**
    * 条件写入质保期 Dispute 的裁决（#1337）：只在未提交且未结案
    *（submitted_at / resolved_at 都为空）时写入 verdictKind /
@@ -1367,6 +1416,28 @@ export class InMemoryWarrantyClaimStore implements WarrantyClaimStore {
     return this.disputes
       .filter((dispute) => dispute.resolvedAt === undefined)
       .map(copyDispute);
+  }
+
+  async listOpenDisputesPage(params: {
+    limit: number;
+    offset: number;
+  }): Promise<OpenWarrantyDisputePage> {
+    // 非法参数在碰存储之前挡下（两个实现同一口径，见端口注释）
+    assertOpenWarrantyDisputePageQuery({
+      limit: params.limit,
+      offset: params.offset,
+    });
+    // 与 listOpenDisputes 同一口径：resolvedAt 为空，按插入顺序（即
+    // PG 的 seq）升序，过滤后顺序不变，不必再排。
+    const open = this.disputes.filter(
+      (dispute) => dispute.resolvedAt === undefined,
+    );
+    return {
+      disputes: open
+        .slice(params.offset, params.offset + params.limit)
+        .map(copyDispute),
+      total: open.length,
+    };
   }
 
   async submitDisputeVerdict(

@@ -334,6 +334,30 @@ const PAGER_FILLER_REQUESTER = {
   phone: "+642100030871",
   role: "requester",
 } as const;
+// #3627 运营 Dispute 列表分页：待处理行挂在这些专用账号名下（repo /
+// rawRepo 现建），不进主链路账号的列表与队列断言。filler 的
+// publishedAt 同 #3087 落在 2020 年，不把别的用例的单挤出运营 Job
+// 列表第 1 页；Operator 现建登录，不占用 operator-2 的会话。
+const DISPUTES_PAGER_REQUESTER = {
+  id: "requester-3627",
+  phone: "+64210003626",
+  role: "requester",
+} as const;
+const DISPUTES_PAGER_WORKER = {
+  id: "worker-3627",
+  phone: "+64210003627",
+  role: "worker",
+} as const;
+const DISPUTES_PAGER_WARRANTY_WORKER = {
+  id: "worker-3627w",
+  phone: "+64210003628",
+  role: "worker",
+} as const;
+const DISPUTES_PAGER_OPERATOR = {
+  id: "operator-3627",
+  phone: "+64210003629",
+  role: "operator",
+} as const;
 // #3123 资金流水 Totals「Refund failed」：三笔网关退款都 failed 的取消单
 // 挂在这个专用 Requester 名下（不进 requester-1 等主链路账号的列表）。
 const LEDGER_REFUND_FAILED_REQUESTER = {
@@ -18441,6 +18465,183 @@ test.describe.serial("主链路", () => {
     await expect(
       rows.nth(0).getByRole("link", { name: "E2E dispute job" }),
     ).toHaveAttribute("href", `/operator/disputes/${disputeAssignmentId}`);
+  });
+
+  // #3627（#3616 拆 5）：运营 Dispute 列表服务端分页。此刻队列里已有上一
+  // 条用例留下的待处理单（E2E dispute job，还没裁定），先从页面数出基线
+  //（个位数，单页放得下），再补 50 条 Acceptance 行与 1 条未结案的质保行
+  // 合计 51 条新的：Acceptance 直调 rawRepo 把 Assignment 转到 disputed
+  //（与主链路「第二次打回自动进 Dispute」同一落点，isPendingAcceptanceDispute
+  // 第一类），质保行走真实命令 raise → refuse → raiseDispute（写法同
+  // operator.disputes.warranty.$claimId.test.ts 的 seedWarrantyDispute）。
+  // 断言：第 1 页恰好 50 行、分页条「Page 1 of 2 · N total」；点「下一页」
+  // URL 带 ?page=2，剩下的行都在，质保行恰在最后一页（阶段列 Warranty、
+  // 状态与来源列都是「—」），两段拼页不重不漏；?page=99 越界压回最后一
+  // 页、?page=abc 非法压回第 1 页。filler 的 Time Window 在 2020 年首尾
+  // 相接（半开区间不算重叠，同一 Worker 连抢 50 张不撞 #479）、
+  // publishedAt 同 #3087 逐分钟递增垫底；finally 里把 50 条 Assignment
+  // 转成已验收、质保 Dispute 写 resolved_at，队列还原成基线，不污染后面
+  // 的用例（写法同 no-show-appeal 结尾的裁定）。
+  test("Operator Dispute 列表：?page= 服务端分页，Acceptance 与质保两段拼页（#3627）", async ({
+    browser,
+  }) => {
+    for (const account of [
+      DISPUTES_PAGER_REQUESTER,
+      DISPUTES_PAGER_WORKER,
+      DISPUTES_PAGER_WARRANTY_WORKER,
+      DISPUTES_PAGER_OPERATOR,
+    ]) {
+      if ((await repo.getUser(account.id)) === undefined) {
+        await repo.createUser(account);
+      }
+    }
+
+    const context = await browser.newContext({
+      baseURL: process.env.E2E_BASE_URL,
+    });
+    const page = await context.newPage();
+    const fillerAssignments: Assignment[] = [];
+    let warrantyClaimId = "";
+    try {
+      await login(page, DISPUTES_PAGER_OPERATOR.phone, "/operator/disputes");
+      // 基线：补数之前队列里已待处理的条数（整跑 = 上一条用例那 1 条；
+      // 单跑 -g = 0）。count() 不自动等待，先等文档 load（SSR 整页到齐）
+      // 再数，避免数在渲染完成之前。
+      await page.waitForLoadState("load");
+      const baseline = await page.locator("tbody tr").count();
+
+      // 50 条 Acceptance filler：publishedAt 2020 年逐分钟递增（运营 Job
+      // 列表排序垫底），Time Window 首尾相接（同一 Worker 不重叠）。
+      const base = Date.UTC(2020, 0, 1);
+      for (let i = 0; i < 50; i++) {
+        const publishedAt = new Date(base + i * 60 * 1000);
+        const saved = await rawRepo.saveJob({
+          requesterId: DISPUTES_PAGER_REQUESTER.id,
+          title: `E2E dispute pager job ${String(i + 1).padStart(2, "0")}`,
+          description: {
+            text: "Filler job for dispute pagination.",
+            lang: "en",
+          },
+          price: 5000,
+          timeWindow: {
+            start: new Date(base + i * 2 * 60 * 60 * 1000),
+            end: new Date(base + (i + 1) * 2 * 60 * 60 * 1000),
+          },
+          status: "open",
+          publishedAt,
+        });
+        const grabbed = await rawRepo.claimJob(
+          saved.id,
+          DISPUTES_PAGER_WORKER.id,
+          new Date(),
+        );
+        const disputed = await rawRepo.transitionAssignment(
+          { ...grabbed!, status: "disputed", disputedAt: new Date() },
+          preconditionOf("grabbed", grabbed!),
+        );
+        fillerAssignments.push(disputed!);
+      }
+
+      // 1 条未结案的质保期 Dispute：Job 带质保品类快照（carpet-cleaning，
+      // warrantyDays 7），Assignment 直推到 accepted（acceptedAt 现在，
+      // 恒在质保期内），raise → refuse → raiseDispute 走真实命令。
+      const warrantyJob = await rawRepo.saveJob({
+        requesterId: DISPUTES_PAGER_REQUESTER.id,
+        title: "E2E warranty dispute pager job",
+        description: {
+          text: "Warranty row for dispute pagination.",
+          lang: "en",
+        },
+        price: 5000,
+        timeWindow: {
+          start: new Date(base + 100 * 60 * 60 * 1000),
+          end: new Date(base + 102 * 60 * 60 * 1000),
+        },
+        status: "open",
+        publishedAt: new Date(base + 50 * 60 * 1000),
+        category: snapshotOf(
+          PRESET_CATEGORIES.find((c) => c.id === "carpet-cleaning")!,
+        ),
+      });
+      const warrantyGrabbed = await rawRepo.claimJob(
+        warrantyJob.id,
+        DISPUTES_PAGER_WARRANTY_WORKER.id,
+        new Date(),
+      );
+      const warrantyAccepted = await rawRepo.transitionAssignment(
+        { ...warrantyGrabbed!, status: "accepted", acceptedAt: new Date() },
+        preconditionOf("grabbed", warrantyGrabbed!),
+      );
+      const claim = await raiseWarrantyClaim(
+        DISPUTES_PAGER_REQUESTER.id,
+        warrantyAccepted!.id,
+        "Tap leaking again",
+      );
+      await refuseWarrantyClaim(DISPUTES_PAGER_WARRANTY_WORKER.id, claim.id);
+      await raiseE2eWarrantyDisputeWithPhoto(
+        DISPUTES_PAGER_REQUESTER.id,
+        claim.id,
+        "Refused but still leaking",
+      );
+      warrantyClaimId = claim.id;
+
+      // 总数 = 基线 + 51；基线 ≤ 49 时恰好两页（此刻至多 1，成立）。
+      const total = baseline + 51;
+      const pager = page.getByRole("navigation", { name: "Pagination" });
+      const warrantyRow = page.getByRole("row", {
+        name: /E2E warranty dispute pager job/,
+      });
+
+      // 第 1 页：恰好 50 行，分页条显示页码与总数；质保行排在所有
+      // Acceptance 之后（#2027 起的顺序），不进第 1 页。
+      await page.goto("/operator/disputes");
+      await expect(page.locator("tbody tr")).toHaveCount(50);
+      await expect(
+        pager.getByText(`Page 1 of 2 · ${total} total`),
+      ).toBeVisible();
+      await expect(warrantyRow).toHaveCount(0);
+
+      // 第 2 页：URL 带 ?page=2，剩下的行（含质保行）都在。
+      await pager.getByRole("link", { name: "Next" }).click();
+      await expect(page).toHaveURL(/\/operator\/disputes\?page=2$/);
+      await expect(page.locator("tbody tr")).toHaveCount(total - 50);
+      await expect(warrantyRow).toHaveCount(1);
+      await expect(
+        warrantyRow.getByRole("cell", { name: "Warranty", exact: true }),
+      ).toBeVisible();
+      // 质保行状态列与来源列都是「—」（#2027 / #1351）。
+      await expect(
+        warrantyRow.getByRole("cell", { name: "—" }),
+      ).toHaveCount(2);
+
+      // 越界 ?page=99 压回最后一页；非法 ?page=abc 压回第 1 页。
+      await page.goto("/operator/disputes?page=99");
+      await expect(
+        pager.getByText(`Page 2 of 2 · ${total} total`),
+      ).toBeVisible();
+      await expect(page.locator("tbody tr")).toHaveCount(total - 50);
+      await page.goto("/operator/disputes?page=abc");
+      await expect(
+        pager.getByText(`Page 1 of 2 · ${total} total`),
+      ).toBeVisible();
+      await expect(page.locator("tbody tr")).toHaveCount(50);
+    } finally {
+      await context.close();
+      // 队列还原成基线：Acceptance filler 转成已验收（acceptedAt 有值即
+      // 结案），质保 Dispute 写 resolved_at。断言中途失败也清理。
+      for (const assignment of fillerAssignments) {
+        await rawRepo.transitionAssignment(
+          { ...assignment, status: "accepted", acceptedAt: new Date() },
+          preconditionOf("disputed", assignment),
+        );
+      }
+      if (warrantyClaimId !== "") {
+        await pool.query(
+          "update warranty_disputes set resolved_at = now() where claim_id = $1",
+          [warrantyClaimId],
+        );
+      }
+    }
   });
 
   // #2522（票面 Browser check）：Worker 头像就是核验通过的那张自拍。e2e
