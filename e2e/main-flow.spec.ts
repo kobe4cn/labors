@@ -18847,9 +18847,9 @@ test.describe.serial("主链路", () => {
       );
       await refuseWarrantyClaim("worker-1", refused.id);
       // 两张的发起时间至少差 1 毫秒：倒序才不落到「同刻按 id」。
-      while (Date.now() <= refused.raisedAt.getTime()) {
-        await new Promise((resolve) => setTimeout(resolve, 1));
-      }
+      await expect
+        .poll(() => Date.now())
+        .toBeGreaterThan(refused.raisedAt.getTime());
       const accepted = await raiseWarrantyClaim(
         "requester-1",
         assignment.id,

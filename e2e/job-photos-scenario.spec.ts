@@ -42,7 +42,7 @@ import {
 } from "./support/flow";
 import { gotoOpenJobCard } from "./support/job-toolbar";
 import { switchLang } from "./support/lang";
-import { login } from "./support/login";
+import { login, loginSoon } from "./support/login";
 import { clickNav, forbidDirectNavigation } from "./support/navigation";
 
 type Viewport = { width: number; height: number };
@@ -51,10 +51,6 @@ const DESKTOP: Viewport = { width: 1280, height: 720 };
 const MOBILE: Viewport = { width: 375, height: 812 };
 
 const JOB_TITLE = "E2E job photos scenario job";
-// 本文件被 Playwright 加载的时刻：发码 60 秒限频的起算锚点（见测试 2 里
-// 的等待——error-pages 按字母序紧挨在本文件之前跑，登录的是同一个种子
-// worker-1 号）。
-const fileStartedAt = Date.now();
 // Q5 提示（#1492 评论 Q5，en 字典 requester.postJob.review.photos.help）：
 // 只提示不拍门牌等可定位内容，服务端不识别照片内容。
 const PHOTO_HELP_EN =
@@ -243,22 +239,18 @@ test("Requester：发布页 review 步骤选照片、看到不拍门牌提示；
 });
 
 test("Worker：种子 worker-1 从抢单列表点进详情页看到同一张已解码照片，不在服务区域的 Worker 拿不到照片（#2269）", async () => {
-  // 等 error-pages 的发码限频窗口过去最多要 ~60 秒，默认 30 秒的用例
-  // 超时不够（第一轮就在 waitForTimeout 里超了）。
+  // 撞上 error-pages 的发码限频时 loginSoon 要等 61 秒再重试，默认 30 秒的
+  // 用例超时不够。
   test.setTimeout(120_000);
   expect(job).toBeDefined();
   expect(photoRef).toBeDefined();
 
   // ---- 种子 Worker（+64210000002）：登录落角色首页（抢单列表），底栏
   // 「Jobs」回列表，点这张单的卡片进详情。error-pages（字母序紧挨在前面
-  // 的文件）登录的就是这个号：发码 60 秒限频按手机号算，它的发码时刻必然
-  // 早于本文件的加载时刻，等到本文件开始后满 60 秒再发码；测试 1 通常已
-  // 用掉大半，多数时候不用真等。 ----
-  const waitMs = fileStartedAt + 60_000 - Date.now();
-  if (waitMs > 0) {
-    await workerPage.waitForTimeout(waitMs);
-  }
-  await login(workerPage, "+64210000002", "/");
+  // 的文件）登录的就是这个号：发码 60 秒限频按手机号算，撞上 too_soon 时
+  // loginSoon 等出窗口重试一次（不写固定延时，e2e 约定见
+  // app/e2e-conventions.test.ts）。 ----
+  await loginSoon(workerPage, "+64210000002", "/");
   // error-pages.spec.ts 按字母序紧挨在前面跑，用 switchLang 把 worker-1 的
   // users.lang 设成了 zh-CN 且不切回；本用例断言的是英文文案（「Jobs」
   // 「Photos」「Job photo 1」），先走真实的 /lang action 切回英文（写法同
