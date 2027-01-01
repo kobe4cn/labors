@@ -69,6 +69,8 @@ import {
 import { offsetExternalRefunds } from "../requester/external-refund-offset";
 import { refundLineDisplay } from "../requester/refund-status";
 import { refundDispatchRule } from "../core/refund-dispatch";
+import { recordGatewayRefundEvent } from "../core/gateway-refund-events";
+import type { GatewayRefundStatus } from "../core/ports";
 import { succeededExternalByIntent } from "../core/refund-ledger";
 import { abandonmentVariationRefundEntries } from "../core/abandonment-variation-refund";
 import { variationApprovalEntries } from "../core/marketplace/acceptance";
@@ -12384,18 +12386,186 @@ describePg("applyVariationTopUp 事务回滚（#1989）", () => {
 // 这一笔没到账或不会到账的保持 applied。用 Variation 补付造数（补付不
 // 分 kind，#3685 的决定），造法同上面的 #1989。派发直接调规则、不经
 // advanceToNow：没有别的规则的日志混进来，「没打日志」的断言不空过。
+/**
+ * 「付款已结算（10_000 + 500）、已抢下的 Job + 一笔已生效的 Variation
+ * 补付（实收 TOP_UP_TOTAL）」的造数与查询：退款派发（#3781）、退款
+ * webhook（#3782）两组 PG 用例共用。pool、repo 由各组在 beforeAll 里
+ * 建好，调用时才取。
+ */
+const TOP_UP_APPLIED_AT = new Date("2026-01-05T08:50:00.000Z");
+// 补付实收 1_610：追加金额 1_500 + Service Fee 80 + 支付手续费 30
+const TOP_UP_TOTAL = 1_500 + 80 + 30;
+
+function topUpRefundFixtures(context: () => {
+  pool: Pool;
+  repo: PostgresRepository;
+}) {
+  // 发布 01-01 → 抢下 01-05 08:30 → 追加金额 08:40 提出 → 开始前放弃
+  // 08:55 写退款分录
+  const PROPOSED_AT = new Date("2026-01-05T08:40:00.000Z");
+  const ABANDON_AT = new Date("2026-01-05T08:55:00.000Z");
+  const TOP_UP = { amount: 1_500, fee: 80, paymentFee: 30 } as const;
+
+
+/**
+ * 一张付款已结算（10_000 + 500）、已抢下的 Job 加一笔已生效的
+ * Variation 补付（实收 TOP_UP_TOTAL），并按「开始前放弃」的形状备好
+ * 三条退款分录（追加金额、Service Fee、支付手续费各一条，at 都是
+ * ABANDON_AT）。追加哪几条、什么时候追加由各用例决定。一张用例里造多张单时
+ * 各用不同的 workerId（同一工人的进行中 Assignment 不能撞时间窗）。
+ */
+async function seedPaidVariationTopUp(
+  payments: FakePaymentGateway,
+  workerId = "worker-1",
+) {
+  const { repo } = context();
+  const job = await repo.saveJobAwaitingPayment(
+    openJob("补付退满标 refunded"),
+    { price: 10_000, fee: 500 },
+  );
+  const initialIntent = await payments.createPaymentIntent({
+    jobId: job.id,
+    amount: 10_500,
+  });
+  await repo.setJobPaymentIntent(job.id, initialIntent.id);
+  await payments.succeed(initialIntent.id);
+  const paidAt = new Date("2026-01-01T08:05:00.000Z");
+  expect(
+    await repo.settleJobPayment(job.id, "succeeded", [
+      {
+        at: paidAt,
+        from: "REQUESTER:requester-1",
+        to: `SECURED:${job.id}`,
+        amount: 10_000,
+        jobId: job.id,
+        memo: "Secure Job price",
+      },
+      {
+        at: paidAt,
+        from: "REQUESTER:requester-1",
+        to: "FEE",
+        amount: 500,
+        jobId: job.id,
+        memo: "Service Fee",
+      },
+    ]),
+  ).toBe(true);
+  const claimed = await repo.claimJob(job.id, workerId, GRAB_AT);
+  assert(claimed !== undefined);
+  const assignment = claimed;
+  const pendingTopUp = await repo.savePendingTopUp({
+    jobId: job.id,
+    kind: "variation",
+    assignmentId: assignment.id,
+    variationIndex: 0,
+    amount: TOP_UP.amount,
+    fee: TOP_UP.fee,
+    paymentFee: TOP_UP.paymentFee,
+  });
+  // 补付的收款意图按 topUpId 幂等（#1986），与首次付款那笔互不命中
+  const topUpIntent = await payments.createTopUpPaymentIntent({
+    jobId: job.id,
+    topUpId: pendingTopUp.id,
+    amount: TOP_UP_TOTAL,
+  });
+  await payments.succeed(topUpIntent.id);
+  await repo.setTopUpPaymentIntent(pendingTopUp.id, topUpIntent.id);
+  // 写入待批准的 Variation（形态同 proposeVariation 之后）：storage 层
+  // 没有 propose 命令，直接条件写入（口径同上面的 #1989）
+  const pending: Assignment = {
+    ...assignment,
+    variations: [
+      {
+        amount: TOP_UP.amount,
+        status: "pending",
+        note: { text: "Extra room", lang: "en" },
+        proposedAt: PROPOSED_AT,
+      },
+    ],
+  };
+  expect(
+    await repo.transitionAssignment(
+      pending,
+      preconditionOf("grabbed", assignment),
+    ),
+  ).toEqual(pending);
+  expect(
+    await repo.applyVariationTopUp(
+      pendingTopUp.id,
+      respondToLatestVariation(pending, "approved", TOP_UP_APPLIED_AT),
+      preconditionOf("grabbed", pending),
+      variationApprovalEntries({
+        requesterId: "requester-1",
+        jobId: job.id,
+        ...TOP_UP,
+        at: TOP_UP_APPLIED_AT,
+      }),
+      TOP_UP_APPLIED_AT,
+    ),
+  ).toBeDefined();
+  const topUp = await repo.getTopUp(pendingTopUp.id);
+  assert(topUp !== undefined);
+  const refundEntries = abandonmentVariationRefundEntries({
+    topUps: [topUp],
+    assignmentId: assignment.id,
+    requesterId: "requester-1",
+    jobId: job.id,
+    at: ABANDON_AT,
+  });
+  return {
+    job,
+    initialIntentId: initialIntent.id,
+    topUpIntentId: topUpIntent.id,
+    topUpId: topUp.id,
+    refundEntries,
+  };
+}
+
+/** top_ups 这一行的三列：status、refund_reference（没写过是 NULL）、applied_at。 */
+async function topUpRow(topUpId: string) {
+  const { pool } = context();
+  const result = await pool.query<{
+    status: string;
+    refund_reference: string | null;
+    applied_at: Date;
+  }>(
+    "select status, refund_reference, applied_at from top_ups where id = $1",
+    [topUpId],
+  );
+  expect(result.rows).toHaveLength(1);
+  return result.rows[0];
+}
+
+/** 一笔来源里断言关心的五项（kind、PI、实收、已退、生效时间）。 */
+const sourceShape = (source: JobFundingSource) =>
+  [
+    source.kind,
+    source.paymentIntentId,
+    source.amount,
+    source.refunded,
+    source.effectiveAt,
+  ] as const;
+
+  const sourcesOf = async (jobId: string) =>
+    (await context().repo.getJobFundingSources([jobId])).get(jobId)!;
+
+const appliedRow = {
+  status: "applied",
+  refund_reference: null,
+  applied_at: TOP_UP_APPLIED_AT,
+};
+
+  return { seedPaidVariationTopUp, topUpRow, sourceShape, sourcesOf, appliedRow };
+}
+
 describePg("退款派发把补付退满后标 refunded（PG，#3781）", () => {
   let pool: Pool;
   let repo: PostgresRepository;
+  const { seedPaidVariationTopUp, topUpRow, sourceShape, sourcesOf, appliedRow } =
+    topUpRefundFixtures(() => ({ pool, repo }));
   // 发布 01-01 → 抢下 01-05 08:30 → 追加金额 08:40 提出、08:50 生效 →
   // 开始前放弃 08:55 写退款分录 → 派发 09:30
-  const PROPOSED_AT = new Date("2026-01-05T08:40:00.000Z");
-  const TOP_UP_APPLIED_AT = new Date("2026-01-05T08:50:00.000Z");
-  const ABANDON_AT = new Date("2026-01-05T08:55:00.000Z");
   const DISPATCH_AT = new Date("2026-01-05T09:30:00.000Z");
-  // 补付实收 1_610：追加金额 1_500 + Service Fee 80 + 支付手续费 30
-  const TOP_UP = { amount: 1_500, fee: 80, paymentFee: 30 } as const;
-  const TOP_UP_TOTAL = TOP_UP.amount + TOP_UP.fee + TOP_UP.paymentFee;
 
   beforeAll(async () => {
     pool = new Pool({ connectionString: pgTestUrl() });
@@ -12417,154 +12587,12 @@ describePg("退款派发把补付退满后标 refunded（PG，#3781）", () => {
     await pool.end();
   });
 
-  /**
-   * 一张付款已结算（10_000 + 500）、已抢下的 Job 加一笔已生效的
-   * Variation 补付（实收 TOP_UP_TOTAL），并按「开始前放弃」的形状备好
-   * 三条退款分录（追加金额、Service Fee、支付手续费各一条，at 都是
-   * ABANDON_AT）。追加哪几条、什么时候追加由各用例决定。
-   */
-  async function seedPaidVariationTopUp(payments: FakePaymentGateway) {
-    const job = await repo.saveJobAwaitingPayment(
-      openJob("补付退满标 refunded"),
-      { price: 10_000, fee: 500 },
-    );
-    const initialIntent = await payments.createPaymentIntent({
-      jobId: job.id,
-      amount: 10_500,
-    });
-    await repo.setJobPaymentIntent(job.id, initialIntent.id);
-    await payments.succeed(initialIntent.id);
-    const paidAt = new Date("2026-01-01T08:05:00.000Z");
-    expect(
-      await repo.settleJobPayment(job.id, "succeeded", [
-        {
-          at: paidAt,
-          from: "REQUESTER:requester-1",
-          to: `SECURED:${job.id}`,
-          amount: 10_000,
-          jobId: job.id,
-          memo: "Secure Job price",
-        },
-        {
-          at: paidAt,
-          from: "REQUESTER:requester-1",
-          to: "FEE",
-          amount: 500,
-          jobId: job.id,
-          memo: "Service Fee",
-        },
-      ]),
-    ).toBe(true);
-    const claimed = await repo.claimJob(job.id, "worker-1", GRAB_AT);
-    assert(claimed !== undefined);
-    const assignment = claimed;
-    const pendingTopUp = await repo.savePendingTopUp({
-      jobId: job.id,
-      kind: "variation",
-      assignmentId: assignment.id,
-      variationIndex: 0,
-      amount: TOP_UP.amount,
-      fee: TOP_UP.fee,
-      paymentFee: TOP_UP.paymentFee,
-    });
-    // 补付的收款意图按 topUpId 幂等（#1986），与首次付款那笔互不命中
-    const topUpIntent = await payments.createTopUpPaymentIntent({
-      jobId: job.id,
-      topUpId: pendingTopUp.id,
-      amount: TOP_UP_TOTAL,
-    });
-    await payments.succeed(topUpIntent.id);
-    await repo.setTopUpPaymentIntent(pendingTopUp.id, topUpIntent.id);
-    // 写入待批准的 Variation（形态同 proposeVariation 之后）：storage 层
-    // 没有 propose 命令，直接条件写入（口径同上面的 #1989）
-    const pending: Assignment = {
-      ...assignment,
-      variations: [
-        {
-          amount: TOP_UP.amount,
-          status: "pending",
-          note: { text: "Extra room", lang: "en" },
-          proposedAt: PROPOSED_AT,
-        },
-      ],
-    };
-    expect(
-      await repo.transitionAssignment(
-        pending,
-        preconditionOf("grabbed", assignment),
-      ),
-    ).toEqual(pending);
-    expect(
-      await repo.applyVariationTopUp(
-        pendingTopUp.id,
-        respondToLatestVariation(pending, "approved", TOP_UP_APPLIED_AT),
-        preconditionOf("grabbed", pending),
-        variationApprovalEntries({
-          requesterId: "requester-1",
-          jobId: job.id,
-          ...TOP_UP,
-          at: TOP_UP_APPLIED_AT,
-        }),
-        TOP_UP_APPLIED_AT,
-      ),
-    ).toBeDefined();
-    const topUp = await repo.getTopUp(pendingTopUp.id);
-    assert(topUp !== undefined);
-    const refundEntries = abandonmentVariationRefundEntries({
-      topUps: [topUp],
-      assignmentId: assignment.id,
-      requesterId: "requester-1",
-      jobId: job.id,
-      at: ABANDON_AT,
-    });
-    return {
-      job,
-      initialIntentId: initialIntent.id,
-      topUpIntentId: topUpIntent.id,
-      topUpId: topUp.id,
-      refundEntries,
-    };
-  }
-
-  /** top_ups 这一行的三列：status、refund_reference（没写过是 NULL）、applied_at。 */
-  async function topUpRow(topUpId: string) {
-    const result = await pool.query<{
-      status: string;
-      refund_reference: string | null;
-      applied_at: Date;
-    }>(
-      "select status, refund_reference, applied_at from top_ups where id = $1",
-      [topUpId],
-    );
-    expect(result.rows).toHaveLength(1);
-    return result.rows[0];
-  }
-
   /** 网关上按调用顺序的退款：[PI id, 金额]。 */
   const gatewayRefunds = (payments: FakePaymentGateway) =>
     payments.refunds.map((refund) => [
       refund.paymentIntentId,
       refund.amount,
     ]);
-
-  /** 一笔来源里断言关心的五项（kind、PI、实收、已退、生效时间）。 */
-  const sourceShape = (source: JobFundingSource) =>
-    [
-      source.kind,
-      source.paymentIntentId,
-      source.amount,
-      source.refunded,
-      source.effectiveAt,
-    ] as const;
-
-  const sourcesOf = async (jobId: string) =>
-    (await repo.getJobFundingSources([jobId])).get(jobId)!;
-
-  const appliedRow = {
-    status: "applied",
-    refund_reference: null,
-    applied_at: TOP_UP_APPLIED_AT,
-  };
 
   it("开始前放弃的三条退款分录一轮派发全部退回：补付标成 refunded、refund_reference 是退满那一笔网关退款的退款号、applied_at 不变；标之前与之后 getJobFundingSources 里这笔来源的 amount、refunded、effectiveAt 一致（验收 1）", async () => {
     const payments = new FakePaymentGateway();
@@ -12843,6 +12871,375 @@ describePg("退款派发把补付退满后标 refunded（PG，#3781）", () => {
     expect(error.mock.calls).toHaveLength(1);
   });
 });
+
+// 退款 webhook 把退满的补付标 refunded（#3782，VAR-015 webhook 路径）：
+// 上一组走派发路径（#3781），这里把 webhook 路由调用的 Core 函数
+// recordGatewayRefundEvent 接到真实的 PostgresRepository 上跑（repo、
+// topUps 都是它）。只退一部分、事件 pending / failed、补付没生效、PI
+// 不属于补付这些不标的形状由 core 与路由的用例覆盖。
+describePg("退款 webhook 把退满的补付标 refunded（PG，#3782）", () => {
+  let pool: Pool;
+  let repo: PostgresRepository;
+  const { seedPaidVariationTopUp, topUpRow, sourcesOf, appliedRow } =
+    topUpRefundFixtures(() => ({ pool, repo }));
+  // 派发、Stripe 后台手工退款都在补付生效（01-05 08:50）之后
+  const DISPATCH_AT = new Date("2026-01-05T09:30:00.000Z");
+  const EVENT_AT = new Date("2026-01-05T09:40:00.000Z");
+
+  beforeAll(async () => {
+    pool = new Pool({ connectionString: pgTestUrl() });
+    await runMigrations(pool);
+    repo = new PostgresRepository(pool);
+  });
+
+  beforeEach(async () => {
+    await truncateAll(pool);
+  });
+
+  afterEach(() => {
+    vi.restoreAllMocks();
+  });
+
+  afterAll(async () => {
+    await pool.end();
+  });
+
+  /** webhook 路由里那次调用：repo、topUps 都是真实仓储。 */
+  const webhookRefund = (event: {
+    refundId: string;
+    paymentIntentId: string;
+    amount: number;
+    status?: GatewayRefundStatus;
+    ledgerEntryId?: string;
+  }) =>
+    recordGatewayRefundEvent(
+      { repo, topUps: repo },
+      { status: "succeeded", at: EVENT_AT, ...event },
+    );
+
+  it("Stripe 后台手工把补付全额退回（external、succeeded）：事件落库后补付标成 refunded、refund_reference 是这条退款的退款号、applied_at 不变；来源的实收与生效时间不变，已退是实收（#3782 验收标准 1）", async () => {
+    const payments = new FakePaymentGateway();
+    const seeded = await seedPaidVariationTopUp(payments);
+    const error = vi.spyOn(console, "error").mockImplementation(() => {});
+    const charged = (source: JobFundingSource) =>
+      [source.amount, source.effectiveAt] as const;
+    expect(await topUpRow(seeded.topUpId)).toEqual(appliedRow);
+    const chargedBefore = (await sourcesOf(seeded.job.id)).map(charged);
+
+    await webhookRefund({
+      refundId: "re_external_3782",
+      paymentIntentId: seeded.topUpIntentId,
+      amount: TOP_UP_TOTAL,
+    });
+
+    expect(await topUpRow(seeded.topUpId)).toEqual({
+      status: "refunded",
+      refund_reference: "re_external_3782",
+      applied_at: TOP_UP_APPLIED_AT,
+    });
+    expect(
+      (
+        await pool.query(
+          "select payment_intent_id, amount::int as amount, origin, status from gateway_refund_events",
+        )
+      ).rows,
+    ).toEqual([
+      {
+        payment_intent_id: seeded.topUpIntentId,
+        amount: TOP_UP_TOTAL,
+        origin: "external",
+        status: "succeeded",
+      },
+    ]);
+    // 标之前、之后一致：amount、生效时间不变；已退从 0 变成实收是退款本身
+    expect((await sourcesOf(seeded.job.id)).map(charged)).toEqual(chargedBefore);
+    expect(
+      (await sourcesOf(seeded.job.id)).map((source) => [source.kind, source.refunded]),
+    ).toEqual([
+      ["top_up", TOP_UP_TOTAL],
+      ["initial_payment", 0],
+    ]);
+    expect(error).not.toHaveBeenCalled();
+  });
+
+  it("派发路径（#3781）先标过、退款事件后到：三条退款的事件（platform、succeeded）到达两次都不再标，refund_reference 仍是派发写的那笔、不报错（#3782 验收标准 1）", async () => {
+    const payments = new FakePaymentGateway();
+    const seeded = await seedPaidVariationTopUp(payments);
+    for (const entry of seeded.refundEntries) {
+      await repo.appendLedgerEntry(entry);
+    }
+    await refundDispatchRule({
+      repo,
+      payments,
+      notifier: new FakeNotifier(),
+    })(DISPATCH_AT);
+    const refundedRow = {
+      status: "refunded",
+      refund_reference: payments.refunds.at(-1)!.reference,
+      applied_at: TOP_UP_APPLIED_AT,
+    };
+    expect(await topUpRow(seeded.topUpId)).toEqual(refundedRow);
+    const mark = vi.spyOn(repo, "markTopUpRefunded");
+    const error = vi.spyOn(console, "error").mockImplementation(() => {});
+
+    // 派发发出的三笔退款各有一条事件，每条到达两次
+    for (const _ of [1, 2]) {
+      for (const refund of payments.refunds) {
+        await webhookRefund({
+          refundId: refund.reference,
+          paymentIntentId: seeded.topUpIntentId,
+          amount: refund.amount,
+          ledgerEntryId: refund.ledgerEntryId ?? undefined,
+        });
+      }
+    }
+
+    expect(mark).not.toHaveBeenCalled();
+    expect(await topUpRow(seeded.topUpId)).toEqual(refundedRow);
+    expect(error).not.toHaveBeenCalled();
+  });
+});
+
+// runbook「补付已退满但仍是 applied」（#3782）的预检 / 修复 / 回滚 SQL：
+// 从 docs/runbook.md 原样读出来，在同一个连接上按顺序执行（修复用的临时表
+// 只存在于当前会话）。存量按 #3782 之前的路径造：事件只落库、不标。
+describePg("runbook「补付已退满但仍是 applied」的预检 / 修复 / 回滚 SQL（#3782）", () => {
+  let pool: Pool;
+  let repo: PostgresRepository;
+  const { seedPaidVariationTopUp, topUpRow, appliedRow } =
+    topUpRefundFixtures(() => ({ pool, repo }));
+
+  beforeAll(async () => {
+    pool = new Pool({ connectionString: pgTestUrl() });
+    await runMigrations(pool);
+    repo = new PostgresRepository(pool);
+  });
+
+  beforeEach(async () => {
+    await truncateAll(pool);
+  });
+
+  afterEach(() => {
+    vi.restoreAllMocks();
+  });
+
+  afterAll(async () => {
+    await pool.end();
+  });
+
+  /** 小节里的三个 ```sql 代码块：预检、修复、回滚。 */
+  function runbookSql(): string[] {
+    const runbook = readFileSync(
+      new URL("../../docs/runbook.md", import.meta.url),
+      "utf8",
+    );
+    const heading = "### 补付已退满但仍是 applied（UAT 存量修复，#3782）";
+    // 小节在：标题找得到
+    const start = runbook.indexOf(heading);
+    expect(start).toBeGreaterThanOrEqual(0);
+    const rest = runbook.slice(start + heading.length);
+    const nextHeading = rest.search(/\n#{2,3} /);
+    const section = nextHeading === -1 ? rest : rest.slice(0, nextHeading);
+    const blocks = [...section.matchAll(/```sql\n([\s\S]*?)```/g)].map(
+      (match) => match[1],
+    );
+    expect(blocks).toHaveLength(3);
+    return blocks;
+  }
+
+  /** top_ups 这一行的状态、退款凭据、生效时间、更新时间。 */
+  async function rowWithUpdatedAt(topUpId: string) {
+    const result = await pool.query<{
+      status: string;
+      refund_reference: string | null;
+      applied_at: Date;
+      updated_at: Date;
+    }>(
+      "select status, refund_reference, applied_at, updated_at from top_ups where id = $1",
+      [topUpId],
+    );
+    expect(result.rows).toHaveLength(1);
+    return result.rows[0];
+  }
+
+  /** #3782 之前的 webhook 路径：事件只落库，不标补付。 */
+  const recordOnly = (
+    at: Date,
+    event: {
+      refundId: string;
+      paymentIntentId: string;
+      amount: number;
+      status: GatewayRefundStatus;
+      /** 带了记为 platform（派发发出、metadata 带分录 id 的退款）。 */
+      ledgerEntryId?: string;
+    },
+  ) => recordGatewayRefundEvent({ repo }, { ...event, at });
+
+  it("预检只列出「退满但仍是 applied」的补付（只退一部分、落库后失败的、没生效的都不列）；修复按名单标成 refunded、refund_reference 是最新一条 succeeded 的退款号，预检后被代码标掉的不动；回滚只改回修复动过的行，含原 updated_at（#3782 验收标准 2）", async () => {
+    vi.spyOn(console, "error").mockImplementation(() => {});
+    const at = (minute: number) => new Date(Date.UTC(2026, 0, 5, 9, minute));
+    // 退满但没标的存量：两笔网关外退款 610 + 1_000 = 1_610
+    const backlog = await seedPaidVariationTopUp(
+      new FakePaymentGateway(),
+      "worker-1",
+    );
+    await recordOnly(at(0), {
+      refundId: "re_manual_old_3782",
+      paymentIntentId: backlog.topUpIntentId,
+      amount: 610,
+      status: "succeeded",
+    });
+    await recordOnly(at(5), {
+      refundId: "re_manual_new_3782",
+      paymentIntentId: backlog.topUpIntentId,
+      amount: 1_000,
+      status: "succeeded",
+    });
+    // 第二张存量：预检之后、修复之前被代码标掉了，修复和回滚都不该碰它
+    const markedByCode = await seedPaidVariationTopUp(
+      new FakePaymentGateway(),
+      "worker-4",
+    );
+    await recordOnly(at(0), {
+      refundId: "re_manual_single_3782",
+      paymentIntentId: markedByCode.topUpIntentId,
+      amount: TOP_UP_TOTAL,
+      status: "succeeded",
+    });
+    // 只退了一部分（1_000，实收 1_610）
+    const partial = await seedPaidVariationTopUp(
+      new FakePaymentGateway(),
+      "worker-2",
+    );
+    await recordOnly(at(0), {
+      refundId: "re_partial_3782",
+      paymentIntentId: partial.topUpIntentId,
+      amount: 1_000,
+      status: "succeeded",
+    });
+    // 同一笔 PI 上还有一条没落 part 的平台退款事件（610）：代码口径不认
+    // 没登记的平台退款，合起来仍不到 1_610
+    await recordOnly(at(2), {
+      refundId: "re_platform_3782",
+      paymentIntentId: partial.topUpIntentId,
+      amount: 610,
+      status: "succeeded",
+      ledgerEntryId: "le_unrecorded_3782",
+    });
+    // 没生效的补付（pending）上退满了：由发起方处理，不在这里修
+    const pendingTopUp = await repo.savePendingTopUp({
+      jobId: partial.job.id,
+      kind: "price_change",
+      newPrice: 15_000,
+      amount: 1_500,
+      fee: 80,
+      paymentFee: 30,
+    });
+    await repo.setTopUpPaymentIntent(pendingTopUp.id, "pi_pending_3782");
+    await recordOnly(at(0), {
+      refundId: "re_pending_3782",
+      paymentIntentId: "pi_pending_3782",
+      amount: TOP_UP_TOTAL,
+      status: "succeeded",
+    });
+    // 派发时落了 part、之后这三笔退款都失败的存量：按 #3781 之前的行为
+    // 造——派发不标（把标记挡掉）。三笔 part 合计 1_610 都要加回
+    const failedGateway = new FakePaymentGateway();
+    const failedRefund = await seedPaidVariationTopUp(
+      failedGateway,
+      "worker-3",
+    );
+    for (const entry of failedRefund.refundEntries) {
+      await repo.appendLedgerEntry(entry);
+    }
+    const mark = vi
+      .spyOn(repo, "markTopUpRefunded")
+      .mockResolvedValue(false);
+    await refundDispatchRule({
+      repo,
+      payments: failedGateway,
+      notifier: new FakeNotifier(),
+    })(at(30));
+    mark.mockRestore();
+    expect(await topUpRow(failedRefund.topUpId)).toEqual(appliedRow);
+    expect(failedGateway.refunds).toHaveLength(3);
+    for (const refund of failedGateway.refunds) {
+      await recordOnly(at(35), {
+        refundId: refund.reference,
+        paymentIntentId: failedRefund.topUpIntentId,
+        amount: refund.amount,
+        status: "failed",
+      });
+    }
+
+    const [precheckSql, fixSql, rollbackSql] = runbookSql();
+    // 临时表只存在于这个连接：三段 SQL 在同一个连接上跑
+    const client = await pool.connect();
+    try {
+      const precheck = (await client.query(precheckSql)).rows;
+      // 按 id 排序（uuid），顺序不作断言
+      expect(precheck).toHaveLength(2);
+      expect(precheck.find((row) => row.id === backlog.topUpId)).toEqual({
+        id: backlog.topUpId,
+        job_id: backlog.job.id,
+        payment_intent_id: backlog.topUpIntentId,
+        charged: TOP_UP_TOTAL,
+        refunded: TOP_UP_TOTAL,
+        // 两笔里最新一条 succeeded 的
+        refund_reference: "re_manual_new_3782",
+        updated_at: expect.any(Date),
+      });
+      expect(
+        precheck.find((row) => row.id === markedByCode.topUpId),
+      ).toMatchObject({
+        refund_reference: "re_manual_single_3782",
+        charged: TOP_UP_TOTAL,
+        refunded: TOP_UP_TOTAL,
+      });
+      const rowBefore = await rowWithUpdatedAt(backlog.topUpId);
+      // 修复 SQL 在「名单已存进临时表、还没改」处切开：名单里有两张单，
+      // 改之前第二张单被代码标掉了
+      const splitAt = fixSql.indexOf("UPDATE top_ups t");
+      expect(splitAt).toBeGreaterThan(0);
+      await client.query(fixSql.slice(0, splitAt));
+      expect(
+        await repo.markTopUpRefunded(markedByCode.topUpId, "re_code_3782"),
+      ).toBe(true);
+      const codeMarkedRow = {
+        status: "refunded",
+        refund_reference: "re_code_3782",
+        applied_at: TOP_UP_APPLIED_AT,
+      };
+
+      await client.query(fixSql.slice(splitAt));
+
+      expect(await topUpRow(backlog.topUpId)).toEqual({
+        status: "refunded",
+        refund_reference: "re_manual_new_3782",
+        applied_at: TOP_UP_APPLIED_AT,
+      });
+      // 修复确实动了 updated_at，回滚恢复它才有意义
+      expect(
+        (await rowWithUpdatedAt(backlog.topUpId)).updated_at.getTime(),
+      ).toBeGreaterThan(
+        rowBefore.updated_at.getTime(),
+      );
+      expect(await topUpRow(markedByCode.topUpId)).toEqual(codeMarkedRow);
+      expect(await topUpRow(partial.topUpId)).toEqual(appliedRow);
+      expect(await topUpRow(failedRefund.topUpId)).toEqual(appliedRow);
+      expect(await topUpRow(pendingTopUp.id)).toMatchObject({ status: "pending" });
+
+      await client.query(rollbackSql);
+
+      expect(await rowWithUpdatedAt(backlog.topUpId)).toEqual(rowBefore);
+      expect(await topUpRow(markedByCode.topUpId)).toEqual(codeMarkedRow);
+    } finally {
+      await client.query("DROP TABLE IF EXISTS top_ups_refunded_fix");
+      client.release();
+    }
+  });
+});
+
 
 // Job 进入可抢状态（open）时的 NOTIFY（#1107 拆 1/3）：另开一条
 // LISTEN 连接收集 job_opened，断言提交之后才投递、payload 是 jobId。

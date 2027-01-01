@@ -2051,6 +2051,197 @@ canceled 的 `refund.updated`），把状态写进 `gateway_refund_events`，已
   不删 `gateway_refunds` 行，前提与后果见
   [「作废并重新派发」](#作废并重新派发)。
 
+### 补付已退满但仍是 applied（UAT 存量修复，#3782）
+
+补付（`top_ups`）的钱在 Stripe 上已经退满，状态却还停在 `applied`。
+#3781（退款派发）和 #3782（退款 webhook）起，退款退满会把补付自动标成
+`refunded`、写上 `refund_reference`；在这两条路径上线之前已经退满的行
+不会再被碰到了，要照下面的 SQL 人工补一次。
+
+**只在 UAT 跑。** 生产还没有首发、没有存量数据，上线时就带着这两条
+自动路径，生产上不需要、也不要执行这一段。
+
+**口径与代码一致**（`app/core/refund-ledger.ts`）：已退 = 没作废的落库
+退款记录（`gateway_refunds`、`gateway_refund_parts`）+ 网关外、已成功、
+没登记的退款事件（`gateway_refund_events`）− 落库之后失败 / 取消的
+退款；按 PaymentIntent 汇总后和补付实收（`amount + fee + payment_fee`）
+比。人工修复比代码保守一点：还在 pending 的退款事件不算，等它
+succeeded 之后 webhook 会自己标，不用管。
+
+**1. 预检（只读）。** 列出「已退满但仍是 applied」的补付，逐行到
+Stripe 后台确认这笔 PaymentIntent 上的钱确实已经退回。**把结果另存**
+（例如 `psql "$DATABASE_URL" -At -f 预检.sql > 预检结果.txt`）：结果里的
+`id` 和 `updated_at` 是回滚的依据。
+
+```sql
+WITH recorded AS (
+  -- 落库的退款记录（没作废的）
+  SELECT payment_intent_id, reference, amount
+  FROM gateway_refunds
+  WHERE voided_at IS NULL
+  UNION ALL
+  SELECT payment_intent_id, reference, amount
+  FROM gateway_refund_parts
+  WHERE voided_at IS NULL
+),
+refunded AS (
+  -- 落库的退款记录
+  SELECT payment_intent_id, sum(amount) AS amount
+  FROM recorded
+  GROUP BY payment_intent_id
+  UNION ALL
+  -- 网关外（Stripe 后台手工退）、已成功、没登记的退款事件
+  SELECT e.payment_intent_id, e.amount
+  FROM gateway_refund_events e
+  WHERE e.status = 'succeeded'
+    AND e.origin = 'external'
+    AND NOT EXISTS (SELECT 1 FROM recorded r WHERE r.reference = e.refund_id)
+  UNION ALL
+  -- 落库之后失败 / 取消的退款：加回
+  SELECT e.payment_intent_id, -e.amount
+  FROM gateway_refund_events e
+  WHERE e.status IN ('failed', 'canceled')
+    AND EXISTS (SELECT 1 FROM recorded r WHERE r.reference = e.refund_id)
+),
+refunded_by_intent AS (
+  -- 代码里负数按 0 算（app/core/refund-ledger.ts）
+  SELECT payment_intent_id, GREATEST(sum(amount), 0) AS refunded
+  FROM refunded
+  GROUP BY payment_intent_id
+)
+SELECT t.id,
+       t.job_id,
+       t.payment_intent_id,
+       (t.amount + t.fee + COALESCE(t.payment_fee, 0))::int AS charged,
+       r.refunded::int AS refunded,
+       (
+         SELECT e.refund_id
+         FROM gateway_refund_events e
+         WHERE e.payment_intent_id = t.payment_intent_id AND e.status = 'succeeded'
+         ORDER BY e.updated_at DESC, e.refund_id DESC
+         LIMIT 1
+       ) AS refund_reference,
+       t.updated_at
+FROM top_ups t
+JOIN refunded_by_intent r ON r.payment_intent_id = t.payment_intent_id
+WHERE t.status = 'applied'
+  AND t.applied_at IS NOT NULL
+  AND r.refunded >= t.amount + t.fee + COALESCE(t.payment_fee, 0)
+ORDER BY t.id;
+```
+
+**2. 修复。** 名单和预检是同一条查询：先把要改的 `id`、原 `updated_at`
+存进**当前会话**的临时表 `top_ups_refunded_fix`，再按名单改。临时表只
+存在于建它的那个连接里，**回滚之前不要关掉这个 psql 会话**。预检之后
+已经被代码标掉的行由 `status = 'applied'` 挡住，不会重复改；
+`refund_reference` 取这笔 PaymentIntent 上最新一条 succeeded 退款的
+退款号（全靠落库记录退满、没有 succeeded 事件时为空）。
+
+```sql
+BEGIN;
+
+CREATE TEMP TABLE top_ups_refunded_fix AS
+  WITH recorded AS (
+    -- 落库的退款记录（没作废的）
+    SELECT payment_intent_id, reference, amount
+    FROM gateway_refunds
+    WHERE voided_at IS NULL
+    UNION ALL
+    SELECT payment_intent_id, reference, amount
+    FROM gateway_refund_parts
+    WHERE voided_at IS NULL
+  ),
+  refunded AS (
+    -- 落库的退款记录
+    SELECT payment_intent_id, sum(amount) AS amount
+    FROM recorded
+    GROUP BY payment_intent_id
+    UNION ALL
+    -- 网关外（Stripe 后台手工退）、已成功、没登记的退款事件
+    SELECT e.payment_intent_id, e.amount
+    FROM gateway_refund_events e
+    WHERE e.status = 'succeeded'
+      AND e.origin = 'external'
+      AND NOT EXISTS (SELECT 1 FROM recorded r WHERE r.reference = e.refund_id)
+    UNION ALL
+    -- 落库之后失败 / 取消的退款：加回
+    SELECT e.payment_intent_id, -e.amount
+    FROM gateway_refund_events e
+    WHERE e.status IN ('failed', 'canceled')
+      AND EXISTS (SELECT 1 FROM recorded r WHERE r.reference = e.refund_id)
+  ),
+  refunded_by_intent AS (
+    -- 代码里负数按 0 算（app/core/refund-ledger.ts）
+    SELECT payment_intent_id, GREATEST(sum(amount), 0) AS refunded
+    FROM refunded
+    GROUP BY payment_intent_id
+  )
+  SELECT t.id,
+         t.job_id,
+         t.payment_intent_id,
+         (t.amount + t.fee + COALESCE(t.payment_fee, 0))::int AS charged,
+         r.refunded::int AS refunded,
+         (
+           SELECT e.refund_id
+           FROM gateway_refund_events e
+           WHERE e.payment_intent_id = t.payment_intent_id AND e.status = 'succeeded'
+           ORDER BY e.updated_at DESC, e.refund_id DESC
+           LIMIT 1
+         ) AS refund_reference,
+         t.updated_at
+  FROM top_ups t
+  JOIN refunded_by_intent r ON r.payment_intent_id = t.payment_intent_id
+  WHERE t.status = 'applied'
+    AND t.applied_at IS NOT NULL
+    AND r.refunded >= t.amount + t.fee + COALESCE(t.payment_fee, 0)
+  ORDER BY t.id;;
+
+UPDATE top_ups t
+SET status = 'refunded',
+    refund_reference = f.refund_reference,
+    updated_at = now()
+FROM top_ups_refunded_fix f
+WHERE t.id = f.id
+  AND t.status = 'applied'
+  AND t.applied_at IS NOT NULL;
+
+-- 改到了哪些行：应该和预检结果一一对应
+SELECT t.id, t.job_id, t.status, t.refund_reference, t.applied_at, t.updated_at
+FROM top_ups t
+JOIN top_ups_refunded_fix f ON f.id = t.id
+ORDER BY t.id;
+
+COMMIT;
+```
+
+**3. 回滚**（修复之后确认有问题时）。按临时表里的名单改回 `applied`、
+清空 `refund_reference`、恢复原来的 `updated_at`。只动修复改过的行
+（状态是 `refunded`、退款凭据还是修复写的那笔），预检之后被代码标掉的
+行不碰。要在**做修复的那个会话**里执行。
+
+```sql
+BEGIN;
+
+UPDATE top_ups t
+SET status = 'applied',
+    refund_reference = NULL,
+    updated_at = f.updated_at
+FROM top_ups_refunded_fix f
+WHERE t.id = f.id
+  AND t.status = 'refunded'
+  AND t.refund_reference IS NOT DISTINCT FROM f.refund_reference;
+
+-- 应该回到修复前的样子
+SELECT t.id, t.job_id, t.status, t.refund_reference, t.applied_at, t.updated_at
+FROM top_ups t
+JOIN top_ups_refunded_fix f ON f.id = t.id
+ORDER BY t.id;
+
+COMMIT;
+```
+
+修复之后再跑一遍第 1 步的预检，应该查不到任何行。
+
 ## 地址补全配置（#441、#1358、#1360）
 
 发布 Job 时输入地址的自动补全走 AddressFinder NZ（ADR 0011）。两个凭据

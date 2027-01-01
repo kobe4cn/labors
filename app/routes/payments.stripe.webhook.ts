@@ -124,6 +124,10 @@ export async function action({
         // #2947：pending 退款确认成功时补发 jobRefunded 站内通知，
         // notifier 用 getServerNotifier()——只写站内、不挂短信出口（写法
         // 同 marketplace.server 里 refundDispatchRule 的接法）。
+        // #3782：存储里的状态是 succeeded、这笔 PaymentIntent 是一笔已生效
+        // 的补付且累计退满时，把补付标成 refunded（Stripe 后台手工退的款
+        // 只走这条路）。读库、标记抛错不 catch：回 500 让 Stripe 重投，事件
+        // 已落库、标记幂等，重投时补标。
         await recordGatewayRefundEvent(
           {
             repo: getServerRepository(),
@@ -131,6 +135,7 @@ export async function action({
               notifier: getServerNotifier(),
               repo: getServerRepository(),
             },
+            topUps: getServerRepository(),
           },
           event,
         );
