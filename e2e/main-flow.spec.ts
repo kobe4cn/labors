@@ -27600,6 +27600,19 @@ test.describe.serial("主链路", () => {
     expect(await lineOf(payoutLineId)).toMatchObject({ status: "pending" });
     expect(await paidOutAmountsOf("worker-1")).toEqual([]);
 
+    // #3317（CON-003）：另一个标签页（模拟另一位运营）在逐行登记之前
+    // 就打开了这一批，停在「待转账」、全批卡片还在。整批都登记过后全批
+    // 卡片隐藏（REF-052，#3800），并发落败只能从这种过期页面触发。
+    const staleFirstPage = await page.context().newPage();
+    await staleFirstPage.goto(batchPath);
+    const staleFirstRow = staleFirstPage.getByRole("table").locator("tbody tr");
+    await expect(staleFirstRow.getByRole("cell").nth(7)).toHaveText(
+      "Pending transfer",
+    );
+    await expect(
+      staleFirstPage.getByRole("button", { name: "Mark all as transferred" }),
+    ).toHaveCount(1);
+
     // 填流水号登记「已转账」：状态变「已转账」，同一行显示操作人、登记
     // 时间与流水号，登记表单消失。
     await transferForm.getByLabel("Bank reference (optional)").fill("TX123");
@@ -27691,18 +27704,40 @@ test.describe.serial("主链路", () => {
     ]);
     expect(await paidOutAmountsOf("worker-1")).toEqual([10_766]);
 
-    // 这一行已经登记过，再点「全批已转账」：一行都没登记、全部跳过算
-    // 并发落败（#3317，CON-003）——409 + 表格上方一条「整批已被登记」的
-    // alert，不再是 200 +「登记 0 行」；这一行的流水号还是逐行登记的
-    // TX123，账本没有新分录。
-    const batchSkippedPost = recordPost(batchPath);
-    await batchTransferForm.getByRole("button").click();
+    // REF-052（#3800）：这一批唯一的一行已登记，刷新过的页面不再显示
+    // 全批卡片（先确认批次行表格在，再断言卡片不在，#1101）。
+    await expect(line).toHaveCount(1);
+    await expect(line.getByRole("cell").nth(7)).toHaveText("Transferred");
+    await expect(batchTransferForm).toHaveCount(0);
+    await expect(batchFailForm).toHaveCount(0);
+
+    // #3317（CON-003）：过期标签页还显示「待转账」，点「全批已转账」——
+    // 这一行已经登记过，一行都没登记、全部跳过算并发落败：409 + 表格
+    // 上方一条「整批已被登记」的 alert，不是 200 +「登记 0 行」；409 后
+    // 页面重读，这一行显示逐行登记的 TX123，账本没有新分录。
+    await expect(staleFirstRow.getByRole("cell").nth(7)).toHaveText(
+      "Pending transfer",
+    );
+    const batchSkippedPost = staleFirstPage.waitForResponse(
+      (response) =>
+        response.request().method() === "POST" &&
+        new URL(response.request().url()).pathname === `${batchPath}.data`,
+    );
+    await staleFirstPage
+      .getByRole("button", { name: "Mark all as transferred" })
+      .click();
     expect((await batchSkippedPost).status()).toBe(409);
-    await expect(page.getByRole("alert")).toHaveText(
+    await expect(staleFirstPage.getByRole("alert")).toHaveText(
       "Every line in this batch already has a transfer result (someone else may have just recorded it), so nothing was recorded. Check each line's current status.",
     );
-    await expect(page.getByRole("status")).toHaveCount(0);
-    await expect(line.getByRole("cell").nth(7)).toHaveText("Transferred");
+    await expect(staleFirstPage.getByRole("status")).toHaveCount(0);
+    await expect(staleFirstRow.getByRole("cell").nth(7)).toHaveText(
+      "Transferred",
+    );
+    await expect(
+      staleFirstRow.getByRole("cell").nth(8).locator("dd"),
+    ).toContainText(["Operator 1", /\d{4}/, "TX123"]);
+    await staleFirstPage.close();
     await expect(record.locator("dd")).toContainText(["Operator 1", /\d{4}/, "TX123"]);
     expect(await lineOf(payoutLineId)).toMatchObject({ status: "paid" });
     expect(await resultsOn(payoutLineId)).toHaveLength(1);
@@ -28085,6 +28120,18 @@ test.describe.serial("主链路", () => {
         (account) => account.userId === financeConfirmedWorkerId,
       ),
     ).toMatchObject({ accountNumber: "99-8888-7777777-000" });
+    // #3317：另一个标签页在全批登记之前打开这一批（停在「待转账」、全批
+    // 卡片还在），下面切 zh-CN 后用它触发中文的「整批已被登记」409——
+    // 整批登记过后刷新的页面不再有全批卡片（REF-052，#3800）。
+    const staleThirdPage = await page.context().newPage();
+    await staleThirdPage.goto(thirdBatchPath);
+    const staleThirdRow = staleThirdPage.getByRole("table").locator("tbody tr");
+    await expect(staleThirdRow.getByRole("cell").nth(7)).toHaveText(
+      "Pending transfer",
+    );
+    await expect(
+      staleThirdPage.getByRole("button", { name: "Mark all as transferred" }),
+    ).toHaveCount(1);
     await batchTransferForm
       .getByLabel("Bank reference (optional, written to every line)")
       .fill("TX-BATCH");
@@ -28112,23 +28159,33 @@ test.describe.serial("主链路", () => {
     ]);
     expect(await paidOutAmountsOf(financeConfirmedWorkerId)).toEqual([12_000]);
 
-    // zh-CN：全批登记的按钮、输入框标签与提示是中文；再点一次「全批
-    // 已转账」一行都没登记（#3317：409 + 中文「整批已被登记」alert），
-    // 流水号不变。看完切回 en，不把语言偏好漏给后面的 spec。
+    // zh-CN：整批登记过后刷新的页面没有全批卡片（REF-052）；全批卡片
+    // 按钮与输入框标签的中文文案由渲染测试覆盖
+    // （app/routes/operator.payouts.$payoutId.render.test.tsx「全批登记的
+    // zh-CN 文案」），这里不再在已登记完的页面上断言。过期标签页再点
+    // 一次「全批已转账」一行都没登记（#3317：409 + 中文「整批已被登记」
+    // alert——语言取 users.lang，切换后对旧页面的提交也回中文），流水号
+    // 不变。看完切回 en，不把语言偏好漏给后面的 spec。
     await switchLang(page, "zh-CN", thirdBatchPath);
-    await expect(batchTransferForm.getByRole("button")).toHaveText(
-      "全批已转账",
+    await expect(thirdRow).toHaveCount(1);
+    await expect(thirdRow.getByRole("cell").nth(7)).toHaveText("已转账");
+    await expect(batchTransferForm).toHaveCount(0);
+    await expect(batchFailForm).toHaveCount(0);
+    const thirdSkippedPost = staleThirdPage.waitForResponse(
+      (response) =>
+        response.request().method() === "POST" &&
+        new URL(response.request().url()).pathname ===
+          `${thirdBatchPath}.data`,
     );
-    await expect(
-      batchTransferForm.getByLabel("银行流水号（选填，每一行都记这一个）"),
-    ).toHaveValue("");
-    const thirdSkippedPost = recordPost(thirdBatchPath);
-    await batchTransferForm.getByRole("button").click();
+    await staleThirdPage
+      .getByRole("button", { name: "Mark all as transferred" })
+      .click();
     expect((await thirdSkippedPost).status()).toBe(409);
-    await expect(page.getByRole("alert")).toHaveText(
+    await expect(staleThirdPage.getByRole("alert")).toHaveText(
       "这一批的每一行都已登记过转账结果（可能已被他人登记），本次没有登记任何行。请查看各行最新状态。",
     );
-    await expect(thirdRow.getByRole("cell").nth(7)).toHaveText("已转账");
+    await expect(staleThirdRow.getByRole("cell").nth(7)).toHaveText("已转账");
+    await staleThirdPage.close();
     await expect(thirdRecord.locator("dd")).toContainText([
       "运营 1",
       /\d{4}/,
