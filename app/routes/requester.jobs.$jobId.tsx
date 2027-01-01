@@ -54,8 +54,6 @@ import type { Route } from "./+types/requester.jobs.$jobId";
 
 import { commandsFor } from "../auth/commands";
 import { requireRole } from "../auth/session.server";
-import type { AuditAction, AuditEntry } from "../core/audit-log";
-import { getServerAuditLog } from "../core/audit-log.server";
 import {
   currentAssignmentForJob,
   isJobPriceChangedError,
@@ -184,6 +182,7 @@ import {
   type RefundLineDisplay,
 } from "../requester/refund-status";
 import { loadRequesterJobAccess } from "../requester/job-access";
+import { auditedIfOrg, workerAuditEntry } from "../requester/worker-mark-audit";
 import { parseClaimDescription } from "../requester/warranty-claim-form";
 import { parseWarrantyDisputeForm } from "../requester/warranty-dispute-form";
 import {
@@ -2338,43 +2337,8 @@ function claimConflictReason(
 // ---- 审计补写（#3105，Audit Log 8/11；#3709 加标记 / 撤销 Worker）：
 // 以组织身份对 Worker 的操作（重新放出 / 评分 / 交终裁 / 打回 / 发起
 // 质保 / 发起质保 Dispute / 标记或撤销 Worker）成功后补写一条审计
-// （ADR 0027）：actor 是当前登录的用户，数据主体是 Assignment 的
-// Worker，对象是这条 Assignment，范围是该 Organization，理由不随操作
-// 填写。命令先跑（runAudited 先 fn 后算条目并校验），命令抛错即不写
-// ——被拒 / 409 的 intent 天然不落审计。个人单（onBehalfOf 为空）不写，
-// 也不为它开事务。
-
-/** Organization 名下的操作：包住命令调用，成功后按 orgId 计算审计条目；
- *  个人单直接跑命令，不碰审计存储。orgId 以参数传给回调，避免闭包里
- *  string | undefined 的收窄问题。 */
-function auditedIfOrg<T>(
-  onBehalfOf: string | undefined,
-  entriesFor: (orgId: string) => readonly AuditEntry[],
-  fn: () => Promise<T>,
-): Promise<T> {
-  if (onBehalfOf === undefined) {
-    return fn();
-  }
-  return getServerAuditLog().runAudited(() => entriesFor(onBehalfOf), fn);
-}
-
-/** 对 Worker（数据主体）的 Assignment（对象）的一次操作。 */
-function workerAuditEntry(
-  actorUserId: string,
-  action: AuditAction,
-  workerId: string,
-  assignmentId: string,
-  orgId: string,
-): AuditEntry {
-  return {
-    actor: { kind: "user", userId: actorUserId },
-    action,
-    subject: { type: "user", id: workerId },
-    object: { type: "assignment", id: assignmentId },
-    scopeOrganizationId: orgId,
-    reason: null,
-  };
-}
+// （ADR 0027）。auditedIfOrg / workerAuditEntry 在
+// app/requester/worker-mark-audit.ts（#3710：「我的工人」页共用）。
 
 export async function action({ request, params }: Route.ActionArgs) {
   // 跨站 POST 不能动状态、不能记账：先挡来源再读会话。403 要 throw 交给

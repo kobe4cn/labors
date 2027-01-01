@@ -8,17 +8,27 @@
 //    Organization 且 publishedBy 是本人，#2263）；别的 Member 发布的、
 //    本人已被移出的都不算。loader 数据里不出现 workerId（ADR 0013、
 //    #739）。
-// 3. 查库次数固定：1 条与 5 条标记时，listRequesterMarks、
-//    listOrganizationsForUser 与 listLatestJobsForWorkers 都只调一次。
-// 4. 撤销 action（#2307，#2261 拆 3b）：表单只带 jobId，服务端按这张 Job
-//    在用的 Assignment 找 Worker 再撤销（夹带的 workerId 被忽略）；非法 /
-//    别人的 / 本人无权撤销的 Organization 名下的 jobId（其他 Member
-//    发布、已被移出，#2263）404，没有在用的 Assignment 409，页面过期
-//    （接单的人没被标记或最近 Job 已不是这张）409，均不改标记；跨站
-//    POST 与非 Requester 角色 403。
-// 5. 拉黑 action（#3311）：表单带 intent=block（同样只带 jobId）时把这位
-//    Worker 的标记覆盖为 block；当前标记不是 favorite（已是拉黑）409；
-//    intent 出现但不是 "block" 400（缺省才算撤销，不误删标记）。
+//    一条标记一行，行带 scope（#3708、#3710）：企业标记记在企业名下，只
+//    挂本人在该 Organization 名下发布的最近 Job；个人标记挂这位 Worker 的
+//    最近 Job，个人单或本人发布的企业单都算——同一 Worker 的个人标记和
+//    企业标记可能挂同一张 Job，各一行、各有按钮。
+// 3. 查库次数固定：个人标记一次、所属 Organization 一次、每个所属
+//    Organization 的企业标记与成员行各一次、最近 Job 一次；不随标记数
+//    与全表 Job / 用户数增长。
+// 4. 撤销 action（#2307，#2261 拆 3b）：表单只带 jobId 与 scope，服务端
+//    按这张 Job 在用的 Assignment 找 Worker、按 scope 选个人还是企业名义
+//    再撤销（夹带的 workerId 被忽略）；不带 scope 按这张 Job 的所属方，
+//    scope 出现但不是 "personal" / "org" 400；非法 / 别人的 / 本人无权
+//    撤销的 Organization 名下的 jobId（其他 Member 发布、已被移出，#2263）
+//    404，没有在用的 Assignment 409，页面过期（接单的人在这一方没有
+//    标记或最近 Job 已不是这张）409，均不改标记；跨站 POST 与非
+//    Requester 角色 403。
+// 5. 拉黑 action（#3311）：表单带 intent=block 时把这位 Worker 的标记
+//    覆盖为 block；当前标记不是 favorite（已是拉黑）409；intent 出现但
+//    不是 "block" 400（缺省才算撤销，不误删标记）。
+// 6. 审计（#3710）：以企业名义拉黑 / 撤销各写一条（执行人本人、主体是
+//    Worker、对象是当前 Assignment、范围是该 Job 的 Organization）；个人
+//    标记不写，被 403 拒绝的也不写。
 import { createElement, type ComponentType } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { createRoutesStub } from "react-router";
@@ -38,6 +48,8 @@ import type { Route } from "./+types/requester.workers";
 
 import { commitLogin } from "../auth/session.server";
 import { commandsFor } from "../auth/commands";
+import { InMemoryAuditLog } from "../core/audit-log";
+import type { AuditEntry, AuditLogListResult } from "../core/audit-log";
 import {
   getServerMarketplace,
   getServerOrganizations,
@@ -52,8 +64,36 @@ import * as route from "./requester.workers";
 vi.mock("../db/repository.server", () => workerRouteRepositoryModule());
 vi.mock("../core/marketplace.server", () => workerRouteMarketplaceModule());
 
+// #3710：本文件的 repository mock 不导出 getServerPool，审计断言换内存
+// 实现（写法同 requester.jobs.$jobId.test.ts 的 vi.hoisted state）。tick
+// 递进让每条记录发生时刻互不相同。
+const auditState = vi.hoisted(() => {
+  const NOW_MS = Date.parse("2026-12-27T05:00:00Z");
+  return {
+    nowMs: NOW_MS,
+    audit: undefined as InstanceType<typeof InMemoryAuditLog> | undefined,
+    tick: 0,
+  };
+});
+
+vi.mock("../core/audit-log.server", async () => {
+  const { InMemoryAuditLog } = await import("../core/audit-log");
+  return {
+    getServerAuditLog: () =>
+      (auditState.audit ??= new InMemoryAuditLog({
+        now: () => new Date(auditState.nowMs + auditState.tick++ * 1000),
+      })),
+  };
+});
+
 beforeEach(() => {
   resetWorkerRouteState();
+  // #3710：每个用例一份全新审计（单例不能等 getServerAuditLog 首次调用
+  // 才创建，mock 里的 ??= 与这里共用同一份）。
+  auditState.tick = 0;
+  auditState.audit = new InMemoryAuditLog({
+    now: () => new Date(auditState.nowMs + auditState.tick++ * 1000),
+  });
 });
 
 afterEach(() => {
@@ -216,6 +256,34 @@ function bodyRows(html: string): Cell[][] {
   );
 }
 
+/** 渲染结果里每个 <form> 提交的字段（jobId、scope、intent）与按钮文字
+ *  （vitest 没有 DOM，按标记切）。#3311（表单只带 jobId、不带 workerId）
+ *  与 #3710（表单带 scope）的断言共用。 */
+function formInfos(html: string) {
+  return [...html.matchAll(/<form\b[^>]*>([\s\S]*?)<\/form>/g)].map(
+    ([, body]) => {
+      const inputs = [...body.matchAll(/<input\b([^>]*)>/g)].map((m) => m[1]);
+      for (const input of inputs) {
+        expect(input).toMatch(/type="hidden"/);
+      }
+      const values = (name: string) =>
+        inputs
+          .map(
+            (input) =>
+              new RegExp(`name="${name}" value="([^"]*)"`).exec(input)?.[1],
+          )
+          .filter((v) => v !== undefined);
+      const buttons = [...body.matchAll(/<button\b[^>]*>([\s\S]*?)<\/button>/g)];
+      return {
+        jobIds: values("jobId"),
+        scopes: values("scope"),
+        intents: values("intent"),
+        button: buttons.map((b) => textOf(b[1])).join(""),
+      };
+    },
+  );
+}
+
 describe("/requester/workers loader：门禁", () => {
   it.each([
     { label: "页面请求", dataRequest: false },
@@ -273,8 +341,9 @@ describe("/requester/workers：名单", () => {
     const data = await route.loader(loaderArgs({ Cookie: cookie }));
 
     expect(data.rows).toEqual([
-      { kind: "block", markedAt: expect.any(String) },
+      { scope: "personal", kind: "block", markedAt: expect.any(String) },
       {
+        scope: "personal",
         kind: "favorite",
         markedAt: expect.any(String),
         jobId,
@@ -331,6 +400,7 @@ describe("/requester/workers：名单", () => {
 
     expect(data.rows).toEqual([
       {
+        scope: "org",
         kind: "favorite",
         markedAt: expect.any(String),
         jobId: orgJob.id,
@@ -365,7 +435,9 @@ describe("/requester/workers：名单", () => {
 
     const data = await route.loader(loaderArgs({ Cookie: cookie }));
 
-    expect(data.rows).toEqual([{ kind: "favorite", markedAt: expect.any(String) }]);
+    expect(data.rows).toEqual([
+      { scope: "personal", kind: "favorite", markedAt: expect.any(String) },
+    ]);
     const rows = bodyRows(renderPage(data));
     expect(rows).toHaveLength(1);
     expect(rows[0][2].text).toBe("No job to show");
@@ -406,6 +478,7 @@ describe("/requester/workers：名单", () => {
     const before = await route.loader(loaderArgs({ Cookie: cookie }));
     expect(before.rows).toEqual([
       {
+        scope: "org",
         kind: "favorite",
         markedAt: expect.any(String),
         jobId: orgJob.id,
@@ -436,6 +509,7 @@ describe("/requester/workers：名单", () => {
     const rejoined = await route.loader(loaderArgs({ Cookie: cookie }));
     expect(rejoined.rows).toEqual([
       {
+        scope: "org",
         kind: "favorite",
         markedAt: expect.any(String),
         jobId: orgJob.id,
@@ -465,6 +539,7 @@ describe("/requester/workers：名单", () => {
 
     expect(data.rows).toEqual([
       {
+        scope: "org",
         kind: "favorite",
         markedAt: expect.any(String),
         jobId,
@@ -492,6 +567,7 @@ describe("/requester/workers：名单", () => {
 
     expect(asMember.rows).toEqual([
       {
+        scope: "org",
         kind: "favorite",
         markedAt: expect.any(String),
         jobId,
@@ -521,6 +597,7 @@ describe("/requester/workers：名单", () => {
     const asAdmin = await route.loader(loaderArgs({ Cookie: cookie }));
     expect(asAdmin.rows).toEqual([
       {
+        scope: "org",
         kind: "favorite",
         markedAt: expect.any(String),
         jobId,
@@ -570,10 +647,12 @@ describe("/requester/workers：名单", () => {
       }
       for (const row of data.rows) {
         expect(Object.keys(row).sort()).toEqual(
-          expect.arrayContaining(["kind", "markedAt"]),
+          expect.arrayContaining(["kind", "markedAt", "scope"]),
         );
         for (const key of Object.keys(row)) {
-          expect(["kind", "markedAt", "jobId", "title"]).toContain(key);
+          expect(["kind", "markedAt", "scope", "jobId", "title"]).toContain(
+            key,
+          );
         }
       }
     }
@@ -650,10 +729,11 @@ describe("/requester/workers：h1 与 meta title（#2317）", () => {
 });
 
 describe("/requester/workers：名单行的 React key", () => {
-  it("有 jobId 的行返回该 jobId；没有 jobId 的行返回带 i- 前缀的下标", () => {
+  it("有 jobId 的个人行返回该 jobId；企业行带 o- 前缀；没有 jobId 的行返回带 i- 前缀的下标", () => {
     expect(
       route.workerMarkRowKey(
         {
+          scope: "personal",
           kind: "favorite",
           markedAt: "12 Jan 2027",
           jobId: "job-1",
@@ -663,65 +743,269 @@ describe("/requester/workers：名单行的 React key", () => {
       ),
     ).toBe("job-1");
     expect(
-      route.workerMarkRowKey({ kind: "block", markedAt: "13 Jan 2027" }, 2),
+      route.workerMarkRowKey(
+        {
+          scope: "org",
+          kind: "favorite",
+          markedAt: "12 Jan 2027",
+          jobId: "job-1",
+          title: "Fence repair",
+        },
+        0,
+      ),
+    ).toBe("o-job-1");
+    expect(
+      route.workerMarkRowKey(
+        { scope: "org", kind: "block", markedAt: "13 Jan 2027" },
+        2,
+      ),
     ).toBe("i-2");
   });
 
   it("同一组混合行的 key 两两不同：下标 key 与 jobId 不会撞在一起", () => {
     const rows = [
-      { kind: "block", markedAt: "a" },
-      { kind: "favorite", markedAt: "b", jobId: "job-x", title: "X" },
-      { kind: "block", markedAt: "c" },
-      { kind: "favorite", markedAt: "d", jobId: "job-y", title: "Y" },
+      { scope: "personal", kind: "block", markedAt: "a" },
+      {
+        scope: "personal",
+        kind: "favorite",
+        markedAt: "b",
+        jobId: "job-x",
+        title: "X",
+      },
+      { scope: "org", kind: "block", markedAt: "c" },
+      { scope: "org", kind: "favorite", markedAt: "d", jobId: "job-y", title: "Y" },
     ] as const;
 
     const keys = rows.map((row, index) => route.workerMarkRowKey(row, index));
 
-    expect(keys).toEqual(["i-0", "job-x", "i-2", "job-y"]);
+    expect(keys).toEqual(["i-0", "job-x", "i-2", "o-job-y"]);
     expect(new Set(keys).size).toBe(keys.length);
+  });
+
+  // #3710：同一 Worker 的个人标记和企业标记是两行，最近一张是本人发布的
+  // 企业单时挂同一张 Job——key 不带所属方会撞。
+  it("同一 Worker 的个人行与企业行挂同一张 Job：key 不相同", () => {
+    const rows = [
+      {
+        scope: "personal",
+        kind: "block",
+        markedAt: "a",
+        jobId: "job-same",
+        title: "Same",
+      },
+      {
+        scope: "org",
+        kind: "favorite",
+        markedAt: "b",
+        jobId: "job-same",
+        title: "Same",
+      },
+    ] as const;
+
+    const keys = rows.map((row, index) => route.workerMarkRowKey(row, index));
+
+    expect(keys).toHaveLength(2);
+    expect(new Set(keys).size).toBe(2);
   });
 });
 
+// 查库次数（#1101、#3710）：个人标记一次、所属 Organization 一次、每个
+// 所属 Organization 的企业标记与成员行各一次、最近 Job 一次。次数只随所属
+// Organization 数增长，不随标记数、全表 Job / 用户数增长。
 describe("/requester/workers：查库次数固定", () => {
-  it("1 条与 5 条标记时，listRequesterMarks、listOrganizationsForUser 与 listLatestJobsForWorkers 都只调一次", async () => {
-    await seedActors();
+  /** 盯住仓库的这几个读法（用完 mockRestore）。 */
+  function spyReads(names: string[]) {
     const repo = workerRouteState.repo!;
-    const cookie = await requesterCookie();
+    return names.map((name) =>
+      vi.spyOn(repo as unknown as Record<string, () => unknown>, name),
+    );
+  }
+
+  /** requester-1 的个人标记补到 total 条：多出来的每位 Worker 各有一张
+   *  本人的个人单（算「最近 Job」）。 */
+  async function topUpPersonalMarks(total: number) {
+    const repo = workerRouteState.repo!;
+    for (
+      let i = (await repo.listRequesterMarks("requester-1")).length;
+      i < total;
+      i += 1
+    ) {
+      const id = `worker-extra-${i}`;
+      await repo.createUser({
+        id,
+        phone: `+6421000010${i}`,
+        role: "worker",
+      });
+      await repo.setRequesterMark("requester-1", id, "block");
+      await seedJobDoneBy(id, i + 1, `Extra job ${i}`);
+    }
+  }
+
+  /** 前置：worker-1 接了本人一张个人单、被本人收藏（第一条个人标记）。 */
+  async function seedFirstPersonalMark() {
+    const repo = workerRouteState.repo!;
     await seedJobDoneBy("worker-1", 0, "Fence repair");
     await repo.setRequesterMark("requester-1", "worker-1", "favorite");
+  }
 
-    for (const total of [1, 5]) {
-      for (let i = (await repo.listRequesterMarks("requester-1")).length; i < total; i++) {
-        const id = `worker-extra-${i}`;
-        await repo.createUser({
-          id,
-          phone: `+6421000010${i}`,
-          role: "worker",
-        });
-        await repo.setRequesterMark("requester-1", id, "block");
-        await seedJobDoneBy(id, i + 1, `Extra job ${i}`);
-      }
+  const READS = [
+    "listRequesterMarks",
+    "getOrganizationMember",
+    "listOrganizationsForUser",
+    "listLatestJobsForWorkers",
+  ];
 
-      const spies = [
-        "listRequesterMarks",
-        "listOrganizationsForUser",
-        "listLatestJobsForWorkers",
-      ].map((name) =>
-        vi.spyOn(repo as unknown as Record<string, () => unknown>, name),
-      );
-      try {
-        const data = await route.loader(loaderArgs({ Cookie: cookie }));
-        expect(data.rows).toHaveLength(total);
-        for (const spy of spies) {
-          expect(spy).toHaveBeenCalledTimes(1);
-        }
-      } finally {
-        for (const spy of spies) {
-          spy.mockRestore();
-        }
+  /** 跑一次 loader：先断言行数（数据确实进了名单），再断言四个读法各
+   *  调了几次（期望按 READS 的顺序）。 */
+  async function expectReads(cookie: string, rows: number, times: number[]) {
+    const spies = spyReads(READS);
+    try {
+      const data = await route.loader(loaderArgs({ Cookie: cookie }));
+      expect(data.rows).toHaveLength(rows);
+      expect(spies.map((spy) => spy.mock.calls.length)).toEqual(times);
+    } finally {
+      for (const spy of spies) {
+        spy.mockRestore();
       }
     }
+  }
+
+  it("不属于任何 Organization：1 条与 5 条个人标记时，listRequesterMarks、listOrganizationsForUser、listLatestJobsForWorkers 都只调一次，不查成员行", async () => {
+    await seedActors();
+    const cookie = await requesterCookie();
+    await seedFirstPersonalMark();
+
+    for (const total of [1, 5]) {
+      await topUpPersonalMarks(total);
+      await expectReads(cookie, total, [1, 0, 1, 1]);
+    }
   });
+
+  // 本人属于 orgCount 个 Organization（都是 admin）：每个里面本人发布的
+  // Job 上各有 1 → 5 位接单的 Worker 被以企业名义收藏（一条标记一行），
+  // 个人标记也是 1 → 5 条。最后再塞一批与本人无关的数据——别人的个人
+  // 单与标记、本人不在的 Organization 的企业单与企业标记、本人没标记过
+  // 的接单 Worker——读法次数都不变。
+  it.each([{ orgCount: 1 }, { orgCount: 2 }])(
+    "属于 $orgCount 个 Organization：listRequesterMarks 1 + $orgCount 次、getOrganizationMember $orgCount 次、listOrganizationsForUser 与 listLatestJobsForWorkers 各 1 次",
+    async ({ orgCount }) => {
+      await seedActors();
+      const repo = workerRouteState.repo!;
+      const cookie = await requesterCookie();
+      await seedFirstPersonalMark();
+      const orgIds: string[] = [];
+      for (let n = 0; n < orgCount; n += 1) {
+        orgIds.push((await seedOrganization(repo, `Org ${n}`)).id);
+      }
+      /** 第 n 个 Organization 的企业标记补到 total 条：多出来的每位
+       *  Worker 各接一张本人在这个 Organization 名下发布的 Job。 */
+      async function topUpOrgMarks(n: number, total: number) {
+        for (
+          let i = (await repo.listRequesterMarks(orgIds[n])).length;
+          i < total;
+          i += 1
+        ) {
+          const workerId = `worker-org-${n}-${i}`;
+          const job = await seedOpenJob(repo, undefined, {
+            requesterId: orgIds[n],
+            publishedBy: "requester-1",
+            slot: i,
+          });
+          await repo.createUser({
+            id: workerId,
+            phone: `+642100003${n}${i}`,
+            role: "worker",
+          });
+          expect(
+            await repo.claimJob(
+              job.id,
+              workerId,
+              new Date("2027-01-10T09:00:00Z"),
+            ),
+          ).toBeDefined();
+          await repo.setRequesterMark(
+            orgIds[n],
+            workerId,
+            "favorite",
+            "requester-1",
+          );
+        }
+      }
+
+      for (const total of [1, 5]) {
+        await topUpPersonalMarks(total);
+        for (let n = 0; n < orgCount; n += 1) {
+          await topUpOrgMarks(n, total);
+        }
+        await expectReads(cookie, total * (1 + orgCount), [
+          1 + orgCount,
+          orgCount,
+          1,
+          1,
+        ]);
+      }
+
+      // 无关数据（20 位 Worker，量比本人的数据大）：别人的个人单与
+      // 标记、本人不在的 Organization、本人没标记过的接单 Worker——都不
+      // 进本人的名单，也不该让哪个读法多调一次。
+      await repo.createUser({
+        id: "requester-9",
+        phone: "+64210000990",
+        role: "requester",
+      });
+      const foreignOrg = await repo.createOrganization({
+        name: "Someone else Ltd",
+        nzbn: "9429035681999",
+        createdAt: new Date("2026-01-05T08:00:00Z"),
+      });
+      for (let i = 0; i < 20; i += 1) {
+        const workerId = `worker-unrelated-${i}`;
+        await repo.createUser({
+          id: workerId,
+          phone: `+642100008${i}`,
+          role: "worker",
+        });
+        // 同一位 Worker 接的单时间窗要错开（slot），否则仓库层 Grab 会拒。
+        // 别人的个人单与别人的个人标记。
+        const foreignJob = await seedOpenJob(repo, undefined, {
+          requesterId: "requester-9",
+          slot: i,
+        });
+        expect(
+          await repo.claimJob(
+            foreignJob.id,
+            workerId,
+            new Date("2027-01-10T09:00:00Z"),
+          ),
+        ).toBeDefined();
+        await repo.setRequesterMark("requester-9", workerId, "block");
+        // 本人不在的 Organization 的企业单与企业标记。
+        const foreignOrgJob = await seedOpenJob(repo, undefined, {
+          requesterId: foreignOrg.id,
+          publishedBy: "requester-9",
+          slot: 20 + i,
+        });
+        expect(
+          await repo.claimJob(
+            foreignOrgJob.id,
+            workerId,
+            new Date("2027-01-10T12:00:00Z"),
+          ),
+        ).toBeDefined();
+        await repo.setRequesterMark(foreignOrg.id, workerId, "favorite", "requester-9");
+        // 本人没标记过的接单 Worker（本人的个人单）。
+        await seedJobDoneBy(workerId, 40 + i, `Unmarked job ${i}`);
+      }
+
+      // 行数与读法次数都与加这批数据之前一样。
+      await expectReads(cookie, 5 * (1 + orgCount), [
+        1 + orgCount,
+        orgCount,
+        1,
+        1,
+      ]);
+    },
+  );
 });
 
 /** 撤销 action 的参数：urlencoded（或给定的 FormData）请求体，默认带同源
@@ -749,6 +1033,49 @@ async function marksSnapshot(
 ): Promise<Record<string, string>> {
   const marks = await workerRouteState.repo!.listRequesterMarks(ownerId);
   return Object.fromEntries(marks.map((mark) => [mark.workerId, mark.kind]));
+}
+
+/** 全部审计（首页 50 条，本文件的用例条数远不到）。#3710 的审计断言
+ *  共用。 */
+function auditList() {
+  return auditState.audit!.list({}, { page: 1, pageSize: 50 });
+}
+
+type AuditSnapshot = AuditLogListResult;
+
+/** after 比 before 多出来的审计行（按 id 比，不依赖 list 的倒序位置）。 */
+function addedAuditRows(
+  before: AuditSnapshot,
+  after: AuditSnapshot,
+): AuditSnapshot["rows"] {
+  const beforeIds = new Set(before.rows.map((row) => row.id));
+  return after.rows.filter((row) => !beforeIds.has(row.id));
+}
+
+/** 审计恰好多一条 entry：总数 +1，多出来的只有一行且整行相符（只有
+ *  id 与发生时刻由存储分配）。不补写 → 0 行，变红；多写 → 2 行，变红；
+ *  字段错（执行人、范围、对象）→ 整行比对，变红。 */
+async function expectOneMoreAudit(
+  before: AuditSnapshot,
+  entry: AuditEntry,
+): Promise<void> {
+  const after = await auditList();
+  expect(after.total).toBe(before.total + 1);
+  const added = addedAuditRows(before, after);
+  expect(added).toHaveLength(1);
+  expect(added[0]).toEqual({
+    ...entry,
+    id: expect.any(String),
+    occurredAt: expect.any(Date),
+  });
+}
+
+/** 审计条数不变（个人名义、被拒的请求）：一行不多、一行不少。 */
+async function expectAuditUnchanged(before: AuditSnapshot): Promise<void> {
+  const after = await auditList();
+  expect(after.total).toBe(before.total);
+  expect(addedAuditRows(before, after)).toEqual([]);
+  expect(addedAuditRows(after, before)).toEqual([]);
 }
 
 /** worker-1 抢到 requester-1 的单后放弃、worker-2 重新 Grab（写法同
@@ -793,6 +1120,7 @@ describe("/requester/workers action：按 jobId 撤销标记", () => {
       {
         kind: "favorite",
         markedAt: expect.any(String),
+        scope: "personal",
         jobId: job2,
         title: "Gutter clean",
       },
@@ -1015,7 +1343,9 @@ describe("/requester/workers action：按 jobId 撤销标记", () => {
       publishedBy: "requester-1",
     });
     await repo.claimJob(orgJob.id, "worker-1", new Date("2027-01-10T09:00:00Z"));
-    // #3708：企业单上的标记在企业名下；同一 Worker 的个人标记不受影响。
+    // #3708：企业单上的标记在企业名下。表单不带 scope（#3710 之前渲染
+    // 的旧页面）：按 Job 所属方撤的是企业标记，同一 Worker 的个人标记
+    //（最近一张也是这张企业单，#3710 起挂在同一张 Job 上）不受影响。
     await markAt(
       "worker-1",
       "block",
@@ -1023,6 +1353,7 @@ describe("/requester/workers action：按 jobId 撤销标记", () => {
       org.id,
       "requester-1",
     );
+    await markAt("worker-1", "favorite", "2027-01-13T01:00:00Z");
     const cookie = await requesterCookie();
 
     const result = await route.action(
@@ -1035,9 +1366,18 @@ describe("/requester/workers action：按 jobId 撤销标记", () => {
       "/requester/workers",
     );
     expect(await marksSnapshot(org.id)).toEqual({});
-    // 名单页这一行随之消失。
+    expect(await marksSnapshot()).toEqual({ "worker-1": "favorite" });
+    // 名单页：企业标记那一行随之消失，个人标记那一行还在。
     const data = await route.loader(loaderArgs({ Cookie: cookie }));
-    expect(data.rows).toEqual([]);
+    expect(data.rows).toEqual([
+      {
+        scope: "personal",
+        kind: "favorite",
+        markedAt: expect.any(String),
+        jobId: orgJob.id,
+        title: "Garden tidy-up",
+      },
+    ]);
   });
 
   it("企业单上别的 Member 做的企业标记：普通 Member POST 撤销 / 拉黑 403，标记与标记人不变（#3708）", async () => {
@@ -1250,31 +1590,26 @@ describe("/requester/workers action：按 jobId 撤销标记", () => {
     // 每个表单都只提交 jobId（#739），Block 表单多带一个 intent=block。
     // 表格与卡片共 6 个表单，DOM 顺序：表格三行操作（拉黑行 Remove →
     // 收藏行 Remove → 收藏行 Block）后接卡片同款三份。
-    const forms = [...html.matchAll(/<form\b[^>]*>([\s\S]*?)<\/form>/g)];
-    expect(forms).toHaveLength(6);
-    const formInfos = forms.map(([, body]) => {
-      const inputs = [...body.matchAll(/<input\b([^>]*)>/g)].map((m) => m[1]);
-      for (const input of inputs) {
-        expect(input).toMatch(/type="hidden"/);
-      }
-      const buttons = [...body.matchAll(/<button\b[^>]*>([\s\S]*?)<\/button>/g)];
-      return {
-        jobIds: inputs
-          .map((input) => /name="jobId" value="([^"]*)"/.exec(input)?.[1])
-          .filter((v) => v !== undefined),
-        intents: inputs
-          .map((input) => /name="intent" value="([^"]*)"/.exec(input)?.[1])
-          .filter((v) => v !== undefined),
-        button: buttons.map((b) => textOf(b[1])).join(""),
-      };
-    });
-    expect(formInfos).toEqual([
-      { jobIds: [blockJob], intents: [], button: "Remove" },
-      { jobIds: [favoriteJob], intents: [], button: "Remove" },
-      { jobIds: [favoriteJob], intents: ["block"], button: "Block" },
-      { jobIds: [blockJob], intents: [], button: "Remove" },
-      { jobIds: [favoriteJob], intents: [], button: "Remove" },
-      { jobIds: [favoriteJob], intents: ["block"], button: "Block" },
+    // #3710：每个表单还带一个 scope（个人行 personal），仍只提交 jobId。
+    const infos = formInfos(html);
+    expect(infos).toHaveLength(6);
+    expect(infos).toEqual([
+      { jobIds: [blockJob], scopes: ["personal"], intents: [], button: "Remove" },
+      { jobIds: [favoriteJob], scopes: ["personal"], intents: [], button: "Remove" },
+      {
+        jobIds: [favoriteJob],
+        scopes: ["personal"],
+        intents: ["block"],
+        button: "Block",
+      },
+      { jobIds: [blockJob], scopes: ["personal"], intents: [], button: "Remove" },
+      { jobIds: [favoriteJob], scopes: ["personal"], intents: [], button: "Remove" },
+      {
+        jobIds: [favoriteJob],
+        scopes: ["personal"],
+        intents: ["block"],
+        button: "Block",
+      },
     ]);
     // 表格里任何地方都不出现 workerId（#739）。
     expect(html).not.toContain('name="workerId"');
@@ -1390,6 +1725,7 @@ describe("/requester/workers action：intent=block 拉黑（#3311）", () => {
       {
         kind: "block",
         markedAt: expect.any(String),
+        scope: "personal",
         jobId,
         title: "Fence repair",
       },
@@ -1553,6 +1889,530 @@ describe("/requester/workers action：intent=block 拉黑（#3311）", () => {
   });
 });
 
+// 企业单上以企业名义拉黑 / 撤销 Worker，与 #3709 工单页同口径补审计
+//（#3710）：执行人是当前登录的用户，主体是接单的 Worker，对象是这张
+// Job 在用的 Assignment，范围是该 Job 的 Organization，与命令同事务
+//（命令抛错即不写）。个人名义不写；被 403 拒绝的请求也不写。
+describe("/requester/workers action：拉黑 / 撤销 Worker 的审计（#3710）", () => {
+  /** 固定前置：本人（requester-1）发布的企业单上，本人以企业名义做的
+   * 收藏标记（撤销、拉黑都从它出发）。返回这张 Job 的 orgId、在用的
+   * Assignment id（审计条目的对象）与 cookie。 */
+  async function seedOwnOrgFavorite() {
+    await seedActors();
+    const { orgId, jobId } = await seedOrgJobForMarks("member");
+    await markAt(
+      "worker-1",
+      "favorite",
+      "2027-01-12T01:00:00Z",
+      orgId,
+      "requester-1",
+    );
+    const assignments = await workerRouteState.repo!.listAssignmentsForJobs([
+      jobId,
+    ]);
+    expect(assignments).toHaveLength(1);
+    return {
+      orgId,
+      jobId,
+      assignmentId: assignments[0].id,
+      cookie: await requesterCookie(),
+    };
+  }
+
+  /** 本人（requester-1）以企业名义对 worker-1 的一次操作应落的审计。 */
+  function orgMarkAudit(
+    action: AuditEntry["action"],
+    orgId: string,
+    assignmentId: string,
+  ): AuditEntry {
+    return {
+      actor: { kind: "user", userId: "requester-1" },
+      action,
+      subject: { type: "user", id: "worker-1" },
+      object: { type: "assignment", id: assignmentId },
+      scopeOrganizationId: orgId,
+      reason: null,
+    };
+  }
+
+  // fields 照页面企业行的表单：撤销只带 scope=org，拉黑再带 intent=block。
+  it.each([
+    {
+      label: "撤销",
+      intent: undefined,
+      action: "requesterMark.remove",
+      after: {},
+    },
+    {
+      label: "拉黑",
+      intent: "block",
+      action: "requesterMark.set",
+      after: { "worker-1": "block" },
+    },
+  ] as const)("本人发布的企业单：$label → 302，审计恰好多一条 $action（执行人本人、主体是 Worker、对象是当前 Assignment、范围是该 Job 的 orgId）", async ({
+    intent,
+    action,
+    after,
+  }) => {
+    const { orgId, jobId, assignmentId, cookie } = await seedOwnOrgFavorite();
+    const before = await auditList();
+    expect(before.total).toBe(0);
+
+    const body = new URLSearchParams({ jobId, scope: "org" });
+    if (intent !== undefined) {
+      body.set("intent", intent);
+    }
+    const result = await route.action(actionArgs(body, { Cookie: cookie }));
+
+    expect(statusOf(result)).toBe(302);
+    expect(await marksSnapshot(orgId)).toEqual(after);
+    await expectOneMoreAudit(before, orgMarkAudit(action, orgId, assignmentId));
+  });
+
+  it("本人属于两个 Organization：审计范围是这张 Job 的 orgId，不是本人所属 Organization 列表里的第一个", async () => {
+    await seedActors();
+    const repo = workerRouteState.repo!;
+    // 先加入的另一个 Organization（与这张 Job 无关）。
+    const other = await seedOrganization(repo);
+    const { orgId, jobId } = await seedOrgJobForMarks("member");
+    await markAt(
+      "worker-1",
+      "favorite",
+      "2027-01-12T01:00:00Z",
+      orgId,
+      "requester-1",
+    );
+    const assignments = await repo.listAssignmentsForJobs([jobId]);
+    expect(assignments).toHaveLength(1);
+    // 前提：与这张 Job 无关的 Organization 排在本人所属列表的第一位。
+    const orgs = await repo.listOrganizationsForUser("requester-1");
+    expect(orgs.map((org) => org.id)).toEqual([other.id, orgId]);
+    const cookie = await requesterCookie();
+    const before = await auditList();
+
+    // 不带 scope：#3710 之前渲染的旧表单，按这张 Job 的所属方走企业名义，
+    // 同样写审计。
+    const result = await route.action(
+      actionArgs(new URLSearchParams({ jobId }), { Cookie: cookie }),
+    );
+
+    expect(statusOf(result)).toBe(302);
+    expect(await marksSnapshot(orgId)).toEqual({});
+    await expectOneMoreAudit(
+      before,
+      orgMarkAudit("requesterMark.remove", orgId, assignments[0].id),
+    );
+  });
+
+  it("Org Admin 撤销别的 Member 做的企业标记：302，审计的执行人是本人", async () => {
+    await seedActors();
+    const { orgId, jobId } = await seedOrgJobForMarks("admin");
+    await markAt(
+      "worker-1",
+      "block",
+      "2027-01-12T01:00:00Z",
+      orgId,
+      "requester-2",
+    );
+    const assignments = await workerRouteState.repo!.listAssignmentsForJobs([
+      jobId,
+    ]);
+    expect(assignments).toHaveLength(1);
+    const cookie = await requesterCookie();
+    const before = await auditList();
+
+    const result = await route.action(
+      actionArgs(
+        new URLSearchParams({ jobId, scope: "org" }),
+        { Cookie: cookie },
+      ),
+    );
+
+    expect(statusOf(result)).toBe(302);
+    expect(await marksSnapshot(orgId)).toEqual({});
+    await expectOneMoreAudit(
+      before,
+      orgMarkAudit("requesterMark.remove", orgId, assignments[0].id),
+    );
+  });
+
+  // body 照页面个人行的表单：撤销只带 jobId + scope=personal，拉黑再带
+  // intent=block。
+  it.each([
+    { label: "撤销", intent: undefined, after: {} },
+    {
+      label: "拉黑",
+      intent: "block",
+      after: { "worker-1": "block" },
+    },
+  ] as const)("个人单上的 Worker：$label → 302，不写审计（条数不变）", async ({
+    intent,
+    after,
+  }) => {
+    await seedActors();
+    const jobId = await seedJobDoneBy("worker-1", 0, "Fence repair");
+    await markAt("worker-1", "favorite", "2027-01-12T01:00:00Z");
+    const cookie = await requesterCookie();
+    const before = await auditList();
+    expect(before.total).toBe(0);
+
+    const body = new URLSearchParams({ jobId, scope: "personal" });
+    if (intent !== undefined) {
+      body.set("intent", intent);
+    }
+    const result = await route.action(actionArgs(body, { Cookie: cookie }));
+
+    expect(statusOf(result)).toBe(302);
+    expect(await marksSnapshot()).toEqual(after);
+    await expectAuditUnchanged(before);
+  });
+
+  it("企业单上别的 Member 做的企业标记：普通 Member POST 撤销 / 拉黑被 403，不写审计", async () => {
+    await seedActors();
+    const { orgId, jobId } = await seedOrgJobForMarks("member");
+    await markAt(
+      "worker-1",
+      "favorite",
+      "2027-01-12T01:00:00Z",
+      orgId,
+      "requester-2",
+    );
+    const cookie = await requesterCookie();
+    const before = await auditList();
+
+    for (const body of [
+      new URLSearchParams({ jobId, scope: "org" }),
+      new URLSearchParams({ jobId, scope: "org", intent: "block" }),
+    ]) {
+      const caught = await catchThrown(() =>
+        route.action(actionArgs(body, { Cookie: cookie })),
+      );
+      expect(statusOf(caught)).toBe(403);
+    }
+    expect(await marksSnapshot(orgId)).toEqual({ "worker-1": "favorite" });
+    await expectAuditUnchanged(before);
+  });
+
+  it("本人发布的企业单上的个人标记：scope=personal 撤销 → 302，不写审计（Job 是企业单也按个人名义算）", async () => {
+    const { orgId, jobId, cookie } = await seedOwnOrgFavorite();
+    await markAt("worker-1", "block", "2027-01-13T01:00:00Z");
+    const before = await auditList();
+
+    const result = await route.action(
+      actionArgs(new URLSearchParams({ jobId, scope: "personal" }), {
+        Cookie: cookie,
+      }),
+    );
+
+    expect(statusOf(result)).toBe(302);
+    expect(await marksSnapshot()).toEqual({});
+    await expectAuditUnchanged(before);
+  });
+});
+
+// #3710 回归：个人标记不再要求 Worker 的最近一张是个人单——最近一张是
+// 本人发布的企业单时（个人拉黑后 Worker 接不到个人单，或 #3708 之前在
+// 企业单上记在个人名下的旧行），这一行照样挂上这张 Job、可撤销 / 拉黑；
+// 之前按「最近一张是个人单」才挂 Job，这一行永远没有按钮。表单用 scope
+// 说明改的是哪一方的标记（个人行 personal、企业行 org），action 按它
+// 读写，不再按 Job 所属方去猜（会把个人行撤到企业标记头上）。
+describe("/requester/workers：个人标记挂在本人发布的企业单上（#3710）", () => {
+  /** 个人、企业各一条标记，worker-1 的最近一张是本人发布的企业单：
+   *  企业标记更早、个人标记更新（名单里个人行在前）。 */
+  async function seedPersonalAndOrgMark(
+    personal: "favorite" | "block",
+    org: "favorite" | "block",
+  ) {
+    await seedActors();
+    const { orgId, jobId } = await seedOrgJobForMarks("member");
+    await markAt("worker-1", org, "2027-01-12T01:00:00Z", orgId, "requester-1");
+    await markAt("worker-1", personal, "2027-01-13T01:00:00Z");
+    return { orgId, jobId, cookie: await requesterCookie() };
+  }
+
+  const ORG_FAVORITE_ROW = (jobId: string) => ({
+    scope: "org",
+    kind: "favorite",
+    markedAt: expect.any(String),
+    jobId,
+    title: "Garden tidy-up",
+  });
+
+  it("名单页：个人标记这一行挂上这张企业单、带撤销按钮；POST scope=personal 撤销后个人标记消失、企业标记不受影响", async () => {
+    const { orgId, jobId, cookie } =
+      await seedPersonalAndOrgMark("block", "favorite");
+
+    const data = await route.loader(loaderArgs({ Cookie: cookie }));
+
+    // 先断言两行都在：个人行（新，在前）与企业行都挂这张 Job。
+    expect(data.rows).toEqual([
+      {
+        scope: "personal",
+        kind: "block",
+        markedAt: expect.any(String),
+        jobId,
+        title: "Garden tidy-up",
+      },
+      ORG_FAVORITE_ROW(jobId),
+    ]);
+    // 再断言按钮：个人行是拉黑，只有撤销；企业行是收藏，撤销 + 拉黑。
+    const html = renderPage(data);
+    const rows = bodyRows(html);
+    expect(rows).toHaveLength(2);
+    expect(rows[0][2].links).toEqual([
+      { href: `/requester/jobs/${jobId}`, text: "Garden tidy-up" },
+    ]);
+    expect(rows[0][3].text).toBe("Remove");
+    expect(rows[1][3].text).toBe("RemoveBlock");
+    // 手机卡片同款：两行各一个撤销按钮。
+    expect(html.split(">Remove</button>").length - 1).toBe(4);
+
+    const result = await route.action(
+      actionArgs(new URLSearchParams({ jobId, scope: "personal" }), {
+        Cookie: cookie,
+      }),
+    );
+
+    expect(statusOf(result)).toBe(302);
+    expect(await marksSnapshot()).toEqual({});
+    expect(await marksSnapshot(orgId)).toEqual({ "worker-1": "favorite" });
+    // 名单页只剩企业标记那一行，仍可撤销、拉黑。
+    const after = await route.loader(loaderArgs({ Cookie: cookie }));
+    expect(after.rows).toEqual([ORG_FAVORITE_ROW(jobId)]);
+    expect(bodyRows(renderPage(after))[0][3].text).toBe("RemoveBlock");
+  });
+
+  it("表单带的 scope：个人行 personal、企业行 org；仍只带 jobId、不带 workerId（#739）", async () => {
+    const { jobId, cookie } =
+      await seedPersonalAndOrgMark("favorite", "favorite");
+
+    const html = renderPage(await route.loader(loaderArgs({ Cookie: cookie })));
+
+    // 表格两行（个人行、企业行各有 Remove / Block）后接手机卡片同款四份。
+    const tableForms = [
+      { jobIds: [jobId], scopes: ["personal"], intents: [], button: "Remove" },
+      {
+        jobIds: [jobId],
+        scopes: ["personal"],
+        intents: ["block"],
+        button: "Block",
+      },
+      { jobIds: [jobId], scopes: ["org"], intents: [], button: "Remove" },
+      { jobIds: [jobId], scopes: ["org"], intents: ["block"], button: "Block" },
+    ];
+    const infos = formInfos(html);
+    expect(infos).toHaveLength(8);
+    expect(infos).toEqual([...tableForms, ...tableForms]);
+    expect(html).not.toContain('name="workerId"');
+  });
+
+  it("收藏的个人标记拉黑（scope=personal）：个人标记覆盖为 block，企业标记不变", async () => {
+    const { orgId, jobId, cookie } =
+      await seedPersonalAndOrgMark("favorite", "block");
+
+    const data = await route.loader(loaderArgs({ Cookie: cookie }));
+    expect(data.rows[0]).toEqual({
+      scope: "personal",
+      kind: "favorite",
+      markedAt: expect.any(String),
+      jobId,
+      title: "Garden tidy-up",
+    });
+    expect(bodyRows(renderPage(data))[0][3].text).toBe("RemoveBlock");
+
+    const result = await route.action(
+      actionArgs(
+        new URLSearchParams({ jobId, scope: "personal", intent: "block" }),
+        { Cookie: cookie },
+      ),
+    );
+
+    expect(statusOf(result)).toBe(302);
+    expect(await marksSnapshot()).toEqual({ "worker-1": "block" });
+    expect(await marksSnapshot(orgId)).toEqual({ "worker-1": "block" });
+  });
+
+  it("这位 Worker 只有企业标记：POST scope=personal 撤销 / 拉黑 409，企业标记不变", async () => {
+    await seedActors();
+    const { orgId, jobId } = await seedOrgJobForMarks("member");
+    await markAt(
+      "worker-1",
+      "favorite",
+      "2027-01-12T01:00:00Z",
+      orgId,
+      "requester-1",
+    );
+    const cookie = await requesterCookie();
+
+    for (const body of [
+      new URLSearchParams({ jobId, scope: "personal" }),
+      new URLSearchParams({ jobId, scope: "personal", intent: "block" }),
+    ]) {
+      const result = await route.action(
+        actionArgs(body, { Cookie: cookie }),
+      );
+      expect(statusOf(result)).toBe(409);
+    }
+    expect(await marksSnapshot(orgId)).toEqual({ "worker-1": "favorite" });
+    expect(await marksSnapshot()).toEqual({});
+  });
+
+  it("这位 Worker 只有个人标记、没有企业标记（#3708 之前记在个人名下的旧行）：这一行照样挂上本人企业单、可撤销", async () => {
+    await seedActors();
+    const { orgId, jobId } = await seedOrgJobForMarks("member");
+    await markAt("worker-1", "favorite", "2027-01-13T01:00:00Z");
+    const cookie = await requesterCookie();
+
+    const data = await route.loader(loaderArgs({ Cookie: cookie }));
+
+    // 先断言这一行挂上了 Job，再断言按钮（之前按查不到 Job 显示、没有
+    // 按钮）。
+    expect(data.rows).toEqual([
+      {
+        scope: "personal",
+        kind: "favorite",
+        markedAt: expect.any(String),
+        jobId,
+        title: "Garden tidy-up",
+      },
+    ]);
+    expect(bodyRows(renderPage(data))[0][3].text).toBe("RemoveBlock");
+
+    const result = await route.action(
+      actionArgs(new URLSearchParams({ jobId, scope: "personal" }), {
+        Cookie: cookie,
+      }),
+    );
+
+    expect(statusOf(result)).toBe(302);
+    expect(await marksSnapshot()).toEqual({});
+    expect(await marksSnapshot(orgId)).toEqual({});
+    expect((await route.loader(loaderArgs({ Cookie: cookie }))).rows).toEqual(
+      [],
+    );
+  });
+
+  it("这位 Worker 只有个人标记（挂本人企业单）：不带 scope / scope=org 的撤销 409，撤不到个人标记头上", async () => {
+    await seedActors();
+    const { orgId, jobId } = await seedOrgJobForMarks("member");
+    await markAt("worker-1", "favorite", "2027-01-13T01:00:00Z");
+    const cookie = await requesterCookie();
+
+    for (const body of [
+      new URLSearchParams({ jobId }),
+      new URLSearchParams({ jobId, scope: "org" }),
+    ]) {
+      const result = await route.action(
+        actionArgs(body, { Cookie: cookie }),
+      );
+      expect(statusOf(result)).toBe(409);
+    }
+    expect(await marksSnapshot()).toEqual({ "worker-1": "favorite" });
+    expect(await marksSnapshot(orgId)).toEqual({});
+  });
+
+  describe("scope 出现但不是 \"personal\" / \"org\"：400，两边的标记都不变", () => {
+    /** 固定前置：挂本人企业单的个人收藏标记 + 企业收藏标记；提交
+     *  makeBody(jobId) 得到的表单，断言 400 且两边的标记都不变。 */
+    async function expect400(
+      makeBody: (jobId: string) => URLSearchParams | FormData,
+    ) {
+      const { orgId, jobId, cookie } =
+        await seedPersonalAndOrgMark("favorite", "favorite");
+
+      const caught = await catchThrown(() =>
+        route.action(actionArgs(makeBody(jobId), { Cookie: cookie })),
+      );
+
+      expect(statusOf(caught)).toBe(400);
+      expect(await marksSnapshot()).toEqual({ "worker-1": "favorite" });
+      expect(await marksSnapshot(orgId)).toEqual({ "worker-1": "favorite" });
+    }
+
+    it.each([
+      { label: "大写 PERSONAL", value: "PERSONAL" },
+      { label: "首字母大写的 Personal", value: "Personal" },
+      { label: "首带空格的 personal", value: " personal" },
+      { label: "尾随空格的 org", value: "org " },
+      { label: "尾随 CRLF 的 org", value: "org\r\n" },
+      { label: "夹 NUL 的 org", value: "or\u0000g" },
+      { label: "全角 ｐｅｒｓｏｎａｌ", value: "ｐｅｒｓｏｎａｌ" },
+      { label: "别的所属方名字 organization", value: "organization" },
+    ])(`近形值：$label`, async ({ value }) => {
+      await expect400(
+        (jobId) => new URLSearchParams({ jobId, scope: value }),
+      );
+    });
+
+    it.each(allMaliciousStrings)(
+      "恶意字符串：$label",
+      async ({ value }) => {
+        await expect400(
+          (jobId) => new URLSearchParams({ jobId, scope: value }),
+        );
+      },
+    );
+
+    it.each([
+      { label: "两个都是 \"personal\"", values: ["personal", "personal"] },
+      { label: "一个 personal 一个 org", values: ["personal", "org"] },
+    ])("重复的 scope 字段（$label）", async ({ values }) => {
+      await expect400((jobId) => {
+        const body = new URLSearchParams({ jobId });
+        for (const value of values) {
+          body.append("scope", value);
+        }
+        return body;
+      });
+    });
+
+    it("scope 以文件形式提交（File）", async () => {
+      await expect400((jobId) => {
+        const form = new FormData();
+        form.append("jobId", jobId);
+        form.append("scope", new File(["personal"], "scope"));
+        return form;
+      });
+    });
+
+    it.each(nonStrings)("非字符串：$label", async ({ value }) => {
+      // 表单字段只能是字符串或 File：数组按多个同名字段提交（重复，本来
+      // 就是 400），null / undefined 按缺字段（下一条用例），其余按浏览器
+      // 的字符串化提交。
+      if (Array.isArray(value)) {
+        await expect400((jobId) => {
+          const form = new FormData();
+          form.append("jobId", jobId);
+          for (const item of value) {
+            form.append("scope", String(item));
+          }
+          return form;
+        });
+      } else if (value !== null && value !== undefined) {
+        const text = String(value);
+        await expect400(
+          (jobId) => new URLSearchParams({ jobId, scope: text }),
+        );
+      }
+    });
+
+    it("缺 scope 字段：按这张 Job 的所属方处理（#3710 之前渲染的旧表单）", async () => {
+      // 旧表单里个人行只挂个人单，挂这张企业单的行只能是企业标记行——
+      // 按企业名义撤销，不碰个人标记。
+      const { orgId, jobId, cookie } =
+        await seedPersonalAndOrgMark("favorite", "favorite");
+
+      const result = await route.action(
+        actionArgs(new URLSearchParams({ jobId }), { Cookie: cookie }),
+      );
+
+      expect(statusOf(result)).toBe(302);
+      expect(await marksSnapshot()).toEqual({ "worker-1": "favorite" });
+      expect(await marksSnapshot(orgId)).toEqual({});
+    });
+  });
+});
+
 describe("/requester/workers shouldRevalidate：409 时强制重读名单（#2314 代理验收）", () => {
   it("409（页面过期）重跑 loader，其余按默认", () => {
     const base = {
@@ -1579,12 +2439,14 @@ describe("/requester/workers：手机卡片列表与桌面表格（#3033）", ()
     {
       kind: "favorite",
       markedAt: "2027-01-12, 13:00",
+      scope: "personal",
       jobId: "job-3033-a",
       title: "Fence repair",
     },
     {
       kind: "block",
       markedAt: "2027-01-13, 09:30",
+      scope: "personal",
     },
   ];
 

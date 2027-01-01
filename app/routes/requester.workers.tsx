@@ -8,21 +8,29 @@
 // 查不到 Job 的标记（例如在别的 Member 发布的 Job 上标的）照样一行，
 // 标题处显示固定文案、不带链接（#1479 的 decided 评论）。导航入口由
 // #2262 接上。
-// 撤销（#2307，#2261 拆 3b）：有 jobId 的行带一个只提交 jobId 的表单，
-// action 按这张 Job 在用的 Assignment 找 Worker 再撤销，表单不提交
-// workerId（#739），夹带的也忽略；不是本人的 Job（别人的个人单、其他
-// Member 发布的 Org Job、已被移出 Organization）按 404；接单的人没被
-// 本人标记、或他的最近 Job 已不是这张时按页面过期 409，不撤到页面上
-// 没看到的 Worker 头上（#1479 的 decided 评论）。
-// 拉黑（#3311）：收藏行再加一个 intent=block 的表单（同样只带 jobId，
-// 不带 workerId），复用撤销的 jobId → Assignment → Worker 解析与 409
-// 判定，另加「当前标记是 favorite」否则 409；通过后 markWorker 覆盖
-// 原标记（同一 owner/worker 后写覆盖，收藏随之消失）。intent 缺省才算
-// 撤销，出现但不是 "block" 按 400 拒绝——按撤销处理会误删标记。
-// 企业标记（#3708，#3710 前的最小接线）：企业单上的标记记在企业名下，
-// 本页把本人发布的企业单上的 Worker 行读成企业标记（含别的 Member 在
-// 工单页做的），撤销 / 拉黑也按企业名义写；普通 Member 对别人做的企业
-// 标记不渲染操作，直接 POST 由命令层 403。
+// 企业标记（#3708）：企业单上的标记记在企业名下，一条标记一行。企业
+// 标记只挂本人在该 Organization 名下发布的最近 Job（含别的 Member 在
+// 工单页做的）；个人标记挂这位 Worker 的最近 Job，个人单或本人发布的
+// 企业单都算（#3710：个人拉黑后 Worker 接不到本人的个人单，最近一张
+// 只会是本人发布的企业单，这一行也要能撤）。所以同一 Worker 的个人
+// 标记与企业标记可能挂同一张 Job，行带 scope 说明是哪一方的。
+// 撤销（#2307，#2261 拆 3b）：有 jobId 的行带一个只提交 jobId 与 scope
+// 的表单，action 按这张 Job 在用的 Assignment 找 Worker，再按 scope 选
+// 名义——personal 改个人标记，org 改这张 Job 的 Organization 的标记；
+// 不带 scope 是 #3710 之前渲染的旧表单，按这张 Job 的所属方。表单不
+// 提交 workerId（#739），夹带的也忽略；scope 出现但不是 "personal" /
+// "org"（含重复、File）按 400。不是本人的 Job（别人的个人单、其他
+// Member 发布的 Org Job、已被移出 Organization）按 404；接单的人在这
+// 一方没有标记、或他的最近 Job 已不是这张时按页面过期 409，不撤到页面
+// 上没看到的标记头上（#1479 的 decided 评论）。普通 Member 对别人做的
+// 企业标记不渲染操作，直接 POST 由命令层 403。
+// 拉黑（#3311）：收藏行再加一个 intent=block 的表单，复用撤销的 jobId →
+// Assignment → Worker 解析与 409 判定，另加「当前标记是 favorite」否则
+// 409；通过后 markWorker 覆盖原标记（同一 owner/worker 后写覆盖，收藏
+// 随之消失）。intent 缺省才算撤销，出现但不是 "block" 按 400 拒绝——
+// 按撤销处理会误删标记。
+// 审计（#3710）：以企业名义拉黑 / 撤销与工单页（#3709）同口径补一条
+// 审计，与命令同事务；个人标记不写。
 // 查库次数固定：个人标记一次、所属 Organization 一次、每个 Organization
 // 的企业标记与成员行各一次、最近 Job 一次，不随标记数与全表数据量增长；
 // 每次请求现查，不缓存（多实例）。布局 loader
@@ -56,6 +64,7 @@ import { t, type Lang } from "../i18n";
 import { formatDateTime } from "../i18n/datetime";
 import { getLang } from "../i18n/lang.server";
 import { loadRequesterJobAccess } from "../requester/job-access";
+import { auditedIfOrg, workerAuditEntry } from "../requester/worker-mark-audit";
 import { Alert } from "../ui/alert";
 import { Button } from "../ui/button";
 import { Card } from "../ui/card";
@@ -64,11 +73,16 @@ import { EmptyState } from "../ui/empty-state";
 import { Users } from "../ui/icons";
 import { PageHeader } from "../ui/page-header";
 
+/** 标记记在谁名下（#3662）：本人，或 Organization（企业单上的标记，
+ * #3708）。也是表单提交的 scope 值。 */
+type MarkScope = "personal" | "org";
+
 /** loader 下发给组件的行：不含 workerId；查不到 Job 时没有 jobId / title。 */
 type WorkerMarkRow = {
   kind: RequesterMarkKind;
   /** 标记时间，服务端按界面语言格式化好的展示串。 */
   markedAt: string;
+  scope: MarkScope;
   jobId?: string;
   title?: string;
   /**
@@ -78,12 +92,16 @@ type WorkerMarkRow = {
   readOnly?: true;
 };
 
-/** 名单行的 React key：有 jobId 的行用 jobId，没有的退回带 i- 前缀的下标。
- * 不能用 workerId 当 key（不下发给 Requester，#739）；撤销让行数减少后，
- * 裸下标 key 会让 React 把行的状态复用到错的行上，前缀也保证下标 key
- * 不会和某个 jobId 相同。 */
+/** 名单行的 React key：有 jobId 的行用 jobId，企业行带 o- 前缀（#3710：
+ * 同一 Worker 的个人标记与企业标记挂同一张 Job 时是两行，不能撞 key），
+ * 没有的退回带 i- 前缀的下标。不能用 workerId 当 key（不下发给
+ * Requester，#739）；撤销让行数减少后，裸下标 key 会让 React 把行的状态
+ * 复用到错的行上，前缀也保证下标 key 不会和某个 jobId 相同。 */
 export function workerMarkRowKey(row: WorkerMarkRow, index: number): string {
-  return row.jobId !== undefined ? row.jobId : `i-${index}`;
+  if (row.jobId === undefined) {
+    return `i-${index}`;
+  }
+  return row.scope === "org" ? `o-${row.jobId}` : row.jobId;
 }
 
 export async function loader({ request }: Route.LoaderArgs) {
@@ -120,27 +138,30 @@ export async function loader({ request }: Route.LoaderArgs) {
     orgs.map((org) => org.id),
   );
   const lang = await getLang(request, { user });
-  // 一行对应一条标记，Job 列只挂这条标记所属方的最近 Job（#3708）：
-  // 个人标记挂个人 Job；企业标记挂本人在该 Organization 名下发布的
+  // 一行对应一条标记，Job 列挂这位 Worker 的最近 Job（#3708）。个人标记
+  // 挂他的最近 Job——个人单或本人发布的企业单都算（#3710：之前只挂
+  // 个人单，Worker 的最近一张是本人发布的企业单时，个人标记这一行按
+  // 查不到 Job 显示、永远没有撤销按钮；#3708 之前在企业单上记在个人
+  // 名下的旧行同理）。企业标记只挂本人在该 Organization 名下发布的最近
   // Job——没有这样的最近 Job 的企业标记不进本页（别的 Member 发布的单
-  // 上的企业标记归 Org Admin 管理页，#3711）。Job 归属与标记所属方不
-  // 一致的个人标记（#3708 之前在企业单上记在个人名下的旧行）照样一行，
-  // 按查不到 Job 显示、不给操作——action 按 Job 所属方改撤，挂上去会
-  // 撤到企业标记头上。canChange：个人恒 true；企业要 Org Admin 或本人
-  // 标的（marked_by 为 NULL 的旧行算别人的），与命令层口径一致。
+  // 上的企业标记归 Org Admin 管理页，#3711）。同一 Worker 的个人标记与
+  // 企业标记各一行，可能挂同一张 Job，行上的 scope 区分。canChange：
+  // 个人恒 true；企业要 Org Admin 或本人标的（marked_by 为 NULL 的旧行
+  // 算别人的），与命令层口径一致。
   type Candidate = {
     kind: RequesterMarkKind;
     createdAt: Date;
+    scope: MarkScope;
     link?: { jobId: string; title: string };
     canChange: boolean;
   };
   const candidates: Candidate[] = [];
   for (const mark of personalMarks) {
-    const job = latestJobs.get(mark.workerId);
     candidates.push({
       kind: mark.kind,
       createdAt: mark.createdAt,
-      link: job?.requesterId === user.id ? job : undefined,
+      scope: "personal",
+      link: latestJobs.get(mark.workerId),
       canChange: true,
     });
   }
@@ -153,6 +174,7 @@ export async function loader({ request }: Route.LoaderArgs) {
       candidates.push({
         kind: mark.kind,
         createdAt: mark.createdAt,
+        scope: "org",
         link: job,
         canChange: set.isAdmin || mark.markedBy === user.id,
       });
@@ -165,6 +187,7 @@ export async function loader({ request }: Route.LoaderArgs) {
       const row: WorkerMarkRow = {
         kind: candidate.kind,
         markedAt: formatDateTime(candidate.createdAt, lang),
+        scope: candidate.scope,
       };
       if (candidate.link === undefined) {
         return row;
@@ -203,6 +226,19 @@ export async function action({ request }: Route.ActionArgs) {
   if (intents.length > 0 && !block) {
     throw data(null, { status: 400 });
   }
+  // scope（#3710）说明改的是哪一方的标记：个人行 "personal"、企业行
+  // "org"；缺省按这张 Job 的所属方（#3710 之前渲染的旧表单不带它）。
+  // 出现但不是这两个值之一（含重复字段、File、大小写不同）一律 400——
+  // 猜错了会撤到另一方的标记头上。与 intent 一样先于 jobId 判定，也
+  // 不查库。
+  const scopes = form.getAll("scope");
+  if (scopes.length > 1) {
+    throw data(null, { status: 400 });
+  }
+  const scope = scopes.length === 1 ? scopes[0] : undefined;
+  if (scope !== undefined && scope !== "personal" && scope !== "org") {
+    throw data(null, { status: 400 });
+  }
   const jobIds = form.getAll("jobId");
   const jobId = jobIds.length === 1 ? jobIds[0] : undefined;
   if (typeof jobId !== "string" || jobId === "") {
@@ -230,11 +266,15 @@ export async function action({ request }: Route.ActionArgs) {
     getServerMarketplace(),
     getServerOrganizations(),
   );
-  // 企业单读写企业标记（#3708）：onBehalfOf 是这张 Job 的 orgId，个人单
-  // 为 undefined。普通 Member 改、撤别人做的企业标记由命令层现查角色
-  // 与标记人后 403（denyIfNotOrgMarkOwner），不写库。
+  // 读写哪一方的标记（#3662：企业单上的标记归企业，个人单上的归个人）：
+  // 带 scope 时按它；不带是 #3710 之前渲染的旧表单，按这张 Job 的所属
+  // 方（onBehalfOf 是这张 Job 的 orgId，个人单为 undefined）。scope=personal
+  // 强制个人名义、下面的 409 预检也查个人标记：Worker 的最近一张是本人
+  // 发布的企业单时，他的个人标记同样挂在这张 Job 上，要能从本页撤。
+  // 普通 Member 改、撤别人做的企业标记由命令层现查角色与标记人后 403
+  // （denyIfNotOrgMarkOwner），不写库。
   const markOpts =
-    access.onBehalfOf === undefined
+    scope === "personal" || access.onBehalfOf === undefined
       ? undefined
       : { onBehalfOf: access.onBehalfOf };
   const marks = await commands.listWorkerMarks(markOpts);
@@ -252,17 +292,34 @@ export async function action({ request }: Route.ActionArgs) {
   ) {
     return data({ conflict: true }, { status: 409 });
   }
-  if (block) {
-    // 拉黑只给收藏行（拉黑行本来就是拉黑）：当前标记是 favorite 才覆盖
-    // 成 block，否则按页面过期 409。后写覆盖（#874），收藏随之消失。
-    const mark = marks.find((m) => m.workerId === workerId);
-    if (mark?.kind !== "favorite") {
-      return data({ conflict: true }, { status: 409 });
-    }
-    await commands.markWorker(workerId, "block", markOpts);
-  } else {
-    await commands.unmarkWorker(workerId, markOpts);
+  // 拉黑只给收藏行（拉黑行本来就是拉黑）：当前标记是 favorite 才覆盖
+  // 成 block，否则按页面过期 409。后写覆盖（#874），收藏随之消失。
+  if (block && marks.find((m) => m.workerId === workerId)?.kind !== "favorite") {
+    return data({ conflict: true }, { status: 409 });
   }
+  // 以企业名义写入、撤销与 #3709 工单页同口径补审计（#3710）：命令整个
+  // 包在 fn 里，与审计同事务，403 在命令层抛出即回滚、不写；个人名义
+  // （markOpts 为空）不写审计。只包命令调用：fn 跑在审计事务里，查询与
+  // 409 预检都在上面做完。
+  await auditedIfOrg(
+    markOpts?.onBehalfOf,
+    (orgId) => [
+      workerAuditEntry(
+        user.id,
+        block ? "requesterMark.set" : "requesterMark.remove",
+        workerId,
+        assignment.id,
+        orgId,
+      ),
+    ],
+    async () => {
+      if (block) {
+        await commands.markWorker(workerId, "block", markOpts);
+      } else {
+        await commands.unmarkWorker(workerId, markOpts);
+      }
+    },
+  );
   return redirect("/requester/workers");
 }
 
@@ -315,15 +372,18 @@ function MarkJobCell({ row, lang }: { row: WorkerMarkRow; lang: Lang }) {
   );
 }
 
-/** 撤销表单：只提交 jobId，不带 workerId（#739）。表格「Actions」列与
- * 手机卡片共用，约束只守这一处。 */
+/** 撤销表单：只提交 jobId 与 scope（改的是个人标记还是企业标记，#3710），
+ *  不带 workerId（#739）。表格「Actions」列与手机卡片共用，约束只守这
+ *  一处。 */
 function UnmarkForm({
   jobId,
+  scope,
   lang,
   busy,
   className,
 }: {
   jobId: string;
+  scope: MarkScope;
   lang: Lang;
   busy: boolean;
   className?: string;
@@ -331,6 +391,7 @@ function UnmarkForm({
   return (
     <Form method="post" className={className}>
       <input type="hidden" name="jobId" value={jobId} />
+      <input type="hidden" name="scope" value={scope} />
       <Button type="submit" variant="secondary" disabled={busy}>
         {t(lang, "requester.workers.unmark")}
       </Button>
@@ -338,16 +399,18 @@ function UnmarkForm({
   );
 }
 
-/** 拉黑表单（#3311）：只提交 jobId + intent=block，不带 workerId（#739），
- * 按钮样式与详情页的标记按钮一致（variant=secondary）。只给收藏行渲染
- * （拉黑行本来就是拉黑），表格「Actions」列与手机卡片共用。 */
+/** 拉黑表单（#3311）：只提交 jobId + scope + intent=block，不带 workerId
+ *  （#739），按钮样式与详情页的标记按钮一致（variant=secondary）。只给
+ *  收藏行渲染（拉黑行本来就是拉黑），表格「Actions」列与手机卡片共用。 */
 function BlockForm({
   jobId,
+  scope,
   lang,
   busy,
   className,
 }: {
   jobId: string;
+  scope: MarkScope;
   lang: Lang;
   busy: boolean;
   className?: string;
@@ -355,6 +418,7 @@ function BlockForm({
   return (
     <Form method="post" className={className}>
       <input type="hidden" name="jobId" value={jobId} />
+      <input type="hidden" name="scope" value={scope} />
       <input type="hidden" name="intent" value="block" />
       <Button type="submit" variant="secondary" disabled={busy}>
         {t(lang, "requester.workers.block")}
@@ -392,10 +456,20 @@ export default function RequesterWorkersPage() {
       render: (row) =>
         row.jobId === undefined || row.readOnly ? null : (
           <div className="flex justify-end gap-2">
-            <UnmarkForm jobId={row.jobId} lang={lang} busy={busy} />
+            <UnmarkForm
+              jobId={row.jobId}
+              scope={row.scope}
+              lang={lang}
+              busy={busy}
+            />
             {/* 拉黑只给收藏行（#3311）；拉黑行本来就是拉黑，不重复给。 */}
             {row.kind === "favorite" && (
-              <BlockForm jobId={row.jobId} lang={lang} busy={busy} />
+              <BlockForm
+                jobId={row.jobId}
+                scope={row.scope}
+                lang={lang}
+                busy={busy}
+              />
             )}
           </div>
         ),
@@ -420,7 +494,8 @@ export default function RequesterWorkersPage() {
             <DataTable
               columns={columns}
               rows={rows}
-              // 有 jobId 的行用 jobId 当 key，没有的退回带前缀的下标。
+              // 有 jobId 的行用 jobId 当 key（企业行带 o- 前缀），没有的退回
+              // 带前缀的下标。
               getRowKey={workerMarkRowKey}
               empty={null}
             />
@@ -447,9 +522,19 @@ export default function RequesterWorkersPage() {
                   </div>
                   {row.jobId !== undefined && !row.readOnly && (
                     <div className="mt-2 flex gap-2">
-                      <UnmarkForm jobId={row.jobId} lang={lang} busy={busy} />
+                      <UnmarkForm
+                        jobId={row.jobId}
+                        scope={row.scope}
+                        lang={lang}
+                        busy={busy}
+                      />
                       {row.kind === "favorite" && (
-                        <BlockForm jobId={row.jobId} lang={lang} busy={busy} />
+                        <BlockForm
+                          jobId={row.jobId}
+                          scope={row.scope}
+                          lang={lang}
+                          busy={busy}
+                        />
                       )}
                     </div>
                   )}
