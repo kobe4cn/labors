@@ -77,7 +77,7 @@ type PayLoaderData = PaymentElements &
         /** 这笔补付的支付手续费（ADR 0033 §6，#2993）的快照。 */
         topUpPaymentFeeCents: Cents;
         /** 补付类型（#2280）：stale 提示按类型区分——Price Change 提示
-         * 放弃后重新加价，Variation 提示 2 小时未付按拒绝处理。 */
+         * 放弃后重新加价，Variation 提示该 Variation 已过期（未付款）。 */
         topUpKind: TopUp["kind"];
         /** 这笔补付已不能付（#2125）：付款要素整体不下发，页面按
          * topUpKind 给对应提示。 */
@@ -361,8 +361,9 @@ export default function RequesterJobPayPage() {
   // 只显示提示（生产没配 Stripe、或网关上的 intent 没有 client secret）。
   const topUpStale = data.kind === "topUp" && data.topUpStale;
   // #2280：stale 提示按补付类型区分。Variation 的补付对应一笔已批准的
-  // Variation，放弃补付并不能让加价起死回生，只提示 2 小时未付按拒绝处理；
-  // Price Change 的补付作废后重新加价仍然可行，保持原提示。
+  // Variation，放弃补付并不能让加价起死回生，只提示该 Variation 已过期
+  //（未付款，#3760）；Price Change 的补付作废后重新加价仍然可行，保持
+  // 原提示。
   const staleKeys =
     data.kind === "topUp" && data.topUpKind === "variation"
       ? ({

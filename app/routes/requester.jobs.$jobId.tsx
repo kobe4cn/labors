@@ -3796,8 +3796,8 @@ export default function RequesterJobDetailPage() {
   // conflict，文案各用各的键。卡片在渲染时（下面 variationActionable &&
   // variation 非 null，与卡片同一条件）提示显示在卡片内按钮区上方
   //（decided 选 A）；409 重读 loader 后卡片不再渲染（Variation 过期或已变
-  // rejected，此时已拒绝卡片仍占着 #variation 锚点）时回落到下面共用
-  // alert，不吞掉提示。
+  // rejected / expiredUnpaid，此时已拒绝或已过期（未付款）卡片仍占着
+  // #variation 锚点）时回落到下面共用 alert，不吞掉提示。
   const capExceededText =
     actionData !== undefined && "variationRejected" in actionData
       ? t(lang, "requester.jobDetail.variation.capExceeded")
@@ -4289,14 +4289,16 @@ export default function RequesterJobDetailPage() {
           {/* 小节标题与分隔线（#602 验收）：追加两行紧贴在「合计应付」下方时
               容易被读成合计已含追加；单列一节并写明另行扣款、不含在上方合计。 */}
           {/* #variation 锚点（#1534 拆 2/9）：同一时刻只给一处加 id——
-              优先级：待批准卡片 > 已拒绝卡片 > 这里（前两张卡片都不显示
-              时才加，见本票 sandcastle:decided 评论）。 */}
+              优先级：待批准卡片 > 已拒绝 / 已过期（未付款）卡片 > 这里
+              （前面几张卡片都不显示时才加，见本票 sandcastle:decided 评论）。 */}
           {(approvedVariationCents > 0 ||
             refundedVariationsOfPriorAssignments.length > 0) && (
             <div
               className="mt-3 border-t border-border pt-3 text-sm"
               {...(variation === null ||
-                (!variationActionable && variation.status !== "rejected")
+                (!variationActionable &&
+                  variation.status !== "rejected" &&
+                  variation.status !== "expiredUnpaid")
                 ? { id: "variation" }
                 : {})}
             >
@@ -4502,6 +4504,31 @@ export default function RequesterJobDetailPage() {
             </div>
             <p className="text-sm text-muted-foreground">
               {t(lang, "requester.jobDetail.variation.rejected")}
+            </p>
+          </Card>
+        </div>
+      )}
+      {/* 最后一条已过期（未付款）（#3761；状态名口径见 ADR 0018、#3760，
+          写库在 #3762）：批准后没在期限内付款，Variation 自动过期——照
+          被拒卡片显示标题与金额，加状态名与说明，不放任何表单 / 按钮：
+          批准与拒绝入口随过期关闭，对应的补付也已被取消，不能再付。 */}
+      {!variationActionable && variation?.status === "expiredUnpaid" && (
+        <div id="variation">
+          <Card>
+            <h2 className="text-base font-semibold">
+              {t(lang, "requester.jobDetail.variation.title")}
+            </h2>
+            <div className="mt-2 flex items-baseline justify-between gap-4 py-1.5 text-sm">
+              <span className="text-muted-foreground">
+                {t(lang, "requester.jobDetail.variation.amountLabel")}
+              </span>
+              <Money cents={variation.amount} lang={lang} />
+            </div>
+            <p className="text-sm font-medium">
+              {t(lang, "requester.jobDetail.variation.expiredUnpaid")}
+            </p>
+            <p className="text-sm text-muted-foreground">
+              {t(lang, "requester.jobDetail.variation.expiredUnpaidBody")}
             </p>
           </Card>
         </div>

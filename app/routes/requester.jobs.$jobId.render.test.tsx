@@ -268,7 +268,7 @@ const DETAIL_BASE = {
     noteLang?: string;
     noteEn?: string;
     translatedNote?: string;
-    status: "pending" | "approved" | "rejected";
+    status: "pending" | "approved" | "rejected" | "expiredUnpaid";
   } | null,
   variationIndex: null as number | null,
   variationActionable: false,
@@ -665,6 +665,26 @@ function cardContents(html: string): string[] {
   const parts = html.split(/<div class="bg-card /);
   // 第 0 段是第一个 Card 之前的外壳，丢弃。
   return parts.slice(1);
+}
+
+/** 页面里第一个以 openTag 开头的 <div>（含子元素）的完整 HTML：按 <div>
+ *  的开闭配对找结尾。cardContents 的每段会一直延伸到下一张卡，把卡片
+ *  后面的外壳内容（如底部导航的链接）也算进来，所以「这个区块里没有
+ *  按钮 / 链接」这类否定断言要用它限定范围（#1101）。找不到、或开闭
+ *  配不上时 undefined。 */
+function elementHtml(html: string, openTag: string): string | undefined {
+  const start = html.indexOf(openTag);
+  if (start === -1) {
+    return undefined;
+  }
+  let depth = 0;
+  for (const match of html.slice(start).matchAll(/<div\b[^>]*>|<\/div>/g)) {
+    depth += match[0] === "</div>" ? -1 : 1;
+    if (depth === 0) {
+      return html.slice(start, start + (match.index ?? 0) + match[0].length);
+    }
+  }
+  return undefined;
 }
 
 /** 地址卡（#1890 拆 1/2）里的行：标签（<p> 开头的字典文案）与紧随
@@ -5275,6 +5295,65 @@ describe("/requester/jobs/:jobId 渲染：Variation（#602，en）", () => {
     ).toHaveLength(0);
   });
 
+  it("已过期（未付款）：显示「Expired (unpaid)」与说明，无操作按钮（#3761）", () => {
+    const html = renderDetail({
+      ...DETAIL,
+      status: "checkedIn",
+      canEdit: false,
+      canCancel: false,
+      variation: { amount: 2500, noteText: "Stairs", status: "expiredUnpaid" },
+    });
+
+    // 锚点恰好一处、卡片唯一（#1101）。
+    expect(html.match(/id="variation"/g)).toHaveLength(1);
+    const cards = cardContents(html).filter((card) =>
+      card.includes("Variation from the worker"),
+    );
+    expect(cards).toHaveLength(1);
+    // 状态名与说明各占一个 <p>，按元素断言。
+    const paragraphs = textsOf(cards[0], "p").map((text) =>
+      text.replaceAll("&#x27;", "'").replaceAll("&amp;", "&"),
+    );
+    expect(paragraphs).toContain("Expired (unpaid)");
+    expect(paragraphs).toContain(
+      "This Variation expired because it wasn't paid for in time.",
+    );
+    // 无操作按钮：#variation 区块里没有任何表单、按钮、链接（锚点上面
+    // 已断言恰好一处）；整页也没有批准 / 拒绝表单。
+    const block = elementHtml(html, '<div id="variation">');
+    expect(block).toBeDefined();
+    expect(block).not.toMatch(/<(?:form|button|a|input|select|textarea)\b/);
+    expect(html).not.toContain('name="intent" value="approveVariation"');
+    expect(html).not.toContain('name="intent" value="rejectVariation"');
+    // 卡片里不是「已拒绝」口径。
+    expect(cards[0]).not.toContain("Rejected");
+  });
+
+  it("已过期（未付款）与已批准金额并存：#variation 锚点仍只有一处（#3761）", () => {
+    const html = renderDetail({
+      ...DETAIL,
+      status: "checkedIn",
+      canEdit: false,
+      canCancel: false,
+      variation: { amount: 2500, noteText: "Stairs", status: "expiredUnpaid" },
+      approvedVariationCents: 2500,
+      variationServiceFeeCents: 125,
+      publishServiceFeeCents: 900,
+    });
+
+    // 锚：已批准一节与已过期卡片都在渲染，但 id 只给已过期卡片一处。
+    expect(html).toContain("Approved additional amount");
+    expect(
+      cardContents(html).filter((card) =>
+        card.includes("Variation from the worker"),
+      ),
+    ).toHaveLength(1);
+    expect(html.match(/id="variation"/g)).toHaveLength(1);
+    // 那一处锚点落在已过期卡片上，不是已批准金额那一节。
+    const block = elementHtml(html, '<div id="variation">') ?? "";
+    expect(textsOf(block, "p")).toContain("Expired (unpaid)");
+  });
+
   it("批准 / 拒绝的 409（conflict + intent）：显示 variation.conflict 文案而不是改价的", () => {
     const html = renderDetail(
       PENDING,
@@ -5544,6 +5623,44 @@ describe("/requester/jobs/:jobId 渲染：Variation（#602，zh-CN）", () => {
     expect(html.match(/NZ\$25\.00/g)).toHaveLength(1);
     expect(html).not.toContain(">批准</button>");
     expect(html).not.toContain(">拒绝</button>");
+  });
+
+  it("已过期（未付款）：显示「已过期（未付款）」与说明，无操作按钮（#3761）", () => {
+    const html = renderDetail(
+      {
+        ...DETAIL,
+        status: "checkedIn",
+        canEdit: false,
+        canCancel: false,
+        variation: {
+          amount: 2500,
+          noteText: "需要额外更换水龙头",
+          status: "expiredUnpaid",
+        },
+      },
+      "zh-CN",
+    );
+
+    // 锚点恰好一处、卡片唯一（#1101）。
+    expect(html.match(/id="variation"/g)).toHaveLength(1);
+    const cards = cardContents(html).filter((card) =>
+      card.includes("工人提出的 Variation"),
+    );
+    expect(cards).toHaveLength(1);
+    // 状态名与说明各占一个 <p>，按元素断言。
+    expect(textsOf(cards[0], "p")).toContain("已过期（未付款）");
+    expect(textsOf(cards[0], "p")).toContain(
+      "因未在期限内付款，该 Variation 已过期",
+    );
+    // 无操作按钮：#variation 区块里没有任何表单、按钮、链接（锚点上面
+    // 已断言恰好一处）；整页也没有批准 / 拒绝表单。
+    const block = elementHtml(html, '<div id="variation">');
+    expect(block).toBeDefined();
+    expect(block).not.toMatch(/<(?:form|button|a|input|select|textarea)\b/);
+    expect(html).not.toContain('name="intent" value="approveVariation"');
+    expect(html).not.toContain('name="intent" value="rejectVariation"');
+    // 卡片里不是「已拒绝」口径。
+    expect(cards[0]).not.toContain("已拒绝");
   });
 
   it("网关不可用（paymentAvailable false）：已批准不显示「暂不支持在线批准」说明（#1855）", () => {

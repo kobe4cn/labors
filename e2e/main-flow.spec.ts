@@ -38138,4 +38138,91 @@ test.describe.serial("主链路", () => {
       await context.close();
     }
   });
+
+  // 发单方 Job 详情「已过期（未付款）」Variation 卡片（#3761）：写库的推进
+  // 规则在 #3762，这里按议题的 Browser check 直接把最后一条 Variation 的
+  // status 改成 expiredUnpaid 造数据（同 backdateLatestVariation 只改
+  // jsonb 最后一项）。断言 #variation 恰好一处、显示状态名与说明、区块里
+  // 没有任何表单 / 按钮 / 链接、也没有「已拒绝」，中英文各一遍。Requester
+  // 与 Worker 用本步骤专用号（…3761x），整场唯一。
+  test("发单方 Job 详情：最后一条 Variation 已过期（未付款）时显示状态名与说明、无操作按钮，中英文案（#3761）", async ({
+    browser,
+  }) => {
+    const requester = await repo.createUser({
+      phone: "+642100037610",
+      role: "requester",
+    });
+    const worker = await repo.createUser({
+      phone: "+642100037611",
+      role: "worker",
+    });
+    const job = await publishE2eJob(
+      requester.id,
+      "E2E 3761 expired unpaid variation job",
+    );
+    const assignment = await grabAndCheckIn(worker.id, job.id);
+    await proposeVariation(worker.id, assignment.id, {
+      amount: 4500,
+      note: "Two extra wardrobe rails.",
+    });
+    const result = await pool.query(
+      `update assignments set variations = jsonb_set(
+         variations,
+         array[(jsonb_array_length(variations) - 1)::text, 'status'],
+         '"expiredUnpaid"'::jsonb
+       )
+       where id = $1 and jsonb_array_length(variations) > 0`,
+      [assignment.id],
+    );
+    expect(result.rowCount).toBe(1);
+
+    const context = await browser.newContext({
+      baseURL: process.env.E2E_BASE_URL,
+      viewport: { width: 1280, height: 800 },
+    });
+    try {
+      const page = await context.newPage();
+      const jobPath = `/requester/jobs/${job.id}`;
+      await login(page, "+642100037610", `${jobPath}#variation`);
+      const expectExpiredCard = async (texts: {
+        heading: string;
+        status: string;
+        body: string;
+        rejected: string;
+      }) => {
+        const section = page.locator("#variation");
+        await expect(section).toHaveCount(1);
+        await expect(
+          section.getByRole("heading", { name: texts.heading }),
+        ).toBeVisible();
+        await expect(section.getByText("NZ$45.00")).toBeVisible();
+        await expect(
+          section.getByText(texts.status, { exact: true }),
+        ).toBeVisible();
+        await expect(
+          section.getByText(texts.body, { exact: true }),
+        ).toBeVisible();
+        await expect(section.getByText(texts.rejected)).toHaveCount(0);
+        await expect(section.locator("form")).toHaveCount(0);
+        await expect(section.getByRole("button")).toHaveCount(0);
+        await expect(section.getByRole("link")).toHaveCount(0);
+      };
+      await switchLang(page, "en", `${jobPath}#variation`);
+      await expectExpiredCard({
+        heading: "Variation from the worker",
+        status: "Expired (unpaid)",
+        body: "This Variation expired because it wasn't paid for in time.",
+        rejected: "Rejected",
+      });
+      await switchLang(page, "zh-CN", `${jobPath}#variation`);
+      await expectExpiredCard({
+        heading: "工人提出的 Variation",
+        status: "已过期（未付款）",
+        body: "因未在期限内付款，该 Variation 已过期",
+        rejected: "已拒绝",
+      });
+    } finally {
+      await context.close();
+    }
+  });
 });
