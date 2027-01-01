@@ -35,14 +35,18 @@ export interface MarketplaceDeps {
    * 成立的 No-show 撤销集合（#2692）；autoDisputeDue 用
    * listReworkExpiring 一次查出 Rework 到期的候选（#2396）。
    * overturnedNoShowAssignmentIds 可缺（Partial）——缺省按「没有撤销」
-   * 处理（#2692 前的既有行为），旧桩不用跟着改。可选——缺省兜底成
+   * 处理（#2692 前的既有行为），旧桩不用跟着改。lossEventsForWorkers
+   * 同样可缺（#3861）——缺了 getReliabilities 退回逐人
+   * lossEventsForWorker，结果不变、只是查询多。可选——缺省兜底成
    * 「永远查不到记录、没有败诉事件、没有 Rework 到期的候选」，disputed
    * 的单一律视为未结案、不可评（fail-closed，口径同 #576 getJobContact：
    * 缺依赖就拒绝，不跳过检查；accepted 的单不读它，不受影响）。生产由
    * marketplace.server.ts 传 Postgres 适配器。
    */
   disputes?: Pick<DisputeStore, "get" | "lossEventsForWorker" | "listReworkExpiring"> &
-    Partial<Pick<DisputeStore, "overturnedNoShowAssignmentIds">>;
+    Partial<
+      Pick<DisputeStore, "overturnedNoShowAssignmentIds" | "lossEventsForWorkers">
+    >;
   /**
    * Recovery 事件的读取（#1047）：getReliability 与 grab 的 Reliability
    * 拦截读该 Worker 拒绝返修 / 返修超时的事件。可选——缺省兜底成
@@ -67,7 +71,9 @@ export interface MarketplaceContext {
   readonly dueRules: ReadonlyArray<(now: Date) => Promise<void>>;
   /** 见 MarketplaceDeps.disputes（#587、#897、#2692）：必填，缺省已在组装时兜底。 */
   readonly disputes: Pick<DisputeStore, "get" | "lossEventsForWorker" | "listReworkExpiring"> &
-    Partial<Pick<DisputeStore, "overturnedNoShowAssignmentIds">>;
+    Partial<
+      Pick<DisputeStore, "overturnedNoShowAssignmentIds" | "lossEventsForWorkers">
+    >;
   /** 见 MarketplaceDeps.recoveries（#1047）：必填，缺省已在组装时兜底。 */
   readonly recoveries: Pick<WarrantyClaimStore, "recoveryEventsForWorker">;
 }

@@ -11,6 +11,7 @@ import type {
 import { DisputeAlreadyExistsError, DisputeStateError } from "./dispute";
 import type { LedgerEntry, NewLedgerEntry } from "./ledger";
 import type { AssignmentPrecondition } from "./ports";
+import { allMaliciousStrings } from "../test/malicious-inputs";
 
 /**
  * DisputeStore 契约用例：同一套用例分别跑 InMemoryDisputeStore
@@ -1340,6 +1341,114 @@ export function disputeStoreContract(
         { workerId: "worker-1", assignmentId: "assignment-2", at: CONFIRMED_AT },
       ]);
     });
+
+    // ---- lossEventsForWorkers（#3861：getReliabilities 整批一次读）----
+    // 按 id 列表一次取回多个 Worker 的败诉事件（#3789 拆 2）：契约写死
+    // 「没有事件的人不出现在 Map 里」。种子穿插写入三条（worker-1、
+    // worker-2、worker-1）；worker-1 的两条里写入在后的那条 assignmentId
+    // 更小、at 也更早——按 assignmentId 或 at 排序（而不是写入顺序）的
+    // 实现会对不上期望顺序。
+    const LATER_AT = new Date(CONFIRMED_AT.getTime() + 3_600_000);
+    /** 按写入顺序的种子：每条各自的 Date 实例，断言时逐字段比对。 */
+    const seededLossEvents = [
+      { workerId: "worker-1", assignmentId: "assignment-3", at: LATER_AT },
+      { workerId: "worker-2", assignmentId: "assignment-2", at: CONFIRMED_AT },
+      { workerId: "worker-1", assignmentId: "assignment-1", at: CONFIRMED_AT },
+    ];
+    async function seedInterleavedLossEvents() {
+      // assignment-3 的种子是 withdrawn，确认只认 disputed：先改成
+      // disputed（写法同上面 escalate 的用例）。
+      await handle.setAssignmentStatus("assignment-3", "disputed");
+      for (const event of seededLossEvents) {
+        await submitRefundVerdict(event.assignmentId);
+        await store.confirmWithEntries(
+          event.assignmentId,
+          confirmFor(SUBMITTED_AT),
+          settlementEntries(newRecord(event.assignmentId)),
+          event,
+        );
+      }
+    }
+
+    it("lossEventsForWorkers：每人按写入顺序升序、别人的事件不混入；没有事件的人不出现在 Map 里（#3861 验收标准 1）", async () => {
+      await seedInterleavedLossEvents();
+
+      const byWorker = await store.lossEventsForWorkers([
+        "worker-1",
+        "worker-3",
+        "worker-2",
+      ]);
+      expect([...byWorker.keys()].sort()).toEqual(["worker-1", "worker-2"]);
+      expect(byWorker.get("worker-1")).toEqual([
+        seededLossEvents[0],
+        seededLossEvents[2],
+      ]);
+      expect(byWorker.get("worker-2")).toEqual([seededLossEvents[1]]);
+      // 没有事件的人不出现在 Map 里（不是映射成空数组）
+      expect(byWorker.has("worker-3")).toBe(false);
+    });
+
+    it("lossEventsForWorkers：重复的 id 不重复事件", async () => {
+      await seedInterleavedLossEvents();
+
+      const byWorker = await store.lossEventsForWorkers([
+        "worker-1",
+        "worker-1",
+        "worker-2",
+        "worker-2",
+      ]);
+      expect(byWorker.get("worker-1")).toEqual([
+        seededLossEvents[0],
+        seededLossEvents[2],
+      ]);
+      expect(byWorker.get("worker-2")).toEqual([seededLossEvents[1]]);
+    });
+
+    it("lossEventsForWorkers：空数组与全是非法形状的 id 返回空 Map；混合时非法的被忽略（#3861 验收标准 1）", async () => {
+      await seedInterleavedLossEvents();
+
+      expect(await store.lossEventsForWorkers([])).toEqual(new Map());
+      expect(
+        await store.lossEventsForWorkers([
+          "a\0b",
+          "../x",
+          "x".repeat(500),
+        ]),
+      ).toEqual(new Map());
+      // 混合合法与非法：非法的忽略，合法的照常查出，不抛错
+      expect(
+        await store.lossEventsForWorkers([
+          "a\0b",
+          "worker-1",
+          "../x",
+          "x".repeat(500),
+        ]),
+      ).toEqual(
+        new Map([
+          [
+            "worker-1",
+            [seededLossEvents[0], seededLossEvents[2]],
+          ],
+        ]),
+      );
+      // 对照：逐人读法读得到同样的两条，证明上面的空 Map 不是没种数据
+      expect(await store.lossEventsForWorker("worker-1")).toEqual([
+        seededLossEvents[0],
+        seededLossEvents[2],
+      ]);
+    });
+
+    // 形状校验只有 isPlausibleId 一份（它自己对整份用例集有测试）。这里
+    // 证明新方法把每一类恶意输入都挡在存储之外：PG 遇到含 NUL 的 id 会
+    // 抛错，哪一类漏过去都会在这里变红。
+    it.each(allMaliciousStrings)(
+      "lossEventsForWorkers：$label 当 id 返回空 Map，不抛错（#3861 验收标准 1）",
+      async ({ value }) => {
+        await seedInterleavedLossEvents();
+
+        expect(await store.lossEventsForWorkers([value])).toEqual(new Map());
+      },
+    );
 
     // ---- Bad-faith Flag（#1322，#438 拆 1/3）----
     // 契约种子里 assignment-1 / assignment-2 的 Requester 都是 requester-1。
