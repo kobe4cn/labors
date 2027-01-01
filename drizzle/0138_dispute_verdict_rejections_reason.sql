@@ -1,0 +1,1 @@
+ALTER TABLE "dispute_verdict_rejections" ADD COLUMN "reason" text;
