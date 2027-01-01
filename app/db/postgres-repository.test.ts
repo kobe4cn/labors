@@ -113,6 +113,8 @@ import { createOrganizations } from "../core/organization";
 import { JOB_OPENED_CHANNEL, notifyJobListChanged } from "./job-events";
 import {
   EXCLUSIVE_LOCK_NAMESPACE,
+  GRAB_LOCK_TIMEOUT_MS,
+  isDbBusyError,
   isUniqueViolationOn,
   PostgresRepository,
 } from "./postgres-repository";
@@ -266,6 +268,63 @@ function openJob(title: string): NewJob {
     publishedAt: new Date("2026-01-01T08:00:00.000Z"),
   };
 }
+
+// isDbBusyError（#3751）是纯函数，不需要 PG：锁等待超时 / 语句超时 /
+// 序列化失败 / 死锁四个 code 和 pg-pool 的池耗尽消息都要识别成忙
+//（Drizzle 包一层 cause 也要看到）；普通 Error 与唯一约束冲突不能
+// 误判成忙——「已被抢」之外的约束冲突要照旧走原来的处理，不被吞成 503。
+describe("isDbBusyError（#3751）", () => {
+  it.each(["55P03", "57014", "40001", "40P01"])(
+    "code %s 算忙",
+    (code) => {
+      expect(
+        isDbBusyError(Object.assign(new Error("pg error"), { code })),
+      ).toBe(true);
+    },
+  );
+
+  it("Drizzle 包一层 cause（DrizzleQueryError → pg 错误）也算忙", () => {
+    const pg = Object.assign(new Error("could not obtain lock"), {
+      code: "55P03",
+    });
+    expect(isDbBusyError(new Error("Failed query", { cause: pg }))).toBe(true);
+  });
+
+  it("pg-pool 池耗尽的取连接超时消息算忙（没有 code，只能按消息认）", () => {
+    expect(
+      isDbBusyError(new Error("timeout exceeded when trying to connect")),
+    ).toBe(true);
+  });
+
+  it("池耗尽错误被包一层 cause 也算忙", () => {
+    const poolTimeout = new Error("timeout exceeded when trying to connect");
+    expect(
+      isDbBusyError(new Error("Failed query", { cause: poolTimeout })),
+    ).toBe(true);
+  });
+
+  it("普通 Error 不是忙", () => {
+    expect(isDbBusyError(new Error("boom"))).toBe(false);
+  });
+
+  it("唯一约束冲突（23505）不是忙", () => {
+    const violation = Object.assign(new Error("duplicate key value"), {
+      code: "23505",
+      constraint: "assignments_one_pending_per_worker",
+    });
+    expect(isDbBusyError(violation)).toBe(false);
+  });
+
+  it("cause 超过两层不再找（与 isPgViolationOn 同口径）", () => {
+    const pg = Object.assign(new Error("could not obtain lock"), {
+      code: "55P03",
+    });
+    const threeDeep = new Error("a", {
+      cause: new Error("b", { cause: new Error("c", { cause: pg }) }),
+    });
+    expect(isDbBusyError(threeDeep)).toBe(false);
+  });
+});
 
 describePg("迁移", () => {
   let pool: Pool;
@@ -5225,6 +5284,7 @@ describePg("listLatestJobsForWorkers 查库次数（PG 专属，#2259）", () =>
         jobId: later.id,
         title: "最近一张 2",
         grabbedAt: at("08:20"),
+        requesterId: "requester-1",
       });
       expect(latest.get("worker-2")?.jobId).toBe(other.id);
       expect(latest.size).toBe(2);
@@ -5303,6 +5363,7 @@ describePg("listLatestJobsForWorkers 查库次数（PG 专属，#2259）", () =>
         jobId: orgJob.id,
         title: "最近一张 2",
         grabbedAt: at("08:20"),
+        requesterId: ORG_ID,
       });
       expect(query).toHaveBeenCalledTimes(1);
       // 形状不合法的 orgId 没进 SQL 文本或参数。
@@ -5317,7 +5378,15 @@ describePg("listLatestJobsForWorkers 查库次数（PG 专属，#2259）", () =>
         ]),
       ).toEqual(
         new Map([
-          ["worker-1", { jobId: personal.id, title: "最近一张 1", grabbedAt: at("08:00") }],
+          [
+            "worker-1",
+            {
+              jobId: personal.id,
+              title: "最近一张 1",
+              grabbedAt: at("08:00"),
+              requesterId: "requester-1",
+            },
+          ],
         ]),
       );
       expect(query).toHaveBeenCalledTimes(2);
@@ -9122,6 +9191,64 @@ describePg("PostgresRepository 并发（ADR 0005 条件 UPDATE）", () => {
         await holder.query("ROLLBACK");
       }
       holder.release();
+    }
+  });
+
+  it("claimJob 设了 lock_timeout（#3751）：另一连接持 Job 行锁时约 3s 后以锁超时拒绝（isDbBusyError 为真），不会无限等待，Job 仍 open、无 Assignment", async () => {
+    // 与 #479 / #854 同一手法：另一条连接确定性地占住目标 Job 的行锁，
+    // claimJob 读 Job 的 FOR UPDATE 排在这把锁上——没设 lock_timeout 时
+    // 它一直等到持锁事务提交（本测试里永远不提交），测试会挂到超时变红。
+    const job = await repo.saveJob(openJob("锁等待超时的单"));
+    const holder = await pool.connect();
+    try {
+      await holder.query("BEGIN");
+      await holder.query("SELECT * FROM jobs WHERE id = $1 FOR UPDATE", [
+        job.id,
+      ]);
+
+      const startedAt = Date.now();
+      let rejection: unknown;
+      await repo.claimJob(job.id, "worker-1", GRAB_AT).catch((error) => {
+        rejection = error;
+      });
+      const elapsedMs = Date.now() - startedAt;
+      // 确实等了 lock_timeout（GRAB_LOCK_TIMEOUT_MS = 3000）而不是秒拒：
+      // 下限留 500ms 余量；上限 15s 证明没有无限等。
+      expect(elapsedMs).toBeGreaterThanOrEqual(GRAB_LOCK_TIMEOUT_MS - 500);
+      expect(elapsedMs).toBeLessThan(15_000);
+      expect(rejection).toBeDefined();
+      expect(isDbBusyError(rejection)).toBe(true);
+      // 失败路径没有副作用：锁超时的事务已回滚，Job 仍 open。
+      expect((await repo.getJob(job.id))?.status).toBe("open");
+      expect(await repo.listAssignments()).toEqual([]);
+    } finally {
+      await holder.query("ROLLBACK").catch(() => {});
+      holder.release();
+    }
+  }, 30_000);
+
+  it("池耗尽的真实错误被 isDbBusyError 识别（#3751）：max 1 的池占住唯一连接后再 connect，超时错误没有 code 只有 pg-pool 那条消息", async () => {
+    // 单独开一个小池：占满唯一的连接名额后，第二次 connect 在
+    // connectionTimeoutMillis 后以「timeout exceeded when trying to
+    // connect」拒绝——这就是 action 在池耗尽时实际拿到的错误形态。
+    const tiny = new Pool({
+      connectionString: pgTestUrl(),
+      max: 1,
+      connectionTimeoutMillis: 200,
+    });
+    const holder = await tiny.connect();
+    try {
+      let rejection: unknown;
+      await tiny.connect().catch((error) => {
+        rejection = error;
+      });
+      expect(rejection).toBeDefined();
+      expect(isDbBusyError(rejection)).toBe(true);
+      // 对照：这条消息的 Error 没有 code，走的是消息分支不是 code 分支。
+      expect((rejection as { code?: string }).code).toBeUndefined();
+    } finally {
+      holder.release();
+      await tiny.end();
     }
   });
 

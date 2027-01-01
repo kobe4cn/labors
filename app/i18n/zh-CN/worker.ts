@@ -110,6 +110,9 @@ const zhCN: Record<keyof typeof enWorker, string> = {
   "worker.jobDetail.requiredCredentials": "所需 Credential",
   "worker.jobDetail.grab": "抢单",
   "worker.jobDetail.taken": "已被抢走",
+  // 高并发抢同一单的数据库繁忙（#3751）：锁等待 / 池取连接超时的落败方
+  // 拿 503 busy——不是「已被抢走」，按钮保持可点，提示稍后再试。
+  "worker.jobDetail.busy": "抢单人数过多，系统繁忙，请稍后重试",
   // 已取消 / 已过期的 Job（#1415）：不是被别人抢走，是这张单没法再抢。
   "worker.jobDetail.unavailable": "已无法抢单",
   // 本单 Worker 打开已 Grab 的 Job 详情（#578）：入口替代「已被抢走」

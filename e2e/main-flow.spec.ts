@@ -3292,6 +3292,98 @@ test.describe.serial("主链路", () => {
     }
   });
 
+  // #3755（#3686 拆 3，JOB-005）：填表期间 Organization 授权被撤（这里
+  // 直接删 requester-1 在新造 Organization 里的成员关系，同 #2007），提交
+  // 确认步骤就返回 403、orgError=forbidden：停在主表单、回填原值，出现
+  //「没有以这个企业名义发布的权限」与 #2007 的「名义已不可用」两条提示，
+  // 不进确认步骤、不退回个人名义、不建 Job。之后改选「以个人名义」再提交，
+  // 确认步骤照常进入、不带 onBehalfOf。
+  test("发布页：填表期间 Organization 授权被撤，提交确认步骤即 403 且不退回个人（#3755）", async () => {
+    const page = requesterPage!;
+    const title = "Org auth revoked before review e2e";
+    const org = await seedE2eOrganization("E2E Pre-review Revoked Ltd");
+    await page.goto("/requester/jobs/new", { waitUntil: "networkidle" });
+    await switchLang(page, "zh-CN", "/requester/jobs/new");
+    try {
+      await page.goto("/requester/jobs/new", { waitUntil: "networkidle" });
+
+      const publishAs = page.getByRole("combobox", { name: "发布名义" });
+      await expect(publishAs).toHaveCount(1);
+      await page.getByLabel("工单标题").fill(title);
+      await page.getByLabel("工单描述").fill("Tidy up the office garden.");
+      await page.locator('select[name="categoryId"]').selectOption("plumbing");
+      await expect(page.locator('select[name="categoryId"]')).toHaveValue(
+        "plumbing",
+      );
+      await page.getByLabel("街道地址").fill("1 Main St");
+      await page.getByLabel("城区", { exact: true }).fill("Ōtāhuhu");
+      await page.getByLabel("城市", { exact: true }).fill("Auckland");
+      await page.getByLabel("邮编").fill("1062");
+      await page.getByLabel("工单价格").fill("150");
+      await publishAs.selectOption({ label: "E2E Pre-review Revoked Ltd" });
+      await expect(publishAs).toHaveValue(org.id);
+
+      // 填完表、提交确认步骤之前撤授权。
+      await pool.query(
+        "delete from organization_members where org_id = $1 and user_id = 'requester-1'",
+        [org.id],
+      );
+
+      const reviewed = page.waitForResponse(
+        (response) =>
+          response.request().method() === "POST" &&
+          new URL(response.url()).pathname.startsWith("/requester/jobs/new"),
+      );
+      // 新 Organization 没绑付款方式，提交按钮被禁用（#3309），按同一张
+      // 表单 requestSubmit（与点按钮的请求体一致）。
+      await page
+        .locator('form:has(input[name="price"])')
+        .evaluate((form) => (form as HTMLFormElement).requestSubmit());
+      const response = await reviewed;
+      expect(response.status()).toBe(403);
+      expect(await response.text()).toContain('"orgError","forbidden"');
+
+      const forbiddenAlert = page
+        .getByRole("alert")
+        .filter({ hasText: "你没有以这个企业名义发布的权限" });
+      await expect(forbiddenAlert).toHaveCount(1);
+      await expect(page.getByText("你已不能以这个企业的名义发布")).toHaveCount(1);
+      // 仍在主表单：原值回填，没有确认步骤。
+      await expect(page.getByLabel("工单价格")).toHaveValue("150");
+      await expect(page.getByLabel("工单标题")).toHaveValue(title);
+      await expect(page.getByText("确认发布", { exact: true })).toHaveCount(0);
+      // 不退回个人名义：下拉仍是那个 Organization 的 id（不可用选项）。
+      await expect(publishAs).toHaveValue(org.id);
+      expect(
+        (await pool.query("select 1 from jobs where title = $1", [title]))
+          .rowCount,
+      ).toBe(0);
+
+      // 改选「以个人名义」：确认步骤照常进入，不带 onBehalfOf。
+      await publishAs.selectOption("");
+      await expect(publishAs).toHaveValue("");
+      const personal = page.waitForResponse(
+        (response) =>
+          response.request().method() === "POST" &&
+          new URL(response.url()).pathname.startsWith("/requester/jobs/new"),
+      );
+      await page
+        .locator('form:has(input[name="price"])')
+        .evaluate((form) => (form as HTMLFormElement).requestSubmit());
+      expect((await personal).status()).toBe(200);
+      await expect(page.getByText("确认发布", { exact: true })).toBeVisible();
+      await expect(
+        page.locator('input[type="hidden"][name="onBehalfOf"]'),
+      ).toHaveCount(0);
+    } finally {
+      await pool.query(
+        "delete from organization_members where org_id = $1 and user_id = 'requester-1'",
+        [org.id],
+      );
+      await switchLang(page, "en", "/requester/jobs/new");
+    }
+  });
+
   // #3722（#3658 拆 1，PAY-027）：以 Organization 名义发单的已授权 Member，
   // 确认步骤按「价格 + Service Fee + 支付手续费」合计判断本人的单张上限。
   // 上限取 NZ$450 那张单的合计（按当时生效费率现算，不写死金额，main-flow
@@ -8939,6 +9031,125 @@ test.describe.serial("主链路", () => {
     ).toHaveCount(0);
   });
 
+  // #3708（#3662 拆 2，票面 Browser check）：企业单工单页的 Favorite /
+  // Block 记到企业名下（owner_id = orgId）并记标记人。普通 Member 拉黑接单
+  // 的 Worker → 已拉黑 + Remove，库里 ownerId 是 orgId、markedBy 是该成员，
+  // 个人名下没有新行；Org Admin（requester-1）打开同一张单也看到已拉黑且
+  // 有 Remove；admin 点 Remove 再拉黑后，Member 打开只见「Blocked」、没有
+  // Remove（否定断言前先断言状态存在且唯一），直接 POST 撤销得 403、库不变。
+  test("企业单工单页：Member 拉黑记到企业名下，admin 可撤；admin 的标记 Member 看得到但没有 Remove、POST 403（#3708）", async ({
+    browser,
+  }) => {
+    const page = requesterPage!;
+    const organization = await seedE2eOrganization("E2E Org Mark 3708 Ltd");
+    const member = await repo.createUser({
+      phone: "+64210003708",
+      role: "requester",
+      displayName: "E2E Mark Member",
+    });
+    await repo.addOrganizationMember({
+      orgId: organization.id,
+      userId: member.id,
+      role: "member",
+    });
+    const orgJob = await publishE2eJob(organization.id, "E2E org mark job");
+    const jobPath = `/requester/jobs/${orgJob.id}`;
+    // 新建的 Worker 接单：不占 worker-1 在主链路里的并发名额。
+    const grabber = await repo.createUser({
+      phone: "+642100037081",
+      role: "worker",
+    });
+    await grab(grabber.id, orgJob.id);
+    const blockedText = (p: Page) => p.getByText("Blocked", { exact: true });
+    const removeButton = (p: Page) => p.getByRole("button", { name: "Remove" });
+
+    const context = await browser.newContext({
+      baseURL: process.env.E2E_BASE_URL,
+    });
+    const memberPage = await context.newPage();
+    try {
+      // 1. Member 拉黑：已拉黑 + Remove；记在企业名下、标记人是该成员。
+      await login(memberPage, "+64210003708", jobPath);
+      await memberPage.goto(jobPath);
+      await waitForHydration(memberPage);
+      await memberPage
+        .getByRole("button", { name: "Block this worker" })
+        .click();
+      await expect(blockedText(memberPage)).toHaveCount(1);
+      await expect(removeButton(memberPage)).toBeVisible();
+      await expect
+        .poll(async () =>
+          (await repo.listRequesterMarks(organization.id)).map((m) => ({
+            workerId: m.workerId,
+            kind: m.kind,
+            markedBy: m.markedBy,
+          })),
+        )
+        .toEqual([{ workerId: grabber.id, kind: "block", markedBy: member.id }]);
+      await expect
+        .poll(() => repo.listRequesterMarks(member.id))
+        .toEqual([]);
+
+      // 2. Org Admin 打开同一张单：已拉黑，有 Remove。单跑本用例时
+      // requesterPage 还没登录（同 #3187 的写法补登录）。
+      await page.goto(jobPath);
+      if (page.url().includes("/login")) {
+        await login(page, REQUESTER_PHONE, jobPath);
+        await page.goto(jobPath);
+      }
+      await waitForHydration(page);
+      await expect(blockedText(page)).toHaveCount(1);
+      await expect(removeButton(page)).toBeVisible();
+
+      // 3. admin 点 Remove，再拉黑：标记人变成 admin。
+      await removeButton(page).click();
+      const block = page.getByRole("button", { name: "Block this worker" });
+      await expect(block).toBeVisible();
+      await expect(blockedText(page)).toHaveCount(0);
+      await waitForHydration(page);
+      await block.click();
+      await expect(blockedText(page)).toHaveCount(1);
+      await expect(removeButton(page)).toBeVisible();
+      await expect
+        .poll(async () =>
+          (await repo.listRequesterMarks(organization.id)).map((m) => m.markedBy),
+        )
+        .toEqual(["requester-1"]);
+
+      // Member 再打开：状态存在且唯一，没有 Remove，也没有新建按钮。
+      await memberPage.goto(jobPath);
+      await expect(blockedText(memberPage)).toHaveCount(1);
+      await expect(blockedText(memberPage)).toBeVisible();
+      await expect(removeButton(memberPage)).toHaveCount(0);
+      await expect(
+        memberPage.getByRole("button", { name: "Block this worker" }),
+      ).toHaveCount(0);
+
+      // 绕过页面直接 POST 撤销：403，标记不变。
+      const status = await memberPage.evaluate(async () => {
+        const response = await fetch(location.pathname, {
+          method: "POST",
+          body: new URLSearchParams({ intent: "unmarkWorker", markWorkerSeq: "1" }),
+          redirect: "manual",
+        });
+        return response.status;
+      });
+      expect(status).toBe(403);
+      await expect
+        .poll(async () =>
+          (await repo.listRequesterMarks(organization.id)).map((m) => ({
+            kind: m.kind,
+            markedBy: m.markedBy,
+          })),
+        )
+        .toEqual([{ kind: "block", markedBy: "requester-1" }]);
+    } finally {
+      await context.close();
+      await repo.removeRequesterMark(organization.id, grabber.id);
+      await cancelE2eJob(organization.id, orgJob.id);
+    }
+  });
+
   // Job 照片按 Job 可见性对 Worker 放行（#2267，#1492 拆 4/6）：沙箱 /
   // 生产构建发布不了新单，Job 由 publishE2eJob 发（requester-1、
   // general-repair、Mount Wellington），照片经 e2ePhotoStore 放进 S3 桩。
@@ -13100,7 +13311,18 @@ test.describe.serial("主链路", () => {
     await expect(grabButton).toBeVisible();
 
     await grab("worker-1", raceJob.id);
+    // 落败方拿 409 taken（#3751）：#3751 在 catch 里加了「数据库繁忙」
+    // 分类（503 busy），已被抢必须先重读、仍判成 409，不能误判成 503，
+    // 也不能冒 500。框架的数据请求带 .data 后缀，两种都认。
+    const grabPost = page.waitForResponse(
+      (response) =>
+        response.request().method() === "POST" &&
+        new URL(response.url()).pathname.startsWith(
+          `/worker/jobs/${raceJob.id}`,
+        ),
+    );
     await grabButton.click();
+    expect((await grabPost).status()).toBe(409);
 
     // 409 + shouldRevalidate 强制重读 loader：标题、「Grabbed」徽标、一句
     // 说明与「Back to jobs」入口，抢的 form 与一切按钮都消失。
@@ -18625,9 +18847,9 @@ test.describe.serial("主链路", () => {
       );
       await refuseWarrantyClaim("worker-1", refused.id);
       // 两张的发起时间至少差 1 毫秒：倒序才不落到「同刻按 id」。
-      while (Date.now() <= refused.raisedAt.getTime()) {
-        await new Promise((resolve) => setTimeout(resolve, 1));
-      }
+      await expect
+        .poll(() => Date.now())
+        .toBeGreaterThan(refused.raisedAt.getTime());
       const accepted = await raiseWarrantyClaim(
         "requester-1",
         assignment.id,
@@ -34011,8 +34233,10 @@ test.describe.serial("主链路", () => {
   // 没给 requester-1 做过个人单，这张 Org 单就是它唯一的单。名单页此前
   // 已清零：详情页收藏这位 Worker → 名单页这一行标题是该 Org 单、链到
   // 详情页、有 Remove；中途把 requester-1 移出 Organization（先加第二个
-  // admin，否则唯一 admin 删不掉）→ 这一行显示「No job to show」、没有
-  // Remove（票面 Decisions 2）；重新加入后恢复 → 点 Remove 行消失。
+  // admin，否则唯一 admin 删不掉）→ 名单页没有这一行（#3708 起企业单上
+  // 的标记记在企业名下、不再是 requester-1 的个人标记，被移出后企业
+  // 标记随成员关系一起看不到，ADR 0007；标记本身在企业名下保留）；
+  // 重新加入后恢复 → 点 Remove 行消失。
   // 整场结束时标记清零、requester-1 仍是 admin，Org 单已取消。
   test("requester-1 名单页：自己发布的 Organization Job 上的标记显示该 Job 并可撤销，被移出时不显示（#2263）", async () => {
     const page = requesterPage!;
@@ -34070,18 +34294,34 @@ test.describe.serial("主链路", () => {
       );
       await expect(row.getByRole("button", { name: "Remove" })).toBeVisible();
 
-      // 被移出：标记保留，这一行没有可显示的 Job、不给撤销。
+      // 标记记在企业名下（#3708）：owner 是 orgId、标记人是 requester-1，
+      // 个人名下没有。
+      expect(
+        (await repo.getRequesterMarkDetail(organization.id, marksWorker.id))
+          ?.markedBy,
+      ).toBe("requester-1");
+      expect(
+        await repo.getRequesterMarkDetail("requester-1", marksWorker.id),
+      ).toBeUndefined();
+
+      // 被移出：企业标记在企业名下保留，但名单页看不到这一行、没有
+      // 可撤销的入口（#3708 前标记在个人名下时是「No job to show」行）。
       expect(
         await repo.removeOrganizationMember(organization.id, "requester-1"),
       ).toBe("removed");
       try {
         await page.goto("/requester/workers");
-        await expect(rows).toHaveCount(1);
-        await expect(rows.first()).toContainText("No job to show");
-        await expect(rows.first().getByRole("link")).toHaveCount(0);
+        await expect(rows).toHaveCount(0);
         await expect(
-          rows.first().getByRole("button", { name: "Remove" }),
-        ).toHaveCount(0);
+          page.getByText("You have not marked any workers yet."),
+        ).toBeVisible();
+        await expect(page.getByRole("button", { name: "Remove" })).toHaveCount(
+          0,
+        );
+        expect(
+          (await repo.getRequesterMarkDetail(organization.id, marksWorker.id))
+            ?.kind,
+        ).toBe("favorite");
       } finally {
         await repo.addOrganizationMember({
           orgId: organization.id,
@@ -34104,7 +34344,7 @@ test.describe.serial("主链路", () => {
         page.getByText("You have not marked any workers yet."),
       ).toBeVisible();
     } finally {
-      await repo.removeRequesterMark("requester-1", marksWorker.id);
+      await repo.removeRequesterMark(organization.id, marksWorker.id);
     }
 
     // 标记确实删了：详情页两个标记按钮回来。

@@ -42,14 +42,19 @@ export async function loader({ request }: Route.LoaderArgs) {
   // homePath（issue 155）：错误页「回到首页」按角色指向本角色首页
   // （roleHomePath），未登录回 /——Worker、Operator 不再经 / 多跳一次。
   // lang 与 homePath 基于同一个 user，只读一次库（#252）。
-  // 只返回这两个字段加登录与否的布尔，手机号、id 等用户信息不进 hydration
+  // 只返回这三个字段加登录与否的布尔，手机号、id 等用户信息不进 hydration
   // 数据；姓名只在 /account 自己的 loader 里下发给本人（#1030）。
   const user = await getCurrentUser(request);
   const homePath = user === undefined ? "/" : roleHomePath(user.role);
+  // invalidRole（#3824）：已登录但角色是白名单外的脏值（roleHomePath 回 /），
+  // /account 会落进 OperatorShell，顶栏不渲染「账号」入口。复用上面算好的
+  // homePath 判断，不查库；只下发布尔，role 原值不进 hydration 数据。
+  const invalidRole = user !== undefined && homePath === "/";
   return {
     lang: await getLang(request, { user }),
     homePath,
     loggedIn: user !== undefined,
+    invalidRole,
   };
 }
 
@@ -87,7 +92,15 @@ export function shouldRevalidate({
 // 平台差异（#2440 decided 评论）：Windows/Linux 的 Chrome 在收起的下拉上按
 // 上下方向键会直接触发 change，也就直接提交切换；macOS 和手机要打开弹出
 // 列表确认后才触发。只有两种语言，误触一次切过去再选回来即可。
-function LanguageSwitcher({ lang, loggedIn }: { lang: Lang; loggedIn: boolean }) {
+function LanguageSwitcher({
+  lang,
+  loggedIn,
+  invalidRole,
+}: {
+  lang: Lang;
+  loggedIn: boolean;
+  invalidRole: boolean;
+}) {
   const { pathname, search } = useLocation();
   return (
     <div className="flex flex-none items-center justify-end gap-3 bg-muted px-4 py-1.5">
@@ -124,8 +137,11 @@ function LanguageSwitcher({ lang, loggedIn }: { lang: Lang; loggedIn: boolean })
       </Form>
       {/* 账号页入口（#1030）：只在已登录时出现，放在 /lang 的 Form 之外，
           免得点它把语言一起提交；可点元素 ≥ 44px（#52）。错误页拿不到
-          loader 数据时按未登录处理（不出现）。 */}
-      {loggedIn && (
+          loader 数据时按未登录处理（不出现）。角色无效（invalidRole，
+          #3824）的账号不出现：/account 对它落进 OperatorShell，不是有效
+          页面，顶栏不给点了原地打转的「账号」自链接；退出登录用异常说明
+          页（InvalidRoleNotice）里的按钮。 */}
+      {loggedIn && !invalidRole && (
         <Link
           to="/account"
           className="flex min-h-11 items-center text-sm font-semibold text-primary hover:underline"
@@ -213,9 +229,13 @@ export function Layout({ children }: { children: React.ReactNode }) {
       </head>
       <body className="flex h-dvh flex-col">
         {/* 语言切换不依赖开发会话，生产环境也显示（#76）；账号页入口
-            只在已登录时出现（#1030）。错误页拿不到 loader 数据时按
-            未登录处理（不出现）。 */}
-        <LanguageSwitcher lang={lang} loggedIn={root?.loggedIn ?? false} />
+            只在已登录且角色有效时出现（#1030、#3824）。错误页拿不到
+            loader 数据时按未登录处理（不出现）。 */}
+        <LanguageSwitcher
+          lang={lang}
+          loggedIn={root?.loggedIn ?? false}
+          invalidRole={root?.invalidRole ?? false}
+        />
         {/* 高度链（150）：body 占满动态视口、语言条 flex-none 固定高，
             页面内容放进占满剩余高度的包裹层里单独滚动，外壳的 h-full 因此
             落在「视口减语言条」上，底部 TabBar 贴视口底部。不在外壳里的页面

@@ -94,6 +94,7 @@ import type {
   Variation,
   VoidableGatewayRefund,
   WorkerAvailability,
+  LatestJobForWorker,
   WorkerBankAccount,
   WorkerBankAccountForPayout,
   WorkerBankAccountInput,
@@ -187,6 +188,16 @@ const JOB_PUSH_LOCK_NAMESPACE = 0x5055_5348;
 // 导出给 scripts/dev-expire-ban.ts：dev CLI 让 Ban 到期也在锁内「读最后
 // 一条事件、判断后追加」，不锁的话与命令层并发会读到中间状态。
 export const WORKER_BAN_LOCK_NAMESPACE = 0x4241_4e57;
+
+/**
+ * claimJob 事务内的锁等待上限（#3751）：高并发抢同一单时，落败方排在他
+ * 人的 FOR UPDATE 行锁上无限等，池连接被占光、后来者取连接也超时。设
+ * 3s 后锁等待以 55P03 失败，action 转成 503 重试提示；不去设更短——
+ * 自动抢单（auto-grab-rule）的 catch 只识别 GrabRejectedError，锁超时
+ * 错误会照旧向上抛给调度进程，太短会误伤慢竞争下的正常 Grab。局部
+ * 取舍，不新增环境变量。
+ */
+export const GRAB_LOCK_TIMEOUT_MS = 3000;
 
 type JobRow = typeof schema.jobs.$inferSelect;
 type JobPaymentRow = typeof schema.jobPayments.$inferSelect;
@@ -1287,6 +1298,48 @@ export function isUniqueViolationOn(error: unknown, constraint: string): boolean
   return isPgViolationOn(error, "23505", constraint);
 }
 
+/**
+ * Grab 高并发的「数据库繁忙」错误（#3751）：锁等待超时（lock_timeout，
+ * 55P03）、语句超时（statement_timeout，57014）、序列化失败（40001，
+ * 条件 UPDATE 撞上并发写）与死锁（40P01）都算忙，action 据此返回 503
+ * 重试提示而不是 500。pg-pool 取连接超时（池耗尽）不给 code，只给
+ * 消息「timeout exceeded when trying to connect」——pg 对这一种失败
+ * 没有错误码可认，这里是全仓唯一允许按消息匹配的地方。
+ * 与 isPgViolationOn 同口径：Drizzle 会把 pg 错误包进 DrizzleQueryError，
+ * 原始错误挂在 cause 上，两层都要看。
+ */
+export function isDbBusyError(error: unknown): boolean {
+  let candidate: unknown = error;
+  for (
+    let depth = 0;
+    depth < 2 && typeof candidate === "object" && candidate !== null;
+    depth++
+  ) {
+    const { code: pgCode, message, cause } = candidate as {
+      code?: unknown;
+      message?: unknown;
+      cause?: unknown;
+    };
+    if (
+      pgCode === "55P03" ||
+      pgCode === "57014" ||
+      pgCode === "40001" ||
+      pgCode === "40P01"
+    ) {
+      return true;
+    }
+    if (
+      pgCode === undefined &&
+      typeof message === "string" &&
+      message.includes("timeout exceeded when trying to connect")
+    ) {
+      return true;
+    }
+    candidate = cause;
+  }
+  return false;
+}
+
 function isForeignKeyViolationOn(error: unknown, constraint: string): boolean {
   return isPgViolationOn(error, "23503", constraint);
 }
@@ -1844,6 +1897,14 @@ export class PostgresRepository implements Repository {
     // （返回有值）后才发 NOTIFY；抢空（条件 UPDATE 更新 0 行）与
     // GrabRejectedError 回滚都不发。
     const claimed = await this.db.transaction(async (tx) => {
+      // 锁等待上限（#3751）：set_config(..., true) 等同 SET LOCAL，事务
+      // 结束自动还原，不污染池里复用的连接；写法照 getSystemState 的
+      // statement_timeout。落在第一条语句——从事务一开始，等别人的
+      // FOR UPDATE 行锁（含下面的 advisory lock）最多 GRAB_LOCK_TIMEOUT_MS，
+      // 超时以 55P03 失败给 isDbBusyError 分类，不再无限等待。
+      await tx.execute(
+        sql`select set_config('lock_timeout', ${String(GRAB_LOCK_TIMEOUT_MS)}, true)`,
+      );
       // 同一 Worker 的 Grab 串行化（#479）：事务级 advisory lock，事务
       // 结束（含回滚）自动释放。指引原是锁 users 行，但 assignments
       // 的 worker_id 没有 FK 到 users（契约测试用不存在的 worker 直调
@@ -3631,11 +3692,8 @@ export class PostgresRepository implements Repository {
     ownerId: string,
     workerIds: readonly string[],
     orgIds: readonly string[] = [],
-  ): Promise<Map<string, { jobId: string; title: string; grabbedAt: Date }>> {
-    const result = new Map<
-      string,
-      { jobId: string; title: string; grabbedAt: Date }
-    >();
+  ): Promise<Map<string, LatestJobForWorker>> {
+    const result = new Map<string, LatestJobForWorker>();
     // ownerId 形状不合法按「没有 Job」处理，不发 SQL（同 getJob，#325：
     // 非法形状的 id 会让 PG 直接抛原始错误）。
     if (!isPlausibleId(ownerId)) {
@@ -3665,6 +3723,7 @@ export class PostgresRepository implements Repository {
         jobId: schema.assignments.jobId,
         title: schema.jobs.title,
         grabbedAt: schema.assignments.grabbedAt,
+        requesterId: schema.assignments.requesterId,
       })
       .from(schema.assignments)
       .innerJoin(schema.jobs, eq(schema.assignments.jobId, schema.jobs.id))
@@ -3693,6 +3752,7 @@ export class PostgresRepository implements Repository {
         jobId: row.jobId,
         title: row.title,
         grabbedAt: row.grabbedAt,
+        requesterId: row.requesterId,
       });
     }
     return result;

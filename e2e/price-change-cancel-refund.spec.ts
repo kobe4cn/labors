@@ -126,6 +126,21 @@ function totalOf(page: Page, label: string) {
     .locator("xpath=following-sibling::dd[1]");
 }
 
+/**
+ * 填新价并提交改价（#3829）：改价框是受控 MoneyInput，水合前 fill 的值
+ * 会在水合提交时被改回原价，提交变成「价格未变」留在详情页——是 e2e
+ * 没等水合，不是业务竞态。login 已等落点水合；fill 后再确认值还在、
+ * 按钮可用，确认提交前输入没被重置。
+ */
+async function submitNewPrice(page: Page, amount: string): Promise<void> {
+  const newPrice = page.getByLabel("New job price");
+  await newPrice.fill(amount);
+  await expect(newPrice).toHaveValue(amount);
+  const updateButton = page.getByRole("button", { name: "Update price" });
+  await expect(updateButton).toBeEnabled();
+  await updateButton.click();
+}
+
 test("场景：加价补付到账后 Grab 前取消，退款卡三行之和 = 取消退款分录，资金流水「Refund awaiting dispatch」=「Collected」（#3017、#3427）", async ({
   browser,
 }) => {
@@ -192,8 +207,7 @@ test("场景：加价补付到账后 Grab 前取消，退款卡三行之和 = �
     await expect(
       requesterPage.getByRole("heading", { name: "Change price or cancel" }),
     ).toBeVisible();
-    await requesterPage.getByLabel("New job price").fill("150.00");
-    await requesterPage.getByRole("button", { name: "Update price" }).click();
+    await submitNewPrice(requesterPage, "150.00");
     await expect(requesterPage).toHaveURL(
       new RegExp(`/requester/jobs/${job.id}/pay\\?topUp=[^&]+$`),
     );
@@ -431,8 +445,7 @@ test("场景：降价后 Grab 前取消，退款卡三行之和 = 取消退款�
       .filter({ visible: true })
       .locator("..");
     await expect(jobPrice).toHaveCount(1);
-    await requesterPage.getByLabel("New job price").fill("100.00");
-    await requesterPage.getByRole("button", { name: "Update price" }).click();
+    await submitNewPrice(requesterPage, "100.00");
     // #3702 起降价后详情页多一张「降价退款」卡（也有一行 Job price）：
     // 价格明细行的标签在 DOM 里先于它，用 .first() 仍取价格明细那行。
     await expect(

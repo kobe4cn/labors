@@ -14099,6 +14099,215 @@ describe("/requester/jobs/:jobId loader：Favorite / Block 标记（#739）", ()
   });
 });
 
+describe("/requester/jobs/:jobId：企业单的工人标记（#3708）", () => {
+  /** seedOrgJob(true) 之上补 worker-1 Grab 与两个登录 cookie。 */
+  async function grabbedOrgJob() {
+    const { requesterJobDetail, commitLogin, marketplace } = await loadRoutes();
+    const { org, job } = await seedOrgJob(true);
+    await marketplace.grab("worker-1", job.id);
+    // seedOrganization 让 requester-1 当 admin；requester-2 是 member。
+    const adminCookie = await commitLogin(
+      new Request("http://x/"),
+      "requester-1",
+    );
+    const memberCookie = await commitLogin(
+      new Request("http://x/"),
+      "requester-2",
+    );
+    return {
+      requesterJobDetail,
+      repo: workerRouteState.repo!,
+      org,
+      job,
+      adminCookie,
+      memberCookie,
+    };
+  }
+
+  it("成员在企业单 POST 拉黑：标记记到企业名下并记标记人，个人名下没有新行；同一企业另一成员打开该企业单，loader 显示这条企业标记（AC1）", async () => {
+    const { requesterJobDetail, repo, org, job, adminCookie, memberCookie } =
+      await grabbedOrgJob();
+
+    const result = await requesterJobDetail.action(
+      formActionArgs(
+        job.id,
+        { intent: "markWorker", kind: "block" },
+        { Cookie: memberCookie },
+      ),
+    );
+
+    expect((result as Response).status).toBe(302);
+    expect(await repo.listRequesterMarks(org.id)).toEqual([
+      {
+        ownerId: org.id,
+        workerId: "worker-1",
+        kind: "block",
+        createdAt: expect.any(Date),
+        markedBy: "requester-2",
+      },
+    ]);
+    expect(await repo.listRequesterMarks("requester-2")).toEqual([]);
+
+    // 另一成员（admin requester-1）打开同一张单：读的是企业名下的标记。
+    const data = (await requesterJobDetail.loader(
+      getDetailLoaderArgs(job.id, { Cookie: adminCookie }),
+    )) as { workerMark: string | null; canChangeWorkerMark: boolean };
+    expect(data.workerMark).toBe("block");
+    // Org Admin 能改、撤任何一条企业标记 → 下发 true。
+    expect(data.canChangeWorkerMark).toBe(true);
+  });
+
+  it("个人单上的标记仍写到 user.id 名下（marked_by NULL），企业名下没有新行（AC1）", async () => {
+    const { requesterJobDetail, commitLogin, marketplace } = await loadRoutes();
+    const repo = workerRouteState.repo!;
+    const org = await seedOrgUsers(true);
+    const personalJob = await publishMyJob(marketplace);
+    await marketplace.grab("worker-1", personalJob.id);
+    const adminCookie = await commitLogin(
+      new Request("http://x/"),
+      "requester-1",
+    );
+
+    const result = await requesterJobDetail.action(
+      formActionArgs(
+        personalJob.id,
+        { intent: "markWorker", kind: "favorite" },
+        { Cookie: adminCookie },
+      ),
+    );
+
+    expect((result as Response).status).toBe(302);
+    expect(await repo.listRequesterMarks("requester-1")).toEqual([
+      {
+        ownerId: "requester-1",
+        workerId: "worker-1",
+        kind: "favorite",
+        createdAt: expect.any(Date),
+        markedBy: null,
+      },
+    ]);
+    expect(await repo.listRequesterMarks(org.id)).toEqual([]);
+  });
+
+  it("普通成员对别人做的企业标记 POST 改写 / 撤销：403（页面与 .data 请求），标记行不变", async () => {
+    const { requesterJobDetail, repo, org, job, memberCookie } =
+      await grabbedOrgJob();
+    // 基线：admin requester-1 以企业名义标的（含标记人）。
+    await repo.setRequesterMark(org.id, "worker-1", "favorite", "requester-1");
+    const baseline = await repo.listRequesterMarks(org.id);
+
+    for (const fields of [
+      { intent: "markWorker", kind: "block" },
+      { intent: "unmarkWorker" },
+    ] as Record<string, string>[]) {
+      for (const url of [
+        `http://x/requester/jobs/${job.id}`,
+        `http://x/requester/jobs/${job.id}.data`,
+      ]) {
+        const caught = await catchThrown(() =>
+          requesterJobDetail.action(
+            formActionArgs(job.id, fields, { Cookie: memberCookie }, url),
+          ),
+        );
+        expect((caught as { init?: ResponseInit }).init?.status).toBe(403);
+      }
+    }
+    await expect(repo.listRequesterMarks(org.id)).resolves.toEqual(baseline);
+  });
+
+  it("普通成员新建、改写、撤销自己的企业标记：都放行，标记人记本人", async () => {
+    const { requesterJobDetail, repo, org, job, memberCookie } =
+      await grabbedOrgJob();
+    const post = (fields: Record<string, string>) =>
+      requesterJobDetail.action(
+        formActionArgs(job.id, fields, { Cookie: memberCookie }),
+      ) as Promise<Response>;
+
+    expect((await post({ intent: "markWorker", kind: "block" })).status).toBe(
+      302,
+    );
+    await expect(repo.listRequesterMarks(org.id)).resolves.toMatchObject([
+      { ownerId: org.id, markedBy: "requester-2", kind: "block" },
+    ]);
+    // 改写自己的标记（block → favorite）不受限。
+    expect((await post({ intent: "markWorker", kind: "favorite" })).status).toBe(
+      302,
+    );
+    await expect(repo.listRequesterMarks(org.id)).resolves.toMatchObject([
+      { ownerId: org.id, markedBy: "requester-2", kind: "favorite" },
+    ]);
+    // 撤销自己的标记不受限。
+    expect((await post({ intent: "unmarkWorker" })).status).toBe(302);
+    await expect(repo.listRequesterMarks(org.id)).resolves.toEqual([]);
+  });
+
+  it("Org Admin 对成员做的企业标记 POST 改写 / 撤销：放行，覆盖写换成自己的标记人", async () => {
+    const { requesterJobDetail, repo, org, job, adminCookie } =
+      await grabbedOrgJob();
+    await repo.setRequesterMark(org.id, "worker-1", "favorite", "requester-2");
+
+    const overwritten = await requesterJobDetail.action(
+      formActionArgs(
+        job.id,
+        { intent: "markWorker", kind: "block" },
+        { Cookie: adminCookie },
+      ),
+    );
+    expect((overwritten as Response).status).toBe(302);
+    await expect(repo.listRequesterMarks(org.id)).resolves.toEqual([
+      {
+        ownerId: org.id,
+        workerId: "worker-1",
+        kind: "block",
+        createdAt: expect.any(Date),
+        markedBy: "requester-1",
+      },
+    ]);
+
+    const removed = await requesterJobDetail.action(
+      formActionArgs(job.id, { intent: "unmarkWorker" }, { Cookie: adminCookie }),
+    );
+    expect((removed as Response).status).toBe(302);
+    await expect(repo.listRequesterMarks(org.id)).resolves.toEqual([]);
+  });
+
+  it("已被移出企业的成员 POST 改写 / 撤销：路由归属门 404（页面都进不了）、库不变；命令层的 403 由 app/auth/commands.test.ts 覆盖", async () => {
+    const { requesterJobDetail, repo, org, job, memberCookie } =
+      await grabbedOrgJob();
+    await repo.setRequesterMark(org.id, "worker-1", "favorite", "requester-1");
+    const baseline = await repo.listRequesterMarks(org.id);
+    await repo.removeOrganizationMember(org.id, "requester-2");
+
+    for (const fields of [
+      { intent: "markWorker", kind: "block" },
+      { intent: "unmarkWorker" },
+    ] as Record<string, string>[]) {
+      const caught = await catchThrown(() =>
+        requesterJobDetail.action(
+          formActionArgs(job.id, fields, { Cookie: memberCookie }),
+        ),
+      );
+      // 归属门在命令之前：被移出者拿不到 access（404，不暴露该单）。
+      expect((caught as { init?: ResponseInit }).init?.status).toBe(404);
+    }
+    await expect(repo.listRequesterMarks(org.id)).resolves.toEqual(baseline);
+  });
+
+  it("普通成员看别人做的企业标记：loader 下发标记状态与 canChangeWorkerMark false（AC3 的数据口径）", async () => {
+    const { requesterJobDetail, repo, org, job, memberCookie } =
+      await grabbedOrgJob();
+    await repo.setRequesterMark(org.id, "worker-1", "block", "requester-1");
+
+    const data = (await requesterJobDetail.loader(
+      getDetailLoaderArgs(job.id, { Cookie: memberCookie }),
+    )) as { workerMark: string | null; canChangeWorkerMark: boolean };
+    expect(data.workerMark).toBe("block");
+    expect(data.canChangeWorkerMark).toBe(false);
+    // 标记人不出 loader（不下发 markedBy 字段）。
+    expect(JSON.stringify(data)).not.toContain("markedBy");
+  });
+});
+
 describe("/requester/jobs/:jobId loader：Worker 头像（#2522）", () => {
   const DAY_MS = 24 * 60 * 60 * 1000;
   const HOUR_MS = 60 * 60 * 1000;

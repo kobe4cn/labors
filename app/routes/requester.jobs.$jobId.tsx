@@ -1416,8 +1416,8 @@ export async function loader({ request, params }: Route.LoaderArgs) {
   // 再 Grab（Job open、当前是带 noShowAt 的 A1）时没有「对接的 Worker」，
   // 卡片连同头像一起不显示；再次 Grab 后指向 A2。
   // 标记每次请求现查、不缓存（多实例部署）；不下发 workerId 或其他
-  // Worker 信息（例外是下面的头像与会说的语言），owner 是会话用户（个人
-  // 名义，Organization 归 #740）。
+  // Worker 信息（例外是下面的头像与会说的语言）。owner 是工单所属方
+  // （个人单是会话用户，企业单是 orgId，#3708）。
   const canMarkWorker = workerAssignment !== undefined;
   // Worker 头像（#2522，ADR 0021「头像的可见窗口」）：ADR 0013 / #739 /
   // #874 下 Requester 页不暴露 Worker 身份，头像与「会说的语言」是仅有的
@@ -1455,11 +1455,26 @@ export async function loader({ request, params }: Route.LoaderArgs) {
   // 保留），action 比对不一致就 409；条数不暴露 Worker 身份，写法同
   // variationIndex。
   const markWorkerSeq = assignments.filter((a) => a.jobId === job.id).length;
-  const workerMark =
+  // #3708：读工单所属方的标记（个人单 owner 是 user.id，企业单是
+  // orgId）。detail 带 markedBy，供 canChangeWorkerMark 判断；workerMark
+  // 仍只下发 kind，标记人的 userId 不出 loader。
+  const mark =
     workerAssignment === undefined
-      ? null
-      : ((await repo.getRequesterMark(user.id, workerAssignment.workerId)) ??
-        null);
+      ? undefined
+      : await repo.getRequesterMarkDetail(
+          access.onBehalfOf ?? user.id,
+          workerAssignment.workerId,
+        );
+  const workerMark = mark?.kind ?? null;
+  // 能不能改、撤这条标记（#3708，#3662 的口径）：个人单总能；企业单
+  // 要 Org Admin、或还没有标记（成员可新建）、或这条就是自己标的
+  // （markedBy 为 NULL 的旧行算别人做的）。不能改时页面不渲染改写和
+  // 撤销入口；命令层不信任这里的判断，仍会现查成员角色与归属。
+  const canChangeWorkerMark =
+    access.onBehalfOf === undefined ||
+    access.member?.role === "admin" ||
+    mark === undefined ||
+    mark.markedBy === user.id;
   const disputeView =
     assignment === undefined
       ? null
@@ -1715,6 +1730,7 @@ export async function loader({ request, params }: Route.LoaderArgs) {
     canRate,
     canMarkWorker,
     workerMark,
+    canChangeWorkerMark,
     markWorkerSeq,
     // 头像窗口外、没有通过的核验时为 null，卡里不渲染头像（#2522）。
     workerAvatarSrc,
@@ -3116,12 +3132,14 @@ export async function action({ request, params }: Route.ActionArgs) {
     ) {
       return data({ conflict: true, intent }, { status: 409 });
     }
+    // #3708：onBehalfOf 是工单所属方（个人单 undefined → 会话用户，
+    // 企业单是 orgId）；归属与成员角色的权限、标记人都由命令层现查。
     if (intent === "markWorker") {
       const kinds = form.getAll("kind");
       const kind = kinds.length === 1 ? kinds[0] : undefined;
-      await commands.markWorker(assignment.workerId, kind);
+      await commands.markWorker(assignment.workerId, kind, { onBehalfOf });
     } else {
-      await commands.unmarkWorker(assignment.workerId);
+      await commands.unmarkWorker(assignment.workerId, { onBehalfOf });
     }
     return redirect(`/requester/jobs/${params.jobId}`);
   }
@@ -3366,6 +3384,7 @@ export default function RequesterJobDetailPage() {
     canRate,
     canMarkWorker,
     workerMark,
+    canChangeWorkerMark,
     markWorkerSeq,
     workerAvatarSrc,
     workerSpokenLanguages,
@@ -6112,17 +6131,22 @@ export default function RequesterJobDetailPage() {
                     : "requester.jobDetail.workerMark.markedBlock",
                 )}
               </p>
-              <Form method="post">
-                <input type="hidden" name="intent" value="unmarkWorker" />
-                <input
-                  type="hidden"
-                  name="markWorkerSeq"
-                  value={markWorkerSeq}
-                />
-                <Button type="submit" variant="secondary" disabled={busy}>
-                  {t(lang, "requester.jobDetail.workerMark.unmark")}
-                </Button>
-              </Form>
+              {/* #3708：改、撤不了这条企业标记（普通成员看别人的标记）
+                时不渲染撤销入口；页面没有单独的改写按钮，新建入口在
+                workerMark 为 null 的分支，同样受命令层权限保护。 */}
+              {canChangeWorkerMark && (
+                <Form method="post">
+                  <input type="hidden" name="intent" value="unmarkWorker" />
+                  <input
+                    type="hidden"
+                    name="markWorkerSeq"
+                    value={markWorkerSeq}
+                  />
+                  <Button type="submit" variant="secondary" disabled={busy}>
+                    {t(lang, "requester.jobDetail.workerMark.unmark")}
+                  </Button>
+                </Form>
+              )}
             </div>
           )}
         </Card>

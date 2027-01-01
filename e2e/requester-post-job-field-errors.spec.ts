@@ -17,7 +17,7 @@ import { expect, test, type BrowserContext, type Page } from "@playwright/test";
 
 import { fullPageScreenshot } from "./support/screenshot";
 import { switchLang } from "./support/lang";
-import { login } from "./support/login";
+import { loginSoon } from "./support/login";
 
 const MOBILE = { width: 375, height: 812 };
 const SHOTS = "test-results";
@@ -66,12 +66,7 @@ test("发单页：送货字段格式提示；提交被拒后修改字段，红�
   // 一次 e2e 里要填表、提交、改字段，默认 30 秒不够（撞限频重试还要 60 秒）。
   test.setTimeout(180_000);
 
-  try {
-    await login(page, "+64210000001", "/");
-  } catch {
-    await page.waitForTimeout(60_500);
-    await login(page, "+64210000001", "/");
-  }
+  await loginSoon(page, "+64210000001", "/");
   // 本用例断言英文文案；requester-1 的语言可能被别的 spec 切过，走真实的
   // /lang action 切回英文，直接跳到发单页（写法同 main-flow）：先跳回 /
   // 再 goto 会撞上首页的二次跳转（CI 两次 net::ERR_ABORTED）。

@@ -274,11 +274,13 @@ describe("ErrorBoundary：生产模式不泄露错误详情", () => {
 
 // 语言切换条的账号页入口（#1030）：正常渲染走 Layout（App 只是 <Outlet/>，
 // 直接渲染不经过 Layout）+ root loaderData。错误页拿不到 loader 数据时
-// loggedIn 按 false 处理，不出现链接。
+// loggedIn 按 false 处理，不出现链接；invalidRole 省略按 false 处理（正常
+// 已登录出现链接，#3824 角色无效的账号不出现）。
 function renderApp(loaderData: {
   lang: Lang;
   homePath?: string;
   loggedIn: boolean;
+  invalidRole?: boolean;
 }): string {
   const Page = () => (
     <Layout>
@@ -481,6 +483,20 @@ describe("语言切换条：账号页入口（#1030）", () => {
     // 先断言切换条本身渲染了，再断言没有入口——定位不到时 not 断言会空过。
     expect(html).toContain('aria-label="Language"');
     expect(html).not.toContain('href="/account"');
+  });
+
+  it("已登录但角色无效：语言切换条还在，但没有 /account 链接（#3824）", () => {
+    const html = renderApp({
+      lang: "en",
+      homePath: "/",
+      loggedIn: true,
+      invalidRole: true,
+    });
+
+    // 先断言切换条本身渲染了，再断言没有入口（#1101）。
+    expect(html).toContain('aria-label="Language"');
+    expect(html).not.toContain('href="/account"');
+    expect(html).not.toContain(">Account</a>");
   });
 });
 

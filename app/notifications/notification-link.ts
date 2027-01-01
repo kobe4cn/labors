@@ -175,6 +175,12 @@ export function notificationHref(
       // （详情页「重新发布」按钮的同一个地址），文案里的「重新发单」
       // 入口就是它；Worker 收不到，保底回本页。
       return role === "requester" ? `/requester/jobs/new?from=${event.jobId}` : null;
+    case "jobExpiringSoon":
+      // 过期前 24 小时的加价提醒（#3757）只发给 Requester：跳 Job 详情
+      // 页看剩余时间与加价入口——单还没过期，要做的动作是加价不是
+      // 重新发布，不照抄 jobExpiredUnclaimed 的发布页地址；Worker 收
+      // 不到，保底回本页。
+      return role === "requester" ? `/requester/jobs/${event.jobId}` : null;
     case "jobRefundedOffline":
       // Guarantee 线下转账已退款（#3195）只发给 Requester：跳到 Job
       // 详情页看退款金额与状态；Worker 收不到，保底回本页。
@@ -271,6 +277,9 @@ export function notificationTextKey(event: NotificationEvent): MessageKey {
     case "jobExpiredUnclaimed":
       // 无人抢单过期（#3313）。
       return "notifications.event.jobExpiredUnclaimed";
+    case "jobExpiringSoon":
+      // 过期前 24 小时的加价提醒（#3757）。
+      return "notifications.event.jobExpiringSoon";
     case "jobRefundedOffline":
       // Guarantee 线下转账已退款（#3195）。
       return "notifications.event.jobRefundedOffline";

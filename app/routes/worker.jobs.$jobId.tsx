@@ -31,6 +31,9 @@ import type { Route } from "./+types/worker.jobs.$jobId";
 import { commandsFor } from "../auth/commands";
 import { requireRole } from "../auth/session.server";
 import { getServerRepository } from "../db/repository.server";
+// 「数据库繁忙」分类（#3751）：锁等待 / 取连接超时的落败方拿 503 重试
+// 提示，不再冒 500。
+import { isDbBusyError } from "../db/postgres-repository";
 import { rejectCrossSitePost } from "../http.server";
 import {
   isGrabRejectedError,
@@ -549,12 +552,29 @@ export async function action({ request, params }: Route.ActionArgs) {
     // 按最新状态分流（#1415）——grabbed 是被别人抢走，409 + taken；
     // cancelled / expired 是这张单没法再抢，409 + unavailable；其余
     //（Job 仍 open，或读不到）原样抛出。不按消息字符串匹配。
-    const latest = await commands.getJob(params.jobId);
+    // 高并发下 grab 还会以「数据库繁忙」失败（#3751）：锁等待超时、
+    // 池取连接超时（含 catch 里重读时再次撞上）。仍先重读再分类——
+    // 「已被抢」不能误判成 busy，重读是 grabbed 照旧给 409 taken；
+    // 原错误是忙、或重读本身抛忙时返回 503 + busy，不在服务端自动
+    // 重试：重试要再占一条池连接，只会放大拥塞。其余照旧抛出。
+    const busy = isDbBusyError(error);
+    let latest: Awaited<ReturnType<typeof commands.getJob>>;
+    try {
+      latest = await commands.getJob(params.jobId);
+    } catch (rereadError) {
+      if (busy || isDbBusyError(rereadError)) {
+        return data({ busy: true }, { status: 503 });
+      }
+      throw rereadError;
+    }
     if (latest?.status === "grabbed") {
       return data({ taken: true }, { status: 409 });
     }
     if (latest?.status === "cancelled" || latest?.status === "expired") {
       return data({ unavailable: true }, { status: 409 });
+    }
+    if (busy) {
+      return data({ busy: true }, { status: 503 });
     }
     throw error;
   }
@@ -586,6 +606,8 @@ export default function WorkerJobDetailPage() {
   //（文案不同）；grabRejected（#483）＝页面打开后才出现的拒绝
   //（priceChanged / 竞争），按钮保持可用、上方显示原因提示。
   // credentialMissing 再多带 missing（缺少项的类型 id，#501）。
+  // 另有 503 busy（#3751）：数据库繁忙的落败提示，Job 多半仍 open，
+  // 按钮保持可点、上方显示重试提示。
   // 必须放在所有 kind 分支的提前 return 之前：抢单输了的 409 加
   // shouldRevalidate 会把 loader 从 detail 重读成 taken，同一次挂载里
   // 分支切换时 hooks 数量不能变（React「Rendered fewer hooks」）。
@@ -696,6 +718,9 @@ export default function WorkerJobDetailPage() {
     actionData !== undefined && "grabRejected" in actionData
       ? actionData.grabRejected
       : undefined;
+  // 数据库繁忙的重试提示（#3751）：503 busy 只出现在 actionData——
+  // Job 多半仍 open，loader 不重读，按钮保持可点。
+  const busy = actionData !== undefined && "busy" in actionData;
   // 缺少项的类型 id：action 的 409 带了 missing（#501）就用它，否则用
   // loader 事先评估的 missing（#746）——两个来源只在各自分支渲染，
   // 名称映射共用同一份。
@@ -959,6 +984,7 @@ export default function WorkerJobDetailPage() {
           priceCents={priceCents}
           grabBlocker={grabBlocker}
           grabRejected={grabRejected}
+          busy={busy}
           missingCredentials={missingCredentials}
           visaExpiresOn={visaExpiresOn}
           suspension={suspension}
@@ -997,6 +1023,7 @@ function BottomAction({
   priceCents,
   grabBlocker,
   grabRejected,
+  busy,
   missingCredentials,
   visaExpiresOn,
   suspension,
@@ -1018,6 +1045,8 @@ function BottomAction({
    * 这里拦（由 opensAt 分支的「X 分钟后开放」表达）。 */
   grabBlocker: GrabRejectedCode | null;
   grabRejected: GrabRejectedCode | undefined;
+  /** 数据库繁忙的重试提示（#3751）：503 busy——按钮保持可点。 */
+  busy: boolean;
   missingCredentials: { id: string; name: string }[] | undefined;
   /** 签证到期日（#2757）：primary 是 visaExpiresBeforeJob 时非 null，
    * 显示进原因文案；action 的 409 不带它，竞态时回退用 loader 的值。 */
@@ -1168,6 +1197,14 @@ function BottomAction({
           suspension={suspension}
           identityStatus={identityStatus}
         />
+      )}
+      {/* 数据库繁忙的重试提示（#3751）：锁等待 / 池取连接超时的落败方
+          拿 503 busy——不是「已被抢走」，Job 多半仍 open，按钮保持
+          可点，只提示稍后再试（Alert 自带 role="alert"）。 */}
+      {busy && (
+        <Alert tone="warning">
+          <p>{t(lang, "worker.jobDetail.busy")}</p>
+        </Alert>
       )}
       {/* 时间重叠的提前说明（#3118）：loader 算 grabBlocker 与查时间窗
           之间可能刚好抢进一张重叠单（竞态），走到这里仍有重叠时同样

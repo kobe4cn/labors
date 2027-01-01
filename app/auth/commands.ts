@@ -18,8 +18,9 @@
 //   confirmWarrantyRepair（可选以 Organization 名义）/
 //   markWorker / unmarkWorker / listWorkerMarks（#874，把 Worker 加入
 //   Favorite / Block 或取消标记、查 owner 名下的标记；#740 起可选以
-//   Organization 名义——凡是能以该组织名义发布 Job 的 Member 都能管理
-//   其标记，决定 A；目标不是 Worker 账号 404、kind 非法 400）；
+//   Organization 名义——#3662 收紧：Org Admin 可改、撤全部企业标记，
+//   普通 Member 只能改、撤自己做的，企业名义记标记人（#3708）；目标
+//   不是 Worker 账号 404、kind 非法 400、越权改撤 403）；
 //   registerOrganization / addOrganizationMember /
 //   removeOrganizationMember / listOrganizationJobs（Organization 名下的
 //   Job，按页取）；worker → grab / checkIn / submitCompletionEvidence /
@@ -913,11 +914,13 @@ export interface Commands {
   ): Promise<{ rows: RequesterJobRow[]; total: number }>;
   /**
    * Requester 把 Worker 标为 Favorite 或 Block（#874；#740 起可选以
-   * Organization 名义——凡是能以该组织名义发布 Job 的 Member 都能管理
-   * 组织的标记，成员关系实时查库）：owner 是会话用户（个人名义）或
-   * onBehalfOf 的 orgId，同一 (owner, worker) 后写覆盖（含 kind 改变）。
-   * kind 非法 400；目标不是 Worker 账号（不存在、形状不对、角色不符）
-   * 404；一律不写库。
+   * Organization 名义；#3662 收紧改、撤权限——Org Admin 可改、撤全部
+   * 企业标记，普通 Member 只能改、撤自己做的，marked_by 为 NULL 的
+   * 旧行按别人做的处理，成员关系每次实时查库）：owner 是会话用户
+   * （个人名义）或 onBehalfOf 的 orgId，同一 (owner, worker) 后写覆盖
+   * （含 kind 改变）；企业名义记下操作者（#3708）。kind 非法 400；
+   * 目标不是 Worker 账号（不存在、形状不对、角色不符）404；越权改、
+   * 撤别人的企业标记 403；一律不写库。
    */
   markWorker(
     workerId: string,
@@ -926,8 +929,8 @@ export interface Commands {
   ): Promise<void>;
   /**
    * Requester 取消对 Worker 的标记（#874；#740 起可选以 Organization
-   * 名义，权限同 markWorker）：没有标记时是 no-op；owner 与目标校验同
-   * markWorker（404 不写库）。
+   * 名义，改、撤权限同 markWorker）：没有标记时是 no-op；owner 与
+   * 目标校验同 markWorker（404 不写库，越权 403）。
    */
   unmarkWorker(workerId: string, opts?: OnBehalfOfOpts): Promise<void>;
   /**
@@ -1521,6 +1524,35 @@ export function commandsFor(
     );
     if (member === undefined) throw data(null, { status: 403 });
     return member;
+  }
+
+  /**
+   * 企业标记的改、撤权限（#3708，#3662 收紧 #740 决定 A）：个人名义
+   * 放行；以 Organization 名义时成员关系与角色实时查库（被移出即
+   * 403），Org Admin 可改、撤任何一条，普通 Member 只能动自己做的——
+   * 已有标记的 markedBy 不是本人（含 marked_by 为 NULL 的旧行）就
+   * 403、不写库，没有标记时成员可以新建。检查放在进 core（目标
+   * Worker 校验，404）之前，403 一律发生在写库之前。
+   */
+  async function denyIfNotOrgMarkOwner(
+    opts: OnBehalfOfOpts | undefined,
+    ownerId: string,
+    workerId: string,
+  ): Promise<void> {
+    if (opts?.onBehalfOf === undefined) {
+      return;
+    }
+    const member = await liveMemberOf(opts.onBehalfOf);
+    if (member.role === "admin") {
+      return;
+    }
+    const existing = await marketplace.requesterMarkDetailFor(
+      ownerId,
+      workerId,
+    );
+    if (existing !== undefined && existing.markedBy !== user.id) {
+      throw data(null, { status: 403 });
+    }
   }
 
   /**
@@ -3194,19 +3226,26 @@ export function commandsFor(
         page ?? ORGANIZATION_JOBS_DEFAULT_PAGE,
       );
     },
-    // #874 / #740：顺序——先角色、再 kind 白名单、再成员关系
-    // （requesterIdFor 实时查库，403 在进 core 之前，保证不写库），
+    // #874 / #740 / #3708：顺序——先角色、再 kind 白名单、再成员关系
+    // （requesterIdFor 实时查库，403 在进 core 之前，保证不写库）、
+    // 企业标记的改撤权限（denyIfNotOrgMarkOwner，同样在写库之前），
     // core 里核对目标是 Worker 账号。owner 是会话用户（个人名义）或
-    // onBehalfOf 解析出的 orgId（组织的标记对全体 Member 共享一份，
-    // #740 决定 A；个人与组织的标记分开存，不合并）。
+    // onBehalfOf 解析出的 orgId（个人与组织的标记分开存，不合并）；
+    // 企业名义的标记记下操作者（markedBy，#3708），个人名义不记。
     async markWorker(workerId, kind, opts) {
       denyIfNot("requester");
       if (!isRequesterMarkKind(kind)) {
         throw data(null, { status: 400 });
       }
       const ownerId = await requesterIdFor(opts);
+      await denyIfNotOrgMarkOwner(opts, ownerId, workerId);
       try {
-        await marketplace.markWorker(ownerId, workerId, kind);
+        await marketplace.markWorker(
+          ownerId,
+          workerId,
+          kind,
+          opts?.onBehalfOf === undefined ? undefined : user.id,
+        );
       } catch (error) {
         throw requesterMarkErrorResponse(error);
       }
@@ -3214,6 +3253,7 @@ export function commandsFor(
     async unmarkWorker(workerId, opts) {
       denyIfNot("requester");
       const ownerId = await requesterIdFor(opts);
+      await denyIfNotOrgMarkOwner(opts, ownerId, workerId);
       try {
         await marketplace.unmarkWorker(ownerId, workerId);
       } catch (error) {

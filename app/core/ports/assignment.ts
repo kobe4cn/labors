@@ -349,6 +349,18 @@ export function assertOperatorJobsPageQuery(opts: {
   }
 }
 
+/**
+ * listLatestJobsForWorkers 的一项（#2259）：Worker 给 owner 做过的最近
+ * 一张 Job。requesterId 只给服务端选标记 owner 用，不下发给页面。
+ */
+export interface LatestJobForWorker {
+  jobId: string;
+  title: string;
+  grabbedAt: Date;
+  /** Job 的所属方（个人 Job 是 owner 本人，Organization Job 是 orgId，#3708）。 */
+  requesterId: string;
+}
+
 /** Assignment 的持久化，含原子 Grab 与条件推进（#466 从 Repository 拆出）。 */
 export interface AssignmentRepository {
   /**
@@ -631,12 +643,15 @@ export interface AssignmentRepository {
    * 名下的 Job 随之不算）；为空或不含某个 Organization 时该
    * Organization 的 Job 一律不算。没有 Job 的 Worker 不进结果（Map 里
    * 没有这个键）。一条查询、查库次数不随数据量增长（#1101）。
+   * 每项带 requesterId（这张 Job 的所属方：个人 Job 是 ownerId，
+   * Organization Job 是 orgId），名单页据此选读写个人还是企业的标记
+   * （#3708 起企业单上的标记记在企业名下）。
    */
   listLatestJobsForWorkers(
     ownerId: string,
     workerIds: readonly string[],
     orgIds?: readonly string[],
-  ): Promise<Map<string, { jobId: string; title: string; grabbedAt: Date }>>;
+  ): Promise<Map<string, LatestJobForWorker>>;
   /**
    * 清掉这批 Assignment 的两组定位（#462 定位保存期限）：Check-in 的
    * checkInLocation 与 Completion Evidence 的 evidence.location（存储里

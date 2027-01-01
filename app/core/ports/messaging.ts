@@ -35,6 +35,10 @@ export type NotificationEvent =
   // 规则在本票接上；网关退款到账时另发 jobRefunded（说「退款已到账」，
   // 与本条内容不重复）。
   | { kind: "jobExpiredUnclaimed"; jobId: string }
+  // 过期前 24 小时的加价提醒（#3757，#3686 拆 5，JOB-050）：发给
+  // Requester，只带 jobId，价格、地址不进事件（#27 的红线，详情在
+  // Job 详情页看）。发出事件的提醒规则在本票接上。
+  | { kind: "jobExpiringSoon"; jobId: string }
   // Guarantee 线下转账已退款（#3195，#3056 拆 2/6 之二）：发给
   // Requester，只带 jobId，退款金额与银行流水号不进事件（#27 的红线，
   // 金额与状态在 Job 详情页看）。发出事件的登记命令由 #3196 接上，
@@ -328,6 +332,14 @@ export function pickNotificationEvent(
       // 新 kind（#3313）：与 jobRefunded 同形（只带 jobId），走
       // requireString 做写入侧校验；金额等多余字段丢弃、不落库（#27
       // 的红线）。
+      return {
+        kind: event.kind,
+        jobId: requireString(event.kind, "jobId", event.jobId),
+      };
+    case "jobExpiringSoon":
+      // 新 kind（#3757）：与 jobRefunded 同形（只带 jobId），走
+      // requireString 做写入侧校验；价格、地址等多余字段丢弃、不落库
+      // （#27 的红线）。
       return {
         kind: event.kind,
         jobId: requireString(event.kind, "jobId", event.jobId),

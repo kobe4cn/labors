@@ -627,6 +627,20 @@ export function notifierContract(
         },
         expected: { kind: "jobExpiredUnclaimed", jobId: "job-eu1" },
       },
+      // 过期前 24 小时加价提醒（#3757）：只带 jobId，与 jobRefunded 同
+      // 形；价格、地址、手机号等多余字段不进通知（#27 的红线，详情在
+      // Job 详情页看）。发出事件的提醒规则由 #3757 接上。
+      {
+        kind: "jobExpiringSoon",
+        event: {
+          kind: "jobExpiringSoon",
+          jobId: "job-es1",
+          price: 10_000,
+          street: "12 Penrose Road",
+          phone: "0210000002",
+        },
+        expected: { kind: "jobExpiringSoon", jobId: "job-es1" },
+      },
       // 发单方取消已被抢的单（#3026，R5-05）：带 jobId / assignmentId /
       // callOutPaid，金额等多余字段不进通知（#27 的红线，金额与状态在
       // Assignment 详情页看，#3027）。
@@ -1010,6 +1024,18 @@ export function notifierContract(
         kind: "jobExpiredUnclaimed",
         label: "jobId 是数字",
         event: { kind: "jobExpiredUnclaimed", jobId: 42 },
+      },
+      // 过期前 24 小时加价提醒（#3757）：缺 jobId、jobId 不是字符串都
+      // 被拒、不落库（读回侧对应坏行跳过）。
+      {
+        kind: "jobExpiringSoon",
+        label: "缺 jobId",
+        event: { kind: "jobExpiringSoon" },
+      },
+      {
+        kind: "jobExpiringSoon",
+        label: "jobId 是数字",
+        event: { kind: "jobExpiringSoon", jobId: 42 },
       },
       // Guarantee 线下转账已退款（#3195）：缺 jobId、jobId 不是字符串
       // 都被拒、不落库（读回侧对应坏行跳过）。
