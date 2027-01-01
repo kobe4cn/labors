@@ -35,6 +35,15 @@ export default {
   "organizations.members.empty": "No members in this Organization yet",
   "organizations.members.remove": "Remove",
   "organizations.members.removing": "Removing…",
+  // ORG-011：移除成员先过确认框。body 带 {name}（点开后填被移除成员的
+  // 显示名）；consequence 不带占位，SSR 才能输出完整外壳。确认按钮与
+  // 行内「Remove」不同名，避免点错连发。
+  "organizations.members.confirmRemove.title": "Remove member?",
+  "organizations.members.confirmRemove.body":
+    "Remove {name} from this Organization?",
+  "organizations.members.confirmRemove.consequence":
+    "After removal, they will no longer be able to publish Jobs or view Organization Jobs on behalf of this Organization.",
+  "organizations.members.confirmRemove.confirm": "Remove member",
   "organizations.members.add.heading": "Add a member",
   "organizations.members.field.phone": "Phone number",
   "organizations.members.field.phoneHelp":

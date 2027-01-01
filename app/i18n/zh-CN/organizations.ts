@@ -36,6 +36,11 @@ const zhCN: Record<keyof typeof enOrganizations, string> = {
   "organizations.members.empty": "这个企业还没有成员",
   "organizations.members.remove": "移除",
   "organizations.members.removing": "移除中…",
+  "organizations.members.confirmRemove.title": "移除成员？",
+  "organizations.members.confirmRemove.body": "将{name}从这个企业移除？",
+  "organizations.members.confirmRemove.consequence":
+    "移除后，对方将不能再以这个企业的名义发单、查看企业工单。",
+  "organizations.members.confirmRemove.confirm": "移除成员",
   "organizations.members.add.heading": "添加成员",
   "organizations.members.field.phone": "手机号",
   "organizations.members.field.phoneHelp":

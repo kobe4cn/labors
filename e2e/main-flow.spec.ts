@@ -17,6 +17,7 @@ import {
   expect,
   test,
   type APIResponse,
+  type Browser,
   type Locator,
   type Page,
   type Request,
@@ -3933,6 +3934,50 @@ test.describe.serial("主链路", () => {
     }
   });
 
+  // iPhone 15（393×852@3，#3807 验收标准 2）：沿用管理员登录态新开
+  // context，打开成员页、等水合、点成员 A（有显示名）的「Remove」，确认框
+  // 弹出后截图（不点确认，不产生移除；写法同 organization-walkthrough 的
+  // reviewShotIphone15）。手机宽度下成员行是卡片（md:hidden 列表），按
+  // data-member-row 定位所在卡片。
+  const IPHONE_15 = { width: 393, height: 852 };
+  async function removeConfirmShotIphone15(
+    browser: Browser,
+    page: Page,
+    membersPath: string,
+    memberUserId: string,
+    memberName: string,
+  ) {
+    const context = await browser.newContext({
+      baseURL: process.env.E2E_BASE_URL,
+      viewport: IPHONE_15,
+      deviceScaleFactor: 3,
+      storageState: await page.context().storageState(),
+    });
+    try {
+      const shotPage = await context.newPage();
+      await shotPage.goto(membersPath);
+      await waitForHydration(shotPage);
+      await shotPage
+        .locator(`li:has([data-member-row="${memberUserId}"])`)
+        .getByRole("button", { name: "Remove" })
+        .click();
+      const shotDialog = shotPage.getByRole("dialog");
+      await expect(shotDialog).toBeVisible();
+      // 截图前确认是本成员的确认框：显示名原样在正文里（#3461 同款做法，
+      // 值不对拍出来就是错的图）。
+      await expect(shotDialog).toContainText(memberName);
+      const png = await shotPage.screenshot({
+        path: "test-results/remove-member-confirm-iphone15.png",
+      });
+      expect([png.readUInt32BE(16), png.readUInt32BE(20)]).toEqual([
+        IPHONE_15.width * 3,
+        IPHONE_15.height * 3,
+      ]);
+    } finally {
+      await context.close();
+    }
+  }
+
   // #2180（票面 Watch out）：成员页移除成员。用本场自建的 Organization
   //（requester-1 唯一管理员 + 两个 Member，不动种子组织）：先让 Member B
   // 登录确认「我的 Organization」里有这家组织（后面的「不再有」才不是空
@@ -3941,7 +3986,8 @@ test.describe.serial("主链路", () => {
   // last admin of this Organization」（409），行数不变；用仓库把 Member A
   // 提成管理员（命令层没有改角色的命令）后再移除自己 → 移除成功，跳回
   // 「我的 Organization」列表、这家组织不在列表里（#2311 代理验收），
-  // 仓库里只剩 A。
+  // 仓库里只剩 A。ORG-011 起每一步移除都先过确认框：先取消（不发请求、
+  // 名单不变）再确认；截图（iPhone 15）也在这步里。
   test("Organization 成员页：移除 Member 后行消失，最后一个管理员移除自己被拒（#2180）", async ({
     browser,
   }) => {
@@ -3970,6 +4016,13 @@ test.describe.serial("主链路", () => {
       baseURL: process.env.E2E_BASE_URL,
     });
     const memberBPage = await context.newPage();
+    // 管理员会话自给自足（ORG-011）：不再复用前面串行用例登录过的
+    // requesterPage——发码是测试进程直调 OTP 服务（60 秒限频按号码，
+    // requester-1 上一次发码在更早的用例里），这样本用例单独跑也成立。
+    const adminContext = await browser.newContext({
+      baseURL: process.env.E2E_BASE_URL,
+    });
+    const page = await adminContext.newPage();
     try {
       await login(memberBPage, "+64210012180", "/requester/organizations");
       await expect(
@@ -3978,13 +4031,46 @@ test.describe.serial("主链路", () => {
           .filter({ hasText: "E2E Org Remove Ltd" }),
       ).toHaveCount(1);
 
-      const page = requesterPage!;
+      await login(page, REQUESTER_PHONE, membersPath);
       await page.goto(membersPath);
+      // ORG-011：移除先出确认框，纯 onClick 在水合前点了会丢（#3507），
+      // 先等水合再交互。
+      await waitForHydration(page);
       const rows = page.locator("tbody tr");
       await expect(rows).toHaveCount(3);
 
+      // 记录发给成员页的 POST：确认框点取消后不该有任何移除请求。
+      const removePosts: string[] = [];
+      page.on("request", (request) => {
+        if (request.method() === "POST" && request.url().includes(membersPath)) {
+          removePosts.push(request.url());
+        }
+      });
+
       const memberBRow = rows.filter({ hasText: "+64210012180" });
+      // 先取消（B 没有显示名，正文回落「No name set」）：点取消后确认框
+      // 关闭、成员行数不变、没有发出 POST（ORG-011）。
       await memberBRow.getByRole("button", { name: "Remove" }).click();
+      const confirmDialog = page.getByRole("dialog");
+      await expect(confirmDialog).toBeVisible();
+      await expect(confirmDialog).toContainText("No name set");
+      await expect(confirmDialog).toContainText(
+        "Remove No name set from this Organization?",
+      );
+      await confirmDialog
+        .getByRole("button", { name: "Cancel", exact: true })
+        .click();
+      await expect(confirmDialog).not.toBeVisible();
+      await expect(rows).toHaveCount(3);
+      await expect(rows.filter({ hasText: "+64210012180" })).toHaveCount(1);
+      expect(removePosts).toEqual([]);
+
+      // 再点 Remove、在确认框里确认：才真的移除，行消失 +「Member removed」。
+      await memberBRow.getByRole("button", { name: "Remove" }).click();
+      await expect(confirmDialog).toBeVisible();
+      await confirmDialog
+        .getByRole("button", { name: "Remove member", exact: true })
+        .click();
       await expect(
         page.getByText("Member removed", { exact: true }),
       ).toBeVisible();
@@ -3997,8 +4083,22 @@ test.describe.serial("主链路", () => {
           .filter({ hasText: "E2E Org Remove Ltd" }),
       ).toHaveCount(0);
 
+      // iPhone 15 截图放在自移除之前：那时管理员还在组织里、成员 A 还有
+      // 显示名可进确认框（自移除后管理员再打开本页是 403）。
+      await removeConfirmShotIphone15(
+        browser,
+        page,
+        membersPath,
+        memberA.id,
+        "E2E Remove Member",
+      );
+
       const adminRow = rows.filter({ hasText: "+64210000001" });
       await adminRow.getByRole("button", { name: "Remove" }).click();
+      await expect(confirmDialog).toBeVisible();
+      await confirmDialog
+        .getByRole("button", { name: "Remove member", exact: true })
+        .click();
       await expect(
         page.getByText("Can't remove the last admin of this Organization", {
           exact: true,
@@ -4014,6 +4114,10 @@ test.describe.serial("主链路", () => {
         role: "admin",
       });
       await adminRow.getByRole("button", { name: "Remove" }).click();
+      await expect(confirmDialog).toBeVisible();
+      await confirmDialog
+        .getByRole("button", { name: "Remove member", exact: true })
+        .click();
       // 移除自己后回到「我的 Organization」列表，不落 403 错误页（#2311
       // 代理验收）。
       await expect(page).toHaveURL(/\/requester\/organizations$/);
@@ -4033,6 +4137,7 @@ test.describe.serial("主链路", () => {
       ).toHaveCount(0);
     } finally {
       await context.close();
+      await adminContext.close();
     }
   });
 

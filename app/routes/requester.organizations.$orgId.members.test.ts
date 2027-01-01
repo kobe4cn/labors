@@ -474,7 +474,7 @@ describe("/requester/organizations/:orgId/members：名单内容", () => {
 });
 
 describe("/requester/organizations/:orgId/members：移除按钮与提示（#2180）", () => {
-  it("每行一个「Remove」按钮，表单带 intent=remove 与本行 userId，表头多一列", async () => {
+  it("每行一个「Remove」触发按钮：type=button、行内没有直接提交的 remove 表单，表头多一列（ORG-011）", async () => {
     const { loader, commitLogin, Page } = await loadRoute();
     const org = await seedOrgActors();
     const cookie = await commitLogin(new Request("http://x/"), "requester-1");
@@ -482,20 +482,84 @@ describe("/requester/organizations/:orgId/members：移除按钮与提示（#218
 
     const html = renderPage(org.id, hydration);
 
-    // #3305 双布局后卡片里还有一份移除表单，数数限定在表格段落。
+    // #3305 双布局后卡片里还有一份移除按钮，数数限定在表格段落。
     expect(tablePart(html)).toContain(">Actions</th>");
-    // 两行各一个移除表单：隐藏字段原样带本行 userId（管理员行也有，
-    // 最后一个管理员的 409 走它）。Member 行另有上限表单（#2181），
-    // 所以按行切开再数。
-    expect(tablePart(html).split('name="intent" value="remove"').length - 1).toBe(2);
-    for (const userId of ["requester-1", "requester-member"]) {
-      const removeForm = rowHtml(html, userId).split(
-        'name="intent" value="remove"',
-      )[1]!;
-      expect(removeForm).toContain(`name="userId" value="${userId}"`);
-    }
     expect(tablePart(html).split(">Remove</button>").length - 1).toBe(2);
+    // ORG-011：移除先过确认框，行内按钮只是触发器——显式 type="button"，
+    // 不再有直接提交的 remove 表单（隐藏字段 intent=remove 随表单一起
+    // 消失；Member 行的上限表单 intent 是 setLimit / revokeLimit，#2181，
+    // 不受影响）。管理员行也有按钮：最后一个管理员的 409 提示走它。
+    for (const userId of ["requester-1", "requester-member"]) {
+      const row = rowHtml(html, userId);
+      const trigger = /<button[^>]*type="button"[^>]*>Remove<\/button>/.exec(
+        row,
+      );
+      expect(
+        trigger,
+        `${userId} 行内是 type="button" 的 Remove 触发按钮`,
+      ).not.toBeNull();
+      expect(row).not.toContain('value="remove"');
+    }
+    // 管理员行没有上限表单（#2181 只对 Member 行）：移除不再包表单后，
+    // 整行没有 <form>。
+    expect(rowHtml(html, "requester-1")).not.toContain("<form");
     expect(Page).toBeDefined();
+  });
+
+  it("确认框外壳始终输出：不带 open 的 <dialog>，含标题、后果文案与取消 / 确认按钮，en 与 zh-CN（ORG-011）", async () => {
+    // 动态引入：本文件顶部有 vi.mock 工厂，lang.server 的静态 import
+    // 会被提升到 mock 初始化前（写法同上面 I18N-007 那条）。
+    const { serializeLangCookie } = await import("../i18n/lang.server");
+    const { loader, commitLogin } = await loadRoute();
+    const org = await seedOrgActors();
+    const cookie = await commitLogin(new Request("http://x/"), "requester-1");
+
+    const enHtml = renderPage(
+      org.id,
+      await loader(loaderArgs(org.id, { Cookie: cookie })),
+    );
+    const zhHtml = renderPage(
+      org.id,
+      await loader(
+        loaderArgs(org.id, {
+          Cookie: `${cookie}; ${await serializeLangCookie("zh-CN")}`,
+        }),
+      ),
+    );
+
+    // 两次渲染确实用了不同界面语言（#1101：先证明对比双方成立）。
+    expect(enHtml).toContain("Remove member?");
+    expect(zhHtml).toContain("移除成员？");
+
+    for (const { html, consequence, cancel, confirm } of [
+      {
+        html: enHtml,
+        consequence:
+          "After removal, they will no longer be able to publish Jobs or view Organization Jobs on behalf of this Organization.",
+        cancel: ">Cancel</button>",
+        confirm: ">Remove member</button>",
+      },
+      {
+        html: zhHtml,
+        consequence: "移除后，对方将不能再以这个企业的名义发单、查看企业工单。",
+        cancel: ">取消</button>",
+        confirm: ">移除成员</button>",
+      },
+    ]) {
+      // SSR / 关闭态输出不带 open（带 open 会变成非模态并水合不一致）：
+      // 外壳整段都在 HTML 里，点击后由 showModal() 变模态。
+      expect(html).toContain("<dialog");
+      expect(html).not.toContain("<dialog open");
+      // 后果文案不带占位，SSR（pendingRemove 为 null）就能完整输出；
+      // 带 {name} 的那句只在点开确认框后填名字，不在这里断言。
+      expect(html).toContain(consequence);
+      // 取消在确认前是 ConfirmDialog 的固定顺序，这里只按文案断言两者在。
+      expect(html).toContain(cancel);
+      expect(html).toContain(confirm);
+    }
+    // 确认按钮与行内触发按钮不同名（en）：行内是「Remove」，整页恰好
+    // 4 个（表格 2 + 卡片 2），确认框的「Remove member」不混进计数。
+    expect(enHtml.split(">Remove</button>").length - 1).toBe(4);
   });
 
   it("409 lastAdmin：页面显示「不能移除最后一个管理员」", async () => {
