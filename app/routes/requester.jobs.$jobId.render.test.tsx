@@ -656,6 +656,26 @@ function cardContents(html: string): string[] {
   return parts.slice(1);
 }
 
+/** 页面里第一个以 openTag 开头的 <div>（含子元素）的完整 HTML：按 <div>
+ *  的开闭配对找结尾。cardContents 的每段会一直延伸到下一张卡，把卡片
+ *  后面的外壳内容（如底部导航的链接）也算进来，所以「这个区块里没有
+ *  按钮 / 链接」这类否定断言要用它限定范围（#1101）。找不到、或开闭
+ *  配不上时 undefined。 */
+function elementHtml(html: string, openTag: string): string | undefined {
+  const start = html.indexOf(openTag);
+  if (start === -1) {
+    return undefined;
+  }
+  let depth = 0;
+  for (const match of html.slice(start).matchAll(/<div\b[^>]*>|<\/div>/g)) {
+    depth += match[0] === "</div>" ? -1 : 1;
+    if (depth === 0) {
+      return html.slice(start, start + (match.index ?? 0) + match[0].length);
+    }
+  }
+  return undefined;
+}
+
 /** 地址卡（#1890 拆 1/2）里的行：标签（<p> 开头的字典文案）与紧随
  *  <span> 里的地址值成对返回。按行断言标签与值，不做全页子串匹配
  * （#1101）；只对筛出来的地址卡段用，整页上会误配别的卡的行。 */
@@ -5287,10 +5307,13 @@ describe("/requester/jobs/:jobId 渲染：Variation（#602，en）", () => {
     expect(paragraphs).toContain(
       "This Variation expired because it wasn't paid for in time.",
     );
-    // 没有批准 / 拒绝表单，也没有补付付款入口（未付款已过期，不能再付）。
+    // 无操作按钮：#variation 区块里没有任何表单、按钮、链接（锚点上面
+    // 已断言恰好一处）；整页也没有批准 / 拒绝表单。
+    const block = elementHtml(html, '<div id="variation">');
+    expect(block).toBeDefined();
+    expect(block).not.toMatch(/<(?:form|button|a|input|select|textarea)\b/);
     expect(html).not.toContain('name="intent" value="approveVariation"');
     expect(html).not.toContain('name="intent" value="rejectVariation"');
-    expect(html).not.toContain("/pay?topUp=");
     // 卡片里不是「已拒绝」口径。
     expect(cards[0]).not.toContain("Rejected");
   });
@@ -5315,6 +5338,9 @@ describe("/requester/jobs/:jobId 渲染：Variation（#602，en）", () => {
       ),
     ).toHaveLength(1);
     expect(html.match(/id="variation"/g)).toHaveLength(1);
+    // 那一处锚点落在已过期卡片上，不是已批准金额那一节。
+    const block = elementHtml(html, '<div id="variation">') ?? "";
+    expect(textsOf(block, "p")).toContain("Expired (unpaid)");
   });
 
   it("批准 / 拒绝的 409（conflict + intent）：显示 variation.conflict 文案而不是改价的", () => {
@@ -5615,10 +5641,13 @@ describe("/requester/jobs/:jobId 渲染：Variation（#602，zh-CN）", () => {
     expect(textsOf(cards[0], "p")).toContain(
       "因未在期限内付款，该 Variation 已过期",
     );
-    // 没有批准 / 拒绝表单，也没有补付付款入口（未付款已过期，不能再付）。
-    expect(html).not.toContain(">批准</button>");
-    expect(html).not.toContain(">拒绝</button>");
-    expect(html).not.toContain("/pay?topUp=");
+    // 无操作按钮：#variation 区块里没有任何表单、按钮、链接（锚点上面
+    // 已断言恰好一处）；整页也没有批准 / 拒绝表单。
+    const block = elementHtml(html, '<div id="variation">');
+    expect(block).toBeDefined();
+    expect(block).not.toMatch(/<(?:form|button|a|input|select|textarea)\b/);
+    expect(html).not.toContain('name="intent" value="approveVariation"');
+    expect(html).not.toContain('name="intent" value="rejectVariation"');
     // 卡片里不是「已拒绝」口径。
     expect(cards[0]).not.toContain("已拒绝");
   });
