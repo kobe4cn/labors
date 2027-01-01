@@ -53,8 +53,15 @@ export default defineProject({
     // A 级（纯文案）快速通道（#3326）：scripts/change-tier.mjs 判定 A 时只跑
     // typecheck、字典测试与 build，并输出一行 GATE_TIER；脚本判定不出会自己
     // 回落 full，照旧全量。判定用「本分支相对 main 的工作区改动」。
+    // full 末尾跑全量 e2e（scripts/gate-e2e.mjs：和 CI 一样分 4 片依次 npm run e2e -- --shard=i/4，
+    // 每片清库重来；一次跑完不分片时 spec 间数据残留会让 main-flow 超时，CI 却是绿的）：改页面没同步
+    // main-flow 断言、改数据归属后读取页面坏了这类问题在门槛里就变红、进 fix
+    // 会话，不再等 CI 挂了留 PR 给人。失败的 spec 单独重跑一次，重跑通过输出
+    // GATE_FLAKY（退出码 0），仍失败则非 0 并逐行列出 spec 路径。
+    // full 里不单独跑 npm run build：smoke:prod 第一步（APP_ORIGIN=https://app.example）
+    // 和 e2e/run.ts（APP_ORIGIN=随机端口）各自带 APP_ORIGIN 构建，构建坏了两处都会报出来。
     script: () => {
-      const full = "npm run typecheck && npm run test && npm run build && npm run smoke:prod";
+      const full = "npm run typecheck && npm run test && npm run smoke:prod && node scripts/gate-e2e.mjs";
       const i18nOnly =
         'echo "GATE_TIER: selected i18n-only" && npm run typecheck && npx vitest run app/i18n && npm run build';
       return `if [ "$GATE_FULL" != "1" ] && [ "$(node scripts/change-tier.mjs --gate)" = "A" ]; then ${i18nOnly}; else ${full}; fi`;
