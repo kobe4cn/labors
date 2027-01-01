@@ -113,6 +113,7 @@ import {
   assertOperatorJobsPageQuery,
   assertRequesterJobsPageQuery,
   assertOperatorPermissionAllowed,
+  assertWorkerSearchQuery,
   CategoryNotFoundError,
   DuplicatePendingCredentialError,
   isOperatorPermission,
@@ -128,7 +129,9 @@ import {
   TopUpPaymentIntentConflictError,
   validateRefundDispatchAttemptInput,
   validateRefundDispatchListNow,
+  workerSearchPhoneDigits,
 } from "../core/ports";
+import { escapeLikePattern } from "./like-pattern";
 import {
   DEFAULT_AUTO_GRAB_CONFIG,
   DEFAULT_OPEN_PHASE_CONFIG,
@@ -6418,6 +6421,18 @@ export class PostgresRepository implements Repository {
   async listWorkersWithBan(
     now: Date,
   ): Promise<Array<{ id: string; name: string | null; ban: ActiveBan | null }>> {
+    return this.workersWithBan(now, undefined);
+  }
+
+  /**
+   * listWorkersWithBan / searchWorkersWithBan 共用：全部 Worker（没存
+   * 资料的也算）里满足额外条件 condition 的，按 id 升序带出当前 Ban
+   * 状态；condition 为 undefined 时不过滤。
+   */
+  private async workersWithBan(
+    now: Date,
+    condition: SQL | undefined,
+  ): Promise<Array<{ id: string; name: string | null; ban: ActiveBan | null }>> {
     // 一条 SQL（#1101）：每个 Worker 的最后一条事件用 max(seq) 子查询
     // join 出来（seq 是主键、单调递增，等价于 distinct on (worker_id) …
     // order by seq desc），没有事件的事件列为 NULL；没存资料的 Worker 也
@@ -6448,7 +6463,7 @@ export class PostgresRepository implements Repository {
         schema.workerBanEvents,
         eq(schema.workerBanEvents.seq, lastBanEvent.lastSeq),
       )
-      .where(eq(schema.users.role, "worker"))
+      .where(and(eq(schema.users.role, "worker"), condition))
       .orderBy(schema.users.id);
     return rows.map((row) => ({
       id: row.id,
@@ -6471,6 +6486,23 @@ export class PostgresRepository implements Repository {
               now,
             ),
     }));
+  }
+
+  async searchWorkersWithBan(
+    now: Date,
+    query: string,
+  ): Promise<Array<{ id: string; name: string | null; ban: ActiveBan | null }>> {
+    // 非法搜索词在查库之前拒绝（含 NUL 的串到不了 PG）。
+    assertWorkerSearchQuery(query);
+    const digits = workerSearchPhoneDigits(query);
+    // 显示名：大小写不敏感子串，`%`、`_`、`\` 先转义、按字面匹配。转义符
+    // 用绑定参数传（写成 SQL 字面量受 standard_conforming_strings 影响）。
+    const displayNameMatches = sql`${schema.users.displayName} ilike ${`%${escapeLikePattern(query)}%`} escape ${"\\"}`;
+    // 手机号后几位：只有纯 ASCII 数字，不含通配符，不用转义。
+    const phoneSuffixMatches =
+      digits === null ? undefined : like(schema.users.phone, `%${digits}`);
+    // 筛选在 SQL 里做（不读全表进内存过滤），两条规则任一命中。
+    return this.workersWithBan(now, or(displayNameMatches, phoneSuffixMatches));
   }
 
   async listWorkerBanEvents(workerId: string): Promise<WorkerBanEvent[]> {

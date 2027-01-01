@@ -1,6 +1,7 @@
 // 用户、Operator 权限领域类型、错误与 UserRepository（#466 从 ports.ts 拆出）。
 
 import type { Lang } from "../../i18n";
+import { CONTROL_CHARS } from "../text-fields";
 import type { ActiveBan, WorkerBanEvent } from "../worker-ban-state";
 
 /**
@@ -193,9 +194,75 @@ export interface UserRepository {
     Array<{ id: string; name: string | null; ban: ActiveBan | null }>
   >;
   /**
+   * 运营列表里按搜索词筛出的 Worker 及其当前 Ban 状态（#3805，
+   * #3736 拆 2/3）：返回形状、按 id 升序、「生效中」按入参 now 判定，
+   * 都与 listWorkersWithBan 相同，只是多一个筛选条件——一次调用一条
+   * SQL，查库次数不随 Worker 数增长。两条规则任一命中即返回：
+   * - 显示名：query 是 users.display_name 的大小写不敏感子串。PG 用
+   *   ILIKE … ESCAPE '\'，`%`、`_`、`\` 按字面匹配、不当通配符；没存
+   *   显示名的 Worker 不按名字命中。
+   * - 手机号后几位：query 去掉空格后是 ≥ MIN_WORKER_SEARCH_PHONE_DIGITS
+   *   位的纯 ASCII 数字时，另外按 users.phone（E.164）后缀匹配。
+   * 只返回 role='worker'。手机号只在存储里用于匹配，不进返回值、不进
+   * 日志（ADR 0013）。query 必须是规范化之后的值（app/operator/
+   * worker-search.ts 的 parseWorkerSearch），不合法时抛 RangeError，见
+   * assertWorkerSearchQuery。
+   */
+  searchWorkersWithBan(now: Date, query: string): Promise<
+    Array<{ id: string; name: string | null; ban: ActiveBan | null }>
+  >;
+  /**
    * 该 Worker 的 Ban 历史审计（#1937）：每次下 Ban / 解除的操作人、
    * 时刻、理由与到期日，按发生顺序（seq）升序。workerId 形状不合法
    * 返回空数组、不碰存储。
    */
   listWorkerBanEvents(workerId: string): Promise<WorkerBanEvent[]>;
+}
+
+/** searchWorkersWithBan 的搜索词长度上限（JS 字符串长度，按规范化之后的值算）。 */
+export const MAX_WORKER_SEARCH_QUERY_LENGTH = 50;
+
+/** 搜索词去掉空格后至少这么多位纯数字，才另外按手机号后缀匹配。 */
+export const MIN_WORKER_SEARCH_PHONE_DIGITS = 3;
+
+/**
+ * 校验 searchWorkersWithBan 的搜索词：必须是字符串、去空白后非空、
+ * 不超过 MAX_WORKER_SEARCH_QUERY_LENGTH、不含控制字符（C0 与 DEL），
+ * 否则抛 RangeError。Fake 与 PostgreSQL 两个实现开头都调用它（写法照
+ * assertOperatorJobsPageQuery），保证边界上行为一致：非法的搜索词在
+ * 查库之前就拒绝——含 NUL 的串到不了 PG（会冒成 invalid byte sequence
+ * 的 500）。完整的规范化（trim、回落成不筛选）在路由侧的
+ * parseWorkerSearch，它返回的值一定过得了这里。
+ */
+export function assertWorkerSearchQuery(query: string): void {
+  if (typeof query !== "string" || query.trim() === "") {
+    throw new RangeError(
+      "searchWorkersWithBan 的 query 必须是非空的字符串",
+    );
+  }
+  if (query.length > MAX_WORKER_SEARCH_QUERY_LENGTH) {
+    throw new RangeError(
+      `searchWorkersWithBan 的 query 不能超过 ${MAX_WORKER_SEARCH_QUERY_LENGTH} 个字符`,
+    );
+  }
+  if (CONTROL_CHARS.test(query)) {
+    throw new RangeError(
+      "searchWorkersWithBan 的 query 不能含控制字符",
+    );
+  }
+}
+
+/**
+ * 搜索词是「手机号后几位」时返回那串数字：去掉空格（U+0020）后是
+ * ≥ MIN_WORKER_SEARCH_PHONE_DIGITS 位的纯 ASCII 数字；否则返回 null
+ * （只按显示名匹配）。带 `+`、连字符、全角数字的串都不是纯数字。
+ * Fake 与 PostgreSQL 两个实现共用它判定，保证两边「哪些搜索词按手机号
+ * 匹配」一致。
+ */
+export function workerSearchPhoneDigits(query: string): string | null {
+  const digits = query.replace(/ /g, "");
+  return digits.length >= MIN_WORKER_SEARCH_PHONE_DIGITS &&
+    /^[0-9]+$/.test(digits)
+    ? digits
+    : null;
 }

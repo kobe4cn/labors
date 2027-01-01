@@ -627,6 +627,65 @@ describe("listWorkersWithBan", () => {
   });
 });
 
+describe("searchWorkersWithBan（#3805，#3736 拆 2/3）", () => {
+  it("按搜索词筛出 Worker 并带当前 Ban 状态：显示名、手机号后缀任一命中；生效中按读取时刻判定", async () => {
+    const { clock, repo, workerBan } = setup();
+    expect(await workerBan.searchWorkersWithBan("aroha")).toEqual([]);
+
+    await seedWorker(repo, "worker-1", "+64210000002");
+    await seedWorker(repo, "worker-2", "+64210000003");
+    await repo.updateUserDisplayName("worker-2", "Aroha Ngata");
+    await workerBan.banWorker({
+      workerId: "worker-2",
+      operatorId: "operator-1",
+      reason: REASON,
+      expiresAt: new Date(NOW.getTime() + 60_000),
+    });
+
+    // 显示名（大小写不敏感）
+    expect(await workerBan.searchWorkersWithBan("AROHA")).toEqual([
+      {
+        id: "worker-2",
+        name: "Aroha Ngata",
+        ban: expect.objectContaining({
+          reason: REASON,
+          operatorId: "operator-1",
+          expiresAt: new Date(NOW.getTime() + 60_000),
+        }),
+      },
+    ]);
+    // 手机号后 4 位：命中的是 worker-1（没存显示名）。返回值里没有手机号（ADR 0013）。
+    expect(await workerBan.searchWorkersWithBan("0002")).toEqual([
+      { id: "worker-1", name: null, ban: null },
+    ]);
+    // 不命中的搜索词：空数组
+    expect(await workerBan.searchWorkersWithBan("hone")).toEqual([]);
+
+    // 读取时刻决定生效中：时钟走过到期时间后同一搜索返回 ban: null。
+    clock.advance(2 * 60_000);
+    expect(await workerBan.searchWorkersWithBan("aroha")).toEqual([
+      { id: "worker-2", name: "Aroha Ngata", ban: null },
+    ]);
+  });
+
+  it("搜索词原样交给仓库（命令层不再 trim），时刻取 clock.now()；仓库拒绝非法搜索词（RangeError）时原样抛出", async () => {
+    const { clock, repo, workerBan } = setup();
+    const search = vi.spyOn(repo, "searchWorkersWithBan");
+
+    await workerBan.searchWorkersWithBan("  aroha  ");
+    expect(search).toHaveBeenCalledTimes(1);
+    // 命令层不再 trim：搜索词的规范化只在做一次（路由侧 parseWorkerSearch）。
+    expect(search).toHaveBeenCalledWith(clock.now(), "  aroha  ");
+
+    await expect(
+      workerBan.searchWorkersWithBan("a".repeat(51)),
+    ).rejects.toThrow(RangeError);
+    expect(search).toHaveBeenCalledTimes(2);
+    // 失败路径只读了这一个命令：没有任何写入。
+    expect(await workerBan.listWorkersWithBan()).toEqual([]);
+  });
+});
+
 describe("workerBanHistory", () => {
   it("按发生顺序（seq 升序）返回该 Worker 的全部事件", async () => {
     const { clock, repo, workerBan } = setup();

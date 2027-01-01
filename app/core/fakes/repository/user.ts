@@ -6,7 +6,9 @@ import { GrabRejectedError } from "../../marketplace/assignments";
 import type { Cents } from "../../money";
 import {
   assertOperatorPermissionAllowed,
+  assertWorkerSearchQuery,
   PhoneAlreadyRegisteredError,
+  workerSearchPhoneDigits,
 } from "../../ports";
 import type { Assignment, User, UserRepository } from "../../ports";
 import {
@@ -237,17 +239,46 @@ export class InMemoryUserStore extends InMemorySystemStateStore implements UserR
     return activeBanFromEvents(this.banEventsOf(workerId), now);
   }
 
-  async listWorkersWithBan(
+  /**
+   * listWorkersWithBan / searchWorkersWithBan 共用：全部 Worker（含没存
+   * 资料的）里满足 matches 的，按 id 升序带出当前 Ban 状态（判定走与
+   * PG 共用的 activeBanFromEvents）。
+   */
+  private workersWithBan(
     now: Date,
-  ): Promise<Array<{ id: string; name: string | null; ban: ActiveBan | null }>> {
+    matches: (user: User) => boolean,
+  ): Array<{ id: string; name: string | null; ban: ActiveBan | null }> {
     const workers = [...this.users.values()]
-      .filter((user) => user.role === "worker")
+      .filter((user) => user.role === "worker" && matches(user))
       .sort((a, b) => (a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
     return workers.map((worker) => ({
       id: worker.id,
       name: worker.displayName ?? null,
       ban: activeBanFromEvents(this.banEventsOf(worker.id), now),
     }));
+  }
+
+  async listWorkersWithBan(
+    now: Date,
+  ): Promise<Array<{ id: string; name: string | null; ban: ActiveBan | null }>> {
+    return this.workersWithBan(now, () => true);
+  }
+
+  async searchWorkersWithBan(
+    now: Date,
+    query: string,
+  ): Promise<Array<{ id: string; name: string | null; ban: ActiveBan | null }>> {
+    assertWorkerSearchQuery(query);
+    const term = query.toLowerCase();
+    const digits = workerSearchPhoneDigits(query);
+    // includes / endsWith 本来就是字面量匹配，`%`、`_`、`\` 不用转义。
+    return this.workersWithBan(
+      now,
+      (user) =>
+        (user.displayName !== undefined &&
+          user.displayName.toLowerCase().includes(term)) ||
+        (digits !== null && user.phone.endsWith(digits)),
+    );
   }
 
   async listWorkerBanEvents(workerId: string): Promise<WorkerBanEvent[]> {

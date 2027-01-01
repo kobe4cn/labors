@@ -49,9 +49,11 @@
 //   submitWarrantyDisputeVerdict（#1337，质保
 //   期 Dispute 的 refund / reject 裁决，只留痕不写账，两种 Operator
 //   权限都能调，ADR 0006）/
-//   banWorker / unbanWorker / listWorkersWithBan / workerBanHistory
+//   banWorker / unbanWorker / listWorkersWithBan /
+//   searchWorkersWithBan / workerBanHistory
 //   （#1938，Ban 处理，ADR 0006：普通运营与财务都能下 Ban、附理由
-//   提前解除、查列表与历史；core 校验理由与到期时间，抛的
+//   提前解除、查列表（含 #3805 的按搜索词筛）与历史；core 校验理由与
+//   到期时间，抛的
 //   WorkerBanError 原样透传，#1939 的页面按 code 映射提示）；
 //   财务 Operator（operatorPermission = "finance"）→ runPayout /
 //   listPayouts / previewPayout / getPayoutBatch / listPayoutLines（#1309，
@@ -1103,6 +1105,16 @@ export interface Commands {
   ): Promise<WorkerBanWriteResult>;
   /** 全部 Worker 及当前 Ban 状态（#1939 运营列表），按读取时刻判定。 */
   listWorkersWithBan(): Promise<
+    Array<{ id: string; name: string | null; ban: ActiveBan | null }>
+  >;
+  /**
+   * 运营列表里按搜索词筛出的 Worker 及当前 Ban 状态（#3805，#3736
+   * 拆 2/3）：权限同 listWorkersWithBan（ADR 0006，两档 Operator 都能
+   * 调）。query 须先过 app/operator/worker-search.ts 的
+   * parseWorkerSearch——回落成 null（不筛选）时路由改调
+   * listWorkersWithBan；不合法的搜索词在这里抛 RangeError。
+   */
+  searchWorkersWithBan(query: string): Promise<
     Array<{ id: string; name: string | null; ban: ActiveBan | null }>
   >;
   /** 某 Worker 的 Ban 历史审计，按发生顺序（seq）升序。 */
@@ -2785,6 +2797,10 @@ export function commandsFor(
     async listWorkersWithBan() {
       denyIfNot("operator");
       return marketplace.listWorkersWithBan();
+    },
+    async searchWorkersWithBan(query) {
+      denyIfNot("operator");
+      return marketplace.searchWorkersWithBan(query);
     },
     async workerBanHistory(workerId) {
       denyIfNot("operator");

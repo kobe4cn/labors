@@ -8124,6 +8124,136 @@ describePg("listWorkersWithBan SQL 次数（PG 专属）", () => {
   });
 });
 
+// searchWorkersWithBan 的 SQL 形状（#3805，#1101）：运营 Workers 搜索按它
+// 一次读出匹配的 Worker 及其当前 Ban 状态，这里 spy 连接池证明「一次调用
+// 一条 SQL、不随 Worker 数增长；非法搜索词一条都不发」，并对 SQL 文本断言
+// ilike … escape 的形状——筛选挪到内存里（读全表再过滤）或去掉 ESCAPE
+// 子句都会变红。
+describePg("searchWorkersWithBan SQL 次数（PG 专属）", () => {
+  let pool: Pool;
+  let repo: PostgresRepository;
+
+  beforeAll(async () => {
+    pool = new Pool({ connectionString: pgTestUrl() });
+    await runMigrations(pool);
+    repo = new PostgresRepository(pool);
+  });
+
+  beforeEach(async () => {
+    await truncateAll(pool);
+  });
+
+  afterAll(async () => {
+    await pool.end();
+  });
+
+  /** pool.query 一次调用的 SQL 文本（drizzle 传 { text } 配置对象与参数数组）。 */
+  const sqlTextOf = (call: readonly unknown[]): string => {
+    const [config] = call;
+    if (typeof config === "string") return config;
+    if (typeof config === "object" && config !== null && "text" in config) {
+      return String(config.text);
+    }
+    throw new Error("unexpected pool.query call shape");
+  };
+
+  it("按显示名、按手机号后缀各搜一次：每次调用只发一条 SQL，显示名条件带 ilike 与 escape；结果与 Ban 状态正确", async () => {
+    const first = await repo.createUser({ phone: "+64219999921", role: "worker", displayName: "Worker One" });
+    const second = await repo.createUser({ phone: "+64219999922", role: "worker" });
+    const banned = await repo.createUser({ phone: "+64219999923", role: "worker", displayName: "Wild % Card" });
+    // 非 Worker：名字带同一片段、手机号后缀也相同，都不该进结果
+    await repo.createUser({ phone: "+64219999924", role: "requester", displayName: "Worker One" });
+    const expiresAt = new Date("2026-12-31T00:00:00.000Z");
+    expect(
+      await repo.banWorker({
+        workerId: banned.id,
+        operatorId: "operator-1",
+        reason: "Repeated no-shows",
+        expiresAt,
+        at: GRAB_AT,
+      }),
+    ).toBe(true);
+
+    const query = vi.spyOn(pool, "query");
+    try {
+      // 按显示名：三个 Worker 里只有一个名字带 worker
+      const byName = await repo.searchWorkersWithBan(GRAB_AT, "worker one");
+      expect(query).toHaveBeenCalledTimes(1);
+      expect(byName).toEqual([{ id: first.id, name: "Worker One", ban: null }]);
+      const nameSql = sqlTextOf(query.mock.calls[0]);
+      expect(nameSql).toMatch(/\bilike\b/);
+      expect(nameSql).toMatch(/\bescape\b/);
+      // 搜索词不是数字：没有手机号后缀条件
+      expect(nameSql).not.toMatch(/\blike\b/);
+      // 搜索词不在 SQL 文本里（绑定参数），不会被拼进语句
+      expect(nameSql).not.toContain("worker one");
+
+      // 按手机号后缀：带出 Ban 状态；Requester 的同后缀手机号不命中
+      const byDigits = await repo.searchWorkersWithBan(GRAB_AT, "99 923");
+      expect(query).toHaveBeenCalledTimes(2);
+      expect(byDigits).toEqual([
+        {
+          id: banned.id,
+          name: "Wild % Card",
+          ban: { reason: "Repeated no-shows", expiresAt, bannedAt: GRAB_AT, operatorId: "operator-1" },
+        },
+      ]);
+      const digitsSql = sqlTextOf(query.mock.calls[1]);
+      // 两条规则在同一条 SQL 里：手机号后缀 + 显示名
+      expect(digitsSql).toMatch(/\blike\b/);
+      expect(digitsSql).toMatch(/\bilike\b/);
+      expect(digitsSql).toMatch(/\bescape\b/);
+      expect(digitsSql).not.toContain("99923");
+
+      // 通配符按字面匹配：只有一个「%」的 Worker 命中，带出它的 Ban
+      expect(await repo.searchWorkersWithBan(GRAB_AT, "%")).toEqual([
+        {
+          id: banned.id,
+          name: "Wild % Card",
+          ban: { reason: "Repeated no-shows", expiresAt, bannedAt: GRAB_AT, operatorId: "operator-1" },
+        },
+      ]);
+      expect(await repo.searchWorkersWithBan(GRAB_AT, "card")).toEqual([
+        {
+          id: banned.id,
+          name: "Wild % Card",
+          ban: { reason: "Repeated no-shows", expiresAt, bannedAt: GRAB_AT, operatorId: "operator-1" },
+        },
+      ]);
+      // 到期之后同一搜索的 ban 为 null（判定按入参时刻，同 listWorkersWithBan）
+      expect(await repo.searchWorkersWithBan(new Date("2027-01-01T00:00:00.000Z"), "%")).toEqual([
+        { id: banned.id, name: "Wild % Card", ban: null },
+      ]);
+      // 没有匹配：仍是恰好一条 SQL（每次调用各一条）
+      expect(await repo.searchWorkersWithBan(GRAB_AT, "nobody")).toEqual([]);
+      expect(await repo.searchWorkersWithBan(GRAB_AT, "000")).toEqual([]);
+      // 无显示名的 Worker 只能靠手机号后缀找到
+      expect(await repo.searchWorkersWithBan(GRAB_AT, "99922")).toEqual([{ id: second.id, name: null, ban: null }]);
+      // 上面 8 次调用各一条 SQL，不随 Worker 数增长
+      expect(query).toHaveBeenCalledTimes(8);
+    } finally {
+      query.mockRestore();
+    }
+  });
+
+  it("非法搜索词（空串、只有空白、超长、含控制字符、非字符串）抛 RangeError，一条 SQL 都不发", async () => {
+    await repo.createUser({ phone: "+64219999931", role: "worker", displayName: "Worker One" });
+    const bad: unknown[] = ["", "   ", "a".repeat(51), "\u0000", "a\tb", 42, null, undefined, {}];
+    const query = vi.spyOn(pool, "query");
+    try {
+      for (const value of bad) {
+        await expect(repo.searchWorkersWithBan(GRAB_AT, value as string)).rejects.toThrow(RangeError);
+      }
+      expect(query).not.toHaveBeenCalled();
+      // 正好 50 个字符合法
+      await expect(repo.searchWorkersWithBan(GRAB_AT, "a".repeat(50))).resolves.toEqual([]);
+      expect(query).toHaveBeenCalledTimes(1);
+    } finally {
+      query.mockRestore();
+    }
+  });
+});
+
 // getJobPayments 的 SQL 形状（#1409）：契约只看结果，这里 spy 连接池证明
 // 「一次调用最多一条 SQL、空数组与全是非法 id 时一条都不发」——Requester
 // 列表按它保证一页只查一次、不是 N+1，含 NUL 的串也不会冒成 PG 的
