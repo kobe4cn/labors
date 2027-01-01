@@ -8,7 +8,9 @@ import {
   recordGatewayRefundEvent,
   type GatewayRefundEventNotice,
 } from "./gateway-refund-events";
+import type { Cents } from "./money";
 import type { Job, NewJob } from "./ports";
+import { allMaliciousStrings } from "../test/malicious-inputs";
 
 const T0 = new Date("2026-12-10T07:00:00.000Z");
 const T1 = new Date("2026-12-10T08:00:00.000Z");
@@ -107,6 +109,133 @@ function notified(setup: Setup): { userId: string; event: unknown }[] {
     userId: item.userId,
     event: item.event,
   }));
+}
+
+interface ShortfallSetup extends Setup {
+  /** 那条退款分录的 id：占位的键（lastEntryId）就是它。 */
+  entryId: string;
+  /** 分录金额与平台实际退出去的金额：差额 = entry − refunded。 */
+  entry: Cents;
+  refunded: Cents;
+}
+
+/** 一张只付了款、没有任何退款分录的 Job（#3848）：首次付款的 PI 是 pi_1。 */
+async function seedUnrefundedJob(
+  requesterId = "r1",
+  overrides: Partial<Job> = {},
+  repo = new InMemoryRepository(),
+): Promise<Setup> {
+  const notifier = new FakeNotifier();
+  const jobId = (
+    await repo.saveJobAwaitingPayment(newJob(requesterId, overrides), {
+      price: 10_000,
+      fee: 500,
+    })
+  ).id;
+  await repo.setJobPaymentIntent(jobId, "pi_1");
+  return { repo, notifier, jobId };
+}
+
+/**
+ * 一张「有退款分录」的 Job（#3848）：在 seedUnrefundedJob 的基础上加一条
+ * amounts.entry 的退款分录，平台退出去 amounts.refunded（gateway_refunds
+ * 行 re_1，已确认 succeeded）。退不出去的部分还没记成差额。
+ */
+async function seedPartiallyRefundedJob(
+  requesterId = "r1",
+  overrides: Partial<Job> = {},
+  amounts: { entry: Cents; refunded: Cents } = { entry: 10_000, refunded: 7_000 },
+  repo?: InMemoryRepository,
+): Promise<ShortfallSetup> {
+  const { repo: stored, notifier, jobId } = await seedUnrefundedJob(
+    requesterId,
+    overrides,
+    repo,
+  );
+  const entry = await stored.appendLedgerEntry({
+    at: T0,
+    from: `SECURED:${jobId}`,
+    to: `REQUESTER:${overrides.publishedBy ?? requesterId}`,
+    amount: amounts.entry,
+    jobId,
+    memo: "Refund Secured Amount",
+  });
+  await stored.recordGatewayRefund({
+    ledgerEntryId: entry.id,
+    jobId,
+    paymentIntentId: "pi_1",
+    amount: amounts.refunded,
+    reference: "re_1",
+  });
+  await stored.recordGatewayRefundEvent({
+    refundId: "re_1",
+    paymentIntentId: "pi_1",
+    amount: amounts.refunded,
+    origin: "platform",
+    status: "succeeded",
+    at: T1,
+  });
+  return {
+    repo: stored,
+    notifier,
+    jobId,
+    entryId: entry.id,
+    entry: amounts.entry,
+    refunded: amounts.refunded,
+  };
+}
+
+/** 把退不出去的部分记成差额（#3717）：网关外退款要吸收的就是它。 */
+async function recordShortfall(setup: ShortfallSetup): Promise<void> {
+  await setup.repo.recordGatewayRefundShortfall({
+    ledgerEntryId: setup.entryId,
+    jobId: setup.jobId,
+    paymentIntentId: "pi_1",
+    entryAmount: setup.entry,
+    refundedAmount: setup.refunded,
+    shortfall: setup.entry - setup.refunded,
+  });
+}
+
+/** 一张「退了 70.00、还差 30.00」的 Job：上面两步合起来。 */
+async function seedShortfallJob(
+  requesterId = "r1",
+  overrides: Partial<Job> = {},
+  repo?: InMemoryRepository,
+): Promise<ShortfallSetup> {
+  const setup = await seedPartiallyRefundedJob(
+    requesterId,
+    overrides,
+    undefined,
+    repo,
+  );
+  await recordShortfall(setup);
+  return setup;
+}
+
+/**
+ * 一家企业（#3848 的企业单用例）：creator 是建企业的管理员，m1 是发布
+ * Member，a2 是后来加的另一个管理员。返回已经建好这些的仓库。
+ */
+async function seedOrgRepo(): Promise<{ repo: InMemoryRepository; orgId: string }> {
+  const repo = new InMemoryRepository();
+  await repo.createUser({ id: "creator", phone: "+64210000001", role: "requester" });
+  await repo.createUser({ id: "m1", phone: "+64210000002", role: "requester" });
+  await repo.createUser({ id: "a2", phone: "+64210000003", role: "requester" });
+  const org = await repo.createOrganizationWithAdmin(
+    { name: "Acme Ltd", nzbn: "1234567890123", createdAt: T1 },
+    "creator",
+  );
+  await repo.addOrganizationMember({ orgId: org.id, userId: "m1", role: "member" });
+  await repo.addOrganizationMember({ orgId: org.id, userId: "a2", role: "admin" });
+  return { repo, orgId: org.id };
+}
+
+/** 网关外退款事件（不带 ledgerEntryId），退款号 re_ext、PI pi_1。 */
+function externalNotice(
+  overrides: Partial<GatewayRefundEventNotice> = {},
+): GatewayRefundEventNotice {
+  return notice({ refundId: "re_ext", ...overrides });
 }
 
 describe("recordGatewayRefundEvent：origin", () => {
@@ -690,6 +819,525 @@ describe("recordGatewayRefundEvent：pending 退款确认成功后补发 jobRefu
     const [event] = await repo.listGatewayRefundEvents();
     expect(event.status).toBe("succeeded");
     expect(errorSpy).not.toHaveBeenCalled();
+  });
+});
+
+// 网关外退款后来才确认成功、吸收全部差额时补发 jobRefunded（#3848，
+// #3717 的已知缺口）：派发轮末只认当时已 succeeded 的网关外退款，之后
+// Stripe 推来的 pending → succeeded 由这里补发；占位复用
+// claimJobRefundedNotice，和派发轮、事件重放之间都只发一条。
+describe("recordGatewayRefundEvent：网关外退款确认成功、差额被全部吸收时补发 jobRefunded（#3848）", () => {
+  /** 带 webhook 的通知依赖推一条网关外退款事件。 */
+  function push(setup: Setup, overrides: Partial<GatewayRefundEventNotice>) {
+    return recordGatewayRefundEvent(
+      { repo: setup.repo, notify: setup },
+      externalNotice(overrides),
+    );
+  }
+
+  /** 发单人本人那一条 jobRefunded（事件只有 kind 与 jobId，不带金额）。 */
+  function oneNotice(setup: Setup) {
+    return [{ userId: "r1", event: { kind: "jobRefunded", jobId: setup.jobId } }];
+  }
+
+  /** 存储里网关外退款 re_ext 的状态。 */
+  async function externalStatus(setup: Setup): Promise<string | undefined> {
+    return (await setup.repo.listGatewayRefundEvents()).find(
+      (item) => item.refundId === "re_ext",
+    )?.status;
+  }
+
+  /** 在 Job 上再追加一条退给 userId 的 5.00 退款分录（Secured Amount）。 */
+  async function appendMoreRefundEntry(setup: Setup, userId: string) {
+    return setup.repo.appendLedgerEntry({
+      at: T1,
+      from: `SECURED:${setup.jobId}`,
+      to: `REQUESTER:${userId}`,
+      amount: 5_000,
+      jobId: setup.jobId,
+      memo: "Refund Secured Amount",
+    });
+  }
+
+  /**
+   * 给 Job 加一笔补付（PI pi_topup）：补付上一条 5.00 的退款分录，平台
+   * 只退出去 3.00（re_topup，已确认 succeeded），2.00 记成差额。
+   */
+  async function addTopUpShortfall(setup: ShortfallSetup): Promise<void> {
+    const topUp = await setup.repo.savePendingTopUp({
+      jobId: setup.jobId,
+      kind: "price_change",
+      newPrice: 15_000,
+      amount: 5_000,
+      fee: 250,
+    });
+    await setup.repo.setTopUpPaymentIntent(topUp.id, "pi_topup");
+    const entry = await setup.repo.appendLedgerEntry({
+      at: T0,
+      from: `SECURED:${setup.jobId}`,
+      to: "REQUESTER:r1",
+      amount: 5_000,
+      jobId: setup.jobId,
+      memo: "Refund Secured Amount",
+    });
+    await setup.repo.recordGatewayRefund({
+      ledgerEntryId: entry.id,
+      jobId: setup.jobId,
+      paymentIntentId: "pi_topup",
+      amount: 3_000,
+      reference: "re_topup",
+    });
+    await setup.repo.recordGatewayRefundShortfall({
+      ledgerEntryId: entry.id,
+      jobId: setup.jobId,
+      paymentIntentId: "pi_topup",
+      entryAmount: 5_000,
+      refundedAmount: 3_000,
+      shortfall: 2_000,
+    });
+  }
+
+  it("差额 30.00：网关外退款先以 pending 落库不发，随后 webhook 推 succeeded 30.00 → 发且只发一次；同一事件重放不再发（#3848 验收标准 1）", async () => {
+    const setup = await seedShortfallJob();
+    // Stripe 后台手工退 30.00：先到的是 pending（钱还没确认退回）
+    await push(setup, { amount: 3_000, status: "pending", at: T2 });
+    expect(notified(setup)).toEqual([]);
+    // succeeded 30.00：差额 30.00 被全部吸收
+    await push(setup, { amount: 3_000, status: "succeeded", at: T3 });
+    expect(notified(setup)).toEqual(oneNotice(setup));
+    // 同一事件重放：仍是这一条
+    await push(setup, { amount: 3_000, status: "succeeded", at: T3 });
+    expect(notified(setup)).toEqual(oneNotice(setup));
+    // 派发轮末对同一张 Job 再占位：占不到（webhook 已占），不会再发
+    expect(await setup.repo.claimJobRefundedNotice(setup.jobId)).toBeNull();
+    expect(errorSpy).not.toHaveBeenCalled();
+  });
+
+  it("网关外 pending → succeeded 只有 20.00、差额 30.00：不发、不占位；再来一笔 succeeded 10.00 补齐后才发一条（#3848 验收标准 2）", async () => {
+    const setup = await seedShortfallJob();
+    const claim = vi.spyOn(setup.repo, "claimJobRefundedNotice");
+    await push(setup, { amount: 2_000, status: "pending", at: T2 });
+    // 只确认了 20.00：差额还剩 10.00 没吸收
+    await push(setup, { amount: 2_000, status: "succeeded", at: T3 });
+    expect(notified(setup)).toEqual([]);
+    expect(claim).not.toHaveBeenCalled();
+    // 另一笔网关外退款 10.00 确认：差额被吸收完，这时才发一条
+    await push(setup, { refundId: "re_ext_2", amount: 1_000, status: "succeeded", at: T4 });
+    expect(notified(setup)).toEqual(oneNotice(setup));
+    expect(claim.mock.calls).toEqual([[setup.jobId]]);
+    expect(errorSpy).not.toHaveBeenCalled();
+  });
+
+  it("没有差额的 Job（退款分录已被平台全额退完 / 只付了款没有任何退款分录）收到网关外 pending → succeeded、或首个事件就是 succeeded：不发、不占位、不查吸收额度，行为与 main 一致（#3848 验收标准 2）", async () => {
+    const seeds = [
+      seedPartiallyRefundedJob("r1", {}, { entry: 10_000, refunded: 10_000 }),
+      seedUnrefundedJob(),
+    ];
+    for (const seeded of seeds) {
+      const setup = await seeded;
+      const external = vi.spyOn(setup.repo, "listExternalGatewayRefundEvents");
+      const claim = vi.spyOn(setup.repo, "claimJobRefundedNotice");
+      // 先 pending 后 succeeded
+      await push(setup, { amount: 3_000, status: "pending", at: T2 });
+      await push(setup, { amount: 3_000, status: "succeeded", at: T3 });
+      expect(notified(setup)).toEqual([]);
+      // 换一笔网关外退款，首个事件就是 succeeded
+      await push(setup, { refundId: "re_ext_2", amount: 3_000, status: "succeeded", at: T4 });
+      expect(notified(setup)).toEqual([]);
+      expect(external).not.toHaveBeenCalled();
+      expect(claim).not.toHaveBeenCalled();
+      expect(errorSpy).not.toHaveBeenCalled();
+    }
+  });
+
+  it("首个事件就是 succeeded 30.00（之前没有 pending 事件）：差额同样被全部吸收，补发一条", async () => {
+    const setup = await seedShortfallJob();
+    await push(setup, { amount: 3_000, status: "succeeded", at: T3 });
+    expect(notified(setup)).toEqual(oneNotice(setup));
+    expect(errorSpy).not.toHaveBeenCalled();
+  });
+
+  it("额度恰好等于差额才算吸收完：succeeded 29.99 不发，再补 0.01 到 30.00 才发一条", async () => {
+    const setup = await seedShortfallJob();
+    await push(setup, { amount: 2_999, status: "succeeded", at: T3 });
+    expect(notified(setup)).toEqual([]);
+    await push(setup, { refundId: "re_ext_2", amount: 1, status: "succeeded", at: T4 });
+    expect(notified(setup)).toEqual(oneNotice(setup));
+    expect(errorSpy).not.toHaveBeenCalled();
+  });
+
+  it("succeeded 后同秒晚到的 pending 被挡住（#3830），之后重放的 succeeded：仍是这一条", async () => {
+    const setup = await seedShortfallJob();
+    await push(setup, { amount: 3_000, status: "succeeded", at: T3 });
+    expect(notified(setup)).toEqual(oneNotice(setup));
+    // 同一秒晚到的 refund.updated（pending）：被守卫挡住，不改变存储
+    await push(setup, { amount: 3_000, status: "pending", at: T3 });
+    await push(setup, { amount: 3_000, status: "succeeded", at: T4 });
+    expect(notified(setup)).toEqual(oneNotice(setup));
+    expect(await externalStatus(setup)).toBe("succeeded");
+    expect(errorSpy).not.toHaveBeenCalled();
+  });
+
+  it("派发轮末已经发过（占位已被占）：之后网关外退款 pending → succeeded 不重复发", async () => {
+    const setup = await seedShortfallJob();
+    // 另一笔网关外退款 30.00 早已 succeeded：派发轮末判定差额被全部吸收，
+    // 占位发过一条（通知由派发轮发，这里只留下占位）
+    await setup.repo.recordGatewayRefundEvent({
+      refundId: "re_ext_early",
+      paymentIntentId: "pi_1",
+      amount: 3_000,
+      origin: "external",
+      status: "succeeded",
+      at: T2,
+    });
+    expect(await setup.repo.claimJobRefundedNotice(setup.jobId)).toBe(setup.entryId);
+    // 之后又一笔网关外退款从 pending 转 succeeded：占不到位，不重复发
+    await push(setup, { amount: 1_000, status: "pending", at: T3 });
+    await push(setup, { amount: 1_000, status: "succeeded", at: T4 });
+    expect(notified(setup)).toEqual([]);
+    expect(errorSpy).not.toHaveBeenCalled();
+  });
+
+  it("同 Job 另一笔平台退款还在 pending：网关外退款确认成功时不发；那笔确认时由平台入口发一条", async () => {
+    const setup = await seedShortfallJob();
+    // 第二条退款分录 5.00（Service Fee 退回）：平台退款 re_2 已发出、还在 pending
+    const second = await setup.repo.appendLedgerEntry({
+      at: T1,
+      from: "FEE",
+      to: "REQUESTER:r1",
+      amount: 5_000,
+      jobId: setup.jobId,
+      memo: "Refund Service Fee",
+    });
+    await setup.repo.recordGatewayRefund({
+      ledgerEntryId: second.id,
+      jobId: setup.jobId,
+      paymentIntentId: "pi_1",
+      amount: 5_000,
+      reference: "re_2",
+    });
+    await recordGatewayRefundEvent(
+      { repo: setup.repo, notify: setup },
+      notice({ refundId: "re_2", ledgerEntryId: second.id, status: "pending", at: T2 }),
+    );
+    // 网关外 30.00 确认：差额被吸收了，但 re_2 还在途，不发
+    await push(setup, { amount: 3_000, status: "pending", at: T2 });
+    await push(setup, { amount: 3_000, status: "succeeded", at: T3 });
+    expect(notified(setup)).toEqual([]);
+    // re_2 确认：平台入口（#2947 / #3717）发一条
+    await recordGatewayRefundEvent(
+      { repo: setup.repo, notify: setup },
+      notice({ refundId: "re_2", ledgerEntryId: second.id, status: "succeeded", at: T4 }),
+    );
+    expect(notified(setup)).toEqual(oneNotice(setup));
+    expect(errorSpy).not.toHaveBeenCalled();
+  });
+
+  // 锁住现状、不是想要的行为：平台入口不占位是 #2947 的决定，#3848 不改
+  // 它（平台退款行为不变）。以后给平台入口也加占位时，这条会变红，届时
+  // 连同 notifyAbsorbedShortfall 注释里的「已知缺口」一起改。
+  it("已知缺口（本票不处理）：平台入口因为别的网关外退款吸收差额发过之后，同一 PI 上又有一笔网关外退款确认成功，这里仍占得到位、会再发一条", async () => {
+    const setup = await seedShortfallJob();
+    const second = await appendMoreRefundEntry(setup, "r1");
+    await setup.repo.recordGatewayRefund({
+      ledgerEntryId: second.id,
+      jobId: setup.jobId,
+      paymentIntentId: "pi_1",
+      amount: 5_000,
+      reference: "re_2",
+    });
+    await recordGatewayRefundEvent(
+      { repo: setup.repo, notify: setup },
+      notice({ refundId: "re_2", ledgerEntryId: second.id, status: "pending", at: T2 }),
+    );
+    await push(setup, { amount: 3_000, status: "succeeded", at: T3 });
+    // re_2 确认：平台入口（不占位）发第一条
+    await recordGatewayRefundEvent(
+      { repo: setup.repo, notify: setup },
+      notice({ refundId: "re_2", ledgerEntryId: second.id, status: "succeeded", at: T4 }),
+    );
+    expect(notified(setup)).toEqual(oneNotice(setup));
+    // 之后又有一笔网关外退款（另一个退款号），首个事件就是 succeeded：
+    // 差额仍算被全部吸收，而这张 Job 的占位没人占过——再发一条。派发轮
+    // 末发过的不会这样（那里先占位）
+    await push(setup, { refundId: "re_ext2", amount: 1_000, status: "succeeded", at: T4 });
+    expect(notified(setup)).toEqual([...oneNotice(setup), ...oneNotice(setup)]);
+    expect(errorSpy).not.toHaveBeenCalled();
+  });
+
+  it("同 Job 另一笔平台退款已 failed（还没作废重派）：网关外退款确认成功也不发，只留原有的失败告警", async () => {
+    const setup = await seedShortfallJob();
+    const second = await appendMoreRefundEntry(setup, "r1");
+    await setup.repo.recordGatewayRefund({
+      ledgerEntryId: second.id,
+      jobId: setup.jobId,
+      paymentIntentId: "pi_1",
+      amount: 5_000,
+      reference: "re_2",
+    });
+    for (const status of ["pending", "failed"] as const) {
+      await recordGatewayRefundEvent(
+        { repo: setup.repo, notify: setup },
+        notice({ refundId: "re_2", ledgerEntryId: second.id, status, at: T2 }),
+      );
+    }
+    await push(setup, { amount: 3_000, status: "succeeded", at: T3 });
+    expect(notified(setup)).toEqual([]);
+    // 日志只有 re_2 首次转失败的那条告警，没有通知侧的
+    expect(alertLines()).toEqual([
+      "[ops-alert] refund-failed refundId=re_2 paymentIntentId=pi_1 origin=platform",
+    ]);
+  });
+
+  it("同 Job 还有待派发的退款分录：占不到位、不发（留给派发轮最后一轮发）", async () => {
+    const setup = await seedShortfallJob();
+    // 又一条 5.00 的退款分录，还没派发
+    const later = await appendMoreRefundEntry(setup, "r1");
+    await push(setup, { amount: 3_000, status: "succeeded", at: T3 });
+    expect(notified(setup)).toEqual([]);
+    expect(errorSpy).not.toHaveBeenCalled();
+    // 派发那一轮把它退出去之后仍占得到位：通知由轮末发
+    await setup.repo.recordGatewayRefund({
+      ledgerEntryId: later.id,
+      jobId: setup.jobId,
+      paymentIntentId: "pi_1",
+      amount: 5_000,
+      reference: "re_3",
+    });
+    expect(await setup.repo.claimJobRefundedNotice(setup.jobId)).toBe(later.id);
+  });
+
+  it("已登记的网关外退款（reference 在落库记录里）不算吸收额度：不发；再来一笔未登记的 succeeded 30.00 才发一条", async () => {
+    const setup = await seedShortfallJob();
+    // 财务把 Stripe 后台那笔 30.00 登记进了 gateway_refunds（reference 就是
+    // 它的退款号 re_ext）：同一笔钱只算一次，不能再当额度吸收差额
+    const registered = await appendMoreRefundEntry(setup, "r1");
+    await setup.repo.recordGatewayRefund({
+      ledgerEntryId: registered.id,
+      jobId: setup.jobId,
+      paymentIntentId: "pi_1",
+      amount: 3_000,
+      reference: "re_ext",
+    });
+    await push(setup, { amount: 3_000, status: "succeeded", at: T3 });
+    expect(notified(setup)).toEqual([]);
+    // 另一笔没登记过的网关外退款 30.00：吸收完差额
+    await push(setup, { refundId: "re_ext_2", amount: 3_000, status: "succeeded", at: T4 });
+    expect(notified(setup)).toEqual(oneNotice(setup));
+    expect(errorSpy).not.toHaveBeenCalled();
+  });
+
+  it("网关外退款在 Top-up 的 PaymentIntent 上：按 top_ups 找回 Job，吸收的是那个 PI 上的差额", async () => {
+    const setup = await seedPartiallyRefundedJob();
+    await addTopUpShortfall(setup);
+    await push(setup, { paymentIntentId: "pi_topup", amount: 2_000, status: "pending", at: T2 });
+    expect(notified(setup)).toEqual([]);
+    await push(setup, { paymentIntentId: "pi_topup", amount: 2_000, status: "succeeded", at: T3 });
+    expect(notified(setup)).toEqual(oneNotice(setup));
+    expect(errorSpy).not.toHaveBeenCalled();
+  });
+
+  it("额度不能跨 PaymentIntent 借用：补付 PI 上的网关外退款再多，首次付款 PI 上还差的 30.00 没被吸收就不发", async () => {
+    const setup = await seedShortfallJob();
+    await addTopUpShortfall(setup);
+    // 补付 PI 上确认了 50.00（超过它自己 2.00 的差额），pi_1 上还差 30.00
+    await push(setup, { paymentIntentId: "pi_topup", amount: 5_000, status: "succeeded", at: T3 });
+    expect(notified(setup)).toEqual([]);
+    // pi_1 上的网关外退款也确认了 30.00：两个 PI 的差额都吸收完，发一条
+    await push(setup, { refundId: "re_ext_2", amount: 3_000, status: "succeeded", at: T4 });
+    expect(notified(setup)).toEqual(oneNotice(setup));
+    expect(errorSpy).not.toHaveBeenCalled();
+  });
+
+  it("Organization 名下 Job：发布 Member 与每个 Org Admin 各收一条（同 kind、同 jobId，不带金额），orgId 不收（#3346）", async () => {
+    const { repo, orgId } = await seedOrgRepo();
+    const setup = await seedShortfallJob(orgId, { publishedBy: "m1" }, repo);
+    await push(setup, { amount: 3_000, status: "succeeded", at: T3 });
+    expect(notified(setup)).toEqual([
+      { userId: "m1", event: { kind: "jobRefunded", jobId: setup.jobId } },
+      { userId: "creator", event: { kind: "jobRefunded", jobId: setup.jobId } },
+      { userId: "a2", event: { kind: "jobRefunded", jobId: setup.jobId } },
+    ]);
+    expect(errorSpy).not.toHaveBeenCalled();
+  });
+
+  it("publish 抛错：不抛出、只记一行日志，占位标成失败等派发轮重发；同一事件重放不再发", async () => {
+    const setup = await seedShortfallJob();
+    vi.spyOn(setup.notifier, "publish").mockRejectedValueOnce(
+      new TypeError("sink down"),
+    );
+    await expect(
+      push(setup, { amount: 3_000, status: "succeeded", at: T3 }),
+    ).resolves.toBeUndefined();
+    expect(notified(setup)).toEqual([]);
+    expect(errorSpy.mock.calls).toEqual([
+      [`notification jobRefunded ${setup.jobId}: TypeError`],
+    ]);
+    // 占位标成失败：派发轮每轮开头列得到、能重新占回重发
+    expect(
+      await setup.repo.listFailedJobRefundedNotices(10),
+    ).toEqual([{ jobId: setup.jobId, lastEntryId: setup.entryId }]);
+    // 同一事件重放：webhook 侧不重发（重发是派发轮的事）
+    await push(setup, { amount: 3_000, status: "succeeded", at: T3 });
+    expect(notified(setup)).toEqual([]);
+    expect(await setup.repo.reclaimJobRefundedNotice(setup.jobId, setup.entryId)).toBe(true);
+    expect(errorSpy).toHaveBeenCalledTimes(1);
+  });
+
+  it("企业单多个收件人里有一个 publish 抛错：其余收件人照发，整条占位标失败（下一轮重发）", async () => {
+    const { repo, orgId } = await seedOrgRepo();
+    const setup = await seedShortfallJob(orgId, { publishedBy: "m1" }, repo);
+    vi.spyOn(setup.notifier, "publish").mockRejectedValueOnce(
+      new TypeError("sink down"),
+    );
+    await expect(
+      push(setup, { amount: 3_000, status: "succeeded", at: T3 }),
+    ).resolves.toBeUndefined();
+    // 发布 Member 那一条失败了；两个管理员照发
+    expect(notified(setup)).toEqual([
+      { userId: "creator", event: { kind: "jobRefunded", jobId: setup.jobId } },
+      { userId: "a2", event: { kind: "jobRefunded", jobId: setup.jobId } },
+    ]);
+    expect(errorSpy.mock.calls).toEqual([
+      [`notification jobRefunded ${setup.jobId}: TypeError`],
+    ]);
+    expect(
+      await setup.repo.listFailedJobRefundedNotices(10),
+    ).toEqual([{ jobId: setup.jobId, lastEntryId: setup.entryId }]);
+  });
+
+  it("查收件人抛错：不抛出、只记一行日志，占位标成失败（没发出任何一条）", async () => {
+    const setup = await seedShortfallJob();
+    vi.spyOn(setup.repo, "getJob").mockRejectedValue(new TypeError("db down"));
+    await expect(
+      push(setup, { amount: 3_000, status: "succeeded", at: T3 }),
+    ).resolves.toBeUndefined();
+    expect(notified(setup)).toEqual([]);
+    expect(errorSpy.mock.calls).toEqual([
+      [`notification jobRefunded ${setup.jobId}: TypeError`],
+    ]);
+    expect(
+      await setup.repo.listFailedJobRefundedNotices(10),
+    ).toEqual([{ jobId: setup.jobId, lastEntryId: setup.entryId }]);
+  });
+
+  it("标失败占位这一步也抛错：不抛出，只多记一行日志（占位留在未标失败的状态，#3369 的已知缺口）", async () => {
+    const setup = await seedShortfallJob();
+    vi.spyOn(setup.notifier, "publish").mockRejectedValueOnce(
+      new TypeError("sink down"),
+    );
+    vi.spyOn(setup.repo, "markJobRefundedNoticeFailed").mockRejectedValue(
+      new TypeError("db down"),
+    );
+    await expect(
+      push(setup, { amount: 3_000, status: "succeeded", at: T3 }),
+    ).resolves.toBeUndefined();
+    expect(notified(setup)).toEqual([]);
+    expect(errorSpy.mock.calls).toEqual([
+      [`notification jobRefunded ${setup.jobId}: TypeError`],
+      [`notification jobRefunded ${setup.jobId}: TypeError`],
+    ]);
+  });
+
+  it("按 PaymentIntent 找 Job 抛错：不抛出、只记一行日志（还没查到 Job，以退款号定位）；事件照常落库，不发", async () => {
+    const setup = await seedShortfallJob();
+    vi.spyOn(setup.repo, "findJobIdByPaymentIntent").mockRejectedValue(
+      new TypeError("db down"),
+    );
+    await expect(
+      push(setup, { amount: 3_000, status: "succeeded", at: T3 }),
+    ).resolves.toBeUndefined();
+    expect(errorSpy.mock.calls).toEqual([
+      ["notification jobRefunded re_ext: TypeError"],
+    ]);
+    expect(notified(setup)).toEqual([]);
+    expect(await externalStatus(setup)).toBe("succeeded");
+  });
+
+  it("占位抛错：不抛出、只记一行日志（带 jobId），不发", async () => {
+    const setup = await seedShortfallJob();
+    vi.spyOn(setup.repo, "claimJobRefundedNotice").mockRejectedValue(
+      new TypeError("db down"),
+    );
+    await expect(
+      push(setup, { amount: 3_000, status: "succeeded", at: T3 }),
+    ).resolves.toBeUndefined();
+    expect(errorSpy.mock.calls).toEqual([
+      [`notification jobRefunded ${setup.jobId}: TypeError`],
+    ]);
+    expect(notified(setup)).toEqual([]);
+  });
+
+  it("不写账本、不改已有分录与退款记录：补发前后账本、网关退款、差额与拆分记录逐项相等", async () => {
+    const setup = await seedShortfallJob();
+    const ledgerBefore = await setup.repo.listLedgerEntries();
+    const refundsBefore = await setup.repo.listGatewayRefundOutcomes([setup.jobId]);
+    const partsBefore = await setup.repo.listGatewayRefundParts([setup.jobId]);
+    await push(setup, { amount: 3_000, status: "succeeded", at: T3 });
+    expect(notified(setup)).toEqual(oneNotice(setup));
+    expect(await setup.repo.listLedgerEntries()).toEqual(ledgerBefore);
+    expect(await setup.repo.listGatewayRefundOutcomes([setup.jobId])).toEqual(refundsBefore);
+    expect(await setup.repo.listGatewayRefundParts([setup.jobId])).toEqual(partsBefore);
+  });
+
+  it("查询次数：按 PI 找 Job 一次、额度按差额上的 PI 查一次、占位一次；pending 时一次都不查", async () => {
+    const setup = await seedShortfallJob();
+    const findByIntent = vi.spyOn(setup.repo, "findJobIdByPaymentIntent");
+    const external = vi.spyOn(setup.repo, "listExternalGatewayRefundEvents");
+    const claim = vi.spyOn(setup.repo, "claimJobRefundedNotice");
+    await push(setup, { amount: 3_000, status: "pending", at: T2 });
+    expect(findByIntent).not.toHaveBeenCalled();
+    await push(setup, { amount: 3_000, status: "succeeded", at: T3 });
+    expect(findByIntent.mock.calls).toEqual([["pi_1"]]);
+    expect(external).toHaveBeenCalledWith(["pi_1"]);
+    expect(claim.mock.calls).toEqual([[setup.jobId]]);
+    // 重放：状态已是 succeeded，不再查
+    await push(setup, { amount: 3_000, status: "succeeded", at: T3 });
+    expect(findByIntent).toHaveBeenCalledTimes(1);
+    expect(external).toHaveBeenCalledTimes(1);
+    expect(claim).toHaveBeenCalledTimes(1);
+  });
+
+  it("PaymentIntent 不属于任何 Job：不发、不报错", async () => {
+    const setup = await seedShortfallJob();
+    await push(setup, { paymentIntentId: "pi_none", amount: 3_000, status: "succeeded", at: T3 });
+    expect(notified(setup)).toEqual([]);
+    expect(errorSpy).not.toHaveBeenCalled();
+  });
+
+  // webhook 解析层已按 pi_ 前缀判过型（isStripeId），这里是第二道：形状
+  // 非法的 PI 在按 PI 找 Job 那一步被守卫挡下，当作不属于任何 Job。
+  it.each(allMaliciousStrings)(
+    "PaymentIntent 形状非法（$label）：当作不属于任何 Job，不发、不报错、不打日志",
+    async ({ value }) => {
+      const setup = await seedShortfallJob();
+      const claim = vi.spyOn(setup.repo, "claimJobRefundedNotice");
+      await expect(
+        push(setup, { paymentIntentId: value, amount: 3_000, status: "succeeded", at: T3 }),
+      ).resolves.toBeUndefined();
+      expect(notified(setup)).toEqual([]);
+      expect(claim).not.toHaveBeenCalled();
+      expect(errorSpy).not.toHaveBeenCalled();
+      // 这张 Job 的差额还在：没被占过位，派发轮末仍占得到
+      expect(await setup.repo.claimJobRefundedNotice(setup.jobId)).toBe(setup.entryId);
+    },
+  );
+
+  it("不传 notify：网关外 pending → succeeded 照常落库推进，不发通知也不报错", async () => {
+    const setup = await seedShortfallJob();
+    await recordGatewayRefundEvent(
+      { repo: setup.repo },
+      externalNotice({ amount: 3_000, status: "pending", at: T2 }),
+    );
+    await recordGatewayRefundEvent(
+      { repo: setup.repo },
+      externalNotice({ amount: 3_000, status: "succeeded", at: T3 }),
+    );
+    expect(notified(setup)).toEqual([]);
+    expect(await externalStatus(setup)).toBe("succeeded");
+    expect(errorSpy).not.toHaveBeenCalled();
+    // 没占过位：派发轮末仍占得到
+    expect(await setup.repo.claimJobRefundedNotice(setup.jobId)).toBe(setup.entryId);
   });
 });
 

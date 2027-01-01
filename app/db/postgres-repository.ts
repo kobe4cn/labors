@@ -2635,6 +2635,29 @@ export class PostgresRepository implements Repository {
     return rows.length === 0 ? undefined : topUpFromRow(rows[0]);
   }
 
+  async findJobIdByPaymentIntent(
+    paymentIntentId: string,
+  ): Promise<string | undefined> {
+    // 同 getTopUp（#325）：webhook 带来的 intent id 是不可信输入。
+    if (!isPlausibleId(paymentIntentId)) return undefined;
+    // 同 findJobIdByPhotoRef：列有唯一约束，limit 1 只是明示至多一行；
+    // 首次付款没命中才查 Top-up，最多两条走唯一索引的 SQL（#1101）
+    const payments = await this.db
+      .select({ jobId: schema.jobPayments.jobId })
+      .from(schema.jobPayments)
+      .where(eq(schema.jobPayments.paymentIntentId, paymentIntentId))
+      .limit(1);
+    if (payments.length > 0) {
+      return payments[0].jobId;
+    }
+    const topUps = await this.db
+      .select({ jobId: schema.topUps.jobId })
+      .from(schema.topUps)
+      .where(eq(schema.topUps.paymentIntentId, paymentIntentId))
+      .limit(1);
+    return topUps.length === 0 ? undefined : topUps[0].jobId;
+  }
+
   async getTopUpsByJobIds(
     jobIds: readonly string[],
   ): Promise<Map<string, TopUp[]>> {

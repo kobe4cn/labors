@@ -122,8 +122,10 @@ export async function action({
         // 不调网关、不触发派发——已退口径由下一轮退款派发读到。幂等靠
         // 表的主键（退款号）与终态 / 乱序守卫，重放不重复计入、不重复告警。
         // #2947：pending 退款确认成功时补发 jobRefunded 站内通知，
-        // notifier 用 getServerNotifier()——只写站内、不挂短信出口（写法
-        // 同 marketplace.server 里 refundDispatchRule 的接法）。
+        // #3848：网关外退款（Stripe 后台手工退）后来确认成功、差额被它
+        // 全部吸收时也补发。notifier 用 getServerNotifier()——只写站内、
+        // 不挂短信出口（写法同 marketplace.server 里 refundDispatchRule 的
+        // 接法）；通知侧自己兜住异常，不让 webhook 回 5xx。
         // #3782：存储里的状态是 succeeded、这笔 PaymentIntent 是一笔已生效
         // 的补付且累计退满时，把补付标成 refunded（Stripe 后台手工退的款
         // 只走这条路）。读库、标记抛错不 catch：回 500 让 Stripe 重投，事件

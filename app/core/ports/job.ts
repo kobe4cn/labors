@@ -658,6 +658,16 @@ export interface JobRepository {
    */
   getTopUpByPaymentIntent(paymentIntentId: string): Promise<TopUp | undefined>;
   /**
+   * 按 Payment Intent id 查它属于哪张 Job（#3848，webhook 只带 intent id
+   * 的路径）：先看首次付款（job_payments.payment_intent_id），没有再看
+   * Top-up（top_ups.payment_intent_id）；两列各自唯一，一个 intent 最多
+   * 对应一张 Job。没有 Job 持有它（或形状非法）返回 undefined。最多两
+   * 条按唯一索引查的 SQL，查询次数不随全表数据量增长（#1101）。
+   */
+  findJobIdByPaymentIntent(
+    paymentIntentId: string,
+  ): Promise<string | undefined>;
+  /**
    * 按一组 jobId 一次查出它们的全部 Top-up（#1101 查库次数约定：详情
    * 页与列表各只查一次，查询次数不随 Job 数增长）：key 是 jobId，
    * value 按创建顺序排（InMemory 按插入顺序，PG 按 seq），同一 Job 的

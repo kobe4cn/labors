@@ -2073,6 +2073,132 @@ describe("POST /payments/stripe/webhook：退款事件（#2130）", () => {
     expect(state.notifier!.items).toHaveLength(1);
   });
 
+  // #3848（#3717 的已知缺口）：Stripe 后台手工退的款先到 pending，派发按
+  // 余额封顶写下差额、轮末不发；之后 webhook 推来它的 succeeded，由路由
+  // 的通知接线按同一套吸收判断补发
+  it("网关外退款 pending → succeeded 且差额被全部吸收：都 200、给发单方补发恰好一条 jobRefunded；pending 当场与重放都不发（#3848）", async () => {
+    const route = await loadRoute();
+    const jobId = await seedPaidJob(route);
+    // Stripe 后台手工退 30.00（不带 ledgerEntryId → external）：先到 pending
+    const pending = refundEvent("refund.created", {
+      status: "pending",
+      created: CREATED + 60,
+    });
+    expect((await post(route, pending)).status).toBe(200);
+    expect(state.notifier!.items).toEqual([]);
+
+    // 派发按余额封顶：10_500 − 3_000 = 7_500，价格分录上写下 2_500 的差额
+    const entry = await appendRefundEntry(jobId, 10_000);
+    await dispatch();
+    expect(
+      (await state.repo!.listGatewayRefundOutcomes([jobId])).shortfalls.map(
+        (record) => [record.ledgerEntryId, record.shortfall],
+      ),
+    ).toEqual([[entry.id, 2_500]]);
+
+    const succeeded = refundEvent("refund.updated", {
+      status: "succeeded",
+      created: CREATED + 120,
+    });
+    expect((await post(route, succeeded)).status).toBe(200);
+    expect(
+      state.notifier!.items.map((item) => ({
+        userId: item.userId,
+        event: item.event,
+      })),
+    ).toEqual([{ userId: "r1", event: { kind: "jobRefunded", jobId } }]);
+
+    // 同一 succeeded 事件重放：webhook 仍 200，不重发
+    expect((await post(route, succeeded)).status).toBe(200);
+    expect(state.notifier!.items).toHaveLength(1);
+  });
+
+  it("两笔网关外退款：第一笔确认 30.00 时差额 45.00 只被吸收一部分、不发；第二笔确认 20.00 补齐后才发一条（#3848）", async () => {
+    const route = await loadRoute();
+    const jobId = await seedPaidJob(route);
+    // Stripe 后台手工退了两笔（30.00 与 20.00），先到的都是 pending
+    const manual = [
+      { id: "re_manual_3848_a", amount: 3_000 },
+      { id: "re_manual_3848_b", amount: 2_000 },
+    ];
+    for (const { id, amount } of manual) {
+      const pending = refundEvent("refund.created", {
+        id,
+        amount,
+        status: "pending",
+        created: CREATED + 60,
+      });
+      expect((await post(route, pending)).status).toBe(200);
+    }
+    // 派发按余额封顶：10_500 − 5_000 = 5_500，价格分录上写下 4_500 的差额
+    const entry = await appendRefundEntry(jobId, 10_000);
+    await dispatch();
+    expect(
+      (await state.repo!.listGatewayRefundOutcomes([jobId])).shortfalls.map(
+        (record) => [record.ledgerEntryId, record.shortfall],
+      ),
+    ).toEqual([[entry.id, 4_500]]);
+    expect(state.notifier!.items).toEqual([]);
+
+    // 第一笔 30.00 确认：4_500 没吸收完，不发
+    const [first, second] = manual;
+    expect(
+      (await post(route, refundEvent("refund.updated", {
+        id: first.id,
+        amount: first.amount,
+        status: "succeeded",
+        created: CREATED + 120,
+      }))).status,
+    ).toBe(200);
+    expect(state.notifier!.items).toEqual([]);
+
+    // 第二笔 20.00 确认：差额被吸收完，发一条
+    expect(
+      (await post(route, refundEvent("refund.updated", {
+        id: second.id,
+        amount: second.amount,
+        status: "succeeded",
+        created: CREATED + 180,
+      }))).status,
+    ).toBe(200);
+    expect(
+      state.notifier!.items.map((item) => ({
+        userId: item.userId,
+        event: item.event,
+      })),
+    ).toEqual([{ userId: "r1", event: { kind: "jobRefunded", jobId } }]);
+  });
+
+  it("网关外退款确认时通知发送失败：webhook 仍回 200、只打一行日志，占位标成失败等派发轮重发（#3848）", async () => {
+    const route = await loadRoute();
+    const jobId = await seedPaidJob(route);
+    await post(route, refundEvent("refund.created", {
+      status: "pending",
+      created: CREATED + 60,
+    }));
+    const entry = await appendRefundEntry(jobId, 10_000);
+    await dispatch();
+    vi.spyOn(state.notifier!, "publish").mockRejectedValueOnce(
+      new TypeError("sink down"),
+    );
+    const errorSpy = vi.spyOn(console, "error").mockImplementation(() => {});
+
+    const response = await post(route, refundEvent("refund.updated", {
+      status: "succeeded",
+      created: CREATED + 120,
+    }));
+
+    expect(response.status).toBe(200);
+    expect(errorSpy.mock.calls).toEqual([
+      [`notification jobRefunded ${jobId}: TypeError`],
+    ]);
+    expect(state.notifier!.items).toEqual([]);
+    // 占位标成失败：下一轮派发开头重新占回并重发
+    expect(await state.repo!.listFailedJobRefundedNotices(10)).toEqual([
+      { jobId, lastEntryId: entry.id },
+    ]);
+  });
+
   it("平台退款确认时通知发送失败：webhook 仍回 200、只打一行日志（完整文案），不叫 Stripe 重投（#2947 验收标准 2）", async () => {
     const route = await loadRoute();
     const jobId = await seedPaidJob(route);

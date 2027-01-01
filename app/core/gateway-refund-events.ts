@@ -25,6 +25,15 @@
 // 发一条。有差额记录时原样不发（#2947），#3717 起差额全部被 succeeded、
 // 未登记的网关外退款吸收的照常发（#3656 方案 A 读侧抵扣）。
 //
+// 网关外退款后来才确认成功时补发 jobRefunded（#3848，#3717 的已知缺口）：
+// 派发轮末只认当时已经 succeeded 的网关外退款，还在 pending 的不算；之后
+// Stripe 推来它的 pending → succeeded（首个事件就是 succeeded 也一样，
+// 派发轮从没给网关外退款发过），按 PaymentIntent 找回 Job、用同一套吸收
+// 判断，差额被全部吸收才算退完。发之前先占位（claimJobRefundedNotice，
+// 和派发轮共用）：事件重放、succeeded 后晚到的 pending（#3830 已挡）、
+// 派发轮末已经发过的都不重复发；发送失败标回失败占位，由派发轮重发。
+// 没有差额的 Job 不发（和以前一样），不写账本、不改已有分录。
+//
 // 退满的补付标 refunded（#3782，VAR-015 webhook 路径，ADR 0018）：Stripe
 // 后台手工退的款没有分录，派发路径（#3781）碰不到，由这里在事件落库、
 // 存储里的状态是 succeeded 时标；派发发出时网关回 pending、当时没标的
@@ -36,6 +45,8 @@ import { opsAlert } from "./ops-alert";
 import { succeededExternalByIntent } from "./refund-ledger";
 import type { Cents } from "./money";
 import type {
+  GatewayRefundPartRecord,
+  GatewayRefundRecord,
   GatewayRefundStatus,
   LedgerRepository,
   Notifier,
@@ -77,6 +88,7 @@ export interface GatewayRefundNotifyDeps {
   repo: Pick<
     Repository,
     | "findGatewayRefundJobId"
+    | "findJobIdByPaymentIntent"
     | "listGatewayRefundOutcomes"
     | "listGatewayRefundParts"
     | "listExternalGatewayRefundEvents"
@@ -84,8 +96,18 @@ export interface GatewayRefundNotifyDeps {
     | "getOrganization"
     | "getOrganizationMember"
     | "listOrganizationMembers"
+    | "claimJobRefundedNotice"
+    | "markJobRefundedNoticeFailed"
   >;
 }
+
+/** 判断一张 Job 退没退完要读的那几条查询（两个补发入口共用）。 */
+type RefundOutcomeReader = Pick<
+  Repository,
+  | "listGatewayRefundOutcomes"
+  | "listGatewayRefundParts"
+  | "listExternalGatewayRefundEvents"
+>;
 
 /**
  * 退满的补付标 refunded 的依赖（#3782）：同 notify 的写法，单独一组、
@@ -128,6 +150,20 @@ export async function recordGatewayRefundEvent(
     status === "succeeded"
   ) {
     await notifyRequesterOfGatewayRefund(deps.notify, event.refundId);
+  }
+  // 网关外退款确认成功（#3848）：和上面一样只看写入后存储里的 status，
+  // 首次转 succeeded 才查（previousStatus 已是 succeeded 的是重放）
+  if (
+    deps.notify !== undefined &&
+    origin === "external" &&
+    status === "succeeded" &&
+    previousStatus !== "succeeded"
+  ) {
+    await notifyAbsorbedShortfall(
+      deps.notify,
+      event.refundId,
+      event.paymentIntentId,
+    );
   }
   // 放在通知之后：通知只在「pending → succeeded 的迁移」时发、重投时不
   // 再发，标却每次 succeeded 都能补。反过来先标的话，标抛错让 webhook 回
@@ -190,12 +226,13 @@ async function markRefundedTopUp(
 }
 
 /**
- * 退款确认成功后给发单方一侧补发恰好一条 jobRefunded（#2947）。整段
+ * 平台退款确认成功后给发单方一侧补发恰好一条 jobRefunded（#2947）。整段
  * try/catch：通知只是附带效果，任何一步失败都不让 webhook 回 5xx（重投
  * 的旧事件被状态守卫挡住，不会再走到这里，重试也补不回来）；失败只打
  * 一行日志（写法同 refund-dispatch，不带金额、userId、错误 message）。
  * 收件人由 paymentRecipientsFor 现查：个人 Requester 只发本人，企业单
- * 发给发布 Member + 全部 Org Admin（去重，#3429）。
+ * 发给发布 Member + 全部 Org Admin（去重，#3429）。这里不占位，行为
+ * 不变：派发当场确认的退款由派发规则发，走不到这里。
  */
 async function notifyRequesterOfGatewayRefund(
   deps: GatewayRefundNotifyDeps,
@@ -210,59 +247,90 @@ async function notifyRequesterOfGatewayRefund(
     if (jobId === undefined) {
       return;
     }
-    // 只看这个 Job 已落库的退款：还有别的退款在途时等下一次事件再发
-    //（两笔 pending 时最后一笔确认的那次发，一条 Job 一条）。outcomes /
-    // parts 各一条 SQL，不查别的 Job（#1101）
+    // outcomes / parts 各一条 SQL，只查这张 Job（#1101）
     const [outcomes, parts] = await Promise.all([
       deps.repo.listGatewayRefundOutcomes([jobId]),
       deps.repo.listGatewayRefundParts([jobId]),
     ]);
-    if (
-      outcomes.refunds.some((r) => isUnsettledStatus(r.gatewayStatus)) ||
-      parts.some((part) => isUnsettledStatus(part.gatewayStatus))
-    ) {
+    if (hasUnsettledRefund(outcomes.refunds, parts)) {
       return;
     }
-    // 有差额时（#3717，#3656 方案 A 读侧抵扣）：每个 PI 的差额合计都被
-    // succeeded、未登记的网关外退款吸收才算退完、照常发；部分吸收或
-    // pending 未确认的不发。额度按 PI 汇总一次查出（只在有差额时多查
-    // 这一条 SQL，#1101）；recordedReferences 用上面已读的 refunds 与
-    // parts 的 reference——财务登记过的网关外退款已在落库记录里，同一
-    // 笔钱只算一次
-    const shortfallsByIntent = new Map<string, Cents>();
-    for (const record of outcomes.shortfalls) {
-      shortfallsByIntent.set(
-        record.paymentIntentId,
-        (shortfallsByIntent.get(record.paymentIntentId) ?? 0) + record.shortfall,
-      );
-    }
-    if (shortfallsByIntent.size > 0) {
-      const externalByIntent = succeededExternalByIntent(
-        await deps.repo.listExternalGatewayRefundEvents([
-          ...shortfallsByIntent.keys(),
-        ]),
-        new Set([
-          ...outcomes.refunds.map((refund) => refund.reference),
-          ...parts.map((part) => part.reference),
-        ]),
-      );
-      for (const [intentId, shortfall] of shortfallsByIntent) {
-        if (shortfall > (externalByIntent.get(intentId) ?? 0)) {
-          return;
-        }
-      }
-    }
-    const job = await deps.repo.getJob(jobId);
-    // 分录都来自这张 Job，正常查得到；查不到就算了，没有收件人可算
-    if (job === undefined) {
+    if (await hasUnabsorbedShortfall(deps.repo, outcomes, parts)) {
       return;
     }
-    const recipients = await paymentRecipientsFor(deps, job.requesterId, jobId);
-    for (const userId of recipients) {
+    await sendJobRefunded(deps, jobId);
+  } catch (error) {
+    console.error(
+      `notification jobRefunded ${jobId ?? refundId}: ${errorNameOf(error)}`,
+    );
+  }
+}
+
+/**
+ * 网关外退款确认成功后，差额被它全部吸收的 Job 补发恰好一条 jobRefunded
+ * （#3848，#3717 的已知缺口）。整段 try/catch：通知只是附带效果，任何
+ * 一步失败都不让 webhook 回 5xx，只打一行日志（同上）。
+ *
+ * 只在 Job 有退款差额时才走：网关外退款吸收的是派发退不出去的那部分，
+ * 没有差额的 Job 不发（和以前一致）。退没退完用和平台入口同一套判断
+ * （hasUnsettledRefund、hasUnabsorbedShortfall）：同 Job 的别的退款还在途
+ * 或已失败、差额只被吸收一部分的都不发，等后面的了结。
+ *
+ * 发且只发一次靠占位（claimJobRefundedNotice，和派发轮末共用同一张表）：
+ * 事件重放、succeeded 后晚到的 pending 到不了这里（状态守卫与
+ * previousStatus 判断），派发轮末已经发过的占不到位，都不重复发。发送
+ * 失败（查收件人或任一收件人 publish 抛错）把占位标失败，由派发轮每轮
+ * 开头重发（#3434，写法同 refund-dispatch）；不写账本、不改已有分录
+ * （#3656 方案 A：网关外退款只在读时抵扣）。
+ *
+ * 已知缺口、这里不处理：平台入口（notifyRequesterOfGatewayRefund，#2947）
+ * 不占位，它因为别的网关外退款吸收了差额而发过之后，同一 PaymentIntent
+ * 上又有一笔新的网关外退款确认成功时这里仍占得到位、会再发一条。要堵
+ * 得改平台入口的占位方式（#3848 明确平台退款行为不变），本票不做。
+ */
+async function notifyAbsorbedShortfall(
+  deps: GatewayRefundNotifyDeps,
+  refundId: string,
+  paymentIntentId: string,
+): Promise<void> {
+  // 同上：还没查到 Job 就抛错时，日志里以退款号顶替
+  let jobId: string | undefined;
+  try {
+    jobId = await deps.repo.findJobIdByPaymentIntent(paymentIntentId);
+    // 这笔 PaymentIntent 不属于任何 Job（或形状非法）：没有收件人可算
+    if (jobId === undefined) {
+      return;
+    }
+    const [outcomes, parts] = await Promise.all([
+      deps.repo.listGatewayRefundOutcomes([jobId]),
+      deps.repo.listGatewayRefundParts([jobId]),
+    ]);
+    // 没有差额：网关外退款吸收不了什么，不发，也不多查
+    if (outcomes.shortfalls.length === 0) {
+      return;
+    }
+    if (hasUnsettledRefund(outcomes.refunds, parts)) {
+      return;
+    }
+    if (await hasUnabsorbedShortfall(deps.repo, outcomes, parts)) {
+      return;
+    }
+    // null：已被占过（本入口发过、派发轮末发过），或该 Job 还有待派发
+    // 分录（派发轮发最后一轮时会发）——都不发
+    const claimed = await deps.repo.claimJobRefundedNotice(jobId);
+    if (claimed === null) {
+      return;
+    }
+    const delivered = await sendJobRefunded(deps, jobId);
+    if (!delivered) {
       try {
-        await deps.notifier.publish(userId, { kind: "jobRefunded", jobId });
+        await deps.repo.markJobRefundedNoticeFailed(jobId, claimed);
       } catch (error) {
-        console.error(`notification jobRefunded ${jobId}: ${errorNameOf(error)}`);
+        // 标记这一步抛错同样只记日志：占位留在未标失败的状态、不重发，
+        // 与派发轮末同一类已知缺口（#3369 的 decided）
+        console.error(
+          `notification jobRefunded ${jobId}: ${errorNameOf(error)}`,
+        );
       }
     }
   } catch (error) {
@@ -270,6 +338,95 @@ async function notifyRequesterOfGatewayRefund(
       `notification jobRefunded ${jobId ?? refundId}: ${errorNameOf(error)}`,
     );
   }
+}
+
+/**
+ * 这张 Job 还有没了结的退款：已落库的退款或拆分（gateway_refunds /
+ * gateway_refund_parts，带事件的最新状态）里有一笔在途（pending /
+ * requires_action）或已失败 / 取消。两个补发入口都先看它：在途的等最后
+ * 一笔确认的那次事件再发（两笔 pending 时发一条，一条 Job 一条）；失败
+ * 的等作废重派后的新退款确认（#2974）。
+ */
+function hasUnsettledRefund(
+  refunds: readonly Pick<GatewayRefundRecord, "gatewayStatus">[],
+  parts: readonly Pick<GatewayRefundPartRecord, "gatewayStatus">[],
+): boolean {
+  return [...refunds, ...parts].some((record) =>
+    isUnsettledStatus(record.gatewayStatus),
+  );
+}
+
+/**
+ * 这张 Job 的退款差额有没有被吸收完（#3717，#3656 方案 A 读侧抵扣）：按
+ * PaymentIntent 归集差额，逐个 PI 和 succeeded、未登记的网关外退款额度比
+ * （只认 succeeded；每行封顶到该行差额，结果和按 PI 比合计一样）。有一
+ * 个 PI 的差额超出额度就是没退完：部分吸收、pending 未确认、登记过的网关
+ * 外退款不算额度。没有差额记录时不算没吸收，也不多查；有差额时额度按
+ * PI 一次查出（多一条 SQL，#1101）。recordedReferences 用调用方已读的
+ * refunds 与 parts 的 reference——财务登记过的网关外退款已在落库记录
+ * 里，同一笔钱只算一次。
+ */
+async function hasUnabsorbedShortfall(
+  repo: RefundOutcomeReader,
+  outcomes: Awaited<ReturnType<Repository["listGatewayRefundOutcomes"]>>,
+  parts: readonly Pick<GatewayRefundPartRecord, "reference">[],
+): Promise<boolean> {
+  const shortfallsByIntent = new Map<string, Cents>();
+  for (const record of outcomes.shortfalls) {
+    shortfallsByIntent.set(
+      record.paymentIntentId,
+      (shortfallsByIntent.get(record.paymentIntentId) ?? 0) + record.shortfall,
+    );
+  }
+  if (shortfallsByIntent.size === 0) {
+    return false;
+  }
+  const externalByIntent = succeededExternalByIntent(
+    await repo.listExternalGatewayRefundEvents([...shortfallsByIntent.keys()]),
+    new Set([
+      ...outcomes.refunds.map((refund) => refund.reference),
+      ...parts.map((part) => part.reference),
+    ]),
+  );
+  return [...shortfallsByIntent].some(
+    ([intentId, shortfall]) => shortfall > (externalByIntent.get(intentId) ?? 0),
+  );
+}
+
+/**
+ * 给发单方一侧发一条 jobRefunded（不带金额）：所有收件人都发成功返回
+ * true；getJob 查不到也返回 true——分录都来自这张 Job，正常查得到，
+ * 查不到就是没有收件人可算，免得占位被反复重发。查收件人、每个 publish
+ * 各自兜住，只记一行日志（不带 userId、金额、错误 message），照旧发给
+ * 其余收件人；任一步失败返回 false，由调用方决定要不要标失败占位。
+ * 收件人由 paymentRecipientsFor 现查：个人 Requester 只发本人，企业单
+ * 发给发布 Member + 全部 Org Admin（去重，#3429）。
+ */
+async function sendJobRefunded(
+  deps: GatewayRefundNotifyDeps,
+  jobId: string,
+): Promise<boolean> {
+  let recipients: string[];
+  try {
+    const job = await deps.repo.getJob(jobId);
+    if (job === undefined) {
+      return true;
+    }
+    recipients = await paymentRecipientsFor(deps, job.requesterId, jobId);
+  } catch (error) {
+    console.error(`notification jobRefunded ${jobId}: ${errorNameOf(error)}`);
+    return false;
+  }
+  let delivered = true;
+  for (const userId of recipients) {
+    try {
+      await deps.notifier.publish(userId, { kind: "jobRefunded", jobId });
+    } catch (error) {
+      console.error(`notification jobRefunded ${jobId}: ${errorNameOf(error)}`);
+      delivered = false;
+    }
+  }
+  return delivered;
 }
 
 /** 错误类型名（Error 取 name，非 Error 取 typeof）：日志不打 message，可能含隐私。 */
