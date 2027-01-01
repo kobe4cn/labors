@@ -139,13 +139,19 @@ export default function AccountPage() {
   // 分支，落进「其余全部」的默认分支渲染 OperatorShell（运营导航与权限
   // 标签）。写法照 app/routes/home.tsx 的异常说明页。
   if (data.invalidRole) {
-    return (
-      <main className="container mx-auto flex flex-col items-center gap-6 px-4 py-24 text-center">
-        <InvalidRoleNotice lang={lang} />
-      </main>
-    );
+    return <InvalidRolePage lang={lang} />;
   }
   return <RoleAccountPage loaderData={data} />;
+}
+
+/** 角色无效时 /account 的整页内容（#3873）：与 / 的异常说明页同款，不带
+ * 任何角色外壳。 */
+function InvalidRolePage({ lang }: { lang: Lang }) {
+  return (
+    <main className="container mx-auto flex flex-col items-center gap-6 px-4 py-24 text-center">
+      <InvalidRoleNotice lang={lang} />
+    </main>
+  );
 }
 
 /** 有效角色的账号页：姓名表单 + 本角色的外壳。 */
@@ -238,8 +244,9 @@ function RoleAccountPage({ loaderData }: { loaderData: ValidRoleData }) {
   // 页面在三个角色布局之外，自己按角色选外壳（导航共用
   // app/ui/role-navs.ts，与布局同款）。/account 不是业务导航项，
   // activeKey 不匹配任何入口（高亮为空）。只认三个有效角色（显式白名单，
-  // #3873）：Operator 外壳不再给「其余全部」兜底——角色无效的账号在
-  // AccountPage 里就返回了异常说明，走不进这里。
+  // #3873）：Operator 外壳不再给「其余全部」兜底。loader 已经按 invalidRole
+  // 把角色无效的账号拦在 AccountPage 里，这里不依赖它——三个分支都不是时
+  // 落到函数末尾的异常说明，不进任何外壳。
   if (role === "worker") {
     return (
       <WorkerShell
@@ -293,4 +300,5 @@ function RoleAccountPage({ loaderData }: { loaderData: ValidRoleData }) {
       </OperatorShell>
     );
   }
+  return <InvalidRolePage lang={lang} />;
 }

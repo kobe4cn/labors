@@ -439,6 +439,54 @@ describe("/account 角色无效的已登录账号（#3873）", () => {
       expect(html).not.toContain('name="displayName"');
     },
   );
+
+  // 页面自己也认白名单，不依赖 loader 已经按 invalidRole 拦过（同
+  // 「权限判断不依赖路由层查过」）：loader 侧的判断哪天被改坏，白名单外的
+  // role 带着 invalidRole: false 到达页面时，也不能回落到运营端外壳。
+  // 所以绕过 loader、直接把这样的数据交给页面渲染。
+  it.each([
+    ["未知值", "supervisor"],
+    ["大小写不同", "Operator"],
+  ] as const)(
+    "页面自己认白名单：loader 数据里的角色是%s 却没标 invalidRole 时，同样只给异常说明，不进运营端外壳",
+    async (_label, role) => {
+      const { Page } = await loadRoute();
+      const html = renderPage(Page, {
+        lang: "en",
+        invalidRole: false,
+        role: role as unknown as UserRole,
+        userId: "dirty-role-1",
+        isFinance: false,
+        displayName: "Ada Lovelace",
+      });
+
+      // 先断言说明在场且唯一，后面的否定断言才不空过（#1101）。
+      expect(
+        html.match(
+          new RegExp(`<h1[^>]*>${t("en", "common.home.invalidRole.title")}</h1>`),
+        )?.length,
+      ).toBe(1);
+      expect(html.split('<form action="/logout" method="post">').length - 1).toBe(
+        1,
+      );
+      for (const mark of Object.values(SHELL_MARKS)) {
+        expect(html).not.toContain(mark);
+      }
+      expect(
+        html.split(`aria-label="${t("en", "operator.shell.navLabel")}"`).length -
+          1,
+      ).toBe(0);
+      expect(
+        permissionBadgeCount(html, t("en", "common.operator.permission.general")),
+      ).toBe(0);
+      expect(
+        permissionBadgeCount(html, t("en", "common.operator.permission.finance")),
+      ).toBe(0);
+      // 姓名原值不进这种异常说明页。
+      expect(html).not.toContain('name="displayName"');
+      expect(html).not.toContain("Ada Lovelace");
+    },
+  );
 });
 
 describe("/account action：保存与清空", () => {
