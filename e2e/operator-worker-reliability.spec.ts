@@ -16,8 +16,8 @@
 // operator.workers.$id.test.ts 与 render 测试覆盖，这里只串场景。
 //
 // 账号（号段 +6421000282xx，不与别的文件共用）整场各登录一次：发码有
-// 60 秒限频，too_soon 等出窗口重试（loginSoon，写法照
-// operator-worker-identity-hold）；换 context 用 storageState。
+// 60 秒限频，too_soon 等出窗口重试（e2e/support/login.ts 的
+// loginSoon）；换 context 用 storageState。
 import { expect, test, type Browser, type BrowserContext, type Page, type TestInfo } from "@playwright/test";
 
 import { FakeNotifier } from "../app/core/fakes";
@@ -27,7 +27,7 @@ import { disputes, pool, repo } from "./support/db";
 import { abandon, grab, publishE2eJobInWindow } from "./support/flow";
 import { pngSize } from "./support/job-map";
 import { switchLang } from "./support/lang";
-import { login } from "./support/login";
+import { loginSoon } from "./support/login";
 import { fullPageScreenshot } from "./support/screenshot";
 
 /** 本文件专用账号（新号段，避开既有场景的号段）。 */
@@ -88,26 +88,6 @@ async function ensureUser(input: {
     return;
   }
   await repo.createUser(input);
-}
-
-/**
- * login 的一层兜底（写法照 operator-worker-identity-hold）：发码有 60 秒
- * 限频，too_soon 没写挑战、没发短信，等出窗口重试一次即可，其余错误原样抛。
- */
-async function loginSoon(
-  page: Page,
-  phone: string,
-  redirectTo: string,
-): Promise<void> {
-  try {
-    await login(page, phone, redirectTo);
-  } catch (error) {
-    if (!String(error).includes("too_soon")) {
-      throw error;
-    }
-    await new Promise((resolve) => setTimeout(resolve, 61_000));
-    await login(page, phone, redirectTo);
-  }
 }
 
 /** 每个账号整场只登录一次：登录后存 storageState 给后面的 context 用。 */
