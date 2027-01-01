@@ -9150,6 +9150,194 @@ test.describe.serial("主链路", () => {
     }
   });
 
+  // #3709（#3662 拆 3）：企业单上标记 / 撤销 Worker 写审计，经运营「审计
+  // 记录」页可查。本场自建 Organization（requester-1 管理员 + 专用 Member）
+  // 和专用接单 Worker、general Operator。① Member 在企业单工单页收藏 →
+  // audit_log 恰好 +1，审计页最新一行「Worker mark set」：操作人是 Member、
+  // 主体是 Worker、对象是这条 Assignment、范围是该 Organization、理由「—」；
+  // 撤销 → 恰好 +1，最新一行「Worker mark removed」；拉黑 → 恰好 +1「Worker
+  // mark set」。② admin 改成收藏后，Member 直接 POST 改写 / 撤销得 403，
+  // 审计条数不变。③ 个人单上 requester-1 收藏、撤销，审计条数不变。
+  // ④ 审计页切中文：两个动作码显示「标记工人（收藏 / 拉黑）」「撤销工人标记」。
+  test("企业单上标记 / 撤销 Worker 写审计：Member 收藏、撤销、拉黑各 +1 条，403 与个人单不写，审计页中英文动作名（#3709）", async ({
+    browser,
+  }) => {
+    const orgName = "E2E Org Mark Audit 3709 Ltd";
+    const memberName = "E2E Mark Audit Member";
+    const workerName = "E2E Mark Audit Worker";
+    const organization = await seedE2eOrganization(orgName);
+    const member = await repo.createUser({
+      phone: "+642100037091",
+      role: "requester",
+      displayName: memberName,
+    });
+    await repo.addOrganizationMember({
+      orgId: organization.id,
+      userId: member.id,
+      role: "member",
+    });
+    await repo.createUser({
+      phone: "+642100037092",
+      role: "operator",
+      operatorPermission: "general",
+    });
+    // 新建的 Worker 接单：不占 worker-1 在主链路里的并发名额。
+    const grabber = await repo.createUser({
+      phone: "+642100037093",
+      role: "worker",
+      displayName: workerName,
+    });
+    const orgJob = await publishE2eJob(organization.id, "E2E org mark audit job");
+    const assignment = await grab(grabber.id, orgJob.id);
+    const personalJob = await publishE2eJob(
+      "requester-1",
+      "E2E personal mark audit job",
+    );
+    await grab(grabber.id, personalJob.id);
+    const orgJobPath = `/requester/jobs/${orgJob.id}`;
+    const personalJobPath = `/requester/jobs/${personalJob.id}`;
+
+    const auditCount = async () =>
+      Number(
+        (await pool.query<{ n: string }>("select count(*) as n from audit_log"))
+          .rows[0].n,
+      );
+    const latestRow = (p: Page) => p.locator("main tbody tr").first();
+    const expectLatest = (p: Page, actor: string, action: string) =>
+      expect(latestRow(p).getByRole("cell")).toHaveText([
+        /\S/,
+        actor,
+        action,
+        workerName,
+        `assignment ${assignment.id.slice(0, 8)}…`,
+        orgName,
+        "—",
+      ]);
+    const removeButton = (p: Page) => p.getByRole("button", { name: "Remove" });
+
+    const memberContext = await browser.newContext({
+      baseURL: process.env.E2E_BASE_URL,
+    });
+    const operatorContext = await browser.newContext({
+      baseURL: process.env.E2E_BASE_URL,
+    });
+    try {
+      const memberPage = await memberContext.newPage();
+      const operator = await operatorContext.newPage();
+      await login(operator, "+642100037092", "/operator/audit-log");
+      await expect(
+        operator.getByRole("heading", { level: 1, name: "Audit log" }),
+      ).toBeVisible();
+
+      // ① Member 收藏 → +1「Worker mark set」。
+      await login(memberPage, "+642100037091", orgJobPath);
+      await memberPage.goto(orgJobPath);
+      await waitForHydration(memberPage);
+      let before = await auditCount();
+      await memberPage
+        .getByRole("button", { name: "Favorite this worker" })
+        .click();
+      await expect(memberPage.getByText("Favorited", { exact: true })).toBeVisible();
+      await expect(removeButton(memberPage)).toBeVisible();
+      await expect.poll(auditCount).toBe(before + 1);
+      await operator.reload();
+      await expectLatest(operator, memberName, "Worker mark set");
+
+      // 撤销 → +1「Worker mark removed」。
+      before = await auditCount();
+      await waitForHydration(memberPage);
+      await removeButton(memberPage).click();
+      const block = memberPage.getByRole("button", { name: "Block this worker" });
+      await expect(block).toBeVisible();
+      await expect.poll(auditCount).toBe(before + 1);
+      await operator.reload();
+      await expectLatest(operator, memberName, "Worker mark removed");
+
+      // 拉黑 → +1「Worker mark set」。
+      before = await auditCount();
+      await waitForHydration(memberPage);
+      await block.click();
+      await expect(memberPage.getByText("Blocked", { exact: true })).toBeVisible();
+      await expect.poll(auditCount).toBe(before + 1);
+      await operator.reload();
+      await expectLatest(operator, memberName, "Worker mark set");
+      // 收尾本步：Member 撤掉自己的拉黑（+1 条 remove），给下一步留空。
+      await waitForHydration(memberPage);
+      await removeButton(memberPage).click();
+      await expect(block).toBeVisible();
+
+      // ② admin 的收藏 Member 改不了：POST 改写 / 撤销 403，审计条数不变。
+      await repo.setRequesterMark(
+        organization.id,
+        grabber.id,
+        "favorite",
+        "requester-1",
+      );
+      await memberPage.goto(orgJobPath);
+      await expect(memberPage.getByText("Favorited", { exact: true })).toBeVisible();
+      await expect(removeButton(memberPage)).toHaveCount(0);
+      before = await auditCount();
+      const statuses = await memberPage.evaluate(async () => {
+        const post = async (fields: Record<string, string>) =>
+          (
+            await fetch(location.pathname, {
+              method: "POST",
+              body: new URLSearchParams(fields),
+              redirect: "manual",
+            })
+          ).status;
+        return [
+          await post({ intent: "markWorker", kind: "block", markWorkerSeq: "1" }),
+          await post({ intent: "unmarkWorker", markWorkerSeq: "1" }),
+        ];
+      });
+      expect(statuses).toEqual([403, 403]);
+      expect(await auditCount()).toBe(before);
+
+      // ③ 个人单：requester-1 收藏、撤销，审计条数不变。单跑本用例时
+      // requesterPage 还没登录（同 #3708 用例补登录）。
+      const page = requesterPage!;
+      await page.goto(personalJobPath);
+      if (page.url().includes("/login")) {
+        await login(page, REQUESTER_PHONE, personalJobPath);
+        await page.goto(personalJobPath);
+      }
+      await waitForHydration(page);
+      before = await auditCount();
+      await page.getByRole("button", { name: "Favorite this worker" }).click();
+      await expect(removeButton(page)).toBeVisible();
+      await expect
+        .poll(async () => (await repo.listRequesterMarks("requester-1")).length)
+        .toBeGreaterThan(0);
+      await waitForHydration(page);
+      await removeButton(page).click();
+      await expect(
+        page.getByRole("button", { name: "Favorite this worker" }),
+      ).toBeVisible();
+      expect(await auditCount()).toBe(before);
+
+      // ④ 审计页中文动作名（最新两条企业单记录是 set、remove）。
+      await switchLang(operator, "zh-CN", "/operator/audit-log");
+      await expect(
+        operator.getByRole("heading", { level: 1, name: "审计记录" }),
+      ).toBeVisible();
+      const rows = operator.locator("main tbody tr");
+      await expect(rows.nth(0).getByRole("cell").nth(2)).toHaveText(
+        "撤销工人标记",
+      );
+      await expect(rows.nth(1).getByRole("cell").nth(2)).toHaveText(
+        "标记工人（收藏 / 拉黑）",
+      );
+    } finally {
+      await memberContext.close();
+      await operatorContext.close();
+      await repo.removeRequesterMark(organization.id, grabber.id);
+      await repo.removeRequesterMark("requester-1", grabber.id);
+      await cancelE2eJob(organization.id, orgJob.id);
+      await cancelE2eJob("requester-1", personalJob.id);
+    }
+  });
+
   // Job 照片按 Job 可见性对 Worker 放行（#2267，#1492 拆 4/6）：沙箱 /
   // 生产构建发布不了新单，Job 由 publishE2eJob 发（requester-1、
   // general-repair、Mount Wellington），照片经 e2ePhotoStore 放进 S3 桩。
