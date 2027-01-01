@@ -200,10 +200,23 @@ function addressLineOf(parts: Array<string | null>): string {
 
 /** 在地图中打开（#1522）：地址行下方的 Google Maps 跳转链接。新标签页
  *  打开、noopener noreferrer；地址只在用户点击时发给 Google，服务端不
- *  调 Google。放在地址所在的那个 <p> 里：两个链接文字相同，读屏软件靠
- *  同一行的地址标签（地址 / 送达地址）区分。点击区按 MASTER.md 做 44px
- *  高，下边的负外边距抵掉多出来的高度，卡片下内边距和别的卡一致。 */
-function OpenInMapsLink({ href, lang }: { href: string; lang: Lang }) {
+ *  调 Google。放在地址所在的那个 <p> 里。文字按用途分开（EXE-008，
+ *  #3833）：送货单的取货、送达地址各有一个链接，无障碍名称就是链接
+ *  自己的文字，读屏软件不用再靠同一行的地址标签区分；非送货单只有一个
+ *  「地址」链接，用默认文字。点击区按 MASTER.md 做 44px 高，下边的负
+ *  外边距抵掉多出来的高度，卡片下内边距和别的卡一致。 */
+function OpenInMapsLink({
+  href,
+  lang,
+  labelKey = "worker.assignment.openInMaps",
+}: {
+  href: string;
+  lang: Lang;
+  labelKey?:
+    | "worker.assignment.openInMaps"
+    | "worker.assignment.openPickupInMaps"
+    | "worker.assignment.openDropoffInMaps";
+}) {
   return (
     <a
       href={href}
@@ -211,7 +224,7 @@ function OpenInMapsLink({ href, lang }: { href: string; lang: Lang }) {
       rel="noopener noreferrer"
       className="mt-1 -mb-3 flex w-fit min-h-11 items-center font-medium text-primary hover:underline"
     >
-      {t(lang, "worker.assignment.openInMaps")}
+      {t(lang, labelKey)}
     </a>
   );
 }
@@ -2691,9 +2704,19 @@ export default function WorkerAssignmentPage() {
             {t(lang, "worker.assignment.address")}
             <span className="ml-2 text-foreground">{addressLine}</span>
             {/* 在地图中打开（#1522）：loader 只在有详细地址时下发链接，
-                Acceptance 之后地址行还在但链接是 null，不渲染。 */}
+                Acceptance 之后地址行还在但链接是 null，不渲染。送货单的
+                取货地址写明「取货」（#3833）；非送货单只有一个地址，用
+                默认文字。 */}
             {pickupMapUrl !== null && (
-              <OpenInMapsLink href={pickupMapUrl} lang={lang} />
+              <OpenInMapsLink
+                href={pickupMapUrl}
+                lang={lang}
+                labelKey={
+                  isDelivery
+                    ? "worker.assignment.openPickupInMaps"
+                    : undefined
+                }
+              />
             )}
           </p>
         </Card>
@@ -2713,9 +2736,14 @@ export default function WorkerAssignmentPage() {
             <p className="mt-1 text-sm text-muted-foreground">
               {t(lang, "worker.assignment.dropoffAddress")}
               <span className="ml-2 text-foreground">{dropoffLine}</span>
-              {/* 在地图中打开（#1522）：与取货地址的链接同写法。 */}
+              {/* 在地图中打开（#1522）：与取货地址的链接同写法。送达地址
+                  只有送货单才有，文字写明「送达」（#3833）。 */}
               {dropoffMapUrl !== null && (
-                <OpenInMapsLink href={dropoffMapUrl} lang={lang} />
+                <OpenInMapsLink
+                  href={dropoffMapUrl}
+                  lang={lang}
+                  labelKey="worker.assignment.openDropoffInMaps"
+                />
               )}
             </p>
           )}

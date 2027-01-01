@@ -1846,6 +1846,24 @@ describe("/worker/assignments/:assignmentId 页面：在地图中打开（#1522�
   const PICKUP_MAP_URL = `${MAPS}12%20Main%20Street%2C%20Mt%20Wellington%2C%20Auckland%2C%201060`;
   const DROPOFF_MAP_URL = `${MAPS}128%20Ponsonby%20Road%2C%20Ponsonby%2C%20Auckland%2C%201011`;
 
+  /** 地图链接的文字（#3833，EXE-008）：送货单的取货、送达各写明用途，
+   *  读屏和肉眼才分得开；不带用途的那条只给非送货单（只有一个
+   *  「Address」）用。 */
+  const OPEN_IN_MAPS = { en: "Open in Maps", "zh-CN": "在地图中打开" };
+  const OPEN_PICKUP_IN_MAPS = {
+    en: "Open pickup in Maps",
+    "zh-CN": "在地图中打开取货地址",
+  };
+  const OPEN_DROPOFF_IN_MAPS = {
+    en: "Open drop-off in Maps",
+    "zh-CN": "在地图中打开送达地址",
+  };
+  const MAP_LINK_TEXTS = [
+    OPEN_IN_MAPS,
+    OPEN_PICKUP_IN_MAPS,
+    OPEN_DROPOFF_IN_MAPS,
+  ].flatMap((names) => Object.values(names));
+
   /** 已 Grab 的送货单：取货、送达都是完整地址，各有链接。 */
   const GRABBED_DELIVERY = {
     status: "grabbed",
@@ -1867,9 +1885,11 @@ describe("/worker/assignments/:assignmentId 页面：在地图中打开（#1522�
     dropoffMapUrl: DROPOFF_MAP_URL,
   };
 
-  /** 渲染结果里的 Google Maps 链接，按 <a> 元素逐个取 href / target /
-   *  rel / 文字（不在整段 HTML 里搜字）；别的 <a> 不算。
-   *  renderToStaticMarkup 把属性里的 & 转义成 &amp;，先还原。 */
+  /** 渲染结果里的地图链接，按 <a> 元素逐个取 href / target / rel / 文字
+   *  （不在整段 HTML 里搜字）；别的 <a> 不算。按「href 指向 Google Maps
+   *  或文字是地图链接的几种文案」认：渲染链接的条件被改坏时 href 会丢、
+   *  文字还在，同样算渲染了链接。renderToStaticMarkup 把属性里的 & 转义
+   *  成 &amp;，先还原。 */
   function mapLinksOf(html: string) {
     return [
       ...html.replaceAll("&amp;", "&").matchAll(/<a\b([^>]*)>([\s\S]*?)<\/a>/g),
@@ -1885,7 +1905,11 @@ describe("/worker/assignments/:assignmentId 页面：在地图中打开（#1522�
           text: (match[2] ?? "").replace(/<[^>]*>/g, ""),
         };
       })
-      .filter((link) => link.href.startsWith("https://www.google.com/maps/"));
+      .filter(
+        (link) =>
+          link.href.startsWith("https://www.google.com/maps/") ||
+          MAP_LINK_TEXTS.some((text) => text === link.text),
+      );
   }
 
   /** 含某段文字的 <p> 元素（地址标签和地址在同一行）：断言链接紧跟在
@@ -1896,24 +1920,29 @@ describe("/worker/assignments/:assignmentId 页面：在地图中打开（#1522�
       .filter((paragraph) => paragraph.includes(text));
   }
 
-  it("送货单（已 Grab）：取货、送达地址旁各一个 Open in Maps，新标签页打开、带 noopener noreferrer", async () => {
+  it("送货单（已 Grab）：取货地址旁的链接是「Open pickup in Maps」、送达地址旁的链接是「Open drop-off in Maps」，各 1 个，新标签页打开、带 noopener noreferrer", async () => {
     const { Page } = await loadAssignment();
     const html = renderPage(Page, GRABBED_DELIVERY);
 
+    // 两个链接的文字不同，无障碍名称就是各自的文字。整页的地图链接
+    // 恰好这两个，文字里不带用途的「Open in Maps」一个也没有。
     expect(mapLinksOf(html)).toEqual([
       {
         href: PICKUP_MAP_URL,
         target: "_blank",
         rel: "noopener noreferrer",
-        text: "Open in Maps",
+        text: OPEN_PICKUP_IN_MAPS.en,
       },
       {
         href: DROPOFF_MAP_URL,
         target: "_blank",
         rel: "noopener noreferrer",
-        text: "Open in Maps",
+        text: OPEN_DROPOFF_IN_MAPS.en,
       },
     ]);
+    expect(
+      mapLinksOf(html).filter((link) => link.text === OPEN_IN_MAPS.en),
+    ).toHaveLength(0);
 
     // 链接紧跟在各自的地址旁：取货地址、送达地址各只出现一次，链接
     // 分别在它们所在的那一行里。
@@ -1929,7 +1958,7 @@ describe("/worker/assignments/:assignmentId 页面：在地图中打开（#1522�
     ]);
   });
 
-  it("非送货单（已 Grab）：只有取货地址旁的一个链接", async () => {
+  it("非送货单（已 Grab）：只有「Address」旁的一个链接，文字仍是「Open in Maps」", async () => {
     const { Page } = await loadAssignment();
     const html = renderPage(Page, {
       status: "grabbed",
@@ -1938,13 +1967,20 @@ describe("/worker/assignments/:assignmentId 页面：在地图中打开（#1522�
       pickupMapUrl: PICKUP_MAP_URL,
     });
 
-    expect(mapLinksOf(html)).toEqual([
+    // 地址行存在且唯一，链接在它里面——后面的「只有这一个」才不会空过。
+    const pickupLines = paragraphsContaining(html, PICKUP_ADDRESS);
+    expect(pickupLines).toHaveLength(1);
+    expect(mapLinksOf(pickupLines[0]!)).toEqual([
       {
         href: PICKUP_MAP_URL,
         target: "_blank",
         rel: "noopener noreferrer",
-        text: "Open in Maps",
+        text: OPEN_IN_MAPS.en,
       },
+    ]);
+    // 整页的地图链接只有这一个：没有写明取货 / 送达用途的文字。
+    expect(mapLinksOf(html).map((link) => link.text)).toEqual([
+      OPEN_IN_MAPS.en,
     ]);
   });
 
@@ -1965,21 +2001,48 @@ describe("/worker/assignments/:assignmentId 页面：在地图中打开（#1522�
     });
 
     // 先断言地址行存在且唯一，否则下面的「没有链接」会空过。链接按
-    // 「指向 Google Maps 或文字是 Open in Maps」认：去掉 null 判断时 href
-    // 会丢、文字还在，同样算渲染了链接。
+    // 「指向 Google Maps 或文字是地图链接的文案」认：去掉 null 判断时
+    // href 会丢、文字还在，同样算渲染了链接。
     expect(paragraphsContaining(html, "Mt Wellington, Auckland")).toHaveLength(1);
     expect(mapLinksOf(html)).toEqual([]);
-    expect(html).not.toContain("Open in Maps");
   });
 
-  it("zh-CN：两个链接的文字都是「在地图中打开」", async () => {
+  it("zh-CN：取货地址旁的链接是「在地图中打开取货地址」、送达地址旁的链接是「在地图中打开送达地址」，各 1 个", async () => {
     const { Page } = await loadAssignment();
     const html = renderPage(Page, { ...GRABBED_DELIVERY, lang: "zh-CN" });
 
-    expect(mapLinksOf(html).map((link) => link.text)).toEqual([
-      "在地图中打开",
-      "在地图中打开",
+    expect(mapLinksOf(html)).toEqual([
+      {
+        href: PICKUP_MAP_URL,
+        target: "_blank",
+        rel: "noopener noreferrer",
+        text: OPEN_PICKUP_IN_MAPS["zh-CN"],
+      },
+      {
+        href: DROPOFF_MAP_URL,
+        target: "_blank",
+        rel: "noopener noreferrer",
+        text: OPEN_DROPOFF_IN_MAPS["zh-CN"],
+      },
     ]);
+    // 文字里不带用途的「在地图中打开」一个也没有（上面已断言两个链接
+    // 都在）。
+    expect(
+      mapLinksOf(html).filter((link) => link.text === OPEN_IN_MAPS["zh-CN"]),
+    ).toHaveLength(0);
+
+    // 链接紧跟在各自的地址旁：取货地址、送达地址各只出现一次，链接
+    // 分别在它们所在的那一行里。
+    const pickupLines = paragraphsContaining(html, PICKUP_ADDRESS);
+    const dropoffLines = paragraphsContaining(html, DROPOFF_ADDRESS);
+    expect(pickupLines).toHaveLength(1);
+    expect(dropoffLines).toHaveLength(1);
+    expect(
+      mapLinksOf(pickupLines[0]!).map((link) => link.text),
+    ).toEqual([OPEN_PICKUP_IN_MAPS["zh-CN"]]);
+    expect(
+      mapLinksOf(dropoffLines[0]!).map((link) => link.text),
+    ).toEqual([OPEN_DROPOFF_IN_MAPS["zh-CN"]]);
   });
 });
 
