@@ -167,11 +167,16 @@ async function runBackfill(
     [input.ledgerEntryId],
   );
   if (existingParts.rows.length > 0) return rejected("alreadyInRefundParts");
-  // 路径口径同 refund-dispatch：分录 at 之前已 applied、带 PI 的 Top-up
-  // 存在即走拆分路径。拆分路径的第一笔没落下记录时还没有 parts，只查
-  // parts 挡不住。
+  // 路径口径同 refund-dispatch：分录 at 之前已生效、带 PI 的 Top-up 存在
+  // 即走拆分路径。拆分路径的第一笔没落下记录时还没有 parts，只查 parts
+  // 挡不住。「已生效」的口径同 isEffectiveTopUp（app/core/refund-ledger.ts，
+  // #3780）：applied_at 不为空且状态是 applied 或 refunded——生效后退满
+  // 标成 refunded 的 Top-up 仍是资金来源，按它收过钱的分录照样走拆分路径；
+  // 生效时间读 applied_at，不读 updated_at（退满时它被改成当前时间）。本
+  // 文件不带 import，状态列表照 EFFECTIVE_TOP_UP_STATUSES 写在这里，
+  // 改一处要同时改另一处。
   const splitSource = await client.query(
-    "SELECT 1 FROM top_ups t JOIN ledger_entries e ON e.job_id = t.job_id WHERE e.id = $1 AND t.status = 'applied' AND t.payment_intent_id IS NOT NULL AND t.updated_at <= e.at LIMIT 1",
+    "SELECT 1 FROM top_ups t JOIN ledger_entries e ON e.job_id = t.job_id WHERE e.id = $1 AND t.applied_at IS NOT NULL AND t.status IN ('applied', 'refunded') AND t.payment_intent_id IS NOT NULL AND t.applied_at <= e.at LIMIT 1",
     [input.ledgerEntryId],
   );
   if (splitSource.rows.length > 0) return rejected("fundingSplitEntry");

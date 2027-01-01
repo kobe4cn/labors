@@ -6948,6 +6948,149 @@ test.describe.serial("主链路", () => {
     await cancelE2eJob("requester-1", zh.job.id);
   });
 
+  // 生效后退满的补付按「已生效」认（#3780，VAR-015，ADR 0018）：#3781 /
+  // #3782 会把退满的补付标成 refunded（markTopUpRefunded 只改状态与
+  // updated_at，applied_at 原样保留）。同上一条的流程，确认框开着时
+  // 补付先生效、再被标成 refunded：再点确认仍回 409「无法放弃」。运营
+  // 资金流水里这笔补付的行（收款、服务费两行）在 refunded 前后完全相同（时间取 applied_at，
+  // 不随 updated_at 变成退款时刻、不变回首付行）。反面：补付没生效就被
+  // 退回（applied_at 为空）的，放弃照旧 302 回本页、不出提示。
+  test("生效后退满（refunded）的补付：放弃仍提示「无法放弃」，运营流水补付行前后不变；未生效就退回的照旧回本页（#3780）", async () => {
+    const page = requesterPage!;
+    // 整条主链路跑时前面的步骤已登录；单跑本条（--grep "#3780"）时补登。
+    await page.goto("/requester/jobs");
+    if (new URL(page.url()).pathname === "/login") {
+      await login(page, REQUESTER_PHONE, "/requester/jobs");
+    }
+    const abandonName = "Abandon top-up";
+    const alreadyPaid =
+      "This top-up has already been paid, so it can no longer be abandoned";
+    const openAbandonDialog = async (jobId: string) => {
+      await page.goto(`/requester/jobs/${jobId}`);
+      const abandon = page.getByRole("button", { name: abandonName });
+      await expect(abandon).toHaveCount(1);
+      await abandon.click();
+      const dialog = page.getByRole("dialog");
+      await expect(dialog).toBeVisible();
+      return dialog;
+    };
+    const confirmAbandon = async (jobId: string, dialog: Locator) => {
+      const response = page.waitForResponse(
+        (r) =>
+          r.request().method() === "POST" &&
+          new URL(r.url()).pathname.startsWith(`/requester/jobs/${jobId}`),
+      );
+      await dialog.getByRole("button", { name: abandonName }).click();
+      return (await response).status();
+    };
+
+    const job = await publishE2eJob(
+      "requester-1",
+      "E2E abandon refunded top-up job",
+    );
+    const topUp = await repo.savePendingTopUp({
+      jobId: job.id,
+      kind: "price_change",
+      newPrice: assertCents(15000),
+      amount: assertCents(3000),
+      fee: assertCents(150),
+    });
+    const intentId = `pi_e2e3780${Date.now()}`;
+    await repo.setTopUpPaymentIntent(topUp.id, intentId);
+    const dialog = await openAbandonDialog(job.id);
+    await confirmLateTopUp(topUp.id, intentId);
+    const applied = await repo.getTopUp(topUp.id);
+    expect(applied?.status).toBe("applied");
+    expect(applied?.appliedAt).toBeInstanceOf(Date);
+
+    // 运营流水：先记下 applied 时整张表，补付三行带 Top-up 前缀。
+    const finance = await ledgerFinance();
+    await finance.goto(`/operator/jobs/${job.id}/ledger`);
+    const ledgerRows = finance.getByRole("table").locator("tbody tr");
+    const topUpTypeCells = ledgerRows
+      .locator("td:nth-child(2)")
+      .filter({ hasText: /^Top-up · / });
+    await expect(topUpTypeCells).toHaveText([
+      "Top-up · Job Price",
+      "Top-up · Service Fee",
+    ]);
+    await expect(
+      ledgerRows.filter({ hasText: "Top-up · Job Price" }),
+    ).toContainText("NZ$30.00");
+    const rowsWhileApplied = await ledgerRows.allInnerTexts();
+
+    // 退满：状态 refunded、applied_at 不变、updated_at 晚于 applied_at。
+    expect(await repo.markTopUpRefunded(topUp.id, "re_e2e3780")).toBe(true);
+    const refunded = await repo.getTopUp(topUp.id);
+    expect(refunded?.status).toBe("refunded");
+    expect(refunded?.appliedAt?.getTime()).toBe(applied!.appliedAt!.getTime());
+    expect(refunded!.updatedAt.getTime()).toBeGreaterThan(
+      applied!.appliedAt!.getTime(),
+    );
+    await finance.reload();
+    await expect(topUpTypeCells).toHaveText([
+      "Top-up · Job Price",
+      "Top-up · Service Fee",
+    ]);
+    expect(await ledgerRows.allInnerTexts()).toEqual(rowsWhileApplied);
+
+    // 发单方：确认框是 pending 时打开的，现在补付已退满，放弃仍 409。
+    const ledgerBefore = (await repo.listLedgerEntries()).filter(
+      (e) => e.jobId === job.id,
+    ).length;
+    expect(await confirmAbandon(job.id, dialog)).toBe(409);
+    await expect(
+      page.getByRole("alert").filter({ hasText: alreadyPaid }),
+    ).toBeVisible();
+    await expect(page).toHaveURL(new RegExp(`/requester/jobs/${job.id}$`));
+    expect((await repo.getTopUp(topUp.id))?.status).toBe("refunded");
+    expect((await repo.getJob(job.id))?.price).toBe(15000);
+    expect(
+      (await repo.listLedgerEntries()).filter((e) => e.jobId === job.id)
+        .length,
+    ).toBe(ledgerBefore);
+
+    // 反面：pending 补付没生效就被退回（applied_at 为空），放弃照旧
+    // 回本页：没有「无法放弃」提示、待补付消失、价格不变。
+    const unappliedJob = await publishE2eJob(
+      "requester-1",
+      "E2E abandon unapplied refunded top-up job",
+    );
+    const unapplied = await repo.savePendingTopUp({
+      jobId: unappliedJob.id,
+      kind: "price_change",
+      newPrice: assertCents(15000),
+      amount: assertCents(3000),
+      fee: assertCents(150),
+    });
+    await repo.setTopUpPaymentIntent(
+      unapplied.id,
+      `pi_e2e3780u${Date.now()}`,
+    );
+    const unappliedDialog = await openAbandonDialog(unappliedJob.id);
+    expect(await repo.markTopUpRefunded(unapplied.id, "re_e2e3780u")).toBe(
+      true,
+    );
+    expect((await repo.getTopUp(unapplied.id))?.appliedAt).toBeUndefined();
+    // 回跳经单次 fetch 封装，状态码不固定；只要求不是 4xx / 5xx。
+    expect(
+      await confirmAbandon(unappliedJob.id, unappliedDialog),
+    ).toBeLessThan(400);
+    await expect(
+      page.getByText("Top-up pending", { exact: true }).filter({
+        visible: true,
+      }),
+    ).toHaveCount(0);
+    await expect(page.getByText(alreadyPaid)).toHaveCount(0);
+    await expect(page).toHaveURL(
+      new RegExp(`/requester/jobs/${unappliedJob.id}$`),
+    );
+    expect((await repo.getJob(unappliedJob.id))?.price).toBe(12000);
+
+    await cancelE2eJob("requester-1", job.id);
+    await cancelE2eJob("requester-1", unappliedJob.id);
+  });
+
   // 补付权限（#2353，#2172 拆 3/4，ADR 0010 / 0018）：Organization 单的
   // Price Change 待补付——admin（requester-1）看到「去付款」「放弃补付」，
   // 放弃确认框写明这笔待补付的金额（差额 NZ$30 + Service Fee NZ$1.50 =

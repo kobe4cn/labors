@@ -288,11 +288,14 @@ export function jobLedgerTypeKey(memo: string): JobLedgerTypeKey {
 /** 价格补付行判定（#3499）：价格 Top-up 到账生效时，confirmTopUp 写下的
  *  三笔收款分录与首付的 memo 完全相同（"Secured Amount" / "Service Fee" /
  *  "Payment Fee"），也没有 topUpId 之类关联字段可认——唯一稳定信号是
- *  时间：ports/job.ts 保证 Top-up 的 updatedAt（= applyTopUpPriceChange
- *  写进 updated_at 的 appliedAt）与同一事务里分录的 at 取自同一次读
- *  时钟，毫秒相等。topUpAtMs 由 loader 一次查出本 Job 的 Top-up、只收
- *  kind = price_change 且 status = applied 的生效时刻（getTime() 毫秒
- *  值），pending / void / refunded 与 Variation Top-up（#3523）都不收。
+ *  时间：ports/job.ts 保证 Top-up 的 appliedAt（applyTopUpPriceChange
+ *  写进 applied_at 的生效时刻，#3779）与同一事务里分录的 at 取自同
+ *  一次读时钟，毫秒相等。topUpAtMs 由 loader 一次查出本 Job 的 Top-up、
+ *  只收 kind = price_change 且已生效的 Top-up 的 appliedAt（getTime()
+ *  毫秒值；口径同 isEffectiveTopUp，#3780：appliedAt 不为空且状态是
+ *  applied 或 refunded——生效后退满的补付照样算，所以不读退满时会被
+ *  改掉的 updatedAt），没生效过的（pending / void / 未生效就退回的
+ *  refunded）与 Variation Top-up（#3523）都不收。
  *  三个条件同时满足才算补付：来自 REQUESTER 账户、类型是首付三件
  *  （securedAmount / serviceFee / paymentFee）、at 毫秒值在集合里。
  *  注意不按 memo 识别：以 "Top-up " 开头的分录（typeKey = topUp）生产

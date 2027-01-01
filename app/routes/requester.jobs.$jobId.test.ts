@@ -10907,6 +10907,58 @@ describe("/requester/jobs/:jobId action：放弃补付（#2294）", () => {
     expect(detail.pendingTopUp).toBeNull();
   });
 
+  // 生效后退满（#3781 / #3782 把补付标成 refunded）：这笔钱入过账、
+  // 价格在生效那一刻已经变过，「无法放弃」的提示不能因为之后退了钱就
+  // 消失。markTopUpRefunded 把 updatedAt 改成当前时间、appliedAt 原样保留
+  // ——只认 status = applied 的话这里会静默 302 跳回本页。
+  it("补付生效后又退满（refunded）再放弃（带 topUpId）：和 applied 时一样 409 topUpError=abandonFailed，价格与账本不动（#3780）", async () => {
+    const routes = await loadRoutes();
+    const { requesterJobDetail, marketplace } = routes;
+    const { job, cookie, pending } = await seedPendingTopUp(routes);
+    const repo = workerRouteState.repo!;
+    // webhook 抢先到账（与 webhook 同一命令 confirmTopUp）：价格推进成
+    // 新价、写了账本分录。
+    await marketplace.confirmTopUp(pending.id, pending.paymentIntentId!);
+    // 之后整笔退满：标成 refunded，生效时刻 appliedAt 留着不动。
+    expect(await repo.markTopUpRefunded(pending.id, "re_topup_1")).toBe(true);
+    // 前提：状态是 refunded 且生效过（appliedAt 不为空）——只有状态、
+    // 没有 appliedAt 的 refunded 走的是另一条用例（幂等回退 302）。
+    expect(await repo.getTopUp(pending.id)).toMatchObject({
+      status: "refunded",
+      appliedAt: expect.any(Date),
+    });
+    const priceAfterRefund = (await repo.getJob(job.id))!.price;
+    const ledgerAfterRefund = await jobLedger(job.id);
+
+    const result = await requesterJobDetail.action(
+      formActionArgs(
+        job.id,
+        { intent: "abandonTopUp", topUpId: pending.id },
+        { Cookie: cookie },
+      ),
+    );
+
+    // 不是 302：页面不跳，和 applied 时一样 409 带机器码。
+    expect(result).not.toBeInstanceOf(Response);
+    const data = result as {
+      data: { topUpError: string };
+      init: ResponseInit;
+    };
+    expect(data.init.status).toBe(409);
+    expect(data.data.topUpError).toBe("abandonFailed");
+    // 放弃请求一个字都不动：补付仍是 refunded，价格与账本都是提交前的样子。
+    expect(await repo.getTopUp(pending.id)).toMatchObject({
+      status: "refunded",
+    });
+    expect((await repo.getJob(job.id))!.price).toBe(priceAfterRefund);
+    expect(await jobLedger(job.id)).toEqual(ledgerAfterRefund);
+    // 详情页也不下发待补付（refunded 不下发），提示靠 409 数据渲染。
+    const detail = (await requesterJobDetail.loader(
+      getDetailLoaderArgs(job.id, { Cookie: cookie }),
+    )) as { pendingTopUp: unknown };
+    expect(detail.pendingTopUp).toBeNull();
+  });
+
   it("topUpId 指向别的 Job 的 applied 补付：仍 302 回本页，不泄露别人补付的状态（#3407）", async () => {
     const routes = await loadRoutes();
     const { requesterJobDetail, marketplace } = routes;
@@ -10974,6 +11026,41 @@ describe("/requester/jobs/:jobId action：放弃补付（#2294）", () => {
     expect(await workerRouteState.repo!.getTopUp(pending.id)).toMatchObject({
       status: "void",
     });
+  });
+
+  // 反面（#3780）：没生效就退回的补付状态也是 refunded，但没有
+  // appliedAt——钱没入过账、价格没变，没有「无法放弃」可提示。只看状态
+  // 列表（refunded 算生效）会把它误判成 409。
+  it("没生效就退回的补付（refunded、appliedAt 为空）带 topUpId 再放弃：不受影响，照旧幂等回退 302 回本页（#3780）", async () => {
+    const routes = await loadRoutes();
+    const { requesterJobDetail } = routes;
+    const { job, cookie, pending } = await seedPendingTopUp(routes);
+    const repo = workerRouteState.repo!;
+    // 一直没到账生效，钱直接退回：pending → refunded，不经过 applied。
+    expect(await repo.markTopUpRefunded(pending.id, "re_topup_2")).toBe(true);
+    // 前提：状态是 refunded 但从没生效（appliedAt 没有键）。
+    expect(await repo.getTopUp(pending.id)).toMatchObject({
+      status: "refunded",
+    });
+    expect((await repo.getTopUp(pending.id))!.appliedAt).toBeUndefined();
+    const ledgerBefore = await jobLedger(job.id);
+
+    const result = (await requesterJobDetail.action(
+      formActionArgs(
+        job.id,
+        { intent: "abandonTopUp", topUpId: pending.id },
+        { Cookie: cookie },
+      ),
+    )) as Response;
+
+    // 和 void、查不到一样按幂等成功回本页，不是 409。
+    expect(result.status).toBe(302);
+    expect(result.headers.get("Location")).toBe(`/requester/jobs/${job.id}`);
+    expect(await repo.getTopUp(pending.id)).toMatchObject({
+      status: "refunded",
+    });
+    expect((await repo.getJob(job.id))!.price).toBe(12000);
+    expect(await jobLedger(job.id)).toEqual(ledgerBefore);
   });
 
   it("带的 topUpId 已 applied、但本单又有新的 pending 且网关取消抛错：照常抛出，不映射成「已付款」（#3407 审核补充）", async () => {

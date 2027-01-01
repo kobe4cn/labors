@@ -19,6 +19,7 @@ import type { Route } from "./+types/operator.jobs.$jobId.ledger";
 
 import { requireOperator } from "../auth/session.server";
 import { getServerDisputes } from "../core/marketplace.server";
+import { isEffectiveTopUp } from "../core/refund-ledger";
 import { getServerRepository } from "../db/repository.server";
 import { t, type Lang, type MessageKey } from "../i18n";
 import { formatDateTime } from "../i18n/datetime";
@@ -97,20 +98,20 @@ export async function loader({ request, params }: Route.LoaderArgs) {
       ),
     )
   ).flat();
-  // 价格补付（#3499）：price_change 且已生效（applied）的 Top-up，生效
-  // 时刻（applyTopUpPriceChange 写进 updated_at 的 appliedAt）与补付三笔
-  // 分录的 at 同一次 clock.now()（ports/job.ts 保证毫秒相等），集合交给
-  // jobLedgerRowIsTopUp 识别（判定口径见 app/operator/job-ledger.ts）。
-  // pending / void / refunded 没生效、Variation Top-up 只改类型文案
-  //（#3523，不走补付识别），它们的 updatedAt 都不收。
-  const topUpAtMs = new Set(
-    (topUps.get(params.jobId) ?? [])
-      .filter(
-        (topUp) =>
-          topUp.kind === "price_change" && topUp.status === "applied",
-      )
-      .map((topUp) => topUp.updatedAt.getTime()),
-  );
+  // 价格补付（#3499）：price_change 且已生效的 Top-up（口径同资金来源的
+  // isEffectiveTopUp，#3780——生效后退满标成 refunded 的也算，三笔补付行
+  // 不能因为之后退了钱就从流水里变回首付），生效时刻 appliedAt 与补付
+  // 三笔分录的 at 同一次 clock.now()（ports/job.ts 保证毫秒相等），集合
+  // 交给 jobLedgerRowIsTopUp 识别（判定口径见 app/operator/job-ledger.ts）。
+  // 时间读 appliedAt、不读 updatedAt：退满时 updatedAt 被改成当前时间。
+  // 没生效过的 Top-up 没有 appliedAt；Variation Top-up 只改类型文案
+  //（#3523，不走补付识别），都不收。
+  const topUpAtMs = new Set<number>();
+  for (const topUp of topUps.get(params.jobId) ?? []) {
+    if (topUp.kind === "price_change" && isEffectiveTopUp(topUp)) {
+      topUpAtMs.add(topUp.appliedAt.getTime());
+    }
+  }
   const ledgerOutcomes = { ...outcomes, parts, offlineTransfers };
   // 差额里已在网关外退回的部分（LEDG-022，#3661）：事件已整表读出，在
   // 内存里按本单差额分录的 PI 过滤、汇总（筛选口径见

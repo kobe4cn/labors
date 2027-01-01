@@ -23081,13 +23081,42 @@ describePg("backfillRefund：逐项校验与写入", () => {
     expect(await refundRowCounts()).toEqual(before);
   });
 
-  // 反面：Top-up 晚于分录生效、还是 pending、或没有 PI，这条分录仍走原
-  // 路径，补录照常写入。生效过的行带 applied_at（= updated_at，同迁移
-  // 0136 的回填，#3779），排除的原因只剩时间、状态、PI 之一。
+  // 生效后退满标成 refunded（#3781 / #3782）：口径同 isEffectiveTopUp——
+  // 状态是 refunded 但 applied_at 不为空，仍是已生效的 Top-up。updated_at
+  // 特意写比分录晚（markTopUpRefunded 写墙钟时间）：按旧口径（status =
+  // 'applied'、比 updated_at）这笔会漏判成原路径，补录就写到首付的 PI 上。
+  it("分录产生前已生效、之后退满（refunded）的 Top-up：仍拒绝为 fundingSplitEntry，和 applied 时一样，两张表都不写", async () => {
+    await pool.query(
+      "INSERT INTO top_ups (id, job_id, kind, new_price, amount, fee, payment_intent_id, status, refund_reference, created_at, updated_at, applied_at) VALUES ('rb-tu1', 'rb-j1', 'price_change', 12000, 2000, 0, 'pi_rb_topup', 'refunded', 're_rb_topup', '2026-12-02T09:00:00Z', '2026-12-20T00:00:00Z', '2026-12-02T10:00:00Z')",
+    );
+    const before = await refundRowCounts();
+
+    const result = await backfillRefund(
+      pool,
+      {
+        ledgerEntryId: "rb-e1",
+        refundId: "re_test_split_refunded",
+        amount: 11000,
+        refundedAt: REFUND_AT,
+      },
+      { confirm: true },
+    );
+
+    expect(result).toEqual({ ok: false, reason: "fundingSplitEntry" });
+    expect(await refundRowCounts()).toEqual(before);
+  });
+
+  // 反面：Top-up 晚于分录生效、还是 pending、没有 PI、或没生效就退回
+  // （refunded 但 applied_at 为空），这条分录仍走原路径，补录照常写入。
+  // 生效过的行带 applied_at（= updated_at，同迁移 0136 的回填，#3779），
+  // 排除的原因只剩时间、状态、PI、applied_at 之一。
   it.each([
     ["晚于分录生效", "applied", "'pi_rb_topup'", "2026-12-02T10:00:01Z", "'2026-12-02T10:00:01Z'"],
     ["还是 pending", "pending", "'pi_rb_topup'", "2026-12-02T09:30:00Z", "NULL"],
     ["applied 但没有 PI", "applied", "NULL", "2026-12-02T09:30:00Z", "'2026-12-02T09:30:00Z'"],
+    // updated_at 早于分录、带 PI：只看状态列表（refunded 算生效）或拿
+    // updated_at 顶替 applied_at 都会把它误判成拆分路径。
+    ["未生效就退回（refunded、applied_at 为空）", "refunded", "'pi_rb_topup'", "2026-12-02T09:30:00Z", "NULL"],
   ] as const)(
     "Top-up %s：不算拆分路径，补录照常写入 gateway_refunds",
     async (_name, status, intent, updatedAt, appliedAt) => {
