@@ -337,6 +337,10 @@ export default {
   "requester.jobDetail.acceptance.checkDistance.estimate":
     "about {km} km (estimated by suburb)",
   "requester.jobDetail.acceptance.checkDistance.mismatch": "Location Mismatch",
+  // 签到进度卡（#3834，CHK-001/007）：工人已签到、还没交完工证据时显示
+  // 签到时间与定位核对行；距离与 Mismatch 文案复用上面的 checkDistance.*。
+  "requester.jobDetail.checkIn.title": "Check-in",
+  "requester.jobDetail.checkIn.time": "Checked in at",
   // 验收卡里的打回表单（#768，GLOSSARY「Rework」）：理由 + 多选照片，
   // 提交后 Assignment 进入 Rework（Worker 重做后再交完工凭证）。照片
   // 错误文案与 Worker 完工表单共用 worker.assignment.error.photo.*。
