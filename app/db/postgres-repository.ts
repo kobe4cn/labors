@@ -1237,6 +1237,16 @@ function jobOpenPhaseFromRow(row: JobOpenPhaseRow): JobOpenPhase {
   return phase;
 }
 
+/**
+ * 开放阶段边界值的相等条件（#3690）：两边都按毫秒截断后再比。边界可能
+ * 直接来自 SQL now()（微秒精度，管不住插库来源与存量行），JS Date 只有
+ * 毫秒、驱动读回时已把微秒截断，直接等值比较永远对不上。传参用 ISO
+ * 字符串加 ::timestamptz，避免 node-pg 按本地时区序列化 Date。
+ */
+function boundaryEquals(column: AnyPgColumn, value: Date): SQL {
+  return sql`date_trunc('milliseconds', ${column}) = ${value.toISOString()}::timestamptz`;
+}
+
 /** requester_worker_marks 行到 RequesterMark 的映射（#735）。 */
 function requesterMarkFromRow(row: RequesterMarkRow): RequesterMark {
   return {
@@ -6882,6 +6892,10 @@ export class PostgresRepository implements Repository {
     // 只有库里的边界值等于传入值时才写对应列（#3151）：加价重开把边界
     // 覆盖成新值期间并发标记，不会把新边界误标成已推；没有匹配行的列
     // 不动。每列一条 UPDATE（一批至多两列，写入次数受推送额度限制）。
+    // 边界可能直接来自 SQL now()（微秒精度，管不住插库来源与存量行），
+    // 而 JS Date 只有毫秒：Repository 读回时驱动把微秒截断，等值比较
+    // 永远对不上、标记写不进去，规则每轮重推、调度被自己的 NOTIFY 唤醒
+    // 成紧循环（#3690）。所以比较时两边都按毫秒截断，不在写入时截。
     if (boundaries.favoriteUntil !== undefined) {
       await this.db
         .update(schema.jobOpenPhases)
@@ -6889,7 +6903,7 @@ export class PostgresRepository implements Repository {
         .where(
           and(
             eq(schema.jobOpenPhases.jobId, jobId),
-            eq(schema.jobOpenPhases.favoriteUntil, boundaries.favoriteUntil),
+            boundaryEquals(schema.jobOpenPhases.favoriteUntil, boundaries.favoriteUntil),
           ),
         );
     }
@@ -6900,7 +6914,7 @@ export class PostgresRepository implements Repository {
         .where(
           and(
             eq(schema.jobOpenPhases.jobId, jobId),
-            eq(schema.jobOpenPhases.priorityUntil, boundaries.priorityUntil),
+            boundaryEquals(schema.jobOpenPhases.priorityUntil, boundaries.priorityUntil),
           ),
         );
     }

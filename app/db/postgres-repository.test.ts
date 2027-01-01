@@ -18,6 +18,7 @@ import { AdditionalBonusDuplicateError } from "../core/additional-bonus";
 import { effectiveFeeRates } from "../core/fee-rates";
 import { PNG_BYTES } from "../test/photo-bytes";
 import { autoGrabRule } from "../core/auto-grab-rule";
+import { openPhasePushRule } from "../core/open-phase-push-rule";
 import {
   checkInOpensAt,
   isCheckInTooEarlyError,
@@ -5156,6 +5157,135 @@ describePg("listJobOpenPhases 查库次数（PG 专属，#2077）", () => {
   });
 });
 
+// 开放阶段的边界可能来自 SQL now()（微秒精度，管不住插库来源与存量
+// 行）：JS Date 只有毫秒，读回截断后与库里的值做等值比较永远对不上，
+// 标记写不进去，规则每轮重推、调度被自己的 NOTIFY 唤醒成紧循环
+//（#3690 拆 1）。markJobOpenPhasePushed 按毫秒截断比较——去掉
+// date_trunc 本块变红。微秒只在 PG 专属测：契约在 InMemory 上表达
+// 不出（repository-contract.ts 的「边界值不一致时不写」只测整毫秒）。
+describePg("markJobOpenPhasePushed 边界带微秒（PG 专属，#3690）", () => {
+  let pool: Pool;
+  let repo: PostgresRepository;
+  let clock: FakeClock;
+  let notifier: FakeNotifier;
+
+  const NOW = new Date("2026-12-08T08:00:00.000Z");
+  const FAVORITE_UNTIL = new Date("2026-12-08T08:10:00.000Z");
+  const PRIORITY_UNTIL = new Date("2026-12-08T08:20:00.000Z");
+  // 规则的推进时刻：已跨过两个边界。
+  const ROUND_1 = new Date("2026-12-08T08:30:00.000Z");
+
+  beforeAll(async () => {
+    pool = new Pool({ connectionString: pgTestUrl() });
+    await runMigrations(pool);
+  });
+
+  afterAll(async () => {
+    await pool.end();
+  });
+
+  beforeEach(async () => {
+    await truncateAll(pool);
+    repo = new PostgresRepository(pool);
+    clock = new FakeClock(ROUND_1);
+    notifier = new FakeNotifier();
+  });
+
+  /** 一张已首轮推送的 open Job，阶段边界用原生 SQL 加上 micros 微秒，
+      模拟 SQL now() 直接写入的来源（saveJobOpenPhase 只收 JS Date，
+      只能存整毫秒）。返回 jobId。 */
+  async function jobWithMicrosecondPhase(
+    micros: number,
+  ): Promise<string> {
+    const requester = await repo.createUser({
+      phone: "+64210000001",
+      role: "requester",
+    });
+    const job = await repo.saveJob({
+      requesterId: requester.id,
+      title: "微秒边界",
+      description: { text: "d", lang: "en" },
+      price: 10_000,
+      timeWindow: {
+        start: new Date("2026-12-09T09:00:00.000Z"),
+        end: new Date("2026-12-09T12:00:00.000Z"),
+      },
+      status: "open",
+      publishedAt: NOW,
+      // 首轮推送在两个边界之前：边界对它是「待推」。
+      newJobPushedAt: new Date("2026-12-08T08:05:00.000Z"),
+    });
+    await repo.saveJobOpenPhase(job.id, {
+      favoriteUntil: FAVORITE_UNTIL,
+      priorityUntil: PRIORITY_UNTIL,
+    });
+    await pool.query(
+      "UPDATE job_open_phases SET favorite_until = favorite_until + interval '1 microsecond' * $1, priority_until = priority_until + interval '1 microsecond' * $1 WHERE job_id = $2",
+      [micros, job.id],
+    );
+    return job.id;
+  }
+
+  /** 组装推送规则，onPhaseAdvanced 用 spy（生产接线里它发 NOTIFY，
+      不再调它 = 不再发信号）；run(now) 推进一轮。 */
+  function makeRule(): {
+    run: (now: Date) => Promise<void>;
+    advanced: ReturnType<typeof vi.fn>;
+  } {
+    const advanced = vi.fn();
+    const rule = openPhasePushRule({
+      repo,
+      notifier,
+      clock,
+      onPhaseAdvanced: advanced,
+    });
+    return { run: (now: Date) => rule(now), advanced };
+  }
+
+  it.each([
+    { micros: 123456, label: "123456 微秒" },
+    { micros: 123999, label: "123999 微秒（读回截断不四舍五入）" },
+  ])(
+    "边界带微秒（$label）：一轮推送后两列标记写入，再推进不再调 onPhaseAdvanced",
+    async ({ micros }) => {
+      const jobId = await jobWithMicrosecondPhase(micros);
+
+      const { run, advanced } = makeRule();
+      await run(ROUND_1);
+      expect(advanced).toHaveBeenCalledTimes(1);
+      const { rows } = await pool.query(
+        "SELECT favorite_pushed_at, priority_pushed_at FROM job_open_phases WHERE job_id = $1",
+        [jobId],
+      );
+      expect(rows).toHaveLength(1);
+      expect(rows[0].favorite_pushed_at).not.toBeNull();
+      expect(rows[0].priority_pushed_at).not.toBeNull();
+
+      // 时钟拨过边界之后再推进两轮：标记已在，没有待推边界——不调
+      // onPhaseAdvanced（不发 NOTIFY），调度器不被自己唤醒空转。
+      const round2 = new Date("2026-12-08T09:00:00.000Z");
+      clock.set(round2);
+      await run(round2);
+      const round3 = new Date("2026-12-08T09:30:00.000Z");
+      clock.set(round3);
+      await run(round3);
+      expect(advanced).toHaveBeenCalledTimes(1);
+      expect(notifier.items).toHaveLength(0);
+    },
+  );
+
+  it("123999 微秒读回截断到 .123（不四舍五入），截断值就是标记的比较值", async () => {
+    const jobId = await jobWithMicrosecondPhase(123999);
+    const phase = await repo.getJobOpenPhase(jobId);
+    expect(phase?.favoriteUntil?.toISOString()).toBe(
+      "2026-12-08T08:10:00.123Z",
+    );
+    expect(phase?.priorityUntil?.toISOString()).toBe(
+      "2026-12-08T08:20:00.123Z",
+    );
+  });
+});
+
 // listActiveOpenJobPhases（#3485，#3299）：抢单列表每个请求读一遍生效
 // 阶段，表随历史单增长，计划必须走两个截止时间列的新索引（BitmapOr），
 // 不许对 job_open_phases 全表扫。契约用例只看返回结果，这里 spy 连接池
@@ -5539,6 +5669,131 @@ describePg("listRequesterJobsPage EXPLAIN（PG 专属，#3623）", () => {
       expect(query).not.toHaveBeenCalled();
     } finally {
       query.mockRestore();
+    }
+  });
+});
+
+describePg("listOpenDisputesPage EXPLAIN（PG 专属，#3794）", () => {
+  let pool: Pool;
+  let store: PostgresWarrantyClaimStore;
+
+  // 压测时刻：造数与调用共用。
+  const NOW = new Date("2026-12-30T12:00:00.000Z");
+
+  beforeAll(async () => {
+    pool = new Pool({ connectionString: pgTestUrl() });
+    await runMigrations(pool);
+    store = new PostgresWarrantyClaimStore(pool);
+  });
+
+  afterAll(async () => {
+    await pool.end();
+  });
+
+  beforeEach(async () => {
+    await truncateAll(pool);
+  });
+
+  it("EXPLAIN 计数与分页都走 warranty_disputes_open_seq_idx，共两条查询（count + 本页）", async () => {
+    // 表里先有规模：520 条质保 Dispute——500 条已结案（历史行的常态，
+    // 会一直累积）+ 20 条未结案。部分索引只收未结案的 20 条，规划器按
+    // 真实统计估出「未结案 ≈ 4%」：走 warranty_disputes_open_seq_idx 只
+    // 看 20 个索引项；走 warranty_disputes_seq_unique 要扫 520 项才凑得
+    // 齐 LIMIT（count 更是全索引扫）。每条 Dispute 独立一条 Assignment /
+    // Claim 链（claim_id 唯一，每个 Claim 至多一次）；claim 之外不设外键
+    // 的列（job_id）填链上同号的值，满足 NOT NULL 即可。
+    await pool.query(
+      `INSERT INTO assignments (id, job_id, worker_id, requester_id, status, grabbed_at)
+       SELECT 'exw-assign-' || g, 'exw-job-' || g, 'worker-1', 'requester-1',
+          'accepted', $1::timestamptz
+       FROM generate_series(1, 520) AS g`,
+      [NOW],
+    );
+    await pool.query(
+      `INSERT INTO warranty_claims (id, assignment_id, job_id, requester_id,
+          worker_id, description, status, raised_at, closed_at)
+       SELECT 'exw-claim-' || g, 'exw-assign-' || g, 'exw-job-' || g,
+          'requester-1', 'worker-1', '{"en":"fix it"}'::jsonb, 'closed',
+          $1::timestamptz, $1::timestamptz
+       FROM generate_series(1, 520) AS g`,
+      [NOW],
+    );
+    await pool.query(
+      `INSERT INTO warranty_disputes (id, claim_id, assignment_id, job_id,
+          raised_by, raised_at, statement, resolved_at)
+       SELECT 'exw-dispute-' || g, 'exw-claim-' || g, 'exw-assign-' || g,
+          'exw-job-' || g, 'requester-1', $1::timestamptz,
+          '{"en":"bad repair"}'::jsonb,
+          CASE WHEN g <= 500 THEN $1::timestamptz + interval '1 day' END
+       FROM generate_series(1, 520) AS g`,
+      [NOW],
+    );
+    // ANALYZE 刷新统计：truncate 后 reltuples 归 0，不刷新规划器看不见规模差
+    await pool.query("ANALYZE warranty_disputes");
+
+    const query = vi.spyOn(pool, "query");
+    let countSql: { text: string; values: unknown[] } | undefined;
+    let pageSql: { text: string; values: unknown[] } | undefined;
+    try {
+      const page = await store.listOpenDisputesPage({ limit: 10, offset: 0 });
+      // 查库次数固定（#1101）：count 一条、本页一条。
+      expect(query).toHaveBeenCalledTimes(2);
+      const [countCall, pageCall] = query.mock.calls;
+      assert(countCall !== undefined);
+      assert(pageCall !== undefined);
+      countSql = sqlAndValuesOf(countCall);
+      pageSql = sqlAndValuesOf(pageCall);
+      // 返回值就是那 20 条未结案里的第一页：500 条已结案不进索引也不进计数
+      expect(page.disputes).toHaveLength(10);
+      expect(page.total).toBe(20);
+    } finally {
+      query.mockRestore();
+    }
+    assert(countSql !== undefined);
+    assert(pageSql !== undefined);
+
+    // EXPLAIN 用 pool.connect() 拿到的同一个 client：SET LOCAL 只在事务里
+    // 生效；也不能走 pool.query——那会被 spy 记进调用次数。关 enable_seqscan
+    // 把「全表扫」这条路堵死，逼计划在索引之间表态（#1399 同款写法）。
+    const client = await pool.connect();
+    const explainPlan = async (statement: { text: string; values: unknown[] }) => {
+      const explained = await client.query<{ "QUERY PLAN": unknown }>(
+        `EXPLAIN (FORMAT JSON) ${statement.text}`,
+        statement.values,
+      );
+      const plan = explained.rows[0]?.["QUERY PLAN"];
+      assert(Array.isArray(plan));
+      // EXPLAIN (FORMAT JSON) 顶层是数组，根节点在元素的 Plan 键里
+      const [entry] = plan;
+      assert(typeof entry === "object" && entry !== null && "Plan" in entry);
+      const nodeTypes: string[] = [];
+      const indexNames: string[] = [];
+      collectPlanNodes(entry.Plan, nodeTypes, indexNames);
+      return { nodeTypes, indexNames };
+    };
+    const plans: Array<[string, Awaited<ReturnType<typeof explainPlan>>]> = [];
+    let rolledBack = false;
+    try {
+      await client.query("BEGIN");
+      await client.query("SET LOCAL enable_seqscan = off");
+      plans.push(["count", await explainPlan(countSql)]);
+      plans.push(["本页", await explainPlan(pageSql)]);
+      await client.query("ROLLBACK");
+      rolledBack = true;
+    } finally {
+      // EXPLAIN 半路抛错也不能把开着一个事务的连接还回池（写法同 #1608
+      // 用例：行锁没放开先 ROLLBACK）
+      if (!rolledBack) await client.query("ROLLBACK").catch(() => {});
+      client.release();
+    }
+
+    for (const [label, plan] of plans) {
+      // 去掉 schema 上的索引声明（迁移也没了）这个断言就变红：已有
+      // seq 唯一索引也能做到「没有 Seq Scan」（走它加 Filter），必须
+      // 点名这一个——计数查询期望新索引上的 Index Only / Bitmap 扫描。
+      expect(plan.indexNames).toContain("warranty_disputes_open_seq_idx");
+      // 两条查询都只碰 warranty_disputes：这张表上不允许任何 Seq Scan
+      expect(`${label}: ${plan.nodeTypes.join(",")}`).not.toContain("Seq Scan");
     }
   });
 });

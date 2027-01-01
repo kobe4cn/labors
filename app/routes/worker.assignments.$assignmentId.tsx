@@ -30,7 +30,7 @@
 // 就是取货——区块文案换成取货、照片卡显示取货照片与取货时间
 // （checkedInAt，不新增列）；Acceptance 之前另显示提货单号、送达地址、
 // 尺寸与重量（restricted 字段由 getJob 的 Job 视图裁剪，之后自动消失）。
-import { useRef, useState, type FormEvent } from "react";
+import { useRef, useState, type FormEvent, type ReactNode } from "react";
 import {
   Form,
   data,
@@ -501,6 +501,16 @@ export async function loader({ request, params }: Route.LoaderArgs) {
       .filter((variation) => variation.status === "approved")
       .map(toApprovedCard);
   }
+  // 最后一条 Variation 到期未付款（#3763）：Requester 批准后未在期限内
+  // 付款，业务处理同拒绝（ADR 0018），页面显示「已过期（未付款）」卡。
+  // 与上面的 rejectedVariation 各自独立下发：Core 还没放开（
+  // latestVariationCountsAsRejected 只认 rejected，#3762 才改），现在
+  // 只有一个为 true；#3762 放开后 expiredUnpaid 两个都为 true，卡片
+  // 显隐靠组件里的互斥条件，免责退出区块自动挂到新卡片上，本文件
+  // 不用再改。
+  const expiredUnpaidVariation =
+    assignment.status === "checkedIn" &&
+    latestVariation?.status === "expiredUnpaid";
   // 放弃档位（#631 Abandonment 6/9）：确认文案按「现在离 Time Window 开始
   // 多久」分三档，服务端算好下发（不用浏览器时间）；只有 grabbed /
   // checkedIn 可放弃（其余状态 null，页面不渲染放弃入口）。有待批准的
@@ -816,6 +826,7 @@ export async function loader({ request, params }: Route.LoaderArgs) {
     warrantyClaims,
     pendingVariation,
     rejectedVariation,
+    expiredUnpaidVariation,
     approvedVariation,
     withdrawCallOutFee,
     abandonSeverity,
@@ -2125,8 +2136,66 @@ function WarrantyClaimsCard({
   );
 }
 
+/** 免责退出区块（#403 拆 2/2）：被拒卡片与到期未付款卡片（#3763）共用。
+ *  显隐由调用方决定——expiredUnpaid 卡上只在 rejectedVariation 为 true
+ *  时渲染（与 action 的 409 判定同口径，sandcastle:decided），Core 放开
+ *  （#3762）后自动出现。网络中断（#3217）：确认框提交走 useSubmit，失败
+ *  后框已关，提示显示在触发按钮上方，重开确认框再确认即可重试；提示在
+ *  确认框外面，只进卡片、不进弹窗。按钮不在 <Form> 里，确认时经
+ *  onConfirm 用 useSubmit 提交 intent=withdraw 到本路由（action "."），
+ *  写法同放弃这单的 onConfirm。 */
+function WithdrawPenaltyFreeBlock({
+  lang,
+  networkError,
+  busy,
+  withdrawOpen,
+  onWithdrawOpenChange,
+  onConfirm,
+  callOutLine,
+}: {
+  lang: Lang;
+  /** 该 intent 的提交撞上网络中断（页面的 networkErrorFor 算好传入）。 */
+  networkError: boolean;
+  busy: boolean;
+  withdrawOpen: boolean;
+  onWithdrawOpenChange: (open: boolean) => void;
+  onConfirm: () => void;
+  /** Call-out Fee 说明行（fee 为 0 时 loader 下发 null，这里显示
+      「不支付」那句），按钮旁与确认框正文共用同一句。 */
+  callOutLine: ReactNode;
+}) {
+  return (
+    <div className="mt-3 flex flex-col items-start gap-2">
+      {networkError && (
+        <p
+          role="alert"
+          data-testid="withdraw-network-error"
+          className="text-[13px] text-destructive"
+        >
+          {t(lang, "common.error.network")}
+        </p>
+      )}
+      <Button disabled={busy} onClick={() => onWithdrawOpenChange(true)}>
+        {t(lang, "worker.assignment.variation.withdraw.submit")}
+      </Button>
+      <p className="text-[13px] text-muted-foreground">{callOutLine}</p>
+      <ConfirmDialog
+        open={withdrawOpen}
+        onOpenChange={onWithdrawOpenChange}
+        title={t(lang, "worker.assignment.variation.withdraw.confirmTitle")}
+        confirmLabel={t(lang, "worker.assignment.variation.withdraw.confirm")}
+        cancelLabel={t(lang, "worker.assignment.variation.withdraw.cancel")}
+        onConfirm={onConfirm}
+      >
+        <p>{t(lang, "worker.assignment.variation.withdraw.confirmBody")}</p>
+        <p>{callOutLine}</p>
+      </ConfirmDialog>
+    </div>
+  );
+}
+
 export default function WorkerAssignmentPage() {
-  const { lang, title, translatedTitle, status, timeline, timeWindowText, warrantyEndDate, minPhotos, myRating, canRate, canRaiseDispute, disputeView, disputeStatement, warrantyClaims, beforePhotos, evidence, lastRejection, pendingVariation, rejectedVariation, approvedVariation, withdrawCallOutFee, abandonSeverity, address, isDelivery, pickupReference, dropoff, pickupMapUrl, dropoffMapUrl, cargoSize, cargoWeightKg, pickedUpAt, assignmentId, canCheckIn, checkInOpensAtText, lateCheckInDeadlineText, noShowAtText, noShowDeduction, noShowAppeal, appealWindowClosed, noShowOverturned, checkInTarget, evidenceTarget, chatHistoryOnly, cancelledByRequester, withdrewPenaltyFree, cancelledCallOutFee, earned, reopened } =
+  const { lang, title, translatedTitle, status, timeline, timeWindowText, warrantyEndDate, minPhotos, myRating, canRate, canRaiseDispute, disputeView, disputeStatement, warrantyClaims, beforePhotos, evidence, lastRejection, pendingVariation, rejectedVariation, expiredUnpaidVariation, approvedVariation, withdrawCallOutFee, abandonSeverity, address, isDelivery, pickupReference, dropoff, pickupMapUrl, dropoffMapUrl, cargoSize, cargoWeightKg, pickedUpAt, assignmentId, canCheckIn, checkInOpensAtText, lateCheckInDeadlineText, noShowAtText, noShowDeduction, noShowAppeal, appealWindowClosed, noShowOverturned, checkInTarget, evidenceTarget, chatHistoryOnly, cancelledByRequester, withdrewPenaltyFree, cancelledCallOutFee, earned, reopened } =
     useLoaderData<typeof loader>();
   const actionData = useActionData<typeof clientAction>();
   // 网络中断（#3133、#3217）：按 intent（返修的三个操作再按 claimId）判
@@ -3086,8 +3155,11 @@ export default function WorkerAssignmentPage() {
           的 withdraw 分支已接好）。pendingVariation 仍非 null 说明是超时
           视为拒绝（调度还没推进）：补一句说明；完工表单照常显示、提交
           能走通（#812），不再提示「稍后刷新」。普通表单、不采集定位
-          （退出不涉及照片 / 到场）。 */}
-      {rejectedVariation && (
+          （退出不涉及照片 / 到场）。最后一条是 expiredUnpaid 时让位给
+          下面的「已过期（未付款）」卡片（#3763）——#3762 放开 Core 后
+          rejectedVariation 对 expiredUnpaid 也为 true，不加这个条件两张
+          卡会同时出现。 */}
+      {rejectedVariation && !expiredUnpaidVariation && (
         <Card>
           <h3 className="text-base font-semibold">
             {t(lang, "worker.assignment.variation.rejected.title")}
@@ -3097,56 +3169,53 @@ export default function WorkerAssignmentPage() {
               {t(lang, "worker.assignment.variation.rejected.timeoutHint")}
             </p>
           )}
-          <div className="mt-3 flex flex-col items-start gap-2">
-            {/* 网络中断（#3217）：确认框提交走 useSubmit，失败后框已关，
-                提示显示在触发按钮上方，重开确认框再确认即可重试（写法同
-                放弃这单）。提示在确认框外面，只进卡片、不进弹窗。 */}
-            {networkErrorFor("withdraw") && (
-              <p
-                role="alert"
-                data-testid="withdraw-network-error"
-                className="text-[13px] text-destructive"
-              >
-                {t(lang, "common.error.network")}
-              </p>
-            )}
-            {/* VAR-006（#3758）：免责退出不可逆（不能再交完工凭证、Job
-                取消），照放弃这单加确认框。按钮不在 <Form> 里，确认时
-                用 useSubmit 提交 intent=withdraw 到本路由（action "."），
-                写法同放弃这单的 onConfirm。 */}
-            <Button disabled={busy} onClick={() => setWithdrawOpen(true)}>
-              {t(lang, "worker.assignment.variation.withdraw.submit")}
-            </Button>
-            <p className="text-[13px] text-muted-foreground">
-              {withdrawCallOutLine}
-            </p>
-            <ConfirmDialog
-              open={withdrawOpen}
-              onOpenChange={setWithdrawOpen}
-              title={t(
-                lang,
-                "worker.assignment.variation.withdraw.confirmTitle",
-              )}
-              confirmLabel={t(
-                lang,
-                "worker.assignment.variation.withdraw.confirm",
-              )}
-              cancelLabel={t(
-                lang,
-                "worker.assignment.variation.withdraw.cancel",
-              )}
+          <WithdrawPenaltyFreeBlock
+            lang={lang}
+            networkError={networkErrorFor("withdraw")}
+            busy={busy}
+            withdrawOpen={withdrawOpen}
+            onWithdrawOpenChange={setWithdrawOpen}
+            onConfirm={() => {
+              const formData = new FormData();
+              formData.set("intent", "withdraw");
+              submit(formData, { method: "post", action: "." });
+            }}
+            callOutLine={withdrawCallOutLine}
+          />
+        </Card>
+      )}
+      {/* 最后一条 Variation 到期未付款（#3763）：Requester 批准后未在
+          期限内付款（expiredUnpaid，写入在 #3762），业务处理同拒绝
+          （ADR 0018）。本票只显示状态与说明，不带金额操作；免责退出
+          区块与被拒卡片同口径、只在 rejectedVariation 为 true 时显示
+          （Core 放开前为 false，sandcastle:decided）——#3762 放开后
+          latestVariationCountsAsRejected 对 expiredUnpaid 返回 true，
+          这里自动出现按钮、上面的被拒卡片让位，本文件不用再改。
+          pendingVariation 此时为 null：完工凭证与提出 Variation 表单
+          照常显示，同 rejected。 */}
+      {expiredUnpaidVariation && (
+        <Card>
+          <h3 className="text-base font-semibold">
+            {t(lang, "worker.assignment.variation.expiredUnpaid.title")}
+          </h3>
+          <p className="mt-2 text-sm text-muted-foreground">
+            {t(lang, "worker.assignment.variation.expiredUnpaid.hint")}
+          </p>
+          {rejectedVariation && (
+            <WithdrawPenaltyFreeBlock
+              lang={lang}
+              networkError={networkErrorFor("withdraw")}
+              busy={busy}
+              withdrawOpen={withdrawOpen}
+              onWithdrawOpenChange={setWithdrawOpen}
               onConfirm={() => {
                 const formData = new FormData();
                 formData.set("intent", "withdraw");
                 submit(formData, { method: "post", action: "." });
               }}
-            >
-              <p>
-                {t(lang, "worker.assignment.variation.withdraw.confirmBody")}
-              </p>
-              <p>{withdrawCallOutLine}</p>
-            </ConfirmDialog>
-          </div>
+              callOutLine={withdrawCallOutLine}
+            />
+          )}
         </Card>
       )}
       {/* 已批准的 Variation（#1780，#3735 放宽）：checkedIn 与已验收 /

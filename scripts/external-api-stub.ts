@@ -298,9 +298,14 @@ export function routeStripeRefunds(stub: ExternalApiStub): void {
  * 按号查这笔（前缀分支在 handle 里）。e2e 的收款实例用它们走通 Top-up：
  * 加价 action 建 intent（createTopUpPaymentIntent），付款页 loader 查
  * intent（getPaymentIntent）下发 client secret；到账仍由测试进程调
- * confirmTopUp 模拟 webhook，不在浏览器里确认。请求体 amount 命中控制
+ * confirmTopUp 模拟 webhook，不在浏览器里确认。请求体 confirm=true 且
+ * payment_method 以 pm_e2e_ok_ 开头（#3726 与 e2e 的约定）时回
+ * processing——Organization 名义发布的离线扣款走这条分支，Job 停在
+ * pendingPayment、页面显示 "Processing payment"，其余请求照旧回
+ * requires_payment_method。请求体 amount 命中控制
  * 路由（#3510）登记的金额时，创建请求一律回 429 rate_limit_error、不建
- * 意图（Set：重复登记无副作用，登记后一直有效，重试的每次尝试都拦）。
+ * 意图（Set：重复登记无副作用，登记后一直有效，重试的每次尝试都拦），
+ * 且先于 processing 分支判断。
  * 没注册本函数时 POST 照旧 503——主服务收款关着走不到这条路径，现有
  * 「上游 503」类用例不受影响。
  */
@@ -334,12 +339,20 @@ export function routeStripePaymentIntents(stub: ExternalApiStub): void {
       }
     }
     nextId += 1;
+    // #3726：Organization 名义的发布走离线扣款（off_session + confirm）。
+    // 按约定开启（confirm=true 且 payment_method 以 pm_e2e_ok_ 开头）回
+    // processing：Job 照 Stripe 真实行为停在 pendingPayment 等到账，
+    // e2e 里页面显示 "Processing payment"。别的请求照旧——已有 spec 的
+    // 「requires_payment_method / paymentFailed」路径不受影响。
+    const offlineConfirm =
+      form.get("confirm") === "true" &&
+      (form.get("payment_method") ?? "").startsWith("pm_e2e_ok_");
     const intent: StubbedStripePaymentIntent = {
       id: `pi_e2e_${nextId}`,
       object: "payment_intent",
       amount: Number(form.get("amount")),
       currency: form.get("currency") ?? "nzd",
-      status: "requires_payment_method",
+      status: offlineConfirm ? "processing" : "requires_payment_method",
       client_secret: `cs_e2e_${nextId}_secret`,
       metadata,
       transfer_group: form.get("transfer_group"),

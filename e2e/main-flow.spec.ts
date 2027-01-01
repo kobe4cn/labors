@@ -1561,6 +1561,109 @@ test.describe.serial("主链路", () => {
     ).toHaveCount(0);
   });
 
+  // #3754（JOB-023）：时间窗校验前移到确认步骤。开始时间在过去、超过
+  // 60 天、结束不晚于开始，进确认步骤（非 publish 的提交）时服务端就拒：
+  // 400，错误挂在对应时间字段上，输入原样保留，不出现确认视图，也不建
+  // Job；合法时间窗照常进确认视图。生产构建没有提交按钮，用不带
+  // submitter 的 requestSubmit()（没有 intent，走确认步骤，不撞 503）。
+  test("发布页：开始时间在过去 / 超过 60 天 / 结束不晚于开始，确认步骤就退回表单（#3754）", async () => {
+    const page = requesterPage!;
+    const DAY_MS = 24 * 60 * 60 * 1000;
+    const nzDate = (offsetDays: number) =>
+      new Intl.DateTimeFormat("en-CA", { timeZone: TIME_ZONE }).format(
+        new Date(Date.now() + offsetDays * DAY_MS),
+      );
+    const titlePrefix = "JOB-023 time window e2e";
+    const jobCount = async () => {
+      const { rows } = await pool.query<{ count: string }>(
+        `select count(*)::text as count from jobs where title like $1`,
+        [`${titlePrefix}%`],
+      );
+      return Number(rows[0]?.count);
+    };
+
+    /** 填齐表单、按给定时间窗提交确认步骤，返回状态码。 */
+    const submitReview = async (
+      label: string,
+      window: { date: string; start: string; end: string },
+    ): Promise<number> => {
+      await page.goto("/requester/jobs/new");
+      await page.waitForLoadState("networkidle");
+      await page.getByLabel("Category").selectOption("plumbing");
+      await expect(page.getByLabel("Category")).toHaveValue("plumbing");
+      await page.getByLabel("Job title").fill(`${titlePrefix} ${label}`);
+      await page.getByLabel("Description").fill("Time window check.");
+      await page.locator('input[name="date"]').fill(window.date);
+      await page.locator('input[name="start"]').fill(window.start);
+      await page.locator('input[name="end"]').fill(window.end);
+      await page.getByLabel("Street address").fill("128 Ponsonby Road");
+      await page.getByLabel("Suburb").fill("Ponsonby");
+      await page.getByLabel("City").fill("Auckland");
+      await page.getByLabel("Postcode").fill("1062");
+      await page.getByLabel("Job price").fill("150");
+      const submitted = page.waitForResponse(
+        (response) =>
+          response.request().method() === "POST" &&
+          new URL(response.url()).pathname.startsWith("/requester/jobs/new"),
+      );
+      await page
+        .locator('form:has(input[name="price"])')
+        .evaluate((form) => (form as HTMLFormElement).requestSubmit());
+      return (await submitted).status();
+    };
+
+    const reviewTitle = t("en", "requester.postJob.review.title");
+    const cases = [
+      {
+        label: "past",
+        window: { date: nzDate(-2), start: "09:00", end: "11:00" },
+        field: "start",
+        message: t("en", "requester.postJob.error.startInPast"),
+      },
+      {
+        label: "too far",
+        window: { date: nzDate(75), start: "09:00", end: "11:00" },
+        field: "start",
+        message: t("en", "requester.postJob.error.startTooFar"),
+      },
+      {
+        label: "end before start",
+        window: { date: nzDate(2), start: "11:00", end: "09:00" },
+        field: "end",
+        message: t("en", "requester.postJob.error.endNotAfterStart"),
+      },
+    ] as const;
+    for (const c of cases) {
+      expect(await submitReview(c.label, c.window), c.label).toBe(400);
+      const input = page.locator(`input[name="${c.field}"]`);
+      await expect(input, c.label).toHaveAttribute("aria-invalid", "true");
+      await expect(page.getByText(c.message), c.label).toBeVisible();
+      // 输入原样保留、仍停在表单上（没有确认视图）。
+      await expect(page.locator('input[name="date"]')).toHaveValue(
+        c.window.date,
+      );
+      await expect(page.locator('input[name="start"]')).toHaveValue(
+        c.window.start,
+      );
+      await expect(page.locator('input[name="end"]')).toHaveValue(
+        c.window.end,
+      );
+      await expect(page.getByText(reviewTitle)).toHaveCount(0);
+    }
+    await expect.poll(jobCount).toBe(0);
+
+    // 合法时间窗（后天 09:00–11:00）照常进确认视图，确认步骤同样不建 Job。
+    expect(
+      await submitReview("valid", {
+        date: nzDate(2),
+        start: "09:00",
+        end: "11:00",
+      }),
+    ).toBe(200);
+    await expect(page.getByText(reviewTitle)).toBeVisible();
+    await expect.poll(jobCount).toBe(0);
+  });
+
   // #305：Category 选择器与按所选费率算的合计卡（不依赖支付入口，生产构建
   // 也能测）。提交走不到 Core（生产没有支付网关，发布 POST 直接 503），
   // 表单提交路径的断言由路由测试与浏览器验收覆盖。
@@ -4654,13 +4757,15 @@ test.describe.serial("主链路", () => {
     // 再断言徽章；这里过早 goto 会打断还没发出的提交 POST。网关退款要等
     // 调度推进派发，刚取消时显示「Refund processing」、不显示
     // 「Refunded」（#1875）。
+    // #3702 起降过价的单还多一张「降价退款」卡（卡内也有 Refund
+    // processing 行）：改按退款卡的 h2 定位，断言对象仍是同一张卡。
     await expect(
-      page.getByText("Refund processing", { exact: true }),
+      page.getByRole("heading", { name: "Refund processing", exact: true }),
     ).toBeVisible();
     await expect(page.getByText("Refunded", { exact: true })).toHaveCount(0);
     await expectJobStatus(page, job.id, "Cancelled");
     const refundCard = page
-      .getByText("Refund processing", { exact: true })
+      .getByRole("heading", { name: "Refund processing", exact: true })
       .locator("..");
     await expect(refundCard).toContainText("NZ$110.00");
     await expect(refundCard).toContainText("NZ$5.50");
@@ -4817,12 +4922,14 @@ test.describe.serial("主链路", () => {
     await expect(freshDialog).toBeVisible();
     await expect(freshDialog).toContainText("NZ$80.00");
     await freshDialog.getByRole("button", { name: "Cancel job" }).click();
+    // #3702 起降过价的单还多一张「降价退款」卡（卡内也有 Refund
+    // processing 行）：改按退款卡的 h2 定位，断言对象仍是同一张卡。
     await expect(
-      page.getByText("Refund processing", { exact: true }),
+      page.getByRole("heading", { name: "Refund processing", exact: true }),
     ).toBeVisible();
     await expectJobStatus(page, job.id, "Cancelled");
     const refundCard = page
-      .getByText("Refund processing", { exact: true })
+      .getByRole("heading", { name: "Refund processing", exact: true })
       .locator("..");
     await expect(refundCard).toContainText("NZ$80.00");
   });
@@ -6552,7 +6659,11 @@ test.describe.serial("主链路", () => {
     await expect(page.getByText("价格已变，这笔补付已失效")).toHaveCount(0);
     expect((await repo.getTopUp(staleTopUp.id))?.status).toBe("void");
     await switchLang(page, "en", `/requester/jobs/${staleJob.id}`);
-    await expect(jobPrice()).toContainText("NZ$110.00");
+    // 这张单降过价，#3702 起降价退款卡也有一行 Job price：.first() 取
+    // 价格明细那行（价格区在降价退款卡之前）。
+    await expect(
+      page.getByText("Job price", { exact: true }).first().locator(".."),
+    ).toContainText("NZ$110.00");
 
     await cancelE2eJob("requester-1", job.id);
     await cancelE2eJob("requester-1", staleJob.id);
@@ -6837,11 +6948,6 @@ test.describe.serial("主链路", () => {
 
   test("放弃补付场景：补付期间降过价的待补付显示失效、只能放弃，放弃后只显示当前价格（#2297）", async () => {
     const page = requesterPage!;
-    const jobPrice = () =>
-      page
-        .getByText("Job price", { exact: true })
-        .filter({ visible: true })
-        .locator("..");
 
     // 加价到 NZ$150 的 pending Top-up，补付期间降价到 NZ$110：110 + 30 ≠ 150，
     // Top-up 仍 pending（降价不动它，由详情页按 stale 显示）。
@@ -6898,8 +7004,24 @@ test.describe.serial("主链路", () => {
     await expect(
       page.getByRole("link", { name: "Pay the top-up" }),
     ).toHaveCount(0);
-    await expect(jobPrice()).toHaveCount(1);
-    await expect(jobPrice()).toContainText("NZ$110.00");
+    // 降过价的单（#3702）除价格卡外降价退款卡也有一行 Job price：
+    // .first() 取价格明细那行（价格区在降价退款卡之前）。降价退款卡以
+    // 外仍只有一行 Job price（原 toHaveCount(1) 的口径，失效补付的价格
+    // 行不再出现）。
+    const reductionCardJobPrice = page
+      .getByRole("heading", { name: "Price reduction refunds", exact: true })
+      .locator("..")
+      .getByText("Job price", { exact: true });
+    await expect(reductionCardJobPrice).toHaveCount(1);
+    await expect(
+      page.getByText("Job price", { exact: true }).filter({ visible: true }),
+    ).toHaveCount(2);
+    const detailJobPrice = page
+      .getByText("Job price", { exact: true })
+      .first()
+      .locator("..");
+    await expect(detailJobPrice).toBeVisible();
+    await expect(detailJobPrice).toContainText("NZ$110.00");
     expect((await repo.getTopUp(topUp.id))?.status).toBe("void");
     expect((await repo.getJob(job.id))?.price).toBe(11000);
 
@@ -8600,8 +8722,9 @@ test.describe.serial("主链路", () => {
     await expect(dialog).toBeVisible();
     await dialog.getByRole("button", { name: "Cancel job" }).click();
     // 网关退款要等调度推进派发，刚取消时显示「Refund processing」（#1875）。
+    // #3702 起降过价的单还多一张「降价退款」卡：改按退款卡的 h2 定位。
     await expect(
-      page.getByText("Refund processing", { exact: true }),
+      page.getByRole("heading", { name: "Refund processing", exact: true }),
     ).toBeVisible();
     await expectJobStatus(page, orgJob.id, "Cancelled");
 
@@ -16415,6 +16538,106 @@ test.describe.serial("主链路", () => {
     await expect(
       inProgress.locator(`a[href="/worker/assignments/${withdrawAssignment.id}"]`),
     ).toHaveCount(0);
+  });
+
+  // Variation 到期未付款（#3763，票面 Browser check）：独立新工单、现建
+  // Worker（单停在 checkedIn，不动 worker-1 / worker-2 的在岗数与收入）。
+  // 目前没有 Core 命令写入 expiredUnpaid（#3762 才做），这里提出
+  // Variation 后直接把最后一条的 status 改成 expiredUnpaid，专测 Worker
+  // 页的渲染：「已过期（未付款）」卡片与说明中英文各一份，不出现被拒
+  // 卡片、也没有免责退出按钮（Core 放开前按钮不出现，sandcastle:decided）；
+  // 再改回 rejected，被拒卡片与免责退出按钮照旧、新卡片消失。
+  test("Variation 到期未付款：Worker 详情页显示「已过期（未付款）」，不显示被拒卡片与免责退出，中英文（#3763）", async ({
+    browser,
+  }) => {
+    const expiredWorkerPhone = "+64213763001";
+    const expiredWorker = await repo.createUser({
+      phone: expiredWorkerPhone,
+      role: "worker",
+    });
+    const workerContext = await browser.newContext({
+      baseURL: process.env.E2E_BASE_URL,
+    });
+    const page = await workerContext.newPage();
+    try {
+      const expiredJob = await publishE2eJob(
+        "requester-1",
+        "E2E variation expired unpaid job",
+      );
+      const expiredAssignment = await grabAndCheckIn(
+        expiredWorker.id,
+        expiredJob.id,
+      );
+      await proposeVariation(expiredWorker.id, expiredAssignment.id, {
+        amount: 5000,
+        note: "Need extra shelving brackets.",
+      });
+      const setLatestVariationStatus = async (status: string) => {
+        const result = await pool.query(
+          `update assignments set variations = jsonb_set(
+             variations,
+             array[(jsonb_array_length(variations) - 1)::text, 'status'],
+             to_jsonb($2::text)
+           )
+           where id = $1 and jsonb_array_length(variations) > 0`,
+          [expiredAssignment.id, status],
+        );
+        expect(result.rowCount).toBe(1);
+      };
+      await setLatestVariationStatus("expiredUnpaid");
+      const assignmentPath = `/worker/assignments/${expiredAssignment.id}`;
+      await login(page, expiredWorkerPhone, assignmentPath);
+
+      // 1. 英文：标题与说明各一份，没有被拒卡片和免责退出按钮。
+      const expiredHeadingEn = page.getByRole("heading", {
+        level: 3,
+        name: "Expired (unpaid)",
+      });
+      await expect(expiredHeadingEn).toHaveCount(1);
+      await expect(expiredHeadingEn).toBeVisible();
+      await expect(
+        page.getByText(
+          "The requester didn't pay in time. This extra work won't be paid — please don't continue.",
+          { exact: true },
+        ),
+      ).toHaveCount(1);
+      await expect(
+        page.getByRole("heading", { name: "Variation rejected" }),
+      ).toHaveCount(0);
+      await expect(
+        page.getByRole("button", { name: "Withdraw without penalty" }),
+      ).toHaveCount(0);
+
+      // 2. 切到中文：「已过期（未付款）」与「不会付款，请勿继续」说明。
+      await switchLang(page, "zh-CN", assignmentPath);
+      const expiredHeadingZh = page.getByRole("heading", {
+        level: 3,
+        name: "已过期（未付款）",
+      });
+      await expect(expiredHeadingZh).toHaveCount(1);
+      await expect(expiredHeadingZh).toBeVisible();
+      await expect(
+        page.getByText(
+          "发单方未在期限内付款，这部分追加工作不会付款，请勿继续。",
+          { exact: true },
+        ),
+      ).toHaveCount(1);
+      await expect(
+        page.getByRole("heading", { name: "Variation 已被拒绝" }),
+      ).toHaveCount(0);
+      await expect(page.getByRole("button", { name: "免责退出" })).toHaveCount(0);
+
+      // 3. 最后一条改回 rejected：只剩原来的被拒卡片与免责退出按钮。
+      await setLatestVariationStatus("rejected");
+      await page.goto(assignmentPath);
+      await expect(
+        page.getByRole("heading", { level: 3, name: "Variation 已被拒绝" }),
+      ).toBeVisible();
+      await expect(page.getByRole("button", { name: "免责退出" })).toBeVisible();
+      await expect(expiredHeadingZh).toHaveCount(0);
+    } finally {
+      await workerContext.close();
+    }
   });
 
   // 放弃时待批准 Variation 改 rejected（#3321 浏览器验收沉淀）：现建 Worker
@@ -36684,7 +36907,11 @@ test.describe.serial("主链路", () => {
 
       // 5. 费率页：百分比超上限 400 不写；合法远期排期 → feeRate.schedule。
       await page.goto("/operator/fee-rates");
-      const effectiveDate = `${new Date().getFullYear() + 1}-06-01`;
+      // 排期最多提前 366 天：用「今天起 60 天」而不是「明年某月」，
+      // 否则跨年后（CI 按 UTC）明年 6 月超出上限，先报时间错误（#3103）。
+      const effectiveDate = new Date(Date.now() + 60 * 86_400_000)
+        .toISOString()
+        .slice(0, 10);
       await page.getByLabel("Effective date (New Zealand time)").fill(effectiveDate);
       await page.getByLabel("Effective time (New Zealand time)").fill("10:00");
       const servicePercent = page.getByLabel("Service Fee percent (%)");
@@ -36806,7 +37033,7 @@ test.describe.serial("主链路", () => {
           }),
           await post({ intent: "revoke", id: "initial" }),
         ];
-      }, `${new Date().getFullYear() + 1}-07-01`);
+      }, new Date(Date.now() + 90 * 86_400_000).toISOString().slice(0, 10));
       expect(statuses).toEqual([403, 403]);
       expect(await auditOf(general.id)).toHaveLength(0);
       const generalSchedules = await pool.query(
@@ -37216,8 +37443,9 @@ test.describe.serial("主链路", () => {
       const dialog = page.getByRole("dialog");
       await expect(dialog).toBeVisible();
       await dialog.getByRole("button", { name: "Cancel job" }).click();
+      // #3702 起降过价的单还多一张「降价退款」卡：改按退款卡的 h2 定位。
       await expect(
-        page.getByText("Refund processing", { exact: true }),
+        page.getByRole("heading", { name: "Refund processing", exact: true }),
       ).toBeVisible();
       await expectJobStatus(page, job.id, "Cancelled");
     } finally {

@@ -77,6 +77,10 @@ import {
 } from "./shared";
 import { PublishJobRejectedError } from "../publish-job-rejected";
 import {
+  publishTimeWindowRejection,
+  type PublishTimeWindowRejection,
+} from "../publish-time-window";
+import {
   MAX_DESCRIPTION_LENGTH,
   MAX_TITLE_LENGTH,
   parseFreeText,
@@ -358,9 +362,6 @@ export interface PublishJobInput {
   submissionToken?: string;
 }
 
-/** 发布时刻与 Time Window 开始时间允许的最大间隔（GLOSSARY：Time Window）。 */
-const MAX_PUBLISH_LEAD_MS = 60 * 24 * 60 * 60 * 1000;
-
 /**
  * Grab 前改价 / 取消的不变式（PR #456 B1）：open Job 在账本里的托管
  * 净额（SECURED:<jobId>）必须等于 job.price。两处都是先读 Job、再在
@@ -627,6 +628,16 @@ export interface JobCommands {
     jobId: string,
     expectedPrice?: Cents,
   ): Promise<Job>;
+  /**
+   * 发布时间窗的只读校验（#3754，JOB-023）：给发单确认步骤在进确认
+   * 视图前用。与 publishJob 内部同一份纯函数、同一个时钟（ctx.clock）
+   * 判断——不合规返回 { field, code }（与 publishJob 抛的
+   * PublishJobRejectedError 同款），其余 undefined。查询不写任何东西。
+   */
+  publishTimeWindowRejection(
+    start: Date,
+    end: Date,
+  ): PublishTimeWindowRejection | undefined;
   /**
    * 该 Job 的 Requester 把已判 No-show 的单重新放出（#2658，ADR 0022）：
    * Job 回 open 并写 reopenedAt = now，价格不变、Service Fee 不退、账本
@@ -1445,6 +1456,12 @@ export function createJobCommands(ctx: MarketplaceContext): JobCommands {
   // 先建成对象再返回：publishJob 在网关失败时要调同一对象里的
   // failJobPayment（比在 catch 里重抄一遍结算逻辑可靠）。
   const commands: JobCommands = {
+    // 确认步骤前移的时间窗校验（#3754，JOB-023）：方法体里调的是同名
+    // 导入的纯函数（属性名不产生绑定），now 取 ctx.clock——与 Post 时
+    // publishJob 的复核同一只钟。只读，不写任何东西。
+    publishTimeWindowRejection(start, end) {
+      return publishTimeWindowRejection({ start, end }, clock.now());
+    },
     async publishJob(input) {
       // 照片（#2300）：未校验的外部输入，放在校验区最前面——任何写入
       // （落库、put、建 PaymentIntent）之前整批校验，不合法时整单拒绝，
@@ -1502,15 +1519,18 @@ export function createJobCommands(ctx: MarketplaceContext): JobCommands {
       // 快照费率算（快照缺 paymentFeeRate 按 0，ADR 0033 §5 的旧 Job 口径）。
       const paymentFee = paymentFeeFor(price + fee, category.paymentFeeRate);
 
-      const { start, end } = input.timeWindow;
-      if (start.getTime() < now.getTime()) {
-        throw new PublishJobRejectedError("start", "startInPast");
-      }
-      if (start.getTime() > now.getTime() + MAX_PUBLISH_LEAD_MS) {
-        throw new PublishJobRejectedError("start", "startTooFar");
-      }
-      if (!(start.getTime() < end.getTime())) {
-        throw new PublishJobRejectedError("end", "endNotAfterStart");
+      // 时间窗（#225）抽成纯函数（#3754，JOB-023）：确认步骤经
+      // publishTimeWindowRejection 用同一个函数、同一个时钟先校验，
+      // 这里 Post 时照旧复核（ADR 0033）。
+      const timeRejection = publishTimeWindowRejection(
+        input.timeWindow,
+        now,
+      );
+      if (timeRejection !== undefined) {
+        throw new PublishJobRejectedError(
+          timeRejection.field,
+          timeRejection.code,
+        );
       }
 
       // 地址在落库前校验（#163）：非法时上面这些检查一样，不产生副作用。
