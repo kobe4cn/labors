@@ -392,6 +392,11 @@ export function workerBanContract(
       expect(await repo.searchWorkersWithBan(BAN_AT, "０００２")).toEqual([]);
       // 更长的数字串同样按后缀命中
       expect((await repo.searchWorkersWithBan(BAN_AT, "10000003")).map((r) => r.id)).toEqual([tail3.id]);
+      // 是后缀匹配、不是子串匹配：只出现在手机号中间、不在结尾的数字串搜不到
+      // （这几串也不在任何显示名里，排除显示名规则碰巧命中）
+      expect(await repo.searchWorkersWithBan(BAN_AT, "6421")).toEqual([]);
+      expect(await repo.searchWorkersWithBan(BAN_AT, "2100")).toEqual([]);
+      expect(await repo.searchWorkersWithBan(BAN_AT, "1000")).toEqual([]);
     });
 
     it("searchWorkersWithBan 的 %、_、\\ 按字面匹配，不当通配符", async () => {
