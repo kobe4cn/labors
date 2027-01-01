@@ -269,4 +269,14 @@ describe("NON_FINANCE_AUDIT_ACTIONS", () => {
     expect(overlap).toEqual(["payout.run"]);
     expect(unknown).toEqual(["ghost.code"]);
   });
+
+  // #3709：企业单上标记 / 撤销 Worker 不是资金动作，归到非资金类
+  //（general 运营看得到）。上面的并集用例只保证「归了类」，归错到资金类
+  // 仍会全绿，所以这里逐个码锁死归属。
+  it("企业单上标记 / 撤销 Worker 的两个动作码（#3709）归入非资金类，不在资金类", () => {
+    expect(NON_FINANCE_AUDIT_ACTIONS).toContain("requesterMark.set");
+    expect(NON_FINANCE_AUDIT_ACTIONS).toContain("requesterMark.remove");
+    expect(FINANCE_AUDIT_ACTIONS).not.toContain("requesterMark.set");
+    expect(FINANCE_AUDIT_ACTIONS).not.toContain("requesterMark.remove");
+  });
 });

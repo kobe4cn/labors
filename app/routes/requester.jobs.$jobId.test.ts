@@ -17,6 +17,7 @@ import { renderToStaticMarkup } from "react-dom/server";
 import { createRoutesStub } from "react-router";
 
 import { InMemoryAuditLog } from "../core/audit-log";
+import type { AuditEntry, AuditLogListResult } from "../core/audit-log";
 import type { Marketplace } from "../core/marketplace";
 import {
   FakeNotifier,
@@ -115,6 +116,23 @@ vi.mock("../core/audit-log.server", async () => {
       })),
   };
 });
+
+/** 全部审计（首页 50 条，本文件的用例条数都远不到）。补写审计的断言
+ *  （#3105、#3709）共用。 */
+function auditList() {
+  return auditState.audit!.list({}, { page: 1, pageSize: 50 });
+}
+
+type AuditSnapshot = AuditLogListResult;
+
+/** after 比 before 多出来的审计行（按 id 比，不依赖 list 的倒序位置）。 */
+function addedAuditRows(
+  before: AuditSnapshot,
+  after: AuditSnapshot,
+): AuditSnapshot["rows"] {
+  const beforeIds = new Set(before.rows.map((row) => row.id));
+  return after.rows.filter((row) => !beforeIds.has(row.id));
+}
 
 /** 详情页退款卡下发的数据（#1875，#2335）：每行按网关结果拆 Refunded /
  *  Refund processing / 终态差额三格，只有金额、没有网关原始记录。
@@ -315,6 +333,33 @@ async function seedOrgJob(member: boolean) {
     publishedBy: "requester-1",
   });
   return { org, job };
+}
+
+/** 企业单（seedOrgJob(true)）上 worker-1 已 Grab，带 Org Admin
+ *  （requester-1）与普通成员（requester-2）的登录 cookie。assignment 是
+ *  本单在用的那条（#3709 审计条目的对象）。#3708 / #3709 的 describe 共用。 */
+async function grabbedOrgJob() {
+  const { requesterJobDetail, commitLogin, marketplace } = await loadRoutes();
+  const { org, job } = await seedOrgJob(true);
+  const assignment = await marketplace.grab("worker-1", job.id);
+  // seedOrganization 让 requester-1 当 admin；requester-2 是 member。
+  const adminCookie = await commitLogin(
+    new Request("http://x/"),
+    "requester-1",
+  );
+  const memberCookie = await commitLogin(
+    new Request("http://x/"),
+    "requester-2",
+  );
+  return {
+    requesterJobDetail,
+    repo: workerRouteState.repo!,
+    org,
+    job,
+    assignment,
+    adminCookie,
+    memberCookie,
+  };
 }
 
 /** 造 Organization（requester-1 当 admin）与 requester-2；member 为 false
@@ -4804,6 +4849,28 @@ function formActionArgs(
   } as Route.ActionArgs;
 }
 
+/** 重复键 / File 等非字符串字段的 action 参数（formActionArgs 只收
+ *  Record<string,string>，写法照 operator.categories.$categoryId.test.ts）。
+ *  #2706（重新放出后延长）与 #3709（标记 / 撤销工人的审计）的 describe 共用。 */
+function rawFormActionArgs(
+  jobId: string,
+  build: (form: FormData) => void,
+  headers: Record<string, string> = {},
+  url = `http://x/requester/jobs/${jobId}`,
+): Route.ActionArgs {
+  const form = new FormData();
+  build(form);
+  return {
+    request: new Request(url, {
+      method: "post",
+      headers: { Origin: "http://x", ...headers },
+      body: form,
+    }),
+    params: { jobId },
+    context: {},
+  } as Route.ActionArgs;
+}
+
 /** 该 Job 的账本分录（失败路径断言「不动账」用）。 */
 function jobLedger(jobId: string): Promise<{ memo: string; amount: number }[]> {
   return workerRouteState
@@ -8457,27 +8524,6 @@ describe("/requester/jobs/:jobId：No-show 后延长重新放出（#2706）", ()
     const state = await noShowJudgedJob();
     workerRouteState.clock!.set(new Date("2027-01-11T20:31:00Z"));
     return state;
-  }
-
-  /** 重复键 / File 等非字符串字段的 action 参数（formActionArgs 只收
-   *  Record<string,string>，写法照 operator.categories.$categoryId.test.ts）。 */
-  function rawFormActionArgs(
-    jobId: string,
-    build: (form: FormData) => void,
-    headers: Record<string, string> = {},
-    url = `http://x/requester/jobs/${jobId}`,
-  ): Route.ActionArgs {
-    const form = new FormData();
-    build(form);
-    return {
-      request: new Request(url, {
-        method: "post",
-        headers: { Origin: "http://x", ...headers },
-        body: form,
-      }),
-      params: { jobId },
-      context: {},
-    } as Route.ActionArgs;
   }
 
   /** newEnd 被拒（400 / 403 / 404）后的不变式：单、Assignment、账本。 */
@@ -13902,30 +13948,6 @@ describe("/requester/jobs/:jobId loader：Favorite / Block 标记（#739）", ()
 });
 
 describe("/requester/jobs/:jobId：企业单的工人标记（#3708）", () => {
-  /** seedOrgJob(true) 之上补 worker-1 Grab 与两个登录 cookie。 */
-  async function grabbedOrgJob() {
-    const { requesterJobDetail, commitLogin, marketplace } = await loadRoutes();
-    const { org, job } = await seedOrgJob(true);
-    await marketplace.grab("worker-1", job.id);
-    // seedOrganization 让 requester-1 当 admin；requester-2 是 member。
-    const adminCookie = await commitLogin(
-      new Request("http://x/"),
-      "requester-1",
-    );
-    const memberCookie = await commitLogin(
-      new Request("http://x/"),
-      "requester-2",
-    );
-    return {
-      requesterJobDetail,
-      repo: workerRouteState.repo!,
-      org,
-      job,
-      adminCookie,
-      memberCookie,
-    };
-  }
-
   it("成员在企业单 POST 拉黑：标记记到企业名下并记标记人，个人名下没有新行；同一企业另一成员打开该企业单，loader 显示这条企业标记（AC1）", async () => {
     const { requesterJobDetail, repo, org, job, adminCookie, memberCookie } =
       await grabbedOrgJob();
@@ -14107,6 +14129,407 @@ describe("/requester/jobs/:jobId：企业单的工人标记（#3708）", () => {
     expect(data.canChangeWorkerMark).toBe(false);
     // 标记人不出 loader（不下发 markedBy 字段）。
     expect(JSON.stringify(data)).not.toContain("markedBy");
+  });
+});
+
+describe("/requester/jobs/:jobId：企业单上标记 / 撤销工人的审计（#3709）", () => {
+  /** 发 POST 的账号：who 进用例名，cookie 选登录态，userId 是审计的执行人。 */
+  const MEMBER = {
+    who: "成员",
+    cookie: "memberCookie",
+    userId: "requester-2",
+  } as const;
+  const ADMIN = {
+    who: "Org Admin",
+    cookie: "adminCookie",
+    userId: "requester-1",
+  } as const;
+
+  /** 审计恰好多一条 entry：总数 +1，多出来的只有一行且整行相符（只有
+   *  id 与发生时刻由存储分配）。路由不补写 → 0 行，变红；多写 → 2 行，
+   *  变红；字段错（执行人、范围、对象）→ 整行比对，变红。 */
+  async function expectOneMoreAudit(
+    before: AuditSnapshot,
+    entry: AuditEntry,
+  ): Promise<void> {
+    const after = await auditList();
+    expect(after.total).toBe(before.total + 1);
+    const added = addedAuditRows(before, after);
+    expect(added).toHaveLength(1);
+    expect(added[0]).toEqual({
+      ...entry,
+      id: expect.any(String),
+      occurredAt: expect.any(Date),
+    });
+  }
+
+  /** 审计条数不变（个人单、被拒的请求）：一行不多、一行不少。 */
+  async function expectAuditUnchanged(before: AuditSnapshot): Promise<void> {
+    const after = await auditList();
+    expect(after.total).toBe(before.total);
+    expect(addedAuditRows(before, after)).toEqual([]);
+    expect(addedAuditRows(after, before)).toEqual([]);
+  }
+
+  /** 企业单工单页的 POST：按账号带 cookie，其余同 formActionArgs。 */
+  function postAs(
+    seeded: Awaited<ReturnType<typeof grabbedOrgJob>>,
+    actor: typeof MEMBER | typeof ADMIN,
+    fields: Record<string, string>,
+    url?: string,
+  ) {
+    return runAction(
+      seeded.requesterJobDetail,
+      formActionArgs(
+        seeded.job.id,
+        fields,
+        { Cookie: seeded[actor.cookie] },
+        url,
+      ),
+    );
+  }
+
+  /** requester-1 的个人单上 worker-1 已 Grab。requester-1 同时是某个
+   *  Organization 的 Org Admin（seedOrgUsers）：个人单的归属仍是本人，
+   *  操作者是企业成员这一点不该让个人单写审计。 */
+  async function grabbedPersonalJob() {
+    const { requesterJobDetail, commitLogin, marketplace } = await loadRoutes();
+    await seedOrgUsers(true);
+    const job = await publishMyJob(marketplace);
+    const assignment = await marketplace.grab("worker-1", job.id);
+    const cookie = await commitLogin(new Request("http://x/"), "requester-1");
+    return {
+      requesterJobDetail,
+      repo: workerRouteState.repo!,
+      job,
+      assignment,
+      cookie,
+    };
+  }
+
+  it.each([
+    { actor: MEMBER, kind: "favorite" },
+    { actor: MEMBER, kind: "block" },
+    { actor: ADMIN, kind: "block" },
+  ] as const)(
+    "$actor.who：在企业单工单页标记（$kind）→ 302，审计恰好多一条 requesterMark.set（执行人本人、主体 Worker、对象当前 Assignment、范围 orgId）",
+    async ({ actor, kind }) => {
+      const seeded = await grabbedOrgJob();
+      const before = await auditList();
+      // 造数不写审计：0 → 1 才叫「恰好多一条」。
+      expect(before.total).toBe(0);
+
+      const result = await postAs(seeded, actor, {
+        intent: "markWorker",
+        kind,
+      });
+
+      expect(result.status).toBe(302);
+      // 标记照常记到企业名下、标记人是本人（审计以标记成功为前提）。
+      await expect(
+        seeded.repo.listRequesterMarks(seeded.org.id),
+      ).resolves.toEqual([
+        {
+          ownerId: seeded.org.id,
+          workerId: "worker-1",
+          kind,
+          createdAt: expect.any(Date),
+          markedBy: actor.userId,
+        },
+      ]);
+      await expectOneMoreAudit(before, {
+        actor: { kind: "user", userId: actor.userId },
+        action: "requesterMark.set",
+        subject: { type: "user", id: "worker-1" },
+        object: { type: "assignment", id: seeded.assignment.id },
+        scopeOrganizationId: seeded.org.id,
+        reason: null,
+      });
+    },
+  );
+
+  it("成员改写自己做的企业标记（block → favorite）：302，再恰好多一条 requesterMark.set（覆盖写也算一次标记）", async () => {
+    const seeded = await grabbedOrgJob();
+    expect(
+      (await postAs(seeded, MEMBER, { intent: "markWorker", kind: "block" }))
+        .status,
+    ).toBe(302);
+    const before = await auditList();
+    expect(before.total).toBe(1);
+
+    const rewritten = await postAs(seeded, MEMBER, {
+      intent: "markWorker",
+      kind: "favorite",
+    });
+
+    expect(rewritten.status).toBe(302);
+    await expect(
+      seeded.repo.listRequesterMarks(seeded.org.id),
+    ).resolves.toMatchObject([
+      { ownerId: seeded.org.id, workerId: "worker-1", kind: "favorite" },
+    ]);
+    await expectOneMoreAudit(before, {
+      actor: { kind: "user", userId: "requester-2" },
+      action: "requesterMark.set",
+      subject: { type: "user", id: "worker-1" },
+      object: { type: "assignment", id: seeded.assignment.id },
+      scopeOrganizationId: seeded.org.id,
+      reason: null,
+    });
+  });
+
+  it.each([
+    { actor: MEMBER, madeBy: "requester-2", mark: "自己做的企业标记" },
+    { actor: ADMIN, madeBy: "requester-2", mark: "成员做的企业标记" },
+    // 没有标记时撤销是 no-op，照样记一条（议题 decided 评论第 2 条选
+    // A：不预查）。
+    { actor: MEMBER, madeBy: undefined, mark: "不存在的企业标记（no-op）" },
+  ] as const)(
+    "$actor.who：在企业单工单页撤销$mark → 302，审计恰好多一条 requesterMark.remove（执行人本人、主体 Worker、对象当前 Assignment、范围 orgId）",
+    async ({ actor, madeBy }) => {
+      const seeded = await grabbedOrgJob();
+      if (madeBy !== undefined) {
+        await seeded.repo.setRequesterMark(
+          seeded.org.id,
+          "worker-1",
+          "favorite",
+          madeBy,
+        );
+      }
+      const before = await auditList();
+      expect(before.total).toBe(0);
+
+      const result = await postAs(seeded, actor, { intent: "unmarkWorker" });
+
+      expect(result.status).toBe(302);
+      await expect(
+        seeded.repo.listRequesterMarks(seeded.org.id),
+      ).resolves.toEqual([]);
+      await expectOneMoreAudit(before, {
+        actor: { kind: "user", userId: actor.userId },
+        action: "requesterMark.remove",
+        subject: { type: "user", id: "worker-1" },
+        object: { type: "assignment", id: seeded.assignment.id },
+        scopeOrganizationId: seeded.org.id,
+        reason: null,
+      });
+    },
+  );
+
+  /** 别人做的企业标记上普通成员会被拒的两个 intent（#3708 的 403 用例
+   *  同一组），这里看审计。 */
+  const REWRITE_OR_REMOVE_CASES: {
+    verb: string;
+    fields: Record<string, string>;
+  }[] = [
+    { verb: "改写", fields: { intent: "markWorker", kind: "block" } },
+    { verb: "撤销", fields: { intent: "unmarkWorker" } },
+  ];
+
+  it.each(REWRITE_OR_REMOVE_CASES)(
+    "普通成员（$verb）别人做的企业标记：403（页面与 .data 请求），标记行不变，审计一条不写",
+    async ({ fields }) => {
+      const seeded = await grabbedOrgJob();
+      // 基线：admin requester-1 以企业名义标的（含标记人）。
+      await seeded.repo.setRequesterMark(
+        seeded.org.id,
+        "worker-1",
+        "favorite",
+        "requester-1",
+      );
+      const baseline = await seeded.repo.listRequesterMarks(seeded.org.id);
+      const before = await auditList();
+
+      for (const url of [
+        `http://x/requester/jobs/${seeded.job.id}`,
+        `http://x/requester/jobs/${seeded.job.id}.data`,
+      ]) {
+        const result = await runAction(
+          seeded.requesterJobDetail,
+          formActionArgs(
+            seeded.job.id,
+            fields,
+            { Cookie: seeded.memberCookie },
+            url,
+          ),
+        );
+        expect(result.status, url).toBe(403);
+      }
+      await expect(
+        seeded.repo.listRequesterMarks(seeded.org.id),
+      ).resolves.toEqual(baseline);
+      await expectAuditUnchanged(before);
+    },
+  );
+
+  /** 403 之外的拒绝路径：400 在命令里抛、409 在调命令之前返回、404 在
+   *  路由归属门（取 access 时）抛。 */
+  const OTHER_REJECTED_CASES: {
+    rejected: string;
+    fields: Record<string, string>;
+    status: number;
+    removed: boolean;
+  }[] = [
+    {
+      rejected: "kind 不在白名单",
+      fields: { intent: "markWorker", kind: "bogus" },
+      status: 400,
+      removed: false,
+    },
+    {
+      rejected: "页面过期（markWorkerSeq 与当前不符）",
+      fields: { intent: "markWorker", kind: "block", markWorkerSeq: "2" },
+      status: 409,
+      removed: false,
+    },
+    {
+      rejected: "已被移出企业的成员（路由归属门）",
+      fields: { intent: "markWorker", kind: "block" },
+      status: 404,
+      removed: true,
+    },
+  ];
+
+  it.each(OTHER_REJECTED_CASES)(
+    "企业单上被拒的请求不写审计：$rejected → $status，企业名下没有标记，审计条数不变",
+    async ({ fields, status, removed }) => {
+      const seeded = await grabbedOrgJob();
+      if (removed) {
+        await seeded.repo.removeOrganizationMember(seeded.org.id, "requester-2");
+      }
+      const before = await auditList();
+
+      const result = await postAs(seeded, MEMBER, fields);
+
+      expect(result.status).toBe(status);
+      await expect(
+        seeded.repo.listRequesterMarks(seeded.org.id),
+      ).resolves.toEqual([]);
+      await expectAuditUnchanged(before);
+    },
+  );
+
+  // kind 的恶意输入（类别照 app/test/malicious-inputs.ts，每类取一条）：
+  // 命令层白名单挡成 400——不是 5xx，也不留副作用（没标记、没审计）。
+  // kind 本身的校验是 #739 / #2687 的，这里看的是被挡后审计不落。
+  it.each([
+    { label: "控制字符", value: controlChars[0]!.value },
+    { label: "反斜杠和斜杠组合", value: slashBackslash[0]!.value },
+    { label: "协议和 @ 形式", value: protocolAndAt[0]!.value },
+    { label: "非 ASCII 近形字符", value: nonAsciiLookalikes[0]!.value },
+    ...emptyAndLong.map((c) => ({
+      label: `空串 / 超长：${c.label}`,
+      value: c.value,
+    })),
+  ])(
+    "企业单上 kind 是恶意输入（$label）：400，不写标记也不写审计",
+    async ({ value }) => {
+      const seeded = await grabbedOrgJob();
+      const before = await auditList();
+
+      const result = await postAs(seeded, MEMBER, {
+        intent: "markWorker",
+        kind: value,
+      });
+
+      expect(result.status).toBe(400);
+      await expect(
+        seeded.repo.listRequesterMarks(seeded.org.id),
+      ).resolves.toEqual([]);
+      await expectAuditUnchanged(before);
+    },
+  );
+
+  it("企业单上 kind 是 File、或带两个 kind（多值字段）：400，不写标记也不写审计", async () => {
+    const seeded = await grabbedOrgJob();
+    const before = await auditList();
+    const postRaw = (build: (form: FormData) => void) =>
+      runAction(
+        seeded.requesterJobDetail,
+        rawFormActionArgs(
+          seeded.job.id,
+          (form) => {
+            form.append("intent", "markWorker");
+            build(form);
+          },
+          { Cookie: seeded.memberCookie },
+        ),
+      );
+
+    const filePosted = await postRaw((form) =>
+      form.append(
+        "kind",
+        new File(["evil"], "evil.txt", { type: "text/plain" }),
+      ),
+    );
+    expect(filePosted.status).toBe(400);
+
+    const duplicated = await postRaw((form) => {
+      form.append("kind", "favorite");
+      form.append("kind", "block");
+    });
+    expect(duplicated.status).toBe(400);
+
+    await expect(
+      seeded.repo.listRequesterMarks(seeded.org.id),
+    ).resolves.toEqual([]);
+    await expectAuditUnchanged(before);
+  });
+
+  it.each(["favorite", "block"] as const)(
+    "个人单上标记（%s）：302，标记写到个人名下（不记标记人），审计条数不变",
+    async (kind) => {
+      const seeded = await grabbedPersonalJob();
+      const before = await auditList();
+      expect(before.total).toBe(0);
+
+      const result = await runAction(
+        seeded.requesterJobDetail,
+        formActionArgs(
+          seeded.job.id,
+          { intent: "markWorker", kind },
+          { Cookie: seeded.cookie },
+        ),
+      );
+
+      expect(result.status).toBe(302);
+      await expect(
+        seeded.repo.listRequesterMarks("requester-1"),
+      ).resolves.toEqual([
+        {
+          ownerId: "requester-1",
+          workerId: "worker-1",
+          kind,
+          createdAt: expect.any(Date),
+          markedBy: null,
+        },
+      ]);
+      await expectAuditUnchanged(before);
+    },
+  );
+
+  it("个人单上撤销：302，标记删掉，审计条数不变（先标记再撤销，两步都不写）", async () => {
+    const seeded = await grabbedPersonalJob();
+    const before = await auditList();
+    const post = (fields: Record<string, string>) =>
+      runAction(
+        seeded.requesterJobDetail,
+        formActionArgs(seeded.job.id, fields, { Cookie: seeded.cookie }),
+      );
+
+    expect((await post({ intent: "markWorker", kind: "favorite" })).status).toBe(
+      302,
+    );
+    await expect(seeded.repo.listRequesterMarks("requester-1")).resolves.toHaveLength(
+      1,
+    );
+    await expectAuditUnchanged(before);
+
+    expect((await post({ intent: "unmarkWorker" })).status).toBe(302);
+    await expect(seeded.repo.listRequesterMarks("requester-1")).resolves.toEqual(
+      [],
+    );
+    await expectAuditUnchanged(before);
   });
 });
 
@@ -19073,10 +19496,6 @@ describe("/requester/jobs/:jobId action：补写审计（#3105）", () => {
     description: CLAIM_DESCRIPTION,
   };
   const STATEMENT = "Still leaking after the repair visit";
-
-  function auditList() {
-    return auditState.audit!.list({}, { page: 1, pageSize: 50 });
-  }
 
   /** Organization（requester-1 当 admin）+ Member（requester-2）：写法同
    *  各 describe 里的 seedOrgXxx。 */

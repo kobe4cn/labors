@@ -2117,13 +2117,14 @@ function claimConflictReason(
   );
 }
 
-// ---- 审计补写（#3105，Audit Log 8/11）：Member 以组织身份对 Worker 的
-// 操作（重新放出 / 评分 / 交终裁 / 打回 / 发起质保 / 发起质保 Dispute）
-// 成功后补写一条审计（ADR 0027）：actor 是当前登录的用户，数据主体是
-// Assignment 的 Worker，对象是这条 Assignment，范围是该 Organization，
-// 理由不随操作填写。命令先跑（runAudited 先 fn 后算条目并校验），命令
-// 抛错即不写——被拒 / 409 的 intent 天然不落审计。个人单（onBehalfOf
-// 为空）不写，也不为它开事务。
+// ---- 审计补写（#3105，Audit Log 8/11；#3709 加标记 / 撤销 Worker）：
+// 以组织身份对 Worker 的操作（重新放出 / 评分 / 交终裁 / 打回 / 发起
+// 质保 / 发起质保 Dispute / 标记或撤销 Worker）成功后补写一条审计
+// （ADR 0027）：actor 是当前登录的用户，数据主体是 Assignment 的
+// Worker，对象是这条 Assignment，范围是该 Organization，理由不随操作
+// 填写。命令先跑（runAudited 先 fn 后算条目并校验），命令抛错即不写
+// ——被拒 / 409 的 intent 天然不落审计。个人单（onBehalfOf 为空）不写，
+// 也不为它开事务。
 
 /** Organization 名下的操作：包住命令调用，成功后按 orgId 计算审计条目；
  *  个人单直接跑命令，不碰审计存储。orgId 以参数传给回调，避免闭包里
@@ -3066,13 +3067,34 @@ export async function action({ request, params }: Route.ActionArgs) {
     }
     // #3708：onBehalfOf 是工单所属方（个人单 undefined → 会话用户，
     // 企业单是 orgId）；归属与成员角色的权限、标记人都由命令层现查。
-    if (intent === "markWorker") {
-      const kinds = form.getAll("kind");
-      const kind = kinds.length === 1 ? kinds[0] : undefined;
-      await commands.markWorker(assignment.workerId, kind, { onBehalfOf });
-    } else {
-      await commands.unmarkWorker(assignment.workerId, { onBehalfOf });
-    }
+    // #3709：企业单上成功后补写一条审计（标记 requesterMark.set、撤销
+    // requesterMark.remove；主体是接单的 Worker、对象是当前 Assignment、
+    // 范围是企业）。命令整个包在 fn 里：400 / 403 / 404 都在命令层抛，
+    // 被拒就不写。个人单不写。没有标记时撤销是 no-op（仓储删 0 行），
+    // 照样记一条——审计记的是谁在企业范围内做了什么操作。
+    await auditedIfOrg(
+      onBehalfOf,
+      (orgId) => [
+        workerAuditEntry(
+          user.id,
+          intent === "markWorker"
+            ? "requesterMark.set"
+            : "requesterMark.remove",
+          assignment.workerId,
+          assignment.id,
+          orgId,
+        ),
+      ],
+      async () => {
+        if (intent === "markWorker") {
+          const kinds = form.getAll("kind");
+          const kind = kinds.length === 1 ? kinds[0] : undefined;
+          await commands.markWorker(assignment.workerId, kind, { onBehalfOf });
+        } else {
+          await commands.unmarkWorker(assignment.workerId, { onBehalfOf });
+        }
+      },
+    );
     return redirect(`/requester/jobs/${params.jobId}`);
   }
   // 显式 intent=accept（#239、#601 起必填）。
