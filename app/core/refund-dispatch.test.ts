@@ -2198,6 +2198,79 @@ describe("refundDispatchRule 封顶到 PaymentIntent 可退余额（决定 1B，
     expect(await pendingIds()).toEqual([entry.id]);
   });
 
+  it("作废重派过的分录遇到网关临时错误（#3908）：不当重放处理——标 uncertain、打 refund dispatch failed，不写退避 hold；下一轮不退避，用同一把键照常再调网关并落记录", async () => {
+    const ctx = await setup();
+    const { clock, repo, payments, marketplace } = ctx;
+    const { job, intentId } = await publishPaid(marketplace, payments, "r1");
+    const entry = await appendRefundEntry(repo, job.id, "r1", 4_000);
+    const failedReference = await dispatchThenFailAndVoid(ctx, {
+      jobId: job.id,
+      entry,
+      intentId,
+      amount: 4_000,
+    });
+    // 作废之后再加：同一 PaymentIntent 上、排在后面的另一条分录。它自己
+    // 没作废过，用来看出前面那条这一轮被标了 uncertain（它不调网关）
+    const later = await appendRefundEntry(repo, job.id, "r1", 500, clock.now());
+    const error = spyConsoleError();
+    const saveHold = vi.spyOn(repo, "saveGatewayRefundReplayHold");
+    // 只拦这一次：没有「临时错误」这个类，普通 Error 走的就是临时错误
+    // 那条分支；之后透传给替身真正退款
+    const refundCalls = vi
+      .spyOn(payments, "refund")
+      .mockRejectedValueOnce(new Error("gateway unavailable"));
+    const failedLine = `refund dispatch failed for entry ${entry.id} (job ${job.id}, paymentIntent ${intentId}): Error`;
+    const deferredLine = `refund deferred for entry ${later.id} (paymentIntent ${intentId}): refunded amount uncertain this round`;
+    /** 分录 id:金额:幂等键，按调用顺序 */
+    const callKeys = () =>
+      refundCalls.mock.calls.map(([input]) => [
+        input.ledgerEntryId,
+        input.amount,
+        input.idempotencyKey,
+      ]);
+    const pendingIds = async () =>
+      (await repo.listPendingRefundEntries(100)).map((item) => item.id);
+
+    // 网关临时出错的那一轮
+    clock.advance(3_600_000);
+    await marketplace.advanceToNow();
+
+    // 出错的确实是作废重派过的那条分录：重派的键带 :v1，作废号在它的
+    // 作废号集合里——下面断言「没写 hold」才不是空过
+    expect(callKeys()).toEqual([[entry.id, 4_000, `${entry.id}:v1`]]);
+    expect(
+      (await repo.listGatewayRefundVoidedReferences([entry.id])).get(entry.id),
+    ).toContain(failedReference);
+    // 临时错误抛给分录级的兜底：打 refund dispatch failed、标了 uncertain
+    //（后面那条同一 PaymentIntent 的分录被推迟、没调网关）；不是重放，
+    // 没有告警
+    expect(refundLogLines(error)).toEqual([failedLine, deferredLine]);
+    expect(await repo.listGatewayRefundReplayHolds([entry.id])).toEqual(
+      new Map(),
+    );
+    expect(saveHold).toHaveBeenCalledTimes(0);
+    expect(await pendingIds()).toEqual([entry.id, later.id]);
+
+    // 下一轮离 10 分钟的退避还远：没有 hold，不退避——同一把键、同一
+    // 金额再调网关并落记录；后面那条也跟着退完
+    clock.advance(60_000);
+    await marketplace.advanceToNow();
+    expect(callKeys()).toEqual([
+      [entry.id, 4_000, `${entry.id}:v1`],
+      [entry.id, 4_000, `${entry.id}:v1`],
+      [later.id, 500, later.id],
+    ]);
+    expect(
+      (await repo.listGatewayRefunds())
+        .map((record) => `${record.ledgerEntryId}:${record.amount}`)
+        .sort(),
+    ).toEqual([`${entry.id}:4000`, `${later.id}:500`].sort());
+    expect(await pendingIds()).toEqual([]);
+    // 这一轮没有新的日志行，hold 仍然没写
+    expect(refundLogLines(error)).toEqual([failedLine, deferredLine]);
+    expect(saveHold).toHaveBeenCalledTimes(0);
+  });
+
   it("可退余额为 0（上一轮已经全额退回）：不调网关、不写 gateway_refunds，只写 refundedAmount 为 0 的差额记录并告警一次；下一轮不再派发", async () => {
     const { clock, repo, payments, marketplace } = await setup();
     const error = vi.spyOn(console, "error").mockImplementation(() => {});
@@ -4745,6 +4818,107 @@ describe("按资金来源拆退款（ADR 0018）", () => {
       (await repo.listPendingRefundEntries(100)).map((item) => item.id),
     ).not.toContain(splitEntry.id);
     expect(refundLogLines(error)).toHaveLength(2);
+  });
+
+  it("拆分路径上作废重派过的分录遇到网关临时错误（#3908）：不当重放处理——标 uncertain、打 refund dispatch failed，不写退避 hold；下一轮不退避，用同一把键照常再调网关、只补退首次付款那份并落新 part", async () => {
+    const { clock, repo, payments, marketplace, job, initialIntentId, splitEntry } =
+      await splitRefundThenFailInitialPart();
+    const topUpIntentId = payments.refunds[0]!.paymentIntentId;
+    const failedPart = (await repo.listGatewayRefundParts([job.id])).find(
+      (part) => part.paymentIntentId === initialIntentId,
+    )!;
+    clock.set(new Date(failedPart.createdAt.getTime() + 24 * 3_600_000));
+    await marketplace.voidGatewayRefund({
+      jobId: job.id,
+      ledgerEntryId: splitEntry.id,
+      refundId: failedPart.reference,
+      reason: "Refund failed on Stripe",
+      operatorId: "op-finance",
+    });
+    // 作废之后再加：同样走拆分路径的另一条分录。Y 已退满，它只能从首次
+    // 付款退——用来看出前面那条这一轮把首次付款 PI 标了 uncertain
+    const laterEntry = await appendRefundEntry(
+      repo,
+      job.id,
+      "r1",
+      500,
+      clock.now(),
+    );
+    const error = spyConsoleError();
+    const saveHold = vi.spyOn(repo, "saveGatewayRefundReplayHold");
+    // 只拦这一次：没有「临时错误」这个类，普通 Error 走的就是临时错误
+    // 那条分支；之后透传给替身真正退款
+    const refundCalls = vi
+      .spyOn(payments, "refund")
+      .mockRejectedValueOnce(new Error("gateway unavailable"));
+    // 分录级兜底那一行带的是出错的来源（首次付款）的 PaymentIntent
+    const failedLine = `refund dispatch failed for entry ${splitEntry.id} (job ${job.id}, paymentIntent ${initialIntentId}): Error`;
+    const deferredLine = `refund deferred for entry ${laterEntry.id} (paymentIntent ${initialIntentId}): refunded amount uncertain this round`;
+    /** 分录 id:PI id:金额:幂等键，按调用顺序 */
+    const callKeys = () =>
+      refundCalls.mock.calls.map(([input]) => [
+        input.ledgerEntryId,
+        input.paymentIntentId,
+        input.amount,
+        input.idempotencyKey,
+      ]);
+    /** 分录 id:PI id:金额，排序后比对（parts 的返回顺序不作约定） */
+    const partKeys = async () =>
+      (await repo.listGatewayRefundParts([job.id]))
+        .map((part) => `${part.ledgerEntryId}:${part.paymentIntentId}:${part.amount}`)
+        .sort();
+    const pendingIds = async () =>
+      (await repo.listPendingRefundEntries(100)).map((item) => item.id);
+
+    // 网关临时出错的那一轮
+    clock.advance(3_600_000);
+    await marketplace.advanceToNow();
+
+    // 出错的确实是作废重派过的那份：重派的键带 :v1，作废号在这条分录的
+    // 作废号集合里——下面断言「没写 hold」才不是空过
+    expect(callKeys()).toEqual([
+      [splitEntry.id, initialIntentId, 1_738, `${splitEntry.id}:${initialIntentId}:v1`],
+    ]);
+    expect(
+      (await repo.listGatewayRefundVoidedReferences([splitEntry.id])).get(
+        splitEntry.id,
+      ),
+    ).toContain(failedPart.reference);
+    // 临时错误抛给分录级的兜底：打 refund dispatch failed、标了 uncertain
+    //（后面那条同一 PI 的分录被推迟、没调网关）；不是重放，没有告警
+    expect(refundLogLines(error)).toEqual([failedLine, deferredLine]);
+    expect(await repo.listGatewayRefundReplayHolds([splitEntry.id])).toEqual(
+      new Map(),
+    );
+    expect(saveHold).toHaveBeenCalledTimes(0);
+    // 没写新 part：Y 那份原样还在
+    expect(await partKeys()).toEqual([`${splitEntry.id}:${topUpIntentId}:1262`]);
+    expect(await pendingIds()).toEqual([splitEntry.id, laterEntry.id]);
+
+    // 下一轮离 10 分钟的退避还远：没有 hold，不退避——同一把键、同一
+    // 金额再调网关，只补退首次付款那份并落新 part；后面那条也跟着退完
+    clock.advance(60_000);
+    await marketplace.advanceToNow();
+    expect(callKeys()).toEqual([
+      [splitEntry.id, initialIntentId, 1_738, `${splitEntry.id}:${initialIntentId}:v1`],
+      [splitEntry.id, initialIntentId, 1_738, `${splitEntry.id}:${initialIntentId}:v1`],
+      [laterEntry.id, initialIntentId, 500, `${laterEntry.id}:${initialIntentId}`],
+    ]);
+    expect(await partKeys()).toEqual(
+      [
+        `${splitEntry.id}:${topUpIntentId}:1262`,
+        `${splitEntry.id}:${initialIntentId}:1738`,
+        `${laterEntry.id}:${initialIntentId}:500`,
+      ].sort(),
+    );
+    const after = await repo.listGatewayRefundParts([job.id]);
+    expect(after.some((part) => part.reference === failedPart.reference)).toBe(
+      false,
+    );
+    expect(await pendingIds()).toEqual([]);
+    // 这一轮没有新的日志行，hold 仍然没写
+    expect(refundLogLines(error)).toEqual([failedLine, deferredLine]);
+    expect(saveHold).toHaveBeenCalledTimes(0);
   });
 
   it("有 parts 的分录不再走原路径（防御）：来源集合里已经没有 Top-up 时也不调网关、不查付款记录（#2088）", async () => {
