@@ -5,6 +5,7 @@ import type { Cents } from "./money";
 import { opsAlert } from "./ops-alert";
 import { paymentTotal } from "./payment-fee";
 import type {
+  GatewayRefundReplayHold,
   GatewayRefundStatus,
   JobFundingSource,
   JobPayment,
@@ -101,6 +102,17 @@ import {
  * 用 deps.limit 覆盖。
  */
 export const REFUND_DISPATCH_BATCH_LIMIT = 50;
+
+/**
+ * 网关回放已作废旧退款号时的告警限频与退避（#3690 决定 3，#3766）：
+ * 同一分录同一个作废号首次命中立即告警，之后每小时最多一条；重试间隔从
+ * 10 分钟起按次翻倍，封顶 1 小时，退避期内这条分录本轮不调网关。封顶与
+ * 告警间隔都取 1 小时：到顶之后每次到点命中都距上一次告警满一小时，
+ * 告警不会随退避拉长而断掉。
+ */
+const REPLAY_ALERT_INTERVAL_MS = 3_600_000;
+const REPLAY_BACKOFF_INITIAL_MS = 600_000;
+const REPLAY_BACKOFF_MAX_MS = 3_600_000;
 
 /**
  * 「这笔已全额退款」重放的核对结果（#2131）：recorded——网关已退金额与
@@ -210,22 +222,63 @@ export function refundDispatchRule(deps: {
     );
     const withVoidSuffix = (base: string, n: number): string =>
       n > 0 ? `${base}:v${n}` : base;
-    // 网关返回的退款号是这条分录已作废的那笔时返回 true 并告警。告警只带
-    // 三个 id，金额、退款号都不写；不累加本轮已退、不标 uncertain（重放
-    // 不动钱，同一 PaymentIntent 后面的分录照常派发）、不算推进
-    const isReplayedVoidedRefund = (
+    // 已作废退款号重放的限频与退避状态（#3690 决定 3，#3766），一轮一次
+    // 批量查（#1101）。命中作废号时按它决定要不要告警，并记下下一次允许
+    // 调网关的时间；退避期内这条分录本轮不调网关。状态只放库里，读出来
+    // 的这份只存在于这一轮调用里（多实例约束，不能放模块级）。它不是
+    // 事实来源（事实在 gateway_refund_voids 与网关事件上）：写失败只多告
+    // 警一次、多调一次网关，不影响账
+    const replayHolds = await deps.repo.listGatewayRefundReplayHolds(
+      due.map((entry) => entry.id),
+    );
+    // 退避期内（#3766）：上次命中时记的下一次可试时间还没到，且 hold 里
+    // 的作废号仍是这条分录的作废号。返回 hold 给调用方打日志
+    const replayBackoffHold = (
+      entry: LedgerEntry & { jobId: string },
+    ): GatewayRefundReplayHold | undefined => {
+      const hold = replayHolds.get(entry.id);
+      if (
+        hold === undefined ||
+        now.getTime() >= hold.nextAttemptAt.getTime() ||
+        !voidedReferencesByEntry.get(entry.id)?.has(hold.refundId)
+      ) {
+        return undefined;
+      }
+      return hold;
+    };
+    // 网关返回的退款号是这条分录已作废的那笔时返回 true。告警只带三个
+    // id，金额、退款号都不写，按限频打；不累加本轮已退、不标 uncertain
+    //（重放不动钱，同一 PaymentIntent 后面的分录照常派发）、不算推进
+    const isReplayedVoidedRefund = async (
       entry: LedgerEntry & { jobId: string },
       intentId: string,
       reference: string,
-    ): boolean => {
+    ): Promise<boolean> => {
       if (!voidedReferencesByEntry.get(entry.id)?.has(reference)) {
         return false;
       }
-      opsAlert("refund-replayed-voided", {
+      const next = advanceReplayHold(replayHolds.get(entry.id), {
         ledgerEntryId: entry.id,
-        jobId: entry.jobId,
-        paymentIntentId: intentId,
+        reference,
+        now,
       });
+      if (next.alert) {
+        opsAlert("refund-replayed-voided", {
+          ledgerEntryId: entry.id,
+          jobId: entry.jobId,
+          paymentIntentId: intentId,
+        });
+      }
+      try {
+        await deps.repo.saveGatewayRefundReplayHold(next.hold);
+        replayHolds.set(entry.id, next.hold);
+      } catch (error) {
+        // 状态没记上：下一轮照常重试、照常告警。不写成 refund dispatch
+        // failed——重放已经识别，分录本身没出错
+        console.error(
+          `refund replay hold save failed for entry ${entry.id}: ${errorNameOf(error)}`,
+        );
+      }
       return true;
     };
     const gatewayRefundParts = await deps.repo.listGatewayRefundParts(jobIds);
@@ -627,6 +680,18 @@ export function refundDispatchRule(deps: {
         if (toRefund === 0) {
           continue;
         }
+        // 退避期内（#3766）：上次调网关拿回的是已作废的旧退款号，还没到
+        // 下一次可试时间——本轮不调网关，和重放命中时一样放弃这条分录剩下
+        // 的来源（只按来源顺序的前缀推进）。不写 part、不标 uncertain（同一
+        // PaymentIntent 上后面的分录照常派发）、不算推进；到点用同一把键
+        // 重试
+        const backoffHold = replayBackoffHold(entry);
+        if (backoffHold !== undefined) {
+          console.error(
+            `refund deferred for entry ${entry.id} (paymentIntent ${source.paymentIntentId}): replayed voided refund, backing off until ${backoffHold.nextAttemptAt.toISOString()}`,
+          );
+          return "blocked";
+        }
         paymentIntentId = source.paymentIntentId;
         let reference: string;
         let refundStatus: GatewayRefundStatus | undefined;
@@ -711,7 +776,7 @@ export function refundDispatchRule(deps: {
         }
         // 重放的是已作废的旧退款号：本轮放弃这条分录剩下的来源（只按来
         // 源顺序的前缀推进，同 uncertain 的道理），不写 part
-        if (isReplayedVoidedRefund(entry, source.paymentIntentId, reference)) {
+        if (await isReplayedVoidedRefund(entry, source.paymentIntentId, reference)) {
           return "blocked";
         }
         // 网关一成功就先累计：同一 PaymentIntent 后面的封顶（两条路径
@@ -908,6 +973,18 @@ export function refundDispatchRule(deps: {
           }
           continue;
         }
+        // 退避期内（#3766）：上次调网关拿回的是已作废的旧退款号，还没到
+        // 下一次可试时间——本轮不调网关。不落 gateway_refunds、不标
+        // uncertain（同一 PaymentIntent 上后面的分录照常派发）、不算推进；
+        // 分录留在待派发，到点再用同一把键重试
+        const backoffHold = replayBackoffHold(entry);
+        if (backoffHold !== undefined) {
+          console.error(
+            `refund deferred for entry ${entry.id} (paymentIntent ${paymentIntentId}): replayed voided refund, backing off until ${backoffHold.nextAttemptAt.toISOString()}`,
+          );
+          blockedJobs.add(entry.jobId);
+          continue;
+        }
         let reference: string;
         let refundStatus: GatewayRefundStatus | undefined;
         let refundCreatedAt: Date | undefined;
@@ -1010,7 +1087,7 @@ export function refundDispatchRule(deps: {
           }
         }
         // 重放的是已作废的旧退款号：不写 gateway_refunds、不写差额
-        if (isReplayedVoidedRefund(entry, paymentIntentId, reference)) {
+        if (await isReplayedVoidedRefund(entry, paymentIntentId, reference)) {
           blockedJobs.add(entry.jobId);
           continue;
         }
@@ -1332,6 +1409,56 @@ export function refundDispatchRule(deps: {
         `refund dispatch batch stalled for entry ${due[0].id} (${due.length} entries this round): no entry advanced`,
       );
     }
+  };
+}
+
+/**
+ * 命中已作废退款号之后的告警限频与退避状态（#3690 决定 3）。同一个
+ * 作废号算同一轮：次数加一、下次可试时间从现在起按次翻倍，距上一次
+ * 告警不满一小时不再告警、沿用原来的告警时间。换了作废号、或者没有上
+ * 一次的状态（首次命中）算新一轮：立即告警、次数从 1 起、从 10 分钟
+ * 起。返回新的 hold 和这一次要不要告警。
+ */
+function advanceReplayHold(
+  previous: GatewayRefundReplayHold | undefined,
+  hit: { ledgerEntryId: string; reference: string; now: Date },
+): { hold: GatewayRefundReplayHold; alert: boolean } {
+  const { ledgerEntryId, reference, now } = hit;
+  // 同一个作废号才接得上上一轮的状态
+  const sameRound = previous?.refundId === reference ? previous : undefined;
+  const attempts = sameRound === undefined ? 1 : sameRound.attempts + 1;
+  const nextAttemptAt = new Date(
+    now.getTime() +
+      Math.min(
+        REPLAY_BACKOFF_INITIAL_MS * 2 ** (attempts - 1),
+        REPLAY_BACKOFF_MAX_MS,
+      ),
+  );
+  if (
+    sameRound === undefined ||
+    now.getTime() - sameRound.alertedAt.getTime() >=
+      REPLAY_ALERT_INTERVAL_MS
+  ) {
+    return {
+      hold: {
+        ledgerEntryId,
+        refundId: reference,
+        alertedAt: now,
+        nextAttemptAt,
+        attempts,
+      },
+      alert: true,
+    };
+  }
+  return {
+    hold: {
+      ledgerEntryId,
+      refundId: reference,
+      alertedAt: sameRound.alertedAt,
+      nextAttemptAt,
+      attempts,
+    },
+    alert: false,
   };
 }
 

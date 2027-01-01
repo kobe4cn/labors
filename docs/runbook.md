@@ -868,7 +868,7 @@ OIDC 部署角色（`infra/github-oidc.tf`）；task 角色的 `ssmmessages` 通
 | `…-ops-alert-payment-reconcile-no-intent` | 超时对账时记录与网关都没有已扣款的意图 | [小节](#告警-ops-alert-payment-reconcile-no-intent)：确认没扣款就让它走正常的过期失败 | `infra/monitoring.tf` |
 | `…-ops-alert-refund-failed` | Stripe 上一笔退款失败或被取消，钱回到 PaymentIntent、Requester 没收到 | [小节](#告警-ops-alert-refund-failed)：按 `refundId` 到 Stripe 后台看失败原因，人工决定怎么补退 | `infra/monitoring.tf` |
 | `…-ops-alert-refund-reconcile-mismatch` | 重放撞「已全额退款」后向网关核对，对不上账，差额已终止待人工 | [小节](#告警-ops-alert-refund-reconcile-mismatch)：按 `paymentIntentId` 对照 Stripe 后台与两张退款表，缺记录补记录、对不上写差额 | `infra/monitoring.tf` |
-| `…-ops-alert-refund-replayed-voided` | 作废并重新派发后 Stripe 幂等键还没清理，网关重放了已作废的旧退款号；本轮没退款、没落记录，分录留在待派发 | [小节](#告警-ops-alert-refund-replayed-voided)：确认 Stripe 后台没有新退款，通常等键过期后自动恢复，持续超过约 48 小时找 Stripe 支持 | `infra/monitoring.tf` |
+| `…-ops-alert-refund-replayed-voided` | 作废并重新派发后 Stripe 幂等键还没清理，网关重放了已作废的旧退款号；本轮没退款、没落记录，分录留在待派发。首次立即告警，之后同一分录每小时最多一条；网关重试从 10 分钟起按次翻倍、封顶 1 小时，退避期内不调网关 | [小节](#告警-ops-alert-refund-replayed-voided)：确认 Stripe 后台没有新退款，通常等键过期后自动恢复，持续超过约 48 小时找 Stripe 支持 | `infra/monitoring.tf` |
 | `…-ops-alert-scheduler-health-error` | 健康检查命令自己抛错（多半连不上库） | [小节](#告警-ops-alert-scheduler-health-error)：先查数据库连通性与迁移 | `infra/monitoring.tf` |
 | `…-ops-alert-scheduler-unhealthy` | 调度进程没在推进（连续 2 次不健康） | [小节](#告警-ops-alert-scheduler-unhealthy)：看 scheduler 任务数与 `system_state.last_advanced_at` | `infra/monitoring.tf` |
 | `…-ops-alert-stripe-collection-disabled` | 收款开关因配置错误被关掉 | [小节](#告警-ops-alert-stripe-collection-disabled)：按 `reason=` 换上正确的 live 密钥并重启 | `infra/monitoring.tf` |
@@ -1194,7 +1194,9 @@ failed / canceled 的退款不用删库行（人的决定，#2096 Q3：加作废
 - **作废后重新派发撞上旧退款号（罕见）**：重派用的 `:v<n>` 是 Stripe
   没见过的新键，正常不会再重放旧退款号。这条防线只在网关异常返回已
   作废旧退款号时触发：打 `[ops-alert] refund-replayed-voided`、本轮
-  不退款、分录留在待派发，下一轮用同一把键重试。看到它怎么处理，见
+  不退款、分录留在待派发。告警首次立即打，之后同一分录每小时最多一条；
+  网关重试从 10 分钟起按次翻倍、封顶 1 小时，退避期内不调网关，到点用
+  同一把键重试。看到它怎么处理，见
   [「告警 `[ops-alert] refund-replayed-voided`」](#告警-ops-alert-refund-replayed-voided)。
 - **会被拒：分录有退款差额记录**（`gateway_refund_shortfalls`，封顶后
   的部分退款）：入口直接拒绝（`hasShortfall`），这不是入口坏了。差额是
@@ -1223,16 +1225,23 @@ failed / canceled 的退款不用删库行（人的决定，#2096 Q3：加作废
 - **系统已经做了的**：本轮这条分录没退款、不写 `gateway_refunds` /
   `gateway_refund_parts`、不写差额，分录留在待派发；拆分路径放弃这条
   分录本轮剩下的来源（已退成的来源不再退）。同一 PaymentIntent 上的其他
-  分录照常派发。**会每轮重复打**：下一轮用同一把 `:v<n>` 键重试，只要
-  网关还返回旧退款号就不会自行恢复。
+  分录照常派发。只要网关还返回旧退款号就不会自行恢复。
+- **告警限频与网关退避（#3766）**：同一分录同一个作废号，首次命中立即
+  告警，之后每小时最多一条；网关重试从 10 分钟起按次翻倍（10 分钟、
+  20 分钟、40 分钟），封顶 1 小时，退避期内不调网关（每轮打一行
+  `refund deferred … backing off until`），到点用同一把 `:v<n>` 键重试。
+  被跳过的这一轮同样不落记录、不写差额、不算推进。网关返回的是另一个
+  作废号时立即再告警一条、退避从头算。
 - **第一步处理**：本告警在 REF-039 之后属异常信号——网关对一把新键
   返回了旧退款。先按 `ledgerEntryId` 查 `gateway_refund_voids` 拿到旧
   退款号，到 Stripe 后台确认那笔失败退款的状态、以及新请求为什么被
   按旧请求应答。不要手写 SQL 补退款记录；处理由人决定，持续多轮还在
   打，找 Stripe 支持确认幂等层状态。
-- **告警只通知一次，要按日志逐条确认**：CloudWatch 指标按 key 汇总、
-  不按分录分维度，告警只在状态切换时通知。告警会一直停在 ALARM，期间
-  别的分录新出现的重放不会再发通知——值班要按日志里出现的
+- **告警只在状态切换时通知，要按日志逐条确认**：CloudWatch 指标按 key
+  汇总、不按分录分维度，告警只在状态切换时通知。告警窗口 300 秒并配了
+  ok_actions：同一分录持续重放时，告警大约每小时在 ALARM 和 OK 之间翻
+  一次，每次翻转各发一条通知；停在 ALARM 的那几分钟里别的分录新出现的
+  重放不会再发通知——值班要按日志里出现的
   全部 `ledgerEntryId` 逐条确认，不能只看触发通知的那一条。
 - **同时出现 `refund dispatch batch stalled`**：一批取满上限（默认 50
   条）又全被重放挡住、本轮没有任何分录推进时，会同时打
