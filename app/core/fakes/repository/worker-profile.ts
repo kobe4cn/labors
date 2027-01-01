@@ -147,15 +147,35 @@ export class InMemoryWorkerProfileStore extends InMemoryOrganizationStore implem
     // InMemoryAssignmentStore 的 tierStatsFor，口径同 workerTierStats。
     // Credential 直接从本类的状态里筛副本、不经 listWorkerCredentials
     // （理由同 tierStatsFor 的头注释）。
-    return this.tierStatsFor([...this.workerProfiles.keys()]).map(
-      ({ userId, stats }) => ({
-        userId,
-        stats,
-        credentials: this.workerCredentials
-          .filter((c) => c.workerId === userId)
-          .map(copyWorkerCredential),
-      }),
+    return this.tierInputsOfProfiles([...this.workerProfiles.keys()]);
+  }
+
+  async listWorkerTierInputsFor(
+    workerIds: readonly string[],
+  ): Promise<WorkerTierInput[]> {
+    // 语义＝listWorkerTierInputs() 过滤到入参（#3864）。驱动表仍是 Worker
+    // 资料（同 PG）：先去重、只留有资料的 id——tierStatsFor 不看资料，
+    // 不先滤掉的话没资料的 id 也会出一行，与 PG 不一致。按资料的插入
+    // 顺序返回，与整表读过滤后的数组逐项相同；空数组自然是 []。
+    const wanted = new Set(workerIds);
+    return this.tierInputsOfProfiles(
+      [...this.workerProfiles.keys()].filter((userId) => wanted.has(userId)),
     );
+  }
+
+  /**
+   * 有资料的 userIds 各一条 Tier 输入：两个 list 方法共用，口径只写
+   * 一处。读回的是副本（Credential 经 copyWorkerCredential，stats 是
+   * tierStatsOf 每次新算的对象）。
+   */
+  private tierInputsOfProfiles(userIds: readonly string[]): WorkerTierInput[] {
+    return this.tierStatsFor(userIds).map(({ userId, stats }) => ({
+      userId,
+      stats,
+      credentials: this.workerCredentials
+        .filter((c) => c.workerId === userId)
+        .map(copyWorkerCredential),
+    }));
   }
 
   /** Worker 收款银行账户（#1305）：键是 userId，每个 Worker 至多一条。 */

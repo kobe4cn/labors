@@ -218,6 +218,18 @@ export interface WorkerProfileRepository {
    */
   listWorkerTierInputs(): Promise<WorkerTierInput[]>;
   /**
+   * 只查给定 Worker 的 Tier 输入（#3864），语义＝listWorkerTierInputs()
+   * 过滤到这些 id：每个有资料的人一条，stats 与 credentials 的口径相同
+   *（没有 accepted Assignment 与评分的是零统计，没有 Credential 的是空
+   * 数组）。没有 Worker 资料的 id 不返回，重复 id 去重；空数组直接返回
+   * []、不查库。查库次数固定、不随入参人数与全平台 Worker 数增长：只
+   * 读入参里这些人的 Assignment、评分、Credential，别人的不读。已经知道
+   * 要给谁判档时用它（奖金候选页只给候选人显示 Tier），不要整表读。
+   * 顺序不做保证，调用方别依赖。返回完整记录（含 photoRef、
+   * licenceNumber），隐私数据不进日志。
+   */
+  listWorkerTierInputsFor(workerIds: readonly string[]): Promise<WorkerTierInput[]>;
+  /**
    * Worker 收款银行账户（#1305，ADR 0015）：每个 Worker 至多一条，
    * 没存过时返回 undefined。普通读取只返回掩码（#1463）：完整账号只给
    * listWorkerBankAccountsForPayout，页面直接显示这里的 accountNumberMasked。

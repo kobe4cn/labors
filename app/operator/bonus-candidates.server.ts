@@ -9,6 +9,10 @@
 // - Reliability 只对「当月有完成单且未被条件 1–4 和 Ban 排除」的 Worker
 //   调批量方法（getReliabilities，#2818）：全部 Worker 都查是按全平台
 //   人数放大查库。
+// - Tier 输入同样只读候选人（#3864）：改前每次请求都调 listWorkerTierInputs
+//   （资料、accepted Assignment、评分、Credential 四条全表聚合），读进来
+//   的行数与候选人数无关。现在先筛出候选，再用同一批 id 调
+//   listWorkerTierInputsFor，与 getReliabilities 并发读。
 import {
   bonusCandidateWorkerIds,
   bonusCandidatesFor,
@@ -34,7 +38,7 @@ export interface BonusCandidateSources {
     | "listLedgerEntriesForJobs"
     | "listGuaranteeRefundEntriesBetween"
     | "listWorkersWithBan"
-    | "listWorkerTierInputs"
+    | "listWorkerTierInputsFor"
     | "listTierRules"
   >;
   readonly disputes: Pick<
@@ -85,7 +89,7 @@ export async function loadBonusCandidates(
   // 第一步：当月候选范围窄读（#3620，不再整表读 jobs / 账本 /
   // disputes）。一个月的 NZ 本地半开区间 [from, to)，与纯函数
   // monthKeyOf 的口径（NZ 本地日）等价。
-  const [financeConfirmed, guaranteeEntries, workersWithBan, tierInputs, tierRules] =
+  const [financeConfirmed, guaranteeEntries, workersWithBan, tierRules] =
     await Promise.all([
       // 当月财务确认的全退 Dispute（条件 4 的 Acceptance 一半），窄读
       // 口径本身已按 refundRequester 与确认时刻过滤。
@@ -95,7 +99,6 @@ export async function loadBonusCandidates(
       // 全户读随平台历史线性增长，账本只增不减）。
       sources.repo.listGuaranteeRefundEntriesBetween(from, to),
       sources.repo.listWorkersWithBan(now),
-      sources.repo.listWorkerTierInputs(),
       sources.repo.listTierRules(),
     ]);
 
@@ -162,11 +165,17 @@ export async function loadBonusCandidates(
     disputes: financeConfirmed,
     overturnedNoShowAssignmentIds,
     workers,
-    tierInputs,
     tierRules,
   };
-  const reliabilities = await sources.marketplace.getReliabilities(
-    bonusCandidateWorkerIds(base),
-  );
-  return bonusCandidatesFor({ ...base, reliabilities });
+  // 筛出候选（条件 1–4 且未 Ban）之后再读 Tier 输入：只查候选人，与
+  // Reliability 用同一批 id 并发读（#3864）。bonusCandidateWorkerIds 的
+  // 入参类型要求 tierInputs，但它不读这个字段（只有 bonusCandidatesFor
+  // 读），这里传空数组占位。候选为空时两个方法都收到空数组——仓库层
+  // 对空数组直接返回、不查库。
+  const candidateIds = bonusCandidateWorkerIds({ ...base, tierInputs: [] });
+  const [reliabilities, tierInputs] = await Promise.all([
+    sources.marketplace.getReliabilities(candidateIds),
+    sources.repo.listWorkerTierInputsFor(candidateIds),
+  ]);
+  return bonusCandidatesFor({ ...base, tierInputs, reliabilities });
 }
