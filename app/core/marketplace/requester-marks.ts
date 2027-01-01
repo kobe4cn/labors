@@ -58,13 +58,15 @@ export interface RequesterMarkCommands {
    * 把 Worker 标为 Favorite 或 Block：同一 (ownerId, workerId) 后写覆盖
    * （含 kind 改变）。目标不是 Worker 账号抛
    * RequesterMarkWorkerNotFoundError，不写库。ownerId 与 jobs.requesterId
-   * 同口径（ADR 0007：userId 或 orgId，Organization 的标记谁能管理见
-   * #740）。
+   * 同口径（ADR 0007：userId 或 orgId，Organization 的标记谁能改、撤见
+   * #3662）。以 Organization 名义标记时传 markedBy（操作者 userId，
+   * #3708）；个人名义不传，marked_by 保持 NULL。
    */
   markWorker(
     ownerId: string,
     workerId: string,
     kind: RequesterMarkKind,
+    markedBy?: string,
   ): Promise<void>;
   /**
    * 取消标记（没有标记时是 no-op）。目标校验同 markWorker：不是
@@ -83,6 +85,14 @@ export interface RequesterMarkCommands {
     ownerId: string,
     workerId: string,
   ): Promise<RequesterMarkKind | undefined>;
+  /**
+   * 单条标记全量（#3708）：getRequesterMarkDetail 直转，命令层据此区分
+   * 「没有标记」与「别人做的标记」，以及页面判能不能改、撤。
+   */
+  requesterMarkDetailFor(
+    ownerId: string,
+    workerId: string,
+  ): Promise<RequesterMark | undefined>;
   /**
    * 该 Worker 被各 owner 标的全部标记（#3355，#3299）：ownerId → kind，
    * 一条查询；没有标记的 owner 不在 Map 里。命令层据此一次配好一批
@@ -240,9 +250,9 @@ export function createRequesterMarkCommands(
   }
 
   return {
-    async markWorker(ownerId, workerId, kind) {
+    async markWorker(ownerId, workerId, kind, markedBy?) {
       await requireWorkerAccount(repo, workerId);
-      await repo.setRequesterMark(ownerId, workerId, kind);
+      await repo.setRequesterMark(ownerId, workerId, kind, markedBy);
     },
     async unmarkWorker(ownerId, workerId) {
       await requireWorkerAccount(repo, workerId);
@@ -253,6 +263,9 @@ export function createRequesterMarkCommands(
     },
     requesterMarkFor(ownerId, workerId) {
       return repo.getRequesterMark(ownerId, workerId);
+    },
+    requesterMarkDetailFor(ownerId, workerId) {
+      return repo.getRequesterMarkDetail(ownerId, workerId);
     },
     requesterMarksForWorker(workerId) {
       return repo.listRequesterMarksForWorker(workerId);

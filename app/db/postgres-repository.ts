@@ -94,6 +94,7 @@ import type {
   Variation,
   VoidableGatewayRefund,
   WorkerAvailability,
+  LatestJobForWorker,
   WorkerBankAccount,
   WorkerBankAccountForPayout,
   WorkerBankAccountInput,
@@ -3691,11 +3692,8 @@ export class PostgresRepository implements Repository {
     ownerId: string,
     workerIds: readonly string[],
     orgIds: readonly string[] = [],
-  ): Promise<Map<string, { jobId: string; title: string; grabbedAt: Date }>> {
-    const result = new Map<
-      string,
-      { jobId: string; title: string; grabbedAt: Date }
-    >();
+  ): Promise<Map<string, LatestJobForWorker>> {
+    const result = new Map<string, LatestJobForWorker>();
     // ownerId 形状不合法按「没有 Job」处理，不发 SQL（同 getJob，#325：
     // 非法形状的 id 会让 PG 直接抛原始错误）。
     if (!isPlausibleId(ownerId)) {
@@ -3725,6 +3723,7 @@ export class PostgresRepository implements Repository {
         jobId: schema.assignments.jobId,
         title: schema.jobs.title,
         grabbedAt: schema.assignments.grabbedAt,
+        requesterId: schema.assignments.requesterId,
       })
       .from(schema.assignments)
       .innerJoin(schema.jobs, eq(schema.assignments.jobId, schema.jobs.id))
@@ -3753,6 +3752,7 @@ export class PostgresRepository implements Repository {
         jobId: row.jobId,
         title: row.title,
         grabbedAt: row.grabbedAt,
+        requesterId: row.requesterId,
       });
     }
     return result;

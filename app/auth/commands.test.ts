@@ -11377,7 +11377,8 @@ describe("Organization：以组织名义发布、验收、打回与 Job 列表�
     const worker1 = commandsAs(marketplace, "worker", "worker-1");
     const worker2 = commandsAs(marketplace, "worker", "worker-2");
 
-    // 管理员 A 以组织名义标 Block：落库的 owner 是 orgId（不是 A 本人）。
+    // 管理员 A 以组织名义标 Block：落库的 owner 是 orgId（不是 A 本人），
+    // 标记人记 A（#3708）。
     await a.markWorker("worker-1", "block", { onBehalfOf: org.id });
     await expect(repo.listRequesterMarks(org.id)).resolves.toEqual([
       {
@@ -11385,7 +11386,7 @@ describe("Organization：以组织名义发布、验收、打回与 Job 列表�
         workerId: "worker-1",
         kind: "block",
         createdAt: expect.any(Date),
-        markedBy: null,
+        markedBy: USERS.requester.id,
       },
     ]);
 
@@ -11412,7 +11413,7 @@ describe("Organization：以组织名义发布、验收、打回与 Job 列表�
     expect((await worker2.grab(job.id)).status).toBe("grabbed");
   });
 
-  it("markWorker / unmarkWorker / listWorkerMarks 接受 onBehalfOf：任何能以组织名义发布的 Member 都能管理组织的标记（决定 A）；非 Member、被移除的 Member、两参门面一律 403 且不写库（AC2）", async () => {
+  it("markWorker / unmarkWorker 接受 onBehalfOf：标记人记操作者（#3708）；普通 Member 只能改、撤自己做的企业标记（含 marked_by 为 NULL 的旧行一律 403），Org Admin 可改、撤任何一条；读不限；非 Member、被移除的 Member、两参门面一律 403 且不写库（AC2）", async () => {
     const {
       repo,
       marketplace,
@@ -11428,24 +11429,78 @@ describe("Organization：以组织名义发布、验收、打回与 Job 列表�
       phone: "+64210000002",
       role: "worker",
     });
+    await repo.createUser({
+      id: "worker-2",
+      phone: "+64210000003",
+      role: "worker",
+    });
 
-    // 管理员 A 标 Favorite，普通 Member B 能看到、能覆盖、能取消：
-    // owner 全程是 orgId，组织的标记对全体 Member 共享一份。
+    // 管理员 A 以组织名义标 Favorite：owner 是 orgId，标记人记 A；
+    // B（普通 Member）读得到（读不限），但覆盖、撤销 A 的标记被拒。
     await a.markWorker("worker-1", "favorite", { onBehalfOf: org.id });
+    const aMark = {
+      ownerId: org.id,
+      workerId: "worker-1",
+      kind: "favorite",
+      createdAt: expect.any(Date),
+      markedBy: USERS.requester.id,
+    };
+    await expect(repo.listRequesterMarks(org.id)).resolves.toEqual([aMark]);
     await expect(
       b.listWorkerMarks({ onBehalfOf: org.id }),
     ).resolves.toMatchObject([
       { ownerId: org.id, workerId: "worker-1", kind: "favorite" },
     ]);
-    await b.markWorker("worker-1", "block", { onBehalfOf: org.id });
-    await expect(
-      b.listWorkerMarks({ onBehalfOf: org.id }),
-    ).resolves.toMatchObject([{ ownerId: org.id, kind: "block" }]);
-    await b.unmarkWorker("worker-1", { onBehalfOf: org.id });
-    await expect(repo.listRequesterMarks(org.id)).resolves.toEqual([]);
+    await expectForbidden("Member 覆盖别人的企业标记", () =>
+      b.markWorker("worker-1", "block", { onBehalfOf: org.id }),
+    );
+    await expectForbidden("Member 撤销别人的企业标记", () =>
+      b.unmarkWorker("worker-1", { onBehalfOf: org.id }),
+    );
+    await expect(repo.listRequesterMarks(org.id)).resolves.toEqual([aMark]);
+
+    // marked_by 为 NULL 的旧行（#3707 之前写入的）同样按「不是本人
+    // 做的」处理：三参覆盖写直接造一条 NULL 行。
+    await repo.setRequesterMark(org.id, "worker-2", "block");
+    await expectForbidden("Member 覆盖 NULL 旧行", () =>
+      b.markWorker("worker-2", "favorite", { onBehalfOf: org.id }),
+    );
+    await expectForbidden("Member 撤销 NULL 旧行", () =>
+      b.unmarkWorker("worker-2", { onBehalfOf: org.id }),
+    );
+    // Org Admin 可以覆盖、撤销任何一条企业标记（含 NULL 旧行）。
+    await a.markWorker("worker-2", "favorite", { onBehalfOf: org.id });
+    await expect(repo.listRequesterMarks(org.id)).resolves.toEqual([
+      aMark,
+      {
+        ownerId: org.id,
+        workerId: "worker-2",
+        kind: "favorite",
+        createdAt: expect.any(Date),
+        markedBy: USERS.requester.id,
+      },
+    ]);
+    await a.unmarkWorker("worker-2", { onBehalfOf: org.id });
+
+    // 普通 Member 能新建企业标记，改、撤自己的不受限：标记人记 B。
+    await b.markWorker("worker-2", "block", { onBehalfOf: org.id });
+    await b.markWorker("worker-2", "favorite", { onBehalfOf: org.id });
+    await expect(repo.listRequesterMarks(org.id)).resolves.toEqual([
+      aMark,
+      {
+        ownerId: org.id,
+        workerId: "worker-2",
+        kind: "favorite",
+        createdAt: expect.any(Date),
+        markedBy: userB.id,
+      },
+    ]);
+    await b.unmarkWorker("worker-2", { onBehalfOf: org.id });
+    expect((await repo.listRequesterMarks(org.id)).length).toBe(1);
 
     // 不带 opts 时 owner 仍是会话用户：个人标记与组织标记分开存
-    //（合并是被否掉的选项 C），互不作用也互不可见。
+    //（合并是被否掉的选项 C），互不作用也互不可见；个人名义不记
+    // 标记人（marked_by 保持 NULL，行为不变）。
     await a.markWorker("worker-1", "favorite");
     await b.markWorker("worker-1", "block");
     await expect(a.listWorkerMarks()).resolves.toMatchObject([
@@ -11454,7 +11509,13 @@ describe("Organization：以组织名义发布、验收、打回与 Job 列表�
     await expect(b.listWorkerMarks()).resolves.toMatchObject([
       { ownerId: "requester-2", kind: "block" },
     ]);
-    expect((await repo.listRequesterMarks(org.id)).length).toBe(0);
+    await expect(repo.listRequesterMarks("requester-1")).resolves.toMatchObject([
+      { workerId: "worker-1", kind: "favorite", markedBy: null },
+    ]);
+    await expect(repo.listRequesterMarks("requester-2")).resolves.toMatchObject([
+      { workerId: "worker-1", kind: "block", markedBy: null },
+    ]);
+    expect((await repo.listRequesterMarks(org.id)).length).toBe(1);
 
     // 403 基线：A 再以组织名义标一条，后面的拒绝都不能动它。
     await a.markWorker("worker-1", "block", { onBehalfOf: org.id });
