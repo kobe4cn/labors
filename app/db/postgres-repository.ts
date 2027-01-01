@@ -252,6 +252,18 @@ function plausibleIds(ids: readonly string[]): string[] {
 }
 
 /**
+ * 文本列按 id 列表过滤，整份列表是同一个 text[] 绑定参数（#3860，#3789
+ * 拆 1）：`列 = ANY($1::text[])`。inArray 是一个 id 一个参数，参数个数随
+ * id 数涨（奖金候选页当月约 6000 个），PG 单条语句最多 65,535 个，超了
+ * 直接报 08P01。列表必须包在 sql.param 里：直接插进 sql 模板的 JS 数组会
+ * 被 drizzle 展开成 `(?, ?, …)`，又回到一个 id 一个参数。只给 text 列用；
+ * 空列表不发查询，由调用方先早返回（同 plausibleIds）。
+ */
+export function inTextArray(column: AnyPgColumn, ids: readonly string[]): SQL {
+  return sql`${column} = ANY(${sql.param(ids)}::text[])`;
+}
+
+/**
  * 退款分录的形状条件（#3432）：to 进 REQUESTER，from 是 SECURED:% / FEE /
  * PAYMENT_FEE_ACCOUNT，或新格式 Guarantee 赔付（#3037）。取「该 Job 最后
  * 一条退款分录」只能用形状加 job_id——不能套完整的
@@ -1650,15 +1662,16 @@ export class PostgresRepository implements Repository {
   }
 
   async getJobsByIds(ids: readonly string[]): Promise<Job[]> {
-    // 空数组不发查询（#3617）：inArray 带空数组 drizzle 会生成
-    // where false，但发一次查询毫无意义。按 seq 排去重（IN 天然去重）。
+    // 空数组不发查询（#3617）：空列表本可以用 = ANY(空数组) 查，但发一次
+    // 查询毫无意义。按 seq 排，重复的 id 只出一行（= ANY 同一个值只匹配
+    // 一次）。
     if (ids.length === 0) {
       return [];
     }
     const rows = await this.db
       .select()
       .from(schema.jobs)
-      .where(inArray(schema.jobs.id, [...ids]))
+      .where(inTextArray(schema.jobs.id, ids))
       .orderBy(schema.jobs.seq);
     return rows.map(jobFromRow);
   }
@@ -3499,10 +3512,10 @@ export class PostgresRepository implements Repository {
           inMonth(schema.assignments.noShowAt),
           inMonth(schema.assignments.abandonedAt),
           ids.length > 0
-            ? inArray(schema.assignments.id, ids)
+            ? inTextArray(schema.assignments.id, ids)
             : undefined,
           jobIds.length > 0
-            ? inArray(schema.assignments.jobId, jobIds)
+            ? inTextArray(schema.assignments.jobId, jobIds)
             : undefined,
         ),
       )
@@ -4188,7 +4201,7 @@ export class PostgresRepository implements Repository {
     const rows = await this.db
       .select()
       .from(schema.ledgerEntries)
-      .where(inArray(schema.ledgerEntries.jobId, plausible))
+      .where(inTextArray(schema.ledgerEntries.jobId, plausible))
       .orderBy(schema.ledgerEntries.seq);
     return rows.map(ledgerEntryFromRow);
   }
