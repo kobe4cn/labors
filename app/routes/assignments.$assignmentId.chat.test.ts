@@ -8,7 +8,9 @@
 // 403 且不写库；正文空 / 只有空白 / 超长 / 非字符串（File、缺字段）400
 // 且不写库；正文含 <script> 时渲染结果是转义后的文本（React 默认转义，
 // 不用 dangerouslySetInnerHTML）；返回详情的链接（#1528）按角色下发，
-// Operator 为 null、页面不渲染。
+// Operator 为 null、页面不渲染；角色无效的已登录账号（#3893）只拿到
+// lang 与 invalidRole，这个短路排在可见性判定之后、其余读取与翻译之前
+//（位置由读库 / 翻译次数锁住，#3922），这类账号 POST 403 不写库。
 // mock 夹具见 app/test/worker-routes.ts；chat.server 在本文件里单独 mock
 // （内存 ChatStore + FakeNotifier 组 createChat，与生产同构）——store 放
 // vi.hoisted 的共享对象里，同一用例内 loader / action 共用一个单例，每轮
@@ -2087,6 +2089,120 @@ describe("角色无效的已登录账号（#3893）", () => {
       expect((caught as { init?: ResponseInit }).init?.status).toBe(403);
     }
   });
+
+  // 短路的位置（#3922）：判角色无效排在 listChatMessages（可见性判定，自己
+  // 读一次 Assignment）之后、其余读取与翻译之前。挪到后面的话，角色无效的
+  // 账号会白读 Assignment、Job、Dispute，还会把聊天正文送去外部翻译（花钱，
+  // 也等于替无效账号处理了内容）。数据要让每一样都「读得到」：单是 No-show
+  //（只读原因 noShow 时 loader 才读 Dispute），界面语言 zh-CN 而消息是英文
+  //（同语言不送翻）。Assignment 在仓库层只能数总次数：listChatMessages 那
+  // 一次在短路之前、省不掉，loader 自己为算 canSend 的那次不许发生。
+  it.each([
+    ["本单 Requester", "requester", "worker-1"],
+    ["本单 Worker", "worker", "requester-1"],
+  ] as const)(
+    "脏值账号是%s：页面请求与 .data 请求都不调翻译、不读 Job 与 Dispute、不重读 Assignment（对照：对方当事人 load 时各 1 次）",
+    async (_label, party, counterpart) => {
+      const { loader, commitLogin } = await loadChat();
+      const translator = new RecordingTranslator();
+      workerRouteState.translation.translator = translator;
+      await seedDirtyRoleUser("supervisor");
+      const grabbed = await seedDirtyRoleParty(party);
+      await seedPartyMessage(grabbed.id, counterpart);
+      await workerRouteState.repo!.transitionAssignment(
+        {
+          ...grabbed,
+          status: "withdrawn",
+          noShowAt: new Date("2027-01-11T20:30:00Z"),
+        },
+        preconditionOf("grabbed", grabbed),
+      );
+      const { getServerDisputes } = await import("../core/marketplace.server");
+      // seed 之后再装 spy：seedPartyMessage 走 chat.send，会读 Assignment 和 Job。
+      const getAssignment = vi.spyOn(workerRouteState.repo!, "getAssignment");
+      const getJob = vi.spyOn(workerRouteState.repo!, "getJob");
+      const disputeGet = vi.spyOn(getServerDisputes(), "get");
+      const cookie = await dirtyRoleCookie("zh-CN");
+
+      for (const suffix of ["", ".data"]) {
+        const data = await loader(
+          chatLoaderArgs(grabbed.id, { Cookie: cookie }, suffix),
+        );
+
+        expect(data).toEqual({ lang: "zh-CN", invalidRole: true });
+        expect(translator.calls, suffix).toHaveLength(0);
+        expect(getJob, suffix).not.toHaveBeenCalled();
+        expect(disputeGet, suffix).not.toHaveBeenCalled();
+      }
+      // 两次请求各一次：只剩可见性判定的读取（在短路之前，非当事人靠它 403）。
+      expect(getAssignment).toHaveBeenCalledTimes(2);
+
+      // 正向对照（上面几个 0 次不是 spy 没接上造成的空过，#1101）：有效角色
+      // 的对方当事人用同样的语言 load 同一张单，四样都数得到。必须排在脏值
+      // 账号之后——译文有缓存，有效角色先 load 过的话，脏值账号那次即使走
+      // 到了翻译也命中缓存、不再调 Translator，翻译那条就锁不住位置了。
+      const loginCookie = await commitLogin(new Request("http://x/"), counterpart);
+      const langCookie = await serializeLangCookie("zh-CN");
+      const view = await loader(
+        chatLoaderArgs(grabbed.id, { Cookie: `${loginCookie}; ${langCookie}` }),
+      );
+
+      expect(view).toMatchObject({
+        lang: "zh-CN",
+        invalidRole: false,
+        readOnly: true,
+        readOnlyReason: "noShow",
+      });
+      expect(translator.calls).toEqual([
+        { text: PARTY_MESSAGE, toLang: "zh-CN" },
+      ]);
+      expect(getJob).toHaveBeenCalledTimes(1);
+      expect(disputeGet).toHaveBeenCalledTimes(1);
+      // 累计 4 次：脏值账号两次请求的 2 次，加这次的 2 次（可见性判定 +
+      // loader 自己的读取）。
+      expect(getAssignment).toHaveBeenCalledTimes(4);
+    },
+  );
+
+  // action（#3922）：角色无效的账号即使是本单当事人（可见性按 id 放行，它
+  // 打得开聊天页），POST 合法正文也是 403 且不写库——命令层 sendChatMessage
+  // 的 denyIfNot("requester", "worker") 按角色白名单挡，不认 id。
+  it.each([
+    ["本单 Requester", "requester", "worker-1"],
+    ["本单 Worker", "worker", "requester-1"],
+  ] as const)(
+    "脏值账号是%s（role=supervisor）：POST 合法正文 403，不写库",
+    async (_label, party, counterpart) => {
+      const { action } = await loadChat();
+      await seedDirtyRoleUser("supervisor");
+      const { id: assignmentId } = await seedDirtyRoleParty(party);
+      await seedPartyMessage(assignmentId, counterpart);
+      const cookie = await dirtyRoleCookie();
+      // 直接读 store，不用 messageCount：它以 requester-1 的身份经 loader
+      // 数条数，脏值账号是 Requester 时 requester-1 不是当事人，会被挡成
+      // 403。先断言种子消息在（条数为 1），POST 之后的条数才有对照。
+      const store = mockChatStore.store!;
+      const before = await store.listByAssignment(assignmentId);
+      expect(before).toHaveLength(1);
+      expect(before[0]).toMatchObject({
+        senderId: counterpart,
+        body: { text: PARTY_MESSAGE },
+      });
+
+      const caught = await catchThrown(() =>
+        action(
+          chatActionArgs(
+            assignmentId,
+            new URLSearchParams({ body: "hi from an invalid role" }),
+            { Cookie: cookie },
+          ),
+        ),
+      );
+
+      expect((caught as { init?: ResponseInit }).init?.status).toBe(403);
+      expect(await store.listByAssignment(assignmentId)).toEqual(before);
+    },
+  );
 
   it.each([{ lang: "en" as Lang }, { lang: "zh-CN" as Lang }])(
     "$lang：loader 数据交给页面后只有异常说明与退出登录，没有角色外壳、权限标签和聊天内容",
