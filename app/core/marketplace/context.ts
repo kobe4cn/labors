@@ -49,12 +49,16 @@ export interface MarketplaceDeps {
     >;
   /**
    * Recovery 事件的读取（#1047）：getReliability 与 grab 的 Reliability
-   * 拦截读该 Worker 拒绝返修 / 返修超时的事件。可选——缺省兜底成
-   * 「没有 Recovery 事件」，不抛错；只读查询，不参与写流程。生产由
-   * marketplace.server.ts 传 Postgres 适配器（与 Warranty Claim 流程
-   * 共用同一个 store 单例）。
+   * 拦截读该 Worker 拒绝返修 / 返修超时的事件；getReliabilities 整批
+   * 一次读全部候选人的（#3862）。recoveryEventsForWorkers 可缺
+   * （Partial）——缺了 getReliabilities 退回逐人
+   * recoveryEventsForWorker，结果不变、只是查询多，旧桩不用跟着改。
+   * 可选——缺省兜底成「没有 Recovery 事件」，不抛错；只读查询，不参与
+   * 写流程。生产由 marketplace.server.ts 传 Postgres 适配器（与
+   * Warranty Claim 流程共用同一个 store 单例）。
    */
-  recoveries?: Pick<WarrantyClaimStore, "recoveryEventsForWorker">;
+  recoveries?: Pick<WarrantyClaimStore, "recoveryEventsForWorker"> &
+    Partial<Pick<WarrantyClaimStore, "recoveryEventsForWorkers">>;
 }
 
 /**
@@ -75,7 +79,8 @@ export interface MarketplaceContext {
       Pick<DisputeStore, "overturnedNoShowAssignmentIds" | "lossEventsForWorkers">
     >;
   /** 见 MarketplaceDeps.recoveries（#1047）：必填，缺省已在组装时兜底。 */
-  readonly recoveries: Pick<WarrantyClaimStore, "recoveryEventsForWorker">;
+  readonly recoveries: Pick<WarrantyClaimStore, "recoveryEventsForWorker"> &
+    Partial<Pick<WarrantyClaimStore, "recoveryEventsForWorkers">>;
 }
 
 /** 与原 createMarketplace 开头的解构一致：只在创建时读一次 deps。 */

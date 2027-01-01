@@ -10,6 +10,7 @@ import type {
   WarrantyClaim,
   WarrantyClaimStore,
   WarrantyDisputeVerdictRejection,
+  WarrantyRecoveryEvent,
 } from "./warranty-claim";
 import {
   GuaranteeAmountError,
@@ -2111,6 +2112,157 @@ export function warrantyClaimStoreContract(
       expect(await store.recoveryEventsForWorker("../x")).toEqual([]);
       expect(await store.recoveryEventsForWorker("x".repeat(500))).toEqual([]);
     });
+
+    // ---- recoveryEventsForWorkers（#3862：getReliabilities 整批一次读）----
+    // 按 id 列表一次取回多个 Worker 的 Recovery 事件（#3789 拆 3）：空
+    // 结果的表示与 lossEventsForWorkers（#3861）一致——契约写死「没有
+    // 事件的人不出现在 Map 里」。种子穿插写入三条（worker-1、worker-2、
+    // worker-1）；worker-1 的两条里写入在后的那条 at 更早——按 at 排序
+    // （而不是写入顺序）的实现会对不上期望顺序。
+    const EARLIER_AT = new Date(COMPLETED_AT.getTime() - 3_600_000);
+
+    /**
+     * 按写入顺序落三条事件，返回落下的完整事件（claimId 由存储生成，
+     * 落完读回来；每条各自的 Date 实例，断言时逐字段比对）。
+     */
+    async function seedInterleavedRecoveryEvents(): Promise<
+      WarrantyRecoveryEvent[]
+    > {
+      const seeds: ReadonlyArray<
+        { workerId: string; assignmentId: string } & NewWarrantyRecoveryEvent
+      > = [
+        {
+          workerId: "worker-1",
+          assignmentId: "assignment-1",
+          cause: "refused",
+          source: "guarantee",
+          at: COMPLETED_AT,
+        },
+        {
+          workerId: "worker-2",
+          assignmentId: "assignment-2",
+          cause: "timedOut",
+          source: "guarantee",
+          at: COMPLETED_AT,
+        },
+        {
+          workerId: "worker-1",
+          assignmentId: "assignment-3",
+          cause: "refused",
+          source: "reassignedRepair",
+          at: EARLIER_AT,
+        },
+      ];
+      const events: WarrantyRecoveryEvent[] = [];
+      for (const { workerId, assignmentId, cause, source, at } of seeds) {
+        // newClaim 的 workerId 固定 worker-1，这里按种子覆盖；事件只在
+        // 流转成功时落（workerId 取 Claim 自己的）。
+        const saved = await store.insert({
+          ...newClaim(assignmentId),
+          workerId,
+        });
+        await store.transition(saved.id, ["open"], {
+          status: "refused",
+          respondedAt: RAISED_AT,
+        });
+        await store.transitionWithEntries(
+          saved.id,
+          ["refused", "timedOut"],
+          { status: "guaranteed" },
+          [],
+          undefined,
+          { cause, source, at },
+        );
+        events.push({ claimId: saved.id, workerId, cause, source, at });
+      }
+      return events;
+    }
+
+    it("recoveryEventsForWorkers：每人按写入顺序、别人的事件不混入；没有事件的人不出现在 Map 里（#3862 验收标准 1）", async () => {
+      const seeded = await seedInterleavedRecoveryEvents();
+
+      const byWorker = await store.recoveryEventsForWorkers([
+        "worker-1",
+        "worker-3",
+        "worker-2",
+      ]);
+      expect([...byWorker.keys()].sort()).toEqual(["worker-1", "worker-2"]);
+      expect(byWorker.get("worker-1")).toEqual([seeded[0], seeded[2]]);
+      expect(byWorker.get("worker-2")).toEqual([seeded[1]]);
+      // 没有事件的人不出现在 Map 里（不是映射成空数组）
+      expect(byWorker.has("worker-3")).toBe(false);
+    });
+
+    it("recoveryEventsForWorkers：重复的 id 不重复事件", async () => {
+      const seeded = await seedInterleavedRecoveryEvents();
+
+      const byWorker = await store.recoveryEventsForWorkers([
+        "worker-1",
+        "worker-1",
+        "worker-2",
+        "worker-2",
+      ]);
+      expect(byWorker.get("worker-1")).toEqual([seeded[0], seeded[2]]);
+      expect(byWorker.get("worker-2")).toEqual([seeded[1]]);
+    });
+
+    it("recoveryEventsForWorkers：返回的是副本，调用方改返回值不污染存储", async () => {
+      const seeded = await seedInterleavedRecoveryEvents();
+
+      const returned = await store.recoveryEventsForWorkers(["worker-1"]);
+      const own = returned.get("worker-1");
+      if (own === undefined || own[0] === undefined) {
+        throw new Error("前置：worker-1 应有一条事件");
+      }
+      own[0].cause = "timedOut";
+      own[0].at.setTime(0);
+      expect(
+        (await store.recoveryEventsForWorkers(["worker-1"])).get("worker-1"),
+      ).toEqual([seeded[0], seeded[2]]);
+    });
+
+    it("recoveryEventsForWorkers：空数组与全是非法形状的 id 返回空 Map；混合时非法的被忽略（#3862 验收标准 1）", async () => {
+      const seeded = await seedInterleavedRecoveryEvents();
+
+      expect(await store.recoveryEventsForWorkers([])).toEqual(new Map());
+      expect(
+        await store.recoveryEventsForWorkers([
+          "a\0b",
+          "../x",
+          "x".repeat(500),
+        ]),
+      ).toEqual(new Map());
+      // 混合合法与非法：非法的忽略，合法的照常查出，不抛错
+      expect(
+        await store.recoveryEventsForWorkers([
+          "a\0b",
+          "worker-1",
+          "../x",
+          "x".repeat(500),
+        ]),
+      ).toEqual(
+        new Map([["worker-1", [seeded[0], seeded[2]]]]),
+      );
+      // 对照：逐人读法读得到同样的两条，证明上面的空 Map 不是没种数据
+      expect(await store.recoveryEventsForWorker("worker-1")).toEqual([
+        seeded[0],
+        seeded[2],
+      ]);
+    });
+
+    // 形状校验只有 isPlausibleId 一份（它自己对整份用例集有测试）。这里
+    // 证明新方法把每一类恶意输入都挡在存储之外：PG 遇到含 NUL 的 id 会
+    // 抛错，哪一类漏过去都会在这里变红。
+    it.each(allMaliciousStrings)(
+      "recoveryEventsForWorkers：$label 当 id 返回空 Map，不抛错（#3862 验收标准 1）",
+      async ({ value }) => {
+        await seedInterleavedRecoveryEvents();
+
+        expect(await store.recoveryEventsForWorkers([value])).toEqual(
+          new Map(),
+        );
+      },
+    );
 
     // ---- 按 Assignment / 按 Worker 一次查出（#1568，#1486 拆 1/3）----
     // 给 Worker 的 Assignment 详情页（#1569）和列表徽章（#1570）用：两个

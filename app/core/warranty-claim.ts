@@ -610,6 +610,17 @@ export interface WarrantyClaimStore {
    * （guarantee / completeRepair 的同一次原子写入），这里只读。
    */
   recoveryEventsForWorker(workerId: string): Promise<WarrantyRecoveryEvent[]>;
+  /**
+   * 按 Worker id 列表一次取回各自的全部 Recovery 事件（#3862，#3789
+   * 拆 3：奖金候选页的 getReliabilities 整批一次读，不再逐人查）。形状
+   * 不合法的 id（isPlausibleId 不过）先滤掉、重复的 id 去重，滤完为空
+   * 不碰存储直接返回空 Map。没有事件的人不出现在 Map 里（不是映射成
+   * 空数组）；出现的人的事件按写入顺序，与逐个 recoveryEventsForWorker
+   * 完全一致。
+   */
+  recoveryEventsForWorkers(
+    workerIds: readonly string[],
+  ): Promise<Map<string, WarrantyRecoveryEvent[]>>;
   /** 该 Assignment 下未结的 Claim；没有时 undefined。 */
   findOpenByAssignment(assignmentId: string): Promise<WarrantyClaim | undefined>;
   /**
@@ -1240,6 +1251,21 @@ export class InMemoryWarrantyClaimStore implements WarrantyClaimStore {
       .map(copyRecoveryEvent);
   }
 
+  async recoveryEventsForWorkers(
+    workerIds: readonly string[],
+  ): Promise<Map<string, WarrantyRecoveryEvent[]>> {
+    const wanted = new Set(workerIds.filter(isPlausibleId));
+    if (wanted.size === 0) {
+      return new Map();
+    }
+    // 保存顺序即写入顺序：过滤后分组，每人的事件自然按写入顺序
+    return groupRecoveryEventsByWorker(
+      this.recoveryEvents
+        .filter((event) => wanted.has(event.workerId))
+        .map(copyRecoveryEvent),
+    );
+  }
+
   async findOpenByAssignment(
     assignmentId: string,
   ): Promise<WarrantyClaim | undefined> {
@@ -1696,6 +1722,27 @@ export class InMemoryWarrantyClaimStore implements WarrantyClaimStore {
       rejectedAt: new Date(rejection.rejectedAt),
     }));
   }
+}
+
+/**
+ * 把 Recovery 事件按 Worker 分组（recoveryEventsForWorkers，#3862）：入参
+ * 须已按写入顺序排好（InMemory 的存储顺序、PG 的 seq），分组不改变组内
+ * 顺序。没有事件的人不出现在 Map 里——契约写死，调用方按「缺键 = 没有
+ * 事件」取用。两个适配器共用，PG 适配器也 import 它。
+ */
+export function groupRecoveryEventsByWorker(
+  events: readonly WarrantyRecoveryEvent[],
+): Map<string, WarrantyRecoveryEvent[]> {
+  const byWorker = new Map<string, WarrantyRecoveryEvent[]>();
+  for (const event of events) {
+    const own = byWorker.get(event.workerId);
+    if (own === undefined) {
+      byWorker.set(event.workerId, [event]);
+    } else {
+      own.push(event);
+    }
+  }
+  return byWorker;
 }
 
 function copyClaim(claim: WarrantyClaim): WarrantyClaim {
