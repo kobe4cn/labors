@@ -588,6 +588,39 @@ describe("/operator/workers loader：?q= 搜索（#3806）", () => {
       expect(counted.calls.searchWorkersWithBan ?? 0, label).toBe(0);
     });
   });
+
+  // 斜杠 / 反斜杠、协议与 @、非 ASCII 近形字符、全角数字：parseWorkerSearch
+  // 不拒它们（只拒控制字符、空白、超长），都是普通的字面量搜索词——只
+  // 用来匹配显示名与手机号后缀，不当路径、链接或号码用。路由照常走搜索：
+  // 不抛错（不 500）、不回落成列出全部、回显原样。种子里没有 Worker 的名字
+  // 含这些串，结果是空列表。末尾一例是 worker-2 手机号后缀的全角写法：
+  // 只有 ASCII 数字才算手机号后缀，全角数字不得命中它（存储层的规则由
+  // app/core/worker-ban-contract.ts 覆盖，这里锁的是路由原样透传）。
+  describe("字面量搜索词（斜杠、协议、非 ASCII 近形、全角数字）：照常走搜索，不 500、不回落成全部", () => {
+    const literalCases: Array<{ label: string; rawQ: string }> = [
+      ...slashBackslash,
+      ...protocolAndAt,
+      ...nonAsciiLookalikes,
+      ...fullWidthDigits,
+      { label: "全角数字 ０００３（worker-2 手机号后缀的全角写法）", value: "０００３" },
+    ].map((entry) => ({ label: entry.label, rawQ: entry.value }));
+
+    it.each(literalCases)(
+      "$label：搜索结果为空、回显原样",
+      async ({ label, rawQ }) => {
+        await seedWorkers(state.repo!);
+        await state.repo!.updateUserDisplayName("worker-2", "Alice Ngata");
+        const { route, cookie, counted } = await prepareSearchLoader();
+
+        const data = await runSearchLoader(route, cookie, { rawQ });
+
+        expect(data.rows, label).toEqual([]);
+        expect(data.q, label).toBe(rawQ);
+        expect(counted.calls.searchWorkersWithBan, label).toBe(1);
+        expect(counted.calls.listWorkersWithBan ?? 0, label).toBe(0);
+      },
+    );
+  });
 });
 
 // ===== action（#2014）：行内下 Ban / 解除 =====
