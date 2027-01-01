@@ -28,7 +28,7 @@
 // 老 escalate 数据同形，已接受）。
 // 普通运营和财务都放行（ADR 0006：非资金功能不区分档位）；布局 loader
 // 虽然也调了 requireOperator，但两个 loader 并行执行，本页必须自己挡。
-import { useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import {
   data,
   Form,
@@ -95,6 +95,11 @@ import {
   parseBadFaithReasonField,
 } from "../operator/bad-faith-reason";
 import { singleString } from "../operator/category-form";
+import {
+  parseVerdictRejectionReasonField,
+  verdictRejectionReasonErrorKey,
+  verdictRejectionReasonGate,
+} from "../operator/verdict-rejection-reason";
 import { getServerContentTranslator } from "../translate/translator.server";
 import { Alert } from "../ui/alert";
 import { Button } from "../ui/button";
@@ -102,7 +107,7 @@ import { Card, CardTitle } from "../ui/card";
 import { DataTable, type DataTableColumn } from "../ui/data-table";
 import { ConfirmDialog } from "../ui/dialog";
 import { EmptyState } from "../ui/empty-state";
-import { Field, Input } from "../ui/field";
+import { Field, Input, Textarea } from "../ui/field";
 import { PageHeader } from "../ui/page-header";
 import { WorkerAvatar } from "../ui/worker-avatar";
 import { disputeBadgeStatus } from "../ui/dispute-badge";
@@ -155,9 +160,10 @@ type VerdictFormError =
   | "invalid_kind"
   | "invalid_percent"
   | "conflict"
-  // 恶意发起理由的字段错误码（#2175）：与 parseBadFaithReasonField 的
-  // TextErrorCode 一一对应，文案经 badFaithReasonErrorKey 取共用键
-  //（撤销理由表单 #1324 拆 3/3 用同一组）。
+  // 理由类字段的错误码（#2175），三处共用这三个值、各取各的文案：
+  // 恶意发起理由（parseBadFaithReasonField → badFaithReasonErrorKey，
+  // 撤销理由表单 #1324 拆 3/3 用同一组键）、驳回原因（#3814 →
+  // verdictRejectionReasonErrorKey）。
   | TextErrorCode
   // 只留给 core 的兜底路径：理由的错误路由层已全部挡住，走不到。
   | "badFaithReasonInvalid"
@@ -648,8 +654,9 @@ function isRevokeFormResult(result: VerdictFormResult): boolean {
 /**
  * 本页 6 个运营命令的审计条目（#3238，ADR 0027）：操作人是当前
  * Operator，范围固定平台（scopeOrganizationId: null），对象是本
- * Assignment。只有带理由的命令（撤销 Bad-faith）给 reason，其余用
- * null——理由是命令自己的输入，不复制裁决内容。
+ * Assignment。只有带理由的命令（撤销 Bad-faith、驳回待确认裁决
+ * #3814）给 reason，其余用 null——理由是命令自己的输入，不复制裁决
+ * 内容。
  */
 function disputeAuditEntry(
   user: User,
@@ -850,7 +857,8 @@ export async function action({ request, params }: Route.ActionArgs) {
     return redirect(`/operator/disputes/${params.assignmentId}`);
   }
   // 驳回待确认裁决（#2397）：不动钱，把 Dispute 打回未裁决，运营可以
-  // 重新提交；被驳回的提交与驳回动作留痕（只存不显示，#433 的决定）。
+  // 重新提交；被驳回的提交与驳回动作留痕（只存不显示，#433 的决定），
+  // 驳回原因必填、随留痕与审计一起记（#3814）。
   // 错误映射照 confirm：命令层先 denyIfNotFinance（403 原样抛出）；
   // 驳回人是提交人本人时 core 抛 DisputeSelfConfirmationError → throw
   // 403；没有 Dispute、没提交过资金类裁决（含只下过 Rework）、已确认
@@ -876,7 +884,24 @@ export async function action({ request, params }: Route.ActionArgs) {
         { status: 400 },
       );
     }
-    // 审计（#3238）：数据主体是该单 Worker，写法同 confirm 分支。
+    // 驳回原因必填（#3814）：在查单和 runAudited 之前校验完，不合法时
+    // 400 字段错误并回显 intent，页面把提示放到财务确认卡片上。原因
+    // 缺失、重复键、File 值都按 required 拒——core 把不带原因当作「不带
+    // 原因的驳回」放行，必填只在这里成立。
+    const reason = parseVerdictRejectionReasonField(
+      singleString(form, "reason"),
+    );
+    if ("error" in reason) {
+      return data(
+        {
+          error: reason.error,
+          echo: { intent: kind, workerPercent: "", badFaithChecked: false },
+        } satisfies VerdictFormResult,
+        { status: 400 },
+      );
+    }
+    // 审计（#3238）：数据主体是该单 Worker，写法同 confirm 分支；reason
+    // 是财务填的驳回原因（#3814）。
     const assignment = await assignmentOrNotFound(params.assignmentId);
     try {
       await getServerAuditLog().runAudited(
@@ -886,12 +911,14 @@ export async function action({ request, params }: Route.ActionArgs) {
             "dispute.rejectVerdict",
             { type: "user", id: assignment.workerId },
             params.assignmentId,
+            reason.text,
           ),
         ],
         () =>
           commands.rejectDisputeVerdict(
             params.assignmentId,
             expectedSubmittedAt,
+            reason.text,
           ),
       );
     } catch (error) {
@@ -1171,6 +1198,26 @@ function badFaithReasonError(
         lang,
         "operator.disputeEvidence.form.error.badFaithReasonInvalid",
       );
+    default:
+      return undefined;
+  }
+}
+
+/** 驳回原因的字段错误码（#3814）：只认 echo.intent 标明来自驳回表单的
+ *  三个字段错误码。同样的错误码也可能来自裁决表单的理由框（不带 echo）
+ *  或撤销表单（echo.intent=revokeBadFaith），各归各的卡片；文案经
+ *  verdictRejectionReasonErrorKey 取，提示放裁决卡片层。 */
+function rejectReasonErrorCode(
+  result: VerdictFormResult | undefined,
+): TextErrorCode | undefined {
+  if (result?.echo?.intent !== "rejectVerdict") {
+    return undefined;
+  }
+  switch (result.error) {
+    case "required":
+    case "invalidCharacters":
+    case "tooLong":
+      return result.error;
     default:
       return undefined;
   }
@@ -1535,7 +1582,12 @@ function SettlementRows({
  * 与确认并排：不动钱（不打确认弹窗），把裁决打回未裁决由运营重新提交；
  * 同受四眼原则约束，selfSubmitted 时一并禁用。两个按钮各认各的提交：
  * loading 只点亮发起本次导航的那个 intent（navigation.formData 带
- * intent），不沾另一个的提交中状态。
+ * intent），不沾另一个的提交中状态。驳回原因必填（#3814）：输入框与
+ * 计数只在驳回入口可用时出现（提交人驳回不了，不给填了也提交不了的输入
+ * 框）；原因为空或超限时「驳回裁决」禁用，规则同服务端一份
+ *（verdict-rejection-reason.ts）。不设原生 maxLength：浏览器会把超长输入
+ * 静默截断（#3643）。原因照输入原样提交、由服务端 trim；校验没过时
+ * action 回 400，组件不卸载，已填的原因不丢，提示在裁决卡片层。
  */
 function ConfirmRuling({
   lang,
@@ -1555,12 +1607,54 @@ function ConfirmRuling({
   submittedAtIso: string | null;
 }) {
   const [open, setOpen] = useState(false);
+  // 驳回原因是受控输入（#3814）：计数与按钮禁用都按 trim 后的长度。
+  const [reason, setReason] = useState("");
   const navigation = useNavigation();
   const submit = useSubmit();
   const submittingIntent =
     navigation.state !== "idle" && navigation.formData instanceof FormData
       ? navigation.formData.get("intent")
       : null;
+  // 双击防重（#3643）：React Router 把导航状态更新包在 startTransition
+  // 里，双击的第二次点击可能赶在按钮变 disabled 的重渲染之前进来，
+  // disabled 挡不住。ref 在事件里同步置位，第二次点击直接返回；导航回
+  // 到 idle（成功或失败）后复位。浏览器端状态，不违反多实例约定；
+  // 服务端 409 兜底保留。
+  const submittedRef = useRef(false);
+  useEffect(() => {
+    if (navigation.state === "idle") {
+      submittedRef.current = false;
+    }
+  }, [navigation.state]);
+  const gate = verdictRejectionReasonGate(reason);
+  const maxReasonLength = String(MAX_REJECTION_REASON_LENGTH);
+  // 计数跟在帮助文字后面，同一段帮助文字（aria-describedby 一并带上）。
+  const reasonHelp = `${t(lang, "operator.disputeEvidence.confirm.rejectReasonHelp")} ${fillTemplate(
+    t(lang, "operator.disputeEvidence.confirm.rejectReasonCount"),
+    { count: String(gate.count), max: maxReasonLength },
+  )}`;
+  const tooLongHint =
+    gate.blockedBy === "tooLong"
+      ? fillTemplate(
+          t(lang, "operator.disputeEvidence.confirm.rejectReasonTooLongHint"),
+          { max: maxReasonLength },
+        )
+      : undefined;
+
+  function handleReject() {
+    if (submittedRef.current || gate.blockedBy !== undefined) {
+      return;
+    }
+    submittedRef.current = true;
+    // action 要显式给 "."（提交到本路由）：原因同 operator.payouts
+    //（不指定 action 时解析不出目标，POST 发不出去）。
+    submit(
+      // submittedAt 同确认表单（#2407）：页面读到的那次提交；null
+      //（不该发生）给空串，由 action 判 400。
+      { intent: "rejectVerdict", submittedAt: submittedAtIso ?? "", reason },
+      { method: "post", action: "." },
+    );
+  }
   return (
     <div className="mt-3 flex flex-col gap-3 border-t border-border pt-3">
       <SettlementRows lang={lang} settlement={settlement} />
@@ -1578,21 +1672,12 @@ function ConfirmRuling({
           {t(lang, "operator.disputeEvidence.confirm.submit")}
         </Button>
         {/* 驳回带页面所见的 submittedAtIso（#2407）：读之后被驳回并重
-            新提交 → 409。 */}
+            新提交 → 409。原因必填（#3814）：为空或超限时禁用。 */}
         <Button
           type="button"
           variant="secondary"
-          disabled={selfSubmitted}
-          onClick={() =>
-            // action 要显式给 "."（提交到本路由）：原因同 operator.payouts
-            //（不指定 action 时解析不出目标，POST 发不出去）。
-            submit(
-              // submittedAt 同确认表单（#2407）：页面读到的那次提交；null
-              //（不该发生）给空串，由 action 判 400。
-              { intent: "rejectVerdict", submittedAt: submittedAtIso ?? "" },
-              { method: "post", action: "." },
-            )
-          }
+          disabled={selfSubmitted || gate.blockedBy !== undefined}
+          onClick={handleReject}
           loading={submittingIntent === "rejectVerdict"}
           loadingLabel={t(lang, "operator.disputeEvidence.confirm.rejecting")}
         >
@@ -1607,6 +1692,25 @@ function ConfirmRuling({
       <p className="text-xs text-muted-foreground">
         {t(lang, "operator.disputeEvidence.confirm.rejectHint")}
       </p>
+      {!selfSubmitted && (
+        // textarea 会让用户想按回车：帮助文字先写明只能写一行，换行由
+        // 服务端拒（400，提示在裁决卡片层）。
+        <Field
+          label={t(lang, "operator.disputeEvidence.confirm.rejectReason")}
+          help={reasonHelp}
+          error={tooLongHint}
+        >
+          {(control) => (
+            <Textarea
+              {...control}
+              name="reason"
+              autoComplete="off"
+              value={reason}
+              onChange={(event) => setReason(event.target.value)}
+            />
+          )}
+        </Field>
+      )}
       {!selfSubmitted && (
         <ConfirmDialog
           open={open}
@@ -1846,10 +1950,17 @@ export default function OperatorDisputeEvidencePage() {
   // 错误分流（#1324 拆 3/3）：撤销表单与裁决表单同页，字段错误与冲突
   // 提示各归各的卡片（isRevokeFormResult），不能让撤销的报错出现在裁决
   // 表单里、反之亦然。
+  const rejectReasonError = rejectReasonErrorCode(result);
   const revokeResult =
     result !== undefined && isRevokeFormResult(result) ? result : undefined;
+  // 驳回原因的字段错误（#3814）也只留在卡片层（rejectReasonErrorCode）：
+  // 不进裁决表单——它的理由框用同一组错误码，会当成自己的错误来报。
   const verdictResult =
-    result !== undefined && !isRevokeFormResult(result) ? result : undefined;
+    result !== undefined &&
+    !isRevokeFormResult(result) &&
+    rejectReasonError === undefined
+      ? result
+      : undefined;
   // 财务确认入口展示的资金去向：待财务确认、有资金类裁决、拆分基数读得
   // 到且（拆分时）带比例才有值；算不出金额就不出确认入口。
   const settlement =
@@ -1998,6 +2109,16 @@ export default function OperatorDisputeEvidencePage() {
           {result?.error === "invalidSubmittedAt" && (
             <Alert tone="warning">
               {t(lang, "operator.disputeEvidence.confirm.invalidSubmittedAt")}
+            </Alert>
+          )}
+          {/* 驳回原因没过校验（#3814，400）：提示在卡片层，输入框照常在，
+              已填的原因留在输入框里（组件未卸载）。 */}
+          {rejectReasonError !== undefined && (
+            <Alert tone="warning">
+              {fillTemplate(
+                t(lang, verdictRejectionReasonErrorKey(rejectReasonError)),
+                { max: String(MAX_REJECTION_REASON_LENGTH) },
+              )}
             </Alert>
           )}
           {canResolveNoShow && (

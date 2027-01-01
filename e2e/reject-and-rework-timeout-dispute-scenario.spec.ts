@@ -4,9 +4,10 @@
 // 场景 1（财务驳回）：general Operator（operator-2 的权限档位）从 Operator
 // 导航进 Dispute 列表、点 Job 标题进证据页，界面上提交「Pay worker in
 // full」，状态变「Pending finance confirmation」；finance Operator
-//（operator-1 的权限档位）从列表打开同一页点「Reject ruling」，页面回到
-// 「Not ruled」、资金类裁决表单重新出现，Worker / Requester / 托管三个
-// 账户的余额与整本账都和驳回前一致（驳回不动钱）；general 刷新后重新
+//（operator-1 的权限档位）从列表打开同一页填原因（#3814）点「Reject
+// ruling」，页面回到「Not ruled」、资金类裁决表单重新出现，Worker /
+// Requester / 托管三个账户的余额与整本账都和驳回前一致（驳回不动钱）；
+// general 刷新后重新
 // 提交「Split by percentage」30%，finance 刷新后确认结案，页面显示
 // 「Resolved」。驳回与确认都带上页面加载时读到的 submittedAt（#2407），
 // 所以 finance 每次动手前都重新加载页面。
@@ -53,6 +54,7 @@ import {
 } from "./support/flow";
 import { login } from "./support/login";
 import { clickNav, forbidDirectNavigation } from "./support/navigation";
+import { rejectRulingWithReason } from "./support/reject-ruling";
 
 const ACCOUNTS = {
   requester: { id: "requester-2399", phone: "+64212399001", role: "requester" },
@@ -87,6 +89,8 @@ const ACCOUNTS = {
 // resolved-dispute-badge-scenario）：列表按标题定位行，不会混到另一张。
 const REJECT_JOB_TITLE = "E2E finance reject scenario job";
 const REWORK_TIMEOUT_JOB_TITLE = "E2E rework timeout ruling job";
+// 财务驳回裁决时填的原因（#3814：页面驳回必填原因）。
+const REJECT_REASON = "e2e-2399 ruling needs more evidence";
 
 // 驳回前后要比对的三条账户余额（#2399 验收标准 1：Worker 和 Requester 的
 // 账面金额不变；托管账户一并比，写法同 dispute-reject-verdict 的账本断言）。
@@ -209,11 +213,10 @@ test.describe.serial("Dispute 财务驳回与返工超时终裁场景", () => {
     await expect(
       financeCard.getByText("Pending finance confirmation"),
     ).toBeVisible();
-    const rejectTrigger = financeCard.getByRole("button", {
-      name: "Reject ruling",
-    });
-    await expect(rejectTrigger).toHaveCount(1);
-    await rejectTrigger.click();
+    await expect(
+      financeCard.getByRole("button", { name: "Reject ruling" }),
+    ).toHaveCount(1);
+    await rejectRulingWithReason(finance, financeCard, REJECT_REASON);
 
     // 页面回到未裁决：状态名、确认与驳回入口消失、资金类裁决表单重新
     // 出现（三个资金类 radio）。

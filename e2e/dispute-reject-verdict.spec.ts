@@ -16,7 +16,11 @@
 // #2414：旧页面驳回得 409 后，除账本外再直接查库核对——Dispute 记录与
 // 点击前完全相同（仍是新提交的待确认裁决），驳回留痕条数不变、最后一条
 // 是另一位财务驳回的那条：A 的旧页面驳回不落任何痕迹。
-import { expect, test } from "@playwright/test";
+//
+// #3814：驳回必须填原因。原因框带 n/500 计数（按 trim 后的长度），为空或
+// 超限时「驳回」禁用；换行这类只有服务端才拒的输入，提交后回 400、提示
+// 在卡片层。填了原因驳回，原因存进驳回留痕（trim 后的原文）。
+import { expect, test, type Response } from "@playwright/test";
 
 import { cardOf } from "./support/detail-rows";
 import { disputes, pool, repo } from "./support/db";
@@ -30,6 +34,11 @@ import {
   submitMoneyVerdict,
 } from "./support/flow";
 import { login } from "./support/login";
+import { waitForHydration } from "./support/navigation";
+import {
+  rejectionReasonInput,
+  rejectRulingWithReason,
+} from "./support/reject-ruling";
 import { fullPageScreenshot } from "./support/screenshot";
 
 const ACCOUNTS = {
@@ -53,6 +62,14 @@ const ACCOUNTS = {
 
 const JOB_TITLE = "E2E reject verdict scenario job";
 const SHOTS = "test-results/dispute-reject-verdict";
+/** 驳回原因（票面 Browser check 的那句，10 个字）。 */
+const REJECTION_REASON = "证据不足，需补充照片";
+const MAX_REASON_LENGTH = 500;
+
+/** 原因框帮助文字后面的计数（帮助文字和计数在同一段里）。 */
+const reasonHelp = (count: number) =>
+  `Required. Single line only — line breaks are not allowed. ${count}/${MAX_REASON_LENGTH} characters`;
+const REASON_TOO_LONG_HINT = `Over ${MAX_REASON_LENGTH} characters. Shorten the reason before rejecting.`;
 
 /**
  * 驳回留痕（#433 决定只存不显示，core 端口与门面都没有读接口）：直接查
@@ -68,16 +85,17 @@ async function verdictRejectionsFor(assignmentId: string) {
     submitted_at: Date;
     rejected_by: string;
     rejected_at: Date;
+    reason: string | null;
   }>(
     "SELECT seq, verdict_kind, worker_bps, submitted_by, submitted_at, " +
-      "rejected_by, rejected_at FROM dispute_verdict_rejections " +
+      "rejected_by, rejected_at, reason FROM dispute_verdict_rejections " +
       "WHERE assignment_id = $1 ORDER BY seq",
     [assignmentId],
   );
   return rows;
 }
 
-test("证据页 finance 驳回待确认裁决：回到未裁决、资金类表单重新出现、账本不变；旧页面驳回重新提交的裁决得 409（#2407）；重新提交后确认结案（#2397）", async ({
+test("证据页 finance 驳回待确认裁决：回到未裁决、资金类表单重新出现、账本不变；旧页面驳回重新提交的裁决得 409（#2407）；重新提交后确认结案（#2397）；驳回原因必填并存进留痕（#3814）", async ({
   page,
 }) => {
   for (const account of Object.values(ACCOUNTS)) {
@@ -103,6 +121,11 @@ test("证据页 finance 驳回待确认裁决：回到未裁决、资金类表�
   await submitMoneyVerdict(ACCOUNTS.operator.id, assignment.id, {
     kind: "payWorker",
   });
+  // 证据页上点驳回、原生表单提交发出的 POST（都回本路由）。
+  const isRulingPost = (response: Response) =>
+    response.request().method() === "POST" &&
+    response.url().includes(`/operator/disputes/${assignment.id}`);
+  const rulingPost = () => page.waitForResponse(isRulingPost);
 
   const ledgerBeforeReject = await repo.listLedgerEntries();
   await login(
@@ -134,6 +157,42 @@ test("证据页 finance 驳回待确认裁决：回到未裁决、资金类表�
     ),
   ).toBeVisible();
 
+  // 驳回原因必填（#3814）：原因框恰好一个、初始为空，帮助文字后面跟
+  // 0/500 计数，「驳回」禁用。不带原生 maxlength（浏览器会静默截断，
+  // #3643 踩过）：超限靠计数、提示和禁用按钮。
+  const reasonInput = rejectionReasonInput(rulingCard);
+  await expect(reasonInput).toHaveCount(1);
+  await expect(reasonInput).toBeVisible();
+  await expect(reasonInput).toHaveValue("");
+  expect(await reasonInput.getAttribute("maxlength")).toBeNull();
+  await expect(rulingCard.getByText(reasonHelp(0), { exact: true })).toBeVisible();
+  await expect(rejectTrigger).toBeDisabled();
+  // 计数按 trim 后的长度：只有空白时仍是 0，按钮仍禁用。
+  await reasonInput.fill("   ");
+  await expect(rulingCard.getByText(reasonHelp(0), { exact: true })).toBeVisible();
+  await expect(rejectTrigger).toBeDisabled();
+  // 超限：501 个字符 → 计数 501/500、出超限提示、输入框不截断、按钮仍
+  // 禁用。
+  const overlongReason = "x".repeat(MAX_REASON_LENGTH + 1);
+  await reasonInput.fill(overlongReason);
+  await expect(reasonInput).toHaveValue(overlongReason);
+  await expect(
+    rulingCard.getByText(reasonHelp(MAX_REASON_LENGTH + 1), { exact: true }),
+  ).toBeVisible();
+  await expect(
+    rulingCard.getByText(REASON_TOO_LONG_HINT, { exact: true }),
+  ).toBeVisible();
+  await expect(rejectTrigger).toBeDisabled();
+  // 合法原因：首尾空白不计入计数，提示消失，按钮可点。
+  await reasonInput.fill(`  ${REJECTION_REASON}  `);
+  await expect(
+    rulingCard.getByText(reasonHelp(REJECTION_REASON.length), { exact: true }),
+  ).toBeVisible();
+  await expect(
+    rulingCard.getByText(REASON_TOO_LONG_HINT, { exact: true }),
+  ).toHaveCount(0);
+  await expect(rejectTrigger).toBeEnabled();
+
   // 点「驳回」：提交 intent=rejectVerdict 后回证据页，裁决显示未裁决、
   // 资金类裁决表单重新出现，确认与驳回入口消失。
   await rejectTrigger.click();
@@ -149,6 +208,10 @@ test("证据页 finance 驳回待确认裁决：回到未裁决、资金类表�
   ).toHaveCount(0);
   // 驳回不动钱：账本与驳回前完全一致（验收标准 1 的账本不变）。
   expect(await repo.listLedgerEntries()).toEqual(ledgerBeforeReject);
+  // 原因存进驳回留痕（#3814）：trim 后的原文。
+  const rejectionsAfterReject = await verdictRejectionsFor(assignment.id);
+  expect(rejectionsAfterReject).toHaveLength(1);
+  expect(rejectionsAfterReject[0]?.reason).toBe(REJECTION_REASON);
 
   // 驳回记录卡片（#3670，票面 e2e）：驳回后回到证据页，卡片恰好一张，
   // 表格恰好一行——驳回人是那位财务的显示名，被驳回的裁决是刚才那次
@@ -186,6 +249,27 @@ test("证据页 finance 驳回待确认裁决：回到未裁决、资金类表�
   await expect(rejectionRows).toHaveCount(1);
   await expect(firstRejectionCells.nth(2)).toHaveText("Pay worker in full");
 
+  // #3814：textarea 里按了回车。换行是控制字符，页面不拦（计数照 trim 后
+  // 的长度、按钮可点），服务端回 400 字段错误，提示在卡片层；已填的原因
+  // 留在输入框里。裁决仍待财务确认，驳回留痕与账本都不变。
+  const lineBreakReason = "Evidence is unclear\nNeed more photos";
+  const lineBreakReject = rulingPost();
+  await rejectRulingWithReason(page, rulingCard, lineBreakReason);
+  expect((await lineBreakReject).status()).toBe(400);
+  const reasonAlert = rulingCard.getByRole("alert").filter({
+    hasText:
+      "The rejection reason contains characters that are not allowed. Write it on a single line, without line breaks, tabs or invisible characters.",
+  });
+  await expect(reasonAlert).toHaveCount(1);
+  await expect(reasonInput).toHaveValue(lineBreakReason);
+  await expect(
+    rulingCard.getByText("Pending finance confirmation"),
+  ).toBeVisible();
+  expect(await repo.listLedgerEntries()).toEqual(ledgerBeforeReject);
+  expect(await verdictRejectionsFor(assignment.id)).toEqual(
+    rejectionsAfterReject,
+  );
+
   // #2407（票面 Browser check 2）：旧页面打开期间，另一位财务驳回、
   // general 重新提交（仍是 refundRequester，见文件头），旧页面带的是上一次
   // 提交的时刻——点「驳回」得 409，显示冲突提示，不驳回自己没看到过的新
@@ -200,12 +284,8 @@ test("证据页 finance 驳回待确认裁决：回到未裁决、资金类表�
   const recordBeforeStaleReject = await disputes().get(assignment.id);
   expect(recordBeforeStaleReject).toBeDefined();
   const rejectionsBeforeStaleReject = await verdictRejectionsFor(assignment.id);
-  const staleReject = page.waitForResponse(
-    (response) =>
-      response.request().method() === "POST" &&
-      response.url().includes(`/operator/disputes/${assignment.id}`),
-  );
-  await rulingCard.getByRole("button", { name: "Reject ruling" }).click();
+  const staleReject = rulingPost();
+  await rejectRulingWithReason(page, rulingCard, REJECTION_REASON);
   expect((await staleReject).status()).toBe(409);
   await expect(
     rulingCard.getByRole("alert").filter({
@@ -213,6 +293,8 @@ test("证据页 finance 驳回待确认裁决：回到未裁决、资金类表�
         "This dispute has already been confirmed, the ruling was rejected or changed, or it is no longer disputed. Reload the page to see the current state.",
     }),
   ).toBeVisible();
+  // 卡片层一次只显示这次提交的结果：上一步的原因错误提示不再出现。
+  await expect(reasonAlert).toHaveCount(0);
   expect(await repo.listLedgerEntries()).toEqual(ledgerBeforeStaleReject);
   // #2414：409 后直接查库核对——记录与点击前完全相同，仍是新提交的
   // 待确认裁决（refundRequester、没有 confirmedAt）；驳回留痕条数不变，
@@ -260,24 +342,26 @@ test("证据页 finance 驳回待确认裁决：回到未裁决、资金类表�
   // 卡片里显示确认、驳回通用的提示（不再只说「这次确认」）；裁决仍待
   // 财务确认、账本不动。用页面内的原生表单提交（整页 POST 回本路由）。
   const ledgerBeforeInvalidReject = await repo.listLedgerEntries();
-  const invalidReject = page.waitForResponse(
-    (response) =>
-      response.request().method() === "POST" &&
-      response.url().includes(`/operator/disputes/${assignment.id}`),
-  );
-  await page.evaluate(() => {
-    const form = document.createElement("form");
-    form.method = "post";
-    form.action = window.location.pathname;
-    const input = document.createElement("input");
-    input.type = "hidden";
-    input.name = "intent";
-    input.value = "rejectVerdict";
-    form.appendChild(input);
-    document.body.appendChild(form);
-    form.submit();
-  });
-  expect((await invalidReject).status()).toBe(400);
+  /** 页面内现建原生表单提交（整页 POST 回本路由），回状态码。 */
+  const nativeRejectPost = async (fields: Record<string, string>) => {
+    const response = rulingPost();
+    await page.evaluate((fields) => {
+      const form = document.createElement("form");
+      form.method = "post";
+      form.action = window.location.pathname;
+      for (const [name, value] of Object.entries(fields)) {
+        const input = document.createElement("input");
+        input.type = "hidden";
+        input.name = name;
+        input.value = value;
+        form.appendChild(input);
+      }
+      document.body.appendChild(form);
+      form.submit();
+    }, fields);
+    return (await response).status();
+  };
+  expect(await nativeRejectPost({ intent: "rejectVerdict" })).toBe(400);
   await expect(
     rulingCard.getByRole("alert").filter({
       hasText:
@@ -292,8 +376,36 @@ test("证据页 finance 驳回待确认裁决：回到未裁决、资金类表�
     page,
     `${SHOTS}/02b-reject-without-submitted-at.png`,
   );
+
+  // #3814：禁用的按钮挡不住手工构造的请求。带上真实的提交时刻、原因为
+  // 空 → 400 字段错误，卡片层提示填写原因；裁决仍待财务确认，驳回留痕
+  // 条数不变、账本不动。
+  const pendingRecord = await disputes().get(assignment.id);
+  const submittedAt = pendingRecord?.submittedAt;
+  expect(submittedAt).toBeDefined();
+  expect(
+    await nativeRejectPost({
+      intent: "rejectVerdict",
+      submittedAt: submittedAt!.toISOString(),
+      reason: "   ",
+    }),
+  ).toBe(400);
+  await expect(
+    rulingCard.getByRole("alert").filter({
+      hasText: "Enter a rejection reason.",
+    }),
+  ).toBeVisible();
+  await expect(
+    rulingCard.getByText("Pending finance confirmation"),
+  ).toBeVisible();
+  expect(await verdictRejectionsFor(assignment.id)).toEqual(
+    rejectionsAfterStaleReject,
+  );
+  expect(await repo.listLedgerEntries()).toEqual(ledgerBeforeInvalidReject);
+
   // 不用 reload：刷新整页 POST 的结果页会重发 POST，改为重新打开证据页。
   await page.goto(`/operator/disputes/${assignment.id}`);
+  await waitForHydration(page);
   await expect(rulingCard.getByRole("alert")).toHaveCount(0);
 
   await rulingCard.getByRole("button", { name: "Confirm ruling" }).click();

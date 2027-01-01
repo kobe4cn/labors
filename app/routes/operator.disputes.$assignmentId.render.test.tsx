@@ -1799,7 +1799,10 @@ describe("裁决内容与资金类裁决表单（#1293）", () => {
   // .test.ts），这里只锁「看不到入口」与确认弹窗写明的对象与金额。
   // 另一位财务（selfSubmitted=false，#1609）：入口可用、不显示四眼原则的
   // 原因——先断言入口唯一、区块存在，后面的否定断言才不会空过（#1101）。
-  it("待财务确认 + finance：确认与驳回入口各恰好一个、都可用，带两行资金去向与两条提示", () => {
+  // 驳回原因必填（#3814）：初始为空，「驳回裁决」禁用；输入后启用、超长
+  // 再禁用是浏览器端状态，由 verdict-rejection-reason.test.ts 的口径函数
+  // 与 e2e 锁，这里锁初始标记。
+  it("待财务确认 + finance：确认入口可用；驳回入口因原因为空禁用，带原因输入框与 0/500 计数、两行资金去向与两条提示", () => {
     const html = renderPage(pendingFinanceData("en", true));
     const section = sectionOf(html, "Ruling status");
 
@@ -1807,13 +1810,29 @@ describe("裁决内容与资金类裁决表单（#1293）", () => {
     expect(section).not.toContain('type="radio"');
     expect(countButtons(section, "Confirm ruling")).toBe(1);
     expect(countDisabledButtons(section, "Confirm ruling")).toBe(0);
-    // 驳回（#2397）：与确认并排、可用的次要按钮，提示写明不动钱。
+    // 驳回（#2397、#3814）：与确认并排的次要按钮，原因必填、初始为空，
+    // 所以禁用；提示写明不动钱。
     expect(countButtons(section, "Reject ruling")).toBe(1);
-    expect(countDisabledButtons(section, "Reject ruling")).toBe(0);
+    expect(countDisabledButtons(section, "Reject ruling")).toBe(1);
     expect(section).not.toContain("A ruling you submitted must be confirmed");
     expect(section).toContain(
       "Rejecting returns the dispute to unruled so the operator can submit a new ruling. It does not move money.",
     );
+    // 原因输入框（#3814）：恰好一个 textarea、name=reason，本身可编辑。
+    // 不设原生 maxlength——浏览器会把超长输入静默截断（#3643）。
+    expect(section.split("<textarea").length - 1).toBe(1);
+    expect(section).toMatch(/<textarea[^>]*name="reason"/);
+    // class 里有 disabled:bg-muted 变体，断言 disabled 属性要连着引号或
+    // 结束尖括号。
+    expect(section).not.toMatch(/<textarea[^>]*\sdisabled(?:\s|>|=")/);
+    expect(section).not.toMatch(/<textarea[^>]*maxlength/i);
+    // label、帮助文字与按 trim 后长度计的计数（初始 0/500）；原因为空时
+    // 不出超长提示。
+    expect(section).toContain(">Rejection reason</label>");
+    expect(section).toContain(
+      "Required. Single line only — line breaks are not allowed. 0/500 characters",
+    );
+    expect(section).not.toContain("Shorten the reason before rejecting");
     // 全付 Worker：工人得到基数、发单方 0，与确认时落账本的分录同一算式。
     expect(section).toContain(">Worker receives</dt>");
     expect(section).toContain(">NZ$220.00</dd>");
@@ -1868,8 +1887,10 @@ describe("裁决内容与资金类裁决表单（#1293）", () => {
 
     expect(section).toContain(">Pending finance confirmation</p>");
     expect(countButtons(section, "Confirm ruling")).toBe(0);
-    // 驳回（#2397）同样只有 finance 看得到。
+    // 驳回（#2397）同样只有 finance 看得到，原因输入框（#3814）随它一起。
     expect(countButtons(section, "Reject ruling")).toBe(0);
+    expect(section).not.toContain("<textarea");
+    expect(section).not.toContain(">Rejection reason</label>");
     expect(section).not.toContain("It does not move money");
     expect(html).not.toContain("<dialog");
     expect(html).not.toContain("Confirm and resolve");
@@ -1907,6 +1928,9 @@ describe("裁决内容与资金类裁决表单（#1293）", () => {
     expect(section).toContain(
       "Confirming writes this ruling to the ledger and resolves the dispute.",
     );
+    // 驳回原因输入框（#3814）只随可用的驳回入口出现：提交人驳回不了，
+    // 不给一个填了也提交不了的输入框。
+    expect(section).not.toContain("<textarea");
     expect(html).not.toContain("<dialog");
     expect(html).not.toContain("Confirm and resolve");
   });
@@ -1919,6 +1943,7 @@ describe("裁决内容与资金类裁决表单（#1293）", () => {
     expect(section).toContain(">Resolved</p>");
     expect(countButtons(section, "Confirm ruling")).toBe(0);
     expect(countButtons(section, "Reject ruling")).toBe(0);
+    expect(section).not.toContain("<textarea");
     expect(html).not.toContain("<dialog");
   });
 
@@ -1980,6 +2005,55 @@ describe("裁决内容与资金类裁决表单（#1293）", () => {
     );
     expect(countButtons(section, "Confirm ruling")).toBe(1);
     expect(countButtons(section, "Reject ruling")).toBe(1);
+  });
+
+  // 驳回原因的字段错误（#3814，400）：提示放裁决卡片层（warning Alert，
+  // 与确认 / 驳回的其余提示同一处），不绑在输入框旁；入口与输入框照常
+  // 在，财务改完原因可直接重试。真正的校验在 action（见同目录 .test.ts）。
+  it.each([
+    ["required", "Enter a rejection reason."],
+    [
+      "invalidCharacters",
+      "The rejection reason contains characters that are not allowed. Write it on a single line, without line breaks, tabs or invisible characters.",
+    ],
+    ["tooLong", "The rejection reason must be 500 characters or fewer."],
+  ] as const)(
+    "驳回原因 %s（400，echo.intent=rejectVerdict）：卡片层 warning Alert 恰好一个，写明对应文案",
+    (error, message) => {
+      const html = renderPage(pendingFinanceData("en", true), {
+        error,
+        echo: { intent: "rejectVerdict", workerPercent: "", badFaithChecked: false },
+      });
+      const section = sectionOf(html, "Ruling status");
+
+      expect(section).toContain(">Pending finance confirmation</p>");
+      expect(section.split('role="alert"').length - 1).toBe(1);
+      expect(section.split(message).length - 1).toBe(1);
+      expect(countButtons(section, "Reject ruling")).toBe(1);
+      expect(section.split("<textarea").length - 1).toBe(1);
+    },
+  );
+
+  // 同样的错误码也可能来自裁决表单的理由框（不带 echo）或撤销表单（echo
+  // 是 revokeBadFaith）：各归各的卡片，裁决卡片层不能把它们当成驳回原因
+  // 的错误来报。先断言区块在，后面的否定断言才不会空过。
+  it.each([
+    ["裁决表单的理由（不带 echo）", { error: "required" }],
+    [
+      "撤销表单（echo.intent=revokeBadFaith）",
+      {
+        error: "tooLong",
+        echo: { intent: "revokeBadFaith", workerPercent: "", badFaithChecked: false },
+      },
+    ],
+  ] as const)("错误码来自%s：裁决卡片层不出驳回原因的提示", (_name, actionData) => {
+    const html = renderPage(pendingFinanceData("en", true), actionData);
+    const section = sectionOf(html, "Ruling status");
+
+    expect(section).toContain(">Pending finance confirmation</p>");
+    expect(section).not.toContain("Enter a rejection reason.");
+    expect(section).not.toContain("The rejection reason must be");
+    expect(section).not.toContain("rejection reason contains characters");
   });
 });
 
@@ -2333,11 +2407,17 @@ describe("/operator/disputes/:assignmentId 渲染（zh-CN）", () => {
 
     expect(section).toContain(">待财务确认</p>");
     expect(countButtons(section, "确认裁决")).toBe(1);
-    // 驳回（#2397）：zh-CN 文案与「不动钱」提示。
+    // 驳回（#2397）：zh-CN 文案与「不动钱」提示；原因必填（#3814），
+    // 初始为空所以禁用，输入框的 label、帮助文字与计数都是 zh-CN。
     expect(countButtons(section, "驳回裁决")).toBe(1);
+    expect(countDisabledButtons(section, "驳回裁决")).toBe(1);
     expect(section).toContain(
       "驳回后裁决回到未裁决，由运营重新提交；驳回不动钱。",
     );
+    expect(section.split("<textarea").length - 1).toBe(1);
+    expect(section).toContain(">驳回原因</label>");
+    expect(section).toContain("必填。只能写一行，不能换行。 0/500 字");
+    expect(section).not.toContain("Rejection reason");
     expect(section).toContain(">工人得到</dt>");
     expect(section).toContain(">NZ$220.00</dd>");
     expect(section).toContain(">退给发单方</dt>");
@@ -2367,8 +2447,22 @@ describe("/operator/disputes/:assignmentId 渲染（zh-CN）", () => {
       section.split(">你提交的裁决需要另一位财务确认。</p>").length - 1,
     ).toBe(1);
     expect(section).not.toContain("A ruling you submitted must be confirmed");
+    // 驳回原因输入框（#3814）随可用的驳回入口一起不出。
+    expect(section).not.toContain("<textarea");
     expect(html).not.toContain("<dialog");
     expect(html).not.toContain("确认结案");
+  });
+
+  it("驳回原因的字段错误（zh-CN）：卡片层提示用 zh-CN 文案，{max} 已填成 500", () => {
+    const html = renderPage(pendingFinanceData("zh-CN", true), {
+      error: "tooLong",
+      echo: { intent: "rejectVerdict", workerPercent: "", badFaithChecked: false },
+    });
+    const section = sectionOf(html, "裁决状态");
+
+    expect(section).toContain(">待财务确认</p>");
+    expect(section.split('role="alert"').length - 1).toBe(1);
+    expect(section).toContain("驳回原因最多 500 字。");
   });
 
   it("定位（#1523）：区块「定位」，两行「到场签到」「完工」带「在地图中打开」链接；没有定位显示「未提供定位」", () => {
