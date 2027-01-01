@@ -6,7 +6,8 @@
 //
 // 纯函数、无副作用：e2e/run.ts 顶层直接执行 main()，测试不能 import 它，
 // 判定逻辑放本文件，由 run.ts 调用、由 scripts/e2e-guard.test.ts 直接测。
-// 用法说明见 e2e/README.md。
+// 用法说明见 e2e/README.md。流水线沙箱的判定 inSandbox 另被压测脚本的主机
+// 护栏（scripts/bench-db-guard.ts，#3900）复用。
 
 /** 库名里出现这些片段（不区分大小写）即视为非真实库。 */
 const REUSABLE_DB_NAME = /(test|e2e|sandbox)/i;
@@ -19,6 +20,16 @@ const REUSABLE_DB_NAME = /(test|e2e|sandbox)/i;
 const SANDPIPE_DB_NAME = /^sp_[0-9a-f]+_/;
 
 /**
+ * 是否在流水线沙箱里：SANDCASTLE_PROFILE 或 SANDCASTLE_RUN_ID 任一非空
+ * 即是。只看环境变量、不看主机——沙箱里数据库等服务用容器服务名做主机名。
+ */
+export function inSandbox(
+  env: { SANDCASTLE_PROFILE?: string; SANDCASTLE_RUN_ID?: string },
+): boolean {
+  return Boolean(env.SANDCASTLE_PROFILE || env.SANDCASTLE_RUN_ID);
+}
+
+/**
  * 流水线沙箱里自动点名复用当前库：库名是 sandpipe 的每票测试库时返回库名
  * （相当于 E2E_REUSE_DB=<库名>），否则 undefined。agent 不用再自己摸索
  * 「建库 42501 → 设 E2E_REUSE_DB → 库名过不了护栏 → 改成库名」这一圈。
@@ -27,8 +38,7 @@ export function sandboxReuseValue(
   dbName: string,
   env: { SANDCASTLE_PROFILE?: string; SANDCASTLE_RUN_ID?: string },
 ): string | undefined {
-  const inSandbox = Boolean(env.SANDCASTLE_PROFILE || env.SANDCASTLE_RUN_ID);
-  return inSandbox && SANDPIPE_DB_NAME.test(dbName) ? dbName : undefined;
+  return inSandbox(env) && SANDPIPE_DB_NAME.test(dbName) ? dbName : undefined;
 }
 
 /**

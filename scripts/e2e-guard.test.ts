@@ -6,6 +6,7 @@
 import { describe, expect, it } from "vitest";
 
 import {
+  inSandbox,
   reuseDbAllowed,
   reuseDbDeniedReason,
   sandboxReuseValue,
@@ -58,6 +59,25 @@ describe("reuseDbDeniedReason", () => {
     expect(reason).toContain("test|e2e|sandbox");
     expect(reason).toContain("清空");
     expect(reason).toContain("E2E_REUSE_DB=labors");
+  });
+});
+
+describe("inSandbox：流水线沙箱的判定（#3900 起压测脚本的主机护栏也用它）", () => {
+  it.each([
+    [{ SANDCASTLE_PROFILE: "glm" }],
+    [{ SANDCASTLE_RUN_ID: "1708-1" }],
+    [{ SANDCASTLE_PROFILE: "glm", SANDCASTLE_RUN_ID: "1708-1" }],
+  ])("沙箱（%j）→ true", (env) => {
+    expect(inSandbox(env)).toBe(true);
+  });
+
+  it.each([
+    [{}],
+    [{ SANDCASTLE_PROFILE: "" }],
+    [{ SANDCASTLE_RUN_ID: "" }],
+    [{ SANDCASTLE_PROFILE: "", SANDCASTLE_RUN_ID: "" }],
+  ])("不在沙箱（%j）→ false", (env) => {
+    expect(inSandbox(env)).toBe(false);
   });
 });
 
