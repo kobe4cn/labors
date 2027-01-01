@@ -8939,6 +8939,125 @@ test.describe.serial("主链路", () => {
     ).toHaveCount(0);
   });
 
+  // #3708（#3662 拆 2，票面 Browser check）：企业单工单页的 Favorite /
+  // Block 记到企业名下（owner_id = orgId）并记标记人。普通 Member 拉黑接单
+  // 的 Worker → 已拉黑 + Remove，库里 ownerId 是 orgId、markedBy 是该成员，
+  // 个人名下没有新行；Org Admin（requester-1）打开同一张单也看到已拉黑且
+  // 有 Remove；admin 点 Remove 再拉黑后，Member 打开只见「Blocked」、没有
+  // Remove（否定断言前先断言状态存在且唯一），直接 POST 撤销得 403、库不变。
+  test("企业单工单页：Member 拉黑记到企业名下，admin 可撤；admin 的标记 Member 看得到但没有 Remove、POST 403（#3708）", async ({
+    browser,
+  }) => {
+    const page = requesterPage!;
+    const organization = await seedE2eOrganization("E2E Org Mark 3708 Ltd");
+    const member = await repo.createUser({
+      phone: "+64210003708",
+      role: "requester",
+      displayName: "E2E Mark Member",
+    });
+    await repo.addOrganizationMember({
+      orgId: organization.id,
+      userId: member.id,
+      role: "member",
+    });
+    const orgJob = await publishE2eJob(organization.id, "E2E org mark job");
+    const jobPath = `/requester/jobs/${orgJob.id}`;
+    // 新建的 Worker 接单：不占 worker-1 在主链路里的并发名额。
+    const grabber = await repo.createUser({
+      phone: "+642100037081",
+      role: "worker",
+    });
+    await grab(grabber.id, orgJob.id);
+    const blockedText = (p: Page) => p.getByText("Blocked", { exact: true });
+    const removeButton = (p: Page) => p.getByRole("button", { name: "Remove" });
+
+    const context = await browser.newContext({
+      baseURL: process.env.E2E_BASE_URL,
+    });
+    const memberPage = await context.newPage();
+    try {
+      // 1. Member 拉黑：已拉黑 + Remove；记在企业名下、标记人是该成员。
+      await login(memberPage, "+64210003708", jobPath);
+      await memberPage.goto(jobPath);
+      await waitForHydration(memberPage);
+      await memberPage
+        .getByRole("button", { name: "Block this worker" })
+        .click();
+      await expect(blockedText(memberPage)).toHaveCount(1);
+      await expect(removeButton(memberPage)).toBeVisible();
+      await expect
+        .poll(async () =>
+          (await repo.listRequesterMarks(organization.id)).map((m) => ({
+            workerId: m.workerId,
+            kind: m.kind,
+            markedBy: m.markedBy,
+          })),
+        )
+        .toEqual([{ workerId: grabber.id, kind: "block", markedBy: member.id }]);
+      await expect
+        .poll(() => repo.listRequesterMarks(member.id))
+        .toEqual([]);
+
+      // 2. Org Admin 打开同一张单：已拉黑，有 Remove。单跑本用例时
+      // requesterPage 还没登录（同 #3187 的写法补登录）。
+      await page.goto(jobPath);
+      if (page.url().includes("/login")) {
+        await login(page, REQUESTER_PHONE, jobPath);
+        await page.goto(jobPath);
+      }
+      await waitForHydration(page);
+      await expect(blockedText(page)).toHaveCount(1);
+      await expect(removeButton(page)).toBeVisible();
+
+      // 3. admin 点 Remove，再拉黑：标记人变成 admin。
+      await removeButton(page).click();
+      const block = page.getByRole("button", { name: "Block this worker" });
+      await expect(block).toBeVisible();
+      await expect(blockedText(page)).toHaveCount(0);
+      await waitForHydration(page);
+      await block.click();
+      await expect(blockedText(page)).toHaveCount(1);
+      await expect(removeButton(page)).toBeVisible();
+      await expect
+        .poll(async () =>
+          (await repo.listRequesterMarks(organization.id)).map((m) => m.markedBy),
+        )
+        .toEqual(["requester-1"]);
+
+      // Member 再打开：状态存在且唯一，没有 Remove，也没有新建按钮。
+      await memberPage.goto(jobPath);
+      await expect(blockedText(memberPage)).toHaveCount(1);
+      await expect(blockedText(memberPage)).toBeVisible();
+      await expect(removeButton(memberPage)).toHaveCount(0);
+      await expect(
+        memberPage.getByRole("button", { name: "Block this worker" }),
+      ).toHaveCount(0);
+
+      // 绕过页面直接 POST 撤销：403，标记不变。
+      const status = await memberPage.evaluate(async () => {
+        const response = await fetch(location.pathname, {
+          method: "POST",
+          body: new URLSearchParams({ intent: "unmarkWorker", markWorkerSeq: "1" }),
+          redirect: "manual",
+        });
+        return response.status;
+      });
+      expect(status).toBe(403);
+      await expect
+        .poll(async () =>
+          (await repo.listRequesterMarks(organization.id)).map((m) => ({
+            kind: m.kind,
+            markedBy: m.markedBy,
+          })),
+        )
+        .toEqual([{ kind: "block", markedBy: "requester-1" }]);
+    } finally {
+      await context.close();
+      await repo.removeRequesterMark(organization.id, grabber.id);
+      await cancelE2eJob(organization.id, orgJob.id);
+    }
+  });
+
   // Job 照片按 Job 可见性对 Worker 放行（#2267，#1492 拆 4/6）：沙箱 /
   // 生产构建发布不了新单，Job 由 publishE2eJob 发（requester-1、
   // general-repair、Mount Wellington），照片经 e2ePhotoStore 放进 S3 桩。
