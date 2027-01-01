@@ -36907,7 +36907,11 @@ test.describe.serial("主链路", () => {
 
       // 5. 费率页：百分比超上限 400 不写；合法远期排期 → feeRate.schedule。
       await page.goto("/operator/fee-rates");
-      const effectiveDate = `${new Date().getFullYear() + 1}-06-01`;
+      // 排期最多提前 366 天：用「今天起 60 天」而不是「明年某月」，
+      // 否则跨年后（CI 按 UTC）明年 6 月超出上限，先报时间错误（#3103）。
+      const effectiveDate = new Date(Date.now() + 60 * 86_400_000)
+        .toISOString()
+        .slice(0, 10);
       await page.getByLabel("Effective date (New Zealand time)").fill(effectiveDate);
       await page.getByLabel("Effective time (New Zealand time)").fill("10:00");
       const servicePercent = page.getByLabel("Service Fee percent (%)");
@@ -37029,7 +37033,7 @@ test.describe.serial("主链路", () => {
           }),
           await post({ intent: "revoke", id: "initial" }),
         ];
-      }, `${new Date().getFullYear() + 1}-07-01`);
+      }, new Date(Date.now() + 90 * 86_400_000).toISOString().slice(0, 10));
       expect(statuses).toEqual([403, 403]);
       expect(await auditOf(general.id)).toHaveLength(0);
       const generalSchedules = await pool.query(
