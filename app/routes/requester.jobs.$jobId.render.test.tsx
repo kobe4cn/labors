@@ -320,21 +320,23 @@ const DETAIL_BASE = {
 };
 
 /** #3049 退款卡一行的三格（同 RefundCardData 的行，外加账面金额
- * cents；行是 null 表示 #3048 没写这项分录——为 0 不写）。 */
+ * cents；行是 null 表示 #3048 没写这项分录——为 0 不写）。#3883 起恒带
+ *  externalRefundedCents：同 PaymentIntent 上 succeeded 网关外退款的抵
+ *  扣额（没有抵扣时为 0），页面把「已退」拆出「已在 Stripe 直接退回」
+ *  格，写法同降价退款卡。 */
 type VariationRefundLineData = {
   cents: number;
   refundedCents: number;
   processingCents: number;
   notAutoRefundedCents: number;
+  externalRefundedCents: number;
 };
 
 /** #3702 降价退款卡的一行（#3850 起恒带 externalRefundedCents：同
  *  PaymentIntent 上 succeeded 网关外退款的抵扣额，页面把「已退」拆出
- *  「已在 Stripe 直接退回」格；Variation 行没有网关外抵扣，不带这一
- *  格）。 */
-type PriceReductionRefundLineData = VariationRefundLineData & {
-  externalRefundedCents: number;
-};
+ *  「已在 Stripe 直接退回」格）。#3883 起与 Variation 退款卡的行同一
+ *  形状。 */
+type PriceReductionRefundLineData = VariationRefundLineData;
 
 /** #1614 loader 下发的一条打回记录：原因原文与原文语言、按阅读者语言
  *  的译文（没有时不放键）、已格式化的打回时间、打回照片的 src。 */
@@ -5810,18 +5812,21 @@ describe("/requester/jobs/:jobId 渲染：Variation 退款卡（#3049，en）", 
       refundedCents: 0,
       processingCents: 3000,
       notAutoRefundedCents: 0,
+      externalRefundedCents: 0,
     },
     serviceFee: {
       cents: 150,
       refundedCents: 0,
       processingCents: 150,
       notAutoRefundedCents: 0,
+      externalRefundedCents: 0,
     },
     paymentFee: {
       cents: 115,
       refundedCents: 0,
       processingCents: 115,
       notAutoRefundedCents: 0,
+      externalRefundedCents: 0,
     },
     totalCents: 3265,
   };
@@ -5876,12 +5881,14 @@ describe("/requester/jobs/:jobId 渲染：Variation 退款卡（#3049，en）", 
             refundedCents: 0,
             processingCents: 2500,
             notAutoRefundedCents: 0,
+            externalRefundedCents: 0,
           },
           serviceFee: {
             cents: 125,
             refundedCents: 0,
             processingCents: 125,
             notAutoRefundedCents: 0,
+            externalRefundedCents: 0,
           },
           paymentFee: null,
           totalCents: 2625,
@@ -5918,18 +5925,21 @@ describe("/requester/jobs/:jobId 渲染：Variation 退款卡（#3049，en）", 
             refundedCents: 3000,
             processingCents: 0,
             notAutoRefundedCents: 0,
+            externalRefundedCents: 0,
           },
           serviceFee: {
             cents: 150,
             refundedCents: 150,
             processingCents: 0,
             notAutoRefundedCents: 0,
+            externalRefundedCents: 0,
           },
           paymentFee: {
             cents: 115,
             refundedCents: 115,
             processingCents: 0,
             notAutoRefundedCents: 0,
+            externalRefundedCents: 0,
           },
         },
       ],
@@ -5965,12 +5975,14 @@ describe("/requester/jobs/:jobId 渲染：Variation 退款卡（#3049，en）", 
             refundedCents: 1200,
             processingCents: 0,
             notAutoRefundedCents: 1800,
+            externalRefundedCents: 0,
           },
           serviceFee: {
             cents: 150,
             refundedCents: 150,
             processingCents: 0,
             notAutoRefundedCents: 0,
+            externalRefundedCents: 0,
           },
           paymentFee: null,
           totalCents: 3150,
@@ -5993,6 +6005,69 @@ describe("/requester/jobs/:jobId 渲染：Variation 退款卡（#3049，en）", 
     ]);
   });
 
+  it("网关外退款抵扣的行（#3883）：「已退」拆出「Refunded directly in Stripe」格，之和仍等于该行已退；没抵到的行不出现这一格", () => {
+    const html = renderDetail({
+      ...DETAIL,
+      status: "open",
+      canEdit: false,
+      canCancel: false,
+      variationAbandonmentRefunds: [
+        {
+          ...PROCESSING_GROUP,
+          // loader 的实际形状（#3883）：三条都记了差额，同一 PI 上 10.50
+          // 的 succeeded 网关外退款全抵给追加金额行；平台另退过 0.50 的
+          // Service Fee 行被抵 1.00；支付手续费行没抵到。
+          amount: {
+            cents: 3000,
+            refundedCents: 1050,
+            processingCents: 0,
+            notAutoRefundedCents: 1950,
+            externalRefundedCents: 1050,
+          },
+          serviceFee: {
+            cents: 150,
+            refundedCents: 150,
+            processingCents: 0,
+            notAutoRefundedCents: 0,
+            externalRefundedCents: 100,
+          },
+          paymentFee: {
+            cents: 115,
+            refundedCents: 0,
+            processingCents: 0,
+            notAutoRefundedCents: 115,
+            externalRefundedCents: 0,
+          },
+          totalCents: 3265,
+        },
+      ],
+    });
+
+    // 追加金额行：该行已退全是网关外退的，「已退」格是 0 不显示；合计
+    // 行仍是三条分录金额之和，不随抵扣变。
+    expect(rowTexts(variationRefundCardOf(html))).toEqual([
+      "1 Jan 2027, 9:00 am",
+      "Variation amount",
+      "Refunded directly in Stripe",
+      "NZ$10.50",
+      "Will not be refunded automatically",
+      "NZ$19.50",
+      // Service Fee 行：平台退 NZ$0.50 + 已在 Stripe 直接退回 NZ$1.00 =
+      // 该行已退 NZ$1.50（三格之和不变）。
+      "Variation Service Fee",
+      "Refunded",
+      "NZ$0.50",
+      "Refunded directly in Stripe",
+      "NZ$1.00",
+      // 没抵到的行：没有「Refunded directly in Stripe」格。
+      "Variation Payment Fee",
+      "Will not be refunded automatically",
+      "NZ$1.15",
+      "Refund total",
+      "NZ$32.65",
+    ]);
+  });
+
   it("同一 Job 两次放弃：两组按放弃时间分开列，各有自己的合计", () => {
     const html = renderDetail({
       ...DETAIL,
@@ -6009,12 +6084,14 @@ describe("/requester/jobs/:jobId 渲染：Variation 退款卡（#3049，en）", 
             refundedCents: 2000,
             processingCents: 0,
             notAutoRefundedCents: 0,
+            externalRefundedCents: 0,
           },
           serviceFee: {
             cents: 100,
             refundedCents: 100,
             processingCents: 0,
             notAutoRefundedCents: 0,
+            externalRefundedCents: 0,
           },
           paymentFee: null,
           totalCents: 2100,
@@ -6102,12 +6179,14 @@ describe("/requester/jobs/:jobId 渲染：Variation 退款卡（#3049，zh-CN）
               refundedCents: 3000,
               processingCents: 0,
               notAutoRefundedCents: 0,
+              externalRefundedCents: 0,
             },
             serviceFee: {
               cents: 150,
               refundedCents: 0,
               processingCents: 150,
               notAutoRefundedCents: 0,
+              externalRefundedCents: 0,
             },
             paymentFee: null,
             totalCents: 3150,
@@ -6131,6 +6210,53 @@ describe("/requester/jobs/:jobId 渲染：Variation 退款卡（#3049，zh-CN）
       "NZ$1.50",
       "退款合计",
       "NZ$31.50",
+    ]);
+  });
+
+  it("网关外退款抵扣的行（#3883）：「已退」拆成「已退」与「已在 Stripe 直接退回」两格，合计不变", () => {
+    const html = renderDetail(
+      {
+        ...DETAIL,
+        status: "open",
+        canEdit: false,
+        canCancel: false,
+        variationAbandonmentRefunds: [
+          {
+            atMs: 1767225600000,
+            atText: "2027年1月1日 09:00",
+            amount: {
+              cents: 3000,
+              refundedCents: 2000,
+              processingCents: 0,
+              notAutoRefundedCents: 1000,
+              externalRefundedCents: 1500,
+            },
+            serviceFee: null,
+            paymentFee: null,
+            totalCents: 3000,
+          },
+        ],
+      },
+      "zh-CN",
+    );
+
+    const cards = cardContents(html).filter((card) =>
+      card.includes("Variation 退款"),
+    );
+    expect(cards, "Variation 退款卡没渲染").toHaveLength(1);
+    // 平台已退 NZ$5.00 + 已在 Stripe 直接退回 NZ$15.00 = 该行已退
+    // NZ$20.00；文案与降价退款卡、Refunded 卡的同一格一致。
+    expect(rowTexts(cards[0]!)).toEqual([
+      "2027年1月1日 09:00",
+      "Variation 金额",
+      "已退",
+      "NZ$5.00",
+      "已在 Stripe 直接退回",
+      "NZ$15.00",
+      "不会自动退回",
+      "NZ$10.00",
+      "退款合计",
+      "NZ$30.00",
     ]);
   });
 

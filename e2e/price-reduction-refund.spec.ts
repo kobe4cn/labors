@@ -22,12 +22,25 @@
 // 费率：本文件按字母序紧跟 price-change-cancel-refund（场景同源、费率
 // 环境一致），开头先断言当前生效费率等于 DEFAULT_FEE_RATES——被污染时
 // 直接失败，不按脏费率出数。
-import { expect, test } from "@playwright/test";
+import { expect, type Page, test } from "@playwright/test";
 
+import {
+  ABANDONMENT_VARIATION_MEMO,
+  ABANDONMENT_VARIATION_PAYMENT_FEE_MEMO,
+  ABANDONMENT_VARIATION_SERVICE_FEE_MEMO,
+} from "../app/core/abandonment-variation-refund";
 import { serviceFeeFor } from "../app/core/category";
 import { DEFAULT_FEE_RATES, effectiveFeeRates } from "../app/core/fee-rates";
 import { advanceRefunds, repo } from "./support/db";
-import { cancelE2eJob, changeE2eJobPrice, publishE2eJob } from "./support/flow";
+import {
+  abandon,
+  approveVariationE2e,
+  cancelE2eJob,
+  changeE2eJobPrice,
+  grabAndCheckIn,
+  proposeVariation,
+  publishE2eJob,
+} from "./support/flow";
 import { pngSize } from "./support/job-map";
 import { switchLang } from "./support/lang";
 import { login } from "./support/login";
@@ -355,6 +368,220 @@ test("场景：降价退款派发失败后 Stripe 后台直接退了，降价卡
     });
   } finally {
     await iphone.close();
+    if (jobId !== undefined) {
+      try {
+        const current = await repo.getJob(jobId);
+        if (current?.status === "open") {
+          await cancelE2eJob(requester.id, jobId);
+        }
+      } catch {
+        // 还原失败不影响用例结果（写法同 price-change-cancel-refund）。
+      }
+    }
+  }
+});
+
+// Variation 退款卡按账本分录先后参与网关外退款抵扣（#3883，与运营资金
+// 流水页 job-ledger 同一口径）：Worker 抢单签到 → 批准 30 元 Variation
+// → 开始前放弃（三条 Variation 退款分录，Job 回 open）→ 降价到 110。
+// Variation 金额行与降价差价行的退款派发都失败（全额差额记录），同一
+// 首次付款 PI 上有一笔 succeeded 的网关外退款 35.00：按分录先后先抵
+// Variation 金额行 30.00，剩 5.00 抵降价差价行，降价卡余下 5.00「不会
+// 自动退回」。其余分录按派发成功写 gateway_refunds。截图是本票验收
+//（01/02 发单方中英文、03 运营资金流水），作为用例附件输出。
+test("场景：开始前放弃退回 Variation 后又降价，网关外退款按分录先后先抵 Variation 卡，与运营资金流水一致（#3883）", async ({
+  browser,
+}, testInfo) => {
+  test.setTimeout(120_000);
+  await expectInitialFeeRates();
+  if ((await repo.getUserByPhone(REQUESTER_PHONE)) === undefined) {
+    await repo.createUser({
+      phone: REQUESTER_PHONE,
+      role: "requester",
+      displayName: "E2E Price Reduction Refund Requester",
+    });
+  }
+  const requester = (await repo.getUserByPhone(REQUESTER_PHONE))!;
+  if ((await repo.getUserByPhone(FINANCE_PHONE)) === undefined) {
+    await repo.createUser({
+      phone: FINANCE_PHONE,
+      role: "operator",
+      operatorPermission: "finance",
+    });
+  }
+  // 每次运行新建 Worker：连续放弃会扣 Reliability 直至暂停（#898），
+  // 用例重跑复用同一个 Worker 会被暂停挡住抢单。
+  const worker = await repo.createUser({
+    phone: `+6421077${(Date.now() % 100_000).toString().padStart(5, "0")}`,
+    role: "worker",
+    displayName: "E2E Variation Offset Worker",
+  });
+
+  const attachShot = async (shotPage: Page, name: string): Promise<void> => {
+    const path = testInfo.outputPath(`${name}.png`);
+    await fullPageScreenshot(shotPage, path);
+    await testInfo.attach(name, { path, contentType: "image/png" });
+  };
+
+  const VARIATION_AMOUNT = 3_000;
+  const REDUCED_PRICE = 11_000;
+  const PRICE_DIFF = FIRST_PRICE - REDUCED_PRICE;
+  const EXTERNAL_AMOUNT = 3_500;
+  expect(PRICE_DIFF).toBe(1_000);
+
+  let jobId: string | undefined;
+  const requesterContext = await browser.newContext({
+    baseURL: PAYMENT_BASE_URL,
+  });
+  const operatorContext = await browser.newContext();
+  try {
+    const job = await publishE2eJob(
+      requester.id,
+      "E2E variation abandonment external refund job",
+    );
+    jobId = job.id;
+    const assignment = await grabAndCheckIn(worker.id, job.id);
+    await proposeVariation(worker.id, assignment.id, {
+      amount: VARIATION_AMOUNT,
+      note: "Extra pipe",
+    });
+    await approveVariationE2e(requester.id, assignment.id);
+    await abandon(worker.id, assignment.id);
+    await changeE2eJobPrice(requester.id, job.id, REDUCED_PRICE);
+
+    const paymentIntentId = (await repo.getJobPayment(job.id))?.paymentIntentId;
+    if (paymentIntentId == null) {
+      throw new Error("首次付款缺 PaymentIntent");
+    }
+    const entries = (await repo.listLedgerEntries()).filter(
+      (entry) =>
+        entry.jobId === job.id && entry.to === `REQUESTER:${requester.id}`,
+    );
+    expect(
+      entries.map((entry) => `${entry.memo}|${entry.amount}`).sort(),
+    ).toEqual(
+      [
+        `${ABANDONMENT_VARIATION_MEMO}|${VARIATION_AMOUNT}`,
+        `${ABANDONMENT_VARIATION_SERVICE_FEE_MEMO}|150`,
+        `${ABANDONMENT_VARIATION_PAYMENT_FEE_MEMO}|115`,
+        `Refund Secured Amount|${PRICE_DIFF}`,
+        "Refund Service Fee|50",
+      ].sort(),
+    );
+    const shortfallMemos = new Set([
+      ABANDONMENT_VARIATION_MEMO,
+      "Refund Secured Amount",
+    ]);
+    for (const entry of entries) {
+      if (shortfallMemos.has(entry.memo)) {
+        await repo.recordGatewayRefundShortfall({
+          ledgerEntryId: entry.id,
+          jobId: job.id,
+          paymentIntentId,
+          entryAmount: entry.amount,
+          refundedAmount: 0,
+          shortfall: entry.amount,
+        });
+      } else {
+        await repo.recordGatewayRefund({
+          ledgerEntryId: entry.id,
+          jobId: job.id,
+          paymentIntentId,
+          amount: entry.amount,
+          reference: `re_e2e_3883_${entry.id}`,
+        });
+      }
+    }
+    await repo.recordGatewayRefundEvent({
+      refundId: `re_e2e_3883_external_${job.id}`,
+      paymentIntentId,
+      amount: EXTERNAL_AMOUNT,
+      origin: "external",
+      status: "succeeded",
+      at: new Date(),
+    });
+
+    const page = await requesterContext.newPage();
+    const detailPath = `/requester/jobs/${job.id}`;
+    await login(page, REQUESTER_PHONE, detailPath);
+
+    // ---- en ----
+    await switchLang(page, "en", detailPath);
+    const enVariationCard = page
+      .getByRole("heading", { name: "Variation refunds", exact: true })
+      .locator("..");
+    await expect(enVariationCard).toHaveCount(1);
+    const enVariationAmountRow = enVariationCard
+      .getByText("Variation amount", { exact: true })
+      .locator("..");
+    await expect(enVariationAmountRow).toContainText(
+      `Refunded directly in Stripe${nzd(VARIATION_AMOUNT)}`,
+    );
+    await expect(enVariationCard).not.toContainText(
+      "Will not be refunded automatically",
+    );
+    const enPriceCard = page
+      .getByRole("heading", { name: "Price reduction refunds", exact: true })
+      .locator("..");
+    await expect(enPriceCard).toHaveCount(1);
+    const enJobPriceRow = enPriceCard
+      .getByText("Job price", { exact: true })
+      .locator("..");
+    await expect(enJobPriceRow).toContainText(
+      `Refunded directly in Stripe${nzd(EXTERNAL_AMOUNT - VARIATION_AMOUNT)}`,
+    );
+    await expect(enJobPriceRow).toContainText(
+      `Will not be refunded automatically${nzd(PRICE_DIFF - (EXTERNAL_AMOUNT - VARIATION_AMOUNT))}`,
+    );
+
+    await attachShot(page, "01-requester-variation-and-price-reduction-cards-en");
+
+    // ---- zh-CN ----
+    await switchLang(page, "zh-CN", detailPath);
+    const zhVariationCard = page
+      .getByRole("heading", { name: "Variation 退款", exact: true })
+      .locator("..");
+    await expect(zhVariationCard).toHaveCount(1);
+    const zhVariationAmountRow = zhVariationCard
+      .getByText("Variation 金额", { exact: true })
+      .locator("..");
+    await expect(zhVariationAmountRow).toContainText(
+      `已在 Stripe 直接退回${nzd(VARIATION_AMOUNT)}`,
+    );
+    await expect(zhVariationCard).not.toContainText("不会自动退回");
+    const zhPriceCard = page
+      .getByRole("heading", { name: "降价退款", exact: true })
+      .locator("..");
+    await expect(zhPriceCard).toHaveCount(1);
+    const zhJobPriceRow = zhPriceCard
+      .getByText("工单价格", { exact: true })
+      .locator("..");
+    await expect(zhJobPriceRow).toContainText(
+      `已在 Stripe 直接退回${nzd(EXTERNAL_AMOUNT - VARIATION_AMOUNT)}`,
+    );
+    await expect(zhJobPriceRow).toContainText(
+      `不会自动退回${nzd(PRICE_DIFF - (EXTERNAL_AMOUNT - VARIATION_AMOUNT))}`,
+    );
+
+    await attachShot(page, "02-requester-variation-and-price-reduction-cards-zh");
+
+    // ---- 财务 Operator：资金流水页「已在 Stripe 直接退回」落在同一条
+    // Variation 分录行 ----
+    const operatorPage = await operatorContext.newPage();
+    await login(operatorPage, FINANCE_PHONE, `/operator/jobs/${job.id}/ledger`);
+    const variationRefundRow = operatorPage
+      .getByRole("table")
+      .locator("tbody tr")
+      .filter({ hasText: "Variation refund" })
+      .filter({ hasText: nzd(VARIATION_AMOUNT) });
+    await expect(variationRefundRow).toHaveCount(1);
+    await expect(variationRefundRow).toContainText(
+      "Refunded outside the gateway",
+    );
+    await attachShot(operatorPage, "03-operator-ledger-external-on-variation-row");
+  } finally {
+    await requesterContext.close();
+    await operatorContext.close();
     if (jobId !== undefined) {
       try {
         const current = await repo.getJob(jobId);
