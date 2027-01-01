@@ -24,6 +24,7 @@ import { PostgresDisputeStore } from "../app/db/postgres-dispute-store";
 import { PostgresWarrantyClaimStore } from "../app/db/postgres-warranty-claim-store";
 import { listDisputeRowsPage } from "../app/operator/disputes";
 import { pool, rawRepo, repo } from "./support/db";
+import { nextUnusedNzbn } from "./support/flow";
 import { login, loginSoon } from "./support/login";
 import { clickNav, forbidDirectNavigation } from "./support/navigation";
 
@@ -44,10 +45,6 @@ const DISPUTE_WORKER = {
 // filler 的固定基准时刻：2020 年首日，逐分钟递增（#3087 的垫底写法）。
 const BASE = Date.UTC(2020, 0, 1);
 const PAGE_SIZE = 50;
-
-// org 建夹具用独立 NZBN 段（organizations_nzbn_unique 后不能撞：
-// seedE2eOrganization 用 9429035681…，本文件用 9429036282…）。
-let orgNzbnCounter = 0;
 
 /** 造一张垫底 filler Job：cancelled、publishedAt 从 2020 年逐分钟递增。 */
 function fillerJobProps(index: number) {
@@ -114,10 +111,13 @@ test("Requester 从 Organization 页进工单列表，翻到第 2 页看到第 5
     phone: ORG_REQUESTER_PHONE,
     role: "requester",
   });
+  // org 用本文件专用的 NZBN 段 9429036282300–899（organizations_nzbn_unique
+  // 后不能撞：seedE2eOrganization 用 9429035681…）。查库取号：用例失败换
+  // worker 后计数器归零会撞上一轮建的 Organization（#3917）。
   const organization = await repo.createOrganizationWithAdmin(
     {
       name: "E2E Paged Lists Org Ltd",
-      nzbn: `9429036282${String(300 + (orgNzbnCounter++ % 600)).padStart(3, "0")}`,
+      nzbn: await nextUnusedNzbn("9429036282", 300, 899),
       createdAt: new Date(),
     },
     member.id,
