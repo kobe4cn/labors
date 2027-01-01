@@ -18017,8 +18017,9 @@ describePg("PostgresDisputeStore（#423）", () => {
         submitted_at: Date;
         rejected_by: string;
         rejected_at: Date;
+        reason: string | null;
       }>(
-        "SELECT assignment_id, verdict_kind, worker_bps, submitted_by, submitted_at, rejected_by, rejected_at FROM dispute_verdict_rejections ORDER BY seq",
+        "SELECT assignment_id, verdict_kind, worker_bps, submitted_by, submitted_at, rejected_by, rejected_at, reason FROM dispute_verdict_rejections ORDER BY seq",
       );
       return rows.map((row) => ({
         assignmentId: row.assignment_id,
@@ -18028,6 +18029,7 @@ describePg("PostgresDisputeStore（#423）", () => {
         submittedAt: row.submitted_at,
         rejectedBy: row.rejected_by,
         rejectedAt: row.rejected_at,
+        ...(row.reason === null ? {} : { reason: row.reason }),
       }));
     },
     // No-show 裁定审计事件只存不显示（#2559，port 上没有读）：契约用例
@@ -18067,6 +18069,45 @@ describePg("PostgresDisputeStore（#423）", () => {
       return rows[0]?.status;
     },
   }));
+
+  // #3813：reason 是加出来的可空列。列的形状（text、可空、无默认值）和
+  // 「加列之前就有的旧留痕」读回不带 reason 键，只有 PG 端验得到：直接
+  // SQL 插一行不写 reason 的留痕（旧代码写入的形状），再按单读出。
+  it("dispute_verdict_rejections.reason（#3813）：可空的 text、没有默认值；加列之前的旧留痕读回不带 reason 键", async () => {
+    const columns = await pool.query<{
+      data_type: string;
+      is_nullable: string;
+      column_default: string | null;
+    }>(
+      `SELECT data_type, is_nullable, column_default
+       FROM information_schema.columns
+       WHERE table_schema = current_schema()
+         AND table_name = 'dispute_verdict_rejections'
+         AND column_name = 'reason'`,
+    );
+    expect(columns.rows).toEqual([
+      { data_type: "text", is_nullable: "YES", column_default: null },
+    ]);
+
+    await seedContractAssignments();
+    // 只插入触发器只挡 UPDATE / DELETE：照旧代码的列清单直接插入
+    await pool.query(
+      `INSERT INTO dispute_verdict_rejections
+         (assignment_id, verdict_kind, submitted_by, submitted_at, rejected_by, rejected_at)
+       VALUES ('assignment-1', 'payWorker', 'operator-1', $1, 'operator-finance', $1)`,
+      [DISPUTE_NOW],
+    );
+    expect(await store.verdictRejectionsFor("assignment-1")).toStrictEqual([
+      {
+        assignmentId: "assignment-1",
+        verdictKind: "payWorker",
+        submittedBy: "operator-1",
+        submittedAt: DISPUTE_NOW,
+        rejectedBy: "operator-finance",
+        rejectedAt: DISPUTE_NOW,
+      },
+    ]);
+  });
 
   // listPendingAcceptancePage 的契约（#3626）：与 InMemoryDisputeStore
   // 共用同一组用例，Assignment 行用真实仓库建（saveJob / claimJob /

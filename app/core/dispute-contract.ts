@@ -120,18 +120,26 @@ function confirmFor(
   };
 }
 
-/** 驳回动作的留痕输入：驳回人是另一位财务 operator-finance。 */
-function rejectionFor(expectedSubmittedAt: Date): {
+/** 驳回动作的留痕输入：驳回人是另一位财务 operator-finance；reason 可选（#3813）。 */
+function rejectionFor(
+  expectedSubmittedAt: Date,
+  reason?: string,
+): {
   expectedSubmittedAt: Date;
   rejectedBy: string;
   rejectedAt: Date;
+  reason?: string;
 } {
   return {
     expectedSubmittedAt,
     rejectedBy: "operator-finance",
     rejectedAt: REVOKED_AT,
+    ...(reason === undefined ? {} : { reason }),
   };
 }
+
+/** 驳回原因（#3813）：存储层原样存取，trim 由门面在进存储之前做完。 */
+const REJECTION_REASON = "Split ratio does not match the photo evidence";
 
 /** No-show 判定时刻（reset 种下的 withdrawn 单带这个值，#2533 decided D1）。 */
 const NO_SHOW_AT = new Date("2026-12-11T07:30:00.000Z");
@@ -1055,6 +1063,85 @@ export function disputeStoreContract(
         }),
         expect.objectContaining({ verdictKind: "split", workerBps: 5_000 }),
       ]);
+    });
+
+    it("rejectSubmitted 带 reason（#3813）：原样写进留痕、verdictRejectionsFor 读出；不带 reason（含显式传 undefined）的留痕没有 reason 键（#2395）", async () => {
+      // assignment-1 先带原因驳回、重新提交后再不带原因驳回；assignment-2
+      // 显式传 undefined 驳回一次：三种形态用同一份数据核对
+      await store.create(newRecord("assignment-1"));
+      await store.create(newRecord("assignment-2"));
+      await store.submitVerdict("assignment-1", {
+        verdictKind: "split",
+        workerBps: 6_000,
+        submittedBy: "operator-1",
+        submittedAt: SUBMITTED_AT,
+      });
+      expect(
+        await store.rejectSubmitted(
+          "assignment-1",
+          rejectionFor(SUBMITTED_AT, REJECTION_REASON),
+        ),
+      ).toBeDefined();
+      await store.submitVerdict("assignment-1", {
+        verdictKind: "payWorker",
+        submittedBy: "operator-2",
+        submittedAt: RESUBMITTED_AT,
+      });
+      expect(
+        await store.rejectSubmitted("assignment-1", rejectionFor(RESUBMITTED_AT)),
+      ).toBeDefined();
+      await store.submitVerdict("assignment-2", {
+        verdictKind: "refundRequester",
+        submittedBy: "operator-1",
+        submittedAt: SUBMITTED_AT,
+      });
+      expect(
+        await store.rejectSubmitted(
+          "assignment-2",
+          rejectionFor(SUBMITTED_AT, undefined),
+        ),
+      ).toBeDefined();
+
+      const withReason = {
+        assignmentId: "assignment-1",
+        verdictKind: "split",
+        workerBps: 6_000,
+        submittedBy: "operator-1",
+        submittedAt: SUBMITTED_AT,
+        rejectedBy: "operator-finance",
+        rejectedAt: REVOKED_AT,
+        reason: REJECTION_REASON,
+      };
+      const withoutReason = {
+        assignmentId: "assignment-1",
+        verdictKind: "payWorker",
+        submittedBy: "operator-2",
+        submittedAt: RESUBMITTED_AT,
+        rejectedBy: "operator-finance",
+        rejectedAt: REVOKED_AT,
+      };
+      // toStrictEqual：没带 reason 的留痕必须真的没有这个键（不能是
+      // reason: undefined 或 null）
+      expect(await store.verdictRejectionsFor("assignment-1")).toStrictEqual([
+        withReason,
+        withoutReason,
+      ]);
+      expect(await store.verdictRejectionsFor("assignment-2")).toStrictEqual([
+        {
+          assignmentId: "assignment-2",
+          verdictKind: "refundRequester",
+          submittedBy: "operator-1",
+          submittedAt: SUBMITTED_AT,
+          rejectedBy: "operator-finance",
+          rejectedAt: REVOKED_AT,
+        },
+      ]);
+      // 直接读表与按单读一致（PG 端走 SQL）：列里存的就是这个值，
+      // 没带 reason 的那一行是 NULL、读回不带键
+      const all = await handle.verdictRejections();
+      expect(all).toHaveLength(3);
+      expect(all[0]).toStrictEqual(withReason);
+      expect(all[1]).toStrictEqual(withoutReason);
     });
 
     it("confirmWithEntries 按读到的提交记账（#2395 防ABA）：读到之后被驳回并重新提交，带旧提交时刻的确认失败且账本、败诉事件、确认留痕都不变；带新提交时刻的确认照常成功", async () => {

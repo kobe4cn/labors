@@ -1143,3 +1143,27 @@ describe("assignments accepted_by 迁移：恰好一句可空的 ADD COLUMN，�
     ]);
   });
 });
+
+// #3813（#3673 拆 1）：裁决驳回留痕加可空的 reason 列（驳回原因）。只加
+// 列：可空、无默认值、不加约束；已有留痕没有原因，不回填（照 NULL 读，
+// 旧记录不带 reason 键）。按内容找迁移而不是按编号：落地前 rebase 后
+// 编号可能变。
+describe("dispute_verdict_rejections reason 迁移：恰好一句可空的 ADD COLUMN，不加约束、不回填（#3813）", () => {
+  const files = migrationFiles().filter((name) =>
+    readFileSync(`drizzle/${name}`, "utf8").includes(
+      'ALTER TABLE "dispute_verdict_rejections" ADD COLUMN "reason"',
+    ),
+  );
+
+  it("drizzle 下有且只有一个给 dispute_verdict_rejections 加 reason 的迁移", () => {
+    expect(files, "drizzle/ 下应有且只有一个给 dispute_verdict_rejections 加 reason 的迁移").toHaveLength(1);
+  });
+
+  it("恰好一句 ALTER TABLE dispute_verdict_rejections ADD COLUMN reason text，没有别的语句（不回填）", () => {
+    const sql = readFileSync(`drizzle/${files[0]}`, "utf8");
+    const statements = sql.split("--> statement-breakpoint").map((s) => s.trim());
+    expect(statements).toEqual([
+      'ALTER TABLE "dispute_verdict_rejections" ADD COLUMN "reason" text;',
+    ]);
+  });
+});

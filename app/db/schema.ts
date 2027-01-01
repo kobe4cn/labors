@@ -923,6 +923,13 @@ export const disputeVerdictRejections = pgTable(
       withTimezone: true,
       mode: "date",
     }).notNull(),
+    /**
+     * 驳回原因（#3813）：core trim 后的原文，上限由 core 校验
+     * （MAX_REJECTION_REASON_LENGTH），列上不加约束。可空且不回填：加列
+     * 之前的留痕没有原因，页面入口接上之前的驳回也可以不带原因
+     * （#3814 起必填）。
+     */
+    reason: text("reason"),
   },
   (table) => [
     // 按 Assignment 读一个 Dispute 的驳回历史并按发生顺序。
