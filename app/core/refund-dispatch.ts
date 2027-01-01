@@ -66,7 +66,8 @@ import {
  * Top-up 各是一个来源、各自封顶，分录超出所有来源合计的部分才记差额。
  * 一笔 Top-up 的来源累计已退达到实收（amount + fee + paymentFee）时，
  * 派发顺手把它标成 refunded、写退款凭据（#3781，见
- * markTopUpIfFullyRefunded）。
+ * markTopUpIfFullyRefunded）：正常派发时累计的金额与退款凭据都取落库
+ * 那条 part（#3945），与 gateway_refund_parts 出自同一条记录。
  *
  * 中途失败的续退（#2088）：网关抛错（钱可能其实已退）或落记录失败时，
  * 那笔 PaymentIntent 本轮按已退金额不确定处理（见 uncertain），本轮
@@ -473,9 +474,12 @@ export function refundDispatchRule(deps: {
     // 核对两处）：先把这一笔记进本轮确定到账的累计，再看这笔来源是不
     // 是退满的 Top-up——累计已退（开轮时的 refunded 加本轮确定到账的）
     // 达到实收（amount + fee + paymentFee）就调 markTopUpRefunded，退款
-    // 凭据写这一笔的网关退款号；只退了一部分的不改状态。不区分 Top-up
-    // 的 kind（#3685 的决定）：Price Change 与 Variation 一样，Abandonment
-    // 写的退款分录经派发退满同样标。标 refunded 不影响派发：已经是
+    // 凭据写这一笔的网关退款号；只退了一部分的不改状态。正常派发传进来
+    // 的金额与退款号都是落库那条 part 的（recordGatewayRefundPart 幂等
+    // 返回的记录，#3945）：库里落的与这次发出的对不上时按库里的算，标
+    // 记与 gateway_refund_parts 不脱节。不区分 Top-up 的 kind（#3685 的
+    // 决定）：Price Change 与 Variation 一样，Abandonment 写的退款分录
+    // 经派发退满同样标。标 refunded 不影响派发：已经是
     // refunded（返回 false）静默跳过，抛错只打一行日志，分录照常推进、
     // 返回值不变。已知缺口，由后续议题处理、本片不做：refunded 是终
     // 态，网关事后报这笔退款 failed 也改不回去（那笔 part 作废后重派成
@@ -486,7 +490,11 @@ export function refundDispatchRule(deps: {
     const markTopUpIfFullyRefunded = async (input: {
       entry: LedgerEntry & { jobId: string };
       source: JobFundingSource;
-      /** 这一笔退出去的金额。 */
+      /**
+       * 记进本轮确定到账累计的金额：正常派发传落库那条 part 的金额；重
+       * 放核对补落时拿不到落库记录（record 返回 unknown），传这次要退的
+       * 金额。
+       */
       amount: Cents;
       /** 写进退款凭据的网关退款号。 */
       reference: string;
@@ -692,9 +700,10 @@ export function refundDispatchRule(deps: {
       // 来就在「账上已退 + 本轮已退」的封顶口径里（roundRefundedByIntent
       // 已在落库前累加）
       recordedReferences.add(reference);
-      // 拆分路径据此把退满的 Top-up 标成 refunded（#3781）。占位 reference
-      // 不是网关的退款号：不回调，补付保持 applied（已知缺口，见
-      // markTopUpIfFullyRefunded）
+      // 拆分路径据此把退满的 Top-up 标成 refunded（#3781）：退款号与它在
+      // 网关上的状态原样交给回调，自家退款还是 pending（钱没到）时回调里
+      // 不标。占位 reference 不是网关的退款号：不回调，补付保持 applied
+      // （已知缺口，见 markTopUpIfFullyRefunded）
       if (recordedRefund !== undefined && input.onRecorded !== undefined) {
         await input.onRecorded({
           reference: recordedRefund.id,
@@ -829,6 +838,9 @@ export function refundDispatchRule(deps: {
                     reference,
                     createdAt: now,
                   }),
+                // 累计金额仍是这次要退的 toRefund：上面的 record 不返回
+                // 落库记录，拿不到库里的金额（正常派发用落库那条 part
+                // 的，#3945）；退款号是网关那笔退款的，状态是它在网关上的
                 onRecorded: ({ reference, status }) =>
                   markTopUpIfFullyRefunded({
                     entry,
@@ -932,14 +944,15 @@ export function refundDispatchRule(deps: {
               pendingJobs.add(entry.jobId);
             }
           }
-          // 这一笔确定到账时看这笔来源是不是退满的 Top-up（#3781）。退款
-          // 号以落库的那条 part 为准：幂等返回的记录与这次发出的不一致
-          // 时（上面已打日志交人工），补付的退款凭据跟 gateway_refund_parts
+          // 这一笔确定到账时看这笔来源是不是退满的 Top-up（#3781）。累计
+          // 金额与退款号都以落库的那条 part 为准、出自同一个 part：幂等
+          // 返回的记录与这次发出的不一致时（上面已打日志交人工），退没
+          // 退满按库里落的金额算，补付的退款凭据跟 gateway_refund_parts
           // 保持一致
           await markTopUpIfFullyRefunded({
             entry,
             source,
-            amount: toRefund,
+            amount: recorded.amount,
             reference: recorded.reference,
             status: refundStatus,
           });
