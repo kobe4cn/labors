@@ -16,6 +16,7 @@ import {
   type DisputeLossEvent,
   type NoShowVerdictKind,
 } from "./dispute";
+import type { WarrantyRecoveryEvent } from "./warranty-claim";
 import {
   isJobPriceChangedError,
   JobNotHideableError,
@@ -9832,6 +9833,213 @@ describe("getReliabilities（#2818 Bonus 候选名单的批量读取）", () => 
   // 只有逐人读法）时同样退回逐人查询，不抛错——批量读法必须按可选
   // 调用。
   it("ctx.disputes 缺省时批量读取不抛错：结果与逐个 getReliability 相同（#3861）", async () => {
+    const { marketplace, clock } = await setup();
+    // w1 开工后放弃一次：两边都要读到这条放弃记录。
+    const start = new Date("2026-12-10T08:00:00.000Z");
+    const job = await marketplace.publishJob({
+      ...publishInput("r1"),
+      timeWindow: { start, end: new Date("2026-12-10T12:00:00.000Z") },
+    });
+    const assignment = await marketplace.grab("w1", job.id);
+    clock.set(start);
+    await marketplace.abandon("w1", assignment.id);
+    const ids = ["w1", "w2", "w3"];
+
+    const batch = await marketplace.getReliabilities(ids);
+    for (const workerId of ids) {
+      expect(batch.get(workerId)).toEqual(
+        await marketplace.getReliability(workerId),
+      );
+    }
+    expect(batch.get("w1")?.factors).toHaveLength(1);
+    expect(batch.get("w2")?.factors).toEqual([]);
+  });
+
+  /**
+   * Recovery 事件（#3862，WarrantyRecoveryEvent 形状）：w1 两条（拒绝
+   * 返修、返修超时各一）、w2 一条，at 都是 NOW。批量路径与「退回逐人
+   * 查询」的路径共用同一份，两条用例都断言结果与逐个 getReliability
+   * （单人路径照旧逐人读）完全一致。
+   */
+  const recoveryEventsByWorker = new Map<string, WarrantyRecoveryEvent[]>([
+    [
+      "w1",
+      [
+        {
+          workerId: "w1",
+          claimId: "recovery-w1-0",
+          cause: "refused",
+          source: "guarantee",
+          at: NOW,
+        },
+        {
+          workerId: "w1",
+          claimId: "recovery-w1-1",
+          cause: "timedOut",
+          source: "reassignedRepair",
+          at: NOW,
+        },
+      ],
+    ],
+    [
+      "w2",
+      [
+        {
+          workerId: "w2",
+          claimId: "recovery-w2-0",
+          cause: "timedOut",
+          source: "guarantee",
+          at: NOW,
+        },
+      ],
+    ],
+  ]);
+  const refusedDeduction = RELIABILITY_CONFIG.deductions.recoveryRefused;
+  const timedOutDeduction = RELIABILITY_CONFIG.deductions.recoveryTimedOut;
+
+  // #3862（#3789 拆 3：奖金候选页 225 人约 225 条 Recovery 事件查询、
+  // 57 轮往返）：store 提供批量读法时整批只调一次 recoveryEventsForWorkers
+  // （入参是去重后的全部工人，不是每批一次）、逐人的
+  // recoveryEventsForWorker 0 次；结果与逐个 getReliability 完全一致。
+  // Dispute 败诉也给批量读法（#3861）：两类事件都预取后逐人计算不再有
+  // 任何查库，分批并发随之消失——下面逐人读法逐个数都是 0。改回逐人
+  // 查、或每批各调一次批量读法，计数断言都会变红。
+  it("Recovery 事件整批一次读出：recoveryEventsForWorkers 恰 1 次、recoveryEventsForWorker 0 次，逐人查询归零；结果与逐个 getReliability 相同（#3862）", async () => {
+    const repoCalls = countingProxy(new InMemoryRepository());
+    /** 批量读法收到的入参：应恰好一次、等于去重后的全部工人。 */
+    const recoveryBatchArgs: string[][] = [];
+    const recoveriesCalls = countingProxy({
+      recoveryEventsForWorker: async (workerId: string) =>
+        recoveryEventsByWorker.get(workerId) ?? [],
+      recoveryEventsForWorkers: async (workerIds: readonly string[]) => {
+        recoveryBatchArgs.push([...workerIds]);
+        return new Map(
+          [...recoveryEventsByWorker].filter(([workerId]) =>
+            workerIds.includes(workerId),
+          ),
+        );
+      },
+    });
+    const disputesCalls = countingProxy({
+      get: async () => undefined,
+      listReworkExpiring: async () => [],
+      lossEventsForWorker: async (workerId: string) =>
+        lossEventsByWorker.get(workerId) ?? [],
+      lossEventsForWorkers: async () => new Map(lossEventsByWorker),
+    });
+    const { marketplace } = await setup({
+      repo: repoCalls.proxy,
+      disputes: disputesCalls.proxy,
+      recoveries: recoveriesCalls.proxy,
+    });
+    // 10 个工人（三个批：4 + 4 + 2），w3 重复传一次：入参去重后仍是 10 个。
+    const ids = [
+      "w1",
+      "w2",
+      "w3",
+      "w4",
+      "w5",
+      "w6",
+      "w7",
+      "w8",
+      "w9",
+      "w10",
+      "w3",
+    ];
+
+    const single = await singlesOf(marketplace, ids);
+    repoCalls.reset();
+    disputesCalls.reset();
+    recoveriesCalls.reset();
+    const batch = await marketplace.getReliabilities(ids);
+
+    expect(recoveryBatchArgs).toEqual([
+      ["w1", "w2", "w3", "w4", "w5", "w6", "w7", "w8", "w9", "w10"],
+    ]);
+    // 批量读法各恰 1 次，与工人数、批数无关
+    expect(recoveriesCalls.calls.recoveryEventsForWorkers).toBe(1);
+    expect(disputesCalls.calls.lossEventsForWorkers).toBe(1);
+    expect(repoCalls.calls.listAssignmentsForWorkers).toBe(1);
+    // 逐人读法逐个数都是 0：两类事件都预取后不再有要分批并发的查询
+    expect(recoveriesCalls.calls.recoveryEventsForWorker).toBeUndefined();
+    expect(disputesCalls.calls.lossEventsForWorker).toBeUndefined();
+    expect(repoCalls.calls.listAssignmentsForWorker).toBeUndefined();
+    expect(repoCalls.calls.getJob).toBeUndefined();
+    // 批量结果与逐个 getReliability 完全一致
+    for (const workerId of ids) {
+      expect(batch.get(workerId)).toEqual(single.get(workerId));
+    }
+    // 前置：Recovery 事件确实被读到，两边不是都空过——w1 两条败诉加
+    // 两条 Recovery（拒绝返修 20、返修超时 10），w2 一条败诉加一条返修
+    // 超时，w3 满分。去掉预取里的 Recovery 事件，这几项分数都会变。
+    expect(batch.get("w1")?.score).toBe(
+      100 - lossDeduction * 2 - refusedDeduction - timedOutDeduction,
+    );
+    expect(batch.get("w1")?.factors).toEqual([
+      {
+        kind: "disputeLoss",
+        at: NOW,
+        deduction: lossDeduction,
+        assignmentId: "loss-w1-0",
+      },
+      {
+        kind: "disputeLoss",
+        at: NOW,
+        deduction: lossDeduction,
+        assignmentId: "loss-w1-1",
+      },
+      {
+        kind: "recovery",
+        cause: "refused",
+        at: NOW,
+        deduction: refusedDeduction,
+        claimId: "recovery-w1-0",
+      },
+      {
+        kind: "recovery",
+        cause: "timedOut",
+        at: NOW,
+        deduction: timedOutDeduction,
+        claimId: "recovery-w1-1",
+      },
+    ]);
+    expect(batch.get("w2")?.score).toBe(
+      100 - lossDeduction - timedOutDeduction,
+    );
+    expect(batch.get("w2")?.factors).toHaveLength(2);
+    expect(batch.get("w3")?.score).toBe(100);
+    expect(batch.get("w3")?.factors).toEqual([]);
+  });
+
+  // #3862 验收标准 3：store 没有批量读法（旧桩只带
+  // recoveryEventsForWorker）时退回逐人查询——每人恰 1 次
+  // recoveryEventsForWorker，Recovery 事件照常计入（不能因为「没有批量
+  // 结果」就当成没有事件），结果与逐个 getReliability 相同。
+  it("store 不提供 recoveryEventsForWorkers 时退回逐人查询：每人恰 1 次 recoveryEventsForWorker，Recovery 事件照常计入，结果与逐个 getReliability 相同（#3862 验收标准 3）", async () => {
+    const recoveriesCalls = countingProxy({
+      recoveryEventsForWorker: async (workerId: string) =>
+        recoveryEventsByWorker.get(workerId) ?? [],
+    });
+    const { marketplace } = await setup({ recoveries: recoveriesCalls.proxy });
+    const ids = ["w1", "w2", "w3", "w4", "w5"];
+
+    const single = await singlesOf(marketplace, ids);
+    recoveriesCalls.reset();
+    const batch = await marketplace.getReliabilities(ids);
+
+    expect(recoveriesCalls.calls.recoveryEventsForWorker).toBe(ids.length);
+    for (const workerId of ids) {
+      expect(batch.get(workerId)).toEqual(single.get(workerId));
+    }
+    // 前置：退回逐人查询时 Recovery 事件仍被读到
+    expect(batch.get("w1")?.factors).toHaveLength(2);
+    expect(batch.get("w2")?.score).toBe(100 - timedOutDeduction);
+  });
+
+  // #3862 验收标准 3：没有注入 Recovery 存储（ctx.recoveries 是缺省兜底，
+  // 只有逐人读法）时同样退回逐人查询，不抛错——批量读法必须按可选
+  // 调用。
+  it("ctx.recoveries 缺省时批量读取不抛错：结果与逐个 getReliability 相同（#3862 验收标准 3）", async () => {
     const { marketplace, clock } = await setup();
     // w1 开工后放弃一次：两边都要读到这条放弃记录。
     const start = new Date("2026-12-10T08:00:00.000Z");

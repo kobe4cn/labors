@@ -25,6 +25,7 @@ import {
   guaranteePaidForJob,
   guaranteeRemaining,
   refundBindsDispute,
+  groupRecoveryEventsByWorker,
   type GuaranteeCap,
   type NewWarrantyClaim,
   type NewWarrantyDispute,
@@ -47,7 +48,11 @@ import { isPlausibleId } from "../core/ids";
 import type { Cents } from "../core/money";
 import { currentAmbientTx, type Db, type Tx } from "./ambient-transaction";
 import * as schema from "./schema";
-import { isUniqueViolationOn, ledgerValues } from "./postgres-repository";
+import {
+  inTextArray,
+  isUniqueViolationOn,
+  ledgerValues,
+} from "./postgres-repository";
 
 /**
  * WarrantyClaimStore 的 PostgreSQL 适配器（ADR 0005：Drizzle 只出现在
@@ -896,6 +901,33 @@ export class PostgresWarrantyClaimStore implements WarrantyClaimStore {
       source: row.source,
       at: row.at,
     }));
+  }
+
+  async recoveryEventsForWorkers(
+    workerIds: readonly string[],
+  ): Promise<Map<string, WarrantyRecoveryEvent[]>> {
+    // 含 NUL 等形状不合法的 id 会让 PG 抛错：先过滤再去重，滤完为空
+    // 不查库（#3862 契约：非法 id 返回空 Map、不碰存储）
+    const ids = [...new Set(workerIds.filter(isPlausibleId))];
+    if (ids.length === 0) return new Map();
+    // 一条查询按 worker_id 取回全部候选人的事件（走
+    // warranty_recovery_events_worker_id_idx），按 seq 排序后分组——分组
+    // 不改变组内顺序，各人的事件自然按写入顺序。整份列表是同一个
+    // text[] 参数（#3860），不用 inArray。
+    const rows = await this.db
+      .select()
+      .from(schema.warrantyRecoveryEvents)
+      .where(inTextArray(schema.warrantyRecoveryEvents.workerId, ids))
+      .orderBy(asc(schema.warrantyRecoveryEvents.seq));
+    return groupRecoveryEventsByWorker(
+      rows.map((row) => ({
+        claimId: row.claimId,
+        workerId: row.workerId,
+        cause: row.cause,
+        source: row.source,
+        at: row.at,
+      })),
+    );
   }
 
   async insertDispute(dispute: NewWarrantyDispute): Promise<WarrantyDispute> {

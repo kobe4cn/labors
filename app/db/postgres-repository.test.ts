@@ -15992,6 +15992,93 @@ describePg("PostgresWarrantyClaimStore（#355）", () => {
     reset: seedContractAssignments,
   }));
 
+  // #3862：recoveryEventsForWorkers 是奖金候选页 225 人的 Recovery 事件的
+  // 批量读，查库次数必须是常数——一条查询拿全部候选人的事件，不随人数
+  // 或全平台事件数增长（改回逐人查会随人数线性涨）。契约用例只断言返回
+  // 空 Map，「空数组与非法 id 不碰存储」由这里的 pool.query 计数锁住；
+  // 混入含 NUL 的 id 时不滤掉会让 PG 抛 22021。写法同
+  // lossEventsForWorkers（#3861）。
+  it("recoveryEventsForWorkers 查库次数是常数：1 个和多个工人都是 1 次，空数组与全是非法 id 0 次；混合时仍是 1 次（#3862 验收标准 1）", async () => {
+    const RECOVERY_AT = new Date("2026-12-11T09:00:00.000Z");
+    // Recovery 事件只追加、不设外键，这里直接按行插入（不走 Claim 流转）。
+    await pool.query(
+      `INSERT INTO warranty_recovery_events (claim_id, worker_id, cause, source, at)
+       VALUES ('claim-1', 'worker-1', 'refused', 'guarantee', $1),
+              ('claim-2', 'worker-2', 'timedOut', 'reassignedRepair', $1)`,
+      [RECOVERY_AT],
+    );
+    const eventOfWorker1 = [
+      {
+        claimId: "claim-1",
+        workerId: "worker-1",
+        cause: "refused",
+        source: "guarantee",
+        at: RECOVERY_AT,
+      },
+    ];
+    const eventOfWorker2 = [
+      {
+        claimId: "claim-2",
+        workerId: "worker-2",
+        cause: "timedOut",
+        source: "reassignedRepair",
+        at: RECOVERY_AT,
+      },
+    ];
+
+    const query = vi.spyOn(pool, "query");
+    try {
+      expect(await store.recoveryEventsForWorkers(["worker-1"])).toEqual(
+        new Map([["worker-1", eventOfWorker1]]),
+      );
+      expect(query).toHaveBeenCalledTimes(1);
+      query.mockClear();
+
+      // 多个工人（有事件的、没事件的、重复传的）：仍是一条查询
+      expect(
+        await store.recoveryEventsForWorkers([
+          "worker-2",
+          "worker-9",
+          "worker-1",
+          "worker-2",
+        ]),
+      ).toEqual(
+        new Map([
+          ["worker-1", eventOfWorker1],
+          ["worker-2", eventOfWorker2],
+        ]),
+      );
+      expect(query).toHaveBeenCalledTimes(1);
+      query.mockClear();
+
+      expect(await store.recoveryEventsForWorkers([])).toEqual(new Map());
+      expect(
+        await store.recoveryEventsForWorkers(["a\0b", "../x", "x".repeat(500)]),
+      ).toEqual(new Map());
+      expect(query).toHaveBeenCalledTimes(0);
+      query.mockClear();
+
+      // 逐类单独传也一样：每一类恶意输入都在查库之前被滤掉。去掉
+      // isPlausibleId 过滤后，含 NUL 的抛 22021，其余各类各多 1 次查库。
+      for (const { label, value } of allMaliciousStrings) {
+        expect(
+          await store.recoveryEventsForWorkers([value]),
+          label,
+        ).toEqual(new Map());
+        expect(query, label).toHaveBeenCalledTimes(0);
+      }
+      query.mockClear();
+
+      // 混合：非法的被忽略，合法的照常查出，仍是一条查询、不抛错
+      expect(
+        await store.recoveryEventsForWorkers(["a\0b", "worker-2", "../x"]),
+      ).toEqual(new Map([["worker-2", eventOfWorker2]]));
+      expect(query).toHaveBeenCalledTimes(1);
+    } finally {
+      query.mockRestore();
+    }
+  });
+
   // #1568：listByAssignment / listByWorker 给 Worker 的 Assignment 详情页
   //（#1569）和列表徽章（#1570）用，查库次数必须是常数。契约只看结果，
   // 这里 spy 连接池证明「id 形状不对在查库前就返回空数组、合法调用只发
@@ -25234,12 +25321,15 @@ describePg("大 id 列表走单个数组参数（#3789）", () => {
   let pool: Pool;
   let repo: PostgresRepository;
   let store: PostgresDisputeStore;
+  /** Recovery 事件的批量读（#3862）与败诉事件同一个池。 */
+  let claimStore: PostgresWarrantyClaimStore;
 
   beforeAll(async () => {
     pool = new Pool({ connectionString: pgTestUrl() });
     await runMigrations(pool);
     repo = new PostgresRepository(pool);
     store = new PostgresDisputeStore(pool);
+    claimStore = new PostgresWarrantyClaimStore(pool);
   });
 
   beforeEach(async () => {
@@ -25437,6 +25527,42 @@ describePg("大 id 列表走单个数组参数（#3789）", () => {
         [
           "worker-0",
           [{ workerId: "worker-0", assignmentId: assignmentIds[0], at: AT }],
+        ],
+      ]),
+    );
+    expectArrayParams(sql, 0, ids);
+  });
+
+  it("recoveryEventsForWorkers：70,000 个 id 不报错，只返回列表里工人的 Recovery 事件，id 列表只占一个绑定参数（#3862）", async () => {
+    const { assignmentIds } = await seed();
+    // Recovery 事件：甲（worker-0）、丙（worker-2）各一条，乙（worker-1）
+    // 没有。事件只追加、不设外键，claim_id 借用 Assignment id 当区分值。
+    await pool.query(
+      `INSERT INTO warranty_recovery_events (claim_id, worker_id, cause, source, at)
+       VALUES ($1, 'worker-0', 'refused', 'guarantee', $3),
+              ($2, 'worker-2', 'timedOut', 'guarantee', $3)`,
+      [assignmentIds[0], assignmentIds[2], AT],
+    );
+    // 只有甲、乙在列表里（丙不在）：返回甲的一条；乙没有事件，不出现在
+    // Map 里。
+    const ids = ["worker-0", ...missingIds("recovery"), "worker-1"];
+    const { result, ...sql } = await runOnce(() =>
+      claimStore.recoveryEventsForWorkers(ids),
+    );
+
+    expect(result).toEqual(
+      new Map([
+        [
+          "worker-0",
+          [
+            {
+              claimId: assignmentIds[0],
+              workerId: "worker-0",
+              cause: "refused",
+              source: "guarantee",
+              at: AT,
+            },
+          ],
         ],
       ]),
     );

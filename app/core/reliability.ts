@@ -7,8 +7,9 @@
 // Job 价格或任何金额推导（ADR 0004 的边界：Recovery 扣分只按事件计数，
 // 欠款金额不影响分数）。调用方用 dispute.ts 的 lossEventsForWorker（单人）
 // 或 lossEventsForWorkers（批量，#3861）读出 Dispute 败诉事件、
-// warranty-claim 的 recoveryEventsForWorker 读出
-// Recovery 事件后喂给 reliabilityFor。
+// warranty-claim 的 recoveryEventsForWorker（单人）或
+// recoveryEventsForWorkers（批量，#3862）读出 Recovery 事件后喂给
+// reliabilityFor。
 
 /** Abandonment 按发生时间分三档：开工前 ≥24 小时、开工前 <24 小时、Time Window 开始后。 */
 export type AbandonmentSeverity = "light" | "heavy" | "afterStart";
