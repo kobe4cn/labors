@@ -1005,3 +1005,33 @@ describe("requester_worker_marks 加 marked_by 列：一句 ADD COLUMN（#3707�
     ]);
   });
 });
+
+// #3765（#3690 拆 2）：已作废退款号重放的限频和退避状态的新表。迁移只许
+// 新增这一张表（建表 + 指向 ledger_entries 的外键），不改任何已有表、
+// 不动已有数据。按内容找迁移而不是按编号：落地前 rebase 后编号可能变。
+describe("gateway_refund_replay_holds 迁移：一句 CREATE TABLE、一句外键（#3765）", () => {
+  const files = migrationFiles().filter((name) =>
+    readFileSync(`drizzle/${name}`, "utf8").includes(
+      '"gateway_refund_replay_holds"',
+    ),
+  );
+
+  it("drizzle 下有且只有一个迁移提到 gateway_refund_replay_holds", () => {
+    expect(files, "drizzle/ 下应有且只有一个建 gateway_refund_replay_holds 的迁移").toHaveLength(1);
+  });
+
+  it("恰好建 gateway_refund_replay_holds 一张表（ledger_entry_id 主键外键到 ledger_entries、refund_id、alerted_at、next_attempt_at、attempts），没有别的语句", () => {
+    const sql = readFileSync(`drizzle/${files[0]}`, "utf8");
+    const statements = sql.split("--> statement-breakpoint").map((s) => s.trim());
+    expect(statements).toEqual([
+      `CREATE TABLE "gateway_refund_replay_holds" (
+\t"ledger_entry_id" text PRIMARY KEY NOT NULL,
+\t"refund_id" text NOT NULL,
+\t"alerted_at" timestamp with time zone NOT NULL,
+\t"next_attempt_at" timestamp with time zone NOT NULL,
+\t"attempts" integer NOT NULL
+);`,
+      'ALTER TABLE "gateway_refund_replay_holds" ADD CONSTRAINT "gateway_refund_replay_holds_ledger_entry_id_ledger_entries_id_fk" FOREIGN KEY ("ledger_entry_id") REFERENCES "public"."ledger_entries"("id") ON DELETE no action ON UPDATE no action;',
+    ]);
+  });
+});

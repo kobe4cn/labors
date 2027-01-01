@@ -88,6 +88,7 @@ import type {
   CategoryFeeField,
   Clock,
   ExternalRefundRegistration,
+  GatewayRefundReplayHold,
   NewJob,
   NewPayoutBatchLine,
   NotificationEvent,
@@ -4148,6 +4149,224 @@ describePg("按分录批量统计作废次数（PG 专属，REF-039）", () => {
 
       // 空列表直接返回，不发 SQL
       expect(await repo.countGatewayRefundVoids([])).toEqual(new Map());
+      expect(query).toHaveBeenCalledTimes(1);
+    } finally {
+      query.mockRestore();
+    }
+  });
+});
+
+// 已作废退款号重放的限频和退避状态（#3690 拆 2，#3765）的 PG 专属部分：
+// 契约锁两边行为一致，这里锁落到库里的东西——表结构（主键是指向
+// ledger_entries 的外键、其余列 NOT NULL）、外键由数据库兜底、同一分录
+// 写两次表里确实只有一行，以及查库次数：一条查询拿全部分录，不随分录
+// 数增长；空列表与全是脏 id 不发 SQL。
+describePg("已作废退款号重放的限频和退避状态（gateway_refund_replay_holds）", () => {
+  let pool: Pool;
+  let repo: PostgresRepository;
+  const RECORDED_AT = new Date("2026-06-02T09:00:00.000Z");
+  const ALERTED_AT = new Date("2026-06-03T10:00:00.000Z");
+  const NEXT_ATTEMPT_AT = new Date("2026-06-03T10:10:00.000Z");
+
+  beforeAll(async () => {
+    pool = new Pool({ connectionString: pgTestUrl() });
+    await runMigrations(pool);
+  });
+
+  afterAll(async () => {
+    await pool.end();
+  });
+
+  beforeEach(async () => {
+    await truncateAll(pool);
+    repo = new PostgresRepository(pool);
+  });
+
+  async function refundEntry(jobId = "job-replay-hold") {
+    return repo.appendLedgerEntry({
+      at: RECORDED_AT,
+      from: `SECURED:${jobId}`,
+      to: "REQUESTER:requester-1",
+      amount: 12_345,
+      jobId,
+      memo: "Refund Secured Amount",
+    });
+  }
+
+  function holdOf(ledgerEntryId: string): GatewayRefundReplayHold {
+    return {
+      ledgerEntryId,
+      refundId: "re_replay",
+      alertedAt: new Date(ALERTED_AT),
+      nextAttemptAt: new Date(NEXT_ATTEMPT_AT),
+      attempts: 1,
+    };
+  }
+
+  it("迁移建出来的表如票面：ledger_entry_id 是主键、外键指向 ledger_entries(id)，其余列 NOT NULL", async () => {
+    const columns = await pool.query<{
+      column_name: string;
+      data_type: string;
+      is_nullable: string;
+    }>(
+      `SELECT column_name, data_type, is_nullable
+       FROM information_schema.columns
+       WHERE table_schema = 'public' AND table_name = 'gateway_refund_replay_holds'
+       ORDER BY ordinal_position`,
+    );
+    expect(columns.rows).toEqual([
+      { column_name: "ledger_entry_id", data_type: "text", is_nullable: "NO" },
+      { column_name: "refund_id", data_type: "text", is_nullable: "NO" },
+      {
+        column_name: "alerted_at",
+        data_type: "timestamp with time zone",
+        is_nullable: "NO",
+      },
+      {
+        column_name: "next_attempt_at",
+        data_type: "timestamp with time zone",
+        is_nullable: "NO",
+      },
+      { column_name: "attempts", data_type: "integer", is_nullable: "NO" },
+    ]);
+
+    // 主键与外键都在这张表上。PG 的标识符上限 63 字节：迁移里的外键名
+    // 有 64 个字符，库里被截成 …_f（先例：gateway_refund_registrations、
+    // guarantee_offline_transfers 的外键），所以这里写截断后的名字
+    const constraints = await pool.query<{
+      conname: string;
+      contype: string;
+      columns: string;
+      referenced_table: string | null;
+    }>(
+      `SELECT k.conname, k.contype,
+              (SELECT string_agg(a.attname, ',' ORDER BY array_position(k.conkey, a.attnum))
+                 FROM pg_attribute a
+                WHERE a.attrelid = k.conrelid AND a.attnum = ANY (k.conkey)) AS columns,
+              CASE WHEN k.confrelid = 0 THEN NULL ELSE k.confrelid::regclass::text END AS referenced_table
+       FROM pg_constraint k
+       WHERE k.conrelid = 'gateway_refund_replay_holds'::regclass
+       ORDER BY k.contype DESC`,
+    );
+    expect(constraints.rows).toEqual([
+      {
+        conname: "gateway_refund_replay_holds_pkey",
+        contype: "p",
+        columns: "ledger_entry_id",
+        referenced_table: null,
+      },
+      {
+        conname: "gateway_refund_replay_holds_ledger_entry_id_ledger_entries_id_f",
+        contype: "f",
+        columns: "ledger_entry_id",
+        referenced_table: "ledger_entries",
+      },
+    ]);
+  });
+
+  it("外键由数据库兜底：分录不存在就写不进去（23503），不留半行；表上没有只追加触发器", async () => {
+    const caught = await repo
+      .saveGatewayRefundReplayHold(holdOf("replay-hold-no-such-entry"))
+      .then(
+        () => undefined,
+        (error: unknown) => error,
+      );
+    expect(sqlstateOf(caught)).toBe("23503");
+    // 约束名是库里截断后的 63 字节（见上面建表结构的用例）
+    expect(caught).toHaveProperty(
+      "cause.constraint",
+      "gateway_refund_replay_holds_ledger_entry_id_ledger_entries_id_f",
+    );
+    expect(
+      (await pool.query("SELECT ledger_entry_id FROM gateway_refund_replay_holds")).rows,
+    ).toEqual([]);
+
+    // 没有只追加触发器：直接 UPDATE 放行（丢了最多多告警一次的状态，
+    // 不进账本）
+    const triggers = await pool.query<{ tgname: string }>(
+      `SELECT tgname FROM pg_trigger
+       WHERE tgrelid = 'gateway_refund_replay_holds'::regclass AND NOT tgisinternal`,
+    );
+    expect(triggers.rows).toEqual([]);
+  });
+
+  it("同一分录写两次表里只有一行，留下的是第二次的值；别的分录的行不动", async () => {
+    const entryA = await refundEntry("job-replay-hold-a");
+    const entryB = await refundEntry("job-replay-hold-b");
+    await repo.saveGatewayRefundReplayHold(holdOf(entryA.id));
+    await repo.saveGatewayRefundReplayHold(holdOf(entryB.id));
+    await repo.saveGatewayRefundReplayHold({
+      ledgerEntryId: entryA.id,
+      refundId: "re_replay_round_2",
+      alertedAt: new Date("2026-06-05T12:00:00.000Z"),
+      nextAttemptAt: new Date("2026-06-05T12:20:00.000Z"),
+      attempts: 2,
+    });
+
+    const { rows } = await pool.query<{
+      ledger_entry_id: string;
+      refund_id: string;
+      alerted_at: Date;
+      next_attempt_at: Date;
+      attempts: number;
+    }>(
+      "SELECT ledger_entry_id, refund_id, alerted_at, next_attempt_at, attempts FROM gateway_refund_replay_holds",
+    );
+    expect(rows).toHaveLength(2);
+    const byEntry = new Map(rows.map((row) => [row.ledger_entry_id, row]));
+    expect(byEntry.get(entryA.id)).toEqual({
+      ledger_entry_id: entryA.id,
+      refund_id: "re_replay_round_2",
+      alerted_at: new Date("2026-06-05T12:00:00.000Z"),
+      next_attempt_at: new Date("2026-06-05T12:20:00.000Z"),
+      attempts: 2,
+    });
+    expect(byEntry.get(entryB.id)).toEqual({
+      ledger_entry_id: entryB.id,
+      refund_id: "re_replay",
+      alerted_at: ALERTED_AT,
+      next_attempt_at: NEXT_ATTEMPT_AT,
+      attempts: 1,
+    });
+  });
+
+  it("查库次数是常数：1 条和多条分录都是 1 次，空列表与全是脏 id 0 次", async () => {
+    const entryA = await refundEntry("job-replay-hold-a");
+    const entryB = await refundEntry("job-replay-hold-b");
+    await repo.saveGatewayRefundReplayHold(holdOf(entryA.id));
+    await repo.saveGatewayRefundReplayHold(holdOf(entryB.id));
+
+    const query = vi.spyOn(pool, "query");
+    try {
+      expect(await repo.listGatewayRefundReplayHolds([entryA.id])).toEqual(
+        new Map([[entryA.id, holdOf(entryA.id)]]),
+      );
+      expect(query).toHaveBeenCalledTimes(1);
+      query.mockClear();
+
+      const both = await repo.listGatewayRefundReplayHolds([
+        entryA.id,
+        entryB.id,
+      ]);
+      expect(both).toEqual(
+        new Map([
+          [entryA.id, holdOf(entryA.id)],
+          [entryB.id, holdOf(entryB.id)],
+        ]),
+      );
+      // 一条 IN 查询拿全部分录，不随分录数增长（#1101）
+      expect(query).toHaveBeenCalledTimes(1);
+
+      // 空列表直接返回，不发 SQL
+      expect(await repo.listGatewayRefundReplayHolds([])).toEqual(new Map());
+      // 整理后全是脏 id（含 NUL 的串会让 PG 抛错）同样不发 SQL
+      expect(
+        await repo.listGatewayRefundReplayHolds([
+          "entry\u00001",
+          "entry/1",
+          "entry／1",
+        ]),
+      ).toEqual(new Map());
       expect(query).toHaveBeenCalledTimes(1);
     } finally {
       query.mockRestore();
