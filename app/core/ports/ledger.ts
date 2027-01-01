@@ -717,9 +717,11 @@ export interface LedgerRepository {
    * listPendingRefundEntries 的条件①）。原路径（无已生效 Top-up）仍
    * 要求 gateway_refunds / gateway_refund_shortfalls / gateway_refund_parts
    * 里都没有记录；拆分路径（有 effectiveAt 不晚于分录 at 的已生效
-   * Top-up）不再排除已有 parts 的分录——parts 合计小于分录金额的仍在
-   * 候选里，带已登记金额与剩余金额，合计到满额的才算处理完。一条
-   * SQL，按账本写入顺序；非法形状的 jobId 按查无处理、不查库。
+   * Top-up——口径同 getJobFundingSources：applied_at 不为空、状态是
+   * applied 或 refunded，且落了 PI，#3779）不再排除已有 parts 的分录
+   * ——parts 合计小于分录金额的仍在候选里，带已登记金额与剩余金额，
+   * 合计到满额的才算处理完。一条 SQL，按账本写入顺序；非法形状的
+   * jobId 按查无处理、不查库。
    */
   listRegistrableRefundEntries(
     jobId: string,

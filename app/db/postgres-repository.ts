@@ -25,7 +25,10 @@ import {
 } from "../core/additional-bonus";
 import type { LedgerEntry, NewLedgerEntry } from "../core/ledger";
 import type { Cents } from "../core/money";
-import { refundedByIntent } from "../core/refund-ledger";
+import {
+  EFFECTIVE_TOP_UP_STATUSES,
+  refundedByIntent,
+} from "../core/refund-ledger";
 import { GUARANTEE_PAYOUT_MEMO_PREFIX } from "../core/guarantee-refund";
 import { PayoutLineAlreadySettledError } from "../core/payout-result";
 import { PAYMENT_FEE_ACCOUNT } from "../core/payment-fee";
@@ -443,6 +446,21 @@ function jobPaymentFromRow(row: JobPaymentRow): JobPayment {
 }
 
 /**
+ * Top-up「已生效」的 SQL 条件（#3779，口径同 core 的 isEffectiveTopUp）：
+ * applied_at 不为空，且状态在 EFFECTIVE_TOP_UP_STATUSES 里。资金来源
+ * （getJobFundingSources）与退款分录的原路径 / 拆分路径判断
+ * （listRegistrableRefundEntries）共用，两处口径不会走散。不读
+ * updated_at：退满标成 refunded 时它被改成当前时间。状态走参数绑定
+ * （inArray），不拼进 SQL 文本。每次调用返回新的 SQL 片段。
+ */
+function effectiveTopUpSql(): SQL {
+  return sql`${isNotNull(schema.topUps.appliedAt)} and ${inArray(
+    schema.topUps.status,
+    EFFECTIVE_TOP_UP_STATUSES,
+  )}`;
+}
+
+/**
  * top_ups 行到 TopUp 的映射（#1985）：可空列是 NULL 就不放键（同
  * jobPaymentFromRow）。两类来源的定位键按 kind 拼进可辨识联合；
  * kind 与可空列对不上（CHECK top_ups_kind_shape_check 兜不住的脏行）
@@ -464,6 +482,8 @@ function topUpFromRow(row: TopUpRow): TopUp {
     ...(row.refundReference === null
       ? {}
       : { refundReference: row.refundReference }),
+    // 生效时间：没生效过的行是 NULL、不放键（#3779）
+    ...(row.appliedAt === null ? {} : { appliedAt: row.appliedAt }),
   };
   if (row.kind === "variation") {
     if (row.assignmentId === null || row.variationIndex === null) {
@@ -2677,8 +2697,8 @@ export class PostgresRepository implements Repository {
       return new Map();
     }
     // 首次付款只认 succeeded 且落了 PI 的（PI 是空的不算资金来源）；
-    // Top-up 只认 applied 且落了 PI 的（pending 没收到钱、void 不生效、
-    // refunded 的钱已退回，都不能再往上退）。
+    // Top-up 只认已生效且落了 PI 的（生效口径见 effectiveTopUpSql，
+    // #3779：pending / void 没生效过，不算）。
     const [paymentRows, topUpRows, refundRows, partRows, eventRows] = await Promise.all([
       this.db
         .select()
@@ -2696,13 +2716,13 @@ export class PostgresRepository implements Repository {
         .where(
           and(
             inArray(schema.topUps.jobId, plausible),
-            eq(schema.topUps.status, "applied"),
+            effectiveTopUpSql(),
             isNotNull(schema.topUps.paymentIntentId),
           ),
         )
-        // 排序即契约（见端口注释）：最新的 Top-up 在前；updated_at 只
+        // 排序即契约（见端口注释）：最新的 Top-up 在前；applied_at 只
         // 到毫秒、同毫秒时按 seq 新→旧兜底（seq 是插入顺序）。
-        .orderBy(desc(schema.topUps.updatedAt), desc(schema.topUps.seq)),
+        .orderBy(desc(schema.topUps.appliedAt), desc(schema.topUps.seq)),
       this.db
         .select()
         .from(schema.gatewayRefunds)
@@ -2781,13 +2801,17 @@ export class PostgresRepository implements Repository {
     // Top-up 先放（查询已按新→旧排好），首次付款统一放每个 Job 的最后。
     for (const row of topUpRows) {
       const paymentIntentId = row.paymentIntentId;
-      if (paymentIntentId === null) continue;
+      const appliedAt = row.appliedAt;
+      // 查询条件已保证两个都非空，这里只为收窄类型
+      if (paymentIntentId === null || appliedAt === null) continue;
       push(row.jobId, {
         kind: "top_up",
         topUpId: row.id,
         paymentIntentId,
         amount: row.amount + row.fee + row.paymentFee,
-        effectiveAt: row.updatedAt,
+        // 生效时间读 applied_at，不读 updated_at：退满标成 refunded 后
+        // updated_at 被改成当前时间，按它排序 / 比较会让来源「变新」
+        effectiveAt: appliedAt,
         refunded: refundedByPi.get(paymentIntentId) ?? 0,
       });
     }
@@ -2916,9 +2940,11 @@ export class PostgresRepository implements Repository {
       if (entries.length > 0) {
         await tx.insert(schema.ledgerEntries).values(entries.map(ledgerValues));
       }
+      // 生效时间两列写同一个值（#3779）：applied_at 之后不再变，
+      // updated_at 会在退满标 refunded 时被改掉
       await tx
         .update(schema.topUps)
-        .set({ status: "applied", updatedAt: appliedAt })
+        .set({ status: "applied", updatedAt: appliedAt, appliedAt })
         .where(
           and(
             eq(schema.topUps.id, topUpId),
@@ -3080,9 +3106,10 @@ export class PostgresRepository implements Repository {
       if (entries.length > 0) {
         await tx.insert(schema.ledgerEntries).values(entries.map(ledgerValues));
       }
+      // 生效时间两列写同一个值（#3779，同 applyTopUpPriceChange）
       await tx
         .update(schema.topUps)
-        .set({ status: "applied", updatedAt: appliedAt })
+        .set({ status: "applied", updatedAt: appliedAt, appliedAt })
         .where(
           and(
             eq(schema.topUps.id, topUpId),
@@ -5419,9 +5446,11 @@ export class PostgresRepository implements Repository {
     }
     // 一条 SQL（#1101）：按 job_id 过滤账本，三张记录表用 NOT EXISTS
     // 按主键 / 外键列排除，查库次数不随全表数据量增长。拆分路径的判断
-    // 照 refund-dispatch 的固定规则 / refund-backfill 的 SQL：该 Job 有
-    // 已 applied、落了 PI、updated_at 不晚于分录 at 的 Top-up——不能拿
-    // 「有没有 parts」判断，拆分路径第一笔还没落记录时没有 parts。
+    // 照资金来源的口径（effectiveTopUpSql，#3779）：该 Job 有已生效
+    // （applied_at 不为空、状态是 applied 或 refunded）、落了 PI、
+    // applied_at 不晚于分录 at 的 Top-up——不能拿「有没有 parts」判断，
+    // 拆分路径第一笔还没落记录时没有 parts。生效后标成 refunded 的
+    // Top-up 仍算（updated_at 已被改掉，不能再用它比时间）。
     // 原路径维持旧口径：三张表任一有记录就排除（parts 只会出自拆分
     // 路径，真出现就是脏数据，整条排除等人工）；拆分路径只排除
     // gateway_refunds / 差额，parts 合计到分录金额（含超出的脏数据）
@@ -5437,9 +5466,9 @@ export class PostgresRepository implements Repository {
     const splitPath = sql`exists (
       select 1 from ${schema.topUps}
       where ${schema.topUps.jobId} = ${outerJobId}
-        and ${schema.topUps.status} = 'applied'
+        and ${effectiveTopUpSql()}
         and ${schema.topUps.paymentIntentId} is not null
-        and ${schema.topUps.updatedAt} <= ${outerAt}
+        and ${schema.topUps.appliedAt} <= ${outerAt}
     )`;
     const partsTotal = sql<number>`coalesce((
       select sum(${schema.gatewayRefundParts.amount}) from ${schema.gatewayRefundParts}

@@ -34,7 +34,7 @@ import { refundEntrySource } from "../../ports";
 import type { SavedPaymentMethod } from "../../ports/payments";
 import { PAYMENT_FEE_ACCOUNT } from "../../payment-fee";
 import { InMemoryCategoryStore } from "./category";
-import { refundedByIntent } from "../../refund-ledger";
+import { isEffectiveTopUp, refundedByIntent } from "../../refund-ledger";
 
 /**
  * 退款分录的形状（#3432）：与 PG 的 refundEntryShapeConditions 同口径
@@ -172,16 +172,19 @@ function copyJobPayment(payment: JobPayment): JobPayment {
 }
 
 /**
- * Top-up 的深拷贝（#1985）：两枚时间戳换新 Date，调用方改副本不动存储。
+ * Top-up 的深拷贝（#1985）：时间戳换新 Date，调用方改副本不动存储。
  * 落库的可选键（assignmentId / variationIndex / newPrice /
- * paymentIntentId / refundReference）没有值时都不带键（同 jobFromRow
- * 的口径），展开拷贝不会带出 undefined 值的键。
+ * paymentIntentId / refundReference / appliedAt）没有值时都不带键（同
+ * jobFromRow 的口径），展开拷贝不会带出 undefined 值的键。
  */
 export function copyTopUp(topUp: TopUp): TopUp {
   return {
     ...topUp,
     createdAt: new Date(topUp.createdAt),
     updatedAt: new Date(topUp.updatedAt),
+    ...(topUp.appliedAt === undefined
+      ? {}
+      : { appliedAt: new Date(topUp.appliedAt) }),
   };
 }
 
@@ -596,14 +599,16 @@ export class InMemoryJobStore
         continue;
       }
       // 拆分路径的判断照退款派发的固定规则（不能用「有没有 parts」）：
-      // 分录产生时已有已 applied、落了 PI、生效时间不晚于分录 at 的
-      // Top-up，才按 PaymentIntent 逐笔登记
+      // 分录产生时已有已生效、落了 PI、生效时间（appliedAt，#3779）不晚
+      // 于分录 at 的 Top-up，才按 PaymentIntent 逐笔登记。已生效的口径
+      // 同资金来源（isEffectiveTopUp）：生效后退满标成 refunded 的仍算，
+      // 分录的路径不能因为之后退了钱而变
       const split = [...this.topUps.values()].some(
         (topUp) =>
           topUp.jobId === jobId &&
-          topUp.status === "applied" &&
+          isEffectiveTopUp(topUp) &&
           topUp.paymentIntentId !== undefined &&
-          topUp.updatedAt.getTime() <= entry.at.getTime(),
+          topUp.appliedAt.getTime() <= entry.at.getTime(),
       );
       const partsTotal = partsByEntry.get(entry.id) ?? 0;
       // 原路径有任何 parts 都不算干净（parts 只会出自拆分路径，真出现
@@ -880,29 +885,37 @@ export class InMemoryJobStore
         list.push(source);
       }
     };
-    // 已 applied 且落了 PI 的 Top-up 在前：按插入顺序遍历、逐条 unshift
-    //（先倒成新→旧），再按 updatedAt 降序稳定排序——同毫秒时保留倒序后
-    // 的插入顺序，对齐 PG 的 ORDER BY updated_at DESC, seq DESC。
-    const appliedTopUps: { topUp: TopUp; paymentIntentId: string }[] = [];
+    // 已生效且落了 PI 的 Top-up 在前（口径见 isEffectiveTopUp，#3779：
+    // applied_at 不为空、状态是 applied 或 refunded）：按插入顺序遍历、
+    // 逐条 unshift（先倒成新→旧），再按 appliedAt 降序稳定排序——同毫秒
+    // 时保留倒序后的插入顺序，对齐 PG 的 ORDER BY applied_at DESC, seq
+    // DESC。不读 updatedAt：退满标成 refunded 时它被改成当前时间。
+    const appliedTopUps: {
+      topUp: TopUp;
+      paymentIntentId: string;
+      appliedAt: Date;
+    }[] = [];
     for (const topUp of this.topUps.values()) {
       if (
-        topUp.status === "applied" &&
+        isEffectiveTopUp(topUp) &&
         topUp.paymentIntentId !== undefined &&
         plausible.has(topUp.jobId)
       ) {
-        appliedTopUps.unshift({ topUp, paymentIntentId: topUp.paymentIntentId });
+        appliedTopUps.unshift({
+          topUp,
+          paymentIntentId: topUp.paymentIntentId,
+          appliedAt: topUp.appliedAt,
+        });
       }
     }
-    appliedTopUps.sort(
-      (a, b) => b.topUp.updatedAt.getTime() - a.topUp.updatedAt.getTime(),
-    );
-    for (const { topUp, paymentIntentId } of appliedTopUps) {
+    appliedTopUps.sort((a, b) => b.appliedAt.getTime() - a.appliedAt.getTime());
+    for (const { topUp, paymentIntentId, appliedAt } of appliedTopUps) {
       push(topUp.jobId, {
         kind: "top_up",
         topUpId: topUp.id,
         paymentIntentId,
         amount: topUp.amount + topUp.fee + topUp.paymentFee,
-        effectiveAt: topUp.updatedAt,
+        effectiveAt: appliedAt,
         refunded: refundedByPi.get(paymentIntentId) ?? 0,
       });
     }
@@ -1019,7 +1032,14 @@ export class InMemoryJobStore
     this.jobs.set(previousTopUp.jobId, nextJob);
     this.topUps.set(
       topUpId,
-      copyTopUp({ ...previousTopUp, status: "applied", updatedAt: appliedAt }),
+      // 生效时间两处写同一个值（#3779）：appliedAt 之后不再变，updatedAt
+      // 会在退满标 refunded 时被改掉
+      copyTopUp({
+        ...previousTopUp,
+        status: "applied",
+        updatedAt: appliedAt,
+        appliedAt,
+      }),
     );
     this.unindexPendingTopUp(previousTopUp);
     const appended: LedgerEntry[] = [];
