@@ -1120,3 +1120,26 @@ describe("迁移白名单只放行 0136 的那一句回填 UPDATE（#3779，存�
     );
   });
 });
+
+// #3796（#3733 拆 2，ACC-021）：assignments 加可空列 accepted_by（验收的
+// 操作成员的 userId）。只加列：可空、无默认值、不加约束、不回填已有行，
+// 不改任何已有列。按内容找迁移而不是按编号：落地前 rebase 后编号可能变。
+describe("assignments accepted_by 迁移：恰好一句可空的 ADD COLUMN，不加约束、不回填（#3796）", () => {
+  const files = migrationFiles().filter((name) =>
+    readFileSync(`drizzle/${name}`, "utf8").includes(
+      'ALTER TABLE "assignments" ADD COLUMN "accepted_by"',
+    ),
+  );
+
+  it("drizzle 下有且只有一个给 assignments 加 accepted_by 的迁移", () => {
+    expect(files, "drizzle/ 下应有且只有一个给 assignments 加 accepted_by 的迁移").toHaveLength(1);
+  });
+
+  it("恰好一句 ALTER TABLE assignments ADD COLUMN accepted_by text，没有别的语句", () => {
+    const sql = readFileSync(`drizzle/${files[0]}`, "utf8");
+    const statements = sql.split("--> statement-breakpoint").map((s) => s.trim());
+    expect(statements).toEqual([
+      'ALTER TABLE "assignments" ADD COLUMN "accepted_by" text;',
+    ]);
+  });
+});

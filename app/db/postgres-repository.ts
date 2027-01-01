@@ -688,6 +688,9 @@ export function assignmentFromRow(row: AssignmentRow): Assignment {
   if (row.acceptanceMethod !== null) {
     assignment.acceptanceMethod = row.acceptanceMethod;
   }
+  // 验收的操作成员（#3796）：自动验收与旧数据 NULL 不放键。rejections
+  // 里的 rejectedBy 走 rejectionsFromJson 的展开，jsonb 没有就不带。
+  if (row.acceptedBy !== null) assignment.acceptedBy = row.acceptedBy;
   if (row.reopenedAt !== null) assignment.reopenedAt = row.reopenedAt;
   // Abandonment（#629）的时刻：旧数据 NULL 不放键
   if (row.abandonedAt !== null) assignment.abandonedAt = row.abandonedAt;
@@ -3266,6 +3269,8 @@ export class PostgresRepository implements Repository {
         // 验收方式与重新放出时刻（#3318）：不带时写 NULL（整体覆盖
         // 语义，同上；acceptance 写方式，重新放出写时刻）
         acceptanceMethod: next.acceptanceMethod ?? null,
+        // 验收的操作成员（#3796）：不带时写 NULL（整体覆盖语义同上）
+        acceptedBy: next.acceptedBy ?? null,
         reopenedAt: next.reopenedAt ?? null,
         // Abandonment（#629）：不带时写 NULL（整体覆盖语义，同上）
         abandonedAt: next.abandonedAt ?? null,

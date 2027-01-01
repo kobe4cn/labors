@@ -1290,6 +1290,140 @@ describePg("迁移", () => {
     }
   });
 
+  // #3796（#3733 拆 2，ACC-021）：assignments 加可空列 accepted_by（验收
+  // 的操作成员的 userId）。只加列：可空、无默认值、不加约束、不回填。
+  it("assignments.accepted_by 是 text、可空、没有默认值（#3796）", async () => {
+    const result = await pool.query<{
+      column_name: string;
+      data_type: string;
+      is_nullable: string;
+      column_default: string | null;
+    }>(
+      `SELECT column_name, data_type, is_nullable, column_default
+       FROM information_schema.columns
+       WHERE table_schema = 'public' AND table_name = 'assignments'
+         AND column_name = 'accepted_by'`,
+    );
+    expect(result.rows).toEqual([
+      {
+        column_name: "accepted_by",
+        data_type: "text",
+        is_nullable: "YES",
+        column_default: null,
+      },
+    ]);
+    // 没有任何约束落在这列上（CHECK / UNIQUE / 外键 / NOT NULL 都算）
+    const constraints = await pool.query<{ conname: string }>(
+      `SELECT conname FROM pg_constraint
+       WHERE conrelid = 'public.assignments'::regclass
+         AND EXISTS (
+           SELECT 1
+           FROM unnest(conkey) AS key(attnum)
+           JOIN pg_attribute AS attribute
+             ON attribute.attrelid = conrelid AND attribute.attnum = key.attnum
+           WHERE attribute.attname = 'accepted_by'
+         )`,
+    );
+    expect(constraints.rows).toEqual([]);
+  });
+
+  it("迁移：assignments 新增可空列 accepted_by，在已有数据上跑过；已有行只多出 NULL、别的列不变（不回填）（#3796）", async () => {
+    // beforeAll 的 runMigrations 已经加过这一列；这里在事务里把它删掉，
+    // 还原迁移之前的形状，对造出来的存量行重放迁移原文（写法同 #3779
+    // 的用例）。PG 的 DDL 可以回滚，finally 里 ROLLBACK 恢复原状。按
+    // 内容找迁移而不是按编号：落地前 rebase 后编号可能变。
+    const files = readdirSync("drizzle").filter(
+      (name) =>
+        name.endsWith(".sql") &&
+        readFileSync(`drizzle/${name}`, "utf8").includes(
+          'ALTER TABLE "assignments" ADD COLUMN "accepted_by"',
+        ),
+    );
+    expect(files, "drizzle/ 下应有且只有一个给 assignments 加 accepted_by 的迁移").toHaveLength(1);
+    const statements = readFileSync(`drizzle/${files[0]}`, "utf8")
+      .split("--> statement-breakpoint")
+      .map((statement) => statement.trim());
+    const client = await pool.connect();
+    try {
+      await client.query("BEGIN");
+      await client.query("ALTER TABLE assignments DROP COLUMN accepted_by");
+      // 迁移之前的两行：一行刚 Grab；一行打回过一次、已手动验收（打回
+      // 记录是旧口径，没有 rejectedBy）。只给加列前就有的列赋值。
+      await client.query(`
+        INSERT INTO assignments (id, job_id, worker_id, requester_id, status, grabbed_at, variations, rejections, accepted_at, acceptance_method) VALUES
+          ('migration-accepted-by-grabbed', 'job-migration-accepted-by-1', 'worker-migration-accepted-by', 'org-migration-accepted-by', 'grabbed', '2026-01-05T08:30:00Z', '[]', '[]', NULL, NULL),
+          ('migration-accepted-by-accepted', 'job-migration-accepted-by-2', 'worker-migration-accepted-by', 'org-migration-accepted-by', 'accepted', '2026-01-05T08:30:00Z', '[]',
+           '[{"reason":{"text":"Not clean enough","lang":"en"},"photoRefs":[],"rejectedAt":"2026-01-06T11:00:00.000Z"}]'::jsonb,
+           '2026-01-06T15:00:00Z', 'manual');
+      `);
+      // 迁移前整行留底（此时表里还没有 accepted_by 列）。测试库里可能
+      // 还有别的用例留下的行，一并留底：迁移不该动任何一行。
+      const before = await client.query("SELECT * FROM assignments ORDER BY id");
+      const mine = before.rows.filter((row) =>
+        String(row.id).startsWith("migration-accepted-by-"),
+      );
+      expect(mine.map((row) => [row.id, row.status])).toEqual([
+        ["migration-accepted-by-accepted", "accepted"],
+        ["migration-accepted-by-grabbed", "grabbed"],
+      ]);
+
+      for (const statement of statements) {
+        await client.query(statement);
+      }
+
+      // 整行逐字段比对：每行只多出 accepted_by = NULL（已验收的旧数据
+      // 也不回填），别的列都不变
+      const after = await client.query("SELECT * FROM assignments ORDER BY id");
+      expect(after.rows).toEqual(
+        before.rows.map((row) => ({ ...row, accepted_by: null })),
+      );
+    } finally {
+      await client.query("ROLLBACK").catch(() => {});
+      client.release();
+    }
+  });
+
+  it("旧数据（accepted_by 为 NULL、打回记录没有 rejectedBy）经 getAssignment 读回不带这两键，其余照常读出（#3796）", async () => {
+    // 照迁移前的形状直插（不写 accepted_by；rejections 是旧口径的 jsonb）
+    await pool.query(
+      `INSERT INTO assignments (id, job_id, worker_id, requester_id, status, grabbed_at, rejections, accepted_at, acceptance_method) VALUES
+        ('old-accepted-by', 'job-old-accepted-by', 'worker-old-accepted-by', 'org-old-accepted-by', 'accepted', '2026-01-05T08:30:00Z',
+         '[{"reason":{"text":"Not clean enough","lang":"en"},"photoRefs":[],"rejectedAt":"2026-01-06T11:00:00.000Z","evidencePhotoRefs":["photo-old"],"evidenceSubmittedAt":"2026-01-06T10:00:00.000Z"}]'::jsonb,
+         '2026-01-06T15:00:00Z', 'manual')`,
+    );
+    try {
+      const read = await new PostgresRepository(pool).getAssignment(
+        "old-accepted-by",
+      );
+      expect(read).toEqual({
+        id: "old-accepted-by",
+        jobId: "job-old-accepted-by",
+        workerId: "worker-old-accepted-by",
+        requesterId: "org-old-accepted-by",
+        status: "accepted",
+        grabbedAt: new Date("2026-01-05T08:30:00.000Z"),
+        variations: [],
+        rejections: [
+          {
+            reason: { text: "Not clean enough", lang: "en" },
+            photoRefs: [],
+            rejectedAt: new Date("2026-01-06T11:00:00.000Z"),
+            evidencePhotoRefs: ["photo-old"],
+            evidenceSubmittedAt: new Date("2026-01-06T10:00:00.000Z"),
+          },
+        ],
+        acceptedAt: new Date("2026-01-06T15:00:00.000Z"),
+        acceptanceMethod: "manual",
+      });
+      // 旧数据口径：两个键都不带（不能是值为 undefined / null 的键）
+      expect(read).toBeDefined();
+      expect("acceptedBy" in read!).toBe(false);
+      expect("rejectedBy" in read!.rejections[0]!).toBe(false);
+    } finally {
+      await pool.query("DELETE FROM assignments WHERE id = 'old-accepted-by'");
+    }
+  });
+
   it("迁移 0063：还有未加密的行时守卫中止（报错文案完整、明文仍在）；补上密文和掩码后跑成功，明文列删除（#1669）", async () => {
     // beforeAll 的 runMigrations 已经删掉明文列；这里在事务里把它加回来、
     // 两列放开 NOT NULL，还原 expand 阶段（0061）之后、0063 之前的形状，

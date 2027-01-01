@@ -2859,6 +2859,170 @@ export function repositoryContract(
       expect("reopenedAt" in cleared!).toBe(false);
     });
 
+    // #3796（ACC-021）：打回 / 验收记下「是哪个成员操作的」。rejections
+    // 在 jsonb 里，rejectedBy 跟着每条打回记录各自记；acceptedBy 是
+    // assignments 的可空列。两处键可有可无（旧数据都没有），读回不能
+    // 多出键（键值为 undefined 也不行，显式用 in 断言），写入后读回一致。
+    it("打回记录不带 rejectedBy、Assignment 不带 acceptedBy 时读回无这两键；transition 写入后读回一致（#3796）", async () => {
+      const job = await repo.saveJob(newJob(22));
+      const claimed = await claimOrFail(repo, job.id, "worker-22");
+      // 刚 Grab：acceptedBy absent
+      expect("acceptedBy" in claimed).toBe(false);
+      expect(await repo.getAssignment(claimed.id)).toEqual(claimed);
+      expect("acceptedBy" in (await repo.getAssignment(claimed.id))!).toBe(
+        false,
+      );
+
+      const submittedAt = new Date("2026-01-06T10:00:00.000Z");
+      const submitted: Assignment = {
+        ...claimed,
+        status: "evidenceSubmitted",
+        evidence: {
+          photoRefs: ["photo-22"],
+          note: { text: "all done", lang: "en" },
+          submittedAt,
+        },
+      };
+      expect(
+        await repo.transitionAssignment(
+          submitted,
+          preWithoutVariations("grabbed", 0),
+        ),
+      ).toEqual(submitted);
+
+      // 第一次打回带 rejectedBy（企业单的具体成员；个人单是发单人本人）
+      const firstRejection: Rejection = {
+        reason: { text: "Not clean enough", lang: "en" },
+        photoRefs: [],
+        rejectedAt: new Date("2026-01-06T11:00:00.000Z"),
+        rejectedBy: "member-22",
+      };
+      const first = await repo.transitionAssignment(
+        { ...submitted, status: "rejected", rejections: [firstRejection] },
+        preWithoutVariations("evidenceSubmitted", 0),
+      );
+      expect(first).toEqual({
+        ...submitted,
+        status: "rejected",
+        rejections: [firstRejection],
+      });
+      expect(await repo.getAssignment(claimed.id)).toEqual(first);
+      if (first === undefined) {
+        throw new Error("transitionAssignment 意外返回 undefined");
+      }
+
+      // 重交后第二次打回不带 rejectedBy（旧数据口径）。照调用方的写法
+      // 从读回的 assignment 续写：已有的打回记录原样带过去。显式写的
+      // undefined 不算「写了」——PG 存 jsonb 时会丢掉值为 undefined 的
+      // 键，fake 读回同样不能多出这个键。
+      const resubmittedAt = new Date("2026-01-06T12:00:00.000Z");
+      const resubmitted: Assignment = {
+        ...first,
+        status: "evidenceSubmitted",
+        evidence: {
+          photoRefs: ["photo-23"],
+          note: { text: "fixed", lang: "en" },
+          submittedAt: resubmittedAt,
+        },
+      };
+      expect(
+        await repo.transitionAssignment(
+          resubmitted,
+          preWithoutVariations("rejected", 1),
+        ),
+      ).toEqual(resubmitted);
+      const secondRejection: Rejection = {
+        reason: { text: "抽屉还卡着", lang: "zh" },
+        photoRefs: [],
+        rejectedAt: new Date("2026-01-06T13:00:00.000Z"),
+        rejectedBy: undefined,
+      };
+      const rejected = await repo.transitionAssignment(
+        {
+          ...resubmitted,
+          status: "rejected",
+          rejections: [...resubmitted.rejections, secondRejection],
+        },
+        preWithoutVariations("evidenceSubmitted", 1),
+      );
+      const read = await repo.getAssignment(claimed.id);
+      expect(read).toEqual(rejected);
+      if (read === undefined || read.rejections.length !== 2) {
+        throw new Error("getAssignment 意外读不到两条打回记录");
+      }
+      // 逐条记：第一条有，第二条没有（不能是值为 undefined 的键）
+      expect(read.rejections[0]?.rejectedBy).toBe("member-22");
+      expect("rejectedBy" in read.rejections[0]!).toBe(true);
+      expect("rejectedBy" in read.rejections[1]!).toBe(false);
+      if (rejected === undefined) {
+        throw new Error("transitionAssignment 意外返回 undefined");
+      }
+
+      // 验收：acceptedBy 随状态转移写入，读回一致
+      const finalSubmitted: Assignment = {
+        ...rejected,
+        status: "evidenceSubmitted",
+        evidence: {
+          photoRefs: ["photo-24"],
+          note: { text: "fixed again", lang: "en" },
+          submittedAt: new Date("2026-01-06T14:00:00.000Z"),
+        },
+      };
+      expect(
+        await repo.transitionAssignmentWithEntries(
+          finalSubmitted,
+          preWithoutVariations("rejected", 2),
+          [],
+        ),
+      ).toEqual(finalSubmitted);
+      const acceptedAt = new Date("2026-01-06T15:00:00.000Z");
+      const accepted = await repo.transitionAssignmentWithEntries(
+        {
+          ...finalSubmitted,
+          status: "accepted",
+          acceptedAt,
+          acceptanceMethod: "manual",
+          acceptedBy: "member-23",
+        },
+        preWithoutVariations("evidenceSubmitted", 2),
+        [],
+      );
+      expect(accepted).toEqual({
+        ...finalSubmitted,
+        status: "accepted",
+        acceptedAt,
+        acceptanceMethod: "manual",
+        acceptedBy: "member-23",
+      });
+      expect(await repo.getAssignment(claimed.id)).toEqual(accepted);
+      expect((await repo.getAssignment(claimed.id))?.acceptedBy).toBe(
+        "member-23",
+      );
+      if (accepted === undefined) {
+        throw new Error("transitionAssignmentWithEntries 意外返回 undefined");
+      }
+
+      // 不带键的整体覆盖（同 acceptanceMethod 等可空列）：列清回 NULL，
+      // 键消失。显式 undefined 同样不算「写了」——PG 的写法是 ?? null，
+      // fake 读回也不能多出这个键。打回记录上的 rejectedBy 不受影响。
+      const withdrawn: Assignment = {
+        ...accepted,
+        status: "withdrawn",
+        acceptedBy: undefined,
+      };
+      expect(
+        await repo.transitionAssignmentWithEntries(
+          withdrawn,
+          preWithoutVariations("accepted", 2),
+          [],
+        ),
+      ).toEqual(withdrawn);
+      const cleared = await repo.getAssignment(claimed.id);
+      expect("acceptedBy" in cleared!).toBe(false);
+      expect("rejectedBy" in cleared!.rejections[0]!).toBe(true);
+      expect("rejectedBy" in cleared!.rejections[1]!).toBe(false);
+    });
+
     // #1997：给每天上限和两单最小间隔的核对（#1998 接进调度规则），
     // 一次查出；只含自动单，边界当刻算在内、早 1ms 的不算。
     it("listAutoGrabsSince 一次查出 autoGrabbedAt >= since 的自动成交：边界当刻在内、早 1ms 不算，手动单不在结果（#1997）", async () => {

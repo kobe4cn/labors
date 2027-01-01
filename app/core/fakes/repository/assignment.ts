@@ -97,7 +97,10 @@ function copyVariation(variation: Variation): Variation {
 function copyAssignment(assignment: Assignment): Assignment {
   // 验收提醒轮数（#1533）：省略等于 0，0 读回不放键（与 PG 形状一致）；
   // ...assignment 会把显式写的 0 原样带进来，先摘出来再按值放回。
-  const { acceptanceReminderAttempts, ...rest } = assignment;
+  // 验收的操作成员（#3796）同理：PG 的写法是 ?? null，显式 undefined
+  // 也清成 NULL、读回不放键；不摘出来的话 ...rest 会把值为 undefined
+  // 的键原样存下来，与 PG 的形状对不上。
+  const { acceptanceReminderAttempts, acceptedBy, ...rest } = assignment;
   return {
     ...rest,
     grabbedAt: new Date(assignment.grabbedAt),
@@ -153,6 +156,8 @@ function copyAssignment(assignment: Assignment): Assignment {
       ...(r.evidenceSubmittedAt === undefined
         ? {}
         : { evidenceSubmittedAt: new Date(r.evidenceSubmittedAt) }),
+      // 打回的操作成员（#3796）：旧数据没有时也不放键
+      ...(r.rejectedBy === undefined ? {} : { rejectedBy: r.rejectedBy }),
     })),
     disputedAt:
       assignment.disputedAt === undefined
@@ -170,6 +175,8 @@ function copyAssignment(assignment: Assignment): Assignment {
     ...(assignment.acceptanceMethod === undefined
       ? {}
       : { acceptanceMethod: assignment.acceptanceMethod }),
+    // 验收的操作成员（#3796）只在有值时拷贝，没有时不放键
+    ...(acceptedBy === undefined ? {} : { acceptedBy }),
     // 重新放出时刻（#3318）只在有值时拷贝（新 Date），没有时不放键
     ...(assignment.reopenedAt === undefined
       ? {}
