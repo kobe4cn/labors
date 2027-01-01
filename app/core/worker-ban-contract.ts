@@ -384,6 +384,12 @@ export function workerBanContract(
       // 不足 3 位不按手机号匹配，只按显示名
       expect((await repo.searchWorkersWithBan(BAN_AT, "02")).map((r) => r.id)).toEqual([named42.id]);
       expect((await repo.searchWorkersWithBan(BAN_AT, "3")).map((r) => r.id)).toEqual([]);
+      // 不是纯 ASCII 数字（带 +、连字符、全角数字）就不按手机号后缀匹配：
+      // 原样粘贴完整手机号也只按显示名找（两个实现共用
+      // workerSearchPhoneDigits 判定）
+      expect(await repo.searchWorkersWithBan(BAN_AT, "+64210000002")).toEqual([]);
+      expect(await repo.searchWorkersWithBan(BAN_AT, "000-002")).toEqual([]);
+      expect(await repo.searchWorkersWithBan(BAN_AT, "０００２")).toEqual([]);
       // 更长的数字串同样按后缀命中
       expect((await repo.searchWorkersWithBan(BAN_AT, "10000003")).map((r) => r.id)).toEqual([tail3.id]);
     });

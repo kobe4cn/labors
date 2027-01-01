@@ -1,15 +1,12 @@
 // parseWorkerSearch（#3805，#3736 拆 2/3）：运营 Workers 列表搜索框的
 // ?q= 来自 URL、不可信。非法值一律回落 null（= 不筛选，路由改调
 // listWorkersWithBan），不抛错——路由不会因此 500。共用恶意输入用例集
-// 的接线在 app/test/malicious-inputs.test.ts，这里测合法输入与边界，并
-// 锁定「返回的非 null 值一定过得了存储层的 assertWorkerSearchQuery」。
+// 的接线（含「返回的非 null 值一定过得了存储层的
+// assertWorkerSearchQuery」）在 app/test/malicious-inputs.test.ts，这里测
+// 合法输入与边界。
 import { describe, expect, it } from "vitest";
 
-import {
-  assertWorkerSearchQuery,
-  MAX_WORKER_SEARCH_QUERY_LENGTH,
-} from "../core/ports";
-import { allMaliciousStrings } from "../test/malicious-inputs";
+import { MAX_WORKER_SEARCH_QUERY_LENGTH } from "../core/ports";
 import { parseWorkerSearch } from "./worker-search";
 
 describe("parseWorkerSearch", () => {
@@ -72,15 +69,4 @@ describe("parseWorkerSearch", () => {
     // 长度按 JS 字符串（UTF-16 码元）算：emoji 占 2
     expect(parseWorkerSearch("🥝".repeat(limit))).toBeNull();
   });
-
-  it.each(allMaliciousStrings)(
-    "恶意输入 $label：不抛错；结果要么 null、要么是 trim 后的原串，且过得了 assertWorkerSearchQuery",
-    ({ value }) => {
-      const parsed = parseWorkerSearch(value);
-      expect(parsed === null || parsed === value.trim()).toBe(true);
-      if (parsed !== null) {
-        expect(() => assertWorkerSearchQuery(parsed)).not.toThrow();
-      }
-    },
-  );
 });

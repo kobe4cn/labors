@@ -78,6 +78,8 @@ import {
 } from "../core/rating";
 import { csvField } from "../operator/payout-file";
 import { parseUnavailableDate } from "../worker/unavailable-dates";
+import { assertWorkerSearchQuery } from "../core/ports";
+import { escapeLikePattern } from "../db/like-pattern";
 import {
   allMaliciousStrings,
   controlChars,
@@ -361,6 +363,66 @@ describe("parseWorkerSearch × 恶意输入用例集", () => {
   it("合法输入：trim 之后返回", () => {
     expect(parseWorkerSearch("  Aroha Ngata  ")).toBe("Aroha Ngata");
   });
+});
+
+describe("assertWorkerSearchQuery × 恶意输入用例集", () => {
+  // searchWorkersWithBan 的搜索词（#3805）：仓库边界上的最后一道校验，
+  // InMemory 与 PostgreSQL 两个实现查库之前都先过它——含 NUL 的串到不了
+  // PostgreSQL（会冒成 500）。路由侧先过 parseWorkerSearch，被它回落成
+  // null（不筛选）的取值根本不会走到这里。
+  it.each(controlChars)("$label：一律抛 RangeError", ({ value }) => {
+    expect(() => assertWorkerSearchQuery(value)).toThrow(RangeError);
+  });
+
+  it.each(emptyAndLong)("$label：一律抛 RangeError", ({ value }) => {
+    expect(() => assertWorkerSearchQuery(value)).toThrow(RangeError);
+  });
+
+  // 先过 typeof 关卡再做字符串运算：Symbol 隐式转字符串会抛 TypeError。
+  it.each(nonStrings)("nonStrings $label：一律抛 RangeError，不抛 TypeError", ({ value }) => {
+    expect(() => assertWorkerSearchQuery(value as string)).toThrow(RangeError);
+  });
+
+  // 搜索词只用来匹配显示名与手机号后缀（不当路径或链接用）：斜杠、
+  // 反斜杠、协议与 @、非 ASCII 近形字符都是普通的字面量搜索词。
+  it.each([...slashBackslash, ...protocolAndAt, ...nonAsciiLookalikes])(
+    "$label：作为字面量搜索词放行，不抛错",
+    ({ value }) => {
+      expect(() => assertWorkerSearchQuery(value)).not.toThrow();
+    },
+  );
+
+  // 与 parseWorkerSearch 的衔接：?q= 的任何取值要么被它回落成 null
+  // （路由改调 listWorkersWithBan，不会带着它查库），要么 trim 之后过得了
+  // 这道校验——规范化之后的搜索词不会到了存储层才抛 RangeError。
+  it.each(allMaliciousStrings)(
+    "恶意输入 $label：parseWorkerSearch 不抛错；结果要么 null、要么过得了 assertWorkerSearchQuery",
+    ({ value }) => {
+      const parsed = parseWorkerSearch(value);
+      expect(parsed === null || parsed === value.trim()).toBe(true);
+      if (parsed !== null) {
+        expect(() => assertWorkerSearchQuery(parsed)).not.toThrow();
+      }
+    },
+  );
+});
+
+describe("escapeLikePattern × 恶意输入用例集", () => {
+  // 它不是校验：没有输入会被拒。断言的是不抛错，并且只给 %、_、\ 加
+  // 转义——撤掉转义能还原成原串（转义多了或少了都会变红）。
+  const roundTrips = ({ value }: { value: string }) => {
+    const escaped = escapeLikePattern(value);
+    // 去掉转义符之后与原串相同：除三种通配符外没有字符被改动
+    expect(escaped.replace(/\\(.)/gs, "$1")).toBe(value);
+    // 每个 % / _ 前面都是转义符（含出现在开头的）
+    expect(escaped.match(/[^\\][%_]|^[%_]/g)).toBeNull();
+  };
+
+  it.each(controlChars)("$label：不抛错，撤掉转义还原成原串", roundTrips);
+  it.each(slashBackslash)("$label：不抛错，撤掉转义还原成原串", roundTrips);
+  it.each(protocolAndAt)("$label：不抛错，撤掉转义还原成原串", roundTrips);
+  it.each(nonAsciiLookalikes)("$label：不抛错，撤掉转义还原成原串", roundTrips);
+  it.each(emptyAndLong)("$label：不抛错，撤掉转义还原成原串", roundTrips);
 });
 
 describe("parseNzBankAccount × 恶意输入用例集", () => {
