@@ -2,22 +2,27 @@
 // 解析。写法照 app/operator/auto-grab-form.test.ts：数字字段灌共用恶意
 // 输入用例集（app/test/malicious-inputs.ts），断言 ok:false 且错误落在
 // 被灌的字段、原样回填；范围上限不在解析层挡（30.01 / 10.01 解析放行、
-// 由 validateFeeRateSchedule 拒为 out-of-range，见 fee-rate-form.ts 文件
-// 头），这里把两层分开锁住；日期 / 时间格式错、不存在的时刻、夏令时跳
-// 过的时刻错误落 effectiveDate；「立即生效」用调用方传入的 now。
+// 由 core 的排期校验拒为 out-of-range，见 fee-rate-form.ts 文件头），这里
+// 把两层分开锁住；日期 / 时间格式错、不存在的时刻、夏令时跳过的时刻错误
+// 落 effectiveDate；「立即生效」用调用方传入的 now。多处非法一次报全、
+// 恶意值与规则错误并存（#3810）的用例在文件末尾。
 import { describe, expect, it } from "vitest";
 
 import { validateFeeRateSchedule } from "../core/fee-rates";
 import type { FeeRateSchedule, FeeRates } from "../core/ports";
 import {
+  allMaliciousStrings,
   controlChars,
   emptyAndLong,
   fullWidthDigits,
+  invisibleAndBidi,
+  invisibleFormatting,
   type MaliciousCase,
 } from "../test/malicious-inputs";
 import {
   feeRateFormFieldOf,
   feeRateFormErrorOf,
+  feeRateFormErrors,
   feeRateFormPrefill,
   parseFeeRateForm,
   validateFeeRateForm,
@@ -154,6 +159,8 @@ describe("parseFeeRateForm × 共用恶意输入用例集（数字字段）", ()
 
     expectRejected(result);
     expect(result.errors[field]).toBe("invalidNumber");
+    // 其余字段合法：格式错也要过 core（#3810），但不能带出连带错误。
+    expect(Object.keys(result.errors)).toEqual([field]);
     // 非法输入原样回填（400 时用户改一个字符就行）。
     expect(result.values[field]).toBe(value);
   });
@@ -163,6 +170,7 @@ describe("parseFeeRateForm × 共用恶意输入用例集（数字字段）", ()
 
     expectRejected(result);
     expect(result.errors[field]).toBe("invalidNumber");
+    expect(Object.keys(result.errors)).toEqual([field]);
   });
 
   it.each(fieldCases(emptyAndLong))("空串与超长串（$label）：invalidNumber 落字段", ({ field, value }) => {
@@ -170,6 +178,7 @@ describe("parseFeeRateForm × 共用恶意输入用例集（数字字段）", ()
 
     expectRejected(result);
     expect(result.errors[field]).toBe("invalidNumber");
+    expect(Object.keys(result.errors)).toEqual([field]);
   });
 });
 
@@ -614,5 +623,164 @@ describe("core 校验字段 / 原因映射回表单", () => {
       expect(feeRateFormFieldOf[valid.field]).toBe("effectiveDate");
       expect(feeRateFormErrorOf(valid.field, valid.code)).toBe("invalidDate");
     }
+  });
+});
+
+describe("多处非法一次报全（#3810，FEE-028）", () => {
+  it("abc + 31 + 过去时刻：三个字段各报各的，abc 那格是解析层的 invalidNumber", () => {
+    const result = parseFeeRateForm(
+      formWith({
+        effectiveDate: "2026-12-24",
+        effectiveTime: "16:00",
+        serviceFeePercent: "31",
+        paymentFeePercent: "abc",
+      }),
+      NOW,
+    );
+
+    expectRejected(result);
+    // toStrictEqual：键集合恰好这三个（toEqual 会放过值为 undefined 的键）。
+    expect(result.errors).toStrictEqual({
+      effectiveDate: "inThePast",
+      serviceFeePercent: "percentOutOfRange",
+      paymentFeePercent: "invalidNumber",
+    });
+    // 非法输入原样回填。
+    expect(result.values.effectiveDate).toBe("2026-12-24");
+    expect(result.values.serviceFeePercent).toBe("31");
+    expect(result.values.paymentFeePercent).toBe("abc");
+  });
+
+  it("日期格式错 + 比例 31：日期落 invalidDate，比例照样报 percentOutOfRange", () => {
+    const result = parseFeeRateForm(
+      formWith({ effectiveDate: "26-12-2026", serviceFeePercent: "31" }),
+      NOW,
+    );
+
+    expectRejected(result);
+    expect(result.errors).toStrictEqual({
+      effectiveDate: "invalidDate",
+      serviceFeePercent: "percentOutOfRange",
+    });
+  });
+
+  it("四个数都解析不出：四格都是 invalidNumber，合法的生效时刻不带连带错误", () => {
+    const result = parseFeeRateForm(
+      formWith({
+        serviceFeePercent: "abc",
+        serviceFeeFixed: "",
+        paymentFeePercent: "３",
+        paymentFeeFixed: "-1",
+      }),
+      NOW,
+    );
+
+    expectRejected(result);
+    expect(result.errors).toStrictEqual({
+      serviceFeePercent: "invalidNumber",
+      serviceFeeFixed: "invalidNumber",
+      paymentFeePercent: "invalidNumber",
+      paymentFeeFixed: "invalidNumber",
+    });
+  });
+
+  it("解析层报错不影响 core 报其余字段的规则错（固定额超限与解析失败的字段并存）", () => {
+    const result = parseFeeRateForm(
+      formWith({ serviceFeePercent: "abc", serviceFeeFixed: "10.01" }),
+      NOW,
+    );
+
+    expectRejected(result);
+    expect(result.errors).toStrictEqual({
+      serviceFeePercent: "invalidNumber",
+      serviceFeeFixed: "fixedOutOfRange",
+    });
+  });
+
+  // 恶意值与规则错误同在一次提交里：恶意值灌进 Service Fee 比例、支付
+  // 手续费固定额同时超上限。恶意值只落自己那一格（解析层的
+  // invalidNumber），另一格的规则错误照常报出，不带连带错误。
+  it.each([
+    ...allMaliciousStrings,
+    ...fullWidthDigits,
+    ...invisibleAndBidi,
+    ...invisibleFormatting,
+  ])("恶意输入（$label）+ 固定额超上限：两处各报各的，不带连带错误", ({ value }) => {
+    const form = formWith({
+      serviceFeePercent: value,
+      paymentFeeFixed: "10.01",
+    });
+    const result = parseFeeRateForm(form, NOW);
+
+    expectRejected(result);
+    expect(result.errors).toStrictEqual({
+      serviceFeePercent: "invalidNumber",
+      paymentFeeFixed: "fixedOutOfRange",
+    });
+    // 恶意值原样回填（400 时用户改一个字符就行），不串到别的字段。比对
+    // 表单里实际存的值：单独代理字符 FormData 存不进，set 时就换成了
+    // U+FFFD（真实请求体是 UTF-8 字节，同样到不了解析层）。
+    expect(result.values.serviceFeePercent).toBe(form.get("serviceFeePercent"));
+    expect(result.values.paymentFeeFixed).toBe("10.01");
+  });
+
+  it("feeRateFormErrors：规则错误一次全报（时刻、两项比例、一项固定额），全部合法返回空对象", () => {
+    const parsed = parseFeeRateForm(
+      formWith({
+        effectiveDate: "2026-12-24",
+        effectiveTime: "16:00",
+        serviceFeePercent: "31",
+        paymentFeePercent: "30.01",
+        paymentFeeFixed: "10.01",
+      }),
+      NOW,
+    );
+    expect(parsed.ok).toBe(true);
+    if (!parsed.ok) return;
+    expect(
+      feeRateFormErrors(
+        { effectiveFrom: parsed.effectiveFrom, rates: parsed.rates, createdAt: NOW },
+        NOW,
+      ),
+    ).toStrictEqual({
+      effectiveDate: "inThePast",
+      serviceFeePercent: "percentOutOfRange",
+      paymentFeePercent: "percentOutOfRange",
+      paymentFeeFixed: "fixedOutOfRange",
+    });
+
+    const valid = parseFeeRateForm(validForm(), NOW);
+    expect(valid.ok).toBe(true);
+    if (!valid.ok) return;
+    expect(
+      feeRateFormErrors(
+        { effectiveFrom: valid.effectiveFrom, rates: valid.rates, createdAt: NOW },
+        NOW,
+      ),
+    ).toStrictEqual({});
+  });
+
+  it("feeRateFormErrors 与 validateFeeRateForm（旧签名，只报第一处）指向同一处", () => {
+    const parsed = parseFeeRateForm(
+      formWith({ serviceFeePercent: "31", paymentFeeFixed: "10.01" }),
+      NOW,
+    );
+    expect(parsed.ok).toBe(true);
+    if (!parsed.ok) return;
+    const input = { effectiveFrom: parsed.effectiveFrom, rates: parsed.rates, createdAt: NOW };
+    const first = validateFeeRateForm(input, NOW);
+    expect(first.ok).toBe(false);
+    if (first.ok) return;
+    // 旧签名报的第一处就是 feeRateFormErrors 的第一项（Service Fee 先于
+    // 支付手续费），后一项只在 feeRateFormErrors 里出现。
+    expect(Object.entries(feeRateFormErrors(input, NOW))).toStrictEqual([
+      [first.field, first.code],
+      ["paymentFeeFixed", "fixedOutOfRange"],
+    ]);
+    expect(first).toStrictEqual({
+      ok: false,
+      field: "serviceFeePercent",
+      code: "percentOutOfRange",
+    });
   });
 });

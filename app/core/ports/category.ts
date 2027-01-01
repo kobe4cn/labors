@@ -229,7 +229,8 @@ export interface CategoryRepository {
   /**
    * 追加一条全局费率排期（#2883，ADR 0033）：只追加，生成 id 并读回；
    * 没有 update / delete。排期越界（早于 now、晚于 now + 366 天）与
-   * 费率范围由调用方先过 validateFeeRateSchedule（core/fee-rates.ts）。
+   * 费率范围由调用方先过 core 的排期校验（feeRateScheduleErrors，只报
+   * 第一处的入口是 validateFeeRateSchedule；core/fee-rates.ts）。
    */
   appendFeeRateSchedule(
     input: Omit<FeeRateSchedule, "id">,
