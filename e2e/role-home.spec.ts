@@ -1,9 +1,9 @@
 // 首页按角色进入的 e2e（#1524，#1480 拆 1）：登录不带目标（redirectTo 是 /）
 // 落到角色首页，已登录访问 / 也去角色首页；未登录访问 / 还是介绍页；角色值
 // 是白名单外的脏值（users.role 是没有 CHECK 的 text 列）时 / 与 /login 都
-// 渲染异常说明与退出登录（AUTH-039，#3740），不再显示点了原地打转的
-// 「Log in」，退出后回到未登录的介绍页；顶栏语言下拉还在、没有指向
-// /account 的「Account」链接（#3824）。
+// 渲染异常说明与退出登录（AUTH-039，#3740），/account 也是这组说明、不进
+// 运营端外壳（#3873），不再显示点了原地打转的「Log in」，退出后回到未登录
+// 的介绍页；顶栏语言下拉还在、没有指向 /account 的「Account」链接（#3824）。
 //
 // 账号在 spec 里现建：发码有 60 秒限频，一场 e2e 每个号码只能登录一次，
 // 种子的 5 个号码和 +6421000009x 里 94–99 都被别的 spec 占了，这里用
@@ -84,7 +84,7 @@ async function iphone15Shot(browser: Browser, page: Page, path: string) {
   }
 }
 
-test("角色值是白名单外的脏值：/ 与 /login 显示异常说明与退出登录，退出后回到介绍页（AUTH-039）", async ({
+test("角色值是白名单外的脏值：/、/login 与 /account 显示异常说明与退出登录，退出后回到介绍页（AUTH-039，#3873）", async ({
   page,
   browser,
 }) => {
@@ -128,6 +128,23 @@ test("角色值是白名单外的脏值：/ 与 /login 显示异常说明与退�
       page.getByRole("combobox", { name: "Language" }),
     ).toHaveCount(1);
     await expect(page.getByRole("link", { name: "Account" })).toHaveCount(0);
+
+    // /account 同样只给这组说明（#3873）：之前这类账号走不到 worker /
+    // requester 分支，落进「其余全部」的默认分支渲染运营端外壳。先断言
+    // 说明标题在场，否定断言才不空过（#1101）：没有运营主导航、没有
+    // 运营导航入口、没有权限标签，也没有姓名输入框。
+    await page.goto("/account");
+    await expect(page).toHaveURL("/account");
+    await expect(
+      page.getByRole("heading", { level: 1, name: "Account issue" }),
+    ).toBeVisible();
+    await expect(signOut).toHaveCount(1);
+    await expect(
+      page.getByRole("navigation", { name: "Operator main navigation" }),
+    ).toHaveCount(0);
+    await expect(page.locator('a[href="/operator/credentials"]')).toHaveCount(0);
+    await expect(page.getByText("General", { exact: true })).toHaveCount(0);
+    await expect(page.getByRole("textbox")).toHaveCount(0);
 
     // 验收标准 3：iPhone 15 下角色脏值账号登录后的 / 截一张图。
     await page.goto("/");

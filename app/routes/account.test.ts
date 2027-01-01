@@ -13,6 +13,7 @@ import { createRoutesStub } from "react-router";
 
 import type { Route } from "./+types/account";
 import { InMemoryRepository } from "../core/fakes";
+import type { UserRole } from "../core/ports";
 import {
   controlChars,
   emptyAndLong,
@@ -20,6 +21,7 @@ import {
   invisibleFormatting,
   type MaliciousCase,
 } from "../test/malicious-inputs";
+import { t, type Lang } from "../i18n";
 import { serializeLangCookie } from "../i18n/lang.server";
 import { catchThrown } from "../test/worker-routes";
 
@@ -148,16 +150,23 @@ beforeEach(() => {
   state.repo = new InMemoryRepository();
 });
 
-describe("/account loader：三个角色都能进，姓名只发给本人", () => {
-  // 各角色外壳独有的导航 href（以 app/ui/role-navs.ts 为准）：Worker 底栏
-  // 「我的」、Requester 发布项、Operator 侧栏资质审核。外壳选错时本角色
-  // 标志缺失、别的角色标志出现，用例变红。
-  const SHELL_MARKS = {
-    worker: 'href="/worker/me"',
-    requester: 'href="/requester/jobs/new"',
-    operator: 'href="/operator/credentials"',
-  } as const;
+// 各角色外壳独有的导航 href（以 app/ui/role-navs.ts 为准）：Worker 底栏
+// 「我的」、Requester 发布项、Operator 侧栏资质审核。外壳选错时本角色
+// 标志缺失、别的角色标志出现，用例变红。角色无效的用例（#3873）也用它
+// 断言「哪个角色的外壳都没出现」。
+const SHELL_MARKS = {
+  worker: 'href="/worker/me"',
+  requester: 'href="/requester/jobs/new"',
+  operator: 'href="/operator/credentials"',
+} as const;
 
+/** 外壳顶栏权限标签（app/ui/shell-operator.tsx 里只放标签文字的那个 span）
+ * 出现的次数：按完整元素计数，不在整页文本里搜字。 */
+function permissionBadgeCount(html: string, label: string): number {
+  return html.match(new RegExp(`<span[^>]*>${label}</span>`, "g"))?.length ?? 0;
+}
+
+describe("/account loader：三个角色都能进，姓名只发给本人", () => {
   it.each([
     ["worker-1", "worker"],
     ["requester-1", "requester"],
@@ -251,6 +260,233 @@ describe("/account Operator 外壳：顶栏名字口径（#1536 3/3）", () => {
     expect(headerNameSpan(html)).toBe("operator-zzz");
     expect(html).not.toContain("Unknown user");
   });
+});
+
+// Operator 两档都走 operator 分支（#3873 把「其余全部兜底进运营外壳」改成
+// 显式白名单）：general、finance 各自进运营端外壳，权限标签与财务专属入口
+// 按档位给。下面角色无效的用例要断言「这些标志不在」，前提是这里确认过
+// 它们在 Operator 的页面上存在且唯一（#1101）。
+describe("/account Operator：general 与 finance 两档都进运营端外壳（#3873）", () => {
+  it.each([
+    ["general", "en", false],
+    ["general", "zh-CN", false],
+    ["finance", "en", true],
+    ["finance", "zh-CN", true],
+  ] as const)(
+    "%s（%s）：isFinance 对应档位，运营导航与权限标签在场且唯一",
+    async (tier, lang, isFinance) => {
+      const { loader, Page, commitLogin } = await loadRoute();
+      // 权限没设（undefined）的 Operator 按 general（最小权限，ADR 0006）。
+      await state.repo!.createUser({
+        id: "operator-1",
+        phone: PHONES["operator-1"],
+        role: "operator",
+        ...(isFinance ? { operatorPermission: "finance" as const } : {}),
+      });
+      const cookie = await commitLogin(new Request("http://x/"), "operator-1");
+      const data = await loader(
+        loaderArgs({
+          Cookie: `${cookie}; ${await serializeLangCookie(lang)}`,
+        }),
+      );
+
+      expect(data.invalidRole).toBe(false);
+      expect(data.role).toBe("operator");
+      expect(data.isFinance).toBe(isFinance);
+
+      const html = renderPage(Page, data);
+      expect(
+        html.split(`aria-label="${t(lang, "operator.shell.navLabel")}"`).length -
+          1,
+      ).toBe(1);
+      expect(html.split(SHELL_MARKS.operator).length - 1).toBe(1);
+      expect(
+        permissionBadgeCount(
+          html,
+          t(lang, `common.operator.permission.${tier}`),
+        ),
+      ).toBe(1);
+      const otherTier = isFinance ? "general" : "finance";
+      expect(
+        permissionBadgeCount(
+          html,
+          t(lang, `common.operator.permission.${otherTier}`),
+        ),
+      ).toBe(0);
+      // 财务专属入口只对 finance 显示：isFinance 接到了外壳的导航上。
+      expect(html.includes('href="/operator/payouts"')).toBe(isFinance);
+      // 姓名表单照旧。
+      expect(html).toContain('name="displayName"');
+    },
+  );
+});
+
+// 角色无效的已登录账号（#3873；AUTH-039 / #3824 处理过 / 、/login 与顶栏，
+// 这里是 /account）：users.role 是没有 CHECK 的 text 列，库里可能有白名单外
+// 的脏值。之前这类账号打开 /account 时 worker / requester 分支都不命中，落进
+// 默认分支渲染 OperatorShell（运营导航与权限标签）。现在 loader 只下发
+// invalidRole 布尔、不下发脏 role 原值，页面渲染与 / 、/login 一致的异常
+// 说明与退出登录。
+describe("/account 角色无效的已登录账号（#3873）", () => {
+  // 白名单外的脏值各代表一类：未知值、大小写不同、带空格、空串。
+  const DIRTY_ROLES = [
+    ["未知值", "supervisor"],
+    ["大小写不同", "Operator"],
+    ["带空格", "operator "],
+    ["空串", ""],
+  ] as const;
+
+  /** 造脏值账号：repo.createUser 的类型只收 UserRole，脏值绕过类型传入
+   * （InMemory 仓库原样存储、不校验白名单；写法同 app/root.test.ts 的 #3824
+   * 用例）。 */
+  async function seedDirtyRole(role: unknown): Promise<void> {
+    await state.repo!.createUser({
+      id: "dirty-role-1",
+      phone: "+64210000007",
+      role: role as UserRole,
+    });
+  }
+
+  // 页面请求与 .data 请求走同一个 loader（#339），两种都只回语言与
+  // invalidRole。
+  it.each([
+    ["页面请求", "http://x/account"],
+    [".data 请求", "http://x/account.data"],
+  ] as const)(
+    "%s：角色是未知值 supervisor 时只回 lang 与 invalidRole，没有脏 role 原值",
+    async (_kind, url) => {
+      const { loader, commitLogin } = await loadRoute();
+      await seedDirtyRole("supervisor");
+      const cookie = await commitLogin(new Request("http://x/"), "dirty-role-1");
+
+      const data = await loader(loaderArgs({ Cookie: cookie }, url));
+
+      expect(data.invalidRole).toBe(true);
+      expect(data.lang).toBe("en");
+      // 键集合精确：不带 role、userId、isFinance、displayName。
+      expect(Object.keys(data).sort()).toEqual(["invalidRole", "lang"]);
+      expect(JSON.stringify(data)).not.toContain("supervisor");
+    },
+  );
+
+  it.each(DIRTY_ROLES)(
+    "角色是%s（%j）：同样标 invalidRole，不下发 role",
+    async (_label, role) => {
+      const { loader, commitLogin } = await loadRoute();
+      await seedDirtyRole(role);
+      const cookie = await commitLogin(new Request("http://x/"), "dirty-role-1");
+
+      const data = await loader(loaderArgs({ Cookie: cookie }));
+
+      expect(data.invalidRole).toBe(true);
+      expect(data.lang).toBe("en");
+      expect(Object.keys(data).sort()).toEqual(["invalidRole", "lang"]);
+    },
+  );
+
+  it.each([{ lang: "en" as Lang }, { lang: "zh-CN" as Lang }])(
+    "$lang：只有异常说明与退出登录，没有运营端外壳、权限标签和姓名表单",
+    async ({ lang }) => {
+      const { loader, Page, commitLogin } = await loadRoute();
+      await seedDirtyRole("supervisor");
+      const cookie = await commitLogin(new Request("http://x/"), "dirty-role-1");
+      const data = await loader(
+        loaderArgs({
+          Cookie: `${cookie}; ${await serializeLangCookie(lang)}`,
+        }),
+      );
+      expect(data.invalidRole).toBe(true);
+
+      const html = renderPage(Page, data);
+
+      // 说明标题按元素断言且唯一（#1101）：与 / 、/login 给这类账号看的是
+      // 同一条。
+      const title = t(lang, "common.home.invalidRole.title");
+      expect(html.match(new RegExp(`<h1[^>]*>${title}</h1>`))?.length).toBe(1);
+      expect(html).toContain(t(lang, "common.home.invalidRole.body"));
+      // 退出登录入口：原生 form 整页 POST /logout（/logout 是 resource
+      // route），恰好一个。静态标记里 action 排在 method 前（同
+      // app/routes/home.test.tsx）。
+      expect(html.split('<form action="/logout" method="post">').length - 1).toBe(
+        1,
+      );
+      // 按钮按元素断言：zh-CN 的说明正文里也有「退出登录」四个字，整页
+      // 搜字会多数一个。
+      expect(
+        html.match(
+          new RegExp(`<button[^>]*>${t(lang, "common.ui.signOut")}</button>`, "g"),
+        )?.length,
+      ).toBe(1);
+
+      // 哪个角色的外壳都没出现：三个角色的导航标志、运营侧栏的 aria-label、
+      // 两档权限标签都不在（上面 Operator 两档的用例确认过运营端的这些
+      // 标志存在且唯一）。
+      for (const mark of Object.values(SHELL_MARKS)) {
+        expect(html).not.toContain(mark);
+      }
+      expect(html).not.toContain('href="/operator/jobs"');
+      expect(
+        html.split(`aria-label="${t(lang, "operator.shell.navLabel")}"`).length -
+          1,
+      ).toBe(0);
+      expect(
+        permissionBadgeCount(html, t(lang, "common.operator.permission.general")),
+      ).toBe(0);
+      expect(
+        permissionBadgeCount(html, t(lang, "common.operator.permission.finance")),
+      ).toBe(0);
+      // 不是账号页的姓名表单。
+      expect(html).not.toContain('name="displayName"');
+    },
+  );
+
+  // 页面自己也认白名单，不依赖 loader 已经按 invalidRole 拦过（同
+  // 「权限判断不依赖路由层查过」）：loader 侧的判断哪天被改坏，白名单外的
+  // role 带着 invalidRole: false 到达页面时，也不能回落到运营端外壳。
+  // 所以绕过 loader、直接把这样的数据交给页面渲染。
+  it.each([
+    ["未知值", "supervisor"],
+    ["大小写不同", "Operator"],
+  ] as const)(
+    "页面自己认白名单：loader 数据里的角色是%s 却没标 invalidRole 时，同样只给异常说明，不进运营端外壳",
+    async (_label, role) => {
+      const { Page } = await loadRoute();
+      const html = renderPage(Page, {
+        lang: "en",
+        invalidRole: false,
+        role: role as unknown as UserRole,
+        userId: "dirty-role-1",
+        isFinance: false,
+        displayName: "Ada Lovelace",
+      });
+
+      // 先断言说明在场且唯一，后面的否定断言才不空过（#1101）。
+      expect(
+        html.match(
+          new RegExp(`<h1[^>]*>${t("en", "common.home.invalidRole.title")}</h1>`),
+        )?.length,
+      ).toBe(1);
+      expect(html.split('<form action="/logout" method="post">').length - 1).toBe(
+        1,
+      );
+      for (const mark of Object.values(SHELL_MARKS)) {
+        expect(html).not.toContain(mark);
+      }
+      expect(
+        html.split(`aria-label="${t("en", "operator.shell.navLabel")}"`).length -
+          1,
+      ).toBe(0);
+      expect(
+        permissionBadgeCount(html, t("en", "common.operator.permission.general")),
+      ).toBe(0);
+      expect(
+        permissionBadgeCount(html, t("en", "common.operator.permission.finance")),
+      ).toBe(0);
+      // 姓名原值不进这种异常说明页。
+      expect(html).not.toContain('name="displayName"');
+      expect(html).not.toContain("Ada Lovelace");
+    },
+  );
 });
 
 describe("/account action：保存与清空", () => {

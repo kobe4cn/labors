@@ -3,6 +3,9 @@
 // 的注释），页面自己按 user.role 选外壳（写法同聊天页）；门禁全在本路由：
 // 未登录 302 到 /login。姓名只在本页 loader 下发给本人，不进 root loader、
 // 日志或错误信息；错误码只带回错误码本身，不回显提交的姓名原文。
+// 角色无效的已登录账号（users.role 是没有 CHECK 的 text 列，库里可能是白名单
+// 外的脏值，#3873）只看到异常说明与退出登录，不进任何角色外壳：loader 只
+// 下发 invalidRole，外壳只认三个有效角色，没有「其余全部」的默认分支。
 import { useEffect, useState } from "react";
 import {
   Form,
@@ -13,17 +16,20 @@ import {
 } from "react-router";
 
 import type { Route } from "./+types/account";
+import { roleHomePath } from "../auth/role-home";
 import { requireUser } from "../auth/session.server";
 import { parseDisplayName, type ParsedDisplayName } from "../core/display-name";
+import type { UserRole } from "../core/ports";
 import { getServerRepository } from "../db/repository.server";
 import { readFormData } from "../form.server";
 import { rejectCrossSitePost } from "../http.server";
-import { t } from "../i18n";
+import { t, type Lang } from "../i18n";
 import { getLang } from "../i18n/lang.server";
 import { userDisplayName } from "../operator/user-names";
 import { Button } from "../ui/button";
 import { Card, CardTitle } from "../ui/card";
 import { Field, Input } from "../ui/field";
+import { InvalidRoleNotice } from "../ui/invalid-role-notice";
 import { PageHeader } from "../ui/page-header";
 import {
   operatorNavItems,
@@ -38,13 +44,49 @@ import { WorkerShell } from "../ui/shell-worker";
  * 提交的姓名原文（ADR 0013）。显式类型收住 data() 的推导，页面按码取文案。 */
 type DisplayNameError = Extract<ParsedDisplayName, { error: unknown }>;
 
-export async function loader({ request }: Route.LoaderArgs) {
+/** 有效角色的 loader 数据：姓名表单的初值，Operator 外壳要的 role 与
+ * isFinance（顶栏显示名用 userId）。 */
+type ValidRoleData = {
+  lang: Lang;
+  invalidRole: false;
+  role: UserRole;
+  userId: string;
+  isFinance: boolean;
+  displayName: string;
+};
+
+/** 角色无效时的 loader 数据（#3873）：只有语言和 invalidRole。脏 role 原值
+ * 不进 loader 数据，姓名表单与外壳才用的字段运行时也不带（同 root loader）。
+ * 类型上把这几个字段写成「可选、且只会是 undefined」：没先按 invalidRole
+ * 收窄就读，读到的只能是 undefined，不会把这类数据当成有效角色的数据用。 */
+type InvalidRoleData = {
+  lang: Lang;
+  invalidRole: true;
+  role?: undefined;
+  userId?: undefined;
+  isFinance?: undefined;
+  displayName?: undefined;
+};
+
+/** /account 的 loader 数据（#3873）：有效角色带全字段，角色无效只带语言和
+ * invalidRole，页面按 invalidRole 分流。 */
+type AccountLoaderData = ValidRoleData | InvalidRoleData;
+
+export async function loader({
+  request,
+}: Route.LoaderArgs): Promise<AccountLoaderData> {
   // requireUser 拿到的 user 已带 displayName（列为 NULL 时读回不带这个键），
   // 不再查库。
   const user = await requireUser(request);
   const lang = await getLang(request);
+  // 只认 roleHomePath 认识的三个角色；其余（未知值、大小写不同、带空格……）
+  // 一律按角色无效处理，不把 role 原值下发（#3873）。
+  if (roleHomePath(user.role) === "/") {
+    return { lang, invalidRole: true };
+  }
   return {
     lang,
+    invalidRole: false,
     role: user.role,
     // Operator 外壳的顶栏显示名与侧栏入口要用（同聊天页）。
     userId: user.id,
@@ -89,8 +131,32 @@ export function meta({ loaderData }: Route.MetaArgs) {
 }
 
 export default function AccountPage() {
-  const { lang, role, userId, isFinance, displayName } =
-    useLoaderData<typeof loader>();
+  const data = useLoaderData<typeof loader>();
+  const { lang } = data;
+
+  // 角色无效的已登录账号（AUTH-039，#3873）：与 / 、/login 一样只给异常
+  // 说明与退出登录，不进任何角色外壳。之前这类账号走不到 worker / requester
+  // 分支，落进「其余全部」的默认分支渲染 OperatorShell（运营导航与权限
+  // 标签）。写法照 app/routes/home.tsx 的异常说明页。
+  if (data.invalidRole) {
+    return <InvalidRolePage lang={lang} />;
+  }
+  return <RoleAccountPage loaderData={data} />;
+}
+
+/** 角色无效时 /account 的整页内容（#3873）：与 / 的异常说明页同款，不带
+ * 任何角色外壳。 */
+function InvalidRolePage({ lang }: { lang: Lang }) {
+  return (
+    <main className="container mx-auto flex flex-col items-center gap-6 px-4 py-24 text-center">
+      <InvalidRoleNotice lang={lang} />
+    </main>
+  );
+}
+
+/** 有效角色的账号页：姓名表单 + 本角色的外壳。 */
+function RoleAccountPage({ loaderData }: { loaderData: ValidRoleData }) {
+  const { lang, role, userId, isFinance, displayName } = loaderData;
   const actionData = useActionData<typeof action>();
   const navigation = useNavigation();
   const submitting =
@@ -177,7 +243,10 @@ export default function AccountPage() {
 
   // 页面在三个角色布局之外，自己按角色选外壳（导航共用
   // app/ui/role-navs.ts，与布局同款）。/account 不是业务导航项，
-  // activeKey 不匹配任何入口（高亮为空）。
+  // activeKey 不匹配任何入口（高亮为空）。只认三个有效角色（显式白名单，
+  // #3873）：Operator 外壳不再给「其余全部」兜底。loader 已经按 invalidRole
+  // 把角色无效的账号拦在 AccountPage 里，这里不依赖它——三个分支都不是时
+  // 落到函数末尾的异常说明，不进任何外壳。
   if (role === "worker") {
     return (
       <WorkerShell
@@ -208,23 +277,28 @@ export default function AccountPage() {
       </RequesterShell>
     );
   }
-  return (
-    <OperatorShell
-      nav={operatorNavItems(lang, isFinance)}
-      activeKey="account"
-      operatorName={userDisplayName(lang, userId, displayName)}
-      permissionLabel={t(
-        lang,
-        isFinance
-          ? "common.operator.permission.finance"
-          : "common.operator.permission.general",
-      )}
-      collapseLabel={t(lang, "common.ui.collapseSidebar")}
-      expandLabel={t(lang, "common.ui.expandSidebar")}
-      navLabel={t(lang, "operator.shell.navLabel")}
-      badgeLabel={t(lang, "operator.shell.badge")}
-    >
-      {content}
-    </OperatorShell>
-  );
+  // Operator 两档（general / finance）都走这里，由 isFinance 区分导航与
+  // 权限标签。
+  if (role === "operator") {
+    return (
+      <OperatorShell
+        nav={operatorNavItems(lang, isFinance)}
+        activeKey="account"
+        operatorName={userDisplayName(lang, userId, displayName)}
+        permissionLabel={t(
+          lang,
+          isFinance
+            ? "common.operator.permission.finance"
+            : "common.operator.permission.general",
+        )}
+        collapseLabel={t(lang, "common.ui.collapseSidebar")}
+        expandLabel={t(lang, "common.ui.expandSidebar")}
+        navLabel={t(lang, "operator.shell.navLabel")}
+        badgeLabel={t(lang, "operator.shell.badge")}
+      >
+        {content}
+      </OperatorShell>
+    );
+  }
+  return <InvalidRolePage lang={lang} />;
 }
