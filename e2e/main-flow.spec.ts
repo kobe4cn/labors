@@ -14355,6 +14355,25 @@ test.describe.serial("主链路", () => {
       expect((await repo.getCategory("carpet-cleaning"))?.feeFollowsGlobal).toBe(
         true,
       );
+      // #3809（FEE-016）：超上限的报错写明上限，经 aria-describedby 关联。
+      await expect(feePercent).toHaveAccessibleDescription(
+        /The percentage can be at most 30%\./,
+      );
+      // 比例改回合法、固定额填 11：固定额下报写明 NZ$10 的上限，比例不再标
+      // 无效，仍不写库。
+      await feePercent.fill("5");
+      await feeFixed.fill("11");
+      await finance.getByRole("button", { name: "Save changes" }).click();
+      await expect(feeFixed).toHaveAttribute("aria-invalid", "true");
+      await expect(feeFixed).toHaveAccessibleDescription(
+        /The fixed amount can be at most NZ\$10\./,
+      );
+      await expect(feePercent).not.toHaveAttribute("aria-invalid", "true");
+      await expect(finance).toHaveURL(new RegExp(`${editUrl}$`));
+      expect((await repo.getCategory("carpet-cleaning"))?.feeFollowsGlobal).toBe(
+        true,
+      );
+      await feeFixed.fill("0");
 
       // 3. 改填 6 / 0 保存：读回单独设置 600/0，重进页面选中「自定义」、
       //    比例 6、固定额 0.00。
@@ -24540,6 +24559,32 @@ test.describe.serial("主链路", () => {
     ).toBeVisible();
     await page.reload();
     await expect(suburb).toHaveValue("Ōtāhuhu");
+    await expect(radius).toHaveValue("15");
+
+    // #3809（LAY-012）：半径填格式不对的值（abc、1.5）也报写明 1–200 的
+    // 文案（经 aria-describedby 关联），不写库；en 填 abc、zh-CN 填 1.5，
+    // 断言完切回英文。
+    await expect(suburb).toHaveAttribute("role", "combobox");
+    await radius.fill("abc");
+    await profileSave.click();
+    await expect(radius).toHaveAttribute("aria-invalid", "true");
+    await expect(radius).toHaveAccessibleDescription(
+      /The radius must be a whole number from 1 to 200\./,
+    );
+    await switchLang(page, "zh-CN", "/worker/me");
+    const radiusZh = page.getByLabel("接单半径（km）");
+    await expect(radiusZh).toHaveValue("15");
+    await expect(page.getByLabel("常驻城区")).toHaveAttribute("role", "combobox");
+    await radiusZh.fill("1.5");
+    await page
+      .getByRole("form", { name: "接单范围", exact: true })
+      .getByRole("button", { name: "保存", exact: true })
+      .click();
+    await expect(radiusZh).toHaveAttribute("aria-invalid", "true");
+    await expect(radiusZh).toHaveAccessibleDescription(
+      /半径必须是 1 到 200 的整数。/,
+    );
+    await switchLang(page, "en", "/worker/me");
     await expect(radius).toHaveValue("15");
   });
 
