@@ -62,6 +62,25 @@ export type GatewayRefundVoidCounts = {
 };
 
 /**
+ * 已作废退款号被网关重放时的限频和退避状态（#3690，refund.failed 派发
+ * 规则用）：一条分录一行。它不是事实来源——事实在 gateway_refund_voids
+ * 和网关事件上；这张表丢了最多多告警一次、多调一次网关，不影响账。
+ * 只放 id、时间和次数，不放金额或个人数据。
+ */
+export type GatewayRefundReplayHold = {
+  /** 这条退款分录的 id（主键）。 */
+  ledgerEntryId: string;
+  /** 本轮命中的作废退款号。网关回的是另一个作废号就算新一轮，状态重置。 */
+  refundId: string;
+  /** 这轮上一次告警的时刻（告警限频按它算）。 */
+  alertedAt: Date;
+  /** 下一次允许为这条分录调网关的时刻（退避按它算）。 */
+  nextAttemptAt: Date;
+  /** 这轮已经重试的次数。 */
+  attempts: number;
+};
+
+/**
  * 退款分录超出 PaymentIntent 可退余额、没退出去的差额
  * （gateway_refund_shortfalls，#1036）：终止状态，等人工处理，不重试。
  * 没有网关 reference——这部分根本没调网关。
@@ -579,6 +598,24 @@ export interface LedgerRepository {
   listGatewayRefundVoidedReferences(
     ledgerEntryIds: readonly string[],
   ): Promise<Map<string, Set<string>>>;
+  /**
+   * 按分录 id 批量读已作废退款号重放的限频和退避状态（#3690，
+   * gateway_refund_replay_holds）：一条查询返回「分录 id → 该分录的
+   * 状态」。每轮派发对全部待派发分录只批量读一次（#1101）。传空列表
+   *（或整理后没有合法 id）不查库、返回空 Map；没存过状态的分录与不存在
+   * 的分录 id 都不在返回里。返回的对象可以随意改，不影响存储。顺序不
+   * 作约定。
+   */
+  listGatewayRefundReplayHolds(
+    ledgerEntryIds: readonly string[],
+  ): Promise<Map<string, GatewayRefundReplayHold>>;
+  /**
+   * 存一条分录的限频和退避状态（#3690）：按 ledger_entry_id upsert，
+   * 已有行整行覆盖（四个字段全部换成传入的值），没有就插入，一条分录
+   * 只会有一行。分录必须真实存在（外键指向 ledger_entries），否则由
+   * 数据库拒绝。
+   */
+  saveGatewayRefundReplayHold(hold: GatewayRefundReplayHold): Promise<void>;
   /**
    * 按分录 id 批量统计 gateway_refund_voids 的作废次数（REF-039）：派发
    * 规则重派已作废的退款时，幂等键按它加 `:v<n>` 后缀。口径：数

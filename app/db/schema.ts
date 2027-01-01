@@ -1443,6 +1443,34 @@ export const gatewayRefundVoids = pgTable("gateway_refund_voids", {
 ]);
 
 /**
+ * 已作废退款号被网关重放时的限频和退避状态（#3690，#3690
+ * sandcastle:decided 第 2 条选 C：独立新表）：refund.failed 派发规则发现
+ * 网关回的还是这条分录已作废的退款号时，按分录记下本轮命中的作废号、
+ * 上次告警时间、下次允许调网关的时间和已重试次数。状态只能放库里：
+ * 规则跑在多实例 Web / 独立调度进程，进程内存不算数。它不是事实来源
+ *（事实在 gateway_refund_voids 与网关事件上），丢了最多多告警一次、
+ * 多调一次网关，不影响账——所以这张表允许 UPDATE，不进账本、不加只追加
+ * 触发器。只放 id、时间和次数，不放金额或个人数据。
+ */
+export const gatewayRefundReplayHolds = pgTable(
+  "gateway_refund_replay_holds",
+  {
+    /** 主键就是 ledger_entry_id：一条退款分录最多一条状态（写法同 gateway_refund_shortfalls）。 */
+    ledgerEntryId: text("ledger_entry_id")
+      .primaryKey()
+      .references(() => ledgerEntries.id),
+    /** 本轮命中的作废退款号；网关回的是另一个作废号就算新一轮，整行重置。 */
+    refundId: text("refund_id").notNull(),
+    /** 这轮上一次告警的时刻，告警限频按它算。 */
+    alertedAt: at("alerted_at"),
+    /** 下一次允许为这条分录调网关的时刻，退避按它算。 */
+    nextAttemptAt: at("next_attempt_at"),
+    /** 这轮已经重试的次数。 */
+    attempts: integer("attempts").notNull(),
+  },
+);
+
+/**
  * 退款差额（#1036）：退款分录超出 PaymentIntent 可退余额、没退出去的
  * 部分。终止状态，等人工处理，不重试——退款派发规则靠幂等键
  * ledger_entry_id（主键，外键指向 ledger_entries，写法同 gateway_refunds）

@@ -54,6 +54,7 @@ import type {
   GatewayRefundEventRecord,
   GatewayRefundPartRecord,
   GatewayRefundRecord,
+  GatewayRefundReplayHold,
   GatewayRefundShortfallRecord,
   GatewayRefundStatus,
   GatewayRefundVoidCounts,
@@ -4956,6 +4957,57 @@ export class PostgresRepository implements Repository {
       }
     }
     return result;
+  }
+
+  async listGatewayRefundReplayHolds(
+    ledgerEntryIds: readonly string[],
+  ): Promise<Map<string, GatewayRefundReplayHold>> {
+    // 非法 id 的整理见 plausibleIds（同 listGatewayRefundVoidedReferences）
+    const plausible = plausibleIds(ledgerEntryIds);
+    const result = new Map<string, GatewayRefundReplayHold>();
+    if (plausible.length === 0) {
+      return result;
+    }
+    // 一条 SQL（#1101）：主键就是 ledger_entry_id，一条分录至多一行
+    const rows = await this.db
+      .select({
+        ledgerEntryId: schema.gatewayRefundReplayHolds.ledgerEntryId,
+        refundId: schema.gatewayRefundReplayHolds.refundId,
+        alertedAt: schema.gatewayRefundReplayHolds.alertedAt,
+        nextAttemptAt: schema.gatewayRefundReplayHolds.nextAttemptAt,
+        attempts: schema.gatewayRefundReplayHolds.attempts,
+      })
+      .from(schema.gatewayRefundReplayHolds)
+      .where(inArray(schema.gatewayRefundReplayHolds.ledgerEntryId, plausible));
+    for (const row of rows) {
+      result.set(row.ledgerEntryId, row);
+    }
+    return result;
+  }
+
+  async saveGatewayRefundReplayHold(
+    hold: GatewayRefundReplayHold,
+  ): Promise<void> {
+    // 按主键 upsert：已有行整行覆盖。分录不存在时外键拒绝（不先查一次
+    // 再写，省一条查询）
+    await this.db
+      .insert(schema.gatewayRefundReplayHolds)
+      .values({
+        ledgerEntryId: hold.ledgerEntryId,
+        refundId: hold.refundId,
+        alertedAt: hold.alertedAt,
+        nextAttemptAt: hold.nextAttemptAt,
+        attempts: hold.attempts,
+      })
+      .onConflictDoUpdate({
+        target: schema.gatewayRefundReplayHolds.ledgerEntryId,
+        set: {
+          refundId: hold.refundId,
+          alertedAt: hold.alertedAt,
+          nextAttemptAt: hold.nextAttemptAt,
+          attempts: hold.attempts,
+        },
+      });
   }
 
   async countGatewayRefundVoids(

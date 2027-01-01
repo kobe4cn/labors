@@ -65,6 +65,7 @@ import type {
   ExternalRefundRegistration,
   GatewayRefundEventInput,
   GatewayRefundEventRecord,
+  GatewayRefundReplayHold,
   GatewayRefundVoidInput,
   GuaranteeOfflineTransfer,
 } from "./ports";
@@ -13395,6 +13396,189 @@ export function repositoryContract(
             entry.id,
           ]),
         ).toEqual(new Map([[entry.id, new Set(["re_vref_dirty"])]]));
+      });
+
+      // #3690 拆 2（#3765）：已作废退款号被网关重放时的限频和退避状态。
+      // 每条分录一行（ledger_entry_id 主键），refund.failed 派发规则
+      //（#3766 接上）用它决定这条分录何时再告警、何时再调网关。它不是
+      // 事实来源（事实在 gateway_refund_voids），丢了最多多告警一次。
+      describe("已作废退款号重放的限频和退避状态（saveGatewayRefundReplayHold / listGatewayRefundReplayHolds）", () => {
+        const ALERTED_AT = new Date("2026-06-03T10:00:00.000Z");
+        const NEXT_ATTEMPT_AT = new Date("2026-06-03T10:10:00.000Z");
+
+        /** 退款形状的分录（不经业务命令直接种）。 */
+        function refundEntry(jobId: string) {
+          return repo.appendLedgerEntry({
+            at: PUBLISHED_AT,
+            from: `SECURED:${jobId}`,
+            to: "REQUESTER:requester-1",
+            amount: 12_345,
+            jobId,
+            memo: "Refund Secured Amount",
+          } satisfies NewLedgerEntry);
+        }
+
+        /** 每次调用都给新的 Date：用例里会改手里的对象，不能共用常量。 */
+        function holdOf(ledgerEntryId: string): GatewayRefundReplayHold {
+          return {
+            ledgerEntryId,
+            refundId: "re_replay",
+            alertedAt: new Date(ALERTED_AT),
+            nextAttemptAt: new Date(NEXT_ATTEMPT_AT),
+            attempts: 1,
+          };
+        }
+
+        it("写入后按分录 id 原样读回全部字段；两条分录各是各的，不混在一起", async () => {
+          const entryA = await refundEntry("job-replay-hold-a");
+          const entryB = await refundEntry("job-replay-hold-b");
+          // 毫秒不为 0：锁住时间列的精度（PG 是微秒列，读回不能截掉毫秒）
+          const holdB: GatewayRefundReplayHold = {
+            ledgerEntryId: entryB.id,
+            refundId: "re_replay_b",
+            alertedAt: new Date("2026-06-04T01:02:03.456Z"),
+            nextAttemptAt: new Date("2026-06-04T02:03:04.567Z"),
+            attempts: 7,
+          };
+          await repo.saveGatewayRefundReplayHold(holdOf(entryA.id));
+          await repo.saveGatewayRefundReplayHold(holdB);
+
+          const holds = await repo.listGatewayRefundReplayHolds([
+            entryA.id,
+            entryB.id,
+          ]);
+          expect(holds).toEqual(
+            new Map([
+              [entryA.id, holdOf(entryA.id)],
+              [entryB.id, holdB],
+            ]),
+          );
+          expect([...holds.keys()]).toHaveLength(2);
+          // Date 读回还是 Date（不是串），值逐字段相等
+          const readB = holds.get(entryB.id);
+          expect(readB?.alertedAt).toBeInstanceOf(Date);
+          expect(readB?.nextAttemptAt).toBeInstanceOf(Date);
+          // 单独读一条也只拿到自己那条
+          expect(await repo.listGatewayRefundReplayHolds([entryB.id])).toEqual(
+            new Map([[entryB.id, holdB]]),
+          );
+        });
+
+        it("同一分录再写一次整行覆盖：读回的是第二次的全部字段，别的分录的行不受影响", async () => {
+          const entry = await refundEntry("job-replay-hold-again");
+          const other = await refundEntry("job-replay-hold-bystander");
+          await repo.saveGatewayRefundReplayHold(holdOf(other.id));
+          await repo.saveGatewayRefundReplayHold({
+            ledgerEntryId: entry.id,
+            refundId: "re_replay_round_1",
+            alertedAt: new Date("2026-06-01T00:00:00.000Z"),
+            nextAttemptAt: new Date("2026-06-01T00:10:00.000Z"),
+            attempts: 1,
+          });
+          const second: GatewayRefundReplayHold = {
+            ledgerEntryId: entry.id,
+            // 网关回的是另一个作废号：算新一轮，四个字段全变
+            refundId: "re_replay_round_2",
+            alertedAt: new Date("2026-06-05T12:00:00.000Z"),
+            nextAttemptAt: new Date("2026-06-05T12:20:00.000Z"),
+            attempts: 2,
+          };
+          await repo.saveGatewayRefundReplayHold(second);
+
+          expect(
+            await repo.listGatewayRefundReplayHolds([entry.id, other.id]),
+          ).toEqual(
+            new Map([
+              [entry.id, second],
+              [other.id, holdOf(other.id)],
+            ]),
+          );
+          // 这条分录在结果里只有一个键，没有第二次写入留下的残影
+          const mine = await repo.listGatewayRefundReplayHolds([entry.id]);
+          expect(mine.size).toBe(1);
+          expect(mine.get(entry.id)).toEqual(second);
+        });
+
+        it("没有记录的 id 不出现在结果里：没写过状态的分录、不存在的分录 id", async () => {
+          const held = await refundEntry("job-replay-hold-held");
+          const untouched = await refundEntry("job-replay-hold-untouched");
+          await repo.saveGatewayRefundReplayHold(holdOf(held.id));
+
+          expect(await repo.listGatewayRefundReplayHolds([untouched.id])).toEqual(
+            new Map(),
+          );
+          expect(
+            await repo.listGatewayRefundReplayHolds([
+              "job-replay-hold-no-such-entry",
+            ]),
+          ).toEqual(new Map());
+          // 混在一起查：只有有记录的那条
+          expect(
+            await repo.listGatewayRefundReplayHolds([
+              held.id,
+              untouched.id,
+              "job-replay-hold-no-such-entry",
+            ]),
+          ).toEqual(new Map([[held.id, holdOf(held.id)]]));
+        });
+
+        it("空列表返回空 Map，库里有记录也不返回", async () => {
+          const entry = await refundEntry("job-replay-hold-empty");
+          await repo.saveGatewayRefundReplayHold(holdOf(entry.id));
+
+          expect(await repo.listGatewayRefundReplayHolds([])).toEqual(
+            new Map(),
+          );
+        });
+
+        it("列表里的非法形状 id（控制字符、斜杠、非 ASCII 近形字符、空串、超长串）按查无处理，不抛错、不影响合法 id 的结果", async () => {
+          const entry = await refundEntry("job-replay-hold-dirty");
+          await repo.saveGatewayRefundReplayHold(holdOf(entry.id));
+
+          expect(
+            await repo.listGatewayRefundReplayHolds([
+              "entry\u00001",
+              "entry/1",
+              "entry\\1",
+              "entry／1",
+              "",
+              "x".repeat(129),
+              entry.id,
+            ]),
+          ).toEqual(new Map([[entry.id, holdOf(entry.id)]]));
+          // 整理后全是非法形状：与空列表同口径，返回空 Map
+          expect(
+            await repo.listGatewayRefundReplayHolds([
+              "entry\u00001",
+              "entry/1",
+              "entry／1",
+            ]),
+          ).toEqual(new Map());
+        });
+
+        it("读回的与传入的对象改了都不影响存储：写时拷贝、读时也拷贝", async () => {
+          const entry = await refundEntry("job-replay-hold-copy");
+          const input = holdOf(entry.id);
+          await repo.saveGatewayRefundReplayHold(input);
+          // 写完之后调用方改手里的对象（含 Date）
+          input.refundId = "re_mutated";
+          input.attempts = 99;
+          input.alertedAt.setUTCFullYear(1999);
+
+          const first = await repo.listGatewayRefundReplayHolds([entry.id]);
+          expect(first).toEqual(new Map([[entry.id, holdOf(entry.id)]]));
+          // 读侧改返回的对象也改不到存储
+          const read = first.get(entry.id);
+          if (read === undefined) {
+            throw new Error(`listGatewayRefundReplayHolds(${entry.id}) 意外返回空`);
+          }
+          read.refundId = "re_mutated";
+          read.attempts = 99;
+          read.alertedAt.setUTCFullYear(1999);
+          expect(
+            await repo.listGatewayRefundReplayHolds([entry.id]),
+          ).toEqual(new Map([[entry.id, holdOf(entry.id)]]));
+        });
       });
 
       // REF-039（#3697）：作废次数按路径 / 来源分开数，重派时幂等键带

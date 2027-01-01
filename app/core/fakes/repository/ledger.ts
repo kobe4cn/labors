@@ -16,6 +16,7 @@ import type {
   GatewayRefundEventRecord,
   GatewayRefundPartRecord,
   GatewayRefundRecord,
+  GatewayRefundReplayHold,
   GatewayRefundShortfallRecord,
   GatewayRefundStatus,
   GatewayRefundVoidCounts,
@@ -26,6 +27,22 @@ import type {
 } from "../../ports";
 import type { Cents } from "../../money";
 import type { NewRecoveryAction, RecoveryAction } from "../../recovery-actions";
+
+/**
+ * 拷贝一条限频和退避状态：两个时间各自新建 Date，其余字段原样。存与读
+ * 都过它，调用方改手里的对象（含 Date）改不到存着的状态。
+ */
+function copyGatewayRefundReplayHold(
+  hold: GatewayRefundReplayHold,
+): GatewayRefundReplayHold {
+  return {
+    ledgerEntryId: hold.ledgerEntryId,
+    refundId: hold.refundId,
+    alertedAt: new Date(hold.alertedAt.getTime()),
+    nextAttemptAt: new Date(hold.nextAttemptAt.getTime()),
+    attempts: hold.attempts,
+  };
+}
 
 /**
  * 账本层（InMemoryRepository 继承链的最底层，#466）。listPendingRefundEntries
@@ -586,6 +603,40 @@ export class InMemoryLedgerStore
       result.set(row.ledgerEntryId, counts);
     }
     return result;
+  }
+
+  /**
+   * 已作废退款号重放的限频和退避状态（gateway_refund_replay_holds 的内存
+   * 版，#3690），key 是分录 id。只存拷贝，见 copyGatewayRefundReplayHold。
+   */
+  private readonly gatewayRefundReplayHolds = new Map<
+    string,
+    GatewayRefundReplayHold
+  >();
+
+  async listGatewayRefundReplayHolds(
+    ledgerEntryIds: readonly string[],
+  ): Promise<Map<string, GatewayRefundReplayHold>> {
+    // 与 PG 同语义：非法形状的 id 按查无处理，整理后为空就是空结果
+    const ids = new Set(ledgerEntryIds.filter(isPlausibleId));
+    const result = new Map<string, GatewayRefundReplayHold>();
+    for (const id of ids) {
+      const hold = this.gatewayRefundReplayHolds.get(id);
+      if (hold !== undefined) {
+        result.set(id, copyGatewayRefundReplayHold(hold));
+      }
+    }
+    return result;
+  }
+
+  async saveGatewayRefundReplayHold(
+    hold: GatewayRefundReplayHold,
+  ): Promise<void> {
+    // 一条分录一行：再写整行覆盖（同 PG 的 ON CONFLICT DO UPDATE）
+    this.gatewayRefundReplayHolds.set(
+      hold.ledgerEntryId,
+      copyGatewayRefundReplayHold(hold),
+    );
   }
 
   /** 退款事件（gateway_refund_events 的内存版，#1996），key 是退款号。 */
