@@ -9,6 +9,7 @@ import OperatorCategoryEditPage, {
   feeChangeValueText,
 } from "./operator.categories.$categoryId";
 import { MAX_NO_SHOW_GRACE_MINUTES } from "../core/no-show";
+import { MAX_FEE_RATE_BPS, MAX_FEE_RATE_FIXED_CENTS } from "../core/fee-rates";
 import { t } from "../i18n";
 import type { Lang } from "../i18n";
 
@@ -93,6 +94,37 @@ function renderEditPage(
   );
 }
 
+// 按元素断言的三个取值函数（No-show 宽限 #2666、费率超出上限 #3809 共用）：
+// 取出 name 指定的唯一 <input>，再用它的 id 找 <label for> 和
+// aria-describedby 指向的 help / error 段落，不在整段 HTML 里搜字。
+function inputByName(html: string, name: string): string {
+  const inputs = html.match(new RegExp(`<input[^>]*name="${name}"[^>]*>`, "g")) ?? [];
+  expect(inputs).toHaveLength(1);
+  return inputs[0]!;
+}
+
+function labelFor(html: string, input: string): string {
+  const id = /id="([^"]+)"/.exec(input)?.[1];
+  expect(id).toBeDefined();
+  const labels = [...html.matchAll(/<label[^>]*for="([^"]+)"[^>]*>(.*?)<\/label>/g)]
+    .filter((match) => match[1] === id)
+    .map((match) => match[2]);
+  expect(labels).toHaveLength(1);
+  return labels[0]!;
+}
+
+/** aria-describedby 指向的段落（Field 的 help 段 id 以 -help 结尾、error 段以 -error 结尾）。 */
+function describedParagraph(html: string, input: string, suffix: "-help" | "-error"): string {
+  const describedBy = (/aria-describedby="([^"]+)"/.exec(input)?.[1] ?? "").split(" ");
+  const id = describedBy.find((candidate) => candidate.endsWith(suffix));
+  expect(id).toBeDefined();
+  const paragraphs = [...html.matchAll(/<p[^>]*id="([^"]+)"[^>]*>(.*?)<\/p>/g)]
+    .filter((match) => match[1] === id)
+    .map((match) => match[2]);
+  expect(paragraphs).toHaveLength(1);
+  return paragraphs[0]!;
+}
+
 describe("/operator/categories/:categoryId 渲染：actionData 防御（#226）", () => {
   // action 曾 return 裸 403 Response，空 body 被解析成 "" 交给组件。
   // 当前 `?.` 写法对 "" 不崩，这里是回归保护：组件改成 actionData?.values[...]
@@ -119,38 +151,9 @@ describe("/operator/categories/:categoryId 渲染：actionData 防御（#226）"
   });
 });
 
-// No-show 宽限分钟数（#2545、#2666）：按元素断言——取出 name="noShowGraceMinutes"
-// 的唯一 <input>，再用它的 id 找 <label for> 和 aria-describedby 指向的
-// help / error 段落，不在整段 HTML 里搜字。
+// No-show 宽限分钟数（#2545、#2666）：字段取值用文件顶层的 inputByName /
+// labelFor / describedParagraph。
 describe("/operator/categories/:categoryId 渲染：No-show 宽限分钟数（#2545、#2666）", () => {
-  function inputByName(html: string, name: string): string {
-    const inputs = html.match(new RegExp(`<input[^>]*name="${name}"[^>]*>`, "g")) ?? [];
-    expect(inputs).toHaveLength(1);
-    return inputs[0]!;
-  }
-
-  function labelFor(html: string, input: string): string {
-    const id = /id="([^"]+)"/.exec(input)?.[1];
-    expect(id).toBeDefined();
-    const labels = [...html.matchAll(/<label[^>]*for="([^"]+)"[^>]*>(.*?)<\/label>/g)]
-      .filter((match) => match[1] === id)
-      .map((match) => match[2]);
-    expect(labels).toHaveLength(1);
-    return labels[0]!;
-  }
-
-  /** aria-describedby 指向的段落（Field 的 help 段 id 以 -help 结尾、error 段以 -error 结尾）。 */
-  function describedParagraph(html: string, input: string, suffix: "-help" | "-error"): string {
-    const describedBy = (/aria-describedby="([^"]+)"/.exec(input)?.[1] ?? "").split(" ");
-    const id = describedBy.find((candidate) => candidate.endsWith(suffix));
-    expect(id).toBeDefined();
-    const paragraphs = [...html.matchAll(/<p[^>]*id="([^"]+)"[^>]*>(.*?)<\/p>/g)]
-      .filter((match) => match[1] === id)
-      .map((match) => match[2]);
-    expect(paragraphs).toHaveLength(1);
-    return paragraphs[0]!;
-  }
-
   it("首次进入：输入框回填 30、数字键盘，标签按语言取（en）", () => {
     const html = renderEditPage();
     const input = inputByName(html, "noShowGraceMinutes");
@@ -642,6 +645,79 @@ describe("/operator/categories/:categoryId 渲染：支付手续费区块（#304
 
     expect(inputsByName(html, "paymentFeePercent")).toHaveLength(0);
     expect(inputsByName(html, "paymentFeeFixed")).toHaveLength(0);
+  });
+});
+
+// 费率字段超出上限（#3809，FEE-016）：服务费与支付手续费的比例 / 固定额
+// 超上限时报错写明上限，复用费率页的两条文案（不新增字典键）；格式错误
+// （invalid）与上限无关，仍是通用文案。按元素断言：输入框经
+// aria-describedby 关联的 error 段落。
+describe("/operator/categories/:categoryId 渲染：费率超出上限报错写明上限（#3809）", () => {
+  // 两个费率区块都切到自定义，四个输入框才出现：模式读 loader 的 values.feeMode
+  // 与 paymentFeeMode（组件初始状态，不随 400 回填变），所以要放在 loader 覆写
+  // 里。上限数字取自常量：上限改了、复用的文案没跟着改，这里变红。
+  const FINANCE_CUSTOM = {
+    isFinance: true,
+    feeFollowsGlobal: false,
+    paymentFeeMode: "custom" as const,
+    values: { ...LOADER_DATA.values, feeMode: "custom" },
+  };
+  const PERCENT_LIMIT = `${MAX_FEE_RATE_BPS / 100}%`;
+  const FIXED_LIMIT = `NZ$${MAX_FEE_RATE_FIXED_CENTS / 100}`;
+  const CASES = [
+    { field: "feePercent", raw: "31", limit: PERCENT_LIMIT, key: "percentOutOfRange" },
+    { field: "feeFixed", raw: "11", limit: FIXED_LIMIT, key: "fixedOutOfRange" },
+    { field: "paymentFeePercent", raw: "31", limit: PERCENT_LIMIT, key: "percentOutOfRange" },
+    { field: "paymentFeeFixed", raw: "11", limit: FIXED_LIMIT, key: "fixedOutOfRange" },
+  ] as const;
+
+  /** 400 回显：只把出错字段的提交值带回（其余沿用 loader 的当前值）。 */
+  function renderFeeError(
+    lang: Lang,
+    field: (typeof CASES)[number]["field"],
+    code: "invalid" | "outOfRange",
+    raw: string,
+  ): string {
+    return renderEditPage(
+      {
+        errors: { [field]: code },
+        values: { ...FINANCE_CUSTOM.values, [field]: raw },
+      },
+      lang,
+      FINANCE_CUSTOM,
+    );
+  }
+
+  // 验收标准 1：比例 / 固定额 outOfRange 时，对应输入框经 aria-describedby
+  // 关联的报错是写明上限的文案，en 与 zh-CN 各断言一次（支付手续费两个
+  // 同上限的字段一并覆盖）。
+  it.each(
+    (["en", "zh-CN"] as const).flatMap((lang) =>
+      CASES.map((entry) => ({ lang, ...entry })),
+    ),
+  )(
+    "$lang：$field 超出上限（outOfRange）——报错写明上限 $limit",
+    ({ lang, field, raw, limit, key }) => {
+      const html = renderFeeError(lang, field, "outOfRange", raw);
+      const input = inputByName(html, field);
+
+      expect(input).toContain('aria-invalid="true"');
+      expect(input).toContain(`value="${raw}"`);
+      const error = describedParagraph(html, input, "-error");
+      expect(error).toBe(t(lang, `operator.feeRates.error.${key}`));
+      expect(error).toContain(limit);
+    },
+  );
+
+  // 只处理 outOfRange：格式错误的报错不改，仍是通用文案。
+  it.each(CASES)("$field 格式错误（invalid）——仍是通用文案，不提上限", ({ field, limit }) => {
+    const html = renderFeeError("en", field, "invalid", "abc");
+    const input = inputByName(html, field);
+
+    expect(input).toContain('aria-invalid="true"');
+    const error = describedParagraph(html, input, "-error");
+    expect(error).toBe(t("en", "operator.categoryEdit.error.invalid"));
+    expect(error).not.toContain(limit);
   });
 });
 

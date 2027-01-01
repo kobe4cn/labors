@@ -49,6 +49,7 @@ import {
   type CategoryField,
   type CategoryPaymentFeeField,
 } from "../operator/category-form";
+import { feeRateOutOfRangeText } from "../operator/category-fee-error";
 import { loadUserNames } from "../operator/user-names";
 import { labelOrShortId } from "../operator/short-id";
 import { Button } from "../ui/button";
@@ -515,6 +516,12 @@ export default function OperatorCategoryEditPage() {
       (code === "invalid" || code === "outOfRange")
     ) {
       return t(lang, "operator.categoryEdit.error.noShowGraceMinutes");
+    }
+    // 费率字段超出上限（#3809）：报错写明上限，复用费率页的文案；格式错误
+    // （invalid）不走这里，仍是下面的通用文案。
+    const feeOutOfRange = feeRateOutOfRangeText(lang, field, code);
+    if (feeOutOfRange !== undefined) {
+      return feeOutOfRange;
     }
     return errorText(lang, code);
   };
