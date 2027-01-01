@@ -20,6 +20,7 @@ vi.mock("../requester/payment-return-poller", () => ({
 import RequesterLayout from "./requester";
 import RequesterJobDetailPage from "./requester.jobs.$jobId";
 import type { DistanceBand } from "../core/ports";
+import type { FeeRefundView } from "../requester/dispute-status";
 import type { Lang } from "../i18n";
 import type { BadgeStatus } from "../ui/status-badge";
 import type { TimelineItem } from "../ui/timeline";
@@ -388,8 +389,15 @@ type DisputeView =
   | { kind: "reworkSubmitted" }
   | {
       kind: "resolved";
-      verdictKind: "payWorker" | "refundRequester" | "split";
+      verdictKind: "payWorker" | "split";
       refundCents: number;
+    }
+  | {
+      kind: "resolved";
+      verdictKind: "refundRequester";
+      refundCents: number;
+      serviceFee: FeeRefundView;
+      paymentFee: FeeRefundView;
     };
 
 /** GeoFix 过了 loader 序列化后的形状（capturedAt 是 ISO 字符串）。 */
@@ -5721,6 +5729,44 @@ describe("/requester/jobs/:jobId 渲染：Variation（#602，zh-CN）", () => {
   });
 });
 
+/** 全退裁决卡的退款明细块（#3773）：路由里 FullRefundBreakdown 渲染的
+ *  那一块（引导句 + 三行明细 + 终局说明）的完整 HTML；没渲染时
+ *  undefined。按这一块断言，不做全页子串匹配（#1101）。 */
+function refundBreakdownHtml(html: string): string | undefined {
+  return elementHtml(
+    html,
+    '<div data-testid="requester-dispute-refund-breakdown"',
+  );
+}
+
+/** 页面上有、且只有一个全退退款明细块时返回它的 HTML（后面的否定断言
+ *  以它为准）。 */
+function soleBreakdown(html: string): string {
+  const block = refundBreakdownHtml(html);
+  expect(block, "全退的退款明细块没渲染").toBeDefined();
+  expect(
+    html.match(/requester-dispute-refund-breakdown/g),
+    "全退的退款明细块应只有一个",
+  ).toHaveLength(1);
+  return block!;
+}
+
+/** 退款明细块里 <dl> 的「标签 / 值」行，按出现顺序（dt / dd 上可以带
+ *  class，只取文字）。 */
+function refundBreakdownRows(block: string): string[][] {
+  return [
+    ...block.matchAll(
+      /<dt(?:\s[^>]*)?>([^<]*)<\/dt><dd(?:\s[^>]*)?>([^<]*)<\/dd>/g,
+    ),
+  ].map((match) => [match[1]!, match[2]!]);
+}
+
+/** 结案段落（<p>）里接在前缀「Decision confirmed: 」后面的那句裁决结果：
+ *  按元素取文字，不做全页子串匹配（#1101）。没有这一段时 undefined。 */
+function resolvedSentenceOf(html: string): string | undefined {
+  return html.match(/<p>Decision confirmed: ([^<]*)/)?.[1];
+}
+
 // 开始前放弃退回的 Variation（#3049，#3015 拆 2/4）：详情页的「Variation
 // 退款」卡（每次放弃一组，三行 + 合计，每行按网关结果显示退款状态）与
 // 「已批准 Variation」一节里前任 Assignment 已退款行（方案 A：列在三项
@@ -6476,7 +6522,7 @@ describe("/requester/jobs/:jobId 渲染：裁决状态卡（#824，en）", () =>
     expect(html).not.toContain('name="intent"');
   });
 
-  it("resolved 全退：显示退款金额并写明 Service Fee 不退、裁决为终局", () => {
+  it("resolved 全退：逐项列出工单金额、Service Fee、Payment Fee 的退回情况，裁决为终局（#3773）", () => {
     const html = renderDetail({
       ...DETAIL,
       status: "disputed",
@@ -6486,15 +6532,97 @@ describe("/requester/jobs/:jobId 渲染：裁决状态卡（#824，en）", () =>
         kind: "resolved",
         verdictKind: "refundRequester",
         refundCents: 12000,
+        serviceFee: { kind: "notRefunded", cents: 630 },
+        paymentFee: { kind: "notRefunded", cents: 390 },
       },
     });
 
-    expect(html).toContain("Decision confirmed: ");
-    expect(html).toContain(
-      "the full amount was refunded to you (NZ$120.00, Service Fee not refunded).",
-    );
-    expect(html).toContain("This decision is final.");
+    // 明细块里恰好两段：引导句、终局说明。
+    const block = soleBreakdown(html);
+    expect(textsOf(block, "p")).toEqual([
+      "Decision confirmed: full refund ruling. What was refunded:",
+      "This decision is final.",
+    ]);
+    // 三行按 <dl> 的标签 / 值断言（金额与 loader 下发的一致，页面不另算）。
+    expect(refundBreakdownRows(block)).toEqual([
+      ["Job price", "Refunded NZ$120.00"],
+      ["Service Fee", "Not refunded (NZ$6.30)"],
+      ["Payment Fee", "Not refunded (NZ$3.90)"],
+    ]);
+    // 旧的整句不再出现（先确认明细块存在且唯一，见上）。
+    expect(html).not.toContain("the full amount was refunded to you");
+    expect(html).not.toContain("Service Fee not refunded");
     expect(html).not.toContain('name="intent"');
+  });
+
+  it("resolved 全退、Service Fee 不收：该项显示 Not charged 而不是金额，其余行照常（#3773）", () => {
+    const html = renderDetail({
+      ...DETAIL,
+      status: "disputed",
+      canEdit: false,
+      canCancel: false,
+      dispute: {
+        kind: "resolved",
+        verdictKind: "refundRequester",
+        refundCents: 12000,
+        serviceFee: { kind: "notCharged" },
+        paymentFee: { kind: "notRefunded", cents: 390 },
+      },
+    });
+
+    expect(refundBreakdownRows(soleBreakdown(html))).toEqual([
+      ["Job price", "Refunded NZ$120.00"],
+      ["Service Fee", "Not charged"],
+      ["Payment Fee", "Not refunded (NZ$3.90)"],
+    ]);
+  });
+
+  it("resolved 全退、Payment Fee 不收（平台承担）：该项沿用运营端费率页的叫法（#3773）", () => {
+    const html = renderDetail({
+      ...DETAIL,
+      status: "disputed",
+      canEdit: false,
+      canCancel: false,
+      dispute: {
+        kind: "resolved",
+        verdictKind: "refundRequester",
+        refundCents: 12000,
+        serviceFee: { kind: "notRefunded", cents: 630 },
+        paymentFee: { kind: "notCharged" },
+      },
+    });
+
+    expect(refundBreakdownRows(soleBreakdown(html))).toEqual([
+      ["Job price", "Refunded NZ$120.00"],
+      ["Service Fee", "Not refunded (NZ$6.30)"],
+      ["Payment Fee", "Not charged (covered by the platform)"],
+    ]);
+  });
+
+  it("全付 Worker 与拆分不渲染退款明细表（只有全退逐项列出，#3773）", () => {
+    const payWorker = renderDetail({
+      ...DETAIL,
+      status: "disputed",
+      canEdit: false,
+      canCancel: false,
+      dispute: { kind: "resolved", verdictKind: "payWorker", refundCents: 0 },
+    });
+    expect(resolvedSentenceOf(payWorker)).toBe(
+      "the full amount goes to the worker.",
+    );
+    expect(refundBreakdownHtml(payWorker)).toBeUndefined();
+
+    const split = renderDetail({
+      ...DETAIL,
+      status: "disputed",
+      canEdit: false,
+      canCancel: false,
+      dispute: { kind: "resolved", verdictKind: "split", refundCents: 7200 },
+    });
+    expect(resolvedSentenceOf(split)).toBe(
+      "the amount was split (refunded to you NZ$72.00, Service Fee not refunded).",
+    );
+    expect(refundBreakdownHtml(split)).toBeUndefined();
   });
 
   it("resolved 拆分：显示退给 Requester 的份额，并写明 Service Fee 不退", () => {
@@ -6607,7 +6735,7 @@ describe("/requester/jobs/:jobId 渲染：裁决状态卡（#824，en）", () =>
 });
 
 describe("/requester/jobs/:jobId 渲染：裁决状态卡（#824，zh-CN）", () => {
-  it("等待裁决 / 已要求返工 / 全退结案：三种中文文案都在，结案写明平台服务费不退与终局", () => {
+  it("等待裁决 / 已要求返工 / 全退结案：三种中文文案都在，全退逐项列出退款构成并写明终局（#3773）", () => {
     const awaiting = renderDetail(
       {
         ...DETAIL,
@@ -6646,13 +6774,56 @@ describe("/requester/jobs/:jobId 渲染：裁决状态卡（#824，zh-CN）", ()
           kind: "resolved",
           verdictKind: "refundRequester",
           refundCents: 12000,
+          serviceFee: { kind: "notRefunded", cents: 630 },
+          paymentFee: { kind: "notRefunded", cents: 390 },
         },
       },
       "zh-CN",
     );
-    expect(refunded).toContain("裁决已确认：");
-    expect(refunded).toContain("全额退给你（NZ$120.00，平台服务费不退）。");
-    expect(refunded).toContain("裁决为终局");
+    // 明细块里恰好两段：引导句、终局说明；三行按 <dl> 的标签 / 值断言。
+    const block = soleBreakdown(refunded);
+    expect(textsOf(block, "p")).toEqual([
+      "裁决已确认：全额退款，退款构成：",
+      "裁决为终局",
+    ]);
+    expect(refundBreakdownRows(block)).toEqual([
+      ["工单价格", "已退 NZ$120.00"],
+      ["平台服务费", "不退（NZ$6.30）"],
+      ["支付手续费", "不退（NZ$3.90）"],
+    ]);
+    // 旧的整句不再出现（先确认明细块存在且唯一，见上）；禁用词（「争议」
+    // 「佣金」）在明细块里不出现。
+    expect(refunded).not.toContain("全额退给你（");
+    expect(block).not.toContain("争议");
+    expect(block).not.toContain("佣金");
+  });
+
+  it("全退、两项费用都不收：对应项显示「不收」「不收（平台承担）」而不是金额（#3773）", () => {
+    const html = renderDetail(
+      {
+        ...DETAIL,
+        status: "disputed",
+        canEdit: false,
+        canCancel: false,
+        dispute: {
+          kind: "resolved",
+          verdictKind: "refundRequester",
+          refundCents: 12000,
+          serviceFee: { kind: "notCharged" },
+          paymentFee: { kind: "notCharged" },
+        },
+      },
+      "zh-CN",
+    );
+
+    // 「不收」的两行不带金额（先确认明细块存在且唯一，再逐行断言）。
+    const block = soleBreakdown(html);
+    expect(refundBreakdownRows(block)).toEqual([
+      ["工单价格", "已退 NZ$120.00"],
+      ["平台服务费", "不收"],
+      ["支付手续费", "不收（平台承担）"],
+    ]);
+    expect(block).not.toContain("不退（");
   });
 
   it("拆分结案：写明退给 Requester 的份额，平台服务费不退", () => {

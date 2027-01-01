@@ -158,7 +158,11 @@ import {
   refundCardAmounts,
   type RefundCardLine,
 } from "../requester/cancel-settlement";
-import { requesterDisputeView } from "../requester/dispute-status";
+import {
+  requesterDisputeView,
+  type FeeRefundView,
+  type RequesterDisputeView,
+} from "../requester/dispute-status";
 import {
   offsetExternalRefunds,
   type RefundLineWithIntent,
@@ -461,6 +465,89 @@ function guaranteeRefundStatusKey(
     return "requester.jobDetail.warranty.guaranteeRefund.processing";
   }
   return undefined;
+}
+
+/** 全退裁决里一项费用的值（#3773，ACC-018）：不退就写「不退（金额）」，
+ *  金额是 loader 按账本净额下发的；发布时就不收的（notCharged）不显示
+ *  金额，沿用 #3658 的两条文案——Service Fee「不收」、Payment Fee「不收
+ *  （平台承担）」——所以调用处按费用传入 notChargedKey。 */
+function disputeFeeRefundText(
+  fee: FeeRefundView,
+  notChargedKey: MessageKey,
+  lang: Lang,
+): string {
+  if (fee.kind === "notCharged") {
+    return t(lang, notChargedKey);
+  }
+  return fillTemplate(
+    t(lang, "requester.jobDetail.dispute.resolved.feeNotRefunded"),
+    { amount: formatNzd(fee.cents, lang) },
+  );
+}
+
+/** 全退裁决的退款明细（#3773，ACC-018）：引导句 + 三行（工单金额 /
+ *  Service Fee / Payment Fee 各自的退回情况）+ 裁决为终局。全退不退两项
+ *  费用（ADR 0004 边界 1），不能再只写一句「已全额退款」。只读 loader
+ *  下发的 requesterDisputeView 结果，金额不在这里另算。明细是 <dl>，
+ *  块级元素放不进 <p>，所以全退单独渲染这一块，不走结案段落那条路。
+ *  外层 div 的 data-testid 给渲染测试限定断言范围（#1101）。 */
+function FullRefundBreakdown({
+  dispute,
+  lang,
+}: {
+  dispute: Extract<
+    RequesterDisputeView,
+    { kind: "resolved"; verdictKind: "refundRequester" }
+  >;
+  lang: Lang;
+}) {
+  const rows: ReadonlyArray<readonly [string, string]> = [
+    [
+      t(lang, "common.term.jobPrice"),
+      fillTemplate(
+        t(lang, "requester.jobDetail.dispute.resolved.jobAmountRefunded"),
+        { amount: formatNzd(dispute.refundCents, lang) },
+      ),
+    ],
+    [
+      t(lang, "common.term.serviceFee"),
+      disputeFeeRefundText(
+        dispute.serviceFee,
+        "operator.categoryEdit.feeMode.off",
+        lang,
+      ),
+    ],
+    [
+      t(lang, "common.term.paymentFee"),
+      disputeFeeRefundText(
+        dispute.paymentFee,
+        "operator.feeRates.notCharged",
+        lang,
+      ),
+    ],
+  ];
+  return (
+    <div data-testid="requester-dispute-refund-breakdown">
+      <p>
+        {t(lang, "requester.jobDetail.dispute.resolvedPrefix")}
+        {t(
+          lang,
+          "requester.jobDetail.dispute.resolved.refundRequester.intro",
+        )}
+      </p>
+      <dl className="mt-2 flex flex-col gap-1">
+        {rows.map(([label, value]) => (
+          <div key={label} className="flex items-baseline justify-between gap-4">
+            <dt className="text-muted-foreground">{label}</dt>
+            <dd className="tabular-nums">{value}</dd>
+          </div>
+        ))}
+      </dl>
+      <p className="mt-2 text-muted-foreground">
+        {t(lang, "requester.jobDetail.dispute.final")}
+      </p>
+    </div>
+  );
 }
 
 export async function loader({ request, params }: Route.LoaderArgs) {
@@ -1475,10 +1562,12 @@ export async function loader({ request, params }: Route.LoaderArgs) {
     access.member?.role === "admin" ||
     mark === undefined ||
     mark.markedBy === user.id;
+  // 全退的退款构成（#3773）要按发布快照判断两项费用是否「不收」，把
+  // 本 Job 的 Category 快照一起传进去（没有快照的旧单是 undefined）。
   const disputeView =
     assignment === undefined
       ? null
-      : requesterDisputeView(assignment, disputeRecord, ledger);
+      : requesterDisputeView(assignment, disputeRecord, ledger, job.category);
   const dispute = disputeView !== null && disputeView.kind !== "none"
     ? disputeView
     : null;
@@ -3942,20 +4031,13 @@ export default function RequesterJobDetailPage() {
       actionData.intent === "cancel" ||
       actionData.intent === "cancelStale");
 
-  // 结案的裁决文案（#824）：三种结果各一条；带金额的两条用前后缀键拼
-  //（t 不支持插值，写法同验收的 payPrefix）。不用嵌套三元，先算好。
+  // 结案的裁决文案（#824）：全付 Worker 与拆分各一句；拆分带金额，用
+  // 前后缀键拼（t 不支持插值，写法同验收的 payPrefix）。全退不走这里：
+  // 引导句和逐项金额在下面的 FullRefundBreakdown 里（#3773）。
   let resolvedText: string | undefined = undefined;
-  if (dispute?.kind === "resolved") {
+  if (dispute?.kind === "resolved" && dispute.verdictKind !== "refundRequester") {
     if (dispute.verdictKind === "payWorker") {
       resolvedText = t(lang, "requester.jobDetail.dispute.resolved.payWorker");
-    } else if (dispute.verdictKind === "refundRequester") {
-      resolvedText =
-        t(
-          lang,
-          "requester.jobDetail.dispute.resolved.refundRequesterPrefix",
-        ) +
-        formatNzd(dispute.refundCents, lang) +
-        t(lang, "requester.jobDetail.dispute.resolved.refundRequesterSuffix");
     } else {
       resolvedText =
         t(lang, "requester.jobDetail.dispute.resolved.splitPrefix") +
@@ -5535,8 +5617,9 @@ export default function RequesterJobDetailPage() {
       {/* 裁决状态卡（#824）：三种要显示的状态（等待裁决 / 已要求返工 /
           已结案）之外不渲染——reworkSubmitted 时操作在下方验收区（确认
           / 交 Operator 终裁）。结案（resolved）后 Assignment 仍停在
-          disputed，但页面不再有任何能改变裁决的表单。金额用前后缀键拼
-          （ADR 0004：与 Service Fee 分开展示、全退写明不退）。 */}
+          disputed，但页面不再有任何能改变裁决的表单。拆分的金额用前后缀
+          键拼（ADR 0004：与 Service Fee 分开展示、写明不退）；全退逐项
+          列出工单金额与两项费用各自的退回情况（#3773）。 */}
       {dispute !== null && dispute.kind !== "reworkSubmitted" && (
         <Card>
           <h2 className="text-base font-semibold">
@@ -5549,6 +5632,10 @@ export default function RequesterJobDetailPage() {
             {dispute.kind === "reworkOrdered" && (
               <p>{t(lang, "requester.jobDetail.dispute.reworkOrdered")}</p>
             )}
+            {dispute.kind === "resolved" &&
+              dispute.verdictKind === "refundRequester" && (
+                <FullRefundBreakdown dispute={dispute} lang={lang} />
+              )}
             {resolvedText !== undefined && (
               <p>
                 {t(lang, "requester.jobDetail.dispute.resolvedPrefix")}
