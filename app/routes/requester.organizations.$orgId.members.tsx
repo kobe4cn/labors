@@ -21,6 +21,7 @@ import {
   useActionData,
   useLoaderData,
   useNavigation,
+  useSubmit,
 } from "react-router";
 
 import type { Route } from "./+types/requester.organizations.$orgId.members";
@@ -40,10 +41,12 @@ import { isErrorResponse, thrownDataStatus } from "../thrown-status";
 import { t } from "../i18n";
 import type { Lang } from "../i18n";
 import { getLang } from "../i18n/lang.server";
+import { fillTemplate } from "../i18n/template";
 import { Alert } from "../ui/alert";
 import { Button } from "../ui/button";
 import { Card } from "../ui/card";
 import { DataTable, type DataTableColumn } from "../ui/data-table";
+import { ConfirmDialog } from "../ui/dialog";
 import { Field, Input } from "../ui/field";
 import { formatNzd, NZD_PREFIX, parseNzdToCents } from "../i18n/money";
 import { PageHeader } from "../ui/page-header";
@@ -320,6 +323,14 @@ function roleLabel(lang: Lang, role: "admin" | "member"): string {
   }
 }
 
+/**
+ * 成员行显示的名字：没有显示名时用 noDisplayName 兜底（ADR 0013）。表格
+ * 列、手机卡片与移除确认框（ORG-011）共用，三处口径保持一致。
+ */
+function memberName(lang: Lang, row: { displayName: string | undefined }): string {
+  return row.displayName ?? t(lang, "organizations.members.noDisplayName");
+}
+
 /** 上限一栏的文字：管理员不受限；Member 显示金额或「未授权」。 */
 function PaymentLimitLabel({
   lang,
@@ -433,31 +444,35 @@ function RevokeLimitForm({
 }
 
 /**
- * 「移除」表单（#2180）：桌面表格与手机卡片两处布局共用。管理员行也有：
- * 最后一个管理员的 409 提示走它。
+ * 「移除」触发按钮（#2180；ORG-011 起不再直接提交）：桌面表格与手机卡片
+ * 两处布局共用，管理员行也有——最后一个管理员的 409 提示仍走这条提交
+ * 路径，loading 态留在本按钮上。点击只把待移除的成员（userId + 名字）
+ * 报给页面，由页面底部唯一一个确认框发出请求；Button 没有默认 type，
+ * 必须显式 type="button"。
  */
 function RemoveForm({
   userId,
+  name,
   lang,
   removing,
+  onRequest,
 }: {
   userId: string;
+  name: string;
   lang: Lang;
   removing: boolean;
+  onRequest: (member: { userId: string; name: string }) => void;
 }) {
   return (
-    <Form method="post">
-      <input type="hidden" name="intent" value="remove" />
-      <input type="hidden" name="userId" value={userId} />
-      <Button
-        type="submit"
-        variant="destructive"
-        loading={removing}
-        loadingLabel={t(lang, "organizations.members.removing")}
-      >
-        {t(lang, "organizations.members.remove")}
-      </Button>
-    </Form>
+    <Button
+      type="button"
+      variant="destructive"
+      loading={removing}
+      loadingLabel={t(lang, "organizations.members.removing")}
+      onClick={() => onRequest({ userId, name })}
+    >
+      {t(lang, "organizations.members.remove")}
+    </Button>
   );
 }
 
@@ -465,7 +480,15 @@ export default function OrganizationMembersPage() {
   const { lang, members } = useLoaderData<typeof loader>();
   const actionData = useActionData<typeof action>();
   const navigation = useNavigation();
-  // 本页有两个提交源（加人卡片 + 每行的移除表单）：按提交表单里的
+  const submit = useSubmit();
+  // ORG-011：移除先过确认框。行内按钮只把待移除的成员记到这里（不再
+  // 直接提交），确认框的确认键才发出移除请求；Esc / 取消清掉它，页面
+  // 什么都不变。名字随点击一起记下，确认框里原样显示。
+  const [pendingRemove, setPendingRemove] = useState<{
+    userId: string;
+    name: string;
+  } | null>(null);
+  // 本页有两个提交源（加人卡片 + 确认框发出的移除）：按提交表单里的
   // intent / userId 分辨哪个按钮在 loading，移除时别让加人按钮一起转。
   const submitting =
     navigation.state === "submitting" && navigation.formMethod === "POST";
@@ -506,7 +529,7 @@ export default function OrganizationMembersPage() {
       header: t(lang, "organizations.members.column.member"),
       render: (row) => (
         <span data-member-row={row.userId} className="font-medium">
-          {row.displayName ?? t(lang, "organizations.members.noDisplayName")}
+          {memberName(lang, row)}
         </span>
       ),
     },
@@ -566,8 +589,10 @@ export default function OrganizationMembersPage() {
       render: (row) => (
         <RemoveForm
           userId={row.userId}
+          name={memberName(lang, row)}
           lang={lang}
           removing={removingUserId === row.userId}
+          onRequest={setPendingRemove}
         />
       ),
     },
@@ -656,8 +681,7 @@ export default function OrganizationMembersPage() {
                   data-member-row={row.userId}
                   className="min-w-0 font-medium"
                 >
-                  {row.displayName ??
-                    t(lang, "organizations.members.noDisplayName")}
+                  {memberName(lang, row)}
                 </span>
                 <span
                   data-member-role={row.role}
@@ -697,8 +721,10 @@ export default function OrganizationMembersPage() {
                 ) : null}
                 <RemoveForm
                   userId={row.userId}
+                  name={memberName(lang, row)}
                   lang={lang}
                   removing={removingUserId === row.userId}
+                  onRequest={setPendingRemove}
                 />
               </div>
             </Card>
@@ -736,6 +762,42 @@ export default function OrganizationMembersPage() {
           </div>
         </Form>
       </Card>
+      {/* 移除确认框（ORG-011，MASTER.md 第 7 节破坏性操作写明对象与后果）：
+          全页只此一个、始终渲染（放在卡片列表之后，别动 tablePart 取的
+          段落），open 由 pendingRemove 驱动。名字只填在 body 一句里，
+          consequence 不带占位，SSR（pendingRemove 为 null）也能输出完整
+          外壳；「Member removed」与最后一个管理员的 409 提示仍由 action
+          回给 useActionData，不走确认框。 */}
+      <ConfirmDialog
+        open={pendingRemove !== null}
+        onOpenChange={(open) => {
+          if (!open) {
+            setPendingRemove(null);
+          }
+        }}
+        tone="destructive"
+        title={t(lang, "organizations.members.confirmRemove.title")}
+        confirmLabel={t(lang, "organizations.members.confirmRemove.confirm")}
+        cancelLabel={t(lang, "common.ui.cancel")}
+        onConfirm={() => {
+          // ConfirmDialog 的确认键先 onConfirm 再 close()，close 会经
+          // onOpenChange 把 pendingRemove 清回 null，所以先读后提交。
+          // action 要显式给 "."（提交到本路由）：不传时框架解析不出
+          // action，POST 发不出去（payment-method 页同款注释）。
+          if (pendingRemove === null) return;
+          const formData = new FormData();
+          formData.set("intent", "remove");
+          formData.set("userId", pendingRemove.userId);
+          submit(formData, { method: "post", action: "." });
+        }}
+      >
+        <p>
+          {fillTemplate(t(lang, "organizations.members.confirmRemove.body"), {
+            name: pendingRemove?.name ?? "",
+          })}
+        </p>
+        <p>{t(lang, "organizations.members.confirmRemove.consequence")}</p>
+      </ConfirmDialog>
     </div>
   );
 }
