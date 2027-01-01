@@ -24,7 +24,13 @@ import { switchLang } from "./support/lang";
 import { login } from "./support/login";
 import { fullPageScreenshot } from "./support/screenshot";
 
-const REQUESTER_PHONE = "+64210000001";
+// 本文件专用的 Requester：用 requester-1 会让排在后面的 main-flow
+//「我的工单」空状态断言失败（同 guarantee-offline-transfer-notification）。
+const REQUESTER = {
+  id: "requester-3719",
+  phone: "+64210003719",
+  role: "requester",
+} as const;
 // 种子里的 finance Operator（app/db/seed.ts：operator-1 财务）。
 const FINANCE_PHONE = "+64210000004";
 // 标题整套 e2e 唯一：通知文案里带标题，按完整文案计数才只命中本单。
@@ -63,7 +69,8 @@ async function totalsRowCents(
 test("网关外退 50.00 再取消 129.70：发单方详情拆两行、通知恰好一条，运营流水 Totals 网关外已退 50.00 且没有 shortfall 行，两张整页截图（#3719）", async ({
   browser,
 }, testInfo) => {
-  const job = await publishE2eJob("requester-1", JOB_TITLE);
+  await repo.createUser(REQUESTER);
+  const job = await publishE2eJob(REQUESTER.id, JOB_TITLE);
   const payment = await repo.getJobPayment(job.id);
   if (payment?.paymentIntentId === undefined) {
     throw new Error(`发布付款后查不到本单 PaymentIntent：${job.id}`);
@@ -77,7 +84,7 @@ test("网关外退 50.00 再取消 129.70：发单方详情拆两行、通知恰
     status: "succeeded",
     at: new Date(),
   });
-  await cancelE2eJob("requester-1", job.id);
+  await cancelE2eJob(REQUESTER.id, job.id);
   await advanceRefundsWithInbox(job.id);
 
   const detailPath = `/requester/jobs/${job.id}`;
@@ -91,7 +98,7 @@ test("网关外退 50.00 再取消 129.70：发单方详情拆两行、通知恰
   });
   try {
     const page = await iphone.newPage();
-    await login(page, REQUESTER_PHONE, detailPath);
+    await login(page, REQUESTER.phone, detailPath);
     // 结束前不切别的语言，不会把语言偏好漏给后面的用例。
     await switchLang(page, "en", detailPath);
     const refundedHeading = page.getByRole("heading", {
