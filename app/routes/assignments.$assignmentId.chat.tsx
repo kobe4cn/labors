@@ -15,6 +15,10 @@
 // 下发地址（backHref）：
 // Worker 回 Assignment 详情，Requester（含组织单的 Member）回 Job 详情，
 // Operator 为 null、不渲染（Operator 外壳自带侧栏）。
+// 角色无效的已登录账号（users.role 是白名单外的脏值，#3893）：能走到这里
+// 的这类账号一定是本单当事人（可见性按 id 放行），只看到异常说明与退出
+// 登录，不进任何角色外壳、看不到聊天内容——loader 只下发 invalidRole，
+// Operator 外壳只在 role === "operator" 时渲染，没有「其余全部」的默认分支。
 import {
   Form,
   data,
@@ -27,6 +31,7 @@ import {
 import type { Route } from "./+types/assignments.$assignmentId.chat";
 
 import { commandsFor } from "../auth/commands";
+import { roleHomePath } from "../auth/role-home";
 import { requireUser } from "../auth/session.server";
 import {
   ChatBodyError,
@@ -36,9 +41,10 @@ import {
 } from "../core/chat";
 import { getServerChat } from "../core/chat.server";
 import { getServerDisputes, getServerMarketplace } from "../core/marketplace.server";
+import type { UserRole } from "../core/ports";
 import { readFormData } from "../form.server";
 import { rejectCrossSitePost } from "../http.server";
-import { t, type MessageKey } from "../i18n";
+import { t, type Lang, type MessageKey } from "../i18n";
 import { formatDateTime } from "../i18n/datetime";
 import { getLang } from "../i18n/lang.server";
 import { userDisplayName } from "../operator/user-names";
@@ -47,6 +53,7 @@ import { Button } from "../ui/button";
 import { Card } from "../ui/card";
 import { EmptyState } from "../ui/empty-state";
 import { Field, Textarea } from "../ui/field";
+import { InvalidRolePage } from "../ui/invalid-role-notice";
 import { PageHeader } from "../ui/page-header";
 import { TranslatedText } from "../ui/translated-text";
 import {
@@ -79,7 +86,49 @@ function readOnlyTextKeyFor(
   return readOnlyTextKey[reason];
 }
 
-export async function loader({ request, params }: Route.LoaderArgs) {
+/** 下发给页面的单条消息：时间在服务端格式化，正文带按阅读者语言取的
+ * 译文（原文始终下发），senderId 只以角色标签和 mine 标记出现。 */
+type ChatMessageView = {
+  id: string;
+  text: string;
+  translated: string | undefined;
+  senderRole: "worker" | "requester";
+  mine: boolean;
+  sentAtText: string;
+};
+
+/** 有效角色的 loader 数据：外壳与聊天内容要的全部字段。 */
+type ValidRoleData = {
+  lang: Lang;
+  invalidRole: false;
+  role: UserRole;
+  operatorName: string | null;
+  isFinance: boolean;
+  canSend: boolean;
+  readOnly: boolean;
+  readOnlyReason: ChatReadOnlyReason | null;
+  noShowOverturned: boolean;
+  backHref: string | null;
+  messages: ChatMessageView[];
+};
+
+/** 角色无效时的 loader 数据（#3893）：只有语言和 invalidRole。脏 role 原值
+ * 不进 loader 数据，外壳与聊天内容才用的字段运行时也不带。类型上把这几个
+ * 字段写成「可选、且只会是 undefined」（键集合从 ValidRoleData 派生，加
+ * 字段时不用再抄一份名单）：没先按 invalidRole 收窄就读，读到的只能是
+ * undefined，不会把这类数据当成有效角色的数据用。 */
+type InvalidRoleData = { lang: Lang; invalidRole: true } & {
+  [K in Exclude<keyof ValidRoleData, "lang" | "invalidRole">]?: undefined;
+};
+
+/** 聊天页的 loader 数据（#3893）：有效角色带全字段，角色无效只带语言和
+ * invalidRole，页面按 invalidRole 分流。 */
+type ChatLoaderData = ValidRoleData | InvalidRoleData;
+
+export async function loader({
+  request,
+  params,
+}: Route.LoaderArgs): Promise<ChatLoaderData> {
   const user = await requireUser(request);
   const lang = await getLang(request);
   const commands = commandsFor(
@@ -93,6 +142,14 @@ export async function loader({ request, params }: Route.LoaderArgs) {
   // 403（非当事人 / Assignment 不存在，两者同响应）由命令层抛出、原样
   // 冒泡到 root ErrorBoundary 出错误页。
   const messages = await commands.listChatMessages(params.assignmentId);
+  // 角色无效的已登录账号（#3893）只下发 invalidRole，不下发脏 role 原值，
+  // 也不带 messages 等任何字段（写法同 /account）。判断放在
+  // listChatMessages 之后：不是当事人的脏值账号在上面已经 403，可见性
+  // 结果不变；能走到这里的都是本单当事人。只认 roleHomePath 认识的三个
+  // 角色，其余（未知值、大小写不同、带空格……）一律按角色无效处理。
+  if (roleHomePath(user.role) === "/") {
+    return { lang, invalidRole: true };
+  }
   // listChatMessages 已过 canViewAssignment，这里只为算 canSend / 只读
   // 提示再读一次 Assignment（getAssignment 对所有登录用户开放，#236）。
   const assignment = await commands.getAssignment(params.assignmentId);
@@ -145,6 +202,7 @@ export async function loader({ request, params }: Route.LoaderArgs) {
   // 只以角色标签和 mine 标记的形式出现（不下发对方 / 自己的用户 id）。
   return {
     lang,
+    invalidRole: false,
     role: user.role,
     // Operator 外壳的顶栏显示名与侧栏入口要用；只给 Operator 下发本人
     // 名字（displayName → 种子预置名 → id，同 #1396 打款页），其余角色
@@ -248,6 +306,21 @@ export function shouldRevalidate({
 }
 
 export default function AssignmentChatPage() {
+  const data = useLoaderData<typeof loader>();
+  const { lang } = data;
+
+  // 角色无效的已登录账号（#3893）：与 / 、/account 一样只给异常说明与
+  // 退出登录，不进任何角色外壳、不渲染聊天内容。之前这类账号走不到
+  // worker / requester 分支，落进「其余全部」的默认分支渲染 OperatorShell
+  // （运营导航与权限标签）。
+  if (data.invalidRole) {
+    return <InvalidRolePage lang={lang} />;
+  }
+  return <RoleChatPage loaderData={data} />;
+}
+
+/** 有效角色的聊天页：消息列表（可发时带发送表单）+ 本角色的外壳。 */
+function RoleChatPage({ loaderData }: { loaderData: ValidRoleData }) {
   const {
     lang,
     role,
@@ -259,7 +332,7 @@ export default function AssignmentChatPage() {
     noShowOverturned,
     messages,
     backHref,
-  } = useLoaderData<typeof loader>();
+  } = loaderData;
   const actionData = useActionData<typeof action>();
   // 字段错误按错误码选文案（#3398）：invalidCharacters（孤立代理项 /
   // U+FFFD）用专门的非法字符提示，length（空 / 空白 / 超长 / 控制字符）
@@ -377,7 +450,11 @@ export default function AssignmentChatPage() {
   );
 
   // 页面在三个角色布局之外，自己按角色选外壳（导航共用
-  // app/ui/role-navs.ts，与布局同款）。activeKey 给所属业务入口。
+  // app/ui/role-navs.ts，与布局同款）。activeKey 给所属业务入口。只认
+  // 三个有效角色（显式白名单，#3893）：Operator 外壳不再给「其余全部」
+  // 兜底。loader 已经按 invalidRole 把角色无效的账号拦在
+  // AssignmentChatPage 里，这里不依赖它——三个分支都不是时落到函数末尾
+  // 的异常说明，不进任何外壳。
   if (role === "worker") {
     return (
       <WorkerShell
@@ -408,25 +485,29 @@ export default function AssignmentChatPage() {
       </RequesterShell>
     );
   }
-  // 走到这里只剩 Operator（上面已分走 worker / requester），loader 也只在
-  // Operator 角色下发名字；?? "" 只是给类型收口的兜底，正常不会渲染空名。
-  return (
-    <OperatorShell
-      nav={operatorNavItems(lang, isFinance)}
-      activeKey="config"
-      operatorName={operatorName ?? ""}
-      permissionLabel={t(
-        lang,
-        isFinance
-          ? "common.operator.permission.finance"
-          : "common.operator.permission.general",
-      )}
-      collapseLabel={t(lang, "common.ui.collapseSidebar")}
-      expandLabel={t(lang, "common.ui.expandSidebar")}
-      navLabel={t(lang, "operator.shell.navLabel")}
-      badgeLabel={t(lang, "operator.shell.badge")}
-    >
-      {content}
-    </OperatorShell>
-  );
+  // Operator 两档（general / finance）都走这里，由 isFinance 区分导航与
+  // 权限标签。loader 只在 Operator 角色下发名字；?? "" 只是给类型收口的
+  // 兜底，正常不会渲染空名。
+  if (role === "operator") {
+    return (
+      <OperatorShell
+        nav={operatorNavItems(lang, isFinance)}
+        activeKey="config"
+        operatorName={operatorName ?? ""}
+        permissionLabel={t(
+          lang,
+          isFinance
+            ? "common.operator.permission.finance"
+            : "common.operator.permission.general",
+        )}
+        collapseLabel={t(lang, "common.ui.collapseSidebar")}
+        expandLabel={t(lang, "common.ui.expandSidebar")}
+        navLabel={t(lang, "operator.shell.navLabel")}
+        badgeLabel={t(lang, "operator.shell.badge")}
+      >
+        {content}
+      </OperatorShell>
+    );
+  }
+  return <InvalidRolePage lang={lang} />;
 }
