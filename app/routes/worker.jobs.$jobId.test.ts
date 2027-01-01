@@ -18,6 +18,7 @@ import { renderToStaticMarkup } from "react-dom/server";
 import type { Route } from "./+types/worker.jobs.$jobId";
 import type { Route as JobsRoute } from "./+types/worker.jobs";
 import { preconditionOf } from "../core/marketplace/shared";
+import type { Marketplace } from "../core/marketplace";
 import { alertTexts } from "../test/markup";
 import { DEFAULT_TIER_RULES } from "../core/tier";
 import { roundDistanceKm } from "../core/distance-rounding";
@@ -64,6 +65,7 @@ import {
   type SeedWorkRights,
 } from "../test/identity-fixtures";
 import { formatDateTime, formatTimeWindow } from "../i18n/datetime";
+import { formatErrorForLog } from "../db/db-error-log";
 
 vi.mock("../db/repository.server", () => workerRouteRepositoryModule());
 vi.mock("../core/marketplace.server", () => workerRouteMarketplaceModule());
@@ -2971,6 +2973,277 @@ describe("/worker/jobs/:jobId action：抢单", () => {
       spy.mockRestore();
     }
     expect(await workerRouteState.repo!.listAssignments()).toEqual([]);
+  });
+
+  /**
+   * 把 server 上的 marketplace 换成「grab 先真写（Assignment 已提交）再抛
+   * error」的那一份（#3874 的用例）：只替换成 reject 的话 Assignment 根本
+   * 没建，到不了「已提交」的状态。传 lookupFailure 时，提交之后查
+   * Assignment 归属的那一次以它失败。要在 loadRoutes() 之后调用（它会
+   * resetModules），返回 restore。
+   */
+  async function stubGrabCommittedThenThrows(
+    error: unknown,
+    lookupFailure?: unknown,
+  ): Promise<() => void> {
+    const server = await import("../core/marketplace.server");
+    const original = server.getServerMarketplace;
+    const spy = vi
+      .spyOn(server, "getServerMarketplace")
+      .mockImplementation(() => {
+        const marketplace = original();
+        // action 一次请求只调一次 getServerMarketplace：这两个数只在本次
+        // 请求内有效，不跨请求。
+        let committed = false;
+        let lookupsAfterCommit = 0;
+        return {
+          ...marketplace,
+          // 先真写（Assignment 提交），再模拟提交后的步骤抛错。
+          grab: async (...args: Parameters<Marketplace["grab"]>) => {
+            await marketplace.grab(...args);
+            committed = true;
+            throw error;
+          },
+          // grab 之前查归属的都照常（开头的 404 检查、visibleJobForGrab
+          // 都走 commands.getJob / visibleJobAndAssignment）。提交之后查
+          // 两次：第 1 次是 catch 里重读 Job 带的（commands.getJob →
+          // visibleJobAndAssignment），第 2 次才是 action 自己查归属——
+          // 只让第 2 次失败，不然错误会从重读那条已有的分支出去，测不到
+          // 归属查询的处理。
+          ...(lookupFailure === undefined
+            ? {}
+            : {
+                getAssignmentForJob: (
+                  ...args: Parameters<Marketplace["getAssignmentForJob"]>
+                ) => {
+                  if (committed) {
+                    lookupsAfterCommit += 1;
+                    if (lookupsAfterCommit >= 2) {
+                      return Promise.reject(lookupFailure);
+                    }
+                  }
+                  return marketplace.getAssignmentForJob(...args);
+                },
+              }),
+        };
+      });
+    return () => spy.mockRestore();
+  }
+
+  // #3874：claimJob 事务已提交，之后的步骤再抛错时（仓库层提交后发
+  // NOTIFY、连接在回包前断开），Worker 其实已经抢到。失败分支重读到
+  // grabbed 不能直接判「被别人抢走」：先看这张单的 Assignment 归属，是
+  // 当前 Worker 的就按成功跳转。提交后步骤抛什么错都一样处理：忙错误
+  //（55P03）与普通错误都列上。
+  const committedLockTimeout = Object.assign(
+    new Error("could not obtain lock on row"),
+    { code: "55P03" },
+  );
+  const committedPoolTimeout = new Error(
+    "timeout exceeded when trying to connect",
+  );
+  const afterCommitError = new Error("connection terminated unexpectedly");
+  const lookupBoom = new Error("lookup blew up");
+  const grabCommittedErrorCases = [
+    { label: "锁等待超时（55P03）", error: committedLockTimeout },
+    { label: "普通错误", error: afterCommitError },
+  ] as const;
+  it.each(grabCommittedErrorCases)(
+    "claimJob 已提交、随后抛$label：当前 Worker 得到成功结果（302 到自己的 Assignment）而不是 409，只记一条日志；另一 Worker 再抢同一单仍得 409 taken，始终只有一个 Assignment（#3874）",
+    async ({ error }) => {
+      const { detail, commitLogin } = await loadRoutes();
+      await seedWorkerRouteUsers(workerRouteState.repo!);
+      const job = await seedOpenJob(workerRouteState.repo!);
+      const cookie1 = await commitLogin(new Request("http://x/"), "worker-1");
+      const cookie2 = await commitLogin(new Request("http://x/"), "worker-2");
+      const restore = await stubGrabCommittedThenThrows(error);
+      const logged = vi.spyOn(console, "error").mockImplementation(() => {});
+      const assignmentsOf = async () => workerRouteState.repo!.listAssignments();
+
+      try {
+        const result = await detail.action(
+          actionArgs(job.id, { Cookie: cookie1 }, { form: GRAB_FORM }),
+        );
+
+        // 成功路径同一个结果：302 到自己的 Assignment，不是 409 taken。
+        expect(result).toBeInstanceOf(Response);
+        const response = result as Response;
+        expect(response.status).toBe(302);
+        const assignments = await assignmentsOf();
+        expect(assignments).toHaveLength(1);
+        expect(assignments[0].workerId).toBe("worker-1");
+        expect(assignments[0].jobId).toBe(job.id);
+        expect(response.headers.get("Location")).toBe(
+          `/worker/assignments/${assignments[0].id}`,
+        );
+        // 抢单其实已成功、只是后面出错：记一条日志，文案完整比对
+        //（formatErrorForLog 已脱敏），不只有错误名。
+        expect(logged).toHaveBeenCalledTimes(1);
+        expect(logged.mock.calls).toEqual([
+          [
+            `grab ${job.id} committed but failed afterwards: ${formatErrorForLog(error)}`,
+          ],
+        ]);
+      } finally {
+        logged.mockRestore();
+        restore();
+      }
+
+      // 另一个 Worker 抢同一张单：走真实 core，照旧 409 taken，不会出现
+      // 第二个 Assignment。
+      const taken = (await detail.action(
+        actionArgs(job.id, { Cookie: cookie2 }, { form: GRAB_FORM }),
+      )) as { data: Record<string, unknown>; init: ResponseInit };
+
+      expect(taken.init.status).toBe(409);
+      expect(taken.data).toEqual({ taken: true });
+      const after = await assignmentsOf();
+      expect(after).toHaveLength(1);
+      expect(after[0].workerId).toBe("worker-1");
+      expect(after[0].jobId).toBe(job.id);
+    },
+  );
+
+  // 同一个分支的另一半（#3874）：Assignment 是当前 Worker 的，但 Job 在
+  // 这次提交之前就已经是 grabbed——他本来就持有这张单（双击、503 后
+  // 重试、旧页面再提交）。按成功跳转，这次没有东西出错，不记 error
+  // 日志。不加 stub，走真实 core。
+  it("抢赢的 Worker 重复提交抢单：302 到自己的 Assignment（不是 409 taken），不记 error 日志、不产生第二个 Assignment（#3874）", async () => {
+    const { detail, commitLogin } = await loadRoutes();
+    await seedWorkerRouteUsers(workerRouteState.repo!);
+    const job = await seedOpenJob(workerRouteState.repo!);
+    const cookie = await commitLogin(new Request("http://x/"), "worker-1");
+
+    const first = await detail.action(
+      actionArgs(job.id, { Cookie: cookie }, { form: GRAB_FORM }),
+    );
+    expect(first).toBeInstanceOf(Response);
+    expect((first as Response).status).toBe(302);
+    const firstLocation = (first as Response).headers.get("Location");
+    expect(firstLocation).toMatch(/^\/worker\/assignments\//);
+
+    // 重复提交：同一个 Worker 对同一张单再 POST 一次。
+    const logged = vi.spyOn(console, "error").mockImplementation(() => {});
+    let again: unknown;
+    try {
+      again = await detail.action(
+        actionArgs(job.id, { Cookie: cookie }, { form: GRAB_FORM }),
+      );
+      expect(logged).not.toHaveBeenCalled();
+    } finally {
+      logged.mockRestore();
+    }
+    expect(again).toBeInstanceOf(Response);
+    expect((again as Response).status).toBe(302);
+    expect((again as Response).headers.get("Location")).toBe(firstLocation);
+    const assignments = await workerRouteState.repo!.listAssignments();
+    expect(assignments).toHaveLength(1);
+    expect(firstLocation).toBe(`/worker/assignments/${assignments[0].id}`);
+  });
+
+  // 归属查询本身失败：归属未知时不能下结论——既不能回 409 taken（可能
+  // 就是当前 Worker 抢到的），也不能当成功跳转。原错误忙、或归属查询抛
+  // 忙 → 503 busy（Worker 重试后重读、查归属落到正确结果）。
+  const lookupBusyCases = [
+    {
+      label: "原错误是锁等待超时、归属查询抛池超时",
+      error: committedLockTimeout,
+      lookup: committedPoolTimeout,
+    },
+    {
+      label: "原错误是普通错误、归属查询抛池超时",
+      error: afterCommitError,
+      lookup: committedPoolTimeout,
+    },
+    {
+      label: "原错误是锁等待超时、归属查询抛普通错误",
+      error: committedLockTimeout,
+      lookup: lookupBoom,
+    },
+  ] as const;
+  it.each(lookupBusyCases)(
+    "claimJob 已提交、$label：503 busy（不是 500，也不是 409 taken），已提交的 Assignment 还在、只有这一个；同一个 Worker 重试后 302 到自己的 Assignment（#3874）",
+    async ({ error, lookup }) => {
+      const { detail, commitLogin } = await loadRoutes();
+      await seedWorkerRouteUsers(workerRouteState.repo!);
+      const job = await seedOpenJob(workerRouteState.repo!);
+      const cookie = await commitLogin(new Request("http://x/"), "worker-1");
+      const restore = await stubGrabCommittedThenThrows(error, lookup);
+      const logged = vi.spyOn(console, "error").mockImplementation(() => {});
+
+      try {
+        const result = (await detail.action(
+          actionArgs(job.id, { Cookie: cookie }, { form: GRAB_FORM }),
+        )) as { data: Record<string, unknown>; init: ResponseInit };
+
+        expect(result.init.status).toBe(503);
+        expect(result.data).toEqual({ busy: true });
+        // 归属没查到：不记「已提交、按成功处理」那条日志。
+        expect(logged).not.toHaveBeenCalled();
+      } finally {
+        logged.mockRestore();
+        restore();
+      }
+      const assignments = await workerRouteState.repo!.listAssignments();
+      expect(assignments).toHaveLength(1);
+      expect(assignments[0].workerId).toBe("worker-1");
+      expect(assignments[0].jobId).toBe(job.id);
+
+      // 503 是可重试的：同一个 Worker 再提交一次（真实 core），这次查得到
+      // 归属，落到他自己的 Assignment——不是 409，也不产生第二个
+      // Assignment。重试时 core 抛的是「已不 open」，这次没有东西出错，
+      // 不记 error 日志。
+      const retryLogged = vi
+        .spyOn(console, "error")
+        .mockImplementation(() => {});
+      let retry: unknown;
+      try {
+        retry = await detail.action(
+          actionArgs(job.id, { Cookie: cookie }, { form: GRAB_FORM }),
+        );
+        expect(retryLogged).not.toHaveBeenCalled();
+      } finally {
+        retryLogged.mockRestore();
+      }
+      expect(retry).toBeInstanceOf(Response);
+      const retried = retry as Response;
+      expect(retried.status).toBe(302);
+      expect(retried.headers.get("Location")).toBe(
+        `/worker/assignments/${assignments[0].id}`,
+      );
+      expect(await workerRouteState.repo!.listAssignments()).toHaveLength(1);
+    },
+  );
+
+  // 两个都不是忙错误：没有可重试的依据，原样抛出（不吞成 503 / 409 /
+  // 302），冒出的是阻断这次请求的归属查询错误。
+  it("claimJob 已提交后抛普通错误、重读是 grabbed、查 Assignment 归属也抛普通错误：原样抛出，不吞成 503 busy、409 taken 或成功跳转（#3874）", async () => {
+    const { detail, commitLogin } = await loadRoutes();
+    await seedWorkerRouteUsers(workerRouteState.repo!);
+    const job = await seedOpenJob(workerRouteState.repo!);
+    const cookie = await commitLogin(new Request("http://x/"), "worker-1");
+    const restore = await stubGrabCommittedThenThrows(
+      afterCommitError,
+      lookupBoom,
+    );
+    const logged = vi.spyOn(console, "error").mockImplementation(() => {});
+
+    try {
+      const caught = await catchThrown(() =>
+        detail.action(
+          actionArgs(job.id, { Cookie: cookie }, { form: GRAB_FORM }),
+        ),
+      );
+      expect(caught).toBe(lookupBoom);
+      expect(logged).not.toHaveBeenCalled();
+    } finally {
+      logged.mockRestore();
+      restore();
+    }
+    const assignments = await workerRouteState.repo!.listAssignments();
+    expect(assignments).toHaveLength(1);
+    expect(assignments[0].workerId).toBe("worker-1");
+    expect(assignments[0].jobId).toBe(job.id);
   });
 
   // #1415：取消 / 过期的单不是「被抢走」——Core 的 grab 对一切非 open 的

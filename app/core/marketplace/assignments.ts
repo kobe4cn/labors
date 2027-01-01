@@ -824,7 +824,18 @@ export function createAssignmentCommands(ctx: MarketplaceContext): AssignmentCom
       // Organization 名下 Job 通知 Member 而不是 orgId（#187）。通知
       // 写入失败不影响 Grab 结果：每个收件人单独兜住，只记一条日志，
       // 一个失败不挡后面的收件人（#536，决定见 #468 的评论）。
-      for (const userId of await recipientsFor(ctx, assignment.requesterId, jobId)) {
+      // 查收件人本身也兜住（#3874）：它在 claimJob 提交之后，高并发下
+      // 撞上连接池超时 / 锁超时时 Assignment 已经写入——往外抛会让抢赢
+      // 的 Worker 看到抢单失败。口径同 publish 失败：只记 error.name。
+      let recipients: string[];
+      try {
+        recipients = await recipientsFor(ctx, assignment.requesterId, jobId);
+      } catch (error) {
+        const errorName = error instanceof Error ? error.name : typeof error;
+        console.error(`notification jobGrabbed ${jobId}: ${errorName}`);
+        return assignment;
+      }
+      for (const userId of recipients) {
         try {
           await notifier.publish(userId, { kind: "jobGrabbed", jobId });
         } catch (error) {
