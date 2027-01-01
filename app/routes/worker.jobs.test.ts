@@ -27,6 +27,7 @@ import { jobFitsWorkerSchedule } from "../worker/available-jobs";
 import { InMemoryIdentityVerificationStore } from "../core/identity-verification";
 import { formatDateTime } from "../i18n/datetime";
 import { countingProxy } from "../test/counting-proxy";
+import { withoutIds } from "../test/without-ids";
 import {
   catchThrown,
   resetWorkerRouteState,
@@ -254,7 +255,13 @@ describe("/worker/jobs loader：可抢列表", () => {
       );
       // 否定断言：街道门牌、邮编与取货凭证仍是 restricted，不进行数据
       //（restricted 字段不下发；区域字段的放开见 ADR 0019）。
-      const rowsText = JSON.stringify(result.rows);
+      // 行里的 job id 是随机 UUID，先去掉再查邮编，否则 id 碰巧含同样
+      // 数字会误报（#3853）。
+      const rowsText = withoutIds(
+        JSON.stringify(result.rows),
+        normal.id,
+        delivery.id,
+      );
       expect(rowsText).not.toContain("128 Ponsonby Road");
       expect(rowsText).not.toContain("1011");
       expect(rowsText).not.toContain("PM-48213");

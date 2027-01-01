@@ -2506,9 +2506,13 @@ describe("/operator/payouts action：发放 Additional Bonus 补写审计（#326
       });
       // 审计只放 ID 与理由：金额不进审计（#3268 Watch out）。行里有
       // 随机 id，先去掉再查，否则 id 碰巧含同样数字会误报（#3853）。
-      expect(
-        withoutIds(JSON.stringify(rows[0]), id, rows[0]!.object!.id),
-      ).not.toContain("2500");
+      const dumped = withoutIds(
+        JSON.stringify(rows[0]),
+        id,
+        rows[0]!.object!.id,
+      );
+      expect(dumped).not.toContain("2500");
+      expect(dumped).not.toContain("25.00");
     } finally {
       uuidSpy.mockRestore();
     }

@@ -487,7 +487,13 @@ describe("refundDispatchRule（advanceToNow 注入 dueRules）", () => {
     expect(logged).not.toContain("refund succeeded but record failed");
     expect(logged).not.toContain("gateway unavailable");
     expect(
-      withoutIds(logged, failedEntry.id, deferredEntry.id, first.job.id),
+      withoutIds(
+        logged,
+        failedEntry.id,
+        deferredEntry.id,
+        first.job.id,
+        first.intentId,
+      ),
     ).not.toContain(String(failedEntry.amount));
 
     clock.advance(3_600_000);
@@ -812,7 +818,13 @@ describe("refundDispatchRule（advanceToNow 注入 dueRules）", () => {
     expect(logged).not.toContain("refund dispatch failed");
     expect(logged).not.toContain(message);
     expect(
-      withoutIds(logged, failedEntry.id, deferredEntry.id, first.job.id),
+      withoutIds(
+        logged,
+        failedEntry.id,
+        deferredEntry.id,
+        first.job.id,
+        first.intentId,
+      ),
     ).not.toContain(String(failedEntry.amount));
 
     clock.advance(3_600_000);
