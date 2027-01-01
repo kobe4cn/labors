@@ -9408,7 +9408,10 @@ test.describe.serial("主链路", () => {
   // mark set」。② admin 改成收藏后，Member 直接 POST 改写 / 撤销得 403，
   // 审计条数不变。③ 个人单上 requester-1 收藏、撤销，审计条数不变。
   // ④ 审计页切中文：两个动作码显示「标记工人（收藏 / 拉黑）」「撤销工人标记」。
-  test("企业单上标记 / 撤销 Worker 写审计：Member 收藏、撤销、拉黑各 +1 条，403 与个人单不写，审计页中英文动作名（#3709）", async ({
+  // #3912：审计只记真实变化——同 kind 再标（收藏后再 POST 收藏、拉黑后
+  // 再 POST 拉黑）、没有标记时撤销（停在旧页面上的提交）都照常 302，审计
+  // 条数不变。
+  test("企业单上标记 / 撤销 Worker 写审计：Member 收藏、撤销、拉黑各 +1 条，同 kind 重标与无标记撤销不写，403 与个人单不写，审计页中英文动作名（#3709、#3912）", async ({
     browser,
   }) => {
     const orgName = "E2E Org Mark Audit 3709 Ltd";
@@ -9463,6 +9466,20 @@ test.describe.serial("主链路", () => {
         "—",
       ]);
     const removeButton = (p: Page) => p.getByRole("button", { name: "Remove" });
+    // 直接 POST 工单页的标记表单（模拟停在旧页面上的提交），返回 fetch 的
+    // 响应类型：302 在 redirect: "manual" 下是 opaqueredirect。
+    const postMark = (p: Page, fields: Record<string, string>) =>
+      p.evaluate(
+        async (body) =>
+          (
+            await fetch(location.pathname, {
+              method: "POST",
+              body: new URLSearchParams(body),
+              redirect: "manual",
+            })
+          ).type,
+        { markWorkerSeq: "1", ...fields },
+      );
 
     const memberContext = await browser.newContext({
       baseURL: process.env.E2E_BASE_URL,
@@ -9492,6 +9509,13 @@ test.describe.serial("主链路", () => {
       await operator.reload();
       await expectLatest(operator, memberName, "Worker mark set");
 
+      // #3912：同 kind 再收藏一次 → 仍 302，审计条数不变。
+      before = await auditCount();
+      expect(
+        await postMark(memberPage, { intent: "markWorker", kind: "favorite" }),
+      ).toBe("opaqueredirect");
+      expect(await auditCount()).toBe(before);
+
       // 撤销 → +1「Worker mark removed」。
       before = await auditCount();
       await waitForHydration(memberPage);
@@ -9510,10 +9534,25 @@ test.describe.serial("主链路", () => {
       await expect.poll(auditCount).toBe(before + 1);
       await operator.reload();
       await expectLatest(operator, memberName, "Worker mark set");
+      // #3912：同 kind 再拉黑一次 → 仍 302，审计条数不变。
+      before = await auditCount();
+      expect(
+        await postMark(memberPage, { intent: "markWorker", kind: "block" }),
+      ).toBe("opaqueredirect");
+      expect(await auditCount()).toBe(before);
       // 收尾本步：Member 撤掉自己的拉黑（+1 条 remove），给下一步留空。
       await waitForHydration(memberPage);
+      before = await auditCount();
       await removeButton(memberPage).click();
       await expect(block).toBeVisible();
+      await expect.poll(auditCount).toBe(before + 1);
+      // #3912：已经没有标记时再撤销（停在旧页面上的 Remove）→ 仍 302，
+      // 审计条数不变。
+      before = await auditCount();
+      expect(await postMark(memberPage, { intent: "unmarkWorker" })).toBe(
+        "opaqueredirect",
+      );
+      expect(await auditCount()).toBe(before);
 
       // ② admin 的收藏 Member 改不了：POST 改写 / 撤销 403，审计条数不变。
       await repo.setRequesterMark(
