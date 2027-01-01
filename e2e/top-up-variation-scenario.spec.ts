@@ -450,9 +450,11 @@ test("场景：批准后不付款、窗口超时写 expiredUnpaid，两端显示
         await openShotContext(await workerContext.storageState())
       ).newPage();
       await shotWorker.goto(assignmentPath);
-      const shotHeading = shotWorker
-        .getByRole("heading", { level: 3, name: status })
-        .first();
+      // 不加 .first()：先取第一个再数个数恒为 1，拦不住页面上重复的标题
+      const shotHeading = shotWorker.getByRole("heading", {
+        level: 3,
+        name: status,
+      });
       await expect(shotHeading).toHaveCount(1);
       await takeShot(
         testInfo,
