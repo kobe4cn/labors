@@ -92,7 +92,8 @@ type LoaderData = {
     reason: string;
   }>;
   /** 裁决驳回留痕（#3670）：名字与时间已在 loader 拼好；非 split 的
-   *  裁决没有拆分比例，workerBps 为 null；按发生顺序（seq 升序）下发。 */
+   *  裁决没有拆分比例，workerBps 为 null；按发生顺序（seq 升序）下发。
+   *  reason 是驳回时填的原因（#3815），没有原因的留痕下发 null。 */
   verdictRejections: Array<{
     rejectedByName: string;
     rejectedAt: string;
@@ -100,6 +101,7 @@ type LoaderData = {
     submittedByName: string;
     submittedAt: string;
     workerBps: number | null;
+    reason: string | null;
   }>;
   evidence: {
     photos: Array<{ src: string }>;
@@ -202,7 +204,8 @@ const FULL: LoaderData = {
   ],
   // 裁决驳回留痕（#3670）：两条、按发生顺序——先交的 split 40% 被
   // Operator 2 驳回，改交 payWorker 后又被 Operator 3 驳回；提交人都是
-  // Operator 1（与驳回人不同，两列名字对得上号）。
+  // Operator 1（与驳回人不同，两列名字对得上号）。第一条带原因
+  // （#3815）；第二条是没有原因的旧留痕（reason 下发 null）。
   verdictRejections: [
     {
       rejectedByName: "Operator 2",
@@ -211,6 +214,7 @@ const FULL: LoaderData = {
       workerBps: 4000,
       submittedByName: "Operator 1",
       submittedAt: "14 Dec, 13:30",
+      reason: "Split share does not match the photos",
     },
     {
       rejectedByName: "Operator 3",
@@ -219,6 +223,7 @@ const FULL: LoaderData = {
       workerBps: null,
       submittedByName: "Operator 1",
       submittedAt: "14 Dec, 14:00",
+      reason: null,
     },
   ],
   evidence: {
@@ -780,7 +785,7 @@ describe("/operator/disputes/:assignmentId 渲染（en）", () => {
 
   // #3670：驳回记录卡片。区块断言先切出卡片范围（从它的 <h2> 到下一个
   // <h2>），单元格按固定值与出现位置断言（写法同上面的 Bad-faith 卡片）。
-  it("Verdict rejections（#3670）：卡片在 Bad-faith 与完工证据之间，两行按发生顺序渲染，五列表头齐全", () => {
+  it("Verdict rejections（#3670）：卡片在 Bad-faith 与完工证据之间，两行按发生顺序渲染，六列表头齐全（含「原因」，#3815）", () => {
     const html = renderPage(FULL);
 
     // 卡片位置：Bad-faith 之后、完工证据之前。
@@ -791,12 +796,17 @@ describe("/operator/disputes/:assignmentId 渲染（en）", () => {
       html.indexOf(">Completion evidence</h2>"),
     );
     const section = sectionOf(html, "Verdict rejections");
-    // 五列表头按 <th> 断言。
+    // 六列表头按 <th> 断言，顺序照列定义（原因排在最后）：数一遍 <th>，
+    // 列被挪位、漏掉或多出来都会红（带空白匹配：<thead> 也以 <th 开头）。
+    expect(section.match(/<th\s/g)).toHaveLength(6);
     expect(section).toContain(">Rejected by</th>");
     expect(section).toContain(">Rejected at</th>");
     expect(section).toContain(">Rejected ruling</th>");
     expect(section).toContain(">Submitted by</th>");
     expect(section).toContain(">Submitted at</th>");
+    // 「Reason」表头只在驳回记录卡片里数：同页 Bad-faith 表也有同名的
+    // Reason 列（#3673 拆 3 的坑），不限定卡片会数成两个。
+    expect(section.split(">Reason</th>").length - 1).toBe(1);
     // 第一行（先发生的 split 40%）：驳回人、驳回时间、被驳回裁决（种类
     // 与比例共用裁决文案）、提交人、提交时间。
     expect(section).toContain(">Operator 2</td>");
@@ -817,6 +827,62 @@ describe("/operator/disputes/:assignmentId 渲染（en）", () => {
     );
     // 空态文案在有数据时不出现。
     expect(section).not.toContain(">No verdict rejections.<");
+  });
+
+  // #3673 拆 3（#3815）：驳回记录的「原因」列。按行断言——原因文本和
+  // 空值文案各在自己的行里，不串行；先断言行数，再做单元格断言（#1101）。
+  it("驳回记录的原因列（#3815）：带原因的留痕显示原文（截断 + title 全文），没有原因的旧留痕显示完整的空值文案", () => {
+    const html = renderPage(FULL);
+    const section = sectionOf(html, "Verdict rejections");
+    const rows = section.slice(section.indexOf("<tbody")).split("<tr").slice(1);
+    expect(rows).toHaveLength(2);
+    /** 一行的单元格：split 后第一段是 <tr …>，其余每段一个 <td…>。 */
+    const cellsOf = (row: string) => row.split("<td").slice(1);
+
+    // 第一行（带原因）：六个单元格，第六格是原因原文，套在截断层里，
+    // title 是完整原因（截断后悬停看全文）。
+    const withReason = cellsOf(rows[0]!);
+    expect(withReason).toHaveLength(6);
+    expect(withReason[5]).toContain(
+      ">Split share does not match the photos</span></td>",
+    );
+    expect(withReason[5]).toContain(
+      'title="Split share does not match the photos"',
+    );
+    expect(withReason[5]).not.toContain("no reason recorded");
+
+    // 第二行（旧留痕，reason 为 null）：第六格是完整的空值文案；空值
+    // 不加 title（悬停提示只会重复同一段文字）。
+    const withoutReason = cellsOf(rows[1]!);
+    expect(withoutReason).toHaveLength(6);
+    expect(withoutReason[5]).toContain(
+      ">— (no reason recorded)</span></td>",
+    );
+    expect(withoutReason[5]).not.toContain("title=");
+    expect(withoutReason[5]).not.toContain(
+      "Split share does not match the photos",
+    );
+
+    // 空值文案整张卡片恰好一次（只有一条没有原因的留痕）。
+    expect(
+      section.split(">— (no reason recorded)</span></td>").length - 1,
+    ).toBe(1);
+  });
+
+  it("驳回原因里的 HTML 特殊字符被转义（#3815，同 #2213）：< 与 & 按文本显示，title 属性里同样转义", () => {
+    const html = renderPage({
+      ...FULL,
+      verdictRejections: [
+        { ...FULL.verdictRejections[0]!, reason: "<script> & friends" },
+      ],
+    });
+    const section = sectionOf(html, "Verdict rejections");
+    // renderToStaticMarkup 的转义：& → &amp;，< → &lt;。
+    expect(section).toContain("&lt;script&gt; &amp; friends</span></td>");
+    expect(section).toContain('title="&lt;script&gt; &amp; friends"');
+    expect(section).not.toContain("<script>");
+    // 带原因的行不显示空值文案。
+    expect(section).not.toContain("no reason recorded");
   });
 
   it("撤销表单只在标记中出现（#1324 拆 3/3）：已撤销 / 没记录时不渲染", () => {
@@ -2286,6 +2352,15 @@ describe("/operator/disputes/:assignmentId 渲染（zh-CN）", () => {
     expect(vrSection).toContain(">被驳回的裁决</th>");
     expect(vrSection).toContain(">提交人</th>");
     expect(vrSection).toContain(">提交时间</th>");
+    // 原因列（#3815）：zh-CN 表头；带原因的行照原样显示（原因只存原文，
+    // 不翻译），没有原因的旧留痕显示中文空值文案，恰好一次。
+    expect(vrSection.split(">原因</th>").length - 1).toBe(1);
+    expect(vrSection).toContain(
+      ">Split share does not match the photos</span></td>",
+    );
+    expect(
+      vrSection.split(">—（未记录原因）</span></td>").length - 1,
+    ).toBe(1);
     expect(vrSection).toContain(">按比例拆分 · 工人份额 40%</td>");
     expect(vrSection).toContain(">Operator 2</td>");
     expect(html).not.toContain(">暂无驳回记录。<");

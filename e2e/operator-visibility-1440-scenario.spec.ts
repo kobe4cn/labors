@@ -2,7 +2,8 @@
 // 用导航和点击进入（forbidDirectNavigation，写法同 warranty-walkthrough）。
 // 财务 Operator 依次走：
 //   1. 侧栏 Dispute 队列 → 证据页 → 点「Reject ruling」→ 回到证据页看到
-//      「Verdict rejections」恰好一行（#3670 的卡片）；
+//      「Verdict rejections」恰好一行（#3670 的卡片），「原因」单元格是
+//      刚填的原因（#3815）；
 //   2. 侧栏 Jobs → 点标题进做过另派返修的 Job 详情 → 事件记录有
 //      「Repair reassigned」「Reassigned repair submitted」各一行（#3671）；
 //   3. 侧栏 Audit log、Settings（进 /operator/categories）：页面不横滚、
@@ -200,17 +201,17 @@ test("财务 Operator 1440×900 走查驳回记录、另派事件、审计与 Ca
       rulingCard.getByText("Not ruled", { exact: true }),
     ).toBeVisible();
 
-    // 驳回记录卡片（#3670）：恰好一行，驳回人是本场财务的显示名。
+    // 驳回记录卡片（#3670）：恰好一行，驳回人是本场财务的显示名，
+    // 「原因」单元格（第六格）是刚在页面上填的原因（#3815）。
     const rejectionCard = cardOf(page, "Verdict rejections");
     await expect(rejectionCard).toHaveCount(1);
     const rejectionRows = rejectionCard.locator("tbody tr");
     await expect(rejectionRows).toHaveCount(1);
-    await expect(rejectionRows.first().locator("td").nth(0)).toHaveText(
-      "Ops Finance 3672",
-    );
-    await expect(rejectionRows.first().locator("td").nth(2)).toHaveText(
-      "Pay worker in full",
-    );
+    const rejectionCells = rejectionRows.first().locator("td");
+    await expect(rejectionCells).toHaveCount(6);
+    await expect(rejectionCells.nth(0)).toHaveText("Ops Finance 3672");
+    await expect(rejectionCells.nth(2)).toHaveText("Pay worker in full");
+    await expect(rejectionCells.nth(5)).toHaveText(REJECT_REASON);
     await assertNoHorizontalOverflow(page);
     await expectLastColumnHeaderInViewport(page);
     await takeShot(testInfo, "3672-scenario-02-verdict-rejection.png", page);

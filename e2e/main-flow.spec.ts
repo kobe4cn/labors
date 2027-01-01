@@ -28423,7 +28423,8 @@ test.describe.serial("主链路", () => {
     // 提交一次 40% 拆分裁决，页面打开时还没有驳回，证据页 loader 下发的
     // verdictRejections 是空数组；operator-1（finance）驳回后 operator-2
     // 改交全额付 Worker，reload 后 loader 下发恰好一条驳回记录（驳回人、
-    // 提交人按显示名，被驳回裁决的种类与比例），页面由 #3670 的
+    // 提交人按显示名，被驳回裁决的种类与比例；门面驳回不带原因，reason
+    // 下发 null 而不是缺键，#3815），页面由 #3670 的
     // 「Verdict rejections」卡片展示。门面驳回不写审计，不影响后面审计页
     // 的断言。
     await submitMoneyVerdict("operator-2", assignment.id, {
@@ -28474,6 +28475,7 @@ test.describe.serial("主链路", () => {
         workerBps: 4000,
         submittedByName: "Operator 2",
         submittedAt: expect.any(String),
+        reason: null,
       },
     ]);
 

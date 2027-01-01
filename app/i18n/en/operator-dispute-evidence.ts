@@ -127,13 +127,14 @@ export default {
   "operator.disputeEvidence.badFaith.action.revoke": "Revoke",
   "operator.disputeEvidence.badFaith.empty": "No flag or revocation records.",
   // Verdict rejections card (#3670, DSP-012): every rejected finance
-  // confirmation on this dispute, in the order they happened. The
-  // rejection reason is stored (#3814) but not shown, so the table has
-  // five columns only; the rejected ruling reuses the verdict wording
-  // (kind and, for splits, the worker share). Header
+  // confirmation on this dispute, in the order they happened, with the
+  // rejection reason as the sixth column (#3815); a record without a
+  // reason shows the fixed "none" wording. The rejected ruling reuses the
+  // verdict wording (kind and, for splits, the worker share). Header
   // wording avoids the bare "By" / "Time" of the Bad-faith table on
   // purpose: e2e locators and negative assertions must stay scoped to
-  // the card.
+  // the card ("Reason" is shared with that table, so scoping is the only
+  // way to tell the two apart).
   "operator.disputeEvidence.section.verdictRejections": "Verdict rejections",
   "operator.disputeEvidence.verdictRejections.empty": "No verdict rejections.",
   "operator.disputeEvidence.verdictRejections.column.rejectedBy":
@@ -146,6 +147,9 @@ export default {
     "Submitted by",
   "operator.disputeEvidence.verdictRejections.column.submittedAt":
     "Submitted at",
+  "operator.disputeEvidence.verdictRejections.column.reason": "Reason",
+  "operator.disputeEvidence.verdictRejections.reason.none":
+    "— (no reason recorded)",
   // Revoke form (#1324, part 3/3): shown in the card while the flag is
   // active; reason help text is shared with the verdict form's reason
   // (form.badFaith.reasonHelp). The success notice is brought back via a
