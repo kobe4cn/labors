@@ -818,13 +818,17 @@ export async function loader({ request, params }: Route.LoaderArgs) {
   // 录上），取消后派发按可退余额封顶、只退了剩余部分，其余写成差额
   // 记录——这部分发单方实际已拿回，按行序把各行差额抵扣成「已退」，
   // 抵扣后仍剩的才显示「不会自动退回」，与 Stripe 实际到账、运营 Totals
-  // 一致（#3187：Grab 后取消卡与开工后放弃提示同样抵扣）。只在退款卡、
-  // Grab 后取消卡或放弃提示有差额记录时才查（没有差额就没有要抵扣的，
+  // 一致（#3187：Grab 后取消卡与开工后放弃提示同样抵扣；#3850：降价
+  // 退款卡同样抵扣，与原退款卡口径一致）。只在退款卡、Grab 后取消卡、
+  // 放弃提示或降价退款卡有差额记录时才查（没有差额就没有要抵扣的，
   // 现有查库次数不变），一次查询、只按本 Job 差额分录的 PI（次数不随
   // 全表增长，#1101）。
   const externalByIntent = new Map<string, Cents>();
   if (
-    (refundCard !== null || postGrabCancelBase !== null || abandoned) &&
+    (refundCard !== null ||
+      postGrabCancelBase !== null ||
+      abandoned ||
+      priceReductionGroups.length > 0) &&
     outcomes.shortfalls.length > 0
   ) {
     // 财务已登记的网关外退款（registerExternalRefund，#2093/#2274）会
@@ -849,28 +853,112 @@ export async function loader({ request, params }: Route.LoaderArgs) {
     }
   }
   // 一条分录 → 抵扣行（#3127/#3187）：三格网关结果 + 该行配对的差额分录
-  // PI，写法在退款卡、Grab 后取消卡、放弃提示三处相同。
+  // PI，写法在退款卡、Grab 后取消卡、放弃提示、降价退款卡四处相同。
   const offsetLine = (line: RefundCardLine): RefundLineWithIntent => ({
     display: refundLineOf(line, outcomes),
     paymentIntentId: shortfallIntentOf(line, outcomes),
+  });
+  // 网关外退款共用一次分配（#3850）：降价退款行与取消 / 过期 / 放弃的
+  // 退款行可能同时有差额（如降价退派发失败，运营又在 Stripe 后台把这笔
+  // 直接退了），同一笔网关外退款只能抵一处。降价组的行放前、互斥的三张
+  // 卡（原退款卡 / Grab 后取消卡 / 放弃提示，每次请求最多命中一张）的行
+  // 放后，拼成一个列表只调一次 offsetExternalRefunds（同一 PI 的额度在
+  // 行间递减，#3323），再按构造行序切回各卡。行序按时间先后：降价只发
+  // 生在 Grab 前，必然早于取消 / 过期 / 放弃的退款；测试里时钟不走，降
+  // 价与取消的分录 at 可能相同，同时刻也排降价在前。
+  const priceReductionOffsetLines = priceReductionGroups.map((group) => ({
+    at: group.at,
+    jobPrice:
+      group.jobPrice === null
+        ? null
+        : { cents: group.jobPrice.cents, ...offsetLine(group.jobPrice) },
+    serviceFee:
+      group.serviceFee === null
+        ? null
+        : { cents: group.serviceFee.cents, ...offsetLine(group.serviceFee) },
+  }));
+  const refundCardOffsetLines =
+    refundCard === null
+      ? []
+      : [
+          offsetLine(refundCard.jobPrice),
+          offsetLine(refundCard.serviceFee),
+          offsetLine(refundCard.paymentFee),
+        ];
+  const postGrabCancelOffsetLines =
+    postGrabCancelBase === null
+      ? []
+      : postGrabCancelBase.refundLines.map(offsetLine);
+  const abandonedOffsetLine = (() => {
+    if (!abandoned) return null;
+    const line = abandonmentRefundLine(job.id, ledger);
+    return line === null ? null : offsetLine(line);
+  })();
+  const offsetDisplays = offsetExternalRefunds(
+    [
+      ...priceReductionOffsetLines.flatMap((group) =>
+        [group.jobPrice, group.serviceFee].flatMap((line) =>
+          line === null ? [] : [line],
+        ),
+      ),
+      ...refundCardOffsetLines,
+      ...postGrabCancelOffsetLines,
+      ...(abandonedOffsetLine === null ? [] : [abandonedOffsetLine]),
+    ],
+    externalByIntent,
+  );
+  // 按构造行序取回各卡抵扣后的行（offsetExternalRefunds 一行进一行出）。
+  let offsetAt = 0;
+  const nextDisplay = (): RefundLineDisplay => {
+    const display = offsetDisplays[offsetAt];
+    if (display === undefined) {
+      throw new Error("offsetExternalRefunds 返回的行数少于输入");
+    }
+    offsetAt += 1;
+    return display;
+  };
+  // 降价退款按网关结果拆三格（#3702，REF-007/REF-051）：每组一次降价，
+  // 两行各自拆（写法同下面的 Variation 退款卡），合计是两条分录金额之
+  // 和（支付手续费降价不退，ADR 0033 §6）。时间在服务端按阅读者语言格
+  // 式化（loader 数据要过 JSON 序列化），atMs 供组件当 React key。每行
+  // 另带 externalRefundedCents（#3850）：网关外退款抵扣额 = 抵扣前后
+  // refundedCents 之差（抵扣只从「不会自动退回」挪进「已退」，三格之
+  // 和不变），页面把「已退」拆成「已退 / 已在 Stripe 直接退回」两格。
+  const priceReductionRefunds = priceReductionOffsetLines.map((group) => {
+    const toLine = (
+      line: ({ cents: number } & RefundLineWithIntent) | null,
+    ) => {
+      if (line === null) return null;
+      const display = nextDisplay();
+      return {
+        cents: line.cents,
+        ...display,
+        externalRefundedCents:
+          display.refundedCents - line.display.refundedCents,
+      };
+    };
+    return {
+      atMs: group.at.getTime(),
+      atText: formatDateTime(group.at, lang),
+      jobPrice: toLine(group.jobPrice),
+      serviceFee: toLine(group.serviceFee),
+      totalCents:
+        (group.jobPrice?.cents ?? 0) + (group.serviceFee?.cents ?? 0),
+    };
   });
   const refund =
     refundCard === null
       ? null
       : (() => {
           // 三行按退款卡行序（Job price → Service Fee → Payment Fee）
-          // 依次抵扣；每个 PI 的剩余额度在行间递减（offsetExternalRefunds
-          // 的纯函数语义）。没有网关外退款时 externalByIntent 为空、
-          // 三行原样返回，与既有行为一致。
-          const lines = [
-            offsetLine(refundCard.jobPrice),
-            offsetLine(refundCard.serviceFee),
-            offsetLine(refundCard.paymentFee),
+          // 依次抵扣（与降价组共用上面那一次分配，见 offsetDisplays）。
+          // 没有网关外退款时 externalByIntent 为空、三行原样返回，与
+          // 既有行为一致。
+          const [jobPrice, serviceFee, paymentFee] = [
+            nextDisplay(),
+            nextDisplay(),
+            nextDisplay(),
           ];
-          const [jobPrice, serviceFee, paymentFee] = offsetExternalRefunds(
-            lines,
-            externalByIntent,
-          );
           // 网关外已退合计（#3718，REF-035 方案 A）：每行的抵扣额是抵
           // 扣前后 refundedCents 之差（抵扣只从「不会自动退回」挪进
           // 「已退」，processingCents 不动），三行合计下发给 Refunded
@@ -880,7 +968,10 @@ export async function loader({ request, params }: Route.LoaderArgs) {
             jobPrice.refundedCents +
             serviceFee.refundedCents +
             paymentFee.refundedCents -
-            lines.reduce((sum, line) => sum + line.display.refundedCents, 0);
+            refundCardOffsetLines.reduce(
+              (sum, line) => sum + line.display.refundedCents,
+              0,
+            );
           return { jobPrice, serviceFee, paymentFee, externalRefundedCents };
         })();
   // 开始前放弃退回的 Variation 三项按网关结果拆三格（#3049）：每组一次
@@ -903,24 +994,6 @@ export async function loader({ request, params }: Route.LoaderArgs) {
         (group.amount?.cents ?? 0) +
         (group.serviceFee?.cents ?? 0) +
         (group.paymentFee?.cents ?? 0),
-    };
-  });
-  // 降价退款按网关结果拆三格（#3702，REF-007/REF-051）：每组一次降价，
-  // 两行各自拆（写法同上面的 Variation 退款卡），合计是两条分录金额之
-  // 和（支付手续费降价不退，ADR 0033 §6）。时间在服务端按阅读者语言
-  // 格式化（loader 数据要过 JSON 序列化），atMs 供组件当 React key。
-  const priceReductionRefunds = priceReductionGroups.map((group) => {
-    const toLine = (line: RefundCardLine | null) =>
-      line === null
-        ? null
-        : { cents: line.cents, ...refundLineOf(line, outcomes) };
-    return {
-      atMs: group.at.getTime(),
-      atText: formatDateTime(group.at, lang),
-      jobPrice: toLine(group.jobPrice),
-      serviceFee: toLine(group.serviceFee),
-      totalCents:
-        (group.jobPrice?.cents ?? 0) + (group.serviceFee?.cents ?? 0),
     };
   });
   // 「已批准 Variation」一节里前任 Assignment 已退款的 Variation 行
@@ -949,18 +1022,14 @@ export async function loader({ request, params }: Route.LoaderArgs) {
     );
   // Grab 后取消卡的退回行按网关结果拆两格加总（#1876）：金额口径仍是
   // 账本分录的合计，多笔分录逐行配对后相加。有网关外退款时按行序抵扣
-  //（#3187，同上面的退款卡）——全部行一次传给 offsetExternalRefunds：
-  // 同一 PI 的额度要在行间递减，逐行单独调用会重复抵。只下发金额数字
-  //（loader 数据要过 JSON 序列化）。
+  //（#3187，同上面的退款卡；#3850 起与降价组共用一次分配，见上面的
+  // offsetDisplays）。只下发金额数字（loader 数据要过 JSON 序列化）。
   const postGrabCancel = (() => {
     if (postGrabCancelBase === null) return null;
     let refundedCents = 0;
     let processingCents = 0;
     let notAutoRefundedCents = 0;
-    for (const display of offsetExternalRefunds(
-      postGrabCancelBase.refundLines.map(offsetLine),
-      externalByIntent,
-    )) {
+    for (const display of postGrabCancelOffsetLines.map(() => nextDisplay())) {
       refundedCents += display.refundedCents;
       processingCents += display.processingCents;
       notAutoRefundedCents += display.notAutoRefundedCents;
@@ -987,19 +1056,18 @@ export async function loader({ request, params }: Route.LoaderArgs) {
   // 在途，不夸大成处理中。
   const abandonedAfterStartHint = (() => {
     if (!abandoned) return null;
-    const line = abandonmentRefundLine(job.id, ledger);
-    if (line === null) {
+    // 退款分录上面已取过一次（abandonedOffsetLine），不重复扫账本。
+    if (abandonedOffsetLine === null) {
       return {
         status: "refunded" as const,
         refundedCents: 0,
         notAutoRefundedCents: 0,
       };
     }
-    // 有网关外退款时同样抵扣（#3187，方案与口径同上面的退款卡）
-    const [display] = offsetExternalRefunds(
-      [offsetLine(line)],
-      externalByIntent,
-    );
+    // 有网关外退款时同样抵扣（#3187，方案与口径同上面的退款卡；#3850
+    // 起与降价组共用一次分配，抵扣行排在降价组之后，见上面的
+    // abandonedOffsetLine）
+    const display = nextDisplay();
     let status: "refunded" | "processing" | "partial";
     if (display.processingCents > 0) {
       status = "processing";
@@ -5172,7 +5240,9 @@ export default function RequesterJobDetailPage() {
           行：Job 价格与 Service Fee（支付手续费降价不退，ADR 0033 §6），
           金额与分录一致、合计是两条分录金额之和。每行按网关结果显示已
           退 / 处理中（#2975），有差额记录（终态，#2335）的行另标不会自
-          动退回；组按降价时间先后排列。 */}
+          动退回；网关外退过款的差额按 #3850 抵扣，「已退」再拆出「已在
+          Stripe 直接退回」（口径同 Refunded 卡的合计拆分）；组按降价时
+          间先后排列。 */}
       {priceReductionRefunds.length > 0 && (
         <Card>
           <h2 className="text-base font-semibold">
@@ -5201,7 +5271,14 @@ export default function RequesterJobDetailPage() {
                         <span className="flex flex-col items-end gap-0.5">
                           {(
                             [
-                              { status: t(lang, "requester.jobDetail.variationRefund.refundedLabel"), cents: line.refundedCents },
+                              // 「已退」按网关外退款抵扣拆成两格（#3850，
+                              // 口径照 Refunded 卡的合计拆分）：平台退的
+                              // 部分与已在 Stripe 直接退回的部分，之和仍
+                              // 等于该行已退；零格由下面的 filter 挡掉，
+                              // 「已在 Stripe 直接退回」只在抵扣额 > 0
+                              // 时出现。
+                              { status: t(lang, "requester.jobDetail.variationRefund.refundedLabel"), cents: line.refundedCents - line.externalRefundedCents },
+                              { status: t(lang, "requester.jobDetail.refundTotal.outsideStripe"), cents: line.externalRefundedCents },
                               { status: t(lang, "requester.jobDetail.variationRefund.processingLabel"), cents: line.processingCents },
                               { status: t(lang, "requester.jobDetail.variationRefund.notAutoRefundedLabel"), cents: line.notAutoRefundedCents },
                             ] as const

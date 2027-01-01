@@ -309,8 +309,8 @@ const DETAIL_BASE = {
   priceReductionRefunds: [] as {
     atMs: number;
     atText: string;
-    jobPrice: VariationRefundLineData | null;
-    serviceFee: VariationRefundLineData | null;
+    jobPrice: PriceReductionRefundLineData | null;
+    serviceFee: PriceReductionRefundLineData | null;
     totalCents: number;
   }[],
 };
@@ -322,6 +322,14 @@ type VariationRefundLineData = {
   refundedCents: number;
   processingCents: number;
   notAutoRefundedCents: number;
+};
+
+/** #3702 降价退款卡的一行（#3850 起恒带 externalRefundedCents：同
+ *  PaymentIntent 上 succeeded 网关外退款的抵扣额，页面把「已退」拆出
+ *  「已在 Stripe 直接退回」格；Variation 行没有网关外抵扣，不带这一
+ *  格）。 */
+type PriceReductionRefundLineData = VariationRefundLineData & {
+  externalRefundedCents: number;
 };
 
 /** #1614 loader 下发的一条打回记录：原因原文与原文语言、按阅读者语言
@@ -6015,12 +6023,14 @@ describe("/requester/jobs/:jobId 渲染：降价退款卡（#3702，en）", () =
       refundedCents: 0,
       processingCents: 2000,
       notAutoRefundedCents: 0,
+      externalRefundedCents: 0,
     },
     serviceFee: {
       cents: 100,
       refundedCents: 0,
       processingCents: 100,
       notAutoRefundedCents: 0,
+      externalRefundedCents: 0,
     },
     totalCents: 2100,
   };
@@ -6094,12 +6104,14 @@ describe("/requester/jobs/:jobId 渲染：降价退款卡（#3702，en）", () =
             refundedCents: 2000,
             processingCents: 0,
             notAutoRefundedCents: 0,
+            externalRefundedCents: 0,
           },
           serviceFee: {
             cents: 100,
             refundedCents: 100,
             processingCents: 0,
             notAutoRefundedCents: 0,
+            externalRefundedCents: 0,
           },
         },
       ],
@@ -6135,6 +6147,7 @@ describe("/requester/jobs/:jobId 渲染：降价退款卡（#3702，en）", () =
             refundedCents: 800,
             processingCents: 0,
             notAutoRefundedCents: 1200,
+            externalRefundedCents: 0,
           },
         },
       ],
@@ -6147,6 +6160,46 @@ describe("/requester/jobs/:jobId 渲染：降价退款卡（#3702，en）", () =
       "NZ$8.00",
       "Will not be refunded automatically",
       "NZ$12.00",
+      "Service Fee",
+      "Refund processing",
+      "NZ$1.00",
+      "Refund total",
+      "NZ$21.00",
+    ]);
+  });
+
+  it("网关外退款抵扣的行：「已退」拆出「Refunded directly in Stripe」格，之和仍等于该行已退（#3850）", () => {
+    const html = renderDetail({
+      ...DETAIL,
+      status: "open",
+      canEdit: false,
+      canCancel: false,
+      priceReductionRefunds: [
+        {
+          ...PROCESSING_GROUP,
+          jobPrice: {
+            cents: 2000,
+            refundedCents: 1300,
+            processingCents: 0,
+            notAutoRefundedCents: 700,
+            externalRefundedCents: 800,
+          },
+        },
+      ],
+    });
+
+    // 平台已退 NZ$5.00 + 已在 Stripe 直接退回 NZ$8.00 = 该行已退合计
+    // NZ$13.00（三格之和不变）；「已在 Stripe 直接退回」只在抵扣额
+    // 大于 0 时出现，下一格才是真正的差额。
+    expect(rowTexts(priceReductionCardOf(html))).toEqual([
+      "1 Jan 2027, 9:00 am",
+      "Job price",
+      "Refunded",
+      "NZ$5.00",
+      "Refunded directly in Stripe",
+      "NZ$8.00",
+      "Will not be refunded automatically",
+      "NZ$7.00",
       "Service Fee",
       "Refund processing",
       "NZ$1.00",
@@ -6171,12 +6224,14 @@ describe("/requester/jobs/:jobId 渲染：降价退款卡（#3702，en）", () =
             refundedCents: 1000,
             processingCents: 0,
             notAutoRefundedCents: 0,
+            externalRefundedCents: 0,
           },
           serviceFee: {
             cents: 50,
             refundedCents: 50,
             processingCents: 0,
             notAutoRefundedCents: 0,
+            externalRefundedCents: 0,
           },
           totalCents: 1050,
         },
@@ -6215,12 +6270,14 @@ describe("/requester/jobs/:jobId 渲染：降价退款卡（#3702，zh-CN）", (
               refundedCents: 2000,
               processingCents: 0,
               notAutoRefundedCents: 0,
+              externalRefundedCents: 0,
             },
             serviceFee: {
               cents: 100,
               refundedCents: 0,
               processingCents: 100,
               notAutoRefundedCents: 0,
+              externalRefundedCents: 0,
             },
             totalCents: 2100,
           },

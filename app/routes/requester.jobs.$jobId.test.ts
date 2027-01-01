@@ -7145,6 +7145,8 @@ describe("/requester/jobs/:jobId loader：改价 / 取消数据（#394）", () =
     refundedCents: number;
     processingCents: number;
     notAutoRefundedCents: number;
+    /** #3850：同 PI 上 succeeded 网关外退款对本行的抵扣额。 */
+    externalRefundedCents: number;
   };
   type PriceReductionLoaderData = {
     status: string;
@@ -7215,12 +7217,14 @@ describe("/requester/jobs/:jobId loader：改价 / 取消数据（#394）", () =
       refundedCents: 1000,
       processingCents: 0,
       notAutoRefundedCents: 0,
+      externalRefundedCents: 0,
     });
     expect(after.priceReductionRefunds[0]!.serviceFee).toEqual({
       cents: 50,
       refundedCents: 50,
       processingCents: 0,
       notAutoRefundedCents: 0,
+      externalRefundedCents: 0,
     });
   });
 
@@ -7289,6 +7293,200 @@ describe("/requester/jobs/:jobId loader：改价 / 取消数据（#394）", () =
       serviceFee: { cents: 50 },
       totalCents: 1050,
     });
+  });
+
+  // 网关外退款对降价退款行的读时抵扣（#3850）：降价退派发失败（差额
+  // 记录）后，运营又在 Stripe 后台对同一 PaymentIntent 直接退了这笔，
+  // 降价卡要与原退款卡同一口径——succeeded 的网关外退款按行抵扣成
+  // 「已在 Stripe 直接退回」，pending 的不抵。
+  /** 给降价的两条差价分录各写一条差额记录（分文未退，全成差额）。 */
+  async function recordPriceReductionShortfalls(jobId: string) {
+    const repo = workerRouteState.repo!;
+    for (const entry of await plainRefundEntries(jobId)) {
+      await repo.recordGatewayRefundShortfall({
+        ledgerEntryId: entry.id,
+        jobId,
+        paymentIntentId: "pi_1",
+        entryAmount: entry.amount,
+        refundedAmount: 0,
+        shortfall: entry.amount,
+      });
+    }
+  }
+
+  it("降价退款派发失败 + 同 PI 上 succeeded 网关外退款 10.50：两行都抵成已在 Stripe 直接退回，没有不会自动退回（#3850）", async () => {
+    const { requesterJobDetail, commitLogin, marketplace } = await loadRoutes();
+    const job = await publishMyJob(marketplace);
+    // 12000 → 11000：降价退 1000 + 50，两行合计 10.50。
+    await marketplace.changeJobPrice("requester-1", job.id, 11000);
+    await recordPriceReductionShortfalls(job.id);
+    // 运营在 Stripe 后台对同一 PI 网关外退了 10.50（succeeded）。
+    await workerRouteState.repo!.recordGatewayRefundEvent({
+      refundId: "re_external_price_reduction_full",
+      paymentIntentId: "pi_1",
+      amount: 1050,
+      origin: "external",
+      status: "succeeded",
+      at: new Date("2026-12-18T00:00:00Z"),
+    });
+    const cookie = await commitLogin(new Request("http://x/"), "requester-1");
+
+    const data = (await requesterJobDetail.loader(
+      getDetailLoaderArgs(job.id, { Cookie: cookie }),
+    )) as PriceReductionLoaderData;
+
+    expect(data.status).toBe("open");
+    expect(data.refund).toBeNull();
+    expect(data.priceReductionRefunds).toHaveLength(1);
+    // 抵扣后两行全额已退（externalRefundedCents 记下网关外抵扣的部分），
+    // 「不会自动退回」清零。
+    expect(data.priceReductionRefunds[0]!.jobPrice).toEqual({
+      cents: 1000,
+      refundedCents: 1000,
+      processingCents: 0,
+      notAutoRefundedCents: 0,
+      externalRefundedCents: 1000,
+    });
+    expect(data.priceReductionRefunds[0]!.serviceFee).toEqual({
+      cents: 50,
+      refundedCents: 50,
+      processingCents: 0,
+      notAutoRefundedCents: 0,
+      externalRefundedCents: 50,
+    });
+  });
+
+  it("同 PI 上只有 pending 的网关外退款：降价卡仍显示不会自动退回，没有已在 Stripe 直接退回（#3850）", async () => {
+    const { requesterJobDetail, commitLogin, marketplace } = await loadRoutes();
+    const job = await publishMyJob(marketplace);
+    await marketplace.changeJobPrice("requester-1", job.id, 11000);
+    await recordPriceReductionShortfalls(job.id);
+    await workerRouteState.repo!.recordGatewayRefundEvent({
+      refundId: "re_external_price_reduction_pending",
+      paymentIntentId: "pi_1",
+      amount: 1050,
+      origin: "external",
+      status: "pending",
+      at: new Date("2026-12-18T00:00:00Z"),
+    });
+    const cookie = await commitLogin(new Request("http://x/"), "requester-1");
+
+    const data = (await requesterJobDetail.loader(
+      getDetailLoaderArgs(job.id, { Cookie: cookie }),
+    )) as PriceReductionLoaderData;
+
+    expect(data.priceReductionRefunds).toHaveLength(1);
+    // pending 不抵：差额原样保留，没有网关外已退。
+    expect(data.priceReductionRefunds[0]!.jobPrice).toMatchObject({
+      cents: 1000,
+      refundedCents: 0,
+      processingCents: 0,
+      notAutoRefundedCents: 1000,
+      externalRefundedCents: 0,
+    });
+    expect(data.priceReductionRefunds[0]!.serviceFee).toMatchObject({
+      cents: 50,
+      refundedCents: 0,
+      processingCents: 0,
+      notAutoRefundedCents: 50,
+      externalRefundedCents: 0,
+    });
+  });
+
+  it("降价与取消都有差额、网关外退款只够补一处：抵给时间在前的降价卡，原退款卡仍有不会自动退回，两卡抵扣合计不超外部金额（#3850）", async () => {
+    const { requesterJobDetail, commitLogin, marketplace } = await loadRoutes();
+    const job = await publishMyJob(marketplace);
+    await marketplace.changeJobPrice("requester-1", job.id, 11000);
+    await marketplace.cancelJob("requester-1", job.id);
+    // 同 memo 四条：降价 1000 / 50，取消 11000 / 550（FakeClock 不走，
+    // at 相同——排序靠的是「降价在前」的固定行序，不靠 at）。
+    const entries = await plainRefundEntries(job.id);
+    const repo = workerRouteState.repo!;
+    // 两边各写一条差额记录，同一 PI：降价卡缺口 1050，原退款卡缺口 11000。
+    for (const entry of entries) {
+      await repo.recordGatewayRefundShortfall({
+        ledgerEntryId: entry.id,
+        jobId: job.id,
+        paymentIntentId: "pi_1",
+        entryAmount: entry.amount,
+        refundedAmount: 0,
+        shortfall: entry.amount,
+      });
+    }
+    // 网关外退款 10.50：只够补降价卡一处。若行序反过来（原退款卡在前），
+    // 这 1050 会被取消的价格行吃掉，下面的降价卡断言变红。
+    await repo.recordGatewayRefundEvent({
+      refundId: "re_external_price_reduction_split",
+      paymentIntentId: "pi_1",
+      amount: 1050,
+      origin: "external",
+      status: "succeeded",
+      at: new Date("2026-12-18T00:00:00Z"),
+    });
+    const cookie = await commitLogin(new Request("http://x/"), "requester-1");
+
+    const data = (await requesterJobDetail.loader(
+      getDetailLoaderArgs(job.id, { Cookie: cookie }),
+    )) as PriceReductionLoaderData;
+
+    // 降价卡全额抵掉。
+    expect(data.priceReductionRefunds[0]).toMatchObject({
+      jobPrice: {
+        refundedCents: 1000,
+        notAutoRefundedCents: 0,
+        externalRefundedCents: 1000,
+      },
+      serviceFee: {
+        refundedCents: 50,
+        notAutoRefundedCents: 0,
+        externalRefundedCents: 50,
+      },
+    });
+    // 原退款卡一行未抵：价格行仍是「不会自动退回」，卡的网关外抵扣为 0
+    //（Service Fee 行同样写了差额记录，也只是保留自己的缺口）。
+    expect(data.refund).toEqual({
+      jobPrice: {
+        refundedCents: 0,
+        processingCents: 0,
+        notAutoRefundedCents: 11000,
+      },
+      serviceFee: { refundedCents: 0, processingCents: 0, notAutoRefundedCents: 550 },
+      paymentFee: { refundedCents: 0, processingCents: 370, notAutoRefundedCents: 0 },
+      externalRefundedCents: 0,
+    });
+    // 合计抵扣不超过网关外退款金额（不重复计）。
+    expect(
+      (data.priceReductionRefunds[0]!.jobPrice?.externalRefundedCents ?? 0) +
+        (data.priceReductionRefunds[0]!.serviceFee?.externalRefundedCents ??
+          0) +
+        (data.refund?.externalRefundedCents ?? 0),
+    ).toBe(1050);
+  });
+
+  it("降价退款卡也有差额记录时，listExternalGatewayRefundEvents 仍恰好调用 1 次（#3850）", async () => {
+    const { requesterJobDetail, commitLogin, marketplace } = await loadRoutes();
+    const job = await publishMyJob(marketplace);
+    await marketplace.changeJobPrice("requester-1", job.id, 11000);
+    await recordPriceReductionShortfalls(job.id);
+    await workerRouteState.repo!.recordGatewayRefundEvent({
+      refundId: "re_external_price_reduction_counted",
+      paymentIntentId: "pi_1",
+      amount: 1050,
+      origin: "external",
+      status: "succeeded",
+      at: new Date("2026-12-18T00:00:00Z"),
+    });
+    const cookie = await commitLogin(new Request("http://x/"), "requester-1");
+
+    // 造数（含网关外事件）之后才换计数代理，计数只算 loader 的查询。
+    const repoCounted = countingProxy(workerRouteState.repo!);
+    workerRouteState.repo = repoCounted.proxy;
+
+    await requesterJobDetail.loader(getDetailLoaderArgs(job.id, { Cookie: cookie }));
+
+    expect(repoCounted.calls.listExternalGatewayRefundEvents).toBe(1);
+    // countingProxy 只记调用过的方法：断言 0 时取 ?? 0。
+    expect(repoCounted.calls.listGatewayRefundEvents ?? 0).toBe(0);
   });
 });
 
