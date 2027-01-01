@@ -9,6 +9,7 @@ import { InMemoryPhotoStore } from "../core/fakes";
 import { FakeClock, InMemoryRepository } from "../core/fakes";
 import { createDisputes, InMemoryDisputeStore, type Disputes } from "../core/dispute";
 import type { Assignment, NewJob } from "../core/ports";
+import { DEFAULT_TIER_RULES } from "../core/tier";
 import { countingProxy } from "../test/counting-proxy";
 import { loadBonusCandidates, type BonusCandidateSources } from "./bonus-candidates.server";
 
@@ -65,6 +66,48 @@ async function runCounted(repo: InMemoryRepository, disputes: Disputes) {
     },
   });
   return { result, calls: { ...countedRepo.calls, ...countedDisputes.calls } };
+}
+
+/**
+ * 记下 Tier 窄读（#3864）与批量 Reliability 各自收到的 Worker id：两者
+ * 都在筛出候选之后读，应该是同一批候选人。repo 传 countingProxy 的
+ * proxy 时调用次数也一并记下（手写 sources 里的每个方法各转调一次）。
+ */
+async function runRecordingCandidateIds(
+  repo: InMemoryRepository,
+  disputes: Disputes,
+  month = MONTH,
+) {
+  const tierInputIds: string[][] = [];
+  const reliabilityIds: string[][] = [];
+  const result = await loadBonusCandidates(month, NOW, "en", {
+    repo: {
+      listAssignmentsForBonusMonth: (opts) => repo.listAssignmentsForBonusMonth(opts),
+      getJobsByIds: (ids) => repo.getJobsByIds(ids),
+      listLedgerEntriesForJobs: (jobIds) => repo.listLedgerEntriesForJobs(jobIds),
+      listGuaranteeRefundEntriesBetween: (from, to) =>
+        repo.listGuaranteeRefundEntriesBetween(from, to),
+      listWorkersWithBan: (at) => repo.listWorkersWithBan(at),
+      listTierRules: () => repo.listTierRules(),
+      listWorkerTierInputsFor: (ids) => {
+        tierInputIds.push([...ids]);
+        return repo.listWorkerTierInputsFor(ids);
+      },
+    },
+    disputes: {
+      listFinanceConfirmedRefundsBetween: (from, to) =>
+        disputes.listFinanceConfirmedRefundsBetween(from, to),
+      overturnedNoShowAssignmentIds: (ids) =>
+        disputes.overturnedNoShowAssignmentIds(ids),
+    },
+    marketplace: {
+      getReliabilities: async (ids) => {
+        reliabilityIds.push([...ids]);
+        return new Map(ids.map((id) => [id, { score: 80, factors: [] }]));
+      },
+    },
+  });
+  return { result, tierInputIds, reliabilityIds };
 }
 
 async function saveJob(repo: InMemoryRepository, price: number): Promise<string> {
@@ -413,12 +456,14 @@ describe("loadBonusCandidates 不再整表读 Assignment（#3545）", () => {
     const few = await run();
     // 整表读全部退场（#3620）：listJobs / listLedgerEntries / listAll（连
     // 同 #3545 退场的 listAssignments）一次都不调；GUARANTEE 的全户读
-    //（listLedgerEntriesForAccounts）也从 #3863 起退场。
+    //（listLedgerEntriesForAccounts）也从 #3863 起退场，Tier 输入的整表
+    // 聚合（listWorkerTierInputs）从 #3864 起退场。
     expect(few.calls.listJobs).toBeUndefined();
     expect(few.calls.listLedgerEntries).toBeUndefined();
     expect(few.calls.listAll).toBeUndefined();
     expect(few.calls.listAssignments).toBeUndefined();
     expect(few.calls.listLedgerEntriesForAccounts).toBeUndefined();
+    expect(few.calls.listWorkerTierInputs).toBeUndefined();
     // 换上的窄读方法各恰好 1 次，除此之外没有别的查库。
     expect(few.calls).toEqual({
       listFinanceConfirmedRefundsBetween: 1,
@@ -428,7 +473,7 @@ describe("loadBonusCandidates 不再整表读 Assignment（#3545）", () => {
       getJobsByIds: 1,
       listLedgerEntriesForJobs: 1,
       listWorkersWithBan: 1,
-      listWorkerTierInputs: 1,
+      listWorkerTierInputsFor: 1,
       listTierRules: 1,
     });
 
@@ -517,7 +562,7 @@ describe("loadBonusCandidates 不再整表读 Assignment（#3545）", () => {
           return entries;
         },
         listWorkersWithBan: (at) => repo.listWorkersWithBan(at),
-        listWorkerTierInputs: () => repo.listWorkerTierInputs(),
+        listWorkerTierInputsFor: (ids) => repo.listWorkerTierInputsFor(ids),
         listTierRules: () => repo.listTierRules(),
       },
       disputes: {
@@ -629,7 +674,7 @@ describe("loadBonusCandidates 不再整表读 Assignment（#3545）", () => {
         getJobsByIds: (ids) => repo.getJobsByIds(ids),
         listLedgerEntriesForJobs: (jobIds) => repo.listLedgerEntriesForJobs(jobIds),
         listWorkersWithBan: (at) => repo.listWorkersWithBan(at),
-        listWorkerTierInputs: () => repo.listWorkerTierInputs(),
+        listWorkerTierInputsFor: (ids) => repo.listWorkerTierInputsFor(ids),
         listTierRules: () => repo.listTierRules(),
       },
       disputes: {
@@ -646,5 +691,151 @@ describe("loadBonusCandidates 不再整表读 Assignment（#3545）", () => {
     expect(guaranteeWindows).toEqual([[FROM, TO]]);
     expect(assignmentWindows).toEqual([[FROM, TO]]);
     expect(disputeWindows).toEqual([[FROM, TO]]);
+  });
+
+  // #3864：Tier 输入只在筛出候选之后、按候选人的 id 读。改前每次请求都调
+  // listWorkerTierInputs（资料、accepted Assignment、评分、Credential 四条
+  // 全表聚合），读进来的行数与候选人数无关、随平台规模线性增长。
+  it("100 个不是候选人的 Worker 及其评分、Credential 噪声：名单不变，Tier 窄读恰好 1 次、入参只含候选人（与 Reliability 同一批），整表聚合 0 次（#3864）", async () => {
+    const seeded = await seedScenario(new FakeClock(NOW));
+    const repo = seeded.repo;
+    const disputes = seeded.disputes;
+    const run = () => runCounted(repo, disputes);
+
+    // 让 Tier 在名单上看得出来：给 w-clean 存资料，并把 skilled 的门槛
+    // 降到 2 单（同 PG 集成用例）。他当月 2 张完成单，窄读回来的 Tier
+    // 输入接进名单就是 skilled；没接进去（或读丢了）会落回零统计兜底的
+    // newcomer。
+    await repo.saveWorkerProfile({
+      userId: "w-clean",
+      homeSuburb: "Ōtāhuhu",
+      homeCity: "Auckland",
+      radiusKm: 15,
+      categoryIds: ["moving"],
+      equipment: [],
+    });
+    const tierRules = DEFAULT_TIER_RULES.map((rule) => ({ ...rule }));
+    tierRules[1] = {
+      tier: "skilled",
+      minCompletedJobs: 2,
+      minAverageRating: null,
+      requiresCredential: false,
+      maxConcurrentAssignments: 5,
+    };
+    await repo.saveTierRules(tierRules);
+
+    const few = await run();
+    expect(
+      few.result.rows.map((row) => [row.workerId, row.tier]),
+    ).toEqual([
+      ["w-clean", "skilled"],
+      ["w-crossmonth", "newcomer"],
+      ["w-edge-from", "newcomer"],
+      ["w-edge-to", "newcomer"],
+      ["w-ns-ot", "newcomer"],
+      ["w-takeover", "newcomer"],
+    ]);
+
+    // 噪声：100 个 Worker 各有资料、一张 12 月的完成单（不在目标月份，
+    // 条件 1 进不了候选）、一条 Requester 给的 5 分、一条 Credential。
+    const noiseAt = new Date("2026-12-10T20:00:00.000Z");
+    const noiseWorkerIds = new Set<string>();
+    for (let i = 0; i < 100; i += 1) {
+      const workerId = `w-noise-tier-${i}`;
+      noiseWorkerIds.add(workerId);
+      await repo.createUser({
+        id: workerId,
+        phone: `+64240000${String(i).padStart(3, "0")}`,
+        role: "worker",
+        displayName: `Noise Tier ${i}`,
+      });
+      await repo.saveWorkerProfile({
+        userId: workerId,
+        homeSuburb: "Ōtāhuhu",
+        homeCity: "Auckland",
+        radiusKm: 15,
+        categoryIds: ["moving"],
+        equipment: [],
+      });
+      const jobId = await saveJob(repo, 1_000);
+      const claimed = await repo.claimJob(jobId, workerId, noiseAt);
+      if (claimed === undefined) throw new Error(`noise claim ${i} failed`);
+      const accepted = await repo.transitionAssignment(
+        { ...claimed, status: "accepted", acceptedAt: noiseAt },
+        PRE_GRABBED,
+      );
+      if (accepted === undefined) throw new Error(`noise accept ${i} failed`);
+      await repo.saveRating({
+        assignmentId: accepted.id,
+        raterSide: "requester",
+        raterId: "requester-1",
+        rateeId: workerId,
+        score: 5,
+        createdAt: noiseAt,
+      });
+      await repo.createWorkerCredential({
+        id: `wc-noise-tier-${i}`,
+        workerId,
+        typeId: "electrician",
+        licenceNumber: `EW-NT-${i}`,
+        photoRef: `photo/wc-noise-tier-${i}`,
+        status: "pending",
+        submittedAt: noiseAt,
+      });
+    }
+    // 前置：噪声确实有资料、统计与 Credential（改前的整表聚合会把他们
+    // 全部读进来，不是没种上）。
+    const noiseInputs = (await repo.listWorkerTierInputs()).filter((input) =>
+      noiseWorkerIds.has(input.userId),
+    );
+    expect(noiseInputs).toHaveLength(100);
+    expect(
+      noiseInputs.every(
+        (input) =>
+          input.stats.completedJobs === 1 &&
+          input.stats.ratingCount === 1 &&
+          input.credentials.length === 1,
+      ),
+    ).toBe(true);
+
+    const many = await run();
+    expect(many.calls).toEqual(few.calls);
+    expect(many.calls.listWorkerTierInputsFor).toBe(1);
+    expect(many.calls.listWorkerTierInputs).toBeUndefined();
+    expect(many.result).toEqual(few.result);
+
+    // 入参只含候选人：候选人 = 通过条件 1–4 且未 Ban 的人，替身里没有
+    // 停接单的，所以就是名单上的 6 人。
+    expect(few.result.rows).toHaveLength(6);
+    const candidateIds = few.result.rows.map((row) => row.workerId).sort();
+    const recorded = await runRecordingCandidateIds(repo, disputes);
+    expect(recorded.result).toEqual(few.result);
+    expect(recorded.tierInputIds).toHaveLength(1);
+    expect([...(recorded.tierInputIds[0] ?? [])].sort()).toEqual(
+      candidateIds,
+    );
+    // 与 Reliability 是同一批 id、同一个顺序（服务端把同一个数组放进
+    // 同一个 Promise.all 并发读）。
+    expect(recorded.reliabilityIds).toHaveLength(1);
+    expect(recorded.reliabilityIds).toEqual(recorded.tierInputIds);
+  });
+
+  // 候选为空（#3864）：新方法仍算 1 次调用、入参是空数组；空数组仓库
+  // 层直接返回、不查库（只有 PG 能 spy，见 postgres-repository.test.ts
+  // 的 listWorkerTierInputsFor 用例）。
+  it("当月没有候选人：Tier 窄读仍调 1 次、入参是空数组，整表聚合 0 次（#3864）", async () => {
+    const seeded = await seedScenario(new FakeClock(NOW));
+    const countedRepo = countingProxy(seeded.repo);
+    // 2026-09：种子的 Assignment 都在 10–12 月，这个月没有完成单。
+    const recorded = await runRecordingCandidateIds(
+      countedRepo.proxy,
+      seeded.disputes,
+      "2026-09",
+    );
+    expect(recorded.result.rows).toHaveLength(0);
+    expect(recorded.tierInputIds).toEqual([[]]);
+    expect(recorded.reliabilityIds).toEqual([[]]);
+    expect(countedRepo.calls.listWorkerTierInputsFor).toBe(1);
+    expect(countedRepo.calls.listWorkerTierInputs).toBeUndefined();
   });
 });

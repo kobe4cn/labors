@@ -1183,6 +1183,54 @@ function workerCredentialFromRow(row: WorkerCredentialRow): WorkerCredential {
   return credential;
 }
 
+/**
+ * Tier 输入的四条查询结果在内存里按 userId 合并（#1611；#3864 起整表读
+ * 与按 Worker 窄读共用）：分组查不到的人（没有 accepted Assignment、没有
+ * 评分、没有 Credential）按零统计、空数组，口径同 workerTierStats /
+ * listWorkerCredentials。返回顺序跟 profileUserIds，同一人的 Credential
+ * 跟 credentialRows 的顺序（调用方 ORDER BY seq）。
+ */
+function mergeWorkerTierInputs(
+  profileUserIds: readonly string[],
+  completedRows: ReadonlyArray<{ workerId: string; completed: string }>,
+  ratingRows: ReadonlyArray<{
+    rateeId: string;
+    average: string | null;
+    count: string;
+  }>,
+  credentialRows: readonly WorkerCredentialRow[],
+): WorkerTierInput[] {
+  const completedByUser = new Map(
+    completedRows.map((row) => [row.workerId, row.completed]),
+  );
+  const ratingByUser = new Map(ratingRows.map((row) => [row.rateeId, row]));
+  const credentialsByUser = new Map<string, WorkerCredential[]>();
+  for (const row of credentialRows) {
+    const list = credentialsByUser.get(row.workerId);
+    if (list === undefined) {
+      credentialsByUser.set(row.workerId, [workerCredentialFromRow(row)]);
+    } else {
+      list.push(workerCredentialFromRow(row));
+    }
+  }
+  return profileUserIds.map((userId) => {
+    const rating = ratingByUser.get(userId);
+    return {
+      userId,
+      stats: {
+        // count / avg 返回 bigint / numeric 字符串，转 number（同 workerTierStats）。
+        completedJobs: Number(completedByUser.get(userId) ?? 0),
+        averageRating:
+          rating === undefined || rating.average === null
+            ? null
+            : Number(rating.average),
+        ratingCount: Number(rating === undefined ? 0 : rating.count),
+      },
+      credentials: credentialsByUser.get(userId) ?? [],
+    };
+  });
+}
+
 function organizationFromRow(row: OrganizationRow): Organization {
   const organization: Organization = {
     id: row.id,
@@ -4059,9 +4107,36 @@ export class PostgresRepository implements Repository {
     // 评分、Credential 各一条，在内存里按 userId 合并。分组查不到的人
     // （没有 accepted Assignment、没有评分、没有 Credential）按零统计、
     // 空数组，口径同 workerTierStats / listWorkerCredentials。
+    return this.readWorkerTierInputs(undefined);
+  }
+
+  async listWorkerTierInputsFor(
+    workerIds: readonly string[],
+  ): Promise<WorkerTierInput[]> {
+    // 空数组不发查询（同 getJobsByIds）：候选人为空时没有要读的人。
+    if (workerIds.length === 0) {
+      return [];
+    }
+    // 同样的四条查询，各按入参过滤（#3864）：只读这些人的资料、accepted
+    // Assignment、评分、Credential，全平台有多少别人都不多读一行。
+    return this.readWorkerTierInputs(workerIds);
+  }
+
+  /**
+   * listWorkerTierInputs 与 listWorkerTierInputsFor 共用的读法（#3864）：
+   * 四条查询与内存合并只写这一处，整表读与按 Worker 窄读的输出才逐字段
+   * 一致。scope 为 undefined 时不滤（整表）；给了就四条都按它过滤。空
+   * 数组由调用方早返回（inTextArray 不接空列表）。
+   */
+  private async readWorkerTierInputs(
+    scope: readonly string[] | undefined,
+  ): Promise<WorkerTierInput[]> {
+    const only = (column: AnyPgColumn): SQL | undefined =>
+      scope === undefined ? undefined : inTextArray(column, scope);
     const profileRows = await this.db
       .select({ userId: schema.workerProfiles.userId })
       .from(schema.workerProfiles)
+      .where(only(schema.workerProfiles.userId))
       .orderBy(schema.workerProfiles.userId);
     const completedRows = await this.db
       .select({
@@ -4069,7 +4144,12 @@ export class PostgresRepository implements Repository {
         completed: sql<string>`count(*)`,
       })
       .from(schema.assignments)
-      .where(eq(schema.assignments.status, "accepted"))
+      .where(
+        and(
+          eq(schema.assignments.status, "accepted"),
+          only(schema.assignments.workerId),
+        ),
+      )
       .groupBy(schema.assignments.workerId);
     // #977：只算 Requester 给 Worker 的分（raterSide = "requester"）。
     const ratingRows = await this.db
@@ -4079,43 +4159,25 @@ export class PostgresRepository implements Repository {
         count: sql<string>`count(*)`,
       })
       .from(schema.ratings)
-      .where(eq(schema.ratings.raterSide, "requester"))
+      .where(
+        and(
+          eq(schema.ratings.raterSide, "requester"),
+          only(schema.ratings.rateeId),
+        ),
+      )
       .groupBy(schema.ratings.rateeId);
     // ORDER BY seq：同一 Worker 的记录按插入顺序（同 listWorkerCredentials）。
     const credentialRows = await this.db
       .select()
       .from(schema.workerCredentials)
+      .where(only(schema.workerCredentials.workerId))
       .orderBy(schema.workerCredentials.seq);
-
-    const completedByUser = new Map(
-      completedRows.map((row) => [row.workerId, row.completed]),
+    return mergeWorkerTierInputs(
+      profileRows.map(({ userId }) => userId),
+      completedRows,
+      ratingRows,
+      credentialRows,
     );
-    const ratingByUser = new Map(ratingRows.map((row) => [row.rateeId, row]));
-    const credentialsByUser = new Map<string, WorkerCredential[]>();
-    for (const row of credentialRows) {
-      const list = credentialsByUser.get(row.workerId);
-      if (list === undefined) {
-        credentialsByUser.set(row.workerId, [workerCredentialFromRow(row)]);
-      } else {
-        list.push(workerCredentialFromRow(row));
-      }
-    }
-    return profileRows.map(({ userId }) => {
-      const rating = ratingByUser.get(userId);
-      return {
-        userId,
-        stats: {
-          // count / avg 返回 bigint / numeric 字符串，转 number（同 workerTierStats）。
-          completedJobs: Number(completedByUser.get(userId) ?? 0),
-          averageRating:
-            rating === undefined || rating.average === null
-              ? null
-              : Number(rating.average),
-          ratingCount: Number(rating === undefined ? 0 : rating.count),
-        },
-        credentials: credentialsByUser.get(userId) ?? [],
-      };
-    });
   }
 
   async appendLedgerEntry(entry: NewLedgerEntry): Promise<LedgerEntry> {

@@ -8571,8 +8571,9 @@ describePg("listGatewayRefundOutcomes SQL 次数（PG 专属）", () => {
 
 // listWorkerTierInputs 的 SQL 次数（#1611）：契约只看结果，这里 spy 连接池
 // 证明「一次调用固定四条 SQL、不随 Worker 数增长」——发布与加价重开时判
-// 「有没有 Priority 候选」按它保证查库次数固定、不是 N+1。
-describePg("listWorkerTierInputs SQL 次数（PG 专属）", () => {
+// 「有没有 Priority 候选」按它保证查库次数固定、不是 N+1。只查给定 Worker
+// 的 listWorkerTierInputsFor（#3864）同样在这里 spy：空数组一次库都不碰。
+describePg("listWorkerTierInputs / listWorkerTierInputsFor SQL 次数（PG 专属）", () => {
   let pool: Pool;
   let repo: PostgresRepository;
 
@@ -8677,6 +8678,74 @@ describePg("listWorkerTierInputs SQL 次数（PG 专属）", () => {
       expect(byUser.get(third)).toMatchObject({
         stats: { completedJobs: 0, averageRating: null, ratingCount: 0 },
         credentials: [{ id: "wc-1611-sql-3" }],
+      });
+    } finally {
+      query.mockRestore();
+    }
+  });
+
+  // #3864：只查给定 Worker 的版本。空数组一次库都不碰（契约只断返回
+  // []）；非空时同样是固定四条 SQL，不随入参人数与全平台 Worker 数增长，
+  // 且四条都带着同一份 id 数组——漏掉任何一条的过滤，那条就退化回全表
+  // 聚合（结果照样对，只有 spy SQL 看得出来）。
+  it("listWorkerTierInputsFor：空数组 0 次 SQL；1 个与 3 个 id 都是四条 SQL，每条都带 id 数组参数；结果等于整表读过滤到入参", async () => {
+    const query = vi.spyOn(pool, "query");
+    try {
+      expect(await repo.listWorkerTierInputsFor([])).toEqual([]);
+      expect(query).not.toHaveBeenCalled();
+
+      // 仓库里另有三个有资料的人（含带统计的）；造数据的查询不计。
+      const alone = await workerWithProfile("+64211234584", 4, false);
+      const rated = await workerWithProfile("+64211234585", 5, true);
+      const third = await workerWithProfile("+64211234586", 6, false);
+
+      // 四条 SQL 各读一张表，最后一个参数都是入参的 id 数组（assignments、
+      // ratings 两条前面还有 status / raterSide 参数）。
+      const expectFourScopedSql = (ids: readonly string[]) => {
+        expect(query).toHaveBeenCalledTimes(4);
+        const sqls = query.mock.calls.map((call) => sqlAndValuesOf(call));
+        for (const table of [
+          "worker_profiles",
+          "assignments",
+          "ratings",
+          "worker_credentials",
+        ]) {
+          const hits = sqls.filter((sql) => sql.text.includes(`"${table}"`));
+          expect(hits, table).toHaveLength(1);
+          expect(hits[0]?.values.at(-1), table).toEqual(ids);
+        }
+      };
+
+      // 入参只给一个人（外加一个没资料的 id）：四条 SQL，读到的只有他。
+      query.mockClear();
+      const oneIds = [alone, "no-such-worker"];
+      const one = await repo.listWorkerTierInputsFor(oneIds);
+      expectFourScopedSql(oneIds);
+      expect(one.map((input) => input.userId)).toEqual([alone]);
+      expect(one[0]).toMatchObject({
+        stats: { completedJobs: 0, averageRating: null, ratingCount: 0 },
+        credentials: [{ id: "wc-1611-sql-4" }],
+      });
+
+      // 入参给三个人：SQL 条数不变，读到的只有这三个人。
+      query.mockClear();
+      const ids = [alone, rated, third];
+      const three = await repo.listWorkerTierInputsFor(ids);
+      expectFourScopedSql(ids);
+      expect(three.map((input) => input.userId).sort()).toEqual(
+        [...ids].sort(),
+      );
+
+      // 结果与整表读过滤到入参逐字段相同（顺序也同：按 userId 排）。
+      expect(three).toEqual(
+        (await repo.listWorkerTierInputs()).filter((input) =>
+          ids.includes(input.userId),
+        ),
+      );
+      const byUser = new Map(three.map((input) => [input.userId, input]));
+      expect(byUser.get(rated)).toMatchObject({
+        stats: { completedJobs: 1, averageRating: 5, ratingCount: 1 },
+        credentials: [{ id: "wc-1611-sql-5" }],
       });
     } finally {
       query.mockRestore();
@@ -25447,8 +25516,9 @@ describePg("大 id 列表走单个数组参数（#3789）", () => {
 // loadBonusCandidates 的 PG 集成测试（#2818；守卫 #129 规定连库用例只能
 // 放本文件）：起真库，按 5 条条件造一组数据（每人各踩中一条被排除的条
 // 件，剩下的入名单），断言最终行、合计与「查库次数固定」（验收标准 3）：
-// 名单的 6 类全量读取各一次，Assignment 在名单加载走按月的窄查询 1 次
+// 名单的全量读取各一次，Assignment 在名单加载走按月的窄查询 1 次
 //（#3545，不整表读）+ 批量 Reliability 内部按工人批量读 1 次（#3544），
+// Tier 输入改成只按候选人的 id 读（#3864，listWorkerTierInputsFor 1 次），
 // 不随数据量增长。
 describePg("loadBonusCandidates（#2818 Bonus 候选名单，PG）", () => {
   // 2026-12-07 15:00（NZDT）：报表在月末次周跑的时点，目标月份是 2026-11
@@ -25467,7 +25537,8 @@ describePg("loadBonusCandidates（#2818 Bonus 候选名单，PG）", () => {
   // 不用这些读方法，计数只反映 loadBonusCandidates 本身。整表读
   //（listAssignments / listJobs / listLedgerEntries / disputesListAll）与
   // GUARANTEE 全户读（listLedgerEntriesForAccounts，#3863 换成按月窄读）
-  // 留在计数里、断言 0 次（#3545、#3620、#3863 去掉）。
+  // 留在计数里、断言 0 次（#3545、#3620、#3863 去掉）。Tier 输入的整表
+  // 聚合（listWorkerTierInputs，#3864 换成只查候选人的窄读）同理。
   const calls: Record<string, number> = {
     listAssignments: 0,
     listAssignmentsForBonusMonth: 0,
@@ -25480,6 +25551,7 @@ describePg("loadBonusCandidates（#2818 Bonus 候选名单，PG）", () => {
     listGuaranteeRefundEntriesBetween: 0,
     listWorkersWithBan: 0,
     listWorkerTierInputs: 0,
+    listWorkerTierInputsFor: 0,
     listTierRules: 0,
     disputesListAll: 0,
     disputesListFinanceConfirmedRefundsBetween: 0,
@@ -25487,6 +25559,8 @@ describePg("loadBonusCandidates（#2818 Bonus 候选名单，PG）", () => {
     getReliabilities: 0,
   };
   let reliabilitiesIds: string[] = [];
+  // Tier 窄读（#3864）收到的 Worker id。
+  let tierInputIds: string[] = [];
 
   beforeAll(async () => {
     pool = new Pool({ connectionString: pgTestUrl() });
@@ -25513,6 +25587,13 @@ describePg("loadBonusCandidates（#2818 Bonus 候选名单，PG）", () => {
         return original.apply(repo, args);
       };
     }
+    // Tier 窄读（#3864）除了计数，还记下收到的 Worker id（同 getReliabilities）。
+    const listWorkerTierInputsFor = repo.listWorkerTierInputsFor.bind(repo);
+    patchable.listWorkerTierInputsFor = (workerIds: readonly string[]) => {
+      calls.listWorkerTierInputsFor += 1;
+      tierInputIds = [...workerIds];
+      return listWorkerTierInputsFor(workerIds);
+    };
     clock = new FakeClock(NOW);
     disputes = createDisputes({
       clock,
@@ -25525,6 +25606,7 @@ describePg("loadBonusCandidates（#2818 Bonus 候选名单，PG）", () => {
   beforeEach(async () => {
     for (const key of Object.keys(calls)) calls[key] = 0;
     reliabilitiesIds = [];
+    tierInputIds = [];
     await truncateAll(pool);
     await seedScenario();
   });
@@ -25608,8 +25690,8 @@ describePg("loadBonusCandidates（#2818 Bonus 候选名单，PG）", () => {
       maxConcurrentAssignments: 5,
     };
     await repo.saveTierRules(rules);
-    // 只有 w-ok 存资料：listWorkerTierInputs 只返回有资料的人，w-low 落
-    // 到零统计兜底（newcomer）。
+    // 只有 w-ok 存资料：Tier 输入（#3864 起走 listWorkerTierInputsFor）只
+    // 返回有资料的人，w-low 落到零统计兜底（newcomer）。
     await repo.saveWorkerProfile({
       userId: "w-ok",
       homeSuburb: "Mount Eden",
@@ -25943,7 +26025,9 @@ describePg("loadBonusCandidates（#2818 Bonus 候选名单，PG）", () => {
     //（listAssignments / listJobs / listLedgerEntries / disputesListAll）与
     // GUARANTEE 全户读（listLedgerEntriesForAccounts，#3863 换成当月窄读
     // listGuaranteeRefundEntriesBetween 1 次）留在计数里、断言 0 次
-    //（#3545、#3620、#3863 去掉）。
+    //（#3545、#3620、#3863 去掉）。Tier 输入同理：整表聚合
+    // listWorkerTierInputs 0 次，只查候选人的 listWorkerTierInputsFor 1 次
+    //（#3864）。
     expect(calls).toEqual({
       listAssignments: 0,
       listAssignmentsForBonusMonth: 1,
@@ -25955,7 +26039,8 @@ describePg("loadBonusCandidates（#2818 Bonus 候选名单，PG）", () => {
       listLedgerEntriesForAccounts: 0,
       listGuaranteeRefundEntriesBetween: 1,
       listWorkersWithBan: 1,
-      listWorkerTierInputs: 1,
+      listWorkerTierInputs: 0,
+      listWorkerTierInputsFor: 1,
       listTierRules: 1,
       disputesListAll: 0,
       disputesListFinanceConfirmedRefundsBetween: 1,
@@ -25966,6 +26051,11 @@ describePg("loadBonusCandidates（#2818 Bonus 候选名单，PG）", () => {
     //（条件 5）要拿到 Reliability 的 grabBlock 才能判，也在查询里；名单
     // 行里被排除发生在 bonusCandidatesFor（上面的 rows 断言已锁）。
     expect([...reliabilitiesIds].sort()).toEqual(["w-low", "w-ok", "w-susp"]);
+    // Tier 输入（#3864）与批量 Reliability 是同一批候选人的 id（同一个
+    // 数组、同一个 Promise.all）：不是全部 Worker——w-ok 的 skilled 档要靠
+    // 这一次读回来的统计，上面的 rows 已锁。
+    expect(tierInputIds).toEqual(reliabilitiesIds);
+    expect([...tierInputIds].sort()).toEqual(["w-low", "w-ok", "w-susp"]);
   });
 
   it("月份超出范围直接抛错，一次库都不读", async () => {
@@ -25973,7 +26063,7 @@ describePg("loadBonusCandidates（#2818 Bonus 候选名单，PG）", () => {
       loadBonusCandidates("2025-11", NOW, "en", sourcesWithCounters()),
     ).rejects.toThrow("loadBonusCandidates: month is not a bonus month");
     expect(Object.values(calls)).toEqual([
-      0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+      0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
     ]);
   });
 
