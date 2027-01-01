@@ -19,8 +19,13 @@
 // 判定，另加「当前标记是 favorite」否则 409；通过后 markWorker 覆盖
 // 原标记（同一 owner/worker 后写覆盖，收藏随之消失）。intent 缺省才算
 // 撤销，出现但不是 "block" 按 400 拒绝——按撤销处理会误删标记。
-// 查库次数固定：标记一次、所属 Organization 一次、最近 Job 一次，不随
-// 标记数与全表数据量增长；每次请求现查，不缓存（多实例）。布局 loader
+// 企业标记（#3708，#3710 前的最小接线）：企业单上的标记记在企业名下，
+// 本页把本人发布的企业单上的 Worker 行读成企业标记（含别的 Member 在
+// 工单页做的），撤销 / 拉黑也按企业名义写；普通 Member 对别人做的企业
+// 标记不渲染操作，直接 POST 由命令层 403。
+// 查库次数固定：个人标记一次、所属 Organization 一次、每个 Organization
+// 的企业标记与成员行各一次、最近 Job 一次，不随标记数与全表数据量增长；
+// 每次请求现查，不缓存（多实例）。布局 loader
 // 与本页 loader 并行执行，.data 请求直达本页 loader，所以角色门禁在本
 // 模块里自己做。
 import {
@@ -39,7 +44,10 @@ import type { Route } from "./+types/requester.workers";
 import { commandsFor } from "../auth/commands";
 import { requireRole } from "../auth/session.server";
 import { currentAssignmentForJob } from "../core/marketplace";
-import { getServerMarketplace } from "../core/marketplace.server";
+import {
+  getServerMarketplace,
+  getServerOrganizations,
+} from "../core/marketplace.server";
 import type { RequesterMarkKind } from "../core/ports/open-phase";
 import { getServerRepository } from "../db/repository.server";
 import { readFormData } from "../form.server";
@@ -63,6 +71,11 @@ type WorkerMarkRow = {
   markedAt: string;
   jobId?: string;
   title?: string;
+  /**
+   * 当前用户不能改、撤这条企业标记时为 true（#3708：普通 Member 看别人
+   * 做的企业标记），不渲染撤销 / 拉黑；能改时没有这个键。
+   */
+  readOnly?: true;
 };
 
 /** 名单行的 React key：有 jobId 的行用 jobId，没有的退回带 i- 前缀的下标。
@@ -76,31 +89,92 @@ export function workerMarkRowKey(row: WorkerMarkRow, index: number): string {
 export async function loader({ request }: Route.LoaderArgs) {
   const user = await requireRole(request, "requester");
   const repo = getServerRepository();
+  const commands = commandsFor(user, getServerMarketplace());
   // 标记与本人当前所属的 Organization 并行取（#2263）：Org Job 的可见性
   // 按此刻的成员关系算（ADR 0007），多实例不缓存。
-  const [marks, orgs] = await Promise.all([
-    commandsFor(user, getServerMarketplace()).listWorkerMarks(),
+  const [personalMarks, orgs] = await Promise.all([
+    commands.listWorkerMarks(),
     repo.listOrganizationsForUser(user.id),
   ]);
+  // #3708 起企业单上的标记记在企业名下（owner = orgId，带标记人）：每个
+  // 所属 Organization 各取一次企业标记与本人的成员行（角色定能不能改、
+  // 撤），次数随所属 Organization 数，不随全表数据量增长。
+  const orgMarkSets = await Promise.all(
+    orgs.map(async (org) => {
+      const [marks, member] = await Promise.all([
+        repo.listRequesterMarks(org.id),
+        repo.getOrganizationMember(org.id, user.id),
+      ]);
+      return { orgId: org.id, marks, isAdmin: member?.role === "admin" };
+    }),
+  );
+  const workerIds = new Set(personalMarks.map((mark) => mark.workerId));
+  for (const set of orgMarkSets) {
+    for (const mark of set.marks) {
+      workerIds.add(mark.workerId);
+    }
+  }
   const latestJobs = await repo.listLatestJobsForWorkers(
     user.id,
-    marks.map((mark) => mark.workerId),
+    [...workerIds],
     orgs.map((org) => org.id),
   );
   const lang = await getLang(request, { user });
-  // 仓库按 workerId 排序；页面按标记时间倒序（新的在前），排好后再按
-  // 白名单映射去掉 workerId。
-  const rows: WorkerMarkRow[] = [...marks]
-    .sort((a, b) => b.createdAt.getTime() - a.createdAt.getTime())
-    .map((mark) => {
+  // 一行对应一条标记，Job 列只挂这条标记所属方的最近 Job（#3708）：
+  // 个人标记挂个人 Job；企业标记挂本人在该 Organization 名下发布的
+  // Job——没有这样的最近 Job 的企业标记不进本页（别的 Member 发布的单
+  // 上的企业标记归 Org Admin 管理页，#3711）。Job 归属与标记所属方不
+  // 一致的个人标记（#3708 之前在企业单上记在个人名下的旧行）照样一行，
+  // 按查不到 Job 显示、不给操作——action 按 Job 所属方改撤，挂上去会
+  // 撤到企业标记头上。canChange：个人恒 true；企业要 Org Admin 或本人
+  // 标的（marked_by 为 NULL 的旧行算别人的），与命令层口径一致。
+  type Candidate = {
+    kind: RequesterMarkKind;
+    createdAt: Date;
+    link?: { jobId: string; title: string };
+    canChange: boolean;
+  };
+  const candidates: Candidate[] = [];
+  for (const mark of personalMarks) {
+    const job = latestJobs.get(mark.workerId);
+    candidates.push({
+      kind: mark.kind,
+      createdAt: mark.createdAt,
+      link: job?.requesterId === user.id ? job : undefined,
+      canChange: true,
+    });
+  }
+  for (const set of orgMarkSets) {
+    for (const mark of set.marks) {
       const job = latestJobs.get(mark.workerId);
-      const row: WorkerMarkRow = {
+      if (job?.requesterId !== set.orgId) {
+        continue;
+      }
+      candidates.push({
         kind: mark.kind,
-        markedAt: formatDateTime(mark.createdAt, lang),
+        createdAt: mark.createdAt,
+        link: job,
+        canChange: set.isAdmin || mark.markedBy === user.id,
+      });
+    }
+  }
+  // 页面按标记时间倒序（新的在前），排好后再按白名单映射去掉 workerId。
+  const rows: WorkerMarkRow[] = candidates
+    .sort((a, b) => b.createdAt.getTime() - a.createdAt.getTime())
+    .map((candidate) => {
+      const row: WorkerMarkRow = {
+        kind: candidate.kind,
+        markedAt: formatDateTime(candidate.createdAt, lang),
       };
-      return job === undefined
-        ? row
-        : { ...row, jobId: job.jobId, title: job.title };
+      if (candidate.link === undefined) {
+        return row;
+      }
+      const withJob: WorkerMarkRow = {
+        ...row,
+        jobId: candidate.link.jobId,
+        title: candidate.link.title,
+      };
+      return candidate.canChange ? withJob : { ...withJob, readOnly: true };
     });
   return { lang, rows };
 }
@@ -149,8 +223,21 @@ export async function action({ request }: Route.ActionArgs) {
     return data({ conflict: true }, { status: 409 });
   }
   const workerId = assignment.workerId;
-  const commands = commandsFor(user, getServerMarketplace());
-  const marks = await commands.listWorkerMarks();
+  // organizations 要接上：企业名义的标记命令现查成员关系与角色，没接
+  // 时一律 403。
+  const commands = commandsFor(
+    user,
+    getServerMarketplace(),
+    getServerOrganizations(),
+  );
+  // 企业单读写企业标记（#3708）：onBehalfOf 是这张 Job 的 orgId，个人单
+  // 为 undefined。普通 Member 改、撤别人做的企业标记由命令层现查角色
+  // 与标记人后 403（denyIfNotOrgMarkOwner），不写库。
+  const markOpts =
+    access.onBehalfOf === undefined
+      ? undefined
+      : { onBehalfOf: access.onBehalfOf };
+  const marks = await commands.listWorkerMarks(markOpts);
   // 「最近 Job 已不是这张」的判定要带全部所属 Organization（#2263）：
   // 只传这张 Job 的 orgId 会漏判别的 Organization 里更新的 Job。
   const orgs = await repo.listOrganizationsForUser(user.id);
@@ -172,9 +259,9 @@ export async function action({ request }: Route.ActionArgs) {
     if (mark?.kind !== "favorite") {
       return data({ conflict: true }, { status: 409 });
     }
-    await commands.markWorker(workerId, "block");
+    await commands.markWorker(workerId, "block", markOpts);
   } else {
-    await commands.unmarkWorker(workerId);
+    await commands.unmarkWorker(workerId, markOpts);
   }
   return redirect("/requester/workers");
 }
@@ -303,7 +390,7 @@ export default function RequesterWorkersPage() {
       header: t(lang, "requester.workers.column.actions"),
       align: "right",
       render: (row) =>
-        row.jobId === undefined ? null : (
+        row.jobId === undefined || row.readOnly ? null : (
           <div className="flex justify-end gap-2">
             <UnmarkForm jobId={row.jobId} lang={lang} busy={busy} />
             {/* 拉黑只给收藏行（#3311）；拉黑行本来就是拉黑，不重复给。 */}
@@ -358,7 +445,7 @@ export default function RequesterWorkersPage() {
                   <div className="mt-1 text-sm">
                     <MarkJobCell row={row} lang={lang} />
                   </div>
-                  {row.jobId !== undefined && (
+                  {row.jobId !== undefined && !row.readOnly && (
                     <div className="mt-2 flex gap-2">
                       <UnmarkForm jobId={row.jobId} lang={lang} busy={busy} />
                       {row.kind === "favorite" && (

@@ -20,6 +20,7 @@ import type {
   AssignmentRepository,
   DistanceBand,
   GeoFix,
+  LatestJobForWorker,
   Job,
   NewRating,
   Rating,
@@ -804,7 +805,7 @@ export class InMemoryAssignmentStore extends InMemoryJobStore implements Assignm
     ownerId: string,
     workerIds: readonly string[],
     orgIds: readonly string[] = [],
-  ): Promise<Map<string, { jobId: string; title: string; grabbedAt: Date }>> {
+  ): Promise<Map<string, LatestJobForWorker>> {
     // 单次遍历（#1101：查库次数不随数据量分次查）。只认 abandonedAt
     // 无值、且归属这位 owner 的 Assignment（口径同端口注释）：个人 Job
     //（requesterId 是这位 owner），或本人发布的 Organization Job
@@ -813,10 +814,7 @@ export class InMemoryAssignmentStore extends InMemoryJobStore implements Assignm
     // 同序，Grab 时刻相同时按下标大的（后 Grab 的）打平，两个实现一致。
     const ids = new Set(workerIds);
     const orgSet = new Set(orgIds);
-    const latest = new Map<
-      string,
-      { jobId: string; title: string; grabbedAt: Date }
-    >();
+    const latest = new Map<string, LatestJobForWorker>();
     for (let index = 0; index < this.assignments.length; index += 1) {
       const assignment = this.assignments[index];
       if (
@@ -848,6 +846,7 @@ export class InMemoryAssignmentStore extends InMemoryJobStore implements Assignm
         jobId: assignment.jobId,
         title: job.title,
         grabbedAt: new Date(assignment.grabbedAt),
+        requesterId: assignment.requesterId,
       });
     }
     return latest;

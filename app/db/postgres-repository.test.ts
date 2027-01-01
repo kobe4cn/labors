@@ -5225,6 +5225,7 @@ describePg("listLatestJobsForWorkers 查库次数（PG 专属，#2259）", () =>
         jobId: later.id,
         title: "最近一张 2",
         grabbedAt: at("08:20"),
+        requesterId: "requester-1",
       });
       expect(latest.get("worker-2")?.jobId).toBe(other.id);
       expect(latest.size).toBe(2);
@@ -5303,6 +5304,7 @@ describePg("listLatestJobsForWorkers 查库次数（PG 专属，#2259）", () =>
         jobId: orgJob.id,
         title: "最近一张 2",
         grabbedAt: at("08:20"),
+        requesterId: ORG_ID,
       });
       expect(query).toHaveBeenCalledTimes(1);
       // 形状不合法的 orgId 没进 SQL 文本或参数。
@@ -5317,7 +5319,15 @@ describePg("listLatestJobsForWorkers 查库次数（PG 专属，#2259）", () =>
         ]),
       ).toEqual(
         new Map([
-          ["worker-1", { jobId: personal.id, title: "最近一张 1", grabbedAt: at("08:00") }],
+          [
+            "worker-1",
+            {
+              jobId: personal.id,
+              title: "最近一张 1",
+              grabbedAt: at("08:00"),
+              requesterId: "requester-1",
+            },
+          ],
         ]),
       );
       expect(query).toHaveBeenCalledTimes(2);

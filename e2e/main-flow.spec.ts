@@ -34130,8 +34130,10 @@ test.describe.serial("主链路", () => {
   // 没给 requester-1 做过个人单，这张 Org 单就是它唯一的单。名单页此前
   // 已清零：详情页收藏这位 Worker → 名单页这一行标题是该 Org 单、链到
   // 详情页、有 Remove；中途把 requester-1 移出 Organization（先加第二个
-  // admin，否则唯一 admin 删不掉）→ 这一行显示「No job to show」、没有
-  // Remove（票面 Decisions 2）；重新加入后恢复 → 点 Remove 行消失。
+  // admin，否则唯一 admin 删不掉）→ 名单页没有这一行（#3708 起企业单上
+  // 的标记记在企业名下、不再是 requester-1 的个人标记，被移出后企业
+  // 标记随成员关系一起看不到，ADR 0007；标记本身在企业名下保留）；
+  // 重新加入后恢复 → 点 Remove 行消失。
   // 整场结束时标记清零、requester-1 仍是 admin，Org 单已取消。
   test("requester-1 名单页：自己发布的 Organization Job 上的标记显示该 Job 并可撤销，被移出时不显示（#2263）", async () => {
     const page = requesterPage!;
@@ -34189,18 +34191,34 @@ test.describe.serial("主链路", () => {
       );
       await expect(row.getByRole("button", { name: "Remove" })).toBeVisible();
 
-      // 被移出：标记保留，这一行没有可显示的 Job、不给撤销。
+      // 标记记在企业名下（#3708）：owner 是 orgId、标记人是 requester-1，
+      // 个人名下没有。
+      expect(
+        (await repo.getRequesterMarkDetail(organization.id, marksWorker.id))
+          ?.markedBy,
+      ).toBe("requester-1");
+      expect(
+        await repo.getRequesterMarkDetail("requester-1", marksWorker.id),
+      ).toBeUndefined();
+
+      // 被移出：企业标记在企业名下保留，但名单页看不到这一行、没有
+      // 可撤销的入口（#3708 前标记在个人名下时是「No job to show」行）。
       expect(
         await repo.removeOrganizationMember(organization.id, "requester-1"),
       ).toBe("removed");
       try {
         await page.goto("/requester/workers");
-        await expect(rows).toHaveCount(1);
-        await expect(rows.first()).toContainText("No job to show");
-        await expect(rows.first().getByRole("link")).toHaveCount(0);
+        await expect(rows).toHaveCount(0);
         await expect(
-          rows.first().getByRole("button", { name: "Remove" }),
-        ).toHaveCount(0);
+          page.getByText("You have not marked any workers yet."),
+        ).toBeVisible();
+        await expect(page.getByRole("button", { name: "Remove" })).toHaveCount(
+          0,
+        );
+        expect(
+          (await repo.getRequesterMarkDetail(organization.id, marksWorker.id))
+            ?.kind,
+        ).toBe("favorite");
       } finally {
         await repo.addOrganizationMember({
           orgId: organization.id,
@@ -34223,7 +34241,7 @@ test.describe.serial("主链路", () => {
         page.getByText("You have not marked any workers yet."),
       ).toBeVisible();
     } finally {
-      await repo.removeRequesterMark("requester-1", marksWorker.id);
+      await repo.removeRequesterMark(organization.id, marksWorker.id);
     }
 
     // 标记确实删了：详情页两个标记按钮回来。
