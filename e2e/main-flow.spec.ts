@@ -12322,6 +12322,35 @@ test.describe.serial("主链路", () => {
     ).toBeVisible();
   });
 
+  // #3874：抢单失败分支重读到 grabbed 时先看 Assignment 归属。抢赢的人
+  // 重复提交抢单（双击、503 后重试）走的就是这条分支：以前回 409 taken
+  //（「已被别人抢走」），现在按成功路径 302 到他自己的 Assignment，库里
+  // 仍只有一条 Assignment。「提交后步骤抛错」浏览器里造不出来，由路由
+  // 与 core 单测覆盖；别人抢同单仍是 409 taken，见下面 worker-2 的用例。
+  test("worker-1 抢赢后重复提交抢单：302 回自己的 Assignment，不是 409 taken（#3874）", async () => {
+    const page = workerPage!;
+    await page.goto(`/worker/jobs/${jobId}`);
+    const { rows } = await pool.query<{ price: string }>(
+      "select price from jobs where id = $1",
+      [jobId],
+    );
+    const response = await page.request.post(`/worker/jobs/${jobId}`, {
+      form: { expectedPrice: rows[0]!.price },
+      // 同源表单提交一样带 Origin（allowedActionOrigins 校验）。
+      headers: { Origin: new URL(page.url()).origin },
+      maxRedirects: 0,
+    });
+    expect(response.status()).toBe(302);
+    expect(response.headers()["location"]).toBe(
+      `/worker/assignments/${assignmentId}`,
+    );
+    const count = await pool.query<{ n: string }>(
+      "select count(*)::text as n from assignments where job_id = $1",
+      [jobId],
+    );
+    expect(count.rows[0]!.n).toBe("1");
+  });
+
   // #707：本单 Worker 视角的 Job 详情、Assignment 详情，页面和 .data
   // 响应都不下发 Requester 电话（#577 的口径；#705 / #706 的运营侧查询
   // 不能把电话带到 Worker 侧）。只读，复用 worker-1 会话（发码 60 秒

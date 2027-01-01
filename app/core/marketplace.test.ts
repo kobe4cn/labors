@@ -402,6 +402,21 @@ class PublishFailsForNotifier extends FakeNotifier {
   }
 }
 
+/**
+ * getOrganization 一律抛锁等待超时（55P03）的仓库（#3874：查通知收件人
+ * 失败的用例）。recipientsFor 第一步就调它，而 grab 是在 claimJob 提交
+ * 之后才查收件人。
+ */
+class GetOrganizationFailsRepo extends InMemoryRepository {
+  override getOrganization(): Promise<never> {
+    return Promise.reject(
+      Object.assign(new Error("could not obtain lock on row"), {
+        code: "55P03",
+      }),
+    );
+  }
+}
+
 function validTimeWindow() {
   return {
     start: new Date("2026-12-09T08:00:00.000Z"),
@@ -4558,6 +4573,39 @@ describe("listOpenJobs / grab", () => {
     expect(error.mock.calls.flat().map(String).join(" ")).not.toContain(
       "notification channel down",
     );
+    error.mockRestore();
+  });
+
+  // #3874：查通知收件人（recipientsFor）在 claimJob 提交之后，高并发下
+  // 撞上连接池超时 / 锁超时时 Assignment 已经写入。这一步同样兜住：
+  // Grab 结果不变，只记一条日志（口径同 #536：只带 error.name）。不兜
+  // 的话抢赢的 Worker 会看到抢单失败，而他已经有 Assignment。Auto-Grab
+  // 调度走同一条 grab。
+  it("查通知收件人失败不影响 Grab：Assignment 照常建立，错误只记一条日志且不带错误文本（#3874）", async () => {
+    const repo = new GetOrganizationFailsRepo();
+    const { marketplace, notifier } = await setup({ repo });
+    const job = await marketplace.publishJob(publishInput("r1"));
+    const error = vi.spyOn(console, "error").mockImplementation(() => {});
+
+    const assignment = await marketplace.grab("w1", job.id);
+
+    expect(assignment.status).toBe("grabbed");
+    expect(assignment.workerId).toBe("w1");
+    expect(assignment.jobId).toBe(job.id);
+    // 库里只有这一个 Assignment，状态 grabbed。
+    expect(await repo.listAssignments()).toEqual([
+      expect.objectContaining({
+        id: assignment.id,
+        status: "grabbed",
+        workerId: "w1",
+        jobId: job.id,
+      }),
+    ]);
+    // 收件人没查到，没有通知可发。
+    expect(notifier.items).toEqual([]);
+    expect(error).toHaveBeenCalledTimes(1);
+    // 日志完整比对：kind + Job id + error.name，不带错误 message。
+    expect(error.mock.calls).toEqual([[`notification jobGrabbed ${job.id}: Error`]]);
     error.mockRestore();
   });
 

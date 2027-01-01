@@ -31,6 +31,8 @@ import type { Route } from "./+types/worker.jobs.$jobId";
 import { commandsFor } from "../auth/commands";
 import { requireRole } from "../auth/session.server";
 import { getServerRepository } from "../db/repository.server";
+// 抢单已提交、之后出错时的日志用（#3874）：已脱敏的格式化输出。
+import { formatErrorForLog } from "../db/db-error-log";
 // 「数据库繁忙」分类（#3751）：锁等待 / 取连接超时的落败方拿 503 重试
 // 提示，不再冒 500。
 import { isDbBusyError } from "../db/postgres-repository";
@@ -511,7 +513,10 @@ export async function action({ request, params }: Route.ActionArgs) {
     undefined,
     getServerIdentityVerificationStore(),
   );
-  if ((await commands.getJob(params.jobId)) === undefined) {
+  // 这里的 Job 留到 catch 里用（#3874）：提交前的状态能分清「本次抢单
+  // 已提交、之后出错」和「他本来就持有这张单」（重复提交、503 后重试）。
+  const before = await commands.getJob(params.jobId);
+  if (before === undefined) {
     throw data(null, { status: 404 });
   }
   // 期望价格（#855，#751 之三）：表单带页面展示价格的整数分。缺失或
@@ -549,14 +554,15 @@ export async function action({ request, params }: Route.ActionArgs) {
     }
     // Core 对「Job 已不是 open」抛普通 Error（app/core/marketplace/
     // assignments.ts 的 grab），没有错误类可以判断：catch 后重读 Job，
-    // 按最新状态分流（#1415）——grabbed 是被别人抢走，409 + taken；
-    // cancelled / expired 是这张单没法再抢，409 + unavailable；其余
-    //（Job 仍 open，或读不到）原样抛出。不按消息字符串匹配。
+    // 按最新状态分流（#1415）——grabbed 先查 Assignment 归属（#3874）：
+    // 不是当前 Worker 的才是被别人抢走，409 + taken；cancelled /
+    // expired 是这张单没法再抢，409 + unavailable；其余（Job 仍 open，
+    // 或读不到）原样抛出。不按消息字符串匹配。
     // 高并发下 grab 还会以「数据库繁忙」失败（#3751）：锁等待超时、
     // 池取连接超时（含 catch 里重读时再次撞上）。仍先重读再分类——
-    // 「已被抢」不能误判成 busy，重读是 grabbed 照旧给 409 taken；
-    // 原错误是忙、或重读本身抛忙时返回 503 + busy，不在服务端自动
-    // 重试：重试要再占一条池连接，只会放大拥塞。其余照旧抛出。
+    // 「已被抢」不能误判成 busy，重读是 grabbed 就按下面的归属判断
+    // 分流；原错误是忙、或重读本身抛忙时返回 503 + busy，不在服务端
+    // 自动重试：重试要再占一条池连接，只会放大拥塞。其余照旧抛出。
     const busy = isDbBusyError(error);
     let latest: Awaited<ReturnType<typeof commands.getJob>>;
     try {
@@ -568,6 +574,39 @@ export async function action({ request, params }: Route.ActionArgs) {
       throw rereadError;
     }
     if (latest?.status === "grabbed") {
+      // 重读到 grabbed 不一定是「被别人抢走」（#3874）：claimJob 的事务
+      // 已经提交、之后的步骤还可能抛错（仓库层提交后发 NOTIFY、连接在
+      // 回包前断开），这时抛错的这个人其实已经抢到。core 里提交后的通知
+      // 步骤自己兜住了，这里兜剩下的。先看这张单的 Assignment 归属：
+      // 是当前 Worker 的就按成功路径处理（302 到他的 Assignment），不然
+      // 抢赢的人会以为没抢到；不是他的（或没有在用的 Assignment）才回
+      // 409 taken。getAssignmentForJob 只取在用的那条，放弃过的旧记录
+      // 不会把别人认成抢赢的人。
+      let assignment: Awaited<ReturnType<typeof marketplace.getAssignmentForJob>>;
+      try {
+        assignment = await marketplace.getAssignmentForJob(params.jobId);
+      } catch (ownerLookupError) {
+        // 归属没查到就不能下结论：不能回 taken（可能就是他自己抢到的），
+        // 也不能当成功。忙错误按重读的口径回 503，Worker 重试后重读、
+        // 查归属会落到正确的结果；其余原样抛出。
+        if (busy || isDbBusyError(ownerLookupError)) {
+          return data({ busy: true }, { status: 503 });
+        }
+        throw ownerLookupError;
+      }
+      if (assignment?.workerId === user.id) {
+        // 提交前 Job 就是 grabbed：他本来就持有这张单（重复提交、503
+        // 后重试），这次没有东西出错，不记日志。提交前不是 grabbed 才是
+        // 「本次抢单已提交、之后出错」：原因只进服务端日志
+        //（formatErrorForLog 已脱敏），不进响应——对 Worker 来说这次
+        // 抢单是成功的。
+        if (before.status !== "grabbed") {
+          console.error(
+            `grab ${params.jobId} committed but failed afterwards: ${formatErrorForLog(error)}`,
+          );
+        }
+        return redirect(`/worker/assignments/${assignment.id}`);
+      }
       return data({ taken: true }, { status: 409 });
     }
     if (latest?.status === "cancelled" || latest?.status === "expired") {
