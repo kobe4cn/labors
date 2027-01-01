@@ -917,6 +917,74 @@ describe("action：校验", () => {
     expect(Object.keys(data.errors)).toEqual([field]);
   });
 
+  it("一次提交三处非法（过去时刻 + 31 + abc）：400 同时落三个字段、各是自己的错误码，不写库（#3810）", async () => {
+    // 支付手续费 abc 解析不出：走「解析失败」那条 400，已解析出的生效
+    // 时刻与比例照样过 core。
+    const data = await rejectSchedule(
+      formWith({
+        effectiveDate: "2026-12-24",
+        effectiveTime: "16:00",
+        serviceFeePercent: "31",
+        paymentFeePercent: "abc",
+      }),
+    );
+    // toStrictEqual：键集合恰好这三个（toEqual 会放过值为 undefined 的键）。
+    expect(data.errors).toStrictEqual({
+      effectiveDate: "inThePast",
+      serviceFeePercent: "percentOutOfRange",
+      paymentFeePercent: "invalidNumber",
+    });
+    // 非法输入原样回填，没动的字段回填表单原值。
+    expect(data.values.effectiveDate).toBe("2026-12-24");
+    expect(data.values.serviceFeePercent).toBe("31");
+    expect(data.values.paymentFeePercent).toBe("abc");
+    expect(data.values.paymentFeeFixed).toBe("0.50");
+  });
+
+  it("一次提交三处规则非法（过去时刻 + 31 + 固定额 10.01）：400 同时落三个字段、各是自己的错误码，不写库（#3810）", async () => {
+    // 四个数都解析得出：走「规则校验失败」那条 400，core 不再只报第一处。
+    const data = await rejectSchedule(
+      formWith({
+        effectiveDate: "2026-12-24",
+        effectiveTime: "16:00",
+        serviceFeePercent: "31",
+        serviceFeeFixed: "10.01",
+      }),
+    );
+    expect(data.errors).toStrictEqual({
+      effectiveDate: "inThePast",
+      serviceFeePercent: "percentOutOfRange",
+      serviceFeeFixed: "fixedOutOfRange",
+    });
+    expect(data.values.serviceFeeFixed).toBe("10.01");
+  });
+
+  // 恶意值与规则错误同在一次提交里，走 action 这条真实的入参路径：恶意值
+  // 只落自己那一格，另一格的规则错误照常报出，照旧不写库。
+  it.each([
+    ["控制字符（TAB 夹在数字里）", "5\t5"],
+    ["反斜杠", "5\\5"],
+    ["全角数字（３）", "３"],
+    ["零宽字符（U+200B）", "5\u200B"],
+    ["超长串（10k 字符）", "5".repeat(10_000)],
+  ] as const)(
+    "一次提交恶意输入（%s）+ 过去时刻：400 两处各报各的，不写库（#3810）",
+    async (_label, value) => {
+      const data = await rejectSchedule(
+        formWith({
+          effectiveDate: "2026-12-24",
+          effectiveTime: "16:00",
+          serviceFeePercent: value,
+        }),
+      );
+      expect(data.errors).toStrictEqual({
+        effectiveDate: "inThePast",
+        serviceFeePercent: "invalidNumber",
+      });
+      expect(data.values.serviceFeePercent).toBe(value);
+    },
+  );
+
   it("非字符串（File）：400 落字段、回填空串，不写库", async () => {
     const form = scheduleForm();
     form.set("serviceFeePercent", new File(["evil"], "evil.txt", { type: "text/plain" }));

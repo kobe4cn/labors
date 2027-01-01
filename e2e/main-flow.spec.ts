@@ -747,6 +747,16 @@ async function auditLogCount(): Promise<number> {
   return Number(rows[0]?.count);
 }
 
+/** fee_rate_schedules 表的总条数（#3810）：费率页多处非法的提交被拒后，
+ *  用 expect.poll 断言不变。生效时刻在过去的排期若被误写会直接进历史、
+ *  待生效行数看不出，所以数库里的条数。 */
+async function feeRateScheduleCount(): Promise<number> {
+  const { rows } = await pool.query<{ count: string }>(
+    `select count(*)::text as count from fee_rate_schedules`,
+  );
+  return Number(rows[0]?.count);
+}
+
 /** finance 运营从外壳导航进「Audit log」页，等整页跳转、标题渲染完
  *  （#3239）。调用前 page 须已登录 finance 运营、停在运营外壳页面上。 */
 async function openAuditLogFromNav(page: Page): Promise<void> {
@@ -22291,21 +22301,91 @@ test.describe.serial("主链路", () => {
       "Operator 1",
     );
 
-    // 4. 比例 31：比例输入框标 invalid、下面出现超限提示，待生效行数不变。
+    // 4. 一次提交三处非法（#3810，FEE-028）：生效时刻填昨天、Service Fee
+    //    比例填 31、支付手续费比例填 abc——三个输入框同时标 invalid、各连
+    //    各的报错（不再只显示一处）；没有新增排期：待生效行数、当前生效
+    //    与库里的排期条数都不变。
+    const feeRateSchedulesBefore = await feeRateScheduleCount();
+    // 昨天的日期按新西兰时间算（同 tomorrowNz）：昨天任何时刻都早于现在。
+    const yesterdayNz = new Intl.DateTimeFormat("en-CA", {
+      timeZone: TIME_ZONE,
+    }).format(new Date(Date.now() - 24 * 60 * 60 * 1000));
     await submitFeeRates({
-      date: tomorrowNz,
+      date: yesterdayNz,
+      time: "11:00",
+      serviceFeePercent: "31",
+      serviceFeeFixed: "0",
+      paymentFeePercent: "abc",
+    });
+    const dateInput = scheduleCard.getByLabel(
+      "Effective date (New Zealand time)",
+      { exact: true },
+    );
+    const percentInput = scheduleCard.getByLabel("Service Fee percent (%)", {
+      exact: true,
+    });
+    const paymentPercentInput = scheduleCard.getByLabel(
+      "Payment Fee percent (%)",
+      { exact: true },
+    );
+    // toHaveAccessibleDescription 比对完整的固定文案：等 400 重渲染完、
+    // 三个框各连上自己的报错才通过。
+    await expect(dateInput).toHaveAttribute("aria-invalid", "true");
+    await expect(dateInput).toHaveAccessibleDescription(
+      "The effective time must not be in the past.",
+    );
+    await expect(percentInput).toHaveAttribute("aria-invalid", "true");
+    await expect(percentInput).toHaveAccessibleDescription(
+      "The percentage can be at most 30%.",
+    );
+    await expect(paymentPercentInput).toHaveAttribute("aria-invalid", "true");
+    await expect(paymentPercentInput).toHaveAccessibleDescription(
+      "Enter a non-negative number with at most two decimal places.",
+    );
+    // 三条报错各一处、可见（exact：不被别的文案顺带匹配到）。
+    for (const message of [
+      "The effective time must not be in the past.",
+      "The percentage can be at most 30%.",
+      "Enter a non-negative number with at most two decimal places.",
+    ]) {
+      const error = scheduleCard.getByText(message, { exact: true });
+      await expect(error).toHaveCount(1);
+      await expect(error).toBeVisible();
+    }
+    await expect(pendingRows).toHaveCount(2);
+    // 生效时刻在过去的排期若被误写会立刻成为当前生效：当前值不变。
+    await expect(currentRates.locator("dd")).toHaveText([
+      "Not charged",
+      "2.7% + NZ$0.30",
+    ]);
+    await expect.poll(feeRateScheduleCount).toBe(feeRateSchedulesBefore);
+
+    //    只把支付手续费改回 2.7 再提交：这一格的报错消失，另两处仍在
+    //    （各字段各报各的，不是一次提交整体报错）。
+    await submitFeeRates({
+      date: yesterdayNz,
       time: "11:00",
       serviceFeePercent: "31",
       serviceFeeFixed: "0",
     });
-    const percentInput = scheduleCard.getByLabel("Service Fee percent (%)", {
-      exact: true,
-    });
-    await expect(percentInput).toHaveAttribute("aria-invalid", "true");
+    // 否定断言前先确认框在（唯一、可见），定位不到时断言不空过。
+    await expect(paymentPercentInput).toBeVisible();
+    await expect(paymentPercentInput).toHaveValue("2.7");
+    await expect(paymentPercentInput).not.toHaveAttribute(
+      "aria-invalid",
+      "true",
+    );
+    await expect(paymentPercentInput).toHaveAccessibleDescription("");
     await expect(
-      scheduleCard.getByText("The percentage can be at most 30%."),
-    ).toBeVisible();
+      scheduleCard.getByText(
+        "Enter a non-negative number with at most two decimal places.",
+        { exact: true },
+      ),
+    ).toHaveCount(0);
+    await expect(dateInput).toHaveAttribute("aria-invalid", "true");
+    await expect(percentInput).toHaveAttribute("aria-invalid", "true");
     await expect(pendingRows).toHaveCount(2);
+    await expect.poll(feeRateScheduleCount).toBe(feeRateSchedulesBefore);
 
     // #3041（票面 Browser check）+ #3079：两项各一个「不收」勾选框（名称
     // 各带费用名，服务费短叫法、支付手续费长叫法，#3723）。从导航重新进入（外壳导航是普通 <a>，整页加载，清掉上面

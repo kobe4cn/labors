@@ -121,7 +121,7 @@ export function groupFeeRateSchedules(
   return groups;
 }
 
-/** validateFeeRateSchedule 覆盖的字段。 */
+/** 排期校验（feeRateScheduleErrors、validateFeeRateSchedule）覆盖的字段。 */
 export type FeeRateScheduleField =
   | "effectiveFrom"
   | "serviceFee.bps"
@@ -129,7 +129,7 @@ export type FeeRateScheduleField =
   | "paymentFee.bps"
   | "paymentFee.fixed";
 
-/** validateFeeRateSchedule 的拒绝原因。 */
+/** 排期校验的拒绝原因。 */
 export type FeeRateScheduleErrorCode =
   | "not-date"
   | "in-the-past"
@@ -142,32 +142,43 @@ export type FeeRateScheduleValid =
   | { ok: true }
   | { ok: false; field: FeeRateScheduleField; code: FeeRateScheduleErrorCode };
 
+/** 一处非法：出错的字段与原因（feeRateScheduleErrors 的一项）。 */
+export type FeeRateScheduleError = {
+  field: FeeRateScheduleField;
+  code: FeeRateScheduleErrorCode;
+};
+
 /**
- * 校验一条新排期（#2883，#2877 的财务配置页接入）：effectiveFrom 必须
- * ≥ now（不允许补写过去时刻）且不晚于 now + 366 天；比例是 0–3000 的
- * 整数、固定额是 0–1000 分的整数（上限与 Category 单独费率一致）。
- * 输入来自表单等不可信来源：非数值、小数、缺键、非法 Date 都拒绝。
+ * 校验一条新排期、报出全部非法字段（#3810，FEE-028）。规则与
+ * validateFeeRateSchedule 是同一份：effectiveFrom 必须 ≥ now（不允许补写
+ * 过去时刻）且不晚于 now + 366 天；比例是 0–3000 的整数、固定额是 0–1000
+ * 分的整数（上限与 Category 单独费率一致）。输入来自表单等不可信来源：
+ * 非数值、小数、缺键、非法 Date 都拒绝。这里不短路：时刻窗口与四个费率
+ * 各自检查，每个字段至多一条（同一字段先撞上的原因算数），顺序固定为
+ * effectiveFrom、serviceFee.bps、serviceFee.fixed、paymentFee.bps、
+ * paymentFee.fixed；全部合法返回空数组。只读 effectiveFrom 与 rates
+ * （createdBy、createdAt 由 action 补，不校验）。
  */
-export function validateFeeRateSchedule(
-  input: Omit<FeeRateSchedule, "id">,
+export function feeRateScheduleErrors(
+  input: Pick<FeeRateSchedule, "effectiveFrom" | "rates">,
   now: Date,
-): FeeRateScheduleValid {
+): FeeRateScheduleError[] {
+  // 类型只是声明：调用方可能从表单等不可信来源拼出任何形状，逐项自查。
   const candidate = input as Partial<FeeRateSchedule> | null | undefined;
+  const errors: FeeRateScheduleError[] = [];
   const effectiveFrom = candidate?.effectiveFrom;
   if (
     !(effectiveFrom instanceof Date) ||
     Number.isNaN(effectiveFrom.getTime())
   ) {
-    return { ok: false, field: "effectiveFrom", code: "not-date" };
-  }
-  if (effectiveFrom.getTime() < now.getTime()) {
-    return { ok: false, field: "effectiveFrom", code: "in-the-past" };
-  }
-  if (
+    errors.push({ field: "effectiveFrom", code: "not-date" });
+  } else if (effectiveFrom.getTime() < now.getTime()) {
+    errors.push({ field: "effectiveFrom", code: "in-the-past" });
+  } else if (
     effectiveFrom.getTime() >
     now.getTime() + MAX_SCHEDULE_AHEAD_DAYS * DAY_MS
   ) {
-    return { ok: false, field: "effectiveFrom", code: "too-far-future" };
+    errors.push({ field: "effectiveFrom", code: "too-far-future" });
   }
   const rates = candidate?.rates;
   for (const base of ["serviceFee", "paymentFee"] as const) {
@@ -175,13 +186,30 @@ export function validateFeeRateSchedule(
     for (const key of ["bps", "fixed"] as const) {
       const value = rate?.[key];
       if (typeof value !== "number" || !Number.isInteger(value)) {
-        return { ok: false, field: `${base}.${key}`, code: "not-integer" };
+        errors.push({ field: `${base}.${key}`, code: "not-integer" });
+        continue;
       }
       const max = key === "bps" ? MAX_FEE_RATE_BPS : MAX_FEE_RATE_FIXED_CENTS;
       if (value < 0 || value > max) {
-        return { ok: false, field: `${base}.${key}`, code: "out-of-range" };
+        errors.push({ field: `${base}.${key}`, code: "out-of-range" });
       }
     }
   }
-  return { ok: true };
+  return errors;
+}
+
+/**
+ * 校验一条新排期（#2883，#2877 的财务配置页接入），规则见
+ * feeRateScheduleErrors。只报第一处非法；要一次报出全部的调用方用
+ * feeRateScheduleErrors（#3810）。
+ */
+export function validateFeeRateSchedule(
+  input: Omit<FeeRateSchedule, "id">,
+  now: Date,
+): FeeRateScheduleValid {
+  const first = feeRateScheduleErrors(input, now)[0];
+  if (first === undefined) {
+    return { ok: true };
+  }
+  return { ok: false, field: first.field, code: first.code };
 }

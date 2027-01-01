@@ -6,6 +6,7 @@ import {
   MAX_FEE_RATE_BPS,
   MAX_FEE_RATE_FIXED_CENTS,
   effectiveFeeRates,
+  feeRateScheduleErrors,
   groupFeeRateSchedules,
   validateFeeRateSchedule,
 } from "./fee-rates";
@@ -114,21 +115,25 @@ describe("effectiveFeeRates", () => {
   });
 });
 
-describe("validateFeeRateSchedule", () => {
-  const now = new Date("2026-12-25T00:00:00.000Z");
+/** 排期校验两个 describe（validateFeeRateSchedule、feeRateScheduleErrors）
+ *  共用的「现在」。 */
+const VALIDATE_NOW = new Date("2026-12-25T00:00:00.000Z");
 
-  /** 有效基准输入：各字段都在允许范围内。 */
-  function validInput(): Omit<FeeRateSchedule, "id"> {
-    return {
-      effectiveFrom: new Date("2027-01-01T00:00:00.000Z"),
-      rates: {
-        serviceFee: { bps: 500, fixed: 0 },
-        paymentFee: { bps: 270, fixed: 30 },
-      },
-      createdBy: "operator-1",
-      createdAt: now,
-    };
-  }
+/** 有效基准输入：各字段都在允许范围内。 */
+function validInput(): Omit<FeeRateSchedule, "id"> {
+  return {
+    effectiveFrom: new Date("2027-01-01T00:00:00.000Z"),
+    rates: {
+      serviceFee: { bps: 500, fixed: 0 },
+      paymentFee: { bps: 270, fixed: 30 },
+    },
+    createdBy: "operator-1",
+    createdAt: VALIDATE_NOW,
+  };
+}
+
+describe("validateFeeRateSchedule", () => {
+  const now = VALIDATE_NOW;
 
   it("上限内（含边界）通过：bps 3000、固定额 1000 分、effectiveFrom = now / now + 366 天", () => {
     expect(validateFeeRateSchedule(validInput(), now)).toEqual({ ok: true });
@@ -243,6 +248,127 @@ describe("validateFeeRateSchedule", () => {
       now,
     );
     expect(ratesMissing).toEqual({ ok: false, field: "serviceFee.bps", code: "not-integer" });
+  });
+});
+
+describe("feeRateScheduleErrors（#3810，FEE-028：一次报出全部非法字段）", () => {
+  const now = VALIDATE_NOW;
+
+  it("全部合法返回空数组", () => {
+    expect(feeRateScheduleErrors(validInput(), now)).toEqual([]);
+  });
+
+  it("五个字段同时非法：每个字段一条，顺序固定（时刻 → Service Fee 比例 / 固定额 → 支付手续费比例 / 固定额）", () => {
+    const input = {
+      ...validInput(),
+      effectiveFrom: new Date(now.getTime() - 1),
+      rates: {
+        serviceFee: { bps: MAX_FEE_RATE_BPS + 1, fixed: -1 },
+        paymentFee: { bps: 1.5, fixed: MAX_FEE_RATE_FIXED_CENTS + 1 },
+      },
+    };
+    expect(feeRateScheduleErrors(input, now)).toEqual([
+      { field: "effectiveFrom", code: "in-the-past" },
+      { field: "serviceFee.bps", code: "out-of-range" },
+      { field: "serviceFee.fixed", code: "out-of-range" },
+      { field: "paymentFee.bps", code: "not-integer" },
+      { field: "paymentFee.fixed", code: "out-of-range" },
+    ]);
+    // validateFeeRateSchedule 取其中第一条：签名与结果都不变。
+    expect(validateFeeRateSchedule(input, now)).toEqual({
+      ok: false,
+      field: "effectiveFrom",
+      code: "in-the-past",
+    });
+  });
+
+  it("合法的字段不因别处非法被连带报错：只报真正非法的那一项", () => {
+    const input = {
+      ...validInput(),
+      rates: {
+        serviceFee: { bps: 500, fixed: 0 },
+        paymentFee: { bps: MAX_FEE_RATE_BPS + 1, fixed: 30 },
+      },
+    };
+    expect(feeRateScheduleErrors(input, now)).toEqual([
+      { field: "paymentFee.bps", code: "out-of-range" },
+    ]);
+  });
+
+  it.each([
+    [-1, "out-of-range"],
+    [3001, "out-of-range"],
+    [0.5, "not-integer"],
+    [NaN, "not-integer"],
+    [Infinity, "not-integer"],
+    ["500", "not-integer"],
+    [null, "not-integer"],
+    [undefined, "not-integer"],
+  ])("serviceFee.bps 非法值 %p：恰为一条 %s，同一字段不再连带报另一种原因", (bps, code) => {
+    expect(
+      feeRateScheduleErrors(
+        { ...validInput(), rates: { serviceFee: { bps: bps as number, fixed: 0 }, paymentFee: { bps: 270, fixed: 30 } } },
+        now,
+      ),
+    ).toEqual([{ field: "serviceFee.bps", code }]);
+  });
+
+  it.each([
+    ["非法 Date（Invalid Date）", new Date("not-a-date")],
+    ["非 Date 值", "2027-01-01" as unknown as Date],
+    ["null", null as unknown as Date],
+  ])("effectiveFrom 为%s：恰为一条 not-date，四个费率照常各自检查", (_label, value) => {
+    expect(
+      feeRateScheduleErrors(
+        {
+          ...validInput(),
+          effectiveFrom: value,
+          rates: {
+            serviceFee: { bps: MAX_FEE_RATE_BPS + 1, fixed: 0 },
+            paymentFee: { bps: 270, fixed: 30 },
+          },
+        },
+        now,
+      ),
+    ).toEqual([
+      { field: "effectiveFrom", code: "not-date" },
+      { field: "serviceFee.bps", code: "out-of-range" },
+    ]);
+  });
+
+  it("rates 缺键或整体不是对象：缺的费率字段各报 not-integer，时刻与其余字段不受牵连", () => {
+    expect(
+      feeRateScheduleErrors(
+        { ...validInput(), rates: undefined as unknown as FeeRates },
+        now,
+      ),
+    ).toEqual([
+      { field: "serviceFee.bps", code: "not-integer" },
+      { field: "serviceFee.fixed", code: "not-integer" },
+      { field: "paymentFee.bps", code: "not-integer" },
+      { field: "paymentFee.fixed", code: "not-integer" },
+    ]);
+    expect(
+      feeRateScheduleErrors(
+        { ...validInput(), rates: { serviceFee: {} as FeeRates["serviceFee"], paymentFee: { bps: 270, fixed: 30 } } },
+        now,
+      ),
+    ).toEqual([
+      { field: "serviceFee.bps", code: "not-integer" },
+      { field: "serviceFee.fixed", code: "not-integer" },
+    ]);
+  });
+
+  it("整条输入不是对象（null）：五个字段各报一条，不抛异常", () => {
+    expect(
+      feeRateScheduleErrors(null as unknown as Omit<FeeRateSchedule, "id">, now),
+    ).toEqual([
+      { field: "effectiveFrom", code: "not-date" },
+      { field: "serviceFee.bps", code: "not-integer" },
+      { field: "serviceFee.fixed", code: "not-integer" },
+      { field: "paymentFee.bps", code: "not-integer" },
+      { field: "paymentFee.fixed", code: "not-integer" },
+    ]);
   });
 });
 

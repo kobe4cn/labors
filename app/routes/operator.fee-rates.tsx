@@ -40,9 +40,9 @@ import { bpsToInput, centsToInput } from "../i18n/money";
 import { formatServiceFeeRate } from "../i18n/service-fee-format";
 import { singleString } from "../operator/category-form";
 import {
+  feeRateFormErrors,
   feeRateFormPrefill,
   parseFeeRateForm,
-  validateFeeRateForm,
   type FeeRateFormField,
   type FeeRateFormErrorCode,
 } from "../operator/fee-rate-form";
@@ -222,15 +222,13 @@ async function scheduleFeeRates(
     createdBy: user.id,
     createdAt: now,
   };
-  const valid = validateFeeRateForm(input, now);
-  if (!valid.ok) {
+  // 规则错误一次全报（#3810）：多处非法时每个字段各落自己的报错，不只
+  // 显示第一处。
+  const errors = feeRateFormErrors(input, now);
+  if (Object.keys(errors).length > 0) {
     return {
       ok: false,
-      payload: {
-        intent: "schedule",
-        errors: { [valid.field]: valid.code },
-        values: parsed.values,
-      },
+      payload: { intent: "schedule", errors, values: parsed.values },
     };
   }
   // 审计（#3103，ADR 0027）：排期与审计行同一事务落库（PG 的 runAudited

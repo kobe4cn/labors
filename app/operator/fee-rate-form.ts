@@ -4,14 +4,17 @@
 // 百分比与固定额都走 parseNzdToCents（已挡负数、3 位小数、全角数字、
 // 空白）——百分比「5」→ 500 bps、「2.7」→ 270 bps（数值与分一致），
 // 固定额「0.30」→ 30 分。范围上限不在解析层挡：30.01 / 10.01 解析得出
-// 整数，交给 validateFeeRateSchedule 拒为 out-of-range，上限数值只留在
-// core 一处。生效时刻用 nzLocalToUtc 按新西兰时间换算（格式错 / 不存在
+// 整数，交给 core 的排期校验拒为 out-of-range，上限数值只留在 core
+// 一处。有格式错时已解析出的字段照样过 core：一次提交的多处非法各自
+// 落框（#3810，FEE-028），解析不出的那一格以解析层的错误为准。
+// 生效时刻用 nzLocalToUtc 按新西兰时间换算（格式错 / 不存在
 // 的时刻返回 null）；勾「立即生效」时生效时刻取调用方传入的 now（action
 // 里现取的当前时刻），日期与时间字段整个忽略。两项「不收」勾选框（#3041）
 // 勾上后那一项固定按 0/0 写进排期（ADR 0033 §1：「关」就是 0/0），它的
 // 两个数字框整个跳过——必填与格式校验都不做。
 import {
   effectiveFeeRates,
+  feeRateScheduleErrors,
   validateFeeRateSchedule,
   type FeeRateScheduleErrorCode,
   type FeeRateScheduleField,
@@ -60,7 +63,7 @@ export type FeeRateFormResult =
       values: Record<FeeRateFormField, string>;
     };
 
-/** validateFeeRateSchedule 的 field 映射回表单字段（400 错误落框）。 */
+/** core 排期校验的 field 映射回表单字段（400 错误落框）。 */
 export const feeRateFormFieldOf: Record<FeeRateScheduleField, FeeRateFormField> =
   {
     effectiveFrom: "effectiveDate",
@@ -70,8 +73,8 @@ export const feeRateFormFieldOf: Record<FeeRateScheduleField, FeeRateFormField> 
     "paymentFee.fixed": "paymentFeeFixed",
   };
 
-/** validateFeeRateSchedule 的拒绝原因映射成表单错误码；范围错误按比例
- * 还是固定额分开文案，core 的 out-of-range 一个码在这拆开。 */
+/** core 排期校验的拒绝原因映射成表单错误码；范围错误按比例还是固定额
+ * 分开文案，core 的 out-of-range 一个码在这拆开。 */
 export function feeRateFormErrorOf(
   field: FeeRateScheduleField,
   code: FeeRateScheduleErrorCode,
@@ -90,6 +93,24 @@ export function feeRateFormErrorOf(
         ? "percentOutOfRange"
         : "fixedOutOfRange";
   }
+}
+
+/** 解析层的错误与 core 的规则错误合并（#3810）：每个表单字段至多一条，
+ *  解析层已经报错的字段以解析层为准——core 对同一个解析不出的值只会
+ *  再报一次格式类的连带码（not-integer / not-date），不采用。 */
+function withRuleErrors(
+  parseErrors: Partial<Record<FeeRateFormField, FeeRateFormErrorCode>>,
+  input: Pick<FeeRateSchedule, "effectiveFrom" | "rates">,
+  now: Date,
+): Partial<Record<FeeRateFormField, FeeRateFormErrorCode>> {
+  const merged = { ...parseErrors };
+  for (const { field, code } of feeRateScheduleErrors(input, now)) {
+    const formField = feeRateFormFieldOf[field];
+    if (!(formField in merged)) {
+      merged[formField] = feeRateFormErrorOf(field, code);
+    }
+  }
+  return merged;
 }
 
 const EMPTY_VALUES: Record<FeeRateFormField, string> = {
@@ -172,8 +193,8 @@ export function parseFeeRateForm(
     values.paymentFeeOff = paymentFeeOffRaw;
   }
 
-  // 生效时刻：勾「立即生效」取调用方传入的 now（validateFeeRateSchedule
-  // 的 in-the-past 判定恰好放行 effectiveFrom === now）；否则按新西兰
+  // 生效时刻：勾「立即生效」取调用方传入的 now（core 排期校验的
+  // in-the-past 判定恰好放行 effectiveFrom === now）；否则按新西兰
   // 本地墙钟换算，取不到唯一字符串（缺键 / File / 重复键）、格式错或不
   // 存在的时刻一律错误落 effectiveDate——时间是日期的一部分，不单独报错。
   let effectiveFrom: Date | undefined;
@@ -197,7 +218,7 @@ export function parseFeeRateForm(
   }
 
   // 四个数：先唯一字符串再 parseNzdToCents，负数 / 全角 / 空白 / 三位
-  // 小数都返回 null；上限（30% / NZ$10）由 validateFeeRateSchedule 拒。
+  // 小数都返回 null；上限（30% / NZ$10）由 core 的排期校验拒。
   // 勾了「不收」的那一项：两个数字框整个跳过，values 留空串。
   const numbers: Partial<Record<NumberField, number>> = {};
   for (const field of NUMBER_FIELDS) {
@@ -234,7 +255,30 @@ export function parseFeeRateForm(
     paymentFeePercent === undefined ||
     paymentFeeFixed === undefined
   ) {
-    return { ok: false, errors, values };
+    return {
+      ok: false,
+      // 有格式错也把已解析出的字段交给 core（#3810）。解析不出的那一格填
+      // core 必拒的哨兵（NaN / Invalid Date），只为凑齐入参的形状：core 对
+      // 它的判定不采用，这一格的报错以解析层的为准。
+      errors: withRuleErrors(
+        errors,
+        {
+          effectiveFrom: effectiveFrom ?? new Date(NaN),
+          rates: {
+            serviceFee: {
+              bps: serviceFeePercent ?? NaN,
+              fixed: serviceFeeFixed ?? NaN,
+            },
+            paymentFee: {
+              bps: paymentFeePercent ?? NaN,
+              fixed: paymentFeeFixed ?? NaN,
+            },
+          },
+        },
+        now,
+      ),
+      values,
+    };
   }
 
   return {
@@ -248,8 +292,19 @@ export function parseFeeRateForm(
   };
 }
 
-/** 表单解析通过后，action 还要过 core 的排期校验（范围与时刻窗口）；
- *  失败时把 core 的字段与原因映射回表单错误码，400 照样落框。 */
+/** 表单解析通过后的全部规则错误（范围与时刻窗口，#3810）：core 报出的
+ *  每个字段与原因映射回表单错误码，一个字段至多一条；没有错误返回空
+ *  对象。action 据此一次把全部非法项落框。 */
+export function feeRateFormErrors(
+  input: Omit<FeeRateSchedule, "id">,
+  now: Date,
+): Partial<Record<FeeRateFormField, FeeRateFormErrorCode>> {
+  return withRuleErrors({}, input, now);
+}
+
+/** 排期校验（范围与时刻窗口）只报第一处的入口：失败时把 core 的字段与
+ *  原因映射回表单错误码。费率页的 action 已改用 feeRateFormErrors 一次
+ *  报全（#3810）；这个入口保留给只要第一处的调用方。 */
 export function validateFeeRateForm(
   input: Omit<FeeRateSchedule, "id">,
   now: Date,
