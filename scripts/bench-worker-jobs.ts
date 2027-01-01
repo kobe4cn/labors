@@ -100,7 +100,7 @@ const TRANSLATE_PATH = "/language/translate/v2";
 /** 场景② 的翻译桩延迟（毫秒）：模拟 Google 的真实往返。 */
 const TRANSLATE_DELAY_MS = 200;
 /** 单个请求的超时：翻译单次超时上限 5s，串行一页的余量足够。 */
-const REQUEST_TIMEOUT_MS = 30_000;
+export const REQUEST_TIMEOUT_MS = 30_000;
 /** 采样间隔（毫秒）：压测期间的 pg_stat_activity 采样。 */
 const SAMPLE_INTERVAL_MS = 50;
 
@@ -232,12 +232,12 @@ export function summarize(
   };
 }
 
-function sleep(ms: number): Promise<void> {
+export function sleep(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
 /** 拿一个当前空闲的 TCP 端口（listen(0) 后关掉再复用；竞态窗口极小）。 */
-function freePort(): Promise<number> {
+export function freePort(): Promise<number> {
   return new Promise((resolve, reject) => {
     const probe = createServer();
     probe.on("error", reject);
@@ -249,7 +249,7 @@ function freePort(): Promise<number> {
 }
 
 /** 跑一个子命令并收集输出，退出码 0 算成功。 */
-function run(
+export function run(
   command: string,
   args: string[],
   env: NodeJS.ProcessEnv,
@@ -275,7 +275,7 @@ function run(
 }
 
 /** 生产服务子进程：stdout/stderr 留着给失败时打印，stop 先 SIGTERM 再 SIGKILL。 */
-class ProdServer {
+export class ProdServer {
   private readonly output: string[] = [];
   private exited = false;
 
@@ -357,11 +357,11 @@ class ProdServer {
 }
 
 /** 数据库连接串里的库名（pg_stat_activity 的 datname）。 */
-function databaseNameFromUrl(url: string): string {
+export function databaseNameFromUrl(url: string): string {
   return new URL(url).pathname.replace(/^\//, "");
 }
 
-function withDatabase(url: string, database: string): string {
+export function withDatabase(url: string, database: string): string {
   const parsed = new URL(url);
   parsed.pathname = `/${database}`;
   return parsed.toString();
@@ -373,7 +373,7 @@ interface Sampler {
   stop(): Promise<void>;
 }
 
-function startSampler(pool: Pool, datname: string): Sampler {
+export function startSampler(pool: Pool, datname: string): Sampler {
   const peaks = { lockWaits: 0, active: 0 };
   const inFlight = new Set<Promise<void>>();
   const timer = setInterval(() => {
@@ -411,7 +411,7 @@ function startSampler(pool: Pool, datname: string): Sampler {
  * 响应体字节数、HTTP 状态码（网络层失败计 0，#3353 起按状态码单独
  * 计数，不混进耗时样本）。
  */
-interface RequestResult {
+export interface RequestResult {
   latencyMs: number;
   ok: boolean;
   problem: string;
@@ -706,7 +706,7 @@ export function formatStatusCounts(counts: ReadonlyMap<number, number>): string 
 }
 
 /** 一轮压测的汇总：成功样本、失败原因、各状态码计数（网络失败计 0）。 */
-interface RoundResult {
+export interface RoundResult {
   samples: number[];
   errors: number;
   bytes: number[];
