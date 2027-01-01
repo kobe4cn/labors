@@ -249,6 +249,33 @@ export async function loader({ request }: Route.LoaderArgs) {
 }
 
 /**
+ * 发单名义核对（#1434，#3755）：onBehalfOf 有值时按 loader 同一份
+ * 「本人可发布的 Organization」实时列表核对（ADR 0007：移除即失效，
+ * 多实例不缓存），在名单里返回该 orgId，不在返回 undefined。确认步骤
+ * 在进确认视图前就核对（#3755，JOB-005）：带了 onBehalfOf 却不在名单
+ * 里，返回 Post 路径同一个 403（orgError=forbidden），不再悄悄退回
+ * 个人名义；「费率已更新」分支不新增 403，Post 时命令层
+ * paymentLimitFor(strict) 照旧复核。名单是 admin 或有上限键的 Member：
+ * 没绑付款方式的人仍在名单里（那是 Post 时的 409），不在这里拦。调用
+ * 点都在 reviewStepData 候选查询的 try 外：名单查库出错应抛出（500），
+ * 不能再被吞掉退回个人名义。
+ */
+async function resolvePublishOrgId(
+  user: User,
+  onBehalfOf: string | undefined,
+): Promise<string | undefined> {
+  if (onBehalfOf === undefined) {
+    return undefined;
+  }
+  const publishable = await getServerOrganizations().listPublishableOrganizations(
+    user.id,
+  );
+  return publishable.some((org) => org.id === onBehalfOf)
+    ? onBehalfOf
+    : undefined;
+}
+
+/**
  * 确认步骤的 200 回包体（#395 两步走）：表单值 + outOfArea + 候选标志 +
  * 勾选值。review（确认步骤）与「费率已更新」（#3425）两个分支共用，被
  * 拦下的确认视图与正常确认视图一致（只多一条提示），郊区与候选判定不
@@ -270,6 +297,9 @@ async function reviewStepData(
   user: User,
   parsed: Extract<PublishFormResult, { ok: true }>,
   values: PublishFormValues,
+  // 名义核对（#1434）在 action 里做（#3755，确认步骤 403 /「费率已更新」
+  // 不拦）：传进已核对在名单里的 orgId，undefined 按本人算。
+  publishOrgId: string | undefined,
 ) {
   const { lookupSuburb } = await import("../core/nz-suburbs");
   const { publicPhaseCandidatesFor } = await import(
@@ -277,27 +307,17 @@ async function reviewStepData(
   );
   // 表单只有 categoryId（还没有 CategorySnapshot 快照）与地址四字段，
   // 拼候选判定实际用到的子集（CandidateJob）。owner 默认是会话本人
-  // user.id；选了 Organization 名义（#1434）时，先用 loader 同一份
-  // 「本人可发布的 Organization」列表核对，在列表里才用 orgId 作 owner
-  // （ADR 0007：Organization 单的 Favorite 是 Organization 的），不在
-  // 列表里仍用 user.id——不按未经核对的 onBehalfOf 去探别的
-  // Organization 的候选数据；发布时的名义由命令层查库把关后再定。
-  // 候选判断用 action 时刻，预计公开时间仍用 loader 下发的 now——这是
-  // 估计值，两者不必对齐。
+  // user.id；传进来的 publishOrgId 是 action 里已对「本人可发布的
+  // Organization」名单核对过的名义（#1434）——只按核对过的 orgId 作
+  // owner（ADR 0007：Organization 单的 Favorite 是 Organization 的），
+  // 不按未经核对的 onBehalfOf 去探别的 Organization 的候选数据；发布
+  // 时的名义由命令层查库把关后再定。候选判断用 action 时刻，预计公开
+  // 时间仍用 loader 下发的 now——这是估计值，两者不必对齐。
   const repo = getServerRepository();
   let publicPhaseCandidates: PublicPhaseCandidates | undefined;
-  // 命名义（#1434）核过在可发布列表里才按 Organization 算上限提示：变量
-  // 提到 try 外，候选查库出错时下面的上限判断照常走（两个降级互不拖累）。
-  let publishOrgId: string | undefined;
+  // 已核对的命名义才按 Organization 算上限提示：候选查库出错时下面的
+  // 上限判断照常走（两个降级互不拖累）。
   try {
-    const onBehalfOf = parsed.input.onBehalfOf;
-    publishOrgId =
-      onBehalfOf !== undefined &&
-      (
-        await getServerOrganizations().listPublishableOrganizations(user.id)
-      ).some((org) => org.id === onBehalfOf)
-        ? onBehalfOf
-        : undefined;
     const owner = publishOrgId ?? user.id;
     // Credential 口径同发布（#1008）：表单勾选的加上 Category 预置的
     // 那一项。缺了它，唯一的 certified 候选缺 Credential 时确认步骤
@@ -449,7 +469,23 @@ export async function action({ request }: Route.ActionArgs) {
     if (timeRejection !== undefined) {
       return fieldRejectedData(timeRejection.field, timeRejection.code, form);
     }
-    return data(await reviewStepData(user, parsed, values), { status: 200 });
+    // Organization 授权同样在进确认视图前校验（#3755，JOB-005，ADR
+    // 0007 / 0010）：填表期间授权被撤（被移出 Organization 或上限键
+    // 没了）时，照 Post 路径返回同一个 403（orgError=forbidden），不再
+    // 悄悄退回个人名义、到 Post 才由命令层拦。核对已在上面的时间校验
+    // 之后、reviewStepData 之前完成；Post 时命令层
+    // paymentLimitFor(strict) 照旧复核（ADR 0033 的「先校验、Post 复核」
+    // 先例）。orgFailureData 回主表单回填原值，不建 Job、不扣款。
+    const publishOrgId = await resolvePublishOrgId(
+      user,
+      parsed.input.onBehalfOf,
+    );
+    if (parsed.input.onBehalfOf !== undefined && publishOrgId === undefined) {
+      return orgFailureData(form, { orgError: "forbidden" }, 403);
+    }
+    return data(await reviewStepData(user, parsed, values, publishOrgId), {
+      status: 200,
+    });
   }
   // 费率排期在确认页停留期间生效（#3425，ADR 0033 第 5 条发单快照）：
   // 确认页展示的费用（quotedServiceFee / quotedPaymentFee，分）与现在按
@@ -477,10 +513,13 @@ export async function action({ request }: Route.ActionArgs) {
       ) {
         return data(
           {
+            // 名义照旧核对（#1434），但不新增 403：这个分支只重算确认页
+            // 金额，Post 提交时命令层照旧复核（#3755）。
             ...(await reviewStepData(
               user,
               parsed,
               readPublishFormValues(form),
+              await resolvePublishOrgId(user, parsed.input.onBehalfOf),
             )),
             feeRatesChanged: true,
           },
