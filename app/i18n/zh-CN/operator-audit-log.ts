@@ -99,6 +99,8 @@ const zhCN: Record<keyof typeof enOperatorAuditLog, string> = {
   "operator.auditLog.action.dispute.escalate": "Dispute 升级",
   "operator.auditLog.action.warrantyClaim.raise": "提出返修申请",
   "operator.auditLog.action.warrantyDispute.raise": "提出质保期 Dispute",
+  "operator.auditLog.action.requesterMark.set": "标记工人（收藏 / 拉黑）",
+  "operator.auditLog.action.requesterMark.remove": "撤销工人标记",
   // 敏感读
   "operator.auditLog.action.identityPhoto.view": "查看证件照",
   "operator.auditLog.action.credentialPhoto.view": "查看 Credential 照片",

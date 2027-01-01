@@ -80,6 +80,8 @@ export const AUDIT_ACTIONS = [
   "dispute.escalate",
   "warrantyClaim.raise",
   "warrantyDispute.raise",
+  "requesterMark.set",
+  "requesterMark.remove",
   // 敏感读
   "identityPhoto.view",
   "credentialPhoto.view",
@@ -188,6 +190,8 @@ export const NON_FINANCE_AUDIT_ACTIONS: readonly AuditAction[] = [
   "dispute.escalate",
   "warrantyClaim.raise",
   "warrantyDispute.raise",
+  "requesterMark.set",
+  "requesterMark.remove",
   // 敏感读（bankAccount.view、payoutFile.export 在资金类）
   "identityPhoto.view",
   "credentialPhoto.view",

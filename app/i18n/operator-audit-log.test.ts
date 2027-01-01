@@ -60,4 +60,22 @@ describe("operator-audit-log 字典", () => {
       expect(zhCN[key], `${key} 缺 zh-CN 文案`).toBeTruthy();
     }
   });
+
+  // #3709：企业单上标记 / 撤销 Worker 的两个动作码。上面的循环只保证
+  // 「有标签」，标签直接展示给运营，这里锁住具体文案（中文沿用界面现行
+  // 译法「收藏」「拉黑」）。
+  it("企业单上标记 / 撤销 Worker 的两个动作码（#3709）中英文标签", () => {
+    expect(en["operator.auditLog.action.requesterMark.set"]).toBe(
+      "Worker mark set",
+    );
+    expect(en["operator.auditLog.action.requesterMark.remove"]).toBe(
+      "Worker mark removed",
+    );
+    expect(zhCN["operator.auditLog.action.requesterMark.set"]).toBe(
+      "标记工人（收藏 / 拉黑）",
+    );
+    expect(zhCN["operator.auditLog.action.requesterMark.remove"]).toBe(
+      "撤销工人标记",
+    );
+  });
 });

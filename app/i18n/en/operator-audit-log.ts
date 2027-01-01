@@ -107,6 +107,8 @@ export default {
   "operator.auditLog.action.dispute.escalate": "Dispute escalated",
   "operator.auditLog.action.warrantyClaim.raise": "Warranty claim raised",
   "operator.auditLog.action.warrantyDispute.raise": "Warranty Dispute raised",
+  "operator.auditLog.action.requesterMark.set": "Worker mark set",
+  "operator.auditLog.action.requesterMark.remove": "Worker mark removed",
   // 敏感读
   "operator.auditLog.action.identityPhoto.view": "Identity photo viewed",
   "operator.auditLog.action.credentialPhoto.view": "Credential photo viewed",
