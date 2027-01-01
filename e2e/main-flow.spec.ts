@@ -13192,7 +13192,18 @@ test.describe.serial("主链路", () => {
     await expect(grabButton).toBeVisible();
 
     await grab("worker-1", raceJob.id);
+    // 落败方拿 409 taken（#3751）：#3751 在 catch 里加了「数据库繁忙」
+    // 分类（503 busy），已被抢必须先重读、仍判成 409，不能误判成 503，
+    // 也不能冒 500。框架的数据请求带 .data 后缀，两种都认。
+    const grabPost = page.waitForResponse(
+      (response) =>
+        response.request().method() === "POST" &&
+        new URL(response.url()).pathname.startsWith(
+          `/worker/jobs/${raceJob.id}`,
+        ),
+    );
     await grabButton.click();
+    expect((await grabPost).status()).toBe(409);
 
     // 409 + shouldRevalidate 强制重读 loader：标题、「Grabbed」徽标、一句
     // 说明与「Back to jobs」入口，抢的 form 与一切按钮都消失。

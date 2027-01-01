@@ -2830,6 +2830,135 @@ describe("/worker/jobs/:jobId action：抢单", () => {
     expect(result.data).toEqual({ taken: true });
   });
 
+  // #3751：锁等待超时 / 池取连接超时的落败方拿明确失败，不冒 500。
+  // grab 的失败形态逐类断言：55P03 有 code、池耗尽只有 pg-pool 那条
+  // 消息；「已被抢」优先于 busy——重读是 grabbed 照旧给 409 taken，
+  // 不能被吞成 503。grab 抛普通 Error 照旧抛出的对照已有下面的
+  // 「grab 抛普通错误且 Job 仍 open」用例（#483）。
+  const grabBusyErrorCases = [
+    { label: "锁等待超时（55P03）", error: Object.assign(new Error("could not obtain lock on row"), { code: "55P03" }) },
+    { label: "池取连接超时（pg-pool 无 code 的那条消息）", error: new Error("timeout exceeded when trying to connect") },
+  ] as const;
+  it.each(grabBusyErrorCases)(
+    "grab 抛$label、Job 仍 open：503 busy（不是 500），无新 Assignment、Job 状态不变",
+    async ({ error }) => {
+      const { detail, commitLogin } = await loadRoutes();
+      await seedWorkerRouteUsers(workerRouteState.repo!);
+      const job = await seedOpenJob(workerRouteState.repo!);
+      const cookie = await commitLogin(new Request("http://x/"), "worker-1");
+      const server = await import("../core/marketplace.server");
+      const original = server.getServerMarketplace;
+      const spy = vi
+        .spyOn(server, "getServerMarketplace")
+        .mockImplementation(() => {
+          // commands.grab 调 marketplace.grab：换掉它让它抛忙错误，
+          // getJob 等其余命令照常（重读走真实仓储）。
+          const marketplace = original();
+          return { ...marketplace, grab: () => Promise.reject(error) };
+        });
+
+      try {
+        const result = (await detail.action(
+          actionArgs(job.id, { Cookie: cookie }, { form: GRAB_FORM }),
+        )) as { data: Record<string, unknown>; init: ResponseInit };
+
+        expect(result.init.status).toBe(503);
+        expect(result.data).toEqual({ busy: true });
+        // 503 不是 500：状态码逐类断言（AC）。
+        expect(result.init.status).not.toBe(500);
+      } finally {
+        spy.mockRestore();
+      }
+      // busy 分支不产生副作用：Job 仍 open、没有新 Assignment。
+      expect((await workerRouteState.repo!.getJob(job.id))?.status).toBe(
+        "open",
+      );
+      expect(await workerRouteState.repo!.listAssignments()).toEqual([]);
+    },
+  );
+
+  it("grab 抛锁超时（55P03）、重读是 grabbed：409 taken——「已被抢」不被误判成 busy", async () => {
+    const { detail, commitLogin } = await loadRoutes();
+    await seedWorkerRouteUsers(workerRouteState.repo!);
+    const job = await seedOpenJob(workerRouteState.repo!);
+    await workerRouteState.repo!.claimJob(
+      job.id,
+      "worker-1",
+      new Date("2027-01-10T09:00:00Z"),
+    );
+    const cookie = await commitLogin(new Request("http://x/"), "worker-2");
+    const server = await import("../core/marketplace.server");
+    const original = server.getServerMarketplace;
+    const lockTimeout = Object.assign(new Error("could not obtain lock on row"), {
+      code: "55P03",
+    });
+    const spy = vi
+      .spyOn(server, "getServerMarketplace")
+      .mockImplementation(() => {
+        const marketplace = original();
+        return { ...marketplace, grab: () => Promise.reject(lockTimeout) };
+      });
+
+    try {
+      const result = (await detail.action(
+        actionArgs(job.id, { Cookie: cookie }, { form: GRAB_FORM }),
+      )) as { data: Record<string, unknown>; init: ResponseInit };
+
+      expect(result.init.status).toBe(409);
+      expect(result.data).toEqual({ taken: true });
+      expect("busy" in result.data).toBe(false);
+    } finally {
+      spy.mockRestore();
+    }
+    // 已有的那张 Assignment 仍是 worker-1 的，busy 分支没有加新的。
+    const assignments = await workerRouteState.repo!.listAssignments();
+    expect(assignments).toHaveLength(1);
+    expect(assignments[0].workerId).toBe("worker-1");
+  });
+
+  it("grab 抛锁超时、catch 里重读 Job 也撞池超时：503 busy（重读失败不冒 500）", async () => {
+    const { detail, commitLogin } = await loadRoutes();
+    await seedWorkerRouteUsers(workerRouteState.repo!);
+    const job = await seedOpenJob(workerRouteState.repo!);
+    const cookie = await commitLogin(new Request("http://x/"), "worker-1");
+    const server = await import("../core/marketplace.server");
+    const original = server.getServerMarketplace;
+    const lockTimeout = Object.assign(new Error("could not obtain lock on row"), {
+      code: "55P03",
+    });
+    const poolTimeout = new Error("timeout exceeded when trying to connect");
+    const spy = vi
+      .spyOn(server, "getServerMarketplace")
+      .mockImplementation(() => {
+        const marketplace = original();
+        // action 对 marketplace.getJob 的调用：第 1 次是开头的 404 检查
+        //（照常成功），第 2 次是 catch 里的重读（抛池超时）。
+        let getJobCalls = 0;
+        return {
+          ...marketplace,
+          grab: () => Promise.reject(lockTimeout),
+          getJob: (...args: Parameters<typeof marketplace.getJob>) => {
+            getJobCalls += 1;
+            return getJobCalls === 1
+              ? marketplace.getJob(...args)
+              : Promise.reject(poolTimeout);
+          },
+        };
+      });
+
+    try {
+      const result = (await detail.action(
+        actionArgs(job.id, { Cookie: cookie }, { form: GRAB_FORM }),
+      )) as { data: Record<string, unknown>; init: ResponseInit };
+
+      expect(result.init.status).toBe(503);
+      expect(result.data).toEqual({ busy: true });
+    } finally {
+      spy.mockRestore();
+    }
+    expect(await workerRouteState.repo!.listAssignments()).toEqual([]);
+  });
+
   // #1415：取消 / 过期的单不是「被抢走」——Core 的 grab 对一切非 open 的
   // 单抛同一个普通 Error，action 重读后按状态分流：grabbed 才是 taken，
   // 这两种是 unavailable。

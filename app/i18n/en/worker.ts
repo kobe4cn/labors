@@ -139,6 +139,11 @@ export default {
   "worker.jobDetail.requiredCredentials": "Required credentials",
   "worker.jobDetail.grab": "Grab this job",
   "worker.jobDetail.taken": "Already grabbed",
+  // Database-busy retry hint for grab under high concurrency (#3751):
+  // lock-wait / pool-acquisition timeouts return 503 busy — not
+  // "already grabbed", the button stays enabled.
+  "worker.jobDetail.busy":
+    "Too many people are grabbing right now. Please try again.",
   // 已取消 / 已过期的 Job（#1415）：不是被别人抢走，是这张单没法再抢。
   "worker.jobDetail.unavailable": "No longer available",
   // 本单 Worker 打开已 Grab 的 Job 详情（#578）：入口替代「已被抢走」
