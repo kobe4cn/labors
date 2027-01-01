@@ -6252,9 +6252,11 @@ describe("/worker/assignments/:assignmentId loader：到期未付款的 Variatio
     vi.useRealTimers();
   });
 
-  // 目前没有 Core 命令能写入 expiredUnpaid（#3762 才做）：照 approve /
-  // reject 的落库形状把最后一条 pending 直接改成 expiredUnpaid（存储层
-  // 条件更新，前置同 proposeVariation 留下的快照；pending 标志一并清掉）。
+  // 不经到期推进（要批准未付款、拨时钟、跑 advanceToNow，见
+  // marketplace.test.ts 与 e2e/top-up-variation-scenario.spec.ts）：照
+  // approve / reject 的落库形状把最后一条 pending 直接改成 expiredUnpaid
+  //（存储层条件更新，前置同 proposeVariation 留下的快照；pending 标志
+  // 一并清掉），只测 loader / action 对这个终态的处理。
   async function expireLastVariationUnpaid(assignmentId: string): Promise<void> {
     const current = await workerRouteState.repo!.getAssignment(assignmentId);
     expect(current).toBeDefined();
@@ -6279,7 +6281,7 @@ describe("/worker/assignments/:assignmentId loader：到期未付款的 Variatio
     expect(updated).toBeDefined();
   }
 
-  it("最后一条 expiredUnpaid：expiredUnpaidVariation 为 true，rejectedVariation 与 approvedVariation 都是空口径（新卡片接管，免责退出不放开）", async () => {
+  it("最后一条 expiredUnpaid：expiredUnpaidVariation 与 rejectedVariation 都为 true（到期未付款同拒绝，免责退出自动出现），approvedVariation 为空、没有 Call-out Fee 时不预算", async () => {
     const { loader, commitLogin, marketplace } = await loadAssignment();
     await seedWorkerRouteUsers(workerRouteState.repo!);
     const checkedIn = await seedSecuredCheckedInAssignment(marketplace);
@@ -6300,9 +6302,10 @@ describe("/worker/assignments/:assignmentId loader：到期未付款的 Variatio
     };
 
     expect(result.expiredUnpaidVariation).toBe(true);
-    // Core 还没放开（ensureWithdrawable 只认 rejected，#3762 才改）：
-    // rejectedVariation 仍为 false，Call-out Fee 不预算。
-    expect(result.rejectedVariation).toBe(false);
+    // 到期未付款同拒绝（#3762）：rejectedVariation 为 true，工人详情的
+    // 免责退出区块与 action 共用这个判定，按钮随之出现；这笔签到不在
+    // Time Window 内、没有 Call-out Fee，所以不预算。
+    expect(result.rejectedVariation).toBe(true);
     expect(result.approvedVariation).toEqual([]);
     expect(result.withdrawCallOutFee).toBeNull();
   });
@@ -7843,10 +7846,9 @@ describe("/worker/assignments/:assignmentId 页面：到期未付款的 Variatio
     expect(html).not.toContain("这部分追加工作不会付款，请勿继续。");
   });
 
-  // #3762 放开 Core 后 loader 会对 expiredUnpaid 同时下发两个 true
-  //（latestVariationCountsAsRejected 扩到 expiredUnpaid）；现在 loader
-  // 还发不出这个组合，这里经 hydration 直传锁住「被拒卡片让位、免责
-  // 退出区块挂到新卡片上」的互斥条件——去掉 !expiredUnpaidVariation
+  // loader 对 expiredUnpaid 同时下发两个 true（latestVariationCountsAsRejected
+  // 扩到 expiredUnpaid，#3762）：这里经 hydration 直传锁住「被拒卡片让位、
+  // 免责退出区块挂到新卡片上」的互斥条件——去掉 !expiredUnpaidVariation
   // 这条测试会红。
   it("rejectedVariation 与 expiredUnpaidVariation 同时为 true：只显示新卡片，免责退出区块挂在新卡片上", async () => {
     const html = await renderExpiredUnpaidPage({

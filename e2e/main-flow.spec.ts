@@ -17131,12 +17131,13 @@ test.describe.serial("主链路", () => {
 
   // Variation 到期未付款（#3763，票面 Browser check）：独立新工单、现建
   // Worker（单停在 checkedIn，不动 worker-1 / worker-2 的在岗数与收入）。
-  // 目前没有 Core 命令写入 expiredUnpaid（#3762 才做），这里提出
-  // Variation 后直接把最后一条的 status 改成 expiredUnpaid，专测 Worker
-  // 页的渲染：「已过期（未付款）」卡片与说明中英文各一份，不出现被拒
-  // 卡片、也没有免责退出按钮（Core 放开前按钮不出现，sandcastle:decided）；
-  // 再改回 rejected，被拒卡片与免责退出按钮照旧、新卡片消失。
-  test("Variation 到期未付款：Worker 详情页显示「已过期（未付款）」，不显示被拒卡片与免责退出，中英文（#3763）", async ({
+  // 这里专测 Worker 页的渲染：提出 Variation 后直接把最后一条的 status
+  // 改成 expiredUnpaid（Core 真正写入它的到期推进与通知由
+  // top-up-variation-scenario 与 marketplace 单测覆盖，#3762）：「已过期
+  // （未付款）」卡片与说明中英文各一份，不出现被拒卡片；到期未付款同被拒
+  // （#3762 起 Core 的 latestVariationCountsAsRejected 放开），所以免责
+  // 退出按钮在。再改回 rejected，被拒卡片与免责退出按钮照旧、新卡片消失。
+  test("Variation 到期未付款：Worker 详情页显示「已过期（未付款）」与免责退出按钮，不显示被拒卡片，中英文（#3763）", async ({
     browser,
   }) => {
     const expiredWorkerPhone = "+64213763001";
@@ -17177,7 +17178,7 @@ test.describe.serial("主链路", () => {
       const assignmentPath = `/worker/assignments/${expiredAssignment.id}`;
       await login(page, expiredWorkerPhone, assignmentPath);
 
-      // 1. 英文：标题与说明各一份，没有被拒卡片和免责退出按钮。
+      // 1. 英文：标题与说明各一份，没有被拒卡片；免责退出按钮在。
       const expiredHeadingEn = page.getByRole("heading", {
         level: 3,
         name: "Expired (unpaid)",
@@ -17195,7 +17196,7 @@ test.describe.serial("主链路", () => {
       ).toHaveCount(0);
       await expect(
         page.getByRole("button", { name: "Withdraw without penalty" }),
-      ).toHaveCount(0);
+      ).toHaveCount(1);
 
       // 2. 切到中文：「已过期（未付款）」与「不会付款，请勿继续」说明。
       await switchLang(page, "zh-CN", assignmentPath);
@@ -17214,7 +17215,7 @@ test.describe.serial("主链路", () => {
       await expect(
         page.getByRole("heading", { name: "Variation 已被拒绝" }),
       ).toHaveCount(0);
-      await expect(page.getByRole("button", { name: "免责退出" })).toHaveCount(0);
+      await expect(page.getByRole("button", { name: "免责退出" })).toHaveCount(1);
 
       // 3. 最后一条改回 rejected：只剩原来的被拒卡片与免责退出按钮。
       await setLatestVariationStatus("rejected");

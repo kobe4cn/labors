@@ -14690,6 +14690,27 @@ describe("checkIn / submitCompletionEvidence / accept", () => {
   });
 });
 
+/** Variation 到期未付款的两个通知 kind（VAR-009，#3688 拆 5/5）。 */
+const EXPIRED_UNPAID_KINDS = [
+  "variationExpiredUnpaidRequester",
+  "variationExpiredUnpaidWorker",
+] as const;
+
+/**
+ * 按 kinds 列出通知里的「userId:kind」，顺序即发出顺序。到期未付款要逐人、
+ * 逐 kind 断言条数：用 toEqual 比整份名单，多发、少发、发给谁不对都会红
+ * （查不到时是 []，不会空过，#1101）。
+ */
+function notificationKinds(
+  notifier: FakeNotifier,
+  kinds: readonly string[],
+): string[] {
+  return notifier.items
+    .filter((n) => kinds.includes(n.event.kind))
+    .map((n) => `${n.userId}:${n.event.kind}`);
+}
+
+
 describe("Variation 提出（#18）", () => {
   /** 发布 → Grab → Check-in（status = checkedIn，可以提 Variation）。 */
   async function checkedInAssignment(options?: SetupOptions) {
@@ -14997,6 +15018,37 @@ describe("Variation 提出（#18）", () => {
     ).toEqual([]);
   });
 
+  it("到期未付款（expiredUnpaid）同被拒不计入累计：批准 6_000 没付款、到期推进后再提 10_000（正好是 Job 价格）放行（#3688）", async () => {
+    const { marketplace, clock, assignment } =
+      await checkedInAssignment({ instantPayment: false });
+    await marketplace.proposeVariation("w1", assignment.id, {
+      ...variationInput(),
+      amount: 6_000,
+    });
+    const approve = await marketplace.approveVariation("r1", assignment.id);
+    assert(approve.kind === "topUpPending");
+    clock.advance(VARIATION_RESPONSE_WINDOW_MS);
+    await marketplace.advanceToNow();
+    expect(
+      (await marketplace.getAssignment(assignment.id))?.variations[0].status,
+    ).toBe("expiredUnpaid");
+
+    const next = await marketplace.proposeVariation("w1", assignment.id, {
+      ...variationInput(),
+      amount: 10_000,
+    });
+    expect(next.variations).toHaveLength(2);
+    expect(next.variations[0]).toMatchObject({
+      amount: 6_000,
+      status: "expiredUnpaid",
+    });
+    expect(next.variations[1]).toMatchObject({
+      amount: 10_000,
+      status: "pending",
+    });
+  });
+
+
   it("超时未推进（advanceToNow 没跑）的 pending 视为拒绝：同一次转移里先写 rejected 再收完工凭证（#811）", async () => {
     const { marketplace, repo, clock, assignment } = await checkedInAssignment();
     const proposed = await marketplace.proposeVariation(
@@ -15030,10 +15082,10 @@ describe("Variation 提出（#18）", () => {
     expect(await repo.getAssignment(assignment.id)).toEqual(next);
   });
 
-  it("提交凭证把超时的 pending 视为拒绝时，它的待补付 Top-up 同步作废（Top-up 转 void、PI canceled），提交照常成功（#2349）", async () => {
+  it("提交凭证遇到已批准未付款的超时 pending：写成 expiredUnpaid、双方各一条到期未付款通知、没有 variationResponded，它的待补付 Top-up 同步作废（Top-up 转 void、PI canceled），提交照常成功（#2349）", async () => {
     // 关掉立即到账：包装版会在批准后立即 confirmTopUp 生效，看不到
     // 「记了 Top-up 还没到账」的中间态
-    const { marketplace, repo, payments, clock, assignment } =
+    const { marketplace, repo, payments, clock, notifier, assignment } =
       await checkedInAssignment({ instantPayment: false });
     await marketplace.proposeVariation("w1", assignment.id, variationInput());
     const approve = await marketplace.approveVariation("r1", assignment.id);
@@ -15052,19 +15104,24 @@ describe("Variation 提出（#18）", () => {
       },
     );
 
-    // 提交照常成功：Variation 在同一次转移里先写 rejected
+    // 提交照常成功：已批准未付款的 Variation 在同一次转移里先写 expiredUnpaid
     expect(next.status).toBe("evidenceSubmitted");
-    expect(next.variations[0].status).toBe("rejected");
+    expect(next.variations[0].status).toBe("expiredUnpaid");
     // 它的待补付同步作废：Top-up 转 void、PI 取消
     expect((await repo.getTopUp(approve.topUp.id))?.status).toBe("void");
     expect((await payments.getPaymentIntent(paymentIntentId)).status).toBe(
       "canceled",
     );
     expect(await repo.getAssignment(assignment.id)).toEqual(next);
+    expect(notificationKinds(notifier, EXPIRED_UNPAID_KINDS)).toEqual([
+          "w1:variationExpiredUnpaidWorker",
+          "r1:variationExpiredUnpaidRequester",
+        ]);
+        expect(notificationKinds(notifier, ["variationResponded"])).toEqual([]);
   });
 
   it("提交凭证作废待补付、取消 PI 时网关出错：提交仍成功，Top-up 留 pending，恰好一条固定告警（#2349）", async () => {
-    const { marketplace, repo, payments, clock, assignment } =
+    const { marketplace, repo, payments, clock, notifier, assignment } =
       await checkedInAssignment({ instantPayment: false });
     await marketplace.proposeVariation("w1", assignment.id, variationInput());
     const approve = await marketplace.approveVariation("r1", assignment.id);
@@ -15098,7 +15155,13 @@ describe("Variation 提出（#18）", () => {
     // 作废失败不影响提交凭证
     const current = await marketplace.getAssignment(assignment.id);
     expect(current?.status).toBe("evidenceSubmitted");
-    expect(current?.variations[0].status).toBe("rejected");
+    expect(current?.variations[0].status).toBe("expiredUnpaid");
+    // 已批准未付款：两条到期未付款通知照发，没有 variationResponded
+    expect(notificationKinds(notifier, EXPIRED_UNPAID_KINDS)).toEqual([
+          "w1:variationExpiredUnpaidWorker",
+          "r1:variationExpiredUnpaidRequester",
+        ]);
+        expect(notificationKinds(notifier, ["variationResponded"])).toEqual([]);
     // PI 状态未知就留在 pending：晚到的钱由 confirmTopUp 退回兜底
     expect((await repo.getTopUp(topUpId))?.status).toBe("pending");
     expect((await payments.getPaymentIntent(paymentIntentId)).status).toBe(
@@ -16484,6 +16547,112 @@ describe("Variation 提出（#18）", () => {
         expect(balances(entries).get("FEE")).toBe(feeBefore);
       });
 
+      it("参照（#3688）：没批准、单纯超时未回应的仍写 rejected，只给工人发一条 variationResponded（approved: false），没有到期未付款通知", async () => {
+        const { marketplace, clock, notifier, assignment } =
+          await pendingVariationOn("plumbing", { instantPayment: false });
+        clock.advance(VARIATION_RESPONSE_WINDOW_MS);
+        await marketplace.advanceToNow();
+
+        expect(
+          (await marketplace.getAssignment(assignment.id))?.variations[0].status,
+        ).toBe("rejected");
+        expect(notificationKinds(notifier, EXPIRED_UNPAID_KINDS)).toEqual([]);
+        expect(
+          notifier.items
+            .filter((n) => n.event.kind === "variationResponded")
+            .map((n) => n.event),
+        ).toEqual([
+          {
+            kind: "variationResponded",
+            jobId: assignment.jobId,
+            assignmentId: assignment.id,
+            approved: false,
+          },
+        ]);
+      });
+
+      it("到期未付款通知：工人那条 publish 抛错，发单方照收，只记一条固定日志，推进不抛错、状态照写（#3688）", async () => {
+        const { marketplace, clock, notifier, assignment } =
+          await pendingVariationOn("plumbing", { instantPayment: false });
+        await marketplace.approveVariation("r1", assignment.id);
+        const error = vi.spyOn(console, "error").mockImplementation(() => {});
+        vi.spyOn(notifier, "publish").mockRejectedValueOnce(
+          new Error("push down"),
+        );
+        clock.advance(VARIATION_RESPONSE_WINDOW_MS);
+        try {
+          await marketplace.advanceToNow();
+          expect(error.mock.calls).toEqual([
+            [
+              `notification variationExpiredUnpaidWorker ${assignment.id}: Error`,
+            ],
+          ]);
+        } finally {
+          error.mockRestore();
+        }
+        expect(
+          (await marketplace.getAssignment(assignment.id))?.variations[0].status,
+        ).toBe("expiredUnpaid");
+        expect(notificationKinds(notifier, EXPIRED_UNPAID_KINDS)).toEqual([
+          "r1:variationExpiredUnpaidRequester",
+        ]);
+      });
+
+      it("到期未付款通知：查发单方收件人抛错，工人照收，只记一条固定日志，推进不抛错、状态照写（#3688）", async () => {
+        const { marketplace, clock, notifier, repo, assignment } =
+          await pendingVariationOn("plumbing", { instantPayment: false });
+        await marketplace.approveVariation("r1", assignment.id);
+        vi.spyOn(repo, "getOrganization").mockRejectedValueOnce(
+          new TypeError("db down"),
+        );
+        const error = vi.spyOn(console, "error").mockImplementation(() => {});
+        clock.advance(VARIATION_RESPONSE_WINDOW_MS);
+        try {
+          await marketplace.advanceToNow();
+          expect(error.mock.calls).toEqual([
+            [
+              `notification variationExpiredUnpaidRequester ${assignment.id}: TypeError`,
+            ],
+          ]);
+        } finally {
+          error.mockRestore();
+        }
+        expect(
+          (await marketplace.getAssignment(assignment.id))?.variations[0].status,
+        ).toBe("expiredUnpaid");
+        expect(notificationKinds(notifier, EXPIRED_UNPAID_KINDS)).toEqual([
+          "w1:variationExpiredUnpaidWorker",
+        ]);
+      });
+
+      it("Organization 名下 Job：到期未付款只发给发布 Member 一条 variationExpiredUnpaidRequester，管理员与 orgId 不收（ADR 0007，#3688）", async () => {
+        const { marketplace, clock, notifier, org } = await orgWithMembers({
+          instantPayment: false,
+        });
+        const job = await marketplace.publishJob({
+          ...publishInput(org.id),
+          publishedBy: "m1",
+        });
+        await marketplace.confirmJobPayment(job.id);
+        const grabbed = await marketplace.grab("w1", job.id);
+        // 签到时间规则（#1541）：拨到开放时刻再签到
+        clock.set(checkInOpensAt(job.timeWindow));
+        await marketplace.checkIn("w1", grabbed.id, {
+          beforePhotos: [withCapture("before-photo-bytes")],
+        });
+        await marketplace.proposeVariation("w1", grabbed.id, variationInput());
+        const approve = await marketplace.approveVariation(org.id, grabbed.id);
+        assert(approve.kind === "topUpPending");
+
+        clock.advance(VARIATION_RESPONSE_WINDOW_MS);
+        await marketplace.advanceToNow();
+
+        expect(notificationKinds(notifier, EXPIRED_UNPAID_KINDS)).toEqual([
+          "w1:variationExpiredUnpaidWorker",
+          "m1:variationExpiredUnpaidRequester",
+        ]);
+      });
+
       it("超时拒绝与批准并发（Promise.all）：推进不抛错，Variation 终态唯一为 rejected，账本不记 Variation 分录（#2186）", async () => {
         const { marketplace, clock, assignment } =
           await pendingVariationOn("plumbing");
@@ -16544,10 +16713,10 @@ describe("Variation 提出（#18）", () => {
         expect(after?.variations[0].status).toBe("rejected");
       });
 
-      it("批准记下 Top-up 后推进把 Variation 视为拒绝：同时取消 Top-up 的 PI 并作废（Top-up 转 void、PI canceled），不扣款、不记账（#2278）", async () => {
+      it("批准记下 Top-up 后推进写成 expiredUnpaid：同时取消 Top-up 的 PI 并作废（Top-up 转 void、PI canceled），不扣款、不记账，发单方和工人各恰一条到期未付款通知、不发 variationResponded（#2278、#3688）", async () => {
         // 关掉立即到账：包装版会在批准后立即 confirmTopUp 生效，看不到
         // 「记了 Top-up 还没到账」的中间态
-        const { marketplace, repo, payments, clock, assignment } =
+        const { marketplace, repo, payments, clock, notifier, assignment } =
           await pendingVariationOn("plumbing", { instantPayment: false });
         // 截止前发起批准：校验都过，只记 pending Top-up 与 PI（#2186 起
         // 不再扣款）——窗口过了没到账，推进拒绝时要连 PI 一起取消
@@ -16555,12 +16724,13 @@ describe("Variation 提出（#18）", () => {
         assert(approve.kind === "topUpPending");
         const paymentIntentId = approve.topUp.paymentIntentId;
         assert(paymentIntentId !== undefined);
+        const ledgerBefore = await marketplace.getLedger();
         clock.advance(VARIATION_RESPONSE_WINDOW_MS);
         await marketplace.advanceToNow();
 
         const current = await marketplace.getAssignment(assignment.id);
         expect(current?.status).toBe("checkedIn");
-        expect(current?.variations[0].status).toBe("rejected");
+        expect(current?.variations[0].status).toBe("expiredUnpaid");
         expect(current?.variations[0].respondedAt).toEqual(clock.now());
 
         // Top-up 作废、PI 取消：晚到的钱不再扣款，也不会再生效
@@ -16575,9 +16745,19 @@ describe("Variation 提出（#18）", () => {
         const entries = await marketplace.getLedger();
         expect(entries).toHaveLength(LEDGER_AFTER_PUBLISH);
         expect(balances(entries).get("FEE")).toBe(500);
+
+        // 分录条数与内容都与推进前逐字相等
+        expect(entries).toEqual(ledgerBefore);
+
+        // 通知：工人、发单方各恰好一条对应 kind，不再发 variationResponded
+        expect(notificationKinds(notifier, EXPIRED_UNPAID_KINDS)).toEqual([
+          "w1:variationExpiredUnpaidWorker",
+          "r1:variationExpiredUnpaidRequester",
+        ]);
+        expect(notificationKinds(notifier, ["variationResponded"])).toEqual([]);
       });
 
-      it("取消时网关报 PI 已成功：Variation 照样拒绝，Top-up 留 pending 等 confirmTopUp 退回，PI 保持 succeeded、不退款（#2278）", async () => {
+      it("取消时网关报 PI 已成功：Variation 照样写 expiredUnpaid，Top-up 留 pending 等 confirmTopUp 退回，PI 保持 succeeded、不退款（#2278）", async () => {
         const { marketplace, repo, payments, clock, assignment } =
           await pendingVariationOn("plumbing", { instantPayment: false });
         const approve = await marketplace.approveVariation("r1", assignment.id);
@@ -16592,7 +16772,7 @@ describe("Variation 提出（#18）", () => {
         await marketplace.advanceToNow();
 
         const current = await marketplace.getAssignment(assignment.id);
-        expect(current?.variations[0].status).toBe("rejected");
+        expect(current?.variations[0].status).toBe("expiredUnpaid");
         // 不作废：钱已在网关到账，留 pending 交给 confirmTopUp 全额退回
         const topUp = await repo.getTopUp(approve.topUp.id);
         expect(topUp?.status).toBe("pending");
@@ -16606,8 +16786,8 @@ describe("Variation 提出（#18）", () => {
         );
       });
 
-      it("取消时网关出错：打恰好一条固定告警，Variation 照样拒绝，Top-up 留 pending、PI 不动，推进不抛错（#2278）", async () => {
-        const { marketplace, repo, payments, clock, assignment } =
+      it("取消时网关出错：打恰好一条固定告警，Variation 照样写 expiredUnpaid，Top-up 留 pending、PI 不动，推进不抛错（#2278）", async () => {
+        const { marketplace, repo, payments, clock, notifier, assignment } =
           await pendingVariationOn("plumbing", { instantPayment: false });
         const approve = await marketplace.approveVariation("r1", assignment.id);
         assert(approve.kind === "topUpPending");
@@ -16636,7 +16816,12 @@ describe("Variation 提出（#18）", () => {
         }
 
         const current = await marketplace.getAssignment(assignment.id);
-        expect(current?.variations[0].status).toBe("rejected");
+        expect(current?.variations[0].status).toBe("expiredUnpaid");
+        expect(notificationKinds(notifier, EXPIRED_UNPAID_KINDS)).toEqual([
+          "w1:variationExpiredUnpaidWorker",
+          "r1:variationExpiredUnpaidRequester",
+        ]);
+        expect(notificationKinds(notifier, ["variationResponded"])).toEqual([]);
         // PI 状态未知就留在 pending：晚到的钱由 confirmTopUp 退回兜底
         expect((await repo.getTopUp(topUpId))?.status).toBe("pending");
         expect((await payments.getPaymentIntent(paymentIntentId)).status).toBe(
@@ -16647,7 +16832,7 @@ describe("Variation 提出（#18）", () => {
         );
       });
 
-      it("没建 PI 的待补付 Top-up：推进被拒时直接作废，不碰网关（#2278）", async () => {
+      it("没建 PI 的待补付 Top-up：推进写成 expiredUnpaid 时直接作废，不碰网关（#2278）", async () => {
         const { marketplace, repo, payments, clock, job, assignment } =
           await pendingVariationOn("plumbing", { instantPayment: false });
         const cancelSpy = vi.spyOn(payments, "cancelPaymentIntent");
@@ -16705,7 +16890,7 @@ describe("Variation 提出（#18）", () => {
 
         expect(cancelSpy).not.toHaveBeenCalled();
         const current = await marketplace.getAssignment(assignment.id);
-        expect(current?.variations[0].status).toBe("rejected");
+        expect(current?.variations[0].status).toBe("expiredUnpaid");
         expect((await repo.getTopUp(saved.id))?.status).toBe("pending");
         expect(await marketplace.getLedger()).toHaveLength(
           LEDGER_AFTER_PUBLISH,
@@ -16748,6 +16933,10 @@ describe("Variation 提出（#18）", () => {
         expect((await repo.getTopUp(priceChange.id))?.status).toBe("pending");
         expect((await repo.getTopUp(otherIndex.id))?.status).toBe("pending");
         expect(cancelSpy).not.toHaveBeenCalled();
+        // 槽位对得上的待补付说明已批准：到期写 expiredUnpaid
+        expect(
+          (await marketplace.getAssignment(assignment.id))?.variations[0].status,
+        ).toBe("expiredUnpaid");
       });
 
       it("作废前这笔已被别的路径转终态（refunded）：共用函数回 stale，跳过、不告警、不重写作废（#2327）", async () => {
@@ -16794,9 +16983,9 @@ describe("Variation 提出（#18）", () => {
         expect(cancelSpy).not.toHaveBeenCalled();
         // refunded 不被改写成 void，跳过后维持终态
         expect((await repo.getTopUp(saved.id))?.status).toBe("refunded");
-        // Variation 照样被拒、推进不抛错、账本不新增
+        // Variation 照样到期关闭（expiredUnpaid）、推进不抛错、账本不新增
         const current = await marketplace.getAssignment(assignment.id);
-        expect(current?.variations[0].status).toBe("rejected");
+        expect(current?.variations[0].status).toBe("expiredUnpaid");
         expect(await marketplace.getLedger()).toHaveLength(
           LEDGER_AFTER_PUBLISH,
         );
@@ -16837,8 +17026,8 @@ describe("Variation 提出（#18）", () => {
         expect(cancelSpy).not.toHaveBeenCalled();
       });
 
-      it("一轮推进两条到期 Assignment：pending Top-up 只批量查一次（按两条 jobIds），两条都被拒、两笔 Top-up 都作废（#1101、#2278）", async () => {
-        const { marketplace, repo, clock } = await setup({
+      it("一轮推进两条到期 Assignment：pending Top-up 只批量查一次（按两条 jobIds），两条都写成 expiredUnpaid、两笔 Top-up 都作废（#1101、#2278）", async () => {
+        const { marketplace, repo, clock, notifier } = await setup({
           instantPayment: false,
         });
         await grantPlumberCredential(repo, "w1");
@@ -16888,20 +17077,26 @@ describe("Variation 提出（#18）", () => {
             (a) => a.jobId === jobId,
           );
           assert(assignment !== undefined);
-          expect(assignment.variations[0].status).toBe("rejected");
+          expect(assignment.variations[0].status).toBe("expiredUnpaid");
         }
         for (const topUpId of topUpIds) {
           expect((await repo.getTopUp(topUpId))?.status).toBe("void");
         }
-        // 推进本身不记账：两条都被拒，账本分录不变
+        // 推进本身不记账：两条都到期未付款，账本分录不变
         expect(await marketplace.getLedger()).toEqual(ledgerBefore);
+        // 两条各通知双方：按轮到的顺序，先工人后发单方（两个 Job 同一发单方 r1）
+        expect(notificationKinds(notifier, EXPIRED_UNPAID_KINDS)).toEqual([
+          "w1:variationExpiredUnpaidWorker",
+          "r1:variationExpiredUnpaidRequester",
+          "w2:variationExpiredUnpaidWorker",
+          "r1:variationExpiredUnpaidRequester",
+        ]);
       });
-
       it.each([
         ["取消时网关报 PI 已成功", true],
         ["取消时网关出错、之后钱才到账", false],
       ] as const)(
-        "%s：超时被拒之后到账的钱由 confirmTopUp 全额退回——Top-up 转 refunded、Variation 保持拒绝、账本不变、不发批准通知（#2278）",
+        "%s：超时（expiredUnpaid）之后到账的钱由 confirmTopUp 全额退回——Top-up 转 refunded、Variation 保持 expiredUnpaid、账本不变、不发批准通知（#2278）",
         async (_label, gatewaySaysSucceeded) => {
           const { marketplace, repo, payments, notifier, clock, assignment } =
             await pendingVariationOn("plumbing", { instantPayment: false });
@@ -16943,7 +17138,7 @@ describe("Variation 提出（#18）", () => {
           }
           const rejectedBefore = await repo.getAssignment(assignment.id);
           assert(rejectedBefore !== undefined);
-          expect(rejectedBefore.variations[0].status).toBe("rejected");
+          expect(rejectedBefore.variations[0].status).toBe("expiredUnpaid");
           // 两条路径推进后 Top-up 都留在 pending，晚到的钱才走「Variation
           // 已拒」的退回分支（不是 void 分支）
           expect((await repo.getTopUp(topUpId))?.status).toBe("pending");
@@ -16953,7 +17148,7 @@ describe("Variation 提出（#18）", () => {
             await payments.succeed(paymentIntentId);
           }
           const ledgerBefore = await marketplace.getLedger();
-          // 推进本身会发一条 approved:false 的 variationResponded，
+          // 推进本身会发两条到期未付款通知，
           // notificationsBefore 要在推进之后取
           const notificationsBefore = notifier.items.length;
 
@@ -16970,13 +17165,13 @@ describe("Variation 提出（#18）", () => {
           const topUp = await repo.getTopUp(topUpId);
           expect(topUp?.status).toBe("refunded");
           expect(topUp?.refundReference).toBe(refund.reference);
-          // Variation 保持拒绝：整条 Assignment 逐字不变
+          // Variation 保持 expiredUnpaid：整条 Assignment 逐字不变
           expect(await repo.getAssignment(assignment.id)).toEqual(
             rejectedBefore,
           );
           // 账本不变
           expect(await marketplace.getLedger()).toEqual(ledgerBefore);
-          // 不发批准通知：推进那条 approved:false 之后一条不加
+          // 不发别的通知：推进那两条到期未付款之后一条不加
           expect(notifier.items).toHaveLength(notificationsBefore);
           expect(
             notifier.items.some(
@@ -17001,8 +17196,10 @@ describe("Variation 提出（#18）", () => {
         // #642 起 Variation 金额受累计上限（Job 价格）约束：把价格压低
         // 的用例（Job 价格 2_000 < 默认本笔 2_500）要连带压低本笔。
         variationAmount: number = variationInput().amount,
+        // 关掉立即到账（已批准未付款的用例，#3688）时透传给 setup
+        options?: SetupOptions,
       ) {
-        const ctx = await setup();
+        const ctx = await setup(options);
         // overrides 常带 categoryId: "plumbing"（非零费率 / Call-out 用例）：
         // Grab 前给 w1 造一张有效的 plumber（#717），其余 Category 不受影响。
         await grantPlumberCredential(ctx.repo);
@@ -17010,6 +17207,10 @@ describe("Variation 提出（#18）", () => {
           ...publishInput("r1"),
           ...overrides,
         });
+        // 关掉立即到账时 publishJob 停在 pendingPayment，要手动确认付款才能 Grab
+        if (options?.instantPayment === false) {
+          await ctx.marketplace.confirmJobPayment(job.id);
+        }
         const grabbed = await ctx.marketplace.grab("w1", job.id);
         // No-show 截止（开始 + 30 分钟宽限）之前的窗口内时刻（#2547）
         const checkedInAt = new Date("2026-12-09T08:15:00.000Z");
@@ -17092,6 +17293,47 @@ describe("Variation 提出（#18）", () => {
         // #2186 起不再扣款），退出本身不动钱，没有 payout
         expect(payments.payouts).toEqual([]);
       });
+
+      it("到期未付款（expiredUnpaid）同被拒：已批准但窗口内没到账的 Variation 推进后可以免责退出，最后一条保持 expiredUnpaid 并带 withdrawnAt，Job 转 cancelled、SECURED 归零，Call-out Fee 与被拒退出一致（#3688）", async () => {
+        const { marketplace, clock, job, assignment } =
+          await inWindowCheckedInWithVariation(undefined, undefined, {
+            instantPayment: false,
+          });
+        const approve = await marketplace.approveVariation("r1", assignment.id);
+        assert(approve.kind === "topUpPending");
+        clock.advance(VARIATION_RESPONSE_WINDOW_MS);
+        await marketplace.advanceToNow();
+        expect(
+          (await marketplace.getAssignment(assignment.id))?.variations[0].status,
+        ).toBe("expiredUnpaid");
+
+        clock.advance(60 * 1000);
+        const withdrawnAt = clock.now();
+        const next = await marketplace.withdrawAfterRejectedVariation(
+          "w1",
+          assignment.id,
+        );
+
+        expect(next.status).toBe("withdrawn");
+        expect(next.variations).toHaveLength(1);
+        expect(next.variations[0]).toMatchObject({
+          status: "expiredUnpaid",
+          withdrawnAt,
+        });
+        expect((await marketplace.getJob(job.id))?.status).toBe("cancelled");
+        const entries = await marketplace.getLedger();
+        // 追加没到账，不进账本：Call-out Fee 仍按已托管的 10_000 算出 4_000
+        expect(entries.filter((e) => e.memo === "Call-out Fee")).toEqual([
+          expect.objectContaining({
+            from: `SECURED:${job.id}`,
+            to: "PAYABLE:w1",
+            amount: 4_000,
+            at: withdrawnAt,
+          }),
+        ]);
+        expect(balances(entries).get(`SECURED:${job.id}`)).toBe(0);
+      });
+
 
       it("Call-out Fee 为 0（签到没带定位）：不写这一笔，Secured 净额全额退回 Requester", async () => {
         const { marketplace, job, assignment } = await checkedInAssignment();

@@ -643,11 +643,11 @@ describe("topUpVoidRule（advanceToNow 注入 dueRules）", () => {
     ).toBe("requires_payment_method");
   });
 
-  it("Worker 提交完工凭证、超时未批的 Variation 同一次转移里改 rejected：Assignment 是 evidenceSubmitted、Variation 是 rejected，待补付转 void（#2348）", async () => {
+  it("Worker 提交完工凭证、已批准但补付超时未到账的 Variation 同一次转移里改 expiredUnpaid：Assignment 是 evidenceSubmitted、Variation 是 expiredUnpaid，待补付转 void（#2348、#3762）", async () => {
     const { clock, repo, payments, marketplace } = await setup();
     const seed = await checkedInWithPendingVariationTopUp(marketplace, clock);
-    // 拨过 2 小时回应窗口（从提出时刻起算）：超时的 pending 视为拒绝，
-    // 提交才被放行
+    // 拨过 2 小时回应窗口（从提出时刻起算）：超时的 pending 就地关闭
+    // （已批准未付款写 expiredUnpaid），提交才被放行
     clock.set(new Date("2026-12-09T12:00:00.000Z"));
     const submitted = await withGatewayCancelFailing(payments, () =>
       marketplace.submitCompletionEvidence("w1", seed.assignmentId, {
@@ -665,7 +665,9 @@ describe("topUpVoidRule（advanceToNow 注入 dueRules）", () => {
       }),
     );
     expect(submitted.status).toBe("evidenceSubmitted");
-    expect(submitted.variations[0]?.status).toBe("rejected");
+    // 已批准、名下有待补付但窗口内没到账：写 expiredUnpaid 而不是
+    // rejected（#3762），业务判断与 rejected 一致
+    expect(submitted.variations[0]?.status).toBe("expiredUnpaid");
     // 规则跑之前待补付还在：作废只能来自规则
     await expectTopUpStillPending(repo, payments, seed);
 

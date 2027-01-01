@@ -25,6 +25,7 @@ import type {
   Rating,
   RatingSide,
   Repository,
+  TopUp,
 } from "../ports";
 import { checkCapturedAt } from "../photo-capture-time";
 import {
@@ -50,7 +51,12 @@ import {
 } from "../variation";
 import { VariationRejectedError } from "../variation-rejected";
 import { putPhoto, type MarketplaceContext, type PhotoUpload } from "./context";
-import { cancelRejectedVariationTopUps } from "./acceptance";
+import {
+  cancelRejectedVariationTopUps,
+  loadTopUpsForClosingVariations,
+  pendingVariationTopUpsFor,
+  publishVariationExpiredUnpaid,
+} from "./acceptance";
 import {
   currentAssignmentForJob,
   noShowGraceFor,
@@ -1320,13 +1326,29 @@ export function createAssignmentCommands(ctx: MarketplaceContext): AssignmentCom
       for (const photo of input.photos) {
         photoRefs.push(await putPhoto(photos, photo));
       }
-      // 超时还没被 advanceToNow 推进的 pending 在同一次转移里先改成
-      // rejected（#811，口径同免责退出 #402 decided 第 1 条）：条件更新
-      // 按读到的快照（preconditionOf 用 current，带 variationPending），
-      // 与并发的批准 / 拒绝互斥。Rework 重交（rejected）不会有 pending，
-      // 这里恒为 current 本身。
-      const base = hasPendingVariation(current)
-        ? respondToLatestVariation(current, "rejected", now)
+      // 超时还没被 advanceToNow 推进的 pending 在同一次转移里先关掉
+      // （#811，口径同免责退出 #402 decided 第 1 条）：名下有对得上的
+      // 待补付说明发单方已批准但窗口内没到账，写 expiredUnpaid（VAR-009，
+      // #3688），否则只是没回应，写 rejected——与到期推进
+      // （autoRejectVariationDue）同一个判定，不因走的入口不同落成不同
+      // 状态。条件更新按读到的快照（preconditionOf 用 current，带
+      // variationPending），与并发的批准 / 拒绝互斥。Rework 重交
+      // （rejected）不会有 pending，这里恒为 current 本身。
+      const closingPending = hasPendingVariation(current);
+      const topUpsByJob = closingPending
+        ? await loadTopUpsForClosingVariations(ctx, [current.id], [
+            current.jobId,
+          ])
+        : undefined;
+      const expiredUnpaid =
+        topUpsByJob !== undefined &&
+        pendingVariationTopUpsFor(current, topUpsByJob).length > 0;
+      const base = closingPending
+        ? respondToLatestVariation(
+            current,
+            expiredUnpaid ? "expiredUnpaid" : "rejected",
+            now,
+          )
         : current;
       const next = await repo.transitionAssignment(
         {
@@ -1350,13 +1372,20 @@ export function createAssignmentCommands(ctx: MarketplaceContext): AssignmentCom
           `assignment ${assignmentId} is no longer ${current.status}`,
         );
       }
-      // 就地拒绝的那条 Variation 名下待补付 Top-up 同步作废（#2349，
-      // 与超时推进 #2278、手动拒绝同一口径）：只有这次转移里写过
-      // rejected 才有待补付可作废，Rework 重交（rejected 后再交）
-      // 不走进来。放在通知之前、helper 不抛错（失败只发告警）：
-      // 作废失败不影响提交凭证与后面的通知。
-      if (hasPendingVariation(current)) {
-        await cancelRejectedVariationTopUps(ctx, [next]);
+      // 就地关闭的那条 Variation 名下待补付 Top-up 同步作废（#2349，
+      // 与超时推进 #2278、手动拒绝同一口径）：只有这次转移里关过
+      // pending 才有待补付可作废，Rework 重交（rejected 后再交）不走进
+      // 来。复用上面判定时查到的那份快照；查 Top-up 失败时没有快照，
+      // 已经告警过，留 pending 不再作废。放在通知之前、helper 不抛错
+      // （失败只发告警）：作废失败不影响提交凭证与后面的通知。
+      if (closingPending) {
+        if (expiredUnpaid) {
+          // 到期未付款通知双方（自己兜住异常），排在下面的完工通知之前
+          await publishVariationExpiredUnpaid(ctx, next);
+        }
+        if (topUpsByJob !== undefined) {
+          await cancelRejectedVariationTopUps(ctx, [next], topUpsByJob);
+        }
       }
       // 提交（含 Rework 重交）落地后通知 Requester（#104 验收标准①）；
       // Organization 名下 Job 发给 Member 而不是 orgId（#187）。通知
