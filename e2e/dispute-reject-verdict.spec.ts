@@ -20,6 +20,10 @@
 // #3814：驳回必须填原因。原因框带 n/500 计数（按 trim 后的长度），为空或
 // 超限时「驳回」禁用；换行这类只有服务端才拒的输入，提交后回 400、提示
 // 在卡片层。填了原因驳回，原因存进驳回留痕（trim 后的原文）。
+//
+// #3815（#3673 拆 3）：证据页「驳回记录」卡片多一列「原因」，显示驳回时
+// 填的原因；没有原因的留痕（命令层不带原因的驳回，同页面入口接上之前的
+// 旧记录）显示固定的空值文案 "— (no reason recorded)"。
 import { expect, test, type Response } from "@playwright/test";
 
 import { cardOf } from "./support/detail-rows";
@@ -72,8 +76,8 @@ const reasonHelp = (count: number) =>
 const REASON_TOO_LONG_HINT = `Over ${MAX_REASON_LENGTH} characters. Shorten the reason before rejecting.`;
 
 /**
- * 驳回留痕（#433 决定只存不显示，core 端口与门面都没有读接口）：直接查
- * 表。seq 是 int8，pg 驱动原样回字符串；timestamptz 回 Date。同一个
+ * 驳回留痕：命令层没有读接口（页面经 loader 读，这里核对库里的原始行），
+ * 直接查表。seq 是 int8，pg 驱动原样回字符串；timestamptz 回 Date。同一个
  * Assignment 两次读取行数与内容相同即视为留痕未变。
  */
 async function verdictRejectionsFor(assignmentId: string) {
@@ -95,7 +99,7 @@ async function verdictRejectionsFor(assignmentId: string) {
   return rows;
 }
 
-test("证据页 finance 驳回待确认裁决：回到未裁决、资金类表单重新出现、账本不变；旧页面驳回重新提交的裁决得 409（#2407）；重新提交后确认结案（#2397）；驳回原因必填并存进留痕（#3814）", async ({
+test("证据页 finance 驳回待确认裁决：回到未裁决、资金类表单重新出现、账本不变；旧页面驳回重新提交的裁决得 409（#2407）；重新提交后确认结案（#2397）；驳回原因必填并存进留痕（#3814）；驳回记录显示原因（#3815）", async ({
   page,
 }) => {
   for (const account of Object.values(ACCOUNTS)) {
@@ -221,11 +225,20 @@ test("证据页 finance 驳回待确认裁决：回到未裁决、资金类表�
   await expect(rejectionCard).toHaveCount(1);
   const rejectionRows = rejectionCard.locator("tbody tr");
   await expect(rejectionRows).toHaveCount(1);
-  // 列序：驳回人、驳回时间、被驳回的裁决、提交人、提交时间。
+  // 表头六列、「原因」排在最后（#3815）：表头限定在卡片内数——同页
+  // Bad-faith 表也有 Reason 列。
+  const rejectionHeaders = rejectionCard.locator("thead th");
+  await expect(rejectionHeaders).toHaveCount(6);
+  await expect(rejectionHeaders.nth(5)).toHaveText("Reason");
+  // 列序：驳回人、驳回时间、被驳回的裁决、提交人、提交时间、原因。
   const firstRejectionCells = rejectionRows.first().locator("td");
+  await expect(firstRejectionCells).toHaveCount(6);
   await expect(firstRejectionCells.nth(0)).toHaveText("Ops Finance 2397");
   await expect(firstRejectionCells.nth(2)).toHaveText("Pay worker in full");
   await expect(firstRejectionCells.nth(3)).toHaveText("Ops General 2397");
+  // 原因单元格（#3673 拆 3，验收标准 2）：显示刚填的原因——输入时首尾
+  // 带空白，显示的是 trim 后的原文。
+  await expect(firstRejectionCells.nth(5)).toHaveText(REJECTION_REASON);
   await fullPageScreenshot(page, `${SHOTS}/01-rejected-back-to-unruled.png`);
 
   // general Operator 重新提交（夹具直调）：refundRequester 只退发单方、
@@ -245,9 +258,11 @@ test("证据页 finance 驳回待确认裁决：回到未裁决、资金类表�
   await expect(
     rulingCard.locator("dd").filter({ hasText: "Refund requester in full" }),
   ).toHaveCount(1);
-  // 重新提交不改写驳回留痕（#3670）：卡片仍只有第一次驳回的那一行。
+  // 重新提交不改写驳回留痕（#3670）：卡片仍只有第一次驳回的那一行，
+  // 原因照旧（重新加载后由 loader 从库里的留痕读出）。
   await expect(rejectionRows).toHaveCount(1);
   await expect(firstRejectionCells.nth(2)).toHaveText("Pay worker in full");
+  await expect(firstRejectionCells.nth(5)).toHaveText(REJECTION_REASON);
 
   // #3814：textarea 里按了回车。换行是控制字符，页面不拦（计数照 trim 后
   // 的长度、按钮可点），服务端回 400 字段错误，提示在卡片层；已填的原因
@@ -337,6 +352,19 @@ test("证据页 finance 驳回待确认裁决：回到未裁决、资金类表�
   await expect(rejectionRows.nth(1).locator("td").nth(2)).toHaveText(
     "Refund requester in full",
   );
+  // 第二行没有原因（#3815）：命令层不带原因的驳回，原因单元格显示完整
+  // 的空值文案；第一行的原因不受影响。先断言该行存在且唯一（#1101），
+  // 再断言第六格。
+  await expect(
+    rejectionRows.filter({ hasText: "Ops Finance 2397B" }),
+  ).toHaveCount(1);
+  const secondRejectionCells = rejectionRows.nth(1).locator("td");
+  await expect(secondRejectionCells).toHaveCount(6);
+  await expect(secondRejectionCells.nth(5)).toHaveText(
+    "— (no reason recorded)",
+  );
+  await expect(firstRejectionCells.nth(5)).toHaveText(REJECTION_REASON);
+  await fullPageScreenshot(page, `${SHOTS}/02a-two-rejections.png`);
 
   // #2412：手工构造的驳回请求不带 submittedAt（页面正常走不到）→ 400，
   // 卡片里显示确认、驳回通用的提示（不再只说「这次确认」）；裁决仍待

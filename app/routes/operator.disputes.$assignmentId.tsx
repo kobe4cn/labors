@@ -362,6 +362,9 @@ export async function loader({ request, params }: Route.LoaderArgs) {
       workerBps: rejection.workerBps ?? null,
       submittedByName: nameOf(rejection.submittedBy),
       submittedAt: formatDateTime(rejection.submittedAt, lang),
+      // 驳回原因（#3815）：core 里是可选键，没有原因的留痕不带它，这里
+      // 统一下发 null（同 workerBps），页面按固定的空值文案显示。
+      reason: rejection.reason ?? null,
     })),
     canSubmitVerdict: canSubmit,
     canOrderRework: canRework,
@@ -491,7 +494,8 @@ function badFaithColumns(lang: Lang): DataTableColumn<BadFaithEventRow>[] {
 }
 
 /** 驳回记录卡片的行（#3670，DSP-012）：名字与时间已在 loader 拼好；
- *  非 split 的裁决没有拆分比例，workerBps 为 null。 */
+ *  非 split 的裁决没有拆分比例，workerBps 为 null；没有原因的留痕
+ *  （加列之前的旧记录）reason 为 null。 */
 type VerdictRejectionRow = {
   rejectedByName: string;
   rejectedAt: string;
@@ -499,12 +503,14 @@ type VerdictRejectionRow = {
   submittedByName: string;
   submittedAt: string;
   workerBps: number | null;
+  reason: string | null;
 };
 
-/** 记录表的五列（驳回人、驳回时间、被驳回的裁决、提交人、提交时间）：
- *  裁决列复用裁决文案（种类 + 拆分比例，写法同裁决区块）。表头不沿用
- *  Bad-faith 表的「By / Time」——两表同页，e2e 定位与否定断言要先限定
- *  在卡片内，不同词少踩坑。 */
+/** 记录表的六列（驳回人、驳回时间、被驳回的裁决、提交人、提交时间、
+ *  原因）：裁决列复用裁决文案（种类 + 拆分比例，写法同裁决区块）。表头
+ *  不沿用 Bad-faith 表的「By / Time」——两表同页，e2e 定位与否定断言要
+ *  先限定在卡片内，不同词少踩坑；「原因 / Reason」两表同名，只能靠限定
+ *  卡片区分。 */
 function verdictRejectionColumns(
   lang: Lang,
 ): DataTableColumn<VerdictRejectionRow>[] {
@@ -549,6 +555,21 @@ function verdictRejectionColumns(
         "operator.disputeEvidence.verdictRejections.column.submittedAt",
       ),
       render: (rejection) => rejection.submittedAt,
+    },
+    {
+      key: "reason",
+      header: t(
+        lang,
+        "operator.disputeEvidence.verdictRejections.column.reason",
+      ),
+      // 原因最多 500 字：单行截断，完整原文放 title 悬停看（写法同审计
+      // 表的操作人列）。没有原因的留痕（#3673「决定：A」）显示固定的
+      // 空值文案，不加 title——悬停只会重复同一段文字。
+      truncate: true,
+      title: (rejection) => rejection.reason ?? undefined,
+      render: (rejection) =>
+        rejection.reason ??
+        t(lang, "operator.disputeEvidence.verdictRejections.reason.none"),
     },
   ];
 }
@@ -2208,9 +2229,9 @@ export default function OperatorDisputeEvidencePage() {
       </Card>
 
       {/* 驳回记录卡片（#3670，DSP-012）：这单每次财务确认被驳回的留痕
-          （#3667 loader 下发），按发生顺序排列。「原因」暂不采集也不存，
-          本票不显示（#3645 的 Split into 有后续票）；没有驳回时只出空态
-          文案，不出表格（同 Bad-faith 卡片的写法）。 */}
+          （#3667 loader 下发），按发生顺序排列，最后一列是驳回原因
+          （#3815）；没有驳回时只出空态文案，不出表格（同 Bad-faith
+          卡片的写法）。 */}
       <Card>
         <CardTitle>
           {t(lang, "operator.disputeEvidence.section.verdictRejections")}

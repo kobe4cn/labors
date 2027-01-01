@@ -1170,7 +1170,9 @@ describe("/operator/disputes/:assignmentId loader：裁决驳回留痕（#3645�
   /**
    * 提交资金类裁决并驳回一次（经与生产同构的 facade，写法同上面的
    * flagRequester）：提交与驳回用不同的 Operator（四眼原则），驳回人
-   * 必须有财务权限。split 带 workerBps。
+   * 必须有财务权限。split 带 workerBps。reason（#3815）透传给门面的
+   * 第 4 个参数：不传时留痕不带原因（命令层的旧行为，对应页面入口接上
+   * 之前的驳回）。
    */
   async function submitAndReject(
     assignmentId: string,
@@ -1179,6 +1181,7 @@ describe("/operator/disputes/:assignmentId loader：裁决驳回留痕（#3645�
     kind: "payWorker" | "refundRequester" | "split" = "payWorker",
     workerBps?: number,
     at?: { submittedAt: Date; rejectedAt: Date },
+    reason?: string,
   ) {
     const { getServerDisputes } = await import("../core/marketplace.server");
     // 固定时刻（at）：门面每次 getServerDisputes() 新建 FakeClock(new Date())，
@@ -1203,6 +1206,7 @@ describe("/operator/disputes/:assignmentId loader：裁决驳回留痕（#3645�
         rejecter,
         assignmentId,
         record.submittedAt,
+        reason,
       );
     } finally {
       vi.useRealTimers();
@@ -1225,7 +1229,7 @@ describe("/operator/disputes/:assignmentId loader：裁决驳回留痕（#3645�
     expect(data.verdictRejections).toEqual([]);
   });
 
-  it("有一条驳回：逐字段下发被驳回裁决的种类与比例、提交人显示名与时刻、驳回人显示名与时刻", async () => {
+  it("有一条驳回：逐字段下发被驳回裁决的种类与比例、提交人显示名与时刻、驳回人显示名与时刻、驳回原因原文（#3815）", async () => {
     const { route } = await loadRoute();
     const assignmentId = await seedDisputedAssignment();
     // 提交人用带 displayName 的非种子账号：预置名映射（userNameKey）盖
@@ -1247,7 +1251,8 @@ describe("/operator/disputes/:assignmentId loader：裁决驳回留痕（#3645�
       operatorPermission: "finance",
     });
     // 两个时刻固定且不相等（Pacific/Auckland 夏令时 +13）：取反、取错或
-    // 没按 lang 格式化都会让下面的固定显示串对不上。
+    // 没按 lang 格式化都会让下面的固定显示串对不上。原因带上特殊字符与
+    // 中文（#3815）：loader 原样下发留痕里的原因，不转义、不改写、不翻译。
     await submitAndReject(
       assignmentId,
       "operator-named",
@@ -1258,6 +1263,7 @@ describe("/operator/disputes/:assignmentId loader：裁决驳回留痕（#3645�
         submittedAt: new Date("2026-12-14T10:00:00Z"),
         rejectedAt: new Date("2026-12-15T01:30:00Z"),
       },
+      "40% & 60% 对不上，需补充照片",
     );
     const cookie = await createOperator(
       "operator-view",
@@ -1277,11 +1283,13 @@ describe("/operator/disputes/:assignmentId loader：裁决驳回留痕（#3645�
         workerBps: 7000,
         submittedByName: "Ada",
         submittedAt: "14 Dec 2026, 11:00 pm",
+        reason: "40% & 60% 对不上，需补充照片",
       },
     ]);
-    // 只含这六个键（#2213 同款）：seq 是库里的自增序号不下发，渲染 key
+    // 只含这七个键（#2213 同款）：seq 是库里的自增序号不下发，渲染 key
     // 用条目内容拼，下发它反而给「按行号定位审计记录」留口子。
     expect(Object.keys(data.verdictRejections[0]!).sort()).toEqual([
+      "reason",
       "rejectedAt",
       "rejectedByName",
       "submittedAt",
@@ -1291,7 +1299,7 @@ describe("/operator/disputes/:assignmentId loader：裁决驳回留痕（#3645�
     ]);
   });
 
-  it("被驳回的裁决不是 split：workerBps 下发 null", async () => {
+  it("被驳回的裁决不是 split：workerBps 下发 null；命令层不带原因的驳回 reason 下发 null（不是缺键，#3815）", async () => {
     const { route } = await loadRoute();
     const assignmentId = await seedDisputedAssignment();
     await state.repo!.createUser({
@@ -1325,8 +1333,14 @@ describe("/operator/disputes/:assignmentId loader：裁决驳回留痕（#3645�
         workerBps: null,
         submittedByName: "Operator 1",
         submittedAt: expect.any(String),
+        reason: null,
       },
     ]);
+    // reason 是值为 null 的键，不是缺键（null 与 undefined 是两回事：
+    // 页面按 null 显示空值文案）。
+    const [rejection] = data.verdictRejections;
+    expect(Object.hasOwn(rejection!, "reason")).toBe(true);
+    expect(rejection!.reason).toBeNull();
   });
 
   it("反复驳回按发生顺序返回；别的 Assignment 的驳回不混入", async () => {

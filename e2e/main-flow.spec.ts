@@ -28402,7 +28402,7 @@ test.describe.serial("主链路", () => {
   // worker-1，否则会影响前面 Payout、收入页与 Reliability 的金额和分数断言。
   // 前面的 #760 用例（5346 行）把 operatorPage 切回了 operator-2（general），
   // 这里先切回 operator-1（finance；4886 行登录已消费原验证码，不撞限频）。
-  test("证据页财务确认：finance 弹窗确认后已结案（#1295）", async () => {
+  test("证据页财务确认：finance 弹窗确认后已结案（#1295）；不带原因的驳回记录在页面上显示空值文案（#3815）", async () => {
     const page = operatorPage!;
     const disputeWorker = await repo.createUser({
       phone: "+64210000094",
@@ -28423,7 +28423,8 @@ test.describe.serial("主链路", () => {
     // 提交一次 40% 拆分裁决，页面打开时还没有驳回，证据页 loader 下发的
     // verdictRejections 是空数组；operator-1（finance）驳回后 operator-2
     // 改交全额付 Worker，reload 后 loader 下发恰好一条驳回记录（驳回人、
-    // 提交人按显示名，被驳回裁决的种类与比例），页面由 #3670 的
+    // 提交人按显示名，被驳回裁决的种类与比例；门面驳回不带原因，reason
+    // 下发 null 而不是缺键，#3815），页面由 #3670 的
     // 「Verdict rejections」卡片展示。门面驳回不写审计，不影响后面审计页
     // 的断言。
     await submitMoneyVerdict("operator-2", assignment.id, {
@@ -28474,8 +28475,27 @@ test.describe.serial("主链路", () => {
         workerBps: 4000,
         submittedByName: "Operator 2",
         submittedAt: expect.any(String),
+        reason: null,
       },
     ]);
+    // 页面上的「Verdict rejections」卡片（#3670）把这一行渲染出来：六列、
+    // 驳回人是 operator-1 的显示名；命令层不带原因的驳回，原因格显示完整
+    // 的空值文案（#3815）。表头限定在卡片内数——同页 Bad-faith 表也有
+    // Reason 列；先断言行唯一再做单元格断言（#1101）。
+    const rejectionCard = cardOf(page, "Verdict rejections");
+    await expect(rejectionCard).toHaveCount(1);
+    await expect(rejectionCard.locator("thead th")).toHaveCount(6);
+    await expect(rejectionCard.locator("thead th").nth(5)).toHaveText(
+      "Reason",
+    );
+    const rejectionRows = rejectionCard.locator("tbody tr");
+    await expect(rejectionRows).toHaveCount(1);
+    const rejectionCells = rejectionRows.first().locator("td");
+    await expect(rejectionCells).toHaveCount(6);
+    await expect(rejectionCells.nth(0)).toHaveText("Operator 1");
+    await expect(rejectionCells.nth(5)).toHaveText(
+      "— (no reason recorded)",
+    );
 
     const confirmTrigger = rulingCard.getByRole("button", {
       name: "Confirm ruling",

@@ -115,11 +115,12 @@ const zhCN: Record<keyof typeof enOperatorDisputeEvidence, string> = {
   "operator.disputeEvidence.badFaith.action.revoke": "撤销",
   "operator.disputeEvidence.badFaith.empty": "暂无标记与撤销记录。",
   // 驳回记录卡片（#3670，DSP-012）：这单每次财务确认被驳回的留痕，按
-  // 发生顺序。驳回原因已存库（#3814）但表格不展示，表格只有五列；
-  // 被驳回的裁决复用裁决文案（种类与拆分比例）。表头用「驳回人 /
-  // 驳回时间」而不是 Bad-faith 表的「操作人 / 时间」：两表同页，e2e
-  // 定位与否定断言要先限定在卡片内，不同词少踩坑。用「驳回」，与
-  // confirm.reject「驳回裁决」一致；「打回」是 Rework 区块的词。
+  // 发生顺序，第六列是驳回原因（#3815），没有原因的留痕显示固定的
+  // 空值文案；被驳回的裁决复用裁决文案（种类与拆分比例）。表头用
+  // 「驳回人 / 驳回时间」而不是 Bad-faith 表的「操作人 / 时间」：两表
+  // 同页，e2e 定位与否定断言要先限定在卡片内，不同词少踩坑（「原因」
+  // 两表同名，只能靠限定卡片区分）。用「驳回」，与 confirm.reject
+  // 「驳回裁决」一致；「打回」是 Rework 区块的词。
   "operator.disputeEvidence.section.verdictRejections": "驳回记录",
   "operator.disputeEvidence.verdictRejections.empty": "暂无驳回记录。",
   "operator.disputeEvidence.verdictRejections.column.rejectedBy": "驳回人",
@@ -127,6 +128,8 @@ const zhCN: Record<keyof typeof enOperatorDisputeEvidence, string> = {
   "operator.disputeEvidence.verdictRejections.column.verdict": "被驳回的裁决",
   "operator.disputeEvidence.verdictRejections.column.submittedBy": "提交人",
   "operator.disputeEvidence.verdictRejections.column.submittedAt": "提交时间",
+  "operator.disputeEvidence.verdictRejections.column.reason": "原因",
+  "operator.disputeEvidence.verdictRejections.reason.none": "—（未记录原因）",
   // 撤销表单（#1324 拆 3/3）：标记中时出现在卡片里；理由的帮助文案与
   // 裁决表单共用（form.badFaith.reasonHelp）。成功提示经重定向后的 URL
   // 参数带回（多实例约束下成功提示不进进程内存）。
