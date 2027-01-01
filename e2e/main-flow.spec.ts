@@ -161,6 +161,7 @@ import {
   submitMoneyVerdict,
   withdrawAfterRejectedVariation,
 } from "./support/flow";
+import { calendarYearAhead, isoDateYearsAhead } from "./support/dates";
 
 const REQUESTER_PHONE = "+64210000001";
 
@@ -19709,7 +19710,7 @@ test.describe.serial("主链路", () => {
       id: recordId,
       workerId: "worker-1",
       documentType: "passport",
-      expiresOn: "2030-01-01",
+      expiresOn: isoDateYearsAhead(3, "01-01"),
       idPhotoRef: idRef,
       selfieRef,
       submittedAt: new Date(),
@@ -20560,7 +20561,7 @@ test.describe.serial("主链路", () => {
         id,
         workerId: worker.id,
         documentType: "passport",
-        expiresOn: "2030-01-01",
+        expiresOn: isoDateYearsAhead(3, "01-01"),
         idPhotoRef: await photos.put(
           PLACEHOLDER_JPEG_PHOTO.buffer,
           "image/jpeg",
@@ -20598,7 +20599,7 @@ test.describe.serial("主链路", () => {
       id: recordId,
       workerId: worker.id,
       documentType: "passport",
-      expiresOn: "2030-01-01",
+      expiresOn: isoDateYearsAhead(3, "01-01"),
       idPhotoRef: idRef,
       selfieRef,
       submittedAt: new Date(),
@@ -34870,7 +34871,7 @@ test.describe.serial("主链路", () => {
 
       // 证件类型与有效期填好、不选照片；关掉原生 required 校验让请求真正到
       // 服务端，验的是 action 的缺照片错误。
-      const expiresOn = `${new Date().getFullYear() + 3}-06-30`;
+      const expiresOn = isoDateYearsAhead(3, "06-30");
       const identityForm = page.locator('form[enctype="multipart/form-data"]');
       await page.getByLabel("Document type").selectOption("nz_driver_licence");
       await page.getByLabel("ID expiry date").fill(expiresOn);
@@ -34946,7 +34947,7 @@ test.describe.serial("主链路", () => {
         await page.getByLabel("Document type").selectOption("nz_driver_licence");
         await page
           .getByLabel("ID expiry date")
-          .fill(`${new Date().getFullYear() + 3}-06-30`);
+          .fill(isoDateYearsAhead(3, "06-30"));
         await page.getByLabel("Citizen of New Zealand or Australia").check();
         for (const name of ["workRightsProof", "idPhoto", "selfie"]) {
           await page
@@ -35037,7 +35038,7 @@ test.describe.serial("主链路", () => {
         page.getByRole("status").filter({ hasText: "Submitted. We'll review it soon." }),
       ).toHaveCount(1);
       await page.getByLabel("Document type").selectOption("passport");
-      await page.getByLabel("ID expiry date").fill(`${new Date().getFullYear() + 3}-06-30`);
+      await page.getByLabel("ID expiry date").fill(isoDateYearsAhead(3, "06-30"));
       await identityForm.evaluate((form: HTMLFormElement) => {
         form.noValidate = true;
       });
@@ -35078,7 +35079,7 @@ test.describe.serial("主链路", () => {
       id: legacyId,
       workerId: workRightsWorker.id,
       documentType: "nz_driver_licence",
-      expiresOn: "2030-01-01",
+      expiresOn: isoDateYearsAhead(3, "01-01"),
       idPhotoRef: `e2e-2753-id-${crypto.randomUUID()}`,
       selfieRef: `e2e-2753-selfie-${crypto.randomUUID()}`,
       submittedAt: new Date(),
@@ -35123,7 +35124,7 @@ test.describe.serial("主链路", () => {
 
       // 驾照加公民、不传证明：400，证明必填，工作权利状态不变。
       await page.getByLabel("Document type").selectOption("nz_driver_licence");
-      await page.getByLabel("ID expiry date").fill(`${new Date().getFullYear() + 3}-06-30`);
+      await page.getByLabel("ID expiry date").fill(isoDateYearsAhead(3, "06-30"));
       await page.getByLabel("Citizen of New Zealand or Australia").check();
       await expect(page.getByTestId("work-rights-unsupported")).toHaveCount(0);
       await expect(submitButton).toBeEnabled();
@@ -35143,7 +35144,7 @@ test.describe.serial("主链路", () => {
       await page.goto("/worker/identity");
       await page.getByLabel("Document type").selectOption("passport");
       await page.getByLabel("Passport issuing country").selectOption("nz");
-      await page.getByLabel("ID expiry date").fill(`${new Date().getFullYear() + 3}-06-30`);
+      await page.getByLabel("ID expiry date").fill(isoDateYearsAhead(3, "06-30"));
       await page.getByLabel("Citizen of New Zealand or Australia").check();
       await page.locator('input[name="idPhoto"]').setInputFiles(PLACEHOLDER_PHOTO);
       await page.locator('input[name="selfie"]').setInputFiles(PLACEHOLDER_PHOTO);
@@ -35343,7 +35344,7 @@ test.describe.serial("主链路", () => {
       await workerPage.getByLabel("Document type").selectOption("nz_driver_licence");
       await workerPage
         .getByLabel("ID expiry date")
-        .fill(`${new Date().getFullYear() + 3}-06-30`);
+        .fill(isoDateYearsAhead(3, "06-30"));
       // #2753：工作权利必选，驾照要另交证明。
       await workerPage.getByLabel("Citizen of New Zealand or Australia").check();
       await workerPage
@@ -35395,7 +35396,7 @@ test.describe.serial("主链路", () => {
       // #2662（16a/16）：两张照片按 contain 完整显示、不裁切，外包原图
       // 链接（仍是原来的 /photos/:ref），点证件照在新标签页打开原图；
       // 「有效期至」按界面语言本地化，通过表单的日期控件仍是原始值。
-      const expiryYear = new Date().getFullYear() + 3;
+      const expiryYear = calendarYearAhead(3);
       for (const [image, linkLabel] of [
         [idPhoto, "View full-size ID photo"],
         [selfie, "View full-size selfie"],
@@ -35614,8 +35615,8 @@ test.describe.serial("主链路", () => {
       role: "operator",
       operatorPermission: "general",
     });
-    const submittedExpiry = `${new Date().getFullYear() + 3}-06-30`;
-    const correctedExpiry = `${new Date().getFullYear() + 4}-03-15`;
+    const submittedExpiry = isoDateYearsAhead(3, "06-30");
+    const correctedExpiry = isoDateYearsAhead(4, "03-15");
     const legalName = "Aroha Approve E2E";
     const idNumber = "ZX2593E2E";
 
@@ -35822,9 +35823,8 @@ test.describe.serial("主链路", () => {
       role: "operator",
       operatorPermission: "general",
     });
-    const year = new Date().getFullYear();
-    const idExpiry = `${year + 3}-06-30`;
-    const visaExpiry = `${year + 2}-05-31`;
+    const idExpiry = isoDateYearsAhead(3, "06-30");
+    const visaExpiry = isoDateYearsAhead(2, "05-31");
     const visaNumber = "VZ2754E2E";
 
     const workerContext = await browser.newContext({
@@ -35994,7 +35994,7 @@ test.describe.serial("主链路", () => {
       phone: IV_TWO_TABS_WORKER_PHONE,
       role: "worker",
     });
-    const expiresOn = `${new Date().getFullYear() + 3}-06-30`;
+    const expiresOn = isoDateYearsAhead(3, "06-30");
     const context = await browser.newContext({
       baseURL: process.env.E2E_BASE_URL,
       viewport: { width: 393, height: 852 },
@@ -37430,7 +37430,7 @@ test.describe.serial("主链路", () => {
       role: "worker",
     });
     const photos = e2ePhotoStore();
-    const expiryYear = new Date().getFullYear() + 3;
+    const expiryYear = calendarYearAhead(3);
     const submitted = await new PostgresIdentityVerificationStore(pool).submit({
       id: crypto.randomUUID(),
       workerId: worker.id,

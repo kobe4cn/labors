@@ -28,6 +28,10 @@
 //     bonus-candidates.server.ts 还不得出现 listAll(——第八轮量级下
 //     整表读会拖垮调度空闲轮与奖金候选页，改用按状态 / 按单 / 按账户
 //     的窄查询端口（#1101）。
+// 11) 测试不按真实日历年算日期（#3859）：测试文件与 e2e/ 里不得出现
+//     getFullYear() / getUTCFullYear() 直接 + / - 的写法——跨年、年末、
+//     闰日会把日期推出业务上限（费率排期最多提前 366 天）或变成过去，
+//     改用相对当前时刻的天数或固定时钟（e2e/support/dates.ts）。
 import { existsSync, readdirSync, readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { join, relative, sep } from "node:path";
@@ -1025,5 +1029,131 @@ describe("代码约定：到期规则与奖金候选页不整表读（#3615）",
     },
   ])("清单文件整表读扫描：$label", ({ path, source, expected }) => {
     expect(findRuleFullScans(path, source)).toEqual(expected);
+  });
+});
+
+// 测试按真实日历年算日期（#3859）：getFullYear() / getUTCFullYear() 后面
+// 直接跟 + / -（含 `${new Date().getFullYear() + 1}-06-01` 这类模板串
+// 插值——stripComments 保留字符串内容，模板串里的表达式照样扫到）。
+// 只认「取年份再加减」这一种写法：getMonth() + 1 是格式化补位，不算。
+const CALENDAR_YEAR_ARITHMETIC = /\bget(?:UTC)?FullYear\s*\(\s*\)\s*[+-]/;
+
+// 确实需要按日历年加减的文件：按仓库根相对路径精确匹配，新增必须写明
+// 为什么在任何日期运行都合法。
+const CALENDAR_YEAR_ARITHMETIC_EXEMPT = new Map<string, string>([
+  ["app/conventions.test.ts", "本约定自己的扫描样例（it.each 的 source 串）"],
+  [
+    "e2e/support/dates.ts",
+    "e2e 日期 helper 本身（#3859）：calendarYearAhead 要求 years ≥ 2、isoDateYearsAhead 拒 02-29，结果比 UTC 当天至少晚一年，只给「晚于今天」即合法、没有上限的证件有效期用",
+  ],
+]);
+
+// 要扫的文件：app/ 与 scripts/ 的 *.test.* / *.spec.*，以及 e2e/ 下全部
+// 源码（spec 与 support 共用 helper 都算测试代码）。
+function listTestFiles(): Array<{ path: string; source: string }> {
+  const testsUnder = (dir: URL) =>
+    readdirSync(dir, { encoding: "utf8", recursive: true })
+      .filter((entry) => /\.(test|spec)\.[cm]?[jt]sx?$/.test(entry))
+      .map((entry) => relative(repoRoot, fileURLToPath(new URL(entry, dir))).split(sep).join("/"));
+  const e2eDir = new URL("../e2e/", import.meta.url);
+  const e2eFiles = readdirSync(e2eDir, { encoding: "utf8", recursive: true })
+    .filter((entry) => /\.[cm]?[jt]sx?$/.test(entry))
+    .map((entry) => relative(repoRoot, fileURLToPath(new URL(entry, e2eDir))).split(sep).join("/"));
+  return [...testsUnder(new URL("./", import.meta.url)), ...testsUnder(scriptsDir), ...e2eFiles].map(
+    (relPath) => ({ path: relPath, source: readFileSync(join(repoRoot, relPath), "utf8") }),
+  );
+}
+
+function findCalendarYearArithmetic(relPath: string, source: string): string[] {
+  if (CALENDAR_YEAR_ARITHMETIC_EXEMPT.has(relPath)) return [];
+  const violations: string[] = [];
+  stripComments(source)
+    .split("\n")
+    .forEach((line, index) => {
+      if (!CALENDAR_YEAR_ARITHMETIC.test(line)) return;
+      violations.push(
+        `${relPath}:${index + 1} — ${line.trim()}` +
+          "。测试不要按真实日历年加减拼日期（#3859）：跨年、年末 12 月、闰日 02-29" +
+          " 会把日期推出业务上限（如费率排期最多提前 366 天）或变成过去。" +
+          "受上限约束的用相对当前时刻的天数（e2e/support/dates.ts 的 isoDateDaysFromNow(n)，" +
+          "或 new Date(Date.now() + n * 86_400_000)），单测用固定时钟（FakeClock / " +
+          "vi.setSystemTime）；只要求「晚于今天」的证件有效期用 isoDateYearsAhead(years, \"MM-DD\")。" +
+          "确有必要的，加进本测试的 CALENDAR_YEAR_ARITHMETIC_EXEMPT 并注明为什么任何日期运行都合法。",
+      );
+    });
+  return violations;
+}
+
+describe("代码约定：测试不按真实日历年算日期（#3859）", () => {
+  it("测试文件与 e2e/ 不得出现 getFullYear() / getUTCFullYear() ± N（豁免名单外）", () => {
+    const files = listTestFiles();
+    // 防扫描空过：扫到了 app 单测、e2e spec 与 e2e/support；豁免文件在范围内。
+    const paths = files.map((file) => file.path);
+    expect(paths).toContain("app/conventions.test.ts");
+    expect(paths).toContain("e2e/main-flow.spec.ts");
+    for (const key of CALENDAR_YEAR_ARITHMETIC_EXEMPT.keys()) {
+      expect(paths, key).toContain(key);
+    }
+    expect(files.flatMap(({ path, source }) => findCalendarYearArithmetic(path, source))).toEqual([]);
+  });
+
+  it.each([
+    {
+      label: "模板串里 getFullYear() + 1 拼日期（#3859 修复前的 main-flow 写法）→ 违规",
+      path: "e2e/main-flow.spec.ts",
+      source: "const effectiveDate = `${new Date().getFullYear() + 1}-06-01`;",
+      violates: true,
+    },
+    {
+      label: "getUTCFullYear() - 1 → 违规",
+      path: "app/core/x.test.ts",
+      source: "const lastYear = now.getUTCFullYear() - 1;",
+      violates: true,
+    },
+    {
+      label: "setFullYear(d.getFullYear() + 3) → 违规",
+      path: "app/core/x.test.ts",
+      source: "d.setFullYear(d.getFullYear() + 3);",
+      violates: true,
+    },
+    {
+      label: "只取年份不加减 → 不算",
+      path: "app/core/x.test.ts",
+      source: "expect(new Date().getFullYear()).toBeGreaterThan(2000);",
+      violates: false,
+    },
+    {
+      label: "getMonth() + 1 格式化补位 → 不算",
+      path: "app/core/x.test.ts",
+      source: "const mm = String(d.getMonth() + 1).padStart(2, '0');",
+      violates: false,
+    },
+    {
+      label: "相对天数 → 不算",
+      path: "e2e/main-flow.spec.ts",
+      source: "const d = new Date(Date.now() + 60 * 86_400_000).toISOString().slice(0, 10);",
+      violates: false,
+    },
+    {
+      label: "只在注释里出现 → 不算",
+      path: "e2e/main-flow.spec.ts",
+      source: "// 以前写 new Date().getFullYear() + 1\nconst x = 1;",
+      violates: false,
+    },
+    {
+      label: "豁免名单里的文件 → 不算",
+      path: "e2e/support/dates.ts",
+      source: "return new Date(Date.now()).getUTCFullYear() + years;",
+      violates: false,
+    },
+  ])("日历年加减扫描：$label", ({ path, source, violates }) => {
+    const found = findCalendarYearArithmetic(path, source);
+    if (violates) {
+      expect(found).toHaveLength(1);
+      expect(found[0]).toMatch(new RegExp(`^${path.replace(/[.$]/g, "\\$&")}:1 — `));
+      expect(found[0]).toContain("isoDateDaysFromNow");
+    } else {
+      expect(found).toEqual([]);
+    }
   });
 });

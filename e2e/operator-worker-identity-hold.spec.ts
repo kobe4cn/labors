@@ -28,6 +28,7 @@ import { pngSize } from "./support/job-map";
 import { switchLang } from "./support/lang";
 import { loginSoon } from "./support/login";
 import { fullPageScreenshot } from "./support/screenshot";
+import { isoDateYearsAhead } from "./support/dates";
 
 const WORKER_ID = "worker-2650";
 const WORKER_PHONE = "+642100026501";
@@ -37,7 +38,7 @@ const OPERATOR_PHONE = "+642100026502";
 const OPERATOR_NAME = "Hold Operator 2650";
 
 /** Worker 提交的证件有效期与审核时填的法定姓名 / 证件号码（本文件专用）。 */
-const EXPIRES_ON = `${new Date().getFullYear() + 3}-06-30`;
+const EXPIRES_ON = isoDateYearsAhead(3, "06-30");
 const LEGAL_NAME = "Aroha Hold E2E";
 const ID_NUMBER = "ZX2650E2E";
 const HOLD_REASON = "Police request, keep the photos — e2e #2650";

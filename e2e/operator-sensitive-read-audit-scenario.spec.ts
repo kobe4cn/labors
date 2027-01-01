@@ -36,6 +36,7 @@ import { e2ePhotoStore, pool, rawRepo, repo } from "./support/db";
 import { login } from "./support/login";
 import { clickNav, forbidDirectNavigation } from "./support/navigation";
 import { fullPageScreenshot } from "./support/screenshot";
+import { isoDateYearsAhead } from "./support/dates";
 
 const WORKER_ID = "worker-3106";
 const WORKER_PHONE = "+642100031061";
@@ -170,7 +171,7 @@ test("Operator 看证件照 / 自拍、财务看批次明细明文账号 → 审
     id: crypto.randomUUID(),
     workerId: WORKER_ID,
     documentType: "passport",
-    expiresOn: `${new Date().getFullYear() + 3}-06-30`,
+    expiresOn: isoDateYearsAhead(3, "06-30"),
     idPhotoRef,
     selfieRef,
     submittedAt: new Date(),

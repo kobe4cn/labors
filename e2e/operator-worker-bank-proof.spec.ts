@@ -48,6 +48,7 @@ import { pngSize } from "./support/job-map";
 import { switchLang } from "./support/lang";
 import { loginSoon } from "./support/login";
 import { fullPageScreenshot } from "./support/screenshot";
+import { isoDateYearsAhead } from "./support/dates";
 
 /** 本文件专用账号（新号段，避开既有场景的号段）。 */
 const WORKER_ID = "worker-2825";
@@ -88,7 +89,7 @@ const ID_NUMBER_ENC =
   "v2:CCCCCCCCCCCCCCCC:DDDDDDDDDDDDDDDDDDDDDD==:U2VlZElkTnVtYmVyQ2lwaGVydGV4dA==";
 
 /** 证件有效期（写法照 operator-worker-identity-hold：三年后的 6 月 30 日）。 */
-const EXPIRES_ON = `${new Date().getFullYear() + 3}-06-30`;
+const EXPIRES_ON = isoDateYearsAhead(3, "06-30");
 
 const DETAIL_PATH = `/operator/workers/${WORKER_ID}`;
 const EMPTY_DETAIL_PATH = `/operator/workers/${EMPTY_WORKER_ID}`;

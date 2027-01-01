@@ -33,6 +33,7 @@ import { nzLocalToUtc } from "../app/i18n/nz-time";
 import { pool, rawRepo, repo } from "./support/db";
 import { PLACEHOLDER_PHOTO, publishE2eJobInWindow } from "./support/flow";
 import { loginSoon } from "./support/login";
+import { isoDateYearsAhead } from "./support/dates";
 
 /** 本文件专用账号：Worker 与 general Operator。 */
 const WORKER_ID = "worker-2760";
@@ -227,7 +228,7 @@ test.describe.serial("工作权利核验场景", () => {
       await page.getByLabel("Document type").selectOption("passport");
       await page
         .getByLabel("ID expiry date")
-        .fill(`${new Date().getFullYear() + 3}-06-30`);
+        .fill(isoDateYearsAhead(3, "06-30"));
       await page.getByLabel("Passport issuing country").selectOption("other");
       await page
         .locator('input[name="workRightsProof"]')

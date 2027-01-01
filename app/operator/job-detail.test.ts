@@ -29,6 +29,10 @@ const NOW = new Date("2027-01-05T00:00:00Z");
 // No-show 判定与裁定时刻（#2735 用例共用）。
 const T_NO_SHOW = new Date("2027-01-10T05:00:00Z");
 const T_RESOLVED = new Date("2027-01-12T22:00:00Z");
+// 造申诉的固定时刻：晚于各用例最晚的 No-show 判定（01-11 06:00）、在 7 天
+// 申诉窗口内。不要用真实时钟——noShowAt 是写死的 2027-01 字面量，真实日期
+// 一过窗口 openNoShowAppeal 就报 appeal window closed。
+const T_APPEAL = new Date("2027-01-11T08:00:00Z");
 
 function assignment(
   overrides: Partial<Assignment> & { jobId: string; id: string },
@@ -127,7 +131,7 @@ async function grabJob(repo: InMemoryRepository, jobId: string) {
 function disputesFor(repo: InMemoryRepository) {
   const store = new InMemoryDisputeStore(repo);
   const disputes = createDisputes({
-    clock: new FakeClock(new Date()),
+    clock: new FakeClock(T_APPEAL),
     repo,
     store,
     photos: new InMemoryPhotoStore(),

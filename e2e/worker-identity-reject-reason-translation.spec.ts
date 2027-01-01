@@ -14,6 +14,7 @@ import { PostgresIdentityVerificationStore } from "../app/db/postgres-identity-v
 import { pool, rawRepo } from "./support/db";
 import { loginSoon } from "./support/login";
 import { switchLang } from "./support/lang";
+import { isoDateYearsAhead } from "./support/dates";
 
 const WORKER_ID = "worker-3535";
 const WORKER_PHONE = "+642100035351";
@@ -46,7 +47,7 @@ test(
       id: crypto.randomUUID(),
       workerId: WORKER_ID,
       documentType: "passport",
-      expiresOn: `${new Date().getFullYear() + 3}-06-30`,
+      expiresOn: isoDateYearsAhead(3, "06-30"),
       idPhotoRef: crypto.randomUUID(),
       selfieRef: crypto.randomUUID(),
       submittedAt: new Date(),
