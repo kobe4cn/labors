@@ -56,6 +56,7 @@ import {
   MAX_BANK_INPUT_ECHO_LENGTH,
   parseNzBankAccount,
 } from "../worker/bank-account";
+import { MAX_RADIUS_KM, MIN_RADIUS_KM } from "../worker/profile-form";
 
 vi.mock("../db/repository.server", () => workerRouteRepositoryModule());
 // #635：loader 读 Reliability 走 marketplace（getReliability）。
@@ -1736,6 +1737,66 @@ describe("/worker/me action：非法输入 400 不写库", () => {
       expect(box).not.toContain("aria-invalid");
     }
   });
+
+  // #3809（LAY-012）验收标准 1：半径填格式不对的值（abc、1.5）时报错写明
+  // 1–200，与超范围同一条文案——通用的 invalid 文案被 categoryIds、equipment、
+  // spokenLanguages 共用，不改（上面 categoryIds 的回显用例守着它）。按元素
+  // 断言：descriptionByLabel 从标签找到半径输入框，再取它 aria-describedby
+  // 指向的文字（Field 把 help 放前、error 放后）。
+  it.each([
+    { label: "abc", raw: "abc" },
+    { label: "1.5", raw: "1.5" },
+  ])(
+    "渲染半径 invalid（$label）的 400 回显：错误关联到半径输入框，aria-describedby 指向的文字以写明 1–200 的文案结尾（en、zh-CN 各断言一次，验收标准 1）",
+    async ({ raw }) => {
+      const { loader, action, commitLogin, Page } = await loadMe();
+      await seedWorkerRouteUsers(workerRouteState.repo!);
+      const cookie = await commitLogin(new Request("http://x/"), "worker-1");
+
+      const fd = validForm();
+      fd.set("radiusKm", raw);
+      const result = (await action(
+        meActionArgs(fd, { Cookie: cookie }),
+      )) as ActionData;
+
+      // 只有半径出错，且不写库。
+      expect(result.init?.status).toBe(400);
+      expect(result.data?.intent).toBe("profile");
+      expect(result.data?.errors).toEqual({ radiusKm: "invalid" });
+      expect(await workerRouteState.repo!.getWorkerProfile("worker-1"))
+        .toMatchObject({ radiusKm: 50 });
+
+      const loaded = (await loader(
+        meLoaderArgs({ Cookie: cookie }),
+      )) as LoaderProfile;
+      const enHtml = renderMe(Page, loaded, result.data);
+      const zhHtml = renderMe(Page, { ...loaded, lang: "zh-CN" }, result.data);
+
+      for (const [lang, html, range] of [
+        ["en", enHtml, `from ${MIN_RADIUS_KM} to ${MAX_RADIUS_KM}`],
+        ["zh-CN", zhHtml, `${MIN_RADIUS_KM} 到 ${MAX_RADIUS_KM}`],
+      ] as const) {
+        // 半径框标 aria-invalid、回填刚提交的原串（#1613）。
+        const input = html.match(/<input[^>]*name="radiusKm"[^>]*>/g);
+        expect(input, lang).toHaveLength(1);
+        expect(input![0]).toContain('aria-invalid="true"');
+        expect(input![0]).toContain(`value="${raw}"`);
+
+        // 经 aria-describedby 挂着的文字 = help + 写明范围的报错（整串比对，
+        // en 的撇号在 SSR 里转义成 &#x27;，先还原）；不是通用的 invalid 文案。
+        const described = unescapeEntities(
+          descriptionByLabel(html, t(lang, "worker.me.field.radiusKm"))!,
+        );
+        expect(described, lang).toBe(
+          `${t(lang, "worker.me.field.radiusKmHelp")} ${t(lang, "worker.me.error.outOfRange")}`,
+        );
+        expect(described, lang).toContain(range);
+        expect(described, lang).not.toContain(
+          t(lang, "worker.me.error.invalid"),
+        );
+      }
+    },
+  );
 
   it("未知 Equipment：equipment = invalid，不写库", async () => {
     const { action, commitLogin } = await loadMe();

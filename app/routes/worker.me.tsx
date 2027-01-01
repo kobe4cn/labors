@@ -704,7 +704,15 @@ export default function WorkerMePage() {
     profileFailure?.errors ?? {};
   const errorFor = (field: WorkerProfileField): string | undefined => {
     const code = errors[field];
-    return code === undefined ? undefined : t(lang, `worker.me.error.${code}`);
+    if (code === undefined) {
+      return undefined;
+    }
+    // 接单半径的格式错误（abc、1.5，#3809）：也报写明 1–200 的那条——通用
+    // 的 invalid 文案被 categoryIds、equipment、spokenLanguages 共用，不能改。
+    if (field === "radiusKm" && code === "invalid") {
+      return t(lang, "worker.me.error.outOfRange");
+    }
+    return t(lang, `worker.me.error.${code}`);
   };
   const categoryError = errorFor("categoryIds");
   const equipmentError = errorFor("equipment");

@@ -176,9 +176,10 @@ const zhCN: Record<keyof typeof enRequester, string> = {
   "requester.postJob.error.endNotAfterStart": "结束时间必须晚于开始时间。",
   // Core 拒绝发布的 Category 错误（#265）：路由暂不传 categoryId，文案先备好（#178 用）。
   "requester.postJob.error.categoryUnavailable": "请选择一个可用的类别。",
-  // Core 拒绝发布的 Equipment 错误（#381）；不回显用户输入。
+  // Core 拒绝发布的 Equipment 错误（#381）；不回显用户输入。用词与复选框
+  // 标签一致：说「设备」，设备名逐个照 common.equipment.*（#3809）。
   "requester.postJob.error.equipmentInvalid":
-    "请从列表里选择所需装备（轿车、Ute、厢式货车或拖车）。",
+    "请从列表里选择所需设备（轿车、Ute、厢式货车或 Trailer）。",
   // 表单 400 与 Core 拒绝共用的 requiredCredentials 错误（#500）；不回显
   // 用户输入。
   "requester.postJob.error.credentialInvalid": "请从列表里选择 Credential。",

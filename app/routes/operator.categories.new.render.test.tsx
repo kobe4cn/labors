@@ -5,8 +5,12 @@ import { renderToStaticMarkup } from "react-dom/server";
 import { createRoutesStub } from "react-router";
 import { describe, expect, it } from "vitest";
 
-import OperatorCategoryNewPage from "./operator.categories.new";
+import OperatorCategoryNewPage, {
+  categoryParamErrorText,
+} from "./operator.categories.new";
+import { MAX_FEE_RATE_BPS, MAX_FEE_RATE_FIXED_CENTS } from "../core/fee-rates";
 import { EMPTY_NEW_CATEGORY_VALUES } from "../operator/new-category-form";
+import { t } from "../i18n";
 import type { Lang } from "../i18n";
 
 const LOADER_DATA = {
@@ -150,5 +154,59 @@ describe("/operator/categories/new 渲染：Service Fee 区块（#2937 / #3480�
     expect(paragraphContaining(html, "Current global rate:")).toContain(
       "5% + NZ$0.00",
     );
+  });
+});
+
+// 费率字段超出上限（#3809，FEE-016）：新建页与编辑页的 action 走同一套错误
+// 码，比例 / 固定额超上限时报错同样写明上限、复用费率页的文案；格式错误
+// （invalid）与上限无关，仍是通用文案。新建页的费率输入框只在财务点「自定义」
+// 单选后出现（组件状态），SSR 渲染到不了那两个输入框，所以直接测页面按字段
+// 取文案用的 categoryParamErrorText。上限数字取自常量：上限改了、复用的文案
+// 没跟着改，这里变红。
+describe("/operator/categories/new 参数字段报错文案 categoryParamErrorText（#3809）", () => {
+  const FEE_CASES = [
+    {
+      field: "feePercent",
+      limit: `${MAX_FEE_RATE_BPS / 100}%`,
+      key: "percentOutOfRange",
+    },
+    {
+      field: "feeFixed",
+      limit: `NZ$${MAX_FEE_RATE_FIXED_CENTS / 100}`,
+      key: "fixedOutOfRange",
+    },
+  ] as const;
+
+  it.each(
+    (["en", "zh-CN"] as const).flatMap((lang) =>
+      FEE_CASES.map((entry) => ({ lang, ...entry })),
+    ),
+  )(
+    "$lang：$field 超出上限（outOfRange）——报错写明上限 $limit",
+    ({ lang, field, limit, key }) => {
+      const text = categoryParamErrorText(lang, field, "outOfRange");
+
+      expect(text).toBe(t(lang, `operator.feeRates.error.${key}`));
+      expect(text).toContain(limit);
+    },
+  );
+
+  // 其余不变：费率字段格式错误、别的字段超上限，都还是通用文案；没有错误码
+  // 时不给文案（字段不标 aria-invalid）。
+  it("格式错误（invalid）与其他字段超出上限仍是通用文案，没有错误码时为 undefined", () => {
+    for (const lang of ["en", "zh-CN"] as const) {
+      for (const { field } of FEE_CASES) {
+        expect(categoryParamErrorText(lang, field, "invalid"), field).toBe(
+          t(lang, "operator.categoryEdit.error.invalid"),
+        );
+        expect(categoryParamErrorText(lang, field, undefined), field).toBeUndefined();
+      }
+      expect(categoryParamErrorText(lang, "callOutFee", "outOfRange")).toBe(
+        t(lang, "operator.categoryEdit.error.outOfRange"),
+      );
+      expect(categoryParamErrorText(lang, "minPhotos", "invalid")).toBe(
+        t(lang, "operator.categoryEdit.error.invalid"),
+      );
+    }
   });
 });

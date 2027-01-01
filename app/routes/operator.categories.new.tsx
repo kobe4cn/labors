@@ -34,6 +34,7 @@ import {
   type CategoryErrorCode,
   type CategoryField,
 } from "../operator/category-form";
+import { feeRateOutOfRangeText } from "../operator/category-fee-error";
 import {
   EMPTY_NEW_CATEGORY_VALUES,
   parseNewCategoryForm,
@@ -168,6 +169,40 @@ export function meta({ loaderData }: Route.MetaArgs) {
   ];
 }
 
+/**
+ * 参数字段（复用编辑页那套错误码）的报错文案：费率字段超出上限时写明上限
+ * （#3809，与编辑页共用一份映射），其余按错误码取编辑页的通用文案；错误码
+ * 不在已知几种里时（actionData 运行时可能是脏值）退回 invalid 的文案。
+ * 导出给测试直接调：费率输入框只在财务点「自定义」单选后出现，是组件状态，
+ * SSR 渲染测试到不了那两个输入框。
+ */
+export function categoryParamErrorText(
+  lang: Lang,
+  field: CategoryField,
+  code: NewCategoryErrorCode | undefined,
+): string | undefined {
+  if (code === undefined) {
+    return undefined;
+  }
+  // 格式错误（invalid）与上限无关，不走这里，仍是下面的通用文案。
+  const feeOutOfRange =
+    code === "outOfRange"
+      ? feeRateOutOfRangeText(lang, field, code)
+      : undefined;
+  if (feeOutOfRange !== undefined) {
+    return feeOutOfRange;
+  }
+  if (
+    code === "outOfRange" ||
+    code === "priceGuideIncomplete" ||
+    code === "priceGuideOrder" ||
+    code === "invalid"
+  ) {
+    return t(lang, `operator.categoryEdit.error.${code}`);
+  }
+  return t(lang, "operator.categoryEdit.error.invalid");
+}
+
 export default function OperatorCategoryNewPage() {
   const { lang, isFinance, globalServiceFee } =
     useLoaderData<typeof loader>();
@@ -213,21 +248,8 @@ export default function OperatorCategoryNewPage() {
     }
     return t(lang, "operator.categoryNew.error.nameInvalid");
   };
-  const errorForParam = (field: CategoryField): string | undefined => {
-    const code = errors[field];
-    if (code === undefined) {
-      return undefined;
-    }
-    if (
-      code === "outOfRange" ||
-      code === "priceGuideIncomplete" ||
-      code === "priceGuideOrder" ||
-      code === "invalid"
-    ) {
-      return t(lang, `operator.categoryEdit.error.${code}`);
-    }
-    return t(lang, "operator.categoryEdit.error.invalid");
-  };
+  const errorForParam = (field: CategoryField): string | undefined =>
+    categoryParamErrorText(lang, field, errors[field]);
 
   return (
     <div className="flex flex-col gap-6">

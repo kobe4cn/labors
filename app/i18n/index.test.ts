@@ -92,6 +92,39 @@ describe("i18n 字典", () => {
     );
   });
 
+  // #3809（I18N-006/008）：发单页设备校验提示的 zh-CN 用词与复选框标签一致——
+  // 说「设备」，设备名逐个对照 common.equipment.*（含 GLOSSARY 的「Trailer」），
+  // 不再叫「装备」「拖车」。en 不改。
+  it("requester.postJob.error.equipmentInvalid 的 zh-CN 说「设备」并列出 common.equipment.* 的每个设备名，en 不改（#3809）", () => {
+    const KEY = "requester.postJob.error.equipmentInvalid";
+    // 先断言键在两种语言的字典里都在：缺键时 t 会回退，下面的断言才会空过。
+    expect(Object.hasOwn(dictionaries["zh-CN"], KEY)).toBe(true);
+    expect(Object.hasOwn(dictionaries.en, KEY)).toBe(true);
+    expect(t("en", KEY)).toBe(
+      "Choose equipment from the list (car, ute, van or trailer).",
+    );
+
+    const zh = t("zh-CN", KEY);
+    expect(zh).toBe("请从列表里选择所需设备（轿车、Ute、厢式货车或 Trailer）。");
+    expect(zh).toContain("设备");
+    expect(zh).not.toContain("装备");
+    expect(zh).not.toContain("拖车");
+
+    // 复选框标签用的设备名（common.equipment.label 是组标题，不算）：提示里
+    // 逐个出现，以后加新设备、提示没跟着列出来时这里变红。
+    const equipmentNames = Object.entries(dictionaries["zh-CN"]).flatMap(
+      ([key, name]) =>
+        key.startsWith("common.equipment.") && key !== "common.equipment.label"
+          ? [name]
+          : [],
+    );
+    expect(equipmentNames.length).toBeGreaterThanOrEqual(1);
+    expect(equipmentNames).toContain("Trailer");
+    for (const name of equipmentNames) {
+      expect(zh, name).toContain(name);
+    }
+  });
+
   it("费率页 0 费率的叫法与「不收」勾选框文案按列分开（#3723）", () => {
     // 服务费用短叫法（同 operator.categoryEdit.feeMode.off，#3426/#3480），
     // 支付手续费保持长叫法；勾选框文案里保留费用名，两个勾选框的可访问
