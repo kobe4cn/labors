@@ -3292,6 +3292,98 @@ test.describe.serial("主链路", () => {
     }
   });
 
+  // #3755（#3686 拆 3，JOB-005）：填表期间 Organization 授权被撤（这里
+  // 直接删 requester-1 在新造 Organization 里的成员关系，同 #2007），提交
+  // 确认步骤就返回 403、orgError=forbidden：停在主表单、回填原值，出现
+  //「没有以这个企业名义发布的权限」与 #2007 的「名义已不可用」两条提示，
+  // 不进确认步骤、不退回个人名义、不建 Job。之后改选「以个人名义」再提交，
+  // 确认步骤照常进入、不带 onBehalfOf。
+  test("发布页：填表期间 Organization 授权被撤，提交确认步骤即 403 且不退回个人（#3755）", async () => {
+    const page = requesterPage!;
+    const title = "Org auth revoked before review e2e";
+    const org = await seedE2eOrganization("E2E Pre-review Revoked Ltd");
+    await page.goto("/requester/jobs/new", { waitUntil: "networkidle" });
+    await switchLang(page, "zh-CN", "/requester/jobs/new");
+    try {
+      await page.goto("/requester/jobs/new", { waitUntil: "networkidle" });
+
+      const publishAs = page.getByRole("combobox", { name: "发布名义" });
+      await expect(publishAs).toHaveCount(1);
+      await page.getByLabel("工单标题").fill(title);
+      await page.getByLabel("工单描述").fill("Tidy up the office garden.");
+      await page.locator('select[name="categoryId"]').selectOption("plumbing");
+      await expect(page.locator('select[name="categoryId"]')).toHaveValue(
+        "plumbing",
+      );
+      await page.getByLabel("街道地址").fill("1 Main St");
+      await page.getByLabel("城区", { exact: true }).fill("Ōtāhuhu");
+      await page.getByLabel("城市", { exact: true }).fill("Auckland");
+      await page.getByLabel("邮编").fill("1062");
+      await page.getByLabel("工单价格").fill("150");
+      await publishAs.selectOption({ label: "E2E Pre-review Revoked Ltd" });
+      await expect(publishAs).toHaveValue(org.id);
+
+      // 填完表、提交确认步骤之前撤授权。
+      await pool.query(
+        "delete from organization_members where org_id = $1 and user_id = 'requester-1'",
+        [org.id],
+      );
+
+      const reviewed = page.waitForResponse(
+        (response) =>
+          response.request().method() === "POST" &&
+          new URL(response.url()).pathname.startsWith("/requester/jobs/new"),
+      );
+      // 新 Organization 没绑付款方式，提交按钮被禁用（#3309），按同一张
+      // 表单 requestSubmit（与点按钮的请求体一致）。
+      await page
+        .locator('form:has(input[name="price"])')
+        .evaluate((form) => (form as HTMLFormElement).requestSubmit());
+      const response = await reviewed;
+      expect(response.status()).toBe(403);
+      expect(await response.text()).toContain('"orgError","forbidden"');
+
+      const forbiddenAlert = page
+        .getByRole("alert")
+        .filter({ hasText: "你没有以这个企业名义发布的权限" });
+      await expect(forbiddenAlert).toHaveCount(1);
+      await expect(page.getByText("你已不能以这个企业的名义发布")).toHaveCount(1);
+      // 仍在主表单：原值回填，没有确认步骤。
+      await expect(page.getByLabel("工单价格")).toHaveValue("150");
+      await expect(page.getByLabel("工单标题")).toHaveValue(title);
+      await expect(page.getByText("确认发布", { exact: true })).toHaveCount(0);
+      // 不退回个人名义：下拉仍是那个 Organization 的 id（不可用选项）。
+      await expect(publishAs).toHaveValue(org.id);
+      expect(
+        (await pool.query("select 1 from jobs where title = $1", [title]))
+          .rowCount,
+      ).toBe(0);
+
+      // 改选「以个人名义」：确认步骤照常进入，不带 onBehalfOf。
+      await publishAs.selectOption("");
+      await expect(publishAs).toHaveValue("");
+      const personal = page.waitForResponse(
+        (response) =>
+          response.request().method() === "POST" &&
+          new URL(response.url()).pathname.startsWith("/requester/jobs/new"),
+      );
+      await page
+        .locator('form:has(input[name="price"])')
+        .evaluate((form) => (form as HTMLFormElement).requestSubmit());
+      expect((await personal).status()).toBe(200);
+      await expect(page.getByText("确认发布", { exact: true })).toBeVisible();
+      await expect(
+        page.locator('input[type="hidden"][name="onBehalfOf"]'),
+      ).toHaveCount(0);
+    } finally {
+      await pool.query(
+        "delete from organization_members where org_id = $1 and user_id = 'requester-1'",
+        [org.id],
+      );
+      await switchLang(page, "en", "/requester/jobs/new");
+    }
+  });
+
   // #3722（#3658 拆 1，PAY-027）：以 Organization 名义发单的已授权 Member，
   // 确认步骤按「价格 + Service Fee + 支付手续费」合计判断本人的单张上限。
   // 上限取 NZ$450 那张单的合计（按当时生效费率现算，不写死金额，main-flow

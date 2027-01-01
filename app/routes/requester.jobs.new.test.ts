@@ -1359,7 +1359,7 @@ describe("/requester/jobs/new action：确认步骤两步走（#395）", () => {
     expect(await state.repo!.listJobs()).toEqual([]);
   });
 
-  it("intent=review：选了本人可发布的 Organization 时按 Organization 的 Favorite 估算；别人的 Organization 不按它算（#1434，#1128 后续）", async () => {
+  it("intent=review：选了本人可发布的 Organization 时按 Organization 的 Favorite 估算；别人的 Organization 403（#1434，#1128 后续，#3755 前移授权校验）", async () => {
     const { route, cookie } = await loginRequester();
     // 同一个 Favorite Worker（plumbing、常驻 Mount Eden，能看到这张单，
     // 持有效 plumber——Favorite 候选要求 Credential，#2167）只被
@@ -1440,11 +1440,24 @@ describe("/requester/jobs/new action：确认步骤两步走（#395）", () => {
       favorite: true,
       priority: false,
     });
-    // 别人的 Organization：不按它算（不探它的候选数据），退回本人。
-    expect(await candidatesFor(others.id)).toEqual({
-      favorite: false,
-      priority: false,
-    });
+    // 别人的 Organization：进确认步骤就 403（#3755 前移授权校验），
+    // 不退回本人名义，也不探它的候选数据。
+    const othersResult = (await route.action(
+      actionArgs(
+        reviewForm("review", {
+          onBehalfOf: others.id,
+          submissionToken: randomUUID(),
+        }),
+        { Cookie: cookie },
+      ),
+    )) as unknown as {
+      data: { orgError: string };
+      init: ResponseInit;
+    };
+    expect(othersResult.init.status).toBe(403);
+    expect(othersResult.data.orgError).toBe("forbidden");
+    expect(othersResult.data).not.toHaveProperty("review");
+    expect(othersResult.data).not.toHaveProperty("publicPhaseCandidates");
     expect(await state.repo!.listJobs()).toEqual([]);
   });
 
@@ -5056,6 +5069,143 @@ describe("/requester/jobs/new 发布名义（#1434）", () => {
       expect(result.init.status).toBe(200);
       expect(result.data.overLimit).toBe(false);
     });
+  });
+
+  // 确认步骤的 Organization 授权校验（#3755，JOB-005，ADR 0007 / 0010）：
+  // 填表期间授权被撤（移出 Organization 或上限键没了）时，进确认步骤就
+  // 返回 Post 路径同一个 403（orgError=forbidden），不退回个人名义、不建
+  // Job；仍有授权时照常进入，个人名义不受影响。Post 时命令层照旧复核。
+  describe("action：intent=review 的 Organization 授权校验（#3755）", () => {
+    /** 建好 Organization（requester-1 是 admin）与 Member requester-2，
+     * 绑付款方式并给 requester-2 授权（上限键在），返回登录态。 */
+    async function orgWithAuthorizedMember() {
+      const { route, commitLogin } = await loadRoutes();
+      await state.repo!.createUser({
+        id: "requester-1",
+        phone: "+64210000001",
+        role: "requester",
+      });
+      await state.repo!.createUser({
+        id: "requester-2",
+        phone: "+64210000006",
+        role: "requester",
+      });
+      const org = await createOrg("Kiwi Plumbing Ltd", "requester-1");
+      await state.repo!.addOrganizationMember({
+        orgId: org.id,
+        userId: "requester-2",
+        role: "member",
+      });
+      expect(
+        await state.repo!.setOrganizationMemberPaymentLimit(
+          org.id,
+          "requester-2",
+          500_000,
+        ),
+      ).toBe(true);
+      await bindPaymentMethod(org.id);
+      const cookie2 = await commitLogin(new Request("http://x/"), "requester-2");
+      return { route, org, cookie2 };
+    }
+
+    /** Organization 名义的确认步骤表单：必带提交令牌（缺令牌的 400
+     * 另有用例锁住）。 */
+    function reviewFormAsOrg(orgId: string): FormData {
+      const form = validForm();
+      form.set("intent", "review");
+      form.set("submissionToken", TOKEN);
+      form.set("onBehalfOf", orgId);
+      return form;
+    }
+
+    it.each([
+      {
+        label: "被移出 Organization",
+        revoke: async (orgId: string) => {
+          expect(
+            await state.repo!.removeOrganizationMember(orgId, "requester-2"),
+          ).toBe("removed");
+        },
+      },
+      {
+        label: "授权被撤（上限键没了）",
+        revoke: async (orgId: string) => {
+          expect(
+            await state.repo!.setOrganizationMemberPaymentLimit(
+              orgId,
+              "requester-2",
+              null,
+            ),
+          ).toBe(true);
+        },
+      },
+    ])(
+      "$label：review 提交返回 403、orgError=forbidden，不进确认步骤、不退回个人名义、不建 Job",
+      async ({ revoke }) => {
+        const { route, org, cookie2 } = await orgWithAuthorizedMember();
+        await revoke(org.id);
+
+        const result = (await route.action(
+          actionArgs(reviewFormAsOrg(org.id), { Cookie: cookie2 }),
+        )) as unknown as {
+          data: { orgError: string };
+          init: ResponseInit;
+        };
+
+        expect(result.init.status).toBe(403);
+        expect(result.data.orgError).toBe("forbidden");
+        // 主表单形状（orgError + 回填值），不是确认步骤的 { review }。
+        expect(result.data).not.toHaveProperty("review");
+        expect(await state.repo!.listJobs()).toEqual([]);
+        expect(state.gateway!.paymentIntents).toEqual([]);
+      },
+    );
+
+    it("仍有授权时 review 照常进入：返回 { review }（200），不建 Job", async () => {
+      const { route, org, cookie2 } = await orgWithAuthorizedMember();
+
+      const result = (await route.action(
+        actionArgs(reviewFormAsOrg(org.id), { Cookie: cookie2 }),
+      )) as unknown as {
+        data: { review: Record<string, string> };
+        init: ResponseInit;
+      };
+
+      expect(result.init.status).toBe(200);
+      expect(result.data.review.price).toBe("150");
+      expect(await state.repo!.listJobs()).toEqual([]);
+      expect(state.gateway!.paymentIntents).toEqual([]);
+    });
+
+    it.each([
+      { label: "不带 onBehalfOf", onBehalfOf: undefined },
+      { label: "空串 onBehalfOf（个人名义选项）", onBehalfOf: "" },
+    ])(
+      "$label：个人名义 review 不受影响，照常进入（200）",
+      async ({ onBehalfOf }) => {
+        const { route, cookie2 } = await orgWithAuthorizedMember();
+
+        const form = validForm();
+        form.set("intent", "review");
+        form.set("submissionToken", TOKEN);
+        if (onBehalfOf !== undefined) {
+          form.set("onBehalfOf", onBehalfOf);
+        }
+        const result = (await route.action(
+          actionArgs(form, { Cookie: cookie2 }),
+        )) as unknown as {
+          data: { review: Record<string, string> };
+          init: ResponseInit;
+        };
+
+        expect(result.init.status).toBe(200);
+        expect(result.data.review.price).toBe("150");
+        // 建了 Organization 也没按它算：确认步骤仍是个人名义。
+        expect(result.data.review.onBehalfOf).toBe("");
+        expect(await state.repo!.listJobs()).toEqual([]);
+        expect(state.gateway!.paymentIntents).toEqual([]);
+      },
+    );
   });
 
   // 拒绝与扣款失败的可读提示（#1435，#1128 验收 2 + 追加第 2 条）：三种
