@@ -584,6 +584,12 @@ const zhCN: Record<keyof typeof enRequester, string> = {
   "requester.jobDetail.variation.refundedByAbandonment":
     "已退款（工人开工前放弃）",
   "requester.jobDetail.variation.rejected": "已拒绝",
+  // 最后一条 Variation 已过期（未付款）卡片的状态名与说明（#3761；状态
+  // 名口径见 ADR 0018、#3760）：译名与运营端 disputeEvidence、通知里的
+  // 口径一致，不跨命名空间复用。
+  "requester.jobDetail.variation.expiredUnpaid": "已过期（未付款）",
+  "requester.jobDetail.variation.expiredUnpaidBody":
+    "因未在期限内付款，该 Variation 已过期",
   // 批准 / 拒绝撞上状态变化（409）的冲突文案（含满 2 小时视为已拒绝）。
   "requester.jobDetail.variation.conflict":
     "这条 Variation 已无法在这里回应，刷新后查看最新状态。",
@@ -748,10 +754,11 @@ const zhCN: Record<keyof typeof enRequester, string> = {
   "requester.pay.topUp.stale.title": "这笔补付已不能付款",
   "requester.pay.topUp.stale.body": "请放弃这笔补付后重新加价。",
   // #2280：Variation 的补付作废时不能提示重新加价（放弃补付救不回已批准
-  // 的 Variation），改为提示 2 小时未付按拒绝处理。
+  // 的 Variation）。#3760 起批准后未付款的 Variation 会过期（ADR 0018），
+  // 不再写「2 小时未付按拒绝处理」，按「已过期（未付款）」口径提示。
   "requester.pay.topUp.stale.variation.title": "这笔补付已失效",
   "requester.pay.topUp.stale.variation.body":
-    "这笔补付已无法付款。Variation 到 2 小时仍未付款的，会按拒绝处理。",
+    "这笔补付已无法付款。该 Variation 已过期（未付款）。",
   // #3725（PAY-043）：失效说明复用上面的 stale 键，这里只加回 Job 详情页
   // 的链接文字（译名按术语表：Job 写「工单」）。
   "requester.pay.topUp.expired.backToJob": "回到工单详情",

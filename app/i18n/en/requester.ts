@@ -648,6 +648,12 @@ export default {
   "requester.jobDetail.variation.refundedByAbandonment":
     "Refunded (worker abandoned before start)",
   "requester.jobDetail.variation.rejected": "Rejected",
+  // 最后一条 Variation 已过期（未付款）卡片的状态名与说明（#3761；状态
+  // 名口径见 ADR 0018、#3760）：译名与运营端 disputeEvidence、通知里的
+  // 口径一致，不跨命名空间复用。
+  "requester.jobDetail.variation.expiredUnpaid": "Expired (unpaid)",
+  "requester.jobDetail.variation.expiredUnpaidBody":
+    "This Variation expired because it wasn't paid for in time.",
   // 批准 / 拒绝撞上状态变化（409）的冲突文案（含满 2 小时视为已拒绝）。
   "requester.jobDetail.variation.conflict":
     "This variation can no longer be responded to here. Refresh to see the latest status.",
@@ -841,10 +847,11 @@ export default {
   "requester.pay.topUp.stale.body":
     "Cancel this top-up, then change the price again.",
   // #2280：Variation 的补付作废时不能提示重新加价（放弃补付救不回已批准
-  // 的 Variation），改为提示 2 小时未付按拒绝处理。
+  // 的 Variation）。#3760 起批准后未付款的 Variation 会过期（ADR 0018），
+  // 不再写「2 小时未付按拒绝处理」，按「已过期（未付款）」口径提示。
   "requester.pay.topUp.stale.variation.title": "This top-up is no longer valid",
   "requester.pay.topUp.stale.variation.body":
-    "This top-up can no longer be paid. A Variation that isn't paid for within 2 hours is treated as rejected.",
+    "This top-up can no longer be paid. The Variation has expired (unpaid).",
   // #3725（PAY-043）：Requester 停在补付付款页期间 PI 被取消、再点付款时，
   // 失效说明复用上面的 stale 键（按 topUpKind 区分），这里只加回 Job 详情
   // 页的链接文字（在那里可以重新发起补付）。

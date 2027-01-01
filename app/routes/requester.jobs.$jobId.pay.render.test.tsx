@@ -333,8 +333,9 @@ const STALE_OVERRIDES = {
   returnUrl: undefined,
 };
 
-// #2280：Variation 的补付作废时提示改为「已失效，2 小时未付按拒绝处理」
-//（放弃补付救不回已批准的 Variation），不再提示重新加价。
+// #2280：Variation 的补付作废时提示改为「已失效，Variation 已过期（未付款）」
+//（放弃补付救不回已批准的 Variation；#3760 起过期不再写「2 小时未付按拒绝
+// 处理」），不再提示重新加价。
 const VARIATION_STALE_OVERRIDES = {
   ...STALE_OVERRIDES,
   topUpKind: "variation" as TopUp["kind"],
@@ -373,7 +374,7 @@ describe("/requester/jobs/:jobId/pay 渲染：补付已不能付（#2125）", ()
     expect(html).not.toContain("立即支付");
   });
 
-  it("英文（Variation）：提示说这笔补付已失效、2 小时未付按拒绝处理，不说重新加价", () => {
+  it("英文（Variation）：提示说这笔补付已失效、Variation 已过期（未付款），不说重新加价", () => {
     const html = renderTopUpPage("en", VARIATION_STALE_OVERRIDES);
 
     const shown = alerts(html);
@@ -382,7 +383,7 @@ describe("/requester/jobs/:jobId/pay 渲染：补付已不能付（#2125）", ()
     // renderToStaticMarkup 把文案里的 ' 转义成 &#x27;，比对前同样转义
     //（写法同 operator.disputes 详情页渲染测试）。
     expect(shown[0]).toContain(
-      "This top-up can no longer be paid. A Variation that isn't paid for within 2 hours is treated as rejected.".replace(
+      "This top-up can no longer be paid. The Variation has expired (unpaid).".replace(
         /'/g,
         "&#x27;",
       ),
@@ -393,14 +394,14 @@ describe("/requester/jobs/:jobId/pay 渲染：补付已不能付（#2125）", ()
     );
   });
 
-  it("中文（Variation）：提示是「这笔补付已失效」，说明 2 小时未付按拒绝处理", () => {
+  it("中文（Variation）：提示是「这笔补付已失效」，说明该 Variation 已过期（未付款）", () => {
     const html = renderTopUpPage("zh-CN", VARIATION_STALE_OVERRIDES);
 
     const shown = alerts(html);
     expect(shown).toHaveLength(1);
     expect(shown[0]).toContain("这笔补付已失效");
     expect(shown[0]).toContain(
-      "这笔补付已无法付款。Variation 到 2 小时仍未付款的，会按拒绝处理。",
+      "这笔补付已无法付款。该 Variation 已过期（未付款）。",
     );
     // 锚：上面的提示存在且唯一。旧的「放弃后重新加价」提示不再出现。
     expect(html).not.toContain("请放弃这笔补付后重新加价。");
