@@ -466,6 +466,41 @@ describe("parseGrabArgs", () => {
     ).toThrow("参数 --workers 缺少值");
   });
 
+  it("-w 和 --workers 同时给时报错，两种顺序的文案相同（以前是静默覆盖，#3900）", () => {
+    const message =
+      "参数 -w 和 --workers 不能同时给：-w 是 --workers 的短写，后面一次会静默覆盖前面，只保留一个";
+    expect(() => parseGrabArgs(["-w", "10", "--workers", "20"], undefined)).toThrow(
+      new Error(message),
+    );
+    expect(() => parseGrabArgs(["--workers", "20", "-w", "10"], undefined)).toThrow(
+      new Error(message),
+    );
+    // 和别的参数混在一起也认得出（不能靠「相邻」才发现）。
+    expect(() =>
+      parseGrabArgs(
+        ["--servers", "1", "-w", "10", "--rounds", "2", "--workers", "20"],
+        undefined,
+      ),
+    ).toThrow(new Error(message));
+  });
+
+  it("同一个参数给多次时报错（以前是静默覆盖，#3900）", () => {
+    const message = (flag: string): Error =>
+      new Error(`参数 ${flag} 给了多次：后面一次会静默覆盖前面，只保留一个`);
+    expect(() =>
+      parseGrabArgs(["--workers", "1", "--workers", "2"], undefined),
+    ).toThrow(message("--workers"));
+    expect(() => parseGrabArgs(["-w", "1", "-w", "2"], undefined)).toThrow(
+      message("-w"),
+    );
+    expect(() =>
+      parseGrabArgs(["--servers", "1", "--servers", "2"], undefined),
+    ).toThrow(message("--servers"));
+    expect(() =>
+      parseGrabArgs(["--keep-alive", "on", "--keep-alive", "off"], undefined),
+    ).toThrow(message("--keep-alive"));
+  });
+
   it("数量类参数必须是正整数", () => {
     for (const bad of ["0", "-1", "1.5", "abc", "", " 5", "5 ", "1e2", "0x10"]) {
       expect(
@@ -656,4 +691,244 @@ describe("docs/runbook.md 的「抢单高并发参数（#3684）」（#3752 验�
       GRAB_RUNBOOK_ITEMS.map((entry) => entry.item),
     );
   });
+});
+
+// ---- docs/runbook.md 的「清库护栏」（#3900 验收标准 3）----------------------
+//
+// 「压测命令」原来写「没有时清空当前库的全部业务表」，没提实际护栏。现在
+// 「抢单高并发参数」一节末尾有一段「清库护栏」，这里守两件事：点名的说法
+// 都在这段里；其中从代码里数出来的清单（保留的参考数据表、本机地址、库名
+// 片段）和代码逐项对得上——代码改了而 runbook 没跟着改就变红。
+
+const GUARD_RUNBOOK_MARKER = "**清库护栏**";
+
+/** 「清库护栏」起到这一节结束的文字（去空白）：它排在这一节的最后。 */
+function guardRunbookText(): string {
+  const section = runbookSection(GRAB_RUNBOOK_HEADING);
+  const start = section.indexOf(GUARD_RUNBOOK_MARKER);
+  expect(
+    start,
+    `runbook 的「${GRAB_RUNBOOK_HEADING}」一节里要有「${GUARD_RUNBOOK_MARKER}」一段`,
+  ).toBeGreaterThan(-1);
+  return squash(section.slice(start));
+}
+
+// 点名要写到的说法（对应 #3900 的实施指引 ①–④ 和主机护栏）。
+const GUARD_RUNBOOK_ITEMS = [
+  {
+    item: "两个脚本都有这道护栏",
+    text: "`bench-grab.ts`和`bench-worker-jobs.ts`",
+  },
+  { item: "主机护栏在连库之前", text: "主机**（连库之前" },
+  {
+    item: "主机护栏的判定位置",
+    text: "判定在`scripts/bench-db-guard.ts`",
+  },
+  {
+    item: "本机地址",
+    text: "`localhost`、`127.0.0.1`、`::1`或unixsocket",
+  },
+  {
+    item: "沙箱的判定条件",
+    text: "设了`SANDCASTLE_PROFILE`或`SANDCASTLE_RUN_ID`",
+  },
+  {
+    item: "沙箱里放行服务主机名",
+    text: "只含字母、数字、连字符",
+  },
+  { item: "被拒不连库", text: "其余一律拒绝，不建连接" },
+  { item: "原因里不带账号密码", text: "不带账号密码" },
+  {
+    item: "其余压测脚本还没有这道检查",
+    text: "`bench-requester-lists.ts`、`bench-scheduler-bonus.ts`还没有这道检查（#3913）",
+  },
+  { item: "有 CREATEDB 时当前库不动", text: "当前库的数据不动" },
+  { item: "只有 42501 才考虑复用", text: "`CREATEDATABASE`报42501" },
+  { item: "别的错直接失败", text: "报别的错直接失败" },
+  { item: "复用要点名：E2E_REUSE_DB 非空", text: "`E2E_REUSE_DB`非空" },
+  { item: "或沙箱里的 sp_ 库名", text: "库名形如`sp_<hex>_…`" },
+  { item: "都没点名就抛出原错误", text: "把建库的错误原样抛出" },
+  { item: "库名非空", text: "库名非空" },
+  { item: "库名等于 E2E_REUSE_DB 的值", text: "等于`E2E_REUSE_DB`的值" },
+  { item: "库名片段（不分大小写）", text: "（不分大小写）" },
+  { item: "库名护栏不过就退出 1", text: "打印原因、退出码1" },
+  { item: "清空不可逆", text: "不可逆" },
+  { item: "保留参考数据表", text: "只保留迁移写入的参考数据表" },
+] as const;
+
+function missingGuardRunbookItems(text: string): string[] {
+  return GUARD_RUNBOOK_ITEMS.filter((entry) => !text.includes(squash(entry.text)))
+    .map((entry) => entry.item);
+}
+
+/**
+ * 读一份源码，取出 declaration 里括号括着的那一截。取不到就报错：写法变
+ * 了要同步改这个测试，再核对 runbook 的「清库护栏」。
+ */
+function declaredIn(
+  file: string,
+  declaration: RegExp,
+  what: string,
+): string {
+  const source = readFileSync(new URL(`../${file}`, import.meta.url), "utf8");
+  const body = declaration.exec(source)?.[1];
+  expect(
+    body,
+    `${file} 里没找到${what}（写法变了要同步改这里和 runbook 的「清库护栏」）`,
+  ).toBeTypeOf("string");
+  return body ?? "";
+}
+
+/** truncateAllTables 不清的参考数据表（scripts/reuse-db.ts）。 */
+function preservedTables(): string[] {
+  const body = declaredIn(
+    "scripts/reuse-db.ts",
+    /const PRESERVED_TABLES = new Set\(\[([\s\S]*?)\]\)/,
+    "PRESERVED_TABLES",
+  );
+  return [...body.matchAll(/"([^"]+)"/g)].map((match) => match[1] ?? "");
+}
+
+/** 主机护栏放行的本机地址（scripts/bench-db-guard.ts）。 */
+function localHosts(): string[] {
+  const body = declaredIn(
+    "scripts/bench-db-guard.ts",
+    /const LOCAL_HOSTS = new Set\(\[([\s\S]*?)\]\)/,
+    "LOCAL_HOSTS",
+  );
+  return [...body.matchAll(/"([^"]+)"/g)].map((match) => match[1] ?? "");
+}
+
+/** 库名护栏认的片段（scripts/e2e-guard.ts 的 /(test|e2e|sandbox)/i）。 */
+function reusableNameParts(): string[] {
+  const body = declaredIn(
+    "scripts/e2e-guard.ts",
+    /const REUSABLE_DB_NAME = \/\(([^)]*)\)\/i/,
+    "REUSABLE_DB_NAME",
+  );
+  return body.split("|");
+}
+
+/**
+ * 取出 runbook「清库护栏」里一份反引号清单：region 的具名分组 list 圈住
+ * 的那一段只许是「`a`、`b`」这样的清单，混进别的文字就报错。
+ */
+function runbookRegion(
+  text: string,
+  region: RegExp,
+  what: string,
+): RegExpExecArray | null {
+  const match = region.exec(text);
+  expect(
+    match,
+    `runbook 的「清库护栏」里没找到${what}（写法变了要同步改这个测试）`,
+  ).not.toBeNull();
+  const list = match?.groups?.list ?? "";
+  expect(
+    [...list.matchAll(/`[^`]+`|、/g)].map((found) => found[0]).join(""),
+    `${what}里混进了反引号清单之外的文字`,
+  ).toBe(list);
+  return match;
+}
+
+const backtickItems = (match: RegExpExecArray | null): string[] =>
+  [
+    ...(match?.groups?.list ?? "").matchAll(/`([^`]+)`/g),
+  ].map((found) => found[1] ?? "");
+
+const sorted = (items: readonly string[]): string[] => [...items].sort();
+
+// 两个脚本建库段里依次出现的四句：建库 → 只有 42501 才问库名护栏 → 过了
+// 才把连接串换成当前库（复用）。runbook「清库护栏」说的就是这个顺序。
+const REUSE_PIPELINE = [
+  "await admin.query(`CREATE DATABASE ${dbName}`);",
+  'isPgErrorCode(error, "42501")',
+  "reuseDbAllowed(currentDb, reuseValue)",
+  "databaseUrl = adminUrl;",
+] as const;
+
+describe("docs/runbook.md 的「清库护栏」（#3900 验收标准 3）", () => {
+  it("点名的说法都在这一段里", () => {
+    expect(missingGuardRunbookItems(guardRunbookText())).toEqual([]);
+  });
+
+  it.each(GUARD_RUNBOOK_ITEMS)(
+    "坏样例：这一段里删掉「$item」就报缺",
+    (entry) => {
+      const whole = guardRunbookText();
+      const broken = whole.replaceAll(squash(entry.text), "");
+      expect(broken.length, "坏样例没有删掉任何文字").toBeLessThan(
+        whole.length,
+      );
+      expect(missingGuardRunbookItems(broken)).toContain(entry.item);
+    },
+  );
+
+  it("坏样例：这一段整个不在时报全部缺失", () => {
+    expect(missingGuardRunbookItems("")).toEqual(
+      GUARD_RUNBOOK_ITEMS.map((entry) => entry.item),
+    );
+  });
+
+  it("旧说法「没有时清空当前库的全部业务表」不再出现", () => {
+    expect(squash(runbookSection(GRAB_RUNBOOK_HEADING))).not.toContain(
+      "没有时清空当前库的全部业务表",
+    );
+  });
+
+  // 下面三条都是两个方向比：代码里多一项、少一项，runbook 没跟着改就变红。
+  it("保留的参考数据表和 scripts/reuse-db.ts 逐张对得上，张数也一致", () => {
+    const tables = preservedTables();
+    expect(tables.length, "没从 PRESERVED_TABLES 里数出表名").toBeGreaterThan(0);
+    const written = runbookRegion(
+      guardRunbookText(),
+      /参考数据表（(?<count>\d+)张）：(?<list>(?:`[^`]+`、?)+)（/,
+      "保留的参考数据表清单",
+    );
+    expect(written?.groups?.count, "runbook 写的张数").toBe(
+      String(tables.length),
+    );
+    expect(sorted(backtickItems(written))).toEqual(sorted(tables));
+  });
+
+  it("本机地址和 scripts/bench-db-guard.ts 逐个对得上", () => {
+    const hosts = localHosts();
+    expect(hosts.length, "没从 LOCAL_HOSTS 里数出地址").toBeGreaterThan(0);
+    const written = runbookRegion(
+      guardRunbookText(),
+      /主机是本机的(?<list>(?:`[^`]+`、?)+)或unixsocket/,
+      "本机地址清单",
+    );
+    expect(sorted(backtickItems(written))).toEqual(sorted(hosts));
+  });
+
+  it("库名护栏认的片段和 scripts/e2e-guard.ts 逐个对得上", () => {
+    const parts = reusableNameParts();
+    expect(parts.length, "没从 REUSABLE_DB_NAME 里数出片段").toBeGreaterThan(0);
+    const written = runbookRegion(
+      guardRunbookText(),
+      /的值，或者含(?<list>(?:`[^`]+`、?)+)之一/,
+      "库名片段清单",
+    );
+    expect(sorted(backtickItems(written))).toEqual(sorted(parts));
+  });
+
+  it.each(["scripts/bench-grab.ts", "scripts/bench-worker-jobs.ts"])(
+    "%s 的建库段和说法一致：先建库，只有 42501 才问库名护栏，过了才复用当前库",
+    (file) => {
+      const source = readFileSync(
+        new URL(`../${file}`, import.meta.url),
+        "utf8",
+      );
+      let previous = -1;
+      for (const step of REUSE_PIPELINE) {
+        const at = source.indexOf(step);
+        expect(
+          at,
+          `${file} 里没找到「${step}」：建库段变了要核对 runbook 的「清库护栏」`,
+        ).toBeGreaterThan(previous);
+        previous = at;
+      }
+    },
+  );
 });

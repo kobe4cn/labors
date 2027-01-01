@@ -29,6 +29,8 @@
 // 数据库照 bench-worker-jobs：用 DATABASE_URL（或 E2E_DATABASE_URL）的管理
 // 连接 CREATE DATABASE 一个临时库，结束 DROP（WITH (FORCE)）；角色没有
 // CREATEDB 时退回复用当前库并清空全部业务表（护栏 scripts/e2e-guard.ts）。
+// 连库之前先过主机护栏（scripts/bench-db-guard.ts，#3900）：连接串的主机不是
+// 本机或沙箱里的数据库服务时，打印原因、退出码 1，不建连接。
 // 服务端子进程的环境变量同那个脚本的 main：假凭据过启动校验，S3 与地址
 // 补全 / 翻译指向本进程的桩，不连外网、不读宿主机 .env。
 //
@@ -59,6 +61,7 @@ import { PostgresRepository } from "../app/db/postgres-repository";
 import { closeServerRepository } from "../app/db/repository.server";
 import { ensureSeedVerified, pgSeedIdentity } from "../app/db/seed-identity";
 import { PRODUCTION_BANK_ACCOUNT_KEYS } from "../app/test/bank-account-keys";
+import { benchDbHostDenied } from "./bench-db-guard";
 import {
   ProdServer,
   REQUEST_TIMEOUT_MS,
@@ -393,6 +396,17 @@ const KNOWN_FLAGS = new Set([
   "--rounds",
 ]);
 
+// 同一个参数的两种写法（键 → 另一种写法）。参数按「原样」记进 options，
+// 所以「同一个写法给两次」和「两种写法各给一次」在这里分开查。
+const FLAG_ALIASES = new Map([
+  ["-w", "--workers"],
+  ["--workers", "-w"],
+]);
+
+/** 两种写法各给一次时的报错文案：和写的先后无关，固定这一句。 */
+const WORKERS_CONFLICT_MESSAGE =
+  "参数 -w 和 --workers 不能同时给：-w 是 --workers 的短写，后面一次会静默覆盖前面，只保留一个";
+
 // 只认十进制正整数字面量：无符号、无空白、无小数点、无前导零、无科学计数。
 const POSITIVE_INT_PATTERN = /^[1-9]\d*$/;
 
@@ -415,6 +429,17 @@ export function parseGrabArgs(
     }
     if (value === undefined || value.startsWith("-")) {
       throw new Error(`参数 ${flag} 缺少值`);
+    }
+    // 重复给了不静默覆盖（#3900）：-w 10 --workers 20 以前按写的先后悄悄
+    // 取后一个，压测跑的并发数和操作者以为的不一样。
+    if (options.has(flag)) {
+      throw new Error(
+        `参数 ${flag} 给了多次：后面一次会静默覆盖前面，只保留一个`,
+      );
+    }
+    const alias = FLAG_ALIASES.get(flag);
+    if (alias !== undefined && options.has(alias)) {
+      throw new Error(WORKERS_CONFLICT_MESSAGE);
     }
     options.set(flag, value);
     index++;
@@ -685,6 +710,13 @@ async function main(): Promise<number> {
   const adminUrl = process.env.E2E_DATABASE_URL || process.env.DATABASE_URL;
   if (!adminUrl) {
     console.error("缺少数据库连接串：设置 E2E_DATABASE_URL 或 DATABASE_URL");
+    return 1;
+  }
+  // 主机护栏（#3900）：只连本机或沙箱里的库。必须在 new Client / connect
+  // 之前，被拒时不建连接。
+  const denied = benchDbHostDenied(adminUrl, process.env);
+  if (denied) {
+    console.error(denied);
     return 1;
   }
 

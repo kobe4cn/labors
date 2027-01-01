@@ -1,0 +1,90 @@
+// 压测脚本的数据库主机护栏（#3900，#3897 审核发现）：bench-grab 与
+// bench-worker-jobs 拿到管理连接串后会 CREATE DATABASE、跑 migration、插入
+// 上百个用户，结束时 DROP 临时库或清空当前库的业务表。连接串只从环境变量
+// （E2E_DATABASE_URL / DATABASE_URL）读，误把生产实例（如 RDS 主账号）的
+// 连接串放进去，这一套就会跑到生产实例上。所以连库之前先看主机：只放行
+// 本机（localhost、127.0.0.1、::1、unix socket）和流水线沙箱里的容器服务
+// 名，其余一律拒绝、不建连接。
+//
+// 纯函数、无副作用：两个脚本在 new Client 之前调用，由
+// scripts/bench-db-guard.test.ts 直接测（脚本自己的 main() 测试里调不了）。
+
+import { inSandbox } from "./e2e-guard";
+
+interface BenchDbEnv {
+  PGHOST?: string;
+  SANDCASTLE_PROFILE?: string;
+  SANDCASTLE_RUN_ID?: string;
+}
+
+/** 议题点名的本机地址；127.0.0.0/8 的其余地址不放行（#3900 代拍板）。 */
+const LOCAL_HOSTS = new Set(["localhost", "127.0.0.1", "::1"]);
+
+/**
+ * 容器服务名（如 postgres）：单个 DNS 标签。RDS 等托管数据库是多段域名或
+ * IP，带点号、冒号的不算；百分号编码的主机 pg 会先解码再连，这里不猜，
+ * 同样不算。
+ */
+const SERVICE_HOSTNAME = /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/;
+
+const CONSEQUENCE =
+  "压测会在连到的实例上建临时库或清空当前库、跑 migration、插入上百个用户，只允许连本机（localhost、127.0.0.1、::1、unix socket）或沙箱里的数据库服务主机。";
+
+/**
+ * pg 实际会连的主机。取法照 pg-connection-string 的 parse（它只是 pg 的
+ * 间接依赖，这里不能 import）：socket: 形式取路径；否则查询参数 host 优先
+ * （给多次时后者覆盖前者），没有才取 URL 主机；都为空时 pg 读 PGHOST，
+ * 再没有就是默认的 unix socket。
+ */
+function pgHost(parsed: URL, env: BenchDbEnv): string {
+  if (parsed.protocol === "socket:") {
+    return decodeURI(parsed.pathname);
+  }
+  const queryHosts = parsed.searchParams.getAll("host");
+  const queryHost = queryHosts[queryHosts.length - 1];
+  if (queryHost) {
+    return queryHost;
+  }
+  // URL 的 IPv6 主机带方括号（[::1]），pg 去掉方括号再连。
+  const hostname = parsed.hostname.replace(/^\[(.+)\]$/, "$1");
+  return hostname || env.PGHOST || "";
+}
+
+/**
+ * 压测脚本能不能连这个管理连接串：放行返回 undefined，拒绝返回打印用的
+ * 原因（只带主机名，不带连接串里的账号密码）。
+ *
+ * 解析不了的连接串（键值对形式、空串等）一律拒绝：看不出主机就不连。
+ */
+export function benchDbHostDenied(
+  url: string,
+  env: BenchDbEnv,
+): string | undefined {
+  let host: string;
+  try {
+    host = pgHost(new URL(url), env);
+  } catch {
+    return [
+      "拒绝运行压测：数据库连接串不是合法的 URL，看不出它连的是哪台主机。",
+      CONSEQUENCE,
+      "把 E2E_DATABASE_URL 或 DATABASE_URL 换成形如 postgres://用户:密码@localhost:5432/库名 的本地连接串再跑（#3900）。",
+    ].join("\n");
+  }
+  // 没有主机（pg 连默认 unix socket）或主机是 socket 路径：都在本机。
+  if (host === "" || host.startsWith("/")) {
+    return undefined;
+  }
+  // postgres: 不是 URL 规范里的「特殊协议」，主机不会自动转小写，这里自己转。
+  const normalized = host.toLowerCase();
+  if (LOCAL_HOSTS.has(normalized)) {
+    return undefined;
+  }
+  if (inSandbox(env) && SERVICE_HOSTNAME.test(normalized)) {
+    return undefined;
+  }
+  return [
+    `拒绝运行压测：数据库连接串的主机是 "${host}"，不是本机地址，也不是沙箱里的数据库服务主机。`,
+    CONSEQUENCE,
+    "把 E2E_DATABASE_URL 或 DATABASE_URL 换成本地 Postgres 的连接串再跑（#3900）。",
+  ].join("\n");
+}

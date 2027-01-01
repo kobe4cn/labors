@@ -461,12 +461,12 @@ Worker 同时抢同一张单、恰好 1 个成功、0 个 500、0 个 503 busy�
 - 影响面：撞上的请求在连接阶段失败，没有 HTTP 响应，落败方拿不到 409
   和原因；抢单本身没有出错，库里那张单仍然恰好 1 条 Assignment。
 
-**压测命令**（需要 `DATABASE_URL` 或 `E2E_DATABASE_URL` 指向一个一次
-性的 Postgres；角色有 CREATEDB 时建临时库、跑完删掉，没有时清空当前库
-的全部业务表）。脚本自己先跑 `npm run build`，起 2 个服务进程，先让 1
-个 Worker 抢单，空闲 6 秒后让 200 个同时抢一张新单；数字只打印，每一
-轮都通过、且每张单恰好 1 条 Assignment 时退出码是 0。机器负载要低，输
-出的第一段有开跑前的负载：
+**压测命令**（需要 `E2E_DATABASE_URL` 或 `DATABASE_URL` 指向本机或沙箱
+里的 Postgres；角色有 CREATEDB 时建临时库、跑完删掉，没有时要过下面的
+「清库护栏」才会退回复用当前库并清空）。脚本自己先跑 `npm run build`，
+起 2 个服务进程，先让 1 个 Worker 抢单，空闲 6 秒后让 200 个同时抢一张
+新单；数字只打印，每一轮都通过、且每张单恰好 1 条 Assignment 时退出码
+是 0。机器负载要低，输出的第一段有开跑前的负载：
 
 ```sh
 # 验收场景：2 个服务进程、200 并发，PG_POOL_MAX 和 PG_CONNECTION_TIMEOUT_MS 用默认值
@@ -485,6 +485,39 @@ npx tsx scripts/bench-grab.ts --workers 200 --servers 2 --rounds 3 --keep-alive 
 `--pool-max`、`--conn-timeout-ms` 改服务端的两个池参数，`--servers 1` 模
 拟单实例。出现 503 busy 或 500 时，改这两个参数各跑一遍，把几组数字一
 起贴出来再决定调不调默认值，不要只凭一组数字。
+
+**清库护栏**（#3900）：`bench-grab.ts` 和 `bench-worker-jobs.ts` 连到的
+实例上会建临时库或清空当前库、跑 migration、插入上百个用户，所以连库之
+前、之后各有一道检查，判定是纯函数、有单测。不过就以非 0 的退出码退
+出，不清任何表。
+
+- **主机**（连库之前，判定在 `scripts/bench-db-guard.ts`）：连接串
+  （`E2E_DATABASE_URL`，没有时 `DATABASE_URL`）的主机是本机的
+  `localhost`、`127.0.0.1`、`::1` 或 unix socket 才放行；在流水线沙箱
+  里（设了 `SANDCASTLE_PROFILE` 或 `SANDCASTLE_RUN_ID`）还放行容器服
+  务名这类单个标签的主机名（只含字母、数字、连字符，如 `postgres`）。
+  其余一律拒绝，不建连接：RDS 等托管库的域名、其他 IP、解析不了的连
+  接串都算，查询参数 `?host=` 和 `PGHOST` 按 pg 实际会连的主机算。拒
+  绝原因只带主机名，不带账号密码。`bench-requester-lists.ts`、
+  `bench-scheduler-bonus.ts` 还没有这道检查（#3913），跑之前自己确认
+  连接串。
+- **什么时候会清空当前库**：角色有 `CREATEDB` 时建临时库、用完
+  DROP，当前库的数据不动。`CREATE DATABASE` 报 42501（没有 CREATEDB）
+  才考虑复用当前库，报别的错直接失败。之后还有两道检查：
+
+  1. 点名了这个库：`E2E_REUSE_DB` 非空；或者在流水线沙箱里、库名形如
+     `sp_<hex>_…`（sandpipe 给每张票建的测试库，相当于
+     `E2E_REUSE_DB=<库名>`）。都没点名就把建库的错误原样抛出，脚本失败。
+  2. 库名像测试库：库名非空，且等于 `E2E_REUSE_DB` 的值，或者含
+     `test`、`e2e`、`sandbox` 之一（不分大小写）。不过就打印原因、退出
+     码 1，不清任何表。
+
+  两道都过才复用当前库：在上面跑 migration，再对 public 下的全部业务表
+  执行 `TRUNCATE ... RESTART IDENTITY CASCADE`，不可逆。只保留迁移写
+  入的参考数据表（5 张）：`categories`、`credential_types`、
+  `fee_rate_schedules`、`open_phase_config`、`tier_rules`（其中 `test-`
+  前缀的行照删，`fee_rate_schedules` 重置成只剩 `initial` 一行）。压测
+  跑完再清一遍。
 
 ## 回滚（#1424）
 
