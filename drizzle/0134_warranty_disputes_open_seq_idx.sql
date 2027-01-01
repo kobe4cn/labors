@@ -1,0 +1,1 @@
+CREATE INDEX "warranty_disputes_open_seq_idx" ON "warranty_disputes" USING btree ("seq") WHERE resolved_at IS NULL;

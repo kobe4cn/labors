@@ -432,6 +432,23 @@ export async function action({ request }: Route.ActionArgs) {
         { status: 200 },
       );
     }
+    // 时间窗在进确认视图前就校验（#3754，JOB-023）：开始时间在过去 /
+    // 太远、结束不晚于开始，不用等到 Post 才由 Core 拒。经 marketplace
+    // 调 Core（同一份纯函数、ctx.clock 的服务端时钟，不用 new Date()，
+    // 否则与测试时钟、Core 时钟不一致），Post 时 Core 照旧复核
+    // （ADR 0033）。400 形状与 Core 拒绝时同款（errors 落字段、输入
+    // 原样保留），不建 Job。
+    const timeRejection = commandsFor(
+      user,
+      getServerMarketplace(),
+      getServerOrganizations(),
+    ).checkPublishTimeWindow(
+      parsed.input.timeWindow.start,
+      parsed.input.timeWindow.end,
+    );
+    if (timeRejection !== undefined) {
+      return fieldRejectedData(timeRejection.field, timeRejection.code, form);
+    }
     return data(await reviewStepData(user, parsed, values), { status: 200 });
   }
   // 费率排期在确认页停留期间生效（#3425，ADR 0033 第 5 条发单快照）：
@@ -670,19 +687,7 @@ export async function action({ request }: Route.ActionArgs) {
     if (!fieldRejected) {
       throw error;
     }
-    const errors: Partial<Record<PublishErrorField, PublishJobRejectedCode>> = {
-      [coreFieldToFormField(error.field)]: error.code,
-    };
-    // 回填值与 parsePublishForm 共用同一份取值逻辑（PR #262 评审后续项）。
-    return data(
-      {
-        errors,
-        values: readPublishFormValues(form),
-        requiredEquipment: readRequiredEquipment(form),
-        requiredCredentials: readRequiredCredentials(form),
-      },
-      { status: 400 },
-    );
+    return fieldRejectedData(error.field, error.code, form);
   }
 }
 
@@ -727,6 +732,30 @@ function coreFieldToFormField(
     default:
       return field;
   }
+}
+
+/**
+ * 字段拒绝的 400（Core PublishJobRejectedError 与确认步骤前移的时间
+ * 校验共用，#3754）：errors 落到映射后的表单字段、输入原样保留。回填
+ * 值与 parsePublishForm 共用同一份取值逻辑（PR #262 评审后续项）。
+ */
+function fieldRejectedData(
+  field: PublishJobRejectedField,
+  code: PublishJobRejectedCode,
+  form: FormData,
+) {
+  const errors: Partial<Record<PublishErrorField, PublishJobRejectedCode>> = {
+    [coreFieldToFormField(field)]: code,
+  };
+  return data(
+    {
+      errors,
+      values: readPublishFormValues(form),
+      requiredEquipment: readRequiredEquipment(form),
+      requiredCredentials: readRequiredCredentials(form),
+    },
+    { status: 400 },
+  );
 }
 
 /** Organization 发布失败（#1435）的错误码：页面据此取固定文案；细节

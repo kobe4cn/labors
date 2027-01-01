@@ -1201,6 +1201,13 @@ export const warrantyDisputes = pgTable(
       "warranty_disputes_verdict_kind_check",
       sql`${table.verdictKind} in ('refund', 'reject')`,
     ),
+    // 运营 Dispute 列表（#3794）只取未结案（resolved_at IS NULL）的行、
+    // 按 seq 排序；部分索引只收未结案行，已结案的历史行（绝大多数）不进
+    // 索引，计数与分页都不用扫全表。写法同 jobs_open_seq_idx；谓词写字面
+    // resolved_at IS NULL，不带表名前缀。
+    index("warranty_disputes_open_seq_idx")
+      .on(table.seq)
+      .where(sql`resolved_at IS NULL`),
   ],
 );
 
