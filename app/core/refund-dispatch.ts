@@ -64,10 +64,12 @@ import {
  * 只记一次）。以前「加价 / Variation 的补扣走网关扣款，钱不在
  * PaymentIntent 上」的封顶缺口已由 #1992 按资金来源处理：首次付款与每笔
  * Top-up 各是一个来源、各自封顶，分录超出所有来源合计的部分才记差额。
- * 一笔 Top-up 的来源累计已退达到实收（amount + fee + paymentFee）时，
- * 派发顺手把它标成 refunded、写退款凭据（#3781，见
- * markTopUpIfFullyRefunded）：正常派发时累计的金额与退款凭据都取落库
- * 那条 part（#3945），与 gateway_refund_parts 出自同一条记录。
+ * 一笔 Top-up 的来源确定到账的累计已退达到实收（amount + fee +
+ * paymentFee）时，派发顺手把它标成 refunded、写退款凭据（#3781，见
+ * markTopUpIfFullyRefunded）：之前轮次网关还没确认的退款不算退满
+ * （#3946，到账后由退款 webhook 那条路径补标，#3947）；正常派发时累计
+ * 的金额与退款凭据都取落库那条 part（#3945），与 gateway_refund_parts
+ * 出自同一条记录。
  *
  * 中途失败的续退（#2088）：网关抛错（钱可能其实已退）或落记录失败时，
  * 那笔 PaymentIntent 本轮按已退金额不确定处理（见 uncertain），本轮
@@ -335,6 +337,59 @@ export function refundDispatchRule(deps: {
         .filter((event) => event.origin === "external")
         .map((event) => event.refundId),
     );
+    // 网关退款当前状态是否还没到账（#2945）：pending 与 requires_action
+    // 都算（Stripe 受理了、钱没到）；适配器没给 status 的按 succeeded 处理
+    const isUndisbursedRefundStatus = (
+      status: GatewayRefundStatus | undefined,
+    ): status is GatewayRefundStatus =>
+      status === "pending" || status === "requires_action";
+    // 网关同步判定这笔退款不会到账（#2974）：failed 与 canceled 都算，
+    // 与 gateway-refund-events 的首次失败告警、refund-ledger 的读侧回扣
+    // 同一状态口径
+    const isFailedRefundStatus = (
+      status: GatewayRefundStatus | undefined,
+    ): status is GatewayRefundStatus =>
+      status === "failed" || status === "canceled";
+    // 开轮快照（#3946）：每个 PaymentIntent 上已经落库、但网关还没确认
+    // 到账的退款金额——之前轮次发出的 pending / requires_action。来源的
+    // refunded（同 refundedByIntent 的口径）是封顶口径，这些钱也算已
+    // 退：封顶要这样算（钱在网关上处理中，再退会超额），但判「Top-up
+    // 退没退满」不能算，钱没到账就标 refunded 是标错（宁可不标，也不
+    // 标错）。按 PaymentIntent 累加两类，和 refundedByIntent 计入的是同
+    // 一批钱：
+    // - 落库的记录或 part，gatewayStatus 是 pending / requires_action。
+    //   状态取自 gateway_refund_events：事件写入失败时为空，照旧算已到
+    //   账（分不清就维持原口径，不多扣）；
+    // - 网关外退款事件（origin=external）里状态是 pending /
+    //   requires_action、退款号还不是落库 reference 的——已落库的那笔按
+    //   它自己的记录数过一次，这里再数就重复扣减。
+    // failed / canceled 不数：refundedByIntent 已经把落库的那笔从已退里
+    // 扣回去了。只在按来源拆退的路径里读（见 markTopUpIfFullyRefunded），
+    // 只在开轮时建这一次：本轮新落的 part、重放核对补落的 part、以及
+    // 补落时加进 recordedReferences 的退款号都不进快照——这些钱不在来源
+    // 的 refunded 里，再扣一遍就重复了。和上面几份一样只存在于这一轮
+    // 调用里（多实例约束，不放模块级）
+    const unsettledByIntent = new Map<string, Cents>();
+    const addUnsettled = (paymentIntentId: string, amount: Cents) => {
+      unsettledByIntent.set(
+        paymentIntentId,
+        (unsettledByIntent.get(paymentIntentId) ?? 0) + amount,
+      );
+    };
+    for (const record of [...gatewayRefunds, ...gatewayRefundParts]) {
+      if (isUndisbursedRefundStatus(record.gatewayStatus)) {
+        addUnsettled(record.paymentIntentId, record.amount);
+      }
+    }
+    for (const event of gatewayRefundEvents) {
+      if (
+        event.origin === "external" &&
+        !recordedReferences.has(event.refundId) &&
+        isUndisbursedRefundStatus(event.status)
+      ) {
+        addUnsettled(event.paymentIntentId, event.amount);
+      }
+    }
     // 本轮两条路径已经退出去的金额，按 PaymentIntent 累加，网关一成功
     // 就先记。同一笔 PI 在同一轮可以被两条路径都退到：按分录筛来源之
     // 后，同一个 Job 的分录可以一边走原路径、一边走拆分（分录产生在
@@ -448,19 +503,6 @@ export function refundDispatchRule(deps: {
         );
       }
     };
-    // 网关退款当前状态是否还没到账（#2945）：pending 与 requires_action
-    // 都算（Stripe 受理了、钱没到）；适配器没给 status 的按 succeeded 处理
-    const isUndisbursedRefundStatus = (
-      status: GatewayRefundStatus | undefined,
-    ): status is GatewayRefundStatus =>
-      status === "pending" || status === "requires_action";
-    // 网关同步判定这笔退款不会到账（#2974）：failed 与 canceled 都算，
-    // 与 gateway-refund-events 的首次失败告警、refund-ledger 的读侧回扣
-    // 同一状态口径
-    const isFailedRefundStatus = (
-      status: GatewayRefundStatus | undefined,
-    ): status is GatewayRefundStatus =>
-      status === "failed" || status === "canceled";
     // 本轮确定到账的退款，按 PaymentIntent 累加（#3781）：只在网关对这一
     // 笔回 succeeded（没给 status 的同样按 succeeded）时记，pending /
     // requires_action（钱没到）与 failed / canceled（不会到）都不记。与
@@ -472,21 +514,27 @@ export function refundDispatchRule(deps: {
     const roundSucceededByIntent = new Map<string, Cents>();
     // 一笔退款落了记录之后调用（#3781，VAR-015 派发路径；正常派发与重放
     // 核对两处）：先把这一笔记进本轮确定到账的累计，再看这笔来源是不
-    // 是退满的 Top-up——累计已退（开轮时的 refunded 加本轮确定到账的）
-    // 达到实收（amount + fee + paymentFee）就调 markTopUpRefunded，退款
-    // 凭据写这一笔的网关退款号；只退了一部分的不改状态。正常派发传进来
-    // 的金额与退款号都是落库那条 part 的（recordGatewayRefundPart 幂等
-    // 返回的记录，#3945）：库里落的与这次发出的对不上时按库里的算，标
-    // 记与 gateway_refund_parts 不脱节。不区分 Top-up 的 kind（#3685 的
-    // 决定）：Price Change 与 Variation 一样，Abandonment 写的退款分录
-    // 经派发退满同样标。标 refunded 不影响派发：已经是
-    // refunded（返回 false）静默跳过，抛错只打一行日志，分录照常推进、
-    // 返回值不变。已知缺口，由后续议题处理、本片不做：refunded 是终
-    // 态，网关事后报这笔退款 failed 也改不回去（那笔 part 作废后重派成
-    // 功时这里返回 false 不覆盖，refund_reference 仍是作废的那笔）；之
-    // 前轮次 pending 的 part 已算进 refunded，到账后没有入口再来标；这
-    // 里抛错、或重放核对没有网关退款号（落占位 reference，见
-    // reconcileAlreadyCompleted）时没有下一轮补标
+    // 是退满的 Top-up——确定到账的累计（开轮时已到账的 refunded 加本
+    // 轮确定到账的）达到实收（amount + fee + paymentFee）就调
+    // markTopUpRefunded，退款凭据写这一笔的网关退款号；只退了一部分的
+    // 不改状态。「已到账」的口径（#3946，和本轮一致）：之前轮次已落库、
+    // 但网关还没确认的退款（pending / requires_action）不算退满——它们
+    // 在开轮的 refunded 里，按开轮快照 unsettledByIntent 扣掉再比。例
+    // 如第一轮退 500 网关回 pending、第二轮退 762 同步成功，合计等于实
+    // 收 1262 也不标（宁可不标，也不标错）：下一轮可退额是 0，派发这
+    // 边不会再回来标，到账后由退款 webhook 那条路径补标（#3947）。网
+    // 关状态为空的（事件写入失败）照旧算已到账。
+    // 正常派发传进来的金额与退款号都是落库那条 part 的
+    // （recordGatewayRefundPart 幂等返回的记录，#3945）：库里落的与这次
+    // 发出的对不上时按库里的算，标记与 gateway_refund_parts 不脱节。
+    // 不区分 Top-up 的 kind（#3685 的决定）：Price Change 与 Variation
+    // 一样，Abandonment 写的退款分录经派发退满同样标。标 refunded 不
+    // 影响派发：已经是 refunded（返回 false）静默跳过，抛错只打一行日
+    // 志，分录照常推进、返回值不变。已知缺口，由后续议题处理、本片不
+    // 做：refunded 是终态，网关事后报这笔退款 failed 也改不回去（那笔
+    // part 作废后重派成功时这里返回 false 不覆盖，refund_reference 仍
+    // 是作废的那笔）；这里抛错、或重放核对没有网关退款号（落占位
+    // reference，见 reconcileAlreadyCompleted）时没有下一轮补标
     const markTopUpIfFullyRefunded = async (input: {
       entry: LedgerEntry & { jobId: string };
       source: JobFundingSource;
@@ -511,7 +559,9 @@ export function refundDispatchRule(deps: {
       if (source.kind !== "top_up" || source.topUpId === undefined) {
         return;
       }
-      if (source.refunded + succeededThisRound < source.amount) {
+      const settledBeforeRound =
+        source.refunded - (unsettledByIntent.get(source.paymentIntentId) ?? 0);
+      if (settledBeforeRound + succeededThisRound < source.amount) {
         return;
       }
       try {
@@ -701,9 +751,10 @@ export function refundDispatchRule(deps: {
       // 已在落库前累加）
       recordedReferences.add(reference);
       // 拆分路径据此把退满的 Top-up 标成 refunded（#3781）：退款号与它在
-      // 网关上的状态原样交给回调，自家退款还是 pending（钱没到）时回调里
-      // 不标。占位 reference 不是网关的退款号：不回调，补付保持 applied
-      // （已知缺口，见 markTopUpIfFullyRefunded）
+      // 网关上的状态原样交给回调，自家退款还是 pending / requires_action
+      // （钱没到）时回调里不标，到账后由退款 webhook 那条路径补标
+      // （#3947）。占位 reference 不是网关的退款号：不回调，补付保持
+      // applied（已知缺口，见 markTopUpIfFullyRefunded）
       if (recordedRefund !== undefined && input.onRecorded !== undefined) {
         await input.onRecorded({
           reference: recordedRefund.id,
