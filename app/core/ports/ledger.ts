@@ -408,6 +408,19 @@ export interface LedgerRepository {
     accounts: readonly string[],
   ): Promise<LedgerEntry[]>;
   /**
+   * 时间窗内的 GUARANTEE 退款分录（#3863）：from = `GUARANTEE`、to 以
+   * `REQUESTER:` 开头、带 jobId、at 落在半开区间 [from, to) 的全部条目，
+   * 按 seq 升序（= 写入顺序）；等于 from 命中、等于 to 不命中。只供奖金
+   * 候选页用，口径即 app/core/bonus-candidates.ts 条件 4 的质保一半——
+   * 账本只增不删，按账户读 GUARANTEE 会随平台历史线性增长（#1101），
+   * 当月之外的月份根本不看。to = GUARANTEE 的 Recovery 记回、
+   * `GUARANTEE → PAYABLE:<workerId>` 的返修费不在其中。
+   */
+  listGuaranteeRefundEntriesBetween(
+    from: Date,
+    to: Date,
+  ): Promise<LedgerEntry[]>;
+  /**
    * 已处理完的退款分录 id 集合：gateway_refunds、
    * gateway_refund_shortfalls 两张表出现过的 id，并上 gateway_refund_parts
    * 合计已到分录金额的分录（#2088）——拆分路径只写 parts，合计满额即

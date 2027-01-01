@@ -32,7 +32,7 @@ export interface BonusCandidateSources {
     | "listAssignmentsForBonusMonth"
     | "getJobsByIds"
     | "listLedgerEntriesForJobs"
-    | "listLedgerEntriesForAccounts"
+    | "listGuaranteeRefundEntriesBetween"
     | "listWorkersWithBan"
     | "listWorkerTierInputs"
     | "listTierRules"
@@ -90,8 +90,10 @@ export async function loadBonusCandidates(
       // 当月财务确认的全退 Dispute（条件 4 的 Acceptance 一半），窄读
       // 口径本身已按 refundRequester 与确认时刻过滤。
       sources.disputes.listFinanceConfirmedRefundsBetween(from, to),
-      // GUARANTEE 账户的全部历史分录（端口口径），月份在下面筛。
-      sources.repo.listLedgerEntriesForAccounts(["GUARANTEE"]),
+      // 当月的 GUARANTEE → REQUESTER:* 退款分录（条件 4 的质保一半），
+      // 与上面同一个月份窗口——不再读 GUARANTEE 的全部历史（#3863：
+      // 全户读随平台历史线性增长，账本只增不减）。
+      sources.repo.listGuaranteeRefundEntriesBetween(from, to),
       sources.repo.listWorkersWithBan(now),
       sources.repo.listWorkerTierInputs(),
       sources.repo.listTierRules(),
@@ -130,9 +132,10 @@ export async function loadBonusCandidates(
     ),
   ]);
 
-  // GUARANTEE 账户分录与按单分录有重叠（同一笔质保赔付两边都命中），
-  // 按 id 去重后再交给 core：FEE 合计与集合判定本不受重复影响，去重是
-  // 为了稳妥（指引 Watch out）。core 的月份条件会滤掉当月之外的分录。
+  // 当月的 GUARANTEE 退款分录与按单分录有重叠（同一笔质保赔付两边都
+  // 命中），按 id 去重后再交给 core：FEE 合计与集合判定本不受重复影
+  // 响，去重是为了稳妥（指引 Watch out）。core 的月份条件会滤掉当月之
+  // 外的分录。
   const seenEntryIds = new Set<string>();
   const ledgerEntries = [...guaranteeEntries, ...jobLedgerEntries].filter(
     (entry) => {
