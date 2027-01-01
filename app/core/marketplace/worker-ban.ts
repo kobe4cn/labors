@@ -180,6 +180,16 @@ export interface WorkerBanCommands {
   listWorkersWithBan(): Promise<
     Array<{ id: string; name: string | null; ban: ActiveBan | null }>
   >;
+  /**
+   * 运营列表里按搜索词筛出的 Worker 及当前 Ban 状态（#3805，#3736
+   * 拆 2/3），按读取时刻判定。query 必须已经过路由侧的规范化
+   * （app/operator/worker-search.ts 的 parseWorkerSearch）：这里不再
+   * trim、不回落，不合法的搜索词由仓库抛 RangeError。要「不筛选」的
+   * 调用方改用 listWorkersWithBan。
+   */
+  searchWorkersWithBan(query: string): Promise<
+    Array<{ id: string; name: string | null; ban: ActiveBan | null }>
+  >;
   /** 某 Worker 的 Ban 历史审计，按发生顺序（seq）升序。 */
   workerBanHistory(workerId: unknown): Promise<WorkerBanEvent[]>;
   /**
@@ -262,6 +272,12 @@ export function createWorkerBanCommands(ctx: MarketplaceContext): WorkerBanComma
       // 读取时刻决定「生效中」：到期时间 ≤ 现在算未 Ban，不需要定时
       // 任务（worker-ban-state.ts 的判定口径）。
       return repo.listWorkersWithBan(clock.now());
+    },
+
+    searchWorkersWithBan(query) {
+      // 同 listWorkersWithBan：读取时刻决定「生效中」；筛选规则在仓库
+      // （显示名子串 / 手机号后缀），命令层只转交。
+      return repo.searchWorkersWithBan(clock.now(), query);
     },
 
     activeBanOf(workerId) {

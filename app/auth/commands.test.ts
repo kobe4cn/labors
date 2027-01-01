@@ -738,6 +738,13 @@ const FORBIDDEN_CELLS: Array<{
     call: (c) => c.listWorkersWithBan(),
   },
   {
+    // 同 listWorkersWithBan（#3805）：搜索词合法，没建 Worker 时空数组照常
+    // resolve（不抛错）：403 只能来自角色检查。
+    command: "searchWorkersWithBan",
+    roles: ["worker", "requester"],
+    call: (c) => c.searchWorkersWithBan("aroha"),
+  },
+  {
     // 同 banWorker：worker-1 不存在时去掉角色检查是 invalid_worker（不是 403）。
     command: "workerBanHistory",
     roles: ["worker", "requester"],
@@ -8776,6 +8783,52 @@ describe("Ban 命令（#1938）", () => {
       expect(await commands.workerBanHistory("worker-1")).toHaveLength(2);
     },
   );
+
+  it.each(TIERS)(
+    "%s Operator 能按搜索词筛运营列表（显示名 / 手机号后缀），结果带 Ban 状态、不含手机号",
+    async (_label, operator) => {
+      const { repo, marketplace } = setup();
+      await createWorker(repo, "worker-1", "+64210000002");
+      await createWorker(repo, "worker-2", "+64210000003");
+      await repo.updateUserDisplayName("worker-2", "Aroha Ngata");
+      const commands = commandsFor(operator, marketplace);
+      await commands.banWorker("worker-2", {
+        reason: "Repeated no-shows",
+        expiresAt: null,
+      });
+
+      // 显示名（大小写不敏感）命中的 Worker 带着生效中的 Ban
+      expect(await commands.searchWorkersWithBan("AROHA")).toEqual([
+        {
+          id: "worker-2",
+          name: "Aroha Ngata",
+          ban: expect.objectContaining({
+            reason: "Repeated no-shows",
+            operatorId: operator.id,
+          }),
+        },
+      ]);
+      // 手机号后 4 位命中的是没存显示名的 worker-1
+      expect(await commands.searchWorkersWithBan("0002")).toEqual([
+        { id: "worker-1", name: null, ban: null },
+      ]);
+      // 不命中：空数组；返回值只有 id / name / ban，没有手机号（ADR 0013）
+      expect(await commands.searchWorkersWithBan("hone")).toEqual([]);
+      expect(Object.keys((await commands.searchWorkersWithBan("0002"))[0])).toEqual([
+        "id",
+        "name",
+        "ban",
+      ]);
+    },
+  );
+
+  it("searchWorkersWithBan：搜索词不合法（超长）时仓库的 RangeError 原样抛出，不包装成 403 / 400", async () => {
+    const { marketplace } = setup();
+    const commands = commandsFor(USERS.operator, marketplace);
+    await expect(commands.searchWorkersWithBan("a".repeat(51))).rejects.toThrow(
+      RangeError,
+    );
+  });
 
   it("操作人取会话用户 id，不从输入读：命令签名上就不收 operatorId，事件记录会话里的 operator", async () => {
     const { repo, marketplace } = setup();

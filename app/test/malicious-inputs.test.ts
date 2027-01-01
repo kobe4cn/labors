@@ -42,6 +42,7 @@ import {
 import { resolveLang } from "../i18n";
 import { isInQuietHours } from "../core/quiet-hours";
 import { parseExpiryDate } from "../operator/credential-review-form";
+import { parseWorkerSearch } from "../operator/worker-search";
 import {
   parseClaimView,
   supportedLang,
@@ -318,6 +319,48 @@ describe("parseDisplayName × 恶意输入用例集", () => {
       expect(parseDisplayName(value)).toEqual({ value: value.trim() });
     },
   );
+});
+
+describe("parseWorkerSearch × 恶意输入用例集", () => {
+  // 运营 Workers 列表的 ?q=（#3805，#3736 拆 2/3）：非法值一律回落
+  // null（= 不筛选，路由改调 listWorkersWithBan），不抛错——路由不会
+  // 因此 500。控制字符在 trim 之前的原串上查（同 parseDisplayName）。
+  it.each(controlChars)("$label：一律回落 null", ({ value }) => {
+    expect(parseWorkerSearch(value)).toBeNull();
+  });
+
+  // 每条按 label 写死预期：新增用例而没在这里写预期时测试直接失败，不会
+  // 被悄悄漏掉。
+  const emptyAndLongExpected: Record<string, null> = {
+    空串: null,
+    // " \t " 含 TAB，在 trim 之前就被拦下；就算去掉 TAB，trim 之后也是空串。
+    只有空白: null,
+    "超长串（10k 字符）": null,
+  };
+
+  it.each(emptyAndLong)("$label：回落 null（不筛选）", ({ label, value }) => {
+    const expected = emptyAndLongExpected[label];
+    expect(expected).toBeDefined();
+    expect(parseWorkerSearch(value)).toBe(expected);
+  });
+
+  it.each(nonStrings)("nonStrings $label：回落 null，不抛错", ({ value }) => {
+    expect(parseWorkerSearch(value)).toBeNull();
+  });
+
+  // 搜索词只用来匹配显示名与手机号后缀（不当路径或链接用）：斜杠、
+  // 反斜杠、协议与 @、非 ASCII 近形字符都是普通的字面量搜索词，值等于
+  // trim 后的输入。
+  it.each([...slashBackslash, ...protocolAndAt, ...nonAsciiLookalikes])(
+    "$label：作为字面量搜索词放行",
+    ({ value }) => {
+      expect(parseWorkerSearch(value)).toBe(value.trim());
+    },
+  );
+
+  it("合法输入：trim 之后返回", () => {
+    expect(parseWorkerSearch("  Aroha Ngata  ")).toBe("Aroha Ngata");
+  });
 });
 
 describe("parseNzBankAccount × 恶意输入用例集", () => {
