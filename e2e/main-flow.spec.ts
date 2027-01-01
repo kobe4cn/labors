@@ -14273,7 +14273,7 @@ test.describe.serial("主链路", () => {
   // 2014）：它已有「测试 Ban（后天到期）→ 解除测试」两条事件（第 4 步
   // 今天到期被拒、没写入）。从列表点 Worker 名进详情页：地址是
   // /operator/workers/<id>，两行按时间顺序，操作人是 operator-2 的姓名，
-  // 解除行到期日「No expiry」；页面不下发手机号。不存在的 id 得 404。
+  // 解除行到期列不适用显示「—」；页面不下发手机号。不存在的 id 得 404。
   test("Ban 历史详情：operator-2 从列表点 Worker 名进详情，按顺序看到下 Ban 与解除，不存在的 id 404（#2015）", async () => {
     const page = operatorPage!;
     const banWorker = await repo.getUserByPhone("+64210002014");
@@ -14322,7 +14322,7 @@ test.describe.serial("主链路", () => {
     await expect(second.nth(0)).toHaveText("Unban");
     await expect(second.nth(1)).toHaveText("Operator 2");
     await expect(second.nth(3)).toHaveText("解除测试");
-    await expect(second.nth(4)).toHaveText("No expiry");
+    await expect(second.nth(4)).toHaveText("—");
     const html = await page.content();
     expect(html).not.toContain("+64210002014");
     expect(html).not.toContain("0210002014");
@@ -17210,6 +17210,76 @@ test.describe.serial("主链路", () => {
       ]);
     } finally {
       await context.close();
+    }
+  });
+
+  // 运营工人详情的扣分记录（#3804 票面 Browser check，WRK-036/WRK-064）：
+  // 接上一步的现建 Worker（已有一条误判成立的 No-show），再给它判一条
+  // 正常 No-show（不申诉）。operator-2 打开 /operator/workers/<id>：
+  // Reliability 表恰好两行，已撤销行种类格带「Overturned / 已撤销」徽章、
+  // 各格是弱化 token 类；正常扣分行（−40）没有徽章、没有弱化类。中英文
+  // 各一，结束时把 operatorPage 的语言恢复成进来时的样子。
+  test("运营工人详情 Reliability：已撤销 No-show 行带「Overturned / 已撤销」徽章并弱化，正常扣分行没有，中英文（#3804）", async () => {
+    const page = operatorPage!;
+    const worker = await repo.getUserByPhone("+64210033111");
+    expect(worker).toBeDefined();
+    const job = await publishE2eJob("requester-1", "E2E plain no-show operator detail job");
+    const assignment = await grab(worker!.id, job.id);
+    await repo.transitionAssignment(
+      { ...assignment, status: "withdrawn", noShowAt: new Date() },
+      preconditionOf("grabbed", assignment),
+    );
+
+    const detailPath = `/operator/workers/${worker!.id}`;
+    await page.goto(detailPath);
+    if (page.url().includes("/login")) {
+      await login(page, "+64210000005", detailPath);
+    }
+    const originalLang = await page.locator("html").getAttribute("lang");
+    const today = localDayKey(new Date());
+
+    for (const { lang, badge, refunded } of [
+      { lang: "en", badge: "Overturned", refunded: "Overturned, 40 points refunded" },
+      { lang: "zh-CN", badge: "已撤销", refunded: "已撤销，已还 40 分" },
+    ] as const) {
+      await switchLang(page, lang, detailPath);
+      await expect(page.locator("html")).toHaveAttribute("lang", lang);
+      const table = page
+        .locator("div")
+        .filter({
+          has: page.getByRole("heading", { level: 2, name: "Reliability", exact: true }),
+        })
+        .filter({ has: page.getByRole("table") })
+        .last()
+        .getByRole("table");
+      const rows = table.locator("tbody tr");
+      await expect(rows).toHaveCount(2);
+
+      const overturnedRow = rows.filter({ hasText: refunded });
+      await expect(overturnedRow).toHaveCount(1);
+      const overturnedCells = overturnedRow.getByRole("cell");
+      await expect(overturnedCells.nth(0)).toContainText("No-show");
+      await expect(
+        overturnedCells.nth(0).getByText(badge, { exact: true }),
+      ).toHaveCount(1);
+      for (const index of [0, 1, 2]) {
+        await expect(
+          overturnedCells.nth(index).locator(":scope > .text-muted-foreground"),
+        ).toHaveCount(1);
+      }
+      await expect(overturnedCells.nth(1)).toHaveText(formatDayKey(today, lang));
+
+      const plainRow = rows.filter({ hasText: "−40" });
+      await expect(plainRow).toHaveCount(1);
+      const plainCells = plainRow.getByRole("cell");
+      await expect(plainCells.nth(0)).toHaveText("No-show");
+      await expect(plainRow.getByText(badge, { exact: true })).toHaveCount(0);
+      await expect(plainRow.locator(".text-muted-foreground")).toHaveCount(0);
+    }
+
+    if (originalLang !== "zh-CN") {
+      await switchLang(page, "en", detailPath);
+      await expect(page.locator("html")).toHaveAttribute("lang", "en");
     }
   });
 
@@ -27822,6 +27892,19 @@ test.describe.serial("主链路", () => {
     expect(await lineOf(payoutLineId)).toMatchObject({ status: "pending" });
     expect(await paidOutAmountsOf("worker-1")).toEqual([]);
 
+    // #3317（CON-003）：另一个标签页（模拟另一位运营）在逐行登记之前
+    // 就打开了这一批，停在「待转账」、全批卡片还在。整批都登记过后全批
+    // 卡片隐藏（REF-052，#3800），并发落败只能从这种过期页面触发。
+    const staleFirstPage = await page.context().newPage();
+    await staleFirstPage.goto(batchPath);
+    const staleFirstRow = staleFirstPage.getByRole("table").locator("tbody tr");
+    await expect(staleFirstRow.getByRole("cell").nth(7)).toHaveText(
+      "Pending transfer",
+    );
+    await expect(
+      staleFirstPage.getByRole("button", { name: "Mark all as transferred" }),
+    ).toHaveCount(1);
+
     // 填流水号登记「已转账」：状态变「已转账」，同一行显示操作人、登记
     // 时间与流水号，登记表单消失。
     await transferForm.getByLabel("Bank reference (optional)").fill("TX123");
@@ -27913,18 +27996,40 @@ test.describe.serial("主链路", () => {
     ]);
     expect(await paidOutAmountsOf("worker-1")).toEqual([10_766]);
 
-    // 这一行已经登记过，再点「全批已转账」：一行都没登记、全部跳过算
-    // 并发落败（#3317，CON-003）——409 + 表格上方一条「整批已被登记」的
-    // alert，不再是 200 +「登记 0 行」；这一行的流水号还是逐行登记的
-    // TX123，账本没有新分录。
-    const batchSkippedPost = recordPost(batchPath);
-    await batchTransferForm.getByRole("button").click();
+    // REF-052（#3800）：这一批唯一的一行已登记，刷新过的页面不再显示
+    // 全批卡片（先确认批次行表格在，再断言卡片不在，#1101）。
+    await expect(line).toHaveCount(1);
+    await expect(line.getByRole("cell").nth(7)).toHaveText("Transferred");
+    await expect(batchTransferForm).toHaveCount(0);
+    await expect(batchFailForm).toHaveCount(0);
+
+    // #3317（CON-003）：过期标签页还显示「待转账」，点「全批已转账」——
+    // 这一行已经登记过，一行都没登记、全部跳过算并发落败：409 + 表格
+    // 上方一条「整批已被登记」的 alert，不是 200 +「登记 0 行」；409 后
+    // 页面重读，这一行显示逐行登记的 TX123，账本没有新分录。
+    await expect(staleFirstRow.getByRole("cell").nth(7)).toHaveText(
+      "Pending transfer",
+    );
+    const batchSkippedPost = staleFirstPage.waitForResponse(
+      (response) =>
+        response.request().method() === "POST" &&
+        new URL(response.request().url()).pathname === `${batchPath}.data`,
+    );
+    await staleFirstPage
+      .getByRole("button", { name: "Mark all as transferred" })
+      .click();
     expect((await batchSkippedPost).status()).toBe(409);
-    await expect(page.getByRole("alert")).toHaveText(
+    await expect(staleFirstPage.getByRole("alert")).toHaveText(
       "Every line in this batch already has a transfer result (someone else may have just recorded it), so nothing was recorded. Check each line's current status.",
     );
-    await expect(page.getByRole("status")).toHaveCount(0);
-    await expect(line.getByRole("cell").nth(7)).toHaveText("Transferred");
+    await expect(staleFirstPage.getByRole("status")).toHaveCount(0);
+    await expect(staleFirstRow.getByRole("cell").nth(7)).toHaveText(
+      "Transferred",
+    );
+    await expect(
+      staleFirstRow.getByRole("cell").nth(8).locator("dd"),
+    ).toContainText(["Operator 1", /\d{4}/, "TX123"]);
+    await staleFirstPage.close();
     await expect(record.locator("dd")).toContainText(["Operator 1", /\d{4}/, "TX123"]);
     expect(await lineOf(payoutLineId)).toMatchObject({ status: "paid" });
     expect(await resultsOn(payoutLineId)).toHaveLength(1);
@@ -28307,6 +28412,18 @@ test.describe.serial("主链路", () => {
         (account) => account.userId === financeConfirmedWorkerId,
       ),
     ).toMatchObject({ accountNumber: "99-8888-7777777-000" });
+    // #3317：另一个标签页在全批登记之前打开这一批（停在「待转账」、全批
+    // 卡片还在），下面切 zh-CN 后用它触发中文的「整批已被登记」409——
+    // 整批登记过后刷新的页面不再有全批卡片（REF-052，#3800）。
+    const staleThirdPage = await page.context().newPage();
+    await staleThirdPage.goto(thirdBatchPath);
+    const staleThirdRow = staleThirdPage.getByRole("table").locator("tbody tr");
+    await expect(staleThirdRow.getByRole("cell").nth(7)).toHaveText(
+      "Pending transfer",
+    );
+    await expect(
+      staleThirdPage.getByRole("button", { name: "Mark all as transferred" }),
+    ).toHaveCount(1);
     await batchTransferForm
       .getByLabel("Bank reference (optional, written to every line)")
       .fill("TX-BATCH");
@@ -28334,23 +28451,33 @@ test.describe.serial("主链路", () => {
     ]);
     expect(await paidOutAmountsOf(financeConfirmedWorkerId)).toEqual([12_000]);
 
-    // zh-CN：全批登记的按钮、输入框标签与提示是中文；再点一次「全批
-    // 已转账」一行都没登记（#3317：409 + 中文「整批已被登记」alert），
-    // 流水号不变。看完切回 en，不把语言偏好漏给后面的 spec。
+    // zh-CN：整批登记过后刷新的页面没有全批卡片（REF-052）；全批卡片
+    // 按钮与输入框标签的中文文案由渲染测试覆盖
+    // （app/routes/operator.payouts.$payoutId.render.test.tsx「全批登记的
+    // zh-CN 文案」），这里不再在已登记完的页面上断言。过期标签页再点
+    // 一次「全批已转账」一行都没登记（#3317：409 + 中文「整批已被登记」
+    // alert——语言取 users.lang，切换后对旧页面的提交也回中文），流水号
+    // 不变。看完切回 en，不把语言偏好漏给后面的 spec。
     await switchLang(page, "zh-CN", thirdBatchPath);
-    await expect(batchTransferForm.getByRole("button")).toHaveText(
-      "全批已转账",
+    await expect(thirdRow).toHaveCount(1);
+    await expect(thirdRow.getByRole("cell").nth(7)).toHaveText("已转账");
+    await expect(batchTransferForm).toHaveCount(0);
+    await expect(batchFailForm).toHaveCount(0);
+    const thirdSkippedPost = staleThirdPage.waitForResponse(
+      (response) =>
+        response.request().method() === "POST" &&
+        new URL(response.request().url()).pathname ===
+          `${thirdBatchPath}.data`,
     );
-    await expect(
-      batchTransferForm.getByLabel("银行流水号（选填，每一行都记这一个）"),
-    ).toHaveValue("");
-    const thirdSkippedPost = recordPost(thirdBatchPath);
-    await batchTransferForm.getByRole("button").click();
+    await staleThirdPage
+      .getByRole("button", { name: "Mark all as transferred" })
+      .click();
     expect((await thirdSkippedPost).status()).toBe(409);
-    await expect(page.getByRole("alert")).toHaveText(
+    await expect(staleThirdPage.getByRole("alert")).toHaveText(
       "这一批的每一行都已登记过转账结果（可能已被他人登记），本次没有登记任何行。请查看各行最新状态。",
     );
-    await expect(thirdRow.getByRole("cell").nth(7)).toHaveText("已转账");
+    await expect(staleThirdRow.getByRole("cell").nth(7)).toHaveText("已转账");
+    await staleThirdPage.close();
     await expect(thirdRecord.locator("dd")).toContainText([
       "运营 1",
       /\d{4}/,
@@ -37026,7 +37153,11 @@ test.describe.serial("主链路", () => {
 
       // 5. 费率页：百分比超上限 400 不写；合法远期排期 → feeRate.schedule。
       await page.goto("/operator/fee-rates");
-      const effectiveDate = `${new Date().getFullYear() + 1}-06-01`;
+      // 排期最多提前 366 天：用「今天起 60 天」而不是「明年某月」，
+      // 否则跨年后（CI 按 UTC）明年 6 月超出上限，先报时间错误（#3103）。
+      const effectiveDate = new Date(Date.now() + 60 * 86_400_000)
+        .toISOString()
+        .slice(0, 10);
       await page.getByLabel("Effective date (New Zealand time)").fill(effectiveDate);
       await page.getByLabel("Effective time (New Zealand time)").fill("10:00");
       const servicePercent = page.getByLabel("Service Fee percent (%)");
@@ -37148,7 +37279,7 @@ test.describe.serial("主链路", () => {
           }),
           await post({ intent: "revoke", id: "initial" }),
         ];
-      }, `${new Date().getFullYear() + 1}-07-01`);
+      }, new Date(Date.now() + 90 * 86_400_000).toISOString().slice(0, 10));
       expect(statuses).toEqual([403, 403]);
       expect(await auditOf(general.id)).toHaveLength(0);
       const generalSchedules = await pool.query(

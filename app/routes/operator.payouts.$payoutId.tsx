@@ -755,8 +755,9 @@ function RecordForms({
 
 /** 全批登记（#1442，ADR 0015）：表格上方的卡片，两个表单——「全批已
  *  转账」只收流水号（每一行都记这一个），「全批转账失败」只收原因（一个
- *  原因）。所有行都登记过后照样显示、照样可以提交：再提交是登记 0 行、
- *  跳过 N 行，不报错。 */
+ *  原因）。只在还有待登记行（pending 且没有登记记录）时显示：整批都登记
+ *  过后卡片没有可做的事，隐藏（REF-052）；并发登记被拒仍是 409（#3281），
+ *  不靠卡片兜底。 */
 function BatchRecordForms({
   lang,
   submittingIntent,
@@ -892,6 +893,11 @@ export default function OperatorPayoutBatchPage() {
     typeof submittedLineId === "string" ? submittedLineId : null;
   // 有登记表单（全批或行内）在提交时，其余登记按钮都禁用，防重复提交。
   const locked = submittingLineId !== null || submittingBatchIntent !== undefined;
+  // 全批登记卡片只对还有可登记的行显示（REF-052）：pending 且没有登记
+  // 记录的行。paid / failed 的行都已登记，不进这个条件。
+  const hasPendingLines = lines.some(
+    (line) => line.status === "pending" && line.record === undefined,
+  );
 
   const columns: DataTableColumn<PayoutBatchLineView>[] = [
     {
@@ -1005,9 +1011,11 @@ export default function OperatorPayoutBatchPage() {
       {counts === undefined ? null : (
         <Alert tone="success">{batchResultMessage(lang, counts)}</Alert>
       )}
-      {/* 没有批次行（#1307 之前的旧批次）就没有可登记的行，同「下载
-          CSV」按钮：不显示全批登记。 */}
-      {lines.length > 0 ? (
+      {/* 还有待登记行才显示全批登记卡片（REF-052）：整批都登记过后没有
+          可做的事，隐藏卡片；没有批次行（#1307 之前的旧批次）同样隐藏。
+          成功提示（上面 counts 的 Alert）在卡片外，整批登记成功后照常
+          显示。并发提交整批被 409 拒（#3281）不靠这张卡片，行为不变。 */}
+      {hasPendingLines ? (
         <BatchRecordForms
           lang={lang}
           submittingIntent={submittingBatchIntent}

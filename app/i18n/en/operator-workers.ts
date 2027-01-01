@@ -144,6 +144,7 @@ export default {
   "operator.workers.detail.reliability.recoveryTimedOut": "Warranty repair timed out",
   "operator.workers.detail.reliability.overturned":
     "Overturned, {n} points refunded",
+  "operator.workers.detail.reliability.overturnedBadge": "Overturned",
   "operator.workers.detail.reliability.empty": "No deductions yet.",
   "operator.workers.detail.reliability.lookback":
     "Only events in the last 90 days count.",
