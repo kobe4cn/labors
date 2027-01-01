@@ -29,7 +29,7 @@ import { userDisplayName } from "../operator/user-names";
 import { Button } from "../ui/button";
 import { Card, CardTitle } from "../ui/card";
 import { Field, Input } from "../ui/field";
-import { InvalidRoleNotice } from "../ui/invalid-role-notice";
+import { InvalidRolePage } from "../ui/invalid-role-notice";
 import { PageHeader } from "../ui/page-header";
 import {
   operatorNavItems,
@@ -142,16 +142,6 @@ export default function AccountPage() {
     return <InvalidRolePage lang={lang} />;
   }
   return <RoleAccountPage loaderData={data} />;
-}
-
-/** 角色无效时 /account 的整页内容（#3873）：与 / 的异常说明页同款，不带
- * 任何角色外壳。 */
-function InvalidRolePage({ lang }: { lang: Lang }) {
-  return (
-    <main className="container mx-auto flex flex-col items-center gap-6 px-4 py-24 text-center">
-      <InvalidRoleNotice lang={lang} />
-    </main>
-  );
 }
 
 /** 有效角色的账号页：姓名表单 + 本角色的外壳。 */

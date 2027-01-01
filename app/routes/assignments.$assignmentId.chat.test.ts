@@ -22,12 +22,14 @@ import type { Marketplace } from "../core/marketplace";
 import type { InMemoryChatStore } from "../core/chat";
 import { RecordingTranslator } from "../core/fakes/translation";
 import { preconditionOf } from "../core/marketplace/shared";
+import type { Assignment, UserRole } from "../core/ports";
 import type { Route } from "./+types/assignments.$assignmentId.chat";
-import { emptyAndLong } from "../test/malicious-inputs";
+import { allMaliciousStrings, emptyAndLong } from "../test/malicious-inputs";
 import { checkInOpensAt } from "../core/check-in-rejected";
 import {
   buttonTagsByName,
   formTags,
+  headingTagsByName,
   linkHrefsByName,
   unescapeEntities,
 } from "../test/markup";
@@ -42,6 +44,11 @@ import {
   workerRouteState,
   workerRouteTranslationModule,
 } from "../test/worker-routes";
+// lang.server 要排在 worker-routes 之后（同 worker.assignments.$assignmentId
+// 等文件）：它经 session.server 牵出被 mock 的服务端模块，放前面会在
+// worker-routes 初始化前触发 vi.mock 工厂（TDZ 报错）。
+import { t, type Lang } from "../i18n";
+import { serializeLangCookie } from "../i18n/lang.server";
 
 vi.mock("../db/repository.server", () => workerRouteRepositoryModule());
 vi.mock("../core/marketplace.server", () => workerRouteMarketplaceModule());
@@ -1528,17 +1535,23 @@ function fieldErrorTexts(markup: string): string[] {
   ].map((match) => unescapeEntities(match[1]!.replace(/<[^>]+>/g, "")));
 }
 
-/** createRoutesStub 的 hydrationData 直接注入 loaderData 锁住渲染路径
- * （写法同 worker.assignments.$assignmentId.test.ts 的 renderPage）。 */
-function renderChatPage(
-  Page: ComponentType,
-  hydration: {
-    lang: "en" | "zh-CN";
-    role: "worker" | "requester" | "operator";
-    /** #1536 3/3：loader 只对 Operator 下发本人名字，其余角色为 null；
-     * 缺省 null（非 Operator 外壳用不到）。 */
-    operatorName?: string | null;
-    canSend: boolean;
+/** renderChatPage 的注入数据（#3893 起带 invalidRole）：角色无效时只有
+ *  lang 与 invalidRole（与 loader 的无效分支同形），有效角色照旧带全字段。 */
+type ChatHydration =
+  | { lang: "en" | "zh-CN"; invalidRole: true }
+  | {
+      lang: "en" | "zh-CN";
+      /** 缺省 false（有效角色的用例不用写）。 */
+      invalidRole?: false;
+      /** 页面自己认白名单的用例（#3893）要注入白名单外的脏值，所以收
+       *  string 而不是三个角色字面量的联合。 */
+      role: string;
+      /** #1536 3/3：loader 只对 Operator 下发本人名字，其余角色为 null；
+       * 缺省 null（非 Operator 外壳用不到）。 */
+      operatorName?: string | null;
+      /** Operator 两档权限（决定导航与权限标签）；缺省 false（general）。 */
+      isFinance?: boolean;
+      canSend: boolean;
     readOnly: boolean;
     /** #2685 只读原因：loader 由 chatReadOnlyReason 推出，readOnly=true
      * 时非 null。缺省 null（canSend=true 的用例不用写）。 */
@@ -1558,7 +1571,52 @@ function renderChatPage(
     /** #3398 action 的字段错误数据：缺省 undefined（无字段错误）。
      * 400 不触发 revalidate，注入 actionData 即可复现字段下的错误提示。 */
     actionData?: Record<string, unknown>;
-  },
+  };
+
+/** createRoutesStub 的 hydrationData 直接注入 loaderData 锁住渲染路径
+ * （写法同 worker.assignments.$assignmentId.test.ts 的 renderPage）。 */
+function renderChatPage(
+  Page: ComponentType,
+  hydration: ChatHydration,
+): string {
+  if (hydration.invalidRole) {
+    return renderChatLoaderData(Page, {
+      lang: hydration.lang,
+      invalidRole: true,
+    });
+  }
+  return renderChatLoaderData(
+    Page,
+    {
+      lang: hydration.lang,
+      invalidRole: false,
+      role: hydration.role,
+      operatorName: hydration.operatorName ?? null,
+      isFinance: hydration.isFinance ?? false,
+      canSend: hydration.canSend,
+      readOnly: hydration.readOnly,
+      readOnlyReason: hydration.readOnlyReason ?? null,
+      noShowOverturned: hydration.noShowOverturned ?? false,
+      backHref: hydration.backHref ?? null,
+      messages: hydration.messages.map((m) => ({
+        id: m.id,
+        text: m.text,
+        translated: m.translated,
+        senderRole: "worker",
+        mine: m.mine,
+        sentAtText: "12 Jan 2027, 9:00 am",
+      })),
+    },
+    hydration.actionData,
+  );
+}
+
+/** 把 loader 数据原样交给页面渲染（#3893：角色无效时 loader 的返回值本身
+ *  就是要渲染的全部，loader 用例把真实返回值直接交给页面）。 */
+function renderChatLoaderData(
+  Page: ComponentType,
+  loaderData: unknown,
+  actionData?: Record<string, unknown>,
 ): string {
   const Stub = createRoutesStub([
     {
@@ -1571,31 +1629,9 @@ function renderChatPage(
     createElement(Stub, {
       initialEntries: ["/assignments/a-1/chat"],
       hydrationData: {
-        loaderData: {
-          page: {
-            lang: hydration.lang,
-            role: hydration.role,
-            operatorName: hydration.operatorName ?? null,
-            isFinance: false,
-            canSend: hydration.canSend,
-            readOnly: hydration.readOnly,
-            readOnlyReason: hydration.readOnlyReason ?? null,
-            noShowOverturned: hydration.noShowOverturned ?? false,
-            backHref: hydration.backHref ?? null,
-            messages: hydration.messages.map((m) => ({
-              id: m.id,
-              text: m.text,
-              translated: m.translated,
-              senderRole: "worker",
-              mine: m.mine,
-              sentAtText: "12 Jan 2027, 9:00 am",
-            })),
-          },
-        },
+        loaderData: { page: loaderData },
         actionData:
-          hydration.actionData === undefined
-            ? undefined
-            : { page: hydration.actionData },
+          actionData === undefined ? undefined : { page: actionData },
       },
     }),
   );
@@ -1811,5 +1847,337 @@ describe("/assignments/:assignmentId/chat 页面渲染", () => {
       "9f8e7d6c-5b4a-4c3d-8e7f-0a1b2c3d4e5f",
     );
     expect(markup).not.toContain("Unknown user");
+  });
+});
+
+// ─── 角色无效的已登录账号（#3893）──────────────────────────────────────────
+// users.role 是没有 CHECK 的 text 列，库里可能有白名单外的脏值。这类账号
+// 正好是这张单的当事人时（canViewAssignment 对本单 Worker / Requester 按
+// id 放行），之前 loader 把 role 原样下发、页面在 worker / requester 两个
+// 分支之后无条件渲染 OperatorShell（运营导航与权限标签）。现在 loader 只
+// 下发 invalidRole 布尔，页面渲染与 / 、/account 一致的异常说明与退出登录；
+// 不是当事人的仍是 403（可见性结果不变）。
+describe("角色无效的已登录账号（#3893）", () => {
+  const DIRTY_ROLE_ID = "dirty-role-1";
+  // 本文件没被别的夹具占用的号码（seedWorkerRouteUsers 用 01–04，
+  // operator-2 用 05，operator-zzz 用 09）。
+  const DIRTY_ROLE_PHONE = "+64210000007";
+  // 白名单外的脏值各代表一类：未知值、大小写不同、带空格、空串。恶意
+  // 输入（控制字符、反斜杠、非 ASCII 近形、超长串……）不在这里另抄一套，
+  // 用共用用例集，见下面 it.each(allMaliciousStrings) 那条。
+  const DIRTY_ROLES = [
+    ["未知值", "supervisor"],
+    ["大小写不同", "Operator"],
+    ["带空格", "operator "],
+    ["空串", ""],
+  ] as const;
+  // 对方发的一条消息：无效分支与异常说明页都不能带出它。
+  const PARTY_MESSAGE = "secret message between the parties";
+  // 各角色外壳独有的导航 href（以 app/ui/role-navs.ts 为准，同
+  // app/routes/account.test.ts）：外壳选错时本角色标志缺失、别的角色标志
+  // 出现。下面的对照用例先确认它们在各自外壳里确实渲染。
+  const SHELL_MARKS = {
+    worker: 'href="/worker/me"',
+    requester: 'href="/requester/jobs/new"',
+    operator: 'href="/operator/credentials"',
+  } as const;
+
+  /** 造脏值账号：repo.createUser 的类型只收 UserRole，脏值绕过类型传入
+   * （InMemory 仓库原样存储、不校验白名单，同 app/routes/account.test.ts）。 */
+  async function seedDirtyRoleUser(role: unknown): Promise<void> {
+    await workerRouteState.repo!.createUser({
+      id: DIRTY_ROLE_ID,
+      phone: DIRTY_ROLE_PHONE,
+      role: role as UserRole,
+    });
+  }
+
+  /** 让脏值账号成为当事人并种好对方账号：requester 时它发布 Job、
+   *  worker-1 抢单；worker 时 requester-1 发布、它抢单。 */
+  async function seedDirtyRoleParty(
+    party: "requester" | "worker",
+  ): Promise<Assignment> {
+    await seedWorkerRouteUsers(workerRouteState.repo!);
+    if (party === "requester") {
+      const job = await seedOpenJob(workerRouteState.repo!, snapshotOfPreset("moving"), {
+        requesterId: DIRTY_ROLE_ID,
+      });
+      return (await workerRouteState.repo!.claimJob(
+        job.id,
+        "worker-1",
+        new Date("2027-01-10T09:00:00Z"),
+      ))!;
+    }
+    const job = await seedOpenJob(
+      workerRouteState.repo!,
+      snapshotOfPreset("moving"),
+    );
+    return (await workerRouteState.repo!.claimJob(
+      job.id,
+      DIRTY_ROLE_ID,
+      new Date("2027-01-10T09:00:00Z"),
+    ))!;
+  }
+
+  /** 对方当事人发一条消息（走真实 action）：聊天里已经有内容。 */
+  async function seedPartyMessage(
+    assignmentId: string,
+    senderId: string,
+  ): Promise<void> {
+    const { action, commitLogin } = await loadChat();
+    const cookie = await commitLogin(new Request("http://x/"), senderId);
+    await action(
+      chatActionArgs(
+        assignmentId,
+        new URLSearchParams({ body: PARTY_MESSAGE }),
+        { Cookie: cookie },
+      ),
+    );
+  }
+
+  async function dirtyRoleCookie(lang: "en" | "zh-CN" = "en"): Promise<string> {
+    const { commitLogin } = await loadChat();
+    const cookie = await commitLogin(new Request("http://x/"), DIRTY_ROLE_ID);
+    return `${cookie}; ${await serializeLangCookie(lang)}`;
+  }
+
+  /** 外壳顶栏权限标签（app/ui/shell-operator.tsx 里只放标签文字的那个
+   *  span）出现的次数：按完整元素计数，不在整页文本里搜字。 */
+  function permissionBadgeCount(html: string, label: string): number {
+    return html.match(new RegExp(`<span[^>]*>${label}</span>`, "g"))?.length ?? 0;
+  }
+
+  function operatorNavLabelCount(html: string, lang: "en" | "zh-CN"): number {
+    return (
+      html.split(`aria-label="${t(lang, "operator.shell.navLabel")}"`).length - 1
+    );
+  }
+
+  /** 断言 html 是角色无效的异常说明页（#3893）：说明标题按元素断言且唯一
+   *  （#1101，后面的否定断言才不空过）、退出登录表单恰好一个；三个角色的
+   *  外壳都不在（导航标志、运营侧栏的 aria-label、两档权限标签）。 */
+  function expectInvalidRolePage(html: string, lang: "en" | "zh-CN"): void {
+    expect(
+      headingTagsByName(html, 1, t(lang, "common.home.invalidRole.title")),
+    ).toHaveLength(1);
+    // 整页只有这一个 h1：聊天页自己的标题不在。
+    expect(html.match(/<h1\b/g)).toHaveLength(1);
+    expect(html).toContain(t(lang, "common.home.invalidRole.body"));
+    // 退出登录入口：原生 form 整页 POST /logout（/logout 是 resource
+    // route），恰好一个，页面上没有第二个 <form>（发送表单不在）。按钮按
+    // 元素断言：zh-CN 的说明正文里也有「退出登录」四个字。
+    expect(formTags(html)).toEqual(['<form action="/logout" method="post">']);
+    expect(buttonTagsByName(html, t(lang, "common.ui.signOut"))).toHaveLength(1);
+
+    for (const mark of Object.values(SHELL_MARKS)) {
+      expect(html).not.toContain(mark);
+    }
+    expect(html).not.toContain('href="/operator/jobs"');
+    expect(operatorNavLabelCount(html, lang)).toBe(0);
+    expect(
+      permissionBadgeCount(html, t(lang, "common.operator.permission.general")),
+    ).toBe(0);
+    expect(
+      permissionBadgeCount(html, t(lang, "common.operator.permission.finance")),
+    ).toBe(0);
+  }
+
+  /** 断言 html 里没有聊天内容（#3893）：没有聊天页标题、消息列表、发送框
+   *  和发送按钮，也不带出当事人之间的消息。 */
+  function expectNoChatContent(html: string, lang: "en" | "zh-CN"): void {
+    expect(headingTagsByName(html, 1, t(lang, "chat.title"))).toHaveLength(0);
+    expect(html).not.toContain("<ul");
+    expect(html).not.toContain("<textarea");
+    expect(html).not.toContain('name="body"');
+    expect(buttonTagsByName(html, t(lang, "chat.send"))).toHaveLength(0);
+    expect(html).not.toContain(PARTY_MESSAGE);
+  }
+
+  // 页面请求与 .data 请求走同一个 loader（#339）：两种都只回语言与
+  // invalidRole，不带 role、operatorName、isFinance、canSend、backHref、
+  // messages 中的任何一个，序列化后也找不到脏 role 原值和聊天内容。
+  it.each([
+    ["本单 Requester", "requester", "worker-1"],
+    ["本单 Worker", "worker", "requester-1"],
+  ] as const)(
+    "脏值账号是%s（role=supervisor）：页面请求与 .data 请求都只回 lang 与 invalidRole",
+    async (_label, party, counterpart) => {
+      const { loader } = await loadChat();
+      await seedDirtyRoleUser("supervisor");
+      const { id: assignmentId } = await seedDirtyRoleParty(party);
+      await seedPartyMessage(assignmentId, counterpart);
+      const cookie = await dirtyRoleCookie();
+
+      for (const suffix of ["", ".data"]) {
+        const data = await loader(
+          chatLoaderArgs(assignmentId, { Cookie: cookie }, suffix),
+        );
+
+        expect(data).toEqual({ lang: "en", invalidRole: true });
+        // 键集合精确：toEqual 会忽略值为 undefined 的多余键，这里连键都不许有。
+        expect(Object.keys(data).sort()).toEqual(["invalidRole", "lang"]);
+        const serialized = JSON.stringify(data);
+        expect(serialized).not.toContain("supervisor");
+        expect(serialized).not.toContain(PARTY_MESSAGE);
+        expect(serialized).not.toContain(assignmentId);
+      }
+    },
+  );
+
+  it.each(DIRTY_ROLES)(
+    "角色是%s（%j）：同样只回 lang 与 invalidRole，不下发 role",
+    async (_label, role) => {
+      const { loader } = await loadChat();
+      await seedDirtyRoleUser(role);
+      const { id: assignmentId } = await seedDirtyRoleParty("requester");
+      const cookie = await dirtyRoleCookie();
+
+      const data = await loader(
+        chatLoaderArgs(assignmentId, { Cookie: cookie }),
+      );
+
+      expect(data).toEqual({ lang: "en", invalidRole: true });
+      expect(Object.keys(data).sort()).toEqual(["invalidRole", "lang"]);
+    },
+  );
+
+  // users.role 是没有 CHECK 的 text 列，一律按不可信输入对待。恶意输入用
+  // 共用用例集（app/test/malicious-inputs.ts），本文件不另抄一套：控制
+  // 字符（含 TAB / LF / CR / NUL）、斜杠与反斜杠、协议与 @、非 ASCII 近形
+  // 字符、空串 / 只有空白 / 10k 超长串，每一种都走一遍 loader——页面请求
+  // 与 .data 请求都只回语言与 invalidRole，原值不进返回值，也不抛。非字符
+  // 串（nonStrings）不在这里测：列是 NOT NULL 的 text，读出来只会是字符串，
+  // 非字符串的分支在 app/auth/role-home.test.ts 里。
+  it.each(allMaliciousStrings)(
+    "role 是恶意输入（$label）：页面请求与 .data 请求都只回 lang 与 invalidRole",
+    async ({ label, value }) => {
+      const { loader } = await loadChat();
+      await seedDirtyRoleUser(value);
+      const { id: assignmentId } = await seedDirtyRoleParty("requester");
+      const cookie = await dirtyRoleCookie();
+
+      for (const suffix of ["", ".data"]) {
+        const data = await loader(
+          chatLoaderArgs(assignmentId, { Cookie: cookie }, suffix),
+        );
+
+        // 全等加键集合精确：返回值里只有这两个字段，原值无处可藏。
+        expect(data, label).toEqual({ lang: "en", invalidRole: true });
+        expect(Object.keys(data).sort(), label).toEqual([
+          "invalidRole",
+          "lang",
+        ]);
+      }
+    },
+  );
+
+  // 判角色无效的位置在 listChatMessages 之后：非当事人的脏值账号保持 403
+  // （不改变任何权限结果，也不暴露 id 是否存在）。
+  it("脏值账号不是本单当事人：页面请求 403，.data 请求同样 403（可见性结果不变）", async () => {
+    const { loader } = await loadChat();
+    await seedWorkerRouteUsers(workerRouteState.repo!);
+    await seedDirtyRoleUser("supervisor");
+    const { assignment } = await seedGrabbedAssignment();
+    const cookie = await dirtyRoleCookie();
+
+    for (const suffix of ["", ".data"]) {
+      const caught = await catchThrown(() =>
+        loader(chatLoaderArgs(assignment.id, { Cookie: cookie }, suffix)),
+      );
+      expect((caught as { init?: ResponseInit }).init?.status).toBe(403);
+    }
+  });
+
+  it.each([{ lang: "en" as Lang }, { lang: "zh-CN" as Lang }])(
+    "$lang：loader 数据交给页面后只有异常说明与退出登录，没有角色外壳、权限标签和聊天内容",
+    async ({ lang }) => {
+      const { loader, Page } = await loadChat();
+      await seedDirtyRoleUser("supervisor");
+      const { id: assignmentId } = await seedDirtyRoleParty("requester");
+      await seedPartyMessage(assignmentId, "worker-1");
+
+      const data = await loader(
+        chatLoaderArgs(assignmentId, { Cookie: await dirtyRoleCookie(lang) }),
+      );
+      expect(data).toEqual({ lang, invalidRole: true });
+
+      const html = renderChatLoaderData(Page, data);
+
+      expectInvalidRolePage(html, lang);
+      expectNoChatContent(html, lang);
+      // 脏 role 原值与顶栏显示名都不进这种异常说明页。
+      expect(html).not.toContain("supervisor");
+      expect(html).not.toContain(DIRTY_ROLE_ID);
+    },
+  );
+
+  // 页面自己也认白名单，不依赖 loader 已经按 invalidRole 拦过：loader 侧的
+  // 判断哪天被改坏，白名单外的 role 带着 invalidRole: false 到达页面时，
+  // 也不能回落到运营端外壳（OperatorShell 只在 role === "operator" 时渲染，
+  // 没有「其余全部」的默认分支）。所以绕过 loader、直接把这样的数据交给
+  // 页面渲染。
+  it.each(DIRTY_ROLES)(
+    "页面自己认白名单：loader 数据里的角色是%s 却没标 invalidRole 时，同样只给异常说明，不进运营端外壳",
+    async (_label, role) => {
+      const { Page } = await loadChat();
+
+      const html = renderChatPage(Page, {
+        lang: "en",
+        invalidRole: false,
+        role,
+        // 按「改坏的 loader」造数：有效角色才会有的字段都带上。
+        operatorName: "Dirty Role",
+        isFinance: true,
+        canSend: true,
+        readOnly: false,
+        backHref: "/requester/jobs/job-1",
+        messages: [{ id: "m-1", text: PARTY_MESSAGE, mine: false }],
+      });
+
+      // 先断言说明在场且唯一，后面的否定断言才不空过（#1101）。
+      expectInvalidRolePage(html, "en");
+      expectNoChatContent(html, "en");
+      // 顶栏显示名（Operator 外壳才用）不进这种异常说明页。
+      expect(html).not.toContain("Dirty Role");
+    },
+  );
+
+  // 对照（上面否定断言的依据）：三个有效角色照常进各自的外壳，各自的外壳
+  // 标志确实渲染；Operator 两档权限的导航 aria-label 与权限标签各一个。
+  it("对照：三个有效角色照常进各自的外壳，Operator 两档权限标签都在", async () => {
+    const { Page } = await loadChat();
+    const render = (role: "worker" | "requester" | "operator", isFinance = false) =>
+      renderChatPage(Page, {
+        lang: "en",
+        role,
+        operatorName: "Ops Alice",
+        isFinance,
+        canSend: role !== "operator",
+        readOnly: false,
+        messages: [{ id: "m-1", text: PARTY_MESSAGE, mine: false }],
+      });
+
+    const worker = render("worker");
+    expect(worker).toContain(SHELL_MARKS.worker);
+    expect(worker).not.toContain(SHELL_MARKS.requester);
+    expect(worker).not.toContain(SHELL_MARKS.operator);
+    expect(worker).toContain("<textarea");
+
+    const requester = render("requester");
+    expect(requester).toContain(SHELL_MARKS.requester);
+    expect(requester).not.toContain(SHELL_MARKS.worker);
+    expect(requester).not.toContain(SHELL_MARKS.operator);
+    expect(requester).toContain("<textarea");
+
+    const general = render("operator");
+    expect(general).toContain(SHELL_MARKS.operator);
+    expect(general).toContain(PARTY_MESSAGE);
+    expect(operatorNavLabelCount(general, "en")).toBe(1);
+    expect(permissionBadgeCount(general, "General")).toBe(1);
+    expect(permissionBadgeCount(general, "Finance")).toBe(0);
+
+    const finance = render("operator", true);
+    expect(operatorNavLabelCount(finance, "en")).toBe(1);
+    expect(permissionBadgeCount(finance, "Finance")).toBe(1);
   });
 });
