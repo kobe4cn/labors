@@ -6,10 +6,10 @@
 // 只有这一行、行里不出现手机号，输入时多带的空白不回显 → 不存在的词
 // 显示空态 → 清空后提交恢复全部 → 再按显示名搜回那一行，点名字进详情：
 // Ban 历史的 Unban 行到期列是「—」，Reliability 扣分记录里已撤销的
-// No-show 行带「Overturned」徽章并弱化。截图按 1440×900 桌面视口、经
-// takeShot（testInfo.outputPath + 附件）写进 test output：带搜索词的
-// 列表、工人详情各一张，中英文各一套。详情页比一屏高，整页截图一张
-// 图里扣分记录和 Ban 历史都在。
+// No-show 行带「Overturned」徽章并弱化。截图按 1440×900 桌面视口写进
+// test output（testInfo.outputPath + 附件），中英文各一套：带搜索词的
+// 列表一张（takeShot 整页，这页正好一屏）；详情页比一屏高，Ban 历史、
+// 扣分记录两个区块各一张 1440×900 的视口图（takeSectionShot）。
 //
 // 种子里没有带显示名的 Worker、没有已撤销扣分，本 spec 自己造：Worker
 //（下 Ban 再解除，仓库层写法同 main-flow 的 Ban 夹具）、一条已撤销的
@@ -19,7 +19,13 @@
 // 专用的 Requester（e2e 约定：不占共享种子 Requester）。走通约束：登录后
 // 不许直接输网址，只走导航和页面点击；「直接打开分享链接」「中文截图」
 // 另开 page（新 page 不带这条约束）。
-import { expect, test, type Page } from "@playwright/test";
+import {
+  expect,
+  test,
+  type Locator,
+  type Page,
+  type TestInfo,
+} from "@playwright/test";
 
 import { formatDayKey, localDayKey } from "../app/i18n/datetime";
 import { preconditionOf } from "../app/core/marketplace/shared";
@@ -28,6 +34,7 @@ import { PostgresDisputeStore } from "../app/db/postgres-dispute-store";
 
 import { disputes, pool, repo } from "./support/db";
 import { grab, publishE2eJob } from "./support/flow";
+import { pngSize } from "./support/job-map";
 import { switchLang } from "./support/lang";
 import { login } from "./support/login";
 import { clickNav, forbidDirectNavigation } from "./support/navigation";
@@ -277,19 +284,9 @@ test("Operator 从导航进 Workers：搜索显示名只剩匹配行、URL 带 ?
 
     // 9. 扣分记录：恰好一行已撤销的 No-show，种类格带「Overturned」徽章，
     //    整行弱化，分值处是已还分而不是 −40。
-    const reliability = page
-      .locator("div")
-      .filter({
-        has: page.getByRole("heading", {
-          level: 2,
-          name: "Reliability",
-          exact: true,
-        }),
-      })
-      .filter({ has: page.getByRole("table") })
-      .last()
-      .getByRole("table");
-    const reliabilityRows = reliability.locator("tbody tr");
+    const reliabilityRows = sectionOf(page, "Reliability")
+      .getByRole("table")
+      .locator("tbody tr");
     await expect(reliabilityRows).toHaveCount(1);
     const overturnedCells = reliabilityRows.nth(0).getByRole("cell");
     await expect(overturnedCells.nth(0)).toContainText("No-show");
@@ -307,10 +304,20 @@ test("Operator 从导航进 Workers：搜索显示名只剩匹配行、URL 带 ?
     await expect(overturnedCells.nth(2)).toHaveText(
       "Overturned, 40 points refunded",
     );
-    // 详情页比一屏高（扣分记录在中段、Ban 历史贴底），一张 1440×900
-    // 的视口图装不下两个区块：takeShot 截整页（宽 1440），两个区块都在
-    // 这一张里，不按区块各截一张（整页图会一模一样）。
-    await takeShot(testInfo, "3806-worker-detail-desktop-en.png", page);
+    // 详情页比一屏高：takeShot 的整页图是 1440×1495，不是票面的 1440×900。
+    // Ban 历史、扣分记录两个区块各对准截一张 1440×900 的视口图。
+    await takeSectionShot(
+      testInfo,
+      "3806-worker-detail-ban-history-desktop-en.png",
+      page,
+      sectionOf(page, "Ban history"),
+    );
+    await takeSectionShot(
+      testInfo,
+      "3806-worker-detail-reliability-desktop-en.png",
+      page,
+      sectionOf(page, "Reliability"),
+    );
 
     // 10. 中文各截一张（MASTER.md 第 10 节：改页面的票中英文各一张）：
     //     另开 page 切到 zh-CN 后打开同一个分享链接，再点进详情。
@@ -336,7 +343,18 @@ test("Operator 从导航进 Workers：搜索显示名只剩匹配行、URL 带 ?
       await expect(
         zhPage.getByText("已撤销，已还 40 分", { exact: true }),
       ).toHaveCount(1);
-      await takeShot(testInfo, "3806-worker-detail-desktop-zh-CN.png", zhPage);
+      await takeSectionShot(
+        testInfo,
+        "3806-worker-detail-ban-history-desktop-zh-CN.png",
+        zhPage,
+        sectionOf(zhPage, "Ban 历史"),
+      );
+      await takeSectionShot(
+        testInfo,
+        "3806-worker-detail-reliability-desktop-zh-CN.png",
+        zhPage,
+        sectionOf(zhPage, "Reliability"),
+      );
     } finally {
       await zhPage.close();
     }
@@ -345,12 +363,51 @@ test("Operator 从导航进 Workers：搜索显示名只剩匹配行、URL 带 ?
   }
 });
 
-/** Ban 历史区块里的行（#2820 起详情页上还有 Reliability 明细表，不能数全页 tbody tr）。 */
-function banHistoryRows(page: Page, title: string) {
+/**
+ * 详情页上「二级标题 + 它下面那张表」的区块容器（#2820 起详情页上还有
+ * Reliability 明细表，行要按区块数，不能数全页 tbody tr）。
+ */
+function sectionOf(page: Page, title: string) {
   return page
     .locator("div")
     .filter({ has: page.getByRole("heading", { name: title, level: 2 }) })
     .filter({ has: page.getByRole("table") })
-    .last()
-    .locator("tbody tr");
+    .last();
+}
+
+/** Ban 历史区块里的行。 */
+function banHistoryRows(page: Page, title: string) {
+  return sectionOf(page, title).locator("tbody tr");
+}
+
+/**
+ * 区块视口截图：票面的 1440×900 指视口尺寸。takeShot 会把视口拉高截
+ * 整页（详情页 1440×1495），这里不拉高——先把区块滚进视口，截当前视口，
+ * 断言区块整个落在视口里、图片正好 1440×900（截成整页、或区块还在视口外
+ * 都会红），再挂成附件。
+ */
+async function takeSectionShot(
+  testInfo: TestInfo,
+  name: string,
+  page: Page,
+  section: Locator,
+): Promise<void> {
+  await section.scrollIntoViewIfNeeded();
+  const box = await section.boundingBox();
+  expect(box, `${name}：区块量不到`).not.toBeNull();
+  expect(box!.y, `${name}：区块顶 ${box!.y} 应在视口内`).toBeGreaterThanOrEqual(
+    0,
+  );
+  expect(
+    box!.y + box!.height,
+    `${name}：区块底 ${box!.y + box!.height} 应 ≤ 视口高 ${DESKTOP.height}`,
+  ).toBeLessThanOrEqual(DESKTOP.height);
+  const file = testInfo.outputPath(name);
+  await page.screenshot({ path: file });
+  const size = await pngSize(file);
+  expect(size, name).toEqual(DESKTOP);
+  await testInfo.attach(name.replace(/\.png$/, ""), {
+    path: file,
+    contentType: "image/png",
+  });
 }
