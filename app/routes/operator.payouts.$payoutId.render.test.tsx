@@ -3,7 +3,8 @@
 // 旧批次的空态与中英文文案；#1441 起还有逐行登记——待转账行的两个登记
 // 表单、已登记行的操作人 / 时间 / 流水号或原因、登记被拒的固定提示；
 // #1442 起表格上方有全批登记的两个表单与「已登记 N 行，跳过 M 行」的
-// 结果提示；#1605 起账号不在登记范围内的行在账号格标出提示。写法照
+// 结果提示；REF-052 起整批都登记过后不再渲染全批登记卡片；#1605 起账号
+// 不在登记范围内的行在账号格标出提示。写法照
 // app/routes/operator.payouts.render.test.tsx
 //（createRoutesStub + hydrationData）；组件渲染不碰库，无需 mock——门禁、
 // 404 与 loader 下发的字段在 operator.payouts.$payoutId.test.ts。
@@ -814,10 +815,18 @@ describe("批次明细页：逐行登记的 zh-CN 文案", () => {
   });
 });
 
-/** 全部行都已登记过的批次（没有待转账的行）：全批登记照样可以提交。 */
+/** 全部行都已登记过的批次（没有待转账的行）：全批登记卡片不再显示
+ *  （REF-052）。 */
 const ALL_RECORDED: LoaderData = {
   ...WITH_LINES,
   lines: [WITH_LINES.lines[1]!, FAILED_LINE],
+};
+
+/** 部分行已登记的批次：一行待转账、一行登记过。卡片照常显示（还有可
+ *  登记的行）。 */
+const PARTIALLY_RECORDED: LoaderData = {
+  ...WITH_LINES,
+  lines: [WITH_LINES.lines[0]!, FAILED_LINE],
 };
 
 /** 页面上全批登记的两个表单：各带自己的 hidden intent 和一个输入框，不
@@ -884,12 +893,28 @@ describe("批次明细页：全批登记（#1442）", () => {
     );
   });
 
-  it("所有行都已登记过：全批登记的两个表单照样显示，表格里没有行内表单", () => {
+  it("所有行都已登记过：批次行表格照常渲染，不再有「Record the whole batch」卡片和它的两个表单", () => {
     const html = renderBatch(ALL_RECORDED);
 
-    expect(forms(html)).toEqual(BATCH_FORMS);
+    // 先断言目标区域存在（#1101）：批次行表格（九列表头 + 两行数据）
+    // 照常渲染，只是卡片消失。
+    expect(headers(html)).toHaveLength(9);
     expect(rowHtmls(html)).toHaveLength(2);
-    expect(rowHtmls(html).join("")).not.toMatch(/<form\b/);
+    expect(html).toContain("Batch lines");
+    // 卡片和它的两个表单都不渲染。
+    expect(html).not.toContain("Record the whole batch");
+    expect(forms(html)).toEqual([]);
+  });
+
+  it("部分行已登记：还有待登记行，全批登记卡片照常显示", () => {
+    const html = renderBatch(PARTIALLY_RECORDED);
+
+    const all = forms(html);
+    // 全批的两个表单在前，待登记那一行的两个行内表单在表格里。
+    expect(all).toHaveLength(4);
+    expect(all.slice(0, 2)).toEqual(BATCH_FORMS);
+    expect(html).toContain("Record the whole batch");
+    expect(rowHtmls(html)).toHaveLength(2);
   });
 
   it("旧批次（没有批次行）：没有全批登记的表单", () => {
