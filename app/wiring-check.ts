@@ -39,6 +39,8 @@ export const COMMAND_EXEMPTIONS: Readonly<Record<string, string>> = {
   listOpenJobs: "永久豁免：只读查询，不产生业务效果；只有 scripts/smoke-prod.ts 的泄露检查（#802）在调",
   listOpenJobsWithRequesterRating:
     "#3089：/worker/jobs 改用分页版（listOpenJobsPageWithRequesterRating）后，全量版暂无路由调用方；保留实现与 commands.test.ts 的单测，后续票采用或删除该方法时删掉本项",
+  searchWorkersWithBan:
+    "#3806：#3805 只做存储与命令层，/operator/workers?q= 的路由与搜索框由 #3806 接上，接上时删掉本项",
 };
 
 // 页面豁免名单：键是路由表里的路径（含 :param），值是补入口的票号或永久豁免的原因。
