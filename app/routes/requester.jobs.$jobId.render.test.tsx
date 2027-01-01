@@ -5284,7 +5284,7 @@ describe("/requester/jobs/:jobId 渲染：Variation（#602，en）", () => {
     ).toHaveLength(0);
   });
 
-  it("已过期（未付款）：显示「Expired (unpaid)」与说明，无操作按钮（#3760）", () => {
+  it("已过期（未付款）：显示「Expired (unpaid)」与说明，无操作按钮（#3761）", () => {
     const html = renderDetail({
       ...DETAIL,
       status: "checkedIn",
@@ -5318,7 +5318,7 @@ describe("/requester/jobs/:jobId 渲染：Variation（#602，en）", () => {
     expect(cards[0]).not.toContain("Rejected");
   });
 
-  it("已过期（未付款）与已批准金额并存：#variation 锚点仍只有一处（#3760）", () => {
+  it("已过期（未付款）与已批准金额并存：#variation 锚点仍只有一处（#3761）", () => {
     const html = renderDetail({
       ...DETAIL,
       status: "checkedIn",
@@ -5614,7 +5614,7 @@ describe("/requester/jobs/:jobId 渲染：Variation（#602，zh-CN）", () => {
     expect(html).not.toContain(">拒绝</button>");
   });
 
-  it("已过期（未付款）：显示「已过期（未付款）」与说明，无操作按钮（#3760）", () => {
+  it("已过期（未付款）：显示「已过期（未付款）」与说明，无操作按钮（#3761）", () => {
     const html = renderDetail(
       {
         ...DETAIL,
