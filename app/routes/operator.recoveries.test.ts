@@ -18,6 +18,7 @@ import {
 } from "../core/fakes";
 import { PRESET_CATEGORIES } from "../core/category";
 import { countingProxy } from "../test/counting-proxy";
+import { withoutIds } from "../test/without-ids";
 import { formatDateTime } from "../i18n/datetime";
 
 const state = vi.hoisted(() => ({
@@ -1121,9 +1122,12 @@ describe("/operator/recoveries action：三个 intent 补写审计（#3282，ADR
       reason: "协商减免",
       occurredAt: new Date(NOW.getTime()),
     });
-    // 审计只放 ID 与理由：金额不进审计（#3282 Watch out）。
-    expect(JSON.stringify(rows[0])).not.toContain("2000");
-    expect(JSON.stringify(rows[0])).not.toContain("20.00");
+    // 审计只放 ID 与理由：金额不进审计（#3282 Watch out）。行里有
+    // 随机 id（audit id、处理记录 id），先去掉再查，否则 id 碰巧含
+    // 同样数字会误报（#3853）。
+    const dumped = withoutIds(JSON.stringify(rows[0]), id, recorded!.id);
+    expect(dumped).not.toContain("2000");
+    expect(dumped).not.toContain("20.00");
   });
 
   it("收回成功：审计动作是 recovery.collect，对象指向这一次的处理记录", async () => {

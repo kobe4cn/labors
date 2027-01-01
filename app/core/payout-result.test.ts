@@ -8,6 +8,8 @@
 
 import { describe, expect, it, vi } from "vitest";
 
+import { withoutIds } from "../test/without-ids";
+
 import { balances } from "./ledger";
 import {
   FakeClock,
@@ -993,7 +995,13 @@ describe("recordPayoutBatchResult：全批登记（验收 2，#1440）", () => {
       { lineId: third.id, workerId: third.workerId },
     ]);
     // 只放 id：金额、流水号、原因不进明细（审计只放 ID，#27 红线）。
-    const dumped = JSON.stringify(detailed.recordedLines);
+    // 明细里的 lineId 是随机 id，先去掉再查，否则 id 碰巧含同样数字会
+    // 误报（#3853）。
+    const dumped = withoutIds(
+      JSON.stringify(detailed.recordedLines),
+      second.id,
+      third.id,
+    );
     expect(dumped).not.toContain("10000");
     expect(dumped).not.toContain("5000");
     expect(dumped).not.toContain("TRF");

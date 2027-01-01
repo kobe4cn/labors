@@ -41,6 +41,7 @@ import { MAX_REJECTION_REASON_LENGTH } from "../core/acceptance";
 import { formatDateTime } from "../i18n/datetime";
 import { formatNzd } from "../i18n/money";
 import { countingProxy } from "../test/counting-proxy";
+import { withoutIds } from "../test/without-ids";
 import { workerEarnings } from "../worker/earnings";
 
 vi.mock("../db/repository.server", () => payoutRouteRepositoryModule());
@@ -2019,7 +2020,9 @@ describe("/operator/payouts/:payoutId 登记：补写审计（#3281，ADR 0027�
       occurredAt: new Date(PAYOUT_ROUTE_NOW.getTime()),
     });
     // 审计只放 ID（#27 红线）：行金额（10000 分）与银行流水号不出现。
-    const dumped = JSON.stringify(rows);
+    // 行里有随机 id（audit id、line id），先去掉再查，否则 id 碰巧含
+    // 同样数字会误报（#3853）。
+    const dumped = withoutIds(JSON.stringify(rows), id, line.id);
     expect(dumped).not.toContain("10000");
     expect(dumped).not.toContain("TX123");
   });

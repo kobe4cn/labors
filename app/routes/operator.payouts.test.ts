@@ -37,6 +37,7 @@ import { MAX_ADDITIONAL_BONUS_REASON_LENGTH } from "../core/additional-bonus";
 import { balances } from "../core/ledger";
 import { pendingPayables } from "../core/payout-summary";
 import { countingProxy } from "../test/counting-proxy";
+import { withoutIds } from "../test/without-ids";
 import { saveWorkerBankAccountFixture } from "../test/worker-routes";
 import { formatDateTime } from "../i18n/datetime";
 import { serializeLangCookie } from "../i18n/lang.server";
@@ -2308,8 +2309,11 @@ describe("/operator/payouts action：执行打款补写审计（#3268，ADR 0027
         reason: null,
         occurredAt: new Date(NOW.getTime()),
       });
-      expect(JSON.stringify(row)).not.toContain("10000");
-      expect(JSON.stringify(row)).not.toContain("account");
+      // 行里有随机 id（audit id、payout id），先去掉再查金额，否则
+      // id 碰巧含同样数字会误报（#3853）。
+      const dumped = withoutIds(JSON.stringify(row), id, row.object!.id);
+      expect(dumped).not.toContain("10000");
+      expect(dumped).not.toContain("account");
     }
   });
 
@@ -2472,30 +2476,42 @@ describe("/operator/payouts action：发放 Additional Bonus 补写审计（#326
   it("发放成功：恰好 1 条审计，操作人、主体（workerId）、对象（additionalBonus / 新建 bonus id）、理由 = 表单理由，逐字段核对", async () => {
     const { operatorPayouts, cookie } = await setupBonus();
 
-    const result = (await operatorPayouts.action(
-      actionArgs({ Cookie: cookie }, { body: bonusBody() }),
-    )) as { data: { intent: string; granted: boolean }; init?: ResponseInit };
+    // 审计 id 与 bonus id 都来自全局 crypto.randomUUID：固定成以 2500
+    // 结尾，复现 #3853 的偶发误报——id 本身带和金额相同的数字串。
+    const uuidSpy = vi
+      .spyOn(crypto, "randomUUID")
+      .mockReturnValue("00000000-0000-4000-8000-000000002500");
+    try {
+      const result = (await operatorPayouts.action(
+        actionArgs({ Cookie: cookie }, { body: bonusBody() }),
+      )) as { data: { intent: string; granted: boolean }; init?: ResponseInit };
 
-    expect(result.init?.status ?? 200).toBe(200);
-    expect(result.data).toEqual({ intent: "grantBonus", granted: true });
+      expect(result.init?.status ?? 200).toBe(200);
+      expect(result.data).toEqual({ intent: "grantBonus", granted: true });
 
-    const [bonus] = await state.repo!.listAdditionalBonuses();
-    expect(bonus).toBeDefined();
-    const { rows, total } = await auditRows();
-    expect(total).toBe(1);
-    const { id, ...rest } = rows[0]!;
-    expect(id).toMatch(AUDIT_ID_RE);
-    expect(rest).toEqual({
-      actor: { kind: "user", userId: "operator-1" },
-      action: "additionalBonus.grant",
-      subject: { type: "user", id: "worker-1" },
-      object: { type: "additionalBonus", id: bonus!.id },
-      scopeOrganizationId: null,
-      reason: "Weekend overtime",
-      occurredAt: new Date(NOW.getTime()),
-    });
-    // 审计只放 ID 与理由：金额不进审计（#3268 Watch out）。
-    expect(JSON.stringify(rows[0])).not.toContain("2500");
+      const [bonus] = await state.repo!.listAdditionalBonuses();
+      expect(bonus).toBeDefined();
+      const { rows, total } = await auditRows();
+      expect(total).toBe(1);
+      const { id, ...rest } = rows[0]!;
+      expect(id).toMatch(AUDIT_ID_RE);
+      expect(rest).toEqual({
+        actor: { kind: "user", userId: "operator-1" },
+        action: "additionalBonus.grant",
+        subject: { type: "user", id: "worker-1" },
+        object: { type: "additionalBonus", id: bonus!.id },
+        scopeOrganizationId: null,
+        reason: "Weekend overtime",
+        occurredAt: new Date(NOW.getTime()),
+      });
+      // 审计只放 ID 与理由：金额不进审计（#3268 Watch out）。行里有
+      // 随机 id，先去掉再查，否则 id 碰巧含同样数字会误报（#3853）。
+      expect(
+        withoutIds(JSON.stringify(rows[0]), id, rows[0]!.object!.id),
+      ).not.toContain("2500");
+    } finally {
+      uuidSpy.mockRestore();
+    }
   });
 
   it("表单校验失败（缺 workerId，400）：不写审计", async () => {
