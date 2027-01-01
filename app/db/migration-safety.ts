@@ -89,6 +89,13 @@ const FORBIDDEN: ReadonlyArray<[string, RegExp]> = [
  *   Job 补推一次。只写本迁移新加的列（原值全是 NULL，不改写已有数据），
  *   只写边界 ≤ now() 的行；边界未到的保持 NULL、跨过时照常推。两句逐条
  *   精确放行、只在 0113_ 文件里生效。
+ * - 0136（#3779，#3685 拆 1，票面验收标准「已有 status='applied' 的行回填
+ *   applied_at = updated_at」）：给 top_ups 同一迁移新加的可空列 applied_at
+ *   （补付生效时间）回填。资金来源改按 applied_at 认定已生效，存量已生效
+ *   的行不回填的话上线后会从资金来源里消失、退不出去。只写本迁移新加的
+ *   列（原值全是 NULL，不改写已有数据），只写 status = 'applied' 的行；
+ *   pending / void / refunded 的保持 NULL。精确放行这一句、只在 0136_
+ *   文件里生效。
  * - 0122（#3315，AUD-014，人在票评论决定「A」）：audit_log 加挡全表清空
  *   （TRUNCATE）的语句级触发器。触发器的事件语法 BEFORE TRUNCATE ON
  *   本身含有 TRUNCATE 这个词，会被上面第二条规则扫出；语句只新建触发器、
@@ -175,6 +182,11 @@ const WHITELIST: ReadonlyArray<{ filePrefix: string; statement: string }> = [
     filePrefix: "0113_",
     statement:
       'UPDATE "job_open_phases" SET "priority_pushed_at" = "priority_until" WHERE "priority_until" <= now()',
+  },
+  {
+    filePrefix: "0136_",
+    statement:
+      'UPDATE "top_ups" SET "applied_at" = "updated_at" WHERE "status" = \'applied\'',
   },
   {
     filePrefix: "0122_",

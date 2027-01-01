@@ -1,5 +1,5 @@
 import { spawnSync } from "node:child_process";
-import { readFileSync } from "node:fs";
+import { readdirSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { Client, Pool, type PoolClient } from "pg";
@@ -1207,6 +1207,84 @@ describePg("迁移", () => {
     );
     expect((await new PostgresRepository(pool).getUser("late-lang-tw"))?.lang).toBe("zh-CN");
     await truncateAll(pool);
+  });
+
+  it("迁移：top_ups 新增可空列 applied_at，已有 status='applied' 的行回填成 updated_at，pending / void / refunded 的行保持 NULL，其他列不变（#3779）", async () => {
+    // beforeAll 的 runMigrations 已经加过这一列；这里在事务里把它删掉，
+    // 还原迁移之前的形状，对造出来的存量行重放迁移原文（写法同 0063 的
+    // 用例）。PG 的 DDL 可以回滚，finally 里 ROLLBACK 恢复原状。按内容
+    // 找迁移而不是按编号：落地前 rebase 后编号可能变。
+    const files = readdirSync("drizzle").filter(
+      (name) =>
+        name.endsWith(".sql") &&
+        readFileSync(`drizzle/${name}`, "utf8").includes(
+          'ALTER TABLE "top_ups" ADD COLUMN "applied_at"',
+        ),
+    );
+    expect(files, "drizzle/ 下应有且只有一个给 top_ups 加 applied_at 的迁移").toHaveLength(1);
+    const statements = readFileSync(`drizzle/${files[0]}`, "utf8")
+      .split("--> statement-breakpoint")
+      .map((statement) => statement.trim());
+    const client = await pool.connect();
+    try {
+      await client.query("BEGIN");
+      await client.query("ALTER TABLE top_ups DROP COLUMN applied_at");
+      await client.query(`
+        INSERT INTO users (id, phone, role, created_at) VALUES
+          ('migration-topup-requester', '+64219999015', 'requester', '2026-12-01T10:00:00Z');
+        INSERT INTO jobs (id, requester_id, title, description, price, status, time_window_start, time_window_end, published_at) VALUES
+          ('migration-topup-job', 'migration-topup-requester', '搬桌子', '{"text":"搬桌子","lang":"zh-CN"}', 10000, 'open', '2026-12-02T09:00:00Z', '2026-12-02T12:00:00Z', '2026-12-01T10:05:00Z');
+        INSERT INTO top_ups (id, job_id, kind, new_price, amount, fee, payment_intent_id, status, refund_reference, created_at, updated_at) VALUES
+          ('migration-topup-applied', 'migration-topup-job', 'price_change', 12000, 2000, 106, 'pi_migration_topup_applied', 'applied', NULL, '2026-12-20T09:00:00Z', '2026-12-20T09:30:00Z'),
+          ('migration-topup-pending', 'migration-topup-job', 'price_change', 12000, 2000, 106, 'pi_migration_topup_pending', 'pending', NULL, '2026-12-21T09:00:00Z', '2026-12-21T09:00:00Z'),
+          ('migration-topup-void', 'migration-topup-job', 'price_change', 12000, 2000, 106, 'pi_migration_topup_void', 'void', NULL, '2026-12-21T10:00:00Z', '2026-12-21T10:05:00Z'),
+          ('migration-topup-refunded', 'migration-topup-job', 'price_change', 12000, 2000, 106, 'pi_migration_topup_refunded', 'refunded', 're_migration_topup', '2026-12-21T11:00:00Z', '2026-12-21T11:05:00Z');
+      `);
+      // 迁移前整行留底（此时表里还没有 applied_at 列）。测试库里可能还有
+      // 别的用例留下的行，一并留底：回填只按 status 判定，与行是谁插的无关
+      const before = await client.query("SELECT * FROM top_ups ORDER BY id");
+      const mine = (rows: Record<string, unknown>[]) =>
+        rows.filter((row) => String(row.id).startsWith("migration-topup-"));
+      expect(mine(before.rows).map((row) => row.status)).toEqual([
+        "applied",
+        "pending",
+        "refunded",
+        "void",
+      ]);
+      for (const statement of statements) {
+        await client.query(statement);
+      }
+
+      const after = await client.query("SELECT * FROM top_ups ORDER BY id");
+      // 整行逐字段比对：applied 行只多出 applied_at = updated_at，其余三行
+      // 只多出 NULL，别的列（含 updated_at、refund_reference）都不变
+      expect(after.rows).toEqual(
+        before.rows.map((row) => ({
+          ...row,
+          applied_at: row.status === "applied" ? row.updated_at : null,
+        })),
+      );
+      const byId = new Map(mine(after.rows).map((row) => [row.id, row]));
+      expect(byId.get("migration-topup-applied")?.applied_at).toEqual(
+        new Date("2026-12-20T09:30:00Z"),
+      );
+      expect(
+        ["pending", "refunded", "void"].map(
+          (suffix) => byId.get(`migration-topup-${suffix}`)?.applied_at,
+        ),
+      ).toEqual([null, null, null]);
+      // 列可空：之后的行不写 applied_at 也落得进去
+      const column = await client.query(
+        `SELECT data_type, is_nullable FROM information_schema.columns
+         WHERE table_name = 'top_ups' AND column_name = 'applied_at'`,
+      );
+      expect(column.rows).toEqual([
+        { data_type: "timestamp with time zone", is_nullable: "YES" },
+      ]);
+    } finally {
+      await client.query("ROLLBACK").catch(() => {});
+      client.release();
+    }
   });
 
   it("迁移 0063：还有未加密的行时守卫中止（报错文案完整、明文仍在）；补上密文和掩码后跑成功，明文列删除（#1669）", async () => {
@@ -22844,8 +22922,10 @@ describePg("backfillRefund：逐项校验与写入", () => {
   // 拆分路径的第一笔就没落下记录时还没有 parts：路径按分录定（分录 at
   // 之前已 applied、带 PI 的 Top-up），口径同 refund-dispatch（#2118 代理验收）。
   it("分录产生前这单已有生效的 Top-up（还没有 parts）：拒绝且两张表都不写", async () => {
+    // 直写的 applied 行带上 applied_at（= updated_at，同迁移 0136 的回填，
+    // #3779）：补录改按 applied_at 认定已生效（#3780）后它仍是已生效的 Top-up
     await pool.query(
-      "INSERT INTO top_ups (id, job_id, kind, new_price, amount, fee, payment_intent_id, status, created_at, updated_at) VALUES ('rb-tu1', 'rb-j1', 'price_change', 12000, 2000, 0, 'pi_rb_topup', 'applied', '2026-12-02T09:00:00Z', '2026-12-02T10:00:00Z')",
+      "INSERT INTO top_ups (id, job_id, kind, new_price, amount, fee, payment_intent_id, status, created_at, updated_at, applied_at) VALUES ('rb-tu1', 'rb-j1', 'price_change', 12000, 2000, 0, 'pi_rb_topup', 'applied', '2026-12-02T09:00:00Z', '2026-12-02T10:00:00Z', '2026-12-02T10:00:00Z')",
     );
     const before = await refundRowCounts();
 
@@ -22865,16 +22945,17 @@ describePg("backfillRefund：逐项校验与写入", () => {
   });
 
   // 反面：Top-up 晚于分录生效、还是 pending、或没有 PI，这条分录仍走原
-  // 路径，补录照常写入。
+  // 路径，补录照常写入。生效过的行带 applied_at（= updated_at，同迁移
+  // 0136 的回填，#3779），排除的原因只剩时间、状态、PI 之一。
   it.each([
-    ["晚于分录生效", "applied", "'pi_rb_topup'", "2026-12-02T10:00:01Z"],
-    ["还是 pending", "pending", "'pi_rb_topup'", "2026-12-02T09:30:00Z"],
-    ["applied 但没有 PI", "applied", "NULL", "2026-12-02T09:30:00Z"],
+    ["晚于分录生效", "applied", "'pi_rb_topup'", "2026-12-02T10:00:01Z", "'2026-12-02T10:00:01Z'"],
+    ["还是 pending", "pending", "'pi_rb_topup'", "2026-12-02T09:30:00Z", "NULL"],
+    ["applied 但没有 PI", "applied", "NULL", "2026-12-02T09:30:00Z", "'2026-12-02T09:30:00Z'"],
   ] as const)(
     "Top-up %s：不算拆分路径，补录照常写入 gateway_refunds",
-    async (_name, status, intent, updatedAt) => {
+    async (_name, status, intent, updatedAt, appliedAt) => {
       await pool.query(
-        `INSERT INTO top_ups (id, job_id, kind, new_price, amount, fee, payment_intent_id, status, created_at, updated_at) VALUES ('rb-tu1', 'rb-j1', 'price_change', 12000, 2000, 0, ${intent}, '${status}', '2026-12-02T09:00:00Z', '${updatedAt}')`,
+        `INSERT INTO top_ups (id, job_id, kind, new_price, amount, fee, payment_intent_id, status, created_at, updated_at, applied_at) VALUES ('rb-tu1', 'rb-j1', 'price_change', 12000, 2000, 0, ${intent}, '${status}', '2026-12-02T09:00:00Z', '${updatedAt}', ${appliedAt})`,
       );
 
       const result = await backfillRefund(

@@ -7781,8 +7781,8 @@ export function repositoryContract(
 
     /** Top-up 到账要记的两笔分录（差额进托管、Service Fee 进 FEE，ADR 0004）。 */
     // applyTopUpPriceChange 的生效时间（#2087 review）：显式传入，不再用宿主机时间——
-    // getJobFundingSources 的 top_up 来源拿 updated_at 当 effectiveAt，用例要能断言
-    // 它等于传入值
+    // getJobFundingSources 的 top_up 来源拿它（#3779 起读 applied_at）当
+    // effectiveAt，用例要能断言它等于传入值
     const APPLIED_AT = new Date("2026-01-03T08:30:00.000Z");
     // 金额默认是 Price Change 用例的差额与 Service Fee；Variation 用例传
     // 自己的（savePendingTopUp 里的 1_500 / 80），分录金额要和 Top-up 一致
@@ -7818,8 +7818,8 @@ export function repositoryContract(
      * Top-up。一次只有一笔 pending，下一笔要等上一笔生效后用新价再建；
      * 不能用 openJobWithPriceChangeTopUp（它走 saveJob，没有付款记录）。
      * applyTopUpPriceChange 的 entries 传 []，退款记录要的账本分录由
-     * 用例自己补。effectiveAt 在生效后重读：updated_at 是 apply 时写的，
-     * savePendingTopUp 返回的对象还带着创建时的旧值。
+     * 用例自己补。effectiveAt 在生效后重读：applied_at 是 apply 时写的
+     * （#3779），savePendingTopUp 返回的对象还不带这个键。
      */
     async function settledJobWithTopUps(
       repo: Repository,
@@ -7869,10 +7869,14 @@ export function repositoryContract(
             new Date(APPLIED_AT.getTime() + i * 60_000),
           ),
         ).toBeDefined();
+        const appliedTopUp = (await repo.getTopUp(topUp.id))!;
+        if (appliedTopUp.appliedAt === undefined) {
+          throw new Error("生效后的 Top-up 读回没有 appliedAt");
+        }
         applied.push({
           topUp,
           paymentIntentId,
-          effectiveAt: (await repo.getTopUp(topUp.id))!.updatedAt,
+          effectiveAt: appliedTopUp.appliedAt,
         });
         currentPrice += amount;
       }
@@ -8552,6 +8556,7 @@ export function repositoryContract(
         ...applied,
         status: "applied",
         updatedAt: APPLIED_AT,
+        appliedAt: APPLIED_AT,
       });
 
       // void 是终态：voidPendingTopUp 也不再转
@@ -8666,11 +8671,13 @@ export function repositoryContract(
       expect(updated?.status).toBe("open");
       expect(updated?.price).toBe(job.price + 2_000);
       expect(await repo.getJob(job.id)).toEqual(updated);
-      // updated_at 写的是传入的 appliedAt（#2087 review），不再是宿主机时间
+      // updated_at 与 applied_at 写的都是传入的 appliedAt（#2087 review、
+      // #3779），不再是宿主机时间
       expect(await repo.getTopUp(topUp.id)).toEqual({
         ...topUp,
         status: "applied",
         updatedAt: APPLIED_AT,
+        appliedAt: APPLIED_AT,
       });
       expect(await repo.listLedgerEntries()).toEqual([
         { ...entries[0], id: expect.any(String) },
@@ -8694,8 +8701,9 @@ export function repositoryContract(
     // #2087 review：生效时间写调用方传的 appliedAt（不用宿主机时间），
     // getJobFundingSources 的 top_up 来源拿它当 effectiveAt。退款派发按
     // 「effectiveAt <= 分录 at」筛每条分录的来源，两边必须是同一个时钟，
-    // 两个读数都要能和传入值精确比对。
-    it("applyTopUpPriceChange 写入的生效时间：getTopUp 的 updatedAt 与 getJobFundingSources 的 effectiveAt 都等于传入的 appliedAt", async () => {
+    // 两个读数都要能和传入值精确比对。#3779 起生效时间另存一列
+    // applied_at（updated_at 之后还会被改），它也要等于传入值。
+    it("applyTopUpPriceChange 写入的生效时间：getTopUp 的 updatedAt、appliedAt 与 getJobFundingSources 的 effectiveAt 都等于传入的 appliedAt", async () => {
       const { job, topUp } = await openJobWithPriceChangeTopUp(repo, 1);
       const appliedAt = new Date("2026-01-03T09:15:00.000Z");
       // 资金来源只认落了 PI 的 Top-up，先补上
@@ -8708,7 +8716,11 @@ export function repositoryContract(
           appliedAt,
         ),
       ).toBeDefined();
-      expect((await repo.getTopUp(topUp.id))?.updatedAt).toEqual(appliedAt);
+      expect(await repo.getTopUp(topUp.id)).toMatchObject({
+        status: "applied",
+        updatedAt: appliedAt,
+        appliedAt,
+      });
       const sources = (await repo.getJobFundingSources([job.id])).get(job.id);
       expect(sources).toHaveLength(1);
       expect(sources![0]).toMatchObject({
@@ -8716,6 +8728,49 @@ export function repositoryContract(
         topUpId: topUp.id,
         effectiveAt: appliedAt,
       });
+    });
+
+    // #3779：appliedAt 和另两枚时间戳一样，写入与读回都是副本。它现在
+    // 决定资金来源的排序与「effectiveAt <= 分录 at」，调用方改手里那份
+    // Date 不能把存储里的生效时间带偏。
+    it("Top-up 的 appliedAt 写入与读回都是副本：改传入的 Date、改读回的对象都不影响存储与 getJobFundingSources 的 effectiveAt（#3779）", async () => {
+      const { job, topUp } = await openJobWithPriceChangeTopUp(repo, 3);
+      await repo.setTopUpPaymentIntent(topUp.id, "pi_applied_at_copy");
+      const appliedAt = new Date("2026-01-03T09:20:00.000Z");
+      expect(
+        await repo.applyTopUpPriceChange(
+          topUp.id,
+          { status: "open", price: job.price },
+          [],
+          appliedAt,
+        ),
+      ).toBeDefined();
+      // 传入的 Date 在调用之后被调用方改掉
+      appliedAt.setUTCFullYear(1999);
+      expect(await repo.getTopUp(topUp.id)).toMatchObject({
+        status: "applied",
+        updatedAt: new Date("2026-01-03T09:20:00.000Z"),
+        appliedAt: new Date("2026-01-03T09:20:00.000Z"),
+      });
+
+      // 读回的对象（含它的 Date）被调用方改掉
+      const read = (await repo.getTopUp(topUp.id))!;
+      read.appliedAt!.setUTCFullYear(1999);
+      read.updatedAt.setUTCFullYear(1999);
+      read.status = "void";
+      const expectedAt = new Date("2026-01-03T09:20:00.000Z");
+      expect(await repo.getTopUp(topUp.id)).toMatchObject({
+        status: "applied",
+        updatedAt: expectedAt,
+        appliedAt: expectedAt,
+      });
+      expect((await repo.getJobFundingSources([job.id])).get(job.id)).toEqual([
+        expect.objectContaining({
+          kind: "top_up",
+          topUpId: topUp.id,
+          effectiveAt: expectedAt,
+        }),
+      ]);
     });
 
     it("applyTopUpPriceChange 条件不符：价格不符、Job 不是 open、Top-up 已 void、kind 是 variation 都返回 undefined，价格、账本、Top-up 都不变", async () => {
@@ -8941,12 +8996,13 @@ export function repositoryContract(
       );
       expect(updated).toEqual(approved);
       expect(await repo.getAssignment(assignment.id)).toEqual(approved);
-      // Top-up 转 applied，updatedAt 写传入的 appliedAt（同
-      // applyTopUpPriceChange：getJobFundingSources 拿它当 effectiveAt）
+      // Top-up 转 applied，updatedAt 与 appliedAt 都写传入的 appliedAt（同
+      // applyTopUpPriceChange：getJobFundingSources 拿 appliedAt 当 effectiveAt）
       expect(await repo.getTopUp(topUp.id)).toEqual({
         ...topUp,
         status: "applied",
         updatedAt: APPLIED_AT,
+        appliedAt: APPLIED_AT,
       });
       expect(await repo.listLedgerEntries()).toEqual([
         { ...entries[0], id: expect.any(String) },
@@ -8973,6 +9029,7 @@ export function repositoryContract(
         ...topUp,
         status: "applied",
         updatedAt: APPLIED_AT,
+        appliedAt: APPLIED_AT,
       });
       expect(await repo.listLedgerEntries()).toHaveLength(2);
 
@@ -9515,7 +9572,7 @@ export function repositoryContract(
       ).toEqual(new Map());
     });
 
-    it("getJobFundingSources 一次查多个 Job：各自列表与已退金额互不串；同一 PI 上的 gateway_refunds 与 parts 累加；void / refunded / 没有付款单号的 Top-up 与 failed 的首次付款不进结果", async () => {
+    it("getJobFundingSources 一次查多个 Job：各自列表与已退金额互不串；同一 PI 上的 gateway_refunds 与 parts 累加；作废的 / 没有付款单号的 Top-up 与 failed 的首次付款不进结果", async () => {
       // 代理验收补充（#2043）：同一 PI 两张表都有记录时要相加而不是覆盖；
       // 两个 Job 一起查时来源不归错、退款不串到另一个 Job。
       const a = await settledJobWithTopUps(repo, 7, [
@@ -9552,14 +9609,10 @@ export function repositoryContract(
         reference: "re_funding_a_2",
         createdAt: PUBLISHED_AT,
       });
-      // Job b：第一笔 Top-up 作废、第二笔记成已退款，都不再是资金来源
+      // Job b：两笔 Top-up 都作废，不再是资金来源（applied → void 没退过
+      // 钱；生效后退满标成 refunded 的仍算来源，见下一个用例）
       expect(await repo.voidTopUp(b.applied[0].topUp.id)).toBe(true);
-      expect(
-        await repo.markTopUpRefunded(
-          b.applied[1].topUp.id,
-          "re_funding_b_topup",
-        ),
-      ).toBe(true);
+      expect(await repo.voidTopUp(b.applied[1].topUp.id)).toBe(true);
       // 首次付款 failed 的 Job：不进结果
       const failed = await repo.saveJobAwaitingPayment(newJob(9), {
         price: 10_009,
@@ -9622,6 +9675,353 @@ export function repositoryContract(
           amount: b.initialAmount,
           refunded: 0,
         }),
+      ]);
+    });
+
+    // #3779（#3685 拆 1，VAR-015）：已生效的 Top-up 之后被标成 refunded
+    // （退满，#3781 / #3782 接上）时 updated_at 会改成当前时间。资金来源
+    // 按 applied_at 认定，所以来源列表（金额、已退、生效时间、排序）和
+    // 可登记分录的路径、剩余金额都必须和改状态前逐字段相同——否则可退
+    // 金额、退款顺序和幂等键都会变。
+    it("已生效的 Top-up 标成 refunded 后资金来源不变：getJobFundingSources 与 listRegistrableRefundEntries 的结果和改状态前逐字段相同（#3779）", async () => {
+      const { job, initialPaymentIntentId, applied } = await settledJobWithTopUps(
+        repo,
+        11,
+        [
+          { amount: 1_000, fee: 50 },
+          { amount: 2_000, fee: 100 },
+        ],
+      );
+      const [first, second] = applied;
+      const refundEntry = async (at: Date, amount: number) =>
+        repo.appendLedgerEntry({
+          at,
+          from: `SECURED:${job.id}`,
+          to: "REQUESTER:requester-1",
+          amount,
+          jobId: job.id,
+          memo: "Refund Secured Amount",
+        } satisfies NewLedgerEntry);
+      // 两笔分录：一笔早于全部 Top-up 生效（原路径），一笔晚于（拆分路径）
+      const originalAt = new Date(APPLIED_AT.getTime() - 60_000);
+      const splitAt = new Date(second.effectiveAt.getTime() + 60_000);
+      const original = await refundEntry(originalAt, 500);
+      const split = await refundEntry(splitAt, 3_150);
+      // 拆分路径的分录已在第二笔 Top-up 的 PI 上登记过一笔 part：改状态
+      // 后已退金额、已登记与剩余金额都要不变
+      await repo.recordGatewayRefundPart({
+        ledgerEntryId: split.id,
+        jobId: job.id,
+        paymentIntentId: second.paymentIntentId,
+        amount: 1_050,
+        reference: "re_funding_refunded_part",
+        createdAt: second.effectiveAt,
+      });
+
+      const before = {
+        sources: await repo.getJobFundingSources([job.id]),
+        entries: await repo.listRegistrableRefundEntries(job.id),
+      };
+      // 先钉住改状态前的形状：两笔 Top-up 在前（新的在前）、首次付款最后；
+      // 一条原路径、一条拆分路径且带已登记 / 剩余金额
+      expect(before.sources.get(job.id)).toEqual([
+        expect.objectContaining({
+          kind: "top_up",
+          topUpId: second.topUp.id,
+          paymentIntentId: second.paymentIntentId,
+          amount: 2_100,
+          effectiveAt: second.effectiveAt,
+          refunded: 1_050,
+        }),
+        expect.objectContaining({
+          kind: "top_up",
+          topUpId: first.topUp.id,
+          paymentIntentId: first.paymentIntentId,
+          amount: 1_050,
+          effectiveAt: first.effectiveAt,
+          refunded: 0,
+        }),
+        expect.objectContaining({
+          kind: "initial_payment",
+          paymentIntentId: initialPaymentIntentId,
+          refunded: 0,
+        }),
+      ]);
+      expect(before.entries).toEqual([
+        {
+          id: original.id,
+          amount: 500,
+          at: originalAt,
+          memo: "Refund Secured Amount",
+          source: "jobPrice",
+          path: "original",
+          registeredAmount: 0,
+          remainingAmount: 500,
+        },
+        {
+          id: split.id,
+          amount: 3_150,
+          at: splitAt,
+          memo: "Refund Secured Amount",
+          source: "jobPrice",
+          path: "split",
+          registeredAmount: 1_050,
+          remainingAmount: 2_100,
+        },
+      ]);
+
+      // 生效后标成 refunded：状态变了，updated_at 也被改成当前时间
+      expect(
+        await repo.markTopUpRefunded(
+          second.topUp.id,
+          "re_funding_refunded_after_applied",
+        ),
+      ).toBe(true);
+      const refunded = await repo.getTopUp(second.topUp.id);
+      expect(refunded).toMatchObject({
+        status: "refunded",
+        refundReference: "re_funding_refunded_after_applied",
+      });
+      expect(refunded?.updatedAt.getTime()).toBeGreaterThan(
+        second.effectiveAt.getTime(),
+      );
+
+      expect(await repo.getJobFundingSources([job.id])).toEqual(before.sources);
+      expect(await repo.listRegistrableRefundEntries(job.id)).toEqual(
+        before.entries,
+      );
+    });
+
+    // #3779 的另一半：Job 上只有一笔已生效的 Top-up、它在自己的 PI 上退满
+    // 后标成 refunded。此时没有别的已生效 Top-up 兜着——分录若因为「状态
+    // 不再是 applied」掉回原路径，原路径见到 parts 还会把整条分录当成脏
+    // 数据排除，这条分录剩下的额度（首次付款那部分）就再也登记不了。
+    it("已生效的 Top-up 退满标成 refunded 后仍是来源，晚于它生效的分录仍走拆分路径、结果和改状态前逐字段相同（#3779）", async () => {
+      const { job, initialPaymentIntentId, initialAmount, applied } =
+        await settledJobWithTopUps(repo, 14, [{ amount: 2_000, fee: 106 }]);
+      const [only] = applied;
+      const topUpAmount = 2_000 + 106;
+      const at = new Date(only.effectiveAt.getTime() + 60_000);
+      // 一条退全部实收的分录：Top-up 来源的整笔记在它的 PI 上，首次付款
+      // 的额度还没退
+      const entry = await repo.appendLedgerEntry({
+        at,
+        from: `SECURED:${job.id}`,
+        to: "REQUESTER:requester-1",
+        amount: initialAmount + topUpAmount,
+        jobId: job.id,
+        memo: "Refund Secured Amount",
+      } satisfies NewLedgerEntry);
+      await repo.recordGatewayRefundPart({
+        ledgerEntryId: entry.id,
+        jobId: job.id,
+        paymentIntentId: only.paymentIntentId,
+        amount: topUpAmount,
+        reference: "re_topup_fully_refunded",
+        createdAt: at,
+      });
+
+      const before = {
+        sources: await repo.getJobFundingSources([job.id]),
+        entries: await repo.listRegistrableRefundEntries(job.id),
+      };
+      // 改状态前：Top-up 来源已退满、仍在首次付款之前；分录在拆分路径上
+      expect(before.sources.get(job.id)).toEqual([
+        expect.objectContaining({
+          kind: "top_up",
+          topUpId: only.topUp.id,
+          paymentIntentId: only.paymentIntentId,
+          amount: topUpAmount,
+          refunded: topUpAmount,
+          effectiveAt: only.effectiveAt,
+        }),
+        expect.objectContaining({
+          kind: "initial_payment",
+          paymentIntentId: initialPaymentIntentId,
+          refunded: 0,
+        }),
+      ]);
+      expect(before.entries).toEqual([
+        {
+          id: entry.id,
+          amount: initialAmount + topUpAmount,
+          at,
+          memo: "Refund Secured Amount",
+          source: "jobPrice",
+          path: "split",
+          registeredAmount: topUpAmount,
+          remainingAmount: initialAmount,
+        },
+      ]);
+
+      expect(await repo.markTopUpRefunded(only.topUp.id, "re_topup_fully_refunded")).toBe(
+        true,
+      );
+      expect((await repo.getTopUp(only.topUp.id))?.status).toBe("refunded");
+
+      expect(await repo.getJobFundingSources([job.id])).toEqual(before.sources);
+      expect(await repo.listRegistrableRefundEntries(job.id)).toEqual(
+        before.entries,
+      );
+    });
+
+    // #3779：排序同样按 applied_at。较早生效的那笔之后被标成 refunded 时
+    // updated_at 变成当前时间、比晚生效的那笔还新——按 updated_at 排它会
+    // 跳到最前面，退款顺序（新的 Top-up 在前）就变了。上面两个用例退的
+    // 都是最新的那笔（按哪列排都在最前），区分不出这两种排法。
+    it("较早生效的 Top-up 标成 refunded 后仍排在后面：getJobFundingSources 的顺序和改状态前逐字段相同，不被改晚的 updated_at 带到最前（#3779）", async () => {
+      const { job, initialPaymentIntentId, applied } = await settledJobWithTopUps(
+        repo,
+        15,
+        [
+          { amount: 1_000, fee: 50 },
+          { amount: 2_000, fee: 100 },
+        ],
+      );
+      const [older, newer] = applied;
+      const before = await repo.getJobFundingSources([job.id]);
+      // 改状态前：新的 Top-up 在前、旧的在后、首次付款最后
+      expect(before.get(job.id)).toEqual([
+        expect.objectContaining({
+          kind: "top_up",
+          topUpId: newer.topUp.id,
+          effectiveAt: newer.effectiveAt,
+        }),
+        expect.objectContaining({
+          kind: "top_up",
+          topUpId: older.topUp.id,
+          effectiveAt: older.effectiveAt,
+        }),
+        expect.objectContaining({
+          kind: "initial_payment",
+          paymentIntentId: initialPaymentIntentId,
+        }),
+      ]);
+
+      expect(await repo.markTopUpRefunded(older.topUp.id, "re_older_topup_refunded")).toBe(
+        true,
+      );
+      // 改状态后较早那笔的 updated_at 已经晚于较晚那笔的生效时间：按
+      // updated_at 排它会排到最前；applied_at 原样保留
+      const refunded = await repo.getTopUp(older.topUp.id);
+      expect(refunded).toMatchObject({
+        status: "refunded",
+        appliedAt: older.effectiveAt,
+      });
+      expect(refunded?.updatedAt.getTime()).toBeGreaterThan(
+        newer.effectiveAt.getTime(),
+      );
+
+      expect(await repo.getJobFundingSources([job.id])).toEqual(before);
+    });
+
+    // #3779：applied_at 为空的 Top-up（pending、生效前就 void、到账时已不
+    // 能生效而整笔退回的 refunded）从没生效过，不算资金来源，也不让分录
+    // 走拆分路径。口径放宽到 refunded 之后，最后一类最容易被误算进来
+    // （状态同样是 refunded）。三笔都落了 PI，排除「没有付款单号」这个别
+    // 的原因；另一个 Job 上一笔真正生效的 Top-up 作对照，证明过滤不是
+    // 把 Top-up 来源一律丢掉。
+    it("applied_at 为空的 Top-up（pending、生效前 void、未生效就整笔退回的 refunded）不算资金来源，也不让分录走拆分路径（#3779）", async () => {
+      const { job, initialPaymentIntentId } = await settledJobWithTopUps(
+        repo,
+        12,
+        [],
+      );
+      // 一次只有一笔 pending（savePendingTopUp 沿用同槽位的 pending），所以
+      // 每建一笔都先让它离开 pending，最后一笔留着当「还在等付款」
+      const newTopUp = () =>
+        repo.savePendingTopUp({
+          jobId: job.id,
+          kind: "price_change",
+          newPrice: job.price + 2_000,
+          amount: 2_000,
+          fee: 106,
+        });
+      // 生效前就作废
+      const voided = await newTopUp();
+      await repo.setTopUpPaymentIntent(voided.id, "pi_never_effective_void");
+      expect(await repo.voidTopUp(voided.id)).toBe(true);
+      // 到账时已不能生效：整笔退回，pending 直接转 refunded
+      const refunded = await newTopUp();
+      await repo.setTopUpPaymentIntent(refunded.id, "pi_never_effective_refunded");
+      expect(await repo.markTopUpRefunded(refunded.id, "re_never_effective")).toBe(
+        true,
+      );
+      // 还在等付款
+      const pending = await newTopUp();
+      await repo.setTopUpPaymentIntent(pending.id, "pi_never_effective_pending");
+
+      // 三笔的状态各自如上，读回都没有 appliedAt 这个键
+      for (const [topUp, status] of [
+        [voided, "void"],
+        [refunded, "refunded"],
+        [pending, "pending"],
+      ] as const) {
+        expect(await repo.getTopUp(topUp.id)).toMatchObject({ status });
+        expect(await repo.getTopUp(topUp.id)).not.toHaveProperty("appliedAt");
+      }
+      // 这一单只有首次付款一个来源
+      expect((await repo.getJobFundingSources([job.id])).get(job.id)).toEqual([
+        expect.objectContaining({
+          kind: "initial_payment",
+          paymentIntentId: initialPaymentIntentId,
+        }),
+      ]);
+      // 分录的时间晚于上面每一笔 Top-up 的创建与状态变更：没有已生效的
+      // Top-up，按原路径登记
+      const at = new Date("2100-01-01T00:00:00.000Z");
+      const entry = await repo.appendLedgerEntry({
+        at,
+        from: `SECURED:${job.id}`,
+        to: "REQUESTER:requester-1",
+        amount: 500,
+        jobId: job.id,
+        memo: "Refund Secured Amount",
+      } satisfies NewLedgerEntry);
+      expect(await repo.listRegistrableRefundEntries(job.id)).toEqual([
+        {
+          id: entry.id,
+          amount: 500,
+          at,
+          memo: "Refund Secured Amount",
+          source: "jobPrice",
+          path: "original",
+          registeredAmount: 0,
+          remainingAmount: 500,
+        },
+      ]);
+
+      // 对照：另一个 Job 上真正生效的 Top-up 是来源（在首次付款之前），
+      // 晚于它生效的分录走拆分路径
+      const control = await settledJobWithTopUps(repo, 13, [
+        { amount: 2_000, fee: 106 },
+      ]);
+      const [effective] = control.applied;
+      expect((await repo.getJobFundingSources([control.job.id])).get(control.job.id)).toEqual([
+        expect.objectContaining({
+          kind: "top_up",
+          topUpId: effective.topUp.id,
+          paymentIntentId: effective.paymentIntentId,
+          effectiveAt: effective.effectiveAt,
+        }),
+        expect.objectContaining({
+          kind: "initial_payment",
+          paymentIntentId: control.initialPaymentIntentId,
+        }),
+      ]);
+      const splitAt = new Date(effective.effectiveAt.getTime() + 60_000);
+      const split = await repo.appendLedgerEntry({
+        at: splitAt,
+        from: `SECURED:${control.job.id}`,
+        to: "REQUESTER:requester-1",
+        amount: 500,
+        jobId: control.job.id,
+        memo: "Refund Secured Amount",
+      } satisfies NewLedgerEntry);
+      expect(
+        await repo.listRegistrableRefundEntries(control.job.id),
+      ).toEqual([
+        expect.objectContaining({ id: split.id, path: "split" }),
       ]);
     });
 
@@ -14252,8 +14652,9 @@ export function repositoryContract(
        * settledJobWithTopUps）：真实 Job 行（top_ups 有外键指向 jobs）、
        * 首次付款已结算带 PI（实收 initialAmount = newJob 的价 + 500），
        * 一笔已 applied、带 PI 的 Price Change Top-up（实收 2_106）。
-       * appliedAt 写进 updated_at，是资金来源口径的 effectiveAt；账本
-       * 分录由用例自己补，用 at 控制落在生效时间之前（原路径）还是
+       * appliedAt 写进 updated_at 和 applied_at（#3779），后者是资金
+       * 来源口径的 effectiveAt；账本分录由用例自己补，用 at 控制落在
+       * 生效时间之前（原路径）还是
        * 之后（拆分路径）。
        */
       async function jobWithAppliedTopUp(

@@ -267,6 +267,14 @@ export interface TopUpFields {
   status: TopUpStatus;
   /** 退款的网关凭据：转 refunded 时写入，其余状态为空。 */
   refundReference?: string;
+  /**
+   * 补付生效时间（#3779，VAR-015）：转 applied 时写入，与那一刻的
+   * updatedAt 同值，之后不再变——退满后标成 refunded（#3781 / #3782）时
+   * updatedAt 会被改成当前时间，「已生效资金来源」按 appliedAt 认定
+   * （见 getJobFundingSources），不能拿 updatedAt 代替。没生效过的行
+   * （pending、生效前就 void、未生效就整笔退回的 refunded）没有这个键。
+   */
+  appliedAt?: Date;
   createdAt: Date;
   updatedAt: Date;
 }
@@ -278,7 +286,10 @@ export interface TopUpFields {
  * 退款拆到这些来源上。
  */
 export interface JobFundingSource {
-  /** initial_payment：首次付款（job_payments）；top_up：已 applied 的补付。 */
+  /**
+   * initial_payment：首次付款（job_payments）；top_up：已生效的补付
+   * （applied_at 不为空，状态是 applied 或生效后退满的 refunded）。
+   */
   kind: "initial_payment" | "top_up";
   /** kind=top_up 时有值：这笔补付的 id。 */
   topUpId?: string;
@@ -290,9 +301,9 @@ export interface JobFundingSource {
    */
   amount: Cents;
   /**
-   * 生效时间：Top-up 取 updated_at（转 applied 只有
-   * applyTopUpPriceChange 一条路径，它把调用方传的 appliedAt 写进
-   * updated_at，不另设列）；首次付款取付款记录的 createdAt。
+   * 生效时间：Top-up 取 applied_at（#3779；转 applied 时写入，之后
+   * 不变——退满标成 refunded 后 updated_at 会变，所以不读它）；首次
+   * 付款取付款记录的 createdAt。
    */
   effectiveAt: Date;
   /**
@@ -689,7 +700,9 @@ export interface JobRepository {
    * 退回」（ADR 0018）：作废过的补付事后才到账，钱不能留在平台
    * （#1987）。refunded 是终态：已 refunded 的、id 不存在（含形状非
    * 法）返回 false，什么都不写。网关退款失败时调用方不调本方法，状
-   * 态保持原样、下次重投再试（#1987）。
+   * 态保持原样、下次重投再试（#1987）。只改状态、退款凭据与
+   * updated_at：生效过的 Top-up 的 appliedAt 原样保留，它仍是已生效
+   * 的资金来源（#3779）。
    */
   markTopUpRefunded(id: string, refundReference: string): Promise<boolean>;
   /**
@@ -705,8 +718,9 @@ export interface JobRepository {
    * 可从原状态重做。记账写入失败时整个事务回滚。到账时已不能生效的
    * 退款由调用方用 markTopUpRefunded 处理（#1987）。
    *
-   * appliedAt 是生效时间，写进 top_ups.updated_at（转 applied 只此一
-   * 条路径，不另设列），getJobFundingSources 的 top_up 来源拿它当
+   * appliedAt 是生效时间，写进 top_ups.applied_at 和 top_ups.updated_at
+   * （#3779：applied_at 之后不再变，updated_at 会在退满标 refunded 时被
+   * 改掉），getJobFundingSources 的 top_up 来源拿 applied_at 当
    * effectiveAt。调用方传注入时钟的当前时刻，与同一事务里账本分录的
    * at 取自同一次读时钟：退款派发按「effectiveAt <= 分录 at」筛每条
    * 分录可用的来源，分录产生后来源集合不再变，重试之间的幂等键才稳
@@ -720,15 +734,18 @@ export interface JobRepository {
   ): Promise<Job | undefined>;
   /**
    * 按一组 jobId 一次查出每个 Job 的资金来源（#2043，ADR 0018）：首次
-   * 付款（succeeded 且有 PI 的 job_payments）加上已 applied 且有 PI 的
-   * Top-up，各带 PI、金额（含 Service Fee）与已退金额。每个 Job 的列
-   * 表按「最新的 Top-up 在前，首次付款在最后」排序：Top-up 按
-   * effectiveAt 新→旧，同一时刻按创建顺序新→旧兜底（PG 的 seq、
-   * InMemory 的插入顺序——updated_at 只到毫秒，两笔可能同毫秒）。没
-   * 有资金来源的 Job（没有付款记录、付款没成功、或都没有 PI）不进
-   * Map，调用方按 `map.get(id) ?? []` 取；不存在的、形状非法的、重复
-   * 的 id 不进结果也不抛错；传空数组（或整理后为空）不查库，直接返
-   * 回空 Map。
+   * 付款（succeeded 且有 PI 的 job_payments）加上已生效且有 PI 的
+   * Top-up，各带 PI、金额（含 Service Fee）与已退金额。「已生效」按
+   * applied_at 认定（#3779）：applied_at 不为空，且状态是 applied 或
+   * refunded——生效后退满标成 refunded 的 Top-up 钱是从它收的、也从它
+   * 退，仍是一个来源（已退金额跟着变）；没生效过的（pending、void、
+   * applied_at 为空的 refunded）不算。每个 Job 的列表按「最新的
+   * Top-up 在前，首次付款在最后」排序：Top-up 按 effectiveAt 新→旧，
+   * 同一时刻按创建顺序新→旧兜底（PG 的 seq、InMemory 的插入顺序——
+   * applied_at 只到毫秒，两笔可能同毫秒）。没有资金来源的 Job（没有
+   * 付款记录、付款没成功、或都没有 PI）不进 Map，调用方按
+   * `map.get(id) ?? []` 取；不存在的、形状非法的、重复的 id 不进结果
+   * 也不抛错；传空数组（或整理后为空）不查库，直接返回空 Map。
    */
   getJobFundingSources(
     jobIds: readonly string[],

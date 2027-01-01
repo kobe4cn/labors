@@ -1,5 +1,5 @@
 import type { Cents } from "./money";
-import type { GatewayRefundEventRecord } from "./ports";
+import type { GatewayRefundEventRecord, TopUp } from "./ports";
 
 /**
  * 每笔 PaymentIntent 的已退金额口径（#2129，#1996 拆 4/6）。退款派发的
@@ -91,4 +91,33 @@ export function succeededExternalByIntent(
     );
   }
   return byIntent;
+}
+
+/**
+ * Top-up 算「已生效资金来源」时认可的状态（#3779，VAR-015）：applied，
+ * 以及生效后退满标成的 refunded——钱是从这笔 PI 收的、也从它退，已退
+ * 金额记在同一个 PI 上，它仍是一个来源（可退余额相应减少）。状态单独
+ * 不够：未生效就整笔退回的 refunded 也是 refunded，靠 applied_at 为空
+ * 排除（见 isEffectiveTopUp）。PG 的 SQL 从这里读状态集合
+ * （postgres-repository 的 effectiveTopUpSql），InMemory 用
+ * isEffectiveTopUp，靠契约测试对齐。
+ */
+export const EFFECTIVE_TOP_UP_STATUSES = ["applied", "refunded"] as const;
+
+/**
+ * 一笔 Top-up 是否已生效、算不算资金来源（#3779）：applied_at 不为空，
+ * 且状态是 applied 或 refunded（生效后退满）。getJobFundingSources 的
+ * Top-up 来源、listRegistrableRefundEntries 的原路径 / 拆分路径判断共用
+ * 这个口径；生效时间一律读 appliedAt，不读 updatedAt——退满标成
+ * refunded 时 updatedAt 被改成当前时间，按它排序 / 比较会让来源「变新」。
+ * 没生效过的行（pending、生效前就 void、未生效就整笔退回的 refunded）
+ * 返回 false。
+ */
+export function isEffectiveTopUp(
+  topUp: Pick<TopUp, "status" | "appliedAt">,
+): topUp is Pick<TopUp, "status" | "appliedAt"> & { appliedAt: Date } {
+  return (
+    topUp.appliedAt !== undefined &&
+    EFFECTIVE_TOP_UP_STATUSES.some((status) => status === topUp.status)
+  );
 }

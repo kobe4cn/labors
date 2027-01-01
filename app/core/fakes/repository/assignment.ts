@@ -394,7 +394,14 @@ export class InMemoryAssignmentStore extends InMemoryJobStore implements Assignm
     this.assignments[index] = stored;
     this.topUps.set(
       topUpId,
-      copyTopUp({ ...previousTopUp, status: "applied", updatedAt: appliedAt }),
+      // 生效时间两处写同一个值（#3779）：appliedAt 之后不再变，updatedAt
+      // 会在退满标 refunded 时被改掉
+      copyTopUp({
+        ...previousTopUp,
+        status: "applied",
+        updatedAt: appliedAt,
+        appliedAt,
+      }),
     );
     this.unindexPendingTopUp(previousTopUp);
     const appended: LedgerEntry[] = [];

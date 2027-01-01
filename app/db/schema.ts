@@ -435,7 +435,8 @@ export const jobPayments = pgTable(
  * 同一个 Job 历史上可以有多笔 applied。amount 是差额（Worker 到手部分
  * 的增量）、fee 是对应的 Service Fee，分开存（ADR 0004 价格透明）。
  * payment_intent_id 先记待补付、后建 PI（NULL），拿到后补写；
- * refund_reference 是退款的网关凭据，转 refunded 时写。
+ * refund_reference 是退款的网关凭据，转 refunded 时写；applied_at 是
+ * 生效时间，转 applied 时写、之后不变（资金来源的 effectiveAt 读它）。
  */
 export const topUps = pgTable(
   "top_ups",
@@ -463,6 +464,12 @@ export const topUps = pgTable(
     status: text("status").$type<TopUpStatus>().notNull().default("pending"),
     // 退款的网关凭据（幂等键在调用方，#1987）：转 refunded 时写，可空。
     refundReference: text("refund_reference"),
+    // 补付生效时间（#3779，VAR-015）：转 applied 时与 updated_at 写同一个
+    // 值，之后不再变——退满后标成 refunded 时 updated_at 会改成当前时间。
+    // 「已生效资金来源」按它认定（不为空且状态是 applied 或 refunded），
+    // 不能拿 updated_at 代替。没生效过的行（pending、void、未生效就整笔
+    // 退回的 refunded）为 NULL。
+    appliedAt: timestamp("applied_at", { withTimezone: true, mode: "date" }),
     createdAt: at("created_at"),
     updatedAt: at("updated_at"),
   },
