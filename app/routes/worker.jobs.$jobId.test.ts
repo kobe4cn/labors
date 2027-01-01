@@ -3349,6 +3349,59 @@ describe("/worker/jobs/:jobId action：抢单", () => {
     expect(assignments[0].status).toBe("grabbed");
   });
 
+  // #3899 的反面：Job 在签到、提交凭证、验收期间一直是 grabbed，只认
+  // Assignment 是 grabbed 会把持有人（已 checkedIn / evidenceSubmitted）
+  // 用旧页面或重试再提交的抢单判成 409 taken。持有人的在用行不论进行到
+  // 哪个状态，都按成功路径 302 回自己的 Assignment。
+  it.each(["checkedIn", "evidenceSubmitted"] as const)(
+    "grab 出错、重读是 grabbed，归属是当前 Worker 已推进到 %s 的在用行：302 回自己的 Assignment，不回 409 taken（#3899）",
+    async (status) => {
+      const { detail, commitLogin } = await loadRoutes();
+      await seedWorkerRouteUsers(workerRouteState.repo!);
+      const job = await seedOpenJob(workerRouteState.repo!);
+      const cookie = await commitLogin(new Request("http://x/"), "worker-1");
+      let ownerRow: Assignment | undefined;
+      const restore = await stubGrabCommittedThenThrows(
+        afterCommitError,
+        undefined,
+        {
+          commit: async (_marketplace, [, jobId]) => {
+            await workerRouteState.repo!.claimJob(
+              jobId,
+              "worker-1",
+              new Date("2027-01-10T09:00:00Z"),
+            );
+          },
+          lookup: async (real, [jobId]) => {
+            const held = await real(jobId);
+            if (held === undefined) {
+              throw new Error("worker-1 持有的 Assignment 意外查不到");
+            }
+            ownerRow = { ...held, status };
+            return ownerRow;
+          },
+        },
+      );
+      const logged = vi.spyOn(console, "error").mockImplementation(() => {});
+
+      try {
+        const result = await detail.action(
+          actionArgs(job.id, { Cookie: cookie }, { form: GRAB_FORM }),
+        );
+        expect(ownerRow?.status).toBe(status);
+        expect(result).toBeInstanceOf(Response);
+        const response = result as Response;
+        expect(response.status).toBe(302);
+        expect(response.headers.get("Location")).toBe(
+          `/worker/assignments/${ownerRow!.id}`,
+        );
+      } finally {
+        logged.mockRestore();
+        restore();
+      }
+    },
+  );
+
   // #1415：取消 / 过期的单不是「被抢走」——Core 的 grab 对一切非 open 的
   // 单抛同一个普通 Error，action 重读后按状态分流：grabbed 才是 taken，
   // 这两种是 unavailable。
