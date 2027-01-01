@@ -22,7 +22,7 @@
 // 费率：本文件按字母序紧跟 price-change-cancel-refund（场景同源、费率
 // 环境一致），开头先断言当前生效费率等于 DEFAULT_FEE_RATES——被污染时
 // 直接失败，不按脏费率出数。
-import { expect, test } from "@playwright/test";
+import { expect, type Page, test } from "@playwright/test";
 
 import {
   ABANDONMENT_VARIATION_MEMO,
@@ -387,10 +387,11 @@ test("场景：降价退款派发失败后 Stripe 后台直接退了，降价卡
 // Variation 金额行与降价差价行的退款派发都失败（全额差额记录），同一
 // 首次付款 PI 上有一笔 succeeded 的网关外退款 35.00：按分录先后先抵
 // Variation 金额行 30.00，剩 5.00 抵降价差价行，降价卡余下 5.00「不会
-// 自动退回」。其余分录按派发成功写 gateway_refunds。
+// 自动退回」。其余分录按派发成功写 gateway_refunds。截图是本票验收
+//（01/02 发单方中英文、03 运营资金流水），作为用例附件输出。
 test("场景：开始前放弃退回 Variation 后又降价，网关外退款按分录先后先抵 Variation 卡，与运营资金流水一致（#3883）", async ({
   browser,
-}) => {
+}, testInfo) => {
   test.setTimeout(120_000);
   await expectInitialFeeRates();
   if ((await repo.getUserByPhone(REQUESTER_PHONE)) === undefined) {
@@ -415,6 +416,12 @@ test("场景：开始前放弃退回 Variation 后又降价，网关外退款按
     role: "worker",
     displayName: "E2E Variation Offset Worker",
   });
+
+  const attachShot = async (shotPage: Page, name: string): Promise<void> => {
+    const path = testInfo.outputPath(`${name}.png`);
+    await fullPageScreenshot(shotPage, path);
+    await testInfo.attach(name, { path, contentType: "image/png" });
+  };
 
   const VARIATION_AMOUNT = 3_000;
   const REDUCED_PRICE = 11_000;
@@ -527,6 +534,8 @@ test("场景：开始前放弃退回 Variation 后又降价，网关外退款按
       `Will not be refunded automatically${nzd(PRICE_DIFF - (EXTERNAL_AMOUNT - VARIATION_AMOUNT))}`,
     );
 
+    await attachShot(page, "01-requester-variation-and-price-reduction-cards-en");
+
     // ---- zh-CN ----
     await switchLang(page, "zh-CN", detailPath);
     const zhVariationCard = page
@@ -554,6 +563,8 @@ test("场景：开始前放弃退回 Variation 后又降价，网关外退款按
       `不会自动退回${nzd(PRICE_DIFF - (EXTERNAL_AMOUNT - VARIATION_AMOUNT))}`,
     );
 
+    await attachShot(page, "02-requester-variation-and-price-reduction-cards-zh");
+
     // ---- 财务 Operator：资金流水页「已在 Stripe 直接退回」落在同一条
     // Variation 分录行 ----
     const operatorPage = await operatorContext.newPage();
@@ -567,6 +578,7 @@ test("场景：开始前放弃退回 Variation 后又降价，网关外退款按
     await expect(variationRefundRow).toContainText(
       "Refunded outside the gateway",
     );
+    await attachShot(operatorPage, "03-operator-ledger-external-on-variation-row");
   } finally {
     await requesterContext.close();
     await operatorContext.close();
