@@ -385,7 +385,9 @@ const zhCN: Record<keyof typeof enRequester, string> = {
     "已有一笔改价到 {price} 的待补付，请先付款或放弃这笔补付后再改价",
   "requester.jobDetail.cancelJob.submit": "取消工单",
   "requester.jobDetail.cancelJob.confirmTitle": "取消这一单",
-  // 确认框正文：下面跟 Job 价格与 Service Fee 两行金额（分开展示，ADR 0004）。
+  // Grab 前取消的确认框正文：下面跟退款金额（工单价格、平台服务费，付过
+  // 支付手续费时再加一行；分开展示，ADR 0004），标签都带「（退回）」
+  //（#3808）。
   "requester.jobDetail.cancelJob.refundBody": "取消后将退还这一单已支付的金额：",
   // Grab 后取消的确认框正文（#784）：金额行复用 postGrabCancel 的标签
   //（与取消后的金额卡一致）；Call-out Fee 不译（GLOSSARY 的 Avoid）。
@@ -400,16 +402,17 @@ const zhCN: Record<keyof typeof enRequester, string> = {
   "requester.jobDetail.cancelJob.afterCheckInNoCallOutBody":
     "工人已签到，但不是在时间窗口内带定位签到，这次不支付 Call-out Fee；取消将退还这一单已托管的工单价格，平台服务费与支付手续费不退：",
   // No-show 后取消的确认框正文（#2602，ADR 0022）：工人没有履约，
-  // 平台服务费一并全额退（ADR 0004 边界 1 的例外）。下面跟工单价格
-  // 与平台服务费两行退回金额（分开展示，ADR 0004）；支付手续费
-  // No-show 也全退（ADR 0033 §6，#3020）。
+  // 平台服务费一并全额退（ADR 0004 边界 1 的例外）；支付手续费 No-show
+  // 也全退（ADR 0033 §6，#3020）。下面跟退回金额（分开展示，ADR 0004）。
   "requester.jobDetail.cancelJob.noShowRefundBody":
     "工人已被判 No-show（未到场）。取消将全额退还这一单已支付的金额：",
-  "requester.jobDetail.cancelJob.noShowJobPriceRefunded": "工单价格（退回）",
-  "requester.jobDetail.cancelJob.noShowServiceFeeRefunded":
+  // 全退确认框的三行退款标签（#3808，REF-005 / REF-015）：Grab 前取消与
+  // No-show 后取消都是三项全额退，共用这一组、都标明「退回」（Payment
+  // Fee 标为退回见 #3020；净额为 0 的旧快照不出该行）。价格明细卡照旧
+  // 用术语标签，不带后缀。
+  "requester.jobDetail.cancelJob.jobPriceRefunded": "工单价格（退回）",
+  "requester.jobDetail.cancelJob.serviceFeeRefunded":
     "平台服务费（退回）",
-  // 支付手续费退回行（#3020）：Grab 前取消与 No-show 后取消的全退确认
-  // 框共用。
   "requester.jobDetail.cancelJob.paymentFeeRefunded":
     "支付手续费（退回）",
   // No-show 卡片（#2603）：工人被判 No-show 且 Job 仍是 grabbed 时显示。

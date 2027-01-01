@@ -35,7 +35,10 @@
 // #3020（R5-01，只改展示不改金额）：Grab 前取消弹窗按元素断言三项全退
 // 行 + 退款合计行（合计＝三项之和）；另建第二张单走「Worker 带定位签到
 // 后取消」——部分退款路径，弹窗与取消后金额卡列「Payment Fee (not
-// refunded)」NZ$3.70、没有合计行。两台验收机型（iPhone 15 393×852 DPR 3、
+// refunded)」NZ$3.70、没有合计行。#3808（REF-005 / REF-015，同样只改文案
+// 不改金额）：Grab 前取消弹窗三行分项的标签都带「(refunded)」后缀（Job
+// price / Service Fee 原先不带，与 No-show 取消确认框写法不一致），桌面与
+// 两台机型视口各断言一遍。两台验收机型（iPhone 15 393×852 DPR 3、
 // Pixel 8 412×915 DPR 2.625，机型表与截图写法同
 // refund-registration-mobile 的 DEVICES + takeShot）各截一张取消弹窗、
 // 一张退款卡（终态 Refunded 卡，含退款合计行）：登录态存 storageState，
@@ -88,6 +91,27 @@ function nzd(cents: number): string {
 /** 金额行的整行断言：label 与金额（Money）之间有空白，$ . 需转义。 */
 function rowRegex(label: string, cents: number): RegExp {
   return new RegExp(`${label}\\s*${nzd(cents).replace(/[$.]/g, "\\$&")}`);
+}
+
+/** Grab 前取消确认框的金额行（#3020 / #3808）：Job price (refunded) /
+ *  Service Fee (refunded) / Payment Fee (refunded) / Refund total 恰好四行，
+ *  按元素取每行的首格比标签，再逐行比金额。行容器是弹窗正文里唯一的
+ *  div.mt-2.flex.flex-col（ConfirmDialog 的外壳也是 div.mt-2，要避开）。 */
+async function expectPreGrabCancelDialogRows(dialog: Locator): Promise<void> {
+  const dialogRows = dialog.locator("div.mt-2.flex.flex-col > div");
+  await expect(dialogRows).toHaveCount(4);
+  await expect(dialogRows.locator(":scope > span:first-child")).toHaveText([
+    "Job price (refunded)",
+    "Service Fee (refunded)",
+    "Payment Fee (refunded)",
+    "Refund total",
+  ]);
+  await expect(dialogRows).toHaveText([
+    rowRegex("Job price \\(refunded\\)", 15_000),
+    rowRegex("Service Fee \\(refunded\\)", 750),
+    rowRegex("Payment Fee \\(refunded\\)", 485),
+    rowRegex("Refund total", 16_235),
+  ]);
 }
 
 /** 手机视口截图（写法同 refund-registration-mobile 的 takeShot）：按机型
@@ -336,28 +360,15 @@ test("场景：加价补付含支付手续费，Grab 前取消，退款含支付
     await expect(
       dialog.getByRole("heading", { name: "Cancel this job" }),
     ).toBeVisible();
-    // #3020：弹窗逐行列全退三项 + 退款合计行——Job price / Service Fee /
-    // Payment Fee (refunded) / Refund total 恰好四行，合计＝三项之和（150.00 +
-    // 7.50 + 4.85 = 162.35）。行容器是弹窗正文里唯一的
-    // div.mt-2.flex.flex-col（ConfirmDialog 的外壳也是 div.mt-2，要避开）。
-    const dialogRows = dialog.locator("div.mt-2.flex.flex-col > div");
-    await expect(dialogRows).toHaveCount(4);
-    await expect(dialogRows.locator(":scope > span:first-child")).toHaveText([
-      "Job price",
-      "Service Fee",
-      "Payment Fee (refunded)",
-      "Refund total",
-    ]);
-    await expect(dialogRows).toHaveText([
-      rowRegex("Job price", 15_000),
-      rowRegex("Service Fee", 750),
-      rowRegex("Payment Fee \\(refunded\\)", 485),
-      rowRegex("Refund total", 16_235),
-    ]);
+    // #3020 / #3808：弹窗逐行列全退三项 + 退款合计行，三行分项都带
+    // 「(refunded)」后缀（REF-005 / REF-015，与 No-show 取消确认框同一组
+    // 标签），合计＝三项之和（150.00 + 7.50 + 4.85 = 162.35）。
+    await expectPreGrabCancelDialogRows(dialog);
 
     // #3020 验收：两台机型各截一张取消弹窗（登录态存 storageState 给设备
     // context 复用；弹窗不在这里确认，截图后关设备 context，回主流程确认
-    // 取消）。
+    // 取消）。#3808 验收的 iPhone 15 截图就是这里的 iphone15 那张：截图前
+    // 在同一视口再断言一遍三行标签，截图与断言对应同一帧。
     const requesterStorageState = await requesterContext.storageState();
     for (const device of DEVICES) {
       const deviceContext = await browser.newContext({
@@ -374,6 +385,7 @@ test("场景：加价补付含支付手续费，Grab 前取消，退款含支付
         await expect(
           deviceDialog.getByRole("heading", { name: "Cancel this job" }),
         ).toBeVisible();
+        await expectPreGrabCancelDialogRows(deviceDialog);
         await takeShot(
           testInfo,
           `payment-fee-refund-3020-cancel-dialog-${device.key}.png`,

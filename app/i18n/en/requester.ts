@@ -420,7 +420,9 @@ export default {
     "You already have a pending top-up to change the price to {price}. Pay or abandon it before changing the price again",
   "requester.jobDetail.cancelJob.submit": "Cancel job",
   "requester.jobDetail.cancelJob.confirmTitle": "Cancel this job",
-  // 确认框正文：下面跟 Job 价格与 Service Fee 两行金额（分开展示，ADR 0004）。
+  // Grab 前取消的确认框正文：下面跟退款金额（Job 价格、Service Fee，付过
+  // 支付手续费时再加一行；分开展示，ADR 0004），标签都带「(refunded)」
+  //（#3808）。
   "requester.jobDetail.cancelJob.refundBody":
     "Cancelling will refund what you paid for this job:",
   // Grab 后取消的确认框正文（#784）：金额行复用 postGrabCancel 的标签
@@ -438,17 +440,18 @@ export default {
   "requester.jobDetail.cancelJob.afterCheckInNoCallOutBody":
     "The worker has checked in, but not within the Time Window with location, so no Call-out Fee applies. Cancelling will refund the job price held for this job; the Service Fee and Payment Fee are not refunded:",
   // No-show 后取消的确认框正文（#2602，ADR 0022）：Worker 没有履约，
-  // Service Fee 一并全额退（ADR 0004 边界 1 的例外）。下面跟 Job 价格
-  // 与 Service Fee 两行退回金额（分开展示，ADR 0004）；支付手续费
-  // No-show 也全退（ADR 0033 §6，#3020）。
+  // Service Fee 一并全额退（ADR 0004 边界 1 的例外）；支付手续费 No-show
+  // 也全退（ADR 0033 §6，#3020）。下面跟退回金额（分开展示，ADR 0004）。
   "requester.jobDetail.cancelJob.noShowRefundBody":
     "The worker was marked as a no-show. Cancelling will refund everything you paid for this job:",
-  "requester.jobDetail.cancelJob.noShowJobPriceRefunded":
+  // 全退确认框的三行退款标签（#3808，REF-005 / REF-015）：Grab 前取消与
+  // No-show 后取消都是三项全额退，共用这一组、都标明「退回」（Payment
+  // Fee 标为退回见 #3020；净额为 0 的旧快照不出该行）。价格明细卡照旧
+  // 用术语标签，不带后缀。
+  "requester.jobDetail.cancelJob.jobPriceRefunded":
     "Job price (refunded)",
-  "requester.jobDetail.cancelJob.noShowServiceFeeRefunded":
+  "requester.jobDetail.cancelJob.serviceFeeRefunded":
     "Service Fee (refunded)",
-  // 支付手续费退回行（#3020）：全退路径的确认框共用——Grab 前取消与
-  // No-show 后取消都标明「退回」（验收：Payment Fee 标为退回）。
   "requester.jobDetail.cancelJob.paymentFeeRefunded":
     "Payment Fee (refunded)",
   // No-show 卡片（#2603）：Worker 被判 No-show 且 Job 仍是 grabbed 时
