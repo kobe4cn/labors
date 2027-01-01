@@ -53,8 +53,8 @@ import { VariationRejectedError } from "../variation-rejected";
 import { putPhoto, type MarketplaceContext, type PhotoUpload } from "./context";
 import {
   cancelRejectedVariationTopUps,
+  hasVariationTopUpFor,
   loadTopUpsForClosingVariations,
-  pendingVariationTopUpsFor,
   publishVariationExpiredUnpaid,
 } from "./acceptance";
 import {
@@ -1327,13 +1327,14 @@ export function createAssignmentCommands(ctx: MarketplaceContext): AssignmentCom
         photoRefs.push(await putPhoto(photos, photo));
       }
       // 超时还没被 advanceToNow 推进的 pending 在同一次转移里先关掉
-      // （#811，口径同免责退出 #402 decided 第 1 条）：名下有对得上的
-      // 待补付说明发单方已批准但窗口内没到账，写 expiredUnpaid（VAR-009，
-      // #3688），否则只是没回应，写 rejected——与到期推进
-      // （autoRejectVariationDue）同一个判定，不因走的入口不同落成不同
-      // 状态。条件更新按读到的快照（preconditionOf 用 current，带
-      // variationPending），与并发的批准 / 拒绝互斥。Rework 重交
-      // （rejected）不会有 pending，这里恒为 current 本身。
+      // （#811，口径同免责退出 #402 decided 第 1 条）：槽位名下有 Variation
+      // Top-up（不论 pending 还是已被 confirmTopUp 退回，#3910）说明发单方
+      // 已批准但窗口内没到账，写 expiredUnpaid（VAR-009，#3688），否则
+      // 只是没回应，写 rejected——与到期推进（autoRejectVariationDue）
+      // 同一个判定，不因走的入口不同落成不同状态。条件更新按读到的
+      // 快照（preconditionOf 用 current，带 variationPending），与并发的
+      // 批准 / 拒绝互斥。Rework 重交（rejected）不会有 pending，这里恒为
+      // current 本身。
       const closingPending = hasPendingVariation(current);
       const topUpsByJob = closingPending
         ? await loadTopUpsForClosingVariations(ctx, [current.id], [
@@ -1341,8 +1342,7 @@ export function createAssignmentCommands(ctx: MarketplaceContext): AssignmentCom
           ])
         : undefined;
       const expiredUnpaid =
-        topUpsByJob !== undefined &&
-        pendingVariationTopUpsFor(current, topUpsByJob).length > 0;
+        topUpsByJob !== undefined && hasVariationTopUpFor(current, topUpsByJob);
       const base = closingPending
         ? respondToLatestVariation(
             current,

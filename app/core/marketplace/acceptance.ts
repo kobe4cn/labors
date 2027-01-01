@@ -343,13 +343,12 @@ export async function remindDue(
 type TopUpsByJob = Map<string, TopUp[]>;
 
 /**
- * 到期的最后一条 Variation 名下对得上的待补付 Top-up（VAR-009，#3688）：
- * kind=variation、status=pending、assignmentId 与 variationIndex 都匹配
- * 最后一条。有就说明发单方已批准（批准只记待补付，到账才生效，ADR
- * 0018）但窗口内没到账——到期写 expiredUnpaid 而不是 rejected。作废
- * Top-up 时也只碰这几笔：Price Change 的 Top-up 与别的槽位不动。
+ * 最后一条 Variation 这个槽位名下的 Variation Top-up，任意 status。
+ * kind=variation、assignmentId 与 variationIndex 都匹配最后一条才算；
+ * 被拒后重新提出占新的 variationIndex，别的槽位与 Price Change 的
+ * Top-up 都不算。
  */
-export function pendingVariationTopUpsFor(
+function variationTopUpsFor(
   assignment: Pick<Assignment, "id" | "jobId" | "variations">,
   topUpsByJob: TopUpsByJob,
 ): TopUp[] {
@@ -357,10 +356,40 @@ export function pendingVariationTopUpsFor(
   return (topUpsByJob.get(assignment.jobId) ?? []).filter(
     (topUp) =>
       topUp.kind === "variation" &&
-      topUp.status === "pending" &&
       topUp.assignmentId === assignment.id &&
       topUp.variationIndex === variationIndex,
   );
+}
+
+/**
+ * 到期的最后一条 Variation 名下对得上的待补付 Top-up（VAR-009，#3688）：
+ * kind=variation、status=pending、assignmentId 与 variationIndex 都匹配
+ * 最后一条。作废 Top-up 时只碰这几笔（已 refunded / void 的不必再动）：
+ * Price Change 的 Top-up 与别的槽位不动。
+ */
+export function pendingVariationTopUpsFor(
+  assignment: Pick<Assignment, "id" | "jobId" | "variations">,
+  topUpsByJob: TopUpsByJob,
+): TopUp[] {
+  return variationTopUpsFor(assignment, topUpsByJob).filter(
+    (topUp) => topUp.status === "pending",
+  );
+}
+
+/**
+ * 到期的最后一条 Variation 发单方批准过没有（VAR-009，#3688，#3910）：
+ * 槽位名下有 variation Top-up 就算批准过，不看 status。批准的唯一写入口
+ * 是 approveVariation 记下的 pending Top-up，所以「有 Top-up」与「批准
+ * 过」等价；但 Top-up 的状态会先于推进变——窗口过期后、推进跑之前钱
+ * 才到，confirmTopUp 先把它退回转 refunded（#3910），只看 pending 就会
+ * 认不出这笔批准，把已批准未付款的落成 rejected 并发「已拒绝」通知。
+ * 判定终态用它；作废仍只碰 pending（pendingVariationTopUpsFor）。
+ */
+export function hasVariationTopUpFor(
+  assignment: Pick<Assignment, "id" | "jobId" | "variations">,
+  topUpsByJob: TopUpsByJob,
+): boolean {
+  return variationTopUpsFor(assignment, topUpsByJob).length > 0;
 }
 
 /**
@@ -455,9 +484,10 @@ export async function publishVariationExpiredUnpaid(
  * 发站内通知 variationResponded（approved: false，#1784 拆），文案与
  * 跳转同手动拒绝，只发站内不发短信。
  *
- * 已批准但窗口内没到账的（名下有对得上的 pending Variation Top-up）
- * 到期写 expiredUnpaid（VAR-009，#3688，ADR 0018「期限」）：Top-up 照样
- * 作废、不记账，但不发 variationResponded，改由
+ * 已批准但窗口内没到账的（槽位名下有 Variation Top-up，不论它此刻是
+ * pending 还是已被退回 / 作废，见 hasVariationTopUpFor）到期写
+ * expiredUnpaid（VAR-009，#3688，ADR 0018「期限」）：仍 pending 的 Top-up
+ * 照样作废、不记账，但不发 variationResponded，改由
  * publishVariationExpiredUnpaid 通知双方。业务处理同拒绝：不计入累计
  * 上限、Worker 可免责退出，晚到的钱由 confirmTopUp 全额退回。先收齐
  * 到期的 Assignment、一次批量查 Top-up 再逐条落库（判定与作废共用）。
@@ -495,10 +525,11 @@ export async function autoRejectVariationDue(
   for (const current of due) {
     // 查 Top-up 失败（topUpsByJob 为 undefined）时认不出已批准的，一律
     // 按 rejected 关闭；截止后不能再批准（approveVariation 会抛），所以
-    // 批准只可能发生在这次查询之前，不会漏判
+    // 批准只可能发生在这次查询之前，不会漏判。只看 pending 会漏判：
+    // 窗口过期后、这轮推进前钱才到的，Top-up 已被 confirmTopUp 退回转
+    // refunded（#3910）
     const expiredUnpaid =
-      topUpsByJob !== undefined &&
-      pendingVariationTopUpsFor(current, topUpsByJob).length > 0;
+      topUpsByJob !== undefined && hasVariationTopUpFor(current, topUpsByJob);
     // 单条失败不拖垮其他规则：吞掉异常、继续下一条。到期判定只看时间，
     // 下次推进自然重试。
     let next: Assignment | undefined;
