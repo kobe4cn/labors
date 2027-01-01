@@ -37,6 +37,7 @@ import {
 import { switchLang } from "./support/lang";
 import { login } from "./support/login";
 import { assertNoHorizontalOverflow } from "./support/overflow";
+import { rejectRulingWithReason } from "./support/reject-ruling";
 import {
   DESKTOP,
   expectLastColumnHeaderInViewport,
@@ -82,6 +83,8 @@ const REASSIGN_TITLE = `E2E 3672 visibility reassign ${RUN_TAG}`;
 const CLAIM_DESCRIPTION =
   "e2e-3672 visibility claim: deck boards warped within warranty period";
 const REPAIR_FEE = "50.00";
+/** 驳回裁决的原因（#3814：页面驳回必填原因）。 */
+const REJECT_REASON = "e2e-3672 evidence incomplete";
 
 /**
  * Job 详情事件记录里另派返修的两行（#3671）：桌面（≥768）是四列表格，
@@ -186,13 +189,13 @@ test("财务 Operator 1440×900 走查驳回记录、另派事件、审计与 Ca
       page.getByRole("heading", { level: 1, name: DISPUTE_TITLE }),
     ).toBeVisible();
 
-    // 财务驳回待确认裁决：点「Reject ruling」回到证据页。
+    // 财务驳回待确认裁决：填原因（#3814）点「Reject ruling」回到证据页。
     const rulingCard = cardOf(page, "Ruling status");
     await expect(rulingCard).toHaveCount(1);
     await expect(
       rulingCard.getByText("Pending finance confirmation"),
     ).toBeVisible();
-    await rulingCard.getByRole("button", { name: "Reject ruling" }).click();
+    await rejectRulingWithReason(page, rulingCard, REJECT_REASON);
     await expect(
       rulingCard.getByText("Not ruled", { exact: true }),
     ).toBeVisible();

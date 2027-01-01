@@ -29,6 +29,7 @@ import {
   submitEvidence,
 } from "./support/flow";
 import { login } from "./support/login";
+import { rejectRulingWithReason } from "./support/reject-ruling";
 import { fullPageScreenshot } from "./support/screenshot";
 
 const ACCOUNTS = {
@@ -87,6 +88,8 @@ const ACCOUNTS = {
 const SHOTS = "test-results/operator-dispute-audit-log";
 const REVOKE_REASON_PERSONAL = "e2e-3238 revoke personal flag";
 const REVOKE_REASON_ORG = "e2e-3238 revoke organization flag";
+/** finance 页面驳回裁决时填的原因（#3814）：进 dispute.rejectVerdict 的理由。 */
+const REJECT_VERDICT_REASON = "e2e-3238 reject verdict reason";
 
 type AuditRow = {
   actor_kind: string;
@@ -319,10 +322,11 @@ test("Dispute 详情页 6 个运营命令各写一条审计、被拒不写，审
     ).toBe(403);
     expect(await auditFor(a)).toEqual([submitA1]);
 
-    // 3. finance 驳回：一条 dispute.rejectVerdict。
+    // 3. finance 页面填原因驳回（#3814）：一条 dispute.rejectVerdict，
+    //    理由就是填的驳回原因。
     await login(finance, F.phone, `/operator/disputes/${a}`);
     const financeRuling = rulingCardOf(finance);
-    await financeRuling.getByRole("button", { name: "Reject ruling" }).click();
+    await rejectRulingWithReason(finance, financeRuling, REJECT_VERDICT_REASON);
     await expect(
       financeRuling.getByText("Not ruled", { exact: true }),
     ).toBeVisible();
@@ -331,6 +335,7 @@ test("Dispute 详情页 6 个运营命令各写一条审计、被拒不写，审
       "dispute.rejectVerdict",
       worker(ACCOUNTS.workerA.id),
       a,
+      REJECT_VERDICT_REASON,
     );
     expect(await auditFor(a)).toEqual([submitA1, rejectA]);
 
@@ -482,8 +487,13 @@ test("Dispute 详情页 6 个运营命令各写一条审计、被拒不写，审
     await expect(rowsA.nth(1).getByRole("cell").nth(1)).toContainText(
       "Ops General 3238",
     );
-    await expect(rowsA.nth(2).getByRole("cell").nth(2)).toHaveText(
+    // 驳回那一行的理由列是财务填的原因（#3814）。
+    const rejectRowA = rowsA.nth(2);
+    await expect(rejectRowA.getByRole("cell").nth(2)).toHaveText(
       "Dispute verdict rejected",
+    );
+    await expect(rejectRowA.getByRole("cell").nth(6)).toHaveText(
+      REJECT_VERDICT_REASON,
     );
     await expect(rowsA.nth(3).getByRole("cell").nth(2)).toHaveText(
       "Dispute verdict submitted",
