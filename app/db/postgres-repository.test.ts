@@ -24272,6 +24272,210 @@ describePg("seed 的核验记录（#2518：ensureSeedVerified / pgSeedIdentity�
   });
 });
 
+// 大 id 列表走单个数组参数（#3789 拆 1，#3860）：奖金候选页按 Worker 收集
+// 的 Assignment / Job id 当月约 6000 个，`IN ($1, $2, …)` 一个 id 一个绑定
+// 参数，参数个数随 id 数线性涨，超过 PG 单条语句 65,535 个绑定参数的上限
+// 直接报错；改成 `= ANY($n::text[])` 后整份 id 列表是同一个参数。这里用
+// 70,000 个形状合法但不存在的 id 调用（要能过 plausibleIds /
+// isPlausibleId 的形状过滤，否则会被先滤掉、测不到绑定参数上限），断言：
+// 不报错、只返回真实存在的行、id 列表只占一个绑定参数。守卫 #129：连库
+// 用例放本文件。
+describePg("大 id 列表走单个数组参数（#3789）", () => {
+  /** 超过 PG 单条语句 65,535 个绑定参数的上限（改前必报错）。 */
+  const BIG = 70_000;
+  const AT = new Date("2026-11-10T08:00:00.000Z");
+  /** 与 Assignment 各个时刻都不重叠的月份窗口：只让 id 条件命中。 */
+  const OUTSIDE = {
+    from: new Date("2030-01-01T00:00:00.000Z"),
+    to: new Date("2030-02-01T00:00:00.000Z"),
+  };
+  let pool: Pool;
+  let repo: PostgresRepository;
+  let store: PostgresDisputeStore;
+
+  beforeAll(async () => {
+    pool = new Pool({ connectionString: pgTestUrl() });
+    await runMigrations(pool);
+    repo = new PostgresRepository(pool);
+    store = new PostgresDisputeStore(pool);
+  });
+
+  beforeEach(async () => {
+    await truncateAll(pool);
+  });
+
+  afterAll(async () => {
+    await pool.end();
+  });
+
+  /** 形状合法（[A-Za-z0-9_-]，过得了 plausibleIds / isPlausibleId）但
+   *  不存在的 id。 */
+  function missingIds(prefix: string): string[] {
+    return Array.from({ length: BIG }, (_, n) => `${prefix}-missing-${n}`);
+  }
+
+  /** 调一次被测方法，返回结果和它发出的那一条 SQL（文本与参数）。 */
+  async function runOnce<T>(call: () => Promise<T>) {
+    const query = vi.spyOn(pool, "query");
+    try {
+      const result = await call();
+      expect(query).toHaveBeenCalledTimes(1);
+      const [first] = query.mock.calls;
+      assert(first !== undefined);
+      return { result, ...sqlAndValuesOf(first) };
+    } finally {
+      query.mockRestore();
+    }
+  }
+
+  /** SQL 里「列 = ANY($n::text[])」条件的个数。 */
+  function arrayConditions(text: string): number {
+    return (text.match(/= ANY\(\$\d+::text\[\]\)/g) ?? []).length;
+  }
+
+  /** SQL 的参数里除日期、裁定类型这类 fixed 个固定参数外，每份 id 列表
+   *  是同一个数组参数：参数个数等于 fixed + 列表个数（不再是每份列表一个
+   *  id 一个参数），数组内容与传入的一致。 */
+  function expectArrayParams(
+    sql: { text: string; values: unknown[] },
+    fixed: number,
+    ...lists: string[][]
+  ) {
+    expect(arrayConditions(sql.text)).toBe(lists.length);
+    expect(sql.values).toHaveLength(fixed + lists.length);
+    expect(sql.values.filter((value) => Array.isArray(value))).toEqual(lists);
+  }
+
+  /** 三张 Job 各一条 Assignment；每张 Job 各两条带 jobId 的分录，另有
+   *  一条不带 jobId；裁定事件：甲、丙误判成立（计入），乙维持（不计入）。
+   *  只返回 id，用例按 id 断言。 */
+  async function seed() {
+    const jobIds: string[] = [];
+    const assignmentIds: string[] = [];
+    const entryIdsByJob: string[][] = [];
+    for (const [n, name] of ["甲", "乙", "丙"].entries()) {
+      const job = await repo.saveJob(openJob(`大 id 列表 ${name}`));
+      jobIds.push(job.id);
+      // 三张 Job 是同一个 Time Window：各换一名 Worker，不然时间重叠被拒。
+      const assignment = await repo.claimJob(job.id, `worker-${n}`, AT);
+      assert(assignment !== undefined);
+      assignmentIds.push(assignment.id);
+      const entryIds: string[] = [];
+      for (const memo of ["托管进账", "全额退款"]) {
+        const entry = await repo.appendLedgerEntry({
+          at: new Date(AT.getTime() + entryIds.length * 1000),
+          from: `SECURED:${job.id}`,
+          to: "REQUESTER:requester-1",
+          amount: 1000 + n,
+          jobId: job.id,
+          memo,
+        });
+        entryIds.push(entry.id);
+      }
+      entryIdsByJob.push(entryIds);
+    }
+    await repo.appendLedgerEntry({
+      at: new Date(AT.getTime() + 10_000),
+      from: "SECURED:not-in-any-list",
+      to: "REQUESTER:requester-1",
+      amount: 999,
+      memo: "不带 jobId 的分录",
+    });
+    await pool.query(
+      `INSERT INTO no_show_verdict_events (assignment_id, verdict_kind, operator_id, at)
+       VALUES ($1, 'noShowOverturned', 'operator-1', $4),
+              ($2, 'noShowUpheld', 'operator-1', $4),
+              ($3, 'noShowOverturned', 'operator-1', $4)`,
+      [assignmentIds[0], assignmentIds[1], assignmentIds[2], AT],
+    );
+    return { jobIds, assignmentIds, entryIdsByJob };
+  }
+
+  it("getJobsByIds：70,000 个 id 不报错，只返回真实存在的 Job，id 列表只占一个绑定参数", async () => {
+    const { jobIds } = await seed();
+    // 真实 id 夹在不存在 id 的中间、重复传一次：只有 Job 甲、乙在列表里
+    //（丙不在），重复的 id 不重复返回，按 seq 升序。
+    const ids = [jobIds[0], ...missingIds("job"), jobIds[1], jobIds[0]];
+    const { result, ...sql } = await runOnce(() => repo.getJobsByIds(ids));
+
+    expect(result.map((job) => job.id)).toEqual([jobIds[0], jobIds[1]]);
+    expectArrayParams(sql, 0, ids);
+  });
+
+  it("listLedgerEntriesForJobs：70,000 个 jobId 不报错，只返回这些 Job 的分录，jobId 列表只占一个绑定参数", async () => {
+    const { jobIds, entryIdsByJob } = await seed();
+    // 只有 Job 甲、丙在列表里（乙不在）；不带 jobId 的分录不匹配。
+    const jobIdsAsked = [jobIds[0], ...missingIds("ledger"), jobIds[2]];
+    const { result, ...sql } = await runOnce(() =>
+      repo.listLedgerEntriesForJobs(jobIdsAsked),
+    );
+
+    expect(result.map((entry) => entry.id)).toEqual([
+      ...entryIdsByJob[0],
+      ...entryIdsByJob[2],
+    ]);
+    expectArrayParams(sql, 0, jobIdsAsked);
+  });
+
+  it("listAssignmentsForBonusMonth：70,000 个 id、70,000 个 jobId 各自和同时传入都不报错，只返回列表里的 Assignment，每个列表只占一个绑定参数", async () => {
+    const { jobIds, assignmentIds } = await seed();
+    const ids = [...missingIds("assignment"), assignmentIds[0]];
+    const jobIdsAsked = [jobIds[1], ...missingIds("job")];
+    // 月份窗口落在所有 Assignment 之外：时间条件一条都不命中，只看 id /
+    // jobId 条件。6 个固定参数是三段时间条件的 from / to。
+    const byIds = await runOnce(() =>
+      repo.listAssignmentsForBonusMonth({
+        ...OUTSIDE,
+        ids,
+        jobIds: [],
+      }),
+    );
+    expect(byIds.result.map((assignment) => assignment.id)).toEqual([
+      assignmentIds[0],
+    ]);
+    expectArrayParams(byIds, 6, ids);
+
+    const byJobIds = await runOnce(() =>
+      repo.listAssignmentsForBonusMonth({
+        ...OUTSIDE,
+        ids: [],
+        jobIds: jobIdsAsked,
+      }),
+    );
+    expect(byJobIds.result.map((assignment) => assignment.id)).toEqual([
+      assignmentIds[1],
+    ]);
+    expectArrayParams(byJobIds, 6, jobIdsAsked);
+
+    const byBoth = await runOnce(() =>
+      repo.listAssignmentsForBonusMonth({
+        ...OUTSIDE,
+        ids,
+        jobIds: jobIdsAsked,
+      }),
+    );
+    expect(byBoth.result.map((assignment) => assignment.id)).toEqual([
+      assignmentIds[0],
+      assignmentIds[1],
+    ]);
+    expectArrayParams(byBoth, 6, ids, jobIdsAsked);
+  });
+
+  it("overturnedNoShowAssignmentIds：70,000 个 id 不报错，只返回列表里误判成立的 Assignment，id 列表只占一个绑定参数", async () => {
+    const { assignmentIds } = await seed();
+    // 只有 Assignment 甲（误判成立）、乙（维持）在列表里：丙也是误判
+    // 成立但不在列表里，不返回。
+    const ids = [assignmentIds[0], ...missingIds("verdict"), assignmentIds[1]];
+    const { result, ...sql } = await runOnce(() =>
+      store.overturnedNoShowAssignmentIds(ids),
+    );
+
+    expect([...result]).toEqual([assignmentIds[0]]);
+    // 1 个固定参数是裁定类型 verdict_kind。
+    expectArrayParams(sql, 1, ids);
+  });
+});
+
 // loadBonusCandidates 的 PG 集成测试（#2818；守卫 #129 规定连库用例只能
 // 放本文件）：起真库，按 5 条条件造一组数据（每人各踩中一条被排除的条
 // 件，剩下的入名单），断言最终行、合计与「查库次数固定」（验收标准 3）：

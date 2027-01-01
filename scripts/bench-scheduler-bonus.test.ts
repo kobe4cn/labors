@@ -7,9 +7,12 @@ import {
   assertBonusCandidatesPresent,
   evaluateTargets,
   firstErrorReport,
+  formatMethodTimings,
   parseBenchArgs,
+  timingProxy,
   type BenchArgs,
   type BenchVerdict,
+  type MethodTiming,
 } from "./bench-scheduler-bonus";
 import type { RoundSummary } from "./bench-worker-jobs";
 
@@ -129,5 +132,130 @@ describe("firstErrorReport（首个错误带栈帧、不带参数，review 意�
     expect(report).toContain("outer");
     expect(report).toContain("inner reason");
     expect(report).toMatch(/\n {4}at /);
+  });
+});
+
+// 逐方法计时（#3860，#3789 拆 1）：串行预检那张表是后面几个子议题把耗时
+// 对到数据源方法上的依据，调用次数、累计耗时和降序都要锁住。
+describe("timingProxy（逐方法计时）", () => {
+  /** 每读一次走 1ms 的假时钟：计时不依赖真实耗时。 */
+  function fakeClock(): () => number {
+    let now = 0;
+    return () => {
+      now += 1;
+      return now;
+    };
+  }
+
+  it("按数据源 + 方法累加调用次数与耗时；调用照常透传参数、以原对象为 this", async () => {
+    class Source {
+      #base = 100;
+      label = "repo";
+      async add(n: number): Promise<number> {
+        return this.#base + n;
+      }
+      syncBase(): number {
+        return this.#base;
+      }
+    }
+    const stats: MethodTiming[] = [];
+    const proxy = timingProxy("repo", new Source(), stats, fakeClock());
+
+    expect(await proxy.add(1)).toBe(101);
+    expect(await proxy.add(2)).toBe(102);
+    // 同步方法照常同步返回（不变成 Promise）。
+    expect(proxy.syncBase()).toBe(100);
+    // 不是函数的属性原样读，不计数。
+    expect(proxy.label).toBe("repo");
+
+    expect(stats).toEqual([
+      { source: "repo", method: "add", calls: 2, ms: 2 },
+      { source: "repo", method: "syncBase", calls: 1, ms: 1 },
+    ]);
+  });
+
+  it("不注入时钟时用 performance.now：调用照常返回，耗时是非负的有限数", async () => {
+    const stats: MethodTiming[] = [];
+    const proxy = timingProxy("repo", { read: async () => "ok" }, stats);
+
+    expect(await proxy.read()).toBe("ok");
+    expect(stats).toHaveLength(1);
+    expect(stats[0]).toMatchObject({ source: "repo", method: "read", calls: 1 });
+    expect(Number.isFinite(stats[0].ms)).toBe(true);
+    expect(stats[0].ms).toBeGreaterThanOrEqual(0);
+  });
+
+  it("失败的那次也计时：同步抛错照常抛、异步拒绝照常拒绝", async () => {
+    class Source {
+      async reject(): Promise<never> {
+        throw new Error("async boom");
+      }
+      throwSync(): never {
+        throw new TypeError("sync boom");
+      }
+    }
+    const stats: MethodTiming[] = [];
+    const proxy = timingProxy("disputes", new Source(), stats, fakeClock());
+
+    await expect(proxy.reject()).rejects.toThrow("async boom");
+    expect(() => proxy.throwSync()).toThrow("sync boom");
+
+    expect(stats).toEqual([
+      { source: "disputes", method: "reject", calls: 1, ms: 1 },
+      { source: "disputes", method: "throwSync", calls: 1, ms: 1 },
+    ]);
+  });
+
+  it("几个数据源各记各的：同名方法不串账", async () => {
+    const stats: MethodTiming[] = [];
+    const repo = timingProxy("repo", { read: async () => 1 }, stats, fakeClock());
+    const marketplace = timingProxy(
+      "marketplace",
+      { read: async () => 2 },
+      stats,
+      fakeClock(),
+    );
+    await repo.read();
+    await repo.read();
+    await marketplace.read();
+
+    expect(stats).toEqual([
+      { source: "repo", method: "read", calls: 2, ms: 2 },
+      { source: "marketplace", method: "read", calls: 1, ms: 1 },
+    ]);
+  });
+});
+
+describe("formatMethodTimings", () => {
+  it("每行一个 数据源.方法：调用次数与累计耗时（一位小数），按累计耗时降序", () => {
+    const lines = formatMethodTimings([
+      { source: "repo", method: "getJobsByIds", calls: 2, ms: 12.34 },
+      { source: "marketplace", method: "getReliabilities", calls: 1, ms: 1_500 },
+      { source: "disputes", method: "overturnedNoShowAssignmentIds", calls: 1, ms: 300.5 },
+    ]);
+    expect(lines).toBe(
+      [
+        "  marketplace.getReliabilities：1 次，累计 1500.0ms",
+        "  disputes.overturnedNoShowAssignmentIds：1 次，累计 300.5ms",
+        "  repo.getJobsByIds：2 次，累计 12.3ms",
+      ].join("\n"),
+    );
+  });
+
+  it("累计耗时相同的按 数据源.方法 排，输出稳定；没有调用时是空串", () => {
+    expect(
+      formatMethodTimings([
+        { source: "repo", method: "b", calls: 1, ms: 5 },
+        { source: "disputes", method: "z", calls: 1, ms: 5 },
+        { source: "repo", method: "a", calls: 3, ms: 5 },
+      ]),
+    ).toBe(
+      [
+        "  disputes.z：1 次，累计 5.0ms",
+        "  repo.a：3 次，累计 5.0ms",
+        "  repo.b：1 次，累计 5.0ms",
+      ].join("\n"),
+    );
+    expect(formatMethodTimings([])).toBe("");
   });
 });

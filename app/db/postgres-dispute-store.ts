@@ -45,6 +45,7 @@ import { currentAmbientTx, type Db, type Tx } from "./ambient-transaction";
 import * as schema from "./schema";
 import {
   assignmentFromRow,
+  inTextArray,
   isUniqueViolationOn,
   ledgerValues,
 } from "./postgres-repository";
@@ -765,7 +766,7 @@ export class PostgresDisputeStore implements DisputeStore {
       .from(schema.noShowVerdictEvents)
       .where(
         and(
-          inArray(schema.noShowVerdictEvents.assignmentId, [...plausible]),
+          inTextArray(schema.noShowVerdictEvents.assignmentId, plausible),
           eq(schema.noShowVerdictEvents.verdictKind, "noShowOverturned"),
         ),
       );

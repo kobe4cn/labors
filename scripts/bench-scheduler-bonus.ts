@@ -7,7 +7,9 @@
 //      不设 PG_POOL_MAX）并发 N 次（默认 60），打印 p50 / p95 / 最大值 /
 //      错误数。目标：p95 < 2 秒、0 错误（#3620、#3621 拆 5 的窄读与批量
 //      读之后）。错误单独计数，p50 / p95 只统计成功的调用（同 #3299 的
-//      教训：500 不能当作「很快」）。
+//      教训：500 不能当作「很快」）。并发之前那次串行预检带逐方法计时：
+//      数据源（repo / disputes / marketplace）每个方法的调用次数与累计
+//      耗时，按耗时降序（#3860，#3789 拆 1）；后面的子议题拿它逐条对照。
 //
 // 造数口径（第八轮量级，#3615 正文）：jobs 约 5.8 万（约 2900 张 open，
 // 其余按 g 散列分给 expired / cancelled / grabbed 三种历史状态）、
@@ -71,7 +73,10 @@ import { DrizzleQueryError } from "drizzle-orm";
 import { Client, Pool } from "pg";
 
 import { defaultBonusMonth } from "../app/core/bonus-candidates";
-import { getServerMarketplace } from "../app/core/marketplace.server";
+import {
+  getServerDisputes,
+  getServerMarketplace,
+} from "../app/core/marketplace.server";
 import { formatErrorForLog } from "../app/db/db-error-log";
 import { runMigrations } from "../app/db/migrate";
 import {
@@ -204,6 +209,114 @@ export function assertBonusCandidatesPresent(rowCount: number): void {
       "奖金候选名单为 0 行：造数没让任何 Worker 成为候选，奖金页的耗时测不到 getReliabilities 那条路径，压测中止",
     );
   }
+}
+
+/** 一个数据源方法在串行预检里的调用次数与累计耗时（ms）。 */
+export interface MethodTiming {
+  readonly source: string;
+  readonly method: string;
+  calls: number;
+  ms: number;
+}
+
+function addMethodTiming(
+  stats: MethodTiming[],
+  source: string,
+  method: string,
+  ms: number,
+): void {
+  const found = stats.find(
+    (entry) => entry.source === source && entry.method === method,
+  );
+  if (found === undefined) {
+    stats.push({ source, method, calls: 1, ms });
+    return;
+  }
+  found.calls += 1;
+  found.ms += ms;
+}
+
+function isPromiseLike(value: unknown): value is PromiseLike<unknown> {
+  return (
+    typeof value === "object" &&
+    value !== null &&
+    "then" in value &&
+    typeof value.then === "function"
+  );
+}
+
+/**
+ * 逐方法计时代理（#3860，#3789 拆 1）：包住 loadBonusCandidates 的数据源
+ * （repo / disputes / marketplace），按「数据源.方法」把每次调用从进到
+ * promise 落定的耗时（含连接池排队、数据库执行与网络）累加进 stats，
+ * 失败的那次也计时；只记 loadBonusCandidates 直接调的那一层，方法内部
+ * 再查库算在它自己头上。写法照 app/test/counting-proxy.ts 的
+ * countingProxy，但不能 import：本脚本是 scripts/ 的正式代码，不引用
+ * app/test/ 与 core/fakes（app/no-fakes-in-production.test.ts）。只认函数
+ * 类型的属性，别的属性原样读；方法一律以原对象为 this 调用（this 不是
+ * 代理，私有字段照常可用），同步方法照常同步返回。now 可注入，单测用
+ * 假时钟。
+ */
+export function timingProxy<T extends object>(
+  source: string,
+  target: T,
+  stats: MethodTiming[],
+  // 默认时钟写成箭头函数：直接传 performance.now 会脱离 performance 调
+  // 用，Node 抛 ERR_INVALID_THIS（真跑时踩到过，单测另有一条不注入时钟）。
+  now: () => number = () => performance.now(),
+): T {
+  return new Proxy(target, {
+    get(object, property, receiver) {
+      const value = Reflect.get(object, property, receiver) as unknown;
+      if (typeof value !== "function") {
+        return value;
+      }
+      const method = String(property);
+      return (...args: unknown[]) => {
+        const started = now();
+        const done = () => addMethodTiming(stats, source, method, now() - started);
+        let result: unknown;
+        try {
+          result = (value as (...args: unknown[]) => unknown).apply(object, args);
+          if (!isPromiseLike(result)) {
+            done();
+            return result;
+          }
+        } catch (error) {
+          done();
+          throw error;
+        }
+        return result.then(
+          (value: unknown) => {
+            done();
+            return value;
+          },
+          (error: unknown) => {
+            done();
+            throw error;
+          },
+        );
+      };
+    },
+  });
+}
+
+/**
+ * 逐方法计时表：每行一个「数据源.方法」，调用次数与累计耗时（一位
+ * 小数），按累计耗时降序——耗时相同按「数据源.方法」排，输出稳定。
+ */
+export function formatMethodTimings(stats: readonly MethodTiming[]): string {
+  return [...stats]
+    .sort(
+      (a, b) =>
+        b.ms - a.ms ||
+        `${a.source}.${a.method}`.localeCompare(`${b.source}.${b.method}`),
+    )
+    .map(
+      (entry) =>
+        `  ${entry.source}.${entry.method}：${entry.calls} 次，累计 ${entry.ms.toFixed(1)}ms`,
+    )
+    .join("\n");
 }
 
 /** 数据库连接串里的库名（与 bench-worker-jobs、e2e/run.ts 同式）。 */
@@ -681,15 +794,35 @@ async function main(): Promise<number> {
     {
       const preflightNow = new Date();
       const started = performance.now();
+      // 逐方法计时（#3860，#3789 拆 1）：数据源换成计时代理包住的默认
+      // 单例（走的还是生产同一条路），记每个方法的调用次数与累计耗时，
+      // 后面的子议题拿它逐条对照。只在串行预检这一包：计时代理的开销
+      // 不混进下面并发阶段的 p95。
+      const timings: MethodTiming[] = [];
       const preflight = await loadBonusCandidates(
         defaultBonusMonth(preflightNow),
         preflightNow,
         "en",
+        {
+          repo: timingProxy("repo", getServerRepository(), timings),
+          disputes: timingProxy("disputes", getServerDisputes(), timings),
+          marketplace: timingProxy(
+            "marketplace",
+            getServerMarketplace(),
+            timings,
+          ),
+        },
       );
       // 串行单次耗时：并发数字的对照基线（单次就慢是查询本身慢，单次快
       // 并发慢是连接池排队）。
+      const preflightMs = performance.now() - started;
       console.log(
-        `奖金候选预检：候选 ${preflight.rows.length} 人，串行单次 ${(performance.now() - started).toFixed(0)}ms`,
+        `奖金候选预检：候选 ${preflight.rows.length} 人，串行单次 ${preflightMs.toFixed(0)}ms`,
+      );
+      // 各方法并发执行（loadBonusCandidates 里是 Promise.all），耗时互相
+      // 重叠：各行加起来会超过整次耗时，不能拿合计跟串行单次比。
+      console.log(
+        `  逐方法计时（按累计耗时降序；方法并发执行、耗时互相重叠，各行加起来不等于整次的 ${preflightMs.toFixed(0)}ms）：\n${formatMethodTimings(timings)}`,
       );
       assertBonusCandidatesPresent(preflight.rows.length);
     }
