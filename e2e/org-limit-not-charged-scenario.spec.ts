@@ -26,7 +26,7 @@
 // 发码 60 秒限频，每个号整场只登录一次，首次登录用 loginSoon 兜 too_soon。
 // 建号前按号查重再插：worker 重启对同一共享库重跑时直接插会撞 users
 // 手机号唯一约束。Organization 每次造新的（NZBN 撞 organizations_nzbn_unique，
-// 按计数器取尾号），Member 的旧组织在重跑时会一起出现在下拉里，所以
+// 查库取下一个没用过的尾号），Member 的旧组织在重跑时会一起出现在下拉里，所以
 // selectOption 按 org.id 选、不按 label。
 //
 // helper 不从其他 spec import（见提交 6de66bac）：payment-fee-switch-
@@ -40,7 +40,7 @@ import { quoteFees } from "../app/requester/fee-quote";
 import { resetFeeRateSchedules } from "../scripts/reuse-db";
 import { marketplace, pool, repo } from "./support/db";
 import { stubPaymentIntentAmounts } from "./support/external-api-stub";
-import { cancelE2eJob } from "./support/flow";
+import { cancelE2eJob, nextUnusedNzbn } from "./support/flow";
 import { loginSoon } from "./support/login";
 import { clickNav, waitForHydration } from "./support/navigation";
 
@@ -91,11 +91,6 @@ const FINANCE = {
 } as const;
 
 const ORG_NAME = "E2E Not Charged Ltd";
-/** NZBN 每次造组织都换尾号：organizations_nzbn_unique 不许重复。 */
-let nzbnTail = 0;
-function nextNzbn(): string {
-  return `9429043726${String(nzbnTail++).padStart(3, "0")}`;
-}
 
 /** 按号查重再插（worker 重启重跑撞唯一约束的兜底）。 */
 async function ensureUser(
@@ -231,8 +226,14 @@ test("Organization Member 合计超单张上限时提示并禁用发布，恰好
     LIMIT_CENTS,
   );
 
+  // NZBN 每次造组织都换尾号（本文件专用号段 9429043726000–999，查库取
+  // 号）：organizations_nzbn_unique 不许重复。
   const org = await repo.createOrganizationWithAdmin(
-    { name: ORG_NAME, nzbn: nextNzbn(), createdAt: new Date() },
+    {
+      name: ORG_NAME,
+      nzbn: await nextUnusedNzbn("9429043726", 0, 999),
+      createdAt: new Date(),
+    },
     admin.id,
   );
   await repo.addOrganizationMember({

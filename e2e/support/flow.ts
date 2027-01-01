@@ -26,6 +26,7 @@ import {
   marketplace,
   marketplaceWithInbox,
   moveJobStartToSoon,
+  pool,
   repo,
   warrantyClaims,
 } from "./db";
@@ -309,6 +310,41 @@ function publishMainFlowJob(
 }
 
 /**
+ * 取号段里下一个没用过的 NZBN（#3917 问题 1）：prefix 10 位、尾号 3 位，
+ * 范围 [first, last]。号从库里现查——号段内最大的尾号 + 1，库里没有或
+ * 都低于 first 就取 first——进程里不留计数器：整个 e2e 共用一个库、只在
+ * 开跑时 TRUNCATE 一次，用例失败后 Playwright 换新 worker 进程，模块级
+ * 计数器归零重来，会撞上一轮已建的 organizations_nzbn_unique。
+ *
+ * 取号和随后的插入不在同一个事务里：e2e 固定 workers: 1，没有并发取号；
+ * 唯一约束仍是兜底，不加重试。号段用完直接抛写明号段的 Error，不去撞
+ * 唯一约束（OrganizationNzbnTakenError 看不出是号段满了）。
+ */
+export async function nextUnusedNzbn(
+  prefix: string,
+  first: number,
+  last: number,
+): Promise<string> {
+  const { rows } = await pool.query<{ max: string | null }>(
+    "select max(nzbn) from organizations where nzbn like $1 || '%'",
+    [prefix],
+  );
+  const max = rows[0]?.max ?? null;
+  // 号段内的 NZBN 等长，文本序就是数值序。
+  const tail = (n: number) => String(n).padStart(13 - prefix.length, "0");
+  const next = Math.max(
+    max === null ? first : Number(max.slice(prefix.length)) + 1,
+    first,
+  );
+  if (next > last) {
+    throw new Error(
+      `NZBN 号段 ${prefix}${tail(first)}–${prefix}${tail(last)} 已用完`,
+    );
+  }
+  return `${prefix}${tail(next)}`;
+}
+
+/**
  * 造一个 Organization（#748）：requester-1 当 admin Member，走真实仓库的
  * 单事务创建（#247）。种子里没有 Organization，主链路要自己造。以其名义
  * 发布 Job 用 publishE2eJob(org.id, …)：Organization 单的 requesterId 就是
@@ -316,15 +352,13 @@ function publishMainFlowJob(
  * 该外键（app/auth/commands.test.ts 的 #490 用例同款写法）。
  */
 // organizations_nzbn_unique（#3300）后同一 NZBN 不能建两家：整个 e2e
-// 跑共享一个库（只在开跑时 TRUNCATE 一次），夹具每次调用生成不同的
-// 13 位 NZBN（计数器拼前缀，9429035681 起步避开 UI 注册用的
-// 9429041… 段与 spec 里写死的 9429039… 段）。
-let seedE2eOrganizationNzbnCounter = 0;
-
-export function seedE2eOrganization(
+// 跑共享一个库（只在开跑时 TRUNCATE 一次），夹具每次调用取不同的 13 位
+// NZBN，号段 9429035681200–999 避开 UI 注册用的 9429041… 段与 spec 里
+// 写死的 9429039… 段。查库取号，worker 重启不归零（#3917）。
+export async function seedE2eOrganization(
   name = "E2E Organization Ltd",
 ): Promise<Organization> {
-  const nzbn = `9429035681${String(200 + (seedE2eOrganizationNzbnCounter++ % 800)).padStart(3, "0")}`;
+  const nzbn = await nextUnusedNzbn("9429035681", 200, 999);
   return repo.createOrganizationWithAdmin(
     {
       name,
