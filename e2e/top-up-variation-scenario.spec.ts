@@ -5,9 +5,12 @@
 //    分开看到追加金额与追加的 Service Fee；到账（测试进程调 confirmTopUp，
 //    与 webhook 同一命令）后回详情页，Variation 显示已批准，Worker 收到
 //    恰一条批准通知。
-// 2. 点「Approve」后不付款，把提出时刻挪过 2 小时窗口、跑推进：Variation
-//    被推进按拒绝写库，详情页显示已拒绝；之后再模拟到账，钱不能生效、
-//    全额退回（Top-up 转 refunded），Worker 只有拒绝通知、没有批准通知。
+// 2. 点「Approve」后不付款，把提出时刻挪过 2 小时窗口、跑推进（#3688
+//    拆 5/5）：Variation 被推进写成 expiredUnpaid（不再按拒绝），两端
+//    详情页显示「Expired (unpaid)」，Worker 可以免责退出，发单方与
+//    Worker 各收到恰一条到期未付款通知、没有拒绝通知；之后再模拟到账，
+//    钱不能生效、全额退回（Top-up 转 refunded）。iPhone 15（393×852，
+//    DPR 3）下两端各截一张图，中英文各一遍。
 //
 // 收款实例与账号：同 top-up-walkthrough（#1994）——主服务收款开关关着，
 // 本 spec 的 baseURL 用 run.ts 另起的收款实例（E2E_PAYMENT_BASE_URL），
@@ -22,7 +25,11 @@
 // 清理：两条线结束时 Job 都已被 Grab（不在可抢列表里），失败时可能停在
 // open，finally 里取消仍 open 的单（写法同 top-up-walkthrough）。超时线
 // 挪的是自己那条 Assignment 的提出时刻，不碰共享时钟（system_state）。
-import { expect, test } from "@playwright/test";
+import {
+  expect,
+  test,
+  type BrowserContext,
+} from "@playwright/test";
 
 import { VARIATION_RESPONSE_WINDOW_MS } from "../app/core/variation";
 
@@ -39,6 +46,8 @@ import {
   proposeVariation,
   publishE2eJob,
 } from "./support/flow";
+import { takeShot } from "./support/job-map";
+import { switchLang } from "./support/lang";
 import { login } from "./support/login";
 
 const PAYMENT_BASE_URL = process.env.E2E_PAYMENT_BASE_URL;
@@ -57,6 +66,9 @@ const TIMEOUT_JOB_TITLE = "E2E top-up variation timeout job";
 const VARIATION_AMOUNT_TEXT = "NZ$40.00";
 const VARIATION_FEE_TEXT = "NZ$2.00";
 const VARIATION_NOTE = "Replace the broken fence paling.";
+
+/** #3688 验收的截图口径：iPhone 15（393×852，DPR 3）。 */
+const IPHONE15 = { viewport: { width: 393, height: 852 }, dpr: 3 } as const;
 
 const APPROVE_REQUESTER = {
   phone: "+64210002362",
@@ -242,9 +254,9 @@ test("场景：Requester 批准 Variation、补付到账，Variation 已批准�
   }
 });
 
-test("场景：批准后不付款、窗口超时按拒绝处理，晚到的补付全额退回（#2188）", async ({
+test("场景：批准后不付款、窗口超时写 expiredUnpaid，两端显示「已过期（未付款）」、双方收到到期未付款通知，晚到的补付全额退回（#2188、#3688）", async ({
   browser,
-}) => {
+}, testInfo) => {
   // 建号查重再插（理由见文件头）。
   if ((await repo.getUserByPhone(TIMEOUT_REQUESTER.phone)) === undefined) {
     await repo.createUser(TIMEOUT_REQUESTER);
@@ -262,6 +274,19 @@ test("场景：批准后不付款、窗口超时按拒绝处理，晚到的补�
   const workerContext = await browser.newContext({
     baseURL: PAYMENT_BASE_URL,
   });
+  // iPhone 15 截图用的 context：截图的 DPR 只能在建 context 时设，登录
+  // 之后沿用登录态另开（写法同 change-price-stale-mobile）。
+  const shotContexts: BrowserContext[] = [];
+  const openShotContext = async (storageState: Awaited<ReturnType<BrowserContext["storageState"]>>) => {
+    const context = await browser.newContext({
+      baseURL: PAYMENT_BASE_URL,
+      viewport: IPHONE15.viewport,
+      deviceScaleFactor: IPHONE15.dpr,
+      storageState,
+    });
+    shotContexts.push(context);
+    return context;
+  };
   try {
     const setup = await setupCheckedInJobWithVariation(
       requester.id,
@@ -269,17 +294,15 @@ test("场景：批准后不付款、窗口超时按拒绝处理，晚到的补�
       TIMEOUT_JOB_TITLE,
     );
     jobId = setup.jobId;
+    const jobPath = `/requester/jobs/${jobId}`;
+    const assignmentPath = `/worker/assignments/${setup.assignmentId}`;
 
     // ---- Requester 点「Approve」记下待补付，之后不付款 ----
     const requesterPage = await requesterContext.newPage();
     await requesterPage.route("https://js.stripe.com/**", (route) =>
       route.abort(),
     );
-    await login(
-      requesterPage,
-      TIMEOUT_REQUESTER.phone,
-      `/requester/jobs/${jobId}`,
-    );
+    await login(requesterPage, TIMEOUT_REQUESTER.phone, `${jobPath}#variation`);
     const variationCard = requesterPage.locator("#variation");
     await expect(variationCard).toHaveCount(1);
     await expect(
@@ -300,47 +323,165 @@ test("场景：批准后不付款、窗口超时按拒绝处理，晚到的补�
       );
     }
 
-    // ---- 把提出时刻挪过 2 小时窗口（不碰共享时钟）再推进：拒绝、作废
-    // 补付都是推进规则做的，所以查库断言，不看页面 ----
+    // ---- 把提出时刻挪过 2 小时窗口（不碰共享时钟）再推进：已批准但
+    // 没到账的 Variation 写 expiredUnpaid（不再按拒绝）；通知双方、作废
+    // 补付都是推进规则做的，所以查库断言，页面断言在下面 ----
     await backdateLatestVariation(
       setup.assignmentId,
       VARIATION_RESPONSE_WINDOW_MS + 60_000,
     );
     await advanceVariationTimeout();
     const afterAdvance = await repo.getAssignment(setup.assignmentId);
-    expect(afterAdvance?.variations.at(-1)?.status).toBe("rejected");
+    expect(afterAdvance?.variations.at(-1)?.status).toBe("expiredUnpaid");
 
-    // ---- 详情页：被拒卡片唯一、显示「Rejected」----
-    await requesterPage.goto(`/requester/jobs/${jobId}`);
-    const rejectedCard = requesterPage.locator("#variation");
-    await expect(rejectedCard).toHaveCount(1);
+    // ---- 发单方详情页：卡片唯一、显示「Expired (unpaid)」与说明；没有
+    // 「Rejected」，也没有批准 / 拒绝按钮（先断言卡片存在且唯一，#1101）----
+    await requesterPage.goto(`${jobPath}#variation`);
+    const expiredCard = requesterPage.locator("#variation");
+    await expect(expiredCard).toHaveCount(1);
     await expect(
-      rejectedCard.getByText("Rejected", { exact: true }),
+      expiredCard.getByRole("heading", { name: "Variation from the worker" }),
     ).toBeVisible();
+    await expect(
+      expiredCard.getByText("Expired (unpaid)", { exact: true }),
+    ).toBeVisible();
+    await expect(
+      expiredCard.getByText("This Variation expired because it wasn't paid for in time.", {
+        exact: true,
+      }),
+    ).toBeVisible();
+    await expect(
+      expiredCard.getByText("Rejected", { exact: true }),
+    ).toHaveCount(0);
+    await expect(
+      expiredCard.getByRole("button", { name: "Approve" }),
+    ).toHaveCount(0);
+    await expect(
+      expiredCard.getByRole("button", { name: "Reject" }),
+    ).toHaveCount(0);
 
     // ---- 晚到到账（模拟 webhook）：钱不能生效，全额退回；Variation 仍
-    // 是拒绝。取消 PI 的桩路由不存在，推进的作废失败后这笔留在 pending，
-    // 正由这里兜底退回 ----
+    // 是 expiredUnpaid（与被拒同口径）。取消 PI 的桩路由不存在，推进的
+    // 作废失败后这笔留在 pending，正由这里兜底退回 ----
     await confirmLateTopUp(topUp.id, topUp.paymentIntentId);
     const lateTopUp = await repo.getTopUp(topUp.id);
     expect(lateTopUp?.status).toBe("refunded");
     const afterLate = await repo.getAssignment(setup.assignmentId);
-    expect(afterLate?.variations.at(-1)?.status).toBe("rejected");
+    expect(afterLate?.variations.at(-1)?.status).toBe("expiredUnpaid");
 
-    // ---- Worker：恰一条拒绝通知，没有批准通知（先断言参照物拒绝通知
-    // 存在且唯一，#1101）----
-    const workerPage = await workerContext.newPage();
-    await login(workerPage, TIMEOUT_WORKER.phone, "/worker/notifications");
-    const rejectedNotice = workerPage.getByRole("button", {
-      name: `The Variation for job "${TIMEOUT_JOB_TITLE}" was rejected.`,
+    // ---- 发单方通知：恰一条到期未付款，没有拒绝通知（先断言它存在且
+    // 唯一，再断言没有，#1101）----
+    await requesterPage.goto("/requester/notifications");
+    const requesterNotice = requesterPage.getByRole("button", {
+      name: `The Variation for job "${TIMEOUT_JOB_TITLE}" has expired without payment.`,
     });
-    await expect(rejectedNotice).toHaveCount(1);
+    await expect(requesterNotice).toHaveCount(1);
+    await expect(
+      requesterPage.getByRole("button", {
+        name: `The Variation for job "${TIMEOUT_JOB_TITLE}" was rejected.`,
+      }),
+    ).toHaveCount(0);
+
+    // ---- Worker 详情页：「Expired (unpaid)」卡片与说明各一份，没有被拒
+    // 卡片；到期未付款同被拒，免责退出按钮在 ----
+    const workerPage = await workerContext.newPage();
+    await login(workerPage, TIMEOUT_WORKER.phone, assignmentPath);
+    const expiredHeadingEn = workerPage.getByRole("heading", {
+      level: 3,
+      name: "Expired (unpaid)",
+    });
+    await expect(expiredHeadingEn).toHaveCount(1);
+    await expect(expiredHeadingEn).toBeVisible();
+    await expect(
+      workerPage.getByText(
+        "The requester didn't pay in time. This extra work won't be paid — please don't continue.",
+        { exact: true },
+      ),
+    ).toHaveCount(1);
+    await expect(
+      workerPage.getByRole("heading", { name: "Variation rejected" }),
+    ).toHaveCount(0);
+    const withdrawEn = workerPage.getByRole("button", {
+      name: "Withdraw without penalty",
+    });
+    await expect(withdrawEn).toHaveCount(1);
+
+    // ---- Worker 通知：恰一条到期未付款（「不要再做这部分追加」的工人
+    // 版文案）；没有拒绝通知，也没有批准通知 ----
+    await workerPage.goto("/worker/notifications");
+    const workerNotice = workerPage.getByRole("button", {
+      name: `The Variation for job "${TIMEOUT_JOB_TITLE}" has expired without payment; do not continue this additional work.`,
+    });
+    await expect(workerNotice).toHaveCount(1);
+    await expect(
+      workerPage.getByRole("button", {
+        name: `The Variation for job "${TIMEOUT_JOB_TITLE}" was rejected.`,
+      }),
+    ).toHaveCount(0);
     await expect(
       workerPage.getByRole("button", {
         name: `The Variation for job "${TIMEOUT_JOB_TITLE}" was approved.`,
       }),
     ).toHaveCount(0);
+
+    // ---- 中文：两端都显示「已过期（未付款）」，Worker 的免责退出按钮
+    // 照旧在；之后在 iPhone 15（393×852，DPR 3）下各截一张，英文再各
+    // 截一张 ----
+    for (const lang of ["zh-CN", "en"] as const) {
+      await switchLang(workerPage, lang, assignmentPath);
+      const heading =
+        lang === "zh-CN"
+          ? workerPage.getByRole("heading", { level: 3, name: "已过期（未付款）" })
+          : expiredHeadingEn;
+      await expect(heading).toHaveCount(1);
+      await expect(heading).toBeVisible();
+      if (lang === "zh-CN") {
+        await expect(
+          workerPage.getByRole("button", { name: "免责退出" }),
+        ).toHaveCount(1);
+      }
+      await switchLang(requesterPage, lang, `${jobPath}#variation`);
+      const status =
+        lang === "zh-CN" ? "已过期（未付款）" : "Expired (unpaid)";
+      await expect(expiredCard).toHaveCount(1);
+      await expect(expiredCard.getByText(status, { exact: true })).toBeVisible();
+
+      const shotWorker = await (
+        await openShotContext(await workerContext.storageState())
+      ).newPage();
+      await shotWorker.goto(assignmentPath);
+      const shotHeading = shotWorker
+        .getByRole("heading", { level: 3, name: status })
+        .first();
+      await expect(shotHeading).toHaveCount(1);
+      await takeShot(
+        testInfo,
+        `variation-expired-unpaid-worker-${lang}-iphone15.png`,
+        shotWorker,
+        shotHeading,
+        [],
+        { viewport: IPHONE15.viewport, dpr: IPHONE15.dpr },
+      );
+
+      const shotRequester = await (
+        await openShotContext(await requesterContext.storageState())
+      ).newPage();
+      await shotRequester.goto(`${jobPath}#variation`);
+      const shotCard = shotRequester.locator("#variation");
+      await expect(shotCard).toHaveCount(1);
+      await takeShot(
+        testInfo,
+        `variation-expired-unpaid-requester-${lang}-iphone15.png`,
+        shotRequester,
+        shotCard.getByText(status, { exact: true }),
+        [shotCard.getByRole("heading", { name: lang === "zh-CN" ? "工人提出的 Variation" : "Variation from the worker" })],
+        { viewport: IPHONE15.viewport, dpr: IPHONE15.dpr },
+      );
+    }
   } finally {
+    for (const context of shotContexts) {
+      await context.close();
+    }
     await workerContext.close();
     await requesterContext.close();
     await cancelIfStillOpen(requester.id, jobId);

@@ -36,7 +36,10 @@ import {
 import { isGrabRejectedError } from "../core/marketplace/assignments";
 import { createMarketplaceContext } from "../core/marketplace/context";
 import { preconditionOf } from "../core/marketplace/shared";
-import { respondToLatestVariation } from "../core/variation";
+import {
+  respondToLatestVariation,
+  VARIATION_RESPONSE_WINDOW_MS,
+} from "../core/variation";
 import { createRecoveryActionCommands } from "../core/marketplace/recovery-actions";
 import { RecoveryActionError, type RecoveryAction } from "../core/recovery-actions";
 import {
@@ -24539,5 +24542,186 @@ describePg("categories 支付手续费模式三列（PG 专属，#3042）", () =
       "SELECT count(*)::int AS n FROM categories WHERE id LIKE 'test-bad-%'",
     );
     expect(leftover.rows[0].n).toBe(0);
+  });
+});
+
+describePg("Variation 到期未付款：推进与提交完工凭证写 expiredUnpaid、通知双方（PG 专属，VAR-009 #3688）", () => {
+  let pool: Pool;
+  // 签到开放（Time Window 开始前 1 小时）之后、Time Window 开始之前
+  const NOW = new Date("2026-12-09T07:30:00.000Z");
+  const EXPIRED_UNPAID_KINDS = [
+    "variationExpiredUnpaidRequester",
+    "variationExpiredUnpaidWorker",
+  ];
+
+  beforeAll(async () => {
+    pool = new Pool({ connectionString: pgTestUrl() });
+    await runMigrations(pool);
+  });
+
+  beforeEach(async () => {
+    await truncateAll(pool);
+  });
+
+  afterAll(async () => {
+    await pool.end();
+  });
+
+  /**
+   * 库里这几个 kind 的通知（user_id + kind，排序稳定）：到期未付款要逐人、
+   * 逐 kind 断言条数，比整份名单，多发、少发、发给谁不对都会红。
+   */
+  async function notificationsOf(kinds: readonly string[]) {
+    const result = await pool.query(
+      "SELECT user_id, kind FROM notifications WHERE kind = ANY($1::text[]) ORDER BY user_id, kind",
+      [kinds],
+    );
+    return result.rows.map((row: { user_id: string; kind: string }) => ({
+      userId: row.user_id,
+      kind: row.kind,
+    }));
+  }
+
+  /**
+   * 提出 Variation 的 checkedIn Assignment（发单方 r1、工人 w1）；approve
+   * 为 true 时再批准但不付款。不包 withInstantPayment：批准只记待补付，
+   * 停在「已批准、没到账」的中间态（ADR 0018）。notifier 用真的
+   * PostgresNotifier，通知落库后按表断言。
+   */
+  async function variationOn(approve: boolean) {
+    const clock = new FakeClock(NOW);
+    const payments = new FakePaymentGateway();
+    const repo = new PostgresRepository(pool);
+    await repo.createUser({
+      id: "r1",
+      phone: "+64219994001",
+      role: "requester",
+    });
+    await repo.createUser({
+      id: "w1",
+      phone: "+64219994002",
+      role: "worker",
+    });
+    const marketplace = createMarketplace({
+      clock,
+      repo,
+      payments,
+      notifier: new PostgresNotifier(pool, () => clock.now()),
+      photos: new InMemoryPhotoStore(),
+      sms: new FakeSmsSender(),
+    });
+    const job = await marketplace.publishJob({
+      requesterId: "r1",
+      title: "Move a fridge",
+      description: { text: "Fridge move", lang: "en" },
+      price: 10_000,
+      categoryId: "general-repair",
+      timeWindow: {
+        start: new Date("2026-12-09T08:00:00.000Z"),
+        end: new Date("2026-12-09T12:00:00.000Z"),
+      },
+    });
+    await marketplace.confirmJobPayment(job.id);
+    const assignmentId = (await marketplace.grab("w1", job.id)).id;
+    await marketplace.checkIn("w1", assignmentId, {
+      beforePhotos: [
+        {
+          data: new TextEncoder().encode("before-photo-bytes"),
+          capturedAt: clock.now(),
+        },
+      ],
+    });
+    await marketplace.proposeVariation("w1", assignmentId, {
+      amount: 2_500,
+      note: { text: "Stairs involved, needs a second mover", lang: "en" },
+    });
+    let topUpId: string | undefined;
+    let paymentIntentId: string | undefined;
+    if (approve) {
+      const result = await marketplace.approveVariation("r1", assignmentId);
+      if (result.kind !== "topUpPending" || result.topUp.paymentIntentId === undefined) {
+        throw new Error(`expected a pending Top-up, got ${result.kind}`);
+      }
+      topUpId = result.topUp.id;
+      paymentIntentId = result.topUp.paymentIntentId;
+    }
+    return { marketplace, repo, payments, clock, job, assignmentId, topUpId, paymentIntentId };
+  }
+
+  it("已批准未付款的 Variation 到期推进：状态 expiredUnpaid、账本分录不变、发单方和工人各恰一条对应 kind、没有 variationResponded，Top-up 作废且 PI 取消", async () => {
+    const { marketplace, repo, payments, clock, job, assignmentId, topUpId, paymentIntentId } =
+      await variationOn(true);
+    if (topUpId === undefined || paymentIntentId === undefined) {
+      throw new Error("fixture did not leave a pending Top-up with a PI");
+    }
+    const ledgerBefore = await repo.listLedgerEntries();
+    const querySpy = vi.spyOn(repo, "getTopUpsByJobIds");
+
+    clock.advance(VARIATION_RESPONSE_WINDOW_MS);
+    await marketplace.advanceToNow();
+
+    const current = await repo.getAssignment(assignmentId);
+    expect(current?.status).toBe("checkedIn");
+    expect(current?.variations[0]?.status).toBe("expiredUnpaid");
+    expect(current?.variations[0]?.respondedAt).toEqual(clock.now());
+    // 分录条数与内容都与推进前逐字相等
+    expect(await repo.listLedgerEntries()).toEqual(ledgerBefore);
+    expect(await notificationsOf(EXPIRED_UNPAID_KINDS)).toEqual([
+      { userId: "r1", kind: "variationExpiredUnpaidRequester" },
+      { userId: "w1", kind: "variationExpiredUnpaidWorker" },
+    ]);
+    expect(await notificationsOf(["variationResponded"])).toEqual([]);
+    expect((await repo.getTopUp(topUpId))?.status).toBe("void");
+    expect((await payments.getPaymentIntent(paymentIntentId)).status).toBe("canceled");
+    // 一轮推进只批量查一次 Top-up（#1101）
+    expect(querySpy).toHaveBeenCalledTimes(1);
+    expect(querySpy.mock.calls[0]?.[0]).toEqual([job.id]);
+
+    // 下一轮推进（多实例 / 重启）不会再碰它：不重发通知、不再查 Top-up
+    await marketplace.advanceToNow();
+    expect(await repo.getAssignment(assignmentId)).toEqual(current);
+    expect(await notificationsOf(EXPIRED_UNPAID_KINDS)).toHaveLength(2);
+    expect(querySpy).toHaveBeenCalledTimes(1);
+  });
+
+  it("没批准、单纯超时未回应的仍写 rejected：只给工人发 variationResponded，没有到期未付款通知（参照）", async () => {
+    const { marketplace, repo, clock, assignmentId } = await variationOn(false);
+
+    clock.advance(VARIATION_RESPONSE_WINDOW_MS);
+    await marketplace.advanceToNow();
+
+    expect((await repo.getAssignment(assignmentId))?.variations[0]?.status).toBe("rejected");
+    expect(await notificationsOf(["variationResponded"])).toEqual([
+      { userId: "w1", kind: "variationResponded" },
+    ]);
+    expect(await notificationsOf(EXPIRED_UNPAID_KINDS)).toEqual([]);
+  });
+
+  it("超时还没推进就提交完工凭证：同一次转移里写 expiredUnpaid 并通知双方，提交成功，没有 variationResponded", async () => {
+    const { marketplace, repo, clock, assignmentId } = await variationOn(true);
+
+    clock.advance(VARIATION_RESPONSE_WINDOW_MS);
+    const next = await marketplace.submitCompletionEvidence("w1", assignmentId, {
+      photos: [
+        {
+          data: new TextEncoder().encode("after-photo-bytes-1"),
+          capturedAt: clock.now(),
+        },
+        {
+          data: new TextEncoder().encode("after-photo-bytes-2"),
+          capturedAt: clock.now(),
+        },
+      ],
+      note: { text: "Fridge moved.", lang: "en" },
+    });
+
+    expect(next.status).toBe("evidenceSubmitted");
+    expect(next.variations[0]?.status).toBe("expiredUnpaid");
+    expect(await repo.getAssignment(assignmentId)).toEqual(next);
+    expect(await notificationsOf(EXPIRED_UNPAID_KINDS)).toEqual([
+      { userId: "r1", kind: "variationExpiredUnpaidRequester" },
+      { userId: "w1", kind: "variationExpiredUnpaidWorker" },
+    ]);
+    expect(await notificationsOf(["variationResponded"])).toEqual([]);
   });
 });

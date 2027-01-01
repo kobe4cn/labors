@@ -6252,9 +6252,11 @@ describe("/worker/assignments/:assignmentId loader：到期未付款的 Variatio
     vi.useRealTimers();
   });
 
-  // 目前没有 Core 命令能写入 expiredUnpaid（#3762 才做）：照 approve /
-  // reject 的落库形状把最后一条 pending 直接改成 expiredUnpaid（存储层
-  // 条件更新，前置同 proposeVariation 留下的快照；pending 标志一并清掉）。
+  // 不经到期推进（要批准未付款、拨时钟、跑 advanceToNow，见
+  // marketplace.test.ts 与 e2e/top-up-variation-scenario.spec.ts）：照
+  // approve / reject 的落库形状把最后一条 pending 直接改成 expiredUnpaid
+  //（存储层条件更新，前置同 proposeVariation 留下的快照；pending 标志
+  // 一并清掉），只测 loader / action 对这个终态的处理。
   async function expireLastVariationUnpaid(assignmentId: string): Promise<void> {
     const current = await workerRouteState.repo!.getAssignment(assignmentId);
     expect(current).toBeDefined();

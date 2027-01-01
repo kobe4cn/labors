@@ -74,10 +74,11 @@ export function validateVariationInput(
  * Variation 累计上限（#530 的决定，#642 落地）：同一 Assignment 的
  * 已批准 + 待批准 + 本笔追加金额（只算 Job 价格部分，不含 Service
  * Fee——ADR 0004 价格分列）不得超过该 Job 的 Job 价格；正好等于
- * 放行，超 1 分即超限。已拒绝的不计入（含超时经 autoRejectVariationDue
- * 视为拒绝的：到期推进写成 rejected，按 status 判断即可）。到期未付款
- *（expiredUnpaid，VAR-009）同拒绝不计入：业务处理同拒绝（ADR 0018
- *「期限」），这笔追加不会付款，不占累计。纯函数不改入参。
+ * 放行，超 1 分即超限。已拒绝的不计入（含没批准就超时、经
+ * autoRejectVariationDue 视为拒绝的：到期推进写成 rejected，按 status
+ * 判断即可）。到期未付款（expiredUnpaid，VAR-009）同拒绝不计入：业务
+ * 处理同拒绝（ADR 0018「期限」），这笔追加不会付款，不占累计。纯函数
+ * 不改入参。
  */
 export function variationCapExceeded(
   jobPrice: Cents,

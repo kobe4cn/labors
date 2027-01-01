@@ -31,6 +31,7 @@ import {
   callOutFeeFor,
   hasPendingVariation,
   isVariationExpired,
+  latestVariationCountsAsRejected,
   respondToLatestVariation,
   variationCapExceeded,
   variationServiceFee,
@@ -183,9 +184,10 @@ function ensureVariationRespondable(
 /**
  * 免责退出的前置检查（#402，写法照 ensureVariationRespondable，但比对
  * 的是 workerId）：Assignment 必须存在、属于该 Worker、仍是 checkedIn，
- * 且最后一条 Variation 已是 rejected——或仍是 pending 但已超时
- * （isVariationExpired，含「视为拒绝」的口径，decided：超时还没被
- * advanceToNow 推进的也能退）。越权 / 状态不对都在记账之前抛错，
+ * 且最后一条 Variation 已是 rejected 或 expiredUnpaid（到期未付款同
+ * 拒绝，VAR-009 #3688）——或仍是 pending 但已超时（含「视为拒绝」的
+ * 口径，decided：超时还没被 advanceToNow 推进的也能退）。判定与路由
+ * 层同一个 latestVariationCountsAsRejected。越权 / 状态不对都在记账之前抛错，
  * 不会记账或转移。
  */
 function ensureWithdrawable(
@@ -197,14 +199,10 @@ function ensureWithdrawable(
   if (assignment === undefined) {
     throw new Error(`assignment ${assignmentId} not found`);
   }
-  const last = assignment.variations[assignment.variations.length - 1];
-  const lastCountsAsRejected =
-    last?.status === "rejected" ||
-    (last?.status === "pending" && isVariationExpired(assignment, now));
   if (
     assignment.workerId !== workerId ||
     assignment.status !== "checkedIn" ||
-    !lastCountsAsRejected
+    !latestVariationCountsAsRejected(assignment, now)
   ) {
     throw new Error(
       `assignment ${assignmentId} in status ${assignment.status} cannot be withdrawn from by worker ${workerId}`,
@@ -341,6 +339,113 @@ export async function remindDue(
   }
 }
 
+/** 按 jobId 分组的一批 Top-up（getTopUpsByJobIds 的返回形状）。 */
+type TopUpsByJob = Map<string, TopUp[]>;
+
+/**
+ * 到期的最后一条 Variation 名下对得上的待补付 Top-up（VAR-009，#3688）：
+ * kind=variation、status=pending、assignmentId 与 variationIndex 都匹配
+ * 最后一条。有就说明发单方已批准（批准只记待补付，到账才生效，ADR
+ * 0018）但窗口内没到账——到期写 expiredUnpaid 而不是 rejected。作废
+ * Top-up 时也只碰这几笔：Price Change 的 Top-up 与别的槽位不动。
+ */
+export function pendingVariationTopUpsFor(
+  assignment: Pick<Assignment, "id" | "jobId" | "variations">,
+  topUpsByJob: TopUpsByJob,
+): TopUp[] {
+  const variationIndex = assignment.variations.length - 1;
+  return (topUpsByJob.get(assignment.jobId) ?? []).filter(
+    (topUp) =>
+      topUp.kind === "variation" &&
+      topUp.status === "pending" &&
+      topUp.assignmentId === assignment.id &&
+      topUp.variationIndex === variationIndex,
+  );
+}
+
+/**
+ * 关闭到期的 pending Variation 前一次批量查 Top-up（#1101：一轮推进只
+ * 查一次，查库次数不随全表数据量增长），判定终态与之后的作废共用这
+ * 一份快照。查不出来返回 undefined：这些 Assignment 按 rejected 关闭，
+ * Top-up 留 pending（PI 状态未知，留在 pending 才能让晚到的钱走退回
+ * 路径），下一轮由调度的作废规则（topUpVoidRule，#2348）兜底。仍按同
+ * 一个 key 告警留痕（#2290 代理验收），带 Assignment id；只写错误类型：
+ * message 可能含隐私。
+ */
+export async function loadTopUpsForClosingVariations(
+  ctx: Pick<MarketplaceContext, "repo">,
+  assignmentIds: readonly string[],
+  jobIds: readonly string[],
+): Promise<TopUpsByJob | undefined> {
+  try {
+    return await ctx.repo.getTopUpsByJobIds(jobIds);
+  } catch (error) {
+    const errorName = error instanceof Error ? error.name : typeof error;
+    opsAlert("variation-topup-cancel-failed", {
+      assignmentIds: assignmentIds.join(","),
+      error: errorName,
+    });
+    return undefined;
+  }
+}
+
+/**
+ * 已批准未付款的 Variation 到期关闭后通知双方（VAR-009，#3688 拆 5/5）：
+ * 本单工人一条 variationExpiredUnpaidWorker；发单方按 recipientsFor 展开
+ * 各一条 variationExpiredUnpaidRequester（个人发本人，Organization 发
+ * 发布 Member，ADR 0007）。取代超时拒绝那条 variationResponded，两种
+ * 口径不混发。事件只带 jobId 与 assignmentId，不带金额（#27，ADR 0004）。
+ *
+ * 不抛错（写法照 publishAutoAcceptedToRequester）：到期推进与提交完工
+ * 凭证都在落库之后调它，这条 Variation 已不是 pending，抛出去会中断
+ * 整轮推进，而且下一轮不会重发。查收件人、每个收件人各自兜住，出错只
+ * 记一条日志，一侧失败不挡另一侧。
+ */
+export async function publishVariationExpiredUnpaid(
+  ctx: MarketplaceContext,
+  assignment: Pick<Assignment, "id" | "jobId" | "workerId" | "requesterId">,
+): Promise<void> {
+  const { notifier } = ctx;
+  const event = {
+    jobId: assignment.jobId,
+    assignmentId: assignment.id,
+  } as const;
+  try {
+    await notifier.publish(assignment.workerId, {
+      kind: "variationExpiredUnpaidWorker",
+      ...event,
+    });
+  } catch (error) {
+    const errorName = error instanceof Error ? error.name : typeof error;
+    console.error(
+      `notification variationExpiredUnpaidWorker ${assignment.id}: ${errorName}`,
+    );
+  }
+  let recipients: ReadonlyArray<string>;
+  try {
+    recipients = await recipientsFor(ctx, assignment.requesterId, assignment.jobId);
+  } catch (error) {
+    const errorName = error instanceof Error ? error.name : typeof error;
+    console.error(
+      `notification variationExpiredUnpaidRequester ${assignment.id}: ${errorName}`,
+    );
+    return;
+  }
+  for (const userId of recipients) {
+    try {
+      await notifier.publish(userId, {
+        kind: "variationExpiredUnpaidRequester",
+        ...event,
+      });
+    } catch (error) {
+      const errorName = error instanceof Error ? error.name : typeof error;
+      console.error(
+        `notification variationExpiredUnpaidRequester ${assignment.id}: ${errorName}`,
+      );
+    }
+  }
+}
+
 /**
  * 2 小时未回应视为拒绝（#400 拆 2/2）：advanceToNow 内置规则，在
  * 剩 12 小时验收提醒（remindDue）之后、过期前 24 小时加价提醒
@@ -348,34 +453,62 @@ export async function remindDue(
  * 拒绝（含超时拒绝）不退 Service Fee（ADR 0004），0 元的「拒绝」账目
  * 也不写（#18 的决定），respondedAt 记推进时刻；落库成功后给 Worker
  * 发站内通知 variationResponded（approved: false，#1784 拆），文案与
- * 跳转同手动拒绝，只发站内不发短信。transitionAssignment 返回
- * undefined 说明并发下已被 Requester 先回应（批准 / 拒绝）或提交完工
- * 抢先落库，跳过（也不发通知、也不碰它的 Top-up）而不是抛错中断整个
- * 推进。落库成功的，名下待补付的 Variation Top-up 由
- * cancelRejectedVariationTopUps 取消 PI 并作废（#2278）。
+ * 跳转同手动拒绝，只发站内不发短信。
+ *
+ * 已批准但窗口内没到账的（名下有对得上的 pending Variation Top-up）
+ * 到期写 expiredUnpaid（VAR-009，#3688，ADR 0018「期限」）：Top-up 照样
+ * 作废、不记账，但不发 variationResponded，改由
+ * publishVariationExpiredUnpaid 通知双方。业务处理同拒绝：不计入累计
+ * 上限、Worker 可免责退出，晚到的钱由 confirmTopUp 全额退回。先收齐
+ * 到期的 Assignment、一次批量查 Top-up 再逐条落库（判定与作废共用）。
+ * transitionAssignment 返回 undefined 说明并发下已被 Requester 先回应
+ * （批准 / 拒绝）或提交完工抢先落库，跳过（也不发通知、也不碰它的
+ * Top-up）而不是抛错中断整个推进。落库成功的，名下待补付的 Variation
+ * Top-up 由 cancelRejectedVariationTopUps 取消 PI 并作废（#2278）。
  */
 export async function autoRejectVariationDue(
   ctx: MarketplaceContext,
   now: Date,
 ): Promise<void> {
   const { repo, notifier } = ctx;
-  const rejected: Assignment[] = [];
   // 窄读（#3541）：isVariationExpired 第一行就要求 checkedIn（「最后
   // 一条 Variation 是 pending」仍是循环里的判定），按状态预过滤不会
   // 漏行，不再整表读。
+  const due: Assignment[] = [];
   for (const current of await repo.listAssignmentsByStatusOrIds(
     ["checkedIn"],
     [],
   )) {
-    if (!isVariationExpired(current, now)) {
-      continue;
+    if (isVariationExpired(current, now)) {
+      due.push(current);
     }
+  }
+  if (due.length === 0) {
+    return;
+  }
+  const topUpsByJob = await loadTopUpsForClosingVariations(
+    ctx,
+    due.map((a) => a.id),
+    [...new Set(due.map((a) => a.jobId))],
+  );
+  const closed: Assignment[] = [];
+  for (const current of due) {
+    // 查 Top-up 失败（topUpsByJob 为 undefined）时认不出已批准的，一律
+    // 按 rejected 关闭；截止后不能再批准（approveVariation 会抛），所以
+    // 批准只可能发生在这次查询之前，不会漏判
+    const expiredUnpaid =
+      topUpsByJob !== undefined &&
+      pendingVariationTopUpsFor(current, topUpsByJob).length > 0;
     // 单条失败不拖垮其他规则：吞掉异常、继续下一条。到期判定只看时间，
     // 下次推进自然重试。
     let next: Assignment | undefined;
     try {
       next = await repo.transitionAssignment(
-        respondToLatestVariation(current, "rejected", now),
+        respondToLatestVariation(
+          current,
+          expiredUnpaid ? "expiredUnpaid" : "rejected",
+          now,
+        ),
         preconditionOf("checkedIn", current),
       );
     } catch (error) {
@@ -388,7 +521,12 @@ export async function autoRejectVariationDue(
     if (next === undefined) {
       continue;
     }
-    rejected.push(next);
+    closed.push(next);
+    if (expiredUnpaid) {
+      // 自己兜住异常：通知失败只记日志，不拖垮本轮推进
+      await publishVariationExpiredUnpaid(ctx, next);
+      continue;
+    }
     // 通知在自动拒绝的 try 外单独包一层（口径同手动拒绝）：通知失败
     // 只记日志，不能记成 auto-reject failed，也不能拖垮本轮推进的
     // 后续规则与 saveSystemState。
@@ -404,7 +542,11 @@ export async function autoRejectVariationDue(
       console.error(`notification variationResponded ${next.id}: ${errorName}`);
     }
   }
-  await cancelRejectedVariationTopUps(ctx, rejected);
+  if (topUpsByJob === undefined) {
+    // 查 Top-up 已经告警过：没有快照可作废，全部留 pending
+    return;
+  }
+  await cancelRejectedVariationTopUps(ctx, closed, topUpsByJob);
 }
 
 /**
@@ -425,46 +567,45 @@ export async function autoRejectVariationDue(
  *
  * 调用方有三处，口径一致（#2349 拆 2/2）：超时推进
  * （autoRejectVariationDue）、Requester 手动拒绝（rejectVariation）、
- * 提交完工凭证把超时 pending 就地拒绝（submitCompletionEvidence）。
- * 后两处只传一条，且都在转移成功之后调用：转移没落库（并发条件下
- * 更新落空）绝不能作废。本函数不抛错，调用方不必再包 try。
+ * 提交完工凭证把超时 pending 就地关闭（submitCompletionEvidence，
+ * rejected 或 expiredUnpaid 与到期推进同一判定）。
+ * 被拒包括到期未付款（expiredUnpaid，VAR-009 #3688）：这笔追加同样
+ * 不会付款。后两处只传一条，且都在转移成功之后调用：转移没落库（并发
+ * 条件下更新落空）绝不能作废。调用方已经为判定终态批量查过 Top-up 的
+ *（超时推进、提交完工凭证）把那份快照传进来，不重复查库。本函数不
+ * 抛错，调用方不必再包 try。
  */
 export async function cancelRejectedVariationTopUps(
   ctx: MarketplaceContext,
   rejected: readonly Assignment[],
+  preloadedTopUps?: TopUpsByJob,
 ): Promise<void> {
   if (rejected.length === 0) {
     return;
   }
   const { repo } = ctx;
-  const jobIds = [...new Set(rejected.map((a) => a.jobId))];
-  let topUpsByJob: Map<string, TopUp[]>;
-  try {
-    topUpsByJob = await repo.getTopUpsByJobIds(jobIds);
-  } catch (error) {
-    // 查不出来就没法取消：全部留在 pending，晚到的钱由 confirmTopUp
-    // 退回兜底。这些 Variation 已不再是 pending，本规则之后不会再选中；
-    // 下一轮由调度的作废规则（topUpVoidRule，#2348）兜底作废。仍按同一
-    // 个 key 告警留痕（#2290 代理验收），带被拒
-    // 的 Assignment id；只写错误类型：message 可能含隐私
-    const errorName = error instanceof Error ? error.name : typeof error;
-    opsAlert("variation-topup-cancel-failed", {
-      assignmentIds: rejected.map((a) => a.id).join(","),
-      error: errorName,
-    });
-    return;
+  let topUpsByJob: TopUpsByJob | undefined = preloadedTopUps;
+  if (topUpsByJob === undefined) {
+    try {
+      const jobIds = [...new Set(rejected.map((a) => a.jobId))];
+      topUpsByJob = await repo.getTopUpsByJobIds(jobIds);
+    } catch (error) {
+      // 查不出来就没法取消：全部留在 pending，晚到的钱由 confirmTopUp
+      // 退回兜底。这些 Variation 已不再是 pending，本规则之后不会再选中；
+      // 下一轮由调度的作废规则（topUpVoidRule，#2348）兜底作废。仍按同一
+      // 个 key 告警留痕（#2290 代理验收），带被拒
+      // 的 Assignment id；只写错误类型：message 可能含隐私
+      const errorName = error instanceof Error ? error.name : typeof error;
+      opsAlert("variation-topup-cancel-failed", {
+        assignmentIds: rejected.map((a) => a.id).join(","),
+        error: errorName,
+      });
+      return;
+    }
   }
   for (const a of rejected) {
     // 被拒的就是最后一条（respondToLatestVariation 只改最后一条）
-    const variationIndex = a.variations.length - 1;
-    const matching = (topUpsByJob.get(a.jobId) ?? []).filter(
-      (topUp) =>
-        topUp.kind === "variation" &&
-        topUp.status === "pending" &&
-        topUp.assignmentId === a.id &&
-        topUp.variationIndex === variationIndex,
-    );
-    for (const topUp of matching) {
+    for (const topUp of pendingVariationTopUpsFor(a, topUpsByJob)) {
       try {
         // 共用步骤（#2293）：回 "paid"（取消前已扣款，留 pending 交给
         // confirmTopUp 全额退回）或 "stale"（作废前已不是 pending）都

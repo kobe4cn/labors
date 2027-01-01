@@ -413,9 +413,10 @@ function variationTopUpMarketplace() {
 }
 
 /**
- * 推进一步，把超时的待批准 Variation 按拒绝处理（#2188）：2 小时窗口的
- * 到期判定是 advanceToNow 内置的 autoRejectVariationDue，它随后经
- * cancelRejectedVariationTopUps 取消该笔补付的 PI 并作废。时钟只用真实
+ * 推进一步，把超时的待批准 Variation 到期关闭（#2188）：已批准但没到账
+ * 的写 expiredUnpaid 并通知双方（#3688），没批准的按拒绝处理。2 小时
+ * 窗口的到期判定是 advanceToNow 内置的 autoRejectVariationDue，它随后
+ * 经 cancelRejectedVariationTopUps 取消该笔补付的 PI 并作废。时钟只用真实
  * 墙钟（system_state 是共享的：注入未来时间会让之后的推进抛 clock moved
  * backwards），同一毫秒内的第二次调用直接返回、不执行规则。到期判定扫
  * 全库的 Assignment：超时的 pending Variation 只有本 spec 用
