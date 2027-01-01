@@ -2,18 +2,23 @@
 // 裁决经财务确认后，Requester 从导航「My jobs」进 Job 详情，Dispute 裁决卡
 // 不再只有一句「已全额退款」，而是逐项列出三行：
 //   en     Decision confirmed: full refund ruling. What was refunded:
-//          Job price — Refunded NZ$120.00
+//          Job amount — <按网关结果> NZ$120.00
 //          Service Fee — Not refunded (NZ$…)
 //          Payment Fee — Not refunded (NZ$…)
 //   zh-CN  裁决已确认：全额退款，退款构成：
-//          工单价格 — 已退 NZ$120.00
+//          工单金额 — <按网关结果> NZ$120.00
 //          平台服务费 — 不退（NZ$…）
 //          支付手续费 — 不退（NZ$…）
-// 金额以账本为准、不写死：已退 = 本 Job「Dispute: Refund Requester」那一
-// 笔（等于 Job 价格）；两项不退的金额 = 这单留在 FEE / PAYMENT_FEE 的净额
-//（netForJob）。全退不退这两项（ADR 0004 边界 1）。先断言两项费用的账本
-// 净额大于 0——种子 general-repair 的两项费率都不是 0，不满足就是夹具
-// 变了，后面「不退（NZ$…）」的断言也就没有意义。
+// 工单金额行按网关结果显示（#3903，#3902 审核发现）：财务确认裁决只是
+// 记账，钱要等退款派发。派发前是 Refund processing / 退款处理中（#3773
+// 时确认裁决就写「已退」）；测试进程推进派发（Stripe 桩回成功）后，从
+// 列表重新进详情才是 Refunded / 已退。两步都只有一格——行标签改叫
+//「Job amount / 工单金额」，值是「状态 + 金额」，整格相等（没有别的状态格）。
+// 金额以账本为准、不写死：工单金额 = 本 Job「Dispute: Refund Requester」
+// 那一笔（等于 Job 价格）；两项不退的金额 = 这单留在 FEE / PAYMENT_FEE
+// 的净额（netForJob）。全退不退这两项（ADR 0004 边界 1）。先断言两项
+// 费用的账本净额大于 0——种子 general-repair 的两项费率都不是 0，不满足
+// 就是夹具变了，后面「不退（NZ$…）」的断言也就没有意义。
 //
 // 种子里没有已结案的 Dispute，造数走 flow.ts 夹具（写法同
 // requester-split-verdict-scenario）：发布（NZ$120.00）→ Grab + 签到 →
@@ -38,7 +43,7 @@ import {
 import { netForJob } from "../app/core/job-refund";
 import type { Lang } from "../app/i18n";
 import { formatNzd } from "../app/i18n/money";
-import { repo } from "./support/db";
+import { advanceRefunds, repo } from "./support/db";
 import {
   confirmMoneyVerdict,
   grabAndCheckIn,
@@ -84,9 +89,11 @@ const verdictCard = (page: Page, title: string) =>
     .getByRole("heading", { level: 2, name: title, exact: true })
     .locator("..");
 
+const escapeRegExp = (text: string) =>
+  text.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+
 /** toHaveText 传字符串是子串匹配：这里要整行相等，转成首尾锚定的正则。 */
-const exact = (text: string) =>
-  new RegExp(`^${text.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}$`);
+const exact = (text: string) => new RegExp(`^${escapeRegExp(text)}$`);
 
 /** 明细里一行的值（<dd>）：先按标签（<dt>）找到那一行，再取同一行里的值。
  *  Playwright 不给 term / definition 算可访问名称（带 name 查不到元素），
@@ -98,43 +105,64 @@ const rowValue = (card: Locator, term: string) =>
     .locator("..")
     .getByRole("definition");
 
-/** 明细表的三行：标签、值各按顺序整列比对，再逐行核对标签与值对得上。 */
+/** 明细表的三行：标签、值各按顺序整列比对，再逐行核对标签与值对得上。
+ *  值传字符串的整格相等；工单金额行（#3903）传正则。 */
 async function expectBreakdown(
   card: Locator,
-  rows: ReadonlyArray<readonly [string, string]>,
+  rows: ReadonlyArray<readonly [string, string | RegExp]>,
 ): Promise<void> {
+  const matcher = (value: string | RegExp) =>
+    typeof value === "string" ? exact(value) : value;
   await expect(card.getByRole("term")).toHaveText(
     rows.map(([label]) => exact(label)),
   );
   await expect(card.getByRole("definition")).toHaveText(
-    rows.map(([, value]) => exact(value)),
+    rows.map(([, value]) => matcher(value)),
   );
   for (const [label, value] of rows) {
-    await expect(rowValue(card, label)).toHaveText(exact(value));
+    await expect(rowValue(card, label)).toHaveText(matcher(value));
   }
 }
 
-/** 页面上的金额行（与页面同一个格式化函数；Money 组件：NZ$ 加两位小数）。 */
+/** 工单金额行按网关结果显示的状态（#3903）：派发前处理中，派发后已退。 */
+type JobAmountStatus = "processing" | "refunded";
+
+const JOB_AMOUNT_STATUS: Record<JobAmountStatus, Record<Lang, string>> = {
+  processing: { en: "Refund processing", "zh-CN": "退款处理中" },
+  refunded: { en: "Refunded", "zh-CN": "已退" },
+};
+
+/** 页面上的金额行（与页面同一个格式化函数；Money 组件：NZ$ 加两位小数）。
+ *  工单金额行的值是「状态 + 金额」——多格时是几个「状态 金额」上下排，
+ *  这里两步都只有一格，所以整格相等（首尾锚定），顺带断言没有别的状态
+ *  格。状态与金额是相邻的两个行内元素，文字之间有没有空白由渲染决定，
+ *  用 \s*。 */
 function breakdownRows(
   lang: Lang,
+  jobAmountStatus: JobAmountStatus,
   refundCents: number,
   feeNet: number,
   paymentFeeNet: number,
-): ReadonlyArray<readonly [string, string]> {
-  const jobPrice = lang === "en" ? "Job price" : "工单价格";
-  const serviceFee = lang === "en" ? "Service Fee" : "平台服务费";
-  const paymentFee = lang === "en" ? "Payment Fee" : "支付手续费";
+): ReadonlyArray<readonly [string, string | RegExp]> {
+  const jobAmount = lang === "en" ? "Job amount" : "工单金额";
+  const amount = formatNzd(refundCents, lang);
+  const jobAmountRow: readonly [string, RegExp] = [
+    jobAmount,
+    new RegExp(
+      `^${escapeRegExp(JOB_AMOUNT_STATUS[jobAmountStatus][lang])}\\s*${escapeRegExp(amount)}$`,
+    ),
+  ];
   if (lang === "en") {
     return [
-      [jobPrice, `Refunded ${formatNzd(refundCents, lang)}`],
-      [serviceFee, `Not refunded (${formatNzd(feeNet, lang)})`],
-      [paymentFee, `Not refunded (${formatNzd(paymentFeeNet, lang)})`],
+      jobAmountRow,
+      ["Service Fee", `Not refunded (${formatNzd(feeNet, lang)})`],
+      ["Payment Fee", `Not refunded (${formatNzd(paymentFeeNet, lang)})`],
     ];
   }
   return [
-    [jobPrice, `已退 ${formatNzd(refundCents, lang)}`],
-    [serviceFee, `不退（${formatNzd(feeNet, lang)}）`],
-    [paymentFee, `不退（${formatNzd(paymentFeeNet, lang)}）`],
+    jobAmountRow,
+    ["平台服务费", `不退（${formatNzd(feeNet, lang)}）`],
+    ["支付手续费", `不退（${formatNzd(paymentFeeNet, lang)}）`],
   ];
 }
 
@@ -179,7 +207,7 @@ async function verdictShot(
   await copyFile(file, `${SHOTS}/${name}`);
 }
 
-test("全退结案：Requester 裁决卡逐项列出工单金额、Service Fee、Payment Fee 的退回情况，金额与账本一致（en / zh-CN，iPhone 15，#3773）", async ({
+test("全退结案：Requester 裁决卡逐项列出工单金额、Service Fee、Payment Fee 的退回情况，金额与账本一致；工单金额行派发前处理中、派发后已退（en / zh-CN，iPhone 15，#3773、#3903）", async ({
   page,
 }, testInfo) => {
   // 建号查重再插：用例超时 Playwright 会重启 worker、对同一个共享库重跑，
@@ -231,6 +259,15 @@ test("全退结案：Requester 裁决卡逐项列出工单金额、Service Fee�
     ),
   ).toHaveLength(0);
 
+  // 派发前（#3903）：网关退款与差额记录里都还没有这笔分录——财务确认
+  // 裁决只是记账，钱要等退款派发（Web 服务进程不会自己推进）。
+  const beforeDispatch = await repo.listGatewayRefundOutcomes([job.id]);
+  expect(
+    [...beforeDispatch.refunds, ...beforeDispatch.shortfalls].map(
+      (record) => record.ledgerEntryId,
+    ),
+  ).not.toContain(refundEntries[0]!.id);
+
   await login(page, ACCOUNTS.requester.phone, "/");
   forbidDirectNavigation(page);
   await openRequesterJob(page, job.id);
@@ -243,18 +280,42 @@ test("全退结案：Requester 裁决卡逐项列出工单金额、Service Fee�
 
   await mkdir(SHOTS, { recursive: true });
 
-  // en：引导句是卡片的第一段；三行按元素断言。
+  // en，派发前：引导句是卡片的第一段；工单金额行是 Refund processing——
+  // 不能确认裁决就写「已退」（#3903）；两项费用行照常。
   const card = verdictCard(page, "Dispute");
   await expect(card).toHaveCount(1);
   await expect(card.locator("p").first()).toContainText(
     "Decision confirmed: full refund ruling. What was refunded:",
   );
-  await expectBreakdown(card, breakdownRows("en", refundCents, feeNet, paymentFeeNet));
+  await expectBreakdown(
+    card,
+    breakdownRows("en", "processing", refundCents, feeNet, paymentFeeNet),
+  );
+
+  // 推进派发（Stripe 桩回成功）：按库确认这笔已退——有且只有一条网关
+  // 退款记录、金额等于分录。
+  await advanceRefunds();
+  const afterDispatch = await repo.listGatewayRefundOutcomes([job.id]);
+  const gatewayRefunds = afterDispatch.refunds.filter(
+    (record) => record.ledgerEntryId === refundEntries[0]!.id,
+  );
+  expect(gatewayRefunds, "全退分录推进后应有一笔网关退款").toHaveLength(1);
+  expect(gatewayRefunds[0]!.amount).toBe(refundCents);
+  expect(afterDispatch.shortfalls).toHaveLength(0);
+
+  // 派发后从列表重新进详情（不直接输网址）：工单金额行才是 Refunded。
+  await openRequesterJob(page, job.id);
+  await expect(card).toHaveCount(1);
+  await expectBreakdown(
+    card,
+    breakdownRows("en", "refunded", refundCents, feeNet, paymentFeeNet),
+  );
   await expect(
     card.getByText("This decision is final.", { exact: true }),
   ).toHaveCount(1);
-  // 先确认卡与三行存在且唯一（上面），再断言旧的整句不出现。
+  // 先确认卡与三行存在且唯一（上面），再断言旧的整句与旧标签不出现。
   await expect(card.getByText("Service Fee not refunded")).toHaveCount(0);
+  await expect(card.getByText("Job price", { exact: true })).toHaveCount(0);
   await expect(
     page.getByText("the full amount was refunded to you"),
   ).toHaveCount(0);
@@ -278,12 +339,16 @@ test("全退结案：Requester 裁决卡逐项列出工单金额、Service Fee�
     );
     await expectBreakdown(
       zhCard,
-      breakdownRows("zh-CN", refundCents, feeNet, paymentFeeNet),
+      breakdownRows("zh-CN", "refunded", refundCents, feeNet, paymentFeeNet),
     );
     await expect(
       zhCard.getByText("裁决为终局", { exact: true }),
     ).toHaveCount(1);
     await expect(zhCard.getByText("全额退给你（")).toHaveCount(0);
+    // 先确认卡与三行存在且唯一（上面），再断言旧标签不出现。
+    await expect(
+      zhCard.getByText("工单价格", { exact: true }),
+    ).toHaveCount(0);
     await fullPageScreenshot(page, `${SHOTS}/04-full-refund-verdict-zh-CN.png`);
     await verdictShot(
       testInfo,

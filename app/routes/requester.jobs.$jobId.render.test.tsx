@@ -287,6 +287,9 @@ const DETAIL_BASE = {
   publishServiceFeeCents: 900,
   // #824 loader 新增：裁决状态（没有可显示的裁决信息时 null）。
   dispute: null as DisputeView | null,
+  // #3903 loader 新增：全退明细的工单金额行（Dispute 全退分录按网关结果
+  // 拆的三格，形状见 JobAmountRefundView）；没有全退分录时 null。
+  disputeJobAmountRefund: null as JobAmountRefundView | null,
   // #1542 loader 新增：质保区块（不是已验收的单、或 Category 没有质保期
   // 时 null，整块不显示）。
   warranty: null as WarrantyView | null,
@@ -403,6 +406,18 @@ type DisputeView =
       serviceFee: FeeRefundView;
       paymentFee: FeeRefundView;
     };
+
+/** #3903 loader 下发的全退明细「工单金额」行：Dispute 全退分录按网关
+ *  结果拆的三格（与 Variation 退款卡的每行同一形状）。externalRefundedCents
+ *  是 refundedCents 里由网关外退款抵扣进来的部分（页面把「已退」拆成
+ *  平台已退 / 已在 Stripe 直接退回两格）。没有 Dispute 全退分录、或裁决
+ *  不是全退结案时是 null。 */
+type JobAmountRefundView = {
+  refundedCents: number;
+  processingCents: number;
+  notAutoRefundedCents: number;
+  externalRefundedCents: number;
+};
 
 /** GeoFix 过了 loader 序列化后的形状（capturedAt 是 ISO 字符串）。 */
 type SerializedGeoFixData = {
@@ -5879,15 +5894,33 @@ function soleBreakdown(html: string): string {
   return block!;
 }
 
-/** 退款明细块里 <dl> 的「标签 / 值」行，按出现顺序（dt / dd 上可以带
- *  class，只取文字）。 */
+/** 退款明细块里 <dl> 的行，按出现顺序：每行是「标签, 值…"。两项费用行
+ *  始终一格；工单金额行按网关结果显示零到多格（#3903，写法同 Variation
+ *  退款卡：每格一个状态 + 一个金额，零格不渲染），所以值是这段 <dd> 里
+ *  各个叶子 <span> 的文字（状态、金额交替）。dt / dd 上可以带 class，
+ *  只取文字。 */
 function refundBreakdownRows(block: string): string[][] {
   return [
     ...block.matchAll(
-      /<dt(?:\s[^>]*)?>([^<]*)<\/dt><dd(?:\s[^>]*)?>([^<]*)<\/dd>/g,
+      /<dt(?:\s[^>]*)?>([^<]*)<\/dt><dd(?:\s[^>]*)?>([\s\S]*?)<\/dd>/g,
     ),
-  ].map((match) => [match[1]!, match[2]!]);
+  ].map((match) => {
+    const value = match[2]!;
+    const cells = [...value.matchAll(/<span[^>]*>([^<]*)<\/span>/g)].map(
+      (cell) => cell[1]!,
+    );
+    return [match[1]!, ...(cells.length > 0 ? cells : [value])];
+  });
 }
+
+/** 已全额退到账的工单金额行（#3903）：只有「已退」一格，另三格为 0
+ *  不渲染。 */
+const JOB_AMOUNT_REFUNDED: JobAmountRefundView = {
+  refundedCents: 12000,
+  processingCents: 0,
+  notAutoRefundedCents: 0,
+  externalRefundedCents: 0,
+};
 
 /** 结案段落（<p>）里接在前缀「Decision confirmed: 」后面的那句裁决结果：
  *  按元素取文字，不做全页子串匹配（#1101）。没有这一段时 undefined。 */
@@ -6787,6 +6820,7 @@ describe("/requester/jobs/:jobId 渲染：裁决状态卡（#824，en）", () =>
         serviceFee: { kind: "notRefunded", cents: 630 },
         paymentFee: { kind: "notRefunded", cents: 390 },
       },
+      disputeJobAmountRefund: JOB_AMOUNT_REFUNDED,
     });
 
     // 明细块里恰好两段：引导句、终局说明。
@@ -6796,8 +6830,10 @@ describe("/requester/jobs/:jobId 渲染：裁决状态卡（#824，en）", () =>
       "This decision is final.",
     ]);
     // 三行按 <dl> 的标签 / 值断言（金额与 loader 下发的一致，页面不另算）。
+    // 工单金额行改叫「Job amount」，已退到账时只有「已退」一格（#3903；
+    // 另三格为 0 不渲染，行里没有别的状态格）。
     expect(refundBreakdownRows(block)).toEqual([
-      ["Job price", "Refunded NZ$120.00"],
+      ["Job amount", "Refunded", "NZ$120.00"],
       ["Service Fee", "Not refunded (NZ$6.30)"],
       ["Payment Fee", "Not refunded (NZ$3.90)"],
     ]);
@@ -6805,6 +6841,81 @@ describe("/requester/jobs/:jobId 渲染：裁决状态卡（#824，en）", () =>
     expect(html).not.toContain("the full amount was refunded to you");
     expect(html).not.toContain("Service Fee not refunded");
     expect(html).not.toContain('name="intent"');
+  });
+
+  it("resolved 全退、工单金额行按网关结果分格：平台已退 / 已在 Stripe 直接退回 / 处理中 / 不会自动退回各一格，费用两行不变（#3903）", () => {
+    const html = renderDetail({
+      ...DETAIL,
+      status: "disputed",
+      canEdit: false,
+      canCancel: false,
+      dispute: {
+        kind: "resolved",
+        verdictKind: "refundRequester",
+        refundCents: 13500,
+        serviceFee: { kind: "notRefunded", cents: 630 },
+        paymentFee: { kind: "notRefunded", cents: 390 },
+      },
+      // 四格都不为 0：已退 9500 里有 3000 是网关外退款抵扣进来的。
+      disputeJobAmountRefund: {
+        refundedCents: 9500,
+        processingCents: 2500,
+        notAutoRefundedCents: 1500,
+        externalRefundedCents: 3000,
+      },
+    });
+
+    const block = soleBreakdown(html);
+    // 每格是「状态 + 金额」：平台已退 65.00 + 已在 Stripe 直接退回 30.00
+    // + 处理中 25.00 + 不会自动退回 15.00 = 分录金额 135.00。
+    expect(refundBreakdownRows(block)).toEqual([
+      [
+        "Job amount",
+        "Refunded",
+        "NZ$65.00",
+        "Refunded directly in Stripe",
+        "NZ$30.00",
+        "Refund processing",
+        "NZ$25.00",
+        "Will not be refunded automatically",
+        "NZ$15.00",
+      ],
+      ["Service Fee", "Not refunded (NZ$6.30)"],
+      ["Payment Fee", "Not refunded (NZ$3.90)"],
+    ]);
+    // 引导句与终局说明照旧（明细块里恰好这两段）。
+    expect(textsOf(block, "p")).toEqual([
+      "Decision confirmed: full refund ruling. What was refunded:",
+      "This decision is final.",
+    ]);
+    // 不再写「Job price」，也不再是「Refunded NZ$…」连写的一句（先确认
+    // 明细块存在且唯一，见上）。
+    expect(block).not.toContain("Job price");
+    expect(block).not.toContain("Refunded NZ$");
+    expect(html).not.toContain('name="intent"');
+  });
+
+  it("resolved 全退但 loader 没下发工单金额行（账本没有全退分录）：该行按已退显示裁决金额（#3903）", () => {
+    const html = renderDetail({
+      ...DETAIL,
+      status: "disputed",
+      canEdit: false,
+      canCancel: false,
+      dispute: {
+        kind: "resolved",
+        verdictKind: "refundRequester",
+        refundCents: 12000,
+        serviceFee: { kind: "notRefunded", cents: 630 },
+        paymentFee: { kind: "notRefunded", cents: 390 },
+      },
+      // DETAIL_BASE 的 disputeJobAmountRefund 默认 null。
+    });
+
+    expect(refundBreakdownRows(soleBreakdown(html))).toEqual([
+      ["Job amount", "Refunded", "NZ$120.00"],
+      ["Service Fee", "Not refunded (NZ$6.30)"],
+      ["Payment Fee", "Not refunded (NZ$3.90)"],
+    ]);
   });
 
   it("resolved 全退、Service Fee 不收：该项显示 Not charged 而不是金额，其余行照常（#3773）", () => {
@@ -6820,10 +6931,11 @@ describe("/requester/jobs/:jobId 渲染：裁决状态卡（#824，en）", () =>
         serviceFee: { kind: "notCharged" },
         paymentFee: { kind: "notRefunded", cents: 390 },
       },
+      disputeJobAmountRefund: JOB_AMOUNT_REFUNDED,
     });
 
     expect(refundBreakdownRows(soleBreakdown(html))).toEqual([
-      ["Job price", "Refunded NZ$120.00"],
+      ["Job amount", "Refunded", "NZ$120.00"],
       ["Service Fee", "Not charged"],
       ["Payment Fee", "Not refunded (NZ$3.90)"],
     ]);
@@ -6842,10 +6954,11 @@ describe("/requester/jobs/:jobId 渲染：裁决状态卡（#824，en）", () =>
         serviceFee: { kind: "notRefunded", cents: 630 },
         paymentFee: { kind: "notCharged" },
       },
+      disputeJobAmountRefund: JOB_AMOUNT_REFUNDED,
     });
 
     expect(refundBreakdownRows(soleBreakdown(html))).toEqual([
-      ["Job price", "Refunded NZ$120.00"],
+      ["Job amount", "Refunded", "NZ$120.00"],
       ["Service Fee", "Not refunded (NZ$6.30)"],
       ["Payment Fee", "Not charged (covered by the platform)"],
     ]);
@@ -7029,23 +7142,80 @@ describe("/requester/jobs/:jobId 渲染：裁决状态卡（#824，zh-CN）", ()
           serviceFee: { kind: "notRefunded", cents: 630 },
           paymentFee: { kind: "notRefunded", cents: 390 },
         },
+        disputeJobAmountRefund: JOB_AMOUNT_REFUNDED,
       },
       "zh-CN",
     );
     // 明细块里恰好两段：引导句、终局说明；三行按 <dl> 的标签 / 值断言。
+    // 工单金额行改叫「工单金额」，已退到账时只有「已退」一格（#3903）。
     const block = soleBreakdown(refunded);
     expect(textsOf(block, "p")).toEqual([
       "裁决已确认：全额退款，退款构成：",
       "裁决为终局",
     ]);
     expect(refundBreakdownRows(block)).toEqual([
-      ["工单价格", "已退 NZ$120.00"],
+      ["工单金额", "已退", "NZ$120.00"],
       ["平台服务费", "不退（NZ$6.30）"],
       ["支付手续费", "不退（NZ$3.90）"],
     ]);
     // 旧的整句不再出现（先确认明细块存在且唯一，见上）；禁用词（「争议」
-    // 「佣金」）在明细块里不出现。
+    // 「佣金」）在明细块里不出现，旧标签「工单价格」也不再出现。
     expect(refunded).not.toContain("全额退给你（");
+    expect(block).not.toContain("争议");
+    expect(block).not.toContain("佣金");
+    expect(block).not.toContain("工单价格");
+  });
+
+  it("全退、工单金额行按网关结果分格：已退 / 已在 Stripe 直接退回 / 退款处理中 / 不会自动退回各一格，费用两行不变（#3903）", () => {
+    const html = renderDetail(
+      {
+        ...DETAIL,
+        status: "disputed",
+        canEdit: false,
+        canCancel: false,
+        dispute: {
+          kind: "resolved",
+          verdictKind: "refundRequester",
+          refundCents: 13500,
+          serviceFee: { kind: "notRefunded", cents: 630 },
+          paymentFee: { kind: "notRefunded", cents: 390 },
+        },
+        // 四格都不为 0：已退 9500 里有 3000 是网关外退款抵扣进来的。
+        disputeJobAmountRefund: {
+          refundedCents: 9500,
+          processingCents: 2500,
+          notAutoRefundedCents: 1500,
+          externalRefundedCents: 3000,
+        },
+      },
+      "zh-CN",
+    );
+
+    const block = soleBreakdown(html);
+    // 每格是「状态 + 金额」：已退 65.00 + 已在 Stripe 直接退回 30.00 +
+    // 退款处理中 25.00 + 不会自动退回 15.00 = 分录金额 135.00。
+    expect(refundBreakdownRows(block)).toEqual([
+      [
+        "工单金额",
+        "已退",
+        "NZ$65.00",
+        "已在 Stripe 直接退回",
+        "NZ$30.00",
+        "退款处理中",
+        "NZ$25.00",
+        "不会自动退回",
+        "NZ$15.00",
+      ],
+      ["平台服务费", "不退（NZ$6.30）"],
+      ["支付手续费", "不退（NZ$3.90）"],
+    ]);
+    expect(textsOf(block, "p")).toEqual([
+      "裁决已确认：全额退款，退款构成：",
+      "裁决为终局",
+    ]);
+    // 旧标签不再出现；禁用词（「争议」「佣金」）在新格里也没有（先确认
+    // 明细块存在且唯一，见上）。
+    expect(block).not.toContain("工单价格");
     expect(block).not.toContain("争议");
     expect(block).not.toContain("佣金");
   });
@@ -7064,6 +7234,7 @@ describe("/requester/jobs/:jobId 渲染：裁决状态卡（#824，zh-CN）", ()
           serviceFee: { kind: "notCharged" },
           paymentFee: { kind: "notCharged" },
         },
+        disputeJobAmountRefund: JOB_AMOUNT_REFUNDED,
       },
       "zh-CN",
     );
@@ -7071,7 +7242,7 @@ describe("/requester/jobs/:jobId 渲染：裁决状态卡（#824，zh-CN）", ()
     // 「不收」的两行不带金额（先确认明细块存在且唯一，再逐行断言）。
     const block = soleBreakdown(html);
     expect(refundBreakdownRows(block)).toEqual([
-      ["工单价格", "已退 NZ$120.00"],
+      ["工单金额", "已退", "NZ$120.00"],
       ["平台服务费", "不收"],
       ["支付手续费", "不收（平台承担）"],
     ]);

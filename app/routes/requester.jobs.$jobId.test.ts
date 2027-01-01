@@ -23,6 +23,8 @@ import type { Marketplace } from "../core/marketplace";
 import {
   externalRefundsByIntent,
   jobLedgerRows,
+  type JobLedgerRefundStatus,
+  type JobLedgerRow,
 } from "../operator/job-ledger";
 import {
   FakeNotifier,
@@ -10485,6 +10487,440 @@ describe("/requester/jobs/:jobId loader：开始前放弃退回的 Variation（#
     });
     expect(data.priceReductionRefunds).toEqual([]);
     expect(externalTotal(data)).toBe(3265);
+  });
+});
+
+// Dispute 全额退款的工单金额行（#3903，#3902 审核发现）：财务确认裁决
+// 那一刻账本里就有 SECURED → REQUESTER 的全退分录，钱要等
+// refund-dispatch 派发。原先详情页这一行只看分录金额、确认就写「已退」；
+// 现在和别的退款卡同一口径：按网关结果拆成已退 / 处理中 / 不会自动退
+// 回，有差额记录时同样参与网关外退款抵扣。夹具里的单没有
+// PaymentIntent，走真实派发会直接进差额，所以状态一律用 repo 直接写。
+describe("/requester/jobs/:jobId loader：Dispute 全额退款的工单金额行（#3903）", () => {
+  /** 工单金额行的下发形状：分录金额 + 三格网关结果 + 网关外抵扣额
+   *  （与降价退款卡、Variation 退款卡的每行相同）。 */
+  type JobAmountRefundLine = {
+    cents: number;
+    refundedCents: number;
+    processingCents: number;
+    notAutoRefundedCents: number;
+    externalRefundedCents: number;
+  };
+  type DisputeRefundLoaderData = {
+    disputeJobAmountRefund: JobAmountRefundLine | null;
+    priceReductionRefunds: { jobPrice: JobAmountRefundLine | null }[];
+    dispute: Record<string, unknown> | null;
+  };
+  /** 造网关记录时要用的三样东西。 */
+  type RecordContext = {
+    repo: InMemoryRepository;
+    jobId: string;
+    entry: LedgerEntry;
+  };
+  type Loaded = Pick<
+    Awaited<ReturnType<typeof loadRoutes>>,
+    "requesterJobDetail" | "commitLogin"
+  >;
+  /** 夹具里单的 Job 价格（付款分录照 #3773 的全退用例补）。 */
+  const JOB_AMOUNT = 12000;
+  /** 全退分录在夹具里对应的 PaymentIntent（差额记录与网关事件都挂它）。 */
+  const DISPUTE_INTENT = "pi_dispute";
+  const EVENT_AT = new Date("2027-01-10T09:00:00Z");
+
+  /** 全退结案的单（起点同 #3773 的全退用例）：补上付款分录、提交并
+   *  确认全退裁决，返回账本里写下的那条全退分录。 */
+  async function confirmedFullRefund(
+    marketplace: Marketplace,
+    disputes: Pick<Disputes, "submitMoneyVerdict" | "confirmVerdict">,
+  ) {
+    const { job, assignment } = await seedDisputedJob(marketplace);
+    const repo = workerRouteState.repo!;
+    const paidAt = new Date("2027-01-10T08:00:00.000Z");
+    for (const entry of [
+      { to: `SECURED:${job.id}`, amount: JOB_AMOUNT, memo: "Secured Amount" },
+      { to: "FEE", amount: 630, memo: "Service Fee" },
+      { to: PAYMENT_FEE_ACCOUNT, amount: 390, memo: "Payment Fee" },
+    ]) {
+      await repo.appendLedgerEntry({
+        at: paidAt,
+        from: `REQUESTER:${job.requesterId}`,
+        jobId: job.id,
+        ...entry,
+      });
+    }
+    await disputes.submitMoneyVerdict("operator-2", assignment.id, {
+      kind: "refundRequester",
+    });
+    await disputes.confirmVerdict("operator-1", assignment.id);
+    const entry = (await repo.listLedgerEntries()).find(
+      (candidate) =>
+        candidate.jobId === job.id &&
+        candidate.memo === "Dispute: Refund Requester",
+    );
+    expect(entry, "全退裁决应写出一条给 Requester 的分录").toBeDefined();
+    return { job, entry: entry! };
+  }
+
+  /** 给一条退款分录记差额：分文未退、全额成差额（都挂全退分录的 PI）。 */
+  async function recordShortfall({ repo, jobId, entry }: RecordContext) {
+    await repo.recordGatewayRefundShortfall({
+      ledgerEntryId: entry.id,
+      jobId,
+      paymentIntentId: DISPUTE_INTENT,
+      entryAmount: entry.amount,
+      refundedAmount: 0,
+      shortfall: entry.amount,
+    });
+  }
+
+  /** 给全退分录落一笔网关退款，并落它的事件（写法同派发：记录 + 事件）。 */
+  async function recordGatewayRefundWithEvent(
+    { repo, jobId, entry }: RecordContext,
+    reference: string,
+    status: "succeeded" | "failed",
+  ) {
+    await repo.recordGatewayRefund({
+      ledgerEntryId: entry.id,
+      jobId,
+      paymentIntentId: DISPUTE_INTENT,
+      amount: entry.amount,
+      reference,
+    });
+    await repo.recordGatewayRefundEvent({
+      refundId: reference,
+      paymentIntentId: DISPUTE_INTENT,
+      amount: entry.amount,
+      origin: "platform",
+      status,
+      at: EVENT_AT,
+    });
+  }
+
+  /** 运营在 Stripe 后台对全退分录的 PI 直接退了一笔（origin=external）。 */
+  async function recordExternalRefund(amount: number) {
+    await workerRouteState.repo!.recordGatewayRefundEvent({
+      refundId: "re_external_dispute",
+      paymentIntentId: DISPUTE_INTENT,
+      amount,
+      origin: "external",
+      status: "succeeded",
+      at: EVENT_AT,
+    });
+  }
+
+  /** 页面请求与 .data 请求各跑一次 loader，返回两份下发。 */
+  async function loadPageAndData(loaded: Loaded, jobId: string) {
+    const cookie = await loaded.commitLogin(
+      new Request("http://x/"),
+      "requester-1",
+    );
+    const load = async (url: string) =>
+      (await loaded.requesterJobDetail.loader(
+        getDetailLoaderArgs(jobId, { Cookie: cookie }, url),
+      )) as DisputeRefundLoaderData;
+    return {
+      page: await load(`http://x/requester/jobs/${jobId}`),
+      data: await load(`http://x/requester/jobs/${jobId}.data`),
+    };
+  }
+
+  /** 运营账本页（app/operator/job-ledger.ts）的本单资金流水行：入参照
+   *  operator.jobs.$jobId.ledger 的 loader（本单没有付工人的分录，
+   *  payoutLines 传空）。 */
+  async function operatorRowsOf(jobId: string): Promise<JobLedgerRow[]> {
+    const repo = workerRouteState.repo!;
+    const [{ refunds, shortfalls }, parts, offlineTransfers] =
+      await Promise.all([
+        repo.listGatewayRefundOutcomes([jobId]),
+        repo.listGatewayRefundParts([jobId]),
+        repo.listGuaranteeOfflineTransfers([jobId]),
+      ]);
+    const outcomes = { refunds, shortfalls, parts, offlineTransfers };
+    const events = await repo.listExternalGatewayRefundEvents([
+      ...new Set(shortfalls.map((record) => record.paymentIntentId)),
+    ]);
+    const { rows } = jobLedgerRows(
+      jobId,
+      (await repo.listLedgerEntries()).filter(
+        (entry) => entry.jobId === jobId,
+      ),
+      outcomes,
+      [],
+      new Set(events.map((event) => event.refundId)),
+      new Set(),
+      externalRefundsByIntent(events, outcomes),
+    );
+    return rows;
+  }
+
+  /** 五种网关结果下工单金额行（发单方）与同一条分录的退款状态（运营
+   *  账本页）各自的形状。两侧口径不同：发单方把网关 failed / canceled
+   *  算处理中（#2975），运营侧单列 failed；运营侧的网关外抵扣额不减
+   *  差额（#3716），发单方抵进「已退」。 */
+  const GATEWAY_RESULTS: {
+    state: string;
+    record: (context: RecordContext) => Promise<void>;
+    line: Omit<JobAmountRefundLine, "cents">;
+    operator: JobLedgerRefundStatus;
+  }[] = [
+    {
+      state: "待派发",
+      record: async () => {},
+      line: {
+        refundedCents: 0,
+        processingCents: JOB_AMOUNT,
+        notAutoRefundedCents: 0,
+        externalRefundedCents: 0,
+      },
+      operator: {
+        state: "awaitingDispatch",
+        refundedCents: 0,
+        processingCents: JOB_AMOUNT,
+        notAutoRefundedCents: 0,
+        failedCents: 0,
+        dispatchedCents: 0,
+        offlineTransferCents: 0,
+      },
+    },
+    {
+      state: "已退",
+      record: (context) =>
+        recordGatewayRefundWithEvent(context, "re_dispute_refunded", "succeeded"),
+      line: {
+        refundedCents: JOB_AMOUNT,
+        processingCents: 0,
+        notAutoRefundedCents: 0,
+        externalRefundedCents: 0,
+      },
+      operator: {
+        state: "refunded",
+        refundedCents: JOB_AMOUNT,
+        processingCents: 0,
+        notAutoRefundedCents: 0,
+        failedCents: 0,
+        dispatchedCents: 0,
+        offlineTransferCents: 0,
+      },
+    },
+    {
+      state: "失败",
+      record: (context) =>
+        recordGatewayRefundWithEvent(context, "re_dispute_failed", "failed"),
+      line: {
+        refundedCents: 0,
+        processingCents: JOB_AMOUNT,
+        notAutoRefundedCents: 0,
+        externalRefundedCents: 0,
+      },
+      operator: {
+        state: "failed",
+        refundedCents: 0,
+        processingCents: 0,
+        notAutoRefundedCents: 0,
+        failedCents: JOB_AMOUNT,
+        dispatchedCents: 0,
+        offlineTransferCents: 0,
+      },
+    },
+    {
+      state: "记了差额",
+      record: recordShortfall,
+      line: {
+        refundedCents: 0,
+        processingCents: 0,
+        notAutoRefundedCents: JOB_AMOUNT,
+        externalRefundedCents: 0,
+      },
+      operator: {
+        state: "shortfall",
+        refundedCents: 0,
+        processingCents: 0,
+        notAutoRefundedCents: JOB_AMOUNT,
+        failedCents: 0,
+        dispatchedCents: 0,
+        offlineTransferCents: 0,
+      },
+    },
+    {
+      state: "记了差额、其中一部分被网关外退款抵扣",
+      record: async (context) => {
+        await recordShortfall(context);
+        await recordExternalRefund(5000);
+      },
+      line: {
+        refundedCents: 5000,
+        processingCents: 0,
+        notAutoRefundedCents: 7000,
+        externalRefundedCents: 5000,
+      },
+      operator: {
+        state: "shortfall",
+        refundedCents: 0,
+        processingCents: 0,
+        notAutoRefundedCents: JOB_AMOUNT,
+        failedCents: 0,
+        dispatchedCents: 0,
+        offlineTransferCents: 0,
+        refundedOutsideGatewayCents: 5000,
+      },
+    },
+  ];
+
+  for (const { state, record, line, operator } of GATEWAY_RESULTS) {
+    it(`全退分录${state}：页面请求与 .data 请求的工单金额行都按网关结果下发，三格之和等于分录金额，并与运营账本页同一条分录的退款状态一致（#3903）`, async () => {
+      const loaded = await loadRoutes();
+      const { job, entry } = await confirmedFullRefund(
+        loaded.marketplace,
+        loaded.disputes,
+      );
+      await record({ repo: workerRouteState.repo!, jobId: job.id, entry });
+
+      const { page, data } = await loadPageAndData(loaded, job.id);
+      // 页面请求与 .data 请求下发同一行；金额就是分录金额。
+      const expected = { cents: JOB_AMOUNT, ...line };
+      expect(page.disputeJobAmountRefund).toEqual(expected);
+      expect(data.disputeJobAmountRefund).toEqual(expected);
+      for (const result of [page, data]) {
+        const row = result.disputeJobAmountRefund!;
+        expect(
+          row.refundedCents + row.processingCents + row.notAutoRefundedCents,
+        ).toBe(JOB_AMOUNT);
+      }
+      // 金额与裁决视图里的退款金额同出账本的那条分录。
+      expect(page.dispute).toMatchObject({
+        kind: "resolved",
+        verdictKind: "refundRequester",
+        refundCents: JOB_AMOUNT,
+      });
+
+      // 运营账本页上同一条分录：状态与各金额各自到位……
+      const operatorRow = (await operatorRowsOf(job.id)).find(
+        (row) => row.id === entry.id,
+      );
+      expect(operatorRow?.refund).toEqual(operator);
+      // ……并按两侧口径互相对上：发单方处理中 = 运营处理中 + 失败，
+      // 发单方已退 = 运营已退 + 网关外抵扣；运营侧的抵扣额不减差额，
+      // 发单方从「不会自动退回」里挪走（#3716）。
+      const refund = operatorRow!.refund!;
+      const row = page.disputeJobAmountRefund!;
+      const outside = refund.refundedOutsideGatewayCents ?? 0;
+      expect(row.processingCents).toBe(
+        refund.processingCents + refund.failedCents,
+      );
+      expect(row.refundedCents).toBe(refund.refundedCents + outside);
+      expect(row.notAutoRefundedCents).toBe(
+        refund.notAutoRefundedCents - outside,
+      );
+      expect(row.externalRefundedCents).toBe(outside);
+    });
+  }
+
+  it("没有 Dispute 全退分录的单：工单金额行下发 null", async () => {
+    const loaded = await loadRoutes();
+    const job = await publishMyJob(loaded.marketplace);
+
+    const { page, data } = await loadPageAndData(loaded, job.id);
+
+    expect(page.disputeJobAmountRefund).toBeNull();
+    expect(data.disputeJobAmountRefund).toBeNull();
+  });
+
+  it("全退分录记了差额才查网关外退款：有差额时网关结果与网关外退款各恰好查 1 次，没有差额时不查网关外退款（#3903）", async () => {
+    const loaded = await loadRoutes();
+    const { job, entry } = await confirmedFullRefund(
+      loaded.marketplace,
+      loaded.disputes,
+    );
+    const cookie = await loaded.commitLogin(
+      new Request("http://x/"),
+      "requester-1",
+    );
+    // 造数之后才换计数代理，计数只算 loader 的查询。
+    const countedLoad = async () => {
+      const repoCounted = countingProxy(workerRouteState.repo!);
+      workerRouteState.repo = repoCounted.proxy;
+      await loaded.requesterJobDetail.loader(
+        getDetailLoaderArgs(job.id, { Cookie: cookie }),
+      );
+      return repoCounted.calls;
+    };
+
+    // 待派发：网关结果查 1 次；没有差额记录就没有要抵扣的，不查（没
+    // 调用过的方法不在计数里）。
+    const noShortfall = await countedLoad();
+    expect(noShortfall.listGatewayRefundOutcomes).toBe(1);
+    expect(noShortfall.listGatewayRefundParts).toBe(1);
+    expect(noShortfall.listExternalGatewayRefundEvents ?? 0).toBe(0);
+
+    await recordShortfall({
+      repo: workerRouteState.repo!,
+      jobId: job.id,
+      entry,
+    });
+    await recordExternalRefund(5000);
+    const withShortfall = await countedLoad();
+    expect(withShortfall.listGatewayRefundOutcomes).toBe(1);
+    expect(withShortfall.listExternalGatewayRefundEvents).toBe(1);
+  });
+
+  it("全退分录与降价退款都有差额：同一笔网关外退款只抵一次，按分录先后先抵在前的降价行、全退行只抵剩余，与运营账本页落在同两条分录上（#3903）", async () => {
+    const loaded = await loadRoutes();
+    const { job, entry } = await confirmedFullRefund(
+      loaded.marketplace,
+      loaded.disputes,
+    );
+    const repo = workerRouteState.repo!;
+    const context = { repo, jobId: job.id, entry };
+    // 降价退款的全退分录之前（写法同 marketplace.changeJobPrice 的
+    // Job 价格那条，10.00），两条都记了差额、挂在同一个 PI 上。
+    const reduction = await repo.appendLedgerEntry({
+      at: new Date(entry.at.getTime() - 60_000),
+      from: `SECURED:${job.id}`,
+      to: `REQUESTER:${job.requesterId}`,
+      jobId: job.id,
+      amount: 1000,
+      memo: "Refund Secured Amount",
+    });
+    await recordShortfall({ ...context, entry: reduction });
+    await recordShortfall(context);
+    // 运营在 Stripe 后台退了 10.50：先补降价行的 10.00，只剩 0.50 给全退行。
+    await recordExternalRefund(1050);
+
+    const { page, data } = await loadPageAndData(loaded, job.id);
+
+    // 全退行如果另起一次抵扣（不跟降价卡共用额度），会再从 10.50 里
+    // 抵走 10.50，这里的 0.50 与下面的合计都变红。
+    const expected = {
+      cents: JOB_AMOUNT,
+      refundedCents: 50,
+      processingCents: 0,
+      notAutoRefundedCents: 11950,
+      externalRefundedCents: 50,
+    };
+    expect(page.disputeJobAmountRefund).toEqual(expected);
+    expect(data.disputeJobAmountRefund).toEqual(expected);
+    expect(page.priceReductionRefunds).toHaveLength(1);
+    expect(page.priceReductionRefunds[0]!.jobPrice).toEqual({
+      cents: 1000,
+      refundedCents: 1000,
+      processingCents: 0,
+      notAutoRefundedCents: 0,
+      externalRefundedCents: 1000,
+    });
+    expect(
+      page.priceReductionRefunds[0]!.jobPrice!.externalRefundedCents +
+        page.disputeJobAmountRefund!.externalRefundedCents,
+    ).toBe(1050);
+
+    // 运营账本页同一口径：两笔抵扣落在同两条分录上。
+    const offsets = (await operatorRowsOf(job.id)).flatMap((row) => {
+      const offset = row.refund?.refundedOutsideGatewayCents ?? 0;
+      return offset > 0 ? [[row.id, offset] as const] : [];
+    });
+    expect(offsets).toEqual([
+      [reduction.id, 1000],
+      [entry.id, 50],
+    ]);
   });
 });
 
