@@ -9865,6 +9865,56 @@ export function repositoryContract(
       );
     });
 
+    // #3779：排序同样按 applied_at。较早生效的那笔之后被标成 refunded 时
+    // updated_at 变成当前时间、比晚生效的那笔还新——按 updated_at 排它会
+    // 跳到最前面，退款顺序（新的 Top-up 在前）就变了。上面两个用例退的
+    // 都是最新的那笔（按哪列排都在最前），区分不出这两种排法。
+    it("较早生效的 Top-up 标成 refunded 后仍排在后面：getJobFundingSources 的顺序和改状态前逐字段相同，不被改晚的 updated_at 带到最前（#3779）", async () => {
+      const { job, initialPaymentIntentId, applied } = await settledJobWithTopUps(
+        repo,
+        15,
+        [
+          { amount: 1_000, fee: 50 },
+          { amount: 2_000, fee: 100 },
+        ],
+      );
+      const [older, newer] = applied;
+      const before = await repo.getJobFundingSources([job.id]);
+      // 改状态前：新的 Top-up 在前、旧的在后、首次付款最后
+      expect(before.get(job.id)).toEqual([
+        expect.objectContaining({
+          kind: "top_up",
+          topUpId: newer.topUp.id,
+          effectiveAt: newer.effectiveAt,
+        }),
+        expect.objectContaining({
+          kind: "top_up",
+          topUpId: older.topUp.id,
+          effectiveAt: older.effectiveAt,
+        }),
+        expect.objectContaining({
+          kind: "initial_payment",
+          paymentIntentId: initialPaymentIntentId,
+        }),
+      ]);
+
+      expect(await repo.markTopUpRefunded(older.topUp.id, "re_older_topup_refunded")).toBe(
+        true,
+      );
+      // 改状态后较早那笔的 updated_at 已经晚于较晚那笔的生效时间：按
+      // updated_at 排它会排到最前；applied_at 原样保留
+      const refunded = await repo.getTopUp(older.topUp.id);
+      expect(refunded).toMatchObject({
+        status: "refunded",
+        appliedAt: older.effectiveAt,
+      });
+      expect(refunded?.updatedAt.getTime()).toBeGreaterThan(
+        newer.effectiveAt.getTime(),
+      );
+
+      expect(await repo.getJobFundingSources([job.id])).toEqual(before);
+    });
+
     // #3779：applied_at 为空的 Top-up（pending、生效前就 void、到账时已不
     // 能生效而整笔退回的 refunded）从没生效过，不算资金来源，也不让分录
     // 走拆分路径。口径放宽到 refunded 之后，最后一类最容易被误算进来
