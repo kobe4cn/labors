@@ -8356,6 +8356,41 @@ export function repositoryContract(
       ).toBeUndefined();
     });
 
+    // #3848：webhook 的网关外退款事件只带 PaymentIntent，补发 jobRefunded
+    // 时靠它把事件路由回所属 Job（同 findGatewayRefundJobId 只带退款号）
+    it("findJobIdByPaymentIntent：首次付款的 PI 与 Top-up 的 PI 各自查回所属 Job；没补写 intent 与不存在的返回 undefined", async () => {
+      // 首次付款：补写 intent 前查不到，补写后查回这张 Job
+      const paid = await repo.saveJobAwaitingPayment(newJob(3), {
+        price: 10_001,
+        fee: 530,
+      });
+      expect(
+        await repo.findJobIdByPaymentIntent("pi_first_3848"),
+      ).toBeUndefined();
+      await repo.setJobPaymentIntent(paid.id, "pi_first_3848");
+      expect(await repo.findJobIdByPaymentIntent("pi_first_3848")).toBe(
+        paid.id,
+      );
+
+      // Top-up：补写后查回它所在的 Job，不串到别的 Job
+      const { job, topUp } = await openJobWithPriceChangeTopUp(repo, 1);
+      expect(
+        await repo.findJobIdByPaymentIntent("pi_topup_3848"),
+      ).toBeUndefined();
+      await repo.setTopUpPaymentIntent(topUp.id, "pi_topup_3848");
+      expect(await repo.findJobIdByPaymentIntent("pi_topup_3848")).toBe(
+        job.id,
+      );
+      expect(await repo.findJobIdByPaymentIntent("pi_topup_3848")).not.toBe(
+        paid.id,
+      );
+
+      // 不存在的 intent
+      expect(
+        await repo.findJobIdByPaymentIntent("pi_none_3848"),
+      ).toBeUndefined();
+    });
+
     it("getTopUpsByJobIds 按 Job 分组、按创建顺序返回全部状态；别的 Job、不存在的与形状非法的 id 不进结果；空数组返回空 Map", async () => {
       const { job, topUp } = await openJobWithPriceChangeTopUp(repo, 1);
       // 第一笔到账（转 applied），再建第二笔 pending：同一 Job 两种状态各一笔
@@ -9106,6 +9141,8 @@ export function repositoryContract(
       async ({ value }) => {
         expect(await repo.getTopUp(value)).toBeUndefined();
         expect(await repo.getTopUpByPaymentIntent(value)).toBeUndefined();
+        // PaymentIntent 来自 webhook（不可信输入，#3848）：同口径
+        expect(await repo.findJobIdByPaymentIntent(value)).toBeUndefined();
         expect(await repo.voidTopUp(value)).toBe(false);
         expect(await repo.markTopUpRefunded(value, "re_topup_x")).toBe(false);
         expect(

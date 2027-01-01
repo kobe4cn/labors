@@ -806,6 +806,25 @@ export class InMemoryJobStore
     return undefined;
   }
 
+  async findJobIdByPaymentIntent(
+    paymentIntentId: string,
+  ): Promise<string | undefined> {
+    if (!isPlausibleId(paymentIntentId)) return undefined;
+    // 首次付款在前、Top-up 在后（同 PG 的查询顺序）；两处各自唯一，
+    // 先命中的就是唯一那张 Job
+    for (const payment of this.jobPayments.values()) {
+      if (payment.paymentIntentId === paymentIntentId) {
+        return payment.jobId;
+      }
+    }
+    for (const topUp of this.topUps.values()) {
+      if (topUp.paymentIntentId === paymentIntentId) {
+        return topUp.jobId;
+      }
+    }
+    return undefined;
+  }
+
   async getTopUpsByJobIds(
     jobIds: readonly string[],
   ): Promise<Map<string, TopUp[]>> {

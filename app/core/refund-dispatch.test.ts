@@ -9952,6 +9952,131 @@ describe("refundDispatchRule 的 jobRefunded 通知（#2886）", () => {
     ]);
     expect(notifier.items).toEqual([]);
   });
+
+  // #3848（#3717 的已知缺口）：派发轮末只认当时已 succeeded 的网关外退款。
+  // 取消前那笔网关外退款还是 pending：轮末不算吸收、不发；之后 Stripe 推来
+  // 它的 pending → succeeded，由 webhook 入口按同一套吸收判断补发——派发
+  // 退出去的金额与写下的差额都不变
+  it("网关外退款在派发轮末还是 pending：轮末不发；之后 webhook 推来它的 succeeded 50.00，发单方恰好收到一条 jobRefunded，重放与再跑一轮都不重发（#3848）", async () => {
+    const { clock, repo, payments, marketplace, notifier } = await setup();
+    vi.spyOn(console, "error").mockImplementation(() => {});
+    const { job, intentId } = await setupPaidWithPaymentFee(
+      marketplace,
+      payments,
+      repo,
+    );
+    // 取消前 Stripe 后台手工退了 50.00：先到的是 pending
+    await repo.recordGatewayRefundEvent({
+      refundId: "re_manual_3848",
+      paymentIntentId: intentId,
+      amount: 5_000,
+      origin: "external",
+      status: "pending",
+      at: NOW,
+    });
+    await marketplace.cancelJob("r1", job.id);
+
+    clock.advance(3_600_000);
+    await marketplace.advanceToNow();
+
+    // 派发与差额和 #3717 已 succeeded 的用例完全一样（pending 也计入封顶
+    // 口径）：退 79.70，差额 40.30 / 6.00 / 3.70
+    expect(payments.refunds.map((refund) => refund.amount)).toEqual([7_970]);
+    expect(
+      (await repo.listGatewayRefundOutcomes([job.id])).shortfalls.map(
+        (record) => record.shortfall,
+      ),
+    ).toEqual([4_030, 600, 370]);
+    // 轮末：pending 的网关外退款不算额度，差额没被吸收，不发
+    expect(notifier.items).toEqual([]);
+
+    // Stripe 推来它的 refund.updated（succeeded）：webhook 入口补发一条
+    const confirmed = {
+      refundId: "re_manual_3848",
+      paymentIntentId: intentId,
+      amount: 5_000,
+      status: "succeeded" as const,
+      at: clock.now(),
+    };
+    await recordGatewayRefundEvent(
+      { repo, notify: { repo, notifier } },
+      confirmed,
+    );
+    expect(notificationsOf(notifier)).toEqual([
+      { userId: "r1", event: { kind: "jobRefunded", jobId: job.id } },
+    ]);
+
+    // 同一事件重放：不重发
+    await recordGatewayRefundEvent(
+      { repo, notify: { repo, notifier } },
+      confirmed,
+    );
+    expect(notifier.items).toHaveLength(1);
+
+    // 再跑一轮派发：没有新退款，轮末也不重发
+    clock.advance(3_600_000);
+    await marketplace.advanceToNow();
+    expect(payments.refunds).toHaveLength(1);
+    expect(notifier.items).toHaveLength(1);
+  });
+
+  it("两笔网关外退款在派发轮末都还是 pending：第一笔 succeeded 30.00 时差额 50.00 只被吸收一部分、不发；第二笔 succeeded 20.00 补齐后才发一条（#3848）", async () => {
+    const { clock, repo, payments, marketplace, notifier } = await setup();
+    vi.spyOn(console, "error").mockImplementation(() => {});
+    const { job, intentId } = await setupPaidWithPaymentFee(
+      marketplace,
+      payments,
+      repo,
+    );
+    for (const [refundId, amount] of [
+      ["re_manual_3848_a", 3_000],
+      ["re_manual_3848_b", 2_000],
+    ] as const) {
+      await repo.recordGatewayRefundEvent({
+        refundId,
+        paymentIntentId: intentId,
+        amount,
+        origin: "external",
+        status: "pending",
+        at: NOW,
+      });
+    }
+    await marketplace.cancelJob("r1", job.id);
+
+    clock.advance(3_600_000);
+    await marketplace.advanceToNow();
+
+    expect(payments.refunds.map((refund) => refund.amount)).toEqual([7_970]);
+    expect(notifier.items).toEqual([]);
+
+    // 第一笔确认 30.00：同一 PI 上三条差额合计 50.00 没吸收完，不发
+    await recordGatewayRefundEvent(
+      { repo, notify: { repo, notifier } },
+      {
+        refundId: "re_manual_3848_a",
+        paymentIntentId: intentId,
+        amount: 3_000,
+        status: "succeeded",
+        at: clock.now(),
+      },
+    );
+    expect(notifier.items).toEqual([]);
+
+    // 第二笔确认 20.00：差额被吸收完，发一条
+    await recordGatewayRefundEvent(
+      { repo, notify: { repo, notifier } },
+      {
+        refundId: "re_manual_3848_b",
+        paymentIntentId: intentId,
+        amount: 2_000,
+        status: "succeeded",
+        at: clock.now(),
+      },
+    );
+    expect(notificationsOf(notifier)).toEqual([
+      { userId: "r1", event: { kind: "jobRefunded", jobId: job.id } },
+    ]);
+  });
 });
 
 // #3633（#3631 拆 1）：Stripe 明确拒绝创建退款（卡错误、参数错误这类
