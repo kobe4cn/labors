@@ -39,7 +39,7 @@
 // #2186 起批准 Variation 改为先记待补付（ADR 0018）：Fake 网关下经
 // withInstantPayment 立即到账照旧回本页，其他网关返回 topUpPending 时
 // 跳付款页的 ?topUp= 分支完成补付；已有另一笔待补付时跳那一笔的付款页。
-import { useState } from "react";
+import { useLayoutEffect, useState } from "react";
 import {
   data,
   Form,
@@ -211,6 +211,7 @@ import { Button } from "../ui/button";
 import { Card } from "../ui/card";
 import { ConfirmDialog } from "../ui/dialog";
 import { Field, Input, Textarea } from "../ui/field";
+import { preHydrationValue } from "../ui/hydration";
 import { MoneyInput } from "../ui/money-input";
 import { Money } from "../ui/money";
 import { PageHeader } from "../ui/page-header";
@@ -3521,6 +3522,25 @@ function CompletionEvidencePhotos({
   );
 }
 
+/**
+ * 首次水合时读回用户在水合完成前已输入的改价新价，其余情况回落原价
+ * （#3878，同 #3507 发单页的做法）。详情页的改价框是受控 input：慢网 /
+ * 慢机上用户在水合前填的新价，会在水合提交时被 React 改回 state 里的
+ * 原价，提交变成 priceUnchanged 停在详情页。只在带
+ * data-form="change-price" 的表单里找 price——从发单页客户端导航进来
+ * 的瞬间旧 DOM 里也有 name="price"。什么时候读、何时回落（服务端、已
+ * 水合、表单不在、值为空）由 preHydrationValue 判定；doc 由调用方传，
+ * 服务端传 undefined。读回的值不能直接当受控 state 的初值（理由见
+ * app/ui/hydration.ts），先存着、水合后在 layout effect 里写回。
+ */
+export function changePricePreHydrationValue(
+  doc: Document | undefined,
+  fallbackPrice: string,
+): string {
+  const form = doc?.querySelector('form[data-form="change-price"]') ?? null;
+  return preHydrationValue(form, "price", fallbackPrice);
+}
+
 export default function RequesterJobDetailPage() {
   const {
     lang,
@@ -3636,7 +3656,23 @@ export default function RequesterJobDetailPage() {
 
   // 改价的客户端判定（#394）与发布页共用 parsePrice（同一判定、同一
   // 上限），提交前后提示的错误码一致；输入 trim 后为空时不判定。
-  const [price, setPrice] = useState((jobPriceCents / 100).toFixed(2));
+  // 原价 = loader 下发的当前价：改价框的初值，也是慢水合读回的回落值。
+  const originalPrice = (jobPriceCents / 100).toFixed(2);
+  // 慢水合读回（#3878，写法同 #3507 发单页）：慢网 / 慢机上用户在 JS
+  // 水合接管前就能在 SSR 出来的改价框里输入；它是受控 input，水合提交时
+  // React 把 DOM 改回 state 里的原价，水合前填的新价被悄悄改回，提交变成
+  // priceUnchanged。惰性初始化跑在水合提交之前（DOM 还是用户输入后的
+  // 样子），由 changePricePreHydrationValue 读回、只存起来；首次渲染的
+  // state 仍用原价，与 SSR 输出一致（直接拿读回值当初值会 hydration
+  // mismatch、整棵重建），水合后在 layout effect 里（绘制前，不闪）再写
+  // 进 state。服务端渲染、客户端导航进来等情况读回值就是原价。
+  const [preHydrationPrice] = useState(() =>
+    changePricePreHydrationValue(
+      typeof document === "undefined" ? undefined : document,
+      originalPrice,
+    ),
+  );
+  const [price, setPrice] = useState(originalPrice);
   // 重读后价格变了（本页改价成功、别的标签页改价后 409 重读，#3200 验收）
   // 输入框跟着同步到新价，不停在旧值或之前手输的值上。渲染期按上一次
   // 的价格比对后调整 state（React 文档「props 变化时调整 state」写法），
@@ -3644,8 +3680,16 @@ export default function RequesterJobDetailPage() {
   const [priceSyncedCents, setPriceSyncedCents] = useState(jobPriceCents);
   if (priceSyncedCents !== jobPriceCents) {
     setPriceSyncedCents(jobPriceCents);
-    setPrice((jobPriceCents / 100).toFixed(2));
+    setPrice(originalPrice);
   }
+  // 只在挂载时补一次（#3878）：依赖留空是有意的——挂载之后 loader 的价格
+  // 会变（本页改价成功、别的标签页改价后重读），上面的同步负责把输入框
+  // 带到新价；若在这里跟着重跑，会把新价盖成水合前读回的那个旧输入。
+  useLayoutEffect(() => {
+    if (preHydrationPrice !== originalPrice) {
+      setPrice(preHydrationPrice);
+    }
+  }, []);
   const parsedPrice = price.trim() === "" ? undefined : parsePrice(price);
   const clientPriceError =
     parsedPrice !== undefined && "error" in parsedPrice
@@ -4942,6 +4986,10 @@ export default function RequesterJobDetailPage() {
             {canEdit && (
               <Form
                 method="post"
+                // 本页专用标识（#3878）：changePricePreHydrationValue 惰性
+                // 初始化时只在这张表单里按 name 找 price（发单页等别处
+                // 也有 name="price"，同页其他表单的 hidden 字段也不碰）。
+                data-form="change-price"
                 className="flex flex-col gap-4 sm:flex-row sm:items-start"
               >
                 <input type="hidden" name="intent" value="changePrice" />

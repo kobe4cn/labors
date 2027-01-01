@@ -43,3 +43,39 @@ export async function waitForHydration(page: Page): Promise<void> {
     .locator('html[data-hydrated="true"]')
     .waitFor({ state: "attached" });
 }
+
+/**
+ * React「水合失败，退回客户端渲染」的报错。开发构建的消息带 hydration
+ * （"Hydration failed because the server rendered …"）；e2e 跑的是生产包，
+ * 消息只剩压缩码 "Minified React error #418"，不带这个词——只认 hydration
+ * 的写法在 e2e 里一条也抓不到，断言「没有 hydration 报错」就成了空过。
+ * 压缩码对照的是 react-dom 19.3 的生产包（搜 formatProdErrorMessage）：
+ * - #418：服务端渲染的 HTML / 文本与客户端渲染不一致，这棵树在客户端重建；
+ * - #419：服务端没渲染完的 Suspense 边界，改为客户端渲染；
+ * - #422 / #423：水合过程出错，从最近的 Suspense 边界 / 整个根起改为
+ *   客户端渲染；
+ * - #424：根在水合前就收到更新，整个根改为客户端渲染。
+ * 升级 React 后这几个码对不上的话，在 node_modules 的生产包里重新对照。
+ */
+const HYDRATION_ERROR =
+  /hydrat|Minified React error #(?:418|419|422|423|424)\b/i;
+
+/**
+ * 收集水合相关报错：console error 与 pageerror 里命中 HYDRATION_ERROR 的
+ * 条目（#3507 起慢水合 spec 用，#3878 从发单页那份抽到这里共用）。要在
+ * goto 之前调用。返回的数组在断言「没有 hydration mismatch」时用——这是
+ * 一次性读取的否定断言，消息经 CDP 送达有延迟，放在水合之后还隔着别的
+ * 等待的位置再断言，不要紧跟 waitForHydration。
+ */
+export function recordHydrationErrors(page: Page): string[] {
+  const errors: string[] = [];
+  page.on("console", (msg) => {
+    if (msg.type() === "error" && HYDRATION_ERROR.test(msg.text())) {
+      errors.push(msg.text());
+    }
+  });
+  page.on("pageerror", (err) => {
+    if (HYDRATION_ERROR.test(err.message)) errors.push(err.message);
+  });
+  return errors;
+}
