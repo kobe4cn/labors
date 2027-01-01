@@ -19297,6 +19297,79 @@ describePg("PostgresDisputeStore（#423）", () => {
     }
   });
 
+  // #3861：lossEventsForWorkers 是奖金候选页 225 人的败诉事件的批量读，
+  // 查库次数必须是常数——一条查询拿全部候选人的事件，不随人数或全平台
+  // 事件数增长（改回逐人查会随人数线性涨）。契约用例只断言返回空 Map，
+  // 「空数组与非法 id 不碰存储」由这里的 pool.query 计数锁住；混入含
+  // NUL 的 id 时不滤掉会让 PG 抛 22021。
+  it("lossEventsForWorkers 查库次数是常数：1 个和多个工人都是 1 次，空数组与全是非法 id 0 次；混合时仍是 1 次（#3861）", async () => {
+    await seedContractAssignments();
+    const LOSS_AT = new Date("2026-12-11T09:00:00.000Z");
+    await pool.query(
+      `INSERT INTO dispute_loss_events (assignment_id, worker_id, at)
+       VALUES ('assignment-1', 'worker-1', $1), ('assignment-2', 'worker-2', $1)`,
+      [LOSS_AT],
+    );
+    const eventOfWorker1 = [
+      { workerId: "worker-1", assignmentId: "assignment-1", at: LOSS_AT },
+    ];
+    const eventOfWorker2 = [
+      { workerId: "worker-2", assignmentId: "assignment-2", at: LOSS_AT },
+    ];
+
+    const query = vi.spyOn(pool, "query");
+    try {
+      expect(await store.lossEventsForWorkers(["worker-1"])).toEqual(
+        new Map([["worker-1", eventOfWorker1]]),
+      );
+      expect(query).toHaveBeenCalledTimes(1);
+      query.mockClear();
+
+      // 多个工人（有事件的、没事件的、重复传的）：仍是一条查询
+      expect(
+        await store.lossEventsForWorkers([
+          "worker-2",
+          "worker-9",
+          "worker-1",
+          "worker-2",
+        ]),
+      ).toEqual(
+        new Map([
+          ["worker-1", eventOfWorker1],
+          ["worker-2", eventOfWorker2],
+        ]),
+      );
+      expect(query).toHaveBeenCalledTimes(1);
+      query.mockClear();
+
+      expect(await store.lossEventsForWorkers([])).toEqual(new Map());
+      expect(
+        await store.lossEventsForWorkers(["a\0b", "../x", "x".repeat(500)]),
+      ).toEqual(new Map());
+      expect(query).toHaveBeenCalledTimes(0);
+      query.mockClear();
+
+      // 逐类单独传也一样：每一类恶意输入都在查库之前被滤掉。去掉
+      // isPlausibleId 过滤后，含 NUL 的抛 22021，其余各类各多 1 次查库。
+      for (const { label, value } of allMaliciousStrings) {
+        expect(
+          await store.lossEventsForWorkers([value]),
+          label,
+        ).toEqual(new Map());
+        expect(query, label).toHaveBeenCalledTimes(0);
+      }
+      query.mockClear();
+
+      // 混合：非法的被忽略，合法的照常查出，仍是一条查询、不抛错
+      expect(
+        await store.lossEventsForWorkers(["a\0b", "worker-2", "../x"]),
+      ).toEqual(new Map([["worker-2", eventOfWorker2]]));
+      expect(query).toHaveBeenCalledTimes(1);
+    } finally {
+      query.mockRestore();
+    }
+  });
+
   it("disputes.kind 列 NOT NULL、默认 'rejection'（#2559）：已有行由默认值回填", async () => {
     const result = await pool.query<{
       column_name: string;
@@ -25342,6 +25415,32 @@ describePg("大 id 列表走单个数组参数（#3789）", () => {
     expect([...result]).toEqual([assignmentIds[0]]);
     // 1 个固定参数是裁定类型 verdict_kind。
     expectArrayParams(sql, 1, ids);
+  });
+
+  it("lossEventsForWorkers：70,000 个 id 不报错，只返回列表里工人的败诉事件，id 列表只占一个绑定参数（#3861）", async () => {
+    const { assignmentIds } = await seed();
+    // 败诉事件：甲（worker-0）、丙（worker-2）各一条，乙（worker-1）没有。
+    await pool.query(
+      `INSERT INTO dispute_loss_events (assignment_id, worker_id, at)
+       VALUES ($1, 'worker-0', $3), ($2, 'worker-2', $3)`,
+      [assignmentIds[0], assignmentIds[2], AT],
+    );
+    // 只有甲、乙在列表里（丙不在）：返回甲的一条；乙没有事件，不出现在
+    // Map 里。
+    const ids = ["worker-0", ...missingIds("loss"), "worker-1"];
+    const { result, ...sql } = await runOnce(() =>
+      store.lossEventsForWorkers(ids),
+    );
+
+    expect(result).toEqual(
+      new Map([
+        [
+          "worker-0",
+          [{ workerId: "worker-0", assignmentId: assignmentIds[0], at: AT }],
+        ],
+      ]),
+    );
+    expectArrayParams(sql, 0, ids);
   });
 });
 

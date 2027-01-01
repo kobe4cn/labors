@@ -5,8 +5,9 @@
 // 不读存储、不存状态、不起定时器（多实例约束），恢复（扣分过 90 天
 // 窗口、暂停到期）都在读取时按传入的 now 重算。扣分是固定权重，不从
 // Job 价格或任何金额推导（ADR 0004 的边界：Recovery 扣分只按事件计数，
-// 欠款金额不影响分数）。调用方用 dispute.ts 的 lossEventsForWorker 读出
-// Dispute 败诉事件、warranty-claim 的 recoveryEventsForWorker 读出
+// 欠款金额不影响分数）。调用方用 dispute.ts 的 lossEventsForWorker（单人）
+// 或 lossEventsForWorkers（批量，#3861）读出 Dispute 败诉事件、
+// warranty-claim 的 recoveryEventsForWorker 读出
 // Recovery 事件后喂给 reliabilityFor。
 
 /** Abandonment 按发生时间分三档：开工前 ≥24 小时、开工前 <24 小时、Time Window 开始后。 */

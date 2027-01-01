@@ -941,6 +941,16 @@ export interface DisputeStore {
    */
   lossEventsForWorker(workerId: string): Promise<DisputeLossEvent[]>;
   /**
+   * 按 Worker id 列表一次取回各自的全部败诉事件（#3861，#3789 拆 2：
+   * 奖金候选页的 getReliabilities 整批一次读，不再逐人查）。形状不合法
+   * 的 id（isPlausibleId 不过）先滤掉、重复的 id 去重，滤完为空不碰存储
+   * 直接返回空 Map。没有事件的人不出现在 Map 里（不是映射成空数组）；
+   * 出现的人的事件按写入顺序升序，与逐个 lossEventsForWorker 完全一致。
+   */
+  lossEventsForWorkers(
+    workerIds: readonly string[],
+  ): Promise<Map<string, DisputeLossEvent[]>>;
+  /**
    * 撤销该 Requester 的 Bad-faith 标记（#438 拆 1/3）：只有他当前处于
    * 标记状态（最后一条事件是 flag）时才追加一条 revoke 事件并返回 true。
    * 从未标记、已撤销过（含并发下同时撤销，恰好一次成功）时返回 false，
@@ -1506,6 +1516,21 @@ export class InMemoryDisputeStore implements DisputeStore {
       .map(copyDisputeLossEvent);
   }
 
+  async lossEventsForWorkers(
+    workerIds: readonly string[],
+  ): Promise<Map<string, DisputeLossEvent[]>> {
+    const wanted = new Set(workerIds.filter(isPlausibleId));
+    if (wanted.size === 0) {
+      return new Map();
+    }
+    // 存储顺序即写入顺序：过滤后分组，每人的事件自然升序
+    return groupLossEventsByWorker(
+      this.lossEvents
+        .filter((event) => wanted.has(event.workerId))
+        .map(copyDisputeLossEvent),
+    );
+  }
+
   async revokeBadFaithFlag(revocation: BadFaithFlagRevocation): Promise<boolean> {
     if (!isPlausibleId(revocation.requesterId)) {
       return false;
@@ -1553,6 +1578,27 @@ export class InMemoryDisputeStore implements DisputeStore {
       .filter((rejection) => rejection.assignmentId === assignmentId)
       .map(copyDisputeVerdictRejection);
   }
+}
+
+/**
+ * 把败诉事件按 Worker 分组（lossEventsForWorkers，#3861）：入参须已按
+ * 写入顺序排好（InMemory 的存储顺序、PG 的 seq），分组不改变组内顺序。
+ * 没有事件的人不出现在 Map 里——契约写死，调用方按「缺键 = 没有事件」
+ * 取用。两个适配器共用，PG 适配器也 import 它。
+ */
+export function groupLossEventsByWorker(
+  events: readonly DisputeLossEvent[],
+): Map<string, DisputeLossEvent[]> {
+  const byWorker = new Map<string, DisputeLossEvent[]>();
+  for (const event of events) {
+    const own = byWorker.get(event.workerId);
+    if (own === undefined) {
+      byWorker.set(event.workerId, [event]);
+    } else {
+      own.push(event);
+    }
+  }
+  return byWorker;
 }
 
 /** 深拷贝一条败诉事件（时间换新 Date），调用方改副本不影响存储。 */

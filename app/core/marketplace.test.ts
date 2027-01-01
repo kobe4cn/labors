@@ -11,7 +11,11 @@ import {
   AdditionalBonusWorkerNotFoundError,
 } from "./additional-bonus";
 import type { MarketplaceDeps, PublishJobInput } from "./marketplace";
-import { InMemoryDisputeStore, type NoShowVerdictKind } from "./dispute";
+import {
+  InMemoryDisputeStore,
+  type DisputeLossEvent,
+  type NoShowVerdictKind,
+} from "./dispute";
 import {
   isJobPriceChangedError,
   JobNotHideableError,
@@ -9553,8 +9557,9 @@ describe("getReliabilities（#2818 Bonus 候选名单的批量读取）", () => 
   // #3621（STR-031：奖金候选页并发 60 次 2 次 500）：逐人剩余的查询也
   // 批掉——放弃分档要的 Job 整批 getJobsByIds 一次读出（getJob 0 次，
   // 与放弃记录条数无关）、No-show 撤销集合对全部工人一次批量查（1 次）；
-  // 剩下的逐人查询（Dispute 败诉、Recovery 事件）分批并发、同时在跑的
-  // 不超过 4 个——否则并发请求会同时占满连接池（默认 max 10、取连接
+  // 剩下的逐人查询（Recovery 事件；Dispute 败诉只在 store 没有批量读法
+  // 时才逐人查，见下面 #3861 的用例）分批并发、同时在跑的不超过 4
+  // 个——否则并发请求会同时占满连接池（默认 max 10、取连接
   // 超时 5000ms）抛 DrizzleQueryError。去掉批量或分批、改成全量并发或
   // 串行，下面的计数与峰值断言都会变红。
   it("放弃分档的 Job 整批一次读出（getJob 0 次）、撤销集合一次批量查、逐人查询并发峰值 4；结果与逐个 getReliability 相同（#3621）", async () => {
@@ -9689,6 +9694,164 @@ describe("getReliabilities（#2818 Bonus 候选名单的批量读取）", () => 
     ]);
     expect(batch.get("w6")?.score).toBe(100);
     expect(batch.get("w6")?.factors).toEqual([]);
+  });
+
+  /**
+   * 败诉事件（#3861，DisputeLossEvent 形状）：w1 两条、w2 一条，at 都是
+   * NOW。批量路径与「退回逐人查询」的路径共用同一份，两条用例都断言
+   * 结果与逐个 getReliability（单人路径照旧逐人读）完全一致。
+   */
+  const lossEventsByWorker = new Map<string, DisputeLossEvent[]>([
+    [
+      "w1",
+      [
+        { workerId: "w1", assignmentId: "loss-w1-0", at: NOW },
+        { workerId: "w1", assignmentId: "loss-w1-1", at: NOW },
+      ],
+    ],
+    ["w2", [{ workerId: "w2", assignmentId: "loss-w2-0", at: NOW }]],
+  ]);
+  const lossDeduction = RELIABILITY_CONFIG.deductions.disputeLoss;
+  /** 对照读数：逐个 getReliability 的结果，按工人 id 索引。 */
+  async function singlesOf(
+    marketplace: Pick<Marketplace, "getReliability">,
+    workerIds: readonly string[],
+  ) {
+    return new Map(
+      await Promise.all(
+        workerIds.map(
+          async (workerId) =>
+            [workerId, await marketplace.getReliability(workerId)] as const,
+        ),
+      ),
+    );
+  }
+
+  // #3861（#3789 拆 2：奖金候选页 225 人约 225 条败诉事件查询、57 轮
+  // 往返）：store 提供批量读法时整批只调一次 lossEventsForWorkers（入参
+  // 是去重后的全部工人，不是每批一次）、逐人的 lossEventsForWorker 0 次；
+  // 结果与逐个 getReliability 完全一致。改回逐人查、或每批各调一次批量
+  // 读法，下面的计数断言都会变红。
+  it("Dispute 败诉事件整批一次读出：lossEventsForWorkers 恰 1 次、lossEventsForWorker 0 次；结果与逐个 getReliability 相同（#3861）", async () => {
+    /** 批量读法收到的入参：应恰好一次、等于去重后的全部工人。 */
+    const batchArgs: string[][] = [];
+    const disputesCalls = countingProxy({
+      get: async () => undefined,
+      listReworkExpiring: async () => [],
+      lossEventsForWorker: async (workerId: string) =>
+        lossEventsByWorker.get(workerId) ?? [],
+      lossEventsForWorkers: async (workerIds: readonly string[]) => {
+        batchArgs.push([...workerIds]);
+        return new Map(
+          [...lossEventsByWorker].filter(([workerId]) =>
+            workerIds.includes(workerId),
+          ),
+        );
+      },
+    });
+    const { marketplace } = await setup({ disputes: disputesCalls.proxy });
+    // 10 个工人（三个批：4 + 4 + 2），w3 重复传一次：入参去重后仍是 10 个。
+    const ids = [
+      "w1",
+      "w2",
+      "w3",
+      "w4",
+      "w5",
+      "w6",
+      "w7",
+      "w8",
+      "w9",
+      "w10",
+      "w3",
+    ];
+
+    const single = await singlesOf(marketplace, ids);
+    disputesCalls.reset();
+    const batch = await marketplace.getReliabilities(ids);
+
+    expect(batchArgs).toEqual([
+      ["w1", "w2", "w3", "w4", "w5", "w6", "w7", "w8", "w9", "w10"],
+    ]);
+    expect(disputesCalls.calls.lossEventsForWorkers).toBe(1);
+    expect(disputesCalls.calls.lossEventsForWorker).toBeUndefined();
+    // 批量结果与逐个 getReliability 完全一致
+    for (const workerId of ids) {
+      expect(batch.get(workerId)).toEqual(single.get(workerId));
+    }
+    // 前置：败诉事件确实被读到，两边不是都空过（w1 两条 60 分、w2 一条
+    // 80 分、w3 满分）。
+    expect(batch.get("w1")?.score).toBe(100 - lossDeduction * 2);
+    expect(batch.get("w1")?.factors).toEqual([
+      {
+        kind: "disputeLoss",
+        at: NOW,
+        deduction: lossDeduction,
+        assignmentId: "loss-w1-0",
+      },
+      {
+        kind: "disputeLoss",
+        at: NOW,
+        deduction: lossDeduction,
+        assignmentId: "loss-w1-1",
+      },
+    ]);
+    expect(batch.get("w2")?.score).toBe(100 - lossDeduction);
+    expect(batch.get("w2")?.factors).toHaveLength(1);
+    expect(batch.get("w3")?.score).toBe(100);
+    expect(batch.get("w3")?.factors).toEqual([]);
+  });
+
+  // #3861 验收标准 3：store 没有批量读法（旧桩只带 lossEventsForWorker）
+  // 时退回逐人查询——每人恰 1 次 lossEventsForWorker，败诉事件照常计入
+  // （不能因为「没有批量结果」就当成没有事件），结果与逐个 getReliability
+  // 相同。
+  it("store 不提供 lossEventsForWorkers 时退回逐人查询：每人恰 1 次 lossEventsForWorker，败诉事件照常计入，结果与逐个 getReliability 相同（#3861）", async () => {
+    const disputesCalls = countingProxy({
+      get: async () => undefined,
+      listReworkExpiring: async () => [],
+      lossEventsForWorker: async (workerId: string) =>
+        lossEventsByWorker.get(workerId) ?? [],
+    });
+    const { marketplace } = await setup({ disputes: disputesCalls.proxy });
+    const ids = ["w1", "w2", "w3", "w4", "w5"];
+
+    const single = await singlesOf(marketplace, ids);
+    disputesCalls.reset();
+    const batch = await marketplace.getReliabilities(ids);
+
+    expect(disputesCalls.calls.lossEventsForWorker).toBe(ids.length);
+    for (const workerId of ids) {
+      expect(batch.get(workerId)).toEqual(single.get(workerId));
+    }
+    // 前置：退回逐人查询时败诉事件仍被读到
+    expect(batch.get("w1")?.factors).toHaveLength(2);
+    expect(batch.get("w2")?.score).toBe(100 - lossDeduction);
+  });
+
+  // #3861 验收标准 3：没有注入 Dispute 存储（ctx.disputes 是缺省兜底，
+  // 只有逐人读法）时同样退回逐人查询，不抛错——批量读法必须按可选
+  // 调用。
+  it("ctx.disputes 缺省时批量读取不抛错：结果与逐个 getReliability 相同（#3861）", async () => {
+    const { marketplace, clock } = await setup();
+    // w1 开工后放弃一次：两边都要读到这条放弃记录。
+    const start = new Date("2026-12-10T08:00:00.000Z");
+    const job = await marketplace.publishJob({
+      ...publishInput("r1"),
+      timeWindow: { start, end: new Date("2026-12-10T12:00:00.000Z") },
+    });
+    const assignment = await marketplace.grab("w1", job.id);
+    clock.set(start);
+    await marketplace.abandon("w1", assignment.id);
+    const ids = ["w1", "w2", "w3"];
+
+    const batch = await marketplace.getReliabilities(ids);
+    for (const workerId of ids) {
+      expect(batch.get(workerId)).toEqual(
+        await marketplace.getReliability(workerId),
+      );
+    }
+    expect(batch.get("w1")?.factors).toHaveLength(1);
+    expect(batch.get("w2")?.factors).toEqual([]);
   });
 });
 

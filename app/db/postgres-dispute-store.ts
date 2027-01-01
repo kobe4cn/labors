@@ -33,6 +33,7 @@ import {
   type DisputeVerdictRejection,
   type DisputeVerdictSubmission,
   assertPendingAcceptanceDisputePageQuery,
+  groupLossEventsByWorker,
   isDisputeVerdictKind,
   isNoShowVerdictKind,
   type NoShowVerdictKind,
@@ -806,6 +807,31 @@ export class PostgresDisputeStore implements DisputeStore {
       assignmentId: row.assignmentId,
       at: row.at,
     }));
+  }
+
+  async lossEventsForWorkers(
+    workerIds: readonly string[],
+  ): Promise<Map<string, DisputeLossEvent[]>> {
+    // 含 NUL 等形状不合法的 id 会让 PG 抛错：先过滤再去重，滤完为空
+    // 不查库（#3861 契约：非法 id 返回空 Map、不碰存储）
+    const ids = [...new Set(workerIds.filter(isPlausibleId))];
+    if (ids.length === 0) return new Map();
+    // 一条查询按 worker_id 取回全部候选人的事件（走
+    // dispute_loss_events_worker_id_idx），按 seq 排序后分组——分组不
+    // 改变组内顺序，各人的事件自然按写入顺序升序。整份列表是同一个
+    // text[] 参数（#3860），不用 inArray。
+    const rows = await this.db
+      .select()
+      .from(schema.disputeLossEvents)
+      .where(inTextArray(schema.disputeLossEvents.workerId, ids))
+      .orderBy(asc(schema.disputeLossEvents.seq));
+    return groupLossEventsByWorker(
+      rows.map((row) => ({
+        workerId: row.workerId,
+        assignmentId: row.assignmentId,
+        at: row.at,
+      })),
+    );
   }
 
   async revokeBadFaithFlag(revocation: BadFaithFlagRevocation): Promise<boolean> {

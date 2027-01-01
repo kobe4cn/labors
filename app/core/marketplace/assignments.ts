@@ -7,6 +7,7 @@ import {
 import { validCredentialTypeIdsFor } from "../credential";
 import { missingCredentials } from "../credential-requirement";
 import { validateCompletionNote } from "../completion-note";
+import type { DisputeLossEvent } from "../dispute";
 import { EvidenceRejectedError } from "../evidence-rejected";
 import { normalizeGeoFix } from "../geo-fix";
 import { CheckInPastNoShowDeadlineError } from "../no-show-errors";
@@ -408,12 +409,13 @@ export interface AssignmentCommands {
    * 查询、按人共用（#3544，逐个 getReliability 会每人读一次本人行）；
    * 剩余查询里可以批量的也整批读（#3621）：放弃分档要的 Job 按 jobId
    * 去重后 getJobsByIds 一条查出、No-show 撤销集合对全部工人的 No-show
-   * 行一次查出——两类查询各 1 次、与放弃记录条数和工人数无关。没法
-   * 批量的逐人查询（Dispute 败诉、Recovery 事件）分批并发，同时在跑的
-   * 不超过 4 个（#3621：并发请求会占满连接池——默认 max 10、取连接
-   * 超时 5000ms——抛 DrizzleQueryError；分批是函数内局部分批，不是
-   * 跨请求限流）。空数组直接返回空 Map、不读库。入参里重复的 id 会
-   * 先去重，返回的 Map 每个 id 一项。
+   * 行一次查出、Dispute 败诉事件对全部工人一次查出（#3861，store 提供
+   * lossEventsForWorkers 时）——三类查询各 1 次、与放弃记录条数和工人
+   * 数无关。没法批量的逐人查询（Recovery 事件；store 没有批量读法时的
+   * Dispute 败诉）分批并发，同时在跑的不超过 4 个（#3621：并发请求会
+   * 占满连接池——默认 max 10、取连接超时 5000ms——抛 DrizzleQueryError；
+   * 分批是函数内局部分批，不是跨请求限流）。空数组直接返回空 Map、
+   * 不读库。入参里重复的 id 会先去重，返回的 Map 每个 id 一项。
    */
   getReliabilities(
     workerIds: readonly string[],
@@ -471,6 +473,12 @@ export function createAssignmentCommands(ctx: MarketplaceContext): AssignmentCom
     readonly jobs: ReadonlyMap<string, Job>;
     /** 误判成立的 No-show 行 id（全部工人的合集）。 */
     readonly overturnedIds: ReadonlySet<string>;
+    /**
+     * Dispute 败诉事件，按 workerId 索引（#3861）：有值 = 已对全部工人
+     * 一次批量查出，没有事件的人不在 Map 里。缺省（store 没有批量读法
+     * 的旧桩、没注入 Dispute 存储的缺省兜底）时照旧逐人读。
+     */
+    readonly lossEvents?: ReadonlyMap<string, DisputeLossEvent[]>;
   }
 
   /**
@@ -506,7 +514,8 @@ export function createAssignmentCommands(ctx: MarketplaceContext): AssignmentCom
    * prefetched 传入时（getReliabilities 批量路径，#3621）撤销集合与
    * 放弃分档的 Job 都取自共享结果——撤销集合已对全部工人一次查出，
    * Job 已整批 getJobsByIds 读出（缺行照旧跳过该条放弃记录），这里
-   * 两类查询各 0 次；不传时保持单人路径的逐条读法不变。
+   * 两类查询各 0 次；败诉事件同理（#3861：prefetched.lossEvents 有值
+   * 时取自批量结果）；不传时保持单人路径的逐条读法不变。
    */
   async function reliabilityEventsOf(
     workerId: string,
@@ -580,8 +589,14 @@ export function createAssignmentCommands(ctx: MarketplaceContext): AssignmentCom
       });
     }
     // Dispute 败诉一侧（#437）：没注入 Dispute 存储时 context 已兜底
-    // 成空列表，这里不用再判。
-    for (const loss of await ctx.disputes.lossEventsForWorker(workerId)) {
+    // 成空列表，这里不用再判。批量路径已对全部工人一次查出（#3861）：
+    // 从预取结果按人取用；store 没有批量读法时预取里没有这一项，照旧
+    // 逐人读。
+    const lossEvents =
+      prefetched?.lossEvents !== undefined
+        ? (prefetched.lossEvents.get(workerId) ?? [])
+        : await ctx.disputes.lossEventsForWorker(workerId);
+    for (const loss of lossEvents) {
       events.push({
         kind: "disputeLoss",
         at: loss.at,
@@ -1076,12 +1091,13 @@ export function createAssignmentCommands(ctx: MarketplaceContext): AssignmentCom
     },
 
     async getReliabilities(workerIds) {
-      // 批量读取（#2818，#3544 改按工人批量端口，#3621 再批掉逐人查询）：
-      // Assignment 一条查询、按人共用预取列表；放弃分档要的 Job 与
-      // No-show 撤销集合从预取列表收集去重后各一条批量查询查出（次数
-      // 与放弃记录条数、工人数无关）。剩下的逐人查询（Dispute 败诉、
-      // Recovery 事件）按人数增长、不按全表增长，分批并发（每批 4 人）
-      // 限住一个请求同时在跑的查询数——并发请求叠加时不再占满连接池。
+      // 批量读取（#2818，#3544 改按工人批量端口，#3621 再批掉逐人查询，
+      // #3861 批掉 Dispute 败诉的逐人查）：Assignment 一条查询、按人共用
+      // 预取列表；放弃分档要的 Job、No-show 撤销集合、Dispute 败诉事件
+      // 各一条批量查询查出（次数与放弃记录条数、工人数无关）。剩下的
+      // 逐人查询（Recovery 事件；store 没有批量读法时的 Dispute 败诉）
+      // 按人数增长、不按全表增长，分批并发（每批 4 人）限住一个请求同时
+      // 在跑的查询数——并发请求叠加时不再占满连接池。
       // 分批是函数内局部常量：不做跨请求限流、不引入模块级状态（多实例
       // 约束）。空数组不读库。reliabilityEventsOf 按 workerId 过滤，
       // 合并列表与改前的整表读等价。
@@ -1121,7 +1137,17 @@ export function createAssignmentCommands(ctx: MarketplaceContext): AssignmentCom
               (job) => [job.id, job] as const,
             ),
       );
-      const prefetched = { jobs, overturnedIds };
+      // Dispute 败诉事件（#3861）：store 有批量读法时对全部工人一次查出
+      //（一条查询），reliabilityEventsOf 从预取结果按人取用、不再逐人
+      // 查。没有批量读法时（只带 lossEventsForWorker 的旧桩、没注入
+      // Dispute 存储的缺省兜底）不设这一项，照旧逐人查、结果不变——所以
+      // 按可选方法调用，查不到批量结果不能当成「没有事件」。
+      const lossEvents = await ctx.disputes.lossEventsForWorkers?.(unique);
+      const prefetched: ReliabilityPrefetched = {
+        jobs,
+        overturnedIds,
+        ...(lossEvents === undefined ? {} : { lossEvents }),
+      };
       // 每批 4 人并发：一个请求同时在跑的逐人查询不超过 4 组（#3621）。
       // 某批失败时后面的批不再启动，仍是第一个错误整体 reject。
       const batchSize = 4;
