@@ -190,9 +190,10 @@ test("zh-CN：直链打开已过期、与本人无关的工单，closed 视图�
   page,
 }) => {
   await login(page, WORKER_ZH.phone, "/worker/jobs");
-  // 先等登录落地页稳定（写法同 lang-topbar 场景 1）：switchLang 等的是
-  // 主框架下一次 framenavigated，登录导航没走完就切语言，会被登录那次
-  // 导航提前满足，紧接着的 page.goto 被 /lang 的重定向打断（ERR_ABORTED）。
+  // login 已等落点水合；确认当前是 en 再切。switchLang 自己会等当前文档
+  // 水合、POST /lang 的 302 与重定向后的新文档落地——旧实现等主框架下一
+  // 次 framenavigated，会被水合时的 history.replaceState 提前满足，切完
+  // 立刻 page.goto 被 /lang 的重定向打断（ERR_ABORTED，#3818 那次）。
   await expect(page.locator("#lang")).toHaveValue("en");
   // 真实 /lang action 切成中文（写 users.lang），再直链进详情（写法同
   // lang-topbar 场景 1）。
