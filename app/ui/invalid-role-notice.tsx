@@ -1,7 +1,7 @@
 // 角色无效的已登录账号提示（AUTH-039，#3740）：users.role 是白名单外的
 // 脏值时，/ 与 /login 都渲染这组说明加退出登录表单，不再显示会原地跳回
-// /login 的入口。/ 和 /login 两个公开页共用，语言由调用方传入（同
-// public-footer.tsx 的约定）。
+// /login 的入口；/account 也渲染它（#3873：这类账号不进任何角色外壳）。
+// 语言由调用方传入（同 public-footer.tsx 的约定）。
 import { t, type Lang } from "../i18n";
 import { Button } from "./button";
 

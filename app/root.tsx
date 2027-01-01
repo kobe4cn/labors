@@ -47,8 +47,9 @@ export async function loader({ request }: Route.LoaderArgs) {
   const user = await getCurrentUser(request);
   const homePath = user === undefined ? "/" : roleHomePath(user.role);
   // invalidRole（#3824）：已登录但角色是白名单外的脏值（roleHomePath 回 /），
-  // /account 会落进 OperatorShell，顶栏不渲染「账号」入口。复用上面算好的
-  // homePath 判断，不查库；只下发布尔，role 原值不进 hydration 数据。
+  // 顶栏不渲染「账号」入口（/account 本身对这类账号只显示异常说明，
+  // #3873）。复用上面算好的 homePath 判断，不查库；只下发布尔，role 原值
+  // 不进 hydration 数据。
   const invalidRole = user !== undefined && homePath === "/";
   return {
     lang: await getLang(request, { user }),
@@ -138,8 +139,8 @@ function LanguageSwitcher({
       {/* 账号页入口（#1030）：只在已登录时出现，放在 /lang 的 Form 之外，
           免得点它把语言一起提交；可点元素 ≥ 44px（#52）。错误页拿不到
           loader 数据时按未登录处理（不出现）。角色无效（invalidRole，
-          #3824）的账号不出现：/account 对它落进 OperatorShell，不是有效
-          页面，顶栏不给点了原地打转的「账号」自链接；退出登录用异常说明
+          #3824）的账号不出现：/account 对它只显示与 / 同款的异常说明
+          （#3873），不是账号页，顶栏不给「账号」入口；退出登录用异常说明
           页（InvalidRoleNotice）里的按钮。 */}
       {loggedIn && !invalidRole && (
         <Link
