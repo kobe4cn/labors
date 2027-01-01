@@ -4,6 +4,8 @@ import {
   allMaliciousStrings,
   controlChars,
   emptyAndLong,
+  invisibleAndBidi,
+  invisibleFormatting,
   nonAsciiLookalikes,
   nonStrings,
   protocolAndAt,
@@ -2660,6 +2662,52 @@ describe("Disputes 门面（createDisputes，#423）", () => {
       },
     );
 
+    /** 不可见字符类别里唯一放行的一条：开头的 BOM 是 trim 去得掉的空白，归到下面「可见文本」那组。 */
+    const BOM_AT_START = "\uFEFFAcme";
+
+    // 不可见与双向字符（用例集里展示型字段才用的两个类别）：原因是审计
+    // 留痕，不能存进去之后显示成另一个样子。只剩不可见字符（C1、双向
+    // 控制、零宽）的按「空串或只有空白」拒；夹在文字里的不可见字符和
+    // 单独的代理字符按「含不可见字符」拒——后者是 parseStrictText 的
+    // invalidCharacters 分支，上面几组用例都走不到它。
+    it.each(
+      [...invisibleAndBidi, ...invisibleFormatting].filter(
+        ({ value }) => value !== BOM_AT_START,
+      ),
+    )(
+      "驳回原因是不可见 / 双向字符 $label：抛 DisputeVerdictError，留痕不写、裁决仍是待确认（#3813）",
+      async ({ value }) => {
+        const ctx = await pendingVerdictCtx();
+        const error = await expectReasonRejectedWithoutWriting(ctx, value);
+        // 固定文案两句之一、不带原文：只剩不可见字符的报「空」，夹在
+        // 文字里的报「含不可见字符」
+        expect([
+          "invalid dispute verdict: verdict rejection reason must not be empty or blank",
+          "invalid dispute verdict: verdict rejection reason must not contain invisible or invalid characters",
+        ]).toContain(error.message);
+      },
+    );
+
+    // 夹在正常文字中间的形态（真实输入更可能是这样）：整条原因拒掉，
+    // 不剥掉不可见字符后放行
+    it.each([
+      { label: "双向控制符 U+202E", value: "看错\u202E金额" },
+      { label: "C1 控制字符 U+0085", value: "看错\u0085金额" },
+      { label: "BOM U+FEFF", value: "看错\uFEFF金额" },
+      { label: "软连字符 U+00AD", value: "看\u00AD错金额" },
+      { label: "单独的高代理字符", value: "看错\uD800金额" },
+      { label: "结尾的零宽连接符", value: "看错金额\u200D" },
+    ])(
+      "驳回原因的文字里夹着「$label」：抛 DisputeVerdictError（含不可见字符），不剥掉后放行，留痕不写、裁决仍是待确认（#3813）",
+      async ({ value }) => {
+        const ctx = await pendingVerdictCtx();
+        const error = await expectReasonRejectedWithoutWriting(ctx, value);
+        expect(error.message).toBe(
+          "invalid dispute verdict: verdict rejection reason must not contain invisible or invalid characters",
+        );
+      },
+    );
+
     // nonStrings 里的 undefined 就是「不传原因」（可选参数省略时拿到的也是
     // undefined），那是验收标准 2 的旧行为，不算非法值
     it.each(nonStrings.filter(({ value }) => value !== undefined))(
@@ -2703,8 +2751,14 @@ describe("Disputes 门面（createDisputes，#423）", () => {
     });
 
     // 反斜杠 / 斜杠 / 协议 / @ / 非 ASCII 近形字符都是可见文本：原因是
-    // 自由文本，不是地址或标识符，一律放行且原样保留（trim 后）
-    it.each([...slashBackslash, ...protocolAndAt, ...nonAsciiLookalikes])(
+    // 自由文本，不是地址或标识符，一律放行且原样保留（trim 后）。开头的
+    // BOM 同理：trim 去得掉的空白，存 trim 后的值
+    it.each([
+      ...slashBackslash,
+      ...protocolAndAt,
+      ...nonAsciiLookalikes,
+      { label: "开头的 BOM（trim 去掉）", value: BOM_AT_START },
+    ])(
       "驳回原因是可见文本 $label：放行且原样保留（trim 后）（#3813）",
       async ({ value }) => {
         const ctx = await pendingVerdictCtx();
