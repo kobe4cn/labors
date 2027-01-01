@@ -9,6 +9,7 @@ import { expect, type Page } from "@playwright/test";
 import { createOtpService } from "../../app/auth/otp-service";
 import { FakeSmsSender } from "../../app/core/fakes";
 import { repo } from "./db";
+import { waitForHydration } from "./navigation";
 
 /** 已登录的默认落点：三个角色的首页之一（#1524）。 */
 const ROLE_HOME_URL = /\/(requester|worker|operator)\/jobs$/;
@@ -69,9 +70,16 @@ export async function login(
     },
     { phone, code, redirectTo },
   );
+  // 落点断言用慢断言超时（写法同 main-flow 的 { timeout: 15_000 }）：
+  // POST verify → 302 → GET 落点，CI 慢机上 5 秒默认值偶发不够（#3829）。
   await expect(page).toHaveURL(
     landing ?? (redirectTo === "/" ? ROLE_HOME_URL : `${origin}${redirectTo}`),
+    { timeout: 15_000 },
   );
+  // 落点已水合再返回：调用方下一步常是填表单、点按钮（受控控件水合前
+  // 操作会被水合改回初始值，#3507）或 switchLang，提前返回会撞上水合
+  // 窗口。loginSoon 自动受益。
+  await waitForHydration(page);
 }
 
 /**
