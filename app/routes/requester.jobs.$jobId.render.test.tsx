@@ -295,6 +295,9 @@ const DETAIL_BASE = {
   // #2437 loader 新增：已验收（accepted）的只读完工凭证数据（照片两栏 +
   // 完工说明）；其他状态是 null，整块不渲染。
   completionEvidence: null as CompletionEvidenceData | null,
+  // #3834 loader 新增：签到进度卡的数据（已签到未交证据时才有）；其他
+  // 状态是 null，整块不渲染。
+  checkInProgress: null as CheckInProgressData | null,
   // #3049 loader 新增：开始前放弃退回的 Variation（一次放弃一组，at 已
   // 在服务端格式化、atMs 供 React key；每行按网关结果拆三格）。默认没有
   // 放弃（整卡不渲染），要卡的用例自己带值。
@@ -485,6 +488,14 @@ const COMPLETION_EVIDENCE: CompletionEvidenceData = {
   noteText: "All done.",
   translatedNoteText: undefined,
   evidenceLocation: undefined,
+};
+
+/** 签到进度卡（#3834）过了 loader 序列化后的形状：服务端按阅读者语言
+ * 格式化好的签到时间（checkedInAt 缺失时 null，时间行不渲染）与定位
+ * 核对行数据（同验收区的 DistanceRowData）。没有坐标键（ADR 0017）。 */
+type CheckInProgressData = {
+  checkedInAtText: string | null;
+  checkInDistance: DistanceRowData;
 };
 
 type DetailData = typeof DETAIL_BASE & { acceptance: typeof ACCEPTANCE | null };
@@ -2708,6 +2719,198 @@ describe("/requester/jobs/:jobId 渲染：验收区（#239，zh-CN）", () => {
     expect(html).toMatch(
       /<p role="alert"[^>]*>这一单当前无法在这里打回，刷新后查看最新状态。<\/p>/,
     );
+  });
+});
+
+/** 签到进度卡（#3834）：h2 恰好是 title 的那张 Card——先断言全页只有
+ * 这一张，再在卡里按元素断言（#1101：否定断言之前先确认目标存在且
+ * 唯一）。 */
+function checkInCardOf(html: string, title: string): string {
+  const cards = cardContents(html).filter(
+    (card) => textsOf(card, "h2")[0] === title,
+  );
+  expect(cards).toHaveLength(1);
+  return cards[0]!;
+}
+
+describe("/requester/jobs/:jobId 渲染：签到进度卡（#3834，en）", () => {
+  const CHECKED_IN: DetailData = {
+    ...DETAIL,
+    status: "checkedIn",
+    canEdit: false,
+    pickupAddress: "12 Main Street, Mt Wellington, Auckland, 1060",
+    checkInProgress: {
+      checkedInAtText: "12 Jan 2027, 8:00 am",
+      checkInDistance: { kind: "exact", meters: 1200, mismatch: true },
+    },
+  };
+
+  it("已签到未交证据：出「Check-in」卡，含「Checked in at」+ 签到时间、精确距离与 Location Mismatch 标记", () => {
+    const html = renderDetail(CHECKED_IN);
+
+    const card = checkInCardOf(html, "Check-in");
+    // 卡里「文字 + 紧随的 span」的行按出现顺序：先是时间行（标签 +
+    // 值，与地址卡同一行结构），再是距离行（距离 + 标记徽章）。
+    expect(addressRows(card)).toEqual([
+      ["Checked in at", "12 Jan 2027, 8:00 am"],
+      // 距离行与验收区同一个组件、同一口径：满 1 km 换算成一位小数。
+      ["1.2 km away", "Location Mismatch"],
+    ]);
+    // 标记是 warning 色的徽章，这张卡里恰好一条。
+    expect(card.match(/>Location Mismatch<\/span>/g)).toHaveLength(1);
+    // 坐标是隐私数据（ADR 0017）：卡里不出现坐标。
+    expect(card).not.toMatch(/-?\d+\.\d{4,}/);
+  });
+
+  it("签到卡排在地址卡之后、描述卡之前", () => {
+    const html = renderDetail(CHECKED_IN);
+
+    const cards = cardContents(html);
+    const checkInIndex = cards.findIndex(
+      (card) => textsOf(card, "h2")[0] === "Check-in",
+    );
+    // 地址卡：带「Address」标签那一行的卡（时间窗口卡也是同样的行结构）。
+    const addressIndex = cards.findIndex((card) =>
+      addressRows(card).some(([label]) => label === "Address"),
+    );
+    const descriptionIndex = cards.findIndex(
+      (card) => textsOf(card, "h2")[0] === "Description",
+    );
+    expect(checkInIndex).toBeGreaterThan(-1);
+    expect(addressIndex).toBeGreaterThan(-1);
+    expect(descriptionIndex).toBeGreaterThan(-1);
+    expect(checkInIndex).toBe(addressIndex + 1);
+    expect(descriptionIndex).toBe(checkInIndex + 1);
+  });
+
+  it("Job 没有精确坐标：显示按 suburb 的估算距离（约 X km），不加 Location Mismatch 标记", () => {
+    const html = renderDetail({
+      ...CHECKED_IN,
+      checkInProgress: {
+        checkedInAtText: "12 Jan 2027, 8:00 am",
+        checkInDistance: { kind: "estimate", km: 8 },
+      },
+    });
+
+    const card = checkInCardOf(html, "Check-in");
+    expect(card).toContain("about 8 km (estimated by suburb)");
+    expect(card.match(/>Location Mismatch<\/span>/g)).toBeNull();
+  });
+
+  it("没超 500 米的精确距离：显示米数，不加标记", () => {
+    const html = renderDetail({
+      ...CHECKED_IN,
+      checkInProgress: {
+        checkedInAtText: "12 Jan 2027, 8:00 am",
+        checkInDistance: { kind: "exact", meters: 320, mismatch: false },
+      },
+    });
+
+    const card = checkInCardOf(html, "Check-in");
+    expect(card).toContain("320 m away");
+    expect(card.match(/>Location Mismatch<\/span>/g)).toBeNull();
+  });
+
+  it("工人没提供定位（noLocation）：卡里只有签到时间，没有距离行和标记", () => {
+    const html = renderDetail({
+      ...CHECKED_IN,
+      checkInProgress: {
+        checkedInAtText: "12 Jan 2027, 8:00 am",
+        checkInDistance: { kind: "noLocation" },
+      },
+    });
+
+    const card = checkInCardOf(html, "Check-in");
+    expect(addressRows(card)).toEqual([["Checked in at", "12 Jan 2027, 8:00 am"]]);
+    expect(distanceRowTexts(card)).toEqual([]);
+    expect(card).not.toContain("Location Mismatch");
+  });
+
+  it("旧数据没有签到时间（checkedInAtText 为 null）：时间行不渲染，距离行照常", () => {
+    const html = renderDetail({
+      ...CHECKED_IN,
+      checkInProgress: {
+        checkedInAtText: null,
+        checkInDistance: { kind: "exact", meters: 1200, mismatch: true },
+      },
+    });
+
+    const card = checkInCardOf(html, "Check-in");
+    expect(card).not.toContain("Checked in at");
+    expect(card).toContain("1.2 km away");
+    expect(card.match(/>Location Mismatch<\/span>/g)).toHaveLength(1);
+  });
+
+  it("还没签到（grabbed，checkInProgress 为 null）：页面上没有「Check-in」卡", () => {
+    const html = renderDetail({ ...DETAIL, status: "grabbed" });
+
+    expect(textsOf(html, "h2")).not.toContain("Check-in");
+    expect(html).not.toContain("Checked in at");
+  });
+
+  it("交了完工证据（验收区在）：签到卡不再出现，签到距离与标记只在验收区出现一次", () => {
+    const html = renderDetail({
+      ...DETAIL,
+      status: "evidenceSubmitted",
+      acceptance: {
+        ...ACCEPTANCE,
+        checkInDistance: { kind: "exact", meters: 1200, mismatch: true },
+        evidenceDistance: { kind: "exact", meters: 480, mismatch: false },
+      },
+    });
+
+    expect(textsOf(html, "h2")).not.toContain("Check-in");
+    expect(html).not.toContain("Checked in at");
+    // 全页的签到距离只有验收区那一条（「1.2 km away」连同标记各一次）。
+    expect(html.match(/1\.2 km away/g)).toHaveLength(1);
+    expect(html.match(/>Location Mismatch<\/span>/g)).toHaveLength(1);
+    acceptanceCardOf(html, "Review and accept");
+  });
+});
+
+describe("/requester/jobs/:jobId 渲染：签到进度卡（#3834，zh-CN）", () => {
+  it("已签到未交证据：中文标题「到场签到」、时间行「签到时间」、中文距离与「定位偏离」标记", () => {
+    const html = renderDetail(
+      {
+        ...DETAIL,
+        status: "checkedIn",
+        canEdit: false,
+        checkInProgress: {
+          checkedInAtText: "2027年1月12日 08:00",
+          checkInDistance: { kind: "exact", meters: 1200, mismatch: true },
+        },
+      },
+      "zh-CN",
+    );
+
+    const card = checkInCardOf(html, "到场签到");
+    expect(textsOf(card, "h2")).toEqual(["到场签到"]);
+    expect(addressRows(card)).toEqual([
+      ["签到时间", "2027年1月12日 08:00"],
+      ["相距 1.2 公里", "定位偏离"],
+    ]);
+    expect(card.match(/>定位偏离<\/span>/g)).toHaveLength(1);
+    // 译名表（terms.ts）：zh-CN 文案不出现英文术语。
+    expect(card).not.toContain("Check-in");
+    expect(card).not.toContain("Location Mismatch");
+  });
+
+  it("Job 没有精确坐标：中文估算距离「约 X 公里（按城区估算）」，不加标记", () => {
+    const html = renderDetail(
+      {
+        ...DETAIL,
+        status: "checkedIn",
+        checkInProgress: {
+          checkedInAtText: "2027年1月12日 08:00",
+          checkInDistance: { kind: "estimate", km: 8 },
+        },
+      },
+      "zh-CN",
+    );
+
+    const card = checkInCardOf(html, "到场签到");
+    expect(card).toContain("约 8 公里（按城区估算）");
+    expect(card).not.toContain("定位偏离");
   });
 });
 

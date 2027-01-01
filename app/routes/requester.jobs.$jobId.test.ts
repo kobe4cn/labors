@@ -2941,6 +2941,179 @@ type CompletionEvidenceData = {
   evidenceLocationBand?: DistanceBand;
 };
 
+/** 序列化后的 loader 数据里出现过的全部对象键（递归，含数组元素）：
+ * 断言「不下发坐标」用——先确认签到进度存在，再查整份数据里有没有
+ * 坐标键。 */
+function objectKeysOf(value: unknown, into: string[] = []): string[] {
+  if (Array.isArray(value)) {
+    for (const item of value) {
+      objectKeysOf(item, into);
+    }
+  } else if (typeof value === "object" && value !== null) {
+    for (const [key, inner] of Object.entries(value)) {
+      into.push(key);
+      objectKeysOf(inner, into);
+    }
+  }
+  return into;
+}
+
+describe("/requester/jobs/:jobId loader：签到进度卡（#3834，CHK-001/007）", () => {
+  type ProgressResult = {
+    checkInProgress: {
+      checkedInAtText: string | null;
+      checkInDistance: unknown;
+    } | null;
+    acceptance: unknown;
+  };
+
+  /** requester-1 的单推进到已签到、还没交完工证据：worker-1 抢单、带
+   * 定位签到（写法同 seedEvidenceSubmitted，去掉提交完工凭证一步）。
+   * coords 给了就写成 Job 的精确坐标，用来造 Location Mismatch。 */
+  async function seedCheckedIn(
+    marketplace: Marketplace,
+    coords?: { addressLat: number; addressLng: number },
+  ) {
+    await seedWorkerRouteUsers(workerRouteState.repo!);
+    const job = await seedOpenJob(workerRouteState.repo!, undefined, { coords });
+    const grabbed = await marketplace.grab("worker-1", job.id);
+    const assignment = await atCheckInOpen(workerRouteState.clock!, job, () =>
+      marketplace.checkIn("worker-1", grabbed.id, {
+        beforePhotos: [withCapture(new Uint8Array([1]))],
+        location: CHECK_IN_LOCATION,
+      }),
+    );
+    return { job, assignment };
+  }
+
+  /** 以 requester-1 登录后的 cookie 调 loader，只取与签到进度有关的
+   * 三块数据。 */
+  async function loadProgress(
+    requesterJobDetail: typeof import("./requester.jobs.$jobId"),
+    jobId: string,
+    cookie: string,
+  ) {
+    return (await requesterJobDetail.loader(
+      getDetailLoaderArgs(jobId, { Cookie: cookie }),
+    )) as ProgressResult;
+  }
+
+  it("还没签到（grabbed）：不下发签到进度（checkInProgress 为 null）", async () => {
+    const { requesterJobDetail, commitLogin, marketplace } =
+      await loadRoutes();
+    await seedWorkerRouteUsers(workerRouteState.repo!);
+    const job = await seedOpenJob(workerRouteState.repo!);
+    await marketplace.grab("worker-1", job.id);
+    const cookie = await commitLogin(new Request("http://x/"), "requester-1");
+
+    const result = await loadProgress(requesterJobDetail, job.id, cookie);
+
+    // 键存在、值是 null：页面据此不渲染签到卡。
+    expect(result).toHaveProperty("checkInProgress", null);
+    expect(result.checkInProgress).toBeNull();
+  });
+
+  it("已签到未交证据、Job 没有精确坐标：下发签到时间（新西兰本地时间）与按 suburb 的估算距离，验收区仍为 null", async () => {
+    const { requesterJobDetail, commitLogin, marketplace } =
+      await loadRoutes();
+    const { job, assignment } = await seedCheckedIn(marketplace);
+    const cookie = await commitLogin(new Request("http://x/"), "requester-1");
+
+    const result = await loadProgress(requesterJobDetail, job.id, cookie);
+
+    expect(assignment.status).toBe("checkedIn");
+    // 签到在开放签到的时刻（夹具拨钟到 2027-01-11T19:00Z，新西兰夏令时
+    // UTC+13 是 12 Jan 8:00 am）：时间按新西兰时区格式化，不是 UTC。
+    expect(assignment.checkedInAt).toEqual(new Date("2027-01-11T19:00:00Z"));
+    // 形状用 toEqual 锁死：进度里只有格式化好的时间与距离行，没有坐标。
+    expect(result.checkInProgress).toEqual({
+      checkedInAtText: "12 Jan 2027, 8:00 am",
+      // 口径同验收区的签到距离行（#1901）：没有精确坐标按 Mt Wellington
+      // 的 suburb 中心点估算，不判定 Mismatch。
+      checkInDistance: {
+        kind: "estimate",
+        km: roundDistanceKm(
+          haversineKm(
+            lookupSuburb("Mt Wellington", "Auckland")!,
+            CHECK_IN_LOCATION,
+          ),
+        ),
+      },
+    });
+    // 验收区照旧等完工证据：这时还是 null。
+    expect(result.acceptance).toBeNull();
+    // 坐标是隐私数据（ADR 0017）：整份下发的数据里没有坐标键。
+    const keys = objectKeysOf(JSON.parse(JSON.stringify(result)));
+    for (const key of ["lat", "lng", "checkInLocation", "accuracyM"]) {
+      expect(keys).not.toContain(key);
+    }
+  });
+
+  it("已签到未交证据、离 Job 精确坐标超过 500 米：距离行带 Location Mismatch", async () => {
+    const { requesterJobDetail, commitLogin, marketplace } =
+      await loadRoutes();
+    // Job 地址离签到定位（CHECK_IN_LOCATION）约 1 公里。
+    const { job } = await seedCheckedIn(marketplace, {
+      addressLat: -36.8485,
+      addressLng: 174.775,
+    });
+    const cookie = await commitLogin(new Request("http://x/"), "requester-1");
+
+    const result = await loadProgress(requesterJobDetail, job.id, cookie);
+
+    expect(result.checkInProgress).toEqual({
+      checkedInAtText: "12 Jan 2027, 8:00 am",
+      // 精确距离是取整后的米数（原始浮点与坐标不出 loader），带标记时
+      // 至少 501。
+      checkInDistance: { kind: "exact", meters: 1041, mismatch: true },
+    });
+    expect(result.acceptance).toBeNull();
+    const keys = objectKeysOf(JSON.parse(JSON.stringify(result)));
+    for (const key of ["lat", "lng", "checkInLocation", "accuracyM"]) {
+      expect(keys).not.toContain(key);
+    }
+  });
+
+  it("签到时间按阅读者语言格式化（zh-CN）", async () => {
+    const { requesterJobDetail, commitLogin, marketplace } =
+      await loadRoutes();
+    const { job } = await seedCheckedIn(marketplace);
+    const cookie = await commitLogin(new Request("http://x/"), "requester-1");
+    const langCookie = await serializeLangCookie("zh-CN");
+
+    const result = await loadProgress(
+      requesterJobDetail,
+      job.id,
+      `${cookie}; ${langCookie}`,
+    );
+
+    expect(result.checkInProgress?.checkedInAtText).toBe("2027年1月12日 08:00");
+  });
+
+  it("交了完工证据（evidenceSubmitted）：签到进度收回，签到距离只在验收区出现一次", async () => {
+    const { requesterJobDetail, commitLogin, marketplace } =
+      await loadRoutes();
+    const { job } = await seedEvidenceSubmitted(marketplace);
+    const cookie = await commitLogin(new Request("http://x/"), "requester-1");
+
+    const result = await loadProgress(requesterJobDetail, job.id, cookie);
+
+    expect(result.checkInProgress).toBeNull();
+    // 验收区的签到距离行照旧在（同一口径）。
+    expect(result.acceptance).toMatchObject({
+      checkInDistance: {
+        kind: "estimate",
+        km: roundDistanceKm(
+          haversineKm(
+            lookupSuburb("Mt Wellington", "Auckland")!,
+            CHECK_IN_LOCATION,
+          ),
+        ),
+      },
+    });
+  });
+});
+
 describe("/requester/jobs/:jobId loader：已验收的只读完工凭证（#2437）", () => {
   it("accepted：下发开工前 1 张、完工 2 张照片 src、拍摄时间、定位与完工说明；acceptance 为 null", async () => {
     const { requesterJobDetail, commitLogin, marketplace } = await loadRoutes();

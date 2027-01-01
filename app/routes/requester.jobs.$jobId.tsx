@@ -815,6 +815,28 @@ export async function loader({ request, params }: Route.LoaderArgs) {
           photoCapturedAt: photoCapturedAtData(assignment),
         }
       : null;
+  // 签到进度卡（#3834，CHK-001/007）：工人已签到、还没交完工证据时，把
+  // 验收区要等完工证据才出现的签到时间与定位核对行提前给发单方看。
+  // 只在 checkedIn 下发——交了证据后由验收区显示签到距离，同页不出现
+  // 两次。签到时间取服务端记录的 checkedInAt（没有定位时也有值，
+  // #3834 的 sandcastle:decided），按阅读者语言格式化成展示串再下发
+  // （写法同 raisedAtText）。距离行与验收区同一个 helper、同一口径；
+  // 坐标是隐私数据（ADR 0017），这里不经 geoFixData、不下发 lat/lng。
+  const checkInProgress =
+    assignment?.status === "checkedIn"
+      ? {
+          checkedInAtText:
+            assignment.checkedInAt === undefined
+              ? null
+              : formatDateTime(assignment.checkedInAt, lang),
+          checkInDistance: await acceptanceDistanceRow(
+            job,
+            "checkIn",
+            assignment.checkInLocation,
+            assignment.checkInDistanceBand,
+          ),
+        }
+      : null;
   // 打回记录（#1614）：本单全部打回按先后下发——Worker 端只看最新一条，
   // Requester 自己的单要能回看每一次的原因和照片。原因按阅读者语言取
   // 译文，逐条串行 await（#806）。照片只下发打回照片 rejections[].
@@ -1874,6 +1896,8 @@ export async function loader({ request, params }: Route.LoaderArgs) {
     acceptance,
     // 已验收的只读完工凭证（#2437）：null 时整块不渲染。
     completionEvidence,
+    // 签到进度卡（#3834）：已签到未交证据时才有值，null 时不渲染。
+    checkInProgress,
     // 打回记录（#1614）：空数组时页面不渲染「打回记录」块。
     rejections,
     myRating,
@@ -3558,6 +3582,8 @@ export default function RequesterJobDetailPage() {
     variationPaymentFeeCents,
     acceptance,
     completionEvidence,
+    // 签到进度卡（#3834）：null（还没签到，或已交完工证据）时整块不渲染。
+    checkInProgress,
     rejections,
     myRating,
     canRate,
@@ -4265,6 +4291,34 @@ export default function RequesterJobDetailPage() {
               <span className="ml-2 text-foreground">{dropoffAddress}</span>
             </p>
           )}
+        </Card>
+      )}
+      {/* 签到进度卡（#3834，CHK-001/007）：工人已签到、还没交完工证据时
+          显示签到时间与定位核对行（#1901 的同一个组件、同一口径：精确
+          距离超 500 米带 Location Mismatch 标记，没有精确坐标显示按
+          suburb 的估算，没提供定位时距离行不渲染）。地址卡之后、描述卡
+          之前。交了证据后 loader 收回这块，签到距离只在验收区出现一次。
+          坐标是隐私数据（ADR 0017）：loader 只下发格式化好的时间与距离
+          行，这里没有坐标可显示。 */}
+      {checkInProgress !== null && (
+        <Card>
+          <h2 className="text-base font-semibold">
+            {t(lang, "requester.jobDetail.checkIn.title")}
+          </h2>
+          <div className="mt-3 flex flex-col gap-1 empty:mt-0">
+            {checkInProgress.checkedInAtText !== null && (
+              <p className="text-sm text-muted-foreground">
+                {t(lang, "requester.jobDetail.checkIn.time")}
+                <span className="ml-2 text-foreground tabular-nums">
+                  {checkInProgress.checkedInAtText}
+                </span>
+              </p>
+            )}
+            <AcceptanceDistanceRow
+              lang={lang}
+              check={checkInProgress.checkInDistance}
+            />
+          </div>
         </Card>
       )}
       <Card>

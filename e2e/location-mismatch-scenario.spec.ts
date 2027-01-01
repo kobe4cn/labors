@@ -10,6 +10,14 @@
 // Check-in / 完工行各显示同一距离与「Location Mismatch」标记；中文界面显示
 // 「定位偏离」；三处各一张 375px 宽截图。
 //
+// #3834（CHK-001/007，#3772 拆 2）：Worker 签到后、交完工证据前，Requester
+// 详情页先出一张「Check-in」进度卡（签到时间 + 与验收区同一个距离行组件；
+// 验收区的签到距离要等完工证据才出现）。用例 1 在签到前后各多走一次
+// Requester 详情：未签到（Grabbed）没有这张卡；签到后卡里是新西兰时间的
+// 签到时间、同一米数与「Location Mismatch」（zh-CN「到场签到 / 签到时间 /
+// 定位偏离」），按 iPhone 15（393×852@3）截一张视口图并断言 PNG 尺寸；
+// 交证据后卡消失，签到距离只在验收两栏各出现一次。
+//
 // 第二个用例（#1521 验收 2/3 的「不给定位」）：另一张单从 Grab 到重交全程
 // 不带定位，Requester 水印整段是「拍摄时间 · Location not provided」（zh-CN
 // 「未提供定位」）、不渲染距离行，Operator 证据页两行各显示
@@ -39,6 +47,7 @@ import { dirname } from "node:path";
 import {
   expect,
   test,
+  type Browser,
   type BrowserContext,
   type Locator,
   type Page,
@@ -79,6 +88,9 @@ type Viewport = { width: number; height: number };
 
 const DESKTOP: Viewport = { width: 1280, height: 720 };
 const MOBILE: Viewport = { width: 375, height: 812 };
+// iPhone 15（393×852，#3834 验收标准 2 的截图机型，写法同
+// worker-ban.spec.ts）。
+const IPHONE_15: Viewport = { width: 393, height: 852 };
 
 const JOB_TITLE = "E2E check-in distance scenario job";
 // 第二张单（不给定位，#1521）：标题要与第一张不同，Dispute 列表按标题
@@ -99,6 +111,9 @@ const DIALOG_SHOT = "test-results/worker-1904-location-mismatch-dialog-375-en.pn
 const WORKER_JOBS_SHOT = "test-results/worker-1521-jobs-distance-375-en.png";
 const REQUESTER_SHOT = "test-results/requester-1904-location-mismatch-375-en.png";
 const OPERATOR_SHOT = "test-results/operator-1904-location-mismatch-375-en.png";
+// #3834：签到后、交完工证据前的 Requester 详情页（签到进度卡）。
+const REQUESTER_CHECK_IN_SHOT =
+  "test-results/requester-1904-check-in-progress-iphone15-en.png";
 const REQUESTER_NO_LOCATION_SHOT =
   "test-results/requester-1521-no-location-375-en.png";
 const OPERATOR_NO_LOCATION_SHOT =
@@ -280,6 +295,52 @@ const locationCardOf = (page: Page) =>
 const rowOf = (card: Locator, label: RegExp) =>
   card.locator("dt", { hasText: label }).locator("..");
 
+/** Requester 详情页的签到进度卡（#3834）：卡片没有 role / testid，按卡内
+ * 的 h2 标题定位到父元素（写法同 locationCardOf）。卡不出现时 locator 为
+ * 空，否定断言（未签到、交证据后没有这张卡）不空过靠同一个 locator 在
+ * 签到后断言过存在且唯一。 */
+const checkInCardOf = (page: Page, title: string) =>
+  page.getByRole("heading", { level: 2, name: title, exact: true }).locator("..");
+
+/** iPhone 15（393×852@3）视口截图（#3834 验收标准 2）：新开带
+ * deviceScaleFactor 的 context、沿用 page 的登录态与语言 cookie，直接打开
+ * pagePath（新页面没装 forbidDirectNavigation），把签到进度卡滚进视口后
+ * 截图，断言出图尺寸 = 视口 × DPR、393 宽下页面没有横向滚动（写法同
+ * worker-ban.spec.ts 的 iphoneShot）。 */
+async function iphone15ShotOfCheckInCard(
+  browser: Browser,
+  page: Page,
+  path: string,
+  pagePath: string,
+): Promise<void> {
+  const context = await browser.newContext({
+    viewport: IPHONE_15,
+    deviceScaleFactor: 3,
+    storageState: await page.context().storageState(),
+  });
+  try {
+    const shotPage = await context.newPage();
+    await shotPage.goto(pagePath);
+    const card = checkInCardOf(shotPage, "Check-in");
+    await expect(card).toHaveCount(1);
+    await card.scrollIntoViewIfNeeded();
+    await expect(card).toBeInViewport();
+    expect(
+      await shotPage.evaluate(
+        () => document.documentElement.scrollWidth <= window.innerWidth,
+      ),
+    ).toBe(true);
+    await mkdir(dirname(path), { recursive: true });
+    const png = await shotPage.screenshot({ path });
+    expect([png.readUInt32BE(16), png.readUInt32BE(20)]).toEqual([
+      IPHONE_15.width * 3,
+      IPHONE_15.height * 3,
+    ]);
+  } finally {
+    await context.close();
+  }
+}
+
 /** 临时切 375 宽截整页图（视口在 finally 恢复；visible 里的元素要可见
  * 才截，避免截到加载中的页面），并断言页面没有横向滚动（写法同
  * #1901 / #1902 的两处内联）。 */
@@ -308,7 +369,7 @@ async function screenshotAt375(
   }
 }
 
-test("定位核对场景：Worker 签到 / 完工偏离超 500 米先确认后提交，Requester 验收与 Operator 证据页显示距离与 Location Mismatch，中文显示定位偏离，375 宽截图（#1904）", async () => {
+test("定位核对场景：Worker 签到 / 完工偏离超 500 米先确认后提交，Requester 验收与 Operator 证据页显示距离与 Location Mismatch，中文显示定位偏离，375 宽截图；签到后交证据前 Requester 详情页先出签到进度卡并截 iPhone 15 图（#3834）", async ({ browser }) => {
   // 期望米数按同一口径现算；偏离要在（500, 1000）开区间内：低于 500 米
   // 不判 Mismatch，满 1 km 三处换算成公里（见上）。
   const expectedMeters = Math.round(
@@ -316,6 +377,9 @@ test("定位核对场景：Worker 签到 / 完工偏离超 500 米先确认后�
   );
   expect(expectedMeters).toBeGreaterThan(LOCATION_MISMATCH_THRESHOLD_M);
   expect(expectedMeters).toBeLessThan(1000);
+  // Requester 详情页的距离行文案（#3834 的签到进度卡与验收两栏、
+  // Operator 证据页显示的是同一个偏离定位、同一米数）。
+  const enDistance = new RegExp(`^${expectedMeters} m away`);
   // #2845：远处定位 ≥1000 m，Worker 弹框按 toFixed(1) 显示公里（期望值
   // 按弹框同一口径现算：米数先取整再换算）。
   const farMeters = Math.round(
@@ -385,6 +449,14 @@ test("定位核对场景：Worker 签到 / 完工偏离超 500 米先确认后�
   await expect(mapsLink).toHaveAttribute("target", "_blank");
   await expect(mapsLink).toHaveAttribute("rel", "noopener noreferrer");
 
+  // ---- Requester（#3834）：未签到（Assignment 还是 grabbed）时详情页没有
+  // 签到进度卡。Requester 的状态签用发单方视角的文案（#159：grabbed 显示
+  // 「Worker assigned」，不是 Worker 侧的「Grabbed」）。否定断言不空过：
+  // 下面签到后用同一个 locator 断言过它存在且唯一。----
+  await openRequesterJob(requester, job);
+  await statusBadge(requester, "Worker assigned");
+  await expect(checkInCardOf(requester, "Check-in")).toHaveCount(0);
+
   // 挪窗开放签到按钮（#1619），挪窗要在 Grab 之后（时间重叠只在 Grab
   // 时检查）；挪窗后当前页面还是旧状态，签到按钮要从导航重新进入详情
   // 才会出现。
@@ -445,6 +517,68 @@ test("定位核对场景：Worker 签到 / 完工偏离超 500 米先确认后�
   ).toHaveCount(0);
   await statusBadge(worker, "Checked in");
 
+  // ---- Requester（#3834，CHK-001/007）：签到后、交完工证据前，详情页先出
+  // 签到进度卡：签到时间（新西兰本地时间，期望值按库里的 checkedInAt 用
+  // 服务端同一个格式函数现算）、与验收区同一口径的距离行和「Location
+  // Mismatch」标记。验收区的签到距离要等完工证据才出现，这时还没有。----
+  const detailUrl = `/requester/jobs/${job.id}`;
+  const checkedInAssignment = await repo.getAssignment(assignmentId);
+  if (checkedInAssignment?.checkedInAt === undefined) {
+    throw new Error("签到后库里应有 checkedInAt");
+  }
+  expect(checkedInAssignment.status).toBe("checkedIn");
+  await openRequesterJob(requester, job);
+  await statusBadge(requester, "Checked in");
+  const checkInCard = checkInCardOf(requester, "Check-in");
+  await expect(checkInCard).toHaveCount(1);
+  const timeRow = checkInCard.locator("p", { hasText: "Checked in at" });
+  await expect(timeRow).toHaveCount(1);
+  await expect(timeRow).toContainText(
+    formatDateTime(checkedInAssignment.checkedInAt, "en"),
+  );
+  await expectDistanceRow(checkInCard, enDistance, "Location Mismatch");
+  // 定位是隐私数据（ADR 0017）：页面不出现签到坐标与 Job 坐标。
+  await expect(requester.locator("body")).not.toContainText(
+    String(FIX.longitude),
+  );
+  await expect(requester.locator("body")).not.toContainText(
+    String(JOB_COORDS.lat),
+  );
+  // 整页只有这一处标记：签到距离不在同页出现两次。
+  await expect(
+    requester.getByText("Location Mismatch", { exact: true }),
+  ).toHaveCount(1);
+  // iPhone 15（393×852@3）视口截图，断言 PNG 尺寸（#3834 验收标准 2）。
+  await iphone15ShotOfCheckInCard(
+    browser,
+    requester,
+    REQUESTER_CHECK_IN_SHOT,
+    detailUrl,
+  );
+
+  // zh-CN：卡片叫「到场签到」，时间行「签到时间」，距离行「相距 {m} 米」
+  // 与「定位偏离」，页面不再有英文标记；断言完切回 en（本票专用账号，
+  // 语言不带走）。
+  try {
+    await switchLang(requester, "zh-CN", detailUrl);
+    const zhCard = checkInCardOf(requester, "到场签到");
+    await expect(zhCard).toHaveCount(1, { timeout: 60_000 });
+    const zhTimeRow = zhCard.locator("p", { hasText: "签到时间" });
+    await expect(zhTimeRow).toHaveCount(1);
+    await expect(zhTimeRow).toContainText(
+      formatDateTime(checkedInAssignment.checkedInAt, "zh-CN"),
+    );
+    await expectDistanceRow(
+      zhCard,
+      new RegExp(`^相距 ${expectedMeters} 米`),
+      "定位偏离",
+    );
+    await expect(requester.locator("body")).not.toContainText("Location Mismatch");
+  } finally {
+    await switchLang(requester, "en", detailUrl);
+    await statusBadge(requester, "Checked in");
+  }
+
   // ---- Worker（中文界面）：完工提交前同样先弹确认框 ----
   // switchLang 在当前文档上造表单 POST /lang 再整页跳回详情（不算直接输
   // 网址）；它在 302 中途就返回，等中文完工表单出现再继续。
@@ -494,7 +628,6 @@ test("定位核对场景：Worker 签到 / 完工偏离超 500 米先确认后�
   }
 
   // ---- Requester：导航 → 我的 Job → 详情（验收），en 与 zh-CN ----
-  const detailUrl = `/requester/jobs/${job.id}`;
   await openRequesterJob(requester, job);
   await statusBadge(requester, "Evidence submitted");
 
@@ -503,9 +636,15 @@ test("定位核对场景：Worker 签到 / 完工偏离超 500 米先确认后�
   await expect(before).toHaveCount(1);
   await expect(after).toHaveCount(1);
   // Check-in 与完工用的是同一个偏离定位，两栏显示同一米数与标记。
-  const enDistance = new RegExp(`^${expectedMeters} m away`);
   await expectDistanceRow(before, enDistance, "Location Mismatch");
   await expectDistanceRow(after, enDistance, "Location Mismatch");
+  // #3834：交了完工证据后签到进度卡收回——签到距离与标记只在验收两栏
+  // 各出现一次（整页标记恰好 2 处），页面不再有签到卡的时间行。
+  await expect(checkInCardOf(requester, "Check-in")).toHaveCount(0);
+  await expect(requester.getByText("Checked in at")).toHaveCount(0);
+  await expect(
+    requester.getByText("Location Mismatch", { exact: true }),
+  ).toHaveCount(2);
 
   // 375 宽整页截图：距离行不把页面撑出横向滚动（#1901）。
   await screenshotAt375(requester, REQUESTER_SHOT, [before, after]);

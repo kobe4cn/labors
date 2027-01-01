@@ -212,7 +212,7 @@ Worker 提交完工时附带的现场拍摄照片和说明，带时间和定位�
 _Avoid_: 凭据、Proof、Attachment
 
 **Location Mismatch**:
-Check-in、取货或完工时，Worker 的定位离 Job 地址（送货类的取货照片对比取货地址、完工照片对比送达地址）超过 500 米。只提示、不拦截：Worker 提交前会看到提示，Requester 验收页和 Operator 证据页显示距离和标记。只在 Job 存了精确坐标时判定；没有坐标时只显示按 suburb 估算的距离。没有定位不算 Location Mismatch，单独标「未提供定位」。见 ADR 0017。
+Check-in、取货或完工时，Worker 的定位离 Job 地址（送货类的取货照片对比取货地址、完工照片对比送达地址）超过 500 米。只提示、不拦截：Worker 提交前会看到提示，Requester 详情页（签到后即显示 Check-in 的距离和标记，验收区显示全部）和 Operator 证据页显示距离和标记。只在 Job 存了精确坐标时判定；没有坐标时只显示按 suburb 估算的距离。没有定位不算 Location Mismatch，单独标「未提供定位」。见 ADR 0017。
 _Avoid_: 定位异常、Geofence、Out of range
 
 **Variation**:

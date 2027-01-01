@@ -308,6 +308,12 @@ const zhCN: Record<keyof typeof enRequester, string> = {
   "requester.jobDetail.acceptance.checkDistance.estimate":
     "约 {km} 公里（按城区估算）",
   "requester.jobDetail.acceptance.checkDistance.mismatch": "定位偏离",
+  // 签到进度卡（#3834，CHK-001/007）：工人已签到、还没交完工证据时显示
+  // 签到时间与定位核对行；距离与 Mismatch 文案复用上面的 checkDistance.*。
+  // 标题按译名表「Check-in → 到场签到」（terms.ts），与工人端签到区、
+  // 运营端同一写法。
+  "requester.jobDetail.checkIn.title": "到场签到",
+  "requester.jobDetail.checkIn.time": "签到时间",
   // 验收卡里的打回表单（#768，GLOSSARY「Rework」：返工，不用「返修」）：
   // 理由 + 多选照片，提交后 Assignment 进入返工（Worker 重做后再交完工
   // 凭证）。照片错误文案与 Worker 完工表单共用 worker.assignment.error.photo.*。
