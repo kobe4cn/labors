@@ -18,7 +18,12 @@ import { createRoutesStub } from "react-router";
 
 import { InMemoryAuditLog } from "../core/audit-log";
 import type { AuditEntry, AuditLogListResult } from "../core/audit-log";
+import type { LedgerEntry } from "../core/ledger";
 import type { Marketplace } from "../core/marketplace";
+import {
+  externalRefundsByIntent,
+  jobLedgerRows,
+} from "../operator/job-ledger";
 import {
   FakeNotifier,
   InMemoryRepository,
@@ -4830,6 +4835,19 @@ async function publishMyJob(marketplace: Marketplace): Promise<Job> {
   });
 }
 
+/** 本 Job 账本里 memo 是 "Refund Secured Amount" / "Refund Service Fee"
+ * 的分录，按写入先后（降价的差价分录与 Grab 前取消的整单退款同 memo，
+ * 调用方自己按金额或分录 id 区分）。降价退款卡与 Variation 退款卡两组
+ * loader 用例共用（#3702、#3883）。 */
+async function plainRefundEntries(jobId: string) {
+  return (await workerRouteState.repo!.listLedgerEntries()).filter(
+    (entry) =>
+      entry.jobId === jobId &&
+      (entry.memo === "Refund Secured Amount" ||
+        entry.memo === "Refund Service Fee"),
+  );
+}
+
 /** 带 urlencoded 表单的 action 参数（改价 / 取消的 POST）；.data 请求把
  * URL 换成 <pathname>.data（写法同 operator.categories.$categoryId.test.ts）。 */
 function formActionArgs(
@@ -7226,13 +7244,6 @@ describe("/requester/jobs/:jobId loader：改价 / 取消数据（#394）", () =
       totalCents: number;
     }[];
   };
-  const plainRefundEntries = async (jobId: string) =>
-    (await workerRouteState.repo!.listLedgerEntries()).filter(
-      (entry) =>
-        entry.jobId === jobId &&
-        (entry.memo === "Refund Secured Amount" ||
-          entry.memo === "Refund Service Fee"),
-    );
 
   it("open 单降价一次：恰好一组、金额等于两条分录；派发 succeeded 后两行全额已退（#3702）", async () => {
     const { requesterJobDetail, commitLogin, marketplace } = await loadRoutes();
@@ -9662,12 +9673,26 @@ describe("/requester/jobs/:jobId loader：Variation 展示数据（#602）", () 
 // 各行网关状态），同时把前任 Assignment 已退款的那笔 Variation 单独下发
 //（方案 A：进「已批准 Variation」一节、不进小计）。
 describe("/requester/jobs/:jobId loader：开始前放弃退回的 Variation（#3049）", () => {
-  /** 一行退款的三格（同 RefundCardData 的行，外加账面金额 cents）。 */
+  /** 一行退款的三格（同 RefundCardData 的行，外加账面金额 cents）。
+   * #3883 起每行另带 externalRefundedCents：同 PI 上 succeeded 网关外
+   *  退款对本行的抵扣额。 */
   type VariationRefundLine = {
     cents: number;
     refundedCents: number;
     processingCents: number;
     notAutoRefundedCents: number;
+    externalRefundedCents: number;
+  };
+  /** #3883：同页降价退款卡的一组（行形状同 Variation 行；支付手续费降价
+   * 不退，只有两行）。 */
+  type PriceReductionGroup = {
+    jobPrice: VariationRefundLine | null;
+    serviceFee: VariationRefundLine | null;
+  };
+  /** #3883：Variation 退款卡与降价退款卡同时有差额记录的用例读这两组。 */
+  type OffsetLoaderData = {
+    variationAbandonmentRefunds: VariationRefundGroup[];
+    priceReductionRefunds: PriceReductionGroup[];
   };
   /** variationAbandonmentRefunds 的一组（loader 数据过 JSON 序列化，
    * at 是 atMs 数字与格式化好的 atText，没有 Date）。 */
@@ -9693,12 +9718,16 @@ describe("/requester/jobs/:jobId loader：开始前放弃退回的 Variation（#
    * worker-1 抢单、签到、批准一笔 Variation 后在开始前放弃（#3048 写
    * 三条退款分录、Job 回 open）。在 atCheckInOpen 里走完（advance 必须
    * 在回调里），返回放弃时刻（分录 at 与 abandonedAt 的同一个 now）。
+   * beforeGrab 在抢单之前执行（#3883：Grab 前先降价，让降价分录排在
+   * 放弃的分录前面）。
    */
   async function approveVariationThenAbandon(
     marketplace: Marketplace,
     amount: number,
+    beforeGrab?: (job: Job) => Promise<void>,
   ): Promise<{ job: Job; abandonedAt: Date }> {
     const job = await publishMyJob(marketplace);
+    await beforeGrab?.(job);
     let abandonedAt = new Date(0);
     await atCheckInOpen(workerRouteState.clock!, job, async () => {
       const grabbed = await marketplace.grab("worker-1", job.id);
@@ -9740,18 +9769,21 @@ describe("/requester/jobs/:jobId loader：开始前放弃退回的 Variation（#
       refundedCents: 0,
       processingCents: 3000,
       notAutoRefundedCents: 0,
+      externalRefundedCents: 0,
     });
     expect(group.serviceFee).toEqual({
       cents: 150,
       refundedCents: 0,
       processingCents: 150,
       notAutoRefundedCents: 0,
+      externalRefundedCents: 0,
     });
     expect(group.paymentFee).toEqual({
       cents: 115,
       refundedCents: 0,
       processingCents: 115,
       notAutoRefundedCents: 0,
+      externalRefundedCents: 0,
     });
     expect(group.totalCents).toBe(3265);
     // 组头的时间是放弃时刻（分录 at 与 abandonedAt 同一个 now），时间在
@@ -9801,12 +9833,14 @@ describe("/requester/jobs/:jobId loader：开始前放弃退回的 Variation（#
       refundedCents: 0,
       processingCents: 2500,
       notAutoRefundedCents: 0,
+      externalRefundedCents: 0,
     });
     expect(group.serviceFee).toEqual({
       cents: 125,
       refundedCents: 0,
       processingCents: 125,
       notAutoRefundedCents: 0,
+      externalRefundedCents: 0,
     });
     expect(group.paymentFee).toBeNull();
     expect(group.totalCents).toBe(2625);
@@ -9845,18 +9879,21 @@ describe("/requester/jobs/:jobId loader：开始前放弃退回的 Variation（#
       refundedCents: 0,
       processingCents: 3000,
       notAutoRefundedCents: 0,
+      externalRefundedCents: 0,
     });
     expect(group.serviceFee).toEqual({
       cents: 150,
       refundedCents: 0,
       processingCents: 150,
       notAutoRefundedCents: 0,
+      externalRefundedCents: 0,
     });
     expect(group.paymentFee).toEqual({
       cents: 115,
       refundedCents: 0,
       processingCents: 115,
       notAutoRefundedCents: 0,
+      externalRefundedCents: 0,
     });
   });
 
@@ -9917,18 +9954,21 @@ describe("/requester/jobs/:jobId loader：开始前放弃退回的 Variation（#
       refundedCents: 3000,
       processingCents: 0,
       notAutoRefundedCents: 0,
+      externalRefundedCents: 0,
     });
     expect(group.serviceFee).toEqual({
       cents: 150,
       refundedCents: 150,
       processingCents: 0,
       notAutoRefundedCents: 0,
+      externalRefundedCents: 0,
     });
     expect(group.paymentFee).toEqual({
       cents: 115,
       refundedCents: 115,
       processingCents: 0,
       notAutoRefundedCents: 0,
+      externalRefundedCents: 0,
     });
     expect(group.totalCents).toBe(3265);
   });
@@ -9956,6 +9996,7 @@ describe("/requester/jobs/:jobId loader：开始前放弃退回的 Variation（#
       refundedCents: 0,
       processingCents: 3000,
       notAutoRefundedCents: 0,
+      externalRefundedCents: 0,
     });
     expect(group.serviceFee?.cents).toBe(150);
     expect(group.paymentFee?.cents).toBe(115);
@@ -10047,6 +10088,293 @@ describe("/requester/jobs/:jobId loader：开始前放弃退回的 Variation（#
     // 三行的网关状态按这一条查询的记录对账；条数不随行数或账本增长。
     expect(repoCounted.calls.listGatewayRefundOutcomes).toBe(1);
     expect(repoCounted.calls.listGatewayRefundParts).toBe(1);
+  });
+
+  // 网关外退款对 Variation 退款行的读时抵扣（#3883，#3882 审核发现）：
+  // 开始前放弃退回的 Variation 卡原先不参与抵扣，与运营账本页
+  //（app/operator/job-ledger.ts）可能对不上。放弃后 Job 回 open、还能降
+  // 价：两处退款都有差额记录时，同一 PI 上的 succeeded 网关外退款按账
+  // 本分录先后抵扣（两侧同一口径）；pending 的不抵。
+  /** 本 Job 的退款分录：开始前放弃的三条（3000 / 150 / 115）与降价的
+   * 两条（1000 / 50），各按写入先后。 */
+  async function refundEntriesOf(jobId: string) {
+    const variation = (await workerRouteState.repo!.listLedgerEntries()).filter(
+      (entry) =>
+        entry.jobId === jobId && entry.memo.startsWith("Refund Variation"),
+    );
+    return { variation, reduction: await plainRefundEntries(jobId) };
+  }
+
+  /** 给这些退款分录各写一条差额记录（分文未退、全成差额），都挂在首次
+   * 付款的 pi_1 上（refund-dispatch 的口径：有 Top-up 的 Job，差额都挂
+   * 首次付款的 PI）。 */
+  async function recordShortfallsFor(
+    jobId: string,
+    entries: readonly LedgerEntry[],
+  ) {
+    for (const entry of entries) {
+      await workerRouteState.repo!.recordGatewayRefundShortfall({
+        ledgerEntryId: entry.id,
+        jobId,
+        paymentIntentId: "pi_1",
+        entryAmount: entry.amount,
+        refundedAmount: 0,
+        shortfall: entry.amount,
+      });
+    }
+  }
+
+  /** 运营在 Stripe 后台对首次付款的 PI（pi_1）直接退了一笔。 */
+  async function recordExternalRefund(opts: {
+    refundId: string;
+    amount: number;
+    status: "succeeded" | "pending";
+  }) {
+    await workerRouteState.repo!.recordGatewayRefundEvent({
+      paymentIntentId: "pi_1",
+      origin: "external",
+      at: new Date("2026-12-18T00:00:00Z"),
+      ...opts,
+    });
+  }
+
+  /** 开始前放弃在前、降价在后：放弃后把钟拨到放弃时刻之后、开工之前
+   * 再降价。atCheckInOpen 结束时把钟拨回了放弃之前，不拨的话降价分录
+   * 的时刻比放弃早，分录先后就反了。 */
+  async function abandonThenReducePrice(marketplace: Marketplace) {
+    const { job, abandonedAt } = await approveVariationThenAbandon(
+      marketplace,
+      3000,
+    );
+    workerRouteState.clock!.set(new Date(abandonedAt.getTime() + 60_000));
+    await marketplace.changeJobPrice("requester-1", job.id, 11000);
+    return job;
+  }
+
+  /** 各卡各行 externalRefundedCents 之和：同一笔网关外退款只能抵一处，
+   *  合计不超过登记的外部金额。 */
+  const externalTotal = (data: OffsetLoaderData) =>
+    [
+      ...data.variationAbandonmentRefunds.flatMap((group) => [
+        group.amount,
+        group.serviceFee,
+        group.paymentFee,
+      ]),
+      ...data.priceReductionRefunds.flatMap((group) => [
+        group.jobPrice,
+        group.serviceFee,
+      ]),
+    ].reduce((sum, line) => sum + (line?.externalRefundedCents ?? 0), 0);
+
+  /** 运营账本页的口径：app/operator/job-ledger.ts 的两个纯函数，入参照
+   *  operator.jobs.$jobId.ledger 的 loader（本单没有付工人的分录，
+   *  payoutLines 传空）。返回网关外退款抵到的 [分录 id, 抵扣额]。 */
+  async function operatorOffsetRows(jobId: string) {
+    const repo = workerRouteState.repo!;
+    const [{ refunds, shortfalls }, parts, offlineTransfers] =
+      await Promise.all([
+        repo.listGatewayRefundOutcomes([jobId]),
+        repo.listGatewayRefundParts([jobId]),
+        repo.listGuaranteeOfflineTransfers([jobId]),
+      ]);
+    const outcomes = { refunds, shortfalls, parts, offlineTransfers };
+    const events = await repo.listExternalGatewayRefundEvents([
+      ...new Set(shortfalls.map((record) => record.paymentIntentId)),
+    ]);
+    const { rows } = jobLedgerRows(
+      jobId,
+      (await repo.listLedgerEntries()).filter(
+        (entry) => entry.jobId === jobId,
+      ),
+      outcomes,
+      [],
+      new Set(events.map((event) => event.refundId)),
+      new Set(),
+      externalRefundsByIntent(events, outcomes),
+    );
+    return rows.flatMap((row) => {
+      const offset = row.refund?.refundedOutsideGatewayCents ?? 0;
+      return offset > 0 ? [[row.id, offset] as const] : [];
+    });
+  }
+
+  it("放弃在前、降价在后，两处退款都记了差额：succeeded 网关外退款 10.50 只够补一处，先抵分录在前的 Variation 行，降价卡仍有不会自动退回；与运营账本页落在同一条分录（#3883）", async () => {
+    const { requesterJobDetail, commitLogin, marketplace } = await loadRoutes();
+    const job = await abandonThenReducePrice(marketplace);
+    const { variation, reduction } = await refundEntriesOf(job.id);
+    // 账本先后：放弃的三条（30 / 1.50 / 1.15）在前，降价的两条（10 /
+    // 0.50）在后。
+    expect(variation.map((entry) => entry.amount)).toEqual([3000, 150, 115]);
+    expect(reduction.map((entry) => entry.amount)).toEqual([1000, 50]);
+    expect(variation.at(-1)!.at.getTime()).toBeLessThan(
+      reduction[0]!.at.getTime(),
+    );
+    await recordShortfallsFor(job.id, [...variation, ...reduction]);
+    await recordExternalRefund({
+      refundId: "re_external_variation_first",
+      amount: 1050,
+      status: "succeeded",
+    });
+    const cookie = await commitLogin(new Request("http://x/"), "requester-1");
+
+    const data = (await requesterJobDetail.loader(
+      getDetailLoaderArgs(job.id, { Cookie: cookie }),
+    )) as OffsetLoaderData;
+
+    // 10.50 全部抵给分录在前的 Variation 追加金额行（缺口 30）。Variation
+    // 行不参与抵扣、或仍按「降价在前」的固定行序的话，这 10.50 会被降价
+    // 两行吃掉，这一段与下一段互换、断言变红。
+    expect(data.variationAbandonmentRefunds).toHaveLength(1);
+    expect(data.variationAbandonmentRefunds[0]!.amount).toEqual({
+      cents: 3000,
+      refundedCents: 1050,
+      processingCents: 0,
+      notAutoRefundedCents: 1950,
+      externalRefundedCents: 1050,
+    });
+    expect(data.variationAbandonmentRefunds[0]!.serviceFee).toEqual({
+      cents: 150,
+      refundedCents: 0,
+      processingCents: 0,
+      notAutoRefundedCents: 150,
+      externalRefundedCents: 0,
+    });
+    expect(data.variationAbandonmentRefunds[0]!.paymentFee).toEqual({
+      cents: 115,
+      refundedCents: 0,
+      processingCents: 0,
+      notAutoRefundedCents: 115,
+      externalRefundedCents: 0,
+    });
+    // 降价卡一行未抵：两行仍是「不会自动退回」。
+    expect(data.priceReductionRefunds).toHaveLength(1);
+    expect(data.priceReductionRefunds[0]!.jobPrice).toEqual({
+      cents: 1000,
+      refundedCents: 0,
+      processingCents: 0,
+      notAutoRefundedCents: 1000,
+      externalRefundedCents: 0,
+    });
+    expect(data.priceReductionRefunds[0]!.serviceFee).toEqual({
+      cents: 50,
+      refundedCents: 0,
+      processingCents: 0,
+      notAutoRefundedCents: 50,
+      externalRefundedCents: 0,
+    });
+    // 各卡抵扣合计等于网关外退款金额（同一笔只抵一处）。
+    expect(externalTotal(data)).toBe(1050);
+    // 运营账本页同一口径：这笔也落在 Variation 追加金额那条分录上。
+    expect(await operatorOffsetRows(job.id)).toEqual([
+      [variation[0]!.id, 1050],
+    ]);
+  });
+
+  it("Grab 前先降价、之后才放弃：同一笔网关外退款先抵分录在前的降价卡，Variation 卡不抵——顺序跟分录先后走，不是按卡种写死（#3883）", async () => {
+    const { requesterJobDetail, commitLogin, marketplace } = await loadRoutes();
+    const { job } = await approveVariationThenAbandon(
+      marketplace,
+      3000,
+      async (job) => {
+        await marketplace.changeJobPrice("requester-1", job.id, 11000);
+      },
+    );
+    const { variation, reduction } = await refundEntriesOf(job.id);
+    // 降价发生在抢单前，放弃发生在签到开放之后：降价的分录在前。
+    expect(reduction.at(-1)!.at.getTime()).toBeLessThan(
+      variation[0]!.at.getTime(),
+    );
+    await recordShortfallsFor(job.id, [...variation, ...reduction]);
+    await recordExternalRefund({
+      refundId: "re_external_price_reduction_first",
+      amount: 1050,
+      status: "succeeded",
+    });
+    const cookie = await commitLogin(new Request("http://x/"), "requester-1");
+
+    const data = (await requesterJobDetail.loader(
+      getDetailLoaderArgs(job.id, { Cookie: cookie }),
+    )) as OffsetLoaderData;
+
+    // 降价卡全额抵掉。
+    expect(data.priceReductionRefunds[0]).toMatchObject({
+      jobPrice: { refundedCents: 1000, externalRefundedCents: 1000 },
+      serviceFee: { refundedCents: 50, externalRefundedCents: 50 },
+    });
+    // Variation 卡一行未抵：三行仍是「不会自动退回」。
+    expect(data.variationAbandonmentRefunds[0]).toMatchObject({
+      amount: { refundedCents: 0, notAutoRefundedCents: 3000, externalRefundedCents: 0 },
+      serviceFee: { refundedCents: 0, notAutoRefundedCents: 150, externalRefundedCents: 0 },
+      paymentFee: { refundedCents: 0, notAutoRefundedCents: 115, externalRefundedCents: 0 },
+    });
+    expect(externalTotal(data)).toBe(1050);
+    // 运营账本页同样抵给降价的两条分录。
+    expect(await operatorOffsetRows(job.id)).toEqual([
+      [reduction[0]!.id, 1000],
+      [reduction[1]!.id, 50],
+    ]);
+  });
+
+  it("同 PI 上只有 pending 的网关外退款：Variation 卡与降价卡都原样显示不会自动退回，externalRefundedCents 全为 0（#3883）", async () => {
+    const { requesterJobDetail, commitLogin, marketplace } = await loadRoutes();
+    const job = await abandonThenReducePrice(marketplace);
+    const { variation, reduction } = await refundEntriesOf(job.id);
+    await recordShortfallsFor(job.id, [...variation, ...reduction]);
+    await recordExternalRefund({
+      refundId: "re_external_variation_pending",
+      amount: 1050,
+      status: "pending",
+    });
+    const cookie = await commitLogin(new Request("http://x/"), "requester-1");
+
+    const data = (await requesterJobDetail.loader(
+      getDetailLoaderArgs(job.id, { Cookie: cookie }),
+    )) as OffsetLoaderData;
+
+    // pending 不抵：两卡的差额原样保留，没有网关外已退。
+    expect(data.variationAbandonmentRefunds[0]).toMatchObject({
+      amount: { refundedCents: 0, processingCents: 0, notAutoRefundedCents: 3000, externalRefundedCents: 0 },
+      serviceFee: { refundedCents: 0, processingCents: 0, notAutoRefundedCents: 150, externalRefundedCents: 0 },
+      paymentFee: { refundedCents: 0, processingCents: 0, notAutoRefundedCents: 115, externalRefundedCents: 0 },
+    });
+    expect(data.priceReductionRefunds[0]).toMatchObject({
+      jobPrice: { refundedCents: 0, processingCents: 0, notAutoRefundedCents: 1000, externalRefundedCents: 0 },
+      serviceFee: { refundedCents: 0, processingCents: 0, notAutoRefundedCents: 50, externalRefundedCents: 0 },
+    });
+    expect(externalTotal(data)).toBe(0);
+  });
+
+  it("只有 Variation 退款卡有差额记录时也查网关外退款：listExternalGatewayRefundEvents 仍恰好调用 1 次（#3883）", async () => {
+    const { requesterJobDetail, commitLogin, marketplace } = await loadRoutes();
+    const { job } = await approveVariationThenAbandon(marketplace, 3000);
+    const { variation, reduction } = await refundEntriesOf(job.id);
+    expect(reduction).toEqual([]);
+    await recordShortfallsFor(job.id, variation);
+    await recordExternalRefund({
+      refundId: "re_external_variation_only",
+      amount: 3265,
+      status: "succeeded",
+    });
+    const cookie = await commitLogin(new Request("http://x/"), "requester-1");
+    // 造数（含网关外事件）之后才换计数代理，计数只算 loader 的查询。
+    const repoCounted = countingProxy(workerRouteState.repo!);
+    workerRouteState.repo = repoCounted.proxy;
+
+    const data = (await requesterJobDetail.loader(
+      getDetailLoaderArgs(job.id, { Cookie: cookie }),
+    )) as OffsetLoaderData;
+
+    // 查询条件里没有「有 Variation 退款分组」的话这里是 0。
+    expect(repoCounted.calls.listExternalGatewayRefundEvents).toBe(1);
+    // 32.65 恰好是三行之和：三行全额抵成已在 Stripe 直接退回，没有
+    // 「不会自动退回」。
+    expect(data.variationAbandonmentRefunds[0]).toMatchObject({
+      amount: { refundedCents: 3000, notAutoRefundedCents: 0, externalRefundedCents: 3000 },
+      serviceFee: { refundedCents: 150, notAutoRefundedCents: 0, externalRefundedCents: 150 },
+      paymentFee: { refundedCents: 115, notAutoRefundedCents: 0, externalRefundedCents: 115 },
+    });
+    expect(data.priceReductionRefunds).toEqual([]);
+    expect(externalTotal(data)).toBe(3265);
   });
 });
 
