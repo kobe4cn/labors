@@ -5088,9 +5088,10 @@ export default function RequesterJobDetailPage() {
             submit(formData, { method: "post", action: "." });
           }}
         >
-          {/* No-show（#2602，ADR 0022）：全额退款——Job 价格与
-              Service Fee 各一行，金额按账本净额（批准过 Variation 的
-              单净额大于 job.price），分开展示（ADR 0004）。 */}
+          {/* No-show（#2602，ADR 0022）：全额退款——Job 价格、
+              Service Fee、支付手续费各一行，金额按账本净额（批准过
+              Variation 的单净额大于 job.price），分开展示（ADR 0004）。
+              退款标签与 Grab 前取消确认框共用同一组（#3808）。 */}
           {cancelNoShow ? (
             <>
               <p>
@@ -5102,19 +5103,13 @@ export default function RequesterJobDetailPage() {
               <div className="mt-2 flex flex-col gap-1">
                 <div className="flex items-baseline justify-between gap-4">
                   <span>
-                    {t(
-                      lang,
-                      "requester.jobDetail.cancelJob.noShowJobPriceRefunded",
-                    )}
+                    {t(lang, "requester.jobDetail.cancelJob.jobPriceRefunded")}
                   </span>
                   <Money cents={cancelRefundCents ?? 0} lang={lang} />
                 </div>
                 <div className="flex items-baseline justify-between gap-4">
                   <span>
-                    {t(
-                      lang,
-                      "requester.jobDetail.cancelJob.noShowServiceFeeRefunded",
-                    )}
+                    {t(lang, "requester.jobDetail.cancelJob.serviceFeeRefunded")}
                   </span>
                   <Money cents={cancelFeeNetCents ?? 0} lang={lang} />
                 </div>
@@ -5217,16 +5212,23 @@ export default function RequesterJobDetailPage() {
             <>
               <p>{t(lang, "requester.jobDetail.cancelJob.refundBody")}</p>
               <div className="mt-2 flex flex-col gap-1">
+                {/* 退款标签与 No-show 全退确认框共用同一组，都标明「退回」
+                    （#3808，REF-005 / REF-015）；价格明细卡照旧用
+                    priceLabels，不带后缀。 */}
                 <div className="flex items-baseline justify-between gap-4">
-                  <span>{priceLabels.jobPrice}</span>
+                  <span>
+                    {t(lang, "requester.jobDetail.cancelJob.jobPriceRefunded")}
+                  </span>
                   <Money cents={jobPriceCents} lang={lang} />
                 </div>
                 <div className="flex items-baseline justify-between gap-4">
-                  <span>{priceLabels.serviceFee}</span>
+                  <span>
+                    {t(lang, "requester.jobDetail.cancelJob.serviceFeeRefunded")}
+                  </span>
                   <Money cents={serviceFeeCents} lang={lang} />
                 </div>
-                {/* 支付手续费标明「退回」（#3020 验收：Payment Fee 标为
-                    退回），与 No-show 全退确认框共用标签。 */}
+                {/* 支付手续费全退（ADR 0033 §6，#3020）：净额为 0（旧快照
+                    平台承担）时不渲染该行。 */}
                 {paymentFeeCents > 0 && (
                   <div className="flex items-baseline justify-between gap-4">
                     <span>

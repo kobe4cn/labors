@@ -762,6 +762,32 @@ function priceRows(card: string): string[][] {
   ].map((match) => [match[1]!, match[2]!]);
 }
 
+/** 标题为 title 的确认框（原生 <dialog>）的完整 HTML。关闭状态的确认框
+ *  也在静态标记里（打开靠 effect 里的 showModal），所以 SSR 输出就能断言
+ *  弹窗里的内容。找不到时直接失败，不让后面的断言空过（#1101）。 */
+function dialogHtml(html: string, title: string): string {
+  const dialog = [
+    ...html.matchAll(/<dialog\b[^>]*>[\s\S]*?<\/dialog>/g),
+  ]
+    .map((match) => match[0])
+    .find((candidate) => textsOf(candidate, "h2").includes(title));
+  if (dialog === undefined) {
+    throw new Error(`页面上没有标题为「${title}」的确认框`);
+  }
+  return dialog;
+}
+
+/** 确认框里的金额行：每行 div 的第一个子元素 <span>（标签）与紧随其后的
+ *  金额，按出现顺序成对返回。只认「行以 <span> 开头」，按元素取标签，
+ *  不在整段 HTML 里搜字（#1101）。 */
+function dialogRows(dialog: string): string[][] {
+  return [
+    ...dialog.matchAll(
+      /<div(?: class="[^"]*")?><span>([^<]*)<\/span><span class="tabular-nums">([^<]*)<\/span><\/div>/g,
+    ),
+  ].map((match) => [match[1]!, match[2]!]);
+}
+
 describe("/requester/jobs/:jobId 渲染（en）", () => {
   it("标题、描述、状态徽章文字、时间窗口都显示", () => {
     const html = renderDetail(DETAIL);
@@ -3147,27 +3173,43 @@ describe("/requester/jobs/:jobId 渲染：改价 / 取消（#394，en）", () =>
     });
 
     // 正文照旧（Grab 前全退）。确认块三行分项 + 退款合计 = 三项之和
-    // NZ$132.70（120 + 9 + 3.70）。金额标签与价格明细共用（Job price /
-    // Service Fee / Payment Fee），按全页计数断言：Payment Fee 与
-    // NZ$3.70 各两次（明细行 + 确认块）、NZ$132.70 两次（明细的
-    // Total due + 确认块的 Refund total）、Refund total 只在确认块。
+    // NZ$132.70（120 + 9 + 3.70）。按全页计数断言：NZ$3.70 两次（明细行 +
+    // 确认块）、NZ$132.70 两次（明细的 Total due + 确认块的 Refund
+    // total）、Refund total 只在确认块。确认块的标签带「(refunded)」后缀
+    //（#3808），与价格明细不再是同一组文字。
     expect(html).toContain(
       "Cancelling will refund what you paid for this job:",
     );
     expect(html.match(/>Refund total</g)).toHaveLength(1);
     expect(html.match(/NZ\$132\.70/g)).toHaveLength(2);
     expect(html.match(/NZ\$3\.70/g)).toHaveLength(2);
-    // 确认块里支付手续费行标明「退回」（#3020 验收：Payment Fee 标为
-    // 退回），与 No-show 全退弹窗共用标签；价格明细行照旧是「Payment Fee」。
-    expect(priceRows(html)).toContainEqual(["Payment Fee (refunded)", "NZ$3.70"]);
-    expect(priceRows(html)).toContainEqual(["Payment Fee", "NZ$3.70"]);
-    expect(priceRows(html)).toContainEqual(["Refund total", "NZ$132.70"]);
+    // 确认块三行都标明「退回」（#3808：Job price / Service Fee 与 #3020
+    // 的 Payment Fee 一样带后缀），与 No-show 全退确认框共用标签；价格
+    // 明细行照旧是「Job price」「Service Fee」「Payment Fee」，不带后缀。
+    expect(dialogRows(dialogHtml(html, "Cancel this job"))).toEqual([
+      ["Job price (refunded)", "NZ$120.00"],
+      ["Service Fee (refunded)", "NZ$9.00"],
+      ["Payment Fee (refunded)", "NZ$3.70"],
+      ["Refund total", "NZ$132.70"],
+    ]);
+    expect(priceRows(priceCard(html, "Job price"))).toEqual([
+      ["Job price", "NZ$120.00"],
+      ["Service Fee", "NZ$9.00"],
+      ["Payment Fee", "NZ$3.70"],
+      ["Total due", "NZ$132.70"],
+    ]);
   });
 
   it("open（#3020）：支付手续费为 0（旧快照）时确认块不出「Payment Fee (refunded)」行", () => {
     const html = renderDetail(DETAIL);
 
-    expect(priceRows(html)).toContainEqual(["Refund total", "NZ$129.00"]);
+    // 先按元素断言确认块是两行分项 + 退款合计（#3808：前两行也带后缀），
+    // 再否定支付手续费行。
+    expect(dialogRows(dialogHtml(html, "Cancel this job"))).toEqual([
+      ["Job price (refunded)", "NZ$120.00"],
+      ["Service Fee (refunded)", "NZ$9.00"],
+      ["Refund total", "NZ$129.00"],
+    ]);
     expect(html).not.toContain("Payment Fee (refunded)");
   });
 
@@ -3234,6 +3276,84 @@ describe("/requester/jobs/:jobId 渲染：改价 / 取消（#394，en）", () =>
     expect(html).toContain("Refund total");
     expect(html).toContain("NZ$130.00");
   });
+
+  // #3808（REF-005 / REF-015）：Grab 前取消与 No-show 后取消都是全额退，
+  // 两个确认框的三行退款标签是同一组——都带「(refunded)」/「（退回）」
+  // 后缀（只改文案，金额不动）；价格明细卡的标签照旧不带后缀。
+  it.each([
+    {
+      lang: "en" as const,
+      title: "Cancel this job",
+      refunded: [
+        "Job price (refunded)",
+        "Service Fee (refunded)",
+        "Payment Fee (refunded)",
+      ],
+      total: "Refund total",
+      jobPrice: "Job price",
+      breakdown: ["Job price", "Service Fee", "Payment Fee"],
+    },
+    {
+      lang: "zh-CN" as const,
+      title: "取消这一单",
+      refunded: ["工单价格（退回）", "平台服务费（退回）", "支付手续费（退回）"],
+      total: "退款合计",
+      jobPrice: "工单价格",
+      breakdown: ["工单价格", "平台服务费", "支付手续费"],
+    },
+  ])(
+    "$lang：Grab 前取消与 No-show 后取消的确认框三行标签完全一致、都带退款后缀，价格明细卡的标签不变（#3808）",
+    ({ lang, title, refunded, total, jobPrice, breakdown }) => {
+      // Grab 前取消：发布时付了支付手续费，三项全额退（#3020）。
+      const preGrabHtml = renderDetail(
+        { ...DETAIL, paymentFeeCents: 370 },
+        lang,
+      );
+      const preGrabRows = dialogRows(dialogHtml(preGrabHtml, title));
+      // 先断言确认框恰好是三项分项 + 退款合计四行（标签列），再比金额。
+      expect(preGrabRows.map(([label]) => label)).toEqual([
+        ...refunded,
+        total,
+      ]);
+      expect(preGrabRows.map(([, amount]) => amount)).toEqual([
+        "NZ$120.00",
+        "NZ$9.00",
+        "NZ$3.70",
+        "NZ$132.70",
+      ]);
+
+      // No-show 后取消：金额按账本净额下发（#2602），这里给成与价格明细
+      // 相同的三项，两个确认框就该逐行完全一样。
+      const noShowHtml = renderDetail(
+        {
+          ...DETAIL,
+          status: "withdrawn",
+          canEdit: false,
+          canCancel: true,
+          cancelNoShow: true,
+          cancelCheckedIn: false,
+          cancelCallOutFeeCents: 0,
+          cancelRefundCents: 12000,
+          cancelFeeNetCents: 900,
+          cancelPaymentFeeNetCents: 370,
+        },
+        lang,
+      );
+      const noShowRows = dialogRows(dialogHtml(noShowHtml, title));
+      // 三行退款标签（连同合计行）与 Grab 前取消确认框完全一致。
+      expect(noShowRows.map(([label]) => label)).toEqual(
+        preGrabRows.map(([label]) => label),
+      );
+      expect(noShowRows).toEqual(preGrabRows);
+
+      // 价格明细卡：先确认这张卡唯一（priceCard 里断言），再按元素断言
+      // 三行标签不带退款后缀。
+      const cardLabels = priceRows(priceCard(preGrabHtml, jobPrice)).map(
+        ([label]) => label,
+      );
+      expect(cardLabels.slice(0, breakdown.length)).toEqual(breakdown);
+    },
+  );
 
   it("已取消：不渲染改价表单与取消入口，徽章换成 Cancelled", () => {
     const html = renderDetail(CANCELLED);
@@ -4434,11 +4554,15 @@ describe("/requester/jobs/:jobId 渲染：改价 / 取消（#394，zh-CN）", ()
     expect(textsOf(html, "h2")).toContain("已退款");
   });
 
-  it("open（#3020）：中文确认块的支付手续费行写「支付手续费（退回）」，下面是退款合计", () => {
+  it("open（#3020）：中文确认块三行退款金额都写「（退回）」（#3808），下面是退款合计", () => {
     const html = renderDetail({ ...DETAIL, paymentFeeCents: 370 }, "zh-CN");
 
-    expect(priceRows(html)).toContainEqual(["支付手续费（退回）", "NZ$3.70"]);
-    expect(priceRows(html)).toContainEqual(["退款合计", "NZ$132.70"]);
+    expect(dialogRows(dialogHtml(html, "取消这一单"))).toEqual([
+      ["工单价格（退回）", "NZ$120.00"],
+      ["平台服务费（退回）", "NZ$9.00"],
+      ["支付手续费（退回）", "NZ$3.70"],
+      ["退款合计", "NZ$132.70"],
+    ]);
   });
 
   it("Grab 前取消、改过价（#3020）：「发布时金额」卡不显示合计行，退款合计只在已退款卡", () => {
