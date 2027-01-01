@@ -10572,6 +10572,244 @@ describe("refundDispatchRule 的 jobRefunded 通知（#2886）", () => {
       { userId: "r1", event: { kind: "jobRefunded", jobId: job.id } },
     ]);
   });
+
+  // #3963（#3960 拆 2/2）：派发轮末漏发的竞态。开轮时网关外退款还是
+  // pending；它的 succeeded 在开轮之后、写差额之前提交——webhook 入口读
+  // outcomes 时差额还没写、shortfalls 为空，直接返回；轮末若还按开轮
+  // 数据判定「没吸收完」也不发，两边都不发。轮末吸收判断前把涉及的
+  // PaymentIntent 的网关外退款事件重读一次，之后恰好发一条
+  it("网关外退款的 succeeded 在开轮之后、写差额之前提交：webhook 入口不发，派发轮末重读后发恰好一条，重放与再跑一轮都不重发（#3963）", async () => {
+    const { clock, repo, payments, marketplace, notifier } = await setup();
+    vi.spyOn(console, "error").mockImplementation(() => {});
+    const { job, intentId } = await setupPaidWithPaymentFee(
+      marketplace,
+      payments,
+      repo,
+    );
+    await repo.recordGatewayRefundEvent({
+      refundId: "re_manual_3963",
+      paymentIntentId: intentId,
+      amount: 5_000,
+      origin: "external",
+      status: "pending",
+      at: NOW,
+    });
+    await marketplace.cancelJob("r1", job.id);
+
+    // 第一条差额落库之前（调原实现之前）Stripe 推来它的 succeeded：走核心
+    // 的 recordGatewayRefundEvent 并带 notify，和 webhook 路由同一个入口
+    const confirmed = {
+      refundId: "re_manual_3963",
+      paymentIntentId: intentId,
+      amount: 5_000,
+      status: "succeeded" as const,
+      at: clock.now(),
+    };
+    const recordShortfall = repo.recordGatewayRefundShortfall.bind(repo);
+    // webhook 入口在那一刻发出了几条：undefined 表示 E 的 succeeded 还没提交
+    let sendsWhenConfirmed: number | undefined;
+    const recordShortfallSpy = vi
+      .spyOn(repo, "recordGatewayRefundShortfall")
+      .mockImplementation(async (input) => {
+        // 这一轮会写 3 条差额，只在第一条之前写入；结果记下来到 spy 外面
+        // 断言——spy 里抛出的断言错误会被 recordShortfall 的兜底吞掉
+        if (sendsWhenConfirmed === undefined) {
+          await recordGatewayRefundEvent(
+            { repo, notify: { repo, notifier } },
+            confirmed,
+          );
+          sendsWhenConfirmed = notifier.items.length;
+        }
+        return recordShortfall(input);
+      });
+    // 轮末重读：一轮只查一次，只查涉及的 PaymentIntent
+    const reread = vi.spyOn(repo, "listExternalGatewayRefundEvents");
+
+    clock.advance(3_600_000);
+    await marketplace.advanceToNow();
+
+    // E 的 succeeded 确实赶在第一条差额落库之前提交，这一轮照常写了 3 条
+    // 差额；那时 webhook 入口读不到差额，没发
+    expect(sendsWhenConfirmed).toBe(0);
+    expect(recordShortfallSpy).toHaveBeenCalledTimes(3);
+    // 派发与差额和 #3848 的用例完全一样（封顶口径仍按开轮数据：pending
+    // 也计入）：退 79.70，差额 40.30 / 6.00 / 3.70
+    expect(payments.refunds.map((refund) => refund.amount)).toEqual([7_970]);
+    expect(
+      (await repo.listGatewayRefundOutcomes([job.id])).shortfalls.map(
+        (record) => record.shortfall,
+      ),
+    ).toEqual([4_030, 600, 370]);
+    // 轮末重读后：恰好一条
+    expect(notificationsOf(notifier)).toEqual([
+      { userId: "r1", event: { kind: "jobRefunded", jobId: job.id } },
+    ]);
+    expect(reread.mock.calls.map(([intentIds]) => intentIds)).toEqual([
+      [intentId],
+    ]);
+
+    // 同一事件重放：不重发
+    await recordGatewayRefundEvent(
+      { repo, notify: { repo, notifier } },
+      confirmed,
+    );
+    expect(notifier.items).toHaveLength(1);
+
+    // 再跑一轮派发：没有新退款、没有新差额，不重读也不重发
+    clock.advance(3_600_000);
+    await marketplace.advanceToNow();
+    expect(payments.refunds).toHaveLength(1);
+    expect(reread).toHaveBeenCalledTimes(1);
+    expect(notifier.items).toHaveLength(1);
+  });
+
+  it("轮末重读网关外退款事件失败：只打一行带 PaymentIntent 的日志，退回开轮数据判定（pending 不算额度）、不发；之后 webhook 推来 succeeded 照常补发一条（#3963）", async () => {
+    const { clock, repo, payments, marketplace, notifier } = await setup();
+    const error = vi.spyOn(console, "error").mockImplementation(() => {});
+    const { job, intentId } = await setupPaidWithPaymentFee(
+      marketplace,
+      payments,
+      repo,
+    );
+    await repo.recordGatewayRefundEvent({
+      refundId: "re_manual_3963",
+      paymentIntentId: intentId,
+      amount: 5_000,
+      origin: "external",
+      status: "pending",
+      at: NOW,
+    });
+    await marketplace.cancelJob("r1", job.id);
+    vi.spyOn(repo, "listExternalGatewayRefundEvents").mockRejectedValueOnce(
+      new Error("db down"),
+    );
+
+    clock.advance(3_600_000);
+    await marketplace.advanceToNow();
+
+    expect(payments.refunds.map((refund) => refund.amount)).toEqual([7_970]);
+    // 开轮数据里 E 还是 pending：差额没被吸收，不发（和 #3848 一样）
+    expect(notifier.items).toEqual([]);
+    const rereadFailedLine = `refund shortfall absorption reread failed (paymentIntent ${intentId}): Error`;
+    expect(
+      error.mock.calls.filter(([line]) => line === rereadFailedLine),
+    ).toEqual([[rereadFailedLine]]);
+
+    // 重读只失败这一次：之后 webhook 推来 succeeded，入口自己读到它，补发
+    // 一条（重读失败的轮次不留下失败占位，不会被下一轮重复发）
+    await recordGatewayRefundEvent(
+      { repo, notify: { repo, notifier } },
+      {
+        refundId: "re_manual_3963",
+        paymentIntentId: intentId,
+        amount: 5_000,
+        status: "succeeded",
+        at: clock.now(),
+      },
+    );
+    expect(notificationsOf(notifier)).toEqual([
+      { userId: "r1", event: { kind: "jobRefunded", jobId: job.id } },
+    ]);
+    clock.advance(3_600_000);
+    await marketplace.advanceToNow();
+    expect(notifier.items).toHaveLength(1);
+  });
+
+  it("轮末重读网关外退款事件：两张 Job 各有差额时一轮只查一次、一次带上两个 PaymentIntent，不按 Job 逐个查（#3963）", async () => {
+    const { clock, repo, payments, marketplace, notifier } = await setup();
+    vi.spyOn(console, "error").mockImplementation(() => {});
+    const jobs: { jobId: string; intentId: string }[] = [];
+    for (const refundId of ["re_manual_3963_a", "re_manual_3963_b"]) {
+      const { job, intentId } = await setupPaidWithPaymentFee(
+        marketplace,
+        payments,
+        repo,
+      );
+      await repo.recordGatewayRefundEvent({
+        refundId,
+        paymentIntentId: intentId,
+        amount: 5_000,
+        origin: "external",
+        status: "pending",
+        at: NOW,
+      });
+      await marketplace.cancelJob("r1", job.id);
+      jobs.push({ jobId: job.id, intentId });
+    }
+    const reread = vi.spyOn(repo, "listExternalGatewayRefundEvents");
+
+    clock.advance(3_600_000);
+    await marketplace.advanceToNow();
+
+    expect(payments.refunds.map((refund) => refund.amount)).toEqual([
+      7_970, 7_970,
+    ]);
+    expect(reread).toHaveBeenCalledTimes(1);
+    expect(reread.mock.calls[0]?.[0].slice().sort()).toEqual(
+      jobs.map((job) => job.intentId).sort(),
+    );
+    // 两笔都还是 pending：都没吸收，两张 Job 都不发
+    expect(notifier.items).toEqual([]);
+  });
+
+  it("已落库差额挂在另一个 PI 上、本轮那个 PI 没出差额：重读也带上它，两边的差额都被吸收时发恰好一条（#3963）", async () => {
+    const { clock, repo, payments, marketplace, notifier } = await setup();
+    vi.spyOn(console, "error").mockImplementation(() => {});
+    const { job, intentId } = await publishPaid(marketplace, payments, "r1");
+    // 两个 PI 上各有一笔网关外 succeeded 退款：原 PI 上的 50.00 吸收本轮
+    // 的差额 25.00（80.00 的分录只退得回 55.00），Top-up 的 PI 上的 10.00
+    // 吸收早先落在它上面的差额 10.00
+    await repo.recordGatewayRefundEvent({
+      refundId: "re_manual_3963_cross_pi",
+      paymentIntentId: intentId,
+      amount: 5_000,
+      origin: "external",
+      status: "succeeded",
+      at: NOW,
+    });
+    await appendRefundEntry(repo, job.id, "r1", 8_000);
+    // 加价 Top-up 的 PI 在分录之后才生效，不是本轮分录的来源：它上面只
+    // 有已落库的差额，本轮不会新出差额
+    const topUp = await applyPaidTopUp(
+      repo,
+      payments,
+      job.id,
+      10_000,
+      { amount: 1_000, fee: 50 },
+      new Date(NOW.getTime() + 60_000),
+    );
+    await repo.recordGatewayRefundEvent({
+      refundId: "re_manual_3963_topup",
+      paymentIntentId: topUp.paymentIntentId,
+      amount: 1_000,
+      origin: "external",
+      status: "succeeded",
+      at: NOW,
+    });
+    await repo.recordGatewayRefundShortfall({
+      ledgerEntryId: randomUUID(),
+      jobId: job.id,
+      paymentIntentId: topUp.paymentIntentId,
+      entryAmount: 1_000,
+      refundedAmount: 0,
+      shortfall: 1_000,
+    });
+    const reread = vi.spyOn(repo, "listExternalGatewayRefundEvents");
+
+    clock.advance(3_600_000);
+    await marketplace.advanceToNow();
+
+    expect(payments.refunds).toEqual([
+      expect.objectContaining({ paymentIntentId: intentId, amount: 5_500 }),
+    ]);
+    expect(notificationsOf(notifier)).toEqual([
+      { userId: "r1", event: { kind: "jobRefunded", jobId: job.id } },
+    ]);
+    // 重读一次带上两个 PI：本轮出差额的原 PI，和只有已落库差额的 Top-up PI
+    expect(
+      reread.mock.calls.map(([intentIds]) => intentIds.slice().sort()),
+    ).toEqual([[intentId, topUp.paymentIntentId].sort()]);
+  });
 });
 
 // #3633（#3631 拆 1）：Stripe 明确拒绝创建退款（卡错误、参数错误这类

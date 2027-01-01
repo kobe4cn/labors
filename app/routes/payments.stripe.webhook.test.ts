@@ -1933,6 +1933,14 @@ describe("POST /payments/stripe/webhook：退款事件（#2130）", () => {
     refundDispatchRule({ repo: state.repo!, payments: state.payments! })(
       new Date("2027-01-10T09:00:00.000Z"),
     );
+  // 带 notifier 的派发轮（#3963）：dispatch() 故意不传 notifier（传了会让
+  // 别的用例多出轮末通知）；webhook 入口发送失败后的补发要经这个入口看
+  const dispatchWithNotifier = () =>
+    refundDispatchRule({
+      repo: state.repo!,
+      payments: state.payments!,
+      notifier: state.notifier!,
+    })(new Date("2027-01-10T09:00:00.000Z"));
 
   it("refund.created 不带 ledgerEntryId：200、按 external 落一条事件；之后同 Job 的退款分录按余额封顶，网关只调一次（验收标准 1）", async () => {
     const route = await loadRoute();
@@ -2169,7 +2177,7 @@ describe("POST /payments/stripe/webhook：退款事件（#2130）", () => {
     ).toEqual([{ userId: "r1", event: { kind: "jobRefunded", jobId } }]);
   });
 
-  it("网关外退款确认时通知发送失败：webhook 仍回 200、只打一行日志，占位标成失败等派发轮重发（#3848）", async () => {
+  it("网关外退款确认时通知发送失败：webhook 仍回 200、只打一行日志，占位标成失败，再跑一轮派发恰好补发一条、之后不重发（#3848，#3963）", async () => {
     const route = await loadRoute();
     const jobId = await seedPaidJob(route);
     await post(route, refundEvent("refund.created", {
@@ -2197,9 +2205,26 @@ describe("POST /payments/stripe/webhook：退款事件（#2130）", () => {
     expect(await state.repo!.listFailedJobRefundedNotices(10)).toEqual([
       { jobId, lastEntryId: entry.id },
     ]);
+
+    // 再跑一轮派发（#3963）：开头把失败的占位重新占回并重发，发单方恰好
+    // 收到一条；失败占位清空，日志不再增加（重发没有再失败）
+    await dispatchWithNotifier();
+    expect(
+      state.notifier!.items.map((item) => ({
+        userId: item.userId,
+        event: item.event,
+      })),
+    ).toEqual([{ userId: "r1", event: { kind: "jobRefunded", jobId } }]);
+    expect(await state.repo!.listFailedJobRefundedNotices(10)).toEqual([]);
+    expect(errorSpy.mock.calls).toEqual([
+      [`notification jobRefunded ${jobId}: TypeError`],
+    ]);
+    // 又一轮：没有失败的占位了，不重发
+    await dispatchWithNotifier();
+    expect(state.notifier!.items).toHaveLength(1);
   });
 
-  it("平台退款确认时通知发送失败：webhook 仍回 200、只打一行日志（完整文案），不叫 Stripe 重投（#2947 验收标准 2）", async () => {
+  it("平台退款确认时通知发送失败：webhook 仍回 200、只打一行日志（完整文案），不叫 Stripe 重投；占位标成失败，再跑一轮派发恰好补发一条、之后不重发（#2947 验收标准 2，#3963 验收标准 1）", async () => {
     const route = await loadRoute();
     const jobId = await seedPaidJob(route);
     const entry = await appendRefundEntry(jobId, 4_000);
@@ -2235,6 +2260,28 @@ describe("POST /payments/stripe/webhook：退款事件（#2130）", () => {
       [`notification jobRefunded ${jobId}: TypeError`],
     ]);
     expect(state.notifier!.items).toEqual([]);
+    // 占位标成失败（#3962，#3963 验收标准 1）：下一轮派发开头重新占回并
+    // 重发
+    expect(await state.repo!.listFailedJobRefundedNotices(10)).toEqual([
+      { jobId, lastEntryId: entry.id },
+    ]);
+
+    // 再跑一轮派发：开头把失败的占位重新占回并重发，发单方恰好收到一条；
+    // 失败占位清空，日志不再增加（重发没有再失败）
+    await dispatchWithNotifier();
+    expect(
+      state.notifier!.items.map((item) => ({
+        userId: item.userId,
+        event: item.event,
+      })),
+    ).toEqual([{ userId: "r1", event: { kind: "jobRefunded", jobId } }]);
+    expect(await state.repo!.listFailedJobRefundedNotices(10)).toEqual([]);
+    expect(errorSpy.mock.calls).toEqual([
+      [`notification jobRefunded ${jobId}: TypeError`],
+    ]);
+    // 又一轮：没有失败的占位了，不重发
+    await dispatchWithNotifier();
+    expect(state.notifier!.items).toHaveLength(1);
   });
 
   it("乱序：succeeded（t2）先到、failed（t1）后到：都 200，存的仍是 succeeded，不告警（验收标准 4）", async () => {
