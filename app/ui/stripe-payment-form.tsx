@@ -84,14 +84,18 @@ export interface TopUpExpiredCopy {
 /**
  * 失效类错误（#3725）：Requester 停在补付付款页期间 PI 被
  * cancelAndVoidTopUp 取消，再点付款时 confirmPayment 回
- * payment_intent_unexpected_state，或带回 canceled 的 intent。两种形状
- * 单独出现都算失效。
+ * payment_intent_unexpected_state，或带回 canceled 的 intent。
+ *
+ * 带回了 intent 状态时只认 canceled：Stripe 对已 succeeded / processing
+ * 的 PI 再 confirm 也回 payment_intent_unexpected_state（例如同一
+ * Organization 的另一成员或另一标签页已经付了），这时不能叫用户放弃补付。
+ * 只有 code、没带回 intent 状态时按失效处理。
  */
 export function isTopUpExpiredFailure(failure: StripePaymentFailure): boolean {
-  return (
-    failure.code === "payment_intent_unexpected_state" ||
-    failure.intentStatus === "canceled"
-  );
+  if (failure.intentStatus !== undefined) {
+    return failure.intentStatus === "canceled";
+  }
+  return failure.code === "payment_intent_unexpected_state";
 }
 
 /**

@@ -191,6 +191,11 @@ describe("StripePaymentForm", () => {
         intentStatus: "canceled",
       },
       { ok: false, message: expiredMessage, intentStatus: "canceled" },
+      {
+        ok: false,
+        message: expiredMessage,
+        code: "payment_intent_unexpected_state",
+      },
     ];
     // 组件不查补付种类：文案由路由按 topUpKind 选好传入（值照字典）。
     const topUpExpired: TopUpExpiredCopy = {
@@ -221,6 +226,7 @@ describe("StripePaymentForm", () => {
     it.each([
       ["code 与 canceled 状态", 0],
       ["只有 canceled 状态", 1],
+      ["只有 code、没带回 intent 状态", 2],
     ] as const)(
       "补付分支遇到失效类错误（%s）：渲染说明与回详情链接，不显示 Stripe 原文",
       (_label, index) => {
@@ -232,6 +238,28 @@ describe("StripePaymentForm", () => {
         expect(html).toContain(topUpExpired.linkLabel);
         // 说明的元素都断言过在，这个否定断言才不空过（#1101）。
         expect(html).not.toContain(expiredMessage);
+      },
+    );
+
+    it.each(["succeeded", "processing"] as const)(
+      "补付分支 code 为 unexpected_state 但 intent 已 %s（别的成员或标签页已付）：显示 Stripe 原文，不叫用户放弃补付",
+      (status) => {
+        const alreadyPaidMessage =
+          "You cannot confirm this PaymentIntent because it has already succeeded.";
+        const html = renderErrorArea(
+          {
+            ok: false,
+            message: alreadyPaidMessage,
+            code: "payment_intent_unexpected_state",
+            intentStatus: status,
+          },
+          topUpExpired,
+        );
+
+        expect(html).toContain('role="alert"');
+        expect(html).toContain(alreadyPaidMessage);
+        expect(html).not.toContain(topUpExpired.title);
+        expect(html).not.toContain("Back to the Job");
       },
     );
 
