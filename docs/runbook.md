@@ -497,8 +497,9 @@ npx tsx scripts/bench-grab.ts --workers 200 --servers 2 --rounds 3 --keep-alive 
   里（设了 `SANDCASTLE_PROFILE` 或 `SANDCASTLE_RUN_ID`）还放行容器服
   务名这类单个标签的主机名（只含字母、数字、连字符，如 `postgres`）。
   其余一律拒绝，不建连接：RDS 等托管库的域名、其他 IP、解析不了的连
-  接串都算，查询参数 `?host=` 和 `PGHOST` 按 pg 实际会连的主机算。拒
-  绝原因只带主机名，不带账号密码。`bench-requester-lists.ts`、
+  接串、带空格或不完整百分号编码的连接串（pg 解析前会先改写它，算不
+  准主机）都算，查询参数 `?host=` 和 `PGHOST` 按 pg 实际会连的主机
+  算。拒绝原因最多带主机名，不带账号密码。`bench-requester-lists.ts`、
   `bench-scheduler-bonus.ts` 还没有这道检查（#3913），跑之前自己确认
   连接串。
 - **什么时候会清空当前库**：角色有 `CREATEDB` 时建临时库、用完
