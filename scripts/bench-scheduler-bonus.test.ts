@@ -1,6 +1,7 @@
 // bench-scheduler-bonus 的纯函数单测（#3622）：压测脚本本身不跑进 CI、
 // 要真库才能起，这里只锁参数解析与目标核对的边界——脚本重跑一遍很贵，
 // 参数与达标判定的坑要在单测里挡住。
+import { readFileSync } from "node:fs";
 import { DrizzleQueryError } from "drizzle-orm";
 import { describe, expect, it } from "vitest";
 import {
@@ -96,6 +97,18 @@ describe("evaluateTargets", () => {
     const verdict = evaluateTargets(1_500, bonusSummary({ p95: 3_000, errors: 1 }));
     expect(verdict.pass).toBe(false);
     expect(verdict.problems).toHaveLength(3);
+  });
+
+  it("并发不是 60 时按同一组阈值判定，不要求凑满 60（判定随 --concurrency 走，#3865）", () => {
+    const five = (overrides: Partial<RoundSummary> = {}): RoundSummary =>
+      bonusSummary({ count: 5, ...overrides });
+    expect(evaluateTargets(53, five({ p50: 1_613, p95: 1_896, max: 1_896 }))).toEqual<
+      BenchVerdict
+    >({ pass: true, problems: [] });
+    const verdict = evaluateTargets(53, five({ p50: 1_658, p95: 2_145, max: 2_145 }));
+    expect(verdict.pass).toBe(false);
+    expect(verdict.problems).toHaveLength(1);
+    expect(verdict.problems[0]).toContain("p95");
   });
 });
 
@@ -257,5 +270,54 @@ describe("formatMethodTimings", () => {
       ].join("\n"),
     );
     expect(formatMethodTimings([])).toBe("");
+  });
+});
+
+// runbook「奖金候选页的性能与已知缺口（#3789）」（#3865 验收标准 3）：
+// 并发 60 不再是目标，现状、为什么不要调连接池、什么时候重新立项都靠这
+// 一节交代。这一节被删、或者其中哪一条被拿掉时这里变红。
+describe("docs/runbook.md 的「奖金候选页的性能与已知缺口」（#3789）", () => {
+  const RUNBOOK_BONUS_HEADING = "## 奖金候选页的性能与已知缺口（#3789）";
+  const runbook = readFileSync(
+    new URL("../docs/runbook.md", import.meta.url),
+    "utf8",
+  );
+  // 中文段落按固定宽度硬换行，比对前把换行和缩进去掉（同
+  // deploy-workflow.test.ts 的做法）。
+  const unwrapped = runbook.replace(/\n\s*/g, "");
+
+  it("有这一节，标题只出现一次", () => {
+    expect(
+      runbook.split("\n").filter((line) => line === RUNBOOK_BONUS_HEADING),
+    ).toHaveLength(1);
+  });
+
+  it.each([
+    {
+      label: "当前验收口径（并发 5）",
+      text: "并发 5 时 0 错误、p95 < 2 秒，调度空闲一轮的中位数 < 1 秒",
+    },
+    {
+      label: "复测命令",
+      text: "npm run bench:scheduler-bonus -- --rounds 5 --concurrency 5",
+    },
+    { label: "单实例处理能力", text: "单实例约 2.5 次/秒" },
+    { label: "并发 60 的 p95", text: "`--concurrency 60` 下 p95 约 21 秒" },
+    {
+      label: "并发 60 占满连接池时对同实例别的请求的影响",
+      text: "同一个实例上别的请求也会取连接超时",
+    },
+    { label: "重新立项的时机", text: "运营人数或调用频率明显上升" },
+    { label: "重新立项的方向：在 SQL 里按候选人计算", text: "在 SQL 里按候选人计算" },
+    {
+      label: "重新立项的方向：由调度进程预先算好落表",
+      text: "由调度进程预先算好落表",
+    },
+    {
+      label: "并发 5 的 p95 贴着 2 秒的线（不是稳定达标）",
+      text: "10 次里 9 次达标",
+    },
+  ])("写了$label", ({ text }) => {
+    expect(unwrapped).toContain(text);
   });
 });
