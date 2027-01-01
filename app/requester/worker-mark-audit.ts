@@ -9,20 +9,22 @@
 import type { AuditAction, AuditEntry } from "../core/audit-log";
 import { getServerAuditLog } from "../core/audit-log.server";
 
-/** Organization 名下的操作：包住命令调用，成功后按 orgId 计算审计条目；
- *  个人单直接跑命令，不碰审计存储。orgId 以参数传给回调，避免闭包里
- *  string | undefined 的收窄问题。只包会写的那一个命令调用：fn 跑在审计
- *  事务里，在外面已有事务时 runAudited 会抛错，查询和 409 预检放在调用
- *  它之前。 */
+/** Organization 名下的操作：包住命令调用，成功后按 orgId 和 fn 的结果计算
+ *  审计条目；个人单直接跑命令，不碰审计存储。orgId 以参数传给回调，避免
+ *  闭包里 string | undefined 的收窄问题。只包会写的那一个命令调用：fn 跑在
+ *  审计事务里，在外面已有事务时 runAudited 会抛错。回调拿得到 fn 的结果
+ *  （命令成功后的业务结果），返回 [] 就不写审计——审计只记真实发生的变化
+ *  （#3912）。只读的预查可以放进 fn，和写入同一个事务；409 预检仍放在
+ *  外面——fn 里返回 409 不抛错的话，条目照算、审计照写。 */
 export function auditedIfOrg<T>(
   onBehalfOf: string | undefined,
-  entriesFor: (orgId: string) => readonly AuditEntry[],
+  entriesFor: (orgId: string, result: T) => readonly AuditEntry[],
   fn: () => Promise<T>,
 ): Promise<T> {
   if (onBehalfOf === undefined) {
     return fn();
   }
-  return getServerAuditLog().runAudited(() => entriesFor(onBehalfOf), fn);
+  return getServerAuditLog().runAudited((r) => entriesFor(onBehalfOf, r), fn);
 }
 
 /** 对 Worker（数据主体）的 Assignment（对象）的一次操作。 */

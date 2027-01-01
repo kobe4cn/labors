@@ -3256,29 +3256,49 @@ export async function action({ request, params }: Route.ActionArgs) {
     // #3709：企业单上成功后补写一条审计（标记 requesterMark.set、撤销
     // requesterMark.remove；主体是接单的 Worker、对象是当前 Assignment、
     // 范围是企业）。命令整个包在 fn 里：400 / 403 / 404 都在命令层抛，
-    // 被拒就不写。个人单不写。没有标记时撤销是 no-op（仓储删 0 行），
-    // 照样记一条——审计记的是谁在企业范围内做了什么操作。
+    // 被拒就不写。个人单不写。
+    // #3912：审计只记真实发生的变化。fn 里先读企业名下原来的标记 kind
+    //（和写入在同一个审计事务里）：没有标记时撤销（仓储删 0 行）、和原来
+    // 同 kind 再标一次都不写审计，照常 302。已知偏差，本票接受：一是先读
+    // 后写在 PG 的 READ COMMITTED 下不原子，并发时条目可能差一条——两个
+    // 并发撤销会都读到标记、各写一条 remove；撤销和同 kind 重标撞在一起
+    // 时，重标读到的是旧标记，却会把刚删掉的标记写回去，反而少写一条
+    // set（严格做法要让仓储方法返回实际改没改，要改端口和两个实现）；
+    // 二是同 kind 但换了操作人时（如 Admin 重标 Member 做的同 kind 标记）
+    // markedBy 会被覆盖，按这个口径也不写审计。
     await auditedIfOrg(
       onBehalfOf,
-      (orgId) => [
-        workerAuditEntry(
-          user.id,
-          intent === "markWorker"
-            ? "requesterMark.set"
-            : "requesterMark.remove",
-          assignment.workerId,
-          assignment.id,
-          orgId,
-        ),
-      ],
+      (orgId, changed) => {
+        if (!changed) {
+          return [];
+        }
+        return [
+          workerAuditEntry(
+            user.id,
+            intent === "markWorker"
+              ? "requesterMark.set"
+              : "requesterMark.remove",
+            assignment.workerId,
+            assignment.id,
+            orgId,
+          ),
+        ];
+      },
+      // fn 的返回值就是「有没有真实变化」，原样传给上面的回调：false 不写。
       async () => {
+        // 个人单没有 onBehalfOf，也不写审计，不读。
+        const prev =
+          onBehalfOf === undefined
+            ? undefined
+            : await repo.getRequesterMark(onBehalfOf, assignment.workerId);
         if (intent === "markWorker") {
           const kinds = form.getAll("kind");
           const kind = kinds.length === 1 ? kinds[0] : undefined;
           await commands.markWorker(assignment.workerId, kind, { onBehalfOf });
-        } else {
-          await commands.unmarkWorker(assignment.workerId, { onBehalfOf });
+          return prev !== kind;
         }
+        await commands.unmarkWorker(assignment.workerId, { onBehalfOf });
+        return prev !== undefined;
       },
     );
     return redirect(`/requester/jobs/${params.jobId}`);

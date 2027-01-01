@@ -14920,14 +14920,16 @@ describe("/requester/jobs/:jobId：企业单上标记 / 撤销工人的审计（
     expect(addedAuditRows(after, before)).toEqual([]);
   }
 
-  /** 企业单工单页的 POST：按账号带 cookie，其余同 formActionArgs。 */
+  /** 企业单工单页的 POST：按账号带 cookie，其余同 formActionArgs。结果带
+   *  location（302 的目标），「成功但什么都不变」的用例靠它确认回的是
+   *  工单页而不是登录页。 */
   function postAs(
     seeded: Awaited<ReturnType<typeof grabbedOrgJob>>,
     actor: typeof MEMBER | typeof ADMIN,
     fields: Record<string, string>,
     url?: string,
   ) {
-    return runAction(
+    return runActionWithLocation(
       seeded.requesterJobDetail,
       formActionArgs(
         seeded.job.id,
@@ -15027,24 +15029,68 @@ describe("/requester/jobs/:jobId：企业单上标记 / 撤销工人的审计（
     });
   });
 
+  // #3912：审计只记真实发生的变化。企业名下已是同 kind 的标记时再标
+  // 一次，照常 302，但不写 requesterMark.set。第三行是已知偏差：Admin 重标
+  // 成员做的同 kind 标记，markedBy 被覆盖成本人，按口径同样不写审计。
+  it.each([
+    { actor: MEMBER, kind: "favorite", madeBy: "requester-2", whose: "自己做的" },
+    { actor: MEMBER, kind: "block", madeBy: "requester-2", whose: "自己做的" },
+    { actor: ADMIN, kind: "block", madeBy: "requester-2", whose: "成员做的" },
+  ] as const)(
+    "$actor.who：在企业单工单页对同 kind 的企业标记再标一次（$whose，$kind）→ 302 回工单页，审计条数不变（没有真实变化不写 requesterMark.set）",
+    async ({ actor, kind, madeBy }) => {
+      const seeded = await grabbedOrgJob();
+      await seeded.repo.setRequesterMark(
+        seeded.org.id,
+        "worker-1",
+        kind,
+        madeBy,
+      );
+      // 前提：企业名下已是同 kind 的标记，否则这条用例测的不是「再标一次」。
+      await expect(
+        seeded.repo.getRequesterMark(seeded.org.id, "worker-1"),
+      ).resolves.toBe(kind);
+      const before = await auditList();
+      expect(before.total).toBe(0);
+
+      const result = await postAs(seeded, actor, {
+        intent: "markWorker",
+        kind,
+      });
+
+      // 回的是工单页而不是登录页：同 kind 重标不写审计（成员重标自己做的
+      // 标记时连标记行都不变），只看 302 分不清「成功」和「没登录」。
+      expect(result.status).toBe(302);
+      expect(result.location).toBe(`/requester/jobs/${seeded.job.id}`);
+      // 命令照常跑：标记还在、kind 不变，标记人是本次操作人。
+      await expect(
+        seeded.repo.listRequesterMarks(seeded.org.id),
+      ).resolves.toEqual([
+        {
+          ownerId: seeded.org.id,
+          workerId: "worker-1",
+          kind,
+          createdAt: expect.any(Date),
+          markedBy: actor.userId,
+        },
+      ]);
+      await expectAuditUnchanged(before);
+    },
+  );
+
   it.each([
     { actor: MEMBER, madeBy: "requester-2", mark: "自己做的企业标记" },
     { actor: ADMIN, madeBy: "requester-2", mark: "成员做的企业标记" },
-    // 没有标记时撤销是 no-op，照样记一条（议题 decided 评论第 2 条选
-    // A：不预查）。
-    { actor: MEMBER, madeBy: undefined, mark: "不存在的企业标记（no-op）" },
   ] as const)(
     "$actor.who：在企业单工单页撤销$mark → 302，审计恰好多一条 requesterMark.remove（执行人本人、主体 Worker、对象当前 Assignment、范围 orgId）",
     async ({ actor, madeBy }) => {
       const seeded = await grabbedOrgJob();
-      if (madeBy !== undefined) {
-        await seeded.repo.setRequesterMark(
-          seeded.org.id,
-          "worker-1",
-          "favorite",
-          madeBy,
-        );
-      }
+      await seeded.repo.setRequesterMark(
+        seeded.org.id,
+        "worker-1",
+        "favorite",
+        madeBy,
+      );
       const before = await auditList();
       expect(before.total).toBe(0);
 
@@ -15062,6 +15108,32 @@ describe("/requester/jobs/:jobId：企业单上标记 / 撤销工人的审计（
         scopeOrganizationId: seeded.org.id,
         reason: null,
       });
+    },
+  );
+
+  // #3912：审计只记真实发生的变化。企业名下没有标记时撤销是 no-op
+  //（仓储删 0 行），照常返回成功，但不写 requesterMark.remove。
+  it.each([{ actor: MEMBER }, { actor: ADMIN }] as const)(
+    "$actor.who：在企业单工单页撤销，但企业名下没有标记 → 302 回工单页，审计条数不变（没有真实变化不写 requesterMark.remove）",
+    async ({ actor }) => {
+      const seeded = await grabbedOrgJob();
+      // 前提：企业名下确实没有标记，否则这条用例测的不是 no-op。
+      await expect(
+        seeded.repo.getRequesterMark(seeded.org.id, "worker-1"),
+      ).resolves.toBeUndefined();
+      const before = await auditList();
+      expect(before.total).toBe(0);
+
+      const result = await postAs(seeded, actor, { intent: "unmarkWorker" });
+
+      // 回的是工单页而不是登录页：请求带着登录态走完了命令（no-op 本身
+      // 不改任何状态，只看 302 分不清「成功」和「没登录」）。
+      expect(result.status).toBe(302);
+      expect(result.location).toBe(`/requester/jobs/${seeded.job.id}`);
+      await expect(
+        seeded.repo.listRequesterMarks(seeded.org.id),
+      ).resolves.toEqual([]);
+      await expectAuditUnchanged(before);
     },
   );
 
@@ -16667,37 +16739,57 @@ async function loadWarranty(
 }
 
 /**
- * action 的结果归一成 { status, body }：return 的 data()、throw 的 403
- * Response 与 data() 都算数；其余异常（如 Core 的普通 Error 冒上来）按
- * 500 记——恶意输入用例靠它抓住「路由没先挡」。
+ * action 的结果归一成 { status, body, location }：return 的 data()、throw 的
+ * 403 Response 与 data() 都算数；其余异常（如 Core 的普通 Error 冒上来）按
+ * 500 记——恶意输入用例靠它抓住「路由没先挡」。location 只在结果是
+ * Response 时取 Location 头（重定向目标），其余为 null。
  */
-async function runAction(
+async function runActionWithLocation(
   requesterJobDetail: JobDetailModule,
   args: Route.ActionArgs,
-): Promise<{ status: number; body: unknown }> {
+): Promise<{ status: number; body: unknown; location: string | null }> {
+  const outcomeOf = (response: Response) => ({
+    status: response.status,
+    body: null,
+    location: response.headers.get("Location"),
+  });
   const thrownToOutcome = (error: unknown) => {
     if (error instanceof Response) {
-      return { status: error.status, body: null };
+      return outcomeOf(error);
     }
     const { data: body, init } = (error ?? {}) as {
       data?: unknown;
       init?: ResponseInit;
     };
     if (init?.status === undefined) {
-      return { status: 500, body: null };
+      return { status: 500, body: null, location: null };
     }
-    return { status: init.status, body: body ?? null };
+    return { status: init.status, body: body ?? null, location: null };
   };
   try {
     const result = (await requesterJobDetail.action(args)) as unknown;
     if (result instanceof Response) {
-      return { status: result.status, body: null };
+      return outcomeOf(result);
     }
     const { data: body, init } = result as { data: unknown; init?: ResponseInit };
-    return { status: init?.status ?? 200, body };
+    return { status: init?.status ?? 200, body, location: null };
   } catch (error) {
     return thrownToOutcome(error);
   }
+}
+
+/**
+ * 同 runActionWithLocation，但不带 location（整体比对 { status, body } 的
+ * 用例都走它，返回里不能多出字段）。「成功但什么都不变」的 302 用例改用
+ * runActionWithLocation 断言回的是工单页：没带登录态时 requireRole 打去
+ * /login 也是 302，只看 status 会让「审计条数不变」空过（#3912）。
+ */
+async function runAction(
+  requesterJobDetail: JobDetailModule,
+  args: Route.ActionArgs,
+): Promise<{ status: number; body: unknown }> {
+  const { status, body } = await runActionWithLocation(requesterJobDetail, args);
+  return { status, body };
 }
 
 /** requester-1 的单：换成指定 Category 发布后推进到已验收（general-repair
