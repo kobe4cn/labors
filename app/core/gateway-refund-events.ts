@@ -21,18 +21,23 @@
 // requires_action → succeeded 的迁移」时发：派发当场 succeeded 的退款
 // 由派发规则发过，它的首个 webhook 事件 previousStatus 是 undefined 或
 // succeeded，不会重发。同一 Job 的其他退款仍在途（pending /
-// requires_action）时不发——等最后一笔确认的那次事件再发，一条 Job 只
-// 发一条。有差额记录时原样不发（#2947），#3717 起差额全部被 succeeded、
-// 未登记的网关外退款吸收的照常发（#3656 方案 A 读侧抵扣）。
+// requires_action）时不发——等最后一笔确认的那次事件再发。有差额记录时
+// 原样不发（#2947），#3717 起差额全部被 succeeded、未登记的网关外退款
+// 吸收的照常发（#3656 方案 A 读侧抵扣）。
 //
 // 网关外退款后来才确认成功时补发 jobRefunded（#3848，#3717 的已知缺口）：
 // 派发轮末只认当时已经 succeeded 的网关外退款，还在 pending 的不算；之后
 // Stripe 推来它的 pending → succeeded（首个事件就是 succeeded 也一样，
 // 派发轮从没给网关外退款发过），按 PaymentIntent 找回 Job、用同一套吸收
-// 判断，差额被全部吸收才算退完。发之前先占位（claimJobRefundedNotice，
-// 和派发轮共用）：事件重放、succeeded 后晚到的 pending（#3830 已挡）、
-// 派发轮末已经发过的都不重复发；发送失败标回失败占位，由派发轮重发。
-// 没有差额的 Job 不发（和以前一样），不写账本、不改已有分录。
+// 判断，差额被全部吸收才算退完。没有差额的 Job 不发（和以前一样）。
+//
+// 两个入口发之前都先占位（claimJobRefundedNotice，#3962，和派发轮末共用
+// 同一张表，#3960 方案 B）：平台入口、网关外入口、派发轮末对同一张 Job
+// 的同一条退款分录只发一条——事件重放、succeeded 后晚到的 pending
+// （#3830 已挡）、别的入口已经发过的都不重复发，两个 webhook 入口并发
+// 也只占得到一个位。占不到位就不发：该 Job 还有待派发分录时留给派发轮
+// 最后一轮发。发送失败（查收件人或任一收件人 publish 抛错）把占位标
+// 失败，由派发轮每轮开头重发（#3434）。通知不写账本、不改已有分录。
 //
 // 退满的补付标 refunded（#3782，VAR-015 webhook 路径，ADR 0018）：Stripe
 // 后台手工退的款没有分录，派发路径（#3781）碰不到，由这里在事件落库、
@@ -231,8 +236,14 @@ async function markRefundedTopUp(
  * 的旧事件被状态守卫挡住，不会再走到这里，重试也补不回来）；失败只打
  * 一行日志（写法同 refund-dispatch，不带金额、userId、错误 message）。
  * 收件人由 paymentRecipientsFor 现查：个人 Requester 只发本人，企业单
- * 发给发布 Member + 全部 Org Admin（去重，#3429）。这里不占位，行为
- * 不变：派发当场确认的退款由派发规则发，走不到这里。
+ * 发给发布 Member + 全部 Org Admin（去重，#3429）。派发当场确认的退款
+ * 由派发规则发，走不到这里。
+ *
+ * 发之前先占位（#3962，#3960 方案 B）：和网关外入口、派发轮末共用同一
+ * 张占位表，同一张 Job 的同一条退款分录三个入口只发一条（占位、标失败
+ * 见 claimAndSendJobRefunded）。占不到位的两种情况都交给派发轮：别的
+ * 入口已经发过的不重复发；该 Job 还有待派发分录的，等派发轮把它退
+ * 完、轮末发。
  */
 async function notifyRequesterOfGatewayRefund(
   deps: GatewayRefundNotifyDeps,
@@ -258,11 +269,45 @@ async function notifyRequesterOfGatewayRefund(
     if (await hasUnabsorbedShortfall(deps.repo, outcomes, parts)) {
       return;
     }
-    await sendJobRefunded(deps, jobId);
+    await claimAndSendJobRefunded(deps, jobId);
   } catch (error) {
     console.error(
       `notification jobRefunded ${jobId ?? refundId}: ${errorNameOf(error)}`,
     );
+  }
+}
+
+/**
+ * 占位并发一条 jobRefunded（两个 webhook 入口共用，#3962；派发轮末在
+ * refund-dispatch 里有同一段）。占位是一条独立的单条语句、不进事务，
+ * 两个入口并发去占同一个键也只有一方占得到，不发的一方直接返回。
+ *
+ * 发送失败（查收件人或任一收件人 publish 抛错）把占位标失败，由派发轮
+ * 每轮开头重发（#3434）：webhook 侧重投补不回来，事件已是 succeeded、
+ * 不算迁移，走不到这两个入口。标记这一步抛错只记日志，占位留在未标
+ * 失败的状态、不重发；占位成功后、发送之前进程崩溃也一样会漏发——
+ * 与派发轮末同一类已知缺口（#3369 的 decided）。占位本身抛错往上抛，
+ * 由入口的外层 try/catch 记日志（那时 jobId 已经查到）。
+ */
+async function claimAndSendJobRefunded(
+  deps: GatewayRefundNotifyDeps,
+  jobId: string,
+): Promise<void> {
+  // null：已被占过（任一入口发过、派发轮末发过），或该 Job 还有待派发
+  // 分录（派发轮发最后一轮时会发）——都不发
+  const claimed = await deps.repo.claimJobRefundedNotice(jobId);
+  if (claimed === null) {
+    return;
+  }
+  const delivered = await sendJobRefunded(deps, jobId);
+  if (!delivered) {
+    try {
+      await deps.repo.markJobRefundedNoticeFailed(jobId, claimed);
+    } catch (error) {
+      console.error(
+        `notification jobRefunded ${jobId}: ${errorNameOf(error)}`,
+      );
+    }
   }
 }
 
@@ -276,17 +321,11 @@ async function notifyRequesterOfGatewayRefund(
  * （hasUnsettledRefund、hasUnabsorbedShortfall）：同 Job 的别的退款还在途
  * 或已失败、差额只被吸收一部分的都不发，等后面的了结。
  *
- * 发且只发一次靠占位（claimJobRefundedNotice，和派发轮末共用同一张表）：
- * 事件重放、succeeded 后晚到的 pending 到不了这里（状态守卫与
- * previousStatus 判断），派发轮末已经发过的占不到位，都不重复发。发送
- * 失败（查收件人或任一收件人 publish 抛错）把占位标失败，由派发轮每轮
- * 开头重发（#3434，写法同 refund-dispatch）；不写账本、不改已有分录
- * （#3656 方案 A：网关外退款只在读时抵扣）。
- *
- * 已知缺口、这里不处理：平台入口（notifyRequesterOfGatewayRefund，#2947）
- * 不占位，它因为别的网关外退款吸收了差额而发过之后，同一 PaymentIntent
- * 上又有一笔新的网关外退款确认成功时这里仍占得到位、会再发一条。要堵
- * 得改平台入口的占位方式（#3848 明确平台退款行为不变），本票不做。
+ * 发且只发一次靠占位（claimJobRefundedNotice，和平台入口、派发轮末共用
+ * 同一张表，#3962）：事件重放、succeeded 后晚到的 pending 到不了这里
+ * （状态守卫与 previousStatus 判断），别的入口已经发过的占不到位，都
+ * 不重复发。发送失败把占位标失败，由派发轮每轮开头重发（#3434）；不
+ * 写账本、不改已有分录（#3656 方案 A：网关外退款只在读时抵扣）。
  */
 async function notifyAbsorbedShortfall(
   deps: GatewayRefundNotifyDeps,
@@ -315,24 +354,7 @@ async function notifyAbsorbedShortfall(
     if (await hasUnabsorbedShortfall(deps.repo, outcomes, parts)) {
       return;
     }
-    // null：已被占过（本入口发过、派发轮末发过），或该 Job 还有待派发
-    // 分录（派发轮发最后一轮时会发）——都不发
-    const claimed = await deps.repo.claimJobRefundedNotice(jobId);
-    if (claimed === null) {
-      return;
-    }
-    const delivered = await sendJobRefunded(deps, jobId);
-    if (!delivered) {
-      try {
-        await deps.repo.markJobRefundedNoticeFailed(jobId, claimed);
-      } catch (error) {
-        // 标记这一步抛错同样只记日志：占位留在未标失败的状态、不重发，
-        // 与派发轮末同一类已知缺口（#3369 的 decided）
-        console.error(
-          `notification jobRefunded ${jobId}: ${errorNameOf(error)}`,
-        );
-      }
-    }
+    await claimAndSendJobRefunded(deps, jobId);
   } catch (error) {
     console.error(
       `notification jobRefunded ${jobId ?? refundId}: ${errorNameOf(error)}`,
