@@ -1035,3 +1035,88 @@ describe("gateway_refund_replay_holds 迁移：一句 CREATE TABLE、一句外�
     ]);
   });
 });
+
+// #3779（#3685 拆 1，VAR-015）：top_ups 加可空列 applied_at（补付生效时间）。
+// 只加列；存量已生效（status='applied'）的行把 applied_at 回填成 updated_at
+// ——top_ups 没有 paid_at，updated_at 就是这些行现在的生效时刻。回填只写本
+// 迁移新加的列（原值全是 NULL），pending / void / refunded 的行保持 NULL。
+// 按内容找迁移而不是按编号：落地前 rebase 后编号可能变。
+describe("top_ups applied_at 迁移：一句 ADD COLUMN 加一句回填 UPDATE（#3779）", () => {
+  const files = migrationFiles().filter((name) =>
+    readFileSync(`drizzle/${name}`, "utf8").includes(
+      'ALTER TABLE "top_ups" ADD COLUMN "applied_at"',
+    ),
+  );
+
+  it("drizzle 下有且只有一个给 top_ups 加 applied_at 的迁移", () => {
+    expect(files, "drizzle/ 下应有且只有一个给 top_ups 加 applied_at 的迁移").toHaveLength(1);
+  });
+
+  it("恰好一句 ADD COLUMN applied_at timestamptz（可空）和一句回填 UPDATE，回填在加列之后，没有 CHECK / NOT NULL / DEFAULT", () => {
+    const sql = readFileSync(`drizzle/${files[0]}`, "utf8");
+    const statements = sql.split("--> statement-breakpoint").map((s) => s.trim());
+    expect(statements).toEqual([
+      'ALTER TABLE "top_ups" ADD COLUMN "applied_at" timestamp with time zone;',
+      'UPDATE "top_ups" SET "applied_at" = "updated_at" WHERE "status" = \'applied\';',
+    ]);
+    expect(sql).not.toContain("CHECK");
+    expect(sql).not.toContain("NOT NULL");
+    expect(sql).not.toContain("DEFAULT");
+  });
+});
+
+describe("迁移白名单只放行 0136 的那一句回填 UPDATE（#3779，存量已生效的 Top-up 回填 applied_at）", () => {
+  const backfill =
+    'UPDATE "top_ups" SET "applied_at" = "updated_at" WHERE "status" = \'applied\'';
+
+  it("这句在 0136_ 文件里放行", () => {
+    expect(forbiddenIn("0136_anything.sql", backfill)).toEqual([]);
+  });
+
+  it("同一句换一个文件名就失败（0032_ / 0102_ / 0113_ 的 UPDATE 白名单不串用）", () => {
+    for (const file of [
+      "0137_next_one.sql",
+      "0113_whatever.sql",
+      "0102_whatever.sql",
+      "0032_whatever.sql",
+    ]) {
+      const violations = forbiddenIn(file, backfill);
+      expect(violations.length).toBeGreaterThan(0);
+      expect(violations.join("；")).toContain("UPDATE");
+    }
+  });
+
+  it("去掉 WHERE、改写别的列、换成别的来源列或放宽到别的状态都失败", () => {
+    for (const sql of [
+      backfill.replace(' WHERE "status" = \'applied\'', ""),
+      backfill.replace('"applied_at" =', '"updated_at" ='),
+      backfill.replace('= "updated_at" WHERE', '= "created_at" WHERE'),
+      backfill.replace('= \'applied\'', '<> \'pending\''),
+    ]) {
+      expect(forbiddenIn("0136_anything.sql", sql).length).toBeGreaterThan(0);
+    }
+  });
+
+  it("白名单文件里另有一句 UPDATE 也失败", () => {
+    const violations = forbiddenIn(
+      "0136_anything.sql",
+      `${backfill}--> statement-breakpoint\nUPDATE "top_ups" SET "applied_at" = now() WHERE "status" = 'refunded'`,
+    );
+    expect(violations.length).toBeGreaterThan(0);
+    expect(violations.join("；")).toContain("UPDATE");
+  });
+
+  it("真实的 0136 迁移确实依赖白名单：UPDATE 只此一句、在加列之后", () => {
+    const files = migrationFiles().filter((name) => name.startsWith("0136_"));
+    expect(files, "drizzle/ 下应有且只有一个 0136_ 迁移").toHaveLength(1);
+    const sql = readFileSync(`drizzle/${files[0]}`, "utf8");
+    expect(forbiddenIn(files[0], sql)).toEqual([]);
+    expect(
+      forbiddenIn("0099_not_whitelisted.sql", sql).length,
+    ).toBeGreaterThan(0);
+    expect(sql.match(/UPDATE/g)).toHaveLength(1);
+    expect(sql.indexOf("UPDATE")).toBeGreaterThan(
+      sql.indexOf('ADD COLUMN "applied_at"'),
+    );
+  });
+});
