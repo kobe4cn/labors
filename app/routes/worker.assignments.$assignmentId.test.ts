@@ -3391,10 +3391,14 @@ async function variationsOf(assignmentId: string): Promise<unknown[]> {
   return found!.variations;
 }
 
-/** 采集时刻用真实当前时间附近的值：action 的 new Date() 不走 FakeClock
- * （固定在 2027-01-10），比它早会被判「早于 1970」之外还正常，但比真实
- * 时间晚 24h 以上会 400（#240）。 */
-const CAPTURED_AT = new Date(Date.now() - 60_000).toISOString();
+/** 采集时刻「不晚于现在 24h」要过两道：路由表单解析按真实时钟
+ * （new Date()），Core 签到按夹具 FakeClock（app/test/worker-routes.ts
+ * 起点 2027-01-10T08:00Z，只往后拨）。取两者较早的一个再早一分钟，
+ * 任何真实日期运行都不超上限（原来只按真实时钟取，真实日期过了
+ * 2027-01-11 就被 Core 判「超过 24h 在未来」，#240）。 */
+const CAPTURED_AT = new Date(
+  Math.min(Date.now(), Date.parse("2027-01-10T08:00:00Z")) - 60_000,
+).toISOString();
 
 /** 四个定位字段齐全的合法浏览器定位（getCurrentPosition 成功时才会全发）。 */
 function appendValidLocation(fd: FormData): void {

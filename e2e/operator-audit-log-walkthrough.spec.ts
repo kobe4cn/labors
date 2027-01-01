@@ -41,6 +41,7 @@ import { login } from "./support/login";
 import { switchLang } from "./support/lang";
 import { clickNav, forbidDirectNavigation } from "./support/navigation";
 import { fullPageScreenshot } from "./support/screenshot";
+import { isoDateYearsAhead } from "./support/dates";
 
 const DESKTOP = { width: 1440, height: 900 } as const;
 const OPERATOR_NAV = /Operator main navigation/;
@@ -294,7 +295,7 @@ test.describe.serial("Audit Log 走通（#3109）", () => {
       id: crypto.randomUUID(),
       workerId,
       documentType: "passport",
-      expiresOn: `${new Date().getFullYear() + 3}-06-30`,
+      expiresOn: isoDateYearsAhead(3, "06-30"),
       idPhotoRef,
       selfieRef,
       submittedAt: new Date(),

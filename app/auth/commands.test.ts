@@ -5,7 +5,7 @@
 // app/db/postgres-repository.test.ts。
 import { randomUUID } from "node:crypto";
 
-import { describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { PNG_BYTES } from "../test/photo-bytes";
 // 支付手续费保持 0（#2959 前的口径）：扣款金额/上限边界/账本断言都是
 // 两相加口径写的；三项合计本身由 marketplace.test.ts 的 #2959 用例专测。
@@ -12821,6 +12821,19 @@ describe("listMyOrganizations：「我的 Organization」列表（#2177）", () 
 });
 
 describe("手动 Grab 的身份核验门槛（#2519，ADR 0021）", () => {
+  // Grab 门槛的「今天」取的是真实时钟（commandsFor 里 localDayKey(new Date())），
+  // 夹具的 Marketplace 时钟却固定在 NOW：两者不钉在一起，签证 / 证件到期日
+  // 写成字面量就会随真实日期推移由「未来」变「过去」（2027-01-12 起
+  // visaExpiresBeforeJob 几例就会挂）。把真实时钟也钉在 NOW，只伪造 Date、
+  // 不伪造定时器。
+  beforeEach(() => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    vi.setSystemTime(NOW);
+  });
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
   async function seedIdentityGate() {
     const ctx = setup();
     await saveWorkerProfileFixture(ctx.repo, "worker-1");
@@ -13146,7 +13159,8 @@ describe("手动 Grab 的身份核验门槛（#2519，ADR 0021）", () => {
     );
   });
 
-  // #2757：Time Window 在远期的 open 单。签证到期比较用真实时钟，到期
+  // #2757：Time Window 在远期的 open 单。签证到期比较用真实时钟（本 describe
+  // 已把它钉在 NOW），到期
   // 日放远期但在结束日之前（票面 watch-out：validTimeWindow 已在过去，
   // 过期的签证先被 identityUnverified 拦下，比不到 visaExpiresBeforeJob）。
   // 结束时刻 2027-01-11T22:00Z 在奥克兰是 2027-01-12（夏令时 UTC+13）；

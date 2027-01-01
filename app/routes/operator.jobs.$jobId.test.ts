@@ -4,7 +4,7 @@
 // .data 请求都挡）、不存在的 Job id 404。电话 / 当前 Worker 的口径在
 // app/operator/job-detail.test.ts，这里只测路由接线：loadOperatorJobDetail
 // 的结果逐字段下发。mock 写法照 app/routes/operator.jobs.test.ts。
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import type { Route } from "./+types/operator.jobs.$jobId";
 import { abandonmentVariationRefundEntries } from "../core/abandonment-variation-refund";
@@ -628,6 +628,16 @@ describe("/operator/jobs/:jobId loader：详情逐字段下发", () => {
 describe("/operator/jobs/:jobId loader：No-show 区块下发（#2735）", () => {
   const T_NO_SHOW = new Date("2027-01-10T05:00:00Z");
   const T_RESOLVED = new Date("2027-01-12T22:00:00Z"); // 13 Jan 2027, 11:00 am NZDT
+  // 申诉门面（getServerDisputes）每次用真实时钟新建 FakeClock，T_NO_SHOW
+  // 是写死的 2027-01 字面量：真实日期过了 7 天申诉窗口，openNoShowAppeal
+  // 就报 appeal window closed。把 Date 钉在窗口内（只伪造 Date）。
+  beforeEach(() => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    vi.setSystemTime(new Date("2027-01-11T00:00:00Z"));
+  });
+  afterEach(() => {
+    vi.useRealTimers();
+  });
   const APPEAL = {
     text: "I was there, check-in kept failing.",
     lang: "en" as const,

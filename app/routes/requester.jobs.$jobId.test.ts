@@ -8868,7 +8868,22 @@ describe("/requester/jobs/:jobId：No-show 后延长重新放出（#2706）", ()
   });
 });
 
+/** 需要把真实时钟钉住的 describe 用的时刻（#3859 同类隐患）：早于夹具
+ * FakeClock 的 2027-01-10，即这些用例编写时的真实时钟所处的区间。 */
+const REAL_NOW_PIN = new Date("2027-01-01T00:00:00Z");
+
 describe("/requester/jobs/:jobId loader：Variation 展示数据（#602）", () => {
+  // loader / action 判 Variation 过期、质保期是否结束用真实时钟（new Date()），
+  // 造数走夹具 FakeClock（2027-01-10 起）：真实日期一晚于夹具时刻，
+  // Variation 就算过期、质保期就算结束。钉在 REAL_NOW_PIN（只伪造 Date）。
+  beforeEach(() => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    vi.setSystemTime(REAL_NOW_PIN);
+  });
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
   /** loader 下发的 Variation 展示字段（#602；#809 拆 3/3 补英文版本）。 */
   type VariationLoaderData = {
     variation: {
@@ -12263,6 +12278,17 @@ describe("/requester/jobs/:jobId action：取消在并发中落败（CAN-024、P
 });
 
 describe("/requester/jobs/:jobId action：批准 / 拒绝 Variation（#601）", () => {
+  // loader / action 判 Variation 过期、质保期是否结束用真实时钟（new Date()），
+  // 造数走夹具 FakeClock（2027-01-10 起）：真实日期一晚于夹具时刻，
+  // Variation 就算过期、质保期就算结束。钉在 REAL_NOW_PIN（只伪造 Date）。
+  beforeEach(() => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    vi.setSystemTime(REAL_NOW_PIN);
+  });
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
   /** 直读仓库里该 Assignment 最后一条 Variation 的状态。 */
   async function latestVariationStatus(assignmentId: string) {
     const found = await workerRouteState.repo!.getAssignment(assignmentId);
@@ -15576,6 +15602,17 @@ async function commitLoginFor(
 }
 
 describe("/requester/jobs/:jobId action：发起 Warranty Claim（#1542）", () => {
+  // loader / action 判 Variation 过期、质保期是否结束用真实时钟（new Date()），
+  // 造数走夹具 FakeClock（2027-01-10 起）：真实日期一晚于夹具时刻，
+  // Variation 就算过期、质保期就算结束。钉在 REAL_NOW_PIN（只伪造 Date）。
+  beforeEach(() => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    vi.setSystemTime(REAL_NOW_PIN);
+  });
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
   const DESCRIPTION = "Tap in the kitchen is still dripping";
   const CLAIM_FIELDS = { intent: "raiseWarrantyClaim", description: DESCRIPTION };
 
@@ -17857,6 +17894,17 @@ describe("/requester/jobs/:jobId loader：质保区块（#1542）", () => {
 });
 
 describe("/requester/jobs/:jobId loader：质保区块列出全部 Claim（#1543，#1484 拆 2/2）", () => {
+  // loader / action 判 Variation 过期、质保期是否结束用真实时钟（new Date()），
+  // 造数走夹具 FakeClock（2027-01-10 起）：真实日期一晚于夹具时刻，
+  // Variation 就算过期、质保期就算结束。钉在 REAL_NOW_PIN（只伪造 Date）。
+  beforeEach(() => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    vi.setSystemTime(REAL_NOW_PIN);
+  });
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
   const DAY_MS = 24 * 60 * 60 * 1000;
 
   it("一张已结束 + 一张未结束：按发起时间倒序下发两张和各自状态，canRaise 为 false；别的 Assignment 的 Claim 不出现（验收标准 1）", async () => {

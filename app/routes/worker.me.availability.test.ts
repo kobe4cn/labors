@@ -979,8 +979,10 @@ describe("/worker/me/availability 临时不可用日期 组件渲染（#3112）"
     const cookieHeader = overrides.langCookie
       ? `${cookie}; ${await serializeLangCookie(overrides.langCookie)}`
       : cookie;
-    const data = (await loader(
-      loaderArgs({ Cookie: cookieHeader }),
+    // loader 按真实时钟的 today 滤掉已过去的日期，SAT / WED 是写死的
+    // 2027-01 字面量：钉在 FIXED_NOW，免得真实日期过了 2027-01-16 就被滤掉。
+    const data = (await withFixedNow(FIXED_NOW, () =>
+      loader(loaderArgs({ Cookie: cookieHeader })),
     )) as LoaderData;
     return renderPage(Page, data, overrides.actionData);
   }

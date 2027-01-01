@@ -16,6 +16,7 @@ import { PLACEHOLDER_JPEG_PHOTO, PLACEHOLDER_PHOTO } from "./support/flow";
 import { takeShot } from "./support/job-map";
 import { switchLang } from "./support/lang";
 import { loginSoon } from "./support/login";
+import { isoDateYearsAhead } from "./support/dates";
 
 /** 流程用例的专用账号（新号段，避开其他文件）。 */
 const WORKER_ID = "worker-3082";
@@ -29,7 +30,7 @@ const IDENTITY = "/worker/identity";
 const CREDENTIALS = "/worker/credentials";
 
 /** Worker 提交的证件有效期。 */
-const ID_EXPIRES_ON = `${new Date().getFullYear() + 3}-06-30`;
+const ID_EXPIRES_ON = isoDateYearsAhead(3, "06-30");
 /** Credential 执照号：中断前填的值，恢复后提交成功要在列表里出现。 */
 const LICENCE = "EW 308201";
 

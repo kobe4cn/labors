@@ -48,6 +48,7 @@ import { loginSoon } from "./support/login";
 import { clickNav, forbidDirectNavigation } from "./support/navigation";
 import { fullPageScreenshot } from "./support/screenshot";
 import { switchLang } from "./support/lang";
+import { isoDateYearsAhead } from "./support/dates";
 
 const WORKER_ID = "worker-2800";
 const WORKER_PHONE = "+64210002801";
@@ -77,7 +78,7 @@ const DEVICES = [
 ] as const;
 
 /** 通过 Police Vetting 填的到期日（三年后的固定一天，必晚于今天）。 */
-const EXPIRES_ON = `${new Date().getFullYear() + 3}-06-30`;
+const EXPIRES_ON = isoDateYearsAhead(3, "06-30");
 
 type StorageState = Awaited<ReturnType<BrowserContext["storageState"]>>;
 

@@ -250,10 +250,11 @@ describe("/operator/fee-rates loader：只读展示数据", () => {
   it("分组：生效时刻未过的排期在待生效，已过的在历史；当前生效取最新已生效的一条", async () => {
     const { operatorFeeRates } = await loadRoute();
     const cookie = await loginFinance();
-    // 时刻取 2030 / 2026 初：不依赖测试运行的真实时钟也分得出前后。
+    // 时刻取 2099 / 2026 初：不依赖测试运行的真实时钟也分得出前后（待生效
+    // 那条原来写 2030，真实时钟过了 2030-01-01 就会掉进历史）。
     const pastEffectiveFrom = new Date("2026-01-01T00:00:00.000Z");
     const pastCreatedAt = new Date("2025-11-01T09:30:00.000Z");
-    const futureEffectiveFrom = new Date("2030-01-01T00:00:00.000Z");
+    const futureEffectiveFrom = new Date("2099-01-01T00:00:00.000Z");
     const futureCreatedAt = new Date("2026-12-01T14:00:00.000Z");
     await appendSchedule({
       effectiveFrom: pastEffectiveFrom,
@@ -282,7 +283,7 @@ describe("/operator/fee-rates loader：只读展示数据", () => {
     expect(data.history[1].enteredAt).toBe(formatDateTime(pastCreatedAt, "en"));
     // operator-1 是种子账号：显示预置名，不下发裸 id（#1689 口径）。
     expect(data.history[1].enteredBy).toBe(t("en", userNameKey("operator-1")));
-    // 待生效：2030-01-01 那条。
+    // 待生效：2099-01-01 那条。
     expect(data.pending).toHaveLength(1);
     expect(data.pending[0].effectiveFrom).toBe(
       formatDateTime(futureEffectiveFrom, "en"),
@@ -340,7 +341,7 @@ describe("/operator/fee-rates loader：只读展示数据", () => {
     const { operatorFeeRates } = await loadRoute();
     const cookie = await loginFinance();
     // 两名财务并发追加：createdAt 落在同一毫秒，只剩插入顺序可分。
-    const effectiveFrom = new Date("2031-03-01T00:00:00.000Z");
+    const effectiveFrom = new Date("2099-03-01T00:00:00.000Z"); // 远期待生效（原 2031，真实时钟过了就掉进历史）
     const createdAt = new Date("2030-12-01T00:00:00.000Z");
     await appendSchedule({ effectiveFrom, createdAt, createdBy: "operator-1" });
     await appendSchedule({ effectiveFrom, createdAt, createdBy: "operator-2" });

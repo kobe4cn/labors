@@ -468,7 +468,8 @@ describe("/worker/me/auto-grab loader：当前规则与可选 Category", () => {
     expect(beforeIds).not.toContain("test-licensed");
 
     // 一条已核验、未过期的 electrician 证（远未过期）：
-    // 资格集合带上 electrician，两个自建 Category 都可选。
+    // 资格集合带上 electrician，两个自建 Category 都可选。loader 按真实
+    // 时钟判过期，到期日放远期（原来写 2027-06-01，真实日期一过就失效）。
     await workerRouteState.repo!.createWorkerCredential({
       id: crypto.randomUUID(),
       workerId: "worker-1",
@@ -478,7 +479,7 @@ describe("/worker/me/auto-grab loader：当前规则与可选 Category", () => {
       status: "verified",
       submittedAt: new Date("2026-12-01T08:00:00Z"),
       reviewedAt: new Date("2026-12-02T08:00:00Z"),
-      expiresAt: new Date("2027-06-01T08:00:00Z"),
+      expiresAt: new Date("2099-06-01T08:00:00Z"),
     });
     const after = (await loader(loaderArgs({ Cookie: cookie }))) as LoaderData;
     const afterIds = after.categories.map((c) => c.id);

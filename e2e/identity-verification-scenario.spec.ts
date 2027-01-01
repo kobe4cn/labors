@@ -40,6 +40,7 @@ import { pngSize } from "./support/job-map";
 import { switchLang } from "./support/lang";
 import { loginSoon } from "./support/login";
 import { fullPageScreenshot } from "./support/screenshot";
+import { isoDateYearsAhead } from "./support/dates";
 
 /** 本文件专用账号（新号段，避开 main-flow 的 IV_* 号段）。 */
 const WORKER_ID = "worker-2647";
@@ -51,7 +52,7 @@ const OPERATOR_PHONE = "+642100025263";
 
 const JOB_TITLE = "E2E identity scenario job";
 /** Worker 提交的证件有效期；通过时 Operator 保留不改（改值是 #2593 的事）。 */
-const EXPIRES_ON = `${new Date().getFullYear() + 3}-06-30`;
+const EXPIRES_ON = isoDateYearsAhead(3, "06-30");
 const LEGAL_NAME = "Aroha Scenario E2E";
 const ID_NUMBER = "ZX2647E2E";
 
