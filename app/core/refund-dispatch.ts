@@ -64,6 +64,9 @@ import {
  * 只记一次）。以前「加价 / Variation 的补扣走网关扣款，钱不在
  * PaymentIntent 上」的封顶缺口已由 #1992 按资金来源处理：首次付款与每笔
  * Top-up 各是一个来源、各自封顶，分录超出所有来源合计的部分才记差额。
+ * 一笔 Top-up 的来源累计已退达到实收（amount + fee + paymentFee）时，
+ * 派发顺手把它标成 refunded、写退款凭据（#3781，见
+ * markTopUpIfFullyRefunded）。
  *
  * 中途失败的续退（#2088）：网关抛错（钱可能其实已退）或落记录失败时，
  * 那笔 PaymentIntent 本轮按已退金额不确定处理（见 uncertain），本轮
@@ -457,6 +460,62 @@ export function refundDispatchRule(deps: {
       status: GatewayRefundStatus | undefined,
     ): status is GatewayRefundStatus =>
       status === "failed" || status === "canceled";
+    // 本轮确定到账的退款，按 PaymentIntent 累加（#3781）：只在网关对这一
+    // 笔回 succeeded（没给 status 的同样按 succeeded）时记，pending /
+    // requires_action（钱没到）与 failed / canceled（不会到）都不记。与
+    // roundRefundedByIntent 分开：那一份是封顶口径，同步 failed /
+    // rejected 也累加，拿它判「补付退没退满」会虚高——同一笔 PI 上前一
+    // 条分录同步失败时，没退满的补付会被误标成 refunded。只在按来源拆
+    // 退的路径里读（原路径不退 Top-up 的 PI）；闭包局部变量，不放模块
+    // 级（多实例约束）
+    const roundSucceededByIntent = new Map<string, Cents>();
+    // 一笔退款落了记录之后调用（#3781，VAR-015 派发路径；正常派发与重放
+    // 核对两处）：先把这一笔记进本轮确定到账的累计，再看这笔来源是不
+    // 是退满的 Top-up——累计已退（开轮时的 refunded 加本轮确定到账的）
+    // 达到实收（amount + fee + paymentFee）就调 markTopUpRefunded，退款
+    // 凭据写这一笔的网关退款号；只退了一部分的不改状态。不区分 Top-up
+    // 的 kind（#3685 的决定）：Price Change 与 Variation 一样，Abandonment
+    // 写的退款分录经派发退满同样标。标 refunded 不影响派发：已经是
+    // refunded（返回 false）静默跳过，抛错只打一行日志，分录照常推进、
+    // 返回值不变。已知缺口，由后续议题处理、本片不做：refunded 是终
+    // 态，网关事后报这笔退款 failed 也改不回去（那笔 part 作废后重派成
+    // 功时这里返回 false 不覆盖，refund_reference 仍是作废的那笔）；之
+    // 前轮次 pending 的 part 已算进 refunded，到账后没有入口再来标；这
+    // 里抛错、或重放核对没有网关退款号（落占位 reference，见
+    // reconcileAlreadyCompleted）时没有下一轮补标
+    const markTopUpIfFullyRefunded = async (input: {
+      entry: LedgerEntry & { jobId: string };
+      source: JobFundingSource;
+      /** 这一笔退出去的金额。 */
+      amount: Cents;
+      /** 写进退款凭据的网关退款号。 */
+      reference: string;
+      /** 网关对这一笔给的状态。 */
+      status: GatewayRefundStatus | undefined;
+    }): Promise<void> => {
+      const { source, amount, status } = input;
+      if (isUndisbursedRefundStatus(status) || isFailedRefundStatus(status)) {
+        return;
+      }
+      const succeededThisRound =
+        (roundSucceededByIntent.get(source.paymentIntentId) ?? 0) + amount;
+      roundSucceededByIntent.set(source.paymentIntentId, succeededThisRound);
+      if (source.kind !== "top_up" || source.topUpId === undefined) {
+        return;
+      }
+      if (source.refunded + succeededThisRound < source.amount) {
+        return;
+      }
+      try {
+        await deps.repo.markTopUpRefunded(source.topUpId, input.reference);
+      } catch (error) {
+        // 只写错误类型与三个 id，不写金额和错误 message。不往上抛：
+        // 钱已经退了、part 也落了，补付的状态留给人工按日志补标
+        console.error(
+          `top-up refunded mark failed for top-up ${source.topUpId} (job ${input.entry.jobId}, paymentIntent ${source.paymentIntentId}): ${errorNameOf(error)}`,
+        );
+      }
+    };
     // 幂等键过期后的重放：网关答「这笔已全额退款」（端口错误
     // RefundAlreadyCompletedError，#1341），钱多半是已经退过——但账上
     // 也可能有一笔不知道的网关外退款（Stripe 后台手工退、webhook 漏
@@ -487,6 +546,15 @@ export function refundDispatchRule(deps: {
       refundedForEntry: Cents;
       /** 补落退款记录：原路径写 gateway_refunds、拆分路径写 gateway_refund_parts。 */
       record: (reference: string) => Promise<unknown>;
+      /**
+       * 补落成功后回调（#3781），带上补落的那笔网关退款号与它在网关上的
+       * 状态；只有拆分路径传（把退满的 Top-up 标成 refunded）。补落的是
+       * 占位 reference 时没有网关退款号可给，不回调。
+       */
+      onRecorded?: (recorded: {
+        reference: string;
+        status: GatewayRefundStatus;
+      }) => Promise<void>;
     }): Promise<ReconcileOutcome> => {
       const {
         entry,
@@ -560,6 +628,11 @@ export function refundDispatchRule(deps: {
       // 缀能看出这条记录来自对账而非直接派发，占位时的口径偏差见
       // runbook「幂等键过期后重放」
       let reference: string;
+      // 补落的那笔网关退款（自家的有效退款，或唯一候选的网关外退款）：
+      // 退款号与状态在补落成功后交给 onRecorded（#3781）；落占位时没有
+      let recordedRefund:
+        | { id: string; status: GatewayRefundStatus }
+        | undefined = ownRefund;
       if (ownRefund !== undefined) {
         reference = ownRefund.id;
       } else {
@@ -572,10 +645,15 @@ export function refundDispatchRule(deps: {
             !countedExternalRefundIds.has(refund.id) &&
             refund.amount === toRefund,
         );
-        reference =
-          externalCandidates.length === 1
-            ? externalCandidates[0]!.id
-            : `reconciled:${paymentIntentId}`;
+        // 候选恰有一笔时，补落的就是它（退款号与状态交给 onRecorded）
+        const recordedCandidate =
+          externalCandidates.length === 1 ? externalCandidates[0] : undefined;
+        if (recordedCandidate !== undefined) {
+          recordedRefund = recordedCandidate;
+          reference = recordedCandidate.id;
+        } else {
+          reference = `reconciled:${paymentIntentId}`;
+        }
       }
       // 与正常路径同序：先累计本轮已退再落记录，同一 PaymentIntent
       // 后面的封顶按扣掉这笔算
@@ -614,6 +692,15 @@ export function refundDispatchRule(deps: {
       // 来就在「账上已退 + 本轮已退」的封顶口径里（roundRefundedByIntent
       // 已在落库前累加）
       recordedReferences.add(reference);
+      // 拆分路径据此把退满的 Top-up 标成 refunded（#3781）。占位 reference
+      // 不是网关的退款号：不回调，补付保持 applied（已知缺口，见
+      // markTopUpIfFullyRefunded）
+      if (recordedRefund !== undefined && input.onRecorded !== undefined) {
+        await input.onRecorded({
+          reference: recordedRefund.id,
+          status: recordedRefund.status,
+        });
+      }
       return "recorded";
     };
     // 有 applied Top-up 的 Job：一条分录按资金来源顺序（最新 Top-up 在
@@ -742,6 +829,14 @@ export function refundDispatchRule(deps: {
                     reference,
                     createdAt: now,
                   }),
+                onRecorded: ({ reference, status }) =>
+                  markTopUpIfFullyRefunded({
+                    entry,
+                    source,
+                    amount: toRefund,
+                    reference,
+                    status,
+                  }),
               });
             } catch (reconcileError) {
               // 核对本身抛错：已退金额不确定，与普通网关错误同口径——
@@ -837,6 +932,17 @@ export function refundDispatchRule(deps: {
               pendingJobs.add(entry.jobId);
             }
           }
+          // 这一笔确定到账时看这笔来源是不是退满的 Top-up（#3781）。退款
+          // 号以落库的那条 part 为准：幂等返回的记录与这次发出的不一致
+          // 时（上面已打日志交人工），补付的退款凭据跟 gateway_refund_parts
+          // 保持一致
+          await markTopUpIfFullyRefunded({
+            entry,
+            source,
+            amount: toRefund,
+            reference: recorded.reference,
+            status: refundStatus,
+          });
         } catch (error) {
           const errorName = errorNameOf(error);
           console.error(
