@@ -466,6 +466,75 @@ describe("外部服务桩：routeStripePaymentIntents 注册的 PaymentIntent �
     });
   });
 
+  // #3726：Organization 名义的离线扣款请求带 confirm=true 与 pm_e2e_ok_
+  // 前缀的 payment_method 时回 processing，让 e2e 里发布的 Job 停在
+  // pendingPayment、页面显示 "Processing payment"（没有 webhook）。
+  it("confirm=true 且 payment_method 以 pm_e2e_ok_ 开头时回 processing：其余字段照旧取自请求体，按号查到的也是 processing", async () => {
+    routeStripePaymentIntents(stub);
+    const created = await request(
+      "POST",
+      "/v1/payment_intents",
+      "amount=50000&currency=nzd&transfer_group=job-org&" +
+        "confirm=true&payment_method=pm_e2e_ok_3726&" +
+        "metadata[jobId]=job-org",
+    );
+    expect(created.status).toBe(200);
+    const intent = (await created.json()) as {
+      id: string;
+      status: string;
+      amount: number;
+      client_secret: string;
+      metadata: Record<string, string>;
+    };
+    expect(intent.status).toBe("processing");
+    expect(intent.amount).toBe(50000);
+    expect(intent.metadata).toEqual({ jobId: "job-org" });
+    expect(intent.client_secret).toMatch(/^cs_e2e_\d+_secret$/);
+    const fetched = await request("GET", `/v1/payment_intents/${intent.id}`);
+    expect((await fetched.json()) as { status: string }).toMatchObject({
+      status: "processing",
+    });
+  });
+
+  it("不带 confirm、或 payment_method 不带 pm_e2e_ok_ 前缀时照旧回 requires_payment_method：分支只按约定开启", async () => {
+    routeStripePaymentIntents(stub);
+    const withoutConfirm = await request(
+      "POST",
+      "/v1/payment_intents",
+      "amount=3150&currency=nzd&payment_method=pm_e2e_ok_3726&" +
+        "metadata[jobId]=job-a",
+    );
+    expect(
+      ((await withoutConfirm.json()) as { status: string }).status,
+    ).toBe("requires_payment_method");
+    const otherMethod = await request(
+      "POST",
+      "/v1/payment_intents",
+      "amount=3150&currency=nzd&confirm=true&payment_method=pm_e2e3722&" +
+        "metadata[jobId]=job-b",
+    );
+    expect(
+      ((await otherMethod.json()) as { status: string }).status,
+    ).toBe("requires_payment_method");
+  });
+
+  it("限流金额（#3510）先于 processing 分支：命中登记金额的 confirm 请求也回 429、不建意图", async () => {
+    routeStripePaymentIntents(stub);
+    await request(
+      "POST",
+      "/__stub/stripe-rate-limited-amounts",
+      JSON.stringify({ amount: 35107 }),
+    );
+    const limited = await request(
+      "POST",
+      "/v1/payment_intents",
+      "amount=35107&currency=nzd&confirm=true&" +
+        "payment_method=pm_e2e_ok_3726&metadata[jobId]=job-rl",
+    );
+    expect(limited.status).toBe(429);
+    expect(stub.stripePaymentIntents.size).toBe(0);
+  });
+
   it("建出的意图按号可查：GET /v1/payment_intents/<id> 原样应答 POST 存下的那份", async () => {
     routeStripePaymentIntents(stub);
     const created = await request("POST", "/v1/payment_intents", intentForm);

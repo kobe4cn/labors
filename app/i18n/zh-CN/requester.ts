@@ -752,6 +752,9 @@ const zhCN: Record<keyof typeof enRequester, string> = {
   "requester.pay.topUp.stale.variation.title": "这笔补付已失效",
   "requester.pay.topUp.stale.variation.body":
     "这笔补付已无法付款。Variation 到 2 小时仍未付款的，会按拒绝处理。",
+  // #3725（PAY-043）：失效说明复用上面的 stale 键，这里只加回 Job 详情页
+  // 的链接文字（译名按术语表：Job 写「工单」）。
+  "requester.pay.topUp.expired.backToJob": "回到工单详情",
 };
 
 export default zhCN;

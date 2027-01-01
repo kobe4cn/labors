@@ -1040,6 +1040,8 @@ describe("打款页：发放 Additional Bonus 表单（#1223）", () => {
 // #3329：Run payout 确认弹窗里的工人明细表——项目没装 jsdom，弹窗要点
 // 「Run payout」才渲染，直接渲染导出的 PayoutConfirmLines（PayoutDrawerLines
 // 同款理由）。列按 <th>/<td> 断言；底部的合计金额就是弹窗的实付总额。
+// POUT-042（#3800）起长显示名单行截断、title 放全名，Amount 列不再被
+// 挤出手机弹窗。
 describe("打款页：确认弹窗的工人明细表（#3329）", () => {
   const CONFIRM_LINES: LoaderData["previewLines"] = [
     {
@@ -1086,6 +1088,29 @@ describe("打款页：确认弹窗的工人明细表（#3329）", () => {
       ["Worker 1", "2", "NZ$120.50"],
       ["王大锤", "1", "NZ$60.00"],
     ]);
+  });
+
+  it("长名字（≥20 字符）：名字单元格由截断层单行截断、title 放完整名字，Amount 单元格仍是完整金额（POUT-042）", () => {
+    const longName = "Tanumafili Tuiasosopo Leota";
+    const html = renderConfirmLines([
+      { workerId: "worker-long", workerName: longName, entryCount: 2, amount: 12_050 },
+    ]);
+
+    const thead = html.match(/<thead>(.*?)<\/thead>/s)![1]!;
+    expect(headerTexts(thead)).toEqual(["Worker", "Entries", "Amount"]);
+    const cells = [...html.matchAll(/<td\b[^>]*>([\s\S]*?)<\/td>/g)].map(
+      (cell) => cell[1]!,
+    );
+    expect(cells).toHaveLength(3);
+    // 名字格整段精确匹配（照 audit-log #3669 的写法）：上限写错、漏
+    // truncate、title 不放全名都会变红。单行由截断层保证（truncate 含
+    // nowrap），格子里不再有 whitespace-nowrap。
+    expect(cells[0]).toBe(
+      `<span class="block max-w-[7rem] truncate" title="${longName}">${longName}</span>`,
+    );
+    // Amount 格是完整金额，不被长名字挤掉。
+    expect(stripTags(cells[2])).toBe("NZ$120.50");
+    expect(cells[2]).toContain("whitespace-nowrap");
   });
 
   it("底部合计行：金额 = payoutTotal（与弹窗的实付汇总、确认按钮一致），笔数 = 各行之和", () => {

@@ -3,14 +3,18 @@
 // 一致（同一个 reliabilityFor 现算）；日期与分值串已在 loader 按界面语言
 // 拼好，行里只有种类 / 日期 / 分值，不带 assignmentId / claimId（同
 // worker.me 的隐私裁剪，也不带 Job 标题或地址）。已撤销的 No-show 行
-//（#2692 读取层跳过后由 overturnedNoShows 单独带出）分值列显示
-// 「已撤销，已还 {n} 分」。类型名映射照 worker.me 的 reliabilityFactorKey
+//（#2692 读取层跳过后由 overturnedNoShows 单独带出，WRK-036/WRK-064）分
+// 值列显示「已撤销，已还 {n} 分」，种类列加「已撤销」徽章（StatusBadge
+// withdrawn = neutral 灰，口径同 operator.jobs.$jobId 的 No-show 撤销徽
+// 章），整行用弱化 token 类区分——DataTable 没有行级 className，只能在
+// 各格的 render 里加。类型名映射照 worker.me 的 reliabilityFactorKey
 // 写法，但用 operator 字典键，不引用 worker 字典。
 import type { AbandonmentSeverity } from "../core/reliability";
 import { t, type Lang, type MessageKey } from "../i18n";
 import { Alert } from "../ui/alert";
 import { Card, CardHeader, CardTitle } from "../ui/card";
 import { DataTable, type DataTableColumn } from "../ui/data-table";
+import { StatusBadge } from "../ui/status-badge";
 
 /**
  * 明细一行：种类、日期与分值串已在服务端按语言拼好；撤销的 No-show 行
@@ -70,6 +74,11 @@ function reliabilityFactorKey(
   }
 }
 
+/** 已撤销的 No-show 行（分没扣、已还）：加「已撤销」徽章并整行弱化。 */
+function isOverturnedNoShow(row: WorkerReliabilityFactorRow): boolean {
+  return row.kind === "noShow" && row.overturned;
+}
+
 /**
  * 纯展示区块（#2820）：不重算任何「现在」相关的判定，状态行按 loader
  * 下发的数据渲染——停接单与分数过低同时成立时两条都显示（票面决定），
@@ -93,7 +102,26 @@ export function WorkerReliabilitySection({
     {
       key: "kind",
       header: t(lang, "operator.workers.detail.reliability.column.kind"),
-      render: ({ row }) => t(lang, reliabilityFactorKey(row)),
+      render: ({ row }) => {
+        const label = t(lang, reliabilityFactorKey(row));
+        // 撤销行：种类名后加「已撤销」徽章（flex-wrap 放不下时徽章
+        // 折到下一行，不撑宽表格），整格弱化。
+        if (isOverturnedNoShow(row)) {
+          return (
+            <span className="flex flex-wrap items-center gap-x-2 text-muted-foreground">
+              {label}
+              <StatusBadge
+                status="withdrawn"
+                label={t(
+                  lang,
+                  "operator.workers.detail.reliability.overturnedBadge",
+                )}
+              />
+            </span>
+          );
+        }
+        return label;
+      },
     },
     {
       key: "day",
@@ -101,14 +129,35 @@ export function WorkerReliabilitySection({
       // 日期不加 whitespace-nowrap：iPhone 15（393）en 撤销后那行
       //「Overturned, 40 points refunded」把分值列撑到最小宽，日期再不许
       // 折行，表就比 DataTable 的滚动容器宽 5～6px，右侧被裁（浏览器
-      // 验收）。放得下时自动排在一行，放不下才在空格处折。
-      render: ({ row }) => <span className="tabular-nums">{row.day}</span>,
+      // 验收）。放得下时自动排在一行，放不下才在空格处折。撤销行整格
+      // 弱化（类只能整串写，Tailwind 按字面量生成）。
+      render: ({ row }) => (
+        <span
+          className={
+            isOverturnedNoShow(row)
+              ? "tabular-nums text-muted-foreground"
+              : "tabular-nums"
+          }
+        >
+          {row.day}
+        </span>
+      ),
     },
     {
       key: "points",
       header: t(lang, "operator.workers.detail.reliability.column.points"),
       align: "right",
-      render: ({ row }) => <span className="tabular-nums">{row.points}</span>,
+      render: ({ row }) => (
+        <span
+          className={
+            isOverturnedNoShow(row)
+              ? "tabular-nums text-muted-foreground"
+              : "tabular-nums"
+          }
+        >
+          {row.points}
+        </span>
+      ),
     },
   ];
   return (
