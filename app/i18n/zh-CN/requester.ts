@@ -597,17 +597,23 @@ const zhCN: Record<keyof typeof enRequester, string> = {
   // #2162 起显示在待批准卡片内，文案说明超的是「已批准合计（含本笔）」。
   "requester.jobDetail.variation.capExceeded":
     "已批准的 Variation 加上这笔的合计会超过这单的价格，无法批准，可以选择拒绝。",
-  // Dispute 裁决状态卡（#824）：三种状态的文案。带金额的两条用前后缀键
-  // 拼（t 不支持插值）；全退和拆分都写明平台服务费不退（ADR 0004：Grab
-  // 之后一律不退），三条都注明裁决为终局（GLOSSARY「Dispute」）。
+  // Dispute 裁决状态卡（#824）：三种状态的文案。拆分带金额的一条用前后缀
+  // 键拼（t 不支持插值），写明平台服务费不退（ADR 0004：Grab 之后一律
+  // 不退）；全退逐项列出退款构成（#3773）；三条都注明裁决为终局
+  //（GLOSSARY「Dispute」）。
   "requester.jobDetail.dispute.title": "Dispute 裁决",
   "requester.jobDetail.dispute.awaitingOperator": "等待运营裁决",
   "requester.jobDetail.dispute.reworkOrdered": "已要求工人返工",
   "requester.jobDetail.dispute.resolvedPrefix": "裁决已确认：",
   "requester.jobDetail.dispute.resolved.payWorker": "全额付给工人。",
-  "requester.jobDetail.dispute.resolved.refundRequesterPrefix": "全额退给你（",
-  "requester.jobDetail.dispute.resolved.refundRequesterSuffix":
-    "，平台服务费不退）。",
+  // 全退（#3773，ACC-018）：引导句后逐项列出工单金额、平台服务费、支付
+  // 手续费的退回情况，不再只写一句「全额退给你」。金额行是模板键，页面
+  // 用 fillTemplate 填 amount；行标签沿用 common.term 的三个词。某项发布
+  // 时就不收的，值用运营端那两条「不收」文案、不显示金额。
+  "requester.jobDetail.dispute.resolved.refundRequester.intro":
+    "全额退款，退款构成：",
+  "requester.jobDetail.dispute.resolved.jobAmountRefunded": "已退 {amount}",
+  "requester.jobDetail.dispute.resolved.feeNotRefunded": "不退（{amount}）",
   "requester.jobDetail.dispute.resolved.splitPrefix": "按比例拆分（退给你 ",
   "requester.jobDetail.dispute.resolved.splitSuffix": "，平台服务费不退）。",
   "requester.jobDetail.dispute.final": "裁决为终局",

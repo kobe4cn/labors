@@ -32,7 +32,12 @@ import {
   InMemoryTranslationCache,
   RecordingTranslator,
 } from "../core/fakes/translation";
-import type { Assignment, Job, PhotoStore } from "../core/ports";
+import type {
+  Assignment,
+  CategorySnapshot,
+  Job,
+  PhotoStore,
+} from "../core/ports";
 import type { JobPaymentStatus } from "../core/ports/job";
 import type { Translator } from "../core/ports";
 // 409 并发用例直接 new：resetModules 之后这里的 class 与路由侧不是同一个，
@@ -40,7 +45,10 @@ import type { Translator } from "../core/ports";
 import { RatingAlreadyExistsError } from "../core/ports";
 import { preconditionOf } from "../core/marketplace/shared";
 import { GUARANTEE_PAYOUT_MEMO_PREFIX } from "../core/guarantee-refund";
+import { netForJob } from "../core/job-refund";
+import { PAYMENT_FEE_ACCOUNT } from "../core/payment-fee";
 import { refundDispatchRule } from "../core/refund-dispatch";
+import type { FeeRefundView } from "../requester/dispute-status";
 import { noShowAutoCancelAt } from "../core/no-show-auto-cancel";
 import type { SpokenLanguageId } from "../core/spoken-language";
 import { noShowAutoCancelRule } from "../core/no-show-auto-cancel-rule";
@@ -399,13 +407,16 @@ const EVIDENCE_LOCATION = {
  * 提交完工凭证（两张照片 + 说明 + 定位）。推进写法同
  * worker.assignments.$assignmentId.test.ts 的 seedAcceptedAssignment。
  * requesterId（#767 拆 2+3）传 orgId 时是 Organization 名义的单。
+ * category（#3773）：给了就用这份发布快照发布（如两项费率都是 0/0 的
+ * 单），不给用 seedOpenJob 的默认快照。
  */
 async function seedEvidenceSubmitted(
   marketplace: Marketplace,
   requesterId?: string,
+  category?: CategorySnapshot,
 ) {
   await seedWorkerRouteUsers(workerRouteState.repo!);
-  const job = await seedOpenJob(workerRouteState.repo!, undefined, {
+  const job = await seedOpenJob(workerRouteState.repo!, category, {
     requesterId,
   });
   const grabbed = await marketplace.grab("worker-1", job.id);
@@ -499,12 +510,18 @@ async function seedRegrabbedEvidenceSubmitted(marketplace: Marketplace) {
 /**
  * requester-1 的单推进到等待裁决（disputed，#431 拆 1/2）：seedEvidenceSubmitted
  * → Requester 打回 → Worker 提起 Dispute。accept / escalate 冲突用例的起点。
+ * category 原样传给 seedEvidenceSubmitted。
  */
 async function seedDisputedJob(
   marketplace: Marketplace,
   requesterId?: string,
+  category?: CategorySnapshot,
 ) {
-  const { job, assignment } = await seedEvidenceSubmitted(marketplace, requesterId);
+  const { job, assignment } = await seedEvidenceSubmitted(
+    marketplace,
+    requesterId,
+    category,
+  );
   await marketplace.reject(requesterId ?? "requester-1", assignment.id, {
     reason: { text: "Not clean.", lang: "en" },
     photos: [new Uint8Array([7, 7])],
@@ -3060,12 +3077,19 @@ describe("/requester/jobs/:jobId loader：已验收的只读完工凭证（#2437
   });
 });
 
-/** loader 下发的裁决状态形状（#824；只放算好的种类和退款 cents）。 */
+/** loader 下发的裁决状态形状（#824；只放算好的种类和退款 cents；全退
+ *  另带两项费用的退回情况，#3773）。 */
 type DisputeData =
   | { kind: "awaitingOperator" }
   | { kind: "reworkOrdered" }
   | { kind: "reworkSubmitted" }
-  | { kind: "resolved"; verdictKind: string; refundCents: number }
+  | {
+      kind: "resolved";
+      verdictKind: string;
+      refundCents: number;
+      serviceFee?: FeeRefundView;
+      paymentFee?: FeeRefundView;
+    }
   | null;
 
 describe("/requester/jobs/:jobId loader：裁决状态（#824）", () => {
@@ -3209,10 +3233,94 @@ describe("/requester/jobs/:jobId loader：裁决状态（#824）", () => {
     });
   });
 
-  it("全退确认结案：resolved，退款取账本里给 Requester 的分录", async () => {
+  it("全退确认结案：resolved，退款取账本里给 Requester 的分录；两项费用不退、金额与账本一致（#3773）", async () => {
     const { requesterJobDetail, commitLogin, marketplace, disputes } =
       await loadRoutes();
     const { job, assignment } = await seedDisputedJob(marketplace);
+    // 夹具里的单没走过付款：照发布付款时的三笔分录补上账本（价格进
+    // 托管、Service Fee 进 FEE、Payment Fee 进 PAYMENT_FEE，写法同
+    // app/core/marketplace/jobs.ts），两项费用才有「不退多少」可言。
+    const repo = workerRouteState.repo!;
+    const paidAt = new Date("2027-01-10T08:00:00.000Z");
+    for (const entry of [
+      { to: `SECURED:${job.id}`, amount: 12000, memo: "Secured Amount" },
+      { to: "FEE", amount: 630, memo: "Service Fee" },
+      { to: PAYMENT_FEE_ACCOUNT, amount: 390, memo: "Payment Fee" },
+    ]) {
+      await repo.appendLedgerEntry({
+        at: paidAt,
+        from: `REQUESTER:${job.requesterId}`,
+        jobId: job.id,
+        ...entry,
+      });
+    }
+    await disputes.submitMoneyVerdict("operator-2", assignment.id, {
+      kind: "refundRequester",
+    });
+    await disputes.confirmVerdict("operator-1", assignment.id);
+    const cookie = await commitLogin(new Request("http://x/"), "requester-1");
+
+    const result = (await requesterJobDetail.loader(
+      getDetailLoaderArgs(job.id, { Cookie: cookie }),
+    )) as { dispute: DisputeData };
+
+    // 不退的金额 = 本 Job 账本里留在 FEE / PAYMENT_FEE 的净额（裁决只写
+    // 一笔 Job 金额给 Requester，没有费用的反向分录）。
+    const jobEntries = (await repo.listLedgerEntries()).filter(
+      (entry) => entry.jobId === job.id,
+    );
+    const net = netForJob(job.id, jobEntries);
+
+    expect(result.dispute).toEqual({
+      kind: "resolved",
+      verdictKind: "refundRequester",
+      refundCents: 12000,
+      serviceFee: { kind: "notRefunded", cents: 630 },
+      paymentFee: { kind: "notRefunded", cents: 390 },
+    });
+    expect(result.dispute).toEqual({
+      kind: "resolved",
+      verdictKind: "refundRequester",
+      refundCents: 12000,
+      serviceFee: { kind: "notRefunded", cents: net.feeNet },
+      paymentFee: { kind: "notRefunded", cents: net.paymentFeeNet },
+    });
+    // 全退只动 Job 金额：账本里只有一笔裁决分录，没有从 FEE /
+    // PAYMENT_FEE 出去的分录。
+    const rulingEntries = jobEntries.filter((entry) =>
+      entry.memo.startsWith("Dispute: "),
+    );
+    expect(rulingEntries).toEqual([
+      expect.objectContaining({
+        from: `SECURED:${job.id}`,
+        to: `REQUESTER:${job.requesterId}`,
+        amount: 12000,
+        memo: "Dispute: Refund Requester",
+      }),
+    ]);
+    expect(
+      jobEntries.filter(
+        (entry) =>
+          entry.from === "FEE" || entry.from === PAYMENT_FEE_ACCOUNT,
+      ),
+    ).toEqual([]);
+  });
+
+  it("全退确认结案、两项费用发布时都不收（快照费率 0/0）：两项都下发 notCharged，不是金额（#3773）", async () => {
+    const { requesterJobDetail, commitLogin, marketplace, disputes } =
+      await loadRoutes();
+    // 两项费率都是 0/0（不收）的单：发布快照在发布时定下、事后改不了，
+    // 用这份快照发布再推进到 Dispute。
+    const snapshot = snapshotOf(
+      PRESET_CATEGORIES.find((category) => category.id === "general-repair")!,
+    );
+    snapshot.serviceFeeRate = { bps: 0, fixed: 0 };
+    snapshot.paymentFeeRate = { bps: 0, fixed: 0 };
+    const { job, assignment } = await seedDisputedJob(
+      marketplace,
+      undefined,
+      snapshot,
+    );
     await disputes.submitMoneyVerdict("operator-2", assignment.id, {
       kind: "refundRequester",
     });
@@ -3227,6 +3335,8 @@ describe("/requester/jobs/:jobId loader：裁决状态（#824）", () => {
       kind: "resolved",
       verdictKind: "refundRequester",
       refundCents: 12000,
+      serviceFee: { kind: "notCharged" },
+      paymentFee: { kind: "notCharged" },
     });
   });
 

@@ -661,10 +661,10 @@ export default {
   // #2162 起显示在待批准卡片内，文案说明超的是「已批准合计（含本笔）」。
   "requester.jobDetail.variation.capExceeded":
     "Approving this variation would make the total of approved variations, including this one, exceed the job price. You can reject it instead.",
-  // Dispute 裁决状态卡（#824）：三种状态的文案。带金额的两条用前后缀键
-  // 拼（t 不支持插值，写法同验收的 payPrefix）；全退和拆分都写明
-  // Service Fee 不退（ADR 0004：Grab 之后 Service Fee 一律不退），三条
-  // 都注明裁决为终局（GLOSSARY「Dispute」）。
+  // Dispute 裁决状态卡（#824）：三种状态的文案。拆分带金额的一条用前后缀
+  // 键拼（t 不支持插值，写法同验收的 payPrefix），写明 Service Fee 不退
+  //（ADR 0004：Grab 之后 Service Fee 一律不退）；全退逐项列出退款构成
+  //（#3773）；三条都注明裁决为终局（GLOSSARY「Dispute」）。
   "requester.jobDetail.dispute.title": "Dispute",
   "requester.jobDetail.dispute.awaitingOperator":
     "Waiting for the Operator's decision",
@@ -673,10 +673,16 @@ export default {
   "requester.jobDetail.dispute.resolvedPrefix": "Decision confirmed: ",
   "requester.jobDetail.dispute.resolved.payWorker":
     "the full amount goes to the worker.",
-  "requester.jobDetail.dispute.resolved.refundRequesterPrefix":
-    "the full amount was refunded to you (",
-  "requester.jobDetail.dispute.resolved.refundRequesterSuffix":
-    ", Service Fee not refunded).",
+  // 全退（#3773，ACC-018）：引导句后逐项列出工单金额、Service Fee、
+  // Payment Fee 的退回情况，不再只写一句「已全额退款」。金额行是模板键，
+  // 页面用 fillTemplate 填 amount；行标签沿用 common.term 的三个词。某项
+  // 发布时就不收的，值用运营端那两条「Not charged」文案、不显示金额。
+  "requester.jobDetail.dispute.resolved.refundRequester.intro":
+    "full refund ruling. What was refunded:",
+  "requester.jobDetail.dispute.resolved.jobAmountRefunded":
+    "Refunded {amount}",
+  "requester.jobDetail.dispute.resolved.feeNotRefunded":
+    "Not refunded ({amount})",
   "requester.jobDetail.dispute.resolved.splitPrefix":
     "the amount was split (refunded to you ",
   "requester.jobDetail.dispute.resolved.splitSuffix":
