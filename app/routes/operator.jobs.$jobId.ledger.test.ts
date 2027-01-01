@@ -10,6 +10,7 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 import type { Route } from "./+types/operator.jobs.$jobId.ledger";
 import type { InMemoryDisputeStore } from "../core/dispute";
 import { InMemoryRepository } from "../core/fakes";
+import { formatDateTime } from "../i18n/datetime";
 import { countingProxy } from "../test/counting-proxy";
 
 const state = vi.hoisted(() => ({
@@ -758,8 +759,9 @@ describe("/operator/jobs/:jobId/ledger loader：线下转账登记（#3058）", 
 });
 
 /** 建一张先付款再价格补付到账的单：首付三笔 + 补付三笔，补付分录的
- *  at 与 Top-up 的 updatedAt（生效时刻 appliedAt）是同一枚时间（照生产
- *  confirmTopUp 的写法，app/core/marketplace/jobs.ts）。 */
+ *  at 与 Top-up 生效时写下的 appliedAt（当时也写进 updatedAt）是同一枚
+ *  时间（照生产 confirmTopUp 的写法，app/core/marketplace/jobs.ts）。
+ *  连 Top-up 和生效时刻一起返回，供「生效后再退满」的用例接着改状态。 */
 async function seedJobWithPriceTopUp() {
   const repo = state.repo!;
   await repo.createUser({
@@ -846,13 +848,13 @@ async function seedJobWithPriceTopUp() {
   if (changed === undefined) {
     throw new Error("夹具前提不成立：Top-up 没有生效");
   }
-  return job;
+  return { job, topUp, appliedAt };
 }
 
 describe("/operator/jobs/:jobId/ledger loader：价格补付行（#3499）", () => {
   it("finance Operator：补付三行下发 topUp=true，首付三行 false", async () => {
     const { route } = await loadRoute();
-    const job = await seedJobWithPriceTopUp();
+    const { job } = await seedJobWithPriceTopUp();
     const cookie = await createOperator(
       "operator-1",
       "+64210000004",
@@ -881,12 +883,67 @@ describe("/operator/jobs/:jobId/ledger loader：价格补付行（#3499）", () 
     ]);
   });
 
-  it("pending 的 price_change 与 kind=variation 的 Top-up：updatedAt 即使与分录 at 相同也不标（loader 只收 applied 的 price_change）", async () => {
+  // 生效后退满（#3781 / #3782 把补付标成 refunded）：运营看到的补付行
+  // 要和 applied 时一模一样。markTopUpRefunded 把 updatedAt 改成当前
+  // 时间、appliedAt 原样保留——按 status = applied 或 updatedAt 认补付行
+  // 的话，退满后这三行会从「补付」变回首付。
+  it("生效后退满（refunded）的 price_change 补付：补付三行仍在、金额不变、topUp=true，行时间等于 appliedAt（#3780）", async () => {
     const { route } = await loadRoute();
     const repo = state.repo!;
-    // 只建首付（没有已生效的补付）：未生效的补付 updatedAt = createdAt，
-    // 不是生效时刻；各造一笔 at 恰好等于它的分录，验证不因时间巧合被
-    // 标成补付。variation Top-up（#3523 不在本票范围）同样不收。
+    const { job, topUp, appliedAt } = await seedJobWithPriceTopUp();
+    const cookie = await createOperator(
+      "operator-1",
+      "+64210000004",
+      "finance",
+    );
+    const whileApplied = await route.loader(
+      loaderArgs(job.id, { Cookie: cookie }),
+    );
+    expect((await repo.getTopUp(topUp.id))!.status).toBe("applied");
+
+    expect(await repo.markTopUpRefunded(topUp.id, "re_topup_1")).toBe(true);
+
+    // 前提：状态已是 refunded，updatedAt 被改成当前时间（不再是生效
+    // 时刻），appliedAt 没动。下面的断言分的就是「读 updatedAt / 只认
+    // applied」与「读 appliedAt / 认已生效」两种口径。
+    expect(await repo.getTopUp(topUp.id)).toMatchObject({
+      status: "refunded",
+      appliedAt,
+    });
+    expect(
+      (await repo.getTopUp(topUp.id))!.updatedAt.getTime(),
+    ).not.toBe(appliedAt.getTime());
+
+    const data = await route.loader(loaderArgs(job.id, { Cookie: cookie }));
+
+    // 整份下发一致：行、时间串、金额、补付标记、合计都没有因为退满而变。
+    expect(data).toEqual(whileApplied);
+    // 再点名锁验收标准的三样：补付三行仍在、金额不变、行时间是生效
+    // 时刻 appliedAt（服务端拼成展示串，按下发的语言比对）。
+    const topUpRows = data.rows.filter((row) => row.topUp);
+    expect(topUpRows).toHaveLength(3);
+    expect(topUpRows.map((row) => row.amountCents)).toEqual([3000, 600, 37]);
+    expect(topUpRows.map((row) => row.typeKey)).toEqual([
+      "securedAmount",
+      "serviceFee",
+      "paymentFee",
+    ]);
+    expect(topUpRows.map((row) => row.atText)).toEqual([
+      formatDateTime(appliedAt, data.lang),
+      formatDateTime(appliedAt, data.lang),
+      formatDateTime(appliedAt, data.lang),
+    ]);
+  });
+
+  it("没生效过的 Top-up（pending、未生效就退回的 refunded、kind=variation）：updatedAt 即使与分录 at 相同也不标（loader 只收已生效的 price_change）", async () => {
+    const { route } = await loadRoute();
+    const repo = state.repo!;
+    // 只建首付（没有已生效的补付）：没生效过的 Top-up 没有 appliedAt，
+    // updatedAt 不是生效时刻；各造一笔 at 恰好等于它 updatedAt 的分录，
+    // 验证不因时间巧合被标成补付。未生效就退回的 refunded（#3780）与
+    // 「生效后退满」状态相同、只差 appliedAt 为空，只看状态列表或拿
+    // updatedAt 顶替 appliedAt 都会把它误标。variation Top-up（#3523 不在
+    // 本票范围）同样不收。
     await repo.createUser({
       id: "requester-1",
       phone: "+64210000001",
@@ -909,6 +966,30 @@ describe("/operator/jobs/:jobId/ledger loader：价格补付行（#3499）", () 
       from: "REQUESTER:requester-1",
       to: `SECURED:${job.id}`,
       amount: 12000,
+      jobId: job.id,
+      memo: "Secured Amount",
+    });
+    // 未生效就退回：pending 直接转 refunded（钱原路退回，没经过 applied）。
+    const neverApplied = await repo.savePendingTopUp({
+      jobId: job.id,
+      kind: "price_change",
+      newPrice: 15000,
+      amount: 3000,
+      fee: 600,
+      paymentFee: 37,
+    });
+    expect(await repo.markTopUpRefunded(neverApplied.id, "re_never_applied")).toBe(
+      true,
+    );
+    // 前提：状态已是 refunded（updatedAt 被改成当前时间），没有生效时刻。
+    const neverAppliedNow = (await repo.getTopUp(neverApplied.id))!;
+    expect(neverAppliedNow.status).toBe("refunded");
+    expect(neverAppliedNow.appliedAt).toBeUndefined();
+    await repo.appendLedgerEntry({
+      at: neverAppliedNow.updatedAt,
+      from: "REQUESTER:requester-1",
+      to: `SECURED:${job.id}`,
+      amount: 3000,
       jobId: job.id,
       memo: "Secured Amount",
     });
@@ -953,10 +1034,15 @@ describe("/operator/jobs/:jobId/ledger loader：价格补付行（#3499）", () 
 
     const data = await route.loader(loaderArgs(job.id, { Cookie: cookie }));
 
-    // 前提：首付与两笔巧合分录都在（loader 漏掉 kind / status 过滤、把
-    // 这两枚 updatedAt 也收进集合时，下面的 every 会变红）。
-    expect(data.rows).toHaveLength(3);
-    expect(data.rows.every((row) => row.topUp === false)).toBe(true);
+    // 前提：首付与三笔巧合分录都在（loader 漏掉 kind 过滤、只按状态列表
+    // 认生效、或把这几枚 updatedAt 也收进集合时，下面的断言会变红）。
+    expect(data.rows).toHaveLength(4);
+    expect(data.rows.map((row) => row.topUp)).toEqual([
+      false,
+      false,
+      false,
+      false,
+    ]);
   });
 });
 

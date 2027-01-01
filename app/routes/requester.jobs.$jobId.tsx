@@ -131,6 +131,7 @@ import {
 import { postGrabCancelSplit } from "../core/call-out-settlement";
 import { netForJob } from "../core/job-refund";
 import { ABANDONMENT_VARIATION_SERVICE_FEE_MEMO } from "../core/abandonment-variation-refund";
+import { isEffectiveTopUp } from "../core/refund-ledger";
 import { noShowAutoCancelAt } from "../core/no-show-auto-cancel";
 import { canPayTopUp } from "../core/payment-limit";
 import {
@@ -2580,21 +2581,24 @@ export async function action({ request, params }: Route.ActionArgs) {
       );
       if (!stillPending) {
         // webhook 抢先（PAY-040，#3407）：已没有 pending 时，这笔
-        // 可能已被 confirmTopUp 推进成 applied（钱已入账、价格已变）。
+        // 可能已被 confirmTopUp 推进生效（钱已入账、价格已变）。
         // 确认框带回提交时看到的那笔 topUpId，按 id 核对是本单的 Price
-        // Change 补付且已 applied → 409「无法放弃」，不静默跳回。topUpId
+        // Change 补付且已生效 → 409「无法放弃」，不静默跳回。topUpId
         // 是页面带来的，不当信任输入：非字符串 / 空串忽略，按 id 查到后
         // 还要核对 jobId——void、别的单的补付都不在此列，照旧走下面的
         // 幂等回退。只在没有 pending 时判：还有别的 pending（网关故障等）
         // 不映射成「已付款」，照旧上抛。
+        // 「已生效」的口径同资金来源（isEffectiveTopUp，#3780）：生效后退
+        // 满的补付钱入过账、价格变过，照样 409；没生效就退回的 refunded
+        // 没有 appliedAt，和 void 一样走幂等回退。
         const topUpId = form.get("topUpId");
         if (typeof topUpId === "string" && topUpId !== "") {
-          const applied = await repo.getTopUp(topUpId);
+          const byId = await repo.getTopUp(topUpId);
           if (
-            applied !== undefined &&
-            applied.jobId === job.id &&
-            applied.kind === "price_change" &&
-            applied.status === "applied"
+            byId !== undefined &&
+            byId.jobId === job.id &&
+            byId.kind === "price_change" &&
+            isEffectiveTopUp(byId)
           ) {
             return topUpErrorData("abandonFailed");
           }
