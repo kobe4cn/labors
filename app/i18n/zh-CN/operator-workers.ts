@@ -19,6 +19,12 @@ const zhCN: Record<keyof typeof enOperatorWorkers, string> = {
   "operator.workers.status.notBanned": "未被 Ban",
   "operator.workers.noExpiry": "无到期日",
   "operator.workers.empty": "还没有工人。",
+  // 列表页的搜索框（#3806，#3736 拆 3/3）：?q= 按显示名子串或手机号后几位
+  // 匹配，手机号本身不显示（ADR 0013）。
+  "operator.workers.search.label": "搜索工人",
+  "operator.workers.search.placeholder": "显示名或手机号后几位",
+  "operator.workers.search.submit": "搜索",
+  "operator.workers.search.empty": "没有匹配的工人",
   // 列表页的下 Ban / 解除表单（#2014）；解除表单复用下 Ban 表单的
   // 理由标签与提示。
   "operator.workers.ban.title": "下 Ban",

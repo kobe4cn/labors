@@ -4,6 +4,8 @@
 // 与 .data 请求都挡，#339）。列表一次查回（listWorkersWithBan 一条
 // SQL），不逐个补查用户（getUsersByIds 0 次，查库次数不随 Worker 数增
 // 长）；loader 只下发姓名与拼好的展示串，不下发手机号（ADR 0013）。
+// ?q= 搜索（#3806）：q 过 parseWorkerSearch 后分流到 searchWorkersWithBan
+// / listWorkersWithBan，各查一次；空 q、非法 q 回落成不筛选。
 // action 的门禁与拒绝用例照 app/routes/operator.credentials.test.ts；
 // 到期日的恶意输入类别照 app/test/malicious-inputs.test.ts。Ban 历史
 // 详情页在 #2015。marketplace 写法照 operator.recoveries.test.ts。
@@ -413,6 +415,230 @@ describe("/operator/workers loader：列表内容", () => {
     expect(counted.calls.listWorkersWithBan).toBe(1);
     // countingProxy 只给调用过的方法记键：没调过就是 undefined。
     expect(counted.calls.getUsersByIds ?? 0).toBe(0);
+    // 不带 q 不走搜索（#3806）：搜索命令一次都不调。
+    expect(counted.calls.searchWorkersWithBan ?? 0).toBe(0);
+  });
+});
+
+// ===== ?q= 搜索（#3806，#3736 拆 3/3）=====
+//
+// 列表页接上搜索框：q 先过 parseWorkerSearch（规范化失败回落 null =
+// 不筛选），非 null 调 searchWorkersWithBan，否则照旧 listWorkersWithBan。
+// 规则本身（显示名子串 / 手机号后缀）由 app/core/worker-ban-contract.ts
+// 在两个仓库实现上覆盖，这里只测路由的接线：分流、回显、查库次数、
+// .data 与页面一致、不下发手机号。用的是 InMemory fake。
+
+/** 带 ?q= 时 loader 的整份返回值：rows 之外多一个回显的 q。 */
+type SearchLoaderData = { rows: Row[]; q: string };
+
+/**
+ * 登录 Operator 并把 repo 换成计数代理：造数必须在调用之前做完。
+ * 返回的 route / cookie / counted 给 runSearchLoader 用；同一测试里要跑
+ * 多次 loader（页面与 .data 对比）时复用这一份，operator-test 只建一次。
+ */
+async function prepareSearchLoader(
+  operatorPermission: "general" | "finance" = "general",
+) {
+  const { route, commitLogin } = await loadRoute();
+  const cookie = await loginOperator(commitLogin, operatorPermission);
+  const counted = countingProxy(state.repo!);
+  state.repo = counted.proxy;
+  return { route, cookie, counted };
+}
+
+/**
+ * 带 ?q=<rawQ> 跑 loader。rawQ 是用户在搜索框 / 地址栏里提交的原始串，
+ * 经 URLSearchParams 编码（控制字符、空格百分号转义后原样到达 loader），
+ * 不手拼 URL。suffix 传 ".data" 走单页路由的数据请求（#339）。
+ */
+async function runSearchLoader(
+  route: Awaited<ReturnType<typeof loadRoute>>["route"],
+  cookie: string,
+  args: { rawQ: string; suffix?: string },
+): Promise<SearchLoaderData> {
+  const query = new URLSearchParams({ q: args.rawQ }).toString();
+  const data = (await route.loader(
+    loaderArgs(
+      { Cookie: cookie },
+      `http://x/operator/workers${args.suffix ?? ""}?${query}`,
+    ),
+  )) as SearchLoaderData;
+  lastLoaderData = data;
+  return data;
+}
+
+describe("/operator/workers loader：?q= 搜索（#3806）", () => {
+  it.each(["general", "finance"] as const)(
+    "%s Operator：?q= 按显示名匹配，只返回显示名含搜索词的 Worker（大小写不同也命中）",
+    async (operatorPermission) => {
+      await seedWorkers(state.repo!);
+      await state.repo!.updateUserDisplayName("worker-2", "Alice Ngata");
+      // 没存显示名、名字里不含搜索词的 Worker 都被筛掉。
+      await state.repo!.createUser({
+        id: "worker-3",
+        phone: "+64210000006",
+        role: "worker",
+      });
+      const { route, cookie, counted } = await prepareSearchLoader(operatorPermission);
+
+      const data = await runSearchLoader(route, cookie, { rawQ: "alice" });
+
+      // 整行全等：搜索路径拼行的口径（姓名、状态、到期日）与列表路径一致。
+      expect(data.rows).toEqual([
+        {
+          id: "worker-2",
+          name: "Alice Ngata",
+          banned: false,
+          statusLabel: "Not banned",
+          expiresLabel: "—",
+        },
+      ]);
+      expect(data.q).toBe("alice");
+      expect(counted.calls.searchWorkersWithBan).toBe(1);
+      // countingProxy 只给调用过的方法记键：没调过就是 undefined。
+      expect(counted.calls.listWorkersWithBan ?? 0).toBe(0);
+
+      // 不随 Worker 数增长（#1101）：多两个名字同样命中的 Worker 再搜一次，
+      // 命中行从 1 行变 3 行，仓储上的整张调用表不变（搜索后没有逐行补查）。
+      // 造数也经过计数代理：清零后再跑 loader。
+      const callsWithOneMatch = { ...counted.calls };
+      for (const [id, phone, displayName] of [
+        ["worker-4", "+64210000007", "Alice Cooper"],
+        ["worker-5", "+64210000008", "Malice"],
+      ] as const) {
+        await state.repo!.createUser({ id, phone, role: "worker", displayName });
+      }
+      counted.reset();
+      const wider = await runSearchLoader(route, cookie, { rawQ: "alice" });
+      expect(wider.rows.map((row) => row.id)).toEqual([
+        "worker-2",
+        "worker-4",
+        "worker-5",
+      ]);
+      expect(counted.calls).toEqual(callsWithOneMatch);
+    },
+  );
+
+  it("回显规范化后的值：首尾空白被去掉，用户输入的原始串不回写到页面", async () => {
+    await seedWorkers(state.repo!);
+    await state.repo!.updateUserDisplayName("worker-2", "Alice");
+    const { route, cookie } = await prepareSearchLoader();
+
+    const data = await runSearchLoader(route, cookie, { rawQ: "  Alice  " });
+
+    expect(data.rows.map((row) => row.id)).toEqual(["worker-2"]);
+    expect(data.q).toBe("Alice");
+  });
+
+  it("?q= 按手机号后缀匹配：003 只命中对应 Worker，Ban 状态照常拼好；整份下发数据不带手机号", async () => {
+    await seedWorkers(state.repo!);
+    await seedBan(state.repo!);
+    const { route, cookie, counted } = await prepareSearchLoader();
+
+    const data = await runSearchLoader(route, cookie, { rawQ: "003" });
+
+    expect(data.rows).toEqual([
+      {
+        id: "worker-2",
+        name: "Worker 2",
+        banned: true,
+        statusLabel: "Banned",
+        expiresLabel: "2026-12-20",
+      },
+    ]);
+    expect(data.q).toBe("003");
+    expect(counted.calls.searchWorkersWithBan).toBe(1);
+    expect(counted.calls.listWorkersWithBan ?? 0).toBe(0);
+    // 否定断言前先确认整份数据非空且含这一行（ADR 0013：手机号只在
+    // 服务端匹配，不下发）。
+    const serialized = JSON.stringify(data);
+    expect(serialized).toContain("worker-2");
+    expect(serialized).not.toContain("+64210000003");
+    // 不带 + 的 E.164 与纯数字国内写法里都有这一段。
+    expect(serialized).not.toContain("10000003");
+    // 没命中的 Worker 连行都没有。
+    expect(serialized).not.toContain("+64210000002");
+  });
+
+  it("页面请求与 .data 请求结果一致：有 q、规范化失败回落为空 q 时各比一次", async () => {
+    await seedWorkers(state.repo!);
+    await state.repo!.updateUserDisplayName("worker-2", "Alice");
+    const { route, cookie } = await prepareSearchLoader();
+
+    for (const rawQ of ["Alice", "", "\t"]) {
+      const page = await runSearchLoader(route, cookie, { rawQ });
+      const dataRequest = await runSearchLoader(route, cookie, {
+        rawQ,
+        suffix: ".data",
+      });
+
+      expect(dataRequest).toEqual(page);
+    }
+  });
+
+  // 非法 q 一律回落成「不筛选」：列出全部、走 listWorkersWithBan、回显
+  // 空串。空串 / 只有空白 / 超长取自共用用例集的 emptyAndLong，控制
+  // 字符取 controlChars 整类（含夹在路径、手机号中间的形态）。
+  describe("空 q 与非法 q：列出全部", () => {
+    const fallsBackCases: Array<{ label: string; rawQ: string }> = [
+      // 「只有空白」那条共用用例带 TAB，走的是控制字符分支；纯空格
+      // 与 Unicode 空白才走「trim 之后为空」分支，这里补两例。
+      { label: "只有普通空格", rawQ: "   " },
+      { label: "只有全角空格与不换行空格", rawQ: "\u3000\u00A0" },
+      ...emptyAndLong.map((entry) => ({ label: entry.label, rawQ: entry.value })),
+      ...controlChars.map((entry) => ({ label: entry.label, rawQ: entry.value })),
+    ];
+    // 用例名只写 label：超长串原样打印会撑爆输出。
+    it.each(fallsBackCases)("$label：回落成不筛选", async ({ label, rawQ }) => {
+      await seedWorkers(state.repo!);
+      await seedBan(state.repo!);
+      const { route, cookie, counted } = await prepareSearchLoader();
+
+      const data = await runSearchLoader(route, cookie, { rawQ });
+
+      expect(data.rows.map((row) => row.id), label).toEqual([
+        "worker-1",
+        "worker-2",
+      ]);
+      expect(data.rows[1]!.statusLabel, label).toBe("Banned");
+      expect(data.q, label).toBe("");
+      // 没有拿非法 q 去调搜索命令（仓库对非法 q 抛 RangeError → 500）。
+      expect(counted.calls.listWorkersWithBan, label).toBe(1);
+      expect(counted.calls.searchWorkersWithBan ?? 0, label).toBe(0);
+    });
+  });
+
+  // 斜杠 / 反斜杠、协议与 @、非 ASCII 近形字符、全角数字：parseWorkerSearch
+  // 不拒它们（只拒控制字符、空白、超长），都是普通的字面量搜索词——只
+  // 用来匹配显示名与手机号后缀，不当路径、链接或号码用。路由照常走搜索：
+  // 不抛错（不 500）、不回落成列出全部、回显原样。种子里没有 Worker 的名字
+  // 含这些串，结果是空列表。末尾一例是 worker-2 手机号后缀的全角写法：
+  // 只有 ASCII 数字才算手机号后缀，全角数字不得命中它（存储层的规则由
+  // app/core/worker-ban-contract.ts 覆盖，这里锁的是路由原样透传）。
+  describe("字面量搜索词（斜杠、协议、非 ASCII 近形、全角数字）：照常走搜索，不 500、不回落成全部", () => {
+    const literalCases: Array<{ label: string; rawQ: string }> = [
+      ...slashBackslash,
+      ...protocolAndAt,
+      ...nonAsciiLookalikes,
+      ...fullWidthDigits,
+      { label: "全角数字 ０００３（worker-2 手机号后缀的全角写法）", value: "０００３" },
+    ].map((entry) => ({ label: entry.label, rawQ: entry.value }));
+
+    it.each(literalCases)(
+      "$label：搜索结果为空、回显原样",
+      async ({ label, rawQ }) => {
+        await seedWorkers(state.repo!);
+        await state.repo!.updateUserDisplayName("worker-2", "Alice Ngata");
+        const { route, cookie, counted } = await prepareSearchLoader();
+
+        const data = await runSearchLoader(route, cookie, { rawQ });
+
+        expect(data.rows, label).toEqual([]);
+        expect(data.q, label).toBe(rawQ);
+        expect(counted.calls.searchWorkersWithBan, label).toBe(1);
+        expect(counted.calls.listWorkersWithBan ?? 0, label).toBe(0);
+      },
+    );
   });
 });
 

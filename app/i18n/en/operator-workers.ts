@@ -19,6 +19,13 @@ export default {
   "operator.workers.status.notBanned": "Not banned",
   "operator.workers.noExpiry": "No expiry",
   "operator.workers.empty": "No workers yet.",
+  // Search box on the list page (#3806, #3736 part 3/3): the ?q= query
+  // matches a display name substring or the last digits of a phone number
+  // (the number itself is never shown — ADR 0013).
+  "operator.workers.search.label": "Search workers",
+  "operator.workers.search.placeholder": "Name or last digits of phone",
+  "operator.workers.search.submit": "Search",
+  "operator.workers.search.empty": "No matching workers",
   // Ban / unban forms on the list page (#2014); the unban form reuses the
   // reason label and help from the ban form.
   "operator.workers.ban.title": "Ban worker",

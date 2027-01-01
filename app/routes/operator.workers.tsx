@@ -11,6 +11,11 @@
 // 转换在路由层做，错误按 workerId 落回对应行。Ban / 解除 Ban 成功后
 // 与事件写库同一事务各补一条审计（#3241，ADR 0027），被拒不写。Ban
 // 历史详情页在 operator.workers.$id（#2015），侧栏入口在 #1940。
+// 搜索（#3806，#3736 拆 3/3）：页顶一个 GET 搜索框，?q= 先过
+// parseWorkerSearch——规范化成功调 searchWorkersWithBan（同样一次查回，
+// 规则在存储层），失败（空、含控制字符、超长）回落成不筛选、照旧列出
+// 全部，所以非法 q 不会 500。输入框只回显规范化后的值（失败回显空串）；
+// 分享链接带的是 URL 里原样的 q，打开时同样过一遍规范化，结果可复现。
 import {
   data,
   Form,
@@ -39,6 +44,7 @@ import { localDayKey } from "../i18n/datetime";
 import { getLang } from "../i18n/lang.server";
 import { singleString } from "../operator/category-form";
 import { parseExpiryDate } from "../operator/credential-review-form";
+import { parseWorkerSearch } from "../operator/worker-search";
 import { userDisplayName } from "../operator/user-names";
 import { DataTable, type DataTableColumn } from "../ui/data-table";
 import { Field, Input, Textarea } from "../ui/field";
@@ -89,8 +95,15 @@ export async function loader({ request }: Route.LoaderArgs) {
   // 不传 permission：列表不区分普通运营 / 财务（ADR 0006）。
   const user = await requireOperator(request);
   const lang = await getLang(request);
+  // q 不可信：不合法（null）就不筛选。不能把原始串直接交给
+  // searchWorkersWithBan——仓库对不合法的搜索词抛 RangeError，会变成 500。
+  const q = parseWorkerSearch(new URL(request.url).searchParams.get("q"));
+  const commands = commandsFor(user, getServerMarketplace());
+  const workers =
+    q === null
+      ? await commands.listWorkersWithBan()
+      : await commands.searchWorkersWithBan(q);
   // 姓名、状态、到期日都在服务端拼好；行里只有 id 和展示串，不带手机号。
-  const workers = await commandsFor(user, getServerMarketplace()).listWorkersWithBan();
   const rows: Row[] = workers.map((worker) => ({
     id: worker.id,
     name: userDisplayName(lang, worker.id, worker.name ?? undefined),
@@ -98,7 +111,8 @@ export async function loader({ request }: Route.LoaderArgs) {
     statusLabel: statusLabelOf(lang, worker.ban),
     expiresLabel: expiresLabelOf(lang, worker.ban),
   }));
-  return { lang, rows };
+  // 规范化失败回显空串：用户输入的原始串（夹着控制字符、超长）不回写页面。
+  return { lang, rows, q: q ?? "" };
 }
 
 /**
@@ -367,7 +381,7 @@ function WorkerBanForm({
 }
 
 export default function OperatorWorkersPage() {
-  const { lang, rows } = useLoaderData<typeof loader>();
+  const { lang, rows, q } = useLoaderData<typeof loader>();
   const actionData = useActionData<typeof action>();
   const navigation = useNavigation();
   const submitting =
@@ -425,11 +439,39 @@ export default function OperatorWorkersPage() {
         title={t(lang, "operator.workers.title")}
         description={t(lang, "operator.workers.description")}
       />
+      {/* 搜索条：GET 表单只筛数据、没有副作用，不需要同源检查。回显的是
+          loader 规范化后的 q（key 跟着换，输入框按新值重挂）；清空后提交
+          URL 是 ?q=，loader 回落成不筛选。 */}
+      <form
+        method="get"
+        action="/operator/workers"
+        aria-label={t(lang, "operator.workers.search.label")}
+        className="flex flex-wrap items-end gap-3"
+      >
+        <Field label={t(lang, "operator.workers.search.label")}>
+          {(control) => (
+            <Input
+              key={`q-${q}`}
+              {...control}
+              name="q"
+              type="search"
+              defaultValue={q}
+              placeholder={t(lang, "operator.workers.search.placeholder")}
+              className="w-72"
+            />
+          )}
+        </Field>
+        <Button type="submit">{t(lang, "operator.workers.search.submit")}</Button>
+      </form>
       <DataTable
         columns={columns}
         rows={rows}
         getRowKey={(row) => row.id}
-        empty={t(lang, "operator.workers.empty")}
+        empty={
+          q !== ""
+            ? t(lang, "operator.workers.search.empty")
+            : t(lang, "operator.workers.empty")
+        }
       />
     </div>
   );
