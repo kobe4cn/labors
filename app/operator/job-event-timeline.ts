@@ -193,7 +193,11 @@ export type OperatorActorEvent =
  * 验收按履约流程排在完工凭证之后、放弃之前，#3023）。同一
  * Assignment 的 Dispute 行按动作发生序排（财务确认先于裁决生效——
  * confirmedAt 与 resolvedAt 同笔写入），再排返修申请，最后是 Job 级的
- * 重新放出与取消。 */
+ * 重新放出与取消。
+ *
+ * 例外是同一 Assignment 的完工凭证与打回（#3934）：两行同刻时先比业务
+ * 序号（第 n 次提交 2n−1、第 n 次打回 2n，见 jobEventTimeline），打回
+ * 排在下一次提交之前——只按这里的顺序会把同刻的下一次提交排到打回前面。 */
 const KIND_ORDER: Record<OperatorJobEventKind, number> = {
   grab: 0,
   checkIn: 1,
@@ -679,6 +683,15 @@ export function jobEventTimeline(
   repairs: readonly WarrantyRepair[] = [],
 ): OperatorJobEvent[] {
   const events: OperatorJobEvent[] = [];
+  // 凭证行与打回行的业务序号（#3934）：同一 Assignment 的两类行同刻时
+  // 按它排——第 n 次提交 2n−1、第 n 次打回 2n，打回一定在下一次提交之前。
+  // 序号按 Assignment 编（同 submissionNo，#3422），所以连同 Assignment
+  // id 一起记，只在两边属于同一个 Assignment 时参与比较。key 是事件行
+  // 对象本身，spread 出的新行要登记推入数组的那个对象。
+  const businessSeq = new WeakMap<
+    OperatorJobEvent,
+    { assignmentId: string; seq: number }
+  >();
   // 另派返修单（#3671）按 Claim 分组：一张 Claim 可以先另派、取消、
   // 再另派，全部返修单的事件都展开。调用方一次批量取好传入（不查库）。
   const repairsByClaim = new Map<string, WarrantyRepair[]>();
@@ -744,22 +757,30 @@ export function jobEventTimeline(
       // 同刻的脏数据靠 Array.prototype.sort 的稳定性保持原有先后。
       evidenceRows.sort((x, y) => x.at.getTime() - y.at.getTime());
       for (const [index, row] of evidenceRows.entries()) {
-        events.push({ ...row, submissionNo: index + 1 });
+        const event = { ...row, submissionNo: index + 1 };
+        businessSeq.set(event, { assignmentId: a.id, seq: 2 * index + 1 });
+        events.push(event);
       }
     } else {
-      events.push(...evidenceRows);
+      // 单次提交不带 submissionNo，按第 1 次（序号 1）算。
+      for (const row of evidenceRows) {
+        businessSeq.set(row, { assignmentId: a.id, seq: 1 });
+        events.push(row);
+      }
     }
     // 打回（R5-03）：每次打回各一行，时刻取 rejectedAt；相关人是发单方
     //（#3327：打回是发单方的动作，不是 Worker——与验收行同口径，
     // Organization 单由路由按 Organization 名显示）。理由原文随行下发
     //（#3319，只进运营详情，发单方 / 工人页面不读本模块）。
-    for (const rejection of a.rejections) {
-      events.push({
+    for (const [index, rejection] of a.rejections.entries()) {
+      const event = {
         at: rejection.rejectedAt,
-        kind: "rejected",
+        kind: "rejected" as const,
         byUserId: job.publishedBy ?? job.requesterId,
         reason: rejection.reason.text,
-      });
+      };
+      businessSeq.set(event, { assignmentId: a.id, seq: 2 * (index + 1) });
+      events.push(event);
     }
     if (a.acceptedAt !== undefined) {
       // 验收方式已落库（#3318）的按落库值显示；旧数据没有这个键，仍
@@ -865,8 +886,19 @@ export function jobEventTimeline(
       }
       return a.at === null ? 1 : -1;
     }
-    return (
-      a.at.getTime() - b.at.getTime() || KIND_ORDER[a.kind] - KIND_ORDER[b.kind]
-    );
+    const byTime = a.at.getTime() - b.at.getTime();
+    if (byTime !== 0) {
+      return byTime;
+    }
+    const seqA = businessSeq.get(a);
+    const seqB = businessSeq.get(b);
+    if (
+      seqA !== undefined &&
+      seqB !== undefined &&
+      seqA.assignmentId === seqB.assignmentId
+    ) {
+      return seqA.seq - seqB.seq;
+    }
+    return KIND_ORDER[a.kind] - KIND_ORDER[b.kind];
   });
 }

@@ -540,6 +540,157 @@ describe("jobEventTimeline 的验收与打回（R5-03，#3023）", () => {
     ]);
   });
 
+  // 同刻并列按业务先后排（#3934，#3917 拆 2）：打回与下一次提交落在同一
+  // 毫秒时，只看票面顺序（完工凭证在打回之前）会把第 2 次提交排到打回
+  // 前面——同一个 Assignment 的凭证行与打回行先比业务序号（第 n 次提交
+  // 2n−1、第 n 次打回 2n），第 n 次打回一定在第 n+1 次提交之前。
+  /** 种类 + 提交序号的精简视图：断言整条时间线的先后用。 */
+  const order = (events: OperatorJobEvent[]) =>
+    events.map((event) =>
+      event.kind === "evidence" && event.submissionNo !== undefined
+        ? `evidence #${event.submissionNo}`
+        : event.kind,
+    );
+  /** 一条带快照的打回：rejectedAt 与被它覆盖的那版提交时刻。 */
+  const rejection = (rejectedAt: Date, evidenceSubmittedAt: Date) => ({
+    reason: { text: "Hedge uneven", lang: "en" as const },
+    photoRefs: ["rejection-1"],
+    rejectedAt,
+    evidenceSubmittedAt,
+  });
+
+  it("打回与第 2 次提交凭证同一毫秒时，打回在前、第 1 次凭证在最前（#3934）", () => {
+    const T_SUBMIT_1 = new Date("2027-01-09T00:00:00Z");
+    const T_SAME = new Date("2027-01-10T00:00:00Z");
+    const events = timeline({}, [
+      assignment({
+        id: "a-1",
+        status: "evidenceSubmitted",
+        evidence: evidence(T_SAME),
+        rejections: [
+          {
+            reason: { text: "Hedge uneven", lang: "en" },
+            photoRefs: ["rejection-1"],
+            rejectedAt: T_SAME,
+            evidenceSubmittedAt: T_SUBMIT_1,
+          },
+        ],
+      }),
+    ]);
+    // toEqual 全字段比对：打回与第 2 次提交的时刻是同一个值、顺序却是
+    // 打回在前，时刻改了或顺序反了都会红。
+    expect(events).toEqual([
+      { at: T_GRAB_1, kind: "grab", workerId: "worker-1" },
+      { at: T_SUBMIT_1, kind: "evidence", workerId: "worker-1", submissionNo: 1 },
+      {
+        at: T_SAME,
+        kind: "rejected",
+        byUserId: "requester-1",
+        reason: "Hedge uneven",
+      },
+      { at: T_SAME, kind: "evidence", workerId: "worker-1", submissionNo: 2 },
+    ]);
+  });
+
+  it("两次打回各与相邻的提交同刻：第 n 次打回都排在第 n+1 次提交之前（#3934）", () => {
+    const T_SUBMIT_1 = new Date("2027-01-09T00:00:00Z");
+    const T_SUBMIT_2 = new Date("2027-01-10T00:00:00Z");
+    const T_SUBMIT_3 = new Date("2027-01-11T00:00:00Z");
+    const events = timeline({}, [
+      assignment({
+        id: "a-1",
+        status: "evidenceSubmitted",
+        evidence: evidence(T_SUBMIT_3),
+        rejections: [
+          rejection(T_SUBMIT_2, T_SUBMIT_1),
+          rejection(T_SUBMIT_3, T_SUBMIT_2),
+        ],
+      }),
+    ]);
+    // 第 1 次打回与第 2 次提交同刻、第 2 次打回与第 3 次提交同刻：整条
+    // 时间线按 提交 → 打回 → 提交 → 打回 → 提交 交替。
+    expect(order(events)).toEqual([
+      "grab",
+      "evidence #1",
+      "rejected",
+      "evidence #2",
+      "rejected",
+      "evidence #3",
+    ]);
+  });
+
+  it("不同 Assignment 的凭证与打回同一毫秒时不比业务序号，仍按票面顺序凭证在前（#3934）", () => {
+    const T_SAME = new Date("2027-01-10T00:00:00Z");
+    const events = timeline({}, [
+      assignment({
+        id: "a-1",
+        status: "evidenceSubmitted",
+        evidence: evidence(T_SAME),
+        rejections: [
+          {
+            reason: { text: "Hedge uneven", lang: "en" },
+            photoRefs: ["rejection-1"],
+            rejectedAt: new Date("2027-01-09T06:00:00Z"),
+            evidenceSubmittedAt: new Date("2027-01-09T00:00:00Z"),
+          },
+        ],
+      }),
+      assignment({
+        id: "a-2",
+        workerId: "worker-2",
+        status: "rejected",
+        rejections: [
+          {
+            reason: { text: "Edge not trimmed", lang: "en" },
+            photoRefs: ["rejection-2"],
+            rejectedAt: T_SAME,
+            evidenceSubmittedAt: new Date("2027-01-08T00:00:00Z"),
+          },
+        ],
+      }),
+    ]);
+    // 序号按 Assignment 编（#3422）：a-1 的第 2 次提交（序号 3）与 a-2
+    // 的第 1 次打回（序号 2）同刻时不比序号，按票面顺序凭证在前。
+    expect(order(events)).toEqual([
+      "grab",
+      "grab",
+      "evidence",
+      "evidence #1",
+      "rejected",
+      "evidence #2",
+      "rejected",
+    ]);
+  });
+
+  it("提交与打回它自己的那一次同刻：第 n 次打回排在第 n 次提交之后（#3934）", () => {
+    const T_SUBMIT_1 = new Date("2027-01-09T00:00:00Z");
+    const T_SUBMIT_2 = new Date("2027-01-10T00:00:00Z");
+    const T_SUBMIT_3 = new Date("2027-01-11T00:00:00Z");
+    const events = timeline({}, [
+      assignment({
+        id: "a-1",
+        status: "evidenceSubmitted",
+        evidence: evidence(T_SUBMIT_3),
+        // 第 1 次打回与第 1 次提交同刻、第 2 次打回与第 2 次提交同刻。
+        rejections: [
+          rejection(T_SUBMIT_1, T_SUBMIT_1),
+          rejection(T_SUBMIT_2, T_SUBMIT_2),
+        ],
+      }),
+    ]);
+    // 与上一条合起来锁住整条链：第 n 次提交 < 第 n 次打回 < 第 n+1 次
+    // 提交；打回序号不随下标走（都按第 1 次算）时第 2 次打回会跑到第 2
+    // 次提交前面。
+    expect(order(events)).toEqual([
+      "grab",
+      "evidence #1",
+      "rejected",
+      "evidence #2",
+      "rejected",
+      "evidence #3",
+    ]);
+  });
+
   it("单次提交的 Assignment 不带 submissionNo（#3422）", () => {
     const T_SUBMIT = new Date("2027-01-09T00:00:00Z");
     const events = timeline({}, [

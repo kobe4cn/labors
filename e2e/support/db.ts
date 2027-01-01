@@ -23,6 +23,7 @@ import { noShowAutoCancelRule } from "../../app/core/no-show-auto-cancel-rule";
 import { noShowRule } from "../../app/core/no-show-rule";
 import { refundDispatchRule } from "../../app/core/refund-dispatch";
 import type {
+  Clock,
   Notifier,
   PaymentGateway,
   PhotoStore,
@@ -30,11 +31,13 @@ import type {
 import { createStripeGateway } from "../../app/payments/stripe-gateway.server";
 import { createS3Client, S3PhotoStore } from "../../app/photos/s3-photo-store";
 import { PostgresRepository } from "../../app/db/postgres-repository";
+import { seed } from "../../app/db/seed";
 import { ensureSeedVerified, pgSeedIdentity } from "../../app/db/seed-identity";
 import { PostgresDisputeStore } from "../../app/db/postgres-dispute-store";
 import { PostgresWarrantyClaimStore } from "../../app/db/postgres-warranty-claim-store";
 import { PostgresNotifier } from "../../app/db/postgres-notifier";
 import { SmsNotifier } from "../../app/core/sms-notifier";
+import { truncateAllTables } from "../../scripts/reuse-db";
 
 const databaseUrl = process.env.DATABASE_URL;
 if (!databaseUrl) {
@@ -104,13 +107,19 @@ export function e2ePhotoStore(): PhotoStore {
  * 组装走真实命令的 Marketplace（后续主链路步骤用，#194 只做登录）：
  * 依赖注入与 app/db/seed-demo.ts 的工厂一致——repo 是同一个库，付款 /
  * 通知 / 翻译 / 短信用 fake（e2e 不产生真实外发），照片走真实的
- * S3PhotoStore 传到 run.ts 起的 S3 桩（e2ePhotoStore），时钟用真实墙钟。
+ * S3PhotoStore 传到 run.ts 起的 S3 桩（e2ePhotoStore），时钟默认用真实
+ * 墙钟。
+ *
+ * clock 只在夹具需要严格递增的时刻时传（#3934：flow.ts 的单调时钟给
+ * 提交凭证 / 验收 / 打回用）。这三个之外的夹具保持真实墙钟：会调
+ * advanceToNow 的必须用真实墙钟——system_state 是共享的，注入超前的
+ * 时间会让之后的推进抛 clock moved backwards（见下面 advanceRefunds）。
  */
-export function marketplace() {
+export function marketplace(clock: Clock = { now: () => new Date() }) {
   // #693：withInstantPayment 在 Fake 网关下模拟支付 webhook。
   return withInstantPayment(
     createMarketplace({
-      clock: { now: () => new Date() },
+      clock,
       repo,
       payments: new FakePaymentGateway(),
       notifier: new FakeNotifier(),
@@ -616,4 +625,21 @@ export function warrantyClaims() {
     // 质保期 Dispute 说明所附照片的上传（#1334）：与 disputes() 同一套
     photos: e2ePhotoStore(),
   });
+}
+
+/**
+ * 把库恢复成 run.ts 的起场状态（清表 + 重新 seed，#3934）：给
+ * `--repeat-each` 的 spec 在第 2 遍起用。同一个 run 里各遍共用一个库、只在
+ * 开跑时清一次，而每遍的 beforeAll 都会重跑——上一遍留下的进行中
+ * Assignment（Grab 撞时间窗重叠）和同名 Job（按标题找行找到多行）会让
+ * 下一遍在 beforeAll 就失败。
+ *
+ * 与 run.ts 的起场步骤一致，少三步：迁移已经跑过；tier_rules、
+ * open_phase_config 不在清表范围内（reuse-db 的 PRESERVED_TABLES），起场
+ * 时的放宽与默认值原样留着。只在 beforeAll 开头调：服务进程还在跑，
+ * 清表期间不能有别的请求在用这些表。
+ */
+export async function resetE2eDb(): Promise<void> {
+  await truncateAllTables(pool);
+  await seed(new PostgresRepository(pool), undefined, pgSeedIdentity(pool));
 }

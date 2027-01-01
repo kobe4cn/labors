@@ -8,6 +8,7 @@
 // UI 由 #235 / #238 / #239 补，落地后这里的推进函数逐步退役。
 import type {
   Assignment,
+  Clock,
   GeoFix,
   Job,
   LocalizedText,
@@ -449,6 +450,27 @@ export async function grabAndCheckIn(
 }
 
 /**
+ * 提交凭证 / 验收 / 打回三个夹具共用的单调时钟（#3934，#3917 拆 2）：
+ * 连续调用时记下的时刻严格递增——同一毫秒内的下一次调用挪到后 1 毫秒，
+ * 两次调用之间不需要等待。只看真实墙钟时，测试进程里背靠背的几次命令会
+ * 落在同一毫秒：提交、打回、重交三者同刻时，上一版凭证会被
+ * jobEventTimeline 当成重复行吞掉，同刻排序（#3934）也管不到这一种。
+ * 夹具记下的时刻各不相同，运营事件记录才按真实先后、一行不少。
+ *
+ * 只给这三个夹具用：它们不读写 system_state，时钟超前几毫秒无害。会调
+ * advanceToNow 的夹具（advanceRefunds 等）必须用真实墙钟——system_state
+ * 是共享的，见 db.ts 的 marketplace()。照片 capturedAt 仍取真实墙钟，在
+ * 核对窗口（grabbedAt 到 now 的 ±10 分钟）内。
+ */
+let monotonicLastMs = 0;
+const monotonicClock: Clock = {
+  now(): Date {
+    monotonicLastMs = Math.max(Date.now(), monotonicLastMs + 1);
+    return new Date(monotonicLastMs);
+  },
+};
+
+/**
  * Worker 提交（或 Rework 后重交）Completion Evidence：
  * checkedIn / rejected → evidenceSubmitted。note 可换（#807：中文完工
  * 说明的单走这里，lang 标 zh-CN），不传用默认英文。location 给设备定位
@@ -460,7 +482,7 @@ export function submitEvidence(
   note: LocalizedText = en("All done, photos attached."),
   location?: GeoFix,
 ): Promise<Assignment> {
-  return marketplace().submitCompletionEvidence(workerId, assignmentId, {
+  return marketplace(monotonicClock).submitCompletionEvidence(workerId, assignmentId, {
     photos: [
       { data: PLACEHOLDER_PNG, capturedAt: new Date() },
       { data: PLACEHOLDER_PNG, capturedAt: new Date() },
@@ -475,7 +497,7 @@ export function acceptAssignment(
   requesterId: string,
   assignmentId: string,
 ): Promise<Assignment> {
-  return marketplace().accept(requesterId, assignmentId);
+  return marketplace(monotonicClock).accept(requesterId, assignmentId);
 }
 
 /**
@@ -523,7 +545,7 @@ export function rejectOnce(
   requesterId: string,
   assignmentId: string,
 ): Promise<Assignment> {
-  return marketplace().reject(requesterId, assignmentId, {
+  return marketplace(monotonicClock).reject(requesterId, assignmentId, {
     reason: en(REJECT_ONCE_REASON),
     photos: [PLACEHOLDER_PNG],
   });
