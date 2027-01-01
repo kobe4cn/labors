@@ -10,6 +10,7 @@ import { PNG_BYTES } from "../test/photo-bytes";
 // 支付手续费保持 0（#2959 前的口径）：扣款金额/上限边界/账本断言都是
 // 两相加口径写的；三项合计本身由 marketplace.test.ts 的 #2959 用例专测。
 import { useZeroPaymentFee } from "../test/fee-rate-fixtures";
+import { withoutIds } from "../test/without-ids";
 
 import {
   FakeClock,
@@ -3744,11 +3745,16 @@ describe("命令门面的角色收口", () => {
 
     // 没 Grab 的 Worker：Job 可见（suburb / 城市），但三个命令的结果里
     // 都不能出现街道、postcode、电话这些特征串。
-    const strangerViews = JSON.stringify({
-      getJob: await worker.getJob(job.id),
-      listOpenJobs: await worker.listOpenJobs(),
-      getJobContact: await worker.getJobContact(job.id),
-    });
+    // 结果里的 job id 是随机 UUID，先去掉再查 postcode，否则 id 碰巧含
+    // 同样数字会误报（#3853）。
+    const strangerViews = withoutIds(
+      JSON.stringify({
+        getJob: await worker.getJob(job.id),
+        listOpenJobs: await worker.listOpenJobs(),
+        getJobContact: await worker.getJobContact(job.id),
+      }),
+      job.id,
+    );
     expect(strangerViews).not.toContain("2/15 Queen St");
     expect(strangerViews).not.toContain("1062");
     expect(strangerViews).not.toContain("+64210000001");
@@ -3757,10 +3763,13 @@ describe("命令门面的角色收口", () => {
     await worker.grab(job.id);
     const other = commandsAs(marketplace, "worker", "worker-2");
     await expect(other.getJobContact(job.id)).resolves.toBeUndefined();
-    const otherViews = JSON.stringify({
-      getJob: await other.getJob(job.id),
-      getJobContact: await other.getJobContact(job.id),
-    });
+    const otherViews = withoutIds(
+      JSON.stringify({
+        getJob: await other.getJob(job.id),
+        getJobContact: await other.getJobContact(job.id),
+      }),
+      job.id,
+    );
     expect(otherViews).not.toContain("2/15 Queen St");
     expect(otherViews).not.toContain("1062");
     expect(otherViews).not.toContain("+64210000001");
