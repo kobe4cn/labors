@@ -16871,6 +16871,76 @@ test.describe.serial("主链路", () => {
     }
   });
 
+  // 运营工人详情的扣分记录（#3804 票面 Browser check，WRK-036/WRK-064）：
+  // 接上一步的现建 Worker（已有一条误判成立的 No-show），再给它判一条
+  // 正常 No-show（不申诉）。operator-2 打开 /operator/workers/<id>：
+  // Reliability 表恰好两行，已撤销行种类格带「Overturned / 已撤销」徽章、
+  // 各格是弱化 token 类；正常扣分行（−40）没有徽章、没有弱化类。中英文
+  // 各一，结束时把 operatorPage 的语言恢复成进来时的样子。
+  test("运营工人详情 Reliability：已撤销 No-show 行带「Overturned / 已撤销」徽章并弱化，正常扣分行没有，中英文（#3804）", async () => {
+    const page = operatorPage!;
+    const worker = await repo.getUserByPhone("+64210033111");
+    expect(worker).toBeDefined();
+    const job = await publishE2eJob("requester-1", "E2E plain no-show operator detail job");
+    const assignment = await grab(worker!.id, job.id);
+    await repo.transitionAssignment(
+      { ...assignment, status: "withdrawn", noShowAt: new Date() },
+      preconditionOf("grabbed", assignment),
+    );
+
+    const detailPath = `/operator/workers/${worker!.id}`;
+    await page.goto(detailPath);
+    if (page.url().includes("/login")) {
+      await login(page, "+64210000005", detailPath);
+    }
+    const originalLang = await page.locator("html").getAttribute("lang");
+    const today = localDayKey(new Date());
+
+    for (const { lang, badge, refunded } of [
+      { lang: "en", badge: "Overturned", refunded: "Overturned, 40 points refunded" },
+      { lang: "zh-CN", badge: "已撤销", refunded: "已撤销，已还 40 分" },
+    ] as const) {
+      await switchLang(page, lang, detailPath);
+      await expect(page.locator("html")).toHaveAttribute("lang", lang);
+      const table = page
+        .locator("div")
+        .filter({
+          has: page.getByRole("heading", { level: 2, name: "Reliability", exact: true }),
+        })
+        .filter({ has: page.getByRole("table") })
+        .last()
+        .getByRole("table");
+      const rows = table.locator("tbody tr");
+      await expect(rows).toHaveCount(2);
+
+      const overturnedRow = rows.filter({ hasText: refunded });
+      await expect(overturnedRow).toHaveCount(1);
+      const overturnedCells = overturnedRow.getByRole("cell");
+      await expect(overturnedCells.nth(0)).toContainText("No-show");
+      await expect(
+        overturnedCells.nth(0).getByText(badge, { exact: true }),
+      ).toHaveCount(1);
+      for (const index of [0, 1, 2]) {
+        await expect(
+          overturnedCells.nth(index).locator(":scope > .text-muted-foreground"),
+        ).toHaveCount(1);
+      }
+      await expect(overturnedCells.nth(1)).toHaveText(formatDayKey(today, lang));
+
+      const plainRow = rows.filter({ hasText: "−40" });
+      await expect(plainRow).toHaveCount(1);
+      const plainCells = plainRow.getByRole("cell");
+      await expect(plainCells.nth(0)).toHaveText("No-show");
+      await expect(plainRow.getByText(badge, { exact: true })).toHaveCount(0);
+      await expect(plainRow.locator(".text-muted-foreground")).toHaveCount(0);
+    }
+
+    if (originalLang !== "zh-CN") {
+      await switchLang(page, "en", detailPath);
+      await expect(page.locator("html")).toHaveAttribute("lang", "en");
+    }
+  });
+
   // 开始后放弃通知 Requester（#1825 浏览器验收沉淀，真实触发）：夹具发一张
   // Time Window 3 秒后就开的单，由现建 Worker 抢（理由同免责退出用例：
   // withdrawn Assignment 会进 Worker 的列表、不共用 worker-1，也避开
