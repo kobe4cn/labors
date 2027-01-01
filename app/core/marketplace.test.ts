@@ -19968,6 +19968,50 @@ describe("过期前 24 小时加价提醒（advanceToNow，#392）", () => {
     ]);
   });
 
+  it("短信成功但条件写被并发 Grab / 取消抢先（返回 undefined）：不发 jobExpiringSoon（#3757）", async () => {
+    const ctx = await setup();
+    await ensureRequester(ctx, "r1");
+    await ctx.marketplace.publishJob(publishInput("r1"));
+    // 模拟读出之后、条件写之前被 Grab 或取消抢先：条件写落空
+    vi.spyOn(ctx.repo, "transitionOpenJobWithEntries").mockResolvedValueOnce(
+      undefined,
+    );
+
+    await ctx.marketplace.advanceToNow();
+
+    // 短信已在条件写之前发出，证明走的是成功分支
+    expect(ctx.sms.sent).toHaveLength(1);
+    expect(
+      ctx.notifier.items.filter((n) => n.event.kind === "jobExpiringSoon"),
+    ).toEqual([]);
+  });
+
+  it("短信失败且条件写被并发 Grab / 取消抢先（返回 undefined）：不发 jobExpiringSoon（#3757）", async () => {
+    let smsCalls = 0;
+    const failing: SmsSender = {
+      async sendSms() {
+        smsCalls += 1;
+        throw new Error("sms gateway down");
+      },
+    };
+    const ctx = await setup({ sms: failing });
+    await ensureRequester(ctx, "r1");
+    await ctx.marketplace.publishJob(publishInput("r1"));
+    const error = vi.spyOn(console, "error").mockImplementation(() => {});
+    vi.spyOn(ctx.repo, "transitionOpenJobWithEntries").mockResolvedValueOnce(
+      undefined,
+    );
+
+    await ctx.marketplace.advanceToNow();
+
+    // 短信确实尝试过且失败，证明走的是失败分支
+    expect(smsCalls).toBe(1);
+    expect(
+      ctx.notifier.items.filter((n) => n.event.kind === "jobExpiringSoon"),
+    ).toEqual([]);
+    error.mockRestore();
+  });
+
   it("窄读（#3618）：候选只经 listOpenJobsStartingBy 取、listJobs 0 次；不在候选状态或窗口外的单不被读到，提醒结果与没有这些单时逐项相同", async () => {
     // proxy 包住同一个 repo 交给 setup：默认 dueRules 为空，advance 里
     // 只有内置 remindExpiryDue 调这个方法，计数就是 1 次
