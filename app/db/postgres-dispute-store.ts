@@ -599,6 +599,7 @@ export class PostgresDisputeStore implements DisputeStore {
       expectedSubmittedAt: Date;
       rejectedBy: string;
       rejectedAt: Date;
+      reason?: string;
     },
   ): Promise<DisputeRecord | undefined> {
     if (!isPlausibleId(assignmentId)) return undefined;
@@ -651,6 +652,8 @@ export class PostgresDisputeStore implements DisputeStore {
         submittedAt: row.submittedAt,
         rejectedBy: rejection.rejectedBy,
         rejectedAt: rejection.rejectedAt,
+        // 没带原因写 NULL（旧留痕的形状）
+        reason: rejection.reason ?? null,
       });
       const cleared = await tx
         .update(schema.disputes)
@@ -873,6 +876,8 @@ export class PostgresDisputeStore implements DisputeStore {
       submittedAt: row.submittedAt,
       rejectedBy: row.rejectedBy,
       rejectedAt: row.rejectedAt,
+      // reason 同理（#3813）：加列之前的旧留痕是 NULL，读回不带键
+      ...(row.reason === null ? {} : { reason: row.reason }),
     }));
   }
 }

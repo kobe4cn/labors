@@ -8441,6 +8441,52 @@ describe("Dispute 裁决命令（#424）", () => {
     expect(await disputeStore.allVerdictRejections()).toHaveLength(2);
   });
 
+  it("rejectDisputeVerdict 的原因（#3813）透传给 core：这层不校验，合法原因 trim 后进留痕，非法原因由 core 抛 DisputeVerdictError、留痕不写", async () => {
+    const { repo, marketplace, disputes, disputeStore } = setup();
+    const assignmentId = await disputedAssignmentId(marketplace);
+    const submitter = commandsFor(
+      { ...USERS.operator, id: "operator-2", operatorPermission: "general" },
+      marketplace,
+      undefined,
+      undefined,
+      disputes,
+    );
+    const financeOperator = commandsFor(
+      { ...USERS.operator, operatorPermission: "finance" },
+      marketplace,
+      undefined,
+      undefined,
+      disputes,
+    );
+    await submitter.submitDisputeVerdict(assignmentId, { kind: "payWorker" });
+    const pending = await disputes.get(assignmentId);
+    const ledgerBefore = await repo.listLedgerEntries();
+
+    // 非法原因（尾随换行是控制字符）：这层不拦、core 拦。原因没传到
+    // core 时这次驳回会直接成功，下面的断言变红
+    await expect(
+      financeOperator.rejectDisputeVerdict(assignmentId, undefined, "看错金额\n"),
+    ).rejects.toBeInstanceOf(DisputeVerdictError);
+    expect(await disputeStore.allVerdictRejections()).toEqual([]);
+    expect(await disputes.get(assignmentId)).toStrictEqual(pending);
+    expect(await repo.listLedgerEntries()).toEqual(ledgerBefore);
+
+    // 合法原因：trim 后进留痕
+    const rejected = await financeOperator.rejectDisputeVerdict(
+      assignmentId,
+      undefined,
+      "  Split ratio does not match the photos  ",
+    );
+    expect(rejected.submittedAt).toBeUndefined();
+    const trails = await disputeStore.allVerdictRejections();
+    expect(trails).toHaveLength(1);
+    expect(trails[0]).toMatchObject({
+      verdictKind: "payWorker",
+      rejectedBy: USERS.operator.id,
+      reason: "Split ratio does not match the photos",
+    });
+  });
+
   it("未接 disputes 的四参 commandsFor，四个裁决命令对任何角色一律 403", async () => {
     const { marketplace, warrantyClaims } = setup();
     const callers = [

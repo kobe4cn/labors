@@ -1,4 +1,5 @@
 import { MAX_REJECTION_REASON_LENGTH } from "./acceptance";
+import { CONTROL_CHARS, parseStrictText } from "./text-fields";
 import type { NewLedgerEntry } from "./ledger";
 import type { Cents } from "./money";
 import { workerPayableOnAcceptance } from "./payable";
@@ -109,7 +110,11 @@ export interface NoShowVerdictEvent {
   at: Date;
 }
 
-/** 裁决输入不合法：workerBps 缺失、非整数或不在 1–9999。 */
+/**
+ * 裁决输入不合法：workerBps 缺失、非整数或不在 1–9999；资金类裁决的
+ * Bad-faith 理由（parseBadFaithReason）与驳回原因（parseVerdictRejectionReason）
+ * 非法时同样抛它。
+ */
 export class DisputeVerdictError extends Error {
   constructor(reason: string) {
     super(`invalid dispute verdict: ${reason}`);
@@ -295,6 +300,12 @@ export interface DisputeVerdictRejection {
   /** 驳回的另一位财务权限 Operator 与驳回时刻。 */
   rejectedBy: string;
   rejectedAt: Date;
+  /**
+   * 驳回原因（#3813）：trim 后的原文，最多 MAX_REJECTION_REASON_LENGTH
+   * 字。没有原因的留痕不带这个键——加列之前的旧留痕，以及页面入口接上
+   * （#3814）之前不带原因的驳回。
+   */
+  reason?: string;
 }
 
 /** Rework 指令的留痕（#548）：立即生效，不写裁决、不动账本。 */
@@ -411,6 +422,46 @@ export function parseBadFaithReason(input: unknown): string {
     );
   }
   return input;
+}
+
+/**
+ * 校验驳回资金类裁决的原因（#3813，#3673 决定 A）：本片原因可选，只有
+ * undefined（不传）算没填、返回 undefined（存 NULL，旧行为）；其余非字符
+ * 串、含控制字符、trim 后为空或超过 MAX_REJECTION_REASON_LENGTH 都抛
+ * DisputeVerdictError；合法时返回 trim 后的入库值。单行文本，判定复用
+ * parseStrictText，规则与 parsePayoutFailureReason 相同，只是抛的错误
+ * 类型不同。C0 控制字符与 DEL 在 trim 之前的原串上挡（parseStrictText
+ * 先 trim 再查，`"看错金额\n"` 会被 trim 放行；NUL 进 PostgreSQL 的 text
+ * 会直接抛错），错误信息是固定文案、不带原文。
+ */
+function parseVerdictRejectionReason(input: unknown): string | undefined {
+  if (input === undefined) return undefined;
+  if (typeof input !== "string") {
+    throw new DisputeVerdictError("verdict rejection reason must be a string");
+  }
+  if (CONTROL_CHARS.test(input)) {
+    throw new DisputeVerdictError(
+      "verdict rejection reason must not contain control characters",
+    );
+  }
+  const parsed = parseStrictText(input, MAX_REJECTION_REASON_LENGTH);
+  if ("error" in parsed) {
+    switch (parsed.error) {
+      case "required":
+        throw new DisputeVerdictError(
+          "verdict rejection reason must not be empty or blank",
+        );
+      case "invalidCharacters":
+        throw new DisputeVerdictError(
+          "verdict rejection reason must not contain invisible or invalid characters",
+        );
+      case "tooLong":
+        throw new DisputeVerdictError(
+          `verdict rejection reason must not exceed ${MAX_REJECTION_REASON_LENGTH} characters`,
+        );
+    }
+  }
+  return parsed.text;
 }
 
 /** 同一 Assignment 已有 Dispute 记录：每个 Assignment 至多一条（GLOSSARY）。 */
@@ -822,6 +873,8 @@ export interface DisputeStore {
    * 记录不存在时返回 undefined，留痕表和 disputes 都不动。expected-
    * SubmittedAt 按调用方读到的提交时刻核对：读到之后被驳回并重新提交
    * 的旧快照写不进去（确认侧同一条规则，见 DisputeVerdictConfirmation）。
+   * reason（#3813，可选）：驳回原因，存储层原样存取，校验与 trim 由门面
+   * 在进存储之前做完；不传时留痕不带原因。
    */
   rejectSubmitted(
     assignmentId: string,
@@ -829,6 +882,7 @@ export interface DisputeStore {
       expectedSubmittedAt: Date;
       rejectedBy: string;
       rejectedAt: Date;
+      reason?: string;
     },
   ): Promise<DisputeRecord | undefined>;
   /**
@@ -1267,6 +1321,7 @@ export class InMemoryDisputeStore implements DisputeStore {
       expectedSubmittedAt: Date;
       rejectedBy: string;
       rejectedAt: Date;
+      reason?: string;
     },
   ): Promise<DisputeRecord | undefined> {
     // 没传 repo 时 fail-closed（对齐 PG 上 Assignment 行不存在的行为，
@@ -1313,6 +1368,8 @@ export class InMemoryDisputeStore implements DisputeStore {
         submittedAt: new Date(found.submittedAt),
         rejectedBy: rejection.rejectedBy,
         rejectedAt: new Date(rejection.rejectedAt),
+        // 没带原因时不放这个键（对齐 PG 可空列 NULL 读回不带键）
+        ...(rejection.reason === undefined ? {} : { reason: rejection.reason }),
       });
       found.verdictKind = undefined;
       delete found.workerBps;
@@ -1752,11 +1809,17 @@ export interface Disputes {
    * 同 confirmVerdict 的同名参数。传入值与当前记录的提交时刻不等（读到
    * 之后被驳回并重新提交）时抛 DisputeStateError、什么都不写；不传时
    * 行为不变（按存储层此刻锁内读到的提交驳回）。
+   *
+   * reason（#3813，可选，#3673 决定 A）：驳回原因，去掉首尾空白后 1～
+   * MAX_REJECTION_REASON_LENGTH 字的单行文本。不传（undefined）时留痕不带
+   * 原因、行为不变；非法时抛 DisputeVerdictError——校验在读记录、进存储
+   * 之前，不写留痕、裁决仍是待确认。页面入口与必填由 #3814 接上。
    */
   rejectVerdict(
     financeOperatorId: string,
     assignmentId: string,
     expectedSubmittedAt?: Date,
+    reason?: unknown,
   ): Promise<DisputeRecord>;
   /**
    * Operator 附理由撤销某 Requester 的 Bad-faith 标记（#438 拆 1/3，
@@ -2302,7 +2365,14 @@ export function createDisputes(deps: DisputesDeps): Disputes {
       return next;
     },
 
-    async rejectVerdict(financeOperatorId, assignmentId, expectedSubmittedAt) {
+    async rejectVerdict(
+      financeOperatorId,
+      assignmentId,
+      expectedSubmittedAt,
+      reason,
+    ) {
+      // 校验全部完成（纯函数）后才碰存储：原因非法时不读记录、不写留痕
+      const parsedReason = parseVerdictRejectionReason(reason);
       const record = await store.get(assignmentId);
       if (record === undefined) {
         throw new DisputeStateError(assignmentId, "no dispute record");
@@ -2348,6 +2418,7 @@ export function createDisputes(deps: DisputesDeps): Disputes {
         expectedSubmittedAt: expectedSubmittedAt ?? record.submittedAt,
         rejectedBy: financeOperatorId,
         rejectedAt: clock.now(),
+        ...(parsedReason === undefined ? {} : { reason: parsedReason }),
       });
       if (next === undefined) {
         // 存储层拒绝：没有记录、未提交、已确认、Assignment 不在

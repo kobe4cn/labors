@@ -6,6 +6,7 @@ import {
   emptyAndLong,
   nonAsciiLookalikes,
   nonStrings,
+  protocolAndAt,
   slashBackslash,
 } from "../test/malicious-inputs";
 import {
@@ -21,7 +22,7 @@ import { balances, type LedgerEntry } from "./ledger";
 // 支付手续费保持 0（#2959 前的口径）：裁决写账的分录组断言是两笔口径
 // 写的；三项合计本身由 marketplace.test.ts 的 #2959 用例专测。
 import { useZeroPaymentFee } from "../test/fee-rate-fixtures";
-import { REWORK_WINDOW_MS } from "./acceptance";
+import { MAX_REJECTION_REASON_LENGTH, REWORK_WINDOW_MS } from "./acceptance";
 import { createMarketplace } from "./marketplace";
 import { preconditionOf } from "./marketplace/shared";
 import {
@@ -2494,6 +2495,221 @@ describe("Disputes 门面（createDisputes，#423）", () => {
     expect(record?.verdictKind).toBe("rework");
     expect(store.allVerdictRejections()).toEqual([]);
     expect(await repo.listLedgerEntries()).toEqual(ledgerBefore);
+  });
+
+  it("rejectVerdict 带原因（#3813 验收标准 2）：trim 后的原因写进驳回留痕、verdictRejectionsFor 读出；不传原因（含显式传 undefined）的留痕没有 reason 键，旧记录同样不带", async () => {
+    const { disputes, store, clock, assignmentId } = await disputedCtx();
+    await disputes.submitMoneyVerdict("operator-1", assignmentId, {
+      kind: "payWorker" as const,
+    });
+    await disputes.rejectVerdict(
+      "operator-finance",
+      assignmentId,
+      undefined,
+      "  Split ratio does not match the photos  ",
+    );
+    clock.advance(60_000);
+    await disputes.submitMoneyVerdict("operator-2", assignmentId, {
+      kind: "refundRequester" as const,
+    });
+    // 不传原因：旧行为（第 4 个参数省略）
+    await disputes.rejectVerdict("operator-finance", assignmentId);
+    clock.advance(60_000);
+    await disputes.submitMoneyVerdict("operator-1", assignmentId, {
+      kind: "payWorker" as const,
+    });
+    // 显式传 undefined 与不传等价：可选参数省略时拿到的就是 undefined
+    await disputes.rejectVerdict(
+      "operator-finance",
+      assignmentId,
+      undefined,
+      undefined,
+    );
+
+    const rejections = await disputes.verdictRejectionsFor(assignmentId);
+    expect(rejections).toHaveLength(3);
+    const [withReason, withoutReason, explicitUndefined] = rejections;
+    assertDefined(withReason);
+    assertDefined(withoutReason);
+    assertDefined(explicitUndefined);
+    // 原因 trim 后入库
+    expect(withReason).toMatchObject({
+      assignmentId,
+      verdictKind: "payWorker",
+      submittedBy: "operator-1",
+      rejectedBy: "operator-finance",
+      reason: "Split ratio does not match the photos",
+    });
+    // 不带原因的留痕真的没有 reason 键（不是 undefined 或 null）：与
+    // 迁移前就有的旧留痕同形
+    expect(Object.hasOwn(withoutReason, "reason")).toBe(false);
+    expect(withoutReason).toMatchObject({
+      verdictKind: "refundRequester",
+      submittedBy: "operator-2",
+      rejectedBy: "operator-finance",
+    });
+    expect(Object.hasOwn(explicitUndefined, "reason")).toBe(false);
+    expect(explicitUndefined).toMatchObject({
+      verdictKind: "payWorker",
+      submittedBy: "operator-1",
+      rejectedBy: "operator-finance",
+    });
+    // 按单读与全量读一致
+    expect(store.allVerdictRejections()).toStrictEqual(rejections);
+  });
+
+  // ---- 驳回原因的校验（#3813，#3673 决定 A）：去掉首尾空白后 1～500 字 ----
+  // 接法照 app/test/malicious-inputs.test.ts：每个类别一个 it.each。
+
+  /** 待确认的资金类裁决（split 6000），连同此刻的记录与账本，供「什么都没动」逐项对比。 */
+  async function pendingVerdictCtx() {
+    const ctx = await disputedCtx();
+    await ctx.disputes.submitMoneyVerdict("operator-1", ctx.assignmentId, {
+      kind: "split" as const,
+      workerBps: 6_000,
+    });
+    return {
+      ...ctx,
+      pending: await ctx.store.get(ctx.assignmentId),
+      ledger: await ctx.repo.listLedgerEntries(),
+    };
+  }
+
+  /**
+   * 原因非法的驳回：抛 DisputeVerdictError（不是状态错误，路由按 name
+   * 映射），且什么都没写——留痕为空、裁决仍是待确认（种类、比例、提交人、
+   * 提交时刻都不变）、账本不变。返回错误本体，供用例比对固定文案。
+   */
+  async function expectReasonRejectedWithoutWriting(
+    ctx: Awaited<ReturnType<typeof pendingVerdictCtx>>,
+    reason: unknown,
+  ): Promise<DisputeVerdictError> {
+    const error = await rejectionOf(
+      ctx.disputes.rejectVerdict(
+        "operator-finance",
+        ctx.assignmentId,
+        undefined,
+        reason,
+      ),
+    );
+    if (!(error instanceof DisputeVerdictError)) {
+      throw new Error(`expected DisputeVerdictError, got ${error.name}`);
+    }
+    expect(await ctx.disputes.verdictRejectionsFor(ctx.assignmentId)).toEqual(
+      [],
+    );
+    expect(ctx.store.allVerdictRejections()).toEqual([]);
+    const record = await ctx.store.get(ctx.assignmentId);
+    expect(record).toStrictEqual(ctx.pending);
+    expect(record?.verdictKind).toBe("split");
+    expect(record?.workerBps).toBe(6_000);
+    expect(record?.submittedBy).toBe("operator-1");
+    expect(record?.submittedAt).toEqual(ctx.pending?.submittedAt);
+    expect(record?.confirmedAt).toBeUndefined();
+    expect(await ctx.repo.listLedgerEntries()).toEqual(ctx.ledger);
+    return error;
+  }
+
+  // 所有用例都报同一句文案：控制字符在 trim 之前的原串上挡，单独的
+  // TAB / LF / CR 不落进「空串」分支
+  it.each(controlChars)(
+    "驳回原因是控制字符 $label：抛 DisputeVerdictError，留痕不写、裁决仍是待确认（#3813 验收标准 3）",
+    async ({ value }) => {
+      const ctx = await pendingVerdictCtx();
+      const error = await expectReasonRejectedWithoutWriting(ctx, value);
+      expect(error.message).toBe(
+        "invalid dispute verdict: verdict rejection reason must not contain control characters",
+      );
+    },
+  );
+
+  it.each(emptyAndLong)(
+    "驳回原因是「$label」：抛 DisputeVerdictError，留痕不写、裁决仍是待确认（#3813 验收标准 3）",
+    async ({ label, value }) => {
+      const ctx = await pendingVerdictCtx();
+      const error = await expectReasonRejectedWithoutWriting(ctx, value);
+      // 固定文案按类别写死，不带原文
+      const expectedMessages: Record<string, string> = {
+        空串:
+          "invalid dispute verdict: verdict rejection reason must not be empty or blank",
+        只有空白:
+          "invalid dispute verdict: verdict rejection reason must not contain control characters",
+        "超长串（10k 字符）": `invalid dispute verdict: verdict rejection reason must not exceed ${MAX_REJECTION_REASON_LENGTH} characters`,
+      };
+      expect(error.message).toBe(expectedMessages[label]);
+    },
+  );
+
+  // nonStrings 里的 undefined 就是「不传原因」（可选参数省略时拿到的也是
+  // undefined），那是验收标准 2 的旧行为，不算非法值
+  it.each(nonStrings.filter(({ value }) => value !== undefined))(
+    "驳回原因是非字符串 $label：抛 DisputeVerdictError、不抛 TypeError，留痕不写、裁决仍是待确认（#3813 验收标准 3）",
+    async ({ value }) => {
+      const ctx = await pendingVerdictCtx();
+      const error = await expectReasonRejectedWithoutWriting(ctx, value);
+      expect(error.message).toBe(
+        "invalid dispute verdict: verdict rejection reason must be a string",
+      );
+    },
+  );
+
+  it("驳回原因的长度边界（#3813）：500 字放行、501 字拒绝，长度按 UTF-16 码元计（emoji 算 2）；被拒的那次不留痕，之后的合法驳回照常", async () => {
+    const tooLong = await pendingVerdictCtx();
+    const error = await expectReasonRejectedWithoutWriting(tooLong, "字".repeat(501));
+    expect(error.message).toBe(
+      `invalid dispute verdict: verdict rejection reason must not exceed ${MAX_REJECTION_REASON_LENGTH} characters`,
+    );
+    // 501 个 emoji 是 1002 个码元，同样超长
+    await expectReasonRejectedWithoutWriting(
+      await pendingVerdictCtx(),
+      "😀".repeat(251),
+    );
+
+    const atLimit = await pendingVerdictCtx();
+    const rejected = await atLimit.disputes.rejectVerdict(
+      "operator-finance",
+      atLimit.assignmentId,
+      undefined,
+      "字".repeat(500),
+    );
+    expect(rejected.submittedAt).toBeUndefined();
+    const rejections = await atLimit.disputes.verdictRejectionsFor(atLimit.assignmentId);
+    expect(rejections).toHaveLength(1);
+    expect(rejections[0]).toMatchObject({
+      verdictKind: "split",
+      workerBps: 6_000,
+      reason: "字".repeat(500),
+    });
+  });
+
+  // 反斜杠 / 斜杠 / 协议 / @ / 非 ASCII 近形字符都是可见文本：原因是
+  // 自由文本，不是地址或标识符，一律放行且原样保留（trim 后）
+  it.each([...slashBackslash, ...protocolAndAt, ...nonAsciiLookalikes])(
+    "驳回原因是可见文本 $label：放行且原样保留（trim 后）（#3813）",
+    async ({ value }) => {
+      const ctx = await pendingVerdictCtx();
+      await ctx.disputes.rejectVerdict(
+        "operator-finance",
+        ctx.assignmentId,
+        undefined,
+        value,
+      );
+      const rejections = await ctx.disputes.verdictRejectionsFor(ctx.assignmentId);
+      expect(rejections).toHaveLength(1);
+      expect(rejections[0]).toMatchObject({ reason: value.trim() });
+    },
+  );
+
+  it("驳回原因非法时的错误名是 DisputeVerdictError、文案固定，不带原因原文（#3813）", async () => {
+    const ctx = await pendingVerdictCtx();
+    const error = await expectReasonRejectedWithoutWriting(
+      ctx,
+      "内部备注 secret\u0000",
+    );
+    expect(error.name).toBe("DisputeVerdictError");
+    expect(error.message).toBe(
+      "invalid dispute verdict: verdict rejection reason must not contain control characters",
+    );
   });
 
   it("rejectVerdict 按读到的提交驳回（#2407 验收标准 1）：读到之后被驳回并重新提交，传旧提交时刻的驳回抛「resubmitted」的 DisputeStateError、记录与留痕不变；传当前提交时刻的驳回照常成功", async () => {
