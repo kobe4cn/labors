@@ -845,4 +845,8 @@ export default {
   "requester.pay.topUp.stale.variation.title": "This top-up is no longer valid",
   "requester.pay.topUp.stale.variation.body":
     "This top-up can no longer be paid. A Variation that isn't paid for within 2 hours is treated as rejected.",
+  // #3725（PAY-043）：Requester 停在补付付款页期间 PI 被取消、再点付款时，
+  // 失效说明复用上面的 stale 键（按 topUpKind 区分），这里只加回 Job 详情
+  // 页的链接文字（在那里可以重新发起补付）。
+  "requester.pay.topUp.expired.backToJob": "Back to the Job",
 } as const;

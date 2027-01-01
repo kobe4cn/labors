@@ -5,6 +5,7 @@
 // 浏览器（e2e / Browser check 覆盖），静态渲染测不了事件。
 import { createElement, type ReactNode } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
+import { MemoryRouter } from "react-router";
 import { describe, expect, it, vi } from "vitest";
 // 被 vi.mock 拦下：loadStripe 是 mock 函数，类型上仍按包的类型导出。
 import { loadStripe } from "@stripe/stripe-js";
@@ -44,7 +45,13 @@ vi.mock("@stripe/react-stripe-js", () => ({
   useElements: () => ({}),
 }));
 
-import { StripePaymentForm, confirmStripePayment } from "./stripe-payment-form";
+import {
+  StripePaymentErrorArea,
+  StripePaymentForm,
+  confirmStripePayment,
+  type StripePaymentFailure,
+  type TopUpExpiredCopy,
+} from "./stripe-payment-form";
 import { t } from "../i18n";
 
 const mockLoadStripe = vi.mocked(loadStripe);
@@ -143,6 +150,138 @@ describe("StripePaymentForm", () => {
         ok: false,
         message: "Your card was declined.",
       });
+    });
+
+    it("Stripe 错误的 code 与 payment_intent.status 一并带回（#3725 识别补付失效）", async () => {
+      const confirmPayment = vi.fn(() =>
+        Promise.resolve({
+          error: {
+            code: "payment_intent_unexpected_state",
+            message: "This PaymentIntent could not be confirmed.",
+            payment_intent: { status: "canceled" },
+          },
+        }),
+      );
+
+      const result = await confirmStripePayment(
+        { confirmPayment } as never,
+        elements,
+        "https://labors.example/requester/jobs/j1",
+      );
+
+      expect(result).toEqual({
+        ok: false,
+        message: "This PaymentIntent could not be confirmed.",
+        code: "payment_intent_unexpected_state",
+        intentStatus: "canceled",
+      });
+    });
+  });
+
+  describe("StripePaymentErrorArea（#3725 补付失效提示）", () => {
+    // 真 Stripe 对已取消的 PaymentIntent 回 payment_intent_unexpected_state
+    // 并带回 canceled 的 intent；补付分支两种形状单独出现都要认出失效。
+    const expiredMessage =
+      "This PaymentIntent can no longer be confirmed.";
+    const expiredFailures: StripePaymentFailure[] = [
+      {
+        ok: false,
+        message: expiredMessage,
+        code: "payment_intent_unexpected_state",
+        intentStatus: "canceled",
+      },
+      { ok: false, message: expiredMessage, intentStatus: "canceled" },
+      {
+        ok: false,
+        message: expiredMessage,
+        code: "payment_intent_unexpected_state",
+      },
+    ];
+    // 组件不查补付种类：文案由路由按 topUpKind 选好传入（值照字典）。
+    const topUpExpired: TopUpExpiredCopy = {
+      title: "This top-up can no longer be paid",
+      body: "Cancel this top-up, then change the price again.",
+      jobHref: "/requester/jobs/j1",
+      linkLabel: "Back to the Job",
+    };
+
+    function renderErrorArea(
+      failure: StripePaymentFailure,
+      topUpExpired?: TopUpExpiredCopy,
+    ): string {
+      // 失效分支里是 react-router 的 Link（Button as="link"），要包 Router。
+      return renderToStaticMarkup(
+        createElement(
+          MemoryRouter,
+          { initialEntries: ["/"] },
+          createElement(StripePaymentErrorArea, {
+            failure,
+            topUpExpired,
+            lang: "en",
+          }),
+        ),
+      );
+    }
+
+    it.each([
+      ["code 与 canceled 状态", 0],
+      ["只有 canceled 状态", 1],
+      ["只有 code、没带回 intent 状态", 2],
+    ] as const)(
+      "补付分支遇到失效类错误（%s）：渲染说明与回详情链接，不显示 Stripe 原文",
+      (_label, index) => {
+        const html = renderErrorArea(expiredFailures[index]!, topUpExpired);
+
+        expect(html).toContain(topUpExpired.title);
+        expect(html).toContain(topUpExpired.body);
+        expect(html).toContain('href="/requester/jobs/j1"');
+        expect(html).toContain(topUpExpired.linkLabel);
+        // 说明的元素都断言过在，这个否定断言才不空过（#1101）。
+        expect(html).not.toContain(expiredMessage);
+      },
+    );
+
+    it.each(["succeeded", "processing"] as const)(
+      "补付分支 code 为 unexpected_state 但 intent 已 %s（别的成员或标签页已付）：显示 Stripe 原文，不叫用户放弃补付",
+      (status) => {
+        const alreadyPaidMessage =
+          "You cannot confirm this PaymentIntent because it has already succeeded.";
+        const html = renderErrorArea(
+          {
+            ok: false,
+            message: alreadyPaidMessage,
+            code: "payment_intent_unexpected_state",
+            intentStatus: status,
+          },
+          topUpExpired,
+        );
+
+        expect(html).toContain('role="alert"');
+        expect(html).toContain(alreadyPaidMessage);
+        expect(html).not.toContain(topUpExpired.title);
+        expect(html).not.toContain("Back to the Job");
+      },
+    );
+
+    it("非补付分支（没传 topUpExpired）：失效类错误仍显示 Stripe 原文", () => {
+      const html = renderErrorArea(expiredFailures[0]!);
+
+      expect(html).toContain('role="alert"');
+      expect(html).toContain(expiredMessage);
+      expect(html).not.toContain(topUpExpired.title);
+      expect(html).not.toContain("Back to the Job");
+    });
+
+    it("补付分支遇到非失效错误：仍显示 Stripe 原文，不出现失效说明", () => {
+      const html = renderErrorArea(
+        { ok: false, message: "Your card was declined." },
+        topUpExpired,
+      );
+
+      expect(html).toContain('role="alert"');
+      expect(html).toContain("Your card was declined.");
+      expect(html).not.toContain(topUpExpired.title);
+      expect(html).not.toContain("Back to the Job");
     });
   });
 });
