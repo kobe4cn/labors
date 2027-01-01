@@ -4333,6 +4333,7 @@ export function repositoryContract(
         jobId: later.id,
         title: "Job 2",
         grabbedAt: at("08:20"),
+        requesterId: "requester-1",
       });
     });
 
@@ -4353,6 +4354,7 @@ export function repositoryContract(
         jobId: second.id,
         title: "Job 2",
         grabbedAt: sameAt,
+        requesterId: "requester-1",
       });
     });
 
@@ -4391,6 +4393,7 @@ export function repositoryContract(
         jobId: active.id,
         title: "Job 2",
         grabbedAt: at("08:50"),
+        requesterId: "requester-1",
       });
       expect(latest.has("worker-5")).toBe(false);
       expect(latest.size).toBe(1);
@@ -4455,11 +4458,13 @@ export function repositoryContract(
         jobId: orgLater.id,
         title: "Job 2",
         grabbedAt: at("08:20"),
+        requesterId: ORG_ID,
       });
       expect(latest.get("worker-2")).toEqual({
         jobId: personalLater.id,
         title: "Job 4",
         grabbedAt: at("08:30"),
+        requesterId: "requester-1",
       });
     });
 
@@ -4487,7 +4492,15 @@ export function repositoryContract(
         await repo.claimJob(orgJob.id, "worker-1", at("08:20")),
       ).toBeDefined();
       const personalOnly = new Map([
-        ["worker-1", { jobId: personal.id, title: "Job 1", grabbedAt: at("08:00") }],
+        [
+          "worker-1",
+          {
+            jobId: personal.id,
+            title: "Job 1",
+            grabbedAt: at("08:00"),
+            requesterId: "requester-1",
+          },
+        ],
       ]);
 
       // 不传 orgIds（旧口径）与传空数组：都只算个人 Job。
@@ -4511,7 +4524,15 @@ export function repositoryContract(
         ]),
       ).toEqual(
         new Map([
-          ["worker-1", { jobId: orgJob.id, title: "Job 2", grabbedAt: at("08:20") }],
+          [
+            "worker-1",
+            {
+              jobId: orgJob.id,
+              title: "Job 2",
+              grabbedAt: at("08:20"),
+              requesterId: ORG_ID,
+            },
+          ],
         ]),
       );
     });

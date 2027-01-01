@@ -248,6 +248,9 @@ const DETAIL_BASE = {
   // workerMark 是当前标记（互斥，后写覆盖），未标记是 null。
   canMarkWorker: false,
   workerMark: null as "favorite" | "block" | null,
+  // #3708 loader 新增：能不能改、撤当前这条标记（个人单恒 true；
+  // 企业单要 Org Admin、没标记、或自己标的）。
+  canChangeWorkerMark: true,
   // #2522 loader 新增：可见窗口内且有通过的核验时是 /photos/<ref>。
   workerAvatarSrc: null as string | null,
   // #2814 loader 新增：有对接 Worker 时是排好序的语言 id 数组（没填是
@@ -6665,6 +6668,39 @@ describe("/requester/jobs/:jobId 渲染：Worker 标记卡（#739，en）", () =
     expect(html).not.toContain('name="intent" value="markWorker"');
     expect(html).not.toContain("Favorite this worker");
     expect(html).not.toContain("Block this worker");
+  });
+
+  it("标记不能由当前用户改（canChangeWorkerMark false）：「已拉黑」状态在且只有一处，「取消」按钮数为 0（#3708）", () => {
+    const html = renderDetail({
+      ...GRABBED,
+      workerMark: "block",
+      canChangeWorkerMark: false,
+    });
+
+    // 先断言标记状态本身存在且唯一，按钮断言才不会空过。
+    expect(html).toContain("Blocked");
+    expect(html.match(/Blocked/g)).toHaveLength(1);
+    // 取消按钮数为 0（vitest 没有 DOM，buttonTagsByName 是
+    // getByRole("button", { name: "Remove" }) 的替身，写法同上面的
+    // 「聊天」链接用例）。
+    expect(buttonTagsByName(html, "Remove")).toEqual([]);
+    // 改写入口也没有：标记按钮与 hidden intent 都不出现。
+    expect(html).not.toContain('name="intent" value="markWorker"');
+    expect(html).not.toContain("Favorite this worker");
+    expect(html).not.toContain("Block this worker");
+  });
+
+  it("已收藏且不能改（canChangeWorkerMark false）：「已收藏」在，「取消」按钮数为 0（#3708）", () => {
+    const html = renderDetail({
+      ...GRABBED,
+      workerMark: "favorite",
+      canChangeWorkerMark: false,
+    });
+
+    expect(html).toContain("Favorited");
+    expect(html.match(/Favorited/g)).toHaveLength(1);
+    expect(buttonTagsByName(html, "Remove")).toEqual([]);
+    expect(html).not.toContain('name="intent" value="unmarkWorker"');
   });
 
   it("已收藏：显示「已收藏」和「取消」，两个标记按钮消失", () => {

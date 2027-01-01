@@ -303,6 +303,18 @@ describe("i18n 字典", () => {
     }
   });
 
+  // #3725（PAY-043）：补付付款页的失效说明复用 stale 键，新加的只有回
+  // Job 详情页的链接文字，钉住中英两份（zh 译名按术语表 Job 写「工单」，
+  // 上面的 #1168 扫描挡 requester.* 键里的英文残留）。
+  it("requester.pay.topUp.expired.backToJob 的中英文案（#3725）", () => {
+    expect(t("en", "requester.pay.topUp.expired.backToJob")).toBe(
+      "Back to the Job",
+    );
+    expect(t("zh-CN", "requester.pay.topUp.expired.backToJob")).toBe(
+      "回到工单详情",
+    );
+  });
+
   // #1171（术语统一 4/5）：Worker 字典的 zh-CN 值不再出现「译成中文」栏的
   // 英文术语；Dispute、Variation、Tier、Reliability、Credential、Service
   // Area 等保留的专有词不匹配。按词扫描，避免子串误伤（如 Grabed）；

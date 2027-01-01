@@ -122,6 +122,7 @@ function renderDetail(
   actionData?:
     | { taken: true }
     | { unavailable: true }
+    | { busy: true }
     | { grabRejected: GrabRejectedCode }
     | { grabRejected: "credentialMissing"; missing: string[] },
 ): string {
@@ -686,6 +687,58 @@ describe("/worker/jobs/:jobId 渲染：抢单输给别人（action 409）", () =
     expect(html).not.toContain("<form");
     expect(html).toContain("disabled");
   });
+});
+
+// #3751：数据库繁忙（高并发抢同一单时锁等待 / 池取连接超时的 503）
+// 不是「已被抢走」：提示稍后再试，Grab 按钮保持可点（form 还在、没有
+// disabled）。en 与 zh-CN 都有文案，按元素断言 alert 存在且唯一。
+describe("/worker/jobs/:jobId 渲染：数据库繁忙的重试提示（action 503 busy，#3751）", () => {
+  const CASES: {
+    lang: Lang;
+    message: string;
+    grabLabel: string;
+    takenLabel: string;
+    unavailableLabel: string;
+  }[] = [
+    {
+      lang: "en",
+      message: "Too many people are grabbing right now. Please try again.",
+      grabLabel: "Grab this job",
+      takenLabel: "Already grabbed",
+      unavailableLabel: "No longer available",
+    },
+    {
+      lang: "zh-CN",
+      message: "抢单人数过多，系统繁忙，请稍后重试",
+      grabLabel: "抢单",
+      takenLabel: "已被抢走",
+      unavailableLabel: "已无法抢单",
+    },
+  ];
+
+  it.each(CASES)(
+    "$lang：action 503 busy 显示重试提示（alert 存在且唯一），Grab 按钮仍可点、不是「已被抢走」",
+    ({ lang, message, grabLabel, takenLabel, unavailableLabel }) => {
+      const html = renderDetail(DETAIL, lang, { busy: true });
+
+      // 提示按元素断言：role="alert" 恰好一个，正文是 busy 文案。
+      const alerts = alertTexts(html);
+      expect(alerts).toHaveLength(1);
+      expect(alerts[0]).toEqual({ title: "", body: message });
+      // 按钮仍可点：抢单 form 还在、没有禁用按钮，也没有 taken /
+      // unavailable 的禁用文案。
+      expect(html.match(/<form[^>]*method="post"/g)).toHaveLength(1);
+      expect(disabledButtons(html)).toHaveLength(0);
+      expect(html).toContain(`>${grabLabel}</button>`);
+      expect(html).not.toContain(takenLabel);
+      expect(html).not.toContain(unavailableLabel);
+      // busy 提示在抢单按钮（form）之前。
+      const alertAt = html.indexOf(message);
+      const formAt = html.indexOf("<form");
+      expect(alertAt).toBeGreaterThan(-1);
+      expect(formAt).toBeGreaterThan(alertAt);
+    },
+  );
 });
 
 // #3424：取消 / 过期（无人抢）的单，直链打开走 closed 视图——标题、

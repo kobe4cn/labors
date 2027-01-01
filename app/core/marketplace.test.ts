@@ -19845,6 +19845,173 @@ describe("过期前 24 小时加价提醒（advanceToNow，#392）", () => {
     ).toBe(1);
   });
 
+  it("提醒到期的第一个 tick：给每个收件人写一条 jobExpiringSoon，payload 只带 jobId 不带价格、地址、手机号（#3757）", async () => {
+    const ctx = await setup();
+    await ensureRequester(ctx, "r1");
+    const job = await ctx.marketplace.publishJob(publishInput("r1"));
+
+    await ctx.marketplace.advanceToNow();
+
+    // 站内通知收件人与短信相同（recipientsFor）：个人 Requester 只有本人
+    expect(
+      ctx.notifier.items.map((n) => ({ userId: n.userId, event: n.event })),
+    ).toEqual([
+      { userId: "r1", event: { kind: "jobExpiringSoon", jobId: job.id } },
+    ]);
+    // 隐私红线（#27）：payload 只有 kind 与 jobId——价格、地址、手机号
+    // 都不进事件（toEqual 已证只有两个字段）
+  });
+
+  it("Organization 名下的 Job：站内通知收件人与短信同一套 recipientsFor——发布 Member 一条；发布人不是 Member 时全部管理员各一条（#3757）", async () => {
+    const { marketplace, notifier, org } = await orgWithMembers();
+    const memberJob = await marketplace.publishJob({
+      ...publishInput(org.id),
+      publishedBy: "m1",
+    });
+    // 发布人 r1 不是该 Organization 的 Member：recipientsFor 落到全部
+    // 管理员（creator、admin2），通知也要每个收件人一条
+    const adminJob = await marketplace.publishJob({
+      ...publishInput(org.id),
+      publishedBy: "r1",
+    });
+
+    await marketplace.advanceToNow();
+
+    expect(
+      notifier.items
+        .filter((n) => n.event.kind === "jobExpiringSoon")
+        .map((n) => ({ userId: n.userId, event: n.event })),
+    ).toEqual([
+      { userId: "m1", event: { kind: "jobExpiringSoon", jobId: memberJob.id } },
+      { userId: "creator", event: { kind: "jobExpiringSoon", jobId: adminJob.id } },
+      { userId: "admin2", event: { kind: "jobExpiringSoon", jobId: adminJob.id } },
+    ]);
+  });
+
+  it("短信发送失败：首轮条件写成功后仍发一条 jobExpiringSoon，重试 tick 不再写（#3757）", async () => {
+    const failing: SmsSender = {
+      async sendSms() {
+        throw new Error("sms gateway down");
+      },
+    };
+    const ctx = await setup({ sms: failing });
+    await ensureRequester(ctx, "r1");
+    const job = await ctx.marketplace.publishJob(publishInput("r1"));
+    const error = vi.spyOn(console, "error").mockImplementation(() => {});
+
+    // 第 1 轮：短信全失败，条件写记一次尝试成功——站内通知照发
+    await ctx.marketplace.advanceToNow();
+    expect(
+      ctx.notifier.items.map((n) => ({ userId: n.userId, event: n.event })),
+    ).toEqual([
+      { userId: "r1", event: { kind: "jobExpiringSoon", jobId: job.id } },
+    ]);
+
+    // 第 2 轮重试（跨过 30 秒退避）：短信仍失败，不再写第二条
+    ctx.clock.advance(30_000);
+    await ctx.marketplace.advanceToNow();
+    // 第 3 轮（跨过 2 分钟退避，达到上限）：同样不再写
+    ctx.clock.advance(120_000);
+    await ctx.marketplace.advanceToNow();
+    expect(
+      ctx.notifier.items.map((n) => ({ userId: n.userId, event: n.event })),
+    ).toEqual([
+      { userId: "r1", event: { kind: "jobExpiringSoon", jobId: job.id } },
+    ]);
+    error.mockRestore();
+  });
+
+  it("短信首轮失败、重试成功：全程只一条 jobExpiringSoon，再推进不重发（#3757）", async () => {
+    const inner = new FakeSmsSender();
+    let failNext = true;
+    const flaky: SmsSender = {
+      async sendSms(phone, message) {
+        if (failNext) {
+          failNext = false;
+          throw new Error("sms gateway down");
+        }
+        return inner.sendSms(phone, message);
+      },
+    };
+    const ctx = await setup({ sms: flaky });
+    await ensureRequester(ctx, "r1");
+    const job = await ctx.marketplace.publishJob(publishInput("r1"));
+    const error = vi.spyOn(console, "error").mockImplementation(() => {});
+
+    // 第 1 轮失败：首轮，发一条
+    await ctx.marketplace.advanceToNow();
+    expect(
+      ctx.notifier.items.map((n) => ({ userId: n.userId, event: n.event })),
+    ).toEqual([
+      { userId: "r1", event: { kind: "jobExpiringSoon", jobId: job.id } },
+    ]);
+
+    // 第 2 轮重试成功：重试分支不重发，全程仍只有一条
+    ctx.clock.advance(30_000);
+    await ctx.marketplace.advanceToNow();
+    expect(inner.sent).toHaveLength(1);
+    expect(
+      ctx.notifier.items.map((n) => ({ userId: n.userId, event: n.event })),
+    ).toEqual([
+      { userId: "r1", event: { kind: "jobExpiringSoon", jobId: job.id } },
+    ]);
+    error.mockRestore();
+
+    // 再跑一轮（已记送达时间）：短信与站内通知都不重发
+    ctx.clock.advance(3600_000);
+    await ctx.marketplace.advanceToNow();
+    expect(inner.sent).toHaveLength(1);
+    expect(
+      ctx.notifier.items.map((n) => ({ userId: n.userId, event: n.event })),
+    ).toEqual([
+      { userId: "r1", event: { kind: "jobExpiringSoon", jobId: job.id } },
+    ]);
+  });
+
+  it("短信成功但条件写被并发 Grab / 取消抢先（返回 undefined）：不发 jobExpiringSoon（#3757）", async () => {
+    const ctx = await setup();
+    await ensureRequester(ctx, "r1");
+    await ctx.marketplace.publishJob(publishInput("r1"));
+    // 模拟读出之后、条件写之前被 Grab 或取消抢先：条件写落空
+    vi.spyOn(ctx.repo, "transitionOpenJobWithEntries").mockResolvedValueOnce(
+      undefined,
+    );
+
+    await ctx.marketplace.advanceToNow();
+
+    // 短信已在条件写之前发出，证明走的是成功分支
+    expect(ctx.sms.sent).toHaveLength(1);
+    expect(
+      ctx.notifier.items.filter((n) => n.event.kind === "jobExpiringSoon"),
+    ).toEqual([]);
+  });
+
+  it("短信失败且条件写被并发 Grab / 取消抢先（返回 undefined）：不发 jobExpiringSoon（#3757）", async () => {
+    let smsCalls = 0;
+    const failing: SmsSender = {
+      async sendSms() {
+        smsCalls += 1;
+        throw new Error("sms gateway down");
+      },
+    };
+    const ctx = await setup({ sms: failing });
+    await ensureRequester(ctx, "r1");
+    await ctx.marketplace.publishJob(publishInput("r1"));
+    const error = vi.spyOn(console, "error").mockImplementation(() => {});
+    vi.spyOn(ctx.repo, "transitionOpenJobWithEntries").mockResolvedValueOnce(
+      undefined,
+    );
+
+    await ctx.marketplace.advanceToNow();
+
+    // 短信确实尝试过且失败，证明走的是失败分支
+    expect(smsCalls).toBe(1);
+    expect(
+      ctx.notifier.items.filter((n) => n.event.kind === "jobExpiringSoon"),
+    ).toEqual([]);
+    error.mockRestore();
+  });
+
   it("窄读（#3618）：候选只经 listOpenJobsStartingBy 取、listJobs 0 次；不在候选状态或窗口外的单不被读到，提醒结果与没有这些单时逐项相同", async () => {
     // proxy 包住同一个 repo 交给 setup：默认 dueRules 为空，advance 里
     // 只有内置 remindExpiryDue 调这个方法，计数就是 1 次

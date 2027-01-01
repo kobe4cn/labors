@@ -128,6 +128,7 @@ const zhCN: Record<keyof typeof enOperatorWorkers, string> = {
   "operator.workers.detail.reliability.recoveryRefused": "拒绝返修",
   "operator.workers.detail.reliability.recoveryTimedOut": "返修超时",
   "operator.workers.detail.reliability.overturned": "已撤销，已还 {n} 分",
+  "operator.workers.detail.reliability.overturnedBadge": "已撤销",
   "operator.workers.detail.reliability.empty": "暂无扣分记录。",
   "operator.workers.detail.reliability.lookback": "只统计最近 90 天。",
 };

@@ -13,7 +13,7 @@
 // 用这笔 Top-up 自己的 PI 付款；门禁放宽到 Organization 成员（ADR 0010，
 // loadRequesterJobAccess），其余一切照旧。#2125 起补付分支在下发前核对
 // 这笔补付还能不能付（见 topUpIntentUsable 与 loaderTopUp）。
-import { data, redirect, useLoaderData } from "react-router";
+import { data, redirect, useLoaderData, useParams } from "react-router";
 
 import type { Route } from "./+types/requester.jobs.$jobId.pay";
 
@@ -373,6 +373,22 @@ export default function RequesterJobPayPage() {
           title: "requester.pay.topUp.stale.title",
           body: "requester.pay.topUp.stale.body",
         } as const);
+  // #3725：补付分支给付款表单传失效提示——Requester 停在本页期间这笔
+  // 补付的 PI 被 cancelAndVoidTopUp 取消后，再点付款不该甩 Stripe 原文，
+  // 改显同源的 stale 说明（文案按 topUpKind 选，与上面的 staleKeys 同源）
+  // 和回 Job 详情页的链接（在那里可重新发起补付）。首次付款分支不传，
+  // Stripe 的错误照旧原样展示。jobId 从路由参数来（loader 数据不带它）；
+  // 参数缺失（理论不可能）时宁可不传——回落 Stripe 原文也不会指错链接。
+  const { jobId } = useParams<"jobId">();
+  const topUpExpired =
+    data.kind === "topUp" && jobId !== undefined
+      ? {
+          title: t(lang, staleKeys.title),
+          body: t(lang, staleKeys.body),
+          jobHref: `/requester/jobs/${jobId}`,
+          linkLabel: t(lang, "requester.pay.topUp.expired.backToJob"),
+        }
+      : undefined;
   let paymentArea: React.ReactNode;
   if (topUpStale) {
     paymentArea = (
@@ -393,6 +409,7 @@ export default function RequesterJobPayPage() {
         clientSecret={clientSecret}
         returnUrl={returnUrl}
         lang={lang}
+        topUpExpired={topUpExpired}
       />
     );
   } else {

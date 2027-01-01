@@ -59,7 +59,14 @@ import {
 } from "../core/ports/open-phase";
 import { createOtpService } from "../auth/otp-service";
 import { balances, type NewLedgerEntry } from "../core/ledger";
+import {
+  externalRefundsByIntent,
+  jobLedgerRows,
+} from "../operator/job-ledger";
+import { offsetExternalRefunds } from "../requester/external-refund-offset";
+import { refundLineDisplay } from "../requester/refund-status";
 import { refundDispatchRule } from "../core/refund-dispatch";
+import { succeededExternalByIntent } from "../core/refund-ledger";
 import {
   failureReasonForSettledIntent,
   paymentReconcileRule,
@@ -106,6 +113,8 @@ import { createOrganizations } from "../core/organization";
 import { JOB_OPENED_CHANNEL, notifyJobListChanged } from "./job-events";
 import {
   EXCLUSIVE_LOCK_NAMESPACE,
+  GRAB_LOCK_TIMEOUT_MS,
+  isDbBusyError,
   isUniqueViolationOn,
   PostgresRepository,
 } from "./postgres-repository";
@@ -259,6 +268,63 @@ function openJob(title: string): NewJob {
     publishedAt: new Date("2026-01-01T08:00:00.000Z"),
   };
 }
+
+// isDbBusyError（#3751）是纯函数，不需要 PG：锁等待超时 / 语句超时 /
+// 序列化失败 / 死锁四个 code 和 pg-pool 的池耗尽消息都要识别成忙
+//（Drizzle 包一层 cause 也要看到）；普通 Error 与唯一约束冲突不能
+// 误判成忙——「已被抢」之外的约束冲突要照旧走原来的处理，不被吞成 503。
+describe("isDbBusyError（#3751）", () => {
+  it.each(["55P03", "57014", "40001", "40P01"])(
+    "code %s 算忙",
+    (code) => {
+      expect(
+        isDbBusyError(Object.assign(new Error("pg error"), { code })),
+      ).toBe(true);
+    },
+  );
+
+  it("Drizzle 包一层 cause（DrizzleQueryError → pg 错误）也算忙", () => {
+    const pg = Object.assign(new Error("could not obtain lock"), {
+      code: "55P03",
+    });
+    expect(isDbBusyError(new Error("Failed query", { cause: pg }))).toBe(true);
+  });
+
+  it("pg-pool 池耗尽的取连接超时消息算忙（没有 code，只能按消息认）", () => {
+    expect(
+      isDbBusyError(new Error("timeout exceeded when trying to connect")),
+    ).toBe(true);
+  });
+
+  it("池耗尽错误被包一层 cause 也算忙", () => {
+    const poolTimeout = new Error("timeout exceeded when trying to connect");
+    expect(
+      isDbBusyError(new Error("Failed query", { cause: poolTimeout })),
+    ).toBe(true);
+  });
+
+  it("普通 Error 不是忙", () => {
+    expect(isDbBusyError(new Error("boom"))).toBe(false);
+  });
+
+  it("唯一约束冲突（23505）不是忙", () => {
+    const violation = Object.assign(new Error("duplicate key value"), {
+      code: "23505",
+      constraint: "assignments_one_pending_per_worker",
+    });
+    expect(isDbBusyError(violation)).toBe(false);
+  });
+
+  it("cause 超过两层不再找（与 isPgViolationOn 同口径）", () => {
+    const pg = Object.assign(new Error("could not obtain lock"), {
+      code: "55P03",
+    });
+    const threeDeep = new Error("a", {
+      cause: new Error("b", { cause: new Error("c", { cause: pg }) }),
+    });
+    expect(isDbBusyError(threeDeep)).toBe(false);
+  });
+});
 
 describePg("迁移", () => {
   let pool: Pool;
@@ -4667,6 +4733,225 @@ describePg("claimJobRefundedNotice 与两进程并发派发（PG，#3298）", ()
   });
 });
 
+// #3719（#3656 拆 4，场景验收）：网关外先退 50.00 再取消 129.70 的单，
+// 派发和两个读侧在 PG 上金额一致——派发按可退余额封顶退 79.70、差额
+// 照写 40.30 / 6.00 / 3.70；运营流水 Totals 把差额拆成网关外已退 50.00
+// + 剩余差额 0；发单方详情同口径抵扣后三行全部已退。单侧行为 InMemory
+// 已覆盖（refund-dispatch.test.ts 的 #3717 用例），这里只补三处串起来
+// 的一致性。只测不改：三处不一致就是前面子票的缺陷。
+describePg("网关外退款后取消：三处金额一致（PG，#3719）", () => {
+  let pool: Pool;
+  let repo: PostgresRepository;
+  const NOW = new Date("2026-06-02T09:30:00.000Z");
+  // 派发要在取消之后：分录 at 是取消时刻（NOW），规则只派 at 不晚于
+  // now 的分录。
+  const DISPATCH_AT = new Date("2026-06-02T10:30:00.000Z");
+
+  beforeAll(async () => {
+    pool = new Pool({ connectionString: pgTestUrl() });
+    await runMigrations(pool);
+    repo = new PostgresRepository(pool);
+  });
+
+  beforeEach(async () => {
+    await truncateAll(pool);
+  });
+
+  afterAll(async () => {
+    await pool.end();
+  });
+
+  /** 订单 120.00 / 6.00 / 3.70 并确认付款（造数口径同
+   *  refund-dispatch.test.ts 的 setupPaidWithPaymentFee）。时间窗要在
+   *  FakeClock 之后，取消与派发不撞过期。 */
+  async function seedPaidWithPaymentFee(
+    marketplace: ReturnType<typeof withInstantPayment>,
+    payments: FakePaymentGateway,
+  ) {
+    const job = await repo.saveJobAwaitingPayment(
+      {
+        requesterId: "requester-1",
+        title: "网关外退款后取消",
+        description: { text: "External refund then cancel", lang: "en" },
+        price: 12_000,
+        timeWindow: {
+          start: new Date("2026-06-03T09:00:00.000Z"),
+          end: new Date("2026-06-03T12:00:00.000Z"),
+        },
+        status: "pendingPayment" as const,
+        publishedAt: NOW,
+      },
+      { price: 12_000, fee: 600, paymentFee: 370 },
+    );
+    const intent = await payments.createPaymentIntent({
+      jobId: job.id,
+      amount: 12_970,
+    });
+    await repo.setJobPaymentIntent(job.id, intent.id);
+    await payments.succeed(intent.id);
+    await marketplace.confirmJobPayment(job.id, intent.id);
+    return { job, intentId: intent.id };
+  }
+
+  it("网关外退 50.00 再取消：派发退 79.70、差额 4030/600/370，运营 Totals 与发单方详情同口径，恰好一条 jobRefunded", async () => {
+    const clock = new FakeClock(NOW);
+    const payments = new FakePaymentGateway();
+    const notifier = new FakeNotifier();
+    // 默认没有 dueRules：cancelJob 只记账，派发由下面的规则调用推进，
+    // 与 e2e 的 advanceRefundsWithInbox 分开造数互不影响。
+    const marketplace = withInstantPayment(
+      createMarketplace({
+        clock,
+        repo,
+        payments,
+        notifier,
+        photos: new InMemoryPhotoStore(),
+        sms: new FakeSmsSender(),
+      }),
+    );
+    const { job, intentId } = await seedPaidWithPaymentFee(
+      marketplace,
+      payments,
+    );
+    // 取消前网关外已 succeeded 退 50.00（Stripe 后台手工退、事件先到）
+    await repo.recordGatewayRefundEvent({
+      refundId: "re_external_3719",
+      paymentIntentId: intentId,
+      amount: 5_000,
+      origin: "external",
+      status: "succeeded",
+      at: NOW,
+    });
+    await marketplace.cancelJob("requester-1", job.id);
+    await refundDispatchRule({ repo, payments, notifier })(DISPATCH_AT);
+
+    // 派发侧：共退 129.70 − 50.00 = 79.70，差额写法不变
+    expect(payments.refunds.map((refund) => refund.amount)).toEqual([7_970]);
+    const entries = await repo.listLedgerEntriesForJob(job.id);
+    const entryByMemo = (memo: string) => {
+      const entry = entries.find((item) => item.memo === memo);
+      if (entry === undefined) {
+        throw new Error(`账本里缺退款分录 ${memo}：${job.id}`);
+      }
+      return entry;
+    };
+    const priceEntry = entryByMemo("Refund Secured Amount");
+    const feeEntry = entryByMemo("Refund Service Fee");
+    const payfeeEntry = entryByMemo("Refund Payment Fee");
+    // PG 的读出按主键序，与写入先后无关：按 entryAmount 排齐再比，
+    // 内容与写法（记录形状）才是不变的部分
+    const byEntryAmount = (a: { entryAmount: number }, b: { entryAmount: number }) =>
+      a.entryAmount - b.entryAmount;
+    expect(
+      (await repo.listGatewayRefundOutcomes([job.id])).shortfalls.sort(
+        byEntryAmount,
+      ),
+    ).toEqual(
+      [
+        {
+          ledgerEntryId: priceEntry.id,
+          jobId: job.id,
+          paymentIntentId: intentId,
+          entryAmount: 12_000,
+          refundedAmount: 7_970,
+          shortfall: 4_030,
+        },
+        {
+          ledgerEntryId: feeEntry.id,
+          jobId: job.id,
+          paymentIntentId: intentId,
+          entryAmount: 600,
+          refundedAmount: 0,
+          shortfall: 600,
+        },
+        {
+          ledgerEntryId: payfeeEntry.id,
+          jobId: job.id,
+          paymentIntentId: intentId,
+          entryAmount: 370,
+          refundedAmount: 0,
+          shortfall: 370,
+        },
+      ].sort(byEntryAmount),
+    );
+
+    // 运营流水 Totals（jobLedgerRows，参数组装照运营 loader）：
+    // refunded 7970 + 网关外已退 5000 = 12970，剩余差额 0
+    const outcomes = await repo.listGatewayRefundOutcomes([job.id]);
+    const parts = await repo.listGatewayRefundParts([job.id]);
+    const offlineTransfers = await repo.listGuaranteeOfflineTransfers([
+      job.id,
+    ]);
+    const events = await repo.listGatewayRefundEvents();
+    const externalRefundIds = new Set(
+      events
+        .filter((event) => event.origin === "external")
+        .map((event) => event.refundId),
+    );
+    const ledgerOutcomes = { ...outcomes, parts, offlineTransfers };
+    const topUpAtMs = new Set<number>();
+    const { totals } = jobLedgerRows(
+      job.id,
+      entries,
+      ledgerOutcomes,
+      [],
+      externalRefundIds,
+      topUpAtMs,
+      externalRefundsByIntent(events, ledgerOutcomes),
+    );
+    expect(totals.refundedCents).toBe(7_970);
+    expect(totals.refundedOutsidePlatformCents).toBe(5_000);
+    expect(totals.refundShortfallCents).toBe(0);
+
+    // 发单方详情同口径（succeededExternalByIntent + offsetExternalRefunds，
+    // 配对照路由的私有 refundLineOf / shortfallIntentOf 按 ledgerEntryId
+    // 自配）：三行抵扣额依次 4030 / 600 / 370，平台已退 7970 + Stripe
+    // 直接退回 5000 = 12970
+    const refundByEntry = (entryId: string) =>
+      outcomes.refunds.find((record) => record.ledgerEntryId === entryId);
+    const shortfallByEntry = (entryId: string) =>
+      outcomes.shortfalls.find((record) => record.ledgerEntryId === entryId);
+    const lineOf = (entry: { id: string; amount: number }) => ({
+      display: refundLineDisplay(
+        entry.amount,
+        refundByEntry(entry.id),
+        shortfallByEntry(entry.id),
+      ),
+      paymentIntentId: shortfallByEntry(entry.id)?.paymentIntentId ?? null,
+    });
+    const lines = [lineOf(priceEntry), lineOf(feeEntry), lineOf(payfeeEntry)];
+    const recordedReferences = new Set([
+      ...outcomes.refunds.map((record) => record.reference),
+      ...parts.map((part) => part.reference),
+    ]);
+    const [jobPrice, serviceFee, paymentFee] = offsetExternalRefunds(
+      lines,
+      succeededExternalByIntent(events, recordedReferences),
+    );
+    expect(jobPrice.refundedCents - lines[0].display.refundedCents).toBe(4_030);
+    expect(serviceFee.refundedCents - lines[1].display.refundedCents).toBe(600);
+    expect(paymentFee.refundedCents - lines[2].display.refundedCents).toBe(370);
+    expect(
+      jobPrice.refundedCents + serviceFee.refundedCents + paymentFee.refundedCents,
+    ).toBe(12_970);
+    expect(
+      jobPrice.refundedCents +
+        serviceFee.refundedCents +
+        paymentFee.refundedCents -
+        lines.reduce((sum, line) => sum + line.display.refundedCents, 0),
+    ).toBe(5_000);
+
+    // 恰好一条 jobRefunded（差额被全部吸收也照发，#3717）；items 是
+    // 完整 Notification，投影成 { userId, event } 再比（同 #3298 用例）
+    expect(notifier.items).toHaveLength(1);
+    expect(
+      notifier.items.map(({ userId, event }) => ({ userId, event })),
+    ).toEqual([
+      { userId: "requester-1", event: { kind: "jobRefunded", jobId: job.id } },
+    ]);
+  });
+});
+
 // 并发注册同一 NZBN（#3300，UAT ORG-004）：应用层的「已存在」检查和
 // 插入不在同一个原子操作里会漏，organizations_nzbn_unique 是唯一判定
 // 点。InMemory 单线程没有真并发，只在 PG 跑（用例名单独列出）。
@@ -4999,6 +5284,7 @@ describePg("listLatestJobsForWorkers 查库次数（PG 专属，#2259）", () =>
         jobId: later.id,
         title: "最近一张 2",
         grabbedAt: at("08:20"),
+        requesterId: "requester-1",
       });
       expect(latest.get("worker-2")?.jobId).toBe(other.id);
       expect(latest.size).toBe(2);
@@ -5077,6 +5363,7 @@ describePg("listLatestJobsForWorkers 查库次数（PG 专属，#2259）", () =>
         jobId: orgJob.id,
         title: "最近一张 2",
         grabbedAt: at("08:20"),
+        requesterId: ORG_ID,
       });
       expect(query).toHaveBeenCalledTimes(1);
       // 形状不合法的 orgId 没进 SQL 文本或参数。
@@ -5091,7 +5378,15 @@ describePg("listLatestJobsForWorkers 查库次数（PG 专属，#2259）", () =>
         ]),
       ).toEqual(
         new Map([
-          ["worker-1", { jobId: personal.id, title: "最近一张 1", grabbedAt: at("08:00") }],
+          [
+            "worker-1",
+            {
+              jobId: personal.id,
+              title: "最近一张 1",
+              grabbedAt: at("08:00"),
+              requesterId: "requester-1",
+            },
+          ],
         ]),
       );
       expect(query).toHaveBeenCalledTimes(2);
@@ -8896,6 +9191,64 @@ describePg("PostgresRepository 并发（ADR 0005 条件 UPDATE）", () => {
         await holder.query("ROLLBACK");
       }
       holder.release();
+    }
+  });
+
+  it("claimJob 设了 lock_timeout（#3751）：另一连接持 Job 行锁时约 3s 后以锁超时拒绝（isDbBusyError 为真），不会无限等待，Job 仍 open、无 Assignment", async () => {
+    // 与 #479 / #854 同一手法：另一条连接确定性地占住目标 Job 的行锁，
+    // claimJob 读 Job 的 FOR UPDATE 排在这把锁上——没设 lock_timeout 时
+    // 它一直等到持锁事务提交（本测试里永远不提交），测试会挂到超时变红。
+    const job = await repo.saveJob(openJob("锁等待超时的单"));
+    const holder = await pool.connect();
+    try {
+      await holder.query("BEGIN");
+      await holder.query("SELECT * FROM jobs WHERE id = $1 FOR UPDATE", [
+        job.id,
+      ]);
+
+      const startedAt = Date.now();
+      let rejection: unknown;
+      await repo.claimJob(job.id, "worker-1", GRAB_AT).catch((error) => {
+        rejection = error;
+      });
+      const elapsedMs = Date.now() - startedAt;
+      // 确实等了 lock_timeout（GRAB_LOCK_TIMEOUT_MS = 3000）而不是秒拒：
+      // 下限留 500ms 余量；上限 15s 证明没有无限等。
+      expect(elapsedMs).toBeGreaterThanOrEqual(GRAB_LOCK_TIMEOUT_MS - 500);
+      expect(elapsedMs).toBeLessThan(15_000);
+      expect(rejection).toBeDefined();
+      expect(isDbBusyError(rejection)).toBe(true);
+      // 失败路径没有副作用：锁超时的事务已回滚，Job 仍 open。
+      expect((await repo.getJob(job.id))?.status).toBe("open");
+      expect(await repo.listAssignments()).toEqual([]);
+    } finally {
+      await holder.query("ROLLBACK").catch(() => {});
+      holder.release();
+    }
+  }, 30_000);
+
+  it("池耗尽的真实错误被 isDbBusyError 识别（#3751）：max 1 的池占住唯一连接后再 connect，超时错误没有 code 只有 pg-pool 那条消息", async () => {
+    // 单独开一个小池：占满唯一的连接名额后，第二次 connect 在
+    // connectionTimeoutMillis 后以「timeout exceeded when trying to
+    // connect」拒绝——这就是 action 在池耗尽时实际拿到的错误形态。
+    const tiny = new Pool({
+      connectionString: pgTestUrl(),
+      max: 1,
+      connectionTimeoutMillis: 200,
+    });
+    const holder = await tiny.connect();
+    try {
+      let rejection: unknown;
+      await tiny.connect().catch((error) => {
+        rejection = error;
+      });
+      expect(rejection).toBeDefined();
+      expect(isDbBusyError(rejection)).toBe(true);
+      // 对照：这条消息的 Error 没有 code，走的是消息分支不是 code 分支。
+      expect((rejection as { code?: string }).code).toBeUndefined();
+    } finally {
+      holder.release();
+      await tiny.end();
     }
   });
 
