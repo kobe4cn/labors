@@ -13201,9 +13201,10 @@ test.describe.serial("主链路", () => {
 
   // #2307（#2261 拆 3b，票面 Browser check）：名单页按 jobId 撤销。上一条
   // 收尾已把标记清零：在主单详情页拉黑 worker-1，名单页出现一行 Block、
-  // 行内有 Remove 按钮，表单只带 jobId（不带 workerId，#739）；点 Remove
-  // 后回到 /requester/workers、这一行消失、显示空状态；详情页的标记按钮
-  // 回来（标记确实删了）。整场结束时标记清零，不影响后面的步骤。
+  // 行内有 Remove 按钮，表单只带 jobId 与 scope（不带 workerId，#739；
+  // scope=personal 说明改的是个人标记，#3710）；点 Remove 后回到
+  // /requester/workers、这一行消失、显示空状态；详情页的标记按钮回来
+  // （标记确实删了）。整场结束时标记清零，不影响后面的步骤。
   test("requester-1 名单页撤销：拉黑接单 Worker 后在名单页点 Remove，行消失回到空状态（#2307）", async () => {
     const page = requesterPage!;
     await page.goto(`/requester/jobs/${jobId}`);
@@ -13218,7 +13219,8 @@ test.describe.serial("主链路", () => {
       await expect(row.locator("td").first()).toHaveText("Block");
       const remove = row.getByRole("button", { name: "Remove" });
       await expect(remove).toBeVisible();
-      // 表单只提交一个 hidden 的 jobId，值是这一行的 Job。
+      // 表单只提交两个 hidden 字段：jobId（值是这一行的 Job）与 scope
+      // （个人行是 personal，#3710），没有 workerId。
       const fields = await row
         .locator("form input")
         .evaluateAll((inputs) =>
@@ -13227,7 +13229,10 @@ test.describe.serial("主链路", () => {
             (i as HTMLInputElement).value,
           ]),
         );
-      expect(fields).toEqual([["jobId", jobId]]);
+      expect(fields).toEqual([
+        ["jobId", jobId],
+        ["scope", "personal"],
+      ]);
 
       await remove.click();
       await expect(page).toHaveURL("/requester/workers");
@@ -34688,6 +34693,152 @@ test.describe.serial("主链路", () => {
     await expect(
       page.getByRole("button", { name: "Block this worker" }),
     ).toBeVisible();
+    // 取消这张未签到的 Org 单，不留在岗 Assignment。
+    await cancelE2eJob(organization.id, orgJob.id);
+  });
+
+  // #3710（#3662 拆 4，票面 Browser check）：个人标记挂在本人发布的
+  // Organization Job 上也能撤销。#3708 起名单页的个人标记只挂个人单：
+  // Worker 有个人标记、最近一张是 requester-1 本人发布的 Org 单时，这一行
+  // 按「No job to show」显示、没有 Remove，个人标记在本页撤不了。造数同
+  // 上一条（#2263）：现建 Worker 接一张 requester-1 发布的 Org 单；个人
+  // 拉黑直接写库（企业单详情页上的标记记在企业名下，页面上造不出这条
+  // 个人标记），企业收藏从详情页点。名单页两行都链到这张单、各带
+  // Remove，表单靠 hidden 的 scope 区分（都不带 workerId，#739）。点个人
+  // 行的 Remove：这一行消失，企业收藏那一行还在、企业名下的标记没动，
+  // audit_log 条数不变（个人标记不写审计）；点企业行的 Remove：企业标记
+  // 删掉，这位 Worker 的审计只多一条 requesterMark.remove——执行人是
+  // requester-1、范围是该 Organization（与工单页 #3709 同口径）。
+  // 整场结束时两边的标记清零、Org 单已取消。
+  test("requester-1 名单页：个人标记挂在本人发布的 Organization Job 上也有 Remove，撤销只删个人标记、不写审计；撤销企业标记写一条审计（#3710）", async () => {
+    const page = requesterPage!;
+    const organization = await seedE2eOrganization(
+      "E2E Personal Mark On Org Job Ltd",
+    );
+    const marksWorker = await repo.createUser({
+      phone: "+64210003710",
+      role: "worker",
+    });
+    await repo.saveWorkerProfile({
+      userId: marksWorker.id,
+      homeSuburb: "Ōtāhuhu",
+      homeCity: "Auckland",
+      radiusKm: 50,
+      categoryIds: PRESET_CATEGORIES.map((category) => category.id),
+      equipment: [...EQUIPMENT_IDS],
+    });
+    const jobTitle = "E2E personal mark on org job 3710";
+    const published = await publishE2eJob(organization.id, jobTitle);
+    const orgJob = await repo.updateJob({
+      ...published,
+      publishedBy: "requester-1",
+    });
+    await grab(marksWorker.id, orgJob.id);
+    await repo.setRequesterMark("requester-1", marksWorker.id, "block");
+
+    // 企业收藏从详情页点：标记记在企业名下（同时写一条审计，#3709）。
+    await page.goto(`/requester/jobs/${orgJob.id}`);
+    await page.getByRole("button", { name: "Favorite this worker" }).click();
+    await expect(page.getByText("Favorited", { exact: true })).toBeVisible();
+
+    // 链到这张单的行按标题过滤（共用库里 requester-1 可能还有别的用例
+    // 留下的标记）；类型一律按格子断言——hasText 对字符串大小写不敏感，
+    // 别用 hasText("Favorite") 认行。
+    const linkedRows = page.locator("tbody tr").filter({ hasText: jobTitle });
+    const personalRow = linkedRows.filter({
+      has: page.getByRole("cell", { name: "Block", exact: true }),
+    });
+    const orgRow = linkedRows.filter({
+      has: page.getByRole("cell", { name: "Favorite", exact: true }),
+    });
+    /** 这一行里各个表单的 hidden 字段，按 DOM 顺序。 */
+    const formFields = (row: Locator) =>
+      row.locator("form input").evaluateAll((inputs) =>
+        inputs.map((input) => [
+          (input as HTMLInputElement).name,
+          (input as HTMLInputElement).value,
+        ]),
+      );
+
+    try {
+      await page.goto("/requester/workers");
+      // 两行都链到这张 Org 单、都有 Remove：个人标记不再按查不到 Job 显示。
+      await expect(linkedRows).toHaveCount(2);
+      for (const row of [personalRow, orgRow]) {
+        await expect(row).toHaveCount(1);
+        await expect(row.getByRole("link")).toHaveAttribute(
+          "href",
+          `/requester/jobs/${orgJob.id}`,
+        );
+        await expect(row.getByRole("button", { name: "Remove" })).toBeVisible();
+      }
+      // 两行的表单带同一个 jobId，靠 scope 说明改的是哪一方的标记；企业
+      // 收藏行多一个拉黑表单（#3311）。都不带 workerId。
+      expect(await formFields(personalRow)).toEqual([
+        ["jobId", orgJob.id],
+        ["scope", "personal"],
+      ]);
+      expect(await formFields(orgRow)).toEqual([
+        ["jobId", orgJob.id],
+        ["scope", "org"],
+        ["jobId", orgJob.id],
+        ["scope", "org"],
+        ["intent", "block"],
+      ]);
+
+      // 点个人行的 Remove：这一行消失，企业收藏那一行还在。
+      const auditBefore = await auditLogCount();
+      await personalRow.getByRole("button", { name: "Remove" }).click();
+      await expect(page).toHaveURL("/requester/workers");
+      await expect(personalRow).toHaveCount(0);
+      await expect(orgRow).toHaveCount(1);
+      await expect(orgRow.getByRole("link")).toHaveAttribute(
+        "href",
+        `/requester/jobs/${orgJob.id}`,
+      );
+      // 库里两边的标记各自核对：等个人标记删掉（这个请求落库）再查审计。
+      await expect
+        .poll(() => repo.getRequesterMarkDetail("requester-1", marksWorker.id))
+        .toBeUndefined();
+      expect(
+        (await repo.getRequesterMarkDetail(organization.id, marksWorker.id))
+          ?.kind,
+      ).toBe("favorite");
+      expect(await auditLogCount()).toBe(auditBefore);
+
+      // 点企业行的 Remove：企业标记删掉，审计恰好 +1。
+      await orgRow.getByRole("button", { name: "Remove" }).click();
+      await expect(page).toHaveURL("/requester/workers");
+      await expect(linkedRows).toHaveCount(0);
+      await expect
+        .poll(() => repo.getRequesterMarkDetail(organization.id, marksWorker.id))
+        .toBeUndefined();
+      await expect.poll(() => auditLogCount()).toBe(auditBefore + 1);
+      // 这位 Worker 名下的审计只有详情页那一条收藏与本页这一条撤销：执行人
+      // 都是 requester-1，范围都是该 Organization。
+      const { rows } = await pool.query(
+        `select actor_user_id, action, subject_id, scope_organization_id
+           from audit_log where subject_id = $1 order by occurred_at desc`,
+        [marksWorker.id],
+      );
+      expect(rows).toEqual([
+        {
+          actor_user_id: "requester-1",
+          action: "requesterMark.remove",
+          subject_id: marksWorker.id,
+          scope_organization_id: organization.id,
+        },
+        {
+          actor_user_id: "requester-1",
+          action: "requesterMark.set",
+          subject_id: marksWorker.id,
+          scope_organization_id: organization.id,
+        },
+      ]);
+    } finally {
+      await repo.removeRequesterMark("requester-1", marksWorker.id);
+      await repo.removeRequesterMark(organization.id, marksWorker.id);
+    }
     // 取消这张未签到的 Org 单，不留在岗 Assignment。
     await cancelE2eJob(organization.id, orgJob.id);
   });
