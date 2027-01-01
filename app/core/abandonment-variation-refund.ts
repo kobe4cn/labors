@@ -7,8 +7,9 @@
 // marketplace/assignments.ts 的 abandon）。金额取 Top-up 记录值、不按
 // 当前费率重算（费率是记待补付那一刻定下的，ADR 0018，口径同
 // variationApprovalEntries）；某项合计为 0 不写（收款侧为 0 也没收过）。
-// 不调 markTopUpRefunded：Top-up 保持 applied，退款由 refundDispatchRule
-// 按资金来源原路退回那笔 Variation 付款（ADR 0018），分录即事实。
+// 不调 markTopUpRefunded：分录落账后，退款由 refundDispatchRule 按资金
+// 来源原路退回那笔 Variation 付款（ADR 0018），分录即事实；Top-up 退满
+// 后由派发标 refunded（#3781），写分录的这一步钱还没退，不在这里标。
 // memo 是新字符串，不复用 "Refund Secured Amount" 等：refundCardAmounts /
 // expiredRefundAmounts 与运营取消事件按 memo 取「最后一条」，复用会串。
 // 纯 TS，不 import 数据库（ADR 0005）。

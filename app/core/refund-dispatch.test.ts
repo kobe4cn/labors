@@ -4335,6 +4335,134 @@ describe("按资金来源拆退款（ADR 0018）", () => {
     ]);
   });
 
+  it("落 parts 返回的金额比本次发出的少 1 分（参考号一致）时，退没退满按库里那条 part 的金额算：这笔 Top-up 保持 applied、没有退款凭据，mismatch 日志恰好一条；同轮落库与发出一致的另一笔 Top-up 照常标，派发不受影响（#3945）", async () => {
+    const { clock, repo, payments, marketplace, job, ...intents } =
+      await setupJobWithTopUps();
+    const entry = await appendRefundEntry(repo, job.id, "r1", 15_335);
+    const error = vi.spyOn(console, "error").mockImplementation(() => {});
+    // 最新 Top-up 那笔（3_573）落 parts 时返回被改小 1 分的记录（模拟
+    // 库里落的金额与网关发出的对不上）；InMemory 的原方法先绑出来绕过 spy
+    const realRecordPart = repo.recordGatewayRefundPart.bind(repo);
+    vi.spyOn(repo, "recordGatewayRefundPart").mockImplementationOnce(
+      async (record) => ({
+        ...(await realRecordPart(record)),
+        amount: record.amount - 1,
+      }),
+    );
+    const mark = vi.spyOn(repo, "markTopUpRefunded");
+    const secondTopUp = (await repo.getTopUpByPaymentIntent(intents.secondTopUpIntentId))!;
+    const firstTopUp = (await repo.getTopUpByPaymentIntent(intents.firstTopUpIntentId))!;
+
+    clock.advance(3_600_000);
+    await marketplace.advanceToNow();
+
+    // 网关上这笔 Top-up 确实退满了（3_573）：下面不标不是因为没退
+    const secondReference = gatewayReferenceOf(
+      payments,
+      entry.id,
+      intents.secondTopUpIntentId,
+    );
+    expect(
+      payments.refunds.find((refund) => refund.reference === secondReference),
+    ).toMatchObject({ amount: 3_573 });
+    // 只给较早那笔 Top-up 标过一次，退款号是它自己那笔网关退款
+    const firstReference = gatewayReferenceOf(
+      payments,
+      entry.id,
+      intents.firstTopUpIntentId,
+    );
+    expect(mark.mock.calls).toEqual([[firstTopUp.id, firstReference]]);
+    // 库里记的 3_572 不到实收 3_573：差着的 1 分不算退满，不标、不写凭据
+    expect(await topUpStateOf(repo, intents.secondTopUpIntentId)).toEqual({
+      status: "applied",
+      refundReference: undefined,
+      appliedAt: SECOND_TOP_UP_AT,
+    });
+    expect(await topUpStateOf(repo, intents.firstTopUpIntentId)).toEqual({
+      status: "refunded",
+      refundReference: firstReference,
+      appliedAt: FIRST_TOP_UP_AT,
+    });
+    // mismatch 日志恰好一条，文案完整：交人工按分录与 PI 查库对账
+    expect(error).toHaveBeenCalledTimes(1);
+    expect(error).toHaveBeenCalledWith(
+      `refund part record mismatch for entry ${entry.id} (paymentIntent ${intents.secondTopUpIntentId}): recorded amount or reference differs from the dispatched refund`,
+    );
+    // 派发不受影响：三笔照常退出
+    expect(
+      payments.refunds.map((refund) => [refund.paymentIntentId, refund.amount]),
+    ).toEqual([
+      [intents.secondTopUpIntentId, 3_573],
+      [intents.firstTopUpIntentId, 1_262],
+      [intents.initialIntentId, 10_500],
+    ]);
+  });
+
+  it("落 parts 返回的参考号与本次发出的不一致（金额一致）时，退满的 Top-up 照常标 refunded，退款凭据写库里那条 part 的参考号、不是本次发出的网关退款号；mismatch 日志恰好一条，派发不受影响（#3945）", async () => {
+    const { clock, repo, payments, marketplace, job, ...intents } =
+      await setupJobWithTopUps();
+    const entry = await appendRefundEntry(repo, job.id, "r1", 15_335);
+    const error = vi.spyOn(console, "error").mockImplementation(() => {});
+    // 最新 Top-up 那笔落 parts 时返回参考号被改过、金额不变的记录（模拟
+    // 库里落的参考号与网关发出的对不上）；InMemory 的原方法先绑出来绕
+    // 过 spy
+    const realRecordPart = repo.recordGatewayRefundPart.bind(repo);
+    vi.spyOn(repo, "recordGatewayRefundPart").mockImplementationOnce(
+      async (record) => ({
+        ...(await realRecordPart(record)),
+        reference: "re_other",
+      }),
+    );
+    const mark = vi.spyOn(repo, "markTopUpRefunded");
+    const secondTopUp = (await repo.getTopUpByPaymentIntent(intents.secondTopUpIntentId))!;
+    const firstTopUp = (await repo.getTopUpByPaymentIntent(intents.firstTopUpIntentId))!;
+
+    clock.advance(3_600_000);
+    await marketplace.advanceToNow();
+
+    // 前提：网关发出的退款号与库里返回的不是同一个
+    const dispatchedReference = gatewayReferenceOf(
+      payments,
+      entry.id,
+      intents.secondTopUpIntentId,
+    );
+    expect(dispatchedReference).not.toBe("re_other");
+    // 金额一致就是退满：照常标，每笔恰好一次；有出入的那笔退款凭据是
+    // 库里的参考号，另一笔是它自己那笔网关退款的
+    const firstReference = gatewayReferenceOf(
+      payments,
+      entry.id,
+      intents.firstTopUpIntentId,
+    );
+    expect(mark.mock.calls).toEqual([
+      [secondTopUp.id, "re_other"],
+      [firstTopUp.id, firstReference],
+    ]);
+    expect(await topUpStateOf(repo, intents.secondTopUpIntentId)).toEqual({
+      status: "refunded",
+      refundReference: "re_other",
+      appliedAt: SECOND_TOP_UP_AT,
+    });
+    expect(await topUpStateOf(repo, intents.firstTopUpIntentId)).toEqual({
+      status: "refunded",
+      refundReference: firstReference,
+      appliedAt: FIRST_TOP_UP_AT,
+    });
+    // mismatch 日志恰好一条，文案完整：交人工按分录与 PI 查库对账
+    expect(error).toHaveBeenCalledTimes(1);
+    expect(error).toHaveBeenCalledWith(
+      `refund part record mismatch for entry ${entry.id} (paymentIntent ${intents.secondTopUpIntentId}): recorded amount or reference differs from the dispatched refund`,
+    );
+    // 派发不受影响：三笔照常退出
+    expect(
+      payments.refunds.map((refund) => [refund.paymentIntentId, refund.amount]),
+    ).toEqual([
+      [intents.secondTopUpIntentId, 3_573],
+      [intents.firstTopUpIntentId, 1_262],
+      [intents.initialIntentId, 10_500],
+    ]);
+  });
+
   it("已有 part 的来源跳过：续退不会拿这笔来源的幂等键、按重算的金额再退它（删掉跳过判断的变异会被这一条抓住）（#2088）", async () => {
     const { clock, repo, payments, marketplace } = await setup();
     const paid = await publishPaid(marketplace, payments, "r1");
@@ -6696,6 +6824,102 @@ describe("幂等键过期后重放：向网关核对实际已退金额（#2131�
       appliedAt: firstTopUpAt,
     });
     expect(refundErrorLines(error.mock.calls)).toEqual([]);
+  });
+
+  it("拆分路径：Top-up 那笔退款网关回 pending、落 part 失败，下一轮重放核对一致补落 part 时，自家那笔退款在网关上还是 pending（钱没到）——退满的补付不标 refunded、保持 applied、没有退款凭据；part 照常补落、剩下的来源照常续退，再推一轮也不标（#3945）", async () => {
+    const { clock, repo, payments, marketplace } = await setup();
+    const firstTopUpAt = new Date(NOW.getTime() - 120_000);
+    const paid = await publishPaid(marketplace, payments, "r1");
+    const { paymentIntentId: topUpIntentId } = await applyPaidTopUp(
+      repo,
+      payments,
+      paid.job.id,
+      10_000,
+      { amount: 1_200, fee: 62 },
+      firstTopUpAt,
+    );
+    // 分录 2000，按来源拆成 Top-up 1262 + 首次付款 738
+    const entry = await appendRefundEntry(repo, paid.job.id, "r1", 2_000);
+
+    // 第一轮：Top-up 那笔退款网关受理了但没到账（pending）、落 part 失
+    // 败，后面的来源本轮不再发
+    const error = vi.spyOn(console, "error").mockImplementation(() => {});
+    payments.nextRefundPending();
+    vi.spyOn(repo, "recordGatewayRefundPart").mockRejectedValueOnce(
+      new Error("db down"),
+    );
+    const mark = vi.spyOn(repo, "markTopUpRefunded");
+    const refundCalls = vi.spyOn(payments, "refund");
+    clock.advance(3_600_000);
+    await marketplace.advanceToNow();
+    expect(refundCalls).toHaveBeenCalledTimes(1);
+    const gatewayReference = gatewayReferenceOf(
+      payments,
+      entry.id,
+      topUpIntentId,
+    );
+    // 前提：网关上这笔退款是 pending，不是 succeeded
+    expect(await payments.getRefund(gatewayReference)).toMatchObject({
+      paymentIntentId: topUpIntentId,
+      amount: 1_262,
+      ledgerEntryId: entry.id,
+      status: "pending",
+    });
+    // 钱没到、part 也没落：这一轮不标
+    expect(mark).not.toHaveBeenCalled();
+
+    // 第二轮：重放撞「已全额退款」，核对一致（pending 计入网关合计），
+    // 按网关那笔 pending 的退款补落 part、续完剩下的来源
+    payments.failNextRefund(new RefundAlreadyCompletedError());
+    clock.advance(3_600_000);
+    await marketplace.advanceToNow();
+    // 确实走到了核对补落：part 落上了，退款号是网关那笔；首次付款那
+    // 笔（738）也续退了，分录进已处理集合
+    expect(
+      (await repo.listGatewayRefundParts([paid.job.id])).find(
+        (part) => part.paymentIntentId === topUpIntentId,
+      ),
+    ).toMatchObject({
+      ledgerEntryId: entry.id,
+      amount: 1_262,
+      reference: gatewayReference,
+    });
+    expect(refundCalls).toHaveBeenCalledTimes(3);
+    expect(refundCalls.mock.calls[2]).toEqual([
+      {
+        paymentIntentId: paid.intentId,
+        amount: 738,
+        idempotencyKey: `${entry.id}:${paid.intentId}`,
+        ledgerEntryId: entry.id,
+      },
+    ]);
+    expect(await repo.listGatewayRefundEntryIds()).toEqual(
+      new Set([entry.id]),
+    );
+    // 补落的那笔在网关上还是 pending：退满的补付不标，保持 applied、
+    // 没有退款凭据
+    expect((await payments.getRefund(gatewayReference))?.status).toBe(
+      "pending",
+    );
+    expect(mark).not.toHaveBeenCalled();
+    const appliedState = {
+      status: "applied",
+      refundReference: undefined,
+      appliedAt: firstTopUpAt,
+    };
+    expect(await topUpStateOf(repo, topUpIntentId)).toEqual(appliedState);
+    // 退款相关的日志只有第一轮「退款成功、落记录失败」那一行：没有
+    // 「top-up refunded mark failed」
+    expect(refundErrorLines(error.mock.calls)).toEqual([
+      `refund succeeded but record failed for entry ${entry.id} (job ${paid.job.id}, paymentIntent ${topUpIntentId}, reference ${gatewayReference}): Error`,
+    ]);
+
+    // 第三轮：分录已退满进了已处理集合，不再调网关，也不标
+    clock.advance(3_600_000);
+    await marketplace.advanceToNow();
+    expect(refundCalls).toHaveBeenCalledTimes(3);
+    expect(mark).not.toHaveBeenCalled();
+    expect(await topUpStateOf(repo, topUpIntentId)).toEqual(appliedState);
   });
 
   it("拆分路径：出问题的来源恰好是首次付款、核对不一致时对这条分录写差额记录（记在首次付款的 PI 上，refundedAmount 是这条分录之前各来源已退的合计）终止重试并告警；同一 PI 后面的分录本轮按 uncertain 跳过", async () => {

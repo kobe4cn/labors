@@ -1022,11 +1022,12 @@ export function createAssignmentCommands(ctx: MarketplaceContext): AssignmentCom
         // open 后这笔钱不进新 Assignment 的价格，也不该留在平台手上。
         // 金额取 Top-up 记录值、不按费率重算（ADR 0018）；pending / void /
         // refunded 不退（pending 晚到的钱由 confirmTopUp 全额退回，
-        // refunded 已退过），Top-up 保持 applied、不调 markTopUpRefunded。
-        // 与状态转移同一事务（下面的 transitionAssignmentAndJobWithEntries），
-        // 并发两次放弃 / 放弃与 confirmTopUp 并发由条件更新兜住，只有一
-        // 方成功。分录落账后由 refundDispatchRule 原路退回那笔 Variation
-        // 付款（ADR 0018），派发失败不回滚放弃。
+        // refunded 已退过）。这里只写分录、不调 markTopUpRefunded：放弃
+        // 这一刻钱还没退，Top-up 保持 applied。与状态转移同一事务（下面
+        // 的 transitionAssignmentAndJobWithEntries），并发两次放弃 / 放弃
+        // 与 confirmTopUp 并发由条件更新兜住，只有一方成功。分录落账后由
+        // refundDispatchRule 原路退回那笔 Variation 付款（ADR 0018），
+        // Top-up 退满后由派发标 refunded（#3781），派发失败不回滚放弃。
         const topUps =
           (await repo.getTopUpsByJobIds([job.id])).get(job.id) ?? [];
         entries.push(
