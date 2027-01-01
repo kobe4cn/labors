@@ -8,6 +8,7 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 
 import type { Route } from "./+types/root";
 import { InMemoryRepository } from "./core/fakes";
+import type { UserRole } from "./core/ports/user";
 
 const state = vi.hoisted(() => ({
   repo: undefined as InMemoryRepository | undefined,
@@ -125,9 +126,9 @@ describe("root loader：homePath 按角色指向本角色首页", () => {
 });
 
 describe("root loader：loggedIn 布尔（#1030）", () => {
-  const expectedKeys = ["homePath", "lang", "loggedIn"].sort();
+  const expectedKeys = ["homePath", "invalidRole", "lang", "loggedIn"].sort();
 
-  it("已登录：true；返回对象的键正好是 lang、homePath、loggedIn（不下发 user、姓名、手机号）", async () => {
+  it("已登录：true、invalidRole false；返回对象的键正好是 lang、homePath、loggedIn、invalidRole（不下发 user、姓名、手机号、role）", async () => {
     const { root, commitLogin } = await loadRoot();
     await state.repo!.createUser({
       id: "requester-1",
@@ -140,6 +141,7 @@ describe("root loader：loggedIn 布尔（#1030）", () => {
     const data = await root.loader(getLoaderArgs({ Cookie: cookie }));
 
     expect(data.loggedIn).toBe(true);
+    expect(data.invalidRole).toBe(false);
     expect(Object.keys(data).sort()).toEqual(expectedKeys);
     // 姓名只进 /account 自己的 loader，不进 root 的 hydration 数据。
     expect(JSON.stringify(data)).not.toContain("Aroha Smith");
@@ -152,7 +154,28 @@ describe("root loader：loggedIn 布尔（#1030）", () => {
     const data = await root.loader(getLoaderArgs());
 
     expect(data.loggedIn).toBe(false);
+    expect(data.invalidRole).toBe(false);
     expect(Object.keys(data).sort()).toEqual(expectedKeys);
+  });
+
+  it("已登录但角色是白名单外的脏值：loggedIn true、invalidRole true（#3824）", async () => {
+    const { root, commitLogin } = await loadRoot();
+    // users.role 是没有 CHECK 的 text 列，脏值只能绕过 UserRole 类型造
+    // （InMemory 仓库原样存储，不校验白名单）。
+    await state.repo!.createUser({
+      id: "dirty-role-1",
+      phone: "+64210000007",
+      role: "supervisor" as unknown as UserRole,
+    });
+    const cookie = await commitLogin(new Request("http://x/"), "dirty-role-1");
+
+    const data = await root.loader(getLoaderArgs({ Cookie: cookie }));
+
+    expect(data.loggedIn).toBe(true);
+    expect(data.invalidRole).toBe(true);
+    expect(data.homePath).toBe("/");
+    // role 原值不进 hydration 数据。
+    expect(JSON.stringify(data)).not.toContain("supervisor");
   });
 });
 

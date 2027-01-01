@@ -2,7 +2,8 @@
 // 落到角色首页，已登录访问 / 也去角色首页；未登录访问 / 还是介绍页；角色值
 // 是白名单外的脏值（users.role 是没有 CHECK 的 text 列）时 / 与 /login 都
 // 渲染异常说明与退出登录（AUTH-039，#3740），不再显示点了原地打转的
-// 「Log in」，退出后回到未登录的介绍页。
+// 「Log in」，退出后回到未登录的介绍页；顶栏语言下拉还在、没有指向
+// /account 的「Account」链接（#3824）。
 //
 // 账号在 spec 里现建：发码有 60 秒限频，一场 e2e 每个号码只能登录一次，
 // 种子的 5 个号码和 +6421000009x 里 94–99 都被别的 spec 占了，这里用
@@ -23,6 +24,11 @@ test("Worker：登录不带目标落到 /worker/jobs，再开 / 和 /login 都�
 
   await login(page, WORKER_PHONE, "/");
   await expect(page).toHaveURL("/worker/jobs");
+
+  // 正常角色的顶栏「Account」链接还在（#3824），指向 /account。
+  await expect(
+    page.getByRole("link", { name: "Account" }),
+  ).toHaveAttribute("href", "/account");
 
   // 已登录访问 /：302 到角色首页（断言的是跟随重定向后的最终地址）。
   await page.goto("/");
@@ -94,16 +100,23 @@ test("角色值是白名单外的脏值：/ 与 /login 显示异常说明与退�
     await expect(page).toHaveURL("/");
 
     // / 不再是介绍页：异常说明标题与退出登录按钮在场，没有去 /login 的
-    // 链接（之前是「Log in」点了 302 又回 /，原地打转）。
+    // 链接（之前是「Log in」点了 302 又回 /，原地打转）。顶栏语言下拉
+    // 还在，但没有指向 /account 的「Account」链接（#3824）——先断言
+    // 下拉在场，否定断言才不空过（#1101）。
     await expect(
       page.getByRole("heading", { level: 1, name: "Account issue" }),
     ).toBeVisible();
     const signOut = page.getByRole("button", { name: "Sign out" });
     await expect(signOut).toBeVisible();
     await expect(page.getByRole("link", { name: "Log in" })).toHaveCount(0);
+    await expect(
+      page.getByRole("combobox", { name: "Language" }),
+    ).toHaveCount(1);
+    await expect(page.getByRole("link", { name: "Account" })).toHaveCount(0);
 
     // /login 不再静默跳回（还是旧跳转的话这一步会 ERR_TOO_MANY_REDIRECTS）：
-    // URL 停在 /login，同样的说明与退出登录，没有手机号输入框。
+    // URL 停在 /login，同样的说明与退出登录，没有手机号输入框；顶栏同样
+    // 没有「Account」链接（#3824）。
     await page.goto("/login");
     await expect(page).toHaveURL("/login");
     await expect(
@@ -111,6 +124,10 @@ test("角色值是白名单外的脏值：/ 与 /login 显示异常说明与退�
     ).toBeVisible();
     await expect(page.getByRole("button", { name: "Sign out" })).toBeVisible();
     await expect(page.getByRole("textbox")).toHaveCount(0);
+    await expect(
+      page.getByRole("combobox", { name: "Language" }),
+    ).toHaveCount(1);
+    await expect(page.getByRole("link", { name: "Account" })).toHaveCount(0);
 
     // 验收标准 3：iPhone 15 下角色脏值账号登录后的 / 截一张图。
     await page.goto("/");
