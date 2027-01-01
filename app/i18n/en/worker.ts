@@ -464,6 +464,12 @@ export default {
   "worker.assignment.variation.rejected.title": "Variation rejected",
   "worker.assignment.variation.rejected.timeoutHint":
     "The requester didn't respond within 2 hours, so this variation is treated as rejected.",
+  // 最后一条 Variation 到期未付款（#3763）：Requester 批准后未在期限内
+  // 付款（expiredUnpaid，业务处理同拒绝，ADR 0018）；免责退出按钮由页面
+  // 按 rejectedVariation 显隐（#3762 放开 Core 后才出现）。
+  "worker.assignment.variation.expiredUnpaid.title": "Expired (unpaid)",
+  "worker.assignment.variation.expiredUnpaid.hint":
+    "The requester didn't pay in time. This extra work won't be paid — please don't continue.",
   // 最后一条 Variation 已批准（#1780）：卡片与被拒卡片同规则只在
   // checkedIn 显示，金额由 loader formatNzd 后拼接。
   "worker.assignment.variation.approved.title": "Variation approved",

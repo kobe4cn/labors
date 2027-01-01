@@ -493,6 +493,12 @@ const zhCN: Record<keyof typeof enRequester, string> = {
   "requester.jobDetail.variationRefund.refundedLabel": "已退",
   "requester.jobDetail.variationRefund.processingLabel": "退款处理中",
   "requester.jobDetail.variationRefund.notAutoRefundedLabel": "不会自动退回",
+  // 降价退款卡（#3702，REF-007/REF-051）：Grab 前降价立即退的差价，每次
+  // 降价一组两行（支付手续费不退，ADR 0033 §6）。状态行复用上面
+  // variationRefund 的三个状态文案，合计行复用 refundTotal。
+  "requester.jobDetail.priceReductionRefund.title": "降价退款",
+  "requester.jobDetail.priceReductionRefund.jobPriceLabel": "工单价格",
+  "requester.jobDetail.priceReductionRefund.serviceFeeLabel": "平台服务费",
   // Grab 后取消的金额卡（#893）：金额全部取自账本，不用「结算」
   // （GLOSSARY 把 Settlement 列为 Avoid）；分行展示，不加合计
   // （ADR 0004 第 4 条）。
