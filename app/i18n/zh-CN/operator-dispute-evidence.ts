@@ -115,7 +115,7 @@ const zhCN: Record<keyof typeof enOperatorDisputeEvidence, string> = {
   "operator.disputeEvidence.badFaith.action.revoke": "撤销",
   "operator.disputeEvidence.badFaith.empty": "暂无标记与撤销记录。",
   // 驳回记录卡片（#3670，DSP-012）：这单每次财务确认被驳回的留痕，按
-  // 发生顺序。「原因」暂不采集也不存（#3645 有后续票），表格只有五列；
+  // 发生顺序。驳回原因已存库（#3814）但表格不展示，表格只有五列；
   // 被驳回的裁决复用裁决文案（种类与拆分比例）。表头用「驳回人 /
   // 驳回时间」而不是 Bad-faith 表的「操作人 / 时间」：两表同页，e2e
   // 定位与否定断言要先限定在卡片内，不同词少踩坑。用「驳回」，与
@@ -182,6 +182,20 @@ const zhCN: Record<keyof typeof enOperatorDisputeEvidence, string> = {
     "驳回后裁决回到未裁决，由运营重新提交；驳回不动钱。",
   "operator.disputeEvidence.confirm.invalidSubmittedAt":
     "这次操作没有带上页面打开时记录的提交时刻，请刷新页面后重试。",
+  // 驳回原因（#3814）：必填，填了才能点「驳回裁决」。原因是单行文本，
+  // 换行等控制字符服务端会拒，帮助文字先写明（textarea 会引着人按回车）。
+  "operator.disputeEvidence.confirm.rejectReason": "驳回原因",
+  "operator.disputeEvidence.confirm.rejectReasonHelp":
+    "必填。只能写一行，不能换行。",
+  "operator.disputeEvidence.confirm.rejectReasonCount": "{count}/{max} 字",
+  "operator.disputeEvidence.confirm.rejectReasonTooLongHint":
+    "已超过 {max} 字，请删短后再驳回。",
+  "operator.disputeEvidence.confirm.rejectReason.error.required":
+    "请填写驳回原因。",
+  "operator.disputeEvidence.confirm.rejectReason.error.invalidCharacters":
+    "驳回原因含不允许的字符：请写成一行，不要换行、制表符或不可见字符。",
+  "operator.disputeEvidence.confirm.rejectReason.error.tooLong":
+    "驳回原因最多 {max} 字。",
   "operator.disputeEvidence.variationStatus.pending": "待批准",
   "operator.disputeEvidence.variationStatus.approved": "已批准",
   "operator.disputeEvidence.variationStatus.rejected": "已拒绝",

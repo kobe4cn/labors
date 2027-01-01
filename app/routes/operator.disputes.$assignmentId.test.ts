@@ -1816,6 +1816,10 @@ describe("/operator/disputes/:assignmentId loader：404", () => {
   });
 });
 
+/** 驳回原因的合法值（#3814）：原因必填，不关心原因内容的驳回用例都带
+ *  它；资金类 describe 与审计 describe 共用。 */
+const REJECT_REASON = "Split ratio does not match the chat evidence";
+
 /** 资金类裁决表单（#1293）：默认选拆分并带合法百分比。#1323 加「恶意
  *  发起」勾选框与理由框：badFaith 为 true 时带固定值 "on"（理由框默认
  *  空串，与浏览器空 textarea 一致）；badFaithRaw 给畸形键形状（重复键、
@@ -1830,6 +1834,8 @@ function verdictForm(
     badFaithRaw?: Array<string | File>;
     submittedAt?: string;
     submittedAtRaw?: Array<string | File>;
+    reason?: string;
+    reasonRaw?: ReadonlyArray<string | File>;
   } = {},
 ): FormData {
   const form = new FormData();
@@ -1861,6 +1867,17 @@ function verdictForm(
     form.delete("badFaith");
     for (const value of fields.badFaithRaw) {
       form.append("badFaith", value);
+    }
+  }
+  // 驳回原因（#3814）：给了就带，undefined 就不带（测缺字段得 400）。
+  // reasonRaw 给畸形键形状（重复键、File），覆盖 reason 的正常键。
+  if (fields.reason !== undefined) {
+    form.set("reason", fields.reason);
+  }
+  if (fields.reasonRaw !== undefined) {
+    form.delete("reason");
+    for (const value of fields.reasonRaw) {
+      form.append("reason", value);
     }
   }
   return form;
@@ -2613,12 +2630,17 @@ describe("/operator/disputes/:assignmentId action：提交资金类裁决（#129
   /** 驳回表单：带页面读到的提交时刻（#2407，防驳回自己没看到的重新提
    * 交）。不关心比对结果的用例（命令层 403、状态不符 409 先挡）用默认
    * 合法值；要驳回成功的用例传 `pendingSubmittedAtOf` 的真实值，忘了传
-   * 会撞上门面守卫得 409，测试直接红。 */
-  function rejectForm(submittedAtIso = "2026-01-01T00:00:00.000Z"): FormData {
+   * 会撞上门面守卫得 409，测试直接红。原因（#3814）必填，默认带合法
+   * 值；要测原因为空的用例传 ""。 */
+  function rejectForm(
+    submittedAtIso = "2026-01-01T00:00:00.000Z",
+    reason = REJECT_REASON,
+  ): FormData {
     return verdictForm({
       intent: "rejectVerdict",
       omitPercent: true,
       submittedAt: submittedAtIso,
+      reason,
     });
   }
 
@@ -3188,10 +3210,11 @@ describe("/operator/disputes/:assignmentId action：提交资金类裁决（#129
     );
     const ledgerBefore = await state.repo!.listLedgerEntries();
 
+    // 原因照用户输入带首尾空白提交（页面不预先 trim，规则只在服务端一份）。
     const response = await route.action(
       actionArgs(
         assignmentId,
-        rejectForm(pendingSubmittedAtOf(pending)),
+        rejectForm(pendingSubmittedAtOf(pending), `  ${REJECT_REASON}  `),
         { Cookie: finance },
       ),
     );
@@ -3202,6 +3225,15 @@ describe("/operator/disputes/:assignmentId action：提交资金类裁决（#129
       `/operator/disputes/${assignmentId}`,
     );
     await expectLedgerUnchanged(ledgerBefore);
+    // 驳回留痕带上原因（#3814）：存 trim 后的原文。
+    expect(state.disputeStore!.allVerdictRejections()).toEqual([
+      expect.objectContaining({
+        assignmentId,
+        verdictKind: "split",
+        rejectedBy: "operator-1",
+        reason: REJECT_REASON,
+      }),
+    ]);
     // 记录回到未裁决：裁决内容与提交留痕清掉，Assignment 仍 disputed。
     const record = await disputeRecord(assignmentId);
     expect(record?.verdictKind).toBeUndefined();
@@ -3661,6 +3693,9 @@ describe("/operator/disputes/:assignmentId action：提交资金类裁决（#129
 
   // 驳回表单的提交时刻与确认同一个隐藏字段（#2407）：缺失或不是合法
   // 时刻都在进 core 之前 400（与本文件其他坏表单一致），没有任何副作用。
+  // 这组表单都不带原因（#3814 起必填）：先报 invalidSubmittedAt 而不是
+  // 原因的错误码，锁住「提交时刻先于原因」的检查顺序（e2e 的裸表单用例
+  // 靠它）。
   it.each([
     ["缺 submittedAt", undefined],
     ["submittedAt 为空串", ""],
@@ -3761,6 +3796,141 @@ describe("/operator/disputes/:assignmentId action：提交资金类裁决（#129
     expect(record?.submittedAt).toBeDefined();
     expect(state.disputeStore!.allVerdictRejections()).toEqual([]);
   });
+
+  // —— 驳回原因必填（#3814，#3673 决定 A）：去掉首尾空白后 1～500 字的
+  // 单行文本。原因不合法时在查单、进 core 之前 400 字段错误，并回显
+  // echo.intent（页面据此把提示放到财务确认卡片上）；不写驳回记录、不
+  // 写审计，裁决仍待确认、账本不动。每类不可信输入一个 it.each
+  //（app/test/malicious-inputs.ts）；表单里装不进非字符串（FormData 会
+  // 把别的类型转成字符串），nonStrings 的对应物是缺字段、重复键与 File。
+  // verdictForm 的参数带默认值，Parameters 推出来是可选的：直接取 [0] 会
+  // 带上 undefined（keyof 成了 never），所以先 Required 再取。
+  type RejectReasonFields = Partial<
+    Pick<
+      Required<Parameters<typeof verdictForm>>[0],
+      "reason" | "reasonRaw"
+    >
+  >;
+
+  /** 用给定的原因字段驳回，断言被 400 挡下且没有任何副作用。 */
+  async function expectRejectReasonRejected(
+    route: Awaited<ReturnType<typeof loadRoute>>["route"],
+    fields: RejectReasonFields,
+    expectedError: string,
+  ): Promise<void> {
+    const { assignmentId } = await seedPendingFinance(route, "payWorker");
+    const finance = await financeCookie();
+    const ledgerBefore = await state.repo!.listLedgerEntries();
+    const recordBefore = await disputeRecord(assignmentId);
+    expect(recordBefore?.verdictKind).toBe("payWorker");
+    // 造数那一步提交裁决已写过审计：后面断言的是「条数与内容都不再变」。
+    const auditBefore = await state.audit!.list({}, { page: 1, pageSize: 100 });
+    expect(auditBefore.rows.length).toBeGreaterThan(0);
+
+    const result = await route.action(
+      actionArgs(
+        assignmentId,
+        verdictForm({
+          intent: "rejectVerdict",
+          omitPercent: true,
+          submittedAt: "2026-01-01T00:00:00.000Z",
+          ...fields,
+        }),
+        { Cookie: finance },
+      ),
+    );
+
+    expect((result as { init?: ResponseInit }).init?.status).toBe(400);
+    expect((result as { data?: unknown }).data).toEqual({
+      error: expectedError,
+      echo: { intent: "rejectVerdict", workerPercent: "", badFaithChecked: false },
+    });
+    await expectLedgerUnchanged(ledgerBefore);
+    // 裁决仍待确认：记录一字未动，页面读到的仍是待财务确认。
+    expect(await disputeRecord(assignmentId)).toEqual(recordBefore);
+    const page = await route.loader(
+      loaderArgs(assignmentId, { Cookie: finance }),
+    );
+    expect(page.ruling.status).toBe("pendingFinance");
+    expect(state.disputeStore!.allVerdictRejections()).toEqual([]);
+    expect(await state.audit!.list({}, { page: 1, pageSize: 100 })).toEqual(
+      auditBefore,
+    );
+  }
+
+  it.each(
+    controlChars.map(
+      ({ label, value }) =>
+        [label, { reason: value }, "invalidCharacters"] as const,
+    ),
+  )(
+    "驳回原因是控制字符（%s）：400 invalidCharacters，不写驳回记录、不写审计",
+    async (_label, fields, expectedError) => {
+      const { route } = await loadRoute();
+      await expectRejectReasonRejected(route, fields, expectedError);
+    },
+  );
+
+  /** 共用用例集 emptyAndLong 各条的预期错误码（按 label 取，不从输入推）。 */
+  const EMPTY_AND_LONG_ERRORS: Record<string, string> = {
+    空串: "required",
+    // 「只有空白」是 " \t "，带 TAB：控制字符先于判空（同 core）。
+    只有空白: "invalidCharacters",
+    "超长串（10k 字符）": "tooLong",
+  };
+
+  /** 按 label 取预期错误码；共用用例集改了 label 会直接抛错，不会悄悄跳过。 */
+  function emptyAndLongError(label: string): string {
+    const expected = EMPTY_AND_LONG_ERRORS[label];
+    if (expected === undefined) {
+      throw new Error(`共用用例集里没有「${label}」这一条`);
+    }
+    return expected;
+  }
+
+  it.each(
+    emptyAndLong.map(
+      ({ label, value }) =>
+        [label, { reason: value }, emptyAndLongError(label)] as const,
+    ),
+  )(
+    "驳回原因（%s）：400 字段错误，不写驳回记录、不写审计",
+    async (_label, fields, expectedError) => {
+      const { route } = await loadRoute();
+      await expectRejectReasonRejected(route, fields, expectedError);
+    },
+  );
+
+  it.each([
+    ["只有空格", { reason: "    " }],
+    ["只有不间断空格", { reason: "  " }],
+    ["只有全角空格", { reason: "　　" }],
+  ] as const)(
+    "驳回原因%s：trim 后是空串，400 required，不写驳回记录、不写审计",
+    async (_label, fields) => {
+      const { route } = await loadRoute();
+      await expectRejectReasonRejected(route, fields, "required");
+    },
+  );
+
+  // 非字符串（nonStrings）在表单层的对应物：缺字段、重复键、File 值。
+  // 缺字段必须挡：core 把不带原因当「不带原因的驳回」放行，必填只能在
+  // 路由层成立。重复键的两个值都是合法原因——回退成 form.get 只取第一
+  // 个值时会被接受并得 302，用例变红。
+  it.each([
+    ["缺 reason 字段", {}],
+    ["reason 带两个合法值", { reasonRaw: [REJECT_REASON, REJECT_REASON] }],
+    [
+      "reason 是 File",
+      { reasonRaw: [new File([REJECT_REASON], "reason.txt")] },
+    ],
+  ] as const)(
+    "驳回原因%s：400 required，不写驳回记录、不写审计",
+    async (_label, fields) => {
+      const { route } = await loadRoute();
+      await expectRejectReasonRejected(route, fields, "required");
+    },
+  );
 });
 
 describe("/operator/disputes/:assignmentId action：裁决表单的「恶意发起」勾选（#1323）", () => {
@@ -5254,7 +5424,8 @@ describe("/operator/disputes/:assignmentId action：6 个命令补写审计（#3
   });
 
   // —— 驳回待确认裁决（rejectDisputeVerdict）：finance 驳回别人的提交。
-  it("intent=rejectVerdict 成功（finance 驳回他人提交）：审计一条 dispute.rejectVerdict，主体 Worker", async () => {
+  // 审计的 reason 是财务填的驳回原因（#3814 起必填，不再写 null）。
+  it("intent=rejectVerdict 成功（finance 驳回他人提交）：审计一条 dispute.rejectVerdict，主体 Worker，reason 是驳回原因", async () => {
     const { route } = await loadRoute();
     const assignmentId = await seedDisputedAssignment();
     await financeCookie();
@@ -5272,6 +5443,7 @@ describe("/operator/disputes/:assignmentId action：6 个命令补写审计（#3
           intent: "rejectVerdict",
           omitPercent: true,
           submittedAt: submittedAt.toISOString(),
+          reason: `  ${REJECT_REASON}  `,
         }),
         { Cookie: rejecter },
       ),
@@ -5285,7 +5457,8 @@ describe("/operator/disputes/:assignmentId action：6 个命令补写审计（#3
       subject: { type: "user", id: "worker-1" },
       object: { type: "assignment", id: assignmentId },
       scopeOrganizationId: null,
-      reason: null,
+      // trim 后的原文，与驳回留痕里的原因一致。
+      reason: REJECT_REASON,
     });
   });
 
@@ -5408,6 +5581,15 @@ describe("/operator/disputes/:assignmentId action：6 个命令补写审计（#3
     ["rejectVerdict 缺 submittedAt", { intent: "rejectVerdict", omitPercent: true }],
     ["split 比例非法", { intent: "split", workerPercent: "abc" }],
     ["revokeBadFaith 理由为空", { intent: "revokeBadFaith", omitPercent: true }],
+    [
+      "rejectVerdict 原因为空",
+      {
+        intent: "rejectVerdict",
+        omitPercent: true,
+        submittedAt: "2026-01-01T00:00:00.000Z",
+        reason: "",
+      },
+    ],
   ] as const)("表单校验失败（400，%s）：不写审计", async (_label, fields) => {
     const { route } = await loadRoute();
     const assignmentId = await seedDisputedAssignment();

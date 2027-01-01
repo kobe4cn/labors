@@ -127,10 +127,10 @@ export default {
   "operator.disputeEvidence.badFaith.action.revoke": "Revoke",
   "operator.disputeEvidence.badFaith.empty": "No flag or revocation records.",
   // Verdict rejections card (#3670, DSP-012): every rejected finance
-  // confirmation on this dispute, in the order they happened. "Reason"
-  // is not collected or stored yet (#3645 shows a follow-up ticket), so
-  // the table has five columns only; the rejected ruling reuses the
-  // verdict wording (kind and, for splits, the worker share). Header
+  // confirmation on this dispute, in the order they happened. The
+  // rejection reason is stored (#3814) but not shown, so the table has
+  // five columns only; the rejected ruling reuses the verdict wording
+  // (kind and, for splits, the worker share). Header
   // wording avoids the bare "By" / "Time" of the Bad-faith table on
   // purpose: e2e locators and negative assertions must stay scoped to
   // the card.
@@ -205,6 +205,23 @@ export default {
     "Rejecting returns the dispute to unruled so the operator can submit a new ruling. It does not move money.",
   "operator.disputeEvidence.confirm.invalidSubmittedAt":
     "This request did not include the submitted time recorded when the page loaded. Reload the page and try again.",
+  // Rejection reason (#3814): required before "Reject ruling" can be
+  // submitted. The reason is single-line text — the server rejects line
+  // breaks and other control characters, so the help text says so up front
+  // (a textarea invites Enter). {count} / {max} are filled by code.
+  "operator.disputeEvidence.confirm.rejectReason": "Rejection reason",
+  "operator.disputeEvidence.confirm.rejectReasonHelp":
+    "Required. Single line only — line breaks are not allowed.",
+  "operator.disputeEvidence.confirm.rejectReasonCount":
+    "{count}/{max} characters",
+  "operator.disputeEvidence.confirm.rejectReasonTooLongHint":
+    "Over {max} characters. Shorten the reason before rejecting.",
+  "operator.disputeEvidence.confirm.rejectReason.error.required":
+    "Enter a rejection reason.",
+  "operator.disputeEvidence.confirm.rejectReason.error.invalidCharacters":
+    "The rejection reason contains characters that are not allowed. Write it on a single line, without line breaks, tabs or invisible characters.",
+  "operator.disputeEvidence.confirm.rejectReason.error.tooLong":
+    "The rejection reason must be {max} characters or fewer.",
   "operator.disputeEvidence.variationStatus.pending": "Pending approval",
   "operator.disputeEvidence.variationStatus.approved": "Approved",
   "operator.disputeEvidence.variationStatus.rejected": "Rejected",
