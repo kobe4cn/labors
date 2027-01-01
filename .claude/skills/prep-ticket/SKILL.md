@@ -57,7 +57,7 @@ Launch an `Explore` subagent with breadth "medium". Wait for its report, and don
 输出控制在 1500 字以内，用条目列出。
 ```
 
-Replace `<项目说明文件>` with the project notes' paths. Add questions specific to the ticket, e.g. the seed tables named in its acceptance criteria.
+Replace `<项目说明文件>` with the project notes' paths. Add questions specific to the ticket, e.g. the seed tables named in its acceptance criteria. If the ticket changes who owns a piece of data, its storage shape, or what a repository function returns, also ask for every reader of that data (callers of the repository / command functions, and queries that read those tables or fields directly, including e2e cases) — see the "改数据归属或读法" section of `ticket-sizing.md`; each reader goes into the same ticket or the guide says why it is unaffected.
 
 ## 4. Draw the slices
 
