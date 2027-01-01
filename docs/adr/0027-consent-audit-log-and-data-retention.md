@@ -151,7 +151,7 @@ D4 只定 Audit Log。业务事件仓库留给 M12。现有的业务事件表（
 **首发范围**：
 
 1. 一张总表 `audit_log`，触发器禁止 UPDATE / DELETE（写法照 `worker_ban_events`）。字段：操作人（user id 或「系统」）、动作、数据主体、对象、范围（平台或某 Organization）、理由（可空）、时间。只存 ID 和动作，不复制数据内容。
-2. 写操作审计：Operator 的全部写命令（动作码 40 个，按身份、Ban / Dispute / Warranty、资金、配置分 4 节，以 `app/core/audit-log.ts` 的 `AUDIT_ACTIONS` 为准），加上组织侧 10 个动作码：Organization 成员管理 4 个（`organizationMember.add`、`organizationMember.remove`、`organizationMember.setLimit`、`organizationMember.revokeLimit`），以及 Member 以组织身份（onBehalfOf）对 Worker 做的 6 种操作（`assignment.reject`、`worker.rate`、`noShow.reopen`、`dispute.escalate`、`warrantyClaim.raise`、`warrantyDispute.raise`，理由留空）；个人单不记。
+2. 写操作审计：Operator 的全部写命令（动作码 40 个，按身份、Ban / Dispute / Warranty、资金、配置分 4 节，以 `app/core/audit-log.ts` 的 `AUDIT_ACTIONS` 为准），加上组织侧 12 个动作码：Organization 成员管理 4 个（`organizationMember.add`、`organizationMember.remove`、`organizationMember.setLimit`、`organizationMember.revokeLimit`），以及 Member 以组织身份（onBehalfOf）对 Worker 做的 8 种操作（`assignment.reject`、`worker.rate`、`noShow.reopen`、`dispute.escalate`、`warrantyClaim.raise`、`warrantyDispute.raise`、`requesterMark.set`、`requesterMark.remove`，理由留空）；个人单不记。
 3. 敏感读审计：Operator 经 `/photos/:ref` 查看证件照、自拍、工作权利证明、Credential 证件照，以及 Payout 批次明细页和付款文件 CSV 里的明文银行账户。
 4. 运营后台「审计记录」页：可按操作人、数据主体、动作、时间筛选，带分页。
 5. 保存 7 年（见下）。
