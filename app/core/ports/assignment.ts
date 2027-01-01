@@ -103,6 +103,13 @@ export interface Rejection {
    * undefined。
    */
   evidenceSubmittedAt?: Date;
+  /**
+   * 打回的操作成员（#3796，ACC-021）的 userId：企业单是动手的那位
+   * Member，个人单是发单方本人。Job 归 Organization 所有，Assignment
+   * 的 requesterId 存的是 orgId（ADR 0007），成员要另外记在这里。旧
+   * 数据没有这个键，读回不带，显示时回落企业名（#3797）。
+   */
+  rejectedBy?: string;
 }
 
 /**
@@ -168,6 +175,12 @@ export interface Assignment {
    * 记录按 72h 窗口推断显示。
    */
   acceptanceMethod?: "manual" | "auto";
+  /**
+   * 验收的操作成员（#3796，ACC-021）的 userId，口径同 Rejection.rejectedBy。
+   * 只有发单方手动验收才写；72h 自动验收没有操作成员，不写。旧数据
+   * 没有这个键，读回不带，显示时回落企业名（#3797）。
+   */
+  acceptedBy?: string;
   /**
    * 重新放出时刻（#3318）：No-show 后这条 Assignment 被重新放出
    *（reopenAfterNoShow）的时刻，一条 Assignment 至多被放出一次。

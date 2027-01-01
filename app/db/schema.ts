@@ -593,6 +593,12 @@ export const assignments = pgTable(
      */
     acceptanceMethod: text("acceptance_method").$type<"manual" | "auto">(),
     /**
+     * 验收的操作成员的 userId（#3796，ACC-021）：只有发单方手动验收才
+     * 写，72h 自动验收和旧数据为 NULL，事件记录回落显示企业名。
+     * 无默认值、不回填。
+     */
+    acceptedBy: text("accepted_by"),
+    /**
      * 重新放出时刻（#3318）：No-show 后该 Assignment 被重新放出
      *（reopenAfterNoShow）的时刻，一条 Assignment 至多被放出一次。
      * 旧行为 NULL，事件记录只显示 job.reopenedAt 那一条。

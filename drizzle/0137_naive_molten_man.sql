@@ -1,0 +1,1 @@
+ALTER TABLE "assignments" ADD COLUMN "accepted_by" text;
