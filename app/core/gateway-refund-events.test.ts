@@ -10,6 +10,7 @@ import {
 } from "./gateway-refund-events";
 import type { Job, NewJob } from "./ports";
 
+const T0 = new Date("2026-12-10T07:00:00.000Z");
 const T1 = new Date("2026-12-10T08:00:00.000Z");
 const T2 = new Date("2026-12-10T09:00:00.000Z");
 const T3 = new Date("2026-12-10T10:00:00.000Z");
@@ -689,5 +690,491 @@ describe("recordGatewayRefundEvent：pending 退款确认成功后补发 jobRefu
     const [event] = await repo.listGatewayRefundEvents();
     expect(event.status).toBe("succeeded");
     expect(errorSpy).not.toHaveBeenCalled();
+  });
+});
+
+// 退款事件把退满的补付标 refunded（#3782，VAR-015 webhook 路径）：Stripe
+// 后台手工退的款没有分录、派发路径（#3781）碰不到，由 webhook 收到的
+// succeeded 退款事件来标；派发发出时网关回 pending、没标的也在这里补上。
+// 用 price_change 补付造数（代码路径不按 kind 分支，#3685 的决定）。
+describe("recordGatewayRefundEvent：退款事件把退满的补付标 refunded（#3782）", () => {
+  /** 补付的 PaymentIntent。 */
+  const TOP_UP_INTENT = "pi_topup_3782";
+  /** 补付生效时间：标 refunded 之后也不变（#3779）。 */
+  const APPLIED_AT = new Date("2026-12-09T08:00:00.000Z");
+  // 补付实收 2_130：差额 2_000 + Service Fee 100 + 支付手续费 30
+  const TOP_UP = { amount: 2_000, fee: 100, paymentFee: 30 } as const;
+  const TOP_UP_TOTAL = TOP_UP.amount + TOP_UP.fee + TOP_UP.paymentFee;
+
+  /**
+   * 一张 open 的 Job（price 10_000）加一笔补付（实收 TOP_UP_TOTAL，PI 是
+   * TOP_UP_INTENT）。status 是补付停在哪：applied（到账生效）、pending
+   * （待付款）、void（生效前作废）。applied 断言补付确实转到了该状态。
+   */
+  async function seedTopUp(status: "applied" | "pending" | "void"): Promise<{
+    repo: InMemoryRepository;
+    jobId: string;
+    topUpId: string;
+  }> {
+    const repo = new InMemoryRepository();
+    const jobId = (await repo.saveJob(newJob("r1"))).id;
+    const topUp = await repo.savePendingTopUp({
+      jobId,
+      kind: "price_change",
+      newPrice: 12_000,
+      ...TOP_UP,
+    });
+    await repo.setTopUpPaymentIntent(topUp.id, TOP_UP_INTENT);
+    if (status === "applied") {
+      expect(
+        await repo.applyTopUpPriceChange(
+          topUp.id,
+          { status: "open", price: 10_000 },
+          [],
+          APPLIED_AT,
+        ),
+      ).toBeDefined();
+    } else if (status === "void") {
+      expect(await repo.voidTopUp(topUp.id)).toBe(true);
+    }
+    expect((await repo.getTopUp(topUp.id))?.status).toBe(status);
+    return { repo, jobId, topUpId: topUp.id };
+  }
+
+  /** 这个 PI 上的退款事件；默认是退满实收的 succeeded。 */
+  function refundNotice(overrides: Partial<GatewayRefundEventNotice> = {}) {
+    return notice({
+      refundId: "re_3782",
+      paymentIntentId: TOP_UP_INTENT,
+      amount: TOP_UP_TOTAL,
+      at: T1,
+      ...overrides,
+    });
+  }
+
+  /** 补付断言关心的三项：status、退款凭据、生效时间。读不到直接抛。 */
+  async function topUpStateOf(repo: InMemoryRepository) {
+    const topUp = await repo.getTopUpByPaymentIntent(TOP_UP_INTENT);
+    if (topUp === undefined) {
+      throw new Error(`top-up for payment intent ${TOP_UP_INTENT} not found`);
+    }
+    return {
+      status: topUp.status,
+      refundReference: topUp.refundReference,
+      appliedAt: topUp.appliedAt,
+    };
+  }
+
+  const appliedState = {
+    status: "applied",
+    refundReference: undefined,
+    appliedAt: APPLIED_AT,
+  };
+
+  it("不传 topUps：退满的事件照常落库、补付仍是 applied（派发等现有调用方行为不变）", async () => {
+    const { repo } = await seedTopUp("applied");
+    const mark = vi.spyOn(repo, "markTopUpRefunded");
+
+    await recordGatewayRefundEvent({ repo }, refundNotice());
+
+    expect((await repo.listGatewayRefundEvents()).map((event) => event.status)).toEqual(["succeeded"]);
+    expect(mark).not.toHaveBeenCalled();
+    expect(await topUpStateOf(repo)).toEqual(appliedState);
+    expect(errorSpy).not.toHaveBeenCalled();
+  });
+
+  it("全额退款（refund.created，succeeded）：补付标成 refunded、refundReference 等于 Stripe 退款号、appliedAt 不变；标之前与之后这笔资金来源的实收与生效时间一致，不打日志", async () => {
+    const { repo, jobId, topUpId } = await seedTopUp("applied");
+    const sourceShape = async () =>
+      (await repo.getJobFundingSources([jobId])).get(jobId)!.map((source) => [
+        source.kind,
+        source.amount,
+        source.refunded,
+        source.effectiveAt,
+      ] as const);
+    expect(await sourceShape()).toEqual([["top_up", TOP_UP_TOTAL, 0, APPLIED_AT]]);
+    // 标记那一刻抓一份来源快照：事件已落库、补付还没标
+    const markOriginal = repo.markTopUpRefunded.bind(repo);
+    let sourcesAtMark: Awaited<ReturnType<typeof sourceShape>> | undefined;
+    const mark = vi
+      .spyOn(repo, "markTopUpRefunded")
+      .mockImplementation(async (id, reference) => {
+        sourcesAtMark = await sourceShape();
+        return markOriginal(id, reference);
+      });
+
+    await recordGatewayRefundEvent(
+      { repo, topUps: repo },
+      refundNotice({ refundId: "re_full_3782" }),
+    );
+
+    expect(mark.mock.calls).toEqual([[topUpId, "re_full_3782"]]);
+    expect(await topUpStateOf(repo)).toEqual({
+      status: "refunded",
+      refundReference: "re_full_3782",
+      appliedAt: APPLIED_AT,
+    });
+    // 标之前（标记那一刻）、之后一致：退满的补付仍是已生效的资金来源，
+    // 实收与生效时间不变（已退从 0 变成实收是退款本身，#3779）
+    const refundedSource = [["top_up", TOP_UP_TOTAL, TOP_UP_TOTAL, APPLIED_AT]] as const;
+    expect(sourcesAtMark).toEqual(refundedSource);
+    expect(await sourceShape()).toEqual(refundedSource);
+    expect(errorSpy).not.toHaveBeenCalled();
+  });
+
+  it("分两笔退满：第一笔到账后补付仍是 applied、没有退款凭据；第二笔把实收退满后标成 refunded、refundReference 是第二笔的退款号", async () => {
+    const { repo, topUpId } = await seedTopUp("applied");
+    const mark = vi.spyOn(repo, "markTopUpRefunded");
+
+    await recordGatewayRefundEvent(
+      { repo, topUps: repo },
+      refundNotice({ refundId: "re_first_3782", amount: 2_000, at: T1 }),
+    );
+    expect(await topUpStateOf(repo)).toEqual(appliedState);
+    expect(mark).not.toHaveBeenCalled();
+
+    await recordGatewayRefundEvent(
+      { repo, topUps: repo },
+      refundNotice({ refundId: "re_second_3782", amount: 130, at: T2 }),
+    );
+    expect(mark.mock.calls).toEqual([[topUpId, "re_second_3782"]]);
+    expect(await topUpStateOf(repo)).toEqual({
+      status: "refunded",
+      refundReference: "re_second_3782",
+      appliedAt: APPLIED_AT,
+    });
+    expect(errorSpy).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    { refunded: 2_000, why: "只退了差额那一部分" },
+    { refunded: 2_100, why: "退到差额加 Service Fee，还差支付手续费那 30" },
+  ])("只退一部分（$why，$refunded < 实收 2_130）：补付保持 applied、没有退款凭据", async ({ refunded }) => {
+    const { repo } = await seedTopUp("applied");
+    const mark = vi.spyOn(repo, "markTopUpRefunded");
+
+    await recordGatewayRefundEvent(
+      { repo, topUps: repo },
+      refundNotice({ amount: refunded }),
+    );
+
+    expect(mark).not.toHaveBeenCalled();
+    expect(await topUpStateOf(repo)).toEqual(appliedState);
+  });
+
+  it.each(["pending", "requires_action", "failed", "canceled"] as const)(
+    "事件状态是 %s：补付保持 applied、没有退款凭据",
+    async (status) => {
+      const { repo } = await seedTopUp("applied");
+      const mark = vi.spyOn(repo, "markTopUpRefunded");
+
+      await recordGatewayRefundEvent({ repo, topUps: repo }, refundNotice({ status }));
+
+      expect((await repo.listGatewayRefundEvents()).map((event) => event.status)).toEqual([status]);
+      expect(mark).not.toHaveBeenCalled();
+      expect(await topUpStateOf(repo)).toEqual(appliedState);
+    },
+  );
+
+  it("PaymentIntent 不属于任何补付（首次付款那笔 PI 退满）：不标、不报错", async () => {
+    const { repo } = await seedTopUp("applied");
+    const mark = vi.spyOn(repo, "markTopUpRefunded");
+
+    await recordGatewayRefundEvent(
+      { repo, topUps: repo },
+      refundNotice({ paymentIntentId: "pi_initial_3782" }),
+    );
+
+    expect(mark).not.toHaveBeenCalled();
+    expect(await topUpStateOf(repo)).toEqual(appliedState);
+    expect(errorSpy).not.toHaveBeenCalled();
+  });
+
+  it.each(["pending", "void"] as const)(
+    "补付是 %s（没生效过）：这个 PI 上退满了也不标",
+    async (status) => {
+      const { repo } = await seedTopUp(status);
+
+      await recordGatewayRefundEvent({ repo, topUps: repo }, refundNotice());
+
+      expect(await topUpStateOf(repo)).toEqual({
+        status,
+        refundReference: undefined,
+        appliedAt: undefined,
+      });
+      expect(errorSpy).not.toHaveBeenCalled();
+    },
+  );
+
+  it("补付读出来是 applied 却没有生效时间（不该出现的形状）：不标", async () => {
+    const { repo } = await seedTopUp("applied");
+    const stored = await repo.getTopUpByPaymentIntent(TOP_UP_INTENT);
+    if (stored === undefined) {
+      throw new Error(`top-up for payment intent ${TOP_UP_INTENT} not found`);
+    }
+    vi.spyOn(repo, "getTopUpByPaymentIntent").mockResolvedValue({
+      ...stored,
+      appliedAt: undefined,
+    });
+    const mark = vi.spyOn(repo, "markTopUpRefunded");
+
+    await recordGatewayRefundEvent({ repo, topUps: repo }, refundNotice());
+
+    expect(mark).not.toHaveBeenCalled();
+  });
+
+  it("同一张 Job 有两笔已生效的补付：退满的是较早那一笔时只标它，较新的那笔保持 applied、没有退款凭据", async () => {
+    const { repo, jobId, topUpId: olderId } = await seedTopUp("applied");
+    const newerAt = new Date(APPLIED_AT.getTime() + 60_000);
+    const newer = await repo.savePendingTopUp({
+      jobId,
+      kind: "price_change",
+      newPrice: 14_000,
+      ...TOP_UP,
+    });
+    await repo.setTopUpPaymentIntent(newer.id, "pi_topup_3782_newer");
+    expect(
+      await repo.applyTopUpPriceChange(
+        newer.id,
+        { status: "open", price: 12_000 },
+        [],
+        newerAt,
+      ),
+    ).toBeDefined();
+    // 来源顺序是新→旧：较新的那笔排在前面，不能「取第一条来源」
+    expect(
+      (await repo.getJobFundingSources([jobId])).get(jobId)!.map((source) => source.topUpId),
+    ).toEqual([newer.id, olderId]);
+    const mark = vi.spyOn(repo, "markTopUpRefunded");
+
+    await recordGatewayRefundEvent({ repo, topUps: repo }, refundNotice());
+
+    expect(mark.mock.calls).toEqual([[olderId, "re_3782"]]);
+    expect(await topUpStateOf(repo)).toEqual({
+      status: "refunded",
+      refundReference: "re_3782",
+      appliedAt: APPLIED_AT,
+    });
+    const newerTopUp = await repo.getTopUp(newer.id);
+    expect(newerTopUp?.status).toBe("applied");
+    expect(newerTopUp?.appliedAt).toEqual(newerAt);
+    expect(newerTopUp).not.toHaveProperty("refundReference");
+  });
+
+  it("乱序的旧事件：先 failed@T2、再来 succeeded@T1（被状态守卫挡住，存储里仍是 failed）：按存储里的状态判断，不标", async () => {
+    const { repo } = await seedTopUp("applied");
+    const mark = vi.spyOn(repo, "markTopUpRefunded");
+    await recordGatewayRefundEvent(
+      { repo, topUps: repo },
+      refundNotice({ status: "failed", at: T2 }),
+    );
+
+    await recordGatewayRefundEvent(
+      { repo, topUps: repo },
+      refundNotice({ status: "succeeded", at: T1 }),
+    );
+
+    expect((await repo.listGatewayRefundEvents()).map((event) => event.status)).toEqual(["failed"]);
+    expect(mark).not.toHaveBeenCalled();
+    expect(await topUpStateOf(repo)).toEqual(appliedState);
+  });
+
+  it("这条 PI 之前已经退满但补付没标（存量），这条退款先 failed@T2、迟到的 succeeded@T1 被守卫挡住：按存储里的 failed 判断，不标、不把失败的退款号写进退款凭据", async () => {
+    const { repo } = await seedTopUp("applied");
+    // 存量的形状：退满的那笔事件早于本功能落库（当时没有人标）
+    await recordGatewayRefundEvent(
+      { repo },
+      refundNotice({ refundId: "re_backlog_3782", at: T0 }),
+    );
+    expect(await topUpStateOf(repo)).toEqual(appliedState);
+    const mark = vi.spyOn(repo, "markTopUpRefunded");
+    await recordGatewayRefundEvent(
+      { repo, topUps: repo },
+      refundNotice({ refundId: "re_failed_3782", amount: 1, status: "failed", at: T2 }),
+    );
+
+    await recordGatewayRefundEvent(
+      { repo, topUps: repo },
+      refundNotice({ refundId: "re_failed_3782", amount: 1, status: "succeeded", at: T1 }),
+    );
+
+    expect(
+      (await repo.listGatewayRefundEvents()).map((event) => [event.refundId, event.status]),
+    ).toEqual([
+      ["re_backlog_3782", "succeeded"],
+      ["re_failed_3782", "failed"],
+    ]);
+    expect(mark).not.toHaveBeenCalled();
+    expect(await topUpStateOf(repo)).toEqual(appliedState);
+  });
+
+  it("同一事件重复到达：只标一次，退款号不被改写，不报错", async () => {
+    const { repo, topUpId } = await seedTopUp("applied");
+    const mark = vi.spyOn(repo, "markTopUpRefunded");
+
+    await recordGatewayRefundEvent({ repo, topUps: repo }, refundNotice());
+    await recordGatewayRefundEvent({ repo, topUps: repo }, refundNotice());
+
+    expect(mark.mock.calls).toEqual([[topUpId, "re_3782"]]);
+    expect(await topUpStateOf(repo)).toEqual({
+      status: "refunded",
+      refundReference: "re_3782",
+      appliedAt: APPLIED_AT,
+    });
+    expect(errorSpy).not.toHaveBeenCalled();
+  });
+
+  it("已被派发路径标过（#3781，读到时已是 refunded）：不再调 markTopUpRefunded，退款号不被改写", async () => {
+    const { repo, topUpId } = await seedTopUp("applied");
+    // 派发那一轮已经标过（#3781）：退款号是网关上那笔退款的
+    expect(await repo.markTopUpRefunded(topUpId, "re_dispatch_3781")).toBe(true);
+    const mark = vi.spyOn(repo, "markTopUpRefunded");
+
+    await recordGatewayRefundEvent({ repo, topUps: repo }, refundNotice());
+
+    expect(mark).not.toHaveBeenCalled();
+    expect(await topUpStateOf(repo)).toEqual({
+      status: "refunded",
+      refundReference: "re_dispatch_3781",
+      appliedAt: APPLIED_AT,
+    });
+    expect(errorSpy).not.toHaveBeenCalled();
+  });
+
+  it("读到补付是 applied、标的时候已被动过（markTopUpRefunded 返回 false）：不报错、不打日志", async () => {
+    const { repo } = await seedTopUp("applied");
+    const mark = vi.spyOn(repo, "markTopUpRefunded").mockResolvedValue(false);
+
+    await expect(
+      recordGatewayRefundEvent({ repo, topUps: repo }, refundNotice()),
+    ).resolves.toBeUndefined();
+
+    expect(mark.mock.calls).toEqual([[expect.any(String), "re_3782"]]);
+    expect(errorSpy).not.toHaveBeenCalled();
+  });
+
+  it("平台退款派发时网关回 pending（派发不标）→ webhook pending → succeeded：补发一条 jobRefunded，同时把退满的补付标 refunded、退款号就是这笔", async () => {
+    const { repo, jobId } = await seedTopUp("applied");
+    const notifier = new FakeNotifier();
+    // 派发发出的形状：落库记录已在账上，webhook 事件按退款号对得上
+    await repo.recordGatewayRefund({
+      ledgerEntryId: "le-1",
+      jobId,
+      paymentIntentId: TOP_UP_INTENT,
+      amount: TOP_UP_TOTAL,
+      reference: "re_platform_3782",
+    });
+    const deps = { repo, notify: { notifier, repo }, topUps: repo };
+    const pending = refundNotice({
+      refundId: "re_platform_3782",
+      ledgerEntryId: "le-1",
+      status: "pending",
+      at: T1,
+    });
+    await recordGatewayRefundEvent(deps, pending);
+    expect(notified({ repo, notifier, jobId })).toEqual([]);
+    expect(await topUpStateOf(repo)).toEqual(appliedState);
+
+    await recordGatewayRefundEvent(
+      deps,
+      refundNotice({
+        refundId: "re_platform_3782",
+        ledgerEntryId: "le-1",
+        status: "succeeded",
+        at: T2,
+      }),
+    );
+    expect(notified({ repo, notifier, jobId })).toEqual([
+      { userId: "r1", event: { kind: "jobRefunded", jobId } },
+    ]);
+    expect(await topUpStateOf(repo)).toEqual({
+      status: "refunded",
+      refundReference: "re_platform_3782",
+      appliedAt: APPLIED_AT,
+    });
+  });
+
+  it("通知先于标记：标记抛错时 jobRefunded 已经发出；Stripe 重投同一事件后补标成功、不重发通知", async () => {
+    const { repo, jobId } = await seedTopUp("applied");
+    const notifier = new FakeNotifier();
+    await repo.recordGatewayRefund({
+      ledgerEntryId: "le-1",
+      jobId,
+      paymentIntentId: TOP_UP_INTENT,
+      amount: TOP_UP_TOTAL,
+      reference: "re_platform_3782",
+    });
+    const deps = { repo, notify: { notifier, repo }, topUps: repo };
+    await recordGatewayRefundEvent(
+      deps,
+      refundNotice({
+        refundId: "re_platform_3782",
+        ledgerEntryId: "le-1",
+        status: "pending",
+        at: T1,
+      }),
+    );
+    const succeeded = refundNotice({
+      refundId: "re_platform_3782",
+      ledgerEntryId: "le-1",
+      status: "succeeded",
+      at: T2,
+    });
+    const markOriginal = repo.markTopUpRefunded.bind(repo);
+    const mark = vi
+      .spyOn(repo, "markTopUpRefunded")
+      .mockRejectedValue(new Error("db down"));
+
+    // 这次 webhook 回 500，但确认成功的通知已经发出（它补不回来：
+    // 重投时事件已是 succeeded，不再算迁移）
+    await expect(recordGatewayRefundEvent(deps, succeeded)).rejects.toThrow(
+      "db down",
+    );
+    expect(notified({ repo, notifier, jobId })).toEqual([
+      { userId: "r1", event: { kind: "jobRefunded", jobId } },
+    ]);
+    expect(await topUpStateOf(repo)).toEqual(appliedState);
+
+    // 重投：补标成功，退款号是这笔退款的，不重发通知
+    mark.mockImplementation(markOriginal);
+    await recordGatewayRefundEvent(deps, succeeded);
+    expect(await topUpStateOf(repo)).toEqual({
+      status: "refunded",
+      refundReference: "re_platform_3782",
+      appliedAt: APPLIED_AT,
+    });
+    expect(notified({ repo, notifier, jobId })).toHaveLength(1);
+    expect(errorSpy).not.toHaveBeenCalled();
+  });
+
+  it("markTopUpRefunded 抛错：原样往上抛（路由回 500、Stripe 重投）；事件已落库", async () => {
+    const { repo } = await seedTopUp("applied");
+    vi.spyOn(repo, "markTopUpRefunded").mockRejectedValue(new Error("db down"));
+
+    await expect(
+      recordGatewayRefundEvent({ repo, topUps: repo }, refundNotice()),
+    ).rejects.toThrow("db down");
+
+    expect((await repo.listGatewayRefundEvents()).map((event) => event.status)).toEqual(["succeeded"]);
+    expect(await topUpStateOf(repo)).toEqual(appliedState);
+  });
+
+  it("读补付、读资金来源抛错：都原样往上抛，不标", async () => {
+    const { repo } = await seedTopUp("applied");
+    const mark = vi.spyOn(repo, "markTopUpRefunded");
+    vi.spyOn(repo, "getTopUpByPaymentIntent").mockRejectedValue(new Error("db down"));
+    await expect(
+      recordGatewayRefundEvent({ repo, topUps: repo }, refundNotice({ refundId: "re_a_3782" })),
+    ).rejects.toThrow("db down");
+
+    vi.restoreAllMocks();
+    vi.spyOn(console, "error").mockImplementation(() => {});
+    vi.spyOn(repo, "getJobFundingSources").mockRejectedValue(new Error("db down"));
+    await expect(
+      recordGatewayRefundEvent({ repo, topUps: repo }, refundNotice({ refundId: "re_b_3782" })),
+    ).rejects.toThrow("db down");
+
+    expect(mark).not.toHaveBeenCalled();
+    expect(await topUpStateOf(repo)).toEqual(appliedState);
   });
 });
