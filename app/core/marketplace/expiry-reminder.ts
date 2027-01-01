@@ -1,5 +1,6 @@
 // 过期前 24 小时的加价提醒（#392）：Time Window 开始前仍无人 Grab 的
-// open Job 给 Requester 发一条短信，提醒快过期、可以加价。内置规则，
+// open Job 给 Requester 发一条短信，提醒快过期、可以加价；站内通知
+// jobExpiringSoon（#3757）补上站内渠道，只在首轮发一次。内置规则，
 // advanceToNow 在剩 12 小时验收提醒之后、注入的 dueRules 之前执行——
 // 同一轮里即使注册了 #391 的 jobExpiryRule（Time Window 开始的自动
 // 过期），也是先提醒再过期。规则在 exclusive("advance") 锁里跑，
@@ -7,12 +8,13 @@
 
 import type { Lang } from "../../i18n";
 import { formatDateTime } from "../../i18n/datetime";
+import type { Job } from "../ports";
 import type { MarketplaceContext } from "./context";
 import {
   EXPIRY_REMINDER_MAX_ATTEMPTS,
   expiryReminderRetryDue,
 } from "./expiry-reminder-backoff";
-import { sendSmsToRequesterSide } from "./shared";
+import { recipientsFor, sendSmsToRequesterSide } from "./shared";
 
 // 上限常量挪进了 expiry-reminder-backoff.ts（退避判定要用，放那边避免
 // 循环引用）；这里重新导出保持既有 import 路径不变。
@@ -34,6 +36,47 @@ const EXPIRY_REMINDER_SMS: Record<Lang, (at: string) => string> = {
 
 /** 提前量：距 Time Window 开始不足这个毫秒数时提醒（#11 agent 代拍板）。 */
 export const EXPIRY_REMINDER_LEAD_MS = 24 * 3600_000;
+
+function errorNameOf(error: unknown): string {
+  return error instanceof Error ? error.name : typeof error;
+}
+
+/**
+ * 加价提醒的站内通知（#3757，JOB-050）：收件人照 recipientsFor（与
+ * 短信同一口径；Organization 的 Job 发发布 Member 或全部管理员），
+ * payload 只带 jobId（#27 红线，价格、地址在 Job 详情页看）。查收件人
+ * 或 publish 抛错只记日志（只带 kind、jobId 和错误名，不带 message——
+ * 可能含隐私），每个收件人单独兜错，不往外抛——否则会落进
+ * remindExpiryDue 的单 Job 兜底，把已完成的条件写当成失败。规则跑在
+ * advanceToNow 的 exclusive("advance") 锁里，这里只做读与 publish，
+ * 不调 repo.exclusive。
+ */
+async function notifyExpiringSoon(
+  ctx: MarketplaceContext,
+  job: Job,
+): Promise<void> {
+  let recipients: string[];
+  try {
+    recipients = await recipientsFor(ctx, job.requesterId, job.id);
+  } catch (error) {
+    console.error(
+      `notification jobExpiringSoon ${job.id}: ${errorNameOf(error)}`,
+    );
+    return;
+  }
+  for (const userId of recipients) {
+    try {
+      await ctx.notifier.publish(userId, {
+        kind: "jobExpiringSoon",
+        jobId: job.id,
+      });
+    } catch (error) {
+      console.error(
+        `notification jobExpiringSoon ${job.id}: ${errorNameOf(error)}`,
+      );
+    }
+  }
+}
 
 /**
  * 与 remindDue（acceptance.ts）同一套骨架：先发短信，至少一条送达才记
@@ -89,6 +132,8 @@ export async function remindExpiryDue(
   );
   for (const job of due) {
     try {
+      // 站内通知只在首轮发一次（#3757）：短信重试（attempts > 0）不再发
+      const firstAttempt = (job.expiryReminderAttempts ?? 0) === 0;
       // 隐私红线（#16）：正文是按收件人语言的固定文案，开始时间是
       // 奥克兰本地时间；不带 Job id、标题、地址、手机号等个人数据
       const sentAny = await sendSmsToRequesterSide(
@@ -126,19 +171,29 @@ export async function remindExpiryDue(
             `expiry reminder given up for job ${job.id} after ${EXPIRY_REMINDER_MAX_ATTEMPTS} attempts`,
           );
         }
+        // 条件写成功才发站内通知（#3757）：被抢先的单不发；写库抛错时
+        // attempts 仍是 0、下一轮才算首轮。短信成功或失败都发，但只在
+        // 首轮——重试 tick 不重复发
+        if (updated !== undefined && firstAttempt) {
+          await notifyExpiringSoon(ctx, job);
+        }
         continue;
       }
       // 条件更新而不是 updateJob：后者整行无条件覆盖，会冲掉并发的
       // Grab 或取消。entries 为空，不动账本。
-      await repo.transitionOpenJobWithEntries(
+      const updated = await repo.transitionOpenJobWithEntries(
         { ...job, expiryReminderSentAt: now },
         { status: "open", price: job.price },
         [],
       );
+      // 被抢先（返回 undefined）不发站内通知（#3757）；重试成功（首轮
+      // 已发过）也不重发
+      if (updated !== undefined && firstAttempt) {
+        await notifyExpiringSoon(ctx, job);
+      }
     } catch (error) {
       // 只写 job id 与错误类型：message 可能含隐私
-      const errorName = error instanceof Error ? error.name : typeof error;
-      console.error(`expiry reminder failed for job ${job.id}: ${errorName}`);
+      console.error(`expiry reminder failed for job ${job.id}: ${errorNameOf(error)}`);
     }
   }
 }

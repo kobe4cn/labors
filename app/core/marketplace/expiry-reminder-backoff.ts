@@ -5,8 +5,8 @@
 // 那边要重新导出它，互相引用会成循环。
 
 /**
- * 提醒尝试上限：一条都没送达这么多次就放弃，之后的推进不再发送、
- * 不做站内通知（#1533）。间隔见 EXPIRY_REMINDER_RETRY_DELAYS_MS。
+ * 提醒尝试上限：一条都没送达这么多次就放弃。放弃后不再发短信；站内
+ * 通知只在首轮发一次（#3757）。间隔见 EXPIRY_REMINDER_RETRY_DELAYS_MS。
  */
 export const EXPIRY_REMINDER_MAX_ATTEMPTS = 3;
 

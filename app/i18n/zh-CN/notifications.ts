@@ -51,6 +51,11 @@ const zhCN: Record<keyof typeof enNotifications, string> = {
   // common.term.serviceFee 写「平台服务费」。
   "notifications.event.jobExpiredUnclaimed":
     "工单「{title}」到开始时间仍无人抢单，已自动过期，款项（含平台服务费）已发起原路退回。点开可按这张单重新发单。",
+  // 过期前 24 小时的加价提醒（#3757，JOB-050）：发给发单方，与短信同一
+  // 场景的站内渠道；只插工单标题，金额不进文案（#27 红线）。Job 照
+  // 译名表写「工单」。
+  "notifications.event.jobExpiringSoon":
+    "工单「{title}」将在 24 小时内过期，还没有人抢单，可以加价吸引工人。",
   // Guarantee 线下转账已退款（#3195，#3056 拆 2/6 之二）：发给发单方，
   // 不带金额与银行流水号，金额与状态在工单详情页看（#27 红线）。Job
   // 照译名表写「工单」，Guarantee 保留英文。发出事件的登记命令由

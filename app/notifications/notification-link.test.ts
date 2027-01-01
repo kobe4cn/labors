@@ -56,6 +56,14 @@ describe("notificationHref：Requester 的跳转表", () => {
     );
   });
 
+  it("jobExpiringSoon → /requester/jobs/:jobId（#3757，单还没过期，跳详情页加价，不照抄发布页地址）", () => {
+    const event: NotificationEvent = {
+      kind: "jobExpiringSoon",
+      jobId: "j-68",
+    };
+    expect(notificationHref("requester", event)).toBe("/requester/jobs/j-68");
+  });
+
   it("jobRefundedOffline → /requester/jobs/:jobId（#3195）", () => {
     const event: NotificationEvent = {
       kind: "jobRefundedOffline",
@@ -480,6 +488,14 @@ describe("notificationHref：Worker 的跳转表", () => {
     expect(notificationHref("worker", event)).toBeNull();
   });
 
+  it("jobExpiringSoon：Worker → null（加价提醒只发给 Requester，#3757）", () => {
+    const event: NotificationEvent = {
+      kind: "jobExpiringSoon",
+      jobId: "j-69",
+    };
+    expect(notificationHref("worker", event)).toBeNull();
+  });
+
   it("jobRefundedOffline：Worker → null（Guarantee 线下转账退款只发给 Requester，#3195）", () => {
     const event: NotificationEvent = {
       kind: "jobRefundedOffline",
@@ -858,6 +874,12 @@ describe("notificationTextKey：每种 kind 一个文案键", () => {
     expect(
       notificationTextKey({ kind: "jobExpiredUnclaimed", jobId: "j" }),
     ).toBe("notifications.event.jobExpiredUnclaimed");
+  });
+
+  it("jobExpiringSoon（#3757）", () => {
+    expect(
+      notificationTextKey({ kind: "jobExpiringSoon", jobId: "j" }),
+    ).toBe("notifications.event.jobExpiringSoon");
   });
 
   it("jobRefundedOffline（#3195）", () => {

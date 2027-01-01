@@ -46,6 +46,11 @@ const en = {
   // 给「重新发单」入口（通知页跳发布页按这张单预填）。
   "notifications.event.jobExpiredUnclaimed":
     'No worker grabbed job "{title}" before it started, so it has expired and a full refund (including the Service Fee) has been started. Open to publish it again.',
+  // 过期前 24 小时的加价提醒（#3757，JOB-050）：发给 Requester，与短信
+  // 同一场景的站内渠道；只插 Job 标题，金额不进文案（#27 红线），加价
+  // 入口在 Job 详情页。短信不带标题（隐私红线），站内带标题方便定位。
+  "notifications.event.jobExpiringSoon":
+    'No worker has grabbed job "{title}" yet. It expires within 24 hours; you can raise the price to attract workers.',
   // Guarantee 线下转账已退款（#3195，#3056 拆 2/6 之二）：发给
   // Requester，不带金额与银行流水号，金额与状态在 Job 详情页看（#27
   // 红线）。发出事件的登记命令由 #3196 接上，本票只做文案与跳转。
