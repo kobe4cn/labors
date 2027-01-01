@@ -359,6 +359,15 @@ interface GatewayRefundOutcomes {
  * 状再加 externalRefundedCents。 */
 type OffsetCentsLine = { readonly cents: number } & LedgerOrderedRefundLine;
 
+/** 一条抵扣行的下发形状（#3850、#3883；#3903 起 Dispute 全退的工单金额
+ *  行也是它）：分录金额 + 网关外退款抵扣后的三格 + 抵扣额。降价退款卡、
+ *  Variation 退款卡每行与全退明细的工单金额行共用，页面用
+ *  offsetRefundLineRows 拆成状态格。 */
+type OffsetLineView = RefundLineDisplay & {
+  readonly cents: number;
+  readonly externalRefundedCents: number;
+};
+
 /**
  * 一条退款分录按网关结果拆成 Refunded / Refund processing / 终态差额
  * 三格（#1875，#2335）。分录 id 未知（没有退款分录）时不去配对，按无
@@ -399,7 +408,8 @@ function shortfallIntentOf(
         )?.paymentIntentId ?? null);
 }
 
-/** 降价退款卡、Variation 退款卡一行的状态格（#3850、#3883）：「已退」按
+/** 降价退款卡、Variation 退款卡、全退明细工单金额行（#3903）一行的状态格
+ *  （#3850、#3883）：「已退」按
  * 网关外退款抵扣拆成两格（口径照 Refunded 卡的合计拆分）——平台退的
  *（已退 − 已在 Stripe 直接退回）与已在 Stripe 直接退回的，之和仍等于该
  * 行已退；之后是处理中与不会自动退回。零格由调用处的 filter 挡掉，
@@ -530,25 +540,40 @@ function disputeFeeRefundText(
  *  费用（ADR 0004 边界 1），不能再只写一句「已全额退款」。只读 loader
  *  下发的 requesterDisputeView 结果，金额不在这里另算。明细是 <dl>，
  *  块级元素放不进 <p>，所以全退单独渲染这一块，不走结案段落那条路。
- *  外层 div 的 data-testid 给渲染测试限定断言范围（#1101）。 */
+ *  外层 div 的 data-testid 给渲染测试限定断言范围（#1101）。
+ *
+ *  工单金额行按网关结果分格（#3903，#3902 审核发现）：财务确认裁决只是
+ *  记账，钱要等退款派发；裁决确认了就写「已退」会在派发失败、记了差额
+ *  时误导 Requester。行数据是 loader 下发的 jobAmountRefund（Dispute 全退
+ *  分录的三格 + 网关外退款抵扣额），写法同 Variation 退款卡：已退（扣除
+ *  已在 Stripe 直接退回的部分）/ 已在 Stripe 直接退回 / 退款处理中 / 不会
+ *  自动退回，零格不渲染。网关 failed / canceled 在发单方一律算处理中
+ *  （app/requester/refund-status.ts）。账本里没有全退分录（loader 下发
+ *  null，如金额为 0 的裁决）时退回 #3773 的写法——按已退显示裁决金额。 */
 function FullRefundBreakdown({
   dispute,
+  jobAmountRefund,
   lang,
 }: {
   dispute: Extract<
     RequesterDisputeView,
     { kind: "resolved"; verdictKind: "refundRequester" }
   >;
+  jobAmountRefund: OffsetLineView | null;
   lang: Lang;
 }) {
-  const rows: ReadonlyArray<readonly [string, string]> = [
-    [
-      t(lang, "common.term.jobPrice"),
-      fillTemplate(
-        t(lang, "requester.jobDetail.dispute.resolved.jobAmountRefunded"),
-        { amount: formatNzd(dispute.refundCents, lang) },
-      ),
-    ],
+  const jobAmountRows =
+    jobAmountRefund === null
+      ? [
+          {
+            status: t(lang, "requester.jobDetail.variationRefund.refundedLabel"),
+            cents: dispute.refundCents,
+          },
+        ]
+      : offsetRefundLineRows(lang, jobAmountRefund).filter(
+          (row) => row.cents > 0,
+        );
+  const feeRows: ReadonlyArray<readonly [string, string]> = [
     [
       t(lang, "common.term.serviceFee"),
       disputeFeeRefundText(
@@ -576,7 +601,24 @@ function FullRefundBreakdown({
         )}
       </p>
       <dl className="mt-2 flex flex-col gap-1">
-        {rows.map(([label, value]) => (
+        <div className="flex items-baseline justify-between gap-4">
+          <dt className="text-muted-foreground">
+            {t(lang, "requester.jobDetail.dispute.resolved.jobAmountLabel")}
+          </dt>
+          <dd className="tabular-nums">
+            <span className="flex flex-col items-end gap-0.5">
+              {jobAmountRows.map((row) => (
+                <span key={row.status} className="flex items-baseline gap-2">
+                  <span className="text-xs text-muted-foreground">
+                    {row.status}
+                  </span>
+                  <Money cents={row.cents} lang={lang} />
+                </span>
+              ))}
+            </span>
+          </dd>
+        </div>
+        {feeRows.map(([label, value]) => (
           <div key={label} className="flex items-baseline justify-between gap-4">
             <dt className="text-muted-foreground">{label}</dt>
             <dd className="tabular-nums">{value}</dd>
@@ -931,12 +973,44 @@ export async function loader({ request, params }: Route.LoaderArgs) {
   // 状态，不触发。只按分录 id 配对算金额，网关原始记录（shortfall、
   // paymentIntentId 等）不进 Requester 页面；parts 只留每条分录的合计
   //（#2090）。
+  // Dispute 全额退款给 Requester 的分录（#3903，#3902 审核发现）：财务确
+  // 认裁决时写入（app/core/dispute.ts），钱要等 refund-dispatch 派发。
+  // 全退明细的「工单金额」行原先只看分录金额、确认就写「已退」；现在
+  // 与别的退款卡同一口径——按网关结果拆成已退 / 处理中 / 不会自动退
+  // 回，有差额记录时同样参与网关外退款抵扣。金额与裁决视图的
+  // refundCents 同出这些分录（裁决记录到下面才读，这里只按账本判断）。
+  // 每个 Assignment 至多一次全退、只有一条分录；万一有多条，金额取合
+  // 计、不配对网关记录（按处理中显示，偏保守）。
+  const disputeFullRefundEntries =
+    assignment === undefined
+      ? []
+      : ledger.filter(
+          (entry) =>
+            entry.jobId === job.id &&
+            entry.from === `SECURED:${job.id}` &&
+            entry.to === `REQUESTER:${assignment.requesterId}` &&
+            entry.memo === "Dispute: Refund Requester",
+        );
+  const disputeFullRefundLine: RefundCardLine | null =
+    disputeFullRefundEntries.length === 0
+      ? null
+      : {
+          cents: disputeFullRefundEntries.reduce(
+            (sum, entry) => sum + entry.amount,
+            0,
+          ),
+          ledgerEntryId:
+            disputeFullRefundEntries.length === 1
+              ? disputeFullRefundEntries[0]!.id
+              : undefined,
+        };
   const outcomes: GatewayRefundOutcomes =
     refundCard !== null ||
     postGrabCancelBase !== null ||
     abandoned ||
     variationRefundGroups.length > 0 ||
     priceReductionGroups.length > 0 ||
+    disputeFullRefundLine !== null ||
     ledger.some(
       (entry) =>
         entry.jobId === job.id && isDispatchableGuaranteePayout(entry),
@@ -972,14 +1046,16 @@ export async function loader({ request, params }: Route.LoaderArgs) {
   // Variation 卡同样抵扣）。只在退款卡、Grab 后取消卡、放弃提示、降价退
   // 款卡或 Variation 退款卡有差额记录时才查（没有差额就没有要抵扣
   // 的，这几张卡都没有的单不查），一次查询、只按本 Job 差额分录的 PI
-  //（次数不随全表增长，#1101）。
+  //（次数不随全表增长，#1101）。#3903 起全退明细的工单金额行（Dispute
+  // 全退分录）有差额记录时同样查。
   const externalByIntent = new Map<string, Cents>();
   if (
     (refundCard !== null ||
       postGrabCancelBase !== null ||
       abandoned ||
       priceReductionGroups.length > 0 ||
-      variationRefundGroups.length > 0) &&
+      variationRefundGroups.length > 0 ||
+      disputeFullRefundLine !== null) &&
     outcomes.shortfalls.length > 0
   ) {
     // 财务已登记的网关外退款（registerExternalRefund，#2093/#2274）会
@@ -1005,7 +1081,8 @@ export async function loader({ request, params }: Route.LoaderArgs) {
   }
   // 一条分录 → 抵扣行（#3127/#3187）：三格网关结果 + 该行配对的差额分录
   // PI + 分录 id（#3883，抵扣按分录先后排），写法在退款卡、Grab 后取消
-  // 卡、放弃提示、降价退款卡、Variation 退款卡五处相同。
+  // 卡、放弃提示、降价退款卡、Variation 退款卡、Dispute 全退的工单金额
+  // 行（#3903）六处相同。
   const offsetLine = (line: RefundCardLine): LedgerOrderedRefundLine => ({
     display: refundLineOf(line, outcomes),
     paymentIntentId: shortfallIntentOf(line, outcomes),
@@ -1053,6 +1130,9 @@ export async function loader({ request, params }: Route.LoaderArgs) {
     const line = abandonmentRefundLine(job.id, ledger);
     return line === null ? null : offsetLine(line);
   })();
+  // Dispute 全退的工单金额行（#3903）：带金额（页面要显示分录金额与网关
+  // 外抵扣额），与各卡同属下面那一次分配。
+  const disputeOffsetLine = offsetLineWithCents(disputeFullRefundLine);
   const offsetDisplays = offsetExternalRefundsInLedgerOrder(
     [
       ...priceReductionOffsetLines.flatMap((group) =>
@@ -1068,6 +1148,7 @@ export async function loader({ request, params }: Route.LoaderArgs) {
       ),
       ...postGrabCancelOffsetLines,
       ...(abandonedOffsetLine === null ? [] : [abandonedOffsetLine]),
+      ...(disputeOffsetLine === null ? [] : [disputeOffsetLine]),
     ],
     ledger,
     externalByIntent,
@@ -1088,7 +1169,7 @@ export async function loader({ request, params }: Route.LoaderArgs) {
   // 扣只从「不会自动退回」挪进「已退」，三格之和不变），页面把「已退」
   // 拆成「已退 / 已在 Stripe 直接退回」两格。降价退款卡与 Variation 退
   // 款卡共用。
-  const offsetLineView = (line: OffsetCentsLine) => {
+  const offsetLineView = (line: OffsetCentsLine): OffsetLineView => {
     const display = nextDisplay();
     return {
       cents: line.cents,
@@ -1252,6 +1333,12 @@ export async function loader({ request, params }: Route.LoaderArgs) {
       notAutoRefundedCents: display.notAutoRefundedCents,
     };
   })();
+  // Dispute 全额退款的工单金额行（#3903）：抵扣结果最后一个取（上面入
+  // 参里排最后），分录金额 + 抵扣后的三格 + externalRefundedCents，形状
+  // 与 Variation 退款卡的每行相同。只在裁决视图是「全退已结案」时下发，
+  // 到下面 disputeView 算出后再定。
+  const disputeJobAmountLine =
+    disputeOffsetLine === null ? null : offsetLineView(disputeOffsetLine);
   // 开工后放弃提示里不退的支付手续费（ADR 0033 §6，#3020）：同 Grab 后
   // 取消卡，取账本 PAYMENT_FEE 净额——放弃前可能批准过 Variation，补付的
   // "Variation Payment Fee" 一样不退。没有开工后放弃时 null。
@@ -1654,6 +1741,14 @@ export async function loader({ request, params }: Route.LoaderArgs) {
   const dispute = disputeView !== null && disputeView.kind !== "none"
     ? disputeView
     : null;
+  // 全退明细的工单金额行只跟「全退已结案」的裁决视图一起下发（#3903）。
+  // 独立 key、不并进 dispute：裁决视图只描述裁决结果，网关结果另走。
+  const disputeJobAmountRefund =
+    disputeView !== null &&
+    disputeView.kind === "resolved" &&
+    disputeView.verdictKind === "refundRequester"
+      ? disputeJobAmountLine
+      : null;
   // 质保区块（#1542，#1484 拆 1/2；#1543，拆 2/2 补上完整历史）：只对
   // 已验收（status === "accepted"）且有质保的 Job 下发——以资金类裁决结
   // 案的单状态是 disputed，不进质保期；到期日取自 Job 发布时的 Category
@@ -1997,6 +2092,9 @@ export async function loader({ request, params }: Route.LoaderArgs) {
     refund,
     // 开始前放弃退回的 Variation 三项（#3049）：空数组时整卡不渲染。
     variationAbandonmentRefunds,
+    // Dispute 全退明细的工单金额行（#3903）：全退已结案时是分录金额 +
+    // 三格网关结果 + 网关外抵扣额，其余为 null。
+    disputeJobAmountRefund,
     // Grab 前降价退的差价（#3702）：空数组时整卡不渲染。
     priceReductionRefunds,
     // 前任 Assignment 已退款的 Variation 行（#3049 方案 A）：空数组时
@@ -3620,6 +3718,7 @@ export default function RequesterJobDetailPage() {
     // （#3702）与前任 Assignment 已退款的 Variation 行（方案 A）：空数组
     // / 空列表时区块不渲染。
     variationAbandonmentRefunds,
+    disputeJobAmountRefund,
     priceReductionRefunds,
     refundedVariationsOfPriorAssignments,
     postGrabCancel,
@@ -5769,7 +5868,11 @@ export default function RequesterJobDetailPage() {
             )}
             {dispute.kind === "resolved" &&
               dispute.verdictKind === "refundRequester" && (
-                <FullRefundBreakdown dispute={dispute} lang={lang} />
+                <FullRefundBreakdown
+                  dispute={dispute}
+                  jobAmountRefund={disputeJobAmountRefund}
+                  lang={lang}
+                />
               )}
             {resolvedText !== undefined && (
               <p>

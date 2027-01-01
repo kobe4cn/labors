@@ -617,12 +617,16 @@ const zhCN: Record<keyof typeof enRequester, string> = {
   "requester.jobDetail.dispute.resolvedPrefix": "裁决已确认：",
   "requester.jobDetail.dispute.resolved.payWorker": "全额付给工人。",
   // 全退（#3773，ACC-018）：引导句后逐项列出工单金额、平台服务费、支付
-  // 手续费的退回情况，不再只写一句「全额退给你」。金额行是模板键，页面
-  // 用 fillTemplate 填 amount；行标签沿用 common.term 的三个词。某项发布
-  // 时就不收的，值用运营端那两条「不收」文案、不显示金额。
+  // 手续费的退回情况，不再只写一句「全额退给你」。费用行是模板键，页面
+  // 用 fillTemplate 填 amount；费用行标签沿用 common.term 的两个词。某项
+  // 发布时就不收的，值用运营端那两条「不收」文案、不显示金额。
   "requester.jobDetail.dispute.resolved.refundRequester.intro":
     "全额退款，退款构成：",
-  "requester.jobDetail.dispute.resolved.jobAmountRefunded": "已退 {amount}",
+  // 工单金额行（#3903）的标签。钱要等退款派发，值不再是「已退 {amount}」
+  // 一句，而是按网关结果分格（文案复用 variationRefund 的三条状态与
+  // refundTotal.outsideStripe）；标签也不沿用 common.term.jobPrice
+  //（那是「工单价格」，别处仍要用）。
+  "requester.jobDetail.dispute.resolved.jobAmountLabel": "工单金额",
   "requester.jobDetail.dispute.resolved.feeNotRefunded": "不退（{amount}）",
   "requester.jobDetail.dispute.resolved.splitPrefix": "按比例拆分（退给你 ",
   "requester.jobDetail.dispute.resolved.splitSuffix": "，平台服务费不退）。",

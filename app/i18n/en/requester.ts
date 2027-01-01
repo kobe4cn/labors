@@ -681,13 +681,16 @@ export default {
   "requester.jobDetail.dispute.resolved.payWorker":
     "the full amount goes to the worker.",
   // 全退（#3773，ACC-018）：引导句后逐项列出工单金额、Service Fee、
-  // Payment Fee 的退回情况，不再只写一句「已全额退款」。金额行是模板键，
-  // 页面用 fillTemplate 填 amount；行标签沿用 common.term 的三个词。某项
-  // 发布时就不收的，值用运营端那两条「Not charged」文案、不显示金额。
+  // Payment Fee 的退回情况，不再只写一句「已全额退款」。费用行是模板键，
+  // 页面用 fillTemplate 填 amount；费用行标签沿用 common.term 的两个词。
+  // 某项发布时就不收的，值用运营端那两条「Not charged」文案、不显示金额。
   "requester.jobDetail.dispute.resolved.refundRequester.intro":
     "full refund ruling. What was refunded:",
-  "requester.jobDetail.dispute.resolved.jobAmountRefunded":
-    "Refunded {amount}",
+  // 工单金额行（#3903）的标签。钱要等退款派发，值不再是「Refunded
+  // {amount}」一句，而是按网关结果分格（文案复用 variationRefund 的三条
+  // 状态与 refundTotal.outsideStripe）；标签也不沿用 common.term.jobPrice
+  //（那是「价格」，别处仍要用）。
+  "requester.jobDetail.dispute.resolved.jobAmountLabel": "Job amount",
   "requester.jobDetail.dispute.resolved.feeNotRefunded":
     "Not refunded ({amount})",
   "requester.jobDetail.dispute.resolved.splitPrefix":
