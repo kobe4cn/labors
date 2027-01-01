@@ -59,7 +59,14 @@ import {
 } from "../core/ports/open-phase";
 import { createOtpService } from "../auth/otp-service";
 import { balances, type NewLedgerEntry } from "../core/ledger";
+import {
+  externalRefundsByIntent,
+  jobLedgerRows,
+} from "../operator/job-ledger";
+import { offsetExternalRefunds } from "../requester/external-refund-offset";
+import { refundLineDisplay } from "../requester/refund-status";
 import { refundDispatchRule } from "../core/refund-dispatch";
+import { succeededExternalByIntent } from "../core/refund-ledger";
 import {
   failureReasonForSettledIntent,
   paymentReconcileRule,
@@ -4664,6 +4671,225 @@ describePg("claimJobRefundedNotice 与两进程并发派发（PG，#3298）", ()
     expect(payments.refunds.map((call) => call.ledgerEntryId).sort()).toEqual(
       [...seeded.entryIds].sort(),
     );
+  });
+});
+
+// #3719（#3656 拆 4，场景验收）：网关外先退 50.00 再取消 129.70 的单，
+// 派发和两个读侧在 PG 上金额一致——派发按可退余额封顶退 79.70、差额
+// 照写 40.30 / 6.00 / 3.70；运营流水 Totals 把差额拆成网关外已退 50.00
+// + 剩余差额 0；发单方详情同口径抵扣后三行全部已退。单侧行为 InMemory
+// 已覆盖（refund-dispatch.test.ts 的 #3717 用例），这里只补三处串起来
+// 的一致性。只测不改：三处不一致就是前面子票的缺陷。
+describePg("网关外退款后取消：三处金额一致（PG，#3719）", () => {
+  let pool: Pool;
+  let repo: PostgresRepository;
+  const NOW = new Date("2026-06-02T09:30:00.000Z");
+  // 派发要在取消之后：分录 at 是取消时刻（NOW），规则只派 at 不晚于
+  // now 的分录。
+  const DISPATCH_AT = new Date("2026-06-02T10:30:00.000Z");
+
+  beforeAll(async () => {
+    pool = new Pool({ connectionString: pgTestUrl() });
+    await runMigrations(pool);
+    repo = new PostgresRepository(pool);
+  });
+
+  beforeEach(async () => {
+    await truncateAll(pool);
+  });
+
+  afterAll(async () => {
+    await pool.end();
+  });
+
+  /** 订单 120.00 / 6.00 / 3.70 并确认付款（造数口径同
+   *  refund-dispatch.test.ts 的 setupPaidWithPaymentFee）。时间窗要在
+   *  FakeClock 之后，取消与派发不撞过期。 */
+  async function seedPaidWithPaymentFee(
+    marketplace: ReturnType<typeof withInstantPayment>,
+    payments: FakePaymentGateway,
+  ) {
+    const job = await repo.saveJobAwaitingPayment(
+      {
+        requesterId: "requester-1",
+        title: "网关外退款后取消",
+        description: { text: "External refund then cancel", lang: "en" },
+        price: 12_000,
+        timeWindow: {
+          start: new Date("2026-06-03T09:00:00.000Z"),
+          end: new Date("2026-06-03T12:00:00.000Z"),
+        },
+        status: "pendingPayment" as const,
+        publishedAt: NOW,
+      },
+      { price: 12_000, fee: 600, paymentFee: 370 },
+    );
+    const intent = await payments.createPaymentIntent({
+      jobId: job.id,
+      amount: 12_970,
+    });
+    await repo.setJobPaymentIntent(job.id, intent.id);
+    await payments.succeed(intent.id);
+    await marketplace.confirmJobPayment(job.id, intent.id);
+    return { job, intentId: intent.id };
+  }
+
+  it("网关外退 50.00 再取消：派发退 79.70、差额 4030/600/370，运营 Totals 与发单方详情同口径，恰好一条 jobRefunded", async () => {
+    const clock = new FakeClock(NOW);
+    const payments = new FakePaymentGateway();
+    const notifier = new FakeNotifier();
+    // 默认没有 dueRules：cancelJob 只记账，派发由下面的规则调用推进，
+    // 与 e2e 的 advanceRefundsWithInbox 分开造数互不影响。
+    const marketplace = withInstantPayment(
+      createMarketplace({
+        clock,
+        repo,
+        payments,
+        notifier,
+        photos: new InMemoryPhotoStore(),
+        sms: new FakeSmsSender(),
+      }),
+    );
+    const { job, intentId } = await seedPaidWithPaymentFee(
+      marketplace,
+      payments,
+    );
+    // 取消前网关外已 succeeded 退 50.00（Stripe 后台手工退、事件先到）
+    await repo.recordGatewayRefundEvent({
+      refundId: "re_external_3719",
+      paymentIntentId: intentId,
+      amount: 5_000,
+      origin: "external",
+      status: "succeeded",
+      at: NOW,
+    });
+    await marketplace.cancelJob("requester-1", job.id);
+    await refundDispatchRule({ repo, payments, notifier })(DISPATCH_AT);
+
+    // 派发侧：共退 129.70 − 50.00 = 79.70，差额写法不变
+    expect(payments.refunds.map((refund) => refund.amount)).toEqual([7_970]);
+    const entries = await repo.listLedgerEntriesForJob(job.id);
+    const entryByMemo = (memo: string) => {
+      const entry = entries.find((item) => item.memo === memo);
+      if (entry === undefined) {
+        throw new Error(`账本里缺退款分录 ${memo}：${job.id}`);
+      }
+      return entry;
+    };
+    const priceEntry = entryByMemo("Refund Secured Amount");
+    const feeEntry = entryByMemo("Refund Service Fee");
+    const payfeeEntry = entryByMemo("Refund Payment Fee");
+    // PG 的读出按主键序，与写入先后无关：按 entryAmount 排齐再比，
+    // 内容与写法（记录形状）才是不变的部分
+    const byEntryAmount = (a: { entryAmount: number }, b: { entryAmount: number }) =>
+      a.entryAmount - b.entryAmount;
+    expect(
+      (await repo.listGatewayRefundOutcomes([job.id])).shortfalls.sort(
+        byEntryAmount,
+      ),
+    ).toEqual(
+      [
+        {
+          ledgerEntryId: priceEntry.id,
+          jobId: job.id,
+          paymentIntentId: intentId,
+          entryAmount: 12_000,
+          refundedAmount: 7_970,
+          shortfall: 4_030,
+        },
+        {
+          ledgerEntryId: feeEntry.id,
+          jobId: job.id,
+          paymentIntentId: intentId,
+          entryAmount: 600,
+          refundedAmount: 0,
+          shortfall: 600,
+        },
+        {
+          ledgerEntryId: payfeeEntry.id,
+          jobId: job.id,
+          paymentIntentId: intentId,
+          entryAmount: 370,
+          refundedAmount: 0,
+          shortfall: 370,
+        },
+      ].sort(byEntryAmount),
+    );
+
+    // 运营流水 Totals（jobLedgerRows，参数组装照运营 loader）：
+    // refunded 7970 + 网关外已退 5000 = 12970，剩余差额 0
+    const outcomes = await repo.listGatewayRefundOutcomes([job.id]);
+    const parts = await repo.listGatewayRefundParts([job.id]);
+    const offlineTransfers = await repo.listGuaranteeOfflineTransfers([
+      job.id,
+    ]);
+    const events = await repo.listGatewayRefundEvents();
+    const externalRefundIds = new Set(
+      events
+        .filter((event) => event.origin === "external")
+        .map((event) => event.refundId),
+    );
+    const ledgerOutcomes = { ...outcomes, parts, offlineTransfers };
+    const topUpAtMs = new Set<number>();
+    const { totals } = jobLedgerRows(
+      job.id,
+      entries,
+      ledgerOutcomes,
+      [],
+      externalRefundIds,
+      topUpAtMs,
+      externalRefundsByIntent(events, ledgerOutcomes),
+    );
+    expect(totals.refundedCents).toBe(7_970);
+    expect(totals.refundedOutsidePlatformCents).toBe(5_000);
+    expect(totals.refundShortfallCents).toBe(0);
+
+    // 发单方详情同口径（succeededExternalByIntent + offsetExternalRefunds，
+    // 配对照路由的私有 refundLineOf / shortfallIntentOf 按 ledgerEntryId
+    // 自配）：三行抵扣额依次 4030 / 600 / 370，平台已退 7970 + Stripe
+    // 直接退回 5000 = 12970
+    const refundByEntry = (entryId: string) =>
+      outcomes.refunds.find((record) => record.ledgerEntryId === entryId);
+    const shortfallByEntry = (entryId: string) =>
+      outcomes.shortfalls.find((record) => record.ledgerEntryId === entryId);
+    const lineOf = (entry: { id: string; amount: number }) => ({
+      display: refundLineDisplay(
+        entry.amount,
+        refundByEntry(entry.id),
+        shortfallByEntry(entry.id),
+      ),
+      paymentIntentId: shortfallByEntry(entry.id)?.paymentIntentId ?? null,
+    });
+    const lines = [lineOf(priceEntry), lineOf(feeEntry), lineOf(payfeeEntry)];
+    const recordedReferences = new Set([
+      ...outcomes.refunds.map((record) => record.reference),
+      ...parts.map((part) => part.reference),
+    ]);
+    const [jobPrice, serviceFee, paymentFee] = offsetExternalRefunds(
+      lines,
+      succeededExternalByIntent(events, recordedReferences),
+    );
+    expect(jobPrice.refundedCents - lines[0].display.refundedCents).toBe(4_030);
+    expect(serviceFee.refundedCents - lines[1].display.refundedCents).toBe(600);
+    expect(paymentFee.refundedCents - lines[2].display.refundedCents).toBe(370);
+    expect(
+      jobPrice.refundedCents + serviceFee.refundedCents + paymentFee.refundedCents,
+    ).toBe(12_970);
+    expect(
+      jobPrice.refundedCents +
+        serviceFee.refundedCents +
+        paymentFee.refundedCents -
+        lines.reduce((sum, line) => sum + line.display.refundedCents, 0),
+    ).toBe(5_000);
+
+    // 恰好一条 jobRefunded（差额被全部吸收也照发，#3717）；items 是
+    // 完整 Notification，投影成 { userId, event } 再比（同 #3298 用例）
+    expect(notifier.items).toHaveLength(1);
+    expect(
+      notifier.items.map(({ userId, event }) => ({ userId, event })),
+    ).toEqual([
+      { userId: "requester-1", event: { kind: "jobRefunded", jobId: job.id } },
+    ]);
   });
 });
 
