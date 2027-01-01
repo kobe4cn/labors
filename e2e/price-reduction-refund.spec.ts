@@ -27,8 +27,11 @@ import { expect, test } from "@playwright/test";
 import { serviceFeeFor } from "../app/core/category";
 import { DEFAULT_FEE_RATES, effectiveFeeRates } from "../app/core/fee-rates";
 import { advanceRefunds, repo } from "./support/db";
-import { cancelE2eJob, publishE2eJob } from "./support/flow";
+import { cancelE2eJob, changeE2eJobPrice, publishE2eJob } from "./support/flow";
+import { pngSize } from "./support/job-map";
+import { switchLang } from "./support/lang";
 import { login } from "./support/login";
+import { fullPageScreenshot } from "./support/screenshot";
 
 const PAYMENT_BASE_URL = process.env.E2E_PAYMENT_BASE_URL;
 if (PAYMENT_BASE_URL === undefined) {
@@ -188,6 +191,170 @@ test("场景：Grab 前降价后详情页列出降价退款行，资金流水按
   } finally {
     await operatorContext.close();
     await requesterContext.close();
+    if (jobId !== undefined) {
+      try {
+        const current = await repo.getJob(jobId);
+        if (current?.status === "open") {
+          await cancelE2eJob(requester.id, jobId);
+        }
+      } catch {
+        // 还原失败不影响用例结果（写法同 price-change-cancel-refund）。
+      }
+    }
+  }
+});
+
+// 网关外退款对降价退款行的读时抵扣（#3850，#3656 口径）：降价退派发
+// 失败（终态差额记录）后，运营又在 Stripe 后台对同一 PaymentIntent 直接
+// 退了这笔——降价卡要与原退款卡同一口径：succeeded 的网关外退款按行
+// 抵扣成「已在 Stripe 直接退回」，抵扣不到的才显示「不会自动退回」；
+// pending 的不抵。夹具直写网关结果（写法同 main-flow 的 #3127）。
+// 截图是本票验收：iPhone 15（393×852 DPR3）中英文各一张。
+test("场景：降价退款派发失败后 Stripe 后台直接退了，降价卡显示已在 Stripe 直接退回（#3850）", async ({
+  browser,
+}, testInfo) => {
+  test.setTimeout(120_000);
+  await expectInitialFeeRates();
+  if ((await repo.getUserByPhone(REQUESTER_PHONE)) === undefined) {
+    await repo.createUser({
+      phone: REQUESTER_PHONE,
+      role: "requester",
+      displayName: "E2E Price Reduction Refund Requester",
+    });
+  }
+  const requester = (await repo.getUserByPhone(REQUESTER_PHONE))!;
+
+  // 金额口径：120.00 → 109.50，差价 10.50、Service Fee 差额 0.52
+  //（600 − 548，费率 5% + $0）。派发失败的缺口 10.50 恰好被网关外退款
+  // 抵掉，Service Fee 差额按派发成功显示已退。
+  const REDUCED_PRICE = 10_950;
+  const PRICE_DIFF = FIRST_PRICE - REDUCED_PRICE;
+  expect(PRICE_DIFF).toBe(1_050);
+  expect(
+    serviceFeeFor(FIRST_PRICE, DEFAULT_FEE_RATES.serviceFee) -
+      serviceFeeFor(REDUCED_PRICE, DEFAULT_FEE_RATES.serviceFee),
+  ).toBe(52);
+
+  const EXTERNAL_JOB_TITLE = "E2E price reduction external refund job";
+  let jobId: string | undefined;
+  const iphone = await browser.newContext({
+    baseURL: PAYMENT_BASE_URL,
+    viewport: { width: 393, height: 852 },
+    deviceScaleFactor: 3,
+  });
+  try {
+    const job = await publishE2eJob(requester.id, EXTERNAL_JOB_TITLE);
+    jobId = job.id;
+    await changeE2eJobPrice(requester.id, job.id, REDUCED_PRICE);
+
+    // 降价退款派发失败：差价分录写差额记录（分文未退）；Service Fee 差
+    // 额分录按派发成功写 gateway_refunds。同一 PI 上另有 succeeded 的
+    // 网关外退款 10.50（运营在 Stripe 后台直接退的）。
+    const entries = (await repo.listLedgerEntries()).filter(
+      (entry) =>
+        entry.jobId === job.id && entry.to === `REQUESTER:${requester.id}`,
+    );
+    const priceDiffEntry = entries.find(
+      (entry) => entry.memo === "Refund Secured Amount",
+    );
+    const feeDiffEntry = entries.find(
+      (entry) => entry.memo === "Refund Service Fee",
+    );
+    if (priceDiffEntry === undefined || feeDiffEntry === undefined) {
+      throw new Error("降价后账本里缺差价 / Service Fee 差额的退款分录");
+    }
+    const paymentIntentId =
+      (await repo.getJobPayment(job.id))?.paymentIntentId ??
+      `pi_e2e_3850_${job.id}`;
+    await repo.recordGatewayRefundShortfall({
+      ledgerEntryId: priceDiffEntry.id,
+      jobId: job.id,
+      paymentIntentId,
+      entryAmount: priceDiffEntry.amount,
+      refundedAmount: 0,
+      shortfall: priceDiffEntry.amount,
+    });
+    await repo.recordGatewayRefund({
+      ledgerEntryId: feeDiffEntry.id,
+      jobId: job.id,
+      paymentIntentId,
+      amount: feeDiffEntry.amount,
+      reference: `re_e2e_3850_fee_${job.id}`,
+    });
+    await repo.recordGatewayRefundEvent({
+      refundId: `re_e2e_3850_external_${job.id}`,
+      paymentIntentId,
+      amount: PRICE_DIFF,
+      origin: "external",
+      status: "succeeded",
+      at: new Date(Date.now() - 60 * 60 * 1000),
+    });
+
+    const page = await iphone.newPage();
+    const detailPath = `/requester/jobs/${job.id}`;
+    await login(page, REQUESTER_PHONE, detailPath);
+
+    // ---- zh-CN：工单价格行出现「已在 Stripe 直接退回 NZ$10.50」，卡里
+    // 没有「不会自动退回」----
+    await switchLang(page, "zh-CN", detailPath);
+    const zhCard = page
+      .getByRole("heading", { name: "降价退款", exact: true })
+      .locator("..");
+    await expect(zhCard).toHaveCount(1);
+    const zhJobPriceRow = zhCard
+      .getByText("工单价格", { exact: true })
+      .locator("..");
+    await expect(zhJobPriceRow).toContainText("已在 Stripe 直接退回");
+    await expect(zhJobPriceRow).toContainText(nzd(PRICE_DIFF));
+    // Service Fee 差额按派发成功显示「已退 NZ$0.52」。
+    const zhFeeRow = zhCard
+      .getByText("平台服务费", { exact: true })
+      .locator("..");
+    await expect(zhFeeRow).toContainText("已退");
+    await expect(zhFeeRow).toContainText(nzd(feeDiffEntry.amount));
+    // 差额被网关外退款抵掉：卡里没有「不会自动退回」（正例行已在上面
+    // 断言存在，这里按卡片段否定，#1101）。
+    await expect(zhCard).not.toContainText("不会自动退回");
+    const zhBody = await page.locator("body").innerText();
+    expect(zhBody).not.toContain("佣金");
+    expect(zhBody).not.toContain("争议");
+    const zhShot = testInfo.outputPath(
+      "price-reduction-external-3850-detail-iphone15-zh.png",
+    );
+    await fullPageScreenshot(page, zhShot);
+    expect((await pngSize(zhShot)).width).toBe(393 * 3);
+    await testInfo.attach("price-reduction-external-3850-detail-zh", {
+      path: zhShot,
+      contentType: "image/png",
+    });
+
+    // ---- en：同一行显示 Refunded directly in Stripe NZ$10.50，没有
+    // Will not be refunded automatically ----
+    await switchLang(page, "en", detailPath);
+    const enCard = page
+      .getByRole("heading", { name: "Price reduction refunds", exact: true })
+      .locator("..");
+    await expect(enCard).toHaveCount(1);
+    const enJobPriceRow = enCard
+      .getByText("Job price", { exact: true })
+      .locator("..");
+    await expect(enJobPriceRow).toContainText("Refunded directly in Stripe");
+    await expect(enJobPriceRow).toContainText(nzd(PRICE_DIFF));
+    await expect(enCard).not.toContainText("Will not be refunded automatically");
+    const enBody = await page.locator("body").innerText();
+    expect(enBody).not.toContain("Commission");
+    expect(enBody).not.toContain("Dispute");
+    const enShot = testInfo.outputPath(
+      "price-reduction-external-3850-detail-iphone15-en.png",
+    );
+    await fullPageScreenshot(page, enShot);
+    expect((await pngSize(enShot)).width).toBe(393 * 3);
+    await testInfo.attach("price-reduction-external-3850-detail-en", {
+      path: enShot,
+      contentType: "image/png",
+    });
+  } finally {
+    await iphone.close();
     if (jobId !== undefined) {
       try {
         const current = await repo.getJob(jobId);
