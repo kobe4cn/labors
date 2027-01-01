@@ -112,8 +112,8 @@ const WITHDRAWN_PER_JOB = 10;
 // 账本按单生命周期铺（≈ 20 万条）：完成单（Job grabbed + Assignment
 // accepted）5 条（托管进账、支付手续费、验收转应付、Service Fee、打款），
 // expired / cancelled 单 3 条（托管进账、支付手续费、全额退款），GUARANTEE
-// 出资退款只占完成单的 1/3、其中 1/90 落在候选月份——奖金页窄读与 GUARANTEE 全户读的
-// 读入量都按真实比例来，不人为加压。
+// 出资退款只占完成单的 1/3、其中 1/90 落在候选月份——奖金页窄读与 GUARANTEE
+// 退款分录按月窄读（#3863）的读入量都按真实比例来，不人为加压。
 
 /** 历史数据的固定基准时刻（同 bench-worker-jobs 的 REALISTIC_BASE）。 */
 const HISTORY_BASE = new Date("2026-06-01T00:00:00.000Z");
@@ -642,11 +642,12 @@ async function seed(): Promise<void> {
      ${terminatedJobs}`,
     [HISTORY_BASE],
   );
-  // GUARANTEE 出资退款（listLedgerEntriesForAccounts(["GUARANTEE"]) 的
-  // 读入量）：完成单的 1/3。只有月份内完成单里约 1/30 的赔付记在候选
-  // 月份（喂进奖金窄读的 jobIds），其余记在历史：当月 GUARANTEE 赔付
-  // 会让该单的 Worker 落选（条件 4），月份内 1/3 都赔的话 400 人几乎
-  // 全被排除、候选只剩个位数，getReliabilities 测不到真实候选量。
+  // GUARANTEE 出资退款（奖金页按月窄读 listGuaranteeRefundEntriesBetween
+  // 沿 from 账户索引要过的条目数，#3863）：完成单的 1/3。只有月份内
+  // 完成单里约 1/30 的赔付记在候选月份（喂进奖金窄读的 jobIds），其余
+  // 记在历史：当月 GUARANTEE 赔付会让该单的 Worker 落选（条件 4），
+  // 月份内 1/3 都赔的话 400 人几乎全被排除、候选只剩个位数，
+  // getReliabilities 测不到真实候选量。
   const guaranteeAt =
     `CASE WHEN abs(hashtext(j.id || 'm')::bigint) % 3 = 0 ` +
     `AND abs(hashtext(j.id || 'g')::bigint) % 30 = 0 ` +

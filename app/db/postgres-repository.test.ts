@@ -25366,8 +25366,9 @@ describePg("loadBonusCandidates（#2818 Bonus 候选名单，PG）", () => {
   // 查库计数（验收标准 3）：直接盖在共享 repo 实例上（遮住原型方法），
   // 名单加载与批量 Reliability 内部的读取都经过同一个计数器；造数的命令
   // 不用这些读方法，计数只反映 loadBonusCandidates 本身。整表读
-  //（listAssignments / listJobs / listLedgerEntries / disputesListAll）
-  // 留在计数里、断言 0 次（#3545、#3620 去掉）。
+  //（listAssignments / listJobs / listLedgerEntries / disputesListAll）与
+  // GUARANTEE 全户读（listLedgerEntriesForAccounts，#3863 换成按月窄读）
+  // 留在计数里、断言 0 次（#3545、#3620、#3863 去掉）。
   const calls: Record<string, number> = {
     listAssignments: 0,
     listAssignmentsForBonusMonth: 0,
@@ -25377,6 +25378,7 @@ describePg("loadBonusCandidates（#2818 Bonus 候选名单，PG）", () => {
     getJobsByIds: 0,
     listLedgerEntriesForJobs: 0,
     listLedgerEntriesForAccounts: 0,
+    listGuaranteeRefundEntriesBetween: 0,
     listWorkersWithBan: 0,
     listWorkerTierInputs: 0,
     listTierRules: 0,
@@ -25401,6 +25403,7 @@ describePg("loadBonusCandidates（#2818 Bonus 候选名单，PG）", () => {
       "getJobsByIds",
       "listLedgerEntriesForJobs",
       "listLedgerEntriesForAccounts",
+      "listGuaranteeRefundEntriesBetween",
       "listWorkersWithBan",
       "listWorkerTierInputs",
       "listTierRules",
@@ -25838,8 +25841,10 @@ describePg("loadBonusCandidates（#2818 Bonus 候选名单，PG）", () => {
     // 内部改走的按工人批量读 1 次，#3544，不按人数重读）。getJobsByIds
     // 共 2 次：候选范围的 Job 1 次（#3620）+ 批量 Reliability 里放弃
     // 分档要的 Job 整批 1 次（#3621，次数与放弃记录条数无关）。整表读
-    //（listAssignments / listJobs / listLedgerEntries / disputesListAll）
-    // 留在计数里、断言 0 次（#3545、#3620 去掉）。
+    //（listAssignments / listJobs / listLedgerEntries / disputesListAll）与
+    // GUARANTEE 全户读（listLedgerEntriesForAccounts，#3863 换成当月窄读
+    // listGuaranteeRefundEntriesBetween 1 次）留在计数里、断言 0 次
+    //（#3545、#3620、#3863 去掉）。
     expect(calls).toEqual({
       listAssignments: 0,
       listAssignmentsForBonusMonth: 1,
@@ -25848,7 +25853,8 @@ describePg("loadBonusCandidates（#2818 Bonus 候选名单，PG）", () => {
       listLedgerEntries: 0,
       getJobsByIds: 2,
       listLedgerEntriesForJobs: 1,
-      listLedgerEntriesForAccounts: 1,
+      listLedgerEntriesForAccounts: 0,
+      listGuaranteeRefundEntriesBetween: 1,
       listWorkersWithBan: 1,
       listWorkerTierInputs: 1,
       listTierRules: 1,
@@ -25867,7 +25873,9 @@ describePg("loadBonusCandidates（#2818 Bonus 候选名单，PG）", () => {
     await expect(
       loadBonusCandidates("2025-11", NOW, "en", sourcesWithCounters()),
     ).rejects.toThrow("loadBonusCandidates: month is not a bonus month");
-    expect(Object.values(calls)).toEqual([0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+    expect(Object.values(calls)).toEqual([
+      0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    ]);
   });
 
   it("加 100 条别的月份、别的 Job 的 Assignment，调用表与名单不变（#3545）", async () => {

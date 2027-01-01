@@ -170,6 +170,22 @@ export class InMemoryLedgerStore
     );
   }
 
+  async listGuaranteeRefundEntriesBetween(
+    from: Date,
+    to: Date,
+  ): Promise<LedgerEntry[]> {
+    // 口径见端口注释（#3863）：this.ledger 本就按写入顺序（即 PG 的
+    // seq）排列，过滤后顺序不变，不必再排。
+    return this.ledger.filter(
+      (entry) =>
+        entry.from === "GUARANTEE" &&
+        entry.to.startsWith("REQUESTER:") &&
+        entry.jobId !== undefined &&
+        from <= entry.at &&
+        entry.at < to,
+    );
+  }
+
   /** 已落的 Additional Bonus（additional_bonuses 的内存版）。 */
   protected readonly additionalBonuses: AdditionalBonus[] = [];
 

@@ -51,6 +51,22 @@ function makeSources(
   };
 }
 
+/** 带查库计数的名单加载（#3620、#3863）：Reliability 与 makeSources 同一个
+ *  替身，返回名单与这一次调用里各查库方法的次数（没调的方法没有键）。 */
+async function runCounted(repo: InMemoryRepository, disputes: Disputes) {
+  const countedRepo = countingProxy(repo);
+  const countedDisputes = countingProxy(disputes);
+  const result = await loadBonusCandidates(MONTH, NOW, "en", {
+    repo: countedRepo.proxy,
+    disputes: countedDisputes.proxy,
+    marketplace: {
+      getReliabilities: async (workerIds) =>
+        new Map(workerIds.map((id) => [id, { score: 80, factors: [] }])),
+    },
+  });
+  return { result, calls: { ...countedRepo.calls, ...countedDisputes.calls } };
+}
+
 async function saveJob(repo: InMemoryRepository, price: number): Promise<string> {
   const job: NewJob = {
     requesterId: "requester-1",
@@ -392,34 +408,22 @@ describe("loadBonusCandidates 不再整表读 Assignment（#3545）", () => {
     const seeded = await seedScenario(clock);
     const repo = seeded.repo;
     const disputes = seeded.disputes;
-    const countedRepo = countingProxy(repo);
-    const countedDisputes = countingProxy(disputes);
-    const run = async () => {
-      countedRepo.reset();
-      countedDisputes.reset();
-      const result = await loadBonusCandidates(MONTH, NOW, "en", {
-        repo: countedRepo.proxy,
-        disputes: countedDisputes.proxy,
-        marketplace: {
-          getReliabilities: async (workerIds) =>
-            new Map(workerIds.map((id) => [id, { score: 80, factors: [] }])),
-        },
-      });
-      return { result, calls: { ...countedRepo.calls, ...countedDisputes.calls } };
-    };
+    const run = () => runCounted(repo, disputes);
 
     const few = await run();
     // 整表读全部退场（#3620）：listJobs / listLedgerEntries / listAll（连
-    // 同 #3545 退场的 listAssignments）一次都不调。
+    // 同 #3545 退场的 listAssignments）一次都不调；GUARANTEE 的全户读
+    //（listLedgerEntriesForAccounts）也从 #3863 起退场。
     expect(few.calls.listJobs).toBeUndefined();
     expect(few.calls.listLedgerEntries).toBeUndefined();
     expect(few.calls.listAll).toBeUndefined();
     expect(few.calls.listAssignments).toBeUndefined();
+    expect(few.calls.listLedgerEntriesForAccounts).toBeUndefined();
     // 换上的窄读方法各恰好 1 次，除此之外没有别的查库。
     expect(few.calls).toEqual({
       listFinanceConfirmedRefundsBetween: 1,
       overturnedNoShowAssignmentIds: 1,
-      listLedgerEntriesForAccounts: 1,
+      listGuaranteeRefundEntriesBetween: 1,
       listAssignmentsForBonusMonth: 1,
       getJobsByIds: 1,
       listLedgerEntriesForJobs: 1,
@@ -431,8 +435,8 @@ describe("loadBonusCandidates 不再整表读 Assignment（#3545）", () => {
     // 100 条 12 月（目标月份之外）的 Job：完成单、Service Fee 分录与
     // GUARANTEE → REQUESTER:* 赔付都落在 12 月——时间一侧命中不了，
     // jobId / id 也不在任何窄读参数里。加上这些后再跑，窄读返回值里
-    // 没有它们（GUARANTEE 账户读按端口返回全部历史，月份由 server 层
-    // 筛，单独断言），查库次数不随全表行数增长（#1101），名单逐项不变。
+    // 没有它们（GUARANTEE 退款分录按当月窄读，12 月的赔付不在返回值
+    // 里，单独断言），查库次数不随全表行数增长（#1101），名单逐项不变。
     const noiseAt = new Date("2026-12-10T20:00:00.000Z");
     const noiseJobIds = new Set<string>();
     const noiseAssignmentIds: string[] = [];
@@ -507,8 +511,8 @@ describe("loadBonusCandidates 不再整表读 Assignment（#3545）", () => {
           captured.jobEntryJobIds = entries.map((entry) => entry.jobId);
           return entries;
         },
-        listLedgerEntriesForAccounts: async (accounts) => {
-          const entries = await repo.listLedgerEntriesForAccounts(accounts);
+        listGuaranteeRefundEntriesBetween: async (from, to) => {
+          const entries = await repo.listGuaranteeRefundEntriesBetween(from, to);
           captured.guaranteeEntryJobIds = entries.map((entry) => entry.jobId);
           return entries;
         },
@@ -544,10 +548,103 @@ describe("loadBonusCandidates 不再整表读 Assignment（#3545）", () => {
     expect(
       captured.overturnedIds.some((id) => noiseAssignmentIds.includes(id)),
     ).toBe(false);
-    // 前置：GUARANTEE 账户读确实读到了噪声分录（账户口径返回全部历史，
-    // 噪声不是没种上）——名单不变靠的是 server 层的月份过滤。
+    // GUARANTEE 退款分录按当月窄读（#3863）：只读到种子里 11 月的那一
+    // 笔（质保 Job g1），12 月的噪声赔付不在返回值里——名单不变不再靠
+    // server 层的月份过滤。先断言读到了当月那一笔，否定断言才不空过。
+    expect(captured.guaranteeEntryJobIds).toHaveLength(1);
     expect(
       captured.guaranteeEntryJobIds.some((jobId) => jobId !== undefined && noiseJobIds.has(jobId)),
-    ).toBe(true);
+    ).toBe(false);
+  });
+
+  // #3863：GUARANTEE 退款分录不再读全户历史（第八轮量级 6,042 条、只增
+  // 不减），改按当月时间窗窄读。别的月份的赔付与当月的同账户、同方向、
+  // 同样带 jobId，只有时间不同——改前的全户读会把它们全部读进来。
+  it("别的月份的 GUARANTEE 退款分录 100 条噪声：名单不变，按月窄读只调 1 次、传的是 NZ 本地当月的半开区间，GUARANTEE 全户读 0 次（#3863）", async () => {
+    const clock = new FakeClock(NOW);
+    const seeded = await seedScenario(clock);
+    const repo = seeded.repo;
+    const disputes = seeded.disputes;
+    const run = () => runCounted(repo, disputes);
+
+    const few = await run();
+
+    // 100 条噪声分四个时刻各 25 条：10 月、12 月，以及 NZ 月份窗口两端
+    // 之外的一刻——FROM 前一刻（NZ 10-31 23:59:59.999）与恰好 TO（NZ
+    // 12-01 00:00，按 UTC 看还在 11 月里）。
+    const noiseAts = [
+      OCTOBER_AT,
+      new Date("2026-12-10T20:00:00.000Z"),
+      new Date(FROM.getTime() - 1),
+      TO,
+    ];
+    const noiseJobIds = new Set<string>();
+    let noiseIndex = 0;
+    for (const at of noiseAts) {
+      for (let i = 0; i < 25; i += 1) {
+        const jobId = `noise-gua-${noiseIndex}`;
+        noiseIndex += 1;
+        noiseJobIds.add(jobId);
+        await repo.appendLedgerEntry({
+          at,
+          from: "GUARANTEE",
+          to: "REQUESTER:requester-1",
+          amount: 100,
+          jobId,
+          memo: "noise guarantee refund",
+        });
+      }
+    }
+    // 前置：噪声确实挂在 GUARANTEE 账户上（改前的全户读读得到全部
+    // 100 条，不是没种上）。
+    const accountWide = await repo.listLedgerEntriesForAccounts(["GUARANTEE"]);
+    expect(
+      accountWide.filter(
+        (entry) => entry.jobId !== undefined && noiseJobIds.has(entry.jobId),
+      ),
+    ).toHaveLength(100);
+
+    const many = await run();
+    expect(many.result).toEqual(few.result);
+    expect(many.calls).toEqual(few.calls);
+    // 新方法恰好 1 次；按账户读 GUARANTEE 一次都不调。
+    expect(many.calls.listGuaranteeRefundEntriesBetween).toBe(1);
+    expect(many.calls.listLedgerEntriesForAccounts).toBeUndefined();
+
+    // 窗口与另外两个按月窄读（Assignment、财务确认全退的 Dispute）是同
+    // 一个 NZ 本地月份半开区间 [FROM, TO)：换上记参数的窄读再跑一遍。
+    const guaranteeWindows: [Date, Date][] = [];
+    const assignmentWindows: [Date, Date][] = [];
+    const disputeWindows: [Date, Date][] = [];
+    const result = await loadBonusCandidates(MONTH, NOW, "en", {
+      repo: {
+        listAssignmentsForBonusMonth: async (opts) => {
+          assignmentWindows.push([opts.from, opts.to]);
+          return repo.listAssignmentsForBonusMonth(opts);
+        },
+        listGuaranteeRefundEntriesBetween: async (from, to) => {
+          guaranteeWindows.push([from, to]);
+          return repo.listGuaranteeRefundEntriesBetween(from, to);
+        },
+        getJobsByIds: (ids) => repo.getJobsByIds(ids),
+        listLedgerEntriesForJobs: (jobIds) => repo.listLedgerEntriesForJobs(jobIds),
+        listWorkersWithBan: (at) => repo.listWorkersWithBan(at),
+        listWorkerTierInputs: () => repo.listWorkerTierInputs(),
+        listTierRules: () => repo.listTierRules(),
+      },
+      disputes: {
+        listFinanceConfirmedRefundsBetween: async (from, to) => {
+          disputeWindows.push([from, to]);
+          return disputes.listFinanceConfirmedRefundsBetween(from, to);
+        },
+        overturnedNoShowAssignmentIds: (ids) =>
+          disputes.overturnedNoShowAssignmentIds(ids),
+      },
+      marketplace: makeSources(repo, disputes).marketplace,
+    });
+    expect(result).toEqual(few.result);
+    expect(guaranteeWindows).toEqual([[FROM, TO]]);
+    expect(assignmentWindows).toEqual([[FROM, TO]]);
+    expect(disputeWindows).toEqual([[FROM, TO]]);
   });
 });

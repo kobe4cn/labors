@@ -11495,6 +11495,136 @@ export function repositoryContract(
       ).resolves.toEqual([]);
     });
 
+    // #3863：奖金候选页的 GUARANTEE 退款分录按当月时间窗窄读，不再读
+    // GUARANTEE 账户的全部历史。口径与 core 条件 4 的质保一半逐条一致
+    //（app/core/bonus-candidates.ts）：from = GUARANTEE、to 以
+    // `REQUESTER:` 开头、带 jobId、at 落在半开区间 [from, to)。不该返回
+    // 的分录里，Recovery 记回（to = GUARANTEE）与返修费（to = PAYABLE）
+    // 带着同一个 jobId、落在同一个月，按账户读（#3574）会把它们带进来。
+    it("listGuaranteeRefundEntriesBetween：窗口内 GUARANTEE → REQUESTER:* 且带 jobId 的分录按 seq 升序返回；等于 from 命中，前一刻、等于 to、to = GUARANTEE、to 非 REQUESTER、无 jobId 的不返回（#3863）", async () => {
+      const from = new Date("2026-10-31T11:00:00.000Z");
+      const to = new Date("2026-11-30T11:00:00.000Z");
+      const inWindow = new Date("2026-11-15T20:00:00.000Z");
+      const append = (entry: {
+        at: Date;
+        from: string;
+        to: string;
+        jobId?: string;
+        memo: string;
+      }) =>
+        repo.appendLedgerEntry({ amount: 1_000, ...entry } satisfies NewLedgerEntry);
+
+      // 先写窗口中段的一条，再写恰好等于 from 的一条：at 的先后与写入
+      // 先后相反，返回顺序必须是 seq 升序（= 写入顺序），不是按 at 排。
+      const middle = await append({
+        at: inWindow,
+        from: "GUARANTEE",
+        to: "REQUESTER:requester-1",
+        jobId: "job-mid",
+        memo: "guarantee refund",
+      });
+      // 恰好等于 from：命中（半开区间的左端）。
+      const atFrom = await append({
+        at: from,
+        from: "GUARANTEE",
+        to: "REQUESTER:requester-1",
+        jobId: "job-edge",
+        memo: "guarantee refund at from",
+      });
+      // 窗口内最后一刻（to - 1ms）：命中。
+      const lastMoment = await append({
+        at: new Date(to.getTime() - 1),
+        from: "GUARANTEE",
+        to: "REQUESTER:requester-1",
+        jobId: "job-last",
+        memo: "guarantee refund before to",
+      });
+      // 前一刻（from - 1ms）：窗口外。
+      const beforeFrom = await append({
+        at: new Date(from.getTime() - 1),
+        from: "GUARANTEE",
+        to: "REQUESTER:requester-1",
+        jobId: "job-before",
+        memo: "guarantee refund before from",
+      });
+      // 恰好等于 to：窗口外（< 不是 ≤）。
+      const atTo = await append({
+        at: to,
+        from: "GUARANTEE",
+        to: "REQUESTER:requester-1",
+        jobId: "job-at-to",
+        memo: "guarantee refund at to",
+      });
+      // to = GUARANTEE：质保赔付同刻的 Recovery 记回，带同一个 jobId。
+      const recovery = await append({
+        at: inWindow,
+        from: "RECOVERY:worker-1",
+        to: "GUARANTEE",
+        jobId: "job-gua",
+        memo: "recovery for guarantee payout",
+      });
+      // to 非 REQUESTER：平台出资返修费，带 jobId。
+      const repair = await append({
+        at: inWindow,
+        from: "GUARANTEE",
+        to: "PAYABLE:worker-1",
+        jobId: "job-repair",
+        memo: "repair fee payout",
+      });
+      // to 只是 REQUESTER、不带冒号的近形账户名。
+      const lookalike = await append({
+        at: inWindow,
+        from: "GUARANTEE",
+        to: "REQUESTER",
+        jobId: "job-lookalike",
+        memo: "lookalike requester account",
+      });
+      // 无 jobId。
+      const noJob = await append({
+        at: inWindow,
+        from: "GUARANTEE",
+        to: "REQUESTER:requester-1",
+        memo: "guarantee refund without job",
+      });
+      // from 不是 GUARANTEE：托管资金全退 SECURED → REQUESTER:*，带
+      // jobId、同在窗口内。
+      const securedRefund = await append({
+        at: inWindow,
+        from: "SECURED:job-sec",
+        to: "REQUESTER:requester-1",
+        jobId: "job-sec",
+        memo: "full refund from secured",
+      });
+
+      // 前置：十条都写进去了（不返回不是因为没写上）。
+      const all = await repo.listLedgerEntries();
+      expect(all).toHaveLength(10);
+
+      // 与「整表读后按口径过滤」逐条一致（含顺序）。
+      const result = await repo.listGuaranteeRefundEntriesBetween(from, to);
+      expect(result).toEqual(
+        all.filter(
+          (e) =>
+            e.from === "GUARANTEE" &&
+            e.to.startsWith("REQUESTER:") &&
+            e.jobId !== undefined &&
+            from <= e.at &&
+            e.at < to,
+        ),
+      );
+      // 只有窗口内的三条，按 seq 升序；前一刻、恰好 to、Recovery 记回、
+      // 返修费、近形账户、无 jobId、SECURED 全退七条都不在。
+      expect(result.map((e) => e.id)).toEqual([middle.id, atFrom.id, lastMoment.id]);
+      expect(result).toEqual([middle, atFrom, lastMoment]);
+
+      // 窗口挪到没有分录的三天（from + 2 天起）：返回 []，窗口确实生效。
+      const emptyFrom = new Date(from.getTime() + 2 * 86_400_000);
+      const emptyTo = new Date(from.getTime() + 3 * 86_400_000);
+      await expect(
+        repo.listGuaranteeRefundEntriesBetween(emptyFrom, emptyTo),
+      ).resolves.toEqual([]);
+    });
+
     // #1017：Additional Bonus 记录与账本条目同一事务写入。fake 不查
     // 外键、PG 查，所以先建 worker 和 operator 两个用户；失败回滚不在
     // 契约里测（注入手段两边不同），fake 在 app/core/fakes.test.ts、

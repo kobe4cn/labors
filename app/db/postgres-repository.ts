@@ -4229,6 +4229,31 @@ export class PostgresRepository implements Repository {
     return rows.map(ledgerEntryFromRow);
   }
 
+  async listGuaranteeRefundEntriesBetween(
+    from: Date,
+    to: Date,
+  ): Promise<LedgerEntry[]> {
+    // 口径见端口注释（#3863）。from_account 等值走现有的
+    // ledger_entries_from_account_seq_idx，窗口与其余条件在读到的行上
+    // 过滤：本票不加迁移、没有按时间的索引，GUARANTEE 的 from 侧历史
+    // 条目仍要过一遍，但 to = GUARANTEE 的 Recovery 记回不再读，传回
+    // 调用方的只剩窗口内的行。窗口用 gte / lt，不是 lte。
+    const rows = await this.db
+      .select()
+      .from(schema.ledgerEntries)
+      .where(
+        and(
+          eq(schema.ledgerEntries.fromAccount, "GUARANTEE"),
+          like(schema.ledgerEntries.toAccount, "REQUESTER:%"),
+          isNotNull(schema.ledgerEntries.jobId),
+          gte(schema.ledgerEntries.at, from),
+          lt(schema.ledgerEntries.at, to),
+        ),
+      )
+      .orderBy(schema.ledgerEntries.seq);
+    return rows.map(ledgerEntryFromRow);
+  }
+
   async listGatewayRefundEntryIds(): Promise<Set<string>> {
     // 三路再合并：差额记录与退款记录都可能单独存在（#1036）；拆分路径
     // 只写 parts，合计到分录金额的也算已处理（#2088）——parts 那路按

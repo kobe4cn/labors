@@ -870,9 +870,10 @@ describe("代码约定：挑当前 Assignment 不许只用 abandonedAt === undef
 // 「到期规则与奖金候选页不整表读」的正向清单（#3615 拆 6）：#3618–#3621
 // 把调度空闲一轮要读的数据全部改成按状态 / 按单 / 按账户的窄查询后，
 // 这些文件不得退回整表读——出现 listJobs( 或 listLedgerEntries( 即失败；
-// bonus-candidates.server.ts 是清单里唯一还允许清一类账户整读的取数
-// 模块（listLedgerEntriesForAccounts），连 listAll( 这种「全表不分型」
-// 的读法也不许有，所以只对它多挡一条。#3578 的全仓整表读账本约定已经
+// bonus-candidates.server.ts 曾是清单里唯一还读一类账户全部历史的取数
+// 模块（listLedgerEntriesForAccounts 读 GUARANTEE，#3863 起改为按月
+// 窄读），连 listAll( 这种「全表不分型」的读法也不许有，所以只对它多挡
+// 一条。#3578 的全仓整表读账本约定已经
 // 挡了 listLedgerEntries(，这里再留一份清单是防以后有人把这些文件加进
 // 那边的豁免名单（两边独立生效）。
 const RULE_NO_FULL_SCAN_FILES = new Map<string, string>([
@@ -1002,7 +1003,7 @@ describe("代码约定：到期规则与奖金候选页不整表读（#3615）",
       expected: [],
     },
     {
-      label: "listLedgerEntriesForAccounts(（bonus-candidates 的窄读口径）→ 不算",
+      label: "listLedgerEntriesForAccounts(（按账户的窄查询名）→ 不算",
       path: "app/operator/bonus-candidates.server.ts",
       source:
         "const entries = await sources.repo.listLedgerEntriesForAccounts(['GUARANTEE']);",
