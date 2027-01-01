@@ -497,6 +497,25 @@ describe("/operator/workers loader：?q= 搜索（#3806）", () => {
       expect(counted.calls.searchWorkersWithBan).toBe(1);
       // countingProxy 只给调用过的方法记键：没调过就是 undefined。
       expect(counted.calls.listWorkersWithBan ?? 0).toBe(0);
+
+      // 不随 Worker 数增长（#1101）：多两个名字同样命中的 Worker 再搜一次，
+      // 命中行从 1 行变 3 行，仓储上的整张调用表不变（搜索后没有逐行补查）。
+      // 造数也经过计数代理：清零后再跑 loader。
+      const callsWithOneMatch = { ...counted.calls };
+      for (const [id, phone, displayName] of [
+        ["worker-4", "+64210000007", "Alice Cooper"],
+        ["worker-5", "+64210000008", "Malice"],
+      ] as const) {
+        await state.repo!.createUser({ id, phone, role: "worker", displayName });
+      }
+      counted.reset();
+      const wider = await runSearchLoader(route, cookie, { rawQ: "alice" });
+      expect(wider.rows.map((row) => row.id)).toEqual([
+        "worker-2",
+        "worker-4",
+        "worker-5",
+      ]);
+      expect(counted.calls).toEqual(callsWithOneMatch);
     },
   );
 
