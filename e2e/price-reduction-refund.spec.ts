@@ -329,7 +329,7 @@ test("场景：降价退款派发失败后 Stripe 后台直接退了，降价卡
     });
 
     // ---- en：同一行显示 Refunded directly in Stripe NZ$10.50，没有
-    // Not refunded automatically ----
+    // Will not be refunded automatically ----
     await switchLang(page, "en", detailPath);
     const enCard = page
       .getByRole("heading", { name: "Price reduction refunds", exact: true })
@@ -340,7 +340,7 @@ test("场景：降价退款派发失败后 Stripe 后台直接退了，降价卡
       .locator("..");
     await expect(enJobPriceRow).toContainText("Refunded directly in Stripe");
     await expect(enJobPriceRow).toContainText(nzd(PRICE_DIFF));
-    await expect(enCard).not.toContainText("Not refunded automatically");
+    await expect(enCard).not.toContainText("Will not be refunded automatically");
     const enBody = await page.locator("body").innerText();
     expect(enBody).not.toContain("Commission");
     expect(enBody).not.toContain("Dispute");
