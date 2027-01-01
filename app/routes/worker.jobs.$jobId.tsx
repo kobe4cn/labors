@@ -578,10 +578,15 @@ export async function action({ request, params }: Route.ActionArgs) {
       // 已经提交、之后的步骤还可能抛错（仓库层提交后发 NOTIFY、连接在
       // 回包前断开），这时抛错的这个人其实已经抢到。core 里提交后的通知
       // 步骤自己兜住了，这里兜剩下的。先看这张单的 Assignment 归属：
-      // 是当前 Worker 的就按成功路径处理（302 到他的 Assignment），不然
-      // 抢赢的人会以为没抢到；不是他的（或没有在用的 Assignment）才回
-      // 409 taken。getAssignmentForJob 只取在用的那条，放弃过的旧记录
-      // 不会把别人认成抢赢的人。
+      // 是当前 Worker 的、而且还是在用的 grabbed，才按成功路径处理
+      //（302 到他的 Assignment），不然抢赢的人会以为没抢到；其余（不是
+      // 他的、没有 Assignment、或不是 grabbed）回 409 taken。
+      // getAssignmentForJob 取 abandonedAt 为空的最后一条，不只是「在用
+      // 的那条」：Worker 放弃过的旧行写了 abandonedAt，不会把别人认成抢赢
+      // 的人；但他以前在本单被判 No-show 的行（withdrawn + noShowAt、不写
+      // abandonedAt）不会被跳过——重读 Job 与查归属是两次独立读取，现在
+      // 的持有人恰好在两次之间放弃时，查询会退回到那条 No-show 行
+      //（#3899）。所以光比 workerId 不够。
       let assignment: Awaited<ReturnType<typeof marketplace.getAssignmentForJob>>;
       try {
         assignment = await marketplace.getAssignmentForJob(params.jobId);
@@ -594,7 +599,10 @@ export async function action({ request, params }: Route.ActionArgs) {
         }
         throw ownerLookupError;
       }
-      if (assignment?.workerId === user.id) {
+      if (
+        assignment?.workerId === user.id &&
+        assignment.status === "grabbed"
+      ) {
         // 提交前 Job 就是 grabbed：他本来就持有这张单（重复提交、503
         // 后重试），这次没有东西出错，不记日志。提交前不是 grabbed 才是
         // 「本次抢单已提交、之后出错」：原因只进服务端日志

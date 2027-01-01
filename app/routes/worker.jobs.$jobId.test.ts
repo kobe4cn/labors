@@ -24,7 +24,7 @@ import { DEFAULT_TIER_RULES } from "../core/tier";
 import { roundDistanceKm } from "../core/distance-rounding";
 import { haversineKm } from "../core/geo";
 import { lookupSuburb } from "../core/nz-suburbs";
-import type { Job } from "../core/ports";
+import type { Assignment, Job } from "../core/ports";
 import {
   InMemoryTranslationCache,
   RecordingTranslator,
@@ -2977,17 +2977,34 @@ describe("/worker/jobs/:jobId action：抢单", () => {
 
   /**
    * 把 server 上的 marketplace 换成「grab 先真写（Assignment 已提交）再抛
-   * error」的那一份（#3874 的用例）：只替换成 reject 的话 Assignment 根本
-   * 没建，到不了「已提交」的状态。传 lookupFailure 时，提交之后查
-   * Assignment 归属的那一次以它失败。要在 loadRoutes() 之后调用（它会
-   * resetModules），返回 restore。
+   * error」的那一份（#3874、#3899 的用例）：只替换成 reject 的话
+   * Assignment 根本没建，到不了「已提交」的状态。传 lookupFailure 时，
+   * 提交之后 action 自己查 Assignment 归属的那一次以它失败。hooks 是
+   * #3899 竞态形态用的两个改法（都不传时同上）：
+   * - commit：真正的提交（grab 的实参原样带入），默认照真实 grab 由
+   *   当前 Worker 抢到。
+   * - lookup：提交之后 action 自己查归属的那一次交给它（real 是真实
+   *   查询）。
+   * 要在 loadRoutes() 之后调用（它会 resetModules），返回 restore。
    */
   async function stubGrabCommittedThenThrows(
     error: unknown,
     lookupFailure?: unknown,
+    hooks: {
+      commit?: (
+        marketplace: Marketplace,
+        args: Parameters<Marketplace["grab"]>,
+      ) => Promise<unknown>;
+      lookup?: (
+        real: Marketplace["getAssignmentForJob"],
+        args: Parameters<Marketplace["getAssignmentForJob"]>,
+      ) => Promise<Assignment | undefined>;
+    } = {},
   ): Promise<() => void> {
     const server = await import("../core/marketplace.server");
     const original = server.getServerMarketplace;
+    const commit =
+      hooks.commit ?? ((marketplace, args) => marketplace.grab(...args));
     const spy = vi
       .spyOn(server, "getServerMarketplace")
       .mockImplementation(() => {
@@ -2996,11 +3013,13 @@ describe("/worker/jobs/:jobId action：抢单", () => {
         // 请求内有效，不跨请求。
         let committed = false;
         let lookupsAfterCommit = 0;
+        const real: Marketplace["getAssignmentForJob"] = (jobId) =>
+          marketplace.getAssignmentForJob(jobId);
         return {
           ...marketplace,
           // 先真写（Assignment 提交），再模拟提交后的步骤抛错。
           grab: async (...args: Parameters<Marketplace["grab"]>) => {
-            await marketplace.grab(...args);
+            await commit(marketplace, args);
             committed = true;
             throw error;
           },
@@ -3008,23 +3027,24 @@ describe("/worker/jobs/:jobId action：抢单", () => {
           // 都走 commands.getJob / visibleJobAndAssignment）。提交之后查
           // 两次：第 1 次是 catch 里重读 Job 带的（commands.getJob →
           // visibleJobAndAssignment），第 2 次才是 action 自己查归属——
-          // 只让第 2 次失败，不然错误会从重读那条已有的分支出去，测不到
+          // 只让第 2 次变，不然错误会从重读那条已有的分支出去，测不到
           // 归属查询的处理。
-          ...(lookupFailure === undefined
-            ? {}
-            : {
-                getAssignmentForJob: (
-                  ...args: Parameters<Marketplace["getAssignmentForJob"]>
-                ) => {
-                  if (committed) {
-                    lookupsAfterCommit += 1;
-                    if (lookupsAfterCommit >= 2) {
-                      return Promise.reject(lookupFailure);
-                    }
-                  }
-                  return marketplace.getAssignmentForJob(...args);
-                },
-              }),
+          getAssignmentForJob: (
+            ...args: Parameters<Marketplace["getAssignmentForJob"]>
+          ) => {
+            if (committed) {
+              lookupsAfterCommit += 1;
+              if (lookupsAfterCommit >= 2) {
+                if (hooks.lookup !== undefined) {
+                  return hooks.lookup(real, args);
+                }
+                if (lookupFailure !== undefined) {
+                  return Promise.reject(lookupFailure);
+                }
+              }
+            }
+            return real(...args);
+          },
         };
       });
     return () => spy.mockRestore();
@@ -3244,6 +3264,89 @@ describe("/worker/jobs/:jobId action：抢单", () => {
     expect(assignments).toHaveLength(1);
     expect(assignments[0].workerId).toBe("worker-1");
     expect(assignments[0].jobId).toBe(job.id);
+  });
+
+  // #3899（#3895 审核）：重读 Job 和查归属是两次独立读取，归属不能只看
+  // workerId。当前 Worker 以前在这张单上被判过 No-show（withdrawn +
+  // noShowAt、不写 abandonedAt 的旧行），现在的持有人恰好在两次读取之间
+  // 放弃：currentAssignmentForJob 跳过放弃行，退回到那条 No-show 行。只比
+  // workerId 会把他 302 到一条已撤回的 Assignment，还多记一条误报的
+  // 「committed but failed afterwards」；归属还得是在用的 grabbed 才算他
+  // 抢到的，否则按「不是他抢到的」回 409 taken。No-show 行只能在归属查询
+  // 上伪造：真给当前 Worker 在仓储里写一条，commands.grab 先过
+  // grabBlockersFor 就抛 noShowOnThisJob，到不了这个分支。
+  it("grab 出错、重读是 grabbed，但归属查询退回到当前 Worker 的 No-show 旧行（withdrawn + noShowAt）：409 taken，不 302 到已撤回的 Assignment、不记 committed 日志（#3899）", async () => {
+    const { detail, commitLogin } = await loadRoutes();
+    await seedWorkerRouteUsers(workerRouteState.repo!);
+    const job = await seedOpenJob(workerRouteState.repo!);
+    const cookie = await commitLogin(new Request("http://x/"), "worker-1");
+    const noShowAt = new Date("2027-01-10T10:00:00Z");
+    // action 自己那次归属查询交出去的行（下面断言它确实交出去了）。
+    let ownerRow: Assignment | undefined;
+    const restore = await stubGrabCommittedThenThrows(
+      afterCommitError,
+      undefined,
+      {
+        // 别人真持有这张单，随后当前 Worker 的 grab 以普通错误失败（不用
+        // 忙错误，免得走 503）。
+        commit: async (_marketplace, [, jobId]) => {
+          await workerRouteState.repo!.claimJob(
+            jobId,
+            "worker-2",
+            new Date("2027-01-10T09:00:00Z"),
+          );
+        },
+        lookup: async (real, [jobId]) => {
+          const held = await real(jobId);
+          if (held === undefined) {
+            throw new Error("worker-2 持有的 Assignment 意外查不到");
+          }
+          // 以真实持有的那条为底，改成当前 Worker 的 No-show 行。
+          ownerRow = {
+            ...held,
+            workerId: "worker-1",
+            status: "withdrawn",
+            noShowAt,
+          };
+          return ownerRow;
+        },
+      },
+    );
+    const logged = vi.spyOn(console, "error").mockImplementation(() => {});
+
+    try {
+      const result = (await detail.action(
+        actionArgs(job.id, { Cookie: cookie }, { form: GRAB_FORM }),
+      )) as { data: Record<string, unknown>; init: ResponseInit };
+
+      // stub 确实生效：归属判定拿到的是当前 Worker 的 No-show 行
+      //（withdrawn + noShowAt、没有 abandonedAt，currentAssignmentForJob
+      // 不会跳过它）。
+      expect(ownerRow?.workerId).toBe("worker-1");
+      expect(ownerRow?.status).toBe("withdrawn");
+      expect(ownerRow?.noShowAt?.getTime()).toBe(noShowAt.getTime());
+      expect(ownerRow?.abandonedAt).toBeUndefined();
+      // 不是他抢到的：409 taken，不是 302 到那条已撤回的 Assignment。
+      expect(result).not.toBeInstanceOf(Response);
+      expect(result.init.status).toBe(409);
+      expect(result.data).toEqual({ taken: true });
+      // 提交前 Job 是 open，不加状态检查的话这里会误记一条「grab …
+      // committed but failed afterwards」；这次抢单没有提交，一条 error
+      // 日志都不记。
+      expect(logged).toHaveBeenCalledTimes(0);
+    } finally {
+      logged.mockRestore();
+      restore();
+    }
+    // 判定不动任何状态：Job 仍由 worker-2 持有，Assignment 只有他那一条。
+    expect((await workerRouteState.repo!.getJob(job.id))?.status).toBe(
+      "grabbed",
+    );
+    const assignments = await workerRouteState.repo!.listAssignments();
+    expect(assignments).toHaveLength(1);
+    expect(assignments[0].workerId).toBe("worker-2");
+    expect(assignments[0].jobId).toBe(job.id);
+    expect(assignments[0].status).toBe("grabbed");
   });
 
   // #1415：取消 / 过期的单不是「被抢走」——Core 的 grab 对一切非 open 的
