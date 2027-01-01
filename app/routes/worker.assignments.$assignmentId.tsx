@@ -516,11 +516,10 @@ export async function loader({ request, params }: Route.LoaderArgs) {
   }
   // 最后一条 Variation 到期未付款（#3763）：Requester 批准后未在期限内
   // 付款，业务处理同拒绝（ADR 0018），页面显示「已过期（未付款）」卡。
-  // 与上面的 rejectedVariation 各自独立下发：Core 还没放开（
-  // latestVariationCountsAsRejected 只认 rejected，#3762 才改），现在
-  // 只有一个为 true；#3762 放开后 expiredUnpaid 两个都为 true，卡片
-  // 显隐靠组件里的互斥条件，免责退出区块自动挂到新卡片上，本文件
-  // 不用再改。
+  // 与上面的 rejectedVariation 各自独立下发：到期未付款同拒绝，
+  // latestVariationCountsAsRejected 对 expiredUnpaid 也返回 true（#3762），
+  // 所以 expiredUnpaid 两个都为 true，卡片显隐靠组件里的互斥条件，
+  // 免责退出区块自动挂到新卡片上。
   const expiredUnpaidVariation =
     assignment.status === "checkedIn" &&
     latestVariation?.status === "expiredUnpaid";
@@ -3184,9 +3183,9 @@ export default function WorkerAssignmentPage() {
           视为拒绝（调度还没推进）：补一句说明；完工表单照常显示、提交
           能走通（#812），不再提示「稍后刷新」。普通表单、不采集定位
           （退出不涉及照片 / 到场）。最后一条是 expiredUnpaid 时让位给
-          下面的「已过期（未付款）」卡片（#3763）——#3762 放开 Core 后
-          rejectedVariation 对 expiredUnpaid 也为 true，不加这个条件两张
-          卡会同时出现。 */}
+          下面的「已过期（未付款）」卡片（#3763）——rejectedVariation 对
+          expiredUnpaid 也为 true（#3762），不加这个条件两张卡会同时
+          出现。 */}
       {rejectedVariation && !expiredUnpaidVariation && (
         <Card>
           <h3 className="text-base font-semibold">
@@ -3216,9 +3215,9 @@ export default function WorkerAssignmentPage() {
           期限内付款（expiredUnpaid，写入在 #3762），业务处理同拒绝
           （ADR 0018）。本票只显示状态与说明，不带金额操作；免责退出
           区块与被拒卡片同口径、只在 rejectedVariation 为 true 时显示
-          （Core 放开前为 false，sandcastle:decided）——#3762 放开后
-          latestVariationCountsAsRejected 对 expiredUnpaid 返回 true，
-          这里自动出现按钮、上面的被拒卡片让位，本文件不用再改。
+          （sandcastle:decided）——latestVariationCountsAsRejected 对
+          expiredUnpaid 返回 true（#3762），这里自动出现按钮、上面的
+          被拒卡片让位。
           pendingVariation 此时为 null：完工凭证与提出 Variation 表单
           照常显示，同 rejected。 */}
       {expiredUnpaidVariation && (

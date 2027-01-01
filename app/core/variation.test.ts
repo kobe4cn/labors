@@ -213,6 +213,23 @@ describe("variationCapExceeded（#642，规则定于 #530）", () => {
     ];
     expect(variationCapExceeded(JOB_PRICE, variations, JOB_PRICE)).toBe(false);
   });
+
+  // VAR-009（#3688，ADR 0018「期限」）：到期未付款与 rejected 同口径，
+  // 不计入累计上限。
+  it("expiredUnpaid 不计入（与 rejected 一致）：到期未付款的金额再大也不占累计", () => {
+    const variations = [
+      variation("expiredUnpaid", { amount: 50_000 }),
+      variation("rejected", { amount: 9_999 }),
+    ];
+    expect(variationCapExceeded(JOB_PRICE, variations, JOB_PRICE)).toBe(false);
+    // 仍计入的只有 approved / pending：与 rejected 混在一起时口径相同
+    const counted = [
+      variation("expiredUnpaid", { amount: 6_000 }),
+      variation("approved", { amount: 3_000 }),
+    ];
+    expect(variationCapExceeded(JOB_PRICE, counted, 7_000)).toBe(false);
+    expect(variationCapExceeded(JOB_PRICE, counted, 7_001)).toBe(true);
+  });
 });
 
 describe("variationServiceFee（#400 拆 1/2）", () => {
@@ -239,7 +256,7 @@ const PROPOSED_AT = new Date("2026-12-08T10:00:00.000Z");
 
 /** 一条 Variation：终态的 respondedAt 取 proposedAt；默认 2_000、PROPOSED_AT。 */
 function variation(
-  status: "pending" | "approved" | "rejected",
+  status: "pending" | "approved" | "rejected" | "expiredUnpaid",
   { amount = 2_000, proposedAt = PROPOSED_AT }: {
     amount?: number;
     proposedAt?: Date;
@@ -262,7 +279,9 @@ function assignmentWith(variations: Assignment["variations"]): Assignment {
 describe("respondToLatestVariation（#400 拆 1/2）", () => {
   const RESPONDED_AT = new Date("2026-12-08T11:30:00.000Z");
 
-  it.each(["approved", "rejected"] as const)(
+  // expiredUnpaid 是 VAR-009（#3688）加的第三种终态：到期推进与提交完工
+  // 凭证把「已批准未付款」的超时 pending 写成它。
+  it.each(["approved", "rejected", "expiredUnpaid"] as const)(
     "最后一条 pending 改为 %s 并写 respondedAt：其余字段、之前的条目、条数与 Assignment 状态都不变，不改入参",
     (status) => {
       const assignment = assignmentWith([
@@ -426,12 +445,26 @@ describe("latestVariationCountsAsRejected（#403 拆 1/2）", () => {
     ).toBe(true);
   });
 
-  it("状态不是 checkedIn（如 evidenceSubmitted）：false，即使最后一条是 rejected", () => {
-    const assignment: Assignment = {
-      ...assignmentWith([variation("rejected")]),
-      status: "evidenceSubmitted",
-    };
-    expect(latestVariationCountsAsRejected(assignment, DUE_AT)).toBe(false);
+  // VAR-009（#3688）：到期未付款的业务处理同拒绝，Worker 同样可以免责
+  // 退出——去掉这个分支、只认 rejected，这里会红（worker 详情页的免责
+  // 退出区块也随之不放开）。
+  it("最后一条 expiredUnpaid：true（到期未付款同拒绝，#3762）", () => {
+    expect(
+      latestVariationCountsAsRejected(
+        assignmentWith([variation("expiredUnpaid")]),
+        DUE_AT,
+      ),
+    ).toBe(true);
+  });
+
+  it("状态不是 checkedIn（如 evidenceSubmitted）：false，即使最后一条是 rejected 或 expiredUnpaid", () => {
+    for (const status of ["rejected", "expiredUnpaid"] as const) {
+      const assignment: Assignment = {
+        ...assignmentWith([variation(status)]),
+        status: "evidenceSubmitted",
+      };
+      expect(latestVariationCountsAsRejected(assignment, DUE_AT)).toBe(false);
+    }
   });
 
   it("多条 variations 只看最后一条：早一条 rejected、最后一条 pending 未超时，false", () => {

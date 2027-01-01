@@ -75,8 +75,9 @@ export function validateVariationInput(
  * 已批准 + 待批准 + 本笔追加金额（只算 Job 价格部分，不含 Service
  * Fee——ADR 0004 价格分列）不得超过该 Job 的 Job 价格；正好等于
  * 放行，超 1 分即超限。已拒绝的不计入（含超时经 autoRejectVariationDue
- * 视为拒绝的：到期推进写成 rejected，按 status 判断即可）。纯函数
- * 不改入参。
+ * 视为拒绝的：到期推进写成 rejected，按 status 判断即可）。到期未付款
+ *（expiredUnpaid，VAR-009）同拒绝不计入：业务处理同拒绝（ADR 0018
+ *「期限」），这笔追加不会付款，不占累计。纯函数不改入参。
  */
 export function variationCapExceeded(
   jobPrice: Cents,
@@ -85,7 +86,7 @@ export function variationCapExceeded(
 ): boolean {
   let cumulative = extra;
   for (const { amount, status } of variations) {
-    if (status !== "rejected") {
+    if (status !== "rejected" && status !== "expiredUnpaid") {
       cumulative += amount;
     }
   }
@@ -110,12 +111,14 @@ export function variationServiceFee(
  * 批准 / 拒绝待批准的 Variation（#400 拆 1/2）：把最后一条 pending
  * （只有最后一条可能是 pending，见 hasPendingVariation）改成给定
  * 状态并写 respondedAt = now；条数、其余字段与 Assignment 状态都不变。
+ * approved / rejected 由 Requester 的回应写；expiredUnpaid 由到期推进与
+ * 提交完工凭证写（已批准但窗口内没到账的 pending，VAR-009 #3688）。
  * 纯函数不改入参。最后一条不是 pending 是调用方的编程错误（命令层
  * 先过 ensureVariationRespondable），抛错而不是静默改写历史条目。
  */
 export function respondToLatestVariation(
   assignment: Assignment,
-  status: "approved" | "rejected",
+  status: "approved" | "rejected" | "expiredUnpaid",
   now: Date,
 ): Assignment {
   const variations = [...assignment.variations];
@@ -131,7 +134,8 @@ export function respondToLatestVariation(
 
 /**
  * Requester 回应 Variation 的窗口：提出后 2 小时未回应，由
- * advanceToNow 的 autoRejectVariationDue 视为拒绝（#400 拆 2/2）。
+ * advanceToNow 的 autoRejectVariationDue 视为拒绝（#400 拆 2/2）；期间
+ * 批准了但补付没到账的，同一时刻写成 expiredUnpaid（VAR-009，#3688）。
  */
 export const VARIATION_RESPONSE_WINDOW_MS = 2 * 3600_000;
 
@@ -153,7 +157,8 @@ export function isVariationExpired(a: Assignment, now: Date): boolean {
 /**
  * 最后一条 Variation 是否算作被拒（#403 拆 1/2 免责退出的前提，口径
  * 照 acceptance.ts 的 ensureWithdrawable）：Assignment 仍是 checkedIn，
- * 且最后一条是 rejected——或仍是 pending 但已超时（isVariationExpired
+ * 且最后一条是 rejected 或 expiredUnpaid（到期未付款同拒绝，ADR 0018
+ *「期限」，VAR-009 #3688）——或仍是 pending 但已超时（isVariationExpired
  * 的「视为拒绝」，decided：超时还没被 advanceToNow 推进的也能退）。
  * 没有 Variation、最后一条是 approved、pending 未超时、状态不是
  * checkedIn 都返回 false。路由层 catch Core 的错后用它把失败映射成
@@ -169,6 +174,7 @@ export function latestVariationCountsAsRejected(
   const last = a.variations[a.variations.length - 1];
   return (
     last?.status === "rejected" ||
+    last?.status === "expiredUnpaid" ||
     (last?.status === "pending" && isVariationExpired(a, now))
   );
 }
