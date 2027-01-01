@@ -737,7 +737,11 @@ const GUARD_RUNBOOK_ITEMS = [
     text: "只含字母、数字、连字符",
   },
   { item: "被拒不连库", text: "其余一律拒绝，不建连接" },
-  { item: "原因里不带账号密码", text: "不带账号密码" },
+  {
+    item: "pg 解析前会先改写的连接串也拒绝",
+    text: "带空格或不完整百分号编码的连接串（pg解析前会先改写它",
+  },
+  { item: "原因里不带账号密码", text: "最多带主机名，不带账号密码" },
   {
     item: "其余压测脚本还没有这道检查",
     text: "`bench-requester-lists.ts`、`bench-scheduler-bonus.ts`还没有这道检查（#3913）",
@@ -868,6 +872,21 @@ describe("docs/runbook.md 的「清库护栏」（#3900 验收标准 3）", () =
     expect(missingGuardRunbookItems("")).toEqual(
       GUARD_RUNBOOK_ITEMS.map((entry) => entry.item),
     );
+  });
+
+  it("「pg 解析前会先改写的连接串也拒绝」：runbook 和 scripts/bench-db-guard.ts 同进同退", () => {
+    const guard = readFileSync(
+      new URL("../scripts/bench-db-guard.ts", import.meta.url),
+      "utf8",
+    );
+    const CHECK = "PG_REWRITES_BEFORE_PARSE.test(";
+    expect(guard.split(CHECK).length - 1, "护栏里的改写检查要恰好一处").toBe(
+      1,
+    );
+    expect(
+      guardRunbookText().includes(squash("pg解析前会先改写它")),
+      "护栏拒绝 pg 会先改写的连接串时 runbook 要写上；护栏不再检查时这句要删",
+    ).toBe(guard.includes(`${CHECK}url)`));
   });
 
   it("旧说法「没有时清空当前库的全部业务表」不再出现", () => {

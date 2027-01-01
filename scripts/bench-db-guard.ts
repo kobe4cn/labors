@@ -31,14 +31,24 @@ const CONSEQUENCE =
   "压测会在连到的实例上建临时库或清空当前库、跑 migration、插入上百个用户，只允许连本机（localhost、127.0.0.1、::1、unix socket）或沙箱里的数据库服务主机。";
 
 /**
+ * pg-connection-string 解析前会先改写连接串的条件（照抄它的判断）：含空
+ * 格，或有 % 后面不是两位十六进制。改写（encodeURI）会把已有的百分号编码
+ * 再编码一次，%2Fvar%2Frun 变成字面的 "%2Fvar%2Frun"、制表符留在主机里，
+ * pg 实际连的主机和按原串算出来的不是同一个。护栏不去复刻这次改写，这样
+ * 的串一律拒绝。
+ */
+const PG_REWRITES_BEFORE_PARSE = / |%[^a-f0-9]|%[a-f0-9][^a-f0-9]/i;
+
+/**
  * pg 实际会连的主机。取法照 pg-connection-string 的 parse（它只是 pg 的
  * 间接依赖，这里不能 import）：socket: 形式取路径；否则查询参数 host 优先
  * （给多次时后者覆盖前者），没有才取 URL 主机；都为空时 pg 读 PGHOST，
- * 再没有就是默认的 unix socket。
+ * 再没有就是默认的 localhost。
  */
 function pgHost(parsed: URL, env: BenchDbEnv): string {
   if (parsed.protocol === "socket:") {
-    return decodeURI(parsed.pathname);
+    // 没写路径（socket:?db=x）时主机是空的，pg 同样退回 PGHOST。
+    return decodeURI(parsed.pathname) || env.PGHOST || "";
   }
   const queryHosts = parsed.searchParams.getAll("host");
   const queryHost = queryHosts[queryHosts.length - 1];
@@ -55,6 +65,7 @@ function pgHost(parsed: URL, env: BenchDbEnv): string {
  * 原因（只带主机名，不带连接串里的账号密码）。
  *
  * 解析不了的连接串（键值对形式、空串等）一律拒绝：看不出主机就不连。
+ * pg 解析前会先改写的连接串同理（见 PG_REWRITES_BEFORE_PARSE）。
  */
 export function benchDbHostDenied(
   url: string,
@@ -70,7 +81,16 @@ export function benchDbHostDenied(
       "把 E2E_DATABASE_URL 或 DATABASE_URL 换成形如 postgres://用户:密码@localhost:5432/库名 的本地连接串再跑（#3900）。",
     ].join("\n");
   }
-  // 没有主机（pg 连默认 unix socket）或主机是 socket 路径：都在本机。
+  // 排在「不是合法的 URL」之后：键值对形式（host=… dbname=…）带空格，先
+  // 提示换成 URL 写法更有用；它和这里的串一样都是拒绝。
+  if (PG_REWRITES_BEFORE_PARSE.test(url)) {
+    return [
+      "拒绝运行压测：数据库连接串里有空格或不完整的百分号编码（% 后面不是两位十六进制），pg 解析前会先改写这样的连接串，看不出它实际连的是哪台主机。",
+      CONSEQUENCE,
+      "把 E2E_DATABASE_URL 或 DATABASE_URL 里的空格等特殊字符写成百分号编码（空格是 %20）再跑（#3900）。",
+    ].join("\n");
+  }
+  // 没有主机（pg 连默认的 localhost）或主机是 socket 路径：都在本机。
   if (host === "" || host.startsWith("/")) {
     return undefined;
   }
@@ -82,8 +102,10 @@ export function benchDbHostDenied(
   if (inSandbox(env) && SERVICE_HOSTNAME.test(normalized)) {
     return undefined;
   }
+  // 主机按 JSON 的写法打印（两头带双引号）：主机里夹着回车、换行这类控制字
+  // 符时显示成 \r、\n，不会被它在终端里改写这一行。
   return [
-    `拒绝运行压测：数据库连接串的主机是 "${host}"，不是本机地址，也不是沙箱里的数据库服务主机。`,
+    `拒绝运行压测：数据库连接串的主机是 ${JSON.stringify(host)}，不是本机地址，也不是沙箱里的数据库服务主机。`,
     CONSEQUENCE,
     "把 E2E_DATABASE_URL 或 DATABASE_URL 换成本地 Postgres 的连接串再跑（#3900）。",
   ].join("\n");
