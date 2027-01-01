@@ -18,7 +18,9 @@ vi.mock("../requester/payment-return-poller", () => ({
 }));
 
 import RequesterLayout from "./requester";
-import RequesterJobDetailPage from "./requester.jobs.$jobId";
+import RequesterJobDetailPage, {
+  changePricePreHydrationValue,
+} from "./requester.jobs.$jobId";
 import type { DistanceBand } from "../core/ports";
 import type { Lang } from "../i18n";
 import type { BadgeStatus } from "../ui/status-badge";
@@ -10130,5 +10132,150 @@ describe("/requester/jobs/:jobId 渲染：质保卡（#1542，zh-CN）", () => {
       "这张返修申请现在不能确认，刷新后查看最新状态。",
     );
     expect(alertTexts(html)).not.toContain(DISPUTE_CONFLICT);
+  });
+});
+
+// 改价框的慢水合读回（#3878，同 #3507 的发单页）：详情页的改价框是受控
+// input，水合完成前输入的新价会在水合提交时被改回原价，提交变成
+// priceUnchanged 停在详情页。项目没有 jsdom（#52），这里测两层：读值纯
+// 函数只在「首次水合 + 改价表单 + 框里有值」时返回 DOM 值；SSR 出来的
+// 改价表单带 data-form="change-price"、price 仍是原价（读回的值不能当
+// 初值，否则 hydration mismatch）。「水合后 state 等于水合前输入值」由
+// e2e/requester-change-price-slow-hydration.spec.ts 断言。
+describe("/requester/jobs/:jobId 改价框慢水合读回（#3878）", () => {
+  const ORIGINAL_PRICE = "120.00";
+  const CHANGE_PRICE_FORM = 'form[data-form="change-price"]';
+
+  /**
+   * 最小 fake document：dataset 给水合守卫；querySelector 只认改价表单的
+   * 选择器——实现去掉 data-form 缩小范围（或改了标识）时这里不兜底，
+   * 用例变红而不是碰巧在别的表单里找到 price。
+   */
+  function fakeDocument(
+    hydrated: boolean,
+    form: ParentNode | null,
+  ): Document {
+    return {
+      documentElement: { dataset: hydrated ? { hydrated: "true" } : {} },
+      querySelector: (selector: string) => {
+        if (selector !== CHANGE_PRICE_FORM) {
+          throw new Error(`读回改价框时查了别的表单：${selector}`);
+        }
+        return form;
+      },
+    } as unknown as Document;
+  }
+
+  /**
+   * 最小 fake 改价表单：只认 name="price" 的控件，control 为 null 表示
+   * 表单里没有这个控件。
+   */
+  function fakeChangePriceForm(
+    control: { value: string } | null,
+  ): ParentNode {
+    return {
+      querySelector: (selector: string) => {
+        if (selector !== '[name="price"]') {
+          throw new Error(`读回改价框时查了别的控件：${selector}`);
+        }
+        return control;
+      },
+    } as unknown as ParentNode;
+  }
+
+  /** 把 fake document 装成全局并返回（传给函数的 doc 与全局是同一个）。 */
+  function installDocument(
+    hydrated: boolean,
+    form: ParentNode | null,
+  ): Document {
+    const doc = fakeDocument(hydrated, form);
+    (globalThis as { document?: unknown }).document = doc;
+    return doc;
+  }
+
+  const originalDocument = (globalThis as { document?: unknown }).document;
+  // 环境原本没有 document（node）：用完删掉，别让后面的用例以为在水合前。
+  afterEach(() => {
+    if (originalDocument === undefined) {
+      delete (globalThis as { document?: unknown }).document;
+    } else {
+      (globalThis as { document?: unknown }).document = originalDocument;
+    }
+  });
+
+  it("读值纯函数：首次水合、改价框 DOM 里已有值时返回该值", () => {
+    const doc = installDocument(
+      false,
+      fakeChangePriceForm({ value: "150" }),
+    );
+
+    expect(changePricePreHydrationValue(doc, ORIGINAL_PRICE)).toBe("150");
+  });
+
+  it("读值纯函数：服务端（没有 document）返回原价", () => {
+    expect(changePricePreHydrationValue(undefined, ORIGINAL_PRICE)).toBe(
+      ORIGINAL_PRICE,
+    );
+  });
+
+  it("读值纯函数：html 已带水合标记（客户端导航进来的新页面）返回原价，不去旧 DOM 翻 price", () => {
+    const doc = installDocument(
+      true,
+      fakeChangePriceForm({ value: "150" }),
+    );
+
+    expect(changePricePreHydrationValue(doc, ORIGINAL_PRICE)).toBe(
+      ORIGINAL_PRICE,
+    );
+  });
+
+  it("读值纯函数：找不到改价表单时返回原价", () => {
+    const doc = installDocument(false, null);
+
+    expect(changePricePreHydrationValue(doc, ORIGINAL_PRICE)).toBe(
+      ORIGINAL_PRICE,
+    );
+  });
+
+  it("读值纯函数：改价框值为空（用户清空了还没填）时返回原价", () => {
+    const doc = installDocument(
+      false,
+      fakeChangePriceForm({ value: "" }),
+    );
+
+    expect(changePricePreHydrationValue(doc, ORIGINAL_PRICE)).toBe(
+      ORIGINAL_PRICE,
+    );
+  });
+
+  it("读值纯函数：改价表单里没有 name=price 的控件时返回原价", () => {
+    const doc = installDocument(false, fakeChangePriceForm(null));
+
+    expect(changePricePreHydrationValue(doc, ORIGINAL_PRICE)).toBe(
+      ORIGINAL_PRICE,
+    );
+  });
+
+  it("SSR：改价表单带 data-form=\"change-price\"，price 初值仍是原价", () => {
+    const html = renderDetail(DETAIL);
+
+    // 先定位「改价或取消」卡：卡里恰好一张表单，就是改价表单。
+    const card = manageCardOf(html, "Change price or cancel");
+    expect(card).toBeDefined();
+    const forms = card!.match(/<form\b[^>]*>[\s\S]*?<\/form>/g) ?? [];
+    expect(forms).toHaveLength(1);
+    // 本页专用标识（#3878）：惰性初始化时只在这张表单里找 price。
+    expect(forms[0]!.match(/<form\b[^>]*>/)![0]).toContain(
+      'data-form="change-price"',
+    );
+    // 表单里依次是 intent、expectedPrice 两个 hidden 与改价框；受控初值 =
+    // loader 的当前价（不是水合前读回的值，避免 mismatch）。
+    const inputs = forms[0]!.match(/<input\b[^>]*>/g) ?? [];
+    expect(inputs.map((tag) => tag.match(/ name="([^"]*)"/)![1])).toEqual([
+      "intent",
+      "expectedPrice",
+      "price",
+    ]);
+    expect(inputs[2]).toContain(`value="${ORIGINAL_PRICE}"`);
   });
 });

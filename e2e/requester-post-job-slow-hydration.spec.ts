@@ -26,7 +26,10 @@ import { nzLocalToUtc } from "../app/i18n/nz-time";
 import { marketplace, pool, repo } from "./support/db";
 import { cancelE2eJob } from "./support/flow";
 import { login, loginSoon } from "./support/login";
-import { waitForHydration } from "./support/navigation";
+import {
+  recordHydrationErrors,
+  waitForHydration,
+} from "./support/navigation";
 import { switchLang } from "./support/lang";
 
 // 发单要能真的付款：主实例没有收款配置（显示「Online payments are not
@@ -127,23 +130,6 @@ async function serviceFeeText(target: Page): Promise<string> {
     .locator("span.tabular-nums");
   await expect(money).toHaveCount(1);
   return (await money.innerText()).trim();
-}
-
-/**
- * 收集水合相关报错（console error 与 pageerror，写法同下面 #3507 的第二个
- * 用例）：返回的数组在断言 hydration mismatch 时用。
- */
-function recordHydrationErrors(target: Page): string[] {
-  const errors: string[] = [];
-  target.on("console", (msg) => {
-    if (msg.type() === "error" && /hydrat/i.test(msg.text())) {
-      errors.push(msg.text());
-    }
-  });
-  target.on("pageerror", (err) => {
-    if (/hydrat/i.test(err.message)) errors.push(err.message);
-  });
-  return errors;
 }
 
 /**
