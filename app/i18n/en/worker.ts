@@ -451,9 +451,12 @@ export default {
   "worker.assignment.pickedUpAt": "Picked up",
   "worker.assignment.pickupReference": "Pickup reference",
   "worker.assignment.dropoffAddress": "Drop-off address",
-  // 在地图中打开（#1522）：详细地址旁跳转 Google Maps 的链接（取货、
-  // 送达共用一个键）
+  // 在地图中打开（#1522）：详细地址旁跳转 Google Maps 的链接。不带用途的
+  // openInMaps 给非送货单（只有一个地址）和返修单页用；送货单的取货、
+  // 送达各写明用途（EXE-008，#3833），读屏软件靠链接名称区分。
   "worker.assignment.openInMaps": "Open in Maps",
+  "worker.assignment.openPickupInMaps": "Open pickup in Maps",
+  "worker.assignment.openDropoffInMaps": "Open drop-off in Maps",
   // 提出 Variation（#399）：追加金额 + 说明，待 Requester 批准
   "worker.assignment.variation.title": "Propose a variation",
   "worker.assignment.variation.amountLabel": "Additional amount (NZD)",

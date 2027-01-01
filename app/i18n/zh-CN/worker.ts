@@ -389,9 +389,12 @@ const zhCN: Record<keyof typeof enWorker, string> = {
   "worker.assignment.pickedUpAt": "取货时间",
   "worker.assignment.pickupReference": "提货单号",
   "worker.assignment.dropoffAddress": "送达地址",
-  // 在地图中打开（#1522）：详细地址旁跳转 Google Maps 的链接（取货、
-  // 送达共用一个键）
+  // 在地图中打开（#1522）：详细地址旁跳转 Google Maps 的链接。不带用途的
+  // openInMaps 给非送货单（只有一个地址）和返修单页用；送货单的取货、
+  // 送达各写明用途（EXE-008，#3833），读屏软件靠链接名称区分。
   "worker.assignment.openInMaps": "在地图中打开",
+  "worker.assignment.openPickupInMaps": "在地图中打开取货地址",
+  "worker.assignment.openDropoffInMaps": "在地图中打开送达地址",
   // 提出 Variation（#399）：追加金额 + 说明，待 Requester 批准（术语不译，同 Tier）
   "worker.assignment.variation.title": "提出 Variation",
   "worker.assignment.variation.amountLabel": "追加金额（NZD）",
