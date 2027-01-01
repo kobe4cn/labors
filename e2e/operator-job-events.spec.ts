@@ -57,7 +57,7 @@ import { locationCheck } from "../app/core/location-check";
 import { noShowRule } from "../app/core/no-show-rule";
 import type { Job, OperatorPermission, User, UserRole } from "../app/core/ports";
 
-import { marketplace, pool, repo } from "./support/db";
+import { marketplace, pool, repo, resetE2eDb } from "./support/db";
 import {
   abandon,
   acceptAssignment,
@@ -318,6 +318,18 @@ async function expectEventTableBothLangs(
 let operatorState: StorageState;
 let financeState: StorageState;
 let job: Job | undefined;
+
+// --repeat-each（#3917、#3934）：同一个 run 里各遍共用一个库、只在开跑时
+// 清一次，而每遍的 beforeAll 都会重跑。第 2 遍起先把库恢复成起场状态，
+// 否则上一遍留下的进行中 Assignment（Grab 撞时间窗重叠）和同名 Job（按
+// 标题找行找到多行）会让这一遍在 beforeAll 就失败。第 1 遍不重置：run.ts
+// 刚清过、种过；全量 e2e 里本文件排在别的 spec 后面，这时清表会连带清掉
+// 别的 spec 留给后续 spec 的数据。
+test.beforeAll(async () => {
+  if (test.info().repeatEachIndex > 0) {
+    await resetE2eDb();
+  }
+});
 
 test.describe.serial("运营 Job 详情页事件记录（#2821）", () => {
   test.beforeAll(async ({ browser }) => {
