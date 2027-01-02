@@ -2336,7 +2336,7 @@ describe("POST /payments/stripe/webhook：退款事件（#2130）", () => {
   // 记为 external。
   function topUpRefundEvent(
     type: string,
-    fields: { id?: string; amount?: number; status?: string } = {},
+    fields: { id?: string; amount?: number; status?: string; created?: number } = {},
   ): Record<string, unknown> {
     return refundEvent(type, {
       id: fields.id ?? "re_topup_3782",
@@ -2411,6 +2411,48 @@ describe("POST /payments/stripe/webhook：退款事件（#2130）", () => {
       refundReference: "re_topup_rest_3782",
       appliedAt,
     });
+    expect(alert).not.toHaveBeenCalled();
+  });
+
+  it("两笔网关外退款：第一笔 2_000 还是 pending、第二笔 100 同步 succeeded 补足实收时都 200、补付保持 applied、没有退款凭据（第一笔网关还没确认）；第一笔确认 succeeded 后才标成 refunded，退款号是它（#3947 验收标准 1）", async () => {
+    const route = await loadRoute();
+    const { topUpId, appliedAt } = await seedAppliedTopUpJob(route);
+    const alert = vi.spyOn(console, "error").mockImplementation(() => {});
+    const mark = vi.spyOn(state.repo!, "markTopUpRefunded");
+
+    const first = (status: string, created: number) =>
+      topUpRefundEvent("refund.updated", {
+        id: "re_topup_first_3947",
+        amount: 2_000,
+        status,
+        created,
+      });
+    expect((await post(route, first("pending", CREATED + 60))).status).toBe(200);
+    expect(
+      (await post(
+        route,
+        topUpRefundEvent("refund.created", { id: "re_topup_rest_3947", amount: 100 }),
+      )).status,
+    ).toBe(200);
+
+    expect(mark).not.toHaveBeenCalled();
+    await expectAppliedTopUp(topUpId, appliedAt);
+    expect(
+      (await state.repo!.listGatewayRefundEvents()).map((event) => [event.refundId, event.status]),
+    ).toEqual([
+      ["re_topup_first_3947", "pending"],
+      ["re_topup_rest_3947", "succeeded"],
+    ]);
+
+    expect((await post(route, first("succeeded", CREATED + 120))).status).toBe(200);
+
+    expect(mark.mock.calls).toEqual([[topUpId, "re_topup_first_3947"]]);
+    expect(await state.repo!.getTopUp(topUpId)).toMatchObject({
+      status: "refunded",
+      refundReference: "re_topup_first_3947",
+      appliedAt,
+    });
+    expect(await state.repo!.listGatewayRefundEvents()).toHaveLength(2);
     expect(alert).not.toHaveBeenCalled();
   });
 
@@ -2524,6 +2566,63 @@ describe("POST /payments/stripe/webhook：退款事件（#2130）", () => {
       status: "refunded",
       refundReference: "re_dispatch_3781",
     });
+    expect(alert).not.toHaveBeenCalled();
+  });
+
+  it("标记抛错时通知已经发出：平台退款 pending → succeeded 的 webhook 因标记抛错而 action 抛错（框架回 500、Stripe 重投），jobRefunded 已发出一条；重投同一事件后补标成 refunded，不重发通知（#3947 验收标准 3）", async () => {
+    const route = await loadRoute();
+    const { jobId, topUpId, appliedAt } = await seedAppliedTopUpJob(route);
+    const entry = await appendRefundEntry(jobId, 2_100);
+    // 派发发出的形状：落库记录已在账上，webhook 事件按退款号路由回本单
+    await state.repo!.recordGatewayRefund({
+      ledgerEntryId: entry.id,
+      jobId,
+      paymentIntentId: TOP_UP_INTENT,
+      amount: 2_100,
+      reference: "re_platform_3947",
+    });
+    const alert = vi.spyOn(console, "error").mockImplementation(() => {});
+    const event = (status: string, created: number) =>
+      refundEvent("refund.updated", {
+        id: "re_platform_3947",
+        paymentIntent: TOP_UP_INTENT,
+        amount: 2_100,
+        status,
+        ledgerEntryId: entry.id,
+        created,
+      });
+    expect((await post(route, event("pending", CREATED + 60))).status).toBe(200);
+    expect(state.notifier!.items).toEqual([]);
+
+    const markOriginal = state.repo!.markTopUpRefunded.bind(state.repo!);
+    const mark = vi
+      .spyOn(state.repo!, "markTopUpRefunded")
+      .mockRejectedValue(new Error("db down"));
+    const succeeded = event("succeeded", CREATED + 120);
+
+    await expect(post(route, succeeded)).rejects.toThrow("db down");
+
+    // 这次 webhook 回 500，但确认成功的通知已经发出
+    expect(
+      state.notifier!.items.map((item) => ({
+        userId: item.userId,
+        event: item.event,
+      })),
+    ).toEqual([{ userId: "r1", event: { kind: "jobRefunded", jobId } }]);
+    await expectAppliedTopUp(topUpId, appliedAt);
+    expect(await state.repo!.listGatewayRefundEvents()).toHaveLength(1);
+
+    mark.mockImplementation(markOriginal);
+    const replay = await post(route, succeeded);
+
+    expect(replay.status).toBe(200);
+    expect(await state.repo!.getTopUp(topUpId)).toMatchObject({
+      status: "refunded",
+      refundReference: "re_platform_3947",
+      appliedAt,
+    });
+    expect(state.notifier!.items).toHaveLength(1);
+    expect(await state.repo!.listGatewayRefundEvents()).toHaveLength(1);
     expect(alert).not.toHaveBeenCalled();
   });
 
