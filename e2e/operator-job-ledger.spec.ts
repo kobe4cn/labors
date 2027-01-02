@@ -36,7 +36,7 @@ import {
   submitEvidence,
 } from "./support/flow";
 import { switchLang } from "./support/lang";
-import { loginSoon } from "./support/login";
+import { loginSoon, LOGIN_SOON_TIMEOUT_MS } from "./support/login";
 import { pngSize } from "./support/job-map";
 import { fullPageScreenshot } from "./support/screenshot";
 
@@ -336,6 +336,10 @@ test.describe.serial("工单资金流水页（#2822）", () => {
   let financePage: Page;
 
   test.beforeAll(async ({ browser }) => {
+    // 末尾的登录兜底（loginSoon）撞上 too_soon 要等满 61 秒，默认的 hook
+    // 超时走不完，先放宽；这里只放宽本 hook，自己登录的两个用例在用例体
+    // 里各自放宽（#3940）。
+    test.setTimeout(LOGIN_SOON_TIMEOUT_MS);
     await ensureUser(FINANCE);
     await ensureUser(GENERAL);
     await ensureUser(WORKER_A);
@@ -1171,6 +1175,7 @@ test.describe.serial("工单资金流水页（#2822）", () => {
     async ({ browser }) => {
       const context = await browser.newContext({ viewport: DESKTOP });
       const page = await context.newPage();
+      test.setTimeout(LOGIN_SOON_TIMEOUT_MS); // 登录兜底要等 61 秒
       await loginSoon(page, GENERAL.phone, "/");
 
       await page.goto(`/operator/jobs/${paidJobId}`);
@@ -1364,6 +1369,7 @@ test.describe.serial("工单资金流水页（#2822）", () => {
       const requesterContext = await browser.newContext({ viewport: DESKTOP });
       try {
         const requesterPage = await requesterContext.newPage();
+        test.setTimeout(LOGIN_SOON_TIMEOUT_MS); // 登录兜底要等 61 秒
         await loginSoon(requesterPage, "+64210000001", `/requester/jobs/${job.id}`);
         const refundedCard = requesterPage
           .getByRole("heading", { name: "Refunded", exact: true })

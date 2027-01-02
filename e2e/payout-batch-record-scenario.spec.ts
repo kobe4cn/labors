@@ -23,7 +23,7 @@ import {
   submitEvidence,
 } from "./support/flow";
 import { pngSize } from "./support/job-map";
-import { loginSoon } from "./support/login";
+import { loginSoon, LOGIN_SOON_TIMEOUT_MS } from "./support/login";
 import { clickNav, waitForHydration } from "./support/navigation";
 import { fullPageScreenshot } from "./support/screenshot";
 
@@ -243,6 +243,9 @@ async function ensureAcceptedJob(input: {
 }
 
 test.beforeAll(async ({ browser }) => {
+  // 末尾的登录兜底（loginSoon）撞上 too_soon 要等满 61 秒；hook 不吃文件级
+  // 的 test.setTimeout，默认 30 秒走不完，先放宽（#3940）。
+  test.setTimeout(LOGIN_SOON_TIMEOUT_MS);
   // 造数：Worker（长显示名 + 银行账户）两张已验收的单——个人单与企业
   // 单。验收给 Worker 记两笔 PAYABLE，Run payout 才有他的一行；企业单
   // 的托管分录让流水 Direction 有「企业 → Secured (escrow)」可断言。
