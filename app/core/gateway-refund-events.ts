@@ -44,8 +44,10 @@
 // 后台手工退的款没有分录，派发路径（#3781）碰不到，由这里在事件落库、
 // 存储里的状态是 succeeded 时标；派发发出时网关回 pending、当时没标的
 // 也靠这个事件补上。已退只算网关已确认的（#3947）：同一 PI 上还有在途
-// 的退款就不标，等最后一笔确认的那次事件再标。和通知一样是可选的一组
-// 依赖：派发自己调这个函数时不传，标由它那边做。
+// 的退款就不标，等最后一笔确认的那次事件再标。标成之后那笔退款才在网
+// 关失败 / 取消的，存储里的状态是 failed / canceled 时按同一套口径把不
+// 再退满的补付撤回 applied（#3952）。和通知一样是可选的一组依赖：派发
+// 自己调这个函数时不传，标与撤回都由 webhook 这边做。
 
 import { paymentRecipientsFor } from "./marketplace/shared";
 import { opsAlert } from "./ops-alert";
@@ -62,6 +64,7 @@ import type {
   LedgerRepository,
   Notifier,
   Repository,
+  TopUp,
 } from "./ports";
 
 /** webhook 解析出的一条退款事件（字段已判型）。 */
@@ -121,6 +124,8 @@ type RefundOutcomeReader = Pick<
  * 可选——退款派发里的 recordGatewayRefundEvent 调用不传，标由派发路径
  * 自己做（#3781）。读退款记录的三个方法和 RefundOutcomeReader 是同一组
  * （#3947）：按 Job 读落库退款与拆分、按 PI 读网关外退款事件。
+ * revertTopUpRefund 是反方向（#3952）：退款失败 / 取消后撤回，只有
+ * webhook 这条路径做。
  */
 export type GatewayRefundTopUpDeps = Pick<
   Repository,
@@ -129,6 +134,7 @@ export type GatewayRefundTopUpDeps = Pick<
   | "listGatewayRefundParts"
   | "listExternalGatewayRefundEvents"
   | "markTopUpRefunded"
+  | "revertTopUpRefund"
 >;
 
 export async function recordGatewayRefundEvent(
@@ -181,14 +187,44 @@ export async function recordGatewayRefundEvent(
   // 再发，标却每次 succeeded 都能补。反过来先标的话，标抛错让 webhook 回
   // 500，重投时事件已是 succeeded，那条通知就永远发不出去了。
   // 不看入参 event.status，看写入后存储里的 status（#2130）：乱序的旧
-  // succeeded 事件被状态守卫挡住时存储里还是 failed，不能标。
-  if (deps.topUps !== undefined && status === "succeeded") {
-    await markRefundedTopUp(
-      deps.topUps,
-      event.paymentIntentId,
-      event.refundId,
-    );
+  // succeeded 事件被状态守卫挡住时存储里还是 failed，不能标。撤回同理
+  // （#3952）：迟到的旧 failed 事件被挡住时存储里还是 succeeded，不撤回。
+  if (deps.topUps === undefined) {
+    return;
   }
+  if (status === "succeeded") {
+    await markRefundedTopUp(deps.topUps, event.paymentIntentId, event.refundId);
+  } else if (isFailedStatus(status)) {
+    await unmarkRefundedTopUp(deps.topUps, event.paymentIntentId);
+  }
+}
+
+/**
+ * 这笔补付所在的 Job / PI 上，网关已确认的已退与有没有在途的退款
+ * （settledTopUpRefund，#3947）：标与撤回共用同一份读法，两边的口径才
+ * 对称。按 Job 读落库退款与拆分、按 PI 读网关外退款事件，各读一次。
+ */
+async function settledTopUpRefundOf(
+  deps: GatewayRefundTopUpDeps,
+  topUp: TopUp,
+  paymentIntentId: string,
+): Promise<{ hasUnsettled: boolean; settled: Cents }> {
+  const [outcomes, parts, externalEvents] = await Promise.all([
+    deps.listGatewayRefundOutcomes([topUp.jobId]),
+    deps.listGatewayRefundParts([topUp.jobId]),
+    deps.listExternalGatewayRefundEvents([paymentIntentId]),
+  ]);
+  return settledTopUpRefund(
+    paymentIntentId,
+    outcomes.refunds,
+    parts,
+    externalEvents,
+  );
+}
+
+/** Top-up 的实收：amount + fee + paymentFee（同资金来源里 Top-up 的 amount）。 */
+function topUpReceived(topUp: Pick<TopUp, "amount" | "fee" | "paymentFee">): Cents {
+  return topUp.amount + topUp.fee + topUp.paymentFee;
 }
 
 /**
@@ -211,7 +247,8 @@ export async function recordGatewayRefundEvent(
  * 它把在途的也算进去，第一轮网关回 pending、第二轮同步补足时，第二笔
  * 的事件会把还 pending 的第一笔算成已退、提前标（多标）。最坏只能漏
  * 标。实收是 amount + fee + paymentFee（同资金来源里 Top-up 的
- * amount），不另读资金来源。只退了一部分不改。
+ * amount），不另读资金来源。只退了一部分不改。标成之后那笔退款才在网
+ * 关失败的，由 unmarkRefundedTopUp 撤回（#3952）。
  *
  * webhook 不在 exclusive("advance") 锁里，也不能加：几次读之间没有事务，
  * 不确定就不标。读库、标记抛错一律往上抛（#3782 的决定）：事件已经落
@@ -230,22 +267,67 @@ async function markRefundedTopUp(
   ) {
     return;
   }
-  const [outcomes, parts, externalEvents] = await Promise.all([
-    deps.listGatewayRefundOutcomes([topUp.jobId]),
-    deps.listGatewayRefundParts([topUp.jobId]),
-    deps.listExternalGatewayRefundEvents([paymentIntentId]),
-  ]);
-  const { hasUnsettled, settled } = settledTopUpRefund(
+  const { hasUnsettled, settled } = await settledTopUpRefundOf(
+    deps,
+    topUp,
     paymentIntentId,
-    outcomes.refunds,
-    parts,
-    externalEvents,
   );
-  const received = topUp.amount + topUp.fee + topUp.paymentFee;
-  if (hasUnsettled || settled < received) {
+  if (hasUnsettled || settled < topUpReceived(topUp)) {
     return;
   }
   await deps.markTopUpRefunded(topUp.id, refundId);
+}
+
+/**
+ * 这笔 PaymentIntent 上有一笔生效过、被标成 refunded 的补付，而已确认
+ * 的已退不再达到实收时，把补付撤回 applied（#3952）：标成 refunded 之后
+ * 那笔退款才在网关失败 / 取消，钱实际没退回去。
+ *
+ * 只认 status 是 refunded 且 appliedAt 非空的补付（revertTopUpRefund 也
+ * 只对这种起作用）：从没生效过的 refunded（pending / void 到账时不能
+ * 生效、整笔退回，marketplace/jobs.ts 的 refundTopUp）是终态，和网关上
+ * 这个 PI 后来的退款成不成功无关。applied 的（没标过、已撤回、同一事
+ * 件重放）和找不到补付的，读到补付那一步就返回，不读退款记录、不调撤
+ * 回。
+ *
+ * 撤回的条件是标记条件的取反，读法也共用（settledTopUpRefundOf）：同
+ * 一 PI 上有在途的（pending / requires_action），或已确认的已退小于实
+ * 收。不看失败的是不是退款凭据那一笔——分两笔退满时凭据是后一笔，失
+ * 败的可以是前一笔。也不只认「首次转失败」：撤回抛错后 Stripe 重投时这
+ * 笔退款的状态已经是 failed，按首次判断会漏掉；重放靠上面的幂等，数据
+ * 仍然退满的（失败的是多退的那笔）也不调撤回。撤回之后在途的那笔确
+ * 认成功，succeeded 事件会把它重新标上，退款号是那一笔。
+ *
+ * 派发那边不撤回（#3952 的代拍板）：派发只在发出退款的那一刻知道网关
+ * 状态，拿不到「后来失败了」的信号；撤回后那笔 part 作废重派成功，派
+ * 发自己会重新标。
+ *
+ * 已知缺口、这里不处理：几次读之间没有事务——succeeded 事件读完退款记
+ * 录之后、标之前，并发的 failed 事件读到补付还是 applied 就返回，随后
+ * 补付被标成 refunded，这一回会漏撤回，要等这个 PI 上再来一条 failed /
+ * canceled 事件。读库、撤回抛错一律往上抛（同标记）：事件已经落库，路
+ * 由回 500 后 Stripe 重投，这里幂等。
+ */
+async function unmarkRefundedTopUp(
+  deps: GatewayRefundTopUpDeps,
+  paymentIntentId: string,
+): Promise<void> {
+  const topUp = await deps.getTopUpByPaymentIntent(paymentIntentId);
+  if (
+    topUp === undefined ||
+    topUp.status !== "refunded" ||
+    topUp.appliedAt === undefined
+  ) {
+    return;
+  }
+  const { hasUnsettled, settled } = await settledTopUpRefundOf(
+    deps,
+    topUp,
+    paymentIntentId,
+  );
+  if (hasUnsettled || settled < topUpReceived(topUp)) {
+    await deps.revertTopUpRefund(topUp.id);
+  }
 }
 
 /**

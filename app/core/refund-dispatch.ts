@@ -530,11 +530,16 @@ export function refundDispatchRule(deps: {
     // 不区分 Top-up 的 kind（#3685 的决定）：Price Change 与 Variation
     // 一样，Abandonment 写的退款分录经派发退满同样标。标 refunded 不
     // 影响派发：已经是 refunded（返回 false）静默跳过，抛错只打一行日
-    // 志，分录照常推进、返回值不变。已知缺口，由后续议题处理、本片不
-    // 做：refunded 是终态，网关事后报这笔退款 failed 也改不回去（那笔
-    // part 作废后重派成功时这里返回 false 不覆盖，refund_reference 仍
-    // 是作废的那笔）；这里抛错、或重放核对没有网关退款号（落占位
-    // reference，见 reconcileAlreadyCompleted）时没有下一轮补标
+    // 志，分录照常推进、返回值不变。这里只标不撤回（#3952 的代拍板）：
+    // 派发只在发出退款的那一刻知道网关状态，拿不到「后来失败了」的信
+    // 号；网关事后报 failed / canceled 的由退款 webhook 按同一套口径
+    // 撤回 applied（gateway-refund-events.ts 的 unmarkRefundedTopUp），
+    // 撤回后那笔 part 作废重派成功时这里重新标、退款凭据是新那笔的。
+    // 已知缺口，由后续议题处理、本片不做：撤回抛错、Stripe 重投之前那
+    // 笔 part 已作废重派成功的，这里返回 false 不覆盖，重投时已确认的
+    // 又够了、不撤回，refund_reference 仍是作废的那笔；这里抛错、或重
+    // 放核对没有网关退款号（落占位 reference，见
+    // reconcileAlreadyCompleted）时没有下一轮补标
     const markTopUpIfFullyRefunded = async (input: {
       entry: LedgerEntry & { jobId: string };
       source: JobFundingSource;
