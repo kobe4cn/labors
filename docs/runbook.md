@@ -486,8 +486,9 @@ npx tsx scripts/bench-grab.ts --workers 200 --servers 2 --rounds 3 --keep-alive 
 拟单实例。出现 503 busy 或 500 时，改这两个参数各跑一遍，把几组数字一
 起贴出来再决定调不调默认值，不要只凭一组数字。
 
-**清库护栏**（#3900）：`bench-grab.ts` 和 `bench-worker-jobs.ts` 连到的
-实例上会建临时库或清空当前库、跑 migration、插入上百个用户，所以连库之
+**清库护栏**（#3900）：`bench-grab.ts`、`bench-worker-jobs.ts`、
+`bench-requester-lists.ts` 和 `bench-scheduler-bonus.ts` 连到的实例上
+会建临时库或清空当前库、跑 migration、插入成批的测试数据，所以连库之
 前、之后各有一道检查，判定是纯函数、有单测。不过就以非 0 的退出码退
 出，不清任何表。
 
@@ -495,13 +496,14 @@ npx tsx scripts/bench-grab.ts --workers 200 --servers 2 --rounds 3 --keep-alive 
   （`E2E_DATABASE_URL`，没有时 `DATABASE_URL`）的主机是本机的
   `localhost`、`127.0.0.1`、`::1` 或 unix socket 才放行；在流水线沙箱
   里（设了 `SANDCASTLE_PROFILE` 或 `SANDCASTLE_RUN_ID`）还放行容器服
-  务名这类单个标签的主机名（只含字母、数字、连字符，如 `postgres`）。
-  其余一律拒绝，不建连接：RDS 等托管库的域名、其他 IP、解析不了的连
-  接串、带空格或不完整百分号编码的连接串（pg 解析前会先改写它，算不
-  准主机）都算，查询参数 `?host=` 和 `PGHOST` 按 pg 实际会连的主机
-  算。拒绝原因最多带主机名，不带账号密码。`bench-requester-lists.ts`、
-  `bench-scheduler-bonus.ts` 还没有这道检查（#3913），跑之前自己确认
-  连接串。
+  务名这类单个标签的主机名（只含字母、数字、连字符，如 `postgres`；
+  纯数字、`0x` 十六进制除外：系统解析会把它们当成 IPv4 地址，如
+  `134744072` 就是 8.8.8.8）。其余一律拒绝，不建连接：RDS 等托管库的
+  域名、其他 IP、解析不了的连接串、带空格或不完整百分号编码的连接串
+  （pg 解析前会先改写它，算不准主机）都算，查询参数 `?host=` 和
+  `PGHOST` 按 pg 实际会连的主机算。拒绝原因最多带主机名，不带账号密
+  码。四个脚本都先过这道检查（#3913 起 `bench-requester-lists.ts`、
+  `bench-scheduler-bonus.ts` 也有）。
 - **什么时候会清空当前库**：角色有 `CREATEDB` 时建临时库、用完
   DROP，当前库的数据不动。`CREATE DATABASE` 报 42501（没有 CREATEDB）
   才考虑复用当前库，报别的错直接失败。之后还有两道检查：
@@ -532,6 +534,9 @@ npx tsx scripts/bench-grab.ts --workers 200 --servers 2 --rounds 3 --keep-alive 
 ```
 npm run bench:scheduler-bonus -- --rounds 5 --concurrency 5
 ```
+
+脚本带「清库护栏」（#3913，见「抢单高并发参数（#3684）」一节）：连接
+串的主机不是本机或沙箱里的数据库服务时拒绝运行、不连库。
 
 - **验收口径（#3865，2026-01-01 人审决定）：并发 5 时 0 错误、p95 < 2 秒，
   调度空闲一轮的中位数 < 1 秒。** 这个页面每月只看几次、同时使用的人

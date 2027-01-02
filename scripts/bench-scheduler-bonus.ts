@@ -46,7 +46,9 @@
 // 数据库照 e2e/run.ts：用 DATABASE_URL（或 E2E_DATABASE_URL）的管理连接
 // CREATE DATABASE 一个临时库，结束 DROP（WITH (FORCE)）；角色没有
 // CREATEDB（42501）时退回复用当前库并清空全部业务表（护栏
-// scripts/e2e-guard.ts，只在沙箱的每票测试库里放行）。不用 seed()：它在
+// scripts/e2e-guard.ts，只在沙箱的每票测试库里放行）。连库之前先过主机护栏
+// （scripts/bench-db-guard.ts，#3913）：连接串的主机不是本机或沙箱里的数据
+// 库服务时，打印原因、退出码 1，不建连接。不用 seed()：它在
 // 生产环境抛错且不建 Job。
 //
 // 造数照 bench-worker-jobs 的 seedRealistic：先走正常发布路径种一张模板
@@ -86,6 +88,7 @@ import {
 } from "../app/db/repository.server";
 import { nzLocalToUtc } from "../app/i18n/nz-time";
 import { loadBonusCandidates } from "../app/operator/bonus-candidates.server";
+import { benchDbHostDenied } from "./bench-db-guard";
 import { percentile, summarize, type RoundSummary } from "./bench-worker-jobs";
 import { createSignalHandler, once } from "./e2e-cleanup";
 import {
@@ -691,6 +694,13 @@ async function main(): Promise<number> {
   const adminUrl = process.env.E2E_DATABASE_URL || process.env.DATABASE_URL;
   if (!adminUrl) {
     console.error("缺少数据库连接串：设置 E2E_DATABASE_URL 或 DATABASE_URL");
+    return 1;
+  }
+  // 主机护栏（#3913）：只连本机或沙箱里的库。必须在 new Client / connect
+  // 之前，被拒时不建连接。
+  const denied = benchDbHostDenied(adminUrl, process.env);
+  if (denied) {
+    console.error(denied);
     return 1;
   }
 

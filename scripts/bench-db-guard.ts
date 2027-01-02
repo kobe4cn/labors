@@ -1,12 +1,13 @@
-// 压测脚本的数据库主机护栏（#3900，#3897 审核发现）：bench-grab 与
-// bench-worker-jobs 拿到管理连接串后会 CREATE DATABASE、跑 migration、插入
-// 上百个用户，结束时 DROP 临时库或清空当前库的业务表。连接串只从环境变量
-// （E2E_DATABASE_URL / DATABASE_URL）读，误把生产实例（如 RDS 主账号）的
-// 连接串放进去，这一套就会跑到生产实例上。所以连库之前先看主机：只放行
-// 本机（localhost、127.0.0.1、::1、unix socket）和流水线沙箱里的容器服务
-// 名，其余一律拒绝、不建连接。
+// 压测脚本的数据库主机护栏（#3900，#3897 审核发现）：bench-grab、
+// bench-worker-jobs、bench-requester-lists、bench-scheduler-bonus 拿到管理
+// 连接串后会 CREATE DATABASE、跑 migration、插入成批的测试数据，结束时
+// DROP 临时库或清空当前库的业务表。连接串只从环境变量（E2E_DATABASE_URL
+// / DATABASE_URL）读，误把生产实例（如 RDS 主账号）的连接串放进去，这一
+// 套就会跑到生产实例上。所以连库之前先看主机：只放行本机（localhost、
+// 127.0.0.1、::1、unix socket）和流水线沙箱里的容器服务名，其余一律拒
+// 绝、不建连接。
 //
-// 纯函数、无副作用：两个脚本在 new Client 之前调用，由
+// 纯函数、无副作用：四个脚本在 new Client 之前调用，由
 // scripts/bench-db-guard.test.ts 直接测（脚本自己的 main() 测试里调不了）。
 
 import { inSandbox } from "./e2e-guard";
@@ -27,8 +28,19 @@ const LOCAL_HOSTS = new Set(["localhost", "127.0.0.1", "::1"]);
  */
 const SERVICE_HOSTNAME = /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/;
 
+/**
+ * 长得像 IPv4 的单标签（#3913，#3926 审核发现）：纯数字（134744072）或 0x
+ * 开头的十六进制（0x08080808）。系统解析不查 DNS，直接把它们当 IPv4 地
+ * 址——这两个都是 8.8.8.8——所以同样是单个标签也不算服务名，沙箱里拒绝。
+ * 带点号的写法（8.8.8.8、127.1）本来就过不了 SERVICE_HOSTNAME。
+ *
+ * 只判纯数字和 0x 开头两种：以数字开头、后面带字母的（1postgres）系统解析
+ * 当域名查，是合法的服务名，照旧放行。判的是转小写后的主机，i 标志只是保险。
+ */
+const IPV4_LABEL = /^(?:\d+|0x[0-9a-f]+)$/i;
+
 const CONSEQUENCE =
-  "压测会在连到的实例上建临时库或清空当前库、跑 migration、插入上百个用户，只允许连本机（localhost、127.0.0.1、::1、unix socket）或沙箱里的数据库服务主机。";
+  "压测会在连到的实例上建临时库或清空当前库、跑 migration、插入成批的测试数据，只允许连本机（localhost、127.0.0.1、::1、unix socket）或沙箱里的数据库服务主机。";
 
 /**
  * pg-connection-string 解析前会先改写连接串的条件（照抄它的判断）：含空
@@ -99,7 +111,11 @@ export function benchDbHostDenied(
   if (LOCAL_HOSTS.has(normalized)) {
     return undefined;
   }
-  if (inSandbox(env) && SERVICE_HOSTNAME.test(normalized)) {
+  if (
+    inSandbox(env) &&
+    SERVICE_HOSTNAME.test(normalized) &&
+    !IPV4_LABEL.test(normalized)
+  ) {
     return undefined;
   }
   // 主机按 JSON 的写法打印（两头带双引号）：主机里夹着回车、换行这类控制字

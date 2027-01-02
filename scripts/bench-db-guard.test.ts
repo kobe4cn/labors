@@ -1,7 +1,8 @@
 // 压测脚本数据库主机护栏 benchDbHostDenied 的单元测试（#3900，#3897 审核
-// 发现）：纯函数直接测，不连数据库。两个哨兵：「生产样式主机被拒」——
+// 发现）：纯函数直接测，不连数据库。三个哨兵：「生产样式主机被拒」——
 // 去掉主机检查就变红；「沙箱里只放行容器服务名」——把沙箱判定改成沙箱里
-// 全放行就变红。
+// 全放行就变红；「沙箱里纯数字、0x 十六进制的单标签也拒绝」——去掉
+// IPV4_LABEL 排除就变红（#3913）。
 //
 // 连接串来自运行环境，不是表单字段：护栏是主机白名单，不是「恶意输入一律
 // 拒」（没有主机的串 pg 连默认的 localhost，放行才对），所以不整份套
@@ -22,7 +23,7 @@ const SANDBOX = { SANDCASTLE_PROFILE: "glm" };
 type Env = Parameters<typeof benchDbHostDenied>[1];
 
 const CONSEQUENCE =
-  "压测会在连到的实例上建临时库或清空当前库、跑 migration、插入上百个用户，只允许连本机（localhost、127.0.0.1、::1、unix socket）或沙箱里的数据库服务主机。";
+  "压测会在连到的实例上建临时库或清空当前库、跑 migration、插入成批的测试数据，只允许连本机（localhost、127.0.0.1、::1、unix socket）或沙箱里的数据库服务主机。";
 
 /**
  * 拒绝原因：完整的固定文案，三行，带出被拒的主机名（JSON 的写法，控制
@@ -205,6 +206,31 @@ describe("benchDbHostDenied：非本地主机 → 拒绝，原因是带主机名
       SANDBOX,
       "post%20gres",
     ],
+    // ---- 沙箱里的单标签，但系统解析会当成 IPv4 的写法（#3913）----
+    [
+      "沙箱里纯数字的单标签：系统解析把它当 IPv4（134744072 → 8.8.8.8），不算服务名",
+      "postgres://u@134744072/db",
+      SANDBOX,
+      "134744072",
+    ],
+    [
+      "沙箱里 0x 十六进制的单标签：同样当 IPv4（0x08080808 → 8.8.8.8）",
+      "postgres://u@0x08080808/db",
+      SANDBOX,
+      "0x08080808",
+    ],
+    [
+      "沙箱里 0X 大写开头的十六进制单标签：排除不分大小写",
+      "postgres://u@0X0808/db",
+      SANDBOX,
+      "0X0808",
+    ],
+    [
+      "查询参数 host 是纯数字：URL 里写着 localhost，pg 连的却是 8.8.8.8",
+      "postgres://u@localhost/db?host=134744072",
+      SANDBOX,
+      "134744072",
+    ],
     [
       "超长主机",
       `postgres://u@${"a".repeat(10_000)}.rds.amazonaws.com/db`,
@@ -353,6 +379,12 @@ const ALLOWED = [
   ],
   ["沙箱里带连字符、数字的服务名", "postgres://u@PostgreSQL-1/db", SANDBOX, "PostgreSQL-1"],
   [
+    "沙箱里以数字开头、后面带字母的服务名不是 IPv4 的写法，照旧放行",
+    "postgres://u@1postgres/db",
+    SANDBOX,
+    "1postgres",
+  ],
+  [
     "URL 里裸的回车被 URL 解析去掉：沙箱里 post<回车>gres 就是 postgres（pg 同样）",
     "postgres://u@post\rgres/db",
     SANDBOX,
@@ -440,17 +472,26 @@ describe("benchDbHostDenied：pg 解析前会先改写的连接串 → 拒绝", 
   });
 });
 
-// ---- 两个压测脚本都走这条检查（#3900 验收标准 1 的后半句）-----------------
+// ---- 四个压测脚本都走这条检查（#3900 验收标准 1 的后半句；#3913 把其余两
+// 个也接上）-----------------------------------------------------------------
 //
-// main() 不能在测试里调用（会真的起服务、建库），所以读源码：两个脚本都
+// main() 不能在测试里调用（会真的起服务、建库），所以读源码：四个脚本都
 // import 了 benchDbHostDenied，并且拿到管理连接串后先过护栏、被拒时打印
 // 原因返回 1——这一整段要出现在第一个 new Client( 之前，才是「不连库」。
+
+/** 拿管理连接串建临时库或清库的压测脚本，都要走主机护栏。 */
+const GUARDED_SCRIPTS = [
+  "scripts/bench-grab.ts",
+  "scripts/bench-worker-jobs.ts",
+  "scripts/bench-requester-lists.ts",
+  "scripts/bench-scheduler-bonus.ts",
+] as const;
 
 const GUARD_CALL =
   /const denied = benchDbHostDenied\(adminUrl, process\.env\);\s+if \(denied\) \{\s+console\.error\(denied\);\s+return 1;\s+\}/;
 
-describe("bench-grab.ts 与 bench-worker-jobs.ts 都走主机护栏，且在 new Client 之前", () => {
-  it.each(["scripts/bench-grab.ts", "scripts/bench-worker-jobs.ts"])(
+describe("四个压测脚本都走主机护栏，且在 new Client 之前", () => {
+  it.each(GUARDED_SCRIPTS)(
     "%s",
     (file) => {
       const source = readFileSync(new URL(`../${file}`, import.meta.url), "utf8");
@@ -466,10 +507,7 @@ describe("bench-grab.ts 与 bench-worker-jobs.ts 都走主机护栏，且在 new
   );
 
   it("脚本里的连接串只有过了护栏的 adminUrl 和由它派生的 databaseUrl（没有别的连库口）", () => {
-    for (const file of [
-      "scripts/bench-grab.ts",
-      "scripts/bench-worker-jobs.ts",
-    ]) {
+    for (const file of GUARDED_SCRIPTS) {
       const source = readFileSync(new URL(`../${file}`, import.meta.url), "utf8");
       const used = [...source.matchAll(/connectionString: (\w+)/g)].map(
         (match) => match[1] ?? "",
