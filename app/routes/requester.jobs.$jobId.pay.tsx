@@ -23,7 +23,7 @@ import type { PaymentIntentInfo } from "../core/ports/payments";
 import type { Job, TopUp } from "../core/ports/job";
 import { requireUser } from "../auth/session.server";
 import { getServerRepository } from "../db/repository.server";
-import { t, type Lang } from "../i18n";
+import { t, type Lang, type MessageKey } from "../i18n";
 import { getLang } from "../i18n/lang.server";
 import {
   getServerPaymentGateway,
@@ -77,11 +77,18 @@ type PayLoaderData = PaymentElements &
         /** 这笔补付的支付手续费（ADR 0033 §6，#2993）的快照。 */
         topUpPaymentFeeCents: Cents;
         /** 补付类型（#2280）：stale 提示按类型区分——Price Change 提示
-         * 放弃后重新加价，Variation 提示该 Variation 已过期（未付款）。 */
+         * 放弃后重新加价，Variation 的提示再按 variationExpiredUnpaid 选
+         * 正文（#3894）。 */
         topUpKind: TopUp["kind"];
         /** 这笔补付已不能付（#2125）：付款要素整体不下发，页面按
          * topUpKind 给对应提示。 */
         topUpStale: boolean;
+        /** 对应的 Variation 是否真的到期未付款（#3894）：只有这时
+         * Variation 的失效提示才写「已过期（未付款）」。补付失效本身不
+         * 区分原因（PI 被到期 / void 规则取消、停在页面上时 PI 被取消），
+         * 其余一律 false、页面给宽泛的「补付已失效」正文。Price Change
+         * 恒为 false。 */
+        variationExpiredUnpaid: boolean;
       }
   );
 
@@ -244,6 +251,12 @@ async function loaderTopUp(
     topUpAmountCents: topUp.amount,
     topUpFeeCents: topUp.fee,
     topUpPaymentFeeCents: topUp.paymentFee,
+    // #3894：用归属门已读出的本 Job 的 Assignment 判定，不再多查一次
+    //（#3762 后的口径）。查不到 Assignment 或下标越界按 false。
+    variationExpiredUnpaid:
+      topUp.kind === "variation" &&
+      access.assignments.find((a) => a.id === topUp.assignmentId)
+        ?.variations[topUp.variationIndex]?.status === "expiredUnpaid",
   };
   // 补付期间降过价（#2136 代理验收补充）：差额按「加价时的旧价 →
   // newPrice」算，现价 + 差额已不等于 newPrice，付完会被 confirmTopUp
@@ -361,25 +374,35 @@ export default function RequesterJobPayPage() {
   // 只显示提示（生产没配 Stripe、或网关上的 intent 没有 client secret）。
   const topUpStale = data.kind === "topUp" && data.topUpStale;
   // #2280：stale 提示按补付类型区分。Variation 的补付对应一笔已批准的
-  // Variation，放弃补付并不能让加价起死回生，只提示该 Variation 已过期
-  //（未付款，#3760）；Price Change 的补付作废后重新加价仍然可行，保持
-  // 原提示。
-  const staleKeys =
-    data.kind === "topUp" && data.topUpKind === "variation"
-      ? ({
-          title: "requester.pay.topUp.stale.variation.title",
-          body: "requester.pay.topUp.stale.variation.body",
-        } as const)
-      : ({
-          title: "requester.pay.topUp.stale.title",
-          body: "requester.pay.topUp.stale.body",
-        } as const);
+  // Variation，放弃补付并不能让加价起死回生，不提示重新加价；Price Change
+  // 的补付作废后重新加价仍然可行，保持原提示。
+  // #3894：Variation 的正文再按 variationExpiredUnpaid 二选一。补付失效本身
+  // 不区分原因（PI 被到期规则或 void 规则取消、金额对不上、停在页面上时
+  // PI 被取消），只有 Variation 真的到期未付款才写「已过期（未付款）」，
+  // 其余给宽泛的一条——页面加载时 Variation 仍 pending 的 #3725 客户端
+  // 路径也在其中。
+  let staleKeys: { title: MessageKey; body: MessageKey };
+  if (data.kind === "topUp" && data.topUpKind === "variation") {
+    staleKeys = {
+      title: "requester.pay.topUp.stale.variation.title",
+      body:
+        data.variationExpiredUnpaid
+          ? "requester.pay.topUp.stale.variation.body"
+          : "requester.pay.topUp.stale.variation.bodyGeneric",
+    };
+  } else {
+    staleKeys = {
+      title: "requester.pay.topUp.stale.title",
+      body: "requester.pay.topUp.stale.body",
+    };
+  }
   // #3725：补付分支给付款表单传失效提示——Requester 停在本页期间这笔
   // 补付的 PI 被 cancelAndVoidTopUp 取消后，再点付款不该甩 Stripe 原文，
-  // 改显同源的 stale 说明（文案按 topUpKind 选，与上面的 staleKeys 同源）
-  // 和回 Job 详情页的链接（在那里可重新发起补付）。首次付款分支不传，
-  // Stripe 的错误照旧原样展示。jobId 从路由参数来（loader 数据不带它）；
-  // 参数缺失（理论不可能）时宁可不传——回落 Stripe 原文也不会指错链接。
+  // 改显同源的 stale 说明（文案取自上面的 staleKeys：按 topUpKind 选，
+  // Variation 再按 variationExpiredUnpaid 选正文）和回 Job 详情页的链接
+  //（在那里可重新发起补付）。首次付款分支不传，Stripe 的错误照旧原样
+  // 展示。jobId 从路由参数来（loader 数据不带它）；参数缺失（理论不可能）
+  // 时宁可不传——回落 Stripe 原文也不会指错链接。
   const { jobId } = useParams<"jobId">();
   const topUpExpired =
     data.kind === "topUp" && jobId !== undefined

@@ -128,6 +128,7 @@ const TOPUP_LOADER_DATA = {
   topUpFeeCents: 150,
   topUpPaymentFeeCents: 115,
   topUpStale: false,
+  variationExpiredUnpaid: false,
   paymentsAvailable: true,
   testPaymentMode: true,
   publishableKey: "pk_test_2123",
@@ -333,16 +334,35 @@ const STALE_OVERRIDES = {
   returnUrl: undefined,
 };
 
-// #2280：Variation 的补付作废时提示改为「已失效，Variation 已过期（未付款）」
-//（放弃补付救不回已批准的 Variation；#3760 起过期不再写「2 小时未付按拒绝
-// 处理」），不再提示重新加价。
+// #2280：Variation 的补付作废时不能提示重新加价（放弃补付救不回已批准的
+// Variation；#3760 起过期不再写「2 小时未付按拒绝处理」）。标题同为
+// 「这笔补付已失效」，正文按 variationExpiredUnpaid 二选一（#3894）：
+// Variation 真的到期未付款才写「Variation 已过期（未付款）」。
+const VARIATION_EXPIRED_OVERRIDES = {
+  ...STALE_OVERRIDES,
+  topUpKind: "variation" as TopUp["kind"],
+  variationExpiredUnpaid: true,
+};
+
+// #3894：补付失效但 Variation 不是到期未付款（到期 / void 规则正在取消 PI
+// 的窗口、PI 因别的原因被取消）——正文是宽泛的一条，不提「已过期（未付款）」。
 const VARIATION_STALE_OVERRIDES = {
   ...STALE_OVERRIDES,
   topUpKind: "variation" as TopUp["kind"],
+  variationExpiredUnpaid: false,
 };
 
 function alerts(html: string): string[] {
   return html.match(/<div role="alert"[\s\S]*?<\/div><\/div>/g) ?? [];
+}
+
+/** 提示的正文文字：标题元素 </p> 之后的正文 div（Alert 的结构是
+ *  <p class="font-semibold">标题</p><div>正文</div>），按元素取、再去掉
+ *  标签——不在整段提示里搜子串（#1101）。 */
+function alertBodyText(alert: string): string {
+  const titleEnd = alert.indexOf("</p>");
+  expect(titleEnd).toBeGreaterThan(-1);
+  return alert.slice(titleEnd + "</p>".length).replace(/<[^>]+>/g, "");
 }
 
 describe("/requester/jobs/:jobId/pay 渲染：补付已不能付（#2125）", () => {
@@ -374,36 +394,81 @@ describe("/requester/jobs/:jobId/pay 渲染：补付已不能付（#2125）", ()
     expect(html).not.toContain("立即支付");
   });
 
-  it("英文（Variation）：提示说这笔补付已失效、Variation 已过期（未付款），不说重新加价", () => {
-    const html = renderTopUpPage("en", VARIATION_STALE_OVERRIDES);
+  it("英文（Variation 到期未付款）：提示说这笔补付已失效、Variation 已过期（未付款），不说重新加价", () => {
+    const html = renderTopUpPage("en", VARIATION_EXPIRED_OVERRIDES);
 
     const shown = alerts(html);
     expect(shown).toHaveLength(1);
-    expect(shown[0]).toContain("This top-up is no longer valid");
-    // renderToStaticMarkup 把文案里的 ' 转义成 &#x27;，比对前同样转义
-    //（写法同 operator.disputes 详情页渲染测试）。
     expect(shown[0]).toContain(
+      '<p class="font-semibold">This top-up is no longer valid</p>',
+    );
+    // 正文按元素比对全文（#3894：只有 variationExpiredUnpaid 为 true 才
+    // 是这句）。renderToStaticMarkup 把文案里的 ' 转义成 &#x27;，比对前
+    // 同样转义（写法同 operator.disputes 详情页渲染测试）。
+    expect(alertBodyText(shown[0])).toBe(
       "This top-up can no longer be paid. The Variation has expired (unpaid).".replace(
         /'/g,
         "&#x27;",
       ),
     );
-    // 锚：上面的提示存在且唯一。旧的「放弃后重新加价」提示不再出现。
+    // 锚：上面的提示存在且唯一、正文比对的是全文。旧的「放弃后重新加价」
+    // 提示不再出现。
     expect(html).not.toContain(
       "Cancel this top-up, then change the price again.",
     );
   });
 
-  it("中文（Variation）：提示是「这笔补付已失效」，说明该 Variation 已过期（未付款）", () => {
-    const html = renderTopUpPage("zh-CN", VARIATION_STALE_OVERRIDES);
+  it("中文（Variation 到期未付款）：提示是「这笔补付已失效」，说明该 Variation 已过期（未付款）", () => {
+    const html = renderTopUpPage("zh-CN", VARIATION_EXPIRED_OVERRIDES);
 
     const shown = alerts(html);
     expect(shown).toHaveLength(1);
-    expect(shown[0]).toContain("这笔补付已失效");
     expect(shown[0]).toContain(
+      '<p class="font-semibold">这笔补付已失效</p>',
+    );
+    expect(alertBodyText(shown[0])).toBe(
       "这笔补付已无法付款。该 Variation 已过期（未付款）。",
     );
-    // 锚：上面的提示存在且唯一。旧的「放弃后重新加价」提示不再出现。
+    // 锚：上面的提示存在且唯一、正文比对的是全文。旧的「放弃后重新加价」
+    // 提示不再出现。
+    expect(html).not.toContain("请放弃这笔补付后重新加价。");
+    expect(html).not.toContain("这笔补付已不能付款");
+  });
+
+  // #3894 验收标准 1 的另一半：补付失效的原因不是到期未付款时（PI 被
+  // void 规则取消、金额对不上……），正文宽泛，不写「已过期（未付款）」。
+  it("英文（Variation 失效但不是到期未付款）：正文是宽泛的「补付已不能付，回 Job 看当前状态」，不写 expired (unpaid)", () => {
+    const html = renderTopUpPage("en", VARIATION_STALE_OVERRIDES);
+
+    const shown = alerts(html);
+    // 先断言提示存在且唯一，再做否定断言（#1101）。
+    expect(shown).toHaveLength(1);
+    expect(shown[0]).toContain(
+      '<p class="font-semibold">This top-up is no longer valid</p>',
+    );
+    // 正文按元素比对全文：宽泛的一条，不是「expired (unpaid)」。
+    expect(alertBodyText(shown[0])).toBe(
+      "This top-up can no longer be paid. Go back to the job to see its current status.",
+    );
+    // 金额照常展示三行，不渲染付款控件（锚：上面的提示存在且唯一）。
+    expect(amountRows(html)).toHaveLength(3);
+    expect(html).not.toContain("Pay now");
+  });
+
+  it("中文（Variation 失效但不是到期未付款）：正文是宽泛的「补付已无法付款，回工单详情看当前状态」，不写「已过期（未付款）」", () => {
+    const html = renderTopUpPage("zh-CN", VARIATION_STALE_OVERRIDES);
+
+    const shown = alerts(html);
+    // 先断言提示存在且唯一，再做否定断言（#1101）。
+    expect(shown).toHaveLength(1);
+    expect(shown[0]).toContain(
+      '<p class="font-semibold">这笔补付已失效</p>',
+    );
+    // 正文按元素比对全文：宽泛的一条，不写「已过期（未付款）」。
+    expect(alertBodyText(shown[0])).toBe(
+      "这笔补付已无法付款。请回到工单详情页查看当前状态。",
+    );
+    // 锚：上面的提示存在且唯一。Price Change 的提示不出现。
     expect(html).not.toContain("请放弃这笔补付后重新加价。");
     expect(html).not.toContain("这笔补付已不能付款");
   });
