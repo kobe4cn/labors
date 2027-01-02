@@ -14,7 +14,11 @@ import type {
   PaymentGateway,
   Repository,
 } from "./ports";
-import { RefundAlreadyCompletedError, isRefundRejectedError } from "./ports";
+import {
+  RefundAlreadyCompletedError,
+  isRefundBalanceInsufficientError,
+  isRefundRejectedError,
+} from "./ports";
 import {
   refundedByIntent as computeRefundedByIntent,
   succeededExternalByIntent,
@@ -79,7 +83,9 @@ import {
  * 指数退避重试（#3635，见 recordRetryableFailure）：10 秒起每次翻倍、
  * 封顶 1 小时，到点之前整个 Job 不进待派发、排在后面的分录静默跳过；
  * 累计 15 次仍失败先向网关核对，查不到自家的退款才转失败（那一轮同
- * 一 Job 排在后面的分录同样跳过，下一轮照常）。下一轮按落库的 parts
+ * 一 Job 排在后面的分录同样跳过，下一轮照常）。平台余额不足（#3776）
+ * 也按可重试处理，每条分录第一次遇到时另打一次
+ * refund-balance-insufficient 告警。下一轮按落库的 parts
  * 重算：已有 part 的来源跳过，失败那笔的
  * 金额由「分录金额 − parts 合计」和来源余额确定地算出来，幂等键和金
  * 额都与上一轮相同。listGatewayRefundEntryIds 已把 parts 合计满额的
@@ -494,15 +500,36 @@ export function refundDispatchRule(deps: {
     const recordRetryableFailure = async (
       entry: LedgerEntry & { jobId: string },
       error: unknown,
+      paymentIntentId: string,
     ): Promise<number> => {
-      let previousAttempts = 0;
+      // 平台余额不足（#3776）是暂时的，同样走退避；但第一次遇到时打一次
+      // 运营告警——不然充值之前会一直静默重试。「第一次」按库里上一条
+      // 记录的错误类别判断，不按次数：先遇网络错误、后遇余额不足的那
+      // 一次也要告警。读旧记录抛错时看不出是不是第一次，按第一次处理、
+      // 照样告警（宁可多报一条，也不静默）。去重状态只能在库里，不能放
+      // 进程内存（多实例）。告警只带三个 id，不带金额和错误 message
+      const balanceInsufficient = isRefundBalanceInsufficientError(error);
+      let previous: Awaited<
+        ReturnType<Repository["getRefundDispatchAttempt"]>
+      > = null;
       try {
-        previousAttempts =
-          (await deps.repo.getRefundDispatchAttempt(entry.id))?.attempts ?? 0;
+        previous =
+          (await deps.repo.getRefundDispatchAttempt(entry.id)) ?? null;
       } catch (readError) {
         console.error(
           `refund dispatch attempt read failed for entry ${entry.id} (job ${entry.jobId}): ${errorNameOf(readError)}`,
         );
+      }
+      const previousAttempts = previous?.attempts ?? 0;
+      if (
+        balanceInsufficient &&
+        previous?.lastErrorKind !== "balance_insufficient"
+      ) {
+        opsAlert("refund-balance-insufficient", {
+          ledgerEntryId: entry.id,
+          jobId: entry.jobId,
+          paymentIntentId,
+        });
       }
       let attempts = previousAttempts + 1;
       try {
@@ -517,7 +544,10 @@ export function refundDispatchRule(deps: {
                   REFUND_RETRY_MAX_INTERVAL_MS,
                 ),
             ),
-            errorKind: errorNameOf(error),
+            // 余额不足按 Stripe 的错误码记（固定值），别的仍是错误类型名
+            errorKind: balanceInsufficient
+              ? "balance_insufficient"
+              : errorNameOf(error),
             at: now,
           })
         ).attempts;
@@ -1129,7 +1159,11 @@ export function refundDispatchRule(deps: {
             // 可重试的失败按指数退避（#3635）：记一次退避，这个 Job 排在
             // 后面的分录本轮静默跳过，下一轮起到点前整个 Job 不进待派发；
             // 没到上限就照旧抛给兜底打「refund dispatch failed」
-            const attempts = await recordRetryableFailure(entry, error);
+            const attempts = await recordRetryableFailure(
+              entry,
+              error,
+              source.paymentIntentId,
+            );
             backoffJobs.add(entry.jobId);
             if (attempts < REFUND_RETRY_MAX_ATTEMPTS) {
               throw error;
@@ -1482,7 +1516,11 @@ export function refundDispatchRule(deps: {
             // 可重试的失败按指数退避（#3635）：记一次退避，这个 Job 排在
             // 后面的分录本轮静默跳过，下一轮起到点前整个 Job 不进待派发；
             // 没到上限就照旧抛给兜底打「refund dispatch failed」
-            const attempts = await recordRetryableFailure(entry, error);
+            const attempts = await recordRetryableFailure(
+              entry,
+              error,
+              paymentIntentId,
+            );
             backoffJobs.add(entry.jobId);
             if (attempts < REFUND_RETRY_MAX_ATTEMPTS) {
               throw error;

@@ -24,7 +24,11 @@ import { recordGatewayRefundEvent } from "./gateway-refund-events";
 import type { LedgerEntry } from "./ledger";
 import { refundDispatchRule } from "./refund-dispatch";
 import type { JobFundingSource } from "./ports";
-import { RefundAlreadyCompletedError, RefundRejectedError } from "./ports";
+import {
+  RefundAlreadyCompletedError,
+  RefundBalanceInsufficientError,
+  RefundRejectedError,
+} from "./ports";
 // 支付手续费保持 0（#2959 前的口径）：退款可退余额/封顶的金额断言都是
 // 两相加口径写的；三项合计本身由 marketplace.test.ts 的 #2959 用例专测。
 import { useZeroPaymentFee } from "../test/fee-rate-fixtures";
@@ -11716,13 +11720,53 @@ describe("refundDispatchRule 遇可重试的网关失败：指数退避重试、
       .map(([message]) => String(message))
       .filter((line) => line.startsWith("[ops-alert] refund-failed"));
 
+  /** 网关持续抛的可重试错误，和它在退避记录、失败日志里应有的样子 */
+  interface GatewayFailure {
+    error: Error;
+    /** 退避记录 lastErrorKind 的预期值 */
+    errorKind: string;
+    /** 失败日志那一行里、错误类型名后面的网关错误明细，没有就是空串 */
+    failedDetail: string;
+    /** 第一轮除失败日志之外多打的退款日志行（按打出顺序，都排在失败日志之前） */
+    firstRoundExtraLines: (ids: {
+      entryId: string;
+      jobId: string;
+      paymentIntentId: string;
+    }) => string[];
+  }
+  /** 普通错误：既不是拒绝，也不是「已全额退款」的重放 */
+  const gatewayTimeout: GatewayFailure = {
+    error: new Error("gateway timeout"),
+    errorKind: "Error",
+    failedDetail: "",
+    firstRoundExtraLines: () => [],
+  };
+  /**
+   * 平台余额不足（#3776）：适配器把它归成 RefundBalanceInsufficientError。
+   * 退避记录的类别按错误码记；第一次遇到打一行告警，排在那一轮的失败
+   * 日志之前。文案在这里写死，不从实现抄
+   */
+  const balanceInsufficient: GatewayFailure = {
+    error: new RefundBalanceInsufficientError("balance_insufficient"),
+    errorKind: "balance_insufficient",
+    failedDetail:
+      ' type=- code=balance_insufficient message="refund: platform balance is insufficient"',
+    firstRoundExtraLines: ({ entryId, jobId, paymentIntentId }) => [
+      `[ops-alert] refund-balance-insufficient ledgerEntryId=${entryId} jobId=${jobId} paymentIntentId=${paymentIntentId}`,
+    ],
+  };
+
   /**
    * 一条待派发的分录（500），网关对它要退的那笔 PaymentIntent 持续抛
-   * 可重试的错误（普通 Error：既不是拒绝，也不是「已全额退款」的重放）。
+   * 给定的可重试错误（默认是普通 Error：既不是拒绝，也不是「已全额
+   * 退款」的重放）。
    * original：Job 没有 Top-up，整条退在首次付款上；split：先让一笔
    * Top-up 生效，分录整条落在 Top-up 上
    */
-  async function failingRefund(path: RefundPath) {
+  async function failingRefund(
+    path: RefundPath,
+    failure: GatewayFailure = gatewayTimeout,
+  ) {
     const ctx = await setup();
     const paid = await publishPaid(ctx.marketplace, ctx.payments, "r1");
     const intentId =
@@ -11740,11 +11784,11 @@ describe("refundDispatchRule 遇可重试的网关失败：指数退避重试、
           ).paymentIntentId
         : paid.intentId;
     const entry = await appendRefundEntry(ctx.repo, paid.job.id, "r1", 500);
-    ctx.payments.rejectRefundsFor(intentId, new Error("gateway timeout"));
+    ctx.payments.rejectRefundsFor(intentId, failure.error);
     const error = spyConsoleError();
     const refundCalls = vi.spyOn(ctx.payments, "refund");
-    /** 每次真正调网关失败打的那一行：只有三个 id 与错误类型 */
-    const failedLine = `refund dispatch failed for entry ${entry.id} (job ${paid.job.id}, paymentIntent ${intentId}): Error`;
+    /** 每次真正调网关失败打的那一行：三个 id、错误类型与网关错误明细 */
+    const failedLine = `refund dispatch failed for entry ${entry.id} (job ${paid.job.id}, paymentIntent ${intentId}): ${failure.error.name}${failure.failedDetail}`;
     return {
       ...ctx,
       job: paid.job,
@@ -11752,6 +11796,14 @@ describe("refundDispatchRule 遇可重试的网关失败：指数退避重试、
       intentId,
       error,
       failedLine,
+      /** 退避记录里 lastErrorKind 的预期值 */
+      errorKind: failure.errorKind,
+      /** 第一轮除失败日志之外多打的退款日志行 */
+      extraLines: failure.firstRoundExtraLines({
+        entryId: entry.id,
+        jobId: paid.job.id,
+        paymentIntentId: intentId,
+      }),
       /** 把时钟拨到指定时刻再推进一轮 */
       runAt: async (at: number) => {
         ctx.clock.set(new Date(at));
@@ -11806,9 +11858,13 @@ describe("refundDispatchRule 遇可重试的网关失败：指数退避重试、
     expect(await probe.attempt()).toEqual({
       attempts: 1,
       nextAttemptAt: new Date(FIRST_ROUND_AT + 10_000),
-      lastErrorKind: "Error",
+      lastErrorKind: probe.errorKind,
     });
-    expect(refundLogLines(probe.error)).toEqual([probe.failedLine]);
+    // 多出的行（余额不足的首次告警）在记退避时打，早于抛给兜底的失败日志
+    expect(refundLogLines(probe.error)).toEqual([
+      ...probe.extraLines,
+      probe.failedLine,
+    ]);
   }
 
   /**
@@ -11830,7 +11886,7 @@ describe("refundDispatchRule 遇可重试的网关失败：指数退避重试、
     expect(await probe.attempt()).toEqual({
       attempts: attempt,
       nextAttemptAt: new Date(failedAt + interval),
-      lastErrorKind: "Error",
+      lastErrorKind: probe.errorKind,
     });
   }
 
@@ -11857,10 +11913,12 @@ describe("refundDispatchRule 遇可重试的网关失败：指数退避重试、
     expect(await probe.attempt()).toEqual({
       attempts: attempt + 1,
       nextAttemptAt: new Date(retriedAt + RETRY_INTERVALS_MS[attempt]!),
-      lastErrorKind: "Error",
+      lastErrorKind: probe.errorKind,
     });
     expect(probe.failureCount()).toBe(attempt + 1);
-    expect(refundLogLines(probe.error)).toHaveLength(attempt + 1);
+    expect(refundLogLines(probe.error)).toHaveLength(
+      attempt + 1 + probe.extraLines.length,
+    );
     return retriedAt;
   }
 
@@ -12457,6 +12515,246 @@ describe("refundDispatchRule 遇可重试的网关失败：指数退避重试、
         `refund rejected by gateway for entry ${entry.id} (job ${probe.job.id}, paymentIntent ${intentId}): RefundRejectedError type=- code=card_declined message="refund: gateway rejected creating the refund"`,
         `[ops-alert] refund-failed refundId=rejected_${entry.id}_${FIRST_ROUND_AT} paymentIntentId=${intentId} origin=platform`,
       ]);
+    },
+  );
+
+  // #3776（拆 2）：平台余额不足是暂时的，按可重试处理——走上面的指数
+  // 退避，第一次遇到打一行 refund-balance-insufficient 告警（只打一次，
+  // 避免一直静默重试），持续到第 15 次照常转失败。
+
+  /** console.error 里以 [ops-alert] refund-balance-insufficient 开头的行，整行、按顺序 */
+  const balanceInsufficientAlerts = (
+    error: ReturnType<typeof spyConsoleError>,
+  ) =>
+    error.mock.calls
+      .map(([message]) => String(message))
+      .filter((line) =>
+        line.startsWith("[ops-alert] refund-balance-insufficient"),
+      );
+  /** n 行相同的内容 */
+  const repeatedLines = (line: string, count: number) =>
+    Array.from({ length: count }, () => line);
+
+  it.each(refundPaths)(
+    "%s：平台余额不足不转失败——写退避记录（lastErrorKind=balance_insufficient），第一次遇到打一行 refund-balance-insufficient 告警（完整文案），之后几次退避重试里告警保持 1 次（#3776）",
+    async (_, path) => {
+      const probe = await failingRefund(path, balanceInsufficient);
+      const { repo, job, entry, intentId, error } = probe;
+      const alertLine = `[ops-alert] refund-balance-insufficient ledgerEntryId=${entry.id} jobId=${job.id} paymentIntentId=${intentId}`;
+
+      // 第 1 次：不转失败，记一次退避（10 秒后再试），类别按错误码记；
+      // 告警只带三个 id，恰好一行
+      await failFirst(probe);
+      expect(await probe.attempt()).toEqual({
+        attempts: 1,
+        nextAttemptAt: new Date(FIRST_ROUND_AT + 10_000),
+        lastErrorKind: "balance_insufficient",
+      });
+      expect(balanceInsufficientAlerts(error)).toEqual([alertLine]);
+
+      // 到点重试 3 次（第 2–4 次失败）都还是余额不足：每次多调一次网关、
+      // 多一行失败日志，告警不再打
+      let failedAt = FIRST_ROUND_AT;
+      for (let attempt = 1; attempt <= 3; attempt += 1) {
+        failedAt = await retryAndFail(probe, attempt, failedAt);
+        expect(balanceInsufficientAlerts(error)).toEqual([alertLine]);
+      }
+      expect(probe.entryCallCount()).toBe(4);
+
+      // 4 次都没转失败：没有退款记录、没有事件、没有 refund-failed 告警，
+      // 也不发通知
+      expect(await probe.persisted()).toEqual([]);
+      expect(await repo.listGatewayRefundEvents()).toEqual([]);
+      expect(refundFailedAlerts(error)).toEqual([]);
+      expect(notificationsOf(probe.notifier)).toEqual([]);
+      // 整个过程的退款日志：1 行告警 + 4 行失败日志，没有别的
+      expect(refundLogLines(error)).toEqual([
+        alertLine,
+        ...repeatedLines(probe.failedLine, 4),
+      ]);
+    },
+  );
+
+  it.each(refundPaths)(
+    "%s：先遇网络错误、后遇平台余额不足——换成余额不足的那一次才打告警，共 1 次；不转失败（#3776）",
+    async (_, path) => {
+      const probe = await failingRefund(path);
+      const { repo, payments, job, entry, intentId, error } = probe;
+      const alertLine = `[ops-alert] refund-balance-insufficient ledgerEntryId=${entry.id} jobId=${job.id} paymentIntentId=${intentId}`;
+      const balanceFailedLine = `refund dispatch failed for entry ${entry.id} (job ${job.id}, paymentIntent ${intentId}): ${balanceInsufficient.error.name}${balanceInsufficient.failedDetail}`;
+
+      // 第 1 次是网络错误：没有余额不足告警，退避记录的类别是错误名
+      await failFirst(probe);
+      expect(await probe.attempt()).toMatchObject({ lastErrorKind: "Error" });
+      expect(balanceInsufficientAlerts(error)).toEqual([]);
+
+      // 网关改成余额不足：到点重试的第 2 次失败才第一次告警
+      payments.rejectRefundsFor(intentId, balanceInsufficient.error);
+      const secondAt = FIRST_ROUND_AT + 10_000;
+      await probe.runAt(secondAt);
+      expect(probe.entryCallCount()).toBe(2);
+      expect(await probe.attempt()).toEqual({
+        attempts: 2,
+        nextAttemptAt: new Date(secondAt + 20_000),
+        lastErrorKind: "balance_insufficient",
+      });
+      expect(balanceInsufficientAlerts(error)).toEqual([alertLine]);
+
+      // 之后 3 次到点重试仍是余额不足：告警保持 1 次
+      let failedAt = secondAt;
+      for (const interval of [20_000, 40_000, 80_000]) {
+        await probe.runAt(failedAt + interval);
+        failedAt += interval;
+        expect(balanceInsufficientAlerts(error)).toEqual([alertLine]);
+      }
+      expect(probe.entryCallCount()).toBe(5);
+      expect(await probe.attempt()).toEqual({
+        attempts: 5,
+        nextAttemptAt: new Date(failedAt + 160_000),
+        lastErrorKind: "balance_insufficient",
+      });
+
+      // 5 次都没转失败
+      expect(await probe.persisted()).toEqual([]);
+      expect(await repo.listGatewayRefundEvents()).toEqual([]);
+      expect(refundFailedAlerts(error)).toEqual([]);
+      expect(notificationsOf(probe.notifier)).toEqual([]);
+      // 退款日志：网络失败的 1 行、告警 1 行、余额不足失败的 4 行
+      expect(refundLogLines(error)).toEqual([
+        probe.failedLine,
+        alertLine,
+        ...repeatedLines(balanceFailedLine, 4),
+      ]);
+    },
+  );
+
+  it("instanceof 判不出的 RefundBalanceInsufficientError（只认 name）同样按余额不足处理：退避记录写 balance_insufficient、告警 1 次（#3776）", async () => {
+    const probe = await failingRefund("original");
+    const { payments, job, entry, intentId, error } = probe;
+    // 模块被加载了两份（或错误跨进程边界序列化过）时 instanceof 判不出，
+    // 端口的判断函数按 name 兜底
+    const detached = new Error("refund: platform balance is insufficient");
+    detached.name = "RefundBalanceInsufficientError";
+    payments.rejectRefundsFor(intentId, detached);
+
+    await probe.runAt(FIRST_ROUND_AT);
+
+    expect(await probe.attempt()).toEqual({
+      attempts: 1,
+      nextAttemptAt: new Date(FIRST_ROUND_AT + 10_000),
+      lastErrorKind: "balance_insufficient",
+    });
+    expect(balanceInsufficientAlerts(error)).toEqual([
+      `[ops-alert] refund-balance-insufficient ledgerEntryId=${entry.id} jobId=${job.id} paymentIntentId=${intentId}`,
+    ]);
+    expect(await probe.persisted()).toEqual([]);
+  });
+
+  it.each(refundPaths)(
+    "%s：读旧退避记录抛错时看不出是不是第一次遇到余额不足——按第一次处理，照样告警 1 次（宁可多报一条，也不静默重试）（#3776）",
+    async (_, path) => {
+      const probe = await failingRefund(path, balanceInsufficient);
+      const { job, entry, intentId, error } = probe;
+      const readAttempt = vi
+        .spyOn(probe.repo, "getRefundDispatchAttempt")
+        .mockRejectedValue(new Error("db down"));
+
+      await probe.runAt(FIRST_ROUND_AT);
+
+      // 读失败自己记一行；旧次数按 0 算，这一次记成第 1 次、10 秒后再试
+      readAttempt.mockRestore();
+      expect(await probe.attempt()).toEqual({
+        attempts: 1,
+        nextAttemptAt: new Date(FIRST_ROUND_AT + 10_000),
+        lastErrorKind: "balance_insufficient",
+      });
+      expect(balanceInsufficientAlerts(error)).toEqual([
+        `[ops-alert] refund-balance-insufficient ledgerEntryId=${entry.id} jobId=${job.id} paymentIntentId=${intentId}`,
+      ]);
+      expect(await probe.persisted()).toEqual([]);
+      expect(refundLogLines(error)).toEqual([
+        `refund dispatch attempt read failed for entry ${entry.id} (job ${job.id}): Error`,
+        `[ops-alert] refund-balance-insufficient ledgerEntryId=${entry.id} jobId=${job.id} paymentIntentId=${intentId}`,
+        probe.failedLine,
+      ]);
+    },
+  );
+
+  it.each(refundPaths)(
+    "%s：平台余额不足持续到第 15 次仍失败：先向网关核对，PI 上没有本分录的退款才转失败——落 retry_exhausted_ 合成号与 platform/failed 事件、打 refund-failed 告警；余额不足告警整个过程只有 1 次（#3776）",
+    async (_, path) => {
+      const probe = await failingRefund(path, balanceInsufficient);
+      const { repo, payments, marketplace, job, entry, intentId, error } =
+        probe;
+      const alertLine = `[ops-alert] refund-balance-insufficient ledgerEntryId=${entry.id} jobId=${job.id} paymentIntentId=${intentId}`;
+      const listRefunds = vi.spyOn(payments, "listRefunds");
+
+      // 前 14 次：一直是余额不足，没转失败、没核对过，告警只有第一行
+      const fourteenthAt = await failToFourteenth(probe);
+      expect(listRefunds).not.toHaveBeenCalled();
+      expect(await repo.listGatewayRefundEvents()).toEqual([]);
+      expect(refundFailedAlerts(error)).toEqual([]);
+      expect(balanceInsufficientAlerts(error)).toEqual([alertLine]);
+
+      const fifteenthAt = await failFifteenth(probe, fourteenthAt);
+
+      // 核对恰好一次，查的是出错的这笔 PI；网关上没有本分录的退款 →
+      // 转失败：落一条合成号的记录（网关上查不到这个号），退避记录清掉
+      const reference = `retry_exhausted_${entry.id}_${fifteenthAt}`;
+      expect(listRefunds.mock.calls).toEqual([[intentId]]);
+      expect(await probe.persisted()).toEqual([
+        [entry.id, intentId, 500, reference],
+      ]);
+      expect(await probe.attempt()).toBeNull();
+      // platform/failed 事件恰好一条
+      expect(await repo.listGatewayRefundEvents()).toMatchObject([
+        {
+          refundId: reference,
+          paymentIntentId: intentId,
+          amount: 500,
+          origin: "platform",
+          status: "failed",
+        },
+      ]);
+      expect(refundFailedAlerts(error)).toEqual([
+        `[ops-alert] refund-failed refundId=${reference} paymentIntentId=${intentId} origin=platform`,
+      ]);
+      // 转失败没有让余额不足告警再打
+      expect(balanceInsufficientAlerts(error)).toEqual([alertLine]);
+      // 整个过程的退款日志 = 15 行失败 + 余额不足告警 1 行 + refund-failed 1 行
+      expect(refundLogLines(error)).toHaveLength(17);
+      // 转失败不算退完：不发 jobRefunded
+      expect(notificationsOf(probe.notifier)).toEqual([]);
+
+      // 之后不再调网关、不再核对、不再打退款日志
+      await probe.runAt(fifteenthAt + HOUR_MS);
+      expect(probe.entryCallCount()).toBe(15);
+      expect(listRefunds).toHaveBeenCalledTimes(1);
+      expect(refundLogLines(error)).toHaveLength(17);
+      expect(balanceInsufficientAlerts(error)).toEqual([alertLine]);
+
+      // 运营作废这条失败记录后重派，又撞上余额不足：转失败时退避记录已
+      // 清掉，算新的一次——再告警一条，退避从 1 次重新计
+      probe.clock.set(new Date(fifteenthAt + 24 * HOUR_MS));
+      await marketplace.voidGatewayRefund({
+        jobId: job.id,
+        ledgerEntryId: entry.id,
+        refundId: reference,
+        reason: "Refund failed after retries",
+        operatorId: "op-finance",
+      });
+      payments.expireIdempotencyKeys();
+      const reissuedAt = fifteenthAt + 25 * HOUR_MS;
+      await probe.runAt(reissuedAt);
+      expect(probe.entryCallCount()).toBe(16);
+      expect(await probe.attempt()).toEqual({
+        attempts: 1,
+        nextAttemptAt: new Date(reissuedAt + 10_000),
+        lastErrorKind: "balance_insufficient",
+      });
+      expect(balanceInsufficientAlerts(error)).toEqual([alertLine, alertLine]);
+      // 转失败的告警没有再打
+      expect(refundFailedAlerts(error)).toHaveLength(1);
     },
   );
 });

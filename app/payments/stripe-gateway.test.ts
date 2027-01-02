@@ -28,8 +28,10 @@ import {
 import {
   GatewayIdempotencyConflictError,
   RefundAlreadyCompletedError,
+  RefundBalanceInsufficientError,
   RefundRejectedError,
   SetupIntentNotFoundError,
+  isRefundRejectedError,
 } from "../core/ports";
 import {
   FakeClock,
@@ -1234,6 +1236,42 @@ describe("createStripeGateway（不需要密钥的行为）", () => {
         expect((caught as RefundRejectedError).code).toBe(code);
       },
     );
+
+    // #3776：平台余额不足（Stripe 回 balance_insufficient，HTTP 400 的
+    // StripeInvalidRequestError）是暂时的，充值后就能退——不算拒绝，归到
+    // 端口的 RefundBalanceInsufficientError 让派发规则按可重试处理（走
+    // #3635 的指数退避），code 带给对账的人。它不能是 RefundRejectedError：
+    // 派发规则先判拒绝，是的话直接转失败
+    it("refund 遇 balance_insufficient：抛 RefundBalanceInsufficientError（不是 RefundRejectedError），code 原样带出，message 不带 intent id（#3776）", async () => {
+      const create = vi
+        .spyOn(protoOf(sdk.refunds), "create")
+        .mockRejectedValue(
+          new Stripe.errors.StripeInvalidRequestError({
+            message: "Insufficient balance in the account to refund pi_1341.",
+            code: "balance_insufficient",
+            statusCode: 400,
+          }),
+        );
+      const gateway = createStripeGateway("sk_test_构造不调用 API");
+
+      const caught: unknown = await gateway
+        .refund(input)
+        .catch((error_: unknown) => error_);
+
+      expect(create).toHaveBeenCalledTimes(1);
+      expect(caught).toBeInstanceOf(RefundBalanceInsufficientError);
+      // 归成拒绝的话派发规则会直接转失败（上面 #3633 的行为）
+      expect(caught).not.toBeInstanceOf(RefundRejectedError);
+      expect(isRefundRejectedError(caught)).toBe(false);
+      // 端口错误的固定文案。Stripe 的原始 message 带 intent id，不能带
+      // 出来：调用方把错误名和 message 记进告警日志。
+      expect((caught as Error).message).toBe(
+        "refund: platform balance is insufficient",
+      );
+      expect((caught as RefundBalanceInsufficientError).code).toBe(
+        "balance_insufficient",
+      );
+    });
 
     it.each([
       {
