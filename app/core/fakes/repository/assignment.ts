@@ -201,6 +201,23 @@ function copyAssignment(assignment: Assignment): Assignment {
   };
 }
 
+/** 这条在用的 Assignment 算不算「这位 owner 名下的 Job」（口径同端口注释
+ *  的 listLatestJobsForWorkers）：个人 Job（requesterId 是这位 owner），或
+ *  本人发布的 Organization Job（#2263：requesterId 在调用方传入的 orgIds
+ *  里、publishedBy 是这位 owner）。listLatestJobsForWorkers 与
+ *  listLatestJobsForWorkersByOwner（#3896）共用，两个方法的口径不漂移。 */
+function belongsToOwner(
+  assignment: Assignment,
+  job: Job,
+  ownerId: string,
+  orgSet: ReadonlySet<string>,
+): boolean {
+  if (assignment.requesterId === ownerId) {
+    return true;
+  }
+  return orgSet.has(assignment.requesterId) && job.publishedBy === ownerId;
+}
+
 /** Assignment 层（#466）。 */
 export class InMemoryAssignmentStore extends InMemoryJobStore implements AssignmentRepository {
   private readonly assignments: Assignment[] = [];
@@ -841,12 +858,7 @@ export class InMemoryAssignmentStore extends InMemoryJobStore implements Assignm
       if (job === undefined) {
         continue;
       }
-      const isPersonal = assignment.requesterId === ownerId;
-      const isOrgPublishedByOwner =
-        !isPersonal &&
-        orgSet.has(assignment.requesterId) &&
-        job.publishedBy === ownerId;
-      if (!isPersonal && !isOrgPublishedByOwner) {
+      if (!belongsToOwner(assignment, job, ownerId, orgSet)) {
         continue;
       }
       const current = latest.get(assignment.workerId);
@@ -857,6 +869,53 @@ export class InMemoryAssignmentStore extends InMemoryJobStore implements Assignm
         continue;
       }
       latest.set(assignment.workerId, {
+        jobId: assignment.jobId,
+        title: job.title,
+        grabbedAt: new Date(assignment.grabbedAt),
+        requesterId: assignment.requesterId,
+      });
+    }
+    return latest;
+  }
+
+  async listLatestJobsForWorkersByOwner(
+    ownerId: string,
+    workerIds: readonly string[],
+    orgIds: readonly string[] = [],
+  ): Promise<Map<string, Map<string, LatestJobForWorker>>> {
+    // 遍历、筛选与打平同 listLatestJobsForWorkers（单次遍历，#1101：查库
+    // 次数不随数据量分次查），只是键从 workerId 变成 (workerId,
+    // requesterId)：同一位 Worker 的个人单不挤掉企业那一方（#3896）。
+    // 某个所属方下没有 Job 时不放内层的键；没有 Job 的 Worker 不放外层
+    // 的键。
+    const ids = new Set(workerIds);
+    const orgSet = new Set(orgIds);
+    const latest = new Map<string, Map<string, LatestJobForWorker>>();
+    for (let index = 0; index < this.assignments.length; index += 1) {
+      const assignment = this.assignments[index];
+      if (
+        assignment.abandonedAt !== undefined ||
+        !ids.has(assignment.workerId)
+      ) {
+        continue;
+      }
+      const job = this.jobs.get(assignment.jobId);
+      if (job === undefined || !belongsToOwner(assignment, job, ownerId, orgSet)) {
+        continue;
+      }
+      let byOwner = latest.get(assignment.workerId);
+      if (byOwner === undefined) {
+        byOwner = new Map();
+        latest.set(assignment.workerId, byOwner);
+      }
+      const current = byOwner.get(assignment.requesterId);
+      if (
+        current !== undefined &&
+        current.grabbedAt.getTime() > assignment.grabbedAt.getTime()
+      ) {
+        continue;
+      }
+      byOwner.set(assignment.requesterId, {
         jobId: assignment.jobId,
         title: job.title,
         grabbedAt: new Date(assignment.grabbedAt),

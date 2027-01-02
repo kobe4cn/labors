@@ -5837,6 +5837,194 @@ describePg("listLatestJobsForWorkers 查库次数（PG 专属，#2259）", () =>
   });
 });
 
+// listLatestJobsForWorkersByOwner 给 Favorite / Block 名单页按 (Worker,
+// 所属方) 一次取齐各自的最近一张 Job 用（#3896），#1101：查库次数必须是
+// 常数，不逐个 Worker、也不逐个所属方查。
+describePg("listLatestJobsForWorkersByOwner 查库次数（PG 专属，#3896）", () => {
+  let pool: Pool;
+  let repo: PostgresRepository;
+
+  beforeAll(async () => {
+    pool = new Pool({ connectionString: pgTestUrl() });
+    await runMigrations(pool);
+  });
+
+  afterAll(async () => {
+    await pool.end();
+  });
+
+  beforeEach(async () => {
+    await truncateAll(pool);
+    repo = new PostgresRepository(pool);
+  });
+
+  it("每位 Worker、每个所属方各一条，始终 1 条 SQL，Worker 或 Job 变多次数不变；空列表与形状不合法的 id 不发查询", async () => {
+    const ORG_ID = "a4b3c2d1-f1a0-4b8c-9d0e-1f2a3b4c5d6e";
+    const base = Date.parse("2026-01-05T08:00:00.000Z");
+    type Item = {
+      jobId: string;
+      title: string;
+      grabbedAt: Date;
+      requesterId: string;
+    };
+    // 期望结果跟着建单同步维护：每个 (workerId, 所属方) 下只有最近一张
+    //（后建的后 Grab，覆盖前一张）。
+    const expected = new Map<string, Map<string, Item>>();
+    let n = 0;
+    /** 第 n 张 Job 被这位 Worker 接下：时间窗与 Grab 时刻都随 n 递增
+     *  （同一 Worker 的时间窗互不重叠，否则仓库层 Grab 会拒）。
+     *  recorded 为 false 的是不该进结果的无关数据。 */
+    async function saveClaimedJob(
+      requesterId: string,
+      publishedBy: string | undefined,
+      workerId: string,
+      recorded = true,
+    ): Promise<void> {
+      n += 1;
+      const job = await repo.saveJob({
+        requesterId,
+        ...(publishedBy === undefined ? {} : { publishedBy }),
+        title: `最近一张 ${n}`,
+        description: { text: "d", lang: "en" },
+        price: 10_000,
+        timeWindow: {
+          start: new Date(base + n * 3_600_000),
+          end: new Date(base + (n + 1) * 3_600_000),
+        },
+        status: "open",
+        publishedAt: new Date("2026-01-01T08:00:00.000Z"),
+      });
+      const grabbedAt = new Date(base + n * 60_000);
+      expect(await repo.claimJob(job.id, workerId, grabbedAt)).toBeDefined();
+      if (!recorded) {
+        return;
+      }
+      let byOwner = expected.get(workerId);
+      if (byOwner === undefined) {
+        byOwner = new Map();
+        expected.set(workerId, byOwner);
+      }
+      byOwner.set(requesterId, {
+        jobId: job.id,
+        title: job.title,
+        grabbedAt,
+        requesterId,
+      });
+    }
+
+    // 小数据：worker-1 有个人单与企业单各一张，worker-2 只有企业单。
+    await saveClaimedJob("requester-1", undefined, "worker-1");
+    await saveClaimedJob(ORG_ID, "requester-1", "worker-1");
+    await saveClaimedJob(ORG_ID, "requester-1", "worker-2");
+    const firstWorkerIds = ["worker-1", "worker-2"];
+
+    const query = vi.spyOn(pool, "query");
+    /** run 期间 pool 发了几条查询（种数据期间 spy 也在计数，所以比前后
+     *  差值）。 */
+    async function queriesDuring(run: () => Promise<unknown>) {
+      const before = query.mock.calls.length;
+      await run();
+      return query.mock.calls.length - before;
+    }
+    try {
+      const small = await repo.listLatestJobsForWorkersByOwner(
+        "requester-1",
+        firstWorkerIds,
+        [ORG_ID],
+      );
+      expect(small).toEqual(expected);
+      // 一条 DISTINCT ON 查询拿全部。
+      expect(await queriesDuring(() =>
+        repo.listLatestJobsForWorkersByOwner(
+          "requester-1",
+          firstWorkerIds,
+          [ORG_ID],
+        ),
+      )).toBe(1);
+
+      // 大数据（量比上面大一个量级）：两位 Worker 名下各再多 10 张个人
+      // 单与 10 张企业单、名单里再多 20 位 Worker（各一张企业单），另加
+      // 20 位不在名单里的 Worker 接别人的个人单。
+      for (let i = 0; i < 10; i += 1) {
+        await saveClaimedJob("requester-1", undefined, "worker-1");
+        await saveClaimedJob(ORG_ID, "requester-1", "worker-1");
+        await saveClaimedJob(ORG_ID, "requester-1", "worker-2");
+        await saveClaimedJob(
+          "requester-9",
+          undefined,
+          `worker-unrelated-${i}`,
+          false,
+        );
+      }
+      const extraWorkerIds = Array.from(
+        { length: 20 },
+        (_, i) => `worker-extra-${i}`,
+      );
+      for (const workerId of extraWorkerIds) {
+        await saveClaimedJob(ORG_ID, "requester-1", workerId);
+      }
+      const allWorkerIds = [...firstWorkerIds, ...extraWorkerIds];
+
+      // 结果是每个 (Worker, 所属方) 下最近的那张，次数仍是 1。
+      const big = await repo.listLatestJobsForWorkersByOwner(
+        "requester-1",
+        allWorkerIds,
+        [ORG_ID],
+      );
+      expect(big).toEqual(expected);
+      expect(big.size).toBe(22);
+      expect(big.get("worker-1")?.size).toBe(2);
+      expect(big.has("worker-unrelated-0")).toBe(false);
+      const afterBig = query.mock.calls.length;
+      expect(
+        await queriesDuring(() =>
+          repo.listLatestJobsForWorkersByOwner(
+            "requester-1",
+            allWorkerIds,
+            [ORG_ID],
+          ),
+        ),
+      ).toBe(1);
+
+      // 空列表、形状不合法的 workerId / ownerId：空 Map，不发 SQL。
+      expect(
+        await repo.listLatestJobsForWorkersByOwner("requester-1", []),
+      ).toEqual(new Map());
+      expect(
+        await repo.listLatestJobsForWorkersByOwner("requester-1", [
+          "worker-1\n",
+          "",
+        ]),
+      ).toEqual(new Map());
+      expect(
+        await repo.listLatestJobsForWorkersByOwner("requester-1\n", [
+          "worker-1",
+        ]),
+      ).toEqual(new Map());
+      expect(query.mock.calls.length).toBe(afterBig + 1);
+
+      // workerIds、orgIds 里混着形状不合法的：过滤后照常查，仍 1 条
+      // SQL；不合法的串不进 SQL 文本或参数。
+      let mixed: Map<string, Map<string, unknown>> | undefined;
+      expect(
+        await queriesDuring(async () => {
+          mixed = await repo.listLatestJobsForWorkersByOwner(
+            "requester-1",
+            ["worker-1", "worker-1\n", ""],
+            [ORG_ID, "worker-1\n", ""],
+          );
+        }),
+      ).toBe(1);
+      expect(mixed).toEqual(new Map([["worker-1", expected.get("worker-1")]]));
+      for (const call of query.mock.calls.slice(afterBig + 1)) {
+        expect(JSON.stringify(call)).not.toContain("worker-1\n");
+      }
+    } finally {
+      query.mockRestore();
+    }
+  });
+});
+
 // listJobOpenPhases 给自动抢单规则一次查出多张 Job 的开放阶段用
 //（#2077），#1101：查库次数必须是常数，不是逐张查。
 describePg("listJobOpenPhases 查库次数（PG 专属，#2077）", () => {

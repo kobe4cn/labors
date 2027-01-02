@@ -9,11 +9,16 @@
 // 标题处显示固定文案、不带链接（#1479 的 decided 评论）。导航入口由
 // #2262 接上。
 // 企业标记（#3708）：企业单上的标记记在企业名下，一条标记一行。企业
-// 标记只挂本人在该 Organization 名下发布的最近 Job（含别的 Member 在
+// 标记挂本人在该 Organization 名下发布的最近 Job（含别的 Member 在
 // 工单页做的）；个人标记挂这位 Worker 的最近 Job，个人单或本人发布的
 // 企业单都算（#3710：个人拉黑后 Worker 接不到本人的个人单，最近一张
-// 只会是本人发布的企业单，这一行也要能撤）。所以同一 Worker 的个人
-// 标记与企业标记可能挂同一张 Job，行带 scope 说明是哪一方的。
+// 只会是本人发布的企业单，这一行也要能撤）。两种「最近」各取各的
+//（#3896）：个人标记看全局最近一张，企业标记只看这位 Worker 在该
+// Organization 下最近的一张——Worker 先被打企业标记、之后又接了本人的
+// 个人单时，企业标记这一行照样在、照样可撤（之前拿全局最近一张比，
+// 企业标记会整条消失，只能去工单页撤）。所以同一 Worker 的个人标记与
+// 企业标记各一行，可能挂同一张 Job，也可能各挂一张，行带 scope 说明
+// 是哪一方的。
 // 撤销（#2307，#2261 拆 3b）：有 jobId 的行带一个只提交 jobId 与 scope
 // 的表单，action 按这张 Job 在用的 Assignment 找 Worker，再按 scope 选
 // 名义——personal 改个人标记，org 改这张 Job 的 Organization 的标记；
@@ -21,9 +26,10 @@
 // 提交 workerId（#739），夹带的也忽略；scope 出现但不是 "personal" /
 // "org"（含重复、File）按 400。不是本人的 Job（别人的个人单、其他
 // Member 发布的 Org Job、已被移出 Organization）按 404；接单的人在这
-// 一方没有标记、或他的最近 Job 已不是这张时按页面过期 409，不撤到页面
-// 上没看到的标记头上（#1479 的 decided 评论）。普通 Member 对别人做的
-// 企业标记不渲染操作，直接 POST 由命令层 403。
+// 一方没有标记、或按这一行的口径算的最近 Job 已不是这张（个人行看
+// 全局最近一张，企业行看该 Organization 下最近一张）时按页面过期 409，
+// 不撤到页面上没看到的标记头上（#1479 的 decided 评论）。普通 Member
+// 对别人做的企业标记不渲染操作，直接 POST 由命令层 403。
 // 拉黑（#3311）：收藏行再加一个 intent=block 的表单，复用撤销的 jobId →
 // Assignment → Worker 解析与 409 判定，另加「当前标记是 favorite」否则
 // 409；通过后 markWorker 覆盖原标记（同一 owner/worker 后写覆盖，收藏
@@ -32,8 +38,9 @@
 // 审计（#3710）：以企业名义拉黑 / 撤销与工单页（#3709）同口径补一条
 // 审计，与命令同事务；个人标记不写。
 // 查库次数固定：个人标记一次、所属 Organization 一次、每个 Organization
-// 的企业标记与成员行各一次、最近 Job 一次，不随标记数与全表数据量增长；
-// 每次请求现查，不缓存（多实例）。布局 loader
+// 的企业标记与成员行各一次、最近 Job 两次（全局最近一张、按所属方各取
+// 最近一张），不随标记数与全表数据量增长；每次请求现查，不缓存
+//（多实例）。布局 loader
 // 与本页 loader 并行执行，.data 请求直达本页 loader，所以角色门禁在本
 // 模块里自己做。
 import {
@@ -132,22 +139,25 @@ export async function loader({ request }: Route.LoaderArgs) {
       workerIds.add(mark.workerId);
     }
   }
-  const latestJobs = await repo.listLatestJobsForWorkers(
-    user.id,
-    [...workerIds],
-    orgs.map((org) => org.id),
-  );
+  const orgIds = orgs.map((org) => org.id);
+  // 两种「最近」各取各的（#3896），各一次查询、并行：个人标记挂这位
+  // Worker 的全局最近一张 Job；企业标记挂本人在该 Organization 名下发布
+  // 的最近一张，Worker 之后又接了本人的个人单也不挤掉。
+  const [latestJobs, latestJobsByOwner] = await Promise.all([
+    repo.listLatestJobsForWorkers(user.id, [...workerIds], orgIds),
+    repo.listLatestJobsForWorkersByOwner(user.id, [...workerIds], orgIds),
+  ]);
   const lang = await getLang(request, { user });
   // 一行对应一条标记，Job 列挂这位 Worker 的最近 Job（#3708）。个人标记
   // 挂他的最近 Job——个人单或本人发布的企业单都算（#3710：之前只挂
   // 个人单，Worker 的最近一张是本人发布的企业单时，个人标记这一行按
   // 查不到 Job 显示、永远没有撤销按钮；#3708 之前在企业单上记在个人
   // 名下的旧行同理）。企业标记只挂本人在该 Organization 名下发布的最近
-  // Job——没有这样的最近 Job 的企业标记不进本页（别的 Member 发布的单
-  // 上的企业标记归 Org Admin 管理页，#3711）。同一 Worker 的个人标记与
-  // 企业标记各一行，可能挂同一张 Job，行上的 scope 区分。canChange：
-  // 个人恒 true；企业要 Org Admin 或本人标的（marked_by 为 NULL 的旧行
-  // 算别人的），与命令层口径一致。
+  // Job——没有这样的 Job 的企业标记不进本页（别的 Member 发布的单上
+  // 的企业标记归 Org Admin 管理页，#3711）。同一 Worker 的个人标记与
+  // 企业标记各一行，可能挂同一张 Job，也可能各挂一张，行上的 scope
+  // 区分。canChange：个人恒 true；企业要 Org Admin 或本人标的（marked_by
+  // 为 NULL 的旧行算别人的），与命令层口径一致。
   type Candidate = {
     kind: RequesterMarkKind;
     createdAt: Date;
@@ -167,8 +177,8 @@ export async function loader({ request }: Route.LoaderArgs) {
   }
   for (const set of orgMarkSets) {
     for (const mark of set.marks) {
-      const job = latestJobs.get(mark.workerId);
-      if (job?.requesterId !== set.orgId) {
+      const job = latestJobsByOwner.get(mark.workerId)?.get(set.orgId);
+      if (job === undefined) {
         continue;
       }
       candidates.push({
@@ -278,17 +288,22 @@ export async function action({ request }: Route.ActionArgs) {
       ? undefined
       : { onBehalfOf: access.onBehalfOf };
   const marks = await commands.listWorkerMarks(markOpts);
-  // 「最近 Job 已不是这张」的判定要带全部所属 Organization（#2263）：
-  // 只传这张 Job 的 orgId 会漏判别的 Organization 里更新的 Job。
+  // 「最近 Job 已不是这张」按这一行的口径判，两种读法只调对应的一种、
+  // 各一次（#3896）。判定都要带全部所属 Organization（#2263）：只传这张
+  // Job 的 orgId 会漏判别的 Organization 里更新的 Job。
+  // - 个人行：比这位 Worker 的全局最近一张。
+  // - 企业行：只比这位 Worker 在这张 Job 的 Organization 下最近的一张——
+  //   他之后又接了本人的个人单不算过期，企业标记这一行照样挂这张 Job。
   const orgs = await repo.listOrganizationsForUser(user.id);
-  const latest = await repo.listLatestJobsForWorkers(
-    user.id,
-    [workerId],
-    orgs.map((org) => org.id),
-  );
+  const orgIds = orgs.map((org) => org.id);
+  const markOrgId = markOpts?.onBehalfOf;
+  const latestJobId =
+    markOrgId === undefined
+      ? (await repo.listLatestJobsForWorkers(user.id, [workerId], orgIds)).get(workerId)?.jobId
+      : (await repo.listLatestJobsForWorkersByOwner(user.id, [workerId], orgIds)).get(workerId)?.get(markOrgId)?.jobId;
   if (
     !marks.some((mark) => mark.workerId === workerId) ||
-    latest.get(workerId)?.jobId !== jobId
+    latestJobId !== jobId
   ) {
     return data({ conflict: true }, { status: 409 });
   }

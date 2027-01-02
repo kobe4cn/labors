@@ -3831,12 +3831,7 @@ export class PostgresRepository implements Repository {
     const orgs = orgIds.filter(isValidOrgId);
     // 一条查询（#1101：名单页一次取齐，查库次数不随 Worker 或 Job 数量
     // 增长）：DISTINCT ON (worker_id) 每位 Worker 留一条，排序 grabbed_at
-    // 倒序、seq 倒序打平（seq 与写入顺序同序，即后 Grab 的赢）；只认
-    // abandoned_at IS NULL 且归属这位 owner 的 Assignment（口径同端口
-    // 注释）：个人 Job（requester_id 是这位 owner），或本人发布的
-    // Organization Job（#2263：requester_id 在调用方传入的 orgIds 里且
-    // published_by 是这位 owner）。放弃的那条必须排除（否则按 jobId
-    // 撤销标记会撤到别的 Worker）。
+    // 倒序、seq 倒序打平（seq 与写入顺序同序，即后 Grab 的赢）。
     const rows = await this.db
       .selectDistinctOn([schema.assignments.workerId], {
         workerId: schema.assignments.workerId,
@@ -3847,21 +3842,7 @@ export class PostgresRepository implements Repository {
       })
       .from(schema.assignments)
       .innerJoin(schema.jobs, eq(schema.assignments.jobId, schema.jobs.id))
-      .where(
-        and(
-          isNull(schema.assignments.abandonedAt),
-          inArray(schema.assignments.workerId, ids),
-          orgs.length > 0
-            ? or(
-                eq(schema.assignments.requesterId, ownerId),
-                and(
-                  inArray(schema.assignments.requesterId, orgs),
-                  eq(schema.jobs.publishedBy, ownerId),
-                ),
-              )
-            : eq(schema.assignments.requesterId, ownerId),
-        ),
-      )
+      .where(this.ownedAssignmentsWhere(ownerId, ids, orgs))
       .orderBy(
         schema.assignments.workerId,
         desc(schema.assignments.grabbedAt),
@@ -3869,6 +3850,93 @@ export class PostgresRepository implements Repository {
       );
     for (const row of rows) {
       result.set(row.workerId, {
+        jobId: row.jobId,
+        title: row.title,
+        grabbedAt: row.grabbedAt,
+        requesterId: row.requesterId,
+      });
+    }
+    return result;
+  }
+
+  /**
+   * listLatestJobsForWorkers / listLatestJobsForWorkersByOwner 共用的筛选
+   * （口径同端口注释，两个方法不漂移）：abandoned_at IS NULL 且属于这些
+   * Worker、归属这位 owner 的 Assignment——个人 Job（requester_id 是这位
+   * owner），或本人发布的 Organization Job（#2263：requester_id 在调用方
+   * 传入的 orgIds 里且 published_by 是这位 owner）。放弃的那条必须排除
+   * （否则按 jobId 撤销标记会撤到别的 Worker）。orgIds 滤完为空时不拼
+   * Organization 分支，只按个人 Job 查；三个参数都已由调用方过形状校验
+   * 且非空。
+   */
+  private ownedAssignmentsWhere(
+    ownerId: string,
+    workerIds: string[],
+    orgIds: string[],
+  ): SQL | undefined {
+    return and(
+      isNull(schema.assignments.abandonedAt),
+      inArray(schema.assignments.workerId, workerIds),
+      orgIds.length > 0
+        ? or(
+            eq(schema.assignments.requesterId, ownerId),
+            and(
+              inArray(schema.assignments.requesterId, orgIds),
+              eq(schema.jobs.publishedBy, ownerId),
+            ),
+          )
+        : eq(schema.assignments.requesterId, ownerId),
+    );
+  }
+
+  async listLatestJobsForWorkersByOwner(
+    ownerId: string,
+    workerIds: readonly string[],
+    orgIds: readonly string[] = [],
+  ): Promise<Map<string, Map<string, LatestJobForWorker>>> {
+    const result = new Map<string, Map<string, LatestJobForWorker>>();
+    // id 的形状校验同 listLatestJobsForWorkers（#325）：ownerId 不合法、
+    // workerIds 滤完为空都按「没有 Job」处理，不发 SQL。
+    if (!isPlausibleId(ownerId)) {
+      return result;
+    }
+    const ids = plausibleIds(workerIds);
+    if (ids.length === 0) {
+      return result;
+    }
+    const orgs = orgIds.filter(isValidOrgId);
+    // 一条查询（#1101：查库次数不随 Worker 或 Job 数量增长）：DISTINCT ON
+    // (worker_id, requester_id) 每位 Worker 在每个所属方下各留一条，同一位
+    // Worker 的个人单不挤掉企业那一方（#3896）。DISTINCT ON 的表达式必须
+    // 是 ORDER BY 最左的几项，所以先按 worker_id、requester_id 排，再按
+    // grabbed_at 倒序、seq 倒序打平（同旧方法：后 Grab 的赢）。
+    const rows = await this.db
+      .selectDistinctOn(
+        [schema.assignments.workerId, schema.assignments.requesterId],
+        {
+          workerId: schema.assignments.workerId,
+          jobId: schema.assignments.jobId,
+          title: schema.jobs.title,
+          grabbedAt: schema.assignments.grabbedAt,
+          requesterId: schema.assignments.requesterId,
+        },
+      )
+      .from(schema.assignments)
+      .innerJoin(schema.jobs, eq(schema.assignments.jobId, schema.jobs.id))
+      .where(this.ownedAssignmentsWhere(ownerId, ids, orgs))
+      .orderBy(
+        schema.assignments.workerId,
+        schema.assignments.requesterId,
+        desc(schema.assignments.grabbedAt),
+        desc(schema.assignments.seq),
+      );
+    for (const row of rows) {
+      let byOwner = result.get(row.workerId);
+      if (byOwner === undefined) {
+        byOwner = new Map();
+        result.set(row.workerId, byOwner);
+      }
+      byOwner.set(row.requesterId, {
         jobId: row.jobId,
         title: row.title,
         grabbedAt: row.grabbedAt,
