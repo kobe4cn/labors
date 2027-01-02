@@ -1,8 +1,8 @@
-// 门槛里跑全量 e2e（sandpipe gate.script 的最后一步）：和 CI 一样按
-// E2E_SHARDS 个分片依次跑（`npm run e2e -- --shard=i/N`，每个分片 run.ts 都
-// 重新清库、迁移、seed、构建）；有失败时只把失败的 spec 文件再跑一次
-// （`npm run e2e -- <文件…>`），按 sandpipe 门槛输出约定收尾
-// （node_modules/sandpipe/docs/config.zh-CN.md「门槛」一节）：
+// 门槛里跑全量 e2e（sandpipe gate.script 的最后一步）：先构建一次，再和 CI
+// 一样按 E2E_SHARDS 个分片依次跑（`npm run e2e -- --shard=i/N`，每个分片
+// run.ts 照旧清库、迁移、seed，但带 E2E_SKIP_BUILD=1 复用这份构建）；有失败
+// 时只把失败的 spec 文件再跑一次（`npm run e2e -- <文件…>`），按 sandpipe
+// 门槛输出约定收尾（node_modules/sandpipe/docs/config.zh-CN.md「门槛」一节）：
 //
 // - 重跑全过：退出码 0，先逐行列出重跑过的文件（整行就是路径，sandpipe
 //   按 gate.testFile 整行匹配认文件），再输出一行 GATE_FLAKY，后面是第一次
@@ -20,6 +20,19 @@
 // 名单用例 30s 超时，串行组后面 123 条没跑，再级联出 4 个 NZBN 撞号），
 // 而同一提交 CI 是绿的。分片和 CI 对齐，门槛红了 CI 也会红，反之亦然。
 // 分片数改了要同步 .github/workflows/ci.yml 的 matrix.shard（有测试对齐）。
+//
+// 为什么只构建一次（#3925）：run.ts 自己的构建只为把 APP_ORIGIN（随机端口）
+// 写进 allowedActionOrigins，而同源 POST 不靠它放行（收款实例 #1994 起就跑在
+// 构建时不知道的端口上），所以门槛先 `APP_ORIGIN="" npm run build` 一次，各片
+// 和重跑都复用 build/。APP_ORIGIN 显式给空串：不设时 react-router.config.ts
+// 会读本地 .env，可能把公网 origin 写进产物。
+//
+// 每片的 Playwright 输出、html 报告和服务端日志（run.ts 的 server.log）落在
+// test-results/shard-<i>/、playwright-report/shard-<i>/，重跑在 …/rerun/：
+// Playwright 开跑会清空 outputDir，各片共用一个目录的话上一片的 trace、
+// 截图就没了。html 报告不能放进 outputDir 里面（Playwright 报目录冲突）。
+// 子进程输出逐行带 `[shard i/4] ` 前缀（半行攒到换行再写），日志里看得出
+// 哪一片打的；解析失败 spec 用的原样输出不带前缀。
 //
 // 子进程去掉 NO_COLOR / FORCE_COLOR：sandpipe 门槛默认设 NO_COLOR=1、FORCE_COLOR=0，
 // Playwright 又会给 worker 进程设 FORCE_COLOR；NO_COLOR 和 FORCE_COLOR 同时在时
@@ -165,12 +178,56 @@ export function finishAfterRerun(rerunFiles, firstOutput, rerunExit, rerunOutput
   };
 }
 
-/** 传给 e2e 子进程的环境：去掉 NO_COLOR 和 FORCE_COLOR（见文件头）。 */
+/** 传给子进程的环境：去掉 NO_COLOR 和 FORCE_COLOR（见文件头）。 */
 export function childEnv(env) {
   const next = { ...env };
   delete next.NO_COLOR;
   delete next.FORCE_COLOR;
   return next;
+}
+
+/** 传给 `npm run build` 子进程的环境：APP_ORIGIN 显式给空串（见文件头）。 */
+export function buildEnv(env) {
+  return { ...childEnv(env), APP_ORIGIN: "" };
+}
+
+function e2eEnv(env, outputDir, reportDir) {
+  return { ...childEnv(env), E2E_SKIP_BUILD: "1", E2E_OUTPUT_DIR: outputDir, E2E_REPORT_DIR: reportDir };
+}
+
+/** 传给第 shard 片子进程的环境：跳过构建，输出目录按片分开（见文件头）。 */
+export function shardEnv(env, shard) {
+  return e2eEnv(env, `test-results/shard-${shard}`, `playwright-report/shard-${shard}`);
+}
+
+/** 传给重跑子进程的环境：目录换成单独的 rerun，不冲掉分片的 trace。 */
+export function rerunEnv(env) {
+  return e2eEnv(env, "test-results/rerun", "playwright-report/rerun");
+}
+
+/**
+ * 给一条流的输出逐行加前缀：push 收 chunk，攒到换行才把整行交给 write，
+ * chunk 末尾的半行留给下一个 chunk；流结束时 flush 把余下的半行冲掉
+ * （补上换行）。stdout、stderr 各用一个，写出去的每次都是整行。
+ */
+export function createLinePrefixer(prefix, write) {
+  let pending = "";
+  return {
+    push(text) {
+      pending += text;
+      let newline = pending.indexOf("\n");
+      while (newline !== -1) {
+        write(`${prefix}${pending.slice(0, newline)}\n`);
+        pending = pending.slice(newline + 1);
+        newline = pending.indexOf("\n");
+      }
+    },
+    flush() {
+      if (pending === "") return;
+      write(`${prefix}${pending}\n`);
+      pending = "";
+    },
+  };
 }
 
 function stripAnsi(text) {
@@ -186,55 +243,94 @@ function trimBlankEdges(lines) {
   return lines.slice(start, end);
 }
 
-/** 跑 `npm run e2e [-- 参数…]`：输出原样转给终端，同时收集下来给解析用。 */
-function runE2e(extraArgs) {
-  const args = ["run", "e2e", ...(extraArgs.length > 0 ? ["--", ...extraArgs] : [])];
-  console.log(`gate-e2e: npm ${args.join(" ")}`);
+/**
+ * 跑一条子命令：输出逐行带 `[<label>] ` 前缀转给终端，同时收集不带前缀的
+ * 原样输出给解析用（FAILURE_HEADER 匹配的是行首缩进，带前缀就认不出）。
+ */
+function runCommand(command, args, { env, label }) {
+  console.log(`gate-e2e: ${command} ${args.join(" ")}`);
   return new Promise((resolvePromise) => {
-    const child = spawn("npm", args, { stdio: ["ignore", "pipe", "pipe"], env: childEnv(process.env) });
+    const child = spawn(command, args, { stdio: ["ignore", "pipe", "pipe"], env });
     let output = "";
-    child.stdout.on("data", (chunk) => {
-      output += chunk;
-      process.stdout.write(chunk);
-    });
-    child.stderr.on("data", (chunk) => {
-      output += chunk;
-      process.stderr.write(chunk);
-    });
+    const prefix = `[${label}] `;
+    const forward = (stream, to) => {
+      // setEncoding 后 chunk 是字符串：UTF-8 多字节字符被 chunk 边界切开也不会解码成乱码。
+      stream.setEncoding("utf8");
+      const prefixer = createLinePrefixer(prefix, (line) => to.write(line));
+      stream.on("data", (chunk) => {
+        output += chunk;
+        prefixer.push(chunk);
+      });
+      return prefixer;
+    };
+    const out = forward(child.stdout, process.stdout);
+    const err = forward(child.stderr, process.stderr);
+    const finish = (exitCode) => {
+      out.flush();
+      err.flush();
+      resolvePromise({ exitCode, output });
+    };
     child.on("error", (error) => {
       output += `\n${error.message}\n`;
-      resolvePromise({ exitCode: 1, output });
+      finish(1);
     });
-    child.on("close", (code, signal) => {
-      resolvePromise({ exitCode: code ?? (signal ? 1 : 0), output });
-    });
+    child.on("close", (code, signal) => finish(code ?? (signal ? 1 : 0)));
   });
 }
 
+/** 跑 `npm run e2e [-- 参数…]`。 */
+function runE2e(extraArgs, options) {
+  const args = ["run", "e2e", ...(extraArgs.length > 0 ? ["--", ...extraArgs] : [])];
+  return runCommand("npm", args, options);
+}
+
+/** 把第一次失败的 spec 单独重跑一次，换成重跑后的收尾（退出码与文字）。 */
+async function rerunFailed(rerunFiles, firstOutput) {
+  console.log(`\ngate-e2e: ${rerunFiles.length} 个 spec 失败，单独重跑一次：${rerunFiles.join(" ")}`);
+  const rerun = await runE2e(rerunFiles, { env: rerunEnv(process.env), label: "rerun" });
+  return finishAfterRerun(rerunFiles, firstOutput, rerun.exitCode, rerun.output);
+}
+
+function secondsSince(started) {
+  return `${Math.round((Date.now() - started) / 1000)}s`;
+}
+
 async function main() {
+  const gateStarted = Date.now();
+  const buildStarted = Date.now();
+  const build = await runCommand("npm", ["run", "build"], {
+    env: buildEnv(process.env),
+    label: "build",
+  });
+  console.log(`gate-e2e: 构建 退出码 ${build.exitCode}，用时 ${secondsSince(buildStarted)}`);
+  if (build.exitCode !== 0) {
+    console.log("gate-e2e: 构建失败，不跑分片");
+    process.exitCode = build.exitCode;
+    return;
+  }
+
   // 分片依次跑完（一个分片红了也接着跑，一次拿到全部失败），输出拼起来当「第一次」。
   let firstExit = 0;
   let firstOutput = "";
   for (let shard = 1; shard <= E2E_SHARDS; shard++) {
     const started = Date.now();
-    const run = await runE2e([`--shard=${shard}/${E2E_SHARDS}`]);
+    const run = await runE2e([`--shard=${shard}/${E2E_SHARDS}`], {
+      env: shardEnv(process.env, shard),
+      label: `shard ${shard}/${E2E_SHARDS}`,
+    });
     console.log(
-      `gate-e2e: 分片 ${shard}/${E2E_SHARDS} 退出码 ${run.exitCode}，用时 ${Math.round((Date.now() - started) / 1000)}s`,
+      `gate-e2e: 分片 ${shard}/${E2E_SHARDS} 退出码 ${run.exitCode}，用时 ${secondsSince(started)}`,
     );
     if (run.exitCode !== 0 && firstExit === 0) firstExit = run.exitCode;
     firstOutput += `${run.output}\n`;
   }
-  const first = { exitCode: firstExit, output: firstOutput };
-  const plan = planAfterFirstRun(first.exitCode, first.output);
-  if (!plan.rerun) {
-    if (plan.text) console.log(`\n${plan.text}`);
-    process.exit(plan.exitCode);
-  }
-  console.log(`\ngate-e2e: ${plan.rerun.length} 个 spec 失败，单独重跑一次：${plan.rerun.join(" ")}`);
-  const rerun = await runE2e(plan.rerun);
-  const result = finishAfterRerun(plan.rerun, first.output, rerun.exitCode, rerun.output);
-  console.log(`\n${result.text}`);
-  process.exit(result.exitCode);
+  const plan = planAfterFirstRun(firstExit, firstOutput);
+  const outcome = plan.rerun ? await rerunFailed(plan.rerun, firstOutput) : plan;
+  // 总用时打在收尾文字之前：重跑仍失败时，末尾仍是 spec 列表和首条错误。
+  console.log(`gate-e2e: 总用时 ${secondsSince(gateStarted)}`);
+  if (outcome.text) console.log(`\n${outcome.text}`);
+  // 不调 process.exit()：stdout 是管道时写入是异步的，立即退出会截掉末尾的输出。
+  process.exitCode = outcome.exitCode;
 }
 
 /** 只有直接 `node scripts/gate-e2e.mjs` 时才跑，被测试 import 时不跑。 */

@@ -18,9 +18,10 @@ npx playwright install --only-shell chromium
 npm run e2e
 ```
 
-run.ts 依次完成：建临时 PostgreSQL 库 → 迁移 → seed → `npm run build` → 起
-`react-router-serve`（随机端口）→ 跑 `e2e/` 下的 Playwright 场景 → 清理（停服务、
-DROP 临时库、关进程内 S3 桩和外部服务桩）。失败也要清理，且退出码非 0。照片走真实的
+run.ts 依次完成：建临时 PostgreSQL 库 → 迁移 → seed → `npm run build`（设了
+`E2E_SKIP_BUILD=1` 时跳过，见下面「门槛」一条）→ 起 `react-router-serve`
+（随机端口）→ 跑 `e2e/` 下的 Playwright 场景 → 清理（停服务、DROP 临时库、关进程内
+S3 桩和外部服务桩）。失败也要清理，且退出码非 0。照片走真实的
 `S3PhotoStore`，存到 run.ts 在本进程起的 S3 桩（`scripts/s3-stub.ts`）里，
 CI 和沙箱不需要 docker / MinIO。
 
@@ -69,6 +70,27 @@ Stripe 退款（#1573）：run.ts 用 `routeStripeRefunds(apiStub)` 给桩注册
 - CI 里 e2e 是必过步骤（CI 角色能 CREATE DATABASE，走临时库路径，不设
   `E2E_REUSE_DB`）；失败时从 Actions artifact 下载 `test-results/`（trace、截图）
   和 `playwright-report/` 排查。
+
+- 门槛（`scripts/gate-e2e.mjs`）先 `APP_ORIGIN="" npm run build` 一次，4 个分片依次跑、
+  都复用这份构建，输出目录按片分开，靠下面三个环境变量。CI 和本地 `npm run e2e` 不设，
+  路径不变。
+
+  | 环境变量 | 不设时 | 门槛里 |
+  |---|---|---|
+  | `E2E_SKIP_BUILD` | run.ts 自己 `npm run build` | `1`：跳过构建，直接起已有的 `build/server/index.js`；入口不在就报错退出（这时还没连库、没清数据） |
+  | `E2E_OUTPUT_DIR` | `test-results` | `test-results/shard-<i>`，失败 spec 重跑在 `test-results/rerun` |
+  | `E2E_REPORT_DIR` | `playwright-report` | `playwright-report/shard-<i>`，重跑在 `playwright-report/rerun` |
+
+  `E2E_OUTPUT_DIR` 是 Playwright 的输出目录（trace、截图），服务端日志 `server.log` 也写在
+  这里；`E2E_REPORT_DIR` 是 html 报告目录，不能放进 `E2E_OUTPUT_DIR` 里面（Playwright
+  报目录冲突）。Playwright 开跑会清空输出目录，所以每片、重跑各用一个目录，上一片的
+  trace 不会被下一片冲掉。很多 spec 直接把验收截图写到仓库根的 `test-results/`（不随
+  `E2E_OUTPUT_DIR` 走），门槛里仍在那里。
+
+  复用构建不影响用例：产物里唯一和实例有关的是 `allowedActionOrigins`（构建时的
+  `APP_ORIGIN`），同源 POST 不靠它放行——收款实例（#1994）一直跑在构建时不知道的端口上。
+  门槛的构建把 `APP_ORIGIN` 显式给成空串，是因为不设时 `react-router.config.ts` 会读
+  本地 `.env`，可能把公网 origin 写进产物。
 
 ## 复用库模式（E2E_REUSE_DB）
 

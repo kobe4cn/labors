@@ -81,3 +81,63 @@ describe("e2e 起场把 open_phase_config 写回默认（#3368）", () => {
     expect(saved).toBeLessThan(done);
   });
 });
+
+describe("e2e 按环境变量跳过构建（#3925）", () => {
+  // 门槛先构建一次，各分片带 E2E_SKIP_BUILD=1 复用 build/，不再各构建一遍。
+  const skipGuard = (): number => {
+    const guard = source.indexOf('process.env.E2E_SKIP_BUILD === "1"');
+    // 定位不到就让断言失败：否则 indexOf 返回 -1，下面的比较会空过。
+    expect(guard).toBeGreaterThan(-1);
+    return guard;
+  };
+
+  it("npm run build 包在跳过分支的 else 里：设了 E2E_SKIP_BUILD=1 就不构建", () => {
+    const guard = skipGuard();
+    // if (reuseBuild) 之后第一个独占一行的 "} else {" 才是它的 else：直接找
+    // "} else {" 会先撞上前面 cleanup 里清库分支的 else，截出来的范围就不对。
+    const ifOffset = source.slice(guard).search(/^[ \t]*if \(reuseBuild\) \{[ \t]*$/m);
+    expect(ifOffset).toBeGreaterThan(-1);
+    const ifAt = guard + ifOffset;
+    const elseOffset = source.slice(ifAt).search(/^[ \t]*\} else \{[ \t]*$/m);
+    expect(elseOffset).toBeGreaterThan(-1);
+    const elseAt = ifAt + elseOffset;
+    const buildCall = 'run("npm", ["run", "build"]';
+    const buildAt = source.indexOf(buildCall, elseAt);
+    expect(buildAt).toBeGreaterThan(elseAt);
+    expect(source.slice(ifAt, elseAt)).not.toContain(buildCall);
+    // else 的 { 到构建调用之间不能有 }：有就是 else 块已经结束、构建挪到了
+    // if/else 外面（跳过时照样构建）。定位不到时 buildAt 是 -1，上一行已经红了。
+    expect(source.slice(source.indexOf("{", elseAt) + 1, buildAt)).not.toContain("}");
+    // 整个文件只构建这一处：别处再写一处，跳过分支拦不住。
+    expect(source.split(buildCall)).toHaveLength(2);
+  });
+
+  it("跳过构建时要求构建入口已经存在，而且查在连库之前：缺构建就报错退出，不清库、不建临时库", () => {
+    const guard = skipGuard();
+    const check = source.indexOf("existsSync(BUILD_ENTRY)", guard);
+    const connect = source.indexOf("await admin.connect()");
+    expect(check).toBeGreaterThan(guard);
+    expect(check).toBeLessThan(connect);
+    // 查到缺入口要退出：检查和连库之间得有 return，不然缺构建也照样往下连库、
+    // 清表。定位不到时 connect 是 -1，上一行已经红了。
+    expect(source.slice(check, connect)).toContain("return 1;");
+    expect(source).toContain('const BUILD_ENTRY = join("build", "server", "index.js")');
+  });
+});
+
+describe("e2e 的输出目录按环境变量走（#3925）", () => {
+  const playwrightConfig = readFileSync(new URL("../playwright.config.ts", import.meta.url), "utf8");
+
+  it("run.ts 的服务端日志跟着 E2E_OUTPUT_DIR 走，默认仍是 test-results", () => {
+    expect(source).toContain('const E2E_OUTPUT_DIR = process.env.E2E_OUTPUT_DIR || "test-results";');
+    expect(source).toContain('join(E2E_OUTPUT_DIR, "server.log")');
+    expect(source).toContain("mkdirSync(E2E_OUTPUT_DIR, { recursive: true })");
+    // 默认值只写这一处：别处再写死 "test-results"，日志就不跟着变量走了
+    expect(source.match(/"test-results"/g)).toHaveLength(1);
+  });
+
+  it("Playwright 的 outputDir 读 E2E_OUTPUT_DIR、html 报告读 E2E_REPORT_DIR，不设时路径不变", () => {
+    expect(playwrightConfig).toContain('outputDir: process.env.E2E_OUTPUT_DIR || "test-results"');
+    expect(playwrightConfig).toContain('outputFolder: process.env.E2E_REPORT_DIR || "playwright-report"');
+  });
+});
