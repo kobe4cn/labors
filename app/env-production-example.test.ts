@@ -119,8 +119,10 @@ const DYNAMICALLY_READ = [
   "STRIPE_API_BASE", // 同上
 ];
 
-/** 仓库代码里没有字面量、由 react-router-serve（npm run start）读的监听配置。 */
-const READ_BY_ROUTER_SERVE = ["HOST", "PORT"];
+/** 监听配置：生产入口 app/web-server-cli.ts 的 readListenConfig 读（#3987 前
+ * 由 react-router-serve 读）。入口拿到的是整个 process.env、按属性名取值，
+ * 下面的扫描只认 process.env.X 字面量，看不到它，所以在这里手工列出。 */
+const READ_BY_WEB_SERVER_ENTRY = ["HOST", "PORT"];
 
 /**
  * 从扫描结果里豁免的变量（不进清单）：每条写理由，并给出能证明它确实
@@ -229,7 +231,7 @@ function requiredNames(): Set<string> {
     ...FROM_CONSTANTS,
     ...WEB_CORE,
     ...DYNAMICALLY_READ,
-    ...READ_BY_ROUTER_SERVE,
+    ...READ_BY_WEB_SERVER_ENTRY,
   ]);
   for (const name of scanSourceEnvNames()) {
     if (!isExempt(name)) names.add(name);

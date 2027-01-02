@@ -2,8 +2,9 @@ import { existsSync } from "node:fs";
 
 import type { Config } from "@react-router/dev/config";
 
-// 生产在反向代理后面跑 react-router-serve（只监听 HTTP、不信任代理头），
-// request.url 是 http://<Host>，浏览器发来的 Origin 是 https://<Host>。
+// 生产在反向代理后面跑自带的 Web 入口（app/web-server-cli.ts，#3987 前是
+// react-router-serve：只监听 HTTP、不信任代理头），request.url 是
+// http://<Host>，浏览器发来的 Origin 是 https://<Host>。
 // React Router 对 UI 路由 action 的 CSRF 检查（先于 action 执行，只比 host）
 // 会因此以 400 拒绝 POST /login，所以要把公网 host 列进 allowedActionOrigins。
 // 没列进来的跨站 POST 被框架先以 400 拒绝属预期行为（PERM-040/061，

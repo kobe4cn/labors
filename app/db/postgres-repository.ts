@@ -7756,8 +7756,8 @@ export class PostgresRepository implements Repository {
     const client = await this.pool.connect();
     // 借出的连接没有池的 idle error 监听（pg-pool 借出时会把挂在自己
     // 身上的摘掉）：借出期间被服务端断开（数据库重启、网络闪断）而
-    // 这里不挂监听，就是未处理的 'error' 事件，整个 react-router-serve
-    // 进程直接退出（#373）。挂上监听只记一行日志：正在 await 的查询
+    // 这里不挂监听，就是未处理的 'error' 事件，整个 Web 进程直接退出
+    // （#373）。挂上监听只记一行日志：正在 await 的查询
     // 照常 reject、走下面的回滚路径；文案中性、不打印错误对象或
     // 连接串（连接串含密码，同 #210）。
     const onClientError = (err: Error & { code?: string }) => {

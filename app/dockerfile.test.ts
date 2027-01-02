@@ -1,5 +1,5 @@
 // Dockerfile 契约（#93）：运行阶段必须显式设置 NODE_ENV=production，
-// 容器里跑的任何入口（不只有 react-router-serve）都会让 isProduction()
+// 容器里跑的任何入口（不只有 npm run start 的 Web 入口）都会让 isProduction()
 // 为真，生产环境的必填项检查（SESSION_SECRET、APP_ORIGIN、替身抛错）才生效；
 // 同时前面的依赖安装阶段不能设它——NODE_ENV=production 会让 npm ci 跳过
 // devDependencies，构建直接失败。

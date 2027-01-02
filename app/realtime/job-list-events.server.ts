@@ -31,8 +31,9 @@ import { isProduction } from "../env.server";
  *   cancel / 写入出错 / 退出走的 close 不写。不用定时器延迟关流：enqueue
  *   后立刻 close，ReadableStream 会把已入队的帧送完。
  * - 实例退出（SIGTERM / SIGINT）时主动关掉所有 SSE 流和 LISTEN（#2193）：
- *   react-router-serve 收到信号只 server.close()，开着的 SSE 不断它就一直
- *   等到被强杀。退出处理在第一次建 LISTEN 时注册一次，不按连接注册。
+ *   生产入口（app/web-server-cli.ts，#3987 前是 react-router-serve）收到
+ *   信号只 server.close()，开着的 SSE 不断它就一直等到被强杀。退出处理在
+ *   第一次建 LISTEN 时注册一次，不按连接注册。
  *
  * 单例挂在 globalThis 上（开发模式热更新会重新执行模块，挂在模块顶层会
  * 重复建 LISTEN），路由层经 getJobListHub() 取用。
@@ -71,9 +72,10 @@ export type CreatePgListener = (opts: {
 export type OnExit = (handler: () => void) => void;
 
 /**
- * 只在生产注册（调用时读 isProduction()）：生产里 react-router-serve 已经
- * 自己接管了 SIGTERM / SIGINT（收到就 server.close()），多挂一个监听不改变
- * 退出行为，只是先把 SSE 和 LISTEN 关掉。开发（npm run dev）下 vite 只处理
+ * 只在生产注册（调用时读 isProduction()）：生产里 Web 入口
+ * （app/web-server-cli.ts，#3987 前是 react-router-serve）已经自己接管了
+ * SIGTERM / SIGINT（收到就 server.close()），多挂一个监听不改变退出行为，
+ * 只是先把 SSE 和 LISTEN 关掉。开发（npm run dev）下 vite 只处理
  * SIGTERM、没人处理 SIGINT：一旦挂上监听，Node 就不再按默认行为在 Ctrl-C
  * 时退出，第一次 Ctrl-C 只关了 SSE，开发服务器还占着端口。所以非生产什么
  * 都不注册，交给默认信号行为或 vite。

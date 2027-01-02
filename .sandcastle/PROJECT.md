@@ -72,7 +72,7 @@ Worko：面向新西兰市场的劳务撮合平台。Requester 发布带一口�
 
 这一小节的规则票面上不一定写，但每张票都要遵守；审核时把违反这一节的问题当阻断，不当「以后再说」。
 
-- **部署方式**：生产环境跑 `react-router-serve`（只监听 HTTP），HTTPS 在前面的反向代理终止。因此服务端看到的 `request.url` 永远是 `http://...`，不能拿它当本站来源；也不要读 `X-Forwarded-*` 头或开 trust proxy（可被伪造）。本站的规范来源用环境变量 `APP_ORIGIN`（形如 `https://host`，不带路径）：生产环境必须设置且格式合法，否则抛错；开发和测试里没设时回退到 `new URL(request.url).origin`。公网 host 同时要加进 `react-router.config.ts` 的 `allowedActionOrigins`，否则框架自己的 CSRF 检查会先返回 400。
+- **部署方式**：生产环境跑自带的 Web 入口（`npm run start`，即 `app/web-server-cli.ts` 的构建产物；#3987 前是 `react-router-serve`，只监听 HTTP），HTTPS 在前面的反向代理终止。因此服务端看到的 `request.url` 永远是 `http://...`，不能拿它当本站来源；也不要读 `X-Forwarded-*` 头或开 trust proxy（可被伪造）。本站的规范来源用环境变量 `APP_ORIGIN`（形如 `https://host`，不带路径）：生产环境必须设置且格式合法，否则抛错；开发和测试里没设时回退到 `new URL(request.url).origin`。公网 host 同时要加进 `react-router.config.ts` 的 `allowedActionOrigins`，否则框架自己的 CSRF 检查会先返回 400。
 - **改状态的 POST 要校验同源**：登录、登出以及之后所有会写数据、发短信、动钱的 action，开头用共用的同源检查 `rejectCrossSitePost`（与 `APP_ORIGIN` 对照：有 Origin 就比 Origin，`null` 或解析不了直接 403、不回退看 Referer；没有 Origin 时比 Referer；两个头都没有时只认 `Sec-Fetch-Site: same-origin`，否则 403，即拿不到同源证据就拒绝，#1067），跨站返回 403（例外：/lang、/logout、地址查询 requester.address-lookup、城区名单 worker.suburbs 这四个资源路由在 Origin 为外站或 `null` 时返回空体 400，见 #3632；只带外站 Referer 或拿不到同源证据时仍是 403；`app/resource-routes-cross-site.test.ts` 会拦住新增的资源路由），且不能产生副作用（不发短信、不写或清 cookie、不写库）。不要以为 SameSite=Lax 能挡住跨站 POST 的副作用。
 - **判断生产环境只用 `isProduction()`**（`import.meta.env.PROD` 或 `NODE_ENV=production`，调用时再读，不在模块加载时读）。不要各处自己写 `process.env.NODE_ENV === ...`。
 - **生产环境缺配置就失败**：密钥（如 `SESSION_SECRET`）、`APP_ORIGIN`、外部服务凭据在生产环境缺失或等于开发回退值时直接抛错，不能静默回退。开发用的替身不能在生产兜底：Fake 支付网关只给 Vitest（由 `PAYMENT_GATEWAY=fake` 选用，生产环境设了任何非空值拒绝启动），开发和生产走同一套真实适配器、差别只在 key（ADR 0016），不能把验证码、个人信息打进日志。
@@ -80,7 +80,7 @@ Worko：面向新西兰市场的劳务撮合平台。Requester 发布带一口�
 - **恶意输入不能造成 5xx 加副作用**：先校验完所有输入，再做有副作用的操作（用掉验证码、写库、发短信、动钱）。恶意输入导致 5xx，并且已经产生了副作用，按阻断处理。审核时对每个发现都写清：失败时用户那边会看到什么、留下了什么副作用。
 - **同一种校验全仓只有一份**：跳转地址统一用 `app/auth/session.server.ts` 的 `safeRedirectTo`，不要在路由里另写；其他不可信输入的校验同理，放在共用模块里。
 - **新增环境变量**写进 `.env.example`，并注明生产环境是否必填。
-- **验证要覆盖生产模式**：动了认证、会话、CSRF、环境判断的票，除了单元测试，还要用 `npm run build` 后 `NODE_ENV=production npx react-router-serve ./build/server/index.js` 起服务，带 `Host`、`X-Forwarded-Proto: https`、`Origin: https://<host>` 等反向代理场景下的请求头，用 curl 验证正常请求能通过、跨站请求被拒，并把命令和结果写进 PR。
+- **验证要覆盖生产模式**：动了认证、会话、CSRF、环境判断的票，除了单元测试，还要用 `npm run build` 后 `NODE_ENV=production npm run start`（生产入口）起服务，带 `Host`、`X-Forwarded-Proto: https`、`Origin: https://<host>` 等反向代理场景下的请求头，用 curl 验证正常请求能通过、跨站请求被拒，并把命令和结果写进 PR。
 
 - **资金操作的状态和记账在同一个事务里**：改 Assignment / Job 状态和写 ledger_entries、payouts 必须在同一个数据库事务里完成，不能出现状态变了账没记（或反过来）。
 - **到期推进里单条失败不拖垮其他规则**：`advanceToNow` 一类的到期处理，每条规则、每个对象单独兜住异常（记日志），一条失败（如短信发不出去）不能让其他到期规则不执行或整轮回滚。
