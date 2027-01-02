@@ -37729,7 +37729,9 @@ test.describe.serial("主链路", () => {
   // 「Assignment rejected」：操作人是 Member、对象是这条 Assignment、范围是
   // 该 Organization、理由「—」（打回理由不复制进审计）。② 管理员在成员页
   // 给 Member 设付款上限 → 审计页最新一行是「Payment limit set」，对象是
-  // 该 Organization。audit_log 总数每步恰好 +1（expect.poll）。
+  // 该 Organization。audit_log 总数每步恰好 +1（expect.poll）。①' 顺带看
+  // 运营工单详情的打回行相关人是「Member 名 · 企业名」、旧数据回落企业名
+  //（#3927）。
   test("组织侧补写审计：Member 打回 Organization 单、管理员设付款上限，审计记录页最新一行依次是 Assignment rejected、Payment limit set（#3105）", async ({
     browser,
   }) => {
@@ -37838,6 +37840,51 @@ test.describe.serial("主链路", () => {
         orgName,
         "—",
       ]);
+
+      // ①' 同一张单的运营工单详情（#3927 票面 Browser check，ACC-021）：
+      //「Rework requested」行的相关人是动手的 Member「显示名 · 企业名」；
+      // 把打回记录上的 rejectedBy 去掉模拟旧数据后，只显示企业名、不含
+      //「 · 」。
+      const reworkPerson = async () => {
+        const section = operator
+          .getByRole("heading", { level: 2, name: "Events", exact: true })
+          .locator("..");
+        await expect(section).toHaveCount(1);
+        const row = section
+          .locator("tbody tr")
+          .filter({
+            has: operator.getByRole("cell", {
+              name: "Rework requested",
+              exact: true,
+            }),
+          });
+        await expect(row).toHaveCount(1);
+        return row.locator("td:nth-child(3)");
+      };
+      // 夹具 publishE2eJob 以 orgId 直发、不写 publishedBy，运营详情据
+      // publishedBy 才认出企业单（job-detail.ts）；生产里企业单发布时总会
+      // 写它。这里补成管理员 requester-1：发布人与动手打回的 Member 不是
+      // 同一个人，正好看出相关人取的是打回记录上的 rejectedBy。
+      await pool.query("update jobs set published_by = $1 where id = $2", [
+        "requester-1",
+        job.id,
+      ]);
+      await operator.goto(`/operator/jobs/${job.id}`);
+      await expect(await reworkPerson()).toHaveText(
+        `${memberName} · ${orgName}`,
+      );
+      await pool.query(
+        `update assignments
+            set rejections = (select jsonb_agg(r - 'rejectedBy'::text)
+                                from jsonb_array_elements(rejections) r)
+          where id = $1`,
+        [assignment.id],
+      );
+      await operator.reload();
+      const legacyPerson = await reworkPerson();
+      await expect(legacyPerson).toHaveText(orgName);
+      await expect(legacyPerson).not.toContainText(" · ");
+      await operator.goto("/operator/audit-log");
 
       // ② 管理员在成员页给 Member 设付款上限。
       const admin = requesterPage!;
