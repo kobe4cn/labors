@@ -992,8 +992,8 @@ const GRAB_RUNBOOK_ITEMS = [
     text: "直连本机的`http://`目标两边一致，构建时的值不参与判定",
   },
   {
-    item: "不带 --target 时起的仍是旧入口",
-    text: "不带`--target`时脚本起的仍是`@react-router/serve`",
+    item: "不带 --target 时脚本自己起的是新入口（#3988 起），--target 用来经代理、负载均衡或打手动起的实例",
+    text: "不带`--target`时脚本自己起的是新入口（#3988起）；`--target`用来经代理、负载均衡，或者打一个手动起的实例",
   },
   {
     item: "经新入口复测的命令",
