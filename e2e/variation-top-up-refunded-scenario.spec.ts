@@ -376,3 +376,156 @@ test("场景：已生效的 Variation 补付经 Stripe 退款 webhook 全额退�
     }
   }
 });
+
+// #3947（#3941 拆 3/3）：已退合计只算网关已确认的退款，同一 PI 上还有
+// pending 的退款就不标。造数同上（追加 3000、实收 3265），之后 Stripe 后台
+// 对这笔补付分两笔退回（网关外退款，签名的 refund.updated）：re_A 1000 先
+// pending、re_B 2265 直接 succeeded 补足——re_B 到达时 re_A 还 pending，补付
+// 仍 applied；re_A 转 succeeded 后补付 refunded、退款凭据是让它退满的 re_A；
+// 同一事件重投回 200、补付不再被改（updated_at 不变）。
+test("场景：补付分两笔退回，一笔 pending 一笔 succeeded 补足时不标，pending 那笔确认后才标 refunded、退款号是它，重投不再改（#3947）", async ({
+  request,
+}) => {
+  test.setTimeout(300_000);
+  await expectInitialFeeRates();
+
+  const requester = await ensureUser({
+    id: `requester-3782-${RUN_KEY}`,
+    phone: REQUESTER_PHONE,
+    role: "requester",
+    displayName: "E2E Requester 3782",
+  });
+  const worker = await ensureUser({
+    id: `worker-3782-${RUN_KEY}`,
+    phone: WORKER_PHONE,
+    role: "worker",
+    displayName: `E2E Worker 3782 ${RUN_KEY}`,
+  });
+
+  const serviceFee = serviceFeeFor(
+    VARIATION_CENTS,
+    DEFAULT_FEE_RATES.serviceFee,
+  );
+  const paymentFee = paymentFeeFor(
+    VARIATION_CENTS + serviceFee,
+    DEFAULT_FEE_RATES.paymentFee,
+  );
+  const charged = VARIATION_CENTS + serviceFee + paymentFee;
+  expect(charged).toBe(3265);
+  const firstCents = 1_000;
+  const secondCents = charged - firstCents;
+
+  let jobId: string | undefined;
+  try {
+    const job = await publishE2eJob(requester.id, `${JOB_TITLE} split`);
+    jobId = job.id;
+    const assignment = await grabAndCheckIn(worker.id, job.id);
+    await proposeVariation(worker.id, assignment.id, {
+      amount: VARIATION_CENTS,
+      note: "Extra timber for the fence repair",
+    });
+    const approved = await approveVariationE2e(requester.id, assignment.id);
+    expect(approved.status).toBe("checkedIn");
+
+    const topUp = (await repo.getTopUpsByJobIds([job.id])).get(job.id)?.[0];
+    if (topUp?.paymentIntentId === undefined || topUp.appliedAt === undefined) {
+      throw new Error(
+        "Variation 批准后没有读到已生效、带 PaymentIntent 的补付",
+      );
+    }
+    expect(topUp.status).toBe("applied");
+    const paymentIntentId = topUp.paymentIntentId;
+
+    // created 依次递增（乱序守卫按 created 比先后）。
+    const baseCreated = Math.floor(Date.now() / 1000) + 60;
+    const refundA = `re_e2e3947a_${RUN_KEY}`;
+    const refundB = `re_e2e3947b_${RUN_KEY}`;
+    const refundEvent = (
+      eventId: string,
+      refundId: string,
+      amount: number,
+      status: "pending" | "succeeded",
+      created: number,
+    ) =>
+      postStripeWebhookEvent(request, {
+        id: eventId,
+        type: "refund.updated",
+        created,
+        object: {
+          id: refundId,
+          object: "refund",
+          payment_intent: paymentIntentId,
+          amount,
+          status,
+        },
+      });
+
+    // ---- re_A pending、re_B succeeded 补足：re_A 还在途，不标 ----
+    expect(
+      await refundEvent(
+        `evt_e2e3947a1_${RUN_KEY}`,
+        refundA,
+        firstCents,
+        "pending",
+        baseCreated,
+      ),
+    ).toBe(200);
+    expect(
+      await refundEvent(
+        `evt_e2e3947b1_${RUN_KEY}`,
+        refundB,
+        secondCents,
+        "succeeded",
+        baseCreated + 1,
+      ),
+    ).toBe(200);
+    const afterB = await repo.getTopUp(topUp.id);
+    expect(afterB?.status).toBe("applied");
+    expect(afterB?.refundReference).toBeUndefined();
+
+    // ---- re_A 转 succeeded：合计退满，标 refunded、退款号是 re_A ----
+    const succeededA = {
+      eventId: `evt_e2e3947a2_${RUN_KEY}`,
+      created: baseCreated + 2,
+    };
+    expect(
+      await refundEvent(
+        succeededA.eventId,
+        refundA,
+        firstCents,
+        "succeeded",
+        succeededA.created,
+      ),
+    ).toBe(200);
+    const refunded = await repo.getTopUp(topUp.id);
+    expect(refunded?.status).toBe("refunded");
+    expect(refunded?.refundReference).toBe(refundA);
+    expect(refunded?.appliedAt?.getTime()).toBe(topUp.appliedAt.getTime());
+
+    // ---- 同一事件重投：200，补付不再被改 ----
+    expect(
+      await refundEvent(
+        succeededA.eventId,
+        refundA,
+        firstCents,
+        "succeeded",
+        succeededA.created,
+      ),
+    ).toBe(200);
+    const replayed = await repo.getTopUp(topUp.id);
+    expect(replayed?.status).toBe("refunded");
+    expect(replayed?.refundReference).toBe(refundA);
+    expect(replayed?.updatedAt.getTime()).toBe(refunded?.updatedAt.getTime());
+  } finally {
+    if (jobId !== undefined) {
+      try {
+        const current = await repo.getJob(jobId);
+        if (current?.status === "open") {
+          await cancelE2eJob(requester.id, jobId);
+        }
+      } catch (error) {
+        console.error(`还原 Job 失败：${String(error)}`);
+      }
+    }
+  }
+});
