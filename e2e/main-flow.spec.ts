@@ -7687,9 +7687,12 @@ test.describe.serial("主链路", () => {
   // 发单方详情页并发落败不再 500（#3134，G3 CAN-024、PCH-018，票面
   // Browser check）：页面里用 Promise.all 同时 POST 两个动钱操作，落败方
   // 回 409（重读后状态或价格已变 → cancelStale / conflict），不是「Something
-  // went wrong」。谁赢取决于时序，断言只约束「不 500、至少一个成功、页面
-  // 与库一致」：两个请求完全错开时是顺序执行（如先重新放出、再按 open
-  // 单取消，两个都成功），真正重叠时落败方才是 409。
+  // went wrong」。谁赢取决于时序。No-show 段（CAN-024）两种时序都是「恰好
+  // 一个成功、一个 409」（#3828）：取消先完成 → 重新放出时单已 Cancelled，
+  // 409；重新放出先完成 → 取消带期望状态 grabbed，与 Core 重读到的 open 不
+  // 符（或 route 开头按 cancelPhase 早退），409 cancelStale。以前两个请求
+  // 错开时会「先重新放出、再按 open 单整单退款」，两个都成功。降价段
+  //（PCH-018）仍只约束「不 500、至少一个成功、页面与库一致」。
   test("并发落败返回 409：No-show 单同时重新放出与取消、open 单同时降价与取消，刷新不出错误页且显示库里的状态与价格（#3134）", async ({
     browser,
   }) => {
@@ -7703,7 +7706,8 @@ test.describe.serial("主链路", () => {
     });
     try {
       const page = await context.newPage();
-      /** 在页面里同时 POST 两个表单，返回各自的状态（302 记 "redirect"）。 */
+      /** 在页面里同时 POST 两个表单，返回各自的状态（302 记 "redirect"）与
+       *  响应正文（302 的 opaqueredirect 读不到正文，给空串）。 */
       const raceTwo = (
         path: string,
         first: Record<string, string>,
@@ -7718,8 +7722,8 @@ test.describe.serial("主链路", () => {
                 redirect: "manual",
               });
               return response.type === "opaqueredirect"
-                ? "redirect"
-                : response.status;
+                ? { status: "redirect" as const, body: "" }
+                : { status: response.status, body: await response.text() };
             };
             return Promise.all([post(first), post(second)]);
           },
@@ -7750,15 +7754,48 @@ test.describe.serial("主链路", () => {
       await expect(
         page.getByRole("button", { name: "Re-release to other workers" }),
       ).toBeVisible();
-      const noShowStatuses = await raceTwo(
+      const [noShowReopen, noShowCancel] = await raceTwo(
         `/requester/jobs/${noShowJob.id}`,
         { intent: "reopen" },
         { intent: "cancel", cancelPhase: "withdrawn" },
       );
-      for (const status of noShowStatuses) {
-        expect([409, "redirect"]).toContain(status);
+      // 恰好一个成功（302）、一个 409：哪种时序都一样，不再两个都放行。
+      const noShowStatuses = [noShowReopen, noShowCancel].map(
+        (result) => result.status,
+      );
+      expect(
+        noShowStatuses.filter((status) => status === "redirect"),
+      ).toHaveLength(1);
+      expect(noShowStatuses.filter((status) => status === 409)).toHaveLength(1);
+      // 409 一方的响应里有对应的冲突提示，不是错误页。浏览器里的 Promise.all
+      // 不保证真重叠，不断言落败的一定是取消：按落败方分别断言。
+      const noShowLoser =
+        noShowReopen.status === 409 ? noShowReopen : noShowCancel;
+      expect(noShowLoser.body.length).toBeGreaterThan(0);
+      expect(noShowLoser.body).not.toContain("Something went wrong");
+      if (noShowCancel.status === 409) {
+        // 取消落败：cancelStale 的文案恰好一条——route 开头按 cancelPhase
+        // 早退是通用 stale；Core 读到状态已被重新放出改走、重读后是点明当前
+        // 状态的 statusStale（#3828）。重新放出不动账，也没有退款分录。
+        const cancelStaleCopies = [
+          "status or price has changed since you opened this page",
+          "This job is now Waiting for a worker",
+        ];
+        expect(
+          cancelStaleCopies.filter((copy) => noShowCancel.body.includes(copy)),
+        ).toHaveLength(1);
+        const refunds = (await repo.listLedgerEntries()).filter(
+          (entry) =>
+            entry.jobId === noShowJob.id &&
+            entry.to === `REQUESTER:${requester.id}`,
+        );
+        expect(refunds).toHaveLength(0);
+      } else {
+        // 重新放出落败：单已 Cancelled，提示是通用的 editConflict 文案。
+        expect(noShowReopen.body).toContain(
+          "be changed or cancelled here. Refresh to see the latest status.",
+        );
       }
-      expect(noShowStatuses).toContain("redirect");
       await page.reload();
       await expect(page.getByText("Something went wrong")).toHaveCount(0);
       const noShowAfter = await repo.getJob(noShowJob.id);
@@ -7773,16 +7810,82 @@ test.describe.serial("主链路", () => {
         ),
       ).toBeVisible();
 
+      // 1b. 票面 Browser check（#3828）：No-show 单打开取消确认框后，另一个
+      //     标签页先重新放出，回原页确认取消 → 409，冲突提示恰好一条；刷新
+      //     后徽章是 Waiting for a worker，库里 open、没有退款分录。
+      const staleJob = await publishE2eJob(
+        requester.id,
+        "E2E 3828 no-show stale cancel",
+      );
+      const staleGrabber = await repo.createUser({
+        phone: "+64210003828",
+        role: "worker",
+      });
+      const staleAssignment = await grab(staleGrabber.id, staleJob.id);
+      const staleMoved = await pool.query(
+        "update jobs set time_window_start = now() - interval '2 hours', time_window_end = now() + interval '3 hours' where id = $1",
+        [staleJob.id],
+      );
+      expect(staleMoved.rowCount).toBe(1);
+      await noShowRule({ repo: rawRepo, notifier: new FakeNotifier() })(
+        new Date(),
+      );
+      expect(
+        (await repo.getAssignment(staleAssignment.id))?.noShowAt,
+      ).toBeInstanceOf(Date);
+      await page.goto(`/requester/jobs/${staleJob.id}`);
+      await page
+        .getByRole("button", { name: "Cancel and refund in full" })
+        .click();
+      const staleDialog = page.getByRole("dialog");
+      await expect(staleDialog).toBeVisible();
+      const otherTab = await context.newPage();
+      await otherTab.goto(`/requester/jobs/${staleJob.id}`);
+      await otherTab
+        .getByRole("button", { name: "Re-release to other workers" })
+        .click();
+      await expect(
+        otherTab
+          .getByRole("heading", { level: 1 })
+          .getByText("Waiting for a worker", { exact: true }),
+      ).toBeVisible();
+      await otherTab.close();
+      const staleCancelResponse = page.waitForResponse(
+        (response) =>
+          response.request().method() === "POST" &&
+          response.url().includes(`/requester/jobs/${staleJob.id}`),
+      );
+      await staleDialog.getByRole("button", { name: "Cancel job" }).click();
+      expect((await staleCancelResponse).status()).toBe(409);
+      const staleAlert = page
+        .getByRole("alert")
+        .filter({ hasText: "since you opened this page" });
+      await expect(staleAlert).toHaveCount(1);
+      await page.reload();
+      await expect(
+        badge.getByText("Waiting for a worker", { exact: true }),
+      ).toBeVisible();
+      expect((await repo.getJob(staleJob.id))?.status).toBe("open");
+      expect(
+        (await repo.listLedgerEntries()).filter(
+          (entry) =>
+            entry.jobId === staleJob.id &&
+            entry.to === `REQUESTER:${requester.id}`,
+        ),
+      ).toHaveLength(0);
+
       // 2. open 的单同时 POST 降价到 80 与取消：都不 500、至少一个成功；
       //    刷新后页面不是错误页，Job price 等于库里当前价格。
       const openJob = await publishE2eJob(requester.id, "E2E 3134 price race");
       await page.goto(`/requester/jobs/${openJob.id}`);
       await expect(page.getByLabel("New job price")).toHaveValue("120.00");
-      const priceStatuses = await raceTwo(
-        `/requester/jobs/${openJob.id}`,
-        { intent: "changePrice", price: "80.00" },
-        { intent: "cancel", cancelPhase: "open" },
-      );
+      const priceStatuses = (
+        await raceTwo(
+          `/requester/jobs/${openJob.id}`,
+          { intent: "changePrice", price: "80.00" },
+          { intent: "cancel", cancelPhase: "open" },
+        )
+      ).map((result) => result.status);
       for (const status of priceStatuses) {
         expect([409, "redirect"]).toContain(status);
       }

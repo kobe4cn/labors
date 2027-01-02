@@ -44,6 +44,7 @@ import type {
   Assignment,
   CategorySnapshot,
   Job,
+  JobStatus,
   PhotoStore,
 } from "../core/ports";
 import type { JobPaymentStatus } from "../core/ports/job";
@@ -13425,22 +13426,36 @@ describe("/requester/jobs/:jobId action：取消在并发中落败（CAN-024、P
   // 两个用例共用的断言组：落败方拿到 409 cancelStale（reason 标落败原因，
   // #3324：只有价格变化才是 "price"），Job 是并发方写入的值，账本条数
   // 只多并发方自己的分录（expectedLedgerAfter），网关退款没被落败的
-  // 取消调过（Core 抛错时账本未写、网关未调用）。
+  // 取消调过（Core 抛错时账本未写、网关未调用）。expectedCurrentStatus
+  // （#3828）：阶段落败时服务端重读到的当前 Job 状态——页面据此点明「现在
+  // 是 X 状态」；传了就断言 currentStatus 恰好是它，没传就断言响应里没有
+  // 这个键（价格落败、以及 route 开头的早退都不带）。
   async function expectCancelStale(
     action: () => Promise<unknown>,
     jobId: string,
     expectedLedgerAfter: number,
     refundSpy: ReturnType<typeof vi.spyOn>,
     expectedReason: "phase" | "price",
+    expectedCurrentStatus?: JobStatus,
   ) {
     const result = (await action()) as {
-      data: { conflict: boolean; intent?: string; reason?: string };
+      data: {
+        conflict: boolean;
+        intent?: string;
+        reason?: string;
+        currentStatus?: JobStatus;
+      };
       init: ResponseInit;
     };
     expect(result.init.status).toBe(409);
     expect(result.data.conflict).toBe(true);
     expect(result.data.intent).toBe("cancelStale");
     expect(result.data.reason).toBe(expectedReason);
+    if (expectedCurrentStatus === undefined) {
+      expect("currentStatus" in result.data).toBe(false);
+    } else {
+      expect(result.data.currentStatus).toBe(expectedCurrentStatus);
+    }
     expect(JSON.stringify(result)).not.toContain("concurrent");
     const latest = await workerRouteState.repo!.getJob(jobId)!;
     expect(latest).toBeDefined();
@@ -13538,14 +13553,185 @@ describe("/requester/jobs/:jobId action：取消在并发中落败（CAN-024、P
         job.id,
         ledgerBefore,
         refundSpy,
-        // 重新放出先赢：阶段变了，按阶段文案（#3324）。
+        // 重新放出先赢：阶段变了，按阶段文案（#3324），带重读到的 open。
         "phase",
+        "open",
       );
       // Job 是并发方「重新放出」写的 open、价格不变。
       expect(latest.status).toBe("open");
       expect(latest.price).toBe(job.price);
     } finally {
       repo.transitionAssignmentAndJobWithEntries = original;
+    }
+  });
+
+  it("No-show 后取消与重新放出并发：路由读完状态后、Core 读状态前重新放出先赢 → 409 cancelStale 带当前状态 open，Job 仍 open、账本不变、没有取消通知（CAN-024，#3828）", async () => {
+    const { requesterJobDetail, marketplace, job, cookie } =
+      await noShowJudgedJob();
+    const ledgerBefore = await jobLedger(job.id);
+    const refundSpy = vi
+      .spyOn(workerRouteState.gateway!, "refund")
+      .mockResolvedValue({
+        reference: "re_not_called",
+        status: "succeeded",
+        createdAt: new Date("2027-01-11T21:00:00Z"),
+      });
+    // 通知基线：先断言夹具的通知列表可读，再比前后的条数与种类。
+    const notificationsBefore = workerRouteState.notifier?.items;
+    expect(notificationsBefore).toBeDefined();
+    const repo = workerRouteState.repo!;
+    // 注入点在 repo.getJob（写法同上面 #3316 的用例）：第 1 次是 action
+    // 归属门的读（No-show 单：Job grabbed、行 withdrawn，cancelPhase 对得
+    // 上），原样放行；第 2 次是 Core cancelJob 的读——先还原（重新放出
+    // 自己也调 getJob，不还原会递归），再让「重新放出」先赢（Job
+    // grabbed → open），最后把 open 读出去。不带期望状态时 Core 按重读到
+    // 的 open 分派，会把这张单按 open 单整单退款。
+    const original = repo.getJob.bind(repo);
+    let actionRead = false;
+    let reopened = false;
+    repo.getJob = async (...args: Parameters<typeof original>) => {
+      if (!actionRead) {
+        actionRead = true;
+        return original(...args);
+      }
+      repo.getJob = original;
+      await marketplace.reopenAfterNoShow("requester-1", job.id);
+      reopened = true;
+      return original(...args);
+    };
+    try {
+      const latest = await expectCancelStale(
+        () =>
+          requesterJobDetail.action(
+            formActionArgs(
+              job.id,
+              { intent: "cancel", cancelPhase: "withdrawn" },
+              { Cookie: cookie },
+            ),
+          ),
+        job.id,
+        ledgerBefore.length,
+        refundSpy,
+        // 重新放出先赢：阶段变了，按阶段文案（#3324），带重读到的 open。
+        "phase",
+        "open",
+      );
+      // 注入确实触发过（否则上面的断言只是空过）。
+      expect(reopened).toBe(true);
+      expect(latest.status).toBe("open");
+      expect(latest.price).toBe(job.price);
+      // 账本一条都没多：没有取消退款分录，重新放出也不动账。
+      expect(await jobLedger(job.id)).toEqual(ledgerBefore);
+      // 没有发出取消通知（No-show 取消本来就不发 jobCancelledByRequester，
+      // 以总条数不变为主）。
+      const notifications = workerRouteState.notifier!.items;
+      expect(notifications).toHaveLength(notificationsBefore!.length);
+      expect(
+        notifications.filter(
+          (notification) =>
+            notification.event.kind === "jobCancelledByRequester",
+        ),
+      ).toHaveLength(0);
+    } finally {
+      repo.getJob = original;
+    }
+  });
+
+  it("No-show 页面打开后、提交取消前另一边已经重新放出：路由开头就早退 409 cancelStale（不带当前状态），Job 仍 open、账本不变（CAN-024，#3828）", async () => {
+    const { requesterJobDetail, marketplace, job, cookie } =
+      await noShowJudgedJob();
+    // 开两个标签页手动复现时走的是这条路径：重新放出在取消请求进来之前
+    // 就已完成，路由开头一读就对不上 cancelPhase，不进 Core。早退不带
+    // currentStatus（#3828 定的取向），页面用通用过期文案。
+    await marketplace.reopenAfterNoShow("requester-1", job.id);
+    const ledgerBefore = await jobLedger(job.id);
+    const refundSpy = vi
+      .spyOn(workerRouteState.gateway!, "refund")
+      .mockResolvedValue({
+        reference: "re_not_called",
+        status: "succeeded",
+        createdAt: new Date("2027-01-11T21:00:00Z"),
+      });
+    const latest = await expectCancelStale(
+      () =>
+        requesterJobDetail.action(
+          formActionArgs(
+            job.id,
+            // 页面是 No-show 时打开的：带回来的 cancelPhase 仍是 withdrawn。
+            { intent: "cancel", cancelPhase: "withdrawn" },
+            { Cookie: cookie },
+          ),
+        ),
+      job.id,
+      ledgerBefore.length,
+      refundSpy,
+      "phase",
+    );
+    expect(latest.status).toBe("open");
+    expect(latest.price).toBe(job.price);
+    expect(await jobLedger(job.id)).toEqual(ledgerBefore);
+  });
+
+  it("open 单取消在路由读完状态后、Core 读状态前被抢单：409 cancelStale 带当前状态 grabbed，Job 仍 grabbed、Assignment 与账本不动、不付 Call-out Fee（CAN-024，#3828）", async () => {
+    const { requesterJobDetail, commitLogin, marketplace } = await loadRoutes();
+    const job = await publishMyJob(marketplace);
+    const cookie = await commitLogin(new Request("http://x/"), "requester-1");
+    const ledgerBefore = await jobLedger(job.id);
+    const refundSpy = vi
+      .spyOn(workerRouteState.gateway!, "refund")
+      .mockResolvedValue({
+        reference: "re_not_called",
+        status: "succeeded",
+        createdAt: new Date("2027-01-11T21:00:00Z"),
+      });
+    const repo = workerRouteState.repo!;
+    // 同上，注入点在 repo.getJob：第 1 次（action 归属门的读，open、
+    // cancelPhase 与 cancelPrice 都对得上）放行，第 2 次（Core 的读）之前
+    // 让 worker-1 抢单先赢（open → grabbed）。不带期望状态时 Core 按
+    // 重读到的 grabbed 走 Grab 后取消：页面确认的是 open 单全额退款，实
+    // 际却付了 Call-out Fee、Assignment 转 withdrawn。
+    const original = repo.getJob.bind(repo);
+    let actionRead = false;
+    let grabbedId: string | undefined;
+    repo.getJob = async (...args: Parameters<typeof original>) => {
+      if (!actionRead) {
+        actionRead = true;
+        return original(...args);
+      }
+      repo.getJob = original;
+      grabbedId = (await marketplace.grab("worker-1", job.id)).id;
+      return original(...args);
+    };
+    try {
+      const latest = await expectCancelStale(
+        () =>
+          requesterJobDetail.action(
+            formActionArgs(
+              job.id,
+              {
+                intent: "cancel",
+                cancelPhase: "open",
+                cancelPrice: String(job.price),
+              },
+              { Cookie: cookie },
+            ),
+          ),
+        job.id,
+        ledgerBefore.length,
+        refundSpy,
+        "phase",
+        "grabbed",
+      );
+      // 注入确实触发过；Job 是抢单写的 grabbed，Assignment 还是 grabbed
+      //（没被取消成 withdrawn），账本一条都没多（没有退款、没有 Call-out
+      // Fee）。
+      expect(grabbedId).toBeDefined();
+      expect(latest.status).toBe("grabbed");
+      expect(latest.price).toBe(job.price);
+      expect(await assignmentStatus(grabbedId!)).toBe("grabbed");
+      expect(await jobLedger(job.id)).toEqual(ledgerBefore);
+    } finally {
+      repo.getJob = original;
     }
   });
 
@@ -13590,6 +13776,9 @@ describe("/requester/jobs/:jobId action：取消在并发中落败（CAN-024、P
         ledgerBefore,
         refundSpy,
         "phase",
+        // Job 状态没变（仍 grabbed），换的是当前 Assignment：带重读到的
+        // grabbed。
+        "grabbed",
       );
       // Job 是并发方「再抢单」写回的 grabbed、价格不变。
       expect(latest.status).toBe("grabbed");

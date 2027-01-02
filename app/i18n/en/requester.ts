@@ -622,6 +622,11 @@ export default {
   // its own copy, distinct from stale.
   "requester.jobDetail.cancelJob.priceStale":
     "The price has changed, so the cancellation amounts may be different. Check the updated amounts and confirm again.",
+  // Cancel losing because the job's status changed concurrently (CAN-024,
+  // #3828): the server re-read the job, so name its current status. {status}
+  // is the status badge text in the reader's language.
+  "requester.jobDetail.cancelJob.statusStale":
+    "This job is now {status}, so it can't be cancelled with the amounts you saw. Check the updated details and try again.",
   // Price-change losing on the change-price side (#3435): the status didn't
   // change, only the price did — name the current price so the requester can
   // re-check before changing again. {price} is formatted by the page.

@@ -69,6 +69,7 @@ import type {
   DistanceBand,
   GeoFix,
   Job,
+  JobStatus,
   TopUp,
   VariationStatus,
 } from "../core/ports";
@@ -2331,10 +2332,24 @@ function topUpErrorAlertText(
  * 已变（open → grabbed、grabbed → checkedIn 等），金额可能已不同，409
  * 让页面重读（shouldRevalidate），Requester 看到新金额后再确认。
  * reason 告诉组件落败原因：只有确定是价格变化（阶段没变、价格变了）
- * 才传 "price" 用价格专用文案，阶段和价格都变时按阶段文案。 */
-function cancelStaleData(reason: "phase" | "price") {
+ * 才传 "price" 用价格专用文案，阶段和价格都变时按阶段文案。
+ * currentStatus（CAN-024，#3828）是服务端重读到的当前 Job 状态（Core
+ * 视角）：只在重读后已知阶段落败时随 reason="phase" 一起下发，页面据此
+ * 点明「现在是 X 状态」；路由开头按 cancelPhase 早退时不带（#3828 定的
+ * 取向，范围更窄），页面用通用 stale 文案。 */
+function cancelStaleData(
+  reason: "phase" | "price",
+  currentStatus?: JobStatus,
+) {
   return data(
-    { conflict: true, intent: "cancelStale" as const, reason },
+    currentStatus === undefined
+      ? { conflict: true, intent: "cancelStale" as const, reason }
+      : {
+          conflict: true,
+          intent: "cancelStale" as const,
+          reason,
+          currentStatus,
+        },
     { status: 409 },
   );
 }
@@ -2716,12 +2731,21 @@ export async function action({ request, params }: Route.ActionArgs) {
       // 页面带了 cancelPrice 时把确认时的旧价透传给 Core（#3316）：Core
       // 重读价已变时抛 JobPriceChangedError；没带（非页面调用方）不传，
       // 行为不变。
-      await commands.cancelJob(
-        job.id,
-        expectedPrice !== null
-          ? { onBehalfOf, expectedPrice: job.price }
-          : { onBehalfOf },
-      );
+      // 页面带了 cancelPhase 时把确认时的 Job 状态也透传给 Core
+      //（CAN-024，#3828）：这里读完状态之后、Core 读之前被并发请求改过
+      //（No-show 判定后重新放出）时，Core 抛 JobStatusChangedError，不按
+      // 重读到的状态分派（否则 No-show 单会按 open 单整单退款）。传 Core
+      // 视角的 job.status，不是展示用的 row.status（No-show 单是
+      // "withdrawn"）；没带 cancelPhase（非页面调用方）不传，行为不变。
+      const cancelOpts: NonNullable<Parameters<typeof commands.cancelJob>[1]> =
+        { onBehalfOf };
+      if (expectedPrice !== null) {
+        cancelOpts.expectedPrice = job.price;
+      }
+      if (expectedPhase !== null) {
+        cancelOpts.expectedStatus = job.status;
+      }
+      await commands.cancelJob(job.id, cancelOpts);
       return redirect(`/requester/jobs/${params.jobId}`);
     } catch (error) {
       // 并发改价落败（#3316）：路由比较 cancelPrice 通过后、Core 读价前
@@ -2763,19 +2787,26 @@ export async function action({ request, params }: Route.ActionArgs) {
       // grabbed、价格不变，只比状态与价格区分不出，会把落败当下游故障
       // 抛 500）；提交时的一份必须用 action 开头读到的 assignments——
       // 这里再读一遍就总是和 latestAssignments 相同，比不出换人。
+      // Core 的 JobStatusChangedError（CAN-024）也落到这里，不另开分支：
+      // 重读后的状态可能已不可取消（上面的 editConflict），仍可取消才
+      // 是阶段落败。
+      // 阶段没变、只有价格变时是价格落败（#3324），其余按阶段文案。
+      const priceOnly =
+        latestJob !== undefined &&
+        latestJob.status === job.status &&
+        latestJob.price !== job.price;
+      if (priceOnly) {
+        return cancelStaleData("price");
+      }
       if (
         latestJob !== undefined &&
         (latestJob.status !== job.status ||
-          latestJob.price !== job.price ||
           currentAssignmentForJob(assignments, job.id)?.id !==
             latestActive?.id)
       ) {
-        // 阶段没变、只有价格变时是价格落败（#3324），其余按阶段文案。
-        return cancelStaleData(
-          latestJob.status === job.status && latestJob.price !== job.price
-            ? "price"
-            : "phase",
-        );
+        // 阶段落败（#3324 的另一种）：带上重读到的当前状态，页面点明现在
+        // 是什么状态。
+        return cancelStaleData("phase", latestJob.status);
       }
       throw error;
     }
@@ -4171,14 +4202,27 @@ export default function RequesterJobDetailPage() {
       conflictText = t(lang, "requester.jobDetail.rating.conflict");
     } else if (actionData.intent === "cancelStale") {
       // 价格变化导致的落败（#3203、#3324）用专用文案：提示金额可能已变，
-      // 别和阶段变化的「工人的状态有变化」混在一起。reason 按键运行时
-      // 读（useActionData 的合并类型排不出 reason，同 claimConflictReason）。
+      // 别和阶段变化的「工人的状态有变化」混在一起。reason / currentStatus
+      // 按键运行时读（useActionData 的合并类型排不出它们，同
+      // claimConflictReason）。
       const staleReason: unknown =
         "reason" in actionData ? actionData.reason : undefined;
-      conflictText =
-        staleReason === "price"
-          ? t(lang, "requester.jobDetail.cancelJob.priceStale")
-          : t(lang, "requester.jobDetail.cancelJob.stale");
+      const staleStatus: unknown =
+        "currentStatus" in actionData ? actionData.currentStatus : undefined;
+      if (staleReason === "price") {
+        conflictText = t(lang, "requester.jobDetail.cancelJob.priceStale");
+      } else if (staleStatus === "open" || staleStatus === "grabbed") {
+        // 阶段落败且服务端重读到了当前状态（CAN-024，#3828）：点明现在是
+        // 什么状态，别只说「状态或价格有变化」。action 只在重读后仍可取消
+        // 时才下发，取值只有 open / grabbed；状态名与标题徽章同一条文案
+        //（isDelivery 同口径）。
+        conflictText = fillTemplate(
+          t(lang, "requester.jobDetail.cancelJob.statusStale"),
+          { status: t(lang, requesterStatusKey(staleStatus, isDelivery)) },
+        );
+      } else {
+        conflictText = t(lang, "requester.jobDetail.cancelJob.stale");
+      }
     } else if (actionData.intent === "changePrice") {
       // 改价落败且价格被并发改动（#3435）：价格专用文案，带服务端重读
       // 的当前价。reason / currentPrice 按键运行时读（useActionData 的
