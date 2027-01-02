@@ -7,7 +7,7 @@
 // core 的 parseRecoveryReason 同一判定，#3125 起两层规则一致）。
 // repository.server / marketplace.server 换成内存 fake（写法同
 // operator.payouts.test.ts，本文件单独持有 state）。
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 
 import type { Route } from "./+types/operator.recoveries";
 import { InMemoryAuditLog } from "../core/audit-log";
@@ -229,6 +229,17 @@ beforeEach(() => {
     feeFollowsGlobal: false,
   });
 });
+
+// 冷导入与转译挪到这里（#4007）：用例里 vi.resetModules() 后再 import 时
+// 转译结果已缓存，单条用例不再承担冷导入耗时；这里不调 helper，避免 reset 与状态副作用。
+beforeAll(async () => {
+  await import("../core/fakes");
+  await import("../core/marketplace");
+  await import("../core/audit-log");
+  await import("./operator.recoveries");
+  await import("../auth/session.server");
+  await import("../core/marketplace.server");
+}, 60_000);
 
 describe("/operator/recoveries loader：财务门禁", () => {
   it("未登录：302 到 /login?redirectTo=%2Foperator%2Frecoveries", async () => {

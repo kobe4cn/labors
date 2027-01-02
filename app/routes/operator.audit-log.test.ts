@@ -5,7 +5,7 @@
 // 放行、仍排除资金类）。门禁用例照 operator.workers.test.ts；脏权限值
 // 照 operator.jobs.test.ts；audit-log 的 mock 写法照同文件的 vi.hoisted
 // state（InMemoryAuditLog 在 core/audit-log，只在测试里用）。
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 
 import type { Route } from "./+types/operator.audit-log";
 import type { AuditAction, AuditActor, AuditEntry } from "../core/audit-log";
@@ -170,6 +170,15 @@ beforeEach(() => {
 afterEach(() => {
   vi.restoreAllMocks();
 });
+
+// 冷导入与转译挪到这里（#4007）：用例里 vi.resetModules() 后再 import 时
+// 转译结果已缓存，单条用例不再承担冷导入耗时；这里不调 helper，避免 reset 与状态副作用。
+beforeAll(async () => {
+  await import("../core/fakes");
+  await import("../core/audit-log");
+  await import("./operator.audit-log");
+  await import("../auth/session.server");
+}, 60_000);
 
 describe("/operator/audit-log loader：权限门禁", () => {
   it("未登录：302 到 /login?redirectTo=%2Foperator%2Faudit-log", async () => {

@@ -9,7 +9,7 @@
 // loadBonusCandidates 整体 mock（#2818 已测它自己的计算；夹具的
 // payoutRouteMarketplaceModule 只有 getServerMarketplace，撑不起它的默认
 // sources，见票面 Watch out）：这里只测路由的接线与门禁。
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 
 import type { Route } from "./+types/operator.bonus-candidates";
 import type { Route as CsvRoute } from "./+types/operator.bonus-candidates.csv";
@@ -123,6 +123,15 @@ function csvLoaderArgs(
 async function financeCookie(): Promise<string> {
   return createOperator("operator-1", "+64210000004", "finance");
 }
+
+// 冷导入与转译挪到这里（#4007）：用例里 vi.resetModules() 后再 import 时
+// 转译结果已缓存，单条用例不再承担冷导入耗时；这里不调 helper，避免 reset 与状态副作用。
+beforeAll(async () => {
+  await import("./operator.bonus-candidates");
+  await import("./operator.bonus-candidates.csv");
+  await import("../auth/session.server");
+  await import("../operator/bonus-candidates.server");
+}, 60_000);
 
 describe("页面与 CSV loader：财务门禁", () => {
   let routes: Awaited<ReturnType<typeof loadRoutes>>;
