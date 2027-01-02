@@ -36,7 +36,7 @@ import {
   submitEvidence,
 } from "./support/flow";
 import { switchLang } from "./support/lang";
-import { login } from "./support/login";
+import { loginSoon, LOGIN_SOON_TIMEOUT_MS } from "./support/login";
 import { pngSize } from "./support/job-map";
 import { fullPageScreenshot } from "./support/screenshot";
 
@@ -90,6 +90,17 @@ let cancelledJobId: string;
 let variationJobId: string;
 let orgJobId: string;
 let payoutSeq: number;
+
+/**
+ * 按固定 id 查重再插（#3940）：--repeat-each 每轮换新 worker，beforeAll
+ * 重跑，直接插会撞 users 主键。账号身份（银行账户、Assignment 的
+ * worker_id）都挂在这个 id 上，所以按 id 查而不是按号。
+ */
+async function ensureUser(
+  seed: Parameters<typeof repo.createUser>[0] & { id: string },
+): Promise<Awaited<ReturnType<typeof repo.createUser>>> {
+  return (await repo.getUser(seed.id)) ?? (await repo.createUser(seed));
+}
 
 /**
  * 一张 Job 的合计（与 app/operator/job-ledger.ts 同口径、独立重算）：
@@ -325,10 +336,18 @@ test.describe.serial("工单资金流水页（#2822）", () => {
   let financePage: Page;
 
   test.beforeAll(async ({ browser }) => {
-    await repo.createUser(FINANCE);
-    await repo.createUser(GENERAL);
-    await repo.createUser(WORKER_A);
-    await repo.createUser(WORKER_B);
+    // 末尾的登录兜底（loginSoon）撞上 too_soon 要等满 61 秒，默认的 hook
+    // 超时走不完，先放宽；这里只放宽本 hook，自己登录的两个用例在用例体
+    // 里各自放宽（#3940）。
+    test.setTimeout(LOGIN_SOON_TIMEOUT_MS);
+    await ensureUser(FINANCE);
+    await ensureUser(GENERAL);
+    await ensureUser(WORKER_A);
+    await ensureUser(WORKER_B);
+    // users.lang 跨轮保留：正常跑完一轮时最后一个财务用例已切回英文，
+    // 这行只在上一轮中途失败、停在中文界面时起作用——那时本轮第 1 条
+    // 用例起的英文断言（入口链接、表头、合计标签）会红，先把账号拨回英文。
+    await repo.updateUserLang(FINANCE.id, "en");
     await repo.saveWorkerBankAccount(
       { userId: WORKER_A.id, ...WORKER_A.bank },
       new Date(),
@@ -404,7 +423,9 @@ test.describe.serial("工单资金流水页（#2822）", () => {
 
     financeContext = await browser.newContext({ viewport: DESKTOP });
     financePage = await financeContext.newPage();
-    await login(financePage, FINANCE.phone, "/");
+    // 每轮换新 context 重新登录：上一轮登录没走完（挑战还挂着）时，同号
+    // 60 秒内再发码会 too_soon，由 loginSoon 等出窗口重试（#3940）。
+    await loginSoon(financePage, FINANCE.phone, "/");
   });
 
   test(
@@ -1155,7 +1176,8 @@ test.describe.serial("工单资金流水页（#2822）", () => {
     async ({ browser }) => {
       const context = await browser.newContext({ viewport: DESKTOP });
       const page = await context.newPage();
-      await login(page, GENERAL.phone, "/");
+      test.setTimeout(LOGIN_SOON_TIMEOUT_MS); // 登录兜底要等 61 秒
+      await loginSoon(page, GENERAL.phone, "/");
 
       await page.goto(`/operator/jobs/${paidJobId}`);
       await expect(page.getByRole("link", { name: "Funds ledger" })).toHaveCount(
@@ -1348,7 +1370,8 @@ test.describe.serial("工单资金流水页（#2822）", () => {
       const requesterContext = await browser.newContext({ viewport: DESKTOP });
       try {
         const requesterPage = await requesterContext.newPage();
-        await login(requesterPage, "+64210000001", `/requester/jobs/${job.id}`);
+        test.setTimeout(LOGIN_SOON_TIMEOUT_MS); // 登录兜底要等 61 秒
+        await loginSoon(requesterPage, "+64210000001", `/requester/jobs/${job.id}`);
         const refundedCard = requesterPage
           .getByRole("heading", { name: "Refunded", exact: true })
           .locator("..");

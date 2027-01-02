@@ -23,7 +23,7 @@ import {
   submitEvidence,
 } from "./support/flow";
 import { pngSize } from "./support/job-map";
-import { loginSoon } from "./support/login";
+import { loginSoon, LOGIN_SOON_TIMEOUT_MS } from "./support/login";
 import { clickNav, waitForHydration } from "./support/navigation";
 import { fullPageScreenshot } from "./support/screenshot";
 
@@ -196,9 +196,13 @@ function recordPost(page: Page, path: string) {
 
 test.setTimeout(240_000);
 
-/** 一张本票 Worker 已验收的单（重跑幂等）：上一轮已验收的同名 Job 直接
- *  复用（e2e 文件专用标题，别的文件撞不上）；没有才发布并走 抢单→打卡→
- *  交证→验收 的链。企业单（orgName 传了）按 ADR 0007 以 Organization
+/** 一张本票 Worker 已验收的单（重跑幂等）：上一轮留下的同名 Job（e2e
+ *  文件专用标题，别的文件撞不上）只在「这张单给本 Worker 的 PAYABLE 分录
+ *  还没进任何打款批次」时复用——第 3 条用例把整批登记已转账后，上一轮的
+ *  单已无可打款的应付，再复用就没有本票 Worker 的行、Run payout 按钮也
+ *  不亮（#3940）；没有才发布并走 抢单→打卡→交证→验收 的链。「已进批」
+ *  的口径同 core 的 coveredPayableEntryIds：failed 行的钱已退回
+ *  PAYABLE，不算覆盖。企业单（orgName 传了）按 ADR 0007 以 Organization
  *  名义发布，publishedBy 补成发布 Member，详情页才显示企业名；组织只在
  *  真要发布时才种（seedE2eOrganization 不查重，重种会留同名新组织）。 */
 async function ensureAcceptedJob(input: {
@@ -209,6 +213,15 @@ async function ensureAcceptedJob(input: {
   const reused = await pool.query<{ id: string }>(
     `select j.id from jobs j join assignments a on a.job_id = j.id
      where j.title = $1 and a.worker_id = $2 and a.status = 'accepted'
+       and exists (
+         select 1 from ledger_entries le
+         where le.job_id = j.id and le.to_account = 'PAYABLE:' || $2
+           and not exists (
+             select 1 from payout_lines pl
+             where pl.worker_id = $2 and pl.status <> 'failed'
+               and pl.payable_entry_ids ? le.id
+           )
+       )
      limit 1`,
     [input.title, WORKER.id],
   );
@@ -230,6 +243,9 @@ async function ensureAcceptedJob(input: {
 }
 
 test.beforeAll(async ({ browser }) => {
+  // 末尾的登录兜底（loginSoon）撞上 too_soon 要等满 61 秒；hook 不吃文件级
+  // 的 test.setTimeout，默认 30 秒走不完，先放宽（#3940）。
+  test.setTimeout(LOGIN_SOON_TIMEOUT_MS);
   // 造数：Worker（长显示名 + 银行账户）两张已验收的单——个人单与企业
   // 单。验收给 Worker 记两笔 PAYABLE，Run payout 才有他的一行；企业单
   // 的托管分录让流水 Direction 有「企业 → Secured (escrow)」可断言。

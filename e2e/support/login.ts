@@ -103,3 +103,11 @@ export async function loginSoon(
     await login(page, phone, redirectTo);
   }
 }
+
+/**
+ * 调用 loginSoon 的 hook / 用例要留的超时预算（#3940）：它撞上 too_soon
+ * 时要等满 61 秒再登录一次，而 hook 和用例默认都只给 30 秒，不放宽的话
+ * 等不到重试就先超时、后面几轮跟着连锁失败。在登录所在的 beforeAll 或
+ * 用例体里 `test.setTimeout(LOGIN_SOON_TIMEOUT_MS)`，其余用例不用放宽。
+ */
+export const LOGIN_SOON_TIMEOUT_MS = 120_000;
