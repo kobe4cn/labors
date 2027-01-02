@@ -1504,9 +1504,10 @@ export function refundDispatchRule(deps: {
         // 不动（封顶与补落候选还在用）；现读的 shortfalls 已经包含本轮写
         // 的差额，不进合计，否则重复计算会变成永远漏发。
         // 残余窗口：现读之后、占位之前才提交的登记本轮看不到，仍按登记
-        // 前的 reference 判断。登记与派发轮同在 exclusive("advance") 锁内，
-        // 轮中提交不了；webhook 入口不进锁，读与占位之间有同样的窗口。
-        // 读侧没有事务，本票不处理。
+        // 前的 reference 判断——多算额度，方向是提前发。登记与派发轮同在
+        // exclusive("advance") 锁内，轮中提交不了，派发轮实际碰不到；
+        // webhook 入口不进锁，读与占位之间有同样的窗口，那边碰得到。
+        // 读侧没有事务，本票不处理（#3985）。
         const absorptionIntentIds = new Set<string>();
         for (const byIntent of shortfallByJob.values()) {
           for (const intentId of byIntent.keys()) {
