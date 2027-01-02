@@ -38921,4 +38921,241 @@ test.describe.serial("主链路", () => {
       await context.close();
     }
   });
+
+  // 付款页 Variation 补付失效提示按原因分开（#3894，#3762 后续）：只有
+  // Variation 真的 expiredUnpaid 时正文才写「已过期（未付款）」，其余失效
+  // 原因（这里用金额对不上造 stale；#3725 停在页面上时 PI 被取消的客户端
+  // 路径）给宽泛正文。打收款实例（E2E_PAYMENT_BASE_URL）：主服务收款关着，
+  // loader 不问网关、造不出 stale。PI 直接在外部服务桩上建
+  //（POST /v1/payment_intents，routeStripePaymentIntents）：stale 两笔故意
+  // 建成 1 分钱（≠ 补付合计，topUpIntentUsable 判不能付）；客户端路径那笔
+  // 金额对得上、照常下发 client secret，Stripe.js 换成最小桩（写法同
+  // top-up-expired.spec），confirmPayment 回 canceled 的失效错误。Variation
+  // 直接改 jsonb 造（同上一步 #3761）：A 单两条——[0] expiredUnpaid、
+  // [1] pending，各挂一笔 pending 的 Top-up；B 单一条 pending。账号用
+  // 本步骤专用号（…3894x），整场唯一。
+  test("付款页：Variation 补付失效时只有真的到期未付款才写「已过期（未付款）」，其余原因与 #3725 客户端路径显示宽泛正文，中英文案（#3894）", async ({
+    browser,
+  }) => {
+    const paymentBaseUrl = process.env.E2E_PAYMENT_BASE_URL;
+    const stubUrl = process.env.EXTERNAL_API_STUB_URL;
+    if (paymentBaseUrl === undefined || !stubUrl) {
+      throw new Error(
+        "e2e 缺少 E2E_PAYMENT_BASE_URL / EXTERNAL_API_STUB_URL：应由 npm run e2e（e2e/run.ts）注入",
+      );
+    }
+    const requesterPhone = "+642100038940";
+    const requester = await repo.createUser({
+      phone: requesterPhone,
+      role: "requester",
+    });
+    const workerA = await repo.createUser({
+      phone: "+642100038941",
+      role: "worker",
+    });
+    const workerB = await repo.createUser({
+      phone: "+642100038942",
+      role: "worker",
+    });
+    const jobA = await publishE2eJob(requester.id, "E2E 3894 stale variation job");
+    const jobB = await publishE2eJob(
+      requester.id,
+      "E2E 3894 client-path variation job",
+    );
+    const assignmentA = await grabAndCheckIn(workerA.id, jobA.id);
+    const assignmentB = await grabAndCheckIn(workerB.id, jobB.id);
+    await proposeVariation(workerA.id, assignmentA.id, {
+      amount: 2000,
+      note: "Extra green waste bags.",
+    });
+    await proposeVariation(workerB.id, assignmentB.id, {
+      amount: 3000,
+      note: "Replace the washer.",
+    });
+    // A 单：[0] 改 expiredUnpaid，再追加一条 pending 的 [1]。
+    const updated = await pool.query(
+      `update assignments set variations = jsonb_build_array(
+         jsonb_set(variations->0, '{status}', '"expiredUnpaid"'::jsonb),
+         variations->0
+       )
+       where id = $1 and jsonb_array_length(variations) = 1`,
+      [assignmentA.id],
+    );
+    expect(updated.rowCount).toBe(1);
+
+    const createStubIntent = async (
+      jobId: string,
+      topUpId: string,
+      amount: number,
+    ): Promise<string> => {
+      const response = await fetch(`${stubUrl}/v1/payment_intents`, {
+        method: "POST",
+        headers: { "Content-Type": "application/x-www-form-urlencoded" },
+        body: new URLSearchParams({
+          amount: String(amount),
+          currency: "nzd",
+          "metadata[jobId]": jobId,
+          "metadata[topUpId]": topUpId,
+        }).toString(),
+      });
+      expect(response.status).toBe(200);
+      const intent = (await response.json()) as { id: string };
+      return intent.id;
+    };
+    const pendingTopUp = async (
+      jobId: string,
+      assignmentId: string,
+      variationIndex: number,
+      amount: number,
+      usable: boolean,
+    ): Promise<string> => {
+      const topUp = await repo.savePendingTopUp({
+        jobId,
+        kind: "variation",
+        assignmentId,
+        variationIndex,
+        amount: assertCents(amount),
+        fee: assertCents(100),
+      });
+      const total = topUp.amount + topUp.fee + topUp.paymentFee;
+      await repo.setTopUpPaymentIntent(
+        topUp.id,
+        await createStubIntent(jobId, topUp.id, usable ? total : 1),
+      );
+      return topUp.id;
+    };
+    const expiredTopUp = await pendingTopUp(
+      jobA.id,
+      assignmentA.id,
+      0,
+      2000,
+      false,
+    );
+    const genericTopUp = await pendingTopUp(
+      jobA.id,
+      assignmentA.id,
+      1,
+      2000,
+      false,
+    );
+    const clientTopUp = await pendingTopUp(
+      jobB.id,
+      assignmentB.id,
+      0,
+      3000,
+      true,
+    );
+
+    const texts = {
+      en: {
+        title: "This top-up is no longer valid",
+        expired:
+          "This top-up can no longer be paid. The Variation has expired (unpaid).",
+        generic:
+          "This top-up can no longer be paid. Go back to the job to see its current status.",
+        expiredFragment: "expired (unpaid)",
+        payNow: "Pay now",
+        backToJob: "Back to the Job",
+      },
+      "zh-CN": {
+        title: "这笔补付已失效",
+        expired: "这笔补付已无法付款。该 Variation 已过期（未付款）。",
+        generic: "这笔补付已无法付款。请回到工单详情页查看当前状态。",
+        expiredFragment: "已过期（未付款）",
+        payNow: "立即支付",
+        backToJob: "回到工单详情",
+      },
+    } as const;
+
+    const context = await browser.newContext({
+      baseURL: paymentBaseUrl,
+      viewport: { width: 1280, height: 800 },
+    });
+    try {
+      const page = await context.newPage();
+      await page.route("https://js.stripe.com/**", (route) =>
+        route.fulfill({
+          status: 200,
+          contentType: "application/javascript; charset=utf-8",
+          body: `
+window.Stripe = function () {
+  function makeElement() {
+    return { mount: function () {}, on: function () {}, off: function () {}, update: function () {}, destroy: function () {} };
+  }
+  var elements = { create: function () { return makeElement(); }, on: function () {}, off: function () {}, update: function () {}, destroy: function () {} };
+  return {
+    elements: function () { return elements; },
+    createToken: function () {},
+    createPaymentMethod: function () {},
+    confirmCardPayment: function () {},
+    confirmPayment: function () {
+      return Promise.resolve({
+        error: {
+          type: "invalid_request_error",
+          code: "payment_intent_unexpected_state",
+          message: "This PaymentIntent could not be confirmed because it has been canceled.",
+          payment_intent: { id: "pi_e2e_stub", status: "canceled" },
+        },
+      });
+    },
+  };
+};
+`,
+        }),
+      );
+      const expiredPath = `/requester/jobs/${jobA.id}/pay?topUp=${expiredTopUp}`;
+      const genericPath = `/requester/jobs/${jobA.id}/pay?topUp=${genericTopUp}`;
+      const clientPath = `/requester/jobs/${jobB.id}/pay?topUp=${clientTopUp}`;
+      await login(page, requesterPhone, expiredPath);
+      // 失效提示：按标题过滤出唯一一条 alert，再断言正文。
+      const staleAlert = (lang: keyof typeof texts) =>
+        page.getByRole("alert").filter({ hasText: texts[lang].title });
+
+      for (const lang of ["en", "zh-CN"] as const) {
+        const t = texts[lang];
+        // 1. Variation 已 expiredUnpaid：正文写「已过期（未付款）」，没有
+        //    付款按钮。
+        await switchLang(page, lang, expiredPath);
+        await expect(staleAlert(lang)).toHaveCount(1);
+        await expect(
+          staleAlert(lang).getByText(t.expired, { exact: true }),
+        ).toBeVisible();
+        await expect(page.getByRole("button", { name: t.payNow })).toHaveCount(
+          0,
+        );
+
+        // 2. Variation 仍 pending、补付因金额对不上失效：宽泛正文，不写
+        //    「已过期（未付款）」。
+        await page.goto(genericPath);
+        await expect(staleAlert(lang)).toHaveCount(1);
+        await expect(
+          staleAlert(lang).getByText(t.generic, { exact: true }),
+        ).toBeVisible();
+        await expect(page.getByText(t.expiredFragment)).toHaveCount(0);
+        await expect(page.getByRole("button", { name: t.payNow })).toHaveCount(
+          0,
+        );
+
+        // 3. #3725 客户端路径：加载时可付，点付款后桩回 canceled 的失效
+        //    错误——宽泛正文与回详情链接，不写「已过期（未付款）」，也不
+        //    甩 Stripe 原文。
+        await page.goto(clientPath);
+        await expect(staleAlert(lang)).toHaveCount(0);
+        await page.getByRole("button", { name: t.payNow }).click();
+        await expect(staleAlert(lang)).toHaveCount(1);
+        await expect(
+          staleAlert(lang).getByText(t.generic, { exact: true }),
+        ).toBeVisible();
+        await expect(
+          page.getByRole("link", { name: t.backToJob }),
+        ).toHaveAttribute("href", `/requester/jobs/${jobB.id}`);
+        await expect(page.getByText(t.expiredFragment)).toHaveCount(0);
+        await expect(
+          page.getByText("could not be confirmed because it has been canceled"),
+        ).toHaveCount(0);
+      }
+    } finally {
+      await context.close();
+    }
+  });
 });
