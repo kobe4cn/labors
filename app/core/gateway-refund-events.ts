@@ -42,12 +42,17 @@
 // 退满的补付标 refunded（#3782，VAR-015 webhook 路径，ADR 0018）：Stripe
 // 后台手工退的款没有分录，派发路径（#3781）碰不到，由这里在事件落库、
 // 存储里的状态是 succeeded 时标；派发发出时网关回 pending、当时没标的
-// 也靠这个事件补上。和通知一样是可选的一组依赖：派发自己调这个函数时
-// 不传，标由它那边做。
+// 也靠这个事件补上。已退只算网关已确认的（#3947）：同一 PI 上还有在途
+// 的退款就不标，等最后一笔确认的那次事件再标。和通知一样是可选的一组
+// 依赖：派发自己调这个函数时不传，标由它那边做。
 
 import { paymentRecipientsFor } from "./marketplace/shared";
 import { opsAlert } from "./ops-alert";
-import { succeededExternalByIntent } from "./refund-ledger";
+import {
+  isPendingStatus,
+  settledTopUpRefund,
+  succeededExternalByIntent,
+} from "./refund-ledger";
 import type { Cents } from "./money";
 import type {
   GatewayRefundPartRecord,
@@ -72,10 +77,6 @@ export interface GatewayRefundEventNotice {
 
 function isFailedStatus(status: GatewayRefundStatus | undefined): boolean {
   return status === "failed" || status === "canceled";
-}
-
-function isPendingStatus(status: GatewayRefundStatus | undefined): boolean {
-  return status === "pending" || status === "requires_action";
 }
 
 /** 还没到账：在途，或已失败 / 取消（等作废重派后的新退款确认）。 */
@@ -117,11 +118,16 @@ type RefundOutcomeReader = Pick<
 /**
  * 退满的补付标 refunded 的依赖（#3782）：同 notify 的写法，单独一组、
  * 可选——退款派发里的 recordGatewayRefundEvent 调用不传，标由派发路径
- * 自己做（#3781）。
+ * 自己做（#3781）。读退款记录的三个方法和 RefundOutcomeReader 是同一组
+ * （#3947）：按 Job 读落库退款与拆分、按 PI 读网关外退款事件。
  */
 export type GatewayRefundTopUpDeps = Pick<
   Repository,
-  "getTopUpByPaymentIntent" | "getJobFundingSources" | "markTopUpRefunded"
+  | "getTopUpByPaymentIntent"
+  | "listGatewayRefundOutcomes"
+  | "listGatewayRefundParts"
+  | "listExternalGatewayRefundEvents"
+  | "markTopUpRefunded"
 >;
 
 export async function recordGatewayRefundEvent(
@@ -185,25 +191,30 @@ export async function recordGatewayRefundEvent(
 }
 
 /**
- * 这笔 PaymentIntent 上有一笔已生效的补付、并且累计已退达到实收时，把
- * 补付标成 refunded、退款凭据写这条退款的退款号（#3782）。
+ * 这笔 PaymentIntent 上有一笔已生效的补付、并且已确认的已退达到实收时，
+ * 把补付标成 refunded、退款凭据写这条退款的退款号（#3782）。
  *
  * 只认 status 是 applied 且 appliedAt 非空的补付：markTopUpRefunded 也
  * 允许 void → refunded（ADR 0018「到账不能生效就退回」），pending / void
  * 的退款由各自的发起方处理；已经是 refunded 的（派发路径 #3781 先标
- * 过、或同一事件重放）直接跳过，退款号以先标的为准。已知缺口、这里不
- * 处理：读到 applied 之后、标之前，补付可能被并发改成 void，那样会被
- * 标成 refunded；本票不加条件更新。
+ * 过、或同一事件重放）读到补付那一步就返回，不读退款记录、不调标记，
+ * 退款号以先标的为准。找不到补付（首次付款那笔 PI）同样只读这一次。
+ * 已知缺口、这里不处理：读到 applied 之后、标之前，补付可能被并发改成
+ * void，那样会被标成 refunded；本票不加条件更新。
  *
- * 已退的口径是 getJobFundingSources 的 refunded（refund-ledger.ts），
- * 和派发路径 markTopUpIfFullyRefunded 一致：落库的退款记录加网关外退款
- * 事件。pending 的记录和事件也算在里面，可能提前满足条件——派发那一轮
- * 开轮时读的就是这个口径，保持不变。实收 amount 已含 Service Fee 与
- * 支付手续费，不再自己相加。只退了一部分、或者找不到这笔来源（其间被
- * 作废）都不改。
+ * 已退的口径是 settledTopUpRefund（refund-ledger.ts，#3947）：只算网关
+ * 已确认的——落库退款与拆分里状态为空或 succeeded 的，加网关外
+ * succeeded 的退款。同一 PI 上还有 pending / requires_action 的（落库
+ * 的、拆分、没登记的网关外事件）就不标，等最后一笔确认的那次事件再
+ * 标，退款号就是那一笔。不能拿 getJobFundingSources 的 refunded 来比：
+ * 它把在途的也算进去，第一轮网关回 pending、第二轮同步补足时，第二笔
+ * 的事件会把还 pending 的第一笔算成已退、提前标（多标）。最坏只能漏
+ * 标。实收是 amount + fee + paymentFee（同资金来源里 Top-up 的
+ * amount），不另读资金来源。只退了一部分不改。
  *
- * 读库、标记抛错一律往上抛（#3782 的决定）：事件已经落库，路由回 500
- * 后 Stripe 重投，这里幂等，重投时把没标成的补上。
+ * webhook 不在 exclusive("advance") 锁里，也不能加：几次读之间没有事务，
+ * 不确定就不标。读库、标记抛错一律往上抛（#3782 的决定）：事件已经落
+ * 库，路由回 500 后 Stripe 重投，这里幂等，重投时把没标成的补上。
  */
 async function markRefundedTopUp(
   deps: GatewayRefundTopUpDeps,
@@ -218,13 +229,19 @@ async function markRefundedTopUp(
   ) {
     return;
   }
-  const source = (await deps.getJobFundingSources([topUp.jobId]))
-    .get(topUp.jobId)
-    ?.find(
-      (candidate) =>
-        candidate.kind === "top_up" && candidate.topUpId === topUp.id,
-    );
-  if (source === undefined || source.refunded < source.amount) {
+  const [outcomes, parts, externalEvents] = await Promise.all([
+    deps.listGatewayRefundOutcomes([topUp.jobId]),
+    deps.listGatewayRefundParts([topUp.jobId]),
+    deps.listExternalGatewayRefundEvents([paymentIntentId]),
+  ]);
+  const { hasUnsettled, settled } = settledTopUpRefund(
+    paymentIntentId,
+    outcomes.refunds,
+    parts,
+    externalEvents,
+  );
+  const received = topUp.amount + topUp.fee + topUp.paymentFee;
+  if (hasUnsettled || settled < received) {
     return;
   }
   await deps.markTopUpRefunded(topUp.id, refundId);

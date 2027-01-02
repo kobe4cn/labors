@@ -128,8 +128,10 @@ export async function action({
         // 接法）；通知侧自己兜住异常，不让 webhook 回 5xx。
         // #3782：存储里的状态是 succeeded、这笔 PaymentIntent 是一笔已生效
         // 的补付且累计退满时，把补付标成 refunded（Stripe 后台手工退的款
-        // 只走这条路）。读库、标记抛错不 catch：回 500 让 Stripe 重投，事件
-        // 已落库、标记幂等，重投时补标。
+        // 只走这条路）。已退只算网关已确认的（#3947）：同一 PI 上还有
+        // pending 的退款就不标，等最后一笔确认的那次事件再标。读库、标记
+        // 抛错不 catch：回 500 让 Stripe 重投，事件已落库、标记幂等，重投
+        // 时补标。
         await recordGatewayRefundEvent(
           {
             repo: getServerRepository(),

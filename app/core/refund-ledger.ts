@@ -1,5 +1,10 @@
 import type { Cents } from "./money";
-import type { GatewayRefundEventRecord, TopUp } from "./ports";
+import type {
+  GatewayRefundEventRecord,
+  GatewayRefundRecord,
+  GatewayRefundStatus,
+  TopUp,
+} from "./ports";
 
 /**
  * 每笔 PaymentIntent 的已退金额口径（#2129，#1996 拆 4/6）。退款派发的
@@ -91,6 +96,77 @@ export function succeededExternalByIntent(
     );
   }
   return byIntent;
+}
+
+/** 还在途的退款状态：钱还没确认退回到 PaymentIntent 上。 */
+export function isPendingStatus(status: GatewayRefundStatus | undefined): boolean {
+  return status === "pending" || status === "requires_action";
+}
+
+/** 落库退款（gateway_refunds）与拆分（gateway_refund_parts）参与判断共有的字段。 */
+type RefundStatusRecord = Pick<
+  GatewayRefundRecord,
+  "paymentIntentId" | "amount" | "reference" | "gatewayStatus"
+>;
+
+/**
+ * 一笔 Top-up 的 PaymentIntent 上「已确认」的已退合计（#3947，#3941 拆
+ * 3/3，纯函数）：退款 webhook 给补付标 refunded 前的口径，最坏只能漏标、
+ * 不能多标。不能拿 refundedByIntent 的已退来比：它把在途的也算了进去，
+ * 同一笔 PI 上别的退款还 pending 时，后一笔确认的事件会提前把补付标成
+ * refunded。口径和派发侧 markTopUpIfFullyRefunded 的「已到账」一致：
+ * - 落库退款与拆分（带事件的最新状态）里 paymentIntentId 是这笔 PI 的：
+ *   网关状态为空或 succeeded 的金额计入 settled（状态为空是事件还没到，
+ *   照旧算已到账）；pending / requires_action 不计金额、hasUnsettled 为
+ *   true；failed / canceled 不计。
+ * - 网关外退款事件：succeeded 的按 succeededExternalByIntent 计入，退款
+ *   号已是落库 reference 的（财务登记过）不重复计——所以 reference 集合
+ *   收该 Job 全部落库记录的 reference、不筛状态；退款号没登记、还在
+ *   pending / requires_action 的事件也算在途（hasUnsettled）。
+ * 别的 PI 上的记录和事件不看。调用方在 !hasUnsettled 且 settled 不小于
+ * Top-up 实收（amount + fee + paymentFee）时才标。
+ *
+ * 读不到作废行（两个适配器都不返回）；platform 事件比落库记录先到时，
+ * 这笔退款哪边都不计，只会漏标，可接受。
+ */
+export function settledTopUpRefund(
+  paymentIntentId: string,
+  refunds: readonly RefundStatusRecord[],
+  parts: readonly RefundStatusRecord[],
+  externalEvents: readonly GatewayRefundEventRecord[],
+): { hasUnsettled: boolean; settled: Cents } {
+  const recordedReferences = new Set<string>();
+  let hasUnsettled = false;
+  let settled: Cents = 0;
+  for (const record of [...refunds, ...parts]) {
+    recordedReferences.add(record.reference);
+    if (record.paymentIntentId !== paymentIntentId) {
+      continue;
+    }
+    if (isPendingStatus(record.gatewayStatus)) {
+      hasUnsettled = true;
+    } else if (
+      record.gatewayStatus === undefined ||
+      record.gatewayStatus === "succeeded"
+    ) {
+      settled += record.amount;
+    }
+  }
+  for (const event of externalEvents) {
+    if (
+      event.paymentIntentId === paymentIntentId &&
+      event.origin === "external" &&
+      isPendingStatus(event.status) &&
+      !recordedReferences.has(event.refundId)
+    ) {
+      hasUnsettled = true;
+    }
+  }
+  const externalSettled =
+    succeededExternalByIntent(externalEvents, recordedReferences).get(
+      paymentIntentId,
+    ) ?? 0;
+  return { hasUnsettled, settled: settled + externalSettled };
 }
 
 /**
