@@ -42,6 +42,17 @@
 //「成员显示名 · 企业名」。旧数据回落企业名、自动验收仍是「System」由
 // app/routes/operator.jobs.$jobId.test.ts 覆盖。
 //
+// 第五个场景组（#3733 拆 4，#3798，CAN-025 / CAN-042）：无人抢单、到点过期
+// 的单。两行本身（#3795）的中英断言已在 main-flow 的 #3795 用例（直接打开
+// 详情页）；这里照 #3733 的 Scenario 走入口——general Operator 从
+// /operator/jobs 工单列表点标题进详情，「事件记录」里「已过期」行相关人是
+// 系统，过期退款行金额等于这张单三条全额退款分录的合计——中英各从列表走
+// 一遍。退款状态随 Stripe 桩而定，只断言金额。另外给这张单与 #3928 的企业
+// 单各补 1440×900 中英各一张事件记录区块的视口图（#3733 验收标准 3）。
+// 本组放在文件最后：advanceRefunds() 扫整个库，#2824 取消组断言依赖「退款
+// 处理中」；也不另开文件（operator-job-events-*.spec.ts 按文件名会排在
+// 本文件前面跑，同样的 advanceRefunds() 就跑到那些断言之前去了）。
+//
 // 造数走真实 Marketplace 命令（同 no-show-reopen-detail）：放弃与
 // No-show 都扣 Reliability、7 天内 3 次要暂停（#897/#898），Worker A 每轮
 // 跑都换一个新号（后缀取本轮毫秒的 36 进制），避免重跑把同一账号逼进
@@ -49,7 +60,15 @@
 // Worker C / Worker D 也每轮换号；其余账号不扣分（Requester 取消不扣
 // Worker 的分），固定号段 + ensureUser 查重复用（写法同
 // no-show-overturned-display 的号段隔离）。
-import { expect, test, type Browser, type BrowserContext, type Page, type TestInfo } from "@playwright/test";
+import {
+  expect,
+  test,
+  type Browser,
+  type BrowserContext,
+  type Locator,
+  type Page,
+  type TestInfo,
+} from "@playwright/test";
 
 import { REWORK_WINDOW_MS } from "../app/core/acceptance";
 import { FakeNotifier } from "../app/core/fakes";
@@ -63,8 +82,16 @@ import { noShowAutoCancelRule } from "../app/core/no-show-auto-cancel-rule";
 import { locationCheck } from "../app/core/location-check";
 import { noShowRule } from "../app/core/no-show-rule";
 import type { Job, OperatorPermission, User, UserRole } from "../app/core/ports";
+import { formatNzd } from "../app/i18n/money";
 
-import { marketplace, pool, repo, resetE2eDb } from "./support/db";
+import {
+  advanceRefunds,
+  marketplace,
+  moveJobStartToPast,
+  pool,
+  repo,
+  resetE2eDb,
+} from "./support/db";
 import {
   abandon,
   acceptAssignment,
@@ -84,7 +111,7 @@ import {
   submitEvidence,
   submitMoneyVerdict,
 } from "./support/flow";
-import { pngSize } from "./support/job-map";
+import { pngSize, takeShot } from "./support/job-map";
 import { switchLang } from "./support/lang";
 import { loginSoon } from "./support/login";
 
@@ -2035,12 +2062,51 @@ const ORG_ACTOR_EVENT_LABELS = {
   "zh-CN": ["打回", "验收"],
 } as const;
 
+/** #3733 验收标准 3 点名的截图视口（#3798）。 */
+const WIDE: Viewport = { width: 1440, height: 900 };
+
+/** 事件记录区块：区块标题圈定卡片。调用方负责断言它唯一。 */
+function eventsSection(page: Page, lang: Lang): Locator {
+  return page
+    .getByRole("heading", { level: 2, name: HEADING[lang], exact: true })
+    .locator("..");
+}
+
+/** 区块里事件列文案等于 event 的行（桌面视口只显示表格；写法同
+ *  main-flow 的 #3927 用例）。调用方负责断言行存在且唯一。 */
+function eventRows(page: Page, lang: Lang, event: string): Locator {
+  return eventsSection(page, lang)
+    .locator("tbody tr")
+    .filter({
+      has: page.getByRole("cell", { name: event, exact: true }),
+    });
+}
+
+/** 企业单两行的相关人格（第 3 列）：先钉住每行存在且唯一再取格。 */
+async function expectOrgActorPersons(
+  page: Page,
+  lang: Lang,
+  persons: { rework: string; accepted: string },
+): Promise<void> {
+  await expect(eventsSection(page, lang)).toHaveCount(1);
+  const [reworkEvent, acceptedEvent] = ORG_ACTOR_EVENT_LABELS[lang];
+  const reworkPerson = eventRows(page, lang, reworkEvent).locator(
+    "td:nth-child(3)",
+  );
+  const acceptedPerson = eventRows(page, lang, acceptedEvent).locator(
+    "td:nth-child(3)",
+  );
+  await expect(reworkPerson).toHaveCount(1);
+  await expect(acceptedPerson).toHaveCount(1);
+  await expect(reworkPerson).toHaveText(persons.rework);
+  await expect(acceptedPerson).toHaveText(persons.accepted);
+}
+
 test.describe.serial("运营 Job 详情页事件记录：企业单成员 A 打回、成员 B 验收（#3928，ACC-021）", () => {
   let operatorState3928: StorageState;
   let orgAcceptanceJob: Job | undefined;
-  let organizationName = "";
-  let memberAName = "";
-  let memberBName = "";
+  /** 两行相关人的期望文案：「成员显示名 · 企业名」。 */
+  let orgPersons = { rework: "", accepted: "" };
 
   test.beforeAll(async ({ browser }) => {
     test.setTimeout(180_000);
@@ -2067,11 +2133,11 @@ test.describe.serial("运营 Job 详情页事件记录：企业单成员 A 打�
       role: "operator",
       operatorPermission: "general",
     });
-    memberAName = memberA.displayName!;
-    memberBName = memberB.displayName!;
-
     const organization = await seedE2eOrganization(ORG_ACCEPTANCE_NAME);
-    organizationName = organization.name;
+    orgPersons = {
+      rework: `${memberA.displayName!} · ${organization.name}`,
+      accepted: `${memberB.displayName!} · ${organization.name}`,
+    };
     await repo.addOrganizationMember({
       orgId: organization.id,
       userId: memberA.id,
@@ -2127,38 +2193,240 @@ test.describe.serial("运营 Job 详情页事件记录：企业单成员 A 打�
       { viewport: DESKTOP, storageState: operatorState3928 },
       async (page) => {
         const jobPath = `/operator/jobs/${orgAcceptanceJob!.id}`;
-        // 桌面视口只显示表格：按事件列的单元格找行（写法同 main-flow 的
-        // #3927 用例），相关人是第 3 列。
-        const eventPerson = async (
-          lang: (typeof LANGS)[number],
-          event: string,
-        ) => {
-          const section = page
-            .getByRole("heading", { level: 2, name: HEADING[lang], exact: true })
-            .locator("..");
-          await expect(section).toHaveCount(1);
-          const row = section
-            .locator("tbody tr")
-            .filter({
-              has: page.getByRole("cell", { name: event, exact: true }),
-            });
-          await expect(row).toHaveCount(1);
-          return row.locator("td:nth-child(3)");
-        };
         for (const lang of LANGS) {
           await page.goto(jobPath);
           await switchLang(page, lang, jobPath);
-          const [reworkEvent, acceptedEvent] = ORG_ACTOR_EVENT_LABELS[lang];
-          const reworkPerson = await eventPerson(lang, reworkEvent);
-          const acceptedPerson = await eventPerson(lang, acceptedEvent);
-          await expect(reworkPerson).toHaveText(
-            `${memberAName} · ${organizationName}`,
-          );
-          await expect(acceptedPerson).toHaveText(
-            `${memberBName} · ${organizationName}`,
-          );
+          await expectOrgActorPersons(page, lang, orgPersons);
         }
       },
     );
+  });
+
+  // #3733 验收标准 3 的企业单那两张（#3798）：1440×900 中英各一张事件记录
+  // 区块的视口图。截之前把两行的相关人再断言一遍，图里就是断言过的内容。
+  test("1440×900 中英文截图：企业单打回 / 验收相关人（#3798）", async (
+    { browser },
+    testInfo,
+  ) => {
+    test.setTimeout(300_000);
+    for (const lang of LANGS) {
+      await withContext(
+        browser,
+        { viewport: WIDE, storageState: operatorState3928 },
+        async (page) => {
+          const jobPath = `/operator/jobs/${orgAcceptanceJob!.id}`;
+          await page.goto(jobPath);
+          await switchLang(page, lang, jobPath);
+          await expectOrgActorPersons(page, lang, orgPersons);
+          const [reworkEvent, acceptedEvent] = ORG_ACTOR_EVENT_LABELS[lang];
+          await takeShot(
+            testInfo,
+            `3798-org-actors-1440-${lang}-operator-job.png`,
+            page,
+            eventsSection(page, lang),
+            [
+              eventRows(page, lang, reworkEvent),
+              eventRows(page, lang, acceptedEvent),
+            ],
+            { viewport: WIDE },
+          );
+        },
+      );
+    }
+  });
+});
+
+// ---------------------------------------------------------------------------
+// #3733 拆 4（#3798，CAN-025 / CAN-042）：无人抢单、到点过期的单。
+//
+// 「已过期」与过期退款两行（#3795）在 main-flow 的 #3795 用例里是直接打开
+// 详情页断言的；这里照 #3733 的 Scenario 走入口：general Operator 从运营
+// 工单列表点标题进详情，中英各走一遍，再给这张单截 1440×900 中英各一张。
+//
+// 造数：发布一张没人抢的单 → moveJobStartToPast 把 Time Window 挪到过去
+// → advanceRefunds()（一次推进里先跑过期规则、再派发退款）。不用
+// seed-demo 的 expired 单：那是开工后放弃（ADR 0004），不显示这两行。
+//
+// 账号用新号段 + ensureUser 查重复用；标题带 RUN_KEY：worker 重启会让
+// beforeAll 在同一个共享库上重跑，这时再发一张新单，列表按标题找行不会
+// 命中多行。本组必须是文件的最后一组（见文件头注释）。
+// ---------------------------------------------------------------------------
+/** #3798 固定账号：发布人不被扣分，Operator 是 general 档，跨轮复用。 */
+const REQUESTER_3798_ID = "requester-3798";
+const REQUESTER_3798_PHONE = "+642100379800";
+const OPERATOR_3798_ID = "operator-3798";
+const OPERATOR_3798_PHONE = "+642100379801";
+const EXPIRED_JOB_TITLE_3798 = `E2E operator job expired 3798 ${RUN_KEY}`;
+/** 过期整单退款的三条分录：Job 价格、Service Fee（ADR 0022）、支付手续
+ *  费（ADR 0033），与详情页 expiredRefundAmounts 的取数同一口径。 */
+const EXPIRED_REFUND_MEMOS_3798 = [
+  "Refund Secured Amount",
+  "Refund Service Fee",
+  "Refund Payment Fee",
+] as const;
+/** 过期两行的文案：没有 Grab 过，表里只有这两行，相关人都是系统。 */
+const EXPIRED_EVENTS_3798 = {
+  labels: { en: ["Expired", "Expired refund"], "zh-CN": ["已过期", "过期退款"] },
+  system: { en: "System", "zh-CN": "系统" },
+} as const;
+/** 工单列表上这张单的 Status 徽章（common.status.expired）。 */
+const EXPIRED_STATUS_3798 = { en: "Expired", "zh-CN": "已过期" } as const;
+
+/**
+ * 过期两行的逐格断言（#3733 的可见结果 ①）：整表恰好两行、顺序是已过期
+ * → 过期退款；两行相关人都是系统、时间非空；「已过期」行没有详情（占位
+ *「—」），过期退款行的金额等于这张单三条全额退款分录的合计。退款行的状态
+ * 文案随 Stripe 桩而定（全额退款 / 处理中），这里只断言金额。
+ * 调用方保证已登录 Operator、停在这张单的详情页、界面语言是 lang。
+ */
+async function expectExpiredEventRows(
+  page: Page,
+  lang: Lang,
+  refundTotal: number,
+): Promise<void> {
+  const section = eventsSection(page, lang);
+  await expect(section).toHaveCount(1);
+  const [expiredEvent, expiredRefundEvent] = EXPIRED_EVENTS_3798.labels[lang];
+  const expiredRow = eventRows(page, lang, expiredEvent);
+  const expiredRefundRow = eventRows(page, lang, expiredRefundEvent);
+  // 先钉住两行各存在且唯一，下面按行取格才有对象。
+  await expect(expiredRow).toHaveCount(1);
+  await expect(expiredRefundRow).toHaveCount(1);
+  const rows = section.locator("tbody tr");
+  await expect(rows).toHaveCount(2);
+  await expect(rows.locator("td:nth-child(1)")).toHaveText([
+    expiredEvent,
+    expiredRefundEvent,
+  ]);
+  for (const row of [expiredRow, expiredRefundRow]) {
+    await expect(row.locator("td:nth-child(2)")).not.toBeEmpty();
+    await expect(row.locator("td:nth-child(3)")).toHaveText(
+      EXPIRED_EVENTS_3798.system[lang],
+    );
+  }
+  await expect(expiredRow.locator("td:nth-child(4)")).toHaveText("—");
+  await expect(expiredRefundRow.locator("td:nth-child(4)")).toContainText(
+    formatNzd(refundTotal, lang),
+  );
+}
+
+test.describe.serial("运营 Job 详情页事件记录：无人抢单到点过期的单（#3798，CAN-025 / CAN-042）", () => {
+  let operatorState3798: StorageState;
+  let expiredJob: Job | undefined;
+  /** 三条全额退款分录的合计（分）：页面过期退款行金额的期望。 */
+  let refundTotal3798 = 0;
+
+  test.beforeAll(async ({ browser }) => {
+    test.setTimeout(180_000);
+    const requester = await ensureUser({
+      id: REQUESTER_3798_ID,
+      phone: REQUESTER_3798_PHONE,
+      role: "requester",
+    });
+    await ensureUser({
+      id: OPERATOR_3798_ID,
+      phone: OPERATOR_3798_PHONE,
+      role: "operator",
+      operatorPermission: "general",
+    });
+
+    // 发布后没人 Grab；推进时过期规则判它到期（open、开始时间已过、托管
+    // 净额等于价格），置 expired 并写退款分录（写法同 main-flow 的 #3795
+    // 用例）。
+    expiredJob = await publishE2eJob(requester.id, EXPIRED_JOB_TITLE_3798);
+    await moveJobStartToPast(expiredJob.id);
+    await advanceRefunds();
+    expect((await repo.getJob(expiredJob.id))?.status).toBe("expired");
+
+    // 资金形状先钉住（页面金额断言的依据）：三条退款分录各一条，退的
+    // Job 价格就是整单价格；三条合计 = 页面过期退款行的金额。
+    const refundMemos: readonly string[] = EXPIRED_REFUND_MEMOS_3798;
+    const refunds = (await repo.listLedgerEntriesForJobs([expiredJob.id])).filter(
+      (entry) => refundMemos.includes(entry.memo),
+    );
+    expect(refunds.map((entry) => entry.memo).sort()).toEqual(
+      [...EXPIRED_REFUND_MEMOS_3798].sort(),
+    );
+    const secured = refunds.find(
+      (entry) => entry.memo === EXPIRED_REFUND_MEMOS_3798[0],
+    );
+    expect(secured?.amount).toBe(expiredJob.price);
+    refundTotal3798 = assertCents(
+      refunds.reduce((sum, entry) => sum + entry.amount, 0),
+    );
+
+    operatorState3798 = await loginAndSaveState(
+      browser,
+      OPERATOR_3798_PHONE,
+      "/operator/jobs",
+    );
+  });
+
+  test("general Operator：从工单列表点进过期单，「已过期」行相关人是系统，过期退款行金额等于三条退款分录合计（中英）", async ({
+    browser,
+  }) => {
+    await withContext(
+      browser,
+      { viewport: DESKTOP, storageState: operatorState3798 },
+      async (page) => {
+        const jobPath = `/operator/jobs/${expiredJob!.id}`;
+        for (const lang of LANGS) {
+          // 入口：运营工单列表，标题链到详情页（#706）。中英各从列表走
+          // 一遍，照 #3733 的 Scenario 从入口走到结果。
+          await page.goto("/operator/jobs");
+          await switchLang(page, lang, "/operator/jobs");
+          // 桌面视口（≥ xl）列表是表格：先钉住这张单的行存在且唯一，
+          // 行上的 Status 徽章是「已过期」。
+          const row = page
+            .getByRole("table")
+            .getByRole("row")
+            .filter({ hasText: EXPIRED_JOB_TITLE_3798 });
+          await expect(row).toHaveCount(1);
+          await expect(
+            row.getByRole("cell", {
+              name: EXPIRED_STATUS_3798[lang],
+              exact: true,
+            }),
+          ).toHaveCount(1);
+          await row
+            .getByRole("link", { name: EXPIRED_JOB_TITLE_3798, exact: true })
+            .click();
+          await expect(page).toHaveURL(jobPath);
+          await expectExpiredEventRows(page, lang, refundTotal3798);
+        }
+      },
+    );
+  });
+
+  // #3733 验收标准 3 的过期单那两张（#3798）：截之前把两行再断言一遍。
+  test("1440×900 中英文截图：过期单「已过期」与过期退款两行（#3798）", async ({
+    browser,
+  }, testInfo) => {
+    test.setTimeout(300_000);
+    for (const lang of LANGS) {
+      await withContext(
+        browser,
+        { viewport: WIDE, storageState: operatorState3798 },
+        async (page) => {
+          const jobPath = `/operator/jobs/${expiredJob!.id}`;
+          await page.goto(jobPath);
+          await switchLang(page, lang, jobPath);
+          await expectExpiredEventRows(page, lang, refundTotal3798);
+          const [expiredEvent, expiredRefundEvent] =
+            EXPIRED_EVENTS_3798.labels[lang];
+          await takeShot(
+            testInfo,
+            `3798-expired-1440-${lang}-operator-job.png`,
+            page,
+            eventsSection(page, lang),
+            [
+              eventRows(page, lang, expiredEvent),
+              eventRows(page, lang, expiredRefundEvent),
+            ],
+            { viewport: WIDE },
+          );
+        },
+      );
+    }
   });
 });
