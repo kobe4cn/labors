@@ -13168,6 +13168,8 @@ describePg("退款 webhook 把退满的补付标 refunded（PG，#3782）", () =
     amount: number;
     status?: GatewayRefundStatus;
     ledgerEntryId?: string;
+    /** 不给就是 EVENT_AT。 */
+    at?: Date;
   }) =>
     recordGatewayRefundEvent(
       { repo, topUps: repo },
@@ -13255,16 +13257,86 @@ describePg("退款 webhook 把退满的补付标 refunded（PG，#3782）", () =
     expect(await topUpRow(seeded.topUpId)).toEqual(refundedRow);
     expect(error).not.toHaveBeenCalled();
   });
+
+  it("退款先 succeeded、补付被标成 refunded，之后这笔退款转成 failed：补付撤回 applied——退款凭据清空、applied_at 不变、账本分录不增；同一事件重投不再动（PG，#3952）", async () => {
+    const seeded = await seedPaidVariationTopUp(new FakePaymentGateway());
+    const error = vi.spyOn(console, "error").mockImplementation(() => {});
+    const event = {
+      refundId: "re_turned_failed_3952",
+      paymentIntentId: seeded.topUpIntentId,
+      amount: TOP_UP_TOTAL,
+    };
+    const appliedTopUp = await repo.getTopUp(seeded.topUpId);
+    assert(appliedTopUp !== undefined);
+    const ledgerCount = async () =>
+      (
+        await pool.query<{ n: number }>(
+          "select count(*)::int as n from ledger_entries",
+        )
+      ).rows[0]?.n;
+    const entriesBefore = await ledgerCount();
+
+    await webhookRefund(event);
+    expect(await topUpRow(seeded.topUpId)).toEqual({
+      status: "refunded",
+      refund_reference: "re_turned_failed_3952",
+      applied_at: TOP_UP_APPLIED_AT,
+    });
+
+    const failed = {
+      ...event,
+      status: "failed" as const,
+      at: new Date("2026-01-05T09:50:00.000Z"),
+    };
+    await webhookRefund(failed);
+    // Stripe 对 failed 事件的重投
+    await webhookRefund(failed);
+
+    // 整行回到标记之前，只有 updated_at 是撤回的时间；退款凭据的键已消失
+    expect(await repo.getTopUp(seeded.topUpId)).toEqual({
+      ...appliedTopUp,
+      updatedAt: expect.any(Date),
+    });
+    expect(await ledgerCount()).toBe(entriesBefore);
+    // 只有首次转失败的告警（重投不再告警），撤回自己不打日志
+    expect(error.mock.calls.map((args) => String(args[0]))).toEqual([
+      `[ops-alert] refund-failed refundId=re_turned_failed_3952 paymentIntentId=${seeded.topUpIntentId} origin=external`,
+    ]);
+  });
 });
 
 // runbook「补付已退满但仍是 applied」（#3782）的预检 / 修复 / 回滚 SQL：
-// 从 docs/runbook.md 原样读出来，在同一个连接上按顺序执行（修复用的临时表
-// 只存在于当前会话）。存量按 #3782 之前的路径造：事件只落库、不标。
-describePg("runbook「补付已退满但仍是 applied」的预检 / 修复 / 回滚 SQL（#3782）", () => {
+// 从 docs/runbook.md 原样读出来执行（#3952 加固：普通备份表、UPDATE …
+// RETURNING 记下实际改到的行、口径同 settledTopUpRefund）。存量按 #3782
+// 之前的路径造：事件只落库、不标。
+describePg("runbook「补付已退满但仍是 applied」的预检 / 修复 / 回滚 SQL（#3782、#3952）", () => {
   let pool: Pool;
   let repo: PostgresRepository;
   const { seedPaidVariationTopUp, topUpRow, appliedRow } =
     topUpRefundFixtures(() => ({ pool, repo }));
+  // 备份表是普通表：不随会话消失，每条用例前后都清掉，不留到别的用例
+  const FIX_TABLE = "top_ups_refunded_fix_3782";
+  const at = (minute: number) => new Date(Date.UTC(2026, 0, 5, 9, minute));
+  /** 一条退款事件的业务字段。 */
+  type RefundEvent = {
+    refundId: string;
+    paymentIntentId: string;
+    amount: number;
+    status: GatewayRefundStatus;
+    /** 带了记为 platform（派发发出、metadata 带分录 id 的退款）。 */
+    ledgerEntryId?: string;
+  };
+  /** 预检结果（也是修复名单）的一行。 */
+  type ListRow = {
+    id: string;
+    job_id: string;
+    payment_intent_id: string;
+    charged: number;
+    refunded: number;
+    no_event_refunded: number;
+    refund_reference: string | null;
+    updated_at: Date;
+  };
 
   beforeAll(async () => {
     pool = new Pool({ connectionString: pgTestUrl() });
@@ -13274,6 +13346,7 @@ describePg("runbook「补付已退满但仍是 applied」的预检 / 修复 / �
 
   beforeEach(async () => {
     await truncateAll(pool);
+    await dropFixTable(pool);
   });
 
   afterEach(() => {
@@ -13284,8 +13357,13 @@ describePg("runbook「补付已退满但仍是 applied」的预检 / 修复 / �
     await pool.end();
   });
 
-  /** 小节里的三个 ```sql 代码块：预检、修复、回滚。 */
-  function runbookSql(): string[] {
+  /** 小节里的四个 ```sql 代码块：预检、修复、回滚、删备份表。 */
+  function runbookSql(): {
+    precheckSql: string;
+    fixSql: string;
+    rollbackSql: string;
+    dropSql: string;
+  } {
     const runbook = readFileSync(
       new URL("../../docs/runbook.md", import.meta.url),
       "utf8",
@@ -13300,8 +13378,17 @@ describePg("runbook「补付已退满但仍是 applied」的预检 / 修复 / �
     const blocks = [...section.matchAll(/```sql\n([\s\S]*?)```/g)].map(
       (match) => match[1],
     );
-    expect(blocks).toHaveLength(3);
-    return blocks;
+    expect(blocks).toHaveLength(4);
+    // 语句之间不留多余的空语句（#3952：原来是 ORDER BY t.id;;）
+    for (const sql of blocks) {
+      expect(sql).not.toContain(";;");
+    }
+    return {
+      precheckSql: blocks[0] ?? "",
+      fixSql: blocks[1] ?? "",
+      rollbackSql: blocks[2] ?? "",
+      dropSql: blocks[3] ?? "",
+    };
   }
 
   /** top_ups 这一行的状态、退款凭据、生效时间、更新时间。 */
@@ -13320,22 +13407,43 @@ describePg("runbook「补付已退满但仍是 applied」的预检 / 修复 / �
   }
 
   /** #3782 之前的 webhook 路径：事件只落库，不标补付。 */
-  const recordOnly = (
-    at: Date,
-    event: {
-      refundId: string;
-      paymentIntentId: string;
-      amount: number;
-      status: GatewayRefundStatus;
-      /** 带了记为 platform（派发发出、metadata 带分录 id 的退款）。 */
-      ledgerEntryId?: string;
-    },
-  ) => recordGatewayRefundEvent({ repo }, { ...event, at });
+  const recordOnly = (at: Date, event: RefundEvent) =>
+    recordGatewayRefundEvent({ repo }, { ...event, at });
+  /** 现在的 webhook 路径：落库之外，退满的标 refunded、不再退满的撤回。 */
+  const webhook = (at: Date, event: RefundEvent) =>
+    recordGatewayRefundEvent({ repo, topUps: repo }, { ...event, at });
 
-  it("预检只列出「退满但仍是 applied」的补付（只退一部分、落库后失败的、没生效的都不列）；修复按名单标成 refunded、refund_reference 是最新一条 succeeded 的退款号，预检后被代码标掉的不动；回滚只改回修复动过的行，含原 updated_at（#3782 验收标准 2）", async () => {
+  async function dropFixTable(db: Pick<Pool, "query">): Promise<void> {
+    await db.query(`DROP TABLE IF EXISTS ${FIX_TABLE}`);
+  }
+
+  async function fixTableExists(db: Pick<Pool, "query">): Promise<boolean> {
+    const result = await db.query<{ present: boolean }>(
+      "select to_regclass($1) is not null as present",
+      [FIX_TABLE],
+    );
+    return result.rows[0]?.present === true;
+  }
+
+  /** 备份表里的名单（含 fixed 标记），按 id 排序。 */
+  async function fixTableRows(db: Pick<Pool, "query">) {
+    const result = await db.query<ListRow & { fixed: boolean }>(
+      `select id, job_id, payment_intent_id, charged, refunded, no_event_refunded, refund_reference, updated_at, fixed from ${FIX_TABLE} order by id`,
+    );
+    return result.rows;
+  }
+
+  /** 备份表里修复实际改到的行（回滚只还原这些）。 */
+  async function fixedIds(db: Pick<Pool, "query">): Promise<string[]> {
+    const result = await db.query<{ id: string }>(
+      `select id from ${FIX_TABLE} where fixed order by id`,
+    );
+    return result.rows.map((row) => row.id);
+  }
+
+  it("备份表是普通表（换个连接也看得到，已存在时重跑修复整个事务回滚）；修复只改名单里仍是 applied 的行、实际改到的记成 fixed；回滚只还原 fixed 的行（含原 updated_at），不动被代码标掉的、也不动修复之后又被代码改过退款凭据的；最后 DROP 备份表（#3782 验收标准 2、#3952 验收标准 3）", async () => {
     vi.spyOn(console, "error").mockImplementation(() => {});
-    const at = (minute: number) => new Date(Date.UTC(2026, 0, 5, 9, minute));
-    // 退满但没标的存量：两笔网关外退款 610 + 1_000 = 1_610
+    // 第一张存量：退满但没标，两笔网关外退款 610 + 1_000 = 1_610
     const backlog = await seedPaidVariationTopUp(
       new FakePaymentGateway(),
       "worker-1",
@@ -13352,14 +13460,153 @@ describePg("runbook「补付已退满但仍是 applied」的预检 / 修复 / �
       amount: 1_000,
       status: "succeeded",
     });
-    // 第二张存量：预检之后、修复之前被代码标掉了，修复和回滚都不该碰它
+    // 第二张存量：名单存进备份表之后、改之前，Stripe 重投了那条 succeeded
+    // 事件、被 webhook 标掉了。退款凭据和名单里算出来的是同一个退款号
     const markedByCode = await seedPaidVariationTopUp(
       new FakePaymentGateway(),
       "worker-4",
     );
-    await recordOnly(at(0), {
+    const single = {
       refundId: "re_manual_single_3782",
       paymentIntentId: markedByCode.topUpIntentId,
+      amount: TOP_UP_TOTAL,
+    };
+    await recordOnly(at(0), { ...single, status: "succeeded" });
+    // 第三张存量：修复改到之后，那笔退款才在网关失败
+    const reDispatched = await seedPaidVariationTopUp(
+      new FakePaymentGateway(),
+      "worker-5",
+    );
+    const first = {
+      refundId: "re_manual_first_3782",
+      paymentIntentId: reDispatched.topUpIntentId,
+      amount: TOP_UP_TOTAL,
+    };
+    await recordOnly(at(0), { ...first, status: "succeeded" });
+
+    const { precheckSql, fixSql, rollbackSql, dropSql } = runbookSql();
+    const client = await pool.connect();
+    try {
+      const precheck = (await client.query<ListRow>(precheckSql)).rows;
+      // 名单正好是三张存量单
+      expect(precheck.map((row) => row.id).sort()).toEqual(
+        [backlog.topUpId, markedByCode.topUpId, reDispatched.topUpId].sort(),
+      );
+      expect(precheck.find((row) => row.id === backlog.topUpId)).toEqual({
+        id: backlog.topUpId,
+        job_id: backlog.job.id,
+        payment_intent_id: backlog.topUpIntentId,
+        charged: TOP_UP_TOTAL,
+        refunded: TOP_UP_TOTAL,
+        no_event_refunded: 0,
+        // 两笔里最新一条 succeeded 的
+        refund_reference: "re_manual_new_3782",
+        updated_at: expect.any(Date),
+      });
+      expect(
+        precheck.find((row) => row.id === reDispatched.topUpId),
+      ).toMatchObject({
+        charged: TOP_UP_TOTAL,
+        refunded: TOP_UP_TOTAL,
+        no_event_refunded: 0,
+        refund_reference: "re_manual_first_3782",
+      });
+      const rowBefore = await rowWithUpdatedAt(backlog.topUpId);
+      // 修复 SQL 在「名单已存进备份表、还没改」处切开
+      const splitAt = fixSql.indexOf("WITH changed AS (");
+      expect(splitAt).toBeGreaterThan(0);
+      await client.query(fixSql.slice(0, splitAt));
+      // 名单和预检是同一条查询：备份表里的行就是预检结果，外加 fixed 标记
+      expect(await fixTableRows(client)).toEqual(
+        precheck.map((row) => ({ ...row, fixed: false })),
+      );
+      // 改之前第二张单被代码标掉了（Stripe 重投 succeeded 事件）
+      await webhook(at(40), { ...single, status: "succeeded" });
+      const codeMarkedRow = {
+        status: "refunded",
+        refund_reference: "re_manual_single_3782",
+        applied_at: TOP_UP_APPLIED_AT,
+      };
+
+      await client.query(fixSql.slice(splitAt));
+
+      // 备份表是普通表：提交之后换个连接（断线重连之后）也看得到，
+      // 回滚不依赖原来那个会话
+      expect(await fixTableExists(pool)).toBe(true);
+
+      expect(await topUpRow(backlog.topUpId)).toEqual({
+        status: "refunded",
+        refund_reference: "re_manual_new_3782",
+        applied_at: TOP_UP_APPLIED_AT,
+      });
+      // 修复确实动了 updated_at，回滚恢复它才有意义
+      expect(
+        (await rowWithUpdatedAt(backlog.topUpId)).updated_at.getTime(),
+      ).toBeGreaterThan(
+        rowBefore.updated_at.getTime(),
+      );
+      expect(await topUpRow(markedByCode.topUpId)).toEqual(codeMarkedRow);
+      // 实际改到的只有另外两张：被代码标掉的那张不在其中
+      expect((await fixedIds(client)).sort()).toEqual(
+        [backlog.topUpId, reDispatched.topUpId].sort(),
+      );
+
+      // 修复之后第三张单又被代码动了：那笔退款在网关失败，webhook 撤回
+      await webhook(at(45), { ...first, status: "failed" });
+      expect(await topUpRow(reDispatched.topUpId)).toEqual(appliedRow);
+      // 重新派发成功：代码重新标上，退款凭据是新那笔的
+      expect(
+        await repo.markTopUpRefunded(
+          reDispatched.topUpId,
+          "re_manual_newer_3782",
+        ),
+      ).toBe(true);
+      const reMarkedRow = {
+        status: "refunded",
+        refund_reference: "re_manual_newer_3782",
+        applied_at: TOP_UP_APPLIED_AT,
+      };
+
+      await client.query(rollbackSql);
+
+      expect(await rowWithUpdatedAt(backlog.topUpId)).toEqual(rowBefore);
+      // 被代码标掉的、修复之后又被代码改过的都不碰
+      expect(await topUpRow(markedByCode.topUpId)).toEqual(codeMarkedRow);
+      expect(await topUpRow(reDispatched.topUpId)).toEqual(reMarkedRow);
+      // 回滚之后第一张单回到了待修名单；另两张已被代码标掉，不再列
+      expect(
+        (await client.query<ListRow>(precheckSql)).rows.map((row) => row.id),
+      ).toEqual([backlog.topUpId]);
+      // 回滚之后备份表还在：回滚之后才轮到删它。还没删时重跑修复，
+      // CREATE TABLE 报错、整个事务回滚，什么都不改
+      expect(await fixTableExists(client)).toBe(true);
+      await expect(client.query(fixSql)).rejects.toThrow(/already exists/);
+      await client.query("ROLLBACK");
+      expect(await rowWithUpdatedAt(backlog.topUpId)).toEqual(rowBefore);
+      expect(await topUpRow(markedByCode.topUpId)).toEqual(codeMarkedRow);
+      expect(await topUpRow(reDispatched.topUpId)).toEqual(reMarkedRow);
+
+      await client.query(dropSql);
+
+      expect(await fixTableExists(client)).toBe(false);
+    } finally {
+      // 断言失败时事务可能还开着：先回滚再清表
+      await client.query("ROLLBACK");
+      await dropFixTable(client);
+      client.release();
+    }
+  });
+
+  it("预检口径同 settledTopUpRefund：只退一部分的、靠没登记的平台退款事件凑数的、登记过的网关外退款（落库记录和事件是同一笔，只算一次）、failed / canceled 的退款、没生效的补付都不列；修复也不动这些行（#3782 验收标准 2、#3952）", async () => {
+    vi.spyOn(console, "error").mockImplementation(() => {});
+    // 对照组：退满但没标的存量，预检修的就是这种
+    const backlog = await seedPaidVariationTopUp(
+      new FakePaymentGateway(),
+      "worker-1",
+    );
+    await recordOnly(at(0), {
+      refundId: "re_manual_single_3782",
+      paymentIntentId: backlog.topUpIntentId,
       amount: TOP_UP_TOTAL,
       status: "succeeded",
     });
@@ -13383,6 +13630,37 @@ describePg("runbook「补付已退满但仍是 applied」的预检 / 修复 / �
       status: "succeeded",
       ledgerEntryId: "le_unrecorded_3782",
     });
+    // 登记过的网关外退款（1_000）：落库记录和它的 succeeded 事件是同一
+    // 笔退款，只算一次；算两次就是 2_000，会被错列
+    const registered = await seedPaidVariationTopUp(
+      new FakePaymentGateway(),
+      "worker-6",
+    );
+    const [registeredEntry] = registered.refundEntries;
+    assert(registeredEntry !== undefined);
+    await repo.recordGatewayRefund({
+      ledgerEntryId: (await repo.appendLedgerEntry(registeredEntry)).id,
+      jobId: registered.job.id,
+      paymentIntentId: registered.topUpIntentId,
+      amount: 1_000,
+      reference: "re_registered_3782",
+      createdAt: at(1),
+    });
+    await recordOnly(at(2), {
+      refundId: "re_registered_3782",
+      paymentIntentId: registered.topUpIntentId,
+      amount: 1_000,
+      status: "succeeded",
+    });
+    expect(
+      (await repo.listGatewayRefundOutcomes([registered.job.id])).refunds,
+    ).toMatchObject([
+      {
+        reference: "re_registered_3782",
+        amount: 1_000,
+        gatewayStatus: "succeeded",
+      },
+    ]);
     // 没生效的补付（pending）上退满了：由发起方处理，不在这里修
     const pendingTopUp = await repo.savePendingTopUp({
       jobId: partial.job.id,
@@ -13399,13 +13677,14 @@ describePg("runbook「补付已退满但仍是 applied」的预检 / 修复 / �
       amount: TOP_UP_TOTAL,
       status: "succeeded",
     });
-    // 派发时落了 part、之后这三笔退款都失败的存量：按 #3781 之前的行为
-    // 造——派发不标（把标记挡掉）。三笔 part 合计 1_610 都要加回
+    // 派发时落了 part、之后三笔退款两笔 failed、一笔 canceled 的存量：
+    // 合起来虽是 1_610，一分都不计入已退
     const failedGateway = new FakePaymentGateway();
     const failedRefund = await seedPaidVariationTopUp(
       failedGateway,
       "worker-3",
     );
+    // 按 #3781 之前的行为造——派发不标（把标记挡掉）
     for (const entry of failedRefund.refundEntries) {
       await repo.appendLedgerEntry(entry);
     }
@@ -13420,83 +13699,315 @@ describePg("runbook「补付已退满但仍是 applied」的预检 / 修复 / �
     mark.mockRestore();
     expect(await topUpRow(failedRefund.topUpId)).toEqual(appliedRow);
     expect(failedGateway.refunds).toHaveLength(3);
-    for (const refund of failedGateway.refunds) {
+    for (const [index, refund] of failedGateway.refunds.entries()) {
       await recordOnly(at(35), {
         refundId: refund.reference,
         paymentIntentId: failedRefund.topUpIntentId,
         amount: refund.amount,
-        status: "failed",
+        status: index === 2 ? "canceled" : "failed",
       });
     }
 
-    const [precheckSql, fixSql, rollbackSql] = runbookSql();
-    // 临时表只存在于这个连接：三段 SQL 在同一个连接上跑
+    const { precheckSql, fixSql } = runbookSql();
     const client = await pool.connect();
     try {
-      const precheck = (await client.query(precheckSql)).rows;
-      // 按 id 排序（uuid），顺序不作断言
-      expect(precheck).toHaveLength(2);
-      expect(precheck.find((row) => row.id === backlog.topUpId)).toEqual({
-        id: backlog.topUpId,
-        job_id: backlog.job.id,
-        payment_intent_id: backlog.topUpIntentId,
-        charged: TOP_UP_TOTAL,
-        refunded: TOP_UP_TOTAL,
-        // 两笔里最新一条 succeeded 的
-        refund_reference: "re_manual_new_3782",
-        updated_at: expect.any(Date),
-      });
-      expect(
-        precheck.find((row) => row.id === markedByCode.topUpId),
-      ).toMatchObject({
-        refund_reference: "re_manual_single_3782",
-        charged: TOP_UP_TOTAL,
-        refunded: TOP_UP_TOTAL,
-      });
-      const rowBefore = await rowWithUpdatedAt(backlog.topUpId);
-      // 修复 SQL 在「名单已存进临时表、还没改」处切开：名单里有两张单，
-      // 改之前第二张单被代码标掉了
-      const splitAt = fixSql.indexOf("UPDATE top_ups t");
-      expect(splitAt).toBeGreaterThan(0);
-      await client.query(fixSql.slice(0, splitAt));
-      expect(
-        await repo.markTopUpRefunded(markedByCode.topUpId, "re_code_3782"),
-      ).toBe(true);
-      const codeMarkedRow = {
-        status: "refunded",
-        refund_reference: "re_code_3782",
-        applied_at: TOP_UP_APPLIED_AT,
-      };
+      const precheck = (await client.query<ListRow>(precheckSql)).rows;
+      // 只列对照组那一行
+      expect(precheck.map((row) => row.id)).toEqual([backlog.topUpId]);
 
-      await client.query(fixSql.slice(splitAt));
+      await client.query(fixSql);
 
       expect(await topUpRow(backlog.topUpId)).toEqual({
         status: "refunded",
-        refund_reference: "re_manual_new_3782",
+        refund_reference: "re_manual_single_3782",
         applied_at: TOP_UP_APPLIED_AT,
       });
-      // 修复确实动了 updated_at，回滚恢复它才有意义
-      expect(
-        (await rowWithUpdatedAt(backlog.topUpId)).updated_at.getTime(),
-      ).toBeGreaterThan(
-        rowBefore.updated_at.getTime(),
-      );
-      expect(await topUpRow(markedByCode.topUpId)).toEqual(codeMarkedRow);
-      expect(await topUpRow(partial.topUpId)).toEqual(appliedRow);
-      expect(await topUpRow(failedRefund.topUpId)).toEqual(appliedRow);
-      expect(await topUpRow(pendingTopUp.id)).toMatchObject({ status: "pending" });
-
-      await client.query(rollbackSql);
-
-      expect(await rowWithUpdatedAt(backlog.topUpId)).toEqual(rowBefore);
-      expect(await topUpRow(markedByCode.topUpId)).toEqual(codeMarkedRow);
+      for (const untouched of [partial, registered, failedRefund]) {
+        expect(await topUpRow(untouched.topUpId)).toEqual(appliedRow);
+      }
+      expect(await topUpRow(pendingTopUp.id)).toMatchObject({
+        status: "pending",
+      });
+      expect(await fixedIds(client)).toEqual([backlog.topUpId]);
     } finally {
-      await client.query("DROP TABLE IF EXISTS top_ups_refunded_fix");
+      await client.query("ROLLBACK");
+      await dropFixTable(client);
+      client.release();
+    }
+  });
+
+  /**
+   * 按「派发落了三条 part（#3781 之前的行为：不标）」造存量，返回每条
+   * part 的退款号、分录 id 和金额。三条里最新的（按 created_at）退款号
+   * 字典序最小：只按退款号排序会取错。
+   */
+  async function seedPartsWithoutEvents(
+    seeded: Awaited<ReturnType<typeof seedPaidVariationTopUp>>,
+  ) {
+    const parts = [
+      { reference: "re_noevent_c_3952", createdAt: at(0) },
+      { reference: "re_noevent_b_3952", createdAt: at(5) },
+      { reference: "re_noevent_a_3952", createdAt: at(10) },
+    ];
+    const stored: {
+      reference: string;
+      ledgerEntryId: string;
+      amount: number;
+    }[] = [];
+    for (const [index, entry] of seeded.refundEntries.entries()) {
+      const part = parts[index];
+      assert(part !== undefined);
+      const record = {
+        reference: part.reference,
+        ledgerEntryId: (await repo.appendLedgerEntry(entry)).id,
+        amount: entry.amount,
+      };
+      stored.push(record);
+      await repo.recordGatewayRefundPart({
+        ledgerEntryId: record.ledgerEntryId,
+        jobId: seeded.job.id,
+        paymentIntentId: seeded.topUpIntentId,
+        amount: record.amount,
+        reference: record.reference,
+        createdAt: part.createdAt,
+      });
+    }
+    return stored;
+  }
+
+  it("没有网关事件的未作废 part 退满时照样列出（兜底 #3981 口径收紧后漏标的存量）：refund_reference 取这些 part 里最新一条的退款号、no_event_refunded 标出要人到 Stripe 核对的金额；修复照名单标、退款凭据是 part 的退款号（#3952）", async () => {
+    vi.spyOn(console, "error").mockImplementation(() => {});
+    const seeded = await seedPaidVariationTopUp(
+      new FakePaymentGateway(),
+      "worker-1",
+    );
+    const parts = await seedPartsWithoutEvents(seeded);
+    // 前提：三条 part 都没作废、都在补付的 PI 上，库里一条退款事件都没有
+    expect(
+      (await repo.listGatewayRefundParts([seeded.job.id])).map((part) => [
+        part.paymentIntentId,
+        part.amount,
+        part.gatewayStatus,
+      ]),
+    ).toEqual(
+      parts.map((part) => [seeded.topUpIntentId, part.amount, undefined]),
+    );
+    expect(
+      (await pool.query("select count(*)::int as n from gateway_refund_events"))
+        .rows[0]?.n,
+    ).toBe(0);
+
+    const { precheckSql, fixSql } = runbookSql();
+    const client = await pool.connect();
+    try {
+      const precheck = (await client.query<ListRow>(precheckSql)).rows;
+      expect(precheck).toEqual([
+        {
+          id: seeded.topUpId,
+          job_id: seeded.job.id,
+          payment_intent_id: seeded.topUpIntentId,
+          charged: TOP_UP_TOTAL,
+          refunded: TOP_UP_TOTAL,
+          // 已退的金额全部没有网关事件佐证：执行前要人到 Stripe 核对
+          no_event_refunded: TOP_UP_TOTAL,
+          refund_reference: "re_noevent_a_3952",
+          updated_at: expect.any(Date),
+        },
+      ]);
+
+      await client.query(fixSql);
+
+      expect(await topUpRow(seeded.topUpId)).toEqual({
+        status: "refunded",
+        refund_reference: "re_noevent_a_3952",
+        applied_at: TOP_UP_APPLIED_AT,
+      });
+      expect(await fixedIds(client)).toEqual([seeded.topUpId]);
+    } finally {
+      await client.query("ROLLBACK");
+      await dropFixTable(client);
+      client.release();
+    }
+  });
+
+  it("没有网关事件的 part 和有事件的 part 混在同一笔 PI 上：合计照样算退满，no_event_refunded 只标出没有事件的那部分，退款号取有事件的那笔（#3952）", async () => {
+    vi.spyOn(console, "error").mockImplementation(() => {});
+    const seeded = await seedPaidVariationTopUp(
+      new FakePaymentGateway(),
+      "worker-1",
+    );
+    const parts = await seedPartsWithoutEvents(seeded);
+    // 最旧的那条 part（追加金额）的 succeeded 事件到了，另外两条还没到
+    const [eventBacked, ...withoutEvent] = parts;
+    assert(eventBacked !== undefined);
+    await recordOnly(at(12), {
+      refundId: eventBacked.reference,
+      paymentIntentId: seeded.topUpIntentId,
+      amount: eventBacked.amount,
+      status: "succeeded",
+      ledgerEntryId: eventBacked.ledgerEntryId,
+    });
+    const withoutEventTotal = withoutEvent.reduce(
+      (sum, part) => sum + part.amount,
+      0,
+    );
+    // 前提：确实是一部分有事件、一部分没有
+    expect(withoutEventTotal).toBeGreaterThan(0);
+    expect(withoutEventTotal).toBeLessThan(TOP_UP_TOTAL);
+
+    const { precheckSql } = runbookSql();
+    const client = await pool.connect();
+    try {
+      expect((await client.query<ListRow>(precheckSql)).rows).toEqual([
+        {
+          id: seeded.topUpId,
+          job_id: seeded.job.id,
+          payment_intent_id: seeded.topUpIntentId,
+          charged: TOP_UP_TOTAL,
+          refunded: TOP_UP_TOTAL,
+          no_event_refunded: withoutEventTotal,
+          refund_reference: eventBacked.reference,
+          updated_at: expect.any(Date),
+        },
+      ]);
+    } finally {
+      client.release();
+    }
+  });
+
+  it.each(["pending", "requires_action"] as const)("这笔 PI 上已确认的已经退满，另有一笔网关外退款还是 %s：不列（同代码口径，有在途的不标）；它确认成功之后再列，退款号是它（#3952）", async (status) => {
+    const seeded = await seedPaidVariationTopUp(
+      new FakePaymentGateway(),
+      "worker-1",
+    );
+    await recordOnly(at(0), {
+      refundId: "re_settled_3952",
+      paymentIntentId: seeded.topUpIntentId,
+      amount: TOP_UP_TOTAL,
+      status: "succeeded",
+    });
+    const inFlight = {
+      refundId: `re_${status}_3952`,
+      paymentIntentId: seeded.topUpIntentId,
+      amount: 100,
+    };
+    await recordOnly(at(5), { ...inFlight, status });
+
+    const { precheckSql, fixSql } = runbookSql();
+    const client = await pool.connect();
+    try {
+      expect((await client.query(precheckSql)).rows).toEqual([]);
+      // 照名单修复：名单是空的，补付不动、备份表里也没有行
+      await client.query(fixSql);
+      expect(await topUpRow(seeded.topUpId)).toEqual(appliedRow);
+      expect(await fixTableRows(client)).toEqual([]);
+
+      // 在途的那笔确认成功（同一个退款号，状态改掉）
+      await recordOnly(at(10), { ...inFlight, status: "succeeded" });
+      expect(
+        (await client.query<ListRow>(precheckSql)).rows,
+      ).toMatchObject([
+        {
+          id: seeded.topUpId,
+          refunded: TOP_UP_TOTAL + 100,
+          no_event_refunded: 0,
+          refund_reference: `re_${status}_3952`,
+        },
+      ]);
+    } finally {
+      await client.query("ROLLBACK");
+      await dropFixTable(client);
+      client.release();
+    }
+  });
+
+  it("落库记录的最新状态还是 pending 的 PI 不列（在途的金额不计，这笔补付也不列）：确认成功之后再列，退款号取最新一条 succeeded 事件的（#3952）", async () => {
+    vi.spyOn(console, "error").mockImplementation(() => {});
+    const seeded = await seedPaidVariationTopUp(
+      new FakePaymentGateway(),
+      "worker-1",
+    );
+    // 网关外已确认的 1_610：不算在途的那些时已经退满
+    await recordOnly(at(0), {
+      refundId: "re_settled_3952",
+      paymentIntentId: seeded.topUpIntentId,
+      amount: TOP_UP_TOTAL,
+      status: "succeeded",
+    });
+    // 派发落了三条 part（#3781 之前的行为：不标），网关对这三笔都回 pending
+    const references = [
+      "re_part_pending_1_3952",
+      "re_part_pending_2_3952",
+      "re_part_pending_3_3952",
+    ];
+    // 三笔派发出的退款：退款号和对应分录的 id
+    const dispatched: {
+      reference: string;
+      ledgerEntryId: string;
+      amount: number;
+    }[] = [];
+    for (const [index, entry] of seeded.refundEntries.entries()) {
+      const stored = await repo.appendLedgerEntry(entry);
+      const reference = references[index];
+      assert(reference !== undefined);
+      await repo.recordGatewayRefundPart({
+        ledgerEntryId: stored.id,
+        jobId: seeded.job.id,
+        paymentIntentId: seeded.topUpIntentId,
+        amount: entry.amount,
+        reference,
+        createdAt: at(2),
+      });
+      await recordOnly(at(3), {
+        refundId: reference,
+        paymentIntentId: seeded.topUpIntentId,
+        amount: entry.amount,
+        status: "pending",
+        ledgerEntryId: stored.id,
+      });
+      dispatched.push({
+        reference,
+        ledgerEntryId: stored.id,
+        amount: entry.amount,
+      });
+    }
+
+    const { precheckSql, fixSql } = runbookSql();
+    const client = await pool.connect();
+    try {
+      expect((await client.query(precheckSql)).rows).toEqual([]);
+      // 照名单修复：名单是空的，补付不动、备份表里也没有行
+      await client.query(fixSql);
+      expect(await topUpRow(seeded.topUpId)).toEqual(appliedRow);
+      expect(await fixTableRows(client)).toEqual([]);
+
+      // 在途的三笔都确认成功
+      for (const [index, refund] of dispatched.entries()) {
+        await recordOnly(at(10 + index), {
+          refundId: refund.reference,
+          paymentIntentId: seeded.topUpIntentId,
+          amount: refund.amount,
+          status: "succeeded",
+          ledgerEntryId: refund.ledgerEntryId,
+        });
+      }
+      expect(
+        (await client.query<ListRow>(precheckSql)).rows,
+      ).toMatchObject([
+        {
+          id: seeded.topUpId,
+          refunded: TOP_UP_TOTAL * 2,
+          no_event_refunded: 0,
+          refund_reference: "re_part_pending_3_3952",
+        },
+      ]);
+    } finally {
+      await client.query("ROLLBACK");
+      await dropFixTable(client);
       client.release();
     }
   });
 });
-
 
 // Job 进入可抢状态（open）时的 NOTIFY（#1107 拆 1/3）：另开一条
 // LISTEN 连接收集 job_opened，断言提交之后才投递、payload 是 jobId。

@@ -2109,34 +2109,52 @@ canceled 的 `refund.updated`），把状态写进 `gateway_refund_events`，已
 **只在 UAT 跑。** 生产还没有首发、没有存量数据，上线时就带着这两条
 自动路径，生产上不需要、也不要执行这一段。
 
-**口径与代码一致**（`app/core/refund-ledger.ts`）：已退 = 没作废的落库
-退款记录（`gateway_refunds`、`gateway_refund_parts`）+ 网关外、已成功、
-没登记的退款事件（`gateway_refund_events`）− 落库之后失败 / 取消的
-退款；按 PaymentIntent 汇总后和补付实收（`amount + fee + payment_fee`）
-比。人工修复比代码保守一点：还在 pending 的退款事件不算，等它
-succeeded 之后 webhook 会自己标，不用管。
+**口径**（和 webhook 标 refunded 前的判定 `settledTopUpRefund` 一致，
+`app/core/refund-ledger.ts`；#3952）：
 
-**1. 预检（只读）。** 列出「已退满但仍是 applied」的补付，逐行到
-Stripe 后台确认这笔 PaymentIntent 上的钱确实已经退回。**把结果另存**
-（例如 `psql "$DATABASE_URL" -At -f 预检.sql > 预检结果.txt`）：结果里的
-`id` 和 `updated_at` 是回滚的依据。
+- 已退 = 没作废的落库退款记录（`gateway_refunds`、`gateway_refund_parts`）
+  里网关状态为空或 `succeeded` 的金额，加上网关外（Stripe 后台手工退）、
+  `succeeded`、没登记的退款事件（`gateway_refund_events`）。
+- `failed` / `canceled` 的退款不计金额。
+- 这笔 PaymentIntent 上还有在途退款的**不列**：落库记录的最新状态是
+  `pending` / `requires_action`，或者没登记的网关外退款事件还在
+  `pending` / `requires_action`。等它 `succeeded` 之后 webhook 会自己标，
+  不用管。
+- **和代码只有一处不同**：没有网关事件的未作废记录，这里仍按已退算。
+  代码把这种记录当作在途、不标（#3981 起；在那之前代码也按已退算）。
+  这里保留，是为了能把事件没落库、因此漏标的存量补上。所以**执行修复
+  前先到 Stripe 后台逐行核对**：预检的 `no_event_refunded` 是这一行里
+  没有网关事件佐证的金额，大于 0 的行尤其要确认这笔 PaymentIntent 上的
+  钱确实已经退回；没退回的不要修，按
+  [「作废并重新派发」](#作废并重新派发) 处理。
+- `refund_reference` 取这笔 PaymentIntent 上最新一条 `succeeded` 退款的
+  退款号；一条事件都没有时，取计入已退的落库记录里最新一条（按
+  `created_at`）的退款号。
+
+**1. 预检（只读）。** 列出「已退满但仍是 applied」的补付。逐行到 Stripe
+后台确认这笔 PaymentIntent 上的钱确实已经退回，`no_event_refunded` 大于
+0 的行尤其要核对（见上面「口径」）。
 
 ```sql
 WITH recorded AS (
-  -- 落库的退款记录（没作废的）
-  SELECT payment_intent_id, reference, amount
-  FROM gateway_refunds
-  WHERE voided_at IS NULL
-  UNION ALL
-  SELECT payment_intent_id, reference, amount
-  FROM gateway_refund_parts
-  WHERE voided_at IS NULL
+  -- 落库的退款记录（没作废的），带上这笔退款的最新网关状态（没有事件时为空）
+  SELECT r.payment_intent_id, r.reference, r.amount, r.created_at, e.status
+  FROM (
+    SELECT payment_intent_id, reference, amount, created_at
+    FROM gateway_refunds
+    WHERE voided_at IS NULL
+    UNION ALL
+    SELECT payment_intent_id, reference, amount, created_at
+    FROM gateway_refund_parts
+    WHERE voided_at IS NULL
+  ) r
+  LEFT JOIN gateway_refund_events e ON e.refund_id = r.reference
 ),
-refunded AS (
-  -- 落库的退款记录
-  SELECT payment_intent_id, sum(amount) AS amount
+settled AS (
+  -- 落库记录：网关状态为空（见「口径」里和代码的不同）或 succeeded 的
+  SELECT payment_intent_id, amount
   FROM recorded
-  GROUP BY payment_intent_id
+  WHERE status IS NULL OR status = 'succeeded'
   UNION ALL
   -- 网关外（Stripe 后台手工退）、已成功、没登记的退款事件
   SELECT e.payment_intent_id, e.amount
@@ -2144,66 +2162,97 @@ refunded AS (
   WHERE e.status = 'succeeded'
     AND e.origin = 'external'
     AND NOT EXISTS (SELECT 1 FROM recorded r WHERE r.reference = e.refund_id)
-  UNION ALL
-  -- 落库之后失败 / 取消的退款：加回
-  SELECT e.payment_intent_id, -e.amount
-  FROM gateway_refund_events e
-  WHERE e.status IN ('failed', 'canceled')
-    AND EXISTS (SELECT 1 FROM recorded r WHERE r.reference = e.refund_id)
 ),
-refunded_by_intent AS (
-  -- 代码里负数按 0 算（app/core/refund-ledger.ts）
-  SELECT payment_intent_id, GREATEST(sum(amount), 0) AS refunded
-  FROM refunded
+unsettled AS (
+  -- 还有在途退款的 PaymentIntent：落库记录的最新状态是 pending / requires_action
+  SELECT payment_intent_id
+  FROM recorded
+  WHERE status IN ('pending', 'requires_action')
+  UNION
+  -- 或者没登记的网关外退款事件还在 pending / requires_action
+  SELECT e.payment_intent_id
+  FROM gateway_refund_events e
+  WHERE e.origin = 'external'
+    AND e.status IN ('pending', 'requires_action')
+    AND NOT EXISTS (SELECT 1 FROM recorded r WHERE r.reference = e.refund_id)
+),
+settled_by_intent AS (
+  SELECT payment_intent_id, sum(amount) AS refunded
+  FROM settled
   GROUP BY payment_intent_id
 )
 SELECT t.id,
        t.job_id,
        t.payment_intent_id,
        (t.amount + t.fee + COALESCE(t.payment_fee, 0))::int AS charged,
-       r.refunded::int AS refunded,
+       s.refunded::int AS refunded,
+       -- 已退里没有网关事件佐证的金额：大于 0 的行执行前先到 Stripe 核对
        (
-         SELECT e.refund_id
-         FROM gateway_refund_events e
-         WHERE e.payment_intent_id = t.payment_intent_id AND e.status = 'succeeded'
-         ORDER BY e.updated_at DESC, e.refund_id DESC
-         LIMIT 1
+         SELECT COALESCE(sum(r.amount), 0)::int
+         FROM recorded r
+         WHERE r.payment_intent_id = t.payment_intent_id
+           AND r.status IS NULL
+       ) AS no_event_refunded,
+       COALESCE(
+         -- 最新一条 succeeded 退款的退款号
+         (
+           SELECT e.refund_id
+           FROM gateway_refund_events e
+           WHERE e.payment_intent_id = t.payment_intent_id AND e.status = 'succeeded'
+           ORDER BY e.updated_at DESC, e.refund_id DESC
+           LIMIT 1
+         ),
+         -- 一条事件都没有：计入已退的落库记录里最新一条的退款号
+         (
+           SELECT r.reference
+           FROM recorded r
+           WHERE r.payment_intent_id = t.payment_intent_id
+             AND (r.status IS NULL OR r.status = 'succeeded')
+           ORDER BY r.created_at DESC, r.reference DESC
+           LIMIT 1
+         )
        ) AS refund_reference,
        t.updated_at
 FROM top_ups t
-JOIN refunded_by_intent r ON r.payment_intent_id = t.payment_intent_id
+JOIN settled_by_intent s ON s.payment_intent_id = t.payment_intent_id
 WHERE t.status = 'applied'
   AND t.applied_at IS NOT NULL
-  AND r.refunded >= t.amount + t.fee + COALESCE(t.payment_fee, 0)
+  AND s.refunded >= t.amount + t.fee + COALESCE(t.payment_fee, 0)
+  AND t.payment_intent_id NOT IN (SELECT payment_intent_id FROM unsettled)
 ORDER BY t.id;
 ```
 
-**2. 修复。** 名单和预检是同一条查询：先把要改的 `id`、原 `updated_at`
-存进**当前会话**的临时表 `top_ups_refunded_fix`，再按名单改。临时表只
-存在于建它的那个连接里，**回滚之前不要关掉这个 psql 会话**。预检之后
-已经被代码标掉的行由 `status = 'applied'` 挡住，不会重复改；
-`refund_reference` 取这笔 PaymentIntent 上最新一条 succeeded 退款的
-退款号（全靠落库记录退满、没有 succeeded 事件时为空）。
+**2. 修复。** 名单和预检是同一条查询：先把要改的行存进备份表
+`top_ups_refunded_fix_3782`（普通表，断线也不会丢），再按名单改，用
+`UPDATE … RETURNING` 把**实际改到的行**在备份表里记成 `fixed`。预检
+之后已经被代码标掉的行由 `status = 'applied'` 挡住，不会重复改、也不会
+记成 `fixed`。备份表已经存在时 `CREATE TABLE` 会报错、整个事务回滚：
+那是上一轮的名单还没删（上一轮的修复确认无误就先做第 4 步再重跑，还
+需要回滚的先做第 3 步）。
 
 ```sql
 BEGIN;
 
-CREATE TEMP TABLE top_ups_refunded_fix AS
+CREATE TABLE top_ups_refunded_fix_3782 AS
   WITH recorded AS (
-    -- 落库的退款记录（没作废的）
-    SELECT payment_intent_id, reference, amount
-    FROM gateway_refunds
-    WHERE voided_at IS NULL
-    UNION ALL
-    SELECT payment_intent_id, reference, amount
-    FROM gateway_refund_parts
-    WHERE voided_at IS NULL
+    -- 落库的退款记录（没作废的），带上这笔退款的最新网关状态（没有事件时为空）
+    SELECT r.payment_intent_id, r.reference, r.amount, r.created_at, e.status
+    FROM (
+      SELECT payment_intent_id, reference, amount, created_at
+      FROM gateway_refunds
+      WHERE voided_at IS NULL
+      UNION ALL
+      SELECT payment_intent_id, reference, amount, created_at
+      FROM gateway_refund_parts
+      WHERE voided_at IS NULL
+    ) r
+    LEFT JOIN gateway_refund_events e ON e.refund_id = r.reference
   ),
-  refunded AS (
-    -- 落库的退款记录
-    SELECT payment_intent_id, sum(amount) AS amount
+  settled AS (
+    -- 落库记录：网关状态为空（见「口径」里和代码的不同）或 succeeded 的
+    SELECT payment_intent_id, amount
     FROM recorded
-    GROUP BY payment_intent_id
+    WHERE status IS NULL OR status = 'succeeded'
     UNION ALL
     -- 网关外（Stripe 后台手工退）、已成功、没登记的退款事件
     SELECT e.payment_intent_id, e.amount
@@ -2211,61 +2260,98 @@ CREATE TEMP TABLE top_ups_refunded_fix AS
     WHERE e.status = 'succeeded'
       AND e.origin = 'external'
       AND NOT EXISTS (SELECT 1 FROM recorded r WHERE r.reference = e.refund_id)
-    UNION ALL
-    -- 落库之后失败 / 取消的退款：加回
-    SELECT e.payment_intent_id, -e.amount
-    FROM gateway_refund_events e
-    WHERE e.status IN ('failed', 'canceled')
-      AND EXISTS (SELECT 1 FROM recorded r WHERE r.reference = e.refund_id)
   ),
-  refunded_by_intent AS (
-    -- 代码里负数按 0 算（app/core/refund-ledger.ts）
-    SELECT payment_intent_id, GREATEST(sum(amount), 0) AS refunded
-    FROM refunded
+  unsettled AS (
+    -- 还有在途退款的 PaymentIntent：落库记录的最新状态是 pending / requires_action
+    SELECT payment_intent_id
+    FROM recorded
+    WHERE status IN ('pending', 'requires_action')
+    UNION
+    -- 或者没登记的网关外退款事件还在 pending / requires_action
+    SELECT e.payment_intent_id
+    FROM gateway_refund_events e
+    WHERE e.origin = 'external'
+      AND e.status IN ('pending', 'requires_action')
+      AND NOT EXISTS (SELECT 1 FROM recorded r WHERE r.reference = e.refund_id)
+  ),
+  settled_by_intent AS (
+    SELECT payment_intent_id, sum(amount) AS refunded
+    FROM settled
     GROUP BY payment_intent_id
   )
   SELECT t.id,
          t.job_id,
          t.payment_intent_id,
          (t.amount + t.fee + COALESCE(t.payment_fee, 0))::int AS charged,
-         r.refunded::int AS refunded,
+         s.refunded::int AS refunded,
+         -- 已退里没有网关事件佐证的金额：大于 0 的行执行前先到 Stripe 核对
          (
-           SELECT e.refund_id
-           FROM gateway_refund_events e
-           WHERE e.payment_intent_id = t.payment_intent_id AND e.status = 'succeeded'
-           ORDER BY e.updated_at DESC, e.refund_id DESC
-           LIMIT 1
+           SELECT COALESCE(sum(r.amount), 0)::int
+           FROM recorded r
+           WHERE r.payment_intent_id = t.payment_intent_id
+             AND r.status IS NULL
+         ) AS no_event_refunded,
+         COALESCE(
+           -- 最新一条 succeeded 退款的退款号
+           (
+             SELECT e.refund_id
+             FROM gateway_refund_events e
+             WHERE e.payment_intent_id = t.payment_intent_id AND e.status = 'succeeded'
+             ORDER BY e.updated_at DESC, e.refund_id DESC
+             LIMIT 1
+           ),
+           -- 一条事件都没有：计入已退的落库记录里最新一条的退款号
+           (
+             SELECT r.reference
+             FROM recorded r
+             WHERE r.payment_intent_id = t.payment_intent_id
+               AND (r.status IS NULL OR r.status = 'succeeded')
+             ORDER BY r.created_at DESC, r.reference DESC
+             LIMIT 1
+           )
          ) AS refund_reference,
-         t.updated_at
+         t.updated_at,
+         -- 修复是不是真的改到了这一行（下面的 UPDATE … RETURNING 回写）
+         false AS fixed
   FROM top_ups t
-  JOIN refunded_by_intent r ON r.payment_intent_id = t.payment_intent_id
+  JOIN settled_by_intent s ON s.payment_intent_id = t.payment_intent_id
   WHERE t.status = 'applied'
     AND t.applied_at IS NOT NULL
-    AND r.refunded >= t.amount + t.fee + COALESCE(t.payment_fee, 0)
-  ORDER BY t.id;;
+    AND s.refunded >= t.amount + t.fee + COALESCE(t.payment_fee, 0)
+    AND t.payment_intent_id NOT IN (SELECT payment_intent_id FROM unsettled)
+  ORDER BY t.id;
 
-UPDATE top_ups t
-SET status = 'refunded',
-    refund_reference = f.refund_reference,
-    updated_at = now()
-FROM top_ups_refunded_fix f
-WHERE t.id = f.id
-  AND t.status = 'applied'
-  AND t.applied_at IS NOT NULL;
+-- 实际改到的行在备份表里记成 fixed：回滚只还原这些
+WITH changed AS (
+  UPDATE top_ups t
+  SET status = 'refunded',
+      refund_reference = f.refund_reference,
+      updated_at = now()
+  FROM top_ups_refunded_fix_3782 f
+  WHERE t.id = f.id
+    AND t.status = 'applied'
+    AND t.applied_at IS NOT NULL
+  RETURNING t.id
+)
+UPDATE top_ups_refunded_fix_3782 f
+SET fixed = true
+FROM changed
+WHERE f.id = changed.id;
 
--- 改到了哪些行：应该和预检结果一一对应
+-- 改到了哪些行：应该和预检结果一一对应（预检之后被代码标掉的不在内）
 SELECT t.id, t.job_id, t.status, t.refund_reference, t.applied_at, t.updated_at
 FROM top_ups t
-JOIN top_ups_refunded_fix f ON f.id = t.id
+JOIN top_ups_refunded_fix_3782 f ON f.id = t.id
+WHERE f.fixed
 ORDER BY t.id;
 
 COMMIT;
 ```
 
-**3. 回滚**（修复之后确认有问题时）。按临时表里的名单改回 `applied`、
-清空 `refund_reference`、恢复原来的 `updated_at`。只动修复改过的行
-（状态是 `refunded`、退款凭据还是修复写的那笔），预检之后被代码标掉的
-行不碰。要在**做修复的那个会话**里执行。
+**3. 回滚**（修复之后确认有问题时）。只还原备份表里记成 `fixed` 的行，
+也就是修复实际改到的那些：改回 `applied`、清空 `refund_reference`、
+恢复原来的 `updated_at`。预检之后被代码标掉的行不在其中；修复之后又被
+代码动过的（已经撤回 `applied`，或退款凭据换成了别的退款号）也不碰。
 
 ```sql
 BEGIN;
@@ -2274,18 +2360,27 @@ UPDATE top_ups t
 SET status = 'applied',
     refund_reference = NULL,
     updated_at = f.updated_at
-FROM top_ups_refunded_fix f
+FROM top_ups_refunded_fix_3782 f
 WHERE t.id = f.id
+  AND f.fixed
   AND t.status = 'refunded'
   AND t.refund_reference IS NOT DISTINCT FROM f.refund_reference;
 
 -- 应该回到修复前的样子
 SELECT t.id, t.job_id, t.status, t.refund_reference, t.applied_at, t.updated_at
 FROM top_ups t
-JOIN top_ups_refunded_fix f ON f.id = t.id
+JOIN top_ups_refunded_fix_3782 f ON f.id = t.id
+WHERE f.fixed
 ORDER BY t.id;
 
 COMMIT;
+```
+
+**4. 删备份表。** 修复的结果确认无误、不再需要回滚时执行；回滚完之后
+同样要执行。
+
+```sql
+DROP TABLE top_ups_refunded_fix_3782;
 ```
 
 修复之后再跑一遍第 1 步的预检，应该查不到任何行。
