@@ -1213,6 +1213,18 @@ describe("/operator/jobs/:jobId loader：事件记录下发（#2821）", () => {
     expect(person).not.toBe("Mia Member");
   });
 
+  it("打回行的 rejectedBy 指向已不存在的用户（字段没有外键）：回落企业名，不显示 id（#3797）", async () => {
+    const job = await seedOrgRejectedJob("member-gone");
+
+    const person = await rejectedPerson(job.id);
+
+    // 用户找不到只看用户在不在，不能看名字：找不到时名字口径会回落成
+    // id 本身，不能把 id 拼进相关人。
+    expect(person).toBe("Borealis Ltd");
+    expect(person).not.toContain(" · ");
+    expect(person).not.toContain("member-gone");
+  });
+
   /** 企业单「成员 A 打回、成员 B 验收」的种子（#3797 拆 2）：沿用
    * seedOrgRejectedJob 的企业与成员——发布人 member-3（Mia Member）打回
    * 一次，Worker 重交后验收。手动验收带 acceptedBy 时写进 Assignment
