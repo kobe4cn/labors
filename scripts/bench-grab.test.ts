@@ -11,13 +11,25 @@ import {
   MAX_CONNECTION_TIMEOUT_MS,
 } from "../app/db/pool-config";
 import { GRAB_LOCK_TIMEOUT_MS } from "../app/db/postgres-repository";
+import {
+  controlChars,
+  emptyAndLong,
+  nonAsciiLookalikes,
+  protocolAndAt,
+  slashBackslash,
+} from "../app/test/malicious-inputs";
 import { REQUEST_TIMEOUT_MS } from "./bench-worker-jobs";
 import {
+  acceptQueueLine,
   benchJobWindow,
   classifyGrabResponse,
+  grabRequestTarget,
   locateResets,
   parseGrabArgs,
   parseListenQueues,
+  probeProblem,
+  targetHints,
+  TARGET_EXCLUSIVE_FLAGS,
   tallyGrabResults,
 } from "./bench-grab";
 
@@ -379,8 +391,10 @@ describe("parseListenQueues（accept 队列长度，/proc/net/tcp）", () => {
 });
 
 describe("parseGrabArgs", () => {
+  // toStrictEqual：不给 --target 时结果里连 target 这一项都没有，和加这个
+  // 参数之前一字不差（#3989 验收标准 1「不给 --target 时行为不变」）。
   it("无参数：200 workers、2 个服务进程、池上限取环境变量、空闲 6000ms、keep-alive 关（修正后的客户端）", () => {
-    expect(parseGrabArgs([], undefined)).toEqual({
+    expect(parseGrabArgs([], undefined)).toStrictEqual({
       workers: 200,
       servers: 2,
       poolMax: 10,
@@ -454,6 +468,10 @@ describe("parseGrabArgs", () => {
     );
     expect(() => parseGrabArgs(["--servers=2"], undefined)).toThrow(
       /--servers=2/,
+    );
+    // 文案里列全了参数，--target 也要在（拼错的人才知道有这个参数）。
+    expect(() => parseGrabArgs(["--traget", "http://127.0.0.1:3000"], undefined)).toThrow(
+      /--target/,
     );
   });
 
@@ -556,6 +574,309 @@ describe("parseGrabArgs", () => {
   });
 });
 
+// ---- --target（#3989 验收标准 1）--------------------------------------------
+
+/** --target 不合法时的固定文案：不回显值（地址里可能带着账号密码，报错会进日志）。 */
+const TARGET_ERROR =
+  "参数 --target 必须是 http:// 或 https:// 开头的绝对地址，只到主机和端口，不带路径、查询、片段或账号密码，也只能有可见 ASCII 字符";
+const TARGET_SERVERS_CONFLICT =
+  "参数 --target 和 --servers 不能同时给：--target 模式不起服务进程，请求全部打向目标地址";
+const TARGET_POOL_MAX_CONFLICT =
+  "参数 --target 和 --pool-max 不能同时给：--pool-max 只作用于本脚本起的服务进程";
+const TARGET_CONN_TIMEOUT_CONFLICT =
+  "参数 --target 和 --conn-timeout-ms 不能同时给：--conn-timeout-ms 只作用于本脚本起的服务进程";
+
+/**
+ * 运行时自己不挡的写法：去掉 --target 的前置校验、只靠 new URL，这些都会被
+ * WHATWG 悄悄归一化后放行——尾部的换行和首尾空格被剥掉、中间的 TAB 被删、
+ * 全角数字按 IDNA 转成 ASCII、省略 // 时「3000」被当成主机（IPv4 数字
+ * 3000 = 0.0.11.184）。每条先断言 new URL 确实放行，证明挡住它的是本脚本的
+ * 校验而不是 URL 解析器。
+ */
+const URL_PARSER_ACCEPTS_SILENTLY = [
+  ["尾部换行", "http://127.0.0.1:3000\n"],
+  ["首尾空格", "  http://127.0.0.1:3000  "],
+  ["协议里的 TAB", "ht\ttp://127.0.0.1:3000"],
+  ["全角数字的主机（IDNA 转成 127.0.0.1）", "http://１２７.０.０.１:3000"],
+  ["省略 //（3000 被当成主机 0.0.11.184）", "http:3000"],
+  ["省略 //（主机和端口照常解析）", "http:127.0.0.1:3000"],
+] as const;
+
+describe("parseGrabArgs 的 --target（#3989 验收标准 1）", () => {
+  it("合法的绝对地址解析成 URL，其余参数取默认值", () => {
+    expect(
+      parseGrabArgs(["--target", "http://127.0.0.1:3000"], undefined),
+    ).toMatchObject({
+      workers: 200,
+      servers: 2,
+      poolMax: 10,
+      connTimeoutMs: DEFAULT_CONNECTION_TIMEOUT_MS,
+      idleMs: 6000,
+      keepAlive: false,
+      rounds: 1,
+    });
+    expect(
+      parseGrabArgs(["--target", "http://127.0.0.1:3000"], undefined).target
+        ?.origin,
+    ).toBe("http://127.0.0.1:3000");
+    expect(
+      parseGrabArgs(["--target", "https://example.com"], undefined).target
+        ?.origin,
+    ).toBe("https://example.com");
+  });
+
+  it("主机、协议大小写和默认端口按 URL 规则归一化；结尾带 / 也算只到主机和端口", () => {
+    expect(
+      parseGrabArgs(["--target", "HTTPS://EXAMPLE.COM:443/"], undefined).target
+        ?.origin,
+    ).toBe("https://example.com");
+    expect(
+      parseGrabArgs(["--target", "http://[::1]:3000/"], undefined).target
+        ?.hostname,
+    ).toBe("[::1]");
+  });
+
+  // 每个类别一条 it.each：命令行的值全是字符串，nonStrings 不适用。
+  for (const [category, cases] of [
+    ["控制字符", controlChars],
+    ["斜杠和反斜杠", slashBackslash],
+    ["协议和 @ 形式", protocolAndAt],
+    ["非 ASCII 近形字符", nonAsciiLookalikes],
+    ["空串和超长串", emptyAndLong],
+  ] as const) {
+    it.each(cases)(
+      `${category}：$label —— 抛固定文案，不回显`,
+      ({ value }) => {
+        expect(() => parseGrabArgs(["--target", value], undefined)).toThrow(
+          new Error(TARGET_ERROR),
+        );
+      },
+    );
+  }
+
+  // 转成对象行，标题里的 $label 才会代入每条的名字（数组行代入不了）。
+  it.each(
+    URL_PARSER_ACCEPTS_SILENTLY.map(([label, value]) => ({ label, value })),
+  )("运行时不挡、本脚本挡：$label", ({ value }) => {
+    expect(() => new URL(value), "坏样例要选 URL 解析器放行的写法").not.toThrow();
+    expect(() => parseGrabArgs(["--target", value], undefined)).toThrow(
+      new Error(TARGET_ERROR),
+    );
+  });
+
+  it.each([
+    ["其他协议 ftp:", "ftp://example.com"],
+    ["其他协议 file:", "file:///etc/passwd"],
+    ["其他协议 javascript:", "javascript:alert(1)//"],
+    ["没有协议", "127.0.0.1:3000"],
+    ["没有协议，只有主机", "example.com"],
+    ["解析不了的串", "not a url"],
+    ["解析不了的串 http://", "http://"],
+    ["端口越界", "http://example.com:99999"],
+    ["带路径", "https://example.com/worker/jobs"],
+    ["带查询", "https://example.com?x=1"],
+    ["带片段", "https://example.com#top"],
+    ["带账号 https://user@h", "https://user@h"],
+    ["带账号密码 https://user:pass@h", "https://user:pass@h"],
+    ["只有密码 https://:pass@h", "https://:pass@h"],
+  ])("%s —— 抛固定文案，不回显", (_label, value) => {
+    expect(() => parseGrabArgs(["--target", value], undefined)).toThrow(
+      new Error(TARGET_ERROR),
+    );
+  });
+
+  it("带账号密码的地址：报错文案里不出现地址的任何一段（目标地址会进日志）", () => {
+    for (const bad of [
+      "https://user@h",
+      "https://user:pass@h",
+      "https://:pass@h",
+      "https://s3cret:p@ssword@example.com",
+    ]) {
+      let message = "";
+      try {
+        parseGrabArgs(["--target", bad], undefined);
+      } catch (error) {
+        message = String(error);
+      }
+      expect(message).toBe(`Error: ${TARGET_ERROR}`);
+    }
+  });
+
+  it("和 --servers 同时给时报错，两种先后顺序的文案相同", () => {
+    for (const argv of [
+      ["--target", "http://127.0.0.1:3000", "--servers", "2"],
+      ["--servers", "2", "--target", "http://127.0.0.1:3000"],
+      // 夹在别的参数中间也认得出。
+      ["-w", "50", "--servers", "1", "--rounds", "2", "--target", "http://127.0.0.1:3000"],
+    ]) {
+      expect(() => parseGrabArgs(argv, undefined)).toThrow(
+        new Error(TARGET_SERVERS_CONFLICT),
+      );
+    }
+  });
+
+  it("和 --pool-max、--conn-timeout-ms 同时给时报错（它们只作用于本脚本起的服务进程）", () => {
+    expect(() =>
+      parseGrabArgs(
+        ["--target", "http://127.0.0.1:3000", "--pool-max", "20"],
+        undefined,
+      ),
+    ).toThrow(new Error(TARGET_POOL_MAX_CONFLICT));
+    expect(() =>
+      parseGrabArgs(
+        ["--conn-timeout-ms", "6000", "--target", "http://127.0.0.1:3000"],
+        undefined,
+      ),
+    ).toThrow(new Error(TARGET_CONN_TIMEOUT_CONFLICT));
+  });
+
+  it("缺值、值是下一个 flag、给多次：走已有的报错", () => {
+    expect(() => parseGrabArgs(["--target"], undefined)).toThrow(
+      "参数 --target 缺少值",
+    );
+    expect(() =>
+      parseGrabArgs(["--target", "--servers", "2"], undefined),
+    ).toThrow("参数 --target 缺少值");
+    expect(() =>
+      parseGrabArgs(
+        ["--target", "http://a", "--target", "http://b"],
+        undefined,
+      ),
+    ).toThrow(
+      "参数 --target 给了多次：后面一次会静默覆盖前面，只保留一个",
+    );
+  });
+});
+
+describe("grabRequestTarget（#3989：一个抢单请求打向哪里）", () => {
+  it("不给 --target：打本脚本起的服务进程，127.0.0.1:<端口>，走 http", () => {
+    expect(grabRequestTarget(undefined, 39_955)).toStrictEqual({
+      protocol: "http:",
+      hostname: "127.0.0.1",
+      port: 39_955,
+    });
+  });
+
+  it("http 目标：按目标的主机和显式端口走 http", () => {
+    expect(
+      grabRequestTarget(new URL("http://10.0.0.5:8080"), 39_955),
+    ).toStrictEqual({
+      protocol: "http:",
+      hostname: "10.0.0.5",
+      port: 8080,
+    });
+  });
+
+  it("https 目标：走 https，按协议选 request / Agent 的那一套", () => {
+    expect(
+      grabRequestTarget(new URL("https://example.com:8443"), 39_955)
+        .protocol,
+    ).toBe("https:");
+  });
+
+  it("端口没写按协议补：http 80、https 443（不会回落到本地服务进程的端口）", () => {
+    expect(grabRequestTarget(new URL("http://example.com"), 39_955).port).toBe(
+      80,
+    );
+    expect(
+      grabRequestTarget(new URL("https://example.com"), 39_955).port,
+    ).toBe(443);
+  });
+
+  it("IPv6 主机去掉方括号（node 的 request 要裸地址）", () => {
+    expect(
+      grabRequestTarget(new URL("http://[::1]:3000"), 39_955).hostname,
+    ).toBe("::1");
+  });
+});
+
+describe("acceptQueueLine（#3989：--target 模式不采样 accept 队列）", () => {
+  it("--target 模式写「不采样」，不写误导的「读不到 /proc」", () => {
+    const line = acceptQueueLine(undefined, undefined);
+    expect(line).toContain("--target 模式不采样");
+    expect(line).not.toContain("读不到");
+  });
+
+  it("本脚本起服务时照旧：采到了打印峰值，读不到 /proc 才说读不到", () => {
+    expect(
+      acceptQueueLine({ available: true, peaks: [53, 0] }, "4096"),
+    ).toContain("53 / 0");
+    expect(
+      acceptQueueLine({ available: true, peaks: [53, 0] }, "4096"),
+    ).toContain("4096");
+    expect(
+      acceptQueueLine({ available: false, peaks: [0] }, "4096"),
+    ).toContain("读不到 /proc/net/tcp");
+  });
+});
+
+describe("probeProblem（#3989：--target 的开跑前预检）", () => {
+  it("GET /worker/jobs 返回 200：没有问题，继续", () => {
+    expect(probeProblem({ status: 200, location: "" })).toBeUndefined();
+  });
+
+  it("跳向 /login：目标与脚本不是同一个库或同一个 SESSION_SECRET", () => {
+    expect(
+      probeProblem({
+        status: 302,
+        location: "/login?redirectTo=%2Fworker%2Fjobs",
+      }),
+    ).toBe(
+      "--target 预检不过：目标服务把脚本签的会话当成未登录（GET /worker/jobs 跳向 /login）。目标服务要和脚本连同一个库（DATABASE_URL）、用同一个 SESSION_SECRET",
+    );
+    // .data 请求下未登录是 202 加重定向载荷，不是 3xx；3xx 才是跳转。
+    expect(probeProblem({ status: 202, location: "/login" })).not.toBe(
+      probeProblem({ status: 302, location: "/login" }),
+    );
+  });
+
+  it("403：不是 APP_ORIGIN 的事（GET 不过同源校验），指向库不一致或前面的代理", () => {
+    expect(probeProblem({ status: 403, location: "" })).toBe(
+      "--target 预检不过：目标对 GET /worker/jobs 返回 403。脚本签的会话在目标那边不是 Worker（两边不是同一个库），或者是目标前面的代理拦了这个请求",
+    );
+  });
+
+  it("其他状态原样报出：状态码和 Location 都带上", () => {
+    expect(probeProblem({ status: 503, location: "" })).toBe(
+      "--target 预检不过：目标服务对 GET /worker/jobs 返回 503",
+    );
+    expect(probeProblem({ status: 302, location: "/worker/profile" })).toBe(
+      "--target 预检不过：目标服务对 GET /worker/jobs 返回 302（Location: /worker/profile）",
+    );
+  });
+});
+
+describe("targetHints（#3989：轮次不通过时按状态码给 APP_ORIGIN 的提示）", () => {
+  it("有 403：目标服务运行时的 APP_ORIGIN 要等于请求带的 Origin", () => {
+    const hints = targetHints([202, 403, 403], "http://127.0.0.1:3000");
+
+    expect(hints).toEqual([
+      "  → 403：目标服务的 APP_ORIGIN 要等于 http://127.0.0.1:3000（同源校验在运行时读它，对不上就拒绝 POST）",
+    ]);
+  });
+
+  it("有 400：目标服务在代理或负载均衡后面、构建时的 APP_ORIGIN 对不上", () => {
+    const hints = targetHints([400], "https://bench.example.com");
+
+    expect(hints).toEqual([
+      "  → 400：目标在代理或负载均衡后面时，它看到的请求来源和脚本发的 Origin 对不上，React Router 的来源检查要求 Origin 的主机在构建时的名单里：目标服务的构建要用 APP_ORIGIN=https://bench.example.com。直连本机的目标不触发这一条",
+    ]);
+  });
+
+  it("两种都有：403 在前、400 在后，各一条", () => {
+    const hints = targetHints([400, 403], "http://127.0.0.1:3000");
+
+    expect(hints).toHaveLength(2);
+    expect(hints[0]).toMatch(/^  → 403：/);
+    expect(hints[1]).toMatch(/^  → 400：/);
+  });
+
+  it("没有 403 / 400 就不给提示：5xx、连接重置、成功都和 APP_ORIGIN 无关", () => {
+    expect(targetHints([202, 500, 0], "http://127.0.0.1:3000")).toEqual([]);
+    expect(targetHints([], "http://127.0.0.1:3000")).toEqual([]);
+  });
+});
+
 describe("benchJobWindow（各轮的单互不抢同一个 Worker）", () => {
   const now = new Date("2027-01-01T00:00:00.000Z");
 
@@ -633,6 +954,45 @@ const GRAB_RUNBOOK_ITEMS = [
   {
     item: "连接重置的定位结论",
     text: "重置来自客户端复用了服务端正在关闭的 keep-alive 空闲连接",
+  },
+  // #3989：--target 的用法和限制（验收标准 2）。
+  {
+    item: "--target 不构建、不起服务进程",
+    text: "给了`--target`，脚本不构建、不起服务进程、不采样accept队列，全部抢单请求打向指定地址",
+  },
+  { item: "目标服务要连同一个库", text: "目标服务要连同一个库" },
+  {
+    item: "--target 模式过清库护栏的两道检查，两道都过才用这个库",
+    text: "两道都过才用这个库",
+  },
+  {
+    item: "库名像测试库也不能省点名",
+    text: "也不能省这一步",
+  },
+  {
+    item: "目标服务要用同一个 SESSION_SECRET",
+    text: "目标服务要用同一个`SESSION_SECRET`",
+  },
+  { item: "APP_ORIGIN 要等于目标的 origin", text: "`APP_ORIGIN`要等于目标的origin" },
+  {
+    item: "403：目标服务运行时的 APP_ORIGIN 对不上",
+    text: "目标服务运行时的`APP_ORIGIN`要等于它，否则抢单的POST被同源校验拒（403）",
+  },
+  {
+    item: "400：只在目标在代理或负载均衡后面时才出",
+    text: "ReactRouter的来源检查要求`Origin`的主机在构建时写进去的名单里（取构建时`APP_ORIGIN`的主机），不在就回400",
+  },
+  {
+    item: "直连本机目标时构建时的 APP_ORIGIN 不参与判定",
+    text: "直连本机的`http://`目标两边一致，构建时的值不参与判定",
+  },
+  {
+    item: "不带 --target 时起的仍是旧入口",
+    text: "不带`--target`时脚本起的仍是`@react-router/serve`",
+  },
+  {
+    item: "经新入口复测的命令",
+    text: "npx tsx scripts/bench-grab.ts --target http://127.0.0.1:3000 --rounds 3 --keep-alive on --idle-ms 6000",
   },
 ] as const;
 
@@ -989,4 +1349,35 @@ describe("docs/runbook.md 的「清库护栏」（#3900 验收标准 3）", () =
       }
     },
   );
+});
+
+// ---- docs/runbook.md 的「经代理或负载均衡压测」（#3989 验收标准 2）--------
+
+const TARGET_RUNBOOK_MARKER = "**经代理或负载均衡压测**";
+
+/** 「经代理或负载均衡压测」起到「清库护栏」之前的文字（去空白）。 */
+function targetRunbookText(): string {
+  const section = runbookSection(GRAB_RUNBOOK_HEADING);
+  const start = section.indexOf(TARGET_RUNBOOK_MARKER);
+  const end = section.indexOf(GUARD_RUNBOOK_MARKER);
+  expect(
+    start,
+    `runbook 的「${GRAB_RUNBOOK_HEADING}」一节里要有「${TARGET_RUNBOOK_MARKER}」一段`,
+  ).toBeGreaterThan(-1);
+  // 「清库护栏」是这一节的最后一段（guardRunbookText 从它取到节末）。
+  expect(end).toBeGreaterThan(start);
+  return squash(section.slice(start, end));
+}
+
+describe("docs/runbook.md 的「经代理或负载均衡压测」（#3989 验收标准 2）", () => {
+  it("--target 互斥的参数，runbook 和代码逐个对得上", () => {
+    const text = targetRunbookText();
+
+    for (const flag of TARGET_EXCLUSIVE_FLAGS) {
+      expect(
+        text,
+        `runbook 没写 --target 和 ${flag} 不能同时给`,
+      ).toContain(squash([ "`", flag, "`" ].join("")));
+    }
+  });
 });

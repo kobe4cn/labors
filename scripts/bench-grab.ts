@@ -34,15 +34,30 @@
 // 服务端子进程的环境变量同那个脚本的 main：假凭据过启动校验，S3 与地址
 // 补全 / 翻译指向本进程的桩，不连外网、不读宿主机 .env。
 //
+// --target <url>（#3989，#3886 拆 3/3）：不构建、不起服务进程，全部抢单
+// 请求改打指定地址，这样能经过一层代理或负载均衡压（只收 http:// 或
+// https:// 开头、只到主机和端口的绝对地址；和 --servers、--pool-max、
+// --conn-timeout-ms 同时给报错，后两个只作用于本脚本起的进程）。种数据
+// 和签会话照旧在本地做，所以目标服务必须和脚本连同一个库（直接用
+// DATABASE_URL，不建临时库；开始和结束时都会清空它）、用同一个
+// SESSION_SECRET（从环境变量读，缺了退出码 1）、APP_ORIGIN 等于目标的
+// origin。本脚本的 accept 队列采样在 --target 模式下做不了（读的是本机
+// 进程的 /proc/net/tcp），不采样；连接重置的统计和判定不变。
+//
 // 用法：npx tsx scripts/bench-grab.ts [--workers 200] [--servers 2]
 //   [--pool-max 10] [--conn-timeout-ms 5000] [--idle-ms 6000]
 //   [--keep-alive off|on] [--rounds 1]
+// 打指定地址：npx tsx scripts/bench-grab.ts --target http://127.0.0.1:3000
+//   --rounds 3 --keep-alive on --idle-ms 6000
 // 复现连接重置：npx tsx scripts/bench-grab.ts --keep-alive on --rounds 3
-// 脚本自己先跑 npm run build。数字只打印，不提交结果文件；压测本身不进
-// CI。退出码：每一轮都判定通过、且每张单恰好 1 条 Assignment 才是 0。
+// 脚本自己先跑 npm run build（--target 模式除外）。数字只打印，不提交结果
+// 文件；压测本身不进 CI。退出码：每一轮都判定通过、且每张单恰好 1 条
+// Assignment 才是 0。
 import { randomBytes } from "node:crypto";
 import { readFile } from "node:fs/promises";
-import { Agent, request as httpRequest } from "node:http";
+import { Agent as HttpAgent, request as httpRequest } from "node:http";
+import type { Agent, AgentOptions as HttpAgentOptions } from "node:http";
+import { Agent as HttpsAgent, request as httpsRequest } from "node:https";
 import type { Socket } from "node:net";
 import os from "node:os";
 import { pathToFileURL } from "node:url";
@@ -368,6 +383,24 @@ function startAcceptQueueSampler(ports: readonly number[]): {
   };
 }
 
+/**
+ * 一轮输出里 accept 队列那一行。accept 为 undefined 是 --target 模式：目标
+ * 服务不是本脚本起的，采样做不了（读的是本机进程的 /proc/net/tcp），写
+ * 「不采样」；不借 available: false，那会打印误导的「读不到 /proc」。
+ */
+export function acceptQueueLine(
+  accept: AcceptQueuePeak | undefined,
+  somaxconn: string | undefined,
+): string {
+  if (accept === undefined) {
+    return "  accept 队列：--target 模式不采样";
+  }
+  if (!accept.available) {
+    return "  accept 队列：读不到 /proc/net/tcp，未采样";
+  }
+  return `  accept 队列峰值（各服务进程，/proc/net/tcp）：${accept.peaks.join(" / ")}（上限：Node 默认 backlog 511，net.core.somaxconn ${somaxconn}）`;
+}
+
 export interface GrabArgs {
   /** 同时抢同一张单的 Worker 数。 */
   workers: number;
@@ -383,6 +416,8 @@ export interface GrabArgs {
   keepAlive: boolean;
   /** 单人那轮之后，并发抢单的轮数（每轮一张新单）。 */
   rounds: number;
+  /** --target：全部请求打向的地址；给了就不构建、不起服务进程。 */
+  target?: URL;
 }
 
 const KNOWN_FLAGS = new Set([
@@ -394,6 +429,7 @@ const KNOWN_FLAGS = new Set([
   "--idle-ms",
   "--keep-alive",
   "--rounds",
+  "--target",
 ]);
 
 // 同一个参数的两种写法（键 → 另一种写法）。参数按「原样」记进 options，
@@ -410,6 +446,65 @@ const WORKERS_CONFLICT_MESSAGE =
 // 只认十进制正整数字面量：无符号、无空白、无小数点、无前导零、无科学计数。
 const POSITIVE_INT_PATTERN = /^[1-9]\d*$/;
 
+/** --target 不合法时的报错：固定一句、不回显值（地址里可能带着账号密码，报错会进日志）。 */
+const TARGET_ERROR =
+  "参数 --target 必须是 http:// 或 https:// 开头的绝对地址，只到主机和端口，不带路径、查询、片段或账号密码，也只能有可见 ASCII 字符";
+
+/**
+ * 可见 ASCII（U+0021–U+007E），空串也不匹配。先于 URL 解析自己拒绝：
+ * WHATWG URL 会悄悄剥掉首尾空白、删掉中间的 TAB/LF/CR，把全角数字这类
+ * 近形字符按 IDNA 转成 ASCII（http://１２７.０.０.１ 连的是 127.0.0.1），
+ * 肉眼看到的和实际打的地址对不上。写法同 app/web-server-cli.ts 的
+ * HOST_PATTERN。
+ */
+const VISIBLE_ASCII_PATTERN = /^[\x21-\x7E]+$/;
+
+/**
+ * 必须字面写出 //：省略时 WHATWG 照样解析，但「http:3000」的主机是 3000
+ * （IPv4 数字 3000 即 0.0.11.184）。有它就不必再查协议：只可能是 http / https。
+ */
+const ABSOLUTE_HTTP_URL_PATTERN = /^https?:\/\//i;
+
+/** --target 互斥的参数及其原因：它们只对本脚本起的进程有意义。 */
+const TARGET_EXCLUSIVES: ReadonlyMap<string, string> = new Map([
+  ["--servers", "--target 模式不起服务进程，请求全部打向目标地址"],
+  ["--pool-max", "--pool-max 只作用于本脚本起的服务进程"],
+  ["--conn-timeout-ms", "--conn-timeout-ms 只作用于本脚本起的服务进程"],
+]);
+
+/** 和 --target 互斥的参数名：runbook 的「经代理或负载均衡压测」逐个点名，测试对照。 */
+export const TARGET_EXCLUSIVE_FLAGS: readonly string[] = [
+  ...TARGET_EXCLUSIVES.keys(),
+];
+
+/**
+ * --target 的值 → URL。只用 origin：请求的路径由脚本自己拼，带了路径、
+ * 查询或片段是抄错了地址，拒掉；带账号密码的也拒（目标地址会进日志）。
+ */
+function parseGrabTarget(raw: string): URL {
+  if (
+    !VISIBLE_ASCII_PATTERN.test(raw) ||
+    !ABSOLUTE_HTTP_URL_PATTERN.test(raw)
+  ) {
+    throw new Error(TARGET_ERROR);
+  }
+  let url: URL;
+  try {
+    url = new URL(raw);
+  } catch {
+    throw new Error(TARGET_ERROR);
+  }
+  if (url.username !== "" || url.password !== "") {
+    throw new Error(TARGET_ERROR);
+  }
+  // 没写路径时 pathname 就是 "/"；空查询、空片段（"?"、"#" 后面没内容）
+  // 被解析器丢掉，不会出现在 search / hash 里。
+  if (url.pathname !== "/" || url.search !== "" || url.hash !== "") {
+    throw new Error(TARGET_ERROR);
+  }
+  return url;
+}
+
 /**
  * 解析命令行参数。数量类参数必须是正整数；--conn-timeout-ms 的上限与服务端
  * 解析一致（超过 7000 服务会拒绝启动，不如在这里就说清楚）。
@@ -424,7 +519,7 @@ export function parseGrabArgs(
     const value = argv[index + 1];
     if (!KNOWN_FLAGS.has(flag)) {
       throw new Error(
-        `不认识的参数：${flag}（只支持 --workers/-w、--servers、--pool-max、--conn-timeout-ms、--idle-ms、--keep-alive、--rounds）`,
+        `不认识的参数：${flag}（只支持 --workers/-w、--servers、--pool-max、--conn-timeout-ms、--idle-ms、--keep-alive、--rounds、--target）`,
       );
     }
     if (value === undefined || value.startsWith("-")) {
@@ -471,6 +566,16 @@ export function parseGrabArgs(
       `参数 --conn-timeout-ms 不能超过 ${MAX_CONNECTION_TIMEOUT_MS}（服务端 PG_CONNECTION_TIMEOUT_MS 的上限），收到 ${connTimeoutMs}`,
     );
   }
+  const targetRaw = options.get("--target");
+  const target = targetRaw === undefined ? undefined : parseGrabTarget(targetRaw);
+  // 先确认 --target 自己合法，再查互斥：和写的先后无关，固定一句。
+  if (target !== undefined) {
+    for (const [flag, reason] of TARGET_EXCLUSIVES) {
+      if (options.has(flag)) {
+        throw new Error(`参数 --target 和 ${flag} 不能同时给：${reason}`);
+      }
+    }
+  }
   return {
     workers: positiveInt(
       options.has("--workers") ? "--workers" : "-w",
@@ -484,16 +589,61 @@ export function parseGrabArgs(
     idleMs: positiveInt("--idle-ms", 6000),
     keepAlive: keepAliveRaw === "on",
     rounds: positiveInt("--rounds", 1),
+    // 没给 --target 时不带这一项：结果和加这个参数之前一字不差。
+    ...(target === undefined ? {} : { target }),
   };
 }
+
+/** 一个抢单请求打向哪里。 */
+export interface GrabRequestTarget {
+  protocol: "http:" | "https:";
+  /** 主机；IPv6 不带方括号（node 的 request 要裸地址）。 */
+  hostname: string;
+  port: number;
+}
+
+/**
+ * 请求打向哪里：给了 --target 就打目标（没写端口按协议补 80 / 443），否则
+ * 打本脚本起的服务进程 127.0.0.1:<port>。
+ */
+export function grabRequestTarget(
+  target: URL | undefined,
+  port: number,
+): GrabRequestTarget {
+  if (target === undefined) {
+    return { protocol: "http:", hostname: "127.0.0.1", port };
+  }
+  const https = target.protocol === "https:";
+  let targetPort: number;
+  if (target.port !== "") {
+    targetPort = Number(target.port);
+  } else if (https) {
+    targetPort = 443;
+  } else {
+    targetPort = 80;
+  }
+  return {
+    protocol: https ? "https:" : "http:",
+    hostname: target.hostname.replace(/^\[(.*)\]$/, "$1"),
+    port: targetPort,
+  };
+}
+
+/** http 和 https 的 Agent、request 不通用，各一套，按目标协议取。 */
+interface GrabTransport {
+  agent: Agent;
+  request: typeof httpRequest;
+}
+
+type GrabTransports = Record<GrabRequestTarget["protocol"], GrabTransport>;
 
 /**
  * 以某个 Worker 的会话 POST 一次抢单，带 Origin（同源校验要求）和期望价格。
  * 复用与否在 socket 事件上记：同一个 socket 之前用过就是复用。
  */
 function postGrab(
-  agent: Agent,
-  port: number,
+  transport: GrabTransport,
+  target: GrabRequestTarget,
   jobId: string,
   cookie: string,
   appOrigin: string,
@@ -519,13 +669,14 @@ function postGrab(
       reusedSocket,
       keepAliveHeader: "",
     });
-    const req = httpRequest(
+    const req = transport.request(
       {
-        host: "127.0.0.1",
-        port,
+        protocol: target.protocol,
+        hostname: target.hostname,
+        port: target.port,
         path: `/worker/jobs/${jobId}.data`,
         method: "POST",
-        agent,
+        agent: transport.agent,
         headers: {
           Cookie: cookie,
           "Content-Type": "application/x-www-form-urlencoded",
@@ -580,40 +731,48 @@ function postGrab(
   });
 }
 
-/** N 个 Worker 同时抢同一张单：按序号轮流发给各服务进程（--servers 多实例）。 */
+/**
+ * N 个 Worker 同时抢同一张单：按序号轮流发给 targets 里的各个地址（本地
+ * 起多个服务进程时每个进程一项；--target 时只有目标这一项，全部打向它）。
+ */
 async function fireGrabRound(
-  agent: Agent,
-  ports: readonly number[],
+  transports: GrabTransports,
+  targets: readonly GrabRequestTarget[],
   jobId: string,
   cookies: readonly string[],
   appOrigin: string,
   seenSockets: WeakSet<Socket>,
 ): Promise<GrabRequest[]> {
   // map 同步建好全部请求再 Promise.all，才是真同时发。
-  const pending = cookies.map((cookie, index) =>
-    postGrab(
-      agent,
-      ports[index % ports.length] ?? 0,
+  const pending = cookies.map((cookie, index) => {
+    const target = targets[index % targets.length];
+    if (target === undefined) {
+      throw new Error("没有抢单请求可以打的地址：targets 是空数组");
+    }
+    return postGrab(
+      transports[target.protocol],
+      target,
       jobId,
       cookie,
       appOrigin,
       seenSockets,
-    ),
-  );
+    );
+  });
   return Promise.all(pending);
 }
 
 /**
  * 打印一轮的结果并返回判定：分类计数、状态码、耗时（有 HTTP 响应的请求，
  * 落败方也算——他们等多久正是要看的数字）、复用连接数、采样峰值。
+ * accept 为 undefined 是 --target 模式（不采样，见 acceptQueueLine）。
  */
 function printRound(
   label: string,
   results: readonly GrabRequest[],
   idleBeforeMs: number | undefined,
   peaks: { lockWaits: number; active: number },
-  accept: AcceptQueuePeak,
-  somaxconn: string,
+  accept: AcceptQueuePeak | undefined,
+  somaxconn: string | undefined,
 ): GrabTally {
   const tally = tallyGrabResults(results.map((result) => result.outcome));
   const { statusCounts } = collectResults(results);
@@ -639,9 +798,7 @@ function printRound(
       `  耗时（有 HTTP 响应的 ${samples.length} 个请求）：p50 ${summary.p50 ?? "-"}ms、p95 ${summary.p95 ?? "-"}ms、最大 ${summary.max ?? "-"}ms；网络失败 ${summary.errors}`,
       `  落在复用连接上的请求：${reused} 个`,
       `  pg_stat_activity 峰值：锁等待 ${peaks.lockWaits}、active ${peaks.active}（含本脚本采样 1 条）`,
-      accept.available
-        ? `  accept 队列峰值（各服务进程，/proc/net/tcp）：${accept.peaks.join(" / ")}（上限：Node 默认 backlog 511，net.core.somaxconn ${somaxconn}）`
-        : "  accept 队列：读不到 /proc/net/tcp，未采样",
+      acceptQueueLine(accept, somaxconn),
       `  判定：${tally.passed ? "通过" : `不通过（${tally.failures.join("；")}）`}`,
     ].join("\n"),
   );
@@ -681,6 +838,12 @@ function printRound(
 
 /** 轮次不通过时打印各服务进程日志的末尾（500 的堆栈在这里）。 */
 function printServerLogs(servers: readonly ProdServer[]): void {
+  if (servers.length === 0) {
+    console.log(
+      "  --target 模式：服务端日志不在本脚本手里，去目标服务那边看（500 的堆栈在那里）",
+    );
+    return;
+  }
   for (const [index, server] of servers.entries()) {
     const lines = server.log().split("\n");
     console.log(
@@ -697,15 +860,151 @@ async function assignmentCount(pool: Pool, jobId: string): Promise<number> {
   return Number(rows[0]?.n ?? 0);
 }
 
+/** --target 预检拿到的东西：状态码和跳转地址（不跟随跳转）。 */
+export interface TargetProbe {
+  status: number;
+  location: string;
+}
+
+/**
+ * --target 预检的问题说明；能继续返回 undefined。密钥或库不一致时服务端对
+ * .data 的 POST 回的是 202 加重定向载荷（不是 302），classifyGrabResponse
+ * 会归成 unexpected、看不出原因，所以开跑前先用一次 GET 问清楚。
+ */
+export function probeProblem(probe: TargetProbe): string | undefined {
+  if (probe.status === 200) {
+    return undefined;
+  }
+  // Location 可能是相对路径，也可能是完整地址。
+  const path = probe.location.replace(/^https?:\/\/[^/]+/i, "");
+  if (probe.status >= 300 && probe.status < 400 && path.startsWith("/login")) {
+    return "--target 预检不过：目标服务把脚本签的会话当成未登录（GET /worker/jobs 跳向 /login）。目标服务要和脚本连同一个库（DATABASE_URL）、用同一个 SESSION_SECRET";
+  }
+  // 应用对这个 GET 只在「已登录但角色不是 Worker」时回 403（同源校验只管
+  // POST）；其余 403 来自目标前面的代理或访问控制。
+  if (probe.status === 403) {
+    return "--target 预检不过：目标对 GET /worker/jobs 返回 403。脚本签的会话在目标那边不是 Worker（两边不是同一个库），或者是目标前面的代理拦了这个请求";
+  }
+  const location = probe.location === "" ? "" : `（Location: ${probe.location}）`;
+  return `--target 预检不过：目标服务对 GET /worker/jobs 返回 ${probe.status}${location}`;
+}
+
+/**
+ * --target 模式下轮次不通过时，按出现过的状态码给定位提示。403 是目标服务
+ * 运行时的 APP_ORIGIN 和目标的 origin 对不上；400 是目标服务在代理或
+ * 负载均衡后面、构建时的 APP_ORIGIN 对不上（它看到的请求来源是
+ * http://主机，和脚本发的 Origin 不一致，React Router 的来源检查就要求
+ * Origin 的主机在构建时的名单里）。本地起服务时这几个值一直是同一个，
+ * 不会出现。
+ */
+export function targetHints(
+  statuses: Iterable<number>,
+  origin: string,
+): string[] {
+  const seen = new Set(statuses);
+  const hints: string[] = [];
+  if (seen.has(403)) {
+    hints.push(
+      `  → 403：目标服务的 APP_ORIGIN 要等于 ${origin}（同源校验在运行时读它，对不上就拒绝 POST）`,
+    );
+  }
+  if (seen.has(400)) {
+    hints.push(
+      `  → 400：目标在代理或负载均衡后面时，它看到的请求来源和脚本发的 Origin 对不上，React Router 的来源检查要求 Origin 的主机在构建时的名单里：目标服务的构建要用 APP_ORIGIN=${origin}。直连本机的目标不触发这一条`,
+    );
+  }
+  return hints;
+}
+
+/** 按协议建 Agent：http 和 https 的 Agent 不通用。 */
+function newAgent(https: boolean, options: HttpAgentOptions): Agent {
+  return https ? new HttpsAgent(options) : new HttpAgent(options);
+}
+
+/**
+ * --target 预检：带第一个 Worker 的 cookie GET 一次目标的 /worker/jobs，不
+ * 跟随跳转。agent 要单独给一条一次性的（开跑前 destroy）：用抢单那个
+ * keep-alive agent 的话，这条连接会被第一轮复用，连接重置的统计就不准了。
+ */
+function probeTarget(
+  transport: GrabTransport,
+  agent: Agent,
+  target: GrabRequestTarget,
+  cookie: string,
+): Promise<TargetProbe> {
+  return new Promise((resolve, reject) => {
+    const req = transport.request(
+      {
+        protocol: target.protocol,
+        hostname: target.hostname,
+        port: target.port,
+        path: "/worker/jobs",
+        method: "GET",
+        agent,
+        headers: { Cookie: cookie },
+        timeout: REQUEST_TIMEOUT_MS,
+      },
+      (res) => {
+        res.resume();
+        // 响应中途连接断开时错误落在 res 上，不在 req 上。
+        res.on("error", reject);
+        res.on("end", () => {
+          const location = res.headers.location;
+          resolve({
+            status: res.statusCode ?? 0,
+            location: Array.isArray(location) ? (location[0] ?? "") : (location ?? ""),
+          });
+        });
+      },
+    );
+    req.on("timeout", () =>
+      req.destroy(new Error(`${REQUEST_TIMEOUT_MS}ms 内没有完整响应`)),
+    );
+    req.on("error", reject);
+    req.end();
+  });
+}
+
+/** 复用当前库的许可：显式的 E2E_REUSE_DB，或沙箱里流水线给这张票建的库。 */
+function reusePermissionOf(dbName: string): string | undefined {
+  return process.env.E2E_REUSE_DB || sandboxReuseValue(dbName, process.env);
+}
+
 async function main(): Promise<number> {
   const args = parseGrabArgs(process.argv.slice(2), process.env.PG_POOL_MAX);
+  const target = args.target;
+  const clientLine = args.keepAlive
+    ? "keep-alive 开（后一轮复用前一轮的空闲连接，复现用）"
+    : "每个请求新建连接";
+  // 「服务」那一行按模式输出。地址打的是解析后的 origin，不是原样回显参数。
+  let serviceLine: string;
+  if (target === undefined) {
+    serviceLine = `服务：${args.servers === 1 ? "单进程" : `${args.servers} 进程`}、PG_POOL_MAX=${args.poolMax}、PG_CONNECTION_TIMEOUT_MS=${args.connTimeoutMs}`;
+  } else {
+    serviceLine = `服务：--target ${target.origin}（不构建、不起服务进程，请求全部打向它；accept 队列不采样）`;
+  }
   console.log(
     [
       `抢单压测（#3684、#3752）：先 1 个 Worker 抢单，空闲 ${args.idleMs}ms 后 ${args.workers} 个 Worker 同时抢同一张新单，共 ${args.rounds} 轮`,
       `机器：${os.platform()} ${os.arch()}（${os.cpus().length} 核）、Node ${process.version}`,
-      `服务：${args.servers === 1 ? "单进程" : `${args.servers} 进程`}、PG_POOL_MAX=${args.poolMax}、PG_CONNECTION_TIMEOUT_MS=${args.connTimeoutMs}、客户端 ${args.keepAlive ? "keep-alive 开（后一轮复用前一轮的空闲连接，复现用）" : "每个请求新建连接"}`,
+      `${serviceLine}、客户端 ${clientLine}`,
     ].join("\n"),
   );
+
+  // --target 模式：目标服务用它验会话，脚本签 cookie 必须用同一把，从环境
+  // 变量读，缺了就停（不自己造一把，那样目标认不出会话）。排在连库之前：
+  // 这时退出还没有碰任何库。
+  let sessionSecret = randomBytes(24).toString("hex");
+  if (target !== undefined) {
+    const secret = process.env.SESSION_SECRET ?? "";
+    if (secret.trim() === "") {
+      console.error(
+        "--target 模式要求环境变量 SESSION_SECRET：脚本用它签会话 cookie，要和目标服务的相同",
+      );
+      return 1;
+    }
+    sessionSecret = secret;
+  }
 
   const adminUrl = process.env.E2E_DATABASE_URL || process.env.DATABASE_URL;
   if (!adminUrl) {
@@ -720,34 +1019,48 @@ async function main(): Promise<number> {
     return 1;
   }
 
-  // 建临时库（角色没有 CREATEDB 时退回复用当前库并清空，护栏见 e2e-guard.ts）。
-  const dbName = `labors_grab_${randomBytes(4).toString("hex")}`;
-  const admin = new Client({ connectionString: adminUrl });
-  await admin.connect();
   let databaseUrl: string;
   let createdDb: string | undefined;
-  try {
-    await admin.query(`CREATE DATABASE ${dbName}`);
-    databaseUrl = withDatabase(adminUrl, dbName);
-    createdDb = dbName;
-    console.log(`已建临时库：${dbName}`);
-  } catch (error) {
-    const currentDb = databaseNameFromUrl(adminUrl);
-    const reuseValue =
-      process.env.E2E_REUSE_DB || sandboxReuseValue(currentDb, process.env);
-    if (!isPgErrorCode(error, "42501") || !reuseValue) {
+  if (target === undefined) {
+    // 建临时库（角色没有 CREATEDB 时退回复用当前库并清空，护栏见 e2e-guard.ts）。
+    const dbName = `labors_grab_${randomBytes(4).toString("hex")}`;
+    const admin = new Client({ connectionString: adminUrl });
+    await admin.connect();
+    try {
+      await admin.query(`CREATE DATABASE ${dbName}`);
+      databaseUrl = withDatabase(adminUrl, dbName);
+      createdDb = dbName;
+      console.log(`已建临时库：${dbName}`);
+    } catch (error) {
+      const currentDb = databaseNameFromUrl(adminUrl);
+      const reuseValue = reusePermissionOf(currentDb);
+      if (!isPgErrorCode(error, "42501") || !reuseValue) {
+        await admin.end().catch(() => {});
+        throw error;
+      }
+      if (!reuseDbAllowed(currentDb, reuseValue)) {
+        await admin.end().catch(() => {});
+        console.error(reuseDbDeniedReason(currentDb));
+        return 1;
+      }
+      databaseUrl = adminUrl;
+      console.log(`没有 CREATEDB 权限：复用当前库 ${currentDb}，先清空全部表`);
+    } finally {
       await admin.end().catch(() => {});
-      throw error;
     }
-    if (!reuseDbAllowed(currentDb, reuseValue)) {
-      await admin.end().catch(() => {});
+  } else {
+    // --target 模式不建临时库：目标服务连的是现有库，脚本必须连同一个，
+    // 直接用连接串。照样跑迁移、开始和结束时清空它，所以同样过清库护栏
+    // （见 e2e-guard.ts），不点名这个库就不跑。
+    const currentDb = databaseNameFromUrl(adminUrl);
+    if (!reuseDbAllowed(currentDb, reusePermissionOf(currentDb))) {
       console.error(reuseDbDeniedReason(currentDb));
       return 1;
     }
     databaseUrl = adminUrl;
-    console.log(`没有 CREATEDB 权限：复用当前库 ${currentDb}，先清空全部表`);
-  } finally {
-    await admin.end().catch(() => {});
+    console.log(
+      `--target 模式：不建临时库，直接用连接串里的库 ${currentDb}（开始和结束时都会清空它）`,
+    );
   }
 
   // 资源登记：cleanup 只跑一次（finally 与信号处理器共用）。
@@ -799,9 +1112,6 @@ async function main(): Promise<number> {
   process.on("SIGTERM", onSignal);
 
   try {
-    // 桩最先起：服务进程要指向它们。
-    s3Stub = await startS3Stub();
-    apiStub = await startExternalApiStub();
     const benchPool = new Pool({ connectionString: databaseUrl });
     pool = benchPool;
     await runMigrations(benchPool);
@@ -813,7 +1123,6 @@ async function main(): Promise<number> {
 
     // 会话签发与服务端用同一把密钥、同一个库：先写进 process.env 再调
     // commitLogin（它走 getServerRepository 的单例池，结束统一关）。
-    const sessionSecret = randomBytes(24).toString("hex");
     process.env.DATABASE_URL = databaseUrl;
     process.env.SESSION_SECRET = sessionSecret;
 
@@ -874,76 +1183,100 @@ async function main(): Promise<number> {
       });
     };
 
-    // ---- 起服务 ------------------------------------------------------
+    // ---- 起服务（--target 模式整段跳过：不构建、不起进程）----------------
     const ports: number[] = [];
-    for (let index = 0; index < args.servers; index++) {
-      ports.push(await freePort());
-    }
-    const appOrigin = `http://127.0.0.1:${ports[0] ?? 0}`;
-    console.log(`npm run build（APP_ORIGIN=${appOrigin}）……`);
-    const build = await run("npm", ["run", "build"], {
-      ...process.env,
-      APP_ORIGIN: appOrigin,
-    });
-    if (!build.ok) {
-      console.error(build.output);
-      throw new Error("npm run build 失败");
-    }
-    console.log(`生产构建完成，正在起 ${args.servers} 个服务进程……`);
-    for (const port of ports) {
-      servers.push(
-        await ProdServer.start(port, {
-          ...process.env,
-          NODE_ENV: "production",
-          HOST: "127.0.0.1",
-          PORT: String(port),
-          APP_ORIGIN: appOrigin,
-          SESSION_SECRET: sessionSecret,
-          DATABASE_URL: databaseUrl,
-          // AWS_SMS_* 假凭据：生产组装要求配齐必填项，不会真发短信。
-          AWS_SMS_REGION: "ap-southeast-2",
-          AWS_SMS_ACCESS_KEY_ID: "bench-fake",
-          AWS_SMS_SECRET_ACCESS_KEY: "bench-fake-secret",
-          AWS_SMS_ORIGINATION_IDENTITY: "bench-fake-pool",
-          // 地址补全与翻译的上游指向本进程的桩（假凭据打到桩，不连外网，
-          // 也不读宿主机 .env）。
-          ...addressFinderEnv(apiStub),
-          ...googleTranslateEnv(apiStub),
-          // Stripe 必填项给测试假值（缺了拒绝启动）；本压测不走收款路径。
-          STRIPE_SECRET_KEY: "sk_test_bench_fake",
-          STRIPE_PUBLISHABLE_KEY: "pk_test_bench_fake",
-          STRIPE_ALLOW_TEST_KEYS: "true",
-          STRIPE_WEBHOOK_SECRET: "whsec_bench_fake",
-          // PAYMENT_GATEWAY 是只给 Vitest 的替身开关，生产设非空值拒绝启动，
-          // 显式置空不受 shell 影响。
-          PAYMENT_GATEWAY: "",
-          // 银行账号加密密钥生产必填（#1380）。
-          BANK_ACCOUNT_ENCRYPTION_KEYS: PRODUCTION_BANK_ACCOUNT_KEYS,
-          // 照片走真实 S3PhotoStore，指向本进程的桩。
-          ...s3Env(s3Stub),
-          PG_POOL_MAX: String(args.poolMax),
-          PG_CONNECTION_TIMEOUT_MS: String(args.connTimeoutMs),
-        }),
+    // 请求带的 Origin：目标是哪一个地址就是哪个 origin（同源校验拿它和
+    // 目标服务的 APP_ORIGIN 比）。
+    let appOrigin: string;
+    if (target === undefined) {
+      for (let index = 0; index < args.servers; index++) {
+        ports.push(await freePort());
+      }
+      appOrigin = `http://127.0.0.1:${ports[0] ?? 0}`;
+      // 桩要在起服务进程之前起好：子进程的环境变量指向它们（--target 模式
+      // 不起服务进程，也就不起桩）。
+      s3Stub = await startS3Stub();
+      apiStub = await startExternalApiStub();
+      console.log(`npm run build（APP_ORIGIN=${appOrigin}）……`);
+      const build = await run("npm", ["run", "build"], {
+        ...process.env,
+        APP_ORIGIN: appOrigin,
+      });
+      if (!build.ok) {
+        console.error(build.output);
+        throw new Error("npm run build 失败");
+      }
+      console.log(`生产构建完成，正在起 ${args.servers} 个服务进程……`);
+      for (const port of ports) {
+        servers.push(
+          await ProdServer.start(port, {
+            ...process.env,
+            NODE_ENV: "production",
+            HOST: "127.0.0.1",
+            PORT: String(port),
+            APP_ORIGIN: appOrigin,
+            SESSION_SECRET: sessionSecret,
+            DATABASE_URL: databaseUrl,
+            // AWS_SMS_* 假凭据：生产组装要求配齐必填项，不会真发短信。
+            AWS_SMS_REGION: "ap-southeast-2",
+            AWS_SMS_ACCESS_KEY_ID: "bench-fake",
+            AWS_SMS_SECRET_ACCESS_KEY: "bench-fake-secret",
+            AWS_SMS_ORIGINATION_IDENTITY: "bench-fake-pool",
+            // 地址补全与翻译的上游指向本进程的桩（假凭据打到桩，不连外网，
+            // 也不读宿主机 .env）。
+            ...addressFinderEnv(apiStub),
+            ...googleTranslateEnv(apiStub),
+            // Stripe 必填项给测试假值（缺了拒绝启动）；本压测不走收款路径。
+            STRIPE_SECRET_KEY: "sk_test_bench_fake",
+            STRIPE_PUBLISHABLE_KEY: "pk_test_bench_fake",
+            STRIPE_ALLOW_TEST_KEYS: "true",
+            STRIPE_WEBHOOK_SECRET: "whsec_bench_fake",
+            // PAYMENT_GATEWAY 是只给 Vitest 的替身开关，生产设非空值拒绝启动，
+            // 显式置空不受 shell 影响。
+            PAYMENT_GATEWAY: "",
+            // 银行账号加密密钥生产必填（#1380）。
+            BANK_ACCOUNT_ENCRYPTION_KEYS: PRODUCTION_BANK_ACCOUNT_KEYS,
+            // 照片走真实 S3PhotoStore，指向本进程的桩。
+            ...s3Env(s3Stub),
+            PG_POOL_MAX: String(args.poolMax),
+            PG_CONNECTION_TIMEOUT_MS: String(args.connTimeoutMs),
+          }),
+        );
+      }
+      console.log(
+        `生产服务就绪：${ports.map((port) => `http://127.0.0.1:${port}`).join("、")}`,
       );
+    } else {
+      appOrigin = target.origin;
     }
-    console.log(
-      `生产服务就绪：${ports.map((port) => `http://127.0.0.1:${port}`).join("、")}`,
-    );
+
+    // 每个请求打向哪里：本地起的每个服务进程一项（按序号轮流）；--target
+    // 时只有目标这一项，全部打向它。
+    const targets: readonly GrabRequestTarget[] = target === undefined
+      ? ports.map((port) => grabRequestTarget(undefined, port))
+      : [grabRequestTarget(target, 0)];
 
     // keep-alive 开（复现用）：socket 上限等于并发数，后一轮复用前一轮的
     // 空闲连接；关（默认）：每个请求新建连接（Connection: close）。
-    const agent = args.keepAlive
-      ? new Agent({
+    const agentOptions = args.keepAlive
+      ? {
           keepAlive: true,
           maxSockets: args.workers,
           maxFreeSockets: args.workers,
-        })
-      : new Agent({ keepAlive: false, maxSockets: Infinity });
+        }
+      : { keepAlive: false, maxSockets: Infinity };
+    const transports: GrabTransports = {
+      "http:": { agent: newAgent(false, agentOptions), request: httpRequest },
+      "https:": { agent: newAgent(true, agentOptions), request: httpsRequest },
+    };
     const seenSockets = new WeakSet<Socket>();
 
-    const somaxconn = await readFile("/proc/sys/net/core/somaxconn", "utf8")
-      .then((text) => text.trim())
-      .catch(() => "未知");
+    // accept 队列只在本地起服务时才看得到；--target 模式不采样，也不读 somaxconn。
+    const somaxconn = target === undefined
+      ? await readFile("/proc/sys/net/core/somaxconn", "utf8")
+          .then((text) => text.trim())
+          .catch(() => "未知")
+      : undefined;
     // 负载在开跑前一刻读：脚本自己刚跑完构建，启动时读到的只是它自己。
     const loadavg = () =>
       os.loadavg().map((value) => value.toFixed(2)).join(" / ");
@@ -969,23 +1302,26 @@ async function main(): Promise<number> {
           ? undefined
           : Math.round(performance.now() - lastRoundEndedAt);
       const sampler = startSampler(benchPool, datname);
-      const acceptSampler = startAcceptQueueSampler(ports);
+      // accept 队列读的是本机进程的 /proc/net/tcp，--target 模式做不了。
+      const acceptSampler = target === undefined
+        ? startAcceptQueueSampler(ports)
+        : undefined;
       const results = await fireGrabRound(
-        agent,
-        ports,
+        transports,
+        targets,
         job.id,
         roundCookies,
         appOrigin,
         seenSockets,
       );
       lastRoundEndedAt = performance.now();
-      await Promise.all([sampler.stop(), acceptSampler.stop()]);
+      await Promise.all([sampler.stop(), acceptSampler?.stop()]);
       const tally = printRound(
         label,
         results,
         idleBeforeMs,
         sampler.peaks,
-        acceptSampler.peak,
+        acceptSampler?.peak,
         somaxconn,
       );
       const keepAliveHeader = results.find(
@@ -1004,12 +1340,56 @@ async function main(): Promise<number> {
       );
       if (!tally.passed) {
         allPassed = false;
+        // 轮次不通过就按出现过的状态码给提示：403 / 400 是目标服务的
+        // APP_ORIGIN 对不上（运行时的 / 构建时的，见 targetHints）；本地起
+        // 的服务不会出这两种。
+        if (target !== undefined) {
+          for (const hint of targetHints(
+            results.map((result) => result.status),
+            appOrigin,
+          )) {
+            console.log(hint);
+          }
+        }
         // 500 和预期外的响应要看服务端日志；只是复用连接被重置时日志里没有东西。
         if (tally.counts.serverError > 0 || tally.counts.unexpected > 0) {
           printServerLogs(servers);
         }
       }
     };
+
+    // --target 预检：种完数据、签好 cookie 之后、第一轮之前，带第一个
+    // Worker 的会话 GET 一次目标的 /worker/jobs。不用抢单的 POST 探（那会
+    // 真抢掉一张单）；不过就带着原因退出，不然库或密钥对不上时只会看到一排
+    // 说不清的 unexpected。
+    if (target !== undefined) {
+      const address = grabRequestTarget(target, 0);
+      const probeAgent = newAgent(address.protocol === "https:", {
+        keepAlive: false,
+      });
+      let probe: TargetProbe;
+      try {
+        probe = await probeTarget(
+          transports[address.protocol],
+          probeAgent,
+          address,
+          cookies[0] ?? "",
+        );
+      } catch (error) {
+        console.error(
+          `--target 预检：目标连不上（${error instanceof Error ? error.message : String(error)}）。先确认目标服务已经起好，--target 的地址和端口对得上`,
+        );
+        return 1;
+      } finally {
+        void probeAgent.destroy();
+      }
+      const problem = probeProblem(probe);
+      if (problem !== undefined) {
+        console.error(problem);
+        return 1;
+      }
+      console.log(`--target 预检通过：GET ${target.origin}/worker/jobs 返回 200`);
+    }
 
     await runRound("第 1 轮 · 单人抢单", [cookies[0] ?? ""]);
     for (let round = 1; round <= args.rounds; round++) {
@@ -1019,7 +1399,9 @@ async function main(): Promise<number> {
       );
     }
 
-    void agent.destroy();
+    for (const transport of Object.values(transports)) {
+      void transport.agent.destroy();
+    }
     console.log(
       `结束：${allPassed ? "全部轮次通过" : "有不通过的轮次"}（退出码 ${allPassed ? 0 : 1}）；结束时负载（1 / 5 / 15 分钟）：${loadavg()}`,
     );
