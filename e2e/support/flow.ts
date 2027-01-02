@@ -6,6 +6,8 @@
 // 这里来。#232 起本文件还代 Worker / Requester 推进 Assignment（Grab、
 // Check-in、提交 / 重交 Completion Evidence、验收、打回）：这些页面的
 // UI 由 #235 / #238 / #239 补，落地后这里的推进函数逐步退役。
+import { randomUUID } from "node:crypto";
+
 import type {
   Assignment,
   Clock,
@@ -786,8 +788,12 @@ export async function approveVariationWithInboxE2e(
  * 申请页是 #495、还没落地，主链路由测试进程经真实仓库直接插入 pending
  * 申请；证件照片走与 Marketplace 同一个 S3 桩（e2ePhotoStore），
  * /photos/:ref（#496 的 Operator 分支）读同一个桩。许可号由调用方给
- * （带唯一后缀，断言按整串匹配不撞历史行；worker_credentials 每轮开跑
- * 都会被 TRUNCATE，只是保险）。
+ * （带唯一后缀，断言按整串匹配：同一轮里别的 spec 文件也往这张表造行，
+ * 表里不是只有本 spec 的数据）。id 用随机 UUID、不看墙钟：同一个 spec
+ * 里背靠背造两条时，两次调用只隔一次 put 和一次 insert，落在同一毫秒就
+ * 撞主键（#3967，守卫见 credential-id-same-millisecond.spec.ts）；开跑时
+ * 清表拦不住这种同一轮里的相撞。前缀 cred-e2e- 不改：审计记录显示的是
+ * id 的前 8 位，用例按它断言。
  */
 export async function submitE2eCredential(
   workerId: string,
@@ -796,7 +802,7 @@ export async function submitE2eCredential(
 ): Promise<WorkerCredential> {
   const photoRef = await e2ePhotoStore().put(PLACEHOLDER_PNG, "image/png");
   return repo.createWorkerCredential({
-    id: `cred-e2e-${Date.now().toString(36)}`,
+    id: `cred-e2e-${randomUUID()}`,
     workerId,
     typeId,
     licenceNumber,
