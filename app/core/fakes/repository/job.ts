@@ -58,15 +58,12 @@ function refundEntryShape(entry: {
   );
 }
 
-/** 存取都复制，避免调用方拿到 Map 里的原对象后改到内部状态。 */
 /** 退避状态读回时复制一份（时间也是新对象）：调用方改了不影响存储，与 PG 读回一致。 */
 function copyRefundDispatchAttempt(attempt: {
-  jobId: string;
   attempts: number;
   nextAttemptAt: Date;
   lastErrorKind: string;
   balanceRetryN: number;
-  updatedAt: Date;
 }): RefundDispatchAttempt {
   return {
     attempts: attempt.attempts,
@@ -76,6 +73,7 @@ function copyRefundDispatchAttempt(attempt: {
   };
 }
 
+/** 存取都复制，避免调用方拿到 Map 里的原对象后改到内部状态。 */
 export function copyJob(job: Job): Job {
   return {
     ...job,
