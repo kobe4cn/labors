@@ -4564,10 +4564,14 @@ export class PostgresRepository implements Repository {
     nextAttemptAt: Date;
     errorKind: string;
     at: Date;
-    balanceRetryNUsed?: number;
+    balanceRetryNUsed: number;
+    balanceInsufficient?: boolean;
   }): Promise<{ attempts: number }> {
     // 校验与 fake 共用同一份（写在碰库之前）：被拒时不写任何状态
     validateRefundDispatchAttemptInput(input);
+    // 换键计数写入值的下限（#3776）：这次用的那把键，余额不足再 +1
+    const balanceRetryFloor =
+      input.balanceRetryNUsed + (input.balanceInsufficient ? 1 : 0);
     // 一条语句完成「累加并覆盖」：没有行插入 attempts = 1，已有行在
     // 原次数上 +1（不是照 excluded 的 1 覆盖，那会重置次数），并覆盖
     // 下次时间、错误类别与更新时刻，返回累加后的次数给调用方算下一次
@@ -4580,12 +4584,8 @@ export class PostgresRepository implements Repository {
         attempts: 1,
         nextAttemptAt: input.nextAttemptAt,
         lastErrorKind: input.errorKind,
-        // 余额不足的换键计数（#3776）：没有行时是「用的那把 + 1」，不是
-        // 余额不足从 0 起
-        balanceRetryN:
-          input.balanceRetryNUsed === undefined
-            ? 0
-            : input.balanceRetryNUsed + 1,
+        // 换键计数（#3776）：没有行时就是这次的下限
+        balanceRetryN: balanceRetryFloor,
         updatedAt: input.at,
       })
       .onConflictDoUpdate({
@@ -4596,14 +4596,9 @@ export class PostgresRepository implements Repository {
           jobId: input.jobId,
           nextAttemptAt: input.nextAttemptAt,
           lastErrorKind: input.errorKind,
-          // 按用的那把键取大，不在已有的计数上 +1（见端口注释：并发的
-          // 过期进程拿到旧键的余额不足，不能把计数推过没试过的键）；不
-          // 是余额不足就不进 SET，原样保留
-          ...(input.balanceRetryNUsed === undefined
-            ? {}
-            : {
-                balanceRetryN: sql`GREATEST(${schema.refundDispatchAttempts.balanceRetryN}, ${input.balanceRetryNUsed + 1})`,
-              }),
+          // 键只能往前推（见端口注释）：不管是不是余额不足都取大，不在已有
+          // 的计数上 +1，也不往回退
+          balanceRetryN: sql`GREATEST(${schema.refundDispatchAttempts.balanceRetryN}, ${balanceRetryFloor})`,
           updatedAt: input.at,
         },
       })
@@ -4649,13 +4644,12 @@ export class PostgresRepository implements Repository {
     if (plausible.length === 0) {
       return result;
     }
-    // 一条 SQL（#1101）：主键就是 ledger_entry_id，一条分录至多一行
+    // 一条 SQL（#1101）：主键就是 ledger_entry_id，一条分录至多一行。id
+    // 绑成一个 text[] 参数（inTextArray，#3860）
     const rows = await this.db
       .select(refundDispatchAttemptColumns)
       .from(schema.refundDispatchAttempts)
-      .where(
-        inArray(schema.refundDispatchAttempts.ledgerEntryId, plausible),
-      );
+      .where(inTextArray(schema.refundDispatchAttempts.ledgerEntryId, plausible));
     for (const row of rows) {
       // 与 get 同口径：没有下次时间的行按没记过处理，不返回；错误类别是
       // text 列、record 时必写非空串，类型上的可空收窄掉

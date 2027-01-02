@@ -468,7 +468,8 @@ export class InMemoryJobStore
     nextAttemptAt: Date;
     errorKind: string;
     at: Date;
-    balanceRetryNUsed?: number;
+    balanceRetryNUsed: number;
+    balanceInsufficient?: boolean;
   }): Promise<{ attempts: number }> {
     // 与 PG 共用同一份校验（写在碰存储之前）：被拒时不留任何状态
     validateRefundDispatchAttemptInput(input);
@@ -480,12 +481,12 @@ export class InMemoryJobStore
       attempts,
       nextAttemptAt: new Date(input.nextAttemptAt.getTime()),
       lastErrorKind: input.errorKind,
-      // 余额不足时按用的那把键取大（#3776，同 PG 的 GREATEST），别的
-      // 失败沿用已存的计数
-      balanceRetryN:
-        input.balanceRetryNUsed === undefined
-          ? (existing?.balanceRetryN ?? 0)
-          : Math.max(existing?.balanceRetryN ?? 0, input.balanceRetryNUsed + 1),
+      // 键只能往前推（#3776 人审，同 PG 的 GREATEST）：不管是不是余额
+      // 不足都按这次的下限取大，不往回退
+      balanceRetryN: Math.max(
+        existing?.balanceRetryN ?? 0,
+        input.balanceRetryNUsed + (input.balanceInsufficient ? 1 : 0),
+      ),
       updatedAt: new Date(input.at.getTime()),
     });
     return { attempts };

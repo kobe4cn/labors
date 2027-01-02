@@ -111,6 +111,7 @@ import {
   JobPhotosAlreadySavedError,
   OrganizationNzbnTakenError,
   RefundAlreadyCompletedError,
+  RefundBalanceInsufficientError,
 } from "../core/ports";
 import { repositoryContract } from "../core/repository-contract";
 import { createChat } from "../core/chat";
@@ -5181,6 +5182,277 @@ describePg("claimJobRefundedNotice 与两进程并发派发（PG，#3298）", ()
 // + 剩余差额 0；发单方详情同口径抵扣后三行全部已退。单侧行为 InMemory
 // 已覆盖（refund-dispatch.test.ts 的 #3717 用例），这里只补三处串起来
 // 的一致性。只测不改：三处不一致就是前面子票的缺陷。
+describePg("多来源分录的换键计数：键只往前推，整条退完才清退避记录（PG，#3776 人审 N1）", () => {
+  let pool: Pool;
+  let repo: PostgresRepository;
+  // 分录产生的时刻与三轮派发的时间（第 2 轮是第 1 轮的 10 秒退避到点）
+  const ENTRY_AT = new Date("2026-06-02T09:30:00.000Z");
+  const ROUND_1_AT = new Date("2026-06-02T10:00:00.000Z");
+  const ROUND_2_AT = new Date("2026-06-02T10:00:10.000Z");
+  const ROUND_3_AT = new Date("2026-06-02T10:00:30.000Z");
+
+  beforeAll(async () => {
+    pool = new Pool({ connectionString: pgTestUrl() });
+    await runMigrations(pool);
+    repo = new PostgresRepository(pool);
+  });
+
+  beforeEach(async () => {
+    await truncateAll(pool);
+  });
+
+  afterEach(() => {
+    vi.restoreAllMocks();
+  });
+
+  afterAll(async () => {
+    await pool.end();
+  });
+
+  /**
+   * Top-up X（实收 1_262）在前、首次付款 Y 在后的分录 2_000（拆成
+   * X 1_262 + Y 738），跑完第 1 轮：X 用原键被答余额不足，换键计数推到
+   * 1。之后网关不再报余额不足（X 原键上缓存的拒绝还在，同 Stripe）
+   */
+  async function afterRoundOne(payments: FakePaymentGateway) {
+    const initial = await payments.createPaymentIntent({
+      jobId: "job-n1",
+      amount: 10_500,
+    });
+    await payments.succeed(initial.id);
+    const job = await repo.saveJobAwaitingPayment(openJob("多来源分录"), {
+      price: 10_000,
+      fee: 500,
+    });
+    await repo.setJobPaymentIntent(job.id, initial.id);
+    expect(await repo.settleJobPayment(job.id, "succeeded", [])).toBe(true);
+    // Top-up 在分录产生之前生效：分录按来源拆着退
+    const topUp = await repo.savePendingTopUp({
+      jobId: job.id,
+      kind: "price_change",
+      newPrice: 11_200,
+      amount: 1_200,
+      fee: 62,
+    });
+    const topUpIntent = await payments.createTopUpPaymentIntent({
+      jobId: job.id,
+      topUpId: topUp.id,
+      amount: 1_262,
+    });
+    await payments.succeed(topUpIntent.id);
+    await repo.setTopUpPaymentIntent(topUp.id, topUpIntent.id);
+    await repo.applyTopUpPriceChange(
+      topUp.id,
+      { status: "open", price: 10_000 },
+      [],
+      new Date(ENTRY_AT.getTime() - 60_000),
+    );
+    const entry = await repo.appendLedgerEntry({
+      at: ENTRY_AT,
+      from: `SECURED:${job.id}`,
+      to: "REQUESTER:requester-1",
+      amount: 2_000,
+      jobId: job.id,
+      memo: "Refund Secured Amount",
+    });
+    payments.rejectRefundsFor(
+      topUpIntent.id,
+      new RefundBalanceInsufficientError("balance_insufficient"),
+    );
+    const notifier = new FakeNotifier();
+    const error = vi.spyOn(console, "error").mockImplementation(() => {});
+    const refund = vi.spyOn(payments, "refund");
+    /** 某个来源第 n 把键：n = 0 是原键 */
+    const keyOf = (paymentIntentId: string, n: number) =>
+      `${entry.id}:${paymentIntentId}${n > 0 ? `:b${n}` : ""}`;
+    /** 调网关的入参，按调用顺序：[PI, 金额, 幂等键] */
+    const calls = () =>
+      refund.mock.calls.map(([input]) => [
+        input.paymentIntentId,
+        input.amount,
+        input.idempotencyKey,
+      ]);
+    /** 网关侧真实建出的退款：[PI, 金额, 幂等键]，按建出的顺序 */
+    const gatewayRefunds = () =>
+      payments.refunds.map((item) => [
+        item.paymentIntentId,
+        item.amount,
+        item.idempotencyKey,
+      ]);
+    /** 账上落了的 parts：[PI, 金额] */
+    const parts = async () =>
+      (await repo.listGatewayRefundParts([job.id])).map((part) => [
+        part.paymentIntentId,
+        part.amount,
+      ]);
+    const runAt = (at: Date) =>
+      refundDispatchRule({ repo, payments, notifier })(at);
+
+    // 第 1 轮：只有 X 用原键调了一次，被答余额不足
+    await runAt(ROUND_1_AT);
+    expect(calls()).toEqual([[topUpIntent.id, 1_262, keyOf(topUpIntent.id, 0)]]);
+    expect(await repo.getRefundDispatchAttempt(entry.id)).toEqual({
+      attempts: 1,
+      nextAttemptAt: ROUND_2_AT,
+      lastErrorKind: "balance_insufficient",
+      balanceRetryN: 1,
+    });
+    // 充值：网关不再报余额不足
+    payments.clearRefundRejections();
+    return {
+      jobId: job.id,
+      entryId: entry.id,
+      topUpIntentId: topUpIntent.id,
+      initialIntentId: initial.id,
+      notifier,
+      error,
+      refund,
+      keyOf,
+      calls,
+      gatewayRefunds,
+      parts,
+      runAt,
+    };
+  }
+
+  /** 两种情形里整条分录退完之后应有的样子：网关与账上各一笔、键不回退 */
+  async function expectEachSourceRefundedOnce(
+    probe: Awaited<ReturnType<typeof afterRoundOne>>,
+  ) {
+    const { topUpIntentId, initialIntentId, keyOf } = probe;
+    const xKey1 = keyOf(topUpIntentId, 1);
+    const yKey1 = keyOf(initialIntentId, 1);
+    // 网关上每个来源只有一笔退款，都是 :b1 那把键建出来的：Y 的原键从
+    // 没用过（第 1 轮失败的是 X）
+    expect(probe.gatewayRefunds()).toEqual([
+      [topUpIntentId, 1_262, xKey1],
+      [initialIntentId, 738, yKey1],
+    ]);
+    expect(await probe.parts()).toEqual([
+      [topUpIntentId, 1_262],
+      [initialIntentId, 738],
+    ]);
+    // 整条分录退完，退避记录才清掉
+    expect(await repo.getRefundDispatchAttempt(probe.entryId)).toBeNull();
+    // 没转失败：没有 refund-failed 告警
+    expect(
+      probe.error.mock.calls
+        .map(([message]) => String(message))
+        .filter((line) => line.startsWith("[ops-alert] refund-failed")),
+    ).toEqual([]);
+    expect(
+      probe.notifier.items.map((item) => ({
+        userId: item.userId,
+        event: item.event,
+      })),
+    ).toEqual([
+      { userId: "requester-1", event: { kind: "jobRefunded", jobId: probe.jobId } },
+    ]);
+  }
+
+  it("X 用 :b1 退成后，Y 用 :b1 在网关上已退成但调用超时：退避记录留在计数 1，下一轮 Y 仍用 :b1 重放补落记录；X、Y 在网关上各只有一笔退款", async () => {
+    const payments = new FakePaymentGateway();
+    const probe = await afterRoundOne(payments);
+    const { topUpIntentId, initialIntentId, keyOf, entryId, jobId } = probe;
+    const xKey1 = keyOf(topUpIntentId, 1);
+    const yKey1 = keyOf(initialIntentId, 1);
+    const roundOne = [topUpIntentId, 1_262, keyOf(topUpIntentId, 0)];
+
+    // 第 2 轮：X 用 :b1 退成、落 part。Y 用 :b1 在网关上也建出了退款，
+    // 但调用方拿到的是超时（钱可能其实已经退出去）
+    const realRefund = FakePaymentGateway.prototype.refund;
+    let timedOut = false;
+    probe.refund.mockImplementation(async (input) => {
+      const result = await realRefund.call(payments, input);
+      if (input.paymentIntentId === initialIntentId && !timedOut) {
+        timedOut = true;
+        throw new Error("gateway timeout");
+      }
+      return result;
+    });
+    await probe.runAt(ROUND_2_AT);
+    expect(probe.calls()).toEqual([
+      roundOne,
+      [topUpIntentId, 1_262, xKey1],
+      [initialIntentId, 738, yKey1],
+    ]);
+    // 账上只落了 X 的 part；Y 在网关上有一笔、账上还没有
+    expect(await probe.parts()).toEqual([[topUpIntentId, 1_262]]);
+    expect(
+      probe.error.mock.calls.map(([message]) => String(message)),
+    ).toContain(
+      `refund dispatch failed for entry ${entryId} (job ${jobId}, paymentIntent ${initialIntentId}): Error`,
+    );
+    // X 落了 part 不能把整条分录的退避记录清掉（Y 还没退完）；Y 的超时
+    // 重新记的这一行，换键计数也必须还在 1——落回 0 的话下一轮 Y 会用
+    // 从没用过的原键，而 :b1 那笔钱已经退了
+    expect(await repo.getRefundDispatchAttempt(entryId)).toEqual({
+      attempts: 2,
+      nextAttemptAt: ROUND_3_AT,
+      lastErrorKind: "Error",
+      balanceRetryN: 1,
+    });
+
+    // 第 3 轮：只重试 Y，用的还是 :b1——网关重放那笔已建出的退款
+    await probe.runAt(ROUND_3_AT);
+    expect(probe.calls()).toEqual([
+      roundOne,
+      [topUpIntentId, 1_262, xKey1],
+      [initialIntentId, 738, yKey1],
+      [initialIntentId, 738, yKey1],
+    ]);
+    await expectEachSourceRefundedOnce(probe);
+  });
+
+  it("X 用 :b1 退成后，Y 用 :b1 在网关上退成了、但落 part 失败：退避记录不清，下一轮 Y 仍用 :b1 重放补落记录；X、Y 在网关上各只有一笔退款", async () => {
+    const payments = new FakePaymentGateway();
+    const probe = await afterRoundOne(payments);
+    const { topUpIntentId, initialIntentId, keyOf, entryId, jobId } = probe;
+    const xKey1 = keyOf(topUpIntentId, 1);
+    const yKey1 = keyOf(initialIntentId, 1);
+    const roundOne = [topUpIntentId, 1_262, keyOf(topUpIntentId, 0)];
+
+    // 第 2 轮：X 的 part 落库成功；Y 在网关上退成了，轮到它落 part 时
+    // 数据库报错（X 那次放行，Y 那次失败）
+    const realRecord = repo.recordGatewayRefundPart.bind(repo);
+    vi.spyOn(repo, "recordGatewayRefundPart")
+      .mockImplementationOnce((input) => realRecord(input))
+      .mockRejectedValueOnce(new Error("db down"));
+    await probe.runAt(ROUND_2_AT);
+    expect(probe.calls()).toEqual([
+      roundOne,
+      [topUpIntentId, 1_262, xKey1],
+      [initialIntentId, 738, yKey1],
+    ]);
+    expect(await probe.parts()).toEqual([[topUpIntentId, 1_262]]);
+    expect(
+      probe.error.mock.calls.map(([message]) => String(message)),
+    ).toContain(
+      `refund succeeded but record failed for entry ${entryId} (job ${jobId}, paymentIntent ${initialIntentId}, reference ${payments.refunds[1]?.reference}): Error`,
+    );
+    // X 落了 part 不能把整条分录的退避记录清掉：Y 的 :b1 那笔钱已经退
+    // 了，记录一清，下一轮 Y 就按计数 0 用从没用过的原键再退一次。这
+    // 种情形没有新的失败可记，全靠这一行没被清
+    expect(await repo.getRefundDispatchAttempt(entryId)).toEqual({
+      attempts: 1,
+      nextAttemptAt: ROUND_2_AT,
+      lastErrorKind: "balance_insufficient",
+      balanceRetryN: 1,
+    });
+
+    // 第 3 轮（下次时间已过）：只重试 Y，用的还是 :b1——网关重放那笔
+    // 已建出的退款
+    await probe.runAt(ROUND_3_AT);
+    expect(probe.calls()).toEqual([
+      roundOne,
+      [topUpIntentId, 1_262, xKey1],
+      [initialIntentId, 738, yKey1],
+      [initialIntentId, 738, yKey1],
+    ]);
+    await expectEachSourceRefundedOnce(probe);
+  });
+});
+
 describePg("网关外退款后取消：三处金额一致（PG，#3719）", () => {
   let pool: Pool;
   let repo: PostgresRepository;
