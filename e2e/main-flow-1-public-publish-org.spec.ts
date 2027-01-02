@@ -1,10 +1,12 @@
-// 主链路 e2e 第 1 段（共 3 段，#3974）：未登录能看的页面、发布页与
-// Organization。原 main-flow.spec.ts 的第 1–52 条用例，正文未改。三个文件
-// 按字母序 = 原来的用例顺序：本文件 → main-flow-2-4-core.spec.ts（核心流程）
-// → main-flow-5-warranty-identity-audit.spec.ts（质保、定位、身份核验、审计）。
+// 主链路 e2e 第 1 段（共 4 段，#3974）：未登录能看的页面、发布页与
+// Organization。原 main-flow.spec.ts 的第 1–52 条用例，正文未改。四个文件
+// 按字母序 = 原来的用例顺序：本文件 →
+// main-flow-2-first-job-grab-chat.spec.ts（第一张 Job 的发布、抢单、通知、
+// 聊天）→ main-flow-3-4-core.spec.ts（核心流程）→
+// main-flow-5-warranty-identity-audit.spec.ts（质保、定位、身份核验、审计）。
 // 各文件都能在新库上单独跑；共用的手机号常量和 helper 在
-// support/main-flow-shared.ts。整条主链路的说明见 main-flow-2-4-core.spec.ts
-// 文件头。
+// support/main-flow-shared.ts。整条主链路的说明见
+// main-flow-3-4-core.spec.ts 文件头。
 //
 // 本文件只有 requester-1 一个会话：beforeAll 只建 context，登录仍在正文的
 // 用例里（未登录断言排在他前面）。
@@ -78,7 +80,7 @@ function accountRevalidate(page: Page) {
   );
 }
 
-test.describe.serial("主链路（1/3）：未登录页、发布页与 Organization", () => {
+test.describe.serial("主链路（1/4）：未登录页、发布页与 Organization", () => {
   let requesterPage: Page | undefined;
 
   test.beforeAll(async ({ browser }) => {

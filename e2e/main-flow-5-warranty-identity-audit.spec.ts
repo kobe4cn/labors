@@ -1,9 +1,10 @@
-// 主链路 e2e 第 3 段（共 3 段，#3974）：质保队列、签到定位、身份核验、审计。
-// 原 main-flow.spec.ts 的第 328–387 条用例，顺序和断言未改。三个文件按字母序 =
-// 原来的用例顺序：main-flow-1-public-publish-org.spec.ts →
-// main-flow-2-4-core.spec.ts → 本文件。各文件都能在新库上单独跑；共用的
-// 手机号常量和 helper 在 support/main-flow-shared.ts。整条主链路的说明见
-// main-flow-2-4-core.spec.ts 文件头。
+// 主链路 e2e 第 4 段（共 4 段，#3974）：质保队列、签到定位、身份核验、审计。
+// 原 main-flow.spec.ts 的第 328–387 条用例，顺序和断言未改。四个文件按字母序
+// = 原来的用例顺序：main-flow-1-public-publish-org.spec.ts →
+// main-flow-2-first-job-grab-chat.spec.ts → main-flow-3-4-core.spec.ts →
+// 本文件。各文件都能在新库上单独跑；共用的手机号常量和 helper 在
+// support/main-flow-shared.ts。整条主链路的说明见
+// main-flow-3-4-core.spec.ts 文件头。
 //
 // 原来下面几个会话由前两段登好、本文件的用例直接复用；单独跑本文件时没有
 // 前两段，由 beforeAll 登录（正文里「落在 /login 才补登录」留作兜底）。
@@ -288,7 +289,7 @@ function warrantyAuditRow(page: Page, claimId: string, actionLabel: string) {
     });
 }
 
-test.describe.serial("主链路（3/3）：质保、定位、身份核验与审计", () => {
+test.describe.serial("主链路（4/4）：质保、定位、身份核验与审计", () => {
   let requesterPage: Page | undefined;
   let workerPage: Page | undefined;
   let worker2Page: Page | undefined;
