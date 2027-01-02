@@ -247,7 +247,9 @@ export class JobPhotosAlreadySavedError extends Error {
  * 从 pending、applied 或 void 转（作废与退款都可能发生在到账前或到账
  * 后；void → refunded 是「到账不能生效就退回」：作废过的补付事后才
  * 到账，#2038、#1987）。转过的不再变：pending / applied 都到不了已
- * 终态的行，refunded 也转不回 void。
+ * 终态的行，refunded 也转不回 void；唯一的例外是生效过的 refunded
+ * 撤回 applied（revertTopUpRefund，#3952：标成 refunded 之后那笔退款
+ * 才在网关失败，钱实际没退回去）。
  */
 export type TopUpStatus = "pending" | "applied" | "void" | "refunded";
 
@@ -708,13 +710,32 @@ export interface JobRepository {
    * 来源退）：status 是 pending、applied 或 void 时转 refunded、写入
    * refundReference 并返回 true——void 允许转是因为「到账不能生效就
    * 退回」（ADR 0018）：作废过的补付事后才到账，钱不能留在平台
-   * （#1987）。refunded 是终态：已 refunded 的、id 不存在（含形状非
-   * 法）返回 false，什么都不写。网关退款失败时调用方不调本方法，状
-   * 态保持原样、下次重投再试（#1987）。只改状态、退款凭据与
-   * updated_at：生效过的 Top-up 的 appliedAt 原样保留，它仍是已生效
-   * 的资金来源（#3779）。
+   * （#1987）。refunded 对本方法是终态：已 refunded 的、id 不存在
+   * （含形状非法）返回 false，什么都不写。网关退款失败时调用方不调
+   * 本方法，状态保持原样、下次重投再试（#1987）。只改状态、退款凭据
+   * 与 updated_at：生效过的 Top-up 的 appliedAt 原样保留，它仍是已
+   * 生效的资金来源（#3779）。标成 refunded 之后网关才报这笔退款失败
+   * 的，由 revertTopUpRefund 撤回（#3952）。
    */
   markTopUpRefunded(id: string, refundReference: string): Promise<boolean>;
+  /**
+   * 把标错的 refunded 撤回 applied（#3952）：退款先成功、补付被标成
+   * refunded，之后这笔退款在网关转成 failed / canceled——钱实际没退
+   * 回去。只对生效过的 refunded 起作用（status 是 refunded 且
+   * appliedAt 非空）：转回 applied、清掉 refundReference、返回 true；
+   * appliedAt 原样（它仍是生效时间），updatedAt 刷新。其余一律返回
+   * false、什么都不写：不是 refunded 的、从没生效过的 refunded
+   * （appliedAt 为空——pending / void 直接转来的，钱没进过账，撤回会
+   * 让它被当成已生效的补付再退一次）、id 不存在（含形状非法）。撤回
+   * 后一律是 applied，不记它标 refunded 之前是 applied 还是生效后作废
+   * 的 void。
+   *
+   * 不写账本分录：撤回只是把状态改回「这笔钱还在平台上」，之后
+   * Abandonment 写退款分录（abandonmentVariationRefundEntries 只认
+   * applied）时自然会算上它。条件更新，重放幂等：已撤回的再撤回返回
+   * false。
+   */
+  revertTopUpRefund(id: string): Promise<boolean>;
   /**
    * Price Change 的 Top-up 到账生效（#1985，ADR 0018）：一个事务里
    * 完成「Job 改成这笔 Top-up 的 newPrice、追加给定的账本分录、

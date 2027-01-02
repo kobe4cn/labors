@@ -2937,6 +2937,29 @@ export class PostgresRepository implements Repository {
     return this.transitionTopUp(id, "refunded", { refundReference });
   }
 
+  // 生效过的 refunded 撤回 applied（#3952）：一条条件 UPDATE，写法同
+  // transitionTopUp——只有 status 是 refunded 且 applied_at 非空的行才改
+  //（从没生效过的 refunded 不动：钱没进过账，撤回会让它被当成已生效的
+  // 补付再退一次）。不走 transitionTopUp：它的目标只有 void / refunded，
+  // 退款凭据是往列里写值，置空要单独写。applied_at 不碰，updated_at 刷
+  // 新；并发的两次撤回里后拿到行锁的那次更新 0 行、返回 false。
+  async revertTopUpRefund(id: string): Promise<boolean> {
+    // 同 getTopUp（#325）：非法形状按「不存在」处理。
+    if (!isPlausibleId(id)) return false;
+    const rows = await this.db
+      .update(schema.topUps)
+      .set({ status: "applied", refundReference: null, updatedAt: new Date() })
+      .where(
+        and(
+          eq(schema.topUps.id, id),
+          eq(schema.topUps.status, "refunded"),
+          isNotNull(schema.topUps.appliedAt),
+        ),
+      )
+      .returning({ id: schema.topUps.id });
+    return rows.length > 0;
+  }
+
   // void / refunded 共用的转移（#1985）：一条条件 UPDATE，returning 有
   // 行才算本次生效（写法同 hideFailedJob）；并发的两次转移里，后拿到
   // 行锁的那次条件重估后更新 0 行、返回 false，不会把终态改回去。允
