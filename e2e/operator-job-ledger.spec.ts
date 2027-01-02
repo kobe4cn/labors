@@ -344,8 +344,9 @@ test.describe.serial("工单资金流水页（#2822）", () => {
     await ensureUser(GENERAL);
     await ensureUser(WORKER_A);
     await ensureUser(WORKER_B);
-    // users.lang 跨轮保留：上一轮停在中文界面时，本轮第 1 条用例起的
-    // 英文断言（入口链接、表头、合计标签）会红，先拨回英文。
+    // users.lang 跨轮保留：正常跑完一轮时最后一个财务用例已切回英文，
+    // 这行只在上一轮中途失败、停在中文界面时起作用——那时本轮第 1 条
+    // 用例起的英文断言（入口链接、表头、合计标签）会红，先把账号拨回英文。
     await repo.updateUserLang(FINANCE.id, "en");
     await repo.saveWorkerBankAccount(
       { userId: WORKER_A.id, ...WORKER_A.bank },
