@@ -7810,6 +7810,70 @@ test.describe.serial("主链路", () => {
         ),
       ).toBeVisible();
 
+      // 1b. 票面 Browser check（#3828）：No-show 单打开取消确认框后，另一个
+      //     标签页先重新放出，回原页确认取消 → 409，冲突提示恰好一条；刷新
+      //     后徽章是 Waiting for a worker，库里 open、没有退款分录。
+      const staleJob = await publishE2eJob(
+        requester.id,
+        "E2E 3828 no-show stale cancel",
+      );
+      const staleGrabber = await repo.createUser({
+        phone: "+64210003828",
+        role: "worker",
+      });
+      const staleAssignment = await grab(staleGrabber.id, staleJob.id);
+      const staleMoved = await pool.query(
+        "update jobs set time_window_start = now() - interval '2 hours', time_window_end = now() + interval '3 hours' where id = $1",
+        [staleJob.id],
+      );
+      expect(staleMoved.rowCount).toBe(1);
+      await noShowRule({ repo: rawRepo, notifier: new FakeNotifier() })(
+        new Date(),
+      );
+      expect(
+        (await repo.getAssignment(staleAssignment.id))?.noShowAt,
+      ).toBeInstanceOf(Date);
+      await page.goto(`/requester/jobs/${staleJob.id}`);
+      await page
+        .getByRole("button", { name: "Cancel and refund in full" })
+        .click();
+      const staleDialog = page.getByRole("dialog");
+      await expect(staleDialog).toBeVisible();
+      const otherTab = await context.newPage();
+      await otherTab.goto(`/requester/jobs/${staleJob.id}`);
+      await otherTab
+        .getByRole("button", { name: "Re-release to other workers" })
+        .click();
+      await expect(
+        otherTab
+          .getByRole("heading", { level: 1 })
+          .getByText("Waiting for a worker", { exact: true }),
+      ).toBeVisible();
+      await otherTab.close();
+      const staleCancelResponse = page.waitForResponse(
+        (response) =>
+          response.request().method() === "POST" &&
+          response.url().includes(`/requester/jobs/${staleJob.id}`),
+      );
+      await staleDialog.getByRole("button", { name: "Cancel job" }).click();
+      expect((await staleCancelResponse).status()).toBe(409);
+      const staleAlert = page
+        .getByRole("alert")
+        .filter({ hasText: "since you opened this page" });
+      await expect(staleAlert).toHaveCount(1);
+      await page.reload();
+      await expect(
+        badge.getByText("Waiting for a worker", { exact: true }),
+      ).toBeVisible();
+      expect((await repo.getJob(staleJob.id))?.status).toBe("open");
+      expect(
+        (await repo.listLedgerEntries()).filter(
+          (entry) =>
+            entry.jobId === staleJob.id &&
+            entry.to === `REQUESTER:${requester.id}`,
+        ),
+      ).toHaveLength(0);
+
       // 2. open 的单同时 POST 降价到 80 与取消：都不 500、至少一个成功；
       //    刷新后页面不是错误页，Job price 等于库里当前价格。
       const openJob = await publishE2eJob(requester.id, "E2E 3134 price race");
