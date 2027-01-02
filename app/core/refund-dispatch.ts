@@ -1464,9 +1464,9 @@ export function refundDispatchRule(deps: {
       // 吸收（≤ 额度）的 Job 算退完，补进 refundedJobs 照常发
       // jobRefunded；分录全是 shortfall 的 Job 原本不会进 refundedJobs，
       // 由这里补。没吸收完的（部分吸收、pending 未确认、登记过的网关外
-      // 退款不算额度）加回 blockedJobs，不发。recordedReferences 是开轮
-      // 读的数据加轮中实时登记的落库记录，outcomes.shortfalls 也来自开轮
-      // 那次 listGatewayRefundOutcomes（本轮写的差额在 shortfallByJob 里）
+      // 退款不算额度）加回 blockedJobs，不发。已落库差额来自开轮那次
+      // listGatewayRefundOutcomes（本轮写的差额在 shortfallByJob 里）；
+      // 判断用的额度与 reference 在轮末现读（见下）
       if (shortfallByJob.size > 0) {
         // 已落库差额按 jobId → PI 预先汇总一次
         const recordedShortfallByJob = new Map<string, Map<string, Cents>>();
@@ -1483,17 +1483,31 @@ export function refundDispatchRule(deps: {
           );
           recordedShortfallByJob.set(record.jobId, byIntent);
         }
-        // 额度用的网关外退款事件在轮末重读一次（#3963）：重读结果只交给
-        // 下面这一处吸收判断，封顶口径和 countedExternalRefundIds 照旧用
-        // 开轮的 gatewayRefundEvents。堵的是漏发的竞态：开轮时网关外退款
-        // 还在 pending，它的 succeeded 在开轮之后、写差额之前提交——那时
+        // 吸收判断用的三样数据在轮末各现读一次（#3963，#3979）：网关外
+        // 退款事件、落库退款与拆分（只取 reference）。一轮各一条 SQL、
+        // 一次带上本轮出差额的全部 Job（#1101），不按 Job 逐个查；PI 取
+        // 本轮出差额与已落库差额涉及的并集。结果只交给下面这一处吸收
+        // 判断，封顶口径和 countedExternalRefundIds 照旧用开轮的
+        // gatewayRefundEvents。
+        // 事件重读堵的是漏发的竞态（#3963）：开轮时网关外退款还在
+        // pending，它的 succeeded 在开轮之后、写差额之前提交——那时
         // webhook 入口读不到差额（shortfalls 为空）直接返回，这里再按开轮
         // 数据判「没吸收完」就两边都不发。重读没看到它的 succeeded，说明
         // 它是在重读之后提交的，webhook 入口读 outcomes 时差额都已落库，
         // 由那边发；两边都发由占位去重（#3369：宁可重复、不可漏发）。
-        // PI 取本轮出差额与已落库差额涉及的并集，一轮最多多一条 SQL
-        // （#1101），不按 Job 逐个查。重读单独兜住：失败只记日志（带
-        // PI，不带金额和错误 message），退回开轮数据判断
+        // reference 现读堵的是提前发（#3979）：recordedReferences 是开轮
+        // 数据加本轮补落，财务在轮中把一笔 succeeded 的网关外退款 E 登记
+        // 到别的分录后，E 的钱已经记在那条分录上、不能再吸收这里的差额，
+        // 按旧的 reference 它却还算额度，差额会被判成「已吸收」而提前发。
+        // 所以 reference 用现读结果与 recordedReferences 的并集：并集只会
+        // 多排除事件、额度只会变小，方向偏保守。recordedReferences 本身
+        // 不动（封顶与补落候选还在用）；现读的 shortfalls 已经包含本轮写
+        // 的差额，不进合计，否则重复计算会变成永远漏发。
+        // 残余窗口：现读之后、占位之前才提交的登记本轮看不到，仍按登记
+        // 前的 reference 判断——多算额度，方向是提前发。登记与派发轮同在
+        // exclusive("advance") 锁内，轮中提交不了，派发轮实际碰不到；
+        // webhook 入口不进锁，读与占位之间有同样的窗口，那边碰得到。
+        // 读侧没有事务，本票不处理（#3985）。
         const absorptionIntentIds = new Set<string>();
         for (const byIntent of shortfallByJob.values()) {
           for (const intentId of byIntent.keys()) {
@@ -1505,21 +1519,46 @@ export function refundDispatchRule(deps: {
             absorptionIntentIds.add(intentId);
           }
         }
-        let absorptionEvents = gatewayRefundEvents;
+        // 重读单独兜住，任一读失败即不发（#3979）：只记一行日志（带 PI，
+        // 不带金额和错误 message），本轮所有出差额的 Job 都当没吸收，不
+        // 退回开轮数据判断——开轮的 reference 同样可能过期（上面的提前发
+        // 在重读之前就有），读不到就不发。代价是漏发：之后只靠 webhook
+        // 入口在这个 PI 上 pending → succeeded 的事件补发。正好撞上
+        // 「succeeded 在开轮之后、写差额之前提交」那个竞态的轮次，两边
+        // 都不发，漏一条 jobRefunded；开轮时网关外退款已经 succeeded、
+        // 之后没有新事件的也补不回来。这是已知缺口，与 #3369 的 decided
+        // 里「占位成功后、发送前进程崩溃会漏发」同一类：都取宁可漏发、
+        // 不可提前发。webhook 入口同样是先读后判、且不在锁里：差额还没
+        // 落库时读到 shortfalls 为空就不发，也只是漏发，由这里的重读补上。
+        const absorptionJobIds = [...shortfallByJob.keys()];
+        // undefined 表示任一读失败
+        let externalByIntent: Map<string, Cents> | undefined;
         try {
-          absorptionEvents = await deps.repo.listExternalGatewayRefundEvents([
-            ...absorptionIntentIds,
+          const [outcomes, parts, events] = await Promise.all([
+            deps.repo.listGatewayRefundOutcomes(absorptionJobIds),
+            deps.repo.listGatewayRefundParts(absorptionJobIds),
+            deps.repo.listExternalGatewayRefundEvents([
+              ...absorptionIntentIds,
+            ]),
           ]);
+          const absorptionReferences = new Set(recordedReferences);
+          for (const record of [...outcomes.refunds, ...parts]) {
+            absorptionReferences.add(record.reference);
+          }
+          externalByIntent = succeededExternalByIntent(
+            events,
+            absorptionReferences,
+          );
         } catch (error) {
           console.error(
             `refund shortfall absorption reread failed (paymentIntent ${[...absorptionIntentIds].join(", ")}): ${errorNameOf(error)}`,
           );
         }
-        const externalByIntent = succeededExternalByIntent(
-          absorptionEvents,
-          recordedReferences,
-        );
         for (const [jobId, shortfallsThisRound] of shortfallByJob) {
+          if (externalByIntent === undefined) {
+            blockedJobs.add(jobId);
+            continue;
+          }
           const totalByIntent = new Map(recordedShortfallByJob.get(jobId));
           for (const [intentId, shortfall] of shortfallsThisRound) {
             totalByIntent.set(
