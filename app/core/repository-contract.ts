@@ -4702,6 +4702,224 @@ export function repositoryContract(
       );
     });
 
+    // #3896：名单页的企业标记挂「本人在该 Organization 名下发布的最近
+    // 一张」。旧方法每位 Worker 只留全局最近一张，Worker 后来又接了本人
+    // 的个人单时企业那一方就查不到。新方法按 (Worker, 所属方) 各取最近
+    // 一张：外层 key 是 workerId，内层是所属方（个人 Job 是 owner 本人，
+    // Org Job 是 orgId）。哪些 Assignment 算、怎么打平都与旧方法同一口径。
+    it("listLatestJobsForWorkersByOwner 同一 Worker 的个人单和企业单各得一条：后接的个人单不挤掉企业那一方（#3896）", async () => {
+      const personalEarlier = await saveJobFor(1, "requester-1", 9);
+      const orgJob = await saveJobFor(2, ORG_ID, 13, "requester-1");
+      const personalLater = await saveJobFor(3, "requester-1", 15);
+      const otherWorkerOrgJob = await saveJobFor(4, ORG_ID, 9, "requester-1");
+      expect(
+        await repo.claimJob(personalEarlier.id, "worker-1", at("08:00")),
+      ).toBeDefined();
+      expect(
+        await repo.claimJob(orgJob.id, "worker-1", at("08:20")),
+      ).toBeDefined();
+      expect(
+        await repo.claimJob(personalLater.id, "worker-1", at("08:30")),
+      ).toBeDefined();
+      expect(
+        await repo.claimJob(otherWorkerOrgJob.id, "worker-2", at("08:10")),
+      ).toBeDefined();
+
+      // worker-4 没有在用的 Assignment：不进结果。
+      const byOwner = await repo.listLatestJobsForWorkersByOwner(
+        "requester-1",
+        ["worker-1", "worker-2", "worker-4"],
+        [ORG_ID],
+      );
+      expect(byOwner).toEqual(
+        new Map([
+          [
+            "worker-1",
+            new Map([
+              [
+                "requester-1",
+                {
+                  jobId: personalLater.id,
+                  title: "Job 3",
+                  grabbedAt: at("08:30"),
+                  requesterId: "requester-1",
+                },
+              ],
+              [
+                ORG_ID,
+                {
+                  jobId: orgJob.id,
+                  title: "Job 2",
+                  grabbedAt: at("08:20"),
+                  requesterId: ORG_ID,
+                },
+              ],
+            ]),
+          ],
+          [
+            "worker-2",
+            new Map([
+              [
+                ORG_ID,
+                {
+                  jobId: otherWorkerOrgJob.id,
+                  title: "Job 4",
+                  grabbedAt: at("08:10"),
+                  requesterId: ORG_ID,
+                },
+              ],
+            ]),
+          ],
+        ]),
+      );
+    });
+
+    it("listLatestJobsForWorkersByOwner 同一 (Worker, 所属方) 下 Grab 时间相同的取后 Grab 的（seq 大者）（#3896）", async () => {
+      const orgFirst = await saveJobFor(1, ORG_ID, 9, "requester-1");
+      const orgSecond = await saveJobFor(2, ORG_ID, 13, "requester-1");
+      const sameAt = at("08:15");
+      expect(
+        await repo.claimJob(orgFirst.id, "worker-1", sameAt),
+      ).toBeDefined();
+      expect(
+        await repo.claimJob(orgSecond.id, "worker-1", sameAt),
+      ).toBeDefined();
+      const byOwner = await repo.listLatestJobsForWorkersByOwner(
+        "requester-1",
+        ["worker-1"],
+        [ORG_ID],
+      );
+      expect(byOwner).toEqual(
+        new Map([
+          [
+            "worker-1",
+            new Map([
+              [
+                ORG_ID,
+                {
+                  jobId: orgSecond.id,
+                  title: "Job 2",
+                  grabbedAt: sameAt,
+                  requesterId: ORG_ID,
+                },
+              ],
+            ]),
+          ],
+        ]),
+      );
+    });
+
+    it("listLatestJobsForWorkersByOwner 别的 Member 发布的企业单、已放弃的 Assignment、orgIds 不含的 Organization 都不算（口径同旧方法）", async () => {
+      // worker-1：只接过别的 Member 发布的企业单。
+      const otherPublished = await saveJobFor(1, ORG_ID, 9, "requester-2");
+      expect(
+        await repo.claimJob(otherPublished.id, "worker-1", at("08:00")),
+      ).toBeDefined();
+      // worker-2：接过本人发布的 Org Job；更早 Grab 的个人单已放弃。
+      const orgJob = await saveJobFor(2, ORG_ID, 13, "requester-1");
+      const abandonedJob = await saveJobFor(3, "requester-1", 9);
+      const abandoned = await repo.claimJob(
+        abandonedJob.id,
+        "worker-2",
+        at("08:10"),
+      );
+      if (abandoned === undefined) throw new Error("claimJob 意外返回 undefined");
+      await abandon(abandoned, at("08:45"));
+      expect(
+        await repo.claimJob(orgJob.id, "worker-2", at("08:20")),
+      ).toBeDefined();
+      const workerIds = ["worker-1", "worker-2"];
+
+      // 不传 orgIds 与传空数组：企业单一律不算；放弃的那条也不算。
+      expect(
+        await repo.listLatestJobsForWorkersByOwner("requester-1", workerIds),
+      ).toEqual(new Map());
+      expect(
+        await repo.listLatestJobsForWorkersByOwner("requester-1", workerIds, []),
+      ).toEqual(new Map());
+      // orgIds 不含该 Organization：该 Org Job 不算。
+      expect(
+        await repo.listLatestJobsForWorkersByOwner("requester-1", workerIds, [
+          OTHER_ORG_ID,
+        ]),
+      ).toEqual(new Map());
+      // orgIds 含该 Organization：只剩 worker-2 的企业那一方——别的
+      // Member 发布的单与放弃的那条都不进结果。
+      expect(
+        await repo.listLatestJobsForWorkersByOwner("requester-1", workerIds, [
+          OTHER_ORG_ID,
+          ORG_ID,
+        ]),
+      ).toEqual(
+        new Map([
+          [
+            "worker-2",
+            new Map([
+              [
+                ORG_ID,
+                {
+                  jobId: orgJob.id,
+                  title: "Job 2",
+                  grabbedAt: at("08:20"),
+                  requesterId: ORG_ID,
+                },
+              ],
+            ]),
+          ],
+        ]),
+      );
+    });
+
+    it("listLatestJobsForWorkersByOwner workerIds 为空或形状都不合法、ownerId 形状不合法时返回空 Map；混着合法的照常返回", async () => {
+      const job = await saveJobFor(1, "requester-1", 9);
+      expect(
+        await repo.claimJob(job.id, "worker-1", at("08:00")),
+      ).toBeDefined();
+      const expected = new Map([
+        [
+          "worker-1",
+          new Map([
+            [
+              "requester-1",
+              {
+                jobId: job.id,
+                title: "Job 1",
+                grabbedAt: at("08:00"),
+                requesterId: "requester-1",
+              },
+            ],
+          ]),
+        ],
+      ]);
+
+      expect(
+        await repo.listLatestJobsForWorkersByOwner("requester-1", []),
+      ).toEqual(new Map());
+      // 形状不合法的 id 过滤掉不报错；只剩不合法的（和 ownerId 形状不
+      // 合法）按「没有 Job」处理。
+      expect(
+        await repo.listLatestJobsForWorkersByOwner("requester-1", [
+          "worker-1\n",
+          "",
+        ]),
+      ).toEqual(new Map());
+      expect(
+        await repo.listLatestJobsForWorkersByOwner("requester-1\n", [
+          "worker-1",
+        ]),
+      ).toEqual(new Map());
+      // 混着合法的一起查：合法的照常返回，重复的 id 不多出条目。
+      expect(
+        await repo.listLatestJobsForWorkersByOwner("requester-1", [
+          "worker-1",
+          "worker-1",
+          "worker-1\n",
+          "",
+          "worker-4",
+        ]),
+      ).toEqual(expected);
+    });
+
     // #581：待付款 / 支付失败的 Job 不是 open，claimJob 一律拿不到，
     // 状态与 Assignment 都不动（对 Worker 按不存在的 Job 处理）。
     it.each(["pendingPayment", "paymentFailed"] as const)(

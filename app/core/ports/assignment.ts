@@ -667,6 +667,24 @@ export interface AssignmentRepository {
     orgIds?: readonly string[],
   ): Promise<Map<string, LatestJobForWorker>>;
   /**
+   * 按 (Worker, 所属方) 各取最近一张 Job（#3896）：哪些 Assignment 算、
+   * 怎么排序打平都与 listLatestJobsForWorkers 同一口径，区别是同一
+   * Worker 在每个所属方下各留一条最近 Job——个人方（内层 key 是
+   * ownerId）与每个本人发布过 Job 的 Organization（内层 key 是 orgId）
+   * 互不挤占。名单页的企业标记挂「本人在该 Organization 名下发布的最近
+   * 一张」：旧方法每位 Worker 只留全局最近一张，Worker 后来又接了本人
+   * 的个人单时企业那一方就查不到，这一行会从名单页消失（#3710 备注）。
+   * 外层 Map 的 key 是 workerId，内层是所属方 id（即
+   * LatestJobForWorker.requesterId）；某个所属方下没有 Job 时内层没有
+   * 这个键，没有 Job 的 Worker 不进结果。一条查询、查库次数不随数据量
+   * 增长（#1101）。
+   */
+  listLatestJobsForWorkersByOwner(
+    ownerId: string,
+    workerIds: readonly string[],
+    orgIds?: readonly string[],
+  ): Promise<Map<string, Map<string, LatestJobForWorker>>>;
+  /**
    * 清掉这批 Assignment 的两组定位（#462 定位保存期限）：Check-in 的
    * checkInLocation 与 Completion Evidence 的 evidence.location（存储里
    * 共 8 列），照片、状态、金额、acceptedAt 等其他字段一概不动。
