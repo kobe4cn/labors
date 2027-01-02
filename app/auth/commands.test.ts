@@ -10746,6 +10746,92 @@ describe("Organization：以组织名义发布、验收、打回与 Job 列表�
     );
   });
 
+  // #3918（#3711 拆 1）：企业名下的「工人标记」只有本 org 的管理员能读——
+  // 普通 Member、非成员、别的 org 的管理员、Worker / Operator、不存在的
+  // org、形状非法的 id 都是 403，不区分不存在与无权。行带类型、标记
+  // 时间、标记人（显示名）与认人的企业单，不带 workerId（ADR 0013）。
+  it("listOrganizationWorkerMarks：只有本 org 的管理员能读（403 一组）；成员被移出后他做的标记仍在、标记人照常；行不带 workerId", async () => {
+    const { repo, marketplace, organizations, a, b, userB, org } =
+      await orgWithMemberB();
+    await repo.updateUserDisplayName(userB.id, "乙");
+    await repo.createUser({ id: "worker-1", phone: "+64210000002", role: "worker" });
+    await saveWorkerProfileFixture(repo, "worker-1");
+    const worker1 = commandsAs(marketplace, "worker", "worker-1");
+    // 成员 B 以 Organization 名义发布、worker-1 Grab；B 在这张企业单上拉黑。
+    const job = await b.publishJob({
+      ...publishInput(),
+      address: ADDRESS,
+      onBehalfOf: org.id,
+    });
+    await worker1.grab(job.id);
+    await b.markWorker("worker-1", "block", { onBehalfOf: org.id });
+
+    const rows = await a.listOrganizationWorkerMarks(org.id);
+    expect(rows).toEqual([
+      {
+        kind: "block",
+        createdAt: expect.any(Date),
+        markedByUser: { displayName: "乙" },
+        jobId: job.id,
+        jobTitle: "Move a fridge",
+      },
+    ]);
+    expect(Object.keys(rows[0] ?? {}).sort()).toEqual([
+      "createdAt",
+      "jobId",
+      "jobTitle",
+      "kind",
+      "markedByUser",
+    ]);
+
+    // 门禁：组织不存在（形状合法的未知 orgId）与非法 id → 同为 403。
+    await expectStatus("组织不存在", 403, () =>
+      a.listOrganizationWorkerMarks("00000000-0000-0000-0000-000000000000"),
+    );
+    await expectStatus("id 形状非法", 403, () =>
+      a.listOrganizationWorkerMarks("a\u0000b"),
+    );
+    // 普通 Member（非管理员）→ 403。
+    await expectStatus("非管理员读企业标记", 403, () =>
+      b.listOrganizationWorkerMarks(org.id),
+    );
+    // 非成员 Requester、别的 org 的管理员 → 403。
+    const outsider = await repo.createUser({
+      id: "requester-9",
+      phone: "+64210000019",
+      role: "requester",
+    });
+    const otherAdmin = commandsFor(outsider, marketplace, organizations);
+    await otherAdmin.registerOrganization({
+      name: "Other Ltd",
+      nzbn: "1234567890124",
+    });
+    await expectStatus("非成员 Requester 读企业标记", 403, () =>
+      otherAdmin.listOrganizationWorkerMarks(org.id),
+    );
+    // Worker / Operator → 403（角色门禁在最前）。
+    await expectStatus("Worker 读企业标记", 403, () =>
+      commandsAs(marketplace, "worker", "worker-1").listOrganizationWorkerMarks(org.id),
+    );
+    await expectStatus("Operator 读企业标记", 403, () =>
+      commandsFor(USERS.operator, marketplace, organizations).listOrganizationWorkerMarks(
+        org.id,
+      ),
+    );
+
+    // 标记人 B 被移出企业：他做的企业标记还在，标记人照常带出。
+    await a.removeOrganizationMember(org.id, userB.id);
+    expect(await a.listOrganizationWorkerMarks(org.id)).toEqual([
+      {
+        kind: "block",
+        createdAt: expect.any(Date),
+        markedByUser: { displayName: "乙" },
+        jobId: job.id,
+        jobTitle: "Move a fridge",
+      },
+    ]);
+  });
+
   // #2179：加成员的手机号按不可信处理——非字符串（含数组、Symbol）与
   // 一切格式非法的输入都是同一个 404，不查用户表、成员数不变。
   it("addOrganizationMember 的手机号是非字符串（含数组）时拒绝：404、成员数不变", async () => {

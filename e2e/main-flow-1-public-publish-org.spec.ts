@@ -3182,6 +3182,58 @@ test.describe.serial("主链路（1/3）：未登录页、发布页与 Organizat
     }
   }
 
+  // #3918（票面 Browser check）：企业「工人标记」管理页（只读）。新建一个
+  // Organization（requester-1 管理员，还没有任何企业标记）并加一个 Member
+  //（…3918 整场唯一）。requester-1 从「我的 Organization」点该行
+  //「Worker marks」进 /requester/organizations/<id>/worker-marks：标题
+  //「Worker marks」，没有标记时显示空状态、不出表格。Member 登录后该行
+  // 没有「Worker marks」链接，直接打开管理页与 .data 都是 403。
+  test("企业工人标记页：管理员从列表页进入看到空状态，Member 无入口且 403（#3918）", async ({
+    browser,
+  }) => {
+    await repo.createUser({ phone: "+64210003918", role: "requester" });
+    const organization = await seedE2eOrganization("E2E Org Worker Marks Ltd");
+    const member = await repo.getUserByPhone("+64210003918");
+    await repo.addOrganizationMember({
+      orgId: organization.id,
+      userId: member!.id,
+      role: "member",
+    });
+    const marksPath = `/requester/organizations/${organization.id}/worker-marks`;
+
+    const page = requesterPage!;
+    await page.goto("/requester/organizations");
+    const orgRow = page
+      .locator("[data-organization-row]")
+      .filter({ hasText: "E2E Org Worker Marks Ltd" });
+    await expect(orgRow).toHaveCount(1);
+    await orgRow.getByRole("link", { name: "Worker marks" }).click();
+    await expect(page).toHaveURL(new RegExp(`${marksPath}$`));
+    await expect(
+      page.getByRole("heading", { level: 1, name: "Worker marks" }),
+    ).toBeVisible();
+    await expect(page.getByText("No worker marks yet")).toBeVisible();
+    await expect(page.locator("table")).toHaveCount(0);
+
+    const context = await browser.newContext({
+      baseURL: process.env.E2E_BASE_URL,
+    });
+    const memberPage = await context.newPage();
+    try {
+      await login(memberPage, "+64210003918", "/requester/organizations");
+      const memberRow = memberPage
+        .locator("[data-organization-row]")
+        .filter({ hasText: "E2E Org Worker Marks Ltd" });
+      await expect(memberRow).toHaveCount(1);
+      await expect(
+        memberRow.getByRole("link", { name: "Worker marks" }),
+      ).toHaveCount(0);
+      await expectPaymentMethodPageForbidden(memberPage, marksPath);
+    } finally {
+      await context.close();
+    }
+  });
+
   // #2180（票面 Watch out）：成员页移除成员。用本场自建的 Organization
   //（requester-1 唯一管理员 + 两个 Member，不动种子组织）：先让 Member B
   // 登录确认「我的 Organization」里有这家组织（后面的「不再有」才不是空

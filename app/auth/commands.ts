@@ -23,7 +23,8 @@
 //   不是 Worker 账号 404、kind 非法 400、越权改撤 403）；
 //   registerOrganization / addOrganizationMember /
 //   removeOrganizationMember / listOrganizationJobs（Organization 名下的
-//   Job，按页取）；worker → grab / checkIn / submitCompletionEvidence /
+//   Job，按页取）/ listOrganizationWorkerMarks（读企业名下的 Favorite /
+//   Block，#3918）；worker → grab / checkIn / submitCompletionEvidence /
 //   raiseDispute（#657 起可附说明与 0–5 张照片，带 input 时需接
 //   disputes，不带 input 的旧调用照旧不写记录）/ proposeVariation
 //   （#399，checkedIn 的自己单上提出 Variation）/
@@ -225,7 +226,10 @@ import { workRightsStatusFrom } from "../worker/work-rights-status";
 import { sortOpenJobs, type JobSort } from "../worker/open-job-sort";
 import { visaCoversJob } from "../core/work-rights";
 import { localDayKey } from "../i18n/datetime";
-import type { Organizations } from "../core/organization";
+import type {
+  Organizations,
+  OrganizationWorkerMarkRow,
+} from "../core/organization";
 import {
   LastOrganizationAdminError,
   OrganizationAdminRequiredError,
@@ -858,6 +862,18 @@ export interface Commands {
    * 不存在与无权；查库次数固定，不随成员数增长。
    */
   listOrganizationMembers(orgId: string): Promise<OrganizationMemberView[]>;
+  /**
+   * Organization 管理员读本 Organization 名下的全部 Favorite / Block
+   *（#3918，#3711 拆 1）：每行带类型、标记时间、标记人（只出显示名）
+   * 与认出这位 Worker 的企业单的 id 和标题（OrganizationWorkerMarkRow，
+   * 不带 workerId）。门禁同 listOrganizationMembers：非 requester、非
+   * 管理员（含普通 Member、非成员、别的 Organization 的管理员）、不
+   * 存在的 org、id 形状非法一律 403，不区分不存在与无权；查库次数
+   * 固定，不随标记数增长。
+   */
+  listOrganizationWorkerMarks(
+    orgId: string,
+  ): Promise<OrganizationWorkerMarkRow[]>;
   /**
    * 管理员移除 Member（不能移除最后一个管理员，#2180）。userId 是表单值
    *（不可信，写法同 addOrganizationMember 的 phone）：isPlausibleUserId
@@ -3159,6 +3175,21 @@ export function commandsFor(
           phone: memberUser.phone,
           paymentLimitCents: member.paymentLimitCents ?? null,
         }));
+      } catch (error) {
+        throw organizationErrorResponse(error);
+      }
+    },
+    // #3918（#3711 拆 1）：顺序同 listOrganizationMembers，角色与 id 形状
+    // 在这里挡，管理员门禁在 core 的 requireAdmin（实时查成员关系，
+    // ADR 0007）。行由 core 按白名单构造，不带 workerId。
+    async listOrganizationWorkerMarks(orgId) {
+      denyIfNot("requester");
+      if (!isValidOrgId(orgId)) {
+        throw data(null, { status: 403 });
+      }
+      const orgs = denyIfNoOrganizations();
+      try {
+        return await orgs.listWorkerMarks(user, orgId);
       } catch (error) {
         throw organizationErrorResponse(error);
       }
