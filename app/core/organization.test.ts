@@ -381,6 +381,337 @@ describe("listMembers（#2179）", () => {
   });
 });
 
+describe("listWorkerMarks（#3918，#3711 拆 1）", () => {
+  /** 一个 Worker 账号（手机号每次唯一）。 */
+  function worker(n: number): Promise<User> {
+    return repo.createUser({
+      phone: `+6422${String(n).padStart(7, "0")}`,
+      role: "worker",
+    });
+  }
+
+  /** 在指定时刻执行 fn：标记时间由仓库取 new Date()，拨钟才能造出先后。 */
+  async function at<T>(moment: string, fn: () => Promise<T>): Promise<T> {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    vi.setSystemTime(new Date(moment));
+    try {
+      return await fn();
+    } finally {
+      vi.useRealTimers();
+    }
+  }
+
+  /**
+   * 直接入库的一张 Job（不走 marketplace：这里只测列表规则）：ownerId 是
+   * 所属方（Organization 的 id，或个人的 userId），企业单再带 publishedBy。
+   */
+  function newJob(ownerId: string, title: string, publishedBy?: string): NewJob {
+    return {
+      requesterId: ownerId,
+      title,
+      description: { text: title, lang: "en" },
+      price: 10_000,
+      timeWindow: { start: NOW, end: NOW },
+      status: "open",
+      publishedAt: NOW,
+      ...(publishedBy === undefined ? {} : { publishedBy }),
+    };
+  }
+
+  /** ownerId 名下、已被 workerId Grab（未放弃）的一张 Job。 */
+  async function grabbedJob(
+    ownerId: string,
+    title: string,
+    workerId: string,
+    publishedBy?: string,
+  ) {
+    const job = await repo.saveJob(newJob(ownerId, title, publishedBy));
+    await repo.claimJob(job.id, workerId, new Date("2026-12-01T10:00:00.000Z"));
+    return job;
+  }
+
+  /**
+   * 共用前置：管理员 owner 的 Organization，普通 Member member（显示名
+   * 「阿明」）已被加入；worker1 是一个 Worker 账号，Grab 过 member 以
+   * Organization 名义发布的 jobByMember。
+   */
+  async function seedOrgWithMemberAndWorker() {
+    const { owner, organization } = await ownerWithOrg();
+    const member = await requester(2);
+    await repo.updateUserDisplayName(member.id, "阿明");
+    await orgs.addMember(owner, organization.id, "+64210000002");
+    const worker1 = await worker(1);
+    const jobByMember = await grabbedJob(
+      organization.id,
+      "Move a fridge",
+      worker1.id,
+      member.id,
+    );
+    return { owner, organization, member, worker1, jobByMember };
+  }
+
+  it("管理员读到企业名下全部标记，按标记时间倒序；行带类型、标记人显示名、标记时间与认人的企业单，不含 workerId", async () => {
+    const { owner, organization, member, worker1, jobByMember } =
+      await seedOrgWithMemberAndWorker();
+    const worker2 = await worker(2);
+    const jobByOwner = await grabbedJob(
+      organization.id,
+      "Clean the garage",
+      worker2.id,
+      owner.id,
+    );
+    // 先收藏后拉黑：拉黑那条在前。
+    await at("2026-12-05T09:00:00.000Z", () =>
+      repo.setRequesterMark(organization.id, worker2.id, "favorite", owner.id),
+    );
+    await at("2026-12-06T09:00:00.000Z", () =>
+      repo.setRequesterMark(organization.id, worker1.id, "block", member.id),
+    );
+
+    const rows = await orgs.listWorkerMarks(owner, organization.id);
+
+    expect(rows).toEqual([
+      {
+        kind: "block",
+        createdAt: new Date("2026-12-06T09:00:00.000Z"),
+        markedByUser: { displayName: "阿明" },
+        jobId: jobByMember.id,
+        jobTitle: "Move a fridge",
+      },
+      {
+        kind: "favorite",
+        createdAt: new Date("2026-12-05T09:00:00.000Z"),
+        // 管理员查得到，但没设显示名（页面回落到「未设置名称」）。
+        markedByUser: { displayName: undefined },
+        jobId: jobByOwner.id,
+        jobTitle: "Clean the garage",
+      },
+    ]);
+    // 行里没有 workerId 这个键（ADR 0013：不下发给页面）。
+    for (const row of rows) {
+      expect(Object.keys(row).sort()).toEqual([
+        "createdAt",
+        "jobId",
+        "jobTitle",
+        "kind",
+        "markedByUser",
+      ]);
+    }
+  });
+
+  it("同一时刻的标记按 workerId 升序打平（仓库 listRequesterMarks 的顺序），与写入先后无关", async () => {
+    const { owner, organization, member, worker1 } =
+      await seedOrgWithMemberAndWorker();
+    const worker2 = await worker(2);
+    await grabbedJob(organization.id, "Second job", worker2.id, member.id);
+    // 同一时刻写入，故意倒着写（workerId 大的先写）。
+    const [earlier, later] =
+      worker1.id < worker2.id ? [worker1, worker2] : [worker2, worker1];
+
+    await at("2026-12-06T09:00:00.000Z", async () => {
+      await repo.setRequesterMark(organization.id, later.id, "block", member.id);
+      await repo.setRequesterMark(organization.id, earlier.id, "block", member.id);
+    });
+
+    const rows = await orgs.listWorkerMarks(owner, organization.id);
+    const titleOf = new Map([
+      [worker1.id, "Move a fridge"],
+      [worker2.id, "Second job"],
+    ]);
+    expect(titleOf.size).toBe(2);
+    expect(rows.map((row) => row.jobTitle)).toEqual([
+      titleOf.get(earlier.id),
+      titleOf.get(later.id),
+    ]);
+  });
+
+  it("标记人被移出企业后，他做的企业标记仍然列出，标记人照常带出", async () => {
+    const { owner, organization, member, worker1, jobByMember } =
+      await seedOrgWithMemberAndWorker();
+    await repo.setRequesterMark(organization.id, worker1.id, "block", member.id);
+
+    await orgs.removeMember(owner, organization.id, member.id);
+    expect(await orgs.isMember(organization.id, member.id)).toBe(false);
+
+    const rows = await orgs.listWorkerMarks(owner, organization.id);
+    expect(rows).toEqual([
+      {
+        kind: "block",
+        createdAt: expect.any(Date),
+        markedByUser: { displayName: "阿明" },
+        jobId: jobByMember.id,
+        jobTitle: "Move a fridge",
+      },
+    ]);
+  });
+
+  it("个人名义的标记（ownerId 是成员本人）不出现在企业的列表里", async () => {
+    const { owner, organization, member, worker1, jobByMember } =
+      await seedOrgWithMemberAndWorker();
+    // 成员在自己的个人单上也标了同一位 Worker：那一条归个人，不进企业列表。
+    await grabbedJob(member.id, "Personal move", worker1.id);
+    await repo.setRequesterMark(member.id, worker1.id, "favorite", member.id);
+    await repo.setRequesterMark(organization.id, worker1.id, "block", member.id);
+
+    const rows = await orgs.listWorkerMarks(owner, organization.id);
+
+    expect(rows).toHaveLength(1);
+    // 企业名下那条认人的是企业单，不是他的个人单。
+    expect(rows[0]).toMatchObject({
+      kind: "block",
+      jobId: jobByMember.id,
+      jobTitle: "Move a fridge",
+    });
+  });
+
+  it("认不出人的行（这位 Worker 在本企业没有未放弃的 Job）：jobId / jobTitle 为 null，其余字段照常", async () => {
+    const { owner, organization, member, worker1, jobByMember } =
+      await seedOrgWithMemberAndWorker();
+    // 这位 Worker 只在别的 Organization 名下接过单：不能拿来认人。
+    const otherOwner = await requester(3);
+    const { organization: otherOrg } = await registerOrg(otherOwner, "Other Ltd");
+    const stranger = await worker(2);
+    await grabbedJob(otherOrg.id, "Elsewhere", stranger.id, otherOwner.id);
+    await repo.setRequesterMark(organization.id, stranger.id, "block", member.id);
+    await repo.setRequesterMark(organization.id, worker1.id, "favorite", member.id);
+
+    const rows = await orgs.listWorkerMarks(owner, organization.id);
+
+    expect(rows).toHaveLength(2);
+    expect(rows.filter((row) => row.jobId !== null)).toEqual([
+      {
+        kind: "favorite",
+        createdAt: expect.any(Date),
+        markedByUser: { displayName: "阿明" },
+        jobId: jobByMember.id,
+        jobTitle: "Move a fridge",
+      },
+    ]);
+    expect(rows.filter((row) => row.jobId === null)).toEqual([
+      {
+        kind: "block",
+        createdAt: expect.any(Date),
+        markedByUser: { displayName: "阿明" },
+        jobId: null,
+        jobTitle: null,
+      },
+    ]);
+  });
+
+  it("标记人查不到（markedBy 为空或对应用户不存在）时 markedByUser 为 null、不报错", async () => {
+    const { owner, organization, member } = await seedOrgWithMemberAndWorker();
+    const worker2 = await worker(2);
+    const worker3 = await worker(3);
+    // #3708 之前写入的旧行：标记人为空。
+    await repo.setRequesterMark(organization.id, member.id, "favorite", member.id);
+    await repo.setRequesterMark(organization.id, worker2.id, "block", null);
+    // 标记人的账号已不存在：仓库查不到，不当成错误。
+    await repo.setRequesterMark(
+      organization.id,
+      worker3.id,
+      "block",
+      "00000000-0000-4000-8000-00000000dead",
+    );
+
+    const rows = await orgs.listWorkerMarks(owner, organization.id);
+
+    // 先断言三条都在（下面的否定断言才不是空过）。
+    expect(rows).toHaveLength(3);
+    expect(rows.filter((row) => row.kind === "block")).toEqual([
+      expect.objectContaining({ markedByUser: null }),
+      expect.objectContaining({ markedByUser: null }),
+    ]);
+    expect(rows.filter((row) => row.kind === "favorite")).toEqual([
+      expect.objectContaining({ markedByUser: { displayName: "阿明" } }),
+    ]);
+  });
+
+  it("普通 Member、非成员、别的 org 的管理员、不存在的 org 都拒绝，标记一次都不读", async () => {
+    const { owner, organization } = await ownerWithOrg();
+    const member = await requester(2);
+    await orgs.addMember(owner, organization.id, "+64210000002");
+    const outsider = await requester(3);
+    const otherAdmin = await requester(4);
+    await registerOrg(otherAdmin, "Other Ltd");
+
+    const marksSpy = vi.spyOn(repo, "listRequesterMarks");
+    try {
+      for (const [actor, org] of [
+        [member, organization],
+        [outsider, organization],
+        [otherAdmin, organization],
+        [owner, { id: "00000000-0000-4000-8000-000000000000" }],
+      ] as const) {
+        await expect(orgs.listWorkerMarks(actor, org.id)).rejects.toBeInstanceOf(
+          OrganizationAdminRequiredError,
+        );
+      }
+      expect(marksSpy).not.toHaveBeenCalled();
+    } finally {
+      marksSpy.mockRestore();
+    }
+  });
+
+  it("查库次数固定：门禁、标记、标记人、认人的 Job 各一次，0、2、5 条标记时相同", async () => {
+    const { owner, organization, member, worker1 } =
+      await seedOrgWithMemberAndWorker();
+    const methodNames = [
+      "getOrganizationMember",
+      "listRequesterMarks",
+      "getUsersByIds",
+      "listLatestJobsForWorkers",
+    ] as const;
+    /** 第 n 条标记的标记人：成员、空（旧行）、管理员本人、成员（重复）轮着来。 */
+    const markerOf = (n: number): string | null =>
+      [member.id, null, owner.id, member.id][(n - 1) % 4];
+    /** 把标记补到 total 条：第 1 条打在 worker1 上，之后每条换一位 Worker。 */
+    async function seedMarksUpTo(total: number) {
+      let n = (await repo.listRequesterMarks(organization.id)).length;
+      while (n < total) {
+        n += 1;
+        const marked = n === 1 ? worker1 : await worker(n);
+        await repo.setRequesterMark(
+          organization.id,
+          marked.id,
+          "favorite",
+          markerOf(n),
+        );
+      }
+    }
+
+    for (const [total, expectedMarkerIds] of [
+      [0, []],
+      [2, [member.id]],
+      [5, [member.id, owner.id]],
+    ] as const) {
+      await seedMarksUpTo(total);
+      const spies = methodNames.map((name) => vi.spyOn(repo, name));
+      try {
+        const rows = await orgs.listWorkerMarks(owner, organization.id);
+        expect(rows).toHaveLength(total);
+        for (const spy of spies) {
+          expect(spy, spy.getMockName()).toHaveBeenCalledTimes(1);
+        }
+        // 标记人一次批量取回：id 去重、去空。
+        expect([...(spies[2].mock.calls[0]?.[0] ?? [])].sort()).toEqual(
+          [...expectedMarkerIds].sort(),
+        );
+        // 认人的查询按企业走（requester_id = orgId，全体成员发布的单都
+        // 算）：只传 (orgId, workerIds)，不带 orgIds——带了就只剩本人发布
+        // 的单，别的成员的单认不出人。
+        const [ownerArg, workerIdsArg, orgIdsArg] = spies[3].mock.calls[0] ?? [];
+        expect(ownerArg).toBe(organization.id);
+        expect(new Set(workerIdsArg).size).toBe(total);
+        expect(orgIdsArg).toBeUndefined();
+      } finally {
+        for (const spy of spies) {
+          spy.mockRestore();
+        }
+      }
+    }
+  });
+});
+
 describe("removeMember", () => {
   it("管理员移除 Member（含其他管理员）后，实时查询立即返回「不是 Member」", async () => {
     const { owner, organization } = await ownerWithOrg();

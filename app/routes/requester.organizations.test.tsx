@@ -5,14 +5,15 @@
 //    Member）；不属于任何 Organization 时显示空状态。loader 只调一次按用户
 //    查成员关系的仓库方法，不随 Organization 数量增长。
 // 3. 每一行都有指向该 Organization 工单页 /requester/organizations/<id>/jobs
-//    的「工单」链接（#2182，全体 Member 可见）；管理员行再保留付款方式页
-//    链接，Member 行没有付款方式链接。
+//    的「工单」链接（#2182，全体 Member 可见）；管理员行再有成员页、
+//    工人标记页（#3918）与付款方式页链接，Member 行没有这三个链接。
 import { createElement, type ComponentType } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { createRoutesStub } from "react-router";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
 import type { OperatorPermission } from "../core/ports";
+import { linkHrefsByName } from "../test/markup";
 import {
   catchThrown,
   resetWorkerRouteState,
@@ -325,7 +326,7 @@ describe("/requester/organizations：付款方式链接只给管理员", () => {
     );
   });
 
-  it("Member 行存在且唯一，但没有付款方式与成员链接", async () => {
+  it("Member 行存在且唯一，但没有付款方式、成员与工人标记链接", async () => {
     const org = await seedActors();
     const cookie = await cookieFor("requester-member");
     const html = renderPage(await route.loader(loaderArgs({ Cookie: cookie })));
@@ -340,6 +341,9 @@ describe("/requester/organizations：付款方式链接只给管理员", () => {
     // 成员页只对管理员放行，Member 的行同样不给这个必然 403 的入口（#2179）。
     expect(all[0]).not.toContain("/members");
     expect(html).not.toContain(`/requester/organizations/${org.id}/members`);
+    // 工人标记页同样只对管理员放行（#3918）。
+    expect(all[0]).not.toContain("/worker-marks");
+    expect(html).not.toContain(`/requester/organizations/${org.id}/worker-marks`);
     // 页头有「注册 Organization」入口链接（#2178）；Member 行只有工单链接。
     expect(html).toContain("/requester/organizations/new");
   });
@@ -367,12 +371,52 @@ describe("/requester/organizations：付款方式链接只给管理员", () => {
       expect(all, userId).toHaveLength(1);
       // 工单链接按 <a> 元素断言，每个角色的行上恰好一个。
       expect(all[0]).toMatch(linkPattern(label));
-      // 管理员行另有成员页（#2179）与付款方式链接；Member 行只有工单这一个
-      //（#2182 代理验收补充）。
+      // 管理员行另有成员页（#2179）、工人标记页（#3918）与付款方式链接；
+      // Member 行只有工单这一个（#2182 代理验收补充）。
       expect(all[0]!.match(/<a\b/g), userId).toHaveLength(
-        userId === "requester-1" ? 3 : 1,
+        userId === "requester-1" ? 4 : 1,
       );
     }
+  });
+});
+
+describe("/requester/organizations：工人标记链接只给管理员（#3918）", () => {
+  it("管理员行有指向 /requester/organizations/<id>/worker-marks 的「工人标记」链接，与「成员」「付款方式」并列", async () => {
+    const org = await seedActors();
+    await workerRouteState.repo!.updateUserLang("requester-1", "zh-CN");
+    const cookie = await cookieFor("requester-1");
+    const html = renderPage(await route.loader(loaderArgs({ Cookie: cookie })));
+
+    const all = rows(html);
+    expect(all).toHaveLength(1);
+    // 按 getByRole("link") 的口径断言（linkHrefsByName）：恰好一个，地址是
+    // 这家企业的工人标记管理页。
+    expect(linkHrefsByName(all[0]!, "工人标记")).toEqual([
+      `/requester/organizations/${org.id}/worker-marks`,
+    ]);
+    expect(linkHrefsByName(all[0]!, "成员")).toEqual([
+      `/requester/organizations/${org.id}/members`,
+    ]);
+    expect(linkHrefsByName(all[0]!, "付款方式")).toEqual([
+      `/requester/organizations/${org.id}/payment-method`,
+    ]);
+  });
+
+  it("Member 行存在且唯一、有「Jobs」链接，但没有「Worker marks」链接，整页也没有这个地址", async () => {
+    const org = await seedActors();
+    const cookie = await cookieFor("requester-member");
+    const html = renderPage(await route.loader(loaderArgs({ Cookie: cookie })));
+
+    const all = rows(html);
+    // 先证明这一行渲染出来了、行上的链接按可访问名找得到（否定断言的对照）。
+    expect(all).toHaveLength(1);
+    expect(all[0]).toContain("Demo Organization Ltd");
+    expect(linkHrefsByName(all[0]!, "Jobs")).toEqual([
+      `/requester/organizations/${org.id}/jobs`,
+    ]);
+    // 管理页只对管理员放行：Member 的行不给这个必然 403 的入口。
+    expect(linkHrefsByName(html, "Worker marks")).toEqual([]);
+    expect(html).not.toContain(`/requester/organizations/${org.id}/worker-marks`);
   });
 });
 
