@@ -35,8 +35,9 @@ resource "aws_cloudwatch_log_group" "scheduler" {
 
 locals {
   # 非敏感变量全部在这里，敏感的只在 app_secrets（任务定义里两者都引用
-  # local，约定测试逐条查）。PORT 必须显式给：react-router-serve 缺 PORT
-  # 会自己挑端口，ALB 的健康检查就打不中。
+  # local，约定测试逐条查）。PORT 显式给成 app_port，和端口映射保持一致：
+  # Web 入口（#3987，app/web-server-cli.ts）缺 PORT 时用 3000，app_port 不是
+  # 3000 就监听错了端口，ALB 的健康检查打不中。
   app_environment = [
     { name = "PORT", value = tostring(var.app_port) },
     { name = "APP_ORIGIN", value = "https://${var.domain_name}" },

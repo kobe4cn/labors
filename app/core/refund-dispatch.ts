@@ -331,6 +331,28 @@ export function refundDispatchRule(deps: {
       jobIds,
     );
     const gatewayRefunds = gatewayRefundOutcomes.refunds;
+    // 开轮快照撕裂（#4027）：due 是最先读的，之后这几次查询之间，别的
+    // 进程可能已经把 due 里的某条分录退掉并落库——这里读到的 outcomes /
+    // parts 已经含它，余额也已扣过它。照旧处理就是按扣过自己的余额再退
+    // 自己：金额和那边发出的不同，同键撞 idempotency_error，被当成可重试
+    // 写 Job 级退避（#4021），整个 Job 两轮都没人占位。按这份快照把已经
+    // 处理过的分录剔掉，当作别的进程已经处理：不算余额、不调网关、不记
+    // 推进，也不归入 refunded / blocked——该 Job 的通知由落库的那边，或
+    // 本轮其余分录退满后的占位照常决定（占位在库内核对，不会重复发）。
+    // 口径与 listPendingRefundEntries 的「已处理」一致，只看未作废的记录
+    //（读出来的 refunds 与 parts 本来就不含作废行）：有一行未作废的
+    // gateway_refunds，或未作废的 parts 合计满额。作废过的分录回到待派发，
+    // 照常重派；parts 没满额的（拆分退到一半）留在本轮接着退。生产上派发
+    // 在 exclusive("advance") 锁里跑，两轮不会交错，这里是并发派发时的
+    // 健壮性兜底
+    const refundRecordedEntryIds = new Set(
+      gatewayRefunds.map((record) => record.ledgerEntryId),
+    );
+    const dispatchable = due.filter(
+      (entry) =>
+        !refundRecordedEntryIds.has(entry.id) &&
+        (partsByEntry.get(entry.id)?.total ?? 0) < entry.amount,
+    );
     const recordedReferences = new Set(
       [...gatewayRefunds, ...gatewayRefundParts].map((record) => record.reference),
     );
@@ -1261,7 +1283,7 @@ export function refundDispatchRule(deps: {
     // 这条分录当前对应的 PaymentIntent id：拆分路径里随来源推进、原路径
     // 里查到付款记录之后才有，下面的告警都带上它
     let paymentIntentId: string | undefined;
-    for (const entry of due) {
+    for (const entry of dispatchable) {
       paymentIntentId = undefined;
       // 本轮这个 Job 已有分录因可重试的网关失败进了退避（#3635）：排在
       // 后面的分录本轮不派发、不打日志（包括「refund deferred」），

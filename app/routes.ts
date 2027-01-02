@@ -43,6 +43,11 @@ export default [
       "requester/organizations/:orgId/members",
       "routes/requester.organizations.$orgId.members.tsx",
     ),
+    // Organization 管理员的工人标记页（#3918，#3711 拆 1）：只读查看企业名下的 Favorite / Block。
+    route(
+      "requester/organizations/:orgId/worker-marks",
+      "routes/requester.organizations.$orgId.worker-marks.tsx",
+    ),
     // Organization 名下的 Job 列表页（#2182，#1478 拆 6/7）：全体 Member 可见。
     route(
       "requester/organizations/:orgId/jobs",

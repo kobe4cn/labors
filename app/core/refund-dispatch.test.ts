@@ -9381,6 +9381,122 @@ describe("refundDispatchRule 的 jobRefunded 通知（#2886）", () => {
     expect(notifier.items).toHaveLength(1);
   });
 
+  // #4027：两个进程并发派发同一 Job 时 B 的开轮快照撕裂——B 的 due 里还
+  // 有 e1，但 B 读 outcomes 时 A 已经把 e1 落库。旧逻辑 B 按扣过 e1 的余额
+  // 去退 e1，同键不同金额撞 idempotency_error，被当可重试写 Job 级退避
+  //（#4021），两轮都没人占位、0 条通知。用 barrier 钉死交错，不靠时序：
+  // A 的 recordGatewayRefund 等 B 的 listPendingRefundEntries 返回后才落库；
+  // B 的 listGatewayRefundOutcomes 等 A 落完才读。两个 Proxy 共用同一个
+  // InMemoryRepository，只在第一轮生效
+  it("快照撕裂（B 的 due 含 e1、outcomes 已见 A 落的 e1）：恰好一条 jobRefunded，e1 不留退避，网关每条分录只调一次（#4027）", async () => {
+    const { clock, repo, marketplace, payments } = await setup();
+    const { job } = await publishPaid(marketplace, payments, "r1");
+    const e1 = await appendRefundEntry(repo, job.id, "r1", 8_000);
+    const e2 = await appendRefundEntry(repo, job.id, "r1", 2_000);
+    clock.advance(3_600_000);
+    const at = clock.now();
+
+    let releaseBListed!: () => void;
+    const bListed = new Promise<void>((resolve) => {
+      releaseBListed = resolve;
+    });
+    let releaseARecorded!: () => void;
+    const aRecorded = new Promise<void>((resolve) => {
+      releaseARecorded = resolve;
+    });
+    let aHooked = false;
+    let bListHooked = false;
+    let bOutcomesHooked = false;
+    const bound = (name: PropertyKey) => {
+      const value = Reflect.get(repo, name, repo) as unknown;
+      return typeof value === "function" ? value.bind(repo) : value;
+    };
+    const repoA = new Proxy(repo, {
+      get(_target, name) {
+        if (name === "recordGatewayRefund") {
+          return async (
+            ...args: Parameters<InMemoryRepository["recordGatewayRefund"]>
+          ) => {
+            if (aHooked) {
+              return repo.recordGatewayRefund(...args);
+            }
+            aHooked = true;
+            await bListed;
+            await repo.recordGatewayRefund(...args);
+            releaseARecorded();
+          };
+        }
+        return bound(name);
+      },
+    });
+    const repoB = new Proxy(repo, {
+      get(_target, name) {
+        if (name === "listPendingRefundEntries") {
+          return async (
+            ...args: Parameters<InMemoryRepository["listPendingRefundEntries"]>
+          ) => {
+            const result = await repo.listPendingRefundEntries(...args);
+            if (!bListHooked) {
+              bListHooked = true;
+              releaseBListed();
+            }
+            return result;
+          };
+        }
+        if (name === "listGatewayRefundOutcomes") {
+          return async (
+            ...args: Parameters<InMemoryRepository["listGatewayRefundOutcomes"]>
+          ) => {
+            if (!bOutcomesHooked) {
+              bOutcomesHooked = true;
+              await aRecorded;
+            }
+            return repo.listGatewayRefundOutcomes(...args);
+          };
+        }
+        return bound(name);
+      },
+    });
+    const notifierA = new FakeNotifier();
+    const notifierB = new FakeNotifier();
+    const ruleA = refundDispatchRule({
+      repo: repoA,
+      payments,
+      notifier: notifierA,
+      limit: 1,
+    });
+    const ruleB = refundDispatchRule({
+      repo: repoB,
+      payments,
+      notifier: notifierB,
+    });
+    vi.spyOn(console, "error").mockImplementation(() => {});
+
+    await Promise.all([ruleA(at), ruleB(at)]);
+    await Promise.all([ruleA(at), ruleB(at)]);
+
+    // barrier 都走到了：确实造出了撕裂的快照
+    expect([aHooked, bListHooked, bOutcomesHooked]).toEqual([true, true, true]);
+    expect([
+      ...notificationsOf(notifierA),
+      ...notificationsOf(notifierB),
+    ]).toEqual([
+      { userId: "r1", event: { kind: "jobRefunded", jobId: job.id } },
+    ]);
+    // 每条分录恰好一条退款记录
+    expect(
+      (await repo.listGatewayRefunds())
+        .map((refund) => refund.ledgerEntryId)
+        .sort(),
+    ).toEqual([e1.id, e2.id].sort());
+    // e1 没有被误记退避
+    expect(await repo.getRefundDispatchAttempt(e1.id)).toBeNull();
+    // 网关每条分录只调用一次
+    expect(payments.refunds.map((call) => call.ledgerEntryId).sort()).toEqual(
+      [e1.id, e2.id].sort(),
+    );
+  });
+
   // 去重键是 (jobId, 本轮最后一条分录 id) 不是单一 jobId：同一 Job 后来
   // 又产生新的退款（先降价退一部分、之后取消退剩余）要有新分录就能再发
   // 一条，不能去重过头

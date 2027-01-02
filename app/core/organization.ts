@@ -17,6 +17,7 @@ import type {
   SetupIntentInfo,
   User,
 } from "./ports";
+import type { RequesterMarkKind } from "./ports/open-phase";
 import {
   BIDI_CONTROL,
   BIDI_MARKS,
@@ -243,6 +244,28 @@ function validateOrganizationName(v: unknown): string {
   return v.trim();
 }
 
+/**
+ * 企业名下标记的一行（#3918，#3711 拆 1）：给 Org Admin 的「工人标记」
+ * 管理页，不带 workerId（ADR 0013：不下发给页面）。
+ */
+export interface OrganizationWorkerMarkRow {
+  kind: RequesterMarkKind;
+  /** 本轮标记的设置时刻。 */
+  createdAt: Date;
+  /**
+   * 做标记的成员。markedBy 为空（#3707 之前写入的行）或账号已不存在
+   * 时是 null；查得到但没设显示名是 { displayName: undefined }，页面
+   * 回落到「未设置名称」。
+   */
+  markedByUser: { displayName: string | undefined } | null;
+  /**
+   * 认出这位 Worker 的 Job：他在本 Organization 名下最近一张未放弃的
+   * Job（任一成员发布的）。认不出人时两项都是 null。
+   */
+  jobId: string | null;
+  jobTitle: string | null;
+}
+
 export interface OrganizationsDeps {
   repo: Repository;
   clock: Clock;
@@ -294,6 +317,20 @@ export interface Organizations {
     actor: User,
     orgId: string,
   ): Promise<{ member: OrganizationMember; user: User }[]>;
+  /**
+   * 管理员读本 Organization 名下的全部 Favorite / Block（#3918，#3711
+   * 拆 1），按标记时间倒序。只有管理员能调——非成员、普通 Member、不
+   * 存在的 org 一律 OrganizationAdminRequiredError（命令层映射 403，
+   * 不区分不存在与无权）。标记按 ownerId = orgId 取：成员以企业名义
+   * 打的标记记在企业名下，成员被移出后仍在列；成员以个人名义打的
+   * （ownerId 是本人）不在这里。行里不带 workerId（ADR 0013），认人的
+   * Job 只出 id 与标题。查库次数固定、不随标记数增长：门禁、标记、
+   * 标记人（一次批量）、认人的 Job（一次批量）各一次。
+   */
+  listWorkerMarks(
+    actor: User,
+    orgId: string,
+  ): Promise<OrganizationWorkerMarkRow[]>;
   /**
    * 实时读 Organization 已保存的付款方式（#1125，ADR 0010）：命令层以
    * Organization 名义发布 Job 时离线扣款用。每次查库、不缓存（多实例）；
@@ -732,6 +769,41 @@ export function createOrganizations(deps: OrganizationsDeps): Organizations {
         const user = users.get(member.userId);
         return user === undefined ? [] : [{ member, user }];
       });
+    },
+
+    async listWorkerMarks(actor, orgId) {
+      await requireAdmin(actor, orgId);
+      const marks = await repo.listRequesterMarks(orgId);
+      // 标记人与认人的 Job 各一次批量取回（同 listMembers 的 getUsersByIds
+      // 约定）：空输入也照常调，次数不随标记数（含 0 条）变化。
+      const markerIds = [
+        ...new Set(
+          marks.flatMap((m) => (m.markedBy === null ? [] : [m.markedBy])),
+        ),
+      ];
+      const users = await repo.getUsersByIds(markerIds);
+      // 按企业取（ownerId 传 orgId、不带 orgIds）：requesterId = orgId 的
+      // Job 都算，不限发布人。
+      const jobs = await repo.listLatestJobsForWorkers(
+        orgId,
+        [...new Set(marks.map((m) => m.workerId))],
+      );
+      return marks
+        .map((mark) => {
+          const job = jobs.get(mark.workerId);
+          const marker =
+            mark.markedBy === null ? undefined : users.get(mark.markedBy);
+          return {
+            kind: mark.kind,
+            createdAt: mark.createdAt,
+            markedByUser:
+              marker === undefined ? null : { displayName: marker.displayName },
+            jobId: job?.jobId ?? null,
+            jobTitle: job?.title ?? null,
+          };
+        })
+        // 标记时间倒序；同刻保持仓库的 workerId 升序（Array.prototype.sort 稳定）。
+        .sort((a, b) => b.createdAt.getTime() - a.createdAt.getTime());
     },
 
     // #1125（ADR 0010）：只读库里的绑定（paymentMethod 两列都有值才带，

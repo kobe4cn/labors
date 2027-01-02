@@ -5173,6 +5173,105 @@ describePg("claimJobRefundedNotice 与两进程并发派发（PG，#3298）", ()
       [...seeded.entryIds].sort(),
     );
   });
+
+  it("快照撕裂（B 的 due 含 e1、outcomes 已见 A 落的 e1）：恰好一条 jobRefunded，e1 不留退避，每条分录一行退款、网关各调用一次（#4027）", async () => {
+    // 上一条用例靠 CI 时序偶发的交错，这里用 barrier 钉死：A 的
+    // recordGatewayRefund 等 B 的 listPendingRefundEntries 返回后才落库；
+    // B 的 listGatewayRefundOutcomes 等 A 落完才读。B 的 due 里还有 e1，
+    // outcomes 却已见 A 落的 e1——旧逻辑 B 按扣过 e1 的余额退 e1，同键
+    // 不同金额撞 idempotency_error、写 Job 级退避，两轮都没人占位。只改
+    // 这两个实例上的方法，只在第一轮生效
+    const payments = new FakePaymentGateway();
+    const seeded = await seedTwoEntries(payments);
+    const [e1] = seeded.entryIds;
+    let releaseBListed!: () => void;
+    const bListed = new Promise<void>((resolve) => {
+      releaseBListed = resolve;
+    });
+    let releaseARecorded!: () => void;
+    const aRecorded = new Promise<void>((resolve) => {
+      releaseARecorded = resolve;
+    });
+    let aHooked = false;
+    let bListHooked = false;
+    let bOutcomesHooked = false;
+    const hookedA = Object.create(repoA) as PostgresRepository;
+    hookedA.recordGatewayRefund = async (record) => {
+      if (aHooked) {
+        return repoA.recordGatewayRefund(record);
+      }
+      aHooked = true;
+      await bListed;
+      await repoA.recordGatewayRefund(record);
+      releaseARecorded();
+    };
+    const hookedB = Object.create(repoB) as PostgresRepository;
+    hookedB.listPendingRefundEntries = async (limit, now) => {
+      const result = await repoB.listPendingRefundEntries(limit, now);
+      if (!bListHooked) {
+        bListHooked = true;
+        releaseBListed();
+      }
+      return result;
+    };
+    hookedB.listGatewayRefundOutcomes = async (jobIds) => {
+      if (!bOutcomesHooked) {
+        bOutcomesHooked = true;
+        await aRecorded;
+      }
+      return repoB.listGatewayRefundOutcomes(jobIds);
+    };
+    const notifierA = new FakeNotifier();
+    const notifierB = new FakeNotifier();
+    const ruleA = refundDispatchRule({
+      repo: hookedA,
+      payments,
+      notifier: notifierA,
+      limit: 1,
+    });
+    const ruleB = refundDispatchRule({
+      repo: hookedB,
+      payments,
+      notifier: notifierB,
+    });
+    // 本文件没有全局的 restoreAllMocks：替身在两轮跑完后当场还原
+    const error = vi.spyOn(console, "error").mockImplementation(() => {});
+    try {
+      await Promise.all([ruleA(AT), ruleB(AT)]);
+      await Promise.all([ruleA(AT), ruleB(AT)]);
+    } finally {
+      error.mockRestore();
+    }
+
+    // barrier 都走到了：确实造出了撕裂的快照
+    expect([aHooked, bListHooked, bOutcomesHooked]).toEqual([true, true, true]);
+    const refunds = [...notifierA.items, ...notifierB.items]
+      .filter((item) => item.event.kind === "jobRefunded")
+      .map(({ userId, event }) => ({ userId, event }));
+    expect(refunds).toEqual([
+      {
+        userId: "requester-1",
+        event: { kind: "jobRefunded", jobId: seeded.jobId },
+      },
+    ]);
+    // 每条分录恰好一行 gateway_refunds（含作废的也只有一行）
+    const rows = await poolA.query(
+      "select ledger_entry_id from gateway_refunds",
+    );
+    expect(rows.rows.map((row) => row.ledger_entry_id).sort()).toEqual(
+      [...seeded.entryIds].sort(),
+    );
+    // e1 没有被误记退避
+    const attempts = await poolA.query(
+      "select ledger_entry_id from refund_dispatch_attempts where ledger_entry_id = $1",
+      [e1],
+    );
+    expect(attempts.rows).toEqual([]);
+    // 网关每条分录只调用一次
+    expect(payments.refunds.map((call) => call.ledgerEntryId).sort()).toEqual(
+      [...seeded.entryIds].sort(),
+    );
+  });
 });
 
 // #3719（#3656 拆 4，场景验收）：网关外先退 50.00 再取消 129.70 的单，
