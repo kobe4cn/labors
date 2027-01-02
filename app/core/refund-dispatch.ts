@@ -260,10 +260,16 @@ export function refundDispatchRule(deps: {
     // 余额不足后的换键（#3776）：Stripe 在 API 开始执行后缓存结果，400
     // 错误也算，之后同一个幂等键重放拿回的是缓存的错误——平台充了值
     // 也恢复不了。所以网关每答一次 balance_insufficient，
-    // recordRetryableFailure 就把库里的换键计数 +1，下一次的键跟着变成
-    // `<原键>:b<n>`（作废后缀在前，如 id:pi:v1:b2）。换键不会多退：某个
-    // 键答的是余额不足，就说明这个键没建出退款（之前成功过的话，
-    // Stripe 会重放那笔成功的结果），新键最多把这笔本来该退的退出去。
+    // recordRetryableFailure 就把库里的换键计数推到「答余额不足的那把键
+    // 的计数 + 1」，下一次的键跟着变成 `<原键>:b<n>`（作废后缀在前，如
+    // id:pi:v1:b2）。换键不会多退：某个键答的是余额不足，就说明这个键
+    // 没建出退款（之前成功过的话，Stripe 会重放那笔成功的结果），新键
+    // 最多把这笔本来该退的退出去。这个推理只在计数以答余额不足的那把
+    // 键为准时成立，所以 record 传的是这一轮算键用的同一个值
+    // （balanceRetryNOf），存储按它取大、不在库里的值上 +1：多实例并发
+    // 派发同一分录（#3298）时，过期进程拿到旧键缓存的 400，不会把计数
+    // 推过一把还没试过的键——不然另一进程用下一把键已经退成、但还没
+    // 落库时，再换一把新键就是重复退款。
     // 只有余额不足换键：网络错误等其他可重试失败，钱可能其实已经退
     // 出去，必须用原来的键重放才拿得回结果。计数一轮批量读一次
     // （#1101）；读抛错就抛出去、这一轮不派发（同上面作废次数那次
@@ -271,8 +277,12 @@ export function refundDispatchRule(deps: {
     // 一把如果其实已经把钱退出去（网络错误），再换到下一把就是重复退
     const attemptsByEntry: ReadonlyMap<string, RefundDispatchAttempt> =
       await deps.repo.listRefundDispatchAttempts(due.map((entry) => entry.id));
+    // 这一轮算键用的换键计数。withBalanceRetrySuffix 与
+    // recordRetryableFailure 都从这里取，读的是同一份快照，两边的值必然相同
+    const balanceRetryNOf = (entryId: string): number =>
+      attemptsByEntry.get(entryId)?.balanceRetryN ?? 0;
     const withBalanceRetrySuffix = (key: string, entryId: string): string => {
-      const n = attemptsByEntry.get(entryId)?.balanceRetryN ?? 0;
+      const n = balanceRetryNOf(entryId);
       return n > 0 ? `${key}:b${n}` : key;
     };
     // 已作废退款号重放的限频与退避状态（#3690 决定 3，#3766），一轮一次
@@ -531,8 +541,9 @@ export function refundDispatchRule(deps: {
       // 进程内存（多实例）。告警只带三个 id，不带金额和错误 message。
       // 卡支付余额不足时 Stripe 不报这个错，而是先建一笔 pending 退款，
       // 所以这条告警主要覆盖非卡支付与 Connect 的情形。
-      // 余额不足同时把换键计数 +1（见 withBalanceRetrySuffix）：在库里
-      // 累加，上面读旧记录失败也算得对
+      // 余额不足同时把换键计数推到「这一轮用的那把 + 1」（见
+      // withBalanceRetrySuffix）：传的是算键时的同一个值，由存储取大，
+      // 上面读旧记录失败也算得对
       const balanceInsufficient = isRefundBalanceInsufficientError(error);
       let previous: Awaited<
         ReturnType<Repository["getRefundDispatchAttempt"]>
@@ -574,7 +585,9 @@ export function refundDispatchRule(deps: {
               ? "balance_insufficient"
               : errorNameOf(error),
             at: now,
-            balanceInsufficient,
+            ...(balanceInsufficient
+              ? { balanceRetryNUsed: balanceRetryNOf(entry.id) }
+              : {}),
           })
         ).attempts;
       } catch (writeError) {

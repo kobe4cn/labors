@@ -13020,4 +13020,62 @@ describe("refundDispatchRule 遇可重试的网关失败：指数退避重试、
       expect(await probe.attempt()).toBeNull();
     },
   );
+
+  it.each(refundPaths)(
+    "%s：两个调度进程同一轮都用原键拿到余额不足——换键计数只推到 1，下一轮用 :b1，不跳过没试过的键（#3776 人审，#3298 多实例）",
+    async (_, path) => {
+      const probe = await failingRefund(path, balanceInsufficient);
+      const { repo, payments } = probe;
+      // 两个规则实例共用同一个 repo 与网关替身，模拟多实例并发派发同一
+      // 分录（#3298）：派发前不加锁。网关替身把两次调用拦在一起，保证两
+      // 边都先读到计数 0、用原键调网关，再各自记余额不足
+      const p1 = refundDispatchRule({ repo, payments });
+      const p2 = refundDispatchRule({ repo, payments });
+      const realRefund = FakePaymentGateway.prototype.refund;
+      let release!: () => void;
+      const bothCalled = new Promise<void>((resolve) => {
+        release = resolve;
+      });
+      let arrived = 0;
+      const gate = async (input: Parameters<typeof realRefund>[0]) => {
+        arrived += 1;
+        if (arrived === 2) release();
+        await bothCalled;
+        return realRefund.call(payments, input);
+      };
+      vi.mocked(payments.refund)
+        .mockImplementationOnce(gate)
+        .mockImplementationOnce(gate);
+      const firstAt = new Date(FIRST_ROUND_AT);
+      probe.clock.set(firstAt);
+      await Promise.all([p1(firstAt), p2(firstAt)]);
+
+      expect(probe.keys()).toEqual([probe.baseKey, probe.baseKey]);
+      // 两次失败都记上次数，但答余额不足的都是原键（第 0 把）：计数只
+      // 推到 1。旧写法在库里的值上各 +1 会推到 2，下一轮跳过 :b1 直接
+      // 用一把从没试过的 :b2
+      expect(await probe.attempt()).toMatchObject({
+        attempts: 2,
+        lastErrorKind: "balance_insufficient",
+        balanceRetryN: 1,
+      });
+
+      // 充值后下一轮：换到 :b1，退款照常落库
+      payments.clearRefundRejections();
+      await probe.runAt(FIRST_ROUND_AT + HOUR_MS);
+      expect(probe.keys()).toEqual([
+        probe.baseKey,
+        probe.baseKey,
+        `${probe.baseKey}:b1`,
+      ]);
+      expect(await probe.persisted()).toEqual([
+        [
+          probe.entry.id,
+          probe.intentId,
+          500,
+          expect.stringMatching(/^refund-\d+$/),
+        ],
+      ]);
+    },
+  );
 });

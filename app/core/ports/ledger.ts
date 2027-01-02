@@ -274,7 +274,17 @@ export function validateRefundDispatchAttemptInput(input: {
   nextAttemptAt: Date;
   errorKind: string;
   at: Date;
+  balanceRetryNUsed?: number;
 }): void {
+  if (
+    input.balanceRetryNUsed !== undefined &&
+    !(Number.isSafeInteger(input.balanceRetryNUsed) && input.balanceRetryNUsed >= 0)
+  ) {
+    throw new RefundDispatchAttemptInvalidError(
+      "balanceRetryNUsed",
+      `must be a non-negative integer, got ${String(input.balanceRetryNUsed)}`,
+    );
+  }
   if (!isNonEmptyString(input.ledgerEntryId)) {
     throw new RefundDispatchAttemptInvalidError(
       "ledgerEntryId",
@@ -484,9 +494,13 @@ export interface LedgerRepository {
    * 记一条退款分录的可重试派发失败（#3634，refund_dispatch_attempts）：
    * 没有行就插入 attempts = 1，已有行把次数 +1，并覆盖下次重试时间、
    * 错误类别与更新时刻，返回累加后的次数（调用方按它算下一次指数退避
-   * 间隔、判断是否超限转失败）。balanceInsufficient（#3776）为 true 表示
-   * 这次失败是平台余额不足：换键计数 balance_retry_n 同样在库里的值上
-   * +1；不传或 false 时它原样保留。派发成功后由调用方 clear，不在这里
+   * 间隔、判断是否超限转失败）。balanceRetryNUsed（#3776）只在这次失败
+   * 是平台余额不足时传，值是这次调网关用的换键计数（键为原键时是 0）：
+   * 换键计数 balance_retry_n 写成 max(库里的值, balanceRetryNUsed + 1)，
+   * 没有行时就是 balanceRetryNUsed + 1。按用的那把键取大、不在库里的值
+   * 上累加：多实例并发派发同一分录时，过期进程拿到旧键缓存的余额不足，
+   * 不能把计数推过一把还没试过的键。不传时它原样保留（没有行时为 0）。
+   * 必须是非负整数。派发成功后由调用方 clear，不在这里
    * 联动。ledgerEntryId / jobId / errorKind 非空串、at / nextAttemptAt
    * 必须是有效的 Date，违反抛 RefundDispatchAttemptInvalidError；两个
    * 实现共用同一份校验（validateRefundDispatchAttemptInput），校验在
@@ -498,7 +512,7 @@ export interface LedgerRepository {
     nextAttemptAt: Date;
     errorKind: string;
     at: Date;
-    balanceInsufficient?: boolean;
+    balanceRetryNUsed?: number;
   }): Promise<{ attempts: number }>;
   /**
    * 读一条退款分录当前的退避状态（#3634）。没记过（或已 clear）返回

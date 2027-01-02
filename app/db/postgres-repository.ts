@@ -4564,7 +4564,7 @@ export class PostgresRepository implements Repository {
     nextAttemptAt: Date;
     errorKind: string;
     at: Date;
-    balanceInsufficient?: boolean;
+    balanceRetryNUsed?: number;
   }): Promise<{ attempts: number }> {
     // 校验与 fake 共用同一份（写在碰库之前）：被拒时不写任何状态
     validateRefundDispatchAttemptInput(input);
@@ -4580,8 +4580,12 @@ export class PostgresRepository implements Repository {
         attempts: 1,
         nextAttemptAt: input.nextAttemptAt,
         lastErrorKind: input.errorKind,
-        // 余额不足的换键计数（#3776）：没有行时从 0 / 1 起
-        balanceRetryN: input.balanceInsufficient ? 1 : 0,
+        // 余额不足的换键计数（#3776）：没有行时是「用的那把 + 1」，不是
+        // 余额不足从 0 起
+        balanceRetryN:
+          input.balanceRetryNUsed === undefined
+            ? 0
+            : input.balanceRetryNUsed + 1,
         updatedAt: input.at,
       })
       .onConflictDoUpdate({
@@ -4592,12 +4596,14 @@ export class PostgresRepository implements Repository {
           jobId: input.jobId,
           nextAttemptAt: input.nextAttemptAt,
           lastErrorKind: input.errorKind,
-          // 同样在库里已有的计数上 +1；不是余额不足就不进 SET，原样保留
-          ...(input.balanceInsufficient
-            ? {
-                balanceRetryN: sql`${schema.refundDispatchAttempts.balanceRetryN} + 1`,
-              }
-            : {}),
+          // 按用的那把键取大，不在已有的计数上 +1（见端口注释：并发的
+          // 过期进程拿到旧键的余额不足，不能把计数推过没试过的键）；不
+          // 是余额不足就不进 SET，原样保留
+          ...(input.balanceRetryNUsed === undefined
+            ? {}
+            : {
+                balanceRetryN: sql`GREATEST(${schema.refundDispatchAttempts.balanceRetryN}, ${input.balanceRetryNUsed + 1})`,
+              }),
           updatedAt: input.at,
         },
       })
