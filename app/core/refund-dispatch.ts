@@ -371,18 +371,32 @@ export function refundDispatchRule(deps: {
     ): status is GatewayRefundStatus =>
       status === "failed" || status === "canceled";
     // 开轮快照（#3946）：每个 PaymentIntent 上已经落库、但网关还没确认
-    // 到账的退款金额——之前轮次发出的 pending / requires_action。来源的
+    // 到账的退款金额——之前轮次发出的 pending / requires_action，以及没
+    // 有任何事件的 part（#3981）。来源的
     // refunded（同 refundedByIntent 的口径）是封顶口径，这些钱也算已
     // 退：封顶要这样算（钱在网关上处理中，再退会超额），但判「Top-up
     // 退没退满」不能算，钱没到账就标 refunded 是标错（宁可不标，也不
-    // 标错）。按 PaymentIntent 累加两类，和 refundedByIntent 计入的是同
+    // 标错）。按 PaymentIntent 累加三类，和 refundedByIntent 计入的是同
     // 一批钱：
-    // - 落库的记录或 part，gatewayStatus 是 pending / requires_action。
-    //   状态取自 gateway_refund_events：事件写入失败时为空，照旧算已到
-    //   账（分不清就维持原口径，不多扣）；
+    // - 落库的记录，gatewayStatus 是 pending / requires_action；
+    // - part，gatewayStatus 是 pending / requires_action，或者为空
+    //   （#3981）。状态取自 gateway_refund_events，为空就是这笔
+    //   reference 还没有任何事件：派发先写 part、后写 pending 事件，两
+    //   步之间（或事件写入失败后）就是这种形状，分不清钱到没到，按在
+    //   途扣，和 webhook 侧的标记（markRefundedTopUp）同一条口径——派
+    //   发只标不撤；webhook 的撤回不把这种 part 算在途，见
+    //   unmarkRefundedTopUp。算已到账的话，本轮新分录同步成功、两笔凑
+    //   够实收就标了，那笔的钱却没到（多标）。落库记录（原路径）的状态
+    //   为空照旧算已到账：原路径不退 Top-up 的 PI。代价只是漏标：同步成
+    //   功、Stripe 的 refund.created 还没落库的 part 也算在途，这一轮不
+    //   标，由之后到达的事件补标；重放核对落的占位 reference
+    //   （reconciled:<PI>，见 reconcileAlreadyCompleted）永远没有事件，
+    //   那个 PI 派发侧一直不标。没有事件的历史数据由 #3952 的 runbook
+    //   SQL 兜底补标；
     // - 网关外退款事件（origin=external）里状态是 pending /
     //   requires_action、退款号还不是落库 reference 的——已落库的那笔按
-    //   它自己的记录数过一次，这里再数就重复扣减。
+    //   它自己的记录数过一次，这里再数就重复扣减（这个条件只是防重：
+    //   已登记的网关外事件就是那条落库记录 JOIN 出来的同一事件）。
     // failed / canceled 不数：refundedByIntent 已经把落库的那笔从已退里
     // 扣回去了。只在按来源拆退的路径里读（见 markTopUpIfFullyRefunded），
     // 只在开轮时建这一次：本轮新落的 part、重放核对补落的 part、以及
@@ -396,9 +410,17 @@ export function refundDispatchRule(deps: {
         (unsettledByIntent.get(paymentIntentId) ?? 0) + amount,
       );
     };
-    for (const record of [...gatewayRefunds, ...gatewayRefundParts]) {
+    for (const record of gatewayRefunds) {
       if (isUndisbursedRefundStatus(record.gatewayStatus)) {
         addUnsettled(record.paymentIntentId, record.amount);
+      }
+    }
+    for (const part of gatewayRefundParts) {
+      if (
+        part.gatewayStatus === undefined ||
+        isUndisbursedRefundStatus(part.gatewayStatus)
+      ) {
+        addUnsettled(part.paymentIntentId, part.amount);
       }
     }
     for (const event of gatewayRefundEvents) {
@@ -683,12 +705,14 @@ export function refundDispatchRule(deps: {
     // 轮确定到账的）达到实收（amount + fee + paymentFee）就调
     // markTopUpRefunded，退款凭据写这一笔的网关退款号；只退了一部分的
     // 不改状态。「已到账」的口径（#3946，和本轮一致）：之前轮次已落库、
-    // 但网关还没确认的退款（pending / requires_action）不算退满——它们
-    // 在开轮的 refunded 里，按开轮快照 unsettledByIntent 扣掉再比。例
-    // 如第一轮退 500 网关回 pending、第二轮退 762 同步成功，合计等于实
-    // 收 1262 也不标（宁可不标，也不标错）：下一轮可退额是 0，派发这
-    // 边不会再回来标，到账后由退款 webhook 那条路径补标（#3947）。网
-    // 关状态为空的（事件写入失败）照旧算已到账。
+    // 但网关还没确认的退款不算退满——pending / requires_action 的，以及
+    // 网关状态为空的（#3981：没有任何事件，派发两步写之间、或 pending
+    // 事件写入失败后就是这种形状，按在途算，口径见 unsettledByIntent）
+    // ——它们在开轮的 refunded 里，按开轮快照 unsettledByIntent 扣掉再
+    // 比。例如第一轮退 500 网关回 pending、第二轮退 762 同步成功，合计
+    // 等于实收 1262 也不标（宁可不标，也不标错）：下一轮可退额是 0，派
+    // 发这边不会再回来标，到账后由退款 webhook 那条路径补标（#3947）。
+    // 落库记录（原路径）网关状态为空的照旧算已到账。
     // 正常派发传进来的金额与退款号都是落库那条 part 的
     // （recordGatewayRefundPart 幂等返回的记录，#3945）：库里落的与这次
     // 发出的对不上时按库里的算，标记与 gateway_refund_parts 不脱节。
@@ -697,9 +721,11 @@ export function refundDispatchRule(deps: {
     // 影响派发：已经是 refunded（返回 false）静默跳过，抛错只打一行日
     // 志，分录照常推进、返回值不变。这里只标不撤回（#3952 的代拍板）：
     // 派发只在发出退款的那一刻知道网关状态，拿不到「后来失败了」的信
-    // 号；网关事后报 failed / canceled 的由退款 webhook 按同一套口径
-    // 撤回 applied（gateway-refund-events.ts 的 unmarkRefundedTopUp），
-    // 撤回后那笔 part 作废重派成功时这里重新标、退款凭据是新那笔的。
+    // 号；网关事后报 failed / canceled 的由退款 webhook 撤回 applied
+    // （gateway-refund-events.ts 的 unmarkRefundedTopUp）。撤回只把
+    // pending / requires_action 算在途，网关状态为空的 part 按已到账计，
+    // 和这里的标记不对称（错撤回会多退，原因见那里）。撤回后那笔 part
+    // 作废重派成功时这里重新标、退款凭据是新那笔的。
     // 已知缺口，由后续议题处理、本片不做：撤回抛错、Stripe 重投之前那
     // 笔 part 已作废重派成功的，这里返回 false 不覆盖，重投时已确认的
     // 又够了、不撤回，refund_reference 仍是作废的那笔；这里抛错、或重
