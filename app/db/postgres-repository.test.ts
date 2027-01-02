@@ -13540,6 +13540,131 @@ describePg("退款 webhook 把退满的补付标 refunded（PG，#3782）", () =
       `[ops-alert] refund-failed refundId=re_turned_failed_3952 paymentIntentId=${seeded.topUpIntentId} origin=external`,
     ]);
   });
+
+  // #3981 打回：作废重派后新派那笔同步成功、事件还没落库（part 的网关
+  // 状态为空）。撤回只认 pending / requires_action 是在途，没有事件的
+  // part 按已到账计——不然 Stripe 重投旧那笔的 failed 事件时会把派发刚
+  // 标的 refunded 错撤回 applied，之后放弃时多退。旧那笔作废后
+  // gateway_refund_parts 不再返回它，靠的是真实 SQL
+  it("作废重派后新派那笔同步成功、事件还没落库：Stripe 重投旧那笔的 failed 事件时补付保持 refunded、退款凭据还是重派那笔，不撤回；新派那笔真的失败才撤回（PG，#3981 打回）", async () => {
+    const payments = new FakePaymentGateway();
+    const seeded = await seedPaidVariationTopUp(payments);
+    vi.spyOn(console, "error").mockImplementation(() => {});
+    const rule = refundDispatchRule({
+      repo,
+      payments,
+      notifier: new FakeNotifier(),
+    });
+    for (const entry of seeded.refundEntries) {
+      await repo.appendLedgerEntry(entry);
+    }
+    /** 这张单未作废的 part：[金额, 网关状态]，金额从大到小；没有事件行时状态为空。 */
+    const partStates = async () =>
+      (await repo.listGatewayRefundParts([seeded.job.id]))
+        .sort((a, b) => b.amount - a.amount)
+        .map((part) => [part.amount, part.gatewayStatus] as const);
+    /** 网关上这笔退款的平台事件（带分录 id，即 origin 为 platform）。 */
+    const platformEvent = (
+      refund: (typeof payments)["refunds"][number],
+      status: GatewayRefundStatus,
+      at: Date,
+    ) =>
+      webhookRefund({
+        refundId: refund.reference,
+        paymentIntentId: seeded.topUpIntentId,
+        amount: refund.amount,
+        status,
+        ledgerEntryId: refund.ledgerEntryId ?? undefined,
+        at,
+      });
+
+    // 第一轮：三条分录（1_500 + 80 + 30）都从补付同步退出去，派发当场
+    // 标 refunded，凭据是退满那一笔
+    await rule(DISPATCH_AT);
+    const [first] = payments.refunds;
+    const completing = payments.refunds.at(-1)!.reference;
+    expect(await topUpRow(seeded.topUpId)).toEqual({
+      status: "refunded",
+      refund_reference: completing,
+      applied_at: TOP_UP_APPLIED_AT,
+    });
+
+    // Stripe 的 refund.created（succeeded）逐笔到了：三笔都有事件，补付不变
+    for (const refund of payments.refunds) {
+      await platformEvent(refund, "succeeded", EVENT_AT);
+    }
+    expect(await partStates()).toEqual([
+      [1_500, "succeeded"],
+      [80, "succeeded"],
+      [30, "succeeded"],
+    ]);
+
+    // 1_500 那笔在网关上失败、webhook 收到 failed：已确认的已退不够实收，
+    // 撤回 applied（这一步是对的）
+    await platformEvent(
+      first!,
+      "failed",
+      new Date("2026-01-05T09:50:00.000Z"),
+    );
+    expect(await topUpRow(seeded.topUpId)).toEqual(appliedRow);
+    // 钱在网关侧回到 PaymentIntent 上，重派的 1_500 才退得出去
+    payments.failRefund(first!.reference);
+
+    // 满 24 小时后 Operator 作废 1_500 那笔，下一轮重派：网关同步成功，
+    // 新 part 落库、事件还没到（状态为空）；派发当场再标 refunded，凭据
+    // 是重派的那笔。作废记在派发给 1_500 那笔的分录上（分录的 id 是落库
+    // 时才有的，取派发传给网关的那个）
+    const firstEntryId = first!.ledgerEntryId;
+    assert(firstEntryId !== null);
+    expect(
+      await repo.voidGatewayRefund({
+        ledgerEntryId: firstEntryId,
+        refundId: first!.reference,
+        operatorId: "op-finance",
+        reason: "Refund failed on Stripe",
+        at: new Date("2026-01-06T09:50:00.000Z"),
+      }),
+    ).toBe(true);
+    payments.expireIdempotencyKeys();
+    await rule(new Date("2026-01-06T10:30:00.000Z"));
+    const reissued = payments.refunds.at(-1)!;
+    expect(reissued).toMatchObject({
+      paymentIntentId: seeded.topUpIntentId,
+      amount: 1_500,
+    });
+    expect(reissued.reference).not.toBe(first!.reference);
+    expect(await partStates()).toEqual([
+      [1_500, undefined],
+      [80, "succeeded"],
+      [30, "succeeded"],
+    ]);
+    const refundedByRedispatch = {
+      status: "refunded",
+      refund_reference: reissued.reference,
+      applied_at: TOP_UP_APPLIED_AT,
+    };
+    expect(await topUpRow(seeded.topUpId)).toEqual(refundedByRedispatch);
+
+    // Stripe 重投旧那笔的 failed 事件：新 part 没有事件，按已到账计——
+    // 已确认的仍够实收，不撤回
+    const revert = vi.spyOn(repo, "revertTopUpRefund");
+    await platformEvent(
+      first!,
+      "failed",
+      new Date("2026-01-06T10:40:00.000Z"),
+    );
+    expect(revert).not.toHaveBeenCalled();
+    expect(await topUpRow(seeded.topUpId)).toEqual(refundedByRedispatch);
+
+    // 对照：重派那笔后来在网关上真的失败、failed 事件到了——这时才撤回
+    await platformEvent(
+      reissued,
+      "failed",
+      new Date("2026-01-06T10:50:00.000Z"),
+    );
+    expect(revert.mock.calls).toEqual([[seeded.topUpId]]);
+    expect(await topUpRow(seeded.topUpId)).toEqual(appliedRow);
+  });
 });
 
 // runbook「补付已退满但仍是 applied」（#3782）的预检 / 修复 / 回滚 SQL：

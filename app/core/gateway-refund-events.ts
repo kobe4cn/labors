@@ -45,9 +45,11 @@
 // 存储里的状态是 succeeded 时标；派发发出时网关回 pending、当时没标的
 // 也靠这个事件补上。已退只算网关已确认的（#3947）：同一 PI 上还有在途
 // 的退款就不标，等最后一笔确认的那次事件再标。标成之后那笔退款才在网
-// 关失败 / 取消的，存储里的状态是 failed / canceled 时按同一套口径把不
-// 再退满的补付撤回 applied（#3952）。和通知一样是可选的一组依赖：派发
-// 自己调这个函数时不传，标与撤回都由 webhook 这边做。
+// 关失败 / 取消的，存储里的状态是 failed / canceled 时把不再退满的补付
+// 撤回 applied（#3952）。标与撤回读同一份数据，但对「没有事件的拆分」
+// 取法不同：标记算在途，撤回算已到账（#3981 打回，见
+// unmarkRefundedTopUp）。和通知一样是可选的一组依赖：派发自己调这个函
+// 数时不传，标与撤回都由 webhook 这边做。
 
 import { paymentRecipientsFor } from "./marketplace/shared";
 import { opsAlert } from "./ops-alert";
@@ -55,6 +57,7 @@ import {
   isPendingStatus,
   settledTopUpRefund,
   succeededExternalByIntent,
+  type SettledTopUpRefund,
 } from "./refund-ledger";
 import type { Cents } from "./money";
 import type {
@@ -200,15 +203,17 @@ export async function recordGatewayRefundEvent(
 }
 
 /**
- * 这笔补付所在的 Job / PI 上，网关已确认的已退与有没有在途的退款
- * （settledTopUpRefund，#3947）：标与撤回共用同一份读法，两边的口径才
- * 对称。按 Job 读落库退款与拆分、按 PI 读网关外退款事件，各读一次。
+ * 这笔补付所在的 Job / PI 上，网关已确认的已退与两种在途的退款
+ * （settledTopUpRefund，#3947）：标与撤回共用同一份读法、看到同一个数
+ * 据形状，再各按自己的口径取用——哪种在途拦哪一侧，见
+ * markRefundedTopUp 和 unmarkRefundedTopUp。按 Job 读落库退款与拆分、按
+ * PI 读网关外退款事件，各读一次。
  */
 async function settledTopUpRefundOf(
   deps: GatewayRefundTopUpDeps,
   topUp: TopUp,
   paymentIntentId: string,
-): Promise<{ hasUnsettled: boolean; settled: Cents }> {
+): Promise<SettledTopUpRefund> {
   const [outcomes, parts, externalEvents] = await Promise.all([
     deps.listGatewayRefundOutcomes([topUp.jobId]),
     deps.listGatewayRefundParts([topUp.jobId]),
@@ -241,19 +246,23 @@ function topUpReceived(topUp: Pick<TopUp, "amount" | "fee" | "paymentFee">): Cen
  *
  * 已退的口径是 settledTopUpRefund（refund-ledger.ts，#3947）：只算网关
  * 已确认的——落库退款里状态为空或 succeeded 的、拆分里状态 succeeded
- * 的，加网关外 succeeded 的退款。同一 PI 上还有 pending /
- * requires_action 的（落库的、拆分、没登记的网关外事件）就不标，等最后
- * 一笔确认的那次事件再标，退款号就是那一笔。拆分状态为空的也算在途
- * （#3981）：状态为空就是这笔 part 还没有任何事件，派发先写 part、后写
- * pending 事件，两步之间（或事件写入失败后）就是这种形状，算已确认会
- * 让同一 PI 上另一笔的 succeeded 事件提前标（多标）。不能拿
- * getJobFundingSources 的 refunded 来比：它把在途的也算进去，第一轮网
- * 关回 pending、第二轮同步补足时，第二笔的事件会把还 pending 的第一笔
- * 算成已退、提前标（多标）。最坏只能漏标：同步成功、refund.created 还
- * 没落库的 part 也会拦住标记，由之后到达的事件补标。实收是 amount +
- * fee + paymentFee（同资金来源里 Top-up 的 amount），不另读资金来源。只
- * 退了一部分不改。标成之后那笔退款才在网关失败的，由 unmarkRefundedTopUp
- * 撤回（#3952）。
+ * 的，加网关外 succeeded 的退款。同一 PI 上还有在途的就不标，等最后一笔
+ * 确认的那次事件再标，退款号就是那一笔。在途有两种，这里都拦：
+ * - pending / requires_action（落库的、拆分、没登记的网关外事件）；
+ * - 状态为空的拆分（#3981）：状态为空就是这笔 part 还没有任何事件，
+ *   派发先写 part、后写 pending 事件，两步之间（或事件写入失败后）就是
+ *   这种形状，算已确认会让同一 PI 上另一笔的 succeeded 事件提前标（多
+ *   标）。
+ * 不能拿 getJobFundingSources 的 refunded 来比：它把在途的也算进去，第
+ * 一轮网关回 pending、第二轮同步补足时，第二笔的事件会把还 pending 的
+ * 第一笔算成已退、提前标（多标）。实收是 amount + fee + paymentFee（同
+ * 资金来源里 Top-up 的 amount），不另读资金来源。只退了一部分不改。
+ *
+ * 标记这一侧最坏只能漏标、不会多标：多拦的（同步成功、refund.created
+ * 还没落库的 part）只会晚标，由之后到达的事件补标。这句只说标记——标
+ * 成之后那笔退款才在网关失败的，由 unmarkRefundedTopUp 撤回（#3952），
+ * 撤回那一侧不把没有事件的拆分算在途，判错的代价是另一头（多退），所
+ * 以两侧的口径不对称，原因写在那里。
  *
  * webhook 不在 exclusive("advance") 锁里，也不能加：几次读之间没有事务，
  * 不确定就不标。读库、标记抛错一律往上抛（#3782 的决定）：事件已经落
@@ -272,12 +281,10 @@ async function markRefundedTopUp(
   ) {
     return;
   }
-  const { hasUnsettled, settled } = await settledTopUpRefundOf(
-    deps,
-    topUp,
-    paymentIntentId,
-  );
-  if (hasUnsettled || settled < topUpReceived(topUp)) {
+  const { hasPending, hasPartWithoutEvent, settled } =
+    await settledTopUpRefundOf(deps, topUp, paymentIntentId);
+  // 两种在途都拦（见上面的注释），有在途就不比金额
+  if (hasPending || hasPartWithoutEvent || settled < topUpReceived(topUp)) {
     return;
   }
   await deps.markTopUpRefunded(topUp.id, refundId);
@@ -295,13 +302,33 @@ async function markRefundedTopUp(
  * 件重放）和找不到补付的，读到补付那一步就返回，不读退款记录、不调撤
  * 回。
  *
- * 撤回的条件是标记条件的取反，读法也共用（settledTopUpRefundOf）：同
- * 一 PI 上有在途的（pending / requires_action），或已确认的已退小于实
- * 收。不看失败的是不是退款凭据那一笔——分两笔退满时凭据是后一笔，失
- * 败的可以是前一笔。也不只认「首次转失败」：撤回抛错后 Stripe 重投时这
- * 笔退款的状态已经是 failed，按首次判断会漏掉；重放靠上面的幂等，数据
- * 仍然退满的（失败的是多退的那笔）也不调撤回。撤回之后在途的那笔确
- * 认成功，succeeded 事件会把它重新标上，退款号是那一笔。
+ * 撤回的条件：同一 PI 上有 pending / requires_action 的（落库的、拆
+ * 分、没登记的网关外事件），或已确认的已退小于实收。读法与标记共用
+ * （settledTopUpRefundOf），但不是标记条件的取反——两种在途里撤回只
+ * 认 pending / requires_action，没有事件的拆分按已到账计
+ * （settled + partWithoutEventAmount，#3981 打回）。
+ *
+ * 两侧口径不对称，因为判错的代价不一样。标记多拦一次只是晚标，之后到
+ * 达的事件会补上；撤回多拦一次，补付就回到 applied，之后放弃时按
+ * applied 的补付再出一遍退款分录，而钱在网关上其实已经退满——多退。
+ * 「没有事件的拆分」在撤回的时候会自然出现，不能当在途拦：
+ * 1. 一笔退款把补付退满、事件 succeeded，补付标成 refunded；
+ * 2. 这笔退款在网关上失败、failed 事件到达，撤回 applied（这一步是对
+ *    的）；
+ * 3. Operator 作废这笔，下一轮派发重派、网关同步成功，派发当场把补付
+ *    标回 refunded。新派那笔的 refund.created 还没落库，part 的状态是
+ *    空的；
+ * 4. Stripe 重投第 2 步那条 failed 事件。旧那笔作废后读不到，PI 上只剩
+ *    新派那笔、没有事件。按标记的口径它算在途，就会把第 3 步刚标的
+ *    refunded 撤回，落到上面的多退。
+ * 新派那笔之后真的失败，状态变成 failed：不在已确认的合计里，合计不够
+ * 实收，照常撤回。
+ *
+ * 不看失败的是不是退款凭据那一笔——分两笔退满时凭据是后一笔，失败的
+ * 可以是前一笔。也不只认「首次转失败」：撤回抛错后 Stripe 重投时这笔退
+ * 款的状态已经是 failed，按首次判断会漏掉；重放靠上面的幂等，数据仍然
+ * 退满的（失败的是多退的那笔）也不调撤回。撤回之后在途的那笔确认成功，
+ * succeeded 事件会把它重新标上，退款号是那一笔。
  *
  * 派发那边不撤回（#3952 的代拍板）：派发只在发出退款的那一刻知道网关
  * 状态，拿不到「后来失败了」的信号；撤回后那笔 part 作废重派成功，派
@@ -325,12 +352,11 @@ async function unmarkRefundedTopUp(
   ) {
     return;
   }
-  const { hasUnsettled, settled } = await settledTopUpRefundOf(
-    deps,
-    topUp,
-    paymentIntentId,
-  );
-  if (hasUnsettled || settled < topUpReceived(topUp)) {
+  const { hasPending, settled, partWithoutEventAmount } =
+    await settledTopUpRefundOf(deps, topUp, paymentIntentId);
+  // 没有事件的拆分按已到账计（hasPartWithoutEvent 在这里不看）：它的
+  // 金额加进已确认的合计再比
+  if (hasPending || settled + partWithoutEventAmount < topUpReceived(topUp)) {
     await deps.revertTopUpRefund(topUp.id);
   }
 }

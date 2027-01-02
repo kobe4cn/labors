@@ -3807,10 +3807,10 @@ describe("按资金来源拆退款（ADR 0018）", () => {
   // 的——两种来由落到库里是同一种形状，分不清钱到没到：网关回了
   // pending、pending 事件写入失败（派发先写 part、后写事件）；网关同步
   // 成功、Stripe 的 refund.created 还没落库（同步成功派发不写事件）。状
-  // 态为空按在途算（和 webhook 侧 settledTopUpRefund 同一条口径）：不然
-  // 本轮新分录同步成功、两笔凑够实收就标了，可那笔的钱没到（多标）。
-  // 只漏标：之后两笔的事件都到 succeeded，webhook 路径补标。把快照改回
-  // 「状态为空算已到账」，这两条变红
+  // 态为空按在途算（和 webhook 侧的标记同一条口径）：不然本轮新分录同
+  // 步成功、两笔凑够实收就标了，可那笔的钱没到（多标）。只漏标：之后
+  // 两笔的事件都到 succeeded，webhook 路径补标。把快照改回「状态为空算
+  // 已到账」，这两条变红
   const earlierPartWithoutEvent = [
     {
       how: "网关回 pending、pending 事件写入失败",
@@ -3949,6 +3949,137 @@ describe("按资金来源拆退款（ADR 0018）", () => {
       expect(refundLines()).toHaveLength(eventFailedLog ? 1 : 0);
     },
   );
+
+  // #3981 打回（合入 #3998 之后）：撤回原来直接取标记条件的反。作废重
+  // 派后新派那笔同步成功、事件还没落库（状态为空），按标记口径算在途；
+  // 这时 Stripe 重投旧那笔的 failed 事件，撤回就会把派发刚标的 refunded
+  // 撤回 applied——钱在网关上其实已经退满，之后放弃时会多退。撤回只认
+  // pending / requires_action 是在途，没有事件的 part 按已到账计。把撤回
+  // 改回「有没有事件的 part 就撤回」，这条在重投那一步变红
+  it("整笔从 Top-up 退、网关同步成功（派发当场标 refunded）→ 这笔 failed：撤回 applied → Operator 作废、下一轮重派同步成功（派发再标 refunded，新 part 还没有事件）→ Stripe 重投旧那笔的 failed：补付保持 refunded、退款凭据还是重派那笔，不撤回；之后重派那笔在网关上真的失败才撤回（#3981 打回）", async () => {
+    const { clock, repo, payments, marketplace } = await setup();
+    const topUpAt = new Date(NOW.getTime() - 120_000);
+    const paid = await publishPaid(marketplace, payments, "r1");
+    const { paymentIntentId: topUpIntentId } = await applyPaidTopUp(
+      repo,
+      payments,
+      paid.job.id,
+      10_000,
+      { amount: 1_200, fee: 62 },
+      topUpAt,
+    );
+    const topUp = (await repo.getTopUpByPaymentIntent(topUpIntentId))!;
+    const error = vi.spyOn(console, "error").mockImplementation(() => {});
+    // 实收 1_262，一条分录整笔从 Top-up 退
+    const entry = await appendRefundEntry(repo, paid.job.id, "r1", 1_262);
+    const partsOfTopUp = async () =>
+      (await repo.listGatewayRefundParts([paid.job.id])).map((part) => [
+        part.reference,
+        part.gatewayStatus,
+      ]);
+    /** webhook 路由里那次调用（repo、topUps 同一仓储），事件时间取当前时刻。 */
+    const webhook = (refundId: string, status: "succeeded" | "failed") => {
+      clock.advance(60_000);
+      return recordGatewayRefundEvent(
+        { repo, topUps: repo },
+        {
+          refundId,
+          paymentIntentId: topUpIntentId,
+          amount: 1_262,
+          status,
+          ledgerEntryId: entry.id,
+          at: clock.now(),
+        },
+      );
+    };
+
+    // 第一轮：网关同步成功，part 落库、事件还没到，派发当场标 refunded
+    clock.advance(3_600_000);
+    const issuedAt = clock.now();
+    await marketplace.advanceToNow();
+    const voided = gatewayReferenceOf(payments, entry.id, topUpIntentId);
+    expect(await partsOfTopUp()).toEqual([[voided, undefined]]);
+    expect(await topUpStateOf(repo, topUpIntentId)).toEqual({
+      status: "refunded",
+      refundReference: voided,
+      appliedAt: topUpAt,
+    });
+    // Stripe 的 refund.created（succeeded）到了：已是 refunded，不变
+    await webhook(voided, "succeeded");
+    expect(await partsOfTopUp()).toEqual([[voided, "succeeded"]]);
+    expect(await topUpStateOf(repo, topUpIntentId)).toEqual({
+      status: "refunded",
+      refundReference: voided,
+      appliedAt: topUpAt,
+    });
+
+    // 这笔退款在网关上失败、webhook 收到 failed：已确认的已退不够实收，
+    // 撤回 applied（这一步是对的）
+    payments.failRefund(voided);
+    await webhook(voided, "failed");
+    expect(await topUpStateOf(repo, topUpIntentId)).toEqual({
+      status: "applied",
+      refundReference: undefined,
+      appliedAt: topUpAt,
+    });
+
+    // 满 24 小时后 Operator 作废这笔退款，下一轮重派：网关同步成功，新
+    // part 落库、事件还没到（状态为空），旧那笔作废后不再列出；派发当
+    // 场再标 refunded，凭据是重派的那笔
+    clock.set(new Date(issuedAt.getTime() + 24 * 3_600_000));
+    await marketplace.voidGatewayRefund({
+      jobId: paid.job.id,
+      ledgerEntryId: entry.id,
+      refundId: voided,
+      reason: "Refund failed on Stripe",
+      operatorId: "op-finance",
+    });
+    payments.expireIdempotencyKeys();
+    clock.advance(3_600_000);
+    await marketplace.advanceToNow();
+    const reissued = (await repo.listGatewayRefundParts([paid.job.id]))[0]!
+      .reference;
+    expect(reissued).not.toBe(voided);
+    expect(await partsOfTopUp()).toEqual([[reissued, undefined]]);
+    const refundedByRedispatch = {
+      status: "refunded",
+      refundReference: reissued,
+      appliedAt: topUpAt,
+    };
+    expect(await topUpStateOf(repo, topUpIntentId)).toEqual(
+      refundedByRedispatch,
+    );
+
+    // Stripe 重投旧那笔的 failed 事件：新 part 没有事件，按已到账计——
+    // 已确认的仍够实收，不撤回
+    const revert = vi.spyOn(repo, "revertTopUpRefund");
+    await webhook(voided, "failed");
+    expect(revert).not.toHaveBeenCalled();
+    expect(await topUpStateOf(repo, topUpIntentId)).toEqual(
+      refundedByRedispatch,
+    );
+
+    // 对照：重派那笔后来在网关上真的失败、failed 事件到了——这时才撤回
+    payments.failRefund(reissued);
+    await webhook(reissued, "failed");
+    expect(revert.mock.calls).toEqual([[topUp.id]]);
+    expect(await topUpStateOf(repo, topUpIntentId)).toEqual({
+      status: "applied",
+      refundReference: undefined,
+      appliedAt: topUpAt,
+    });
+    // 退款失败的告警只有两次「首次转失败」，旧那笔 failed 的重投、撤回
+    // 自己都不打日志（推了 24 小时之后派发轮里别的告警与这里无关，只看
+    // 退款失败的）
+    expect(
+      error.mock.calls
+        .map((args) => String(args[0]))
+        .filter((line) => line.includes("refund-failed")),
+    ).toEqual([
+      `[ops-alert] refund-failed refundId=${voided} paymentIntentId=${topUpIntentId} origin=platform`,
+      `[ops-alert] refund-failed refundId=${reissued} paymentIntentId=${topUpIntentId} origin=platform`,
+    ]);
+  });
 
   // 一条分录走哪条路径、从哪些来源拆，必须在它产生时就固定下来
   //（#2087 review）：派发按「Top-up 的 effectiveAt <= 分录 at」筛这条

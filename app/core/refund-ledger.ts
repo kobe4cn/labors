@@ -109,96 +109,125 @@ type RefundStatusRecord = Pick<
   "paymentIntentId" | "amount" | "reference" | "gatewayStatus"
 >;
 
+/** settledTopUpRefund 的结果：两种「在途」分开给，标记和撤回各按自己的口径取用。 */
+export type SettledTopUpRefund = {
+  /** 同一 PI 上还有 pending / requires_action 的：落库退款、拆分、没登记的网关外事件。 */
+  hasPending: boolean;
+  /** 同一 PI 上还有没有任何网关退款事件的拆分（状态为空，#3981）。 */
+  hasPartWithoutEvent: boolean;
+  /** 已确认的已退合计：不含 pending / requires_action 的，也不含没有事件的拆分。 */
+  settled: Cents;
+  /** 没有事件的拆分的金额合计：撤回那一侧把它当作已到账，加进 settled 再比。 */
+  partWithoutEventAmount: Cents;
+};
+
 /**
  * 一笔 Top-up 的 PaymentIntent 上「已确认」的已退合计（#3947，#3941 拆
- * 3/3，纯函数）：退款 webhook 给补付标 refunded 前的口径，最坏只能漏标、
- * 不能多标。不能拿 refundedByIntent 的已退来比：它把在途的也算了进去，
- * 同一笔 PI 上别的退款还 pending 时，后一笔确认的事件会提前把补付标成
- * refunded。口径和派发侧 markTopUpIfFullyRefunded 的「已到账」一致
- * （#3981：拆分状态为空算在途，两边同一条）：
+ * 3/3，纯函数）：退款 webhook 给补付标 refunded 前的口径，标记那一侧最
+ * 坏只能漏标、不能多标。不能拿 refundedByIntent 的已退来比：它把在途的
+ * 也算了进去，同一笔 PI 上别的退款还 pending 时，后一笔确认的事件会提
+ * 前把补付标成 refunded。口径和派发侧 markTopUpIfFullyRefunded 的「已到
+ * 账」一致（#3981：拆分状态为空算在途，两边同一条；派发只标不撤）：
  * - 落库退款（gateway_refunds）里 paymentIntentId 是这笔 PI 的：网关状态
  *   为空或 succeeded 的金额计入 settled；pending / requires_action 不计金
- *   额、hasUnsettled 为 true；failed / canceled 不计。落库退款的状态为空
+ *   额、hasPending 为 true；failed / canceled 不计。落库退款的状态为空
  *   照旧算已到账——「状态为空算在途」的决定（#3981）只针对拆分：原路径
  *   的退款不退 Top-up 的 PI，派发两步写之间的窗口只出在拆分上。
  * - 拆分（gateway_refund_parts，带事件的最新状态）里 paymentIntentId 是
  *   这笔 PI 的：只有 succeeded 的金额计入 settled；pending /
- *   requires_action 不计金额、hasUnsettled 为 true；failed / canceled 不
+ *   requires_action 不计金额、hasPending 为 true；failed / canceled 不
  *   计。状态为空＝这个 reference 还没有任何网关退款事件（两个适配器都
  *   是 LEFT JOIN gateway_refund_events，没有事件行就不带 gatewayStatus）
- *   ＝按在途算（#3981）：派发先写 part、后写 pending 事件，两步之间（或
- *   事件写入失败后，只打日志）状态就是空的，算已确认会让同一 PI 上另一
- *   笔的 succeeded 事件提前标（多标）。代价：同步成功、Stripe 的
- *   refund.created 还没落库的 part 也算在途，只会漏标，由之后到达的事
- *   件补标；重放核对落的占位 reference（reconciled:<PI>，见
- *   refund-dispatch 的 reconcileAlreadyCompleted）永远没有事件，一直算
- *   在途；没有事件的历史数据由 #3952 的 runbook SQL 兜底补标。
+ *   时金额不计入 settled：hasPartWithoutEvent 为 true，金额合计单独给
+ *   partWithoutEventAmount（#3981）。作废的 part 读不到，不在这里。
  * - 网关外退款事件：succeeded 的按 succeededExternalByIntent 计入，退款
  *   号已是落库 reference 的（财务登记过）不重复计——所以 reference 集合
  *   收该 Job 全部落库记录的 reference、不筛状态；退款号没登记、还在
- *   pending / requires_action 的事件也算在途（hasUnsettled）。
- * 别的 PI 上的记录和事件不看。调用方在 !hasUnsettled 且 settled 不小于
- * Top-up 实收（amount + fee + paymentFee）时才标。
+ *   pending / requires_action 的事件也算在途（hasPending）。
+ * 别的 PI 上的记录和事件不看。
+ *
+ * 两种在途分开返回，因为标记和撤回对「没有事件的拆分」的取法不一样
+ * （#3981 打回：撤回不能取标记条件的反）：
+ * - 标记（markRefundedTopUp、派发侧）：hasPending 或 hasPartWithoutEvent
+ *   任一为真，或 settled 小于 Top-up 实收（amount + fee + paymentFee），
+ *   都不标。多拦的代价只是漏标：同步成功、refund.created 还没落库的
+ *   part 也会拦住，由之后到达的事件（或之后的派发轮）补标；重放核对落
+ *   的占位 reference（reconciled:<PI>，见 refund-dispatch 的
+ *   reconcileAlreadyCompleted）永远没有事件，那个 PI 一直不标；没有事件
+ *   的历史数据由 #3952 的 runbook SQL 兜底补标。
+ * - 撤回（unmarkRefundedTopUp）：只有 hasPending 算在途，没有事件的拆
+ *   分按已到账计（settled + partWithoutEventAmount 不小于实收就不撤
+ *   回）。原因见那里的注释：错撤回会多退。
  *
  * 读不到作废行（两个适配器都不返回）；platform 事件比落库记录先到时，
- * 这笔退款哪边都不计，只会漏标，可接受。
+ * 这笔退款哪边都不计，标记只会漏标，可接受。
  */
 export function settledTopUpRefund(
   paymentIntentId: string,
   refunds: readonly RefundStatusRecord[],
   parts: readonly RefundStatusRecord[],
   externalEvents: readonly GatewayRefundEventRecord[],
-): { hasUnsettled: boolean; settled: Cents } {
+): SettledTopUpRefund {
   const recordedReferences = new Set<string>();
-  // 这批落库记录里挂这笔 PI 的：已确认的金额，以及有没有在途的。状态为
-  // 空的怎么归类见上面两类各自的口径
+  // 这批落库记录里挂这笔 PI 的：已确认的金额，以及两种在途各有没有。状态
+  // 为空的怎么归类见上面两类各自的口径——落库退款算已到账，拆分单独报出
   const confirmedOf = (
     records: readonly RefundStatusRecord[],
-    noEventIsUnsettled: boolean,
-  ): { hasUnsettled: boolean; settled: Cents } => {
-    let hasUnsettled = false;
-    let settled: Cents = 0;
+    withoutEventIsArrived: boolean,
+  ): SettledTopUpRefund => {
+    const outcome: SettledTopUpRefund = {
+      hasPending: false,
+      hasPartWithoutEvent: false,
+      settled: 0,
+      partWithoutEventAmount: 0,
+    };
     for (const record of records) {
       recordedReferences.add(record.reference);
       if (record.paymentIntentId !== paymentIntentId) {
         continue;
       }
       if (record.gatewayStatus === undefined) {
-        if (noEventIsUnsettled) {
-          hasUnsettled = true;
+        if (withoutEventIsArrived) {
+          outcome.settled += record.amount;
         } else {
-          settled += record.amount;
+          outcome.hasPartWithoutEvent = true;
+          outcome.partWithoutEventAmount += record.amount;
         }
       } else if (isPendingStatus(record.gatewayStatus)) {
-        hasUnsettled = true;
+        outcome.hasPending = true;
       } else if (record.gatewayStatus === "succeeded") {
-        settled += record.amount;
+        outcome.settled += record.amount;
       }
     }
-    return { hasUnsettled, settled };
+    return outcome;
   };
-  const fromRefunds = confirmedOf(refunds, false);
-  const fromParts = confirmedOf(parts, true);
-  let hasUnsettled = fromRefunds.hasUnsettled || fromParts.hasUnsettled;
+  const fromRefunds = confirmedOf(refunds, true);
+  const fromParts = confirmedOf(parts, false);
+  let hasPending = fromRefunds.hasPending || fromParts.hasPending;
   let settled = fromRefunds.settled + fromParts.settled;
   for (const event of externalEvents) {
     // 最后一个条件只是防重，不是另一条口径：已登记的网关外事件就是那条
     // 落库记录 JOIN 出来的同一事件，它 pending 时上面的记录循环已经置了
-    // hasUnsettled；只有退款号相同、PI 对不上的脏数据才轮得到它区分
+    // hasPending；只有退款号相同、PI 对不上的脏数据才轮得到它区分
     if (
       event.paymentIntentId === paymentIntentId &&
       event.origin === "external" &&
       isPendingStatus(event.status) &&
       !recordedReferences.has(event.refundId)
     ) {
-      hasUnsettled = true;
+      hasPending = true;
     }
   }
   const externalSettled =
     succeededExternalByIntent(externalEvents, recordedReferences).get(
       paymentIntentId,
     ) ?? 0;
-  return { hasUnsettled, settled: settled + externalSettled };
+  return {
+    hasPending,
+    hasPartWithoutEvent: fromParts.hasPartWithoutEvent,
+    settled: settled + externalSettled,
+    partWithoutEventAmount: fromParts.partWithoutEventAmount,
+  };
 }
 
 /**

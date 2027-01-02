@@ -4,6 +4,7 @@ import type {
   GatewayRefundPartRecord,
   GatewayRefundRecord,
 } from "./ports";
+import type { SettledTopUpRefund } from "./refund-ledger";
 import {
   refundedByIntent,
   settledTopUpRefund,
@@ -220,8 +221,10 @@ describe("succeededExternalByIntent（#3717 差额可被吸收的网关外额度
 
 // Top-up 的「已确认已退」合计（#3947，#3941 拆 3/3）：退款 webhook 给补付
 // 标 refunded 前的口径——只算网关已确认的落库退款（succeeded，或状态为
-// 空）与拆分（succeeded，#3981 起状态为空算在途），加网关外 succeeded 的
-// 退款；同一 PI 上还有在途的就不标。
+// 空）与拆分（succeeded），加网关外 succeeded 的退款。两种「在途」分开
+// 返回（#3981 打回）：pending / requires_action 是 hasPending；拆分状态
+// 为空（＝还没有任何事件，#3981）是 hasPartWithoutEvent、金额单独给。
+// 标记两种都拦；撤回只认 hasPending，没有事件的拆分按已到账计
 describe("settledTopUpRefund（#3947 Top-up 已确认的已退合计）", () => {
   const T1 = new Date("2026-12-10T08:00:00.000Z");
   /** 落库退款（gateway_refunds）与拆分（gateway_refund_parts）共有的四个字段。 */
@@ -258,80 +261,126 @@ describe("settledTopUpRefund（#3947 Top-up 已确认的已退合计）", () => 
     };
   }
 
+  /** 两个标志都为否、两个金额都是 0，再叠上给定的字段（toEqual 比整份结果）。 */
+  const outcome = (
+    fields: Partial<SettledTopUpRefund> = {},
+  ): SettledTopUpRefund => ({
+    hasPending: false,
+    hasPartWithoutEvent: false,
+    settled: 0,
+    partWithoutEventAmount: 0,
+    ...fields,
+  });
+
   it("没有落库记录、没有事件：合计 0，没有在途的退款", () => {
-    expect(settledTopUpRefund("pi_1", [], [], [])).toEqual({
-      hasUnsettled: false,
-      settled: 0,
-    });
+    expect(settledTopUpRefund("pi_1", [], [], [])).toEqual(outcome());
   });
 
   it.each([
     { gatewayStatus: undefined, why: "网关状态为空（事件还没到，照旧算已到账；#3981 起只有拆分的状态为空算在途）" },
     { gatewayStatus: "succeeded" as const, why: "succeeded" },
-  ])("落库退款$why：计入合计，不算在途", ({ gatewayStatus }) => {
+  ])("落库退款$why：计入合计，两种在途都不算", ({ gatewayStatus }) => {
     expect(
       settledTopUpRefund("pi_1", [refund({ gatewayStatus })], [], []),
-    ).toEqual({ hasUnsettled: false, settled: 2_000 });
+    ).toEqual(outcome({ settled: 2_000 }));
   });
 
-  it("拆分 succeeded：计入合计，不算在途", () => {
+  it("拆分 succeeded：计入合计，两种在途都不算", () => {
     expect(
       settledTopUpRefund("pi_1", [], [part({ gatewayStatus: "succeeded" })], []),
-    ).toEqual({ hasUnsettled: false, settled: 130 });
+    ).toEqual(outcome({ settled: 130 }));
   });
 
   // #3981：派发先写 part、后写 pending 事件，两步之间（或事件写入失败
   // 后）拆分的网关状态为空——分不清是同步成功、事件还没到，还是网关回
-  // 了 pending。状态为空就是这笔 reference 还没有任何事件，按在途算
-  it("拆分网关状态为空（part 已写、还没有任何事件）：金额不计、hasUnsettled（#3981）", () => {
-    expect(settledTopUpRefund("pi_1", [], [part()], [])).toEqual({
-      hasUnsettled: true,
-      settled: 0,
-    });
+  // 了 pending。状态为空就是这笔 reference 还没有任何事件，单独报出来
+  it("拆分网关状态为空（part 已写、还没有任何事件）：金额不计入 settled，hasPartWithoutEvent、金额单独返回；不算 hasPending（#3981）", () => {
+    expect(settledTopUpRefund("pi_1", [], [part()], [])).toEqual(
+      outcome({ hasPartWithoutEvent: true, partWithoutEventAmount: 130 }),
+    );
   });
 
-  it("同一 PI 上另一笔已够实收，但有一笔拆分状态为空：hasUnsettled，按在途拦住；这笔的事件到 succeeded 才算退满（#3981）", () => {
+  it("同一 PI 上另一笔已够实收，但有一笔拆分状态为空：标记被 hasPartWithoutEvent 拦住；这笔的事件到 succeeded 才算退满（#3981）", () => {
     // 之前轮次的 re_a：part 落了、pending 事件没写上；本轮 re_b 同步成功
     // 并已由事件确认，两笔合计 2_130 够实收
     const a = part({ amount: 2_000, reference: "re_a" });
     const b = part({ amount: 130, reference: "re_b", gatewayStatus: "succeeded" });
-    expect(settledTopUpRefund("pi_1", [], [a, b], [])).toEqual({
-      hasUnsettled: true,
-      settled: 130,
-    });
+    expect(settledTopUpRefund("pi_1", [], [a, b], [])).toEqual(
+      outcome({ hasPartWithoutEvent: true, settled: 130, partWithoutEventAmount: 2_000 }),
+    );
     // re_a 的事件到了、确认成功：两笔都算，不再有在途的
     expect(
       settledTopUpRefund("pi_1", [], [{ ...a, gatewayStatus: "succeeded" }, b], []),
-    ).toEqual({ hasUnsettled: false, settled: 2_130 });
+    ).toEqual(outcome({ settled: 2_130 }));
+  });
+
+  // #3981 打回里的形状：旧那笔（re_a）作废后读不出来，重派的 re_e 同步
+  // 成功、事件还没落库。撤回只认 hasPending、把没有事件的拆分按已到账
+  // 计——报成在途的话，旧那笔 failed 事件重投时会把补付错撤回、多退
+  it("作废重派后的形状（旧那笔读不出来，重派的 re_e 退满 2_130、还没有事件，旧那笔的 failed 事件重投）：hasPending 为 false、金额单独给——撤回那一侧算已到账，标记那一侧仍被拦住（#3981 打回）", () => {
+    expect(
+      settledTopUpRefund(
+        "pi_1",
+        [],
+        [part({ amount: 2_130, reference: "re_e" })],
+        [external({ refundId: "re_a", amount: 2_130, status: "failed" })],
+      ),
+    ).toEqual(
+      outcome({ hasPartWithoutEvent: true, partWithoutEventAmount: 2_130 }),
+    );
+  });
+
+  it("没有事件的拆分和已确认的拆分各退一部分（re_a 2_000 succeeded + re_b 130 没有事件）：settled 2_000、partWithoutEventAmount 130，撤回那一侧两项相加够实收 2_130", () => {
+    expect(
+      settledTopUpRefund(
+        "pi_1",
+        [],
+        [
+          part({ amount: 2_000, reference: "re_a", gatewayStatus: "succeeded" }),
+          part({ amount: 130, reference: "re_b" }),
+        ],
+        [],
+      ),
+    ).toEqual(outcome({ hasPartWithoutEvent: true, settled: 2_000, partWithoutEventAmount: 130 }));
   });
 
   it.each(["pending", "requires_action"] as const)(
-    "落库退款是 %s（在途）：金额不计，hasUnsettled",
+    "落库退款是 %s（在途）：金额不计，hasPending",
     (status) => {
-      expect(settledTopUpRefund("pi_1", [refund({ gatewayStatus: status })], [], [])).toEqual({
-        hasUnsettled: true,
-        settled: 0,
-      });
+      expect(settledTopUpRefund("pi_1", [refund({ gatewayStatus: status })], [], [])).toEqual(
+        outcome({ hasPending: true }),
+      );
     },
   );
 
   it.each(["pending", "requires_action"] as const)(
-    "拆分是 %s（在途）：金额不计，hasUnsettled",
+    "拆分是 %s（在途）：金额不计，hasPending，不算 hasPartWithoutEvent",
     (status) => {
-      expect(settledTopUpRefund("pi_1", [], [part({ gatewayStatus: status })], [])).toEqual({
-        hasUnsettled: true,
-        settled: 0,
-      });
+      expect(settledTopUpRefund("pi_1", [], [part({ gatewayStatus: status })], [])).toEqual(
+        outcome({ hasPending: true }),
+      );
     },
   );
 
+  it("同一 PI 上既有 pending 的拆分（re_a 2_000）、又有还没有事件的拆分（re_b 130）：两种在途分开返回，金额都不计", () => {
+    expect(
+      settledTopUpRefund(
+        "pi_1",
+        [],
+        [part({ amount: 2_000, reference: "re_a", gatewayStatus: "pending" }), part()],
+        [],
+      ),
+    ).toEqual(
+      outcome({ hasPending: true, hasPartWithoutEvent: true, partWithoutEventAmount: 130 }),
+    );
+  });
+
   it.each(["failed", "canceled"] as const)(
-    "落库退款是 %s：金额不计，也不算在途",
+    "落库退款是 %s：金额不计，两种在途都不算",
     (status) => {
-      expect(settledTopUpRefund("pi_1", [refund({ gatewayStatus: status })], [], [])).toEqual({
-        hasUnsettled: false,
-        settled: 0,
-      });
+      expect(settledTopUpRefund("pi_1", [refund({ gatewayStatus: status })], [], [])).toEqual(
+        outcome(),
+      );
     },
   );
 
@@ -343,7 +392,7 @@ describe("settledTopUpRefund（#3947 Top-up 已确认的已退合计）", () => 
         [part({ gatewayStatus: "succeeded" })],
         [],
       ),
-    ).toEqual({ hasUnsettled: true, settled: 130 });
+    ).toEqual(outcome({ hasPending: true, settled: 130 }));
     // re_a 确认之后才够
     expect(
       settledTopUpRefund(
@@ -352,7 +401,7 @@ describe("settledTopUpRefund（#3947 Top-up 已确认的已退合计）", () => 
         [part({ gatewayStatus: "succeeded" })],
         [],
       ),
-    ).toEqual({ hasUnsettled: false, settled: 2_130 });
+    ).toEqual(outcome({ settled: 2_130 }));
   });
 
   it("落库退款、拆分与网关外 succeeded 的退款按这笔 PI 累加", () => {
@@ -363,11 +412,11 @@ describe("settledTopUpRefund（#3947 Top-up 已确认的已退合计）", () => 
         [part({ gatewayStatus: "succeeded" })],
         [external({ amount: 500 }), external({ refundId: "re_ext_2", amount: 70 })],
       ),
-    ).toEqual({ hasUnsettled: false, settled: 2_700 });
+    ).toEqual(outcome({ settled: 2_700 }));
   });
 
   it.each(["pending", "requires_action"] as const)(
-    "没登记的网关外退款是 %s（在途）：金额不计，hasUnsettled",
+    "没登记的网关外退款是 %s（在途）：金额不计，hasPending",
     (status) => {
       expect(
         settledTopUpRefund(
@@ -376,18 +425,18 @@ describe("settledTopUpRefund（#3947 Top-up 已确认的已退合计）", () => 
           [],
           [external({ status })],
         ),
-      ).toEqual({ hasUnsettled: true, settled: 2_000 });
+      ).toEqual(outcome({ hasPending: true, settled: 2_000 }));
     },
   );
 
   it.each(["failed", "canceled"] as const)(
-    "网关外退款是 %s：金额不计，也不算在途",
+    "网关外退款是 %s：金额不计，两种在途都不算",
     (status) => {
       expect(
         settledTopUpRefund("pi_1", [refund({ gatewayStatus: "succeeded" })], [], [
           external({ status }),
         ]),
-      ).toEqual({ hasUnsettled: false, settled: 2_000 });
+      ).toEqual(outcome({ settled: 2_000 }));
     },
   );
 
@@ -409,7 +458,7 @@ describe("settledTopUpRefund（#3947 Top-up 已确认的已退合计）", () => 
           parts,
           [external({ refundId: "re_ext", amount: 2_000 })],
         ),
-      ).toEqual({ hasUnsettled: false, settled: 2_000 });
+      ).toEqual(outcome({ settled: 2_000 }));
     },
   );
 
@@ -424,18 +473,21 @@ describe("settledTopUpRefund（#3947 Top-up 已确认的已退合计）", () => 
         [],
         [external({ refundId: "re_a", status: "pending" })],
       ),
-    ).toEqual({ hasUnsettled: false, settled: 2_000 });
+    ).toEqual(outcome({ settled: 2_000 }));
   });
 
-  it("别的 PI 上的落库记录与事件不计：那边有在途的也不影响这笔 PI", () => {
+  it("别的 PI 上的落库记录与事件不计：那边有在途的、没有事件的拆分也不影响这笔 PI", () => {
     expect(
       settledTopUpRefund(
         "pi_1",
         [refund({ gatewayStatus: "succeeded" }), refund({ paymentIntentId: "pi_2", gatewayStatus: "pending" })],
-        [part({ paymentIntentId: "pi_2", amount: 9_999, gatewayStatus: "succeeded" })],
+        [
+          part({ paymentIntentId: "pi_2", amount: 9_999, gatewayStatus: "succeeded" }),
+          part({ paymentIntentId: "pi_2", reference: "re_p2_noevent" }),
+        ],
         [external({ amount: 500 }), external({ paymentIntentId: "pi_2", refundId: "re_ext_2", amount: 9_999 })],
       ),
-    ).toEqual({ hasUnsettled: false, settled: 2_500 });
+    ).toEqual(outcome({ settled: 2_500 }));
   });
 
   it("不是网关外（platform）的事件不看：钱已经在落库记录里", () => {
@@ -446,6 +498,6 @@ describe("settledTopUpRefund（#3947 Top-up 已确认的已退合计）", () => 
         [],
         [external({ origin: "platform", refundId: "re_platform_only", status: "pending" })],
       ),
-    ).toEqual({ hasUnsettled: false, settled: 2_000 });
+    ).toEqual(outcome({ settled: 2_000 }));
   });
 });

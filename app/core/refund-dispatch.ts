@@ -363,14 +363,16 @@ export function refundDispatchRule(deps: {
     //   （#3981）。状态取自 gateway_refund_events，为空就是这笔
     //   reference 还没有任何事件：派发先写 part、后写 pending 事件，两
     //   步之间（或事件写入失败后）就是这种形状，分不清钱到没到，按在
-    //   途扣，和 webhook 侧 settledTopUpRefund 同一条口径——算已到账的
-    //   话，本轮新分录同步成功、两笔凑够实收就标了，那笔的钱却没到
-    //   （多标）。落库记录（原路径）的状态为空照旧算已到账：原路径不
-    //   退 Top-up 的 PI。代价只是漏标：同步成功、Stripe 的 refund.created
-    //   还没落库的 part 也算在途，这一轮不标，由之后到达的事件补标；重
-    //   放核对落的占位 reference（reconciled:<PI>，见
-    //   reconcileAlreadyCompleted）永远没有事件，那个 PI 派发侧一直不
-    //   标。没有事件的历史数据由 #3952 的 runbook SQL 兜底补标；
+    //   途扣，和 webhook 侧的标记（markRefundedTopUp）同一条口径——派
+    //   发只标不撤；webhook 的撤回不把这种 part 算在途，见
+    //   unmarkRefundedTopUp。算已到账的话，本轮新分录同步成功、两笔凑
+    //   够实收就标了，那笔的钱却没到（多标）。落库记录（原路径）的状态
+    //   为空照旧算已到账：原路径不退 Top-up 的 PI。代价只是漏标：同步成
+    //   功、Stripe 的 refund.created 还没落库的 part 也算在途，这一轮不
+    //   标，由之后到达的事件补标；重放核对落的占位 reference
+    //   （reconciled:<PI>，见 reconcileAlreadyCompleted）永远没有事件，
+    //   那个 PI 派发侧一直不标。没有事件的历史数据由 #3952 的 runbook
+    //   SQL 兜底补标；
     // - 网关外退款事件（origin=external）里状态是 pending /
     //   requires_action、退款号还不是落库 reference 的——已落库的那笔按
     //   它自己的记录数过一次，这里再数就重复扣减（这个条件只是防重：
@@ -554,9 +556,11 @@ export function refundDispatchRule(deps: {
     // 影响派发：已经是 refunded（返回 false）静默跳过，抛错只打一行日
     // 志，分录照常推进、返回值不变。这里只标不撤回（#3952 的代拍板）：
     // 派发只在发出退款的那一刻知道网关状态，拿不到「后来失败了」的信
-    // 号；网关事后报 failed / canceled 的由退款 webhook 按同一套口径
-    // 撤回 applied（gateway-refund-events.ts 的 unmarkRefundedTopUp），
-    // 撤回后那笔 part 作废重派成功时这里重新标、退款凭据是新那笔的。
+    // 号；网关事后报 failed / canceled 的由退款 webhook 撤回 applied
+    // （gateway-refund-events.ts 的 unmarkRefundedTopUp）。撤回只把
+    // pending / requires_action 算在途，网关状态为空的 part 按已到账计，
+    // 和这里的标记不对称（错撤回会多退，原因见那里）。撤回后那笔 part
+    // 作废重派成功时这里重新标、退款凭据是新那笔的。
     // 已知缺口，由后续议题处理、本片不做：撤回抛错、Stripe 重投之前那
     // 笔 part 已作废重派成功的，这里返回 false 不覆盖，重投时已确认的
     // 又够了、不撤回，refund_reference 仍是作废的那笔；这里抛错、或重

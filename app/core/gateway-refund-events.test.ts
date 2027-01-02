@@ -1906,6 +1906,68 @@ describe("recordGatewayRefundEvent：退款事件把退满的补付标 refunded�
     expect(errorSpy).not.toHaveBeenCalled();
   });
 
+  // 同上，形状换成「另一笔已经退满实收、还有一笔拆分没有任何事件」：
+  // 拦住标记的只有「没有事件的拆分」这一条（已确认的合计已经够）。标记
+  // 的条件里去掉 hasPartWithoutEvent，这条变红
+  it("另一笔已经退满实收并确认成功，但同一 PI 上还有一笔拆分没有任何事件（状态为空）：合计已经够实收也不标，重投退满那笔的事件也不标；没有事件那笔的事件到 succeeded 时才标，退款号是它（#3981）", async () => {
+    const { repo, jobId, topUpId } = await seedTopUp("applied");
+    // re_a：part 已落库、事件没写上；re_full：另一笔，退满实收
+    const entryA = await appendRefundEntry(repo, jobId, "r1", 1);
+    await repo.recordGatewayRefundPart({
+      ledgerEntryId: entryA.id,
+      jobId,
+      paymentIntentId: TOP_UP_INTENT,
+      amount: 1,
+      reference: "re_a_3981_extra",
+      createdAt: T0,
+    });
+    const entryFull = await appendRefundEntry(repo, jobId, "r1", TOP_UP_TOTAL);
+    await repo.recordGatewayRefundPart({
+      ledgerEntryId: entryFull.id,
+      jobId,
+      paymentIntentId: TOP_UP_INTENT,
+      amount: TOP_UP_TOTAL,
+      reference: "re_full_3981",
+      createdAt: T0,
+    });
+    const deps = { repo, topUps: repo };
+    const reads = spyOnTopUpReads(repo);
+    const fullSucceeded = refundNotice({
+      refundId: "re_full_3981",
+      ledgerEntryId: entryFull.id,
+      at: T2,
+    });
+
+    // re_full 这一笔自己就退满了实收、钱也确认到了，但 re_a 还没有任何事件
+    await recordGatewayRefundEvent(deps, fullSucceeded);
+    expect(reads.markTopUpRefunded).not.toHaveBeenCalled();
+    expect(await topUpStateOf(repo)).toEqual(appliedState);
+
+    // 重投 re_full：照样被 re_a 拦住
+    await recordGatewayRefundEvent(deps, fullSucceeded);
+    expect(reads.markTopUpRefunded).not.toHaveBeenCalled();
+    expect(await topUpStateOf(repo)).toEqual(appliedState);
+
+    await recordGatewayRefundEvent(
+      deps,
+      refundNotice({
+        refundId: "re_a_3981_extra",
+        amount: 1,
+        ledgerEntryId: entryA.id,
+        at: T3,
+      }),
+    );
+    expect(reads.markTopUpRefunded.mock.calls).toEqual([
+      [topUpId, "re_a_3981_extra"],
+    ]);
+    expect(await topUpStateOf(repo)).toEqual({
+      status: "refunded",
+      refundReference: "re_a_3981_extra",
+      appliedAt: APPLIED_AT,
+    });
+    expect(errorSpy).not.toHaveBeenCalled();
+  });
+
   // 合计已经够实收时，挡住标记的只有「同一 PI 上还有在途的」这一条：
   // 落库退款与没登记的网关外退款两种形状、pending 与 requires_action 两种状态
   it.each([
@@ -2600,7 +2662,7 @@ describe("recordGatewayRefundEvent：退款事件把退满的补付标 refunded�
     });
   });
 
-  it("已确认的合计仍够实收，但同一 PI 上另有一笔还在 pending（re_A 退满、re_B 多退 1、re_C 在途），re_B 转 failed：和标记条件对称，有在途的就撤回；re_C 确认成功时重新标上，退款号是它", async () => {
+  it("已确认的合计仍够实收，但同一 PI 上另有一笔还在 pending（re_A 退满、re_B 多退 1、re_C 在途），re_B 转 failed：有 pending 的就撤回（这一种在途标记、撤回都拦）；re_C 确认成功时重新标上，退款号是它", async () => {
     const { repo, topUpId } = await seedAppliedVariationTopUp();
     const deps = { repo, topUps: repo };
     await recordGatewayRefundEvent(
@@ -2648,6 +2710,62 @@ describe("recordGatewayRefundEvent：退款事件把退满的补付标 refunded�
       refundReference: "re_inflight_3952",
       appliedAt: APPLIED_AT,
     });
+  });
+
+  // #3981 打回（合入 #3998 之后）：撤回不取标记条件的反。作废重派后的
+  // 形状——旧那笔作废后读不到，PI 上只剩重派那笔 part、还没有事件（状态
+  // 为空），补付已被派发当场标回 refunded。标记把这种 part 算在途；撤回
+  // 把它按已到账计，不然旧那笔 failed 重投时会错撤回、之后放弃时多退。
+  // 经真实派发走完整个顺序的用例在 refund-dispatch.test.ts（#3981 打回）
+  it("补付已被派发标成 refunded，PI 上只有重派那笔 part、还没有事件（状态为空）：旧那笔作废后 failed 事件重投，不撤回——同一份数据标记那一侧算在途，两侧不对称；重派那笔真的 failed 才撤回（#3981 打回）", async () => {
+    const { repo, jobId, topUpId } = await seedTopUp("applied");
+    // 派发重派后的形状：新 part 已落库、Stripe 的 refund.created 还没到；
+    // 派发当场把补付标成 refunded，凭据是重派那笔
+    const entry = await appendRefundEntry(repo, jobId, "r1", TOP_UP_TOTAL);
+    await repo.recordGatewayRefundPart({
+      ledgerEntryId: entry.id,
+      jobId,
+      paymentIntentId: TOP_UP_INTENT,
+      amount: TOP_UP_TOTAL,
+      reference: "re_e_3981",
+      createdAt: T0,
+    });
+    expect(await repo.markTopUpRefunded(topUpId, "re_e_3981")).toBe(true);
+    const refundedByRedispatch = {
+      status: "refunded",
+      refundReference: "re_e_3981",
+      appliedAt: APPLIED_AT,
+    };
+    expect(await topUpStateOf(repo)).toEqual(refundedByRedispatch);
+    const reads = spyOnTopUpReads(repo);
+
+    // Stripe 重投旧那笔（re_a）的 failed 事件：re_a 已作废、不在拆分里，
+    // PI 上只有没有事件的 re_e——按已到账计，已退仍够实收，不撤回
+    await recordGatewayRefundEvent(
+      { repo, topUps: repo },
+      refundNotice({
+        refundId: "re_a_3981",
+        status: "failed",
+        at: T2,
+      }),
+    );
+
+    expect(reads.revertTopUpRefund).not.toHaveBeenCalled();
+    expect(await topUpStateOf(repo)).toEqual(refundedByRedispatch);
+
+    // 对照：重派那笔后来真的失败、failed 事件到了——没有确认的已退，撤回
+    await recordGatewayRefundEvent(
+      { repo, topUps: repo },
+      refundNotice({
+        refundId: "re_e_3981",
+        ledgerEntryId: entry.id,
+        status: "failed",
+        at: T3,
+      }),
+    );
+
+    expect(reads.revertTopUpRefund.mock.calls).toEqual([[topUpId]]);
+    expect(await topUpStateOf(repo)).toEqual(appliedState);
   });
 
   it.each(["pending", "void"] as const)(
