@@ -5,6 +5,7 @@ import type { Cents } from "./money";
 import { opsAlert } from "./ops-alert";
 import { paymentTotal } from "./payment-fee";
 import type {
+  GatewayRefundInfo,
   GatewayRefundReplayHold,
   GatewayRefundStatus,
   JobFundingSource,
@@ -74,7 +75,12 @@ import {
  * 中途失败的续退（#2088）：网关抛错（钱可能其实已退）或落记录失败时，
  * 那笔 PaymentIntent 本轮按已退金额不确定处理（见 uncertain），本轮
  * 不再派发它、差额也不记，抛给分录级兜底按「refund dispatch failed」
- * 告警。下一轮按落库的 parts 重算：已有 part 的来源跳过，失败那笔的
+ * 告警。其中的可重试失败（不是拒绝、也不是「已全额退款」的重放）另按
+ * 指数退避重试（#3635，见 recordRetryableFailure）：10 秒起每次翻倍、
+ * 封顶 1 小时，到点之前整个 Job 不进待派发、排在后面的分录静默跳过；
+ * 累计 15 次仍失败先向网关核对，查不到自家的退款才转失败（那一轮同
+ * 一 Job 排在后面的分录同样跳过，下一轮照常）。下一轮按落库的 parts
+ * 重算：已有 part 的来源跳过，失败那笔的
  * 金额由「分录金额 − parts 合计」和来源余额确定地算出来，幂等键和金
  * 额都与上一轮相同。listGatewayRefundEntryIds 已把 parts 合计满额的
  * 分录并进已处理集合（#2088），这里不用自己再跳过。
@@ -108,6 +114,17 @@ import {
  * 用 deps.limit 覆盖。
  */
 export const REFUND_DISPATCH_BATCH_LIMIT = 50;
+
+/**
+ * 可重试的网关失败的指数退避（#3635，#3631 的决定）：首次失败后等 10 秒，
+ * 之后每次翻倍，单次间隔封顶 1 小时；累计失败满 REFUND_RETRY_MAX_ATTEMPTS
+ * 次仍失败就不再重试，先向网关核对再转失败。退避状态存
+ * refund_dispatch_attempts（#3634），派发成功后清掉。和下面的作废重放
+ * 退避（REPLAY_*）是两套状态，不共用行。
+ */
+export const REFUND_RETRY_BASE_MS = 10_000;
+export const REFUND_RETRY_MAX_INTERVAL_MS = 3_600_000;
+export const REFUND_RETRY_MAX_ATTEMPTS = 15;
 
 /**
  * 网关回放已作废旧退款号时的告警限频与退避（#3690 决定 3，#3766）：
@@ -147,9 +164,12 @@ export function refundDispatchRule(deps: {
     // 过期、降价、放弃单、Call-out 结算与 Dispute 退款的分录自然纳入，
     // 新格式 Guarantee 赔付同口径纳入（#3037，平台余额出资），带 by
     // operator 的旧格式存量排除。同一分录只退一次靠的就是已处理的不进
-    // 这个列表，超出 limit 的下一轮接着派
+    // 这个列表，超出 limit 的下一轮接着派。带上本轮时钟（#3635）：有分录
+    // 还在退避期内的 Job 整体排除，到点重新出现——退避中的分录不占名额、
+    // 不调网关、不打日志，也就不计入 stalled
     const due = await deps.repo.listPendingRefundEntries(
       deps.limit ?? REFUND_DISPATCH_BATCH_LIMIT,
+      now,
     );
     // 本轮是否有分录推进（#2202）：差额记录插入成功、对账补落成功、两条
     // 路径的退款记录落库成功都算；refund deferred、refund dispatch
@@ -402,10 +422,155 @@ export function refundDispatchRule(deps: {
     const roundRefundedByIntent = new Map<string, Cents>();
     // 本轮已退金额不确定的 PaymentIntent：网关调用抛错（例如超时，钱可能
     // 其实已经退出去），或者退款成功但记录没落下。本轮跳过它剩下的分录
-    // （不调网关；被挡的分录打一条「refund deferred」，两条路径同口径），
-    // 下一轮按落库的记录重算——否则后面的分录会
+    // （不调网关；被挡的分录打一条「refund deferred」，两条路径同口径；
+    // 因可重试的网关失败进退避的 Job 例外——它排在后面的分录在循环顶部
+    // 按 backoffJobs 静默跳过，#3635），下一轮按落库的记录重算——否则
+    // 后面的分录会
     // 按没扣掉这笔的余额去退，下一轮重放时同一个幂等键的金额也会变
     const uncertain = new Set<string>();
+    // 本轮有分录因可重试的网关失败记了退避的 Job（#3635；到上限转失败
+    // 的那一轮也在内）：它排在后面的分录本轮不派发、也不打日志（退避按
+    // Job 生效，下一轮它们整个被查询排除，本轮同口径；转失败那一轮则留
+    // 到下一轮按落库记录重算——查到自家退款时那笔 PI 仍按不确定处理，
+    // 接着派发要么打「refund deferred」、要么按没扣掉这笔的余额去退）。
+    // 只在记退避的那一轮有效，闭包局部变量，不放模块级（多实例约束）
+    const backoffJobs = new Set<string>();
+    // 「refund dispatch failed」告警（#863）：只写分录 id、job id、
+    // PaymentIntent id 与错误类型——message、金额可能含隐私。PaymentIntent
+    // id 只有一种情况拿不到——查付款记录这一步就抛错，这时不写这个字段。
+    // 分录级兜底与重试超限（#3635）共用，两处格式一致
+    const logDispatchFailure = (
+      error: unknown,
+      entry: LedgerEntry & { jobId: string },
+      paymentIntentId: string | undefined,
+    ): void => {
+      const paymentIntentPart =
+        paymentIntentId === undefined
+          ? ""
+          : `, paymentIntent ${paymentIntentId}`;
+      console.error(
+        `refund dispatch failed for entry ${entry.id} (job ${entry.jobId}${paymentIntentPart}): ${errorNameOf(error)}${gatewayErrorDetail(error)}`,
+      );
+    };
+    // 钱确定没退出去、按「网关同步 failed」落库时用的合成退款号与状态：
+    // Stripe 拒绝创建退款（#3633）与重试超限（#3635）共用。带时间戳，
+    // 事件主键不冲突、作废重派后再转失败也不冲突；createdAt 取本轮时钟，
+    // 满 24 小时作废的判断才对得上派发时钟
+    const synthesizeFailedRefund = (
+      entry: LedgerEntry & { jobId: string },
+      cause: "rejected" | "retry_exhausted",
+    ): { reference: string; status: GatewayRefundStatus; createdAt: Date } => ({
+      reference: `${cause}_${entry.id}_${now.getTime()}`,
+      status: "failed",
+      createdAt: now,
+    });
+    // 可重试的网关失败（#3635；不是拒绝、也不是「已全额退款」的重放）记
+    // 一次退避，返回累计失败次数。读旧次数是为了先算出下次重试时间（端口
+    // 的 record 要它当输入），超限与否以库里累加后的次数为准。读或写自己
+    // 抛错只记一行日志：退避状态不是事实来源，记不上无非是下一轮照旧重
+    // 试、多调一次网关，不能盖掉网关失败这件事本身。只写 id 与错误类型
+    const recordRetryableFailure = async (
+      entry: LedgerEntry & { jobId: string },
+      error: unknown,
+    ): Promise<number> => {
+      let previousAttempts = 0;
+      try {
+        previousAttempts =
+          (await deps.repo.getRefundDispatchAttempt(entry.id))?.attempts ?? 0;
+      } catch (readError) {
+        console.error(
+          `refund dispatch attempt read failed for entry ${entry.id} (job ${entry.jobId}): ${errorNameOf(readError)}`,
+        );
+      }
+      let attempts = previousAttempts + 1;
+      try {
+        attempts = (
+          await deps.repo.recordRefundDispatchAttempt({
+            ledgerEntryId: entry.id,
+            jobId: entry.jobId,
+            nextAttemptAt: new Date(
+              now.getTime() +
+                Math.min(
+                  REFUND_RETRY_BASE_MS * 2 ** (previousAttempts),
+                  REFUND_RETRY_MAX_INTERVAL_MS,
+                ),
+            ),
+            errorKind: errorNameOf(error),
+            at: now,
+          })
+        ).attempts;
+      } catch (writeError) {
+        console.error(
+          `refund dispatch attempt record failed for entry ${entry.id} (job ${entry.jobId}): ${errorNameOf(writeError)}`,
+        );
+      }
+      return attempts;
+    };
+    // 重试超限（累计满 15 次）仍失败后的去向（#3635）：不再重试。可重试
+    // 错误可能其实已经退了钱（例如超时），所以先向网关核对这笔 PI 上
+    // 有没有本分录自家的有效退款——认法同 reconcileAlreadyCompleted 的
+    // ownRefund（metadata 带分录 id、挂本 PI、succeeded / pending）：
+    // - found：钱退了只是没记上，用那笔退款的退款号与状态照常落库；
+    // - notFound：钱没退出去，合成 failed 走拒绝（#3633）同一条落库路径
+    //   （事件与 refund-failed 告警由落库路径自己发）；
+    // - unknown：核对本身抛错（listRefunds 网关故障），已退金额不确定，
+    //   本轮放弃，退避记录留着、到点再试。
+    // 退避记录不在这里清：found 与 notFound 都会走到落库成功后的那一步
+    const exhaustedRetryRefund = async (
+      entry: LedgerEntry & { jobId: string },
+      paymentIntentId: string,
+    ): Promise<
+      | {
+          kind: "found" | "notFound";
+          reference: string;
+          status: GatewayRefundStatus;
+          createdAt: Date | undefined;
+        }
+      | { kind: "unknown" }
+    > => {
+      let gatewayRefunds: GatewayRefundInfo[];
+      try {
+        gatewayRefunds = await deps.payments.listRefunds(paymentIntentId);
+      } catch (reconcileError) {
+        console.error(
+          `refund retry exhausted reconcile failed for entry ${entry.id} (job ${entry.jobId}, paymentIntent ${paymentIntentId}): ${errorNameOf(reconcileError)}`,
+        );
+        return { kind: "unknown" };
+      }
+      const ownRefund = findOwnGatewayRefund(
+        gatewayRefunds,
+        entry.id,
+        paymentIntentId,
+      );
+      if (ownRefund === undefined) {
+        return {
+          kind: "notFound",
+          ...synthesizeFailedRefund(entry, "retry_exhausted"),
+        };
+      }
+      // 网关的退款列表不带创建时间：落事件时退回本轮时钟
+      return {
+        kind: "found",
+        reference: ownRefund.id,
+        status: ownRefund.status,
+        createdAt: undefined,
+      };
+    };
+    // 退款记录落库成功后清掉这条分录的退避记录（#3635）：分录退完了，
+    // 留着的话作废重派后第一次失败就直接到上限。清失败只记一行日志：
+    // 钱已经退了、记录也落了，不能把已落库的成功变成失败；行过期为过去
+    // 时刻后不再排除任何 Job，留着只是这一种情形下的隐患
+    const clearRetryBackoff = async (
+      entry: LedgerEntry & { jobId: string },
+    ): Promise<void> => {
+      try {
+        await deps.repo.clearRefundDispatchAttempt(entry.id);
+      } catch (clearError) {
+        console.error(
+          `refund dispatch attempt clear failed for entry ${entry.id} (job ${entry.jobId}): ${errorNameOf(clearError)}`,
+        );
+      }
+    };
     // 一轮内按 jobId 缓存付款记录查询；缓存是闭包局部变量，规则本身
     // 无状态（多实例约束，不能放模块级）
     const paymentByJob = new Map<string, JobPayment | undefined>();
@@ -644,11 +809,10 @@ export function refundDispatchRule(deps: {
       // refund-ledger 会按「失败的落库退款」把金额减掉，账上已退被少算、
       // 同一 PI 后面的分录可能被误判一致。对不上时它决定告警的
       // ownRefundFound，一致时它是补落的 reference
-      const ownRefund = gatewayRefunds.find(
-        (refund) =>
-          refund.ledgerEntryId === entry.id &&
-          refund.paymentIntentId === paymentIntentId &&
-          (refund.status === "succeeded" || refund.status === "pending"),
+      const ownRefund = findOwnGatewayRefund(
+        gatewayRefunds,
+        entry.id,
+        paymentIntentId,
       );
       if (gatewayTotal !== refundedOnLedger + toRefund) {
         // 对不上：写差额记录终止重试，交人工。告警放在差额写成之后
@@ -739,6 +903,9 @@ export function refundDispatchRule(deps: {
       }
       // 补落成功：本轮算有推进（recordFailed 不算，下一轮重放再核对）
       advanced = true;
+      // 这条分录若因可重试的失败退避过（重试时网关答「已全额退款」），
+      // 退避记录一并清掉（#3635）
+      await clearRetryBackoff(entry);
       // 自家的有效退款还没到账（pending / requires_action，#2945）时该
       // Job 同样不发本轮的 jobRefunded：钱没到账，等 webhook 确认
       // succeeded 后由那个入口补发（#2947）。金额判断与上面的
@@ -927,14 +1094,32 @@ export function refundDispatchRule(deps: {
             console.error(
               `refund rejected by gateway for entry ${entry.id} (job ${entry.jobId}, paymentIntent ${source.paymentIntentId}): ${error.name}${gatewayErrorDetail(error)}`,
             );
-            reference = `rejected_${entry.id}_${now.getTime()}`;
-            refundStatus = "failed";
-            refundCreatedAt = now;
+            ({ reference, status: refundStatus, createdAt: refundCreatedAt } =
+              synthesizeFailedRefund(entry, "rejected"));
           } else {
             // 钱可能其实已经退出去、已退金额不确定：记下来跳过同一
             // PaymentIntent 剩下的分录，再抛给分录级的兜底告警
             uncertain.add(source.paymentIntentId);
-            throw error;
+            // 可重试的失败按指数退避（#3635）：记一次退避，这个 Job 排在
+            // 后面的分录本轮静默跳过，下一轮起到点前整个 Job 不进待派发；
+            // 没到上限就照旧抛给兜底打「refund dispatch failed」
+            const attempts = await recordRetryableFailure(entry, error);
+            backoffJobs.add(entry.jobId);
+            if (attempts < REFUND_RETRY_MAX_ATTEMPTS) {
+              throw error;
+            }
+            // 到上限仍失败：不再重试。这一行自己打（与兜底同格式），不
+            // 再往外抛——每次真正调网关失败只打一行
+            logDispatchFailure(error, entry, source.paymentIntentId);
+            const exhausted = await exhaustedRetryRefund(
+              entry,
+              source.paymentIntentId,
+            );
+            if (exhausted.kind === "unknown") {
+              return "blocked";
+            }
+            ({ reference, status: refundStatus, createdAt: refundCreatedAt } =
+              exhausted);
           }
         }
         // 重放的是已作废的旧退款号：本轮放弃这条分录剩下的来源（只按来
@@ -964,6 +1149,8 @@ export function refundDispatchRule(deps: {
           // 落库成功即算推进（只写成一笔 part 也算）：part mismatch 只是
           // 打日志交人工对账，落库已成功、不改变派发
           advanced = true;
+          // 这条分录退完了（或是重试超限转的失败，#3635），退避记录清掉
+          await clearRetryBackoff(entry);
           // 幂等返回的是已落的那条：金额或参考号和这次发出的不一致，说
           // 明库里的记录与网关对不上（脏数据、并发写），打日志交人工对
           // 账，不改变派发（#2088）。只带分录与 PaymentIntent 两个 id，
@@ -1050,8 +1237,17 @@ export function refundDispatchRule(deps: {
     let paymentIntentId: string | undefined;
     for (const entry of due) {
       paymentIntentId = undefined;
+      // 本轮这个 Job 已有分录因可重试的网关失败进了退避（#3635）：排在
+      // 后面的分录本轮不派发、不打日志（包括「refund deferred」），
+      // 算被挡——轮末不发该 Job 的 jobRefunded；下一轮起到点前整个 Job
+      // 在查询阶段排除，到点一起重新派发
+      if (backoffJobs.has(entry.jobId)) {
+        blockedJobs.add(entry.jobId);
+        continue;
+      }
       // 每条分录单独兜住：一个失败（查付款记录、网关退款抛错）不拖垮
-      // 同一轮其他分录，打「refund dispatch failed」，失败的下次推进重试；
+      // 同一轮其他分录，打「refund dispatch failed」，失败的下次推进重试
+      // （网关抛的可重试错误按退避到期再试，#3635）；
       // 退款已发出的几种失败在下面各自单独告警
       try {
         // 这条分录可用的来源：首次付款加上 effectiveAt 不晚于分录 at 的
@@ -1251,14 +1447,35 @@ export function refundDispatchRule(deps: {
             console.error(
               `refund rejected by gateway for entry ${entry.id} (job ${entry.jobId}, paymentIntent ${paymentIntentId}): ${error.name}${gatewayErrorDetail(error)}`,
             );
-            reference = `rejected_${entry.id}_${now.getTime()}`;
-            refundStatus = "failed";
-            refundCreatedAt = now;
+            ({ reference, status: refundStatus, createdAt: refundCreatedAt } =
+              synthesizeFailedRefund(entry, "rejected"));
           } else {
             // 钱可能其实已经退出去、已退金额不确定：记下来跳过同一
             // PaymentIntent 剩下的分录，再抛给分录级的兜底告警
             uncertain.add(paymentIntentId);
-            throw error;
+            // 可重试的失败按指数退避（#3635）：记一次退避，这个 Job 排在
+            // 后面的分录本轮静默跳过，下一轮起到点前整个 Job 不进待派发；
+            // 没到上限就照旧抛给兜底打「refund dispatch failed」
+            const attempts = await recordRetryableFailure(entry, error);
+            backoffJobs.add(entry.jobId);
+            if (attempts < REFUND_RETRY_MAX_ATTEMPTS) {
+              throw error;
+            }
+            // 到上限仍失败：不再重试。这一行自己打（与兜底同格式），不
+            // 再往外抛——每次真正调网关失败只打一行
+            logDispatchFailure(error, entry, paymentIntentId);
+            const exhausted = await exhaustedRetryRefund(
+              entry,
+              paymentIntentId,
+            );
+            if (exhausted.kind === "unknown") {
+              // 核对没做成：已退金额不确定，分录留在待派发（退避记录还在，
+              // 一小时后再试），本轮按被挡处理
+              blockedJobs.add(entry.jobId);
+              continue;
+            }
+            ({ reference, status: refundStatus, createdAt: refundCreatedAt } =
+              exhausted);
           }
         }
         // 重放的是已作废的旧退款号：不写 gateway_refunds、不写差额
@@ -1288,6 +1505,8 @@ export function refundDispatchRule(deps: {
           });
           // 落库成功才算推进；退款成功但落记录失败不算（下一轮重放）
           advanced = true;
+          // 这条分录退完了（或是重试超限转的失败，#3635），退避记录清掉
+          await clearRetryBackoff(entry);
           // 网关同步返回未到账状态：金额与 gateway_refunds 照常落。
           // pending / requires_action（#2945）另记一条 platform 事件（失败
           // 只打日志）并把 Job 归入 pendingJobs——本轮不发 jobRefunded，
@@ -1345,19 +1564,10 @@ export function refundDispatchRule(deps: {
           refundedJobs.add(entry.jobId);
         }
       } catch (error) {
-        // 只写分录 id、job id、PaymentIntent id 与错误类型：message、金额
-        // 可能含隐私。PaymentIntent id 只有一种情况拿不到——查付款记录
-        // 这一步就抛错，这时不写这个字段
-        const errorName = errorNameOf(error);
-        const paymentIntentPart =
-          paymentIntentId === undefined
-            ? ""
-            : `, paymentIntent ${paymentIntentId}`;
-        console.error(
-          `refund dispatch failed for entry ${entry.id} (job ${entry.jobId}${paymentIntentPart}): ${errorName}${gatewayErrorDetail(error)}`,
-        );
-        // 抛到兜底的整条被挡（#2886）：网关失败、查付款记录失败、核对
-        // 抛错、差额写不成（一分没退）等，轮末不发该 Job 的通知
+        // 文案与字段见 logDispatchFailure（重试超限的那一行也走它，
+        // #3635）。抛到兜底的整条被挡（#2886）：网关失败、查付款记录失败、
+        // 核对抛错、差额写不成（一分没退）等，轮末不发该 Job 的通知
+        logDispatchFailure(error, entry, paymentIntentId);
         blockedJobs.add(entry.jobId);
       }
     }
@@ -1705,6 +1915,25 @@ function advanceReplayHold(
     },
     alert: false,
   };
+}
+
+/**
+ * 网关退款列表里本分录自家发的有效退款（#1474）：metadata 带这条分录的
+ * id、挂在本 PaymentIntent 上、状态是 succeeded / pending。幂等键过期后的
+ * 重放核对与重试超限的核对（#3635）共用这一个认法——已 failed / canceled
+ * 的自家退款不认，理由见 reconcileAlreadyCompleted
+ */
+function findOwnGatewayRefund(
+  gatewayRefunds: readonly GatewayRefundInfo[],
+  ledgerEntryId: string,
+  paymentIntentId: string,
+): GatewayRefundInfo | undefined {
+  return gatewayRefunds.find(
+    (refund) =>
+      refund.ledgerEntryId === ledgerEntryId &&
+      refund.paymentIntentId === paymentIntentId &&
+      (refund.status === "succeeded" || refund.status === "pending"),
+  );
 }
 
 /** 错误类型名（Error 取 name，非 Error 取 typeof）：日志不打 message，可能含隐私。 */

@@ -8881,8 +8881,10 @@ describe("Abandonment（#631）", () => {
         "Refund Variation Service Fee (Abandonment)",
       ]),
     );
-    // 网关恢复后同一轮重派能退出去。
+    // 网关恢复后下一次重试能退出去。可重试的网关失败按指数退避重试
+    // （#3635）：首次失败后 10 秒才再调网关，到点之前整个 Job 不进待派发
     vi.restoreAllMocks();
+    clock.advance(10_000);
     await refundDispatchRule({ repo, payments })(clock.now());
     const parts = await repo.listGatewayRefundParts([job.id]);
     expect(parts.reduce((sum, part) => sum + part.amount, 0)).toBe(2_625);
