@@ -41,6 +41,7 @@ import type {
   CredentialType,
   Job,
   JobPayment,
+  JobStatus,
   LocalizedText,
   NotificationEvent,
   OpenJobCandidate,
@@ -62,6 +63,7 @@ import { putPhoto, type MarketplaceContext, type PhotoUpload } from "./context";
 import { TopUpAlreadyPaidError } from "./top-up-already-paid";
 import { TopUpAlreadyPendingError } from "./top-up-already-pending";
 import { JobPriceChangedError } from "./job-price-changed";
+import { JobStatusChangedError } from "./job-status-changed";
 import { cancelAndVoidTopUp } from "./top-up-void";
 import {
   notifyVariationApproved,
@@ -126,6 +128,12 @@ export {
   JobPriceChangedError,
   isJobPriceChangedError,
 } from "./job-price-changed";
+// JobStatusChangedError / isJobStatusChangedError 同上放独立模块（#3827，
+// 取消时状态已被并发改过），这里原样再导出，对外入口不变。
+export {
+  JobStatusChangedError,
+  isJobStatusChangedError,
+} from "./job-status-changed";
 // TopUpAlreadyPaidError / isTopUpAlreadyPaidError 同上放独立模块
 // （top-up-void.ts 的 "paid" 结果在 abandonTopUp 里转成它），这里原样
 // 再导出，对外入口不变。
@@ -622,11 +630,23 @@ export interface JobCommands {
    * 抛 JobPriceChangedError——不读账本、不退款、状态不变。放在归属检查
    * 之后、grabbed / open 分派之前：Grab 后、No-show 后取消同样受它
    * 约束。不传时行为不变。
+   *
+   * expectedStatus（#3827，CAN-024）是调用方确认取消时看到的 Job 状态：
+   * 重读到的 job.status 与它不同说明确认之后状态已被并发请求改过（如
+   * No-show 判定后重新放出：页面按 grabbed 确认，这里读到 open），按
+   * 重读到的状态分派会走错取消分支。按并发修改抛 JobStatusChangedError
+   * ——不读账本、不退款、不发通知，状态不变。放在归属检查之后、
+   * expectedPrice 比较之前（状态都变了，再比价格没有意义）：状态已不可
+   * 取消的 Job（已取消 / 已过期等）带期望状态时也是它先抛（recordedStatus
+   * 记实际状态，#3828 的路由按它提示）。值不另外校验（从表单取值的
+   * 校验归路由，#3828）：传了就只做相等比较，与重读到的状态不同的值
+   * 都按并发修改拒绝，不会当成没传。不传时行为不变。
    */
   cancelJob(
     requesterId: string,
     jobId: string,
     expectedPrice?: Cents,
+    expectedStatus?: JobStatus,
   ): Promise<Job>;
   /**
    * 发布时间窗的只读校验（#3754，JOB-023）：给发单确认步骤在进确认
@@ -1893,7 +1913,7 @@ export function createJobCommands(ctx: MarketplaceContext): JobCommands {
       return repo.browseOpenJobs(categoryIds, now, pick);
     },
 
-    async cancelJob(requesterId, jobId, expectedPrice) {
+    async cancelJob(requesterId, jobId, expectedPrice, expectedStatus) {
       const job = await repo.getJob(jobId);
       if (job === undefined) {
         throw new Error(`job ${jobId} not found`);
@@ -1902,6 +1922,14 @@ export function createJobCommands(ctx: MarketplaceContext): JobCommands {
         throw new Error(
           `job ${jobId} in status ${job.status} cannot be cancelled by requester ${requesterId}`,
         );
+      }
+      // 状态已被并发改过（#3827，CAN-024）：调用方确认取消时看到的状态与
+      // 重读到的不同就按并发修改拒绝——按重读到的状态分派会走错取消
+      // 分支。放在归属检查之后、价格比较之前（状态都变了，再比价格没有
+      // 意义）；不读账本、不退款、不发通知。不用进程内锁：只靠读后比较
+      // 加下面的条件更新（多实例约束）。
+      if (expectedStatus !== undefined && job.status !== expectedStatus) {
+        throw new JobStatusChangedError(jobId, expectedStatus, job.status);
       }
       // 并发落败（#3316，同 changeJobPrice）：调用方确认取消时的旧价与
       // 重读到的价格不同时按并发修改拒绝——取消按新价退款会让确认框按
