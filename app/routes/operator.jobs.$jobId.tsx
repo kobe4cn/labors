@@ -373,17 +373,18 @@ export async function loader({ request, params }: Route.LoaderArgs) {
         };
   // 事件记录（#2821/#3024/#3023）：相关人的名字一次批量取（getUsersByIds，
   // 查库次数不随事件数增长，#1396）——Worker 事件的相关人、Dispute /
-  // 返修事件的操作人（#3024）、打回行动手的那位 Member（#3797：打回记录
-  // 上的 rejectedBy，旧数据没有）与重新放出的发单方（R5-03；打回行的
-  // 发单方就是下方 placedBy 那一路，不重复收集），时间在服务端格式化成串。
+  // 返修事件的操作人（#3024）、打回与验收行动手的那位 Member（#3797
+  // 及其拆 2：记录上的 rejectedBy / acceptedBy，旧数据没有、自动验收
+  // 没有）与重新放出的发单方（R5-03；打回行的发单方就是下方 placedBy
+  // 那一路，不重复收集），时间在服务端格式化成串。
   const lookup = await loadUserLookup(
     repo,
     detail.events.flatMap((event) => {
       if ("workerId" in event) {
         return [event.workerId];
       }
-      // 打回行的 actorId 可选（旧数据没有）：没有时不收集，不往查找表里
-      // 塞 undefined。
+      // 打回 / 验收行的 actorId 可选（旧数据没有、自动验收没有）：没有时
+      // 不收集，不往查找表里塞 undefined。
       if ("actorId" in event && event.actorId !== undefined) {
         return [event.actorId];
       }
@@ -432,15 +433,19 @@ export async function loader({ request, params }: Route.LoaderArgs) {
       };
     }
     if (event.kind === "accepted") {
-      // 验收的相关人（R5-03）：自动验收是系统；手动验收是发单方——
-      // Organization 名下的单任一 Member 都能验收、没有落库是谁，显示
-      // Organization 名（口径同取消行与「下单人」区块），不猜具体成员。
+      // 验收的相关人（R5-03）：自动验收是系统，行上不带操作成员；手动
+      // 验收按 Assignment 上的操作成员显示「成员显示名 · 企业名」（#3797
+      // 拆 2，ACC-021：acceptedBy 是动手验收的那位 Member，不一定是发布
+      // 人）；旧数据没有留痕、或那位用户已不存在时回落企业名，不猜具体
+      // 成员。个人单照旧显示下单人（eventActorLabel 对个人单返回
+      // undefined）。
       return {
         label,
         time: formatDateTime(event.at, lang),
         person: event.auto
           ? t(lang, "operator.jobDetail.events.person.system")
-          : (organizationName ?? placedByName),
+          : (eventActorLabel(event.actorId, organizationName, lookup) ??
+            placedByName),
         detail: detailText,
       };
     }

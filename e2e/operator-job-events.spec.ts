@@ -35,6 +35,13 @@
 // 凭证行也在（#3327）；自动验收的推断由
 // app/operator/job-event-timeline.test.ts 覆盖。
 //
+// 第四个场景组（#3797 拆 2，#3928，ACC-021）：企业单由成员 A 打回、成员 B
+// 验收。打回记录的 rejectedBy（#3927）与 Assignment 的 acceptedBy 各记动手
+// 的那位成员（Job 的 requesterId 是 orgId，ADR 0007），general Operator 在
+// 详情页看到「Rework requested」「Accepted」两行的相关人是各自的
+//「成员显示名 · 企业名」。旧数据回落企业名、自动验收仍是「System」由
+// app/routes/operator.jobs.$jobId.test.ts 覆盖。
+//
 // 造数走真实 Marketplace 命令（同 no-show-reopen-detail）：放弃与
 // No-show 都扣 Reliability、7 天内 3 次要暂停（#897/#898），Worker A 每轮
 // 跑都换一个新号（后缀取本轮毫秒的 36 进制），避免重跑把同一账号逼进
@@ -73,6 +80,7 @@ import {
   raiseE2eDisputeWithPhoto,
   REJECT_ONCE_REASON,
   rejectOnce,
+  seedE2eOrganization,
   submitEvidence,
   submitMoneyVerdict,
 } from "./support/flow";
@@ -1999,6 +2007,157 @@ test.describe.serial("运营 Job 详情页事件记录：放弃带 Variation 退
         await expect(detailB).toHaveText(ABANDON_SEVERITY.en);
         await expect(detailB).not.toContainText("refund");
         await expect(detailB).not.toContainText("NZ$");
+      },
+    );
+  });
+});
+
+// #3797 拆 2（#3928，ACC-021）：企业单成员 A 打回、成员 B 验收。Job 的
+// requesterId 是 orgId（ADR 0007），动手的成员另外记在打回记录的
+// rejectedBy（#3927）和 Assignment 的 acceptedBy 上，运营详情的两行相关人
+// 各是「成员显示名 · 企业名」。两名成员都是本场景现建的普通 Member，
+// 发布人是管理员 requester-1：两行不是同一个人，也都不是发布人。成员用
+// 固定号段 + ensureUser 查重复用；Worker 每轮换号（同 R5-03 的 Worker E）：
+// 上一轮中途断掉时，固定号还带着进行中的接单，窗口重叠会让 grab 被拒。
+const ORG_MEMBER_A_ID = "org-member-3928a";
+const ORG_MEMBER_A_PHONE = "+642100392800";
+const ORG_MEMBER_B_ID = "org-member-3928b";
+const ORG_MEMBER_B_PHONE = "+642100392801";
+const ORG_ACCEPTANCE_WORKER_ID = `worker-3928-${RUN_KEY}`;
+const ORG_ACCEPTANCE_WORKER_PHONE = `+64210038${(parseInt(RUN_KEY, 36) % 1_000_000)
+  .toString()
+  .padStart(6, "0")}`;
+const ORG_ACCEPTANCE_NAME = "E2E Org Acceptance Ltd";
+const ORG_ACCEPTANCE_JOB_TITLE = "E2E operator job org acceptance job";
+/** 两行的事件列文案：打回、验收。 */
+const ORG_ACTOR_EVENT_LABELS = {
+  en: ["Rework requested", "Accepted"],
+  "zh-CN": ["打回", "验收"],
+} as const;
+
+test.describe.serial("运营 Job 详情页事件记录：企业单成员 A 打回、成员 B 验收（#3928，ACC-021）", () => {
+  let operatorState3928: StorageState;
+  let orgAcceptanceJob: Job | undefined;
+  let organizationName = "";
+  let memberAName = "";
+  let memberBName = "";
+
+  test.beforeAll(async ({ browser }) => {
+    test.setTimeout(180_000);
+    const memberA = await ensureUser({
+      id: ORG_MEMBER_A_ID,
+      phone: ORG_MEMBER_A_PHONE,
+      role: "requester",
+      displayName: "E2E Org Member A",
+    });
+    const memberB = await ensureUser({
+      id: ORG_MEMBER_B_ID,
+      phone: ORG_MEMBER_B_PHONE,
+      role: "requester",
+      displayName: "E2E Org Member B",
+    });
+    const worker = await ensureUser({
+      id: ORG_ACCEPTANCE_WORKER_ID,
+      phone: ORG_ACCEPTANCE_WORKER_PHONE,
+      role: "worker",
+      displayName: "E2E Worker 3928",
+    });
+    await ensureUser({
+      phone: OPERATOR_PHONE,
+      role: "operator",
+      operatorPermission: "general",
+    });
+    memberAName = memberA.displayName!;
+    memberBName = memberB.displayName!;
+
+    const organization = await seedE2eOrganization(ORG_ACCEPTANCE_NAME);
+    organizationName = organization.name;
+    await repo.addOrganizationMember({
+      orgId: organization.id,
+      userId: memberA.id,
+      role: "member",
+    });
+    await repo.addOrganizationMember({
+      orgId: organization.id,
+      userId: memberB.id,
+      role: "member",
+    });
+
+    // 发布 → Worker Grab → Check-in → 提交凭证 → 成员 A 打回 → 重交 →
+    // 成员 B 手动验收（提交后立刻 accept，在 72 小时窗口内）。
+    orgAcceptanceJob = await publishE2eJob(
+      organization.id,
+      ORG_ACCEPTANCE_JOB_TITLE,
+    );
+    // 夹具以 orgId 直发、不写 publishedBy，运营详情据 publishedBy 才认出
+    // 企业单（job-detail.ts）；生产里企业单发布时总会写它。这里补成管理员
+    // requester-1（写法同 main-flow 的 #3927 用例）。
+    const published = await pool.query(
+      "update jobs set published_by = $1 where id = $2",
+      ["requester-1", orgAcceptanceJob.id],
+    );
+    expect(published.rowCount).toBe(1);
+    const grabbed = await grab(worker.id, orgAcceptanceJob.id);
+    await checkIn(worker.id, grabbed.id);
+    const submitted = await submitEvidence(worker.id, grabbed.id);
+    expect(submitted.status).toBe("evidenceSubmitted");
+    const rejected = await rejectOnce(organization.id, grabbed.id, memberA.id);
+    expect(rejected.status).toBe("rejected");
+    const resubmitted = await submitEvidence(worker.id, grabbed.id);
+    expect(resubmitted.status).toBe("evidenceSubmitted");
+    const accepted = await acceptAssignment(
+      organization.id,
+      grabbed.id,
+      memberB.id,
+    );
+    expect(accepted.status).toBe("accepted");
+
+    operatorState3928 = await loginAndSaveState(
+      browser,
+      OPERATOR_PHONE,
+      "/operator/jobs",
+    );
+  });
+
+  test("general Operator：打回行相关人是成员 A「显示名 · 企业名」，验收行是成员 B（中英）", async ({
+    browser,
+  }) => {
+    await withContext(
+      browser,
+      { viewport: DESKTOP, storageState: operatorState3928 },
+      async (page) => {
+        const jobPath = `/operator/jobs/${orgAcceptanceJob!.id}`;
+        // 桌面视口只显示表格：按事件列的单元格找行（写法同 main-flow 的
+        // #3927 用例），相关人是第 3 列。
+        const eventPerson = async (
+          lang: (typeof LANGS)[number],
+          event: string,
+        ) => {
+          const section = page
+            .getByRole("heading", { level: 2, name: HEADING[lang], exact: true })
+            .locator("..");
+          await expect(section).toHaveCount(1);
+          const row = section
+            .locator("tbody tr")
+            .filter({
+              has: page.getByRole("cell", { name: event, exact: true }),
+            });
+          await expect(row).toHaveCount(1);
+          return row.locator("td:nth-child(3)");
+        };
+        for (const lang of LANGS) {
+          await page.goto(jobPath);
+          await switchLang(page, lang, jobPath);
+          const [reworkEvent, acceptedEvent] = ORG_ACTOR_EVENT_LABELS[lang];
+          const reworkPerson = await eventPerson(lang, reworkEvent);
+          const acceptedPerson = await eventPerson(lang, acceptedEvent);
+          await expect(reworkPerson).toHaveText(
+            `${memberAName} · ${organizationName}`,
+          );
+          await expect(acceptedPerson).toHaveText(
+            `${memberBName} · ${organizationName}`,
+          );
+        }
       },
     );
   });

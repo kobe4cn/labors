@@ -13559,6 +13559,35 @@ describe("checkIn / submitCompletionEvidence / accept", () => {
       text: "Fridge moved downstairs.",
       lang: "en",
     });
+    // 不传操作成员（seed / e2e 夹具这类两参调用）：不写键，与旧数据的
+    // 读回一致（#3797 拆 2）。
+    expect("acceptedBy" in accepted).toBe(false);
+  });
+
+  it("手动验收记录操作成员（#3797 拆 2）：传 actorId 时写 acceptedBy，与验收同一次写入、读回一致；不传时不写键", async () => {
+    const { marketplace, repo, assignment, clock } = await submittedAssignment();
+
+    const accepted = await marketplace.accept(
+      "r1",
+      assignment.id,
+      "member-b",
+    );
+    expect(accepted.status).toBe("accepted");
+    expect(accepted.acceptedBy).toBe("member-b");
+    expect("acceptedBy" in accepted).toBe(true);
+    // 记的是动手验收的 Member（第 3 参），不是验收方 requesterId：企业单
+    // 的 requesterId 是 orgId（ADR 0007）。
+    expect(accepted.acceptedBy).not.toBe("r1");
+    expect(accepted.requesterId).toBe("r1");
+    // 与验收写在同一次 transitionAssignmentWithEntries 里：重新读回也带着
+    const stored = await repo.getAssignment(assignment.id);
+    expect(stored?.status).toBe("accepted");
+    expect(stored?.acceptanceMethod).toBe("manual");
+    expect(stored?.acceptedAt).toEqual(clock.now());
+    expect(stored?.acceptedBy).toBe("member-b");
+    // 记操作成员不改变验收本身的资金结果：照旧记一笔 Acceptance。
+    const entries = await marketplace.getLedger();
+    expect(entries.filter((e) => e.memo === "Acceptance")).toHaveLength(1);
   });
 
   it("提交 Completion Evidence 后通知 Requester（#104 验收标准①）", async () => {
@@ -19635,6 +19664,27 @@ describe("72 小时自动 Acceptance（advanceToNow）", () => {
         readAt: null,
       },
     ]);
+  });
+
+  it("自动验收没有操作成员（#3797 拆 2）：assignment 上没有 acceptedBy 键，不写 undefined / null", async () => {
+    const { marketplace, clock, repo, assignment } = await submittedAssignment();
+
+    // 仓库（fake 与 PG）都会把 undefined 的键归一成「没有」，读回看不出
+    //「写了 undefined」和「没写」的差别：连同交给仓库的 next 一起看。
+    const written = vi.spyOn(repo, "transitionAssignmentWithEntries");
+
+    clock.advance(ACCEPTANCE_WINDOW_MS);
+    await marketplace.advanceToNow();
+
+    const current = await repo.getAssignment(assignment.id);
+    expect(current?.status).toBe("accepted");
+    expect(current?.acceptanceMethod).toBe("auto");
+    // toEqual 把值为 undefined 的键和没有这个键看成相等，键在不在要单独
+    // 断言：自动验收与旧数据的读回一致，都没有这个键。
+    expect(Object.hasOwn(current!, "acceptedBy")).toBe(false);
+    const next = written.mock.calls.map(([n]) => n).find((n) => n.id === assignment.id);
+    expect(next?.status).toBe("accepted");
+    expect(Object.hasOwn(next!, "acceptedBy")).toBe(false);
   });
 
   it("时钟再前进后重复 advanceToNow：不重复记账、不重复通知", async () => {

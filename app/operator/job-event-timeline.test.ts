@@ -843,6 +843,82 @@ describe("jobEventTimeline 的验收与打回（R5-03，#3023）", () => {
     });
   });
 
+  // #3797 拆 2（ACC-021）：手动验收的操作成员（acceptedBy，#3796 落库）
+  // 随验收行带出，路由显示「成员名 · 企业名」。键在不在要和存储一致：
+  // toEqual 把值为 undefined 的键和没有这个键看成相等，逐个单独断言。
+  it("手动验收带 acceptedBy 时 accepted 事件带同一个 actorId（#3797 拆 2）；没有（旧数据）时事件上没有 actorId 键", () => {
+    const T_ACCEPTED = new Date("2027-01-12T01:00:00Z");
+    const acceptedEvent = (overrides: Partial<Assignment>) =>
+      timeline({}, [
+        assignment({
+          id: "a-1",
+          status: "accepted",
+          evidence: evidence(T_EVIDENCE),
+          acceptedAt: T_ACCEPTED,
+          ...overrides,
+        }),
+      ]).at(-1);
+
+    // #3796 之后手动验收落的库：带动手的 Member，事件原样带出。
+    const manual = acceptedEvent({
+      acceptanceMethod: "manual",
+      acceptedBy: "member-b",
+    });
+    expect(manual).toEqual({
+      at: T_ACCEPTED,
+      kind: "accepted",
+      auto: false,
+      actorId: "member-b",
+    });
+    expect(Object.hasOwn(manual!, "actorId")).toBe(true);
+
+    // 旧数据没有 acceptedBy：只带 auto，没有这个键（路由回落企业名）。
+    const legacy = acceptedEvent({ acceptanceMethod: "manual" });
+    expect(legacy).toEqual({ at: T_ACCEPTED, kind: "accepted", auto: false });
+    expect(Object.hasOwn(legacy!, "actorId")).toBe(false);
+  });
+
+  it("自动验收行不带操作成员（#3797 拆 2）：落库 auto 或按窗口推断为自动时事件上都没有 actorId 键，即便 assignment 上留着 acceptedBy", () => {
+    const T_ACCEPTED = new Date("2027-01-12T01:00:00Z");
+    const acceptedEvent = (overrides: Partial<Assignment>) =>
+      timeline({}, [
+        assignment({
+          id: "a-1",
+          status: "accepted",
+          evidence: evidence(T_EVIDENCE),
+          acceptedAt: T_ACCEPTED,
+          ...overrides,
+        }),
+      ]).at(-1);
+
+    // 72h 自动验收不写 acceptedBy：没有这个键。
+    const auto = acceptedEvent({ acceptanceMethod: "auto" });
+    expect(auto).toEqual({ at: T_ACCEPTED, kind: "accepted", auto: true });
+    expect(Object.hasOwn(auto!, "actorId")).toBe(false);
+
+    // 自动验收行上一律不带成员（相关人是「System」）：assignment 上即使
+    // 留着 acceptedBy 也不带出去。
+    const autoWithLeftover = acceptedEvent({
+      acceptanceMethod: "auto",
+      acceptedBy: "member-b",
+    });
+    expect(autoWithLeftover).toEqual({
+      at: T_ACCEPTED,
+      kind: "accepted",
+      auto: true,
+    });
+    expect(Object.hasOwn(autoWithLeftover!, "actorId")).toBe(false);
+
+    // 旧数据没有 acceptanceMethod、超窗推断为自动：同样不带。
+    const inferredAuto = acceptedEvent({ acceptedBy: "member-b" });
+    expect(inferredAuto).toEqual({
+      at: T_ACCEPTED,
+      kind: "accepted",
+      auto: true,
+    });
+    expect(Object.hasOwn(inferredAuto!, "actorId")).toBe(false);
+  });
+
   // #3318：每轮重新放出各一行。时刻落在被放出的 No-show Assignment
   // 上；job.reopenedAt 与任何一条的 reopenedAt 相等时不再重复推。
   it("重新放出两次：两条 Assignment 各带 reopenedAt 推两行；job.reopenedAt 等于其中一轮时不重复；旧数据只有 job.reopenedAt 时一行", () => {

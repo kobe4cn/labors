@@ -494,12 +494,17 @@ export function submitEvidence(
   });
 }
 
-/** Requester 确认验收：evidenceSubmitted → accepted。 */
+/**
+ * Requester 确认验收：evidenceSubmitted → accepted。actorId 是动手验收的
+ * 操作成员的 userId（#3797 拆 2），写进 Assignment 的 acceptedBy；不传时
+ * 不写键（同 72h 自动验收）。
+ */
 export function acceptAssignment(
   requesterId: string,
   assignmentId: string,
+  actorId?: string,
 ): Promise<Assignment> {
-  return marketplace(monotonicClock).accept(requesterId, assignmentId);
+  return marketplace(monotonicClock).accept(requesterId, assignmentId, actorId);
 }
 
 /**
@@ -542,15 +547,20 @@ export const REJECT_ONCE_REASON =
  * （validateRejection：理由非空且无控制字符、照片至少一张）。照片故意
  * 传旧形式（裸字节，不带 contentType）：覆盖历史打回照片的读回路径
  * （#1402 起真实表单上传的打回照片带 contentType），不要改成对象形式。
+ * actorId 是动手打回的操作成员的 userId（#3797 拆 1），写进打回记录的
+ * rejectedBy；不传时不写键（同旧数据的读回）。
  */
 export function rejectOnce(
   requesterId: string,
   assignmentId: string,
+  actorId?: string,
 ): Promise<Assignment> {
-  return marketplace(monotonicClock).reject(requesterId, assignmentId, {
-    reason: en(REJECT_ONCE_REASON),
-    photos: [PLACEHOLDER_PNG],
-  });
+  return marketplace(monotonicClock).reject(
+    requesterId,
+    assignmentId,
+    { reason: en(REJECT_ONCE_REASON), photos: [PLACEHOLDER_PNG] },
+    actorId,
+  );
 }
 
 /**

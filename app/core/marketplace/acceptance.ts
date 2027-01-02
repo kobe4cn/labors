@@ -62,8 +62,20 @@ export type ApproveVariationResult =
 
 /** 验收相关命令（#466）。 */
 export interface AcceptanceCommands {
-  /** 该 Job 的 Requester 验收：evidenceSubmitted → accepted。 */
-  accept(requesterId: string, assignmentId: string): Promise<Assignment>;
+  /**
+   * 该 Job 的 Requester 验收：evidenceSubmitted → accepted。
+   *
+   * actorId 是动手验收的操作成员的 userId（#3796、#3797 拆 2，ACC-021），
+   * 记进 Assignment 的 acceptedBy：企业单的 requesterId 是 orgId
+   *（ADR 0007），成员要另外记；个人单就是发单人本人。命令层传会话里的
+   * user.id——它不是入参里的表单值。不传时不写键（72h 自动验收没有操作
+   * 成员；与旧数据的存储读回一致）。
+   */
+  accept(
+    requesterId: string,
+    assignmentId: string,
+    actorId?: string,
+  ): Promise<Assignment>;
   /**
    * 该 Job 的 Requester 打回完工（#102）：evidenceSubmitted → rejected，
    * 第二次打回 → disputed。理由必填、照片至少一张；不碰账本。
@@ -744,7 +756,7 @@ export function createAcceptanceCommands(ctx: MarketplaceContext): AcceptanceCom
   const { clock, repo, photos, payments, notifier } = ctx;
 
   return {
-    async accept(requesterId, assignmentId) {
+    async accept(requesterId, assignmentId, actorId) {
       const current = await repo.getAssignment(assignmentId);
       if (current === undefined) {
         throw new Error(`assignment ${assignmentId} not found`);
@@ -757,7 +769,13 @@ export function createAcceptanceCommands(ctx: MarketplaceContext): AcceptanceCom
           `assignment ${assignmentId} in status ${current.status} cannot be accepted by requester ${requesterId}`,
         );
       }
-      const next = await completeAcceptance(ctx, current, clock.now(), false);
+      const next = await completeAcceptance(
+        ctx,
+        current,
+        clock.now(),
+        false,
+        actorId,
+      );
       if (next === undefined) {
         throw new Error(
           `assignment ${assignmentId} is no longer evidenceSubmitted`,
