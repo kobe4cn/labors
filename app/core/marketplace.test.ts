@@ -19217,6 +19217,31 @@ describe("reject：Requester 打回完工（#102）", () => {
     ).rejects.toThrow(/not found/);
   });
 
+  it("打回记录的操作成员（#3797）：传 actorId 时写 rejectedBy，与打回同一次写入、读回一致；不传时不写键", async () => {
+    const { marketplace, repo, assignment } = await submittedAssignment();
+
+    const rejected = await marketplace.reject(
+      "r1",
+      assignment.id,
+      rejectInput(),
+      "member-a",
+    );
+    expect(rejected.rejections[0]!.rejectedBy).toBe("member-a");
+    // 与打回写在同一次 transitionAssignment 里：重新读回也带着
+    const stored = await repo.getAssignment(assignment.id);
+    expect(stored?.rejections[0]?.rejectedBy).toBe("member-a");
+
+    // 不传（seed / e2e 这类 3 个参数的调用）：不写键，与旧数据的读回一致
+    const anonymous = await submittedAssignment();
+    const plain = await anonymous.marketplace.reject(
+      "r1",
+      anonymous.assignment.id,
+      rejectInput(),
+    );
+    expect(plain.rejections[0]!.rejectedBy).toBeUndefined();
+    expect("rejectedBy" in plain.rejections[0]!).toBe(false);
+  });
+
   it("并发（ABA）：照片上传慢的打回基于最新数据落地，不覆盖期间发生的打回与重交", async () => {
     const gate = gatedPhotoStore();
     const { marketplace, clock, assignment, notifier } =

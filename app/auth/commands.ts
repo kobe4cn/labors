@@ -479,7 +479,9 @@ export interface Commands {
   hideJob(jobId: string, opts?: OnBehalfOfOpts): Promise<void>;
   /**
    * Requester 打回 Assignment 的完工（#102）：evidenceSubmitted → rejected，
-   * 第二次打回 → disputed。理由必填、照片至少一张。
+   * 第二次打回 → disputed。理由必填、照片至少一张。动手打回的成员
+   *（会话里的 user.id，onBehalfOf 时不是 orgId）记进打回记录的
+   * rejectedBy（#3797）。
    */
   reject(
     assignmentId: string,
@@ -2151,11 +2153,12 @@ export function commandsFor(
     },
     async reject(assignmentId, input, opts) {
       denyIfNot("requester");
-      return marketplace.reject(
-        await requesterIdFor(opts),
-        assignmentId,
-        input,
-      );
+      // requesterId 先单独求值：它的成员校验（orgIdIfMember，不是 Member
+      // 时 403）要先过。操作成员另传会话里的 user.id（#3797）：企业单的
+      // requesterId 是 orgId（ADR 0007），不能拿它当操作成员；input 里夹带
+      // 的值一律不采信。
+      const requesterId = await requesterIdFor(opts);
+      return marketplace.reject(requesterId, assignmentId, input, user.id);
     },
     async approveVariation(assignmentId, opts) {
       denyIfNot("requester");

@@ -69,11 +69,18 @@ export interface AcceptanceCommands {
    * 第二次打回 → disputed。理由必填、照片至少一张；不碰账本。
    * 照片是 PhotoUpload（#1402）：对象形式带客户端 File.type 的
    * contentType，put 前过白名单；裸字节 / 字符串是旧形式，照旧合法。
+   *
+   * actorId 是动手打回的操作成员的 userId（#3796、#3797，ACC-021），
+   * 记进这条打回记录的 rejectedBy：企业单的 requesterId 是 orgId
+   *（ADR 0007），成员要另外记；个人单就是发单人本人。命令层传会话里
+   * 的 user.id——它不属于 input，表单夹带的值到不了这里。不传时不写键
+   *（与旧数据的存储读回一致）。
    */
   reject(
     requesterId: string,
     assignmentId: string,
     input: { reason: LocalizedText; photos: PhotoUpload[] },
+    actorId?: string,
   ): Promise<Assignment>;
   /**
    * 该 Job 的 Requester 批准待批准的 Variation（#400 拆 1/2，#2186 起
@@ -759,7 +766,7 @@ export function createAcceptanceCommands(ctx: MarketplaceContext): AcceptanceCom
       return next;
     },
 
-    async reject(requesterId, assignmentId, input) {
+    async reject(requesterId, assignmentId, input, actorId) {
       const current = await repo.getAssignment(assignmentId);
       ensureRejectable(current, assignmentId, requesterId);
       // 先校验完输入（纯函数）再上传照片：被挡下时不留任何写入
@@ -791,6 +798,9 @@ export function createAcceptanceCommands(ctx: MarketplaceContext): AcceptanceCom
             ...(latest.evidence?.submittedAt === undefined
               ? {}
               : { evidenceSubmittedAt: latest.evidence.submittedAt }),
+            // 动手打回的操作成员（#3796）：undefined 时不写键，旧数据的
+            // 读回不带 rejectedBy，读路径不用区分「没有」和「存了空」
+            ...(actorId === undefined ? {} : { rejectedBy: actorId }),
           },
           now,
         ),

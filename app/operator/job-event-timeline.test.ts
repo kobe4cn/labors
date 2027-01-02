@@ -405,6 +405,56 @@ describe("jobEventTimeline 的验收与打回（R5-03，#3023）", () => {
     ]);
   });
 
+  it("打回带 rejectedBy 时 rejected 事件带同一个 actorId（#3797）；不带（旧数据）时事件上没有 actorId 键", () => {
+    const T_REJECT_1 = new Date("2027-01-09T06:00:00Z");
+    const T_REJECT_2 = new Date("2027-01-09T12:00:00Z");
+    // 真实流程：提交 → 打回 → 重交 → 再打回 → 再重交。rejections 按
+    // rejectedAt 正序给（与落库顺序一致）。
+    const events = timeline({}, [
+      assignment({
+        id: "a-1",
+        status: "evidenceSubmitted",
+        evidence: evidence(new Date("2027-01-10T00:00:00Z")),
+        rejections: [
+          // 第一次打回是 #3796 之后落的库：记了动手的 Member（个人单是
+          // 发单人本人），事件原样带出。
+          {
+            reason: { text: "Hedge uneven", lang: "en" },
+            photoRefs: ["rejection-1"],
+            rejectedAt: T_REJECT_1,
+            rejectedBy: "member-a",
+          },
+          // 第二次打回是旧数据口径：没有 rejectedBy。
+          {
+            reason: { text: "Back yard not touched", lang: "en" },
+            photoRefs: ["rejection-2"],
+            rejectedAt: T_REJECT_2,
+          },
+        ],
+      }),
+    ]);
+    // 直接看事件对象（summarize 只摘 workerId / byUserId，看不到 actorId）：
+    // 先断言两行都在，再逐行比对。
+    const rejected = events.filter((e) => e.kind === "rejected");
+    expect(rejected).toHaveLength(2);
+    expect(rejected[0]).toEqual({
+      at: T_REJECT_1,
+      kind: "rejected",
+      byUserId: "requester-1",
+      reason: "Hedge uneven",
+      actorId: "member-a",
+    });
+    expect(rejected[1]).toEqual({
+      at: T_REJECT_2,
+      kind: "rejected",
+      byUserId: "requester-1",
+      reason: "Back yard not touched",
+    });
+    // toEqual 把值为 undefined 的键和没有这个键看成相等，键在不在要单独断言。
+    expect("actorId" in rejected[0]!).toBe(true);
+    expect("actorId" in rejected[1]!).toBe(false);
+  });
+
   it("返工后每次提交完工凭证都出行：打回快照补上历史行、按时间正序；历史行不带定位（#3327）", () => {
     const T_SUBMIT_1 = new Date("2027-01-09T00:00:00Z");
     const T_SUBMIT_2 = new Date("2027-01-10T00:00:00Z");
