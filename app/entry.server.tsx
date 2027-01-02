@@ -16,10 +16,11 @@ import type { Lang } from "./i18n";
 import { getLang } from "./i18n/lang.server";
 
 // #1352、#901：生产环境启动时就做配置校验，不通过直接拒绝启动——
-// react-router-serve 加载 build 时这里抛错、进程以退出码 1 退出，而不是等
-// 第一次请求才报错。校验是外部服务配置的统一判定（设了支付替身开关
-// PAYMENT_GATEWAY 就拒绝；各服务的缺 key / 错 key 规则都收在那个函数里），
-// 短信的 3 个必填项也在里面（#901 的校验并入，#1454）：缺任何一项拒绝。
+// Web 入口（app/web-server-cli.ts，#3987 前是 react-router-serve）加载
+// build 时这里抛错、进程以退出码 1 退出，而不是等第一次请求才报错。校验
+// 是外部服务配置的统一判定（设了支付替身开关 PAYMENT_GATEWAY 就拒绝；
+// 各服务的缺 key / 错 key 规则都收在那个函数里），短信的 3 个必填项也在
+// 里面（#901 的校验并入，#1454）：缺任何一项拒绝。
 // Web 核心配置（DATABASE_URL、SESSION_SECRET、APP_ORIGIN，#1711）也在同一
 // 个判定里：web: true 才查，缺了或给了开发回退密钥、非纯 origin 同样启动
 // 即失败。vite dev 的启动判定在 vite.config.ts（dev 下 entry.server 要到

@@ -5,7 +5,7 @@
 // stripe.confirmPayment，带 redirect: "if_required"：卡（3DS 弹窗）、
 // Apple Pay、Google Pay 不整页跳转，成功后由前端跳到 return_url 本身——
 // 不让 Stripe 在 URL 上拼 payment_intent_client_secret，否则生产访问日志
-// （react-router-serve 的 morgan 记完整 URL）会记下它（票面 Watch out 2）。
+// （生产入口的 morgan 访问日志记完整 URL）会记下它（票面 Watch out 2）。
 // 失败时把错误显示在表单里——error.message 是 Stripe 自己的文案，原样
 // 展示；没有 message 时回落通用错误文案。例外是补付分支的失效类错误
 // （#3725）：PI 被取消后再点付款，改显可读说明与回 Job 详情链接。

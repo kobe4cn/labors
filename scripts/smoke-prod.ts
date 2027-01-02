@@ -1,5 +1,5 @@
 // 生产模式冒烟测试（#110，覆盖 #89 的验收标准 1、2）：模拟「反向代理终止
-// HTTPS + react-router-serve 只监听 HTTP」的生产部署，验证同源与 CSRF：
+// HTTPS + Web 服务只监听 HTTP」的生产部署，验证同源与 CSRF：
 //   1. 带测试用 APP_ORIGIN=https://app.example 构建（公网 host 写进产物
 //      的 allowedActionOrigins）；
 //   2. NODE_ENV=production 在随机空闲端口起两个正常服务：APP_ORIGIN 正常
@@ -62,10 +62,26 @@
 // 翻译（#1359）同理：GOOGLE_TRANSLATE_* 给假 Key、GOOGLE_TRANSLATE_API_BASE
 // 指向同一个桩，请求打到桩（一律 503）后显示原文。
 // 结束时无论成败都关掉服务和两个桩；失败时打印每条断言和服务端日志。
+//
+// Web 入口（#3987）：生产入口是自带的 app/web-server-cli.ts（npm run
+// start），冒烟起的服务默认也跑它。[3/12] 查接线（start 脚本、Dockerfile
+// 的 CMD、入口的构建产物）；[4/12] 另起一个旧入口 @react-router-serve
+// （同一份构建、同样的环境变量）做对照，逐项比较响应——新入口的 Express
+// 应用是照它的 cli.js 搭的，换入口后生产行为不变。
 import { spawn, type ChildProcess } from "node:child_process";
 import { randomInt } from "node:crypto";
-import { readdir, readFile } from "node:fs/promises";
+import {
+  mkdir,
+  mkdtemp,
+  readdir,
+  readFile,
+  rm,
+  symlink,
+  unlink,
+  writeFile,
+} from "node:fs/promises";
 import { createServer, request as httpRequest, type IncomingHttpHeaders } from "node:http";
+import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createGunzip, constants as zlibConstants } from "node:zlib";
 import { fileURLToPath } from "node:url";
@@ -102,6 +118,19 @@ import { findSuburbTableLeaks } from "./client-bundle-leak";
 import { s3Env, startS3Stub, type S3Stub } from "./s3-stub";
 
 const ROOT = fileURLToPath(new URL("..", import.meta.url));
+
+/**
+ * 生产 Web 服务的入口（#3987）：npm run start 跑的就是这份构建产物
+ * （Dockerfile 的 CMD 经 npm run start 启动），冒烟起的服务默认也跑它。
+ */
+const WEB_SERVER_ENTRY = join(ROOT, "build", "scheduler", "web-server-cli.js");
+/** 服务端产物（react-router build 的输出）相对 cwd 的路径，新旧入口共用。 */
+const SERVER_BUILD = "./build/server/index.js";
+/**
+ * 旧入口 @react-router/serve：生产不再用它，只在 [4/12] 的对照里起
+ * （同一份构建、同样的环境变量），新入口的响应要和它逐项一致。
+ */
+const REACT_ROUTER_SERVE = join(ROOT, "node_modules", "@react-router", "serve", "bin.cjs");
 
 /** 模拟的公网来源：代理后面的站点对外是 https://app.example。 */
 const APP_ORIGIN = "https://app.example";
@@ -339,6 +368,14 @@ async function checkSchedulerBuildImports(): Promise<void> {
     files.includes("refund-backfill-cli.js"),
     `build/scheduler/ 下的 .js：${files.join("、") || "（无）"}`,
   );
+  // 生产 Web 服务的入口（#3987）：npm run start 直接跑这个产物，Dockerfile
+  // 的 CMD 经 npm run start 启动的也是它；下面的外部 import 检查一并覆盖
+  // 它（express 等必须在 dependencies 里）。
+  check(
+    "build/scheduler/web-server-cli.js 存在",
+    files.includes("web-server-cli.js"),
+    `build/scheduler/ 下的 .js：${files.join("、") || "（无）"}`,
+  );
 
   const offenders: string[] = [];
   const specifiers = new Set<string>();
@@ -361,7 +398,53 @@ async function checkSchedulerBuildImports(): Promise<void> {
   );
 }
 
-/** 一个 react-router-serve 生产服务：捕获日志、等就绪、保证能关掉。 */
+/**
+ * [3/12] Web 入口的接线（#3987）：生产镜像是用 npm run start 起服务的
+ * （Dockerfile 的 CMD）。start 的期望值直接写字面量（app/web-server-cli.test.ts
+ * 守的是源码，这里对着刚构建的仓库再验一遍）；再确认冒烟起服务用的入口
+ * 和产物路径就是 start 里的两个参数——生产怎么起，冒烟就怎么起。
+ */
+async function checkWebServerWiring(): Promise<void> {
+  const packageJson = JSON.parse(await readFile(join(ROOT, "package.json"), "utf8")) as {
+    scripts?: Record<string, string>;
+  };
+  const start = packageJson.scripts?.start;
+  check(
+    "package.json 的 start 是 node build/scheduler/web-server-cli.js ./build/server/index.js（#3987 换掉了 react-router-serve）",
+    start === "node build/scheduler/web-server-cli.js ./build/server/index.js",
+    `实际 ${JSON.stringify(start ?? null)}`,
+  );
+  const [runner, entry, buildPath] = start?.split(" ") ?? [];
+  check(
+    "冒烟起服务用的入口和服务端产物就是 start 命令里的两个参数",
+    runner === "node" && entry !== undefined && join(ROOT, entry) === WEB_SERVER_ENTRY
+      && buildPath === SERVER_BUILD,
+    `start ${JSON.stringify(start ?? null)}；冒烟用的是 `
+      + `${JSON.stringify(WEB_SERVER_ENTRY)} 和 ${JSON.stringify(SERVER_BUILD)}`,
+  );
+  const dockerfile = await readFile(join(ROOT, "Dockerfile"), "utf8");
+  const commands = dockerfile.split("\n").filter((line) => line.startsWith("CMD "));
+  check(
+    "Dockerfile 的 CMD 是 npm run start（经上面的 start 起新入口）",
+    commands.length === 1 && commands[0] === 'CMD ["npm", "run", "start"]',
+    `Dockerfile 里的 CMD 行：${JSON.stringify(commands)}`,
+  );
+}
+
+/** 起一个生产服务的方式；都不传就是生产镜像里的启动方式（仓库根目录下 npm run start 的那条命令）。 */
+interface ProdServerLaunch {
+  /** 入口脚本；省略时是新入口 WEB_SERVER_ENTRY（#3987）。 */
+  entry?: string;
+  /** 子进程的 cwd；省略时是仓库根目录。 */
+  cwd?: string;
+  /** 入口的唯一参数（服务端产物），相对 cwd 解析；省略时是 SERVER_BUILD。 */
+  buildPath?: string;
+}
+
+/**
+ * 一个生产 Web 服务：捕获日志、等就绪、保证能关掉。默认是 npm run start
+ * 起的新入口（#3987）；[4/12] 的对照用 launch 另起旧入口 react-router-serve。
+ */
 class ProdServer {
   private readonly child: ChildProcess;
   private output = "";
@@ -374,6 +457,8 @@ class ProdServer {
 
   private constructor(
     readonly name: string,
+    /** 传给子进程的端口（PORT）：对照用例要拿它分别请求两个入口。 */
+    readonly port: number,
     child: ChildProcess,
   ) {
     this.child = child;
@@ -401,19 +486,19 @@ class ProdServer {
   // AWS_SMS_* 给假值（#796）：生产要求 3 个必填项，假凭据让启动校验通过、
   // CI 不需要真实 AWS 凭据，也不会真发出短信；缺配置的服务用
   // envOverrides 把个别变量显式改回空串。
+  // 入口默认是新入口 WEB_SERVER_ENTRY（#3987）；对照用例经 launch 换成旧
+  // 入口 react-router-serve，两个入口的环境变量由同一份代码给出。
   private static spawnServer(
     port: number,
     appOrigin: string,
     envOverrides: Record<string, string>,
+    launch: ProdServerLaunch,
   ): ChildProcess {
     return spawn(
       process.execPath,
-      [
-        join(ROOT, "node_modules", "@react-router", "serve", "bin.cjs"),
-        "./build/server/index.js",
-      ],
+      [launch.entry ?? WEB_SERVER_ENTRY, launch.buildPath ?? SERVER_BUILD],
       {
-        cwd: ROOT,
+        cwd: launch.cwd ?? ROOT,
         env: {
           ...process.env,
           NODE_ENV: "production",
@@ -476,9 +561,10 @@ class ProdServer {
     port: number,
     appOrigin: string,
     envOverrides: Record<string, string> = {},
+    launch: ProdServerLaunch = {},
   ): Promise<ProdServer> {
-    const child = ProdServer.spawnServer(port, appOrigin, envOverrides);
-    const server = new ProdServer(name, child);
+    const child = ProdServer.spawnServer(port, appOrigin, envOverrides, launch);
+    const server = new ProdServer(name, port, child);
     servers.push(server);
     for (let i = 0; i < 120; i++) {
       if (server.exited) {
@@ -498,9 +584,10 @@ class ProdServer {
     port: number,
     appOrigin: string,
     envOverrides: Record<string, string> = {},
+    launch: ProdServerLaunch = {},
   ): Promise<ProdServer> {
-    const child = ProdServer.spawnServer(port, appOrigin, envOverrides);
-    const server = new ProdServer(name, child);
+    const child = ProdServer.spawnServer(port, appOrigin, envOverrides, launch);
+    const server = new ProdServer(name, port, child);
     // 也要登记：万一没退出（配置校验失效），收尾的 stop 才关得掉它、失败时
     // 才打印它的日志。
     servers.push(server);
@@ -1449,8 +1536,9 @@ const SSE_DELIVERY_TIMEOUT_MS = 3_000;
 const SSE_LISTEN_READY_TIMEOUT_MS = 5_000;
 
 /**
- * Worker 抢单列表 SSE 的生产实测（#2193）：react-router-serve 自带
- * compression，若它缓冲 SSE 输出，变化信号会攒在服务端发不出去。以
+ * Worker 抢单列表 SSE 的生产实测（#2193）：生产入口自带 compression
+ * （#3987 前由 react-router-serve 带，现在入口自己挂，行为照旧），若它缓冲
+ * SSE 输出，变化信号会攒在服务端发不出去。以
  * Worker 会话连上 /worker/job-list-events（带 Accept-Encoding: gzip，让
  * compression 真正参与），读到连接注释帧、确认 LISTEN 已就位后在
  * JOB_OPENED_CHANNEL 上发一条 NOTIFY，3 秒内读到 data: changed 就立刻
@@ -1581,6 +1669,230 @@ async function checkJobListEventsDelivery(port: number): Promise<void> {
   }
 }
 
+/**
+ * [4/12] 对照专用、只请求一次的地址（落到应用，不落到静态目录）：访问日志
+ * 按它数行。
+ */
+const SERVE_COMPARE_PATH = "/smoke-serve-compare";
+/** 对照时放进临时目录 public/ 的文件（build/client 里没有，只有第三处静态目录能返回它）。 */
+const PUBLIC_ONLY_FILE = "smoke-public-only.txt";
+
+interface ServeCase {
+  label: string;
+  path: string;
+  headers?: Record<string, string>;
+  /** 验收标准点名的响应头：两个入口都得是这个值。 */
+  expected?: readonly [name: string, value: string];
+}
+
+/**
+ * 对照用的响应画像：状态码加全部响应头，去掉两个入口预期不同的 date（每次
+ * 响应的时刻）和 keep-alive（新入口 75 秒、旧入口 5 秒，在
+ * checkMatchesReactRouterServe 里单独断言）。响应头按名字排序后序列化，
+ * 两个入口的画像逐字相同才算一致。
+ */
+function responseProfile(result: GetResult): string {
+  const headers: Record<string, IncomingHttpHeaders[string]> = { ...result.headers };
+  delete headers.date;
+  delete headers["keep-alive"];
+  const sorted = Object.entries(headers)
+    .sort(([left], [right]) => left.localeCompare(right));
+  return JSON.stringify({ status: result.status, headers: Object.fromEntries(sorted) });
+}
+
+/**
+ * 等服务端日志里出现匹配 pattern 的行（访问日志在响应结束时才写，子进程
+ * 的管道可能比响应晚到一步）；2 秒还没有就返回已有的（空）。
+ */
+async function loggedLines(server: ProdServer, pattern: RegExp): Promise<string[]> {
+  for (let i = 0; i < 40; i++) {
+    const lines = server.log().split("\n").filter((line) => pattern.test(line));
+    if (lines.length > 0) return lines;
+    await sleep(50);
+  }
+  return [];
+}
+
+/**
+ * [4/12] 新入口和 react-router-serve 的对照（#3987 的验收标准 1）：ours 是
+ * 冒烟已经在跑的新入口，另用同一份构建、同样的环境变量起一个旧入口，两个
+ * 同时在线，逐项比较响应。新入口的 Express 应用是照 @react-router/serve
+ * 8.5.3 的 cli.js 搭的，这里守的就是「换入口后生产行为不变」：
+ *   - 每个地址比状态码和全部响应头（responseProfile）；
+ *   - 验收标准点名的几项再断言到具体的值：首页带 gzip 的 content-encoding、
+ *     /assets/* 的 cache-control、两个入口都没有 x-powered-by；
+ *   - 访问日志：对照专用一个只请求一次的地址，两个入口的日志里各有恰好
+ *     一行、是 morgan tiny 的格式；
+ *   - keep-alive 响应头是唯一有意留下的差别，单独断言两边各自的值。
+ *
+ * public/ 那层静态目录（缓存一小时）在仓库根目录下比不出来：根目录的
+ * public/ 构建时整个拷进了 build/client，前一处静态目录先命中
+ * （cache-control: public, max-age=0），/favicon.ico 就是这样；生产镜像里
+ * 更是没有 public/。所以另在临时目录里放一个只有 public/ 才有的文件，
+ * build/client 指向同一份构建，两个入口以它为 cwd 各起一次。
+ */
+async function checkMatchesReactRouterServe(
+  ours: ProdServer,
+  jsAsset: string | undefined,
+): Promise<void> {
+  const reference = await ProdServer.start(
+    "react-router-serve（#3987 对照用）",
+    await freePort(),
+    APP_ORIGIN,
+    {},
+    { entry: REACT_ROUTER_SERVE },
+  );
+  const gzip = { "Accept-Encoding": "gzip" };
+  const cases: ServeCase[] = [
+    {
+      label: "首页（带 Accept-Encoding: gzip）",
+      path: "/",
+      headers: gzip,
+      expected: ["content-encoding", "gzip"],
+    },
+    { label: "首页", path: "/" },
+    { label: "/favicon.ico", path: "/favicon.ico" },
+    {
+      label: "/.well-known/ 下不存在的文件（落到应用）",
+      path: "/.well-known/no-such-file.txt",
+    },
+    { label: "未匹配的地址", path: SERVE_COMPARE_PATH },
+    {
+      label: "未匹配的地址（带 Accept-Encoding: gzip）",
+      path: "/no-such-page",
+      headers: gzip,
+    },
+  ];
+  if (jsAsset !== undefined) {
+    cases.push({
+      label: `/assets/ 下的 js（${jsAsset}）`,
+      path: `/assets/${jsAsset}`,
+      expected: ["cache-control", "public, max-age=31536000, immutable"],
+    });
+  }
+  const both = (mine: unknown, theirs: unknown) =>
+    `新入口 ${JSON.stringify(mine ?? null)}，react-router-serve ${JSON.stringify(theirs ?? null)}`;
+  for (const { label, path, headers, expected } of cases) {
+    const mine = await getUrl(ours.port, path, headers);
+    const theirs = await getUrl(reference.port, path, headers);
+    check(
+      `${label}：状态码和全部响应头与 react-router-serve 一致`,
+      responseProfile(mine) === responseProfile(theirs),
+      `新入口 ${responseProfile(mine)}\n    react-router-serve ${responseProfile(theirs)}`,
+    );
+    check(
+      `${label}：两个入口都没有 x-powered-by`,
+      mine.headers["x-powered-by"] === undefined && theirs.headers["x-powered-by"] === undefined,
+      both(mine.headers["x-powered-by"], theirs.headers["x-powered-by"]),
+    );
+    if (expected !== undefined) {
+      const [name, value] = expected;
+      check(
+        `${label}：${name} 是 ${value}（两个入口都是）`,
+        mine.headers[name] === value && theirs.headers[name] === value,
+        both(mine.headers[name], theirs.headers[name]),
+      );
+    }
+  }
+
+  // keep-alive 是 #3987 有意改的：新入口 75 秒（KEEP_ALIVE_TIMEOUT_MS），旧入口
+  // 是 Node 默认的 5 秒。这是响应里唯一看得见的差别，单独断言。
+  const mineHome = await getUrl(ours.port, "/");
+  const theirsHome = await getUrl(reference.port, "/");
+  check(
+    "Keep-Alive 响应头：新入口 timeout=75，react-router-serve timeout=5（#3987 有意改的）",
+    mineHome.headers["keep-alive"] === "timeout=75"
+      && theirsHome.headers["keep-alive"] === "timeout=5",
+    both(mineHome.headers["keep-alive"], theirsHome.headers["keep-alive"]),
+  );
+
+  // 访问日志：morgan tiny 的格式是「:method :url :status :res[content-length]
+  // - :response-time ms」。静态文件在 morgan 之前就返回了、不记日志，所以用
+  // 落到应用的那个地址；它在两个入口上各只请求了上面那一次。
+  const tiny = /^GET \/smoke-serve-compare 404 - - \d+(?:\.\d+)? ms$/;
+  for (const [logOwner, server] of [
+    ["新入口", ours],
+    ["react-router-serve ", reference],
+  ] as const) {
+    const lines = await loggedLines(server, tiny);
+    check(
+      `${logOwner}的访问日志：GET ${SERVE_COMPARE_PATH} 恰好一行，是 morgan tiny 的格式`,
+      lines.length === 1,
+      lines.length === 1
+        ? lines[0]
+        : `匹配到 ${lines.length} 行：${JSON.stringify(lines)}；服务端日志：\n    ${server.log()}`,
+    );
+  }
+
+  // public/ 那层：临时目录照仓库根目录的布局放 build/（client 指向同一份
+  // 构建），public/ 里只放一个 build/client 没有的文件。
+  const layout = await mkdtemp(join(tmpdir(), "labors-smoke-"));
+  const clientLink = join(layout, "build", "client");
+  const inLayout: ProdServerLaunch = {
+    cwd: layout,
+    buildPath: join(ROOT, "build", "server", "index.js"),
+  };
+  let oursInLayout: ProdServer | undefined;
+  let referenceInLayout: ProdServer | undefined;
+  try {
+    await mkdir(join(layout, "build"), { recursive: true });
+    await symlink(join(ROOT, "build", "client"), clientLink, "dir");
+    await mkdir(join(layout, "public"));
+    await writeFile(join(layout, "public", PUBLIC_ONLY_FILE), "smoke: 只在 public/ 里\n");
+    oursInLayout = await ProdServer.start(
+      "web-server（临时布局，#3987 对照用）",
+      await freePort(),
+      APP_ORIGIN,
+      {},
+      inLayout,
+    );
+    referenceInLayout = await ProdServer.start(
+      "react-router-serve（临时布局，#3987 对照用）",
+      await freePort(),
+      APP_ORIGIN,
+      {},
+      { ...inLayout, entry: REACT_ROUTER_SERVE },
+    );
+    const path = `/${PUBLIC_ONLY_FILE}`;
+    const mine = await getUrl(oursInLayout.port, path);
+    const theirs = await getUrl(referenceInLayout.port, path);
+    check(
+      `${path}（只在 public/ 里）：状态码和全部响应头与 react-router-serve 一致`,
+      responseProfile(mine) === responseProfile(theirs),
+      `新入口 ${responseProfile(mine)}\n    react-router-serve ${responseProfile(theirs)}`,
+    );
+    check(
+      `${path}（只在 public/ 里）：cache-control 是 public, max-age=3600（两个入口都是）`,
+      mine.headers["cache-control"] === "public, max-age=3600"
+        && theirs.headers["cache-control"] === "public, max-age=3600",
+      both(mine.headers["cache-control"], theirs.headers["cache-control"]),
+    );
+    check(
+      `${path}（只在 public/ 里）：正文一致`,
+      mine.body === theirs.body && mine.body.length > 0,
+      `新入口 ${JSON.stringify(mine.body)}，react-router-serve ${JSON.stringify(theirs.body)}`,
+    );
+    // 同一个布局里 /favicon.ico 仍由 build/client 先返回：生产镜像里没有
+    // public/，生产上它就是这个响应。
+    const mineFavicon = await getUrl(oursInLayout.port, "/favicon.ico");
+    const theirsFavicon = await getUrl(referenceInLayout.port, "/favicon.ico");
+    check(
+      "/favicon.ico（临时布局）：仍由 build/client 返回，与 react-router-serve 一致",
+      responseProfile(mineFavicon) === responseProfile(theirsFavicon)
+        && mineFavicon.headers["cache-control"] === "public, max-age=0",
+      `新入口 ${responseProfile(mineFavicon)}\n    react-router-serve ${responseProfile(theirsFavicon)}`,
+    );
+  } finally {
+    // 比完就关，不等冒烟收尾。先单独摘掉指向真实构建的符号链接，再删临时
+    // 目录——不让递归删除有机会碰到符号链接。
+    await oursInLayout?.stop();
+    await referenceInLayout?.stop();
+    await unlink(clientLink).catch(() => undefined);
+    await rm(layout, { recursive: true, force: true });
+  }
+  await reference.stop();
+}
+
 async function main(): Promise<void> {
   const hasDatabase = Boolean(process.env.DATABASE_URL);
 
@@ -1608,6 +1920,7 @@ async function main(): Promise<void> {
     "[3/12] 调度产物直跑检查（#1710：operator:create 不依赖 devDependencies）",
   );
   await checkSchedulerBuildImports();
+  await checkWebServerWiring();
   const operatorCreateNoArgs = await run(
     "node",
     ["build/scheduler/operator-create-cli.js"],
@@ -1833,9 +2146,14 @@ async function main(): Promise<void> {
     }
   }
 
+  // 换入口后的对照（#3987）：同一份构建另起一个 react-router-serve，逐项
+  // 比响应。
+  console.log("  [4/12] 新入口和 react-router-serve 的对照（#3987）");
+  await checkMatchesReactRouterServe(normal, jsAsset);
+
   // Web 核心配置缺了启动即退出（#1711）：APP_ORIGIN、SESSION_SECRET 缺了
-  // 不再是「先启动、第一个请求才 500」，而是 react-router-serve 加载 build
-  // 时统一判定就抛错、进程以退出码 1 退出。
+  // 不再是「先启动、第一个请求才 500」，而是 Web 入口加载 build 时统一
+  // 判定就抛错、进程以退出码 1 退出。
   console.log(
     "[5/12] APP_ORIGIN 为空串的服务（#1711：Web 核心配置缺了启动即退出）",
   );

@@ -1162,7 +1162,7 @@ describe("/login action：畸形请求体（#326）", () => {
 });
 
 describe("反向代理后的 HTTPS 来源（APP_ORIGIN）", () => {
-  // 生产用 react-router-serve 只监听 HTTP，request.url 是 http://<Host>，
+  // 生产入口只监听 HTTP，request.url 是 http://<Host>，
   // 浏览器发来的 Origin 却是 https://<Host>；站点来源以 APP_ORIGIN 为准。
   function postHttp<T>(path: string, body: URLSearchParams, headers: Record<string, string>): T {
     return {

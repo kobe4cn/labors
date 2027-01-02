@@ -18,7 +18,7 @@
 // 现代浏览器的同源请求行为不变（都带 Origin）。
 //
 // 本站 origin 的规范来源是环境变量 APP_ORIGIN（#74 review 第 2 轮）：生产
-// 用 react-router-serve 只监听 HTTP、也不信任代理头，request.url 永远是
+// 的 Web 入口只监听 HTTP、也不信任代理头，request.url 永远是
 // http://<Host>，而 https 页面发出的 Origin 是 https://<Host>，拿 request.url
 // 比对会把所有正常请求都拦下。这里不读 X-Forwarded-*（客户端可伪造）。
 // 生产必须设置且只能是纯 origin（https://host，不带路径 / 查询 / userinfo），

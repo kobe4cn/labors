@@ -15440,7 +15440,7 @@ describePg("连接池的空闲连接被服务端断开（#210）", () => {
 // 进程退出。pg-pool 把连接借出时会摘掉自己的 idle error 监听
 //（_acquireClient 里 removeListener），借出期间这条连接被服务端断开
 //（数据库重启、网络闪断）而借出方没挂 error 监听时，就是未处理的
-// 'error' 事件，整个 react-router-serve 进程直接退出。withExclusiveLock
+// 'error' 事件，整个 Web 进程直接退出。withExclusiveLock
 // 在借出期间挂了监听：这里对两个窗口各造一次断连——等 advisory lock
 // 时（正卡在 pg_advisory_xact_lock 上）、fn 执行中（锁连接 idle in
 // transaction）——断言进程不退出、调用方拿到 reject、坏连接不回池。
