@@ -35200,6 +35200,113 @@ test.describe.serial("主链路", () => {
     await cancelE2eJob(organization.id, orgJob.id);
   });
 
+  // #3896（#3710 后续）：Worker 先被打企业标记、之后又接了 requester-1
+  // 本人的个人单。之前企业标记只挂这位 Worker 的全局最近一张，最近一张
+  // 变成个人单后企业标记这一行整条消失、只能去工单页撤；现在按
+  // (Worker, 所属方) 各取最近一张：个人行挂后接的个人单，企业行仍挂该
+  // Organization 下最近的那张 Org 单，两行都有 Remove。造数：现建 Worker
+  // 先接一张 requester-1 发布的 Org 单、在详情页收藏（记在企业名下），
+  // 再接一张 requester-1 的个人单（publishE2eJob 按序号错开时段，Grab
+  // 不撞时间重叠），在个人单详情页收藏（记在个人名下）。点企业行的
+  // Remove：企业行消失、企业标记删掉、审计 +1；个人行与个人标记不动。
+  // 整场结束时两边的标记清零、两张单都已取消。
+  test("requester-1 名单页：企业标记后又接本人个人单，企业行仍挂 Org 单可撤，撤销后个人标记不动（#3896）", async () => {
+    const page = requesterPage!;
+    const organization = await seedE2eOrganization(
+      "E2E Org Mark Survives Personal Job Ltd",
+    );
+    const marksWorker = await repo.createUser({
+      phone: "+64210003896",
+      role: "worker",
+    });
+    await repo.saveWorkerProfile({
+      userId: marksWorker.id,
+      homeSuburb: "Ōtāhuhu",
+      homeCity: "Auckland",
+      radiusKm: 50,
+      categoryIds: PRESET_CATEGORIES.map((category) => category.id),
+      equipment: [...EQUIPMENT_IDS],
+    });
+    const orgJobTitle = "E2E org mark job 3896";
+    const personalJobTitle = "E2E later personal job 3896";
+    const published = await publishE2eJob(organization.id, orgJobTitle);
+    const orgJob = await repo.updateJob({
+      ...published,
+      publishedBy: "requester-1",
+    });
+    await grab(marksWorker.id, orgJob.id);
+
+    // 先打企业标记：Org 单详情页收藏，记在企业名下。
+    await page.goto(`/requester/jobs/${orgJob.id}`);
+    await page.getByRole("button", { name: "Favorite this worker" }).click();
+    await expect(page.getByText("Favorited", { exact: true })).toBeVisible();
+
+    // 再接本人的个人单（Grab 晚于 Org 单），个人单详情页收藏。
+    const personalJob = await publishE2eJob("requester-1", personalJobTitle);
+    await grab(marksWorker.id, personalJob.id);
+    await page.goto(`/requester/jobs/${personalJob.id}`);
+    await page.getByRole("button", { name: "Favorite this worker" }).click();
+    await expect(page.getByText("Favorited", { exact: true })).toBeVisible();
+
+    // 两行按链到的标题区分（类型都是 Favorite）；共用库里 requester-1
+    // 可能还有别的用例留下的标记，只看这两张单的行。
+    const orgRow = page.locator("tbody tr").filter({ hasText: orgJobTitle });
+    const personalRow = page
+      .locator("tbody tr")
+      .filter({ hasText: personalJobTitle });
+
+    try {
+      await page.goto("/requester/workers");
+      // 先断言企业行存在且唯一：挂 Org 单、有 Remove、表单 scope=org。
+      await expect(orgRow).toHaveCount(1);
+      await expect(orgRow.getByRole("link")).toHaveAttribute(
+        "href",
+        `/requester/jobs/${orgJob.id}`,
+      );
+      await expect(
+        orgRow.getByRole("cell", { name: "Favorite", exact: true }),
+      ).toBeVisible();
+      await expect(orgRow.getByRole("button", { name: "Remove" })).toBeVisible();
+      await expect(
+        orgRow.locator('form input[name="scope"]').first(),
+      ).toHaveValue("org");
+      // 个人行挂后接的个人单。
+      await expect(personalRow).toHaveCount(1);
+      await expect(personalRow.getByRole("link")).toHaveAttribute(
+        "href",
+        `/requester/jobs/${personalJob.id}`,
+      );
+      await expect(
+        personalRow.getByRole("button", { name: "Remove" }),
+      ).toBeVisible();
+
+      // 点企业行的 Remove：企业行消失、企业标记删掉、审计恰好 +1；个人行
+      // 与个人标记不动。
+      const auditBefore = await auditLogCount();
+      await orgRow.getByRole("button", { name: "Remove" }).click();
+      await expect(page).toHaveURL("/requester/workers");
+      await expect(orgRow).toHaveCount(0);
+      await expect(personalRow).toHaveCount(1);
+      await expect(
+        personalRow.getByRole("button", { name: "Remove" }),
+      ).toBeVisible();
+      await expect
+        .poll(() => repo.getRequesterMarkDetail(organization.id, marksWorker.id))
+        .toBeUndefined();
+      expect(
+        (await repo.getRequesterMarkDetail("requester-1", marksWorker.id))
+          ?.kind,
+      ).toBe("favorite");
+      await expect.poll(() => auditLogCount()).toBe(auditBefore + 1);
+    } finally {
+      await repo.removeRequesterMark("requester-1", marksWorker.id);
+      await repo.removeRequesterMark(organization.id, marksWorker.id);
+    }
+    // 取消两张未签到的单，不留在岗 Assignment。
+    await cancelE2eJob(organization.id, orgJob.id);
+    await cancelE2eJob("requester-1", personalJob.id);
+  });
+
   // #2541（身份核验 2a/14）：Worker 的身份核验状态页 /worker/identity。
   // 现建的 Worker 没有核验记录（种子账号与 repo 现建的 Worker 都由 #2518
   // 设为已核验），页面标题
