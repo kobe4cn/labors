@@ -89,8 +89,10 @@ Web 服务与调度进程在生产上读取的环境变量，逐个对照代码�
 `TRANSLATE_REQUIRED_ENV_VAR`、`STRIPE_REQUIRED_ENV_VARS`）和 grep 看不到
 字面量的几处（`readStripeEnv` 按参数名读 `STRIPE_ALLOW_TEST_KEYS` /
 `STRIPE_API_BASE`，`startupEnv().PAYMENT_GATEWAY`，银行密钥的
-`process.env[ENV_VAR]`）；`HOST` / `PORT` 由 react-router-serve 读、
-`NODE_ENV` 由 Dockerfile 固定，仓库代码里没有字面量：
+`process.env[ENV_VAR]`）；`HOST` / `PORT` 由 Web 入口
+`app/web-server-cli.ts` 读（#3987 前是 react-router-serve；入口拿到的是
+整个 `process.env`、按属性名取值，这条 grep 列不出它们）、`NODE_ENV` 由
+Dockerfile 固定，仓库代码里没有字面量：
 
 ```sh
 git grep -nE 'process\.env' -- app scripts ':!*.test.ts'
@@ -103,8 +105,13 @@ git grep -nE 'process\.env' -- app scripts ':!*.test.ts'
 调度进程挂点在 `app/scheduler-cli.ts`，走同一判定但**不读**
 `SESSION_SECRET` / `APP_ORIGIN`。启动判定里的必填项，空串、只有空白按
 「没配」算；但可选变量存成空串**不等于**没配（`ADVANCE_INTERVAL_MS`、
-`ADVANCE_STALE_AFTER_MS` 空串会失败，`PORT` 空串会监听随机端口），不配
-就别建这条 secret，也不要把 `.env.production.example` 整份当 env-file 注入。
+`ADVANCE_STALE_AFTER_MS` 空串会失败。`PORT` 不在此列：空白按没配算，
+见下面「对照表」），不配就别建这条 secret，也不要把
+`.env.production.example` 整份当 env-file 注入。
+
+`HOST` / `PORT` 的规则以 Web 入口 `app/web-server-cli.ts` 为准：它的
+Express 应用照 `@react-router/serve` 8.5.3 的 `cli.js` 搭，以后升级
+`@react-router/serve` 时要对比一次它的 `cli.js`，行为跟它走。
 
 ### 对照表
 
@@ -113,8 +120,8 @@ git grep -nE 'process\.env' -- app scripts ':!*.test.ts'
 | `DATABASE_URL` | PostgreSQL 连接串：Web 全部读写、迁移、调度推进 | postgres:// 开头的连接串，生产连 RDS 带 `?sslmode=no-verify` | 部署平台的数据库服务 | 两者 | Web 启动即失败（#1711）；调度进程组装报错、退出码 1 |
 | `SESSION_SECRET` | 登录会话 cookie（labors_session）的签名密钥 | 随机串（自生成） | 自生成（命令见下） | 仅 Web | 没配或等于开发回退密钥：启动即失败（#1711） |
 | `APP_ORIGIN` | 站点公网来源：同源校验与安全跳转的规范来源 | 纯 origin，形如 https://host（不带路径、查询、userinfo，结尾带 / 也不行） | 自己（域名定下后） | 仅 Web；构建镜像时还要用 `--build-arg` 传同一个值 | 没配或不是纯 origin：启动即失败（#1711）；构建时 `npm run build` 读 `react-router.config.ts` 也会拒绝非纯 origin，构建直接失败 |
-| `HOST` | react-router-serve 的监听地址 | 主机名 | 自己 / 编排平台 | 仅 Web | 可选，不配监听全部网卡 |
-| `PORT` | react-router-serve 的监听端口 | 端口号 | 编排平台常注入 | 仅 Web | 不配从 3000 起找空闲端口（被占用会换），生产应显式配；空串会监听随机端口 |
+| `HOST` | Web 入口（`app/web-server-cli.ts`）的监听地址 | 主机名或 IP 地址（可见 ASCII） | 自己 / 编排平台 | 仅 Web | 可选，不配或空串监听全部网卡；配了原样交给监听（不 trim），不是可见 ASCII、或这个地址监听不上，启动即退出（退出码 1） |
+| `PORT` | Web 入口（`app/web-server-cli.ts`）的监听端口 | 端口号：0–65535 的十进制整数 | 编排平台常注入 | 仅 Web | 不配或空白用 3000；`0` 让系统挑端口；其余必须是 0–65535 的十进制整数字面量，配错启动即退出（退出码 1）。端口被占不换端口、同样启动即退出，生产应显式配 |
 | `AWS_SMS_REGION` | 发短信的 AWS 区域 | 如 ap-southeast-2 | AWS 控制台 | 两者 | 短信三个必填项缺一个启动即失败（#1454） |
 | `AWS_SMS_ACCESS_KEY_ID` | 发短信的 IAM 访问密钥 ID | AWS 签发 | AWS IAM 控制台 | 两者 | 同上 |
 | `AWS_SMS_SECRET_ACCESS_KEY` | 配对的秘密访问密钥 | AWS 签发 | AWS IAM 控制台 | 两者 | 同上 |
@@ -290,11 +297,14 @@ Worker 抢单列表页通过 `/worker/job-list-events`（SSE）接收「有变�
 
 - **负载均衡空闲超时必须大于 25 秒**：服务端每 25 秒给每条 SSE 连接写一
   帧心跳注释，空闲超时比它短，ALB 会把连接掐断、浏览器反复重连。
-  `infra/alb.tf` 的 `aws_lb.app` 没设 `idle_timeout`，用默认 60 秒，满
-  足；以后要改，不能低于 25 秒（留余量建议不低于 30 秒）。前面另加 CDN
-  或反向代理时同样要放宽它们的读超时，并且不能缓冲 `text/event-stream`
-  响应（响应头已带 `Cache-Control: no-cache, no-transform` 与
-  `X-Accel-Buffering: no`）。
+  `infra/alb.tf` 的 `aws_lb.app` 显式写 `idle_timeout = 60`（#3886，和
+  AWS 默认值一样），满足；以后要改，不能低于 25 秒（留余量建议不低于
+  30 秒）。`app/infra-conventions.test.ts` 按不低于 30 秒守着这条下限，
+  它同时要求 `idle_timeout` 等于目标组的 `deregistration_delay`、短于
+  实例的 keep-alive（两个值互相对照见下面「抢单高并发参数（#3684）」）。
+  前面另加 CDN 或反向代理时同样要放宽它们的读超时，并且不能缓冲
+  `text/event-stream` 响应（响应头已带 `Cache-Control: no-cache,
+  no-transform` 与 `X-Accel-Buffering: no`）。
 - **LISTEN 必须直连数据库**：`DATABASE_URL` 不能指向 PgBouncer 的
   transaction（或 statement）池化模式——LISTEN 绑在服务端会话上，事务一
   结束连接就被换给别人，信号会丢。要引入连接池代理时，给 Web 进程另配一
@@ -390,37 +400,54 @@ Worker 抢单（`POST /worker/jobs/<id>.data`）是很多 Worker 同时抢同一
   单个请求最长 2.5 秒，离上限很远。中间各层的超时要比它大：ALB
   `idle_timeout` 60 秒够用；前面再加 CDN 或反向代理时，回源超时也要大
   于 23 秒。
-- **server keep-alive 的现状：Node 默认值，约 6 秒关闭空闲连接。** 没有
-  自定义 server：`react-router-serve`（`package.json` 的 `start`）用
-  Express 的 `app.listen(port)` 起 Node http server，没传选项。
-  `keepAliveTimeout` 是默认 5 秒，响应头是 `Keep-Alive: timeout=5`；关闭
-  的时刻是它加上 `keepAliveTimeoutBuffer`（默认 1 秒）：Node 给空闲连接
-  设的定时器就是这两个值之和（`_http_server.js` 的 `resOnFinish`，注释
-  写的是减少 ECONNRESET），到点直接关连接（`socketOnTimeout`）；到点前
-  下一个请求先到了，定时器改回 `server.timeout`（`parserOnIncoming` 开头
-  的 `resetSocketTimeout`），请求正常处理。单独起一个空 server 实测：默
-  认配置下 9 次都是响应写完后 6002–6016ms 关闭空闲连接，buffer 设成 0
-  时 3 次是 5003–5009ms，`keepAliveTimeout` 设成 8 秒时 3 次是
-  9000–9010ms。
-- **server backlog 的现状：Node 默认 511**（`net.core.somaxconn` 更小则
-  取小的）。200 个请求同时建连时 accept 队列的采样峰值最高 53，多数轮
-  次是 0（50ms 采一次，是下限；压测机 somaxconn 4096），离 511 很远，
-  不是瓶颈。
-- **ALB `idle_timeout`：没设，默认 60 秒（`infra/alb.tf`），比实例关闭
-  空闲连接的 6 秒长，和下面「连接重置」是同一个窗口**：ALB 也会复用实
-  例正要关闭的连接。压测直连实例、不经过 ALB，ALB 撞上时是重试还是给
-  用户报错没有实测。要让实例关闭空闲连接的时刻晚于 ALB 放弃连接的时
-  刻，只能把实例的 keep-alive 空闲超时调到大于 `idle_timeout`。反过来
-  压 `idle_timeout` 不行：它不能低于 25 秒（见上面 SSE 一节），而实例
-  6 秒就关连接。#3684 / #3752 都不动服务端，改动和真实链路的复测在
-  #3886。
+- **server keep-alive：75 秒，实例实际关闭空闲连接的时刻约为
+  `keepAliveTimeout` + 1 秒，也就是约 76 秒（#3886）。** 取值只有一处来
+  源：Web 入口 `app/web-server-cli.ts` 的常量 `KEEP_ALIVE_TIMEOUT_MS`
+  （`package.json` 的 `start` 从 #3987 起用的就是它），响应头是
+  `Keep-Alive: timeout=75`。关闭的时刻是 `keepAliveTimeout` 加上
+  `keepAliveTimeoutBuffer`（默认 1 秒）：Node 给空闲连接设的定时器就是这
+  两个值之和（`_http_server.js` 的 `resOnFinish`，注释写的是减少
+  ECONNRESET），到点直接关连接（`socketOnTimeout`）；到点前下一个请求先
+  到了，定时器改回 `server.timeout`（`parserOnIncoming` 开头的
+  `resetSocketTimeout`），请求正常处理。对自带入口实测（只请求静态文件，
+  两次共 980 条连接）：空闲连接在响应收完后 75998–76002ms 被关闭；
+  75997ms 及更早发出的请求全部正常处理，最后这几毫秒里发出的有的被重置
+  （两次共 40 个）。#3987 之前起的是 `react-router-serve`（Express 的
+  `app.listen(port)`，没传选项），`keepAliveTimeout` 是 Node 默认的 5
+  秒：单独起一个空 server 实测，默认配置下 9 次都是响应写完后
+  6002–6016ms 关闭空闲连接，buffer 设成 0 时 3 次是 5003–5009ms，
+  `keepAliveTimeout` 设成 8 秒时 3 次是 9000–9010ms。下面
+  「连接重置的定位」是按 5 秒测的。
+- **server backlog：511**（入口常量 `SERVER_BACKLOG`，取值只有一处来源；
+  `net.core.somaxconn` 更小则取小的）。取 511 是因为它是 Node 的默认值，
+  #3987 前一直用的就是它，实测也远不是瓶颈：200 个请求同时建连时 accept
+  队列的采样峰值最高 53（#3684 的数据；换入口后的回归里是 58），多数轮次
+  是 0（50ms 采一次，是下限；压测机 somaxconn 4096），没有理由改。写成常
+  量只是为了不藏在 Node 的默认值里。
+- **ALB `idle_timeout`：60 秒，在 `infra/alb.tf` 的 `aws_lb.app` 里显式
+  写出（和 AWS 默认值一样），取值只有一处来源；实例约 76 秒才关闭空闲连
+  接，ALB 先放弃，两个值互相对照**（#3886）。#3987 之前实例约 6 秒就关空
+  闲连接，比 `idle_timeout` 短得多：ALB 还留着这条连接准备复用，实例这边
+  已经关了，复用的请求在连接阶段被重置，和下面「连接重置」是同一个窗口。
+  所以调的是实例这一侧：`keepAliveTimeout` 调到 75 秒，让实例关闭空闲连
+  接的时刻（`keepAliveTimeout` + 1 秒）晚于 ALB 放弃连接的时刻。反过来压
+  `idle_timeout` 不行：它不能低于 25 秒（见上面 SSE 一节）。两个值由
+  `app/infra-conventions.test.ts` 对照着守：`idle_timeout` 不低于 30
+  秒、等于目标组的 `deregistration_delay`（#2469）、乘 1000 后小于入口的
+  `KEEP_ALIVE_TIMEOUT_MS`，只改一边测试就变红。服务端的改动已在 #3987 落
+  地，直连实例的本地回归见下面「换入口后的回归（#3988）」；经过真实 ALB
+  的链路没有复测（压测不经过 ALB；ALB 撞上时是重试还是给用户报错也没有实
+  测），留给人工，见 #3989。
 
 **连接重置的定位。** #3684 在 UAT 看到「同一服务进程先单人抢单、再多
 人并发抢单，66%–76% 的请求在连接阶段被重置，落败方拿不到任何原因」。
-压测的结论：重置来自客户端复用了服务端正在关闭的 keep-alive 空闲连接，
-不是 accept 队列、连接池或行锁。对照数据见下表，每一轮都是 200 个
-Worker 同时抢同一张单、恰好 1 个成功、0 个 500、0 个 503 busy，库里那
-张单恰好 1 条 Assignment；没被重置的落败方全部是 409 taken：
+压测的结论：重置来自客户端复用了服务端正在关闭的 keep-alive 空闲连接，不
+是 accept 队列、连接池或行锁。下面是 #3752 定位时的数据，那时实例约 6 秒
+关闭空闲连接（#3987 前）；换入口后机制没变，只是关闭时刻挪到了约 76 秒，
+新入口上的数据见本节后面的「换入口后的回归（#3988）」。对照数据见下表，
+每一轮都是 200 个 Worker 同时抢同一张单、恰好 1 个成功、0 个 500、0 个
+503 busy，库里那张单恰好 1 条 Assignment；没被重置的落败方全部是
+409 taken：
 
 | 客户端 | 两轮之间空闲 | 200 并发的轮数 | 落在复用连接上的请求 | 连接重置（复用 / 新建） |
 |---|---|---|---|---|
@@ -461,25 +488,53 @@ Worker 同时抢同一张单、恰好 1 个成功、0 个 500、0 个 503 busy�
 - 影响面：撞上的请求在连接阶段失败，没有 HTTP 响应，落败方拿不到 409
   和原因；抢单本身没有出错，库里那张单仍然恰好 1 条 Assignment。
 
-**压测命令**（需要 `E2E_DATABASE_URL` 或 `DATABASE_URL` 指向本机或沙箱
-里的 Postgres；角色有 CREATEDB 时建临时库、跑完删掉，没有时要过下面的
-「清库护栏」才会退回复用当前库并清空）。脚本自己先跑 `npm run build`，
-起 2 个服务进程，先让 1 个 Worker 抢单，空闲 6 秒后让 200 个同时抢一张
-新单；数字只打印，每一轮都通过、且每张单恰好 1 条 Assignment 时退出码
-是 0。机器负载要低，输出的第一段有开跑前的负载：
+**换入口后的回归（#3988）。** 同一台机器、换入口后的生产构建，跑了两组
+（命令见下面「压测命令」）。每一轮都是 200 个 Worker 同时抢同一张单、恰
+好 1 个成功、0 个 500、0 个 503 busy，每张单恰好 1 条 Assignment，响应头
+`Keep-Alive: timeout=75`。「复用」是落在复用连接上的请求数，「重置」是其
+中被连接重置的数；没有第 4 轮的写「——」：
+
+| `--idle-ms` | 开跑前 1 分钟负载 | 第 2 轮 复用 / 重置 | 第 3 轮 复用 / 重置 | 第 4 轮 复用 / 重置 |
+|---|---|---|---|---|
+| 6000（`--rounds 3`，回归） | 2.43 | 1 / 0 | 200 / 0 | 200 / 0 |
+| 75950 | 2.60 | 1 / 1 | 198 / 56 | —— |
+| 75965 | 1.56 | 1 / 0 | 45 / 15 | —— |
+| 75980 | 11.87 | 0 / 0 | 47 / 8 | —— |
+| 75990 | 12.33 | 1 / 1 | 43 / 33 | —— |
+| 75996 | 3.39 | 0 / 0 | 28 / 28 | —— |
+
+- 空闲 6 秒（回归）：3 轮 200 并发落在复用连接上的请求共 401 个，连接重
+  置 0 个，每一轮都通过、退出码 0。#3987 前同样的命令 14 轮里 5 轮出现重
+  置（上面「本地空闲 6 秒时」那一条）。
+- 挪到约 76 秒前几十毫秒内（复现）：重置重新出现，5 次合计 142 个，全部
+  落在复用的空闲连接上，新连接 0 个，所以退出码是 1。75.95 秒那次上一轮
+  200 个响应只相差几十毫秒，第 3 轮复用了 198 个、重置 56 个。
+- 重置多少还看机器忙不忙：上一轮的响应被拖长时（机器转忙、结束时 1 分钟
+  负载 13–14 的两次，p50 1.1–1.2 秒），响应早写完的连接到第 3 轮开跑时已
+  经被实例关掉、客户端改走新建，复用得上的只剩 45–47 个，重置也跟着少。
+  单个值跑出 0 个重置说明不了窗口没了，要多试几个值。
+
+**压测命令**（需要 `E2E_DATABASE_URL` 或 `DATABASE_URL` 指向本机或沙箱里
+的 Postgres；角色有 CREATEDB 时建临时库、跑完删掉，没有时要过下面的
+「清库护栏」才会退回复用当前库并清空）。脚本自己先跑 `npm run build`，用
+自带入口起 2 个服务进程，先让 1 个 Worker 抢单，空闲 `--idle-ms`（默认
+6000）后让 200 个同时抢一张新单；数字只打印，每一轮都通过、且每张单恰好
+1 条 Assignment 时退出码是 0。机器负载要低，输出的第一段有开跑前的负载：
 
 ```sh
 # 验收场景：2 个服务进程、200 并发，PG_POOL_MAX 和 PG_CONNECTION_TIMEOUT_MS 用默认值
 npx tsx scripts/bench-grab.ts --workers 200 --servers 2
-# 复现连接重置：后一轮复用上一轮留下的空闲连接，空闲刚好落在服务端关闭连接的 6 秒上。
-# 撞不撞上是概率（14 轮里 5 轮出现，每轮 1–5 个），一轮都没有也算正常，多跑几轮看
+# 回归：后一轮复用上一轮留下的空闲连接，空闲 6 秒。#3987 前这个值正好撞上
+# 实例关闭连接的时刻，现在关闭时刻在约 76 秒：要每一轮都通过、0 个连接重
+# 置、退出码 0
 npx tsx scripts/bench-grab.ts --workers 200 --servers 2 --rounds 3 --keep-alive on --idle-ms 6000
-# 要一次看到几十个：把空闲往前挪，让上一轮靠后写完的响应在关闭那一刻被复用。
-# 第 3 轮起才是复用上一轮 200 并发留下的连接。挪多少和机器有关，换机器时在这附近
-# 多试几个值：这台机器上 5.98 秒时单轮 35–84 个，5.95 秒时 25 个，5.965 秒时 0 个
-npx tsx scripts/bench-grab.ts --workers 200 --servers 2 --rounds 2 --keep-alive on --idle-ms 5980
-# 对照：空闲不到 6 秒时同样的复用不会重置
-npx tsx scripts/bench-grab.ts --workers 200 --servers 2 --rounds 3 --keep-alive on --idle-ms 5500
+# 复现连接重置：把空闲调到关闭时刻（约 76 秒）前面几十毫秒内。关闭窗口只有
+# 几毫秒宽，撞上是概率，一个值跑出 0 个重置说明不了窗口没了：--rounds 至少
+# 给 2（第 3 轮起复用的才是上一轮 200 并发留下的连接），并在这附近多试几个
+# 值，每次约 3 分钟。这台机器上 75.95、75.965、75.98、75.99、75.996 秒这 5
+# 个值，第 3 轮各出现 8–56 个重置。
+npx tsx scripts/bench-grab.ts --workers 200 --servers 2 --rounds 2 --keep-alive on --idle-ms 75990
+npx tsx scripts/bench-grab.ts --workers 200 --servers 2 --rounds 2 --keep-alive on --idle-ms 75996
 ```
 
 `--pool-max`、`--conn-timeout-ms` 改服务端的两个池参数，`--servers 1` 模
