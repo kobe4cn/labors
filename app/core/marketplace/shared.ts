@@ -109,12 +109,17 @@ export function matchesAssignmentPrecondition(
  * 记 Acceptance 账」由 Repository 的 transitionAssignmentWithEntries
  * 在同一事务里完成：账本写入失败时状态一起回滚，重试从原状态重做，
  * 不会留下「已验收但没记账」。通知在事务提交之后发，失败只记日志。
+ *
+ * acceptedBy 是动手验收的操作成员（#3796，手动验收才传；72h 自动验收
+ * 没有操作成员，autoAcceptDue 不传），与状态转移、记账写在同一次
+ * transitionAssignmentWithEntries 里。
  */
 export async function completeAcceptance(
   ctx: MarketplaceContext,
   current: Assignment,
   now: Date,
   auto: boolean,
+  acceptedBy?: string,
 ): Promise<Assignment | undefined> {
   const { repo, notifier } = ctx;
   // 先读 Job 算金额（纯读，无副作用）：Job 价格发布后没有修改路径
@@ -133,6 +138,9 @@ export async function completeAcceptance(
       status: "accepted",
       acceptedAt: now,
       acceptanceMethod: auto ? "auto" : "manual",
+      // 动手验收的操作成员（#3796）：没传时（自动验收）不写键，旧数据的
+      // 读回不带 acceptedBy，读路径不用区分「没有」和「存了空」。
+      ...(acceptedBy === undefined ? {} : { acceptedBy }),
     },
     preconditionOf("evidenceSubmitted", current),
     [

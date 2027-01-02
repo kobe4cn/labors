@@ -979,11 +979,14 @@ describe("/operator/jobs/:jobId loader：事件记录下发（#2821）", () => {
 
   /** 提交 → 打回一次 → 重交（覆盖 evidence）→ 按 acceptedAt 验收。
    * snapshotAt 给出时打回带上那一版的提交时刻快照（#3327）；rejectedBy
-   * 给出时打回记录带操作成员（#3796 起生产都写，个人单是发单人本人）。 */
+   * 给出时打回记录带操作成员（#3796 起生产都写，个人单是发单人本人）；
+   * acceptedBy 给出时 Assignment 带动手验收的操作成员（#3796 起手动
+   * 验收都写，个人单同样是发单人本人）。 */
   async function seedRejectedAndAccepted(
     acceptedAt: Date,
     snapshotAt?: Date,
     rejectedBy?: string,
+    acceptedBy?: string,
   ) {
     const repo = state.repo!;
     await repo.createUser({
@@ -1027,6 +1030,8 @@ describe("/operator/jobs/:jobId loader：事件记录下发（#2821）", () => {
         status: "accepted",
         evidence: evidence(T_SUBMIT_2),
         acceptedAt,
+        // 不给时不写键（旧数据 / 自动验收的读回一致）
+        ...(acceptedBy === undefined ? {} : { acceptedBy }),
       },
       preconditionOf("rejected", resubmitted),
     );
@@ -1218,6 +1223,159 @@ describe("/operator/jobs/:jobId loader：事件记录下发（#2821）", () => {
     expect(person).toBe("Borealis Ltd");
     expect(person).not.toContain(" · ");
     expect(person).not.toContain("member-gone");
+  });
+
+  /** 企业单「成员 A 打回、成员 B 验收」的种子（#3797 拆 2）：沿用
+   * seedOrgRejectedJob 的企业与成员——发布人 member-3（Mia Member）打回
+   * 一次，Worker 重交后验收。手动验收带 acceptedBy 时写进 Assignment
+   *（#3796 起生产都写，值是动手验收的那位 Member）；不给时不写键。 */
+  async function seedOrgRejectedThenAcceptedJob(accepted: {
+    acceptanceMethod: "manual" | "auto";
+    acceptedBy?: string;
+  }) {
+    const repo = state.repo!;
+    const job = await seedOrgRejectedJob("member-3");
+    const [rejected] = (await repo.listAssignments()).filter(
+      (a) => a.jobId === job.id,
+    );
+    const resubmitted: Assignment = {
+      ...rejected!,
+      status: "evidenceSubmitted",
+      evidence: {
+        photoRefs: ["photo-2"],
+        note: { text: "Hedge redone", lang: "en" },
+        submittedAt: new Date("2027-01-10T00:00:00Z"),
+      },
+    };
+    await repo.transitionAssignment(
+      resubmitted,
+      preconditionOf("rejected", rejected!),
+    );
+    await repo.transitionAssignment(
+      {
+        ...resubmitted,
+        status: "accepted",
+        acceptedAt: new Date("2027-01-10T01:00:00Z"),
+        acceptanceMethod: accepted.acceptanceMethod,
+        ...(accepted.acceptedBy === undefined ? {} : { acceptedBy: accepted.acceptedBy }),
+      },
+      preconditionOf("evidenceSubmitted", resubmitted),
+    );
+    return job;
+  }
+
+  /** 验收行的相关人：先断言行存在且唯一（#1101），再交给调用方断言文本。 */
+  async function acceptedPerson(jobId: string): Promise<string | null> {
+    const { route } = await loadRoute();
+    const cookie = await createOperator("operator-2", "+64210000005", "general");
+    const data = await route.loader(loaderArgs(jobId, { Cookie: cookie }));
+    const acceptedRows = data.events.filter((row) => row.label === "Accepted");
+    expect(acceptedRows).toHaveLength(1);
+    // 企业单认得出：下面回落企业名的断言不是因为没认出企业才落到发布人名。
+    expect(data.organizationName).toBe("Borealis Ltd");
+    return acceptedRows[0]!.person;
+  }
+
+  it("企业单成员 A 打回、成员 B 验收：「Rework requested」与「Accepted」两行的相关人各是「成员显示名 · 企业名」，不是同一个人（#3797 拆 2）", async () => {
+    const { route } = await loadRoute();
+    const job = await seedOrgRejectedThenAcceptedJob({
+      acceptanceMethod: "manual",
+      acceptedBy: "member-4",
+    });
+    const cookie = await createOperator("operator-2", "+64210000005", "general");
+
+    const data = await route.loader(loaderArgs(job.id, { Cookie: cookie }));
+
+    // 先断言两行各存在且唯一，再断言相关人的完整文本。
+    const rejectedRows = data.events.filter(
+      (row) => row.label === "Rework requested",
+    );
+    const acceptedRows = data.events.filter((row) => row.label === "Accepted");
+    expect(rejectedRows).toHaveLength(1);
+    expect(acceptedRows).toHaveLength(1);
+    // 打回是发布人 member-3（Mia Member）动手；验收是另一位 Member
+    // member-4（Avery Agent）——两行各取自己记录上的操作成员，不是同一个人。
+    expect(rejectedRows[0]!.person).toBe("Mia Member · Borealis Ltd");
+    expect(acceptedRows[0]!.person).toBe("Avery Agent · Borealis Ltd");
+    expect(acceptedRows[0]!.detail).toBeNull();
+  });
+
+  it("验收行带 acceptedBy 指向动手的 Member：相关人是「Member 显示名 · 企业名」，不是发布人（#3797 拆 2）", async () => {
+    const job = await seedOrgRejectedThenAcceptedJob({
+      acceptanceMethod: "manual",
+      acceptedBy: "member-4",
+    });
+
+    const person = await acceptedPerson(job.id);
+
+    // 验收记录上的 acceptedBy 是 member-4（Avery Agent），不是发布人 member-3。
+    expect(person).toBe("Avery Agent · Borealis Ltd");
+  });
+
+  it("验收行不带 acceptedBy（#3796 之前的旧数据）：回落企业名，不猜具体 Member（#3797 拆 2）", async () => {
+    const job = await seedOrgRejectedThenAcceptedJob({
+      acceptanceMethod: "manual",
+    });
+
+    const person = await acceptedPerson(job.id);
+
+    // 旧数据没有留痕是谁验收的：只显示企业名，不把发布 Member 当成验收人。
+    expect(person).toBe("Borealis Ltd");
+  });
+
+  it("验收行的 acceptedBy 指向已不存在的用户（字段没有外键）：回落企业名，不显示 id（#3797 拆 2）", async () => {
+    const job = await seedOrgRejectedThenAcceptedJob({
+      acceptanceMethod: "manual",
+      acceptedBy: "member-gone",
+    });
+
+    const person = await acceptedPerson(job.id);
+
+    // 用户找不到只看用户在不在，不能看名字：找不到时名字口径会回落成
+    // id 本身，不能把 id 拼进相关人。
+    expect(person).toBe("Borealis Ltd");
+  });
+
+  it("企业单自动验收行：相关人仍是「System」，不显示成员也不显示企业名（#3797 拆 2）", async () => {
+    const { route } = await loadRoute();
+    const job = await seedOrgRejectedThenAcceptedJob({
+      acceptanceMethod: "auto",
+    });
+    const cookie = await createOperator("operator-2", "+64210000005", "general");
+
+    const data = await route.loader(loaderArgs(job.id, { Cookie: cookie }));
+
+    const acceptedRows = data.events.filter((row) => row.label === "Accepted");
+    expect(acceptedRows).toHaveLength(1);
+    expect(data.organizationName).toBe("Borealis Ltd");
+    expect(acceptedRows[0]!.person).toBe("System");
+    expect(acceptedRows[0]!.detail).toBe("Auto-accepted");
+  });
+
+  it("个人单的验收行带 acceptedBy：相关人仍是下单人名，不带「 · 」——路由只在企业单用操作成员（#3797 拆 2）", async () => {
+    const { route } = await loadRoute();
+    // 个人单手动验收也写 acceptedBy（发单人本人）。这里故意让它指向
+    // 另一个存在的用户：证明个人单的相关人一律取下单人，不看操作成员。
+    await state.repo!.createUser({
+      id: "requester-9",
+      phone: "+64210000009",
+      role: "requester",
+    });
+    await state.repo!.updateUserDisplayName("requester-9", "Someone Else");
+    const job = await seedRejectedAndAccepted(
+      new Date("2027-01-10T01:00:00Z"),
+      undefined,
+      undefined,
+      "requester-9",
+    );
+    const cookie = await createOperator("operator-2", "+64210000005", "general");
+
+    const data = await route.loader(loaderArgs(job.id, { Cookie: cookie }));
+
+    expect(data.organizationName).toBeNull();
+    const acceptedRows = data.events.filter((row) => row.label === "Accepted");
+    expect(acceptedRows).toHaveLength(1);
+    expect(acceptedRows[0]!.person).toBe("Requester 1");
   });
 
   it("打回快照了提交时刻：返工前那次完工凭证也出行（#3327）", async () => {

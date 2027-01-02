@@ -9602,6 +9602,12 @@ describe("Organization：以组织名义发布、验收、打回与 Job 列表�
     const assignment = await submitEvidence(marketplace, job.id);
     const accepted = await a.accept(assignment.id, { onBehalfOf: org.id });
     expect(accepted.status).toBe("accepted");
+    // 验收的操作成员记在 Assignment 上（#3797 拆 2，ACC-021）：是动手
+    // 验收的管理员 A 的 userId，不是 orgId（Assignment.requesterId 才是
+    // orgId，ADR 0007），也不是发布人 B。
+    expect(accepted.acceptedBy).toBe(USERS.requester.id);
+    expect(accepted.acceptedBy).not.toBe(org.id);
+    expect(accepted.acceptedBy).not.toBe(userB.id);
 
     // 第二单走打回：同样是别的 Member 打回 B 发布的单。
     const job2 = await b.publishJob({ ...publishInput(), onBehalfOf: org.id });
@@ -9622,6 +9628,68 @@ describe("Organization：以组织名义发布、验收、打回与 Job 列表�
     expect(rejected.rejections[0]!.rejectedBy).toBe(USERS.requester.id);
     expect(rejected.rejections[0]!.rejectedBy).not.toBe(org.id);
     expect(rejected.rejections[0]!.rejectedBy).not.toBe(userB.id);
+  });
+
+  it("accept：企业成员经验收后 acceptedBy 是动手成员的 userId，不是 orgId、也不是发布人；读回一致（#3797 拆 2）", async () => {
+    const { repo, marketplace, a, b, org, userB } = await orgWithMemberB();
+    const job = await b.publishJob({ ...publishInput(), onBehalfOf: org.id });
+    const assignment = await submitEvidence(marketplace, job.id);
+    // 前提：企业单 Assignment 的 requesterId 是 orgId（ADR 0007）。
+    expect(assignment.requesterId).toBe(org.id);
+
+    // 发布人 B 自己验收：记的是 B。
+    const byPublisher = await b.accept(assignment.id, { onBehalfOf: org.id });
+    expect(byPublisher.status).toBe("accepted");
+    expect(byPublisher.acceptedBy).toBe(userB.id);
+    expect(byPublisher.acceptedBy).not.toBe(org.id);
+    expect(Object.hasOwn(byPublisher, "acceptedBy")).toBe(true);
+    const stored = await repo.getAssignment(assignment.id);
+    expect(stored?.acceptanceMethod).toBe("manual");
+    expect(stored?.acceptedBy).toBe(userB.id);
+
+    // 第二张单由管理员 A（不是发布人）验收：记的是 A，不是发布人 B。
+    const job2 = await b.publishJob({ ...publishInput(), onBehalfOf: org.id });
+    const assignment2 = await submitEvidence(marketplace, job2.id);
+    const byAdmin = await a.accept(assignment2.id, { onBehalfOf: org.id });
+    expect(byAdmin.status).toBe("accepted");
+    expect(byAdmin.acceptedBy).toBe(USERS.requester.id);
+    expect(byAdmin.acceptedBy).not.toBe(userB.id);
+    expect((await repo.getAssignment(assignment2.id))?.acceptedBy).toBe(
+      USERS.requester.id,
+    );
+  });
+
+  it("accept：acceptedBy 只取会话里的成员，opts 里夹带的值不采信（#3797 拆 2）", async () => {
+    const { marketplace, a, b, org } = await orgWithMemberB();
+    const job = await b.publishJob({ ...publishInput(), onBehalfOf: org.id });
+    const assignment = await submitEvidence(marketplace, job.id);
+
+    // 类型上 opts 只有 onBehalfOf；运行时模拟表单展开夹带。
+    const accepted = await a.accept(assignment.id, {
+      onBehalfOf: org.id,
+      acceptedBy: "requester-999",
+    } as OnBehalfOfOpts);
+    expect(accepted.status).toBe("accepted");
+    expect(accepted.acceptedBy).toBe(USERS.requester.id);
+  });
+
+  it("autoAcceptDue 自动验收不写操作成员：assignment 上没有 acceptedBy 键（#3797 拆 2）", async () => {
+    const { repo, marketplace, b, org } = await orgWithMemberB();
+    const job = await b.publishJob({ ...publishInput(), onBehalfOf: org.id });
+    const assignment = await submitEvidence(marketplace, job.id);
+    expect(assignment.requesterId).toBe(org.id);
+
+    // 满 72 小时窗口后由调度推进（advanceToNow 内置 autoAcceptDue）验收。
+    activeClock.advance(72 * 3600_000 + 60_000);
+    const operator = commandsFor(USERS.operator, marketplace);
+    await operator.advanceToNow();
+
+    const stored = await repo.getAssignment(assignment.id);
+    expect(stored?.status).toBe("accepted");
+    // 验收方式落库（#3318）是 auto，且没有操作成员：不写 undefined /
+    // null，键不存在（与旧数据的读回一致，页面显示「System」）。
+    expect(stored?.acceptanceMethod).toBe("auto");
+    expect(Object.hasOwn(stored!, "acceptedBy")).toBe(false);
   });
 
   it("reject：rejectedBy 只取会话里的成员，input 里夹带的值不采信（#3797）", async () => {

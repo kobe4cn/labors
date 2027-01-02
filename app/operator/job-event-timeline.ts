@@ -110,11 +110,13 @@ type VariationRefundMoney = {
  * 事件记录的一行（服务端视图）：按种类区分字段，坐标与名字都不进
  * 这里。打回（R5-03）的相关人是发单方（#3327：打回是发单方的动作，
  * 不是 Worker），与重新放出一样带 byUserId，企业单另带动手打回的操作
- * 成员 actorId（#3797）；No-show 等其余 Worker
- * 事件带该 Assignment 的 workerId；验收（R5-03）的相关人是发单方或
- * 系统，不带 workerId、带 auto 标注（手动还是自动没有落库，见
- * jobEventTimeline 里的推断注释）；重新放出是 Job 级事件，带发单方
- * byUserId（只有发单方能放出）；Check-in 带该相的定位核对视图、
+ * 成员 actorId（#3797）；No-show 等其余 Worker 事件带该 Assignment 的
+ * workerId；验收（R5-03）的相关人是发单方或系统，不带 workerId、带
+ * auto 标注（按落库的 acceptanceMethod；旧数据没有时按 72h 窗口推断，
+ * 见 jobEventTimeline 里的推断注释），手动验收另带动手验收的操作成员
+ * actorId（#3797 拆 2；个人单的这位就是发单人本人）；重新放出是 Job 级
+ * 事件，带发单方 byUserId（只有发单方能放出）；Check-in 带该相的定位
+ * 核对视图、
  * 完工凭证只在最后一次提交（evidence）带（#3327：打回快照补出的
  * 历史提交没有定位，快照里只有时刻）。取消事件（#2824）的时刻从
  * 账本推导，一条匹配分录都没有（脏数据）时 at 为 null，页面显示
@@ -149,7 +151,17 @@ export type OperatorJobEvent =
       /** 打回理由原文（#3319，用户内容不翻译），详情列只对 Operator 下发。 */
       reason: string;
     }
-  | { at: Date; kind: "accepted"; auto: boolean }
+  | {
+      at: Date;
+      kind: "accepted";
+      /** true 是 72 小时自动验收（相关人是「System」），false 是手动。 */
+      auto: boolean;
+      /** 动手验收的操作成员（#3797 拆 2，ACC-021）：来自 Assignment 的
+       * acceptedBy（#3796 落库），只在手动验收时带，路由显示
+       *「成员名 · 企业名」。自动验收与旧数据不带这个键——不写
+       * undefined，键在不在要和存储一致。 */
+      actorId?: string;
+    }
   | {
       at: Date;
       kind: "abandon";
@@ -811,6 +823,13 @@ export function jobEventTimeline(
         at: a.acceptedAt,
         kind: "accepted",
         auto,
+        // 手动验收才带动手的 Member（#3797 拆 2：取 Assignment 上的
+        // acceptedBy，#3796 落库），路由显示「成员名 · 企业名」。72h
+        // 自动验收没有操作成员、行上一律不带（相关人是「System」）；旧
+        // 数据没有 acceptedBy，不带这个键，路由回落企业名。
+        ...(auto || a.acceptedBy === undefined
+          ? {}
+          : { actorId: a.acceptedBy }),
       });
     }
     if (a.abandonedAt !== undefined) {

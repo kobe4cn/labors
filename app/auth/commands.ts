@@ -379,7 +379,11 @@ type VisibleOpenJobRow = {
 export interface Commands {
   /** Requester 发布一口价 Job 并付款；onBehalfOf 时以 Organization 名义。 */
   publishJob(input: PublishJobCommand): Promise<Job>;
-  /** Requester 验收 Assignment：evidenceSubmitted → accepted。 */
+  /**
+   * Requester 验收 Assignment：evidenceSubmitted → accepted。动手验收的
+   * 成员（会话里的 user.id，onBehalfOf 时不是 orgId）记进 Assignment 的
+   * acceptedBy（#3797 拆 2）。
+   */
   accept(assignmentId: string, opts?: OnBehalfOfOpts): Promise<Assignment>;
   /**
    * Requester 在 Grab 前修改自己 Job 的价格（#390）：加价先记待补付、
@@ -2054,7 +2058,12 @@ export function commandsFor(
     },
     async accept(assignmentId, opts) {
       denyIfNot("requester");
-      return marketplace.accept(await requesterIdFor(opts), assignmentId);
+      // requesterId 先单独求值：它的成员校验（orgIdIfMember，不是 Member
+      // 时 403）要先过。操作成员另传会话里的 user.id（#3797 拆 2）：企业单
+      // 的 requesterId 是 orgId（ADR 0007），不能拿它当操作成员；opts 里
+      // 夹带的值一律不采信。
+      const requesterId = await requesterIdFor(opts);
+      return marketplace.accept(requesterId, assignmentId, user.id);
     },
     async changeJobPrice(jobId, newPrice, opts) {
       denyIfNot("requester");
