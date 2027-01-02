@@ -948,7 +948,7 @@ OIDC 部署角色（`infra/github-oidc.tf`）；task 角色的 `ssmmessages` 通
 | `…-ops-alert-payment-reconcile-amount-mismatch` | 超时对账找回的意图金额与付款记录不一致 | [小节](#告警-ops-alert-payment-reconcile-amount-mismatch)：核对实际金额与归属，多收的人工退回 | `infra/monitoring.tf` |
 | `…-ops-alert-payment-reconcile-error` | 超时对账推进抛错 | [小节](#告警-ops-alert-payment-reconcile-error)：按 `error=` 看原因，每轮都出现要人工介入 | `infra/monitoring.tf` |
 | `…-ops-alert-payment-reconcile-no-intent` | 超时对账时记录与网关都没有已扣款的意图 | [小节](#告警-ops-alert-payment-reconcile-no-intent)：确认没扣款就让它走正常的过期失败 | `infra/monitoring.tf` |
-| `…-ops-alert-refund-balance-insufficient` | 平台 Stripe 余额不足，退款派发被网关回 `balance_insufficient`；已按指数退避自动重试，每条分录第一次遇到时打一条 | [小节](#告警-ops-alert-refund-balance-insufficient)：去 Stripe 后台给平台余额充值，到点后自动重试成功，不用补记录 | `infra/monitoring.tf` |
+| `…-ops-alert-refund-balance-insufficient` | 平台 Stripe 余额不足，退款派发被网关回 `balance_insufficient`；已按指数退避自动重试（每答一次余额不足就换一把幂等键），每条分录第一次遇到时打一条 | [小节](#告警-ops-alert-refund-balance-insufficient)：去 Stripe 后台给平台余额充值，充值后下一次退避到点用新键自动重试成功，不用补记录 | `infra/monitoring.tf` |
 | `…-ops-alert-refund-failed` | Stripe 上一笔退款失败或被取消，钱回到 PaymentIntent、Requester 没收到 | [小节](#告警-ops-alert-refund-failed)：按 `refundId` 到 Stripe 后台看失败原因，人工决定怎么补退 | `infra/monitoring.tf` |
 | `…-ops-alert-refund-reconcile-mismatch` | 重放撞「已全额退款」后向网关核对，对不上账，差额已终止待人工 | [小节](#告警-ops-alert-refund-reconcile-mismatch)：按 `paymentIntentId` 对照 Stripe 后台与两张退款表，缺记录补记录、对不上写差额 | `infra/monitoring.tf` |
 | `…-ops-alert-refund-replayed-voided` | 作废并重新派发后 Stripe 幂等键还没清理，网关重放了已作废的旧退款号；本轮没退款、没落记录，分录留在待派发。首次立即告警，之后同一分录每小时最多一条；网关重试从 10 分钟起按次翻倍、封顶 1 小时，退避期内不调网关 | [小节](#告警-ops-alert-refund-replayed-voided)：确认 Stripe 后台没有新退款，通常等键过期后自动恢复，持续超过约 48 小时找 Stripe 支持 | `infra/monitoring.tf` |
@@ -1392,9 +1392,9 @@ failed / canceled 的退款不用删库行（人的决定，#2096 Q3：加作废
 退款派发时 Stripe 回 `balance_insufficient`：**平台账户余额不足**，这笔
 退款没有被创建（HTTP 400，#3776）。余额不足是暂时的，不算拒绝：规则按
 可重试处理，走 [「告警 `refund dispatch failed`」](#告警-refund-dispatch-failed)
-里的指数退避（10 秒起每次翻倍、封顶 1 小时），充值后到点自动重试，不用
-补记录。这条告警在每条分录**第一次**遇到余额不足时打，落 scheduler 组
-（派发规则在调度进程跑）：
+里的指数退避（10 秒起每次翻倍、封顶 1 小时），充值后**下一次退避到点**
+自动重试，不用补记录。这条告警在每条分录**第一次**遇到余额不足时打，落
+scheduler 组（派发规则在调度进程跑）：
 
 ```
 [ops-alert] refund-balance-insufficient ledgerEntryId=<entryId> jobId=<jobId> paymentIntentId=<pi>
@@ -1407,9 +1407,19 @@ failed / canceled 的退款不用删库行（人的决定，#2096 Q3：加作废
     这条分录落在上面的 Top-up）。
 - **系统已经做了的**：钱没退出去、什么都没落（没有退款记录、没有事件、
   不发 jobRefunded），分录留在待派发；退避状态存在
-  `refund_dispatch_attempts`，`last_error_kind` 记 `balance_insufficient`；
-  到点之前整个 Job 的退款分录都不进待派发。每次真正调网关失败照常打一
-  行 `refund dispatch failed for entry <entryId> …: RefundBalanceInsufficientError type=- code=balance_insufficient …`。
+  `refund_dispatch_attempts`，`last_error_kind` 记 `balance_insufficient`，
+  换键计数记在 `balance_retry_n`（见下一条）；到点之前整个 Job 的退款
+  分录都不进待派发。每次真正调网关失败照常打一行
+  `refund dispatch failed for entry <entryId> …: RefundBalanceInsufficientError type=- code=balance_insufficient …`。
+- **每答一次余额不足就换一把幂等键**：Stripe 会把同一个幂等键答过的
+  400 缓存起来，整个 24 小时重放窗口内用原键重试都拿回同一个错误，充
+  了值也恢复不了。所以网关每答一次余额不足，退避记录里的换键计数
+  `balance_retry_n` 就 +1，下一次调网关换一把新键：原键后加 `:b<n>`，
+  作废后缀保留在前面，例如 `id:pi:v1:b2`。换键不会多退：某个键答的是
+  余额不足，就说明这把键没建出退款。只有余额不足换键——网络错误这类其
+  他可重试失败钱可能其实已经退出去，仍然用原来的键重放。卡支付的余额
+  不足 Stripe 不报这个错，而是先建一笔 pending 退款，所以这条告警主要
+  覆盖非卡支付与 Connect 的情形。
 - **每条分录只打一次**：按库里上一条退避记录的错误类别判断是不是
   「第一次」，不按次数——先遇网络错误、后遇余额不足的那一次也会告警；
   之后一直是余额不足就不再打。有两种情况会多打：读退避记录抛错时看不
@@ -1423,9 +1433,9 @@ failed / canceled 的退款不用删库行（人的决定，#2096 Q3：加作废
   [「告警 `[ops-alert] refund-failed`」](#告警-ops-alert-refund-failed)。
   所以要在约 6.4 小时内充值。
 - **第一步处理**：去 Stripe 后台给平台余额充值（够这一笔和之后待退的
-  款）。不用手工补记录：退避到点（最长 1 小时）后自动重试，成功后清掉
-  退避记录。同一时段 `refund dispatch failed` 里有多条分录都是
-  `code=balance_insufficient` 的，是同一个原因。
+  款）。不用手工补记录：充值后下一次退避到点（最长 1 小时）用新键自动
+  重试，成功后清掉退避记录。同一时段 `refund dispatch failed` 里有多条
+  分录都是 `code=balance_insufficient` 的，是同一个原因。
 
 ## ALB 告警（#1740）
 
@@ -1666,7 +1676,8 @@ refund dispatch failed for entry <entryId> (job <jobId>, paymentIntent <paymentI
 ```
 
 - **之后的行为**：幂等键不变（原路径是分录 id，拆分路径是「分录 id:
-  PaymentIntent id」），接下来怎么走按错误分：
+  PaymentIntent id」；只有平台余额不足是例外，见最后一条），接下来怎么
+  走按错误分：
   - Stripe 调用出错（超时、限流这类可重试的错误，#3635）：按指数退避
     重试。第一次失败后等 10 秒，之后每次翻倍，单次间隔最长 1 小时；到点
     之前整个 Job 的退款分录都不进待派发——不调网关、不打日志，也不占每轮
@@ -1686,8 +1697,11 @@ refund dispatch failed for entry <entryId> (job <jobId>, paymentIntent <paymentI
     PaymentIntent 每轮只有这一行。
   - 平台余额不足（Stripe 回 `balance_insufficient`，#3776）也按可重试
     处理：走上面的指数退避与超限转失败；另外在第一次遇到时打一条
-    [「告警 `[ops-alert] refund-balance-insufficient`」](#告警-ops-alert-refund-balance-insufficient)，
-    充值后到点自动重试成功。
+    [「告警 `[ops-alert] refund-balance-insufficient`」](#告警-ops-alert-refund-balance-insufficient)。
+    这一种是「幂等键不变」的例外：Stripe 会把同一个键答过的 400 缓存起
+    来，用原键重试只会拿回同一个错误，所以每答一次余额不足就换一把键
+    （原键后加 `:b<n>`，作废后缀保留）。充值后下一次退避到点（最长 1 小
+    时）用新键自动重试成功，不用手工重派。
 - **字段**：`entry` 是分录 id，`job` 是 Job id，`paymentIntent` 是
   PaymentIntent id，冒号后面是错误名。只有查付款记录这一步就抛错时拿不到
   PaymentIntent id，这时没有 `, paymentIntent …` 这一段。
