@@ -1462,6 +1462,7 @@ describe("/requester/jobs/:jobId/pay loader：?topUp= 的 PI 核对（#2125）",
     kind?: string;
     topUpKind?: string;
     topUpStale?: boolean;
+    variationExpiredUnpaid?: boolean;
     topUpAmountCents?: number;
     topUpFeeCents?: number;
     publishableKey?: string;
@@ -1561,6 +1562,66 @@ describe("/requester/jobs/:jobId/pay loader：?topUp= 的 PI 核对（#2125）",
     expect(loaded.topUpKind).toBe("variation");
     expect(loaded.topUpAmountCents).toBe(seeded.topUp.amount);
     expect(loaded.topUpFeeCents).toBe(seeded.topUp.fee);
+    // #3894：PI 取消的原因不是到期未付款（这里 Variation 仍是 pending，
+    // 是 void 规则取消 PI 的窗口），loader 带出 false，页面据此显示宽泛的
+    // 「补付已失效」正文，而不是「已过期（未付款）」。
+    expect(loaded.variationExpiredUnpaid).toBe(false);
+  });
+
+  it("Variation 已 expiredUnpaid 而补付仍 pending（到期推进已写状态、作废规则还没跑到的窗口）：标 topUpStale，variationExpiredUnpaid 为 true（#3894）", async () => {
+    await seedWorkerRouteUsers(workerRouteState.repo!);
+    workerRouteState.stripePublishableKey = "pk_test_2125";
+    const seeded = await seedPendingVariationTopUp();
+    if (seeded.topUp.kind !== "variation") {
+      throw new Error("expected a variation top-up");
+    }
+    // 收窄后的快照存成局部常量：下面的回调里 seeded.topUp 的收窄会丢。
+    const topUp = seeded.topUp;
+    const cancelled = await workerRouteState.gateway!.cancelPaymentIntent(
+      topUp.paymentIntentId!,
+    );
+    expect(cancelled.outcome).toBe("canceled");
+    // 不经到期推进（跑了就会连 Top-up 一起作废，loader 直接 404）：照
+    // autoRejectVariationDue 的落库形状把这条 pending 直接改成
+    // expiredUnpaid，Top-up 原样留着 pending（写法同
+    // worker.assignments.$assignmentId.test.ts 的 expireLastVariationUnpaid）。
+    const current = await workerRouteState.repo!.getAssignment(
+      topUp.assignmentId,
+    );
+    expect(current).toBeDefined();
+    const variation = current!.variations[topUp.variationIndex]!;
+    expect(variation.status).toBe("pending");
+    const updated = await workerRouteState.repo!.transitionAssignment(
+      {
+        ...current!,
+        variations: current!.variations.map((item, index) =>
+          index === topUp.variationIndex
+            ? { ...item, status: "expiredUnpaid" as const }
+            : item,
+        ),
+      },
+      {
+        status: current!.status,
+        rejections: current!.rejections.length,
+        variations: current!.variations.length,
+        variationPending: true,
+        disputed: false,
+      },
+    );
+    expect(updated).toBeDefined();
+    const topUpNow = await workerRouteState.repo!.getTopUp(seeded.topUp.id);
+    expect(topUpNow?.status).toBe("pending");
+
+    const loaded = await loadTopUpPage(seeded.job.id, seeded.topUp.id);
+
+    expect(loaded.kind).toBe("topUp");
+    expect(loaded.topUpKind).toBe("variation");
+    expect(loaded.topUpStale).toBe(true);
+    // 只有 Variation 真的到期未付款才是 true：页面据此选「已过期（未付款）」。
+    expect(loaded.variationExpiredUnpaid).toBe(true);
+    expect(loaded.clientSecret).toBeUndefined();
+    expect(loaded.publishableKey).toBeUndefined();
+    expect(loaded.returnUrl).toBeUndefined();
   });
 
   it.each([

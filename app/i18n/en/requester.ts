@@ -868,8 +868,13 @@ export default {
   "requester.pay.topUp.stale.variation.title": "This top-up is no longer valid",
   "requester.pay.topUp.stale.variation.body":
     "This top-up can no longer be paid. The Variation has expired (unpaid).",
+  // #3894：补付失效、但原因不是到期未付款时（到期规则或 void 规则正在取消
+  // PI 的窗口、Requester 停在付款页时 PI 被取消、金额对不上）用这条宽泛
+  // 正文——「已过期（未付款）」只在 Variation 真的 expiredUnpaid 时才成立。
+  "requester.pay.topUp.stale.variation.bodyGeneric":
+    "This top-up can no longer be paid. Go back to the job to see its current status.",
   // #3725（PAY-043）：Requester 停在补付付款页期间 PI 被取消、再点付款时，
-  // 失效说明复用上面的 stale 键（按 topUpKind 区分），这里只加回 Job 详情
-  // 页的链接文字（在那里可以重新发起补付）。
+  // 失效说明复用上面的 stale 键（正文按 topUpKind 与 variationExpiredUnpaid
+  // 选），这里只加回 Job 详情页的链接文字（在那里可以重新发起补付）。
   "requester.pay.topUp.expired.backToJob": "Back to the Job",
 } as const;
