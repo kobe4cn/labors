@@ -19,8 +19,9 @@ npm run e2e
 ```
 
 run.ts 依次完成：建临时 PostgreSQL 库 → 迁移 → seed → `npm run build`（设了
-`E2E_SKIP_BUILD=1` 时跳过，见下面「门槛」一条）→ 起 `react-router-serve`
-（随机端口）→ 跑 `e2e/` 下的 Playwright 场景 → 清理（停服务、DROP 临时库、关进程内
+`E2E_SKIP_BUILD=1` 时跳过，见下面「门槛」一条）→ 起自带入口的 Web 服务
+（`build/scheduler/web-server-cli.js`，随机端口；#3987 前是 `react-router-serve`）→
+跑 `e2e/` 下的 Playwright 场景 → 清理（停服务、DROP 临时库、关进程内
 S3 桩和外部服务桩）。失败也要清理，且退出码非 0。照片走真实的
 `S3PhotoStore`，存到 run.ts 在本进程起的 S3 桩（`scripts/s3-stub.ts`）里，
 CI 和沙箱不需要 docker / MinIO。
@@ -57,7 +58,7 @@ Stripe 退款（#1573）：run.ts 用 `routeStripeRefunds(apiStub)` 给桩注册
   完成才退出：SIGINT 退出码 130，SIGTERM 143。清理期间再收到一次信号会直接强退，
   可能留下没清干净的临时库，需要手工处理。
 - 测试失败（playwright 退出码非 0，或编排中途出错）时，run.ts 会把服务端日志
-  （`react-router-serve` 的输出）打印到 stderr，方便定位服务端的问题。
+  （Web 服务进程的输出）打印到 stderr，方便定位服务端的问题。
 
 - 连接串只从环境变量读（`E2E_DATABASE_URL` 或 `DATABASE_URL`），全程不读本地 `.env`；
   需要的 `APP_ORIGIN`、`SESSION_SECRET` 等由 run.ts 自己生成。
@@ -77,7 +78,7 @@ Stripe 退款（#1573）：run.ts 用 `routeStripeRefunds(apiStub)` 给桩注册
 
   | 环境变量 | 不设时 | 门槛里 |
   |---|---|---|
-  | `E2E_SKIP_BUILD` | run.ts 自己 `npm run build` | `1`：跳过构建，直接起已有的 `build/server/index.js`；入口不在就报错退出（这时还没连库、没清数据） |
+  | `E2E_SKIP_BUILD` | run.ts 自己 `npm run build` | `1`：跳过构建，直接起已有的构建（`build/server/index.js` 和起它的 `build/scheduler/web-server-cli.js`）；哪个不在就报错退出（这时还没连库、没清数据） |
   | `E2E_OUTPUT_DIR` | `test-results` | `test-results/shard-<i>`，失败 spec 重跑在 `test-results/rerun` |
   | `E2E_REPORT_DIR` | `playwright-report` | `playwright-report/shard-<i>`，重跑在 `playwright-report/rerun` |
 

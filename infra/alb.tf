@@ -1,10 +1,20 @@
 # ALB 与证书（#1423 拆 3b）：公网入口。80 一律 301 跳 443，HTTPS 在 ALB
 # 终止，ECS 任务只收 ALB 转发的应用端口（安全组 3a 已放行）。
+#
+# idle_timeout 显式写 60（#3886，和 AWS 默认值一样，行为不变）：它是 ALB
+# 放弃空闲连接的时刻，必须早于实例关闭空闲连接的时刻，否则 ALB 会复用
+# 实例正在关闭的连接，请求在连接阶段被重置。实例那一侧是 Web 入口的
+# KEEP_ALIVE_TIMEOUT_MS（app/web-server-cli.ts，75 秒，实际约 76 秒关），
+# 两个值各只有这一处来源，由 app/infra-conventions.test.ts 对照：改任何
+# 一个都要过那条测试。取值还有两条约束：不能低于 30 秒（Worker 抢单页
+# 的 SSE 长连接每 25 秒一帧心跳），要等于下面目标组的 deregistration_delay
+# （#2469）。
 resource "aws_lb" "app" {
   name                       = "${var.project}-${var.environment}"
   subnets                    = aws_subnet.public[*].id
   security_groups            = [aws_security_group.alb.id]
   drop_invalid_header_fields = true
+  idle_timeout               = 60
 }
 
 # 健康检查打 /healthz（连不上库或查库超时返回 503）：库挂了会把全部 Web
@@ -12,14 +22,14 @@ resource "aws_lb" "app" {
 # deregistration_delay 取 60（#2469）：滚动部署 / 缩容时 ECS 先把任务从
 # 目标组摘掉，ALB 等排空（连接自然结束，或到 deregistration_delay 掐断）
 # 过完才发 SIGTERM。Worker 抢单页的 SSE 长连接不会自己结束，默认 300 秒
-# 会把每个旧任务拖满，部署和缩容明显变慢。取 60 秒是和 ALB 默认
-# idle_timeout（这里没设）对齐：证据照片 multipart 直接经服务端上传、
-# 没有大小上限也不压缩（每单最多 10 张），60 秒覆盖弱网下摘除那一刻正
-# 在传的请求。到点 ALB 掐断仍开着的 SSE，浏览器自动重连到新任务并在重
-# 连成功时补刷新一次，不会漏单。Web 容器没设 stopTimeout（Fargate 默认
-# 30 秒）是有意不改：SIGTERM 在排空之后才发，应用收尾只剩残留请求
-# （#2193 的 SSE / LISTEN 关闭是同步的），30 秒足够。health_check 块
-# 维持上面的放宽不动。
+# 会把每个旧任务拖满，部署和缩容明显变慢。取 60 秒是和 ALB 显式写的
+# idle_timeout（aws_lb.app，#3886）对齐：证据照片 multipart 直接经服务
+# 端上传、没有大小上限也不压缩（每单最多 10 张），60 秒覆盖弱网下摘除
+# 那一刻正在传的请求。到点 ALB 掐断仍开着的 SSE，浏览器自动重连到新任
+# 务并在重连成功时补刷新一次，不会漏单。Web 容器没设 stopTimeout
+# （Fargate 默认 30 秒）是有意不改：SIGTERM 在排空之后才发，应用收尾只
+# 剩残留请求（#2193 的 SSE / LISTEN 关闭是同步的），30 秒足够。
+# health_check 块维持上面的放宽不动。
 resource "aws_lb_target_group" "web" {
   name                 = "${var.project}-${var.environment}-web"
   port                 = var.app_port

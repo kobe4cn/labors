@@ -207,7 +207,7 @@ class ProdServer {
     const child = spawn(
       process.execPath,
       [
-        join(ROOT, "node_modules", "@react-router", "serve", "bin.cjs"),
+        join(ROOT, "build", "scheduler", "web-server-cli.js"),
         "./build/server/index.js",
       ],
       { cwd: ROOT, env, stdio: ["ignore", "pipe", "pipe"] },

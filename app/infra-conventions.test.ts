@@ -5,7 +5,8 @@
 // 2) 安全组最小放行：RDS 入站只收 ECS、ECS 入站只收 ALB，都不开 CIDR 段；
 // 3) 应用运行层（#1714，拆 3b）：敏感变量只走 Secrets Manager（值不进
 //    state），Web 至少 2 个任务按 CPU 伸缩、健康检查打 /healthz，调度进程
-//    固定 1 个任务、更新时不同时跑两份，一次性任务定义不挂服务；
+//    固定 1 个任务、更新时不同时跑两份，一次性任务定义不挂服务，ALB 显式
+//    写 idle_timeout 并和实例 keep-alive、deregistration_delay 对照（#3886）；
 // 4) 运维告警（#1739，拆 5a）：扫 app/ 与 scripts/ 的生产源码，代码里
 //    每个 opsAlert("<key>") 都在 monitoring.tf 的 key 清单里、都有
 //    metric filter 与告警，runbook 有对应小节。
@@ -18,6 +19,7 @@ import { fileURLToPath } from "node:url";
 import { relative } from "node:path";
 import { describe, expect, it } from "vitest";
 import { formatHealthLine } from "./scheduler-health";
+import { KEEP_ALIVE_TIMEOUT_MS } from "./web-server-cli";
 
 const infraUrl = new URL("../infra/", import.meta.url);
 const infraPath = fileURLToPath(infraUrl);
@@ -1200,6 +1202,83 @@ export function targetGroupDeregistrationDelayViolations(tf: string): string[] {
 }
 
 /**
+ * idle_timeout 的下限（秒）：Worker 抢单页的 SSE 长连接每 25 秒收一帧心跳
+ * （app/realtime/job-list-events.server.ts 的 HEARTBEAT_MS），负载均衡的
+ * 空闲超时比它短，连接会被掐断、浏览器反复重连。30 秒是留了余量的下限，
+ * 和 runbook「Worker 抢单列表 SSE」一致。
+ */
+const ALB_IDLE_TIMEOUT_MIN_SECONDS = 30;
+
+/**
+ * 块体去掉注释再找属性：整行注释（# 或 // 开头）删掉，行尾注释（前面有
+ * 空白）截掉。注释掉的属性不算设了，否则「把那行注释掉」照样能过。行尾
+ * 注释要求前面有空白：字符串里的 # 和 //（路径、URL）不动。
+ */
+function attributeLines(body: string): string {
+  return body
+    .split("\n")
+    .filter((line) => !/^\s*(?:#|\/\/)/.test(line))
+    .map((line) => line.replace(/\s+(?:#|\/\/).*$/, ""))
+    .join("\n");
+}
+
+/** 块体里一个写成整数字面量的属性；没写、或引用了变量，返回 undefined。 */
+function integerAttribute(body: string, name: string): number | undefined {
+  const match = new RegExp(`\\b${name}\\s*=\\s*(\\d+)\\b`).exec(
+    attributeLines(body),
+  );
+  return match === null ? undefined : Number(match[1]);
+}
+
+/**
+ * ALB 显式写 idle_timeout，并和另外三个值对照（#3886）：它是 ALB 放弃
+ * 空闲连接的时刻，实例关闭空闲连接的时刻（app/web-server-cli.ts 的
+ * KEEP_ALIVE_TIMEOUT_MS 加约 1 秒 buffer）必须晚于它——实例先关的话，ALB
+ * 还留着这条连接准备复用，复用的请求在连接阶段被重置（#3752 定位到的
+ * keep-alive 窗口）。keepAliveMs 由调用方从入口 import：两个值各只有一处
+ * 来源，谁改了这里都报。本项目一个 ALB 一个目标组。
+ */
+export function albIdleTimeoutViolations(
+  tf: string,
+  keepAliveMs: number,
+): string[] {
+  const blocks = resourceBlocks(tf, "aws_lb");
+  if (blocks.length === 0) return ["没有 aws_lb"];
+  const delays = resourceBlocks(tf, "aws_lb_target_group")
+    .map((block) => integerAttribute(block.body, "deregistration_delay"))
+    .filter((delay): delay is number => delay !== undefined);
+  const keepAliveSeconds = keepAliveMs / 1000;
+  const violations: string[] = [];
+  for (const block of blocks) {
+    const idleTimeout = integerAttribute(block.body, "idle_timeout");
+    if (idleTimeout === undefined) {
+      violations.push(
+        `${block.name}：没有显式写 idle_timeout = <整数秒>（默认 60 秒；要和实例 keep-alive、deregistration_delay 对照，值得写出来）`,
+      );
+      continue;
+    }
+    if (idleTimeout < ALB_IDLE_TIMEOUT_MIN_SECONDS) {
+      violations.push(
+        `${block.name}：idle_timeout 取 ${idleTimeout} 秒，要在 ${ALB_IDLE_TIMEOUT_MIN_SECONDS} 秒以上（SSE 长连接每 25 秒一帧心跳，更短会被掐断）`,
+      );
+    }
+    for (const delay of delays) {
+      if (delay !== idleTimeout) {
+        violations.push(
+          `${block.name}：idle_timeout 取 ${idleTimeout} 秒，和目标组的 deregistration_delay ${delay} 秒不一致（#2469：两者要对齐）`,
+        );
+      }
+    }
+    if (keepAliveMs <= idleTimeout * 1000) {
+      violations.push(
+        `${block.name}：实例 keep-alive ${keepAliveSeconds} 秒没有长于 idle_timeout ${idleTimeout} 秒（实例要先于 ALB 关空闲连接，复用的请求会在连接阶段被重置）`,
+      );
+    }
+  }
+  return violations;
+}
+
+/**
  * web_min_tasks 必须在 validation 里要求 >= 2：多实例约定，缩回单实例
  * 就会在部署与故障时断服。
  */
@@ -2036,6 +2115,12 @@ describe("infra/ 约定：应用运行层（3b：ECR / ALB / ECS / Secrets Manag
 
   it("目标组显式设置较短的 deregistration_delay", () => {
     expect(targetGroupDeregistrationDelayViolations(readTfSources())).toEqual(
+      [],
+    );
+  });
+
+  it("ALB 显式写 idle_timeout，不低于 30 秒、等于 deregistration_delay、短于实例 keep-alive（#3886）", () => {
+    expect(albIdleTimeoutViolations(readTfSources(), KEEP_ALIVE_TIMEOUT_MS)).toEqual(
       [],
     );
   });
@@ -3767,6 +3852,114 @@ describe("3b 约定坏样例（去掉对应检查就要变红）", () => {
       violations.some((violation) => violation.includes(needle)),
       violations.join("；"),
     ).toBe(true);
+  });
+
+  // ALB 加目标组的样例骨架（#3886）：坏样例只换 aws_lb.app 里的属性行和
+  // 目标组的 deregistration_delay，其余和 infra/alb.tf 一样。
+  const ALB_WITH_TARGET_GROUP = (
+    albLines: readonly string[],
+    deregistrationDelay: number,
+  ) =>
+    [
+      'resource "aws_lb" "app" {',
+      '  name                       = "${var.project}-${var.environment}"',
+      "  subnets                    = aws_subnet.public[*].id",
+      "  security_groups            = [aws_security_group.alb.id]",
+      "  drop_invalid_header_fields = true",
+      ...albLines,
+      "}",
+      "",
+      'resource "aws_lb_target_group" "web" {',
+      '  name                 = "${var.project}-${var.environment}-web"',
+      `  deregistration_delay = ${deregistrationDelay}`,
+      "}",
+    ].join("\n");
+
+  it.each([
+    [
+      "ALB 没写 idle_timeout",
+      ALB_WITH_TARGET_GROUP([], 60),
+      KEEP_ALIVE_TIMEOUT_MS,
+      [
+        "app：没有显式写 idle_timeout = <整数秒>（默认 60 秒；要和实例 keep-alive、deregistration_delay 对照，值得写出来）",
+      ],
+    ],
+    [
+      "ALB 的 idle_timeout 那行被注释掉",
+      ALB_WITH_TARGET_GROUP(["  # idle_timeout = 60"], 60),
+      KEEP_ALIVE_TIMEOUT_MS,
+      [
+        "app：没有显式写 idle_timeout = <整数秒>（默认 60 秒；要和实例 keep-alive、deregistration_delay 对照，值得写出来）",
+      ],
+    ],
+    [
+      "ALB 的 idle_timeout 改成 20 秒（低于 SSE 心跳留余量的下限）",
+      ALB_WITH_TARGET_GROUP(["  idle_timeout = 20"], 20),
+      KEEP_ALIVE_TIMEOUT_MS,
+      [
+        "app：idle_timeout 取 20 秒，要在 30 秒以上（SSE 长连接每 25 秒一帧心跳，更短会被掐断）",
+      ],
+    ],
+    [
+      "ALB 的 idle_timeout 改成 90 秒（和 deregistration_delay 对不上，也不再短于实例 keep-alive）",
+      ALB_WITH_TARGET_GROUP(["  idle_timeout = 90"], 60),
+      KEEP_ALIVE_TIMEOUT_MS,
+      [
+        "app：idle_timeout 取 90 秒，和目标组的 deregistration_delay 60 秒不一致（#2469：两者要对齐）",
+        "app：实例 keep-alive 75 秒没有长于 idle_timeout 90 秒（实例要先于 ALB 关空闲连接，复用的请求会在连接阶段被重置）",
+      ],
+    ],
+    [
+      "目标组的 deregistration_delay 和 idle_timeout 对不上",
+      ALB_WITH_TARGET_GROUP(["  idle_timeout = 60"], 30),
+      KEEP_ALIVE_TIMEOUT_MS,
+      [
+        "app：idle_timeout 取 60 秒，和目标组的 deregistration_delay 30 秒不一致（#2469：两者要对齐）",
+      ],
+    ],
+    [
+      "实例的 keep-alive 常量改成 60000（和 idle_timeout 一样长）",
+      ALB_WITH_TARGET_GROUP(["  idle_timeout = 60"], 60),
+      60_000,
+      [
+        "app：实例 keep-alive 60 秒没有长于 idle_timeout 60 秒（实例要先于 ALB 关空闲连接，复用的请求会在连接阶段被重置）",
+      ],
+    ],
+  ])(
+    "抓到 ALB idle_timeout 对照写坏：%s",
+    (_name, sample, keepAliveMs, expected) => {
+      expect(albIdleTimeoutViolations(sample, keepAliveMs)).toEqual(expected);
+    },
+  );
+
+  it("ALB idle_timeout 样例本身合规、行尾注释不算写坏：违规只来自另加的那处", () => {
+    expect(
+      albIdleTimeoutViolations(
+        ALB_WITH_TARGET_GROUP(
+          ["  idle_timeout = 60 # 和 deregistration_delay 对齐（#2469）"],
+          60,
+        ),
+        KEEP_ALIVE_TIMEOUT_MS,
+      ),
+    ).toEqual([]);
+    expect(albIdleTimeoutViolations("output \"x\" { value = 1 }", 75_000)).toEqual(
+      ["没有 aws_lb"],
+    );
+  });
+
+  it("对真实文件：把 idle_timeout 改成 90、或实例 keep-alive 只剩 60 秒，都报出来", () => {
+    const tf = readTfSources();
+    const changed = tf.replace(/\bidle_timeout\s*=\s*\d+\b/, "idle_timeout = 90");
+    // 先确认真的改到了（alb.tf 里那个值换了），下面的断言才不是空过。
+    expect(changed).not.toBe(tf);
+    expect(changed).toContain("idle_timeout = 90");
+    expect(albIdleTimeoutViolations(changed, KEEP_ALIVE_TIMEOUT_MS)).toEqual([
+      "app：idle_timeout 取 90 秒，和目标组的 deregistration_delay 60 秒不一致（#2469：两者要对齐）",
+      "app：实例 keep-alive 75 秒没有长于 idle_timeout 90 秒（实例要先于 ALB 关空闲连接，复用的请求会在连接阶段被重置）",
+    ]);
+    expect(albIdleTimeoutViolations(tf, 60_000)).toEqual([
+      "app：实例 keep-alive 60 秒没有长于 idle_timeout 60 秒（实例要先于 ALB 关空闲连接，复用的请求会在连接阶段被重置）",
+    ]);
   });
 
   it.each([

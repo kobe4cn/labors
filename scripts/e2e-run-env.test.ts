@@ -114,7 +114,7 @@ describe("e2e 按环境变量跳过构建（#3925）", () => {
 
   it("跳过构建时要求构建入口已经存在，而且查在连库之前：缺构建就报错退出，不清库、不建临时库", () => {
     const guard = skipGuard();
-    const check = source.indexOf("existsSync(BUILD_ENTRY)", guard);
+    const check = source.indexOf("[BUILD_ENTRY, WEB_SERVER_ENTRY].find", guard);
     const connect = source.indexOf("await admin.connect()");
     expect(check).toBeGreaterThan(guard);
     expect(check).toBeLessThan(connect);
@@ -122,6 +122,18 @@ describe("e2e 按环境变量跳过构建（#3925）", () => {
     // 清表。定位不到时 connect 是 -1，上一行已经红了。
     expect(source.slice(check, connect)).toContain("return 1;");
     expect(source).toContain('const BUILD_ENTRY = join("build", "server", "index.js")');
+  });
+
+  it("跳过构建时把起服务的 Web 入口一起查，查的就是 spawn 要跑的那个文件（#3988）：缺了它要到服务进程启动才发现，那时已经连过库", () => {
+    // #3987 起服务不再由 node_modules 里的 react-router-serve 起：Web 入口也是
+    // npm run build 打出来的，构建目录是旧的时服务端入口在、它不在。
+    expect(source).toContain(
+      'const WEB_SERVER_ENTRY = join("build", "scheduler", "web-server-cli.js")',
+    );
+    expect(source).toContain("[BUILD_ENTRY, WEB_SERVER_ENTRY].find((entry) => !existsSync(entry))");
+    // 和 ProdServer.start 里 spawn 的参数是同一个路径（写法由 app/conventions.test.ts
+    // 守）：两处对不上，查的就是另一个文件了。
+    expect(source).toContain('join(ROOT, "build", "scheduler", "web-server-cli.js")');
   });
 });
 

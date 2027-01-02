@@ -32,6 +32,10 @@
 //     getFullYear() / getUTCFullYear() 直接 + / - 的写法——跨年、年末、
 //     闰日会把日期推出业务上限（费率排期最多提前 366 天）或变成过去，
 //     改用相对当前时刻的天数或固定时钟（e2e/support/dates.ts）。
+// 12) 起生产 Web 服务只走自带入口 build/scheduler/web-server-cli.js（#3886，
+//     #3988）：app/、scripts/、e2e/ 的非测试源码不再直接起
+//     @react-router/serve——服务参数（keep-alive、backlog）只有入口里有
+//     一处来源；例外只有 scripts/smoke-prod.ts 的 [4/12] 对照。
 import { existsSync, readdirSync, readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { join, relative, sep } from "node:path";
@@ -1153,6 +1157,131 @@ describe("代码约定：测试不按真实日历年算日期（#3859）", () =>
       expect(found).toHaveLength(1);
       expect(found[0]).toMatch(new RegExp(`^${path.replace(/[.$]/g, "\\$&")}:1 — `));
       expect(found[0]).toContain("isoDateDaysFromNow");
+    } else {
+      expect(found).toEqual([]);
+    }
+  });
+});
+
+// 直接起旧入口 @react-router/serve 的写法（#3988）：join(ROOT, "node_modules",
+// "@react-router", "serve", "bin.cjs") 的参数形式，或包目录下文件的路径
+// （node_modules/@react-router/serve/bin.cjs）。不匹配 react-router-serve 这个
+// 名字：smoke-prod.ts 的对照日志、标签里会写它。
+const REACT_ROUTER_SERVE_ENTRY = /"@react-router",\s*"serve"|@react-router\/serve\//;
+
+// 自带入口的构建产物（app/web-server-cli.ts 经 npm run build 打出来）在起服务
+// 的 spawn 里只能这么写：相对仓库根的一条路径。
+const WEB_SERVER_ENTRY_SPAWN = /join\(ROOT, "build", "scheduler", "web-server-cli\.js"\)/g;
+
+// 唯一的例外：scripts/smoke-prod.ts 的 [4/12] 拿旧入口和新入口逐项对照
+// （scripts/smoke-prod.test.ts 守着这个路径在它里面只出现一处）。
+const REACT_ROUTER_SERVE_ENTRY_EXEMPT = new Map<string, string>([
+  [
+    "scripts/smoke-prod.ts",
+    "[4/12] 的对照：有意起旧入口 react-router-serve，拿同一份构建和新入口逐项比较响应（#3987）",
+  ],
+]);
+
+/**
+ * 起生产 Web 服务的入口扫描（#3988）：入参是仓库根相对路径与源码全文，返回
+ * 违规条目。先去注释再找（过时的注释由 #4030 另行清理，不算直接起旧入口）。
+ */
+function findReactRouterServeEntry(relPath: string, source: string): string[] {
+  const reason = REACT_ROUTER_SERVE_ENTRY_EXEMPT.get(relPath);
+  if (reason !== undefined) return [];
+  const violations: string[] = [];
+  stripComments(source)
+    .split("\n")
+    .forEach((line, index) => {
+      if (!REACT_ROUTER_SERVE_ENTRY.test(line)) return;
+      violations.push(
+        `${relPath}:${index + 1} — ${line.trim()}` +
+          "。不再直接起 @react-router/serve：它用 Node 默认的 keep-alive（约 6 秒关空闲连接），" +
+          "和 ALB 的 idle_timeout 对不上（#3752）。起生产 Web 服务一律走自带入口" +
+          ' join(ROOT, "build", "scheduler", "web-server-cli.js") ./build/server/index.js' +
+          "，服务参数只有那里有一处来源（#3987）。确实要起旧入口做对照的，加进本测试的" +
+          " REACT_ROUTER_SERVE_ENTRY_EXEMPT 并注明理由。",
+      );
+    });
+  return violations;
+}
+
+describe("代码约定：起生产 Web 服务只走自带入口（#3886，#3988）", () => {
+  it("app/、scripts/、e2e/ 的非测试源码不再直接起 @react-router/serve（豁免名单外）", () => {
+    const files = [
+      ...listSourceFilesUnder(new URL("./", import.meta.url)),
+      ...listSourceFilesUnder(scriptsDir),
+      ...listSourceFilesUnder(new URL("../e2e/", import.meta.url)),
+    ].map((relPath) => ({ path: relPath, source: readFileSync(join(repoRoot, relPath), "utf8") }));
+    // 防扫描空过：三个起服务的脚本和豁免文件都在范围内。
+    const paths = files.map((file) => file.path);
+    expect(paths).toContain("scripts/bench-worker-jobs.ts");
+    expect(paths).toContain("scripts/bench-requester-lists.ts");
+    expect(paths).toContain("e2e/run.ts");
+    for (const key of REACT_ROUTER_SERVE_ENTRY_EXEMPT.keys()) {
+      expect(paths, key).toContain(key);
+    }
+    expect(files.flatMap(({ path, source }) => findReactRouterServeEntry(path, source))).toEqual([]);
+  });
+
+  it("bench-worker-jobs（bench-grab 复用）、bench-requester-lists、e2e/run.ts 起服务走自带入口，并显式带 NODE_ENV=production", () => {
+    // 入口不读也不设 NODE_ENV（react-router-serve 会替进程补成 production）：
+    // 少了它，生产构建的服务进程里 isProduction() 不为真，压测 / e2e 跑的
+    // 就不是生产行为。
+    for (const relPath of [
+      "scripts/bench-worker-jobs.ts",
+      "scripts/bench-requester-lists.ts",
+      "e2e/run.ts",
+    ]) {
+      const code = stripComments(readFileSync(join(repoRoot, relPath), "utf8"));
+      expect(code.match(WEB_SERVER_ENTRY_SPAWN), relPath).toHaveLength(1);
+      expect(code.match(/NODE_ENV: "production"/g) ?? [], relPath).not.toHaveLength(0);
+    }
+  });
+
+  it.each([
+    {
+      label: "spawn 的参数里拼旧入口的路径 → 违规",
+      path: "scripts/bench-worker-jobs.ts",
+      source: 'spawn(node, [join(ROOT, "node_modules", "@react-router", "serve", "bin.cjs"), "./build/server/index.js"]);',
+      violates: true,
+    },
+    {
+      label: "写成包目录下的文件路径 → 违规",
+      path: "e2e/run.ts",
+      source: 'const entry = "node_modules/@react-router/serve/bin.cjs";',
+      violates: true,
+    },
+    {
+      label: "只在注释里提到旧入口 → 不算",
+      path: "e2e/run.ts",
+      source: '// #3987 前起的是 join(ROOT, "node_modules", "@react-router", "serve", "bin.cjs")\nspawn(node, ["x"]);',
+      violates: false,
+    },
+    {
+      label: "日志、标签里的 react-router-serve 名字 → 不算",
+      path: "scripts/smoke-prod.ts",
+      source: 'console.log("react-router-serve（#3987 对照用）");',
+      violates: false,
+    },
+    {
+      label: "起自带入口 → 不算",
+      path: "scripts/bench-worker-jobs.ts",
+      source: 'spawn(node, [join(ROOT, "build", "scheduler", "web-server-cli.js"), "./build/server/index.js"]);',
+      violates: false,
+    },
+    {
+      label: "豁免名单里的文件 → 不算",
+      path: "scripts/smoke-prod.ts",
+      source: 'const REACT_ROUTER_SERVE = join(ROOT, "node_modules", "@react-router", "serve", "bin.cjs");',
+      violates: false,
+    },
+  ])("旧入口扫描：$label", ({ path, source, violates }) => {
+    const found = findReactRouterServeEntry(path, source);
+    if (violates) {
+      expect(found).toHaveLength(1);
+      expect(found[0]).toMatch(new RegExp(`^${path.replace(/[.$]/g, "\\$&")}:1 — `));
+      expect(found[0]).toContain("不再直接起 @react-router/serve");
     } else {
       expect(found).toEqual([]);
     }

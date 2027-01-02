@@ -1,5 +1,5 @@
 // e2e 编排（#194）：npm run e2e 一条命令完成——建临时 PostgreSQL 库 → 迁移
-// → seed → 生产构建 → 起 react-router-serve → 跑 e2e/ 下的 Playwright 场景
+// → seed → 生产构建 → 起自带入口的 Web 服务 → 跑 e2e/ 下的 Playwright 场景
 // → 清理（停服务、DROP 临时库、关 S3 桩），失败也要清理且退出码
 // 不为 0。Ctrl-C / SIGTERM 中断后同样清理（第二次中断直接强退，可能留下
 // 残留）；测试失败时把服务端日志打印到 stderr 方便定位。用法详见
@@ -12,10 +12,11 @@
 // scripts/e2e-guard.ts），否则拒绝运行、不 TRUNCATE 任何表。
 //
 // 跳过构建（E2E_SKIP_BUILD=1，门槛用，#3925）：不在本进程 npm run build，直接
-// 起已有的 build/server/index.js（入口不在就报错退出，这时还没连库、没清
-// 数据）。门槛先构建一次、各分片复用：产物里唯一和实例有关的是
-// allowedActionOrigins（构建时的 APP_ORIGIN），而同源 POST 不靠它放行——
-// 收款实例（#1994）一直跑在构建时不知道的端口上。
+// 起已有的构建——服务端入口 build/server/index.js 和起它的 Web 入口
+// build/scheduler/web-server-cli.js（#3987 起它也是构建出来的；哪个不在就
+// 报错退出，这时还没连库、没清数据）。门槛先构建一次、各分片复用：产物里
+// 唯一和实例有关的是 allowedActionOrigins（构建时的 APP_ORIGIN），而同源
+// POST 不靠它放行——收款实例（#1994）一直跑在构建时不知道的端口上。
 //
 // 全程不读本地 .env（验收标准 2）：本脚本不走 drizzle.config.ts（它会
 // loadEnvFile），传给 build 与服务进程的 APP_ORIGIN、S3_* 等变量逐个
@@ -84,6 +85,10 @@ const E2E_OUTPUT_DIR = process.env.E2E_OUTPUT_DIR || "test-results";
 const SERVER_LOG_FILE = join(E2E_OUTPUT_DIR, "server.log");
 // 生产构建的服务端入口（相对仓库根）。E2E_SKIP_BUILD=1 时复用它，必须已经在。
 const BUILD_ENTRY = join("build", "server", "index.js");
+// 起服务的 Web 入口（app/web-server-cli.ts 的构建产物）。#3987 起它不在
+// node_modules 里、也是 npm run build 打出来的，跳过构建时和服务端入口
+// 一起查；起它的 spawn（ProdServer.start）写的是同一个路径。
+const WEB_SERVER_ENTRY = join("build", "scheduler", "web-server-cli.js");
 
 function tailServerLog(log: string): string {
   const lines = log.split("\n");
@@ -183,7 +188,7 @@ function ping(port: number): Promise<boolean> {
   });
 }
 
-/** 一个 react-router-serve 生产服务：捕获日志、等就绪、保证能关掉。 */
+/** 一个生产 Web 服务（自带入口 build/scheduler/web-server-cli.js）：捕获日志、等就绪、保证能关掉。 */
 class ProdServer {
   private readonly child: ChildProcess;
   private output = "";
@@ -214,7 +219,7 @@ class ProdServer {
     const child = spawn(
       process.execPath,
       [
-        join(ROOT, "node_modules", "@react-router", "serve", "bin.cjs"),
+        join(ROOT, "build", "scheduler", "web-server-cli.js"),
         "./build/server/index.js",
       ],
       { cwd: ROOT, env, stdio: ["ignore", "pipe", "pipe"] },
@@ -287,10 +292,14 @@ async function main(): Promise<number> {
   }
 
   // 复用构建的入口要在连库之前就查：缺了直接报错退出，不留任何副作用
-  //（不建临时库、不清表）。
+  //（不建临时库、不清表）。服务端入口和起它的 Web 入口都查：只缺后者时
+  // 服务进程启动即退出，而那时库已经连过、迁移过、复用库的表也清过了。
   const reuseBuild = process.env.E2E_SKIP_BUILD === "1";
-  if (reuseBuild && !existsSync(BUILD_ENTRY)) {
-    console.error(`E2E_SKIP_BUILD=1 但找不到 ${BUILD_ENTRY}：先 npm run build`);
+  const missingBuildEntry = reuseBuild
+    ? [BUILD_ENTRY, WEB_SERVER_ENTRY].find((entry) => !existsSync(entry))
+    : undefined;
+  if (missingBuildEntry !== undefined) {
+    console.error(`E2E_SKIP_BUILD=1 但找不到 ${missingBuildEntry}：先 npm run build`);
     return 1;
   }
 

@@ -620,11 +620,12 @@ const GRAB_RUNBOOK_ITEMS = [
     text: "`PG_CONNECTION_TIMEOUT_MS`：保持默认 5000",
   },
   { item: "抢单的 lock_timeout", text: "`lock_timeout`：3000ms" },
+  // #3988 起 keep-alive 和 backlog 是入口常量的显式取值，不再是 Node 默认值。
   {
-    item: "server keep-alive 的现状",
-    text: "server keep-alive 的现状：Node 默认值，约 6 秒关闭空闲连接",
+    item: "server keep-alive 的取值和实际关闭时刻",
+    text: "server keep-alive：75 秒，实例实际关闭空闲连接的时刻约为",
   },
-  { item: "server backlog 的现状", text: "server backlog 的现状：Node 默认 511" },
+  { item: "server backlog 的取值", text: "server backlog：511" },
   {
     item: "2 实例的压测命令",
     text: "npx tsx scripts/bench-grab.ts --workers 200 --servers 2",
