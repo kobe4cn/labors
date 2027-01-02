@@ -20,11 +20,9 @@
 // test.fixme（需要在线支付网关，尚未开票），Job 由 support/flow 夹具发布。
 // Worker 侧（#235）：可抢列表 → 详情抢单 → Assignment 详情 → 列表消失 →
 // worker-2 看已被抢走的 closed 视图（#3424）→ requester 打开 worker 区 403。
-// #232 起 Worker / Requester 的后续动作由 support/flow 夹具代做（Worker 端
-// Check-in / Evidence 的 UI 已由 #320 落地、有自己的真实用例；#239 起
-// Requester 端的确认验收也走 UI；#1094 起打回（Requester 详情页的打回
-// 按钮）也走 UI）。Payout 也走 UI（#1309）：财务二次确认后执行（#375 的执行
-// 按钮），打款页统计与历史行抽屉有真实断言。
+// 本文件里 Job 的后续动作（Check-in、Evidence 等）由 support/flow 夹具代做；
+// 从这里往后的步骤（确认验收、打回、Payout 等）和整条主链路的说明见
+// main-flow-3-4-core.spec.ts 文件头。
 import {
   expect,
   test,
