@@ -16,6 +16,7 @@
 // 命令行用例直接用 node 加载 tsx 起子进程，不经 tsx 的包装进程（理由同
 // scripts/s3-stub.test.ts：包装进程收到信号时未必转发给子进程）。
 import { type ChildProcess, spawn } from "node:child_process";
+import dns from "node:dns";
 import {
   mkdirSync,
   mkdtempSync,
@@ -313,6 +314,8 @@ type Outcome =
 /** 入口自己的那一种错：Error、文案固定。 */
 const PORT_ERROR = "PORT 必须是 0–65535 的整数";
 const HOST_ERROR = "HOST 必须是主机名或 IP 地址（可见 ASCII）";
+/** dns.lookup 桩回的错：listen 的报错文案就是它，据此认出报错来自桩而不是真实 DNS。 */
+const DNS_STUB_ENOTFOUND = "dns.lookup 桩：ENOTFOUND";
 
 function ourError(message: string): Outcome {
   return { kind: "rejected", name: "Error", message };
@@ -352,6 +355,38 @@ async function listenWithHost(raw: unknown): Promise<Outcome> {
   }
   await closeServer(started.server);
   return { kind: "listening" };
+}
+
+/** dns.lookup 出错时只带 err 调回调。 */
+type LookupErrorCallback = (err: NodeJS.ErrnoException) => void;
+
+function isLookupErrorCallback(value: unknown): value is LookupErrorCallback {
+  return typeof value === "function";
+}
+
+/**
+ * 给 dns.lookup 装桩：只对 host 这一个名字回 ENOTFOUND，别的名字照旧转调真实
+ * 实现。server.listen 对非 IP 的 host 靠 dns.lookup 解析，真实解析要等系统
+ * DNS（有的开发机上解析 `//` 这类名字约 5 秒才回 ENOTFOUND，超过 vitest
+ * 默认的 5 秒超时）；而用例要证明的只是「listen 报错」，不该取决于网络和
+ * DNS 快慢。补丁必须打在默认导出上：具名导入只是 ESM 包装对象上的一份，
+ * 改它不影响 net 内部 require("dns") 调的那个。
+ */
+function stubDnsLookupFor(host: string) {
+  const realLookup = dns.lookup;
+  return vi.spyOn(dns, "lookup").mockImplementation((hostname: unknown, ...args: unknown[]) => {
+    // 原函数带重载，这里参数已经收成 unknown，只能整包原样转调。
+    if (hostname !== host) {
+      Reflect.apply(realLookup, dns, [hostname, ...args]);
+      return;
+    }
+    // 回调是最后一个参数：net 调的是 lookup(host, { all: true }, cb)，选项在回调前面。
+    const callback = args.at(-1);
+    if (!isLookupErrorCallback(callback)) throw new Error("dns.lookup 桩没收到回调");
+    const error = Object.assign(new Error(DNS_STUB_ENOTFOUND), { code: "ENOTFOUND" });
+    // 同真实的 lookup：不同步回调。
+    process.nextTick(() => callback(error));
+  });
 }
 
 /** 单独出现时算「空白」的控制字符：PORT 当没配，用 3000。 */
@@ -517,16 +552,18 @@ describe("parseHost：读 HOST", () => {
     expect(await listenWithHost(value)).toEqual(ourError(HOST_ERROR));
   });
 
-  // 可见 ASCII 原样交给 listen，由它拒：不会悄悄监听成功。
-  it.each([...slashBackslash, ...protocolAndAt])("$label：listen 报错，不监听", async ({ value }) => {
-    const outcome = await listenWithHost(value);
-    expect(outcome).toMatchObject({ kind: "rejected", name: "Error" });
-  });
-
-  it("超长串（10k 字符）：listen 报错，不监听", async () => {
-    const outcome = await listenWithHost("a".repeat(10_000));
-    expect(outcome).toMatchObject({ kind: "rejected", name: "Error" });
-  });
+  // 可见 ASCII 原样交给 listen，由它拒：不会悄悄监听成功。listen 的报错由
+  // dns.lookup 桩给出，不等真实 DNS。
+  it.each([...slashBackslash, ...protocolAndAt, { label: "超长串（10k 字符）", value: "a".repeat(10_000) }])(
+    "$label：listen 报错，不监听",
+    async ({ value }) => {
+      const lookup = stubDnsLookupFor(value);
+      const outcome = await listenWithHost(value);
+      expect(outcome).toEqual({ kind: "rejected", name: "Error", message: DNS_STUB_ENOTFOUND });
+      expect(lookup.mock.calls.map(([hostname]) => hostname)).toEqual([value]);
+    },
+    1000,
+  );
 
   // listen 把假值当成「没给 host」，等于悄悄改成监听所有网卡。
   it.each([
