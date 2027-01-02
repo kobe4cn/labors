@@ -19,6 +19,7 @@ import {
   isRefundBalanceInsufficientError,
   isRefundRejectedError,
 } from "./ports";
+import type { RefundDispatchAttempt } from "./ports";
 import {
   refundedByIntent as computeRefundedByIntent,
   succeededExternalByIntent,
@@ -85,10 +86,12 @@ import {
  * 累计 15 次仍失败先向网关核对，查不到自家的退款才转失败（那一轮同
  * 一 Job 排在后面的分录同样跳过，下一轮照常）。平台余额不足（#3776）
  * 也按可重试处理，每条分录第一次遇到时另打一次
- * refund-balance-insufficient 告警。下一轮按落库的 parts
+ * refund-balance-insufficient 告警；网关每答一次余额不足，下一次的幂等
+ * 键就换一把（见 withBalanceRetrySuffix）。下一轮按落库的 parts
  * 重算：已有 part 的来源跳过，失败那笔的
  * 金额由「分录金额 − parts 合计」和来源余额确定地算出来，幂等键和金
- * 额都与上一轮相同。listGatewayRefundEntryIds 已把 parts 合计满额的
+ * 额都与上一轮相同（只有平台余额不足是例外：每次被答余额不足后换
+ * 键，见 withBalanceRetrySuffix）。listGatewayRefundEntryIds 已把 parts 合计满额的
  * 分录并进已处理集合（#2088），这里不用自己再跳过。
  *
  * 分录的路径与来源集合在它产生时固定（#2087 review）：每条分录只用
@@ -254,6 +257,24 @@ export function refundDispatchRule(deps: {
     );
     const withVoidSuffix = (base: string, n: number): string =>
       n > 0 ? `${base}:v${n}` : base;
+    // 余额不足后的换键（#3776）：Stripe 在 API 开始执行后缓存结果，400
+    // 错误也算，之后同一个幂等键重放拿回的是缓存的错误——平台充了值
+    // 也恢复不了。所以网关每答一次 balance_insufficient，
+    // recordRetryableFailure 就把库里的换键计数 +1，下一次的键跟着变成
+    // `<原键>:b<n>`（作废后缀在前，如 id:pi:v1:b2）。换键不会多退：某个
+    // 键答的是余额不足，就说明这个键没建出退款（之前成功过的话，
+    // Stripe 会重放那笔成功的结果），新键最多把这笔本来该退的退出去。
+    // 只有余额不足换键：网络错误等其他可重试失败，钱可能其实已经退
+    // 出去，必须用原来的键重放才拿得回结果。计数一轮批量读一次
+    // （#1101）；读抛错就抛出去、这一轮不派发（同上面作废次数那次
+    // 查）：键靠这个计数定，读不到不能猜——猜小了会回到换过的键，那
+    // 一把如果其实已经把钱退出去（网络错误），再换到下一把就是重复退
+    const attemptsByEntry: ReadonlyMap<string, RefundDispatchAttempt> =
+      await deps.repo.listRefundDispatchAttempts(due.map((entry) => entry.id));
+    const withBalanceRetrySuffix = (key: string, entryId: string): string => {
+      const n = attemptsByEntry.get(entryId)?.balanceRetryN ?? 0;
+      return n > 0 ? `${key}:b${n}` : key;
+    };
     // 已作废退款号重放的限频与退避状态（#3690 决定 3，#3766），一轮一次
     // 批量查（#1101）。命中作废号时按它决定要不要告警，并记下下一次允许
     // 调网关的时间；退避期内这条分录本轮不调网关。状态只放库里，读出来
@@ -507,7 +528,11 @@ export function refundDispatchRule(deps: {
       // 记录的错误类别判断，不按次数：先遇网络错误、后遇余额不足的那
       // 一次也要告警。读旧记录抛错时看不出是不是第一次，按第一次处理、
       // 照样告警（宁可多报一条，也不静默）。去重状态只能在库里，不能放
-      // 进程内存（多实例）。告警只带三个 id，不带金额和错误 message
+      // 进程内存（多实例）。告警只带三个 id，不带金额和错误 message。
+      // 卡支付余额不足时 Stripe 不报这个错，而是先建一笔 pending 退款，
+      // 所以这条告警主要覆盖非卡支付与 Connect 的情形。
+      // 余额不足同时把换键计数 +1（见 withBalanceRetrySuffix）：在库里
+      // 累加，上面读旧记录失败也算得对
       const balanceInsufficient = isRefundBalanceInsufficientError(error);
       let previous: Awaited<
         ReturnType<Repository["getRefundDispatchAttempt"]>
@@ -549,6 +574,7 @@ export function refundDispatchRule(deps: {
               ? "balance_insufficient"
               : errorNameOf(error),
             at: now,
+            balanceInsufficient,
           })
         ).attempts;
       } catch (writeError) {
@@ -561,7 +587,8 @@ export function refundDispatchRule(deps: {
     // 重试超限（累计满 15 次）仍失败后的去向（#3635）：不再重试。可重试
     // 错误可能其实已经退了钱（例如超时），所以先向网关核对这笔 PI 上
     // 有没有本分录自家的有效退款——认法同 reconcileAlreadyCompleted 的
-    // ownRefund（metadata 带分录 id、挂本 PI、succeeded / pending）：
+    // ownRefund（metadata 带分录 id、挂本 PI、succeeded / pending；只看
+    // metadata，不看幂等键，所以余额不足换过键也认得出）：
     // - found：钱退了只是没记上，用那笔退款的退款号与状态照常落库；
     // - notFound：钱没退出去，合成 failed 走拒绝（#3633）同一条落库路径
     //   （事件与 refund-failed 告警由落库路径自己发）；
@@ -1076,11 +1103,14 @@ export function refundDispatchRule(deps: {
             await deps.payments.refund({
               paymentIntentId: source.paymentIntentId,
               amount: toRefund,
-              idempotencyKey: withVoidSuffix(
-                `${entry.id}:${source.paymentIntentId}`,
-                voidCountsByEntry.get(entry.id)?.parts.get(
-                  source.paymentIntentId,
-                ) ?? 0,
+              idempotencyKey: withBalanceRetrySuffix(
+                withVoidSuffix(
+                  `${entry.id}:${source.paymentIntentId}`,
+                  voidCountsByEntry.get(entry.id)?.parts.get(
+                    source.paymentIntentId,
+                  ) ?? 0,
+                ),
+                entry.id,
               ),
               // 分录 id 写进网关退款的 metadata，对账用（#1474）
               ledgerEntryId: entry.id,
@@ -1424,9 +1454,12 @@ export function refundDispatchRule(deps: {
             await deps.payments.refund({
               paymentIntentId,
               amount: toRefund,
-              idempotencyKey: withVoidSuffix(
+              idempotencyKey: withBalanceRetrySuffix(
+                withVoidSuffix(
+                  entry.id,
+                  voidCountsByEntry.get(entry.id)?.refunds ?? 0,
+                ),
                 entry.id,
-                voidCountsByEntry.get(entry.id)?.refunds ?? 0,
               ),
               // 分录 id 写进网关退款的 metadata，对账用（#1474）：幂等键只存
               // 24 小时，过期后的重放会真的再退一次，靠它查出重复退款

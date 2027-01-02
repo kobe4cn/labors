@@ -15755,6 +15755,7 @@ export function repositoryContract(
             attempts: 1,
             nextAttemptAt: new Date(firstAt.getTime() + 10_000),
             lastErrorKind: "network",
+            balanceRetryN: 0,
           });
           const secondAt = new Date(firstAt.getTime() + 10_000);
           expect(
@@ -15770,7 +15771,147 @@ export function repositoryContract(
             attempts: 2,
             nextAttemptAt: new Date(secondAt.getTime() + 20_000),
             lastErrorKind: "rate_limited",
+            balanceRetryN: 0,
           });
+        });
+
+        it("balanceInsufficient：传 true 把余额不足换键计数 +1，不传保持不变；次数照常累加（#3776）", async () => {
+          const { jobId, entryId } = await seedBackoffEntry(4);
+          const at = new Date("2026-01-01T09:00:03.456Z");
+          const nextAttemptAt = new Date(at.getTime() + 10_000);
+          const input = {
+            ledgerEntryId: entryId,
+            jobId,
+            nextAttemptAt,
+            at,
+          };
+          // 第一次就是余额不足：次数 1，换键计数 1
+          expect(
+            await repo.recordRefundDispatchAttempt({
+              ...input,
+              errorKind: "balance_insufficient",
+              balanceInsufficient: true,
+            }),
+          ).toEqual({ attempts: 1 });
+          expect(await repo.getRefundDispatchAttempt(entryId)).toEqual({
+            attempts: 1,
+            nextAttemptAt,
+            lastErrorKind: "balance_insufficient",
+            balanceRetryN: 1,
+          });
+          // 第二次是网络错误：次数 +1，换键计数不变（网络错误不换键）
+          expect(
+            await repo.recordRefundDispatchAttempt({
+              ...input,
+              errorKind: "Error",
+            }),
+          ).toEqual({ attempts: 2 });
+          expect(await repo.getRefundDispatchAttempt(entryId)).toEqual({
+            attempts: 2,
+            nextAttemptAt,
+            lastErrorKind: "Error",
+            balanceRetryN: 1,
+          });
+          // 第三次又是余额不足：次数 3，换键计数 2
+          expect(
+            await repo.recordRefundDispatchAttempt({
+              ...input,
+              errorKind: "balance_insufficient",
+              balanceInsufficient: true,
+            }),
+          ).toEqual({ attempts: 3 });
+          expect(await repo.getRefundDispatchAttempt(entryId)).toEqual({
+            attempts: 3,
+            nextAttemptAt,
+            lastErrorKind: "balance_insufficient",
+            balanceRetryN: 2,
+          });
+        });
+
+        it("listRefundDispatchAttempts 按分录 id 批量读退避状态：只返回记过的分录，字段逐个读回（#3776）", async () => {
+          const a = await seedBackoffEntry(5);
+          const b = await seedBackoffEntry(6);
+          const untouched = await seedBackoffEntry(7);
+          // 毫秒不为 0：锁住时间列的精度（PG 是微秒列，读回不能截掉毫秒）
+          const at = new Date("2026-01-01T09:04:05.678Z");
+          const nextAttemptAt = new Date(at.getTime() + 10_000);
+          await repo.recordRefundDispatchAttempt({
+            ledgerEntryId: a.entryId,
+            jobId: a.jobId,
+            nextAttemptAt,
+            errorKind: "balance_insufficient",
+            at,
+            balanceInsufficient: true,
+          });
+          await repo.recordRefundDispatchAttempt({
+            ledgerEntryId: b.entryId,
+            jobId: b.jobId,
+            nextAttemptAt,
+            errorKind: "network",
+            at,
+          });
+
+          const attemptA = {
+            attempts: 1,
+            nextAttemptAt,
+            lastErrorKind: "balance_insufficient",
+            balanceRetryN: 1,
+          };
+          const attemptB = {
+            attempts: 1,
+            nextAttemptAt,
+            lastErrorKind: "network",
+            balanceRetryN: 0,
+          };
+          expect(
+            await repo.listRefundDispatchAttempts([a.entryId, b.entryId]),
+          ).toEqual(
+            new Map([
+              [a.entryId, attemptA],
+              [b.entryId, attemptB],
+            ]),
+          );
+          // Date 读回还是 Date（不是串）
+          expect(
+            (await repo.listRefundDispatchAttempts([a.entryId])).get(a.entryId)
+          ?.nextAttemptAt,
+          ).toBeInstanceOf(Date);
+          // 没记过的分录、不存在的 id 不在返回里；重复的 id 只算一条；单独
+          // 读一条只拿到自己那条
+          expect(
+            await repo.listRefundDispatchAttempts([
+              a.entryId,
+              a.entryId,
+              untouched.entryId,
+              "entry-missing",
+            ]),
+          ).toEqual(new Map([[a.entryId, attemptA]]));
+          // 空列表返回空 Map，库里有记录也不返回
+          expect(await repo.listRefundDispatchAttempts([])).toEqual(new Map());
+          // 列表里的非法形状 id（控制字符、斜杠、非 ASCII 近形字符、空串、
+          // 超长串）按查无处理，不抛错、不影响合法 id 的结果
+          expect(
+            await repo.listRefundDispatchAttempts([
+              "entry\u00001",
+              "entry/1",
+              "entry\\1",
+              "entry／1",
+              "",
+              "x".repeat(129),
+              b.entryId,
+            ]),
+          ).toEqual(new Map([[b.entryId, attemptB]]));
+          // 读回的对象可以随意改，不影响存储
+          (await repo.listRefundDispatchAttempts([b.entryId])).get(b.entryId)!
+            .nextAttemptAt.setUTCFullYear(1999);
+          expect(
+            await repo.listRefundDispatchAttempts([b.entryId]),
+          ).toEqual(new Map([[b.entryId, attemptB]]));
+          // clear 之后不再返回，另一条不受影响
+          await repo.clearRefundDispatchAttempt(a.entryId);
+          expect(
+            await repo.listRefundDispatchAttempts([a.entryId, b.entryId]),
+          ).toEqual(new Map([[b.entryId, attemptB]]));
         });
 
         it("clearRefundDispatchAttempt 删除退避状态；没记录过的分录 get 是 null、clear 不抛错", async () => {

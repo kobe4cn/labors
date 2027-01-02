@@ -8,13 +8,17 @@
 // jobId 同样按冲突抛错，端口返回值去掉内部记录的 topUpId、与 Stripe
 // 同形（publicIntent）；#2131 加按收款意图列退款的 listRefunds，重放核对
 // 用；#3414 加按次数的 createPaymentIntent 失败旋钮
-// failNextPaymentIntents（限流退避重试的单测用）。
+// failNextPaymentIntents（限流退避重试的单测用）；#3776 拒绝旋钮注入的
+// 网关拒绝按幂等键缓存，同一个键重放拿回同一个错误（同 Stripe）。
 
 import { randomUUID } from "node:crypto";
 
 import type { Cents } from "../money";
 import {
   GatewayIdempotencyConflictError,
+  isRefundBalanceInsufficientError,
+  isRefundRejectedError,
+  RefundAlreadyCompletedError,
   SetupIntentNotFoundError,
 } from "../ports";
 import type {
@@ -34,6 +38,19 @@ import type {
 export interface PayoutCall {
   workerId: string;
   amount: Cents;
+}
+
+/**
+ * 拒绝旋钮注入的错误是不是网关明确答复的拒绝（4xx）：拒绝、平台余额
+ * 不足、已全额退款。只有这类按幂等键缓存；普通 Error 模拟的是请求没
+ * 送到网关（网络错误），没有可重放的响应
+ */
+function isGatewayRejection(error: Error): boolean {
+  return (
+    isRefundRejectedError(error) ||
+    isRefundBalanceInsufficientError(error) ||
+    error instanceof RefundAlreadyCompletedError
+  );
 }
 
 /** 已生效的退款（同一 idempotencyKey 的重放不重复记录）。 */
@@ -102,6 +119,14 @@ export class FakePaymentGateway implements PaymentGateway {
   private nextRefundPendingOnce = false;
   /** rejectRefundsFor 的旋钮状态：按 PaymentIntent 持续生效（#3633）。 */
   private readonly refundRejections = new Map<string, Error>();
+  /**
+   * 按幂等键缓存的网关拒绝（#3776）：Stripe 在 API 开始执行后缓存结果，
+   * 400 错误也算，之后 24 小时内同一个键重放拿回同一个错误——即使平台
+   * 已经充值。拒绝旋钮抛出的是网关明确答复的拒绝时记在这里；模拟网络
+   * 错误的普通 Error 没有「网关已执行」这回事，不记。expireIdempotencyKeys
+   * 连它一起清
+   */
+  private readonly cachedRefundErrors = new Map<string, Error>();
   /**
    * 各 PaymentIntent 被拒的 refund() 调用次数（含跨轮重试）：被拒的调用
    * 不往 refunds 记（没有退款对象），「只调了网关几次」靠它断言。
@@ -410,23 +435,41 @@ export class FakePaymentGateway implements PaymentGateway {
     intent.paymentMethodId = paymentMethodId;
   }
 
+  /**
+   * refund() 被网关拒绝：记一次被拒的调用（含重放撞上缓存的那次），
+   * 返回要抛的错误。被拒的调用不往 refunds 记——没有退款对象
+   */
+  private rejectRefund(paymentIntentId: string, error: Error): Error {
+    this.refundRejectionAttempts.set(
+      paymentIntentId,
+      (this.refundRejectionAttempts.get(paymentIntentId) ?? 0) + 1,
+    );
+    return error;
+  }
+
   async refund(input: RefundInput): Promise<RefundResult> {
-    // 失败旋钮先于一切（含幂等重放的判断）：模拟网关这次请求整个没
-    // 受理，重放撞上它同样是失败，由调用方重试。
+    // 失败旋钮先于一切（含幂等重放和缓存拒绝的判断）：模拟网关这次请求
+    // 整个没受理，重放撞上它同样是失败，由调用方重试。
     if (this.nextRefundError !== undefined) {
       const error = this.nextRefundError;
       this.nextRefundError = undefined;
       throw error;
     }
+    // 这个键上已经缓存过网关的拒绝：同一个键重放拿回同一个错误（#3776），
+    // 与拒绝旋钮现在开没开无关
+    const cached = this.cachedRefundErrors.get(input.idempotencyKey);
+    if (cached !== undefined) {
+      throw this.rejectRefund(input.paymentIntentId, cached);
+    }
     // 拒绝旋钮同样先于幂等重放的判断：Stripe 对同一笔退款的拒绝是
     // 确定性的，重放撞上它还是被拒。计数在抛错之前。
     const rejection = this.refundRejections.get(input.paymentIntentId);
     if (rejection !== undefined) {
-      this.refundRejectionAttempts.set(
-        input.paymentIntentId,
-        (this.refundRejectionAttempts.get(input.paymentIntentId) ?? 0) + 1,
-      );
-      throw rejection;
+      // 网关明确答复的拒绝（4xx）按幂等键缓存
+      if (isGatewayRejection(rejection)) {
+        this.cachedRefundErrors.set(input.idempotencyKey, rejection);
+      }
+      throw this.rejectRefund(input.paymentIntentId, rejection);
     }
     const intent = this.findIntent(input.paymentIntentId);
     // 幂等键已过期（expireIdempotencyKeys）的旧退款不参与重放：同一个
@@ -589,6 +632,8 @@ export class FakePaymentGateway implements PaymentGateway {
     for (const refund of this.refunds) {
       this.expiredRefunds.add(refund);
     }
+    // 按键缓存的拒绝随幂等键一起过期（#3776）
+    this.cachedRefundErrors.clear();
   }
 
   private isFailedRefund(reference: string): boolean {

@@ -1,0 +1,1 @@
+ALTER TABLE "refund_dispatch_attempts" ADD COLUMN "balance_retry_n" integer DEFAULT 0 NOT NULL;

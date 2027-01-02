@@ -62,6 +62,23 @@ export type GatewayRefundVoidCounts = {
 };
 
 /**
+ * 一条退款分录的退避状态（#3634、#3776，refund_dispatch_attempts）：次数、
+ * 下次重试时间、上次错误类别，以及余额不足的换键计数（网关每答一次
+ * balance_insufficient +1，别的失败不动）。单独 get 与批量 list 读回
+ * 同一个形状。只放次数、时间和错误类别，不放金额或个人数据。
+ */
+export type RefundDispatchAttempt = {
+  /** 已失败的派发次数。 */
+  attempts: number;
+  /** 下次允许派发的时刻。 */
+  nextAttemptAt: Date;
+  /** 上次失败的错误类别。 */
+  lastErrorKind: string;
+  /** 余额不足的换键计数：派发规则按它给幂等键追加 `:b<n>`。 */
+  balanceRetryN: number;
+};
+
+/**
  * 已作废退款号被网关重放时的限频和退避状态（#3690，refund.failed 派发
  * 规则用）：一条分录一行。它不是事实来源——事实在 gateway_refund_voids
  * 和网关事件上；这张表丢了最多多告警一次、多调一次网关，不影响账。
@@ -467,7 +484,9 @@ export interface LedgerRepository {
    * 记一条退款分录的可重试派发失败（#3634，refund_dispatch_attempts）：
    * 没有行就插入 attempts = 1，已有行把次数 +1，并覆盖下次重试时间、
    * 错误类别与更新时刻，返回累加后的次数（调用方按它算下一次指数退避
-   * 间隔、判断是否超限转失败）。派发成功后由调用方 clear，不在这里
+   * 间隔、判断是否超限转失败）。balanceInsufficient（#3776）为 true 表示
+   * 这次失败是平台余额不足：换键计数 balance_retry_n 同样在库里的值上
+   * +1；不传或 false 时它原样保留。派发成功后由调用方 clear，不在这里
    * 联动。ledgerEntryId / jobId / errorKind 非空串、at / nextAttemptAt
    * 必须是有效的 Date，违反抛 RefundDispatchAttemptInvalidError；两个
    * 实现共用同一份校验（validateRefundDispatchAttemptInput），校验在
@@ -479,18 +498,25 @@ export interface LedgerRepository {
     nextAttemptAt: Date;
     errorKind: string;
     at: Date;
+    balanceInsufficient?: boolean;
   }): Promise<{ attempts: number }>;
   /**
-   * 读一条退款分录当前的退避状态（#3634）：次数、下次重试时间、上次
-   * 错误类别。没记过（或已 clear）返回 null。
+   * 读一条退款分录当前的退避状态（#3634）。没记过（或已 clear）返回
+   * null。
    */
   getRefundDispatchAttempt(
     ledgerEntryId: string,
-  ): Promise<{
-    attempts: number;
-    nextAttemptAt: Date;
-    lastErrorKind: string;
-  } | null>;
+  ): Promise<RefundDispatchAttempt | null>;
+  /**
+   * 按分录 id 批量读退避状态（#3776）：派发规则每轮对全部待派发分录只
+   * 读一次（#1101），拿换键计数给幂等键加后缀。一条查询返回「分录 id →
+   * 该分录的状态」。传空列表（或整理后没有合法 id）不查库、返回空 Map；
+   * 没记过的分录与不存在的分录 id 都不在返回里。返回的对象可以随意改，
+   * 不影响存储。顺序不作约定。
+   */
+  listRefundDispatchAttempts(
+    ledgerEntryIds: readonly string[],
+  ): Promise<Map<string, RefundDispatchAttempt>>;
   /**
    * 删一条退款分录的退避状态（#3634）：派发成功后调用，分录回到「无
    * 退避」。行不存在时什么都不做、不抛错。
