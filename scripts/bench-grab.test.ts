@@ -3,7 +3,13 @@
 // 是 turbo-stream 编码（不是 JSON），分类只看状态码和键名，不 JSON.parse。
 // 验收标准 2 是 runbook 的一节，另有一组守卫：点名要写到的内容删掉任一条
 // 就变红。
+// 例外（#3989）：--target 模式缺 SESSION_SECRET 的预检写在 main() 里，纯函数
+// 测不到，文件末尾起进程跑到那一步就退出；库地址指向没人听的端口，子进程
+// 碰不到任何库。
+import { spawnSync } from "node:child_process";
 import { readFileSync } from "node:fs";
+import { join } from "node:path";
+import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
 
 import {
@@ -1380,4 +1386,57 @@ describe("docs/runbook.md 的「经代理或负载均衡压测」（#3989 验收
       ).toContain(squash([ "`", flag, "`" ].join("")));
     }
   });
+});
+
+const ROOT = fileURLToPath(new URL("..", import.meta.url));
+const CLI = join(ROOT, "scripts", "bench-grab.ts");
+const TSX = join(ROOT, "node_modules", ".bin", "tsx");
+
+const MISSING_SECRET_MESSAGE =
+  "--target 模式要求环境变量 SESSION_SECRET：脚本用它签会话 cookie，要和目标服务的相同";
+
+// PATH / HOME 之外的环境变量一概不继承（写法同 dev-login-code-cli.test.ts）：
+// 库地址指向端口 1，没有预检时子进程也连不上任何库。
+const CHILD_BASE_ENV: Record<string, string> = {
+  PATH: process.env.PATH ?? "",
+  HOME: process.env.HOME ?? "",
+  DATABASE_URL: "postgres://u:p@127.0.0.1:1/x",
+};
+
+/**
+ * --target 模式下 SESSION_SECRET 缺了、是空串或只有空白时，脚本在连库之前
+ * 退出。删掉这一步检查（或去掉 trim），stderr 会变成清库护栏的拒绝文案。
+ */
+describe("bench-grab 的 --target 模式要求 SESSION_SECRET（#3989）", () => {
+  // 负载下 tsx 冷启动会超过 vitest 默认 5 秒：用例超时对齐子进程超时 + 5 秒（#3141）。
+  it.each([
+    ["没设", undefined],
+    ["空串", ""],
+    ["只有空白", "   "],
+  ] as const)(
+    "SESSION_SECRET %s：退出码 1，只有一句固定文案，没走到连库那一步",
+    (_label, secret) => {
+      const env: Record<string, string> = { ...CHILD_BASE_ENV };
+      if (secret !== undefined) {
+        env.SESSION_SECRET = secret;
+      }
+      const result = spawnSync(
+        TSX,
+        [CLI, "--target", "http://127.0.0.1:3000", "--rounds", "1"],
+        { cwd: ROOT, encoding: "utf8", timeout: 30_000, env },
+      );
+      if (result.error) throw result.error;
+
+      // 先确认确实进了 --target 模式，后面的「不包含」才不是空过。
+      expect(result.stdout).toContain(
+        "服务：--target http://127.0.0.1:3000（不构建、不起服务进程",
+      );
+      // 连库之前就退：既没打印「直接用连接串里的库」，也没有护栏的拒绝文案。
+      expect(result.stdout).not.toContain("--target 模式：不建临时库");
+      expect(result.stderr).not.toContain("拒绝复用当前库");
+      expect(result.stderr).toBe(`${MISSING_SECRET_MESSAGE}\n`);
+      expect(result.status).toBe(1);
+    },
+    35_000,
+  );
 });
