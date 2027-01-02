@@ -19,7 +19,7 @@ npm run e2e
 ```
 
 run.ts 依次完成：建临时 PostgreSQL 库 → 迁移 → seed → `npm run build`（设了
-`E2E_SKIP_BUILD=1` 时跳过，见下面「跳过构建与输出目录」）→ 起 `react-router-serve`
+`E2E_SKIP_BUILD=1` 时跳过，见下面「门槛」一条）→ 起 `react-router-serve`
 （随机端口）→ 跑 `e2e/` 下的 Playwright 场景 → 清理（停服务、DROP 临时库、关进程内
 S3 桩和外部服务桩）。失败也要清理，且退出码非 0。照片走真实的
 `S3PhotoStore`，存到 run.ts 在本进程起的 S3 桩（`scripts/s3-stub.ts`）里，
