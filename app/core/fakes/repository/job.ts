@@ -971,14 +971,42 @@ export class InMemoryJobStore
   }
 
   /**
+   * 生效过的 refunded 撤回 applied（#3952）：不走 transitionTopUp——它
+   * 只收 void / refunded 两个目标，退款凭据是用 spread 写入的，清不掉。
+   * 只认 status 是 refunded 且 appliedAt 非空的行：从没生效过的
+   * refunded（pending / void 直接转来的）钱没进过账，撤回会让它被当成
+   * 已生效的补付再退一次。检查与写入之间不能 await（同
+   * transitionTopUp）：并发的两次撤回里只有一方够着 refunded 的行。
+   * 不动 pending 索引：refunded 与 applied 都不在索引里。
+   */
+  revertTopUpRefund(id: string): Promise<boolean> {
+    const previous = this.topUps.get(id);
+    if (
+      !isPlausibleId(id) ||
+      previous === undefined ||
+      previous.status !== "refunded" ||
+      previous.appliedAt === undefined
+    ) {
+      return Promise.resolve(false);
+    }
+    // 退款凭据是不带这个键（同 copyTopUp 的口径），不留 undefined 值的键
+    const { refundReference: _cleared, ...rest } = previous;
+    this.topUps.set(
+      id,
+      copyTopUp({ ...rest, status: "applied", updatedAt: new Date() }),
+    );
+    return Promise.resolve(true);
+  }
+
+  /**
    * void / refunded 共用的转移（#1985）：允许的源状态默认按目标区分
    * ——转 void 只认 pending / applied（void 是终态，转过的不能再转）
    * ；转 refunded 认 pending / applied / void（#2038，ADR 0018「到账
    * 不能生效就退回」：作废过的补付事后到账由 #1987 退回）；显式传
    * sourceStatuses 时收窄到给定集合（voidPendingTopUp 只认 pending，
-   * #2326）。refunded 也是终态，两个方向都转不回去。检查与写入之间
-   * 不能 await（同 settleJobPayment）：并发转移里只有一方够着源状态
-   * 的行。
+   * #2326）。refunded 也是终态，这里转不回去——生效过的 refunded 只
+   * 经 revertTopUpRefund 撤回 applied（#3952）。检查与写入之间不能
+   * await（同 settleJobPayment）：并发转移里只有一方够着源状态的行。
    */
   private transitionTopUp(
     id: string,

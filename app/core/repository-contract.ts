@@ -9076,6 +9076,220 @@ export function repositoryContract(
       );
     });
 
+    /** 把一笔 pending 的 Price Change Top-up 生效（用例里「生效过的补付」的前置）。 */
+    async function appliedPriceChangeTopUp(repo: Repository, n: number) {
+      const { job, topUp } = await openJobWithPriceChangeTopUp(repo, n);
+      expect(
+        await repo.applyTopUpPriceChange(
+          topUp.id,
+          { status: "open", price: job.price },
+          topUpEntries(job.id),
+          APPLIED_AT,
+        ),
+      ).toBeDefined();
+      return { job, topUp };
+    }
+
+    /** 取出一笔补付；不存在直接让用例失败，返回值的类型才是 TopUp。 */
+    async function existingTopUp(repo: Repository, id: string): Promise<TopUp> {
+      const topUp = await repo.getTopUp(id);
+      if (topUp === undefined) {
+        throw new Error(`getTopUp(${id}) 意外返回 undefined`);
+      }
+      return topUp;
+    }
+
+    // 撤回 refunded（#3952，#3951 审核后续）：退款先成功、把生效过的补付标
+    // 成 refunded，之后这笔退款在网关转成 failed / canceled——钱实际没退
+    // 回去，补付要能回到 applied，之后的 Abandonment 才会为它写退款分录
+    // （abandonmentVariationRefundEntries 只认 applied）。只认生效过的
+    // refunded（applied_at 非空）：从没生效过的那些（pending / void 直接转
+    // 来的）钱没进过账，撤回会让它被当成已生效的补付再退一次。
+    it("revertTopUpRefund：生效过的 refunded 撤回成 applied——退款凭据的键消失、appliedAt 不变、updatedAt 刷新；再撤回返回 false 且整行不变（#3952）", async () => {
+      const { topUp } = await appliedPriceChangeTopUp(repo, 10);
+      const applied = await existingTopUp(repo, topUp.id);
+      expect(applied).toMatchObject({
+        status: "applied",
+        appliedAt: APPLIED_AT,
+      });
+      expect(await repo.markTopUpRefunded(topUp.id, "re_revert_1")).toBe(true);
+      const refunded = await existingTopUp(repo, topUp.id);
+      expect(refunded).toMatchObject({
+        status: "refunded",
+        refundReference: "re_revert_1",
+        appliedAt: APPLIED_AT,
+      });
+
+      expect(await repo.revertTopUpRefund(topUp.id)).toBe(true);
+
+      const reverted = await existingTopUp(repo, topUp.id);
+      // 和生效那一刻逐字段相等，只有 updated_at 换成撤回的时间：退款凭据
+      // 是不带这个键（不是值为 undefined 的键），生效时间原样
+      expect(reverted).toEqual({ ...applied, updatedAt: expect.any(Date) });
+      expect(reverted).not.toHaveProperty("refundReference");
+      expect(reverted.appliedAt).toEqual(APPLIED_AT);
+      expect(reverted.updatedAt.getTime()).toBeGreaterThan(
+        applied.updatedAt.getTime(),
+      );
+      expect(reverted.updatedAt.getTime()).toBeGreaterThanOrEqual(
+        refunded.updatedAt.getTime(),
+      );
+
+      // 已回到 applied：再撤回返回 false，整行不变
+      expect(await repo.revertTopUpRefund(topUp.id)).toBe(false);
+      expect(await repo.getTopUp(topUp.id)).toEqual(reverted);
+    });
+
+    it("revertTopUpRefund：生效之后才作废、再退回的补付（applied → void → refunded）同样撤回成 applied；Variation Top-up 是同一个状态机（#3952）", async () => {
+      // applied → void → refunded：作废不清 applied_at，它仍是生效过的补付
+      const { topUp: voidedApplied } = await appliedPriceChangeTopUp(
+        repo,
+        11,
+      );
+      expect(await repo.voidTopUp(voidedApplied.id)).toBe(true);
+      expect(
+        await repo.markTopUpRefunded(voidedApplied.id, "re_revert_void"),
+      ).toBe(true);
+
+      expect(await repo.revertTopUpRefund(voidedApplied.id)).toBe(true);
+
+      expect(await repo.getTopUp(voidedApplied.id)).toMatchObject({
+        status: "applied",
+        appliedAt: APPLIED_AT,
+      });
+      expect(await repo.getTopUp(voidedApplied.id)).not.toHaveProperty(
+        "refundReference",
+      );
+
+      // Variation Top-up 同一个状态机
+      const { job, assignment, topUp } = await grabbedJobWithVariationTopUp(
+        repo,
+        12,
+      );
+      const pending = await withPendingVariation(repo, { assignment });
+      expect(
+        await repo.applyVariationTopUp(
+          topUp.id,
+          approvedVariationOf(pending, APPLIED_AT),
+          preconditionOf("grabbed", pending),
+          topUpEntries(job.id, 1_500, 80),
+          APPLIED_AT,
+        ),
+      ).toBeDefined();
+      expect(
+        await repo.markTopUpRefunded(topUp.id, "re_revert_variation"),
+      ).toBe(true);
+
+      expect(await repo.revertTopUpRefund(topUp.id)).toBe(true);
+
+      expect(await repo.getTopUp(topUp.id)).toMatchObject({
+        status: "applied",
+        appliedAt: APPLIED_AT,
+      });
+      expect(await repo.getTopUp(topUp.id)).not.toHaveProperty(
+        "refundReference",
+      );
+    });
+
+    /**
+     * 不该被撤回的几种补付：各造一笔，返回它的 id。前三种不是 refunded；
+     * 后两种是 refunded 但从没生效过（applied_at 为空）——钱没进过账，
+     * 撤回会让它被当成已生效的补付，之后的 Abandonment 多退一次。
+     */
+    const notRevertible = [
+      {
+        name: "applied（没标过）",
+        status: "applied",
+        neverEffective: false,
+        build: async () => (await appliedPriceChangeTopUp(repo, 20)).topUp.id,
+      },
+      {
+        name: "pending（还没付款）",
+        status: "pending",
+        neverEffective: false,
+        build: async () => (await openJobWithPriceChangeTopUp(repo, 21)).topUp.id,
+      },
+      {
+        name: "void（生效前作废）",
+        status: "void",
+        neverEffective: false,
+        build: async () => {
+          const { topUp } = await openJobWithPriceChangeTopUp(repo, 22);
+          expect(await repo.voidTopUp(topUp.id)).toBe(true);
+          return topUp.id;
+        },
+      },
+      {
+        name: "没生效过的 refunded（pending 直接转）",
+        status: "refunded",
+        neverEffective: true,
+        build: async () => {
+          const { topUp } = await openJobWithPriceChangeTopUp(repo, 23);
+          expect(await repo.markTopUpRefunded(topUp.id, "re_never_1")).toBe(
+            true,
+          );
+          return topUp.id;
+        },
+      },
+      {
+        name: "没生效过的 refunded（生效前作废的 void 转的）",
+        status: "refunded",
+        neverEffective: true,
+        build: async () => {
+          const { topUp } = await openJobWithPriceChangeTopUp(repo, 24);
+          expect(await repo.voidTopUp(topUp.id)).toBe(true);
+          expect(await repo.markTopUpRefunded(topUp.id, "re_never_2")).toBe(
+            true,
+          );
+          return topUp.id;
+        },
+      },
+    ] as const;
+
+    it.each(notRevertible)(
+      "revertTopUpRefund：$name 返回 false、整行不变（#3952）",
+      async ({ build, status, neverEffective }) => {
+        const id = await build();
+        const before = await repo.getTopUp(id);
+        // 夹具自查：状态如名字所说；没生效过的确实没有 appliedAt 这个键
+        expect(before).toMatchObject({ status });
+        if (neverEffective) {
+          expect(before).not.toHaveProperty("appliedAt");
+        }
+
+        expect(await repo.revertTopUpRefund(id)).toBe(false);
+
+        expect(await repo.getTopUp(id)).toEqual(before);
+      },
+    );
+
+    it("revertTopUpRefund：id 不存在返回 false（#3952）", async () => {
+      expect(await repo.revertTopUpRefund("missing-top-up")).toBe(false);
+    });
+
+    it("同一笔生效过的 refunded 补付并发两次 revertTopUpRefund：恰好一次撤回，之后是 applied、没有退款凭据（#3952）", async () => {
+      const { topUp } = await appliedPriceChangeTopUp(repo, 13);
+      expect(await repo.markTopUpRefunded(topUp.id, "re_revert_race")).toBe(
+        true,
+      );
+
+      const results = await Promise.all([
+        repo.revertTopUpRefund(topUp.id),
+        repo.revertTopUpRefund(topUp.id),
+      ]);
+
+      // 恰好一次成功（写法同 settleJobPayment 的并发用例）
+      expect(results.filter((r) => r === true)).toHaveLength(1);
+      expect(results.filter((r) => r === false)).toHaveLength(1);
+      expect(await repo.getTopUp(topUp.id)).toMatchObject({
+        status: "applied",
+        appliedAt: APPLIED_AT,
+      });
+      expect(await repo.getTopUp(topUp.id)).not.toHaveProperty(
+        "refundReference",
+      );
+    });
+
     it("applyTopUpPriceChange 成功：Job 改成 newPrice、两笔分录落账、Top-up 转 applied，三件事一起落；重复生效返回 undefined 且不再记账", async () => {
       const { job, topUp } = await openJobWithPriceChangeTopUp(repo, 1);
       const entries = topUpEntries(job.id);
@@ -9363,6 +9577,8 @@ export function repositoryContract(
         expect(await repo.findJobIdByPaymentIntent(value)).toBeUndefined();
         expect(await repo.voidTopUp(value)).toBe(false);
         expect(await repo.markTopUpRefunded(value, "re_topup_x")).toBe(false);
+        // 撤回 refunded 同口径（#3952）
+        expect(await repo.revertTopUpRefund(value)).toBe(false);
         expect(
           await repo.applyTopUpPriceChange(
             value,
