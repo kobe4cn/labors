@@ -521,15 +521,25 @@ npx tsx scripts/bench-grab.ts --workers 200 --servers 2 --rounds 3 --keep-alive 
   口不对。
 
 本地经新入口复测：构建和运行两边的 `APP_ORIGIN` 都等于 `--target` 的
-origin，手动起实例要显式带 `NODE_ENV=production`（`npm run start` 不读
-也不设它），其余环境变量照 `scripts/bench-grab.ts` 里起服务进程的那一
-段给。实例起好后在另一个终端跑脚本，`DATABASE_URL`、`SESSION_SECRET`
-与实例相同：
+origin。手动起实例要显式带 `NODE_ENV=production`（`npm run start` 不读
+也不设它）和 `HOST=127.0.0.1`（不配会监听全部网卡）。实例和脚本连同一
+个压测专用库、用同一个 `SESSION_SECRET`：实例读 `DATABASE_URL`，脚本
+给 `E2E_DATABASE_URL` 并用 `E2E_REUSE_DB` 点名它（见下面「清库护
+栏」）；库新建一个空库就行，表由脚本跑 migration 建。启动检查必填、
+抢单又用不到的项（`AWS_SMS_*`、`ADDRESSFINDER_KEY` /
+`ADDRESSFINDER_SECRET`、`GOOGLE_TRANSLATE_API_KEY`、`STRIPE_*`、
+`S3_*`）给假值，`BANK_ACCOUNT_ENCRYPTION_KEYS` 给一把格式合法的密
+钥，值照 `scripts/bench-grab.ts` 里起服务进程的那一段（上游地址
+`*_API_BASE` 不用配，压测不调它们）。`PAYMENT_GATEWAY`、
+`SMS_ALLOWLIST` 显式置空：生产设了非空值拒绝启动，而 shell 里没有的
+变量，实例会去读宿主机的 `.env`。实例起好后在另一个终端跑脚本：
 
 ```sh
 APP_ORIGIN=http://127.0.0.1:3000 npm run build
-NODE_ENV=production PORT=3000 APP_ORIGIN=http://127.0.0.1:3000 npm run start
-npx tsx scripts/bench-grab.ts --target http://127.0.0.1:3000 --rounds 3 --keep-alive on --idle-ms 6000
+NODE_ENV=production HOST=127.0.0.1 PORT=3000 APP_ORIGIN=http://127.0.0.1:3000 \
+  DATABASE_URL='<压测库连接串>' SESSION_SECRET='<一把密钥>' npm run start
+E2E_DATABASE_URL='<压测库连接串>' E2E_REUSE_DB='<压测库名>' SESSION_SECRET='<同一把密钥>' \
+  npx tsx scripts/bench-grab.ts --target http://127.0.0.1:3000 --rounds 3 --keep-alive on --idle-ms 6000
 ```
 
 **清库护栏**（#3900）：`bench-grab.ts`、`bench-worker-jobs.ts`、
