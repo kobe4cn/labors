@@ -1,8 +1,10 @@
-// 主链路 e2e 三个文件共用的常量与 helper（#3974，#3280 拆 2）。
+// 主链路 e2e 四个文件共用的常量与 helper（#3974、#3975，#3280 拆 2、3）。
 //
-// 原来的 main-flow.spec.ts 按用例顺序切成三个 spec：
+// 原来的 main-flow.spec.ts 按用例顺序切成四个 spec：
 // - main-flow-1-public-publish-org.spec.ts：原第 1–52 条用例
-// - main-flow-2-4-core.spec.ts：原第 53–327 条（后续子议题继续拆）
+// - main-flow-2-first-job-grab-chat.spec.ts：原第 53–163 条（第一张 Job 的
+//   发布、抢单、通知、聊天）
+// - main-flow-3-4-core.spec.ts：原第 164–327 条（核心流程）
 // - main-flow-5-warranty-identity-audit.spec.ts：原第 328–387 条
 // 两个以上文件用到的手机号常量、顶层 helper 和 describe 级 helper 搬到这里；
 // 只在一个文件里用的留在各自的 spec。
@@ -56,6 +58,12 @@ export async function demoOrganization() {
     throw new Error("seed 没建出演示 Organization（#1316）");
   }
   return demoOrg;
+}
+
+/** 演示 Organization 的付款方式页路径。 */
+export async function demoOrganizationPaymentMethodPath(): Promise<string> {
+  const demoOrg = await demoOrganization();
+  return `/requester/organizations/${demoOrg.id}/payment-method`;
 }
 
 /**
@@ -121,7 +129,7 @@ export async function ledgerFinance(page: Page): Promise<Page> {
   if (!page.url().includes("/login")) {
     return page;
   }
-  // 先查再建：三个文件连跑时前面的文件已经建过这个账号，再建会撞
+  // 先查再建：四个文件连跑时前面的文件已经建过这个账号，再建会撞
   // users_phone_unique。
   if (
     (await repo.getUserByPhone(LEDGER_FINANCE_OPERATOR_PHONE)) ===
