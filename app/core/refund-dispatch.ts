@@ -537,11 +537,10 @@ export function refundDispatchRule(deps: {
         );
         return { kind: "unknown" };
       }
-      const ownRefund = gatewayRefunds.find(
-        (refund) =>
-          refund.ledgerEntryId === entry.id &&
-          refund.paymentIntentId === paymentIntentId &&
-          (refund.status === "succeeded" || refund.status === "pending"),
+      const ownRefund = findOwnGatewayRefund(
+        gatewayRefunds,
+        entry.id,
+        paymentIntentId,
       );
       if (ownRefund === undefined) {
         return {
@@ -810,11 +809,10 @@ export function refundDispatchRule(deps: {
       // refund-ledger 会按「失败的落库退款」把金额减掉，账上已退被少算、
       // 同一 PI 后面的分录可能被误判一致。对不上时它决定告警的
       // ownRefundFound，一致时它是补落的 reference
-      const ownRefund = gatewayRefunds.find(
-        (refund) =>
-          refund.ledgerEntryId === entry.id &&
-          refund.paymentIntentId === paymentIntentId &&
-          (refund.status === "succeeded" || refund.status === "pending"),
+      const ownRefund = findOwnGatewayRefund(
+        gatewayRefunds,
+        entry.id,
+        paymentIntentId,
       );
       if (gatewayTotal !== refundedOnLedger + toRefund) {
         // 对不上：写差额记录终止重试，交人工。告警放在差额写成之后
@@ -1917,6 +1915,25 @@ function advanceReplayHold(
     },
     alert: false,
   };
+}
+
+/**
+ * 网关退款列表里本分录自家发的有效退款（#1474）：metadata 带这条分录的
+ * id、挂在本 PaymentIntent 上、状态是 succeeded / pending。幂等键过期后的
+ * 重放核对与重试超限的核对（#3635）共用这一个认法——已 failed / canceled
+ * 的自家退款不认，理由见 reconcileAlreadyCompleted
+ */
+function findOwnGatewayRefund(
+  gatewayRefunds: readonly GatewayRefundInfo[],
+  ledgerEntryId: string,
+  paymentIntentId: string,
+): GatewayRefundInfo | undefined {
+  return gatewayRefunds.find(
+    (refund) =>
+      refund.ledgerEntryId === ledgerEntryId &&
+      refund.paymentIntentId === paymentIntentId &&
+      (refund.status === "succeeded" || refund.status === "pending"),
+  );
 }
 
 /** 错误类型名（Error 取 name，非 Error 取 typeof）：日志不打 message，可能含隐私。 */
