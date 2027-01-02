@@ -1000,6 +1000,14 @@ const GRAB_RUNBOOK_ITEMS = [
     item: "经新入口复测的命令",
     text: "npx tsx scripts/bench-grab.ts --target http://127.0.0.1:3000 --rounds 3 --keep-alive on --idle-ms 6000",
   },
+  {
+    item: "命令行内联 SESSION_SECRET 只适用于本地假密钥",
+    text: "命令里内联写`SESSION_SECRET=...`只适用于本地假密钥",
+  },
+  {
+    item: "真实密钥先从不进 shell 历史的地方导出再跑脚本",
+    text: "read -rs SESSION_SECRET && export SESSION_SECRET",
+  },
 ] as const;
 
 function missingGrabRunbookItems(section: string): string[] {

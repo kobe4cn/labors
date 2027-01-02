@@ -596,6 +596,18 @@ E2E_DATABASE_URL='<压测库连接串>' E2E_REUSE_DB='<压测库名>' SESSION_SE
   npx tsx scripts/bench-grab.ts --target http://127.0.0.1:3000 --rounds 3 --keep-alive on --idle-ms 6000
 ```
 
+上面命令里内联写 `SESSION_SECRET=...` 只适用于本地假密钥：内联的值会留
+在 shell 历史里。打真实目标（如经 UAT / 生产 ALB 的人工复测）时用的是目
+标环境的真实密钥，要先从不进历史的地方导出，命令里不再内联它。例如手
+动输入（`read -s` 不回显，输入的值不进历史），或者从 secret 管理工具取
+值后 `export`：
+
+```sh
+read -rs SESSION_SECRET && export SESSION_SECRET
+E2E_DATABASE_URL='<压测库连接串>' E2E_REUSE_DB='<压测库名>' \
+  npx tsx scripts/bench-grab.ts --target https://<目标域名> --rounds 3 --keep-alive on --idle-ms 6000
+```
+
 **清库护栏**（#3900）：`bench-grab.ts`、`bench-worker-jobs.ts`、
 `bench-requester-lists.ts` 和 `bench-scheduler-bonus.ts` 连到的实例上
 会建临时库或清空当前库、跑 migration、插入成批的测试数据，所以连库之
