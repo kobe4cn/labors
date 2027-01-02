@@ -5411,7 +5411,7 @@ describePg("网关外退款后取消：三处金额一致（PG，#3719）", () =
       payments,
     );
     // 开轮时网关外退款 E 还是 pending（事件先到、没确认）：封顶口径里
-    // pending 也算已退，三条分录都退不出去钱
+    // pending 也算已退，三条分录都退不满、各落一条差额
     await repo.recordGatewayRefundEvent({
       refundId: "re_external_3979",
       paymentIntentId: intentId,
@@ -5466,7 +5466,7 @@ describePg("网关外退款后取消：三处金额一致（PG，#3719）", () =
     const payfeeEntry = (await repo.listLedgerEntriesForJob(job.id)).find(
       (entry) => entry.memo === "Refund Payment Fee",
     );
-    // 三条分录都退不出钱，差额 4030 / 600 / 370 合计 5000，正好被 E 吸收
+    // 价格行只退出 7970，三条分录的差额 4030 / 600 / 370 合计 5000，正好被 E 吸收
     expect(payments.refunds.map((refund) => refund.amount)).toEqual([7_970]);
     expect(
       (await repo.listGatewayRefundOutcomes([job.id])).shortfalls
