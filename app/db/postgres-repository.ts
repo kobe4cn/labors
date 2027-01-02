@@ -310,6 +310,42 @@ function pendingRefundEntryConditions(): SQL | undefined {
   );
 }
 
+/**
+ * claimJobRefundedNotice 的 reference 条件（#3985）：库里这个 Job 未作废
+ * 的 reference（gateway_refunds 与 gateway_refund_parts 两张表，union 去重）
+ * 必须与传入集合完全一致。两个方向各一个集合差——哪一边多出退款号，
+ * 对应的 not exists 就不成立、占位语句不插行。集合差交给 PG 自己的集合
+ * 运算：不在 JS 里排序后和 array_agg 比，PG 的排序规则可能和 JS 不一致。
+ * references 原样绑定，重复、顺序都不影响（集合差自带去重）；空数组合法
+ * （unnest 出零行，按空集比）。
+ */
+function registeredReferenceConditions(
+  jobId: string,
+  references: readonly string[],
+): SQL {
+  const refunds = schema.gatewayRefunds;
+  const parts = schema.gatewayRefundParts;
+  const expected = sql`(select unnest(${sql.param(references)}::text[]))`;
+  return sql`
+    and not exists (
+      (select ${refunds.reference} from ${refunds}
+        where ${refunds.jobId} = ${jobId} and ${refunds.voidedAt} is null
+       union
+       select ${parts.reference} from ${parts}
+        where ${parts.jobId} = ${jobId} and ${parts.voidedAt} is null)
+      except ${expected}
+    )
+    and not exists (
+      ${expected}
+      except
+      (select ${refunds.reference} from ${refunds}
+        where ${refunds.jobId} = ${jobId} and ${refunds.voidedAt} is null
+       union
+       select ${parts.reference} from ${parts}
+        where ${parts.jobId} = ${jobId} and ${parts.voidedAt} is null)
+    )`;
+}
+
 function jobFromRow(row: JobRow): Job {
   const job: Job = {
     id: row.id,
@@ -4595,7 +4631,10 @@ export class PostgresRepository implements Repository {
       );
   }
 
-  async claimJobRefundedNotice(jobId: string): Promise<string | null> {
+  async claimJobRefundedNotice(
+    jobId: string,
+    expectedReferences?: readonly string[],
+  ): Promise<string | null> {
     // 一条语句完成（#3432）：取该 Job 当前 seq 最大的退款分录（只有形状
     // 条件加 job_id）当键，带「还有待派发分录就不插」的 not exists，主键
     // (job_id, last_entry_id) 原子去重，同键并发只有一方插入成功。判断
@@ -4603,6 +4642,17 @@ export class PostgresRepository implements Repository {
     // 分录插开。子查询不取别名：内外层都叫 ledger_entries，条件里的列
     // 名限定到最近的同名表，内层条件自然落在待派发的那一行上；内外层
     // 用 jobId 参数关联，不需要引用外层列
+    //
+    // reference 条件（#3985，registeredReferenceConditions）：传了集合时
+    // 加进同一条语句，和待派发判断用同一个快照——调用方读集合与这次占位
+    // 之间提交进来的登记，这里一定看得到、占不到位，不会按旧集合提前发。
+    // 占不到位就是这一轮漏发：已接受的代价，宁可漏发不可提前发。数组用
+    // 一个 text[] 绑定参数（同 inTextArray）。undefined 在 sql 模板里是
+    // 空片段：不传时语句与以前完全一样（派发轮末不传）
+    const referenceConditions =
+      expectedReferences === undefined
+        ? undefined
+        : registeredReferenceConditions(jobId, expectedReferences);
     const inserted = await this.db.execute(sql`
       insert into ${schema.jobRefundedNotices} (job_id, last_entry_id, created_at)
       select ${schema.ledgerEntries.jobId}, ${schema.ledgerEntries.id}, now()
@@ -4614,6 +4664,7 @@ export class PostgresRepository implements Repository {
               where ${schema.ledgerEntries.jobId} = ${jobId}
                 and ${pendingRefundEntryConditions()}
           )
+          ${referenceConditions}
         order by ${schema.ledgerEntries.seq} desc
         limit 1
       on conflict do nothing

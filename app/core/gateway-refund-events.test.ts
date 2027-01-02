@@ -1072,7 +1072,7 @@ describe("recordGatewayRefundEvent：网关外退款确认成功、差额被全�
     // 另一笔网关外退款 10.00 确认：差额被吸收完，这时才发一条
     await push(setup, { refundId: "re_ext_2", amount: 1_000, status: "succeeded", at: T4 });
     expect(notified(setup)).toEqual(oneNotice(setup));
-    expect(claim.mock.calls).toEqual([[setup.jobId]]);
+    expect(claim.mock.calls).toEqual([[setup.jobId, ["re_1"]]]);
     expect(errorSpy).not.toHaveBeenCalled();
   });
 
@@ -1264,8 +1264,12 @@ describe("recordGatewayRefundEvent：网关外退款确认成功、差额被全�
     ]);
 
     // 两边都过了判断、都去占位（否则下面「只发一条」可能只是因为有一边
-    // 根本没走到占位）；两个事件照常落库
-    expect(claim.mock.calls).toEqual([[setup.jobId], [setup.jobId]]);
+    // 根本没走到占位），带的都是各自第 1 步读出的 reference 集合（#3985）；
+    // 两个事件照常落库
+    expect(claim.mock.calls).toEqual([
+      [setup.jobId, ["re_1", "re_2"]],
+      [setup.jobId, ["re_1", "re_2"]],
+    ]);
     expect(
       (await setup.repo.listGatewayRefundEvents()).map((event) => [
         event.refundId,
@@ -1282,6 +1286,137 @@ describe("recordGatewayRefundEvent：网关外退款确认成功、差额被全�
     // 占位已被占：之后任何入口都不再发
     expect(await setup.repo.claimJobRefundedNotice(setup.jobId)).toBeNull();
     expect(await setup.repo.listFailedJobRefundedNotices(10)).toEqual([]);
+  });
+
+  // #3985：webhook 入口不进 exclusive("advance") 锁，「读已登记的退款号」
+  // 与「占位」之间，财务可能把一笔 succeeded 的网关外退款 E 登记到另一条
+  // 待派发分录上。E 的钱记到了那条分录上、不能再当额度吸收差额，入口
+  // 手上却是登记前读出的 reference，照它判「差额已吸收」会提前发（E 之
+  // 外同一 PI 上还有在途的 F，F 失败时就是误报）。两个入口都把读出的
+  // reference 集合带进占位：集合对不上就不占位、不发，这一轮漏发。
+  describe("读 reference 与占位之间财务登记了网关外退款：不占位、不发（#3985）", () => {
+    /** 一条 amount 的待派发退款分录（财务把 E 登记到它上面）。 */
+    async function appendPendingEntry(setup: Setup, amount: Cents) {
+      return setup.repo.appendLedgerEntry({
+        at: T1,
+        from: `SECURED:${setup.jobId}`,
+        to: "REQUESTER:r1",
+        amount,
+        jobId: setup.jobId,
+        memo: "Refund Secured Amount",
+      });
+    }
+
+    /** 同一 PaymentIntent 上另一笔网关外退款 F：还在 pending。 */
+    async function pushPendingExternal(setup: Setup) {
+      await push(setup, {
+        refundId: "re_ext_pending",
+        amount: 500,
+        status: "pending",
+        at: T2,
+      });
+    }
+
+    /**
+     * 造 #3985 的窗口：spy 占位，第一次调用原实现之前先把网关外退款 E
+     * （re_ext，30.00，入口读到时还没登记）登记到 entry 上——财务登记
+     * 恰好提交在入口「读 reference」与「占位」之间。之后登记已提交、
+     * X 不再待派发：没有 reference 条件的话占位成功、通知提前发。
+     *
+     * 登记结果记在返回的 registration 上，由用例在外面断言：入口把通知
+     * 这一步的抛错吞掉，写在 spy 里的断言失败不会直接让用例变红；而且
+     * 登记没落库的话 X 还待派发，「不发」就只是被待派发条件挡下。
+     */
+    function registerEBeforeClaim(setup: Setup, entry: LedgerEntry) {
+      const claim = setup.repo.claimJobRefundedNotice.bind(setup.repo);
+      const registration = { ok: false };
+      const spy = vi
+        .spyOn(setup.repo, "claimJobRefundedNotice")
+        .mockImplementationOnce(async (jobId, references) => {
+          registration.ok = (
+            await setup.repo.registerExternalRefund({
+              ledgerEntryId: entry.id,
+              jobId,
+              paymentIntentId: "pi_1",
+              amount: 3_000,
+              refundId: "re_ext",
+              reason: "Stripe 后台手工退的款",
+              operatorId: "operator-1",
+              at: T3,
+            })
+          ).ok;
+          return claim(jobId, references);
+        });
+      return { spy, registration };
+    }
+
+    it("网关外入口：E 确认成功的事件走到占位前 E 被登记到另一条分录上，不发 jobRefunded、不写占位", async () => {
+      const setup = await seedShortfallJob();
+      // 分录 X（30.00，待派发）
+      const other = await appendPendingEntry(setup, 3_000);
+      await pushPendingExternal(setup);
+      const { spy: claim, registration } = registerEBeforeClaim(setup, other);
+
+      // E（re_ext）确认成功 30.00：入口读到差额 30.00 被 E 全部吸收
+      await push(setup, { amount: 3_000, status: "succeeded", at: T3 });
+
+      // 窗口里的登记确实落了库；入口把第 1 步读出的 reference 集合
+      // （只有 re_1）带进了占位
+      expect(registration.ok).toBe(true);
+      expect(claim.mock.calls).toEqual([[setup.jobId, ["re_1"]]]);
+      expect(notified(setup)).toEqual([]);
+      expect(errorSpy).not.toHaveBeenCalled();
+      // 占位没写：登记之后已登记的是 re_1 + re_ext，之后的事件读到的
+      // 就是这一份，带它仍占得到位——不会被当成「已占过」而永远漏发
+      expect(
+        await setup.repo.claimJobRefundedNotice(setup.jobId, ["re_1", "re_ext"]),
+      ).toBe(other.id);
+    });
+
+    it("平台入口：平台退款确认成功的事件走到占位前，吸收差额的网关外退款被登记到另一条分录上，不发 jobRefunded、不写占位", async () => {
+      const setup = await seedShortfallJob();
+      // 平台退款 re_2（第二条分录 5.00）先 pending
+      const second = await appendMoreRefundEntry(setup, "r1");
+      await setup.repo.recordGatewayRefund({
+        ledgerEntryId: second.id,
+        jobId: setup.jobId,
+        paymentIntentId: "pi_1",
+        amount: 5_000,
+        reference: "re_2",
+      });
+      await recordGatewayRefundEvent(
+        { repo: setup.repo, notify: setup },
+        notice({ refundId: "re_2", ledgerEntryId: second.id, status: "pending", at: T2 }),
+      );
+      // E（re_ext）确认成功 30.00 先到：那时分录 X 还待派发，网关外
+      // 入口占不到位、不发
+      const other = await appendPendingEntry(setup, 3_000);
+      await pushPendingExternal(setup);
+      await push(setup, { amount: 3_000, status: "succeeded", at: T3 });
+      expect(notified(setup)).toEqual([]);
+      const { spy: claim, registration } = registerEBeforeClaim(setup, other);
+
+      // re_2 确认成功：平台入口读到差额 30.00 被 E 全部吸收
+      await recordGatewayRefundEvent(
+        { repo: setup.repo, notify: setup },
+        notice({ refundId: "re_2", ledgerEntryId: second.id, status: "succeeded", at: T4 }),
+      );
+
+      // 窗口里的登记确实落了库；入口把第 1 步读出的 reference 集合
+      // （re_1、re_2）带进了占位
+      expect(registration.ok).toBe(true);
+      expect(claim.mock.calls).toEqual([[setup.jobId, ["re_1", "re_2"]]]);
+      expect(notified(setup)).toEqual([]);
+      expect(errorSpy).not.toHaveBeenCalled();
+      // 占位没写：用登记之后的集合仍占得到位
+      expect(
+        await setup.repo.claimJobRefundedNotice(setup.jobId, [
+          "re_1",
+          "re_2",
+          "re_ext",
+        ]),
+      ).toBe(other.id);
+    });
   });
 
   it("同 Job 另一笔平台退款已 failed（还没作废重派）：网关外退款确认成功也不发，只留原有的失败告警", async () => {
@@ -1509,7 +1644,7 @@ describe("recordGatewayRefundEvent：网关外退款确认成功、差额被全�
     await push(setup, { amount: 3_000, status: "succeeded", at: T3 });
     expect(findByIntent.mock.calls).toEqual([["pi_1"]]);
     expect(external).toHaveBeenCalledWith(["pi_1"]);
-    expect(claim.mock.calls).toEqual([[setup.jobId]]);
+    expect(claim.mock.calls).toEqual([[setup.jobId, ["re_1"]]]);
     // 重放：状态已是 succeeded，不再查
     await push(setup, { amount: 3_000, status: "succeeded", at: T3 });
     expect(findByIntent).toHaveBeenCalledTimes(1);
