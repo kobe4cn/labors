@@ -3,8 +3,9 @@
 // 1) 发单不用共享种子 Requester：app/db/seed.ts 的 ACCOUNTS 里的 Requester
 //    （requester-1）整场 e2e 共享，它名下多一张单、收件箱多一条通知，就会让
 //    排在后面的用例（main-flow「我的工单」空状态、收件箱「恰好一条」等）
-//    断言失败。除主链路 main-flow.spec.ts（种子账号的主人，PROJECT.md「e2e」）
-//    外，spec 发单要用本文件专用的 Requester（照
+//    断言失败。除主链路 main-flow-*.spec.ts（种子账号的主人，PROJECT.md
+//    「e2e」；#3974 起拆成多个文件，按 main-flow- 前缀匹配）外，spec 发单
+//    要用本文件专用的 Requester（照
 //    external-refund-cancel-consistency.spec.ts 现建账号）。识别方式：调用
 //    名字以 publish 开头的函数（e2e/support/flow.ts 的 publishE2eJob、
 //    publishE2eJobInWindow 等，都是第一个参数传 requesterId），第一个参数是
@@ -29,8 +30,11 @@ import { stripComments } from "./ui/raw-colors";
 
 const e2eDir = fileURLToPath(new URL("../e2e/", import.meta.url));
 
-/** 种子账号的主人：主链路场景，本来就以种子账号走全流程。 */
-const SEED_REQUESTER_OWNER = "main-flow.spec.ts";
+/**
+ * 种子账号的主人：主链路场景，本来就以种子账号走全流程。#3974 起主链路拆成
+ * 多个文件，按前缀匹配。
+ */
+const SEED_REQUESTER_OWNER_PREFIX = "main-flow-";
 
 const SEED_REQUESTER_IDS = ACCOUNTS.filter((a) => a.role === "requester").map(
   (a) => a.id,
@@ -150,7 +154,11 @@ describe("e2e 约定：发单不用共享种子 Requester", () => {
 
   it("除 main-flow 与豁免清单外，spec 不以种子 Requester 身份发单", () => {
     const violations = specs()
-      .filter((s) => s.name !== SEED_REQUESTER_OWNER && !SEED_REQUESTER_EXEMPT.has(s.name))
+      .filter(
+        (s) =>
+          !s.name.startsWith(SEED_REQUESTER_OWNER_PREFIX) &&
+          !SEED_REQUESTER_EXEMPT.has(s.name),
+      )
       .flatMap((s) =>
         seedRequesterPublishes(s.code, SEED_REQUESTER_IDS).map((hit) => `e2e/${s.name}:${hit}`),
       );

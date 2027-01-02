@@ -1091,7 +1091,7 @@ describe("代码约定：测试不按真实日历年算日期（#3859）", () =>
     // 防扫描空过：扫到了 app 单测、e2e spec 与 e2e/support；豁免文件在范围内。
     const paths = files.map((file) => file.path);
     expect(paths).toContain("app/conventions.test.ts");
-    expect(paths).toContain("e2e/main-flow.spec.ts");
+    expect(paths).toContain("e2e/main-flow-1-public-publish-org.spec.ts");
     for (const key of CALENDAR_YEAR_ARITHMETIC_EXEMPT.keys()) {
       expect(paths, key).toContain(key);
     }
