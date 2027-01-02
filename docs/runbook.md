@@ -1634,7 +1634,9 @@ refund dispatch failed for entry <entryId> (job <jobId>, paymentIntent <paymentI
     钱没退出去，转成失败——落一条合成号的记录和 platform/failed 事件，
     进运营 Refunds 页，并打上面「告警 `[ops-alert] refund-failed`」
     （退款号以 `retry_exhausted_` 开头）。核对这一步自己抛错的，这一轮
-    什么都不落，一小时后再调一次 Stripe。
+    什么都不落，只多打一行
+    `refund retry exhausted reconcile failed for entry <entryId> (job <jobId>, paymentIntent <paymentIntentId>): <错误名>`，
+    一小时后再调一次 Stripe，调得通了才核对。
   - Stripe 调用抛错时钱可能其实已经退出去、已退金额不确定，所以本轮
     同一 PaymentIntent 剩下的分录直接跳过——不调网关、不打日志，每个
     PaymentIntent 每轮只有这一行。
