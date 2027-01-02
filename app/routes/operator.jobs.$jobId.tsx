@@ -28,6 +28,11 @@ import { formatDateTime, formatTimeWindow } from "../i18n/datetime";
 import { formatExactDistance } from "../i18n/distance-format";
 import { getLang } from "../i18n/lang.server";
 import { formatNzd } from "../i18n/money";
+import {
+  eventActorLabel,
+  loadUserLookup,
+  type UserLookup,
+} from "../operator/event-actor";
 import { loadOperatorJobDetail } from "../operator/job-detail";
 import type {
   CancelMoney,
@@ -35,7 +40,7 @@ import type {
   OperatorJobEvent,
 } from "../operator/job-event-timeline";
 import type { LocationCheckView } from "../operator/dispute-evidence";
-import { loadUserNames, userDisplayName } from "../operator/user-names";
+import { userDisplayName } from "../operator/user-names";
 import { Card, CardTitle } from "../ui/card";
 import { DataTable, type DataTableColumn } from "../ui/data-table";
 import { PageHeader } from "../ui/page-header";
@@ -313,7 +318,7 @@ function actorPerson(
   lang: Lang,
   event: OperatorActorEvent,
   organizationName: string | null,
-  userName: (id: string) => string,
+  lookup: UserLookup,
 ): string {
   if ("system" in event) {
     return t(lang, "operator.jobDetail.events.person.system");
@@ -324,7 +329,7 @@ function actorPerson(
   ) {
     return organizationName;
   }
-  return userName(event.actorId);
+  return lookup.name(event.actorId);
 }
 
 export async function loader({ request, params }: Route.LoaderArgs) {
@@ -368,16 +373,18 @@ export async function loader({ request, params }: Route.LoaderArgs) {
         };
   // 事件记录（#2821/#3024/#3023）：相关人的名字一次批量取（getUsersByIds，
   // 查库次数不随事件数增长，#1396）——Worker 事件的相关人、Dispute /
-  // 返修事件的操作人（#3024）与重新放出的发单方（R5-03；打回行的相关人
-  // 也是发单方，#3327，但它就是下方 placedBy 那一路，不重复收集），
-  // 时间在服务端格式化成串。
-  const userName = await loadUserNames(
+  // 返修事件的操作人（#3024）、打回行动手的那位 Member（#3797：打回记录
+  // 上的 rejectedBy，旧数据没有）与重新放出的发单方（R5-03；打回行的
+  // 发单方就是下方 placedBy 那一路，不重复收集），时间在服务端格式化成串。
+  const lookup = await loadUserLookup(
     repo,
     detail.events.flatMap((event) => {
       if ("workerId" in event) {
         return [event.workerId];
       }
-      if ("actorId" in event) {
+      // 打回行的 actorId 可选（旧数据没有）：没有时不收集，不往查找表里
+      // 塞 undefined。
+      if ("actorId" in event && event.actorId !== undefined) {
         return [event.actorId];
       }
       if (event.kind === "reopened") {
@@ -413,7 +420,7 @@ export async function loader({ request, params }: Route.LoaderArgs) {
       if (event.by === "system") {
         person = t(lang, "operator.jobDetail.events.cancel.bySystem");
       } else if (event.by === "worker") {
-        person = userName(event.workerId);
+        person = lookup.name(event.workerId);
       } else if (organizationName !== null) {
         person = organizationName;
       }
@@ -438,13 +445,17 @@ export async function loader({ request, params }: Route.LoaderArgs) {
       };
     }
     if (event.kind === "rejected") {
-      // 打回的相关人是发单方（#3327）：打回是发单方的动作；Organization
-      // 名下的单显示 Organization 名（byUserId 是下单 Member，口径同
-      // accepted 行），个人单显示下单人。
+      // 打回的相关人是发单方（#3327）：打回是发单方的动作。Organization
+      // 名下的单按打回记录上的操作成员显示「成员显示名 · 企业名」（#3797，
+      // ACC-021：rejectedBy 是动手的那位 Member，不一定是发布人）；旧数据
+      // 没有留痕、或那位用户已不存在时回落企业名，不猜具体成员。个人单
+      // 照旧显示下单人（eventActorLabel 对个人单返回 undefined）。
       return {
         label,
         time: formatDateTime(event.at, lang),
-        person: organizationName ?? placedByName,
+        person:
+          eventActorLabel(event.actorId, organizationName, lookup) ??
+          placedByName,
         detail: detailText,
       };
     }
@@ -465,11 +476,11 @@ export async function loader({ request, params }: Route.LoaderArgs) {
     // reopenedBy 字段，不猜具体成员）。
     let person: string | null;
     if ("workerId" in event) {
-      person = userName(event.workerId);
+      person = lookup.name(event.workerId);
     } else if (event.kind === "reopened") {
-      person = organizationName ?? userName(event.byUserId);
+      person = organizationName ?? lookup.name(event.byUserId);
     } else {
-      person = actorPerson(lang, event, organizationName, userName);
+      person = actorPerson(lang, event, organizationName, lookup);
     }
     return {
       label,

@@ -978,8 +978,13 @@ describe("/operator/jobs/:jobId loader：事件记录下发（#2821）", () => {
   const T_SUBMIT_2 = new Date("2027-01-10T00:00:00Z");
 
   /** 提交 → 打回一次 → 重交（覆盖 evidence）→ 按 acceptedAt 验收。
-   * snapshotAt 给出时打回带上那一版的提交时刻快照（#3327）。 */
-  async function seedRejectedAndAccepted(acceptedAt: Date, snapshotAt?: Date) {
+   * snapshotAt 给出时打回带上那一版的提交时刻快照（#3327）；rejectedBy
+   * 给出时打回记录带操作成员（#3796 起生产都写，个人单是发单人本人）。 */
+  async function seedRejectedAndAccepted(
+    acceptedAt: Date,
+    snapshotAt?: Date,
+    rejectedBy?: string,
+  ) {
     const repo = state.repo!;
     await repo.createUser({
       id: "worker-1",
@@ -1007,6 +1012,7 @@ describe("/operator/jobs/:jobId loader：事件记录下发（#2821）", () => {
             photoRefs: ["rejection-1"],
             rejectedAt: T_REJECT,
             ...(snapshotAt === undefined ? {} : { evidenceSubmittedAt: snapshotAt }),
+            ...(rejectedBy === undefined ? {} : { rejectedBy }),
           },
         ],
       },
@@ -1045,19 +1051,57 @@ describe("/operator/jobs/:jobId loader：事件记录下发（#2821）", () => {
       "Accepted",
     ]);
     // 打回是发单方的动作：相关人与验收行同口径（发单方），不再是 Worker。
-    const rejected = data.events.find((row) => row.label === "Rework requested");
-    expect(rejected?.person).toBe("Requester 1");
-    expect(rejected?.time).toBe("9 Jan 2027, 7:00 pm");
+    // 先断言打回行存在且唯一，后面的否定断言才不空过（#1101）。
+    const rejectedRows = data.events.filter(
+      (row) => row.label === "Rework requested",
+    );
+    expect(rejectedRows).toHaveLength(1);
+    const rejected = rejectedRows[0]!;
+    expect(rejected.person).toBe("Requester 1");
+    // 个人单的相关人只有下单人名，不带「 · 」（那是企业单「成员 · 企业」的拼接）。
+    expect(rejected.person).not.toContain(" · ");
+    expect(rejected.time).toBe("9 Jan 2027, 7:00 pm");
     // 打回理由（#3319）：详情列下发原文（seedRejectedAndAccepted 里的
     // reason.text），只有运营详情页有这一列。
-    expect(rejected?.detail).toBe("Hedge uneven");
+    expect(rejected.detail).toBe("Hedge uneven");
     const accepted = data.events.find((row) => row.label === "Accepted");
     expect(accepted?.person).toBe("Requester 1");
     expect(accepted?.detail).toBeNull();
   });
 
-  it("打回行的相关人：Organization 单显示 Organization 名，不猜具体 Member（#3327）", async () => {
+  it("个人单的打回行带 rejectedBy：相关人仍是下单人名，不带「 · 」——路由只在企业单用操作成员（#3797）", async () => {
     const { route } = await loadRoute();
+    // #3797 起个人单打回也写 rejectedBy（发单人本人）。这里故意让它指向
+    // 另一个存在的用户：证明个人单的相关人一律取下单人，不看操作成员。
+    await state.repo!.createUser({
+      id: "requester-9",
+      phone: "+64210000009",
+      role: "requester",
+    });
+    await state.repo!.updateUserDisplayName("requester-9", "Someone Else");
+    const job = await seedRejectedAndAccepted(
+      new Date("2027-01-10T01:00:00Z"),
+      undefined,
+      "requester-9",
+    );
+    const cookie = await createOperator("operator-2", "+64210000005", "general");
+
+    const data = await route.loader(loaderArgs(job.id, { Cookie: cookie }));
+
+    expect(data.organizationName).toBeNull();
+    const rejectedRows = data.events.filter(
+      (row) => row.label === "Rework requested",
+    );
+    expect(rejectedRows).toHaveLength(1);
+    expect(rejectedRows[0]!.person).toBe("Requester 1");
+    expect(rejectedRows[0]!.person).not.toContain(" · ");
+    expect(rejectedRows[0]!.person).not.toBe("Someone Else");
+  });
+
+  /** 企业单被打回一次的种子（#3797）：发布人是管理员 member-3（Mia
+   * Member），member-4（Avery Agent）是另一位 Member。rejectedBy 给出时
+   * 写进打回记录——#3796 起生产都写，值是动手打回的那位 Member。 */
+  async function seedOrgRejectedJob(rejectedBy?: string) {
     const repo = state.repo!;
     // 种子写法同上面「重新放出行的相关人」的 Organization 用例。
     await repo.createUser({
@@ -1066,6 +1110,12 @@ describe("/operator/jobs/:jobId loader：事件记录下发（#2821）", () => {
       role: "requester",
     });
     await repo.updateUserDisplayName("member-3", "Mia Member");
+    await repo.createUser({
+      id: "member-4",
+      phone: "+64219999995",
+      role: "requester",
+    });
+    await repo.updateUserDisplayName("member-4", "Avery Agent");
     await repo.createUser({ id: "worker-r", phone: "+64219999996", role: "worker" });
     const org = await repo.createOrganizationWithAdmin(
       {
@@ -1075,6 +1125,11 @@ describe("/operator/jobs/:jobId loader：事件记录下发（#2821）", () => {
       },
       "member-3",
     );
+    await repo.addOrganizationMember({
+      orgId: org.id,
+      userId: "member-4",
+      role: "member",
+    });
     const job = await repo.saveJob({
       requesterId: org.id,
       publishedBy: "member-3",
@@ -1106,22 +1161,63 @@ describe("/operator/jobs/:jobId loader：事件记录下发（#2821）", () => {
             reason: { text: "Uneven hedge", lang: "en" },
             photoRefs: ["rejection-1"],
             rejectedAt: new Date("2027-01-09T06:00:00Z"),
+            ...(rejectedBy === undefined ? {} : { rejectedBy }),
           },
         ],
       },
       preconditionOf("grabbed", grabbed!),
     );
+    return job;
+  }
+
+  /** 打回行的相关人格（先断言存在且唯一，调用方的否定断言才不空过，#1101）。 */
+  async function rejectedPerson(jobId: string): Promise<string | null> {
+    const { route } = await loadRoute();
     const cookie = await createOperator("operator-2", "+64210000005", "general");
+    const data = await route.loader(loaderArgs(jobId, { Cookie: cookie }));
+    const rejectedRows = data.events.filter(
+      (row) => row.label === "Rework requested",
+    );
+    expect(rejectedRows).toHaveLength(1);
+    // 企业单认得出：下面回落企业名的断言不是因为没认出企业才落到发布人名。
+    expect(data.organizationName).toBe("Borealis Ltd");
+    expect(rejectedRows[0]!.detail).toBe("Uneven hedge");
+    return rejectedRows[0]!.person;
+  }
 
-    const data = await route.loader(loaderArgs(job.id, { Cookie: cookie }));
+  it("打回行带 rejectedBy 指向动手的 Member：相关人是「Member 显示名 · 企业名」，不是发布人（#3797）", async () => {
+    const job = await seedOrgRejectedJob("member-4");
 
-    // 打回行的相关人是发单方（#3327）：Organization 名下的单任一 Member
-    // 都能打回、没有留痕是谁，显示 Organization 名（口径同 accepted 行），
-    // 不把发布 Member 当成打回人；理由照常下发。
-    const rejected = data.events.find((row) => row.label === "Rework requested");
-    expect(rejected?.person).toBe("Borealis Ltd");
-    expect(rejected?.person).not.toBe("Mia Member");
-    expect(rejected?.detail).toBe("Uneven hedge");
+    const person = await rejectedPerson(job.id);
+
+    // 打回记录上的 rejectedBy 是 member-4（Avery Agent），发布人 member-3
+    // 没有动手：不把发布 Member 当成打回人。
+    expect(person).toBe("Avery Agent · Borealis Ltd");
+    expect(person).not.toBe("Mia Member · Borealis Ltd");
+  });
+
+  it("打回行不带 rejectedBy（#3796 之前的旧数据）：回落企业名，不猜具体 Member（#3327、#3797）", async () => {
+    const job = await seedOrgRejectedJob();
+
+    const person = await rejectedPerson(job.id);
+
+    // 旧数据没有留痕是谁打的：只显示企业名，不带「 · 」，不把发布
+    // Member 当成打回人。
+    expect(person).toBe("Borealis Ltd");
+    expect(person).not.toContain(" · ");
+    expect(person).not.toBe("Mia Member");
+  });
+
+  it("打回行的 rejectedBy 指向已不存在的用户（字段没有外键）：回落企业名，不显示 id（#3797）", async () => {
+    const job = await seedOrgRejectedJob("member-gone");
+
+    const person = await rejectedPerson(job.id);
+
+    // 用户找不到只看用户在不在，不能看名字：找不到时名字口径会回落成
+    // id 本身，不能把 id 拼进相关人。
+    expect(person).toBe("Borealis Ltd");
+    expect(person).not.toContain(" · ");
+    expect(person).not.toContain("member-gone");
   });
 
   it("打回快照了提交时刻：返工前那次完工凭证也出行（#3327）", async () => {

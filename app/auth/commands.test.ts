@@ -1216,7 +1216,7 @@ describe("命令门面的角色收口", () => {
     );
   });
 
-  it("reject：Requester 自己能打回（发布 → 交证 → 打回）", async () => {
+  it("reject：Requester 自己能打回（发布 → 交证 → 打回）；rejectedBy 是发单人本人（#3797）", async () => {
     const { marketplace } = setup();
     const requester = commandsFor(USERS.requester, marketplace);
     const ownJob = await requester.publishJob(publishInput());
@@ -1236,6 +1236,9 @@ describe("命令门面的角色收口", () => {
     });
     expect(rejected.status).toBe("rejected");
     expect(rejected.rejections).toHaveLength(1);
+    // 个人单打回的操作成员是发单人本人（#3797）：个人单没有 Member，
+    // rejectedBy 就是会话里的 user.id。
+    expect(rejected.rejections[0]!.rejectedBy).toBe(USERS.requester.id);
   });
 
   it("reject：别的 Requester 调用走 Core 抛错（Assignment 级权限），不是 403", async () => {
@@ -9556,7 +9559,7 @@ describe("Organization：以组织名义发布、验收、打回与 Job 列表�
   }
 
   it("B 以 Organization 名义发布：requesterId 是 orgId、publishedBy 是 B，扣款和账本账户都在 Organization 上；夹带的 requesterId / publishedBy 被覆盖；管理员 A 能验收、也能打回 B 发布的单（AC1、AC2）", async () => {
-    const { marketplace, payments, organizations, a, b, org } =
+    const { marketplace, payments, organizations, a, b, org, userB } =
       await orgWithMemberB();
 
     // 类型上 requesterId / publishedBy 不可传；运行时模拟表单展开夹带。
@@ -9613,6 +9616,33 @@ describe("Organization：以组织名义发布、验收、打回与 Job 列表�
     );
     expect(rejected.status).toBe("rejected");
     expect(rejected.rejections).toHaveLength(1);
+    // 打回的操作成员记在打回记录上（#3797，ACC-021）：是动手的管理员 A
+    // 的 userId，不是 orgId（Assignment.requesterId 才是 orgId，ADR
+    // 0007），也不是发布人 B。
+    expect(rejected.rejections[0]!.rejectedBy).toBe(USERS.requester.id);
+    expect(rejected.rejections[0]!.rejectedBy).not.toBe(org.id);
+    expect(rejected.rejections[0]!.rejectedBy).not.toBe(userB.id);
+  });
+
+  it("reject：rejectedBy 只取会话里的成员，input 里夹带的值不采信（#3797）", async () => {
+    const { marketplace, a, b, org, userB } = await orgWithMemberB();
+    const job = await b.publishJob({ ...publishInput(), onBehalfOf: org.id });
+    const assignment = await submitEvidence(marketplace, job.id);
+
+    // 类型上 input 没有 rejectedBy；运行时模拟表单展开夹带（写法同上面
+    // 发布时夹带 requesterId / publishedBy）。
+    const rejected = await a.reject(
+      assignment.id,
+      {
+        reason: { text: "Fridge door is scratched.", lang: "en" },
+        photos: ["rejection-photo-bytes"],
+        rejectedBy: "requester-999",
+      } as Parameters<typeof a.reject>[1],
+      { onBehalfOf: org.id },
+    );
+    expect(rejected.status).toBe("rejected");
+    expect(rejected.rejections).toHaveLength(1);
+    expect(rejected.rejections[0]!.rejectedBy).toBe(USERS.requester.id);
   });
 
   it("以 Organization 名义给 Worker 评分（#590）：Member B 评的一行 raterId 是 orgId；被移除的 Member、非 Member 带 onBehalfOf → 403，不落库", async () => {

@@ -109,7 +109,8 @@ type VariationRefundMoney = {
 /**
  * 事件记录的一行（服务端视图）：按种类区分字段，坐标与名字都不进
  * 这里。打回（R5-03）的相关人是发单方（#3327：打回是发单方的动作，
- * 不是 Worker），与重新放出一样带 byUserId；No-show 等其余 Worker
+ * 不是 Worker），与重新放出一样带 byUserId，企业单另带动手打回的操作
+ * 成员 actorId（#3797）；No-show 等其余 Worker
  * 事件带该 Assignment 的 workerId；验收（R5-03）的相关人是发单方或
  * 系统，不带 workerId、带 auto 标注（手动还是自动没有落库，见
  * jobEventTimeline 里的推断注释）；重新放出是 Job 级事件，带发单方
@@ -138,8 +139,13 @@ export type OperatorJobEvent =
       at: Date;
       kind: "rejected";
       /** 打回的相关人是发单方（#3327）：发布人（Organization 单是下单
-       * Member，路由按 Organization 名显示）或个人单的 Requester。 */
+       * Member，不一定是动手打回的那位）或个人单的 Requester。 */
       byUserId: string;
+      /** 动手打回的操作成员（#3797，ACC-021）：来自打回记录的
+       * rejectedBy（#3796 落库），企业单路由显示「成员名 · 企业名」。
+       * 旧数据没有这个键，读回不带——不写 undefined，键在不在要和
+       * 存储一致。 */
+      actorId?: string;
       /** 打回理由原文（#3319，用户内容不翻译），详情列只对 Operator 下发。 */
       reason: string;
     }
@@ -769,8 +775,10 @@ export function jobEventTimeline(
       }
     }
     // 打回（R5-03）：每次打回各一行，时刻取 rejectedAt；相关人是发单方
-    //（#3327：打回是发单方的动作，不是 Worker——与验收行同口径，
-    // Organization 单由路由按 Organization 名显示）。理由原文随行下发
+    //（#3327：打回是发单方的动作，不是 Worker——与验收行同口径）。
+    // Organization 单另带动手打回的操作成员 actorId（#3797：取打回记录
+    // 上的 rejectedBy，#3796 落库），路由显示「成员名 · 企业名」；旧数据
+    // 没有 rejectedBy，不带这个键，路由回落企业名。理由原文随行下发
     //（#3319，只进运营详情，发单方 / 工人页面不读本模块）。
     for (const [index, rejection] of a.rejections.entries()) {
       const event = {
@@ -778,6 +786,9 @@ export function jobEventTimeline(
         kind: "rejected" as const,
         byUserId: job.publishedBy ?? job.requesterId,
         reason: rejection.reason.text,
+        ...(rejection.rejectedBy === undefined
+          ? {}
+          : { actorId: rejection.rejectedBy }),
       };
       businessSeq.set(event, { assignmentId: a.id, seq: 2 * (index + 1) });
       events.push(event);
