@@ -3945,8 +3945,8 @@ describe("按资金来源拆退款（ADR 0018）", () => {
         status: "refunded",
         refundReference: earlierReference,
         appliedAt: firstTopUpAt,
-    });
-    expect(refundLines()).toHaveLength(eventFailedLog ? 1 : 0);
+      });
+      expect(refundLines()).toHaveLength(eventFailedLog ? 1 : 0);
     },
   );
 
