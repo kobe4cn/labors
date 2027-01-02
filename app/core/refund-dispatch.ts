@@ -14,7 +14,12 @@ import type {
   PaymentGateway,
   Repository,
 } from "./ports";
-import { RefundAlreadyCompletedError, isRefundRejectedError } from "./ports";
+import {
+  RefundAlreadyCompletedError,
+  isRefundBalanceInsufficientError,
+  isRefundRejectedError,
+} from "./ports";
+import type { RefundDispatchAttempt } from "./ports";
 import {
   refundedByIntent as computeRefundedByIntent,
   succeededExternalByIntent,
@@ -79,10 +84,15 @@ import {
  * 指数退避重试（#3635，见 recordRetryableFailure）：10 秒起每次翻倍、
  * 封顶 1 小时，到点之前整个 Job 不进待派发、排在后面的分录静默跳过；
  * 累计 15 次仍失败先向网关核对，查不到自家的退款才转失败（那一轮同
- * 一 Job 排在后面的分录同样跳过，下一轮照常）。下一轮按落库的 parts
+ * 一 Job 排在后面的分录同样跳过，下一轮照常）。平台余额不足（#3776）
+ * 也按可重试处理，每条分录第一次遇到时另打一次
+ * refund-balance-insufficient 告警；网关每答一次余额不足，下一次的幂等
+ * 键就换一把，换过的键不回头——计数只能往前推，按来源拆分的分录要整条
+ * 退完才清退避记录（见 withBalanceRetrySuffix）。下一轮按落库的 parts
  * 重算：已有 part 的来源跳过，失败那笔的
  * 金额由「分录金额 − parts 合计」和来源余额确定地算出来，幂等键和金
- * 额都与上一轮相同。listGatewayRefundEntryIds 已把 parts 合计满额的
+ * 额都与上一轮相同（只有平台余额不足是例外：每次被答余额不足后换
+ * 键，见 withBalanceRetrySuffix）。listGatewayRefundEntryIds 已把 parts 合计满额的
  * 分录并进已处理集合（#2088），这里不用自己再跳过。
  *
  * 分录的路径与来源集合在它产生时固定（#2087 review）：每条分录只用
@@ -248,6 +258,60 @@ export function refundDispatchRule(deps: {
     );
     const withVoidSuffix = (base: string, n: number): string =>
       n > 0 ? `${base}:v${n}` : base;
+    // 余额不足后的换键（#3776）：Stripe 在 API 开始执行后缓存结果，400
+    // 错误也算，之后同一个幂等键重放拿回的是缓存的错误——平台充了值
+    // 也恢复不了。所以网关每答一次 balance_insufficient，
+    // recordRetryableFailure 就把库里的换键计数推到「答余额不足的那把键
+    // 的计数 + 1」，下一次的键跟着变成 `<原键>:b<n>`（作废后缀在前，如
+    // id:pi:v1:b2）。换键不会多退：某个键答的是余额不足，就说明这个键
+    // 没建出退款（之前成功过的话，Stripe 会重放那笔成功的结果），新键
+    // 最多把这笔本来该退的退出去。这个推理只在计数以答余额不足的那把
+    // 键为准时成立，所以 record 传的是这一轮算键用的同一个值
+    // （balanceRetryNOf），存储按它取大、不在库里的值上 +1：多实例并发
+    // 派发同一分录（#3298）时，过期进程拿到旧键缓存的 400，不会把计数
+    // 推过一把还没试过的键——不然另一进程用下一把键已经退成、但还没
+    // 落库时，再换一把新键就是重复退款。
+    // 同一个推理反过来说就是：键只能往前推，不能往回退（#3776 人审
+    // N1）。答过余额不足的键没建出退款，所以往下一把键走是安全的；而
+    // 用过的 :b<n> 键可能已经把钱退了出去（调用超时、落记录失败时这
+    // 边不知道网关的结果），所以计数到了 n 之后不能再回到 n 以下的
+    // 键——退回原键就是拿一把从没用过的键把同一笔钱再退一次。计数放
+    // 在退避记录里，靠两条守住：
+    // - 写入不往回写：recordRetryableFailure 不管这次失败是不是余额不
+    //   足，都带上这一轮实际用的计数，存储在「用过的计数（余额不足再
+    //   +1）」与库里的值之间取大（见上）；
+    // - 只在整条分录退完后才清：按来源拆分的分录，本轮后面的来源仍按
+    //   这一份计数带 :b<n> 调网关，不能一个来源落库就清（见
+    //   refundByFundingSource）。
+    // 只有余额不足换键：网络错误等其他可重试失败，钱可能其实已经退
+    // 出去，必须用原来的键重放才拿得回结果。计数一轮批量读一次
+    // （#1101）；读抛错就抛出去、这一轮不派发（同上面作废次数那次
+    // 查）：键靠这个计数定，读不到不能猜——猜小了会回到换过的键，那
+    // 一把如果其实已经把钱退出去（网络错误），再换到下一把就是重复退
+    const attemptsByEntry: ReadonlyMap<string, RefundDispatchAttempt> =
+      await deps.repo.listRefundDispatchAttempts(due.map((entry) => entry.id));
+    // 这一轮算键用的换键计数：轮初快照与本轮里自己推过的值取大。with
+    // BalanceRetrySuffix 与 recordRetryableFailure 都从这里取，两边的值
+    // 必然相同
+    // 本轮里这条分录的计数被余额不足推到过多少（只存在于这一轮调用里，
+    // 多实例约束，不能放模块级）。平时用不上：来源失败会让这条分录本
+    // 轮到此为止，不再调后面的来源。只有重试超限转失败（#3635）那一处
+    // 不抛出、接着退分录后面的来源——这时库里的计数已经推到「答余额不
+    // 足的那把 + 1」，后面的来源如果还按轮初快照带 :b<n>，下一轮却按新
+    // 计数带 :b<n+1>：这一轮那把键要是已经把钱退了出去（调用超时、落
+    // part 失败），下一轮换到的是一把从没用过的键，就是重复退款
+    // （#3776 人审 N1 的同一种情形）。所以本轮内就按推过之后的计数
+    // 算，和下一轮用同一把
+    const pushedBalanceRetryN = new Map<string, number>();
+    const balanceRetryNOf = (entryId: string): number =>
+      Math.max(
+        attemptsByEntry.get(entryId)?.balanceRetryN ?? 0,
+        pushedBalanceRetryN.get(entryId) ?? 0,
+      );
+    const withBalanceRetrySuffix = (key: string, entryId: string): string => {
+      const n = balanceRetryNOf(entryId);
+      return n > 0 ? `${key}:b${n}` : key;
+    };
     // 已作废退款号重放的限频与退避状态（#3690 决定 3，#3766），一轮一次
     // 批量查（#1101）。命中作废号时按它决定要不要告警，并记下下一次允许
     // 调网关的时间；退避期内这条分录本轮不调网关。状态只放库里，读出来
@@ -516,17 +580,49 @@ export function refundDispatchRule(deps: {
     const recordRetryableFailure = async (
       entry: LedgerEntry & { jobId: string },
       error: unknown,
+      paymentIntentId: string,
     ): Promise<number> => {
-      let previousAttempts = 0;
+      // 平台余额不足（#3776）是暂时的，同样走退避；但第一次遇到时打一次
+      // 运营告警——不然充值之前会一直静默重试。「第一次」按库里上一条
+      // 记录的错误类别判断，不按次数：先遇网络错误、后遇余额不足的那
+      // 一次也要告警。读旧记录抛错时看不出是不是第一次，按第一次处理、
+      // 照样告警（宁可多报一条，也不静默）。去重状态只能在库里，不能放
+      // 进程内存（多实例）。告警只带三个 id，不带金额和错误 message。
+      // 卡支付余额不足时 Stripe 不报这个错，而是先建一笔 pending 退款，
+      // 所以这条告警主要覆盖非卡支付与 Connect 的情形。
+      // 换键计数只能往前推（见 withBalanceRetrySuffix）：不管这次失败
+      // 是不是余额不足，都带上这一轮实际用的计数（算键时的同一个值
+      // balanceRetryNOf），由存储取大——余额不足推到「那把 + 1」，别的
+      // 失败至少保持在那把。计数不取自上面读到的旧记录：这一行被别的
+      // 进程清掉后重新记时，写回 0 就会让下一轮用从没用过的原键，而
+      // 这轮用的键可能已经把钱退了；读旧记录失败也照样算得对
+      const balanceInsufficient = isRefundBalanceInsufficientError(error);
+      let previous: Awaited<
+        ReturnType<Repository["getRefundDispatchAttempt"]>
+      > = null;
       try {
-        previousAttempts =
-          (await deps.repo.getRefundDispatchAttempt(entry.id))?.attempts ?? 0;
+        previous =
+          (await deps.repo.getRefundDispatchAttempt(entry.id)) ?? null;
       } catch (readError) {
         console.error(
           `refund dispatch attempt read failed for entry ${entry.id} (job ${entry.jobId}): ${errorNameOf(readError)}`,
         );
       }
+      const previousAttempts = previous?.attempts ?? 0;
+      if (
+        balanceInsufficient &&
+        previous?.lastErrorKind !== "balance_insufficient"
+      ) {
+        opsAlert("refund-balance-insufficient", {
+          ledgerEntryId: entry.id,
+          jobId: entry.jobId,
+          paymentIntentId,
+        });
+      }
       let attempts = previousAttempts + 1;
+      // 这次调网关用的计数（算键时的同一个值）
+      const balanceRetryNUsed = balanceRetryNOf(entry.id);
+      let recorded = false;
       try {
         attempts = (
           await deps.repo.recordRefundDispatchAttempt({
@@ -539,21 +635,34 @@ export function refundDispatchRule(deps: {
                   REFUND_RETRY_MAX_INTERVAL_MS,
                 ),
             ),
-            errorKind: errorNameOf(error),
+            // 余额不足按 Stripe 的错误码记（固定值），别的仍是错误类型名
+            errorKind: balanceInsufficient
+              ? "balance_insufficient"
+              : errorNameOf(error),
             at: now,
+            balanceRetryNUsed,
+            balanceInsufficient,
           })
         ).attempts;
+        recorded = true;
       } catch (writeError) {
         console.error(
           `refund dispatch attempt record failed for entry ${entry.id} (job ${entry.jobId}): ${errorNameOf(writeError)}`,
         );
+      }
+      // 库里的计数推成功了，本轮里跟着推（见 pushedBalanceRetryN）。写失
+      // 败时库里的计数没动，本轮后面的来源仍按快照算，下一轮重放同一
+      // 把键
+      if (recorded && balanceInsufficient) {
+        pushedBalanceRetryN.set(entry.id, balanceRetryNUsed + 1);
       }
       return attempts;
     };
     // 重试超限（累计满 15 次）仍失败后的去向（#3635）：不再重试。可重试
     // 错误可能其实已经退了钱（例如超时），所以先向网关核对这笔 PI 上
     // 有没有本分录自家的有效退款——认法同 reconcileAlreadyCompleted 的
-    // ownRefund（metadata 带分录 id、挂本 PI、succeeded / pending）：
+    // ownRefund（metadata 带分录 id、挂本 PI、succeeded / pending；只看
+    // metadata，不看幂等键，所以余额不足换过键也认得出）：
     // - found：钱退了只是没记上，用那笔退款的退款号与状态照常落库；
     // - notFound：钱没退出去，合成 failed 走拒绝（#3633）同一条落库路径
     //   （事件与 refund-failed 告警由落库路径自己发）；
@@ -604,6 +713,9 @@ export function refundDispatchRule(deps: {
     // 留着的话作废重派后第一次失败就直接到上限。清失败只记一行日志：
     // 钱已经退了、记录也落了，不能把已落库的成功变成失败；行过期为过去
     // 时刻后不再排除任何 Job，留着只是这一种情形下的隐患
+    // （#3776 人审 N1：清的前提是整条分录退完。按来源拆分的分录里换键
+    // 计数按分录记，一个来源落库就清，下一轮没退完的来源会退回到用过的
+    // 键之前，见 refundByFundingSource）
     const clearRetryBackoff = async (
       entry: LedgerEntry & { jobId: string },
     ): Promise<void> => {
@@ -951,9 +1063,9 @@ export function refundDispatchRule(deps: {
       }
       // 补落成功：本轮算有推进（recordFailed 不算，下一轮重放再核对）
       advanced = true;
-      // 这条分录若因可重试的失败退避过（重试时网关答「已全额退款」），
-      // 退避记录一并清掉（#3635）
-      await clearRetryBackoff(entry);
+      // 这条分录若因可重试的失败退避过，退避记录由调用方在补落成功后
+      // 一并清掉（#3635）。不在这里清：按来源拆分的分录这时可能还有
+      // 来源没退，要等整条分录退完（#3776 人审 N1）
       // 自家的有效退款还没到账（pending / requires_action，#2945）时该
       // Job 同样不发本轮的 jobRefunded：钱没到账，等 webhook 确认
       // succeeded 后由那个入口补发（#2947）。金额判断与上面的
@@ -1068,11 +1180,14 @@ export function refundDispatchRule(deps: {
             await deps.payments.refund({
               paymentIntentId: source.paymentIntentId,
               amount: toRefund,
-              idempotencyKey: withVoidSuffix(
-                `${entry.id}:${source.paymentIntentId}`,
-                voidCountsByEntry.get(entry.id)?.parts.get(
-                  source.paymentIntentId,
-                ) ?? 0,
+              idempotencyKey: withBalanceRetrySuffix(
+                withVoidSuffix(
+                  `${entry.id}:${source.paymentIntentId}`,
+                  voidCountsByEntry.get(entry.id)?.parts.get(
+                    source.paymentIntentId,
+                  ) ?? 0,
+                ),
+                entry.id,
               ),
               // 分录 id 写进网关退款的 metadata，对账用（#1474）
               ledgerEntryId: entry.id,
@@ -1129,6 +1244,11 @@ export function refundDispatchRule(deps: {
             }
             if (reconciled === "recorded") {
               remaining -= toRefund;
+              // 整条分录随这笔补落退完，才清退避记录（道理同下面落
+              // part 之后那一步，#3776 人审 N1）
+              if (remaining === 0) {
+                await clearRetryBackoff(entry);
+              }
               continue;
             }
             return "blocked";
@@ -1151,7 +1271,11 @@ export function refundDispatchRule(deps: {
             // 可重试的失败按指数退避（#3635）：记一次退避，这个 Job 排在
             // 后面的分录本轮静默跳过，下一轮起到点前整个 Job 不进待派发；
             // 没到上限就照旧抛给兜底打「refund dispatch failed」
-            const attempts = await recordRetryableFailure(entry, error);
+            const attempts = await recordRetryableFailure(
+              entry,
+              error,
+              source.paymentIntentId,
+            );
             backoffJobs.add(entry.jobId);
             if (attempts < REFUND_RETRY_MAX_ATTEMPTS) {
               throw error;
@@ -1197,8 +1321,17 @@ export function refundDispatchRule(deps: {
           // 落库成功即算推进（只写成一笔 part 也算）：part mismatch 只是
           // 打日志交人工对账，落库已成功、不改变派发
           advanced = true;
-          // 这条分录退完了（或是重试超限转的失败，#3635），退避记录清掉
-          await clearRetryBackoff(entry);
+          // 整条分录随这一笔退完（remaining 减掉这笔归零；或是重试超限
+          // 转的失败之后没有别的来源了，#3635），退避记录才清掉。不能
+          // 每个来源落库就清（#3776 人审 N1）：退避记录连着换键计数是按
+          // 分录记的，本轮后面的来源仍按这一份计数带 :b<n> 调网关；那
+          // 一笔在网关上退成了、这边却拿到超时或落 part 失败时，
+          // 记录一清，下一轮它就按计数 0 用从没用过的原键把钱再退一
+          // 次。没退完的几种去向（差额、超限转失败后还有来源没退）记
+          // 录留着：到点时间已过，不挡任何 Job
+          if (remaining === toRefund) {
+            await clearRetryBackoff(entry);
+          }
           // 幂等返回的是已落的那条：金额或参考号和这次发出的不一致，说
           // 明库里的记录与网关对不上（脏数据、并发写），打日志交人工对
           // 账，不改变派发（#2088）。只带分录与 PaymentIntent 两个 id，
@@ -1412,9 +1545,12 @@ export function refundDispatchRule(deps: {
             await deps.payments.refund({
               paymentIntentId,
               amount: toRefund,
-              idempotencyKey: withVoidSuffix(
+              idempotencyKey: withBalanceRetrySuffix(
+                withVoidSuffix(
+                  entry.id,
+                  voidCountsByEntry.get(entry.id)?.refunds ?? 0,
+                ),
                 entry.id,
-                voidCountsByEntry.get(entry.id)?.refunds ?? 0,
               ),
               // 分录 id 写进网关退款的 metadata，对账用（#1474）：幂等键只存
               // 24 小时，过期后的重放会真的再退一次，靠它查出重复退款
@@ -1461,6 +1597,10 @@ export function refundDispatchRule(deps: {
               throw reconcileError;
             }
             if (reconciled === "recorded") {
+              // 重试时网关答「已全额退款」、核对一致并补落了：这条分录
+              // 若因可重试的失败退避过，退避记录一并清掉（#3635）。原路
+              // 径一条分录只退这一个 PI，补落即整条处理完
+              await clearRetryBackoff(entry);
               if (toRefund < entry.amount) {
                 // 照常走差额分支：本来就不满额的分录（可退余额封顶过的）
                 // 差额记录在这里补上。写成了算「只因写差额」被挡
@@ -1504,7 +1644,11 @@ export function refundDispatchRule(deps: {
             // 可重试的失败按指数退避（#3635）：记一次退避，这个 Job 排在
             // 后面的分录本轮静默跳过，下一轮起到点前整个 Job 不进待派发；
             // 没到上限就照旧抛给兜底打「refund dispatch failed」
-            const attempts = await recordRetryableFailure(entry, error);
+            const attempts = await recordRetryableFailure(
+              entry,
+              error,
+              paymentIntentId,
+            );
             backoffJobs.add(entry.jobId);
             if (attempts < REFUND_RETRY_MAX_ATTEMPTS) {
               throw error;

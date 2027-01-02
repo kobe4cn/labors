@@ -27,6 +27,7 @@ import {
   GatewayIdempotencyConflictError,
   GatewayRateLimitedError,
   RefundAlreadyCompletedError,
+  RefundBalanceInsufficientError,
   RefundRejectedError,
   SetupIntentNotFoundError,
 } from "../core/ports";
@@ -555,6 +556,16 @@ export function createStripeGateway(
         ) {
           throw new RefundAlreadyCompletedError();
         }
+        // 平台余额不足（#3776）：形式上是 invalid_request，但原因是暂时
+        // 的——充值后就能退。归一成端口的 RefundBalanceInsufficientError，
+        // 派发规则按可重试处理（指数退避）并首次告警。必须先于下面的拒绝
+        // 判断，并在那里排除掉这个 code，不然会被当成拒绝、直接转失败
+        if (
+          error instanceof Stripe.errors.StripeInvalidRequestError &&
+          error.code === "balance_insufficient"
+        ) {
+          throw new RefundBalanceInsufficientError(error.code);
+        }
         // 网关受理了请求但明确拒绝创建退款（#3633，#3631 拆 1）：卡错误
         // 与参数类错误重试只会每轮撞同一个错，归一成端口的
         // RefundRejectedError，让派发规则当「同步返回 failed」处理、停止
@@ -564,7 +575,8 @@ export function createStripeGateway(
         if (
           error instanceof Stripe.errors.StripeCardError ||
           (error instanceof Stripe.errors.StripeInvalidRequestError &&
-            error.code !== "charge_already_refunded")
+            error.code !== "charge_already_refunded" &&
+            error.code !== "balance_insufficient")
         ) {
           throw new RefundRejectedError(error.code);
         }

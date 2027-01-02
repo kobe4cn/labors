@@ -974,6 +974,13 @@
       "when": 1798796697991,
       "tag": "0138_dispute_verdict_rejections_reason",
       "breakpoints": true
+    },
+    {
+      "idx": 139,
+      "version": "7",
+      "when": 1798903641430,
+      "tag": "0139_ordinary_power_pack",
+      "breakpoints": true
     }
   ]
 }

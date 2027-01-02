@@ -50,7 +50,7 @@ function copyGatewayRefundReplayHold(
  * listRegistrableRefundEntries 排除在 implements 之外（#2096）：拆分路径
  * 的判断要查 Top-up 的生效时间，claimJobRefundedNotice 也排除在外（#3298）：
  * 「还有待派发分录」的判断复用 listPendingRefundEntries 的同一份条件；
- * 退款派发退避的三个方法也排除在外（#3634）：退避状态与待派发查询同在
+ * 退款派发退避的四个方法也排除在外（#3634、#3776）：退避状态与待派发查询同在
  * InMemoryJobStore。状态都在继承链上层的 InMemoryJobStore 里，方法实现
  * 在那一层；组合后的 InMemoryRepository implements Repository 仍会整链
  * 校验。
@@ -63,6 +63,7 @@ export class InMemoryLedgerStore
     | "claimJobRefundedNotice"
     | "recordRefundDispatchAttempt"
     | "getRefundDispatchAttempt"
+    | "listRefundDispatchAttempts"
     | "clearRefundDispatchAttempt"
   >
 {

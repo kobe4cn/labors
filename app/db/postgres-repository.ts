@@ -58,6 +58,7 @@ import type {
   GatewayRefundPartRecord,
   GatewayRefundRecord,
   GatewayRefundReplayHold,
+  RefundDispatchAttempt,
   GatewayRefundShortfallRecord,
   GatewayRefundStatus,
   GatewayRefundVoidCounts,
@@ -250,6 +251,15 @@ type GatewayRefundPartRow = typeof schema.gatewayRefundParts.$inferSelect;
 function plausibleIds(ids: readonly string[]): string[] {
   return [...new Set(ids.filter(isPlausibleId))];
 }
+
+/** refund_dispatch_attempts 的读取列：单独 get 与批量 list 读回同一个形状（#3776）。 */
+const refundDispatchAttemptColumns = {
+  ledgerEntryId: schema.refundDispatchAttempts.ledgerEntryId,
+  attempts: schema.refundDispatchAttempts.attempts,
+  nextAttemptAt: schema.refundDispatchAttempts.nextAttemptAt,
+  lastErrorKind: schema.refundDispatchAttempts.lastErrorKind,
+  balanceRetryN: schema.refundDispatchAttempts.balanceRetryN,
+};
 
 /**
  * 文本列按 id 列表过滤，整份列表是同一个 text[] 绑定参数（#3860，#3789
@@ -4554,9 +4564,14 @@ export class PostgresRepository implements Repository {
     nextAttemptAt: Date;
     errorKind: string;
     at: Date;
+    balanceRetryNUsed: number;
+    balanceInsufficient?: boolean;
   }): Promise<{ attempts: number }> {
     // 校验与 fake 共用同一份（写在碰库之前）：被拒时不写任何状态
     validateRefundDispatchAttemptInput(input);
+    // 换键计数写入值的下限（#3776）：这次用的那把键，余额不足再 +1
+    const balanceRetryFloor =
+      input.balanceRetryNUsed + (input.balanceInsufficient ? 1 : 0);
     // 一条语句完成「累加并覆盖」：没有行插入 attempts = 1，已有行在
     // 原次数上 +1（不是照 excluded 的 1 覆盖，那会重置次数），并覆盖
     // 下次时间、错误类别与更新时刻，返回累加后的次数给调用方算下一次
@@ -4569,6 +4584,8 @@ export class PostgresRepository implements Repository {
         attempts: 1,
         nextAttemptAt: input.nextAttemptAt,
         lastErrorKind: input.errorKind,
+        // 换键计数（#3776）：没有行时就是这次的下限
+        balanceRetryN: balanceRetryFloor,
         updatedAt: input.at,
       })
       .onConflictDoUpdate({
@@ -4579,6 +4596,9 @@ export class PostgresRepository implements Repository {
           jobId: input.jobId,
           nextAttemptAt: input.nextAttemptAt,
           lastErrorKind: input.errorKind,
+          // 键只能往前推（见端口注释）：不管是不是余额不足都取大，不在已有
+          // 的计数上 +1，也不往回退
+          balanceRetryN: sql`GREATEST(${schema.refundDispatchAttempts.balanceRetryN}, ${balanceRetryFloor})`,
           updatedAt: input.at,
         },
       })
@@ -4594,17 +4614,9 @@ export class PostgresRepository implements Repository {
 
   async getRefundDispatchAttempt(
     ledgerEntryId: string,
-  ): Promise<{
-    attempts: number;
-    nextAttemptAt: Date;
-    lastErrorKind: string;
-  } | null> {
+  ): Promise<RefundDispatchAttempt | null> {
     const rows = await this.db
-      .select({
-        attempts: schema.refundDispatchAttempts.attempts,
-        nextAttemptAt: schema.refundDispatchAttempts.nextAttemptAt,
-        lastErrorKind: schema.refundDispatchAttempts.lastErrorKind,
-      })
+      .select(refundDispatchAttemptColumns)
       .from(schema.refundDispatchAttempts)
       .where(
         eq(schema.refundDispatchAttempts.ledgerEntryId, ledgerEntryId),
@@ -4619,7 +4631,39 @@ export class PostgresRepository implements Repository {
       attempts: row.attempts,
       nextAttemptAt: row.nextAttemptAt,
       lastErrorKind: row.lastErrorKind ?? "",
+      balanceRetryN: row.balanceRetryN,
     };
+  }
+
+  async listRefundDispatchAttempts(
+    ledgerEntryIds: readonly string[],
+  ): Promise<Map<string, RefundDispatchAttempt>> {
+    // 非法 id 的整理见 plausibleIds（同 listGatewayRefundReplayHolds）
+    const plausible = plausibleIds(ledgerEntryIds);
+    const result = new Map<string, RefundDispatchAttempt>();
+    if (plausible.length === 0) {
+      return result;
+    }
+    // 一条 SQL（#1101）：主键就是 ledger_entry_id，一条分录至多一行。id
+    // 绑成一个 text[] 参数（inTextArray，#3860）
+    const rows = await this.db
+      .select(refundDispatchAttemptColumns)
+      .from(schema.refundDispatchAttempts)
+      .where(inTextArray(schema.refundDispatchAttempts.ledgerEntryId, plausible));
+    for (const row of rows) {
+      // 与 get 同口径：没有下次时间的行按没记过处理，不返回；错误类别是
+      // text 列、record 时必写非空串，类型上的可空收窄掉
+      if (row.nextAttemptAt === null) {
+        continue;
+      }
+      result.set(row.ledgerEntryId, {
+        attempts: row.attempts,
+        nextAttemptAt: row.nextAttemptAt,
+        lastErrorKind: row.lastErrorKind ?? "",
+        balanceRetryN: row.balanceRetryN,
+      });
+    }
+    return result;
   }
 
   async clearRefundDispatchAttempt(ledgerEntryId: string): Promise<void> {

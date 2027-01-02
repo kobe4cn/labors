@@ -14,6 +14,7 @@ import {
   validateRefundDispatchAttemptInput,
   validateRefundDispatchListNow,
 } from "../../ports";
+import type { RefundDispatchAttempt } from "../../ports";
 import { hiddenFromRequesterList } from "../../../requester/list-visibility";
 import type {
   CategorySnapshot,
@@ -55,6 +56,21 @@ function refundEntryShape(entry: {
       entry.from === PAYMENT_FEE_ACCOUNT ||
       isDispatchableGuaranteePayout(entry))
   );
+}
+
+/** 退避状态读回时复制一份（时间也是新对象）：调用方改了不影响存储，与 PG 读回一致。 */
+function copyRefundDispatchAttempt(attempt: {
+  attempts: number;
+  nextAttemptAt: Date;
+  lastErrorKind: string;
+  balanceRetryN: number;
+}): RefundDispatchAttempt {
+  return {
+    attempts: attempt.attempts,
+    nextAttemptAt: new Date(attempt.nextAttemptAt.getTime()),
+    lastErrorKind: attempt.lastErrorKind,
+    balanceRetryN: attempt.balanceRetryN,
+  };
 }
 
 /** 存取都复制，避免调用方拿到 Map 里的原对象后改到内部状态。 */
@@ -223,6 +239,7 @@ export class InMemoryJobStore
       attempts: number;
       nextAttemptAt: Date;
       lastErrorKind: string;
+      balanceRetryN: number;
       updatedAt: Date;
     }
   >();
@@ -451,6 +468,8 @@ export class InMemoryJobStore
     nextAttemptAt: Date;
     errorKind: string;
     at: Date;
+    balanceRetryNUsed: number;
+    balanceInsufficient?: boolean;
   }): Promise<{ attempts: number }> {
     // 与 PG 共用同一份校验（写在碰存储之前）：被拒时不留任何状态
     validateRefundDispatchAttemptInput(input);
@@ -462,6 +481,12 @@ export class InMemoryJobStore
       attempts,
       nextAttemptAt: new Date(input.nextAttemptAt.getTime()),
       lastErrorKind: input.errorKind,
+      // 键只能往前推（#3776 人审，同 PG 的 GREATEST）：不管是不是余额
+      // 不足都按这次的下限取大，不往回退
+      balanceRetryN: Math.max(
+        existing?.balanceRetryN ?? 0,
+        input.balanceRetryNUsed + (input.balanceInsufficient ? 1 : 0),
+      ),
       updatedAt: new Date(input.at.getTime()),
     });
     return { attempts };
@@ -469,18 +494,24 @@ export class InMemoryJobStore
 
   async getRefundDispatchAttempt(
     ledgerEntryId: string,
-  ): Promise<{
-    attempts: number;
-    nextAttemptAt: Date;
-    lastErrorKind: string;
-  } | null> {
+  ): Promise<RefundDispatchAttempt | null> {
     const attempt = this.refundDispatchAttempts.get(ledgerEntryId);
-    if (attempt === undefined) return null;
-    return {
-      attempts: attempt.attempts,
-      nextAttemptAt: new Date(attempt.nextAttemptAt.getTime()),
-      lastErrorKind: attempt.lastErrorKind,
-    };
+    return attempt === undefined ? null : copyRefundDispatchAttempt(attempt);
+  }
+
+  async listRefundDispatchAttempts(
+    ledgerEntryIds: readonly string[],
+  ): Promise<Map<string, RefundDispatchAttempt>> {
+    // 与 PG 同语义：非法形状的 id 按查无处理，整理后为空就是空结果
+    const ids = new Set(ledgerEntryIds.filter(isPlausibleId));
+    const result = new Map<string, RefundDispatchAttempt>();
+    for (const id of ids) {
+      const attempt = this.refundDispatchAttempts.get(id);
+      if (attempt !== undefined) {
+        result.set(id, copyRefundDispatchAttempt(attempt));
+      }
+    }
+    return result;
   }
 
   async clearRefundDispatchAttempt(ledgerEntryId: string): Promise<void> {

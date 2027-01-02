@@ -32,6 +32,7 @@ locals {
     "payment-reconcile-amount-mismatch",
     "payment-reconcile-error",
     "payment-reconcile-no-intent",
+    "refund-balance-insufficient",
     "refund-failed",
     "refund-reconcile-mismatch",
     "refund-replayed-voided",

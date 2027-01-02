@@ -1711,6 +1711,12 @@ export const refundDispatchAttempts = pgTable(
     }),
     /** 上次失败的错误类别（可重试网络 / 限流等，派发规则打日志与转失败判断用）。 */
     lastErrorKind: text("last_error_kind"),
+    /**
+     * 余额不足的换键计数（#3776）：网关每答一次 balance_insufficient 就 +1，
+     * 别的失败不动它。Stripe 会按幂等键重放缓存的 400，派发规则按它给幂等键
+     * 追加 `:b<n>`，充值后下一次重试才真正打到 Stripe。行清掉后从头算。
+     */
+    balanceRetryN: integer("balance_retry_n").notNull().default(0),
     /** 最后一次记录退避的时刻。 */
     updatedAt: at("updated_at"),
   },
