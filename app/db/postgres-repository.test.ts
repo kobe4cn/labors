@@ -5391,6 +5391,104 @@ describePg("网关外退款后取消：三处金额一致（PG，#3719）", () =
       { userId: "requester-1", event: { kind: "jobRefunded", jobId: job.id } },
     ]);
   });
+
+  it("派发轮只写了部分差额时 webhook 推来 E 的 succeeded：另有分录还待派发，占不到位、那一刻不发，轮末恰好一条（PG，#3979）", async () => {
+    const clock = new FakeClock(NOW);
+    const payments = new FakePaymentGateway();
+    const notifier = new FakeNotifier();
+    const marketplace = withInstantPayment(
+      createMarketplace({
+        clock,
+        repo,
+        payments,
+        notifier,
+        photos: new InMemoryPhotoStore(),
+        sms: new FakeSmsSender(),
+      }),
+    );
+    const { job, intentId } = await seedPaidWithPaymentFee(
+      marketplace,
+      payments,
+    );
+    // 开轮时网关外退款 E 还是 pending（事件先到、没确认）：封顶口径里
+    // pending 也算已退，三条分录都退不出去钱
+    await repo.recordGatewayRefundEvent({
+      refundId: "re_external_3979",
+      paymentIntentId: intentId,
+      amount: 5_000,
+      origin: "external",
+      status: "pending",
+      at: NOW,
+    });
+    await marketplace.cancelJob("requester-1", job.id);
+
+    // 第一条差额落库之后、后两条分录派发之前，webhook 推来 E 的
+    // succeeded。webhook 入口这时读到的差额（只有第一条）已被 E 全部
+    // 吸收、也没有在途退款，会一直走到占位：靠「还有待派发分录就不
+    // 插」占不到位。断言不写在 spy 里（recordShortfall 会把抛错吞掉），
+    // 结果记到外面变量
+    const recordShortfall = repo.recordGatewayRefundShortfall.bind(repo);
+    const shortfallSpy = vi.spyOn(repo, "recordGatewayRefundShortfall");
+    // 占位的返回值按先后记下：webhook 入口那次、轮末那次
+    const claim = repo.claimJobRefundedNotice.bind(repo);
+    const claimed: (string | null)[] = [];
+    const claimSpy = vi.spyOn(repo, "claimJobRefundedNotice");
+    claimSpy.mockImplementation(async (jobId) => {
+      const claimedId = await claim(jobId);
+      claimed.push(claimedId);
+      return claimedId;
+    });
+    let notifiedAfterFirstShortfall: number | undefined;
+    shortfallSpy.mockImplementation(async (record) => {
+      await recordShortfall(record);
+      if (shortfallSpy.mock.calls.length === 1) {
+        await recordGatewayRefundEvent(
+          { repo, notify: { repo, notifier } },
+          {
+            refundId: "re_external_3979",
+            paymentIntentId: intentId,
+            amount: 5_000,
+            status: "succeeded",
+            at: DISPATCH_AT,
+          },
+        );
+        notifiedAfterFirstShortfall = notifier.items.length;
+      }
+    });
+    try {
+      await refundDispatchRule({ repo, payments, notifier })(DISPATCH_AT);
+    } finally {
+      // repo 在同一组用例间共用，spy 不能留给后面的用例
+      shortfallSpy.mockRestore();
+      claimSpy.mockRestore();
+    }
+
+    const payfeeEntry = (await repo.listLedgerEntriesForJob(job.id)).find(
+      (entry) => entry.memo === "Refund Payment Fee",
+    );
+    // 三条分录都退不出钱，差额 4030 / 600 / 370 合计 5000，正好被 E 吸收
+    expect(payments.refunds.map((refund) => refund.amount)).toEqual([7_970]);
+    expect(
+      (await repo.listGatewayRefundOutcomes([job.id])).shortfalls
+        .map((record) => record.shortfall)
+        .sort((a, b) => a - b),
+    ).toEqual([370, 600, 4_030]);
+
+    // webhook 入口那次占位：返回 null、不发。去掉 claim 里的「还有待派
+    // 发分录就不插」，这里会拿到键、通知数变成 1
+    expect(notifiedAfterFirstShortfall).toBe(0);
+    // 占位的键是 seq 最大的分录，不是最先落差额的那条
+    expect(payfeeEntry).toBeDefined();
+    expect(claimed).toEqual([null, payfeeEntry?.id]);
+
+    // 轮末差额全部吸收，派发轮占到位、恰好发一条；webhook 那次没占过位
+    // 才轮得到它。items 投影成 { userId, event } 再比（同 #3719 用例）
+    expect(
+      notifier.items.map(({ userId, event }) => ({ userId, event })),
+    ).toEqual([
+      { userId: "requester-1", event: { kind: "jobRefunded", jobId: job.id } },
+    ]);
+  });
 });
 
 // 并发注册同一 NZBN（#3300，UAT ORG-004）：应用层的「已存在」检查和

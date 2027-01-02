@@ -13184,6 +13184,42 @@ export function repositoryContract(
         expect(await repo.claimJobRefundedNotice(jobId)).toBe(entry.id);
       });
 
+      it("同一 Job 一条分录只写了差额、另一条还待派发时返回 null 且不占位（#3979）", async () => {
+        const jobId = await paidJob(5, "pi_claim_shortfall");
+        const first = await refundEntry(jobId);
+        const second = await refundEntry(jobId, 1_000);
+
+        // webhook 入口只读到部分差额时的处境（派发轮刚写完第一条的差额、
+        // 后面的分录还没派）：第一条的钱没退出去，只落了差额；第二条还
+        // 整笔待派发。差额分录不算待派发，但第二条在，就不能占位——
+        // 占了就是提前发，第二条之后能不能退出去还不知道
+        await repo.recordGatewayRefundShortfall({
+          ledgerEntryId: first.id,
+          jobId,
+          paymentIntentId: "pi_claim_shortfall",
+          entryAmount: 12_345,
+          refundedAmount: 0,
+          shortfall: 12_345,
+        });
+        expect(await repo.claimJobRefundedNotice(jobId)).toBeNull();
+
+        // 占位确实没写：第二条也只落差额（没有待派发分录了）之后，claim
+        // 仍能占到键（seq 最大的分录 id）。若上一条 claim 返回 null 时
+        // 插了占位（键同样是 second.id），这里会拿到 null；去掉「还有
+        // 待派发分录就不插」这个条件，上一条断言就会红
+        await repo.recordGatewayRefundShortfall({
+          ledgerEntryId: second.id,
+          jobId,
+          paymentIntentId: "pi_claim_shortfall",
+          entryAmount: 1_000,
+          refundedAmount: 0,
+          shortfall: 1_000,
+        });
+        expect(await repo.claimJobRefundedNotice(jobId)).toBe(second.id);
+        // 同键再占：去重
+        expect(await repo.claimJobRefundedNotice(jobId)).toBeNull();
+      });
+
       it("没有待派发分录时：键取该 Job 最后一条退款分录的 id，同一批只能占位一次", async () => {
         const jobId = await paidJob(2, "pi_claim_once");
         const first = await refundEntry(jobId);
