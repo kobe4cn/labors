@@ -93,21 +93,34 @@ describe("e2e 按环境变量跳过构建（#3925）", () => {
 
   it("npm run build 包在跳过分支的 else 里：设了 E2E_SKIP_BUILD=1 就不构建", () => {
     const guard = skipGuard();
-    const elseAt = source.indexOf("} else {", guard);
-    const built = source.indexOf("生产构建完成", elseAt);
-    expect(elseAt).toBeGreaterThan(guard);
-    expect(built).toBeGreaterThan(elseAt);
-    const skipBranch = source.slice(guard, elseAt);
-    const buildBranch = source.slice(elseAt, built);
-    expect(skipBranch).not.toContain('run("npm", ["run", "build"]');
-    expect(buildBranch).toContain('run("npm", ["run", "build"]');
+    // if (reuseBuild) 之后第一个独占一行的 "} else {" 才是它的 else：直接找
+    // "} else {" 会先撞上前面 cleanup 里清库分支的 else，截出来的范围就不对。
+    const ifOffset = source.slice(guard).search(/^[ \t]*if \(reuseBuild\) \{[ \t]*$/m);
+    expect(ifOffset).toBeGreaterThan(-1);
+    const ifAt = guard + ifOffset;
+    const elseOffset = source.slice(ifAt).search(/^[ \t]*\} else \{[ \t]*$/m);
+    expect(elseOffset).toBeGreaterThan(-1);
+    const elseAt = ifAt + elseOffset;
+    const buildCall = 'run("npm", ["run", "build"]';
+    const buildAt = source.indexOf(buildCall, elseAt);
+    expect(buildAt).toBeGreaterThan(elseAt);
+    expect(source.slice(ifAt, elseAt)).not.toContain(buildCall);
+    // else 的 { 到构建调用之间不能有 }：有就是 else 块已经结束、构建挪到了
+    // if/else 外面（跳过时照样构建）。定位不到时 buildAt 是 -1，上一行已经红了。
+    expect(source.slice(source.indexOf("{", elseAt) + 1, buildAt)).not.toContain("}");
+    // 整个文件只构建这一处：别处再写一处，跳过分支拦不住。
+    expect(source.split(buildCall)).toHaveLength(2);
   });
 
   it("跳过构建时要求构建入口已经存在，而且查在连库之前：缺构建就报错退出，不清库、不建临时库", () => {
     const guard = skipGuard();
     const check = source.indexOf("existsSync(BUILD_ENTRY)", guard);
+    const connect = source.indexOf("await admin.connect()");
     expect(check).toBeGreaterThan(guard);
-    expect(check).toBeLessThan(source.indexOf("await admin.connect()"));
+    expect(check).toBeLessThan(connect);
+    // 查到缺入口要退出：检查和连库之间得有 return，不然缺构建也照样往下连库、
+    // 清表。定位不到时 connect 是 -1，上一行已经红了。
+    expect(source.slice(check, connect)).toContain("return 1;");
     expect(source).toContain('const BUILD_ENTRY = join("build", "server", "index.js")');
   });
 });
