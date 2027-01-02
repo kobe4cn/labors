@@ -26,7 +26,8 @@
 // 吸收的照常发（#3656 方案 A 读侧抵扣）。
 //
 // 网关外退款后来才确认成功时补发 jobRefunded（#3848，#3717 的已知缺口）：
-// 派发轮末只认当时已经 succeeded 的网关外退款，还在 pending 的不算；之后
+// 派发轮末只认轮末那一刻已经 succeeded 的网关外退款（判断前把涉及的
+// PaymentIntent 的事件重读一次，#3963），还在 pending 的不算；之后
 // Stripe 推来它的 pending → succeeded（首个事件就是 succeeded 也一样，
 // 派发轮从没给网关外退款发过），按 PaymentIntent 找回 Job、用同一套吸收
 // 判断，差额被全部吸收才算退完。没有差额的 Job 不发（和以前一样）。
