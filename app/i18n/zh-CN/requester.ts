@@ -564,6 +564,10 @@ const zhCN: Record<keyof typeof enRequester, string> = {
   // 价格变化导致的取消落败（#3203、#3324）：与 stale 区分开，点明是价格变了。
   "requester.jobDetail.cancelJob.priceStale":
     "价格已变化，取消的金额可能不同。请查看更新后的金额再确认。",
+  // 状态被并发请求改过导致的取消落败（CAN-024、#3828）：服务端重读了
+  // Job，点明当前状态。{status} 是按阅读者语言取的状态徽章文案。
+  "requester.jobDetail.cancelJob.statusStale":
+    "工单当前状态是「{status}」，不能按刚才看到的金额取消。请查看更新后的内容再操作。",
   // 改价一侧的价格落败（#3435）：状态没变、只有价格变了，点明当前价，
   // 让发单方确认后再改。{price} 由页面按语言格式化。
   "requester.jobDetail.changePrice.priceStale":

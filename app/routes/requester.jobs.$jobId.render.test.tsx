@@ -21,7 +21,7 @@ import RequesterLayout from "./requester";
 import RequesterJobDetailPage, {
   changePricePreHydrationValue,
 } from "./requester.jobs.$jobId";
-import type { DistanceBand } from "../core/ports";
+import type { DistanceBand, JobStatus } from "../core/ports";
 import type { FeeRefundView } from "../requester/dispute-status";
 import type { Lang } from "../i18n";
 import type { BadgeStatus } from "../ui/status-badge";
@@ -536,6 +536,14 @@ type DetailActionData =
   // 取消确认时阶段 / 价格已变的 409（#784 审查、#3200）：reason 区分
   // 落败原因，价格变化用专用文案（#3324）。
   | { conflict: true; intent: "cancelStale"; reason: "phase" | "price" }
+  // 阶段落败且服务端重读到了当前状态（CAN-024，#3828）：currentStatus 是
+  // Core 视角的 Job 状态，文案带与标题徽章同一条状态名。
+  | {
+      conflict: true;
+      intent: "cancelStale";
+      reason: "phase";
+      currentStatus: JobStatus;
+    }
   // 改价撞上并发改动的 409（#3435）：reason 区分价格 / 阶段，price 带
   // 服务端重读的当前价（分），文案带按语言格式化的金额。
   | {
@@ -4469,6 +4477,57 @@ describe("/requester/jobs/:jobId 渲染：改价 / 取消（#394，en）", () =>
       // #3435：卡片正在渲染（DETAIL 是 open），提示放进「改价或取消」
       // 卡片内、按钮附近（嵌套深度 > 0），不再落在页面底部。
       expect(alertDepthInCardOf(html, title, marker)).toBeGreaterThan(0);
+    },
+  );
+
+  // 阶段落败带服务端重读的当前状态（CAN-024，#3828）：reason=phase 且带
+  // currentStatus 时用点明当前状态的专用文案，状态名与标题徽章同一条；
+  // en / zh × open / grabbed。整页恰好一条提示，不再是通用 stale 文案
+  //（不带 currentStatus 的 phase 仍走通用文案，见上面的 it.each）。
+  it.each([
+    {
+      label: "en",
+      currentStatus: "open" as const,
+      lang: "en" as Lang,
+      text: "This job is now Waiting for a worker, so it can't be cancelled with the amounts you saw. Check the updated details and try again.",
+    },
+    {
+      label: "en",
+      currentStatus: "grabbed" as const,
+      lang: "en" as Lang,
+      text: "This job is now Worker assigned, so it can't be cancelled with the amounts you saw. Check the updated details and try again.",
+    },
+    {
+      label: "zh-CN",
+      currentStatus: "open" as const,
+      lang: "zh-CN" as Lang,
+      text: "工单当前状态是「等待接单」，不能按刚才看到的金额取消。请查看更新后的内容再操作。",
+    },
+    {
+      label: "zh-CN",
+      currentStatus: "grabbed" as const,
+      lang: "zh-CN" as Lang,
+      text: "工单当前状态是「已有工人接单」，不能按刚才看到的金额取消。请查看更新后的内容再操作。",
+    },
+  ])(
+    "取消阶段落败带 currentStatus=$currentStatus（$label）：整页唯一一条 alert 是 cancelJob.statusStale 的文案，含当前状态名",
+    ({ currentStatus, lang, text }) => {
+      const html = renderDetail(
+        { ...DETAIL, status: currentStatus, canCancel: true },
+        lang,
+        {
+          conflict: true,
+          intent: "cancelStale",
+          reason: "phase",
+          currentStatus,
+        },
+      );
+
+      // 提示存在且恰好一条，再逐字比对：换错状态名、漏填 {status}、回落到
+      // 通用 stale / 价格文案都会变红。
+      const alerts = alertTexts(html);
+      expect(alerts).toHaveLength(1);
+      expect(alerts[0]).toBe(text);
     },
   );
 
