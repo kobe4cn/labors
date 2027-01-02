@@ -8752,6 +8752,62 @@ describe("Abandonment（#631）", () => {
     error.mockRestore();
   });
 
+  // #3890（同 #3874 的 Grab）：查通知收件人（recipientsFor）在放弃的
+  // 条件更新提交之后，高并发下撞上连接池超时 / 锁超时时放弃已经落地。
+  // 这一步同样兜住：放弃结果不变，只记一条日志（口径同 #536：只带
+  // error.name）。不兜的话 Worker 看到的是放弃失败，而他其实已经没有
+  // 这张单了。
+  it("查通知收件人失败不影响放弃：Assignment 照常 withdrawn、Job 回 open，错误只记一条日志且不带错误文本（#3890）", async () => {
+    const repo = new GetOrganizationFailsRepo();
+    // 夹具里的 Grab 也会查收件人失败并记一条 jobGrabbed 日志（#3874）：
+    // spy 要在夹具跑完之后再装，「恰好一条」才是这次放弃的日志。
+    const { marketplace, clock, notifier, job, assignment } =
+      await grabbedAssignment({ repo });
+    clock.advance(60_000);
+    const error = vi.spyOn(console, "error").mockImplementation(() => {});
+
+    const abandoned = await marketplace.abandon("w1", assignment.id);
+
+    expect(abandoned.status).toBe("withdrawn");
+    expect((await repo.getJob(job.id))?.status).toBe("open");
+    // 库里的 Assignment 与返回的一致
+    expect(await repo.getAssignment(assignment.id)).toEqual(abandoned);
+    // 收件人没查到，没有通知可发
+    expect(notifier.items).toEqual([]);
+    expect(error).toHaveBeenCalledTimes(1);
+    // 日志完整比对：kind + Assignment id + error.name，不带错误 message
+    expect(error.mock.calls).toEqual([
+      [`notification assignmentAbandoned ${assignment.id}: Error`],
+    ]);
+    error.mockRestore();
+  });
+
+  it("查通知收件人失败不影响放弃（开始后）：Assignment 照常 withdrawn、Job 转 expired，错误只记一条日志且不带错误文本（#3890）", async () => {
+    const repo = new GetOrganizationFailsRepo();
+    // 同上：spy 在夹具（含会记 jobGrabbed 日志的 Grab）跑完之后再装
+    const { marketplace, clock, notifier, job, assignment } =
+      await grabbedAssignment({ repo });
+    clock.set(job.timeWindow.start);
+    const error = vi.spyOn(console, "error").mockImplementation(() => {});
+
+    const abandoned = await marketplace.abandon("w1", assignment.id);
+
+    expect(abandoned.status).toBe("withdrawn");
+    expect((await repo.getJob(job.id))?.status).toBe("expired");
+    // 库里的 Assignment 与返回的一致
+    expect(await repo.getAssignment(assignment.id)).toEqual(abandoned);
+    // 收件人没查到，没有通知可发
+    expect(notifier.items).toEqual([]);
+    expect(error).toHaveBeenCalledTimes(1);
+    // 开始后放弃的 kind 是 assignmentAbandonedExpired，不复用开始前的文案
+    expect(error.mock.calls).toEqual([
+      [
+        `notification assignmentAbandonedExpired ${assignment.id}: Error`,
+      ],
+    ]);
+    error.mockRestore();
+  });
+
   it("放弃被拒（别的 Worker）不发通知（#1783）", async () => {
     const { marketplace, notifier, assignment } = await grabbedAssignment();
     const notificationsBefore = notifier.items.length;
@@ -13344,6 +13400,46 @@ describe("checkIn / submitCompletionEvidence / accept", () => {
     error.mockRestore();
   });
 
+  // #3890（同 #3874 的 Grab）：查通知收件人（recipientsFor）在提交凭证
+  // 的条件更新提交之后，高并发下撞上连接池超时 / 锁超时时凭证已经提交。
+  // 这一步同样兜住：提交结果不变，只记一条日志（口径同 #536：只带
+  // error.name）。不兜的话 Worker 看到的是提交失败，而 Assignment 其实
+  // 已经是 evidenceSubmitted。
+  it("查通知收件人失败不影响提交凭证：状态照常推进到 evidenceSubmitted，错误只记一条日志且不带错误文本（#3890）", async () => {
+    const repo = new GetOrganizationFailsRepo();
+    // 夹具里的 Grab 也会查收件人失败并记一条 jobGrabbed 日志（#3874）：
+    // spy 要在夹具和 Check-in 跑完之后再装，「恰好一条」才是这次提交的日志
+    const { marketplace, clock, notifier, assignment } =
+      await grabbedAssignment({ repo });
+    await marketplace.checkIn("w1", assignment.id, {
+      beforePhotos: [withCapture("before-photo-bytes")],
+    });
+    const error = vi.spyOn(console, "error").mockImplementation(() => {});
+
+    clock.advance(60 * 1000);
+    const next = await marketplace.submitCompletionEvidence(
+      "w1",
+      assignment.id,
+      {
+        photos: [withCapture("after-photo-bytes-1"), withCapture("after-photo-bytes-2")],
+        note: { text: "Fridge moved.", lang: "en" },
+      },
+    );
+
+    expect(next.status).toBe("evidenceSubmitted");
+    // 库里的 Assignment 与返回的一致（凭证已存、状态已转移）
+    expect(await repo.getAssignment(assignment.id)).toEqual(next);
+    expect(next.evidence?.submittedAt).toEqual(clock.now());
+    // 收件人没查到，没有通知可发
+    expect(notifier.items).toEqual([]);
+    expect(error).toHaveBeenCalledTimes(1);
+    // 日志完整比对：kind + Assignment id + error.name，不带错误 message
+    expect(error.mock.calls).toEqual([
+      [`notification evidenceSubmitted ${assignment.id}: Error`],
+    ]);
+    error.mockRestore();
+  });
+
   it("每步的时间戳来自时钟：checkedInAt / submittedAt / acceptedAt 递增", async () => {
     const { marketplace, clock, assignment } = await grabbedAssignment();
     const minute = 60 * 1000;
@@ -15742,6 +15838,45 @@ describe("Variation 提出（#18）", () => {
     expect(error.mock.calls.flat().map(String).join(" ")).not.toContain(
       "notification channel down",
     );
+    error.mockRestore();
+  });
+
+  // #3890（同 #3874 的 Grab）：查通知收件人（recipientsFor）在提出的
+  // 条件更新提交之后，高并发下撞上连接池超时 / 锁超时时 Variation 已经
+  // 写进 pending。这一步同样兜住：提出结果不变，只记一条日志（口径同
+  // #536：只带 error.name）。不兜的话 Worker 看到的是提出失败，而
+  // Variation 其实已经 pending。
+  it("查通知收件人失败不影响提出：Variation 照常 pending，错误只记一条日志且不带错误文本（#3890）", async () => {
+    const repo = new GetOrganizationFailsRepo();
+    // 夹具里的 Grab 也会查收件人失败并记一条 jobGrabbed 日志（#3874）：
+    // spy 要在夹具和 Check-in 跑完之后再装，「恰好一条」才是这次提出的日志
+    const { marketplace, clock, notifier, assignment } =
+      await checkedInAssignment({ repo });
+    const error = vi.spyOn(console, "error").mockImplementation(() => {});
+
+    clock.advance(90 * 1000);
+    const next = await marketplace.proposeVariation(
+      "w1",
+      assignment.id,
+      variationInput(),
+    );
+
+    expect(next.status).toBe("checkedIn");
+    expect(next.variations).toHaveLength(1);
+    expect(next.variations[0]).toMatchObject({
+      amount: 2_500,
+      status: "pending",
+      proposedAt: clock.now(),
+    });
+    // 库里的 Assignment 与返回的一致（Variation 已 pending）
+    expect(await repo.getAssignment(assignment.id)).toEqual(next);
+    // 收件人没查到，没有通知可发
+    expect(notifier.items).toEqual([]);
+    expect(error).toHaveBeenCalledTimes(1);
+    // 日志完整比对：kind + Assignment id + error.name，不带错误 message
+    expect(error.mock.calls).toEqual([
+      [`notification variationProposed ${assignment.id}: Error`],
+    ]);
     error.mockRestore();
   });
 
