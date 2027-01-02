@@ -1069,11 +1069,24 @@ export function createAssignmentCommands(ctx: MarketplaceContext): AssignmentCom
       const abandonedKind = beforeStart
         ? ("assignmentAbandoned" as const)
         : ("assignmentAbandonedExpired" as const);
-      for (const userId of await recipientsFor(
-        ctx,
-        current.requesterId,
-        current.jobId,
-      )) {
+      // 查收件人本身也兜住（#3890，同 #3874 的 Grab）：它在条件更新提交
+      // 之后，高并发下撞上连接池超时 / 锁超时时放弃已经落地——往外抛会让
+      // Worker 看到放弃失败。口径同 publish 失败：只记 error.name。
+      let recipients: string[];
+      try {
+        recipients = await recipientsFor(
+          ctx,
+          current.requesterId,
+          current.jobId,
+        );
+      } catch (error) {
+        const errorName = error instanceof Error ? error.name : typeof error;
+        console.error(
+          `notification ${abandonedKind} ${assignmentId}: ${errorName}`,
+        );
+        return next;
+      }
+      for (const userId of recipients) {
         try {
           await notifier.publish(userId, {
             kind: abandonedKind,
@@ -1303,11 +1316,25 @@ export function createAssignmentCommands(ctx: MarketplaceContext): AssignmentCom
       // 结果：每个收件人单独兜住，只记一条日志，一个失败不挡后面的
       // 收件人（#536，决定见 #468 的评论）。上面的拒绝路径都在条件
       // 更新之前，走到这里才发：被拒时不发通知。
-      for (const userId of await recipientsFor(
-        ctx,
-        current.requesterId,
-        current.jobId,
-      )) {
+      // 查收件人本身也兜住（#3890，同 #3874 的 Grab）：它在条件更新提交
+      // 之后，高并发下撞上连接池超时 / 锁超时时 Variation 已经 pending——
+      // 往外抛会让 Worker 看到提出失败。口径同 publish 失败：只记
+      // error.name。
+      let recipients: string[];
+      try {
+        recipients = await recipientsFor(
+          ctx,
+          current.requesterId,
+          current.jobId,
+        );
+      } catch (error) {
+        const errorName = error instanceof Error ? error.name : typeof error;
+        console.error(
+          `notification variationProposed ${assignmentId}: ${errorName}`,
+        );
+        return next;
+      }
+      for (const userId of recipients) {
         try {
           await notifier.publish(userId, {
             kind: "variationProposed",
@@ -1449,11 +1476,24 @@ export function createAssignmentCommands(ctx: MarketplaceContext): AssignmentCom
       // Organization 名下 Job 发给 Member 而不是 orgId（#187）。通知
       // 写入失败不影响提交结果：每个收件人单独兜住，只记一条日志，
       // 一个失败不挡后面的收件人（#536，决定见 #468 的评论）。
-      for (const userId of await recipientsFor(
-        ctx,
-        current.requesterId,
-        current.jobId,
-      )) {
+      // 查收件人本身也兜住（#3890，同 #3874 的 Grab）：它在条件更新提交
+      // 之后，高并发下撞上连接池超时 / 锁超时时凭证已经提交——往外抛会让
+      // Worker 看到提交失败。口径同 publish 失败：只记 error.name。
+      let recipients: string[];
+      try {
+        recipients = await recipientsFor(
+          ctx,
+          current.requesterId,
+          current.jobId,
+        );
+      } catch (error) {
+        const errorName = error instanceof Error ? error.name : typeof error;
+        console.error(
+          `notification evidenceSubmitted ${assignmentId}: ${errorName}`,
+        );
+        return next;
+      }
+      for (const userId of recipients) {
         try {
           await notifier.publish(userId, {
             kind: "evidenceSubmitted",
