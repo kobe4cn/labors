@@ -19,6 +19,7 @@
 // 运行才起服务。
 import { realpathSync } from "node:fs";
 import { createServer, type Server } from "node:http";
+import type { Socket } from "node:net";
 import { networkInterfaces } from "node:os";
 import { join, posix, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
@@ -246,8 +247,8 @@ export interface SignalTarget {
  * 和 cli.js 一样用 once：收尾期间再收到一次信号，退回 Node 的默认处理
  * （立刻终止），不会卡在收尾上。
  *
- * 比 cli.js 多做一步（见 startWebServer）：关停期间结束的响应，连接立刻
- * 关掉，不让进程为了等 keep-alive 超时而晚退出。
+ * 比 cli.js 多做一步（见 startWebServer）：关停时没有进行中请求的连接当场
+ * 关掉，关停期间结束的响应所在的连接也立刻关掉，不让进程为了等超时而晚退出。
  */
 export function installShutdownHandlers(
   server: Pick<Server, "close">,
@@ -294,25 +295,47 @@ export function startWebServer(options: WebServerOptions): Promise<WebServer> {
     { keepAliveTimeout: KEEP_ALIVE_TIMEOUT_MS, headersTimeout: HEADERS_TIMEOUT_MS },
     app,
   );
-  // 关停期间结束的响应，所在的连接随手关掉。server.close() 只关「当时空闲」
-  // 的连接；正忙的连接（比如进行中的 SSE）要等响应写完才空闲，之后不会再被
-  // 关，得等 keep-alive 超时才断：默认配置下是 6 秒，keep-alive 调长后是 76
-  // 秒，进程迟迟不退出（超出 Fargate 的 stopTimeout 就是被强杀）。先记下
-  // 请求所在的连接——响应触发 close 时 response.socket 已经被摘掉了。
+  // 关停时把没有进行中请求的连接都关掉，之后每个响应一结束就关它所在的
+  // 连接，不让进程为了等超时而晚退出（超出 Fargate 的 stopTimeout 就是被
+  // 强杀）。server.close() 自己只关「请求处理完、空闲着」的连接，漏两种：
+  // - 正忙的连接（比如进行中的 SSE）：响应写完才空闲，之后不会再被关，要等
+  //   keep-alive 超时（调长后是 76 秒）；
+  // - 建好了但一个请求都还没发过的连接（浏览器打开页面时预先建的备用连接）：
+  //   Node 把它算作正在等请求头，要 headersTimeout（80 秒）才断。
+  // 两种连接在关停后都会被浏览器拿来发新请求：EventSource 被关流后约 3 秒
+  // 重连，借一条开着的连接重新开流（每个响应结束关一条，要好几轮才关完；
+  // react-router-serve 上是一直不退出）。所以自己记下每条连接上进行中的
+  // 请求数——响应触发 close 时 response.socket 已经被摘掉了，先记下请求
+  // 所在的连接。
   let shuttingDown = false;
+  const inFlight = new Map<Socket, number>();
+  server.on("connection", (socket: Socket) => {
+    inFlight.set(socket, 0);
+    socket.once("close", () => inFlight.delete(socket));
+  });
   server.on("request", (request, response) => {
     const socket = request.socket;
+    inFlight.set(socket, (inFlight.get(socket) ?? 0) + 1);
     response.once("close", () => {
-      if (shuttingDown) socket.destroy();
+      const remaining = (inFlight.get(socket) ?? 1) - 1;
+      if (inFlight.has(socket)) inFlight.set(socket, remaining);
+      if (shuttingDown && remaining <= 0) socket.destroy();
     });
   });
+  function closeConnectionsWithoutRequests(): void {
+    for (const [socket, count] of inFlight) {
+      if (count <= 0) socket.destroy();
+    }
+  }
   // 先注册信号再 listen（同 cli.js）：监听过程中收到信号也能关掉 server。
   if (signals) {
     installShutdownHandlers(
       {
         close: (callback) => {
           shuttingDown = true;
-          return server.close(callback);
+          const result = server.close(callback);
+          closeConnectionsWithoutRequests();
+          return result;
         },
       },
       signals,

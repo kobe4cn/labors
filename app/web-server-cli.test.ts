@@ -25,7 +25,7 @@ import {
   writeFileSync,
 } from "node:fs";
 import { Agent, Server, createServer, request } from "node:http";
-import type { Socket } from "node:net";
+import { type Socket, connect } from "node:net";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
@@ -932,6 +932,45 @@ describe(
           // stopTimeout。
           expect(Date.now() - sentAt).toBeLessThan(5_000);
         } finally {
+          agent.destroy();
+          await stop(cli);
+        }
+      },
+    );
+
+    it.each(["SIGTERM", "SIGINT"] as const)(
+      "%s：建好了但还没发过请求的连接也当场关掉，事件流不能借它重连拖住退出",
+      async (signal) => {
+        const port = await freePort();
+        const cli = runCli(
+          [buildPath],
+          cliEnv({ PORT: String(port), HOST: "127.0.0.1", [FAKE_SIGNALS_ENV]: "1" }),
+        );
+        const agent = new Agent({ keepAlive: true });
+        // 浏览器打开页面时会预先多建几条连接备用，建好了不一定马上发请求。
+        // server.close() 只关「请求处理完、空闲着」的连接，这种一个请求都
+        // 没发过的连接它不关（Node 把它算作正在等请求头，要 headersTimeout
+        // 80 秒才断）；EventSource 被关流后约 3 秒重连，正好借它重新开流，
+        // 一轮一轮地拖住退出（react-router-serve 上是一直不退出）。
+        let spare: Socket | undefined;
+        try {
+          await waitUntilReady(cli, port);
+          const socket = connect({ host: "127.0.0.1", port });
+          spare = socket;
+          await new Promise<void>((resolve, reject) => {
+            socket.once("connect", () => resolve());
+            socket.once("error", reject);
+          });
+          const spareClosed = new Promise<void>((resolve) => socket.once("close", () => resolve()));
+          await openStream(port, "/sse", agent);
+          const sentAt = Date.now();
+          cli.child.kill(signal);
+          const exited = await Promise.race([cli.exited, sleep(5_000).then(() => null)]);
+          expect(exited).toEqual({ code: 0, signal: null });
+          expect(Date.now() - sentAt).toBeLessThan(5_000);
+          await spareClosed;
+        } finally {
+          spare?.destroy();
           agent.destroy();
           await stop(cli);
         }
