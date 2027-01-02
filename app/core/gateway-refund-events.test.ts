@@ -1837,6 +1837,75 @@ describe("recordGatewayRefundEvent：退款事件把退满的补付标 refunded�
     expect(errorSpy).not.toHaveBeenCalled();
   });
 
+  // #3981：派发先写 part、后写 pending 事件，两步之间（或事件写入失败
+  // 后）拆分的网关状态是空的。按已确认算的话，同一 PI 上另一笔的
+  // succeeded 事件凑够实收就会提前标（多标）；状态为空按在途算
+  it("part 已写、pending 事件还没写（re_a 退 2_000、网关状态为空）：同一 PI 上另一笔 re_b 退 130 的 succeeded 到达、合计够实收 2_130 也不标，重投同一事件也不标；re_a 的事件到 succeeded 时才标，退款号是 re_a（#3981 验收标准 1）", async () => {
+    const { repo, jobId, topUpId } = await seedTopUp("applied");
+    // 派发的形状：两笔都已落 part；re_a 网关回 pending 但事件没写上，
+    // re_b 同步成功、事件由下面的 webhook 写
+    const entryA = await appendRefundEntry(repo, jobId, "r1", 2_000);
+    await repo.recordGatewayRefundPart({
+      ledgerEntryId: entryA.id,
+      jobId,
+      paymentIntentId: TOP_UP_INTENT,
+      amount: 2_000,
+      reference: "re_a_3981",
+      createdAt: T0,
+    });
+    const entryB = await appendRefundEntry(repo, jobId, "r1", 130);
+    await repo.recordGatewayRefundPart({
+      ledgerEntryId: entryB.id,
+      jobId,
+      paymentIntentId: TOP_UP_INTENT,
+      amount: 130,
+      reference: "re_b_3981",
+      createdAt: T0,
+    });
+    const partsOfTopUp = async () =>
+      (await repo.listGatewayRefundParts([jobId])).map((part) => [
+        part.reference,
+        part.gatewayStatus,
+      ]);
+    // 前提：两笔 part 都没有任何事件，读出来网关状态为空
+    expect(await partsOfTopUp()).toEqual([
+      ["re_a_3981", undefined],
+      ["re_b_3981", undefined],
+    ]);
+    const deps = { repo, topUps: repo };
+    const reads = spyOnTopUpReads(repo);
+
+    // re_b 同步成功，Stripe 的 refund.created 先到：2_130 已经够实收，
+    // 但 re_a 那笔没有事件、说不清到没到账，不标
+    const bSucceeded = refundNotice({ refundId: "re_b_3981", amount: 130, at: T2 });
+    await recordGatewayRefundEvent(deps, bSucceeded);
+    expect(await partsOfTopUp()).toEqual([
+      ["re_a_3981", undefined],
+      ["re_b_3981", "succeeded"],
+    ]);
+    expect(reads.markTopUpRefunded).not.toHaveBeenCalled();
+    expect(await topUpStateOf(repo)).toEqual(appliedState);
+
+    // 重投 re_b：读得到补付、照样被 re_a 拦住
+    await recordGatewayRefundEvent(deps, bSucceeded);
+    expect(reads.markTopUpRefunded).not.toHaveBeenCalled();
+    expect(await topUpStateOf(repo)).toEqual(appliedState);
+
+    // re_a 确认成功：两笔都有事件、都到了账才标，退款号是让它退满的这笔
+    await recordGatewayRefundEvent(deps, refundNotice({ refundId: "re_a_3981", amount: 2_000, at: T3 }));
+    expect(await partsOfTopUp()).toEqual([
+      ["re_a_3981", "succeeded"],
+      ["re_b_3981", "succeeded"],
+    ]);
+    expect(reads.markTopUpRefunded.mock.calls).toEqual([[topUpId, "re_a_3981"]]);
+    expect(await topUpStateOf(repo)).toEqual({
+      status: "refunded",
+      refundReference: "re_a_3981",
+      appliedAt: APPLIED_AT,
+    });
+    expect(errorSpy).not.toHaveBeenCalled();
+  });
+
   // 合计已经够实收时，挡住标记的只有「同一 PI 上还有在途的」这一条：
   // 落库退款与没登记的网关外退款两种形状、pending 与 requires_action 两种状态
   it.each([

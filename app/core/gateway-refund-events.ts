@@ -240,15 +240,20 @@ function topUpReceived(topUp: Pick<TopUp, "amount" | "fee" | "paymentFee">): Cen
  * void，那样会被标成 refunded；本票不加条件更新。
  *
  * 已退的口径是 settledTopUpRefund（refund-ledger.ts，#3947）：只算网关
- * 已确认的——落库退款与拆分里状态为空或 succeeded 的，加网关外
- * succeeded 的退款。同一 PI 上还有 pending / requires_action 的（落库
- * 的、拆分、没登记的网关外事件）就不标，等最后一笔确认的那次事件再
- * 标，退款号就是那一笔。不能拿 getJobFundingSources 的 refunded 来比：
- * 它把在途的也算进去，第一轮网关回 pending、第二轮同步补足时，第二笔
- * 的事件会把还 pending 的第一笔算成已退、提前标（多标）。最坏只能漏
- * 标。实收是 amount + fee + paymentFee（同资金来源里 Top-up 的
- * amount），不另读资金来源。只退了一部分不改。标成之后那笔退款才在网
- * 关失败的，由 unmarkRefundedTopUp 撤回（#3952）。
+ * 已确认的——落库退款里状态为空或 succeeded 的、拆分里状态 succeeded
+ * 的，加网关外 succeeded 的退款。同一 PI 上还有 pending /
+ * requires_action 的（落库的、拆分、没登记的网关外事件）就不标，等最后
+ * 一笔确认的那次事件再标，退款号就是那一笔。拆分状态为空的也算在途
+ * （#3981）：状态为空就是这笔 part 还没有任何事件，派发先写 part、后写
+ * pending 事件，两步之间（或事件写入失败后）就是这种形状，算已确认会
+ * 让同一 PI 上另一笔的 succeeded 事件提前标（多标）。不能拿
+ * getJobFundingSources 的 refunded 来比：它把在途的也算进去，第一轮网
+ * 关回 pending、第二轮同步补足时，第二笔的事件会把还 pending 的第一笔
+ * 算成已退、提前标（多标）。最坏只能漏标：同步成功、refund.created 还
+ * 没落库的 part 也会拦住标记，由之后到达的事件补标。实收是 amount +
+ * fee + paymentFee（同资金来源里 Top-up 的 amount），不另读资金来源。只
+ * 退了一部分不改。标成之后那笔退款才在网关失败的，由 unmarkRefundedTopUp
+ * 撤回（#3952）。
  *
  * webhook 不在 exclusive("advance") 锁里，也不能加：几次读之间没有事务，
  * 不确定就不标。读库、标记抛错一律往上抛（#3782 的决定）：事件已经落

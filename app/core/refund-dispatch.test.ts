@@ -248,6 +248,39 @@ function gatewayReferenceOf(
 }
 
 /**
+ * Stripe 对派发同步成功的退款投递 refund.created（succeeded）：同步成功
+ * 的 part 派发不写事件，事件落库前它的网关状态为空、按在途算（#3981）；
+ * 多轮退满的用例在两轮之间补上这一步。走 webhook 那条路（带 topUps，同
+ * 生产路由），按分录 id 与 PI 找网关上那笔退款，找不到直接抛。
+ */
+async function deliverRefundCreated(
+  repo: InMemoryRepository,
+  payments: FakePaymentGateway,
+  refunded: readonly { entryId: string; paymentIntentId: string }[],
+  at: Date,
+): Promise<void> {
+  for (const { entryId, paymentIntentId } of refunded) {
+    const refund = payments.refunds.find(
+      (candidate) => candidate.idempotencyKey === `${entryId}:${paymentIntentId}`,
+    );
+    if (refund === undefined) {
+      throw new Error(`refund ${entryId}:${paymentIntentId} not found on gateway`);
+    }
+    await recordGatewayRefundEvent(
+      { repo, topUps: repo },
+      {
+        refundId: refund.reference,
+        paymentIntentId,
+        amount: refund.amount,
+        status: "succeeded",
+        ledgerEntryId: entryId,
+        at,
+      },
+    );
+  }
+}
+
+/**
  * 造出「作废并重新派发」的局面（REF-039）：推进一轮让这条分录真正退
  * 出去（新退款号），再让网关上这笔退款失败、落 failed 事件，等满 24 小时
  * 后作废。clock 停在作废那一刻。可以连着调：每调一次这条分录多一个
@@ -3168,7 +3201,7 @@ describe("按资金来源拆退款（ADR 0018）", () => {
     expect(error).not.toHaveBeenCalled();
   });
 
-  it("第一轮只退掉较早 Top-up 的一部分：它保持 applied、没有退款凭据，同轮退满的最新 Top-up 照常标 refunded；第二轮补足后标 refunded、退款号是补足那一笔网关退款的；再推一轮不再标、退款号不变、不打日志（#3781）", async () => {
+  it("第一轮只退掉较早 Top-up 的一部分：它保持 applied、没有退款凭据，同轮退满的最新 Top-up 照常标 refunded；两笔的 refund.created 落库后，第二轮补足时标 refunded、退款号是补足那一笔网关退款的；再推一轮不再标、退款号不变、不打日志（#3781、#3981）", async () => {
     const { clock, repo, payments, marketplace, job, ...intents } =
       await setupJobWithTopUps();
     const error = vi.spyOn(console, "error").mockImplementation(() => {});
@@ -3208,6 +3241,20 @@ describe("按资金来源拆退款（ADR 0018）", () => {
         appliedAt: SECOND_TOP_UP_AT,
       },
     });
+    expect(mark.mock.calls).toEqual([[secondTopUp.id, secondReference]]);
+    // Stripe 对这一轮同步成功的两笔投递 refund.created（#3981：事件落库
+    // 前 part 的网关状态为空、按在途算，第二轮要把它算作已到账得先有事
+    // 件）。webhook 这条路读到的仍是「较早 Top-up 只退了一部分」，不标；
+    // 最新 Top-up 已是 refunded，也不再标
+    await deliverRefundCreated(
+      repo,
+      payments,
+      [
+        { entryId: earlierEntry.id, paymentIntentId: intents.secondTopUpIntentId },
+        { entryId: earlierEntry.id, paymentIntentId: intents.firstTopUpIntentId },
+      ],
+      clock.now(),
+    );
     expect(mark.mock.calls).toEqual([[secondTopUp.id, secondReference]]);
 
     // 第二轮：新分录 5_000 先把较早 Top-up 剩下的 835 退满，再退首次付款
@@ -3341,7 +3388,7 @@ describe("按资金来源拆退款（ADR 0018）", () => {
     },
   );
 
-  it("同一轮两条分录退同一笔 Top-up、第一条网关同步返回 failed：失败的那笔不算进已退，第二条只退掉剩余的一部分，没退满的补付不误标 refunded；下一轮新分录把剩下的退满后才标，退款号是补满那一笔的（#3781）", async () => {
+  it("同一轮两条分录退同一笔 Top-up、第一条网关同步返回 failed：失败的那笔不算进已退，第二条只退掉剩余的一部分，没退满的补付不误标 refunded；同步成功那笔的 refund.created 落库后，下一轮新分录把剩下的退满才标，退款号是补满那一笔的（#3781、#3981）", async () => {
     const { clock, repo, payments, marketplace, job, ...intents } =
       await setupJobWithTopUps();
     // 同步 failed 的财务告警由 #2974 的用例断言，这里用替身吞掉
@@ -3359,7 +3406,7 @@ describe("按资金来源拆退款（ADR 0018）", () => {
     });
     // 第二条 3_000：最新 Top-up 这一轮按封顶口径只剩 2_573 可退（失败的
     // 1_000 还占着额度），余下 427 从较早 Top-up 退
-    await appendRefundEntry(repo, job.id, "r1", 3_000);
+    const secondEntry = await appendRefundEntry(repo, job.id, "r1", 3_000);
     clock.advance(3_600_000);
     await marketplace.advanceToNow();
 
@@ -3386,6 +3433,19 @@ describe("按资金来源拆退款（ADR 0018）", () => {
         appliedAt: SECOND_TOP_UP_AT,
       },
     });
+    expect(mark).not.toHaveBeenCalled();
+    // Stripe 对这一轮同步成功的两笔投递 refund.created（#3981：事件落库
+    // 前 part 的网关状态为空、按在途算）；同步 failed 那笔的事件派发已
+    // 经写过，不重投。两笔 Top-up 都没退满，webhook 这条路也不标
+    await deliverRefundCreated(
+      repo,
+      payments,
+      [
+        { entryId: secondEntry.id, paymentIntentId: intents.secondTopUpIntentId },
+        { entryId: secondEntry.id, paymentIntentId: intents.firstTopUpIntentId },
+      ],
+      clock.now(),
+    );
     expect(mark).not.toHaveBeenCalled();
 
     // 下一轮：失败的 1_000 已从已退里回扣，新分录 1_000 把最新 Top-up
@@ -3663,27 +3723,110 @@ describe("按资金来源拆退款（ADR 0018）", () => {
     ).toEqual([]);
   });
 
-  // 只扣分得清「钱没到」的（pending / requires_action）。之前轮次落库的
-  // 退款网关状态为空（事件写入失败）或 succeeded 时照旧算已到账——把
-  // 快照改成「之前轮次落库的一律扣」或「有网关状态就扣」，这两条变红
-  const earlierRefundCountedAsSettled = [
+  // 只扣分得清「钱没到」的（pending / requires_action），以及没有任何事
+  // 件的（#3981，见下一条用例）。之前轮次落库的退款网关状态 succeeded
+  // 时照旧算已到账——把快照改成「之前轮次落库的一律扣」，这条变红
+  it("之前轮次 Top-up 那笔退款（500）网关状态 succeeded（先 pending，webhook 确认到账后事件已更新）：第二轮新分录同步成功退 762 时照旧计入，合计达到实收 1262，标 refunded、退款号是第二轮那一笔网关退款的（#3946）", async () => {
+    const { clock, repo, payments, marketplace } = await setup();
+    const firstTopUpAt = new Date(NOW.getTime() - 120_000);
+    const paid = await publishPaid(marketplace, payments, "r1");
+    const { paymentIntentId: topUpIntentId } = await applyPaidTopUp(
+      repo,
+      payments,
+      paid.job.id,
+      10_000,
+      { amount: 1_200, fee: 62 },
+      firstTopUpAt,
+    );
+    const topUp = (await repo.getTopUpByPaymentIntent(topUpIntentId))!;
+    const error = vi.spyOn(console, "error").mockImplementation(() => {});
+    const mark = vi.spyOn(repo, "markTopUpRefunded");
+
+    // 第一轮：分录 500 从 Top-up 退，网关回 pending
+    const earlierEntry = await appendRefundEntry(repo, paid.job.id, "r1", 500);
+    payments.nextRefundPending();
+    clock.advance(3_600_000);
+    await marketplace.advanceToNow();
+    const earlierReference = gatewayReferenceOf(
+      payments,
+      earlierEntry.id,
+      topUpIntentId,
+    );
+    expect(mark).not.toHaveBeenCalled();
+    // webhook 确认到账：网关侧转 succeeded，事件行跟着更新
+    payments.settleRefund(earlierReference);
+    await repo.recordGatewayRefundEvent({
+      refundId: earlierReference,
+      paymentIntentId: topUpIntentId,
+      amount: 500,
+      origin: "platform",
+      status: "succeeded",
+      at: clock.now(),
+    });
+    // 前提：第一轮那条 part 落库了，带的网关状态正是这一条要的形状
+    const earlierParts = async () =>
+      (await repo.listGatewayRefundParts([paid.job.id])).map((part) => [
+        part.ledgerEntryId,
+        part.amount,
+        part.gatewayStatus,
+      ]);
+    expect(await earlierParts()).toEqual([
+      [earlierEntry.id, 500, "succeeded"],
+    ]);
+
+    // 第二轮：新分录 762 把 Top-up 剩下的退完，网关同步成功
+    const completingEntry = await appendRefundEntry(repo, paid.job.id, "r1", 762);
+    clock.advance(3_600_000);
+    await marketplace.advanceToNow();
+    const completingReference = gatewayReferenceOf(
+      payments,
+      completingEntry.id,
+      topUpIntentId,
+    );
+    expect(await earlierParts()).toEqual([
+      [earlierEntry.id, 500, "succeeded"],
+      [completingEntry.id, 762, undefined],
+    ]);
+    // 之前那笔 500 照旧算已到账：合计达到实收，标了，退款号是这一笔的
+    expect(mark.mock.calls).toEqual([[topUp.id, completingReference]]);
+    expect(await topUpStateOf(repo, topUpIntentId)).toEqual({
+      status: "refunded",
+      refundReference: completingReference,
+      appliedAt: firstTopUpAt,
+    });
+    // 没有退款 / 补付相关的日志
+    expect(
+      error.mock.calls
+        .flat()
+        .map((line) => String(line))
+        .filter((line) => line.includes("refund") || line.includes("top-up")),
+    ).toEqual([]);
+  });
+
+  // #3981（#3980 审核后续）：之前轮次的 part 没有任何事件时网关状态是空
+  // 的——两种来由落到库里是同一种形状，分不清钱到没到：网关回了
+  // pending、pending 事件写入失败（派发先写 part、后写事件）；网关同步
+  // 成功、Stripe 的 refund.created 还没落库（同步成功派发不写事件）。状
+  // 态为空按在途算（和 webhook 侧 settledTopUpRefund 同一条口径）：不然
+  // 本轮新分录同步成功、两笔凑够实收就标了，可那笔的钱没到（多标）。
+  // 只漏标：之后两笔的事件都到 succeeded，webhook 路径补标。把快照改回
+  // 「状态为空算已到账」，这两条变红
+  const earlierPartWithoutEvent = [
     {
-      name: "网关状态为空（pending 事件写入失败，分不清就照旧算已到账）",
-      eventWriteFails: true,
-      confirmedByWebhook: false,
-      gatewayStatus: undefined,
+      how: "网关回 pending、pending 事件写入失败",
+      gatewayPending: true,
+      eventFailedLog: true,
     },
     {
-      name: "网关状态 succeeded（先 pending，webhook 确认到账后事件已更新）",
-      eventWriteFails: false,
-      confirmedByWebhook: true,
-      gatewayStatus: "succeeded",
+      how: "网关同步成功、Stripe 的 refund.created 还没落库",
+      gatewayPending: false,
+      eventFailedLog: false,
     },
   ] as const;
 
-  it.each(earlierRefundCountedAsSettled)(
-    "之前轮次 Top-up 那笔退款（500）$name：第二轮新分录同步成功退 762 时照旧计入，合计达到实收 1262，标 refunded、退款号是第二轮那一笔网关退款的（#3946）",
-    async ({ eventWriteFails, confirmedByWebhook, gatewayStatus }) => {
+  it.each(earlierPartWithoutEvent)(
+    "之前轮次 Top-up 那笔退款（500）$how（part 网关状态为空）：第二轮新分录同步成功退 762，合计达到实收 1262 也不标 refunded，补付保持 applied、没有退款凭据；再推一轮也不标；之后 webhook 把两笔都确认 succeeded 才标，退款号是让它退满的那一笔（#3981 验收标准 2）",
+    async ({ gatewayPending, eventFailedLog }) => {
       const { clock, repo, payments, marketplace } = await setup();
       const firstTopUpAt = new Date(NOW.getTime() - 120_000);
       const paid = await publishPaid(marketplace, payments, "r1");
@@ -3698,11 +3841,22 @@ describe("按资金来源拆退款（ADR 0018）", () => {
       const topUp = (await repo.getTopUpByPaymentIntent(topUpIntentId))!;
       const error = vi.spyOn(console, "error").mockImplementation(() => {});
       const mark = vi.spyOn(repo, "markTopUpRefunded");
+      const appliedState = {
+        status: "applied",
+        refundReference: undefined,
+        appliedAt: firstTopUpAt,
+      };
+      const refundLines = () =>
+        error.mock.calls
+          .flat()
+          .map((line) => String(line))
+          .filter((line) => line.includes("refund") || line.includes("top-up"));
 
-      // 第一轮：分录 500 从 Top-up 退，网关回 pending
+      // 第一轮：分录 500 从 Top-up 退
       const earlierEntry = await appendRefundEntry(repo, paid.job.id, "r1", 500);
-      payments.nextRefundPending();
-      if (eventWriteFails) {
+      if (gatewayPending) {
+        // 网关回 pending，pending 事件写入失败
+        payments.nextRefundPending();
         vi.spyOn(repo, "recordGatewayRefundEvent").mockRejectedValueOnce(
           new Error("event insert failed"),
         );
@@ -3714,29 +3868,19 @@ describe("按资金来源拆退款（ADR 0018）", () => {
         earlierEntry.id,
         topUpIntentId,
       );
-      expect(mark).not.toHaveBeenCalled();
-      if (confirmedByWebhook) {
-        // webhook 确认到账：网关侧转 succeeded，事件行跟着更新
-        payments.settleRefund(earlierReference);
-        await repo.recordGatewayRefundEvent({
-          refundId: earlierReference,
-          paymentIntentId: topUpIntentId,
-          amount: 500,
-          origin: "platform",
-          status: "succeeded",
-          at: clock.now(),
-        });
-      }
-      // 前提：第一轮那条 part 落库了，带的网关状态正是这一条要的形状
-      const earlierParts = async () =>
+      const partsOfTopUp = async () =>
         (await repo.listGatewayRefundParts([paid.job.id])).map((part) => [
           part.ledgerEntryId,
           part.amount,
           part.gatewayStatus,
         ]);
-      expect(await earlierParts()).toEqual([
-        [earlierEntry.id, 500, gatewayStatus],
-      ]);
+      // 前提：part 落了，没有任何事件，网关状态为空；网关回 pending 那条
+      // 在网关上还是 pending（钱没到）
+      expect(await partsOfTopUp()).toEqual([[earlierEntry.id, 500, undefined]]);
+      expect(await payments.getRefund(earlierReference)).toMatchObject({
+        status: gatewayPending ? "pending" : "succeeded",
+      });
+      expect(mark).not.toHaveBeenCalled();
 
       // 第二轮：新分录 762 把 Top-up 剩下的退完，网关同步成功
       const completingEntry = await appendRefundEntry(repo, paid.job.id, "r1", 762);
@@ -3747,30 +3891,62 @@ describe("按资金来源拆退款（ADR 0018）", () => {
         completingEntry.id,
         topUpIntentId,
       );
-      expect(await earlierParts()).toEqual([
-        [earlierEntry.id, 500, gatewayStatus],
+      expect(await partsOfTopUp()).toEqual([
+        [earlierEntry.id, 500, undefined],
         [completingEntry.id, 762, undefined],
       ]);
-      // 之前那笔 500 照旧算已到账：合计达到实收，标了，退款号是这一笔的
-      expect(mark.mock.calls).toEqual([[topUp.id, completingReference]]);
-      expect(await topUpStateOf(repo, topUpIntentId)).toEqual({
-        status: "refunded",
-        refundReference: completingReference,
-        appliedAt: firstTopUpAt,
-      });
-      // 事件写入失败那一行之外，没有退款 / 补付相关的日志
-      expect(
-        error.mock.calls
-          .flat()
-          .map((line) => String(line))
-          .filter((line) => line.includes("refund") || line.includes("top-up")),
-      ).toEqual(
-        eventWriteFails
+      // 500 + 762 等于实收 1262，但 500 那笔没有事件、说不清到没到账：不标
+      expect(mark).not.toHaveBeenCalled();
+      expect(await topUpStateOf(repo, topUpIntentId)).toEqual(appliedState);
+
+      // 再推一轮：两条分录都已退满，没有新的入口来标
+      clock.advance(3_600_000);
+      await marketplace.advanceToNow();
+      expect(mark).not.toHaveBeenCalled();
+      expect(await topUpStateOf(repo, topUpIntentId)).toEqual(appliedState);
+      // 除了事件写入失败那一行（有的话），没有别的退款 / 补付相关日志
+      expect(refundLines()).toEqual(
+        eventFailedLog
           ? [
               `refund pending event record failed for entry ${earlierEntry.id} (reference ${earlierReference}): Error`,
             ]
           : [],
       );
+
+      // 之后 webhook 到了：先把同步成功的 762 记成 succeeded——另一笔还没
+      // 有事件，仍然不标
+      await deliverRefundCreated(
+        repo,
+        payments,
+        [{ entryId: completingEntry.id, paymentIntentId: topUpIntentId }],
+        clock.now(),
+      );
+      expect(await partsOfTopUp()).toEqual([
+        [earlierEntry.id, 500, undefined],
+        [completingEntry.id, 762, "succeeded"],
+      ]);
+      expect(mark).not.toHaveBeenCalled();
+      // 500 那笔网关确认到账：两笔都有事件、都 succeeded，才标，退款号是它
+      if (gatewayPending) {
+        payments.settleRefund(earlierReference);
+      }
+      await deliverRefundCreated(
+        repo,
+        payments,
+        [{ entryId: earlierEntry.id, paymentIntentId: topUpIntentId }],
+        clock.now(),
+      );
+      expect(await partsOfTopUp()).toEqual([
+        [earlierEntry.id, 500, "succeeded"],
+        [completingEntry.id, 762, "succeeded"],
+      ]);
+      expect(mark.mock.calls).toEqual([[topUp.id, earlierReference]]);
+      expect(await topUpStateOf(repo, topUpIntentId)).toEqual({
+        status: "refunded",
+        refundReference: earlierReference,
+        appliedAt: firstTopUpAt,
+    });
+    expect(refundLines()).toHaveLength(eventFailedLog ? 1 : 0);
     },
   );
 

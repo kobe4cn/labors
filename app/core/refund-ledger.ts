@@ -114,11 +114,25 @@ type RefundStatusRecord = Pick<
  * 3/3，纯函数）：退款 webhook 给补付标 refunded 前的口径，最坏只能漏标、
  * 不能多标。不能拿 refundedByIntent 的已退来比：它把在途的也算了进去，
  * 同一笔 PI 上别的退款还 pending 时，后一笔确认的事件会提前把补付标成
- * refunded。口径和派发侧 markTopUpIfFullyRefunded 的「已到账」一致：
- * - 落库退款与拆分（带事件的最新状态）里 paymentIntentId 是这笔 PI 的：
- *   网关状态为空或 succeeded 的金额计入 settled（状态为空是事件还没到，
- *   照旧算已到账）；pending / requires_action 不计金额、hasUnsettled 为
- *   true；failed / canceled 不计。
+ * refunded。口径和派发侧 markTopUpIfFullyRefunded 的「已到账」一致
+ * （#3981：拆分状态为空算在途，两边同一条）：
+ * - 落库退款（gateway_refunds）里 paymentIntentId 是这笔 PI 的：网关状态
+ *   为空或 succeeded 的金额计入 settled；pending / requires_action 不计金
+ *   额、hasUnsettled 为 true；failed / canceled 不计。落库退款的状态为空
+ *   照旧算已到账——「状态为空算在途」的决定（#3981）只针对拆分：原路径
+ *   的退款不退 Top-up 的 PI，派发两步写之间的窗口只出在拆分上。
+ * - 拆分（gateway_refund_parts，带事件的最新状态）里 paymentIntentId 是
+ *   这笔 PI 的：只有 succeeded 的金额计入 settled；pending /
+ *   requires_action 不计金额、hasUnsettled 为 true；failed / canceled 不
+ *   计。状态为空＝这个 reference 还没有任何网关退款事件（两个适配器都
+ *   是 LEFT JOIN gateway_refund_events，没有事件行就不带 gatewayStatus）
+ *   ＝按在途算（#3981）：派发先写 part、后写 pending 事件，两步之间（或
+ *   事件写入失败后，只打日志）状态就是空的，算已确认会让同一 PI 上另一
+ *   笔的 succeeded 事件提前标（多标）。代价：同步成功、Stripe 的
+ *   refund.created 还没落库的 part 也算在途，只会漏标，由之后到达的事
+ *   件补标；重放核对落的占位 reference（reconciled:<PI>，见
+ *   refund-dispatch 的 reconcileAlreadyCompleted）永远没有事件，一直算
+ *   在途；没有事件的历史数据由 #3952 的 runbook SQL 兜底补标。
  * - 网关外退款事件：succeeded 的按 succeededExternalByIntent 计入，退款
  *   号已是落库 reference 的（财务登记过）不重复计——所以 reference 集合
  *   收该 Job 全部落库记录的 reference、不筛状态；退款号没登记、还在
@@ -136,23 +150,41 @@ export function settledTopUpRefund(
   externalEvents: readonly GatewayRefundEventRecord[],
 ): { hasUnsettled: boolean; settled: Cents } {
   const recordedReferences = new Set<string>();
-  let hasUnsettled = false;
-  let settled: Cents = 0;
-  for (const record of [...refunds, ...parts]) {
-    recordedReferences.add(record.reference);
-    if (record.paymentIntentId !== paymentIntentId) {
-      continue;
+  // 这批落库记录里挂这笔 PI 的：已确认的金额，以及有没有在途的。状态为
+  // 空的怎么归类见上面两类各自的口径
+  const confirmedOf = (
+    records: readonly RefundStatusRecord[],
+    noEventIsUnsettled: boolean,
+  ): { hasUnsettled: boolean; settled: Cents } => {
+    let hasUnsettled = false;
+    let settled: Cents = 0;
+    for (const record of records) {
+      recordedReferences.add(record.reference);
+      if (record.paymentIntentId !== paymentIntentId) {
+        continue;
+      }
+      if (record.gatewayStatus === undefined) {
+        if (noEventIsUnsettled) {
+          hasUnsettled = true;
+        } else {
+          settled += record.amount;
+        }
+      } else if (isPendingStatus(record.gatewayStatus)) {
+        hasUnsettled = true;
+      } else if (record.gatewayStatus === "succeeded") {
+        settled += record.amount;
+      }
     }
-    if (isPendingStatus(record.gatewayStatus)) {
-      hasUnsettled = true;
-    } else if (
-      record.gatewayStatus === undefined ||
-      record.gatewayStatus === "succeeded"
-    ) {
-      settled += record.amount;
-    }
-  }
+    return { hasUnsettled, settled };
+  };
+  const fromRefunds = confirmedOf(refunds, false);
+  const fromParts = confirmedOf(parts, true);
+  let hasUnsettled = fromRefunds.hasUnsettled || fromParts.hasUnsettled;
+  let settled = fromRefunds.settled + fromParts.settled;
   for (const event of externalEvents) {
+    // 最后一个条件只是防重，不是另一条口径：已登记的网关外事件就是那条
+    // 落库记录 JOIN 出来的同一事件，它 pending 时上面的记录循环已经置了
+    // hasUnsettled；只有退款号相同、PI 对不上的脏数据才轮得到它区分
     if (
       event.paymentIntentId === paymentIntentId &&
       event.origin === "external" &&
