@@ -509,8 +509,23 @@ export interface LedgerRepository {
    * 已经占过（同键）、或没有任何退款分录，这三种情况都返回 null 且
    * 不写占位——跨批的第一轮自然不发，只在最后一轮发。成功时返回占到的
    * 键（lastEntryId）。
+   *
+   * expectedReferences（#3985）：调用方判断「退完了」时读到的这张 Job
+   * 已登记的退款号集合（gateway_refunds 与 gateway_refund_parts 的
+   * reference，不含已作废的）。传了就多核对一点：库里这个 Job 未作废
+   * 的 reference 与传入集合完全一致，核对与占位之间不留窗口。哪一边多出
+   * 或少掉退款号都返回 null、不写占位，之后用一致的集合还能占到。给不进
+   * exclusive("advance") 锁的调用方（webhook 入口）用：读与占位之间财务
+   * 可能登记一笔网关外退款，照旧集合判「差额已吸收」会提前发。对不上
+   * 时这一轮不发，是已接受的代价——宁可漏发不可提前发：平台入口上
+   * 没有差额的 Job，派发轮也不补（见 gateway-refund-events）。不传时
+   * 跳过这项核对——派发轮末与登记在同一把锁里，轮中提交不了登记，而且
+   * 它手上的 reference 是全局快照、不是单个 Job 的集合。
    */
-  claimJobRefundedNotice(jobId: string): Promise<string | null>;
+  claimJobRefundedNotice(
+    jobId: string,
+    expectedReferences?: readonly string[],
+  ): Promise<string | null>;
   /**
    * 按 Job 一次查出网关退款与退款差额记录（#1873）：详情页按每条退款
    * 分录的网关结果显示 Refunded / Refund processing。只返回给定 Job 的
