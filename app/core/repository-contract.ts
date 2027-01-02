@@ -22,6 +22,7 @@ import { maskNzBankAccount } from "../worker/bank-account";
 import { isGrabRejectedError } from "./marketplace/assignments";
 import { isJobPriceChangedError } from "./marketplace/job-price-changed";
 import { preconditionOf } from "./marketplace/shared";
+import { isPlausibleId } from "./ids";
 import {
   recoveryActionLedgerEntry,
   type NewRecoveryAction,
@@ -9266,6 +9267,36 @@ export function repositoryContract(
     it("revertTopUpRefund：id 不存在返回 false（#3952）", async () => {
       expect(await repo.revertTopUpRefund("missing-top-up")).toBe(false);
     });
+
+    // 「id 不存在」之外的另一种情况（验收标准 2）：形状非法的 id 过不了
+    // isPlausibleId，按不存在处理、不抛错。先造一笔真的、可撤回的
+    // refunded 补付，非法 id 以它的 id 为前缀拼出来，断言它原样不动。
+    it.each([
+      { label: "含 /", make: (id: string) => `${id}/x` },
+      { label: "含 NUL 控制字符", make: (id: string) => `${id}\u0000` },
+      { label: "含换行控制字符", make: (id: string) => `${id}\n` },
+      {
+        label: "超过 128 个字符",
+        make: (id: string) => id + "a".repeat(129 - id.length),
+      },
+    ])(
+      "revertTopUpRefund：id 形状非法（$label）返回 false，生效过的 refunded 补付不变（#3952）",
+      async ({ make }) => {
+        const { topUp } = await appliedPriceChangeTopUp(repo, 10);
+        expect(await repo.markTopUpRefunded(topUp.id, "re_bad_id")).toBe(true);
+        const before = await existingTopUp(repo, topUp.id);
+        expect(before).toMatchObject({
+          status: "refunded",
+          refundReference: "re_bad_id",
+        });
+        const badId = make(topUp.id);
+        expect(isPlausibleId(badId)).toBe(false);
+
+        expect(await repo.revertTopUpRefund(badId)).toBe(false);
+
+        expect(await repo.getTopUp(topUp.id)).toEqual(before);
+      },
+    );
 
     it("同一笔生效过的 refunded 补付并发两次 revertTopUpRefund：恰好一次撤回，之后是 applied、没有退款凭据（#3952）", async () => {
       const { topUp } = await appliedPriceChangeTopUp(repo, 13);
