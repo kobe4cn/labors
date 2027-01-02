@@ -8,7 +8,11 @@ import { defineConfig, devices } from "@playwright/test";
 // 临时库，主链路按步骤串行（describe.serial），并发跑会互相踩数据。
 export default defineConfig({
   testDir: "e2e",
-  outputDir: "test-results",
+  // E2E_OUTPUT_DIR / E2E_REPORT_DIR（#3925）：门槛按分片给不同的目录（各片的
+  // trace、截图、html 报告互不覆盖），CI 和本地不设，路径不变。html 报告不能
+  // 放进 outputDir 里面（Playwright 报目录冲突），所以两个目录分开给；
+  // run.ts 的 server.log 跟着 E2E_OUTPUT_DIR 走。
+  outputDir: process.env.E2E_OUTPUT_DIR || "test-results",
   fullyParallel: false,
   workers: 1,
   // CI 里带 test.only 提交会让整套检查假绿，直接失败（本地不受影响）。
@@ -19,7 +23,7 @@ export default defineConfig({
   // 用例一行，整套输出都会进 agent 的上下文；dot 只打失败详情。
   reporter: [
     [process.env.SANDCASTLE_PROFILE ? "dot" : "list"],
-    ["html", { open: "never" }],
+    ["html", { open: "never", outputFolder: process.env.E2E_REPORT_DIR || "playwright-report" }],
   ],
   use: {
     baseURL: process.env.E2E_BASE_URL,

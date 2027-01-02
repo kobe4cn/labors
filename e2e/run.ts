@@ -11,6 +11,12 @@
 // 匹配 /(test|e2e|sandbox)/i，或 E2E_REUSE_DB 的值等于库名（护栏在
 // scripts/e2e-guard.ts），否则拒绝运行、不 TRUNCATE 任何表。
 //
+// 跳过构建（E2E_SKIP_BUILD=1，门槛用，#3925）：不在本进程 npm run build，直接
+// 起已有的 build/server/index.js（入口不在就报错退出，这时还没连库、没清
+// 数据）。门槛先构建一次、各分片复用：产物里唯一和实例有关的是
+// allowedActionOrigins（构建时的 APP_ORIGIN），而同源 POST 不靠它放行——
+// 收款实例（#1994）一直跑在构建时不知道的端口上。
+//
 // 全程不读本地 .env（验收标准 2）：本脚本不走 drizzle.config.ts（它会
 // loadEnvFile），传给 build 与服务进程的 APP_ORIGIN、S3_* 等变量逐个
 // 显式给值（AWS_SMS_* 给假值，生产组装要求 3 个必填项，#796）——下游模块
@@ -33,7 +39,7 @@
 //（一律 503）后显示原文——各页面「只显示原文」的结论和凭据没配时一样，
 // 不会读到本地 .env 里的真 Key。spec 同样读桩的请求记录来断言没出外网。
 import { spawn, type ChildProcess } from "node:child_process";
-import { mkdirSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, writeFileSync } from "node:fs";
 import { randomBytes } from "node:crypto";
 import { createServer, request as httpRequest } from "node:http";
 import { join } from "node:path";
@@ -69,16 +75,21 @@ import { routeLookupIdCandidate } from "./support/address-candidate";
 const ROOT = fileURLToPath(new URL("..", import.meta.url));
 
 // 失败时终端只打服务端日志的最后 SERVER_LOG_TAIL 行，完整日志写进
-// test-results/server.log（CI 失败时随 test-results/ 一起上传）。整份日志
-// 打到终端会一次撑大沙箱 agent 的上下文，定位问题通常只要最后一段。
+// <E2E_OUTPUT_DIR>/server.log（CI 失败时随 test-results/ 一起上传）。整份
+// 日志打到终端会一次撑大沙箱 agent 的上下文，定位问题通常只要最后一段。
 const SERVER_LOG_TAIL = 80;
-const SERVER_LOG_FILE = join("test-results", "server.log");
+// 和 playwright.config.ts 的 outputDir 读同一个变量（不设时同一个默认值）：
+// 门槛按分片给不同的目录，服务端日志跟着落在各片自己的目录里。
+const E2E_OUTPUT_DIR = process.env.E2E_OUTPUT_DIR || "test-results";
+const SERVER_LOG_FILE = join(E2E_OUTPUT_DIR, "server.log");
+// 生产构建的服务端入口（相对仓库根）。E2E_SKIP_BUILD=1 时复用它，必须已经在。
+const BUILD_ENTRY = join("build", "server", "index.js");
 
 function tailServerLog(log: string): string {
   const lines = log.split("\n");
   if (lines.length <= SERVER_LOG_TAIL) return log;
   try {
-    mkdirSync("test-results", { recursive: true });
+    mkdirSync(E2E_OUTPUT_DIR, { recursive: true });
     writeFileSync(SERVER_LOG_FILE, log);
   } catch {
     return log;
@@ -275,6 +286,14 @@ async function main(): Promise<number> {
     return 1;
   }
 
+  // 复用构建的入口要在连库之前就查：缺了直接报错退出，不留任何副作用
+  //（不建临时库、不清表）。
+  const reuseBuild = process.env.E2E_SKIP_BUILD === "1";
+  if (reuseBuild && !existsSync(BUILD_ENTRY)) {
+    console.error(`E2E_SKIP_BUILD=1 但找不到 ${BUILD_ENTRY}：先 npm run build`);
+    return 1;
+  }
+
   // 尝试建临时库；沙箱角色没有 CREATEDB（42501）且 E2E_REUSE_DB 有值时，
   // 退回直接用当前库并清空（#190 的决定：门槛环境每票独立库，清空安全）。
   // 清空不可逆，先过库名护栏（scripts/e2e-guard.ts，#229）：库名不匹配
@@ -443,16 +462,20 @@ async function main(): Promise<number> {
     // 也让 finally 里的 DROP 不被本进程的连接挡住。
     await pool.end();
 
-    const build = await run("npm", ["run", "build"], {
-      ...process.env,
-      APP_ORIGIN: appOrigin,
-      ...s3Env(s3Stub),
-    });
-    if (!build.ok) {
-      console.error(build.output);
-      throw new Error("npm run build 失败");
+    if (reuseBuild) {
+      console.log(`复用已有构建 ${BUILD_ENTRY}（E2E_SKIP_BUILD=1，不重新 build）`);
+    } else {
+      const build = await run("npm", ["run", "build"], {
+        ...process.env,
+        APP_ORIGIN: appOrigin,
+        ...s3Env(s3Stub),
+      });
+      if (!build.ok) {
+        console.error(build.output);
+        throw new Error("npm run build 失败");
+      }
+      console.log(`生产构建完成（APP_ORIGIN=${appOrigin}）`);
     }
-    console.log(`生产构建完成（APP_ORIGIN=${appOrigin}）`);
 
     // 主服务的环境：下面的收款实例（#1994）照抄这份，只改 PORT、APP_ORIGIN
     // 和 STRIPE_ALLOW_TEST_KEYS 三处，其余逐项共用——同一个库、同一把
