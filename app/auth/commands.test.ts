@@ -43,8 +43,10 @@ import {
 } from "../core/marketplace";
 import {
   isJobPriceChangedError,
+  isJobStatusChangedError,
   JobNotHideableError,
   JobPriceChangedError,
+  JobStatusChangedError,
   TopUpAlreadyPendingError,
   type ChangeJobPriceResult,
 } from "../core/marketplace/jobs";
@@ -1094,6 +1096,48 @@ describe("命令门面的角色收口", () => {
       7_000,
       undefined,
       10_000,
+    );
+  });
+
+  // #3827（CAN-024）：opts.expectedStatus（页面确认取消时看到的 Job 状态）
+  // 原样透传给 Core 第 4 参，状态已被并发改过时 Core 抛的
+  // JobStatusChangedError 原样上抛（路由映射 409），不映射成 400/403、不吞。
+  // 命令层漏传第 4 参时 toHaveBeenCalledWith 变红。
+  it("cancelJob：opts.expectedStatus 透传给 Core 第 4 参，JobStatusChangedError 原样上抛", async () => {
+    const { marketplace } = setup();
+    const requester = commandsFor(USERS.requester, marketplace);
+    const ownJob = await requester.publishJob(publishInput());
+    const stale = new JobStatusChangedError(ownJob.id, "grabbed", "open");
+    const spy = vi.spyOn(marketplace, "cancelJob").mockRejectedValueOnce(stale);
+
+    await expect(
+      requester.cancelJob(ownJob.id, { expectedStatus: "grabbed" }),
+    ).rejects.toBe(stale);
+    expect(spy).toHaveBeenCalledWith(
+      "requester-1",
+      ownJob.id,
+      undefined,
+      "grabbed",
+    );
+  });
+
+  // 不带期望状态的调用（#3828 接入前的路由）：第 4 参是 undefined。
+  it("cancelJob：不带 expectedStatus 时 Core 收到的第 4 参是 undefined（不传、行为不变）", async () => {
+    const { marketplace } = setup();
+    const requester = commandsFor(USERS.requester, marketplace);
+    const ownJob = await requester.publishJob(publishInput());
+    const spy = vi.spyOn(marketplace, "cancelJob");
+
+    const cancelled = await requester.cancelJob(ownJob.id, {
+      expectedPrice: ownJob.price,
+    });
+
+    expect(cancelled.status).toBe("cancelled");
+    expect(spy).toHaveBeenCalledWith(
+      "requester-1",
+      ownJob.id,
+      ownJob.price,
+      undefined,
     );
   });
 
@@ -9654,6 +9698,24 @@ describe("Organization：以组织名义发布、验收、打回与 Job 列表�
         jobId: job.id,
       }),
     ]);
+  });
+
+  // #3827（CAN-024）：代 Organization 取消同样带期望状态——页面读到 open、
+  // 确认后被 Grab。命令层把 onBehalfOf 时的 expectedStatus 丢掉的话，
+  // 这个用例会按 Grab 后规则取消成功（退款、Job 转 cancelled）、变红。
+  it("以 Organization 名义取消带 expectedStatus（#3827）：页面读到的 open 已被 Grab 改掉，Core 抛 JobStatusChangedError，不退款、Job 仍 grabbed", async () => {
+    const { repo, marketplace, b, org } = await orgWithMemberB();
+    const job = await b.publishJob({ ...publishInput(), onBehalfOf: org.id });
+    await marketplace.grab("worker-1", job.id);
+    const spy = vi.spyOn(marketplace, "cancelJob");
+    const ledgerBefore = (await repo.listLedgerEntries()).length;
+
+    await expect(
+      b.cancelJob(job.id, { onBehalfOf: org.id, expectedStatus: "open" }),
+    ).rejects.toSatisfy(isJobStatusChangedError);
+    expect(spy).toHaveBeenCalledWith(org.id, job.id, undefined, "open");
+    expect((await marketplace.getJob(job.id))?.status).toBe("grabbed");
+    expect(await repo.listLedgerEntries()).toHaveLength(ledgerBefore);
   });
 
   // #2660（#2678 验收的提示）：重新放出不动钱，Organization 名义同

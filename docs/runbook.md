@@ -1222,7 +1222,12 @@ PaymentIntent 上、还在平台账户里，Requester 没收到。webhook 收到
   `payment-failed-refunded`、或 Top-up 退款的那一行）。
   `refundId` 以 `rejected_` 开头时是 Stripe 拒绝创建退款的合成号（#3633）：
   Stripe 后台查不到这笔退款，按 `paymentIntentId` 到 Stripe 后台看拒绝
-  原因，在运营 Refunds 页作废后重新派发或登记线下退款。
+  原因，在运营 Refunds 页作废后重新派发或登记线下退款。以
+  `retry_exhausted_` 开头时是另一种合成号（#3635）：派发调 Stripe 连续
+  15 次出错（超时、限流这类可重试的错误），规则先按 `paymentIntentId`
+  向 Stripe 核对过——没有带这条分录 `metadata.ledgerEntryId` 的
+  succeeded / pending 退款——才转的失败，钱没退出去。处理同上：到
+  Stripe 后台按 PaymentIntent 查请求日志，看这 15 次为什么失败。
 - **第一步处理**：拿 `refundId` 到 Stripe 后台看这笔退款的失败原因
   （`failure_reason`，常见是卡已注销、过期），再找到它对应的分录：
 
@@ -1616,21 +1621,37 @@ Stripe，原路退回该 Job 的 PaymentIntent（ADR 0010）。七条 `refund �
 refund dispatch failed for entry <entryId> (job <jobId>, paymentIntent <paymentIntentId>): <错误名>
 ```
 
-- **之后的行为**：下一轮自动重试，幂等键不变（原路径是分录 id，拆分
-  路径是「分录 id:PaymentIntent id」）。Stripe 调用抛错时
-  钱可能其实已经退出去、已退金额不确定，所以本轮同一 PaymentIntent 剩下
-  的分录直接跳过——不调网关、不打日志，每个 PaymentIntent 每轮只有这一行。
+- **之后的行为**：幂等键不变（原路径是分录 id，拆分路径是「分录 id:
+  PaymentIntent id」），接下来怎么走按错误分：
+  - Stripe 调用出错（超时、限流这类可重试的错误，#3635）：按指数退避
+    重试。第一次失败后等 10 秒，之后每次翻倍，单次间隔最长 1 小时；到点
+    之前整个 Job 的退款分录都不进待派发——不调网关、不打日志，也不占每轮
+    的名额，所以这条日志每次真正调 Stripe 失败才多一行。退避状态存在
+    `refund_dispatch_attempts`（按分录一行），派发成功后清掉。
+  - 累计失败满 15 次（首次失败后约 6.4 小时）仍然失败：不再重试。先按
+    PaymentIntent 向 Stripe 核对，只认 metadata 带这条分录 id 的
+    succeeded / pending 退款。查到了，照常补落那笔退款，不算失败；查不到，
+    钱没退出去，转成失败——落一条合成号的记录和 platform/failed 事件，
+    进运营 Refunds 页，并打上面「告警 `[ops-alert] refund-failed`」
+    （退款号以 `retry_exhausted_` 开头）。核对这一步自己抛错的，这一轮
+    什么都不落，只多打一行
+    `refund retry exhausted reconcile failed for entry <entryId> (job <jobId>, paymentIntent <paymentIntentId>): <错误名>`，
+    一小时后再调一次 Stripe，调得通了才核对。
+  - Stripe 调用抛错时钱可能其实已经退出去、已退金额不确定，所以本轮
+    同一 PaymentIntent 剩下的分录直接跳过——不调网关、不打日志，每个
+    PaymentIntent 每轮只有这一行。
 - **字段**：`entry` 是分录 id，`job` 是 Job id，`paymentIntent` 是
   PaymentIntent id，冒号后面是错误名。只有查付款记录这一步就抛错时拿不到
   PaymentIntent id，这时没有 `, paymentIntent …` 这一段。
 - **处理**：
-  - 只出现一两轮就停：偶发失败（超时、限流）或调度进程重启，下一轮已经
-    成功，不用处理。
-  - 同一条 entry 连续多轮出现：规则自己不会停，要人工看。Stripe 上这个
+  - 只出现一两行就停：偶发失败（超时、限流）或调度进程重启，下一次
+    重试已经成功，不用处理。
+  - 同一条 entry 反复出现（间隔越拉越长）：满 15 次之前规则自己会重试，
+    但满 15 次就转失败、进运营 Refunds 页，所以要人工看。Stripe 上这个
     PaymentIntent 已经有退款的，其中一笔的 `metadata.ledgerEntryId` 等于
     entry 的，是下面「幂等键过期后重放」；都对不上的，是「已知对账缺口」
     第 1 条。Stripe 上没有退款的，按错误名查 Stripe 侧的原因，修好后
-    下一轮自动重试，不用补记录。
+    到点自动重试，不用补记录。
 
 ### 告警 `refund succeeded but record failed`
 
@@ -1904,10 +1925,12 @@ refund dispatch batch stalled for entry <entryId> (<n> entries this round): no e
     refund deferred for entry <entryId> (paymentIntent <paymentIntentId>): refunded amount uncertain this round
     ```
 
-    本轮这个 PaymentIntent 的已退金额不确定：同一轮里更前面的分录网关
-    调用抛错或退款记录落库失败，本轮同一 PaymentIntent 剩下的分录就不
-    调网关、差额也不记，下一轮按落库的记录重算、自动重试。uncertain 的
-    口径见「告警 `[ops-alert] refund-reconcile-mismatch`」一节。
+    本轮这个 PaymentIntent 的已退金额不确定：同一轮里更前面的分录退款
+    记录落库失败，本轮同一 PaymentIntent 剩下的分录就不调网关、差额也
+    不记，下一轮按落库的记录重算、自动重试。更前面的分录是 Stripe 调用
+    抛错时不打这一行（#3635）：可重试的错误已按指数退避重试，同一个
+    Job 剩下的分录本轮静默跳过。uncertain 的口径见「告警
+    `[ops-alert] refund-reconcile-mismatch`」一节。
 
 ### 幂等键过期后重放：规则自动向网关核对，对不上出 `refund-reconcile-mismatch` 告警（#1567、#2131）
 
@@ -2026,13 +2049,16 @@ Webhook 原路全额退回，幂等键 `pf-refund:<jobId>`，没有分录、两�
 PaymentIntent 后面的退款分录按真实余额封顶，差额走 `refund capped`。
 没收到事件的（漏订事件、上线前的退款），规则算出的可退余额仍比 Stripe
 实际能退的多：同一 PaymentIntent 后面还有退款分录时，网关会按超额拒绝，
-表现为每轮一条 `refund dispatch failed`；已经被全额退过的那条走的是
+表现为 `refund dispatch failed`（#3635 起按指数退避重试，累计 15 次仍
+失败就转失败、打 `refund-failed` 告警，退款号以 `retry_exhausted_` 开头）；
+已经被全额退过的那条走的是
 「幂等键过期后重放」的网关核对，对不上时出一条 `refund-reconcile-mismatch`
-告警并写差额终止。下面的识别与处理针对没有终止、还在每轮重试的情况；
+告警并写差额终止。下面的识别与处理针对还没转失败、还在重试的情况；
 先按退款号查一下 `gateway_refund_events`，有行说明事件已收到、已计入。
 
 - **识别**：
-  - 调度进程日志里同一条 entry 每轮一行 `refund dispatch failed`，
+  - 调度进程日志里同一条 entry 一行 `refund dispatch failed`（间隔从
+    10 秒起逐次翻倍，最长 1 小时），
     Stripe 后台上这个 PaymentIntent 已经有退款。错误名：只退了一部分时
     Stripe 按超额拒绝，日志末尾只是 `Error`（Stripe SDK 的错误类不设
     `name`），在 Stripe 后台的请求日志里能看到被拒的退款请求；已经被

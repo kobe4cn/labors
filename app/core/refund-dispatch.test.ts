@@ -592,7 +592,7 @@ describe("refundDispatchRule（advanceToNow 注入 dueRules）", () => {
     ).toBe(10_500);
   });
 
-  it("某一条网关退款失败时只打一次「refund dispatch failed」、其余 PaymentIntent 的分录照常派发；同一 PaymentIntent 剩下的分录本轮跳过，失败的那条下次 advance 连同它们一起补发，总数不重复", async () => {
+  it("某一条网关退款失败时只打一次「refund dispatch failed」、其余 PaymentIntent 的分录照常派发；同一 PaymentIntent 剩下的分录本轮静默跳过，失败的那条下次 advance 连同它们一起补发，总数不重复", async () => {
     const { clock, marketplace, payments } = await setup();
     const first = await publishPaid(marketplace, payments, "r1");
     const second = await publishPaid(marketplace, payments, "r2");
@@ -624,9 +624,9 @@ describe("refundDispatchRule（advanceToNow 注入 dueRules）", () => {
 
     // 第一条失败（mockRejectedValueOnce 只拦一次）。网关调用抛错时这笔
     // 钱可能其实已经退出去、已退金额不确定：同一 PaymentIntent 剩下的
-    // 分录（第一张 Job 的 Service Fee）本轮不派发，打一条「refund
-    // deferred」（#1996 验收 6）；另一张 Job 的两条照常发出。网关被调用
-    // 3 次：失败的那次，加另一张 Job 的两条
+    // 分录（第一张 Job 的 Service Fee）本轮不派发、静默跳过（可重试的
+    // 失败让整个 Job 进退避，不再打「refund deferred」，#3635）；另一张
+    // Job 的两条照常发出。网关被调用 3 次：失败的那次，加另一张 Job 的两条
     expect(refundCalls).toHaveBeenCalledTimes(3);
     expect(payments.refunds.map((refund) => refund.amount)).toEqual([
       10_000, 500,
@@ -635,14 +635,14 @@ describe("refundDispatchRule（advanceToNow 注入 dueRules）", () => {
       payments.refunds.map((refund) => refund.paymentIntentId),
     ).toEqual([second.intentId, second.intentId]);
 
-    // 日志写分录 id、job id、PaymentIntent id 与错误类型，不打金额和
-    // message。也不打「refund succeeded but record failed」：那是退款已
-    // 发出的告警
-    expect(error).toHaveBeenCalledTimes(2);
+    // 日志只打失败那一条：写分录 id、job id、PaymentIntent id 与错误类型，
+    // 不打金额和 message。被挡的那条没有「refund deferred」（#3635），也
+    // 不打「refund succeeded but record failed」：那是退款已发出的告警
+    expect(error).toHaveBeenCalledTimes(1);
     expect(error).toHaveBeenCalledWith(
       `refund dispatch failed for entry ${failedEntry.id} (job ${first.job.id}, paymentIntent ${first.intentId}): Error`,
     );
-    expect(error).toHaveBeenCalledWith(
+    expect(error).not.toHaveBeenCalledWith(
       `refund deferred for entry ${deferredEntry.id} (paymentIntent ${first.intentId}): refunded amount uncertain this round`,
     );
     const logged = error.mock.calls.flat().join(" ");
@@ -674,9 +674,9 @@ describe("refundDispatchRule（advanceToNow 注入 dueRules）", () => {
     ]);
     const keys = payments.refunds.map((refund) => refund.idempotencyKey);
     expect(new Set(keys).size).toBe(4);
-    // 补发成功，不再有新告警（第一轮的一条 dispatch failed、一条
-    // deferred 保持不变）
-    expect(error).toHaveBeenCalledTimes(2);
+    // 补发成功，不再有新告警（第一轮只有一条 dispatch failed；被挡的
+    // 那条没有 deferred 日志，#3635）
+    expect(error).toHaveBeenCalledTimes(1);
   });
 
   // #2202：一轮取满上限且零推进时打 stalled 告警交值班人工处理。前两条
@@ -818,7 +818,7 @@ describe("refundDispatchRule（advanceToNow 注入 dueRules）", () => {
 
   // #2202：refund deferred 也不算推进——同 PaymentIntent 失败后跳过的
   // 分录与 dispatch failed 一样把本轮卡成零推进。
-  it("limit=2 时同一 Job 的两条分录一条失败、一条被 uncertain 挡住（refund deferred）：本轮零推进，打 stalled 告警", async () => {
+  it("limit=2 时同一 Job 的两条分录一条失败、另一条静默跳过（不打 refund deferred）：本轮零推进，打 stalled 告警", async () => {
     const { clock, marketplace, payments } = await setup({ limit: 2 });
     const { job, intentId } = await publishPaid(marketplace, payments, "r1");
     await marketplace.cancelJob("r1", job.id);
@@ -835,20 +835,21 @@ describe("refundDispatchRule（advanceToNow 注入 dueRules）", () => {
     clock.advance(3_600_000);
     await marketplace.advanceToNow();
 
-    // 第一条调了网关且失败；第二条同一个 PaymentIntent、本轮被挡
-    // （refund deferred），没调网关。零推进且取满上限 → stalled 告警，
-    // 带的是本轮被挡住的第一条（Secured Amount 那条）的分录 id
+    // 第一条调了网关且失败；第二条属于同一个 Job、本轮因退避静默跳过
+    // （#3635：不再打「refund deferred」），没调网关。网关失败的这一轮
+    // 仍按原口径判 stalled：零推进且取满上限 → stalled 告警，带的是本轮
+    // 被挡住的第一条（Secured Amount 那条）的分录 id
     expect(refundCalls).toHaveBeenCalledTimes(1);
-    expect(errorLog).toHaveBeenCalledTimes(3);
+    expect(errorLog).toHaveBeenCalledTimes(2);
     expect(errorLog).toHaveBeenCalledWith(
       `refund dispatch failed for entry ${securedEntry?.id} (job ${job.id}, paymentIntent ${intentId}): Error`,
     );
     expect(errorLog).toHaveBeenCalledWith(
-      `refund deferred for entry ${feeEntry?.id} (paymentIntent ${intentId}): refunded amount uncertain this round`,
-    );
-    expect(errorLog).toHaveBeenCalledWith(
       `refund dispatch batch stalled for entry ${securedEntry?.id} (2 entries this round): no entry advanced`,
     );
+    expect(
+      errorLog.mock.calls.filter(([message]) => message.startsWith("refund deferred")),
+    ).toHaveLength(0);
   });
 
   it("查付款记录抛错：这条分录打「refund dispatch failed」时还拿不到 PaymentIntent id，不写这个字段、也不调网关；下一轮重试补发，总数不重复", async () => {
@@ -2270,7 +2271,7 @@ describe("refundDispatchRule 封顶到 PaymentIntent 可退余额（决定 1B，
     expect(await pendingIds()).toEqual([entry.id]);
   });
 
-  it("作废重派过的分录遇到网关临时错误（#3908）：不当重放处理——标 uncertain、打 refund dispatch failed，不写退避 hold；下一轮不退避，用同一把键照常再调网关并落记录", async () => {
+  it("作废重派过的分录遇到网关临时错误（#3908）：不当重放处理——标 uncertain、打 refund dispatch failed，不写重放退避 hold；下一轮不按重放退避，用同一把键照常再调网关并落记录", async () => {
     const ctx = await setup();
     const { clock, repo, payments, marketplace } = ctx;
     const { job, intentId } = await publishPaid(marketplace, payments, "r1");
@@ -2292,7 +2293,6 @@ describe("refundDispatchRule 封顶到 PaymentIntent 可退余额（决定 1B，
       .spyOn(payments, "refund")
       .mockRejectedValueOnce(new Error("gateway unavailable"));
     const failedLine = `refund dispatch failed for entry ${entry.id} (job ${job.id}, paymentIntent ${intentId}): Error`;
-    const deferredLine = `refund deferred for entry ${later.id} (paymentIntent ${intentId}): refunded amount uncertain this round`;
     /** 分录 id:金额:幂等键，按调用顺序 */
     const callKeys = () =>
       refundCalls.mock.calls.map(([input]) => [
@@ -2314,17 +2314,25 @@ describe("refundDispatchRule 封顶到 PaymentIntent 可退余额（决定 1B，
       (await repo.listGatewayRefundVoidedReferences([entry.id])).get(entry.id),
     ).toContain(failedReference);
     // 临时错误抛给分录级的兜底：打 refund dispatch failed、标了 uncertain
-    //（后面那条同一 PaymentIntent 的分录被推迟、没调网关）；不是重放，
-    // 没有告警
-    expect(refundLogLines(error)).toEqual([failedLine, deferredLine]);
+    //（后面那条同一个 Job 的分录因退避静默跳过、没调网关，也不打
+    // refund deferred，#3635）；不是重放，没有告警
+    expect(refundLogLines(error)).toEqual([failedLine]);
     expect(await repo.listGatewayRefundReplayHolds([entry.id])).toEqual(
       new Map(),
     );
     expect(saveHold).toHaveBeenCalledTimes(0);
     expect(await pendingIds()).toEqual([entry.id, later.id]);
+    // 网关抛错记下 #3635 的重试退避：1 次、10 秒后再试（重放 hold 是
+    // 另一张表，仍然没写）
+    expect(await repo.getRefundDispatchAttempt(entry.id)).toMatchObject({
+      attempts: 1,
+      nextAttemptAt: new Date(clock.now().getTime() + 10_000),
+      lastErrorKind: "Error",
+    });
 
-    // 下一轮离 10 分钟的退避还远：没有 hold，不退避——同一把键、同一
-    // 金额再调网关并落记录；后面那条也跟着退完
+    // 下一轮（60 秒后）离重放退避的 10 分钟还远：没有 hold，不按重放退避
+    //——同一把键、同一金额再调网关并落记录；后面那条也跟着退完。派发
+    // 成功后重试退避记录也一并清掉
     clock.advance(60_000);
     await marketplace.advanceToNow();
     expect(callKeys()).toEqual([
@@ -2338,8 +2346,9 @@ describe("refundDispatchRule 封顶到 PaymentIntent 可退余额（决定 1B，
         .sort(),
     ).toEqual([`${entry.id}:4000`, `${later.id}:500`].sort());
     expect(await pendingIds()).toEqual([]);
+    expect(await repo.getRefundDispatchAttempt(entry.id)).toBeNull();
     // 这一轮没有新的日志行，hold 仍然没写
-    expect(refundLogLines(error)).toEqual([failedLine, deferredLine]);
+    expect(refundLogLines(error)).toEqual([failedLine]);
     expect(saveHold).toHaveBeenCalledTimes(0);
   });
 
@@ -4369,10 +4378,11 @@ describe("按资金来源拆退款（ADR 0018）", () => {
     expect(refundedByIntent.get(topUp.paymentIntentId)).toBe(1_262);
   });
 
-  // #2141 代理验收补充：两条路径共用一张 uncertain 表。原路径在首次
-  // 付款上网关抛错（钱可能已退）之后，同一轮里拆分路径走到同一笔首次
-  // 付款要被挡住、打「refund deferred」，不能照没扣这笔的余额再调网关
-  it("同一轮里原路径在首次付款上网关抛错：拆分那条退完 Top-up 后在首次付款处被挡，不调网关、打 refund deferred（#2141 代理验收补充）", async () => {
+  // #2141 代理验收补充：原路径在首次付款上网关抛错（钱可能已退）之后，
+  // 同一个 Job 排在后面的分录本轮静默跳过（#3635：可重试的失败让 Job
+  // 进退避，不再打「refund deferred」），不能照没扣这笔的余额再调网关。
+  // 别的 Job 在同一笔首次付款上的分录仍由共用的 uncertain 表挡住
+  it("同一轮里原路径在首次付款上网关抛错：同一个 Job 排在后面的拆分分录整条静默跳过，不调网关、不打 refund deferred；退避到期后两条一起派发（#2141 代理验收补充）", async () => {
     const { clock, repo, payments, marketplace } = await setup();
     const paid = await publishPaid(marketplace, payments, "r1");
     const job = paid.job;
@@ -4401,22 +4411,44 @@ describe("按资金来源拆退款（ADR 0018）", () => {
     clock.advance(3_600_000);
     await marketplace.advanceToNow();
 
-    // 网关只调了两次：E1 抛错的那次，E2 退 Top-up 的那次；E2 没有再碰
-    // 首次付款
-    expect(refundCalls).toHaveBeenCalledTimes(2);
+    // 网关只调了一次：E1 抛错的那次。E2 属于同一个 Job，本轮静默跳过，
+    // 连 Top-up 那份也没退。日志只有 E1 的 dispatch failed，没有 deferred
+    expect(refundCalls).toHaveBeenCalledTimes(1);
     expect(
       refundCalls.mock.calls.map((call) => call[0].paymentIntentId),
-    ).toEqual([initialIntentId, topUp.paymentIntentId]);
-    expect(
-      payments.refunds.map((refund) => [refund.paymentIntentId, refund.amount]),
-    ).toEqual([[topUp.paymentIntentId, 1_262]]);
-    expect(error).toHaveBeenCalledWith(
-      `refund deferred for entry ${afterEntry.id} (paymentIntent ${initialIntentId}): refunded amount uncertain this round`,
-    );
+    ).toEqual([initialIntentId]);
+    expect(payments.refunds).toEqual([]);
+    expect(error).toHaveBeenCalledTimes(1);
     expect(error).toHaveBeenCalledWith(
       `refund dispatch failed for entry ${beforeEntry.id} (job ${job.id}, paymentIntent ${initialIntentId}): Error`,
     );
     expect(await repo.listGatewayRefunds()).toEqual([]);
+
+    // 退避（10 秒）到期后的下一轮：E1 用同一把幂等键补发；E2 按「Top-up
+    // 在先」退两份，首次付款只退扣掉 E1 之后剩下的 1_500，不超退
+    clock.advance(10_000);
+    await marketplace.advanceToNow();
+    expect(
+      refundCalls.mock.calls.map((call) => [
+        call[0].ledgerEntryId,
+        call[0].paymentIntentId,
+        call[0].amount,
+      ]),
+    ).toEqual([
+      [beforeEntry.id, initialIntentId, 9_000],
+      [beforeEntry.id, initialIntentId, 9_000],
+      [afterEntry.id, topUp.paymentIntentId, 1_262],
+      [afterEntry.id, initialIntentId, 1_500],
+    ]);
+    expect(await repo.getRefundDispatchAttempt(beforeEntry.id)).toBeNull();
+    // 第二轮只多一条 E2 的差额告警（3_262 只退得出 2_762），没有新的
+    // dispatch failed 或 deferred
+    expect(
+      error.mock.calls.filter((call) => /refund dispatch failed|refund deferred/.test(call[0])),
+    ).toEqual([
+      [`refund dispatch failed for entry ${beforeEntry.id} (job ${job.id}, paymentIntent ${initialIntentId}): Error`],
+    ]);
+    expect(error).toHaveBeenCalledTimes(2);
   });
 
   it("同一轮里拆分先退、原路径后退同一笔首次付款：原路径那条的可退余额已经扣掉拆分本轮退的，网关一次就退成（#1996 验收 5）", async () => {
@@ -4554,19 +4586,17 @@ describe("按资金来源拆退款（ADR 0018）", () => {
     const second = await appendRefundEntry(repo, job.id, "r1", 500);
 
     // 第一轮：第一条在 Y 上抛错（钱可能已退），Y 本轮不确定；第二条
-    // 不能绕过 Y 去退首次付款，否则下一轮它会改从 Y 退、换了键
+    // 不能绕过 Y 去退首次付款，否则下一轮它会改从 Y 退、换了键（#3635
+    // 之后：同一个 Job 的第二条本轮整条跳过，下一轮才派发）
     payments.failNextRefund();
     clock.advance(3_600_000);
     await marketplace.advanceToNow();
     expect(refundCalls).toHaveBeenCalledTimes(1);
-    // 第一条打「refund dispatch failed」；第二条被挡住（Y 本轮不确定），
-    // 打一条只带两个 id 的「refund deferred」日志（#2088，以前静默）
-    expect(error).toHaveBeenCalledTimes(2);
+    // 第一条打「refund dispatch failed」；第二条属于同一个 Job，因可重试
+    // 失败进入退避而整条静默跳过（#3635：不再打「refund deferred」）
+    expect(error).toHaveBeenCalledTimes(1);
     expect(error.mock.calls[0]?.[0]).toBe(
       `refund dispatch failed for entry ${first.id} (job ${job.id}, paymentIntent ${topUpY.paymentIntentId}): Error`,
-    );
-    expect(error.mock.calls[1]?.[0]).toBe(
-      `refund deferred for entry ${second.id} (paymentIntent ${topUpY.paymentIntentId}): refunded amount uncertain this round`,
     );
 
     clock.advance(3_600_000);
@@ -4579,11 +4609,11 @@ describe("按资金来源拆退款（ADR 0018）", () => {
       `${second.id}:${topUpY.paymentIntentId}`,
     ]);
     expect(keys).not.toContain(`${second.id}:${initialIntentId}`);
-    // 第二轮不再有新日志：两条分录都推进完了，没有再被挡的
-    expect(error).toHaveBeenCalledTimes(2);
+    // 第二轮不再有新日志：两条分录都推进完了
+    expect(error).toHaveBeenCalledTimes(1);
   });
 
-  it("原路径的分录被本轮 uncertain 挡住：打一条只带分录与 PI 的「refund deferred」，不再静默跳过（#1996 验收 6）", async () => {
+  it("原路径的分录遇可重试错误后：同一个 Job 排在后面的分录本轮静默跳过，不调网关、不打 refund deferred；退避到期后下一轮一起补发（#1996 验收 6，#3635 起调整）", async () => {
     const { clock, repo, payments, marketplace } = await setup();
     const paid = await publishPaid(marketplace, payments, "r1");
     const job = paid.job;
@@ -4591,8 +4621,9 @@ describe("按资金来源拆退款（ADR 0018）", () => {
     const error = vi.spyOn(console, "error").mockImplementation(() => {});
     const refundCalls = vi.spyOn(payments, "refund");
     // 两条分录都产生在 Top-up 生效之前：都走原路径、同一笔首次付款。
-    // E1 的网关调用抛错，首次付款本轮不确定；E2 不再调网关（也不打
-    // dispatch failed），改打一条与拆分路径同口径的「refund deferred」
+    // E1 的网关调用抛错（可重试）→ 这个 Job 进入退避；E2 属于同一个
+    // Job，本轮不再调网关（也不打 dispatch failed），静默跳过、不打
+    //「refund deferred」（#1996 验收 6 原来要求打这条，#3635 起改为不打）
     const topUp = await applyPaidTopUp(
       repo,
       payments,
@@ -4609,16 +4640,21 @@ describe("按资金来源拆退款（ADR 0018）", () => {
     await marketplace.advanceToNow();
 
     expect(refundCalls).toHaveBeenCalledTimes(1);
-    expect(error).toHaveBeenCalledTimes(2);
+    expect(error).toHaveBeenCalledTimes(1);
     expect(error.mock.calls[0]?.[0]).toBe(
       `refund dispatch failed for entry ${first.id} (job ${job.id}, paymentIntent ${initialIntentId}): Error`,
     );
-    expect(error.mock.calls[1]?.[0]).toBe(
-      `refund deferred for entry ${second.id} (paymentIntent ${initialIntentId}): refunded amount uncertain this round`,
-    );
+    expect(
+      error.mock.calls.filter(([message]) => message.startsWith("refund deferred")),
+    ).toHaveLength(0);
+    // 记下退避：1 次，10 秒后再试
+    expect(await repo.getRefundDispatchAttempt(first.id)).toMatchObject({
+      attempts: 1,
+      nextAttemptAt: new Date(clock.now().getTime() + 10_000),
+    });
 
-    // 第二轮：E1 重放退成，E2 正常退，没有新的被挡日志
-    clock.advance(3_600_000);
+    // 第二轮（退避到期后）：E1 重放退成，E2 正常退，没有新的日志
+    clock.advance(10_000);
     await marketplace.advanceToNow();
 
     const keys = refundCalls.mock.calls.map((call) => call[0]?.idempotencyKey);
@@ -4631,7 +4667,9 @@ describe("按资金来源拆退款（ADR 0018）", () => {
     for (const call of refundCalls.mock.calls) {
       expect(call[0]?.paymentIntentId).toBe(initialIntentId);
     }
-    expect(error).toHaveBeenCalledTimes(2);
+    // 派发成功后退避记录清掉
+    expect(await repo.getRefundDispatchAttempt(first.id)).toBeNull();
+    expect(error).toHaveBeenCalledTimes(1);
   });
 
   it("拆分时某笔来源退款成功但落记录失败：本轮不再碰后面的来源，下一轮先按同一个键重放这笔、补上记录再接着退（#2100 代理验收）", async () => {
@@ -6061,7 +6099,6 @@ describe("按资金来源拆退款（ADR 0018）", () => {
       .mockRejectedValueOnce(new Error("gateway unavailable"));
     // 分录级兜底那一行带的是出错的来源（首次付款）的 PaymentIntent
     const failedLine = `refund dispatch failed for entry ${splitEntry.id} (job ${job.id}, paymentIntent ${initialIntentId}): Error`;
-    const deferredLine = `refund deferred for entry ${laterEntry.id} (paymentIntent ${initialIntentId}): refunded amount uncertain this round`;
     /** 分录 id:PI id:金额:幂等键，按调用顺序 */
     const callKeys = () =>
       refundCalls.mock.calls.map(([input]) => [
@@ -6093,8 +6130,9 @@ describe("按资金来源拆退款（ADR 0018）", () => {
       ),
     ).toContain(failedPart.reference);
     // 临时错误抛给分录级的兜底：打 refund dispatch failed、标了 uncertain
-    //（后面那条同一 PI 的分录被推迟、没调网关）；不是重放，没有告警
-    expect(refundLogLines(error)).toEqual([failedLine, deferredLine]);
+    //（后面那条同一个 Job 的分录因退避静默跳过、没调网关，也不打
+    // refund deferred，#3635）；不是重放，没有告警
+    expect(refundLogLines(error)).toEqual([failedLine]);
     expect(await repo.listGatewayRefundReplayHolds([splitEntry.id])).toEqual(
       new Map(),
     );
@@ -6103,8 +6141,9 @@ describe("按资金来源拆退款（ADR 0018）", () => {
     expect(await partKeys()).toEqual([`${splitEntry.id}:${topUpIntentId}:1262`]);
     expect(await pendingIds()).toEqual([splitEntry.id, laterEntry.id]);
 
-    // 下一轮离 10 分钟的退避还远：没有 hold，不退避——同一把键、同一
-    // 金额再调网关，只补退首次付款那份并落新 part；后面那条也跟着退完
+    // 下一轮（60 秒后）离重放退避的 10 分钟还远：没有 hold，不按重放退避
+    //——同一把键、同一金额再调网关，只补退首次付款那份并落新 part；
+    // 后面那条也跟着退完。派发成功后 #3635 的重试退避记录清掉
     clock.advance(60_000);
     await marketplace.advanceToNow();
     expect(callKeys()).toEqual([
@@ -6124,8 +6163,9 @@ describe("按资金来源拆退款（ADR 0018）", () => {
       false,
     );
     expect(await pendingIds()).toEqual([]);
+    expect(await repo.getRefundDispatchAttempt(splitEntry.id)).toBeNull();
     // 这一轮没有新的日志行，hold 仍然没写
-    expect(refundLogLines(error)).toEqual([failedLine, deferredLine]);
+    expect(refundLogLines(error)).toEqual([failedLine]);
     expect(saveHold).toHaveBeenCalledTimes(0);
   });
 
@@ -9640,7 +9680,7 @@ describe("refundDispatchRule 的 jobRefunded 通知（#2886）", () => {
     ]);
   });
 
-  it("同一 Job 原路径分录退满落库、拆分路径分录在 Top-up 上失败且后一条被 deferred：这一轮不发，下一轮补退成功后发恰好一条", async () => {
+  it("同一 Job 原路径分录退满落库、拆分路径分录在 Top-up 上失败且后一条本轮静默跳过（不打 refund deferred）：这一轮不发，下一轮补退成功后发恰好一条", async () => {
     const { clock, repo, marketplace, payments, notifier } = await setup();
     const paid = await publishPaid(marketplace, payments, "r1");
     const error = vi.spyOn(console, "error").mockImplementation(() => {});
@@ -9668,13 +9708,14 @@ describe("refundDispatchRule 的 jobRefunded 通知（#2886）", () => {
     clock.advance(3_600_000);
     await marketplace.advanceToNow();
 
-    // 先确认部分被挡：第一条退满落库；第二条失败、第三条因 Y 本轮不
-    // 确定被 deferred，都没落
+    // 先确认部分被挡：第一条退满落库；第二条失败、第三条属于同一个 Job
+    // 本轮因退避静默跳过（#3635：不打 refund deferred），都没落
     const keys = refundCalls.mock.calls.map((call) => call[0]?.idempotencyKey);
     expect(keys).toEqual([first.id, `${second.id}:${topUpY.paymentIntentId}`]);
     expect(error.mock.calls.map((call) => call[0])).toContain(
-      `refund deferred for entry ${third.id} (paymentIntent ${topUpY.paymentIntentId}): refunded amount uncertain this round`,
+      `refund dispatch failed for entry ${second.id} (job ${paid.job.id}, paymentIntent ${topUpY.paymentIntentId}): Error`,
     );
+    expect(error.mock.calls).toHaveLength(1);
     expect(await repo.listGatewayRefundEntryIds()).toEqual(new Set([first.id]));
     expect(await repo.listGatewayRefundParts([paid.job.id])).toEqual([]);
     expect(notifier.items).toEqual([]);
@@ -11646,4 +11687,776 @@ describe("refundDispatchRule 遇 RefundRejectedError：只调网关一次即转�
       ),
     ).toHaveLength(1);
   });
+});
+
+// #3635（拆 1）：可重试的网关失败按指数退避重试、超限核对后转失败。
+// 第 k 次失败之后等 min(10 秒 × 2^(k−1), 1 小时)再调网关。间隔在这里
+// 写死（RETRY_INTERVALS_MS[k − 1] 是第 k 次失败后的间隔），不从实现
+// 导出的常量算——常量改了这些用例要跟着红。第 15 次失败之后不再重试，
+// 所以一共 14 个间隔；从第 10 个起封顶 1 小时
+const RETRY_INTERVALS_MS = [
+  10_000, 20_000, 40_000, 80_000, 160_000, 320_000, 640_000, 1_280_000,
+  2_560_000, 3_600_000, 3_600_000, 3_600_000, 3_600_000, 3_600_000,
+];
+
+describe("refundDispatchRule 遇可重试的网关失败：指数退避重试、超限核对后转失败（#3635）", () => {
+  type RefundPath = "original" | "split";
+  /** 两条派发路径各跑一遍：原路径（整条退在首次付款上）、拆分路径（整条落在 Top-up 上） */
+  const refundPaths: [string, RefundPath][] = [
+    ["原路径", "original"],
+    ["拆分路径", "split"],
+  ];
+  /** 各用例第一轮派发的时刻（毫秒时间戳），退避从这里起算 */
+  const FIRST_ROUND_AT = NOW.getTime() + 3_600_000;
+  const HOUR_MS = 3_600_000;
+
+  /** console.error 里以 [ops-alert] refund-failed 开头的告警行，整行、按顺序 */
+  const refundFailedAlerts = (error: ReturnType<typeof spyConsoleError>) =>
+    error.mock.calls
+      .map(([message]) => String(message))
+      .filter((line) => line.startsWith("[ops-alert] refund-failed"));
+
+  /**
+   * 一条待派发的分录（500），网关对它要退的那笔 PaymentIntent 持续抛
+   * 可重试的错误（普通 Error：既不是拒绝，也不是「已全额退款」的重放）。
+   * original：Job 没有 Top-up，整条退在首次付款上；split：先让一笔
+   * Top-up 生效，分录整条落在 Top-up 上
+   */
+  async function failingRefund(path: RefundPath) {
+    const ctx = await setup();
+    const paid = await publishPaid(ctx.marketplace, ctx.payments, "r1");
+    const intentId =
+      path === "split"
+        ? (
+            await applyPaidTopUp(
+              ctx.repo,
+              ctx.payments,
+              paid.job.id,
+              10_000,
+              { amount: 1_200, fee: 62 },
+              // Top-up 在分录产生（NOW）之前生效：分录走拆分路径
+              new Date(NOW.getTime() - 60_000),
+            )
+          ).paymentIntentId
+        : paid.intentId;
+    const entry = await appendRefundEntry(ctx.repo, paid.job.id, "r1", 500);
+    ctx.payments.rejectRefundsFor(intentId, new Error("gateway timeout"));
+    const error = spyConsoleError();
+    const refundCalls = vi.spyOn(ctx.payments, "refund");
+    /** 每次真正调网关失败打的那一行：只有三个 id 与错误类型 */
+    const failedLine = `refund dispatch failed for entry ${entry.id} (job ${paid.job.id}, paymentIntent ${intentId}): Error`;
+    return {
+      ...ctx,
+      job: paid.job,
+      entry,
+      intentId,
+      error,
+      failedLine,
+      /** 把时钟拨到指定时刻再推进一轮 */
+      runAt: async (at: number) => {
+        ctx.clock.set(new Date(at));
+        await ctx.marketplace.advanceToNow();
+      },
+      /** 这条分录调网关的次数 */
+      entryCallCount: () =>
+        refundCalls.mock.calls.filter(
+          ([input]) => input.ledgerEntryId === entry.id,
+        ).length,
+      /** 调网关时的入参，按调用顺序 */
+      gatewayCalls: () => refundCalls.mock.calls.map(([input]) => input),
+      /** 上面那一行失败日志打了几次 */
+      failureCount: () =>
+        error.mock.calls.filter(
+          ([message]) => String(message) === failedLine,
+        ).length,
+      /**
+       * 这条分录已落库的退款记录，每条是 [分录, PI, 金额, 退款号]（拆分路径
+       * 只写 parts）
+       */
+      persisted: async (): Promise<[string, string, number, string][]> =>
+        path === "split"
+          ? (await ctx.repo.listGatewayRefundParts([paid.job.id])).map(
+              (part) => [
+                part.ledgerEntryId,
+                part.paymentIntentId,
+                part.amount,
+                part.reference,
+              ],
+            )
+          : (await ctx.repo.listGatewayRefunds()).map((record) => [
+              record.ledgerEntryId,
+              record.paymentIntentId,
+              record.amount,
+              record.reference,
+            ]),
+      /** 这条分录的退避记录 */
+      attempt: () => ctx.repo.getRefundDispatchAttempt(entry.id),
+    };
+  }
+  type RefundProbe = Awaited<ReturnType<typeof failingRefund>>;
+
+  /**
+   * 第一轮：调网关 1 次、失败；记 1 次退避、10 秒后再试；整轮只打一行
+   * 失败日志
+   */
+  async function failFirst(probe: RefundProbe) {
+    await probe.runAt(FIRST_ROUND_AT);
+    expect(probe.entryCallCount()).toBe(1);
+    expect(probe.payments.refundRejectionAttempts.get(probe.intentId)).toBe(1);
+    expect(await probe.attempt()).toEqual({
+      attempts: 1,
+      nextAttemptAt: new Date(FIRST_ROUND_AT + 10_000),
+      lastErrorKind: "Error",
+    });
+    expect(refundLogLines(probe.error)).toEqual([probe.failedLine]);
+  }
+
+  /**
+   * 第 attempt 次失败（发生在 failedAt）之后、到点前 1 毫秒推进一轮：
+   * 不调网关、不打任何退款日志（别的规则打的与退款无关的行不算）；退避
+   * 记录原样——次数不变，下次时间 = failedAt + interval
+   */
+  async function expectHeld(
+    probe: RefundProbe,
+    attempt: number,
+    failedAt: number,
+    interval: number,
+  ) {
+    const calls = probe.entryCallCount();
+    const logs = refundLogLines(probe.error);
+    await probe.runAt(failedAt + interval - 1);
+    expect(probe.entryCallCount()).toBe(calls);
+    expect(refundLogLines(probe.error)).toEqual(logs);
+    expect(await probe.attempt()).toEqual({
+      attempts: attempt,
+      nextAttemptAt: new Date(failedAt + interval),
+      lastErrorKind: "Error",
+    });
+  }
+
+  /**
+   * 第 attempt 次失败（发生在 failedAt）之后的一轮：先看到点前不调网关
+   * （expectHeld），再到点（failedAt + 这一次的间隔）重试、又失败。断言
+   * 恰好多调一次网关、多打一行失败日志，退避记录次数 +1、下次时间 =
+   * 这一轮 + 再下一个间隔。返回这一次失败的时刻。只用到第 14 次失败
+   * （第 15 次的处理由各用例自己断言）
+   */
+  async function retryAndFail(
+    probe: RefundProbe,
+    attempt: number,
+    failedAt: number,
+  ) {
+    const interval = RETRY_INTERVALS_MS[attempt - 1]!;
+    await expectHeld(probe, attempt, failedAt, interval);
+    const retriedAt = failedAt + interval;
+    await probe.runAt(retriedAt);
+    expect(probe.entryCallCount()).toBe(attempt + 1);
+    expect(probe.payments.refundRejectionAttempts.get(probe.intentId)).toBe(
+      attempt + 1,
+    );
+    expect(await probe.attempt()).toEqual({
+      attempts: attempt + 1,
+      nextAttemptAt: new Date(retriedAt + RETRY_INTERVALS_MS[attempt]!),
+      lastErrorKind: "Error",
+    });
+    expect(probe.failureCount()).toBe(attempt + 1);
+    expect(refundLogLines(probe.error)).toHaveLength(attempt + 1);
+    return retriedAt;
+  }
+
+  /** 从第 1 次失败连着重试到第 14 次，返回第 14 次失败的时刻 */
+  async function failToFourteenth(probe: RefundProbe) {
+    await failFirst(probe);
+    let failedAt = FIRST_ROUND_AT;
+    for (let attempt = 1; attempt <= 13; attempt += 1) {
+      failedAt = await retryAndFail(probe, attempt, failedAt);
+    }
+    expect(probe.entryCallCount()).toBe(14);
+    return failedAt;
+  }
+
+  /**
+   * 第 15 次失败：第 14 次（发生在 fourteenthAt）之后到点重试、又失败。
+   * 到点前那一轮同样不调网关、不打日志。返回第 15 次失败的时刻
+   */
+  async function failFifteenth(probe: RefundProbe, fourteenthAt: number) {
+    await expectHeld(probe, 14, fourteenthAt, HOUR_MS);
+    const fifteenthAt = fourteenthAt + HOUR_MS;
+    await probe.runAt(fifteenthAt);
+    // 15 次失败、15 行失败日志
+    expect(probe.entryCallCount()).toBe(15);
+    expect(probe.payments.refundRejectionAttempts.get(probe.intentId)).toBe(15);
+    expect(probe.failureCount()).toBe(15);
+    return fifteenthAt;
+  }
+
+  /**
+   * 四个已付款的 Job，各有一条待派发分录（a 有两条），账本插入顺序
+   * a1、b1、a2、c1、d1 即待派发顺序；网关对 a 的 PaymentIntent 持续抛
+   * 可重试的错误
+   */
+  async function fourJobs(limit: number) {
+    const ctx = await setup({ limit });
+    const a = await publishPaid(ctx.marketplace, ctx.payments, "r1");
+    const b = await publishPaid(ctx.marketplace, ctx.payments, "r2");
+    const c = await publishPaid(ctx.marketplace, ctx.payments, "r3");
+    const d = await publishPaid(ctx.marketplace, ctx.payments, "r4");
+    const a1 = await appendRefundEntry(ctx.repo, a.job.id, "r1", 4_000);
+    const b1 = await appendRefundEntry(ctx.repo, b.job.id, "r2", 500);
+    const a2 = await appendRefundEntry(ctx.repo, a.job.id, "r1", 500);
+    const c1 = await appendRefundEntry(ctx.repo, c.job.id, "r3", 500);
+    const d1 = await appendRefundEntry(ctx.repo, d.job.id, "r4", 500);
+    ctx.payments.rejectRefundsFor(a.intentId, new Error("gateway timeout"));
+    const error = spyConsoleError();
+    const refundCalls = vi.spyOn(ctx.payments, "refund");
+    return {
+      ...ctx,
+      a,
+      b,
+      c,
+      d,
+      a1,
+      b1,
+      a2,
+      c1,
+      d1,
+      error,
+      a1FailedLine: `refund dispatch failed for entry ${a1.id} (job ${a.job.id}, paymentIntent ${a.intentId}): Error`,
+      /** 调过网关的分录，按调用顺序 */
+      calledEntries: () =>
+        refundCalls.mock.calls.map(([input]) => input.ledgerEntryId),
+      /** 以 prefix 开头的日志行数 */
+      lineCount: (prefix: string) =>
+        error.mock.calls.filter(([message]) =>
+          String(message).startsWith(prefix),
+        ).length,
+      runAt: async (at: number) => {
+        ctx.clock.set(new Date(at));
+        await ctx.marketplace.advanceToNow();
+      },
+    };
+  }
+
+  it.each(refundPaths)(
+    "%s：第 1 次失败后记退避（attempts=1、下次 = now+10s）；到点前推进不调网关、不打日志；到点重试又失败，间隔依次 10s、20s、40s…，第 10 次失败起封顶 1 小时",
+    async (_, path) => {
+      const probe = await failingRefund(path);
+      const { repo, payments, intentId, entry } = probe;
+
+      // 第 1 次失败
+      await probe.runAt(FIRST_ROUND_AT);
+      expect(probe.entryCallCount()).toBe(1);
+      expect(payments.refundRejectionAttempts.get(intentId)).toBe(1);
+      expect(await repo.getRefundDispatchAttempt(entry.id)).toEqual({
+        attempts: 1,
+        nextAttemptAt: new Date(FIRST_ROUND_AT + 10_000),
+        lastErrorKind: "Error",
+      });
+      // 整轮的退款日志只有这一行（只数带 refund 的行：同一轮里别的规则
+      // 打的与退款无关的日志不在这个议题的范围里，下同）
+      expect(probe.failureCount()).toBe(1);
+      expect(refundLogLines(probe.error)).toEqual([probe.failedLine]);
+
+      // 第 attempt 次失败（发生在 failedAt）之后：到点前 1 毫秒推进一轮，
+      // 不调网关、不打退款日志，退避记录不变；到点（failedAt + 这一次的
+      // 间隔）再推进，恰好多调一次网关、多打一行失败日志，退避记录的
+      // 次数 +1、下次时间 = 这一轮 + 再下一个间隔
+      let failedAt = FIRST_ROUND_AT;
+      for (let attempt = 1; attempt <= 10; attempt += 1) {
+        const interval = RETRY_INTERVALS_MS[attempt - 1]!;
+        const logs = refundLogLines(probe.error);
+        await probe.runAt(failedAt + interval - 1);
+        expect(probe.entryCallCount()).toBe(attempt);
+        expect(refundLogLines(probe.error)).toEqual(logs);
+        expect(await repo.getRefundDispatchAttempt(entry.id)).toEqual({
+          attempts: attempt,
+          nextAttemptAt: new Date(failedAt + interval),
+          lastErrorKind: "Error",
+        });
+
+        await probe.runAt(failedAt + interval);
+        expect(probe.entryCallCount()).toBe(attempt + 1);
+        expect(payments.refundRejectionAttempts.get(intentId)).toBe(
+          attempt + 1,
+        );
+        expect(await repo.getRefundDispatchAttempt(entry.id)).toEqual({
+          attempts: attempt + 1,
+          nextAttemptAt: new Date(
+            failedAt + interval + RETRY_INTERVALS_MS[attempt]!,
+          ),
+          lastErrorKind: "Error",
+        });
+        expect(probe.failureCount()).toBe(attempt + 1);
+        failedAt += interval;
+      }
+      // 第 10 次失败（attempt = 10）之后的间隔是封顶的 1 小时——上面比的
+      // RETRY_INTERVALS_MS[9] 是写死的 3_600_000，不封顶会是 5_120_000
+
+      // 11 次都失败：钱没退出去，什么都没落——没有退款记录、事件、告
+      // 警，也不发通知；日志就是那 11 行失败
+      expect(probe.entryCallCount()).toBe(11);
+      expect(await probe.persisted()).toEqual([]);
+      expect(await repo.listGatewayRefundEvents()).toEqual([]);
+      expect(refundFailedAlerts(probe.error)).toEqual([]);
+      expect(notificationsOf(probe.notifier)).toEqual([]);
+      expect(probe.failureCount()).toBe(11);
+      expect(refundLogLines(probe.error)).toHaveLength(11);
+    },
+  );
+
+  it.each(refundPaths)(
+    "%s：第 15 次仍失败时先向网关核对，PI 上没有本分录的退款（有一笔网关外的手工退款也不算）：落 retry_exhausted_ 合成号与 platform/failed 事件、打 refund-failed 告警，之后不再调网关；作废重派后第一次失败从 1 次重新计",
+    async (_, path) => {
+      const probe = await failingRefund(path);
+      const { repo, payments, marketplace, job, entry, intentId, error } =
+        probe;
+      const listRefunds = vi.spyOn(payments, "listRefunds");
+      const fourteenthAt = await failToFourteenth(probe);
+      // 到第 14 次为止没有核对过
+      expect(listRefunds).not.toHaveBeenCalled();
+
+      // 网关上这笔 PI 有一笔别的退款（Stripe 后台手工退的，不带本分录的
+      // metadata）：核对认的是「本分录自家的退款」，不能把它当成查到了
+      await payments.seedExternalRefund({
+        id: "re_external_manual",
+        paymentIntentId: intentId,
+        amount: 100,
+        status: "succeeded",
+      });
+
+      const fifteenthAt = await failFifteenth(probe, fourteenthAt);
+
+      // 核对恰好一次，查的是出错的这笔 PI
+      expect(listRefunds.mock.calls).toEqual([[intentId]]);
+      // 落一条合成号的记录（网关上查不到这个号）；退避记录清掉
+      const reference = `retry_exhausted_${entry.id}_${fifteenthAt}`;
+      expect(await probe.persisted()).toEqual([
+        [entry.id, intentId, 500, reference],
+      ]);
+      expect(await probe.attempt()).toBeNull();
+      // platform/failed 事件恰好一条
+      expect(await repo.listGatewayRefundEvents()).toMatchObject([
+        {
+          refundId: reference,
+          paymentIntentId: intentId,
+          amount: 500,
+          origin: "platform",
+          status: "failed",
+        },
+      ]);
+      // 转失败告警恰好一次，完整固定文案；整个过程的退款日志 = 15 行失败
+      // + 这 1 行告警
+      expect(refundFailedAlerts(error)).toEqual([
+        `[ops-alert] refund-failed refundId=${reference} paymentIntentId=${intentId} origin=platform`,
+      ]);
+      expect(refundLogLines(error)).toHaveLength(16);
+      // 转失败不算退完：不发 jobRefunded
+      expect(notificationsOf(probe.notifier)).toEqual([]);
+
+      // 之后不再调网关、不再核对、不再打退款日志
+      await probe.runAt(fifteenthAt + HOUR_MS);
+      await probe.runAt(fifteenthAt + 2 * HOUR_MS);
+      expect(probe.entryCallCount()).toBe(15);
+      expect(listRefunds).toHaveBeenCalledTimes(1);
+      expect(refundLogLines(error)).toHaveLength(16);
+
+      // 运营满 24 小时后作废这条失败记录，重新进入待派发。网关仍然失
+      // 败：退避从 1 次重新计——转失败时退避记录已清掉，没清的话这一
+      // 次失败直接又到上限
+      probe.clock.set(new Date(fifteenthAt + 24 * HOUR_MS));
+      await marketplace.voidGatewayRefund({
+        jobId: job.id,
+        ledgerEntryId: entry.id,
+        refundId: reference,
+        reason: "Refund failed after retries",
+        operatorId: "op-finance",
+      });
+      // Stripe 的幂等键此时已过期，重派的键带作废次数（:v1）
+      payments.expireIdempotencyKeys();
+      const reissuedAt = fifteenthAt + 25 * HOUR_MS;
+      await probe.runAt(reissuedAt);
+      expect(probe.gatewayCalls()[15]).toMatchObject({
+        ledgerEntryId: entry.id,
+        paymentIntentId: intentId,
+        amount: 500,
+        idempotencyKey:
+          path === "split" ? `${entry.id}:${intentId}:v1` : `${entry.id}:v1`,
+      });
+      expect(probe.entryCallCount()).toBe(16);
+      expect(await repo.getRefundDispatchAttempt(entry.id)).toEqual({
+        attempts: 1,
+        nextAttemptAt: new Date(reissuedAt + 10_000),
+        lastErrorKind: "Error",
+      });
+      // 这一次失败照常打一行；转失败的告警没有再打
+      expect(probe.failureCount()).toBe(16);
+      expect(refundFailedAlerts(error)).toHaveLength(1);
+      expect(listRefunds).toHaveBeenCalledTimes(1);
+    },
+  );
+
+  it.each(refundPaths)(
+    "%s：第 15 次仍失败、核对查到本分录自家的有效退款（同一 PI 上别的分录的、本分录挂在别的 PI 上的、本分录已取消的都不算）：照常补落那笔退款，不标失败、不告警，清掉退避记录，发 jobRefunded",
+    async (_, path) => {
+      const probe = await failingRefund(path);
+      const { repo, payments, job, entry, intentId, error } = probe;
+      const listRefunds = vi.spyOn(payments, "listRefunds");
+      const fourteenthAt = await failToFourteenth(probe);
+      // 网关的退款列表：四笔里只有最后一笔是本分录自家的（metadata 带本
+      // 分录 id、挂在本 PI、succeeded / pending）。第一笔虽然带本分录
+      // id、也挂在本 PI，但网关上已取消——钱没退出去，不算查到了
+      listRefunds.mockResolvedValue([
+        {
+          id: "re_own_canceled",
+          paymentIntentId: intentId,
+          amount: 500,
+          status: "canceled",
+          ledgerEntryId: entry.id,
+        },
+        {
+          id: "re_other_entry_same_intent",
+          paymentIntentId: intentId,
+          amount: 500,
+          status: "succeeded",
+          ledgerEntryId: randomUUID(),
+        },
+        {
+          id: "re_same_entry_other_intent",
+          paymentIntentId: "pi_other",
+          amount: 500,
+          status: "succeeded",
+          ledgerEntryId: entry.id,
+        },
+        {
+          id: "re_retry_landed",
+          paymentIntentId: intentId,
+          amount: 500,
+          status: "succeeded",
+          ledgerEntryId: entry.id,
+        },
+      ]);
+
+      const fifteenthAt = await failFifteenth(probe, fourteenthAt);
+
+      // 核对恰好一次，查的是出错的这笔 PI
+      expect(listRefunds.mock.calls).toEqual([[intentId]]);
+      // 补落的是网关上那笔退款；退避记录清掉
+      expect(await probe.persisted()).toEqual([
+        [entry.id, intentId, 500, "re_retry_landed"],
+      ]);
+      expect(await probe.attempt()).toBeNull();
+      // 没有失败：没有事件、没有告警；退款日志就是那 15 行失败
+      expect(await repo.listGatewayRefundEvents()).toEqual([]);
+      expect(refundFailedAlerts(error)).toEqual([]);
+      expect(refundLogLines(error)).toHaveLength(15);
+      expect(notificationsOf(probe.notifier)).toEqual([
+        { userId: "r1", event: { kind: "jobRefunded", jobId: job.id } },
+      ]);
+
+      // 分录退完了：下一轮不再调网关、不再核对
+      await probe.runAt(fifteenthAt + HOUR_MS);
+      expect(probe.entryCallCount()).toBe(15);
+      expect(listRefunds).toHaveBeenCalledTimes(1);
+    },
+  );
+
+  it.each(refundPaths)(
+    "%s：第一次失败其实钱已经退出去（超时），退避后重试时网关答「已全额退款」——向网关核对一致，补落那笔退款，退避记录一并清掉",
+    async (_, path) => {
+      const probe = await failingRefund(path);
+      const { repo, payments, job, entry, intentId, error } = probe;
+      const listRefunds = vi.spyOn(payments, "listRefunds");
+      await failFirst(probe);
+
+      // 网关上其实有本分录自家的退款（第一次调用超时，钱已经退了）；到点
+      // 重试时网关答「已全额退款」
+      payments.clearRefundRejections();
+      payments.failNextRefund(new RefundAlreadyCompletedError());
+      listRefunds.mockResolvedValue([
+        {
+          id: "re_timeout_landed",
+          paymentIntentId: intentId,
+          amount: 500,
+          status: "succeeded",
+          ledgerEntryId: entry.id,
+        },
+      ]);
+      await probe.runAt(FIRST_ROUND_AT + 10_000);
+
+      // 核对恰好一次，查的是出错的这笔 PI；补落的是网关上那笔退款；
+      // 退避记录清掉
+      expect(probe.entryCallCount()).toBe(2);
+      expect(listRefunds.mock.calls).toEqual([[intentId]]);
+      expect(await probe.persisted()).toEqual([
+        [entry.id, intentId, 500, "re_timeout_landed"],
+      ]);
+      expect(await probe.attempt()).toBeNull();
+      // 没有新的失败日志（退款日志只有第一次失败那一行）、没有事件和
+      // 告警；发 jobRefunded
+      expect(refundLogLines(error)).toEqual([probe.failedLine]);
+      expect(await repo.listGatewayRefundEvents()).toEqual([]);
+      expect(refundFailedAlerts(error)).toEqual([]);
+      expect(notificationsOf(probe.notifier)).toEqual([
+        { userId: "r1", event: { kind: "jobRefunded", jobId: job.id } },
+      ]);
+
+      // 分录退完了：下一轮不再调网关、不再核对
+      await probe.runAt(FIRST_ROUND_AT + 10_000 + HOUR_MS);
+      expect(probe.entryCallCount()).toBe(2);
+      expect(listRefunds).toHaveBeenCalledTimes(1);
+    },
+  );
+
+  it.each(refundPaths)(
+    "%s：退避中途重试成功——落那笔退款、清掉退避记录，不留失败（没有事件、告警），发 jobRefunded",
+    async (_, path) => {
+      const probe = await failingRefund(path);
+      const { repo, payments, job, entry, intentId, error } = probe;
+      const listRefunds = vi.spyOn(payments, "listRefunds");
+      await failFirst(probe);
+      let failedAt = FIRST_ROUND_AT;
+      for (let attempt = 1; attempt <= 2; attempt += 1) {
+        failedAt = await retryAndFail(probe, attempt, failedAt);
+      }
+      // 3 次失败，第 3 次之后等 40 秒
+
+      // 网关恢复：到点前仍不调网关
+      payments.clearRefundRejections();
+      await expectHeld(probe, 3, failedAt, 40_000);
+
+      // 到点重试成功
+      await probe.runAt(failedAt + 40_000);
+      expect(probe.entryCallCount()).toBe(4);
+      // 落的是网关这次成功创建的那笔退款（不是合成号）；重试沿用同一把
+      // 幂等键
+      expect(await probe.persisted()).toEqual([
+        [entry.id, intentId, 500, expect.stringMatching(/^refund-\d+$/)],
+      ]);
+      expect(payments.refunds.map((refund) => refund.idempotencyKey)).toEqual([
+        path === "split" ? `${entry.id}:${intentId}` : entry.id,
+      ]);
+      // 退避记录清掉，不留失败：没有事件、没有告警；退款日志是 3 次失败
+      // 的 3 行，成功这一轮没有新日志
+      expect(await probe.attempt()).toBeNull();
+      expect(await repo.listGatewayRefundEvents()).toEqual([]);
+      expect(refundFailedAlerts(error)).toEqual([]);
+      expect(refundLogLines(error)).toHaveLength(3);
+      expect(notificationsOf(probe.notifier)).toEqual([
+        { userId: "r1", event: { kind: "jobRefunded", jobId: job.id } },
+      ]);
+      // 没到上限，不需要核对
+      expect(listRefunds).not.toHaveBeenCalled();
+    },
+  );
+
+  it.each(refundPaths)(
+    "%s：第 15 次仍失败、核对本身抛错——已退金额不确定，不转失败也不落库，打一行核对失败日志，退避记录留着；一小时后再调网关，成功后清掉退避记录",
+    async (_, path) => {
+      const probe = await failingRefund(path);
+      const { repo, payments, job, entry, intentId, error } = probe;
+      const listRefunds = vi
+        .spyOn(payments, "listRefunds")
+        .mockRejectedValueOnce(new Error("gateway list timeout"));
+      const fourteenthAt = await failToFourteenth(probe);
+      expect(listRefunds).not.toHaveBeenCalled();
+
+      const fifteenthAt = await failFifteenth(probe, fourteenthAt);
+
+      expect(listRefunds.mock.calls).toEqual([[intentId]]);
+      // 这一轮的退款日志：15 行失败之后多一行核对失败（完整固定文案，
+      // 只有三个 id 与错误类型）
+      expect(refundLogLines(error)).toHaveLength(16);
+      expect(refundLogLines(error)[15]).toBe(
+        `refund retry exhausted reconcile failed for entry ${entry.id} (job ${job.id}, paymentIntent ${intentId}): Error`,
+      );
+      expect(await probe.persisted()).toEqual([]);
+      expect(await repo.listGatewayRefundEvents()).toEqual([]);
+      expect(refundFailedAlerts(error)).toEqual([]);
+      expect(notificationsOf(probe.notifier)).toEqual([]);
+      // 退避记录留着：15 次，一小时后再试
+      expect(await probe.attempt()).toEqual({
+        attempts: 15,
+        nextAttemptAt: new Date(fifteenthAt + HOUR_MS),
+        lastErrorKind: "Error",
+      });
+
+      // 一小时内不再调网关、不再打退款日志
+      await probe.runAt(fifteenthAt + HOUR_MS - 1);
+      expect(probe.entryCallCount()).toBe(15);
+      expect(refundLogLines(error)).toHaveLength(16);
+
+      // 到点、网关恢复：重试成功，退避记录清掉，不再核对
+      payments.clearRefundRejections();
+      await probe.runAt(fifteenthAt + HOUR_MS);
+      expect(probe.entryCallCount()).toBe(16);
+      expect(await probe.persisted()).toEqual([
+        [
+          entry.id,
+          intentId,
+          500,
+          expect.stringMatching(/^refund-\d+$/),
+        ],
+      ]);
+      expect(await probe.attempt()).toBeNull();
+      expect(listRefunds).toHaveBeenCalledTimes(1);
+      expect(refundLogLines(error)).toHaveLength(16);
+    },
+  );
+
+  it("limit=3：一个 Job 在退避中不影响别的 Job 派发、不计入 stalled；同一 Job 排在后面的分录不打 refund deferred；15 次失败正好打 15 行 refund dispatch failed", async () => {
+    const fx = await fourJobs(3);
+    const { repo, payments, a, b, c, d, a1, a2, b1, c1, d1, error } = fx;
+    /** 期望的网关调用序列：a1 每重试一次多一个 */
+    const expectedCalls = [a1.id, b1.id, c1.id, d1.id];
+    /** b、c、d 各发恰好一条 jobRefunded；a 的分录没退出去，一条没有 */
+    const refundedNotices = [
+      { userId: "r2", event: { kind: "jobRefunded", jobId: b.job.id } },
+      { userId: "r3", event: { kind: "jobRefunded", jobId: c.job.id } },
+      { userId: "r4", event: { kind: "jobRefunded", jobId: d.job.id } },
+    ];
+
+    // 第 1 次失败。这一轮取满 3 条：a1 失败；b1 属于别的 Job，照常退；
+    // a2 是同一个 Job 排在后面的分录，静默跳过（不调网关、不打
+    // refund deferred）。b1 推进了，不算 stalled
+    await fx.runAt(FIRST_ROUND_AT);
+    expect(fx.calledEntries()).toEqual([a1.id, b1.id]);
+    expect(refundLogLines(error)).toEqual([fx.a1FailedLine]);
+    expect(await repo.getRefundDispatchAttempt(a1.id)).toEqual({
+      attempts: 1,
+      nextAttemptAt: new Date(FIRST_ROUND_AT + 10_000),
+      lastErrorKind: "Error",
+    });
+
+    // 退避期内（到点前 1 毫秒）的一轮：a 的两条分录都不进待派发，名额
+    // 让给 c1、d1，两条都退出去；这一轮没有任何退款日志
+    await fx.runAt(FIRST_ROUND_AT + 10_000 - 1);
+    expect(fx.calledEntries()).toEqual(expectedCalls);
+    expect(refundLogLines(error)).toEqual([fx.a1FailedLine]);
+    expect(fx.lineCount("refund dispatch batch stalled")).toBe(0);
+    expect(notificationsOf(fx.notifier)).toEqual(refundedNotices);
+
+    // 第 2 到第 15 次失败：每次先在到点前推进一轮，不调网关、不打退款
+    // 日志；到点那一轮 a1 重试、又失败（恰好多调一次网关、多打一行），
+    // 排在后面的 a2 仍然静默跳过
+    let failedAt = FIRST_ROUND_AT;
+    for (let attempt = 1; attempt <= 14; attempt += 1) {
+      const interval = RETRY_INTERVALS_MS[attempt - 1]!;
+      await fx.runAt(failedAt + interval - 1);
+      expect(fx.calledEntries()).toEqual(expectedCalls);
+      expect(fx.lineCount("refund dispatch failed")).toBe(attempt);
+      expect(refundLogLines(error)).toHaveLength(attempt);
+      await fx.runAt(failedAt + interval);
+      expectedCalls.push(a1.id);
+      expect(fx.calledEntries()).toEqual(expectedCalls);
+      failedAt += interval;
+    }
+
+    // 15 次失败：a1 调了 15 次网关，refund dispatch failed 正好 15 行；
+    // a2 一次没调——包括第 15 次转失败的那一轮（a1 刚转失败，同一 Job
+    // 排在后面的 a2 那一轮同样静默跳过，不发 a 的 jobRefunded）
+    expect(payments.refundRejectionAttempts.get(a.intentId)).toBe(15);
+    expect(fx.calledEntries().filter((id) => id === a1.id)).toHaveLength(15);
+    expect(fx.lineCount("refund dispatch failed")).toBe(15);
+    expect(fx.calledEntries()).not.toContain(a2.id);
+    // 没有一条 refund deferred，也没有 stalled
+    expect(fx.lineCount("refund deferred")).toBe(0);
+    expect(fx.lineCount("refund dispatch batch stalled")).toBe(0);
+    // 整个过程的退款日志只有这 15 行，加第 15 次转失败的 1 行告警
+    expect(refundLogLines(error)).toHaveLength(16);
+    expect(refundFailedAlerts(error)).toEqual([
+      `[ops-alert] refund-failed refundId=retry_exhausted_${a1.id}_${failedAt} paymentIntentId=${a.intentId} origin=platform`,
+    ]);
+    expect(notificationsOf(fx.notifier)).toEqual(refundedNotices);
+    expect(await repo.getRefundDispatchAttempt(a1.id)).toBeNull();
+  });
+
+  it("limit=2：退避中的 Job 不占名额——退避期内的那一轮名额全给了别的 Job（两条都退出去），不打 stalled", async () => {
+    const fx = await fourJobs(2);
+    const { repo, b, c, d, a1, b1, c1, d1, error } = fx;
+
+    // 第 1 次失败。这一轮取满 2 条：a1 失败，b1 照常退（有推进，不算
+    // stalled）
+    await fx.runAt(FIRST_ROUND_AT);
+    expect(fx.calledEntries()).toEqual([a1.id, b1.id]);
+    expect(refundLogLines(error)).toEqual([fx.a1FailedLine]);
+
+    // 退避期内的一轮：a 的 a1、a2 都不进待派发，取到的是 c1、d1——名额
+    // 占满、两条都退出去（有推进），不算 stalled；a 没有新日志
+    await fx.runAt(FIRST_ROUND_AT + 10_000 - 1);
+    expect(fx.calledEntries()).toEqual([a1.id, b1.id, c1.id, d1.id]);
+    expect(refundLogLines(error)).toEqual([fx.a1FailedLine]);
+    expect(fx.lineCount("refund dispatch batch stalled")).toBe(0);
+    expect(notificationsOf(fx.notifier)).toEqual([
+      { userId: "r2", event: { kind: "jobRefunded", jobId: b.job.id } },
+      { userId: "r3", event: { kind: "jobRefunded", jobId: c.job.id } },
+      { userId: "r4", event: { kind: "jobRefunded", jobId: d.job.id } },
+    ]);
+    expect(await repo.getRefundDispatchAttempt(a1.id)).toEqual({
+      attempts: 1,
+      nextAttemptAt: new Date(FIRST_ROUND_AT + 10_000),
+      lastErrorKind: "Error",
+    });
+  });
+
+  it("不是网关退款抛出的错误不计入退避：查付款记录抛错只打一行 refund dispatch failed、不写退避记录，下一轮马上重试（不用等 10 秒）", async () => {
+    const { clock, repo, payments, marketplace } = await setup();
+    const { job, intentId } = await publishPaid(marketplace, payments, "r1");
+    const entry = await appendRefundEntry(repo, job.id, "r1", 500);
+    const error = spyConsoleError();
+    const recordAttempt = vi.spyOn(repo, "recordRefundDispatchAttempt");
+    vi.spyOn(repo, "getJobPayment").mockRejectedValueOnce(new Error("db down"));
+
+    clock.advance(3_600_000);
+    await marketplace.advanceToNow();
+    // 这一轮没有 PaymentIntent id，失败日志里不写这个字段
+    expect(error.mock.calls).toEqual([
+      [`refund dispatch failed for entry ${entry.id} (job ${job.id}): Error`],
+    ]);
+    expect(recordAttempt).not.toHaveBeenCalled();
+    expect(await repo.getRefundDispatchAttempt(entry.id)).toBeNull();
+
+    // 没有退避记录：1 秒后推进就重试，补发成功，不再打日志
+    clock.advance(1_000);
+    await marketplace.advanceToNow();
+    expect(
+      payments.refunds.map((refund) => [
+        refund.paymentIntentId,
+        refund.idempotencyKey,
+      ]),
+    ).toEqual([[intentId, entry.id]]);
+    expect(recordAttempt).not.toHaveBeenCalled();
+    expect(error.mock.calls).toHaveLength(1);
+  });
+
+  it.each(refundPaths)(
+    "%s：网关拒绝（RefundRejectedError）不是可重试的错误——走转失败，不写退避记录、不打 refund dispatch failed",
+    async (_, path) => {
+      const probe = await failingRefund(path);
+      const { entry, intentId } = probe;
+      probe.payments.rejectRefundsFor(
+        intentId,
+        new RefundRejectedError("card_declined"),
+      );
+      const recordAttempt = vi.spyOn(
+        probe.repo,
+        "recordRefundDispatchAttempt",
+      );
+
+      await probe.runAt(FIRST_ROUND_AT);
+
+      expect(probe.entryCallCount()).toBe(1);
+      expect(recordAttempt).not.toHaveBeenCalled();
+      expect(await probe.attempt()).toBeNull();
+      // 合成号是拒绝的前缀（rejected_），不是重试超限的 retry_exhausted_
+      expect(await probe.persisted()).toEqual([
+        [entry.id, intentId, 500, `rejected_${entry.id}_${FIRST_ROUND_AT}`],
+      ]);
+      expect(probe.failureCount()).toBe(0);
+      // 退款日志只有拒绝的那一行（#3633）和转失败的告警，没有失败日志
+      expect(refundLogLines(probe.error)).toEqual([
+        `refund rejected by gateway for entry ${entry.id} (job ${probe.job.id}, paymentIntent ${intentId}): RefundRejectedError type=- code=card_declined message="refund: gateway rejected creating the refund"`,
+        `[ops-alert] refund-failed refundId=rejected_${entry.id}_${FIRST_ROUND_AT} paymentIntentId=${intentId} origin=platform`,
+      ]);
+    },
+  );
 });

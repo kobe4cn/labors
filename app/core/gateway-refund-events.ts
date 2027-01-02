@@ -40,6 +40,16 @@
 // 最后一轮发。发送失败（查收件人或任一收件人 publish 抛错）把占位标
 // 失败，由派发轮每轮开头重发（#3434）。通知不写账本、不改已有分录。
 //
+// 占位带 reference 条件（#3985）：webhook 不进 exclusive("advance") 锁，
+// 入口「读已登记的退款号」与「占位」之间，财务可能把一笔 succeeded 的
+// 网关外退款登记到别的分录上。那笔钱记在了那条分录上、不能再当额度吸
+// 收差额，入口手上却是登记前读出的 reference，照它判「差额已吸收」会提
+// 前发。所以两个入口都把读出的 reference 集合带进占位，占位在同一条
+// 语句里核对「与库里已登记的一致」，对不上就不占、不发。已接受的代价
+// 是漏发，不是提前发：并发登记时这一轮不发，要等这张 Job 之后的
+// webhook 事件或派发轮再判；平台入口上没有差额的 Job，之后的派发轮
+// 也不会回头补这一条。
+//
 // 退满的补付标 refunded（#3782，VAR-015 webhook 路径，ADR 0018）：Stripe
 // 后台手工退的款没有分录，派发路径（#3781）碰不到，由这里在事件落库、
 // 存储里的状态是 succeeded 时标；派发发出时网关回 pending、当时没标的
@@ -375,6 +385,12 @@ async function unmarkRefundedTopUp(
  * 见 claimAndSendJobRefunded）。占不到位的两种情况都交给派发轮：别的
  * 入口已经发过的不重复发；该 Job 还有待派发分录的，等派发轮把它退
  * 完、轮末发。
+ *
+ * 占位带 reference 条件（#3985）：判断「退完了」读出的 reference 集合
+ * 原样交给占位核对。读与占位之间财务登记了一笔网关外退款时，库里的
+ * reference 已经对不上，这里不占、不发——已接受的代价是这一轮漏发；
+ * 这张 Job 没有差额、也没有待派发分录的话，派发轮不会再碰它，没有人
+ * 补发这一条。
  */
 async function notifyRequesterOfGatewayRefund(
   deps: GatewayRefundNotifyDeps,
@@ -400,7 +416,11 @@ async function notifyRequesterOfGatewayRefund(
     if (await hasUnabsorbedShortfall(deps.repo, outcomes, parts)) {
       return;
     }
-    await claimAndSendJobRefunded(deps, jobId);
+    await claimAndSendJobRefunded(
+      deps,
+      jobId,
+      registeredReferences(outcomes.refunds, parts),
+    );
   } catch (error) {
     console.error(
       `notification jobRefunded ${jobId ?? refundId}: ${errorNameOf(error)}`,
@@ -419,14 +439,22 @@ async function notifyRequesterOfGatewayRefund(
  * 失败的状态、不重发；占位成功后、发送之前进程崩溃也一样会漏发——
  * 与派发轮末同一类已知缺口（#3369 的 decided）。占位本身抛错往上抛，
  * 由入口的外层 try/catch 记日志（那时 jobId 已经查到）。
+ *
+ * references 是入口判断「退完了」时读出的这张 Job 已登记的退款号，原样
+ * 交给占位核对（#3985）：读与占位之间财务登记了一笔网关外退款的话，
+ * 库里的 reference 已经和它对不上，占位返回 null、不发。这一轮漏发，
+ * 留给之后的事件或派发轮再判——宁可漏发，不可提前发。派发轮末不传
+ * （它和登记在同一把锁里，见 refund-dispatch）。
  */
 async function claimAndSendJobRefunded(
   deps: GatewayRefundNotifyDeps,
   jobId: string,
+  references: readonly string[],
 ): Promise<void> {
   // null：已被占过（任一入口发过、派发轮末发过），或该 Job 还有待派发
-  // 分录（派发轮发最后一轮时会发）——都不发
-  const claimed = await deps.repo.claimJobRefundedNotice(jobId);
+  // 分录（派发轮发最后一轮时会发）——都不发；或已登记的 reference 与
+  // 读出来的对不上（#3985，并发登记，留给之后的事件）——也不发
+  const claimed = await deps.repo.claimJobRefundedNotice(jobId, references);
   if (claimed === null) {
     return;
   }
@@ -457,6 +485,10 @@ async function claimAndSendJobRefunded(
  * （状态守卫与 previousStatus 判断），别的入口已经发过的占不到位，都
  * 不重复发。发送失败把占位标失败，由派发轮每轮开头重发（#3434）；不
  * 写账本、不改已有分录（#3656 方案 A：网关外退款只在读时抵扣）。
+ *
+ * 占位带 reference 条件（#3985，同平台入口）：判断用的 reference 集合
+ * 原样交给占位核对，读与占位之间财务登记了一笔网关外退款时不占、不
+ * 发，这一轮漏发，等这张 Job 之后的 webhook 事件或派发轮再判。
  */
 async function notifyAbsorbedShortfall(
   deps: GatewayRefundNotifyDeps,
@@ -485,7 +517,11 @@ async function notifyAbsorbedShortfall(
     if (await hasUnabsorbedShortfall(deps.repo, outcomes, parts)) {
       return;
     }
-    await claimAndSendJobRefunded(deps, jobId);
+    await claimAndSendJobRefunded(
+      deps,
+      jobId,
+      registeredReferences(outcomes.refunds, parts),
+    );
   } catch (error) {
     console.error(
       `notification jobRefunded ${jobId ?? refundId}: ${errorNameOf(error)}`,
@@ -516,8 +552,8 @@ function hasUnsettledRefund(
  * 个 PI 的差额超出额度就是没退完：部分吸收、pending 未确认、登记过的网关
  * 外退款不算额度。没有差额记录时不算没吸收，也不多查；有差额时额度按
  * PI 一次查出（多一条 SQL，#1101）。recordedReferences 用调用方已读的
- * refunds 与 parts 的 reference——财务登记过的网关外退款已在落库记录
- * 里，同一笔钱只算一次。
+ * refunds 与 parts 的 reference（registeredReferences）——财务登记过的
+ * 网关外退款已在落库记录里，同一笔钱只算一次。
  */
 async function hasUnabsorbedShortfall(
   repo: RefundOutcomeReader,
@@ -536,14 +572,27 @@ async function hasUnabsorbedShortfall(
   }
   const externalByIntent = succeededExternalByIntent(
     await repo.listExternalGatewayRefundEvents([...shortfallsByIntent.keys()]),
-    new Set([
-      ...outcomes.refunds.map((refund) => refund.reference),
-      ...parts.map((part) => part.reference),
-    ]),
+    new Set(registeredReferences(outcomes.refunds, parts)),
   );
   return [...shortfallsByIntent].some(
     ([intentId, shortfall]) => shortfall > (externalByIntent.get(intentId) ?? 0),
   );
+}
+
+/**
+ * 这张 Job 已登记的退款号（gateway_refunds 与 gateway_refund_parts 的
+ * reference，不含已作废的），取自入口第 1 步读出的结果。吸收判断拿它
+ * 排除登记过的网关外退款；占位拿同一份去核对「读出之后没有并发登记」
+ * （#3985）——读数变了，按旧读数算出的「已吸收」就不能作数。
+ */
+function registeredReferences(
+  refunds: readonly Pick<GatewayRefundRecord, "reference">[],
+  parts: readonly Pick<GatewayRefundPartRecord, "reference">[],
+): string[] {
+  return [
+    ...refunds.map((refund) => refund.reference),
+    ...parts.map((part) => part.reference),
+  ];
 }
 
 /**

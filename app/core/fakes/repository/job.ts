@@ -488,7 +488,35 @@ export class InMemoryJobStore
     this.refundDispatchAttempts.delete(ledgerEntryId);
   }
 
-  async claimJobRefundedNotice(jobId: string): Promise<string | null> {
+  async claimJobRefundedNotice(
+    jobId: string,
+    expectedReferences?: readonly string[],
+  ): Promise<string | null> {
+    // reference 条件（#3985）：与 PG 同一份口径——只比这个 Job 未作废的
+    // 记录（作废的已移出这两个 Map），按集合比：去重后大小相等、每个都
+    // 在库里。对不上就不占：入口是按登记前的旧集合判的「差额已吸收」，
+    // 占了就是提前发（宁可漏发，不可提前发）。不传时不核对（派发轮末
+    // 不传）
+    if (expectedReferences !== undefined) {
+      const expected = new Set(expectedReferences);
+      const registered = new Set<string>();
+      for (const record of this.gatewayRefunds.values()) {
+        if (record.jobId === jobId) {
+          registered.add(record.reference);
+        }
+      }
+      for (const part of this.gatewayRefundParts.values()) {
+        if (part.jobId === jobId) {
+          registered.add(part.reference);
+        }
+      }
+      if (
+        registered.size !== expected.size ||
+        [...expected].some((reference) => !registered.has(reference))
+      ) {
+        return null;
+      }
+    }
     // 「还有待派发分录」与 PG 同一份口径：复用 listPendingRefundEntries
     // 的条件（MAX_SAFE_INTEGER 不限量），只筛这个 Job
     const pending = (

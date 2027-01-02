@@ -239,6 +239,7 @@ import {
 import type {
   Assignment,
   Job,
+  JobStatus,
   // OpenJobCandidate 是 browseOpenJobs 交给同步 pick 的窄列候选（#3360，
   // #3365）：分页版在 pick 里对它做全部过滤与排序。
   OpenJobCandidate,
@@ -416,11 +417,17 @@ export interface Commands {
    * onBehalfOf 时以 Organization 名义（同上）。expectedPrice（#3316，
    * 同 changeJobPrice 的透传）是页面确认取消时的旧价，原样透传给 Core
    * 第 3 参，并发落败时 Core 抛 JobPriceChangedError（原样上抛，路由
-   * 映射 409）。
+   * 映射 409）。expectedStatus（#3827，CAN-024）是页面确认取消时看到的
+   * Job 状态，原样透传给 Core 第 4 参，状态已被并发改过时 Core 抛
+   * JobStatusChangedError（同样原样上抛；页面入口与 409 由 #3828 接）；
+   * onBehalfOf 时一并透传。
    */
   cancelJob(
     jobId: string,
-    opts?: OnBehalfOfOpts & { expectedPrice?: Cents },
+    opts?: OnBehalfOfOpts & {
+      expectedPrice?: Cents;
+      expectedStatus?: JobStatus;
+    },
   ): Promise<Job>;
   /**
    * 发布时间窗的只读校验（#3754，JOB-023）：透传 Core 的
@@ -2101,12 +2108,15 @@ export function commandsFor(
     },
     async cancelJob(jobId, opts) {
       denyIfNot("requester");
-      // 页面确认时的旧价（#3316）：原样透传给 Core 第 3 参，并发落败时
-      // Core 抛 JobPriceChangedError（原样上抛，路由映射 409）。
+      // 页面确认时的旧价（#3316）与当时看到的 Job 状态（#3827）：原样
+      // 透传给 Core 第 3、4 参，并发落败时 Core 抛 JobPriceChangedError /
+      // JobStatusChangedError，都原样上抛（价格的由路由映射 409；状态
+      // 的路由入口与 409 由 #3828 接）。
       return marketplace.cancelJob(
         await requesterIdFor(opts),
         jobId,
         opts?.expectedPrice,
+        opts?.expectedStatus,
       );
     },
     checkPublishTimeWindow(start, end) {

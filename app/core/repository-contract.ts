@@ -13733,6 +13733,197 @@ export function repositoryContract(
         expect(await repo.claimJobRefundedNotice(jobId)).toBeNull();
       });
 
+      // #3985：webhook 入口不进 exclusive("advance") 锁，「读已登记的退款
+      // 号」与「占位」之间，财务可能把一笔 succeeded 的网关外退款登记到
+      // 另一条分录上。入口照旧 reference 判「差额已吸收」就会提前发，所以
+      // 把读出的 reference 集合带进占位：同一条语句里核对「库里已登记
+      // （未作废）的 reference 与传入集合完全一致」。不一致就返回 null 且
+      // 不写占位——这一轮漏发，之后用一致的集合还能占到。不传集合（派发
+      // 轮末与登记同在一把锁里）时不核对，行为与以前一样。
+      describe("带 reference 条件的占位（#3985）", () => {
+        /** 拆分路径的记录（gateway_refund_parts），金额可覆盖。 */
+        async function recordPart(
+          jobId: string,
+          entryId: string,
+          amount: Cents,
+          reference: string,
+        ) {
+          await repo.recordGatewayRefundPart({
+            ledgerEntryId: entryId,
+            jobId,
+            paymentIntentId: "pi_top_up",
+            amount,
+            reference,
+            createdAt: PUBLISHED_AT,
+          });
+        }
+
+        /** 作废该分录当前的退款记录（原路径与拆分路径都走这一个）。 */
+        async function voidRefund(jobId: string, entryId: string, reference: string) {
+          expect(
+            await repo.voidGatewayRefund({
+              ledgerEntryId: entryId,
+              refundId: reference,
+              operatorId: "operator-1",
+              reason: "refund.failed 后作废重派",
+              at: PUBLISHED_AT,
+            }),
+          ).toBe(true);
+        }
+
+        it("已登记的 reference 与传入集合一致时占到位：顺序、重复不限，别的 Job 的 reference 不算", async () => {
+          // 两条分录都已退满：第一条走原路径（gateway_refunds），第二条
+          // 走拆分路径（gateway_refund_parts），两张表都要核对
+          const jobId = await paidJob(65, "pi_claim_ref_ok");
+          const first = await refundEntry(jobId);
+          const second = await refundEntry(jobId, 1_000);
+          await recordRefunded(jobId, first.id, "pi_claim_ref_ok", "re_ref_ok_main");
+          await recordPart(jobId, second.id, 1_000, "re_ref_ok_part");
+          // 别的 Job 上登记了退款号：只比这张 Job 的
+          const otherJobId = await paidJob(66, "pi_claim_ref_other");
+          const other = await refundEntry(otherJobId);
+          await recordRefunded(
+            otherJobId,
+            other.id,
+            "pi_claim_ref_other",
+            "re_ref_other_job",
+          );
+
+          // 集合比较，不是数组比较：顺序不同、带重复都算一致
+          expect(
+            await repo.claimJobRefundedNotice(jobId, [
+              "re_ref_ok_part",
+              "re_ref_ok_main",
+              "re_ref_ok_main",
+            ]),
+          ).toBe(second.id);
+          // 同键再占：去重
+          expect(
+            await repo.claimJobRefundedNotice(jobId, [
+              "re_ref_ok_main",
+              "re_ref_ok_part",
+            ]),
+          ).toBeNull();
+        });
+
+        it("传入集合多一个 reference（库里没登记的）时返回 null 且不占位：之后用一致的集合还能占到", async () => {
+          const jobId = await paidJob(67, "pi_claim_ref_extra");
+          const entry = await refundEntry(jobId);
+          await recordRefunded(jobId, entry.id, "pi_claim_ref_extra", "re_ref_extra_real");
+
+          // 库里只有 re_ref_extra_real，传入的集合多出一个没登记的
+          expect(
+            await repo.claimJobRefundedNotice(jobId, [
+              "re_ref_extra_real",
+              "re_ref_extra_never",
+            ]),
+          ).toBeNull();
+
+          // 占位确实没写：去掉 reference 条件，上一条就会占到、这一条
+          // 拿到 null
+          expect(
+            await repo.claimJobRefundedNotice(jobId, ["re_ref_extra_real"]),
+          ).toBe(entry.id);
+        });
+
+        it("传入集合少一个 reference（库里多登记了一笔）时返回 null 且不占位：之后用一致的集合还能占到", async () => {
+          // #3985 的窗口：入口读到的集合里没有第二笔，财务随后把它登记了
+          const jobId = await paidJob(68, "pi_claim_ref_missing");
+          const first = await refundEntry(jobId);
+          const second = await refundEntry(jobId, 1_000);
+          await recordRefunded(jobId, first.id, "pi_claim_ref_missing", "re_ref_missing_a");
+          await recordPart(jobId, second.id, 1_000, "re_ref_missing_b");
+
+          expect(
+            await repo.claimJobRefundedNotice(jobId, ["re_ref_missing_a"]),
+          ).toBeNull();
+          expect(
+            await repo.claimJobRefundedNotice(jobId, ["re_ref_missing_b"]),
+          ).toBeNull();
+
+          // 占位确实没写：这时没有待派发分录，少了 reference 条件上一条
+          // 就会占到（键是最后一条分录），这一条拿不到
+          expect(
+            await repo.claimJobRefundedNotice(jobId, [
+              "re_ref_missing_a",
+              "re_ref_missing_b",
+            ]),
+          ).toBe(second.id);
+        });
+
+        it("空集合：这张 Job 没有任何已登记 reference 时能占到，库里登记了 reference 时返回 null 且不占位", async () => {
+          // 只落了差额的分录：差额是终止状态，不算待派发，也没有退款号
+          const shortfallJobId = await paidJob(69, "pi_claim_ref_empty_shortfall");
+          const shortfallEntry = await refundEntry(shortfallJobId);
+          await repo.recordGatewayRefundShortfall({
+            ledgerEntryId: shortfallEntry.id,
+            jobId: shortfallJobId,
+            paymentIntentId: "pi_claim_ref_empty_shortfall",
+            entryAmount: 12_345,
+            refundedAmount: 0,
+            shortfall: 12_345,
+          });
+          expect(
+            await repo.claimJobRefundedNotice(shortfallJobId, ["re_ref_empty_none"]),
+          ).toBeNull();
+          expect(await repo.claimJobRefundedNotice(shortfallJobId, [])).toBe(
+            shortfallEntry.id,
+          );
+
+          const jobId = await paidJob(70, "pi_claim_ref_empty_registered");
+          const entry = await refundEntry(jobId);
+          await recordRefunded(jobId, entry.id, "pi_claim_ref_empty_registered", "re_ref_empty_a");
+
+          // 库里有一个、传入的是空集合：不一致
+          expect(await repo.claimJobRefundedNotice(jobId, [])).toBeNull();
+          expect(await repo.claimJobRefundedNotice(jobId, ["re_ref_empty_a"])).toBe(
+            entry.id,
+          );
+        });
+
+        it("作废的记录不计入：只比未作废的 reference，把作废的退款号放进集合反而对不上", async () => {
+          // 两张表各一条：退款失败作废后重派，分录上留下新的退款号
+          const jobId = await paidJob(71, "pi_claim_ref_voided");
+          const first = await refundEntry(jobId);
+          const second = await refundEntry(jobId, 1_000);
+          await recordRefunded(jobId, first.id, "pi_claim_ref_voided", "re_ref_voided_main");
+          await voidRefund(jobId, first.id, "re_ref_voided_main");
+          await recordRefunded(jobId, first.id, "pi_claim_ref_voided", "re_ref_voided_new");
+          await recordPart(jobId, second.id, 1_000, "re_ref_voided_part");
+          await voidRefund(jobId, second.id, "re_ref_voided_part");
+          await recordPart(jobId, second.id, 1_000, "re_ref_voided_new");
+
+          // 作废的两个退款号不在库里「已登记」的集合里：带上就不一致
+          expect(
+            await repo.claimJobRefundedNotice(jobId, [
+              "re_ref_voided_main",
+              "re_ref_voided_new",
+              "re_ref_voided_part",
+              "re_ref_voided_new",
+            ]),
+          ).toBeNull();
+          expect(
+            await repo.claimJobRefundedNotice(jobId, [
+              "re_ref_voided_new",
+              "re_ref_voided_new",
+            ]),
+          ).toBe(second.id);
+        });
+
+        it("不传集合时不核对 reference（派发轮末的调用），行为与以前一样", async () => {
+          const jobId = await paidJob(72, "pi_claim_ref_unchecked");
+          const entry = await refundEntry(jobId);
+          await recordRefunded(jobId, entry.id, "pi_claim_ref_unchecked", "re_ref_unchecked");
+
+          // 派发轮手上是全局快照、不是单个 Job 的集合，所以不传；传了
+          // 一个对不上的集合会返回 null，不传则照常占到
+          expect(
+            await repo.claimJobRefundedNotice(jobId, ["re_ref_unchecked_other"]),
+          ).toBeNull();
+          expect(await repo.claimJobRefundedNotice(jobId)).toBe(entry.id);
+        });
+      });
+
       // #3433：jobRefunded 通知占位的失败标记与原子重新占回（#3369 子议题
       // 2）。存储层口径：failed_at 非空即发送失败、等待重发，reclaim 原子
       // 清回 NULL（并发只有一个成功）；claim 只按键去重，失败与否不影响它，

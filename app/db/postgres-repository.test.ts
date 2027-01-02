@@ -96,6 +96,7 @@ import type {
   CategoryFeeField,
   Clock,
   ExternalRefundRegistration,
+  ExternalRefundRegistrationResult,
   GatewayRefundReplayHold,
   JobFundingSource,
   NewJob,
@@ -5488,6 +5489,121 @@ describePg("网关外退款后取消：三处金额一致（PG，#3719）", () =
     ).toEqual([
       { userId: "requester-1", event: { kind: "jobRefunded", jobId: job.id } },
     ]);
+  });
+
+  // #3985：webhook 入口不在 exclusive("advance") 锁里，「读已登记的退款
+  // 号、判差额已吸收」与「占位」之间，财务可能把这笔 succeeded 的网关外
+  // 退款 E 登记到同一张 Job 另一条待派发分录上。登记之后 E 的钱记在那条
+  // 分录上、差额又露出来，入口手上还是登记前读出的 reference——占位语句
+  // 要自己发现库里的 reference 对不上、不插行。真实写库 + 真实占位语句，
+  // 只在 PG 跑；入口把读出的集合带进占位（调用侧）见
+  // gateway-refund-events.test.ts 的 #3985 用例
+  it("webhook 入口读完 reference 之后、占位之前，财务把 E 登记到另一条待派发分录上：占位不插行、不发，之后带一致的集合仍占得到（PG，#3985）", async () => {
+    const clock = new FakeClock(NOW);
+    const payments = new FakePaymentGateway();
+    const notifier = new FakeNotifier();
+    const marketplace = withInstantPayment(
+      createMarketplace({
+        clock,
+        repo,
+        payments,
+        notifier,
+        photos: new InMemoryPhotoStore(),
+        sms: new FakeSmsSender(),
+      }),
+    );
+    const { job, intentId } = await seedPaidWithPaymentFee(
+      marketplace,
+      payments,
+    );
+    const external = {
+      refundId: "re_external_3985",
+      paymentIntentId: intentId,
+      amount: 5_000,
+    };
+    // 开轮时 E 还是 pending：封顶后平台退 7970，三条分录的差额
+    // 4030 / 600 / 370 合计 5000（同 #3719 用例）
+    await repo.recordGatewayRefundEvent({
+      ...external,
+      origin: "external",
+      status: "pending",
+      at: NOW,
+    });
+    await marketplace.cancelJob("requester-1", job.id);
+    await refundDispatchRule({ repo, payments, notifier })(DISPATCH_AT);
+    // E 没确认，差额不算吸收：轮末不发、不占位
+    expect(notifier.items).toEqual([]);
+    const platformReference = (await repo.listGatewayRefundOutcomes([job.id]))
+      .refunds[0]?.reference;
+    if (platformReference === undefined) {
+      throw new Error(`派发轮没有落下平台退款：${job.id}`);
+    }
+    // 同一张 Job 另一条待派发分录 X（5.00）：轮末之后才出现，财务把 E 登
+    // 记到它上面
+    const later = await repo.appendLedgerEntry({
+      at: DISPATCH_AT,
+      from: `SECURED:${job.id}`,
+      to: "REQUESTER:requester-1",
+      amount: 5_000,
+      jobId: job.id,
+      memo: "Refund Secured Amount",
+    });
+
+    // 造窗口：spy 占位，第一次调用原实现之前先把 E 登记到 X 上——登记
+    // 提交在入口「读 reference」与「占位」之间。登记之后 X 不再待派发，
+    // 没有 reference 条件的话占位语句其余条件都满足、会插行、会发。每次
+    // 占位收到的集合与登记结果都记到外面变量再断言：入口把通知这一步
+    // 的抛错吞掉，写在 spy 里的断言失败不会让用例变红；mockRestore 会清
+    // 掉 mock.calls
+    const claim = repo.claimJobRefundedNotice.bind(repo);
+    const claimSpy = vi.spyOn(repo, "claimJobRefundedNotice");
+    const received: (readonly string[] | undefined)[] = [];
+    let registration: ExternalRefundRegistrationResult | undefined;
+    claimSpy.mockImplementation(async (jobId, references) => {
+      received.push(references);
+      if (received.length === 1) {
+        registration = await repo.registerExternalRefund({
+          ledgerEntryId: later.id,
+          jobId,
+          paymentIntentId: intentId,
+          amount: external.amount,
+          refundId: external.refundId,
+          reason: "Stripe 后台手工退的款",
+          operatorId: "operator-1",
+          at: DISPATCH_AT,
+        });
+      }
+      return claim(jobId, references);
+    });
+    try {
+      await recordGatewayRefundEvent(
+        { repo, notify: { repo, notifier } },
+        { ...external, status: "succeeded", at: DISPATCH_AT },
+      );
+    } finally {
+      // repo 在同一组用例间共用，spy 不能留给后面的用例
+      claimSpy.mockRestore();
+    }
+
+    // 入口只占了一次位，带的 reference 只有平台退款那一笔（它读到的集
+    // 合）；窗口里的登记确实落了库（库里这时是平台退款 + E）
+    expect(received).toEqual([[platformReference]]);
+    expect(registration).toEqual({ ok: true });
+    // 占位语句发现对不上：不插行、不发
+    expect(notifier.items).toEqual([]);
+    const notices = await pool.query(
+      "select count(*)::int as count from job_refunded_notices where job_id = $1",
+      [job.id],
+    );
+    expect(notices.rows).toEqual([{ count: 0 }]);
+    // 占位没写：带着登记后的集合再来仍占得到位，键是 seq 最大的退款分
+    // 录（X）——不会因为窗口里那一轮被占过而永远漏发
+    expect(
+      await repo.claimJobRefundedNotice(job.id, [
+        platformReference,
+        external.refundId,
+      ]),
+    ).toBe(later.id);
   });
 });
 

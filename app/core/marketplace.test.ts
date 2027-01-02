@@ -19,6 +19,7 @@ import {
 import type { WarrantyRecoveryEvent } from "./warranty-claim";
 import {
   isJobPriceChangedError,
+  isJobStatusChangedError,
   JobNotHideableError,
   ReopenEndInvalidError,
   TopUpAlreadyPaidError,
@@ -115,6 +116,7 @@ import type {
   AssignmentStatus,
   Category,
   Job,
+  JobStatus,
   LocalizedText,
   NewJob,
   Notifier,
@@ -5598,6 +5600,227 @@ describe("cancelJob：Grab 前取消并整单退款（#389）", () => {
     ).toHaveLength(1);
   });
 
+  // #3827（CAN-024，#3753 拆 1）：路由读完状态后、Core 读状态前被并发
+  // 请求改过（如重新放出），按重读到的状态分派会走错取消分支。expectedStatus
+  // 与重读到的 job.status 不同就按并发修改拒绝，去掉比较这个用例变红。
+  it("expectedStatus 与实际不符（open 单传 grabbed）：抛 JobStatusChangedError，不写库、不退款、账本与状态不变（#3827）", async () => {
+    const repoCalls = countingProxy(new InMemoryRepository());
+    const { marketplace, repo, notifier } = await setup({
+      repo: repoCalls.proxy,
+    });
+    const job = await marketplace.publishJob({
+      ...publishInput("r1"),
+      categoryId: "plumbing",
+    });
+    const ledgerBefore = (await repo.listLedgerEntries()).length;
+    const notificationsBefore = notifier.items.length;
+    repoCalls.reset();
+
+    const rejection = await marketplace
+      .cancelJob("r1", job.id, undefined, "grabbed")
+      .then(
+        () => {
+          throw new Error("expected the stale-status cancel to be rejected");
+        },
+        (error: unknown) => error,
+      );
+    expect(isJobStatusChangedError(rejection)).toBe(true);
+    if (isJobStatusChangedError(rejection)) {
+      expect(rejection.jobId).toBe(job.id);
+      expect(rejection.expectedStatus).toBe("grabbed");
+      expect(rejection.recordedStatus).toBe("open");
+    }
+    // 拒绝路径不写库：仓库上只有读 Job 那一次调用（不读账本、不写状态
+    // 和分录）。
+    expect(repoCalls.calls).toEqual({ getJob: 1 });
+    // Job 整行原样（状态仍 open），账本只有发布时的分录（没有取消的
+    // 退款分录），也没有取消通知。
+    expect(await marketplace.getJob(job.id)).toEqual(job);
+    expect(await repo.listLedgerEntries()).toHaveLength(ledgerBefore);
+    expect(notifier.items).toHaveLength(notificationsBefore);
+  });
+
+  // 比较不能过宽：状态相符时照常取消。把比较写成「只要传了就拒绝」
+  // 这个用例变红。
+  it("expectedStatus 与实际一致：照常取消并整单退款（#3827）", async () => {
+    const { marketplace, clock } = await setup();
+    const job = await marketplace.publishJob({
+      ...publishInput("r1"),
+      categoryId: "plumbing",
+    });
+
+    clock.advance(60_000);
+    const cancelled = await marketplace.cancelJob(
+      "r1",
+      job.id,
+      10_000,
+      "open",
+    );
+
+    expect(cancelled).toEqual({ ...job, status: "cancelled" });
+    expect(await marketplace.getJob(job.id)).toEqual(cancelled);
+    const entries = await marketplace.getLedger();
+    expect(
+      entries.filter((e) => e.memo === "Refund Secured Amount"),
+    ).toEqual([
+      expect.objectContaining({
+        at: clock.now(),
+        from: `SECURED:${job.id}`,
+        to: "REQUESTER:r1",
+        amount: 10_000,
+      }),
+    ]);
+    expect(entries.filter((e) => e.memo === "Refund Service Fee")).toEqual([
+      expect.objectContaining({ at: clock.now(), amount: 500 }),
+    ]);
+  });
+
+  // #3828 接入前路由的调用方式：只带 expectedPrice、不带期望状态。加了
+  // 第 4 参后这种调用照常取消——比较漏掉「没传就不比」这个用例变红。
+  it("不传 expectedStatus（只带 expectedPrice）：行为不变，照常取消并整单退款（#3827）", async () => {
+    const { marketplace, clock } = await setup();
+    const job = await marketplace.publishJob({
+      ...publishInput("r1"),
+      categoryId: "plumbing",
+    });
+
+    clock.advance(60_000);
+    const cancelled = await marketplace.cancelJob(
+      "r1",
+      job.id,
+      10_000,
+      undefined,
+    );
+
+    expect(cancelled).toEqual({ ...job, status: "cancelled" });
+    const entries = await marketplace.getLedger();
+    expect(
+      entries.filter((e) => e.memo === "Refund Secured Amount"),
+    ).toHaveLength(1);
+    expect(
+      entries.filter((e) => e.memo === "Refund Service Fee"),
+    ).toHaveLength(1);
+  });
+
+  // expectedStatus 之后由路由从表单取值再透传（#3828）；Core 这一层不另外
+  // 校验它是不是合法的状态值，只做相等比较。用共用的恶意输入用例集确认
+  // 这样也是往「拒绝」倒：不认识的值不会被当成「没传」而照常取消，同样
+  // 不读账本、不退款、不发通知。把比较改成「不认识的值就跳过」或去掉
+  // 比较，这些用例变红。
+  it.each(allMaliciousStrings)(
+    "expectedStatus 不是合法状态值（$label）：按不符拒绝，不当成没传，不写库、不退款（#3827）",
+    async ({ value }) => {
+      const repoCalls = countingProxy(new InMemoryRepository());
+      const { marketplace, repo, notifier } = await setup({
+        repo: repoCalls.proxy,
+      });
+      const job = await marketplace.publishJob({
+        ...publishInput("r1"),
+        categoryId: "plumbing",
+      });
+      const ledgerBefore = (await repo.listLedgerEntries()).length;
+      const notificationsBefore = notifier.items.length;
+      repoCalls.reset();
+
+      // 类型上绕过：模拟路由没校验就透传的运行时值。
+      const rejection = await marketplace
+        .cancelJob("r1", job.id, undefined, value as JobStatus)
+        .then(
+          () => {
+            throw new Error("expected the stale-status cancel to be rejected");
+          },
+          (error: unknown) => error,
+        );
+      expect(isJobStatusChangedError(rejection)).toBe(true);
+      // 仓库上只有读 Job 那一次调用；Job、账本、通知都原样。
+      expect(repoCalls.calls).toEqual({ getJob: 1 });
+      expect(await marketplace.getJob(job.id)).toEqual(job);
+      expect(await repo.listLedgerEntries()).toHaveLength(ledgerBefore);
+      expect(notifier.items).toHaveLength(notificationsBefore);
+    },
+  );
+
+  // 状态都变了再比价格没有意义：状态比较在价格比较之前。把状态比较
+  // 挪到价格比较后面，这个用例拿到的是 JobPriceChangedError、变红。
+  it("状态与价格都不符：先按状态拒绝，抛的是 JobStatusChangedError、不是 JobPriceChangedError（#3827）", async () => {
+    const { marketplace, repo } = await setup();
+    const job = await marketplace.publishJob({
+      ...publishInput("r1"),
+      categoryId: "plumbing",
+    });
+    // 并发方先赢：100 → 60（零费率，账本只多退款分录）。
+    await marketplace.changeJobPrice("r1", job.id, 6_000);
+    const ledgerBefore = (await repo.listLedgerEntries()).length;
+
+    const rejection = await marketplace
+      .cancelJob("r1", job.id, 10_000, "grabbed")
+      .then(
+        () => {
+          throw new Error("expected the stale-status cancel to be rejected");
+        },
+        (error: unknown) => error,
+      );
+    expect(isJobStatusChangedError(rejection)).toBe(true);
+    expect(isJobPriceChangedError(rejection)).toBe(false);
+    expect(await marketplace.getJob(job.id)).toMatchObject({
+      status: "open",
+      price: 6_000,
+    });
+    expect(await repo.listLedgerEntries()).toHaveLength(ledgerBefore);
+  });
+
+  // 已取消的 Job 带期望状态：新检查先于原来的「cannot be cancelled」抛，
+  // recordedStatus 记实际状态（#3828 的路由按它提示当前状态）。
+  it("已取消的 Job 带 expectedStatus：抛 JobStatusChangedError，recordedStatus 是 cancelled，账本不变（#3827）", async () => {
+    const { marketplace, repo } = await setup();
+    const job = await marketplace.publishJob({
+      ...publishInput("r1"),
+      categoryId: "plumbing",
+    });
+    await marketplace.cancelJob("r1", job.id);
+    const ledgerBefore = (await repo.listLedgerEntries()).length;
+
+    const rejection = await marketplace
+      .cancelJob("r1", job.id, undefined, "open")
+      .then(
+        () => {
+          throw new Error("expected the stale-status cancel to be rejected");
+        },
+        (error: unknown) => error,
+      );
+    expect(isJobStatusChangedError(rejection)).toBe(true);
+    if (isJobStatusChangedError(rejection)) {
+      expect(rejection.expectedStatus).toBe("open");
+      expect(rejection.recordedStatus).toBe("cancelled");
+    }
+    expect((await marketplace.getJob(job.id))?.status).toBe("cancelled");
+    expect(await repo.listLedgerEntries()).toHaveLength(ledgerBefore);
+  });
+
+  // 归属检查在状态比较之前（与 expectedPrice 同序）：别人的 Job 带不符
+  // 的期望状态时仍是原来的「cannot be cancelled」错误，不进并发修改的
+  // 分支。把状态比较挪到归属检查前面，这个用例变红。
+  it("别人的 Job 带不符的 expectedStatus：抛的仍是 cannot be cancelled、不是 JobStatusChangedError（#3827）", async () => {
+    const { marketplace } = await setup();
+    const job = await marketplace.publishJob(publishInput("r1"));
+    await marketplace.cancelJob("r1", job.id);
+
+    const rejection = await marketplace
+      .cancelJob("r2", job.id, undefined, "open")
+      .then(
+        () => {
+          throw new Error("expected the cancel to be rejected");
+        },
+        (error: unknown) => error,
+      );
+
+    expect(rejection).toBeInstanceOf(Error);
+    expect(rejection).toMatchObject({
+      message: `job ${job.id} in status cancelled cannot be cancelled by requester r2`,
+    });
+    expect(isJobStatusChangedError(rejection)).toBe(false);
+  });
+
   it("零费率的 Job：Service Fee 净额为 0，只追加 Secured Amount 一笔退款", async () => {
     const { marketplace } = await setup();
     const job = await marketplace.publishJob(publishInput("r1"));
@@ -6383,6 +6606,72 @@ describe("cancelJob：No-show 后取消并全额退款（#2602，ADR 0022）", (
       `job ${job.id} in status cancelled cannot be cancelled by requester r1`,
     );
     expect(await marketplace.getLedger()).toHaveLength(ledgerLengthAfterFirst);
+  });
+
+  // #3827（CAN-024）：No-show 分支同样受期望状态约束。去掉比较这个用例
+  // 变红（会按 No-show 全额退款、Job 转 cancelled）。
+  it("已判 No-show 的单（grabbed）传 expectedStatus=open：抛 JobStatusChangedError，不退款、账本、Job 与 Assignment 都不变（#3827）", async () => {
+    const { marketplace, repo, notifier, job, assignment, judgedAt } =
+      await noShowJudgedPlumbingAssignment();
+    const jobBefore = await marketplace.getJob(job.id);
+    expect(jobBefore?.status).toBe("grabbed");
+    const ledgerBefore = (await repo.listLedgerEntries()).length;
+    const notificationsBefore = notifier.items.length;
+
+    const rejection = await marketplace
+      .cancelJob("r1", job.id, undefined, "open")
+      .then(
+        () => {
+          throw new Error("expected the stale-status cancel to be rejected");
+        },
+        (error: unknown) => error,
+      );
+    expect(isJobStatusChangedError(rejection)).toBe(true);
+    if (isJobStatusChangedError(rejection)) {
+      expect(rejection.jobId).toBe(job.id);
+      expect(rejection.expectedStatus).toBe("open");
+      expect(rejection.recordedStatus).toBe("grabbed");
+    }
+    expect(await marketplace.getJob(job.id)).toEqual(jobBefore);
+    expect(await repo.listLedgerEntries()).toHaveLength(ledgerBefore);
+    // No-show 行原样：withdrawn、noShowAt 不动。
+    expect(await marketplace.getAssignment(assignment.id)).toMatchObject({
+      status: "withdrawn",
+      noShowAt: judgedAt,
+    });
+    expect(notifier.items).toHaveLength(notificationsBefore);
+  });
+
+  // CAN-024 的现场（#3827，#3753）：Requester 在 No-show 判定后（页面读到
+  // grabbed）确认取消，确认之后、Core 读状态之前单被重新放出——不比较
+  // 就会按 open 单整单退款，取消与重新放出都成功。去掉比较这个用例变红。
+  it("No-show 判定后确认取消、确认后被重新放出（传确认时看到的 grabbed）：抛 JobStatusChangedError，Job 仍是重新放出后的 open，账本不变（#3827）", async () => {
+    const { marketplace, repo, notifier, job } =
+      await noShowJudgedPlumbingAssignment();
+    // 页面确认时看到的状态。
+    expect((await marketplace.getJob(job.id))?.status).toBe("grabbed");
+    // 并发请求先赢：重新放出。
+    const reopened = await marketplace.reopenAfterNoShow("r1", job.id);
+    const ledgerBefore = (await repo.listLedgerEntries()).length;
+    const notificationsBefore = notifier.items.length;
+
+    const rejection = await marketplace
+      .cancelJob("r1", job.id, undefined, "grabbed")
+      .then(
+        () => {
+          throw new Error("expected the stale-status cancel to be rejected");
+        },
+        (error: unknown) => error,
+      );
+    expect(isJobStatusChangedError(rejection)).toBe(true);
+    if (isJobStatusChangedError(rejection)) {
+      expect(rejection.jobId).toBe(job.id);
+      expect(rejection.expectedStatus).toBe("grabbed");
+      expect(rejection.recordedStatus).toBe("open");
+    }
+    expect(await marketplace.getJob(job.id)).toEqual(reopened);
+    expect(await repo.listLedgerEntries()).toHaveLength(ledgerBefore);
+    expect(notifier.items).toHaveLength(notificationsBefore);
   });
 
   it("并发取消（Promise.all）：恰好一方成功、分录只写一次（#2602）", async () => {
@@ -8592,8 +8881,10 @@ describe("Abandonment（#631）", () => {
         "Refund Variation Service Fee (Abandonment)",
       ]),
     );
-    // 网关恢复后同一轮重派能退出去。
+    // 网关恢复后下一次重试能退出去。可重试的网关失败按指数退避重试
+    // （#3635）：首次失败后 10 秒才再调网关，到点之前整个 Job 不进待派发
     vi.restoreAllMocks();
+    clock.advance(10_000);
     await refundDispatchRule({ repo, payments })(clock.now());
     const parts = await repo.listGatewayRefundParts([job.id]);
     expect(parts.reduce((sum, part) => sum + part.amount, 0)).toBe(2_625);

@@ -785,6 +785,21 @@ function warrantyAuditRow(page: Page, claimId: string, actionLabel: string) {
     });
 }
 
+/** 打款页「Missing bank account」名单里，整条文本精确等于 names 之一的条目
+ *  文本，按名单顺序（#3973）。名单是全库的：e2e 各 spec 共用一个库，排在
+ *  本文前面的 spec 也会给没绑银行账户的 Worker 留下应付，用例不断言整份
+ *  名单，只核对自己那几行——配 expect.poll 断言 toEqual(本用例条目的完整
+ *  列表)，同时锁住「各恰好一条」和先后；toEqual([]) 就是都不在名单里。
+ *  按整条文本比，不能用 hasText 字符串：那是子串、不分大小写，「Worker 1」
+ *  会混进别的 spec 造的「Worker 10」（同 #1448 对账页的口径）。 */
+async function missingAccountItemsFor(
+  missing: Locator,
+  names: readonly string[],
+): Promise<string[]> {
+  const texts = await missing.getByRole("listitem").allTextContents();
+  return texts.map((text) => text.trim()).filter((text) => names.includes(text));
+}
+
 test.describe.serial("主链路", () => {
   let requesterPage: Page | undefined;
   let workerPage: Page | undefined;
@@ -22591,13 +22606,17 @@ test.describe.serial("主链路", () => {
     await expect(cards.nth(1).locator("p").nth(1)).toHaveText("0");
     await expect(cards.nth(2).locator("p").nth(1)).toHaveText("—");
 
-    // 有应付、没有银行账户的 Worker 单列在提示里：worker-1 一人（第一张
-    // Job 的应付还留在 PAYABLE），Run payout 不可用。
+    // 有应付、没有银行账户的 Worker 单列在提示里：worker-1 在其中（第一张
+    // Job 的应付还留在 PAYABLE），Run payout 不可用。名单是全库的（#3973：
+    // 排在本文前面的 spec 也会给没绑银行账户的 Worker 留下应付），不断言
+    // 整份名单：先断言名单区块在，再只核对 worker-1 那一行恰好一条。
     const missing = page
       .getByRole("alert")
       .filter({ hasText: "Missing bank account" });
     await expect(missing).toHaveCount(1);
-    await expect(missing.getByRole("listitem")).toHaveText(["Worker 1"]);
+    await expect
+      .poll(() => missingAccountItemsFor(missing, ["Worker 1"]))
+      .toEqual(["Worker 1"]);
     const runButton = page.getByRole("button", { name: "Run payout" });
     await expect(runButton).toBeVisible();
     await expect(runButton).toBeDisabled();
@@ -23382,6 +23401,18 @@ test.describe.serial("主链路", () => {
   test("Payout 页：Run payout 二次确认后生成待转账批次，历史行与抽屉按批次行显示，批次链接进明细页并下载 CSV（#375、#376、#1308、#1309、#1310）", async () => {
     const page = operatorPage!;
     // operator-1（finance，#374 用例末已登录；发码 60 秒限频，不再登录）。
+    // 绑账户之前先看一眼名单：worker-1 此刻还列在「缺银行账户」里，下面的
+    // 「不在名单里」才有对照（同一条断言绑账户前成立、绑账户后反过来，
+    // #3973）。
+    await page.goto("/operator/payouts");
+    const missing = page
+      .getByRole("alert")
+      .filter({ hasText: "Missing bank account" });
+    await expect(missing).toHaveCount(1);
+    await expect
+      .poll(() => missingAccountItemsFor(missing, ["Worker 1"]))
+      .toEqual(["Worker 1"]);
+
     await repo.saveWorkerBankAccount(
       {
         userId: "worker-1",
@@ -23391,15 +23422,15 @@ test.describe.serial("主链路", () => {
       new Date(),
     );
 
-    // 有了银行账户：「缺银行账户」提示消失，Run payout 可用。
+    // 有了银行账户：worker-1 从「缺银行账户」名单里消失，Run payout 可用。
+    // 名单是全库的（#3973），别的 spec 留下的无账户应付还在，不断言整块
+    // 消失；先等页面按新账户渲染完（Run payout 可用）再做否定断言。
     await page.goto("/operator/payouts");
-    await expect(
-      page
-        .getByRole("alert")
-        .filter({ hasText: "Missing bank account" }),
-    ).toHaveCount(0);
     const runButton = page.getByRole("button", { name: "Run payout" });
     await expect(runButton).toBeEnabled();
+    await expect
+      .poll(() => missingAccountItemsFor(missing, ["Worker 1"]))
+      .toEqual([]);
 
     // 二次确认弹窗（#375 人工决定 2）：Worker 数、应付与扣回分开列，实付
     // 是两者之差，确认按钮也写实付。
@@ -23407,22 +23438,24 @@ test.describe.serial("主链路", () => {
     await runButton.click();
     const dialog = page.getByRole("dialog");
     await expect(dialog).toBeVisible();
-    await expect(dialog.getByText("Workers to pay: 1")).toBeVisible();
     await expect(dialog.getByText("Payable: NZ$120.00")).toBeVisible();
     await expect(dialog.getByText("Recovery deducted: -NZ$12.34")).toBeVisible();
     await expect(dialog.getByText("Actual payout: NZ$107.66")).toBeVisible();
     // #3329（POUT-037）：弹窗列出本批工人明细（工人 / 笔数 / 实付金额），
-    // 每位工人一行；合计行金额等于实付总额与确认按钮金额。
+    // 每位工人一行；合计行金额等于实付总额与确认按钮金额。明细是全库可
+    // 打款的 Worker（#3973），不断言总行数和「Workers to pay」，只核对
+    // 本批 worker-1 那一行恰好一条、金额是它的实付。
     const confirmTable = dialog.getByRole("table");
     await expect(confirmTable.getByRole("columnheader")).toHaveText([
       "Worker",
       "Entries",
       "Amount",
     ]);
-    const confirmRows = confirmTable.locator("tbody tr");
-    await expect(confirmRows).toHaveCount(1);
-    await expect(confirmRows.locator("td").nth(0)).toHaveText("Worker 1");
-    await expect(confirmRows.locator("td").nth(2)).toHaveText("NZ$107.66");
+    const confirmRow = confirmTable
+      .locator("tbody tr")
+      .filter({ has: page.getByRole("cell", { name: "Worker 1", exact: true }) });
+    await expect(confirmRow).toHaveCount(1);
+    await expect(confirmRow.getByRole("cell").nth(2)).toHaveText("NZ$107.66");
     const confirmTotal = dialog.locator("p").filter({ hasText: /^Total/ });
     await expect(confirmTotal).toContainText("NZ$107.66");
     await dialog
@@ -23839,6 +23872,12 @@ test.describe.serial("主链路", () => {
     const unnamed = await repo.createUser({ phone: unnamedPhone, role: "worker" });
     await repo.updateUserDisplayName(named.id, "Aroha Ngata");
     const bonusIds = [named.id, unnamed.id];
+    // 名单是全库的（#3973），只取这两个 Worker 的条目核对：缺账户名单按
+    // workerId 排序（splitPayoutPlan 沿用 planPayout 的 localeCompare 顺序），
+    // 有姓名的显示姓名，没有姓名的非种子账号显示它的 id。
+    const expectedMissing = [...bonusIds]
+      .sort((a, b) => a.localeCompare(b))
+      .map((id) => (id === named.id ? "Aroha Ngata" : unnamed.id));
     for (const workerId of bonusIds) {
       await repo.appendLedgerEntry({
         at: new Date(),
@@ -23850,23 +23889,25 @@ test.describe.serial("主链路", () => {
     }
     try {
       await page.goto("/operator/payouts");
-      // 缺账户名单按 workerId 排序（splitPayoutPlan 沿用 planPayout 的
-      // localeCompare 顺序）：有姓名的显示姓名，没有姓名的非种子账号显示
-      // 它的 id。
       const missing = page
         .getByRole("alert")
         .filter({ hasText: "Missing bank account" });
       await expect(missing).toHaveCount(1);
-      const expectedMissing = [...bonusIds]
-        .sort((a, b) => a.localeCompare(b))
-        .map((id) => (id === named.id ? "Aroha Ngata" : unnamed.id));
-      await expect(missing.getByRole("listitem")).toHaveText(expectedMissing);
+      await expect
+        .poll(() => missingAccountItemsFor(missing, expectedMissing))
+        .toEqual(expectedMissing);
 
-      // 历史行执行人：operator-1 没有姓名，走种子预置名。
+      // 历史行执行人：operator-1 没有姓名，走种子预置名。历史是全库的，
+      // 不取第一行，按本用例的批次（#376 建的那一批）的链接定位。
       const historySection = page.locator("section", {
         has: page.getByRole("heading", { name: "Payout history" }),
       });
-      const historyRow = historySection.locator("tbody tr").first();
+      const historyRow = historySection
+        .locator("tbody tr")
+        .filter({
+          has: page.locator(`a[href="/operator/payouts/${payoutBatchId}"]`),
+        });
+      await expect(historyRow).toHaveCount(1);
       await expect(historyRow.getByRole("cell").nth(1)).toHaveText("Operator 1");
 
       // 整页（含抽屉）没有「Unknown user」，也没有两个新号码的任何片段
@@ -23910,11 +23951,16 @@ test.describe.serial("主链路", () => {
       }
     }
 
-    // 冲回之后两个 Worker 不再有应付，缺账户名单消失（后面的用例照旧）。
+    // 冲回之后两个 Worker 不再有应付：从「缺银行账户」名单里消失（后面的
+    // 用例照旧）。名单是全库的，别的 spec 留下的条目还在，不断言整块消失；
+    // 同一条断言在 try 里等于这两个 Worker、冲回后为空，不是空过的否定断言。
     await page.goto("/operator/payouts");
-    await expect(
-      page.getByRole("alert").filter({ hasText: "Missing bank account" }),
-    ).toHaveCount(0);
+    const missing = page
+      .getByRole("alert")
+      .filter({ hasText: "Missing bank account" });
+    await expect
+      .poll(() => missingAccountItemsFor(missing, expectedMissing))
+      .toEqual([]);
     await expect(
       page.getByRole("button", { name: "Run payout" }),
     ).toBeDisabled();
