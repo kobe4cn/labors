@@ -486,6 +486,52 @@ npx tsx scripts/bench-grab.ts --workers 200 --servers 2 --rounds 3 --keep-alive 
 拟单实例。出现 503 busy 或 500 时，改这两个参数各跑一遍，把几组数字一
 起贴出来再决定调不调默认值，不要只凭一组数字。
 
+**经代理或负载均衡压测**（#3989，`--target <url>`）：给了 `--target`，脚本
+不构建、不起服务进程、不采样 accept 队列，全部抢单请求打向指定地址。单人
+抢单 → 空闲 → 200 并发的流程、连接重置的统计（复用 / 新建）和判定都不
+变。不带 `--target` 时脚本起的仍是 `@react-router/serve`（#3987 之前的
+生产入口），压不到新入口；要压新入口（`npm run start`）就用 `--target`
+打手动起的实例。
+
+- **地址**：只收 `http://` 或 `https://` 开头、只到主机和端口的绝对地址，
+  如 `http://127.0.0.1:3000`。空串、其他协议、带账号密码、带路径 / 查询 /
+  片段、含空白或非 ASCII 字符、解析不了的串都报同一句错，不回显原值。
+  和 `--servers`、`--pool-max`、`--conn-timeout-ms` 同时给也报错：它们只
+  作用于本脚本起的进程。
+- **目标服务要连同一个库**：脚本不建临时库，直接用连接串里的库，开始时
+  清空它、跑 migration、种数据，结束时再清空。所以目标服务连的只能是可
+  以清空的压测专用库。主机护栏照样过；库名护栏就是下面「清库护栏」里复
+  用当前库的两道检查，两道都过才用这个库，不过就退出码 1、不清任何表：
+  先要 `E2E_REUSE_DB` 非空点名它（沙箱里的每票库算自动点名），库名含
+  `test`、`e2e`、`sandbox` 之一也不能省这一步；再要库名等于
+  `E2E_REUSE_DB` 的值，或含这三个片段之一。要压远端的实例，先把它的库
+  隧道到本机，连接串的主机写 `127.0.0.1`。
+- **目标服务要用同一个 `SESSION_SECRET`**：脚本用它签会话 cookie，从环
+  境变量读，缺了退出码 1。
+- **`APP_ORIGIN` 要等于目标的 origin**：请求带的 `Origin` 是目标的 origin，
+  目标服务运行时的 `APP_ORIGIN` 要等于它，否则抢单的 POST 被同源校验拒
+  （403）。构建时也要用同一个值：目标在代理或负载均衡后面时（如 https
+  在 ALB 卸掉），服务看到的请求来源（`http://主机`）和脚本发的 `Origin`
+  对不上，React Router 的来源检查要求 `Origin` 的主机在构建时写进去的
+  名单里（取构建时 `APP_ORIGIN` 的主机），不在就回 400。直连本机的
+  `http://` 目标两边一致，构建时的值不参与判定。
+- **开跑前预检**：种完数据后带第一个 Worker 的会话 GET 一次目标的
+  `/worker/jobs`，不是 200 就带着原因退出码 1，不会带着配错的库或密钥跑
+  完整轮。跳向 `/login` 是库或密钥不一致；连不上是目标没起，或地址、端
+  口不对。
+
+本地经新入口复测：构建和运行两边的 `APP_ORIGIN` 都等于 `--target` 的
+origin，手动起实例要显式带 `NODE_ENV=production`（`npm run start` 不读
+也不设它），其余环境变量照 `scripts/bench-grab.ts` 里起服务进程的那一
+段给。实例起好后在另一个终端跑脚本，`DATABASE_URL`、`SESSION_SECRET`
+与实例相同：
+
+```sh
+APP_ORIGIN=http://127.0.0.1:3000 npm run build
+NODE_ENV=production PORT=3000 APP_ORIGIN=http://127.0.0.1:3000 npm run start
+npx tsx scripts/bench-grab.ts --target http://127.0.0.1:3000 --rounds 3 --keep-alive on --idle-ms 6000
+```
+
 **清库护栏**（#3900）：`bench-grab.ts`、`bench-worker-jobs.ts`、
 `bench-requester-lists.ts` 和 `bench-scheduler-bonus.ts` 连到的实例上
 会建临时库或清空当前库、跑 migration、插入成批的测试数据，所以连库之
