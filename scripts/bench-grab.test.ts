@@ -713,11 +713,12 @@ function guardRunbookText(): string {
   return squash(section.slice(start));
 }
 
-// 点名要写到的说法（对应 #3900 的实施指引 ①–④ 和主机护栏）。
+// 点名要写到的说法（对应 #3900 的实施指引 ①–④ 和主机护栏；#3913 把其余
+// 两个脚本也接上，并补上纯数字、0x 十六进制单标签的例外）。
 const GUARD_RUNBOOK_ITEMS = [
   {
-    item: "两个脚本都有这道护栏",
-    text: "`bench-grab.ts`和`bench-worker-jobs.ts`",
+    item: "四个脚本都有这道护栏",
+    text: "`bench-grab.ts`、`bench-worker-jobs.ts`、`bench-requester-lists.ts`和`bench-scheduler-bonus.ts`",
   },
   { item: "主机护栏在连库之前", text: "主机**（连库之前" },
   {
@@ -736,6 +737,10 @@ const GUARD_RUNBOOK_ITEMS = [
     item: "沙箱里放行服务主机名",
     text: "只含字母、数字、连字符",
   },
+  {
+    item: "纯数字、0x 十六进制的单标签不算服务名",
+    text: "纯数字、`0x`十六进制除外",
+  },
   { item: "被拒不连库", text: "其余一律拒绝，不建连接" },
   {
     item: "pg 解析前会先改写的连接串也拒绝",
@@ -743,8 +748,8 @@ const GUARD_RUNBOOK_ITEMS = [
   },
   { item: "原因里不带账号密码", text: "最多带主机名，不带账号密码" },
   {
-    item: "其余压测脚本还没有这道检查",
-    text: "`bench-requester-lists.ts`、`bench-scheduler-bonus.ts`还没有这道检查（#3913）",
+    item: "其余两个压测脚本也先过这道检查（#3913）",
+    text: "四个脚本都先过这道检查（#3913起`bench-requester-lists.ts`、`bench-scheduler-bonus.ts`也有",
   },
   { item: "有 CREATEDB 时当前库不动", text: "当前库的数据不动" },
   { item: "只有 42501 才考虑复用", text: "`CREATEDATABASE`报42501" },
@@ -842,8 +847,9 @@ const backtickItems = (match: RegExpExecArray | null): string[] =>
 
 const sorted = (items: readonly string[]): string[] => [...items].sort();
 
-// 两个脚本建库段里依次出现的四句：建库 → 只有 42501 才问库名护栏 → 过了
-// 才把连接串换成当前库（复用）。runbook「清库护栏」说的就是这个顺序。
+// 四个脚本建库段里依次出现的四句：建库 → 只有 42501 才问库名护栏 → 过了
+// 才把连接串换成当前库（复用）。runbook「清库护栏」说的就是这个顺序，四个
+// 脚本都点名了，所以四个都查（#3913 接上其余两个）。
 const REUSE_PIPELINE = [
   "await admin.query(`CREATE DATABASE ${dbName}`);",
   'isPgErrorCode(error, "42501")',
@@ -889,10 +895,37 @@ describe("docs/runbook.md 的「清库护栏」（#3900 验收标准 3）", () =
     ).toBe(guard.includes(`${CHECK}url)`));
   });
 
+  it("「纯数字、0x 十六进制的单标签不算服务名」：runbook 和 scripts/bench-db-guard.ts 同进同退", () => {
+    const guard = readFileSync(
+      new URL("../scripts/bench-db-guard.ts", import.meta.url),
+      "utf8",
+    );
+    const CHECK = "!IPV4_LABEL.test(normalized)";
+    expect(
+      guard.split(CHECK).length - 1,
+      "护栏里的 IPv4 写法排除要恰好一处",
+    ).toBe(1);
+    expect(
+      guardRunbookText().includes(squash("纯数字、`0x`十六进制除外")),
+      "护栏在沙箱里也拒绝纯数字、0x 十六进制的单标签时 runbook 要写上；护栏不再排除时这句要删",
+    ).toBe(guard.includes(CHECK));
+  });
+
   it("旧说法「没有时清空当前库的全部业务表」不再出现", () => {
     expect(squash(runbookSection(GRAB_RUNBOOK_HEADING))).not.toContain(
       "没有时清空当前库的全部业务表",
     );
+  });
+
+  // #3913 之前这一段末尾写的是「bench-requester-lists.ts、
+  // bench-scheduler-bonus.ts 还没有这道检查」；两个脚本接上后这句不能再留，
+  // 否则和「四个脚本都先过这道检查」自相矛盾。
+  it("旧说法「其余两个脚本还没有这道检查」不再出现", () => {
+    const text = guardRunbookText();
+    expect(text, "新的说法要在，旧说法才谈得上矛盾").toContain(
+      "四个脚本都先过这道检查",
+    );
+    expect(text).not.toContain("还没有这道检查");
   });
 
   // 下面三条都是两个方向比：代码里多一项、少一项，runbook 没跟着改就变红。
@@ -932,7 +965,12 @@ describe("docs/runbook.md 的「清库护栏」（#3900 验收标准 3）", () =
     expect(sorted(backtickItems(written))).toEqual(sorted(parts));
   });
 
-  it.each(["scripts/bench-grab.ts", "scripts/bench-worker-jobs.ts"])(
+  it.each([
+    "scripts/bench-grab.ts",
+    "scripts/bench-worker-jobs.ts",
+    "scripts/bench-requester-lists.ts",
+    "scripts/bench-scheduler-bonus.ts",
+  ])(
     "%s 的建库段和说法一致：先建库，只有 42501 才问库名护栏，过了才复用当前库",
     (file) => {
       const source = readFileSync(

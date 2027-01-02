@@ -278,6 +278,8 @@ describe("formatMethodTimings", () => {
 // 一节交代。这一节被删、或者其中哪一条被拿掉时这里变红。
 describe("docs/runbook.md 的「奖金候选页的性能与已知缺口」（#3789）", () => {
   const RUNBOOK_BONUS_HEADING = "## 奖金候选页的性能与已知缺口（#3789）";
+  const RERUN_COMMAND =
+    "npm run bench:scheduler-bonus -- --rounds 5 --concurrency 5";
   const runbook = readFileSync(
     new URL("../docs/runbook.md", import.meta.url),
     "utf8",
@@ -299,7 +301,7 @@ describe("docs/runbook.md 的「奖金候选页的性能与已知缺口」（#37
     },
     {
       label: "复测命令",
-      text: "npm run bench:scheduler-bonus -- --rounds 5 --concurrency 5",
+      text: RERUN_COMMAND,
     },
     { label: "单实例处理能力", text: "单实例约 2.5 次/秒" },
     { label: "并发 60 的 p95", text: "`--concurrency 60` 下 p95 约 21 秒" },
@@ -319,5 +321,23 @@ describe("docs/runbook.md 的「奖金候选页的性能与已知缺口」（#37
     },
   ])("写了$label", ({ text }) => {
     expect(unwrapped).toContain(text);
+  });
+
+  // #3913 验收标准 2：复测命令后面要交代这个脚本带清库护栏。只在这一节里
+  // 找（unwrapped 是整份 runbook），并且要在复测命令之后。
+  it("复测命令后面交代了脚本带的清库护栏（主机不是本机或沙箱服务时拒绝运行）", () => {
+    const start = runbook.indexOf(`${RUNBOOK_BONUS_HEADING}\n`);
+    expect(start, "runbook 里没有这一节的标题行").toBeGreaterThan(-1);
+    const nextHeading = runbook.indexOf("\n## ", start + 1);
+    const section = runbook
+      .slice(start, nextHeading === -1 ? undefined : nextHeading)
+      .replace(/\n\s*/g, "");
+    const command = section.indexOf(RERUN_COMMAND);
+    expect(command, "这一节里要有复测命令").toBeGreaterThan(-1);
+    const note = section.indexOf("脚本带「清库护栏」");
+    expect(note, "复测命令后面要有一句指向清库护栏").toBeGreaterThan(command);
+    expect(section).toContain(
+      "连接串的主机不是本机或沙箱里的数据库服务时拒绝运行、不连库",
+    );
   });
 });
